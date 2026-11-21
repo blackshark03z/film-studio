@@ -50,3 +50,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = "-p film_studio.pytest_isolation"
+markers = [
+    "timing: wall-clock assertions that flake on a loaded machine; `studio test --fast` deselects them, the full run keeps them",
+]

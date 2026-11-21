@@ -33,6 +33,7 @@ def _encode_clip(path: Path, source: str, duration: float) -> Path:
     return path
 
 
+@pytest.mark.timing  # wall-clock assert (< 1.2 s): flakes under suite load, deselected by `studio test --fast`
 def test_v50_qc_engine_speed_and_in_memory_parity(tmp_path, monkeypatch):
     moving = _encode_clip(tmp_path / "moving.mp4", "testsrc2=size=1280x720:rate=24", 8)
     static = _encode_clip(tmp_path / "static.mp4", "color=c=gray:s=640x360:r=24", 8)

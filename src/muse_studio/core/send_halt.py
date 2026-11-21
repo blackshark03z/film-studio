@@ -27,9 +27,9 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
 try:
-    from .data_dir import default_data_dir, resolve_data_dir
+    from .data_dir import default_data_dir, require_test_owned, resolve_data_dir
 except ImportError:
-    from core.data_dir import default_data_dir, resolve_data_dir
+    from core.data_dir import default_data_dir, require_test_owned, resolve_data_dir
 
 HALT_FILE = "muse_halt.json"
 CLEAR_HALT_HINT = "clear the CAPTCHA / verification by hand on Muse, then rerun with --clear-halt"
@@ -85,7 +85,9 @@ def _guard_not_production(path: Path, source: str) -> Path:
                 or _is_same_or_inside(path, Path(str(default_real) + ".lock"))
                 or _is_same_or_inside(path, Path.home() / ".afp")):
             raise ProductionHaltPathInTest(f"{source} points at the real Muse halt or ~/.afp under pytest")
-    return path
+    # Second guard (M3 step 5): while FILM_STUDIO_TEST_ROOT is set (the pytest plugin and every child it starts), the
+    # path must lie inside that root, whatever variable supplied it. No-op otherwise.
+    return require_test_owned(path)
 
 
 def _project_halt_path(project_dir: Any) -> Path:
@@ -101,7 +103,7 @@ def halt_path() -> Path:
     if _under_test():
         # Hard guard: a test without MUSE_HALT_FILE must never read, write or clear the production halt.
         raise ProductionHaltPathInTest("MUSE_HALT_FILE is not set under pytest: the real Muse halt is off-limits")
-    return _real_halt_file()
+    return require_test_owned(_real_halt_file())
 
 
 def afp_halt_file() -> Optional[Path]:
@@ -120,7 +122,7 @@ def afp_state_dir() -> Path:
         return _guard_not_production(Path(env), "AFP_STATE_DIR")
     if _under_test():
         raise ProductionHaltPathInTest("AFP_STATE_DIR is not set under pytest: the real halt_pending/ is off-limits")
-    return Path.home() / ".afp"
+    return require_test_owned(Path.home() / ".afp")
 
 
 def pending_dir() -> Path:

@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 try:
     from .account_manager import AccountManager
     from .batch_packager import BatchPackager, ShotItem, compute_sha256
+    from .data_dir import require_test_owned
     from .film_qc_engine import FilmQCEngine
     from .headless_muse_client import BlockedException, HeadlessMuseClient
     from .lane_leases import LeaseRegistry
@@ -35,6 +36,7 @@ try:
 except ImportError:
     from core.account_manager import AccountManager
     from core.batch_packager import BatchPackager, ShotItem, compute_sha256
+    from core.data_dir import require_test_owned
     from core.film_qc_engine import FilmQCEngine
     from core.headless_muse_client import BlockedException, HeadlessMuseClient
     from core.lane_leases import LeaseRegistry
@@ -291,7 +293,7 @@ class BusyAccountDetector:
 
     @staticmethod
     def is_profile_locked(profile_dir: Path) -> bool:
-        profile_dir = Path(profile_dir)
+        profile_dir = require_test_owned(Path(profile_dir))  # validate the joined destination before any I/O
         if not profile_dir.exists():
             return False
 

@@ -27,6 +27,10 @@ def _run(code: str, tmp_path: Path, **env_over):
     for k, v in env_over.items():
         if v is None:
             env.pop(k, None)
+    # The isolation plugin re-injects the five test paths into every child env (M3 step 5), so a variable a check
+    # wants UNSET is dropped inside the child, before any muse module is imported.
+    unset = [k for k in _CLEARED if k not in env]
+    code = f"import os\nfor _k in {unset!r}:\n    os.environ.pop(_k, None)\n" + code
     res = subprocess.run([sys.executable, "-c", code], cwd=str(tmp_path), env=env, capture_output=True, text=True,
                          timeout=120)
     assert res.returncode == 0, res.stderr[-2000:]

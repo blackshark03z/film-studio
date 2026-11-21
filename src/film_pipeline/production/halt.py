@@ -42,6 +42,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from film_studio.paths import require_test_owned
+
 HALT_FILENAME = "production_halt.json"
 HISTORY_FILENAME = "production_halt_history.jsonl"
 UNREADABLE_REASON = "unreadable halt file"
@@ -54,14 +56,14 @@ def _now() -> str:
 
 def state_dir() -> Path:
     """The machine-wide production state directory: ``$AFP_STATE_DIR`` else ``~/.afp`` (halt, account lease pool)."""
-    return Path(os.environ.get("AFP_STATE_DIR") or (Path.home() / ".afp"))
+    return require_test_owned(Path(os.environ.get("AFP_STATE_DIR") or (Path.home() / ".afp")))
 
 
 def halt_path() -> Path:
     override = os.environ.get("AFP_HALT_FILE")
     if override:
-        return Path(override)
-    return state_dir() / HALT_FILENAME
+        return require_test_owned(Path(override))
+    return require_test_owned(state_dir() / HALT_FILENAME)
 
 
 BROKER_DB_FILENAME = "lease_pool.sqlite3"
@@ -71,7 +73,7 @@ BROKER_DB_FILENAME = "lease_pool.sqlite3"
 def broker_lock(enabled: bool = True, db: Path | str | None = None):
     """The broker's leaf lock (held for one atomic file write): ``db``, the broker database the caller admits
     against, default the machine broker (``agentic.broker.default_db_path()``)."""
-    db = Path(db) if db else state_dir() / BROKER_DB_FILENAME
+    db = require_test_owned(Path(db) if db else state_dir() / BROKER_DB_FILENAME)
     if not enabled or not db.is_file():
         yield
         return
@@ -201,7 +203,7 @@ MUSE_HALT_ENV = "MUSE_HALT_FILE"
 def muse_halt_path() -> Path | None:
     """The Muse halt file the broker honours: ``$MUSE_HALT_FILE`` (unset: Muse has no halt on this machine)."""
     raw = (os.environ.get(MUSE_HALT_ENV) or "").strip()
-    return Path(raw) if raw else None
+    return require_test_owned(Path(raw)) if raw else None
 
 
 def read_muse_halt() -> dict[str, Any] | None:
@@ -231,7 +233,7 @@ OWNER = "afp-broker"   # P1: the only allocator; the Muse standalone transfer pr
 
 def owner_path() -> Path:
     """``<state dir>/allocator_owner.json``: which allocator owns this machine's accounts."""
-    return state_dir() / OWNER_FILENAME
+    return require_test_owned(state_dir() / OWNER_FILENAME)
 
 
 def read_owner() -> dict[str, Any]:
@@ -283,7 +285,7 @@ PENDING_DIRNAME = "halt_pending"
 def pending_dir() -> Path:
     """``<state dir>/halt_pending/``: one ``<lane_id>-<incarnation_id>.json`` per sender that could not take the
     halt-file lock to publish its halt (create-exclusive, lock-free)."""
-    return state_dir() / PENDING_DIRNAME
+    return require_test_owned(state_dir() / PENDING_DIRNAME)
 
 
 def _dir_entries(path: Path, pattern: str) -> tuple[str, list[Path]]:

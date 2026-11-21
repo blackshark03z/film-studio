@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -33,12 +34,10 @@ _LOCAL_VALUE_ERRORS = ("qualified synthetic reference source unavailable",)
 
 
 @pytest.fixture(autouse=True)
-def _isolated_production_halt(tmp_path_factory, monkeypatch):
-    """No test may ever read or write the real ~/.afp production halt file."""
-    state = tmp_path_factory.mktemp("afp_state")
-    monkeypatch.setenv("AFP_STATE_DIR", str(state))
-    monkeypatch.setenv("AFP_HALT_FILE", str(state / "production_halt.json"))
-    monkeypatch.delenv("MUSE_HALT_FILE", raising=False)
+def _isolated_production_halt():
+    """The isolation plugin (`film_studio.pytest_isolation`, loaded by addopts) owns `AFP_STATE_DIR`, `AFP_HALT_FILE` and
+    the Muse paths; here the machine only gets its allocator claim, in the plugin's per-test state dir."""
+    state = Path(os.environ["AFP_STATE_DIR"])
     claim_allocator(state)
 
 

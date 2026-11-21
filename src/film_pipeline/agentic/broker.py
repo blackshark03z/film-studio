@@ -50,6 +50,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from film_studio.paths import require_test_owned
 from film_pipeline.production.halt import (OWNER, _BY_RE, halt_file_lock, read_owner, remove_owner_locked,
                                            set_halt, state_dir, stop_signals, write_owner_locked)
 
@@ -110,7 +111,7 @@ def _check_legacy_row(r: Mapping[str, Any]) -> None:
 
 def default_db_path() -> Path:
     """The machine-wide broker: ``<state dir>/lease_pool.sqlite3`` (``--db`` overrides it on the CLI)."""
-    return state_dir() / DB_FILENAME
+    return require_test_owned(state_dir() / DB_FILENAME)
 
 
 def new_holder() -> str:
@@ -215,7 +216,8 @@ class Broker:
         require_owner: bool = True,
     ) -> None:
         self.require_owner = require_owner   # False only for a private rehearsal pool (no real account)
-        self.db_path = Path(db_path) if db_path is not None else default_db_path()
+        # Test-root guard (M3 step 5): an explicit `db_path` (CLI `--db`) is validated like the default.
+        self.db_path = require_test_owned(Path(db_path) if db_path is not None else default_db_path())
         self.min_reserve_credits = float(min_reserve_credits)
         self.cooldown_s = float(cooldown_s)
         self.honor_halt = honor_halt

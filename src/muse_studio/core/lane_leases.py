@@ -23,8 +23,10 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 try:
     from .config import DATA_DIR
+    from .data_dir import require_test_owned
 except ImportError:
     from core.config import DATA_DIR
+    from core.data_dir import require_test_owned
 
 
 LEASES_ENV = "MUSE_LEASES_FILE"
@@ -76,16 +78,16 @@ def _parse_iso(raw: Any) -> Optional[datetime]:
 
 def real_leases_path() -> Path:
     """The production registry, `<MUSE_DATA_DIR>/lane_leases.json` next to `accounts.json` (ignores the env override)."""
-    return DATA_DIR / "lane_leases.json"
+    return require_test_owned(DATA_DIR / "lane_leases.json")
 
 
 def default_leases_path(simulate: bool = False) -> Path:
     """`MUSE_LEASES_FILE` if set; otherwise the real registry, or a temp registry in simulate mode."""
     env = os.environ.get(LEASES_ENV, "").strip()
     if env:
-        return Path(env)
+        return require_test_owned(Path(env))
     if simulate:
-        return Path(tempfile.gettempdir()) / SIM_LEASES_FILE_NAME
+        return require_test_owned(Path(tempfile.gettempdir()) / SIM_LEASES_FILE_NAME)
     return real_leases_path()
 
 
@@ -170,7 +172,7 @@ class LeaseRegistry:
     """File-backed `{account_id: lease}` map shared by every lane and every process."""
 
     def __init__(self, path: Optional[Path] = None):
-        self.path = Path(path) if path else default_leases_path()
+        self.path = require_test_owned(Path(path) if path else default_leases_path())
         self.lock_path = self.path.with_name(self.path.name + ".lock")
 
     # ---- low level -------------------------------------------------------------------------------------------

@@ -44,6 +44,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from film_studio.paths import require_test_owned
 from film_pipeline.agentic.broker import (SCHEMA_VERSION, WARNING_KINDS, AdmitRequest, Broker, Child,
                                           default_db_path)
 
@@ -397,7 +398,7 @@ def status(*, db: str | Path | None = None) -> dict[str, Any]:
     ``pending_markers``) and the halt-file lock path. Opens nothing for writing, creates nothing, and carries no token,
     cookie, password or profile path."""
     from film_pipeline.production import halt as H
-    path = Path(db) if db else default_db_path()
+    path = require_test_owned(Path(db) if db else default_db_path())
     exists = path.is_file()
     schema = _schema_version(path) if exists else None
     claim = H.read_owner()

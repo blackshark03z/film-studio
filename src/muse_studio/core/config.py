@@ -2,18 +2,18 @@ import os
 from pathlib import Path
 
 try:
-    from .data_dir import resolve_data_dir
+    from .data_dir import require_test_owned, resolve_data_dir
 except ImportError:
-    from core.data_dir import resolve_data_dir
+    from core.data_dir import require_test_owned, resolve_data_dir
 
 # BASE_DIR is the code tree (static assets only). All runtime state lives under DATA_DIR (`MUSE_DATA_DIR`, default
 # `%LOCALAPPDATA%/FilmStudio/muse-data`), never inside the code tree.
 BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = resolve_data_dir()
-PROFILES_DIR = DATA_DIR / "profiles"
+DATA_DIR = require_test_owned(resolve_data_dir())
+PROFILES_DIR = require_test_owned(DATA_DIR / "profiles")
 PROJECTS_DIR = DATA_DIR / "projects"
 OUTPUT_DIR = DATA_DIR / "output"
-ACCOUNTS_FILE = DATA_DIR / "accounts.json"
+ACCOUNTS_FILE = require_test_owned(DATA_DIR / "accounts.json")
 
 DEFAULT_MUSE_URL = os.environ.get("MUSE_URL", "https://muse.ai")
 DEFAULT_HOST = os.environ.get("HOST", "127.0.0.1")
