@@ -10,15 +10,22 @@ from pathlib import Path
 DATA_DIR_ENV = "MUSE_DATA_DIR"
 
 
+def _require_absolute(path: Path, source: str) -> Path:
+    """Fail closed: a relative location would resolve against whatever the cwd happens to be."""
+    if not path.is_absolute():
+        raise ValueError(f"{source} must be an absolute path (got {str(path)!r}); refusing to resolve against the cwd")
+    return path
+
+
 def default_data_dir() -> Path:
     local = os.environ.get("LOCALAPPDATA", "").strip()
     if local:
-        return Path(local) / "FilmStudio" / "muse-data"
+        return _require_absolute(Path(local), "LOCALAPPDATA") / "FilmStudio" / "muse-data"
     return Path.home() / ".film-studio" / "muse-data"
 
 
 def resolve_data_dir() -> Path:
     env = os.environ.get(DATA_DIR_ENV, "").strip()
     if env:
-        return Path(env)
+        return _require_absolute(Path(env).expanduser(), DATA_DIR_ENV)
     return default_data_dir()

@@ -14,8 +14,25 @@ import tempfile
 import pytest
 
 # Module level, before any muse module import: Muse runtime state (accounts, profiles, projects, output, halt, leases)
-# resolves under a per-session scratch dir unless the caller already chose one. Never the real data dir.
-if not os.environ.get("MUSE_DATA_DIR"):
+# ALWAYS resolves under a scratch dir. A pre-set MUSE_DATA_DIR is ignored (it may be the real one). The only override
+# is the explicit test-only MUSE_TEST_DATA_DIR, and it is refused when it is the default data dir or already holds
+# real state (accounts.json / lane_leases.json).
+_test_data = os.environ.get("MUSE_TEST_DATA_DIR", "").strip()
+if _test_data:
+    from muse_studio.core.data_dir import default_data_dir as _default_data_dir
+
+    _td = Path(_test_data).expanduser()
+    _bad = None
+    if not _td.is_absolute():
+        _bad = "is not absolute"
+    elif _td.resolve() == _default_data_dir().resolve():
+        _bad = "is the default Muse data dir"
+    elif (_td / "accounts.json").exists() or (_td / "lane_leases.json").exists():
+        _bad = "already contains accounts.json or lane_leases.json"
+    if _bad:
+        pytest.exit(f"MUSE_TEST_DATA_DIR {_bad}; refusing to run the Muse tests against it", returncode=4)
+    os.environ["MUSE_DATA_DIR"] = str(_td)
+else:
     os.environ["MUSE_DATA_DIR"] = tempfile.mkdtemp(prefix="muse_test_data_")
 # A leaked lane-mode env would abort collection once the runtime bootstrap lands (M3 step 4b).
 os.environ.pop("STUDIO_LANE_MODE", None)
