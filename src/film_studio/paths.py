@@ -44,10 +44,17 @@ def _resolve(env_name: str, default: Path) -> Path:
 
 
 def default_muse_data_dir() -> Path:
-    r"""The production default, `%LOCALAPPDATA%\FilmStudio\muse-data` (no env override, nothing created)."""
+    r"""The production default (no env override, nothing created); identical to
+    `muse_studio.core.data_dir.default_data_dir()` in every environment (Film Studio must not import Muse, so this is an
+    inline copy; `tests/test_m3_data_migrate.py` compares the two): `%LOCALAPPDATA%\FilmStudio\muse-data` (the variable
+    must be absolute, else `ValueError`), and `~/.film-studio/muse-data` when `LOCALAPPDATA` is unset or blank."""
     local = os.environ.get("LOCALAPPDATA", "").strip()
-    base = Path(local) if local else Path.home() / "AppData" / "Local"
-    return base / "FilmStudio" / "muse-data"
+    if local:
+        if not Path(local).is_absolute():
+            raise ValueError(
+                f"LOCALAPPDATA must be an absolute path (got {local!r}); refusing to resolve against the cwd")
+        return Path(local) / "FilmStudio" / "muse-data"
+    return Path.home() / ".film-studio" / "muse-data"
 
 
 def default_afp_state_dir() -> Path:

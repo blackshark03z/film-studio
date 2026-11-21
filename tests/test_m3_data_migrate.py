@@ -8,6 +8,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -15,6 +18,7 @@ import pytest
 
 from film_studio import cli as studio_cli
 from film_studio import data_migrate
+from film_studio import paths as film_paths
 from film_studio.paths import machine_muse_halt_file
 
 DECOY = "SECRET-DECOY-4f9a1c"
@@ -165,7 +169,7 @@ def test_refused_on_overlapping_paths(tmp_path, capsys):
     assert code == 2 and not (src / "inner").exists()
 
 
-def test_failed_verification_cleans_dest_and_keeps_source(tmp_path, capsys, monkeypatch):
+def test_failed_verification_quarantines_dest_and_keeps_source(tmp_path, capsys, monkeypatch):
     src = _make_source(tmp_path)
     before = _tree(src)
     real = data_migrate._sha256_file
@@ -178,8 +182,11 @@ def test_failed_verification_cleans_dest_and_keeps_source(tmp_path, capsys, monk
     monkeypatch.setattr(data_migrate, "_sha256_file", flaky)
     dest = tmp_path / "dest"
     code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
-    assert code == 1 and "FAIL" in err
-    assert _tree(src) == before and not any(dest.iterdir())
+    assert code == 1 and "FAIL" in err and ".FAILED_" in err
+    # the partial copy is moved aside, never deleted
+    quarantined = [p for p in tmp_path.iterdir() if p.name.startswith("dest.FAILED_")]
+    assert _tree(src) == before and not dest.exists() and len(quarantined) == 1
+    assert (quarantined[0] / "muse_halt.json").read_bytes() == HALT_BYTES
 
 
 def test_rollback_restores_source_and_removes_dest(tmp_path, capsys):
@@ -268,3 +275,266 @@ def test_studio_cli_exports_one_absolute_halt_file_to_children(tmp_path, monkeyp
     assert studio_cli.main(["status"]) == 0
     assert seen["env"] == str((tmp_path / "md" / "muse_halt.json").resolve())
     assert Path(seen["env"]).is_absolute()
+
+
+def test_studio_cli_exports_the_halt_file_before_data_and_runtime(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setenv("MUSE_HALT_FILE", "placeholder")
+    monkeypatch.delenv("MUSE_HALT_FILE")
+    monkeypatch.setenv("MUSE_DATA_DIR", str(tmp_path / "md"))
+    want = str((tmp_path / "md" / "muse_halt.json").resolve())
+    monkeypatch.setattr(data_migrate, "main", lambda argv: seen.update(data=os.environ.get("MUSE_HALT_FILE")) or 0)
+    monkeypatch.setattr(studio_cli, "_runtime_main", lambda prog, argv: seen.update(runtime=os.environ.get("MUSE_HALT_FILE")) or 0)
+    assert studio_cli.main(["data", "migrate"]) == 0 and seen["data"] == want
+    monkeypatch.delenv("MUSE_HALT_FILE")
+    assert studio_cli.main(["runtime", "check"]) == 0 and seen["runtime"] == want
+
+
+def test_pytest_plugin_gives_every_test_its_own_halt_file():
+    """`studio test` does not export the machine halt: the pytest plugin points MUSE_HALT_FILE at a per-test scratch."""
+    halt = Path(os.environ["MUSE_HALT_FILE"])
+    assert halt.is_absolute() and Path(os.environ["FILM_STUDIO_TEST_ROOT"]).resolve() in halt.resolve().parents
+
+
+# ---- (a) default parity with Muse --------------------------------------------------------------------------------
+@pytest.mark.parametrize("halt_set", [False, True], ids=["halt-unset", "halt-set"])
+@pytest.mark.parametrize("data_set", [False, True], ids=["data-unset", "data-set"])
+@pytest.mark.parametrize("local_set", [False, True], ids=["local-unset", "local-set"])
+def test_machine_halt_file_matches_the_one_muse_resolves(tmp_path, monkeypatch, local_set, data_set, halt_set):
+    """Same answer as Muse in every env combination. The pytest plugin forces these variables into every child process,
+    so this runs in-process; every default is pointed into `tmp_path` (home and LOCALAPPDATA), nothing real is read.
+    Muse side: `halt_path()` when `MUSE_HALT_FILE` is set (it refuses to run unset under pytest), else the production
+    resolution it falls back to, `_real_halt_file()`."""
+    from muse_studio.core import send_halt
+
+    home, local = tmp_path / "home", tmp_path / "local"
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    for name, value, on in (("LOCALAPPDATA", local, local_set), ("MUSE_DATA_DIR", tmp_path / "md", data_set),
+                            ("MUSE_HALT_FILE", tmp_path / "h" / "muse_halt.json", halt_set)):
+        monkeypatch.setenv(name, str(value)) if on else monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(film_paths, "_under_pytest", lambda: False)  # the unset-under-pytest guard is tested elsewhere;
+    film = machine_muse_halt_file()  # the test-root guard still holds every path below tmp_path
+    muse = send_halt.halt_path() if halt_set else send_halt._real_halt_file()
+    assert film == Path(muse).resolve() and film.is_absolute()
+    if not (halt_set or data_set):  # the default itself, not just agreement
+        want = local / "FilmStudio" / "muse-data" if local_set else home / ".film-studio" / "muse-data"
+        assert film == (want / "muse_halt.json").resolve()
+
+
+def test_default_muse_data_dir_rejects_a_relative_localappdata(monkeypatch):
+    from film_studio.paths import default_muse_data_dir
+
+    monkeypatch.setenv("LOCALAPPDATA", "relative/dir")
+    with pytest.raises(ValueError, match="absolute"):
+        default_muse_data_dir()
+
+
+# ---- (b) exclusion for the whole operation ---------------------------------------------------------------------------
+def _lock_source(tmp_path: Path) -> Path:
+    src = _make_source(tmp_path)
+    for name in ("lane_leases.json.lock", "muse_halt.json.lock", "accounts.lock"):
+        (src / name).write_bytes(b"")
+    (src / "profiles" / "p1" / "Cookies.lock").write_bytes(b"")  # inside profiles/: never taken
+    return src
+
+
+def _busy(src: Path) -> dict:
+    """Which lock files of `src` another process cannot take right now (tried with the Muse primitive, no waiting)."""
+    from muse_studio.core import lane_leases
+
+    out = {}
+    for rel in ("lane_leases.json.lock", "muse_halt.json.lock", "accounts.lock", "profiles/p1/Cookies.lock"):
+        try:
+            with lane_leases._os_file_lock(src / rel, timeout_s=0.0):
+                out[rel] = False
+        except TimeoutError:
+            out[rel] = True
+    return out
+
+
+class _SpyPopen(subprocess.Popen):
+    procs: list = []
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        type(self).procs.append(self)
+
+
+def test_locks_are_held_through_the_copy_and_released_after(tmp_path, capsys, monkeypatch):
+    from muse_studio.core import send_halt
+
+    src = _lock_source(tmp_path)
+    seen = {}
+    real_copy = data_migrate._copy_tree
+
+    def copy_spy(source, dest, dirs, files):
+        seen["busy"] = _busy(source)
+        monkeypatch.setenv("MUSE_HALT_FILE", str(source / "muse_halt.json"))
+        try:
+            with send_halt.halt_file_lock(timeout_s=0.3):
+                seen["halt_writer"] = "took the lock"
+        except send_halt.HaltLockTimeout:
+            seen["halt_writer"] = "timed out"
+        return real_copy(source, dest, dirs, files)
+
+    _SpyPopen.procs = []
+    monkeypatch.setattr(data_migrate, "_copy_tree", copy_spy)
+    monkeypatch.setattr(data_migrate.subprocess, "Popen", _SpyPopen)
+    code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(tmp_path / "dest"))
+    assert code == 0, err
+    assert seen["busy"] == {"lane_leases.json.lock": True, "muse_halt.json.lock": True, "accounts.lock": True,
+                            "profiles/p1/Cookies.lock": False}
+    assert seen["halt_writer"] == "timed out"  # the Muse halt writer takes muse_halt.json.lock: it is held
+    assert _SpyPopen.procs and all(p.poll() is not None for p in _SpyPopen.procs)  # no holder child outlives the run
+    moved = tmp_path / "data.MOVED_PRE_M3"
+    assert not any(_busy(moved).values())
+
+
+def test_holder_child_is_gone_after_a_refusal(tmp_path, capsys, monkeypatch):
+    from muse_studio.core import lane_leases
+
+    src = _lock_source(tmp_path)
+    _SpyPopen.procs = []
+    monkeypatch.setattr(data_migrate.subprocess, "Popen", _SpyPopen)
+    with lane_leases._os_file_lock(src / "accounts.lock", timeout_s=5.0):
+        code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(tmp_path / "dest"))
+    assert code == 2 and "accounts.lock" in err
+    assert _SpyPopen.procs and all(p.poll() is not None for p in _SpyPopen.procs)
+    assert not any(_busy(src).values())  # nothing is left holding a lock
+
+
+def test_post_rename_difference_restores_the_source_and_quarantines_dest(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    before = _tree(src)
+    real_rename = os.rename
+
+    def late_writer(a, b, *rest, **kw):
+        if Path(a) == src and str(b).endswith(".MOVED_PRE_M3"):
+            (src / "late_halt.json").write_text("written after the hash check", encoding="utf-8")
+        return real_rename(a, b, *rest, **kw)
+
+    monkeypatch.setattr(os, "rename", late_writer)
+    dest = tmp_path / "dest"
+    code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 1 and "POST_RENAME_VERIFY_FAILED" in err and "late_halt.json" in err
+    assert _tree(src) == {**before, "late_halt.json": _sha(src / "late_halt.json")}  # restored, the late file kept
+    assert not (tmp_path / "data.MOVED_PRE_M3").exists() and not dest.exists()
+    quarantined = [p for p in tmp_path.iterdir() if p.name.startswith("dest.FAILED_")]
+    assert len(quarantined) == 1 and (quarantined[0] / "muse_halt.json").read_bytes() == HALT_BYTES
+
+
+def test_recreated_source_path_after_rename_is_reported_and_nothing_is_deleted(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    real_rename = os.rename
+
+    def recreate(a, b, *rest, **kw):
+        real_rename(a, b, *rest, **kw)
+        if Path(a) == src and str(b).endswith(".MOVED_PRE_M3"):
+            src.mkdir()
+
+    monkeypatch.setattr(os, "rename", recreate)
+    dest = tmp_path / "dest"
+    code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 1 and "SOURCE_RECREATED_AFTER_RENAME" in err
+    assert (tmp_path / "data.MOVED_PRE_M3" / "muse_halt.json").read_bytes() == HALT_BYTES  # the backup stays put
+    assert src.is_dir() and not dest.exists()
+    assert len([p for p in tmp_path.iterdir() if p.name.startswith("dest.FAILED_")]) == 1
+
+
+# ---- (c) rollback never deletes unverified data ----------------------------------------------------------------------
+def test_rollback_with_a_halt_written_during_the_move_keeps_everything(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    before = _tree(src)
+    dest = tmp_path / "dest"
+    assert _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))[0] == 0
+    dest_before = _tree(dest)
+    real_rename = os.rename
+
+    def late_halt(a, b, *rest, **kw):
+        if Path(a) == dest and ".ROLLBACK_" in str(b):
+            (dest / "late_halt.json").write_text("a lane halted just now", encoding="utf-8")
+        return real_rename(a, b, *rest, **kw)
+
+    monkeypatch.setattr(os, "rename", late_halt)
+    code, _out, err = _run(capsys, "rollback", "--source", str(src), "--dest", str(dest))
+    assert code == 1 and "ROLLBACK_MISMATCH" in err and "late_halt.json" in err
+    assert "a lane halted just now" not in err  # names only, never contents
+    assert _tree(dest) == {**dest_before, "late_halt.json": _sha(dest / "late_halt.json")}  # dest restored, nothing lost
+    assert _tree(tmp_path / "data.MOVED_PRE_M3") == before and not src.exists()
+    assert not [p for p in tmp_path.iterdir() if ".ROLLBACK_" in p.name]
+
+
+def test_rollback_leaves_no_quarantine_behind(tmp_path, capsys):
+    src = _make_source(tmp_path)
+    dest = tmp_path / "dest"
+    assert _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))[0] == 0
+    assert _run(capsys, "rollback", "--source", str(src), "--dest", str(dest))[0] == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["data"]
+
+
+# ---- (f) Windows ACLs ------------------------------------------------------------------------------------------------
+def test_without_robocopy_the_copy_falls_back_and_records_acl_preserved_false(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    before = _tree(src)
+    monkeypatch.setattr(data_migrate, "_robocopy_exe", lambda: None)
+    dest = tmp_path / "dest"
+    code, out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 0, err
+    assert "acl_preserved=false" in out
+    marker = json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))
+    assert marker["acl_preserved"] is False and marker["files"] == before
+
+
+needs_robocopy = pytest.mark.skipif(os.name != "nt" or not shutil.which("robocopy"), reason="Windows robocopy only")
+
+
+@needs_robocopy
+def test_robocopy_without_security_rights_falls_back_to_data_only(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    calls = []
+    real = data_migrate._robocopy
+
+    def fake(exe, source, dest, flags):
+        calls.append(flags)
+        return 8 if flags == "DATS" else real(exe, source, dest, flags)
+
+    monkeypatch.setattr(data_migrate, "_robocopy", fake)
+    dest = tmp_path / "dest"
+    code, out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 0, err
+    assert calls == ["DATS", "DAT"] and "acl_preserved=false" in out
+    assert json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))["acl_preserved"] is False
+
+
+@needs_robocopy
+def test_robocopy_failure_is_a_failed_migration_and_the_source_is_untouched(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    before = _tree(src)
+    monkeypatch.setattr(data_migrate, "_robocopy", lambda *a: 8)
+    dest = tmp_path / "dest"
+    code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 1 and "robocopy failed" in err
+    assert _tree(src) == before and not (tmp_path / "data.MOVED_PRE_M3").exists()
+
+
+@needs_robocopy
+def test_extra_ace_survives_the_move(tmp_path, capsys):
+    src = _make_source(tmp_path)
+    target = src / "projects" / "film" / "a.txt"
+    grant = subprocess.run(["icacls", str(target), "/grant", "*S-1-5-32-545:(R)"], capture_output=True, text=True)
+    assert grant.returncode == 0, grant.stdout[-200:]
+
+    def aces(path: Path) -> list:
+        text = subprocess.run(["icacls", str(path)], capture_output=True, text=True).stdout
+        return sorted(ln.split(":", 1)[1].strip() for ln in text.splitlines() if "BUILTIN\\Users" in ln)
+
+    want = aces(target)
+    assert want, "the extra ACE was not set"
+    dest = tmp_path / "dest"
+    code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 0, err
+    marker = json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))
+    if marker["acl_preserved"] is False:
+        pytest.skip("this account cannot write NTFS security (no SeSecurityPrivilege); the DATS copy fell back to DAT")
+    assert aces(dest / "projects" / "film" / "a.txt") == want

@@ -88,12 +88,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{prog} {args[0]}: not available until M3 step {_NOT_AVAILABLE[args[0]]}", file=sys.stderr)
         return 2
     if args and args[0] == "data":
+        _export_machine_halt_file()
         from film_studio.data_migrate import main as data_main
 
         return data_main(args[1:])
     if args and args[0] == "runtime":
+        _export_machine_halt_file()
         return _runtime_main(prog, args[1:])
     if args and args[0] == "test":
+        # No export: the pytest plugin (`film_studio.pytest_isolation`) points MUSE_HALT_FILE at a per-test scratch file.
         runner = _repo_root() / "tools" / "run_all_tests.py"
         if not runner.is_file():
             print(f"{prog} test: {runner} not found (the test runner lives in the dev tree)", file=sys.stderr)
