@@ -63,3 +63,12 @@ def muse_data_dir() -> Path:
 def afp_state_dir() -> Path:
     """AFP machine state (broker DB, production halt): `AFP_STATE_DIR`, else `~/.afp`."""
     return _resolve("AFP_STATE_DIR", default_afp_state_dir())
+
+
+def machine_muse_halt_file() -> Path:
+    """The one machine-wide Muse halt file, as an absolute resolved path (M3 plan section 1.4, Pre-send gate H1):
+    `MUSE_HALT_FILE` if set, else `<MUSE_DATA_DIR>/muse_halt.json`. The AFP CLI exports it so every child process
+    (lane, runtime tree, broker) inherits the same value. Guarded by `require_test_owned`; nothing is created."""
+    raw = os.environ.get("MUSE_HALT_FILE", "").strip()
+    path = Path(raw).expanduser() if raw else muse_data_dir() / "muse_halt.json"
+    return require_test_owned(path).absolute().resolve(strict=False)
