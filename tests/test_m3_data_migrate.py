@@ -330,6 +330,20 @@ def test_default_muse_data_dir_rejects_a_relative_localappdata(monkeypatch):
         default_muse_data_dir()
 
 
+
+@pytest.mark.parametrize("name,value", [("MUSE_DATA_DIR", "relative/md"), ("MUSE_DATA_DIR", "./md"),
+                                        ("MUSE_HALT_FILE", "relative/muse_halt.json"),
+                                        ("MUSE_HALT_FILE", "~/muse_halt.json")])
+def test_machine_halt_file_refuses_values_muse_would_read_differently(monkeypatch, name, value):
+    """A relative value (or a `~` halt value) would name a different file for Film Studio than for Muse (Muse refuses a relative data
+    dir and reads `MUSE_HALT_FILE` verbatim), so the resolver fails closed instead of exporting a mismatched halt."""
+    other = "MUSE_HALT_FILE" if name == "MUSE_DATA_DIR" else "MUSE_DATA_DIR"
+    monkeypatch.delenv(other, raising=False)
+    monkeypatch.setenv(name, value)
+    monkeypatch.setattr(film_paths, "_under_pytest", lambda: False)
+    with pytest.raises(ValueError, match="absolute"):
+        machine_muse_halt_file()
+
 # ---- (b) exclusion for the whole operation ---------------------------------------------------------------------------
 def _lock_source(tmp_path: Path) -> Path:
     src = _make_source(tmp_path)

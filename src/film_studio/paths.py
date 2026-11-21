@@ -64,6 +64,12 @@ def default_afp_state_dir() -> Path:
 
 def muse_data_dir() -> Path:
     r"""Muse secrets and runtime state: `MUSE_DATA_DIR`, else `%LOCALAPPDATA%\FilmStudio\muse-data`."""
+    raw = os.environ.get("MUSE_DATA_DIR", "").strip()
+    if raw:  # same rule as Muse's `resolve_data_dir`: expand `~`, then absolute or refuse (never the cwd)
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            raise ValueError(f"MUSE_DATA_DIR must be an absolute path (got {raw!r}); refusing to resolve against the cwd")
+        return require_test_owned(path)
     return _resolve("MUSE_DATA_DIR", default_muse_data_dir())
 
 
@@ -77,5 +83,8 @@ def machine_muse_halt_file() -> Path:
     `MUSE_HALT_FILE` if set, else `<MUSE_DATA_DIR>/muse_halt.json`. The AFP CLI exports it so every child process
     (lane, runtime tree, broker) inherits the same value. Guarded by `require_test_owned`; nothing is created."""
     raw = os.environ.get("MUSE_HALT_FILE", "").strip()
-    path = Path(raw).expanduser() if raw else muse_data_dir() / "muse_halt.json"
+    if raw and not Path(raw).is_absolute():  # Muse reads the variable verbatim (no `~` expansion): only an absolute
+        raise ValueError(  # value means the same file to both, so anything else is refused
+            f"MUSE_HALT_FILE must be an absolute path (got {raw!r}); refusing to resolve against the cwd")
+    path = Path(raw) if raw else muse_data_dir() / "muse_halt.json"
     return require_test_owned(path).absolute().resolve(strict=False)
