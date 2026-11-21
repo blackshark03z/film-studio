@@ -39,7 +39,9 @@ def test_default_location_uses_state_dir_then_home(monkeypatch, tmp_path):
     monkeypatch.setenv("AFP_STATE_DIR", str(tmp_path / "state"))
     assert H.halt_path() == tmp_path / "state" / "production_halt.json"
     monkeypatch.delenv("AFP_STATE_DIR")
-    assert H.halt_path() == Path.home() / ".afp" / "production_halt.json"
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # the home dir stays inside the test root (step 5 guard)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert H.halt_path() == tmp_path / "home" / ".afp" / "production_halt.json"
 
 
 def test_set_read_and_first_halt_is_kept(tmp_path):
