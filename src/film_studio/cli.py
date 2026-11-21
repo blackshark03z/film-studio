@@ -29,7 +29,7 @@ def _help_text(prog: str) -> str:
         "                 (`muse prepare|dispatch|ingest` stays the afp-film handoff)\n"
         "  test [--fast] [-k EXPR]\n"
         "                 both suites, sequential, with the production-file canary (tools/run_all_tests.py)\n"
-        "  runtime        runtime tree check/build (not available until M3 step 6)\n\n"
+        "  runtime        runtime tree build/check (M3 plan section 8)\n\n"
         f"All other subcommands are the afp-film ones (`{prog} <subcommand> --help`); their list follows.\n\n"
     )
 
