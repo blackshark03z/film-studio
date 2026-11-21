@@ -63,16 +63,32 @@ def test_paths_use_env_and_defaults(monkeypatch, tmp_path):
     monkeypatch.delenv("MUSE_DATA_DIR")
     monkeypatch.delenv("AFP_STATE_DIR")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # the home dir stays inside the test root (step 5 guard)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     assert paths.muse_data_dir() == tmp_path / "local" / "FilmStudio" / "muse-data"
     assert paths.afp_state_dir() == Path.home() / ".afp"
+    assert Path.home() == tmp_path / "home"
 
 
 # --- cli -------------------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("sub,step", [("test", "5"), ("runtime", "6")])
+@pytest.mark.parametrize("sub,step", [("runtime", "6")])
 def test_unavailable_subcommands_exit_2(capsys, sub, step):
     assert cli.main([sub]) == 2
     assert f"not available until M3 step {step}" in capsys.readouterr().err
+
+
+def test_test_subcommand_runs_the_runner_from_repo_root(monkeypatch):
+    calls = []
+
+    class Done:
+        returncode = 3
+
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)) or Done())
+    assert cli.main(["test", "--fast", "-k", "halt"]) == 3
+    cmd, kw = calls[0]
+    assert cmd == [sys.executable, str(REPO / "tools" / "run_all_tests.py"), "--fast", "-k", "halt"]
+    assert Path(kw["cwd"]) == REPO
 
 
 def test_help_lists_new_subcommands_and_defers_to_afp(capsys, monkeypatch):

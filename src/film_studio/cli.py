@@ -12,7 +12,7 @@ from pathlib import Path
 # `afp-film muse prepare|dispatch|ingest` is the existing browser-assisted handoff in film_pipeline.cli and keeps
 # working; any other `muse` argument goes to the Muse CLI.
 _LEGACY_MUSE_VERBS = frozenset({"prepare", "dispatch", "ingest"})
-_NOT_AVAILABLE = {"test": "5", "runtime": "6"}
+_NOT_AVAILABLE = {"runtime": "6"}
 
 
 def _repo_root() -> Path:
@@ -25,7 +25,8 @@ def _help_text(prog: str) -> str:
         "Studio subcommands (new in M3):\n"
         "  muse <args>    run the Muse CLI (python -m muse_studio.cli <args>) from the dev tree\n"
         "                 (`muse prepare|dispatch|ingest` stays the afp-film handoff)\n"
-        "  test           the sequential test runner (not available until M3 step 5)\n"
+        "  test [--fast] [-k EXPR]\n"
+        "                 both suites, sequential, with the production-file canary (tools/run_all_tests.py)\n"
         "  runtime        runtime tree check/build (not available until M3 step 6)\n\n"
         f"All other subcommands are the afp-film ones (`{prog} <subcommand> --help`); their list follows.\n\n"
     )
@@ -47,6 +48,12 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] in _NOT_AVAILABLE:
         print(f"{prog} {args[0]}: not available until M3 step {_NOT_AVAILABLE[args[0]]}", file=sys.stderr)
         return 2
+    if args and args[0] == "test":
+        runner = _repo_root() / "tools" / "run_all_tests.py"
+        if not runner.is_file():
+            print(f"{prog} test: {runner} not found (the test runner lives in the dev tree)", file=sys.stderr)
+            return 2
+        return subprocess.run([sys.executable, str(runner), *args[1:]], cwd=str(_repo_root())).returncode
     if args and args[0] == "muse" and not (len(args) > 1 and args[1] in _LEGACY_MUSE_VERBS):
         proc = subprocess.run([sys.executable, "-m", "muse_studio.cli", *args[1:]], cwd=str(_repo_root()))
         return proc.returncode
