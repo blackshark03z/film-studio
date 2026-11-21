@@ -5,6 +5,7 @@ broker logic lives here.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -38,6 +39,13 @@ def _film_pipeline_main(argv: list[str]) -> int:
     return film_pipeline_main(argv)
 
 
+def _export_machine_halt_file() -> None:
+    """One absolute `MUSE_HALT_FILE` per machine: every child of this process (Muse CLI, lanes, broker) inherits it."""
+    from film_studio.paths import machine_muse_halt_file
+
+    os.environ["MUSE_HALT_FILE"] = str(machine_muse_halt_file())
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     prog = Path(sys.argv[0]).stem or "studio"
@@ -48,12 +56,17 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] in _NOT_AVAILABLE:
         print(f"{prog} {args[0]}: not available until M3 step {_NOT_AVAILABLE[args[0]]}", file=sys.stderr)
         return 2
+    if args and args[0] == "data":
+        from film_studio.data_migrate import main as data_main
+
+        return data_main(args[1:])
     if args and args[0] == "test":
         runner = _repo_root() / "tools" / "run_all_tests.py"
         if not runner.is_file():
             print(f"{prog} test: {runner} not found (the test runner lives in the dev tree)", file=sys.stderr)
             return 2
         return subprocess.run([sys.executable, str(runner), *args[1:]], cwd=str(_repo_root())).returncode
+    _export_machine_halt_file()
     if args and args[0] == "muse" and not (len(args) > 1 and args[1] in _LEGACY_MUSE_VERBS):
         proc = subprocess.run([sys.executable, "-m", "muse_studio.cli", *args[1:]], cwd=str(_repo_root()))
         return proc.returncode

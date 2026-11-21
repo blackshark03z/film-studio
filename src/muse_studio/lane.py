@@ -19,6 +19,7 @@ try:
     from . import _runtime_bootstrap  # must stay the first statement: verifies the runtime tree before core imports
 except ImportError:
     import _runtime_bootstrap  # dual-import fallback (script run / muse_studio dir on sys.path)
+_runtime_bootstrap.require_data_marker()  # exit 7 RUNTIME_DATA_NOT_MIGRATED before core.config creates anything
 
 import argparse
 import json

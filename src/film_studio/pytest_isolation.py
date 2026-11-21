@@ -9,7 +9,9 @@ time, before any conftest or test module is collected:
 3. wraps `subprocess.Popen.__init__`: whatever `env` a test passes (`None`, `{}`, a scrubbed dict), the child gets the
    root and the five paths, overriding any value that points outside the root;
 4. keeps `pytest`'s `tmp_path` and `tempfile` inside the root (a path from `tmp_path` is "owned" by the test);
-5. an autouse fixture repoints the per-test paths (AFP state + halt, Muse halt, leases) and resets the in-memory halt of
+5. writes the test marker `MIGRATED_FROM.json` (`{"test": true}`) into the session `MUSE_DATA_DIR` (M3 Pre-send gate H1);
+   a test that needs the missing-marker case removes it from its own data dir;
+6. an autouse fixture repoints the per-test paths (AFP state + halt, Muse halt, leases) and resets the in-memory halt of
    both Muse module identities (`core.send_halt`, `muse_studio.core.send_halt`) when they are imported.
 
 `film_studio.paths.require_test_owned` (and its Muse copy) then refuse every resolved path outside the root.
@@ -112,6 +114,8 @@ def _create_root() -> tuple[Path, dict[str, Path]]:
     for p in paths.values():
         (p if p.suffix == "" else p.parent).mkdir(parents=True, exist_ok=True)
     (root / "tmp").mkdir(exist_ok=True)
+    # M3 Pre-send gate H1: pool_runner and lane exit 7 without `<MUSE_DATA_DIR>/MIGRATED_FROM.json`; tests get a marker.
+    (paths["MUSE_DATA_DIR"] / "MIGRATED_FROM.json").write_text('{"test": true}', encoding="utf-8")
     atexit.register(shutil.rmtree, str(root), True)
     return root, paths
 
