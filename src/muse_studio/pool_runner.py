@@ -9,6 +9,11 @@ Lanes: `--lane <id>` (or an open `<project_dir>/lane.json`) restricts the run to
 without a lane every account leased by a live lane is skipped (see `python -m muse_studio.lane`).
 """
 
+try:
+    from . import _runtime_bootstrap  # must stay the first statement: verifies the runtime tree before core imports
+except ImportError:
+    import _runtime_bootstrap  # dual-import fallback (script run / muse_studio dir on sys.path)
+
 import argparse
 import json
 import sys
@@ -179,6 +184,7 @@ def _halted_exit(res) -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    _runtime_bootstrap.recheck_import_origins()  # after all imports, before the first account is read
     engine = _build_engine(args)
     if getattr(engine, "lane", None) is not None:
         send_halt.set_lane_id(engine.lane.lane_id)

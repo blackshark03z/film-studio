@@ -1,0 +1,156 @@
+"""Runtime-tree verification inside a Muse process (M3 plan section 8). Stdlib only.
+
+Imported as the first statement of `pool_runner.py`, `cli.py` and `lane.py`, before `core.config` or
+`AccountManager` is imported. It must not import `muse_studio.core`, `film_studio` or `film_pipeline`. It also loads
+as the top-level module `_runtime_bootstrap` under Muse's dual-import fallback; running under both names is
+idempotent.
+
+  STUDIO_RUNTIME_MANIFEST set          verify the tree, interpreter and import origins against the manifest.
+  unset and STUDIO_LANE_MODE=1         refuse (a lane process needs a runtime manifest).
+  both unset                           no-op (dev, standalone, tests).
+
+Intended: with STUDIO_LANE_MODE=1 and no manifest, every `muse_studio.cli` command exits 7 at import, including
+read-only ones (qc-audit, assemble, srt-audit, ...). A lane process never runs outside a verified runtime tree.
+
+A refusal prints `<TOKEN>: <reason>` on stderr and exits with EXIT_RUNTIME_REFUSED. The source hash algorithm is
+duplicated from `film_studio.runtime` (a test asserts both give the same hash); keep the two in lockstep.
+"""
+import hashlib
+import json
+import os
+import platform
+import subprocess
+import sys
+from pathlib import Path
+
+EXIT_RUNTIME_REFUSED = 7
+MANIFEST_ENV = "STUDIO_RUNTIME_MANIFEST"
+LANE_MODE_ENV = "STUDIO_LANE_MODE"
+TOKEN_MISMATCH = "RUNTIME_MANIFEST_MISMATCH"
+TOKEN_LANE_NO_MANIFEST = "RUNTIME_LANE_NO_MANIFEST"
+TOKEN_LANE_RUN_POOL_REFUSED = "RUNTIME_LANE_RUN_POOL_REFUSED"
+
+_ORIGIN_NAMES = ("muse_studio", "core", "film_pipeline", "film_studio", "_runtime_bootstrap")
+_MISSING = "<missing>"
+_TREE = Path(__file__).resolve().parents[2]  # <tree>/src/muse_studio/_runtime_bootstrap.py
+_active = False
+
+
+def lane_mode() -> bool:
+    return os.environ.get(LANE_MODE_ENV) == "1"
+
+
+def refuse(token: str, reason: str) -> None:
+    sys.stderr.write(f"{token}: {reason}\n")
+    sys.stderr.flush()
+    raise SystemExit(EXIT_RUNTIME_REFUSED)
+
+
+def _tracked_files(tree: Path, commit: str) -> list:
+    out = subprocess.run(
+        ["git", "-C", str(tree), "ls-tree", "-r", "-z", "--full-tree", commit, "--",
+         "src/", "pyproject.toml", "constraints/"],
+        check=True, capture_output=True,
+    ).stdout
+    paths = []
+    for rec in out.split(b"\0"):
+        if not rec:
+            continue
+        meta, _, name = rec.partition(b"\t")
+        if meta.split()[1:2] != [b"blob"]:
+            continue
+        paths.append(name.decode("utf-8"))
+    return sorted(paths)
+
+
+def source_sha256(tree: Path, commit: str) -> str:
+    """sha256 over sorted (path, file sha256) of the tracked files of `commit`; bytes come from the working tree."""
+    tree = Path(tree)
+    digest = hashlib.sha256()
+    for rel in _tracked_files(tree, commit):
+        try:
+            file_hash = hashlib.sha256((tree / rel).read_bytes()).hexdigest()
+        except OSError:
+            file_hash = _MISSING
+        digest.update(rel.encode("utf-8") + b"\0" + file_hash.encode("ascii") + b"\n")
+    return digest.hexdigest()
+
+
+def _norm(p) -> str:
+    return os.path.normcase(os.path.abspath(str(p)))
+
+
+def origin_problems(tree: Path) -> list:
+    """Modules of ours already in sys.modules whose file lies outside `tree`."""
+    root = Path(tree).resolve()
+    problems = []
+    for name, mod in list(sys.modules.items()):
+        if name.split(".")[0] not in _ORIGIN_NAMES:
+            continue
+        locations = []
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file:
+            locations.append(mod_file)
+        else:
+            locations.extend(list(getattr(mod, "__path__", None) or []))
+        for loc in locations:
+            try:
+                inside = Path(loc).resolve().is_relative_to(root)
+            except (OSError, ValueError):
+                inside = False
+            if not inside:
+                problems.append(f"{name} loaded from {loc}")
+    return problems
+
+
+def _load_manifest() -> dict:
+    path = os.environ.get(MANIFEST_ENV, "")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError) as exc:
+        refuse(TOKEN_MISMATCH, f"cannot read manifest {path!r}: {exc}")
+    if not isinstance(manifest, dict):
+        refuse(TOKEN_MISMATCH, f"manifest {path!r} is not a JSON object")
+    return manifest
+
+
+def _verify_manifest() -> None:
+    manifest = _load_manifest()
+    commit = manifest.get("commit")
+    if not isinstance(commit, str) or not commit:
+        refuse(TOKEN_MISMATCH, "manifest has no commit")
+    if "tree" in manifest and _norm(manifest["tree"]) != _norm(_TREE):
+        refuse(TOKEN_MISMATCH, f"code runs from {_TREE}, manifest tree is {manifest['tree']}")
+    try:
+        actual = source_sha256(_TREE, commit)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        refuse(TOKEN_MISMATCH, f"cannot compute source_sha256 of {_TREE} at {commit}: {exc}")
+    if actual != manifest.get("source_sha256"):
+        refuse(TOKEN_MISMATCH, f"source_sha256 {actual} != manifest {manifest.get('source_sha256')}")
+    if _norm(sys.executable) != _norm(manifest.get("python_executable") or ""):
+        refuse(TOKEN_MISMATCH, f"interpreter {sys.executable} != manifest {manifest.get('python_executable')}")
+    if platform.python_version() != manifest.get("python_version"):
+        refuse(TOKEN_MISMATCH, f"python {platform.python_version()} != manifest {manifest.get('python_version')}")
+    recheck_import_origins(_force=True)
+
+
+def recheck_import_origins(_force: bool = False) -> None:
+    """Re-run the import-origin check; call it again after the entry point's imports. No-op outside a manifest run."""
+    if not (_active or _force):
+        return
+    problems = origin_problems(_TREE)
+    if problems:
+        refuse(TOKEN_MISMATCH, "import origin outside the runtime tree " + str(_TREE) + ": " + "; ".join(problems))
+
+
+def _bootstrap() -> None:
+    global _active
+    if os.environ.get(MANIFEST_ENV) is not None:
+        _verify_manifest()
+        _active = True
+    elif lane_mode():
+        refuse(TOKEN_LANE_NO_MANIFEST, f"{LANE_MODE_ENV}=1 requires {MANIFEST_ENV}")
+
+
+_bootstrap()
