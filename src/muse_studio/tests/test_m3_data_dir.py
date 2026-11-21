@@ -16,7 +16,7 @@ SRC_DIR = Path(__file__).resolve().parents[2]  # the dir that holds the `muse_st
 CODE_TREE = Path(__file__).resolve().parents[1]
 
 _CLEARED = ("MUSE_DATA_DIR", "MUSE_HALT_FILE", "MUSE_LEASES_FILE", "AFP_STATE_DIR", "AFP_HALT_FILE",
-            "STUDIO_LANE_MODE", "STUDIO_RUNTIME_MANIFEST", "PYTEST_CURRENT_TEST")
+            "STUDIO_LANE_MODE", "STUDIO_RUNTIME_MANIFEST", "PYTEST_CURRENT_TEST", "MUSE_TEST_DATA_DIR")
 
 
 def _run(code: str, tmp_path: Path, **env_over):
@@ -174,3 +174,76 @@ def test_leaked_lane_mode_env_does_not_refuse_the_muse_suite(tmp_path):
     assert res.returncode != 7, out[-2000:]
     assert "RUNTIME_" not in out, out[-2000:]
     assert res.returncode == 0 and "1 passed" in out, out[-2000:]
+
+
+def _snapshot(d: Path) -> dict:
+    return {str(p.relative_to(d)): (hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None)
+            for p in sorted(d.rglob("*"))}
+
+
+def _pytest_lane_leases(tmp_path: Path, **env_over):
+    env = {k: v for k, v in os.environ.items() if k not in _CLEARED}
+    env.update({"PYTHONPATH": os.pathsep.join([str(CODE_TREE), str(SRC_DIR)]), "PYTHONIOENCODING": "utf-8",
+                "PYTHONDONTWRITEBYTECODE": "1", "AFP_STATE_DIR": str(tmp_path / "afp"),
+                "LOCALAPPDATA": str(tmp_path / "localappdata"), "TEMP": str(tmp_path), "TMP": str(tmp_path)})
+    env.update(env_over)
+    target = str(CODE_TREE / "tests" / "test_lane_leases.py")
+    return subprocess.run([sys.executable, "-m", "pytest", target, "-q", "-p", "no:cacheprovider", "--tb=short"],
+                          cwd=str(CODE_TREE), env=env, capture_output=True, text=True, timeout=300)
+
+
+def _sentinel_dir(tmp_path: Path) -> Path:
+    d = tmp_path / "preset_data"
+    d.mkdir()
+    (d / "accounts.json").write_text(json.dumps({"sentinel": True}), encoding="utf-8")
+    return d
+
+
+def test_preset_muse_data_dir_is_ignored_by_the_suite_and_left_untouched(tmp_path):
+    d = _sentinel_dir(tmp_path)
+    before = _snapshot(d)
+    res = _pytest_lane_leases(tmp_path, MUSE_DATA_DIR=str(d))
+    out = res.stdout + res.stderr
+    assert res.returncode == 0 and "passed" in out, out[-2000:]
+    assert _snapshot(d) == before
+    for name in ("output", "profiles", "projects"):
+        assert not (d / name).exists()
+
+
+def test_muse_test_data_dir_holding_real_state_is_refused(tmp_path):
+    d = _sentinel_dir(tmp_path)
+    before = _snapshot(d)
+    res = _pytest_lane_leases(tmp_path, MUSE_TEST_DATA_DIR=str(d))
+    assert res.returncode != 0, (res.stdout + res.stderr)[-2000:]
+    assert _snapshot(d) == before
+    for name in ("output", "profiles", "projects"):
+        assert not (d / name).exists()
+
+
+def test_relative_muse_data_dir_raises(tmp_path):
+    from muse_studio.core.data_dir import resolve_data_dir
+
+    for rel in ("data", "./data", "..\data"):
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("MUSE_DATA_DIR", rel)
+            with pytest.raises(ValueError, match="MUSE_DATA_DIR"):
+                resolve_data_dir()
+
+
+def test_tilde_muse_data_dir_expands_to_home(monkeypatch, tmp_path):
+    from muse_studio.core.data_dir import resolve_data_dir
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("MUSE_DATA_DIR", "~/x")
+    assert resolve_data_dir() == tmp_path / "x"
+
+
+def test_relative_localappdata_default_raises(monkeypatch):
+    from muse_studio.core.data_dir import default_data_dir, resolve_data_dir
+
+    monkeypatch.delenv("MUSE_DATA_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", "relative_local")
+    for fn in (default_data_dir, resolve_data_dir):
+        with pytest.raises(ValueError, match="LOCALAPPDATA"):
+            fn()

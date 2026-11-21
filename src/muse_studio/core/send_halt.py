@@ -90,7 +90,7 @@ def _guard_not_production(path: Path, source: str) -> Path:
 
 def _project_halt_path(project_dir: Any) -> Path:
     """The project's own halt copy, through the same guard as every other path (a `project_dir` that is the real
-    `muse_studio/data` or `~/.afp` would otherwise read, write or unlink the production halt under pytest)."""
+    `<MUSE_DATA_DIR>` or `~/.afp` would otherwise read, write or unlink the production halt under pytest)."""
     return _guard_not_production(Path(project_dir) / HALT_FILE, "project_dir")
 
 

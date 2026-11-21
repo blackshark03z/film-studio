@@ -11,7 +11,7 @@ Muse production lanes: persistent per-lane account leases (one Antigravity chat 
 Every subcommand prints ONE JSON object on stdout. Exit 0 on success; `open` exits 2 when no account is granted;
 exit 3 on a lane/project binding conflict (`LANE_ID_IN_USE`, `PROJECT_IN_USE`): a lane is bound to its project at
 first open, a project belongs to one live lane, and `renew`/`close --project P` refuse a lane bound elsewhere.
-Registry: `muse_studio/data/lane_leases.json` (env `MUSE_LEASES_FILE` overrides; `--simulate` without the env
+Registry: `<MUSE_DATA_DIR>/lane_leases.json` (env `MUSE_LEASES_FILE` overrides; `--simulate` without the env
 uses a temp registry and grants `sim_acc_XX` ids, never touching the real one).
 """
 
