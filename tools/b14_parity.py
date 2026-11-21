@@ -10,7 +10,7 @@ outcome because M3 has no production mapper), every attempt (`batch` ordinal, `s
 clip sha256), the send attempt count and the quarantine decision per file. Per batch: sha256 of the normalized receipt
 JSON, of the render fingerprints and of the result zip members. Plus the ledger record sequence.
 
-Normalization: each `batch_id` becomes `BATCH-<ordinal>` (creation order = round, then batch index), also inside the
+Normalization: each `request_id` (its hash embeds the batch_id) becomes `REQ(<ordinal>/<shot>)`; each `batch_id` becomes `BATCH-<ordinal>` (creation order = round, then batch index), also inside the
 receipt JSON BEFORE its sha256 is taken; the random per-run pool prefix, timestamps, absolute paths and epoch/duration
 fields are stripped.
 
@@ -58,10 +58,18 @@ class Normalizer:
     def __init__(self, batch_ids):
         keyed = sorted({b for b in batch_ids}, key=lambda b: tuple(int(x) for x in BATCH_ID_RE.fullmatch(b).groups()))
         self.ordinal = {b: f"BATCH-{i:02d}" for i, b in enumerate(keyed, 1)}
+        self.request_ids: dict = {}  # request_id (sha256 over batch_id, shot, prompt, image) -> stable label
+
+    def add_request(self, request_id: Any, label: str, key: Any) -> None:
+        if isinstance(request_id, str) and request_id:
+            self.request_ids[request_id] = f"REQ({label}/{key})"
 
     def text(self, value: str) -> str:
         value = BATCH_ID_RE.sub(lambda m: self.ordinal.get(m.group(0), "BATCH-?"), value)
         value = POOL_PREFIX_RE.sub("POOL-X", value)
+        for rid, token in self.request_ids.items():
+            if rid in value:
+                value = value.replace(rid, token)
         value = TS_RE.sub("<TS>", value)
         return ABS_PATH_RE.sub(lambda m: "<PATH>/" + re.split(r"[\\/]", m.group(0).rstrip("\\/"))[-1], value)
 
@@ -135,6 +143,15 @@ def normalize_run(run_dir: Path, stdout_file: "Path | None" = None, data_clips: 
     ids |= {m.group(0) for m in BATCH_ID_RE.finditer(blob)}
     norm = Normalizer(ids)
 
+    # request_id embeds the run-specific batch_id in its hash, so map each one to REQ(<batch ordinal>/<shot or kf id>)
+    for bid in sorted(norm.ordinal, key=lambda b: norm.ordinal[b]):
+        pre = _read_json(batches_dir / bid / f"{bid}_manifest.json")
+        if isinstance(pre, dict):
+            for group in ("shots", "keyframes"):
+                for item in pre.get(group) or []:
+                    if isinstance(item, dict):
+                        norm.add_request(item.get("request_id"), norm.ordinal[bid], item.get("shot_id") or item.get("kf_id"))
+
     batches: dict = {}
     attempts: dict = {}
     clip_files: dict = {}
@@ -171,7 +188,7 @@ def normalize_run(run_dir: Path, stdout_file: "Path | None" = None, data_clips: 
             for shot in manifest.get("shots", []):
                 item = receipt_by_slot.get(shot.get("slot_id"), {})
                 attempts.setdefault(shot["shot_id"], []).append({
-                    "batch": label, "slot_id": shot.get("slot_id"), "request_id": shot.get("request_id"),
+                    "batch": label, "slot_id": shot.get("slot_id"), "request_id": norm.text(str(shot.get("request_id"))),
                     "receipt_status": item.get("status") or ("failed" if shot["shot_id"] in failed_by_shot else None),
                     "clip_sha256": item.get("sha256")})
         else:

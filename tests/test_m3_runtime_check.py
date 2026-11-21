@@ -228,13 +228,14 @@ def _load_parity():
 def _fake_run(root: Path, prefix: str, clip_bytes: bytes = b"clip-a", leak_ts: str = "2026-11-21T10:00:00") -> Path:
     """A one-batch run directory shaped like the pool_runner output (see the B14 baseline)."""
     bid = f"POOL_{prefix}_R01_B01"
+    rid = hashlib.sha256(f"{bid}:S01".encode()).hexdigest()  # like the real one, it embeds the batch id
     bdir = root / "BATCHES_V2" / bid
     (bdir / "verified_clips").mkdir(parents=True)
     (bdir / f"{bid}_manifest.json").write_text(json.dumps({
-        "batch_id": bid, "shots": [{"slot_id": "shot_01", "shot_id": "S01", "request_id": "r" * 64}]}), encoding="utf-8")
+        "batch_id": bid, "shots": [{"slot_id": "shot_01", "shot_id": "S01", "request_id": rid}]}), encoding="utf-8")
     (bdir / "verified_clips" / "shot_01.mp4").write_bytes(clip_bytes)
     receipt = {"batch_id": bid, "failed_shots": [], "created_at": leak_ts, "shots": [
-        {"slot_id": "shot_01", "shot_id": "S01", "output_file": "shot_01.mp4", "status": "ok",
+        {"slot_id": "shot_01", "shot_id": "S01", "request_id": rid, "output_file": "shot_01.mp4", "status": "ok",
          "sha256": hashlib.sha256(clip_bytes).hexdigest()}]}
     (bdir / "verified_clips" / "batch_receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
     with zipfile.ZipFile(bdir / f"{bid}_result.zip", "w") as zf:
@@ -265,17 +266,28 @@ def test_parity_detects_a_changed_clip_hash(tmp_path):
     assert parity.main([str(a), str(b)]) == 1
 
 
-def test_parity_detects_a_changed_request_id_and_send_count(tmp_path):
+def test_parity_detects_a_missing_request_id_and_a_changed_send_count(tmp_path):
     parity = _load_parity()
     a = _fake_run(tmp_path / "a", "2611211633191528a6")
     b = _fake_run(tmp_path / "b", "2611221044050123ff")
     mf = next((b / "BATCHES_V2").rglob("*_manifest.json"))
-    mf.write_text(mf.read_text(encoding="utf-8").replace("r" * 64, "q" * 64), encoding="utf-8")
+    data = json.loads(mf.read_text(encoding="utf-8"))
+    del data["shots"][0]["request_id"]
+    mf.write_text(json.dumps(data), encoding="utf-8")
     out = json.loads((b / "run_stdout.json").read_text(encoding="utf-8"))
     out["sends_by_shot"]["S01"] = 2
     (b / "run_stdout.json").write_text(json.dumps(out), encoding="utf-8")
     diff = parity.compare(parity.normalize_run(a), parity.normalize_run(b))
     assert any("request_id" in line for line in diff) and any("send_attempts" in line for line in diff)
+
+
+def test_parity_request_ids_that_embed_the_batch_id_normalize_equal(tmp_path):
+    parity = _load_parity()
+    a = _fake_run(tmp_path / "a", "2611211633191528a6")
+    b = _fake_run(tmp_path / "b", "2611221044050123ff")
+    norm_a, norm_b = parity.normalize_run(a), parity.normalize_run(b)
+    assert norm_a["children"]["S01"]["attempts"][0]["request_id"] == "REQ(BATCH-01/S01)"
+    assert parity.compare(norm_a, norm_b) == []
 
 
 def test_parity_receipt_hash_is_taken_after_id_normalization(tmp_path):
