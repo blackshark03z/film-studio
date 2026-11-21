@@ -17,7 +17,9 @@ Guarded entry points (all exit 7 in lane mode where stated):
                    `RUNTIME_LANE_ENTRY_REFUSED: <script>`, exit 7); they run as `python scripts/x.py`, where the
                    package import does not resolve
 
-  STUDIO_RUNTIME_MANIFEST set          verify the tree, interpreter and import origins against the manifest.
+  STUDIO_RUNTIME_MANIFEST set          verify against the manifest: tree path, source_sha256, no untracked importable
+                                       file in src/ or constraints/, interpreter path, version and exe sha256, and
+                                       the import origins (again after the entry point imports).
   unset and STUDIO_LANE_MODE=1         refuse (a lane process needs a runtime manifest).
   both unset                           no-op (dev, standalone, tests).
 
@@ -47,6 +49,7 @@ DATA_DIR_ENV = "MUSE_DATA_DIR"
 DATA_MARKER_NAME = "MIGRATED_FROM.json"
 
 _ORIGIN_NAMES = ("muse_studio", "core", "film_pipeline", "film_studio", "_runtime_bootstrap")
+_IMPORTABLE_SUFFIXES = (".py", ".pyd", ".dll")
 _MISSING = "<missing>"
 _TREE = Path(__file__).resolve().parents[2]  # <tree>/src/muse_studio/_runtime_bootstrap.py
 _active = False
@@ -128,6 +131,35 @@ def source_sha256(tree: Path, commit: str) -> str:
     return digest.hexdigest()
 
 
+def untracked_importables(tree: Path, commit: str) -> list:
+    """`.py/.pyd/.dll` files inside `src/` and `constraints/` that `commit` does not track (`__pycache__` excluded).
+    Same rule as `film_studio.runtime.untracked_importables`; keep the two in lockstep."""
+    tree = Path(tree)
+    tracked = set(_tracked_files(tree, commit))
+    found = []
+    for root in ("src", "constraints"):
+        base = tree / root
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in _IMPORTABLE_SUFFIXES:
+                continue
+            rel = path.relative_to(tree)
+            if "__pycache__" in rel.parts:
+                continue
+            if rel.as_posix() not in tracked:
+                found.append(rel.as_posix())
+    return sorted(found)
+
+
+def _sha256_file(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _norm(p) -> str:
     return os.path.normcase(os.path.abspath(str(p)))
 
@@ -184,6 +216,20 @@ def _verify_manifest() -> None:
         refuse(TOKEN_MISMATCH, f"interpreter {sys.executable} != manifest {manifest.get('python_executable')}")
     if platform.python_version() != manifest.get("python_version"):
         refuse(TOKEN_MISMATCH, f"python {platform.python_version()} != manifest {manifest.get('python_version')}")
+    want_exe_hash = manifest.get("python_exe_sha256")
+    if want_exe_hash:
+        try:
+            have_exe_hash = _sha256_file(sys.executable)
+        except OSError as exc:
+            refuse(TOKEN_MISMATCH, f"cannot hash interpreter {sys.executable}: {exc}")
+        if have_exe_hash != want_exe_hash:
+            refuse(TOKEN_MISMATCH, f"interpreter {sys.executable} sha256 differs from the manifest")
+    try:
+        extra = untracked_importables(_TREE, commit)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        refuse(TOKEN_MISMATCH, f"cannot list untracked importables of {_TREE}: {exc}")
+    if extra:
+        refuse(TOKEN_MISMATCH, f"untracked importable file(s) in the runtime tree {_TREE}: " + ", ".join(extra[:5]))
     recheck_import_origins(_force=True)
 
 

@@ -5,6 +5,8 @@ broker logic lives here.
 """
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import subprocess
 import sys
@@ -13,7 +15,7 @@ from pathlib import Path
 # `afp-film muse prepare|dispatch|ingest` is the existing browser-assisted handoff in film_pipeline.cli and keeps
 # working; any other `muse` argument goes to the Muse CLI.
 _LEGACY_MUSE_VERBS = frozenset({"prepare", "dispatch", "ingest"})
-_NOT_AVAILABLE = {"runtime": "6"}
+_NOT_AVAILABLE: dict[str, str] = {}
 
 
 def _repo_root() -> Path:
@@ -28,7 +30,9 @@ def _help_text(prog: str) -> str:
         "                 (`muse prepare|dispatch|ingest` stays the afp-film handoff)\n"
         "  test [--fast] [-k EXPR]\n"
         "                 both suites, sequential, with the production-file canary (tools/run_all_tests.py)\n"
-        "  runtime        runtime tree check/build (not available until M3 step 6)\n\n"
+        "  runtime        runtime tree build/check (M3 plan section 8)\n"
+        "  data migrate|rollback --source S --dest D\n"
+        "                 one-time Muse data move with sha256 checks (M3 plan section 1.4)\n\n"
         f"All other subcommands are the afp-film ones (`{prog} <subcommand> --help`); their list follows.\n\n"
     )
 
@@ -46,6 +50,33 @@ def _export_machine_halt_file() -> None:
     os.environ["MUSE_HALT_FILE"] = str(machine_muse_halt_file())
 
 
+def _runtime_main(prog: str, argv: list[str]) -> int:
+    from film_studio import runtime
+
+    parser = argparse.ArgumentParser(prog=f"{prog} runtime", description="Runtime tree build and check (M3 plan section 8).")
+    sub = parser.add_subparsers(dest="verb", required=True)
+    b = sub.add_parser("build", help="build the runtime for an annotated studio-rt-* tag")
+    b.add_argument("tag")
+    b.add_argument("--root", default=None, help=f"runtime root (env {runtime.RUNTIME_ROOT_ENV}, default {runtime.DEFAULT_RUNTIME_ROOT})")
+    b.add_argument("--repo", default=None, help="repository holding the tag (default: this checkout)")
+    b.add_argument("--browsers-from", default=None, help="copy this Playwright browsers dir instead of downloading Chromium")
+    c = sub.add_parser("check", help="verify a built runtime against its manifest (before spawn)")
+    c.add_argument("manifest")
+    c.add_argument("--manifest-sha256", default=None, help="the manifest hash recorded for the film/request")
+    args = parser.parse_args(argv)
+    if args.verb == "build":
+        try:
+            result = runtime.build(args.tag, root=args.root, repo=args.repo, browsers_from=args.browsers_from)
+        except runtime.RuntimeFault as exc:
+            print(json.dumps({"ok": False, "errors": [{"code": exc.code, "detail": exc.detail}]}))
+            return 1
+        print(json.dumps({"ok": True, **result}))
+        return 0
+    problems = runtime.check(args.manifest, args.manifest_sha256)
+    print(json.dumps({"ok": not problems, "errors": problems}))
+    return 1 if problems else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     prog = Path(sys.argv[0]).stem or "studio"
@@ -60,6 +91,8 @@ def main(argv: list[str] | None = None) -> int:
         from film_studio.data_migrate import main as data_main
 
         return data_main(args[1:])
+    if args and args[0] == "runtime":
+        return _runtime_main(prog, args[1:])
     if args and args[0] == "test":
         runner = _repo_root() / "tools" / "run_all_tests.py"
         if not runner.is_file():
