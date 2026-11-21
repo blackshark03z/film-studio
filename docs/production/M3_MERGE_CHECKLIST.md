@@ -74,3 +74,18 @@ B14 custody media (`*.mp4`, handoff `*.zip`) stays local under `_archive/m3_merg
 Coordinator, 2026-11-21: Step 4 gate met. Not pushed: origin is public, push held for the Owner. Carried: wheel ships
 `muse_studio/tests` (Step 8); invalid `\d` escape warning in `src/muse_studio/tests/test_m3_data_dir.py:226` (nit).
 Next: Step 5 (`STEP5_BRIEF.md`, branch `studio/m3-step5`).
+
+## Step 5: test unification and isolation (coordinator-verified 2026-11-21)
+
+| Item | Evidence | State |
+|---|---|---|
+| Commits | `studio/m3-step5` 77d5c962, 6bc4f739, 75e83001, review fixes f1317e9c; `step5/STEP5_REPORT.md` | done |
+| Isolation plugin | `film_studio.pytest_isolation` (addopts): test root + 5 path envs, Popen env rewrite, per-test subdirs; `require_test_owned` at every resolver (mapping in report) | done |
+| Runner | `tools/run_all_tests.py` / `studio test [--fast] [-k]`: lock, stat-only canary, lint (no os.system/spawn/exec in tests), AFP then Muse, `timing` marker excluded by `--fast` | done |
+| Codex review | REVISE (3 High: cwd-relative escape, absolute account_id, MUSE_TEST_DATA_DIR inside production; 2 Medium: canary fallback, unreadable canary) -> all fixed in f1317e9c -> ACCEPT | done |
+| Full run (f1317e9c) | AFP 2847 passed, 205 skipped, 2 known environmental failures; Muse 437 passed; `--fast` AFP 157, Muse 165; canary unchanged | done |
+| Negative drill | scratch clone `D:\m3tmp_s5\drill`: AFP 21/21 guards fired; Muse 18 fired, 3 covered by guards at import | done |
+| Merge into `studio/m3-merge` | 6fe62e1d | done, local only |
+
+Coordinator, 2026-11-21: Step 5 gate met. Not pushed (origin public). Accepted residual: `delete_account` removes the
+account record before `get_profile_dir` raises (only under a test root). Next: Step 6 (runtime tag, data move, H1).
