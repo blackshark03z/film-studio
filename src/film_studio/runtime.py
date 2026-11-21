@@ -1,4 +1,4 @@
-"""Runtime-tree fingerprint helpers (M3 plan section 8). Stdlib only; `build` and `check` arrive in step 6.
+"""Runtime-tree fingerprint, build, check and lane-launch helpers (M3 plan section 8). Stdlib only.
 
 The hashing algorithm is duplicated in `muse_studio/_runtime_bootstrap.py` (that module may not import this
 package); a test asserts both give the same hash on the same tree. Keep the two in lockstep.
@@ -6,7 +6,12 @@ package); a test asserts both give the same hash on the same tree. Keep the two 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 SOURCE_ROOTS = ("src", "pyproject.toml", "constraints")
@@ -63,3 +68,466 @@ def untracked_importables(tree: Path, commit: str) -> list[str]:
             if posix not in tracked:
                 found.append(posix)
     return sorted(found)
+
+
+# --- runtime build / check / launch (M3 step 6b) ----------------------------------------------------------------
+
+RUNTIME_ROOT_ENV = "STUDIO_RUNTIME_ROOT"
+DEFAULT_RUNTIME_ROOT = r"C:\film-work\_rt"
+PINNED_PYTHON = "3.11"
+MANIFEST_SCHEMA = 1
+MANIFEST_SUFFIX = ".runtime_manifest.json"
+MANIFEST_HASH_SUFFIX = ".runtime_manifest.sha256"
+TAG_RE = re.compile(r"^studio-rt-[A-Za-z0-9][A-Za-z0-9.]*(-[A-Za-z0-9.]+)*$")
+_OUR_TOP_LEVEL = ("film_studio", "film_pipeline", "muse_studio")
+_OUR_DIST_NAMES = ("film-studio", "film-pipeline", "muse-studio")
+_BROWSER_EXE_NAMES = ("chrome-headless-shell.exe", "chrome.exe", "chrome-headless-shell", "chrome")
+# Names that must never exist in a runtime tree (the data side lives in MUSE_DATA_DIR).
+_FORBIDDEN_DIRS = ("profiles",)
+_FORBIDDEN_FILE_RE = re.compile(
+    r"^(\.env(\..*)?|accounts\.json.*|muse_halt\.json.*|lane_leases\.json.*|cookies?(\.json|\.sqlite|\.txt)?|"
+    r"storage_state.*\.json)$", re.IGNORECASE)
+# Scanner rules that are noise on the AFP side of the repo (explained elsewhere); any other hit in the runtime scope fails.
+_SCANNER_NOISE_RULES = ("content-credential-assignment", "large-media")
+_SCOPE_PREFIXES = ("src/", "constraints/", "config/", "pyproject.toml")
+# Environment a lane child may inherit from its supervisor (never PYTHONPATH, PYTHONHOME, STUDIO_*, ...).
+_ENV_PASSTHROUGH = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "USERPROFILE",
+                    "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "HOME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
+_LANE_PATH_ENV = ("MUSE_DATA_DIR", "MUSE_HALT_FILE", "MUSE_LEASES_FILE", "AFP_STATE_DIR")
+
+
+class RuntimeFault(Exception):
+    """A runtime build/check/launch refusal. `code` is a stable token, `detail` a short reason."""
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(f"{code}: {detail}")
+        self.code, self.detail = code, detail
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def runtime_root(root: "str | Path | None" = None) -> Path:
+    raw = str(root) if root else os.environ.get(RUNTIME_ROOT_ENV, "").strip() or DEFAULT_RUNTIME_ROOT
+    return Path(raw)
+
+
+def layout(root: Path, tag: str) -> dict:
+    root = Path(root)
+    return {"tree": root / tag, "venv": root / f"{tag}.venv", "browsers": root / f"{tag}.browsers",
+            "manifest": root / f"{tag}{MANIFEST_SUFFIX}", "manifest_sha256": root / f"{tag}{MANIFEST_HASH_SUFFIX}"}
+
+
+def venv_python(venv: Path) -> Path:
+    return Path(venv) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def _git(tree: "Path | str", *args: str, check: bool = True) -> str:
+    proc = subprocess.run(["git", "-C", str(tree), *args], capture_output=True, text=True, encoding="utf-8")
+    if check and proc.returncode != 0:
+        raise RuntimeFault("RUNTIME_GIT_FAILED", f"git {' '.join(args)}: {proc.stderr.strip()[:200]}")
+    return proc.stdout.strip()
+
+
+_FREEZE_SCRIPT = (
+    "import importlib.metadata as m, sys, sysconfig\n"
+    "rows = sorted({(d.metadata['Name'] or '').lower().replace('_', '-') + '==' + (d.version or '') "
+    "for d in m.distributions() if d.metadata['Name']})\n"
+    "sys.stdout.write('\\n'.join(rows) + '\\n#SITE\\n' + sysconfig.get_paths()['purelib'])\n"
+)
+_INTERP_SCRIPT = (
+    "import json, platform, sys\n"
+    "print(json.dumps({'version': platform.python_version(), 'executable': sys.executable, "
+    "'base_executable': getattr(sys, '_base_executable', sys.executable)}))\n"
+)
+
+
+def _clean_child_env() -> dict:
+    env = {k: os.environ[k] for k in _ENV_PASSTHROUGH if os.environ.get(k)}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def venv_freeze(venv: Path) -> tuple:
+    """(sorted `name==version` lines of the venv, its site-packages dir). Same content as `pip freeze` for the pinned
+    dependencies, without needing pip in a uv-made venv."""
+    py = venv_python(venv)
+    proc = subprocess.run([str(py), "-I", "-c", _FREEZE_SCRIPT], capture_output=True, text=True, encoding="utf-8",
+                          env=_clean_child_env())
+    if proc.returncode != 0:
+        raise RuntimeFault("RUNTIME_VENV_UNREADABLE", f"cannot list the venv packages: {proc.stderr.strip()[:200]}")
+    body, _, site = proc.stdout.partition("\n#SITE\n")
+    return [ln for ln in body.split("\n") if ln], Path(site.strip())
+
+
+def venv_fingerprint(freeze_lines: list) -> str:
+    return hashlib.sha256(("\n".join(sorted(freeze_lines)) + "\n").encode("utf-8")).hexdigest()
+
+
+def venv_foreign_problems(freeze_lines: list, site_packages: Path) -> list:
+    """Our own code must not be installed in the runtime venv: no distribution, no editable hook, no copy."""
+    problems = []
+    for line in freeze_lines:
+        if line.split("==")[0] in _OUR_DIST_NAMES:
+            problems.append(f"distribution {line} is installed in the venv")
+    if site_packages.is_dir():
+        for child in sorted(site_packages.iterdir()):
+            low = child.name.lower()
+            stem = low.split(".")[0].split("-")[0]
+            if stem in _OUR_TOP_LEVEL:
+                problems.append(f"{child.name} sits in site-packages")
+            elif low.startswith("__editable__") or low.endswith(".egg-link"):
+                problems.append(f"{child.name} is an editable hook in site-packages")
+    return sorted(set(problems))
+
+
+def interpreter_info(venv: Path) -> dict:
+    py = venv_python(venv)
+    proc = subprocess.run([str(py), "-I", "-c", _INTERP_SCRIPT], capture_output=True, text=True, encoding="utf-8",
+                          env=_clean_child_env())
+    if proc.returncode != 0:
+        raise RuntimeFault("RUNTIME_INTERPRETER", f"cannot run {py}: {proc.stderr.strip()[:200]}")
+    return json.loads(proc.stdout)
+
+
+def browser_executables(browsers: Path) -> dict:
+    """{relative posix path: sha256} of the bundled Chromium executables under a Playwright browsers dir."""
+    found = {}
+    browsers = Path(browsers)
+    for top in sorted(browsers.glob("chromium*-*")):
+        for path in top.rglob("*"):
+            if path.is_file() and path.name in _BROWSER_EXE_NAMES and len(path.relative_to(top).parts) <= 2:
+                found[path.relative_to(browsers).as_posix()] = sha256_file(path)
+    return found
+
+
+def tree_forbidden_problems(tree: Path) -> list:
+    """No data dir, `.env`, cookie, accounts, halt or lease file anywhere in the runtime tree."""
+    problems = []
+    tree = Path(tree)
+    for dirpath, dirnames, filenames in os.walk(tree):
+        rel_dir = Path(dirpath).relative_to(tree)
+        if ".git" in dirnames:
+            dirnames.remove(".git")
+        for d in dirnames:
+            if d in _FORBIDDEN_DIRS or (d == "data" and not rel_dir.parts):
+                problems.append((rel_dir / d).as_posix())
+        for name in filenames:
+            if _FORBIDDEN_FILE_RE.match(name):
+                problems.append((rel_dir / name).as_posix())
+    return sorted(problems)
+
+
+def scanner_problems(tree: Path) -> tuple:
+    """Run the repo's own secret scanner over the tree. Returns (problems, summary). A hit of a non-noise rule inside the
+    runtime scope (src, constraints, config, pyproject) is a problem; noise-rule hits are counted, not failed."""
+    tree = Path(tree)
+    scanner = tree / "tools" / "secret_scan.py"
+    if not scanner.is_file():
+        return [f"{scanner} not found"], {}
+    allow = tree / "tools" / "secret_scan_allow.txt"
+    cmd = [sys.executable, str(scanner), "--tree", str(tree)] + (["--allow", str(allow)] if allow.is_file() else [])
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode not in (0, 1):
+        return [f"scanner failed (exit {proc.returncode}): {proc.stderr.strip()[:160]}"], {}
+    problems, noise, total = [], 0, 0
+    for line in proc.stdout.splitlines():
+        parts = [p.strip() for p in line.split(" | ")]
+        if len(parts) < 4 or parts[1] != "tree":
+            continue
+        total += 1
+        path, rule = parts[0], parts[2]
+        in_scope = path.startswith(_SCOPE_PREFIXES) and "/tests/" not in path
+        if rule in _SCANNER_NOISE_RULES or not in_scope:
+            noise += 1
+        else:
+            problems.append(f"{path} [{rule}]")
+    return problems, {"hits_total": total, "hits_not_failed": noise, "hits_failed": len(problems)}
+
+
+def _manifest_dict(path: Path) -> dict:
+    try:
+        manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeFault("RUNTIME_MANIFEST_UNREADABLE", f"cannot read {path}: {exc}")
+    if not isinstance(manifest, dict):
+        raise RuntimeFault("RUNTIME_MANIFEST_UNREADABLE", f"{path} is not a JSON object")
+    return manifest
+
+
+_NEEDED_FIELDS = ("tag", "tag_object_id", "commit", "root_tree_id", "tree", "venv", "source_sha256", "python_executable",
+                  "python_version", "python_exe_sha256", "venv_fingerprint", "browsers", "browser_revision",
+                  "browser_exe_sha256", "browser_executables")
+
+
+def check(manifest_path: "Path | str", expected_manifest_sha256: "str | None" = None) -> list:
+    """Section 8 "before spawn" checks. Returns a list of `{"code", "detail"}` problems (empty = pass); a mismatch never
+    raises. The manifest hash is compared with `expected_manifest_sha256`, else with the sidecar written at build."""
+    manifest_path = Path(manifest_path)
+    problems: list = []
+
+    def bad(code: str, detail: str) -> None:
+        problems.append({"code": code, "detail": detail})
+
+    try:
+        manifest = _manifest_dict(manifest_path)
+    except RuntimeFault as exc:
+        return [{"code": exc.code, "detail": exc.detail}]
+    actual_hash = sha256_file(manifest_path)
+    expected = expected_manifest_sha256
+    if not expected:
+        sidecar = manifest_path.with_name(manifest_path.name[: -len(".json")] + ".sha256")
+        expected = sidecar.read_text(encoding="utf-8").split()[0] if sidecar.is_file() else None
+    if not expected:
+        bad("RUNTIME_MANIFEST_HASH", "no recorded manifest sha256 (pass --manifest-sha256 or keep the build sidecar)")
+    elif actual_hash != expected.lower():
+        bad("RUNTIME_MANIFEST_HASH", f"manifest sha256 {actual_hash} != recorded {expected}")
+
+    missing = [k for k in _NEEDED_FIELDS if not manifest.get(k)]
+    if missing:
+        bad("RUNTIME_MANIFEST_INCOMPLETE", "manifest lacks " + ", ".join(missing))
+        return problems
+    tree, venv = Path(manifest["tree"]), Path(manifest["venv"])
+    commit, tag = manifest["commit"], manifest["tag"]
+
+    if not (tree / ".git").exists():
+        bad("RUNTIME_TREE_MISSING", f"{tree} is not a git worktree")
+        return problems
+    tag_id = _git(tree, "rev-parse", "--verify", "-q", f"refs/tags/{tag}", check=False)
+    if tag_id != manifest["tag_object_id"]:
+        bad("RUNTIME_TAG_MOVED", f"tag {tag} is {tag_id or '<absent>'}, manifest has {manifest['tag_object_id']}")
+    if _git(tree, "rev-parse", "--verify", "-q", f"refs/tags/{tag}^{{commit}}", check=False) != commit:
+        bad("RUNTIME_COMMIT_MISMATCH", f"tag {tag} does not point at commit {commit}")
+    head = _git(tree, "rev-parse", "HEAD", check=False)
+    if head != commit:
+        bad("RUNTIME_COMMIT_MISMATCH", f"worktree HEAD {head} != manifest commit {commit}")
+    if _git(tree, "rev-parse", f"{commit}^{{tree}}", check=False) != manifest["root_tree_id"]:
+        bad("RUNTIME_COMMIT_MISMATCH", "root tree id differs from the manifest")
+    dirty = _git(tree, "status", "--porcelain", "--untracked-files=all", check=False)
+    if dirty:
+        bad("RUNTIME_TREE_DIRTY",
+            f"{len(dirty.splitlines())} changed or untracked path(s), first: {dirty.splitlines()[0][:120]}")
+    try:
+        if source_sha256(tree, commit) != manifest["source_sha256"]:
+            bad("RUNTIME_SOURCE_HASH", "source_sha256 of the tree differs from the manifest")
+        extra = untracked_importables(tree, commit)
+        if extra:
+            bad("RUNTIME_UNTRACKED_IMPORTABLE", "untracked importable file(s): " + ", ".join(extra[:5]))
+    except (OSError, subprocess.CalledProcessError) as exc:
+        bad("RUNTIME_SOURCE_HASH", f"cannot hash the tree: {exc}")
+
+    py = venv_python(venv)
+    if os.path.normcase(str(py)) != os.path.normcase(manifest["python_executable"]):
+        bad("RUNTIME_INTERPRETER", f"manifest interpreter {manifest['python_executable']} is not the venv python {py}")
+    if not py.is_file():
+        bad("RUNTIME_INTERPRETER", f"{py} does not exist")
+    else:
+        if sha256_file(py) != manifest["python_exe_sha256"]:
+            bad("RUNTIME_INTERPRETER", "venv interpreter executable sha256 differs from the manifest")
+        try:
+            info = interpreter_info(venv)
+        except RuntimeFault as exc:
+            bad(exc.code, exc.detail)
+        else:
+            if info["version"] != manifest["python_version"]:
+                bad("RUNTIME_INTERPRETER", f"python {info['version']} != manifest {manifest['python_version']}")
+            base_hash = manifest.get("python_base_exe_sha256")
+            base_exe = Path(info["base_executable"])
+            if base_hash and (not base_exe.is_file() or sha256_file(base_exe) != base_hash):
+                bad("RUNTIME_INTERPRETER", "base interpreter executable differs from the manifest")
+            try:
+                lines, site = venv_freeze(venv)
+            except RuntimeFault as exc:
+                bad(exc.code, exc.detail)
+            else:
+                if venv_fingerprint(lines) != manifest["venv_fingerprint"]:
+                    bad("RUNTIME_VENV_FINGERPRINT", "venv package set differs from the manifest")
+                for problem in venv_foreign_problems(lines, site):
+                    bad("RUNTIME_VENV_FOREIGN_CODE", problem)
+
+    browsers = Path(manifest["browsers"])
+    try:
+        current = browser_executables(browsers) if browsers.is_dir() else {}
+    except OSError as exc:
+        current = {}
+        bad("RUNTIME_BROWSER", f"cannot read {browsers}: {exc}")
+    if not current:
+        bad("RUNTIME_BROWSER", f"no Chromium executable under {browsers}")
+    elif current != manifest["browser_executables"]:
+        bad("RUNTIME_BROWSER", "browser executable set or sha256 differs from the manifest")
+    return problems
+
+
+def _pool_args(args: "list | tuple") -> list:
+    out = []
+    for arg in args:
+        if not isinstance(arg, str) or not arg or "\0" in arg or "\n" in arg or "\r" in arg:
+            raise RuntimeFault("RUNTIME_LAUNCH_ARGS", f"refused argument {arg!r}")
+        if arg in ("-c", "-m") or (arg[:1] == "-" and arg[1:2] in ("c", "m") and not arg.startswith("--") and len(arg) > 2):
+            raise RuntimeFault("RUNTIME_LAUNCH_ARGS", f"refused interpreter-style argument {arg!r}")
+        if arg.lower().endswith((".py", ".pyw", ".pyc", ".pyz", ".zip")):
+            raise RuntimeFault("RUNTIME_LAUNCH_ARGS", f"refused script-like argument {arg!r}")
+        out.append(arg)
+    return out
+
+
+def build_lane_argv(manifest: "Path | str | dict", pool_runner_args: "list | tuple", environ: "dict | None" = None,
+                    manifest_path: "Path | str | None" = None) -> tuple:
+    """(argv, env, cwd) for one lane child: always `[<venv python>, "-m", "muse_studio.pool_runner", *args]`, started in
+    the runtime tree with `PYTHONPATH=<tree>/src`. No free command: `-c`, a second `-m` and script paths are refused.
+    The child env is a scrubbed copy of the supervisor env plus the lane variables; the four data/state paths must be
+    set and absolute and are taken from `environ` (default `os.environ`)."""
+    environ = os.environ if environ is None else environ
+    if isinstance(manifest, dict):
+        data = manifest
+        if manifest_path is None:
+            raise RuntimeFault("RUNTIME_LAUNCH_ARGS", "a manifest dict needs manifest_path")
+    else:
+        manifest_path = Path(manifest)
+        data = _manifest_dict(manifest_path)
+    if not all(data.get(k) for k in ("tree", "venv", "python_executable", "browsers")):
+        raise RuntimeFault("RUNTIME_MANIFEST_INCOMPLETE", "manifest lacks tree, venv, python_executable or browsers")
+    args = _pool_args(pool_runner_args)
+    env = {k: environ[k] for k in _ENV_PASSTHROUGH if environ.get(k)}
+    for name in _LANE_PATH_ENV:
+        value = (environ.get(name) or "").strip()
+        if not value or not os.path.isabs(value):
+            raise RuntimeFault("RUNTIME_LAUNCH_ENV", f"{name} must be set to an absolute path (got {value!r})")
+        env[name] = value
+    env.update({
+        "PYTHONPATH": str(Path(data["tree"]) / "src"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "STUDIO_RUNTIME_MANIFEST": str(Path(manifest_path).resolve()),
+        "STUDIO_LANE_MODE": "1",
+        "PLAYWRIGHT_BROWSERS_PATH": str(data["browsers"]),
+    })
+    argv = [str(data["python_executable"]), "-m", "muse_studio.pool_runner", *args]
+    return argv, env, str(data["tree"])
+
+
+def _run(cmd: list, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
+
+
+_LAUNCH_SCRIPT = (
+    "from playwright.sync_api import sync_playwright\n"
+    "with sync_playwright() as p:\n"
+    "    b = p.chromium.launch(headless=True, args=['--host-resolver-rules=MAP * ~NOTFOUND'])\n"
+    "    pg = b.new_page(); pg.goto('about:blank'); print(b.version); b.close()\n"
+)
+
+
+def build(tag: str, root: "Path | str | None" = None, repo: "Path | str | None" = None,
+          browsers_from: "Path | str | None" = None) -> dict:
+    """Build the runtime for an existing annotated tag under `root`; returns a short summary of the manifest. Never
+    reuses an existing tree, venv or browsers dir (a tag is never re-made: use a new tag name). The output of a failed
+    build stays in place for inspection; the tag is retired by hand."""
+    if not TAG_RE.match(tag or ""):
+        raise RuntimeFault("RUNTIME_BUILD_TAG", f"{tag!r} is not a studio-rt-<...> tag name")
+    root = runtime_root(root).resolve()
+    repo = Path(repo).resolve() if repo else Path(__file__).resolve().parents[2]
+    top = Path(_git(repo, "rev-parse", "--show-toplevel")).resolve()
+    paths = layout(root, tag)
+    if root == top or top in root.parents or root in top.parents:
+        raise RuntimeFault("RUNTIME_BUILD_DEV_TREE", f"runtime root {root} overlaps the dev tree {top}")
+    if _git(top, "status", "--porcelain", "--untracked-files=no"):
+        raise RuntimeFault("RUNTIME_BUILD_DIRTY", f"dev tree {top} has uncommitted tracked changes; commit or restore first")
+    if _git(top, "cat-file", "-t", f"refs/tags/{tag}", check=False) != "tag":
+        raise RuntimeFault("RUNTIME_BUILD_TAG", f"{tag} is missing or is not an annotated tag in {top}")
+    tag_object = _git(top, "rev-parse", f"refs/tags/{tag}")
+    commit = _git(top, "rev-parse", f"refs/tags/{tag}^{{commit}}")
+    for key in ("tree", "venv", "browsers", "manifest"):
+        if paths[key].exists():
+            raise RuntimeFault("RUNTIME_BUILD_EXISTS", f"{paths[key]} exists; a runtime is never re-made, use a new tag")
+    root.mkdir(parents=True, exist_ok=True)
+
+    _git(top, "worktree", "add", "--detach", str(paths["tree"]), tag)
+    tree = paths["tree"]
+    if _git(tree, "rev-parse", "HEAD") != commit or _git(tree, "status", "--porcelain", "--untracked-files=all"):
+        raise RuntimeFault("RUNTIME_BUILD_DIRTY", "fresh worktree is not clean at the tag commit")
+    forbidden = tree_forbidden_problems(tree)
+    if forbidden:
+        raise RuntimeFault("RUNTIME_BUILD_SCANNER", "forbidden path(s) in the tree: " + ", ".join(forbidden[:5]))
+    scan_problems, scan_summary = scanner_problems(tree)
+    if scan_problems:
+        raise RuntimeFault("RUNTIME_BUILD_SCANNER", "scanner hit(s) in the runtime scope: " + "; ".join(scan_problems[:5]))
+
+    uv = shutil.which("uv")
+    if not uv:
+        raise RuntimeFault("RUNTIME_BUILD_TOOL", "uv is required to build the venv")
+    proc = _run([uv, "venv", "--python", PINNED_PYTHON, str(paths["venv"])])
+    if proc.returncode != 0:
+        raise RuntimeFault("RUNTIME_BUILD_VENV", f"uv venv failed: {proc.stderr.strip()[:200]}")
+    py = venv_python(paths["venv"])
+    proc = _run([uv, "pip", "install", "--python", str(py), "-r", str(tree / "constraints" / "runtime.txt")])
+    if proc.returncode != 0:
+        raise RuntimeFault("RUNTIME_BUILD_VENV", f"uv pip install failed: {proc.stderr.strip()[-300:]}")
+    lines, site = venv_freeze(paths["venv"])
+    foreign = venv_foreign_problems(lines, site)
+    if foreign:
+        raise RuntimeFault("RUNTIME_VENV_FOREIGN_CODE", "; ".join(foreign))
+    info = interpreter_info(paths["venv"])
+    if not info["version"].startswith(PINNED_PYTHON + "."):
+        raise RuntimeFault("RUNTIME_INTERPRETER", f"python {info['version']} is not the pinned {PINNED_PYTHON}")
+
+    if browsers_from:
+        src = Path(browsers_from)
+        if not src.is_dir():
+            raise RuntimeFault("RUNTIME_BROWSER", f"--browsers-from {src} is not a directory")
+        shutil.copytree(src, paths["browsers"])
+    else:
+        env = {**_clean_child_env(), "PLAYWRIGHT_BROWSERS_PATH": str(paths["browsers"])}
+        proc = _run([str(py), "-m", "playwright", "install", "chromium"], env=env)
+        if proc.returncode != 0:
+            raise RuntimeFault("RUNTIME_BROWSER", f"playwright install failed: {proc.stderr.strip()[-300:]}")
+    exes = browser_executables(paths["browsers"])
+    if not exes:
+        raise RuntimeFault("RUNTIME_BROWSER", f"no Chromium executable under {paths['browsers']}")
+    revisions = sorted({p.split("/")[0].rsplit("-", 1)[-1] for p in exes})
+    tmp_cwd = Path(os.environ.get("TEMP") or os.environ.get("TMP") or str(root))
+    proc = _run([str(py), "-I", "-c", _LAUNCH_SCRIPT], cwd=str(tmp_cwd), timeout=120,
+                env={**_clean_child_env(), "PLAYWRIGHT_BROWSERS_PATH": str(paths["browsers"])})
+    if proc.returncode != 0:
+        raise RuntimeFault("RUNTIME_BROWSER_LAUNCH",
+                           f"offline launch check failed: {(proc.stderr or proc.stdout).strip()[-300:]}")
+    browser_version = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "tag": tag,
+        "tag_object_id": tag_object,
+        "commit": commit,
+        "root_tree_id": _git(top, "rev-parse", f"{commit}^{{tree}}"),
+        "tree": str(tree),
+        "venv": str(paths["venv"]),
+        "browsers": str(paths["browsers"]),
+        "source_sha256": source_sha256(tree, commit),
+        "python_executable": str(py),
+        "python_version": info["version"],
+        "python_exe_sha256": sha256_file(py),
+        "python_base_executable": info["base_executable"],
+        "python_base_exe_sha256": sha256_file(Path(info["base_executable"])),
+        "venv_fingerprint": venv_fingerprint(lines),
+        "venv_package_count": len(lines),
+        "browser_revision": "+".join(revisions),
+        "browser_version": browser_version,
+        "browser_executables": exes,
+        "browser_exe_sha256": hashlib.sha256(
+            "\n".join(f"{k}\0{v}" for k, v in sorted(exes.items())).encode("utf-8")).hexdigest(),
+        "offline_launch_check": "ok",
+        "scanner": scan_summary,
+    }
+    paths["manifest"].write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    manifest_hash = sha256_file(paths["manifest"])
+    paths["manifest_sha256"].write_text(f"{manifest_hash} *{paths['manifest'].name}\n", encoding="utf-8")
+    problems = check(paths["manifest"], manifest_hash)
+    if problems:
+        raise RuntimeFault("RUNTIME_BUILD_SELFCHECK", "; ".join(f"{p['code']}: {p['detail']}" for p in problems[:3]))
+    return {"manifest": str(paths["manifest"]), "manifest_sha256": manifest_hash, **{k: manifest[k] for k in (
+        "tag", "tag_object_id", "commit", "source_sha256", "python_version", "venv_fingerprint", "browser_revision")}}

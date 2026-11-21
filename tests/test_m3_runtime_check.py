@@ -1,0 +1,298 @@
+"""M3 step 6b: `film_studio.runtime.check` mismatches, `build_lane_argv`, the `runtime` CLI verb and the B14 parity
+normalizer. Everything runs on scratch git trees under `tmp_path`; no venv build, no network, no real data."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from film_studio import cli, runtime
+from film_studio.runtime import RuntimeFault
+
+REPO = Path(__file__).resolve().parents[1]
+TAG = "studio-rt-unit-1"
+
+
+def _git(tree: Path, *args: str) -> str:
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(tree), *args],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _scratch(tmp_path: Path) -> tuple:
+    """A git tree with an annotated tag and a manifest (the venv/browser parts are placeholders)."""
+    tree = tmp_path / "rt" / TAG
+    (tree / "src" / "pkg").mkdir(parents=True)
+    (tree / "constraints").mkdir()
+    (tree / "src" / "pkg" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (tree / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    (tree / "constraints" / "runtime.txt").write_text("a==1\n", encoding="utf-8")
+    _git(tree, "init", "-q")
+    _git(tree, "add", "src", "pyproject.toml", "constraints")
+    _git(tree, "commit", "-q", "-m", "scratch")
+    _git(tree, "tag", "-a", TAG, "-m", "runtime")
+    commit = _git(tree, "rev-parse", "HEAD")
+    venv = tmp_path / "rt" / f"{TAG}.venv"
+    manifest = {
+        "schema": 1, "tag": TAG, "tag_object_id": _git(tree, "rev-parse", f"refs/tags/{TAG}"), "commit": commit,
+        "root_tree_id": _git(tree, "rev-parse", f"{commit}^{{tree}}"), "tree": str(tree), "venv": str(venv),
+        "browsers": str(tmp_path / "rt" / f"{TAG}.browsers"), "source_sha256": runtime.source_sha256(tree, commit),
+        "python_executable": str(runtime.venv_python(venv)), "python_version": "3.11.9", "python_exe_sha256": "0" * 64,
+        "venv_fingerprint": "1" * 64, "browser_revision": "1255", "browser_exe_sha256": "2" * 64,
+        "browser_executables": {"x": "3" * 64},
+    }
+    return tree, commit, manifest
+
+
+def _write(tmp_path: Path, manifest: dict, sidecar: bool = True) -> Path:
+    path = tmp_path / "rt" / (TAG + runtime.MANIFEST_SUFFIX)
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    if sidecar:
+        path.with_name(path.name[: -len(".json")] + ".sha256").write_text(runtime.sha256_file(path) + "\n", encoding="utf-8")
+    return path
+
+
+def _codes(manifest_path: Path) -> set:
+    return {p["code"] for p in runtime.check(manifest_path)}
+
+
+# --- check ----------------------------------------------------------------------------------------------------
+
+def test_check_clean_tree_has_no_tree_or_hash_problems(tmp_path):
+    _, _, manifest = _scratch(tmp_path)
+    codes = _codes(_write(tmp_path, manifest))
+    # the venv and browsers are placeholders here, so only those parts may complain
+    assert codes <= {"RUNTIME_INTERPRETER", "RUNTIME_BROWSER"}, codes
+
+
+def test_check_modified_tracked_file(tmp_path):
+    tree, _, manifest = _scratch(tmp_path)
+    path = _write(tmp_path, manifest)
+    (tree / "src" / "pkg" / "__init__.py").write_text("X = 2\n", encoding="utf-8")
+    assert {"RUNTIME_SOURCE_HASH", "RUNTIME_TREE_DIRTY"} <= _codes(path)
+
+
+def test_check_untracked_importable_file(tmp_path):
+    tree, _, manifest = _scratch(tmp_path)
+    path = _write(tmp_path, manifest)
+    (tree / "src" / "pkg" / "evil.py").write_text("print('x')\n", encoding="utf-8")
+    assert {"RUNTIME_UNTRACKED_IMPORTABLE", "RUNTIME_TREE_DIRTY"} <= _codes(path)
+    # an untracked non-importable file is only dirt
+    (tree / "src" / "pkg" / "evil.py").unlink()
+    (tree / "src" / "pkg" / "note.txt").write_text("n\n", encoding="utf-8")
+    assert "RUNTIME_UNTRACKED_IMPORTABLE" not in _codes(path)
+
+
+def test_check_moved_or_remade_tag(tmp_path):
+    tree, _, manifest = _scratch(tmp_path)
+    path = _write(tmp_path, manifest)
+    _git(tree, "tag", "-d", TAG)
+    _git(tree, "tag", "-a", TAG, "-m", "remade")  # same commit, new tag object
+    codes = _codes(path)
+    assert "RUNTIME_TAG_MOVED" in codes and "RUNTIME_COMMIT_MISMATCH" not in codes
+
+
+def test_check_head_moved(tmp_path):
+    tree, _, manifest = _scratch(tmp_path)
+    path = _write(tmp_path, manifest)
+    (tree / "src" / "pkg" / "__init__.py").write_text("X = 3\n", encoding="utf-8")
+    _git(tree, "commit", "-q", "-am", "next")
+    assert {"RUNTIME_COMMIT_MISMATCH", "RUNTIME_SOURCE_HASH"} <= _codes(path)
+
+
+def test_check_manifest_hash_sidecar(tmp_path):
+    _, _, manifest = _scratch(tmp_path)
+    path = _write(tmp_path, manifest)
+    path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    assert "RUNTIME_MANIFEST_HASH" in _codes(path)
+    assert "RUNTIME_MANIFEST_HASH" not in {p["code"] for p in runtime.check(path, runtime.sha256_file(path))}
+
+
+def test_check_manifest_without_recorded_hash(tmp_path):
+    _, _, manifest = _scratch(tmp_path)
+    assert "RUNTIME_MANIFEST_HASH" in _codes(_write(tmp_path, manifest, sidecar=False))
+
+
+def test_check_unreadable_and_incomplete_manifest(tmp_path):
+    (tmp_path / "rt").mkdir()
+    assert _codes(tmp_path / "rt" / "nope.json") == {"RUNTIME_MANIFEST_UNREADABLE"}
+    path = _write(tmp_path, {"schema": 1, "tag": TAG})
+    assert "RUNTIME_MANIFEST_INCOMPLETE" in _codes(path)
+
+
+def test_check_tree_missing(tmp_path):
+    _, _, manifest = _scratch(tmp_path)
+    manifest["tree"] = str(tmp_path / "gone")
+    assert "RUNTIME_TREE_MISSING" in _codes(_write(tmp_path, manifest))
+
+
+def test_venv_fingerprint_is_order_independent():
+    assert runtime.venv_fingerprint(["b==2", "a==1"]) == runtime.venv_fingerprint(["a==1", "b==2"])
+    assert runtime.venv_fingerprint(["a==1"]) != runtime.venv_fingerprint(["a==2"])
+
+
+def test_venv_foreign_code_is_reported(tmp_path):
+    site = tmp_path / "site-packages"
+    (site / "film_studio").mkdir(parents=True)
+    assert runtime.venv_foreign_problems(["requests==2.0"], site)
+    assert runtime.venv_foreign_problems(["film-studio==0.1"], tmp_path)
+    assert not runtime.venv_foreign_problems(["requests==2.0"], tmp_path)
+
+
+# --- build_lane_argv ------------------------------------------------------------------------------------------
+
+def _lane_env(tmp_path: Path) -> dict:
+    d = tmp_path / "lane"
+    return {"PATH": "p", "SYSTEMROOT": "s", "SECRET_TOKEN": "x", "PYTHONPATH": "evil", "MUSE_DATA_DIR": str(d / "data"),
+            "MUSE_HALT_FILE": str(d / "data" / "muse_halt.json"), "MUSE_LEASES_FILE": str(d / "data" / "lane_leases.json"),
+            "AFP_STATE_DIR": str(d / "afp")}
+
+
+def test_build_lane_argv_shape(tmp_path):
+    _, _, manifest = _scratch(tmp_path)
+    path = _write(tmp_path, manifest)
+    argv, env, cwd = runtime.build_lane_argv(path, ["videos", "C:/x/fixture", "--simulate"], _lane_env(tmp_path))
+    assert argv == [manifest["python_executable"], "-m", "muse_studio.pool_runner", "videos", "C:/x/fixture", "--simulate"]
+    assert cwd == manifest["tree"]
+    assert env["PYTHONPATH"] == str(Path(manifest["tree"]) / "src")
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1" and env["STUDIO_LANE_MODE"] == "1"
+    assert env["STUDIO_RUNTIME_MANIFEST"] == str(path.resolve())
+    assert env["PLAYWRIGHT_BROWSERS_PATH"] == manifest["browsers"]
+    for name in ("MUSE_DATA_DIR", "MUSE_HALT_FILE", "MUSE_LEASES_FILE", "AFP_STATE_DIR"):
+        assert env[name] == _lane_env(tmp_path)[name]
+    assert "SECRET_TOKEN" not in env  # scrubbed; the caller's PYTHONPATH never leaks through
+
+
+@pytest.mark.parametrize("bad", [["-c", "print(1)"], ["-m", "other"], ["-cprint(1)"], ["evil.py"], ["x.PYW"], ["a\nb"], [""], ["a\0b"]])
+def test_build_lane_argv_refuses_free_commands(tmp_path, bad):
+    _, _, manifest = _scratch(tmp_path)
+    with pytest.raises(RuntimeFault) as exc:
+        runtime.build_lane_argv(_write(tmp_path, manifest), bad, _lane_env(tmp_path))
+    assert exc.value.code == "RUNTIME_LAUNCH_ARGS"
+
+
+def test_build_lane_argv_requires_absolute_lane_paths(tmp_path):
+    _, _, manifest = _scratch(tmp_path)
+    path = _write(tmp_path, manifest)
+    for name in ("MUSE_DATA_DIR", "MUSE_HALT_FILE", "MUSE_LEASES_FILE", "AFP_STATE_DIR"):
+        env = _lane_env(tmp_path)
+        del env[name]
+        with pytest.raises(RuntimeFault) as exc:
+            runtime.build_lane_argv(path, ["videos", "x"], env)
+        assert exc.value.code == "RUNTIME_LAUNCH_ENV" and name in exc.value.detail
+        env[name] = "relative/path"
+        with pytest.raises(RuntimeFault):
+            runtime.build_lane_argv(path, ["videos", "x"], env)
+
+
+# --- CLI ------------------------------------------------------------------------------------------------------
+
+def test_cli_runtime_check_reports_json_and_exit_code(tmp_path, capsys):
+    tree, _, manifest = _scratch(tmp_path)
+    path = _write(tmp_path, manifest)
+    (tree / "src" / "pkg" / "__init__.py").write_text("X = 9\n", encoding="utf-8")
+    assert cli.main(["runtime", "check", str(path)]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False and any(e["code"] == "RUNTIME_SOURCE_HASH" for e in out["errors"])
+
+
+def test_cli_runtime_build_refuses_bad_tag(tmp_path, capsys):
+    assert cli.main(["runtime", "build", "not-a-runtime-tag", "--root", str(tmp_path / "rt")]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False and not (tmp_path / "rt").exists()
+
+
+def test_runtime_root_resolution(tmp_path, monkeypatch):
+    monkeypatch.delenv(runtime.RUNTIME_ROOT_ENV, raising=False)
+    assert runtime.runtime_root(None) == Path(runtime.DEFAULT_RUNTIME_ROOT)
+    monkeypatch.setenv(runtime.RUNTIME_ROOT_ENV, str(tmp_path))
+    assert runtime.runtime_root(None) == tmp_path
+    assert runtime.runtime_root(tmp_path / "x") == tmp_path / "x"
+
+
+# --- B14 parity normalizer ------------------------------------------------------------------------------------
+
+def _load_parity():
+    spec = importlib.util.spec_from_file_location("b14_parity", REPO / "tools" / "b14_parity.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["b14_parity"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _fake_run(root: Path, prefix: str, clip_bytes: bytes = b"clip-a", leak_ts: str = "2026-11-21T10:00:00") -> Path:
+    """A one-batch run directory shaped like the pool_runner output (see the B14 baseline)."""
+    bid = f"POOL_{prefix}_R01_B01"
+    bdir = root / "BATCHES_V2" / bid
+    (bdir / "verified_clips").mkdir(parents=True)
+    (bdir / f"{bid}_manifest.json").write_text(json.dumps({
+        "batch_id": bid, "shots": [{"slot_id": "shot_01", "shot_id": "S01", "request_id": "r" * 64}]}), encoding="utf-8")
+    (bdir / "verified_clips" / "shot_01.mp4").write_bytes(clip_bytes)
+    receipt = {"batch_id": bid, "failed_shots": [], "created_at": leak_ts, "shots": [
+        {"slot_id": "shot_01", "shot_id": "S01", "output_file": "shot_01.mp4", "status": "ok",
+         "sha256": hashlib.sha256(clip_bytes).hexdigest()}]}
+    (bdir / "verified_clips" / "batch_receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    with zipfile.ZipFile(bdir / f"{bid}_result.zip", "w") as zf:
+        zf.writestr("shot_01.mp4", clip_bytes)
+        zf.writestr("batch_receipt.json", json.dumps(receipt))
+    (bdir / "render_fingerprints.json").write_text(json.dumps({"batch_id": bid, "shots": {"S01": "f" * 64}}), encoding="utf-8")
+    stdout = {"status": "COMPLETE", "total_shots": 1, "passed_count": 1, "remaining_shot_ids": [],
+              "sends_by_shot": {"S01": 1}, "takes_by_shot": {"S01": 1}, "batch_errors": [],
+              "qc_audit_report": str(root / "qc.json")}
+    (root / "run_stdout.json").write_text(json.dumps(stdout), encoding="utf-8")
+    return root
+
+
+def test_parity_ignores_pool_prefix_timestamps_and_paths(tmp_path):
+    parity = _load_parity()
+    a = _fake_run(tmp_path / "a", "2611211633191528a6", leak_ts="2026-11-21T10:00:00")
+    b = _fake_run(tmp_path / "b", "2611221044050123ff", leak_ts="2026-11-22T11:11:11")
+    assert parity.compare(parity.normalize_run(a), parity.normalize_run(b)) == []
+    assert parity.main([str(a), str(b)]) == 0
+
+
+def test_parity_detects_a_changed_clip_hash(tmp_path):
+    parity = _load_parity()
+    a = _fake_run(tmp_path / "a", "2611211633191528a6")
+    b = _fake_run(tmp_path / "b", "2611221044050123ff", clip_bytes=b"clip-b")
+    diff = parity.compare(parity.normalize_run(a), parity.normalize_run(b))
+    assert diff and any("sha256" in line for line in diff)
+    assert parity.main([str(a), str(b)]) == 1
+
+
+def test_parity_detects_a_changed_request_id_and_send_count(tmp_path):
+    parity = _load_parity()
+    a = _fake_run(tmp_path / "a", "2611211633191528a6")
+    b = _fake_run(tmp_path / "b", "2611221044050123ff")
+    mf = next((b / "BATCHES_V2").rglob("*_manifest.json"))
+    mf.write_text(mf.read_text(encoding="utf-8").replace("r" * 64, "q" * 64), encoding="utf-8")
+    out = json.loads((b / "run_stdout.json").read_text(encoding="utf-8"))
+    out["sends_by_shot"]["S01"] = 2
+    (b / "run_stdout.json").write_text(json.dumps(out), encoding="utf-8")
+    diff = parity.compare(parity.normalize_run(a), parity.normalize_run(b))
+    assert any("request_id" in line for line in diff) and any("send_attempts" in line for line in diff)
+
+
+def test_parity_receipt_hash_is_taken_after_id_normalization(tmp_path):
+    parity = _load_parity()
+    n = parity.Normalizer(["POOL_aa_R01_B01"])
+    one = json.dumps({"batch_id": "POOL_aa_R01_B01", "x": 1}).encode()
+    two = json.dumps({"batch_id": "POOL_aa_R01_B01", "x": 1}).replace("aa", "bb").encode()
+    assert n.json_sha256(one) == parity.Normalizer(["POOL_bb_R01_B01"]).json_sha256(two)
+    assert n.json_sha256(one) != n.json_sha256(json.dumps({"batch_id": "POOL_aa_R01_B01", "x": 2}).encode())
+
+
+def test_parity_ordinals_follow_creation_order():
+    parity = _load_parity()
+    n = parity.Normalizer(["POOL_a_R02_B01", "POOL_a_R01_B02", "POOL_a_R01_B01", "POOL_a_R10_B01"])
+    assert [n.ordinal[k] for k in ("POOL_a_R01_B01", "POOL_a_R01_B02", "POOL_a_R02_B01", "POOL_a_R10_B01")] == ["BATCH-01", "BATCH-02", "BATCH-03", "BATCH-04"]
+
+
+def test_parity_unreadable_input_exits_2(tmp_path):
+    parity = _load_parity()
+    assert parity.main([str(tmp_path / "nope"), str(tmp_path / "nope2")]) == 2

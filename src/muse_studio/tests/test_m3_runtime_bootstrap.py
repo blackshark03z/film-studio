@@ -3,6 +3,7 @@
 Nothing here imports `core.config` or reads an account: lane-mode refusals happen before any `core` import, and the
 manifest tests run against a scratch tree that holds only the bootstrap file.
 """
+import hashlib
 import json
 import os
 import platform
@@ -281,6 +282,27 @@ def test_pycache_and_data_dir_do_not_change_the_hash(scratch):
     (tree / "src" / "muse_studio" / "output" / "clip.mp4").write_bytes(b"x")
     r = import_in_tree(tree, manifest)
     assert r.returncode == 0, r.stderr
+
+
+def test_untracked_importable_file_exits_7(scratch):
+    tree, commit = make_tree(scratch)
+    manifest = write_manifest(scratch, tree, commit)
+    (tree / "src" / "muse_studio" / "extra_mod.py").write_text("X = 1\n", encoding="utf-8")
+    r = import_in_tree(tree, manifest)
+    assert r.returncode == EXIT_REFUSED
+    assert r.stderr.startswith("RUNTIME_MANIFEST_MISMATCH:") and "untracked importable" in r.stderr
+    (tree / "src" / "muse_studio" / "extra_mod.py").unlink()
+    (tree / "src" / "muse_studio" / "notes.txt").write_text("n\n", encoding="utf-8")
+    assert import_in_tree(tree, manifest).returncode == 0
+
+
+def test_interpreter_exe_sha256_is_checked(scratch):
+    tree, commit = make_tree(scratch)
+    exe_hash = hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()
+    assert import_in_tree(tree, write_manifest(scratch, tree, commit, {"python_exe_sha256": exe_hash})).returncode == 0
+    r = import_in_tree(tree, write_manifest(scratch, tree, commit, {"python_exe_sha256": "0" * 64}))
+    assert r.returncode == EXIT_REFUSED
+    assert r.stderr.startswith("RUNTIME_MANIFEST_MISMATCH:") and "sha256" in r.stderr
 
 
 @pytest.mark.parametrize("override", [
