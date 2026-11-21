@@ -10,11 +10,20 @@ outcome because M3 has no production mapper), every attempt (`batch` ordinal, `s
 clip sha256), the send attempt count and the quarantine decision per file. Per batch: sha256 of the normalized receipt
 JSON, of the render fingerprints and of the result zip members. Plus the ledger record sequence.
 
-Normalization: each `request_id` (its hash embeds the batch_id) becomes `REQ(<ordinal>/<shot>)`; each `batch_id` becomes `BATCH-<ordinal>` (creation order = round, then batch index), also inside the
-receipt JSON BEFORE its sha256 is taken; the random per-run pool prefix, timestamps, absolute paths and epoch/duration
-fields are stripped.
+Normalization is deliberately narrow; anything it does not recognise stays verbatim and therefore shows as a diff:
+  - a `request_id` becomes `REQ(<batch ordinal>/<shot or kf id>)` ONLY when it equals the documented derivation
+    (`sha256(batch_id:shot_id:prompt_sha256:image_sha256)` for a shot, `sha256(batch_id:kf_id:prompt_sha256)` for a keyframe,
+    taken from that run's own manifest); any other value is kept as is;
+  - each `batch_id` becomes `BATCH-<ordinal>` (creation order = round, then batch index), also inside the receipt JSON BEFORE
+    its sha256 is taken; the run's own random pool prefix becomes `POOL-X`;
+  - only the listed volatile fields (VOLATILE_KEYS: timestamps, epochs, durations, pids, temp paths) have their VALUE replaced
+    by `<VOLATILE>`; the key stays, so a missing field is still a diff;
+  - `retry_at` is never removed: a wall time is rewritten to its offset from the nearest anchor timestamp of the same or an
+    enclosing record (`+<seconds>s`); with no anchor it is kept verbatim;
+  - a path is rewritten only when it starts with a known run root (the run dir, `--baseline-root`/`--run-root`, the run data
+    dir): the root becomes `<RUN_ROOT>`/`<DATA_ROOT>` and the rest is kept in full, so distinct targets stay distinct.
 
-  b14_parity.py BASELINE_DIR RUN_DIR [--baseline-stdout F] [--run-stdout F]
+  b14_parity.py BASELINE_DIR RUN_DIR [--baseline-stdout F] [--run-stdout F] [--baseline-root D]... [--run-root D]...
                 [--baseline-data-sha F] [--run-data-dir D] [--dump DIR]
 
 Exit 0 = identical after normalization; 1 = any difference (short diff on stdout); 2 = usage or unreadable input.
@@ -27,16 +36,23 @@ import json
 import re
 import sys
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 BATCH_ID_RE = re.compile(r"POOL_[0-9A-Za-z]+_R(\d+)_B(\d+)")
-POOL_PREFIX_RE = re.compile(r"POOL_[0-9]{8,}[0-9a-f]*")
+POOL_PREFIX_OF_RE = re.compile(r"POOL_([0-9A-Za-z]+)_R\d+_B\d+")
 TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
-ABS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'<>|]*")
-VOLATILE_KEY_RE = re.compile(r"(^|_)(epoch|at|ts|timestamp|time|created|started|finished|elapsed|age_min|duration_ms)$|_epoch$|_at$",
-                             re.IGNORECASE)
-RUN_ONLY_STDOUT_KEYS = ("qc_audit_report", "qc_strips_dir")  # absolute paths of the run dir
+# The ONLY fields whose value is replaced (exact key names, case-insensitive): timestamps, epochs, durations, pids, temp paths.
+VOLATILE_KEYS = frozenset({
+    "created_at", "updated_at", "started_at", "finished_at", "completed_at", "sent_at", "submitted_at", "last_seen_at",
+    "timestamp", "ts", "created", "started", "finished", "epoch", "created_epoch", "updated_epoch", "started_epoch",
+    "finished_epoch", "elapsed_s", "elapsed_ms", "age_min", "duration_ms", "pid", "ppid",
+    "tmp_dir", "tmpdir", "temp_dir", "tmp_path", "temp_path"})
+ANCHOR_KEYS = ("created_at", "updated_at", "started_at", "sent_at", "submitted_at", "timestamp", "ts", "epoch",
+               "created_epoch", "started_epoch")  # a wall time `retry_at` is measured from the first of these
+RELATIVE_KEYS = frozenset({"retry_at"})  # kept, never removed; a wall time becomes an offset
+VOLATILE_PLACEHOLDER = "<VOLATILE>"
 DISK_STATE_FILES = ("unconfirmed_submissions.json", "unconfirmed_keyframes.json")
 
 
@@ -52,32 +68,105 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-class Normalizer:
-    """Maps batch ids to ordinals and strips run-specific text."""
+def expected_request_id(batch_id: str, item: dict, group: str) -> "str | None":
+    """The documented request_id derivation (batch_packager): shot = sha256(batch:shot:prompt_sha:image_sha), keyframe =
+    sha256(batch:kf:prompt_sha). None when the manifest entry lacks an input."""
+    if group == "keyframes":
+        parts = (batch_id, item.get("kf_id"), item.get("prompt_sha256"))
+    else:
+        parts = (batch_id, item.get("shot_id"), item.get("prompt_sha256"), item.get("image_sha256"))
+    if any(not isinstance(x, str) or not x for x in parts):
+        return None
+    return sha256_bytes(":".join(parts).encode("utf-8"))
 
-    def __init__(self, batch_ids):
+
+def _wall_seconds(value: Any) -> "float | None":
+    """Seconds since the epoch for an ISO timestamp or an epoch number (seconds or milliseconds); None otherwise."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value / 1000.0 if value > 1e11 else float(value)
+    if isinstance(value, str) and TS_RE.fullmatch(value.strip()):
+        text = value.strip().replace(" ", "T", 1)
+        text = text[:-1] + "+00:00" if text.endswith("Z") else text
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+    return None
+
+
+class Normalizer:
+    """Maps batch ids to ordinals and rewrites ONLY what the module docstring lists; everything else stays verbatim."""
+
+    def __init__(self, batch_ids, roots=()):
         keyed = sorted({b for b in batch_ids}, key=lambda b: tuple(int(x) for x in BATCH_ID_RE.fullmatch(b).groups()))
         self.ordinal = {b: f"BATCH-{i:02d}" for i, b in enumerate(keyed, 1)}
-        self.request_ids: dict = {}  # request_id (sha256 over batch_id, shot, prompt, image) -> stable label
+        prefixes = {m.group(1) for b in keyed for m in [POOL_PREFIX_OF_RE.fullmatch(b)] if m}
+        self.pool_prefixes = sorted(prefixes, key=len, reverse=True)
+        self.request_ids: dict = {}  # VERIFIED request_id -> stable label
+        self.roots = self._compile_roots(roots)
 
-    def add_request(self, request_id: Any, label: str, key: Any) -> None:
-        if isinstance(request_id, str) and request_id:
+    @staticmethod
+    def _compile_roots(roots) -> list:
+        """(regex, label) per known root, longest first; separator style and case are not significant."""
+        out = []
+        for root, label in roots:
+            parts = [x for x in re.split(r"[\\/]+", str(root).rstrip("\\/")) if x]
+            if not parts:
+                continue
+            body = r"[\\/]+".join(re.escape(x) for x in parts)
+            rest = r"(?P<rest>(?:[\\/][^\s\"'<>|]*)?)"
+            out.append((len(body), re.compile(r"(?<![^\s\"'<>|=,;(\[{])" + body + rest + r"(?![^\\/\s\"'<>|])", re.IGNORECASE), label))
+        return [(rx, label) for _, rx, label in sorted(out, key=lambda t: -t[0])]
+
+    def add_request(self, request_id: Any, label: str, key: Any, expected: "str | None" = None) -> bool:
+        """Label `request_id` only if it equals `expected` (the documented derivation); otherwise leave it verbatim."""
+        if isinstance(request_id, str) and request_id and expected is not None and request_id == expected:
             self.request_ids[request_id] = f"REQ({label}/{key})"
+            return True
+        return False
+
+    def _under_roots(self, value: str) -> str:
+        for rx, label in self.roots:
+            value = rx.sub(lambda m: label + m.group("rest").replace("\\", "/"), value)
+        return value
 
     def text(self, value: str) -> str:
         value = BATCH_ID_RE.sub(lambda m: self.ordinal.get(m.group(0), "BATCH-?"), value)
-        value = POOL_PREFIX_RE.sub("POOL-X", value)
+        for prefix in self.pool_prefixes:
+            value = value.replace(f"POOL_{prefix}", "POOL-X")
         for rid, token in self.request_ids.items():
             if rid in value:
                 value = value.replace(rid, token)
-        value = TS_RE.sub("<TS>", value)
-        return ABS_PATH_RE.sub(lambda m: "<PATH>/" + re.split(r"[\\/]", m.group(0).rstrip("\\/"))[-1], value)
+        return self._under_roots(value)
 
-    def obj(self, value: Any) -> Any:
+    def _relative(self, value: Any, anchor: "float | None") -> Any:
+        seconds = _wall_seconds(value)
+        if seconds is None or anchor is None:
+            return self.obj(value, anchor)  # not a wall time, or nothing to measure from: kept (ids/roots still mapped)
+        return f"+{round(seconds - anchor)}s"
+
+    def obj(self, value: Any, anchor: "float | None" = None) -> Any:
         if isinstance(value, dict):
-            return {self.text(str(k)): self.obj(v) for k, v in value.items() if not VOLATILE_KEY_RE.search(str(k))}
+            for name in ANCHOR_KEYS:
+                found = next((v for k, v in value.items() if str(k).lower() == name), None)
+                if _wall_seconds(found) is not None:
+                    anchor = _wall_seconds(found)
+                    break
+            out = {}
+            for k, v in value.items():
+                low = str(k).lower()
+                if low in VOLATILE_KEYS:
+                    out[self.text(str(k))] = VOLATILE_PLACEHOLDER
+                elif low in RELATIVE_KEYS:
+                    out[self.text(str(k))] = self._relative(v, anchor)
+                else:
+                    out[self.text(str(k))] = self.obj(v, anchor)
+            return out
         if isinstance(value, list):
-            return [self.obj(v) for v in value]
+            return [self.obj(v, anchor) for v in value]
         if isinstance(value, str):
             return self.text(value)
         return value
@@ -132,7 +221,8 @@ def _afp_state(shot_id: str, passed: bool, sends: int, ledger_status: "str | Non
     return "NOT_SENT" if sends == 0 else "AMBIGUOUS"
 
 
-def normalize_run(run_dir: Path, stdout_file: "Path | None" = None, data_clips: "dict | None" = None) -> dict:
+def normalize_run(run_dir: Path, stdout_file: "Path | None" = None, data_clips: "dict | None" = None,
+                  run_roots=(), data_roots=()) -> dict:
     run_dir = Path(run_dir)
     stdout = _stdout_json(Path(stdout_file) if stdout_file else run_dir / "run_stdout.json")
     batches_dir = run_dir / "BATCHES_V2"
@@ -141,16 +231,20 @@ def normalize_run(run_dir: Path, stdout_file: "Path | None" = None, data_clips: 
     ids = {p.name for p in batches_dir.iterdir() if p.is_dir() and BATCH_ID_RE.fullmatch(p.name)} if batches_dir.is_dir() else set()
     blob = json.dumps(stdout) + json.dumps(ledgers)
     ids |= {m.group(0) for m in BATCH_ID_RE.finditer(blob)}
-    norm = Normalizer(ids)
+    roots = [(r, "<RUN_ROOT>") for r in (str(run_dir), str(run_dir.resolve()), *map(str, run_roots))]
+    roots += [(r, "<DATA_ROOT>") for r in map(str, data_roots)]
+    norm = Normalizer(ids, roots)
 
-    # request_id embeds the run-specific batch_id in its hash, so map each one to REQ(<batch ordinal>/<shot or kf id>)
+    # request_id embeds the run-specific batch_id in its hash: map it to REQ(<batch ordinal>/<shot or kf id>) only when it
+    # equals the documented derivation for this run; anything else stays verbatim (and shows as a diff)
     for bid in sorted(norm.ordinal, key=lambda b: norm.ordinal[b]):
         pre = _read_json(batches_dir / bid / f"{bid}_manifest.json")
         if isinstance(pre, dict):
             for group in ("shots", "keyframes"):
                 for item in pre.get(group) or []:
                     if isinstance(item, dict):
-                        norm.add_request(item.get("request_id"), norm.ordinal[bid], item.get("shot_id") or item.get("kf_id"))
+                        norm.add_request(item.get("request_id"), norm.ordinal[bid], item.get("shot_id") or item.get("kf_id"),
+                                         expected_request_id(bid, item, group))
 
     batches: dict = {}
     attempts: dict = {}
@@ -221,7 +315,7 @@ def normalize_run(run_dir: Path, stdout_file: "Path | None" = None, data_clips: 
             "attempts": attempts.get(shot_id, []),
         }
 
-    summary = {k: v for k, v in stdout.items() if k not in RUN_ONLY_STDOUT_KEYS + ("sends_by_shot", "takes_by_shot")}
+    summary = {k: v for k, v in stdout.items() if k not in ("sends_by_shot", "takes_by_shot")}
     ledger_seq = {name: [norm.obj(e) for e in (data or {}).get("entries", [])] if isinstance(data, dict) else norm.obj(data)
                   for name, data in sorted(ledgers.items())}
     return {
@@ -285,6 +379,8 @@ def main(argv: "list[str] | None" = None) -> int:
     ap.add_argument("run")
     ap.add_argument("--baseline-stdout", default=None)
     ap.add_argument("--run-stdout", default=None)
+    ap.add_argument("--baseline-root", action="append", default=[], help="a run root the BASELINE recorded in its paths (repeatable)")
+    ap.add_argument("--run-root", action="append", default=[], help="an extra run root of the RUN (repeatable)")
     ap.add_argument("--baseline-data-sha", default=None, help="sha256 list of the baseline data-dir files (clips)")
     ap.add_argument("--run-data-dir", default=None, help="MUSE_DATA_DIR of the run (its projects/*/clips are compared)")
     ap.add_argument("--dump", default=None, help="write both normalized records to this directory")
@@ -294,8 +390,10 @@ def main(argv: "list[str] | None" = None) -> int:
         if args.run_data_dir:
             sha_file = Path(args.baseline_data_sha) if args.baseline_data_sha else Path(args.baseline) / "clone_data_dir_new_files.sha256"
             base_clips, run_clips = clips_from_sha_file(sha_file), clips_from_data_dir(Path(args.run_data_dir))
-        a = normalize_run(Path(args.baseline), Path(args.baseline_stdout) if args.baseline_stdout else None, base_clips)
-        b = normalize_run(Path(args.run), Path(args.run_stdout) if args.run_stdout else None, run_clips)
+        a = normalize_run(Path(args.baseline), Path(args.baseline_stdout) if args.baseline_stdout else None, base_clips,
+                          args.baseline_root)
+        b = normalize_run(Path(args.run), Path(args.run_stdout) if args.run_stdout else None, run_clips, args.run_root,
+                          [args.run_data_dir] if args.run_data_dir else [])
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
         print(f"B14_PARITY_ERROR: {exc}", file=sys.stderr)
         return 2

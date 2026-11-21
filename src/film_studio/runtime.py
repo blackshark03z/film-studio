@@ -87,9 +87,6 @@ _FORBIDDEN_DIRS = ("profiles",)
 _FORBIDDEN_FILE_RE = re.compile(
     r"^(\.env(\..*)?|accounts\.json.*|muse_halt\.json.*|lane_leases\.json.*|cookies?(\.json|\.sqlite|\.txt)?|"
     r"storage_state.*\.json)$", re.IGNORECASE)
-# Scanner rules that are noise on the AFP side of the repo (explained elsewhere); any other hit in the runtime scope fails.
-_SCANNER_NOISE_RULES = ("content-credential-assignment", "large-media")
-_SCOPE_PREFIXES = ("src/", "constraints/", "config/", "pyproject.toml")
 # Environment a lane child may inherit from its supervisor (never PYTHONPATH, PYTHONHOME, STUDIO_*, ...).
 _ENV_PASSTHROUGH = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "USERPROFILE",
                     "LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "HOME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
@@ -149,6 +146,8 @@ _INTERP_SCRIPT = (
 
 def _clean_child_env() -> dict:
     env = {k: os.environ[k] for k in _ENV_PASSTHROUGH if os.environ.get(k)}
+    if os.environ.get("MUSE_HALT_FILE"):  # the one machine-wide halt reaches every child (M3 plan section 1.4)
+        env["MUSE_HALT_FILE"] = os.environ["MUSE_HALT_FILE"]
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -223,31 +222,52 @@ def tree_forbidden_problems(tree: Path) -> list:
     return sorted(problems)
 
 
+def allowlist_problems(allow: Path) -> list:
+    """Rows of `tools/secret_scan_allow.txt` (`path|rule|reason`) the runtime build accepts: three non-empty fields, an
+    EXACT path (no glob characters) and an exact rule (no `*`). One reviewed row per hit, never a pattern."""
+    try:
+        raw = Path(allow).read_text(encoding="utf-8")
+    except OSError as exc:
+        return [f"cannot read {allow}: {type(exc).__name__}"]
+    problems = []
+    for n, line in enumerate(raw.splitlines(), 1):
+        row = line.strip()
+        if not row or row.startswith("#"):
+            continue
+        parts = [x.strip() for x in row.split("|", 2)]
+        if len(parts) != 3 or not all(parts):
+            problems.append(f"allowlist line {n}: expected `path|rule|reason`, all three non-empty (a reason is required)")
+        elif any(ch in parts[0] for ch in "*?[") or parts[1] == "*":
+            problems.append(f"allowlist line {n}: the path and the rule must be exact (no glob, no `*`)")
+    return problems
+
+
 def scanner_problems(tree: Path) -> tuple:
-    """Run the repo's own secret scanner over the tree. Returns (problems, summary). A hit of a non-noise rule inside the
-    runtime scope (src, constraints, config, pyproject) is a problem; noise-rule hits are counted, not failed."""
+    """Run the repo's own secret scanner over the whole tree. Returns (problems, summary). EVERY hit is a problem unless
+    its exact (path, rule) is a reviewed row of `tools/secret_scan_allow.txt` (the scanner then reports it as allowed);
+    no rule and no path is ignored."""
     tree = Path(tree)
     scanner = tree / "tools" / "secret_scan.py"
     if not scanner.is_file():
         return [f"{scanner} not found"], {}
     allow = tree / "tools" / "secret_scan_allow.txt"
+    if allow.is_file():
+        bad = allowlist_problems(allow)
+        if bad:
+            return bad, {}
     cmd = [sys.executable, str(scanner), "--tree", str(tree)] + (["--allow", str(allow)] if allow.is_file() else [])
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode not in (0, 1):
         return [f"scanner failed (exit {proc.returncode}): {proc.stderr.strip()[:160]}"], {}
-    problems, noise, total = [], 0, 0
+    problems = []
     for line in proc.stdout.splitlines():
         parts = [p.strip() for p in line.split(" | ")]
-        if len(parts) < 4 or parts[1] != "tree":
-            continue
-        total += 1
-        path, rule = parts[0], parts[2]
-        in_scope = path.startswith(_SCOPE_PREFIXES) and "/tests/" not in path
-        if rule in _SCANNER_NOISE_RULES or not in_scope:
-            noise += 1
-        else:
-            problems.append(f"{path} [{rule}]")
-    return problems, {"hits_total": total, "hits_not_failed": noise, "hits_failed": len(problems)}
+        if len(parts) >= 4 and parts[1] == "tree":
+            problems.append(f"{parts[0]} [{parts[2]}]")
+    if proc.returncode == 1 and not problems:
+        problems.append("the scanner reported hits that could not be read from its output")
+    allowed = re.search(r"(\d+) allowed", proc.stdout.splitlines()[0] if proc.stdout else "")
+    return problems, {"hits_failed": len(problems), "hits_allowed": int(allowed.group(1)) if allowed else 0}
 
 
 def _manifest_dict(path: Path) -> dict:
@@ -381,7 +401,8 @@ def build_lane_argv(manifest: "Path | str | dict", pool_runner_args: "list | tup
     """(argv, env, cwd) for one lane child: always `[<venv python>, "-m", "muse_studio.pool_runner", *args]`, started in
     the runtime tree with `PYTHONPATH=<tree>/src`. No free command: `-c`, a second `-m` and script paths are refused.
     The child env is a scrubbed copy of the supervisor env plus the lane variables; the four data/state paths must be
-    set and absolute and are taken from `environ` (default `os.environ`)."""
+    set and absolute and are taken from `environ` (default `os.environ`), except `MUSE_HALT_FILE`: it is ALWAYS set,
+    to the caller's absolute value, else to `film_studio.paths.machine_muse_halt_file()`."""
     environ = os.environ if environ is None else environ
     if isinstance(manifest, dict):
         data = manifest
@@ -396,6 +417,12 @@ def build_lane_argv(manifest: "Path | str | dict", pool_runner_args: "list | tup
     env = {k: environ[k] for k in _ENV_PASSTHROUGH if environ.get(k)}
     for name in _LANE_PATH_ENV:
         value = (environ.get(name) or "").strip()
+        if name == "MUSE_HALT_FILE" and not value:
+            from film_studio.paths import machine_muse_halt_file, require_test_owned
+
+            # MUSE_DATA_DIR (first in `_LANE_PATH_ENV`) is already validated and in `env`
+            value = str(machine_muse_halt_file() if environ is os.environ else
+                        require_test_owned(Path(env["MUSE_DATA_DIR"]) / "muse_halt.json").absolute().resolve(strict=False))
         if not value or not os.path.isabs(value):
             raise RuntimeFault("RUNTIME_LAUNCH_ENV", f"{name} must be set to an absolute path (got {value!r})")
         env[name] = value
