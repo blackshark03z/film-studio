@@ -1,8 +1,15 @@
 import os
 from pathlib import Path
 
+try:
+    from .data_dir import resolve_data_dir
+except ImportError:
+    from core.data_dir import resolve_data_dir
+
+# BASE_DIR is the code tree (static assets only). All runtime state lives under DATA_DIR (`MUSE_DATA_DIR`, default
+# `%LOCALAPPDATA%/FilmStudio/muse-data`), never inside the code tree.
 BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = BASE_DIR / "data"
+DATA_DIR = resolve_data_dir()
 PROFILES_DIR = DATA_DIR / "profiles"
 PROJECTS_DIR = DATA_DIR / "projects"
 OUTPUT_DIR = DATA_DIR / "output"

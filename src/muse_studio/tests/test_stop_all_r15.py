@@ -19,6 +19,7 @@ from muse_studio.tests import _halt_env  # noqa: F401  (scratch MUSE_HALT_FILE /
 import muse_studio.cli as cli
 import muse_studio.core.headless_muse_client as hmc
 from muse_studio.core import send_halt
+from muse_studio.core.data_dir import resolve_data_dir  # M3 step 4a: the real halt lives in MUSE_DATA_DIR
 from muse_studio.core.account_manager import AccountManager
 from muse_studio.core.batch_packager import KeyframeItem
 from muse_studio.core.browser_worker import MuseBrowserWorker
@@ -55,7 +56,7 @@ def _other_process_halts(account_id="acc_other", batch_id="B_OTHER"):
 
 
 def test_tests_never_touch_the_real_halt_file():
-    real = Path(send_halt.__file__).resolve().parent.parent / "data" / "muse_halt.json"
+    real = resolve_data_dir() / "muse_halt.json"
     assert _halt_file().resolve() != real.resolve()
 
 
@@ -587,7 +588,7 @@ def test_scratch_halt_env_is_set_at_module_import():
     from muse_studio.tests import _halt_env
 
     assert os.environ.get("MUSE_HALT_FILE") and os.environ.get("AFP_STATE_DIR")
-    real = Path(send_halt.__file__).resolve().parent.parent / "data"
+    real = resolve_data_dir()
     assert not str(send_halt.halt_path().resolve()).startswith(str(real.resolve()))
     assert not str(send_halt.pending_dir().resolve()).startswith(str((Path.home() / ".afp").resolve()))
     assert callable(_halt_env.ensure_scratch_halt_env)
@@ -822,7 +823,7 @@ def test_video_failover_exhaustion_is_reported_not_dropped(tmp_path: Path):
 
 
 def test_pytest_guard_refuses_env_pointing_at_the_real_halt_file(monkeypatch):
-    real = Path(send_halt.__file__).resolve().parent.parent / "data" / "muse_halt.json"
+    real = resolve_data_dir() / "muse_halt.json"
     monkeypatch.setenv("MUSE_HALT_FILE", str(real))
     with pytest.raises(send_halt.ProductionHaltPathInTest):
         send_halt.halt_path()

@@ -310,7 +310,8 @@ def test_record_integrity_failure_refuses_to_overwrite_an_unreadable_list(tmp_pa
 # ---- 9. the pytest guard covers every signal / clear path ----------------------------------------------------------
 def test_send_halt_guard_refuses_real_halt_and_afp_paths_under_pytest(tmp_path: Path, monkeypatch):
     afp_real = Path.home() / ".afp"
-    real_halt = Path(send_halt.__file__).resolve().parents[1] / "data" / send_halt.HALT_FILE
+    from muse_studio.core.data_dir import resolve_data_dir  # M3 step 4a: the real halt lives in MUSE_DATA_DIR, not the code tree
+    real_halt = resolve_data_dir() / send_halt.HALT_FILE
     # MUSE_HALT_FILE inside ~/.afp, or the real Muse halt itself (or its lock).
     for bad in (afp_real / "muse_halt.json", real_halt, Path(str(real_halt) + ".lock")):
         monkeypatch.setenv("MUSE_HALT_FILE", str(bad))
@@ -355,6 +356,6 @@ def test_run_pool_returns_5_on_integrity_unpersisted(tmp_path: Path, monkeypatch
 
 
 def test_lane_contract_documents_exit_5():
-    doc = Path(__file__).resolve().parents[2] / "docs" / "AFP_MUSE_LANE_CONTRACT.md"
+    doc = Path(__file__).resolve().parents[3] / "docs" / "muse" / "AFP_MUSE_LANE_CONTRACT.md"  # M3 layout: repo-root docs/muse
     rows = [ln for ln in doc.read_text(encoding="utf-8").splitlines() if ln.startswith("| `5` |")]
     assert rows and "INTEGRITY_UNPERSISTED" in rows[0]

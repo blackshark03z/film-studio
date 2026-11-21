@@ -4,7 +4,7 @@ A CAPTCHA / verification / unusual-activity page seen by ANY Muse entry point st
 
 1. Enter is disabled in memory first (`disable_enter`), so this process never submits again.
 2. The halt is published under the halt-file lock: `halt_path()` (= `MUSE_HALT_FILE`, default
-   `muse_studio/data/muse_halt.json`) is written tmp + fsync + replace while holding a 1-byte OS lock on
+   `<MUSE_DATA_DIR>/muse_halt.json`) is written tmp + fsync + replace while holding a 1-byte OS lock on
    `halt_path() + ".lock"` (60 s default timeout).
 3. If the lock cannot be taken, the halt is NOT written without it: a lock-free create-exclusive marker
    `<AFP_STATE_DIR>/halt_pending/<lane_id>-<incarnation_id>.json` latches the stop instead, and the publication is
@@ -25,6 +25,11 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
+
+try:
+    from .data_dir import default_data_dir, resolve_data_dir
+except ImportError:
+    from core.data_dir import default_data_dir, resolve_data_dir
 
 HALT_FILE = "muse_halt.json"
 CLEAR_HALT_HINT = "clear the CAPTCHA / verification by hand on Muse, then rerun with --clear-halt"
@@ -63,7 +68,8 @@ def _is_same_or_inside(path: Path, root: Path) -> bool:
 
 
 def _real_halt_file() -> Path:
-    return Path(__file__).resolve().parents[1] / "data" / HALT_FILE
+    """`<MUSE_DATA_DIR>/muse_halt.json` (default `%LOCALAPPDATA%/FilmStudio/muse-data`), same resolution as config."""
+    return resolve_data_dir() / HALT_FILE
 
 
 def _guard_not_production(path: Path, source: str) -> Path:
@@ -73,7 +79,10 @@ def _guard_not_production(path: Path, source: str) -> Path:
     if _under_test():
         real = _real_halt_file()
         real_lock = Path(str(real) + ".lock")
+        default_real = default_data_dir() / HALT_FILE  # the production location stays guarded even if MUSE_DATA_DIR differs
         if (_is_same_or_inside(path, real) or _is_same_or_inside(path, real_lock)
+                or _is_same_or_inside(path, default_real)
+                or _is_same_or_inside(path, Path(str(default_real) + ".lock"))
                 or _is_same_or_inside(path, Path.home() / ".afp")):
             raise ProductionHaltPathInTest(f"{source} points at the real Muse halt or ~/.afp under pytest")
     return path
