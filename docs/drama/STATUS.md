@@ -1,3 +1,30 @@
+# 2026-11-21 — M3 merge: Steps 1-5 done on `studio/m3-merge` (local), Step 6 split code/live — fresh coordinator session advised
+
+**Goal.** One Film Studio repo from AFP + Muse (`docs/production/M3_MERGE_PLAN.md`); then Round A/B, S2-lite, S5, P1.
+
+**Decisions, and why:**
+- Opus coordinates and reviews, Sonnet `worker` executes, Codex `gpt-6.1-sol` reviews read-only; stop rule = no High in scope.
+- Steps 1-5 gated (`M3_MERGE_CHECKLIST.md`). Merge branch `studio/m3-merge` in `D:\AI FILM MAKER\wt-m3-merge`, tip 6fe62e1d.
+- **Push on HOLD:** origin `blackshark03z/AI-Film-Pipeline` is PUBLIC; policy forbids pushing there. d3ad4700 was
+  pushed by mistake earlier (no credentials). Owner to decide: make the repo private, or delete `origin/studio/m3-merge`.
+- **Step 6 split.** 6-code (migrate tool with H1 refusals, `MIGRATED_FROM.json` marker + `RUNTIME_DATA_NOT_MIGRATED`,
+  launcher argv, `studio runtime build/check`, wrong-tree drills, B14 parity tool) is built and drilled on scratch data
+  only. 6-live (real move of `D:\Muse\muse_studio\data`, 435 MB, to `%LOCALAPPDATA%\FilmStudio\muse-data`, and the
+  real `studio-rt-*` tag under `C:ilm-work\_rt`) waits until no Muse process or live lease exists: the move renames the
+  standalone source to `data.MOVED_PRE_M3`, which stops standalone Muse sends, the current production route.
+
+**Files changed:** AFP-stable 55e09202 (Step 5 checklist + `_archive/m3_merge_plan/step5/STEP5_REPORT.md`), ad041f3d
+(plan H1, Step 4 records, briefs). wt-m3-merge 6fe62e1d (Step 5 merge).
+
+**Open:** Step 6 (workers on `studio/m3-step6a` data side, `studio/m3-step6b` runtime side); Steps 7-8; backlog: scanner
+MED 8/9, S2-lite M1/M2, S08 empty `first_frame_path`, stale MERGE_INVENTORY rows, wheel ships tests, `\d` escape nit.
+Scratch to clean when done: `C:\m3tmp\gate4` (783 MB), `D:\m3tmp_s5env`; `D:\m3tmp_gate4_tmp` (2.4 GB, delete was denied).
+
+**Test commands:** in a worktree with its venv: `studio test --allow-known-env-failures` (full), `studio test --fast`.
+Env: `TEMP`/`TMP` on D:, `PLAYWRIGHT_BROWSERS_PATH=C:\m3tmp\pw-browsers`.
+
+**Next:** merge 6a+6b, Codex review, then 6-live when Muse is idle, then Step 7.
+
 # 2026-11-21 — Coordinator handoff: lane contract frozen (P1), one Owner policy, P0 live — START A FRESH COORDINATOR SESSION
 
 **Goal.** One studio (Film Studio) from AFP and Muse. Roadmap in STUDIO_ARCHITECTURE §11:
