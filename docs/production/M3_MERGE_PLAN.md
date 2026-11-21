@@ -453,6 +453,22 @@ coordinator before Step 1 is signed.
     also inside the receipt JSON before its sha256 is compared). Any difference after normalization is a failure.
   - the §8 drills reject a modified file, a moved tag, a wrong interpreter and a wrong import origin;
   - `studio runtime check` passes; the runtime tree contains no secret (scanner clean).
+- **Pre-send gate H1 (Muse TL review of Step 4a, 2026-11-21).** Until this gate is met and recorded, nothing is sent from
+  the merged tree. Live sends keep running from `D:\Muse` until then.
+  - The move copies `muse_halt.json` and `lane_leases.json` verbatim and records the sha256 of each. It never clears or
+    edits a halt; only the Owner clears one. `accounts.json` and `profiles/` are moved and their contents are never printed.
+  - The move refuses to run while any lane lease is live. It also refuses if the target already holds a
+    `muse_halt.json` whose content differs from the source, so a newer halt is never overwritten.
+  - The move writes `MIGRATED_FROM.json` (source paths, sha256 per file, time) into the data dir. `pool_runner` and
+    `lane` fail closed with exit 7 and a new token, `RUNTIME_DATA_NOT_MIGRATED`, when the marker is missing, so a fresh
+    default data dir never silently means "no halt".
+  - The lane launcher builds the lane argv itself and allows only `-m muse_studio.pool_runner ...`; it never accepts a
+    free command. The bootstrap guards entry points only, not library imports.
+  - Every lane and every AFP process gets the same absolute `MUSE_HALT_FILE`, one per machine.
+  - Drills:
+    - a halt planted in the legacy path stops `pool_runner` with exit 4 after the move;
+    - a halt set by lane A stops lane B;
+    - a missing marker gives exit 7 with `RUNTIME_DATA_NOT_MIGRATED`.
 - Rollback: §1.4 rollback (source renamed back only if the destination is unchanged); retire the runtime tag (listed, never deleted or reused; no push) and remove its worktree.
 - Blocks: Step 7 (docs would describe unproven paths) and A3.
 

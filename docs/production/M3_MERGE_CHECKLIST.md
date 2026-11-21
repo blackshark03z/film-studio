@@ -1,4 +1,4 @@
-# M3 merge checklist: Steps 1-3 (freeze, source scan, import)
+# M3 merge checklist: Steps 1-4 (freeze, source scan, import, data location)
 
 Plan: `docs/production/M3_MERGE_PLAN.md` §7, Gate 0 and Step 1. Every line is verified by reading the repo or the
 file named, not by a session report. Status: **SIGNED 2026-11-21** by the coordinator. Step 2 may start.
@@ -58,3 +58,19 @@ file named, not by a session report. Status: **SIGNED 2026-11-21** by the coordi
 
 Coordinator, 2026-11-21: Step 3 gate met. Next: Step 4 (MUSE_DATA_DIR edits, `film_studio` skeleton, allow-glob `src/` prefix).
 B14 custody media (`*.mp4`, handoff `*.zip`) stays local under `_archive/m3_merge_plan/step2/b14_custody/full/`, hashed in its README files, not committed.
+
+## Step 4: data location, `film_studio` skeleton, runtime bootstrap (coordinator-verified 2026-11-21)
+
+| Item | Evidence | State |
+|---|---|---|
+| 4a: MUSE_DATA_DIR edits | `studio/m3-step4a` c6e0a02e + review fixes 991c73ba (conftest always isolates, relative MUSE_DATA_DIR rejected); TL ACCEPT; `step4/STEP4A_REPORT.md` | done |
+| 4b: skeleton + bootstrap (Amendment 2) | `studio/m3-step4b` d330b1cb: `film_studio` CLI, `_runtime_bootstrap.py` (exit 7, RUNTIME_* tokens), lane-mode script guards; TL ACCEPT; `step4/STEP4B_REPORT.md` | done |
+| Merges into `studio/m3-merge` | b5f47405 (4a c6e0a02e), 9e73eae1 (4b), d74d44a4 (4a 991c73ba), 9bbe72af (3 allow rows: tokenizers pin, TOKEN_* constants, GUARD_TOKEN) | done, local only |
+| Integration gate | `step4/STEP4_GATE_REPORT.md`: clean venv, wheel (299 entries), rule tests, bootstrap 57, AFP M3 14 all PASS; item 7 failed on 6 false positives, fixed by 9bbe72af | done |
+| Rerun on 9bbe72af | Muse suite 422 passed, 0 failed (435 s); staged-equivalent scan 0 hits, 23 allowed; `git status` clean (logs `D:\m3tmp_s4v\`) | done |
+| AFP full suite | 2806 passed, 209 skipped, 2 failed: `test_agentic_v2::test_capability_router_and_film08_agentic_plan_readonly_cli`, `test_defect_custody::test_real_film06_07_08_reviews_still_load_and_gate4_is_unchanged`; both need film media absent from the worktree and pass in AFP-stable | accepted, environmental |
+| Pre-send gate H1 | Added to plan Step 6: verbatim halt/lease copy with sha256, refuse while a lease is live, `MIGRATED_FROM.json`, `RUNTIME_DATA_NOT_MIGRATED` exit 7, launcher-built argv, drills | planned (Step 6) |
+
+Coordinator, 2026-11-21: Step 4 gate met. Not pushed: origin is public, push held for the Owner. Carried: wheel ships
+`muse_studio/tests` (Step 8); invalid `\d` escape warning in `src/muse_studio/tests/test_m3_data_dir.py:226` (nit).
+Next: Step 5 (`STEP5_BRIEF.md`, branch `studio/m3-step5`).
