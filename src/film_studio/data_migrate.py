@@ -24,10 +24,14 @@ migrate: refuses while any lane lease is live or any `*.lock` outside `profiles/
   staging copy is kept, exit 1 with `MIGRATE_DEST_APPEARED` and the names found in dest. After publishing, the dest
   manifest must equal the source manifest (plus the marker) and the source path must be absent, else the publish and the
   move are undone. Any failure before the publish moves the staging copy to `<dest>.FAILED_<ts>`; nothing is ever deleted.
-  ACLs must be preserved (plan section 1.4): robocopy `/COPY:DATS`, else a `icacls /save` + `/restore`, then the DACL of
-  every file and directory is compared source vs staging; a mismatch (or both methods failing) is
-  `MIGRATE_ACL_NOT_PRESERVED` (no override). The marker records `acl_method` (robocopy | icacls | inherited-verified |
-  posix-copystat).
+  ACLs must be preserved (plan section 1.4): robocopy `/COPY:DATS`, else a `icacls /save` + `/restore` (the COPY methods),
+  then ONE PowerShell call per tree (`Get-Acl ... .Sddl` for the root and every directory and file) is compared source vs
+  staging: the owner (`O:`) and the whole DACL (`D:` with its flags and its ACEs in order) must be equal for every path
+  (`G:` and the SACL are ignored). Verification fails closed: a failed or unparsable enumeration, an empty descriptor, a path
+  missing on either side or an extra path is `MIGRATE_ACL_NOT_PRESERVED` (subtoken `ACL_VERIFY_FAILED`), as is any
+  difference or both copy methods failing (no override). The marker records `acl_method` (robocopy | icacls |
+  sddl-verified | posix-copystat); `sddl-verified` means the copy method could not restore ACLs but the full owner + DACL of
+  every path was verified equal.
   `muse_halt.json` and `lane_leases.json` are copied verbatim and their sha256 is recorded in the marker. A halt is never
   cleared or edited.
 rollback: only when the source name is free and every destination file still matches the marker hashes with no extra or
@@ -36,13 +40,19 @@ rollback: only when the source name is free and every destination file still mat
   (a halt writer recreated it) everything is kept and the tool exits 1 with `ROLLBACK_DEST_RECREATED`: the Owner moves any
   halt there into the restored source by hand (the tool never writes or clears a halt); otherwise the quarantine is removed.
   If the quarantine differs from the backup (a halt written after the move) it is renamed back, everything is kept and the
-  tool exits 1 naming the differing files. A destination changed since the move is refused (exit 2).
+  tool exits 1 naming the differing files. A destination changed since the move is refused (exit 2). The destination name
+  is checked again after the quarantine was removed: if it exists then, the tool exits 1 with `ROLLBACK_DEST_RECREATED`
+  (what still exists is kept). migrate re-checks the old source path once more immediately before PASS.
+
+Limit: writes to the old path after this tool exits are outside its reach. Precondition: Muse is idle (the lease-live
+refusal); halt writers resolve the path from MUSE_HALT_FILE.
 
 Exit codes: 0 PASS, 1 FAIL (copy/verify/rename error), 2 REFUSED.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -284,68 +294,133 @@ def _robocopy(exe: str, source: Path, dest: Path, copy_flags: str) -> int:
                           stderr=subprocess.DEVNULL).returncode
 
 
-_ACE_RE = re.compile(r"^(?P<who>.+?):(?P<perms>(?:\([^()]*\))+)$")
 ACL_REFUSAL_CODE = "MIGRATE_ACL_NOT_PRESERVED"
+ACL_VERIFY_CODE = "ACL_VERIFY_FAILED"
+_ACL_TIMEOUT_S = 1800
 
 
 def _icacls_exe() -> str | None:
     return shutil.which("icacls") if os.name == "nt" else None
 
 
-def _oem_codec() -> str:
-    try:
-        import ctypes
-
-        return f"cp{ctypes.windll.kernel32.GetOEMCP()}"  # type: ignore[attr-defined]
-    except Exception:
-        return "utf-8"
+def _powershell_exe() -> str | None:
+    return (shutil.which("powershell") or shutil.which("pwsh")) if os.name == "nt" else None
 
 
-def _acl_map(root: Path) -> dict[str, frozenset[str]]:
-    """`{relative path: set of 'who:(perms)' entries}` for `root` and everything below it, from one `icacls /T /C` run.
+# One call per tree: root + every directory and file (`-Force`: hidden and system items too) -> JSON `[{rel, sddl}]`.
+# `$ErrorActionPreference = 'Stop'` makes any unreadable item abort the script with a non-zero exit code.
+_SDDL_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$root = [System.IO.Path]::GetFullPath($env:M3_ACL_ROOT).TrimEnd('\')
+$items = New-Object System.Collections.ArrayList
+$null = $items.Add([pscustomobject]@{ rel = '.'; sddl = (Get-Acl -LiteralPath $root).Sddl })
+foreach ($p in Get-ChildItem -LiteralPath $root -Recurse -Force) {
+    if (-not $p.FullName.StartsWith($root + '\', [System.StringComparison]::OrdinalIgnoreCase)) { throw 'path outside root' }
+    $rel = $p.FullName.Substring($root.Length + 1).Replace('\', '/')
+    $null = $items.Add([pscustomobject]@{ rel = $rel; sddl = (Get-Acl -LiteralPath $p.FullName).Sddl })
+}
+ConvertTo-Json -InputObject @($items) -Compress
+"""
 
-    A path is recognised from the set of paths the tree walk knows (the longest known prefix of a block's first line), the
-    ACE entries are parsed on their own (`who:(perms)(perms)`), so a colon or a space in the path never leaks into an entry.
-    A path icacls did not report is simply absent from the result (the comparison then fails closed)."""
-    exe = _icacls_exe()
+
+def _sddl_map(root: Path) -> dict[str, str]:
+    """`{relative path: SDDL}` for `root` ('.') and everything below it, from ONE PowerShell call.
+
+    Raises `Failed(ACL_VERIFY_FAILED ...)` on a missing PowerShell, a non-zero exit, a timeout, output that is not the
+    expected JSON, an empty descriptor or a repeated path. The messages never contain descriptor text."""
+    exe = _powershell_exe()
     if not exe:
-        raise Failed("icacls is not available")
-    dirs, files = _walk(root)
-    known = {str(root): "."}
-    known.update({str(p): _rel(p, root) for p in dirs + files})
-    proc = subprocess.run([exe, str(root), "/T", "/C"], capture_output=True)
-    text = proc.stdout.decode(_oem_codec(), errors="replace")
-    result: dict[str, set[str]] = {}
-    current: str | None = None
-    for raw in text.splitlines():
-        if not raw.strip():
-            current = None
+        raise Failed(f"{ACL_VERIFY_CODE}: powershell is not available")
+    env = dict(os.environ)
+    env["M3_ACL_ROOT"] = str(root)
+    encoded = base64.b64encode(_SDDL_SCRIPT.encode("utf-16-le")).decode("ascii")
+    try:
+        proc = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], env=env,
+                              capture_output=True, timeout=_ACL_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration could not run ({type(exc).__name__})") from exc
+    if proc.returncode != 0:
+        raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration exited with {proc.returncode}")
+    try:
+        rows = json.loads(proc.stdout.decode("utf-8-sig"))
+    except (ValueError, UnicodeError) as exc:
+        raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration output is not JSON") from exc
+    if not isinstance(rows, list) or not rows:
+        raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration is empty")
+    result: dict[str, str] = {}
+    for row in rows:
+        rel = row.get("rel") if isinstance(row, dict) else None
+        sddl = row.get("sddl") if isinstance(row, dict) else None
+        if not isinstance(rel, str) or not rel or not isinstance(sddl, str) or not sddl.strip():
+            raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration holds a malformed or empty entry")
+        if rel in result:
+            raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration repeats a path")
+        result[rel] = sddl
+    return result
+
+
+def _sddl_parts(sddl: str) -> dict[str, str]:
+    """Split an SDDL string into its top-level `O` / `G` / `D` / `S` sections (parentheses are skipped)."""
+    parts: dict[str, str] = {}
+    depth, key, buf = 0, "", []
+    i = 0
+    while i < len(sddl):
+        c = sddl[i]
+        if depth == 0 and c in "OGDS" and sddl[i + 1:i + 2] == ":":
+            if key:
+                parts[key] = "".join(buf)
+            key, buf = c, []
+            i += 2
             continue
-        if raw[0] in " \t":  # a continuation line: one more entry of the current path
-            rest = raw.strip()
-        else:
-            current = None
-            rest = ""
-            for i in [m.start() for m in re.finditer(" ", raw)] + [len(raw)]:
-                if raw[:i] in known:
-                    current, rest = known[raw[:i]], raw[i:].strip()
-            if current is None:
-                continue  # the summary line or an error line
-            result.setdefault(current, set())
-        if current is not None and rest:
-            m = _ACE_RE.match(rest)
-            if m:
-                result[current].add(f"{m.group('who')}:{m.group('perms')}")
-    return {k: frozenset(v) for k, v in result.items()}
+        depth += (c == "(") - (c == ")")
+        buf.append(c)
+        i += 1
+    if key:
+        parts[key] = "".join(buf)
+    return parts
+
+
+def _acl_key(sddl: str) -> tuple[str, str] | None:
+    """(owner, DACL section with its flags and ACEs in order); `None` when either is missing. `G:` and SACL are ignored."""
+    parts = _sddl_parts(sddl)
+    if not parts.get("O") or "D" not in parts:
+        return None
+    return parts["O"], parts["D"]
+
+
+def _expected_rels(root: Path) -> set[str]:
+    dirs, files = _walk(root)
+    return {"."} | {_rel(p, root) for p in dirs + files}
 
 
 def _acl_diff(source: Path, staging: Path) -> list[str]:
-    """Relative names whose DACL entries differ between the two trees (an entry set missing on either side differs)."""
+    """Problems found when comparing the owner + DACL of every path of the two trees; an empty list means verified equal.
+
+    Fails closed: every expected path (root, directories, files of each tree) must be reported, no extra path may be
+    reported, and every descriptor must have an owner and a DACL; anything else is a problem entry (`ACL_VERIFY_FAILED ...`)."""
     try:
-        left, right = _acl_map(source), _acl_map(staging)
-    except (OSError, Refused, Failed):
-        return ["(ACLs unreadable)"]
-    return sorted(k for k in set(left) | set(right) if left.get(k) != right.get(k))
+        trees = []
+        for root in (source, staging):
+            got, want = _sddl_map(root), _expected_rels(root)
+            if set(got) != want:
+                missing, extra = sorted(want - set(got)), sorted(set(got) - want)
+                raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration of a tree is not complete (missing="
+                             f"{_names(missing, 5) or '-'}; extra={_names(extra, 5) or '-'})")
+            trees.append(got)
+    except (OSError, Refused, Failed) as exc:
+        return [str(exc) if isinstance(exc, Failed) else f"{ACL_VERIFY_CODE}: the ACLs are unreadable"]
+    left, right = trees
+    if set(left) != set(right):
+        return [f"{ACL_VERIFY_CODE}: the two trees do not hold the same paths ({_names(sorted(set(left) ^ set(right)), 5)})"]
+    bad = []
+    for rel in sorted(left):
+        a, b = _acl_key(left[rel]), _acl_key(right[rel])
+        if a is None or b is None:
+            bad.append(f"{rel} [{ACL_VERIFY_CODE}: no owner or DACL]")
+        elif a != b:
+            bad.append(f"{rel} [{'owner' if a[0] != b[0] else 'DACL'}]")
+    return bad
 
 
 def _icacls_restore(source: Path, staging: Path) -> bool:
@@ -397,9 +472,9 @@ def _copy_tree(source: Path, staging: Path, dirs: list[Path], files: list[Path])
 
     Non-Windows: `shutil.copy2` (`posix-copystat`). Windows (plan section 1.4: ACLs must be preserved, no override):
     robocopy `/COPY:DATS`; if that fails or its DACLs differ, the data is copied (robocopy `/COPY:DAT`, else copy2) and
-    the DACLs are applied with `icacls /save` + `/restore`. Either way the DACL of every file and directory of the
-    staging tree must equal the source's (when `icacls /restore` itself failed but the DACLs are equal anyway, because
-    the source carries only inherited defaults, the method is recorded as `inherited-verified`); anything else is
+    the DACLs are applied with `icacls /save` + `/restore`. Either way the owner and the whole DACL of the root and of
+    every directory and file of the staging tree must equal the source's, from a complete enumeration (when `icacls
+    /restore` itself failed but everything is equal anyway, the method is recorded as `sddl-verified`); anything else is
     `MIGRATE_ACL_NOT_PRESERVED` (nothing is deleted)."""
     if os.name != "nt":
         _copy2_tree(source, staging, dirs, files)
@@ -415,10 +490,11 @@ def _copy_tree(source: Path, staging: Path, dirs: list[Path], files: list[Path])
     restored = _icacls_restore(source, staging)
     bad = _acl_diff(source, staging)
     if not bad:  # the comparison is the gate: equal DACLs everywhere, whichever way they got there
-        return "icacls" if restored else "inherited-verified"
+        return "icacls" if restored else "sddl-verified"
     raise Failed(f"{ACL_REFUSAL_CODE}: neither robocopy /COPY:DATS nor icacls /save + /restore could carry the security "
-                 f"descriptors of this tree to the copy ({len(bad)} path(s) differ); section 1.4 requires them to be "
-                 "preserved, so the move is refused (run it from an account that may write NTFS security)")
+                 f"descriptors of this tree to the copy, or they could not be verified ({len(bad)} problem(s): "
+                 f"{_names(bad, 5)}); section 1.4 requires them to be preserved, so the move is refused (run it from an "
+                 "account that may write NTFS security)")
 
 
 def _check_dest(source: Path, dest: Path) -> None:
@@ -634,7 +710,22 @@ def migrate(source: Path, dest: Path, dry_run: bool = False) -> dict:
             bad.append("(the source path exists again)")
         if bad:
             raise _undo_published(source, moved, staging, dest, bad)
+    if os.path.lexists(source):  # last look, after the holder is gone and immediately before PASS
+        raise Failed("MIGRATE_SOURCE_RECREATED: the old source path exists again (a halt writer?) right before the end; "
+                     f"it holds: {_names(_top_names(source))}. The published destination and {moved.name} are kept, "
+                     "nothing was deleted. The Owner must move any halt written there into the destination by hand; "
+                     "this tool never writes or clears a halt")
     return {"mode": "migrate", "files": len(files), "bytes": total, "renamed_to": moved.name, "acl_method": acl_method}
+
+
+def _dest_recreated(dest: Path, kept: str) -> Failed:
+    try:
+        names = sorted(_rel(p, dest) for p in _walk(dest)[1]) if dest.is_dir() else ["(not a directory)"]
+    except (OSError, Refused):
+        names = _top_names(dest)
+    return Failed(f"ROLLBACK_DEST_RECREATED: the destination name exists again (a halt writer?); it holds: "
+                  f"{_names(names)}. {kept} The Owner must move any halt written there into the restored source by hand; "
+                  "this tool never writes or clears a halt")
 
 
 def rollback(source: Path, dest: Path) -> dict:
@@ -684,15 +775,12 @@ def rollback(source: Path, dest: Path) -> dict:
             raise Failed(f"ROLLBACK_MISMATCH: the destination differs from the backup ({_names(sorted(set(bad)))}); "
                          "nothing was changed or deleted; escalate to the AFP Tech Lead")
         if os.path.lexists(dest):  # a halt writer recreated the destination name after the quarantine rename
-            try:
-                names = sorted(_rel(p, dest) for p in _walk(dest)[1]) if dest.is_dir() else ["(not a directory)"]
-            except (OSError, Refused):
-                names = _top_names(dest)
-            raise Failed(f"ROLLBACK_DEST_RECREATED: the destination name exists again (a halt writer?); it holds: "
-                         f"{_names(names)}. The source was restored, {quarantine.name} and the recreated destination "
-                         "are both kept, nothing was deleted. The Owner must move any halt written there into the "
-                         "restored source by hand; this tool never writes or clears a halt")
+            raise _dest_recreated(dest, f"The source was restored, {quarantine.name} and the recreated destination are both "
+                                        "kept, nothing was deleted.")
         _rmtree(quarantine)
+        if os.path.lexists(dest):  # ... or while the quarantine was being removed (it was verified equal to the backup)
+            raise _dest_recreated(dest, f"The source was restored and {quarantine.name} was removed (it was verified equal "
+                                        "to the backup); the recreated destination is kept.")
     return {"mode": "rollback", "files": len(recorded), "bytes": sum(p.stat().st_size for p in source.rglob("*") if p.is_file())}
 
 
@@ -726,6 +814,9 @@ def main(argv: list[str] | None = None) -> int:
     if "acl_method" in res:
         extra += f" acl_method={res['acl_method']}"
     print(f"{res['mode'].upper()} PASS files={res['files']} bytes={res['bytes']}{extra}")
+    if res["mode"] != "dry-run":
+        print("NOTE: writes to the old path after this tool exits are outside its reach; precondition: Muse idle "
+              "(lease-live refusal), halt writers resolve the path from MUSE_HALT_FILE")
     return EXIT_PASS
 
 

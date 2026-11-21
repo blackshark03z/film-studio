@@ -620,15 +620,32 @@ def test_posix_copy_records_posix_copystat(tmp_path, capsys):
     assert json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))["acl_method"] == "posix-copystat"
 
 
-def test_robocopy_missing_uses_copy2_then_icacls(tmp_path, capsys, monkeypatch):
-    if os.name != "nt":
-        pytest.skip("Windows-only branch")
-    src = _make_source(tmp_path)
-    before = _tree(src)
-    same = {".": frozenset({"BUILTIN\\Users:(R)"})}
+SDDL_BASE = "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)"
+
+
+def _fake_sddl(monkeypatch, staging_edit=None, source_edit=None):
+    """Mock the PowerShell enumeration: every expected path of the tree gets the same SDDL; the edits change one side."""
+    def fake(root):
+        m = {rel: SDDL_BASE for rel in data_migrate._expected_rels(root)}
+        edit = staging_edit if ".STAGING_" in str(root) else source_edit
+        if edit:
+            edit(m)
+        return m
+
+    monkeypatch.setattr(data_migrate, "_sddl_map", fake)
+
+
+def _copy2_only(monkeypatch):
     monkeypatch.setattr(data_migrate, "_robocopy_exe", lambda: None)
     monkeypatch.setattr(data_migrate, "_icacls_restore", lambda s, d: True)
-    monkeypatch.setattr(data_migrate, "_acl_map", lambda root: same)
+
+
+@needs_windows
+def test_robocopy_missing_uses_copy2_then_icacls(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    before = _tree(src)
+    _copy2_only(monkeypatch)
+    _fake_sddl(monkeypatch)  # the full populated tree is enumerated on both sides
     dest = tmp_path / "dest"
     code, out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
     assert code == 0, err
@@ -638,11 +655,23 @@ def test_robocopy_missing_uses_copy2_then_icacls(tmp_path, capsys, monkeypatch):
 
 
 @needs_windows
+def test_failed_restore_with_everything_verified_equal_is_sddl_verified(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    monkeypatch.setattr(data_migrate, "_robocopy_exe", lambda: None)
+    monkeypatch.setattr(data_migrate, "_icacls_restore", lambda s, d: False)
+    _fake_sddl(monkeypatch)
+    dest = tmp_path / "dest"
+    code, out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 0, err
+    assert "acl_method=sddl-verified" in out
+    assert json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))["acl_method"] == "sddl-verified"
+
+
+@needs_windows
 def test_robocopy_without_security_rights_falls_back_to_icacls(tmp_path, capsys, monkeypatch):
     src = _make_source(tmp_path)
     calls = []
     real = data_migrate._robocopy
-    same = {".": frozenset({"BUILTIN\\Users:(R)"})}
 
     def fake(exe, source, dest, flags):
         calls.append(flags)
@@ -650,7 +679,7 @@ def test_robocopy_without_security_rights_falls_back_to_icacls(tmp_path, capsys,
 
     monkeypatch.setattr(data_migrate, "_robocopy", fake)
     monkeypatch.setattr(data_migrate, "_icacls_restore", lambda s, d: True)
-    monkeypatch.setattr(data_migrate, "_acl_map", lambda root: same)
+    _fake_sddl(monkeypatch)
     dest = tmp_path / "dest"
     code, out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
     assert code == 0, err
@@ -669,20 +698,119 @@ def test_robocopy_failure_is_a_failed_migration_and_the_source_is_untouched(tmp_
     assert _tree(src) == before and not (tmp_path / "data.MOVED_PRE_M3").exists() and not dest.exists()
 
 
+def _swap_aces(sddl: str) -> str:
+    return sddl.replace("(A;;FA;;;BA)(A;;FA;;;SY)", "(A;;FA;;;SY)(A;;FA;;;BA)")
+
+
+def _boom(_m):
+    raise data_migrate.Failed("ACL_VERIFY_FAILED: the ACL enumeration exited with 1")
+
+
+_FILE = "projects/film/a.txt"
+_BAD_ENUMERATIONS = {
+    "difference": (lambda m: m.update({_FILE: SDDL_BASE.replace("0x1200a9", "FA")}), None),
+    "dacl-order": (lambda m: m.update({_FILE: _swap_aces(SDDL_BASE)}), None),
+    "protection-flag": (lambda m: m.update({"projects": SDDL_BASE.replace("D:PAI", "D:AI")}), None),
+    "owner": (lambda m: m.update({_FILE: SDDL_BASE.replace("O:BA", "O:SY")}), None),
+    "missing-on-staging": (lambda m: m.pop(_FILE), None),
+    "missing-on-source": (None, lambda m: m.pop(_FILE)),
+    "same-path-missing-on-both": (lambda m: m.pop(_FILE), lambda m: m.pop(_FILE)),
+    "root-missing-on-both": (lambda m: m.pop("."), lambda m: m.pop(".")),
+    "extra-path": (lambda m: m.update({"ghost.txt": SDDL_BASE}), None),
+    "extra-path-on-both": (lambda m: m.update({"ghost.txt": SDDL_BASE}), lambda m: m.update({"ghost.txt": SDDL_BASE})),
+    "empty-enumeration": (lambda m: m.clear(), lambda m: m.clear()),
+    "empty-descriptor": (lambda m: m.update({_FILE: ""}), lambda m: m.update({_FILE: ""})),
+    "no-dacl": (lambda m: m.update({_FILE: "O:BAG:SY"}), lambda m: m.update({_FILE: "O:BAG:SY"})),
+    "failed-enumeration": (_boom, None),
+}
+
+
 @needs_windows
-def test_acl_mismatch_refuses_with_the_token_and_deletes_nothing(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("case", sorted(_BAD_ENUMERATIONS))
+def test_acl_problem_refuses_with_the_token_and_deletes_nothing(tmp_path, capsys, monkeypatch, case):
     src = _make_source(tmp_path)
     before = _tree(src)
     dest = tmp_path / "dest"
-    monkeypatch.setattr(data_migrate, "_icacls_restore", lambda s, d: True)  # claims success; the comparison decides
-    monkeypatch.setattr(data_migrate, "_acl_map",
-                        lambda root: {"a": frozenset({"X:(R)"})} if ".STAGING_" in str(root) else {"a": frozenset({"X:(F)"})})
+    staging_edit, source_edit = _BAD_ENUMERATIONS[case]
+    _copy2_only(monkeypatch)  # claims success; the verification decides
+    _fake_sddl(monkeypatch, staging_edit, source_edit)
     code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
-    assert code == 1 and "MIGRATE_ACL_NOT_PRESERVED" in err and ".FAILED_" in err
+    assert code == 1 and "MIGRATE_ACL_NOT_PRESERVED" in err and ".FAILED_" in err, err
     assert _tree(src) == before and not (tmp_path / "data.MOVED_PRE_M3").exists() and not dest.exists()
     kept = _failed(tmp_path)
     assert len(kept) == 1 and (kept[0] / "muse_halt.json").read_bytes() == HALT_BYTES  # the copy is kept, not deleted
     assert not _staging(tmp_path)
+
+
+def _two_trees(tmp_path: Path) -> tuple[Path, Path]:
+    src = _make_source(tmp_path)
+    staging = tmp_path / "dest.STAGING_x"
+    shutil.copytree(src, staging)
+    return src, staging
+
+
+def test_acl_diff_is_empty_when_owner_and_dacl_match_and_ignores_group_and_sacl(tmp_path, monkeypatch):
+    src, staging = _two_trees(tmp_path)
+    _fake_sddl(monkeypatch, lambda m: m.update({_FILE: "O:BAG:WDD:PAI(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)S:(AU;SA;FA;;;WD)"}))
+    assert data_migrate._acl_diff(src, staging) == []
+
+
+@pytest.mark.parametrize("case", sorted(_BAD_ENUMERATIONS))
+def test_acl_diff_reports_a_problem_for_every_bad_enumeration(tmp_path, monkeypatch, case):
+    src, staging = _two_trees(tmp_path)
+    staging_edit, source_edit = _BAD_ENUMERATIONS[case]
+    _fake_sddl(monkeypatch, staging_edit, source_edit)
+    assert data_migrate._acl_diff(src, staging)
+
+
+def test_sddl_parts_keeps_aces_in_order_and_skips_parentheses():
+    parts = data_migrate._sddl_parts("O:SYG:BAD:PAI(A;;FA;;;S-1-5-32-544)(XA;;FA;;;BU;(@User.x == 1))S:(AU;SA;FA;;;WD)")
+    assert parts["O"] == "SY" and parts["G"] == "BA" and parts["S"] == "(AU;SA;FA;;;WD)"
+    assert parts["D"] == "PAI(A;;FA;;;S-1-5-32-544)(XA;;FA;;;BU;(@User.x == 1))"
+
+
+def _fake_powershell(monkeypatch, returncode=0, stdout=b"", raises=None):
+    monkeypatch.setattr(data_migrate, "_powershell_exe", lambda: "powershell")
+
+    def run(cmd, **kw):
+        if raises:
+            raise raises
+        return subprocess.CompletedProcess(cmd, returncode, stdout, b"")
+
+    monkeypatch.setattr(data_migrate.subprocess, "run", run)
+
+
+@pytest.mark.parametrize("kw", [
+    {"returncode": 1, "stdout": b'[{"rel": ".", "sddl": "O:BAD:P"}]'},
+    {"stdout": b"not json"},
+    {"stdout": b""},
+    {"stdout": b"[]"},
+    {"stdout": b'{"rel": ".", "sddl": "O:BAD:P"}'},
+    {"stdout": b'[{"rel": ".", "sddl": ""}]'},
+    {"stdout": b'[{"rel": ".", "sddl": "O:BAD:P"}, {"rel": ".", "sddl": "O:BAD:P"}]'},
+    {"stdout": b'[{"sddl": "O:BAD:P"}]'},
+    {"raises": subprocess.TimeoutExpired("powershell", 1)},
+], ids=["exit-code", "not-json", "empty-output", "empty-list", "not-a-list", "empty-sddl", "duplicate", "no-rel", "timeout"])
+def test_sddl_map_fails_closed(monkeypatch, kw):
+    _fake_powershell(monkeypatch, **kw)
+    with pytest.raises(data_migrate.Failed, match="ACL_VERIFY_FAILED"):
+        data_migrate._sddl_map(Path("x"))
+
+
+def test_sddl_map_parses_the_enumeration(monkeypatch):
+    _fake_powershell(monkeypatch, stdout=b'\xef\xbb\xbf[{"rel": ".", "sddl": "O:BAD:P"}, {"rel": "a b/c.txt", "sddl": "O:SYD:AI"}]')
+    assert data_migrate._sddl_map(Path("x")) == {".": "O:BAD:P", "a b/c.txt": "O:SYD:AI"}
+
+
+@needs_windows
+def test_sddl_map_enumerates_the_whole_real_tree(tmp_path):
+    f = tmp_path / "dir with spaces (x)" / "a.txt"
+    f.parent.mkdir()
+    f.write_text("x", encoding="utf-8")
+    (tmp_path / "[br]").mkdir()
+    got = data_migrate._sddl_map(tmp_path)
+    assert set(got) == data_migrate._expected_rels(tmp_path) == {".", "dir with spaces (x)", "dir with spaces (x)/a.txt", "[br]"}
+    assert all(data_migrate._acl_key(s) is not None for s in got.values())
 
 
 def _aces(path: Path) -> list:
@@ -705,13 +833,13 @@ def _aces(path: Path) -> list:
 
 
 @needs_windows
-def test_icacls_output_parser_ignores_the_path_text(tmp_path):
-    f = tmp_path / "dir with spaces (x)" / "a.txt"
-    f.parent.mkdir()
-    f.write_text("x", encoding="utf-8")
-    aces = _aces(f)
-    assert aces and not any(str(tmp_path) in a for a in aces)
-    assert data_migrate._acl_map(f.parent.parent)["dir with spaces (x)/a.txt"] == frozenset(aces)
+def test_plain_tree_migrates_with_a_verified_acl_method(tmp_path, capsys):
+    src = _make_source(tmp_path)
+    dest = tmp_path / "dest"
+    code, out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 0, err
+    assert json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))["acl_method"] in (
+        "robocopy", "icacls", "sddl-verified")
 
 
 @needs_windows
@@ -735,3 +863,55 @@ def test_extra_ace_survives_the_move_or_the_move_is_refused(tmp_path, capsys):
         assert code == 1 and "MIGRATE_ACL_NOT_PRESERVED" in err
         assert _tree(src) == before and not dest.exists() and not (tmp_path / "data.MOVED_PRE_M3").exists()
         assert len(_failed(tmp_path)) == 1 and not _staging(tmp_path)
+
+
+# ---- step 6e: the destination / source names are re-checked at the very end -------------------------------------------
+def test_rollback_detects_a_destination_recreated_while_the_quarantine_is_removed(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    before = _tree(src)
+    dest = tmp_path / "dest"
+    assert _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))[0] == 0
+    real_rmtree = data_migrate._rmtree
+
+    def recreate_while_removing(path):
+        dest.mkdir()  # a halt writer publishes in the old place while the quarantine is deleted
+        (dest / "muse_halt.json").write_text("halt written during the removal", encoding="utf-8")
+        real_rmtree(path)
+
+    monkeypatch.setattr(data_migrate, "_rmtree", recreate_while_removing)
+    code, out, err = _run(capsys, "rollback", "--source", str(src), "--dest", str(dest))
+    assert code == 1 and "ROLLBACK_DEST_RECREATED" in err and "muse_halt.json" in err and "by hand" in err
+    assert "PASS" not in out and "halt written during the removal" not in err
+    assert _tree(src) == before  # the source is restored
+    assert _tree(dest) == {"muse_halt.json": hashlib.sha256(b"halt written during the removal").hexdigest()}
+    assert not (tmp_path / "data.MOVED_PRE_M3").exists()  # it became the source; nothing else was deleted
+
+
+def test_migrate_reports_the_old_path_recreated_right_before_the_end(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    before = _tree(src)
+    dest = tmp_path / "dest"
+    real_exit = data_migrate._LockHolder.__exit__
+
+    def exit_then_write(self, *exc):
+        real_exit(self, *exc)
+        if not src.exists():
+            src.mkdir()
+            (src / "muse_halt.json").write_text("late halt in the old path", encoding="utf-8")
+
+    monkeypatch.setattr(data_migrate._LockHolder, "__exit__", exit_then_write)
+    code, out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 1 and "MIGRATE_SOURCE_RECREATED" in err and "muse_halt.json" in err and "PASS" not in out
+    assert "late halt in the old path" not in err
+    assert (src / "muse_halt.json").read_text(encoding="utf-8") == "late halt in the old path"  # never touched
+    moved = tmp_path / "data.MOVED_PRE_M3"
+    assert _tree(moved) == before and (dest / "MIGRATED_FROM.json").is_file()  # both kept whole
+
+
+def test_pass_output_states_the_limit(tmp_path, capsys):
+    src = _make_source(tmp_path)
+    dest = tmp_path / "dest"
+    code, out, _err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 0 and "outside its reach" in out and "MUSE_HALT_FILE" in out
+    code, out, _err = _run(capsys, "rollback", "--source", str(src), "--dest", str(dest))
+    assert code == 0 and "outside its reach" in out
