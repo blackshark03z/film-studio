@@ -15,6 +15,11 @@ Commands:
   assemble          Hậu kỳ 1080p @ 24fps, Tag nhân vật, Hòa âm 4 tầng & EBU R128 2-Pass
 """
 
+try:
+    from . import _runtime_bootstrap  # must stay the first statement: verifies the runtime tree before core imports
+except ImportError:
+    import _runtime_bootstrap  # dual-import fallback (script run / muse_studio dir on sys.path)
+
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
@@ -1393,6 +1398,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "run-pool" and _runtime_bootstrap.lane_mode():
+        _runtime_bootstrap.refuse(
+            _runtime_bootstrap.TOKEN_LANE_RUN_POOL_REFUSED,
+            "a lane process sends only through `python -m muse_studio.pool_runner`",
+        )
+    # After all imports, before any command reads an account (run-pool, keyframes, accounts-*, ...).
+    _runtime_bootstrap.recheck_import_origins()
     return int(args.func(args) or 0)
 
 

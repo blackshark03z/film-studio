@@ -15,6 +15,11 @@ Registry: `muse_studio/data/lane_leases.json` (env `MUSE_LEASES_FILE` overrides;
 uses a temp registry and grants `sim_acc_XX` ids, never touching the real one).
 """
 
+try:
+    from . import _runtime_bootstrap  # must stay the first statement: verifies the runtime tree before core imports
+except ImportError:
+    import _runtime_bootstrap  # dual-import fallback (script run / muse_studio dir on sys.path)
+
 import argparse
 import json
 import sys
@@ -373,6 +378,7 @@ COMMANDS = {"open": cmd_open, "status": cmd_status, "renew": cmd_renew, "close":
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    _runtime_bootstrap.recheck_import_origins()  # after all imports, before any account or lease is read
     try:
         _emit(COMMANDS[args.subcommand](args))
         return 0

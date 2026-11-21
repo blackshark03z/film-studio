@@ -8,6 +8,9 @@ Master Film Assembly & Audio Post-Production for 1-Minute Native Dialogue Demo
 6. Chuẩn hóa EBU R128 (-16 LUFS) & Mux phụ đề SRT
 """
 
+if __import__("os").environ.get("STUDIO_LANE_MODE") == "1":  # M3 lane guard: a lane sends only through pool_runner
+    __import__("sys").stderr.write("RUNTIME_LANE_ENTRY_REFUSED: assemble_native_demo.py\n"); raise SystemExit(7)
+
 import json
 import os
 import re

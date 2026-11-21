@@ -1,3 +1,6 @@
+if __import__("os").environ.get("STUDIO_LANE_MODE") == "1":  # M3 lane guard: a lane sends only through pool_runner
+    __import__("sys").stderr.write("RUNTIME_LANE_ENTRY_REFUSED: test_muse_chat_interaction.py\n"); raise SystemExit(7)
+
 import asyncio
 from pathlib import Path
 from playwright.async_api import async_playwright
