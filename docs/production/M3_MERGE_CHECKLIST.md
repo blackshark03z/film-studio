@@ -69,9 +69,9 @@ B14 custody media (`*.mp4`, handoff `*.zip`) stays local under `_archive/m3_merg
 | Integration gate | `step4/STEP4_GATE_REPORT.md`: clean venv, wheel (299 entries), rule tests, bootstrap 57, AFP M3 14 all PASS; item 7 failed on 6 false positives, fixed by 9bbe72af | done |
 | Rerun on 9bbe72af | Muse suite 422 passed, 0 failed (435 s); staged-equivalent scan 0 hits, 23 allowed; `git status` clean (logs `D:\m3tmp_s4v\`) | done |
 | AFP full suite | 2806 passed, 209 skipped, 2 failed: `test_agentic_v2::test_capability_router_and_film08_agentic_plan_readonly_cli`, `test_defect_custody::test_real_film06_07_08_reviews_still_load_and_gate4_is_unchanged`; both need film media absent from the worktree and pass in AFP-stable | accepted, environmental |
-| Pre-send gate H1 | Added to plan Step 6: verbatim halt/lease copy with sha256, refuse while a lease is live, `MIGRATED_FROM.json`, `RUNTIME_DATA_NOT_MIGRATED` exit 7, launcher-built argv, drills | planned (Step 6) |
+| Pre-send gate H1 | Added to plan Step 6: verbatim halt/lease copy with sha256, refuse while a lease is live, `MIGRATED_FROM.json`, `RUNTIME_DATA_NOT_MIGRATED` exit 7, launcher-built argv, drills | code done (Step 6); live run pending |
 
-Coordinator, 2026-11-21: Step 4 gate met. Not pushed: origin is public, push held for the Owner. Carried: wheel ships
+Coordinator, 2026-11-21: Step 4 gate met. Not pushed then (origin was public; private and pushed 2026-11-22). Carried: wheel ships
 `muse_studio/tests` (Step 8); invalid `\d` escape warning in `src/muse_studio/tests/test_m3_data_dir.py:226` (nit).
 Next: Step 5 (`STEP5_BRIEF.md`, branch `studio/m3-step5`).
 
@@ -87,5 +87,22 @@ Next: Step 5 (`STEP5_BRIEF.md`, branch `studio/m3-step5`).
 | Negative drill | scratch clone `D:\m3tmp_s5\drill`: AFP 21/21 guards fired; Muse 18 fired, 3 covered by guards at import | done |
 | Merge into `studio/m3-merge` | 6fe62e1d | done, local only |
 
-Coordinator, 2026-11-21: Step 5 gate met. Not pushed (origin public). Accepted residual: `delete_account` removes the
+Coordinator, 2026-11-21: Step 5 gate met. Not pushed then (origin was public; pushed 2026-11-22). Accepted residual: `delete_account` removes the
 account record before `get_profile_dir` raises (only under a test root). Next: Step 6 (runtime tag, data move, H1).
+
+## Step 6 (code): runtime tag tool, data move, H1 (coordinator-verified 2026-11-22)
+
+| Item | Evidence | State |
+|---|---|---|
+| Commits | 6a a750ad15, 6b f644cf65, merge 99c20071; 6c b7edce05, f7247970, cfc92898; 6d 019c0f32; 6e 4b2bf9f5; 6f f1f87780 (`studio/m3-step6c`); briefs `STEP6C/6D/6E_BRIEF.md`, report `step6/STEP6C_REPORT.md` | done |
+| Migrate | copy to `<dest>.STAGING_<ts>` under the source lock, sha256 + ACL verify, source -> backup (re-hashed), no-overwrite publish, dest manifest re-check, final old-source-absent check (`MIGRATE_SOURCE_RECREATED`); `TOOL_VERSION` 3 | done |
+| Rollback | quarantine dest, compare with backup, backup -> source, dest absent before and after quarantine removal (`ROLLBACK_DEST_RECREATED`); refuses when the source name exists | done |
+| ACLs | copy by robocopy `/COPY:DATS` then `icacls /save`+`/restore`; verify owner + DACL SDDL per path (structured, fail closed: complete enumeration, no missing/extra path); labels `robocopy`/`icacls`/`sddl-verified`/`posix-copystat`; `MIGRATE_ACL_NOT_PRESERVED` has no override | done |
+| Codex review | 6c..6e REVISE (halt overwrite, recreated dest, fail-open ACL, quoted-paren SDDL) -> 6f ACCEPT (`D:\m3tmp_s6m\review\out5.md`) | done |
+| Full run (f1f87780) | AFP 3003 passed, 206 skipped, 2 known environmental failures; Muse 450 passed; canary unchanged (`D:\m3tmp_s6m\logs\full4`) | done |
+| Merge into `studio/m3-merge` | fast-forward to f1f87780 | done |
+
+Coordinator, 2026-11-22: Step 6 code gate met. 6-live (real data move, `studio-rt-<yyyymmdd>-1` tag, build under
+`C:\film-work\_rt`) runs only when Muse is idle (no live lease). This account cannot write NTFS security: a data dir
+with explicit ACEs is refused and must be moved from an elevated account; a plain inherited tree migrates with
+`sddl-verified`. Next: 6-live, then Steps 7-9.

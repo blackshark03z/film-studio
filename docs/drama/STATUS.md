@@ -1,3 +1,31 @@
+# 2026-11-22 — M3 merge: Step 6 code done (Codex ACCEPT, full suite GREEN), pushed — next 6-live, fresh session advised
+
+**Goal.** One Film Studio repo from AFP + Muse (`docs/production/M3_MERGE_PLAN.md`); then Round A/B, S2-lite, S5, P1.
+
+**Decisions, and why:**
+- Origin `blackshark03z/AI-Film-Pipeline` is PRIVATE since 2026-11-22, so the push hold is lifted (plain push, no
+  force, no tags; check `gh repo view --json visibility` before each push).
+- Data migrate (`src/film_studio/data_migrate.py`, `TOOL_VERSION` 3): staging copy + sha256/ACL verify, no-overwrite
+  publish, final re-checks (`MIGRATE_SOURCE_RECREATED`, `ROLLBACK_DEST_RECREATED`) so a halt written during the move is
+  never lost silently. ACL verify compares owner + DACL SDDL per path and fails closed; no override.
+- This Windows account cannot write NTFS security: 6-live works only if the real data dir has no explicit ACEs
+  (plain inherited tree -> `sddl-verified`); otherwise run the move from an elevated account.
+
+**Files changed:** `studio/m3-step6c` 019c0f32, 4b2bf9f5, f1f87780 (data_migrate + tests); `studio/m3-merge`
+fast-forwarded to f1f87780. AFP-stable: `M3_MERGE_CHECKLIST.md` Step 6 section, briefs `STEP6C/6D/6E_BRIEF.md`.
+
+**Checked:** full suite on f1f87780 GREEN (AFP 3003 passed, 2 known env failures; Muse 450; canary unchanged; logs
+`D:\m3tmp_s6m\logs\full4`); Codex `D:\m3tmp_s6m\review\out5.md` ACCEPT.
+
+**Open:** 6-live (real move of `D:\Muse\muse_studio\data` to `%LOCALAPPDATA%\FilmStudio\muse-data`, real
+`studio-rt-<yyyymmdd>-1` tag + build under `C:\film-work\_rt`) only when Muse is idle (no process, no live lease);
+Steps 7-9; backlog as in the entry below.
+
+**Test commands:** in `wt-m3-merge` with its venv: `bash /d/m3tmp_s6m/run.sh <name> [--fast]` (wraps
+`studio test --allow-known-env-failures`, logs under `D:\m3tmp_s6m\logs\<name>`).
+
+**Next:** fresh coordinator session: confirm Muse idle -> 6-live (worker, Sonnet) -> Step 7.
+
 # 2026-11-21 — M3 merge: Steps 1-5 done on `studio/m3-merge` (local), Step 6 split code/live — fresh coordinator session advised
 
 **Goal.** One Film Studio repo from AFP + Muse (`docs/production/M3_MERGE_PLAN.md`); then Round A/B, S2-lite, S5, P1.
