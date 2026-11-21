@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from film_studio.paths import require_test_owned
 from film_pipeline.production.halt import state_dir
 from film_pipeline.production.runtime import atomic_json, atomic_text
 
@@ -67,7 +68,7 @@ def _now() -> str:
 
 
 def default_jobs_db() -> Path:
-    return state_dir() / JOBS_DB_FILENAME
+    return require_test_owned(state_dir() / JOBS_DB_FILENAME)
 
 
 def make_job_key(film_id: str, wave_id: str, kind: str, account_id: str) -> str:
@@ -124,7 +125,7 @@ class JobStore:
     """The S2-lite job database. Every method opens its own short connection; ``transaction`` is ``BEGIN IMMEDIATE``."""
 
     def __init__(self, path: Path | str | None = None) -> None:
-        self.path = Path(path) if path else default_jobs_db()
+        self.path = require_test_owned(Path(path) if path else default_jobs_db())
         self._init()
 
     def _connect(self) -> sqlite3.Connection:

@@ -8,6 +8,23 @@ import os
 from pathlib import Path
 
 DATA_DIR_ENV = "MUSE_DATA_DIR"
+TEST_ROOT_ENV = "FILM_STUDIO_TEST_ROOT"
+
+
+def require_test_owned(path) -> Path:
+    """Test-root guard (M3 plan section 5.2): a no-op unless `FILM_STUDIO_TEST_ROOT` is set; then the resolved path
+    must lie inside that root or `RuntimeError` is raised. Inline stdlib copy of `film_studio.paths.require_test_owned`
+    (Muse must not import `film_studio`, and runs as `core.*` too); keep the two in lockstep."""
+    path = Path(path)
+    raw = os.environ.get(TEST_ROOT_ENV, "").strip()
+    if not raw:
+        return path
+    root = Path(raw).resolve(strict=False)
+    resolved = path.absolute().resolve(strict=False)
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(root)) and not any(
+            os.path.normcase(str(parent)) == os.path.normcase(str(root)) for parent in resolved.parents):
+        raise RuntimeError(f"test isolation: {path} is outside the test root {root}; refusing to touch it")
+    return path
 
 
 def _require_absolute(path: Path, source: str) -> Path:
@@ -27,5 +44,5 @@ def default_data_dir() -> Path:
 def resolve_data_dir() -> Path:
     env = os.environ.get(DATA_DIR_ENV, "").strip()
     if env:
-        return _require_absolute(Path(env).expanduser(), DATA_DIR_ENV)
-    return default_data_dir()
+        return require_test_owned(_require_absolute(Path(env).expanduser(), DATA_DIR_ENV))
+    return require_test_owned(default_data_dir())

@@ -14,10 +14,12 @@ from pydantic import BaseModel, Field
 try:
     from . import send_halt
     from .config import ACCOUNTS_FILE, PROFILES_DIR, DEFAULT_MUSE_URL
+    from .data_dir import require_test_owned
     from .tempmail_client import TempMailClient
 except ImportError:
     from core import send_halt
     from core.config import ACCOUNTS_FILE, PROFILES_DIR, DEFAULT_MUSE_URL
+    from core.data_dir import require_test_owned
     from core.tempmail_client import TempMailClient
 
 # Verification / unusual-activity page text (lower case). Seeing one stops ALL sending: never fail over to another
@@ -192,8 +194,9 @@ _REPLACE_RETRIES = 8  # os.replace on Windows can hit a sharing violation while 
 
 class AccountManager:
     def __init__(self, storage_file: Path = ACCOUNTS_FILE, profiles_dir: Path = PROFILES_DIR):
-        self.storage_file = storage_file
-        self.profiles_dir = profiles_dir
+        # Test-root guard (M3 step 5): explicit arguments are validated too, not only the defaults.
+        self.storage_file = require_test_owned(storage_file)
+        self.profiles_dir = require_test_owned(profiles_dir)
         self.lock = threading.RLock()
         self._txn_depth = 0
         self._verify_locks: Dict[str, threading.Lock] = {}

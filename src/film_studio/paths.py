@@ -5,6 +5,28 @@ import os
 from pathlib import Path
 
 
+TEST_ROOT_ENV = "FILM_STUDIO_TEST_ROOT"
+
+
+def require_test_owned(path: "os.PathLike[str] | str") -> Path:
+    """Test-root guard (M3 plan section 5.2). Returns `path` unchanged unless `FILM_STUDIO_TEST_ROOT` is set; then the
+    resolved path must lie inside that root or `RuntimeError` is raised. It validates the destination, not the
+    default, so a non-default production path (a typo, an old path, an override) is refused too.
+
+    Stdlib only. `muse_studio.core.data_dir` carries an inline copy (Muse must not import this package); keep the
+    two in lockstep."""
+    path = Path(path)
+    raw = os.environ.get(TEST_ROOT_ENV, "").strip()
+    if not raw:
+        return path
+    root = Path(raw).resolve(strict=False)
+    resolved = path.absolute().resolve(strict=False)
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(root)) and not any(
+            os.path.normcase(str(parent)) == os.path.normcase(str(root)) for parent in resolved.parents):
+        raise RuntimeError(f"test isolation: {path} is outside the test root {root}; refusing to touch it")
+    return path
+
+
 def _under_pytest() -> bool:
     return "PYTEST_CURRENT_TEST" in os.environ
 
@@ -12,22 +34,32 @@ def _under_pytest() -> bool:
 def _resolve(env_name: str, default: Path) -> Path:
     raw = os.environ.get(env_name, "").strip()
     if raw:
-        return Path(raw)
+        return require_test_owned(Path(raw))
     if _under_pytest():
         raise RuntimeError(
             f"{env_name} is unset under pytest: refusing to fall back to the real default {default}; "
             f"point {env_name} at a scratch directory"
         )
-    return default
+    return require_test_owned(default)
+
+
+def default_muse_data_dir() -> Path:
+    r"""The production default, `%LOCALAPPDATA%\FilmStudio\muse-data` (no env override, nothing created)."""
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    base = Path(local) if local else Path.home() / "AppData" / "Local"
+    return base / "FilmStudio" / "muse-data"
+
+
+def default_afp_state_dir() -> Path:
+    """The production default, `~/.afp` (no env override, nothing created)."""
+    return Path.home() / ".afp"
 
 
 def muse_data_dir() -> Path:
     r"""Muse secrets and runtime state: `MUSE_DATA_DIR`, else `%LOCALAPPDATA%\FilmStudio\muse-data`."""
-    local = os.environ.get("LOCALAPPDATA", "").strip()
-    base = Path(local) if local else Path.home() / "AppData" / "Local"
-    return _resolve("MUSE_DATA_DIR", base / "FilmStudio" / "muse-data")
+    return _resolve("MUSE_DATA_DIR", default_muse_data_dir())
 
 
 def afp_state_dir() -> Path:
     """AFP machine state (broker DB, production halt): `AFP_STATE_DIR`, else `~/.afp`."""
-    return _resolve("AFP_STATE_DIR", Path.home() / ".afp")
+    return _resolve("AFP_STATE_DIR", default_afp_state_dir())
