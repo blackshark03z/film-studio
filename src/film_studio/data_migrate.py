@@ -15,20 +15,28 @@ that has open handles inside it, so there the holder is released immediately bef
 held until the end. Either way the renamed backup is re-hashed against the destination manifest, which catches any write
 that slipped in.
 
-migrate: refuses while any lane lease is live or any `*.lock` outside `profiles/` has a live holder, refuses a non-empty
-  destination (and, first, a destination `muse_halt.json` whose bytes differ from the source, so a newer halt is never
-  overwritten), copies with `robocopy /COPY:DATS` (ACLs preserved; `shutil.copy2` and `acl_preserved: false` in the marker
-  where robocopy is unavailable), hashes every file source vs destination in-process (sha256), writes
-  `MIGRATED_FROM.json` into the destination, renames the source to `<source>.MOVED_PRE_M3`, then re-hashes that backup
-  and checks the source path is gone. Any difference renames the backup back and moves the destination to
-  `<dest>.FAILED_<ts>` (exit 1, token `POST_RENAME_VERIFY_FAILED` / `SOURCE_RECREATED_AFTER_RENAME`). A failed copy also
-  moves the destination to `.FAILED_<ts>`; nothing is ever deleted. `muse_halt.json` and `lane_leases.json` are copied
-  verbatim and their sha256 is recorded in the marker. A halt is never cleared or edited.
-rollback: only when every destination file still matches the marker hashes and no extra or missing file exists; then,
-  under the lock holder, the destination is renamed to `<dest>.ROLLBACK_<ts>`, compared (file set + sha256) with the
-  backup, and only when equal is the backup renamed back and the quarantine removed. If they differ (for example a halt
-  written after the move) the quarantine is renamed back, everything is kept and the tool exits 1 naming the differing
-  files. Otherwise it refuses (exit 2): a lane has written to it.
+migrate: refuses while any lane lease is live or any `*.lock` outside `profiles/` has a live holder, refuses a destination
+  that is non-empty (and, first, one whose `muse_halt.json` differs from the source's, so a newer halt is never
+  overwritten). Windows cannot hold an in-directory lock across a directory rename, so the tool never writes into the live
+  destination name and never overwrites: it builds `<dest>.STAGING_<ts>` (copy, sha256 verify, ACL verify, marker), renames
+  the source to `<source>.MOVED_PRE_M3`, re-hashes that backup, and publishes with a no-overwrite rename
+  `staging -> dest`. If `dest` appeared meanwhile (a late halt writer) it is NOT touched: the backup is renamed back, the
+  staging copy is kept, exit 1 with `MIGRATE_DEST_APPEARED` and the names found in dest. After publishing, the dest
+  manifest must equal the source manifest (plus the marker) and the source path must be absent, else the publish and the
+  move are undone. Any failure before the publish moves the staging copy to `<dest>.FAILED_<ts>`; nothing is ever deleted.
+  ACLs must be preserved (plan section 1.4): robocopy `/COPY:DATS`, else a `icacls /save` + `/restore`, then the DACL of
+  every file and directory is compared source vs staging; a mismatch (or both methods failing) is
+  `MIGRATE_ACL_NOT_PRESERVED` (no override). The marker records `acl_method` (robocopy | icacls | inherited-verified |
+  posix-copystat).
+  `muse_halt.json` and `lane_leases.json` are copied verbatim and their sha256 is recorded in the marker. A halt is never
+  cleared or edited.
+rollback: only when the source name is free and every destination file still matches the marker hashes with no extra or
+  missing file; then, under the lock holder, the destination is renamed to `<dest>.ROLLBACK_<ts>`, compared (file set +
+  sha256) with the backup, and only when equal is the backup renamed back. If the destination name exists again after that
+  (a halt writer recreated it) everything is kept and the tool exits 1 with `ROLLBACK_DEST_RECREATED`: the Owner moves any
+  halt there into the restored source by hand (the tool never writes or clears a halt); otherwise the quarantine is removed.
+  If the quarantine differs from the backup (a halt written after the move) it is renamed back, everything is kept and the
+  tool exits 1 naming the differing files. A destination changed since the move is refused (exit 2).
 
 Exit codes: 0 PASS, 1 FAIL (copy/verify/rename error), 2 REFUSED.
 """
@@ -38,6 +46,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -49,7 +58,7 @@ from pathlib import Path
 
 from film_studio.paths import require_test_owned
 
-TOOL_VERSION = "2"
+TOOL_VERSION = "3"
 MARKER_NAME = "MIGRATED_FROM.json"
 MOVED_SUFFIX = ".MOVED_PRE_M3"
 HALT_NAME = "muse_halt.json"
@@ -275,27 +284,141 @@ def _robocopy(exe: str, source: Path, dest: Path, copy_flags: str) -> int:
                           stderr=subprocess.DEVNULL).returncode
 
 
-def _copy_tree(source: Path, dest: Path, dirs: list[Path], files: list[Path]) -> bool:
-    """Copy `source` into the empty `dest`. Returns whether ACLs were preserved (robocopy /COPY:DATS).
+_ACE_RE = re.compile(r"^(?P<who>.+?):(?P<perms>(?:\([^()]*\))+)$")
+ACL_REFUSAL_CODE = "MIGRATE_ACL_NOT_PRESERVED"
 
-    A non-elevated Windows account cannot always write NTFS security (robocopy exit >= 8 with "Copying NTFS Security
-    ... Access is denied"); the data copy is then repeated without security (`/COPY:DAT`, the destination inherits its
-    parent's ACL) and the caller records `acl_preserved: false`. Every byte is still hash-verified afterwards; a second
-    failure is a real failure."""
-    exe = _robocopy_exe()
-    if exe:
-        if _robocopy(exe, source, dest, "DATS") < 8:
-            return True
-        if _robocopy(exe, source, dest, "DAT") >= 8:
-            raise Failed("robocopy failed")
+
+def _icacls_exe() -> str | None:
+    return shutil.which("icacls") if os.name == "nt" else None
+
+
+def _oem_codec() -> str:
+    try:
+        import ctypes
+
+        return f"cp{ctypes.windll.kernel32.GetOEMCP()}"  # type: ignore[attr-defined]
+    except Exception:
+        return "utf-8"
+
+
+def _acl_map(root: Path) -> dict[str, frozenset[str]]:
+    """`{relative path: set of 'who:(perms)' entries}` for `root` and everything below it, from one `icacls /T /C` run.
+
+    A path is recognised from the set of paths the tree walk knows (the longest known prefix of a block's first line), the
+    ACE entries are parsed on their own (`who:(perms)(perms)`), so a colon or a space in the path never leaks into an entry.
+    A path icacls did not report is simply absent from the result (the comparison then fails closed)."""
+    exe = _icacls_exe()
+    if not exe:
+        raise Failed("icacls is not available")
+    dirs, files = _walk(root)
+    known = {str(root): "."}
+    known.update({str(p): _rel(p, root) for p in dirs + files})
+    proc = subprocess.run([exe, str(root), "/T", "/C"], capture_output=True)
+    text = proc.stdout.decode(_oem_codec(), errors="replace")
+    result: dict[str, set[str]] = {}
+    current: str | None = None
+    for raw in text.splitlines():
+        if not raw.strip():
+            current = None
+            continue
+        if raw[0] in " \t":  # a continuation line: one more entry of the current path
+            rest = raw.strip()
+        else:
+            current = None
+            rest = ""
+            for i in [m.start() for m in re.finditer(" ", raw)] + [len(raw)]:
+                if raw[:i] in known:
+                    current, rest = known[raw[:i]], raw[i:].strip()
+            if current is None:
+                continue  # the summary line or an error line
+            result.setdefault(current, set())
+        if current is not None and rest:
+            m = _ACE_RE.match(rest)
+            if m:
+                result[current].add(f"{m.group('who')}:{m.group('perms')}")
+    return {k: frozenset(v) for k, v in result.items()}
+
+
+def _acl_diff(source: Path, staging: Path) -> list[str]:
+    """Relative names whose DACL entries differ between the two trees (an entry set missing on either side differs)."""
+    try:
+        left, right = _acl_map(source), _acl_map(staging)
+    except (OSError, Refused, Failed):
+        return ["(ACLs unreadable)"]
+    return sorted(k for k in set(left) | set(right) if left.get(k) != right.get(k))
+
+
+def _icacls_restore(source: Path, staging: Path) -> bool:
+    """`icacls <src> /save` then `icacls <staging-parent> /restore`. The saved names start with the source directory's
+    name; they are rewritten to the staging directory's name (it differs). Returns whether icacls reported success."""
+    exe = _icacls_exe()
+    if not exe:
         return False
+    fd, aclfile = tempfile.mkstemp(prefix="m3_acl_", suffix=".txt")
+    os.close(fd)
+    try:
+        saved = subprocess.run([exe, str(source), "/save", aclfile, "/T", "/C"], capture_output=True)
+        if saved.returncode != 0:
+            return False
+        lines = Path(aclfile).read_bytes().decode("utf-16").splitlines(keepends=True)
+        out = []
+        for ln in lines:
+            core = ln.rstrip("\r\n")
+            if core and not re.match(r"^[DOGS]:", core):  # a name line (a descriptor line starts with `D:` / `S:` ...)
+                head, sep, tail = core.partition("\\")
+                if head == source.name:
+                    ln = staging.name + sep + tail + ln[len(core):]
+            out.append(ln)
+        Path(aclfile).write_bytes("".join(out).encode("utf-16"))
+        return subprocess.run([exe, str(staging.parent), "/restore", aclfile, "/C"],
+                              capture_output=True).returncode == 0
+    except (OSError, ValueError, UnicodeError):
+        return False
+    finally:
+        try:
+            os.unlink(aclfile)
+        except OSError:
+            pass
+
+
+def _copy2_tree(source: Path, dest: Path, dirs: list[Path], files: list[Path]) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
     for d in dirs:
         (dest / d.relative_to(source)).mkdir(parents=True, exist_ok=True)
     for f in files:
         shutil.copy2(f, dest / f.relative_to(source))
     for d in reversed(dirs):  # attributes of directories last, deepest first
         shutil.copystat(d, dest / d.relative_to(source))
-    return False
+    shutil.copystat(source, dest)
+
+
+def _copy_tree(source: Path, staging: Path, dirs: list[Path], files: list[Path]) -> str:
+    """Copy `source` into the not yet existing `staging`; returns the ACL method that worked.
+
+    Non-Windows: `shutil.copy2` (`posix-copystat`). Windows (plan section 1.4: ACLs must be preserved, no override):
+    robocopy `/COPY:DATS`; if that fails or its DACLs differ, the data is copied (robocopy `/COPY:DAT`, else copy2) and
+    the DACLs are applied with `icacls /save` + `/restore`. Either way the DACL of every file and directory of the
+    staging tree must equal the source's (when `icacls /restore` itself failed but the DACLs are equal anyway, because
+    the source carries only inherited defaults, the method is recorded as `inherited-verified`); anything else is
+    `MIGRATE_ACL_NOT_PRESERVED` (nothing is deleted)."""
+    if os.name != "nt":
+        _copy2_tree(source, staging, dirs, files)
+        return "posix-copystat"
+    exe = _robocopy_exe()
+    if exe and _robocopy(exe, source, staging, "DATS") < 8 and not _acl_diff(source, staging):
+        return "robocopy"
+    if exe:
+        if _robocopy(exe, source, staging, "DAT") >= 8:
+            raise Failed("robocopy failed")
+    else:
+        _copy2_tree(source, staging, dirs, files)
+    restored = _icacls_restore(source, staging)
+    bad = _acl_diff(source, staging)
+    if not bad:  # the comparison is the gate: equal DACLs everywhere, whichever way they got there
+        return "icacls" if restored else "inherited-verified"
+    raise Failed(f"{ACL_REFUSAL_CODE}: neither robocopy /COPY:DATS nor icacls /save + /restore could carry the security "
+                 f"descriptors of this tree to the copy ({len(bad)} path(s) differ); section 1.4 requires them to be "
+                 "preserved, so the move is refused (run it from an account that may write NTFS security)")
 
 
 def _check_dest(source: Path, dest: Path) -> None:
@@ -332,21 +455,21 @@ def _rmtree(path: Path) -> None:
     shutil.rmtree(path, onerror=_chmod_retry)
 
 
-def _quarantine(path: Path, tag: str) -> str:
-    """Move `path` aside to `<path>.<tag>_<ts>` (an empty directory is simply removed: nothing to keep). Returns what
-    happened, as text for the error message; never deletes data."""
+def _quarantine(path: Path, tag: str, name_from: Path | None = None) -> str:
+    """Move `path` aside to `<name_from or path>.<tag>_<ts>` (an empty directory is simply removed: nothing to keep).
+    Returns what happened, as text for the error message; never deletes data."""
     try:
         if path.is_dir() and not any(path.iterdir()):
             path.rmdir()
-            return "the empty destination was removed"
-        target = _unique_name(path, tag)
+            return "the empty destination copy was removed"
+        target = _unique_name(name_from or path, tag)
         os.rename(path, target)
-        return f"the destination was kept as {target.name}"
+        return f"the destination copy was kept as {target.name}"
     except OSError as exc:
-        return f"the destination could NOT be moved aside ({type(exc).__name__}) and was left in place"
+        return f"the destination copy could NOT be moved aside ({type(exc).__name__}) and was left in place"
 
 
-def _undo_move(source: Path, moved: Path, dest: Path, bad: list[str], recreated: bool) -> Failed:
+def _undo_move(source: Path, moved: Path, staging: Path, dest: Path, bad: list[str], recreated: bool) -> Failed:
     """The renamed backup differs from the verified copy (or the source path exists again): restore, quarantine."""
     restored = False
     if not recreated:
@@ -355,7 +478,7 @@ def _undo_move(source: Path, moved: Path, dest: Path, bad: list[str], recreated:
             restored = True
         except OSError:
             restored = False
-    where = _quarantine(dest, "FAILED")
+    where = _quarantine(staging, "FAILED", name_from=dest)
     if recreated:
         return Failed("SOURCE_RECREATED_AFTER_RENAME: something wrote the source path again after it was renamed; "
                       f"{moved.name} is kept, {where}, nothing was deleted; escalate to the AFP Tech Lead")
@@ -363,6 +486,78 @@ def _undo_move(source: Path, moved: Path, dest: Path, bad: list[str], recreated:
                   + ("the backup was renamed back to the source name" if restored else
                      f"the backup could NOT be renamed back and stays as {moved.name}")
                   + f"; {where}; nothing was deleted")
+
+
+class _DestAppeared(Exception):
+    def __init__(self, names: list[str]):
+        super().__init__("the destination name exists")
+        self.names = names
+
+
+def _top_names(path: Path) -> list[str]:
+    try:
+        return sorted(p.name for p in path.iterdir()) if path.is_dir() else ["(not a directory)"]
+    except OSError:
+        return ["(unreadable)"]
+
+
+def _publish(staging: Path, dest: Path) -> None:
+    """Publish with a no-overwrite rename. An empty pre-created `dest` directory is removed first (`rmdir` only works on
+    an empty directory, so no data can be lost). If the name exists right before the rename, or the rename fails and the
+    name exists (Windows: the rename itself refuses to overwrite), `_DestAppeared` carries the names found there."""
+    try:
+        if dest.is_dir() and not any(dest.iterdir()):
+            dest.rmdir()
+    except OSError:
+        pass
+    if os.path.lexists(dest):
+        raise _DestAppeared(_top_names(dest))
+    try:
+        os.rename(staging, dest)
+    except OSError:
+        if os.path.lexists(dest):
+            raise _DestAppeared(_top_names(dest))
+        raise
+
+
+def _undo_blocked(source: Path, moved: Path, staging: Path, appeared: list[str] | None, err: str = "") -> Failed:
+    """The publish could not happen: the backup goes back to the source name, the staging copy and whatever sits in the
+    destination are kept untouched."""
+    restored = False
+    if not source.exists():
+        try:
+            os.rename(moved, source)
+            restored = True
+        except OSError:
+            restored = False
+    back = ("the backup was renamed back to the source name" if restored else
+            f"the backup could NOT be renamed back and stays as {moved.name}")
+    if appeared is not None:
+        return Failed("MIGRATE_DEST_APPEARED: the destination name was created while the move ran (a halt writer?); it "
+                      f"was not touched and holds: {_names(appeared)}; {back}; the verified copy is kept as "
+                      f"{staging.name}; nothing was deleted; escalate to the AFP Tech Lead")
+    return Failed(f"MIGRATE_PUBLISH_FAILED: the rename of the copy to the destination failed ({err}); {back}; the "
+                  f"verified copy is kept as {staging.name}; nothing was deleted")
+
+
+def _undo_published(source: Path, moved: Path, staging: Path, dest: Path, bad: list[str]) -> Failed:
+    """After publishing, the destination differs from the source manifest (or the source path exists): undo both renames."""
+    parts = []
+    try:
+        os.rename(dest, staging)
+        parts.append(f"the published copy was renamed back to {staging.name}")
+    except OSError as exc:
+        parts.append(f"the published copy could NOT be renamed back ({type(exc).__name__}) and stays at the destination")
+    if source.exists():
+        parts.append(f"the source name exists again, so the backup stays as {moved.name}")
+    else:
+        try:
+            os.rename(moved, source)
+            parts.append("the backup was renamed back to the source name")
+        except OSError as exc:
+            parts.append(f"the backup could NOT be renamed back ({type(exc).__name__}) and stays as {moved.name}")
+    return Failed(f"POST_PUBLISH_VERIFY_FAILED: the published destination differs from the source manifest "
+                  f"({_names(bad)}); " + "; ".join(parts) + "; nothing was deleted")
 
 
 def migrate(source: Path, dest: Path, dry_run: bool = False) -> dict:
@@ -387,17 +582,20 @@ def migrate(source: Path, dest: Path, dry_run: bool = False) -> dict:
         dirs, files = _walk(source)  # again, now that the locks are held
         total = sum(f.stat().st_size for f in files)
         manifest: dict[str, str] = {}
-        dest.mkdir(parents=True, exist_ok=True)
+        staging = dest.with_name(f"{dest.name}.STAGING_{_stamp()}")
+        if os.path.lexists(staging):
+            raise Refused(f"{staging.name} already exists; refusing to reuse the name")
+        dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            acl_preserved = _copy_tree(source, dest, dirs, files)
+            acl_method = _copy_tree(source, staging, dirs, files)
             for f in files:
                 want = _sha256_file(f)
-                if _sha256_file(dest / f.relative_to(source)) != want:
-                    raise Failed("sha256 mismatch between source and destination")
+                if _sha256_file(staging / f.relative_to(source)) != want:
+                    raise Failed("sha256 mismatch between source and destination copy")
                 manifest[_rel(f, source)] = want
-            dest_files = _walk(dest)[1]
-            if sorted(_rel(p, dest) for p in dest_files) != sorted(manifest):
-                raise Failed("the destination file set differs from the source")
+            staged_files = _walk(staging)[1]
+            if sorted(_rel(p, staging) for p in staged_files) != sorted(manifest):
+                raise Failed("the destination copy's file set differs from the source")
             marker = {
                 "source": str(source),
                 "dest": str(dest),
@@ -405,11 +603,12 @@ def migrate(source: Path, dest: Path, dry_run: bool = False) -> dict:
                 "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "tool": "film_studio.data_migrate",
                 "tool_version": TOOL_VERSION,
-                "acl_preserved": acl_preserved,
+                "acl_method": acl_method,
                 "verbatim_sha256": {name: manifest.get(name) for name in VERBATIM},
                 "files": manifest,
             }
-            (dest / MARKER_NAME).write_text(json.dumps(marker, indent=2, sort_keys=True), encoding="utf-8")
+            (staging / MARKER_NAME).write_text(json.dumps(marker, indent=2, sort_keys=True), encoding="utf-8")
+            marker_sha = _sha256_file(staging / MARKER_NAME)
             if moved.exists():
                 raise Failed(f"{moved.name} appeared during the copy")
             if os.name == "nt":
@@ -417,15 +616,25 @@ def migrate(source: Path, dest: Path, dry_run: bool = False) -> dict:
             os.rename(source, moved)
         except Exception as exc:
             holder.release()
-            where = _quarantine(dest, "FAILED")
+            where = _quarantine(staging, "FAILED", name_from=dest)
             detail = str(exc) if isinstance(exc, (Failed, Refused)) else f"{type(exc).__name__} during the move"
             raise Failed(f"{detail}; {where}; the source is untouched") from exc
         bad = _differing(moved, manifest)
         recreated = source.exists()
         if bad or recreated:
-            raise _undo_move(source, moved, dest, bad, recreated)
-    return {"mode": "migrate", "files": len(files), "bytes": total, "renamed_to": moved.name,
-            "acl_preserved": acl_preserved}
+            raise _undo_move(source, moved, staging, dest, bad, recreated)
+        try:
+            _publish(staging, dest)
+        except _DestAppeared as exc:
+            raise _undo_blocked(source, moved, staging, exc.names) from exc
+        except OSError as exc:
+            raise _undo_blocked(source, moved, staging, None, type(exc).__name__) from exc
+        bad = _differing(dest, {**manifest, MARKER_NAME: marker_sha})
+        if source.exists():
+            bad.append("(the source path exists again)")
+        if bad:
+            raise _undo_published(source, moved, staging, dest, bad)
+    return {"mode": "migrate", "files": len(files), "bytes": total, "renamed_to": moved.name, "acl_method": acl_method}
 
 
 def rollback(source: Path, dest: Path) -> dict:
@@ -474,6 +683,15 @@ def rollback(source: Path, dest: Path) -> dict:
             os.rename(quarantine, dest)
             raise Failed(f"ROLLBACK_MISMATCH: the destination differs from the backup ({_names(sorted(set(bad)))}); "
                          "nothing was changed or deleted; escalate to the AFP Tech Lead")
+        if os.path.lexists(dest):  # a halt writer recreated the destination name after the quarantine rename
+            try:
+                names = sorted(_rel(p, dest) for p in _walk(dest)[1]) if dest.is_dir() else ["(not a directory)"]
+            except (OSError, Refused):
+                names = _top_names(dest)
+            raise Failed(f"ROLLBACK_DEST_RECREATED: the destination name exists again (a halt writer?); it holds: "
+                         f"{_names(names)}. The source was restored, {quarantine.name} and the recreated destination "
+                         "are both kept, nothing was deleted. The Owner must move any halt written there into the "
+                         "restored source by hand; this tool never writes or clears a halt")
         _rmtree(quarantine)
     return {"mode": "rollback", "files": len(recorded), "bytes": sum(p.stat().st_size for p in source.rglob("*") if p.is_file())}
 
@@ -505,8 +723,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: {exc}" if isinstance(exc, (Failed, RuntimeError)) else f"FAIL: {type(exc).__name__}", file=sys.stderr)
         return EXIT_FAIL
     extra = f" renamed_to={res['renamed_to']}" if "renamed_to" in res else ""
-    if res.get("acl_preserved") is False:
-        extra += " acl_preserved=false"
+    if "acl_method" in res:
+        extra += f" acl_method={res['acl_method']}"
     print(f"{res['mode'].upper()} PASS files={res['files']} bytes={res['bytes']}{extra}")
     return EXIT_PASS
 

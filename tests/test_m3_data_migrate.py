@@ -487,41 +487,178 @@ def test_rollback_leaves_no_quarantine_behind(tmp_path, capsys):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["data"]
 
 
-# ---- (f) Windows ACLs ------------------------------------------------------------------------------------------------
-def test_without_robocopy_the_copy_falls_back_and_records_acl_preserved_false(tmp_path, capsys, monkeypatch):
+# ---- (6d) staging publish, recreated destination, ACLs -------------------------------------------------------------
+def _staging(tmp_path: Path) -> list[Path]:
+    return sorted(p for p in tmp_path.iterdir() if ".STAGING_" in p.name)
+
+
+def _failed(tmp_path: Path) -> list[Path]:
+    return sorted(p for p in tmp_path.iterdir() if p.name.startswith("dest.FAILED_"))
+
+
+def test_dest_appearing_before_the_publish_is_never_touched(tmp_path, capsys, monkeypatch):
     src = _make_source(tmp_path)
     before = _tree(src)
-    monkeypatch.setattr(data_migrate, "_robocopy_exe", lambda: None)
+    dest = tmp_path / "dest"
+    real_rename = os.rename
+
+    def late_dest(a, b, *rest, **kw):
+        real_rename(a, b, *rest, **kw)
+        if Path(a) == src and str(b).endswith(".MOVED_PRE_M3"):  # a halt writer creates the destination right now
+            dest.mkdir()
+            (dest / "muse_halt.json").write_text("a newer halt", encoding="utf-8")
+
+    monkeypatch.setattr(os, "rename", late_dest)
+    code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 1 and "MIGRATE_DEST_APPEARED" in err and "muse_halt.json" in err
+    assert "a newer halt" not in err  # names only
+    assert _tree(src) == before and not (tmp_path / "data.MOVED_PRE_M3").exists()  # the backup went back
+    assert _tree(dest) == {"muse_halt.json": hashlib.sha256(b"a newer halt").hexdigest()}  # untouched
+    kept = _staging(tmp_path)
+    assert len(kept) == 1 and (kept[0] / "muse_halt.json").read_bytes() == HALT_BYTES  # the verified copy is kept
+    assert (kept[0] / "MIGRATED_FROM.json").is_file()
+
+
+def test_migrate_never_writes_into_the_live_destination_name(tmp_path, capsys, monkeypatch):
+    """Everything is built under the staging name; the destination name only ever appears through the final rename."""
+    src = _make_source(tmp_path)
+    dest = tmp_path / "dest"
+    seen = []
+    real_hash = data_migrate._sha256_file
+
+    def spy(path):
+        seen.append(dest.exists())
+        return real_hash(path)
+
+    monkeypatch.setattr(data_migrate, "_sha256_file", spy)
+    code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 0, err
+    assert seen and not any(seen[: len(seen) // 2])  # copy and verify happened while dest did not exist yet
+    assert dest.is_dir() and not _staging(tmp_path)
+
+
+def test_empty_precreated_dest_is_replaced_by_the_publish(tmp_path, capsys):
+    src = _make_source(tmp_path)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 0, err
+    assert (dest / "MIGRATED_FROM.json").is_file() and not _staging(tmp_path)
+
+
+def test_post_publish_manifest_mismatch_is_undone(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    before = _tree(src)
+    dest = tmp_path / "dest"
+    real_rename = os.rename
+
+    def tamper(a, b, *rest, **kw):
+        real_rename(a, b, *rest, **kw)
+        if Path(b) == dest and ".STAGING_" in str(a):
+            (dest / "late_halt.json").write_text("written right after the publish", encoding="utf-8")
+
+    monkeypatch.setattr(os, "rename", tamper)
+    code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 1 and "POST_PUBLISH_VERIFY_FAILED" in err and "late_halt.json" in err
+    assert _tree(src) == before and not dest.exists() and not (tmp_path / "data.MOVED_PRE_M3").exists()
+    kept = _staging(tmp_path)
+    assert len(kept) == 1 and (kept[0] / "late_halt.json").is_file() and (kept[0] / "muse_halt.json").is_file()
+
+
+def test_rollback_detects_a_destination_recreated_after_the_quarantine(tmp_path, capsys, monkeypatch):
+    src = _make_source(tmp_path)
+    before = _tree(src)
+    dest = tmp_path / "dest"
+    assert _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))[0] == 0
+    dest_before = _tree(dest)
+    real_rename = os.rename
+
+    def recreate(a, b, *rest, **kw):
+        real_rename(a, b, *rest, **kw)
+        if Path(a) == tmp_path / "data.MOVED_PRE_M3" and Path(b) == src:  # a halt writer publishes in the old place
+            dest.mkdir()
+            (dest / "muse_halt.json").write_text("halt written into the recreated dest", encoding="utf-8")
+
+    monkeypatch.setattr(os, "rename", recreate)
+    code, _out, err = _run(capsys, "rollback", "--source", str(src), "--dest", str(dest))
+    assert code == 1 and "ROLLBACK_DEST_RECREATED" in err and "muse_halt.json" in err and "by hand" in err
+    assert "halt written into the recreated dest" not in err
+    assert _tree(src) == before  # the source is restored
+    quarantine = [p for p in tmp_path.iterdir() if ".ROLLBACK_" in p.name]
+    assert len(quarantine) == 1 and _tree(quarantine[0]) == dest_before  # the old destination is kept whole
+    assert _tree(dest) == {"muse_halt.json": hashlib.sha256(b"halt written into the recreated dest").hexdigest()}
+
+
+def test_rollback_refused_when_the_source_name_exists_and_nothing_changes(tmp_path, capsys):
+    src = _make_source(tmp_path)
+    dest = tmp_path / "dest"
+    assert _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))[0] == 0
+    dest_before = _tree(dest)
+    moved_before = _tree(tmp_path / "data.MOVED_PRE_M3")
+    src.mkdir()
+    (src / "muse_halt.json").write_text("a new halt in the source name", encoding="utf-8")
+    code, _out, err = _run(capsys, "rollback", "--source", str(src), "--dest", str(dest))
+    assert code == 2 and "never overwrites" in err
+    assert _tree(dest) == dest_before and _tree(tmp_path / "data.MOVED_PRE_M3") == moved_before
+    assert (src / "muse_halt.json").read_text(encoding="utf-8") == "a new halt in the source name"
+    assert not [p for p in tmp_path.iterdir() if ".ROLLBACK_" in p.name]
+
+
+# ---- ACLs (plan section 1.4: preserved or refused) -------------------------------------------------------------------
+needs_windows = pytest.mark.skipif(os.name != "nt" or not shutil.which("robocopy") or not shutil.which("icacls"),
+                                   reason="Windows robocopy/icacls only")
+
+
+def test_posix_copy_records_posix_copystat(tmp_path, capsys):
+    if os.name == "nt":
+        pytest.skip("POSIX branch")
+    src = _make_source(tmp_path)
     dest = tmp_path / "dest"
     code, out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
     assert code == 0, err
-    assert "acl_preserved=false" in out
+    assert "acl_method=posix-copystat" in out
+    assert json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))["acl_method"] == "posix-copystat"
+
+
+def test_robocopy_missing_uses_copy2_then_icacls(tmp_path, capsys, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("Windows-only branch")
+    src = _make_source(tmp_path)
+    before = _tree(src)
+    same = {".": frozenset({"BUILTIN\\Users:(R)"})}
+    monkeypatch.setattr(data_migrate, "_robocopy_exe", lambda: None)
+    monkeypatch.setattr(data_migrate, "_icacls_restore", lambda s, d: True)
+    monkeypatch.setattr(data_migrate, "_acl_map", lambda root: same)
+    dest = tmp_path / "dest"
+    code, out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 0, err
+    assert "acl_method=icacls" in out
     marker = json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))
-    assert marker["acl_preserved"] is False and marker["files"] == before
+    assert marker["acl_method"] == "icacls" and marker["files"] == before
 
 
-needs_robocopy = pytest.mark.skipif(os.name != "nt" or not shutil.which("robocopy"), reason="Windows robocopy only")
-
-
-@needs_robocopy
-def test_robocopy_without_security_rights_falls_back_to_data_only(tmp_path, capsys, monkeypatch):
+@needs_windows
+def test_robocopy_without_security_rights_falls_back_to_icacls(tmp_path, capsys, monkeypatch):
     src = _make_source(tmp_path)
     calls = []
     real = data_migrate._robocopy
+    same = {".": frozenset({"BUILTIN\\Users:(R)"})}
 
     def fake(exe, source, dest, flags):
         calls.append(flags)
         return 8 if flags == "DATS" else real(exe, source, dest, flags)
 
     monkeypatch.setattr(data_migrate, "_robocopy", fake)
+    monkeypatch.setattr(data_migrate, "_icacls_restore", lambda s, d: True)
+    monkeypatch.setattr(data_migrate, "_acl_map", lambda root: same)
     dest = tmp_path / "dest"
     code, out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
     assert code == 0, err
-    assert calls == ["DATS", "DAT"] and "acl_preserved=false" in out
-    assert json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))["acl_preserved"] is False
+    assert calls == ["DATS", "DAT"] and "acl_method=icacls" in out
+    assert json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))["acl_method"] == "icacls"
 
 
-@needs_robocopy
+@needs_windows
 def test_robocopy_failure_is_a_failed_migration_and_the_source_is_untouched(tmp_path, capsys, monkeypatch):
     src = _make_source(tmp_path)
     before = _tree(src)
@@ -529,26 +666,72 @@ def test_robocopy_failure_is_a_failed_migration_and_the_source_is_untouched(tmp_
     dest = tmp_path / "dest"
     code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
     assert code == 1 and "robocopy failed" in err
-    assert _tree(src) == before and not (tmp_path / "data.MOVED_PRE_M3").exists()
+    assert _tree(src) == before and not (tmp_path / "data.MOVED_PRE_M3").exists() and not dest.exists()
 
 
-@needs_robocopy
-def test_extra_ace_survives_the_move(tmp_path, capsys):
+@needs_windows
+def test_acl_mismatch_refuses_with_the_token_and_deletes_nothing(tmp_path, capsys, monkeypatch):
     src = _make_source(tmp_path)
+    before = _tree(src)
+    dest = tmp_path / "dest"
+    monkeypatch.setattr(data_migrate, "_icacls_restore", lambda s, d: True)  # claims success; the comparison decides
+    monkeypatch.setattr(data_migrate, "_acl_map",
+                        lambda root: {"a": frozenset({"X:(R)"})} if ".STAGING_" in str(root) else {"a": frozenset({"X:(F)"})})
+    code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
+    assert code == 1 and "MIGRATE_ACL_NOT_PRESERVED" in err and ".FAILED_" in err
+    assert _tree(src) == before and not (tmp_path / "data.MOVED_PRE_M3").exists() and not dest.exists()
+    kept = _failed(tmp_path)
+    assert len(kept) == 1 and (kept[0] / "muse_halt.json").read_bytes() == HALT_BYTES  # the copy is kept, not deleted
+    assert not _staging(tmp_path)
+
+
+def _aces(path: Path) -> list:
+    """The ACE entries of `path` from `icacls`, parsed without the path text: the leading path of the first line is
+    stripped by prefix, every entry is `who:(perm)(perm)...` and is matched on its own."""
+    import re
+
+    text = subprocess.run(["icacls", str(path)], capture_output=True, text=True).stdout
+    ace = re.compile(r"^(.+?):((?:\([^()]*\))+)$")
+    found = []
+    for i, line in enumerate(text.splitlines()):
+        if not line.strip() or line.startswith("Successfully processed"):
+            continue
+        if i == 0 and line.startswith(str(path)):
+            line = line[len(str(path)):]
+        m = ace.match(line.strip())
+        if m:
+            found.append(f"{m.group(1)}:{m.group(2)}")
+    return sorted(found)
+
+
+@needs_windows
+def test_icacls_output_parser_ignores_the_path_text(tmp_path):
+    f = tmp_path / "dir with spaces (x)" / "a.txt"
+    f.parent.mkdir()
+    f.write_text("x", encoding="utf-8")
+    aces = _aces(f)
+    assert aces and not any(str(tmp_path) in a for a in aces)
+    assert data_migrate._acl_map(f.parent.parent)["dir with spaces (x)/a.txt"] == frozenset(aces)
+
+
+@needs_windows
+def test_extra_ace_survives_the_move_or_the_move_is_refused(tmp_path, capsys):
+    """An explicit extra ACE must reach the copy (robocopy or icacls). An account that cannot write NTFS security
+    (no restore rights) cannot carry it: then the move must be refused with MIGRATE_ACL_NOT_PRESERVED and nothing lost."""
+    src = _make_source(tmp_path)
+    before = _tree(src)
     target = src / "projects" / "film" / "a.txt"
     grant = subprocess.run(["icacls", str(target), "/grant", "*S-1-5-32-545:(R)"], capture_output=True, text=True)
     assert grant.returncode == 0, grant.stdout[-200:]
-
-    def aces(path: Path) -> list:
-        text = subprocess.run(["icacls", str(path)], capture_output=True, text=True).stdout
-        return sorted(ln.split(":", 1)[1].strip() for ln in text.splitlines() if "BUILTIN\\Users" in ln)
-
-    want = aces(target)
-    assert want, "the extra ACE was not set"
+    want = _aces(target)
+    assert any(a.endswith(":(R)") and "Users" in a for a in want), "the extra ACE was not set"
     dest = tmp_path / "dest"
     code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
-    assert code == 0, err
-    marker = json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))
-    if marker["acl_preserved"] is False:
-        pytest.skip("this account cannot write NTFS security (no SeSecurityPrivilege); the DATS copy fell back to DAT")
-    assert aces(dest / "projects" / "film" / "a.txt") == want
+    if code == 0:
+        marker = json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))
+        assert marker["acl_method"] in ("robocopy", "icacls")
+        assert _aces(dest / "projects" / "film" / "a.txt") == want
+    else:
+        assert code == 1 and "MIGRATE_ACL_NOT_PRESERVED" in err
+        assert _tree(src) == before and not dest.exists() and not (tmp_path / "data.MOVED_PRE_M3").exists()
+        assert len(_failed(tmp_path)) == 1 and not _staging(tmp_path)
