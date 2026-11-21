@@ -25,9 +25,10 @@ migrate: refuses while any lane lease is live or any `*.lock` outside `profiles/
   manifest must equal the source manifest (plus the marker) and the source path must be absent, else the publish and the
   move are undone. Any failure before the publish moves the staging copy to `<dest>.FAILED_<ts>`; nothing is ever deleted.
   ACLs must be preserved (plan section 1.4): robocopy `/COPY:DATS`, else a `icacls /save` + `/restore` (the COPY methods),
-  then ONE PowerShell call per tree (`Get-Acl ... .Sddl` for the root and every directory and file) is compared source vs
-  staging: the owner (`O:`) and the whole DACL (`D:` with its flags and its ACEs in order) must be equal for every path
-  (`G:` and the SACL are ignored). Verification fails closed: a failed or unparsable enumeration, an empty descriptor, a path
+  then ONE PowerShell call per tree (`Get-Acl` + `GetSecurityDescriptorSddlForm('Owner'|'Access')` for the root and every
+  directory and file) is compared source vs staging: the owner (`O:...`) and the whole DACL (`D:...` with its flags and its
+  ACEs in order) must be equal as whole strings for every path, no SDDL text is parsed (the group and the SACL are not
+  compared). Verification fails closed: a failed or unparsable enumeration, a missing or malformed owner or DACL, a path
   missing on either side or an extra path is `MIGRATE_ACL_NOT_PRESERVED` (subtoken `ACL_VERIFY_FAILED`), as is any
   difference or both copy methods failing (no override). The marker records `acl_method` (robocopy | icacls |
   sddl-verified | posix-copystat); `sddl-verified` means the copy method could not restore ACLs but the full owner + DACL of
@@ -307,28 +308,37 @@ def _powershell_exe() -> str | None:
     return (shutil.which("powershell") or shutil.which("pwsh")) if os.name == "nt" else None
 
 
-# One call per tree: root + every directory and file (`-Force`: hidden and system items too) -> JSON `[{rel, sddl}]`.
-# `$ErrorActionPreference = 'Stop'` makes any unreadable item abort the script with a non-zero exit code.
+# One call per tree: root + every directory and file (`-Force`: hidden and system items too) -> JSON `[{rel, owner, dacl}]`.
+# The structured .NET API returns the owner and the DACL (flags and ACEs in order) as separate SDDL strings, so no SDDL
+# text is ever parsed here. `$ErrorActionPreference = 'Stop'` makes any unreadable item abort with a non-zero exit code.
 _SDDL_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $root = [System.IO.Path]::GetFullPath($env:M3_ACL_ROOT).TrimEnd('\')
 $items = New-Object System.Collections.ArrayList
-$null = $items.Add([pscustomobject]@{ rel = '.'; sddl = (Get-Acl -LiteralPath $root).Sddl })
+function Add-Row($rel, $path) {
+    $a = Get-Acl -LiteralPath $path
+    $null = $items.Add([pscustomobject]@{
+        rel = $rel
+        owner = $a.GetSecurityDescriptorSddlForm('Owner')
+        dacl = $a.GetSecurityDescriptorSddlForm('Access')
+    })
+}
+Add-Row '.' $root
 foreach ($p in Get-ChildItem -LiteralPath $root -Recurse -Force) {
     if (-not $p.FullName.StartsWith($root + '\', [System.StringComparison]::OrdinalIgnoreCase)) { throw 'path outside root' }
-    $rel = $p.FullName.Substring($root.Length + 1).Replace('\', '/')
-    $null = $items.Add([pscustomobject]@{ rel = $rel; sddl = (Get-Acl -LiteralPath $p.FullName).Sddl })
+    Add-Row ($p.FullName.Substring($root.Length + 1).Replace('\', '/')) $p.FullName
 }
 ConvertTo-Json -InputObject @($items) -Compress
 """
 
 
-def _sddl_map(root: Path) -> dict[str, str]:
-    """`{relative path: SDDL}` for `root` ('.') and everything below it, from ONE PowerShell call.
+def _sddl_map(root: Path) -> dict[str, tuple[str, str]]:
+    """`{relative path: (owner SDDL, DACL SDDL)}` for `root` ('.') and everything below it, from ONE PowerShell call.
 
     Raises `Failed(ACL_VERIFY_FAILED ...)` on a missing PowerShell, a non-zero exit, a timeout, output that is not the
-    expected JSON, an empty descriptor or a repeated path. The messages never contain descriptor text."""
+    expected JSON, an owner not starting with `O:` or a DACL not starting with `D:` (missing, empty or not a string) or a
+    repeated path. The messages never contain descriptor text."""
     exe = _powershell_exe()
     if not exe:
         raise Failed(f"{ACL_VERIFY_CODE}: powershell is not available")
@@ -348,45 +358,19 @@ def _sddl_map(root: Path) -> dict[str, str]:
         raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration output is not JSON") from exc
     if not isinstance(rows, list) or not rows:
         raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration is empty")
-    result: dict[str, str] = {}
+    result: dict[str, tuple[str, str]] = {}
     for row in rows:
         rel = row.get("rel") if isinstance(row, dict) else None
-        sddl = row.get("sddl") if isinstance(row, dict) else None
-        if not isinstance(rel, str) or not rel or not isinstance(sddl, str) or not sddl.strip():
+        owner = row.get("owner") if isinstance(row, dict) else None
+        dacl = row.get("dacl") if isinstance(row, dict) else None
+        if not isinstance(rel, str) or not rel:
             raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration holds a malformed or empty entry")
+        if not isinstance(owner, str) or not owner.startswith("O:") or not isinstance(dacl, str) or not dacl.startswith("D:"):
+            raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration holds an entry without a valid owner or DACL")
         if rel in result:
             raise Failed(f"{ACL_VERIFY_CODE}: the ACL enumeration repeats a path")
-        result[rel] = sddl
+        result[rel] = (owner, dacl)
     return result
-
-
-def _sddl_parts(sddl: str) -> dict[str, str]:
-    """Split an SDDL string into its top-level `O` / `G` / `D` / `S` sections (parentheses are skipped)."""
-    parts: dict[str, str] = {}
-    depth, key, buf = 0, "", []
-    i = 0
-    while i < len(sddl):
-        c = sddl[i]
-        if depth == 0 and c in "OGDS" and sddl[i + 1:i + 2] == ":":
-            if key:
-                parts[key] = "".join(buf)
-            key, buf = c, []
-            i += 2
-            continue
-        depth += (c == "(") - (c == ")")
-        buf.append(c)
-        i += 1
-    if key:
-        parts[key] = "".join(buf)
-    return parts
-
-
-def _acl_key(sddl: str) -> tuple[str, str] | None:
-    """(owner, DACL section with its flags and ACEs in order); `None` when either is missing. `G:` and SACL are ignored."""
-    parts = _sddl_parts(sddl)
-    if not parts.get("O") or "D" not in parts:
-        return None
-    return parts["O"], parts["D"]
 
 
 def _expected_rels(root: Path) -> set[str]:
@@ -398,7 +382,7 @@ def _acl_diff(source: Path, staging: Path) -> list[str]:
     """Problems found when comparing the owner + DACL of every path of the two trees; an empty list means verified equal.
 
     Fails closed: every expected path (root, directories, files of each tree) must be reported, no extra path may be
-    reported, and every descriptor must have an owner and a DACL; anything else is a problem entry (`ACL_VERIFY_FAILED ...`)."""
+    reported, and every entry must carry an owner and a DACL (checked by `_sddl_map`); anything else is a problem entry (`ACL_VERIFY_FAILED ...`)."""
     try:
         trees = []
         for root in (source, staging):
@@ -415,10 +399,8 @@ def _acl_diff(source: Path, staging: Path) -> list[str]:
         return [f"{ACL_VERIFY_CODE}: the two trees do not hold the same paths ({_names(sorted(set(left) ^ set(right)), 5)})"]
     bad = []
     for rel in sorted(left):
-        a, b = _acl_key(left[rel]), _acl_key(right[rel])
-        if a is None or b is None:
-            bad.append(f"{rel} [{ACL_VERIFY_CODE}: no owner or DACL]")
-        elif a != b:
+        a, b = left[rel], right[rel]
+        if a != b:
             bad.append(f"{rel} [{'owner' if a[0] != b[0] else 'DACL'}]")
     return bad
 

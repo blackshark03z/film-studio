@@ -5,6 +5,7 @@ may ever reach stdout or stderr.
 """
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
@@ -620,11 +621,13 @@ def test_posix_copy_records_posix_copystat(tmp_path, capsys):
     assert json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))["acl_method"] == "posix-copystat"
 
 
-SDDL_BASE = "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)"
+OWNER_BASE = "O:BA"
+DACL_BASE = "D:PAI(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)"
+SDDL_BASE = (OWNER_BASE, DACL_BASE)
 
 
 def _fake_sddl(monkeypatch, staging_edit=None, source_edit=None):
-    """Mock the PowerShell enumeration: every expected path of the tree gets the same SDDL; the edits change one side."""
+    """Mock the PowerShell enumeration: every expected path of the tree gets the same (owner, DACL) tuple; the edits change one side."""
     def fake(root):
         m = {rel: SDDL_BASE for rel in data_migrate._expected_rels(root)}
         edit = staging_edit if ".STAGING_" in str(root) else source_edit
@@ -698,8 +701,8 @@ def test_robocopy_failure_is_a_failed_migration_and_the_source_is_untouched(tmp_
     assert _tree(src) == before and not (tmp_path / "data.MOVED_PRE_M3").exists() and not dest.exists()
 
 
-def _swap_aces(sddl: str) -> str:
-    return sddl.replace("(A;;FA;;;BA)(A;;FA;;;SY)", "(A;;FA;;;SY)(A;;FA;;;BA)")
+def _swap_aces(dacl: str) -> str:
+    return dacl.replace("(A;;FA;;;BA)(A;;FA;;;SY)", "(A;;FA;;;SY)(A;;FA;;;BA)")
 
 
 def _boom(_m):
@@ -708,10 +711,10 @@ def _boom(_m):
 
 _FILE = "projects/film/a.txt"
 _BAD_ENUMERATIONS = {
-    "difference": (lambda m: m.update({_FILE: SDDL_BASE.replace("0x1200a9", "FA")}), None),
-    "dacl-order": (lambda m: m.update({_FILE: _swap_aces(SDDL_BASE)}), None),
-    "protection-flag": (lambda m: m.update({"projects": SDDL_BASE.replace("D:PAI", "D:AI")}), None),
-    "owner": (lambda m: m.update({_FILE: SDDL_BASE.replace("O:BA", "O:SY")}), None),
+    "difference": (lambda m: m.update({_FILE: (OWNER_BASE, DACL_BASE.replace("0x1200a9", "FA"))}), None),
+    "dacl-order": (lambda m: m.update({_FILE: (OWNER_BASE, _swap_aces(DACL_BASE))}), None),
+    "protection-flag": (lambda m: m.update({"projects": (OWNER_BASE, DACL_BASE.replace("D:PAI", "D:AI"))}), None),
+    "owner": (lambda m: m.update({_FILE: ("O:SY", DACL_BASE)}), None),
     "missing-on-staging": (lambda m: m.pop(_FILE), None),
     "missing-on-source": (None, lambda m: m.pop(_FILE)),
     "same-path-missing-on-both": (lambda m: m.pop(_FILE), lambda m: m.pop(_FILE)),
@@ -719,8 +722,6 @@ _BAD_ENUMERATIONS = {
     "extra-path": (lambda m: m.update({"ghost.txt": SDDL_BASE}), None),
     "extra-path-on-both": (lambda m: m.update({"ghost.txt": SDDL_BASE}), lambda m: m.update({"ghost.txt": SDDL_BASE})),
     "empty-enumeration": (lambda m: m.clear(), lambda m: m.clear()),
-    "empty-descriptor": (lambda m: m.update({_FILE: ""}), lambda m: m.update({_FILE: ""})),
-    "no-dacl": (lambda m: m.update({_FILE: "O:BAG:SY"}), lambda m: m.update({_FILE: "O:BAG:SY"})),
     "failed-enumeration": (_boom, None),
 }
 
@@ -749,9 +750,9 @@ def _two_trees(tmp_path: Path) -> tuple[Path, Path]:
     return src, staging
 
 
-def test_acl_diff_is_empty_when_owner_and_dacl_match_and_ignores_group_and_sacl(tmp_path, monkeypatch):
+def test_acl_diff_is_empty_when_owner_and_dacl_match(tmp_path, monkeypatch):
     src, staging = _two_trees(tmp_path)
-    _fake_sddl(monkeypatch, lambda m: m.update({_FILE: "O:BAG:WDD:PAI(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)S:(AU;SA;FA;;;WD)"}))
+    _fake_sddl(monkeypatch)
     assert data_migrate._acl_diff(src, staging) == []
 
 
@@ -763,10 +764,13 @@ def test_acl_diff_reports_a_problem_for_every_bad_enumeration(tmp_path, monkeypa
     assert data_migrate._acl_diff(src, staging)
 
 
-def test_sddl_parts_keeps_aces_in_order_and_skips_parentheses():
-    parts = data_migrate._sddl_parts("O:SYG:BAD:PAI(A;;FA;;;S-1-5-32-544)(XA;;FA;;;BU;(@User.x == 1))S:(AU;SA;FA;;;WD)")
-    assert parts["O"] == "SY" and parts["G"] == "BA" and parts["S"] == "(AU;SA;FA;;;WD)"
-    assert parts["D"] == "PAI(A;;FA;;;S-1-5-32-544)(XA;;FA;;;BU;(@User.x == 1))"
+def test_acl_diff_tells_apart_dacls_that_differ_only_before_a_quoted_conditional_ace(tmp_path, monkeypatch):
+    # Codex counterexample: parentheses and `D:` inside a quoted conditional-ACE string must not hide an ACE difference.
+    cond = '(XA;;FR;;;WD;(@User.Title == "))D:"))'
+    src, staging = _two_trees(tmp_path)
+    _fake_sddl(monkeypatch, lambda m: m.update({_FILE: ("O:BA", "D:PAI(A;;FA;;;BA)" + cond)}),
+               lambda m: m.update({_FILE: ("O:BA", "D:PAI(A;;FR;;;BA)" + cond)}))
+    assert data_migrate._acl_diff(src, staging) == [f"{_FILE} [DACL]"]
 
 
 def _fake_powershell(monkeypatch, returncode=0, stdout=b"", raises=None):
@@ -780,17 +784,31 @@ def _fake_powershell(monkeypatch, returncode=0, stdout=b"", raises=None):
     monkeypatch.setattr(data_migrate.subprocess, "run", run)
 
 
+_ROW = b'[{"rel": ".", "owner": "O:BA", "dacl": "D:P"}]'
+
+
 @pytest.mark.parametrize("kw", [
-    {"returncode": 1, "stdout": b'[{"rel": ".", "sddl": "O:BAD:P"}]'},
+    {"returncode": 1, "stdout": _ROW},
     {"stdout": b"not json"},
     {"stdout": b""},
     {"stdout": b"[]"},
-    {"stdout": b'{"rel": ".", "sddl": "O:BAD:P"}'},
-    {"stdout": b'[{"rel": ".", "sddl": ""}]'},
-    {"stdout": b'[{"rel": ".", "sddl": "O:BAD:P"}, {"rel": ".", "sddl": "O:BAD:P"}]'},
-    {"stdout": b'[{"sddl": "O:BAD:P"}]'},
+    {"stdout": _ROW.strip(b"[]")},
+    {"stdout": b'[{"rel": ".", "owner": "", "dacl": "D:P"}]'},
+    {"stdout": b'[{"rel": ".", "owner": "O:BA", "dacl": ""}]'},
+    {"stdout": b'[{"rel": ".", "owner": "BA", "dacl": "D:P"}]'},
+    {"stdout": b'[{"rel": ".", "owner": "O:BA", "dacl": "P"}]'},
+    {"stdout": b'[{"rel": ".", "owner": "O:BA"}]'},
+    {"stdout": b'[{"rel": ".", "dacl": "D:P"}]'},
+    {"stdout": b'[{"rel": ".", "owner": null, "dacl": "D:P"}]'},
+    {"stdout": b'[{"rel": ".", "owner": "O:BA", "dacl": 5}]'},
+    {"stdout": b'[{"rel": ".", "owner": ["O:BA"], "dacl": "D:P"}]'},
+    {"stdout": b'[{"rel": ".", "sddl": "O:BAD:P"}]'},
+    {"stdout": b'[{"rel": ".", "owner": "O:BA", "dacl": "D:P"}, {"rel": ".", "owner": "O:BA", "dacl": "D:P"}]'},
+    {"stdout": b'[{"owner": "O:BA", "dacl": "D:P"}]'},
     {"raises": subprocess.TimeoutExpired("powershell", 1)},
-], ids=["exit-code", "not-json", "empty-output", "empty-list", "not-a-list", "empty-sddl", "duplicate", "no-rel", "timeout"])
+], ids=["exit-code", "not-json", "empty-output", "empty-list", "not-a-list", "empty-owner", "empty-dacl", "owner-no-prefix",
+        "dacl-no-prefix", "no-dacl", "no-owner", "null-owner", "dacl-not-string", "owner-not-string", "old-sddl-field",
+        "duplicate", "no-rel", "timeout"])
 def test_sddl_map_fails_closed(monkeypatch, kw):
     _fake_powershell(monkeypatch, **kw)
     with pytest.raises(data_migrate.Failed, match="ACL_VERIFY_FAILED"):
@@ -798,8 +816,10 @@ def test_sddl_map_fails_closed(monkeypatch, kw):
 
 
 def test_sddl_map_parses_the_enumeration(monkeypatch):
-    _fake_powershell(monkeypatch, stdout=b'\xef\xbb\xbf[{"rel": ".", "sddl": "O:BAD:P"}, {"rel": "a b/c.txt", "sddl": "O:SYD:AI"}]')
-    assert data_migrate._sddl_map(Path("x")) == {".": "O:BAD:P", "a b/c.txt": "O:SYD:AI"}
+    rows = (b'[{"rel": ".", "owner": "O:BA", "dacl": "D:P"}, '
+            b'{"rel": "a b/c.txt", "owner": "O:SY", "dacl": "D:AI"}]')
+    _fake_powershell(monkeypatch, stdout=codecs.BOM_UTF8 + rows)
+    assert data_migrate._sddl_map(Path("x")) == {".": ("O:BA", "D:P"), "a b/c.txt": ("O:SY", "D:AI")}
 
 
 @needs_windows
@@ -810,7 +830,7 @@ def test_sddl_map_enumerates_the_whole_real_tree(tmp_path):
     (tmp_path / "[br]").mkdir()
     got = data_migrate._sddl_map(tmp_path)
     assert set(got) == data_migrate._expected_rels(tmp_path) == {".", "dir with spaces (x)", "dir with spaces (x)/a.txt", "[br]"}
-    assert all(data_migrate._acl_key(s) is not None for s in got.values())
+    assert all(o.startswith("O:") and d.startswith("D:") for o, d in got.values())
 
 
 def _aces(path: Path) -> list:
