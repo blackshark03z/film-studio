@@ -14,7 +14,8 @@ time, before any conftest or test module is collected:
 
 `film_studio.paths.require_test_owned` (and its Muse copy) then refuse every resolved path outside the root.
 
-`MUSE_TEST_DATA_DIR` (test-only, Step 4) keeps its refusals (absolute; not the default Muse data dir; holds no
+`MUSE_TEST_DATA_DIR` (test-only, Step 4) keeps its refusals (absolute; not, nor inside, the default Muse data dir, the default AFP state dir or the
+`MUSE_DATA_DIR` / `AFP_STATE_DIR` present at import; holds no
 `accounts.json` / `lane_leases.json`); it now chooses WHERE the test root is created (its parent dir) instead of being
 the data dir itself, so that every path still lies inside the root.
 
@@ -33,10 +34,12 @@ from pathlib import Path
 
 import pytest
 
-from film_studio.paths import TEST_ROOT_ENV, default_muse_data_dir
+from film_studio.paths import TEST_ROOT_ENV, default_afp_state_dir, default_muse_data_dir
 
 PATH_ENVS = ("AFP_STATE_DIR", "AFP_HALT_FILE", "MUSE_DATA_DIR", "MUSE_HALT_FILE", "MUSE_LEASES_FILE")
 _POPPED_ENVS = ("STUDIO_LANE_MODE", "STUDIO_RUNTIME_MANIFEST")
+# The data/state dirs the environment named BEFORE this plugin overwrites them (read once, at import).
+_PRE_PLUGIN_STATE = tuple(v for v in (os.environ.get(n, "").strip() for n in ("MUSE_DATA_DIR", "AFP_STATE_DIR")) if v)
 
 
 def _inside(value: str | os.PathLike[str], root: Path) -> bool:
@@ -48,6 +51,30 @@ def _inside(value: str | os.PathLike[str], root: Path) -> bool:
     return key(str(resolved)) == key(str(root)) or any(key(str(p)) == key(str(root)) for p in resolved.parents)
 
 
+def _protected_dirs() -> list[Path]:
+    """Production Muse data / AFP state dirs a test root must never be created in or under."""
+    dirs = [default_muse_data_dir(), default_afp_state_dir(), Path.home() / ".film-studio" / "muse-data"]
+    dirs += [Path(v).expanduser() for v in _PRE_PLUGIN_STATE]
+    return dirs
+
+
+def _protected_location(td: Path) -> str | None:
+    """The protected dir `td` equals or lies inside (a descendant such as `<muse-data>/profiles` counts), else None."""
+    try:
+        target = td.absolute().resolve(strict=False)
+    except (OSError, ValueError):
+        return "unresolvable path"
+    key = os.path.normcase
+    for base in _protected_dirs():
+        try:
+            resolved = base.absolute().resolve(strict=False)
+        except (OSError, ValueError):
+            continue
+        if key(str(target)) == key(str(resolved)) or any(key(str(q)) == key(str(resolved)) for q in target.parents):
+            return str(resolved)
+    return None
+
+
 def _test_parent_dir() -> Path | None:
     """`MUSE_TEST_DATA_DIR`, when given and acceptable; None = the system temp dir."""
     raw = os.environ.get("MUSE_TEST_DATA_DIR", "").strip()
@@ -57,8 +84,8 @@ def _test_parent_dir() -> Path | None:
     bad = None
     if not td.is_absolute():
         bad = "is not absolute"
-    elif td.resolve() == default_muse_data_dir().resolve():
-        bad = "is the default Muse data dir"
+    elif (protected := _protected_location(td)):
+        bad = f"is, or lies inside, a production data/state dir ({protected})"
     elif (td / "accounts.json").exists() or (td / "lane_leases.json").exists():
         bad = "already contains accounts.json or lane_leases.json"
     if bad:

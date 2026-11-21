@@ -10,7 +10,7 @@ TEST_ROOT_ENV = "FILM_STUDIO_TEST_ROOT"
 
 def require_test_owned(path: "os.PathLike[str] | str") -> Path:
     """Test-root guard (M3 plan section 5.2). Returns `path` unchanged unless `FILM_STUDIO_TEST_ROOT` is set; then the
-    resolved path must lie inside that root or `RuntimeError` is raised. It validates the destination, not the
+    resolved path must lie inside that root (`RuntimeError` otherwise) and the RESOLVED absolute path is returned. It validates the destination, not the
     default, so a non-default production path (a typo, an old path, an override) is refused too.
 
     Stdlib only. `muse_studio.core.data_dir` carries an inline copy (Muse must not import this package); keep the
@@ -24,7 +24,7 @@ def require_test_owned(path: "os.PathLike[str] | str") -> Path:
     if os.path.normcase(str(resolved)) != os.path.normcase(str(root)) and not any(
             os.path.normcase(str(parent)) == os.path.normcase(str(root)) for parent in resolved.parents):
         raise RuntimeError(f"test isolation: {path} is outside the test root {root}; refusing to touch it")
-    return path
+    return resolved  # absolute: a later cwd change cannot redirect a relative path
 
 
 def _under_pytest() -> bool:

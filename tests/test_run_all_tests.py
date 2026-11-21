@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("_run_all_tests_under_test", REPO / "tools" / "run_all_tests.py")
@@ -70,3 +73,61 @@ def test_verdicts():
     assert runner.judge(other, True, False) == "fail"            # anything else still fails the run
     assert runner.judge({"rc": 5, "failed": [], "errors": []}, False, True) == "ok"
     assert runner.judge({"rc": 5, "failed": [], "errors": []}, False, False) == "fail"
+
+
+@pytest.mark.parametrize("localappdata", ["set", "unset"])
+def test_canary_muse_default_equals_muse_default_data_dir(monkeypatch, tmp_path, localappdata):
+    from muse_studio.core.data_dir import default_data_dir
+
+    if localappdata == "set":
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "fake_local"))
+    else:
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
+        monkeypatch.setenv("HOME", str(tmp_path / "fake_home"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "fake_home"))
+    assert runner.muse_default_data_dir() == default_data_dir()
+    if localappdata == "unset":
+        assert runner.muse_default_data_dir().parts[-2:] == (".film-studio", "muse-data")
+    assert runner.muse_default_data_dir() / "muse_halt.json" in runner.canary_paths()
+
+
+def test_canary_snapshot_error_other_than_absence_is_reported_and_never_compares_equal(monkeypatch, tmp_path):
+    target = tmp_path / "production_halt.json"
+    target.write_text("{}", encoding="utf-8")
+    real_stat = os.stat
+
+    def deny(path, *a, **kw):
+        if str(path) == str(target):
+            raise PermissionError(13, "denied")
+        return real_stat(path, *a, **kw)
+
+    monkeypatch.setattr(runner.os, "stat", deny)
+    before = runner.snapshot([target])
+    after = runner.snapshot([target])
+    assert before == after  # the two error strings are identical: equality alone would pass...
+    errors = runner.snapshot_errors(after)
+    assert errors == [f"{target}: PermissionError"]  # ...so the runner fails on the error itself
+    assert runner.snapshot_errors(runner.snapshot([tmp_path / "nope"])) == []  # confirmed absence is fine
+
+
+def test_canary_listdir_error_is_reported(monkeypatch, tmp_path):
+    d = tmp_path / "halt_pending"
+    d.mkdir()
+
+    def deny(path):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(runner.os, "listdir", deny)
+    assert runner.snapshot_errors(runner.snapshot([d])) == [f"{d}: listdir:PermissionError"]
+
+
+def test_main_fails_when_a_canary_is_unreadable(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(runner, "canary_paths", lambda: [tmp_path / "x"])
+    monkeypatch.setattr(runner, "acquire_lock", lambda path=None: object())
+    monkeypatch.setattr(runner, "lint_tests", lambda: [])
+    monkeypatch.setattr(runner, "snapshot", lambda paths: {str(paths[0]): "error:PermissionError"})
+    ran = []
+    monkeypatch.setattr(runner, "run_suite", lambda *a, **k: ran.append(a))
+    assert runner.main(["--log-dir", str(tmp_path / "logs")]) == 1
+    assert ran == []
+    assert "PermissionError" in capsys.readouterr().err

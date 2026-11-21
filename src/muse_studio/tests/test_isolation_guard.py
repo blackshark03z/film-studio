@@ -4,6 +4,7 @@ Out-of-root destinations are only RESOLVED here (the guard raises first); nothin
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -85,6 +86,64 @@ def test_account_manager_explicit_arguments_outside_the_root_raise(tmp_path):
     # positive control: a scratch pair inside the root works and writes only there
     am = AccountManager(storage_file=tmp_path / "accounts.json", profiles_dir=tmp_path / "profiles")
     assert _inside(am.storage_file) and _inside(am.profiles_dir)
+
+
+def test_account_manager_relative_profiles_dir_stays_where_it_was_validated(monkeypatch, tmp_path):
+    scratch = tmp_path / "rel_base"
+    scratch.mkdir()
+    monkeypatch.chdir(scratch)
+    am = AccountManager(storage_file=tmp_path / "accounts.json", profiles_dir=Path("rel_profiles"))
+    expected = (scratch / "rel_profiles").resolve()
+    assert am.profiles_dir.is_absolute() and am.profiles_dir == expected
+    monkeypatch.chdir(ROOT.parent)  # not a production dir; the validated profiles dir must not follow the cwd
+    assert am.profiles_dir == expected and am.get_profile_dir("acc_1") == expected / "acc_1"
+    from muse_studio.core.data_dir import require_test_owned
+
+    with pytest.raises(RuntimeError, match="test root"):
+        require_test_owned(Path("relative_escape_probe"))  # relative to ROOT.parent here: outside the root
+    assert not (ROOT.parent / "relative_escape_probe").exists()
+
+
+def test_account_id_that_is_an_absolute_outside_path_raises_before_any_mkdir(tmp_path):
+    from muse_studio.core.autoprod_orchestrator import BusyAccountDetector
+
+    am = AccountManager(storage_file=tmp_path / "accounts.json", profiles_dir=tmp_path / "profiles")
+    outside_base = ROOT.parent / "film_studio_guard_acct_base"  # created here, outside the root, then removed
+    outside_base.mkdir(exist_ok=True)
+    try:
+        victim = outside_base / "acct_victim"
+        with pytest.raises(RuntimeError, match="test root"):
+            am.get_profile_dir(str(victim))  # `profiles_dir / <absolute>` discards the guarded base
+        with pytest.raises(RuntimeError, match="test root"):
+            BusyAccountDetector.is_profile_locked(am.profiles_dir / str(victim))
+        assert not victim.exists()
+        assert am.get_profile_dir("acc_inside") == (tmp_path / "profiles" / "acc_inside").resolve()  # positive control
+    finally:
+        shutil.rmtree(outside_base, ignore_errors=True)
+
+
+def _pytest_child(tmp_path: Path, protected_env: dict, test_data_dir: Path):
+    env = {k: v for k, v in os.environ.items() if k not in PATH_ENVS + ("MUSE_TEST_DATA_DIR",)}
+    env.update({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8", "TEMP": str(tmp_path), "TMP": str(tmp_path),
+                "MUSE_TEST_DATA_DIR": str(test_data_dir), **protected_env})
+    target = str(Path(__file__).resolve().parent / "test_isolation_guard.py")
+    return subprocess.run([sys.executable, "-m", "pytest", target, "-q", "-p", "no:cacheprovider", "-k", "five_paths"],
+                          cwd=str(CODE_TREE.parents[1]), env=env, capture_output=True, text=True, timeout=300)
+
+
+@pytest.mark.parametrize("kind", ["default_muse_data", "default_muse_descendant", "preset_muse_descendant",
+                                  "preset_afp_descendant"])
+def test_muse_test_data_dir_inside_a_production_dir_is_refused_before_any_mkdir(tmp_path, kind):
+    fake_local = tmp_path / "fake_localappdata"
+    default_muse = fake_local / "FilmStudio" / "muse-data"
+    preset_muse, preset_afp = tmp_path / "preset_muse", tmp_path / "preset_afp"
+    env = {"LOCALAPPDATA": str(fake_local), "AFP_STATE_DIR": str(preset_afp), "MUSE_DATA_DIR": str(preset_muse)}
+    target = {"default_muse_data": default_muse, "default_muse_descendant": default_muse / "profiles",
+              "preset_muse_descendant": preset_muse / "profiles" / "acc", "preset_afp_descendant": preset_afp / "x"}[kind]
+    res = _pytest_child(tmp_path, env, target)
+    out = res.stdout + res.stderr
+    assert res.returncode != 0 and "MUSE_TEST_DATA_DIR" in out, out[-1500:]
+    assert not fake_local.exists() and not preset_muse.exists() and not preset_afp.exists(), "a protected dir was created"
 
 
 _CHILD = (

@@ -12,8 +12,8 @@ TEST_ROOT_ENV = "FILM_STUDIO_TEST_ROOT"
 
 
 def require_test_owned(path) -> Path:
-    """Test-root guard (M3 plan section 5.2): a no-op unless `FILM_STUDIO_TEST_ROOT` is set; then the resolved path
-    must lie inside that root or `RuntimeError` is raised. Inline stdlib copy of `film_studio.paths.require_test_owned`
+    """Test-root guard (M3 plan section 5.2): returns `path` unchanged unless `FILM_STUDIO_TEST_ROOT` is set; then the
+    resolved path must lie inside that root (`RuntimeError` otherwise) and the RESOLVED absolute path is returned. Inline stdlib copy of `film_studio.paths.require_test_owned`
     (Muse must not import `film_studio`, and runs as `core.*` too); keep the two in lockstep."""
     path = Path(path)
     raw = os.environ.get(TEST_ROOT_ENV, "").strip()
@@ -24,7 +24,7 @@ def require_test_owned(path) -> Path:
     if os.path.normcase(str(resolved)) != os.path.normcase(str(root)) and not any(
             os.path.normcase(str(parent)) == os.path.normcase(str(root)) for parent in resolved.parents):
         raise RuntimeError(f"test isolation: {path} is outside the test root {root}; refusing to touch it")
-    return path
+    return resolved  # absolute: a later cwd change cannot redirect a relative path
 
 
 def _require_absolute(path: Path, source: str) -> Path:

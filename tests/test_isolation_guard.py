@@ -98,9 +98,55 @@ def test_require_test_owned_is_a_noop_without_a_root(monkeypatch):
     monkeypatch.delenv("FILM_STUDIO_TEST_ROOT")
     assert require_test_owned(OUTSIDE) == OUTSIDE
     monkeypatch.setenv("FILM_STUDIO_TEST_ROOT", str(ROOT))
-    assert require_test_owned(ROOT / "x" / ".." / "y") == ROOT / "x" / ".." / "y"
+    assert require_test_owned(ROOT / "x" / ".." / "y") == (ROOT / "y").resolve()  # a root is set: the resolved path
     with pytest.raises(RuntimeError):
         require_test_owned(ROOT / ".." / "y")  # `..` cannot escape the root
+
+
+def test_require_test_owned_returns_an_absolute_path_a_cwd_change_cannot_redirect(monkeypatch, tmp_path):
+    scratch = tmp_path / "rel_base"
+    scratch.mkdir()
+    monkeypatch.chdir(scratch)
+    got = require_test_owned(Path("sub") / "lease.sqlite3")
+    assert got.is_absolute() and got == (scratch / "sub" / "lease.sqlite3").resolve()
+    monkeypatch.chdir(ROOT.parent)  # not a production dir; the validated value must not follow the cwd
+    assert got == (scratch / "sub" / "lease.sqlite3").resolve() and _inside(got)
+    # a relative path that resolves outside the root from this cwd is refused
+    with pytest.raises(RuntimeError, match="test root"):
+        require_test_owned(Path("relative_escape_probe"))
+    assert not (ROOT.parent / "relative_escape_probe").exists()
+
+
+def _pytest_child(tmp_path: Path, protected_env: dict, test_data_dir: Path):
+    env = {k: v for k, v in os.environ.items() if k not in PATH_ENVS + ("MUSE_TEST_DATA_DIR",)}
+    env.update({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8", "TEMP": str(tmp_path), "TMP": str(tmp_path),
+                "MUSE_TEST_DATA_DIR": str(test_data_dir), **protected_env})
+    target = str(Path(__file__).resolve().parent / "test_isolation_guard.py")
+    return subprocess.run([sys.executable, "-m", "pytest", target, "-q", "-p", "no:cacheprovider", "-k", "five_paths"],
+                          cwd=str(Path(__file__).resolve().parents[1]), env=env, capture_output=True, text=True,
+                          timeout=300)
+
+
+@pytest.mark.parametrize("kind", ["default_muse_data", "default_muse_descendant", "preset_muse_descendant",
+                                  "preset_afp_descendant"])
+def test_muse_test_data_dir_inside_a_production_dir_is_refused_before_any_mkdir(tmp_path, kind):
+    fake_local = tmp_path / "fake_localappdata"
+    default_muse = fake_local / "FilmStudio" / "muse-data"
+    preset_muse, preset_afp = tmp_path / "preset_muse", tmp_path / "preset_afp"
+    env = {"LOCALAPPDATA": str(fake_local), "AFP_STATE_DIR": str(preset_afp), "MUSE_DATA_DIR": str(preset_muse)}
+    target = {"default_muse_data": default_muse, "default_muse_descendant": default_muse / "profiles",
+              "preset_muse_descendant": preset_muse / "profiles" / "acc", "preset_afp_descendant": preset_afp / "x"}[kind]
+    res = _pytest_child(tmp_path, env, target)
+    out = res.stdout + res.stderr
+    assert res.returncode != 0 and "MUSE_TEST_DATA_DIR" in out, out[-1500:]
+    assert not fake_local.exists() and not preset_muse.exists() and not preset_afp.exists(), "a protected dir was created"
+
+
+def test_muse_test_data_dir_outside_every_production_dir_still_works(tmp_path):
+    fake_local = tmp_path / "fake_localappdata"
+    res = _pytest_child(tmp_path, {"LOCALAPPDATA": str(fake_local)}, tmp_path / "ok_parent")
+    assert res.returncode == 0, (res.stdout + res.stderr)[-1500:]
+    assert not fake_local.exists()
 
 
 _CHILD = (

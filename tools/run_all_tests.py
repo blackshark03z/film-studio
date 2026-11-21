@@ -7,7 +7,8 @@ Order (sequential, never parallel: the AFP film lock and the shared state make a
   3. canary snapshot: `os.stat` (mtime, size) of the real production files, NEVER opened, taken before the run;
   4. AFP suite `python -m pytest tests`, then Muse suite `python -m pytest src/muse_studio/tests` (the isolation plugin is
      loaded by `addopts` in the root pyproject.toml, so each suite is isolated; full output goes to log files);
-  5. canary compare: the run FAILS when any canary changed, even when both suites are green;
+  5. canary compare: the run FAILS when any canary changed (or cannot be stat-ed: only a confirmed absence is OK),
+     even when both suites are green;
   6. one summary line per suite and an overall exit code (0 green, 1 failure, 2 usage/lint, 3 another runner is active).
 
 Options: `--fast` (the targeted custody set of plan 5.4, no `timing` tests), `-k EXPR` (passed to both suites),
@@ -19,6 +20,7 @@ import argparse
 import ast
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -106,13 +108,22 @@ def lint_tests() -> list[str]:
 
 
 # ---- 3. canary --------------------------------------------------------------------------------------------------------
+def muse_default_data_dir() -> Path:
+    """Muse's own `default_data_dir()` semantics, replicated import-free: `%LOCALAPPDATA%/FilmStudio/muse-data` when
+    LOCALAPPDATA is set and absolute, else `~/.film-studio/muse-data`."""
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local and Path(local).is_absolute():
+        return Path(local) / "FilmStudio" / "muse-data"
+    return Path.home() / ".film-studio" / "muse-data"
+
+
 def canary_paths() -> list[Path]:
     """The real production files, computed from the defaults (and from the runner's own env overrides, which may name the
     real ones). Never opened: only stat / directory listing."""
-    from film_studio.paths import default_afp_state_dir, default_muse_data_dir
+    from film_studio.paths import default_afp_state_dir
 
     state_dirs = [default_afp_state_dir()]
-    data_dirs = [default_muse_data_dir()]
+    data_dirs = [muse_default_data_dir()]
     if os.environ.get("AFP_STATE_DIR", "").strip():
         state_dirs.append(Path(os.environ["AFP_STATE_DIR"]))
     if os.environ.get("MUSE_DATA_DIR", "").strip():
@@ -135,26 +146,41 @@ def canary_paths() -> list[Path]:
     return unique
 
 
+_ABSENT = (FileNotFoundError, NotADirectoryError)  # the only errors that confirm a path is absent
+_ERROR_PREFIX = "error:"
+
+
 def snapshot(paths: list[Path]) -> dict[str, str]:
+    """stat (and, for a directory, a listing) of each path; never opens a file. Any error other than confirmed absence is
+    recorded as `error:<ClassName>` and the run fails on it (see `snapshot_errors`): it must never compare equal."""
     snap: dict[str, str] = {}
     for p in paths:
         try:
-            st = p.stat()
-        except FileNotFoundError:
+            st = os.stat(p)
+        except _ABSENT:
             snap[str(p)] = "absent"
             continue
-        except OSError as exc:
-            snap[str(p)] = f"stat-error:{type(exc).__name__}"
+        except Exception as exc:  # PermissionError, other OSError, ValueError (bad path), ...
+            snap[str(p)] = f"{_ERROR_PREFIX}{type(exc).__name__}"
             continue
-        if p.is_dir():
+        if stat.S_ISDIR(st.st_mode):
             try:
                 entries = sorted(os.listdir(p))
-            except OSError as exc:
-                entries = [f"listdir-error:{type(exc).__name__}"]
+            except _ABSENT:
+                snap[str(p)] = "absent"
+                continue
+            except Exception as exc:
+                snap[str(p)] = f"{_ERROR_PREFIX}listdir:{type(exc).__name__}"
+                continue
             snap[str(p)] = f"dir mtime_ns={st.st_mtime_ns} entries={entries}"
         else:
             snap[str(p)] = f"file mtime_ns={st.st_mtime_ns} size={st.st_size}"
     return snap
+
+
+def snapshot_errors(snap: dict[str, str]) -> list[str]:
+    """One line per path that could not be verified (path + error class)."""
+    return [f"{k}: {v[len(_ERROR_PREFIX):]}" for k, v in sorted(snap.items()) if v.startswith(_ERROR_PREFIX)]
 
 
 def canary_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
@@ -226,6 +252,13 @@ def main(argv: list[str] | None = None) -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     canaries = canary_paths()
     before = snapshot(canaries)
+    unreadable = snapshot_errors(before)
+    if unreadable:
+        print(f"CANARY UNREADABLE ({len(unreadable)}): cannot verify the production files before the run; the run FAILS",
+              file=sys.stderr)
+        for line in unreadable:
+            print(f"  {line}", file=sys.stderr)
+        return 1
     print(f"canary: {len(canaries)} production path(s) recorded (stat only); logs in {log_dir}")
 
     selective = args.fast or bool(args.k)
@@ -247,7 +280,14 @@ def main(argv: list[str] | None = None) -> int:
             for item in result["failed"]:
                 print(f"      known-env: {item}")
 
-    changed = canary_changes(before, snapshot(canaries))
+    after = snapshot(canaries)
+    unreadable = snapshot_errors(after)
+    if unreadable:
+        print(f"CANARY UNREADABLE ({len(unreadable)}): cannot verify the production files after the run; the run FAILS",
+              file=sys.stderr)
+        for line in unreadable:
+            print(f"  {line}", file=sys.stderr)
+    changed = canary_changes(before, after)
     if changed:
         print(f"CANARY CHANGED ({len(changed)}): a test touched a production file; the run FAILS", file=sys.stderr)
         for line in changed:
@@ -255,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("canary: unchanged")
 
-    ok = not changed and all(v in ("ok", "known-env") for v in verdicts)
+    ok = not changed and not unreadable and all(v in ("ok", "known-env") for v in verdicts)
     print("RESULT: " + ("GREEN" if ok else "FAILED"))
     return 0 if ok else 1
 

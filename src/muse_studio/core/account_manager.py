@@ -434,7 +434,7 @@ class AccountManager:
         return True
 
     def get_profile_dir(self, account_id: str) -> Path:
-        p_dir = self.profiles_dir / account_id
+        p_dir = require_test_owned(self.profiles_dir / account_id)  # an absolute account_id would discard the base
         p_dir.mkdir(parents=True, exist_ok=True)
         return p_dir
 
