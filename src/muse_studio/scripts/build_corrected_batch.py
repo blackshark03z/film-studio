@@ -5,6 +5,9 @@ Khắc phục 100% lỗi đảo vai:
 - Cơ trưởng Brianna da đen: Shots 2, 6
 """
 
+if __import__("os").environ.get("STUDIO_LANE_MODE") == "1":  # M3 lane guard: a lane sends only through pool_runner
+    __import__("sys").stderr.write("RUNTIME_LANE_ENTRY_REFUSED: build_corrected_batch.py\n"); raise SystemExit(7)
+
 import json
 import shutil
 import sys

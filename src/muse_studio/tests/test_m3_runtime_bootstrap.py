@@ -55,14 +55,16 @@ def _git(tree, *args):
                    check=True, capture_output=True)
 
 
-def make_tree(root: Path, name="tree") -> tuple:
-    """A scratch git tree that holds the real bootstrap file; returns (tree, commit)."""
+def make_tree(root: Path, name="tree", extra=()) -> tuple:
+    """A scratch git tree that holds the real bootstrap file (plus `extra` muse_studio modules); (tree, commit)."""
     tree = root / name
     pkg = tree / "src" / "muse_studio"
     (pkg / "core").mkdir(parents=True)
     (pkg / "__init__.py").write_text("", encoding="utf-8")
     (pkg / "core" / "__init__.py").write_text("", encoding="utf-8")
     shutil.copyfile(BOOTSTRAP, pkg / "_runtime_bootstrap.py")
+    for mod in extra:
+        shutil.copyfile(SRC / "muse_studio" / mod, pkg / mod)
     (tree / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
     (tree / "constraints").mkdir()
     (tree / "constraints" / "runtime.txt").write_text("pytest==8.0.0\n", encoding="utf-8")
@@ -172,11 +174,67 @@ def test_cli_run_pool_refused_in_lane_mode_with_valid_manifest(scratch):
 
 def test_bootstrap_is_the_first_statement_of_every_send_entry_point():
     marker = 'try:\n    from . import _runtime_bootstrap'
-    for name in ('pool_runner.py', 'cli.py', 'lane.py'):
-        src = (SRC / 'muse_studio' / name).read_text(encoding='utf-8')
+    for name in ('pool_runner.py', 'cli.py', 'lane.py', 'autoprod.py', 'app.py'):
+        src = (SRC / 'muse_studio' / name).read_text(encoding='utf-8').replace('\r\n', '\n')
         assert src.count(marker) == 1, name
         head = src[: src.index(marker)]
         assert not re.search(r'^(import|from) ', head, re.M), name  # nothing but the docstring before it
+
+
+# --- Amendment 2: autoprod, app and scripts/*.py are not lane send paths -----------------------------------------
+
+SCRIPTS = sorted((SRC / "muse_studio" / "scripts").glob("*.py"))
+GUARD_TOKEN = "RUNTIME_LANE_ENTRY_REFUSED"
+
+
+@pytest.mark.parametrize("module,run", [
+    ("autoprod", ["-m", "muse_studio.autoprod", "--help"]),
+    ("app", ["-c", "import muse_studio.app"]),
+])
+def test_autoprod_and_app_refuse_in_lane_mode_with_valid_manifest(scratch, module, run):
+    """Scratch tree with the real module copied in; the refusal happens before any `core` import."""
+    tree, commit = make_tree(scratch, extra=(f"{module}.py",))
+    manifest = write_manifest(scratch, tree, commit)
+    env = _env(PYTHONPATH=str(tree / "src"), STUDIO_RUNTIME_MANIFEST=str(manifest), STUDIO_LANE_MODE="1")
+    r = _run(run, env, tree)
+    assert r.returncode == EXIT_REFUSED, r.stdout + r.stderr
+    assert r.stderr.startswith(f"{GUARD_TOKEN}: {module}:"), r.stderr
+
+
+@pytest.mark.parametrize("script", ["autoprod.py", "app.py"])
+def test_autoprod_and_app_lane_mode_without_manifest_exit_7_as_script(script):
+    r = _run([str(SRC / "muse_studio" / script)], _env(STUDIO_LANE_MODE="1"), SRC)
+    assert r.returncode == EXIT_REFUSED, r.stderr
+    assert r.stderr.startswith("RUNTIME_LANE_NO_MANIFEST:"), r.stderr
+
+
+def test_scripts_dir_is_not_empty():
+    assert len(SCRIPTS) >= 13
+
+
+@pytest.mark.parametrize("script", SCRIPTS, ids=lambda p: p.name)
+def test_every_script_starts_with_the_lane_guard(script):
+    import ast
+    src = script.read_text(encoding="utf-8")
+    body = ast.parse(src).body
+    if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) \
+            and isinstance(body[0].value.value, str):
+        body = body[1:]  # module docstring
+    first = body[0]
+    assert isinstance(first, ast.If), script.name
+    seg = ast.get_source_segment(src, first)
+    assert "STUDIO_LANE_MODE" in seg and GUARD_TOKEN + ": " + script.name in seg and "SystemExit(7)" in seg, script.name
+    # stdlib only, nothing from the package: the guard must work for `python scripts/x.py`
+    assert "muse_studio" not in seg and "core" not in seg
+
+
+@pytest.mark.parametrize("script", SCRIPTS, ids=lambda p: p.name)
+def test_every_script_refuses_in_lane_mode(script):
+    """The guard fires before the script's own imports or code run (nothing else executes)."""
+    r = _run([str(script)], _env(STUDIO_LANE_MODE="1"), SRC)
+    assert r.returncode == EXIT_REFUSED, r.stdout + r.stderr
+    assert r.stderr == f"{GUARD_TOKEN}: {script.name}\n", r.stderr
+    assert r.stdout == ""
 
 
 # --- manifest checks on a scratch git tree ---------------------------------------------------------------------

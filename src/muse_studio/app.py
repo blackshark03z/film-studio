@@ -1,3 +1,9 @@
+try:
+    from . import _runtime_bootstrap  # must stay the first statement: verifies the runtime tree before core imports
+except ImportError:
+    import _runtime_bootstrap  # dual-import fallback (script run / muse_studio dir on sys.path)
+_runtime_bootstrap.refuse_in_lane_mode("app")  # a lane sends only through pool_runner
+
 import asyncio
 import json
 import os

@@ -1,9 +1,18 @@
 """Runtime-tree verification inside a Muse process (M3 plan section 8). Stdlib only.
 
-Imported as the first statement of `pool_runner.py`, `cli.py` and `lane.py`, before `core.config` or
-`AccountManager` is imported. It must not import `muse_studio.core`, `film_studio` or `film_pipeline`. It also loads
-as the top-level module `_runtime_bootstrap` under Muse's dual-import fallback; running under both names is
-idempotent.
+Imported as the first statement of `pool_runner.py`, `cli.py`, `lane.py`, `autoprod.py` and `app.py`, before
+`core.config` or `AccountManager` is imported. It must not import `muse_studio.core`, `film_studio` or
+`film_pipeline`. It also loads as the top-level module `_runtime_bootstrap` under Muse's dual-import fallback;
+running under both names is idempotent.
+
+Guarded entry points (all exit 7 in lane mode where stated):
+  pool_runner.py   verified, then runs (the only lane send path)
+  cli.py           verified; `run-pool` refused in lane mode (RUNTIME_LANE_RUN_POOL_REFUSED)
+  lane.py          verified, then runs
+  autoprod.py, app.py   refused in lane mode with RUNTIME_LANE_ENTRY_REFUSED (`refuse_in_lane_mode`)
+  scripts/*.py     each starts with an inline stdlib guard (`STUDIO_LANE_MODE == "1"` -> stderr
+                   `RUNTIME_LANE_ENTRY_REFUSED: <script>`, exit 7); they run as `python scripts/x.py`, where the
+                   package import does not resolve
 
   STUDIO_RUNTIME_MANIFEST set          verify the tree, interpreter and import origins against the manifest.
   unset and STUDIO_LANE_MODE=1         refuse (a lane process needs a runtime manifest).
@@ -29,6 +38,7 @@ LANE_MODE_ENV = "STUDIO_LANE_MODE"
 TOKEN_MISMATCH = "RUNTIME_MANIFEST_MISMATCH"
 TOKEN_LANE_NO_MANIFEST = "RUNTIME_LANE_NO_MANIFEST"
 TOKEN_LANE_RUN_POOL_REFUSED = "RUNTIME_LANE_RUN_POOL_REFUSED"
+TOKEN_LANE_ENTRY_REFUSED = "RUNTIME_LANE_ENTRY_REFUSED"
 
 _ORIGIN_NAMES = ("muse_studio", "core", "film_pipeline", "film_studio", "_runtime_bootstrap")
 _MISSING = "<missing>"
@@ -44,6 +54,12 @@ def refuse(token: str, reason: str) -> None:
     sys.stderr.write(f"{token}: {reason}\n")
     sys.stderr.flush()
     raise SystemExit(EXIT_RUNTIME_REFUSED)
+
+
+def refuse_in_lane_mode(entry: str) -> None:
+    """Entry points that never send from a lane (autoprod, app): refuse with exit 7 when STUDIO_LANE_MODE=1."""
+    if lane_mode():
+        refuse(TOKEN_LANE_ENTRY_REFUSED, f"{entry}: a lane sends only through `python -m muse_studio.pool_runner`")
 
 
 def _tracked_files(tree: Path, commit: str) -> list:

@@ -12,6 +12,12 @@ Real sends: without --simulate autoprod stops after stage 2 (status REFUSED_USE_
 videos are sent only by `python -m muse_studio.pool_runner keyframes|videos <project_dir>`.
 """
 
+try:
+    from . import _runtime_bootstrap  # must stay the first statement: verifies the runtime tree before core imports
+except ImportError:
+    import _runtime_bootstrap  # dual-import fallback (script run / muse_studio dir on sys.path)
+_runtime_bootstrap.refuse_in_lane_mode("autoprod")  # a lane sends only through pool_runner
+
 import argparse
 import json
 import re

@@ -1,3 +1,6 @@
+if __import__("os").environ.get("STUDIO_LANE_MODE") == "1":  # M3 lane guard: a lane sends only through pool_runner
+    __import__("sys").stderr.write("RUNTIME_LANE_ENTRY_REFUSED: test_auto_otp_login.py\n"); raise SystemExit(7)
+
 import asyncio
 import re
 import time

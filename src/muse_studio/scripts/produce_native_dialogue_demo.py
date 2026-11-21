@@ -9,6 +9,9 @@ Quy trình sản xuất phim điện ảnh 1 phút tự động:
 6. Hậu kỳ Sample-Accurate Concat + Auto-Ducking BGM + EBU R128 (-16 LUFS)
 """
 
+if __import__("os").environ.get("STUDIO_LANE_MODE") == "1":  # M3 lane guard: a lane sends only through pool_runner
+    __import__("sys").stderr.write("RUNTIME_LANE_ENTRY_REFUSED: produce_native_dialogue_demo.py\n"); raise SystemExit(7)
+
 import asyncio
 import json
 import os
