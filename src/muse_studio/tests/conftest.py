@@ -13,6 +13,14 @@ import tempfile
 
 import pytest
 
+# Module level, before any muse module import: Muse runtime state (accounts, profiles, projects, output, halt, leases)
+# resolves under a per-session scratch dir unless the caller already chose one. Never the real data dir.
+if not os.environ.get("MUSE_DATA_DIR"):
+    os.environ["MUSE_DATA_DIR"] = tempfile.mkdtemp(prefix="muse_test_data_")
+# A leaked lane-mode env would abort collection once the runtime bootstrap lands (M3 step 4b).
+os.environ.pop("STUDIO_LANE_MODE", None)
+os.environ.pop("STUDIO_RUNTIME_MANIFEST", None)
+
 # Module level, before any test module is imported: even code that runs outside a test (collection, a thread that
 # outlives its test) resolves a scratch halt, never the production `data/muse_halt.json` / `~/.afp/halt_pending/`.
 # (`send_halt.halt_path()` also refuses to resolve the production path under pytest.)

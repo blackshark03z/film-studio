@@ -2,7 +2,7 @@
 Persistent per-lane account leases.
 
 A *lane* is one production chat (one Antigravity conversation). It holds N Muse accounts through leases stored in
-`data/lane_leases.json` (override: env `MUSE_LEASES_FILE`). A lease is live while `now < expires_at`; process
+`<MUSE_DATA_DIR>/lane_leases.json` (override: env `MUSE_LEASES_FILE`). A lease is live while `now < expires_at`; process
 liveness is deliberately ignored because a lane spans many short-lived processes.
 
 Every read-modify-write runs under an OS file lock on a sidecar `<registry>.lock` file plus an atomic replace, so
@@ -75,7 +75,7 @@ def _parse_iso(raw: Any) -> Optional[datetime]:
 
 
 def real_leases_path() -> Path:
-    """The production registry, next to `accounts.json` (ignores the env override)."""
+    """The production registry, `<MUSE_DATA_DIR>/lane_leases.json` next to `accounts.json` (ignores the env override)."""
     return DATA_DIR / "lane_leases.json"
 
 

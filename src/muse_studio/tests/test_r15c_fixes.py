@@ -164,11 +164,12 @@ def test_unpack_batch_result_excludes_listed_names_and_fails_closed_on_a_bad_lis
 # ---- 3. every `project_dir` path goes through the production guard ----------------------------------------------------
 def test_project_dir_halt_paths_refuse_the_real_data_dir_and_afp(tmp_path: Path, monkeypatch):
     from muse_studio.core import send_halt
+    from muse_studio.core.data_dir import resolve_data_dir  # M3 step 4a: the real data dir is MUSE_DATA_DIR
 
     monkeypatch.setenv("MUSE_HALT_FILE", str(tmp_path / "scratch_halt.json"))
     monkeypatch.setenv("AFP_STATE_DIR", str(tmp_path / "afp"))
     monkeypatch.delenv("AFP_HALT_FILE", raising=False)
-    real_dir = Path(send_halt.__file__).resolve().parents[1] / "data"
+    real_dir = resolve_data_dir()
     real_halt = real_dir / send_halt.HALT_FILE
     before = (real_halt.exists(), real_halt.read_bytes() if real_halt.exists() else None)
     for bad in (real_dir, Path.home() / ".afp"):
