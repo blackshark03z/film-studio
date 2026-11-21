@@ -10,6 +10,9 @@ Guarded entry points (all exit 7 in lane mode where stated):
   cli.py           verified; `run-pool` refused in lane mode (RUNTIME_LANE_RUN_POOL_REFUSED)
   lane.py          verified, then runs
   autoprod.py, app.py   refused in lane mode with RUNTIME_LANE_ENTRY_REFUSED (`refuse_in_lane_mode`)
+  pool_runner.py, lane.py   also `require_data_marker()` right after the bootstrap import (before `core.config` creates
+                   anything): exit 7 `RUNTIME_DATA_NOT_MIGRATED` when `<MUSE_DATA_DIR>/MIGRATED_FROM.json` is missing
+                   (M3 Pre-send gate H1: a fresh default data dir must never silently mean "no halt")
   scripts/*.py     each starts with an inline stdlib guard (`STUDIO_LANE_MODE == "1"` -> stderr
                    `RUNTIME_LANE_ENTRY_REFUSED: <script>`, exit 7); they run as `python scripts/x.py`, where the
                    package import does not resolve
@@ -39,6 +42,9 @@ TOKEN_MISMATCH = "RUNTIME_MANIFEST_MISMATCH"
 TOKEN_LANE_NO_MANIFEST = "RUNTIME_LANE_NO_MANIFEST"
 TOKEN_LANE_RUN_POOL_REFUSED = "RUNTIME_LANE_RUN_POOL_REFUSED"
 TOKEN_LANE_ENTRY_REFUSED = "RUNTIME_LANE_ENTRY_REFUSED"
+TOKEN_DATA_NOT_MIGRATED = "RUNTIME_DATA_NOT_MIGRATED"
+DATA_DIR_ENV = "MUSE_DATA_DIR"
+DATA_MARKER_NAME = "MIGRATED_FROM.json"
 
 _ORIGIN_NAMES = ("muse_studio", "core", "film_pipeline", "film_studio", "_runtime_bootstrap")
 _MISSING = "<missing>"
@@ -60,6 +66,36 @@ def refuse_in_lane_mode(entry: str) -> None:
     """Entry points that never send from a lane (autoprod, app): refuse with exit 7 when STUDIO_LANE_MODE=1."""
     if lane_mode():
         refuse(TOKEN_LANE_ENTRY_REFUSED, f"{entry}: a lane sends only through `python -m muse_studio.pool_runner`")
+
+
+def _data_dir() -> Path:
+    """`MUSE_DATA_DIR` or the default; inline copy of `core.data_dir.resolve_data_dir` (this module imports no Muse
+    module). Keep the two in lockstep. Nothing is created."""
+    env = os.environ.get(DATA_DIR_ENV, "").strip()
+    if env:
+        return Path(env).expanduser()
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        return Path(local) / "FilmStudio" / "muse-data"
+    return Path.home() / ".film-studio" / "muse-data"
+
+
+def require_data_marker() -> None:
+    """Fail closed (exit 7, `RUNTIME_DATA_NOT_MIGRATED`) unless `<MUSE_DATA_DIR>/MIGRATED_FROM.json` is a readable JSON
+    object. Called by `pool_runner` and `lane` before any account, halt or lease is read, and before `core.config`
+    creates directories. Only the marker is read; no other file in the data dir is opened."""
+    data = _data_dir()
+    marker = data / DATA_MARKER_NAME
+    if not data.is_absolute():
+        refuse(TOKEN_DATA_NOT_MIGRATED, f"{DATA_DIR_ENV} must be an absolute path (got {str(data)!r})")
+    try:
+        with open(marker, "r", encoding="utf-8") as fh:
+            ok = isinstance(json.load(fh), dict)
+    except (OSError, ValueError):
+        ok = False
+    if not ok:
+        refuse(TOKEN_DATA_NOT_MIGRATED,
+               f"{marker} is missing or unreadable: the Muse data has not been moved by `studio data migrate`")
 
 
 def _tracked_files(tree: Path, commit: str) -> list:
