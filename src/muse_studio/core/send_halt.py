@@ -43,6 +43,7 @@ HALTED_EXIT_CODE = 4
 SIM_ACCOUNT_PREFIX = "sim_acc_"
 DEFAULT_LOCK_TIMEOUT_S = 60.0
 DEFAULT_PENDING_WINDOW_S = 900.0
+AFP_HALT_FILENAME = "production_halt.json"  # == film_pipeline.production.halt.HALT_FILENAME
 # One per process: names this process's pending marker (contract §11 incarnation).
 INCARNATION_ID = secrets.token_hex(6)
 
@@ -125,7 +126,16 @@ def afp_halt_file() -> Optional[Path]:
 
 
 def halt_lock_path() -> Path:
+    """Muse's own writer lock `<MUSE_HALT_FILE>.lock` (the M3 data migration freezes the Muse writer by holding it)."""
     return Path(str(halt_path()) + ".lock")
+
+
+def afp_halt_lock_path() -> Path:
+    """The machine-wide halt-file lock of contract s11: `<AFP halt path>.lock` (`AFP_HALT_FILE`, else
+    `<AFP_STATE_DIR>/production_halt.json`), the file the broker check and admission hold through their commit."""
+    afp = afp_halt_file()
+    base = afp if afp is not None else afp_state_dir() / AFP_HALT_FILENAME
+    return base.with_name(base.name + ".lock")
 
 
 def afp_state_dir() -> Path:
@@ -154,12 +164,11 @@ def _lock_timeout_s() -> float:
 
 
 @contextmanager
-def halt_file_lock(timeout_s: Optional[float] = None) -> Iterator[None]:
-    """1-byte OS lock on `halt_path() + ".lock"` (same primitive as SessionLock). Raises HaltLockTimeout."""
-    path = halt_lock_path()
+def _byte_lock(path: Path, timeout_s: float) -> Iterator[None]:
+    """1-byte OS lock on `path` (same primitive as SessionLock). Raises HaltLockTimeout."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
-    deadline = time.monotonic() + (_lock_timeout_s() if timeout_s is None else float(timeout_s))
+    deadline = time.monotonic() + float(timeout_s)
     locked = False
     try:
         while True:
@@ -195,6 +204,23 @@ def halt_file_lock(timeout_s: Optional[float] = None) -> Iterator[None]:
             except OSError:
                 pass
         os.close(fd)
+
+
+@contextmanager
+def halt_file_lock(timeout_s: Optional[float] = None) -> Iterator[None]:
+    """The halt-file lock: Muse's writer lock (`halt_lock_path`) first, then the machine-wide AFP lock
+    (`afp_halt_lock_path`, always the innermost, the order the broker uses). One shared deadline. Raises
+    HaltLockTimeout. Holding both means a Muse publication or gate read serializes against the broker's check, which
+    holds the AFP lock through its commit, and against the data migration, which holds the Muse writer lock."""
+    total = _lock_timeout_s() if timeout_s is None else float(timeout_s)
+    deadline = time.monotonic() + total
+    first, second = halt_lock_path(), afp_halt_lock_path()
+    with _byte_lock(first, total):
+        if os.path.normcase(str(first)) == os.path.normcase(str(second)):
+            yield
+            return
+        with _byte_lock(second, max(0.0, deadline - time.monotonic())):
+            yield
 
 
 def _write_atomic(path: Path, payload: Dict[str, Any]) -> None:
@@ -280,12 +306,15 @@ def _write_pending_marker(info: Dict[str, Any]) -> bool:
     """Lock-free, create-exclusive + fsync (the lock is exactly what could not be taken). No secrets."""
     pdir = pending_dir()
     path = pdir / f"{_LANE_ID}-{INCARNATION_ID}.json"
-    if path.exists():
+    if path.is_file():
         return True
     payload = {"provider": "muse", "account_id": info.get("account_id"), "reason": info.get("reason", "BLOCKED"),
                "batch_id": info.get("batch_id"), "ts": info.get("at")}
     try:
-        pdir.mkdir(parents=True, exist_ok=True)
+        pdir.mkdir(parents=True, exist_ok=True)  # a FILE at the dir path raises FileExistsError here: NOT a marker
+    except OSError:
+        return False
+    try:
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         try:
             os.write(fd, json.dumps(payload).encode("utf-8"))
@@ -294,7 +323,7 @@ def _write_pending_marker(info: Dict[str, Any]) -> bool:
             os.close(fd)
         return True
     except FileExistsError:
-        return True
+        return path.is_file()  # our own marker from an earlier attempt
     except OSError:
         return False
 

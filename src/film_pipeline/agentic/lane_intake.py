@@ -19,7 +19,7 @@ FAILED_TERMINAL needs the same identity and an explicit failure status in the sl
 ``<film>/.staging/<job_dir>/``, verify each copy's sha256, read the ledger and the broker's child rows, call
 ``settle_not_sent`` where §0 proof 3 applies, decide. B (``film_lock`` -> film ledger lock, short, NO broker call):
 re-check the ledger, atomic renames out of staging, take log, ledger updates, then ONE job-DB transaction with every state
-change and its event row (F1). C (no lock of ours): AFP halt (exit 4 / ``muse_halt.json`` / ``halt_publication: HALT_PUBLICATION_PENDING``), broker
+change and its event row (F1). C (no lock of ours): AFP halt (exit 4 / ``muse_halt.json`` / ``halt_publication: HALT_PUBLICATION_PENDING | HALT_PENDING_UNWRITTEN``), broker
 ``settle`` of the RESULT / FAILED_TERMINAL children, then (s7.3) ``qc-audit`` and, only after it succeeded, the UI
 projection on the Muse film project, events projection, staging cleanup. A decided job is never re-decided: a second
 intake only retries the phase C steps that did not complete (idempotent).
@@ -71,6 +71,8 @@ FAILED_STATUSES = {"failed", "error", "failed_terminal"}
 # ledger statuses under which a RESULT may still be recorded (the lane may or may not have updated its attempt yet)
 BROKER_FAILURE_OUTCOMES = {"PROVIDER_FAILED", "REJECTED_POLICY", "NOT_SUBMITTED", "NOT_SENT"}
 HALT_PUBLICATION_PENDING = "HALT_PUBLICATION_PENDING"   # lane_result halt_publication: the Muse halt is not yet published
+HALT_PENDING_UNWRITTEN = "HALT_PENDING_UNWRITTEN"        # ... and not even its pending marker could be written
+HALT_NOT_PUBLISHED = (HALT_PUBLICATION_PENDING, HALT_PENDING_UNWRITTEN)   # PUBLISHED is the third name of the set
 RESULT_OK_STATUSES ={"PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE"}
 LANE_CUSTODY = ("NOT_SENT_PROVEN", "RESULT", "FAILED_TERMINAL", "AMBIGUOUS")
 EXIT_OK, EXIT_ATTENTION, EXIT_USAGE, EXIT_ERROR = 0, 1, 2, 3
@@ -792,7 +794,7 @@ def _commit_only_ambiguous(job: dict[str, Any], store: JobStore, decisions: list
                            muse_runner: MuseRunner | None = None) -> dict[str, Any]:
     _write_decisions(store, job, decisions, [("REQUEST_MODIFIED_OR_MISSING", job["job_key"])], None, lane_exit_code)
     fresh = store.find_job(job["job_key"]) or job
-    # the halt signals (lane exit 4, muse_halt.json, HALT_PUBLICATION_PENDING) apply even when the request is unusable (s7.4)
+    # the halt signals (lane exit 4, muse_halt.json, HALT_PUBLICATION_PENDING / HALT_PENDING_UNWRITTEN) apply even when the request is unusable (s7.4)
     post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, None, decisions,
                         run_muse_steps=run_muse_steps, muse_runner=muse_runner)
     project_events_safely(store, afp_root, job["film_id"])
@@ -933,8 +935,8 @@ def _halt_signals(job: dict[str, Any], lane: dict[str, Any] | None, lane_exit_co
         why.append("lane exit code 4 (HALTED)")
     if (Path(job["job_dir_path"]) / "muse_halt.json").is_file():
         why.append("muse_halt.json in the job dir")
-    if (lane or {}).get("halt_publication") == HALT_PUBLICATION_PENDING:
-        why.append(f"lane_result halt_publication {HALT_PUBLICATION_PENDING}")
+    if (lane or {}).get("halt_publication") in HALT_NOT_PUBLISHED:
+        why.append(f"lane_result halt_publication {lane['halt_publication']}")
     return why
 
 
@@ -959,9 +961,9 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
             with store.transaction() as conn:
                 conn.execute("UPDATE jobs SET halt_set = 1 WHERE job_key = ?", (job["job_key"],))
                 add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind="HALT_SET", reason="; ".join(why))
-                if (lane or {}).get("halt_publication") == HALT_PUBLICATION_PENDING:
+                if (lane or {}).get("halt_publication") in HALT_NOT_PUBLISHED:
                     add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind="ALARM",
-                              state="MUSE_HALT_PUBLICATION_PENDING",
+                              state=f"MUSE_{lane['halt_publication']}",
                               reason="the Muse halt is not published; resume it (S2-lite does not) and tell the Owner")
             post["halt_set"] = True
         except Exception as exc:   # a halt that could not be set is loud, and retried by the next intake
