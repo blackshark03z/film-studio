@@ -197,6 +197,38 @@ def test_batch_size_limit(tmp_path):
         BatchPackager.create_batch_handoff("OVERFLOW", shots, tmp_path)
 
 
+def _lane_shots(tmp_path, ids):
+    img = tmp_path / "lane_img.png"
+    _png(img, (1280, 720))
+    return [ShotItem(shot_id=f"shot-{i}", prompt=f"p {i}", first_frame_path=img, slot_id=sid, request_id=f"r-{sid}")
+            for i, sid in enumerate(ids)]
+
+
+def test_lane_relay_texts_list_the_exact_slot_names_and_never_shot_nn(tmp_path):
+    ids = ["S15", "S16", "S20"]
+    zp, msg = BatchPackager.create_batch_handoff("LANE_B1", _lane_shots(tmp_path, ids), tmp_path / "o")
+    with zipfile.ZipFile(zp) as zf:
+        txt = zf.read("relay_batch.txt").decode("utf-8")
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+    assert [e["expected_output"] for e in manifest["shots"]] == [f"{i}.mp4" for i in ids]
+    saved = (tmp_path / "o" / "LANE_B1_relay_message.txt").read_text(encoding="utf-8")
+    assert saved == msg
+    for text in (txt, msg):
+        assert "S15.mp4, S16.mp4, S20.mp4" in text
+        assert "S15_receipt.json, S16_receipt.json, S20_receipt.json" in text
+        assert "shot_0" not in text and "shot_NN" not in text and "shot_{" not in text
+
+
+def test_non_lane_relay_texts_keep_the_index_names(tmp_path):
+    img = tmp_path / "img.png"
+    _png(img, (1280, 720))
+    shots = [ShotItem(shot_id=f"x{i}", prompt="p", first_frame_path=img) for i in range(2)]
+    zp, msg = BatchPackager.create_batch_handoff("PLAIN_B1", shots, tmp_path / "o")
+    with zipfile.ZipFile(zp) as zf:
+        txt = zf.read("relay_batch.txt").decode("utf-8")
+    assert "shot_01.mp4 .. shot_02.mp4" in msg and "shot_01.mp4 .. shot_02.mp4" in txt
+
+
 def test_retry_batches_rotate_request_id(tmp_path):
     img = tmp_path / "img.png"
     _png(img, (1280, 720))

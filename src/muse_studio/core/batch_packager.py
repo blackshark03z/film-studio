@@ -301,13 +301,29 @@ class BatchPackager:
             zf.writestr("manifest.json", json.dumps(manifest_data, indent=2, ensure_ascii=False).encode("utf-8"))
 
             # 5. Ghi relay_batch.txt hướng dẫn đầy đủ quy trình VM
+            lane_mode = any(sh.slot_id for sh in shots)
+            if lane_mode:
+                # Lane slots carry their own ids: list every exact file name, never an index-based example, because
+                # the VM agent copies the example literally (pilot 2b came back as shot_01..03 for S15/S16/S20).
+                slot_names = [e["slot_id"] for e in manifest_entries]
+                clip_names = ", ".join(f"{n}.mp4" for n in slot_names)
+                receipt_names = ", ".join(f"{n}_receipt.json" for n in slot_names)
+                save_step = (f"Save each video under EXACTLY these file names, no other name: {clip_names}. "
+                             f"Write one receipt per clip under EXACTLY these names: {receipt_names}. "
+                             f"Each entry's expected_output in manifest.json is its video name.")
+                name_clause = (f"name the output videos EXACTLY {clip_names} and the per-shot receipts EXACTLY "
+                               f"{receipt_names}, with no other file names.")
+            else:
+                save_step = (f"Save each video cleanly as <slot_id>.mp4 (e.g. shot_01.mp4 .. shot_{len(shots):02d}.mp4) "
+                             f"and write <slot_id>_receipt.json.")
+                name_clause = f"name outputs shot_01.mp4 .. shot_{len(shots):02d}.mp4."
             relay_txt = (
                 f"MUSE BATCH SHOT REQUEST {batch_id}\n"
                 f"Total shots in batch: {len(shots)} (maximum 6 per batch).\n"
                 f"Instructions for Muse VM Agent:\n"
                 f"1. Unzip the attached {zip_path.name} into workspace/{batch_id}/\n"
                 f"2. For each shot entry in manifest.json, call media.generate_video ONCE passing prompt.txt verbatim and assets/00.png as the first image input (plus any references listed in request.json). Treat this batch_id and each request_id as a fresh independent run even if the same shot_id appeared in an earlier batch.\n"
-                f"3. Save each video cleanly as <slot_id>.mp4 (e.g. shot_01.mp4 .. shot_{len(shots):02d}.mp4) and write <slot_id>_receipt.json.\n"
+                f"3. {save_step}\n"
                 f"4. Before zipping, run ffprobe and SHA-256 on every generated MP4 on the VM to confirm non-zero video stream, duration, width, height, fps.\n"
                 f"5. Write batch_receipt.json containing 'batch_id', 'shots' (for valid clips with shot_id, slot_id, request_id, output_file, bytes, sha256, duration_s, width, height, fps, snapshot_id, status='ok') and 'failed_shots' (for any shot that failed to generate).\n"
                 f"6. Package all generated MP4 clips, *_receipt.json, and batch_receipt.json into {result_zip_name} and return it as a downloadable attachment.\n"
@@ -320,7 +336,7 @@ class BatchPackager:
             f"AFP MUSE BATCH REQUEST {batch_id}\n"
             f"Render all {len(shots)} shots with media.generate_video using the attached {zip_path.name}. "
             f"The external system owns the shots: pass prompts verbatim from prompt.txt, first_frame from assets/00.png, "
-            f"name outputs shot_01.mp4 .. shot_{len(shots):02d}.mp4. "
+            f"{name_clause} "
             f"Do not plan, rewrite dialogue, generate extra images/videos, retry, schedule, or publish. "
             f"Use existing account entitlement only; stop at payment, upgrade, or quota warnings. "
             f"Run ffprobe + SHA-256 verification on the VM and record both 'shots' and any 'failed_shots' into batch_receipt.json. "
