@@ -1,4 +1,4 @@
-"""The film design-write lock: the SAME OS lock AFP's ``film_pipeline.agentic.lane_ledger.film_ledger_lock`` takes on
+"""The film design-write lock: the SAME OS lock AFP's ``agentic.lane_ledger.film_ledger_lock`` takes on
 ``<muse film>/.film_ledger.lock`` (AFP/Muse lane contract §10 #6, §11).
 
 Why Muse needs it: AFP intake re-checks the LIVE design (``shots_manifest.json`` + the first-frame / extra-ref images)
@@ -11,7 +11,7 @@ Rules for callers (contract §11):
   * take it LAST: never take ``.autoprod.lock``, a ``BatchLock`` or AFP's ``film_lock`` while holding it;
   * it is not re-entrant (a second handle on the same byte blocks), so never nest it.
 
-This module must not import ``film_pipeline``: it mirrors the AFP primitive byte for byte instead (``a+b`` open mode,
+This module must not import the AFP package: it mirrors the AFP primitive byte for byte instead (``a+b`` open mode,
 ``b"0"`` written when the file is empty, one byte at offset 0, ``msvcrt.locking`` on Windows / ``flock`` elsewhere,
 20 ms poll, ``TimeoutError`` after ``timeout_s``). ``test_film_ledger_lock_interop`` proves both take the same lock.
 """

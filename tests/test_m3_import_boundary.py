@@ -1,7 +1,8 @@
 """M3 plan section 4: the AFP / Muse import boundary is a property of the code, not only of the launch command.
 
 (1) AST: no `film_pipeline` or `film_studio` module imports `muse_studio` or `core`; no `muse_studio` module
-    (tests included) imports `film_pipeline`.
+    (tests included) imports `film_pipeline`, except the named cross-package contract tests (`_CROSS_PACKAGE_TESTS`),
+    which check both sides of the AFP/Muse lane contract in one process. Production Muse code has no exception.
 (2) Runtime: with `sys.path` holding `src` only (never `src/muse_studio`), our AFP-side packages import cleanly and
     `core` never enters `sys.modules`.
 """
@@ -39,9 +40,20 @@ def _imported_top_levels(path: Path) -> set[str]:
     return names
 
 
-def _violations(package: str, forbidden: set[str]) -> list[str]:
+# B7 (2026-11-23): Round A/B lane-contract tests that need both packages in one process. Test code only; adding a file
+# here is a reviewed decision. A file that stops importing `film_pipeline` must be removed (checked below).
+_CROSS_PACKAGE_TESTS = {
+    "muse_studio/tests/test_round_a_lane_muse.py",
+    "muse_studio/tests/test_round_b_contract_muse.py",
+    "muse_studio/tests/test_round_b_halt_muse.py",
+}
+
+
+def _violations(package: str, forbidden: set[str], allowed: frozenset[str] = frozenset()) -> list[str]:
     out = []
     for path in _py_files(package):
+        if path.relative_to(SRC).as_posix() in allowed:
+            continue
         bad = _imported_top_levels(path) & forbidden
         if bad:
             out.append(f"{path.relative_to(SRC.parent).as_posix()}: {sorted(bad)}")
@@ -60,7 +72,13 @@ def test_afp_packages_never_import_muse_or_core():
 
 
 def test_muse_never_imports_film_pipeline():
-    assert _violations("muse_studio", {"film_pipeline"}) == []
+    assert _violations("muse_studio", {"film_pipeline"}, frozenset(_CROSS_PACKAGE_TESTS)) == []
+
+
+def test_the_cross_package_allow_list_is_tests_only_and_still_needed():
+    assert all(name.startswith("muse_studio/tests/") for name in _CROSS_PACKAGE_TESTS)
+    for name in _CROSS_PACKAGE_TESTS:
+        assert "film_pipeline" in _imported_top_levels(SRC / name), f"{name} no longer imports it: drop it from the list"
 
 
 # Round B (A1): `core/broker_bridge.py` is the ONLY muse_studio file whose text names the AFP package, even as a string.
@@ -70,7 +88,9 @@ _BRIDGE = "muse_studio/core/broker_bridge.py"
 _PRE_EXISTING_MENTIONS = {
     "muse_studio/_runtime_bootstrap.py",
     "muse_studio/tests/test_m3_runtime_bootstrap.py",
-}
+    # asserts the lock helper never imports the AFP package, so it must name it
+    "muse_studio/tests/test_film_ledger_lock_muse.py",
+} | _CROSS_PACKAGE_TESTS
 
 
 def _files_naming(package: str, needle: str) -> set[str]:

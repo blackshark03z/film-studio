@@ -43,7 +43,7 @@ HALTED_EXIT_CODE = 4
 SIM_ACCOUNT_PREFIX = "sim_acc_"
 DEFAULT_LOCK_TIMEOUT_S = 60.0
 DEFAULT_PENDING_WINDOW_S = 900.0
-AFP_HALT_FILENAME = "production_halt.json"  # == film_pipeline.production.halt.HALT_FILENAME
+AFP_HALT_FILENAME = "production_halt.json"  # == AFP production.halt.HALT_FILENAME
 # One per process: names this process's pending marker (contract §11 incarnation).
 INCARNATION_ID = secrets.token_hex(6)
 
