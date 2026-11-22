@@ -27,8 +27,10 @@ from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tu
 try:
     from .account_manager import AccountManager
     from .autoprod_orchestrator import (
-        BusyAccountDetector, SessionLock, _load_render_checkpoint, _render_fingerprint, _write_json_atomic,
+        BusyAccountDetector, SessionLock, _load_render_checkpoint, _render_fingerprint, _write_design_manifest,
+        _write_json_atomic,
     )
+    from .film_ledger_lock import write_design_bytes
     from .batch_packager import BatchPackager, IntegrityUnpersistedError, KeyframeItem, ShotItem, compute_sha256
     from .film_qc_engine import FilmQCEngine
     from .headless_muse_client import (
@@ -50,8 +52,10 @@ try:
 except ImportError:
     from core.account_manager import AccountManager
     from core.autoprod_orchestrator import (
-        BusyAccountDetector, SessionLock, _load_render_checkpoint, _render_fingerprint, _write_json_atomic,
+        BusyAccountDetector, SessionLock, _load_render_checkpoint, _render_fingerprint, _write_design_manifest,
+        _write_json_atomic,
     )
+    from core.film_ledger_lock import write_design_bytes
     from core.batch_packager import BatchPackager, IntegrityUnpersistedError, KeyframeItem, ShotItem, compute_sha256
     from core.film_qc_engine import FilmQCEngine
     from core.headless_muse_client import (
@@ -932,7 +936,7 @@ class ParallelPoolEngine:
                                 ok, errs, _ = KeyframeComposer.verify_keyframe_image(src_p)
                                 if ok:
                                     dest_p = dirs["setups"] / f"{kf_id}.png"
-                                    dest_p.write_bytes(src_p.read_bytes())
+                                    write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                                     report["setups_generated"].append(str(dest_p))
                                 else:
                                     report["rejected"].append({"id": kf_id, "errors": errs})
@@ -967,7 +971,7 @@ class ParallelPoolEngine:
                             ok, errs, _ = KeyframeComposer.verify_keyframe_image(src_p)
                             if ok:
                                 dest_p = dirs["anchors"] / f"{kf_id}.png"
-                                dest_p.write_bytes(src_p.read_bytes())
+                                write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                                 report["anchors_generated"].append(str(dest_p))
                             else:
                                 report["rejected"].append({"id": kf_id, "errors": errs})
@@ -1017,7 +1021,7 @@ class ParallelPoolEngine:
                             ok, errs, _ = KeyframeComposer.verify_keyframe_image(src_p)
                             if ok:
                                 dest_p = dirs["keyframes"] / f"{kf_id}.png"
-                                dest_p.write_bytes(src_p.read_bytes())
+                                write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                                 kf_index[kf_id] = str(dest_p)
                                 report["keyframes_generated"].append(str(dest_p))
                             else:
@@ -1607,7 +1611,7 @@ class ParallelPoolEngine:
 
                     if auto_repair and round_defects and remaining_ids and round_num < max_rounds:
                         rep_info = PromptRepairAgent.repair_manifest_shots(manifest, round_defects)
-                        _write_json_atomic(manifest_path, manifest)
+                        _write_design_manifest(manifest_path, manifest)
                         shots_by_id = {s["shot_id"]: s for s in manifest.get("shots", [])}
                         repair_logs.append({"round": round_num, **rep_info})
 

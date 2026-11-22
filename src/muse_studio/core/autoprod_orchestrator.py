@@ -25,6 +25,7 @@ try:
     from .batch_packager import BatchPackager, ShotItem, compute_sha256
     from .data_dir import require_test_owned
     from .design_check import render_fingerprint
+    from .film_ledger_lock import film_ledger_lock
     from .film_qc_engine import FilmQCEngine
     from .headless_muse_client import BlockedException, HeadlessMuseClient
     from .lane_leases import LeaseRegistry
@@ -39,6 +40,7 @@ except ImportError:
     from core.batch_packager import BatchPackager, ShotItem, compute_sha256
     from core.data_dir import require_test_owned
     from core.design_check import render_fingerprint
+    from core.film_ledger_lock import film_ledger_lock
     from core.film_qc_engine import FilmQCEngine
     from core.headless_muse_client import BlockedException, HeadlessMuseClient
     from core.lane_leases import LeaseRegistry
@@ -60,6 +62,14 @@ def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp_path, path)
+
+
+def _write_design_manifest(path: Path, manifest: Dict[str, Any]) -> None:
+    """Write ``shots_manifest.json`` (a DESIGN file) under the film-ledger lock (lane contract §10 #6): the lock is taken
+    for the write itself, innermost, and the lock file lives in the manifest's own film directory."""
+    path = Path(path)
+    with film_ledger_lock(path.parent):
+        _write_json_atomic(path, manifest)
 
 
 def _accepts_kw(fn: Any, name: str) -> bool:
@@ -738,7 +748,7 @@ class AutoprodOrchestrator:
                 # Closed-Loop Self-Heal: Tự chữa prompt cho các shot trượt QC trước khi bước sang vòng kế tiếp
                 if round_defects and round_num < max_rounds:
                     rep_summary = PromptRepairAgent.repair_manifest_shots(manifest, round_defects)
-                    _write_json_atomic(manifest_path, manifest)
+                    _write_design_manifest(manifest_path, manifest)
                     shots_by_id = {s["shot_id"]: s for s in manifest["shots"]}
                     repair_logs.append({"round": round_num, **rep_summary})
 

@@ -35,6 +35,7 @@ try:
     from .core.config import (
         BASE_DIR, DATA_DIR, PROJECTS_DIR, OUTPUT_DIR, DEFAULT_HOST, DEFAULT_PORT
     )
+    from .core.film_ledger_lock import write_design_bytes
     from .core.account_manager import AccountManager, AccountStoreUnreadable
     from .core.lane_leases import LeaseRegistry, public_lease_view
     from .core.project_manager import ProjectManager
@@ -45,6 +46,7 @@ except ImportError:
     from core.config import (
         BASE_DIR, DATA_DIR, PROJECTS_DIR, OUTPUT_DIR, DEFAULT_HOST, DEFAULT_PORT
     )
+    from core.film_ledger_lock import write_design_bytes
     from core.account_manager import AccountManager, AccountStoreUnreadable
     from core.lane_leases import LeaseRegistry, public_lease_view
     from core.project_manager import ProjectManager
@@ -413,7 +415,9 @@ async def upload_ref_image(project_id: str, file: UploadFile = File(...)):
 
     file_path = refs_dir / safe_name
     content = await file.read()
-    file_path.write_bytes(content)
+    # a ref image is design (lane contract §10 #6): the write takes the film-ledger lock; off the event loop because
+    # the lock polls while intake holds it
+    await asyncio.to_thread(write_design_bytes, p_dir, file_path, content)
 
     # Trả về đường dẫn truy cập tĩnh
     return {

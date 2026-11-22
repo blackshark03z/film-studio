@@ -18,8 +18,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from .staging import plan_staging
+    from .film_ledger_lock import film_ledger_lock
 except ImportError:
     from core.staging import plan_staging
+    from core.film_ledger_lock import film_ledger_lock
 
 
 class StoryBibleError(ValueError):
@@ -1059,7 +1061,10 @@ class ScreenplayCompiler:
 
         json_out = project_dir / "shots_manifest.json"
         csv_out = project_dir / "shots_manifest.csv"
-        json_out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+        manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
+        # the design write: under the film-ledger lock (lane contract §10 #6), innermost, only the write itself
+        with film_ledger_lock(project_dir):
+            json_out.write_text(manifest_text, encoding="utf-8")
 
         with open(csv_out, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.writer(f)
