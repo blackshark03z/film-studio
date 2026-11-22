@@ -1,0 +1,31 @@
+{
+  "browser_exe_sha256": "167f6bdb81ce045e511dc23c2e94482de3936994bd15f61eae61fff024ada79a",
+  "browser_executables": {
+    "chromium-1255/chrome-win64/chrome.exe": "9b5b0b9d91b08bc432f53ddf9946aaec7ab100b3f887819656c2ee63cde1757e",
+    "chromium_headless_shell-1255/chrome-headless-shell-win64/chrome-headless-shell.exe": "b23921f57bcff971495917b208b63df393788525120c6ce23a79c1e3e1583114"
+  },
+  "browser_revision": "1255",
+  "browser_version": "159.0.8154.6",
+  "browsers": "D:\\m3tmp_s6b\\rt\\studio-rt-drill-1.browsers",
+  "commit": "3a806844c3014bbfaf5c3f1a8c625866aaec286b",
+  "offline_launch_check": "ok",
+  "python_base_exe_sha256": "5f7b89a612c9b8af1d6456cdfcd1dbe5ca630849e79aebced9bee9a6694952ec",
+  "python_base_executable": "C:\\Users\\ADMIN\\AppData\\Local\\Programs\\Python\\Python311\\python.exe",
+  "python_exe_sha256": "21bb438c0d4a6f1f164b9a646f6ee000340185e5871180aec06db8d3f07c0082",
+  "python_executable": "D:\\m3tmp_s6b\\rt\\studio-rt-drill-1.venv\\Scripts\\python.exe",
+  "python_version": "3.11.9",
+  "root_tree_id": "488979d9a882b954327c20607cdfc85e6fd598d3",
+  "scanner": {
+    "hits_failed": 0,
+    "hits_not_failed": 217,
+    "hits_total": 217
+  },
+  "schema": 1,
+  "source_sha256": "c227a608a92c55e8275d0984628ac240f14bcbfcb48953a3f163aedd1d2f7d4a",
+  "tag": "studio-rt-drill-1",
+  "tag_object_id": "81c2f033edc05dcf77e9bbd4cc8bb566f586def3",
+  "tree": "D:\\m3tmp_s6b\\rt\\studio-rt-drill-1",
+  "venv": "D:\\m3tmp_s6b\\rt\\studio-rt-drill-1.venv",
+  "venv_fingerprint": "778f29e49d2dd3f9defa25b384335766c069a7917707019557e4486530baf672",
+  "venv_package_count": 73
+}

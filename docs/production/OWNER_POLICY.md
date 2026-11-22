@@ -20,6 +20,9 @@ The Tech Lead may tighten it or record what was done under it.
   (this single policy, agent-approved contact sheets, local commits by explicit path, no push): "Xác nhận".
 - 2026-11-21, on push and pace: "Hãy push khi phù hợp, không cần hỏi mình. và đẩy nhanh tiến độ hợp nhất/ hoàn
   thành dự án. Nếu cần nâng effort vì độ khó thì nhắn mình".
+- 2026-11-22, relayed by the Tech Lead session, on the public origin: "Chuyển repo private" (done:
+  `blackshark03z/AI-Film-Pipeline` is PRIVATE, verified with `gh repo view`). The push hold of 2026-11-21 is lifted
+  while origin stays private.
 
 **Scope (2026-11-21).** This one file governs both projects, AFP (`D:\AI FILM MAKER\AFP-stable`) and Muse
 (`D:\Muse`), as one studio (Film Studio). `D:\Muse\CLAUDE.md` defers to it. Where an older rule in either
@@ -131,6 +134,7 @@ Stop and report when any of these happens:
   - Never clean, stash or reset another session's work.
   - `git push` (Owner, 2026-11-21): the agent pushes committed work to the existing `origin` remote when it is
     ready, without asking. Never `--force`, never a new remote or a public repository, never a branch holding
-    secrets or film work folders. Muse has no remote yet; adding one stays with the Owner.
+    secrets or film work folders. Muse has no remote yet; adding one stays with the Owner. Check
+    `gh repo view --json visibility` before every push; push only while it reports PRIVATE.
 - Codex reviews run read-only.
 - Never use `--approve-storyboard`.
