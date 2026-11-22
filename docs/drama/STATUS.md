@@ -1,3 +1,25 @@
+# 2026-11-23 (night) — R2/R3 accepted, tag -1 built; D3 found, fix in progress (Owner asleep, autonomous)
+
+- Codex R2 on e494e47f: 3 High (H1 direct `generate_videos_batch` in lane mode skipped CHECK_GO with
+  lease_guard=None; sidecar-simulated refusal wiped staging; invalid request took a writing branch before the
+  simulate guard) -> fixed 98edf5d1. R3: #1 a plain callback lease_guard still reached Enter -> fixed e60cc053
+  (`BrokerLeaseGuard`: in lane mode the headless client accepts only that type). R3 #2 (default `JobStore()` init
+  migrates a v2 store before a reconcile refusal) -> Medium/BACKLOG: migration is schema-only and idempotent, no
+  custody/settlement write. Stop rule: ACCEPT after R3. Targeted suite 312 passed.
+- Tag `studio-rt-20261123-1` (commit e60cc053) built in `C:/film-work/_rt`, browsers copied from -5, check ok.
+  Check runs with cwd = tree and `PYTHONPATH=<tree>/src` (venv does not install src).
+- DEFECT D3 (blocks every lane reconcile): film `shots_manifest.json` stores RELATIVE image paths;
+  `design_check.render_fingerprint` resolved them against the process cwd -> file "missing" -> different
+  fingerprint -> every slot DESIGN_CHANGED although the bytes are identical. Pilot 5b7651c5547e reclassify
+  (`_pilot_logs/21_reclassify.json`) still AMBIGUOUS DESIGN_CHANGED for S15/S16/S20. Stage that missed it:
+  design_check + test fixtures that only used absolute paths.
+- D3 fix (worker, coordinator review): `load_shots` resolves relative `first_frame_path`/`extra_refs` against the
+  film dir; new audited `pool_runner rejudge-marks <job_dir>` clears a DESIGN_CHANGED mark only when the stored
+  fingerprint matches the live design (byte-exact prev copies, `rejudged` audit). SHOT_REMOVED never cleared.
+- L-pilot2b stays ACTIVE/HELD until the reconcile registers the 3 RESULTs (spend is real; never settle-not-sent).
+- Next: D3 tests + commit -> Codex (scoped, stop rule) -> tag `studio-rt-20261123-2` -> rejudge -> reclassify ->
+  `lane intake --reconcile-prepared` -> creative review S15/S16/S20 -> B3 check -> B6 -> B7 -> rename/one project.
+
 # 2026-11-23 (cont.) — Codex R1: 2 High fixed; B5 merged
 
 - Codex round 1 (gpt-6.1-sol, `0bcbe2ec..04e114f8`): H1 standalone `pool_runner videos` under
