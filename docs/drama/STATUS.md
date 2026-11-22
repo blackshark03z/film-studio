@@ -45,14 +45,13 @@
     It is environmental: the child is `python -c` with an empty env, so it has no PYTHONPATH and does not import
     film_studio unless installed. Not touched by feae52b0. B7 must run the full suite from an installed venv.
 - Tag `studio-rt-20261122-5` (annotated, local only) = feae52b0. Runtime build log:
-  `C:ilm-work\_pilot_lane_20261122\_pilot_logs
-_build_rt5.log`.
+  `C:\film-work\_pilot_lane_20261122\_pilot_logs\12_build_rt5.log`.
   Built OK: manifest sha256 `ec2ff330321b589aa4bd1943a1107e2b91b29a0e2b15b02b173fce8ccfd16487`, commit feae52b0,
   browsers copied from -4 (rev 1255); `runtime check` ok, 0 errors.
-  Pilot run 2 handed to rb-pilot `local_68cd163e`: tag -5, new wave, S01-S03, logs `_pilot_logs_*` onward;
+  Pilot run 2 handed to rb-pilot `local_68cd163e`: tag -5, new wave, S01-S03, logs `_pilot_logs\13_*` onward;
   rb-pilot reports and STOPS. The coordinator then reviews the takes.
 - **Pilot run 2 (tag -5): NOT SENT.** Refused at `lane prepare`, SHOT_VERSION_BUSY: the pilot-1 children of job
-  55130af07356 are AMBIGUOUS. L-pilot2 RELEASED, spent 0; no ACTIVE lease. Log: `_pilot_logs_prepare.json`.
+  55130af07356 are AMBIGUOUS. L-pilot2 RELEASED, spent 0; no ACTIVE lease. Log: `_pilot_logs\13_prepare.json`.
   - Root cause: the lane refused at REQUEST_INVALID before writing `film_send_ledger.json`. The lane child custody
     was NOT_SENT_PROVEN and the broker was final NOT_SENT, but intake (`lane_intake.py` ~L427) treats a missing
     ledger as FILM_LEDGER_UNREADABLE_OR_INVALID → AMBIGUOUS.
@@ -73,7 +72,9 @@ _build_rt5.log`.
   - the pre-trust REQUEST_INVALID refusal (`lane_producer.py` ~L699-705) writes NO lane_result.json (stdout only);
   - `intake_job` only decides ADMITTED jobs.
   - Decision: S01-S03 stay AMBIGUOUS/held (correct by design). Pilot run 2 re-runs on 3 OTHER silent shots of the
-    same copy, tag -5, new wave; logs `_pilot_logs_*`. 0bcbe2ec gets a Codex review in B7.
+    same copy, tag -5, new wave; logs `_pilot_logs\15_*`. 0bcbe2ec gets a Codex review in B7.
+  - Pilot run 2b LIVE: S15, S16, S20; job `5b7651c5547e`, lease `L-pilot2b`; preflight clean, prepare OK, lane
+    running (rb-pilot waits for it, then intake).
 - Backlog:
   - (R1) no reconcile path for an AMBIGUOUS lane job (intake_job only decides ADMITTED). (R2) a pre-trust
     producer refusal leaves only stdout evidence; persist it so intake can prove NOT_SENT. Then release 55130af07356.
@@ -250,9 +251,9 @@ hash blobs or clone with `-c core.autocrlf=false`. Real sends: `OWNER_PAUSE` lif
 **Test commands:** full suite `bash /d/m3tmp_s6m/run.sh <name>` (logs `D:\m3tmp_s6m\logs\<name>`, `.out` ends `rc=`);
 focused: `TEMP=D:\m3tmp_s6m	mp PYTHONPATH=<repo>\src D:/m3tmp_s6b/venv/Scripts/python.exe -m pytest -q <files>`
 (set `PLAYWRIGHT_BROWSERS_PATH=C:\m3tmp\pw-browsers` for Muse tests). Runtime (the venv does not install the tag's src: run from the tree with `PYTHONPATH=<tree>\src`, as
-`build_lane_argv` does): cwd `C:ilm-work\_rt\studio-rt-20261122-2`, `PYTHONPATH=C:ilm-work\_rt\studio-rt-20261122-2\src`,
-`C:ilm-work\_rt\studio-rt-20261122-2.venv\Scripts\python.exe -m film_studio.cli runtime check
-C:ilm-work\_rt\studio-rt-20261122-2.runtime_manifest.json --manifest-sha256 694769dd149c907ad654d33cc2b53449f0dc12a8425c5ef57dae172b10418cc4`.
+`build_lane_argv` does): cwd `C:\film-work\_rt\studio-rt-20261122-2`, `PYTHONPATH=C:\film-work\_rt\studio-rt-20261122-2\src`,
+`C:\film-work\_rt\studio-rt-20261122-2.venv\Scripts\python.exe -m film_studio.cli runtime check
+C:\film-work\_rt\studio-rt-20261122-2.runtime_manifest.json --manifest-sha256 694769dd149c907ad654d33cc2b53449f0dc12a8425c5ef57dae172b10418cc4`.
 
 **Next step:** in `D:\AI FILM MAKER\wt-round-b` (`studio/round-b`, Muse TL, plan `_archive/round_b/ROUND_B_PLAN.md`):
 phase A = the Round A lane producer (contract §5, §14 Round A tests), Codex checkpoint + B14 parity; then Round B (M5: broker bridge token on stdin, incarnation, `child_keys` check, halt lock and pending
@@ -391,7 +392,7 @@ Steps 7-9; backlog as in the entry below.
 - **Step 6 split.** 6-code (migrate tool with H1 refusals, `MIGRATED_FROM.json` marker + `RUNTIME_DATA_NOT_MIGRATED`,
   launcher argv, `studio runtime build/check`, wrong-tree drills, B14 parity tool) is built and drilled on scratch data
   only. 6-live (real move of `D:\Muse\muse_studio\data`, 435 MB, to `%LOCALAPPDATA%\FilmStudio\muse-data`, and the
-  real `studio-rt-*` tag under `C:ilm-work\_rt`) waits until no Muse process or live lease exists: the move renames the
+  real `studio-rt-*` tag under `C:\film-work\_rt`) waits until no Muse process or live lease exists: the move renames the
   standalone source to `data.MOVED_PRE_M3`, which stops standalone Muse sends, the current production route.
 
 **Files changed:** AFP-stable 55e09202 (Step 5 checklist + `_archive/m3_merge_plan/step5/STEP5_REPORT.md`), ad041f3d
@@ -399,7 +400,7 @@ Steps 7-9; backlog as in the entry below.
 
 **Open:** Step 6 (workers on `studio/m3-step6a` data side, `studio/m3-step6b` runtime side); Steps 7-8; backlog: scanner
 MED 8/9, S2-lite M1/M2, S08 empty `first_frame_path`, stale MERGE_INVENTORY rows, wheel ships tests, `\d` escape nit.
-Scratch to clean when done: `C:\m3tmp\gate4` (783 MB), `D:\m3tmp_s5env`; `D:\m3tmp_gate4_tmp` (2.4 GB, delete was denied).
+Scratch to clean when done: `C:\m3tmp\gate4` (783 MB), `D:\m3tmp_s5\venv`; `D:\m3tmp_gate4_tmp` (2.4 GB, delete was denied).
 
 **Test commands:** in a worktree with its venv: `studio test --allow-known-env-failures` (full), `studio test --fast`.
 Env: `TEMP`/`TMP` on D:, `PLAYWRIGHT_BROWSERS_PATH=C:\m3tmp\pw-browsers`.
