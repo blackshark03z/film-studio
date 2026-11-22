@@ -11,7 +11,7 @@ finish Round A and build a new runtime tag, then the backlog order in `docs/prod
 - Round A F1 (`cli run-pool` must check the data marker) landed as b6263347. It is src, so the runtime tag
   `studio-rt-20261122-1` does not carry it: **no real send through `cli run-pool` on that tag**. `OWNER_PAUSE` stays.
 - S2-lite M1 (`studio/s2lite-m1` 61c80c20: qc-audit + UI projection after intake, schema v2, `--no-muse-steps`):
-  Codex ACCEPT, 65 focused tests passed. **Not merged; waits for the Owner's word.** Double UI sync (qc-audit already
+  Codex ACCEPT, 65 focused tests passed. **Merged (Owner-approved) as 9a490ba9**; 121 lane/S2-lite tests passed. Double UI sync (qc-audit already
   syncs, `src/muse_studio/cli.py:928`) is idempotent; kept, Round A Low item: a QC-only flag for `qc-audit`.
 
 **Files changed:** `feature/drama-preprod-p0` = `studio/m3-merge` 0a41cfee + Round A b6263347 + this docs commit:
@@ -39,7 +39,7 @@ focused: `TEMP=D:\m3tmp_s6m\tmp PYTHONPATH=<repo>\src D:/m3tmp_s6b/venv/Scripts/
 Run full suites one at a time (D1).
 
 **Next step:** Round A (D1-D3, QC-only flag, new runtime tag `studio-rt-<yyyymmdd>-1` built under `C:\film-work\_rt`);
-Owner decides the S2-lite M1 merge.
+then S2-lite Mediums.
 
 **Never:** touch real Muse data / accounts / cookies, edit a halt, move tag `studio-rt-20261122-1`, `git reset`.
 
