@@ -1,3 +1,20 @@
+# 2026-11-23 (cont.) — Codex R1: 2 High fixed; B5 merged
+
+- Codex round 1 (gpt-6.1-sol, `0bcbe2ec..04e114f8`): H1 standalone `pool_runner videos` under
+  STUDIO_LANE_MODE=1 skipped broker CHECK_GO; H2 `--reconcile-prepared` accepted `--simulate` lane results and
+  settled them as spent; M3 late placement failure makes a reconcile partial -> BACKLOG (the S1 spend is real; the
+  failing child stays AMBIGUOUS/held).
+- B5 merged into `studio/round-b` as b2061825 (pool_runner conflict: keep `_main_reclassify` and `_allocator_guard`).
+  Targeted suite (14 files incl. round_b_alloc, round_b_halt): 445 passed.
+- H1/H2 fixed by worker, coordinator reviewed, committed e494e47f: pool_runner + engine refuse standalone sends in
+  lane mode (LANE_MODE_STANDALONE_REFUSED; --simulate and read-only capacity exempt; lane path untouched); reconcile
+  needs lane_result `simulate` exactly false (job level, write-free) and a non-simulated render_fingerprints sidecar.
+  Job 5b7651c5547e has `simulate: false` everywhere, so its reconcile is still possible. Fix tests: 180 passed.
+- Env note: `tests/test_round_b_halt.py` fails (BROKER_HALT_FAILED, child exit 1) unless PYTHONPATH includes the
+  worktree `src` — the bridge child cannot import film_pipeline otherwise. Not a code defect.
+- Codex round 2 on `b2061825..e494e47f` running. Next: ACCEPT -> tag `studio-rt-20261123-1`? (keep the -N series:
+  `studio-rt-20261122-6`) -> runtime build/check -> reclassify + reconcile 5b7651c5547e -> creative review.
+
 # 2026-11-23 — coordinator moved again (5-hour limit); F1-F4 in review
 
 - The coordinator `local_051e2b1f` and rb-pilot `local_68cd163e` hit the limit after F4. New coordinator = this
