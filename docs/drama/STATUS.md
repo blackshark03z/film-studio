@@ -108,6 +108,10 @@
   - (b) `afp-film new` leaves `04_shots.json` = `{}`, so `broker acquire` fails FILM_BUDGET_UNAVAILABLE (KeyError
     'shots').
   - AFP `halt clear` does not run the Muse clear.
+  - InnoMuse techniques (report in `docs/muse/research/`, plan in `docs/muse/INNOMUSE_ADOPTION_PLAN.md`):
+    nothing before the B7 merge. Wave I1 after the B7 merge (quota fast path, local API guard, concat/atomic merge,
+    image shrink, lease-verified orphan guard), I2 after the P1 demo (`__mss` download fallback), I3 at delivery
+    (upscale). Rejected: VISIBLE_SHIM/offscreen/patchright (detection evasion) and randomized send spacing.
 - Next: rb-pilot F1-F4 → review + Codex → tag -6 → reconcile 5b7651c5547e → creative review of S15/S16/S20 → B5 → B3 → B6 (executor) → B7 (coordinator).
 
 # 2026-11-22 (late) — ONE coordinator; Round B at A6; pilot film = farmer
