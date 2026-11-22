@@ -112,6 +112,10 @@
     nothing before the B7 merge. Wave I1 after the B7 merge (quota fast path, local API guard, concat/atomic merge,
     image shrink, lease-verified orphan guard), I2 after the P1 demo (`__mss` download fallback), I3 at delivery
     (upscale). Rejected: VISIBLE_SHIM/offscreen/patchright (detection evasion) and randomized send spacing.
+- 2026-11-22 late: rb-pilot committed F1 (e1de82da on studio/round-b), F2 in progress. In parallel B5 wiring
+  started: session `local_ad94c1e0` (rb-b5, Sonnet), worktree `wt-round-b5`, branch `studio/round-b5` from e1de82da;
+  files lane.py cmd_open, pool_runner guard, `tests/test_round_b_alloc.py`; it stops after its commit, coordinator
+  merges. B3 is covered by F3 (broker check before Enter); B6 tests start after F3 + B5 merge.
 - Next: rb-pilot F1-F4 → review + Codex → tag -6 → reconcile 5b7651c5547e → creative review of S15/S16/S20 → B5 → B3 → B6 (executor) → B7 (coordinator).
 
 # 2026-11-22 (late) — ONE coordinator; Round B at A6; pilot film = farmer
