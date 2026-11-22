@@ -378,3 +378,18 @@ def test_is_muse_lane_matches_the_real_lane_argv_with_spaced_paths():
     assert LS.is_muse_lane(_sp.list2cmdline(argv))
     assert not LS.is_muse_lane(_sp.list2cmdline(argv[:3] + ["-m", "muse_studio.pool_runnerx"] + argv[5:]))
     assert not LS.is_muse_lane('python -m muse_studio.pool_runner "unterminated')
+
+
+@pytest.mark.parametrize("cmd", [
+    'python.exe "-cimport time; time.sleep(600)" -m muse_studio.pool_runner --batch-request x.json',
+    'python.exe -Bcpass -m muse_studio.pool_runner --batch-request x.json',
+    'python.exe -Icpass -m muse_studio.pool_runner --batch-request x.json',
+    'python.exe -- -m muse_studio.pool_runner --batch-request x.json',
+    'python.exe --check-hash-based-pycs never -m muse_studio.pool_runner --batch-request x.json',
+])
+def test_is_muse_lane_refuses_code_mode_and_unknown_options(cmd):
+    assert not LS.is_muse_lane(cmd)
+
+
+def test_is_muse_lane_accepts_allowlisted_flags_before_m():
+    assert LS.is_muse_lane("python.exe -B -u -Xutf8 -W ignore -IB -m muse_studio.pool_runner videos --batch-request x")

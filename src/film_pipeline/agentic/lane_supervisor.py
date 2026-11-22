@@ -22,6 +22,7 @@ LIST_TIMEOUT_S = 30.0
 KILL_TIMEOUT_S = 30.0
 _LANE_MODULE = "muse_studio.pool_runner"   # a Muse lane: `python -m muse_studio.pool_runner ... --batch-request <path>`
 _BATCH_REQUEST_OPT = "--batch-request"
+_NO_ARG_FLAGS = frozenset("bBdEhiIOPqsSuvVR")   # interpreter flags without a value; never c or m
 
 ProcLister = Callable[[], "list[tuple[int, str]]"]
 Killer = Callable[[int], Any]   # (ok, error) | bool | error text ("" = ok) | None (= ok)
@@ -84,17 +85,18 @@ def is_muse_lane(command_line: str) -> bool:
         if skip:            # the value of `-X opt` / `-W arg`
             skip = False
             continue
-        if arg in ("-X", "-W"):
-            skip = True
-            continue
-        if arg == "-c":
-            return False
         if arg == "-m":
             rest = args[i + 2:]
             return (i + 1 < len(args) and args[i + 1].lower() == _LANE_MODULE
                     and any(a == _BATCH_REQUEST_OPT or a.startswith(_BATCH_REQUEST_OPT + "=") for a in rest))
-        if not arg.startswith("-"):
-            return False   # a script path: not `-m muse_studio.pool_runner`
+        if arg in ("-X", "-W"):
+            skip = True
+            continue
+        if len(arg) > 2 and arg[0] == "-" and arg[1] in "XW":
+            continue        # attached value: -Xutf8 / -Wignore
+        if len(arg) >= 2 and arg[0] == "-" and arg[1] != "-" and all(ch in _NO_ARG_FLAGS for ch in arg[1:]):
+            continue        # allowlisted flag cluster (-B, -u, -IB ...)
+        return False        # -c / -cCODE / -BcCODE / --, a script path or any unknown option: never a lane
     return False
 
 
