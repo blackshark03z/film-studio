@@ -243,6 +243,8 @@ class Env:
         self.afp = tmp / "afp"
         self.data.mkdir(exist_ok=True)
         self.afp.mkdir(exist_ok=True)
+        # Lane mode needs the scratch allocator claim to name afp-broker (contract section 11); --simulate ignores it.
+        (self.afp / "allocator_owner.json").write_text('{"owner": "afp-broker"}', encoding="utf-8")
         (self.data / "MIGRATED_FROM.json").write_text('{"test": true}', encoding="utf-8")
         self.film = make_film(tmp)
         self.marker = str(tmp / "mark")

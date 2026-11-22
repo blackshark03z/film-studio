@@ -23,14 +23,14 @@ from pathlib import Path
 from typing import List, Optional, Set
 
 try:
-    from .core import lane_producer, send_halt
+    from .core import allocator_claim, lane_producer, send_halt
     from .core.account_manager import AccountManager
     from .core.autoprod_orchestrator import SessionConflictError
     from .core.config import ACCOUNTS_FILE, PROFILES_DIR
     from .core.lane_leases import LaneContext, LeaseRegistry, default_leases_path, read_lane_file, real_leases_path
     from .core.parallel_pool_engine import ParallelPoolEngine
 except ImportError:
-    from core import lane_producer, send_halt
+    from core import allocator_claim, lane_producer, send_halt
     from core.account_manager import AccountManager
     from core.autoprod_orchestrator import SessionConflictError
     from core.config import ACCOUNTS_FILE, PROFILES_DIR
@@ -258,6 +258,27 @@ def _main_reclassify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _allocator_guard(args: argparse.Namespace, lane_mode: bool) -> Optional[int]:
+    """Allocator single mode (contract section 11): one plain read of the AFP claim, before any write or browser start.
+
+    Lane mode needs the claim to say afp-broker; standalone real sends refuse while it does (or when it is unreadable).
+    --simulate and the read-only capacity probe (no --verify-unchecked login) are never refused."""
+    if getattr(args, "simulate", False):
+        return None
+    if lane_mode:
+        try:
+            allocator_claim.require_broker_owner()
+        except allocator_claim.AllocatorRefused as r:
+            return _refuse_lane(r.code, str(r))
+        return None
+    if args.subcommand == "capacity" and not getattr(args, "verify_unchecked", False):
+        return None
+    code = allocator_claim.allocator_refusal(False)
+    if code:
+        return _refuse_lane(code, "refused by the AFP allocator claim (allocator_owner.json); nothing was written")
+    return None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -265,6 +286,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.subcommand == "reclassify":
         return _main_reclassify(args)
     lane_flags = [f for f in ("batch_request", "film_project", "account") if getattr(args, f, None)]
+    blocked = _allocator_guard(args, bool(lane_flags))
+    if blocked is not None:
+        return blocked
     if lane_flags:
         return _main_lane(args, lane_flags)
     engine = _build_engine(args)
