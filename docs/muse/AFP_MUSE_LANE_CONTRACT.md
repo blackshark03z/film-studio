@@ -339,8 +339,14 @@ take_index}]}` or `{"ok": false, "code", "reason", "slot_id"?}`. Exit codes: 0 r
 
 **After the record.**
 - The job-dir ledger PENDING_SEND is written after the film-ledger record, as today.
-- The lane updates its own attempts under the same lock, keyed by (batch_id, slot_id, request_id): UNCONFIRMED
-  after Enter, RESOLVED / NOT_SENT under §0 proof 2, per-child RESULT per §10.
+- **There is no `lane update-attempt` verb.** `lane record-attempt` is the only writer of the film ledger on the lane
+  side, so the film-ledger attempt stays `PENDING_SEND` (blocking) for the whole lane run, including after Enter, after
+  a crash and after a lane-side NOT_SENT. The lane's own progress (UNCONFIRMED, RESOLVED / NOT_SENT under §0 proof 2,
+  RESULT_RECEIVED) lives in the **job-dir** ledger only.
+- Only intake settles a film-ledger attempt, keyed by (batch_id, slot_id, request_id): RESOLVED / RESULT_RECEIVED for a
+  RESULT, RESOLVED / NOT_SENT when the broker committed NOT_SENT and the child proves it (`lane_intake.py` RESULT_OK_STATUSES
+  and the NOT_SENT branch). A recorded-but-never-sent attempt is settled from the broker's commit plus the lane child's
+  NOT_SENT_PROVEN, not from anything the lane wrote to the film ledger.
 - Intake updates attempts and never creates one. An attempt missing at intake is a contradiction → AMBIGUOUS +
   alarm.
 - A lane that dies after step 3 leaves PENDING_SEND visible to every other job dir, so a later wave for that shot
@@ -536,6 +542,7 @@ states. The exit code only steers. Rules (§0):
 | one of the three §0 proofs, committed and fenced by the broker | NOT_SENT (NOT_SENT_PROVEN; broker may rebind, §5) | reason |
 | no entry without a committed settlement; ledger unreadable; broker SUBMITTING; `settle_not_sent` refused; contradictory evidence | AMBIGUOUS (HELD) | reason code |
 | PENDING_SEND, UNCONFIRMED, EXPIRED_NEEDS_RECONCILE | AMBIGUOUS (account HELD) | reason code |
+| film-ledger attempt as the lane left it (always PENDING_SEND, `result_eligible: true`; there is no `update-attempt` verb, §5) | blocks other waves; only intake settles it (RESOLVED / RESULT_RECEIVED or RESOLVED / NOT_SENT) | reason |
 | RESULT_CORRUPT | AMBIGUOUS + INTEGRITY_FAILED evidence | reason code |
 | per-child RESULT (identity-bound, rule #7 below) | RESULT (go to intake) | reason |
 | slot receipt with exact identity and an explicit failure status | FAILED_TERMINAL (settled; another take needs a new take_index) | reason |

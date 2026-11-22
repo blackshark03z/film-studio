@@ -281,6 +281,17 @@ def test_a_two_takes_refused(env: Env) -> None:
     assert exc.value.code == "DUPLICATE_SHOT"
 
 
+def test_a_too_many_slots_refused_before_record(env: Env) -> None:
+    """Seven slots: refused by the request check, before the film ledger, the job dir or any send exists."""
+    req = make_request(env.film)
+    req["slots"] = [{**req["slots"][0], "slot_id": f"s{i}", "child_key": f"c{i}", "request_id": f"r{i}",
+                     "shot_id": f"S{i:03d}"} for i in range(7)]
+    run = env.lane(req, patches="count_sends")
+    assert run.code == 1 and run.json["status"] == "REFUSED" and "TOO_MANY_SLOTS" in run.json["reason"], run.out + run.err
+    assert not env.job_dir(req).exists() and film_ledger(env) is None
+    assert not Path(env.marker + ".sent").exists()
+
+
 @pytest.mark.parametrize("key", ["slot_id", "child_key", "request_id"])
 def test_a_duplicate_identity_refused(env: Env, key: str) -> None:
     req = make_request(env.film)

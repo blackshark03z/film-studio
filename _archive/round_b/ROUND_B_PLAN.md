@@ -116,7 +116,8 @@ is therefore a subprocess of the same runtime.
    - exact slots; two takes of one shot version → refused; a digest that differs from the frozen fingerprint →
      `STALE_INPUT` with nothing sent;
    - before Enter: `record-attempt`, then the job-dir PENDING_SEND as today;
-   - the lane updates its own attempts afterwards (UNCONFIRMED, or RESOLVED/NOT_SENT under proof 2);
+   - there is no `update-attempt` verb: the film-ledger attempt stays PENDING_SEND for the whole lane run, the job-dir
+     ledger carries UNCONFIRMED / RESOLVED / NOT_SENT, and only intake settles the attempt (contract §5, §10);
    - per-child RESULT (§10): partial ZIP, receipt sha, request_id, duplicate or unknown slot → AMBIGUOUS;
      NO_RESULT_IN_BATCH is never re-admitted;
    - `lane_result.json` with `children[]` and the ffprobe quality evidence, written atomically;

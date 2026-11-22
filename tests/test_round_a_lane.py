@@ -61,6 +61,9 @@ def test_a_ledger_blocks_after_kill(env: Env) -> None:
     finally:
         p.kill()
         p.communicate()
+    # the killed lane left PENDING_SEND (no `update-attempt` verb): still blocking, one per slot, nothing settled
+    rows = [r for e in LL.read_ledger(env.film)["entries"] for r in e["attempts"]]
+    assert rows and {r["status"] for r in rows} == {"PENDING_SEND"} and "PENDING_SEND" in LL.BLOCKING_STATUSES
     b = make_request(env.film, batch_id="bbbb33334444", wave="w2")
     code, out = _afp_record(_payload(env, b))
     assert code != 0 and out["code"] in ("BLOCKED_BY_FILM_LEDGER", "TAKE_IDENTITY_EXISTS"), out
@@ -131,6 +134,21 @@ def test_a_record_then_result_is_accepted_and_settles_the_attempt(tmp_path: Path
     for i in (0, 1):
         a = attempt_of(w, i)
         assert (a["status"], a["reason"], a["result_eligible"]) == ("RESOLVED", "RESULT_RECEIVED", True)
+
+
+def test_a_recorded_never_sent_attempt_settles_from_broker_not_sent(tmp_path: Path) -> None:
+    """A recorded-but-never-sent attempt (the lane died or refused after record-attempt, before Enter): the broker commits
+    NOT_SENT, the lane child claims NOT_SENT_PROVEN, and intake settles the REAL recorded attempt RESOLVED / NOT_SENT and
+    fences it. The lane wrote nothing to the film ledger after the record (no `update-attempt` verb)."""
+    w = make_world(tmp_path, n=1)
+    _record_world(w)
+    assert w.settle_not_sent(0)["ok"]                 # never passed the pre-Enter check
+    assert attempt_of(w, 0)["status"] == "PENDING_SEND"
+    w.write_lane_result([w.lane_child(0, "NOT_SENT_PROVEN")])
+    out = intake(w)
+    assert out["state"] == "NOT_SENT" and states(w)["shot_01"] == ("NOT_SENT", "BROKER_COMMITTED_NOT_SENT")
+    a = attempt_of(w, 0)
+    assert (a["status"], a["reason"], a["fenced"]) == ("RESOLVED", "NOT_SENT", True)
 
 
 def test_a_ineligible_attempt_makes_the_result_ambiguous(tmp_path: Path) -> None:
