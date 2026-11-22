@@ -593,6 +593,7 @@ def build_result(*, req: Mapping[str, Any], status: str, reason: str, children: 
         "runtime_manifest_sha256": (ident or {}).get("manifest_sha256"),
         "incarnation_id": incarnation_id,
         "halt_publication": None,
+        "broker_halt": None,
         "children": children,
         "quality": {"requested": req.get("quality"),
                     "observed": {c["slot_id"]: (c["evidence"].get("probe") or {}).get("height")
@@ -730,10 +731,13 @@ def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str
                              extra={k: v for k, v in res.items() if k in (
                                  "halted", "halt_file", "halt_cleared", "integrity_unpersisted", "record", "stage")})
         if final["status"] == "HALTED":
-            # Publication of the halt to AFP: PUBLISHED, or anything else = still pending (the contract's exit 4 too).
+            # Publication of the halt to AFP, reported by its real name (what intake's HALT_NOT_PUBLISHED matches):
+            # PUBLISHED | HALT_PUBLICATION_PENDING | HALT_PENDING_UNWRITTEN | None (this process published nothing).
+            # Either not-published name makes the lane status HALT_PUBLICATION_PENDING (exit 4 all the same).
             pub = send_halt.finish_publication()
-            final["halt_publication"] = pub if pub in (None, "PUBLISHED") else "PENDING"
-            if final["halt_publication"] == "PENDING":
+            final["halt_publication"] = pub
+            final["broker_halt"] = send_halt.broker_halt()
+            if pub not in (None, "PUBLISHED"):
                 final["status"] = "HALT_PUBLICATION_PENDING"
         try:
             final = write_result(job_dir, final, token)

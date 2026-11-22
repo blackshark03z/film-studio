@@ -461,9 +461,10 @@ dirs, one per destination volume.
 ## 8. Output files (EXISTS unless marked)
 
 **`lane_result.json`** (**NEW**; stdout only today) — job dir
-- `status`: COMPLETED / HALTED / BLOCKED_NO_ACCOUNTS / NEEDS_LOGIN / STALE_INPUT / REFUSED / other.
+- `status`: COMPLETED / HALTED / HALT_PUBLICATION_PENDING / BLOCKED_NO_ACCOUNTS / NEEDS_LOGIN / STALE_INPUT / REFUSED / other.
 - `muse_tag`, `muse_commit` (values: in-repo runtime tag and repo commit, v8.1), `runtime_manifest_sha256` (**NEW (Round A)**), `incarnation_id` (an audit field; it grants nothing without the token), and
-  `halt_publication`: `PUBLISHED` / `HALT_PUBLICATION_PENDING` / `HALT_PENDING_UNWRITTEN` / null.
+  `halt_publication`: `PUBLISHED` / `HALT_PUBLICATION_PENDING` / `HALT_PENDING_UNWRITTEN` / null, and `broker_halt`:
+  `OK` / `BROKER_HALT_FAILED` / null (informational, §11).
 - `children[{slot_id, child_key, request_id, custody, reason, evidence}]`, where `custody` ∈ NOT_SENT_PROVEN /
   RESULT / FAILED_TERMINAL / AMBIGUOUS.
 - Today's keys (`parallel_pool_engine.py` ~:1380-1413): `passed_count`, `remaining_shot_ids`,
@@ -727,7 +728,28 @@ cannot write the pending marker (`HALT_PENDING_UNWRITTEN`):
   window. The Owner is told. The engineered fix (kernel event + per-incident flags) is in Appendix M.
 
 **Broker failure.** If the broker `halt` call fails, the halt file stays and the lane exits 4; intake sets the AFP
-halt.
+halt. The lane reports the outcome of its own call as `broker_halt` in `lane_result.json`: `null` (not attempted:
+standalone, or this process published nothing) / `OK` / `BROKER_HALT_FAILED`. It is informational: intake acts on exit
+code 4, `muse_halt.json` and `halt_publication`, never on `broker_halt` alone.
+
+**Lock order (A5.3, one order for every writer).**
+1. Muse writer lock (`halt_lock_path()`, the `MUSE_HALT_FILE` lock), then
+2. the AFP lock (`production_halt.json.lock`, `afp_halt_lock_path()`), always the innermost.
+
+`send_halt.halt_file_lock` takes them in that order under one shared deadline; the broker check takes only the AFP
+lock (inside its txn). AFP code never takes the Muse writer lock, so there is no cycle. Muse takes neither lock while
+it calls the broker (step 4 above): `notify_broker` runs after the locked publication, never raises, and a failure is
+`BROKER_HALT_FAILED`.
+
+**Intake and the lane's publication names.** `lane_result.halt_publication` is `PUBLISHED`, `HALT_PUBLICATION_PENDING`
+or `HALT_PENDING_UNWRITTEN` (the lane passes `finish_publication()`'s value through unchanged; either not-published
+name sets the lane status `HALT_PUBLICATION_PENDING`, exit 4). Intake treats both not-published names the same way, and
+reads them from `lane_result.json` even when no exit code is passed:
+- it sets the AFP halt (source `lane-intake:muse`) and raises an `ALARM` event `MUSE_HALT_PUBLICATION_PENDING` or
+  `MUSE_HALT_PENDING_UNWRITTEN`, telling the Owner to resume the locked publication;
+- for `HALT_PENDING_UNWRITTEN` nothing on disk says a halt exists (no `muse_halt.json`, no marker), so `lane_result`
+  alone carries the signal. The supervisor still terminates every Muse lane and refuses new starts (§14);
+- `PUBLISHED` needs no alarm: `muse_halt.json` and the broker halt already hold every gate.
 
 **Clearing.** Clearing is Owner-only: one AFP command that also runs Muse `--clear-halt`. Nothing clears
 automatically.

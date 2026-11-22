@@ -103,6 +103,15 @@ if "login_probe" in patches:    # an expired session: the client is asked to log
         touch("sent")
         return await orig(self, **kw)
     hmc.HeadlessMuseClient.generate_videos_batch = login_probe
+if "block" in patches:    # a CAPTCHA page right before Enter: trip_block publishes the halt, then the send is refused
+    async def blocked(self, **kw):
+        raise hmc.trip_block("captcha page", kw["account_id"], kw.get("batch_id"))
+    hmc.HeadlessMuseClient.generate_videos_batch = blocked
+if "lock_held" in patches:    # the machine halt-file lock stays held by someone else: every locked publication times out
+    from muse_studio.core import send_halt as _sh
+    def _held(info, timeout_s=None):
+        raise _sh.HaltLockTimeout("held by another process")
+    _sh._publish_locked = _held
 if "record_timeout" in patches:   # the bridge call times out: UNCERTAIN, possibly recorded
     real = bb.record_attempt
     def hung(payload, **kw):
@@ -225,6 +234,18 @@ class Run:
 @pytest.fixture
 def env(tmp_path: Path) -> Env:
     return Env(tmp_path)
+
+
+def halted_lane(env: Env, monkeypatch: Any, name: str) -> "tuple[dict, Run, dict]":
+    """A REAL lane run (`--simulate`, no send) that meets a CAPTCHA while the halt-file lock is held by someone else, with
+    the pending marker either writable (HALT_PUBLICATION_PENDING) or not (HALT_PENDING_UNWRITTEN). Returns (request, run,
+    the lane_result.json the lane wrote)."""
+    monkeypatch.setenv("MUSE_HALT_PENDING_WINDOW_S", "0.5")
+    if name == "HALT_PENDING_UNWRITTEN":   # a file where the marker dir should be: no marker can be written
+        (env.afp / "halt_pending").write_text("a file where the marker dir should be", encoding="utf-8")
+    req = make_request(env.film)
+    run = env.lane(req, patches="block,lock_held")
+    return req, run, result_of(env, req)
 
 
 def result_of(env: Env, req: dict) -> dict:
@@ -849,3 +870,17 @@ def test_a_accounts_json_survives_parallel_lanes_and_ui_edit(env: Env) -> None:
     last = {ids[n % 3]: f"ui-edit-{n}" for n in range(12)}
     assert {a["id"]: a.get("error_message") for a in rows} == last
     assert codes == [0, 0, 0], [(o[0][-300:], o[1][-600:]) for o in outs]
+
+
+# ---- A5.3: the lane reports the halt publication under its real name ---------------------------------------------------
+@pytest.mark.parametrize("name", ["HALT_PUBLICATION_PENDING", "HALT_PENDING_UNWRITTEN"])
+def test_a_halt_publication_names_pass_through(env: Env, monkeypatch: Any, name: str) -> None:
+    """The lane collapsed every non-PUBLISHED value to "PENDING", a name intake does not recognise (no ALARM). It must
+    report finish_publication()'s own value, set the status HALT_PUBLICATION_PENDING, exit 4 and carry broker_halt."""
+    from film_pipeline.agentic import lane_intake as LI
+    req, run, res = halted_lane(env, monkeypatch, name)
+    assert run.code == 4, run.out + run.err
+    assert res["halt_publication"] == name and name in LI.HALT_NOT_PUBLISHED, res["halt_publication"]
+    assert res["status"] == "HALT_PUBLICATION_PENDING"
+    assert "broker_halt" in res and res["broker_halt"] is None    # nothing was published: the broker is not told
+    assert not any(c["custody"] == "RESULT" for c in res["children"])

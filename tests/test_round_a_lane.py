@@ -14,11 +14,13 @@ from pathlib import Path
 
 import pytest
 
+from film_pipeline.agentic import lane_intake as LI
 from film_pipeline.agentic import lane_ledger as LL
+from film_pipeline.production import halt as H
 from s2_lite_support import FILM_ID, make_world
 from test_s2_lite_intake import FakeMuse, attempt_of, intake, states
 from muse_studio.tests.test_round_a_lane_muse import (  # noqa: F401  (fixtures are re-exported on purpose)
-    ACCOUNT, TOKEN, Env, _wait_for, env, make_request, result_of)
+    ACCOUNT, TOKEN, Env, _wait_for, env, halted_lane, make_request, result_of)
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -169,3 +171,19 @@ def test_a_ineligible_attempt_makes_the_result_ambiguous(tmp_path: Path) -> None
     a = attempt_of(w, 0)
     assert (a["status"], a["result_eligible"]) == ("PENDING_SEND", False)
     assert not (w.film / "takes").exists() or not list((w.film / "takes").glob("*.mp4"))
+
+
+# ---- A5.3: a REAL halted lane_result is what intake alarms on --------------------------------------------------------
+@pytest.mark.parametrize("name", ["HALT_PUBLICATION_PENDING", "HALT_PENDING_UNWRITTEN"])
+def test_a_real_halted_lane_result_raises_the_intake_alarm(env: Env, tmp_path: Path, monkeypatch, name: str) -> None:
+    """The lane's own lane_result (not a hand-written one) for a halt that could not be published: intake sets the AFP
+    halt even without the exit code, and raises ALARM MUSE_<name>."""
+    _req, run, real = halted_lane(env, monkeypatch, name)
+    assert run.code == 4 and real["halt_publication"] == name, run.out + run.err
+    w = make_world(tmp_path / "world", n=1)
+    w.clean_run()
+    w.write_lane_result([w.lane_child(0, "NOT_SENT_PROVEN")], status=real["status"],
+                        halt_publication=real["halt_publication"], broker_halt=real["broker_halt"])
+    out = LI.intake_job(w.job["job_key"], store=w.store, broker_db=w.broker.db_path, run_muse_steps=False)
+    assert out["post"].get("halt_set") is True and H.is_halted(), out
+    assert [e["state"] for e in w.store.events(job_key=w.job["job_key"]) if e["kind"] == "ALARM"] == [f"MUSE_{name}"]
