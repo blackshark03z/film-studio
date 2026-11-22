@@ -177,7 +177,9 @@ def film_writer(*, flow: bool = False):
     def decorate(fn):
         @wraps(fn)
         def call(pkg_or_root, *args, **kwargs):
-            with writer(Path(getattr(pkg_or_root, "root", pkg_or_root)), flow=flow):
+            # A str/Path argument is the film root itself; Path.root is only the drive root ("\\").
+            root = pkg_or_root if isinstance(pkg_or_root, (str, os.PathLike)) else pkg_or_root.root
+            with writer(Path(root), flow=flow):
                 return fn(pkg_or_root, *args, **kwargs)
         return call
     return decorate

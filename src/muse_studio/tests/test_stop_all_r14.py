@@ -1,6 +1,8 @@
 """Review of round 13 (stop-all): every send path honours one halt, and only a visible challenge halts."""
 import asyncio
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -27,6 +29,17 @@ def _temp_lease_registry(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("MUSE_LEASES_FILE", str(tmp_path / "lane_leases.json"))
 
 
+async def _wait_for_halt(blocked: threading.Event, lease_guard, timeout_s: float = 10.0):
+    """Event-ordered: wait (without blocking this loop) until the other worker is blocked, then until the halt is visible."""
+    deadline = time.monotonic() + timeout_s
+    while not blocked.is_set() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    if lease_guard is not None:
+        deadline = time.monotonic() + timeout_s
+        while lease_guard() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+
+
 def _clips(output_dir, shots):
     out = Path(output_dir) / "verified_clips"
     out.mkdir(parents=True, exist_ok=True)
@@ -42,6 +55,7 @@ def _clips(output_dir, shots):
 def test_video_worker_mid_upload_does_not_send_after_halt(tmp_path: Path):
     mgr, _ = _make_accounts(tmp_path, 3)
     started, sent = [], []
+    blocked = threading.Event()
 
     class Client:
         def __init__(self, account_manager):
@@ -53,8 +67,9 @@ def test_video_worker_mid_upload_does_not_send_after_halt(tmp_path: Path):
             started.append(account_id)
             if n == 1:
                 await asyncio.sleep(0.02)
+                blocked.set()
                 raise BlockedException("BLOCKED: CAPTCHA")
-            await asyncio.sleep(0.15)  # still uploading when the other account is blocked
+            await _wait_for_halt(blocked, lease_guard)  # still uploading when the other account is blocked
             if lease_guard is not None and not lease_guard():
                 raise LeaseLostException("guard refused before submit")
             sent.append(account_id)
@@ -73,6 +88,7 @@ def test_video_worker_mid_upload_does_not_send_after_halt(tmp_path: Path):
 def test_keyframe_worker_mid_upload_does_not_send_after_halt(tmp_path: Path):
     mgr, _ = _make_accounts(tmp_path, 3)
     started, sent = [], []
+    blocked = threading.Event()
 
     class Client:
         def __init__(self, account_manager):
@@ -84,8 +100,9 @@ def test_keyframe_worker_mid_upload_does_not_send_after_halt(tmp_path: Path):
             started.append(account_id)
             if n == 1:
                 await asyncio.sleep(0.02)
+                blocked.set()
                 raise BlockedException("BLOCKED: CAPTCHA")
-            await asyncio.sleep(0.15)
+            await _wait_for_halt(blocked, lease_guard)
             if lease_guard is not None and not lease_guard():
                 raise LeaseLostException("guard refused before submit")
             sent.append(account_id)

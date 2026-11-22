@@ -930,7 +930,8 @@ def _qc_audit(args) -> int:
         "render_fingerprints": render_fingerprints,
     }
     audit_path.write_text(json.dumps(audit_data, indent=2, ensure_ascii=False), encoding="utf-8")
-    sync_project_to_web_ui(pdir)
+    if not getattr(args, "no_ui_sync", False):
+        sync_project_to_web_ui(pdir)
 
     print(
         f"[+] 5-Gate QC Audit: PASS {audit_data['passed_count']}/{audit_data['total_shots']} "
@@ -1359,6 +1360,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_qc = sub.add_parser("qc-audit")
     p_qc.add_argument("project_dir")
     p_qc.add_argument("--strips", action="store_true")
+    p_qc.add_argument("--no-ui-sync", action="store_true",
+                      help="skip the Web UI sync; the caller runs the projection itself")
     p_qc.set_defaults(func=cmd_qc_audit)
 
     p_promote = sub.add_parser(

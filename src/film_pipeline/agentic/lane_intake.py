@@ -25,7 +25,7 @@ projection on the Muse film project, events projection, staging cleanup. A decid
 intake only retries the phase C steps that did not complete (idempotent).
 
 **QC and UI projection (s7.3).** Both run only for a job that registered at least one take, through Muse's own surface
-(``python -m muse_studio.cli qc-audit <muse film>``, which takes Muse's project ``SessionLock`` itself, and
+(``python -m muse_studio.cli qc-audit <muse film> --no-ui-sync``, which takes Muse's project ``SessionLock`` itself, and
 ``muse_studio.cli.sync_project_to_web_ui`` in a child process): never in-process, never under an AFP lock. The job row
 holds ``qc_state`` / ``ui_state``: ``''`` (no take registered: nothing to audit), ``PENDING``, ``RUNNING`` (claimed in one
 DB transaction, so two intakes never run a step at once; a claim older than ``STEP_CLAIM_TTL_S`` is reclaimable),
@@ -804,7 +804,7 @@ def run_muse_cli(op: str, project: Path, *, timeout_s: float = STEP_TIMEOUT_S) -
     """The default :data:`MuseRunner`: Muse's CLI / API in a child process (the environment, incl. ``MUSE_DATA_DIR``, is
     inherited). Returns ``(exit code, last line of output)``; a start failure or timeout is exit code -1."""
     if op == "qc-audit":
-        argv = [sys.executable, "-m", "muse_studio.cli", "qc-audit", str(project)]
+        argv = [sys.executable, "-m", "muse_studio.cli", "qc-audit", str(project), "--no-ui-sync"]
     elif op == "ui-projection":
         argv = [sys.executable, "-c", _UI_SNIPPET, str(project)]
     else:

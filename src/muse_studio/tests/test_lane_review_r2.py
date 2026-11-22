@@ -348,6 +348,18 @@ def test_qc_audit_preserves_render_fingerprints(tmp_path: Path, monkeypatch, cap
     assert data["passed_clips"] == {sid: str(canonical)}
 
 
+@pytest.mark.parametrize("extra, synced", [([], 1), (["--no-ui-sync"], 0)])
+def test_qc_audit_no_ui_sync_flag_skips_only_the_projection(tmp_path: Path, monkeypatch, capsys, extra, synced):
+    proj = _seed_manifest_project(tmp_path / "proj", num_shots=2)
+    calls: list[Path] = []
+    monkeypatch.setattr(cli, "sync_project_to_web_ui", lambda pdir, *a, **k: calls.append(Path(pdir)))
+    assert cli.build_parser().parse_args(["qc-audit", str(proj), *extra]).no_ui_sync is bool(extra)
+    assert cli.main(["qc-audit", str(proj), *extra]) == 0
+    capsys.readouterr()
+    assert (proj / "qc_audit_report.json").is_file()
+    assert len(calls) == synced
+
+
 def test_verified_clip_without_fingerprint_is_stale(tmp_path: Path):
     proj = _seed_manifest_project(tmp_path / "proj", num_shots=2)
     manifest = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))

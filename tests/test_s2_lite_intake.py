@@ -748,3 +748,15 @@ def test_an_expired_claim_cannot_complete_over_its_successor(tmp_path):
     row = job_row(w)
     assert out["post"]["qc"] == "FENCED" and row["qc_state"] == "RUNNING"   # still the successor's
     assert "QC_AUDIT_DONE" not in kinds(w) and "UI_PROJECTION_DONE" not in kinds(w)
+
+
+def test_default_muse_runner_runs_qc_audit_without_its_own_ui_sync(tmp_path, monkeypatch):
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **_kw):
+        seen.append(list(argv))
+        return type("P", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+    monkeypatch.setattr(LI.subprocess, "run", fake_run)
+    assert LI.run_muse_cli("qc-audit", tmp_path) == (0, "ok")
+    assert seen[0][1:] == ["-m", "muse_studio.cli", "qc-audit", str(tmp_path), "--no-ui-sync"]

@@ -2,6 +2,7 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -248,3 +249,88 @@ def test_renaming_the_film_changes_the_default_cards_and_the_lock(film):
     (root / "film.json").write_text(json.dumps(header), encoding="utf-8")
     status = L.lock_status(reload(root))
     assert not status["fresh"] and status["changed_events"] == ["a", "b", "c"]
+
+
+# ------------------------------------------------------------------ film_writer lock key
+
+
+@pytest.fixture()
+def lock_keys(tmp_path, monkeypatch):
+    """Isolated lock dir; records every lock key film_writer takes."""
+    from film_pipeline.production import runtime as R
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    keys: list[str] = []
+    real = R._exclusive
+
+    def spy(key, **kw):
+        keys.append(key)
+        return real(key, **kw)
+
+    monkeypatch.setattr(R, "_exclusive", spy)
+    return R, keys
+
+
+def test_film_writer_locks_the_film_root_not_the_drive_root(tmp_path, lock_keys):
+    R, keys = lock_keys
+    film_a, film_b = tmp_path / "film_a", tmp_path / "film_b"
+    film_a.mkdir()
+    film_b.mkdir()
+
+    @R.film_writer()
+    def work(root):
+        return "done"
+
+    assert work(film_a) == "done" and work(str(film_b)) == "done"
+    assert keys == [R_key(film_a), R_key(film_b)] and keys[0] != keys[1]
+    assert "film_a" in keys[0] and "film_b" in keys[1]
+
+
+def R_key(root: Path) -> str:
+    import os
+    return "film:" + os.path.normcase(str(Path(root).resolve()))
+
+
+def test_film_writer_on_film_b_runs_while_film_a_is_held(tmp_path, lock_keys):
+    R, _keys = lock_keys
+    film_a, film_b = tmp_path / "film_a", tmp_path / "film_b"
+    film_a.mkdir()
+    film_b.mkdir()
+
+    @R.film_writer()
+    def work(root):
+        return "done"
+
+    holder_in, release, outcome = threading.Event(), threading.Event(), {}
+
+    def hold_a():
+        with R.film_lock(film_a):
+            holder_in.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hold_a)
+    t.start()
+    try:
+        assert holder_in.wait(10)
+        assert work(film_b) == "done"                        # a different film is not blocked
+        with pytest.raises(R.WriterBusy):
+            work(film_a)                                     # the same film is
+    finally:
+        release.set()
+        t.join(10)
+
+
+def test_film_writer_accepts_an_object_with_a_root_attribute(tmp_path, lock_keys):
+    R, keys = lock_keys
+    film = tmp_path / "film_pkg"
+    film.mkdir()
+
+    class Pkg:
+        root = film
+
+    @R.film_writer()
+    def work(pkg):
+        return pkg.root
+
+    assert work(Pkg()) == film
+    assert keys == [R_key(film)]
