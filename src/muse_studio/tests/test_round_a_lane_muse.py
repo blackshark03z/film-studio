@@ -698,6 +698,129 @@ def test_a_result_duplicates_unit(tmp_path: Path) -> None:
     assert kids[2]["custody"] == "RESULT"
 
 
+# ---- D1: the VM names the clips by index (shot_01.mp4) while the slots are S15/S16/S20 --------------------------------
+def _named_slots() -> list:
+    return [{"slot_id": sid, "child_key": f"ck{sid}", "shot_id": sid, "request_id": f"rid-{sid}"}
+            for sid in ("S15", "S16", "S20")]
+
+
+def _index_named_batch(tmp: Path, slots: list, *, only: Optional[Sequence[str]] = None) -> Path:
+    """A batch whose clips and per-slot receipts are named by index, exactly like the pilot-2b result (the receipt still
+    carries the real slot_id and request_id, and ``output_file`` is the index name)."""
+    batch = _mini_batch(tmp, slots)
+    ex = batch / "verified_clips"
+    for i, s in enumerate(slots, 1):
+        sid = s["slot_id"]
+        if only is not None and sid not in only:
+            continue
+        (ex / f"{sid}.mp4").rename(ex / f"shot_{i:02d}.mp4")
+        rec = json.loads((ex / f"{sid}_receipt.json").read_text(encoding="utf-8"))
+        (ex / f"{sid}_receipt.json").unlink()
+        rec["output_file"] = f"shot_{i:02d}.mp4"
+        (ex / f"shot_{i:02d}_receipt.json").write_text(json.dumps(rec), encoding="utf-8")
+    return batch
+
+
+def _edit_receipt(batch: Path, name: str, **changes: Any) -> None:
+    path = batch / "verified_clips" / name
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    rec.update(changes)
+    path.write_text(json.dumps(rec), encoding="utf-8")
+
+
+def _pairs(kids: list) -> list:
+    return [(c["custody"], c["reason"]) for c in kids]
+
+
+def _all_held(kids: list) -> None:
+    """An index-named clip that cannot be proven stays an unknown slot in the result: the whole batch is AMBIGUOUS (the
+    unchanged, fail-closed rule for unknown evidence), and nothing is mapped."""
+    assert _pairs(kids) == [("AMBIGUOUS", "UNKNOWN_SLOT_IN_RESULT")] * len(kids), _pairs(kids)
+    assert not any("mapped_from" in c["evidence"] for c in kids)
+
+
+def test_an_index_named_clip_with_an_exact_receipt_maps_to_its_slot(tmp_path: Path) -> None:
+    slots = _named_slots()
+    batch = _index_named_batch(tmp_path, slots)
+    kids, problems = lp.classify_children(slots, batch, "b1")
+    assert [c["custody"] for c in kids] == ["RESULT"] * 3, kids
+    assert [c["evidence"]["mapped_from"] for c in kids] == ["shot_01.mp4", "shot_02.mp4", "shot_03.mp4"]
+    assert [Path(c["evidence"]["clip"]).name for c in kids] == ["shot_01.mp4", "shot_02.mp4", "shot_03.mp4"]
+    assert not problems, problems
+    assert sorted(p.name for p in (batch / "verified_clips").iterdir()) == sorted(
+        ["shot_01.mp4", "shot_02.mp4", "shot_03.mp4", "shot_01_receipt.json", "shot_02_receipt.json",
+         "shot_03_receipt.json"])   # nothing renamed or moved
+
+
+@pytest.mark.parametrize("change,what", [({"sha256": "0" * 64}, "sha mismatch"), ({"request_id": "rid-other"}, "request_id"),
+                                        ({"batch_id": "elsewhere"}, "batch_id"), ({"slot_id": "S99"}, "slot not in request"),
+                                        ({"shot_id": "S99"}, "shot_id")])
+def test_an_index_named_clip_whose_receipt_does_not_match_stays_ambiguous(tmp_path: Path, change: dict, what: str) -> None:
+    slots = _named_slots()
+    batch = _index_named_batch(tmp_path, slots)
+    _edit_receipt(batch, "shot_01_receipt.json", **change)
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    _all_held(kids)
+
+
+def test_two_receipts_naming_one_slot_map_nothing_for_that_slot(tmp_path: Path) -> None:
+    slots = _named_slots()
+    batch = _index_named_batch(tmp_path, slots)
+    _edit_receipt(batch, "shot_02_receipt.json", slot_id="S15", request_id="rid-S15", shot_id="S15")
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    _all_held(kids)
+
+
+def test_an_orphan_index_named_clip_without_a_receipt_is_not_mapped(tmp_path: Path) -> None:
+    slots = _named_slots()
+    batch = _index_named_batch(tmp_path, slots)
+    (batch / "verified_clips" / "shot_01_receipt.json").unlink()
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    _all_held(kids)
+
+
+def test_an_own_named_clip_and_an_index_named_clip_for_the_same_slot_stay_ambiguous(tmp_path: Path) -> None:
+    slots = _named_slots()
+    batch = _index_named_batch(tmp_path, slots, only=["S16", "S20"])   # S15 keeps its own name
+    ex = batch / "verified_clips"
+    stray = b"a stray index named clip"
+    import hashlib
+    (ex / "shot_01.mp4").write_bytes(stray)
+    (ex / "shot_01_receipt.json").write_text(json.dumps({
+        "batch_id": "b1", "slot_id": "S15", "shot_id": "S15", "request_id": "rid-S15", "output_file": "shot_01.mp4",
+        "sha256": hashlib.sha256(stray).hexdigest(), "status": "ok"}), encoding="utf-8")
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    _all_held(kids)   # S15 has its own clip, so the stray index-named clip for S15 maps nowhere and stays unknown
+
+
+def test_mixed_own_named_and_mapped_slots(tmp_path: Path) -> None:
+    slots = _named_slots()
+    batch = _index_named_batch(tmp_path, slots, only=["S16"])   # S15 and S20 keep their own names, S16 is index-named
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    assert [c["custody"] for c in kids] == ["RESULT"] * 3
+    assert [c["evidence"].get("mapped_from") for c in kids] == [None, "shot_02.mp4", None]
+
+
+def test_the_same_index_named_clip_cannot_serve_two_slots(tmp_path: Path) -> None:
+    slots = _named_slots()
+    batch = _index_named_batch(tmp_path, slots)
+    # S16's receipt also claims the clip S15's receipt claims
+    _edit_receipt(batch, "shot_02_receipt.json", output_file="shot_01.mp4")
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    _all_held(kids)
+
+
+def test_a_batch_receipt_that_disagrees_blocks_the_mapping(tmp_path: Path) -> None:
+    slots = _named_slots()
+    batch = _index_named_batch(tmp_path, slots)
+    ex = batch / "verified_clips"
+    rec = json.loads((ex / "shot_01_receipt.json").read_text(encoding="utf-8"))
+    (ex / "batch_receipt.json").write_text(json.dumps({"batch_id": "b1", "shots": [{**rec, "request_id": "rid-other"}]}),
+                                           encoding="utf-8")
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    _all_held(kids)
+
+
 def test_a_no_result_not_readmitted(env: Env) -> None:
     """A slot with no result stays AMBIGUOUS and blocking: the dead job dir is not re-run and the same take identity in
     a new batch is refused by the film ledger. Nothing is resent."""

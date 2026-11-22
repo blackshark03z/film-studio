@@ -135,6 +135,7 @@ class Evidence:
     failed_names: set[str] = field(default_factory=set)
     failed_problem: str = ""
     problems: list[str] = field(default_factory=list)
+    mapped: dict[str, str] = field(default_factory=dict)   # slot_id -> file name of a clip the VM named by index
 
 
 # ---- phase A: reading ---------------------------------------------------------------------------------------------
@@ -164,11 +165,89 @@ def read_lane_result(job_dir: Path, request: dict[str, Any]) -> tuple[dict[str, 
     return data, "", by_slot
 
 
+def _claimed_name(rec: dict[str, Any]) -> str:
+    of = rec.get("output_file")
+    return Path(of).name if isinstance(of, str) and of else ""
+
+
+def _map_foreign_clips(ev: Evidence, request: dict[str, Any], foreign: list[tuple[str, Path]]) -> set[Path]:
+    """Re-derive, from the files alone, which clips the VM named by index (``shot_01.mp4``) belong to which slot. This is
+    the same rule the producer applied (``lane_producer.map_foreign_clips``) and it never trusts the lane_result: a clip
+    maps to slot X ONLY when exactly one foreign-named per-slot receipt file names it (``output_file``) with this
+    batch_id, slot_id X, X's request_id (and shot_id when given) and a sha256 equal to the clip's real one, every
+    batch-receipt entry for that file or slot agrees, and X has no clip, no receipt file and no other claimant.
+    Fills ``ev.clips`` / ``ev.slot_receipts`` / ``ev.mapped`` for the mapped slots and returns the consumed paths.
+    Nothing is renamed or moved; anything unproven stays unknown evidence."""
+    clips = [p for k, p in foreign if k == "clip"]
+    rec_files = [p for k, p in foreign if k == "receipt"]
+    if not clips or not rec_files:
+        return set()
+    by_slot = {s["slot_id"]: s for s in request["slots"]}
+    batch_id = request["batch_id"]
+    parsed: list[tuple[Path, dict[str, Any]]] = []
+    for path in rec_files + [q for qs in ev.slot_receipts.values() for q in qs]:
+        rec, _problem = _parse_receipt(path)
+        if rec is not None:
+            parsed.append((path, rec))
+    batch_items: list[dict[str, Any]] = []
+    for path in ev.batch_receipts:
+        rec, _problem = _parse_receipt(path)
+        if rec is None:
+            return set()   # an unreadable batch receipt proves nothing: map nothing
+        for group in ("shots", "failed_shots"):
+            items = rec.get(group, [])
+            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+                return set()
+            batch_items += items
+    names = [p.name for p in clips]
+    found: dict[str, list[tuple[Path, Path]]] = {}   # slot_id -> [(clip, receipt file)]
+    for clip in clips:
+        if names.count(clip.name) != 1:
+            continue
+        claimers = [(p, r) for p, r in parsed if _claimed_name(r) == clip.name]
+        if len(claimers) != 1 or claimers[0][0] not in rec_files:
+            continue
+        rpath, rec = claimers[0]
+        sid = rec.get("slot_id")
+        slot = by_slot.get(sid) if isinstance(sid, str) else None
+        if slot is None or rec.get("batch_id") != batch_id or rec.get("request_id") != slot["request_id"] \
+                or rec.get("shot_id") not in (None, slot["shot_id"]):
+            continue
+        want = rec.get("sha256")
+        if not isinstance(want, str) or not _SHA.match(want):
+            continue
+        try:
+            if sha256_file(clip) != want:
+                continue
+        except OSError:
+            continue
+        if any(i.get("slot_id") not in (None, sid) or i.get("request_id") not in (None, slot["request_id"])
+               or i.get("sha256") not in (None, want)
+               for i in batch_items if _claimed_name(i) == clip.name):
+            continue
+        found.setdefault(sid, []).append((clip, rpath))
+    consumed: set[Path] = set()
+    for sid, pairs in found.items():
+        slot = by_slot[sid]
+        if len(pairs) != 1 or ev.clips.get(sid) or ev.slot_receipts.get(sid):
+            continue
+        clip, rpath = pairs[0]
+        if sum(1 for _p, r in parsed if r.get("slot_id") == sid or r.get("request_id") == slot["request_id"]) != 1:
+            continue   # another per-slot receipt also claims this slot
+        if any(i.get("slot_id") == sid or i.get("request_id") == slot["request_id"]
+               for i in batch_items if _claimed_name(i) != clip.name):
+            continue   # a batch entry for this slot names another file
+        ev.clips[sid], ev.slot_receipts[sid], ev.mapped[sid] = [clip], [rpath], clip.name
+        consumed |= {clip, rpath}
+    return consumed
+
+
 def discover(job_dir: Path, request: dict[str, Any]) -> Evidence:
     """The lane's files for this batch. Symlinks are never followed; nothing is read twice or modified."""
     batch_id = request["batch_id"]
     ev = Evidence(batch_dir=job_dir / "BATCHES_V2" / batch_id)
     slots = {s["slot_id"] for s in request["slots"]}
+    foreign: list[tuple[str, Path]] = []   # (kind, path) of clips / receipts whose name is not a slot id, in walk order
     if ev.batch_dir.is_dir() and not ev.batch_dir.is_symlink():
         for path in sorted(ev.batch_dir.rglob("*")):
             if path.is_symlink():
@@ -181,7 +260,7 @@ def discover(job_dir: Path, request: dict[str, Any]) -> Evidence:
                 if path.stem in slots:
                     ev.clips.setdefault(path.stem, []).append(path)
                 else:
-                    ev.unknown.append(f"clip {name}")
+                    foreign.append(("clip", path))
             elif name == "batch_receipt.json":
                 ev.batch_receipts.append(path)
             elif name.endswith("_receipt.json"):
@@ -189,7 +268,11 @@ def discover(job_dir: Path, request: dict[str, Any]) -> Evidence:
                 if slot in slots:
                     ev.slot_receipts.setdefault(slot, []).append(path)
                 else:
-                    ev.unknown.append(f"receipt {name}")
+                    foreign.append(("receipt", path))
+    consumed = _map_foreign_clips(ev, request, foreign)
+    for kind, path in foreign:
+        if path not in consumed:
+            ev.unknown.append(f"{kind} {path.name}")
     for where in (ev.batch_dir, job_dir):
         listing = where / "integrity_failed.json"
         if listing.is_file():
@@ -592,7 +675,13 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         return d
     if custody != "RESULT":
         return ambiguous("LANE_RECEIPT_DISAGREE")
-    if sid in ev.failed_names:
+    lane_ev = lane_entry.get("evidence")
+    lane_from = lane_ev.get("mapped_from") if isinstance(lane_ev, dict) else None
+    if lane_from != ev.mapped.get(sid):   # the lane and the files must tell the same story about an index-named clip
+        return ambiguous("MAPPED_CLIP_DISAGREE", lane=str(lane_from)[:80], files=str(ev.mapped.get(sid))[:80])
+    if sid in ev.mapped:
+        d.evidence["mapped_from"] = ev.mapped[sid]
+    if sid in ev.failed_names or Path(ev.mapped.get(sid, "")).stem in ev.failed_names:
         d.quarantine += [(ctx.stage_afp / p.relative_to(Path(ctx.job["job_dir_path"])), p.name) for p in clips]
         return ambiguous("INTEGRITY_FAILED", detail="listed in integrity_failed")
     if len(clips) != 1:

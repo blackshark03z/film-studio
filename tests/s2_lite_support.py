@@ -167,7 +167,7 @@ class World:
         self.write_lane_result([self.lane_child(i) for i in idx])
 
 
-def make_world(tmp_path: Path, n: int = 2, *, wave: str = "w1") -> World:
+def make_world(tmp_path: Path, n: int = 2, *, wave: str = "w1", slot_ids: list[str] | None = None) -> World:
     film = tmp_path / "afp" / FILM_ID
     muse = tmp_path / "muse" / FILM_ID
     film.mkdir(parents=True)
@@ -189,7 +189,7 @@ def make_world(tmp_path: Path, n: int = 2, *, wave: str = "w1") -> World:
     store = LJ.JobStore(tmp_path / "jobs.sqlite3")
     spec = {"film_root": str(film), "muse_film": str(muse), "wave_id": wave, "kind": "video", "account_id": "acc_1",
             "lease_key": lease_key, "epoch": 1, "muse_tag": "muse-v1.0-r15", "quality": "max",
-            "slots": [{"slot_id": f"shot_{i:02d}", "child_key": f"c{i}", "shot_id": f"S{i}", "shot_version": 1,
+            "slots": [{"slot_id": (slot_ids[i - 1] if slot_ids else f"shot_{i:02d}"), "child_key": f"c{i}", "shot_id": f"S{i}", "shot_version": 1,
                        "take_index": 1, "input_digest": render_fingerprint(shots[i - 1], False), "prompt_text": f"prompt {i}",
                        "inputs": [{"role": "first_frame", "path": str(ff)}]} for i in range(1, n + 1)]}
     res = LJ.prepare_job(spec, store=store)

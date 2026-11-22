@@ -407,6 +407,65 @@ def _receipt_items(extract_dir: Path, batch_id: str) -> Tuple[Dict[str, List[Tup
     return by_slot, failures, bad
 
 
+def map_foreign_clips(slots: List[Mapping[str, Any]], clips: Mapping[str, List[Path]],
+                      receipts: Mapping[str, List[Tuple[str, Dict[str, Any]]]], batch_id: str,
+                      skip_stems: Iterable[str] = ()) -> Dict[str, Path]:
+    """``{slot_id: clip path}`` for clips whose file stem is NOT a slot id (a VM agent that named its outputs by index).
+    A clip maps to slot X ONLY when every one of these holds; anything else is left unmapped (and so stays unknown):
+      - the clip is the only file of that name and exactly one per-slot receipt file names it (``output_file``);
+      - every batch-receipt item that names the same file agrees with that receipt (slot, request, sha256);
+      - that receipt has this batch_id, slot_id X (a slot of this request), X's request_id (and its shot_id, if given)
+        and sha256 == the clip's real sha256;
+      - X has no clip of its own name, no other clip maps to X, and no other receipt item claims X.
+    Nothing is renamed or moved: the caller records the real file as the slot's clip."""
+    by_slot = {s["slot_id"]: s for s in slots}
+    skip = set(skip_stems)
+    by_name: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
+    for items in receipts.values():
+        for kind, item in items:
+            of = item.get("output_file")
+            if isinstance(of, str) and of:
+                by_name.setdefault(Path(of).name, []).append((kind, item))
+    found: Dict[str, List[Path]] = {}
+    for stem, paths in clips.items():
+        if stem in by_slot or stem in skip or len(paths) != 1:
+            continue
+        path = paths[0]
+        named = by_name.get(path.name, [])
+        own = [i for k, i in named if k == "slot"]
+        if len(own) != 1:
+            continue
+        rec = own[0]
+        sid = rec.get("slot_id")
+        slot = by_slot.get(sid) if isinstance(sid, str) else None
+        if slot is None or rec.get("batch_id") != batch_id or rec.get("request_id") != slot["request_id"]:
+            continue
+        if rec.get("shot_id") not in (None, slot["shot_id"]):
+            continue
+        if any((i.get("slot_id"), i.get("request_id"), str(i.get("sha256") or "").lower())
+               != (sid, rec.get("request_id"), str(rec.get("sha256") or "").lower())
+               for k, i in named if k == "batch"):
+            continue
+        try:
+            have = sha256_file(path)
+        except OSError:
+            continue
+        if not rec.get("sha256") or str(rec["sha256"]).lower() != have:
+            continue
+        found.setdefault(sid, []).append(path)
+    out: Dict[str, Path] = {}
+    for sid, paths in found.items():
+        if len(paths) != 1 or sid in clips:
+            continue
+        claims = receipts.get(sid, [])
+        if any(Path(str(i.get("output_file") or "")).name != paths[0].name for _k, i in claims):
+            continue
+        if len([1 for k, _i in claims if k == "slot"]) != 1 or len([1 for k, _i in claims if k == "batch"]) > 1:
+            continue
+        out[sid] = paths[0]
+    return out
+
+
 def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id: str,
                       shots_by_id: Optional[Mapping[str, Any]] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Custody per slot from the files on disk. RESULT needs an exact receipt (batch_id, request_id, shot_id, slot_id)
@@ -429,7 +488,9 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
     if not ok_list:
         problems.append(f"{INTEGRITY_FAILED_FILE} is unreadable: the whole batch is untrusted")
         return uniform_children(slots, CUSTODY_AMBIGUOUS, "INTEGRITY_LIST_UNREADABLE"), problems
-    unknown = sorted((set(clips) | set(receipts)) - slot_ids - excluded_stems - quarantined)
+    mapped = map_foreign_clips(slots, clips, receipts, batch_id, excluded_stems | quarantined)
+    mapped_stems = {p.stem for p in mapped.values()}
+    unknown = sorted((set(clips) | set(receipts)) - slot_ids - excluded_stems - quarantined - mapped_stems)
     if unknown:
         problems.append("unknown slot(s) in the result: " + ", ".join(unknown[:5]))
         return uniform_children(slots, CUSTODY_AMBIGUOUS, "UNKNOWN_SLOT_IN_RESULT",
@@ -446,6 +507,9 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
                               {"integrity": "INTEGRITY_FAILED", "quarantined": sid in quarantined}))
             continue
         paths = clips.get(sid, [])
+        if not paths and sid in mapped:
+            paths = [mapped[sid]]
+            ev["mapped_from"] = mapped[sid].name
         items = receipts.get(sid, [])
         slot_items = [i for k, i in items if k == "slot"]
         batch_items = [i for k, i in items if k == "batch"]
@@ -515,7 +579,7 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
         if have != want:
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "SHA_MISMATCH", {"integrity": "INTEGRITY_FAILED"}))
             continue
-        ev = {"clip": str(paths[0]), "sha256": have, "bytes": paths[0].stat().st_size, **_probe(paths[0])}
+        ev = {**ev, "clip": str(paths[0]), "sha256": have, "bytes": paths[0].stat().st_size, **_probe(paths[0])}
         out.append(_child(slot, CUSTODY_RESULT, "RESULT_RECEIVED", ev))
     return out, problems
 

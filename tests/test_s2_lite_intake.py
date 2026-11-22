@@ -1034,3 +1034,104 @@ def test_the_refusal_path_is_decided_once_and_never_redecided(tmp_path):
     w.write_ledger([w.attempt(0, "UNCONFIRMED")])   # a ledger appearing later changes nothing for a decided job
     again = intake(w)
     assert again["state"] == "NOT_SENT" and states(w)["shot_01"] == ("NOT_SENT", "LANE_REFUSED_BEFORE_LEDGER")
+
+
+# ---- D1: the VM named the clips by index (shot_01.mp4) while the slots are S15/S16 ------------------------------------
+def _index_named_world(tmp_path, *, n=2, lane_from=True, mutate=None):
+    """Slots S15/S16..; the clips and per-slot receipts are named shot_01.. (the receipt still carries the real slot_id,
+    request_id and sha256, and ``output_file`` is the index name). ``mutate(w)`` may break the evidence."""
+    ids = ["S15", "S16", "S20"][:n]
+    w = make_world(tmp_path, n=n, slot_ids=ids)
+    assert w.check(*range(n))["go"]
+    attempts = []
+    for i in range(n):
+        name = f"shot_{i + 1:02d}"
+        w.write_clip(i, name=f"{name}.mp4")
+        w.write_receipt(i, name=f"{name}_receipt.json", output_file=f"{name}.mp4")
+        attempts.append(w.attempt(i))
+    w.write_ledger(attempts)
+    w.write_lane_result([w.lane_child(i, evidence={"mapped_from": f"shot_{i + 1:02d}.mp4"} if lane_from else {})
+                         for i in range(n)])
+    if mutate:
+        mutate(w)
+    return w
+
+
+def test_index_named_clips_are_registered_from_the_evidence_path(tmp_path):
+    w = _index_named_world(tmp_path)
+    out = intake(w)
+    assert out["ok"] and out["state"] == "REGISTERED", out
+    assert states(w) == {"S15": ("REGISTERED", "RESULT_EXACT_EVIDENCE"), "S16": ("REGISTERED", "RESULT_EXACT_EVIDENCE")}
+    assert take_files(w) == ["S1_v1_t1.mp4", "S2_v1_t1.mp4"]
+    assert (w.film / "takes" / "S1_v1_t1.mp4").read_bytes() == w.clips["S15"]   # the bytes of shot_01.mp4
+    assert (w.film / "takes" / "S2_v1_t1.mp4").read_bytes() == w.clips["S16"]
+    assert "UNKNOWN_EVIDENCE" not in alarm_codes(w)
+    for i in (0, 1):
+        assert (attempt_of(w, i)["status"], attempt_of(w, i)["reason"]) == ("RESOLVED", "RESULT_RECEIVED")
+        assert w.child_row(i)["final"] == 1 and w.child_row(i)["outcome"] != "NOT_SENT"
+    # the lane's own files are untouched: nothing was renamed or moved
+    assert sorted(p.name for p in w.batch_dir().iterdir()) == ["shot_01.mp4", "shot_01_receipt.json", "shot_02.mp4",
+                                                                "shot_02_receipt.json"]
+
+
+def test_an_index_named_clip_the_lane_did_not_map_stays_held(tmp_path):
+    w = _index_named_world(tmp_path, lane_from=False)   # the lane says nothing about a mapping: files and lane disagree
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert {r for _, r in states(w).values()} == {"MAPPED_CLIP_DISAGREE"}, states(w)
+    assert take_files(w) == [] and list_takes(w.film) == []
+
+
+def test_an_orphan_index_named_clip_without_a_receipt_stays_held(tmp_path):
+    w = _index_named_world(tmp_path, mutate=lambda w: (w.batch_dir() / "shot_01_receipt.json").unlink())
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["S15"][0] == "AMBIGUOUS" and "UNKNOWN_EVIDENCE" in alarm_codes(w)
+    assert "S1_v1_t1.mp4" not in take_files(w)
+
+
+@pytest.mark.parametrize("change", [{"sha256": "0" * 64}, {"request_id": "rid-other"}, {"batch_id": "elsewhere"},
+                                    {"slot_id": "S99"}])
+def test_an_index_named_receipt_that_does_not_match_never_maps(tmp_path, change):
+    def mutate(w):
+        path = w.batch_dir() / "shot_01_receipt.json"
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **change}), encoding="utf-8")
+    w = _index_named_world(tmp_path, mutate=mutate)
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["S15"][0] == "AMBIGUOUS" and "S1_v1_t1.mp4" not in take_files(w)
+    assert "UNKNOWN_EVIDENCE" in alarm_codes(w)
+
+
+def test_two_index_named_clips_claiming_one_slot_map_neither(tmp_path):
+    def mutate(w):
+        path = w.batch_dir() / "shot_02_receipt.json"
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        rec.update(slot_id="S15", request_id=w.slot(0)["request_id"], shot_id="S1")
+        path.write_text(json.dumps(rec), encoding="utf-8")
+    w = _index_named_world(tmp_path, mutate=mutate)
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert {s for s, _ in states(w).values()} == {"AMBIGUOUS"} and take_files(w) == []
+
+
+def test_an_own_named_receipt_blocks_an_index_named_mapping_for_the_same_slot(tmp_path):
+    def mutate(w):
+        w.write_receipt(0)   # an own-named S15_receipt.json also exists for S15
+    w = _index_named_world(tmp_path, mutate=mutate)
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["S15"][0] == "AMBIGUOUS" and "S1_v1_t1.mp4" not in take_files(w)
+
+
+def test_a_mixed_batch_own_named_and_index_named_registers_both(tmp_path):
+    w = make_world(tmp_path, n=2, slot_ids=["S15", "S16"])
+    assert w.check(0, 1)["go"]
+    a0 = w.good_slot(0)                                          # S15 keeps its own names
+    w.write_clip(1, name="shot_02.mp4")                          # S16 is index named
+    w.write_receipt(1, name="shot_02_receipt.json", output_file="shot_02.mp4")
+    w.write_ledger([a0, w.attempt(1)])
+    w.write_lane_result([w.lane_child(0), w.lane_child(1, evidence={"mapped_from": "shot_02.mp4"})])
+    out = intake(w)
+    assert out["ok"] and out["state"] == "REGISTERED", out
+    assert take_files(w) == ["S1_v1_t1.mp4", "S2_v1_t1.mp4"]
