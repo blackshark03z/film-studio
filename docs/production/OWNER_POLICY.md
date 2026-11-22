@@ -23,6 +23,9 @@ The Tech Lead may tighten it or record what was done under it.
 - 2026-11-22, relayed by the Tech Lead session, on the public origin: "Chuyển repo private" (done:
   `blackshark03z/AI-Film-Pipeline` is PRIVATE, verified with `gh repo view`). The push hold of 2026-11-21 is lifted
   while origin stays private.
+- 2026-11-22, on autonomy: "Tự chủ với vai trò techlead kỹ thuật, không hỏi mình nhé. Chỉ những thứ liên quan
+  tới tài khoản, cách hoạt động của hệ thống mình mong muốn,... thì mới dừng hỏi. Mọi thứ liên quan tới việc triển
+  khai, push, merge,... không cần hỏi".
 
 **Scope (2026-11-21).** This one file governs both projects, AFP (`D:\AI FILM MAKER\AFP-stable`) and Muse
 (`D:\Muse`), as one studio (Film Studio). `D:\Muse\CLAUDE.md` defers to it. Where an older rule in either
@@ -74,6 +77,8 @@ The safety rules at the end of this file were NOT removed.
 3. **Advice.** For a judgment call, consult ChatGPT. Treat it as advice; the agent decides.
 4. **Technical decisions.** The agent decides design, restaging, coverage and fixes. The Owner decides only product
    meaning: story changes, publishing.
+   Implementation, merging branches into the main line, plain pushes, new runtime tags and releases are the agent's
+   (Owner, 2026-11-22): do not ask. Ask only about accounts and about how the Owner wants the system to behave.
 5. **Starting a film.** A script the Owner hands over (with or without a brief card) is the authorisation to make
    that film end to end. Making a film nobody asked for still needs the Owner.
 
