@@ -62,8 +62,8 @@ from film_pipeline.agentic.broker import SCHEMA_VERSION as BROKER_SCHEMA_VERSION
 from film_pipeline.agentic.broker import default_db_path
 from film_pipeline.agentic.lane_jobs import (NON_BLOCKING_CHILD_STATES, JobStore, _now, add_event, canonical,
                                              project_events_safely, sha256_file)
-from film_pipeline.agentic.lane_ledger import (LedgerError, attempt_digest, attempts_of_batch, film_ledger_lock,
-                                               read_ledger, update_attempts)
+from film_pipeline.agentic.lane_ledger import (LedgerAbsent, LedgerError, attempt_digest, attempts_of_batch,
+                                               film_ledger_lock, read_ledger, update_attempts)
 
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 OK_STATUSES = {"ok", "completed"}
@@ -76,6 +76,22 @@ HALT_NOT_PUBLISHED = (HALT_PUBLICATION_PENDING, HALT_PENDING_UNWRITTEN)   # PUBL
 RESULT_OK_STATUSES ={"PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE"}
 INELIGIBLE_KEY = "ineligible_reason"   # lane mark: the shot was re-designed (DESIGN_CHANGED) or removed (SHOT_REMOVED) while outstanding
 LANE_CUSTODY = ("NOT_SENT_PROVEN", "RESULT", "FAILED_TERMINAL", "AMBIGUOUS")
+# The lane refusal codes that PROVE the lane refused the whole request before it wrote the film ledger or touched a
+# provider: every one is raised in ``muse_studio/core/lane_producer.py`` / ``job_dir.py`` strictly before the first
+# ``record_before_enter`` (the first film-ledger write) and before ``before_enter`` (the broker pre-Enter check). Only
+# under these codes may a missing film ledger resolve NOT_SENT (``LANE_REFUSED_BEFORE_LEDGER``). Producers (line numbers
+# of the Round B tree):
+#   REQUEST_INVALID / REQUEST_HAS_SECRET / REQUEST_UNREADABLE / FILM_PROJECT_MISSING / MANIFEST_MISSING /
+#   MANIFEST_INVALID / MANIFEST_UNREADABLE / SHOT_NOT_IN_MANIFEST / FIRST_FRAME_MISSING / FREEZE_MISMATCH
+#       -> ``validate_lane_request`` and its helpers, called from ``run_lane_videos`` (lane_producer.py ~L699-720);
+#   JOB_DIR_EXISTS_DIFFERENT -> ``job_dir.py`` (JobDirError), mapped by ``run_lane_videos`` (~L722-726).
+# Deliberately NOT listed: RECORD_REFUSED_* (a ledger write was already attempted), BATCH_ALREADY_STARTED,
+# STALE_INPUT, HALTED / BLOCKED and any code not named here (a new refusal path is held AMBIGUOUS until reviewed).
+LANE_REFUSED_PRE_LEDGER_CODES = frozenset({
+    "REQUEST_INVALID", "REQUEST_HAS_SECRET", "REQUEST_UNREADABLE", "FILM_PROJECT_MISSING", "MANIFEST_MISSING",
+    "MANIFEST_INVALID", "MANIFEST_UNREADABLE", "SHOT_NOT_IN_MANIFEST", "FIRST_FRAME_MISSING", "FREEZE_MISMATCH",
+    "JOB_DIR_EXISTS_DIFFERENT"})
+LANE_REFUSED_BEFORE_LEDGER = "LANE_REFUSED_BEFORE_LEDGER"   # the decision reason of the narrow ledger-absent NOT_SENT
 EXIT_OK, EXIT_ATTENTION, EXIT_USAGE, EXIT_ERROR = 0, 1, 2, 3
 STEP_OPEN = ("PENDING", "RUNNING", "FAILED")   # qc_state / ui_state values that still owe the step (s7.3)
 STEP_CLAIM_TTL_S = 3600.0                       # a RUNNING claim older than this belongs to a dead intake
@@ -289,6 +305,16 @@ def read_broker_children(db: Path, lease_key: str, child_keys: list[str]) -> dic
                     "LEFT JOIN reservations r ON r.lease_token = c.lease_token AND r.child_key = c.child_key "
                     "WHERE c.lease_key = ? AND c.child_key = ?", (lease_key, key)).fetchall()
                 out[key] = dict(row[0]) if len(row) == 1 else ({"__many__": True} if row else None)
+                if len(row) == 1:
+                    # ``before_enter`` is the only way to SUBMITTING and audits CHECK_GO in the same transaction; a closed
+                    # child's phase is DONE whatever happened, so the audit row is the only trace of "passed the check".
+                    # Any doubt (audit unreadable) counts as passed: the narrow ledger-absent rule then does not apply.
+                    try:
+                        out[key]["passed_check"] = conn.execute(
+                            "SELECT 1 FROM child_audit WHERE lease_key = ? AND child_key = ? AND action = 'CHECK_GO' "
+                            "LIMIT 1", (lease_key, key)).fetchone() is not None
+                    except sqlite3.Error:
+                        out[key]["passed_check"] = True
             return out
     except (sqlite3.Error, OSError) as exc:
         return {"__error__": f"{type(exc).__name__}: {exc}"[:200]}
@@ -363,10 +389,38 @@ class Context:
     broker: dict[str, Any]
     broker_db: Path
     settle_not_sent: bool = True
+    ledger_absent: bool = False   # the film ledger FILE does not exist (LedgerAbsent); unreadable/invalid stays False
     job_marks: dict[str, str] = field(default_factory=dict)   # slot_id -> ineligible_reason from the job-dir ledger
     job_marks_problem: str = ""                                # the job-dir ledger exists but cannot be read
     design_marks: dict[str, str] = field(default_factory=dict)  # slot_id -> DESIGN_CHANGED / SHOT_REMOVED (live design)
     design_problem: str = ""                                    # the live design could not be read (fail closed)
+
+
+def _lane_refused_before_ledger(ctx: Context, lane_entry: dict[str, Any] | None, custody: Any, has_files: bool,
+                                bro: dict[str, Any]) -> str:
+    """The refusal code when the film ledger is ABSENT because the lane refused the whole request before it ever wrote
+    it, else ``""`` (every other case stays AMBIGUOUS). ALL of these must hold (fail closed):
+      1. the ledger file does not exist (``ctx.ledger_absent``: structural, not unreadable or invalid);
+      2. the lane result exists with top-level status REFUSED, this child's custody is NOT_SENT_PROVEN and its reason
+         (and the result's own reason prefix) is a code of ``LANE_REFUSED_PRE_LEDGER_CODES``;
+      3. the broker child is final NOT_SENT and never passed the pre-Enter check (no CHECK_GO audit row);
+      4. no clip, receipt or batch entry exists for the slot.
+    The caller has already checked that the broker child is final NOT_SENT and that identity matches."""
+    if not ctx.ledger_absent or ctx.ledger is not None:
+        return ""
+    lane = ctx.lane
+    if not isinstance(lane, dict) or lane.get("status") != "REFUSED" or lane_entry is None \
+            or custody != "NOT_SENT_PROVEN":
+        return ""
+    code = lane_entry.get("reason")
+    if not isinstance(code, str) or code not in LANE_REFUSED_PRE_LEDGER_CODES \
+            or not str(lane.get("reason", "")).startswith(code + ":"):
+        return ""
+    if not (bro.get("final") and bro.get("outcome") == "NOT_SENT") or bro.get("passed_check") is not False:
+        return ""
+    if has_files:
+        return ""
+    return code
 
 
 def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
@@ -423,9 +477,19 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     if final and bro["outcome"] == "NOT_SENT":
         if custody not in (None, "NOT_SENT_PROVEN") or has_files:
             return ambiguous("CONTRADICTION_NOT_SENT_WITH_EVIDENCE")
-        if ctx.ledger is None:   # a missing/invalid ledger never establishes NOT_SENT: held, loud
-            d.alarms.append(("LEDGER_UNREADABLE_NOT_SENT", ctx.ledger_problem))
-            return ambiguous("FILM_LEDGER_UNREADABLE_OR_INVALID", detail=ctx.ledger_problem)
+        if ctx.ledger is None:
+            # a missing/invalid ledger never establishes NOT_SENT: held, loud. The ONE exception is a lane that refused the
+            # whole request before it ever wrote the ledger (see ``_lane_refused_before_ledger``): the file is then absent
+            # by construction, and nothing is written to it.
+            refusal = _lane_refused_before_ledger(ctx, lane_entry, custody, has_files, bro)
+            if not refusal:
+                d.alarms.append(("LEDGER_UNREADABLE_NOT_SENT", ctx.ledger_problem))
+                return ambiguous("FILM_LEDGER_UNREADABLE_OR_INVALID", detail=ctx.ledger_problem)
+            d.alarms.append(("LEDGER_ABSENT_LANE_REFUSED", f"{sid}: {ctx.ledger_problem}; lane refused ({refusal}) "
+                                                          "before writing it; broker child proven never checked"))
+            d.evidence["lane_refusal"] = refusal
+            d.state, d.reason, d.fenced = "NOT_SENT", LANE_REFUSED_BEFORE_LEDGER, True
+            return d
         if attempt is None and lane_entry is not None:
             d.alarms.append(("LEDGER_ATTEMPT_MISSING", sid))
             return ambiguous("LEDGER_ATTEMPT_MISSING")
@@ -678,8 +742,11 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     except OSError as exc:
         return {"ok": False, "code": "STAGING_FAILED", "reason": f"{type(exc).__name__}: {exc}"[:300],
                 "job_key": job["job_key"], "state": job["state"], "changed": False}
+    ledger_absent = False
     try:
         ledger, ledger_problem = read_ledger(muse_film), ""
+    except LedgerAbsent as exc:
+        ledger, ledger_problem, ledger_absent = None, str(exc), True
     except LedgerError as exc:
         ledger, ledger_problem = None, str(exc)
     broker = read_broker_children(broker_db, job["lease_key"], [s["child_key"] for s in request["slots"]])
@@ -690,7 +757,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     design_marks, design_problem = (design_checker or run_design_check)(muse_film, results) if results else ({}, "")
     ctx = Context(request=request, job=job, lane=lane, lane_problem=lane_problem, lane_children=lane_children,
                   evidence=ev, stage_afp=stage_afp, stage_shas=shas, ledger=ledger, ledger_problem=ledger_problem,
-                  broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent,
+                  broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent, ledger_absent=ledger_absent,
                   job_marks=job_marks, job_marks_problem=job_marks_problem,
                   design_marks=design_marks, design_problem=design_problem)
     slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
@@ -749,6 +816,20 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
                  if a.get("request_id") == d.slot["request_id"]]
             if len(found) != 1 or attempt_digest(found[0]) != d.attempt_digest:
                 d.state, d.reason, d.clip = "AMBIGUOUS", "LEDGER_CHANGED_DURING_INTAKE", None
+    else:
+        # a NOT_SENT that relied on an ABSENT ledger holds only while it is still absent under the locks
+        relied = [d for d in decisions if d.state == "NOT_SENT" and d.reason == LANE_REFUSED_BEFORE_LEDGER]
+        if relied:
+            try:
+                read_ledger(muse_film)
+                still_absent = False
+            except LedgerAbsent:
+                still_absent = True
+            except LedgerError:
+                still_absent = False
+            if not still_absent:
+                for d in relied:
+                    d.state, d.reason, d.fenced = "AMBIGUOUS", "LEDGER_APPEARED_DURING_INTAKE", False
     # 1b. the design as it is now (A6-H1): the check before the locks may be stale by the time they are ours
     _recheck_design(decisions, muse_film, design_checker)
     # 2. files: the Muse side (BATCHES_V2/<batch>, verified_clips), the AFP side (takes, quarantine, evidence)

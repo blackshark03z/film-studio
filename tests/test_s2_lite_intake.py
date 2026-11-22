@@ -845,3 +845,192 @@ def test_a_design_that_moves_while_intake_waits_for_the_lock_is_not_registered(t
     assert len(take_files(w)) == (0 if how == "unreadable" else 1)
     assert w.child_row(0)["final"] == 0 and w.child_row(0)["outcome"] != "PASSED"   # nothing settled for the held slot
     assert (attempt_of(w, 0)["status"], attempt_of(w, 0)["fenced"]) == ("UNCONFIRMED", False)
+
+
+# ---- a lane that REFUSED the whole request before it wrote the film ledger (LANE_REFUSED_BEFORE_LEDGER) -------------------
+def _refused(tmp_path, *, n=1, code="REQUEST_INVALID", settle=True):
+    """The pilot-1 shape: the lane refused the request, so the film ledger was never written and the broker child was
+    settled NOT_SENT without ever passing the pre-Enter check."""
+    w = make_world(tmp_path, n=n)
+    if settle:
+        for i in range(n):
+            assert w.settle_not_sent(i)["ok"]
+    w.write_lane_result([w.lane_child(i, "NOT_SENT_PROVEN", reason=code) for i in range(n)], status="REFUSED",
+                        reason=f"{code}: refused before any send")
+    assert not (w.muse / "film_send_ledger.json").exists()
+    return w
+
+
+def _held(w, out, reason="FILM_LEDGER_UNREADABLE_OR_INVALID"):
+    assert out["state"] == "AMBIGUOUS", out
+    assert {r for _, r in states(w).values()} == {reason}, states(w)
+    assert "LEDGER_ABSENT_LANE_REFUSED" not in alarm_codes(w)
+
+
+def _new_wave_spec(w):
+    return {"film_root": str(w.film), "muse_film": str(w.muse), "wave_id": "w9", "kind": "video", "account_id": "acc_1",
+            "lease_key": "L-w9", "epoch": 1, "muse_tag": "muse-v1.0-r15",
+            "slots": [{"slot_id": "shot_01", "child_key": "k9", "shot_id": "S1", "shot_version": 1, "take_index": 1,
+                       "input_digest": w.slot(0)["input_digest"], "prompt_text": "p",
+                       "inputs": [{"role": "first_frame", "path": str(w.tmp / "first_frame.png")}]}]}
+
+
+def test_a_lane_that_refused_before_the_ledger_resolves_not_sent_and_frees_the_shot_version(tmp_path):
+    import copy
+
+    from film_pipeline.agentic import lane_jobs as LJ
+    w = _refused(tmp_path)
+    spec = _new_wave_spec(w)
+    busy = LJ.prepare_job(copy.deepcopy(spec), store=w.store)
+    assert not busy["ok"] and busy["code"] == "SHOT_VERSION_BUSY", busy   # the unresolved child holds S1 v1
+    out = intake(w)
+    assert out["state"] == "NOT_SENT", out
+    assert states(w)["shot_01"] == ("NOT_SENT", "LANE_REFUSED_BEFORE_LEDGER")
+    assert "LEDGER_ABSENT_LANE_REFUSED" in alarm_codes(w)
+    assert not (w.muse / "film_send_ledger.json").exists()   # intake never creates the film ledger
+    assert take_files(w) == [] and list_takes(w.film) == []
+    assert w.child_row(0)["final"] == 1 and w.child_row(0)["outcome"] == "NOT_SENT"
+    # the shot version is free again: a NEW wave is no longer SHOT_VERSION_BUSY (it needs the usual rebind)
+    plain = LJ.prepare_job(copy.deepcopy(spec), store=w.store)
+    assert not plain["ok"] and plain["code"] == "TAKE_IDENTITY_EXISTS", plain
+    spec["slots"][0]["rebind_of"] = {"batch_id": w.job["job_dir"], "request_id": w.slot(0)["request_id"]}
+    again = LJ.prepare_job(spec, store=w.store)
+    assert again["ok"], again
+
+
+def test_the_pre_ledger_refusal_codes_are_the_allowlist():
+    assert LI.LANE_REFUSED_PRE_LEDGER_CODES == {
+        "REQUEST_INVALID", "REQUEST_HAS_SECRET", "REQUEST_UNREADABLE", "FILM_PROJECT_MISSING", "MANIFEST_MISSING",
+        "MANIFEST_INVALID", "MANIFEST_UNREADABLE", "SHOT_NOT_IN_MANIFEST", "FIRST_FRAME_MISSING", "FREEZE_MISMATCH",
+        "JOB_DIR_EXISTS_DIFFERENT"}
+
+
+@pytest.mark.parametrize("code", sorted(LI.LANE_REFUSED_PRE_LEDGER_CODES))
+def test_every_allowlisted_pre_ledger_refusal_resolves_not_sent(tmp_path, code):
+    w = _refused(tmp_path, n=2, code=code)
+    out = intake(w)
+    assert out["state"] == "NOT_SENT", out
+    assert {r for _, r in states(w).values()} == {"LANE_REFUSED_BEFORE_LEDGER"}
+
+
+@pytest.mark.parametrize("code", ["RECORD_REFUSED_PENDING_SEND", "BATCH_ALREADY_STARTED", "STALE_INPUT", "HALTED",
+                                  "BLOCKED", "A_NEW_REFUSAL", ""])
+def test_a_refusal_outside_the_allowlist_stays_ambiguous(tmp_path, code):
+    w = _refused(tmp_path, code=code)
+    _held(w, intake(w))
+
+
+def test_a_top_level_reason_that_does_not_name_the_child_code_stays_ambiguous(tmp_path):
+    w = _refused(tmp_path)
+    w.write_lane_result([w.lane_child(0, "NOT_SENT_PROVEN", reason="REQUEST_INVALID")], status="REFUSED",
+                        reason="STALE_INPUT: another refusal")
+    _held(w, intake(w))
+
+
+@pytest.mark.parametrize("ledger", ["garbage", "wrong_shape", "unreadable"])
+def test_an_unreadable_or_invalid_ledger_never_takes_the_refusal_path(tmp_path, ledger):
+    w = _refused(tmp_path)
+    if ledger == "garbage":
+        w.write_ledger(None, raw="{nope")
+    elif ledger == "wrong_shape":
+        w.write_ledger(None, raw=json.dumps({"entries": "x"}))
+    else:
+        (w.muse / "film_send_ledger.json").mkdir()   # exists but is not a readable file: LedgerError, not LedgerAbsent
+    _held(w, intake(w))
+
+
+def test_a_readable_ledger_without_the_attempt_is_not_the_refusal_path(tmp_path):
+    w = _refused(tmp_path)
+    w.write_ledger([])
+    out = intake(w)
+    assert out["state"] != "NOT_SENT" or states(w)["shot_01"][1] != "LANE_REFUSED_BEFORE_LEDGER"
+    assert "LEDGER_ABSENT_LANE_REFUSED" not in alarm_codes(w)
+    assert states(w)["shot_01"][1] != "LANE_REFUSED_BEFORE_LEDGER"
+
+
+@pytest.mark.parametrize("flip", ["status_completed", "status_missing", "custody_ambiguous", "custody_result",
+                                  "no_lane_result", "no_lane_entry", "lane_result_invalid"])
+def test_a_flipped_lane_condition_stays_ambiguous(tmp_path, flip):
+    w = _refused(tmp_path)
+    lane = w.job_dir / "lane_result.json"
+    body = json.loads(lane.read_text(encoding="utf-8"))
+    if flip == "status_completed":
+        body["status"] = "COMPLETED"
+    elif flip == "status_missing":
+        body.pop("status")
+    elif flip == "custody_ambiguous":
+        body["children"][0]["custody"] = "AMBIGUOUS"
+    elif flip == "custody_result":
+        body["children"][0]["custody"] = "RESULT"
+    elif flip == "no_lane_entry":
+        body["children"] = []
+    if flip == "no_lane_result":
+        lane.unlink()
+    elif flip == "lane_result_invalid":
+        lane.write_text("{nope", encoding="utf-8")
+    else:
+        lane.write_text(json.dumps(body), encoding="utf-8")
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["shot_01"][1] != "LANE_REFUSED_BEFORE_LEDGER"
+    assert "LEDGER_ABSENT_LANE_REFUSED" not in alarm_codes(w)
+
+
+def test_a_child_that_passed_the_pre_enter_check_never_takes_the_refusal_path(tmp_path):
+    w = _refused(tmp_path, settle=False)
+    assert w.check(0)["go"]   # CHECK_GO audited: the child reached SUBMITTING ...
+    assert w.broker.enter_not_issued(w.lease_key, lease_token=w.token, child_key=w.slot(0)["child_key"],
+                                     incarnation="inc-1", epoch=1, reason="test: the Enter was not issued")["ok"]
+    assert w.child_row(0)["final"] == 1 and w.child_row(0)["outcome"] == "NOT_SENT"   # ... then closed NOT_SENT
+    _held(w, intake(w))
+
+
+def test_a_broker_child_that_is_not_final_never_takes_the_refusal_path(tmp_path):
+    w = _refused(tmp_path, settle=False)   # PREPARING, still open
+    _held(w, intake(w))
+    assert w.child_row(0)["final"] == 0
+
+
+@pytest.mark.parametrize("what", ["clip", "receipt"])
+def test_files_for_the_slot_keep_a_refused_lane_ambiguous(tmp_path, what):
+    w = _refused(tmp_path)
+    digest = w.write_clip(0)
+    if what == "receipt":
+        w.write_receipt(0, digest)
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["shot_01"][1] != "LANE_REFUSED_BEFORE_LEDGER"
+    assert "LEDGER_ABSENT_LANE_REFUSED" not in alarm_codes(w)
+
+
+def test_a_broker_database_that_cannot_show_the_audit_trail_counts_as_checked(tmp_path):
+    import sqlite3
+    w = _refused(tmp_path)
+    with sqlite3.connect(w.broker.db_path) as conn:
+        conn.execute("DROP TABLE child_audit")
+    out = intake(w)
+    assert out["state"] != "NOT_SENT" and "LEDGER_ABSENT_LANE_REFUSED" not in alarm_codes(w)
+
+
+def test_a_ledger_that_appears_while_intake_waits_for_the_locks_holds_the_child(tmp_path, monkeypatch):
+    w = _refused(tmp_path)
+    real, calls = LI.read_ledger, []
+
+    def read_ledger(muse_film):
+        calls.append(1)
+        if len(calls) > 1:   # the second read is the one under the film locks: a ledger shows up in between
+            w.write_ledger([w.attempt(0, "UNCONFIRMED")])
+        return real(muse_film)
+
+    monkeypatch.setattr(LI, "read_ledger", read_ledger)
+    out = intake(w)
+    assert len(calls) == 2
+    assert out["state"] == "AMBIGUOUS" and states(w)["shot_01"] == ("AMBIGUOUS", "LEDGER_APPEARED_DURING_INTAKE")
+
+
+def test_the_refusal_path_is_decided_once_and_never_redecided(tmp_path):
+    w = _refused(tmp_path)
+    assert intake(w)["state"] == "NOT_SENT"
+    w.write_ledger([w.attempt(0, "UNCONFIRMED")])   # a ledger appearing later changes nothing for a decided job
+    again = intake(w)
+    assert again["state"] == "NOT_SENT" and states(w)["shot_01"] == ("NOT_SENT", "LANE_REFUSED_BEFORE_LEDGER")

@@ -45,6 +45,11 @@ class LedgerError(Exception):
     """The film ledger is absent, unreadable or invalid (never a proof of anything)."""
 
 
+class LedgerAbsent(LedgerError):
+    """The film ledger file does not exist (``FileNotFoundError`` and nothing else). Structural: callers that treat an
+    absent ledger differently from an unreadable or invalid one catch this class, never match on the message."""
+
+
 def ledger_path(muse_film: Path | str) -> Path:
     return Path(muse_film) / LEDGER_NAME
 
@@ -111,7 +116,7 @@ def read_ledger(muse_film: Path | str) -> dict[str, Any]:
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
-        raise LedgerError(f"{LEDGER_NAME} is absent") from exc
+        raise LedgerAbsent(f"{LEDGER_NAME} is absent") from exc
     except (OSError, UnicodeDecodeError) as exc:
         raise LedgerError(f"{LEDGER_NAME} is unreadable: {type(exc).__name__}") from exc
     try:
