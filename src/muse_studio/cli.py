@@ -13,6 +13,7 @@ Commands:
   promote-take      Promote a self-reviewed passing take into the canonical clip/strip/audit
   run-pool          Điều phối Headless đa tài khoản chạy đủ toàn bộ phim + tự retry lỗi
   assemble          Hậu kỳ 1080p @ 24fps, Tag nhân vật, Hòa âm 4 tầng & EBU R128 2-Pass
+  job-dir           Build <film_project>/jobs/<batch_id> from a lane batch_request.json (deterministic, sends nothing)
 """
 
 try:
@@ -1255,6 +1256,22 @@ def cmd_assemble(args) -> int:
     return 0
 
 
+def cmd_job_dir(args) -> int:
+    """Lane job-dir helper (contract section 5): one JSON object on stdout; exit 0 built/verified, 1 refused."""
+    try:
+        from .core.job_dir import JobDirError, build_job_dir
+    except ImportError:
+        from core.job_dir import JobDirError, build_job_dir
+    try:
+        out = build_job_dir(Path(args.film_project), Path(args.batch_request))
+        code = 0
+    except JobDirError as exc:
+        out, code = {"ok": False, "code": exc.code, "reason": exc.reason}, 1
+    sys.stdout.write(json.dumps(out, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+    return code
+
+
 def cmd_deliver(args) -> int:
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
@@ -1399,6 +1416,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("project_dir")
     p_del.add_argument("--master", default=None, help="Đường dẫn file Master MP4 nguồn")
     p_del.set_defaults(func=cmd_deliver)
+
+    p_jd = sub.add_parser("job-dir", help="Build <film_project>/jobs/<batch_id> from a lane batch_request.json")
+    p_jd.add_argument("film_project", help="Muse film project dir (holds shots_manifest.json)")
+    p_jd.add_argument("batch_request", help="Path of the frozen batch_request.json")
+    p_jd.set_defaults(func=cmd_job_dir)
 
     return parser
 
