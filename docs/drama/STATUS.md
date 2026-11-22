@@ -1,3 +1,30 @@
+# 2026-11-23 (late night) — Round B done: B7a + B7 closed, tag -5 built, merged (Owner asleep, autonomous)
+
+- B7a c3563afb: (a) intake runs Muse `halt-resume` child when the lane could not publish the Muse halt (§7.4);
+  (b) `lane_supervisor.stop_all_muse_lanes` on HALT_PENDING_UNWRITTEN (once per job, LANES_TERMINATED event;
+  refuses under pytest); (c) AFP `halt clear` also runs Muse `clear-halt` (non-zero exit if the Muse clear fails).
+  Decision: intake is the supervisor step; Muse writes its own halt file (lock order Muse writer -> AFP).
+- Codex B7a: 3 rounds, one High each, all fixed: 4a330d5e (match only `-m muse_studio.pool_runner ...
+  --batch-request`), 7d7c10fe (allow-listed interpreter flags before `-m`), 7403ba82 (split command lines with
+  CommandLineToArgvW, test compares with what a real python child sees). Round limit reached -> ACCEPT-with-fix.
+- Recovery drills (§14) 5162820e: coverage row; 3 runs, 3/3 + 15/15, no flake.
+- Full suite on 362615c9: `tests` 53 failed / 3238 passed / 210 skipped; `src/muse_studio/tests` 31 failed / 714
+  passed. Real defects (3), fixed: m3_import_boundary x2 (cross-package lane contract tests -> named allow-list
+  + Muse comments no longer name the AFP package, 362615c9); s2_lite 1-in-5 flake (successor claim stamp could
+  equal the expired one; test artifact, successor now gets a later clock, e7694029; production unchanged).
+  Environment (81), not code: m3_data_migrate 46 (isolation root on C: below 1 GiB; with MUSE_TEST_DATA_DIR on D:
+  the lock holder child cannot import muse_studio), m3_data_marker 9 + stop_all_r14 1 + isolation_guard 1
+  (muse_studio/film_studio not installed in the test venv; children run without PYTHONPATH), Playwright
+  chromium missing 21 (stop_all_r14/r15), gpt61sol doctor 1 (`--operation send` disk rule, C: 0.77 GB free),
+  agentic_v2 1 (real film08 data), defect_custody 1 (real film06 review data).
+- Tag `studio-rt-20261123-5` (362615c9) built on `D:/film-work/_rt` (C: is full) + `runtime check` ok, manifest
+  sha256 8c8d0196...3531. Merged studio/round-b -> feature/drama-preprod-p0 (90bff83e; code = tested tree).
+- Disk: C: 0.77 GB free. Old tags in C:/film-work/_rt (~1.7 GB each) wait for the Owner's yes to delete.
+- BACKLOG: M3 follow-ups; R3 #2; AFP_EVIDENCE_CONFLICT -> version evidence; embedded unconfirmed copy; qc-audit
+  scene-cut detection inside a take; test venv: install film_studio/muse_studio (editable) + Playwright chromium;
+  pytest isolation root should honour TMP when MUSE_TEST_DATA_DIR is unset.
+- Next: InnoMuse wave I1, then rename / one project (single package, single repo layout).
+
 # 2026-11-23 (night, later) — pilot reconciled: S15/S16/S20 REGISTERED, L-pilot2b spent; 2 more defects fixed
 
 - D3 fixed 5226291b + race fixes 732755e0 (refusals before BatchLock; reclassify re-reads under the lock).
