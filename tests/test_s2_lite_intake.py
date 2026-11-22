@@ -16,8 +16,34 @@ def list_takes(film):
 
 
 
+class FakeMuse:
+    """Stands in for Muse's CLI/API (s7.3): records each call; a successful qc-audit writes a fresh report."""
+
+    def __init__(self, w, *, qc_code=0, ui_code=0, ui_out=LI.UI_PROJECTED, write_report=True, raises=None):
+        self.w, self.qc_code, self.ui_code, self.ui_out = w, qc_code, ui_code, ui_out
+        self.write_report, self.raises = write_report, raises
+        self.calls: list[tuple[str, Path]] = []
+
+    def __call__(self, op, project):
+        self.calls.append((op, Path(project)))
+        if self.raises:
+            raise self.raises
+        if op == "qc-audit":
+            if self.qc_code == 0 and self.write_report:
+                (self.w.muse / "qc_audit_report.json").write_text(json.dumps(
+                    {"per_shot_qc": {"S1": {"passed": True}}, "passed_clips": {"S1": "x"}, "failed_or_missing": []}),
+                    encoding="utf-8")
+            return self.qc_code, "qc-audit done"
+        return self.ui_code, self.ui_out
+
+    def ops(self):
+        return [op for op, _ in self.calls]
+
+
 def intake(w, **kw):
     kw.setdefault("broker_db", w.broker.db_path)
+    if "muse_runner" not in kw and kw.get("run_muse_steps", True):
+        kw["muse_runner"] = FakeMuse(w)
     return LI.intake_job(w.job["job_key"], store=w.store, **kw)
 
 
@@ -65,7 +91,7 @@ def test_clean_run_registers_every_slot_and_settles_everything(tmp_path):
         assert (a["status"], a["reason"]) == ("RESOLVED", "RESULT_RECEIVED")
         assert w.child_row(i)["final"] == 1 and w.child_row(i)["outcome"] != "NOT_SENT"
     row = w.store.find_job(w.job["job_key"])
-    assert row["state"] == "REGISTERED" and row["broker_settled"] == 1 and row["qc_pending"] == 1
+    assert row["state"] == "REGISTERED" and row["broker_settled"] == 1 and row["qc_pending"] == 0
     ks = kinds(w)
     assert ks.count("CHILD_REGISTERED") == 2 and "JOB_REGISTERED" in ks and "BROKER_SETTLED" in ks
     # the lane's own files are untouched (copies only), staging is gone
@@ -548,3 +574,177 @@ def test_a_structured_lane_status_never_reaches_the_event_payload(tmp_path):
     intake(w)
     dump = json.dumps(w.store.events(job_key=w.job["job_key"]), default=str)
     assert "SYNTHETIC_CANARY" not in dump and "TOKEN_FIELD_IN_LANE_RESULT" in alarm_codes(w)
+
+
+# ---- s7.3: qc-audit, then the UI projection, once the takes are committed ---------------------------------------------
+def job_row(w):
+    return w.store.find_job(w.job["job_key"])
+
+
+def alarm_reasons(w):
+    return " ".join(e["reason"] for e in w.store.events(job_key=w.job["job_key"]) if e["kind"] == "ALARM")
+
+
+def test_qc_audit_then_ui_projection_run_once_after_the_commit(tmp_path):
+    w = make_world(tmp_path, n=2)
+    w.clean_run()
+    fake = FakeMuse(w)
+    out = intake(w, muse_runner=fake)
+    assert fake.ops() == ["qc-audit", "ui-projection"] and {p for _, p in fake.calls} == {w.muse}
+    assert (out["qc_state"], out["ui_state"]) == ("DONE", "DONE") and out["attention"] is False
+    row = job_row(w)
+    assert (row["qc_state"], row["ui_state"], row["qc_pending"]) == ("DONE", "DONE", 0)
+    assert kinds(w).count("QC_AUDIT_DONE") == 1 and kinds(w).count("UI_PROJECTION_DONE") == 1
+    assert kinds(w).index("QC_AUDIT_DONE") > kinds(w).index("JOB_REGISTERED")
+
+
+def test_a_decided_job_is_not_qc_audited_twice(tmp_path):
+    w = make_world(tmp_path, n=2)
+    w.clean_run()
+    fake = FakeMuse(w)
+    intake(w, muse_runner=fake)
+    before = (take_files(w), states(w), len(list_takes(w.film)))
+    intake(w, muse_runner=fake)
+    assert fake.ops() == ["qc-audit", "ui-projection"]
+    assert (take_files(w), states(w), len(list_takes(w.film))) == before
+    assert kinds(w).count("QC_AUDIT_DONE") == 1
+
+
+@pytest.mark.parametrize("fake_kw, why", [
+    ({"qc_code": 3}, "exit 3"),
+    ({"write_report": False}, "not rewritten"),
+    ({"raises": RuntimeError("boom")}, "boom"),
+])
+def test_a_failed_qc_audit_fails_closed_and_the_next_intake_retries_only_qc(tmp_path, fake_kw, why):
+    w = make_world(tmp_path, n=2)
+    w.clean_run()
+    bad = FakeMuse(w, **fake_kw)
+    out = intake(w, muse_runner=bad)
+    assert bad.ops() == ["qc-audit"] and out["post"]["qc"] == "FAILED" and out["attention"] is True
+    row = job_row(w)
+    assert (row["qc_state"], row["ui_state"], row["qc_pending"]) == ("FAILED", "PENDING", 1)
+    assert row["state"] == "REGISTERED" and "QC_AUDIT_FAILED" in alarm_codes(w) and why in alarm_reasons(w)
+    before = (take_files(w), states(w))
+    good = FakeMuse(w)
+    out = intake(w, muse_runner=good)
+    assert good.ops() == ["qc-audit", "ui-projection"] and (out["qc_state"], out["ui_state"]) == ("DONE", "DONE")
+    assert (take_files(w), states(w)) == before and job_row(w)["qc_pending"] == 0
+
+
+def test_a_stale_audit_report_is_not_success(tmp_path):
+    import os
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    report = w.muse / "qc_audit_report.json"
+    report.write_text(json.dumps({"per_shot_qc": {}}), encoding="utf-8")
+    os.utime(report, (1_000_000, 1_000_000))
+    out = intake(w, muse_runner=FakeMuse(w, write_report=False))
+    assert out["post"]["qc"] == "FAILED" and "not rewritten" in alarm_reasons(w)
+
+
+def test_a_failed_ui_projection_retries_only_the_projection(tmp_path):
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    bad = FakeMuse(w, ui_code=1, ui_out="Traceback")
+    out = intake(w, muse_runner=bad)
+    assert bad.ops() == ["qc-audit", "ui-projection"] and (out["post"]["qc"], out["post"]["ui"]) == ("DONE", "FAILED")
+    row = job_row(w)
+    assert (row["qc_state"], row["ui_state"], row["qc_pending"]) == ("DONE", "FAILED", 1)
+    assert out["attention"] is True and "UI_PROJECTION_FAILED" in alarm_codes(w)
+    good = FakeMuse(w)
+    intake(w, muse_runner=good)
+    assert good.ops() == ["ui-projection"] and (job_row(w)["ui_state"], job_row(w)["qc_pending"]) == ("DONE", 0)
+
+
+def test_a_skipped_ui_projection_is_recorded_not_failed(tmp_path):
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    out = intake(w, muse_runner=FakeMuse(w, ui_out=LI.UI_SKIPPED))
+    assert (out["qc_state"], out["ui_state"], out["attention"]) == ("DONE", "SKIPPED", False)
+    assert "UI_PROJECTION_SKIPPED" in kinds(w) and job_row(w)["qc_pending"] == 0
+
+
+def test_no_qc_audit_when_no_take_was_registered(tmp_path):
+    w = make_world(tmp_path, n=1)
+    assert w.check(0)["go"]
+    w.write_ledger([w.attempt(0)])
+    w.write_lane_result([], status={})
+    fake = FakeMuse(w)
+    intake(w, muse_runner=fake)
+    assert states(w)["shot_01"][0] != "REGISTERED" and fake.calls == []
+    row = job_row(w)
+    assert (row["qc_state"], row["ui_state"], row["qc_pending"]) == ("", "", 0)
+
+
+def test_run_muse_steps_false_leaves_the_steps_pending(tmp_path):
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    out = intake(w, run_muse_steps=False)
+    row = job_row(w)
+    assert (row["qc_state"], row["ui_state"], row["qc_pending"]) == ("PENDING", "PENDING", 1)
+    assert out["attention"] is True and "QC_AUDIT_DONE" not in kinds(w)
+
+
+def _force_qc(w, state, at):
+    with w.store.transaction() as conn:
+        conn.execute("UPDATE jobs SET qc_state = ?, qc_at = ? WHERE job_key = ?", (state, at, w.job["job_key"]))
+
+
+def test_a_fresh_running_step_is_busy_and_a_stale_one_is_reclaimed(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    intake(w, run_muse_steps=False)
+    fmt = "%Y-%m-%dT%H:%M:%S.%fZ"
+    _force_qc(w, "RUNNING", datetime.now(timezone.utc).strftime(fmt))
+    busy = FakeMuse(w)
+    out = intake(w, muse_runner=busy)
+    assert busy.calls == [] and out["post"]["qc"] == "BUSY" and job_row(w)["qc_state"] == "RUNNING"
+    _force_qc(w, "RUNNING", (datetime.now(timezone.utc) - timedelta(hours=3)).strftime(fmt))
+    ok = FakeMuse(w)
+    intake(w, muse_runner=ok)
+    assert ok.ops() == ["qc-audit", "ui-projection"] and job_row(w)["qc_state"] == "DONE"
+
+
+def test_a_v1_job_store_is_migrated_and_its_owed_qc_stays_owed(tmp_path):
+    import sqlite3
+    from film_pipeline.agentic import lane_jobs as LJ
+    db = tmp_path / "v1.sqlite3"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE jobs (job_key TEXT PRIMARY KEY, qc_pending INTEGER NOT NULL DEFAULT 0)")
+        conn.execute("INSERT INTO jobs (job_key, qc_pending) VALUES ('owed', 1), ('clean', 0)")
+        conn.execute("PRAGMA user_version = 1")
+    LJ.JobStore(db)
+    with sqlite3.connect(db) as conn:
+        rows = {k: (q, u) for k, q, u in conn.execute("SELECT job_key, qc_state, ui_state FROM jobs")}
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == LJ.SCHEMA_VERSION
+    assert rows == {"owed": ("PENDING", "PENDING"), "clean": ("", "")}
+
+
+def test_a_recent_unchanged_audit_report_is_not_success(tmp_path):
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    (w.muse / "qc_audit_report.json").write_text(json.dumps({"per_shot_qc": {}}), encoding="utf-8")   # just written
+    out = intake(w, muse_runner=FakeMuse(w, write_report=False))
+    assert out["post"]["qc"] == "FAILED" and "not rewritten" in alarm_reasons(w)
+
+
+def test_an_expired_claim_cannot_complete_over_its_successor(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    fmt = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+    class Takeover(FakeMuse):
+        """While the first claimant is inside Muse, its claim expires and a second intake takes the step over."""
+
+        def __call__(self, op, project):
+            if op == "qc-audit" and not self.calls:
+                _force_qc(w, "RUNNING", (datetime.now(timezone.utc) - timedelta(hours=3)).strftime(fmt))
+                LI._claim_step(w.store, w.job["job_key"], "qc_state", "qc_at")   # the successor's claim
+            return super().__call__(op, project)   # ... and the first claimant's run still succeeds
+
+    out = intake(w, muse_runner=Takeover(w))
+    row = job_row(w)
+    assert out["post"]["qc"] == "FENCED" and row["qc_state"] == "RUNNING"   # still the successor's
+    assert "QC_AUDIT_DONE" not in kinds(w) and "UI_PROJECTION_DONE" not in kinds(w)
