@@ -813,4 +813,35 @@ def test_the_design_check_is_only_asked_about_result_children(tmp_path):
         return {}, ""
 
     intake(w, design_checker=checker)
-    assert seen == [["shot_01"]]
+    assert seen == [["shot_01"], ["shot_01"]]   # before the locks, and again under them
+
+
+@pytest.mark.parametrize("how, reason", [("redesign", "SLOT_INELIGIBLE_DESIGN_CHANGED"),
+                                         ("remove", "SLOT_INELIGIBLE_SHOT_REMOVED"),
+                                         ("unreadable", "DESIGN_UNREADABLE")])
+def test_a_design_that_moves_while_intake_waits_for_the_lock_is_not_registered(tmp_path, how, reason):
+    """A6-H1 round 2 (TOCTOU): the design check before the lock said "unchanged", then shot S1 was redesigned/removed (or
+    the manifest broke) before intake got the film locks. _commit re-checks under the film-ledger lock, right before
+    register_take: shot_01 is AMBIGUOUS, no take, the broker is not settled for it; shot_02 is registered as usual."""
+    w = _finished_lane(tmp_path)
+    calls: list[int] = []
+
+    def checker(film, slots):
+        if calls:                                 # second call = the one under the lock: the world moved after the first
+            if how == "redesign":
+                w.redesign(0)
+            elif how == "remove":
+                w.remove_shot(0)
+            else:
+                (w.muse / "shots_manifest.json").write_text("{not json", encoding="utf-8")
+        calls.append(len(slots))
+        return LI.run_design_check(film, slots)
+
+    out = intake(w, design_checker=checker)
+    assert calls == [2, 2], calls                 # both RESULT slots are re-checked under the lock
+    held = {"shot_01": ("AMBIGUOUS", reason)}
+    held["shot_02"] = ("AMBIGUOUS", reason) if how == "unreadable" else ("REGISTERED", "RESULT_EXACT_EVIDENCE")
+    assert states(w) == held, out
+    assert len(take_files(w)) == (0 if how == "unreadable" else 1)
+    assert w.child_row(0)["final"] == 0 and w.child_row(0)["outcome"] != "PASSED"   # nothing settled for the held slot
+    assert (attempt_of(w, 0)["status"], attempt_of(w, 0)["fenced"]) == ("UNCONFIRMED", False)

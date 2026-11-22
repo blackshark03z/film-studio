@@ -86,6 +86,7 @@ MuseRunner = Callable[[str, Path], "tuple[int, str]"]
 # (muse_film, [{slot_id, shot_id, digest}]) -> ({slot_id: DESIGN_CHANGED | SHOT_REMOVED}, problem); problem != "" = unreadable
 DesignChecker = Callable[[Path, "list[dict[str, Any]]"], "tuple[dict[str, str], str]"]
 DESIGN_CHECK_TIMEOUT_S = 120.0
+DESIGN_RECHECK_TIMEOUT_S = 30.0   # the re-check under the film locks (A6-H1): short, a stuck child must not hold them
 _UI_SNIPPET = ("import sys; from muse_studio.cli import sync_project_to_web_ui as f; "
                f"print({UI_PROJECTED!r} if f(sys.argv[1]) else {UI_SKIPPED!r})")
 
@@ -244,7 +245,8 @@ def read_job_marks(job_dir: Path) -> tuple[dict[str, str], str]:
             if isinstance(e.get("slot_id"), str) and e.get(INELIGIBLE_KEY)}, ""
 
 
-def run_design_check(muse_film: Path, slots: list[dict[str, Any]]) -> tuple[dict[str, str], str]:
+def run_design_check(muse_film: Path, slots: list[dict[str, Any]], *, timeout_s: float = DESIGN_CHECK_TIMEOUT_S
+                     ) -> tuple[dict[str, str], str]:
     """The default :data:`DesignChecker`: ``muse_studio.core.design_check`` in a child process (this package never imports
     Muse in-process). ``({slot_id: mark}, "")``, or ``({}, problem)`` when the live design cannot be read or the check
     cannot run: a design that cannot be read proves nothing, so the caller fails closed."""
@@ -255,7 +257,7 @@ def run_design_check(muse_film: Path, slots: list[dict[str, Any]]) -> tuple[dict
     try:
         proc = subprocess.run([sys.executable, "-B", "-m", "muse_studio.core.design_check", str(muse_film)],
                               input=json.dumps(slots), capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=DESIGN_CHECK_TIMEOUT_S, check=False, env=env)
+                              errors="replace", timeout=timeout_s, check=False, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         return {}, f"design check did not run: {type(exc).__name__}"
     try:
@@ -704,7 +706,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         with film_lock(afp_root, timeout_s=30.0):
             with film_ledger_lock(muse_film):
                 _commit(job, request, ctx, decisions, ledger, alarms, store, lane, lane_exit_code, afp_root, muse_film,
-                        stage_muse, stage_afp)
+                        stage_muse, stage_afp, design_checker)
     except WriterBusy as exc:
         return {"ok": False, "code": "FILM_BUSY", "reason": str(exc), "job_key": job["job_key"],
                 "state": job["state"], "changed": False}
@@ -728,7 +730,8 @@ def sha256_text_bytes(raw: bytes) -> str:
 
 def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decisions: list[Decision],
             ledger: dict[str, Any] | None, alarms: list[tuple[str, str]], store: JobStore, lane: dict[str, Any] | None,
-            lane_exit_code: int | None, afp_root: Path, muse_film: Path, stage_muse: Path, stage_afp: Path) -> None:
+            lane_exit_code: int | None, afp_root: Path, muse_film: Path, stage_muse: Path, stage_afp: Path,
+            design_checker: DesignChecker | None = None) -> None:
     from film_pipeline.production.takes import register_take
     batch_id, job_dir_name = request["batch_id"], job["job_dir"]
     # 1. the ledger as it is now (the lane cannot write it: we hold its lock): a changed attempt is a contradiction
@@ -746,6 +749,8 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
                  if a.get("request_id") == d.slot["request_id"]]
             if len(found) != 1 or attempt_digest(found[0]) != d.attempt_digest:
                 d.state, d.reason, d.clip = "AMBIGUOUS", "LEDGER_CHANGED_DURING_INTAKE", None
+    # 1b. the design as it is now (A6-H1): the check before the locks may be stale by the time they are ours
+    _recheck_design(decisions, muse_film, design_checker)
     # 2. files: the Muse side (BATCHES_V2/<batch>, verified_clips), the AFP side (takes, quarantine, evidence)
     conflict_root = afp_root / "takes" / "jobs" / job_dir_name / "intake_conflicts"
     for rel, dst_root in (("BATCHES_V2/" + batch_id, muse_film / "BATCHES_V2" / batch_id),):
@@ -808,6 +813,26 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
             alarms.append(("LEDGER_UPDATE_FAILED", str(exc)))
     # 4. ONE job-DB transaction: the children, the job, their events (F1)
     _write_decisions(store, job, decisions, alarms, lane, lane_exit_code)
+
+
+def _recheck_design(decisions: list[Decision], muse_film: Path, design_checker: DesignChecker | None) -> None:
+    """Under the film locks, right before register_take: every slot about to be REGISTERED is checked once more against
+    the live design with the same predicate as the pre-lock check. A moved or unreadable design downgrades the slot to
+    AMBIGUOUS (no take, no settle); the other slots are untouched."""
+    pending = [d for d in decisions if d.state == "REGISTERED" and d.clip is not None]
+    if not pending:
+        return
+    checker = design_checker or (lambda film, slots: run_design_check(film, slots, timeout_s=DESIGN_RECHECK_TIMEOUT_S))
+    marks, problem = checker(muse_film, [{"slot_id": d.slot["slot_id"], "shot_id": d.slot["shot_id"],
+                                          "digest": d.slot.get("input_digest")} for d in pending])
+    for d in pending:
+        live = marks.get(d.slot["slot_id"])
+        if problem:
+            d.state, d.reason, d.clip = "AMBIGUOUS", "DESIGN_UNREADABLE", None
+            d.evidence["detail"] = problem
+        elif live:
+            d.state, d.reason, d.clip = "AMBIGUOUS", "SLOT_INELIGIBLE_" + str(live)[:40], None
+            d.evidence.update(ineligible_reason=str(live)[:40], source="live_design")
 
 
 def _amount(ctx: Context, slot: dict[str, Any]) -> float | None:
