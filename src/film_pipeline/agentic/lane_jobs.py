@@ -30,11 +30,12 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from film_studio.paths import require_test_owned
+from film_studio.runtime import layout as runtime_layout, runtime_root
 from film_pipeline.production.halt import state_dir
 from film_pipeline.production.runtime import atomic_json, atomic_text
 
 JOBS_DB_FILENAME = "studio_jobs.sqlite3"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 CONTRACT = "afp-muse-lane/1"
 KINDS = ("video",)   # S2-lite: stills intake is not built yet, so a stills job is refused at prepare, not stranded
 QUALITIES = ("max",)
@@ -102,6 +103,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   job_key TEXT PRIMARY KEY, job_dir TEXT NOT NULL UNIQUE, film_id TEXT NOT NULL, film_root TEXT NOT NULL,
   muse_film TEXT NOT NULL, wave_id TEXT NOT NULL, kind TEXT NOT NULL, account_id TEXT NOT NULL,
   lease_key TEXT NOT NULL, epoch INTEGER NOT NULL, muse_tag TEXT NOT NULL, quality TEXT NOT NULL,
+  muse_commit TEXT NOT NULL DEFAULT '', runtime_manifest_sha256 TEXT NOT NULL DEFAULT '',
   state TEXT NOT NULL, frozen_digest TEXT NOT NULL, request_sha256 TEXT NOT NULL DEFAULT '',
   job_dir_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, intake_at TEXT NOT NULL DEFAULT '',
   lane_exit_code INTEGER, broker_settled INTEGER NOT NULL DEFAULT 0, halt_set INTEGER NOT NULL DEFAULT 0,
@@ -152,6 +154,9 @@ class JobStore:
                             conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
                         # a decided v1 job with qc_pending = 1 still owes both steps
                         conn.execute("UPDATE jobs SET qc_state = 'PENDING', ui_state = 'PENDING' WHERE qc_pending = 1")
+                    if version in (1, 2):   # -> v3: the runtime identity a job was frozen with (contract s5)
+                        for col in ("muse_commit", "runtime_manifest_sha256"):
+                            conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.execute("COMMIT")
             except BaseException:
@@ -267,6 +272,35 @@ def read_film_id(film_root: Path) -> str:
     return film_id
 
 
+def resolve_runtime_identity(muse_tag: str) -> dict[str, str]:
+    """The runtime identity of ``muse_tag`` from its manifest, never from the caller (contract s5, s12): ``muse_commit``
+    is the manifest's commit, ``runtime_manifest_sha256`` the sha256 of the manifest file bytes. Fails closed with
+    ``RUNTIME_UNAVAILABLE`` when the manifest is missing, unreadable, names another tag, has no commit, or disagrees
+    with its build sidecar ``<tag>.runtime_manifest.sha256``."""
+    paths = runtime_layout(runtime_root(), muse_tag)
+    manifest_path, sidecar = Path(paths["manifest"]), Path(paths["manifest_sha256"])
+    try:
+        raw = manifest_path.read_bytes()
+        manifest = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SpecError("RUNTIME_UNAVAILABLE", f"runtime manifest of {muse_tag} unreadable at {manifest_path}: "
+                                               f"{type(exc).__name__}") from None
+    if not isinstance(manifest, dict) or manifest.get("tag") != muse_tag:
+        raise SpecError("RUNTIME_UNAVAILABLE", f"{manifest_path} is not the manifest of {muse_tag}")
+    commit = manifest.get("commit")
+    if not isinstance(commit, str) or not commit.strip():
+        raise SpecError("RUNTIME_UNAVAILABLE", f"{manifest_path} has no commit")
+    digest = hashlib.sha256(raw).hexdigest()
+    if sidecar.is_file():
+        try:
+            recorded = sidecar.read_text(encoding="utf-8").split()[0].lower()
+        except (OSError, IndexError, ValueError):
+            raise SpecError("RUNTIME_UNAVAILABLE", f"{sidecar} is unreadable or empty") from None
+        if recorded != digest:
+            raise SpecError("RUNTIME_UNAVAILABLE", f"manifest sha256 {digest} != sidecar {recorded} ({sidecar.name})")
+    return {"muse_commit": commit.strip(), "runtime_manifest_sha256": digest}
+
+
 def normalize_spec(spec: Any) -> dict[str, Any]:
     """Validate a prepare spec and return it normalized (request ids resolved). Unknown keys are refused."""
     if not isinstance(spec, dict):
@@ -295,6 +329,7 @@ def normalize_spec(spec: Any) -> dict[str, Any]:
         "wave_id": _name(spec["wave_id"], "wave_id"), "kind": kind, "account_id": _name(spec["account_id"], "account_id"),
         "lease_key": lease_key, "epoch": _int(spec["epoch"], "epoch", minimum=0), "muse_tag": muse_tag,
         "quality": quality, "slots": []}
+    out.update(resolve_runtime_identity(muse_tag))   # from the runtime manifest only; SPEC_KEYS cannot carry them
     slots = spec["slots"]
     max_slots = {"video": 6, "stills": 4}[kind]
     if not isinstance(slots, list) or not 1 <= len(slots) <= max_slots:
@@ -364,7 +399,8 @@ def _freeze(slots: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 def _frozen_digest(job_key: str, spec: dict[str, Any], frozen: dict[str, dict[str, Any]]) -> str:
     body = {"job_key": job_key, "kind": spec["kind"], "account_id": spec["account_id"], "lease_key": spec["lease_key"],
-            "epoch": spec["epoch"], "muse_tag": spec["muse_tag"], "quality": spec["quality"],
+            "epoch": spec["epoch"], "muse_tag": spec["muse_tag"], "muse_commit": spec["muse_commit"],
+            "runtime_manifest_sha256": spec["runtime_manifest_sha256"], "quality": spec["quality"],
             "slots": [{"slot_id": s["slot_id"], "child_key": s["child_key"], "shot_id": s["shot_id"],
                        "shot_version": s["shot_version"], "take_index": s["take_index"],
                        "input_digest": s["input_digest"], "request_id": s["request_id"], "depends_on": s["depends_on"],
@@ -380,7 +416,8 @@ def build_batch_request(job: dict[str, Any], spec: dict[str, Any]) -> dict[str, 
         "contract": CONTRACT, "film_id": job["film_id"], "wave_id": spec["wave_id"], "batch_id": job["job_dir"],
         "kind": spec["kind"], "account_id": spec["account_id"],
         "lease": {"lease_key": spec["lease_key"], "epoch": spec["epoch"]},
-        "muse_tag": spec["muse_tag"], "quality": spec["quality"],
+        "muse_tag": spec["muse_tag"], "muse_commit": spec["muse_commit"],
+        "runtime_manifest_sha256": spec["runtime_manifest_sha256"], "quality": spec["quality"],
         "slots": [{"slot_id": s["slot_id"], "child_key": s["child_key"], "shot_id": s["shot_id"],
                    "shot_version": s["shot_version"], "take_index": s["take_index"], "input_digest": s["input_digest"],
                    "request_id": s["request_id"], "depends_on": s["depends_on"], "rebind_of": s["rebind_of"]}
@@ -464,11 +501,11 @@ def prepare_job(spec_raw: Any, *, store: JobStore | None = None) -> dict[str, An
             at = _now()
             conn.execute(
                 "INSERT INTO jobs (job_key, job_dir, film_id, film_root, muse_film, wave_id, kind, account_id, lease_key, "
-                "epoch, muse_tag, quality, state, frozen_digest, job_dir_path, created_at, updated_at) VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)",
+                "epoch, muse_tag, quality, muse_commit, runtime_manifest_sha256, state, frozen_digest, job_dir_path, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)",
                 (job_key, job_dir, film_id, str(film_root), str(muse_film), spec["wave_id"], spec["kind"],
-                 spec["account_id"], spec["lease_key"], spec["epoch"], spec["muse_tag"], spec["quality"], digest,
-                 str(job_dir_path), at, at))
+                 spec["account_id"], spec["lease_key"], spec["epoch"], spec["muse_tag"], spec["quality"],
+                 spec["muse_commit"], spec["runtime_manifest_sha256"], digest, str(job_dir_path), at, at))
             for s in spec["slots"]:
                 conn.execute(
                     "INSERT INTO children (job_key, slot_id, child_key, shot_id, shot_version, take_index, input_digest, "
@@ -490,7 +527,9 @@ def prepare_job(spec_raw: Any, *, store: JobStore | None = None) -> dict[str, An
     except OSError as exc:
         return _refuse("JOB_DIR_ERROR", f"{type(exc).__name__}: {exc}"[:300], job_key=job_key)
     try:
-        frozen_doc = {"job_key": job_key, "job_dir": job_dir, "frozen_digest": digest, "slots": []}
+        frozen_doc = {"job_key": job_key, "job_dir": job_dir, "frozen_digest": digest, "muse_tag": spec["muse_tag"],
+                      "muse_commit": spec["muse_commit"], "runtime_manifest_sha256": spec["runtime_manifest_sha256"],
+                      "slots": []}
         for s in spec["slots"]:
             slot_dir = afp_frozen / s["slot_id"]
             slot_dir.mkdir(exist_ok=True)

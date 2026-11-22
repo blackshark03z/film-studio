@@ -15,6 +15,21 @@ from muse_studio.core.design_check import render_fingerprint
 
 NO_CAPS = {"machine_caps": {}, "provider_caps": {}}
 FILM_ID = "f1"
+MUSE_TAG = "muse-v1.0-r15"
+FAKE_COMMIT = "c0ffee1234567890c0ffee1234567890c0ffee12"
+
+
+def write_fake_runtime(root: Path, tag: str = MUSE_TAG, commit: str = FAKE_COMMIT, *, sidecar: bool = True) -> dict[str, str]:
+    """A pinned-runtime manifest (+ build sidecar) under ``root``; returns the identity a lane would compute from it."""
+    from film_studio.runtime import layout
+    root.mkdir(parents=True, exist_ok=True)
+    paths = layout(root, tag)
+    raw = (json.dumps({"tag": tag, "commit": commit}, indent=1) + "\n").encode("utf-8")
+    paths["manifest"].write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    if sidecar:
+        paths["manifest_sha256"].write_text(f"{digest}  {paths['manifest'].name}\n", encoding="utf-8")
+    return {"muse_tag": tag, "muse_commit": commit, "runtime_manifest_sha256": digest}
 
 
 def sha(data: bytes) -> str:
