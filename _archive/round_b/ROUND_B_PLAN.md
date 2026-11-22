@@ -261,3 +261,49 @@ is therefore a subprocess of the same runtime.
 - **Drills, H1 and parity.** The drills D1-D3, the H1 probe and the final B14 parity all PASS, on scratch only.
 - **Real halt.** The sha is unchanged (d96b396e6f9ede3e…) before and after every drill batch.
 - **Report.** `ROUND_B_REPORT.md` records the p95 and the timeout, and MERGE_INVENTORY rows M4 and M5 are closed.
+
+## 7. Checkpoint (A4 executor) - 2026-11-22
+
+**Commits** (branch studio/round-b, on top of c13bac46):
+- `f6dbab31` fix(lane-ledger): `record_attempts` wrote `result_eligible: false`, so `lane_intake.py:413` returned AMBIGUOUS
+  `LEDGER_ATTEMPT_FENCED_OR_INELIGIBLE` for every RESULT. It now writes `true` (`lane_ledger.py:368`, docstring updated);
+  contract s5 step 3 lists the full record-time value set; `test_a_ledger_record_attempt.py:97` expects it.
+- `52cba33d` A4 gap check: contract s5 "After the record" and s10, plus this plan's A4 line, now say there is no
+  `lane update-attempt` verb; three new tests and one stronger assertion (below).
+
+**New or changed tests** (`tests/test_round_a_lane.py`, `src/muse_studio/tests/test_round_a_lane_muse.py`):
+- `test_a_recorded_attempt_is_result_eligible`, `test_a_record_then_result_is_accepted_and_settles_the_attempt` (real
+  record-attempt -> broker check -> RESULT -> intake REGISTERED, attempt RESOLVED / RESULT_RECEIVED),
+  `test_a_ineligible_attempt_makes_the_result_ambiguous` (negative). The first two fail with the old `false`.
+- `test_a_recorded_never_sent_attempt_settles_from_broker_not_sent`: real recorded attempt + broker `settle_not_sent` +
+  lane child NOT_SENT_PROVEN -> intake NOT_SENT / BROKER_COMMITTED_NOT_SENT, attempt RESOLVED / NOT_SENT, fenced.
+- `test_a_too_many_slots_refused_before_record`: the lane subprocess refuses 7 slots with no film ledger, no job dir, no send.
+- `test_a_ledger_blocks_after_kill` now asserts the killed lane left PENDING_SEND (blocking) for every slot.
+
+**Checked, no change needed**
+- Check order in `lane_producer.run_lane_videos`: `load_request`, `validate_lane_request` (slots, two takes, duplicates),
+  `check_runtime`, `BatchLock`, `job_dir_started`, `build_job_dir` (STALE_INPUT), then the engine; `record_before_enter` is
+  inside `_lane_send_async`. So every refusal precedes the record. Already pinned by `test_a_stale_input`,
+  `test_a_two_takes_refused`, `test_a_duplicate_identity_refused`, `test_a_exit23_no_attempt` (no film ledger written).
+- Intake: no bug found. A recorded-but-never-sent attempt is settled by intake (broker NOT_SENT + lane NOT_SENT_PROVEN).
+  `lane_intake.py` and `send_halt.py` were not touched.
+
+**Tests** (4-file targeted command): 73 passed, 1 skipped. The brief's baseline at c13bac46 was 62 passed, 1 skipped; this
+work adds 5 tests, so 11 of the difference is not accounted for by my changes (the baseline figure was not re-measured).
+The skip is `test_a_design_change_outstanding` in `tests/test_round_a_ledger.py` (A5 gap). One earlier full run had
+`test_a_two_lanes_parallel` fail once (second lane exit 1, machine under load from other sessions); it passed 8/8 alone
+and in the repeat full run. Possible flake, cause not found; watch it.
+
+**Still open in A4 / for later**
+- A5 gap: no code path sets `result_eligible: false` on the FILM-ledger attempt for a design change
+  (`parallel_pool_engine.py:1151-1167`). The job-dir ledger does carry it (`test_a_design_change_outstanding` in the Muse
+  file asserts that), the film-ledger attempt stays `true` -> intake would accept a stale RESULT. Skipped test in
+  `test_round_a_ledger.py` marks it. Needs a verb or a writer decision (there is no `update-attempt`).
+- Job-dir ledger `result_eligible` semantics (false at PENDING_SEND, true at RESULT_RECEIVED) differ from the film ledger
+  (true from record). Left as is; do not unify without a decision.
+- s4 map names that do not exist: `test_a_reconcile_no_ledger`, `test_a_reconcile_settle_then_fence` (A6, not built),
+  `test_m3_import_boundary` (A1 extension, no such test found); `test_a_job_dir_deterministic` lives in `test_a3_job_dir.py`
+  and the CLI one is `test_a_cli_job_dir_deterministic`. All other A4 rows have a test.
+- A5 (lane restrictions, no auto-login, `--ui-sync`, write-set) and A6 not started.
+
+**Wiring needed / intake findings:** none.
