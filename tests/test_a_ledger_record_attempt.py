@@ -135,6 +135,67 @@ def test_a_ledger_unreadable_binary_and_directory(muse: Path) -> None:
     assert LL.record_attempts(payload(muse))["code"] == "FILM_LEDGER_UNREADABLE"
 
 
+# ---- A6-H3: identity fields of what is already in the ledger are validated, never coerced ---------------------------
+def _held_row(**over: Any) -> dict[str, Any]:
+    row = {"film_id": "f1", "wave_id": "w0", "batch_id": "b0", "slot_id": "b0_slot1", "child_key": "b0:ck1",
+           "request_id": "b0-req1", "shot_id": "S012", "shot_version": 3, "take_index": 1, "account_id": "acc_00000001",
+           "input_digest": "d" * 64, "recorded_at": "2026-11-21T10:00:00+0000", "status": "PENDING_SEND", "reason": "",
+           "result_eligible": True, "fenced": False, "history": []}
+    row.update(over)
+    return row
+
+
+def _entry_of(row: dict[str, Any], **ti_over: Any) -> dict[str, Any]:
+    ti = {"shot_id": row["shot_id"], "shot_version": row["shot_version"], "take_index": row["take_index"]}
+    ti.update(ti_over)
+    return {"take_identity": ti, "attempts": [row]}
+
+
+@pytest.mark.parametrize("case", ["version_str", "version_bool", "take_str", "take_float", "shot_empty", "shot_int",
+                                  "shot_none", "attempt_differs", "identity_missing", "identity_not_a_dict"])
+def test_a_existing_malformed_identity_is_unreadable_and_nothing_is_appended(muse: Path, case: str) -> None:
+    """An existing unresolved take whose identity is e.g. ``"shot_version": "1"`` would never equal the int 1 a new request
+    carries, so the same take could be recorded twice. The ledger is refused as unreadable instead, bytes unchanged."""
+    row = _held_row(shot_version=1)
+    entry = _entry_of(row)
+    if case == "version_str":
+        row["shot_version"] = "1"; entry = _entry_of(row)
+    elif case == "version_bool":
+        row["shot_version"] = True; entry = _entry_of(row)
+    elif case == "take_str":
+        row["take_index"] = "1"; entry = _entry_of(row)
+    elif case == "take_float":
+        row["take_index"] = 1.0; entry = _entry_of(row)
+    elif case == "shot_empty":
+        row["shot_id"] = ""; entry = _entry_of(row)
+    elif case == "shot_int":
+        row["shot_id"] = 12; entry = _entry_of(row)
+    elif case == "shot_none":
+        row["shot_id"] = None; entry = _entry_of(row)
+    elif case == "attempt_differs":
+        row["shot_version"] = 2   # entry says 1, its attempt says 2
+    elif case == "identity_missing":
+        del entry["take_identity"]
+    else:
+        entry["take_identity"] = "S012/1/1"
+    path = muse / LL.LEDGER_NAME
+    path.write_text(json.dumps({"entries": [entry]}, indent=2), encoding="utf-8")
+    before = path.read_bytes()
+    out = LL.record_attempts(payload(muse, [slot(1, shot="S012", version=1, batch="b2")], batch="b2", wave="w2"))
+    assert (out["ok"], out["code"]) == (False, "FILM_LEDGER_UNREADABLE"), out
+    assert path.read_bytes() == before
+    code, cli_out = cli(payload(muse, [slot(1, shot="S012", version=1, batch="b3")], batch="b3", wave="w3"))
+    assert (code, cli_out["code"]) == (3, "FILM_LEDGER_UNREADABLE")
+    assert path.read_bytes() == before
+
+
+def test_a_well_formed_identity_still_records(muse: Path) -> None:
+    row = _held_row(status="RESOLVED", reason="NOT_SENT", fenced=True)
+    (muse / LL.LEDGER_NAME).write_text(json.dumps({"entries": [_entry_of(row)]}), encoding="utf-8")
+    out = LL.record_attempts(payload(muse, [slot(1, shot="S012", version=3, take=2, batch="b2")], batch="b2", wave="w2"))
+    assert out["ok"], out
+
+
 # ---- duplicate identity, cross-wave block ---------------------------------------------------------------------------
 def test_a_duplicate_identity_refused(muse: Path) -> None:
     assert LL.record_attempts(payload(muse))["ok"]

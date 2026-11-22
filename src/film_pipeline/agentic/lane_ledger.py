@@ -88,8 +88,25 @@ def film_ledger_lock(muse_film: Path | str, timeout_s: float = LOCK_TIMEOUT_S, *
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _identity_problem(identity: Any) -> str:
+    """Why ``identity`` is not a take identity ('' when it is): ``shot_id`` a non-empty str, ``shot_version`` and
+    ``take_index`` real ints (a bool is not one). Nothing is coerced: ``"1"`` is not 1, so a take recorded under it would
+    never block, or be blocked by, the same take asked for as 1."""
+    if not isinstance(identity, dict):
+        return "is not an object"
+    shot_id, version, take = identity.get("shot_id"), identity.get("shot_version"), identity.get("take_index")
+    if not isinstance(shot_id, str) or not shot_id:
+        return "has no shot_id string"
+    if not isinstance(version, int) or isinstance(version, bool):
+        return "has a shot_version that is not an integer"
+    if not isinstance(take, int) or isinstance(take, bool):
+        return "has a take_index that is not an integer"
+    return ""
+
+
 def read_ledger(muse_film: Path | str) -> dict[str, Any]:
-    """The parsed ledger, or ``LedgerError`` (absent, unreadable, not the expected shape)."""
+    """The parsed ledger, or ``LedgerError`` (absent, unreadable, not the expected shape, or an identity that is not a
+    valid take identity or that disagrees with its attempts)."""
     path = ledger_path(muse_film)
     try:
         raw = path.read_text(encoding="utf-8")
@@ -107,6 +124,16 @@ def read_ledger(muse_film: Path | str) -> dict[str, Any]:
         if not isinstance(entry, dict) or not isinstance(entry.get("attempts"), list) \
                 or not all(isinstance(a, dict) for a in entry["attempts"]):
             raise LedgerError(f"{LEDGER_NAME} has an entry without an 'attempts' list of objects")
+        problem = _identity_problem(entry.get("take_identity"))
+        if problem:
+            raise LedgerError(f"{LEDGER_NAME} has an entry whose take_identity {problem}")
+        ti = entry["take_identity"]
+        for attempt in entry["attempts"]:
+            problem = _identity_problem(attempt)
+            if problem:
+                raise LedgerError(f"{LEDGER_NAME} has an attempt that {problem}")
+            if (attempt["shot_id"], attempt["shot_version"], attempt["take_index"]) !=                     (ti["shot_id"], ti["shot_version"], ti["take_index"]):
+                raise LedgerError(f"{LEDGER_NAME} has an attempt that does not match its entry's take_identity")
     return data
 
 
