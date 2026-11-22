@@ -1,6 +1,10 @@
-# 2026-11-22 — Round A DONE: D1-D3 fixed, runtime tag `studio-rt-20261122-2` carries F1; next = Round B
+# 2026-11-22 — Round A prerequisites done (F1-F3, D1-D3), tag `studio-rt-20261122-2`; lane producer + Round B next
 
-**Goal.** Finish Round A of the merged-repo backlog (`docs/production/MERGE_INVENTORY.md`) and ship it under a new
+**Correction (same day).** This entry first said "Round A DONE". Wrong: the Muse lane producer (contract §5 and §14
+"Round A tests") is not in `src/muse_studio` (no `--batch-request`, no token on stdin, no film-ledger record, no
+`lane_result.json`). M4 is reopened and built as phase A of `studio/round-b` (Muse TL), before the Round B steps.
+
+**Goal.** Finish the Round A prerequisites of the merged-repo backlog (`docs/production/MERGE_INVENTORY.md`) and ship it under a new
 runtime tag. Reached. Next milestone: Round B (backlog item 2, Muse TL), then the S2-lite Mediums (item 3).
 
 **Decisions, and why:**
@@ -38,7 +42,8 @@ focused: `TEMP=D:\m3tmp_s6m	mp PYTHONPATH=<repo>\src D:/m3tmp_s6b/venv/Scripts/p
 `C:ilm-work\_rt\studio-rt-20261122-2.venv\Scripts\python.exe -m film_studio.cli runtime check
 C:ilm-work\_rt\studio-rt-20261122-2.runtime_manifest.json --manifest-sha256 694769dd149c907ad654d33cc2b53449f0dc12a8425c5ef57dae172b10418cc4`.
 
-**Next step:** Round B (M5: broker bridge token on stdin, incarnation, `child_keys` check, halt lock and pending
+**Next step:** in `D:\AI FILM MAKER\wt-round-b` (`studio/round-b`, Muse TL, plan `_archive/round_b/ROUND_B_PLAN.md`):
+phase A = the Round A lane producer (contract §5, §14 Round A tests), Codex checkpoint + B14 parity; then Round B (M5: broker bridge token on stdin, incarnation, `child_keys` check, halt lock and pending
 marker, single-mode allocator refusal) on a branch from the merged tip, ending in tag `studio-rt-<yyyymmdd>-N`.
 Owner of Round B: Muse TL; scope = lane contract §11 + §14 "Round B tests" (Appendix M stays out). Muse TL plans first.
 

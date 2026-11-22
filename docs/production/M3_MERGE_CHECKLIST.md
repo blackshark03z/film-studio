@@ -164,5 +164,6 @@ Coordinator, 2026-11-22: M3 merge done. Film Studio is one repo; Muse data at `%
 | H1 | non-simulate `_halt_gate` from the `-2` runtime: B1 and B2 HALTED/BLOCKED/exit 4, halts unchanged (`a2_h1_probe.json`) | done |
 | Muse TL re-verify | ACCEPT: annotated tag -> f00ca43d, manifest sha + fields, source_sha256 recomputed (302 files), F1/D1 in tree, `runtime check` ok + all-zero-sha negative control exit 1, halt unchanged. Nit N1: source hash depends on host `core.autocrlf` (backlog) | done |
 
-Coordinator, 2026-11-22: Round A done. Lanes pin `studio-rt-20261122-2`; `-1` stays as it is. `OWNER_PAUSE` still
+Coordinator, 2026-11-22: Round A prerequisites done (correction: the Muse lane producer of contract §5 is not built;
+M4 reopened as phase A of `studio/round-b`). Lanes pin `studio-rt-20261122-2`; `-1` stays as it is. `OWNER_PAUSE` still
 blocks every sender. Next: Round B (Muse TL), then the S2-lite Mediums.

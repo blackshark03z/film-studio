@@ -1,6 +1,8 @@
 # Round A2 report (2026-11-22)
 
-Round A closes with D1-D3, the qc-audit QC-only flag and a new runtime tag that carries F1.
+Round A2 lands D1-D3, the qc-audit QC-only flag and a new runtime tag that carries F1. These are Round A
+prerequisites. Correction (same day): the Muse lane producer of contract §5 (§14 "Round A tests") is not built;
+M4 is reopened as phase A of `studio/round-b`.
 
 ## Code
 
