@@ -344,15 +344,24 @@ def read_job_marks(job_dir: Path) -> tuple[dict[str, str], str]:
             if isinstance(e.get("slot_id"), str) and e.get(INELIGIBLE_KEY)}, ""
 
 
+def _child_env() -> dict[str, str]:
+    """Environment for a Muse child process: the Muse next to this package (a source checkout) and UTF-8 stdio, so
+    Vietnamese text in a child's output never crashes it on a cp1252 Windows console."""
+    env = dict(os.environ)
+    src = Path(__file__).resolve().parents[2]
+    if (src / "muse_studio").is_dir():   # a source checkout: the child must import the Muse next to this package
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(src), env.get("PYTHONPATH", "")) if p)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
 def run_design_check(muse_film: Path, slots: list[dict[str, Any]], *, timeout_s: float = DESIGN_CHECK_TIMEOUT_S
                      ) -> tuple[dict[str, str], str]:
     """The default :data:`DesignChecker`: ``muse_studio.core.design_check`` in a child process (this package never imports
     Muse in-process). ``({slot_id: mark}, "")``, or ``({}, problem)`` when the live design cannot be read or the check
     cannot run: a design that cannot be read proves nothing, so the caller fails closed."""
-    env = dict(os.environ)
-    src = Path(__file__).resolve().parents[2]
-    if (src / "muse_studio").is_dir():   # a source checkout: the child must import the Muse next to this package
-        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(src), env.get("PYTHONPATH", "")) if p)
+    env = _child_env()
     try:
         proc = subprocess.run([sys.executable, "-B", "-m", "muse_studio.core.design_check", str(muse_film)],
                               input=json.dumps(slots), capture_output=True, text=True, encoding="utf-8",
@@ -1191,8 +1200,8 @@ def run_muse_cli(op: str, project: Path, *, timeout_s: float = STEP_TIMEOUT_S) -
     else:
         raise ValueError(f"unknown Muse step {op!r}")
     try:
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-                              timeout=timeout_s, check=False)
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout_s, check=False, env=_child_env())
     except (OSError, subprocess.SubprocessError) as exc:
         return -1, f"{type(exc).__name__}: {exc}"[:200]
     tail = [ln for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
