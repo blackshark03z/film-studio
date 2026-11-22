@@ -252,3 +252,139 @@ def test_cli_rejudge_marks_is_not_refused_by_the_lane_mode_standalone_guard(tmp_
     assert json.loads(capsys.readouterr().out)["status"] == "UNCHANGED"
     assert pool_runner.main(["rejudge-marks", str(tmp_path / "nope")]) == 1
     assert json.loads(capsys.readouterr().out)["code"] == "REJUDGE_NO_FILM"
+
+
+# ------------------------------------------------------------------------------- lock order / child-only / write order
+
+
+def _tree_all(*roots: Path) -> Dict[str, bytes]:
+    out: Dict[str, bytes] = {}
+    for root in roots:
+        out.update({str(p): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()})
+    return out
+
+
+def _break_no_ledger(job: Path) -> None:
+    (job / lp.LEDGER_NAME).unlink()
+
+
+def _break_result_unreadable(job: Path) -> None:
+    (job / lp.LANE_RESULT_NAME).write_text("{not json", encoding="utf-8")
+
+
+def _break_not_applicable(job: Path) -> None:
+    res = _result(job)
+    res["simulate"] = True
+    lp.write_json_durable(job / lp.LANE_RESULT_NAME, res)
+
+
+def _break_design_unreadable(job: Path) -> None:
+    (job.parent.parent / "shots_manifest.json").write_text("{broken", encoding="utf-8")
+
+
+@pytest.mark.parametrize("code,breaker", [("REJUDGE_NO_LEDGER", _break_no_ledger),
+                                          ("REJUDGE_RESULT_UNREADABLE", _break_result_unreadable),
+                                          ("REJUDGE_NOT_APPLICABLE", _break_not_applicable),
+                                          ("REJUDGE_DESIGN_UNREADABLE", _break_design_unreadable)])
+def test_refusals_never_touch_the_batch_lock(tmp_path, elsewhere, monkeypatch, code, breaker):
+    job = _false_marks_job(tmp_path)
+    breaker(job)
+    film = job.parent.parent
+    snap = _tree_all(film)
+
+    def no_lock(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("BatchLock must not be created before every refusal is decided")
+
+    monkeypatch.setattr(lp, "BatchLock", no_lock)
+    with pytest.raises(lp.LaneRefusal) as ei:
+        lp.rejudge_design_marks(job)
+    assert ei.value.code == code
+    assert _tree_all(film) == snap
+    assert not list((film / "jobs").glob(".*.lock"))
+
+
+def _child_only_job(tmp_path: Path, *, matching: bool) -> Path:
+    film = _film(tmp_path)
+    fp = _frozen_fp(film, "S15") if matching else "0" * 64
+    ledger = [_entry("S15", fp, mark=None)] + [_entry(s, _frozen_fp(film, s), mark=None) for s in ("S16", "S20")]
+    return _job(tmp_path, film, ledger, marks={"S15": DESIGN_CHANGED})
+
+
+def test_child_only_mark_is_cleared_when_the_ledger_fingerprint_matches(tmp_path, elsewhere):
+    job = _child_only_job(tmp_path, matching=True)
+    fp = _ledger(job)["entries"][0]["fingerprint"]
+    out = lp.rejudge_design_marks(job, now=1_800_000_000)
+    assert out["changed"] is True and out["cleared"] == {"S15": fp} and out["kept"] == {}
+    assert all(lp.INELIGIBLE_KEY not in c for c in _result(job)["children"])
+    ent = {e["slot_id"]: e for e in _ledger(job)["entries"]}
+    assert ent["S15"]["rejudged"]["cleared_mark"] == DESIGN_CHANGED and ent["S15"]["rejudged"]["fingerprint"] == fp
+    assert "rejudged" not in ent["S16"] and "rejudged" not in ent["S20"]
+    assert _result(job)["rejudged"][0]["cleared"] == ["S15"]
+
+
+def test_child_only_mark_is_kept_when_the_ledger_fingerprint_does_not_match(tmp_path, elsewhere):
+    job = _child_only_job(tmp_path, matching=False)
+    film = job.parent.parent
+    snap = _tree_all(film)
+    out = lp.rejudge_design_marks(job)
+    assert out["changed"] is False and out["cleared"] == {} and out["kept"] == {"S15": DESIGN_CHANGED}
+    assert _tree_all(film) == snap
+    assert {c["slot_id"]: c.get(lp.INELIGIBLE_KEY) for c in _result(job)["children"]}["S15"] == DESIGN_CHANGED
+
+
+def test_result_is_written_before_the_ledger_and_a_rerun_finishes_the_repair(tmp_path, elsewhere, monkeypatch):
+    job = _false_marks_job(tmp_path)
+    ledger_path = (job / lp.LEDGER_NAME).resolve()
+    real = lp.write_json_durable
+    calls: List[str] = []
+
+    def flaky(path: Path, payload: Any) -> None:
+        calls.append(Path(path).name)
+        if Path(path).resolve() == ledger_path:
+            raise OSError("disk full")
+        real(path, payload)
+
+    monkeypatch.setattr(lp, "write_json_durable", flaky)
+    with pytest.raises(OSError):
+        lp.rejudge_design_marks(job, now=1_800_000_000)
+    assert calls == [lp.LANE_RESULT_NAME, lp.LEDGER_NAME]
+    assert all(lp.INELIGIBLE_KEY not in c for c in _result(job)["children"])      # the result went through first
+    assert all(e.get(lp.INELIGIBLE_KEY) == DESIGN_CHANGED for e in _ledger(job)["entries"])   # the ledger kept the mark
+
+    monkeypatch.setattr(lp, "write_json_durable", real)
+    out = lp.rejudge_design_marks(job, now=1_800_000_100)
+    assert out["changed"] is True and set(out["cleared"]) == {"S15", "S16", "S20"}
+    assert all(lp.INELIGIBLE_KEY not in e and "rejudged" in e for e in _ledger(job)["entries"])
+
+
+def test_reclassify_rereads_marks_under_the_lock(tmp_path, elsewhere, monkeypatch):
+    job = _false_marks_job(tmp_path)
+    entered: List[str] = []
+
+    class RacingLock:
+        """A concurrent rejudge finishes while reclassify waits for the lock."""
+
+        def __init__(self, film: Path, batch_id: str):
+            self.batch_id = batch_id
+
+        def __enter__(self) -> "RacingLock":
+            entered.append(self.batch_id)
+            led = _ledger(job)
+            for e in led["entries"]:
+                e.pop(lp.INELIGIBLE_KEY, None)
+            lp.write_json_durable(job / lp.LEDGER_NAME, led)
+            res = _result(job)
+            for c in res["children"]:
+                c.pop(lp.INELIGIBLE_KEY, None)
+            lp.write_json_durable(job / lp.LANE_RESULT_NAME, res)
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            return None
+
+    monkeypatch.setattr(lp, "BatchLock", RacingLock)
+    out = lp.reclassify_job(job, now=1_800_000_200)
+    assert entered == ["b1"]
+    assert {v[0] for v in out["after"].values()} == {"RESULT"} and set(out["after"]) == {"S15", "S16", "S20"}
+    res = _result(job)
+    assert res["status"] == "COMPLETED" and all(lp.INELIGIBLE_KEY not in c for c in res["children"])

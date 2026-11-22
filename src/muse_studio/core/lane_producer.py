@@ -663,29 +663,33 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
     if not batch_id:
         raise LaneRefusal("RECLASSIFY_REQUEST_INVALID", "batch_request.json has no batch_id")
     result_path = job_dir / LANE_RESULT_NAME
-    old = _load_json(result_path)
-    if not isinstance(old, dict) or not isinstance(old.get("children"), list):
-        raise LaneRefusal("RECLASSIFY_NO_RESULT", f"{LANE_RESULT_NAME} is missing or unreadable")
-    if old.get("status") not in RECLASSIFY_STATUSES or old.get("halted"):
-        raise LaneRefusal("RECLASSIFY_NOT_APPLICABLE",
-                          f"status {old.get('status')!r} is not a finished run (only COMPLETED/INCOMPLETE)")
-    if old.get("batch_id") not in (None, batch_id):
-        raise LaneRefusal("RECLASSIFY_BATCH_MISMATCH", "lane_result.json belongs to another batch")
     batch_dir = job_dir / BATCHES_DIR / batch_id
-    if not batch_dir.is_dir():
-        raise LaneRefusal("RECLASSIFY_NO_BATCH_DIR", f"{BATCHES_DIR}/{batch_id} does not exist")
-    ledger = _load_json(job_dir / LEDGER_NAME)
-    if not isinstance(ledger, dict) or not isinstance(ledger.get("entries"), list):
-        raise LaneRefusal("RECLASSIFY_NO_LEDGER", f"{LEDGER_NAME} is missing or unreadable")
 
-    marks: Dict[str, str] = {}
-    for c in old["children"]:
-        if isinstance(c, dict) and c.get(INELIGIBLE_KEY) and c.get("slot_id"):
-            marks[str(c["slot_id"])] = str(c[INELIGIBLE_KEY])
-    for e in ledger["entries"]:
-        if isinstance(e, dict) and e.get(INELIGIBLE_KEY) and e.get("slot_id"):
-            marks[str(e["slot_id"])] = str(e[INELIGIBLE_KEY])
+    def read_state() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, str]]:
+        old = _load_json(result_path)
+        if not isinstance(old, dict) or not isinstance(old.get("children"), list):
+            raise LaneRefusal("RECLASSIFY_NO_RESULT", f"{LANE_RESULT_NAME} is missing or unreadable")
+        if old.get("status") not in RECLASSIFY_STATUSES or old.get("halted"):
+            raise LaneRefusal("RECLASSIFY_NOT_APPLICABLE",
+                              f"status {old.get('status')!r} is not a finished run (only COMPLETED/INCOMPLETE)")
+        if old.get("batch_id") not in (None, batch_id):
+            raise LaneRefusal("RECLASSIFY_BATCH_MISMATCH", "lane_result.json belongs to another batch")
+        if not batch_dir.is_dir():
+            raise LaneRefusal("RECLASSIFY_NO_BATCH_DIR", f"{BATCHES_DIR}/{batch_id} does not exist")
+        ledger = _load_json(job_dir / LEDGER_NAME)
+        if not isinstance(ledger, dict) or not isinstance(ledger.get("entries"), list):
+            raise LaneRefusal("RECLASSIFY_NO_LEDGER", f"{LEDGER_NAME} is missing or unreadable")
 
+        marks: Dict[str, str] = {}
+        for c in old["children"]:
+            if isinstance(c, dict) and c.get(INELIGIBLE_KEY) and c.get("slot_id"):
+                marks[str(c["slot_id"])] = str(c[INELIGIBLE_KEY])
+        for e in ledger["entries"]:
+            if isinstance(e, dict) and e.get(INELIGIBLE_KEY) and e.get("slot_id"):
+                marks[str(e["slot_id"])] = str(e[INELIGIBLE_KEY])
+        return old, ledger, marks
+
+    read_state()   # refusals before the lock is taken
     lock = None
     if job_dir.parent.name == "jobs":
         film = Path(film_project).resolve() if film_project else job_dir.parent.parent
@@ -695,6 +699,8 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         except SessionConflictError:
             raise LaneRefusal("RECLASSIFY_BATCH_LOCKED", "another run holds this batch") from None
     try:
+        # Re-read under the batch lock: a concurrent rejudge may have cleared a mark since the first read.
+        old, ledger, marks = read_state()
         children, problems = classify_children(slots, batch_dir, batch_id)
         for i, c in enumerate(children):
             mark = marks.get(c["slot_id"])
@@ -767,14 +773,10 @@ def rejudge_design_marks(job_dir: Path, *, film_project: Optional[Path] = None, 
     batch_id = str(req.get("batch_id") or "")
     if not batch_id:
         raise LaneRefusal("REJUDGE_REQUEST_INVALID", "batch_request.json has no batch_id")
-    try:
-        lock = BatchLock(film, batch_id)
-        lock.__enter__()
-    except SessionConflictError:
-        raise LaneRefusal("REJUDGE_BATCH_LOCKED", "another run holds this batch") from None
-    try:
-        ledger_path = job_dir / LEDGER_NAME
-        result_path = job_dir / LANE_RESULT_NAME
+    ledger_path = job_dir / LEDGER_NAME
+    result_path = job_dir / LANE_RESULT_NAME
+
+    def read_state() -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Dict[str, Any]]:
         ledger = _load_json(ledger_path)
         if not isinstance(ledger, dict) or not isinstance(ledger.get("entries"), list):
             raise LaneRefusal("REJUDGE_NO_LEDGER", f"{LEDGER_NAME} is missing or unreadable")
@@ -791,14 +793,28 @@ def rejudge_design_marks(job_dir: Path, *, film_project: Optional[Path] = None, 
             shots = load_shots(film)
         except (OSError, ValueError, KeyError, TypeError):
             raise LaneRefusal("REJUDGE_DESIGN_UNREADABLE", "the live film manifest cannot be read") from None
+        return ledger, result, shots
 
+    read_state()   # every refusal is decided before the lock file is touched
+    try:
+        lock = BatchLock(film, batch_id)
+        lock.__enter__()
+    except SessionConflictError:
+        raise LaneRefusal("REJUDGE_BATCH_LOCKED", "another run holds this batch") from None
+    try:
+        ledger, result, shots = read_state()   # re-read under the lock
+        child_marked = {str(c.get("slot_id")) for c in ((result or {}).get("children") or [])
+                        if isinstance(c, dict) and c.get(INELIGIBLE_KEY) == DESIGN_CHANGED}
         cleared: Dict[str, str] = {}
         kept: Dict[str, str] = {}
         cleared_entries: List[Dict[str, Any]] = []
         for e in ledger["entries"]:
-            if not isinstance(e, dict) or e.get(INELIGIBLE_KEY) != DESIGN_CHANGED:
+            if not isinstance(e, dict):
                 continue
             slot = str(e.get("slot_id"))
+            ledger_marked = e.get(INELIGIBLE_KEY) == DESIGN_CHANGED
+            if not ledger_marked and not (slot in child_marked and not e.get(INELIGIBLE_KEY)):
+                continue
             fp = e.get("fingerprint")
             mark = design_mark(shots, e.get("shot_id"), fp)
             if mark is None and _nonempty_str(fp):
@@ -821,11 +837,6 @@ def rejudge_design_marks(job_dir: Path, *, film_project: Optional[Path] = None, 
             prev_result = _prev_copy_path(job_dir, "lane_result", stamp)
             _copy_durable(result_path, prev_result)
 
-        for e in cleared_entries:
-            del e[INELIGIBLE_KEY]
-            e["rejudged"] = {"at": at, "cleared_mark": DESIGN_CHANGED, "fingerprint": e["fingerprint"],
-                             "rule": "fingerprint matches live design"}
-        write_json_durable(ledger_path, ledger)
         if result is not None:
             children = result.get("children")
             for c in children if isinstance(children, list) else []:
@@ -839,6 +850,13 @@ def rejudge_design_marks(job_dir: Path, *, film_project: Optional[Path] = None, 
                             "prev_result": prev_result.name if prev_result else None})
             result["rejudged"] = records
             write_json_durable(result_path, result)
+        # The ledger is written last: if the run stops between the two writes, the ledger mark is still there and a
+        # rerun clears both (a child-only mark is also repaired from the ledger fingerprint above).
+        for e in cleared_entries:
+            e.pop(INELIGIBLE_KEY, None)
+            e["rejudged"] = {"at": at, "cleared_mark": DESIGN_CHANGED, "fingerprint": e["fingerprint"],
+                             "rule": "fingerprint matches live design"}
+        write_json_durable(ledger_path, ledger)
         out.update(changed=True, prev_ledger=prev_ledger.name, prev_result=prev_result.name if prev_result else None)
         return out
     finally:
