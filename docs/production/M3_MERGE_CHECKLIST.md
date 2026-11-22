@@ -106,3 +106,18 @@ Coordinator, 2026-11-22: Step 6 code gate met. 6-live (real data move, `studio-r
 `C:\film-work\_rt`) runs only when Muse is idle (no live lease). This account cannot write NTFS security: a data dir
 with explicit ACEs is refused and must be moved from an elevated account; a plain inherited tree migrates with
 `sddl-verified`. Next: 6-live, then Steps 7-9.
+
+## Step 6-live (partial, coordinator-verified 2026-11-22)
+
+| Item | Evidence | State |
+|---|---|---|
+| Migrate fix | real data dir has explicit ACEs; non-elevated account has no SeRestorePrivilege, so robocopy/icacls cannot restore them. New `dacl-write` method: owner rewrites each staged path's DACL from the source SDDL (SetFileSecurityW, AI flag kept), then the same fail-closed SDDL verify. `studio/m3-merge` 72ce462e, `TOOL_VERSION` 4; Codex ACCEPT (no High/Medium; Low fixed); focused tests 109 passed + 13 dacl tests | done |
+| Muse idle | no Muse python process, no live lease, source present, dest absent (re-checked right before the move) | done |
+| Real move | `studio data migrate --source D:\Muse\muse_studio\data --dest %LOCALAPPDATA%\FilmStudio\muse-data`: dry run `files=7098 bytes=442661623`, then `MIGRATE PASS ... renamed_to=data.MOVED_PRE_M3 acl_method=dacl-write` (`D:\m3tmp_6live\logs\migrate2.out`); marker `tool_version` 4; `muse_halt.json`, `lane_leases.json` byte-equal to the backup; old source path absent | done |
+| Runtime tag | annotated `studio-rt-20261122-1` (tag object b21f0b72) on 72ce462e | done |
+| Runtime build | `studio runtime build studio-rt-20261122-1 --browsers-from C:\m3tmp\pw-browsers` -> `C:\film-work\_rt\studio-rt-20261122-1.runtime_manifest.json`, sha256 eb01e00a...e9c7a, Python 3.11.9, browser rev 1255 (`D:\m3tmp_6live\logs\rtbuild.out`) | done |
+| Runtime check | `studio runtime check <manifest> --manifest-sha256 eb01e00a...` -> ok, no errors; runtime tree clean at 72ce462e | done |
+| Secret scan (runtime tree) | no secret-named files (accounts.json, cookies, profiles/, halt/leases); pattern hits are task ids (`task-...`) and test fixtures only | done |
+| §8 wrong-tree drills | adapt `_archive/m3_merge_plan/step6/6b_drill.py` to the real tag; mutating drills on a scratch clone/drill tag, never the real runtime tree | open |
+| H1 drills | legacy-path halt -> exit 4; lane A halt stops lane B; missing marker -> exit 7 `RUNTIME_DATA_NOT_MIGRATED`; scratch data dirs only, never the real halt | open |
+| B14 parity | via `build_lane_argv`, cwd = fixture `D:\m3tmp_6live\fixture` (prepared, sha OK), scratch lane data; expect `B14_PARITY_OK: 21 children, 8 batches, 448 fields identical` | open |

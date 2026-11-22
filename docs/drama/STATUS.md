@@ -1,3 +1,47 @@
+# 2026-11-22 — M3 6-live: Muse data moved, runtime studio-rt-20261122-1 built — drills/parity + Steps 7-9 next, fresh session advised
+
+**Goal.** One Film Studio repo from AFP + Muse (`docs/production/M3_MERGE_PLAN.md`); then Round A/B, S2-lite, S5, P1.
+
+**Decisions, and why:**
+- The real `D:\Muse\muse_studio\data` had explicit ACEs and this account has no SeRestorePrivilege, so robocopy and
+  icacls could not keep them. Added `dacl-write` (72ce462e, `TOOL_VERSION` 4): as file owner, write each staged
+  path's DACL from the source SDDL, then the same fail-closed verify. No elevated account needed; no override added.
+- Muse data now lives at `%LOCALAPPDATA%\FilmStudio\muse-data`; old dir renamed `D:\Muse\muse_studio\data.MOVED_PRE_M3`
+  (with `MIGRATED_FROM.json`). **Standalone `D:\Muse` sends are now stopped by design**; production sends go through
+  the merged runtime lane. The halt file was copied byte-equal and was not edited.
+- Runtime tag `studio-rt-20261122-1` (annotated, never move/delete/reuse) on 72ce462e, built under `C:\film-work\_rt`.
+
+**Files changed:** `studio/m3-merge` 72ce462e (data_migrate dacl-write + tests). AFP-stable: `M3_MERGE_CHECKLIST.md`
+"Step 6-live (partial)" section, this entry.
+
+**Checked:** Codex ACCEPT on dacl-write; focused tests 109 passed + 13 dacl; migrate PASS 7098 files / 442661623 bytes
+(`D:\m3tmp_6live\logs\migrate2.out`); `studio runtime check` ok (manifest sha256 eb01e00a...e9c7a); runtime-tree
+secret scan clean (hits = task ids, test fixtures).
+
+**Open (in order):**
+1. 6-live rest: §8 wrong-tree drills (adapt `_archive/m3_merge_plan/step6/6b_drill.py`; mutating drills on a scratch
+   clone/drill tag, never the real runtime tree), H1 drills (scratch data dirs only), B14 parity via `build_lane_argv`
+   with cwd `D:\m3tmp_6live\fixture` (prepared; expect `B14_PARITY_OK: 21 children, 8 batches, 448 fields identical`,
+   run INCOMPLETE 19/21 exit 1 is the known S07/S08 case). Procedure: `step6/STEP6B_REPORT.md`, `STEP6C_REPORT.md`.
+2. Step 7 docs/governance (one AGENTS.md; Muse Run sections -> `studio`; wire `.claude/hooks/stage_skills_muse.py`
+   in `.claude/settings.json`, fix `.agents/hooks.json` (points at D:/Muse); dedupe the two `AFP_MUSE_LANE_CONTRACT.md`
+   copies (docs/muse 1076 lines vs docs/production/muse 1075) + v8.1 amendment (§12 D8 -> runtime tag,
+   `runtime_manifest_sha256`); STUDIO_ARCHITECTURE §8; MERGE_INVENTORY). 62 `D:\Muse` hits in 18 files to clear.
+3. Step 8: merge later AFP commits (e.g. 904c9e2d) into `studio/m3-merge`, full `studio test`, Codex review of the
+   merge diff, new runtime tag only if src/pyproject/constraints changed, fast-forward `feature/drama-preprod-p0`
+   locally (no reset). Step 9: backlog order Round A, Round B, S2-lite, S5 adapter, P1.
+- Untracked `_archive/m3_merge_plan/step2/b14_custody/full/BATCHES_V2/` (dated 2026-11-21, from the Step 2 run):
+  decide keep or ignore in Step 8.
+- Scratch to delete (deletes were denied this session): `D:\m3tmp_6live\acl\`,
+  `%LOCALAPPDATA%\FilmStudio\muse-data.FAILED_20261122T102040` (holds a secrets copy — delete first),
+  `C:\m3tmp\gate4`, `D:\m3tmp_s5env`, `D:\m3tmp_gate4_tmp`.
+
+**Test commands:** suites: `bash /d/m3tmp_s6m/run.sh <name> [--fast]` (TEMP must exist: `D:\m3tmp_s6m\tmp`).
+Installed-package tests and the `studio` CLI: `D:/m3tmp_6live/venv` (`Scripts/studio.exe`); the empty-env isolation
+test only passes there. Never import `muse_studio` without `MUSE_DATA_DIR`.
+
+**Next:** fresh coordinator session (Opus): drills + parity (worker, Sonnet), then Step 7 (worker + Codex), Step 8, 9.
+
 # 2026-11-22 — M3 merge: Step 6 code done (Codex ACCEPT, full suite GREEN), pushed — next 6-live, fresh session advised
 
 **Goal.** One Film Studio repo from AFP + Muse (`docs/production/M3_MERGE_PLAN.md`); then Round A/B, S2-lite, S5, P1.
