@@ -25,6 +25,31 @@ gets a written fix-or-backlog decision. Codex round 1-2 prompts/outputs copied t
 `a6_codex/`. A5 nits open: notify_broker sends kind="CAPTCHA" for every block kind; PUBLISHED lane case not run end to
 end; `test_a_two_lanes_parallel` flaked once. `C:\b14` (~470 MB fixture copies) removable after B7.
 
+**A6 decision after Codex round 3 (2026-11-22 ~22:15, coordinator).** Round 3 on `e7879536..f093c070`: M5 FIXED;
+H1 still PARTIAL (High). The under-lock re-check works, but Muse design writers do not take `.film_ledger.lock`, so a
+redesign between the re-check and `register_take` still yields a REGISTERED + settled stale take. The compiler path
+(`cli.py:383` → `screenplay_compiler.py:1062`) takes no lock at all, not even `.autoprod.lock`. No new High/Medium.
+Pre-existing backlog item: intake rejects receipt-present failures under batch `shots` that the producer accepts.
+Decision = **FIX now (A6-fix3), no Codex round 4.** Why:
+- A stale take registered as current defeats what A6 exists for.
+- The writer set can be listed in full: compiler, PromptRepairAgent (parallel_pool_engine x2, autoprod_orchestrator)
+  and keyframe/reference-image replacement.
+- The lock order stays acyclic. Writers take the film-ledger lock innermost (inside `.autoprod.lock` / BatchLock) and
+  only around the file write, never around a model call. Intake already holds film_lock → film-ledger lock across the
+  re-check and the register step, and takes nothing inside.
+- `muse_studio` gets its own byte-compatible lock on the same `.film_ledger.lock` file, so it needs no import of
+  `film_pipeline`.
+
+Verification: a regression test with a real concurrent writer thread or process, coordinator diff review, and the
+targeted suite. A fingerprint compare alone is not enough (it has the same check/write race). The real lane pilot may
+run from `f093c070` in parallel, provided no compile, repair or keyframe command runs on the pilot film during the
+pilot. That way the race cannot occur.
+Coordinator check on a clean `f093c070` snapshot (8 Round A/B files + `test_design_check`): 302 passed, 2 skipped,
+0 failed. Assigned (22:20):
+- A6-fix3 → session `local_f32725f9` (branch `studio/a6-fix3`, worktree `wt-a6fix3`).
+- Tag `studio-rt-20261122-3` + real pilot, then B3/B5/B6 → `local_edb65856`. It keeps off the A6-fix3 files while
+  that runs.
+
 **Order.** A6 done (no Codex High) → new runtime tag → real lane pilot (1 batch, 2-3 shots) → B3, B5, B6, B7 →
 merge to `feature/drama-preprod-p0`, push (origin PRIVATE) → rename/new clone → archive old → SRT `final\` export →
 P1 farmer: 2 min demo → full.
