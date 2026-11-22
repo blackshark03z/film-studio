@@ -468,8 +468,10 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
             exact = [f for f in fail_items if f.get("request_id") == slot["request_id"]
                      and f.get("batch_id") == batch_id]
             if exact:
+                # no item means no per-slot receipt (item is the slot receipt when there is one), and intake holds a
+                # FAILED_TERMINAL without exactly one <slot_id>_receipt.json: the lane must not claim it either
                 reason = str(exact[0].get("reason") or exact[0].get("error") or "FAILED")[:200]
-                out.append(_child(slot, CUSTODY_FAILED, reason, {"failure": reason}))
+                out.append(_child(slot, CUSTODY_AMBIGUOUS, "RECEIPT_MISSING", {"failure": reason}))
             else:
                 out.append(_child(slot, CUSTODY_AMBIGUOUS, "NO_RESULT_IN_BATCH"))
             continue
@@ -488,14 +490,15 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
         if item.get("slot_id") not in (None, sid):
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "SLOT_ID_MISMATCH"))
             continue
+        if not slot_items:
+            # a batch_receipt entry cannot stand in for the per-slot file: intake needs exactly one <slot_id>_receipt.json
+            # for a RESULT and for a FAILED_TERMINAL alike, so this guard comes before both
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "RECEIPT_MISSING"))
+            continue
         status = str(item.get("status") or "ok").lower()
         if status in _FAILED_STATUSES:
             reason = str(item.get("reason") or item.get("error") or status)[:200]
             out.append(_child(slot, CUSTODY_FAILED, reason, {"failure": reason}))
-            continue
-        if not slot_items:
-            # a batch_receipt entry cannot stand in for the per-slot file: intake needs exactly one <slot_id>_receipt.json
-            out.append(_child(slot, CUSTODY_AMBIGUOUS, "RECEIPT_MISSING"))
             continue
         if not paths:
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "CLIP_MISSING"))

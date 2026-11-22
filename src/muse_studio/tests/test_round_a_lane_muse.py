@@ -931,3 +931,40 @@ def test_a_lane_halt_is_sent_to_the_broker(env: Env) -> None:
     res = result_of(env, req)
     assert res["halt_publication"] == "PUBLISHED" and res["broker_halt"] == "OK", res
     assert json.loads(Path(env.marker + ".brokerhalt").read_text()) == {"provider": "muse", "kind": "CAPTCHA"}
+
+
+def _failed_batch(tmp: Path, shape: str, with_slot_receipt: bool) -> tuple:
+    """Slot shot_02 failed in the batch receipt (``shape``: 'shots' entry with status failed | 'failed_shots' entry),
+    with or without its own ``<slot_id>_receipt.json`` (status failed). Slots 1 and 3 are clean."""
+    slots = _slots()
+    batch = _mini_batch(tmp, slots)
+    ex = batch / "verified_clips"
+    (ex / "shot_02.mp4").unlink()
+    rec = json.loads((ex / "shot_02_receipt.json").read_text(encoding="utf-8"))
+    rec.update(status="failed", reason="MODEL_REFUSED", sha256="")
+    if with_slot_receipt:
+        (ex / "shot_02_receipt.json").write_text(json.dumps(rec), encoding="utf-8")
+    else:
+        (ex / "shot_02_receipt.json").unlink()
+    body = {"batch_id": "b1", "shots": [], "failed_shots": []}
+    body["shots" if shape == "shots" else "failed_shots"].append(rec)
+    (ex / "batch_receipt.json").write_text(json.dumps(body), encoding="utf-8")
+    return slots, batch
+
+
+@pytest.mark.parametrize("shape", ["shots", "failed_shots"])
+def test_a_batch_only_failure_without_slot_receipt_is_not_terminal(tmp_path: Path, shape: str) -> None:
+    """A6-M5 round 2: intake holds every outcome, FAILED_TERMINAL included, without exactly one per-slot receipt, so the
+    lane must not call a batch-only failure FAILED_TERMINAL: AMBIGUOUS RECEIPT_MISSING."""
+    slots, batch = _failed_batch(tmp_path, shape, with_slot_receipt=False)
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    assert [(c["custody"], c["reason"]) for c in kids] == [
+        ("RESULT", "RESULT_RECEIVED"), ("AMBIGUOUS", "RECEIPT_MISSING"), ("RESULT", "RESULT_RECEIVED")]
+
+
+@pytest.mark.parametrize("shape", ["shots", "failed_shots"])
+def test_a_batch_failure_with_slot_receipt_stays_failed_terminal(tmp_path: Path, shape: str) -> None:
+    slots, batch = _failed_batch(tmp_path, shape, with_slot_receipt=True)
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    assert [(c["custody"], c["reason"]) for c in kids] == [
+        ("RESULT", "RESULT_RECEIVED"), ("FAILED_TERMINAL", "MODEL_REFUSED"), ("RESULT", "RESULT_RECEIVED")]
