@@ -729,7 +729,7 @@ def test_a_recent_unchanged_audit_report_is_not_success(tmp_path):
     assert out["post"]["qc"] == "FAILED" and "not rewritten" in alarm_reasons(w)
 
 
-def test_an_expired_claim_cannot_complete_over_its_successor(tmp_path):
+def test_an_expired_claim_cannot_complete_over_its_successor(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
     w = make_world(tmp_path, n=1)
     w.clean_run()
@@ -741,7 +741,13 @@ def test_an_expired_claim_cannot_complete_over_its_successor(tmp_path):
         def __call__(self, op, project):
             if op == "qc-audit" and not self.calls:
                 _force_qc(w, "RUNNING", (datetime.now(timezone.utc) - timedelta(hours=3)).strftime(fmt))
-                LI._claim_step(w.store, w.job["job_key"], "qc_state", "qc_at")   # the successor's claim
+                # A real successor claims only after the TTL, so its stamp is always later than the first one. The
+                # forced expiry above skips that wait, so give the successor a later clock; otherwise both stamps can
+                # fall in one Windows clock tick and be equal (B7 flake, 1 in 5).
+                later = (datetime.now(timezone.utc) + timedelta(seconds=1)).strftime(fmt)
+                with monkeypatch.context() as m:
+                    m.setattr(LI, "_now", lambda: later)
+                    LI._claim_step(w.store, w.job["job_key"], "qc_state", "qc_at")   # the successor's claim
             return super().__call__(op, project)   # ... and the first claimant's run still succeeds
 
     out = intake(w, muse_runner=Takeover(w))
@@ -1382,3 +1388,4 @@ def test_post_commit_refuses_to_close_a_preparing_child_without_reconcile_eviden
     assert w.child_row(0)["final"] == 0 and _audit_rows(w) == []
     assert "BROKER_SETTLE_FAILED" in alarm_codes(w)
     assert w.store.find_job(jk)["broker_settled"] == 0
+
