@@ -1187,7 +1187,8 @@ def cmd_run_pool(args) -> int:
     )
     if res["status"] == "HALTED":
         res["halt_publication"] = send_halt.finish_publication() or "ALREADY_HALTED"
-        print(json.dumps({k: res.get(k) for k in ("status", "halted", "halt_publication", "message")},
+        res["broker_halt"] = send_halt.broker_halt()
+        print(json.dumps({k: res.get(k) for k in ("status", "halted", "halt_publication", "broker_halt", "message")},
                          indent=2, ensure_ascii=False))
         print(send_halt.halted_line(res.get("halted")), file=sys.stderr)
         return send_halt.HALTED_EXIT_CODE

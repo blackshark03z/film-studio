@@ -173,9 +173,11 @@ HALTED_EXIT_CODE = 4
 
 def _halt_publication(res) -> None:
     """Before exit 4: finish a pending locked publication (backoff, bounded window) and report its outcome
-    (PUBLISHED / PENDING / HALT_PENDING_UNWRITTEN; ALREADY_HALTED when another run or process published it)."""
+    (PUBLISHED / HALT_PUBLICATION_PENDING / HALT_PENDING_UNWRITTEN; ALREADY_HALTED when another run or process
+    published it) plus the broker halt call's outcome (`broker_halt`: None / OK / BROKER_HALT_FAILED)."""
     if res.get("status") == "HALTED":
         res["halt_publication"] = send_halt.finish_publication() or "ALREADY_HALTED"
+        res["broker_halt"] = send_halt.broker_halt()
 
 
 INTEGRITY_EXIT_CODE = 5

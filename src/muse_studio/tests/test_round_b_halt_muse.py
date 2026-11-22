@@ -199,7 +199,7 @@ def test_halt_pending_unwritten(monkeypatch, capsys):
     finally:
         remove()
     out = json.loads(capsys.readouterr().out)
-    assert rc == 4 and out["halt_publication"] == "HALT_PENDING_UNWRITTEN"
+    assert rc == 4 and out["halt_publication"] == "HALT_PENDING_UNWRITTEN" and out["broker_halt"] is None
     assert calls == [] and send_halt.broker_halt() is None
     assert not send_halt.halt_path().exists()
 
@@ -271,7 +271,7 @@ def test_block_sets_both_halts(monkeypatch, capsys):
     monkeypatch.setattr(pool_runner, "_build_engine", lambda args: engine)
     rc = pool_runner.main(["videos", str(Path(os.environ["AFP_STATE_DIR"]) / "proj"), "--max-rounds", "1"])
     out = json.loads(capsys.readouterr().out)
-    assert rc == 4 and out["halt_publication"] == "PUBLISHED"
+    assert rc == 4 and out["halt_publication"] == "PUBLISHED" and out["broker_halt"] == "OK"
     assert send_halt.halt_path().is_file()
     assert _afp_halt() is not None and send_halt.broker_halt() == "OK"
     assert send_halt.send_stop() is not None  # every Muse gate refuses until the Owner clears BOTH halts
