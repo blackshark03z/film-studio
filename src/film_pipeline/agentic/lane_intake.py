@@ -83,6 +83,9 @@ STEP_TIMEOUT_S = 1800.0
 UI_PROJECTED, UI_SKIPPED = "UI_PROJECTED", "UI_SKIPPED"
 # runs one Muse step (``"qc-audit"`` or ``"ui-projection"``) on the Muse film project: (exit code, short output tail)
 MuseRunner = Callable[[str, Path], "tuple[int, str]"]
+# (muse_film, [{slot_id, shot_id, digest}]) -> ({slot_id: DESIGN_CHANGED | SHOT_REMOVED}, problem); problem != "" = unreadable
+DesignChecker = Callable[[Path, "list[dict[str, Any]]"], "tuple[dict[str, str], str]"]
+DESIGN_CHECK_TIMEOUT_S = 120.0
 _UI_SNIPPET = ("import sys; from muse_studio.cli import sync_project_to_web_ui as f; "
                f"print({UI_PROJECTED!r} if f(sys.argv[1]) else {UI_SKIPPED!r})")
 
@@ -241,6 +244,31 @@ def read_job_marks(job_dir: Path) -> tuple[dict[str, str], str]:
             if isinstance(e.get("slot_id"), str) and e.get(INELIGIBLE_KEY)}, ""
 
 
+def run_design_check(muse_film: Path, slots: list[dict[str, Any]]) -> tuple[dict[str, str], str]:
+    """The default :data:`DesignChecker`: ``muse_studio.core.design_check`` in a child process (this package never imports
+    Muse in-process). ``({slot_id: mark}, "")``, or ``({}, problem)`` when the live design cannot be read or the check
+    cannot run: a design that cannot be read proves nothing, so the caller fails closed."""
+    env = dict(os.environ)
+    src = Path(__file__).resolve().parents[2]
+    if (src / "muse_studio").is_dir():   # a source checkout: the child must import the Muse next to this package
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(src), env.get("PYTHONPATH", "")) if p)
+    try:
+        proc = subprocess.run([sys.executable, "-B", "-m", "muse_studio.core.design_check", str(muse_film)],
+                              input=json.dumps(slots), capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=DESIGN_CHECK_TIMEOUT_S, check=False, env=env)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {}, f"design check did not run: {type(exc).__name__}"
+    try:
+        body = json.loads(proc.stdout.strip().splitlines()[-1])
+        marks = body["marks"] if proc.returncode == 0 else None
+    except (IndexError, ValueError, KeyError, TypeError):
+        return {}, f"design check exit {proc.returncode} with unreadable output"
+    if not isinstance(marks, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in marks.items()):
+        err = body.get("error") if isinstance(body, dict) else None
+        return {}, f"design unreadable: {str(err or 'invalid answer')[:150]}"
+    return marks, ""
+
+
 def read_broker_children(db: Path, lease_key: str, child_keys: list[str]) -> dict[str, Any]:
     """``{child_key: row | None}`` read-only from the broker database, or ``{"__error__": text}``. The row: phase,
     outcome, final, amount (the reservation). A broker database that is absent or of another schema is an error."""
@@ -335,6 +363,8 @@ class Context:
     settle_not_sent: bool = True
     job_marks: dict[str, str] = field(default_factory=dict)   # slot_id -> ineligible_reason from the job-dir ledger
     job_marks_problem: str = ""                                # the job-dir ledger exists but cannot be read
+    design_marks: dict[str, str] = field(default_factory=dict)  # slot_id -> DESIGN_CHANGED / SHOT_REMOVED (live design)
+    design_problem: str = ""                                    # the live design could not be read (fail closed)
 
 
 def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
@@ -432,6 +462,14 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
                              source="lane_result" if lane_mark else "job_ledger")
         if ctx.job_marks_problem and custody == "RESULT":
             return ambiguous("JOB_LEDGER_UNREADABLE", detail=ctx.job_marks_problem)
+    # the design may have moved after the lane finished (A6-H1): a RESULT is re-checked against the CURRENT film design,
+    # with the lane's own predicate (design_check.design_mark), right before it could be registered
+    if custody == "RESULT":
+        if ctx.design_problem:
+            return ambiguous("DESIGN_UNREADABLE", detail=ctx.design_problem)
+        live = ctx.design_marks.get(sid)
+        if live:
+            return ambiguous("SLOT_INELIGIBLE_" + str(live)[:40], ineligible_reason=str(live)[:40], source="live_design")
     if lane_entry is None:
         return ambiguous("LANE_RESULT_MISSING" if ctx.lane is None else "NO_RESULT_IN_BATCH",
                          problem=ctx.lane_problem)
@@ -588,7 +626,8 @@ def _result(job: dict[str, Any], store: JobStore, **extra: Any) -> dict[str, Any
 def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str | None = None,
                lane_exit_code: int | None = None, settle_broker: bool = True,
                settle_unsent: bool = True, run_muse_steps: bool = True,
-               muse_runner: MuseRunner | None = None) -> dict[str, Any]:
+               muse_runner: MuseRunner | None = None,
+               design_checker: DesignChecker | None = None) -> dict[str, Any]:
     """Intake one job (``job_key`` or ``job_dir``): see the module docstring. Returns a JSON-serialisable dict
     (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files. ``run_muse_steps=False``
     leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal)."""
@@ -643,10 +682,15 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         ledger, ledger_problem = None, str(exc)
     broker = read_broker_children(broker_db, job["lease_key"], [s["child_key"] for s in request["slots"]])
     job_marks, job_marks_problem = read_job_marks(job_dir)
+    results = [{"slot_id": s["slot_id"], "shot_id": s["shot_id"], "digest": s.get("input_digest")}
+               for s in request["slots"]
+               if isinstance(lane_children.get(s["slot_id"]), dict) and lane_children[s["slot_id"]].get("custody") == "RESULT"]
+    design_marks, design_problem = (design_checker or run_design_check)(muse_film, results) if results else ({}, "")
     ctx = Context(request=request, job=job, lane=lane, lane_problem=lane_problem, lane_children=lane_children,
                   evidence=ev, stage_afp=stage_afp, stage_shas=shas, ledger=ledger, ledger_problem=ledger_problem,
                   broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent,
-                  job_marks=job_marks, job_marks_problem=job_marks_problem)
+                  job_marks=job_marks, job_marks_problem=job_marks_problem,
+                  design_marks=design_marks, design_problem=design_problem)
     slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
     decisions = [decide_child(s, ctx) for s in slots]
     alarms: list[tuple[str, str]] = [("UNKNOWN_EVIDENCE", u) for u in ev.unknown] + \

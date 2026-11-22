@@ -34,6 +34,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 try:
     from .. import _runtime_bootstrap
     from . import broker_bridge, send_halt
+    from .design_check import DESIGN_CHANGED, SHOT_REMOVED, design_mark, load_shots
     from .autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint
     from .batch_packager import INTEGRITY_FAILED_FILE, BatchPackager
     from .film_qc_engine import FilmQCEngine
@@ -41,6 +42,7 @@ try:
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     import _runtime_bootstrap
     from core import broker_bridge, send_halt
+    from core.design_check import DESIGN_CHANGED, SHOT_REMOVED, design_mark, load_shots
     from core.autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint
     from core.batch_packager import INTEGRITY_FAILED_FILE, BatchPackager
     from core.film_qc_engine import FilmQCEngine
@@ -59,8 +61,6 @@ CUSTODY_AMBIGUOUS = "AMBIGUOUS"
 # A design change / shot removal while a take is outstanding never releases it (contract section 5): the entry stays
 # blocking and carries a durable ineligibility mark that lane intake reads (job-dir ledger entry AND lane_result child).
 INELIGIBLE_KEY = "ineligible_reason"
-DESIGN_CHANGED = "DESIGN_CHANGED"
-SHOT_REMOVED = "SHOT_REMOVED"
 _OUTSTANDING = ("PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE", "RESULT_CORRUPT")
 
 EXIT_OK = 0
@@ -522,20 +522,16 @@ def design_marks(entries: Iterable[Mapping[str, Any]], film: Path) -> Dict[str, 
     did in, the LIVE film manifest. A manifest that cannot be read proves nothing and marks nothing. The entry's
     fingerprint is compared under both simulate values: only a match with neither is a design change."""
     try:
-        live = json.loads((Path(film) / "shots_manifest.json").read_text(encoding="utf-8"))
-        shots = {s["shot_id"]: s for s in live["shots"]}
+        shots = load_shots(film)
     except (OSError, ValueError, KeyError, TypeError):
         return {}
     marks: Dict[str, str] = {}
     for e in entries:
         if not isinstance(e, dict) or e.get("status") not in _OUTSTANDING or e.get(INELIGIBLE_KEY):
             continue
-        shot = shots.get(e.get("shot_id"))
-        if shot is None:
-            marks[e["slot_id"]] = SHOT_REMOVED
-        elif e.get("fingerprint") and e["fingerprint"] not in (_render_fingerprint(shot, False),
-                                                                 _render_fingerprint(shot, True)):
-            marks[e["slot_id"]] = DESIGN_CHANGED
+        mark = design_mark(shots, e.get("shot_id"), e.get("fingerprint"))
+        if mark:
+            marks[e["slot_id"]] = mark
     return marks
 
 

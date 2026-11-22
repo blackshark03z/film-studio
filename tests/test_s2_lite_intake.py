@@ -760,3 +760,57 @@ def test_default_muse_runner_runs_qc_audit_without_its_own_ui_sync(tmp_path, mon
     monkeypatch.setattr(LI.subprocess, "run", fake_run)
     assert LI.run_muse_cli("qc-audit", tmp_path) == (0, "ok")
     assert seen[0][1:] == ["-m", "muse_studio.cli", "qc-audit", str(tmp_path), "--no-ui-sync"]
+
+
+# ---- A6-H1: the design may move between lane completion and intake ----------------------------------------------------
+def _finished_lane(tmp_path, n=2):
+    w = make_world(tmp_path, n=n)
+    w.clean_run()
+    return w
+
+
+@pytest.mark.parametrize("how, reason", [("redesign", "SLOT_INELIGIBLE_DESIGN_CHANGED"),
+                                         ("remove", "SLOT_INELIGIBLE_SHOT_REMOVED")])
+def test_a_shot_changed_after_the_lane_finished_is_not_registered(tmp_path, how, reason):
+    """The lane finished RESULT for both slots, then shot S1 was redesigned (or removed): its take is AMBIGUOUS with
+    nothing registered, nothing settled and nothing fenced; the untouched slot is registered as usual."""
+    w = _finished_lane(tmp_path)
+    w.redesign(0) if how == "redesign" else w.remove_shot(0)
+    out = intake(w)
+    assert states(w) == {"shot_01": ("AMBIGUOUS", reason), "shot_02": ("REGISTERED", "RESULT_EXACT_EVIDENCE")}, out
+    assert len(take_files(w)) == 1                                  # only the untouched slot became a take
+    a = attempt_of(w, 0)
+    assert (a["status"], a["fenced"]) == ("UNCONFIRMED", False)    # untouched: only intake settles, and it did not
+    assert attempt_of(w, 1)["status"] == "RESOLVED"
+
+
+def test_a_design_that_cannot_be_read_holds_the_result_fail_closed(tmp_path):
+    w = _finished_lane(tmp_path, n=1)
+    (w.muse / "shots_manifest.json").write_text("{not json", encoding="utf-8")
+    out = intake(w)
+    assert states(w) == {"shot_01": ("AMBIGUOUS", "DESIGN_UNREADABLE")}, out
+    assert not take_files(w)
+
+
+def test_a_design_check_that_cannot_run_holds_the_result_fail_closed(tmp_path):
+    w = _finished_lane(tmp_path, n=1)
+    intake(w, design_checker=lambda film, slots: ({}, "design check did not run: OSError"))
+    assert states(w) == {"shot_01": ("AMBIGUOUS", "DESIGN_UNREADABLE")}
+    assert not take_files(w)
+
+
+def test_the_design_check_is_only_asked_about_result_children(tmp_path):
+    """A NOT_SENT child is not a result: the checker sees only the RESULT slot (and is not run when there is none)."""
+    w = make_world(tmp_path, n=2)
+    assert w.check(0, 1)["go"]
+    w.write_ledger([w.good_slot(0)])
+    w.settle_not_sent(1)
+    w.write_lane_result([w.lane_child(0), w.lane_child(1, "NOT_SENT_PROVEN")])
+    seen: list = []
+
+    def checker(film, slots):
+        seen.append([s["slot_id"] for s in slots])
+        return {}, ""
+
+    intake(w, design_checker=checker)
+    assert seen == [["shot_01"]]

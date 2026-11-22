@@ -561,7 +561,7 @@ states. The exit code only steers. Rules (§0):
 | per-child RESULT (identity-bound, rule #7 below) | RESULT (go to intake) | reason |
 | slot receipt with exact identity and an explicit failure status | FAILED_TERMINAL (settled; another take needs a new take_index) | reason |
 | shot in request, no slot in result (NO_RESULT_IN_BATCH); receipt missing, malformed, unknown slot, duplicate slot, identity or sha mismatch | AMBIGUOUS (HELD); evidence only, **never** resend permission | reason code |
-| design changed or shot removed while a child is outstanding (#6) | stays AMBIGUOUS (HELD); the job-dir entry and the lane child carry `ineligible_reason`; the film-ledger attempt stays `PENDING_SEND` | DESIGN_CHANGED / SHOT_REMOVED as `ineligible_reason`, `SLOT_INELIGIBLE_*` at intake |
+| design changed or shot removed while a child is outstanding (#6); "outstanding" lasts until intake settles the attempt, so it includes the time between lane completion and intake | stays AMBIGUOUS (HELD); the job-dir entry and the lane child carry `ineligible_reason` when the lane saw the change; intake re-checks every RESULT child against the live design and finds the rest; the film-ledger attempt stays `PENDING_SEND` | DESIGN_CHANGED / SHOT_REMOVED as `ineligible_reason`, `SLOT_INELIGIBLE_DESIGN_CHANGED` / `SLOT_INELIGIBLE_SHOT_REMOVED` at intake; `DESIGN_UNREADABLE` when the live design cannot be read |
 | RELEASED (any reason) | only via the broker's reconcile/Owner release; Muse never produces it in lane mode | reason |
 | clip in `integrity_failed.json` | INTEGRITY_FAILED (every reader honours it) | — |
 | `qc-audit` STALE_RENDER | STALE_INPUT | defect code |
@@ -585,6 +585,15 @@ otherwise.
   - Design identity is the same render fingerprint the lane records (`compiled_prompt`, duration, audio mode, dialogue,
     speaker, first-frame and reference hashes, and the simulate flag). A shot absent from the manifest is SHOT_REMOVED.
     An unreadable manifest marks nothing: it never invents a reason.
+  - "Outstanding" lasts until intake settles the attempt. The film-ledger attempt is `PENDING_SEND` for the whole time
+    between the send and intake, so a design change in that window is still a design change while outstanding. The lane
+    cannot see it (it has exited), so **intake re-checks it**: before it can register a RESULT child, intake runs the
+    same predicate as the lane (`design_check.design_mark`, one shared function) against the live
+    `shots_manifest.json`, comparing the slot's `input_digest` under both simulate values. Redesigned → AMBIGUOUS
+    `SLOT_INELIGIBLE_DESIGN_CHANGED`; shot removed → AMBIGUOUS `SLOT_INELIGIBLE_SHOT_REMOVED`; a manifest that cannot
+    be read, or a check that cannot run, → AMBIGUOUS `DESIGN_UNREADABLE` (fail closed; unlike the lane, intake is about
+    to register a take, so an unreadable design cannot be taken as "unchanged"). Nothing is registered, settled or
+    fenced.
   - A new shot version is a different take identity and is not blocked by it.
   - The account stays HELD until the broker reconciles the old child.
 - **#7: per-child RESULT (Round A).**

@@ -11,6 +11,7 @@ from typing import Any
 
 from film_pipeline.agentic import lane_jobs as LJ
 from film_pipeline.agentic.broker import AdmitRequest, Broker, Child
+from muse_studio.core.design_check import render_fingerprint
 
 NO_CAPS = {"machine_caps": {}, "provider_caps": {}}
 FILM_ID = "f1"
@@ -83,6 +84,22 @@ class World:
     def read_ledger(self) -> dict[str, Any]:
         return json.loads((self.muse / "film_send_ledger.json").read_text(encoding="utf-8"))
 
+    # ---- the live film design (``<muse film>/shots_manifest.json``, what lane intake re-checks a RESULT against) ---------
+    def write_design(self, shots: list[dict[str, Any]]) -> None:
+        (self.muse / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
+
+    def redesign(self, i: int, **over: Any) -> None:
+        """Change shot ``i`` in the live manifest after the lane finished (default: a new prompt)."""
+        shot_id = self.slot(i)["shot_id"]
+        shots = json.loads((self.muse / "shots_manifest.json").read_text(encoding="utf-8"))["shots"]
+        self.write_design([{**s, **(over or {"compiled_prompt": "redesigned after the lane ran"})}
+                           if s["shot_id"] == shot_id else s for s in shots])
+
+    def remove_shot(self, i: int) -> None:
+        shot_id = self.slot(i)["shot_id"]
+        shots = json.loads((self.muse / "shots_manifest.json").read_text(encoding="utf-8"))["shots"]
+        self.write_design([s for s in shots if s["shot_id"] != shot_id])
+
     def batch_dir(self) -> Path:
         d = self.job_dir / "BATCHES_V2" / self.request["batch_id"]
         d.mkdir(parents=True, exist_ok=True)
@@ -147,6 +164,8 @@ def make_world(tmp_path: Path, n: int = 2, *, wave: str = "w1") -> World:
     broker.register_account("acc_1", provider="muse", quota_mode="probed")
     broker.record_probe("acc_1", 80.0)
     lease_key = f"L-{wave}"
+    shots = [{"shot_id": f"S{i}", "compiled_prompt": f"prompt {i}", "duration_s": 5} for i in range(1, n + 1)]
+    (muse / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
     children = [Child(f"c{i}", 1.0, take_id=f"t{i}", shot_key=f"S{i}:v1") for i in range(1, n + 1)]
     out = broker.admit(AdmitRequest(lease_key=lease_key, children=children, unit="muse_requests", provider="muse",
                                     job_kind="video", film_id=FILM_ID, account_id="acc_1", epoch=1, holder="lane"))
@@ -156,7 +175,7 @@ def make_world(tmp_path: Path, n: int = 2, *, wave: str = "w1") -> World:
     spec = {"film_root": str(film), "muse_film": str(muse), "wave_id": wave, "kind": "video", "account_id": "acc_1",
             "lease_key": lease_key, "epoch": 1, "muse_tag": "muse-v1.0-r15", "quality": "max",
             "slots": [{"slot_id": f"shot_{i:02d}", "child_key": f"c{i}", "shot_id": f"S{i}", "shot_version": 1,
-                       "take_index": 1, "input_digest": sha(f"fp{i}".encode()), "prompt_text": f"prompt {i}",
+                       "take_index": 1, "input_digest": render_fingerprint(shots[i - 1], False), "prompt_text": f"prompt {i}",
                        "inputs": [{"role": "first_frame", "path": str(ff)}]} for i in range(1, n + 1)]}
     res = LJ.prepare_job(spec, store=store)
     assert res["ok"], res
