@@ -116,6 +116,12 @@
   started: session `local_ad94c1e0` (rb-b5, Sonnet), worktree `wt-round-b5`, branch `studio/round-b5` from e1de82da;
   files lane.py cmd_open, pool_runner guard, `tests/test_round_b_alloc.py`; it stops after its commit, coordinator
   merges. B3 is covered by F3 (broker check before Enter); B6 tests start after F3 + B5 merge.
+  - B5 DONE `9e40392d` on studio/round-b5, coordinator-reviewed: lane open + pool_runner guard; lane mode needs the
+    afp-broker claim, standalone real send refuses under it, --simulate and read-only `capacity` never refused.
+    Real `~/.afp/allocator_owner.json` = afp-broker (lane OK; standalone real send now needs allocator-release).
+    Coordinator rerun: alloc + lane_muse + halt_muse 79 pass, 1 flake
+    (`test_a_accounts_json_survives_parallel_lanes_and_ui_edit`, simulate-only, passes 6/6 alone; add to B7 flake list).
+    Merge into round-b waits until rb-pilot finishes F2-F4 (its tree is dirty).
 - Next: rb-pilot F1-F4 → review + Codex → tag -6 → reconcile 5b7651c5547e → creative review of S15/S16/S20 → B5 → B3 → B6 (executor) → B7 (coordinator).
 
 # 2026-11-22 (late) — ONE coordinator; Round B at A6; pilot film = farmer
