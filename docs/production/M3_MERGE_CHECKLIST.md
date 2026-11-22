@@ -121,3 +121,32 @@ with explicit ACEs is refused and must be moved from an elevated account; a plai
 | §8 wrong-tree drills | `6live_drill.py` on scratch clone + drill tag `studio-rt-drill-6live-1`: rows 1, 2a, 2b, 3-7, 8a-8d same exit codes/tokens as STEP6B; decoy audit 0 opens, `accounts.json` unchanged; rows 3, 4, 8a-8d + decoy also against the real runtime with edited manifest copies (`_archive/m3_merge_plan/step6/STEP6LIVE_REPORT.md`) | done |
 | H1 drills | B1: `studio data migrate` carries the halt (sha equal source/backup/dest); B2: lane A `publish_halt` seen by lane B; enforcement: non-simulate `_halt_gate` from the real runtime returns HALTED for both envs (exit code 4 via `cli.py:1181-1186`), since `--simulate` reports but never enforces a halt; B3: exit 7 `RUNTIME_DATA_NOT_MIGRATED` (dir absent / no marker). Scratch only, halts unchanged (`_archive/m3_merge_plan/step6/STEP6LIVE_REPORT.md` H1 closure) | done |
 | B14 parity | real runtime, cwd = fixture, scratch lane data: run exit 1 INCOMPLETE 19/21 (known S07/S08), `B14_PARITY_OK: 21 children, 8 batches, 448 fields identical`; afterwards runtime check ok (sha eb01e00a...), runtime tree clean, 0 `__pycache__` | done |
+
+## Step 7: lane contract v8.1 and Muse docs (coordinator-verified 2026-11-22)
+
+| Item | Evidence | State |
+|---|---|---|
+| Contract v8.1 | `docs/muse/AFP_MUSE_LANE_CONTRACT.md`: path references to the merged repo (`studio/m3-merge` 2ac10098, b08d7e14); Codex ACCEPT | done |
+| Muse TL review | ACCEPT with S7-1 (§9 exit `7` row + amendment item (e), `RUNTIME_*` tokens from `_runtime_bootstrap.py`) and S7-2 (marker gate scope: `pool_runner`, lane; `cli run-pool` = Round A F1) | done |
+| S7 fixes | applied by `apply_s7fix.py` in AFP-stable; delta identical to the reviewed diff (`D:\m3tmp_6live\review9\s7.diff`); scoped Codex round on the v8.1 delta: ACCEPT, no findings (`D:\m3tmp_6live\review9\out.md`) | done |
+
+## Step 8: merge later AFP commits (coordinator-verified 2026-11-22)
+
+| Item | Evidence | State |
+|---|---|---|
+| Merge | AFP e9213b53..4709e445 (docs/_archive only) into `studio/m3-merge` 0a41cfee; incoming blobs, staged and final tree secret scan 0 hits | done |
+| Runtime tag | no src/tests/fixtures/pyproject/constraints diff against `studio-rt-20261122-1`, tag still valid, not moved | done |
+| Codex review | ACCEPT, no findings (`D:\m3tmp_6live\review8\out.md`); Muse TL static check + own full run: ACCEPT | done |
+| Full run (0a41cfee) | `s8final3`: AFP 3007 passed, 206 skipped, 2 known env failures (test_agentic_v2 film08 plan, test_defect_custody real film06-08) + 1 setup ERROR in `test_production_lock` (lock contention with parallel runs, key `film:d:\`; file rerun alone 13 passed); Muse 450 passed; canary unchanged (`D:\m3tmp_s6m\logs\s8final3`) | done |
+| Fast-forward + push | AFP-stable `feature/drama-preprod-p0` ff to 0a41cfee; visibility PRIVATE; plain push of `feature/drama-preprod-p0` and `studio/m3-merge` | done |
+
+## Step 9: inventory and backlog (coordinator-verified 2026-11-22)
+
+| Item | Evidence | State |
+|---|---|---|
+| Inventory | `apply_step9.py`: rows A2/A3/A4/M4/M5 reassigned to the merged repo; "M3 merge: DONE (2026-11-22)" block with backlog order (Round A with F1-F3, Round B, S2-lite Mediums, S5 adapter, P1) in `MERGE_INVENTORY.md` | done |
+| Round A F1-F3 | `studio/round-a-f1` b6263347 (`cli run-pool` gated on the data marker; short TEMP; raw string), Codex ACCEPT (`D:\m3tmp_ra\rev\out.md`), ff into `feature/drama-preprod-p0`; focused tests 42 passed. Runtime tag `studio-rt-20261122-1` does NOT carry F1: no real send through `cli run-pool` until a new Round A tag | done (tag pending) |
+| Scratch secrets copies | `muse-data.FAILED_20261122T102040` and `D:\m3tmp_6live\acl` deleted; real `muse-data` intact | done |
+
+Coordinator, 2026-11-22: M3 merge done. Film Studio is one repo; Muse data at `%LOCALAPPDATA%\FilmStudio\muse-data`;
+`OWNER_PAUSE` still blocks every sender. Next: rest of Round A (new runtime tag), then the backlog order above.

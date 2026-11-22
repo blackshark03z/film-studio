@@ -19,14 +19,32 @@ tiếp").**
   until the data dir moved on 2026-11-22). It blocks every Muse sender, BIKER included, until the
   Owner runs `--clear-halt`. The BIKER folder is left untouched (the Owner told the Muse TL not to touch it).
 
+## M3 merge: DONE (2026-11-22)
+
+AFP and Muse are one repo on `feature/drama-preprod-p0` (fast-forwarded to `studio/m3-merge`; Steps 1-9 in
+`docs/production/M3_MERGE_CHECKLIST.md`). Runtime tag `studio-rt-20261122-1` (72ce462e); Muse data at
+`%LOCALAPPDATA%\FilmStudio\muse-data`. The Owner halt `OWNER_PAUSE` stays until the Owner clears it.
+
+Merged-repo backlog, in this order (each on a branch from the merged tip, each ends in a new runtime tag; the old
+`D:\Muse` is archived read-only after P1, not before):
+1. **Round A** (M4). First F1: `python -m muse_studio.cli run-pool` (non-lane real send) must call
+   `_runtime_bootstrap.require_data_marker()` and refuse with exit 7 `RUNTIME_DATA_NOT_MIGRATED` (H1 gap), plus a
+   `test_m3_data_marker` case. F2: give the nested pytest run in `test_m3_data_dir` a short TEMP (MAX_PATH). F3: raw
+   string at `src/muse_studio/tests/test_m3_data_dir.py:230`. **No real send through `cli run-pool` before F1 lands.**
+2. **Round B** (M5; needs A1, done).
+3. **S2-lite** open Mediums (A2): intake runs qc-audit / UI projection (s7.3); `halt_publication: PENDING` resumed,
+   not only alarmed (s7.4).
+4. **S5 adapter** (A3).
+5. **P1** (A4) as acceptance of the merged system.
+
 ## AFP (`D:\AI FILM MAKER\AFP-stable`, branch `feature/drama-preprod-p0`)
 
 | # | Item | Owner | State | Done means | Needed for |
 |---|---|---|---|---|---|
 | A1 | S1 broker addendum (spec `_archive/s1_broker_20261120/S1_ADDENDUM_SPEC.md`, as trimmed by the P1 freeze) | session `s1-addendum` (local_488a0266) | done: 6e606905, cfb29744, c962414e (R8), c101a974 (R9); 285 passed / 2 skipped. R8 and R9 Highs fixed; round 10 got no verdict (Codex quota), so the coordinator reviewed c101a974 against `codex_out9.md`: both findings fixed as prescribed. ACCEPTED by the coordinator | items committed with tests; Codex round 8 over `5e264c45^..HEAD` = ACCEPT (no High) | P1 |
-| A2 | S2-lite: job rows, frozen inputs, intake, synchronous from the CLI | sessions `s2-lite` (local_d65dafd1) then `s2-lite-r2` (local_784a713f), Sonnet; worktree `D:\AI FILM MAKER\wt-s2-lite`, branch `feature/s2-lite` HEAD c49b0866, merged into `feature/drama-preprod-p0` as ca9d328f (full AFP suite 2799 passed / 204 skipped) | DONE 2026-11-21: Codex r2 REJECT 4 High fixed + verified, 65/65 tests (coordinator re-ran); stop rule, no r3. Open Medium for the merged repo: M1 intake never runs qc-audit / UI projection (s7.3); M2 Muse `halt_publication: PENDING` only alarmed, never resumed (s7.4). Intake skips broker children already final (coordinator: intended, settle is once per child) | lane tests green with the mock/rehearsal runners | P1 |
-| A3 | S5 adapter: AFP lane wraps Muse `pool_runner` per lane contract v8 | not started | — | B14 offline parity; recovery drill passes | P1 |
-| A4 | P1 pilot: one real film through the AFP lane on Muse | not started | — | no duplicate send, recovery drill passed, quality ≥ P0 where P0 has data (plates, anchors, turnarounds); for keyframes and video, which P0 never reached, the reference is B14 offline parity plus a film-creative-review PASS; technical/product/Owner verdicts | P1 (gate) |
+| A2 | S2-lite: job rows, frozen inputs, intake, synchronous from the CLI | merged repo: AFP TL (was: sessions s2-lite / s2-lite-r2) | **Merged repo** (2026-11-22, M3 Step 9): the two open Mediums are backlog item 3. DONE 2026-11-21: Codex r2 REJECT 4 High fixed + verified, 65/65 tests (coordinator re-ran); stop rule, no r3. Open Medium for the merged repo: M1 intake never runs qc-audit / UI projection (s7.3); M2 Muse `halt_publication: PENDING` only alarmed, never resumed (s7.4). Intake skips broker children already final (coordinator: intended, settle is once per child) | lane tests green with the mock/rehearsal runners | P1 |
+| A3 | S5 adapter: AFP lane wraps Muse `pool_runner` per lane contract v8 | merged repo: AFP TL + Muse TL | **Merged repo** (2026-11-22, M3 Step 9): backlog item 4. — | B14 offline parity; recovery drill passes | P1 |
+| A4 | P1 pilot: one real film through the AFP lane on Muse | merged repo: coordinator | **Merged repo** (2026-11-22, M3 Step 9): backlog item 5, the acceptance of the merged system. — | no duplicate send, recovery drill passed, quality ≥ P0 where P0 has data (plates, anchors, turnarounds); for keyframes and video, which P0 never reached, the reference is B14 offline parity plus a film-creative-review PASS; technical/product/Owner verdicts | P1 (gate) |
 | A5 | Push of the local commits | Owner | done: Owner "Yes, push" (2026-11-21); 53 commits pushed, origin at 6f8e1579 | pushed | pre-M3 |
 | A6 | film08 Gate 6 (Owner review); film05 rights | Owner | OWNER_PENDING | Owner verdict recorded | not blocking (Flow film, finished runtime) |
 | A7 | Flow films film03-film08 | — | delivered, or paused with Flow | stay as is; no migration | not blocking |
@@ -46,8 +64,8 @@ Source: the Muse Tech Lead (local_e75f8a13), checked 2026-11-21 ~10:05. State co
 | M1c | r15 fix C: unique batch id per run (L38). P0 run 2 reused KF_ANCHOR_01, leaving 4 sends UNCONFIRMED | local_3a840c58 | **Merged**: in a8f2b9c6, imported at d3ad4700. Was: briefed | per-run batch id and a fresh out dir; the result card must be a real attachment, with no loose-text fallback | P1 |
 | M2 | PRE-TAG #11 (no `src.unlink()`) | Muse TL | **Merged**: in a8f2b9c6 (`src/muse_studio/tests/test_m2_never_delete.py`). Was: not started | per contract v8 round plan | P1 |
 | M3 | accounts.json lock | Muse TL | **Merged**: in a8f2b9c6 (`src/muse_studio/tests/test_m3_accounts_lock.py`). Was: not started (after r15, same files) | locked read-modify-write; a `_read_all` error is not `[]` | P1 |
-| M4 | Round A (lane mode: forced `--no-ui-sync`, per-child RESULT, no implicit login, film ledger, no unlink) | Muse TL | **Moved**: built in the merged repo (`src/muse_studio/`), after M3 Steps 8-9, shipped under a runtime tag. Was: not started | contract v8 Round A tests green; Codex | P1 |
-| M5 | Round B (broker bridge: token on stdin, incarnation, `child_keys` check, halt lock and pending marker, single-mode allocator refusal) | Muse TL | **Moved**: built in the merged repo (`src/muse_studio/`), after M3 Steps 8-9, shipped under a runtime tag. Was: not started; needs A1 | contract v8 §14 Round B tests green; Codex | P1 |
+| M4 | Round A (lane mode: forced `--no-ui-sync`, per-child RESULT, no implicit login, film ledger, no unlink) | merged repo: Muse TL | **Merged repo** (2026-11-22, M3 Step 9): backlog item 1; starts with F1-F3 (Muse TL review of Steps 5-6). **Moved**: built in the merged repo (`src/muse_studio/`), after M3 Steps 8-9, shipped under a runtime tag. Was: not started | contract v8 Round A tests green; Codex | P1 |
+| M5 | Round B (broker bridge: token on stdin, incarnation, `child_keys` check, halt lock and pending marker, single-mode allocator refusal) | merged repo: Muse TL | **Merged repo** (2026-11-22, M3 Step 9): backlog item 2. **Moved**: built in the merged repo (`src/muse_studio/`), after M3 Steps 8-9, shipped under a runtime tag. Was: not started; needs A1 | contract v8 §14 Round B tests green; Codex | P1 |
 | M6 | `muse_studio` git baseline plus .gitignore for secrets; includes the 31 staged scratch deletions and the modified .gitignore | Muse TL | **Merged**: git baseline a8f2b9c6; secrets stay out of the repo (root `.gitignore` marked block). Was: unblocked: Owner confirmed in the Muse TL session (\"Xác nhận\", 2026-11-21); runs after M1, M2, M3 | `muse_studio` tracked, secrets ignored | P1 (needed before worktrees and the tag) |
 | M7 | Pinned tag `muse-v1.0-r15` (D8); the M3 import tag | Muse TL | **Merged**: `muse-v1.0-r15` imported at d3ad4700; **Retired** as the runtime pin: lanes use `studio-rt-20261122-1` (commit 72ce462e). Was: after M1, M2, M3 and M6 only (M4/M5 Round A/B are built after the merge and ship under a runtime tag, M3_MERGE_PLAN §8) | tag exists; secret scan clean | P1 |
 | M8 | P0 BLACK_PILOT (`C:\film-work\BLACK_PILOT_P0_20261120`) | Muse TL | **Moved**: PARTIAL baseline final; the film folder stays in `C:\film-work` (not imported). Was: paused (OWNER_PAUSE; run 3 HALTED exit 4, no batch cut mid-send). PARTIAL `P0_BASELINE.json` written: plates 22/22, anchors 12/16, turnarounds 20/32, keyframes 0/171; ledger 54 RESULT / 4 NOT_SENT / 4 UNCONFIRMED (anchors harold, judge_moore, mother, teen); send wall 1386 s; code hash fbbcfef34485ce01 | PARTIAL baseline accepted as final (coordinator, 2026-11-21): P0 is not resumed, since after P1 standalone Muse stops real sends. Left: the 4 UNCONFIRMED anchors resolved before Gate 0. Muse TL chose HELD (no reconcile command exists, UI binding without a slot receipt is the L38 failure, and the threads are paused): after M6, before the tag, each entry becomes RESOLVED / `HELD_AMBIGUOUS_P0_FINAL` in `unconfirmed_keyframes.json`; late files are listed in `P0_HELD_CHILDREN.json` and never selected; never re-sent | P1 (parity reference for stages 2-2.5) |

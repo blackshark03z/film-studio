@@ -1,3 +1,48 @@
+# 2026-11-22 — M3 merge DONE: Film Studio is one repo; Round A F1-F3 in; next = Round A tag, then backlog
+
+**Goal.** One Film Studio repo from AFP + Muse (`docs/production/M3_MERGE_PLAN.md`) — reached. Next milestone:
+finish Round A and build a new runtime tag, then the backlog order in `docs/production/MERGE_INVENTORY.md`
+("M3 merge: DONE"): Round A, Round B, S2-lite Mediums, S5 adapter, P1.
+
+**Decisions, and why:**
+- Step 8 accepted with only environmental failures: the 2 known real-data tests, plus a `test_production_lock`
+  setup error caused by parallel test runs contending for one lock (see defect D1); rerun alone 13 passed.
+- Contract v8.1 S7 fixes (exit `7` + `RUNTIME_*` tokens; marker gate scope) applied exactly as reviewed; Codex ACCEPT.
+- Round A F1 (`cli run-pool` must check the data marker) landed as b6263347. It is src, so the runtime tag
+  `studio-rt-20261122-1` does not carry it: **no real send through `cli run-pool` on that tag**. `OWNER_PAUSE` stays.
+- S2-lite M1 (`studio/s2lite-m1` 61c80c20: qc-audit + UI projection after intake, schema v2, `--no-muse-steps`):
+  Codex ACCEPT, 65 focused tests passed. **Not merged; waits for the Owner's word.** Double UI sync (qc-audit already
+  syncs, `src/muse_studio/cli.py:928`) is idempotent; kept, Round A Low item: a QC-only flag for `qc-audit`.
+
+**Files changed:** `feature/drama-preprod-p0` = `studio/m3-merge` 0a41cfee + Round A b6263347 + this docs commit:
+`docs/muse/AFP_MUSE_LANE_CONTRACT.md` (S7), `docs/production/MERGE_INVENTORY.md` (Step 9),
+`docs/production/M3_MERGE_CHECKLIST.md` (Steps 7-9), this entry.
+
+**Checked:** s8final3 AFP 3007 passed / 206 skipped / 2 known env fails / 1 lock-contention error; Muse 450 passed;
+canary unchanged (`D:\m3tmp_s6m\logs\s8final3`). Muse TL full run on a clone: ACCEPT (same classes of failure).
+After the Round A ff: test_m3_data_marker + test_m3_data_dir + test_production_lock 42 passed. Repo PRIVATE before push.
+Scratch copies holding secrets deleted (`muse-data.FAILED_*`, `D:\m3tmp_6live\acl`); real `muse-data` intact.
+
+**Open defects (Round A / backlog):**
+- D1 `src/film_pipeline/production/runtime.py` `film_writer`: `getattr(pkg_or_root, "root", pkg_or_root)` returns
+  `Path.root` (`'\'`) for a Path argument, so every film shares lock key `film:d:\`. Over-locks (not a safety hole),
+  makes parallel test runs and parallel films collide. Fix: take `.root` only when the argument is not a path; add a
+  test for two films locking independently. Pre-existing (863e7ed5, 2026-11-11).
+- D2 `src/muse_studio/tests/test_stop_all_r14.py::test_video_worker_mid_upload_does_not_send_after_halt` depends on
+  sleep timing (flaky under load; 17/17 alone x3). Make it event-ordered (asyncio.Event set after BlockedException).
+- D3 `run_all_tests --allow-known-env-failures` did not absorb the 2 known real-data failures in the Muse TL run:
+  check the known-list node ids.
+- Round A rest: new runtime tag carrying F1, then ping the Muse TL to re-verify.
+
+**Test commands:** full suite `bash /d/m3tmp_s6m/run.sh <name>` (logs `D:\m3tmp_s6m\logs\<name>`, `.out` ends `rc=`);
+focused: `TEMP=D:\m3tmp_s6m\tmp PYTHONPATH=<repo>\src D:/m3tmp_s6b/venv/Scripts/python.exe -m pytest -q <files>`.
+Run full suites one at a time (D1).
+
+**Next step:** Round A (D1-D3, QC-only flag, new runtime tag `studio-rt-<yyyymmdd>-1` built under `C:\film-work\_rt`);
+Owner decides the S2-lite M1 merge.
+
+**Never:** touch real Muse data / accounts / cookies, edit a halt, move tag `studio-rt-20261122-1`, `git reset`.
+
 # 2026-11-22 — M3 6-live: Muse data moved, runtime studio-rt-20261122-1 built — drills/parity + Steps 7-9 next, fresh session advised
 
 **Goal.** One Film Studio repo from AFP + Muse (`docs/production/M3_MERGE_PLAN.md`); then Round A/B, S2-lite, S5, P1.

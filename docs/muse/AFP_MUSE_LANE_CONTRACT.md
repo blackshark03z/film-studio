@@ -1,6 +1,6 @@
 # AFP ↔ Muse lane contract (S5, wrapped Muse)
 
-Status: **AGREED v8.1 (2026-11-22, editorial amendment for M3; v8 Codex ACCEPT stands)** — frozen P1 contract; any change needs both TLs + one scoped Codex round. History:
+Status: **AGREED v8.1 (2026-11-22, M3 amendment: editorial + documented runtime refusal exit 7; scoped Codex round on the v8.1 delta)** — frozen P1 contract; any change needs both TLs + one scoped Codex round. History:
 - v2 = AFP TL review items 1-9 + the Muse finding on `accounts.json`.
 - v3 = Codex review of v2 (REJECT, 11 findings).
 - v4 = Codex review of v3 (REJECT: v2 #1, #2, #4, #6-#11 CLOSED; #3 and #5 OPEN; 6 new defects) + AFP TL
@@ -41,13 +41,14 @@ Status: **AGREED v8.1 (2026-11-22, editorial amendment for M3; v8 Codex ACCEPT s
   - Accepted residual (AFP TL): lock timeout AND marker write failure (§11).
   - **Review stop rule:** the next Codex round reviews v8 only. ACCEPT = no High finding inside P1 scope. Mediums go
     to Appendix M unless they are one-line text fixes. At most 2 more rounds.
-- **v8.1 = editorial amendment for M3** (2026-11-22; Muse is now in this repo). Exactly four changes:
+- **v8.1 = amendment for M3** (2026-11-22; Muse is now in this repo). Exactly five changes:
   - (a) Field values: `muse_tag` / `muse_commit` keep their names; the values are the in-repo runtime tag
     (`studio-rt-...`) and the repo commit; new field `runtime_manifest_sha256` (§5, §8, §12).
   - (b) `studio` is the primary operator CLI; module entry points stay (§1, §5).
   - (c) §12 rewritten: the runtime tag replaces D8.
   - (d) Path references updated to the merged repo.
-  - No change to P1 scope, decisions, exit codes or tokens.
+  - (e) Exit 7 and its `RUNTIME_*` refusal tokens documented (M3 runtime layer, §9 and §12).
+  - No other change to P1 scope, decisions, exit codes or tokens.
 
 Owners: Muse Tech Lead and AFP Tech Lead. One copy, in this repo: `docs/muse/AFP_MUSE_LANE_CONTRACT.md` (history: Muse wrote it in `D:\Muse`; AFP kept a copy under `docs/production/muse/`, now a pointer stub).
 Product name after M3: **Film Studio**.
@@ -456,6 +457,7 @@ Redacted examples: `docs/afp_muse_contract_examples/` (**NEW**, written with Rou
 | `3` | SESSION_CONFLICT (project lock held) |
 | `4` | HALTED (stop-all, `_halted_exit`); also on `HALT_PUBLICATION_PENDING` |
 | `5` | INTEGRITY_UNPERSISTED (a received clip failed its receipt SHA-256 and could be neither listed in `integrity_failed.json` nor quarantined; the batch stays UNCONFIRMED until released MANUAL; `pool_runner` and `cli run-pool`) |
+| `7` | runtime refusal from `muse_studio/_runtime_bootstrap.py` before any account, lease or browser is touched; stderr carries one line `<TOKEN>: <reason>` with a `RUNTIME_*` token (`RUNTIME_MANIFEST_MISMATCH`, `RUNTIME_LANE_NO_MANIFEST`, `RUNTIME_LANE_RUN_POOL_REFUSED`, `RUNTIME_LANE_ENTRY_REFUSED`, `RUNTIME_DATA_NOT_MIGRATED`); the lane steers on the token, §12 |
 
 `cli qc-audit` and `assemble` exit 0 even with rejected shots: read `qc_audit_report.json`, not the exit code.
 
@@ -693,7 +695,8 @@ automatically.
   `docs/production/RETIRED_RUNTIME_TAGS.md`; retired tags are never reused and never deleted.
 - **Data dir.** The Muse data dir (`accounts.json`, `profiles/`, `lane_leases.json`) is
   `%LOCALAPPDATA%\FilmStudio\muse-data` (moved 2026-11-22), passed as `MUSE_DATA_DIR`, so secrets never enter the
-  runtime tree. Marker `MIGRATED_FROM.json`; a missing marker is exit 7 `RUNTIME_DATA_NOT_MIGRATED`.
+  runtime tree. Marker `MIGRATED_FROM.json`; a missing marker is exit 7 `RUNTIME_DATA_NOT_MIGRATED` (`pool_runner`, lane; `cli run-pool`: Round A F1, until
+  then no real send through `cli run-pool`).
 - **Machine halt file.** One `MUSE_HALT_FILE` = `<muse-data>\muse_halt.json` for every lane and AFP process.
 - **Token.** The lease token never enters the runtime tree, the job dir or any archive (§5).
 - **Change rule.** A Muse change = a new runtime tag + B14 parity (`fixtures/muse_b14/`, §14) + the drills of `docs/production/M3_MERGE_PLAN.md` §8.
