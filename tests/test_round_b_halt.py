@@ -171,7 +171,8 @@ def test_halt_pending_unwritten(tmp_path):
     w = make_world(tmp_path, n=1)
     w.clean_run()
     w.write_lane_result([w.lane_child(0)], status="HALTED", halt_publication="HALT_PENDING_UNWRITTEN")
-    out = lane_intake(w)   # no exit code passed: the named halt_publication is the signal
+    out = lane_intake(w, lane_stopper=lambda reason: {"matched": [], "killed": [], "failed": [], "error": ""})   # B7a
+    # no exit code passed: the named halt_publication is the signal
     assert out["post"].get("halt_set") is True and H.is_halted()
     assert alarms(w) == ["MUSE_HALT_PENDING_UNWRITTEN"]
     assert w.store.find_job(w.job["job_key"])["halt_set"] == 1

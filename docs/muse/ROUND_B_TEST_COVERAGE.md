@@ -7,7 +7,8 @@ given), OUT_OF_SCOPE (v7-only, dropped by v8). No bullet violates v8, so there i
 Ids: `A:` = `tests/`, `M:` = `src/muse_studio/tests/`. New files: `A:test_round_b_contract.py` (`A:rbc`),
 `M:test_round_b_contract_muse.py` (`M:rbcm`). `A:blc` = `test_broker_lane_contract.py`, `A:rbh` = `test_round_b_halt.py`,
 `M:rbhm` = `test_round_b_halt_muse.py`, `M:lbg` = `test_lane_broker_gate.py`, `M:bb` = `test_broker_bridge.py`,
-`M:alloc` = `test_round_b_alloc.py`, `M:b5` = `test_b5_allocator.py`.
+`M:alloc` = `test_round_b_alloc.py`, `M:b5` = `test_b5_allocator.py`, `A:b7a` = `test_b7a_halt_resume_supervisor.py`,
+`M:b7a` = `test_b7a_halt_resume_muse.py`.
 
 ## v8 bullets
 
@@ -27,12 +28,13 @@ Ids: `A:` = `tests/`, `M:` = `src/muse_studio/tests/`. New files: `A:test_round_
 | Halt: both write orders (Muse first / AFP first) | COVERED | `A:rbh::test_halt_order_muse_first`, `test_halt_order_afp_first`; `M:rbhm::test_halt_order_muse_first` | |
 | Halt: broker unreachable -> Muse file under the lock, exit 4, intake sets the AFP halt | COVERED | `A:rbh::test_halt_broker_unreachable`; `M:rbhm::test_halt_broker_unreachable`, `test_halt_broker_timeout_is_uncertain_and_never_raises` | |
 | Halt: lock held past timeout -> no halt file, `HALT_PUBLICATION_PENDING`, `halt_pending/` marker before the first retry, lane sends nothing more, exit 4 | COVERED + ADDED | `A:rbh::test_halt_lock_timeout_marker`; `M:rbhm::test_halt_lock_timeout_marker`; `M:rbcm::test_halt_lock_timeout_lane_exits_4_with_a_pending_marker_and_sends_nothing_more` | exit 4 for PENDING was only proven for UNWRITTEN / ALREADY_HALTED before |
-| Halt: intake resumes the locked publication | NOT_IMPLEMENTED | - | `src/film_pipeline/agentic/lane_intake.py:1354`: intake only sets the AFP halt and adds an ALARM event "resume it (S2-lite does not) and tell the Owner". Muse's own `finish_publication` retry is covered (`A:rbc` two-lanes test) |
+| Halt: intake resumes the locked publication | COVERED | `A:b7a::test_intake_resumes_the_pending_publication_once`, `test_a_later_intake_that_finds_the_muse_halt_does_nothing`, `test_a_failed_resume_is_an_alarm_not_a_crash_and_the_next_intake_retries`, `test_a_runner_exception_is_a_failed_resume_never_a_crashed_intake`; Muse child: `M:b7a::test_halt_resume_publishes_the_lane_halt_info`, `test_halt_resume_with_a_halt_already_there_changes_nothing`, `test_halt_resume_lock_held_past_the_timeout_exits_4_and_writes_no_halt_file`; end to end: `M:rbcm::test_a_pending_publication_is_resumed_then_cleared_with_the_afp_halt` | B7a: intake runs one Muse child `halt-resume` (single bounded attempt, not the 15-minute `finish_publication` loop); a failure is an ALARM `HALT_RESUME_FAILED` and the next intake retries |
 | Halt: two lanes, A latches marker, B takes the lock between A's retries -> B's check refused, zero sends | ADDED | `A:rbc::test_a_lane_that_latched_a_marker_and_another_taking_the_lock_between_retries_still_refuse_every_check`; related `A:rbh::test_halt_two_lanes`, `M:rbhm::test_halt_two_lanes_contended_lock_two_markers` | |
 | Halt: unreadable `halt_pending/` dir -> check and lane gate refuse | COVERED | `A:rbh::test_halt_pending_unreadable`; `M:rbhm::test_halt_pending_unreadable`; `A:blc::test_an_unreadable_pending_dir_refuses` | |
 | Halt: clear without `--include-pending` refuses; with it each marker published into history first, only those ids removed | COVERED | `A:rbh::test_halt_clear_pending`; `A:blc::test_halt_clear_publishes_pending_markers_first_and_removes_only_those`, `test_halt_clear_keeps_the_first_halt_and_refuses_an_unreadable_pending_dir` | |
 | Residual (lane side): lock held AND marker dir unwritable -> lane sends nothing more, exit 4 `HALT_PENDING_UNWRITTEN` | COVERED | `A:rbh::test_halt_pending_unwritten`; `M:rbhm::test_halt_pending_unwritten` | |
-| Residual (supervisor side): supervisor terminates every Muse lane and refuses new starts | NOT_IMPLEMENTED | - | no lane supervisor acts on exit 4 / `HALT_PENDING_UNWRITTEN`: its only consumers are `lane_intake.py:1354` (AFP halt + ALARM) and the lane-side names in `send_halt.py:349`, `lane_producer.py:1164`, `pool_runner.py:192`; `film_studio/runtime.py:90` "supervisor" is env scrubbing only |
+| Residual (supervisor side): supervisor terminates every Muse lane and refuses new starts | COVERED | stop-all: `A:b7a::test_unwritten_stops_the_lanes_once_before_the_resume`, `test_a_failed_stop_is_an_alarm_and_the_next_intake_tries_again`, `test_stop_all_matches_only_lane_command_lines_and_excludes_self_and_parent`, `test_the_default_lister_and_killer_refuse_under_pytest_and_touch_nothing`; refuses new starts: `A:rbc::test_with_the_afp_halt_set_a_new_lane_is_refused_at_admission_and_at_the_check` | B7a: `lane_supervisor.stop_all_muse_lanes` runs from intake on `HALT_PENDING_UNWRITTEN`, after the AFP halt is set; see "Residual window" below |
+| Clearing: AFP `halt clear` also clears the Muse halt | ADDED | `A:b7a::test_halt_clear_clears_the_muse_halt_after_the_afp_clear`, `test_halt_clear_refused_by_afp_never_attempts_the_muse_clear`, `test_a_failed_muse_clear_exits_non_zero_and_says_the_muse_halt_is_still_set`; `M:b7a::test_clear_halt_removes_the_halt_file_and_keeps_the_markers` | contract s11 "Clearing" |
 | Allocator: claim `afp-broker` -> `lane open` and standalone real-send pool_runner refuse (`ALLOCATOR_IS_BROKER`), write nothing; `--simulate` runs | COVERED | `M:alloc::test_alloc_is_broker`, `test_alloc_never_written` | |
 | Allocator: claim unreadable/invalid -> standalone refuses (`ALLOCATOR_UNKNOWN`); lane mode refuses | COVERED | `M:alloc::test_alloc_unknown[...]`, `test_alloc_unknown_when_claim_is_a_directory`; broker: `A:blc::test_an_unreadable_claim_refuses_and_is_never_overwritten` | `muse-standalone` as owner is invalid too |
 | Allocator: no claim file -> lane mode refuses; standalone runs as today | COVERED + ADDED | `M:alloc::test_alloc_absent`; `M:rbcm::test_an_absent_claim_refuses_lane_mode_while_standalone_is_not_refused` (seam `allocator_refusal` / `require_broker_owner` plus both entry points); broker side: `A:blc::test_the_check_refuses_without_the_claim` | |
@@ -40,6 +42,12 @@ Ids: `A:` = `tests/`, `M:` = `src/muse_studio/tests/`. New files: `A:test_round_
 | Allocator: Muse never writes `allocator_owner.json` | COVERED | `M:alloc::test_allocator_claim_module_only_reads`, `test_alloc_never_written` | |
 | Other: probe JSON has no secret field | COVERED | `M:b5::test_probe_whitelist_and_shape` | |
 | Other: a Muse block sets both halts | COVERED | `A:rbh::test_block_sets_both_halts`; `M:rbhm::test_block_sets_both_halts` | |
+
+## Residual window (accepted, contract s11)
+
+Between the lane's exit 4 (`HALT_PENDING_UNWRITTEN`) and intake's stop-all, another lane may still pass its pre-Enter check:
+the AFP halt is only set when intake runs, and the stop-all only follows it. Intake sets the AFP halt first, then stops the
+lanes, so every check and admission after that point is refused; a send that passed before it is not recalled.
 
 ## v7-only items (superseded / Appendix M, out of P1 scope)
 

@@ -30,6 +30,14 @@ def _emit(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
+def _muse_clear_halt() -> tuple[bool, str]:
+    """``(ok, detail)``: clear the Muse halt through Muse's own ``clear-halt`` command in a child process (injectable:
+    tests replace this function; it never runs a real child under test)."""
+    from film_pipeline.agentic.lane_intake import run_muse_clear_halt
+
+    return run_muse_clear_halt()
+
+
 def _generators(args):
     """The generator input of titles / versions / deliver: the --generators text, or the records of --generators-file."""
     if args.generators_file is None:
@@ -922,12 +930,27 @@ def _run(args, rest, parser) -> int:
                         return 1
                     _emit({"ok": True, "halted": True, "halt": halt_mod.set_halt(args.reason, source="cli")})
                     return 0
-                _emit({"ok": True, "halted": False, "cleared": halt_mod.clear_halt(
-                    args.by, args.reason, include_pending=args.include_pending)})
-                return 0
+                cleared = halt_mod.clear_halt(args.by, args.reason, include_pending=args.include_pending)
             except (ValueError, RuntimeError) as exc:
                 _emit({"ok": False, "error": str(exc)})
                 return 1
+            out = {"ok": True, "halted": False, "cleared": cleared}
+            # contract s11 'Clearing': the AFP halt is cleared (its locks are released); now the Muse halt, by Muse code
+            # in a child process (the Muse writer lock is Muse's to take). A failed Muse clear is the safe side: non-zero.
+            try:
+                muse_configured = halt_mod.muse_halt_path() is not None
+                muse_ok, muse_detail = _muse_clear_halt() if muse_configured else (True, "")
+            except Exception as exc:  # noqa: BLE001 - never a crash: the Muse halt is reported as still set
+                muse_configured, muse_ok, muse_detail = True, False, f"{type(exc).__name__}: {exc}"[:200]
+            if muse_configured:
+                out["muse_cleared"] = bool(muse_ok)
+                if not muse_ok:
+                    out["ok"] = False
+                    out["muse_error"] = (f"the Muse halt is STILL SET: {muse_detail}")[:300]
+                    _emit(out)
+                    return 1
+            _emit(out)
+            return 0
         if args.action == "accounts":
             return _accounts(args)
         if args.action == "broker":

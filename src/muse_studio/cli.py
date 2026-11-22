@@ -1285,6 +1285,41 @@ def cmd_job_dir(args) -> int:
     return code
 
 
+def cmd_halt_resume(args) -> int:
+    """AFP lane intake's resume of a Muse halt the lane could not publish (contract s7.4 / s11 step 4). One bounded
+    publication through ``send_halt.publish_halt`` (Muse writer lock first, then the AFP lock, the normal lock timeout);
+    it never blocks like ``finish_publication`` and never removes a ``halt_pending`` marker. One JSON line on stdout:
+    exit 0 PUBLISHED / ALREADY_HALTED, exit 4 anything else."""
+    path = Path(args.job_dir) / "lane_result.json"
+    try:
+        lane = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        lane = None
+    lane = lane if isinstance(lane, dict) else {}
+    info = lane.get("halted")
+    if not isinstance(info, dict):
+        info = {"reason": "HALT_PUBLICATION_PENDING from lane_result", "account_id": lane.get("account_id"),
+                "batch_id": lane.get("batch_id"), "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    if send_halt.halt_path().exists():
+        print(json.dumps({"halt_publication": "ALREADY_HALTED"}))
+        return 0
+    status = send_halt.publish_halt(info)
+    print(json.dumps({"halt_publication": status}))
+    return 0 if status == send_halt.PUBLISHED else send_halt.HALTED_EXIT_CODE
+
+
+def cmd_clear_halt(args) -> int:
+    """AFP ``halt clear`` also clears the Muse halt (contract s11 'Clearing'): ``send_halt.clear_halt`` under the halt
+    lock; ``halt_pending`` markers are never removed. One JSON line ``{"cleared": bool}``; exit 1 on an error."""
+    try:
+        cleared = send_halt.clear_halt(Path(args.project) if args.project else None)
+    except Exception as exc:  # noqa: BLE001 - the caller must see the Muse halt as still set
+        print(json.dumps({"cleared": False, "error": f"{type(exc).__name__}: {exc}"[:200]}))
+        return 1
+    print(json.dumps({"cleared": cleared is not None}))
+    return 0
+
+
 def cmd_deliver(args) -> int:
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
@@ -1434,6 +1469,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_jd.add_argument("film_project", help="Muse film project dir (holds shots_manifest.json)")
     p_jd.add_argument("batch_request", help="Path of the frozen batch_request.json")
     p_jd.set_defaults(func=cmd_job_dir)
+
+    p_hr = sub.add_parser("halt-resume", help="Publish the Muse halt a lane could not publish (AFP lane intake)")
+    p_hr.add_argument("--job-dir", required=True, help="Lane job dir holding lane_result.json")
+    p_hr.set_defaults(func=cmd_halt_resume)
+
+    p_ch = sub.add_parser("clear-halt", help="Remove the Muse halt file (AFP `halt clear`); markers are kept")
+    p_ch.add_argument("--project", default=None, help="Also remove this project's own halt copy")
+    p_ch.set_defaults(func=cmd_clear_halt)
 
     return parser
 

@@ -170,3 +170,18 @@ def test_a_lane_that_latched_a_marker_and_another_taking_the_lock_between_retrie
     assert broker.admit(AdmitRequest(lease_key="B9", children=[Child("c9", 1.0, take_id="t9", shot_key="g9:v1")],
                                      film_id="f", needs_account=False, provider="http-test", holder="h"))["code"] \
         == "HALT_PENDING"
+
+
+# ---- B7a: supervisor stop-all relies on the AFP halt refusing every new lane -----------------------------------------
+def test_with_the_afp_halt_set_a_new_lane_is_refused_at_admission_and_at_the_check(tmp_path):
+    """Contract s11: intake sets the AFP halt (HALT_PENDING_UNWRITTEN) before the stop-all, so a new lane start is
+    refused at broker admission and a lane that already holds a lease is refused at the pre-Enter check."""
+    db = tmp_path / "pool.sqlite3"
+    broker = Broker(db, **NO_CAPS)
+    token, keys = _batch(broker, "R0", n=1)
+    H.set_halt("Muse lane on acc stopped: lane_result halt_publication HALT_PENDING_UNWRITTEN", source="lane-intake:muse")
+    refused = broker.admit(AdmitRequest(lease_key="R1", children=[Child("r1", 1.0, take_id="t1", shot_key="g1:v1")],
+                                        film_id="f", needs_account=False, provider="http-test", holder="h"))
+    assert not refused["ok"] and refused["code"] == "PRODUCTION_HALT"
+    check = api.check_before_enter("R0", token, keys[0], db=db)
+    assert check["code"] == "NOT_SENT_PROVEN" and check["cause"] == "PRODUCTION_HALT" and not check["possibly_sent"]

@@ -82,3 +82,33 @@ def test_an_absent_claim_refuses_lane_mode_while_standalone_is_not_refused(env, 
     out = _lane_out(capsys)
     assert out["status"] == "REFUSED" and out["code"] == "ALLOCATOR_UNKNOWN"
     assert not claim.exists(), "the guard never creates the claim"
+
+
+# ---- B7a: the Muse halt is resumed by intake and cleared together with the AFP halt ----------------------------------
+def test_a_pending_publication_is_resumed_then_cleared_with_the_afp_halt(monkeypatch, tmp_path, capsys, lane_a):
+    """Intake's `halt-resume` writes the Muse halt (the lock is free again); `halt clear` then clears the AFP halt and
+    the Muse halt through `clear-halt`. Both CLIs run in this process on the scratch halt files."""
+    import json as _json
+
+    from film_pipeline import cli as afp_cli
+    from film_pipeline.production import halt as H
+    from muse_studio import cli as muse_cli
+
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "lane_result.json").write_text(_json.dumps({"status": "HALTED", "halt_publication": "HALT_PUBLICATION_PENDING",
+                                                      "halted": _info()}), encoding="utf-8")
+    H.set_halt("Muse lane stopped: HALT_PUBLICATION_PENDING", source="lane-intake:muse")
+    assert muse_cli.main(["halt-resume", "--job-dir", str(job)]) == 0 and send_halt.halt_path().is_file()
+    capsys.readouterr()
+
+    def muse_clear():
+        rc = muse_cli.main(["clear-halt"])
+        return rc == 0, f"exit {rc}"
+
+    monkeypatch.setattr(afp_cli, "_muse_clear_halt", muse_clear)
+    assert afp_cli.main(["halt", "clear", "--by", "human:owner", "--reason", "reviewed"]) == 0
+    text = capsys.readouterr().out
+    out = _json.loads(text[text.index("{", text.index("}") + 1):] if text.count("{") > 1 else text)
+    assert out["ok"] is True and out["muse_cleared"] is True
+    assert not send_halt.halt_path().exists() and not H.is_halted()

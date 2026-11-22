@@ -184,6 +184,7 @@ def test_a_real_halted_lane_result_raises_the_intake_alarm(env: Env, tmp_path: P
     w.clean_run()
     w.write_lane_result([w.lane_child(0, "NOT_SENT_PROVEN")], status=real["status"],
                         halt_publication=real["halt_publication"], broker_halt=real["broker_halt"])
-    out = LI.intake_job(w.job["job_key"], store=w.store, broker_db=w.broker.db_path, run_muse_steps=False)
+    out = LI.intake_job(w.job["job_key"], store=w.store, broker_db=w.broker.db_path, run_muse_steps=False,
+                        lane_stopper=lambda reason: {"matched": [], "killed": [], "failed": [], "error": ""})   # B7a: never a real stop-all
     assert out["post"].get("halt_set") is True and H.is_halted(), out
     assert [e["state"] for e in w.store.events(job_key=w.job["job_key"]) if e["kind"] == "ALARM"] == [f"MUSE_{name}"]

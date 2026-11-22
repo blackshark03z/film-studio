@@ -64,6 +64,7 @@ from film_pipeline.agentic.lane_jobs import (NON_BLOCKING_CHILD_STATES, JobStore
                                              project_events_safely, sha256_file)
 from film_pipeline.agentic.lane_ledger import (LedgerAbsent, LedgerError, attempt_digest, attempts_of_batch,
                                                film_ledger_lock, read_ledger, update_attempts)
+from film_pipeline.agentic.lane_supervisor import stop_all_muse_lanes
 
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 OK_STATUSES = {"ok", "completed"}
@@ -96,9 +97,14 @@ EXIT_OK, EXIT_ATTENTION, EXIT_USAGE, EXIT_ERROR = 0, 1, 2, 3
 STEP_OPEN = ("PENDING", "RUNNING", "FAILED")   # qc_state / ui_state values that still owe the step (s7.3)
 STEP_CLAIM_TTL_S = 3600.0                       # a RUNNING claim older than this belongs to a dead intake
 STEP_TIMEOUT_S = 1800.0
+HALT_RESUME_TIMEOUT_S = 180.0   # intake must not block on the Muse halt publication (Muse's own lock timeout is 60 s)
+CLEAR_HALT_TIMEOUT_S = 180.0
 UI_PROJECTED, UI_SKIPPED = "UI_PROJECTED", "UI_SKIPPED"
-# runs one Muse step (``"qc-audit"`` or ``"ui-projection"``) on the Muse film project: (exit code, short output tail)
+# runs one Muse step (``"qc-audit"`` / ``"ui-projection"`` on the Muse film project, ``"halt-resume"`` on the job dir):
+# (exit code, short output tail)
 MuseRunner = Callable[[str, Path], "tuple[int, str]"]
+# stops every running Muse lane (``lane_supervisor.stop_all_muse_lanes``): reason -> {matched, killed, failed, error}
+LaneStopper = Callable[[str], "dict[str, Any]"]
 # (muse_film, [{slot_id, shot_id, digest}]) -> ({slot_id: DESIGN_CHANGED | SHOT_REMOVED}, problem); problem != "" = unreadable
 DesignChecker = Callable[[Path, "list[dict[str, Any]]"], "tuple[dict[str, str], str]"]
 DESIGN_CHECK_TIMEOUT_S = 120.0
@@ -833,10 +839,12 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                settle_unsent: bool = True, run_muse_steps: bool = True,
                muse_runner: MuseRunner | None = None,
                design_checker: DesignChecker | None = None,
-               reconcile_prepared: bool = False) -> dict[str, Any]:
+               reconcile_prepared: bool = False,
+               lane_stopper: LaneStopper | None = None) -> dict[str, Any]:
     """Intake one job (``job_key`` or ``job_dir``): see the module docstring. Returns a JSON-serialisable dict
     (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files. ``run_muse_steps=False``
-    leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal).
+    leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal);
+    ``lane_stopper`` replaces the stop-all of Muse lanes run on ``HALT_PENDING_UNWRITTEN`` (tests).
 
     ``reconcile_prepared=True`` (backlog R1, ``lane intake --reconcile-prepared``) is the one audited way to release a job
     that was sent before the lane consulted the broker (D2): its children are all PREPARING at the broker although the
@@ -874,7 +882,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                     "changed": False, "reason": f"job is {job['state']}: nothing to reconcile"}
     if job["state"] != "ADMITTED" and not reopen:   # decided: never re-decide, only finish the post-commit steps
         out = _post_commit(job, store, broker_db, lane_exit_code, settle_broker, afp_root, None, [],
-                           run_muse_steps=run_muse_steps, muse_runner=muse_runner)
+                           run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper)
         return _result(job, store, changed=False, post=out, alarms=[], note="already intaken")
 
     # -- A: the frozen request and the lane's files (no lock) ---------------------------------------------------------
@@ -897,7 +905,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                                     "request_id": k["request_id"], "input_digest": k["input_digest"]},
                               state="AMBIGUOUS", reason="REQUEST_MODIFIED_OR_MISSING") for k in kids]
         return _commit_only_ambiguous(job, store, decisions, lane_exit_code, broker_db, afp_root, settle_broker,
-                                      run_muse_steps, muse_runner)
+                                      run_muse_steps, muse_runner, lane_stopper)
     lane, lane_problem, lane_children = read_lane_result(job_dir, request)
     if reconcile_prepared:
         # never register or settle as spent from a simulated (or unproven) run; everything above was read-only and
@@ -970,7 +978,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     # -- C: post-commit (no lock) -------------------------------------------------------------------------------------
     fresh = store.find_job(job["job_key"]) or job
     post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, lane, decisions,
-                        run_muse_steps=run_muse_steps, muse_runner=muse_runner)
+                        run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper)
     for root in (stage_muse, stage_afp):
         shutil.rmtree(root, ignore_errors=True)
     project_events_safely(store, afp_root, job["film_id"])
@@ -1178,12 +1186,13 @@ def _safe_status(lane: dict[str, Any] | None) -> str | None:
 
 def _commit_only_ambiguous(job: dict[str, Any], store: JobStore, decisions: list[Decision], lane_exit_code: int | None,
                            broker_db: Path, afp_root: Path, settle_broker: bool = True, run_muse_steps: bool = True,
-                           muse_runner: MuseRunner | None = None) -> dict[str, Any]:
+                           muse_runner: MuseRunner | None = None,
+                           lane_stopper: LaneStopper | None = None) -> dict[str, Any]:
     _write_decisions(store, job, decisions, [("REQUEST_MODIFIED_OR_MISSING", job["job_key"])], None, lane_exit_code)
     fresh = store.find_job(job["job_key"]) or job
     # the halt signals (lane exit 4, muse_halt.json, HALT_PUBLICATION_PENDING / HALT_PENDING_UNWRITTEN) apply even when the request is unusable (s7.4)
     post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, None, decisions,
-                        run_muse_steps=run_muse_steps, muse_runner=muse_runner)
+                        run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper)
     project_events_safely(store, afp_root, job["film_id"])
     return _result(job, store, changed=True, post=post,
                    alarms=[{"code": "REQUEST_MODIFIED_OR_MISSING", "detail": job["job_key"]}])
@@ -1195,6 +1204,9 @@ def run_muse_cli(op: str, project: Path, *, timeout_s: float = STEP_TIMEOUT_S) -
     inherited). Returns ``(exit code, last line of output)``; a start failure or timeout is exit code -1."""
     if op == "qc-audit":
         argv = [sys.executable, "-m", "muse_studio.cli", "qc-audit", str(project), "--no-ui-sync"]
+    elif op == "halt-resume":   # ``project`` is the lane's job dir for this op; bounded: intake must not block
+        argv = [sys.executable, "-m", "muse_studio.cli", "halt-resume", "--job-dir", str(project)]
+        timeout_s = min(timeout_s, HALT_RESUME_TIMEOUT_S)
     elif op == "ui-projection":
         argv = [sys.executable, "-c", _UI_SNIPPET, str(project)]
     else:
@@ -1206,6 +1218,27 @@ def run_muse_cli(op: str, project: Path, *, timeout_s: float = STEP_TIMEOUT_S) -
         return -1, f"{type(exc).__name__}: {exc}"[:200]
     tail = [ln for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
     return proc.returncode, (tail[-1] if tail else "")[:200]
+
+
+def run_muse_clear_halt(*, timeout_s: float = CLEAR_HALT_TIMEOUT_S) -> tuple[bool, str]:
+    """AFP ``halt clear`` -> Muse's own ``clear-halt`` in a child process (contract s11 'Clearing'; the Muse writer lock is
+    taken by Muse code, never here). ``(ok, detail)``: ok only for exit 0 and ``{"cleared": ...}``; any start failure,
+    timeout or other exit is not ok (the Muse halt is then reported as still set)."""
+    argv = [sys.executable, "-m", "muse_studio.cli", "clear-halt"]
+    try:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout_s, check=False, env=_child_env())
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"[:200]
+    tail = [ln for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
+    last = (tail[-1] if tail else "")[:200]
+    if proc.returncode != 0:
+        return False, f"muse clear-halt exit {proc.returncode}: {last}"[:240]
+    try:
+        body = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return False, f"muse clear-halt printed no result: {last}"[:240]
+    return (True, "") if isinstance(body, dict) and "cleared" in body else (False, f"muse clear-halt: {last}"[:240])
 
 
 def _claim_step(store: JobStore, job_key: str, col: str, at_col: str) -> str | None:
@@ -1316,6 +1349,76 @@ def _muse_steps(job: dict[str, Any], store: JobStore, runner: MuseRunner) -> dic
 
 
 # ---- phase C: after the commit ---------------------------------------------------------------------------------------
+def _job_event(store: JobStore, job: dict[str, Any], kind: str, state: str = "", reason: str = "",
+               payload: dict[str, Any] | None = None) -> bool:
+    """One event row for the job in its own transaction; False (never raises) when the job DB failed."""
+    try:
+        with store.transaction() as conn:
+            add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind=kind, state=state, reason=reason,
+                      payload=payload or {})
+        return True
+    except Exception:   # noqa: BLE001 - the step is reported in the result and retried by the next intake
+        return False
+
+
+def _stop_lanes(job: dict[str, Any], store: JobStore, stopper: LaneStopper | None) -> Any:
+    """Stop every running Muse lane once per job (``LANES_TERMINATED`` is the record; a failure is an ALARM and the next
+    intake tries again). Runs with no AFP lock held."""
+    key = job["job_key"]
+    try:
+        if any(e["kind"] == "LANES_TERMINATED" for e in store.events(job_key=key)):
+            return "ALREADY_TERMINATED"
+    except Exception as exc:   # noqa: BLE001
+        return {"error": f"events unreadable: {type(exc).__name__}: {exc}"[:200]}
+    reason = f"HALT_PENDING_UNWRITTEN on {job['account_id']} (job {job['job_dir']})"
+    try:
+        res = (stopper or stop_all_muse_lanes)(reason)
+    except Exception as exc:   # noqa: BLE001 - a stopper bug is a failed stop, not a crashed intake
+        res = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+    res = res if isinstance(res, dict) else {"error": "lane stopper returned no result"}
+    matched, killed = list(res.get("matched") or []), list(res.get("killed") or [])
+    failed, error = list(res.get("failed") or []), str(res.get("error") or "")
+    summary = {"matched": len(matched), "killed": len(killed), "failed": failed[:10], "error": error[:200]}
+    if failed or error:
+        _job_event(store, job, "ALARM", "LANE_STOP_FAILED",
+                   f"stop-all of Muse lanes: matched {len(matched)}, killed {len(killed)}, failed {len(failed)}"
+                   + (f", error {error}" if error else ""), summary)
+    elif not _job_event(store, job, "LANES_TERMINATED", "", f"Muse lanes stopped ({len(killed)} of {len(matched)})",
+                        summary):
+        summary["error"] = "LANES_TERMINATED event not recorded"
+    return summary
+
+
+def _resume_muse_halt(job: dict[str, Any], store: JobStore, runner: MuseRunner) -> str:
+    """Publish the Muse halt the lane could not (Muse's ``halt-resume`` in a child process; no lock is held here).
+    Idempotent: a Muse halt file that exists already is left alone. Failure is an ALARM, never an exception."""
+    from film_pipeline.production.halt import muse_halt_path, read_muse_halt
+    try:
+        configured = muse_halt_path() is not None
+    except Exception:   # noqa: BLE001 - a path that cannot be resolved is as good as not configured
+        configured = False
+    if not configured:
+        _job_event(store, job, "ALARM", "HALT_RESUME_FAILED", "MUSE_HALT_FILE is not configured: the Muse halt cannot "
+                   "be resumed from here; the Owner publishes it")
+        return "NOT_CONFIGURED"
+    if read_muse_halt() is not None:
+        return "ALREADY_HALTED"
+    try:
+        code, tail = runner("halt-resume", Path(job["job_dir_path"]))
+    except Exception as exc:   # noqa: BLE001 - a runner bug is a failed resume, not a crashed intake
+        code, tail = -1, f"{type(exc).__name__}: {exc}"[:200]
+    if code == 0:
+        try:
+            state = str(json.loads(tail).get("halt_publication") or tail)
+        except (ValueError, AttributeError):
+            state = tail
+        state = state[:40]
+        _job_event(store, job, "HALT_PUBLICATION_RESUMED", state, "Muse halt published by intake")
+        return state
+    _job_event(store, job, "ALARM", "HALT_RESUME_FAILED", f"halt-resume exit {code}: {tail}")
+    return "FAILED"
+
+
 def _halt_signals(job: dict[str, Any], lane: dict[str, Any] | None, lane_exit_code: int | None) -> list[str]:
     why: list[str] = []
     if lane_exit_code == 4:
@@ -1329,7 +1432,7 @@ def _halt_signals(job: dict[str, Any], lane: dict[str, Any] | None, lane_exit_co
 
 def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exit_code: int | None, settle_broker: bool,
                  afp_root: Path, lane: dict[str, Any] | None, decisions: list[Decision], *, run_muse_steps: bool = True,
-                 muse_runner: MuseRunner | None = None) -> dict[str, Any]:
+                 muse_runner: MuseRunner | None = None, lane_stopper: LaneStopper | None = None) -> dict[str, Any]:
     """The steps after the job DB commit; each is retried by a later intake until it is recorded done."""
     post: dict[str, Any] = {}
     if lane is None:
@@ -1351,13 +1454,21 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
                 if (lane or {}).get("halt_publication") in HALT_NOT_PUBLISHED:
                     add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind="ALARM",
                               state=f"MUSE_{lane['halt_publication']}",
-                              reason="the Muse halt is not published; resume it (S2-lite does not) and tell the Owner")
+                              reason="the lane could not publish the Muse halt; intake resumes the publication; "
+                                     "the Owner reviews the pending halt")
             post["halt_set"] = True
         except Exception as exc:   # a halt that could not be set is loud, and retried by the next intake
             post["halt_set"] = False
             post["halt_error"] = f"{type(exc).__name__}: {exc}"[:200]
     elif why:
         post["halt_set"] = True
+    pub = (lane or {}).get("halt_publication")
+    if pub == HALT_PENDING_UNWRITTEN:
+        # supervisor stop-all (s11 'Accepted residual'): the AFP halt above refuses new lane starts; stop the running ones
+        post["lanes_stopped"] = _stop_lanes(job, store, lane_stopper)
+    if pub in HALT_NOT_PUBLISHED and run_muse_steps:
+        # s7.4 / s11 step 4: Muse code publishes the halt in a child process, with no AFP lock held here
+        post["halt_resume"] = _resume_muse_halt(job, store, muse_runner or run_muse_cli)
     if settle_broker and not job["broker_settled"] and job["state"] != "ADMITTED":
         kids = [c for c in store.children(job["job_key"]) if c["state"] in ("REGISTERED", "FAILED_TERMINAL")]
         info = read_broker_children(broker_db, job["lease_key"], [c["child_key"] for c in kids])
