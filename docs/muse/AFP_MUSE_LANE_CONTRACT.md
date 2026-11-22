@@ -440,9 +440,9 @@ dirs, one per destination volume.
 3. **QC and projection.** `qc-audit` runs on the film project (D4). Then intake runs the UI projection once
    (`sync_project_to_web_ui` on the film project); this is the only projection writer in lane mode.
 4. **Halt.** If the lane exited 4, or the job dir holds `muse_halt.json`, or `lane_result.json` says
-   `halt_publication: PENDING`:
+   `halt_publication: HALT_PUBLICATION_PENDING`:
    - intake sets the AFP halt;
-   - for PENDING, intake also resumes the Muse halt publication under the halt-file lock (§11). The machine-wide
+   - for HALT_PUBLICATION_PENDING, intake also resumes the Muse halt publication under the halt-file lock (§11). The machine-wide
      pending-stop marker keeps every lane stopped meanwhile.
 
 ## 8. Output files (EXISTS unless marked)
@@ -450,7 +450,7 @@ dirs, one per destination volume.
 **`lane_result.json`** (**NEW**; stdout only today) — job dir
 - `status`: COMPLETED / HALTED / BLOCKED_NO_ACCOUNTS / NEEDS_LOGIN / STALE_INPUT / REFUSED / other.
 - `muse_tag`, `muse_commit` (values: in-repo runtime tag and repo commit, v8.1), `runtime_manifest_sha256` (**NEW (Round A)**), `incarnation_id` (an audit field; it grants nothing without the token), and
-  `halt_publication`: `PUBLISHED` / `PENDING` / null.
+  `halt_publication`: `PUBLISHED` / `HALT_PUBLICATION_PENDING` / `HALT_PENDING_UNWRITTEN` / null.
 - `children[{slot_id, child_key, request_id, custody, reason, evidence}]`, where `custody` ∈ NOT_SENT_PROVEN /
   RESULT / FAILED_TERMINAL / AMBIGUOUS.
 - Today's keys (`parallel_pool_engine.py` ~:1380-1413): `passed_count`, `remaining_shot_ids`,
@@ -688,7 +688,7 @@ is `HALT_PUBLICATION_PENDING`:
      the halt-file lock; an unreadable dir also refuses.
 3. It keeps retrying the locked publication with backoff. On success it publishes, calls broker `halt` and exits 4
    with `halt_publication: PUBLISHED`. The pending marker stays.
-4. After 15 min without success, it exits 4 with `halt_publication: PENDING`. Intake (§7.4) or the supervisor
+4. After 15 min without success, it exits 4 with `halt_publication: HALT_PUBLICATION_PENDING`. Intake (§7.4) or the supervisor
    resumes the locked publication and reports the pending halt to the Owner; the marker keeps every gate refusing
    meanwhile.
 
