@@ -47,7 +47,10 @@
 - Tag `studio-rt-20261122-5` (annotated, local only) = feae52b0. Runtime build log:
   `C:ilm-work\_pilot_lane_20261122\_pilot_logs
 _build_rt5.log`.
-  Pilot run 2 → rb-pilot, after `runtime check` passes.
+  Built OK: manifest sha256 `ec2ff330321b589aa4bd1943a1107e2b91b29a0e2b15b02b173fce8ccfd16487`, commit feae52b0,
+  browsers copied from -4 (rev 1255); `runtime check` ok, 0 errors.
+  Pilot run 2 handed to rb-pilot `local_68cd163e`: tag -5, new wave, S01-S03, logs `_pilot_logs_*` onward;
+  rb-pilot reports and STOPS. The coordinator then reviews the takes.
 - Backlog:
   - (b) `afp-film new` leaves `04_shots.json` = `{}`, so `broker acquire` fails FILM_BUDGET_UNAVAILABLE (KeyError
     'shots').
