@@ -511,17 +511,21 @@ def _lane_refused_before_ledger(ctx: Context, lane_entry: dict[str, Any] | None,
     return code
 
 
-def _simulation_evidence(ctx: Context) -> str:
-    """Why this run looks simulated (``""`` = no sign): the lane result's ``simulate`` is not exactly False, or the batch's
-    ``render_fingerprints.json`` sidecar (written by the engine for every lane send) says ``simulate`` true."""
-    if not isinstance(ctx.lane, dict) or ctx.lane.get("simulate") is not False:
+def _simulation_evidence(lane: Any, sidecars: list[Path]) -> str:
+    """Why a run looks simulated (``""`` = no sign): the lane result's ``simulate`` is not exactly False, or a
+    ``render_fingerprints.json`` sidecar (written by the engine for every lane send) says ``simulate`` true. An absent
+    sidecar is no evidence; one that exists but cannot be read is (fail closed: a reconcile settles real spend)."""
+    if not isinstance(lane, dict) or lane.get("simulate") is not False:
         return "lane result is not an explicit real run (simulate is not false)"
-    try:
-        side = _read_json(ctx.evidence.batch_dir / "render_fingerprints.json")
-    except (OSError, ValueError):
-        return ""
-    if isinstance(side, dict) and side.get("simulate"):
-        return "render_fingerprints.json marks the batch as simulated"
+    for path in sidecars:
+        if not path.exists():
+            continue
+        try:
+            side = _read_json(path)
+        except (OSError, ValueError):
+            return f"{path.name} exists but cannot be read"
+        if isinstance(side, dict) and side.get("simulate"):
+            return f"{path.name} marks the batch as simulated"
     return ""
 
 
@@ -579,8 +583,9 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         # backlog R1 (a send made before the lane consulted the broker, D2): only a PREPARING child with an exact RESULT,
         # its files and a PENDING_SEND film-ledger attempt may continue into the normal evidence checks below; anything
         # else is refused (never settle-not-sent, never a FAILED_TERMINAL, never a closed or submitting child)
+        sim = _simulation_evidence(ctx.lane, [ctx.evidence.batch_dir / "render_fingerprints.json"])
         why = ("broker child is not PREPARING" if not (bro["phase"] == "PREPARING" and not final) else
-               _simulation_evidence(ctx) if _simulation_evidence(ctx) else
+               sim if sim else
                "lane custody is not RESULT" if custody != "RESULT" else
                "no clip or receipt on disk" if not has_files else
                "no film-ledger attempt" if attempt is None else
@@ -874,6 +879,10 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     kids = store.children(job["job_key"])
     if not isinstance(request, dict) or not request_ok or request.get("batch_id") != job["job_dir"] \
             or [s.get("slot_id") for s in request.get("slots", [])] != [k["slot_id"] for k in kids]:
+        if reconcile_prepared:   # a reconcile never takes the writing REQUEST_MODIFIED_OR_MISSING branch
+            return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False, "reason": "batch_request.json is missing, unreadable, modified (sha256) or does "
+                                                "not match the job's batch and slots: nothing to reconcile"}
         decisions = [Decision(slot={"slot_id": k["slot_id"], "child_key": k["child_key"], "shot_id": k["shot_id"],
                                     "shot_version": k["shot_version"], "take_index": k["take_index"],
                                     "request_id": k["request_id"], "input_digest": k["input_digest"]},
@@ -881,11 +890,14 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         return _commit_only_ambiguous(job, store, decisions, lane_exit_code, broker_db, afp_root, settle_broker,
                                       run_muse_steps, muse_runner)
     lane, lane_problem, lane_children = read_lane_result(job_dir, request)
-    if reconcile_prepared and (lane is None or lane.get("simulate") is not False):
-        # never register or settle as spent from a simulated (or unproven) run; everything above was read-only
-        return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
-                "changed": False, "reason": "a reconcile needs a lane result that says simulate=false "
-                                            + (f"({lane_problem})" if lane is None else "(a simulated or unmarked run)")}
+    if reconcile_prepared:
+        # never register or settle as spent from a simulated (or unproven) run; everything above was read-only and
+        # nothing below (discover, staging) has run yet
+        sim = _simulation_evidence(lane, [job_dir / "BATCHES_V2" / request["batch_id"] / "render_fingerprints.json",
+                                          job_dir / "render_fingerprints.json"])
+        if sim:
+            return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False, "reason": "a reconcile needs a real run: " + (lane_problem or sim)}
     ev = discover(job_dir, request)
     stage_muse = muse_film / ".staging" / job["job_dir"]
     stage_afp = afp_root / ".staging" / job["job_dir"]

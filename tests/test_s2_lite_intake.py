@@ -1225,14 +1225,65 @@ def test_reconcile_refuses_a_missing_lane_result_before_any_write(tmp_path):
     assert _frozen(w) == before and _audit_rows(w) == []
 
 
-def test_reconcile_refuses_a_child_with_a_simulation_sidecar_even_if_the_lane_says_real(tmp_path):
+def _staging_dirs(w):
+    return [w.muse / ".staging" / w.job["job_dir"], w.film / ".staging" / w.job["job_dir"]]
+
+
+def _tree(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("where", ["batch", "job"])
+def test_reconcile_refuses_a_simulation_sidecar_before_touching_staging(tmp_path, where):
     w = _d2_world(tmp_path, n=1)                               # lane result says simulate=false ...
-    (w.batch_dir() / "render_fingerprints.json").write_text(   # ... but the engine's own batch sidecar says simulated
-        json.dumps({"batch_id": w.request["batch_id"], "take": 1, "simulate": True, "shots": {}}), encoding="utf-8")
-    before = _frozen(w)
+    side = (w.batch_dir() if where == "batch" else w.job_dir) / "render_fingerprints.json"
+    side.write_text(json.dumps({"batch_id": w.request["batch_id"], "take": 1, "simulate": True, "shots": {}}),
+                    encoding="utf-8")                          # ... but the engine's own sidecar says simulated
+    for root in _staging_dirs(w):
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "old_copy.bin").write_bytes(b"keep me")
+    staged = [_tree(r) for r in _staging_dirs(w)]
+    before, events = _frozen(w), w.store.events(job_key=w.job["job_key"])
     out = intake(w, reconcile_prepared=True)
-    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
-    assert _frozen(w) == before and take_files(w) == [] and _audit_rows(w) == []
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and out["changed"] is False, out
+    assert [_tree(r) for r in _staging_dirs(w)] == staged      # byte-identical: no rmtree, no re-stage
+    assert _frozen(w) == before and w.store.events(job_key=w.job["job_key"]) == events
+    assert take_files(w) == [] and _audit_rows(w) == []
+
+
+def test_reconcile_child_level_check_is_a_second_line(tmp_path):
+    from film_pipeline.agentic import lane_intake as LI
+    w = _d2_world(tmp_path, n=1)
+    (w.batch_dir() / "render_fingerprints.json").write_text(json.dumps({"simulate": True}), encoding="utf-8")
+    assert LI._simulation_evidence({"simulate": False}, [w.batch_dir() / "render_fingerprints.json"])
+    assert not LI._simulation_evidence({"simulate": False}, [w.batch_dir() / "no_such.json"])
+    (w.batch_dir() / "render_fingerprints.json").write_text("{not json", encoding="utf-8")   # exists, unreadable
+    assert "cannot be read" in LI._simulation_evidence({"simulate": False}, [w.batch_dir() / "render_fingerprints.json"])
+    assert not LI._simulation_evidence({"simulate": False}, [w.batch_dir() / "no_such.json"])
+    out = intake(w, reconcile_prepared=True)                   # fail closed at the job level too
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and out["changed"] is False, out
+
+
+@pytest.mark.parametrize("break_request", ["missing", "hash_mismatch"])
+def test_reconcile_with_a_broken_request_is_write_free_but_normal_intake_still_holds(tmp_path, break_request):
+    w = make_world(tmp_path, n=1)
+    w.write_ledger([w.good_slot(0, "PENDING_SEND")])
+    w.write_lane_result([w.lane_child(0)], simulate=False)
+    req = w.job_dir / "batch_request.json"
+    if break_request == "missing":
+        req.unlink()
+    else:
+        req.write_text(req.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    jk = w.job["job_key"]
+    before, events, job = _frozen(w), w.store.events(job_key=jk), w.store.find_job(jk)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and out["changed"] is False, out
+    assert "batch_request.json" in out["reason"]
+    assert _frozen(w) == before and w.store.events(job_key=jk) == events and w.store.find_job(jk) == job
+    assert w.child_row(0)["final"] == 0 and w.child_row(0)["phase"] == "PREPARING" and _audit_rows(w) == []
+    normal = intake(w)                                         # normal intake keeps the writing ambiguous branch
+    assert normal["state"] == "AMBIGUOUS", normal
+    assert "REQUEST_MODIFIED_OR_MISSING" in {r for _s, r in states(w).values()}
 
 
 def test_reconcile_is_idempotent_a_second_run_changes_nothing(tmp_path):
