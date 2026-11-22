@@ -23,7 +23,24 @@
   - H1 mitigation: no compile, repair or keyframe command while the lane is outstanding.
   - Why this film: `BLACK_PILOT_P0_20261120` is not generation-ready (0/171 keyframes), and BIKER is a production
     film.
-- Next: A6-fix3 commit + merge into `studio/round-b` → B5 → B3 → B6 (executor) → B7 (coordinator).
+- **Pilot run 1 (tag -4): NOTHING SENT.**
+  - The lane REFUSED all three slots with `REQUEST_INVALID: muse_commit must be a non-empty string`. Logs:
+    `C:\film-work\_pilot_lane_20261122\_pilot_logs\`, job 55130af07356.
+  - Root cause: AFP `lane_jobs.build_batch_request` never writes `muse_commit` or `runtime_manifest_sha256` (contract
+    §5, NEW Round A), but the producer requires them. The tests built requests directly, so the gap was never caught.
+  - Halt OWNER_PAUSE cleared (record_equal True); the Muse halt is absent now.
+  - Lease L-pilot1 was left ACTIVE with 3 PREPARING children; rb-pilot is settling them with `settle-not-sent`.
+- **Fix in progress (rb-pilot, `studio/round-b`):**
+  - prepare resolves the runtime identity from `<runtime_root>/<tag>.runtime_manifest.json` (+ sidecar sha);
+    callers cannot supply it;
+  - the identity goes into the request, the frozen digest and the job record;
+  - a test proves the prepare output passes producer `validate_lane_request` + `check_runtime`.
+  After the coordinator reviews the diff: cut tag `studio-rt-20261122-5`, then pilot run 2 (same film, S01-S03).
+- Backlog:
+  - (b) `afp-film new` leaves `04_shots.json` = `{}`, so `broker acquire` fails FILM_BUDGET_UNAVAILABLE (KeyError
+    'shots').
+  - AFP `halt clear` does not run the Muse clear.
+- Next: review fix → tag -5 → pilot run 2 → B5 → B3 → B6 (executor) → B7 (coordinator).
 
 # 2026-11-22 (late) — ONE coordinator; Round B at A6; pilot film = farmer
 
