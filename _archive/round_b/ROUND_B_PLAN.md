@@ -307,3 +307,27 @@ and in the repeat full run. Possible flake, cause not found; watch it.
 - A5 (lane restrictions, no auto-login, `--ui-sync`, write-set) and A6 not started.
 
 **Wiring needed / intake findings:** none.
+
+## 8. Checkpoint A5 (executor) - 2026-11-22
+
+Commits: A5.1 `9b1146ad`, A5.2 `8807aafb`, A5.3 `e46ab34f` (halt publication names, contract s11) + `7566f01a`
+(broker_halt on the non-lane HALTED exit path). All on `studio/round-b`.
+
+- **A5.1** durable `ineligible_reason` mark (DESIGN_CHANGED / SHOT_REMOVED) in the job-dir ledger; intake holds marked
+  slots AMBIGUOUS. Same-process marked slots are downgraded to AMBIGUOUS.
+- **A5.2** lane restrictions: no implicit login (`NEEDS_LOGIN`, exit 1), `--ui-sync` is an explicit no-op flag that lane
+  mode refuses, write-set snapshot test, `accounts.json` untouched test. The engine hook is lane-side (the TL pointer was
+  the non-lane path).
+- **A5.3** the lane reports `HALT_PUBLICATION_PENDING` / `HALT_PENDING_UNWRITTEN` (names intake recognises) plus
+  `broker_halt` (OK / BROKER_HALT_FAILED / null, informational). A real halted lane_result drives the real intake ALARM
+  `MUSE_<name>` (test in `tests/test_round_a_lane.py`). `pool_runner._halt_publication` and `cli videos` also record
+  `broker_halt`. Contract s8 and s11 (lock order, intake names) updated.
+
+**Tests (offline, targeted):** 14-file set (7 in `tests/`, 7 in `src/muse_studio/tests/`) = 376 passed, 0 failed
+(8 min). `test_a_two_lanes_parallel` flaked once earlier (exit 0,1; not reproduced in later runs).
+
+**Open / known nits:**
+- `send_halt.notify_broker` keeps `kind="CAPTCHA"`: `halt_info()` carries no block kind, so there is none to pass.
+- The PUBLISHED lane case is not run end to end (`notify_broker` would call the real broker bridge); only the two
+  not-published names use a real lane run.
+- A6 not started.
