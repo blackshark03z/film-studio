@@ -354,3 +354,25 @@ output reused; run side `5e3abf86` on a fresh fixture copy: `B14_PARITY_OK: 21 c
 
 **Open:** symlink tests cannot run on this Windows box (skipped); leftover scratch `C:14` (~470 MB, `fx_*`, `data_*`,
 `afp_*`, `dump*`), delete not done (a recursive delete of the whole dir was denied).
+
+## 10. Checkpoint A6-fix2 (executor) - 2026-11-22
+
+Codex round 2 left two partial items; one commit each, each with a test that failed before the fix:
+- **M5b** `cfaed86f`: in `lane_producer.classify_children` the per-slot receipt guard now precedes both terminal-failure
+  branches (a "shots" entry with a failed status, and "failed_shots"). Without a `<slot_id>_receipt.json` -> AMBIGUOUS
+  `RECEIPT_MISSING`; with one -> `FAILED_TERMINAL` as before. Lane and intake now agree.
+- **H1 TOCTOU (a)** `07d213d9`: `lane_intake._commit` re-runs the design check (same shared `design_check` function, via the
+  child process) under `film_lock` + film-ledger lock, right before `register_take`. Changed / removed ->
+  `SLOT_INELIGIBLE_DESIGN_CHANGED` / `SLOT_INELIGIBLE_SHOT_REMOVED`; unreadable -> `DESIGN_UNREADABLE`; nothing registered
+  or settled. Test: a checker that moves the design on its 2nd call (redesign / remove / unreadable).
+- **H1 (b) BACKLOGGED, not done** (invasive). The Muse design writers: `screenplay_compiler` (plain `write_text` of
+  `shots_manifest.json`), `PromptRepairAgent` rewrites in `parallel_pool_engine` (2 sites) and `autoprod_orchestrator`, and
+  the keyframe composer. They serialise on `.autoprod.lock` in the Muse project dir, not `.film_ledger.lock`, and
+  `muse_studio` does not import `film_pipeline` (the lock primitive lives there). More than one writer plus a lock-order
+  question -> residual window written into contract s10 #6.
+
+**Backlog:** make every design writer take the film-ledger lock innermost (move or duplicate the lock primitive into
+`muse_studio`, fix the order `.autoprod.lock` -> film lock -> ledger lock, test with a writer racing intake).
+
+**B14 rerun: no.** Only lane-only code changed (`lane_intake`, `lane_producer.classify_children`); no non-lane path
+(`_render_fingerprint`, compile, pool engine) was touched in A6-fix2.

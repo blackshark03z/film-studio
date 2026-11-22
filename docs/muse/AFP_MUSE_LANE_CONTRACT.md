@@ -594,6 +594,15 @@ otherwise.
     be read, or a check that cannot run, → AMBIGUOUS `DESIGN_UNREADABLE` (fail closed; unlike the lane, intake is about
     to register a take, so an unreadable design cannot be taken as "unchanged"). Nothing is registered, settled or
     fenced.
+    The check runs twice: once before the film locks (cheap early exit) and again inside `_commit`, under `film_lock` +
+    the film-ledger lock, immediately before `register_take` (a redesign that lands while intake waits for the locks is
+    caught by the second run).
+  - **Residual window (known, backlogged):** the Muse design writers do not take the film-ledger lock, so a redesign
+    that lands between the under-lock re-check and `register_take` (milliseconds, one child process call) is not
+    excluded. The writers are `screenplay_compiler` (`shots_manifest.json`, plain write), `PromptRepairAgent` rewrites in
+    `parallel_pool_engine` (two sites) and `autoprod_orchestrator`, and the keyframe composer; they serialise on
+    `.autoprod.lock` in the Muse project dir, not on `.film_ledger.lock`, and `muse_studio` does not import
+    `film_pipeline`. Closing it needs all of them to take the film-ledger lock innermost (ROUND_B_PLAN s10 backlog).
   - A new shot version is a different take identity and is not blocked by it.
   - The account stays HELD until the broker reconciles the old child.
 - **#7: per-child RESULT (Round A).**
