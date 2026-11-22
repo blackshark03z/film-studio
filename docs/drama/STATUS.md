@@ -73,15 +73,42 @@
   - `intake_job` only decides ADMITTED jobs.
   - Decision: S01-S03 stay AMBIGUOUS/held (correct by design). Pilot run 2 re-runs on 3 OTHER silent shots of the
     same copy, tag -5, new wave; logs `_pilot_logs\15_*`. 0bcbe2ec gets a Codex review in B7.
-  - Pilot run 2b LIVE: S15, S16, S20; job `5b7651c5547e`, lease `L-pilot2b`; preflight clean, prepare OK, lane
-    running (rb-pilot waits for it, then intake).
+  - **Pilot run 2b (tag -5): SENT, real spend, custody AMBIGUOUS.** S15, S16, S20; job `5b7651c5547e`, lease
+    `L-pilot2b` still ACTIVE (epoch 1), NOT settled. Logs `_pilot_logs\16_*` (lane), `17_intake.json`,
+    `18_broker_status.json`, contact sheet `19_takes_sheet.jpg`.
+    - 3 real clips, 5 s, 1280x720, 24 fps, in `jobs\5b7651c5547e\BATCHES_V2\5b7651c5547e\verified_clips\`:
+      shot_01 = S15 (sha 4a2aa3d6…1e17), shot_02 = S16 (8fe7e0dd…aeb8), shot_03 = S20 (39181965…39c5).
+      Each `shot_0N_receipt.json` carries the exact batch_id, slot_id, request_id, and a sha256 equal to the clip.
+    - Lane exit 1, INCOMPLETE / SLOTS_NOT_ALL_RESULT, every child AMBIGUOUS (DESIGN_CHANGED, "unknown slot(s) in the
+      result: shot_01..03"). Intake: AMBIGUOUS CHILD_PREPARING_WITH_EVIDENCE; the film ledger keeps 3 PENDING_SEND;
+      no take imported. rb-pilot correctly did NOT settle-not-sent.
+    - **Defect D1 (clip names):** `batch_packager.py` ~L323 relay message hard-codes "name outputs shot_01.mp4 ..
+      shot_NN.mp4" (and relay_batch.txt step 3 gives the same example). The Muse VM agent obeyed the chat message, so
+      files are index-named although the manifest says `expected_output` S15.mp4. `classify_children`
+      (`lane_producer.py` ~L432) then sees unknown stems → AMBIGUOUS. Tests missed it: every fixture uses slot ids
+      shaped `shot_NN`. Stage that missed it: the producer relay text + fixtures.
+    - **Defect D2 (CRITICAL, broker gate bypassed):** the lane never calls the AFP broker. `broker_bridge.check`
+      / `mark` have no caller in `src` (only `lane record-attempt` runs before Enter, `parallel_pool_engine.py`
+      ~L1732). The lease token is read from stdin and used only to scrub output. So `check_before_enter` (contract
+      §11: atomic CHECK_GO, halt/epoch/stop-signal gate) never ran and the broker children stay PREPARING after a
+      real send. Only the Muse-side `_send_allowed` guard ran. Stage that missed it: A-steps wired the bridge but
+      no test asserts "no Enter without CHECK_GO"; the pilot was the first real lane send.
+    - **Security note:** rb-pilot's read-only DB query printed the stored lease_token of L-pilot2b in its
+      transcript. Local-only token; treat it as exposed; it is moot once L-pilot2b is settled/closed.
+    - Decision (coordinator): **no lane real sends until D1+D2 are fixed and tag -6 is cut.** L-pilot2b stays
+      ACTIVE/HELD (spend is real; never settle-not-sent). Fix brief to rb-pilot:
+      (F1) relay text names each `<slot_id>.mp4` exactly; (F2) classifier maps a clip whose stem differs from its
+      slot only through one exact receipt (batch_id + slot_id + request_id + sha256 == clip), else AMBIGUOUS;
+      (F3) wire `broker check` before Enter and `mark` after, per contract §11; no Enter without CHECK_GO;
+      (F4) a narrow, audited reconcile for job 5b7651c5547e (re-classify from disk, no send; register the 3 RESULTs
+      and settle the lease as spent). Coordinator reviews + Codex, then tag -6, reconcile, creative review.
 - Backlog:
   - (R1) no reconcile path for an AMBIGUOUS lane job (intake_job only decides ADMITTED). (R2) a pre-trust
     producer refusal leaves only stdout evidence; persist it so intake can prove NOT_SENT. Then release 55130af07356.
   - (b) `afp-film new` leaves `04_shots.json` = `{}`, so `broker acquire` fails FILM_BUDGET_UNAVAILABLE (KeyError
     'shots').
   - AFP `halt clear` does not run the Muse clear.
-- Next: pilot run 2 on other shots (tag -5) → review takes → B5 → B3 → B6 (executor) → B7 (coordinator).
+- Next: rb-pilot F1-F4 → review + Codex → tag -6 → reconcile 5b7651c5547e → creative review of S15/S16/S20 → B5 → B3 → B6 (executor) → B7 (coordinator).
 
 # 2026-11-22 (late) — ONE coordinator; Round B at A6; pilot film = farmer
 
