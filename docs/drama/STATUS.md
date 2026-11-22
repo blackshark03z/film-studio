@@ -1,3 +1,46 @@
+# 2026-11-22 — HANDOFF for Claude account switch (AFP coordinator)
+
+**Resume here.** The merge (AFP + Muse into one Film Studio) is the only work. Real Muse sends are Owner-allowed
+(next entry). Nothing else runs until B7 is merged: no N1, S5 or P1, and no production films.
+
+**Who does what.**
+- This AFP coordinator session (title "Kiểm tra trạng thái") oversees, checks results, merges to the main line,
+  pushes and talks to the Owner.
+- The Muse TL session "Tech Lead" (cwd `D:\Muse`, id `local_e75f8a13-ed53-45ca-815c-88ea13a3670e`) runs Round B and
+  its executors. Message it with SendMessage to "Tech Lead". It writes its own handoff in `D:\Muse`.
+- Executors, started by the Muse TL: "Round B phase A executor (wt-round-b)" does A4; a B4 executor works in
+  `wt-round-b4`.
+
+**Branches and worktrees at handoff.** Tips may move with the WIP checkpoint commits asked of the Muse TL.
+- Main line `feature/drama-preprod-p0` in `D:\AI FILM MAKER\AFP-stable`, pushed. Origin must stay PRIVATE.
+- `studio/round-b` in `wt-round-b`, at a56cb130.
+  - A4 WIP in batch_packager, headless_muse_client, parallel_pool_engine and pool_runner.
+  - `_archive/round_b/ROUND_B_PLAN.md` is the Round B plan.
+- `studio/round-b4` in `wt-round-b4`, from a56cb130: the B4 halt bridge.
+  - It owns send_halt, lane_intake, the bridge halt verb and `test_round_b_halt*.py`.
+  - A4 must not touch those files.
+- `studio/round-b-par` in `wt-round-b2` is fully merged into round-b. Its worktree can be removed.
+- Runtime tags `studio-rt-20261122-1` and `-2`: never move or reuse them.
+
+**Agreed order.**
+1. A4. Its blocker is fixed in lane_ledger.py: record_attempts writes result_eligible:true.
+2. A5.
+3. A6 checkpoint: targeted suites, B14 parity and Codex. No full suite.
+4. New runtime tag.
+5. REAL lane pilot: 1 batch, 2-3 shots, on the account with the most quota.
+6. B3, then B5 wiring. B4 runs in parallel and is merged into round-b before the checkpoint.
+7. B6.
+8. B7: one full suite, new tag, drills, report, close M4 and M5.
+9. Merge to the main line and push. After that, the lane is the production route.
+
+The Muse TL sends a one-line note at A6 and at the pilot result. Check the real result before reporting it.
+
+**Owner-facing.**
+- Report when Muse quota or usable accounts run out. On 2026-11-21, 4 accounts were READY with weekly quota
+  8 / 90 / 100 / 100 %.
+- After the account switch the Owner may need to run `C:\Users\ADMIN\.claude\bin\shared-sessions\link-accounts.ps1`
+  so the old sessions show up.
+
 # 2026-11-22 — Owner go-live for Muse real sends; Round B re-planned for speed
 
 **Owner decision (verbatim, recorded in `docs/production/OWNER_POLICY.md` Video provider item 4):** "Với muse mình
