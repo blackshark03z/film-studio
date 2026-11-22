@@ -58,6 +58,7 @@ SCHEMA_VERSION = 5
 DB_FILENAME = "lease_pool.sqlite3"
 UNCERTAIN = "QUARANTINED_PENDING_RECONCILE"
 _HELD = ("ACTIVE", UNCERTAIN)
+RECONCILE_ACTIONS = ("RECONCILE_RESULT",)
 UNITS = ("credits", "VND", "USD", "muse_requests")
 JOB_KINDS = ("video", "stills")
 DEFAULT_SLOTS = {"flow": {"video": 1, "stills": 1}, "muse": {"video": 6, "stills": 4}}
@@ -1514,14 +1515,24 @@ class Broker:
             return dict(conn.execute("SELECT * FROM leases WHERE lease_key = ?", (lease_key,)).fetchone())
 
     def settle_child(self, lease_key: str, *, spent: float, child_key: str | None = None, note: str = "",
-                     cooldown_s: float | None = None, now: float | None = None) -> dict[str, Any]:
+                     cooldown_s: float | None = None, now: float | None = None, audit_action: str = "",
+                     evidence: str = "") -> dict[str, Any]:
         """The reconcile path (no token): give held/open children their resolved outcome. Call it only once the
-        child's receipt is resolved (``production.leases.settle_take`` checks that)."""
+        child's receipt is resolved (``production.leases.settle_take`` checks that). ``audit_action`` (only
+        ``RECONCILE_RESULT``: AFP lane intake registered an exact RESULT whose broker child never left PREPARING) adds
+        one ``child_audit`` row per child closed, with ``evidence``, in the same transaction; the audit action needs
+        evidence and a child key."""
         _check_spent(spent)
+        if audit_action and audit_action not in RECONCILE_ACTIONS:
+            raise ValueError(f"audit_action must be one of {RECONCILE_ACTIONS}")
+        if audit_action and not (evidence.strip() and child_key):
+            raise ValueError(f"{audit_action} needs a child key and its evidence")
         ts = float(time.time() if now is None else now)
         with closing(self._connect()) as conn, self._tx(conn):
             lease, children = self._lease_and_child(conn, lease_key, None, child_key)
             for i, child in enumerate(children):
+                if audit_action:
+                    self._audit(conn, lease_key, child["child_key"], audit_action, reason=evidence)
                 self._close_child(conn, lease, child, "SETTLED", float(spent) if i == 0 else 0.0, ts,
                                   cooldown=cooldown_s, note=note or "settled")
             self._settle_batch(conn, lease_key, ts, cooldown_s, note or "settled")

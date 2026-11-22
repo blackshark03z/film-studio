@@ -77,3 +77,29 @@ def test_intake_exit_codes_ok_then_attention(tmp_path, capsys, monkeypatch):
     code, out = run(capsys, "lane", "intake", "--job", w2.job["job_key"], "--jobs-db", str(tmp_path / "second" / "jobs.sqlite3"),
                     "--broker-db", str(w2.broker.db_path), "--no-broker-settle")   # no lane files: held
     assert code == 1 and out["state"] == "AMBIGUOUS" and out["attention"]
+
+
+def test_intake_reconcile_prepared_flag_is_passed_through(tmp_path, capsys, monkeypatch):
+    w = make_world(tmp_path, n=1)
+    calls: list[str] = []
+    _fake_muse(w, monkeypatch, calls)
+    db, bdb = str(tmp_path / "jobs.sqlite3"), str(w.broker.db_path)
+    w.write_ledger([w.good_slot(0, "PENDING_SEND")])             # D2: sent, but the broker child never left PREPARING
+    w.write_lane_result([w.lane_child(0)])
+    code, held = run(capsys, "lane", "intake", "--job", w.job["job_key"], "--jobs-db", db, "--broker-db", bdb)
+    assert code == 1 and held["state"] == "AMBIGUOUS"
+    seen = {}
+    real = LI.intake_job
+
+    def spy(*a, **kw):
+        seen.update(kw)
+        return real(*a, **kw)
+    monkeypatch.setattr(LI, "intake_job", spy)
+    code, out = run(capsys, "lane", "intake", "--job", w.job["job_key"], "--jobs-db", db, "--broker-db", bdb,
+                    "--reconcile-prepared")
+    assert seen.get("reconcile_prepared") is True
+    assert code == 0 and out["state"] == "REGISTERED" and w.child_row(0)["final"] == 1
+    # without the flag the default stays off
+    seen.clear()
+    run(capsys, "lane", "intake", "--job", w.job["job_key"], "--jobs-db", db, "--broker-db", bdb)
+    assert seen.get("reconcile_prepared") is False

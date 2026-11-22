@@ -27,6 +27,7 @@ import json
 import os
 import re
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
@@ -624,6 +625,112 @@ def mark_outstanding_design_changes(job_dir: Path, film: Path) -> Dict[str, str]
                 c[INELIGIBLE_KEY] = marks[c["slot_id"]]
         write_json_durable(job_dir / LANE_RESULT_NAME, result)
     return marks
+
+
+RECLASSIFY_STATUSES = ("COMPLETED", "INCOMPLETE")   # only a normally finished run may be recomputed
+_CARRIED_KEYS = ("halt_publication", "broker_halt", "halted", "halt_file", "halt_cleared", "integrity_unpersisted",
+                 "record", "stage", "broker")
+
+
+def _copy_durable(src: Path, dst: Path) -> None:
+    """Byte-exact copy via tmp + fsync + ``os.replace`` (the copy is complete or absent, never partial)."""
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    with open(src, "rb") as fin, open(tmp, "wb") as fout:
+        fout.write(fin.read())
+        fout.flush()
+        os.fsync(fout.fileno())
+    os.replace(tmp, dst)
+
+
+def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: Optional[float] = None
+                   ) -> Dict[str, Any]:
+    """Recompute ``lane_result.json`` of a FINISHED job from the files on disk (``lane reclassify``). No network, no
+    send, no bridge call: ``classify_children`` is the same classifier the run used (F2 maps an index-named clip to its
+    slot only with exact receipt evidence). The previous result is kept byte-exact as
+    ``lane_result.prev-<utc>.json`` BEFORE the new one replaces it atomically. Existing ``ineligible_reason`` marks
+    (old result children and job-dir ledger entries) are carried over and keep the child AMBIGUOUS; nothing here
+    clears or judges a mark. The job-dir ledger is read, never written. Nothing is renamed, moved or deleted.
+
+    Returns ``{"changed", "batch_id", "prev", "before", "after"}`` (before/after: ``{slot_id: [custody, reason]}``).
+    Raises ``LaneRefusal`` when the job is not a finished, single-batch, un-halted run."""
+    job_dir = Path(job_dir).resolve()
+    req = load_request(job_dir / REQUEST_NAME)
+    slots = [s for s in (req.get("slots") or []) if isinstance(s, dict)]
+    need = ("slot_id", "child_key", "request_id", "shot_id")
+    if not slots or any(k not in s for s in slots for k in need):
+        raise LaneRefusal("RECLASSIFY_REQUEST_INVALID", "batch_request.json has no usable slots")
+    batch_id = str(req.get("batch_id") or "")
+    if not batch_id:
+        raise LaneRefusal("RECLASSIFY_REQUEST_INVALID", "batch_request.json has no batch_id")
+    result_path = job_dir / LANE_RESULT_NAME
+    old = _load_json(result_path)
+    if not isinstance(old, dict) or not isinstance(old.get("children"), list):
+        raise LaneRefusal("RECLASSIFY_NO_RESULT", f"{LANE_RESULT_NAME} is missing or unreadable")
+    if old.get("status") not in RECLASSIFY_STATUSES or old.get("halted"):
+        raise LaneRefusal("RECLASSIFY_NOT_APPLICABLE",
+                          f"status {old.get('status')!r} is not a finished run (only COMPLETED/INCOMPLETE)")
+    if old.get("batch_id") not in (None, batch_id):
+        raise LaneRefusal("RECLASSIFY_BATCH_MISMATCH", "lane_result.json belongs to another batch")
+    batch_dir = job_dir / BATCHES_DIR / batch_id
+    if not batch_dir.is_dir():
+        raise LaneRefusal("RECLASSIFY_NO_BATCH_DIR", f"{BATCHES_DIR}/{batch_id} does not exist")
+    ledger = _load_json(job_dir / LEDGER_NAME)
+    if not isinstance(ledger, dict) or not isinstance(ledger.get("entries"), list):
+        raise LaneRefusal("RECLASSIFY_NO_LEDGER", f"{LEDGER_NAME} is missing or unreadable")
+
+    marks: Dict[str, str] = {}
+    for c in old["children"]:
+        if isinstance(c, dict) and c.get(INELIGIBLE_KEY) and c.get("slot_id"):
+            marks[str(c["slot_id"])] = str(c[INELIGIBLE_KEY])
+    for e in ledger["entries"]:
+        if isinstance(e, dict) and e.get(INELIGIBLE_KEY) and e.get("slot_id"):
+            marks[str(e["slot_id"])] = str(e[INELIGIBLE_KEY])
+
+    lock = None
+    if job_dir.parent.name == "jobs":
+        film = Path(film_project).resolve() if film_project else job_dir.parent.parent
+        try:
+            lock = BatchLock(film, batch_id)
+            lock.__enter__()
+        except SessionConflictError:
+            raise LaneRefusal("RECLASSIFY_BATCH_LOCKED", "another run holds this batch") from None
+    try:
+        children, problems = classify_children(slots, batch_dir, batch_id)
+        for i, c in enumerate(children):
+            mark = marks.get(c["slot_id"])
+            if mark:
+                children[i] = {**c, "custody": CUSTODY_AMBIGUOUS, "reason": mark, INELIGIBLE_KEY: mark,
+                               "evidence": {**(c.get("evidence") or {}), "classified_custody": c["custody"]}}
+        clean = all(c["custody"] == CUSTODY_RESULT for c in children)
+        ident = {"tag": old.get("muse_tag"), "commit": old.get("muse_commit"),
+                 "manifest_sha256": old.get("runtime_manifest_sha256")}
+        new = build_result(req=req, status="COMPLETED" if clean else "INCOMPLETE",
+                           reason="ALL_SLOTS_RESULT" if clean else "SLOTS_NOT_ALL_RESULT", children=children,
+                           ident=ident, incarnation_id=str(old.get("incarnation_id") or ""),
+                           simulate=bool(old.get("simulate")), ledger=ledger, batch_errors=problems)
+        for k in _CARRIED_KEYS:
+            if k in old:
+                new[k] = old[k]
+        before = {str(c.get("slot_id")): [c.get("custody"), c.get("reason")]
+                  for c in old["children"] if isinstance(c, dict)}
+        after = {c["slot_id"]: [c["custody"], c["reason"]] for c in children}
+        if json.loads(json.dumps(new)) == {k: v for k, v in old.items() if k != "reclassified"}:
+            return {"changed": False, "batch_id": batch_id, "prev": None, "before": before, "after": after}
+        new["reclassified"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now if now is not None
+                                                                                    else time.time())),
+                               "from_status": old.get("status")}
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now if now is not None else time.time()))
+        prev = job_dir / f"lane_result.prev-{stamp}.json"
+        n = 1
+        while prev.exists():
+            n += 1
+            prev = job_dir / f"lane_result.prev-{stamp}-{n}.json"
+        _copy_durable(result_path, prev)
+        write_json_durable(result_path, new)
+        return {"changed": True, "batch_id": batch_id, "prev": prev.name, "before": before, "after": after}
+    finally:
+        if lock is not None:
+            lock.__exit__(None, None, None)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

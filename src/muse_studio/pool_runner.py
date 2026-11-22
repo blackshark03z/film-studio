@@ -166,6 +166,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_lane_args(p_vid)
     _add_common_pool_args(p_vid)
 
+    p_rc = sub.add_parser(
+        "reclassify",
+        help="Lane job dir: recompute lane_result.json from the files on disk (no network, no send); the previous "
+             "result is kept as lane_result.prev-<utc>.json",
+    )
+    p_rc.add_argument("job_dir")
+
     return parser
 
 
@@ -240,10 +247,23 @@ def _main_lane(args: argparse.Namespace, given: List[str]) -> int:
     return code
 
 
+def _main_reclassify(args: argparse.Namespace) -> int:
+    """`reclassify <job_dir>`: offline recompute of a finished lane job's result. No account, no token, no bridge."""
+    try:
+        out = lane_producer.reclassify_job(Path(args.job_dir))
+    except lane_producer.LaneRefusal as r:
+        return _refuse_lane(r.code, r.reason, r.exit_code)
+    print(json.dumps({"status": "RECLASSIFIED" if out["changed"] else "UNCHANGED", **out}, indent=2,
+                     ensure_ascii=False))
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _runtime_bootstrap.recheck_import_origins()  # after all imports, before the first account is read
+    if args.subcommand == "reclassify":
+        return _main_reclassify(args)
     lane_flags = [f for f in ("batch_request", "film_project", "account") if getattr(args, f, None)]
     if lane_flags:
         return _main_lane(args, lane_flags)

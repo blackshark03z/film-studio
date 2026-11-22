@@ -1135,3 +1135,167 @@ def test_a_mixed_batch_own_named_and_index_named_registers_both(tmp_path):
     out = intake(w)
     assert out["ok"] and out["state"] == "REGISTERED", out
     assert take_files(w) == ["S1_v1_t1.mp4", "S2_v1_t1.mp4"]
+
+
+# ---- backlog R1: audited reconcile of an already-sent job whose broker child never left PREPARING (D2) ------------------
+def _sha_of(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def _d2_world(tmp_path, *, n=2, status="PENDING_SEND", slot_ids=None, decide=True):
+    """What the pilot-2b lane left: clips + receipts + ledger attempts + a lane result, but NO pre-Enter check, so the
+    broker children are still PREPARING. A normal intake holds the job AMBIGUOUS / CHILD_PREPARING_WITH_EVIDENCE."""
+    w = make_world(tmp_path, n=n, slot_ids=slot_ids)
+    attempts = [w.good_slot(i, status) for i in range(n)]
+    w.write_ledger(attempts)
+    w.write_lane_result([w.lane_child(i) for i in range(n)])
+    if decide:
+        first = intake(w)
+        assert first["state"] == "AMBIGUOUS", first
+        assert {r for _s, r in states(w).values()} == {"CHILD_PREPARING_WITH_EVIDENCE"}
+    return w
+
+
+def _audit_rows(w, action="RECONCILE_RESULT"):
+    import sqlite3
+    with sqlite3.connect(w.broker.db_path) as conn:   # explicit columns: never the lease token
+        return conn.execute("SELECT child_key, action, reason FROM child_audit WHERE lease_key = ? AND action = ? "
+                            "ORDER BY id", (w.lease_key, action)).fetchall()
+
+
+def _frozen(w):
+    """Everything a refused reconcile must leave alone."""
+    return (states(w), take_files(w), json.dumps(w.read_ledger(), sort_keys=True),
+            [w.child_row(i) for i in range(len(w.slots))], len(_audit_rows(w)))
+
+
+def test_a_normal_intake_never_releases_a_preparing_child(tmp_path):
+    w = _d2_world(tmp_path)
+    assert take_files(w) == [] and all(w.child_row(i)["final"] == 0 for i in (0, 1))
+    again = intake(w)                              # decided jobs are never re-decided without the explicit flag
+    assert again["state"] == "AMBIGUOUS" and take_files(w) == []
+    assert all(w.child_row(i)["final"] == 0 for i in (0, 1)) and _audit_rows(w) == []
+
+
+def test_reconcile_registers_exact_results_and_settles_the_preparing_children_with_an_audit(tmp_path):
+    w = _d2_world(tmp_path)
+    out = intake(w, reconcile_prepared=True)
+    assert out["ok"] and out["state"] == "REGISTERED", out
+    assert states(w) == {"shot_01": ("REGISTERED", "RESULT_EXACT_EVIDENCE_RECONCILED"),
+                         "shot_02": ("REGISTERED", "RESULT_EXACT_EVIDENCE_RECONCILED")}
+    assert take_files(w) == ["S1_v1_t1.mp4", "S2_v1_t1.mp4"]
+    for i in (0, 1):
+        a = attempt_of(w, i)
+        assert (a["status"], a["reason"]) == ("RESOLVED", "RESULT_RECEIVED")
+        row = w.child_row(i)
+        assert row["final"] == 1 and row["outcome"] != "NOT_SENT" and row["phase"] != "PREPARING"
+    assert w.store.find_job(w.job["job_key"])["broker_settled"] == 1
+    rows = _audit_rows(w)
+    assert [r[0] for r in rows] == [w.slot(0)["child_key"], w.slot(1)["child_key"]]
+    for i, (_ck, action, reason) in enumerate(rows):   # request id + sha + receipt path are in the audit row
+        assert action == "RECONCILE_RESULT"
+        assert f"request_id={w.slot(i)['request_id']}" in reason
+        assert f"sha256={_sha_of(w.clips[w.slot(i)['slot_id']])}" in reason
+        assert f"{w.slot(i)['slot_id']}_receipt.json" in reason
+    ks = kinds(w)
+    assert ks.count("RECONCILE_REOPEN") == 2 and ks.count("CHILD_REGISTERED") == 2 and "BROKER_SETTLED" in ks
+    assert "lease_token" not in json.dumps(w.store.events(job_key=w.job["job_key"]), default=str)
+
+
+def test_reconcile_is_idempotent_a_second_run_changes_nothing(tmp_path):
+    w = _d2_world(tmp_path)
+    assert intake(w, reconcile_prepared=True)["state"] == "REGISTERED"
+    before = _frozen(w)
+    again = intake(w, reconcile_prepared=True)
+    assert not again["ok"] and again["code"] == "RECONCILE_NOT_APPLICABLE", again
+    assert _frozen(w) == before and len(_audit_rows(w)) == 2
+
+
+def test_reconcile_refuses_a_partial_job_and_writes_nothing(tmp_path):
+    w = make_world(tmp_path, n=2)
+    a0 = w.good_slot(0, "PENDING_SEND")                       # slot 0 is an exact RESULT, slot 1 never produced a clip
+    w.write_ledger([a0, w.attempt(1, "PENDING_SEND")])
+    w.write_lane_result([w.lane_child(0), w.lane_child(1, "FAILED_TERMINAL")])
+    assert intake(w)["state"] == "AMBIGUOUS"
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] in ("RECONCILE_REFUSED", "RECONCILE_NOT_APPLICABLE"), out
+    assert _frozen(w) == before and take_files(w) == []
+    assert w.store.find_job(w.job["job_key"])["state"] == "AMBIGUOUS"
+
+
+def test_reconcile_refuses_ambiguous_custody(tmp_path):
+    w = make_world(tmp_path, n=1)
+    w.write_ledger([w.good_slot(0, "PENDING_SEND")])
+    w.write_lane_result([w.lane_child(0, "AMBIGUOUS", reason="LANE_UNSURE")])
+    assert intake(w)["state"] == "AMBIGUOUS"
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"].startswith("RECONCILE_"), out
+    assert _frozen(w) == before and _audit_rows(w) == []
+
+
+def test_reconcile_refuses_when_a_slot_carries_an_ineligible_mark(tmp_path):
+    w = _d2_world(tmp_path, n=1)                               # the mark lives in the job-dir ledger
+    (w.job_dir / "unconfirmed_submissions.json").write_text(json.dumps({"entries": [
+        {"slot_id": w.slot(0)["slot_id"], "ineligible_reason": "DESIGN_CHANGED"}]}), encoding="utf-8")
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert _frozen(w) == before and take_files(w) == [] and _audit_rows(w) == []
+
+
+@pytest.mark.parametrize("status", ["UNCONFIRMED", "RESOLVED", "FAILED_TERMINAL"])
+def test_reconcile_requires_the_film_ledger_attempt_to_be_pending_send(tmp_path, status):
+    w = _d2_world(tmp_path, n=1, status="PENDING_SEND")
+    ledger = w.read_ledger()
+    ledger["entries"][0]["attempts"][0]["status"] = status
+    (w.muse / "film_send_ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert _frozen(w) == before and _audit_rows(w) == []
+
+
+def test_reconcile_does_nothing_for_a_job_that_is_not_held_for_preparing(tmp_path):
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    assert intake(w)["state"] == "REGISTERED"
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE", out
+    assert _frozen(w) == before and _audit_rows(w) == []
+
+
+def test_reconcile_refuses_a_broker_child_that_already_left_preparing(tmp_path):
+    w = make_world(tmp_path, n=1)
+    assert w.check(0)["go"]                                    # SUBMITTING, not PREPARING: not the D2 shape
+    w.write_ledger([w.good_slot(0, "PENDING_SEND")])
+    w.write_lane_result([w.lane_child(0)])
+    out = intake(w, reconcile_prepared=True)                   # first intake of an ADMITTED job under the flag
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert w.child_row(0)["final"] == 0 and _audit_rows(w) == [] and take_files(w) == []
+
+
+def test_reconcile_on_a_never_decided_job_registers_it_too(tmp_path):
+    w = _d2_world(tmp_path, n=1, decide=False)                 # still ADMITTED: the flag works on the first intake too
+    out = intake(w, reconcile_prepared=True)
+    assert out["ok"] and out["state"] == "REGISTERED", out
+    assert len(_audit_rows(w)) == 1 and w.child_row(0)["final"] == 1
+
+
+def test_post_commit_refuses_to_close_a_preparing_child_without_reconcile_evidence(tmp_path):
+    w = make_world(tmp_path, n=1)
+    w.write_ledger([w.good_slot(0, "PENDING_SEND")])
+    w.write_lane_result([w.lane_child(0)])
+    assert intake(w)["state"] == "AMBIGUOUS"
+    jk = w.job["job_key"]
+    with w.store.transaction() as conn:                        # forge a REGISTERED child with no reconcile evidence
+        conn.execute("UPDATE children SET state='REGISTERED', clip_sha256=? WHERE job_key=?",
+                     (_sha_of(w.clips["shot_01"]), jk))
+        conn.execute("UPDATE jobs SET state='REGISTERED', broker_settled=0 WHERE job_key=?", (jk,))
+    intake(w)                                                  # decided job: only the post-commit steps run
+    assert w.child_row(0)["final"] == 0 and _audit_rows(w) == []
+    assert "BROKER_SETTLE_FAILED" in alarm_codes(w)
+    assert w.store.find_job(jk)["broker_settled"] == 0

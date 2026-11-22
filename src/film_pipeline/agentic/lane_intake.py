@@ -477,6 +477,11 @@ class Context:
     job_marks_problem: str = ""                                # the job-dir ledger exists but cannot be read
     design_marks: dict[str, str] = field(default_factory=dict)  # slot_id -> DESIGN_CHANGED / SHOT_REMOVED (live design)
     design_problem: str = ""                                    # the live design could not be read (fail closed)
+    reconcile_prepared: bool = False   # backlog R1: register exact RESULTs whose broker child never left PREPARING (D2)
+
+
+class ReconcileRefused(Exception):
+    """A reconcile run that is not all-or-nothing clean: raised before anything is written (the job stays held)."""
 
 
 def _lane_refused_before_ledger(ctx: Context, lane_entry: dict[str, Any] | None, custody: Any, has_files: bool,
@@ -556,6 +561,18 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
                                     "fenced": attempt.get("fenced")}
 
     final = bool(bro["final"])
+    if ctx.reconcile_prepared:
+        # backlog R1 (a send made before the lane consulted the broker, D2): only a PREPARING child with an exact RESULT,
+        # its files and a PENDING_SEND film-ledger attempt may continue into the normal evidence checks below; anything
+        # else is refused (never settle-not-sent, never a FAILED_TERMINAL, never a closed or submitting child)
+        why = ("broker child is not PREPARING" if not (bro["phase"] == "PREPARING" and not final) else
+               "lane custody is not RESULT" if custody != "RESULT" else
+               "no clip or receipt on disk" if not has_files else
+               "no film-ledger attempt" if attempt is None else
+               "film-ledger attempt is not PENDING_SEND" if attempt.get("status") != "PENDING_SEND" else "")
+        if why:
+            return ambiguous("RECONCILE_REFUSED", why=why)
+        d.evidence["reconcile_prepared"] = True
     # -- the broker committed a NOT_SENT (the only proof): contradictions first --------------------------------------
     if final and bro["outcome"] == "NOT_SENT":
         if custody not in (None, "NOT_SENT_PROVEN") or has_files:
@@ -587,7 +604,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     if ctx.ledger is None:
         return ambiguous("FILM_LEDGER_UNREADABLE_OR_INVALID", detail=ctx.ledger_problem)
     # -- never passed the pre-Enter check ------------------------------------------------------------------------------
-    if bro["phase"] == "PREPARING" and not final:
+    if bro["phase"] == "PREPARING" and not final and not ctx.reconcile_prepared:
         if lane_entry is not None or has_files or attempt is not None:
             return ambiguous("CHILD_PREPARING_WITH_EVIDENCE", lane=bool(lane_entry), files=has_files,
                              attempt=attempt is not None)
@@ -698,6 +715,10 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         return ambiguous("CLIP_EMPTY")
     d.state, d.reason, d.clip, d.sha = "REGISTERED", "RESULT_EXACT_EVIDENCE", staged, sha
     d.ledger_status, d.ledger_reason = "RESOLVED", "RESULT_RECEIVED"
+    if ctx.reconcile_prepared:   # what the audited broker settle later cites (post-commit reads it back from the child)
+        d.reason = "RESULT_EXACT_EVIDENCE_RECONCILED"
+        d.evidence["reconcile"] = {"request_id": slot["request_id"], "sha256": sha,
+                                   "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()}
     return d
 
 
@@ -782,10 +803,19 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                lane_exit_code: int | None = None, settle_broker: bool = True,
                settle_unsent: bool = True, run_muse_steps: bool = True,
                muse_runner: MuseRunner | None = None,
-               design_checker: DesignChecker | None = None) -> dict[str, Any]:
+               design_checker: DesignChecker | None = None,
+               reconcile_prepared: bool = False) -> dict[str, Any]:
     """Intake one job (``job_key`` or ``job_dir``): see the module docstring. Returns a JSON-serialisable dict
     (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files. ``run_muse_steps=False``
-    leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal)."""
+    leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal).
+
+    ``reconcile_prepared=True`` (backlog R1, ``lane intake --reconcile-prepared``) is the one audited way to release a job
+    that was sent before the lane consulted the broker (D2): its children are all PREPARING at the broker although the
+    lane sent them. It re-opens a job held AMBIGUOUS only for ``CHILD_PREPARING_WITH_EVIDENCE`` (or an ADMITTED one) and
+    proceeds only if EVERY child is an exact RESULT (lane RESULT custody, receipt + sha256 + clip, film-ledger attempt
+    PENDING_SEND, no ineligible mark, design unchanged); otherwise nothing is written (``RECONCILE_REFUSED`` /
+    ``RECONCILE_NOT_APPLICABLE``) and the job stays held. The broker children are then settled as spent through the
+    audited ``RECONCILE_RESULT`` transition (request id, sha256 and receipt path in the audit row)."""
     store = store or JobStore()
     job = store.find_job(ref)
     if job is None:
@@ -798,7 +828,22 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     afp_root, muse_film = Path(job["film_root"]), Path(job["muse_film"])
     if lane_exit_code is None:
         lane_exit_code = job["lane_exit_code"]
-    if job["state"] != "ADMITTED":   # decided: never re-decide, only finish the post-commit steps
+    reopen = False
+    if reconcile_prepared:
+        if job["state"] == "AMBIGUOUS":
+            bad = [f"{k['slot_id']}:{k['state']}/{k['reason']}" for k in store.children(job["job_key"])
+                   if not (k["state"] == "AMBIGUOUS" and k["reason"] == "CHILD_PREPARING_WITH_EVIDENCE"
+                           and not k["take_id"])]
+            if bad:
+                return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"],
+                        "state": job["state"], "changed": False,
+                        "reason": "a reconcile re-opens only a job whose children are ALL held for "
+                                  "CHILD_PREPARING_WITH_EVIDENCE: " + ", ".join(bad)[:300]}
+            reopen = True
+        elif job["state"] != "ADMITTED":
+            return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False, "reason": f"job is {job['state']}: nothing to reconcile"}
+    if job["state"] != "ADMITTED" and not reopen:   # decided: never re-decide, only finish the post-commit steps
         out = _post_commit(job, store, broker_db, lane_exit_code, settle_broker, afp_root, None, [],
                            run_muse_steps=run_muse_steps, muse_runner=muse_runner)
         return _result(job, store, changed=False, post=out, alarms=[], note="already intaken")
@@ -848,9 +893,16 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                   evidence=ev, stage_afp=stage_afp, stage_shas=shas, ledger=ledger, ledger_problem=ledger_problem,
                   broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent, ledger_absent=ledger_absent,
                   job_marks=job_marks, job_marks_problem=job_marks_problem,
-                  design_marks=design_marks, design_problem=design_problem)
+                  design_marks=design_marks, design_problem=design_problem, reconcile_prepared=reconcile_prepared)
     slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
     decisions = [decide_child(s, ctx) for s in slots]
+    if reconcile_prepared:
+        held = [f"{d.slot['slot_id']}:{d.reason}" for d in decisions if d.state != "REGISTERED"]
+        if held:   # all-or-nothing, before any file moves or any write
+            for root in (stage_muse, stage_afp):
+                shutil.rmtree(root, ignore_errors=True)
+            return {"ok": False, "code": "RECONCILE_REFUSED", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False, "reason": "every child must be an exact RESULT; held: " + ", ".join(held)[:300]}
     alarms: list[tuple[str, str]] = [("UNKNOWN_EVIDENCE", u) for u in ev.unknown] + \
         [("EVIDENCE_PROBLEM", p) for p in ev.problems]
     if lane is not None and "lease_token" in json.dumps(lane):
@@ -862,7 +914,12 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         with film_lock(afp_root, timeout_s=30.0):
             with film_ledger_lock(muse_film):
                 _commit(job, request, ctx, decisions, ledger, alarms, store, lane, lane_exit_code, afp_root, muse_film,
-                        stage_muse, stage_afp, design_checker)
+                        stage_muse, stage_afp, design_checker, reopen=reopen)
+    except ReconcileRefused as exc:
+        for root in (stage_muse, stage_afp):
+            shutil.rmtree(root, ignore_errors=True)
+        return {"ok": False, "code": "RECONCILE_REFUSED", "reason": str(exc)[:300], "job_key": job["job_key"],
+                "state": job["state"], "changed": False}
     except WriterBusy as exc:
         return {"ok": False, "code": "FILM_BUSY", "reason": str(exc), "job_key": job["job_key"],
                 "state": job["state"], "changed": False}
@@ -887,7 +944,7 @@ def sha256_text_bytes(raw: bytes) -> str:
 def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decisions: list[Decision],
             ledger: dict[str, Any] | None, alarms: list[tuple[str, str]], store: JobStore, lane: dict[str, Any] | None,
             lane_exit_code: int | None, afp_root: Path, muse_film: Path, stage_muse: Path, stage_afp: Path,
-            design_checker: DesignChecker | None = None) -> None:
+            design_checker: DesignChecker | None = None, reopen: bool = False) -> None:
     from film_pipeline.production.takes import register_take
     batch_id, job_dir_name = request["batch_id"], job["job_dir"]
     # 1. the ledger as it is now (the lane cannot write it: we hold its lock): a changed attempt is a contradiction
@@ -921,6 +978,10 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
                     d.state, d.reason, d.fenced = "AMBIGUOUS", "LEDGER_APPEARED_DURING_INTAKE", False
     # 1b. the design as it is now (A6-H1): the check before the locks may be stale by the time they are ours
     _recheck_design(decisions, muse_film, design_checker)
+    if ctx.reconcile_prepared:   # the locked re-reads may have downgraded a slot: a reconcile is all-or-nothing
+        held = [f"{d.slot['slot_id']}:{d.reason}" for d in decisions if d.state != "REGISTERED"]
+        if held:
+            raise ReconcileRefused("every child must be an exact RESULT; held under the locks: " + ", ".join(held))
     # 2. files: the Muse side (BATCHES_V2/<batch>, verified_clips), the AFP side (takes, quarantine, evidence)
     conflict_root = afp_root / "takes" / "jobs" / job_dir_name / "intake_conflicts"
     for rel, dst_root in (("BATCHES_V2/" + batch_id, muse_film / "BATCHES_V2" / batch_id),):
@@ -982,7 +1043,7 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
         except LedgerError as exc:
             alarms.append(("LEDGER_UPDATE_FAILED", str(exc)))
     # 4. ONE job-DB transaction: the children, the job, their events (F1)
-    _write_decisions(store, job, decisions, alarms, lane, lane_exit_code)
+    _write_decisions(store, job, decisions, alarms, lane, lane_exit_code, reopen=reopen)
 
 
 def _recheck_design(decisions: list[Decision], muse_film: Path, design_checker: DesignChecker | None) -> None:
@@ -1025,19 +1086,27 @@ def _patch_for(d: Decision, job_dir: str):
 
 
 def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decision], alarms: list[tuple[str, str]],
-                     lane: dict[str, Any] | None, lane_exit_code: int | None) -> None:
+                     lane: dict[str, Any] | None, lane_exit_code: int | None, *, reopen: bool = False) -> None:
+    """``reopen`` (the audited reconcile): the job may be AMBIGUOUS and its children AMBIGUOUS-held for
+    CHILD_PREPARING_WITH_EVIDENCE instead of ADMITTED/PENDING; ``broker_settled`` is reset so the post-commit settle runs."""
     states = [d.state for d in decisions]
     new_state = _aggregate(states)
     with store.transaction() as conn:
         cur = conn.execute("SELECT state FROM jobs WHERE job_key = ?", (job["job_key"],)).fetchone()
-        if cur is None or cur["state"] != "ADMITTED":   # decided by a concurrent intake: nothing to write
+        if cur is None or cur["state"] != ("AMBIGUOUS" if reopen else "ADMITTED"):   # decided concurrently: nothing to write
             return
         at = _now()
+        child_guard = ("state = 'AMBIGUOUS' AND reason = 'CHILD_PREPARING_WITH_EVIDENCE' AND take_id = ''"
+                       if reopen else "state = 'PENDING'")
         for d in decisions:
             conn.execute("UPDATE children SET state = ?, reason = ?, evidence = ?, take_id = ?, clip_sha256 = ?, "
-                         "updated_at = ? WHERE job_key = ? AND slot_id = ? AND state = 'PENDING'",
+                         f"updated_at = ? WHERE job_key = ? AND slot_id = ? AND {child_guard}",
                          (d.state, d.reason, canonical(d.evidence), d.take_id, d.sha, at, job["job_key"],
                           d.slot["slot_id"]))
+            if reopen:
+                add_event(conn, film_id=job["film_id"], job_key=job["job_key"], slot_id=d.slot["slot_id"],
+                          kind="RECONCILE_REOPEN", state=d.state, reason=d.reason,
+                          payload={"child_key": d.slot["child_key"]})
             add_event(conn, film_id=job["film_id"], job_key=job["job_key"], slot_id=d.slot["slot_id"],
                       kind={"REGISTERED": "CHILD_REGISTERED", "NOT_SENT": "CHILD_NOT_SENT",
                             "FAILED_TERMINAL": "CHILD_FAILED_TERMINAL", "AMBIGUOUS": "CHILD_AMBIGUOUS"}[d.state],
@@ -1052,6 +1121,8 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
         conn.execute("UPDATE jobs SET state = ?, intake_at = ?, updated_at = ?, lane_exit_code = ?, qc_pending = ?, "
                      "qc_state = ?, ui_state = ? WHERE job_key = ?",
                      (new_state, at, at, lane_exit_code, 1 if owed else 0, owed, owed, job["job_key"]))
+        if reopen:
+            conn.execute("UPDATE jobs SET broker_settled = 0 WHERE job_key = ?", (job["job_key"],))
         add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind="JOB_" + new_state, state=new_state,
                   payload={"children": {d.slot["slot_id"]: d.state for d in decisions},
                            "lane_status": _safe_status(lane)})
@@ -1261,8 +1332,21 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
             if amount is None:
                 failures.append(f"{c['slot_id']}: no reservation amount")
                 continue
+            audit_action, evidence = "", ""
+            if row.get("phase") == "PREPARING":   # only the audited reconcile may close a child that never left PREPARING
+                try:
+                    rec = json.loads(c["evidence"] or "{}").get("reconcile")
+                except ValueError:
+                    rec = None
+                if c["state"] != "REGISTERED" or not isinstance(rec, dict) or not c["clip_sha256"]:
+                    failures.append(f"{c['slot_id']}: broker child PREPARING without reconcile evidence")
+                    continue
+                audit_action = "RECONCILE_RESULT"
+                evidence = (f"request_id={c['request_id']} sha256={c['clip_sha256']} "
+                            f"receipt={str(rec.get('receipt', ''))[:120]}")
             out = broker_api.settle(job["lease_key"], spent=amount, child_key=c["child_key"],
-                                    note=f"lane intake {job['job_dir']}: {c['state']}", db=broker_db)
+                                    note=f"lane intake {job['job_dir']}: {c['state']}", audit_action=audit_action,
+                                    evidence=evidence, db=broker_db)
             if not out.get("ok"):
                 failures.append(f"{c['slot_id']}: {out.get('code')}")
         with store.transaction() as conn:

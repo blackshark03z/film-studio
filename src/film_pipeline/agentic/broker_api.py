@@ -304,13 +304,17 @@ def release(lease_key: str, lease_token: str, *, db: str | Path | None = None) -
 
 @_guard
 def settle(lease_key: str, *, spent: float, child_key: str | None = None, note: str = "",
-           lease_token: str | None = None, db: str | Path | None = None) -> dict[str, Any]:
+           lease_token: str | None = None, audit_action: str = "", evidence: str = "",
+           db: str | Path | None = None) -> dict[str, Any]:
     """The reconcile path: give a held/open child (or all of them) its resolved spend. No token is needed; one given
-    (``--token-stdin``) must be the lease's (TOKEN_MISMATCH otherwise)."""
+    (``--token-stdin``) must be the lease's (TOKEN_MISMATCH otherwise). ``audit_action="RECONCILE_RESULT"`` (with
+    ``evidence`` and a ``child_key``) is the audited transition AFP lane intake uses for an exact RESULT whose broker
+    child never left PREPARING."""
     broker = _broker(db)
     if lease_token:
         _require_token(broker, lease_key, lease_token)
-    lease = broker.settle_child(lease_key, spent=float(spent), child_key=child_key, note=note)
+    lease = broker.settle_child(lease_key, spent=float(spent), child_key=child_key, note=note,
+                                audit_action=audit_action, evidence=evidence)
     return _ok(lease_state=lease["state"])
 
 
