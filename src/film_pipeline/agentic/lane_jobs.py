@@ -34,7 +34,7 @@ from film_pipeline.production.halt import state_dir
 from film_pipeline.production.runtime import atomic_json, atomic_text
 
 JOBS_DB_FILENAME = "studio_jobs.sqlite3"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 CONTRACT = "afp-muse-lane/1"
 KINDS = ("video",)   # S2-lite: stills intake is not built yet, so a stills job is refused at prepare, not stranded
 QUALITIES = ("max",)
@@ -105,7 +105,9 @@ CREATE TABLE IF NOT EXISTS jobs (
   state TEXT NOT NULL, frozen_digest TEXT NOT NULL, request_sha256 TEXT NOT NULL DEFAULT '',
   job_dir_path TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, intake_at TEXT NOT NULL DEFAULT '',
   lane_exit_code INTEGER, broker_settled INTEGER NOT NULL DEFAULT 0, halt_set INTEGER NOT NULL DEFAULT 0,
-  qc_pending INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '');
+  qc_pending INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',
+  qc_state TEXT NOT NULL DEFAULT '', qc_at TEXT NOT NULL DEFAULT '', ui_state TEXT NOT NULL DEFAULT '',
+  ui_at TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS children (
   job_key TEXT NOT NULL, slot_id TEXT NOT NULL, child_key TEXT NOT NULL, shot_id TEXT NOT NULL,
   shot_version INTEGER NOT NULL, take_index INTEGER NOT NULL, input_digest TEXT NOT NULL, request_id TEXT NOT NULL,
@@ -141,9 +143,15 @@ class JobStore:
         with closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                if int(conn.execute("PRAGMA user_version").fetchone()[0]) < SCHEMA_VERSION:
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                if version < SCHEMA_VERSION:
                     for stmt in filter(None, (s.strip() for s in _DDL.split(";"))):
                         conn.execute(stmt)
+                    if version == 1:   # v1 -> v2: intake QC / UI projection states (contract s7.3)
+                        for col in ("qc_state", "qc_at", "ui_state", "ui_at"):
+                            conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+                        # a decided v1 job with qc_pending = 1 still owes both steps
+                        conn.execute("UPDATE jobs SET qc_state = 'PENDING', ui_state = 'PENDING' WHERE qc_pending = 1")
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.execute("COMMIT")
             except BaseException:

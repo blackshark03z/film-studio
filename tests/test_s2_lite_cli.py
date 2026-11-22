@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 from film_pipeline import cli
+from film_pipeline.agentic import lane_intake as LI
 from s2_lite_support import FILM_ID, make_world, sha
 
 
@@ -44,12 +45,34 @@ def test_prepare_status_and_usage_errors(tmp_path, capsys):
     assert code == 3 and refused["code"] == "SECRET_IN_SPEC"
 
 
-def test_intake_exit_codes_ok_then_attention(tmp_path, capsys):
+def _fake_muse(w, monkeypatch, calls):
+    """The default Muse runner replaced by a recorder (no Muse process); qc-audit leaves a fresh report."""
+    def runner(op, project, **_kw):
+        calls.append(op)
+        if op == "qc-audit":
+            (w.muse / "qc_audit_report.json").write_text(json.dumps({"per_shot_qc": {}}), encoding="utf-8")
+            return 0, ""
+        return 0, LI.UI_PROJECTED
+    monkeypatch.setattr(LI, "run_muse_cli", runner)
+
+
+def test_intake_no_muse_steps_flag_leaves_qc_pending_and_flags_attention(tmp_path, capsys):
     w = make_world(tmp_path, n=1)
     db, bdb = str(tmp_path / "jobs.sqlite3"), str(w.broker.db_path)
     w.clean_run()
+    code, out = run(capsys, "lane", "intake", "--job", w.job["job_key"], "--jobs-db", db, "--broker-db", bdb,
+                    "--no-muse-steps")
+    assert code == 1 and out["state"] == "REGISTERED" and (out["qc_state"], out["ui_state"]) == ("PENDING", "PENDING")
+
+
+def test_intake_exit_codes_ok_then_attention(tmp_path, capsys, monkeypatch):
+    w = make_world(tmp_path, n=1)
+    calls: list[str] = []
+    _fake_muse(w, monkeypatch, calls)
+    db, bdb = str(tmp_path / "jobs.sqlite3"), str(w.broker.db_path)
+    w.clean_run()
     code, out = run(capsys, "lane", "intake", "--job", w.job["job_key"], "--jobs-db", db, "--broker-db", bdb)
-    assert code == 0 and out["state"] == "REGISTERED"
+    assert code == 0 and out["state"] == "REGISTERED" and calls == ["qc-audit", "ui-projection"]
     w2 = make_world(tmp_path / "second", n=1)
     code, out = run(capsys, "lane", "intake", "--job", w2.job["job_key"], "--jobs-db", str(tmp_path / "second" / "jobs.sqlite3"),
                     "--broker-db", str(w2.broker.db_path), "--no-broker-settle")   # no lane files: held

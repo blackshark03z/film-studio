@@ -19,17 +19,27 @@ FAILED_TERMINAL needs the same identity and an explicit failure status in the sl
 ``<film>/.staging/<job_dir>/``, verify each copy's sha256, read the ledger and the broker's child rows, call
 ``settle_not_sent`` where §0 proof 3 applies, decide. B (``film_lock`` -> film ledger lock, short, NO broker call):
 re-check the ledger, atomic renames out of staging, take log, ledger updates, then ONE job-DB transaction with every state
-change and its event row (F1). C (no lock): AFP halt (exit 4 / ``muse_halt.json`` / ``halt_publication: PENDING``), broker
-``settle`` of the RESULT / FAILED_TERMINAL children, events projection, staging cleanup. A decided job is never
-re-decided: a second intake only retries the phase C steps that did not complete (idempotent).
+change and its event row (F1). C (no lock of ours): AFP halt (exit 4 / ``muse_halt.json`` / ``halt_publication: PENDING``), broker
+``settle`` of the RESULT / FAILED_TERMINAL children, then (s7.3) ``qc-audit`` and, only after it succeeded, the UI
+projection on the Muse film project, events projection, staging cleanup. A decided job is never re-decided: a second
+intake only retries the phase C steps that did not complete (idempotent).
+
+**QC and UI projection (s7.3).** Both run only for a job that registered at least one take, through Muse's own surface
+(``python -m muse_studio.cli qc-audit <muse film>``, which takes Muse's project ``SessionLock`` itself, and
+``muse_studio.cli.sync_project_to_web_ui`` in a child process): never in-process, never under an AFP lock. The job row
+holds ``qc_state`` / ``ui_state``: ``''`` (no take registered: nothing to audit), ``PENDING``, ``RUNNING`` (claimed in one
+DB transaction, so two intakes never run a step at once; a claim older than ``STEP_CLAIM_TTL_S`` is reclaimable),
+``DONE`` (``SKIPPED`` for a projection Muse declined to write) or ``FAILED``. ``qc-audit`` exits 0 even with rejected
+shots, so success is: exit 0 AND a fresh, parseable ``qc_audit_report.json``; the verdicts stay in that report (s9). Any
+error leaves the step ``FAILED`` and the job ``attention``: the next intake retries just that step, a ``DONE`` step is
+never run again, and a decided child is never touched. ``qc_pending`` is kept as ``1`` while either step is open.
 
 Integrity failures are quarantined, never deleted: the job dir is never modified, and staging holds copies only.
 
 Layout assumed under the job dir (the contract names the files, not every path; confirm with the Muse TL): clips and
 receipts under ``BATCHES_V2/<batch_id>/`` at any depth, ``integrity_failed.json`` in that dir or the job dir,
 ``lane_result.json`` / ``render_fingerprints.json`` / ``unconfirmed_*.json`` / ``verified_clips/`` in the job dir.
-Not in S2-lite: ``qc-audit`` and the UI projection (they run Muse; the job row says ``qc_pending``), resuming a pending Muse
-halt publication (reported, not done), stills batches.
+Not in S2-lite: resuming a pending Muse halt publication (reported, not done), stills batches.
 """
 from __future__ import annotations
 
@@ -39,10 +49,13 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from film_pipeline.agentic import broker_api
 from film_pipeline.agentic.broker import SCHEMA_VERSION as BROKER_SCHEMA_VERSION
@@ -60,6 +73,14 @@ BROKER_FAILURE_OUTCOMES = {"PROVIDER_FAILED", "REJECTED_POLICY", "NOT_SUBMITTED"
 RESULT_OK_STATUSES ={"PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE"}
 LANE_CUSTODY = ("NOT_SENT_PROVEN", "RESULT", "FAILED_TERMINAL", "AMBIGUOUS")
 EXIT_OK, EXIT_ATTENTION, EXIT_USAGE, EXIT_ERROR = 0, 1, 2, 3
+STEP_OPEN = ("PENDING", "RUNNING", "FAILED")   # qc_state / ui_state values that still owe the step (s7.3)
+STEP_CLAIM_TTL_S = 3600.0                       # a RUNNING claim older than this belongs to a dead intake
+STEP_TIMEOUT_S = 1800.0
+UI_PROJECTED, UI_SKIPPED = "UI_PROJECTED", "UI_SKIPPED"
+# runs one Muse step (``"qc-audit"`` or ``"ui-projection"``) on the Muse film project: (exit code, short output tail)
+MuseRunner = Callable[[str, Path], "tuple[int, str]"]
+_UI_SNIPPET = ("import sys; from muse_studio.cli import sync_project_to_web_ui as f; "
+               f"print({UI_PROJECTED!r} if f(sys.argv[1]) else {UI_SKIPPED!r})")
 
 
 @dataclass
@@ -517,19 +538,23 @@ def _result(job: dict[str, Any], store: JobStore, **extra: Any) -> dict[str, Any
     row = store.find_job(job["job_key"]) or job
     states = [c["state"] for c in kids]
     attention = row["state"] in ("AMBIGUOUS", "ADMITTED", "QUEUED") or any(s == "AMBIGUOUS" for s in states) \
-        or bool(extra.get("alarms")) or bool(extra.get("error"))
+        or bool(extra.get("alarms")) or bool(extra.get("error")) \
+        or row.get("qc_state") in STEP_OPEN or row.get("ui_state") in STEP_OPEN
     return {"ok": not extra.get("error"), "code": extra.pop("code", "OK" if not attention else "ATTENTION"),
             "reason": extra.pop("reason", ""), "job_key": row["job_key"], "job_dir": row["job_dir"],
-            "state": row["state"], "changed": extra.pop("changed", False),
+            "state": row["state"], "qc_state": row.get("qc_state", ""), "ui_state": row.get("ui_state", ""),
+            "changed": extra.pop("changed", False),
             "children": [{"slot_id": c["slot_id"], "state": c["state"], "reason": c["reason"], "take_id": c["take_id"]}
                          for c in kids], "attention": attention, **extra}
 
 
 def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str | None = None,
                lane_exit_code: int | None = None, settle_broker: bool = True,
-               settle_unsent: bool = True) -> dict[str, Any]:
+               settle_unsent: bool = True, run_muse_steps: bool = True,
+               muse_runner: MuseRunner | None = None) -> dict[str, Any]:
     """Intake one job (``job_key`` or ``job_dir``): see the module docstring. Returns a JSON-serialisable dict
-    (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files."""
+    (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files. ``run_muse_steps=False``
+    leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal)."""
     store = store or JobStore()
     job = store.find_job(ref)
     if job is None:
@@ -543,7 +568,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     if lane_exit_code is None:
         lane_exit_code = job["lane_exit_code"]
     if job["state"] != "ADMITTED":   # decided: never re-decide, only finish the post-commit steps
-        out = _post_commit(job, store, broker_db, lane_exit_code, settle_broker, afp_root, None, [])
+        out = _post_commit(job, store, broker_db, lane_exit_code, settle_broker, afp_root, None, [],
+                           run_muse_steps=run_muse_steps, muse_runner=muse_runner)
         return _result(job, store, changed=False, post=out, alarms=[], note="already intaken")
 
     # -- A: the frozen request and the lane's files (no lock) ---------------------------------------------------------
@@ -561,7 +587,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                                     "shot_version": k["shot_version"], "take_index": k["take_index"],
                                     "request_id": k["request_id"], "input_digest": k["input_digest"]},
                               state="AMBIGUOUS", reason="REQUEST_MODIFIED_OR_MISSING") for k in kids]
-        return _commit_only_ambiguous(job, store, decisions, lane_exit_code, broker_db, afp_root, settle_broker)
+        return _commit_only_ambiguous(job, store, decisions, lane_exit_code, broker_db, afp_root, settle_broker,
+                                      run_muse_steps, muse_runner)
     lane, lane_problem, lane_children = read_lane_result(job_dir, request)
     ev = discover(job_dir, request)
     stage_muse = muse_film / ".staging" / job["job_dir"]
@@ -603,7 +630,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                 "state": job["state"], "changed": False}
     # -- C: post-commit (no lock) -------------------------------------------------------------------------------------
     fresh = store.find_job(job["job_key"]) or job
-    post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, lane, decisions)
+    post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, lane, decisions,
+                        run_muse_steps=run_muse_steps, muse_runner=muse_runner)
     for root in (stage_muse, stage_afp):
         shutil.rmtree(root, ignore_errors=True)
     project_events_safely(store, afp_root, job["film_id"])
@@ -742,9 +770,10 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
                           state=code, reason=detail)
         for code, detail in alarms:
             add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind="ALARM", state=code, reason=detail)
-        conn.execute("UPDATE jobs SET state = ?, intake_at = ?, updated_at = ?, lane_exit_code = ?, qc_pending = ? "
-                     "WHERE job_key = ?", (new_state, at, at, lane_exit_code, 1 if "REGISTERED" in states else 0,
-                                           job["job_key"]))
+        owed = "PENDING" if "REGISTERED" in states else ""   # s7.3: qc-audit then the UI projection, for new takes only
+        conn.execute("UPDATE jobs SET state = ?, intake_at = ?, updated_at = ?, lane_exit_code = ?, qc_pending = ?, "
+                     "qc_state = ?, ui_state = ? WHERE job_key = ?",
+                     (new_state, at, at, lane_exit_code, 1 if owed else 0, owed, owed, job["job_key"]))
         add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind="JOB_" + new_state, state=new_state,
                   payload={"children": {d.slot["slot_id"]: d.state for d in decisions},
                            "lane_status": _safe_status(lane)})
@@ -758,14 +787,142 @@ def _safe_status(lane: dict[str, Any] | None) -> str | None:
 
 
 def _commit_only_ambiguous(job: dict[str, Any], store: JobStore, decisions: list[Decision], lane_exit_code: int | None,
-                           broker_db: Path, afp_root: Path, settle_broker: bool = True) -> dict[str, Any]:
+                           broker_db: Path, afp_root: Path, settle_broker: bool = True, run_muse_steps: bool = True,
+                           muse_runner: MuseRunner | None = None) -> dict[str, Any]:
     _write_decisions(store, job, decisions, [("REQUEST_MODIFIED_OR_MISSING", job["job_key"])], None, lane_exit_code)
     fresh = store.find_job(job["job_key"]) or job
     # the halt signals (lane exit 4, muse_halt.json, PENDING publication) apply even when the request is unusable (s7.4)
-    post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, None, decisions)
+    post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, None, decisions,
+                        run_muse_steps=run_muse_steps, muse_runner=muse_runner)
     project_events_safely(store, afp_root, job["film_id"])
     return _result(job, store, changed=True, post=post,
                    alarms=[{"code": "REQUEST_MODIFIED_OR_MISSING", "detail": job["job_key"]}])
+
+
+# ---- phase C: qc-audit and the UI projection (s7.3) -------------------------------------------------------------------
+def run_muse_cli(op: str, project: Path, *, timeout_s: float = STEP_TIMEOUT_S) -> tuple[int, str]:
+    """The default :data:`MuseRunner`: Muse's CLI / API in a child process (the environment, incl. ``MUSE_DATA_DIR``, is
+    inherited). Returns ``(exit code, last line of output)``; a start failure or timeout is exit code -1."""
+    if op == "qc-audit":
+        argv = [sys.executable, "-m", "muse_studio.cli", "qc-audit", str(project)]
+    elif op == "ui-projection":
+        argv = [sys.executable, "-c", _UI_SNIPPET, str(project)]
+    else:
+        raise ValueError(f"unknown Muse step {op!r}")
+    try:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                              timeout=timeout_s, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return -1, f"{type(exc).__name__}: {exc}"[:200]
+    tail = [ln for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
+    return proc.returncode, (tail[-1] if tail else "")[:200]
+
+
+def _claim_step(store: JobStore, job_key: str, col: str, at_col: str) -> str | None:
+    """Atomically move ``col`` PENDING/FAILED (or a stale RUNNING) -> RUNNING. Returns the claim stamp (the fencing
+    token: ``_finish_step`` only completes the claim that still owns it); None = done, or another intake runs it."""
+    stale = (datetime.now(timezone.utc) - timedelta(seconds=STEP_CLAIM_TTL_S)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    stamp = _now()
+    with store.transaction() as conn:
+        won = conn.execute(
+            f"UPDATE jobs SET {col} = 'RUNNING', {at_col} = ? WHERE job_key = ? AND ({col} IN ('PENDING', 'FAILED') "
+            f"OR ({col} = 'RUNNING' AND {at_col} < ?))", (stamp, job_key, stale)).rowcount
+    return stamp if won else None
+
+
+def _finish_step(store: JobStore, job: dict[str, Any], col: str, at_col: str, stamp: str, state: str, kind: str,
+                 detail: str, payload: dict[str, Any] | None = None) -> bool:
+    """Record the outcome of the claim ``stamp``; False (nothing written) = the claim was taken over after it expired."""
+    with store.transaction() as conn:
+        if not conn.execute(f"UPDATE jobs SET {col} = ?, updated_at = ? WHERE job_key = ? AND {col} = 'RUNNING' "
+                            f"AND {at_col} = ?", (state, _now(), job["job_key"], stamp)).rowcount:
+            return False
+        conn.execute("UPDATE jobs SET qc_pending = CASE WHEN qc_state IN ('PENDING', 'RUNNING', 'FAILED') "
+                     "OR ui_state IN ('PENDING', 'RUNNING', 'FAILED') THEN 1 ELSE 0 END WHERE job_key = ?",
+                     (job["job_key"],))
+        if state == "FAILED":
+            add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind="ALARM", state=kind, reason=detail)
+        else:
+            add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind=kind, state=state, reason=detail,
+                      payload=payload or {})
+    return True
+
+
+def _report_identity(muse_film: Path) -> tuple[int, int] | None:
+    try:
+        st = (muse_film / "qc_audit_report.json").stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _audit_report(muse_film: Path, before: tuple[int, int] | None) -> tuple[dict[str, Any] | None, str]:
+    """The parseable ``qc_audit_report.json`` (s8) this qc-audit run rewrote (its identity differs from ``before``):
+    exit 0 alone proves nothing, and a report left by an earlier run proves nothing either."""
+    path = muse_film / "qc_audit_report.json"
+    try:
+        if _report_identity(muse_film) == before:
+            return None, "qc_audit_report.json was not rewritten"
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, "qc_audit_report.json missing or unreadable"
+    if not isinstance(report, dict) or not isinstance(report.get("per_shot_qc"), dict):
+        return None, "qc_audit_report.json has no per_shot_qc"
+    return report, ""
+
+
+def _muse_steps(job: dict[str, Any], store: JobStore, runner: MuseRunner) -> dict[str, Any]:
+    """``qc-audit`` then, only once it is DONE, the UI projection (s7.3). Each step is claimed, run with NO AFP lock, and
+    recorded; a failure is a FAILED step plus an ALARM, never an exception, and the next intake retries only that step."""
+    out: dict[str, Any] = {}
+    muse_film = Path(job["muse_film"])
+    key = job["job_key"]
+    for step, col, at_col, op in (("qc", "qc_state", "qc_at", "qc-audit"),
+                                  ("ui", "ui_state", "ui_at", "ui-projection")):
+        try:
+            if step == "ui" and (store.find_job(key) or {}).get("qc_state") != "DONE":
+                break
+            stamp = _claim_step(store, key, col, at_col)
+            if stamp is None:
+                state = (store.find_job(key) or {}).get(col, "")
+                out[step] = state if state in ("DONE", "SKIPPED", "") else "BUSY"   # BUSY: another intake runs it
+                if out[step] == "BUSY":
+                    break
+                continue
+            before = _report_identity(muse_film)
+            try:
+                code, tail = runner(op, muse_film)
+            except Exception as exc:   # a runner bug is a failed step, not a crashed intake
+                code, tail = -1, f"{type(exc).__name__}: {exc}"[:200]
+            if step == "qc":
+                report, why = _audit_report(muse_film, before) if code == 0 else (None, "")
+                if report is None:
+                    out[step] = "FAILED"
+                    if not _finish_step(store, job, col, at_col, stamp, "FAILED", "QC_AUDIT_FAILED",
+                                        f"qc-audit exit {code}: {tail}" if code != 0 else why):
+                        out[step] = "FENCED"
+                    break
+                if not _finish_step(store, job, col, at_col, stamp, "DONE", "QC_AUDIT_DONE", "qc-audit ran",
+                                    {"passed_clips": len(report.get("passed_clips") or {}),
+                                     "failed_or_missing": len(report.get("failed_or_missing") or [])}):
+                    out[step] = "FENCED"   # the claim expired and another intake owns the step now
+                    break
+                out[step] = "DONE"
+            else:
+                if code != 0 or tail not in (UI_PROJECTED, UI_SKIPPED):
+                    out[step] = "FAILED"
+                    if not _finish_step(store, job, col, at_col, stamp, "FAILED", "UI_PROJECTION_FAILED",
+                                        f"projection exit {code}: {tail}"):
+                        out[step] = "FENCED"
+                    break
+                state = "DONE" if tail == UI_PROJECTED else "SKIPPED"
+                out[step] = state if _finish_step(store, job, col, at_col, stamp, state, "UI_PROJECTION_" + state,
+                                                  tail) else "FENCED"
+        except Exception as exc:   # the job DB itself failed: the step stays claimed/open and resumable, report loudly
+            out[step] = "ERROR"
+            out["muse_steps_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            break
+    return out
 
 
 # ---- phase C: after the commit ---------------------------------------------------------------------------------------
@@ -781,7 +938,8 @@ def _halt_signals(job: dict[str, Any], lane: dict[str, Any] | None, lane_exit_co
 
 
 def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exit_code: int | None, settle_broker: bool,
-                 afp_root: Path, lane: dict[str, Any] | None, decisions: list[Decision]) -> dict[str, Any]:
+                 afp_root: Path, lane: dict[str, Any] | None, decisions: list[Decision], *, run_muse_steps: bool = True,
+                 muse_runner: MuseRunner | None = None) -> dict[str, Any]:
     """The steps after the job DB commit; each is retried by a later intake until it is recorded done."""
     post: dict[str, Any] = {}
     if lane is None:
@@ -842,5 +1000,7 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
         post["broker_settled"] = not failures
         if failures:
             post["broker_settle_failures"] = failures
+    if run_muse_steps:
+        post.update(_muse_steps(job, store, muse_runner or run_muse_cli))
     project_events_safely(store, afp_root, job["film_id"])
     return post
