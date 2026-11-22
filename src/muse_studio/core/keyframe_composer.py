@@ -18,6 +18,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageStat
 try:
     from .batch_packager import BatchPackager, KeyframeItem
     from .staging import require_current_staging
+    from .film_ledger_lock import write_design_bytes
     from .headless_muse_client import (
         BlockedException,
         GenerationFailedException,
@@ -28,6 +29,7 @@ try:
 except ImportError:
     from core.batch_packager import BatchPackager, KeyframeItem
     from core.staging import require_current_staging
+    from core.film_ledger_lock import write_design_bytes
     from core.headless_muse_client import (
         BlockedException,
         GenerationFailedException,
@@ -120,7 +122,8 @@ class KeyframeComposer:
                 report["rejected"].append({"id": item.kf_id, "errors": errors})
                 continue
             target = anchors_dir / f"{item.kf_id}.png"
-            target.write_bytes(source.read_bytes())
+            # the film directory is the story bible's (lane contract §10 #6: design write under the film-ledger lock)
+            write_design_bytes(Path(bible_path).parent, target, source.read_bytes())
             report["turnarounds_generated"].append(str(target))
 
         changed = False
@@ -647,7 +650,7 @@ class KeyframeComposer:
                     ok, errs, _ = cls.verify_keyframe_image(src_p)
                     if ok:
                         dest_p = dirs["anchors"] / f"{kf_id}.png"
-                        dest_p.write_bytes(src_p.read_bytes())
+                        write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                         report["anchors_generated"].append(str(dest_p))
                     else:
                         report["rejected"].append({"id": kf_id, "errors": errs})
@@ -674,7 +677,7 @@ class KeyframeComposer:
                         ok, errs, _ = cls.verify_keyframe_image(src_p)
                         if ok:
                             dest_p = dirs["setups"] / f"{kf_id}.png"
-                            dest_p.write_bytes(src_p.read_bytes())
+                            write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                             report["setups_generated"].append(str(dest_p))
                         else:
                             report["rejected"].append({"id": kf_id, "errors": errs})
@@ -720,7 +723,7 @@ class KeyframeComposer:
                     ok, errs, _ = cls.verify_keyframe_image(src_p)
                     if ok:
                         dest_p = dirs["keyframes"] / f"{kf_id}.png"
-                        dest_p.write_bytes(src_p.read_bytes())
+                        write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                         kf_index[kf_id] = str(dest_p)
                         report["keyframes_generated"].append(str(dest_p))
                     else:

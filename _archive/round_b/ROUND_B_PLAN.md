@@ -365,14 +365,12 @@ Codex round 2 left two partial items; one commit each, each with a test that fai
   child process) under `film_lock` + film-ledger lock, right before `register_take`. Changed / removed ->
   `SLOT_INELIGIBLE_DESIGN_CHANGED` / `SLOT_INELIGIBLE_SHOT_REMOVED`; unreadable -> `DESIGN_UNREADABLE`; nothing registered
   or settled. Test: a checker that moves the design on its 2nd call (redesign / remove / unreadable).
-- **H1 (b) BACKLOGGED, not done** (invasive). The Muse design writers: `screenplay_compiler` (plain `write_text` of
-  `shots_manifest.json`), `PromptRepairAgent` rewrites in `parallel_pool_engine` (2 sites) and `autoprod_orchestrator`, and
-  the keyframe composer. They serialise on `.autoprod.lock` in the Muse project dir, not `.film_ledger.lock`, and
-  `muse_studio` does not import `film_pipeline` (the lock primitive lives there). More than one writer plus a lock-order
-  question -> residual window written into contract s10 #6.
-
-**Backlog:** make every design writer take the film-ledger lock innermost (move or duplicate the lock primitive into
-`muse_studio`, fix the order `.autoprod.lock` -> film lock -> ledger lock, test with a writer racing intake).
+- **H1 (b) CLOSED in A6-fix3** (`studio/a6-fix3`): `muse_studio.core.film_ledger_lock` (stdlib only, same OS lock as AFP's
+  `film_ledger_lock`) is taken innermost around the write itself by every design writer: the `screenplay_compiler`
+  manifest write, the two `PromptRepairAgent` repair rewrites, and every first-frame / extra-ref image write
+  (`parallel_pool_engine`, `keyframe_composer`, `app.upload_ref_image`). Tests: interop in both directions, a real writer
+  blocked between the re-check and `register_take`, an unlocked control that lands, and the inverse (intake waits for a
+  writer). Contract s10 #6 updated; the residual window is gone.
 
 **Tests (offline, targeted):** 14-file set + `test_design_check.py` = 514 passed, 2 skipped, 0 failed (9m14s).
 

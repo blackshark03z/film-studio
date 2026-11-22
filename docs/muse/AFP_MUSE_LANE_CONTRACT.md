@@ -430,7 +430,8 @@ wave. Only the rows below may differ.
 - **Broker side.** Broker txn (`BEGIN IMMEDIATE`) → halt-file lock, which is always the innermost lock.
   - The broker `check` takes the halt-file lock inside its txn and holds it through the commit of SUBMITTING.
   - Under that lock it reads the AFP halt, `MUSE_HALT_FILE`, the `halt_pending/` dir and `allocator_owner.json`.
-- **Muse side.** Muse's own locks nest only as halt-file → film ledger → accounts. In P1 each is taken alone.
+- **Muse side.** Muse's own locks nest only as halt-file → film ledger → accounts. In P1 each is taken alone. A design writer
+  (§10 #6) takes the film-ledger lock alone and last, only around the write itself.
 - **Rule.** Muse never calls the broker (CLI or API) and never waits on a broker txn while holding ANY Muse lock
   (halt-file, film ledger, accounts).
 
@@ -597,12 +598,21 @@ otherwise.
     The check runs twice: once before the film locks (cheap early exit) and again inside `_commit`, under `film_lock` +
     the film-ledger lock, immediately before `register_take` (a redesign that lands while intake waits for the locks is
     caught by the second run).
-  - **Residual window (known, backlogged):** the Muse design writers do not take the film-ledger lock, so a redesign
-    that lands between the under-lock re-check and `register_take` (milliseconds, one child process call) is not
-    excluded. The writers are `screenplay_compiler` (`shots_manifest.json`, plain write), `PromptRepairAgent` rewrites in
-    `parallel_pool_engine` (two sites) and `autoprod_orchestrator`, and the keyframe composer; they serialise on
-    `.autoprod.lock` in the Muse project dir, not on `.film_ledger.lock`, and `muse_studio` does not import
-    `film_pipeline`. Closing it needs all of them to take the film-ledger lock innermost (ROUND_B_PLAN s10 backlog).
+  - **Design writer lock (A6-H1, closed):** every Muse writer of the design takes the SAME film-ledger lock
+    (`<muse film>/.film_ledger.lock`, `muse_studio.core.film_ledger_lock`, a byte-for-byte mirror of AFP's primitive: one
+    byte, `msvcrt.locking` / `flock`, 20 ms poll, 30 s `TimeoutError`; it does not import `film_pipeline`) around the
+    WRITE ITSELF, innermost. Intake holds `film_lock` + this lock from the re-check to `register_take`, so no writer can
+    land inside that span: it blocks until registration ends, and a writer that got there first is seen by the re-check
+    (AMBIGUOUS). The locked writes are the `shots_manifest.json` write in `screenplay_compiler` and the two
+    `PromptRepairAgent` repair rewrites (`autoprod_orchestrator._write_design_manifest`, used by `parallel_pool_engine`
+    too), and every write/replace of a first-frame or extra-ref image (`parallel_pool_engine`, `keyframe_composer`,
+    `app.upload_ref_image`, via `write_design_bytes`). Not design, so not locked: `keyframes_index.json`,
+    `story_bible.json`, state/checkpoint/audit files, clip and strip copies, job-dir writes. A writer never holds the lock
+    across a model or network call, a send or a long render (the data is produced first, the lock covers only the write),
+    and never takes `.autoprod.lock`, a BatchLock or `film_lock` while holding it (§11). Proof: cross-process interop in
+    both directions (`tests/test_film_ledger_lock_interop.py`) and a real concurrent writer in
+    `tests/test_a6_h1_design_writer_lock.py` (blocked inside the window, an unlocked control that does land, and the
+    inverse where intake waits for a writer).
   - A new shot version is a different take identity and is not blocked by it.
   - The account stays HELD until the broker reconciles the old child.
 - **#7: per-child RESULT (Round A).**
