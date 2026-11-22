@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import subprocess
 import sys
 from typing import Any, Callable, Iterable
@@ -67,12 +66,31 @@ def default_kill(pid: int) -> tuple[bool, str]:
 
 
 def _split_command_line(command_line: str) -> list[str]:
-    """Windows command line -> arguments (quotes stripped). Unparseable -> [] (never a lane)."""
-    try:
-        parts = shlex.split(command_line or "", posix=False)
-    except ValueError:
+    """Windows command line -> argv exactly as Windows (``CommandLineToArgvW``, the rule the C runtime and Python follow)
+    splits it, so quoted / escaped text can never fake a ``-m`` token. Off Windows, or on any parsing doubt -> []
+    (never a lane: a missed lane is the accepted residual, a wrong kill is not)."""
+    text = command_line or ""
+    if not text.strip() or sys.platform != "win32":
         return []
-    return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] == '"' else p for p in parts]
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        shell32, kernel32 = ctypes.windll.shell32, ctypes.windll.kernel32
+        shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+        shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
+        argc = ctypes.c_int(0)
+        argv = shell32.CommandLineToArgvW(text, ctypes.byref(argc))
+        if not argv:
+            return []
+        try:
+            return [argv[i] for i in range(argc.value)]
+        finally:
+            kernel32.LocalFree(ctypes.cast(argv, wintypes.HLOCAL))
+    except Exception:  # noqa: BLE001 - doubt is never a lane
+        return []
 
 
 def is_muse_lane(command_line: str) -> bool:

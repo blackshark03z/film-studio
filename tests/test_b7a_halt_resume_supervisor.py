@@ -386,6 +386,8 @@ def test_is_muse_lane_matches_the_real_lane_argv_with_spaced_paths():
     'python.exe -Icpass -m muse_studio.pool_runner --batch-request x.json',
     'python.exe -- -m muse_studio.pool_runner --batch-request x.json',
     'python.exe --check-hash-based-pycs never -m muse_studio.pool_runner --batch-request x.json',
+    'python.exe -X "review=\\" -m muse_studio.pool_runner --batch-request x" -c "import time"',
+    'python.exe -X "a=\\\\\\" -m muse_studio.pool_runner --batch-request x" -c pass',
 ])
 def test_is_muse_lane_refuses_code_mode_and_unknown_options(cmd):
     assert not LS.is_muse_lane(cmd)
@@ -393,3 +395,28 @@ def test_is_muse_lane_refuses_code_mode_and_unknown_options(cmd):
 
 def test_is_muse_lane_accepts_allowlisted_flags_before_m():
     assert LS.is_muse_lane("python.exe -B -u -Xutf8 -W ignore -IB -m muse_studio.pool_runner videos --batch-request x")
+
+
+_TRICKY = [
+    r'python.exe -X "review=\" -m muse_studio.pool_runner --batch-request x" -c "print(1)"',
+    r'python.exe -X "a=\\\" -m muse_studio.pool_runner --batch-request x" -c "print(1)"',
+    r'python.exe -X "a=b c" -c "print(1)" -m muse_studio.pool_runner --batch-request x',
+    r'python.exe -X utf8 -c "print(1)" "x\"y" --batch-request "D:\a b\c.json"',
+]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows argv rules")
+@pytest.mark.parametrize("cmd", _TRICKY)
+def test_split_command_line_equals_what_a_real_python_child_sees(cmd):
+    """The parser must agree with the interpreter itself: run a harmless child (`-c` prints its argv) with the exact
+    command line and compare. Our split of [python, options..., -c, code, args...] must give the same program args."""
+    import subprocess as _sp
+    exe = sys.executable
+    line = cmd.replace("python.exe", _sp.list2cmdline([exe]), 1).replace(
+        '"print(1)"', '"import sys,json; print(json.dumps(sys.argv[1:]))"')
+    out = _sp.run(line, capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+    child_args = __import__("json").loads(out)
+    ours = LS._split_command_line(line)
+    code_at = ours.index("-c")
+    assert ours[code_at + 2:] == child_args
+    assert not LS.is_muse_lane(line)
