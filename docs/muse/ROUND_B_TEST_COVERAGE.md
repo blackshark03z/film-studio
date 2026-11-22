@@ -42,6 +42,7 @@ Ids: `A:` = `tests/`, `M:` = `src/muse_studio/tests/`. New files: `A:test_round_
 | Allocator: Muse never writes `allocator_owner.json` | COVERED | `M:alloc::test_allocator_claim_module_only_reads`, `test_alloc_never_written` | |
 | Other: probe JSON has no secret field | COVERED | `M:b5::test_probe_whitelist_and_shape` | |
 | Other: a Muse block sets both halts | COVERED | `A:rbh::test_block_sets_both_halts`; `M:rbhm::test_block_sets_both_halts` | |
+| Recovery drills (s14): (1) kill the lane after Enter -> no resend, child AMBIGUOUS then reconciled; (2) kill the brain mid-film -> a fresh session resumes from the journal, zero resends | COVERED | (1) `M:test_round_a_lane_muse.py::test_a_ledger_blocks_after_kill`, `test_a_token_never_stored_after_kill`, `test_a_design_change_outstanding` (real process kill after `.sending`); real pilot `5b7651c5547e` AMBIGUOUS -> reconciled -> REGISTERED, zero resends. (2) `A:test_sequence_orchestrator.py::test_crash_mid_scene1_reenters_once`, `A:test_v2_010e_journal_001.py` (01-06) | B7 2026-11-23: each drill set run 3x, 3/3 + 15/15 passed every run, no flake |
 
 ## Residual window (accepted, contract s11)
 
