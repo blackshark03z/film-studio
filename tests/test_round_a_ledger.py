@@ -341,6 +341,40 @@ def test_a_job_ledger_unreadable_holds_a_result(tmp_path: Path) -> None:
     _assert_held(w, "JOB_LEDGER_UNREADABLE")
 
 
+@pytest.mark.parametrize("kind", ["directory", "symlink", "dangling_symlink"])
+def test_a_job_ledger_not_a_regular_file_holds_a_result(tmp_path: Path, kind: str) -> None:
+    """A directory or a symlink at the job-dir ledger path is NOT an absent ledger: it cannot rule a mark out, so a RESULT is
+    held (A6 H2). Only true absence means no marks."""
+    w = _result_world(tmp_path)
+    p = w.job_dir / "unconfirmed_submissions.json"
+    if kind == "directory":
+        p.mkdir()
+    else:
+        target = tmp_path / "elsewhere.json"
+        if kind == "symlink":
+            target.write_text(json.dumps({"entries": []}), encoding="utf-8")
+        try:
+            p.symlink_to(target)
+        except (OSError, NotImplementedError):
+            pytest.skip("this OS cannot create a symlink here")
+    w.write_lane_result([w.lane_child(0)])
+    _intake(w)
+    _assert_held(w, "JOB_LEDGER_UNREADABLE")
+
+
+def test_a_read_job_marks_symlink_branch(tmp_path: Path, monkeypatch) -> None:
+    """The symlink branch of read_job_marks without needing symlink privilege: a path that reports is_symlink() is a
+    problem whether or not it resolves; a truly absent path is `no marks`."""
+    from film_pipeline.agentic import lane_intake as LI
+    assert LI.read_job_marks(tmp_path) == ({}, "")
+    (tmp_path / "unconfirmed_submissions.json").write_text(json.dumps({"entries": []}), encoding="utf-8")
+    assert LI.read_job_marks(tmp_path) == ({}, "")
+    real = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self.name == "unconfirmed_submissions.json" or real(self))
+    marks, problem = LI.read_job_marks(tmp_path)
+    assert marks == {} and "not a regular file" in problem
+
+
 # ---- reconciliation without lane_result.json ------------------------------------------------------------------------------
 def _intake(w, **kw):
     kw.setdefault("broker_db", w.broker.db_path)

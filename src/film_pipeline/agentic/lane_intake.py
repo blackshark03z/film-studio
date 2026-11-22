@@ -223,10 +223,13 @@ def stage(job_dir: Path, ev: Evidence, stage_roots: tuple[Path, Path]) -> dict[s
 def read_job_marks(job_dir: Path) -> tuple[dict[str, str], str]:
     """``({slot_id: ineligible_reason}, problem)`` from the job-dir ledger (``unconfirmed_submissions.json``): the mark
     that survives a lost ``lane_result.json``. An absent ledger has no marks; one that exists but cannot be read is a
-    problem (the marks cannot be ruled out)."""
+    problem (the marks cannot be ruled out): only true absence is "no marks"; a directory, a symlink (even a dangling one)
+    or any other non-regular entry at the path is unreadable."""
     path = job_dir / "unconfirmed_submissions.json"
-    if not path.is_file() or path.is_symlink():
+    if not path.exists() and not path.is_symlink():
         return {}, ""
+    if path.is_symlink() or not path.is_file():
+        return {}, f"{path.name} is not a regular file"
     try:
         data = _read_json(path)
         entries = data["entries"]
