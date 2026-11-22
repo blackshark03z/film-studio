@@ -1,3 +1,30 @@
+# 2026-11-22 (late) — ONE coordinator; Round B at A6; pilot film = farmer
+
+**Owner decisions (2026-11-22, this session):**
+- One coordinator session (`local_f2b7d582`, "Techlead 2211", cwd `D:\AI FILM MAKER`) plus N executor sessions in
+  parallel. The Muse TL (`local_e75f8a13`) was asked to hand over and stand down; executor `local_edb65856` (A5/A6
+  in `wt-round-b`) now reports to the coordinator. Supersedes "Who does what" below.
+- First real film (P1) = `D:\Youtube\Vận hành kênh\Black Drama\wanglin08ma\Test\farmer\English [en].srt`
+  (58.5 min, 1496 cues). The adaptation stage must also save the adapted SRT to `<input dir>\final\` (new subfolder,
+  original untouched). Run a ~2 min demo, review it, then the full film.
+- After the merge is done: archive the old projects (`D:\Muse`, the `AI-Film-Pipeline` checkout, merged worktrees,
+  scratch dirs) to free disk. Permanent deletes are listed and confirmed with the Owner first.
+- Rename to "Film Studio" (O2): coordinator recommends right after B7, as a fresh clone of the same repo in a new
+  folder (keeps history and `studio-rt-*` tags), GitHub repo renamed; old folders archived read-only. Owner has not
+  picked the timing yet.
+
+**State.** `studio/round-b` at `dee1463e`: A4, B4 (merged 85ed70d1), A5 done; A6 in progress (B14 parity PASS at
+2049764f; Codex fixes H2 b53dd7eb, H3 804134f2, M4 dee1463e; more in flight). Coordinator check at 804134f2: 8-file
+targeted suite 284 passed, 2 skipped (symlink not allowed on this OS), 0 failed.
+
+**Order.** A6 done (no Codex High) → new runtime tag → real lane pilot (1 batch, 2-3 shots) → B3, B5, B6, B7 →
+merge to `feature/drama-preprod-p0`, push (origin PRIVATE) → rename/new clone → archive old → SRT `final\` export →
+P1 farmer: 2 min demo → full.
+
+**Test command fix.** Drop `PLAYWRIGHT_BROWSERS_PATH=C:\m3tmp\pw-browsers` (only chromium 1255 there; tests need
+1223). Default browser dir works:
+`PYTHONPATH="<tree>/src" python -m pytest <files> -q --tb=short -p no:cacheprovider`
+
 # 2026-11-22 — HANDOFF for Claude account switch (AFP coordinator)
 
 **Resume here.** The merge (AFP + Muse into one Film Studio) is the only work. Real Muse sends are Owner-allowed
