@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:
+    from .core import allocator_claim
     from .core.account_manager import AccountManager
     from .core.autoprod_orchestrator import BusyAccountDetector
     from .core.config import ACCOUNTS_FILE, PROFILES_DIR
@@ -47,6 +48,7 @@ try:
         write_lane_file,
     )
 except ImportError:
+    from core import allocator_claim
     from core.account_manager import AccountManager
     from core.autoprod_orchestrator import BusyAccountDetector
     from core.config import ACCOUNTS_FILE, PROFILES_DIR
@@ -121,6 +123,10 @@ def _account_manager(args: argparse.Namespace) -> AccountManager:
 
 
 def cmd_open(args: argparse.Namespace) -> Dict[str, Any]:
+    # Allocator single mode (contract section 11): one plain read of the AFP claim, before anything is written.
+    refusal = allocator_claim.allocator_refusal(bool(args.simulate))
+    if refusal:
+        raise LaneError(refusal, "refused by the AFP allocator claim (allocator_owner.json); nothing was written")
     lane_id = args.lane.strip()
     if not lane_id:
         raise LaneError("BAD_LANE_ID", "--lane must not be empty")
