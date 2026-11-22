@@ -51,11 +51,24 @@ _build_rt5.log`.
   browsers copied from -4 (rev 1255); `runtime check` ok, 0 errors.
   Pilot run 2 handed to rb-pilot `local_68cd163e`: tag -5, new wave, S01-S03, logs `_pilot_logs_*` onward;
   rb-pilot reports and STOPS. The coordinator then reviews the takes.
+- **Pilot run 2 (tag -5): NOT SENT.** Refused at `lane prepare`, SHOT_VERSION_BUSY: the pilot-1 children of job
+  55130af07356 are AMBIGUOUS. L-pilot2 RELEASED, spent 0; no ACTIVE lease. Log: `_pilot_logs_prepare.json`.
+  - Root cause: the lane refused at REQUEST_INVALID before writing `film_send_ledger.json`. The lane child custody
+    was NOT_SENT_PROVEN and the broker was final NOT_SENT, but intake (`lane_intake.py` ~L427) treats a missing
+    ledger as FILM_LEDGER_UNREADABLE_OR_INVALID → AMBIGUOUS.
+  - Decision (coordinator): fix intake with a narrow rule. NOT_SENT "LANE_REFUSED_BEFORE_LEDGER" only if:
+    - the ledger is ABSENT (new `LedgerAbsent`), not invalid;
+    - the lane status is REFUSED (pre-send reason) and the child is NOT_SENT_PROVEN;
+    - the broker is final NOT_SENT and never past Enter;
+    - there are no files;
+    - the film ledger is never written.
+  - Rejected: manual DB close (no proof path) and shot_version 2 (hides the defect). rb-pilot is implementing it;
+    the coordinator reviews (+ Codex), then cuts tag -6, re-intakes 55130af07356 and runs pilot run 2.
 - Backlog:
   - (b) `afp-film new` leaves `04_shots.json` = `{}`, so `broker acquire` fails FILM_BUDGET_UNAVAILABLE (KeyError
     'shots').
   - AFP `halt clear` does not run the Muse clear.
-- Next: build/check tag -5 → pilot run 2 (new wave, S01-S03) → B5 → B3 → B6 (executor) → B7 (coordinator).
+- Next: intake fix review → tag -6 → re-intake pilot-1 job → pilot run 2 → B5 → B3 → B6 (executor) → B7 (coordinator).
 
 # 2026-11-22 (late) — ONE coordinator; Round B at A6; pilot film = farmer
 
