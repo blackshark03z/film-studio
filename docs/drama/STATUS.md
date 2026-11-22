@@ -64,11 +64,23 @@ _build_rt5.log`.
     - the film ledger is never written.
   - Rejected: manual DB close (no proof path) and shot_version 2 (hides the defect). rb-pilot is implementing it;
     the coordinator reviews (+ Codex), then cuts tag -6, re-intakes 55130af07356 and runs pilot run 2.
+- Intake fix 0bcbe2ec on `studio/round-b` (rb-pilot):
+  - new `LedgerAbsent` and an allowlist `LANE_REFUSED_PRE_LEDGER_CODES`;
+  - NOT_SENT "LANE_REFUSED_BEFORE_LEDGER" requires: ledger absent, lane REFUSED + NOT_SENT_PROVEN, an allowlisted
+    reason, broker final NOT_SENT with no CHECK_GO, and no files; a ledger appearing during intake → AMBIGUOUS;
+  - +43 tests. Test files run: 343 passed, 7 failed, the same 7 on HEAD (subprocess without film_studio).
+  It does NOT release job 55130af07356:
+  - the pre-trust REQUEST_INVALID refusal (`lane_producer.py` ~L699-705) writes NO lane_result.json (stdout only);
+  - `intake_job` only decides ADMITTED jobs.
+  - Decision: S01-S03 stay AMBIGUOUS/held (correct by design). Pilot run 2 re-runs on 3 OTHER silent shots of the
+    same copy, tag -5, new wave; logs `_pilot_logs_*`. 0bcbe2ec gets a Codex review in B7.
 - Backlog:
+  - (R1) no reconcile path for an AMBIGUOUS lane job (intake_job only decides ADMITTED). (R2) a pre-trust
+    producer refusal leaves only stdout evidence; persist it so intake can prove NOT_SENT. Then release 55130af07356.
   - (b) `afp-film new` leaves `04_shots.json` = `{}`, so `broker acquire` fails FILM_BUDGET_UNAVAILABLE (KeyError
     'shots').
   - AFP `halt clear` does not run the Muse clear.
-- Next: intake fix review → tag -6 → re-intake pilot-1 job → pilot run 2 → B5 → B3 → B6 (executor) → B7 (coordinator).
+- Next: pilot run 2 on other shots (tag -5) → review takes → B5 → B3 → B6 (executor) → B7 (coordinator).
 
 # 2026-11-22 (late) — ONE coordinator; Round B at A6; pilot film = farmer
 
