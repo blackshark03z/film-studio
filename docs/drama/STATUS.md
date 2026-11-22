@@ -22,7 +22,11 @@
   Pipeline-wise the pilot is a pass (send -> settle -> register -> qc); creatively the takes need shot redesign
   (counterpart in frame, locked camera, one action). Recorded as film work, not a lane defect. QC_REFERRAL: S20
   hard background jump f2->f3 passed qc-audit -> BACKLOG: qc-audit scene-cut detection inside a take.
-- In progress: Codex on 732755e0..b5b71bc3. Next: B3 check -> B6 -> B7 -> rename/one project.
+- Codex on 732755e0..b5b71bc3 (D4/D5 fixes): ACCEPT, no High, no Medium.
+- B3 confirmed covered: broker check before every Enter (55c40b31) + lane mode accepts only BrokerLeaseGuard
+  (e60cc053). B5 merged (b2061825).
+- In progress: B6 = contract §14 "Round B tests" coverage map + missing tests (worker, tests only; map ->
+  `docs/muse/ROUND_B_TEST_COVERAGE.md` on studio/round-b). Next: B7 -> rename/one project.
 
 # 2026-11-23 (night) — R2/R3 accepted, tag -1 built; D3 found, fix in progress (Owner asleep, autonomous)
 
