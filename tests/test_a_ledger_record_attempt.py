@@ -79,7 +79,12 @@ def cli(args_payload: Any, *, raw: str | None = None, extra: list[str] | None = 
 def muse(tmp_path: Path) -> Path:
     d = tmp_path / "muse_film"
     d.mkdir()
+    (d / LL.FILM_DIR_MARKER).write_text("{}", encoding="utf-8")   # what AFP writes into every Muse project
     return d
+
+
+def tree(root: Path) -> set[str]:
+    return {str(p.relative_to(root)) for p in root.rglob("*")}
 
 
 # ---- the happy path ----------------------------------------------------------------------------------------------------
@@ -285,6 +290,62 @@ def test_a_usage_is_exit_2_and_writes_nothing(muse: Path, mutate) -> None:
     code, out = cli(p)
     assert (code, out["ok"], out["code"]) == (2, False, "USAGE"), out
     assert not (muse / LL.LEDGER_NAME).exists()
+
+
+# ---- a wrong film dir is never a fresh film ---------------------------------------------------------------------------
+def test_a_wrong_film_dir_is_usage_and_creates_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Relative path, missing directory, directory without the marker, a file: USAGE, and nothing is created."""
+    missing = tmp_path / "typo" / "muse_film"
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    afile = tmp_path / "afile"
+    afile.write_text("x", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "rel").mkdir()
+    (tmp_path / "rel" / LL.FILM_DIR_MARKER).write_text("{}", encoding="utf-8")   # a real film dir, but named relatively
+    before = tree(tmp_path)
+    cases = {"relative": "rel", "relative dot": "./rel", "missing": str(missing), "no marker": str(bare),
+             "a file": str(afile), "drive-relative": "C:rel", "empty": ""}
+    for name, path in cases.items():
+        p = payload(Path("x"))
+        p["muse_film"] = path
+        out = LL.record_attempts(p)
+        assert (out["ok"], out["code"]) == (False, "USAGE"), (name, out)
+        code, cli_out = cli(p)
+        assert (code, cli_out["code"]) == (2, "USAGE"), (name, cli_out)
+        assert tree(tmp_path) == before, f"{name}: a directory, lock file or ledger was created"
+    assert not missing.exists() and not missing.parent.exists()
+
+
+def test_a_film_id_mismatch_is_refused(muse: Path) -> None:
+    assert LL.record_attempts(payload(muse))["ok"]   # records film_id f1
+    before = (muse / LL.LEDGER_NAME).read_text(encoding="utf-8")
+    p = payload(muse, [slot(1, shot="S099", batch="b2")], batch="b2", wave="w2")
+    p["film_id"] = "f2"
+    out = LL.record_attempts(p)
+    assert (out["ok"], out["code"], out["reason"]) == (False, "USAGE", "film_id does not match the film dir")
+    code, cli_out = cli(p)
+    assert (code, cli_out["code"]) == (2, "USAGE")
+    assert (muse / LL.LEDGER_NAME).read_text(encoding="utf-8") == before
+    p["film_id"] = "f1"
+    assert LL.record_attempts(p)["ok"]
+
+
+def test_a_film_id_recorded_in_story_bible_must_match(muse: Path) -> None:
+    (muse / LL.FILM_DIR_MARKER).write_text(json.dumps({"film_id": "other"}), encoding="utf-8")
+    out = LL.record_attempts(payload(muse))
+    assert (out["code"], out["reason"]) == ("USAGE", "film_id does not match the film dir")
+    assert not (muse / LL.LEDGER_NAME).exists()
+    (muse / LL.FILM_DIR_MARKER).write_text(json.dumps({"film_id": "f1"}), encoding="utf-8")
+    assert LL.record_attempts(payload(muse))["ok"]
+
+
+def test_a_lock_never_creates_the_film_dir_when_told_not_to(tmp_path: Path) -> None:
+    gone = tmp_path / "gone"
+    with pytest.raises(OSError):
+        with LL.film_ledger_lock(gone, 0.1, create_dir=False):
+            pass
+    assert not gone.exists()
 
 
 def test_a_usage_stdin_not_json_and_extra_options(muse: Path) -> None:

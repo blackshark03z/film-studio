@@ -309,7 +309,7 @@ take_index}]}` or `{"ok": false, "code", "reason", "slot_id"?}`. Exit codes: 0 r
 
 | code | when | written? |
 |---|---|---|
-| `USAGE` | malformed payload or stdin | no |
+| `USAGE` | malformed payload or stdin; `muse_film` relative, missing or without `story_bible.json`; `film_id` differs from the one the film dir records | no |
 | `FILM_LEDGER_UNREADABLE` | the file exists but is unreadable or not the §5 shape (never treated as empty) | no |
 | `BLOCKED_BY_FILM_LEDGER` | the same (shot_id, shot_version) has an attempt of another `wave_id` whose status is not `RESOLVED` (a status the contract does not name fails closed) | no |
 | `TAKE_IDENTITY_EXISTS` | the identity already holds an attempt and the slot has no `rebind_of`, or (batch_id, slot_id) is already recorded | no |
@@ -318,8 +318,14 @@ take_index}]}` or `{"ok": false, "code", "reason", "slot_id"?}`. Exit codes: 0 r
 
 - **All or nothing.** Every slot is checked against the ledger as read, and one atomic replace writes them all. One
   refusal refuses the batch and writes nothing.
-- **Absent file.** A missing `film_send_ledger.json` is the first record of a film (an empty ledger). Only an existing
-  file that cannot be read or does not have the shape is refused.
+- **The film dir must already be a Muse film dir (checked before the lock; the verb never creates a directory).**
+  `muse_film` must be an absolute path to an existing directory that holds `story_bible.json` (the file AFP writes into
+  every Muse project, §2), else `USAGE`, and nothing is created: no directory, no lock file, no ledger. If the film dir
+  records a `film_id` (in `story_bible.json` or in an attempt already in its ledger) and it differs from the payload's,
+  the answer is `USAGE` "film_id does not match the film dir". A typo'd path therefore never becomes a fresh film with
+  an empty ledger.
+- **Absent ledger file.** In a valid film dir, a missing `film_send_ledger.json` is the first record of a film (an
+  empty ledger). Only an existing file that cannot be read or does not have the shape is refused.
 - **Rebind.** An accepted rebind appends a new attempt under the same entry; the old attempt stays in the history and no
   second identity is created.
 - **A failed or timed-out call is not "not recorded".** On any answer but `OK`, or on a timeout or an unparsable answer,

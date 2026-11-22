@@ -45,11 +45,13 @@ def ledger_path(muse_film: Path | str) -> Path:
 
 
 @contextmanager
-def film_ledger_lock(muse_film: Path | str, timeout_s: float = LOCK_TIMEOUT_S) -> Iterator[None]:
+def film_ledger_lock(muse_film: Path | str, timeout_s: float = LOCK_TIMEOUT_S, *, create_dir: bool = True) -> Iterator[None]:
     """Exclusive 1-byte OS lock on ``.film_ledger.lock`` (``msvcrt.locking`` on Windows, ``flock`` elsewhere): the
-    primitive Muse's SessionLock uses. TimeoutError after ``timeout_s``."""
+    primitive Muse's SessionLock uses. TimeoutError after ``timeout_s``. ``create_dir=False`` never creates the film
+    directory (``record_attempts`` validates it first; a missing one is an OSError, not a fresh film)."""
     lock = Path(muse_film) / LOCK_NAME
-    lock.parent.mkdir(parents=True, exist_ok=True)
+    if create_dir:
+        lock.parent.mkdir(parents=True, exist_ok=True)
     with lock.open("a+b") as handle:
         if lock.stat().st_size == 0:
             handle.write(b"0")
@@ -245,6 +247,34 @@ def _entry_identity(entry: dict[str, Any]) -> tuple[Any, Any, Any] | None:
     return ti.get("shot_id"), ti.get("shot_version"), ti.get("take_index")
 
 
+FILM_DIR_MARKER = "story_bible.json"   # AFP writes it into every Muse project at the boundary (contract §2)
+
+
+def _film_dir_problem(muse_film: Path) -> str:
+    """Why ``muse_film`` cannot be a Muse film directory ('' when it can). A typo'd, relative or foreign path must not
+    turn into a fresh film with an empty ledger, where every blocking check passes against nothing."""
+    if not muse_film.is_absolute():
+        return "muse_film must be an absolute path"
+    if not muse_film.is_dir():
+        return "muse_film is not an existing directory"
+    if not (muse_film / FILM_DIR_MARKER).is_file():
+        return f"muse_film is not a Muse film directory ({FILM_DIR_MARKER} is missing)"
+    return ""
+
+
+def _film_id_conflict(muse_film: Path, ledger: dict[str, Any], film_id: str) -> bool:
+    """True when the film dir records a film id (``story_bible.json`` or an attempt already in its ledger) that is not
+    ``film_id``. A film dir that records none cannot conflict."""
+    recorded = {a.get("film_id") for e in ledger["entries"] for a in e["attempts"] if a.get("film_id")}
+    try:
+        bible = json.loads((muse_film / FILM_DIR_MARKER).read_text(encoding="utf-8"))
+        if isinstance(bible, dict) and bible.get("film_id"):
+            recorded.add(bible["film_id"])
+    except (OSError, ValueError):
+        pass
+    return any(r != film_id for r in recorded)
+
+
 def _read_for_record(muse_film: Path) -> dict[str, Any]:
     """The ledger to check against. An ABSENT file is the first record of a film (an empty ledger); an unreadable or
     invalid one is ``LedgerError``: it is never treated as empty."""
@@ -308,12 +338,17 @@ def record_attempts(raw_payload: Any, *, lock_timeout_s: float = RECORD_LOCK_TIM
     except PayloadError as exc:
         return _refusal("USAGE", str(exc))
     muse_film = Path(payload["muse_film"])
+    problem = _film_dir_problem(muse_film)
+    if problem:   # before the lock: a wrong path must never get a directory, a lock file or an empty ledger
+        return _refusal("USAGE", problem)
     try:
-        with film_ledger_lock(muse_film, lock_timeout_s):
+        with film_ledger_lock(muse_film, lock_timeout_s, create_dir=False):
             try:
                 ledger = _read_for_record(muse_film)
             except LedgerError as exc:
                 return _refusal("FILM_LEDGER_UNREADABLE", str(exc))
+            if _film_id_conflict(muse_film, ledger, payload["film_id"]):
+                return _refusal("USAGE", "film_id does not match the film dir")
             for slot in payload["slots"]:
                 refused = _slot_refusal(ledger, payload, slot)
                 if refused:
