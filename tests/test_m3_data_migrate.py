@@ -690,6 +690,90 @@ def test_robocopy_without_security_rights_falls_back_to_icacls(tmp_path, capsys,
     assert json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))["acl_method"] == "icacls"
 
 
+class _FakeNtOs:
+    """`os` as seen by data_migrate on any platform: `name == "nt"`, everything else forwarded."""
+    name = "nt"
+
+    def __getattr__(self, attr):
+        return getattr(os, attr)
+
+
+def _dacl_chain(monkeypatch, tmp_path, dacl_write):
+    """`_copy_tree` on a faked Windows where robocopy and icacls leave a DACL difference until `_dacl_write` fixes it."""
+    state = {"fixed": False, "writes": 0}
+    monkeypatch.setattr(data_migrate, "os", _FakeNtOs())
+    monkeypatch.setattr(data_migrate, "_robocopy_exe", lambda: "robocopy")
+    monkeypatch.setattr(data_migrate, "_robocopy", lambda exe, s, d, flags: 0 if flags == "DAT" else 8)
+    monkeypatch.setattr(data_migrate, "_icacls_restore", lambda s, d: False)
+    monkeypatch.setattr(data_migrate, "_acl_diff", lambda s, d: [] if state["fixed"] else ["x [DACL]"])
+
+    def fake_write(s, d):
+        state["writes"] += 1
+        ok = dacl_write(state)
+        return ok
+
+    monkeypatch.setattr(data_migrate, "_dacl_write", fake_write)
+    return state
+
+
+def test_copy_tree_records_dacl_write_when_the_owner_write_fixes_the_diff(monkeypatch, tmp_path):
+    def fix(state):
+        state["fixed"] = True
+        return True
+
+    state = _dacl_chain(monkeypatch, tmp_path, fix)
+    assert data_migrate._copy_tree(tmp_path / "s", tmp_path / "d", [], []) == "dacl-write"
+    assert state["writes"] == 1
+
+
+@pytest.mark.parametrize("fixes", [False, True], ids=["write-returns-false", "diff-remains"])
+def test_copy_tree_refuses_when_the_dacl_write_does_not_deliver(monkeypatch, tmp_path, fixes):
+    def no_fix(state):
+        return fixes  # True: the write claims success but `_acl_diff` still reports a difference
+
+    _dacl_chain(monkeypatch, tmp_path, no_fix)
+    with pytest.raises(data_migrate.Failed, match="MIGRATE_ACL_NOT_PRESERVED") as exc:
+        data_migrate._copy_tree(tmp_path / "s", tmp_path / "d", [], [])
+    assert all(m in str(exc.value) for m in ("icacls", "DACL write", "robocopy"))
+
+
+@needs_windows
+def test_dacl_write_returns_false_instead_of_raising(tmp_path, monkeypatch):
+    """An enumeration error or a path-set mismatch is a plain False (the caller refuses), never an exception."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+
+    def boom(_path):
+        raise RuntimeError("enumeration failed")
+
+    monkeypatch.setattr(data_migrate, "_sddl_map", boom)
+    assert data_migrate._dacl_write(src, dst) is False
+    maps = {src: {".": ("O:x", "D:(A;;FA;;;SY)"), "a": ("O:x", "D:(A;;FA;;;SY)")}, dst: {".": ("O:x", "D:")}}
+    monkeypatch.setattr(data_migrate, "_sddl_map", lambda p: maps[p])
+    assert data_migrate._dacl_write(src, dst) is False
+
+
+@needs_windows
+def test_dacl_write_carries_capability_aces_and_non_inherited_dacls(tmp_path):
+    """A plain data copy loses an explicit capability-SID ACE and the non-auto-inherited DACL flags; the owner DACL write restores both."""
+    src = tmp_path / "src"
+    (src / "dir" / "subdir").mkdir(parents=True)
+    (src / "dir" / "subdir" / "f.txt").write_text("x", encoding="utf-8")
+    (src / "dir" / "g.txt").write_text("y", encoding="utf-8")
+    grant = subprocess.run(["icacls", str(src / "dir" / "subdir"), "/grant", "*S-1-15-3-1024-1:(OI)(CI)(RX)"],
+                           capture_output=True, text=True)
+    assert grant.returncode == 0, grant.stdout[-200:]
+    # a protected DACL (no auto-inherit flag) on one file: inherited ACEs become explicit
+    prot = subprocess.run(["icacls", str(src / "dir" / "g.txt"), "/inheritance:d"], capture_output=True, text=True)
+    assert prot.returncode == 0, prot.stdout[-200:]
+    dst = tmp_path / "dst"
+    shutil.copytree(src, dst)  # data only, no ACLs
+    assert data_migrate._acl_diff(src, dst)
+    assert data_migrate._dacl_write(src, dst) is True
+    assert data_migrate._acl_diff(src, dst) == []
+
+
 @needs_windows
 def test_robocopy_failure_is_a_failed_migration_and_the_source_is_untouched(tmp_path, capsys, monkeypatch):
     src = _make_source(tmp_path)
@@ -859,7 +943,7 @@ def test_plain_tree_migrates_with_a_verified_acl_method(tmp_path, capsys):
     code, out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
     assert code == 0, err
     assert json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))["acl_method"] in (
-        "robocopy", "icacls", "sddl-verified")
+        "robocopy", "icacls", "sddl-verified", "dacl-write")
 
 
 @needs_windows
@@ -877,7 +961,7 @@ def test_extra_ace_survives_the_move_or_the_move_is_refused(tmp_path, capsys):
     code, _out, err = _run(capsys, "migrate", "--source", str(src), "--dest", str(dest))
     if code == 0:
         marker = json.loads((dest / "MIGRATED_FROM.json").read_text(encoding="utf-8"))
-        assert marker["acl_method"] in ("robocopy", "icacls")
+        assert marker["acl_method"] in ("robocopy", "icacls", "dacl-write")
         assert _aces(dest / "projects" / "film" / "a.txt") == want
     else:
         assert code == 1 and "MIGRATE_ACL_NOT_PRESERVED" in err

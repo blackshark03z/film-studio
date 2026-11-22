@@ -25,14 +25,16 @@ migrate: refuses while any lane lease is live or any `*.lock` outside `profiles/
   manifest must equal the source manifest (plus the marker) and the source path must be absent, else the publish and the
   move are undone. Any failure before the publish moves the staging copy to `<dest>.FAILED_<ts>`; nothing is ever deleted.
   ACLs must be preserved (plan section 1.4): robocopy `/COPY:DATS`, else a `icacls /save` + `/restore` (the COPY methods),
-  then ONE PowerShell call per tree (`Get-Acl` + `GetSecurityDescriptorSddlForm('Owner'|'Access')` for the root and every
+  else (an account without SeRestorePrivilege) a plain data copy followed by writing the source DACL of every differing
+  path with `SetFileSecurityW` (DACL only, as the file owner; never owner, group or SACL), then ONE PowerShell call per tree (`Get-Acl` + `GetSecurityDescriptorSddlForm('Owner'|'Access')` for the root and every
   directory and file) is compared source vs staging: the owner (`O:...`) and the whole DACL (`D:...` with its flags and its
   ACEs in order) must be equal as whole strings for every path, no SDDL text is parsed (the group and the SACL are not
   compared). Verification fails closed: a failed or unparsable enumeration, a missing or malformed owner or DACL, a path
   missing on either side or an extra path is `MIGRATE_ACL_NOT_PRESERVED` (subtoken `ACL_VERIFY_FAILED`), as is any
-  difference or both copy methods failing (no override). The marker records `acl_method` (robocopy | icacls |
-  sddl-verified | posix-copystat); `sddl-verified` means the copy method could not restore ACLs but the full owner + DACL of
-  every path was verified equal.
+  difference or all methods failing (no override). The marker records `acl_method` (robocopy | icacls |
+  sddl-verified | dacl-write | posix-copystat); `sddl-verified` means the copy method could not restore ACLs but the full
+  owner + DACL of every path was verified equal; `dacl-write` means the DACLs were written by the owner after the copy
+  and then verified equal.
   `muse_halt.json` and `lane_leases.json` are copied verbatim and their sha256 is recorded in the marker. A halt is never
   cleared or edited.
 rollback: only when the source name is free and every destination file still matches the marker hashes with no extra or
@@ -69,7 +71,7 @@ from pathlib import Path
 
 from film_studio.paths import require_test_owned
 
-TOOL_VERSION = "3"
+TOOL_VERSION = "4"
 MARKER_NAME = "MIGRATED_FROM.json"
 MOVED_SUFFIX = ".MOVED_PRE_M3"
 HALT_NAME = "muse_halt.json"
@@ -438,6 +440,70 @@ def _icacls_restore(source: Path, staging: Path) -> bool:
             pass
 
 
+_DACL_PASSES = 3
+_DACL_SECURITY_INFORMATION = 4
+_SE_DACL_AUTO_INHERIT_BITS = 0x0500  # SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED
+
+
+def _dacl_write(source: Path, staging: Path) -> bool:
+    """Windows only: copy the source DACL of every differing path onto the staging tree with `SetFileSecurityW(DACL only)`.
+
+    For accounts without SeRestorePrivilege: robocopy /COPY:S and `icacls /restore` fail on paths that carry explicit
+    ACEs of foreign SIDs (Chromium's AppContainer capability SIDs), but the file owner may still write the DACL. Only the
+    DACL is written, never the owner, group or SACL. The source DACL SDDL (from `_sddl_map`) is converted to a descriptor;
+    when its flags hold `AI` the auto-inherit control bits are set first, else the kernel drops or adds the flag wrongly.
+    Paths go root first, then by depth, then by name; up to 3 write passes, each re-reading the staging map and writing
+    only the paths that still differ. Returns True only when a read finds nothing differing and no API call failed; any
+    exception or API failure returns False (never raises; `_acl_diff` stays the gate). Nothing here logs descriptor text."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        convert = adv.ConvertStringSecurityDescriptorToSecurityDescriptorW
+        convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)]
+        convert.restype = wintypes.BOOL
+        set_control = adv.SetSecurityDescriptorControl
+        set_control.argtypes = [ctypes.c_void_p, ctypes.c_ushort, ctypes.c_ushort]
+        set_control.restype = wintypes.BOOL
+        set_file_security = adv.SetFileSecurityW
+        set_file_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+        set_file_security.restype = wintypes.BOOL
+        local_free = k32.LocalFree
+        local_free.argtypes = [ctypes.c_void_p]
+        local_free.restype = ctypes.c_void_p
+
+        want = _sddl_map(source)
+        for _ in range(_DACL_PASSES):
+            have = _sddl_map(staging)
+            if set(have) != set(want):
+                return False
+            todo = sorted((r for r in want if want[r][1] != have[r][1]), key=lambda r: (r != ".", r.count("/"), r))
+            if not todo:
+                return True
+            for rel in todo:
+                sddl = want[rel][1]
+                flags = sddl[2:sddl.index("(")] if "(" in sddl else sddl[2:]
+                sd = ctypes.c_void_p()
+                if not convert(sddl, 1, ctypes.byref(sd), None):
+                    return False
+                try:
+                    if "AI" in flags and not set_control(sd, _SE_DACL_AUTO_INHERIT_BITS, _SE_DACL_AUTO_INHERIT_BITS):
+                        return False
+                    target = staging if rel == "." else staging / rel
+                    if not set_file_security(str(target), _DACL_SECURITY_INFORMATION, sd):
+                        return False
+                finally:
+                    local_free(sd)
+        have = _sddl_map(staging)
+        return set(have) == set(want) and all(want[r][1] == have[r][1] for r in want)
+    except Exception:  # noqa: BLE001 - never raises; the caller's `_acl_diff` decides
+        return False
+
+
 def _copy2_tree(source: Path, dest: Path, dirs: list[Path], files: list[Path]) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     for d in dirs:
@@ -452,12 +518,14 @@ def _copy2_tree(source: Path, dest: Path, dirs: list[Path], files: list[Path]) -
 def _copy_tree(source: Path, staging: Path, dirs: list[Path], files: list[Path]) -> str:
     """Copy `source` into the not yet existing `staging`; returns the ACL method that worked.
 
+    Labels: `robocopy | icacls | sddl-verified | dacl-write | posix-copystat`.
     Non-Windows: `shutil.copy2` (`posix-copystat`). Windows (plan section 1.4: ACLs must be preserved, no override):
     robocopy `/COPY:DATS`; if that fails or its DACLs differ, the data is copied (robocopy `/COPY:DAT`, else copy2) and
     the DACLs are applied with `icacls /save` + `/restore`. Either way the owner and the whole DACL of the root and of
     every directory and file of the staging tree must equal the source's, from a complete enumeration (when `icacls
-    /restore` itself failed but everything is equal anyway, the method is recorded as `sddl-verified`); anything else is
-    `MIGRATE_ACL_NOT_PRESERVED` (nothing is deleted)."""
+    /restore` itself failed but everything is equal anyway, the method is recorded as `sddl-verified`). If differences
+    remain, `_dacl_write` writes the source DACLs as the file owner (`dacl-write`) and the comparison is repeated;
+    anything else is `MIGRATE_ACL_NOT_PRESERVED` (nothing is deleted)."""
     if os.name != "nt":
         _copy2_tree(source, staging, dirs, files)
         return "posix-copystat"
@@ -473,10 +541,14 @@ def _copy_tree(source: Path, staging: Path, dirs: list[Path], files: list[Path])
     bad = _acl_diff(source, staging)
     if not bad:  # the comparison is the gate: equal DACLs everywhere, whichever way they got there
         return "icacls" if restored else "sddl-verified"
-    raise Failed(f"{ACL_REFUSAL_CODE}: neither robocopy /COPY:DATS nor icacls /save + /restore could carry the security "
-                 f"descriptors of this tree to the copy, or they could not be verified ({len(bad)} problem(s): "
-                 f"{_names(bad, 5)}); section 1.4 requires them to be preserved, so the move is refused (run it from an "
-                 "account that may write NTFS security)")
+    if _dacl_write(source, staging):  # last method: the owner writes the DACL alone (no restore privilege needed)
+        bad = _acl_diff(source, staging)
+        if not bad:
+            return "dacl-write"
+    raise Failed(f"{ACL_REFUSAL_CODE}: none of robocopy /COPY:DATS, icacls /save + /restore and the owner DACL write could "
+                 f"carry the security descriptors of this tree to the copy, or they could not be verified ({len(bad)} "
+                 f"problem(s): {_names(bad, 5)}); section 1.4 requires them to be preserved, so the move is refused (run "
+                 "it from an account that may write NTFS security)")
 
 
 def _check_dest(source: Path, dest: Path) -> None:
