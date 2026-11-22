@@ -74,6 +74,7 @@ HALT_PUBLICATION_PENDING = "HALT_PUBLICATION_PENDING"   # lane_result halt_publi
 HALT_PENDING_UNWRITTEN = "HALT_PENDING_UNWRITTEN"        # ... and not even its pending marker could be written
 HALT_NOT_PUBLISHED = (HALT_PUBLICATION_PENDING, HALT_PENDING_UNWRITTEN)   # PUBLISHED is the third name of the set
 RESULT_OK_STATUSES ={"PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE"}
+INELIGIBLE_KEY = "ineligible_reason"   # lane mark: the shot was re-designed (DESIGN_CHANGED) or removed (SHOT_REMOVED) while outstanding
 LANE_CUSTODY = ("NOT_SENT_PROVEN", "RESULT", "FAILED_TERMINAL", "AMBIGUOUS")
 EXIT_OK, EXIT_ATTENTION, EXIT_USAGE, EXIT_ERROR = 0, 1, 2, 3
 STEP_OPEN = ("PENDING", "RUNNING", "FAILED")   # qc_state / ui_state values that still owe the step (s7.3)
@@ -219,6 +220,24 @@ def stage(job_dir: Path, ev: Evidence, stage_roots: tuple[Path, Path]) -> dict[s
     return shas
 
 
+def read_job_marks(job_dir: Path) -> tuple[dict[str, str], str]:
+    """``({slot_id: ineligible_reason}, problem)`` from the job-dir ledger (``unconfirmed_submissions.json``): the mark
+    that survives a lost ``lane_result.json``. An absent ledger has no marks; one that exists but cannot be read is a
+    problem (the marks cannot be ruled out)."""
+    path = job_dir / "unconfirmed_submissions.json"
+    if not path.is_file() or path.is_symlink():
+        return {}, ""
+    try:
+        data = _read_json(path)
+        entries = data["entries"]
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            raise ValueError("entries")
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}, f"{path.name} is unreadable or invalid"
+    return {e["slot_id"]: str(e[INELIGIBLE_KEY]) for e in entries
+            if isinstance(e.get("slot_id"), str) and e.get(INELIGIBLE_KEY)}, ""
+
+
 def read_broker_children(db: Path, lease_key: str, child_keys: list[str]) -> dict[str, Any]:
     """``{child_key: row | None}`` read-only from the broker database, or ``{"__error__": text}``. The row: phase,
     outcome, final, amount (the reservation). A broker database that is absent or of another schema is an error."""
@@ -311,6 +330,8 @@ class Context:
     broker: dict[str, Any]
     broker_db: Path
     settle_not_sent: bool = True
+    job_marks: dict[str, str] = field(default_factory=dict)   # slot_id -> ineligible_reason from the job-dir ledger
+    job_marks_problem: str = ""                                # the job-dir ledger exists but cannot be read
 
 
 def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
@@ -398,6 +419,16 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
             return d
         return ambiguous("SETTLE_NOT_SENT_REFUSED", code=out.get("code"))
     # -- possibly sent: only exact evidence can make it a RESULT or a proven failure -------------------------------------
+    # a take outstanding while its shot was re-designed or removed is never registered or settled (contract s5, s10). The
+    # mark is read from the lane child AND the job-dir ledger, so it holds even when lane_result.json is lost (custody None).
+    if custody in (None, "RESULT"):
+        lane_mark = lane_entry.get(INELIGIBLE_KEY) if lane_entry else None
+        mark = lane_mark or ctx.job_marks.get(sid)
+        if mark:
+            return ambiguous("SLOT_INELIGIBLE_" + str(mark)[:40], ineligible_reason=str(mark)[:40],
+                             source="lane_result" if lane_mark else "job_ledger")
+        if ctx.job_marks_problem and custody == "RESULT":
+            return ambiguous("JOB_LEDGER_UNREADABLE", detail=ctx.job_marks_problem)
     if lane_entry is None:
         return ambiguous("LANE_RESULT_MISSING" if ctx.lane is None else "NO_RESULT_IN_BATCH",
                          problem=ctx.lane_problem)
@@ -608,9 +639,11 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     except LedgerError as exc:
         ledger, ledger_problem = None, str(exc)
     broker = read_broker_children(broker_db, job["lease_key"], [s["child_key"] for s in request["slots"]])
+    job_marks, job_marks_problem = read_job_marks(job_dir)
     ctx = Context(request=request, job=job, lane=lane, lane_problem=lane_problem, lane_children=lane_children,
                   evidence=ev, stage_afp=stage_afp, stage_shas=shas, ledger=ledger, ledger_problem=ledger_problem,
-                  broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent)
+                  broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent,
+                  job_marks=job_marks, job_marks_problem=job_marks_problem)
     slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
     decisions = [decide_child(s, ctx) for s in slots]
     alarms: list[tuple[str, str]] = [("UNKNOWN_EVIDENCE", u) for u in ev.unknown] + \

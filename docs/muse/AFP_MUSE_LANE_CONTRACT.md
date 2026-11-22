@@ -277,9 +277,11 @@ Before Enter, the lane runs one locked check-and-record transaction for the whol
    film_id, wave_id, batch_id, slot_id, child_key, request_id, shot_id, shot_version, take_index, account_id,
    input_digest, recorded_at, plus `status: PENDING_SEND`, `reason: ""`, **`result_eligible: true`**, `fenced: false`,
    `history: []`. Then write tmp + fsync + `os.replace` and release the lock.
-   `result_eligible: false` is never a record-time value: it is reserved for a design change or shot removal while the
-   attempt is outstanding (§10 #6). Intake holds every RESULT for such an attempt as AMBIGUOUS
-   (`LEDGER_ATTEMPT_FENCED_OR_INELIGIBLE`), so recording `false` would make every lane RESULT ambiguous.
+   `result_eligible: false` is never a record-time value, and (A5) the lane never writes it afterwards either: the film
+   ledger has no verb for it. A design change or shot removal while the attempt is outstanding (§10 #6) is carried by
+   the job-dir mark `ineligible_reason` (below). Intake still holds every RESULT for a film-ledger attempt whose
+   `result_eligible` is false as AMBIGUOUS (`LEDGER_ATTEMPT_FENCED_OR_INELIGIBLE`), so recording `false` would make every
+   lane RESULT ambiguous.
 
 **Rebind (v3 #6).** A slot with `rebind_of` may reuse an existing take identity only when the identity's current
 attempt:
@@ -347,6 +349,16 @@ take_index}]}` or `{"ok": false, "code", "reason", "slot_id"?}`. Exit codes: 0 r
   RESULT, RESOLVED / NOT_SENT when the broker committed NOT_SENT and the child proves it (`lane_intake.py` RESULT_OK_STATUSES
   and the NOT_SENT branch). A recorded-but-never-sent attempt is settled from the broker's commit plus the lane child's
   NOT_SENT_PROVEN, not from anything the lane wrote to the film ledger.
+- **Design change or shot removal while outstanding (A5, §10 #6).** The film-ledger attempt is NOT touched (no verb, no
+  release) and stays `PENDING_SEND`, blocking. The lane records the reason in its own files instead:
+  - the job-dir ledger entry gains `ineligible_reason: DESIGN_CHANGED | SHOT_REMOVED` (written durably under the
+    per-batch lock, together with the other job-dir ledger writes);
+  - the matching `lane_result.json` child, if the file exists, gets the same `ineligible_reason`.
+  - Intake reads the mark from the lane child **or** from the job-dir ledger (`unconfirmed_submissions.json`, keyed by
+    `slot_id`). A RESULT, or a child with no custody claim, for a marked slot is AMBIGUOUS (`SLOT_INELIGIBLE_<reason>`):
+    nothing is registered, the film-ledger attempt stays `PENDING_SEND` and the account stays HELD. Deleting
+    `lane_result.json` does not clear the mark, because the job-dir ledger still carries it. A job-dir ledger that
+    exists but cannot be read, with a RESULT claimed, is AMBIGUOUS (`JOB_LEDGER_UNREADABLE`).
 - Intake updates attempts and never creates one. An attempt missing at intake is a contradiction → AMBIGUOUS +
   alarm.
 - A lane that dies after step 3 leaves PENDING_SEND visible to every other job dir, so a later wave for that shot
@@ -547,7 +559,7 @@ states. The exit code only steers. Rules (§0):
 | per-child RESULT (identity-bound, rule #7 below) | RESULT (go to intake) | reason |
 | slot receipt with exact identity and an explicit failure status | FAILED_TERMINAL (settled; another take needs a new take_index) | reason |
 | shot in request, no slot in result (NO_RESULT_IN_BATCH); receipt missing, malformed, unknown slot, duplicate slot, identity or sha mismatch | AMBIGUOUS (HELD); evidence only, **never** resend permission | reason code |
-| design changed or shot removed while a child is outstanding (#6) | stays AMBIGUOUS (HELD); old result marked `result_eligible: false` | STALE_DESIGN / SHOT_REMOVED as evidence |
+| design changed or shot removed while a child is outstanding (#6) | stays AMBIGUOUS (HELD); the job-dir entry and the lane child carry `ineligible_reason`; the film-ledger attempt stays `PENDING_SEND` | DESIGN_CHANGED / SHOT_REMOVED as `ineligible_reason`, `SLOT_INELIGIBLE_*` at intake |
 | RELEASED (any reason) | only via the broker's reconcile/Owner release; Muse never produces it in lane mode | reason |
 | clip in `integrity_failed.json` | INTEGRITY_FAILED (every reader honours it) | — |
 | `qc-audit` STALE_RENDER | STALE_INPUT | defect code |
@@ -561,7 +573,16 @@ otherwise.
 - **#6: no auto-release (Round A).**
   - Today outstanding entries are released automatically as STALE_DESIGN / SHOT_REMOVED
     (`parallel_pool_engine.py:929-945`). Lane mode disables this.
-  - The entry keeps its blocking status and gains `result_eligible: false`.
+  - The entry keeps its blocking status and gains `ineligible_reason: DESIGN_CHANGED | SHOT_REMOVED` (job-dir ledger
+    and `lane_result.json` child, §5). The job-dir `result_eligible` is already false at PENDING_SEND, so it cannot be
+    the mark. The film-ledger attempt is not changed (no verb, §5).
+  - The mark is set at two points: after the send, when the lane compares each outstanding entry with the film manifest
+    (a RESULT child of a changed slot is downgraded to AMBIGUOUS; its clip stays on disk as evidence only), and on a
+    BATCH_ALREADY_STARTED refusal of a dead job dir, before the refusal. Both are idempotent and run under the
+    per-batch lock.
+  - Design identity is the same render fingerprint the lane records (`compiled_prompt`, duration, audio mode, dialogue,
+    speaker, first-frame and reference hashes, and the simulate flag). A shot absent from the manifest is SHOT_REMOVED.
+    An unreadable manifest marks nothing: it never invents a reason.
   - A new shot version is a different take identity and is not blocked by it.
   - The account stays HELD until the broker reconciles the old child.
 - **#7: per-child RESULT (Round A).**

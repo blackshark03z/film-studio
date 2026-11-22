@@ -261,12 +261,84 @@ def test_a_rebind_refused(muse: Path, case: str, wave: str, code: str) -> None:
 
 
 # ---- design change while outstanding ---------------------------------------------------------------------------------------
-@pytest.mark.skip(reason="gap: no code path marks an outstanding attempt result_eligible:false on a design change. The "
-                         "Muse engine RELEASES an unconfirmed entry as STALE_DESIGN / SHOT_REMOVED "
-                         "(parallel_pool_engine.py:1151-1167) and lane_intake only reads result_eligible (lane_intake.py:413); "
-                         "contract section 10 (STALE_DESIGN / SHOT_REMOVED evidence) is not built")
-def test_a_design_change_outstanding() -> None:
-    raise AssertionError("unreachable until the design-change path exists")
+def _record_world(w) -> None:
+    """Record every slot of the world's request through the REAL ``lane_ledger.record_attempts`` (the film-ledger attempt
+    a lane writes before Enter)."""
+    (w.muse / LL.FILM_DIR_MARKER).write_text(json.dumps({"film_id": "f1"}), encoding="utf-8")
+    slots = [{k: s[k] for k in ("slot_id", "child_key", "shot_id", "shot_version", "take_index", "input_digest",
+                                "request_id")} | {"rebind_of": None} for s in w.slots]
+    out = LL.record_attempts({"muse_film": str(w.muse), "film_id": "f1", "wave_id": w.request["wave_id"],
+                              "batch_id": w.request["batch_id"], "account_id": w.request["account_id"], "slots": slots})
+    assert out["ok"], out
+
+
+def _job_ledger(w, mark: str | None) -> None:
+    """The Muse job-dir ledger the lane left: the slot outstanding (PENDING_SEND), with the design-change mark or not."""
+    s = w.slot(0)
+    entry = {"shot_id": s["shot_id"], "slot_id": s["slot_id"], "request_id": s["request_id"], "child_key": s["child_key"],
+             "batch_id": w.request["batch_id"], "status": "PENDING_SEND", "result_eligible": False}
+    if mark:
+        entry["ineligible_reason"] = mark
+    (w.job_dir / "unconfirmed_submissions.json").write_text(json.dumps({"entries": [entry]}), encoding="utf-8")
+
+
+def _result_world(tmp_path: Path):
+    w = make_world(tmp_path, n=1)
+    _record_world(w)
+    assert w.check(0)["go"]
+    w.write_clip(0)
+    w.write_receipt(0)
+    return w
+
+
+def _assert_held(w, reason: str) -> None:
+    """Nothing registered or settled; the film-ledger attempt stays PENDING_SEND, i.e. blocking, so the account is held."""
+    assert _state(w) == ("AMBIGUOUS", reason)
+    (a,) = [a for e in w.read_ledger()["entries"] for a in e["attempts"]]
+    assert (a["status"], a["fenced"]) == ("PENDING_SEND", False) and a["status"] in LL.BLOCKING_STATUSES
+    assert not (w.film / "takes").exists() or not list((w.film / "takes").glob("*.mp4"))
+
+
+def test_a_unmarked_result_is_registered(tmp_path: Path) -> None:
+    """Control for the design-change tests: the same world without a mark registers the take (the mark is what blocks)."""
+    w = _result_world(tmp_path)
+    _job_ledger(w, None)
+    w.write_lane_result([w.lane_child(0)])
+    out = _intake(w)
+    assert out["ok"] and _state(w) == ("REGISTERED", "RESULT_EXACT_EVIDENCE"), out
+
+
+@pytest.mark.parametrize("reason", ["DESIGN_CHANGED", "SHOT_REMOVED"])
+@pytest.mark.parametrize("where", ["lane_child", "job_ledger", "both"])
+def test_a_design_change_outstanding(tmp_path: Path, where: str, reason: str) -> None:
+    """A RESULT for a slot carrying the design-change mark (on the lane child, in the job-dir ledger, or both) is
+    AMBIGUOUS: nothing registered or settled, the attempt stays PENDING_SEND."""
+    w = _result_world(tmp_path)
+    _job_ledger(w, reason if where in ("job_ledger", "both") else None)
+    w.write_lane_result([w.lane_child(0, **({"ineligible_reason": reason} if where in ("lane_child", "both") else {}))])
+    out = _intake(w)
+    assert not out["ok"] or out["state"] == "AMBIGUOUS", out
+    _assert_held(w, f"SLOT_INELIGIBLE_{reason}")
+
+
+@pytest.mark.parametrize("reason", ["DESIGN_CHANGED", "SHOT_REMOVED"])
+def test_a_design_change_outstanding_lane_result_lost(tmp_path: Path, reason: str) -> None:
+    """The mark survives a lost lane_result.json: only the job-dir ledger carries it, and the slot is still held with the
+    mark as the reason (not merely LANE_RESULT_MISSING)."""
+    w = _result_world(tmp_path)
+    _job_ledger(w, reason)
+    assert not (w.job_dir / "lane_result.json").exists()
+    _intake(w)
+    _assert_held(w, f"SLOT_INELIGIBLE_{reason}")
+
+
+def test_a_job_ledger_unreadable_holds_a_result(tmp_path: Path) -> None:
+    """A job-dir ledger that exists but cannot be read cannot rule a mark out: a RESULT is held, never registered."""
+    w = _result_world(tmp_path)
+    (w.job_dir / "unconfirmed_submissions.json").write_text("{not json", encoding="utf-8")
+    w.write_lane_result([w.lane_child(0)])
+    _intake(w)
+    _assert_held(w, "JOB_LEDGER_UNREADABLE")
 
 
 # ---- reconciliation without lane_result.json ------------------------------------------------------------------------------

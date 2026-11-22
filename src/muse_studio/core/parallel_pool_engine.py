@@ -1766,7 +1766,9 @@ class ParallelPoolEngine:
             def settle(children: List[Dict[str, Any]]) -> None:
                 for c in children:
                     e = by_slot[c["slot_id"]]
-                    if c["custody"] == lp.CUSTODY_RESULT:
+                    if e.get(lp.INELIGIBLE_KEY):  # design changed / shot removed while outstanding: never released
+                        e.update(status="UNCONFIRMED", reason=e[lp.INELIGIBLE_KEY], result_eligible=False)
+                    elif c["custody"] == lp.CUSTODY_RESULT:
                         e.update(status="RESOLVED", reason="RESULT_RECEIVED", result_eligible=True)
                     elif c["custody"] == lp.CUSTODY_FAILED:
                         e.update(status="RESOLVED", reason="FAILED_TERMINAL", result_eligible=False)
@@ -1819,6 +1821,14 @@ class ParallelPoolEngine:
                                  exc)
 
             children, problems = lp.classify_children(slots, out_dir, batch_id)
+            # Design change / shot removal while outstanding (contract s5): no release, no RESULT claim. The mark goes
+            # on the job-dir entry (durable via settle's flush, under the batch lock the caller holds) and the child.
+            for sid, mark in lp.design_marks(entries, film).items():
+                by_slot[sid][lp.INELIGIBLE_KEY] = mark
+                for i, c in enumerate(children):
+                    if c["slot_id"] == sid:
+                        children[i] = {**c, "custody": lp.CUSTODY_AMBIGUOUS, "reason": mark, lp.INELIGIBLE_KEY: mark,
+                                       "evidence": {**(c.get("evidence") or {}), "classified_custody": c["custody"]}}
             settle(children)
             clean = all(c["custody"] == lp.CUSTODY_RESULT for c in children)
             return {"status": "COMPLETED" if clean else "INCOMPLETE",

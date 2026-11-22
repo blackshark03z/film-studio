@@ -79,6 +79,17 @@ if "drop_last" in patches or "swap_request_id" in patches or "wrong_sha" in patc
             (out / "shot_99.mp4").write_bytes(b"x" * 4096)
         return res
     hmc.HeadlessMuseClient.generate_videos_batch = tamper
+if "mutate_design" in patches or "remove_shot" in patches:   # the film design changes WHILE the send is in flight
+    async def mutated(self, **kw):
+        mp = Path(os.environ["LANE_TEST_FILM"]) / "shots_manifest.json"
+        d = json.loads(mp.read_text(encoding="utf-8"))
+        if "remove_shot" in patches:
+            d["shots"] = [x for x in d["shots"] if x["shot_id"] != "S001"]
+        else:
+            d["shots"][0]["compiled_prompt"] = "changed during the send"
+        mp.write_text(json.dumps(d, indent=2), encoding="utf-8")
+        return await orig(self, **kw)
+    hmc.HeadlessMuseClient.generate_videos_batch = mutated
 if "record_timeout" in patches:   # the bridge call times out: UNCERTAIN, possibly recorded
     real = bb.record_attempt
     def hung(payload, **kw):
@@ -161,7 +172,7 @@ class Env:
     def popen_env(self, patches: str = "", no_ident: bool = False) -> Dict[str, str]:
         env = dict(os.environ, PYTHONPATH=str(SRC), PYTHONIOENCODING="utf-8", MUSE_DATA_DIR=str(self.data),
                    AFP_STATE_DIR=str(self.afp), LANE_TEST_TAG=TAG, LANE_TEST_COMMIT=COMMIT, LANE_TEST_MSHA=MSHA,
-                   LANE_TEST_PATCH=patches, LANE_TEST_MARKER=self.marker)
+                   LANE_TEST_PATCH=patches, LANE_TEST_MARKER=self.marker, LANE_TEST_FILM=str(self.film))
         env.pop("STUDIO_RUNTIME_MANIFEST", None)
         if no_ident:
             env["LANE_TEST_NO_IDENT"] = "1"
@@ -510,8 +521,12 @@ def test_a_design_change_outstanding(env: Env) -> None:
     again = env.lane(a, patches="count_sends")  # re-running the dead job: refused, nothing released
     assert again.code == 1 and "BATCH_ALREADY_STARTED" in again.json["reason"]
     ledger_a = json.loads((env.job_dir(a) / lp.LEDGER_NAME).read_text(encoding="utf-8"))
-    assert [(e["status"], e["result_eligible"]) for e in ledger_a["entries"]] == [("PENDING_SEND", False)]
+    assert [(e["status"], e["result_eligible"], e.get(lp.INELIGIBLE_KEY)) for e in ledger_a["entries"]] == [
+        ("PENDING_SEND", False, "DESIGN_CHANGED")]   # A5: the durable mark intake reads
     assert [x["status"] for x in film_attempts(env)] == ["PENDING_SEND"]
+    again2 = env.lane(a, patches="count_sends")      # idempotent: a second refusal changes nothing
+    assert again2.code == 1 and not Path(env.marker + ".sent").exists()
+    assert json.loads((env.job_dir(a) / lp.LEDGER_NAME).read_text(encoding="utf-8")) == ledger_a
     b = make_request(env.film, batch_id="bbbb33334444", shot_ids=("S001",), version=2, wave="w2")
     run = env.lane(b)
     assert run.code == 0, run.out + run.err  # a new shot version is not blocked by the old identity
@@ -671,3 +686,55 @@ bb.record_attempt = probed
     snap = json.loads(Path(env.marker + ".probe").read_text(encoding="utf-8"))
     assert snap["film_locks"] == [f".{req['batch_id']}.lock"]
     assert (snap["halt"], snap["accounts"], snap["leases"]) == (True, True, True), snap
+
+
+def _kill_mid_send(env: Env, req: dict) -> None:
+    p = env.start(env.argv(req, env.request_file(req)), stdin=json.dumps({"lease_token": TOKEN}) + "\n", patches="sleep")
+    try:
+        _wait_for(Path(env.marker + ".sending"))
+    finally:
+        p.kill()
+        p.communicate()
+
+
+def test_a_shot_removed_outstanding(env: Env) -> None:
+    """The shot disappears from the manifest while its attempt is outstanding: the entry is marked SHOT_REMOVED and stays
+    blocking; the film attempt is untouched (the lane never writes the film ledger after record-attempt)."""
+    a = make_request(env.film, batch_id="aaaa11112222", shot_ids=("S001",))
+    _kill_mid_send(env, a)
+    mp = env.film / "shots_manifest.json"
+    m = json.loads(mp.read_text(encoding="utf-8"))
+    m["shots"] = [x for x in m["shots"] if x["shot_id"] != "S001"]
+    mp.write_text(json.dumps(m, indent=2), encoding="utf-8")
+    again = env.lane(a, patches="count_sends")
+    assert again.code == 1 and "BATCH_ALREADY_STARTED" in again.json["reason"]
+    ledger_a = json.loads((env.job_dir(a) / lp.LEDGER_NAME).read_text(encoding="utf-8"))
+    assert [(e["status"], e.get(lp.INELIGIBLE_KEY)) for e in ledger_a["entries"]] == [("PENDING_SEND", "SHOT_REMOVED")]
+    assert [x["status"] for x in film_attempts(env)] == ["PENDING_SEND"]
+
+
+def test_a_unchanged_design_is_not_marked(env: Env) -> None:
+    """Control: re-running a dead job with an UNCHANGED design refuses but marks nothing."""
+    a = make_request(env.film, batch_id="aaaa11112222", shot_ids=("S001",))
+    _kill_mid_send(env, a)
+    again = env.lane(a, patches="count_sends")
+    assert again.code == 1 and "BATCH_ALREADY_STARTED" in again.json["reason"]
+    ledger_a = json.loads((env.job_dir(a) / lp.LEDGER_NAME).read_text(encoding="utf-8"))
+    assert [(e["status"], e.get(lp.INELIGIBLE_KEY)) for e in ledger_a["entries"]] == [("PENDING_SEND", None)]
+
+
+@pytest.mark.parametrize("patch,mark", [("mutate_design", "DESIGN_CHANGED"), ("remove_shot", "SHOT_REMOVED")])
+def test_a_design_change_during_the_send(env: Env, patch: str, mark: str) -> None:
+    """Same process: the design changes while the send is in flight. The clip exists but the slot is AMBIGUOUS with the
+    mark on the lane_result child and on the job-dir entry (UNCONFIRMED, not eligible); the film attempt stays PENDING_SEND."""
+    req = make_request(env.film, shot_ids=("S001",))
+    run = env.lane(req, patches=patch)
+    assert run.code == 1, run.out + run.err
+    res = result_of(env, req)
+    (child,) = res["children"]
+    assert (child["custody"], child.get(lp.INELIGIBLE_KEY)) == ("AMBIGUOUS", mark)
+    assert res["status"] != "COMPLETE"
+    ledger = json.loads((env.job_dir(req) / lp.LEDGER_NAME).read_text(encoding="utf-8"))
+    assert [(e["status"], e["result_eligible"], e.get(lp.INELIGIBLE_KEY)) for e in ledger["entries"]] == [
+        ("UNCONFIRMED", False, mark)]
+    assert [x["status"] for x in film_attempts(env)] == ["PENDING_SEND"]

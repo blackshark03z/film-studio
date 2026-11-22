@@ -34,14 +34,14 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 try:
     from .. import _runtime_bootstrap
     from . import broker_bridge, send_halt
-    from .autoprod_orchestrator import SessionConflictError, SessionLock
+    from .autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint
     from .batch_packager import INTEGRITY_FAILED_FILE, BatchPackager
     from .film_qc_engine import FilmQCEngine
     from .job_dir import CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, JobDirError, build_job_dir
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     import _runtime_bootstrap
     from core import broker_bridge, send_halt
-    from core.autoprod_orchestrator import SessionConflictError, SessionLock
+    from core.autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint
     from core.batch_packager import INTEGRITY_FAILED_FILE, BatchPackager
     from core.film_qc_engine import FilmQCEngine
     from core.job_dir import CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, JobDirError, build_job_dir
@@ -55,6 +55,13 @@ CUSTODY_NOT_SENT = "NOT_SENT_PROVEN"
 CUSTODY_RESULT = "RESULT"
 CUSTODY_FAILED = "FAILED_TERMINAL"
 CUSTODY_AMBIGUOUS = "AMBIGUOUS"
+
+# A design change / shot removal while a take is outstanding never releases it (contract section 5): the entry stays
+# blocking and carries a durable ineligibility mark that lane intake reads (job-dir ledger entry AND lane_result child).
+INELIGIBLE_KEY = "ineligible_reason"
+DESIGN_CHANGED = "DESIGN_CHANGED"
+SHOT_REMOVED = "SHOT_REMOVED"
+_OUTSTANDING = ("PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE", "RESULT_CORRUPT")
 
 EXIT_OK = 0
 EXIT_INCOMPLETE = 1
@@ -506,6 +513,52 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
     return out, problems
 
 
+def design_marks(entries: Iterable[Mapping[str, Any]], film: Path) -> Dict[str, str]:
+    """``{slot_id: reason}`` for every OUTSTANDING job-dir entry whose shot is gone from, or no longer renders as it
+    did in, the LIVE film manifest. A manifest that cannot be read proves nothing and marks nothing. The entry's
+    fingerprint is compared under both simulate values: only a match with neither is a design change."""
+    try:
+        live = json.loads((Path(film) / "shots_manifest.json").read_text(encoding="utf-8"))
+        shots = {s["shot_id"]: s for s in live["shots"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    marks: Dict[str, str] = {}
+    for e in entries:
+        if not isinstance(e, dict) or e.get("status") not in _OUTSTANDING or e.get(INELIGIBLE_KEY):
+            continue
+        shot = shots.get(e.get("shot_id"))
+        if shot is None:
+            marks[e["slot_id"]] = SHOT_REMOVED
+        elif e.get("fingerprint") and e["fingerprint"] not in (_render_fingerprint(shot, False),
+                                                                 _render_fingerprint(shot, True)):
+            marks[e["slot_id"]] = DESIGN_CHANGED
+    return marks
+
+
+def mark_outstanding_design_changes(job_dir: Path, film: Path) -> Dict[str, str]:
+    """Persist the marks of ``design_marks`` on a job dir that an earlier run left behind (caller holds the batch lock):
+    into the job-dir ledger entry (status unchanged, still blocking) and, when one exists, the ``lane_result.json``
+    child. Writes nothing when there is nothing to mark. Idempotent."""
+    job_dir = Path(job_dir)
+    ledger = _load_json(job_dir / LEDGER_NAME)
+    if not isinstance(ledger, dict) or not isinstance(ledger.get("entries"), list):
+        return {}
+    marks = design_marks(ledger["entries"], film)
+    if not marks:
+        return {}
+    for e in ledger["entries"]:
+        if isinstance(e, dict) and e.get("slot_id") in marks:
+            e[INELIGIBLE_KEY] = marks[e["slot_id"]]
+    write_json_durable(job_dir / LEDGER_NAME, ledger)
+    result = _load_json(job_dir / LANE_RESULT_NAME)
+    if isinstance(result, dict) and isinstance(result.get("children"), list):
+        for c in result["children"]:
+            if isinstance(c, dict) and c.get("slot_id") in marks:
+                c[INELIGIBLE_KEY] = marks[c["slot_id"]]
+        write_json_durable(job_dir / LANE_RESULT_NAME, result)
+    return marks
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # result assembly
 
@@ -654,6 +707,10 @@ def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str
     try:
         started = job_dir_started(job_dir)
         if started:
+            try:   # a take this dead job left outstanding must not be accepted if the shot changed since (contract s5)
+                mark_outstanding_design_changes(job_dir, film)
+            except OSError:
+                pass
             return refusal(LaneRefusal("BATCH_ALREADY_STARTED", f"{started} exists: a job dir is single-use"))
         write_into = job_dir  # the request is valid and the dir is ours: a refusal now leaves a lane_result.json
         try:
