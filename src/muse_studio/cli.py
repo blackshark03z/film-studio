@@ -154,7 +154,19 @@ def _discover_all_clip_candidates(
             for entry in bm.get("shots", []):
                 if entry.get("slot_id") and entry.get("shot_id"):
                     slot_to_shot[entry["slot_id"]] = entry["shot_id"]
-        else:
+        if not batch_manifest_json:
+            # A lane job batch (`BATCHES_V2/<job>/`) has no handoff manifest: its batch receipt names the shot of
+            # each output file (`shot_01.mp4` -> `S15`). The receipt SHA is still checked by _clip_integrity_bad.
+            try:
+                receipt = json.loads((vdir / "batch_receipt.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                receipt = None
+            items = receipt.get("shots") if isinstance(receipt, dict) else None
+            known_ids = {s["shot_id"] for s in shots}
+            for item in items if isinstance(items, list) else []:
+                if isinstance(item, dict) and item.get("output_file") and item.get("shot_id") in known_ids:
+                    slot_to_shot[Path(str(item["output_file"])).stem] = str(item["shot_id"])
+        if not batch_manifest_json and not slot_to_shot:
             m_num = re.search(r"(\d+)$", bdir.name)
             if m_num:
                 b_num = int(m_num.group(1))
