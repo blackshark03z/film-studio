@@ -63,6 +63,32 @@ def test_muse_never_imports_film_pipeline():
     assert _violations("muse_studio", {"film_pipeline"}) == []
 
 
+# Round B (A1): `core/broker_bridge.py` is the ONLY muse_studio file whose text names the AFP package, even as a string.
+# PRE-EXISTING mentions that predate the bridge (not touched in A1; the TL decides whether to rewrite them): the
+# runtime import guard's origin-name tuple and the bootstrap test's scratch-package fixtures.
+_BRIDGE = "muse_studio/core/broker_bridge.py"
+_PRE_EXISTING_MENTIONS = {
+    "muse_studio/_runtime_bootstrap.py",
+    "muse_studio/tests/test_m3_runtime_bootstrap.py",
+}
+
+
+def _files_naming(package: str, needle: str) -> set[str]:
+    return {p.relative_to(SRC).as_posix() for p in _py_files(package) if needle in p.read_text(encoding="utf-8")}
+
+
+def test_only_broker_bridge_names_film_pipeline():
+    named = _files_naming("muse_studio", "film_pipeline")
+    assert _BRIDGE in named, "the bridge must name the AFP package it runs"
+    assert named - {_BRIDGE} <= _PRE_EXISTING_MENTIONS, sorted(named - {_BRIDGE} - _PRE_EXISTING_MENTIONS)
+
+
+def test_no_new_muse_file_names_film_pipeline_beyond_the_bridge():
+    """Narrow the allow-list: a pre-existing mention that disappears must be removed from `_PRE_EXISTING_MENTIONS`."""
+    named = _files_naming("muse_studio", "film_pipeline")
+    assert _PRE_EXISTING_MENTIONS <= named, sorted(_PRE_EXISTING_MENTIONS - named)
+
+
 def test_afp_packages_import_with_src_only_and_no_core():
     code = """
 import importlib.util, sys
