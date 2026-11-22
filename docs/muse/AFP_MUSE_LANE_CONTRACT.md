@@ -251,7 +251,8 @@ python -m muse_studio.pool_runner videos|keyframes <job_dir> --batch-request <jo
 - **Exact slots.** pool_runner sends exactly the slots in the request and does no planning of its own. It refuses:
   - a request that puts two takes of one shot version in the batch;
   - a request whose `input_digest` differs from the frozen fingerprint (→ STALE_INPUT, nothing sent).
-- **`--no-ui-sync` forced (#10).** Lane mode refuses `--ui-sync`, so `sync_project_to_web_ui` never runs from a lane
+- **`--no-ui-sync` forced (#10).** Lane mode refuses `--ui-sync` (`LANE_FLAG_REFUSED`, exit 1; the flag exists on
+  `videos` and is a no-op outside lane mode, where the UI sync is already the default), so `sync_project_to_web_ui` never runs from a lane
   (`parallel_pool_engine.py:1366-1369`, `cli.py:219-239`, `:295`). Intake does the film's UI projection once (§7).
 - **Lock (D3).** The engine holds a project-wide OS `SessionLock` for the whole run (`parallel_pool_engine.py:614`
   keyframes, `:871` videos; lock impl `core/autoprod_orchestrator.py:96`). Running pool_runner on the per-batch job
@@ -742,8 +743,11 @@ automatically.
 
 ### No implicit login in lane mode (v2 #8, Round A)
 
-- Lane mode disables the in-submit auto-login (`headless_muse_client.py:141-151`, `:333-342`), the unchecked-account
-  verification and the OTP fallback.
+- Lane mode disables the in-submit auto-login (`headless_muse_client.py`, both `auto_login_and_verify` sites), the
+  unchecked-account verification and the OTP fallback. Mechanism (A5): the engine sets `client.allow_auto_login = False`
+  right after `client_factory`; a not-READY account or an expired session then raises `NeedsLoginException` before
+  anything is typed, and `_lane_send_async` maps it to status and reason `NEEDS_LOGIN`, custody NOT_SENT (exit 1).
+  The film attempt stays PENDING_SEND until intake settles it from the broker's NOT_SENT.
 - Auth expiry before Enter ends the batch as NOT_SENT_PROVEN (§0 proof 1 or 2) with status `NEEDS_LOGIN`. Control
   returns to the broker's separately throttled login path.
 - Standalone keeps today's behaviour.

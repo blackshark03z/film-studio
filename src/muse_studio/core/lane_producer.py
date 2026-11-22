@@ -659,6 +659,8 @@ def lane_flag_problem(args: Any) -> Optional[str]:
         return "--clear-halt"
     if getattr(args, "unconfirmed_ttl_min", None) is not None:
         return "--unconfirmed-ttl-min"
+    if getattr(args, "ui_sync", False):
+        return "--ui-sync"       # a lane never writes the UI project projection (contract s6)
     return None
 
 

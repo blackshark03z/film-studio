@@ -160,6 +160,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Remove the machine-wide Muse halt (muse_halt.json, left by a CAPTCHA / verification "
                             "page) after clearing it on Muse")
     p_vid.add_argument("--no-ui-sync", action="store_true")
+    p_vid.add_argument("--ui-sync", action="store_true",
+                       help="Explicit UI project sync (the default outside lane mode; refused in lane mode)")
     _add_lane_args(p_vid)
     _add_common_pool_args(p_vid)
 

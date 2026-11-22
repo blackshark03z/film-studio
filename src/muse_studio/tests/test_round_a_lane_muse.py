@@ -6,6 +6,7 @@ wrapper that (a) pins the runtime identity (no manifest on disk) and (b) applies
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import signal
@@ -90,6 +91,18 @@ if "mutate_design" in patches or "remove_shot" in patches:   # the film design c
         mp.write_text(json.dumps(d, indent=2), encoding="utf-8")
         return await orig(self, **kw)
     hmc.HeadlessMuseClient.generate_videos_batch = mutated
+if "login_probe" in patches:    # an expired session: the client is asked to log in and must refuse (contract s11)
+    async def login_probe(self, **kw):
+        am = self.account_manager
+        am.get_account = lambda aid: {"id": aid, "status": "NEEDS_LOGIN"}
+        def fake_login(aid, url):
+            touch("login")
+            return {"status": "READY"}
+        am.auto_login_and_verify = fake_login
+        await self._ensure_logged_in(kw["account_id"])
+        touch("sent")
+        return await orig(self, **kw)
+    hmc.HeadlessMuseClient.generate_videos_batch = login_probe
 if "record_timeout" in patches:   # the bridge call times out: UNCERTAIN, possibly recorded
     real = bb.record_attempt
     def hung(payload, **kw):
@@ -333,7 +346,7 @@ def test_a_failover_off(env: Env) -> None:
     rf = env.request_file(req)
     for flag in (["--accounts", "acc_00000002"], ["--exclude-accounts", "acc_00000003"], ["--max-accounts", "2"],
                  ["--takes", "2"], ["--clear-halt"], ["--release-unconfirmed"], ["--lane", "L1"],
-                 ["--unconfirmed-ttl-min", "5"]):
+                 ["--unconfirmed-ttl-min", "5"], ["--ui-sync"]):
         run = env.run(env.argv(req, rf, *flag), patches="count_sends")
         assert run.code == 1 and run.json["code"] == "LANE_FLAG_REFUSED", (flag, run.out)
     assert not Path(env.marker + ".sent").exists() and not env.job_dir(req).exists()
@@ -541,9 +554,9 @@ def test_a_two_lanes_parallel(env: Env) -> None:
     inp = json.dumps({"lease_token": TOKEN}) + "\n"
     pa = env.start(env.argv(a, env.request_file(a)), stdin=inp)
     pb = env.start(env.argv(b, env.request_file(b)), stdin=inp)
-    oa, _ = pa.communicate(timeout=180)
-    ob, _ = pb.communicate(timeout=180)
-    assert (pa.returncode, pb.returncode) == (0, 0), (oa[-800:], ob[-800:])
+    oa, ea = pa.communicate(timeout=180)
+    ob, eb = pb.communicate(timeout=180)
+    assert (pa.returncode, pb.returncode) == (0, 0), (oa[-800:], ob[-800:], ea[-1500:], eb[-1500:])
     assert result_of(env, a)["status"] == "COMPLETED" and result_of(env, b)["status"] == "COMPLETED"
     assert sorted(x["shot_id"] for x in film_attempts(env)) == ["S001", "S003"]
 
@@ -738,3 +751,101 @@ def test_a_design_change_during_the_send(env: Env, patch: str, mark: str) -> Non
     assert [(e["status"], e["result_eligible"], e.get(lp.INELIGIBLE_KEY)) for e in ledger["entries"]] == [
         ("UNCONFIRMED", False, mark)]
     assert [x["status"] for x in film_attempts(env)] == ["PENDING_SEND"]
+
+
+# ---- A5: lane restrictions (contract s6 shared-state write-set, s11 no implicit login) --------------------------------
+def test_a_no_auto_login_in_lane_mode(env: Env) -> None:
+    """An expired session in lane mode: the client is asked to log in and refuses. No login, no send; the lane reports
+    NEEDS_LOGIN with custody NOT_SENT_PROVEN, and the film attempt stays PENDING_SEND (only intake settles it)."""
+    req = make_request(env.film)
+    run = env.lane(req, patches="login_probe")
+    assert run.code == 1, run.out + run.err
+    assert not Path(env.marker + ".login").exists() and not Path(env.marker + ".sent").exists()
+    res = result_of(env, req)
+    assert (res["status"], res["reason"]) == ("NEEDS_LOGIN", "NEEDS_LOGIN"), res
+    assert {c["custody"] for c in res["children"]} == {"NOT_SENT_PROVEN"}
+    assert [a["status"] for a in film_attempts(env)] == ["PENDING_SEND"] * len(req["slots"])
+
+
+def test_a_client_login_guard_unit() -> None:
+    """HeadlessMuseClient: standalone keeps the implicit login; with allow_auto_login False it never calls it."""
+    from muse_studio.core.headless_muse_client import HeadlessMuseClient, NeedsLoginException, SessionInvalidException
+
+    calls: list = []
+
+    class AM:
+        def get_account(self, aid):
+            return {"id": aid, "status": "NEEDS_LOGIN"}
+
+        def auto_login_and_verify(self, aid, url):
+            calls.append(aid)
+            return {"status": "READY"}
+
+    c = HeadlessMuseClient(AM())
+    assert c.allow_auto_login is True
+    asyncio.run(c._ensure_logged_in("a1"))
+    assert calls == ["a1"]                       # standalone behaviour is unchanged
+    c.allow_auto_login = False
+    with pytest.raises(NeedsLoginException) as ei:
+        asyncio.run(c._ensure_logged_in("a1"))
+    assert isinstance(ei.value, SessionInvalidException) and calls == ["a1"]
+
+
+def _snapshot(root: Path) -> Dict[str, str]:
+    import hashlib
+    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _seed_shared_state(env: Env) -> None:
+    """Everything a lane must NOT write: accounts, profiles, the leases file, a UI project, the halt dir."""
+    (env.data / "accounts.json").write_text(json.dumps({"accounts": [{"id": ACCOUNT, "status": "READY"}]}), encoding="utf-8")
+    (env.data / "profiles" / ACCOUNT).mkdir(parents=True)
+    (env.data / "profiles" / ACCOUNT / "Cookies").write_bytes(b"profile-bytes")
+    (env.data / "lane_leases.json").write_text("{}", encoding="utf-8")
+    (env.data / "projects" / "ui_project").mkdir(parents=True)
+    (env.data / "projects" / "ui_project" / "project.json").write_text('{"name": "ui"}', encoding="utf-8")
+    (env.afp / "keep.json").write_text("{}", encoding="utf-8")
+
+
+def test_a_write_set_snapshot(env: Env) -> None:
+    """A lane run writes only its allowed set: the film's send ledger (+ lock) and its own job dir. Everything else
+    under the data dir, the AFP state dir, the UI projects and the rest of the film is byte-identical."""
+    from film_pipeline.agentic import lane_ledger as LL
+    _seed_shared_state(env)
+    req = make_request(env.film)
+    rf = env.request_file(req)                      # the request is an input, written before the snapshot
+    before = _snapshot(env.tmp)
+    assert env.run(env.argv(req, rf)).code == 0
+    after = _snapshot(env.tmp)
+    changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
+    film = env.film.relative_to(env.tmp).as_posix()
+    job = f"{film}/jobs/{req['batch_id']}/"
+    allowed = lambda k: (k.startswith(job) or k in (f"{film}/{LL.LEDGER_NAME}", f"{film}/{LL.LOCK_NAME}")
+                         or k.startswith(f"{film}/jobs/.{req['batch_id']}") or k == "mark.sent")
+    stray = sorted(k for k in changed if not allowed(k))
+    assert not stray, stray
+    assert not [k for k in before if k.startswith(("data/", "afp/")) and before[k] != after.get(k)]
+    assert f"{film}/{LL.LEDGER_NAME}" in changed and any(k.startswith(job) for k in changed)
+
+
+def test_a_accounts_json_survives_parallel_lanes_and_ui_edit(env: Env) -> None:
+    """3 simulate lanes at once plus a UI edit through AccountManager: accounts.json stays valid JSON, no account is
+    lost and the UI edit is not overwritten (every write goes through accounts.lock)."""
+    from muse_studio.core.account_manager import AccountManager
+    am = AccountManager(storage_file=env.data / "accounts.json", profiles_dir=env.data / "profiles")
+    ids = [am.add_account(name=f"user{i}")["id"] for i in range(3)]
+    reqs = [make_request(env.film, batch_id=f"{i}{i}{i}{i}1111222{i}", shot_ids=(sid,), wave="w1")
+            for i, sid in enumerate(("S001", "S002", "S003"))]
+    inp = json.dumps({"lease_token": TOKEN}) + "\n"
+    procs = [env.start(env.argv(r, env.request_file(r)), stdin=inp) for r in reqs]
+    for n in range(12):                                   # the UI keeps editing while the lanes run
+        am.update_account(ids[n % 3], error_message=f"ui-edit-{n}")
+    outs = [p.communicate(timeout=240) for p in procs]
+    codes = [p.returncode for p in procs]
+    data = json.loads((env.data / "accounts.json").read_text(encoding="utf-8"))
+    rows = data["accounts"] if isinstance(data, dict) else data
+    assert sorted(a["id"] for a in rows) == sorted(ids), rows
+    last = {ids[n % 3]: f"ui-edit-{n}" for n in range(12)}
+    assert {a["id"]: a.get("error_message") for a in rows} == last
+    assert codes == [0, 0, 0], [(o[0][-300:], o[1][-600:]) for o in outs]

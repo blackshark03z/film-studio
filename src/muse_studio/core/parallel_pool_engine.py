@@ -37,6 +37,7 @@ try:
         HeadlessMuseClient,
         HaltedException,
         LeaseLostException,
+        NeedsLoginException,
         QuotaExceededException,
         SessionInvalidException,
     )
@@ -59,6 +60,7 @@ except ImportError:
         HeadlessMuseClient,
         HaltedException,
         LeaseLostException,
+        NeedsLoginException,
         QuotaExceededException,
         SessionInvalidException,
     )
@@ -1711,6 +1713,7 @@ class ParallelPoolEngine:
         # One account only, failover off. A real run needs the account to be usable now (no auto-login here).
         self._lane_mode_account = account_id
         client = self.client_factory(self.account_manager)
+        client.allow_auto_login = False        # contract s11: no implicit login, no OTP fallback in lane mode
         async with _warm_pool(client):
             if not simulate:
                 cap = self.inspect_capacity(max_accounts=1, only_accounts={account_id}, auto_verify_unchecked=False,
@@ -1801,6 +1804,9 @@ class ParallelPoolEngine:
                 sub = _was_submitted(exc)
                 return unsettled("HALTED", "BLOCKED_AFTER_SUBMIT" if sub else "BLOCKED_BEFORE_SEND",
                                  AMBIG if sub else NOT_SENT, exc, halted=dict(self._halt or {}))
+            except NeedsLoginException as exc:
+                # Auth expired before Enter: nothing was typed or sent, so this is NOT_SENT_PROVEN (contract s11).
+                return unsettled("NEEDS_LOGIN", "NEEDS_LOGIN", NOT_SENT, exc)
             except (QuotaExceededException, SessionInvalidException, LeaseLostException) as exc:
                 self._adopt_halt_refusal(exc, account_id, batch_id)
                 sub = _was_submitted(exc)

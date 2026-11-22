@@ -49,6 +49,10 @@ class SessionInvalidException(HeadlessMuseException):
     pass
 
 
+class NeedsLoginException(SessionInvalidException):
+    """The account needs an interactive/automatic login and this client was told it must not do one (lane mode)."""
+
+
 class GenerationFailedException(HeadlessMuseException):
     pass
 
@@ -136,6 +140,9 @@ class HeadlessMuseClient:
         self.account_manager = account_manager
         self.muse_url = muse_url
         self._keep_warm: bool = False
+        # Lane mode (AFP_MUSE_LANE_CONTRACT section 11) sets this False: no implicit login, no OTP fallback, an expired
+        # session raises NeedsLoginException before anything is typed or sent. Standalone use keeps the default.
+        self.allow_auto_login: bool = True
         self._warm_sessions: Dict[str, Tuple[Any, BrowserContext, Page]] = {}
 
     def enable_warm_pool(self, enabled: bool = True) -> None:
@@ -189,6 +196,8 @@ class HeadlessMuseClient:
         if not acc:
             raise SessionInvalidException(f"Không tìm thấy tài khoản {account_id}")
         if acc.get("status") != "READY":
+            if not self.allow_auto_login:
+                raise NeedsLoginException(f"NEEDS_LOGIN: account {account_id} is not READY and lane mode never logs in")
             await self._evict_warm_session(account_id)
             res = await asyncio.to_thread(self.account_manager.auto_login_and_verify, account_id, self.muse_url)
             if res.get("status") == "BLOCKED":
@@ -365,6 +374,9 @@ class HeadlessMuseClient:
                     await self._check_page_errors(page, account_id)
 
                     if not await self._is_chat_ready(page):
+                        if not self.allow_auto_login:
+                            raise NeedsLoginException(
+                                f"NEEDS_LOGIN: session of {account_id} expired and lane mode never logs in")
                         await context.close()
                         context = None
                         res = await asyncio.to_thread(self.account_manager.auto_login_and_verify, account_id, self.muse_url)
