@@ -17,6 +17,7 @@ _runtime_bootstrap.require_data_marker()  # exit 7 RUNTIME_DATA_NOT_MIGRATED bef
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import List, Optional, Set
@@ -225,6 +226,8 @@ def _main_lane(args: argparse.Namespace, given: List[str]) -> int:
     profiles_d = Path(args.profiles_dir) if getattr(args, "profiles_dir", None) else PROFILES_DIR
     engine = ParallelPoolEngine(account_manager=AccountManager(storage_file=storage_f, profiles_dir=profiles_d),
                                 sync_ui=False, lane=None)
+    # A lane process is not "standalone": without an id send_halt never calls the AFP broker for a halt it published.
+    send_halt.set_lane_id("lane-" + re.sub(r"[^A-Za-z0-9_.-]", "_", str(args.account))[:64])
     try:
         res, code = lane_producer.run_lane_videos(engine, args, token)
     except lane_producer.LaneRefusal as r:

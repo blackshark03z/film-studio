@@ -112,6 +112,12 @@ if "lock_held" in patches:    # the machine halt-file lock stays held by someone
     def _held(info, timeout_s=None):
         raise _sh.HaltLockTimeout("held by another process")
     _sh._publish_locked = _held
+if "mock_broker" in patches:   # the AFP broker `halt` verb is a recorder: no child process, no broker db
+    from types import SimpleNamespace
+    def _fake_halt(**kw):
+        touch("brokerhalt", json.dumps({k: kw.get(k) for k in ("provider", "kind")}))
+        return SimpleNamespace(ok=True)
+    bb.halt = _fake_halt
 if "record_timeout" in patches:   # the bridge call times out: UNCERTAIN, possibly recorded
     real = bb.record_attempt
     def hung(payload, **kw):
@@ -884,3 +890,16 @@ def test_a_halt_publication_names_pass_through(env: Env, monkeypatch: Any, name:
     assert res["status"] == "HALT_PUBLICATION_PENDING"
     assert "broker_halt" in res and res["broker_halt"] is None    # nothing was published: the broker is not told
     assert not any(c["custody"] == "RESULT" for c in res["children"])
+
+
+# ---- A6-M4: a lane process knows it is a lane, so a published halt reaches the broker --------------------------------
+def test_a_lane_halt_is_sent_to_the_broker(env: Env) -> None:
+    """pool_runner._main_lane never set the lane id, so send_halt stayed "standalone" and notify_broker skipped every lane
+    halt (broker_halt null). A CAPTCHA in a real lane run (nothing here sets the lane id) must publish the halt, call the
+    broker `halt` verb once (mocked) and report broker_halt OK in lane_result.json."""
+    req = make_request(env.film)
+    run = env.lane(req, patches="block,mock_broker")
+    assert run.code == 4, run.out + run.err
+    res = result_of(env, req)
+    assert res["halt_publication"] == "PUBLISHED" and res["broker_halt"] == "OK", res
+    assert json.loads(Path(env.marker + ".brokerhalt").read_text()) == {"provider": "muse", "kind": "CAPTCHA"}
