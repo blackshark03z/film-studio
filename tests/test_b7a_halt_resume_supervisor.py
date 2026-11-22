@@ -233,6 +233,10 @@ def test_stop_all_matches_only_lane_command_lines_and_excludes_self_and_parent()
              (102, "python -m muse_studio.cli qc-audit D:\\film"),                       # not a lane
              (103, "python -m other_tool.pool_runner --batch-request z.json"),           # not Muse
              (104, "python -m muse_studio.pool_runner run-keyframes"),                   # no --batch-request
+             (106, "python.exe -m other_tool.pool_runner --batch-request D:\muse_studio\batch_request.json"),
+             (107, "python -c \"import muse_studio.pool_runner\" --batch-request x.json"),  # -c code, not a lane
+             (108, "python D:\muse_studio\pool_runner.py videos --batch-request x.json"),  # script path
+             (109, "python -m muse_studio.cli videos --note muse_studio.pool_runner --batch-request x"),
              (500, LANE_A), (501, LANE_B), (105, "")]                                    # self, parent, empty
     killed: list[int] = []
     res = LS.stop_all_muse_lanes("why", list_procs=lambda: procs, kill=lambda pid: killed.append(pid) or (True, ""),
@@ -365,3 +369,12 @@ def test_run_muse_clear_halt_child_result_handling(monkeypatch):
 
     monkeypatch.setattr(LI.subprocess, "run", boom)
     assert not LI.run_muse_clear_halt()[0]
+
+
+def test_is_muse_lane_matches_the_real_lane_argv_with_spaced_paths():
+    import subprocess as _sp
+    argv = [r"D:\film work\_rt\tag.venv\Scripts\python.exe", "-X", "utf8", "-m", "muse_studio.pool_runner", "videos",
+            "--batch-request", r"D:\AI FILM MAKER\job dir\batch_request.json", "--account", "a1"]
+    assert LS.is_muse_lane(_sp.list2cmdline(argv))
+    assert not LS.is_muse_lane(_sp.list2cmdline(argv[:3] + ["-m", "muse_studio.pool_runnerx"] + argv[5:]))
+    assert not LS.is_muse_lane('python -m muse_studio.pool_runner "unterminated')

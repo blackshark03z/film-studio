@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from typing import Any, Callable, Iterable
@@ -19,7 +20,8 @@ from typing import Any, Callable, Iterable
 REFUSED_UNDER_PYTEST = "refused under pytest"
 LIST_TIMEOUT_S = 30.0
 KILL_TIMEOUT_S = 30.0
-_LANE_MARKERS = ("muse_studio", "pool_runner", "--batch-request")   # a Muse lane: pool_runner started with a batch request
+_LANE_MODULE = "muse_studio.pool_runner"   # a Muse lane: `python -m muse_studio.pool_runner ... --batch-request <path>`
+_BATCH_REQUEST_OPT = "--batch-request"
 
 ProcLister = Callable[[], "list[tuple[int, str]]"]
 Killer = Callable[[int], Any]   # (ok, error) | bool | error text ("" = ok) | None (= ok)
@@ -63,9 +65,37 @@ def default_kill(pid: int) -> tuple[bool, str]:
     return False, (proc.stderr.strip() or proc.stdout.strip() or f"taskkill exit {proc.returncode}")[:150]
 
 
+def _split_command_line(command_line: str) -> list[str]:
+    """Windows command line -> arguments (quotes stripped). Unparseable -> [] (never a lane)."""
+    try:
+        parts = shlex.split(command_line or "", posix=False)
+    except ValueError:
+        return []
+    return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] == '"' else p for p in parts]
+
+
 def is_muse_lane(command_line: str) -> bool:
-    text = (command_line or "").lower()
-    return all(marker in text for marker in _LANE_MARKERS)
+    """True only for ``<python> [interpreter options] -m muse_studio.pool_runner ... --batch-request ...``: the module
+    run is exactly ``muse_studio.pool_runner`` (``-c`` code or a script path is never a lane) and a real
+    ``--batch-request`` option follows it. Substrings in paths or other modules never match."""
+    args = _split_command_line(command_line)
+    skip = False
+    for i, arg in enumerate(args[1:], start=1):
+        if skip:            # the value of `-X opt` / `-W arg`
+            skip = False
+            continue
+        if arg in ("-X", "-W"):
+            skip = True
+            continue
+        if arg == "-c":
+            return False
+        if arg == "-m":
+            rest = args[i + 2:]
+            return (i + 1 < len(args) and args[i + 1].lower() == _LANE_MODULE
+                    and any(a == _BATCH_REQUEST_OPT or a.startswith(_BATCH_REQUEST_OPT + "=") for a in rest))
+        if not arg.startswith("-"):
+            return False   # a script path: not `-m muse_studio.pool_runner`
+    return False
 
 
 def _kill_outcome(res: Any) -> tuple[bool, str]:
