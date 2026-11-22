@@ -16,8 +16,13 @@
   (known shots only; receipt SHA check unchanged). Tag `studio-rt-20261123-4` (b5b71bc3) built + checked;
   qc-audit (`28`): S15/S16/S20 PASS (S15 trims 0.5 s, S20 trims 2.25 s settle). Stage that missed it: lane
   tests never ran qc-audit on a lane batch.
-- In progress: independent creative review of S15/S16/S20 (sheets `_pilot_logs/review_29/`); Codex on
-  732755e0..b5b71bc3. Next: B3 check -> B6 -> B7 -> rename/one project.
+- Creative review (independent subagent, sheets `_pilot_logs/review_29/`, sound not heard): S15 REVISE 8/14
+  (Pamela absent, ADDRESS 0; camera drifts on a locked-off shot), S16 REVISE 9/14 (Craig's step back not
+  legible; camera slides), S20 REJECT 4/14 (scene jump cockpit->gate inside the take, no turn, Pamela absent).
+  Pipeline-wise the pilot is a pass (send -> settle -> register -> qc); creatively the takes need shot redesign
+  (counterpart in frame, locked camera, one action). Recorded as film work, not a lane defect. QC_REFERRAL: S20
+  hard background jump f2->f3 passed qc-audit -> BACKLOG: qc-audit scene-cut detection inside a take.
+- In progress: Codex on 732755e0..b5b71bc3. Next: B3 check -> B6 -> B7 -> rename/one project.
 
 # 2026-11-23 (night) — R2/R3 accepted, tag -1 built; D3 found, fix in progress (Owner asleep, autonomous)
 
