@@ -65,3 +65,11 @@ Never reset/clean/rebase/overwrite dirty mission worktrees or another Worker's c
 Use project/native tools actually available. Codex, BMAD, Ponytail, UI UX Pro Max, Superpowers, MAR worker supervisor and external skill installation are **optional and capability/permission-gated**, never an automatic requirement for the Worker. Preserve any actual design/architecture SoT. No extra process framework, second SoT or speculative platform build.
 
 Report the exact worktree/branch/HEAD, observed product journey, independent and Worker evidence, dirty changes protected, remaining blocker and next authorized action. Keep work moving on the Owner-approved Goal rather than reporting only tests or commits.
+
+## Muse lane (merged)
+
+Muse (`src/muse_studio/`) is part of this repo since M3; product name **Film Studio**. This `AGENTS.md` stays the single agent-policy entrypoint; do not add a root `CLAUDE.md`.
+- Muse operating rules: `docs/muse/MUSE_AGENTS.md` (non-Claude agents) and `docs/muse/MUSE_CLAUDE.md` (Claude); stage skills in `.claude/skills/muse-director/` and `.agents/skills/muse-filmmaker/`.
+- Lane contract (one copy): `docs/muse/AFP_MUSE_LANE_CONTRACT.md`. SOT: `docs/muse/PIPELINE_SOT_NATIVE_FILM.md`.
+- Run from the repo root with `PYTHONIOENCODING=utf-8`; `muse_studio` is importable via `pip install -e .` or `PYTHONPATH=src`. Primary CLI: `studio` (`studio test`, `studio runtime build|check`, `studio data migrate`); Muse module entry points (`python -m muse_studio.pool_runner`, `python -m muse_studio.cli`) are what the lane launcher runs inside the runtime tree; run them directly from the dev tree only for dev work and offline `--simulate`.
+- Real sends only through a runtime-tag lane (`film_studio.runtime.build_lane_argv`, tag `studio-rt-<yyyymmdd>-<n>`); never from the dev tree and never from `D:\Muse` (standalone sends there are stopped by design).

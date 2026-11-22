@@ -1,6 +1,6 @@
 # AFP ↔ Muse lane contract (S5, wrapped Muse)
 
-Status: **AGREED v8 (2026-11-21, Codex ACCEPT)** — frozen P1 contract; any change needs both TLs + one scoped Codex round. History:
+Status: **AGREED v8.1 (2026-11-22, editorial amendment for M3; v8 Codex ACCEPT stands)** — frozen P1 contract; any change needs both TLs + one scoped Codex round. History:
 - v2 = AFP TL review items 1-9 + the Muse finding on `accounts.json`.
 - v3 = Codex review of v2 (REJECT, 11 findings).
 - v4 = Codex review of v3 (REJECT: v2 #1, #2, #4, #6-#11 CLOSED; #3 and #5 OPEN; 6 new defects) + AFP TL
@@ -41,18 +41,25 @@ Status: **AGREED v8 (2026-11-21, Codex ACCEPT)** — frozen P1 contract; any cha
   - Accepted residual (AFP TL): lock timeout AND marker write failure (§11).
   - **Review stop rule:** the next Codex round reviews v8 only. ACCEPT = no High finding inside P1 scope. Mediums go
     to Appendix M unless they are one-line text fixes. At most 2 more rounds.
+- **v8.1 = editorial amendment for M3** (2026-11-22; Muse is now in this repo). Exactly four changes:
+  - (a) Field values: `muse_tag` / `muse_commit` keep their names; the values are the in-repo runtime tag
+    (`studio-rt-...`) and the repo commit; new field `runtime_manifest_sha256` (§5, §8, §12).
+  - (b) `studio` is the primary operator CLI; module entry points stay (§1, §5).
+  - (c) §12 rewritten: the runtime tag replaces D8.
+  - (d) Path references updated to the merged repo.
+  - No change to P1 scope, decisions, exit codes or tokens.
 
-Owners: Muse Tech Lead (this file), AFP Tech Lead (review, then copy into `AFP-stable/docs/production/muse/`).
+Owners: Muse Tech Lead and AFP Tech Lead. One copy, in this repo: `docs/muse/AFP_MUSE_LANE_CONTRACT.md` (history: Muse wrote it in `D:\Muse`; AFP kept a copy under `docs/production/muse/`, now a pointer stub).
 Product name after M3: **Film Studio**.
 
 Decisions D1-D12 were agreed between the two Tech Leads on 2026-11-20/21. Code facts below cite `D:\Muse` at the
-round-14 tree. Round 15 (stop-all) changes the halt file location and is marked **R15**.
+round-14 tree (history; now `src/muse_studio/` in this repo). Round 15 (stop-all) changes the halt file location and is marked **R15**.
 
 Legend:
 - **EXISTS** = behaviour in Muse today.
 - **NEW** = Muse code still to write. Round A = input side, Round B = bridge. Each round = one Codex review + a B14
   re-run + the r6-r15 rule tests unchanged.
-- **PRE-TAG** = must land before the first tag `muse-v1.0-r15`.
+- **PRE-TAG** = must land before the first tag (history: `muse-v1.0-r15`; in M3 the first runtime tag is `studio-rt-20261122-1`, §12).
 - **S1** = AFP broker work that Muse depends on.
 
 ## 0. Custody rule (applies to every section)
@@ -95,7 +102,11 @@ STUDIO_ARCHITECTURE §11). Changes to Muse are input/selection changes plus the 
 (D2). Every lane-mode restriction is gated on `--batch-request`. Standalone behaviour stays as it is, except where
 a row below says so.
 
-The only Muse entry point a lane may call for real sends is `python -m muse_studio.pool_runner`. AFP never uses the
+The only Muse entry point a lane may call for real sends is `python -m muse_studio.pool_runner`, started by the lane
+launcher (`film_studio.runtime.build_lane_argv`) from a runtime tag tree (§12). `studio` is the primary operator CLI
+(`studio test`, `studio runtime build|check`, `studio data migrate`); the module entry points `python -m
+muse_studio.pool_runner` and `python -m muse_studio.cli` stay and run from the repo root (dev) or from the runtime tree
+(lanes). AFP never uses the
 web UI render worker, `cli keyframes` or `autoprod`; after R15 those delegate to the pool engine or refuse.
 
 ## 2. Ownership and boundary (D12)
@@ -172,7 +183,9 @@ jobs/<job_dir>/
   "kind": "video | stills",
   "account_id": "acc_xxxxxxxx",
   "lease": {"lease_key": "...", "epoch": 7},
-  "muse_tag": "muse-v1.0-r15",
+  "muse_tag": "studio-rt-20261122-1",
+  "muse_commit": "<repo commit of the runtime tag>",
+  "runtime_manifest_sha256": "<sha256 of the runtime manifest>",
   "quality": "max",
   "slots": [
     {"slot_id": "shot_01", "child_key": "...", "shot_id": "S012", "shot_version": 3, "take_index": 1,
@@ -181,6 +194,11 @@ jobs/<job_dir>/
   ]
 }
 ```
+
+`muse_tag` / `muse_commit` are the in-repo runtime tag and the repo commit (v8.1). `muse_commit` and
+`runtime_manifest_sha256` (sha256 of `<tag>.runtime_manifest.json`) are **NEW (Round A)**. The lane refuses when the
+tag, commit or manifest sha it runs from differ from the request (**NEW (Round A)**); in M3 the child bootstrap check
+(`muse_studio/_runtime_bootstrap.py`, §12) already enforces tree identity.
 
 `rebind_of` is null for a first attempt, or `{"batch_id", "request_id"}` of the settled attempt it replaces.
 
@@ -209,7 +227,8 @@ jobs/<job_dir>/
 
 ### Job dir helper
 
-**NEW:** `python -m muse_studio.cli job-dir <film_project> <batch_request.json>` builds the job dir.
+**NEW:** `python -m muse_studio.cli job-dir <film_project> <batch_request.json>` builds the job dir (module entry point;
+operators use the `studio` CLI where it wraps it).
 - It is deterministic and sends nothing.
 - It freezes the manifest subset, first frames, references and `render_fingerprints.json` from the film project.
 - Muse keeps its schema knowledge; AFP only calls the helper.
@@ -373,7 +392,7 @@ dirs, one per destination volume.
 
 **`lane_result.json`** (**NEW**; stdout only today) — job dir
 - `status`: COMPLETED / HALTED / BLOCKED_NO_ACCOUNTS / NEEDS_LOGIN / STALE_INPUT / REFUSED / other.
-- `muse_tag`, `muse_commit`, `incarnation_id` (an audit field; it grants nothing without the token), and
+- `muse_tag`, `muse_commit` (values: in-repo runtime tag and repo commit, v8.1), `runtime_manifest_sha256` (**NEW (Round A)**), `incarnation_id` (an audit field; it grants nothing without the token), and
   `halt_publication`: `PUBLISHED` / `PENDING` / null.
 - `children[{slot_id, child_key, request_id, custody, reason, evidence}]`, where `custody` ∈ NOT_SENT_PROVEN /
   RESULT / FAILED_TERMINAL / AMBIGUOUS.
@@ -651,7 +670,7 @@ automatically.
 
 ### Accounts (D6)
 
-- `muse_studio/data/accounts.json` is the only credential store, read only inside Muse processes.
+- `accounts.json` in the Muse data dir (`MUSE_DATA_DIR`, §12) is the only credential store, read only inside Muse processes.
 - **NEW probe:** `python -m muse_studio.lane accounts --json` → `[{"account_id", "status", "weekly_remaining_pct",
   "probed_at"}]`, with no other field.
 - **NEW (M2):** `python -m muse_studio.lane relogin --account <id>`.
@@ -659,24 +678,27 @@ automatically.
     CAPTCHA → halt.
   - Until then, the Owner re-logs in through the Muse Studio UI.
 
-## 12. Pinned runtime (D8)
+## 12. Pinned runtime (D8, superseded by the runtime tag in v8.1)
 
-- **Tag.** Each AFP job records `muse_tag`, and lanes run only a tagged tree. A Muse change = a new tag + a B14
-  re-run.
-- **Tree.** A clean, read-only worktree/checkout of the tag at a short path, e.g. `C:\film-work\_rt\muse-v1.0-r15`;
-  never the dirty `D:\Muse` tree.
-- **Data dir.** The live data dir (`accounts.json`, `profiles/`, `lane_leases.json`) is passed by **NEW**
-  `MUSE_DATA_DIR` (today `core/config.py:5` derives `DATA_DIR` from the code location), so secrets never enter the
-  tagged tree.
-- **Check.** pool_runner records the tag and commit it actually ran from in `lane_result.json`, and refuses to run
-  when they differ from `muse_tag` in the request.
-- **Token.** The lease token never enters the pinned tree, the job dir or any archive (§5).
-- **First commit.** Muse today is one baseline commit plus a dirty tree. Tagging needs an **Owner-approved** commit:
-  - include `muse_studio/`, `.claude/skills`, `.agents`, `docs/`;
-  - exclude film folders and secrets: `data/accounts.json`, `data/profiles/`, cookie/session files, `.env`, logs;
-    add them to `.gitignore` first;
-  - scan the staged tree for cookie/password patterns before tagging.
-- **First tag:** `muse-v1.0-r15`, after stop-all passes Codex and the PRE-TAG items (§10 #11) are in.
+- **Tag.** Immutable annotated tags `studio-rt-<yyyymmdd>-<n>`; first real one `studio-rt-20261122-1` (commit
+  72ce462e). Each AFP job records `muse_tag` (= the runtime tag), `muse_commit` and `runtime_manifest_sha256`; lanes
+  run only from a runtime tag.
+- **Tree.** `C:\film-work\_rt\<tag>` (clean, read-only), venv `<tag>.venv`, manifest `<tag>.runtime_manifest.json`;
+  its sha256 is `runtime_manifest_sha256` (sidecar `<tag>.runtime_manifest.sha256`).
+- **Two checks.** Pre-spawn: `studio runtime check <manifest> --manifest-sha256 <sha>`. In the child:
+  `muse_studio/_runtime_bootstrap.py` (exit 7 `RUNTIME_MANIFEST_MISMATCH`, `RUNTIME_LANE_NO_MANIFEST`). pool_runner
+  also records tag, commit and manifest sha in `lane_result.json` and refuses to run when they differ from the request
+  (**NEW (Round A)**).
+- **Immutable tags.** A tag is never moved. A bad tag is retired by listing it in
+  `docs/production/RETIRED_RUNTIME_TAGS.md`; retired tags are never reused and never deleted.
+- **Data dir.** The Muse data dir (`accounts.json`, `profiles/`, `lane_leases.json`) is
+  `%LOCALAPPDATA%\FilmStudio\muse-data` (moved 2026-11-22), passed as `MUSE_DATA_DIR`, so secrets never enter the
+  runtime tree. Marker `MIGRATED_FROM.json`; a missing marker is exit 7 `RUNTIME_DATA_NOT_MIGRATED`.
+- **Machine halt file.** One `MUSE_HALT_FILE` = `<muse-data>\muse_halt.json` for every lane and AFP process.
+- **Token.** The lease token never enters the runtime tree, the job dir or any archive (§5).
+- **Change rule.** A Muse change = a new runtime tag + B14 parity (`fixtures/muse_b14/`, §14) + the drills of `docs/production/M3_MERGE_PLAN.md` §8.
+- **History.** The first commit, the Owner-approved `.gitignore` and secret scan, and the first tag `muse-v1.0-r15`
+  were done in M3 Steps 2-3 (Muse imported into `src/muse_studio/`, commit d3ad4700).
 
 ## 13. Agent independence (D10)
 
@@ -688,7 +710,7 @@ automatically.
 
 ## 14. Acceptance (S5 / P1)
 
-**B14 parity.** `D:\Muse\_director_review_B14_20261119`, copied to a short TEMP path: offline `--simulate` parity of
+**B14 parity.** `fixtures/muse_b14/` (in-repo; history: copied from `D:\Muse\_director_review_B14_20261119`), copied to a short TEMP path: offline `--simulate` parity of
 the whole chain through lanes + intake.
 
 **Rule tests unchanged and green:** `test_review6_fixes.py`, `test_review7_fixes.py`, `test_review9_fixes.py`,

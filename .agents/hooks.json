@@ -3,14 +3,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python D:/Muse/.claude/hooks/stage_skills.py",
+        "command": "python .claude/hooks/stage_skills_muse.py",
         "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python D:/Muse/.claude/hooks/stage_skills.py",
+        "command": "python .claude/hooks/stage_skills_muse.py",
         "timeout": 10
       }
     ]

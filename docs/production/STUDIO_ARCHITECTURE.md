@@ -11,8 +11,8 @@
   ranked fixes, marked F1-F6 in place.
 - v3 folds in the Muse Tech Lead's positions (session message, 2026-11-20), marked M1-M10 in place, and the Muse
   Tech Lead's review of v3 (ACCEPT with 4 text changes in §9 and §11, applied); §13 lists the
-  port backlog and §14 maps every finding. Muse code references point into `D:\Muse\muse_studio\`; the Muse
-  round-10 safety fixes may still move those lines.
+  port backlog and §14 maps every finding. Muse code references pointed into `D:\Muse\muse_studio\` (history; now
+  `src/muse_studio/`); the Muse round-10 safety fixes may still move those lines.
 - Base: `feature/drama-preprod-p0` @ `2dd752ff` (upgrade steps 1-5 done).
 - Switching Muse production to AFP (D5) is decided on the pilot P1 verdicts (§11).
 
@@ -237,9 +237,22 @@ A **job** is the unit of custody. Its states, with the owner of each transition:
   - At milestones (gate pass, film delivered) the daemon commits with explicit path staging:
     `git add -- films/<id>/...`, never `-A`. It holds a machine git lock and commits one film per commit.
 - **The Tech Lead works in a separate worktree and branch.**
-- **Pinned runtime.** Production runs from a pinned install of a tagged revision (`studio-runtime-<date>`). Each
-  film records the runtime revision it started with, and the daemon refuses to run a film on a different revision
-  unless the Tech Lead migrates it. Code changes therefore never alter a running film midway.
+- **Pinned runtime.** Production runs from a pinned install of a tagged revision. Each film records the runtime
+  revision it started with, and the daemon refuses to run a film on a different revision unless the Tech Lead
+  migrates it. Code changes therefore never alter a running film midway.
+  - **Live since M3 Step 6 (2026-11-22).** Runtime tags are immutable annotated tags `studio-rt-<yyyymmdd>-<n>`; the
+    first real one is `studio-rt-20261122-1` (commit 72ce462e). The old `studio-runtime-<date>` name is not used.
+  - **Layout.** Tree `C:\film-work\_rt\<tag>`, venv `<tag>.venv`, manifest `<tag>.runtime_manifest.json`; its sha256 is
+    `runtime_manifest_sha256` (sidecar `<tag>.runtime_manifest.sha256`). Retired tags are listed in
+    `docs/production/RETIRED_RUNTIME_TAGS.md` and are never reused or deleted.
+  - **Two checks.** Pre-spawn `studio runtime check <manifest> --manifest-sha256 <sha>`, and in the child
+    `muse_studio/_runtime_bootstrap.py` (exit 7 `RUNTIME_MANIFEST_MISMATCH`, `RUNTIME_LANE_NO_MANIFEST`). Lanes are
+    started only by the lane launcher (`film_studio.runtime.build_lane_argv`).
+  - **Data moved.** The Muse data dir is `%LOCALAPPDATA%\FilmStudio\muse-data` (passed as `MUSE_DATA_DIR`), marker
+    `MIGRATED_FROM.json`; a missing marker is exit 7 `RUNTIME_DATA_NOT_MIGRATED`. The old dir was renamed to
+    `D:\Muse\muse_studio\data.MOVED_PRE_M3`; standalone `D:\Muse` sends are stopped by design.
+  - **One machine halt.** `MUSE_HALT_FILE` = `<muse-data>\muse_halt.json` for every lane and AFP process.
+  - Contract text: `docs/muse/AFP_MUSE_LANE_CONTRACT.md` §12; plan: `docs/production/M3_MERGE_PLAN.md` §8.
 
 ## 9. Muse lane (answers review findings 8 and 9)
 
@@ -396,7 +409,7 @@ accounts.
 | S3 | Conductor `next`, events, wake adapters, brain playbook, OWNER_POLICY updates | a fresh Claude and a fresh Codex session each take a rehearsal film from a named start stage to a named end stage; resume after a kill; event replay; refusal of reserved actions; a missing-skill blocker |
 | P1 | **Pilot**: 1 real film through S1-S3, plus S5 if on Muse, on the provider the Owner authorises. Muse is recommended because it is the Owner's production provider (M5b) | Owner-authorised; caps fixed in advance; full playback and listening on review; no duplicate send; recovery drill passed. Verdicts given separately: technical, product, Owner |
 | S4 | Web UI | enqueue, cancel, route and cap edits; stale-edit refusal; reconnect; token authentication with origin/CSRF checks; an automated secret-leak scan of the rendered pages |
-| S5 | Muse lane: video and stills jobs, multi-take, the r6-r9 rules of §9 | offline parity on fixture **B14** (`D:\Muse\_director_review_B14_20261119`: 20 shots, dialogue, 2 locations, 4 characters; copied to a short path); one test per r6-r9 rule; partial N×6 failures; auth expiry after submit; restart-safe throttling; no re-dispatch; integrity quarantine honoured by every reader; exclusive profile ownership; **recovery drill**: kill the lane after Enter and before download, then a fresh lane reopens the persisted thread URL and binds the result by batch_id + slot_id + request_id + receipt sha with zero new sends (if the drill fails, F5 falls back to UNBINDABLE + HELD only). Live parity: BIKER_DEAD_ENGINE_20261120 if the Owner accepts it, else BLACK_PILOT_EXTENDED_FEATURE_FILM (M5a) |
+| S5 | Muse lane: video and stills jobs, multi-take, the r6-r9 rules of §9 | offline parity on fixture **B14** (`fixtures/muse_b14/`, in-repo; originally `D:\Muse\_director_review_B14_20261119`: 20 shots, dialogue, 2 locations, 4 characters; copied to a short path); one test per r6-r9 rule; partial N×6 failures; auth expiry after submit; restart-safe throttling; no re-dispatch; integrity quarantine honoured by every reader; exclusive profile ownership; **recovery drill**: kill the lane after Enter and before download, then a fresh lane reopens the persisted thread URL and binds the result by batch_id + slot_id + request_id + receipt sha with zero new sends (if the drill fails, F5 falls back to UNBINDABLE + HELD only). Live parity: BIKER_DEAD_ENGINE_20261120 if the Owner accepts it, else BLACK_PILOT_EXTENDED_FEATURE_FILM (M5a) |
 | S6 | 2 films in parallel | Owner-authorised; predefined delivery, playback and listening, budget, duplicate-send and recovery criteria; separate technical, product and Owner verdicts |
 
 - **Merge roadmap (v3.1, fast track agreed with the Muse Tech Lead).** The Owner asked for maximum capacity, so
@@ -404,7 +417,7 @@ accounts.
   - **M1, in parallel now:**
     - S1, the broker, including a public API for external lanes;
     - the Muse CAPTCHA stop-all fix (Codex round 15);
-    - the AFP↔Muse lane contract (`D:\Muse\docs\AFP_MUSE_LANE_CONTRACT.md`);
+    - the AFP↔Muse lane contract (`docs/muse/AFP_MUSE_LANE_CONTRACT.md`, one copy in this repo since v8.1);
     - **P0 baseline**: BLACK_PILOT made end to end on standalone Muse through `pool_runner` only. It gives
       per-stage timings, takes, QC verdicts, defects and quota as the parity reference.
   - **M2, operational merge = P1:**
@@ -437,6 +450,12 @@ accounts.
   3. inside it, Muse Round A/B, S2-lite and the S5 lane;
   4. P1 as the acceptance test of the merged system;
   5. then films resume.
+
+  **M3 status (2026-11-22).**
+  - Done: Steps 1-6. Step 6 live: the Muse data dir moved and the first runtime tag `studio-rt-20261122-1` was
+    built; the drills are recorded in `_archive/m3_merge_plan/step6/STEP6LIVE_REPORT.md`.
+  - Step 7 (governance and docs merge): in review.
+  - Next: Steps 8-9, then Round A, Round B, S2-lite, the S5 adapter and P1.
 
   The lane contract's process boundary stays: the Muse code runs as one subprocess per lane. Only packaging
   changes, so the cross-repo pinned tag (D8) becomes an in-repo runtime tag (§8). This supersedes the M2-before-M3

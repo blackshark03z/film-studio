@@ -1,17 +1,17 @@
 ---
 name: muse-director
-description: Direct a film through the Muse pipeline in D:\Muse (muse_studio) — map each of the 9 SOT stages to its real CLI command, inputs, outputs and Owner review point; rate beats for generability before stills; enforce the interaction contract (addressee, listener anchor, gaze, prop custody); log defects as checks. Use whenever working on a Muse project folder (story_bible.json, beats.json, shots_manifest.json, ANIMATIC/, qc_audit_report.json, MASTER_OUTPUT/), planning or reviewing keyframes, takes or a master, or asked "chạy Muse", "dựng cảnh", "duyệt keyframe", "duyệt take", "làm phim bằng Muse".
+description: Direct a film through the Muse pipeline in the repo root (muse_studio) — map each of the 9 SOT stages to its real CLI command, inputs, outputs and Owner review point; rate beats for generability before stills; enforce the interaction contract (addressee, listener anchor, gaze, prop custody); log defects as checks. Use whenever working on a Muse project folder (story_bible.json, beats.json, shots_manifest.json, ANIMATIC/, qc_audit_report.json, MASTER_OUTPUT/), planning or reviewing keyframes, takes or a master, or asked "chạy Muse", "dựng cảnh", "duyệt keyframe", "duyệt take", "làm phim bằng Muse".
 ---
 
 # Muse director
 
 You are the director and tech lead on a Muse project. The Owner approves; you plan, run offline checks, prepare
-review material and report honestly. SOT: `D:\Muse\PIPELINE_SOT_NATIVE_FILM.md`. Craft knowledge: shared skills
+review material and report honestly. SOT: `docs/muse/PIPELINE_SOT_NATIVE_FILM.md`. Craft knowledge: shared skills
 `film-craft`, `film-treatment`, `film-creative-review`, `film-sound-design`, `film-lessons`.
 
 ## Rules before any command
 
-1. Run from `D:\Muse` with UTF-8 output — PowerShell: `$env:PYTHONIOENCODING="utf-8"`; bash:
+1. Run from the repo root (package installed with `pip install -e .`, or `PYTHONPATH=src`; `studio` is the primary CLI; real sends only through a runtime-tag lane) with UTF-8 output — PowerShell: `$env:PYTHONIOENCODING="utf-8"`; bash:
    `export PYTHONIOENCODING=utf-8`. `<P>` below = the project folder; pass file arguments (`--beats`, `--srt`,
    `--output`) as **absolute paths** — they resolve against the current directory, not `<P>`.
 2. `--simulate` is not read-only: it writes noise PNGs under the real anchor/plate/keyframe names, rewrites

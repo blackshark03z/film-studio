@@ -1,7 +1,7 @@
 # Muse commands — verified 2026-11-19, lane contract 2026-11-20
 
-Verified by `--help` (with `PYTHONIOENCODING=utf-8`) and by reading `muse_studio/cli.py` (argparse at lines
-727–823, handlers 319–724) and `muse_studio/pool_runner.py` (lines 56–141). Run from `D:\Muse`. Without
+Verified by `--help` (with `PYTHONIOENCODING=utf-8`) and by reading `src/muse_studio/cli.py` (argparse at lines
+727–823, handlers 319–724) and `src/muse_studio/pool_runner.py` (lines 56–141). Run from the repo root (`pip install -e .` or `PYTHONPATH=src`; `studio` is the primary CLI; real sends only through a runtime-tag lane). Without
 `PYTHONIOENCODING=utf-8` every `--help` on a cp1252 console dies with `UnicodeEncodeError`.
 
 Entries marked † are the lane/QC contract agreed on 2026-11-20 and being implemented by session `lane-leases`;

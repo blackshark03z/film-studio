@@ -2,16 +2,19 @@
 
 Muse is a closed-loop AI film pipeline (Python package `muse_studio`): SRT/script → story bible → anchors, plates
 and keyframes → screenplay compiler → animatic → generation → FilmQC + multi-take → master assembly → delivery kit.
-**Source of truth:** `PIPELINE_SOT_NATIVE_FILM.md` (Vietnamese). Gaps not built yet: `CRAFT_GAP_BACKLOG.md`.
-Claude Code reads `CLAUDE.md` instead; both files state the same rules.
+**Source of truth:** `docs/muse/PIPELINE_SOT_NATIVE_FILM.md` (Vietnamese). Gaps not built yet: `docs/muse/CRAFT_GAP_BACKLOG.md`.
+Claude Code reads `docs/muse/MUSE_CLAUDE.md` instead; both files state the same rules.
 
 ## Run
-- Run from `D:\Muse` (`python -m muse_studio...` fails from inside `muse_studio/`). Set `PYTHONIOENCODING=utf-8`
+- Run from the repo root (`python -m muse_studio...` fails from inside `src/muse_studio/`; `muse_studio` is importable once the
+  package is installed with `pip install -e .`, or with `PYTHONPATH=src`). `studio` is the primary CLI (`studio test`,
+  `studio runtime build|check`, `studio data migrate`). Real sends go only through a runtime-tag lane
+  (`docs/muse/AFP_MUSE_LANE_CONTRACT.md` §12), never from the dev tree. Set `PYTHONIOENCODING=utf-8`
   first (PowerShell: `$env:PYTHONIOENCODING="utf-8"`), or `--help` crashes on the Vietnamese help text.
 - Pass file arguments (`--beats`, `--srt`, `--output`) as absolute paths.
 - `--simulate` = offline dry run, but it writes placeholder images into the project: only on a scratch copy under
   `%TEMP%`, never in a real project. Full stage → command map: skill `muse-director`.
-- Tests: `python -m pytest muse_studio/tests/<file> -q --tb=short`; the full suite takes ~3 min.
+- Tests: `python -m pytest src/muse_studio/tests/<file> -q --tb=short` (or `studio test`); the full suite takes ~3 min.
 
 ## Context budget
 - Review images as ONE contact-sheet grid ≤ 1280 px wide; built-in sheets are 1920 px — downscale first. Never open
@@ -99,12 +102,12 @@ reminder once per stage per conversation, from your prompt and from the `muse_st
 ## Language
 - Answer the Owner in Vietnamese. Code, comments and commit messages in English.
 
-## Opening prompt for a new lane (copy, fill in, send in a NEW chat opened in D:\Muse)
+## Opening prompt for a new lane (copy, fill in, send in a NEW chat opened in the repo root)
 
 ```
 Dùng skill muse-filmmaker. Làm phim từ file SRT: <đường dẫn tuyệt đối .srt>
 Lane: <tên lane>   Số tài khoản: <N>
-Thư mục dự án (tuỳ chọn): <D:\Muse\TEN_PHIM_YYYYMMDD hoặc để trống>
+Thư mục dự án (tuỳ chọn): <C:\film-work\TEN_PHIM_YYYYMMDD hoặc để trống>
 Tin nhắn này phê duyệt mọi lượt chạy ảnh và video của lane này, không giới hạn credit. Ưu tiên chất lượng,
 rồi tốc độ. Tự duyệt ở mọi điểm ★, ghi LANE_REVIEW.md, không dừng để hỏi. Báo cáo cuối bằng tiếng Việt.
 ```

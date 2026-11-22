@@ -1,8 +1,8 @@
 ---
 name: muse-filmmaker
 description: >-
-  End-to-end autonomous lane runner for the Muse AI-film pipeline in D:\Muse (muse_studio). Use it whenever the
-  Owner sends an .srt or a script in D:\Muse and asks to make a film ("làm phim", "chạy lane", "chạy Muse từ A-Z"),
+  End-to-end autonomous lane runner for the Muse AI-film pipeline in this repo (muse_studio). Use it whenever the
+  Owner sends an .srt or a script in the repo root and asks to make a film ("làm phim", "chạy lane", "chạy Muse từ A-Z"),
   or names a lane and a number of accounts. One chat = one lane: it opens an account lease, runs every stage from
   SRT to delivery kit as fast as the lane's accounts allow, self-reviews each review point with
   film-creative-review, logs defects with film-lessons and ends with an honest report. Workspace skill: it replaces
@@ -34,7 +34,7 @@ before anything else:
 | Field | Source | Default |
 |---|---|---|
 | SRT | path in the message | — (required) |
-| project folder `<P>` | stated path | new folder `D:\Muse\<TITLE>_<YYYYMMDD>` (must not exist) |
+| project folder `<P>` | stated path | new folder `C:\film-work\<TITLE>_<YYYYMMDD>` (must not exist; film data folder, code no longer runs from D:\Muse) |
 | lane id | "lane X" | the project folder name (already unique). One lane id = one project = one chat |
 | N accounts | "N tài khoản" / "N accounts" | ask once if missing; never take every free account |
 
@@ -64,7 +64,7 @@ Only technical blockers end a lane early (§8).
   not media or raw logs.
 - Real stills and takes go through `pool_runner` only. Never `cli keyframes`, `cli run-pool` or `autoprod` in a lane.
 
-## 3. Stage order (run from `D:\Muse`, `PYTHONIOENCODING=utf-8`, absolute paths for every file argument)
+## 3. Stage order (run from the repo root with `muse_studio` importable via `pip install -e .` or `PYTHONPATH=src`; `studio` is the primary CLI; real sends only through a runtime-tag lane; `PYTHONIOENCODING=utf-8`, absolute paths for every file argument)
 
 Prefix every command with `python -m muse_studio.`. Load the listed skills before the stage (they stay loaded).
 

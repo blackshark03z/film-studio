@@ -2,16 +2,19 @@
 
 Muse is a closed-loop AI film pipeline (Python package `muse_studio`): SRT/script → story bible → anchors, plates
 and keyframes → screenplay compiler → animatic → generation → FilmQC + multi-take → master assembly → delivery kit.
-**Source of truth:** `PIPELINE_SOT_NATIVE_FILM.md` (Vietnamese). Gaps not built yet: `CRAFT_GAP_BACKLOG.md`.
+**Source of truth:** `docs/muse/PIPELINE_SOT_NATIVE_FILM.md` (Vietnamese). Gaps not built yet: `docs/muse/CRAFT_GAP_BACKLOG.md`.
 
 ## Run
-- Run from `D:\Muse` (`python -m muse_studio...` fails from inside `muse_studio/`). On a Windows console set
+- Run from the repo root (`python -m muse_studio...` fails from inside `src/muse_studio/`; `muse_studio` is importable once the
+  package is installed with `pip install -e .`, or with `PYTHONPATH=src`). `studio` is the primary CLI (`studio test`,
+  `studio runtime build|check`, `studio data migrate`). Real sends go only through a runtime-tag lane
+  (`docs/muse/AFP_MUSE_LANE_CONTRACT.md` §12), never from the dev tree. On a Windows console set
   `PYTHONIOENCODING=utf-8` first, or `--help` crashes on the Vietnamese help text.
 - `python -m muse_studio.cli normalize-srt|srt-audit|compile|keyframes|animatic|preflight|qc-audit|assemble|deliver <...>`
 - `python -m muse_studio.pool_runner keyframes <project_dir> [--include-setups] [--include-turnarounds]`
 - Generation step: `python -m muse_studio.pool_runner videos <project_dir> [--max-rounds 3] [--no-auto-repair]`
 - `--simulate` = offline dry run (no spend). Full stage → command map: skill `muse-director`.
-- Tests: targeted `python -m pytest muse_studio/tests/<file> -q --tb=short`; the full suite takes ~3 min.
+- Tests: targeted `python -m pytest src/muse_studio/tests/<file> -q --tb=short` (or `studio test`); the full suite takes ~3 min.
 
 ## Context budget
 - Review images as ONE contact-sheet grid ≤ 1280 px wide. Built-in sheets are 4 × 480 = 1920 px: downscale before
