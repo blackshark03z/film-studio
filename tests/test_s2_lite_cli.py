@@ -85,7 +85,7 @@ def test_intake_reconcile_prepared_flag_is_passed_through(tmp_path, capsys, monk
     _fake_muse(w, monkeypatch, calls)
     db, bdb = str(tmp_path / "jobs.sqlite3"), str(w.broker.db_path)
     w.write_ledger([w.good_slot(0, "PENDING_SEND")])             # D2: sent, but the broker child never left PREPARING
-    w.write_lane_result([w.lane_child(0)])
+    w.write_lane_result([w.lane_child(0)], simulate=False)       # a real run: reconcile needs the explicit key
     code, held = run(capsys, "lane", "intake", "--job", w.job["job_key"], "--jobs-db", db, "--broker-db", bdb)
     assert code == 1 and held["state"] == "AMBIGUOUS"
     seen = {}

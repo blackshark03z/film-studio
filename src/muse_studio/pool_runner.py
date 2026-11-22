@@ -17,6 +17,7 @@ _runtime_bootstrap.require_data_marker()  # exit 7 RUNTIME_DATA_NOT_MIGRATED bef
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -279,6 +280,19 @@ def _allocator_guard(args: argparse.Namespace, lane_mode: bool) -> Optional[int]
     return None
 
 
+def _lane_mode_standalone_guard(args: argparse.Namespace) -> Optional[int]:
+    """Runtime lane mode (STUDIO_LANE_MODE=1): a send without lane flags would skip the broker CHECK_GO. Refuse it.
+
+    Mirrors the _allocator_guard exemptions: --simulate and the read-only capacity probe are never refused."""
+    if os.environ.get("STUDIO_LANE_MODE") != "1" or getattr(args, "simulate", False):
+        return None
+    if args.subcommand == "capacity" and not getattr(args, "verify_unchecked", False):
+        return None
+    return _refuse_lane("LANE_MODE_STANDALONE_REFUSED",
+                        "in runtime lane mode Muse sends only through the AFP lane (videos --batch-request "
+                        "--film-project --account); nothing was written")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -286,6 +300,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.subcommand == "reclassify":
         return _main_reclassify(args)
     lane_flags = [f for f in ("batch_request", "film_project", "account") if getattr(args, f, None)]
+    if not lane_flags:
+        blocked = _lane_mode_standalone_guard(args)
+        if blocked is not None:
+            return blocked
     blocked = _allocator_guard(args, bool(lane_flags))
     if blocked is not None:
         return blocked

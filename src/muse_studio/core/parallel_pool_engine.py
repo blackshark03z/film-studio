@@ -1683,10 +1683,21 @@ class ParallelPoolEngine:
             res["halt_cleared"] = self._halt_cleared
         return self._with_lease_report(res)
 
+    @staticmethod
+    def _refuse_standalone_in_lane_mode(kwargs: Dict[str, Any]) -> None:
+        """Defense in depth: a standalone real send under STUDIO_LANE_MODE=1 would skip the broker CHECK_GO.
+
+        The lane path (`_lane_send_async` via lane_producer) never goes through run_keyframes / run_videos."""
+        if os.environ.get("STUDIO_LANE_MODE") == "1" and not kwargs.get("simulate", False):
+            raise RuntimeError("LANE_MODE_STANDALONE_REFUSED: in runtime lane mode Muse sends only through the AFP "
+                               "lane (videos --batch-request --film-project --account); nothing was written")
+
     def run_keyframes(self, **kwargs) -> Dict[str, Any]:
+        self._refuse_standalone_in_lane_mode(kwargs)
         return asyncio.run(self._run_with_lane(self._run_keyframes_async, **kwargs))
 
     def run_videos(self, **kwargs) -> Dict[str, Any]:
+        self._refuse_standalone_in_lane_mode(kwargs)
         return asyncio.run(self._run_with_lane(self._run_videos_async, **kwargs))
 
     async def _lane_send_async(self, job_dir: Path, film: Path, req: Dict[str, Any], slots: List[Dict[str, Any]],

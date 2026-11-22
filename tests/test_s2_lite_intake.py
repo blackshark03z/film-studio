@@ -1143,13 +1143,14 @@ def _sha_of(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _d2_world(tmp_path, *, n=2, status="PENDING_SEND", slot_ids=None, decide=True):
+def _d2_world(tmp_path, *, n=2, status="PENDING_SEND", slot_ids=None, decide=True, lane_extra=None):
     """What the pilot-2b lane left: clips + receipts + ledger attempts + a lane result, but NO pre-Enter check, so the
-    broker children are still PREPARING. A normal intake holds the job AMBIGUOUS / CHILD_PREPARING_WITH_EVIDENCE."""
+    broker children are still PREPARING. A normal intake holds the job AMBIGUOUS / CHILD_PREPARING_WITH_EVIDENCE.
+    The lane result carries ``simulate: false`` (a real run) unless ``lane_extra`` overrides it."""
     w = make_world(tmp_path, n=n, slot_ids=slot_ids)
     attempts = [w.good_slot(i, status) for i in range(n)]
     w.write_ledger(attempts)
-    w.write_lane_result([w.lane_child(i) for i in range(n)])
+    w.write_lane_result([w.lane_child(i) for i in range(n)], **({"simulate": False} if lane_extra is None else lane_extra))
     if decide:
         first = intake(w)
         assert first["state"] == "AMBIGUOUS", first
@@ -1201,6 +1202,37 @@ def test_reconcile_registers_exact_results_and_settles_the_preparing_children_wi
     ks = kinds(w)
     assert ks.count("RECONCILE_REOPEN") == 2 and ks.count("CHILD_REGISTERED") == 2 and "BROKER_SETTLED" in ks
     assert "lease_token" not in json.dumps(w.store.events(job_key=w.job["job_key"]), default=str)
+
+
+@pytest.mark.parametrize("lane_extra", [{"simulate": True}, {}, {"simulate": None}, {"simulate": "false"}])
+def test_reconcile_refuses_a_simulated_or_unmarked_lane_result_and_settles_nothing(tmp_path, lane_extra):
+    w = _d2_world(tmp_path, lane_extra=lane_extra)
+    before, settled = _frozen(w), w.store.find_job(w.job["job_key"])["broker_settled"]
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and out["changed"] is False, out
+    assert _frozen(w) == before and take_files(w) == [] and _audit_rows(w) == []
+    assert all(w.child_row(i)["final"] == 0 and w.child_row(i)["phase"] == "PREPARING" for i in (0, 1))
+    assert "REGISTERED" not in {s for s, _r in states(w).values()}
+    assert w.store.find_job(w.job["job_key"])["broker_settled"] == settled
+
+
+def test_reconcile_refuses_a_missing_lane_result_before_any_write(tmp_path):
+    w = _d2_world(tmp_path)
+    (w.job_dir / "lane_result.json").unlink()
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and out["changed"] is False, out
+    assert _frozen(w) == before and _audit_rows(w) == []
+
+
+def test_reconcile_refuses_a_child_with_a_simulation_sidecar_even_if_the_lane_says_real(tmp_path):
+    w = _d2_world(tmp_path, n=1)                               # lane result says simulate=false ...
+    (w.batch_dir() / "render_fingerprints.json").write_text(   # ... but the engine's own batch sidecar says simulated
+        json.dumps({"batch_id": w.request["batch_id"], "take": 1, "simulate": True, "shots": {}}), encoding="utf-8")
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert _frozen(w) == before and take_files(w) == [] and _audit_rows(w) == []
 
 
 def test_reconcile_is_idempotent_a_second_run_changes_nothing(tmp_path):
@@ -1272,7 +1304,7 @@ def test_reconcile_refuses_a_broker_child_that_already_left_preparing(tmp_path):
     w = make_world(tmp_path, n=1)
     assert w.check(0)["go"]                                    # SUBMITTING, not PREPARING: not the D2 shape
     w.write_ledger([w.good_slot(0, "PENDING_SEND")])
-    w.write_lane_result([w.lane_child(0)])
+    w.write_lane_result([w.lane_child(0)], simulate=False)
     out = intake(w, reconcile_prepared=True)                   # first intake of an ADMITTED job under the flag
     assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
     assert w.child_row(0)["final"] == 0 and _audit_rows(w) == [] and take_files(w) == []
