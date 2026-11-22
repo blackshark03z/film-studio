@@ -36,6 +36,8 @@ Merged-repo backlog, in this order (each on a branch from the merged tip, each e
 3. **S2-lite** open Mediums (A2): intake runs qc-audit / UI projection (s7.3); `halt_publication: PENDING` resumed,
    not only alarmed (s7.4).
 4. **S5 adapter** (A3).
+   Also (nit N1, Muse TL 2026-11-22): make `source_sha256` independent of host `core.autocrlf` (hash blobs or clone with
+   `-c core.autocrlf=false`); fold into the next runtime-tool change.
 5. **P1** (A4) as acceptance of the merged system.
 
 ## AFP (`D:\AI FILM MAKER\AFP-stable`, branch `feature/drama-preprod-p0`)

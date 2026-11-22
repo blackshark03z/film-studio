@@ -23,17 +23,24 @@ runtime tag. Reached. Next milestone: Round B (backlog item 2, Muse TL), then th
 **Checked:** Codex ACCEPT 0/0/0 (`D:\m3tmp_s6m\codex_a2\out.md`). `a2full`: AFP 3025 passed / 208 skipped / 2 known env
 fails; Muse 456 passed; canary unchanged; GREEN. Runtime build + check exit 0, manifest sha 694769dd...8cc4, runtime
 tree secret scan 0 hits. Drills setup/A_clone/A_real/B3/C/D PASS (B14 parity 21 children, 8 batches, 448 fields
-identical); H1 B1+B2 HALTED/BLOCKED/exit 4, halts unchanged. Repo PRIVATE before push.
+identical); H1 B1+B2 HALTED/BLOCKED/exit 4, halts unchanged. Repo PRIVATE before push. Muse TL independent
+re-verification of the tag: ACCEPT (manifest, source_sha256 recomputed, tag ancestry, F1/D1 in tree, check + negative
+control), one nit (below).
 
-**Open defects:** none from Round A. Real sends stay blocked by `OWNER_PAUSE` (Owner clears it).
+**Open defects:** none blocking. Backlog nit N1 (Muse TL): `source_sha256` hashes working-tree bytes, so it depends
+on the host's `core.autocrlf` (299/302 files CRLF here); a rebuild on another host would hash differently. Fix later:
+hash blobs or clone with `-c core.autocrlf=false`. Real sends stay blocked by `OWNER_PAUSE` (Owner clears it).
 
 **Test commands:** full suite `bash /d/m3tmp_s6m/run.sh <name>` (logs `D:\m3tmp_s6m\logs\<name>`, `.out` ends `rc=`);
 focused: `TEMP=D:\m3tmp_s6m	mp PYTHONPATH=<repo>\src D:/m3tmp_s6b/venv/Scripts/python.exe -m pytest -q <files>`
-(set `PLAYWRIGHT_BROWSERS_PATH=C:\m3tmp\pw-browsers` for Muse tests). Runtime: `studio runtime check
+(set `PLAYWRIGHT_BROWSERS_PATH=C:\m3tmp\pw-browsers` for Muse tests). Runtime (the venv does not install the tag's src: run from the tree with `PYTHONPATH=<tree>\src`, as
+`build_lane_argv` does): cwd `C:ilm-work\_rt\studio-rt-20261122-2`, `PYTHONPATH=C:ilm-work\_rt\studio-rt-20261122-2\src`,
+`C:ilm-work\_rt\studio-rt-20261122-2.venv\Scripts\python.exe -m film_studio.cli runtime check
 C:ilm-work\_rt\studio-rt-20261122-2.runtime_manifest.json --manifest-sha256 694769dd149c907ad654d33cc2b53449f0dc12a8425c5ef57dae172b10418cc4`.
 
 **Next step:** Round B (M5: broker bridge token on stdin, incarnation, `child_keys` check, halt lock and pending
 marker, single-mode allocator refusal) on a branch from the merged tip, ending in tag `studio-rt-<yyyymmdd>-N`.
+Owner of Round B: Muse TL; scope = lane contract §11 + §14 "Round B tests" (Appendix M stays out). Muse TL plans first.
 
 **Never:** touch real Muse data / accounts / cookies, edit a halt, move or reuse tags `studio-rt-20261122-1` or
 `studio-rt-20261122-2`, `git reset`.
