@@ -107,7 +107,7 @@ Coordinator, 2026-11-22: Step 6 code gate met. 6-live (real data move, `studio-r
 with explicit ACEs is refused and must be moved from an elevated account; a plain inherited tree migrates with
 `sddl-verified`. Next: 6-live, then Steps 7-9.
 
-## Step 6-live (partial, coordinator-verified 2026-11-22)
+## Step 6-live (coordinator-verified 2026-11-22)
 
 | Item | Evidence | State |
 |---|---|---|
@@ -118,6 +118,6 @@ with explicit ACEs is refused and must be moved from an elevated account; a plai
 | Runtime build | `studio runtime build studio-rt-20261122-1 --browsers-from C:\m3tmp\pw-browsers` -> `C:\film-work\_rt\studio-rt-20261122-1.runtime_manifest.json`, sha256 eb01e00a...e9c7a, Python 3.11.9, browser rev 1255 (`D:\m3tmp_6live\logs\rtbuild.out`) | done |
 | Runtime check | `studio runtime check <manifest> --manifest-sha256 eb01e00a...` -> ok, no errors; runtime tree clean at 72ce462e | done |
 | Secret scan (runtime tree) | no secret-named files (accounts.json, cookies, profiles/, halt/leases); pattern hits are task ids (`task-...`) and test fixtures only | done |
-| §8 wrong-tree drills | adapt `_archive/m3_merge_plan/step6/6b_drill.py` to the real tag; mutating drills on a scratch clone/drill tag, never the real runtime tree | open |
-| H1 drills | legacy-path halt -> exit 4; lane A halt stops lane B; missing marker -> exit 7 `RUNTIME_DATA_NOT_MIGRATED`; scratch data dirs only, never the real halt | open |
-| B14 parity | via `build_lane_argv`, cwd = fixture `D:\m3tmp_6live\fixture` (prepared, sha OK), scratch lane data; expect `B14_PARITY_OK: 21 children, 8 batches, 448 fields identical` | open |
+| §8 wrong-tree drills | `6live_drill.py` on scratch clone + drill tag `studio-rt-drill-6live-1`: rows 1, 2a, 2b, 3-7, 8a-8d same exit codes/tokens as STEP6B; decoy audit 0 opens, `accounts.json` unchanged; rows 3, 4, 8a-8d + decoy also against the real runtime with edited manifest copies (`_archive/m3_merge_plan/step6/STEP6LIVE_REPORT.md`) | done |
+| H1 drills | B1: `studio data migrate` carries the halt (sha equal source/backup/dest); B2: lane A `publish_halt` seen by lane B; enforcement: non-simulate `_halt_gate` from the real runtime returns HALTED for both envs (exit code 4 via `cli.py:1181-1186`), since `--simulate` reports but never enforces a halt; B3: exit 7 `RUNTIME_DATA_NOT_MIGRATED` (dir absent / no marker). Scratch only, halts unchanged (`_archive/m3_merge_plan/step6/STEP6LIVE_REPORT.md` H1 closure) | done |
+| B14 parity | real runtime, cwd = fixture, scratch lane data: run exit 1 INCOMPLETE 19/21 (known S07/S08), `B14_PARITY_OK: 21 children, 8 batches, 448 fields identical`; afterwards runtime check ok (sha eb01e00a...), runtime tree clean, 0 `__pycache__` | done |
