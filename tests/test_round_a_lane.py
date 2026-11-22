@@ -12,7 +12,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from film_pipeline.agentic import lane_ledger as LL
+from s2_lite_support import FILM_ID, make_world
+from test_s2_lite_intake import FakeMuse, attempt_of, intake, states
 from muse_studio.tests.test_round_a_lane_muse import (  # noqa: F401  (fixtures are re-exported on purpose)
     ACCOUNT, TOKEN, Env, _wait_for, env, make_request, result_of)
 
@@ -85,3 +89,65 @@ def test_a_lane_result_children_cross(env: Env) -> None:
     res = result_of(env, req)
     assert [(c["slot_id"], c["child_key"], c["request_id"]) for c in res["children"]] == [
         (s["slot_id"], s["child_key"], s["request_id"]) for s in req["slots"]]
+
+
+# ---- A4: the record the lane writes must be one intake can accept ---------------------------------------------------
+def _record_world(w) -> dict:
+    """Record every slot of the world's request through the REAL ``lane_ledger.record_attempts`` (what ``lane
+    record-attempt`` runs), the way the lane does before Enter."""
+    (w.muse / LL.FILM_DIR_MARKER).write_text(json.dumps({"film_id": FILM_ID}), encoding="utf-8")
+    slots = [{k: s[k] for k in ("slot_id", "child_key", "shot_id", "shot_version", "take_index", "input_digest",
+                                "request_id")} | {"rebind_of": None} for s in w.slots]
+    out = LL.record_attempts({"muse_film": str(w.muse), "film_id": FILM_ID, "wave_id": w.request["wave_id"],
+                              "batch_id": w.request["batch_id"], "account_id": w.request["account_id"], "slots": slots})
+    assert out["ok"], out
+    return out
+
+
+def test_a_recorded_attempt_is_result_eligible(tmp_path: Path) -> None:
+    """The A4 blocker: a fresh record is PENDING_SEND and result_eligible TRUE (false is reserved for a design change)."""
+    w = make_world(tmp_path, n=1)
+    _record_world(w)
+    (a,) = [a for e in w.read_ledger()["entries"] for a in e["attempts"]]
+    assert (a["status"], a["result_eligible"], a["fenced"]) == ("PENDING_SEND", True, False)
+
+
+def test_a_record_then_result_is_accepted_and_settles_the_attempt(tmp_path: Path) -> None:
+    """End to end on AFP's side: record-attempt -> broker check -> lane RESULT (clip + receipt + lane_result.json) ->
+    intake REGISTERS the take and settles the recorded attempt RESOLVED / RESULT_RECEIVED (no `update-attempt` verb: the
+    attempt stays PENDING_SEND for the whole lane run and only intake settles it)."""
+    w = make_world(tmp_path, n=2)
+    _record_world(w)
+    assert w.check(0, 1)["go"]
+    for i in (0, 1):
+        w.write_clip(i)
+        w.write_receipt(i)
+    assert {a["status"] for e in w.read_ledger()["entries"] for a in e["attempts"]} == {"PENDING_SEND"}
+    w.write_lane_result([w.lane_child(0), w.lane_child(1)])
+    out = intake(w, muse_runner=FakeMuse(w))
+    assert out["ok"] and out["state"] == "REGISTERED" and not out["attention"], out
+    assert states(w) == {"shot_01": ("REGISTERED", "RESULT_EXACT_EVIDENCE"),
+                         "shot_02": ("REGISTERED", "RESULT_EXACT_EVIDENCE")}
+    for i in (0, 1):
+        a = attempt_of(w, i)
+        assert (a["status"], a["reason"], a["result_eligible"]) == ("RESOLVED", "RESULT_RECEIVED", True)
+
+
+def test_a_ineligible_attempt_makes_the_result_ambiguous(tmp_path: Path) -> None:
+    """Negative case: the same recorded attempt with result_eligible false (the A5 design-change mark) is AMBIGUOUS and
+    nothing is registered or settled."""
+    w = make_world(tmp_path, n=1)
+    _record_world(w)
+    assert w.check(0)["go"]
+    w.write_clip(0)
+    w.write_receipt(0)
+    ledger = w.read_ledger()
+    ledger["entries"][0]["attempts"][0]["result_eligible"] = False
+    (w.muse / LL.LEDGER_NAME).write_text(json.dumps(ledger), encoding="utf-8")
+    w.write_lane_result([w.lane_child(0)])
+    out = intake(w, muse_runner=FakeMuse(w))
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["shot_01"] == ("AMBIGUOUS", "LEDGER_ATTEMPT_FENCED_OR_INELIGIBLE")
+    a = attempt_of(w, 0)
+    assert (a["status"], a["result_eligible"]) == ("PENDING_SEND", False)
+    assert not (w.film / "takes").exists() or not list((w.film / "takes").glob("*.mp4"))

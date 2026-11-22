@@ -13,6 +13,11 @@ file that does not have it is INVALID, which is AMBIGUOUS for every child of the
                                 "shot_version", "take_index", "account_id", "input_digest", "recorded_at",
                                 "status", "reason", "result_eligible", "fenced", "history": [...]}]}]}
 
+``record_attempts`` writes every attempt as ``status: PENDING_SEND``, ``result_eligible: true``, ``fenced: false``: a
+RESULT for it is acceptable at intake from the first moment. ``result_eligible: false`` is NOT a record-time value; it is
+reserved for a design change or shot removal while the attempt is outstanding (§10 #6, Round B A5), after which intake
+holds every RESULT for it as AMBIGUOUS (``LEDGER_ATTEMPT_FENCED_OR_INELIGIBLE``).
+
 An attempt is addressed by ``(batch_id, slot_id, request_id)`` (§5). A missing, unreadable or invalid ledger never
 establishes NOT_SENT (§0).
 """
@@ -360,7 +365,7 @@ def record_attempts(raw_payload: Any, *, lock_timeout_s: float = RECORD_LOCK_TIM
                     "slot_id": slot["slot_id"], "child_key": slot["child_key"], "request_id": slot["request_id"],
                     "shot_id": slot["shot_id"], "shot_version": slot["shot_version"], "take_index": slot["take_index"],
                     "account_id": payload["account_id"], "input_digest": slot["input_digest"],
-                    "recorded_at": recorded_at, "status": "PENDING_SEND", "reason": "", "result_eligible": False,
+                    "recorded_at": recorded_at, "status": "PENDING_SEND", "reason": "", "result_eligible": True,
                     "fenced": False, "history": [],
                 }
                 identity = (slot["shot_id"], slot["shot_version"], slot["take_index"])

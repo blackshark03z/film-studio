@@ -94,7 +94,7 @@ def test_a_record_creates_ledger_and_pending_send_attempts(muse: Path) -> None:
     rows = attempts(muse)
     assert len(rows) == 2
     a = rows[0]
-    assert (a["status"], a["fenced"], a["result_eligible"], a["history"]) == ("PENDING_SEND", False, False, [])
+    assert (a["status"], a["fenced"], a["result_eligible"], a["history"]) == ("PENDING_SEND", False, True, [])
     assert {k: a[k] for k in ("film_id", "wave_id", "batch_id", "slot_id", "child_key", "request_id", "shot_id",
                               "shot_version", "take_index", "account_id", "input_digest")} == {
         "film_id": "f1", "wave_id": "w1", "batch_id": "b1", "slot_id": "b1_slot1", "child_key": "b1:ck1",

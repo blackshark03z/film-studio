@@ -275,7 +275,11 @@ Before Enter, the lane runs one locked check-and-record transaction for the whol
      RESULT_CORRUPT, AMBIGUOUS) from a different `wave_id`.
 3. **Otherwise record each slot as PENDING_SEND.** For each slot, append one attempt under its take identity:
    film_id, wave_id, batch_id, slot_id, child_key, request_id, shot_id, shot_version, take_index, account_id,
-   input_digest, recorded_at. Then write tmp + fsync + `os.replace` and release the lock.
+   input_digest, recorded_at, plus `status: PENDING_SEND`, `reason: ""`, **`result_eligible: true`**, `fenced: false`,
+   `history: []`. Then write tmp + fsync + `os.replace` and release the lock.
+   `result_eligible: false` is never a record-time value: it is reserved for a design change or shot removal while the
+   attempt is outstanding (§10 #6). Intake holds every RESULT for such an attempt as AMBIGUOUS
+   (`LEDGER_ATTEMPT_FENCED_OR_INELIGIBLE`), so recording `false` would make every lane RESULT ambiguous.
 
 **Rebind (v3 #6).** A slot with `rebind_of` may reuse an existing take identity only when the identity's current
 attempt:
