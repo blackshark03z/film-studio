@@ -1,0 +1,372 @@
+{
+  "A_clone": {
+    "1_modified_file": {
+      "check": {
+        "codes": [
+          "RUNTIME_SOURCE_HASH",
+          "RUNTIME_TREE_DIRTY"
+        ],
+        "exit": 1
+      },
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: source_sha256 65499d77b7971c42b6b074914bda9f214b987fc86e17470543d202473cd8ec96 != manifest 37e1cc46eed6b1ea86a73afbed67231f8ec1c175c36fe32f20f5615f1ff42112",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "2a_tag_remade_same_commit": {
+      "check": {
+        "codes": [
+          "RUNTIME_TAG_MOVED"
+        ],
+        "exit": 1
+      },
+      "note": "pre-spawn only: the child cannot see tags",
+      "verdict": "PASS"
+    },
+    "2b_tag_moved_other_commit": {
+      "check": {
+        "codes": [
+          "RUNTIME_COMMIT_MISMATCH",
+          "RUNTIME_TAG_MOVED"
+        ],
+        "exit": 1
+      },
+      "note": "pre-spawn only: the child cannot see tags",
+      "verdict": "PASS"
+    },
+    "3_other_interpreter": {
+      "check": {
+        "codes": [
+          "RUNTIME_INTERPRETER"
+        ],
+        "exit": 1
+      },
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: interpreter D:\\m3tmp_6live\\venv\\Scripts\\python.exe != manifest D:\\m3tmp_6live\\a2\\rt\\studio-rt-drill-a2-1.venv\\Scripts\\python.exe",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "4_pythonpath_dev_tree": {
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: code runs from D:\\AI FILM MAKER\\wt-m3-merge, manifest tree is D:\\m3tmp_6live\\a2\\rt\\studio-rt-drill-a2-1",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "5_changed_browser_exe": {
+      "check": {
+        "codes": [
+          "RUNTIME_BROWSER"
+        ],
+        "exit": 1
+      },
+      "exe": "chromium-1255/chrome-win64/chrome.exe",
+      "note": "pre-spawn only: bootstrap does not read the browser",
+      "verdict": "PASS"
+    },
+    "6_extra_importable_file": {
+      "check": {
+        "codes": [
+          "RUNTIME_TREE_DIRTY",
+          "RUNTIME_UNTRACKED_IMPORTABLE"
+        ],
+        "exit": 1
+      },
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: untracked importable file(s) in the runtime tree D:\\m3tmp_6live\\a2\\rt\\studio-rt-drill-a2-1: src/muse_studio/zz_extra_importable.py",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "7_site_packages_copy": {
+      "check": {
+        "codes": [
+          "RUNTIME_VENV_FOREIGN_CODE"
+        ],
+        "exit": 1
+      },
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: code runs from D:\\m3tmp_6live\\a2\\rt\\studio-rt-drill-a2-1.venv\\Lib, manifest tree is D:\\m3tmp_6live\\a2\\rt\\studio-rt-drill-a2-1",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "8_decoy_audit": {
+      "accounts_json_unchanged": true,
+      "data_path_opens": [],
+      "source_file_name_matches_hashed_by_the_check": [
+        "lane_leases.py",
+        "test_lane_leases.py",
+        "test_m3_accounts_lock.py"
+      ],
+      "verdict": "PASS"
+    },
+    "8a_lane_manifest_unset": {
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_LANE_NO_MANIFEST: STUDIO_LANE_MODE=1 requires STUDIO_RUNTIME_MANIFEST",
+        "token": "RUNTIME_LANE_NO_MANIFEST"
+      },
+      "verdict": "PASS"
+    },
+    "8b_lane_manifest_unreadable": {
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: cannot read manifest 'D:\\\\m3tmp_6live\\\\tmp\\\\da2\\\\no_such_manifest.json': [Errno 2] No such file or directory: 'D:\\\\m3tmp_6live\\\\tmp\\\\da2\\\\no_such_manifest.json'",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "8c_lane_manifest_wrong_tree": {
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: code runs from D:\\m3tmp_6live\\a2\\rt\\studio-rt-drill-a2-1, manifest tree is D:\\m3tmp_6live\\a2\\elsewhere",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "8d_lane_manifest_wrong_hash": {
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: source_sha256 37e1cc46eed6b1ea86a73afbed67231f8ec1c175c36fe32f20f5615f1ff42112 != manifest 0000000000000000000000000000000000000000000000000000000000000000",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "clean_check": {
+      "codes": [],
+      "exit": 0
+    },
+    "final_check": {
+      "exit": 0
+    }
+  },
+  "A_real": {
+    "3_other_interpreter": {
+      "check": {
+        "codes": [
+          "RUNTIME_INTERPRETER"
+        ],
+        "exit": 1
+      },
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: interpreter D:\\m3tmp_6live\\venv\\Scripts\\python.exe != manifest C:\\film-work\\_rt\\studio-rt-20261122-2.venv\\Scripts\\python.exe",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "4_pythonpath_dev_tree": {
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: code runs from D:\\AI FILM MAKER\\wt-m3-merge, manifest tree is C:\\film-work\\_rt\\studio-rt-20261122-2",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "8_decoy_audit": {
+      "accounts_json_unchanged": true,
+      "data_path_opens": [],
+      "source_file_name_matches_hashed_by_the_check": [
+        "lane_leases.py",
+        "test_lane_leases.py",
+        "test_m3_accounts_lock.py"
+      ],
+      "verdict": "PASS"
+    },
+    "8a_lane_manifest_unset": {
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_LANE_NO_MANIFEST: STUDIO_LANE_MODE=1 requires STUDIO_RUNTIME_MANIFEST",
+        "token": "RUNTIME_LANE_NO_MANIFEST"
+      },
+      "verdict": "PASS"
+    },
+    "8b_lane_manifest_unreadable": {
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: cannot read manifest 'D:\\\\m3tmp_6live\\\\tmp\\\\da2\\\\no_such_manifest.json': [Errno 2] No such file or directory: 'D:\\\\m3tmp_6live\\\\tmp\\\\da2\\\\no_such_manifest.json'",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "8c_lane_manifest_wrong_tree": {
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: code runs from C:\\film-work\\_rt\\studio-rt-20261122-2, manifest tree is D:\\m3tmp_6live\\a2\\elsewhere",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "8d_lane_manifest_wrong_hash": {
+      "child": {
+        "exit": 7,
+        "stderr": "RUNTIME_MANIFEST_MISMATCH: source_sha256 37e1cc46eed6b1ea86a73afbed67231f8ec1c175c36fe32f20f5615f1ff42112 != manifest 0000000000000000000000000000000000000000000000000000000000000000",
+        "token": "RUNTIME_MANIFEST_MISMATCH"
+      },
+      "verdict": "PASS"
+    },
+    "clean_check": {
+      "codes": [],
+      "exit": 0
+    },
+    "final_check": {
+      "exit": 0
+    }
+  },
+  "B": {
+    "B1_legacy_halt": {
+      "child": {
+        "exit": 1,
+        "stderr": ""
+      },
+      "gate_probe": {
+        "exit": 0,
+        "send_stop_detail": "6-live B1 planted legacy halt",
+        "send_stop_reason": "BLOCKED",
+        "send_stop_signal": "MUSE_HALT_FILE"
+      },
+      "halt_sha256_after_run": "175629eac21ca81daa7180652f566129de3ef1e9d33d2d34a7a796435fa2c85d",
+      "halt_sha256_backup": "175629eac21ca81daa7180652f566129de3ef1e9d33d2d34a7a796435fa2c85d",
+      "halt_sha256_dest": "175629eac21ca81daa7180652f566129de3ef1e9d33d2d34a7a796435fa2c85d",
+      "halt_sha256_source_before": "175629eac21ca81daa7180652f566129de3ef1e9d33d2d34a7a796435fa2c85d",
+      "halt_sha_equal": true,
+      "halt_visible_at_new_path": true,
+      "marker_halt_sha256": "\"175629eac21ca81daa7180652f566129de3ef1e9d33d2d34a7a796435fa2c85d\"",
+      "marker_present": true,
+      "migrate": {
+        "dry_run": {
+          "exit": 0,
+          "last": [
+            "DRY-RUN PASS files=2 bytes=323"
+          ]
+        },
+        "real": {
+          "exit": 0,
+          "last": [
+            "MIGRATE PASS files=2 bytes=323 renamed_to=data.MOVED_PRE_M3 acl_method=sddl-verified",
+            "NOTE: writes to the old path after this tool exits are outside its reach; precondition: Muse idle (lease-live refusal), halt writers resolve the path from MUSE_HALT_FILE"
+          ]
+        }
+      },
+      "simulate_halt_evidence": {
+        "halt_file_detail": "6-live B1 planted legacy halt",
+        "halt_file_reason": "BLOCKED",
+        "halt_file_reported": true,
+        "halted_key": false,
+        "status": "INCOMPLETE"
+      },
+      "verdict": "FAIL"
+    },
+    "B2_lane_a_halt_stops_lane_b": {
+      "b_gate_probe": {
+        "exit": 0,
+        "send_stop_detail": "6-live B2 lane A drill halt",
+        "send_stop_reason": "BLOCKED",
+        "send_stop_signal": "MUSE_HALT_FILE"
+      },
+      "b_with_lane_flag": {
+        "exit": 2,
+        "simulate_halt_evidence": {
+          "halt_file_detail": "6-live B2 lane A drill halt",
+          "halt_file_reason": "BLOCKED",
+          "halt_file_reported": true,
+          "halted_key": false,
+          "status": "BLOCKED_NO_ACCOUNTS"
+        },
+        "stderr": ""
+      },
+      "b_without_lane_flag": {
+        "exit": 1,
+        "simulate_halt_evidence": {
+          "halt_file_detail": "6-live B2 lane A drill halt",
+          "halt_file_reason": "BLOCKED",
+          "halt_file_reported": true,
+          "halted_key": false,
+          "status": "INCOMPLETE"
+        },
+        "stderr": ""
+      },
+      "halt_exists": true,
+      "halt_sha256": "9df846f80fdcabe0972216e692b778b6ed1c4cb5f148f7572d87e1cc4a88605d",
+      "halt_sha256_after": "9df846f80fdcabe0972216e692b778b6ed1c4cb5f148f7572d87e1cc4a88605d",
+      "halt_visible_to_lane_b": true,
+      "lane_a_halt_pending_markers": [],
+      "publish": {
+        "exit": 0,
+        "status": "PUBLISHED",
+        "stderr": ""
+      },
+      "verdict": "FAIL"
+    },
+    "B3_missing_marker": {
+      "absent_dir": {
+        "afp_created": false,
+        "data_created": false,
+        "exit": 7,
+        "stderr": "RUNTIME_DATA_NOT_MIGRATED: D:\\m3tmp_6live\\a2\\lane_b3\\absent\\data\\MIGRATED_FROM.json is missing or unreadable: the Muse data has not been moved by `studio data migrate`",
+        "token": "RUNTIME_DATA_NOT_MIGRATED"
+      },
+      "present_dir_no_marker": {
+        "afp_created": false,
+        "exit": 7,
+        "listing_unchanged": true,
+        "stderr": "RUNTIME_DATA_NOT_MIGRATED: D:\\m3tmp_6live\\a2\\lane_b3\\present\\data\\MIGRATED_FROM.json is missing or unreadable: the Muse data has not been moved by `studio data migrate`",
+        "token": "RUNTIME_DATA_NOT_MIGRATED"
+      },
+      "verdict": "PASS"
+    },
+    "fixture_digest_before": "d3358a29f6f90bb0488417e30bfb552432a2b31c4591313a0aa9921d8f462707",
+    "fixture_untouched": true
+  },
+  "C": {
+    "check_before": {
+      "codes": [],
+      "exit": 0
+    },
+    "fixture_digest": "385b696f70981765c797162e505ad20b335e9ad56d869de5fbdeb2cf3bbabade",
+    "fixture_supplement_images_match_baseline": true,
+    "parity": {
+      "exit": 0,
+      "line": "B14_PARITY_OK: 21 children, 8 batches, 448 fields identical"
+    },
+    "run": {
+      "exit": 1,
+      "passed_line": [
+        "\"passed_count\": 19,"
+      ],
+      "seconds": 16,
+      "status": "INCOMPLETE",
+      "stderr": ""
+    },
+    "verdict": "PASS"
+  },
+  "D": {
+    "check": {
+      "codes": [],
+      "exit": 0
+    },
+    "git_status_exit": 0,
+    "git_status_porcelain": [],
+    "manifest_sha256": "694769dd149c907ad654d33cc2b53449f0dc12a8425c5ef57dae172b10418cc4",
+    "manifest_sha_equal": true,
+    "pycache_dirs_in_tree": 0,
+    "verdict": "PASS"
+  },
+  "setup": {
+    "build_exit": 0,
+    "clean_check": {
+      "codes": [],
+      "exit": 0
+    },
+    "manifest": "D:\\m3tmp_6live\\a2\\rt\\studio-rt-drill-a2-1.runtime_manifest.json",
+    "manifest_sha256": "865e05481ee511786dee7e792026744efe41dffbb41ce6c4c9733ba52574c31b"
+  }
+}

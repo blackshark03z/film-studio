@@ -1,3 +1,43 @@
+# 2026-11-22 — Round A DONE: D1-D3 fixed, runtime tag `studio-rt-20261122-2` carries F1; next = Round B
+
+**Goal.** Finish Round A of the merged-repo backlog (`docs/production/MERGE_INVENTORY.md`) and ship it under a new
+runtime tag. Reached. Next milestone: Round B (backlog item 2, Muse TL), then the S2-lite Mediums (item 3).
+
+**Decisions, and why:**
+- D1: `film_writer` takes `.root` only from a non-path argument, so each film gets its own lock key (was `film:d:\`
+  for all). Over-locking is gone; parallel films and test runs no longer collide.
+- D2: the mid-upload halt test now waits on an event and polls the lease guard, not on sleeps (was flaky under load).
+- D3: no change. The known-env node ids were right; the Muse TL run did not absorb the 2 known failures only because
+  the extra D1 lock errors were not on the known list. `a2full` absorbed them.
+- qc-audit gets `--no-ui-sync`; lane intake passes it, so intake projects the UI once (Round A Low item from S2-lite M1).
+- New tag `studio-rt-20261122-2` instead of moving `-1`: tags are never moved. Lanes pin `-2`; `-1` lacks F1.
+- Drills reused the Step 6-live script on a fresh fixture copy (the old one was consumed, `C:\m3tmp14_plus` gone;
+  `--baseline-root` is only a prefix string). B1/B2 can only fail under `--simulate`; H1 closed by the non-simulate
+  gate probe from the `-2` interpreter.
+
+**Files changed:** f00ca43d (`src/film_pipeline/production/runtime.py`, `src/muse_studio/cli.py`,
+`src/film_pipeline/agentic/lane_intake.py`, `src/muse_studio/tests/test_stop_all_r14.py`, tests); this docs commit:
+`_archive/round_a2/` (drill script, results, H1 probe, `ROUND_A2_REPORT.md`), `docs/production/M3_MERGE_CHECKLIST.md`,
+`docs/production/MERGE_INVENTORY.md`, this entry.
+
+**Checked:** Codex ACCEPT 0/0/0 (`D:\m3tmp_s6m\codex_a2\out.md`). `a2full`: AFP 3025 passed / 208 skipped / 2 known env
+fails; Muse 456 passed; canary unchanged; GREEN. Runtime build + check exit 0, manifest sha 694769dd...8cc4, runtime
+tree secret scan 0 hits. Drills setup/A_clone/A_real/B3/C/D PASS (B14 parity 21 children, 8 batches, 448 fields
+identical); H1 B1+B2 HALTED/BLOCKED/exit 4, halts unchanged. Repo PRIVATE before push.
+
+**Open defects:** none from Round A. Real sends stay blocked by `OWNER_PAUSE` (Owner clears it).
+
+**Test commands:** full suite `bash /d/m3tmp_s6m/run.sh <name>` (logs `D:\m3tmp_s6m\logs\<name>`, `.out` ends `rc=`);
+focused: `TEMP=D:\m3tmp_s6m	mp PYTHONPATH=<repo>\src D:/m3tmp_s6b/venv/Scripts/python.exe -m pytest -q <files>`
+(set `PLAYWRIGHT_BROWSERS_PATH=C:\m3tmp\pw-browsers` for Muse tests). Runtime: `studio runtime check
+C:ilm-work\_rt\studio-rt-20261122-2.runtime_manifest.json --manifest-sha256 694769dd149c907ad654d33cc2b53449f0dc12a8425c5ef57dae172b10418cc4`.
+
+**Next step:** Round B (M5: broker bridge token on stdin, incarnation, `child_keys` check, halt lock and pending
+marker, single-mode allocator refusal) on a branch from the merged tip, ending in tag `studio-rt-<yyyymmdd>-N`.
+
+**Never:** touch real Muse data / accounts / cookies, edit a halt, move or reuse tags `studio-rt-20261122-1` or
+`studio-rt-20261122-2`, `git reset`.
+
 # 2026-11-22 — M3 merge DONE: Film Studio is one repo; Round A F1-F3 in; next = Round A tag, then backlog
 
 **Goal.** One Film Studio repo from AFP + Muse (`docs/production/M3_MERGE_PLAN.md`) — reached. Next milestone:

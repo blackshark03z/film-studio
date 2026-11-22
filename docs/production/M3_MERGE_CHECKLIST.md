@@ -150,3 +150,18 @@ with explicit ACEs is refused and must be moved from an elevated account; a plai
 
 Coordinator, 2026-11-22: M3 merge done. Film Studio is one repo; Muse data at `%LOCALAPPDATA%\FilmStudio\muse-data`;
 `OWNER_PAUSE` still blocks every sender. Next: rest of Round A (new runtime tag), then the backlog order above.
+
+## Round A2: D1-D3, QC-only flag, runtime tag `studio-rt-20261122-2` (coordinator-verified 2026-11-22)
+
+| Item | Evidence | State |
+|---|---|---|
+| Code | `studio/round-a2` f00ca43d: D1 per-film writer lock key (`runtime.py:180-182`), D2 event-ordered halt test, `qc-audit --no-ui-sync` used by lane intake; D3 needed no change (node ids right, the D1 lock errors blocked absorption) | done |
+| Codex review | ACCEPT, H/M/L 0/0/0 (`D:\m3tmp_s6m\codex_a2\out.md`) | done |
+| Full run | `a2full`: AFP 3025 passed, 208 skipped, 2 known env failures absorbed; Muse 456 passed; canary unchanged; GREEN | done |
+| Merge + push | ff `feature/drama-preprod-p0` to f00ca43d; visibility PRIVATE; plain branch push, no tags | done |
+| Runtime tag | `studio-rt-20261122-2` (tag object 34bd45e1, commit f00ca43d), manifest sha 694769dd...8cc4; build + check exit 0; runtime tree secret scan 0 hits | done |
+| Drills | `_archive/round_a2/a2_drill.py`: setup, A_clone, A_real, B3, C (B14 parity 21/8/448 identical), D all PASS; B1/B2 simulate FAIL as expected | done |
+| H1 | non-simulate `_halt_gate` from the `-2` runtime: B1 and B2 HALTED/BLOCKED/exit 4, halts unchanged (`a2_h1_probe.json`) | done |
+
+Coordinator, 2026-11-22: Round A done. Lanes pin `studio-rt-20261122-2`; `-1` stays as it is. `OWNER_PAUSE` still
+blocks every sender. Next: Round B (Muse TL), then the S2-lite Mediums.
