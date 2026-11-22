@@ -17,6 +17,14 @@
 2049764f; Codex fixes H2 b53dd7eb, H3 804134f2, M4 dee1463e; more in flight). Coordinator check at 804134f2: 8-file
 targeted suite 284 passed, 2 skipped (symlink not allowed on this OS), 0 failed.
 
+**Handover done (2026-11-22 ~21:50).** Muse TL stood down. Its handover: `D:\Muse\HANDOFF_ROUND_B_TL_20261122.md`
+section "Handover to Techlead 2211" (uncommitted by design). Open in A6: H1 PARTIAL (High, TOCTOU in intake design
+re-check vs lock) and M5 PARTIAL (Medium), both in A6-fix2 at `local_edb65856`. A6 stop rule: ACCEPT = no High in
+scope, Mediums may go to backlog, max 3 Codex rounds; round 3 scoped to the A6-fix2 diff; a High left after round 3
+gets a written fix-or-backlog decision. Codex round 1-2 prompts/outputs copied to the coordinator scratchpad
+`a6_codex/`. A5 nits open: notify_broker sends kind="CAPTCHA" for every block kind; PUBLISHED lane case not run end to
+end; `test_a_two_lanes_parallel` flaked once. `C:\b14` (~470 MB fixture copies) removable after B7.
+
 **Order.** A6 done (no Codex High) → new runtime tag → real lane pilot (1 batch, 2-3 shots) → B3, B5, B6, B7 →
 merge to `feature/drama-preprod-p0`, push (origin PRIVATE) → rename/new clone → archive old → SRT `final\` export →
 P1 farmer: 2 min demo → full.
