@@ -7,6 +7,7 @@ Muse production lanes: persistent per-lane account leases (one Antigravity chat 
   python -m muse_studio.lane renew  --lane L [--ttl-hours H]
   python -m muse_studio.lane close  --lane L
   python -m muse_studio.lane gc
+  python -m muse_studio.lane accounts --json   (probe: JSON list of account_id/status/weekly_remaining_pct/probed_at)
 
 Every subcommand prints ONE JSON object on stdout. Exit 0 on success; `open` exits 2 when no account is granted;
 exit 3 on a lane/project binding conflict (`LANE_ID_IN_USE`, `PROJECT_IN_USE`): a lane is bound to its project at
@@ -323,6 +324,29 @@ def cmd_close(args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
+# The probe's whole output contract (section 8): exactly these keys, nothing else (never cookies, emails, proxies).
+ACCOUNT_PROBE_FIELDS = ("account_id", "status", "weekly_remaining_pct", "probed_at")
+
+
+def cmd_accounts(args: argparse.Namespace) -> List[Dict[str, Any]]:
+    """Read-only probe. Whitelist projection; a reader error propagates (main exits non-zero, never prints `[]`)."""
+    storage = Path(args.accounts_file) if getattr(args, "accounts_file", None) else ACCOUNTS_FILE
+    if not storage.is_file():
+        # AccountManager would create an empty store here; a probe must not write, and must not report "no accounts".
+        raise LaneError("ACCOUNTS_STORE_MISSING", f"{storage.name} does not exist")
+    out: List[Dict[str, Any]] = []
+    for acc in _account_manager(args).list_accounts():  # AccountStoreUnreadable propagates
+        usage = acc.get("usage_info")
+        usage = usage if isinstance(usage, dict) else {}
+        out.append({
+            "account_id": acc.get("id"),
+            "status": acc.get("status"),
+            "weekly_remaining_pct": usage.get("weekly_remaining_pct"),
+            "probed_at": usage.get("checked_at"),
+        })
+    return sorted(out, key=lambda r: str(r["account_id"]))
+
+
 def cmd_gc(args: argparse.Namespace) -> Dict[str, Any]:
     registry = _registry(args)
     dropped = registry.gc()
@@ -371,6 +395,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gc = sub.add_parser("gc", help="Drop expired leases")
     _add_registry_args(p_gc)
+
+    p_acc = sub.add_parser("accounts", help="Read-only probe: account_id, status, weekly_remaining_pct, probed_at")
+    p_acc.add_argument("--json", action="store_true", help="Accepted for the contract; the output is always JSON")
+    _add_accounts_args(p_acc)
     return parser
 
 
@@ -380,6 +408,17 @@ COMMANDS = {"open": cmd_open, "status": cmd_status, "renew": cmd_renew, "close":
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     _runtime_bootstrap.recheck_import_origins()  # after all imports, before any account or lease is read
+    if args.subcommand == "accounts":
+        # A JSON list on stdout. On any reader error: nothing on stdout (never `[]`), one JSON object on stderr, exit 1.
+        try:
+            rows = cmd_accounts(args)
+        except Exception as exc:  # noqa: BLE001 - the broker must be able to tell "no accounts" from "cannot read"
+            err = {"error": getattr(exc, "code", type(exc).__name__), "message": str(exc)}
+            sys.stderr.write(json.dumps(err, ensure_ascii=True) + "\n")
+            return 1
+        sys.stdout.write(json.dumps(rows, indent=2, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+        return 0
     try:
         _emit(COMMANDS[args.subcommand](args))
         return 0
