@@ -56,7 +56,7 @@ if "count_sends" in patches:
         touch("sent", kw.get("batch_id", ""))
         return await orig(self, **kw)
     hmc.HeadlessMuseClient.generate_videos_batch = counted
-if "drop_last" in patches or "swap_request_id" in patches or "wrong_sha" in patches or "unknown_slot" in patches:
+if "drop_last" in patches or "swap_request_id" in patches or "wrong_sha" in patches or "unknown_slot" in patches or "drop_slot_receipt" in patches:
     async def tamper(self, **kw):
         res = await orig(self, **kw)
         out = Path(kw["output_dir"]) / "verified_clips"
@@ -66,6 +66,8 @@ if "drop_last" in patches or "swap_request_id" in patches or "wrong_sha" in patc
             (out / (slots[-1] + "_receipt.json")).unlink()
             b = out / "batch_receipt.json"
             d = json.loads(b.read_text()); d["shots"] = [x for x in d["shots"] if x["slot_id"] != slots[-1]]; b.write_text(json.dumps(d))
+        if "drop_slot_receipt" in patches:   # the clip and the batch_receipt.json entry stay; the per-slot file is gone
+            (out / (slots[0] + "_receipt.json")).unlink()
         if "swap_request_id" in patches:
             f = out / (slots[0] + "_receipt.json")
             d = json.loads(f.read_text()); d["request_id"] = "someone-elses-request"; f.write_text(json.dumps(d))
@@ -611,6 +613,32 @@ def test_a_result_mismatch(env: Env, patch: str, slot_index: int, reason: str) -
     kids = result_of(env, req)["children"]
     assert kids[slot_index]["custody"] == "AMBIGUOUS" and kids[slot_index]["reason"] == reason
     assert kids[1 - slot_index]["custody"] == "RESULT"  # the untouched slot is not dragged down
+
+
+def test_a_batch_receipt_does_not_replace_the_per_slot_receipt(env: Env) -> None:
+    """A6-M5: intake needs exactly one ``<slot_id>_receipt.json``. A clip whose per-slot receipt is missing but whose
+    batch_receipt.json entry is intact must not be RESULT: it is AMBIGUOUS RECEIPT_MISSING, the batch is INCOMPLETE (exit 1)
+    and the other slot is untouched."""
+    req = make_request(env.film)
+    run = env.lane(req, patches="drop_slot_receipt")
+    assert run.code == 1, run.out + run.err
+    res = result_of(env, req)
+    kids = res["children"]
+    assert (kids[0]["custody"], kids[0]["reason"]) == ("AMBIGUOUS", "RECEIPT_MISSING")
+    assert kids[1]["custody"] == "RESULT"
+    assert res["status"] != "COMPLETE"
+
+
+def test_a_batch_receipt_does_not_replace_the_per_slot_receipt_unit(tmp_path: Path) -> None:
+    slots = _slots()
+    batch = _mini_batch(tmp_path, slots)
+    ex = batch / "verified_clips"
+    entries = [json.loads((ex / f"{s['slot_id']}_receipt.json").read_text(encoding="utf-8")) for s in slots]
+    (ex / "batch_receipt.json").write_text(json.dumps({"batch_id": "b1", "shots": entries}), encoding="utf-8")
+    (ex / "shot_02_receipt.json").unlink()
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    assert [(c["custody"], c["reason"]) for c in kids] == [
+        ("RESULT", "RESULT_RECEIVED"), ("AMBIGUOUS", "RECEIPT_MISSING"), ("RESULT", "RESULT_RECEIVED")]
 
 
 def test_a_result_unknown_slot(env: Env) -> None:

@@ -493,6 +493,10 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
             reason = str(item.get("reason") or item.get("error") or status)[:200]
             out.append(_child(slot, CUSTODY_FAILED, reason, {"failure": reason}))
             continue
+        if not slot_items:
+            # a batch_receipt entry cannot stand in for the per-slot file: intake needs exactly one <slot_id>_receipt.json
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "RECEIPT_MISSING"))
+            continue
         if not paths:
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "CLIP_MISSING"))
             continue
