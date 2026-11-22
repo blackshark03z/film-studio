@@ -251,7 +251,8 @@ python -m muse_studio.pool_runner videos|keyframes <job_dir> --batch-request <jo
 - **Exact slots.** pool_runner sends exactly the slots in the request and does no planning of its own. It refuses:
   - a request that puts two takes of one shot version in the batch;
   - a request whose `input_digest` differs from the frozen fingerprint (→ STALE_INPUT, nothing sent).
-- **`--no-ui-sync` forced (#10).** Lane mode refuses `--ui-sync`, so `sync_project_to_web_ui` never runs from a lane
+- **`--no-ui-sync` forced (#10).** Lane mode refuses `--ui-sync` (`LANE_FLAG_REFUSED`, exit 1; the flag exists on
+  `videos` and is a no-op outside lane mode, where the UI sync is already the default), so `sync_project_to_web_ui` never runs from a lane
   (`parallel_pool_engine.py:1366-1369`, `cli.py:219-239`, `:295`). Intake does the film's UI projection once (§7).
 - **Lock (D3).** The engine holds a project-wide OS `SessionLock` for the whole run (`parallel_pool_engine.py:614`
   keyframes, `:871` videos; lock impl `core/autoprod_orchestrator.py:96`). Running pool_runner on the per-batch job
@@ -275,7 +276,13 @@ Before Enter, the lane runs one locked check-and-record transaction for the whol
      RESULT_CORRUPT, AMBIGUOUS) from a different `wave_id`.
 3. **Otherwise record each slot as PENDING_SEND.** For each slot, append one attempt under its take identity:
    film_id, wave_id, batch_id, slot_id, child_key, request_id, shot_id, shot_version, take_index, account_id,
-   input_digest, recorded_at. Then write tmp + fsync + `os.replace` and release the lock.
+   input_digest, recorded_at, plus `status: PENDING_SEND`, `reason: ""`, **`result_eligible: true`**, `fenced: false`,
+   `history: []`. Then write tmp + fsync + `os.replace` and release the lock.
+   `result_eligible: false` is never a record-time value, and (A5) the lane never writes it afterwards either: the film
+   ledger has no verb for it. A design change or shot removal while the attempt is outstanding (§10 #6) is carried by
+   the job-dir mark `ineligible_reason` (below). Intake still holds every RESULT for a film-ledger attempt whose
+   `result_eligible` is false as AMBIGUOUS (`LEDGER_ATTEMPT_FENCED_OR_INELIGIBLE`), so recording `false` would make every
+   lane RESULT ambiguous.
 
 **Rebind (v3 #6).** A slot with `rebind_of` may reuse an existing take identity only when the identity's current
 attempt:
@@ -287,10 +294,72 @@ attempt:
 The new attempt carries a fresh batch_id and request_id. The old attempt stays in the identity's history, and no
 second identity is created. Any other reuse is refused. The broker applies the same rule at admission (S1).
 
+#### `afp-film lane record-attempt` — the transaction as a verb (**NEW, Round B A2**)
+
+The lane never writes the film ledger itself. It calls `python -m film_pipeline.cli lane record-attempt` (Muse:
+`core/broker_bridge.record_attempt`), which runs steps 1-3 above in `agentic/lane_ledger.py::record_attempts`: the only
+writer and lock owner of the file. No broker call and no subprocess happens while the lock is held. No token.
+
+Payload: one JSON object on stdin. Unknown keys are refused (USAGE), so a typo cannot drop a field.
+
+```json
+{"muse_film": "<film dir holding film_send_ledger.json>", "film_id": "...", "wave_id": "...", "batch_id": "...",
+ "account_id": "acc_xxxxxxxx",
+ "slots": [{"slot_id": "...", "child_key": "...", "shot_id": "S012", "shot_version": 3, "take_index": 1,
+            "input_digest": "...", "request_id": "<uuid>", "rebind_of": null}]}
+```
+
+`rebind_of` is `null` or `{"batch_id", "request_id"}`. A slot_id or a take identity may not repeat inside the payload.
+
+Answer: one JSON object. `{"ok": true, "code": "OK", "recorded": [{slot_id, request_id, shot_id, shot_version,
+take_index}]}` or `{"ok": false, "code", "reason", "slot_id"?}`. Exit codes: 0 recorded, 2 `USAGE`, 3 every other refusal.
+
+| code | when | written? |
+|---|---|---|
+| `USAGE` | malformed payload or stdin; `muse_film` relative, missing or without `story_bible.json`; `film_id` differs from the one the film dir records | no |
+| `FILM_LEDGER_UNREADABLE` | the file exists but is unreadable or not the §5 shape (never treated as empty) | no |
+| `BLOCKED_BY_FILM_LEDGER` | the same (shot_id, shot_version) has an attempt of another `wave_id` whose status is not `RESOLVED` (a status the contract does not name fails closed) | no |
+| `TAKE_IDENTITY_EXISTS` | the identity already holds an attempt and the slot has no `rebind_of`, or (batch_id, slot_id) is already recorded | no |
+| `REBIND_REFUSED` | `rebind_of` names no attempt, or the identity's attempts are not ALL `RESOLVED` / `NOT_SENT` + `fenced: true`, or `rebind_of` is not the identity's current (last) attempt, or the batch_id / request_id is not fresh | no |
+| `ERROR` | the lock stayed busy (15 s) or the write failed | no / unknown |
+
+- **All or nothing.** Every slot is checked against the ledger as read, and one atomic replace writes them all. One
+  refusal refuses the batch and writes nothing.
+- **The film dir must already be a Muse film dir (checked before the lock; the verb never creates a directory).**
+  `muse_film` must be an absolute path to an existing directory that holds `story_bible.json` (the file AFP writes into
+  every Muse project, §2), else `USAGE`, and nothing is created: no directory, no lock file, no ledger. If the film dir
+  records a `film_id` (in `story_bible.json` or in an attempt already in its ledger) and it differs from the payload's,
+  the answer is `USAGE` "film_id does not match the film dir". A typo'd path therefore never becomes a fresh film with
+  an empty ledger.
+- **Absent ledger file.** In a valid film dir, a missing `film_send_ledger.json` is the first record of a film (an
+  empty ledger). Only an existing file that cannot be read or does not have the shape is refused.
+- **Rebind.** An accepted rebind appends a new attempt under the same entry; the old attempt stays in the history and no
+  second identity is created.
+- **A failed or timed-out call is not "not recorded".** On any answer but `OK`, or on a timeout or an unparsable answer,
+  the lane does not press Enter, and the attempt is treated as possibly recorded (blocking): a later lane on the same
+  take identity is refused until a reconcile. The bridge's outcome for such a call is UNCERTAIN or a refusal; the lane
+  treats both the same.
+
 **After the record.**
 - The job-dir ledger PENDING_SEND is written after the film-ledger record, as today.
-- The lane updates its own attempts under the same lock, keyed by (batch_id, slot_id, request_id): UNCONFIRMED
-  after Enter, RESOLVED / NOT_SENT under §0 proof 2, per-child RESULT per §10.
+- **There is no `lane update-attempt` verb.** `lane record-attempt` is the only writer of the film ledger on the lane
+  side, so the film-ledger attempt stays `PENDING_SEND` (blocking) for the whole lane run, including after Enter, after
+  a crash and after a lane-side NOT_SENT. The lane's own progress (UNCONFIRMED, RESOLVED / NOT_SENT under §0 proof 2,
+  RESULT_RECEIVED) lives in the **job-dir** ledger only.
+- Only intake settles a film-ledger attempt, keyed by (batch_id, slot_id, request_id): RESOLVED / RESULT_RECEIVED for a
+  RESULT, RESOLVED / NOT_SENT when the broker committed NOT_SENT and the child proves it (`lane_intake.py` RESULT_OK_STATUSES
+  and the NOT_SENT branch). A recorded-but-never-sent attempt is settled from the broker's commit plus the lane child's
+  NOT_SENT_PROVEN, not from anything the lane wrote to the film ledger.
+- **Design change or shot removal while outstanding (A5, §10 #6).** The film-ledger attempt is NOT touched (no verb, no
+  release) and stays `PENDING_SEND`, blocking. The lane records the reason in its own files instead:
+  - the job-dir ledger entry gains `ineligible_reason: DESIGN_CHANGED | SHOT_REMOVED` (written durably under the
+    per-batch lock, together with the other job-dir ledger writes);
+  - the matching `lane_result.json` child, if the file exists, gets the same `ineligible_reason`.
+  - Intake reads the mark from the lane child **or** from the job-dir ledger (`unconfirmed_submissions.json`, keyed by
+    `slot_id`). A RESULT, or a child with no custody claim, for a marked slot is AMBIGUOUS (`SLOT_INELIGIBLE_<reason>`):
+    nothing is registered, the film-ledger attempt stays `PENDING_SEND` and the account stays HELD. Deleting
+    `lane_result.json` does not clear the mark, because the job-dir ledger still carries it. A job-dir ledger that
+    exists but cannot be read, with a RESULT claimed, is AMBIGUOUS (`JOB_LEDGER_UNREADABLE`).
 - Intake updates attempts and never creates one. An attempt missing at intake is a contradiction → AMBIGUOUS +
   alarm.
 - A lane that dies after step 3 leaves PENDING_SEND visible to every other job dir, so a later wave for that shot
@@ -361,7 +430,8 @@ wave. Only the rows below may differ.
 - **Broker side.** Broker txn (`BEGIN IMMEDIATE`) → halt-file lock, which is always the innermost lock.
   - The broker `check` takes the halt-file lock inside its txn and holds it through the commit of SUBMITTING.
   - Under that lock it reads the AFP halt, `MUSE_HALT_FILE`, the `halt_pending/` dir and `allocator_owner.json`.
-- **Muse side.** Muse's own locks nest only as halt-file → film ledger → accounts. In P1 each is taken alone.
+- **Muse side.** Muse's own locks nest only as halt-file → film ledger → accounts. In P1 each is taken alone. A design writer
+  (§10 #6) takes the film-ledger lock alone and last, only around the write itself.
 - **Rule.** Muse never calls the broker (CLI or API) and never waits on a broker txn while holding ANY Muse lock
   (halt-file, film ledger, accounts).
 
@@ -384,17 +454,18 @@ dirs, one per destination volume.
 3. **QC and projection.** `qc-audit` runs on the film project (D4). Then intake runs the UI projection once
    (`sync_project_to_web_ui` on the film project); this is the only projection writer in lane mode.
 4. **Halt.** If the lane exited 4, or the job dir holds `muse_halt.json`, or `lane_result.json` says
-   `halt_publication: PENDING`:
+   `halt_publication: HALT_PUBLICATION_PENDING`:
    - intake sets the AFP halt;
-   - for PENDING, intake also resumes the Muse halt publication under the halt-file lock (§11). The machine-wide
+   - for HALT_PUBLICATION_PENDING, intake also resumes the Muse halt publication under the halt-file lock (§11). The machine-wide
      pending-stop marker keeps every lane stopped meanwhile.
 
 ## 8. Output files (EXISTS unless marked)
 
 **`lane_result.json`** (**NEW**; stdout only today) — job dir
-- `status`: COMPLETED / HALTED / BLOCKED_NO_ACCOUNTS / NEEDS_LOGIN / STALE_INPUT / REFUSED / other.
+- `status`: COMPLETED / HALTED / HALT_PUBLICATION_PENDING / BLOCKED_NO_ACCOUNTS / NEEDS_LOGIN / STALE_INPUT / REFUSED / other.
 - `muse_tag`, `muse_commit` (values: in-repo runtime tag and repo commit, v8.1), `runtime_manifest_sha256` (**NEW (Round A)**), `incarnation_id` (an audit field; it grants nothing without the token), and
-  `halt_publication`: `PUBLISHED` / `PENDING` / null.
+  `halt_publication`: `PUBLISHED` / `HALT_PUBLICATION_PENDING` / `HALT_PENDING_UNWRITTEN` / null, and `broker_halt`:
+  `OK` / `BROKER_HALT_FAILED` / null (informational, §11).
 - `children[{slot_id, child_key, request_id, custody, reason, evidence}]`, where `custody` ∈ NOT_SENT_PROVEN /
   RESULT / FAILED_TERMINAL / AMBIGUOUS.
 - Today's keys (`parallel_pool_engine.py` ~:1380-1413): `passed_count`, `remaining_shot_ids`,
@@ -486,11 +557,12 @@ states. The exit code only steers. Rules (§0):
 | one of the three §0 proofs, committed and fenced by the broker | NOT_SENT (NOT_SENT_PROVEN; broker may rebind, §5) | reason |
 | no entry without a committed settlement; ledger unreadable; broker SUBMITTING; `settle_not_sent` refused; contradictory evidence | AMBIGUOUS (HELD) | reason code |
 | PENDING_SEND, UNCONFIRMED, EXPIRED_NEEDS_RECONCILE | AMBIGUOUS (account HELD) | reason code |
+| film-ledger attempt as the lane left it (always PENDING_SEND, `result_eligible: true`; there is no `update-attempt` verb, §5) | blocks other waves; only intake settles it (RESOLVED / RESULT_RECEIVED or RESOLVED / NOT_SENT) | reason |
 | RESULT_CORRUPT | AMBIGUOUS + INTEGRITY_FAILED evidence | reason code |
 | per-child RESULT (identity-bound, rule #7 below) | RESULT (go to intake) | reason |
 | slot receipt with exact identity and an explicit failure status | FAILED_TERMINAL (settled; another take needs a new take_index) | reason |
 | shot in request, no slot in result (NO_RESULT_IN_BATCH); receipt missing, malformed, unknown slot, duplicate slot, identity or sha mismatch | AMBIGUOUS (HELD); evidence only, **never** resend permission | reason code |
-| design changed or shot removed while a child is outstanding (#6) | stays AMBIGUOUS (HELD); old result marked `result_eligible: false` | STALE_DESIGN / SHOT_REMOVED as evidence |
+| design changed or shot removed while a child is outstanding (#6); "outstanding" lasts until intake settles the attempt, so it includes the time between lane completion and intake | stays AMBIGUOUS (HELD); the job-dir entry and the lane child carry `ineligible_reason` when the lane saw the change; intake re-checks every RESULT child against the live design and finds the rest; the film-ledger attempt stays `PENDING_SEND` | DESIGN_CHANGED / SHOT_REMOVED as `ineligible_reason`, `SLOT_INELIGIBLE_DESIGN_CHANGED` / `SLOT_INELIGIBLE_SHOT_REMOVED` at intake; `DESIGN_UNREADABLE` when the live design cannot be read |
 | RELEASED (any reason) | only via the broker's reconcile/Owner release; Muse never produces it in lane mode | reason |
 | clip in `integrity_failed.json` | INTEGRITY_FAILED (every reader honours it) | — |
 | `qc-audit` STALE_RENDER | STALE_INPUT | defect code |
@@ -504,7 +576,43 @@ otherwise.
 - **#6: no auto-release (Round A).**
   - Today outstanding entries are released automatically as STALE_DESIGN / SHOT_REMOVED
     (`parallel_pool_engine.py:929-945`). Lane mode disables this.
-  - The entry keeps its blocking status and gains `result_eligible: false`.
+  - The entry keeps its blocking status and gains `ineligible_reason: DESIGN_CHANGED | SHOT_REMOVED` (job-dir ledger
+    and `lane_result.json` child, §5). The job-dir `result_eligible` is already false at PENDING_SEND, so it cannot be
+    the mark. The film-ledger attempt is not changed (no verb, §5).
+  - The mark is set at two points: after the send, when the lane compares each outstanding entry with the film manifest
+    (a RESULT child of a changed slot is downgraded to AMBIGUOUS; its clip stays on disk as evidence only), and on a
+    BATCH_ALREADY_STARTED refusal of a dead job dir, before the refusal. Both are idempotent and run under the
+    per-batch lock.
+  - Design identity is the same render fingerprint the lane records (`compiled_prompt`, duration, audio mode, dialogue,
+    speaker, first-frame and reference hashes, and the simulate flag). A shot absent from the manifest is SHOT_REMOVED.
+    An unreadable manifest marks nothing: it never invents a reason.
+  - "Outstanding" lasts until intake settles the attempt. The film-ledger attempt is `PENDING_SEND` for the whole time
+    between the send and intake, so a design change in that window is still a design change while outstanding. The lane
+    cannot see it (it has exited), so **intake re-checks it**: before it can register a RESULT child, intake runs the
+    same predicate as the lane (`design_check.design_mark`, one shared function) against the live
+    `shots_manifest.json`, comparing the slot's `input_digest` under both simulate values. Redesigned → AMBIGUOUS
+    `SLOT_INELIGIBLE_DESIGN_CHANGED`; shot removed → AMBIGUOUS `SLOT_INELIGIBLE_SHOT_REMOVED`; a manifest that cannot
+    be read, or a check that cannot run, → AMBIGUOUS `DESIGN_UNREADABLE` (fail closed; unlike the lane, intake is about
+    to register a take, so an unreadable design cannot be taken as "unchanged"). Nothing is registered, settled or
+    fenced.
+    The check runs twice: once before the film locks (cheap early exit) and again inside `_commit`, under `film_lock` +
+    the film-ledger lock, immediately before `register_take` (a redesign that lands while intake waits for the locks is
+    caught by the second run).
+  - **Design writer lock (A6-H1, closed):** every Muse writer of the design takes the SAME film-ledger lock
+    (`<muse film>/.film_ledger.lock`, `muse_studio.core.film_ledger_lock`, a byte-for-byte mirror of AFP's primitive: one
+    byte, `msvcrt.locking` / `flock`, 20 ms poll, 30 s `TimeoutError`; it does not import `film_pipeline`) around the
+    WRITE ITSELF, innermost. Intake holds `film_lock` + this lock from the re-check to `register_take`, so no writer can
+    land inside that span: it blocks until registration ends, and a writer that got there first is seen by the re-check
+    (AMBIGUOUS). The locked writes are the `shots_manifest.json` write in `screenplay_compiler` and the two
+    `PromptRepairAgent` repair rewrites (`autoprod_orchestrator._write_design_manifest`, used by `parallel_pool_engine`
+    too), and every write/replace of a first-frame or extra-ref image (`parallel_pool_engine`, `keyframe_composer`,
+    `app.upload_ref_image`, via `write_design_bytes`). Not design, so not locked: `keyframes_index.json`,
+    `story_bible.json`, state/checkpoint/audit files, clip and strip copies, job-dir writes. A writer never holds the lock
+    across a model or network call, a send or a long render (the data is produced first, the lock covers only the write),
+    and never takes `.autoprod.lock`, a BatchLock or `film_lock` while holding it (§11). Proof: cross-process interop in
+    both directions (`tests/test_film_ledger_lock_interop.py`) and a real concurrent writer in
+    `tests/test_a6_h1_design_writer_lock.py` (blocked inside the window, an unlocked control that does land, and the
+    inverse where intake waits for a writer).
   - A new shot version is a different take identity and is not blocked by it.
   - The account stays HELD until the broker reconciles the old child.
 - **#7: per-child RESULT (Round A).**
@@ -631,7 +739,7 @@ is `HALT_PUBLICATION_PENDING`:
      the halt-file lock; an unreadable dir also refuses.
 3. It keeps retrying the locked publication with backoff. On success it publishes, calls broker `halt` and exits 4
    with `halt_publication: PUBLISHED`. The pending marker stays.
-4. After 15 min without success, it exits 4 with `halt_publication: PENDING`. Intake (§7.4) or the supervisor
+4. After 15 min without success, it exits 4 with `halt_publication: HALT_PUBLICATION_PENDING`. Intake (§7.4) or the supervisor
    resumes the locked publication and reports the pending halt to the Owner; the marker keeps every gate refusing
    meanwhile.
 
@@ -648,7 +756,28 @@ cannot write the pending marker (`HALT_PENDING_UNWRITTEN`):
   window. The Owner is told. The engineered fix (kernel event + per-incident flags) is in Appendix M.
 
 **Broker failure.** If the broker `halt` call fails, the halt file stays and the lane exits 4; intake sets the AFP
-halt.
+halt. The lane reports the outcome of its own call as `broker_halt` in `lane_result.json`: `null` (not attempted:
+standalone, or this process published nothing) / `OK` / `BROKER_HALT_FAILED`. It is informational: intake acts on exit
+code 4, `muse_halt.json` and `halt_publication`, never on `broker_halt` alone.
+
+**Lock order (A5.3, one order for every writer).**
+1. Muse writer lock (`halt_lock_path()`, the `MUSE_HALT_FILE` lock), then
+2. the AFP lock (`production_halt.json.lock`, `afp_halt_lock_path()`), always the innermost.
+
+`send_halt.halt_file_lock` takes them in that order under one shared deadline; the broker check takes only the AFP
+lock (inside its txn). AFP code never takes the Muse writer lock, so there is no cycle. Muse takes neither lock while
+it calls the broker (step 4 above): `notify_broker` runs after the locked publication, never raises, and a failure is
+`BROKER_HALT_FAILED`.
+
+**Intake and the lane's publication names.** `lane_result.halt_publication` is `PUBLISHED`, `HALT_PUBLICATION_PENDING`
+or `HALT_PENDING_UNWRITTEN` (the lane passes `finish_publication()`'s value through unchanged; either not-published
+name sets the lane status `HALT_PUBLICATION_PENDING`, exit 4). Intake treats both not-published names the same way, and
+reads them from `lane_result.json` even when no exit code is passed:
+- it sets the AFP halt (source `lane-intake:muse`) and raises an `ALARM` event `MUSE_HALT_PUBLICATION_PENDING` or
+  `MUSE_HALT_PENDING_UNWRITTEN`, telling the Owner to resume the locked publication;
+- for `HALT_PENDING_UNWRITTEN` nothing on disk says a halt exists (no `muse_halt.json`, no marker), so `lane_result`
+  alone carries the signal. The supervisor still terminates every Muse lane and refuses new starts (§14);
+- `PUBLISHED` needs no alarm: `muse_halt.json` and the broker halt already hold every gate.
 
 **Clearing.** Clearing is Owner-only: one AFP command that also runs Muse `--clear-halt`. Nothing clears
 automatically.
@@ -664,8 +793,11 @@ automatically.
 
 ### No implicit login in lane mode (v2 #8, Round A)
 
-- Lane mode disables the in-submit auto-login (`headless_muse_client.py:141-151`, `:333-342`), the unchecked-account
-  verification and the OTP fallback.
+- Lane mode disables the in-submit auto-login (`headless_muse_client.py`, both `auto_login_and_verify` sites), the
+  unchecked-account verification and the OTP fallback. Mechanism (A5): the engine sets `client.allow_auto_login = False`
+  right after `client_factory`; a not-READY account or an expired session then raises `NeedsLoginException` before
+  anything is typed, and `_lane_send_async` maps it to status and reason `NEEDS_LOGIN`, custody NOT_SENT (exit 1).
+  The film attempt stays PENDING_SEND until intake settles it from the broker's NOT_SENT.
 - Auth expiry before Enter ends the batch as NOT_SENT_PROVEN (§0 proof 1 or 2) with status `NEEDS_LOGIN`. Control
   returns to the broker's separately throttled login path.
 - Standalone keeps today's behaviour.

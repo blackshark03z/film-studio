@@ -27,8 +27,10 @@ from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tu
 try:
     from .account_manager import AccountManager
     from .autoprod_orchestrator import (
-        BusyAccountDetector, SessionLock, _load_render_checkpoint, _render_fingerprint, _write_json_atomic,
+        BusyAccountDetector, SessionLock, _load_render_checkpoint, _render_fingerprint, _write_design_manifest,
+        _write_json_atomic,
     )
+    from .film_ledger_lock import write_design_bytes
     from .batch_packager import BatchPackager, IntegrityUnpersistedError, KeyframeItem, ShotItem, compute_sha256
     from .film_qc_engine import FilmQCEngine
     from .headless_muse_client import (
@@ -37,20 +39,23 @@ try:
         HeadlessMuseClient,
         HaltedException,
         LeaseLostException,
+        NeedsLoginException,
         QuotaExceededException,
         SessionInvalidException,
     )
     from .keyframe_composer import KeyframeComposer
     from .lane_leases import LaneContext, LeaseRegistry, heartbeat_interval_s
     from .prompt_repair_agent import PromptRepairAgent
-    from . import send_halt
+    from . import lane_producer, send_halt
     from .send_halt import CLEAR_HALT_HINT, HALT_FILE, halt_info, record_block  # noqa: F401 (re-export)
     from .staging import require_current_staging
 except ImportError:
     from core.account_manager import AccountManager
     from core.autoprod_orchestrator import (
-        BusyAccountDetector, SessionLock, _load_render_checkpoint, _render_fingerprint, _write_json_atomic,
+        BusyAccountDetector, SessionLock, _load_render_checkpoint, _render_fingerprint, _write_design_manifest,
+        _write_json_atomic,
     )
+    from core.film_ledger_lock import write_design_bytes
     from core.batch_packager import BatchPackager, IntegrityUnpersistedError, KeyframeItem, ShotItem, compute_sha256
     from core.film_qc_engine import FilmQCEngine
     from core.headless_muse_client import (
@@ -59,13 +64,14 @@ except ImportError:
         HeadlessMuseClient,
         HaltedException,
         LeaseLostException,
+        NeedsLoginException,
         QuotaExceededException,
         SessionInvalidException,
     )
     from core.keyframe_composer import KeyframeComposer
     from core.lane_leases import LaneContext, LeaseRegistry, heartbeat_interval_s
     from core.prompt_repair_agent import PromptRepairAgent
-    from core import send_halt
+    from core import lane_producer, send_halt
     from core.send_halt import CLEAR_HALT_HINT, HALT_FILE, halt_info, record_block  # noqa: F401 (re-export)
     from core.staging import require_current_staging
 
@@ -216,6 +222,10 @@ def _fresh_batch_dir(bid: str, out_dir: Path) -> Tuple[str, Path]:
         bid = f"{bid}_{secrets.token_hex(2)}"
         out_dir = out_dir.parent / bid
     return bid, out_dir
+
+
+class _GateBypassed(RuntimeError):
+    """The client's send call returned with no Enter allowed by the broker gate (never raised in simulate)."""
 
 
 def _was_submitted(exc: BaseException) -> bool:
@@ -384,11 +394,16 @@ class ParallelPoolEngine:
         self._kf_withheld: List[str] = []
         # Synthetic accounts a --simulate run stands in for a lane's real accounts (never in any registry).
         self._sim_dispatch_ids: Set[str] = set()
+        # Lane mode (contract afp-muse-lane/1): the one account the broker leased to this child. Muse's own lease
+        # registry has no say; None outside lane mode.
+        self._lane_mode_account: Optional[str] = None
 
     def _account_allowed(self, account_id: str) -> bool:
         """Dispatch-time lease check: the lane still owns it, or (no lane) no live lane holds it."""
         if account_id in self._sim_dispatch_ids:
             return True
+        if self._lane_mode_account is not None:
+            return account_id == self._lane_mode_account
         if self.lane is not None:
             return self.lane.owns(account_id)
         if self.lease_registry.holder_of(account_id) is not None:
@@ -925,7 +940,7 @@ class ParallelPoolEngine:
                                 ok, errs, _ = KeyframeComposer.verify_keyframe_image(src_p)
                                 if ok:
                                     dest_p = dirs["setups"] / f"{kf_id}.png"
-                                    dest_p.write_bytes(src_p.read_bytes())
+                                    write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                                     report["setups_generated"].append(str(dest_p))
                                 else:
                                     report["rejected"].append({"id": kf_id, "errors": errs})
@@ -960,7 +975,7 @@ class ParallelPoolEngine:
                             ok, errs, _ = KeyframeComposer.verify_keyframe_image(src_p)
                             if ok:
                                 dest_p = dirs["anchors"] / f"{kf_id}.png"
-                                dest_p.write_bytes(src_p.read_bytes())
+                                write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                                 report["anchors_generated"].append(str(dest_p))
                             else:
                                 report["rejected"].append({"id": kf_id, "errors": errs})
@@ -1010,7 +1025,7 @@ class ParallelPoolEngine:
                             ok, errs, _ = KeyframeComposer.verify_keyframe_image(src_p)
                             if ok:
                                 dest_p = dirs["keyframes"] / f"{kf_id}.png"
-                                dest_p.write_bytes(src_p.read_bytes())
+                                write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                                 kf_index[kf_id] = str(dest_p)
                                 report["keyframes_generated"].append(str(dest_p))
                             else:
@@ -1600,7 +1615,7 @@ class ParallelPoolEngine:
 
                     if auto_repair and round_defects and remaining_ids and round_num < max_rounds:
                         rep_info = PromptRepairAgent.repair_manifest_shots(manifest, round_defects)
-                        _write_json_atomic(manifest_path, manifest)
+                        _write_design_manifest(manifest_path, manifest)
                         shots_by_id = {s["shot_id"]: s for s in manifest.get("shots", [])}
                         repair_logs.append({"round": round_num, **rep_info})
 
@@ -1668,8 +1683,260 @@ class ParallelPoolEngine:
             res["halt_cleared"] = self._halt_cleared
         return self._with_lease_report(res)
 
+    @staticmethod
+    def _refuse_standalone_in_lane_mode(kwargs: Dict[str, Any]) -> None:
+        """Defense in depth: a standalone real send under STUDIO_LANE_MODE=1 would skip the broker CHECK_GO.
+
+        The lane path (`_lane_send_async` via lane_producer) never goes through run_keyframes / run_videos."""
+        if os.environ.get("STUDIO_LANE_MODE") == "1" and not kwargs.get("simulate", False):
+            raise RuntimeError("LANE_MODE_STANDALONE_REFUSED: in runtime lane mode Muse sends only through the AFP "
+                               "lane (videos --batch-request --film-project --account); nothing was written")
+
     def run_keyframes(self, **kwargs) -> Dict[str, Any]:
+        self._refuse_standalone_in_lane_mode(kwargs)
         return asyncio.run(self._run_with_lane(self._run_keyframes_async, **kwargs))
 
     def run_videos(self, **kwargs) -> Dict[str, Any]:
+        self._refuse_standalone_in_lane_mode(kwargs)
         return asyncio.run(self._run_with_lane(self._run_videos_async, **kwargs))
+
+    async def _lane_send_async(self, job_dir: Path, film: Path, req: Dict[str, Any], slots: List[Dict[str, Any]],
+                               account_id: str, simulate: bool, incarnation_id: str,
+                               gate: Any = None) -> Dict[str, Any]:
+        """``_lane_send_inner`` plus the broker bookkeeping that follows any Enter: after a keystroke that may have
+        reached Muse, ``mark(AMBIGUOUS)`` per child (the lane never closes a child; lane intake owns finals and spend),
+        and the gate's own report goes into the result (``broker``; never the token)."""
+        res = await self._lane_send_inner(job_dir=job_dir, film=film, req=req, slots=slots, account_id=account_id,
+                                          simulate=simulate, incarnation_id=incarnation_id, gate=gate)
+        if gate is not None and gate.consulted:
+            if gate.enter_issued:
+                await asyncio.to_thread(gate.hold_after_send, res.get("children") or [])
+            res["broker"] = gate.report()
+        return res
+
+    async def _lane_send_inner(self, job_dir: Path, film: Path, req: Dict[str, Any], slots: List[Dict[str, Any]],
+                               account_id: str, simulate: bool, incarnation_id: str,
+                               gate: Any = None) -> Dict[str, Any]:
+        """One lane batch (contract afp-muse-lane/1): one account, no failover, no QC, no retry, no auto-release.
+
+        Order: halt gate -> account -> film-ledger attempt (before ANY Enter) -> job-dir PENDING_SEND -> one send ->
+        strict per-slot classification. The film-ledger attempt is never updated from here (single writer): it stays
+        PENDING_SEND; the job-dir ledger carries UNCONFIRMED / RESOLVED."""
+        lp = lane_producer
+        job_dir = Path(job_dir)
+        batch_id = req["batch_id"]
+        NOT_SENT, AMBIG = lp.CUSTODY_NOT_SENT, lp.CUSTODY_AMBIGUOUS
+
+        def out(status: str, reason: str, custody: str, **extra: Any) -> Dict[str, Any]:
+            return {"status": status, "reason": reason, "children": lp.uniform_children(slots, custody, reason),
+                    **extra}
+
+        try:
+            manifest = json.loads((job_dir / "shots_manifest.json").read_text(encoding="utf-8"))
+            require_current_staging(manifest)
+            shots_by_id: Dict[str, Dict[str, Any]] = {s["shot_id"]: s for s in manifest.get("shots", [])}
+        except (OSError, ValueError, KeyError, TypeError):
+            return out("REFUSED", "MANIFEST_UNREADABLE", NOT_SENT)
+        if any(s["shot_id"] not in shots_by_id for s in slots):
+            return out("REFUSED", "SHOT_NOT_IN_MANIFEST", NOT_SENT)
+
+        refused = self._halt_gate(job_dir, simulate, False)
+        if refused is not None:
+            return out("HALTED", "HALTED_BEFORE_SEND", NOT_SENT, halted=refused.get("halted"))
+
+        if not simulate and gate is None:   # contract s11: a real send without the broker gate never happens
+            return out("REFUSED", "NO_BROKER_GATE", NOT_SENT)
+
+        # One account only, failover off. A real run needs the account to be usable now (no auto-login here).
+        self._lane_mode_account = account_id
+        client = self.client_factory(self.account_manager)
+        client.allow_auto_login = False        # contract s11: no implicit login, no OTP fallback in lane mode
+        async with _warm_pool(client):
+            if not simulate:
+                cap = self.inspect_capacity(max_accounts=1, only_accounts={account_id}, auto_verify_unchecked=False,
+                                            simulate=False, owned_profile_ids=getattr(client, "warm_account_ids", None))
+                if self._halt is not None:
+                    return out("HALTED", "HALTED_AT_CAPACITY", NOT_SENT, halted=dict(self._halt))
+                if account_id not in (cap.get("active_account_ids") or []):
+                    return out("BLOCKED_NO_ACCOUNTS", "ACCOUNT_NOT_ACTIVE", NOT_SENT)
+
+            if not simulate and not _accepts_kw(client.generate_videos_batch, "lease_guard"):
+                # The pre-Enter broker check rides on the client's lease_guard; without it there is no gate.
+                return out("REFUSED", "NO_LEASE_GUARD", NOT_SENT)
+
+            # Film-ledger attempt BEFORE any Enter. Holds only the private per-batch lock (no Muse halt/accounts/
+            # lease lock). Off the event loop: the bridge is a blocking subprocess call.
+            ok, custody, why, _code = await asyncio.to_thread(lp.record_before_enter, slots, req, film)
+            if not ok:
+                return out("REFUSED" if custody == NOT_SENT else "UNCERTAIN", why, custody)
+
+            ttl_min = resolve_unconfirmed_ttl_min(None)
+            ledger_path = job_dir / UNCONFIRMED_FILE
+            now = time.time()
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+            fps = {s["shot_id"]: _render_fingerprint(shots_by_id[s["shot_id"]], simulate) for s in slots}
+            entries: List[Dict[str, Any]] = [
+                {"shot_id": s["shot_id"], "slot_id": s["slot_id"], "request_id": s["request_id"],
+                 "child_key": s["child_key"], "batch_id": batch_id, "take": int(s["take_index"]),
+                 "submitted_at": stamp, "submitted_epoch": now, "fingerprint": fps[s["shot_id"]],
+                 "status": "PENDING_SEND", "result_eligible": False}
+                for s in slots
+            ]
+            by_slot = {e["slot_id"]: e for e in entries}
+
+            def flush() -> None:
+                lp.write_json_durable(ledger_path, {"ttl_min": ttl_min, "entries": entries})
+
+            flush()  # durable BEFORE the send: a kill from here on leaves PENDING_SEND (blocking, never auto-released)
+            batches_dir = job_dir / lp.BATCHES_DIR
+            out_dir = batches_dir / batch_id
+            out_dir.mkdir(parents=True, exist_ok=False)
+            _write_json_atomic(out_dir / BATCH_FINGERPRINTS_FILE,
+                               {"batch_id": batch_id, "take": 1, "simulate": simulate, "shots": fps})
+            items = []
+            for s in slots:
+                shot = shots_by_id[s["shot_id"]]
+                items.append(ShotItem(
+                    shot_id=s["shot_id"], prompt=shot["compiled_prompt"],
+                    first_frame_path=Path(shot["first_frame_path"]),
+                    duration_s=float(shot.get("duration_s", 10.0)), dialogue=shot.get("dialogue") or "",
+                    speaker=shot.get("speaker") or "", audio_mode=shot.get("audio_mode") or "NATIVE_DIALOGUE",
+                    extra_refs=[Path(r) for r in (shot.get("extra_refs") or []) if r and Path(r).exists()],
+                    slot_id=s["slot_id"], request_id=s["request_id"]))
+            kw: Dict[str, Any] = {}
+            if _accepts_kw(client.generate_videos_batch, "lease_guard"):
+                if gate is not None and not simulate:
+                    # Muse's own gate, then the broker batch check (record -> check -> Enter; contract s11). The
+                    # client sets submitted and presses Enter right after this returns True, nothing in between.
+                    kw["lease_guard"] = lp.BrokerLeaseGuard(gate, lambda acc=account_id: self._send_allowed(acc))
+                else:
+                    kw["lease_guard"] = lambda acc=account_id: self._send_allowed(acc)
+
+            def settle(children: List[Dict[str, Any]]) -> None:
+                for c in children:
+                    e = by_slot[c["slot_id"]]
+                    if e.get(lp.INELIGIBLE_KEY):  # design changed / shot removed while outstanding: never released
+                        e.update(status="UNCONFIRMED", reason=e[lp.INELIGIBLE_KEY], result_eligible=False)
+                    elif c["custody"] == lp.CUSTODY_RESULT:
+                        e.update(status="RESOLVED", reason="RESULT_RECEIVED", result_eligible=True)
+                    elif c["custody"] == lp.CUSTODY_FAILED:
+                        e.update(status="RESOLVED", reason="FAILED_TERMINAL", result_eligible=False)
+                    else:  # AMBIGUOUS stays blocking; never auto-released in lane mode
+                        e.update(status="UNCONFIRMED", reason=c["reason"], result_eligible=False)
+                    e["resolved_at" if e["status"] == "RESOLVED" else "updated_at"] = stamp
+                flush()
+
+            def unsettled(status: str, reason: str, custody: str, exc: BaseException, evidence: Any = None,
+                          entry_extra: Any = None, **extra: Any) -> Dict[str, Any]:
+                children = lp.uniform_children(slots, custody, reason, evidence)
+                if custody == AMBIG:
+                    for e in entries:
+                        e.update(status="UNCONFIRMED", error=str(exc)[:300], result_eligible=False)
+                else:
+                    for e in entries:
+                        e.update(status="RESOLVED", reason="NOT_SENT", resolved_at=stamp, result_eligible=False)
+                if entry_extra:
+                    for e in entries:
+                        e.update(entry_extra)
+                flush()
+                return {"status": status, "reason": reason, "children": children,
+                        "ledger": {"ttl_min": ttl_min, "entries": entries},
+                        "batch_errors": [f"{batch_id} ({account_id}): {type(exc).__name__}: {str(exc)[:200]}"],
+                        **extra}
+
+            async def gate_failure(exc: BaseException) -> Optional[Dict[str, Any]]:
+                """The broker gate's verdict on a failed (or gate-bypassing) send; None = not the gate's business
+                (nothing consulted in simulate, or the Enter was issued: the normal exception mapping applies, with
+                ``submitted`` forced True so the batch is never called NOT_SENT)."""
+                if gate is None or simulate:
+                    return None
+                if not gate.consulted:
+                    if isinstance(exc, _GateBypassed):   # the client returned without ever asking the guard
+                        return unsettled("UNCERTAIN", "GATE_NOT_CONSULTED", AMBIG, exc)
+                    return None                          # failed before the guard: nothing was sent
+                if gate.enter_issued:
+                    try:
+                        exc.submitted = True
+                    except Exception:
+                        pass
+                    return None
+                evidence = {"broker_check": {"code": gate.check_code, "cause": gate.check_cause,
+                                             "refusal": gate.refusal}}
+                if gate.refusal == "NOT_SENT_PROVEN":    # fenced: this batch must never be sent under this lease
+                    return unsettled("REFUSED", "BROKER_NOT_SENT_PROVEN", NOT_SENT, exc, evidence=evidence,
+                                     entry_extra={"fenced": True})
+                if gate.refusal == "UNCERTAIN":
+                    if gate.refusal_refused:             # the broker ANSWERED a possibly-sent refusal: hold them
+                        await asyncio.to_thread(gate.mark_each, "AMBIGUOUS", "BROKER_CHECK_REFUSED")
+                    return unsettled("UNCERTAIN", "BROKER_CHECK_UNCERTAIN", AMBIG, exc, evidence=evidence)
+                # check OK for every child, then Enter never issued (Muse's own gate closed in between)
+                if isinstance(exc, LeaseLostException):
+                    self._adopt_halt_refusal(exc, account_id, batch_id)
+                failures = await asyncio.to_thread(gate.mark_each, "NOT_SENT", "ENTER_NOT_ISSUED")
+                if failures:
+                    return unsettled("UNCERTAIN", "ENTER_NOT_ISSUED_MARK_FAILED", AMBIG, exc, evidence=evidence)
+                halted = {"halted": dict(self._halt)} if self._halt is not None else {}
+                return unsettled("HALTED" if halted else "REFUSED", "ENTER_NOT_ISSUED", NOT_SENT, exc,
+                                 evidence=evidence, **halted)
+
+            async def attempt() -> Optional[Dict[str, Any]]:
+                try:
+                    await client.generate_videos_batch(
+                        account_id=account_id, shots=items, batch_id=batch_id, output_dir=out_dir,
+                        timeout_seconds=HeadlessMuseClient.compute_adaptive_timeout(len(items), is_video=True),
+                        simulate=simulate, **kw)
+                    if not simulate and gate is not None and not gate.enter_issued:
+                        raise _GateBypassed("the client returned although the pre-Enter gate never allowed an Enter")
+                except Exception as exc:
+                    gated = await gate_failure(exc)
+                    if gated is not None:
+                        return gated
+                    raise
+                return None
+
+            try:
+                early = await attempt()
+                if early is not None:
+                    return early
+            except BlockedException as exc:
+                self._on_blocked(exc, account_id, batch_id)
+                sub = _was_submitted(exc)
+                return unsettled("HALTED", "BLOCKED_AFTER_SUBMIT" if sub else "BLOCKED_BEFORE_SEND",
+                                 AMBIG if sub else NOT_SENT, exc, halted=dict(self._halt or {}))
+            except NeedsLoginException as exc:
+                # Auth expired before Enter: nothing was typed or sent, so this is NOT_SENT_PROVEN (contract s11).
+                return unsettled("NEEDS_LOGIN", "NEEDS_LOGIN", NOT_SENT, exc)
+            except (QuotaExceededException, SessionInvalidException, LeaseLostException) as exc:
+                self._adopt_halt_refusal(exc, account_id, batch_id)
+                sub = _was_submitted(exc)
+                halted = {"halted": dict(self._halt)} if self._halt is not None and not sub else {}
+                return unsettled("HALTED" if halted else "FAILED", type(exc).__name__.upper(),
+                                 AMBIG if sub else NOT_SENT, exc, **halted)
+            except IntegrityUnpersistedError as exc:
+                self._integrity_stop.append({"batch_id": batch_id, "account_id": account_id,
+                                             "clips": list(exc.clips), "error": str(exc)[:300]})
+                res = unsettled("INTEGRITY_UNPERSISTED", "INTEGRITY_UNPERSISTED", AMBIG, exc)
+                for e in entries:
+                    e["integrity_failure"] = INTEGRITY_UNPERSISTED_STATUS
+                flush()
+                return res
+            except Exception as exc:
+                sub = _was_submitted(exc)
+                return unsettled("FAILED", "SUBMITTED_NO_RESULT" if sub else "BATCH_ERROR", AMBIG if sub else NOT_SENT,
+                                 exc)
+
+            children, problems = lp.classify_children(slots, out_dir, batch_id)
+            # Design change / shot removal while outstanding (contract s5): no release, no RESULT claim. The mark goes
+            # on the job-dir entry (durable via settle's flush, under the batch lock the caller holds) and the child.
+            for sid, mark in lp.design_marks(entries, film).items():
+                by_slot[sid][lp.INELIGIBLE_KEY] = mark
+                for i, c in enumerate(children):
+                    if c["slot_id"] == sid:
+                        children[i] = {**c, "custody": lp.CUSTODY_AMBIGUOUS, "reason": mark, lp.INELIGIBLE_KEY: mark,
+                                       "evidence": {**(c.get("evidence") or {}), "classified_custody": c["custody"]}}
+            settle(children)
+            clean = all(c["custody"] == lp.CUSTODY_RESULT for c in children)
+            return {"status": "COMPLETED" if clean else "INCOMPLETE",
+                    "reason": "ALL_SLOTS_RESULT" if clean else "SLOTS_NOT_ALL_RESULT",
+                    "children": children, "ledger": {"ttl_min": ttl_min, "entries": entries},
+                    "batch_errors": problems}

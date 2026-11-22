@@ -537,7 +537,7 @@ def test_lock_timeout_writes_pending_marker_and_gates_refuse(monkeypatch):
     try:
         with send_halt.halt_file_lock(1.0):  # another holder keeps the lock
             status = send_halt.publish_halt(send_halt.halt_info(BlockedException("BLOCKED"), "acc", "B1"))
-            assert status == "PENDING"
+            assert status == "HALT_PUBLICATION_PENDING"
             assert send_halt.send_stop()["signal"] == "MEMORY", "Enter was not disabled in memory first"
         markers = list(send_halt.pending_dir().glob("LANE_T-*.json"))
         assert len(markers) == 1 and "acc" in markers[0].read_text(encoding="utf-8")

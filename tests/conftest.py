@@ -41,6 +41,16 @@ def _isolated_production_halt():
     claim_allocator(state)
 
 
+@pytest.fixture(autouse=True)
+def _fake_muse_runtime(tmp_path_factory, monkeypatch):
+    """`lane prepare` reads the runtime identity of the spec's muse_tag from the pinned runtime root; every test gets a
+    private root holding a fake manifest for the tag the S2-lite fixtures use, never the machine's real runtime."""
+    from s2_lite_support import write_fake_runtime
+    root = tmp_path_factory.mktemp("muse_rt")
+    write_fake_runtime(root)
+    monkeypatch.setenv("STUDIO_RUNTIME_ROOT", str(root))
+
+
 def claim_allocator(state, owner: str = "afp-broker") -> None:
     """The allocator claim a machine has after ``afp-film broker allocator-claim``."""
     import json

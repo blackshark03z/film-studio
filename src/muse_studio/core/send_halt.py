@@ -9,6 +9,12 @@ A CAPTCHA / verification / unusual-activity page seen by ANY Muse entry point st
 3. If the lock cannot be taken, the halt is NOT written without it: a lock-free create-exclusive marker
    `<AFP_STATE_DIR>/halt_pending/<lane_id>-<incarnation_id>.json` latches the stop instead, and the publication is
    retried (`finish_publication`) before the process exits 4.
+4. Only after the locked publication AND the lock release, and only in lane mode (a lane id was set), the broker is told
+   through `broker_bridge.halt(provider="muse")` with no Muse lock held (`finish_publication` -> `notify_broker`). A
+   failed or UNCERTAIN call is `broker_halt() == BROKER_HALT_FAILED`: the halt file stays, the process still exits 4 and
+   AFP intake sets the AFP halt.
+
+`halt_publication` has one name set: PUBLISHED, HALT_PUBLICATION_PENDING, HALT_PENDING_UNWRITTEN.
 
 Every pre-Enter gate (`send_stop`) refuses while any stop signal is present: the in-memory stop, `MUSE_HALT_FILE`,
 any `halt_pending/` entry, or `AFP_HALT_FILE` when that is configured. The files are read under the halt-file lock;
@@ -37,12 +43,19 @@ HALTED_EXIT_CODE = 4
 SIM_ACCOUNT_PREFIX = "sim_acc_"
 DEFAULT_LOCK_TIMEOUT_S = 60.0
 DEFAULT_PENDING_WINDOW_S = 900.0
+AFP_HALT_FILENAME = "production_halt.json"  # == AFP production.halt.HALT_FILENAME
 # One per process: names this process's pending marker (contract §11 incarnation).
 INCARNATION_ID = secrets.token_hex(6)
 
 # In-memory stop of this process (set before any file I/O) and the state of its own publication.
 _MEMORY_HALT: Optional[Dict[str, Any]] = None
-_PUBLICATION: Optional[str] = None  # None | PUBLISHED | PENDING | HALT_PENDING_UNWRITTEN
+PUBLISHED = "PUBLISHED"
+HALT_PUBLICATION_PENDING = "HALT_PUBLICATION_PENDING"
+HALT_PENDING_UNWRITTEN = "HALT_PENDING_UNWRITTEN"
+BROKER_HALT_OK = "OK"
+BROKER_HALT_FAILED = "BROKER_HALT_FAILED"
+_PUBLICATION: Optional[str] = None  # None | PUBLISHED | HALT_PUBLICATION_PENDING | HALT_PENDING_UNWRITTEN
+_BROKER_HALT: Optional[str] = None  # None (not attempted) | OK | BROKER_HALT_FAILED
 _PENDING_INFO: Optional[Dict[str, Any]] = None
 _LANE_ID: str = "standalone"
 
@@ -113,7 +126,16 @@ def afp_halt_file() -> Optional[Path]:
 
 
 def halt_lock_path() -> Path:
+    """Muse's own writer lock `<MUSE_HALT_FILE>.lock` (the M3 data migration freezes the Muse writer by holding it)."""
     return Path(str(halt_path()) + ".lock")
+
+
+def afp_halt_lock_path() -> Path:
+    """The machine-wide halt-file lock of contract s11: `<AFP halt path>.lock` (`AFP_HALT_FILE`, else
+    `<AFP_STATE_DIR>/production_halt.json`), the file the broker check and admission hold through their commit."""
+    afp = afp_halt_file()
+    base = afp if afp is not None else afp_state_dir() / AFP_HALT_FILENAME
+    return base.with_name(base.name + ".lock")
 
 
 def afp_state_dir() -> Path:
@@ -142,12 +164,11 @@ def _lock_timeout_s() -> float:
 
 
 @contextmanager
-def halt_file_lock(timeout_s: Optional[float] = None) -> Iterator[None]:
-    """1-byte OS lock on `halt_path() + ".lock"` (same primitive as SessionLock). Raises HaltLockTimeout."""
-    path = halt_lock_path()
+def _byte_lock(path: Path, timeout_s: float) -> Iterator[None]:
+    """1-byte OS lock on `path` (same primitive as SessionLock). Raises HaltLockTimeout."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
-    deadline = time.monotonic() + (_lock_timeout_s() if timeout_s is None else float(timeout_s))
+    deadline = time.monotonic() + float(timeout_s)
     locked = False
     try:
         while True:
@@ -183,6 +204,23 @@ def halt_file_lock(timeout_s: Optional[float] = None) -> Iterator[None]:
             except OSError:
                 pass
         os.close(fd)
+
+
+@contextmanager
+def halt_file_lock(timeout_s: Optional[float] = None) -> Iterator[None]:
+    """The halt-file lock: Muse's writer lock (`halt_lock_path`) first, then the machine-wide AFP lock
+    (`afp_halt_lock_path`, always the innermost, the order the broker uses). One shared deadline. Raises
+    HaltLockTimeout. Holding both means a Muse publication or gate read serializes against the broker's check, which
+    holds the AFP lock through its commit, and against the data migration, which holds the Muse writer lock."""
+    total = _lock_timeout_s() if timeout_s is None else float(timeout_s)
+    deadline = time.monotonic() + total
+    first, second = halt_lock_path(), afp_halt_lock_path()
+    with _byte_lock(first, total):
+        if os.path.normcase(str(first)) == os.path.normcase(str(second)):
+            yield
+            return
+        with _byte_lock(second, max(0.0, deadline - time.monotonic())):
+            yield
 
 
 def _write_atomic(path: Path, payload: Dict[str, Any]) -> None:
@@ -260,20 +298,23 @@ def send_stop() -> Optional[Dict[str, Any]]:
 
 
 def _reset_memory() -> None:
-    global _MEMORY_HALT, _PUBLICATION, _PENDING_INFO
-    _MEMORY_HALT, _PUBLICATION, _PENDING_INFO = None, None, None
+    global _MEMORY_HALT, _PUBLICATION, _PENDING_INFO, _BROKER_HALT
+    _MEMORY_HALT, _PUBLICATION, _PENDING_INFO, _BROKER_HALT = None, None, None, None
 
 
 def _write_pending_marker(info: Dict[str, Any]) -> bool:
     """Lock-free, create-exclusive + fsync (the lock is exactly what could not be taken). No secrets."""
     pdir = pending_dir()
     path = pdir / f"{_LANE_ID}-{INCARNATION_ID}.json"
-    if path.exists():
+    if path.is_file():
         return True
     payload = {"provider": "muse", "account_id": info.get("account_id"), "reason": info.get("reason", "BLOCKED"),
                "batch_id": info.get("batch_id"), "ts": info.get("at")}
     try:
-        pdir.mkdir(parents=True, exist_ok=True)
+        pdir.mkdir(parents=True, exist_ok=True)  # a FILE at the dir path raises FileExistsError here: NOT a marker
+    except OSError:
+        return False
+    try:
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         try:
             os.write(fd, json.dumps(payload).encode("utf-8"))
@@ -282,7 +323,7 @@ def _write_pending_marker(info: Dict[str, Any]) -> bool:
             os.close(fd)
         return True
     except FileExistsError:
-        return True
+        return path.is_file()  # our own marker from an earlier attempt
     except OSError:
         return False
 
@@ -305,7 +346,7 @@ def publish_halt(info: Dict[str, Any], project_dir: Optional[Path] = None) -> st
             _PUBLICATION, _PENDING_INFO = "PUBLISHED", None
         except (HaltLockTimeout, OSError):
             _PENDING_INFO = dict(info)
-            _PUBLICATION = "PENDING" if _write_pending_marker(info) else "HALT_PENDING_UNWRITTEN"
+            _PUBLICATION = HALT_PUBLICATION_PENDING if _write_pending_marker(info) else HALT_PENDING_UNWRITTEN
     if ppath is not None:
         try:
             if not ppath.exists():
@@ -319,11 +360,47 @@ def publication_status() -> Optional[str]:
     return _PUBLICATION
 
 
+def broker_halt() -> Optional[str]:
+    """State of this process's broker halt call: None (not attempted) | OK | BROKER_HALT_FAILED."""
+    return _BROKER_HALT
+
+
+def in_lane_mode() -> bool:
+    """A lane id was set (`set_lane_id`): the AFP broker exists for this process. Standalone Muse never calls it."""
+    return _LANE_ID != "standalone"
+
+
+def notify_broker(timeout_s: Optional[float] = None) -> Optional[str]:
+    """Contract s11 step 4: tell the AFP broker (`broker_bridge.halt`, provider "muse") AFTER the locked publication and
+    its lock release. Must be called with no Muse lock held (the bridge probe asserts it in tests). Lane mode only.
+    A failed or UNCERTAIN call is BROKER_HALT_FAILED (never raises): the halt file stays and AFP intake sets the AFP
+    halt from exit 4. Returns None when not attempted (standalone, or nothing published by this process)."""
+    global _BROKER_HALT
+    if _BROKER_HALT == BROKER_HALT_OK or not in_lane_mode() or _PUBLICATION != PUBLISHED:
+        return _BROKER_HALT
+    info = _PENDING_INFO or _MEMORY_HALT or {}
+    try:
+        try:
+            from . import broker_bridge
+        except ImportError:
+            from core import broker_bridge
+        res = broker_bridge.halt(provider="muse", account_id=str(info.get("account_id") or "unknown"),
+                                 reason=str(info.get("reason") or "BLOCKED"), kind="CAPTCHA", timeout_s=timeout_s)
+        _BROKER_HALT = BROKER_HALT_OK if res.ok else BROKER_HALT_FAILED
+    except AssertionError:
+        raise  # a test probe saw a Muse lock held: that is a defect, not a broker failure
+    except Exception:  # noqa: BLE001 - any bridge failure is "broker not told"
+        _BROKER_HALT = BROKER_HALT_FAILED
+    return _BROKER_HALT
+
+
 def finish_publication(window_s: Optional[float] = None) -> Optional[str]:
     """Before exiting 4: retry a pending locked publication (and an unwritten marker) with backoff, up to the window
-    (15 min default, env `MUSE_HALT_PENDING_WINDOW_S`). None when this process published nothing."""
+    (15 min default, env `MUSE_HALT_PENDING_WINDOW_S`), then (published) tell the broker. None when this process
+    published nothing."""
     global _PUBLICATION, _PENDING_INFO
-    if _PUBLICATION in (None, "PUBLISHED"):
+    if _PUBLICATION in (None, PUBLISHED):
+        notify_broker()
         return _PUBLICATION
     if window_s is None:
         try:
@@ -334,11 +411,12 @@ def finish_publication(window_s: Optional[float] = None) -> Optional[str]:
     delay = 1.0
     while True:
         info = _PENDING_INFO or _MEMORY_HALT or {"reason": "BLOCKED"}
-        if _PUBLICATION == "HALT_PENDING_UNWRITTEN" and _write_pending_marker(info):
-            _PUBLICATION = "PENDING"
+        if _PUBLICATION == HALT_PENDING_UNWRITTEN and _write_pending_marker(info):
+            _PUBLICATION = HALT_PUBLICATION_PENDING
         try:
             _publish_locked(info, timeout_s=min(_lock_timeout_s(), max(0.0, deadline - time.monotonic())))
-            _PUBLICATION, _PENDING_INFO = "PUBLISHED", None
+            _PUBLICATION, _PENDING_INFO = PUBLISHED, None
+            notify_broker()
             return _PUBLICATION
         except (HaltLockTimeout, OSError):
             pass

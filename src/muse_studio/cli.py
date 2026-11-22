@@ -13,6 +13,7 @@ Commands:
   promote-take      Promote a self-reviewed passing take into the canonical clip/strip/audit
   run-pool          Điều phối Headless đa tài khoản chạy đủ toàn bộ phim + tự retry lỗi
   assemble          Hậu kỳ 1080p @ 24fps, Tag nhân vật, Hòa âm 4 tầng & EBU R128 2-Pass
+  job-dir           Build <film_project>/jobs/<batch_id> from a lane batch_request.json (deterministic, sends nothing)
 """
 
 try:
@@ -153,7 +154,19 @@ def _discover_all_clip_candidates(
             for entry in bm.get("shots", []):
                 if entry.get("slot_id") and entry.get("shot_id"):
                     slot_to_shot[entry["slot_id"]] = entry["shot_id"]
-        else:
+        if not batch_manifest_json:
+            # A lane job batch (`BATCHES_V2/<job>/`) has no handoff manifest: its batch receipt names the shot of
+            # each output file (`shot_01.mp4` -> `S15`). The receipt SHA is still checked by _clip_integrity_bad.
+            try:
+                receipt = json.loads((vdir / "batch_receipt.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                receipt = None
+            items = receipt.get("shots") if isinstance(receipt, dict) else None
+            known_ids = {s["shot_id"] for s in shots}
+            for item in items if isinstance(items, list) else []:
+                if isinstance(item, dict) and item.get("output_file") and item.get("shot_id") in known_ids:
+                    slot_to_shot[Path(str(item["output_file"])).stem] = str(item["shot_id"])
+        if not batch_manifest_json and not slot_to_shot:
             m_num = re.search(r"(\d+)$", bdir.name)
             if m_num:
                 b_num = int(m_num.group(1))
@@ -1186,7 +1199,8 @@ def cmd_run_pool(args) -> int:
     )
     if res["status"] == "HALTED":
         res["halt_publication"] = send_halt.finish_publication() or "ALREADY_HALTED"
-        print(json.dumps({k: res.get(k) for k in ("status", "halted", "halt_publication", "message")},
+        res["broker_halt"] = send_halt.broker_halt()
+        print(json.dumps({k: res.get(k) for k in ("status", "halted", "halt_publication", "broker_halt", "message")},
                          indent=2, ensure_ascii=False))
         print(send_halt.halted_line(res.get("halted")), file=sys.stderr)
         return send_halt.HALTED_EXIT_CODE
@@ -1252,6 +1266,57 @@ def cmd_assemble(args) -> int:
     )
     sync_project_to_web_ui(pdir)
     print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_job_dir(args) -> int:
+    """Lane job-dir helper (contract section 5): one JSON object on stdout; exit 0 built/verified, 1 refused."""
+    try:
+        from .core.job_dir import JobDirError, build_job_dir
+    except ImportError:
+        from core.job_dir import JobDirError, build_job_dir
+    try:
+        out = build_job_dir(Path(args.film_project), Path(args.batch_request))
+        code = 0
+    except JobDirError as exc:
+        out, code = {"ok": False, "code": exc.code, "reason": exc.reason}, 1
+    sys.stdout.write(json.dumps(out, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+    return code
+
+
+def cmd_halt_resume(args) -> int:
+    """AFP lane intake's resume of a Muse halt the lane could not publish (contract s7.4 / s11 step 4). One bounded
+    publication through ``send_halt.publish_halt`` (Muse writer lock first, then the AFP lock, the normal lock timeout);
+    it never blocks like ``finish_publication`` and never removes a ``halt_pending`` marker. One JSON line on stdout:
+    exit 0 PUBLISHED / ALREADY_HALTED, exit 4 anything else."""
+    path = Path(args.job_dir) / "lane_result.json"
+    try:
+        lane = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        lane = None
+    lane = lane if isinstance(lane, dict) else {}
+    info = lane.get("halted")
+    if not isinstance(info, dict):
+        info = {"reason": "HALT_PUBLICATION_PENDING from lane_result", "account_id": lane.get("account_id"),
+                "batch_id": lane.get("batch_id"), "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    if send_halt.halt_path().exists():
+        print(json.dumps({"halt_publication": "ALREADY_HALTED"}))
+        return 0
+    status = send_halt.publish_halt(info)
+    print(json.dumps({"halt_publication": status}))
+    return 0 if status == send_halt.PUBLISHED else send_halt.HALTED_EXIT_CODE
+
+
+def cmd_clear_halt(args) -> int:
+    """AFP ``halt clear`` also clears the Muse halt (contract s11 'Clearing'): ``send_halt.clear_halt`` under the halt
+    lock; ``halt_pending`` markers are never removed. One JSON line ``{"cleared": bool}``; exit 1 on an error."""
+    try:
+        cleared = send_halt.clear_halt(Path(args.project) if args.project else None)
+    except Exception as exc:  # noqa: BLE001 - the caller must see the Muse halt as still set
+        print(json.dumps({"cleared": False, "error": f"{type(exc).__name__}: {exc}"[:200]}))
+        return 1
+    print(json.dumps({"cleared": cleared is not None}))
     return 0
 
 
@@ -1399,6 +1464,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_del.add_argument("project_dir")
     p_del.add_argument("--master", default=None, help="Đường dẫn file Master MP4 nguồn")
     p_del.set_defaults(func=cmd_deliver)
+
+    p_jd = sub.add_parser("job-dir", help="Build <film_project>/jobs/<batch_id> from a lane batch_request.json")
+    p_jd.add_argument("film_project", help="Muse film project dir (holds shots_manifest.json)")
+    p_jd.add_argument("batch_request", help="Path of the frozen batch_request.json")
+    p_jd.set_defaults(func=cmd_job_dir)
+
+    p_hr = sub.add_parser("halt-resume", help="Publish the Muse halt a lane could not publish (AFP lane intake)")
+    p_hr.add_argument("--job-dir", required=True, help="Lane job dir holding lane_result.json")
+    p_hr.set_defaults(func=cmd_halt_resume)
+
+    p_ch = sub.add_parser("clear-halt", help="Remove the Muse halt file (AFP `halt clear`); markers are kept")
+    p_ch.add_argument("--project", default=None, help="Also remove this project's own halt copy")
+    p_ch.set_defaults(func=cmd_clear_halt)
 
     return parser
 

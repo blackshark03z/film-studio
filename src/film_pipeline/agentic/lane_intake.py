@@ -19,7 +19,7 @@ FAILED_TERMINAL needs the same identity and an explicit failure status in the sl
 ``<film>/.staging/<job_dir>/``, verify each copy's sha256, read the ledger and the broker's child rows, call
 ``settle_not_sent`` where §0 proof 3 applies, decide. B (``film_lock`` -> film ledger lock, short, NO broker call):
 re-check the ledger, atomic renames out of staging, take log, ledger updates, then ONE job-DB transaction with every state
-change and its event row (F1). C (no lock of ours): AFP halt (exit 4 / ``muse_halt.json`` / ``halt_publication: PENDING``), broker
+change and its event row (F1). C (no lock of ours): AFP halt (exit 4 / ``muse_halt.json`` / ``halt_publication: HALT_PUBLICATION_PENDING | HALT_PENDING_UNWRITTEN``), broker
 ``settle`` of the RESULT / FAILED_TERMINAL children, then (s7.3) ``qc-audit`` and, only after it succeeded, the UI
 projection on the Muse film project, events projection, staging cleanup. A decided job is never re-decided: a second
 intake only retries the phase C steps that did not complete (idempotent).
@@ -62,23 +62,53 @@ from film_pipeline.agentic.broker import SCHEMA_VERSION as BROKER_SCHEMA_VERSION
 from film_pipeline.agentic.broker import default_db_path
 from film_pipeline.agentic.lane_jobs import (NON_BLOCKING_CHILD_STATES, JobStore, _now, add_event, canonical,
                                              project_events_safely, sha256_file)
-from film_pipeline.agentic.lane_ledger import (LedgerError, attempt_digest, attempts_of_batch, film_ledger_lock,
-                                               read_ledger, update_attempts)
+from film_pipeline.agentic.lane_ledger import (LedgerAbsent, LedgerError, attempt_digest, attempts_of_batch,
+                                               film_ledger_lock, read_ledger, update_attempts)
+from film_pipeline.agentic.lane_supervisor import stop_all_muse_lanes
 
 _SHA = re.compile(r"^[0-9a-f]{64}$")
 OK_STATUSES = {"ok", "completed"}
 FAILED_STATUSES = {"failed", "error", "failed_terminal"}
 # ledger statuses under which a RESULT may still be recorded (the lane may or may not have updated its attempt yet)
 BROKER_FAILURE_OUTCOMES = {"PROVIDER_FAILED", "REJECTED_POLICY", "NOT_SUBMITTED", "NOT_SENT"}
+HALT_PUBLICATION_PENDING = "HALT_PUBLICATION_PENDING"   # lane_result halt_publication: the Muse halt is not yet published
+HALT_PENDING_UNWRITTEN = "HALT_PENDING_UNWRITTEN"        # ... and not even its pending marker could be written
+HALT_NOT_PUBLISHED = (HALT_PUBLICATION_PENDING, HALT_PENDING_UNWRITTEN)   # PUBLISHED is the third name of the set
 RESULT_OK_STATUSES ={"PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE"}
+INELIGIBLE_KEY = "ineligible_reason"   # lane mark: the shot was re-designed (DESIGN_CHANGED) or removed (SHOT_REMOVED) while outstanding
 LANE_CUSTODY = ("NOT_SENT_PROVEN", "RESULT", "FAILED_TERMINAL", "AMBIGUOUS")
+# The lane refusal codes that PROVE the lane refused the whole request before it wrote the film ledger or touched a
+# provider: every one is raised in ``muse_studio/core/lane_producer.py`` / ``job_dir.py`` strictly before the first
+# ``record_before_enter`` (the first film-ledger write) and before ``before_enter`` (the broker pre-Enter check). Only
+# under these codes may a missing film ledger resolve NOT_SENT (``LANE_REFUSED_BEFORE_LEDGER``). Producers (line numbers
+# of the Round B tree):
+#   REQUEST_INVALID / REQUEST_HAS_SECRET / REQUEST_UNREADABLE / FILM_PROJECT_MISSING / MANIFEST_MISSING /
+#   MANIFEST_INVALID / MANIFEST_UNREADABLE / SHOT_NOT_IN_MANIFEST / FIRST_FRAME_MISSING / FREEZE_MISMATCH
+#       -> ``validate_lane_request`` and its helpers, called from ``run_lane_videos`` (lane_producer.py ~L699-720);
+#   JOB_DIR_EXISTS_DIFFERENT -> ``job_dir.py`` (JobDirError), mapped by ``run_lane_videos`` (~L722-726).
+# Deliberately NOT listed: RECORD_REFUSED_* (a ledger write was already attempted), BATCH_ALREADY_STARTED,
+# STALE_INPUT, HALTED / BLOCKED and any code not named here (a new refusal path is held AMBIGUOUS until reviewed).
+LANE_REFUSED_PRE_LEDGER_CODES = frozenset({
+    "REQUEST_INVALID", "REQUEST_HAS_SECRET", "REQUEST_UNREADABLE", "FILM_PROJECT_MISSING", "MANIFEST_MISSING",
+    "MANIFEST_INVALID", "MANIFEST_UNREADABLE", "SHOT_NOT_IN_MANIFEST", "FIRST_FRAME_MISSING", "FREEZE_MISMATCH",
+    "JOB_DIR_EXISTS_DIFFERENT"})
+LANE_REFUSED_BEFORE_LEDGER = "LANE_REFUSED_BEFORE_LEDGER"   # the decision reason of the narrow ledger-absent NOT_SENT
 EXIT_OK, EXIT_ATTENTION, EXIT_USAGE, EXIT_ERROR = 0, 1, 2, 3
 STEP_OPEN = ("PENDING", "RUNNING", "FAILED")   # qc_state / ui_state values that still owe the step (s7.3)
 STEP_CLAIM_TTL_S = 3600.0                       # a RUNNING claim older than this belongs to a dead intake
 STEP_TIMEOUT_S = 1800.0
+HALT_RESUME_TIMEOUT_S = 180.0   # intake must not block on the Muse halt publication (Muse's own lock timeout is 60 s)
+CLEAR_HALT_TIMEOUT_S = 180.0
 UI_PROJECTED, UI_SKIPPED = "UI_PROJECTED", "UI_SKIPPED"
-# runs one Muse step (``"qc-audit"`` or ``"ui-projection"``) on the Muse film project: (exit code, short output tail)
+# runs one Muse step (``"qc-audit"`` / ``"ui-projection"`` on the Muse film project, ``"halt-resume"`` on the job dir):
+# (exit code, short output tail)
 MuseRunner = Callable[[str, Path], "tuple[int, str]"]
+# stops every running Muse lane (``lane_supervisor.stop_all_muse_lanes``): reason -> {matched, killed, failed, error}
+LaneStopper = Callable[[str], "dict[str, Any]"]
+# (muse_film, [{slot_id, shot_id, digest}]) -> ({slot_id: DESIGN_CHANGED | SHOT_REMOVED}, problem); problem != "" = unreadable
+DesignChecker = Callable[[Path, "list[dict[str, Any]]"], "tuple[dict[str, str], str]"]
+DESIGN_CHECK_TIMEOUT_S = 120.0
+DESIGN_RECHECK_TIMEOUT_S = 30.0   # the re-check under the film locks (A6-H1): short, a stuck child must not hold them
 _UI_SNIPPET = ("import sys; from muse_studio.cli import sync_project_to_web_ui as f; "
                f"print({UI_PROJECTED!r} if f(sys.argv[1]) else {UI_SKIPPED!r})")
 
@@ -111,6 +141,7 @@ class Evidence:
     failed_names: set[str] = field(default_factory=set)
     failed_problem: str = ""
     problems: list[str] = field(default_factory=list)
+    mapped: dict[str, str] = field(default_factory=dict)   # slot_id -> file name of a clip the VM named by index
 
 
 # ---- phase A: reading ---------------------------------------------------------------------------------------------
@@ -140,11 +171,89 @@ def read_lane_result(job_dir: Path, request: dict[str, Any]) -> tuple[dict[str, 
     return data, "", by_slot
 
 
+def _claimed_name(rec: dict[str, Any]) -> str:
+    of = rec.get("output_file")
+    return Path(of).name if isinstance(of, str) and of else ""
+
+
+def _map_foreign_clips(ev: Evidence, request: dict[str, Any], foreign: list[tuple[str, Path]]) -> set[Path]:
+    """Re-derive, from the files alone, which clips the VM named by index (``shot_01.mp4``) belong to which slot. This is
+    the same rule the producer applied (``lane_producer.map_foreign_clips``) and it never trusts the lane_result: a clip
+    maps to slot X ONLY when exactly one foreign-named per-slot receipt file names it (``output_file``) with this
+    batch_id, slot_id X, X's request_id (and shot_id when given) and a sha256 equal to the clip's real one, every
+    batch-receipt entry for that file or slot agrees, and X has no clip, no receipt file and no other claimant.
+    Fills ``ev.clips`` / ``ev.slot_receipts`` / ``ev.mapped`` for the mapped slots and returns the consumed paths.
+    Nothing is renamed or moved; anything unproven stays unknown evidence."""
+    clips = [p for k, p in foreign if k == "clip"]
+    rec_files = [p for k, p in foreign if k == "receipt"]
+    if not clips or not rec_files:
+        return set()
+    by_slot = {s["slot_id"]: s for s in request["slots"]}
+    batch_id = request["batch_id"]
+    parsed: list[tuple[Path, dict[str, Any]]] = []
+    for path in rec_files + [q for qs in ev.slot_receipts.values() for q in qs]:
+        rec, _problem = _parse_receipt(path)
+        if rec is not None:
+            parsed.append((path, rec))
+    batch_items: list[dict[str, Any]] = []
+    for path in ev.batch_receipts:
+        rec, _problem = _parse_receipt(path)
+        if rec is None:
+            return set()   # an unreadable batch receipt proves nothing: map nothing
+        for group in ("shots", "failed_shots"):
+            items = rec.get(group, [])
+            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+                return set()
+            batch_items += items
+    names = [p.name for p in clips]
+    found: dict[str, list[tuple[Path, Path]]] = {}   # slot_id -> [(clip, receipt file)]
+    for clip in clips:
+        if names.count(clip.name) != 1:
+            continue
+        claimers = [(p, r) for p, r in parsed if _claimed_name(r) == clip.name]
+        if len(claimers) != 1 or claimers[0][0] not in rec_files:
+            continue
+        rpath, rec = claimers[0]
+        sid = rec.get("slot_id")
+        slot = by_slot.get(sid) if isinstance(sid, str) else None
+        if slot is None or rec.get("batch_id") != batch_id or rec.get("request_id") != slot["request_id"] \
+                or rec.get("shot_id") not in (None, slot["shot_id"]):
+            continue
+        want = rec.get("sha256")
+        if not isinstance(want, str) or not _SHA.match(want):
+            continue
+        try:
+            if sha256_file(clip) != want:
+                continue
+        except OSError:
+            continue
+        if any(i.get("slot_id") not in (None, sid) or i.get("request_id") not in (None, slot["request_id"])
+               or i.get("sha256") not in (None, want)
+               for i in batch_items if _claimed_name(i) == clip.name):
+            continue
+        found.setdefault(sid, []).append((clip, rpath))
+    consumed: set[Path] = set()
+    for sid, pairs in found.items():
+        slot = by_slot[sid]
+        if len(pairs) != 1 or ev.clips.get(sid) or ev.slot_receipts.get(sid):
+            continue
+        clip, rpath = pairs[0]
+        if sum(1 for _p, r in parsed if r.get("slot_id") == sid or r.get("request_id") == slot["request_id"]) != 1:
+            continue   # another per-slot receipt also claims this slot
+        if any(i.get("slot_id") == sid or i.get("request_id") == slot["request_id"]
+               for i in batch_items if _claimed_name(i) != clip.name):
+            continue   # a batch entry for this slot names another file
+        ev.clips[sid], ev.slot_receipts[sid], ev.mapped[sid] = [clip], [rpath], clip.name
+        consumed |= {clip, rpath}
+    return consumed
+
+
 def discover(job_dir: Path, request: dict[str, Any]) -> Evidence:
     """The lane's files for this batch. Symlinks are never followed; nothing is read twice or modified."""
     batch_id = request["batch_id"]
     ev = Evidence(batch_dir=job_dir / "BATCHES_V2" / batch_id)
     slots = {s["slot_id"] for s in request["slots"]}
+    foreign: list[tuple[str, Path]] = []   # (kind, path) of clips / receipts whose name is not a slot id, in walk order
     if ev.batch_dir.is_dir() and not ev.batch_dir.is_symlink():
         for path in sorted(ev.batch_dir.rglob("*")):
             if path.is_symlink():
@@ -157,7 +266,7 @@ def discover(job_dir: Path, request: dict[str, Any]) -> Evidence:
                 if path.stem in slots:
                     ev.clips.setdefault(path.stem, []).append(path)
                 else:
-                    ev.unknown.append(f"clip {name}")
+                    foreign.append(("clip", path))
             elif name == "batch_receipt.json":
                 ev.batch_receipts.append(path)
             elif name.endswith("_receipt.json"):
@@ -165,7 +274,11 @@ def discover(job_dir: Path, request: dict[str, Any]) -> Evidence:
                 if slot in slots:
                     ev.slot_receipts.setdefault(slot, []).append(path)
                 else:
-                    ev.unknown.append(f"receipt {name}")
+                    foreign.append(("receipt", path))
+    consumed = _map_foreign_clips(ev, request, foreign)
+    for kind, path in foreign:
+        if path not in consumed:
+            ev.unknown.append(f"{kind} {path.name}")
     for where in (ev.batch_dir, job_dir):
         listing = where / "integrity_failed.json"
         if listing.is_file():
@@ -216,6 +329,62 @@ def stage(job_dir: Path, ev: Evidence, stage_roots: tuple[Path, Path]) -> dict[s
     return shas
 
 
+def read_job_marks(job_dir: Path) -> tuple[dict[str, str], str]:
+    """``({slot_id: ineligible_reason}, problem)`` from the job-dir ledger (``unconfirmed_submissions.json``): the mark
+    that survives a lost ``lane_result.json``. An absent ledger has no marks; one that exists but cannot be read is a
+    problem (the marks cannot be ruled out): only true absence is "no marks"; a directory, a symlink (even a dangling one)
+    or any other non-regular entry at the path is unreadable."""
+    path = job_dir / "unconfirmed_submissions.json"
+    if not path.exists() and not path.is_symlink():
+        return {}, ""
+    if path.is_symlink() or not path.is_file():
+        return {}, f"{path.name} is not a regular file"
+    try:
+        data = _read_json(path)
+        entries = data["entries"]
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            raise ValueError("entries")
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}, f"{path.name} is unreadable or invalid"
+    return {e["slot_id"]: str(e[INELIGIBLE_KEY]) for e in entries
+            if isinstance(e.get("slot_id"), str) and e.get(INELIGIBLE_KEY)}, ""
+
+
+def _child_env() -> dict[str, str]:
+    """Environment for a Muse child process: the Muse next to this package (a source checkout) and UTF-8 stdio, so
+    Vietnamese text in a child's output never crashes it on a cp1252 Windows console."""
+    env = dict(os.environ)
+    src = Path(__file__).resolve().parents[2]
+    if (src / "muse_studio").is_dir():   # a source checkout: the child must import the Muse next to this package
+        env["PYTHONPATH"] = os.pathsep.join(p for p in (str(src), env.get("PYTHONPATH", "")) if p)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def run_design_check(muse_film: Path, slots: list[dict[str, Any]], *, timeout_s: float = DESIGN_CHECK_TIMEOUT_S
+                     ) -> tuple[dict[str, str], str]:
+    """The default :data:`DesignChecker`: ``muse_studio.core.design_check`` in a child process (this package never imports
+    Muse in-process). ``({slot_id: mark}, "")``, or ``({}, problem)`` when the live design cannot be read or the check
+    cannot run: a design that cannot be read proves nothing, so the caller fails closed."""
+    env = _child_env()
+    try:
+        proc = subprocess.run([sys.executable, "-B", "-m", "muse_studio.core.design_check", str(muse_film)],
+                              input=json.dumps(slots), capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout_s, check=False, env=env)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {}, f"design check did not run: {type(exc).__name__}"
+    try:
+        body = json.loads(proc.stdout.strip().splitlines()[-1])
+        marks = body["marks"] if proc.returncode == 0 else None
+    except (IndexError, ValueError, KeyError, TypeError):
+        return {}, f"design check exit {proc.returncode} with unreadable output"
+    if not isinstance(marks, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in marks.items()):
+        err = body.get("error") if isinstance(body, dict) else None
+        return {}, f"design unreadable: {str(err or 'invalid answer')[:150]}"
+    return marks, ""
+
+
 def read_broker_children(db: Path, lease_key: str, child_keys: list[str]) -> dict[str, Any]:
     """``{child_key: row | None}`` read-only from the broker database, or ``{"__error__": text}``. The row: phase,
     outcome, final, amount (the reservation). A broker database that is absent or of another schema is an error."""
@@ -234,6 +403,16 @@ def read_broker_children(db: Path, lease_key: str, child_keys: list[str]) -> dic
                     "LEFT JOIN reservations r ON r.lease_token = c.lease_token AND r.child_key = c.child_key "
                     "WHERE c.lease_key = ? AND c.child_key = ?", (lease_key, key)).fetchall()
                 out[key] = dict(row[0]) if len(row) == 1 else ({"__many__": True} if row else None)
+                if len(row) == 1:
+                    # ``before_enter`` is the only way to SUBMITTING and audits CHECK_GO in the same transaction; a closed
+                    # child's phase is DONE whatever happened, so the audit row is the only trace of "passed the check".
+                    # Any doubt (audit unreadable) counts as passed: the narrow ledger-absent rule then does not apply.
+                    try:
+                        out[key]["passed_check"] = conn.execute(
+                            "SELECT 1 FROM child_audit WHERE lease_key = ? AND child_key = ? AND action = 'CHECK_GO' "
+                            "LIMIT 1", (lease_key, key)).fetchone() is not None
+                    except sqlite3.Error:
+                        out[key]["passed_check"] = True
             return out
     except (sqlite3.Error, OSError) as exc:
         return {"__error__": f"{type(exc).__name__}: {exc}"[:200]}
@@ -308,6 +487,61 @@ class Context:
     broker: dict[str, Any]
     broker_db: Path
     settle_not_sent: bool = True
+    ledger_absent: bool = False   # the film ledger FILE does not exist (LedgerAbsent); unreadable/invalid stays False
+    job_marks: dict[str, str] = field(default_factory=dict)   # slot_id -> ineligible_reason from the job-dir ledger
+    job_marks_problem: str = ""                                # the job-dir ledger exists but cannot be read
+    design_marks: dict[str, str] = field(default_factory=dict)  # slot_id -> DESIGN_CHANGED / SHOT_REMOVED (live design)
+    design_problem: str = ""                                    # the live design could not be read (fail closed)
+    reconcile_prepared: bool = False   # backlog R1: register exact RESULTs whose broker child never left PREPARING (D2)
+
+
+class ReconcileRefused(Exception):
+    """A reconcile run that is not all-or-nothing clean: raised before anything is written (the job stays held)."""
+
+
+def _lane_refused_before_ledger(ctx: Context, lane_entry: dict[str, Any] | None, custody: Any, has_files: bool,
+                                bro: dict[str, Any]) -> str:
+    """The refusal code when the film ledger is ABSENT because the lane refused the whole request before it ever wrote
+    it, else ``""`` (every other case stays AMBIGUOUS). ALL of these must hold (fail closed):
+      1. the ledger file does not exist (``ctx.ledger_absent``: structural, not unreadable or invalid);
+      2. the lane result exists with top-level status REFUSED, this child's custody is NOT_SENT_PROVEN and its reason
+         (and the result's own reason prefix) is a code of ``LANE_REFUSED_PRE_LEDGER_CODES``;
+      3. the broker child is final NOT_SENT and never passed the pre-Enter check (no CHECK_GO audit row);
+      4. no clip, receipt or batch entry exists for the slot.
+    The caller has already checked that the broker child is final NOT_SENT and that identity matches."""
+    if not ctx.ledger_absent or ctx.ledger is not None:
+        return ""
+    lane = ctx.lane
+    if not isinstance(lane, dict) or lane.get("status") != "REFUSED" or lane_entry is None \
+            or custody != "NOT_SENT_PROVEN":
+        return ""
+    code = lane_entry.get("reason")
+    if not isinstance(code, str) or code not in LANE_REFUSED_PRE_LEDGER_CODES \
+            or not str(lane.get("reason", "")).startswith(code + ":"):
+        return ""
+    if not (bro.get("final") and bro.get("outcome") == "NOT_SENT") or bro.get("passed_check") is not False:
+        return ""
+    if has_files:
+        return ""
+    return code
+
+
+def _simulation_evidence(lane: Any, sidecars: list[Path]) -> str:
+    """Why a run looks simulated (``""`` = no sign): the lane result's ``simulate`` is not exactly False, or a
+    ``render_fingerprints.json`` sidecar (written by the engine for every lane send) says ``simulate`` true. An absent
+    sidecar is no evidence; one that exists but cannot be read is (fail closed: a reconcile settles real spend)."""
+    if not isinstance(lane, dict) or lane.get("simulate") is not False:
+        return "lane result is not an explicit real run (simulate is not false)"
+    for path in sidecars:
+        if not path.exists():
+            continue
+        try:
+            side = _read_json(path)
+        except (OSError, ValueError):
+            return f"{path.name} exists but cannot be read"
+        if isinstance(side, dict) and side.get("simulate"):
+            return f"{path.name} marks the batch as simulated"
+    return ""
 
 
 def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
@@ -360,13 +594,37 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
                                     "fenced": attempt.get("fenced")}
 
     final = bool(bro["final"])
+    if ctx.reconcile_prepared:
+        # backlog R1 (a send made before the lane consulted the broker, D2): only a PREPARING child with an exact RESULT,
+        # its files and a PENDING_SEND film-ledger attempt may continue into the normal evidence checks below; anything
+        # else is refused (never settle-not-sent, never a FAILED_TERMINAL, never a closed or submitting child)
+        sim = _simulation_evidence(ctx.lane, [ctx.evidence.batch_dir / "render_fingerprints.json"])
+        why = ("broker child is not PREPARING" if not (bro["phase"] == "PREPARING" and not final) else
+               sim if sim else
+               "lane custody is not RESULT" if custody != "RESULT" else
+               "no clip or receipt on disk" if not has_files else
+               "no film-ledger attempt" if attempt is None else
+               "film-ledger attempt is not PENDING_SEND" if attempt.get("status") != "PENDING_SEND" else "")
+        if why:
+            return ambiguous("RECONCILE_REFUSED", why=why)
+        d.evidence["reconcile_prepared"] = True
     # -- the broker committed a NOT_SENT (the only proof): contradictions first --------------------------------------
     if final and bro["outcome"] == "NOT_SENT":
         if custody not in (None, "NOT_SENT_PROVEN") or has_files:
             return ambiguous("CONTRADICTION_NOT_SENT_WITH_EVIDENCE")
-        if ctx.ledger is None:   # a missing/invalid ledger never establishes NOT_SENT: held, loud
-            d.alarms.append(("LEDGER_UNREADABLE_NOT_SENT", ctx.ledger_problem))
-            return ambiguous("FILM_LEDGER_UNREADABLE_OR_INVALID", detail=ctx.ledger_problem)
+        if ctx.ledger is None:
+            # a missing/invalid ledger never establishes NOT_SENT: held, loud. The ONE exception is a lane that refused the
+            # whole request before it ever wrote the ledger (see ``_lane_refused_before_ledger``): the file is then absent
+            # by construction, and nothing is written to it.
+            refusal = _lane_refused_before_ledger(ctx, lane_entry, custody, has_files, bro)
+            if not refusal:
+                d.alarms.append(("LEDGER_UNREADABLE_NOT_SENT", ctx.ledger_problem))
+                return ambiguous("FILM_LEDGER_UNREADABLE_OR_INVALID", detail=ctx.ledger_problem)
+            d.alarms.append(("LEDGER_ABSENT_LANE_REFUSED", f"{sid}: {ctx.ledger_problem}; lane refused ({refusal}) "
+                                                          "before writing it; broker child proven never checked"))
+            d.evidence["lane_refusal"] = refusal
+            d.state, d.reason, d.fenced = "NOT_SENT", LANE_REFUSED_BEFORE_LEDGER, True
+            return d
         if attempt is None and lane_entry is not None:
             d.alarms.append(("LEDGER_ATTEMPT_MISSING", sid))
             return ambiguous("LEDGER_ATTEMPT_MISSING")
@@ -381,7 +639,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     if ctx.ledger is None:
         return ambiguous("FILM_LEDGER_UNREADABLE_OR_INVALID", detail=ctx.ledger_problem)
     # -- never passed the pre-Enter check ------------------------------------------------------------------------------
-    if bro["phase"] == "PREPARING" and not final:
+    if bro["phase"] == "PREPARING" and not final and not ctx.reconcile_prepared:
         if lane_entry is not None or has_files or attempt is not None:
             return ambiguous("CHILD_PREPARING_WITH_EVIDENCE", lane=bool(lane_entry), files=has_files,
                              attempt=attempt is not None)
@@ -395,6 +653,24 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
             return d
         return ambiguous("SETTLE_NOT_SENT_REFUSED", code=out.get("code"))
     # -- possibly sent: only exact evidence can make it a RESULT or a proven failure -------------------------------------
+    # a take outstanding while its shot was re-designed or removed is never registered or settled (contract s5, s10). The
+    # mark is read from the lane child AND the job-dir ledger, so it holds even when lane_result.json is lost (custody None).
+    if custody in (None, "RESULT"):
+        lane_mark = lane_entry.get(INELIGIBLE_KEY) if lane_entry else None
+        mark = lane_mark or ctx.job_marks.get(sid)
+        if mark:
+            return ambiguous("SLOT_INELIGIBLE_" + str(mark)[:40], ineligible_reason=str(mark)[:40],
+                             source="lane_result" if lane_mark else "job_ledger")
+        if ctx.job_marks_problem and custody == "RESULT":
+            return ambiguous("JOB_LEDGER_UNREADABLE", detail=ctx.job_marks_problem)
+    # the design may have moved after the lane finished (A6-H1): a RESULT is re-checked against the CURRENT film design,
+    # with the lane's own predicate (design_check.design_mark), right before it could be registered
+    if custody == "RESULT":
+        if ctx.design_problem:
+            return ambiguous("DESIGN_UNREADABLE", detail=ctx.design_problem)
+        live = ctx.design_marks.get(sid)
+        if live:
+            return ambiguous("SLOT_INELIGIBLE_" + str(live)[:40], ineligible_reason=str(live)[:40], source="live_design")
     if lane_entry is None:
         return ambiguous("LANE_RESULT_MISSING" if ctx.lane is None else "NO_RESULT_IN_BATCH",
                          problem=ctx.lane_problem)
@@ -451,7 +727,13 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         return d
     if custody != "RESULT":
         return ambiguous("LANE_RECEIPT_DISAGREE")
-    if sid in ev.failed_names:
+    lane_ev = lane_entry.get("evidence")
+    lane_from = lane_ev.get("mapped_from") if isinstance(lane_ev, dict) else None
+    if lane_from != ev.mapped.get(sid):   # the lane and the files must tell the same story about an index-named clip
+        return ambiguous("MAPPED_CLIP_DISAGREE", lane=str(lane_from)[:80], files=str(ev.mapped.get(sid))[:80])
+    if sid in ev.mapped:
+        d.evidence["mapped_from"] = ev.mapped[sid]
+    if sid in ev.failed_names or Path(ev.mapped.get(sid, "")).stem in ev.failed_names:
         d.quarantine += [(ctx.stage_afp / p.relative_to(Path(ctx.job["job_dir_path"])), p.name) for p in clips]
         return ambiguous("INTEGRITY_FAILED", detail="listed in integrity_failed")
     if len(clips) != 1:
@@ -468,6 +750,10 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         return ambiguous("CLIP_EMPTY")
     d.state, d.reason, d.clip, d.sha = "REGISTERED", "RESULT_EXACT_EVIDENCE", staged, sha
     d.ledger_status, d.ledger_reason = "RESOLVED", "RESULT_RECEIVED"
+    if ctx.reconcile_prepared:   # what the audited broker settle later cites (post-commit reads it back from the child)
+        d.reason = "RESULT_EXACT_EVIDENCE_RECONCILED"
+        d.evidence["reconcile"] = {"request_id": slot["request_id"], "sha256": sha,
+                                   "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()}
     return d
 
 
@@ -551,10 +837,22 @@ def _result(job: dict[str, Any], store: JobStore, **extra: Any) -> dict[str, Any
 def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str | None = None,
                lane_exit_code: int | None = None, settle_broker: bool = True,
                settle_unsent: bool = True, run_muse_steps: bool = True,
-               muse_runner: MuseRunner | None = None) -> dict[str, Any]:
+               muse_runner: MuseRunner | None = None,
+               design_checker: DesignChecker | None = None,
+               reconcile_prepared: bool = False,
+               lane_stopper: LaneStopper | None = None) -> dict[str, Any]:
     """Intake one job (``job_key`` or ``job_dir``): see the module docstring. Returns a JSON-serialisable dict
     (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files. ``run_muse_steps=False``
-    leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal)."""
+    leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal);
+    ``lane_stopper`` replaces the stop-all of Muse lanes run on ``HALT_PENDING_UNWRITTEN`` (tests).
+
+    ``reconcile_prepared=True`` (backlog R1, ``lane intake --reconcile-prepared``) is the one audited way to release a job
+    that was sent before the lane consulted the broker (D2): its children are all PREPARING at the broker although the
+    lane sent them. It re-opens a job held AMBIGUOUS only for ``CHILD_PREPARING_WITH_EVIDENCE`` (or an ADMITTED one) and
+    proceeds only if EVERY child is an exact RESULT (lane RESULT custody, receipt + sha256 + clip, film-ledger attempt
+    PENDING_SEND, no ineligible mark, design unchanged); otherwise nothing is written (``RECONCILE_REFUSED`` /
+    ``RECONCILE_NOT_APPLICABLE``) and the job stays held. The broker children are then settled as spent through the
+    audited ``RECONCILE_RESULT`` transition (request id, sha256 and receipt path in the audit row)."""
     store = store or JobStore()
     job = store.find_job(ref)
     if job is None:
@@ -567,9 +865,24 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     afp_root, muse_film = Path(job["film_root"]), Path(job["muse_film"])
     if lane_exit_code is None:
         lane_exit_code = job["lane_exit_code"]
-    if job["state"] != "ADMITTED":   # decided: never re-decide, only finish the post-commit steps
+    reopen = False
+    if reconcile_prepared:
+        if job["state"] == "AMBIGUOUS":
+            bad = [f"{k['slot_id']}:{k['state']}/{k['reason']}" for k in store.children(job["job_key"])
+                   if not (k["state"] == "AMBIGUOUS" and k["reason"] == "CHILD_PREPARING_WITH_EVIDENCE"
+                           and not k["take_id"])]
+            if bad:
+                return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"],
+                        "state": job["state"], "changed": False,
+                        "reason": "a reconcile re-opens only a job whose children are ALL held for "
+                                  "CHILD_PREPARING_WITH_EVIDENCE: " + ", ".join(bad)[:300]}
+            reopen = True
+        elif job["state"] != "ADMITTED":
+            return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False, "reason": f"job is {job['state']}: nothing to reconcile"}
+    if job["state"] != "ADMITTED" and not reopen:   # decided: never re-decide, only finish the post-commit steps
         out = _post_commit(job, store, broker_db, lane_exit_code, settle_broker, afp_root, None, [],
-                           run_muse_steps=run_muse_steps, muse_runner=muse_runner)
+                           run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper)
         return _result(job, store, changed=False, post=out, alarms=[], note="already intaken")
 
     # -- A: the frozen request and the lane's files (no lock) ---------------------------------------------------------
@@ -583,13 +896,25 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     kids = store.children(job["job_key"])
     if not isinstance(request, dict) or not request_ok or request.get("batch_id") != job["job_dir"] \
             or [s.get("slot_id") for s in request.get("slots", [])] != [k["slot_id"] for k in kids]:
+        if reconcile_prepared:   # a reconcile never takes the writing REQUEST_MODIFIED_OR_MISSING branch
+            return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False, "reason": "batch_request.json is missing, unreadable, modified (sha256) or does "
+                                                "not match the job's batch and slots: nothing to reconcile"}
         decisions = [Decision(slot={"slot_id": k["slot_id"], "child_key": k["child_key"], "shot_id": k["shot_id"],
                                     "shot_version": k["shot_version"], "take_index": k["take_index"],
                                     "request_id": k["request_id"], "input_digest": k["input_digest"]},
                               state="AMBIGUOUS", reason="REQUEST_MODIFIED_OR_MISSING") for k in kids]
         return _commit_only_ambiguous(job, store, decisions, lane_exit_code, broker_db, afp_root, settle_broker,
-                                      run_muse_steps, muse_runner)
+                                      run_muse_steps, muse_runner, lane_stopper)
     lane, lane_problem, lane_children = read_lane_result(job_dir, request)
+    if reconcile_prepared:
+        # never register or settle as spent from a simulated (or unproven) run; everything above was read-only and
+        # nothing below (discover, staging) has run yet
+        sim = _simulation_evidence(lane, [job_dir / "BATCHES_V2" / request["batch_id"] / "render_fingerprints.json",
+                                          job_dir / "render_fingerprints.json"])
+        if sim:
+            return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False, "reason": "a reconcile needs a real run: " + (lane_problem or sim)}
     ev = discover(job_dir, request)
     stage_muse = muse_film / ".staging" / job["job_dir"]
     stage_afp = afp_root / ".staging" / job["job_dir"]
@@ -600,16 +925,33 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     except OSError as exc:
         return {"ok": False, "code": "STAGING_FAILED", "reason": f"{type(exc).__name__}: {exc}"[:300],
                 "job_key": job["job_key"], "state": job["state"], "changed": False}
+    ledger_absent = False
     try:
         ledger, ledger_problem = read_ledger(muse_film), ""
+    except LedgerAbsent as exc:
+        ledger, ledger_problem, ledger_absent = None, str(exc), True
     except LedgerError as exc:
         ledger, ledger_problem = None, str(exc)
     broker = read_broker_children(broker_db, job["lease_key"], [s["child_key"] for s in request["slots"]])
+    job_marks, job_marks_problem = read_job_marks(job_dir)
+    results = [{"slot_id": s["slot_id"], "shot_id": s["shot_id"], "digest": s.get("input_digest")}
+               for s in request["slots"]
+               if isinstance(lane_children.get(s["slot_id"]), dict) and lane_children[s["slot_id"]].get("custody") == "RESULT"]
+    design_marks, design_problem = (design_checker or run_design_check)(muse_film, results) if results else ({}, "")
     ctx = Context(request=request, job=job, lane=lane, lane_problem=lane_problem, lane_children=lane_children,
                   evidence=ev, stage_afp=stage_afp, stage_shas=shas, ledger=ledger, ledger_problem=ledger_problem,
-                  broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent)
+                  broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent, ledger_absent=ledger_absent,
+                  job_marks=job_marks, job_marks_problem=job_marks_problem,
+                  design_marks=design_marks, design_problem=design_problem, reconcile_prepared=reconcile_prepared)
     slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
     decisions = [decide_child(s, ctx) for s in slots]
+    if reconcile_prepared:
+        held = [f"{d.slot['slot_id']}:{d.reason}" for d in decisions if d.state != "REGISTERED"]
+        if held:   # all-or-nothing, before any file moves or any write
+            for root in (stage_muse, stage_afp):
+                shutil.rmtree(root, ignore_errors=True)
+            return {"ok": False, "code": "RECONCILE_REFUSED", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False, "reason": "every child must be an exact RESULT; held: " + ", ".join(held)[:300]}
     alarms: list[tuple[str, str]] = [("UNKNOWN_EVIDENCE", u) for u in ev.unknown] + \
         [("EVIDENCE_PROBLEM", p) for p in ev.problems]
     if lane is not None and "lease_token" in json.dumps(lane):
@@ -621,7 +963,12 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         with film_lock(afp_root, timeout_s=30.0):
             with film_ledger_lock(muse_film):
                 _commit(job, request, ctx, decisions, ledger, alarms, store, lane, lane_exit_code, afp_root, muse_film,
-                        stage_muse, stage_afp)
+                        stage_muse, stage_afp, design_checker, reopen=reopen)
+    except ReconcileRefused as exc:
+        for root in (stage_muse, stage_afp):
+            shutil.rmtree(root, ignore_errors=True)
+        return {"ok": False, "code": "RECONCILE_REFUSED", "reason": str(exc)[:300], "job_key": job["job_key"],
+                "state": job["state"], "changed": False}
     except WriterBusy as exc:
         return {"ok": False, "code": "FILM_BUSY", "reason": str(exc), "job_key": job["job_key"],
                 "state": job["state"], "changed": False}
@@ -631,7 +978,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     # -- C: post-commit (no lock) -------------------------------------------------------------------------------------
     fresh = store.find_job(job["job_key"]) or job
     post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, lane, decisions,
-                        run_muse_steps=run_muse_steps, muse_runner=muse_runner)
+                        run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper)
     for root in (stage_muse, stage_afp):
         shutil.rmtree(root, ignore_errors=True)
     project_events_safely(store, afp_root, job["film_id"])
@@ -645,7 +992,8 @@ def sha256_text_bytes(raw: bytes) -> str:
 
 def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decisions: list[Decision],
             ledger: dict[str, Any] | None, alarms: list[tuple[str, str]], store: JobStore, lane: dict[str, Any] | None,
-            lane_exit_code: int | None, afp_root: Path, muse_film: Path, stage_muse: Path, stage_afp: Path) -> None:
+            lane_exit_code: int | None, afp_root: Path, muse_film: Path, stage_muse: Path, stage_afp: Path,
+            design_checker: DesignChecker | None = None, reopen: bool = False) -> None:
     from film_pipeline.production.takes import register_take
     batch_id, job_dir_name = request["batch_id"], job["job_dir"]
     # 1. the ledger as it is now (the lane cannot write it: we hold its lock): a changed attempt is a contradiction
@@ -663,6 +1011,26 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
                  if a.get("request_id") == d.slot["request_id"]]
             if len(found) != 1 or attempt_digest(found[0]) != d.attempt_digest:
                 d.state, d.reason, d.clip = "AMBIGUOUS", "LEDGER_CHANGED_DURING_INTAKE", None
+    else:
+        # a NOT_SENT that relied on an ABSENT ledger holds only while it is still absent under the locks
+        relied = [d for d in decisions if d.state == "NOT_SENT" and d.reason == LANE_REFUSED_BEFORE_LEDGER]
+        if relied:
+            try:
+                read_ledger(muse_film)
+                still_absent = False
+            except LedgerAbsent:
+                still_absent = True
+            except LedgerError:
+                still_absent = False
+            if not still_absent:
+                for d in relied:
+                    d.state, d.reason, d.fenced = "AMBIGUOUS", "LEDGER_APPEARED_DURING_INTAKE", False
+    # 1b. the design as it is now (A6-H1): the check before the locks may be stale by the time they are ours
+    _recheck_design(decisions, muse_film, design_checker)
+    if ctx.reconcile_prepared:   # the locked re-reads may have downgraded a slot: a reconcile is all-or-nothing
+        held = [f"{d.slot['slot_id']}:{d.reason}" for d in decisions if d.state != "REGISTERED"]
+        if held:
+            raise ReconcileRefused("every child must be an exact RESULT; held under the locks: " + ", ".join(held))
     # 2. files: the Muse side (BATCHES_V2/<batch>, verified_clips), the AFP side (takes, quarantine, evidence)
     conflict_root = afp_root / "takes" / "jobs" / job_dir_name / "intake_conflicts"
     for rel, dst_root in (("BATCHES_V2/" + batch_id, muse_film / "BATCHES_V2" / batch_id),):
@@ -724,7 +1092,27 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
         except LedgerError as exc:
             alarms.append(("LEDGER_UPDATE_FAILED", str(exc)))
     # 4. ONE job-DB transaction: the children, the job, their events (F1)
-    _write_decisions(store, job, decisions, alarms, lane, lane_exit_code)
+    _write_decisions(store, job, decisions, alarms, lane, lane_exit_code, reopen=reopen)
+
+
+def _recheck_design(decisions: list[Decision], muse_film: Path, design_checker: DesignChecker | None) -> None:
+    """Under the film locks, right before register_take: every slot about to be REGISTERED is checked once more against
+    the live design with the same predicate as the pre-lock check. A moved or unreadable design downgrades the slot to
+    AMBIGUOUS (no take, no settle); the other slots are untouched."""
+    pending = [d for d in decisions if d.state == "REGISTERED" and d.clip is not None]
+    if not pending:
+        return
+    checker = design_checker or (lambda film, slots: run_design_check(film, slots, timeout_s=DESIGN_RECHECK_TIMEOUT_S))
+    marks, problem = checker(muse_film, [{"slot_id": d.slot["slot_id"], "shot_id": d.slot["shot_id"],
+                                          "digest": d.slot.get("input_digest")} for d in pending])
+    for d in pending:
+        live = marks.get(d.slot["slot_id"])
+        if problem:
+            d.state, d.reason, d.clip = "AMBIGUOUS", "DESIGN_UNREADABLE", None
+            d.evidence["detail"] = problem
+        elif live:
+            d.state, d.reason, d.clip = "AMBIGUOUS", "SLOT_INELIGIBLE_" + str(live)[:40], None
+            d.evidence.update(ineligible_reason=str(live)[:40], source="live_design")
 
 
 def _amount(ctx: Context, slot: dict[str, Any]) -> float | None:
@@ -747,19 +1135,27 @@ def _patch_for(d: Decision, job_dir: str):
 
 
 def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decision], alarms: list[tuple[str, str]],
-                     lane: dict[str, Any] | None, lane_exit_code: int | None) -> None:
+                     lane: dict[str, Any] | None, lane_exit_code: int | None, *, reopen: bool = False) -> None:
+    """``reopen`` (the audited reconcile): the job may be AMBIGUOUS and its children AMBIGUOUS-held for
+    CHILD_PREPARING_WITH_EVIDENCE instead of ADMITTED/PENDING; ``broker_settled`` is reset so the post-commit settle runs."""
     states = [d.state for d in decisions]
     new_state = _aggregate(states)
     with store.transaction() as conn:
         cur = conn.execute("SELECT state FROM jobs WHERE job_key = ?", (job["job_key"],)).fetchone()
-        if cur is None or cur["state"] != "ADMITTED":   # decided by a concurrent intake: nothing to write
+        if cur is None or cur["state"] != ("AMBIGUOUS" if reopen else "ADMITTED"):   # decided concurrently: nothing to write
             return
         at = _now()
+        child_guard = ("state = 'AMBIGUOUS' AND reason = 'CHILD_PREPARING_WITH_EVIDENCE' AND take_id = ''"
+                       if reopen else "state = 'PENDING'")
         for d in decisions:
             conn.execute("UPDATE children SET state = ?, reason = ?, evidence = ?, take_id = ?, clip_sha256 = ?, "
-                         "updated_at = ? WHERE job_key = ? AND slot_id = ? AND state = 'PENDING'",
+                         f"updated_at = ? WHERE job_key = ? AND slot_id = ? AND {child_guard}",
                          (d.state, d.reason, canonical(d.evidence), d.take_id, d.sha, at, job["job_key"],
                           d.slot["slot_id"]))
+            if reopen:
+                add_event(conn, film_id=job["film_id"], job_key=job["job_key"], slot_id=d.slot["slot_id"],
+                          kind="RECONCILE_REOPEN", state=d.state, reason=d.reason,
+                          payload={"child_key": d.slot["child_key"]})
             add_event(conn, film_id=job["film_id"], job_key=job["job_key"], slot_id=d.slot["slot_id"],
                       kind={"REGISTERED": "CHILD_REGISTERED", "NOT_SENT": "CHILD_NOT_SENT",
                             "FAILED_TERMINAL": "CHILD_FAILED_TERMINAL", "AMBIGUOUS": "CHILD_AMBIGUOUS"}[d.state],
@@ -774,6 +1170,8 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
         conn.execute("UPDATE jobs SET state = ?, intake_at = ?, updated_at = ?, lane_exit_code = ?, qc_pending = ?, "
                      "qc_state = ?, ui_state = ? WHERE job_key = ?",
                      (new_state, at, at, lane_exit_code, 1 if owed else 0, owed, owed, job["job_key"]))
+        if reopen:
+            conn.execute("UPDATE jobs SET broker_settled = 0 WHERE job_key = ?", (job["job_key"],))
         add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind="JOB_" + new_state, state=new_state,
                   payload={"children": {d.slot["slot_id"]: d.state for d in decisions},
                            "lane_status": _safe_status(lane)})
@@ -788,12 +1186,13 @@ def _safe_status(lane: dict[str, Any] | None) -> str | None:
 
 def _commit_only_ambiguous(job: dict[str, Any], store: JobStore, decisions: list[Decision], lane_exit_code: int | None,
                            broker_db: Path, afp_root: Path, settle_broker: bool = True, run_muse_steps: bool = True,
-                           muse_runner: MuseRunner | None = None) -> dict[str, Any]:
+                           muse_runner: MuseRunner | None = None,
+                           lane_stopper: LaneStopper | None = None) -> dict[str, Any]:
     _write_decisions(store, job, decisions, [("REQUEST_MODIFIED_OR_MISSING", job["job_key"])], None, lane_exit_code)
     fresh = store.find_job(job["job_key"]) or job
-    # the halt signals (lane exit 4, muse_halt.json, PENDING publication) apply even when the request is unusable (s7.4)
+    # the halt signals (lane exit 4, muse_halt.json, HALT_PUBLICATION_PENDING / HALT_PENDING_UNWRITTEN) apply even when the request is unusable (s7.4)
     post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, None, decisions,
-                        run_muse_steps=run_muse_steps, muse_runner=muse_runner)
+                        run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper)
     project_events_safely(store, afp_root, job["film_id"])
     return _result(job, store, changed=True, post=post,
                    alarms=[{"code": "REQUEST_MODIFIED_OR_MISSING", "detail": job["job_key"]}])
@@ -805,17 +1204,41 @@ def run_muse_cli(op: str, project: Path, *, timeout_s: float = STEP_TIMEOUT_S) -
     inherited). Returns ``(exit code, last line of output)``; a start failure or timeout is exit code -1."""
     if op == "qc-audit":
         argv = [sys.executable, "-m", "muse_studio.cli", "qc-audit", str(project), "--no-ui-sync"]
+    elif op == "halt-resume":   # ``project`` is the lane's job dir for this op; bounded: intake must not block
+        argv = [sys.executable, "-m", "muse_studio.cli", "halt-resume", "--job-dir", str(project)]
+        timeout_s = min(timeout_s, HALT_RESUME_TIMEOUT_S)
     elif op == "ui-projection":
         argv = [sys.executable, "-c", _UI_SNIPPET, str(project)]
     else:
         raise ValueError(f"unknown Muse step {op!r}")
     try:
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-                              timeout=timeout_s, check=False)
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout_s, check=False, env=_child_env())
     except (OSError, subprocess.SubprocessError) as exc:
         return -1, f"{type(exc).__name__}: {exc}"[:200]
     tail = [ln for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
     return proc.returncode, (tail[-1] if tail else "")[:200]
+
+
+def run_muse_clear_halt(*, timeout_s: float = CLEAR_HALT_TIMEOUT_S) -> tuple[bool, str]:
+    """AFP ``halt clear`` -> Muse's own ``clear-halt`` in a child process (contract s11 'Clearing'; the Muse writer lock is
+    taken by Muse code, never here). ``(ok, detail)``: ok only for exit 0 and ``{"cleared": ...}``; any start failure,
+    timeout or other exit is not ok (the Muse halt is then reported as still set)."""
+    argv = [sys.executable, "-m", "muse_studio.cli", "clear-halt"]
+    try:
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout_s, check=False, env=_child_env())
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"[:200]
+    tail = [ln for ln in (proc.stdout + "\n" + proc.stderr).splitlines() if ln.strip()]
+    last = (tail[-1] if tail else "")[:200]
+    if proc.returncode != 0:
+        return False, f"muse clear-halt exit {proc.returncode}: {last}"[:240]
+    try:
+        body = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return False, f"muse clear-halt printed no result: {last}"[:240]
+    return (True, "") if isinstance(body, dict) and "cleared" in body else (False, f"muse clear-halt: {last}"[:240])
 
 
 def _claim_step(store: JobStore, job_key: str, col: str, at_col: str) -> str | None:
@@ -926,20 +1349,90 @@ def _muse_steps(job: dict[str, Any], store: JobStore, runner: MuseRunner) -> dic
 
 
 # ---- phase C: after the commit ---------------------------------------------------------------------------------------
+def _job_event(store: JobStore, job: dict[str, Any], kind: str, state: str = "", reason: str = "",
+               payload: dict[str, Any] | None = None) -> bool:
+    """One event row for the job in its own transaction; False (never raises) when the job DB failed."""
+    try:
+        with store.transaction() as conn:
+            add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind=kind, state=state, reason=reason,
+                      payload=payload or {})
+        return True
+    except Exception:   # noqa: BLE001 - the step is reported in the result and retried by the next intake
+        return False
+
+
+def _stop_lanes(job: dict[str, Any], store: JobStore, stopper: LaneStopper | None) -> Any:
+    """Stop every running Muse lane once per job (``LANES_TERMINATED`` is the record; a failure is an ALARM and the next
+    intake tries again). Runs with no AFP lock held."""
+    key = job["job_key"]
+    try:
+        if any(e["kind"] == "LANES_TERMINATED" for e in store.events(job_key=key)):
+            return "ALREADY_TERMINATED"
+    except Exception as exc:   # noqa: BLE001
+        return {"error": f"events unreadable: {type(exc).__name__}: {exc}"[:200]}
+    reason = f"HALT_PENDING_UNWRITTEN on {job['account_id']} (job {job['job_dir']})"
+    try:
+        res = (stopper or stop_all_muse_lanes)(reason)
+    except Exception as exc:   # noqa: BLE001 - a stopper bug is a failed stop, not a crashed intake
+        res = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+    res = res if isinstance(res, dict) else {"error": "lane stopper returned no result"}
+    matched, killed = list(res.get("matched") or []), list(res.get("killed") or [])
+    failed, error = list(res.get("failed") or []), str(res.get("error") or "")
+    summary = {"matched": len(matched), "killed": len(killed), "failed": failed[:10], "error": error[:200]}
+    if failed or error:
+        _job_event(store, job, "ALARM", "LANE_STOP_FAILED",
+                   f"stop-all of Muse lanes: matched {len(matched)}, killed {len(killed)}, failed {len(failed)}"
+                   + (f", error {error}" if error else ""), summary)
+    elif not _job_event(store, job, "LANES_TERMINATED", "", f"Muse lanes stopped ({len(killed)} of {len(matched)})",
+                        summary):
+        summary["error"] = "LANES_TERMINATED event not recorded"
+    return summary
+
+
+def _resume_muse_halt(job: dict[str, Any], store: JobStore, runner: MuseRunner) -> str:
+    """Publish the Muse halt the lane could not (Muse's ``halt-resume`` in a child process; no lock is held here).
+    Idempotent: a Muse halt file that exists already is left alone. Failure is an ALARM, never an exception."""
+    from film_pipeline.production.halt import muse_halt_path, read_muse_halt
+    try:
+        configured = muse_halt_path() is not None
+    except Exception:   # noqa: BLE001 - a path that cannot be resolved is as good as not configured
+        configured = False
+    if not configured:
+        _job_event(store, job, "ALARM", "HALT_RESUME_FAILED", "MUSE_HALT_FILE is not configured: the Muse halt cannot "
+                   "be resumed from here; the Owner publishes it")
+        return "NOT_CONFIGURED"
+    if read_muse_halt() is not None:
+        return "ALREADY_HALTED"
+    try:
+        code, tail = runner("halt-resume", Path(job["job_dir_path"]))
+    except Exception as exc:   # noqa: BLE001 - a runner bug is a failed resume, not a crashed intake
+        code, tail = -1, f"{type(exc).__name__}: {exc}"[:200]
+    if code == 0:
+        try:
+            state = str(json.loads(tail).get("halt_publication") or tail)
+        except (ValueError, AttributeError):
+            state = tail
+        state = state[:40]
+        _job_event(store, job, "HALT_PUBLICATION_RESUMED", state, "Muse halt published by intake")
+        return state
+    _job_event(store, job, "ALARM", "HALT_RESUME_FAILED", f"halt-resume exit {code}: {tail}")
+    return "FAILED"
+
+
 def _halt_signals(job: dict[str, Any], lane: dict[str, Any] | None, lane_exit_code: int | None) -> list[str]:
     why: list[str] = []
     if lane_exit_code == 4:
         why.append("lane exit code 4 (HALTED)")
     if (Path(job["job_dir_path"]) / "muse_halt.json").is_file():
         why.append("muse_halt.json in the job dir")
-    if (lane or {}).get("halt_publication") == "PENDING":
-        why.append("lane_result halt_publication PENDING")
+    if (lane or {}).get("halt_publication") in HALT_NOT_PUBLISHED:
+        why.append(f"lane_result halt_publication {lane['halt_publication']}")
     return why
 
 
 def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exit_code: int | None, settle_broker: bool,
                  afp_root: Path, lane: dict[str, Any] | None, decisions: list[Decision], *, run_muse_steps: bool = True,
-                 muse_runner: MuseRunner | None = None) -> dict[str, Any]:
+                 muse_runner: MuseRunner | None = None, lane_stopper: LaneStopper | None = None) -> dict[str, Any]:
     """The steps after the job DB commit; each is retried by a later intake until it is recorded done."""
     post: dict[str, Any] = {}
     if lane is None:
@@ -958,16 +1451,24 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
             with store.transaction() as conn:
                 conn.execute("UPDATE jobs SET halt_set = 1 WHERE job_key = ?", (job["job_key"],))
                 add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind="HALT_SET", reason="; ".join(why))
-                if (lane or {}).get("halt_publication") == "PENDING":
+                if (lane or {}).get("halt_publication") in HALT_NOT_PUBLISHED:
                     add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind="ALARM",
-                              state="MUSE_HALT_PUBLICATION_PENDING",
-                              reason="the Muse halt is not published; resume it (S2-lite does not) and tell the Owner")
+                              state=f"MUSE_{lane['halt_publication']}",
+                              reason="the lane could not publish the Muse halt; intake resumes the publication; "
+                                     "the Owner reviews the pending halt")
             post["halt_set"] = True
         except Exception as exc:   # a halt that could not be set is loud, and retried by the next intake
             post["halt_set"] = False
             post["halt_error"] = f"{type(exc).__name__}: {exc}"[:200]
     elif why:
         post["halt_set"] = True
+    pub = (lane or {}).get("halt_publication")
+    if pub == HALT_PENDING_UNWRITTEN:
+        # supervisor stop-all (s11 'Accepted residual'): the AFP halt above refuses new lane starts; stop the running ones
+        post["lanes_stopped"] = _stop_lanes(job, store, lane_stopper)
+    if pub in HALT_NOT_PUBLISHED and run_muse_steps:
+        # s7.4 / s11 step 4: Muse code publishes the halt in a child process, with no AFP lock held here
+        post["halt_resume"] = _resume_muse_halt(job, store, muse_runner or run_muse_cli)
     if settle_broker and not job["broker_settled"] and job["state"] != "ADMITTED":
         kids = [c for c in store.children(job["job_key"]) if c["state"] in ("REGISTERED", "FAILED_TERMINAL")]
         info = read_broker_children(broker_db, job["lease_key"], [c["child_key"] for c in kids])
@@ -983,8 +1484,21 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
             if amount is None:
                 failures.append(f"{c['slot_id']}: no reservation amount")
                 continue
+            audit_action, evidence = "", ""
+            if row.get("phase") == "PREPARING":   # only the audited reconcile may close a child that never left PREPARING
+                try:
+                    rec = json.loads(c["evidence"] or "{}").get("reconcile")
+                except ValueError:
+                    rec = None
+                if c["state"] != "REGISTERED" or not isinstance(rec, dict) or not c["clip_sha256"]:
+                    failures.append(f"{c['slot_id']}: broker child PREPARING without reconcile evidence")
+                    continue
+                audit_action = "RECONCILE_RESULT"
+                evidence = (f"request_id={c['request_id']} sha256={c['clip_sha256']} "
+                            f"receipt={str(rec.get('receipt', ''))[:120]}")
             out = broker_api.settle(job["lease_key"], spent=amount, child_key=c["child_key"],
-                                    note=f"lane intake {job['job_dir']}: {c['state']}", db=broker_db)
+                                    note=f"lane intake {job['job_dir']}: {c['state']}", audit_action=audit_action,
+                                    evidence=evidence, db=broker_db)
             if not out.get("ok"):
                 failures.append(f"{c['slot_id']}: {out.get('code')}")
         with store.transaction() as conn:

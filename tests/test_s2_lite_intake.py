@@ -729,7 +729,7 @@ def test_a_recent_unchanged_audit_report_is_not_success(tmp_path):
     assert out["post"]["qc"] == "FAILED" and "not rewritten" in alarm_reasons(w)
 
 
-def test_an_expired_claim_cannot_complete_over_its_successor(tmp_path):
+def test_an_expired_claim_cannot_complete_over_its_successor(tmp_path, monkeypatch):
     from datetime import datetime, timedelta, timezone
     w = make_world(tmp_path, n=1)
     w.clean_run()
@@ -741,7 +741,13 @@ def test_an_expired_claim_cannot_complete_over_its_successor(tmp_path):
         def __call__(self, op, project):
             if op == "qc-audit" and not self.calls:
                 _force_qc(w, "RUNNING", (datetime.now(timezone.utc) - timedelta(hours=3)).strftime(fmt))
-                LI._claim_step(w.store, w.job["job_key"], "qc_state", "qc_at")   # the successor's claim
+                # A real successor claims only after the TTL, so its stamp is always later than the first one. The
+                # forced expiry above skips that wait, so give the successor a later clock; otherwise both stamps can
+                # fall in one Windows clock tick and be equal (B7 flake, 1 in 5).
+                later = (datetime.now(timezone.utc) + timedelta(seconds=1)).strftime(fmt)
+                with monkeypatch.context() as m:
+                    m.setattr(LI, "_now", lambda: later)
+                    LI._claim_step(w.store, w.job["job_key"], "qc_state", "qc_at")   # the successor's claim
             return super().__call__(op, project)   # ... and the first claimant's run still succeeds
 
     out = intake(w, muse_runner=Takeover(w))
@@ -760,3 +766,626 @@ def test_default_muse_runner_runs_qc_audit_without_its_own_ui_sync(tmp_path, mon
     monkeypatch.setattr(LI.subprocess, "run", fake_run)
     assert LI.run_muse_cli("qc-audit", tmp_path) == (0, "ok")
     assert seen[0][1:] == ["-m", "muse_studio.cli", "qc-audit", str(tmp_path), "--no-ui-sync"]
+
+
+# ---- A6-H1: the design may move between lane completion and intake ----------------------------------------------------
+def _finished_lane(tmp_path, n=2):
+    w = make_world(tmp_path, n=n)
+    w.clean_run()
+    return w
+
+
+@pytest.mark.parametrize("how, reason", [("redesign", "SLOT_INELIGIBLE_DESIGN_CHANGED"),
+                                         ("remove", "SLOT_INELIGIBLE_SHOT_REMOVED")])
+def test_a_shot_changed_after_the_lane_finished_is_not_registered(tmp_path, how, reason):
+    """The lane finished RESULT for both slots, then shot S1 was redesigned (or removed): its take is AMBIGUOUS with
+    nothing registered, nothing settled and nothing fenced; the untouched slot is registered as usual."""
+    w = _finished_lane(tmp_path)
+    w.redesign(0) if how == "redesign" else w.remove_shot(0)
+    out = intake(w)
+    assert states(w) == {"shot_01": ("AMBIGUOUS", reason), "shot_02": ("REGISTERED", "RESULT_EXACT_EVIDENCE")}, out
+    assert len(take_files(w)) == 1                                  # only the untouched slot became a take
+    a = attempt_of(w, 0)
+    assert (a["status"], a["fenced"]) == ("UNCONFIRMED", False)    # untouched: only intake settles, and it did not
+    assert attempt_of(w, 1)["status"] == "RESOLVED"
+
+
+def test_a_design_that_cannot_be_read_holds_the_result_fail_closed(tmp_path):
+    w = _finished_lane(tmp_path, n=1)
+    (w.muse / "shots_manifest.json").write_text("{not json", encoding="utf-8")
+    out = intake(w)
+    assert states(w) == {"shot_01": ("AMBIGUOUS", "DESIGN_UNREADABLE")}, out
+    assert not take_files(w)
+
+
+def test_a_design_check_that_cannot_run_holds_the_result_fail_closed(tmp_path):
+    w = _finished_lane(tmp_path, n=1)
+    intake(w, design_checker=lambda film, slots: ({}, "design check did not run: OSError"))
+    assert states(w) == {"shot_01": ("AMBIGUOUS", "DESIGN_UNREADABLE")}
+    assert not take_files(w)
+
+
+def test_the_design_check_is_only_asked_about_result_children(tmp_path):
+    """A NOT_SENT child is not a result: the checker sees only the RESULT slot (and is not run when there is none)."""
+    w = make_world(tmp_path, n=2)
+    assert w.check(0, 1)["go"]
+    w.write_ledger([w.good_slot(0)])
+    w.settle_not_sent(1)
+    w.write_lane_result([w.lane_child(0), w.lane_child(1, "NOT_SENT_PROVEN")])
+    seen: list = []
+
+    def checker(film, slots):
+        seen.append([s["slot_id"] for s in slots])
+        return {}, ""
+
+    intake(w, design_checker=checker)
+    assert seen == [["shot_01"], ["shot_01"]]   # before the locks, and again under them
+
+
+@pytest.mark.parametrize("how, reason", [("redesign", "SLOT_INELIGIBLE_DESIGN_CHANGED"),
+                                         ("remove", "SLOT_INELIGIBLE_SHOT_REMOVED"),
+                                         ("unreadable", "DESIGN_UNREADABLE")])
+def test_a_design_that_moves_while_intake_waits_for_the_lock_is_not_registered(tmp_path, how, reason):
+    """A6-H1 round 2 (TOCTOU): the design check before the lock said "unchanged", then shot S1 was redesigned/removed (or
+    the manifest broke) before intake got the film locks. _commit re-checks under the film-ledger lock, right before
+    register_take: shot_01 is AMBIGUOUS, no take, the broker is not settled for it; shot_02 is registered as usual."""
+    w = _finished_lane(tmp_path)
+    calls: list[int] = []
+
+    def checker(film, slots):
+        if calls:                                 # second call = the one under the lock: the world moved after the first
+            if how == "redesign":
+                w.redesign(0)
+            elif how == "remove":
+                w.remove_shot(0)
+            else:
+                (w.muse / "shots_manifest.json").write_text("{not json", encoding="utf-8")
+        calls.append(len(slots))
+        return LI.run_design_check(film, slots)
+
+    out = intake(w, design_checker=checker)
+    assert calls == [2, 2], calls                 # both RESULT slots are re-checked under the lock
+    held = {"shot_01": ("AMBIGUOUS", reason)}
+    held["shot_02"] = ("AMBIGUOUS", reason) if how == "unreadable" else ("REGISTERED", "RESULT_EXACT_EVIDENCE")
+    assert states(w) == held, out
+    assert len(take_files(w)) == (0 if how == "unreadable" else 1)
+    assert w.child_row(0)["final"] == 0 and w.child_row(0)["outcome"] != "PASSED"   # nothing settled for the held slot
+    assert (attempt_of(w, 0)["status"], attempt_of(w, 0)["fenced"]) == ("UNCONFIRMED", False)
+
+
+# ---- a lane that REFUSED the whole request before it wrote the film ledger (LANE_REFUSED_BEFORE_LEDGER) -------------------
+def _refused(tmp_path, *, n=1, code="REQUEST_INVALID", settle=True):
+    """The pilot-1 shape: the lane refused the request, so the film ledger was never written and the broker child was
+    settled NOT_SENT without ever passing the pre-Enter check."""
+    w = make_world(tmp_path, n=n)
+    if settle:
+        for i in range(n):
+            assert w.settle_not_sent(i)["ok"]
+    w.write_lane_result([w.lane_child(i, "NOT_SENT_PROVEN", reason=code) for i in range(n)], status="REFUSED",
+                        reason=f"{code}: refused before any send")
+    assert not (w.muse / "film_send_ledger.json").exists()
+    return w
+
+
+def _held(w, out, reason="FILM_LEDGER_UNREADABLE_OR_INVALID"):
+    assert out["state"] == "AMBIGUOUS", out
+    assert {r for _, r in states(w).values()} == {reason}, states(w)
+    assert "LEDGER_ABSENT_LANE_REFUSED" not in alarm_codes(w)
+
+
+def _new_wave_spec(w):
+    return {"film_root": str(w.film), "muse_film": str(w.muse), "wave_id": "w9", "kind": "video", "account_id": "acc_1",
+            "lease_key": "L-w9", "epoch": 1, "muse_tag": "muse-v1.0-r15",
+            "slots": [{"slot_id": "shot_01", "child_key": "k9", "shot_id": "S1", "shot_version": 1, "take_index": 1,
+                       "input_digest": w.slot(0)["input_digest"], "prompt_text": "p",
+                       "inputs": [{"role": "first_frame", "path": str(w.tmp / "first_frame.png")}]}]}
+
+
+def test_a_lane_that_refused_before_the_ledger_resolves_not_sent_and_frees_the_shot_version(tmp_path):
+    import copy
+
+    from film_pipeline.agentic import lane_jobs as LJ
+    w = _refused(tmp_path)
+    spec = _new_wave_spec(w)
+    busy = LJ.prepare_job(copy.deepcopy(spec), store=w.store)
+    assert not busy["ok"] and busy["code"] == "SHOT_VERSION_BUSY", busy   # the unresolved child holds S1 v1
+    out = intake(w)
+    assert out["state"] == "NOT_SENT", out
+    assert states(w)["shot_01"] == ("NOT_SENT", "LANE_REFUSED_BEFORE_LEDGER")
+    assert "LEDGER_ABSENT_LANE_REFUSED" in alarm_codes(w)
+    assert not (w.muse / "film_send_ledger.json").exists()   # intake never creates the film ledger
+    assert take_files(w) == [] and list_takes(w.film) == []
+    assert w.child_row(0)["final"] == 1 and w.child_row(0)["outcome"] == "NOT_SENT"
+    # the shot version is free again: a NEW wave is no longer SHOT_VERSION_BUSY (it needs the usual rebind)
+    plain = LJ.prepare_job(copy.deepcopy(spec), store=w.store)
+    assert not plain["ok"] and plain["code"] == "TAKE_IDENTITY_EXISTS", plain
+    spec["slots"][0]["rebind_of"] = {"batch_id": w.job["job_dir"], "request_id": w.slot(0)["request_id"]}
+    again = LJ.prepare_job(spec, store=w.store)
+    assert again["ok"], again
+
+
+def test_the_pre_ledger_refusal_codes_are_the_allowlist():
+    assert LI.LANE_REFUSED_PRE_LEDGER_CODES == {
+        "REQUEST_INVALID", "REQUEST_HAS_SECRET", "REQUEST_UNREADABLE", "FILM_PROJECT_MISSING", "MANIFEST_MISSING",
+        "MANIFEST_INVALID", "MANIFEST_UNREADABLE", "SHOT_NOT_IN_MANIFEST", "FIRST_FRAME_MISSING", "FREEZE_MISMATCH",
+        "JOB_DIR_EXISTS_DIFFERENT"}
+
+
+@pytest.mark.parametrize("code", sorted(LI.LANE_REFUSED_PRE_LEDGER_CODES))
+def test_every_allowlisted_pre_ledger_refusal_resolves_not_sent(tmp_path, code):
+    w = _refused(tmp_path, n=2, code=code)
+    out = intake(w)
+    assert out["state"] == "NOT_SENT", out
+    assert {r for _, r in states(w).values()} == {"LANE_REFUSED_BEFORE_LEDGER"}
+
+
+@pytest.mark.parametrize("code", ["RECORD_REFUSED_PENDING_SEND", "BATCH_ALREADY_STARTED", "STALE_INPUT", "HALTED",
+                                  "BLOCKED", "A_NEW_REFUSAL", ""])
+def test_a_refusal_outside_the_allowlist_stays_ambiguous(tmp_path, code):
+    w = _refused(tmp_path, code=code)
+    _held(w, intake(w))
+
+
+def test_a_top_level_reason_that_does_not_name_the_child_code_stays_ambiguous(tmp_path):
+    w = _refused(tmp_path)
+    w.write_lane_result([w.lane_child(0, "NOT_SENT_PROVEN", reason="REQUEST_INVALID")], status="REFUSED",
+                        reason="STALE_INPUT: another refusal")
+    _held(w, intake(w))
+
+
+@pytest.mark.parametrize("ledger", ["garbage", "wrong_shape", "unreadable"])
+def test_an_unreadable_or_invalid_ledger_never_takes_the_refusal_path(tmp_path, ledger):
+    w = _refused(tmp_path)
+    if ledger == "garbage":
+        w.write_ledger(None, raw="{nope")
+    elif ledger == "wrong_shape":
+        w.write_ledger(None, raw=json.dumps({"entries": "x"}))
+    else:
+        (w.muse / "film_send_ledger.json").mkdir()   # exists but is not a readable file: LedgerError, not LedgerAbsent
+    _held(w, intake(w))
+
+
+def test_a_readable_ledger_without_the_attempt_is_not_the_refusal_path(tmp_path):
+    w = _refused(tmp_path)
+    w.write_ledger([])
+    out = intake(w)
+    assert out["state"] != "NOT_SENT" or states(w)["shot_01"][1] != "LANE_REFUSED_BEFORE_LEDGER"
+    assert "LEDGER_ABSENT_LANE_REFUSED" not in alarm_codes(w)
+    assert states(w)["shot_01"][1] != "LANE_REFUSED_BEFORE_LEDGER"
+
+
+@pytest.mark.parametrize("flip", ["status_completed", "status_missing", "custody_ambiguous", "custody_result",
+                                  "no_lane_result", "no_lane_entry", "lane_result_invalid"])
+def test_a_flipped_lane_condition_stays_ambiguous(tmp_path, flip):
+    w = _refused(tmp_path)
+    lane = w.job_dir / "lane_result.json"
+    body = json.loads(lane.read_text(encoding="utf-8"))
+    if flip == "status_completed":
+        body["status"] = "COMPLETED"
+    elif flip == "status_missing":
+        body.pop("status")
+    elif flip == "custody_ambiguous":
+        body["children"][0]["custody"] = "AMBIGUOUS"
+    elif flip == "custody_result":
+        body["children"][0]["custody"] = "RESULT"
+    elif flip == "no_lane_entry":
+        body["children"] = []
+    if flip == "no_lane_result":
+        lane.unlink()
+    elif flip == "lane_result_invalid":
+        lane.write_text("{nope", encoding="utf-8")
+    else:
+        lane.write_text(json.dumps(body), encoding="utf-8")
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["shot_01"][1] != "LANE_REFUSED_BEFORE_LEDGER"
+    assert "LEDGER_ABSENT_LANE_REFUSED" not in alarm_codes(w)
+
+
+def test_a_child_that_passed_the_pre_enter_check_never_takes_the_refusal_path(tmp_path):
+    w = _refused(tmp_path, settle=False)
+    assert w.check(0)["go"]   # CHECK_GO audited: the child reached SUBMITTING ...
+    assert w.broker.enter_not_issued(w.lease_key, lease_token=w.token, child_key=w.slot(0)["child_key"],
+                                     incarnation="inc-1", epoch=1, reason="test: the Enter was not issued")["ok"]
+    assert w.child_row(0)["final"] == 1 and w.child_row(0)["outcome"] == "NOT_SENT"   # ... then closed NOT_SENT
+    _held(w, intake(w))
+
+
+def test_a_broker_child_that_is_not_final_never_takes_the_refusal_path(tmp_path):
+    w = _refused(tmp_path, settle=False)   # PREPARING, still open
+    _held(w, intake(w))
+    assert w.child_row(0)["final"] == 0
+
+
+@pytest.mark.parametrize("what", ["clip", "receipt"])
+def test_files_for_the_slot_keep_a_refused_lane_ambiguous(tmp_path, what):
+    w = _refused(tmp_path)
+    digest = w.write_clip(0)
+    if what == "receipt":
+        w.write_receipt(0, digest)
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["shot_01"][1] != "LANE_REFUSED_BEFORE_LEDGER"
+    assert "LEDGER_ABSENT_LANE_REFUSED" not in alarm_codes(w)
+
+
+def test_a_broker_database_that_cannot_show_the_audit_trail_counts_as_checked(tmp_path):
+    import sqlite3
+    w = _refused(tmp_path)
+    with sqlite3.connect(w.broker.db_path) as conn:
+        conn.execute("DROP TABLE child_audit")
+    out = intake(w)
+    assert out["state"] != "NOT_SENT" and "LEDGER_ABSENT_LANE_REFUSED" not in alarm_codes(w)
+
+
+def test_a_ledger_that_appears_while_intake_waits_for_the_locks_holds_the_child(tmp_path, monkeypatch):
+    w = _refused(tmp_path)
+    real, calls = LI.read_ledger, []
+
+    def read_ledger(muse_film):
+        calls.append(1)
+        if len(calls) > 1:   # the second read is the one under the film locks: a ledger shows up in between
+            w.write_ledger([w.attempt(0, "UNCONFIRMED")])
+        return real(muse_film)
+
+    monkeypatch.setattr(LI, "read_ledger", read_ledger)
+    out = intake(w)
+    assert len(calls) == 2
+    assert out["state"] == "AMBIGUOUS" and states(w)["shot_01"] == ("AMBIGUOUS", "LEDGER_APPEARED_DURING_INTAKE")
+
+
+def test_the_refusal_path_is_decided_once_and_never_redecided(tmp_path):
+    w = _refused(tmp_path)
+    assert intake(w)["state"] == "NOT_SENT"
+    w.write_ledger([w.attempt(0, "UNCONFIRMED")])   # a ledger appearing later changes nothing for a decided job
+    again = intake(w)
+    assert again["state"] == "NOT_SENT" and states(w)["shot_01"] == ("NOT_SENT", "LANE_REFUSED_BEFORE_LEDGER")
+
+
+# ---- D1: the VM named the clips by index (shot_01.mp4) while the slots are S15/S16 ------------------------------------
+def _index_named_world(tmp_path, *, n=2, lane_from=True, mutate=None):
+    """Slots S15/S16..; the clips and per-slot receipts are named shot_01.. (the receipt still carries the real slot_id,
+    request_id and sha256, and ``output_file`` is the index name). ``mutate(w)`` may break the evidence."""
+    ids = ["S15", "S16", "S20"][:n]
+    w = make_world(tmp_path, n=n, slot_ids=ids)
+    assert w.check(*range(n))["go"]
+    attempts = []
+    for i in range(n):
+        name = f"shot_{i + 1:02d}"
+        w.write_clip(i, name=f"{name}.mp4")
+        w.write_receipt(i, name=f"{name}_receipt.json", output_file=f"{name}.mp4")
+        attempts.append(w.attempt(i))
+    w.write_ledger(attempts)
+    w.write_lane_result([w.lane_child(i, evidence={"mapped_from": f"shot_{i + 1:02d}.mp4"} if lane_from else {})
+                         for i in range(n)])
+    if mutate:
+        mutate(w)
+    return w
+
+
+def test_index_named_clips_are_registered_from_the_evidence_path(tmp_path):
+    w = _index_named_world(tmp_path)
+    out = intake(w)
+    assert out["ok"] and out["state"] == "REGISTERED", out
+    assert states(w) == {"S15": ("REGISTERED", "RESULT_EXACT_EVIDENCE"), "S16": ("REGISTERED", "RESULT_EXACT_EVIDENCE")}
+    assert take_files(w) == ["S1_v1_t1.mp4", "S2_v1_t1.mp4"]
+    assert (w.film / "takes" / "S1_v1_t1.mp4").read_bytes() == w.clips["S15"]   # the bytes of shot_01.mp4
+    assert (w.film / "takes" / "S2_v1_t1.mp4").read_bytes() == w.clips["S16"]
+    assert "UNKNOWN_EVIDENCE" not in alarm_codes(w)
+    for i in (0, 1):
+        assert (attempt_of(w, i)["status"], attempt_of(w, i)["reason"]) == ("RESOLVED", "RESULT_RECEIVED")
+        assert w.child_row(i)["final"] == 1 and w.child_row(i)["outcome"] != "NOT_SENT"
+    # the lane's own files are untouched: nothing was renamed or moved
+    assert sorted(p.name for p in w.batch_dir().iterdir()) == ["shot_01.mp4", "shot_01_receipt.json", "shot_02.mp4",
+                                                                "shot_02_receipt.json"]
+
+
+def test_an_index_named_clip_the_lane_did_not_map_stays_held(tmp_path):
+    w = _index_named_world(tmp_path, lane_from=False)   # the lane says nothing about a mapping: files and lane disagree
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert {r for _, r in states(w).values()} == {"MAPPED_CLIP_DISAGREE"}, states(w)
+    assert take_files(w) == [] and list_takes(w.film) == []
+
+
+def test_an_orphan_index_named_clip_without_a_receipt_stays_held(tmp_path):
+    w = _index_named_world(tmp_path, mutate=lambda w: (w.batch_dir() / "shot_01_receipt.json").unlink())
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["S15"][0] == "AMBIGUOUS" and "UNKNOWN_EVIDENCE" in alarm_codes(w)
+    assert "S1_v1_t1.mp4" not in take_files(w)
+
+
+@pytest.mark.parametrize("change", [{"sha256": "0" * 64}, {"request_id": "rid-other"}, {"batch_id": "elsewhere"},
+                                    {"slot_id": "S99"}])
+def test_an_index_named_receipt_that_does_not_match_never_maps(tmp_path, change):
+    def mutate(w):
+        path = w.batch_dir() / "shot_01_receipt.json"
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **change}), encoding="utf-8")
+    w = _index_named_world(tmp_path, mutate=mutate)
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["S15"][0] == "AMBIGUOUS" and "S1_v1_t1.mp4" not in take_files(w)
+    assert "UNKNOWN_EVIDENCE" in alarm_codes(w)
+
+
+def test_two_index_named_clips_claiming_one_slot_map_neither(tmp_path):
+    def mutate(w):
+        path = w.batch_dir() / "shot_02_receipt.json"
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        rec.update(slot_id="S15", request_id=w.slot(0)["request_id"], shot_id="S1")
+        path.write_text(json.dumps(rec), encoding="utf-8")
+    w = _index_named_world(tmp_path, mutate=mutate)
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert {s for s, _ in states(w).values()} == {"AMBIGUOUS"} and take_files(w) == []
+
+
+def test_an_own_named_receipt_blocks_an_index_named_mapping_for_the_same_slot(tmp_path):
+    def mutate(w):
+        w.write_receipt(0)   # an own-named S15_receipt.json also exists for S15
+    w = _index_named_world(tmp_path, mutate=mutate)
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["S15"][0] == "AMBIGUOUS" and "S1_v1_t1.mp4" not in take_files(w)
+
+
+def test_a_mixed_batch_own_named_and_index_named_registers_both(tmp_path):
+    w = make_world(tmp_path, n=2, slot_ids=["S15", "S16"])
+    assert w.check(0, 1)["go"]
+    a0 = w.good_slot(0)                                          # S15 keeps its own names
+    w.write_clip(1, name="shot_02.mp4")                          # S16 is index named
+    w.write_receipt(1, name="shot_02_receipt.json", output_file="shot_02.mp4")
+    w.write_ledger([a0, w.attempt(1)])
+    w.write_lane_result([w.lane_child(0), w.lane_child(1, evidence={"mapped_from": "shot_02.mp4"})])
+    out = intake(w)
+    assert out["ok"] and out["state"] == "REGISTERED", out
+    assert take_files(w) == ["S1_v1_t1.mp4", "S2_v1_t1.mp4"]
+
+
+# ---- backlog R1: audited reconcile of an already-sent job whose broker child never left PREPARING (D2) ------------------
+def _sha_of(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def _d2_world(tmp_path, *, n=2, status="PENDING_SEND", slot_ids=None, decide=True, lane_extra=None):
+    """What the pilot-2b lane left: clips + receipts + ledger attempts + a lane result, but NO pre-Enter check, so the
+    broker children are still PREPARING. A normal intake holds the job AMBIGUOUS / CHILD_PREPARING_WITH_EVIDENCE.
+    The lane result carries ``simulate: false`` (a real run) unless ``lane_extra`` overrides it."""
+    w = make_world(tmp_path, n=n, slot_ids=slot_ids)
+    attempts = [w.good_slot(i, status) for i in range(n)]
+    w.write_ledger(attempts)
+    w.write_lane_result([w.lane_child(i) for i in range(n)], **({"simulate": False} if lane_extra is None else lane_extra))
+    if decide:
+        first = intake(w)
+        assert first["state"] == "AMBIGUOUS", first
+        assert {r for _s, r in states(w).values()} == {"CHILD_PREPARING_WITH_EVIDENCE"}
+    return w
+
+
+def _audit_rows(w, action="RECONCILE_RESULT"):
+    import sqlite3
+    with sqlite3.connect(w.broker.db_path) as conn:   # explicit columns: never the lease token
+        return conn.execute("SELECT child_key, action, reason FROM child_audit WHERE lease_key = ? AND action = ? "
+                            "ORDER BY id", (w.lease_key, action)).fetchall()
+
+
+def _frozen(w):
+    """Everything a refused reconcile must leave alone."""
+    return (states(w), take_files(w), json.dumps(w.read_ledger(), sort_keys=True),
+            [w.child_row(i) for i in range(len(w.slots))], len(_audit_rows(w)))
+
+
+def test_a_normal_intake_never_releases_a_preparing_child(tmp_path):
+    w = _d2_world(tmp_path)
+    assert take_files(w) == [] and all(w.child_row(i)["final"] == 0 for i in (0, 1))
+    again = intake(w)                              # decided jobs are never re-decided without the explicit flag
+    assert again["state"] == "AMBIGUOUS" and take_files(w) == []
+    assert all(w.child_row(i)["final"] == 0 for i in (0, 1)) and _audit_rows(w) == []
+
+
+def test_reconcile_registers_exact_results_and_settles_the_preparing_children_with_an_audit(tmp_path):
+    w = _d2_world(tmp_path)
+    out = intake(w, reconcile_prepared=True)
+    assert out["ok"] and out["state"] == "REGISTERED", out
+    assert states(w) == {"shot_01": ("REGISTERED", "RESULT_EXACT_EVIDENCE_RECONCILED"),
+                         "shot_02": ("REGISTERED", "RESULT_EXACT_EVIDENCE_RECONCILED")}
+    assert take_files(w) == ["S1_v1_t1.mp4", "S2_v1_t1.mp4"]
+    for i in (0, 1):
+        a = attempt_of(w, i)
+        assert (a["status"], a["reason"]) == ("RESOLVED", "RESULT_RECEIVED")
+        row = w.child_row(i)
+        assert row["final"] == 1 and row["outcome"] != "NOT_SENT" and row["phase"] != "PREPARING"
+    assert w.store.find_job(w.job["job_key"])["broker_settled"] == 1
+    rows = _audit_rows(w)
+    assert [r[0] for r in rows] == [w.slot(0)["child_key"], w.slot(1)["child_key"]]
+    for i, (_ck, action, reason) in enumerate(rows):   # request id + sha + receipt path are in the audit row
+        assert action == "RECONCILE_RESULT"
+        assert f"request_id={w.slot(i)['request_id']}" in reason
+        assert f"sha256={_sha_of(w.clips[w.slot(i)['slot_id']])}" in reason
+        assert f"{w.slot(i)['slot_id']}_receipt.json" in reason
+    ks = kinds(w)
+    assert ks.count("RECONCILE_REOPEN") == 2 and ks.count("CHILD_REGISTERED") == 2 and "BROKER_SETTLED" in ks
+    assert "lease_token" not in json.dumps(w.store.events(job_key=w.job["job_key"]), default=str)
+
+
+@pytest.mark.parametrize("lane_extra", [{"simulate": True}, {}, {"simulate": None}, {"simulate": "false"}])
+def test_reconcile_refuses_a_simulated_or_unmarked_lane_result_and_settles_nothing(tmp_path, lane_extra):
+    w = _d2_world(tmp_path, lane_extra=lane_extra)
+    before, settled = _frozen(w), w.store.find_job(w.job["job_key"])["broker_settled"]
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and out["changed"] is False, out
+    assert _frozen(w) == before and take_files(w) == [] and _audit_rows(w) == []
+    assert all(w.child_row(i)["final"] == 0 and w.child_row(i)["phase"] == "PREPARING" for i in (0, 1))
+    assert "REGISTERED" not in {s for s, _r in states(w).values()}
+    assert w.store.find_job(w.job["job_key"])["broker_settled"] == settled
+
+
+def test_reconcile_refuses_a_missing_lane_result_before_any_write(tmp_path):
+    w = _d2_world(tmp_path)
+    (w.job_dir / "lane_result.json").unlink()
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and out["changed"] is False, out
+    assert _frozen(w) == before and _audit_rows(w) == []
+
+
+def _staging_dirs(w):
+    return [w.muse / ".staging" / w.job["job_dir"], w.film / ".staging" / w.job["job_dir"]]
+
+
+def _tree(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("where", ["batch", "job"])
+def test_reconcile_refuses_a_simulation_sidecar_before_touching_staging(tmp_path, where):
+    w = _d2_world(tmp_path, n=1)                               # lane result says simulate=false ...
+    side = (w.batch_dir() if where == "batch" else w.job_dir) / "render_fingerprints.json"
+    side.write_text(json.dumps({"batch_id": w.request["batch_id"], "take": 1, "simulate": True, "shots": {}}),
+                    encoding="utf-8")                          # ... but the engine's own sidecar says simulated
+    for root in _staging_dirs(w):
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "old_copy.bin").write_bytes(b"keep me")
+    staged = [_tree(r) for r in _staging_dirs(w)]
+    before, events = _frozen(w), w.store.events(job_key=w.job["job_key"])
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and out["changed"] is False, out
+    assert [_tree(r) for r in _staging_dirs(w)] == staged      # byte-identical: no rmtree, no re-stage
+    assert _frozen(w) == before and w.store.events(job_key=w.job["job_key"]) == events
+    assert take_files(w) == [] and _audit_rows(w) == []
+
+
+def test_reconcile_child_level_check_is_a_second_line(tmp_path):
+    from film_pipeline.agentic import lane_intake as LI
+    w = _d2_world(tmp_path, n=1)
+    (w.batch_dir() / "render_fingerprints.json").write_text(json.dumps({"simulate": True}), encoding="utf-8")
+    assert LI._simulation_evidence({"simulate": False}, [w.batch_dir() / "render_fingerprints.json"])
+    assert not LI._simulation_evidence({"simulate": False}, [w.batch_dir() / "no_such.json"])
+    (w.batch_dir() / "render_fingerprints.json").write_text("{not json", encoding="utf-8")   # exists, unreadable
+    assert "cannot be read" in LI._simulation_evidence({"simulate": False}, [w.batch_dir() / "render_fingerprints.json"])
+    assert not LI._simulation_evidence({"simulate": False}, [w.batch_dir() / "no_such.json"])
+    out = intake(w, reconcile_prepared=True)                   # fail closed at the job level too
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and out["changed"] is False, out
+
+
+@pytest.mark.parametrize("break_request", ["missing", "hash_mismatch"])
+def test_reconcile_with_a_broken_request_is_write_free_but_normal_intake_still_holds(tmp_path, break_request):
+    w = make_world(tmp_path, n=1)
+    w.write_ledger([w.good_slot(0, "PENDING_SEND")])
+    w.write_lane_result([w.lane_child(0)], simulate=False)
+    req = w.job_dir / "batch_request.json"
+    if break_request == "missing":
+        req.unlink()
+    else:
+        req.write_text(req.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    jk = w.job["job_key"]
+    before, events, job = _frozen(w), w.store.events(job_key=jk), w.store.find_job(jk)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and out["changed"] is False, out
+    assert "batch_request.json" in out["reason"]
+    assert _frozen(w) == before and w.store.events(job_key=jk) == events and w.store.find_job(jk) == job
+    assert w.child_row(0)["final"] == 0 and w.child_row(0)["phase"] == "PREPARING" and _audit_rows(w) == []
+    normal = intake(w)                                         # normal intake keeps the writing ambiguous branch
+    assert normal["state"] == "AMBIGUOUS", normal
+    assert "REQUEST_MODIFIED_OR_MISSING" in {r for _s, r in states(w).values()}
+
+
+def test_reconcile_is_idempotent_a_second_run_changes_nothing(tmp_path):
+    w = _d2_world(tmp_path)
+    assert intake(w, reconcile_prepared=True)["state"] == "REGISTERED"
+    before = _frozen(w)
+    again = intake(w, reconcile_prepared=True)
+    assert not again["ok"] and again["code"] == "RECONCILE_NOT_APPLICABLE", again
+    assert _frozen(w) == before and len(_audit_rows(w)) == 2
+
+
+def test_reconcile_refuses_a_partial_job_and_writes_nothing(tmp_path):
+    w = make_world(tmp_path, n=2)
+    a0 = w.good_slot(0, "PENDING_SEND")                       # slot 0 is an exact RESULT, slot 1 never produced a clip
+    w.write_ledger([a0, w.attempt(1, "PENDING_SEND")])
+    w.write_lane_result([w.lane_child(0), w.lane_child(1, "FAILED_TERMINAL")])
+    assert intake(w)["state"] == "AMBIGUOUS"
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] in ("RECONCILE_REFUSED", "RECONCILE_NOT_APPLICABLE"), out
+    assert _frozen(w) == before and take_files(w) == []
+    assert w.store.find_job(w.job["job_key"])["state"] == "AMBIGUOUS"
+
+
+def test_reconcile_refuses_ambiguous_custody(tmp_path):
+    w = make_world(tmp_path, n=1)
+    w.write_ledger([w.good_slot(0, "PENDING_SEND")])
+    w.write_lane_result([w.lane_child(0, "AMBIGUOUS", reason="LANE_UNSURE")])
+    assert intake(w)["state"] == "AMBIGUOUS"
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"].startswith("RECONCILE_"), out
+    assert _frozen(w) == before and _audit_rows(w) == []
+
+
+def test_reconcile_refuses_when_a_slot_carries_an_ineligible_mark(tmp_path):
+    w = _d2_world(tmp_path, n=1)                               # the mark lives in the job-dir ledger
+    (w.job_dir / "unconfirmed_submissions.json").write_text(json.dumps({"entries": [
+        {"slot_id": w.slot(0)["slot_id"], "ineligible_reason": "DESIGN_CHANGED"}]}), encoding="utf-8")
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert _frozen(w) == before and take_files(w) == [] and _audit_rows(w) == []
+
+
+@pytest.mark.parametrize("status", ["UNCONFIRMED", "RESOLVED", "FAILED_TERMINAL"])
+def test_reconcile_requires_the_film_ledger_attempt_to_be_pending_send(tmp_path, status):
+    w = _d2_world(tmp_path, n=1, status="PENDING_SEND")
+    ledger = w.read_ledger()
+    ledger["entries"][0]["attempts"][0]["status"] = status
+    (w.muse / "film_send_ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert _frozen(w) == before and _audit_rows(w) == []
+
+
+def test_reconcile_does_nothing_for_a_job_that_is_not_held_for_preparing(tmp_path):
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    assert intake(w)["state"] == "REGISTERED"
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE", out
+    assert _frozen(w) == before and _audit_rows(w) == []
+
+
+def test_reconcile_refuses_a_broker_child_that_already_left_preparing(tmp_path):
+    w = make_world(tmp_path, n=1)
+    assert w.check(0)["go"]                                    # SUBMITTING, not PREPARING: not the D2 shape
+    w.write_ledger([w.good_slot(0, "PENDING_SEND")])
+    w.write_lane_result([w.lane_child(0)], simulate=False)
+    out = intake(w, reconcile_prepared=True)                   # first intake of an ADMITTED job under the flag
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert w.child_row(0)["final"] == 0 and _audit_rows(w) == [] and take_files(w) == []
+
+
+def test_reconcile_on_a_never_decided_job_registers_it_too(tmp_path):
+    w = _d2_world(tmp_path, n=1, decide=False)                 # still ADMITTED: the flag works on the first intake too
+    out = intake(w, reconcile_prepared=True)
+    assert out["ok"] and out["state"] == "REGISTERED", out
+    assert len(_audit_rows(w)) == 1 and w.child_row(0)["final"] == 1
+
+
+def test_post_commit_refuses_to_close_a_preparing_child_without_reconcile_evidence(tmp_path):
+    w = make_world(tmp_path, n=1)
+    w.write_ledger([w.good_slot(0, "PENDING_SEND")])
+    w.write_lane_result([w.lane_child(0)])
+    assert intake(w)["state"] == "AMBIGUOUS"
+    jk = w.job["job_key"]
+    with w.store.transaction() as conn:                        # forge a REGISTERED child with no reconcile evidence
+        conn.execute("UPDATE children SET state='REGISTERED', clip_sha256=? WHERE job_key=?",
+                     (_sha_of(w.clips["shot_01"]), jk))
+        conn.execute("UPDATE jobs SET state='REGISTERED', broker_settled=0 WHERE job_key=?", (jk,))
+    intake(w)                                                  # decided job: only the post-commit steps run
+    assert w.child_row(0)["final"] == 0 and _audit_rows(w) == []
+    assert "BROKER_SETTLE_FAILED" in alarm_codes(w)
+    assert w.store.find_job(jk)["broker_settled"] == 0
+

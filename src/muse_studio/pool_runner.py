@@ -17,19 +17,21 @@ _runtime_bootstrap.require_data_marker()  # exit 7 RUNTIME_DATA_NOT_MIGRATED bef
 
 import argparse
 import json
+import os
+import re
 import sys
 from pathlib import Path
 from typing import List, Optional, Set
 
 try:
-    from .core import send_halt
+    from .core import allocator_claim, lane_producer, send_halt
     from .core.account_manager import AccountManager
     from .core.autoprod_orchestrator import SessionConflictError
     from .core.config import ACCOUNTS_FILE, PROFILES_DIR
     from .core.lane_leases import LaneContext, LeaseRegistry, default_leases_path, read_lane_file, real_leases_path
     from .core.parallel_pool_engine import ParallelPoolEngine
 except ImportError:
-    from core import send_halt
+    from core import allocator_claim, lane_producer, send_halt
     from core.account_manager import AccountManager
     from core.autoprod_orchestrator import SessionConflictError
     from core.config import ACCOUNTS_FILE, PROFILES_DIR
@@ -55,6 +57,14 @@ def _add_common_pool_args(p: argparse.ArgumentParser) -> None:
         default=None,
         help="Lane id: chỉ dùng tài khoản lane này đang giữ lease (mặc định lấy từ <project_dir>/lane.json nếu đang open)",
     )
+
+
+def _add_lane_args(p: argparse.ArgumentParser) -> None:
+    """AFP/Muse lane mode (contract afp-muse-lane/1). The lease token is NEVER an argument: it arrives on stdin."""
+    p.add_argument("--batch-request", default=None, metavar="PATH",
+                   help="Lane mode: the AFP batch_request.json (the lease token is read once from stdin)")
+    p.add_argument("--film-project", default=None, metavar="DIR", help="Lane mode: the AFP film project directory")
+    p.add_argument("--account", default=None, metavar="ID", help="Lane mode: the one account leased to this run")
 
 
 def _parse_csv_set(raw: str) -> Set[str]:
@@ -121,6 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Release the unconfirmed sends of one keyframe id (repeatable); same check on Muse first",
     )
     p_kf.add_argument("--no-ui-sync", action="store_true")
+    _add_lane_args(p_kf)
     _add_common_pool_args(p_kf)
 
     p_vid = sub.add_parser("videos", help="Sản xuất video hàng đợi động trên N tài khoản (N x 6 shots song song)")
@@ -151,7 +162,24 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Remove the machine-wide Muse halt (muse_halt.json, left by a CAPTCHA / verification "
                             "page) after clearing it on Muse")
     p_vid.add_argument("--no-ui-sync", action="store_true")
+    p_vid.add_argument("--ui-sync", action="store_true",
+                       help="Explicit UI project sync (the default outside lane mode; refused in lane mode)")
+    _add_lane_args(p_vid)
     _add_common_pool_args(p_vid)
+
+    p_rc = sub.add_parser(
+        "reclassify",
+        help="Lane job dir: recompute lane_result.json from the files on disk (no network, no send); the previous "
+             "result is kept as lane_result.prev-<utc>.json",
+    )
+    p_rc.add_argument("job_dir")
+
+    p_rj = sub.add_parser(
+        "rejudge-marks",
+        help="Lane job dir: clear DESIGN_CHANGED marks the live design no longer justifies (fingerprint matches); "
+             "ledger and result are kept as *.prev-<utc>.json first (no network, no send)",
+    )
+    p_rj.add_argument("job_dir")
 
     return parser
 
@@ -161,9 +189,11 @@ HALTED_EXIT_CODE = 4
 
 def _halt_publication(res) -> None:
     """Before exit 4: finish a pending locked publication (backoff, bounded window) and report its outcome
-    (PUBLISHED / PENDING / HALT_PENDING_UNWRITTEN; ALREADY_HALTED when another run or process published it)."""
+    (PUBLISHED / HALT_PUBLICATION_PENDING / HALT_PENDING_UNWRITTEN; ALREADY_HALTED when another run or process
+    published it) plus the broker halt call's outcome (`broker_halt`: None / OK / BROKER_HALT_FAILED)."""
     if res.get("status") == "HALTED":
         res["halt_publication"] = send_halt.finish_publication() or "ALREADY_HALTED"
+        res["broker_halt"] = send_halt.broker_halt()
 
 
 INTEGRITY_EXIT_CODE = 5
@@ -182,10 +212,123 @@ def _halted_exit(res) -> int:
     return HALTED_EXIT_CODE
 
 
+def _refuse_lane(code: str, reason: str, exit_code: int = 1) -> int:
+    print(json.dumps({"status": "REFUSED", "code": code, "reason": reason}, indent=2, ensure_ascii=False))
+    return exit_code
+
+
+def _main_lane(args: argparse.Namespace, given: List[str]) -> int:
+    """`videos --batch-request ... --film-project ... --account ...`: one AFP batch on one leased account.
+
+    The lease token is read once from stdin and kept in memory only; it never reaches argv, env, logs or files."""
+    if args.subcommand != "videos":
+        return _refuse_lane("LANE_VIDEOS_ONLY", f"--{given[0].replace('_', '-')} is only valid for 'videos'")
+    missing = [f"--{f.replace('_', '-')}" for f in ("batch_request", "film_project", "account")
+               if not getattr(args, f, None)]
+    if missing:
+        return _refuse_lane("LANE_ARGS_INCOMPLETE", "lane mode needs " + ", ".join(missing))
+    bad = lane_producer.lane_flag_problem(args)
+    if bad:
+        return _refuse_lane("LANE_FLAG_REFUSED", f"{bad} is not valid in lane mode (one account, no failover)")
+    try:
+        token = lane_producer.read_token_stdin()
+    except lane_producer.LaneRefusal as r:
+        return _refuse_lane(r.code, r.reason, r.exit_code)
+    # Lane mode: never a UI sync, no Muse lease registry; the broker lease is the only authority.
+    args.no_ui_sync = True
+    args.lane = None
+    storage_f = Path(args.accounts_file) if getattr(args, "accounts_file", None) else ACCOUNTS_FILE
+    profiles_d = Path(args.profiles_dir) if getattr(args, "profiles_dir", None) else PROFILES_DIR
+    engine = ParallelPoolEngine(account_manager=AccountManager(storage_file=storage_f, profiles_dir=profiles_d),
+                                sync_ui=False, lane=None)
+    # A lane process is not "standalone": without an id send_halt never calls the AFP broker for a halt it published.
+    send_halt.set_lane_id("lane-" + re.sub(r"[^A-Za-z0-9_.-]", "_", str(args.account))[:64])
+    try:
+        res, code = lane_producer.run_lane_videos(engine, args, token)
+    except lane_producer.LaneRefusal as r:
+        return _refuse_lane(r.code, r.reason, r.exit_code)
+    print(json.dumps(lane_producer.scrub(res, [token.reveal()]), indent=2, ensure_ascii=False))
+    if code == lane_producer.EXIT_HALTED:
+        print(send_halt.halted_line(res.get("halted")), file=sys.stderr)
+    elif code == lane_producer.EXIT_INTEGRITY:
+        print("[!] INTEGRITY_UNPERSISTED: the batch is AMBIGUOUS; reconcile by hand.", file=sys.stderr)
+    return code
+
+
+def _main_reclassify(args: argparse.Namespace) -> int:
+    """`reclassify <job_dir>`: offline recompute of a finished lane job's result. No account, no token, no bridge."""
+    try:
+        out = lane_producer.reclassify_job(Path(args.job_dir))
+    except lane_producer.LaneRefusal as r:
+        return _refuse_lane(r.code, r.reason, r.exit_code)
+    print(json.dumps({"status": "RECLASSIFIED" if out["changed"] else "UNCHANGED", **out}, indent=2,
+                     ensure_ascii=False))
+    return 0
+
+
+def _main_rejudge_marks(args: argparse.Namespace) -> int:
+    """`rejudge-marks <job_dir>`: offline audited clearing of false DESIGN_CHANGED marks. No account, token or bridge."""
+    try:
+        out = lane_producer.rejudge_design_marks(Path(args.job_dir))
+    except lane_producer.LaneRefusal as r:
+        return _refuse_lane(r.code, r.reason, r.exit_code)
+    print(json.dumps({"status": "REJUDGED" if out["changed"] else "UNCHANGED", **out}, indent=2,
+                     ensure_ascii=False))
+    return 0
+
+
+def _allocator_guard(args: argparse.Namespace, lane_mode: bool) -> Optional[int]:
+    """Allocator single mode (contract section 11): one plain read of the AFP claim, before any write or browser start.
+
+    Lane mode needs the claim to say afp-broker; standalone real sends refuse while it does (or when it is unreadable).
+    --simulate and the read-only capacity probe (no --verify-unchecked login) are never refused."""
+    if getattr(args, "simulate", False):
+        return None
+    if lane_mode:
+        try:
+            allocator_claim.require_broker_owner()
+        except allocator_claim.AllocatorRefused as r:
+            return _refuse_lane(r.code, str(r))
+        return None
+    if args.subcommand == "capacity" and not getattr(args, "verify_unchecked", False):
+        return None
+    code = allocator_claim.allocator_refusal(False)
+    if code:
+        return _refuse_lane(code, "refused by the AFP allocator claim (allocator_owner.json); nothing was written")
+    return None
+
+
+def _lane_mode_standalone_guard(args: argparse.Namespace) -> Optional[int]:
+    """Runtime lane mode (STUDIO_LANE_MODE=1): a send without lane flags would skip the broker CHECK_GO. Refuse it.
+
+    Mirrors the _allocator_guard exemptions: --simulate and the read-only capacity probe are never refused."""
+    if os.environ.get("STUDIO_LANE_MODE") != "1" or getattr(args, "simulate", False):
+        return None
+    if args.subcommand == "capacity" and not getattr(args, "verify_unchecked", False):
+        return None
+    return _refuse_lane("LANE_MODE_STANDALONE_REFUSED",
+                        "in runtime lane mode Muse sends only through the AFP lane (videos --batch-request "
+                        "--film-project --account); nothing was written")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _runtime_bootstrap.recheck_import_origins()  # after all imports, before the first account is read
+    if args.subcommand == "reclassify":
+        return _main_reclassify(args)
+    if args.subcommand == "rejudge-marks":
+        return _main_rejudge_marks(args)
+    lane_flags = [f for f in ("batch_request", "film_project", "account") if getattr(args, f, None)]
+    if not lane_flags:
+        blocked = _lane_mode_standalone_guard(args)
+        if blocked is not None:
+            return blocked
+    blocked = _allocator_guard(args, bool(lane_flags))
+    if blocked is not None:
+        return blocked
+    if lane_flags:
+        return _main_lane(args, lane_flags)
     engine = _build_engine(args)
     if getattr(engine, "lane", None) is not None:
         send_halt.set_lane_id(engine.lane.lane_id)

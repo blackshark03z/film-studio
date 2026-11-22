@@ -30,6 +30,14 @@ def _emit(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
+def _muse_clear_halt() -> tuple[bool, str]:
+    """``(ok, detail)``: clear the Muse halt through Muse's own ``clear-halt`` command in a child process (injectable:
+    tests replace this function; it never runs a real child under test)."""
+    from film_pipeline.agentic.lane_intake import run_muse_clear_halt
+
+    return run_muse_clear_halt()
+
+
 def _generators(args):
     """The generator input of titles / versions / deliver: the --generators text, or the records of --generators-file."""
     if args.generators_file is None:
@@ -186,11 +194,32 @@ def _lease_token(args: argparse.Namespace) -> tuple[str, str]:
     return token.strip(), ""
 
 
+def _lane_record_attempt(args: argparse.Namespace) -> int:
+    """``afp-film lane record-attempt``: one JSON object on stdin (lane_ledger.py documents it), one JSON object out.
+    Exit 0 recorded, 2 usage, 3 every refusal or error. Takes no token and no other option."""
+    from film_pipeline.agentic import lane_ledger as LL
+    if args.spec or args.job:
+        out = {"ok": False, "code": "USAGE", "reason": "record-attempt takes only the JSON payload on stdin"}
+    else:
+        try:
+            raw = json.loads(sys.stdin.read())
+        except ValueError:
+            out = {"ok": False, "code": "USAGE", "reason": "stdin must be one JSON object (the input is not shown)"}
+        else:
+            out = LL.record_attempts(raw)
+    _emit(out)
+    if out.get("ok"):
+        return 0
+    return 2 if out.get("code") == "USAGE" else 3
+
+
 def _lane(args: argparse.Namespace) -> int:
     """``afp-film lane``: S2-lite jobs and intake, synchronous. Exit 0 ok, 1 needs attention, 2 usage, 3 refused/error."""
     import sqlite3
     from film_pipeline.agentic import lane_intake as LI
     from film_pipeline.agentic import lane_jobs as LJ
+    if args.verb == "record-attempt":   # the lane's locked check-and-record: no job store, no token, no broker call
+        return _lane_record_attempt(args)
     try:
         store = LJ.JobStore(args.jobs_db)
         if args.verb == "prepare":
@@ -208,7 +237,8 @@ def _lane(args: argparse.Namespace) -> int:
         elif args.verb == "intake":
             out = LI.intake_job(args.job, store=store, broker_db=args.broker_db, lane_exit_code=args.lane_exit_code,
                                 settle_broker=not args.no_broker_settle, settle_unsent=not args.no_settle_not_sent,
-                                run_muse_steps=not args.no_muse_steps)
+                                run_muse_steps=not args.no_muse_steps,
+                                reconcile_prepared=args.reconcile_prepared)
         else:
             job = store.find_job(args.job)
             out = {"ok": False, "code": "NOT_FOUND", "reason": f"no job {args.job!r}"} if job is None else {
@@ -678,8 +708,11 @@ def main(argv: list[str] | None = None) -> int:
                     "everything else AMBIGUOUS (held). Copies accepted clips into the film package, quarantines integrity "
                     "failures (never deletes), updates the film ledger attempts, writes event rows in the same "
                     "transaction as each state change. Idempotent.\n"
-                    "status --job KEY_OR_DIR: the job, its children and events.")
-    ln.add_argument("verb", choices=["prepare", "intake", "status"])
+                    "status --job KEY_OR_DIR: the job, its children and events.\n"
+                    "record-attempt (JSON payload on stdin, no token): the lane's one locked check-and-record of a whole "
+                    "batch in the film ledger before Enter (contract section 5), all slots or none; refuses with "
+                    "FILM_LEDGER_UNREADABLE, BLOCKED_BY_FILM_LEDGER, TAKE_IDENTITY_EXISTS or REBIND_REFUSED (exit 3).")
+    ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt"])
     ln.add_argument("--spec", type=Path, help="prepare: the batch spec (JSON)")
     ln.add_argument("--job", default="", help="intake/status: the job_key or the 12-hex job_dir")
     ln.add_argument("--jobs-db", type=Path, help="job database (default: <state dir>/studio_jobs.sqlite3)")
@@ -692,6 +725,10 @@ def main(argv: list[str] | None = None) -> int:
     ln.add_argument("--no-muse-steps", action="store_true",
                     help="intake: do not run qc-audit / the UI projection (they stay PENDING and block 'ok' until a "
                          "later intake runs them)")
+    ln.add_argument("--reconcile-prepared", action="store_true",
+                    help="intake: audited release of a job sent before the lane consulted the broker (D2): registers "
+                         "the exact RESULTs whose broker child is still PREPARING and settles them RECONCILE_RESULT; "
+                         "refuses (job stays held) unless EVERY child is an exact RESULT with a PENDING_SEND attempt")
     ht =actions.add_parser("halt", help="machine-wide production halt (any Flow account warning stops ALL sending): "
                                           "status | set --reason | clear --by human:ID|agent:ID --reason [--include-pending]")
     ht.add_argument("verb", choices=["status", "set", "clear"])
@@ -893,12 +930,27 @@ def _run(args, rest, parser) -> int:
                         return 1
                     _emit({"ok": True, "halted": True, "halt": halt_mod.set_halt(args.reason, source="cli")})
                     return 0
-                _emit({"ok": True, "halted": False, "cleared": halt_mod.clear_halt(
-                    args.by, args.reason, include_pending=args.include_pending)})
-                return 0
+                cleared = halt_mod.clear_halt(args.by, args.reason, include_pending=args.include_pending)
             except (ValueError, RuntimeError) as exc:
                 _emit({"ok": False, "error": str(exc)})
                 return 1
+            out = {"ok": True, "halted": False, "cleared": cleared}
+            # contract s11 'Clearing': the AFP halt is cleared (its locks are released); now the Muse halt, by Muse code
+            # in a child process (the Muse writer lock is Muse's to take). A failed Muse clear is the safe side: non-zero.
+            try:
+                muse_configured = halt_mod.muse_halt_path() is not None
+                muse_ok, muse_detail = _muse_clear_halt() if muse_configured else (True, "")
+            except Exception as exc:  # noqa: BLE001 - never a crash: the Muse halt is reported as still set
+                muse_configured, muse_ok, muse_detail = True, False, f"{type(exc).__name__}: {exc}"[:200]
+            if muse_configured:
+                out["muse_cleared"] = bool(muse_ok)
+                if not muse_ok:
+                    out["ok"] = False
+                    out["muse_error"] = (f"the Muse halt is STILL SET: {muse_detail}")[:300]
+                    _emit(out)
+                    return 1
+            _emit(out)
+            return 0
         if args.action == "accounts":
             return _accounts(args)
         if args.action == "broker":

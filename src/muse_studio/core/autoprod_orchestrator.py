@@ -24,6 +24,8 @@ try:
     from .account_manager import AccountManager
     from .batch_packager import BatchPackager, ShotItem, compute_sha256
     from .data_dir import require_test_owned
+    from .design_check import render_fingerprint
+    from .film_ledger_lock import film_ledger_lock
     from .film_qc_engine import FilmQCEngine
     from .headless_muse_client import BlockedException, HeadlessMuseClient
     from .lane_leases import LeaseRegistry
@@ -37,6 +39,8 @@ except ImportError:
     from core.account_manager import AccountManager
     from core.batch_packager import BatchPackager, ShotItem, compute_sha256
     from core.data_dir import require_test_owned
+    from core.design_check import render_fingerprint
+    from core.film_ledger_lock import film_ledger_lock
     from core.film_qc_engine import FilmQCEngine
     from core.headless_muse_client import BlockedException, HeadlessMuseClient
     from core.lane_leases import LeaseRegistry
@@ -60,6 +64,14 @@ def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def _write_design_manifest(path: Path, manifest: Dict[str, Any]) -> None:
+    """Write ``shots_manifest.json`` (a DESIGN file) under the film-ledger lock (lane contract §10 #6): the lock is taken
+    for the write itself, innermost, and the lock file lives in the manifest's own film directory."""
+    path = Path(path)
+    with film_ledger_lock(path.parent):
+        _write_json_atomic(path, manifest)
+
+
 def _accepts_kw(fn: Any, name: str) -> bool:
     try:
         params = inspect.signature(fn).parameters
@@ -78,18 +90,7 @@ def _pool_ledger():
 
 
 def _render_fingerprint(shot: Dict[str, Any], simulate: bool) -> str:
-    def file_hash(raw):
-        return compute_sha256(Path(raw)) if raw and Path(raw).is_file() else None
-
-    payload = {
-        name: shot.get(name) for name in ("compiled_prompt", "duration_s", "audio_mode", "dialogue", "speaker")
-    }
-    payload.update(
-        first_frame=file_hash(shot.get("first_frame_path")),
-        extra_refs=[digest for raw in shot.get("extra_refs") or [] if (digest := file_hash(raw))],
-        simulate=simulate,
-    )
-    return compute_sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    return render_fingerprint(shot, simulate)  # one definition, shared with lane intake's design check (design_check.py)
 
 
 def _clip_currently_excluded(raw: Any, qc_rec: Any = None) -> bool:
@@ -747,7 +748,7 @@ class AutoprodOrchestrator:
                 # Closed-Loop Self-Heal: Tự chữa prompt cho các shot trượt QC trước khi bước sang vòng kế tiếp
                 if round_defects and round_num < max_rounds:
                     rep_summary = PromptRepairAgent.repair_manifest_shots(manifest, round_defects)
-                    _write_json_atomic(manifest_path, manifest)
+                    _write_design_manifest(manifest_path, manifest)
                     shots_by_id = {s["shot_id"]: s for s in manifest["shots"]}
                     repair_logs.append({"round": round_num, **rep_summary})
 

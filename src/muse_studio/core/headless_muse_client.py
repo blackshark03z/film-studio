@@ -49,6 +49,10 @@ class SessionInvalidException(HeadlessMuseException):
     pass
 
 
+class NeedsLoginException(SessionInvalidException):
+    """The account needs an interactive/automatic login and this client was told it must not do one (lane mode)."""
+
+
 class GenerationFailedException(HeadlessMuseException):
     pass
 
@@ -94,7 +98,15 @@ async def pre_submit_gate(page: Any, account_id: str, lease_guard: Optional[Call
        and published as a machine-wide halt before raising). A page that cannot be probed is not submitted.
     2. Synchronously from here to the keystroke: the in-memory stop and the machine-wide stop signals (read under the
        halt-file lock), then the lease. Any of them refuses: the batch was never sent.
+    3. Runtime lane mode (STUDIO_LANE_MODE=1): only a broker-backed ``BrokerLeaseGuard`` may open the Enter; a missing
+       guard or a plain callable would skip the broker CHECK_GO, so it is refused before anything else. Simulated
+       sends never reach this gate.
     """
+    if os.environ.get("STUDIO_LANE_MODE") == "1":
+        from muse_studio.core.lane_producer import BrokerLeaseGuard
+        if not isinstance(lease_guard, BrokerLeaseGuard):
+            raise LeaseLostException(f"LANE_MODE_STANDALONE_REFUSED: no broker lease_guard for {account_id} in "
+                                     "runtime lane mode; batch not sent")
     try:
         probe = await page.evaluate(CHALLENGE_PROBE_JS)
     except Exception as exc:
@@ -136,6 +148,9 @@ class HeadlessMuseClient:
         self.account_manager = account_manager
         self.muse_url = muse_url
         self._keep_warm: bool = False
+        # Lane mode (AFP_MUSE_LANE_CONTRACT section 11) sets this False: no implicit login, no OTP fallback, an expired
+        # session raises NeedsLoginException before anything is typed or sent. Standalone use keeps the default.
+        self.allow_auto_login: bool = True
         self._warm_sessions: Dict[str, Tuple[Any, BrowserContext, Page]] = {}
 
     def enable_warm_pool(self, enabled: bool = True) -> None:
@@ -189,6 +204,8 @@ class HeadlessMuseClient:
         if not acc:
             raise SessionInvalidException(f"Không tìm thấy tài khoản {account_id}")
         if acc.get("status") != "READY":
+            if not self.allow_auto_login:
+                raise NeedsLoginException(f"NEEDS_LOGIN: account {account_id} is not READY and lane mode never logs in")
             await self._evict_warm_session(account_id)
             res = await asyncio.to_thread(self.account_manager.auto_login_and_verify, account_id, self.muse_url)
             if res.get("status") == "BLOCKED":
@@ -365,6 +382,9 @@ class HeadlessMuseClient:
                     await self._check_page_errors(page, account_id)
 
                     if not await self._is_chat_ready(page):
+                        if not self.allow_auto_login:
+                            raise NeedsLoginException(
+                                f"NEEDS_LOGIN: session of {account_id} expired and lane mode never logs in")
                         await context.close()
                         context = None
                         res = await asyncio.to_thread(self.account_manager.auto_login_and_verify, account_id, self.muse_url)
@@ -652,17 +672,23 @@ class HeadlessMuseClient:
             receipt_shots = []
             with zipfile.ZipFile(result_zip, "w", zipfile.ZIP_DEFLATED) as zf:
                 for idx, sh in enumerate(shots, start=1):
-                    slot_id = f"shot_{idx:02d}"
+                    slot_id = sh.slot_id or f"shot_{idx:02d}"
                     mp4_p = tdp / f"{slot_id}.mp4"
                     VideoProcessor.create_synthetic_test_clip(mp4_p, duration_s=min(4.0, sh.duration_s), text=sh.shot_id)
                     raw = mp4_p.read_bytes()
                     zf.writestr(f"{slot_id}.mp4", raw)
-                    receipt_shots.append({
+                    entry = {
                         "slot_id": slot_id,
                         "shot_id": sh.shot_id,
                         "output_file": f"{slot_id}.mp4",
                         "bytes": len(raw),
                         "sha256": compute_sha256(raw),
                         "status": "ok",
-                    })
+                    }
+                    if sh.request_id:
+                        # Lane mode: the slot receipt carries the full identity (batch + slot + request).
+                        entry["request_id"] = sh.request_id
+                        zf.writestr(f"{slot_id}_receipt.json", json.dumps(
+                            {"batch_id": batch_id, **entry}, indent=2))
+                    receipt_shots.append(entry)
                 zf.writestr("batch_receipt.json", json.dumps({"batch_id": batch_id, "shots": receipt_shots, "failed_shots": []}, indent=2))
