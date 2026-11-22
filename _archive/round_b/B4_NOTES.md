@@ -1,26 +1,43 @@
 # B4 notes (halt bridge) - executor wt-round-b4, branch studio/round-b4, base a56cb130
 
 ## Step
-B4 Halt bridge, just started. Nothing implemented yet (analysis only).
+B4 DONE (code + both test files green). Only the final commit of this notes file/tests and the report remain.
 
-## Real halt sha256 (never touched by tests)
-before: d96b396e6f9ede3ebf6bc2abbca01b92a7b6a1224931d896ae99b46041d947af (measured at start, %LOCALAPPDATA%\FilmStudio\muse-data\muse_halt.json)
-after: not measured yet
+## Real halt sha256 (never read/written by tests; hashed only)
+before: d96b396e6f9ede3ebf6bc2abbca01b92a7b6a1224931d896ae99b46041d947af
+after:  d96b396e6f9ede3ebf6bc2abbca01b92a7b6a1224931d896ae99b46041d947af (equal)
 
-## Done
-- Baseline: 206 existing tests green (test_stop_all_r14/r15, test_broker_bridge, test_s2_lite_intake, test_broker_lane_contract, test_production_halt).
+## Done (shas)
+- 0a5e08ff notes only; 7fb80e00 single halt_publication name set + broker halt notify; a4523bc8 Muse-side tests (16)
+- final WIP commit: AFP-side tests tests/test_round_b_halt.py (11) + this file
 
-## Findings that drive the work
-- send_halt.py (src/muse_studio/core): _PUBLICATION "PENDING" at ~:45, :308, :338 -> rename to HALT_PUBLICATION_PENDING.
-- lane_intake.py: matcher "PENDING" at :935, :961 (+ docstring :22) -> HALT_PUBLICATION_PENDING.
-- Tests naming PENDING publication: src/muse_studio/tests/test_stop_all_r15.py:540 (status == "PENDING"). Docs: contract s7.4/s11, commands.md:98.
-- Broker `halt` already exists in broker_bridge.py (halt verb); no change needed so far -> do not touch broker_bridge.py.
-- Wiring needed (files not mine): pool_runner.py/_halt_publication + cli.py (login block path, cmd_run_pool): after finish_publication, call bridge halt; failure/UNCERTAIN -> exit 4 with halt_broker status.
-- clear --include-pending already implemented in film_pipeline/production/halt.py (clear_halt); unreadable halt_pending dir already refuses in both AFP stop_signals and Muse _read_machine_signals.
+## Test counts (PYTHONPATH=<wt>/src, -p no:cacheprovider)
+tests/test_round_b_halt.py 11 | src/muse_studio/tests/test_round_b_halt_muse.py 16 | test_blocked_halt 17 |
+test_stop_all_r14 17 | test_stop_all_r15 43 | test_broker_bridge 26 | tests/test_s2_lite_intake 63 |
+tests/test_broker_lane_contract 41 | tests/test_production_halt 16. All green, no xfail.
 
-## Next action
-1. Add send_halt.bridge_halt() (no Muse lock held) + rename PENDING; update intake matcher + tests in ONE commit.
-2. Tests: tests/test_round_b_halt.py, src/muse_studio/tests/test_round_b_halt_muse.py.
+## Contract decisions
+- One name set halt_publication = {PUBLISHED, HALT_PUBLICATION_PENDING, HALT_PENDING_UNWRITTEN}; renamed in send_halt,
+  lane_intake, test_stop_all_r15, contract doc, commands.md in one commit; no dual-name fallback.
+- Broker `halt(provider="muse", kind="CAPTCHA")` is called by send_halt.notify_broker only: lane mode only, only after
+  _PUBLICATION == PUBLISHED, no lock held, idempotent once OK. Failure/UNCERTAIN -> broker_halt()=="BROKER_HALT_FAILED";
+  the lane still exits 4 and intake sets the AFP halt.
+- Lock: Muse writer lock stays muse_halt.json.lock (M3 data migration depends on it). New send_halt.halt_file_lock takes
+  Muse lock then AFP production_halt.json.lock (the contract's shared lock; skipped if same path) under one deadline.
+- Marker fix: mkdir failure -> False (UNWRITTEN); a regular file named halt_pending is not a marker.
+- lane_intake: HALT_PENDING_UNWRITTEN and HALT_PUBLICATION_PENDING set the AFP halt and raise ALARM state MUSE_<name>.
+- halt.clear_halt(include_pending) and unreadable halt_pending refusal were already correct; covered by tests.
 
-## Open defects / xfails / wiring-needed
-none yet
+## Wiring needed (files not mine, no xfail rows needed - behaviour is tested through send_halt/pool_runner.main)
+1. src/muse_studio/pool_runner.py `_halt_publication` (~:161) and src/muse_studio/cli.py ~:1189 (cmd_run_pool): after
+   finish_publication also set `res["broker_halt"] = send_halt.broker_halt()` and include it in the printed JSON keys.
+   (finish_publication already performs the bridge call itself, so exit 4 behaviour is already right.)
+   Also pool_runner docstring still says "PENDING": should read HALT_PUBLICATION_PENDING.
+2. Muse never writes lane_result.json (no non-test writer found). Whichever file produces it (lane.py / pool_runner) must
+   copy `halt_publication` and `broker_halt` from `res`; intake reads halt_publication from it.
+3. Contract doc docs/muse/AFP_MUSE_LANE_CONTRACT.md s11: state the lock order (Muse lock then AFP halt lock) and the
+   HALT_PENDING_UNWRITTEN intake behaviour (not edited here, owner of the doc is A4).
+
+## Open defects
+- tests/test_m3_data_migrate.py: 46 failures, environmental (lock-holder child runs `python -I`, muse_studio not
+  installed in this worktree); not caused by B4, not in the required set.
