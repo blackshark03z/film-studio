@@ -1,3 +1,18 @@
+# 2026-11-23 — coordinator moved again (5-hour limit); F1-F4 in review
+
+- The coordinator `local_051e2b1f` and rb-pilot `local_68cd163e` hit the limit after F4. New coordinator = this
+  session (account switch). rb-pilot had committed F2 0a4ec4eb, F3 55c40b31, F4 04e114f8 on `studio/round-b`
+  (`wt-round-b` clean). B5 9e40392d still unmerged (round-b5).
+- Coordinator review of F3 (D2): the lane path always builds a `BrokerGate`; real mode refuses without gate or
+  lease_guard; the gate checks once (a second call returns False); Enter only after check OK + Muse gate re-read;
+  post-Enter children marked AMBIGUOUS, intake owns finals. F4 reconcile is all-or-nothing, re-checked under the
+  film + film-ledger locks. No finding.
+- Targeted suite on 04e114f8 (7 files: lane_broker_gate, lane_reclassify, round_a_lane_muse, broker_reconcile_audit,
+  s2_lite_cli/intake/prepare): 271 passed. Command:
+  `PYTHONPATH=<wt-round-b>/src D:/m3tmp_s6b/venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp <tmp> <files>`
+- Codex round 1 on `0bcbe2ec..04e114f8` running (the reviewer needs POLICY_REF f6f98d78 in the prompt, or it stops).
+- Next: Codex verdict → fixes if High → merge B5 → tag -6 → reconcile 5b7651c5547e → creative review S15/S16/S20.
+
 # 2026-11-22 (night) — coordinator moved; executors restarted after the 5-hour limit
 
 - At ~22:15 the coordinator `local_f2b7d582` and executors `local_edb65856` / `local_f32725f9` all hit the 5-hour
