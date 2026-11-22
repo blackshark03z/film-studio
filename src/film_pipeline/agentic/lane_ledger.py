@@ -1,8 +1,8 @@
 """The film send ledger (lane contract §5, §8): ``<muse film>/film_send_ledger.json`` under the OS lock
 ``<muse film>/.film_ledger.lock``.
 
-The lane writes it (the PENDING_SEND record before Enter and its own updates); AFP intake only UPDATES attempts it finds
-there and never creates one (§5 "After the record"). Intake takes this lock for one short read-modify-replace and never
+The lane writes it (the PENDING_SEND record before Enter, through ``record_attempts`` = ``afp-film lane record-attempt``,
+and its own updates); AFP intake only UPDATES attempts it finds there and never creates one (§5 "After the record"). Intake takes this lock for one short read-modify-replace and never
 calls the broker while holding it (§6 lock order).
 
 File shape (the contract fixes the field names of an attempt, not the container; this is the shape intake reads, and a
@@ -140,3 +140,209 @@ def update_attempts(muse_film: Path | str, patches: dict[tuple[str, str, str], C
     if updated:
         atomic_json(ledger_path(muse_film), ledger)
     return {"updated": updated, "missing": missing, "changed": changed}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# `afp-film lane record-attempt` (Round B, A2): the lane's one locked check-and-record of a whole batch (contract §5).
+#
+# Payload (stdin, one JSON object; no token)::
+#
+#     {"muse_film": "<film dir that holds film_send_ledger.json>", "film_id", "wave_id", "batch_id", "account_id",
+#      "slots": [{"slot_id", "child_key", "shot_id", "shot_version": int, "take_index": int, "input_digest",
+#                 "request_id", "rebind_of": null | {"batch_id", "request_id"}}]}
+#
+# Result: ``{"ok": true, "code": "OK", "reason": "", "recorded": [{slot_id, request_id, shot_id, shot_version,
+# take_index}]}`` or ``{"ok": false, "code": <refusal>, "reason", "slot_id"?}``. Codes: USAGE (bad payload), ERROR (lock
+# busy or write failed), FILM_LEDGER_UNREADABLE, BLOCKED_BY_FILM_LEDGER, TAKE_IDENTITY_EXISTS, REBIND_REFUSED.
+# ---------------------------------------------------------------------------------------------------------------------
+RECORD_LOCK_TIMEOUT_S = 15.0   # below the Muse bridge's 20 s call timeout: a busy lock answers ERROR before it is killed
+
+_PAYLOAD_STR_FIELDS = ("film_id", "wave_id", "batch_id", "account_id")
+_SLOT_STR_FIELDS = ("slot_id", "child_key", "shot_id", "input_digest", "request_id")
+_SLOT_INT_FIELDS = ("shot_version", "take_index")
+
+
+class PayloadError(ValueError):
+    """The record-attempt payload is malformed (code USAGE; nothing was read or written)."""
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _text(obj: dict[str, Any], field: str, where: str) -> str:
+    value = obj.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise PayloadError(f"{where}{field} must be a non-empty string")
+    return value
+
+
+def normalize_record_payload(raw: Any) -> dict[str, Any]:
+    """Validate the payload strictly (unknown keys are refused, so a typo cannot silently drop a field). Raises
+    ``PayloadError``. Returns a normalized copy."""
+    if not isinstance(raw, dict):
+        raise PayloadError("the payload must be a JSON object")
+    extra = set(raw) - {"muse_film", *_PAYLOAD_STR_FIELDS, "slots"}
+    if extra:
+        raise PayloadError(f"unknown payload field(s): {sorted(extra)}")
+    out: dict[str, Any] = {f: _text(raw, f, "") for f in ("muse_film", *_PAYLOAD_STR_FIELDS)}
+    slots = raw.get("slots")
+    if not isinstance(slots, list) or not slots:
+        raise PayloadError("slots must be a non-empty list")
+    seen_slot: set[str] = set()
+    seen_identity: set[tuple[str, int, int]] = set()
+    norm: list[dict[str, Any]] = []
+    for i, slot in enumerate(slots):
+        where = f"slots[{i}]."
+        if not isinstance(slot, dict):
+            raise PayloadError(f"slots[{i}] must be an object")
+        extra = set(slot) - {*_SLOT_STR_FIELDS, *_SLOT_INT_FIELDS, "rebind_of"}
+        if extra:
+            raise PayloadError(f"{where}unknown field(s): {sorted(extra)}")
+        item: dict[str, Any] = {f: _text(slot, f, where) for f in _SLOT_STR_FIELDS}
+        for f in _SLOT_INT_FIELDS:
+            if not _is_int(slot.get(f)) or slot[f] < 0:
+                raise PayloadError(f"{where}{f} must be a non-negative integer")
+            item[f] = slot[f]
+        rebind = slot.get("rebind_of")
+        if rebind is not None:
+            if not isinstance(rebind, dict) or set(rebind) != {"batch_id", "request_id"}:
+                raise PayloadError(f"{where}rebind_of must be null or an object with batch_id and request_id")
+            rebind = {"batch_id": _text(rebind, "batch_id", where + "rebind_of."),
+                      "request_id": _text(rebind, "request_id", where + "rebind_of.")}
+        item["rebind_of"] = rebind
+        identity = (item["shot_id"], item["shot_version"], item["take_index"])
+        if item["slot_id"] in seen_slot:
+            raise PayloadError(f"{where}slot_id repeats inside the batch")
+        if identity in seen_identity:
+            raise PayloadError(f"{where}take identity repeats inside the batch")
+        seen_slot.add(item["slot_id"])
+        seen_identity.add(identity)
+        norm.append(item)
+    out["slots"] = norm
+    return out
+
+
+def _refusal(code: str, reason: str, slot_id: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {"ok": False, "code": code, "reason": reason}
+    if slot_id:
+        out["slot_id"] = slot_id
+    return out
+
+
+def _settled_not_sent(attempt: dict[str, Any]) -> bool:
+    return attempt.get("status") == "RESOLVED" and attempt.get("reason") == "NOT_SENT" and attempt.get("fenced") is True
+
+
+def _identity_of(attempt: dict[str, Any]) -> tuple[Any, Any, Any]:
+    return attempt.get("shot_id"), attempt.get("shot_version"), attempt.get("take_index")
+
+
+def _entry_identity(entry: dict[str, Any]) -> tuple[Any, Any, Any] | None:
+    ti = entry.get("take_identity")
+    if not isinstance(ti, dict):
+        return None
+    return ti.get("shot_id"), ti.get("shot_version"), ti.get("take_index")
+
+
+def _read_for_record(muse_film: Path) -> dict[str, Any]:
+    """The ledger to check against. An ABSENT file is the first record of a film (an empty ledger); an unreadable or
+    invalid one is ``LedgerError``: it is never treated as empty."""
+    if not ledger_path(muse_film).exists():
+        return {"entries": []}
+    return read_ledger(muse_film)
+
+
+def _slot_refusal(ledger: dict[str, Any], payload: dict[str, Any], slot: dict[str, Any]) -> tuple[str, str] | None:
+    """The §5 step-2 rules for one slot against the ledger as it was read (never against the batch's own slots: the
+    payload already refused a repeated identity or slot_id)."""
+    all_attempts = [a for e in ledger["entries"] for a in e["attempts"]]
+    identity = (slot["shot_id"], slot["shot_version"], slot["take_index"])
+    # an attempt address is unique for the life of the film (intake and the lane patch by (batch, slot, request))
+    if any(a.get("batch_id") == payload["batch_id"] and a.get("slot_id") == slot["slot_id"] for a in all_attempts):
+        return "TAKE_IDENTITY_EXISTS", "an attempt with this batch_id and slot_id is already recorded"
+    # (a) the same shot version held open by another wave: any attempt not settled (RESOLVED) blocks, so a status the
+    #     contract does not name fails closed
+    for a in all_attempts:
+        if a.get("shot_id") == slot["shot_id"] and a.get("shot_version") == slot["shot_version"] \
+                and a.get("wave_id") != payload["wave_id"] and a.get("status") != "RESOLVED":
+            return "BLOCKED_BY_FILM_LEDGER", (f"{slot['shot_id']} v{slot['shot_version']} has an unresolved attempt "
+                                              f"({a.get('status')}) from another wave")
+    # (b) the take identity
+    held = [e for e in ledger["entries"] if _entry_identity(e) == identity]
+    # an attempt whose own fields name this identity but that sits under another entry: a malformed ledger, never a rebind
+    stray = [a for e in ledger["entries"] if _entry_identity(e) != identity for a in e["attempts"]
+             if _identity_of(a) == identity]
+    held_attempts = [a for e in held for a in e["attempts"]]
+    rebind = slot["rebind_of"]
+    if not held_attempts and not stray:
+        if held:   # an empty entry: the identity exists but nothing in it can be rebound
+            return ("REBIND_REFUSED" if rebind else "TAKE_IDENTITY_EXISTS"), "the take identity exists but holds no attempt"
+        if rebind is not None:
+            return "REBIND_REFUSED", "rebind_of names an attempt that does not exist for this take identity"
+        return None
+    if rebind is None:
+        return "TAKE_IDENTITY_EXISTS", (f"{slot['shot_id']} v{slot['shot_version']} take {slot['take_index']} already "
+                                        f"has an attempt: a new attempt needs rebind_of")
+    if len(held) != 1 or stray:
+        return "REBIND_REFUSED", "the take identity is not held by exactly one ledger entry"
+    if not all(_settled_not_sent(a) for a in held_attempts):
+        return "REBIND_REFUSED", "an attempt of this identity is not settled NOT_SENT and fenced"
+    current = held_attempts[-1]
+    if current.get("batch_id") != rebind["batch_id"] or current.get("request_id") != rebind["request_id"]:
+        return "REBIND_REFUSED", "rebind_of does not name the identity's current attempt"
+    if payload["batch_id"] == rebind["batch_id"] or any(a.get("request_id") == slot["request_id"] for a in held_attempts):
+        return "REBIND_REFUSED", "a rebind needs a fresh batch_id and request_id"
+    return None
+
+
+def record_attempts(raw_payload: Any, *, lock_timeout_s: float = RECORD_LOCK_TIMEOUT_S) -> dict[str, Any]:
+    """Contract §5 steps 1-3 as ONE locked transaction for the whole batch: read the film ledger, refuse the batch if any
+    slot is refused (nothing is written), otherwise append every slot as PENDING_SEND with one atomic replace. Makes no
+    broker call and starts no subprocess while it holds the lock. This module stays the only writer of the file.
+
+    Never raises for a bad payload or a bad ledger: the answer carries the code. A lock that stays busy or a failed write
+    answers ``ERROR`` and the caller must treat the batch as possibly recorded (no Enter)."""
+    try:
+        payload = normalize_record_payload(raw_payload)
+    except PayloadError as exc:
+        return _refusal("USAGE", str(exc))
+    muse_film = Path(payload["muse_film"])
+    try:
+        with film_ledger_lock(muse_film, lock_timeout_s):
+            try:
+                ledger = _read_for_record(muse_film)
+            except LedgerError as exc:
+                return _refusal("FILM_LEDGER_UNREADABLE", str(exc))
+            for slot in payload["slots"]:
+                refused = _slot_refusal(ledger, payload, slot)
+                if refused:
+                    return _refusal(refused[0], refused[1], slot["slot_id"])
+            recorded_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            for slot in payload["slots"]:
+                attempt = {
+                    "film_id": payload["film_id"], "wave_id": payload["wave_id"], "batch_id": payload["batch_id"],
+                    "slot_id": slot["slot_id"], "child_key": slot["child_key"], "request_id": slot["request_id"],
+                    "shot_id": slot["shot_id"], "shot_version": slot["shot_version"], "take_index": slot["take_index"],
+                    "account_id": payload["account_id"], "input_digest": slot["input_digest"],
+                    "recorded_at": recorded_at, "status": "PENDING_SEND", "reason": "", "result_eligible": False,
+                    "fenced": False, "history": [],
+                }
+                identity = (slot["shot_id"], slot["shot_version"], slot["take_index"])
+                entry = next((e for e in ledger["entries"] if _entry_identity(e) == identity), None)
+                if entry is None:
+                    ledger["entries"].append({"take_identity": {"shot_id": identity[0], "shot_version": identity[1],
+                                                                "take_index": identity[2]}, "attempts": [attempt]})
+                else:
+                    entry["attempts"].append(attempt)
+            try:
+                atomic_json(ledger_path(muse_film), ledger)
+            except OSError as exc:
+                return _refusal("ERROR", f"the film ledger could not be written: {type(exc).__name__}")
+    except TimeoutError as exc:
+        return _refusal("ERROR", str(exc))
+    except OSError as exc:
+        return _refusal("ERROR", f"the film ledger lock failed: {type(exc).__name__}")
+    return {"ok": True, "code": "OK", "reason": "",
+            "recorded": [{k: s[k] for k in ("slot_id", "request_id", "shot_id", "shot_version", "take_index")}
+                         for s in payload["slots"]]}

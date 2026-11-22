@@ -60,6 +60,8 @@ _BROKER_CODES = frozenset({
     "LEASE_LOST", "LEASE_EXISTS", "LEASE_HELD", "STALE_EPOCH", "PRODUCTION_HALT", "ACCOUNT_NOT_ACTIVE",
     "ALLOCATOR_NOT_OWNED", "ALLOCATOR_UNKNOWN", "ENTER_NOT_ISSUED_REFUSED", "QUARANTINED_PENDING_RECONCILE",
     "WRONG_DATABASE",
+    # `cause` of a NOT_SENT_PROVEN check that the codes above do not already cover (halt.stop_signals, before_enter)
+    "HALT_PENDING", "ALREADY_NOT_SENT",
 })
 # `lane record-attempt` (AFP step A2, section 5 of the contract).
 _RECORD_ATTEMPT_CODES = frozenset({

@@ -186,11 +186,32 @@ def _lease_token(args: argparse.Namespace) -> tuple[str, str]:
     return token.strip(), ""
 
 
+def _lane_record_attempt(args: argparse.Namespace) -> int:
+    """``afp-film lane record-attempt``: one JSON object on stdin (lane_ledger.py documents it), one JSON object out.
+    Exit 0 recorded, 2 usage, 3 every refusal or error. Takes no token and no other option."""
+    from film_pipeline.agentic import lane_ledger as LL
+    if args.spec or args.job:
+        out = {"ok": False, "code": "USAGE", "reason": "record-attempt takes only the JSON payload on stdin"}
+    else:
+        try:
+            raw = json.loads(sys.stdin.read())
+        except ValueError:
+            out = {"ok": False, "code": "USAGE", "reason": "stdin must be one JSON object (the input is not shown)"}
+        else:
+            out = LL.record_attempts(raw)
+    _emit(out)
+    if out.get("ok"):
+        return 0
+    return 2 if out.get("code") == "USAGE" else 3
+
+
 def _lane(args: argparse.Namespace) -> int:
     """``afp-film lane``: S2-lite jobs and intake, synchronous. Exit 0 ok, 1 needs attention, 2 usage, 3 refused/error."""
     import sqlite3
     from film_pipeline.agentic import lane_intake as LI
     from film_pipeline.agentic import lane_jobs as LJ
+    if args.verb == "record-attempt":   # the lane's locked check-and-record: no job store, no token, no broker call
+        return _lane_record_attempt(args)
     try:
         store = LJ.JobStore(args.jobs_db)
         if args.verb == "prepare":
@@ -678,8 +699,11 @@ def main(argv: list[str] | None = None) -> int:
                     "everything else AMBIGUOUS (held). Copies accepted clips into the film package, quarantines integrity "
                     "failures (never deletes), updates the film ledger attempts, writes event rows in the same "
                     "transaction as each state change. Idempotent.\n"
-                    "status --job KEY_OR_DIR: the job, its children and events.")
-    ln.add_argument("verb", choices=["prepare", "intake", "status"])
+                    "status --job KEY_OR_DIR: the job, its children and events.\n"
+                    "record-attempt (JSON payload on stdin, no token): the lane's one locked check-and-record of a whole "
+                    "batch in the film ledger before Enter (contract section 5), all slots or none; refuses with "
+                    "FILM_LEDGER_UNREADABLE, BLOCKED_BY_FILM_LEDGER, TAKE_IDENTITY_EXISTS or REBIND_REFUSED (exit 3).")
+    ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt"])
     ln.add_argument("--spec", type=Path, help="prepare: the batch spec (JSON)")
     ln.add_argument("--job", default="", help="intake/status: the job_key or the 12-hex job_dir")
     ln.add_argument("--jobs-db", type=Path, help="job database (default: <state dir>/studio_jobs.sqlite3)")

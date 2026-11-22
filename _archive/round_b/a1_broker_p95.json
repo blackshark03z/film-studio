@@ -11,7 +11,7 @@
   "timeout_s": 20.0,
   "python": "studio-rt-20261122-2 venv (python_executable of the runtime manifest)",
   "tree_on_pythonpath": "wt-round-b/src @ studio/round-b",
-  "scratch_state_dir": "%TEMP%\rb_a1\u0007fp_state",
+  "scratch_state_dir": "%TEMP%/rb_a1/afp_state",
   "result_codes_seen": [
     "1:LEASE_LOST"
   ],

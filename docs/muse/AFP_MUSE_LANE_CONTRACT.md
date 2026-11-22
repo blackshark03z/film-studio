@@ -287,6 +287,46 @@ attempt:
 The new attempt carries a fresh batch_id and request_id. The old attempt stays in the identity's history, and no
 second identity is created. Any other reuse is refused. The broker applies the same rule at admission (S1).
 
+#### `afp-film lane record-attempt` — the transaction as a verb (**NEW, Round B A2**)
+
+The lane never writes the film ledger itself. It calls `python -m film_pipeline.cli lane record-attempt` (Muse:
+`core/broker_bridge.record_attempt`), which runs steps 1-3 above in `agentic/lane_ledger.py::record_attempts`: the only
+writer and lock owner of the file. No broker call and no subprocess happens while the lock is held. No token.
+
+Payload: one JSON object on stdin. Unknown keys are refused (USAGE), so a typo cannot drop a field.
+
+```json
+{"muse_film": "<film dir holding film_send_ledger.json>", "film_id": "...", "wave_id": "...", "batch_id": "...",
+ "account_id": "acc_xxxxxxxx",
+ "slots": [{"slot_id": "...", "child_key": "...", "shot_id": "S012", "shot_version": 3, "take_index": 1,
+            "input_digest": "...", "request_id": "<uuid>", "rebind_of": null}]}
+```
+
+`rebind_of` is `null` or `{"batch_id", "request_id"}`. A slot_id or a take identity may not repeat inside the payload.
+
+Answer: one JSON object. `{"ok": true, "code": "OK", "recorded": [{slot_id, request_id, shot_id, shot_version,
+take_index}]}` or `{"ok": false, "code", "reason", "slot_id"?}`. Exit codes: 0 recorded, 2 `USAGE`, 3 every other refusal.
+
+| code | when | written? |
+|---|---|---|
+| `USAGE` | malformed payload or stdin | no |
+| `FILM_LEDGER_UNREADABLE` | the file exists but is unreadable or not the §5 shape (never treated as empty) | no |
+| `BLOCKED_BY_FILM_LEDGER` | the same (shot_id, shot_version) has an attempt of another `wave_id` whose status is not `RESOLVED` (a status the contract does not name fails closed) | no |
+| `TAKE_IDENTITY_EXISTS` | the identity already holds an attempt and the slot has no `rebind_of`, or (batch_id, slot_id) is already recorded | no |
+| `REBIND_REFUSED` | `rebind_of` names no attempt, or the identity's attempts are not ALL `RESOLVED` / `NOT_SENT` + `fenced: true`, or `rebind_of` is not the identity's current (last) attempt, or the batch_id / request_id is not fresh | no |
+| `ERROR` | the lock stayed busy (15 s) or the write failed | no / unknown |
+
+- **All or nothing.** Every slot is checked against the ledger as read, and one atomic replace writes them all. One
+  refusal refuses the batch and writes nothing.
+- **Absent file.** A missing `film_send_ledger.json` is the first record of a film (an empty ledger). Only an existing
+  file that cannot be read or does not have the shape is refused.
+- **Rebind.** An accepted rebind appends a new attempt under the same entry; the old attempt stays in the history and no
+  second identity is created.
+- **A failed or timed-out call is not "not recorded".** On any answer but `OK`, or on a timeout or an unparsable answer,
+  the lane does not press Enter, and the attempt is treated as possibly recorded (blocking): a later lane on the same
+  take identity is refused until a reconcile. The bridge's outcome for such a call is UNCERTAIN or a refusal; the lane
+  treats both the same.
+
 **After the record.**
 - The job-dir ledger PENDING_SEND is written after the film-ledger record, as today.
 - The lane updates its own attempts under the same lock, keyed by (batch_id, slot_id, request_id): UNCONFIRMED
