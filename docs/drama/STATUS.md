@@ -1,3 +1,28 @@
+# 2026-11-22 — Owner go-live for Muse real sends; Round B re-planned for speed
+
+**Owner decision (verbatim, recorded in `docs/production/OWNER_POLICY.md` Video provider item 4):** "Với muse mình
+cho phép gửi thật để tăng tốc độ hoàn thành, không giới hạn credit, hết qouta/ tài khoản dùng được thì báo để nạp
+thêm. Ưu tiên cao nhất bây giờ là tốc độ hoàn thành việc hợp nhất, đưa dự án thành Film studio duy nhất stbale và
+chạy sản xuất".
+
+**What changes.**
+- `OWNER_PAUSE` (the real `muse_halt.json`, reason OWNER_PAUSE, set 2026-11-21) is lifted by the Owner. It is a halt
+  record, not code: the first real run clears it with `--clear-halt`. A CAPTCHA / verification halt is never
+  cleared that way.
+- Accounts on 2026-11-21 probe: 4 READY, weekly quota 8 / 90 / 100 / 100 %. Quota or accounts out → tell the Owner.
+- Real-send proof replaces simulate-only proof where it is faster.
+
+**Faster Round B order** (`wt-round-b`, branch `studio/round-b`, Muse TL):
+1. A4 lane producer (in progress) → A5 → A6 checkpoint: targeted suites + B14 parity + Codex, no full suite.
+2. Right after A6: a runtime tag and a real-send lane pilot (1 batch, 2-3 shots, the account with most quota).
+   It proves the producer against real Muse early instead of at B7.
+3. Phase B in parallel on disjoint files: B3 pre-Enter gate (TL executor); B4 halt bridge and the B6 test files in
+   separate sessions; B5 wiring after B3.
+4. B7: full suite once, new tag, real-send drills where they replace scratch drills, report, M4/M5 closed, merge to
+   `feature/drama-preprod-p0`, push. Then the lane is the production route (policy Video provider item 3).
+- Per-provider changes after the merge use the 2-level gate: provider-internal → targeted tests + B14 parity + tag;
+  contract / ledger / halt changes → the full gate.
+
 # 2026-11-22 — Round A prerequisites done (F1-F3, D1-D3), tag `studio-rt-20261122-2`; lane producer + Round B next
 
 **Correction (same day).** This entry first said "Round A DONE". Wrong: the Muse lane producer (contract §5 and §14
@@ -33,7 +58,7 @@ control), one nit (below).
 
 **Open defects:** none blocking. Backlog nit N1 (Muse TL): `source_sha256` hashes working-tree bytes, so it depends
 on the host's `core.autocrlf` (299/302 files CRLF here); a rebuild on another host would hash differently. Fix later:
-hash blobs or clone with `-c core.autocrlf=false`. Real sends stay blocked by `OWNER_PAUSE` (Owner clears it).
+hash blobs or clone with `-c core.autocrlf=false`. Real sends: `OWNER_PAUSE` lifted by the Owner 2026-11-22 (see top entry).
 
 **Test commands:** full suite `bash /d/m3tmp_s6m/run.sh <name>` (logs `D:\m3tmp_s6m\logs\<name>`, `.out` ends `rc=`);
 focused: `TEMP=D:\m3tmp_s6m	mp PYTHONPATH=<repo>\src D:/m3tmp_s6b/venv/Scripts/python.exe -m pytest -q <files>`

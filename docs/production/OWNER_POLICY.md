@@ -27,6 +27,11 @@ The Tech Lead may tighten it or record what was done under it.
   tới tài khoản, cách hoạt động của hệ thống mình mong muốn,... thì mới dừng hỏi. Mọi thứ liên quan tới việc triển
   khai, push, merge,... không cần hỏi".
 
+- 2026-11-22, on real Muse sends and pace: "Với muse mình cho phép gửi thật để tăng tốc độ hoàn thành, không giới
+  hạn credit, hết qouta/ tài khoản dùng được thì báo để nạp thêm. Ưu tiên cao nhất bây giờ là tốc độ hoàn thành
+  việc hợp nhất, đưa dự án thành Film studio duy nhất stbale và chạy sản xuất". This lifts the `OWNER_PAUSE`
+  production halt of 2026-11-21: real Muse sends (pilot, drills, production) are allowed, with no credit limit.
+
 **Scope (2026-11-21).** This one file governs both projects, AFP (`D:\AI FILM MAKER\AFP-stable`) and Muse
 (`D:\Muse`), as one studio (Film Studio). `D:\Muse\CLAUDE.md` defers to it. Where an older rule in either
 project conflicts with this file, this file wins. An Owner instruction given in any session of either project is
@@ -56,6 +61,10 @@ The safety rules at the end of this file were NOT removed.
 3. **Muse keeps what it already does well.** Its sending, guard and recovery rules (the Muse project's rounds
    r6-r12) are ported unchanged and proven by parity tests, never rewritten from scratch. Until the AFP Muse lane
    passes its pilot, production runs through the standalone Muse project.
+4. **Real sends are live (Owner, 2026-11-22).** The `OWNER_PAUSE` halt is lifted: the first real run clears it with
+   `--clear-halt`. Real-send pilots and drills are allowed and preferred over simulate-only proof when they finish
+   the merge faster. A CAPTCHA, verification or unusual-activity halt is never cleared this way (see below). When
+   quota or usable accounts run out, tell the Owner so they can add more.
 
 ## Delegated to the agent (Tech Lead and film brain sessions, AFP and Muse)
 
