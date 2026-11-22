@@ -8,6 +8,8 @@ import pytest
 
 from muse_studio.core import headless_muse_client as hmc
 from muse_studio.core.headless_muse_client import HeadlessMuseClient
+from muse_studio.core import lane_producer as lp
+from muse_studio.tests.test_lane_broker_gate import FakeBridge, R, gate_of
 from muse_studio.tests.test_review6_fixes import _FakeAccounts, _FakePage
 
 
@@ -48,17 +50,34 @@ def test_lane_mode_without_lease_guard_is_refused_before_enter(tmp_path, monkeyp
     assert "press:Enter" not in page.events and not getattr(exc, "submitted", False)
 
 
-def test_lane_mode_with_a_lease_guard_reaches_enter(tmp_path, monkeypatch):
+@pytest.mark.parametrize("plain", [lambda: True, lambda: False])
+def test_lane_mode_with_a_plain_callable_guard_is_refused_before_enter(tmp_path, monkeypatch, plain):
+    """Codex R3 #1: a non-broker callback must not stand in for CHECK_GO."""
     monkeypatch.setenv("STUDIO_LANE_MODE", "1")
-    page, exc = _dispatch(tmp_path, monkeypatch, lambda: True)
+    page, exc = _dispatch(tmp_path, monkeypatch, plain)
+    assert isinstance(exc, hmc.LeaseLostException) and "LANE_MODE_STANDALONE_REFUSED" in str(exc), exc
+    assert "press:Enter" not in page.events
+
+
+def test_lane_mode_with_a_broker_guard_that_says_go_reaches_enter(tmp_path, monkeypatch):
+    monkeypatch.setenv("STUDIO_LANE_MODE", "1")
+    bridge = FakeBridge()
+    page, exc = _dispatch(tmp_path, monkeypatch, lp.BrokerLeaseGuard(gate_of(bridge), lambda: True))
     assert "press:Enter" in page.events
     assert "LANE_MODE_STANDALONE_REFUSED" not in str(exc)
+    assert [c["fn"] for c in bridge.calls] == ["check"]
 
 
-def test_lane_mode_with_a_refusing_lease_guard_never_presses_enter(tmp_path, monkeypatch):
+def test_lane_mode_with_a_broker_guard_that_refuses_never_presses_enter(tmp_path, monkeypatch):
     monkeypatch.setenv("STUDIO_LANE_MODE", "1")
-    page, exc = _dispatch(tmp_path, monkeypatch, lambda: False)
+    bridge = FakeBridge(check=R("NOT_SENT_PROVEN", "NOT_GO"))
+    page, exc = _dispatch(tmp_path, monkeypatch, lp.BrokerLeaseGuard(gate_of(bridge), lambda: True))
     assert isinstance(exc, hmc.LeaseLostException) and "press:Enter" not in page.events
+
+
+def test_broker_lease_guard_needs_a_real_broker_gate():
+    with pytest.raises(TypeError):
+        lp.BrokerLeaseGuard(object(), lambda: True)
 
 
 def test_without_lane_mode_a_missing_lease_guard_is_unchanged(tmp_path, monkeypatch):

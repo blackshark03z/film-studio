@@ -1808,8 +1808,7 @@ class ParallelPoolEngine:
                 if gate is not None and not simulate:
                     # Muse's own gate, then the broker batch check (record -> check -> Enter; contract s11). The
                     # client sets submitted and presses Enter right after this returns True, nothing in between.
-                    kw["lease_guard"] = lambda acc=account_id: (
-                        self._send_allowed(acc) and gate.before_enter(lambda: self._send_allowed(acc)))
+                    kw["lease_guard"] = lp.BrokerLeaseGuard(gate, lambda acc=account_id: self._send_allowed(acc))
                 else:
                     kw["lease_guard"] = lambda acc=account_id: self._send_allowed(acc)
 

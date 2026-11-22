@@ -944,6 +944,23 @@ class BrokerGate:
                 "mark_failures": [m for m in self.marks if not m.get("ok")]}
 
 
+class BrokerLeaseGuard:
+    """The only ``lease_guard`` the headless client accepts in runtime lane mode (STUDIO_LANE_MODE=1): Muse's own
+    gate, then the broker CHECK_GO through a real ``BrokerGate``. A plain callable cannot stand in for it, so no
+    caller can reach Enter in lane mode without asking the broker."""
+
+    __slots__ = ("_gate", "_still_allowed")
+
+    def __init__(self, gate: "BrokerGate", still_allowed: Any) -> None:
+        if not isinstance(gate, BrokerGate):
+            raise TypeError("BrokerLeaseGuard needs a BrokerGate")
+        self._gate = gate
+        self._still_allowed = still_allowed
+
+    def __call__(self) -> bool:
+        return bool(self._still_allowed()) and self._gate.before_enter(self._still_allowed)
+
+
 def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str, Any], int]:
     """Admission, record-before-Enter, one send, strict classification, ``lane_result.json``.
     Returns (result dict, exit code). Raises nothing for a refusal: it is returned as a result."""

@@ -98,12 +98,15 @@ async def pre_submit_gate(page: Any, account_id: str, lease_guard: Optional[Call
        and published as a machine-wide halt before raising). A page that cannot be probed is not submitted.
     2. Synchronously from here to the keystroke: the in-memory stop and the machine-wide stop signals (read under the
        halt-file lock), then the lease. Any of them refuses: the batch was never sent.
-    3. Runtime lane mode (STUDIO_LANE_MODE=1): a real submit without a lease_guard would skip the broker CHECK_GO, so it
-       is refused before anything else. Simulated sends never reach this gate.
+    3. Runtime lane mode (STUDIO_LANE_MODE=1): only a broker-backed ``BrokerLeaseGuard`` may open the Enter; a missing
+       guard or a plain callable would skip the broker CHECK_GO, so it is refused before anything else. Simulated
+       sends never reach this gate.
     """
-    if os.environ.get("STUDIO_LANE_MODE") == "1" and lease_guard is None:
-        raise LeaseLostException(f"LANE_MODE_STANDALONE_REFUSED: no lease_guard for {account_id} in runtime lane mode; "
-                                 "batch not sent")
+    if os.environ.get("STUDIO_LANE_MODE") == "1":
+        from muse_studio.core.lane_producer import BrokerLeaseGuard
+        if not isinstance(lease_guard, BrokerLeaseGuard):
+            raise LeaseLostException(f"LANE_MODE_STANDALONE_REFUSED: no broker lease_guard for {account_id} in "
+                                     "runtime lane mode; batch not sent")
     try:
         probe = await page.evaluate(CHALLENGE_PROBE_JS)
     except Exception as exc:
