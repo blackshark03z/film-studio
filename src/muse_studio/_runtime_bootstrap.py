@@ -13,6 +13,9 @@ Guarded entry points (all exit 7 in lane mode where stated):
   pool_runner.py, lane.py   also `require_data_marker()` right after the bootstrap import (before `core.config` creates
                    anything): exit 7 `RUNTIME_DATA_NOT_MIGRATED` when `<MUSE_DATA_DIR>/MIGRATED_FROM.json` is missing
                    (M3 Pre-send gate H1: a fresh default data dir must never silently mean "no halt")
+  cli.py run-pool  same gate (non-lane real send path): checked before `core.config` is imported when run as
+                   `python -m muse_studio.cli run-pool ...`, and again in `main()` for in-process callers. Other cli
+                   subcommands do not require the marker.
   scripts/*.py     each starts with an inline stdlib guard (`STUDIO_LANE_MODE == "1"` -> stderr
                    `RUNTIME_LANE_ENTRY_REFUSED: <script>`, exit 7); they run as `python scripts/x.py`, where the
                    package import does not resolve
@@ -85,7 +88,7 @@ def _data_dir() -> Path:
 
 def require_data_marker() -> None:
     """Fail closed (exit 7, `RUNTIME_DATA_NOT_MIGRATED`) unless `<MUSE_DATA_DIR>/MIGRATED_FROM.json` is a readable JSON
-    object. Called by `pool_runner` and `lane` before any account, halt or lease is read, and before `core.config`
+    object. Called by `pool_runner`, `lane` and `cli run-pool` before any account, halt or lease is read, and before `core.config`
     creates directories. Only the marker is read; no other file in the data dir is opened."""
     data = _data_dir()
     marker = data / DATA_MARKER_NAME

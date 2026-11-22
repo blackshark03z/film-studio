@@ -36,6 +36,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+# `run-pool` is the real send path: verify the data marker before `core.config` (imported below) creates anything.
+# Process-level check on the command line; main() repeats it for in-process callers. Lane mode is refused in main().
+if __name__ == "__main__" and sys.argv[1:2] == ["run-pool"] and not _runtime_bootstrap.lane_mode():
+    _runtime_bootstrap.require_data_marker()
+
 try:
     from .core.account_manager import AccountManager
     from .core.animatic_builder import AnimaticBuilder
@@ -1403,6 +1408,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             _runtime_bootstrap.TOKEN_LANE_RUN_POOL_REFUSED,
             "a lane process sends only through `python -m muse_studio.pool_runner`",
         )
+    if args.command == "run-pool":
+        _runtime_bootstrap.require_data_marker()  # H1: also for in-process callers (the import-time check is argv-based)
     # After all imports, before any command reads an account (run-pool, keyframes, accounts-*, ...).
     _runtime_bootstrap.recheck_import_origins()
     return int(args.func(args) or 0)

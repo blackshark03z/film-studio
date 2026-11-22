@@ -64,6 +64,50 @@ def test_marker_present_lets_the_entry_run(tmp_path, entry):
     assert res.returncode != 7 and TOKEN not in res.stderr, res.stderr[-800:]
 
 
+_RUN_POOL = ["-m", "muse_studio.cli", "run-pool", "no_such_project_dir", "--simulate"]
+
+
+def test_cli_run_pool_missing_marker_exits_7_and_creates_nothing(tmp_path):
+    """Round A F1: the non-lane real send path `cli run-pool` is gated too, before `core.config` creates anything."""
+    data = tmp_path / "md"
+    data.mkdir()
+    res = _run(_RUN_POOL, data, tmp_path)
+    assert res.returncode == 7, res.stderr[-800:]
+    assert TOKEN in res.stderr
+    assert list(data.iterdir()) == []
+    missing = tmp_path / "never_created"
+    res = _run(_RUN_POOL, missing, tmp_path)
+    assert res.returncode == 7 and TOKEN in res.stderr
+    assert not missing.exists()
+
+
+def test_cli_run_pool_with_marker_passes_the_gate(tmp_path):
+    data = tmp_path / "md"
+    data.mkdir()
+    (data / "MIGRATED_FROM.json").write_text('{"test": true}', encoding="utf-8")
+    res = _run(_RUN_POOL, data, tmp_path)
+    assert res.returncode != 7 and TOKEN not in res.stderr, res.stderr[-800:]
+
+
+def test_cli_other_subcommand_does_not_require_the_marker(tmp_path):
+    data = tmp_path / "md"
+    data.mkdir()
+    res = _run(["-X", "utf8", "-m", "muse_studio.cli", "srt-audit", "--help"], data, tmp_path)
+    assert res.returncode == 0 and TOKEN not in res.stderr, res.stderr[-800:]
+
+
+def test_cli_run_pool_main_gates_in_process(tmp_path, monkeypatch):
+    """In-process callers (`cli.main([...])`) hit the same gate via main()."""
+    import muse_studio.cli as cli
+
+    data = tmp_path / "md"
+    data.mkdir()
+    monkeypatch.setenv("MUSE_DATA_DIR", str(data))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run-pool", str(tmp_path / "p"), "--simulate"])
+    assert exc.value.code == 7
+
+
 def test_bootstrap_token_is_part_of_the_token_set():
     from muse_studio import _runtime_bootstrap as rb
 

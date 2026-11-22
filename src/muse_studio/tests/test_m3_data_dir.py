@@ -3,11 +3,14 @@
 Every check that is about "after a fresh process start" runs in a subprocess (fresh interpreter, scratch env). Only
 synthetic halt files are used here.
 """
+import contextlib
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -185,15 +188,41 @@ def _snapshot(d: Path) -> dict:
             for p in sorted(d.rglob("*"))}
 
 
+@contextlib.contextmanager
+def _short_temp(tmp_path: Path):
+    """A short scratch dir for the nested pytest's TEMP/TMP: its basetemp, `pytest-of-<user>/pytest-N/<test name>` and
+    the test dirs below it would exceed Windows MAX_PATH (260) when nested under the outer `tmp_path` of a deep
+    checkout. Uses the system temp dir (not nested under `tmp_path`); falls back to a short dir on the drive root when
+    that path is itself long. Removed on exit."""
+    d = None
+    sys_tmp = Path(tempfile.gettempdir())
+    roots = [sys_tmp] if len(str(sys_tmp)) <= 50 else [Path(tmp_path.anchor) / "mt_tmp", sys_tmp]
+    for root in roots:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            d = Path(tempfile.mkdtemp(prefix="n", dir=str(root)))
+            break
+        except OSError:
+            continue
+    if d is None:
+        d = tmp_path  # last resort: previous behaviour
+    try:
+        yield d
+    finally:
+        if d != tmp_path:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 def _pytest_lane_leases(tmp_path: Path, **env_over):
-    env = {k: v for k, v in os.environ.items() if k not in _CLEARED}
-    env.update({"PYTHONPATH": os.pathsep.join([str(CODE_TREE), str(SRC_DIR)]), "PYTHONIOENCODING": "utf-8",
-                "PYTHONDONTWRITEBYTECODE": "1", "AFP_STATE_DIR": str(tmp_path / "afp"),
-                "LOCALAPPDATA": str(tmp_path / "localappdata"), "TEMP": str(tmp_path), "TMP": str(tmp_path)})
-    env.update(env_over)
-    target = str(CODE_TREE / "tests" / "test_lane_leases.py")
-    return subprocess.run([sys.executable, "-m", "pytest", target, "-q", "-p", "no:cacheprovider", "--tb=short"],
-                          cwd=str(CODE_TREE), env=env, capture_output=True, text=True, timeout=300)
+    with _short_temp(tmp_path) as short:
+        env = {k: v for k, v in os.environ.items() if k not in _CLEARED}
+        env.update({"PYTHONPATH": os.pathsep.join([str(CODE_TREE), str(SRC_DIR)]), "PYTHONIOENCODING": "utf-8",
+                    "PYTHONDONTWRITEBYTECODE": "1", "AFP_STATE_DIR": str(tmp_path / "afp"),
+                    "LOCALAPPDATA": str(tmp_path / "localappdata"), "TEMP": str(short), "TMP": str(short)})
+        env.update(env_over)
+        target = str(CODE_TREE / "tests" / "test_lane_leases.py")
+        return subprocess.run([sys.executable, "-m", "pytest", target, "-q", "-p", "no:cacheprovider", "--tb=short"],
+                              cwd=str(CODE_TREE), env=env, capture_output=True, text=True, timeout=300)
 
 
 def _sentinel_dir(tmp_path: Path) -> Path:
@@ -227,7 +256,7 @@ def test_muse_test_data_dir_holding_real_state_is_refused(tmp_path):
 def test_relative_muse_data_dir_raises(tmp_path):
     from muse_studio.core.data_dir import resolve_data_dir
 
-    for rel in ("data", "./data", "..\data"):
+    for rel in ("data", "./data", r"..\data"):
         with pytest.MonkeyPatch.context() as mp:
             mp.setenv("MUSE_DATA_DIR", rel)
             with pytest.raises(ValueError, match="MUSE_DATA_DIR"):
