@@ -14,7 +14,9 @@ asserts it). Every call is a subprocess of the same runtime:
 * Parsing is strict: exactly one JSON object, a code from the known set, and an exit code that matches the object.
   Anything else is UNCERTAIN, which the caller must treat as AMBIGUOUS (possibly sent), never as NOT_SENT.
 * Muse never calls this module while holding ANY Muse lock (halt-file, accounts, lane_leases, SessionLock): the broker
-  takes the halt-file lock itself inside its transaction. Locks have no shared registry, so tests (and a debug build)
+  takes the halt-file lock itself inside its transaction. The one exception is the lane producer's PRIVATE per-batch
+  lock (`<film>/jobs/.<batch_id>.lock`): it is not a Muse registry lock, nothing else waits on it, and holding it keeps
+  two runs of one batch from recording twice (see `test_a_record_holds_only_the_batch_lock`). Locks have no shared registry, so tests (and a debug build)
   register a probe with `add_call_probe()`; every probe runs right before the child is spawned and may raise.
 
 Custody (contract `afp-muse-lane/1`, section 0): `NOT_SENT_PROVEN` is returned ONLY for the `check` verb, only when the

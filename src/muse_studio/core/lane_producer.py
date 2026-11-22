@@ -1,0 +1,699 @@
+"""Lane producer (contract ``afp-muse-lane/1``, Round B step A4).
+
+    python -m muse_studio.pool_runner videos <job_dir> --batch-request <request> --film-project <film> --account <id>
+        # the lease token arrives on stdin as ONE JSON line: {"lease_token": "..."}
+
+This module holds everything the lane needs that is not the browser send itself:
+
+* the token reader (in memory only, never echoed) and a deep scrub of every output;
+* the request validator (exact slots, one take per shot version, no duplicate identity, runtime identity match);
+* the film-ledger payload for ``broker_bridge.record_attempt`` (called BEFORE any Enter);
+* a strict, on-disk per-slot result classifier (RESULT only with exact identity and clip sha256 == receipt sha256);
+* the durable ``lane_result.json`` writer.
+
+The send itself is ``ParallelPoolEngine._lane_send_async``; ``run_lane_videos`` below drives the whole run.
+
+Custody rules kept here (contract section 0 and 10):
+* ``NOT_SENT_PROVEN`` in ``children[]`` is a lane CLAIM. The broker accepts it only with its own committed settlement.
+* Anything the lane cannot prove from files on disk is ``AMBIGUOUS``; nothing is ever deleted (quarantine only).
+* The film-ledger attempt is never updated by Muse (the AFP ledger has a single writer); it stays ``PENDING_SEND``
+  (blocking) for the whole lane run and the job-dir ledger carries the UNCONFIRMED / RESOLVED history.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import sys
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+
+try:
+    from .. import _runtime_bootstrap
+    from . import broker_bridge, send_halt
+    from .autoprod_orchestrator import SessionConflictError, SessionLock
+    from .batch_packager import INTEGRITY_FAILED_FILE, BatchPackager
+    from .film_qc_engine import FilmQCEngine
+    from .job_dir import CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, JobDirError, build_job_dir
+except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
+    import _runtime_bootstrap
+    from core import broker_bridge, send_halt
+    from core.autoprod_orchestrator import SessionConflictError, SessionLock
+    from core.batch_packager import INTEGRITY_FAILED_FILE, BatchPackager
+    from core.film_qc_engine import FilmQCEngine
+    from core.job_dir import CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, JobDirError, build_job_dir
+
+LANE_RESULT_NAME = "lane_result.json"
+LEDGER_NAME = "unconfirmed_submissions.json"
+BATCHES_DIR = "BATCHES_V2"
+VIDEO_SLOTS_MAX = 6
+
+CUSTODY_NOT_SENT = "NOT_SENT_PROVEN"
+CUSTODY_RESULT = "RESULT"
+CUSTODY_FAILED = "FAILED_TERMINAL"
+CUSTODY_AMBIGUOUS = "AMBIGUOUS"
+
+EXIT_OK = 0
+EXIT_INCOMPLETE = 1
+EXIT_NO_ACCOUNTS = 2
+EXIT_SESSION_CONFLICT = 3
+EXIT_HALTED = 4
+EXIT_INTEGRITY = 5
+EXIT_RUNTIME = _runtime_bootstrap.EXIT_RUNTIME_REFUSED
+
+_SLOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
+_FAILED_STATUSES = frozenset({"failed", "error", "failed_terminal", "rejected", "blocked"})
+# `record_attempt` refusals that prove this lane recorded nothing AND that no earlier attempt of the same identity
+# exists (bad payload, unknown film). Every other refusal means the film ledger holds something for the identity.
+_RECORD_NOT_WRITTEN_PROVEN = frozenset({"USAGE", "NOT_FOUND"})
+
+
+class LaneRefusal(Exception):
+    """A refusal with a stable ``code``. ``reason`` never echoes the token or any raw stdin text."""
+
+    def __init__(self, code: str, reason: str, exit_code: int = EXIT_INCOMPLETE, status: str = "REFUSED"):
+        super().__init__(f"{code}: {reason}")
+        self.code = code
+        self.reason = reason
+        self.exit_code = exit_code
+        self.status = status
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# token
+
+
+class LeaseToken:
+    """Holds the broker lease token in memory. Its repr and str never show it; ``reveal()`` is for the broker bridge
+    (step B3). Never pickled, never written, never in argv or the environment."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str):
+        object.__setattr__(self, "_value", value)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("LeaseToken is immutable")
+
+    def reveal(self) -> str:
+        return self._value
+
+    def __repr__(self) -> str:
+        return "<lease-token>"
+
+    __str__ = __repr__
+
+    def __reduce__(self):  # pragma: no cover - guard against accidental serialisation
+        raise TypeError("LeaseToken is not serialisable")
+
+
+def read_token_stdin(stream: Any = None, max_bytes: int = 8192) -> LeaseToken:
+    """Read the token once: exactly one JSON line ``{"lease_token": "<non-empty str>"}``. No terminal, EOF, a bad line
+    or extra keys refuse the run; the messages never repeat what was read."""
+    stream = sys.stdin if stream is None else stream
+    try:
+        if stream is None or stream.isatty():
+            raise LaneRefusal("LEASE_TOKEN_MISSING", "the lease token must arrive on stdin as one JSON line")
+        line = stream.readline(max_bytes + 1)
+    except LaneRefusal:
+        raise
+    except (OSError, ValueError, UnicodeError):
+        raise LaneRefusal("LEASE_TOKEN_MISSING", "stdin is not readable") from None
+    if isinstance(line, bytes):
+        try:
+            line = line.decode("utf-8")
+        except UnicodeError:
+            raise LaneRefusal("LEASE_TOKEN_INVALID", "stdin line is not valid UTF-8") from None
+    if not line.strip():
+        raise LaneRefusal("LEASE_TOKEN_MISSING", "no lease token on stdin")
+    if len(line) > max_bytes:
+        raise LaneRefusal("LEASE_TOKEN_INVALID", "stdin line is too long")
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        raise LaneRefusal("LEASE_TOKEN_INVALID", "stdin must carry one JSON line {\"lease_token\": \"...\"}") from None
+    if not isinstance(obj, dict) or set(obj) != {"lease_token"} or not isinstance(obj["lease_token"], str) \
+            or not obj["lease_token"].strip():
+        raise LaneRefusal("LEASE_TOKEN_INVALID", "stdin must carry one JSON line {\"lease_token\": \"...\"}")
+    return LeaseToken(obj["lease_token"])
+
+
+def scrub(value: Any, secrets: Iterable[str]) -> Any:
+    """Deep copy of ``value`` with every secret replaced by ``[redacted]`` (keys and values)."""
+    secs = [s for s in secrets if s]
+    if isinstance(value, str):
+        for s in secs:
+            value = value.replace(s, "[redacted]")
+        return value
+    if isinstance(value, dict):
+        return {scrub(k, secs): scrub(v, secs) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub(v, secs) for v in value]
+    return value
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# request validation and runtime identity
+
+
+def runtime_identity() -> Optional[Dict[str, Any]]:
+    """The running tree's identity as the Round A manifest states it (``tag``, ``commit``, sha256 of the manifest file
+    bytes). None when no manifest is set: a lane run then refuses (fail closed)."""
+    path = os.environ.get(_runtime_bootstrap.MANIFEST_ENV, "")
+    if not path:
+        return None
+    manifest = _runtime_bootstrap._load_manifest()  # exits 7 itself when unreadable
+    return {"tag": manifest.get("tag"), "commit": manifest.get("commit"),
+            "manifest_sha256": _runtime_bootstrap._sha256_file(path)}
+
+
+def check_runtime(req: Mapping[str, Any], ident: Optional[Mapping[str, Any]]) -> None:
+    """Refuse (exit 7) without a manifest, or when the request names another tag, commit or manifest sha."""
+    if ident is None:
+        raise LaneRefusal(_runtime_bootstrap.TOKEN_LANE_NO_MANIFEST,
+                          "a lane run needs STUDIO_RUNTIME_MANIFEST (fail closed)", EXIT_RUNTIME)
+    for req_key, ident_key in (("muse_tag", "tag"), ("muse_commit", "commit"),
+                               ("runtime_manifest_sha256", "manifest_sha256")):
+        if req.get(req_key) != ident.get(ident_key):
+            raise LaneRefusal(_runtime_bootstrap.TOKEN_MISMATCH,
+                              f"request {req_key} differs from this runtime ({ident_key})", EXIT_RUNTIME)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def load_request(path: Path) -> Dict[str, Any]:
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise LaneRefusal("REQUEST_UNREADABLE", f"{type(exc).__name__} reading the batch request") from None
+    try:
+        req = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise LaneRefusal("REQUEST_INVALID", "batch_request.json is not valid JSON") from None
+    if not isinstance(req, dict):
+        raise LaneRefusal("REQUEST_INVALID", "batch_request.json must be a JSON object")
+    return req
+
+
+def validate_lane_request(req: Mapping[str, Any], *, film_project: Path, job_dir: Path, account_id: str
+                          ) -> List[Dict[str, Any]]:
+    """Muse-side half of the lane contract. Raises ``LaneRefusal``; returns the slots in request order."""
+    if req.get("contract") != CONTRACT:
+        raise LaneRefusal("REQUEST_INVALID", f"contract must be {CONTRACT!r}")
+    if req.get("kind") == "stills":
+        raise LaneRefusal("STILLS_LANE_NOT_IMPLEMENTED", "only kind=video batches are produced in this round")
+    if req.get("kind") != "video":
+        raise LaneRefusal("REQUEST_INVALID", "kind must be 'video'")
+    for key in ("film_id", "wave_id", "batch_id", "muse_tag", "muse_commit", "runtime_manifest_sha256"):
+        if not _nonempty_str(req.get(key)):
+            raise LaneRefusal("REQUEST_INVALID", f"{key} must be a non-empty string")
+    if req.get("account_id") != account_id:
+        raise LaneRefusal("ACCOUNT_MISMATCH", "request account_id differs from --account")
+    lease = req.get("lease")
+    if not isinstance(lease, dict) or not _nonempty_str(lease.get("lease_key")) or not _is_int(lease.get("epoch")):
+        raise LaneRefusal("REQUEST_INVALID", "lease must carry lease_key and an integer epoch")
+    batch_id = req["batch_id"]
+    if Path(job_dir).name != batch_id:
+        raise LaneRefusal("BATCH_ID_MISMATCH", "batch_id differs from the job dir name")
+    expected = (Path(film_project) / "jobs" / batch_id)
+    if Path(job_dir).resolve() != expected.resolve():
+        raise LaneRefusal("JOB_DIR_MISMATCH", "the job dir must be <film-project>/jobs/<batch_id>")
+    slots = req.get("slots")
+    if not isinstance(slots, list) or not slots:
+        raise LaneRefusal("REQUEST_INVALID", "slots must be a non-empty list")
+    if len(slots) > VIDEO_SLOTS_MAX:
+        raise LaneRefusal("TOO_MANY_SLOTS", f"a video batch holds at most {VIDEO_SLOTS_MAX} slots")
+    seen: Dict[str, set] = {k: set() for k in ("slot_id", "child_key", "request_id")}
+    for i, slot in enumerate(slots):
+        if not isinstance(slot, dict):
+            raise LaneRefusal("REQUEST_INVALID", f"slots[{i}] must be an object")
+        for key in ("slot_id", "child_key", "shot_id", "input_digest", "request_id"):
+            if not _nonempty_str(slot.get(key)):
+                raise LaneRefusal("REQUEST_INVALID", f"slots[{i}].{key} must be a non-empty string")
+        for key in ("shot_version", "take_index"):
+            if not _is_int(slot.get(key)):
+                raise LaneRefusal("REQUEST_INVALID", f"slots[{i}].{key} must be an integer")
+        if not _SLOT_ID_RE.match(slot["slot_id"]):
+            raise LaneRefusal("REQUEST_INVALID", f"slots[{i}].slot_id is not a safe file stem")
+        rebind = slot.get("rebind_of")
+        if rebind is not None and not (isinstance(rebind, dict) and _nonempty_str(rebind.get("batch_id"))
+                                       and _nonempty_str(rebind.get("request_id"))):
+            raise LaneRefusal("REQUEST_INVALID", f"slots[{i}].rebind_of must be null or {{batch_id, request_id}}")
+        for key, bucket in seen.items():
+            if slot[key] in bucket:
+                raise LaneRefusal("DUPLICATE_IDENTITY", f"duplicate {key} in the batch")
+            bucket.add(slot[key])
+    versions = set()
+    for slot in slots:
+        ident = (slot["shot_id"], slot["shot_version"])
+        if ident in versions:
+            raise LaneRefusal("TWO_TAKES_OF_VERSION", "two takes of one shot version in one batch")
+        versions.add(ident)
+    if len({s["shot_id"] for s in slots}) != len(slots):
+        raise LaneRefusal("DUPLICATE_SHOT", "one shot appears twice in a batch (results are keyed by shot)")
+    return [dict(s) for s in slots]
+
+
+def attempt_payload(req: Mapping[str, Any], film_project: Path) -> Dict[str, Any]:
+    """The ``lane record-attempt`` payload (schema in ``lane_ledger``). No token, no lease."""
+    return {
+        "muse_film": str(Path(film_project).resolve()),
+        "film_id": req["film_id"],
+        "wave_id": req["wave_id"],
+        "batch_id": req["batch_id"],
+        "account_id": req["account_id"],
+        "slots": [
+            {"slot_id": s["slot_id"], "child_key": s["child_key"], "shot_id": s["shot_id"],
+             "shot_version": s["shot_version"], "take_index": s["take_index"], "input_digest": s["input_digest"],
+             "request_id": s["request_id"], "rebind_of": s.get("rebind_of")}
+            for s in req["slots"]
+        ],
+    }
+
+
+def job_dir_started(job_dir: Path) -> Optional[str]:
+    """A job dir is single-use: the first run that reached the send step (or wrote a result) owns it."""
+    job_dir = Path(job_dir)
+    for name in (LANE_RESULT_NAME, BATCHES_DIR, LEDGER_NAME):
+        if (job_dir / name).exists():
+            return name
+    return None
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# files
+
+
+def write_json_durable(path: Path, payload: Any) -> None:
+    """tmp file in the same dir, flush + fsync, ``os.replace``; the directory is synced where the OS allows it."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    data = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    if os.name != "nt":
+        try:
+            fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class BatchLock:
+    """Private per-batch lock beside the job dir (``<film>/jobs/.<batch_id>.lock``). It is NOT the project-wide
+    ``.autoprod.lock`` (lanes of one film run in parallel) and is the only Muse lock held across the bridge call."""
+
+    def __init__(self, film_project: Path, batch_id: str):
+        self._lock = SessionLock(Path(film_project) / "jobs", session_tag="lane_videos")
+        self._lock.lock_path = Path(film_project) / "jobs" / f".{batch_id}.lock"
+
+    def __enter__(self) -> "BatchLock":
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._lock.release()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# strict per-slot classifier
+
+
+def _load_json(path: Path) -> Optional[Any]:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _probe(path: Path) -> Dict[str, Any]:
+    try:
+        info, err = FilmQCEngine.probe_clip(path)
+    except Exception as exc:  # ffprobe missing etc.: evidence only, never a custody decision
+        return {"probe": None, "probe_error": type(exc).__name__}
+    if not info:
+        return {"probe": None, "probe_error": str(err or "probe failed")[:200]}
+    return {"probe": {k: info.get(k) for k in ("width", "height", "fps", "duration", "codec", "has_audio")},
+            "probe_error": None}
+
+
+def _child(slot: Mapping[str, Any], custody: str, reason: str, evidence: Optional[Dict[str, Any]] = None
+           ) -> Dict[str, Any]:
+    return {"slot_id": slot["slot_id"], "child_key": slot["child_key"], "request_id": slot["request_id"],
+            "custody": custody, "reason": reason, "evidence": evidence or {}}
+
+
+def uniform_children(slots: List[Mapping[str, Any]], custody: str, reason: str,
+                     evidence: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    return [_child(s, custody, reason, dict(evidence or {})) for s in slots]
+
+
+def _receipt_items(extract_dir: Path, batch_id: str) -> Tuple[Dict[str, List[Tuple[str, Dict[str, Any]]]],
+                                                             List[Tuple[str, Dict[str, Any]]], List[str]]:
+    """Returns (per-slot receipts by slot id [(kind, item)], failure records [(kind, item)], unreadable file names).
+    ``kind`` is 'slot' for a ``<slot_id>_receipt.json`` file and 'batch' for an item of a batch receipt."""
+    by_slot: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
+    failures: List[Tuple[str, Dict[str, Any]]] = []
+    bad: List[str] = []
+    for jf in sorted(extract_dir.rglob("*receipt*.json")):
+        data = _load_json(jf)
+        if not isinstance(data, dict):
+            bad.append(jf.name)
+            continue
+        if jf.name == "batch_receipt.json" or isinstance(data.get("shots"), list):
+            for item in data.get("shots") or []:
+                if isinstance(item, dict):
+                    item = {"batch_id": data.get("batch_id"), **item}
+                    key = str(item.get("slot_id") or Path(str(item.get("output_file") or "")).stem or "")
+                    by_slot.setdefault(key, []).append(("batch", item))
+            for item in data.get("failed_shots") or []:
+                if isinstance(item, dict):
+                    failures.append(("batch", {"batch_id": data.get("batch_id"), **item}))
+            continue
+        stem = jf.stem[:-len("_receipt")] if jf.stem.endswith("_receipt") else jf.stem
+        key = str(data.get("slot_id") or stem)
+        by_slot.setdefault(key, []).append(("slot", data))
+    return by_slot, failures, bad
+
+
+def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id: str,
+                      shots_by_id: Optional[Mapping[str, Any]] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Custody per slot from the files on disk. RESULT needs an exact receipt (batch_id, request_id, shot_id, slot_id)
+    and clip sha256 == receipt sha256. Returns (children, batch-level problems)."""
+    batch_dir = Path(batch_dir)
+    extract_dir = batch_dir / "verified_clips"
+    problems: List[str] = []
+    slot_ids = {s["slot_id"] for s in slots}
+
+    ok_list, excluded = BatchPackager.read_integrity_failed(batch_dir)
+    excluded_stems = {Path(n).stem for n in excluded} | {n for n in excluded}
+    quarantined = {p.stem for p in (batch_dir / "integrity_failed").rglob("*.mp4")} \
+        if (batch_dir / "integrity_failed").is_dir() else set()
+    clips: Dict[str, List[Path]] = {}
+    if extract_dir.is_dir():
+        for p in sorted(extract_dir.rglob("*.mp4")):
+            clips.setdefault(p.stem, []).append(p)
+    receipts, failures, bad_receipts = _receipt_items(extract_dir, batch_id) if extract_dir.is_dir() else ({}, [], [])
+
+    if not ok_list:
+        problems.append(f"{INTEGRITY_FAILED_FILE} is unreadable: the whole batch is untrusted")
+        return uniform_children(slots, CUSTODY_AMBIGUOUS, "INTEGRITY_LIST_UNREADABLE"), problems
+    unknown = sorted((set(clips) | set(receipts)) - slot_ids - excluded_stems - quarantined)
+    if unknown:
+        problems.append("unknown slot(s) in the result: " + ", ".join(unknown[:5]))
+        return uniform_children(slots, CUSTODY_AMBIGUOUS, "UNKNOWN_SLOT_IN_RESULT",
+                                {"unknown_slots": unknown[:10]}), problems
+    if bad_receipts:
+        problems.append("unreadable receipt file(s): " + ", ".join(bad_receipts[:5]))
+
+    out: List[Dict[str, Any]] = []
+    for slot in slots:
+        sid = slot["slot_id"]
+        ev: Dict[str, Any] = {}
+        if sid in excluded_stems or sid in quarantined:
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "INTEGRITY_FAILED",
+                              {"integrity": "INTEGRITY_FAILED", "quarantined": sid in quarantined}))
+            continue
+        paths = clips.get(sid, [])
+        items = receipts.get(sid, [])
+        slot_items = [i for k, i in items if k == "slot"]
+        batch_items = [i for k, i in items if k == "batch"]
+        fail_items = [i for k, i in failures
+                      if i.get("slot_id") == sid or (i.get("request_id") == slot["request_id"])
+                      or (i.get("shot_id") == slot["shot_id"] and not i.get("request_id") and not i.get("slot_id"))]
+        if len(paths) > 1:
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "DUPLICATE_CLIP", {"count": len(paths)}))
+            continue
+        if len(slot_items) > 1 or len(batch_items) > 1:
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "DUPLICATE_RECEIPT", {"count": len(items)}))
+            continue
+        item = slot_items[0] if slot_items else (batch_items[0] if batch_items else None)
+        if item is not None and slot_items and batch_items:
+            a, b = slot_items[0], batch_items[0]
+            if (a.get("request_id"), a.get("sha256")) != (b.get("request_id"), b.get("sha256")):
+                out.append(_child(slot, CUSTODY_AMBIGUOUS, "RECEIPT_CONFLICT"))
+                continue
+        if item is None and not paths:
+            exact = [f for f in fail_items if f.get("request_id") == slot["request_id"]
+                     and f.get("batch_id") == batch_id]
+            if exact:
+                reason = str(exact[0].get("reason") or exact[0].get("error") or "FAILED")[:200]
+                out.append(_child(slot, CUSTODY_FAILED, reason, {"failure": reason}))
+            else:
+                out.append(_child(slot, CUSTODY_AMBIGUOUS, "NO_RESULT_IN_BATCH"))
+            continue
+        if item is None:
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "NO_RECEIPT"))
+            continue
+        if item.get("request_id") != slot["request_id"]:
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "REQUEST_ID_MISMATCH"))
+            continue
+        if item.get("batch_id") != batch_id:
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "BATCH_ID_MISMATCH"))
+            continue
+        if item.get("shot_id") not in (None, slot["shot_id"]):
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "SHOT_ID_MISMATCH"))
+            continue
+        if item.get("slot_id") not in (None, sid):
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "SLOT_ID_MISMATCH"))
+            continue
+        status = str(item.get("status") or "ok").lower()
+        if status in _FAILED_STATUSES:
+            reason = str(item.get("reason") or item.get("error") or status)[:200]
+            out.append(_child(slot, CUSTODY_FAILED, reason, {"failure": reason}))
+            continue
+        if not paths:
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "CLIP_MISSING"))
+            continue
+        want = str(item.get("sha256") or "").lower()
+        if not want:
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "NO_RECEIPT_SHA"))
+            continue
+        try:
+            have = sha256_file(paths[0])
+        except OSError:
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "CLIP_UNREADABLE"))
+            continue
+        if have != want:
+            out.append(_child(slot, CUSTODY_AMBIGUOUS, "SHA_MISMATCH", {"integrity": "INTEGRITY_FAILED"}))
+            continue
+        ev = {"clip": str(paths[0]), "sha256": have, "bytes": paths[0].stat().st_size, **_probe(paths[0])}
+        out.append(_child(slot, CUSTODY_RESULT, "RESULT_RECEIVED", ev))
+    return out, problems
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# result assembly
+
+
+def _short_halt(halted: Any) -> Any:
+    return dict(halted) if isinstance(halted, dict) else halted
+
+
+def build_result(*, req: Mapping[str, Any], status: str, reason: str, children: List[Dict[str, Any]],
+                 ident: Optional[Mapping[str, Any]], incarnation_id: str, simulate: bool,
+                 ledger: Optional[Dict[str, Any]] = None, batch_errors: Optional[List[str]] = None,
+                 extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    entries = list((ledger or {}).get("entries") or [])
+    by_shot = {c["slot_id"]: c for c in children}
+    slots = list(req.get("slots") or [])
+    shot_of = {s["slot_id"]: s["shot_id"] for s in slots if isinstance(s, dict) and "slot_id" in s}
+    passed = [shot_of[c["slot_id"]] for c in children if c["custody"] == CUSTODY_RESULT and c["slot_id"] in shot_of]
+    remaining = [sh for sh in dict.fromkeys(shot_of.values()) if sh not in passed]
+    failed = [{"shot_id": shot_of.get(c["slot_id"]), "reason": c["reason"], "defects": []}
+              for c in children if c["custody"] != CUSTODY_RESULT]
+    sent = [shot_of[c["slot_id"]] for c in children if c["custody"] in (CUSTODY_RESULT, CUSTODY_FAILED)
+            and c["slot_id"] in shot_of]
+    result: Dict[str, Any] = {
+        "contract": CONTRACT,
+        "status": status,
+        "reason": reason,
+        "batch_id": req.get("batch_id"),
+        "account_id": req.get("account_id"),
+        "simulate": bool(simulate),
+        "muse_tag": (ident or {}).get("tag"),
+        "muse_commit": (ident or {}).get("commit"),
+        "runtime_manifest_sha256": (ident or {}).get("manifest_sha256"),
+        "incarnation_id": incarnation_id,
+        "halt_publication": None,
+        "children": children,
+        "quality": {"requested": req.get("quality"),
+                    "observed": {c["slot_id"]: (c["evidence"].get("probe") or {}).get("height")
+                                 for c in children if c["custody"] == CUSTODY_RESULT}},
+        "passed_count": len(passed),
+        "remaining_shot_ids": remaining,
+        "failed_shots": failed,
+        "sends_by_shot": {sh: 1 for sh in sent},
+        "takes_by_shot": {sh: 1 for sh in dict.fromkeys(shot_of.values())},
+        "submitted_unconfirmed_shot_ids": [e.get("shot_id") for e in entries
+                                           if e.get("status") in ("UNCONFIRMED", "PENDING_SEND")],
+        "unconfirmed_submissions": entries,
+        "unconfirmed_expired": [],
+        "unconfirmed_released": [],
+        "unconfirmed_ttl_min": (ledger or {}).get("ttl_min"),
+        "batch_errors": list(batch_errors or []),
+        "halted": None,
+    }
+    result.update(dict(extra or {}))
+    del by_shot
+    return result
+
+
+def exit_code_for(res: Mapping[str, Any]) -> int:
+    status = res.get("status")
+    if status == "COMPLETED":
+        return EXIT_OK
+    if status in ("HALTED", "HALT_PUBLICATION_PENDING"):
+        return EXIT_HALTED
+    if status == "INTEGRITY_UNPERSISTED":
+        return EXIT_INTEGRITY
+    if status == "BLOCKED_NO_ACCOUNTS":
+        return EXIT_NO_ACCOUNTS
+    return EXIT_INCOMPLETE
+
+
+def write_result(job_dir: Path, res: Dict[str, Any], token: Optional[LeaseToken]) -> Dict[str, Any]:
+    """Scrub, then write ``<job_dir>/lane_result.json`` durably. Never overwrites an existing result."""
+    clean = scrub(res, [token.reveal()] if token else [])
+    path = Path(job_dir) / LANE_RESULT_NAME
+    if path.exists():
+        raise LaneRefusal("BATCH_ALREADY_STARTED", f"{LANE_RESULT_NAME} already exists; not overwritten")
+    write_json_durable(path, clean)
+    return clean
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the run
+
+
+def lane_flag_problem(args: Any) -> Optional[str]:
+    """Lane mode takes exactly one account and plans nothing: reject flags that would widen or re-plan the run."""
+    if (getattr(args, "lane", None) or "").strip():
+        return "--lane"
+    if (getattr(args, "accounts", "") or "").strip() or (getattr(args, "exclude_accounts", "") or "").strip():
+        return "--accounts/--exclude-accounts"
+    if getattr(args, "max_accounts", None) not in (None, 1):
+        return "--max-accounts"
+    if getattr(args, "takes", 1) not in (None, 1):
+        return "--takes"
+    if getattr(args, "release_unconfirmed", False) or getattr(args, "release_unconfirmed_shot", None):
+        return "--release-unconfirmed"
+    if getattr(args, "clear_halt", False):
+        return "--clear-halt"
+    if getattr(args, "unconfirmed_ttl_min", None) is not None:
+        return "--unconfirmed-ttl-min"
+    return None
+
+
+def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str, Any], int]:
+    """Admission, record-before-Enter, one send, strict classification, ``lane_result.json``.
+    Returns (result dict, exit code). Raises nothing for a refusal: it is returned as a result."""
+    film = Path(args.film_project).resolve()
+    job_dir = Path(args.project_dir).resolve()
+    simulate = bool(getattr(args, "simulate", False))
+    incarnation_id = uuid.uuid4().hex
+    ident: Optional[Dict[str, Any]] = None
+    req: Dict[str, Any] = {}
+    write_into: Optional[Path] = None  # where a refusal may leave lane_result.json (only once the request is trusted)
+
+    def refusal(r: LaneRefusal, children_custody: str = CUSTODY_NOT_SENT) -> Tuple[Dict[str, Any], int]:
+        slots = [s for s in (req.get("slots") or []) if isinstance(s, dict) and "slot_id" in s and "child_key" in s
+                 and "request_id" in s]
+        kids = uniform_children(slots, children_custody, r.code)
+        res = build_result(req=req, status=r.status, reason=f"{r.code}: {r.reason}", children=kids, ident=ident,
+                           incarnation_id=incarnation_id, simulate=simulate)
+        if r.exit_code == EXIT_RUNTIME:
+            res["status"] = "RUNTIME_REFUSED"
+        if write_into is not None and r.code != "BATCH_ALREADY_STARTED":
+            try:
+                res = write_result(write_into, res, token)
+            except (LaneRefusal, OSError):
+                res = scrub(res, [token.reveal()])
+        else:
+            res = scrub(res, [token.reveal()])
+        return res, r.exit_code
+
+    try:
+        req = load_request(Path(args.batch_request))
+        slots = validate_lane_request(req, film_project=film, job_dir=job_dir, account_id=args.account)
+        ident = runtime_identity()
+        check_runtime(req, ident)
+    except LaneRefusal as r:
+        return refusal(r)
+
+    try:
+        lock = BatchLock(film, req["batch_id"])
+        lock.__enter__()
+    except SessionConflictError:
+        return {"status": "SESSION_CONFLICT", "reason": "another lane run holds this batch",
+                "batch_id": req["batch_id"]}, EXIT_SESSION_CONFLICT
+    try:
+        started = job_dir_started(job_dir)
+        if started:
+            return refusal(LaneRefusal("BATCH_ALREADY_STARTED", f"{started} exists: a job dir is single-use"))
+        write_into = job_dir  # the request is valid and the dir is ours: a refusal now leaves a lane_result.json
+        try:
+            build_job_dir(film, Path(args.batch_request))
+        except JobDirError as exc:
+            status = "STALE_INPUT" if exc.code == "STALE_INPUT" else "REFUSED"
+            return refusal(LaneRefusal(exc.code, exc.reason, EXIT_INCOMPLETE, status))
+        res = asyncio.run(engine._run_with_lane(
+            engine._lane_send_async, job_dir=job_dir, film=film, req=req, slots=slots, account_id=args.account,
+            simulate=simulate, incarnation_id=incarnation_id))
+        children = res.pop("children", None) or uniform_children(slots, CUSTODY_AMBIGUOUS, "NO_CLASSIFICATION")
+        final = build_result(req=req, status=res.pop("status"), reason=str(res.pop("reason", "") or ""),
+                             children=children, ident=ident, incarnation_id=incarnation_id, simulate=simulate,
+                             ledger=res.pop("ledger", None), batch_errors=res.pop("batch_errors", None),
+                             extra={k: v for k, v in res.items() if k in (
+                                 "halted", "halt_file", "halt_cleared", "integrity_unpersisted", "record", "stage")})
+        if final["status"] == "HALTED":
+            # Publication of the halt to AFP: PUBLISHED, or anything else = still pending (the contract's exit 4 too).
+            pub = send_halt.finish_publication()
+            final["halt_publication"] = pub if pub in (None, "PUBLISHED") else "PENDING"
+            if final["halt_publication"] == "PENDING":
+                final["status"] = "HALT_PUBLICATION_PENDING"
+        try:
+            final = write_result(job_dir, final, token)
+        except LaneRefusal as r:  # a result already exists: never overwritten
+            return refusal(r, CUSTODY_AMBIGUOUS)
+        return final, exit_code_for(final)
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def record_before_enter(slots: List[Mapping[str, Any]], req: Mapping[str, Any], film: Path
+                        ) -> Tuple[bool, str, str, Optional[str]]:
+    """Call the bridge ONCE before any Enter. Returns (ok, custody_if_not_ok, reason, bridge_code)."""
+    result = broker_bridge.record_attempt(attempt_payload(req, film))
+    if result.ok:
+        return True, "", "", result.code
+    code = result.code or ""
+    if result.uncertain:
+        return False, CUSTODY_AMBIGUOUS, "RECORD_UNCERTAIN", None
+    if code in _RECORD_NOT_WRITTEN_PROVEN:
+        return False, CUSTODY_NOT_SENT, f"RECORD_REFUSED_{code}", code
+    return False, CUSTODY_AMBIGUOUS, f"RECORD_REFUSED_{code or 'UNKNOWN'}", code

@@ -1,0 +1,662 @@
+"""Round B step A4 (Muse half): the lane producer (`pool_runner videos --batch-request ...`, contract afp-muse-lane/1).
+
+Everything is `--simulate` on a scratch film project under tmp_path with scratch MUSE_DATA_DIR / AFP_STATE_DIR: zero real
+sends, no browser, the real `muse_halt.json` is never touched. The lane CLI runs as a real subprocess through a tiny
+wrapper that (a) pins the runtime identity (no manifest on disk) and (b) applies named test patches (`LANE_TEST_PATCH`).
+"""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+import pytest
+
+from muse_studio.core import lane_producer as lp
+from muse_studio.tests.test_a3_job_dir import _make_project, _render_fingerprint, _request, _req_file, _write
+
+SRC = Path(__file__).resolve().parents[2]  # <repo>/src
+TOKEN = "TOKEN-sekret-9f3a1c77d2b04e65"
+TAG, COMMIT, MSHA = "studio-rt-20261122-1", "c0ffee0123", "5" * 64
+ACCOUNT = "acc_00000001"
+
+# The wrapper pins the runtime identity (the real one needs a manifest on disk) and applies named patches. It is the ONLY
+# way tests change behaviour: the lane code under test is the production code.
+WRAPPER = r"""
+import asyncio, json, os, sys, time
+from pathlib import Path
+from muse_studio.core import lane_producer as lp
+lp.runtime_identity = lambda: (None if os.environ.get("LANE_TEST_NO_IDENT") else
+    {"tag": os.environ["LANE_TEST_TAG"], "commit": os.environ["LANE_TEST_COMMIT"], "manifest_sha256": os.environ["LANE_TEST_MSHA"]})
+patches = [p for p in os.environ.get("LANE_TEST_PATCH", "").split(",") if p]
+marker = os.environ.get("LANE_TEST_MARKER", "")
+from muse_studio.core import parallel_pool_engine as ppe
+from muse_studio.core import headless_muse_client as hmc
+from muse_studio.core import broker_bridge as bb
+orig = hmc.HeadlessMuseClient.generate_videos_batch
+
+def touch(name, text="1"):
+    if marker:
+        Path(marker + "." + name).write_text(text)
+
+if "sleep" in patches:      # the send never finishes: the test kills the process (kill -9) after the marker appears
+    async def slow(self, **kw):
+        touch("sending")
+        await asyncio.sleep(600)
+    hmc.HeadlessMuseClient.generate_videos_batch = slow
+if "count_sends" in patches:
+    async def counted(self, **kw):
+        touch("sent", kw.get("batch_id", ""))
+        return await orig(self, **kw)
+    hmc.HeadlessMuseClient.generate_videos_batch = counted
+if "drop_last" in patches or "swap_request_id" in patches or "wrong_sha" in patches or "unknown_slot" in patches:
+    async def tamper(self, **kw):
+        res = await orig(self, **kw)
+        out = Path(kw["output_dir"]) / "verified_clips"
+        slots = [s.slot_id for s in kw["shots"]]
+        if "drop_last" in patches:
+            (out / (slots[-1] + ".mp4")).unlink()
+            (out / (slots[-1] + "_receipt.json")).unlink()
+            b = out / "batch_receipt.json"
+            d = json.loads(b.read_text()); d["shots"] = [x for x in d["shots"] if x["slot_id"] != slots[-1]]; b.write_text(json.dumps(d))
+        if "swap_request_id" in patches:
+            f = out / (slots[0] + "_receipt.json")
+            d = json.loads(f.read_text()); d["request_id"] = "someone-elses-request"; f.write_text(json.dumps(d))
+            b = out / "batch_receipt.json"
+            d = json.loads(b.read_text())
+            for x in d["shots"]:
+                if x["slot_id"] == slots[0]: x["request_id"] = "someone-elses-request"
+            b.write_text(json.dumps(d))
+        if "wrong_sha" in patches:
+            (out / (slots[0] + ".mp4")).write_bytes(b"tampered clip bytes")
+        if "unknown_slot" in patches:
+            (out / "shot_99.mp4").write_bytes(b"x" * 4096)
+        return res
+    hmc.HeadlessMuseClient.generate_videos_batch = tamper
+if "record_timeout" in patches:   # the bridge call times out: UNCERTAIN, possibly recorded
+    real = bb.record_attempt
+    def hung(payload, **kw):
+        return real(payload, timeout_s=0.001)
+    bb.record_attempt = hung
+if "no_capacity" in patches:
+    ppe.ParallelPoolEngine.inspect_capacity = lambda self, **kw: {"active_account_ids": [], "granted_accounts": 0}
+    class _NoBrowser:
+        def __init__(self, *a, **k): pass
+    ppe.HeadlessMuseClient = _NoBrowser
+if "probe_locks" in patches:      # records which Muse locks are held at the moment of the bridge call
+    real = bb.record_attempt
+    def probed(payload, **kw):
+        import socket
+        held = []
+        from muse_studio.core import send_halt
+        for name in ("halt", "accounts", "lane_leases"):
+            held.append(name)
+        Path(marker + ".probe").write_text(json.dumps({"bridge_called": True}))
+        return real(payload, **kw)
+    bb.record_attempt = probed
+from muse_studio import pool_runner
+sys.exit(pool_runner.main())
+"""
+
+
+# ---- fixtures ---------------------------------------------------------------------------------------------------------
+def make_film(root: Path) -> Path:
+    """A scratch Muse film project with REAL 16:9 keyframes (the send path decodes them) and a story bible."""
+    from PIL import Image
+    proj = _make_project(root)
+    for png in sorted((proj / "assets" / "keyframes").glob("*.png")):
+        Image.new("RGB", (640, 360), (sum(map(ord, png.name)) % 255, len(png.name) * 9 % 255, 40)).save(png)
+    (proj / "story_bible.json").write_text("{}", encoding="utf-8")
+    return proj
+
+
+def make_request(proj: Path, batch_id: str = "a1b2c3d4e5f6", shot_ids=("S001", "S003"), version: int = 1,
+                 wave: str = "w1", **over: Any) -> dict:
+    manifest = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))
+    by_id = {s["shot_id"]: s for s in manifest["shots"]}
+    req = _request(proj, shot_ids=shot_ids, batch_id=batch_id, wave_id=wave, muse_tag=TAG, muse_commit=COMMIT,
+                   runtime_manifest_sha256=MSHA, account_id=ACCOUNT, **over) if False else None
+    req = _request(proj, shot_ids=shot_ids)
+    req.update({"batch_id": batch_id, "wave_id": wave, "muse_tag": TAG, "muse_commit": COMMIT,
+                "runtime_manifest_sha256": MSHA})
+    for i, slot in enumerate(req["slots"], start=1):
+        slot["shot_version"] = version
+        slot["request_id"] = f"{batch_id}-rid{i}"
+        slot["child_key"] = f"{batch_id}:ck{i}"
+        slot["input_digest"] = _render_fingerprint(by_id[slot["shot_id"]], False)
+    req.update(over)
+    return req
+
+
+class Env:
+    def __init__(self, tmp: Path):
+        self.tmp = tmp
+        self.data = tmp / "data"
+        self.afp = tmp / "afp"
+        self.data.mkdir(exist_ok=True)
+        self.afp.mkdir(exist_ok=True)
+        (self.data / "MIGRATED_FROM.json").write_text('{"test": true}', encoding="utf-8")
+        self.film = make_film(tmp)
+        self.marker = str(tmp / "mark")
+
+    def request_file(self, req: dict, name: Optional[str] = None) -> Path:
+        return _req_file(self.tmp, req, name or f"req_{req['batch_id']}/batch_request.json")
+
+    def job_dir(self, req: dict) -> Path:
+        return self.film / "jobs" / req["batch_id"]
+
+    def argv(self, req: dict, rf: Path, *extra: str, account: Optional[str] = None, simulate: bool = True) -> List[str]:
+        a = ["videos", str(self.job_dir(req)), "--batch-request", str(rf), "--film-project", str(self.film),
+             "--account", account or req["account_id"], "--max-rounds", "1"]
+        if simulate:
+            a.append("--simulate")
+        return a + list(extra)
+
+    def popen_env(self, patches: str = "", no_ident: bool = False) -> Dict[str, str]:
+        env = dict(os.environ, PYTHONPATH=str(SRC), PYTHONIOENCODING="utf-8", MUSE_DATA_DIR=str(self.data),
+                   AFP_STATE_DIR=str(self.afp), LANE_TEST_TAG=TAG, LANE_TEST_COMMIT=COMMIT, LANE_TEST_MSHA=MSHA,
+                   LANE_TEST_PATCH=patches, LANE_TEST_MARKER=self.marker)
+        env.pop("STUDIO_RUNTIME_MANIFEST", None)
+        if no_ident:
+            env["LANE_TEST_NO_IDENT"] = "1"
+        return env
+
+    def start(self, argv: Sequence[str], *, stdin: Optional[str] = None, patches: str = "", no_ident: bool = False
+              ) -> subprocess.Popen:
+        p = subprocess.Popen([sys.executable, "-c", WRAPPER, *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, encoding="utf-8", env=self.popen_env(patches, no_ident))
+        if stdin is not None:
+            p.stdin.write(stdin)
+        p.stdin.close()
+        return p
+
+    def run(self, argv: Sequence[str], *, stdin: Optional[str] = None, patches: str = "", no_ident: bool = False,
+            timeout: float = 120) -> "Run":
+        stdin = json.dumps({"lease_token": TOKEN}) + "\n" if stdin is None else stdin
+        p = self.start(argv, stdin=stdin, patches=patches, no_ident=no_ident)
+        out, err = p.communicate(timeout=timeout)
+        return Run(p.returncode, out, err)
+
+    def lane(self, req: dict, *extra: str, patches: str = "", stdin: Optional[str] = None, no_ident: bool = False,
+             account: Optional[str] = None) -> "Run":
+        return self.run(self.argv(req, self.request_file(req), *extra, account=account), patches=patches, stdin=stdin,
+                        no_ident=no_ident)
+
+
+class Run:
+    def __init__(self, code: int, out: str, err: str):
+        self.code, self.out, self.err = code, out, err
+
+    @property
+    def json(self) -> dict:
+        return json.loads(self.out)
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> Env:
+    return Env(tmp_path)
+
+
+def result_of(env: Env, req: dict) -> dict:
+    return json.loads((env.job_dir(req) / "lane_result.json").read_text(encoding="utf-8"))
+
+
+def film_ledger(env: Env) -> Optional[dict]:
+    p = env.film / "lane_ledger.json"
+    if not p.exists():
+        from film_pipeline.agentic import lane_ledger as LL
+        p = env.film / LL.LEDGER_NAME
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
+def film_attempts(env: Env) -> List[dict]:
+    led = film_ledger(env)
+    return [a for e in (led or {}).get("entries", []) for a in e["attempts"]]
+
+
+def tree_text(root: Path) -> str:
+    chunks = []
+    for p in root.rglob("*"):
+        if p.is_file():
+            try:
+                chunks.append(p.read_bytes().decode("latin-1"))
+            except OSError:
+                pass
+    return "\n".join(chunks)
+
+
+# ---- admission (Muse half of the contract) ----------------------------------------------------------------------------
+def test_a_request_exact_slots(env: Env) -> None:
+    """The job produces exactly the slots of the request: one clip and one child per slot, named by slot_id."""
+    req = make_request(env.film if False else env.film)  # noqa: E501
+    run = env.lane(req)
+    assert run.code == 0, run.out + run.err
+    res = result_of(env, req)
+    assert res["status"] == "COMPLETED"
+    assert [c["slot_id"] for c in res["children"]] == [s["slot_id"] for s in req["slots"]]
+    assert [c["request_id"] for c in res["children"]] == [s["request_id"] for s in req["slots"]]
+    clips = sorted(p.name for p in (env.job_dir(req) / "BATCHES_V2" / req["batch_id"]).rglob("*.mp4"))
+    assert clips == sorted(f"{s['slot_id']}.mp4" for s in req["slots"])  # no shot_NN stand-ins, no extras
+
+
+def test_a_request_exact_slots_validation(env: Env) -> None:
+    req = make_request(env.film)
+    ok = lp.validate_lane_request(req, film_project=env.film, job_dir=env.job_dir(req), account_id=ACCOUNT)
+    assert [s["slot_id"] for s in ok] == [s["slot_id"] for s in req["slots"]]
+    for bad, code in (({"slots": []}, "REQUEST_INVALID"), ({"kind": "stills"}, "STILLS_LANE_NOT_IMPLEMENTED"),
+                      ({"account_id": "acc_other"}, "ACCOUNT_MISMATCH"), ({"batch_id": "zzz"}, "BATCH_ID_MISMATCH"),
+                      ({"contract": "afp-muse-lane/2"}, "REQUEST_INVALID")):
+        with pytest.raises(lp.LaneRefusal) as exc:
+            lp.validate_lane_request({**req, **bad}, film_project=env.film, job_dir=env.job_dir(req), account_id=ACCOUNT)
+        assert exc.value.code == code
+    seven = {**req, "slots": [{**req["slots"][0], "slot_id": f"s{i}", "child_key": f"c{i}", "request_id": f"r{i}",
+                              "shot_id": f"S{i:03d}"} for i in range(7)]}
+    with pytest.raises(lp.LaneRefusal) as exc:
+        lp.validate_lane_request(seven, film_project=env.film, job_dir=env.job_dir(req), account_id=ACCOUNT)
+    assert exc.value.code == "TOO_MANY_SLOTS"
+
+
+def test_a_two_takes_refused(env: Env) -> None:
+    """Two takes of one shot version in one batch: refused before anything is written or sent."""
+    req = make_request(env.film)
+    twin = {**req["slots"][0], "slot_id": "shot_03", "child_key": "ckx", "request_id": "ridx", "take_index": 2}
+    req["slots"].append(twin)
+    with pytest.raises(lp.LaneRefusal) as exc:
+        lp.validate_lane_request(req, film_project=env.film, job_dir=env.job_dir(req), account_id=ACCOUNT)
+    assert exc.value.code == "TWO_TAKES_OF_VERSION"
+    run = env.lane(req, patches="count_sends")
+    assert run.code == 1 and run.json["status"] == "REFUSED"
+    assert not env.job_dir(req).exists() and film_ledger(env) is None
+    assert not Path(env.marker + ".sent").exists()
+    # another version of the same shot is still one shot twice: results are keyed by shot
+    req["slots"][2]["shot_version"] = 2
+    with pytest.raises(lp.LaneRefusal) as exc:
+        lp.validate_lane_request(req, film_project=env.film, job_dir=env.job_dir(req), account_id=ACCOUNT)
+    assert exc.value.code == "DUPLICATE_SHOT"
+
+
+@pytest.mark.parametrize("key", ["slot_id", "child_key", "request_id"])
+def test_a_duplicate_identity_refused(env: Env, key: str) -> None:
+    req = make_request(env.film)
+    req["slots"][1][key] = req["slots"][0][key]
+    with pytest.raises(lp.LaneRefusal) as exc:
+        lp.validate_lane_request(req, film_project=env.film, job_dir=env.job_dir(req), account_id=ACCOUNT)
+    assert exc.value.code == "DUPLICATE_IDENTITY"
+    run = env.lane(req)
+    assert run.code == 1 and "DUPLICATE_IDENTITY" in run.json["reason"]
+    assert not env.job_dir(req).exists() and film_ledger(env) is None
+
+
+def test_a_stale_input(env: Env) -> None:
+    """An input digest that differs from the frozen render fingerprint: STALE_INPUT, nothing recorded, nothing sent."""
+    req = make_request(env.film)
+    req["slots"][0]["input_digest"] = "0" * 64
+    run = env.lane(req, patches="count_sends")
+    assert run.code == 1, run.out + run.err
+    assert run.json["status"] == "STALE_INPUT" and "STALE_INPUT" in run.json["reason"]
+    assert not Path(env.marker + ".sent").exists()
+    assert film_ledger(env) is None  # no film-ledger attempt
+    assert not (env.job_dir(req) / "BATCHES_V2").exists()
+
+
+def test_a_failover_off(env: Env) -> None:
+    """One account, no failover: widening flags are refused and the engine only ever accepts the leased account."""
+    req = make_request(env.film)
+    rf = env.request_file(req)
+    for flag in (["--accounts", "acc_00000002"], ["--exclude-accounts", "acc_00000003"], ["--max-accounts", "2"],
+                 ["--takes", "2"], ["--clear-halt"], ["--release-unconfirmed"], ["--lane", "L1"],
+                 ["--unconfirmed-ttl-min", "5"]):
+        run = env.run(env.argv(req, rf, *flag), patches="count_sends")
+        assert run.code == 1 and run.json["code"] == "LANE_FLAG_REFUSED", (flag, run.out)
+    assert not Path(env.marker + ".sent").exists() and not env.job_dir(req).exists()
+    run = env.run(env.argv(req, rf, account="acc_other"))
+    assert run.code == 1 and "ACCOUNT_MISMATCH" in run.json["reason"]
+    from muse_studio.core.parallel_pool_engine import ParallelPoolEngine
+    eng = ParallelPoolEngine.__new__(ParallelPoolEngine)
+    eng._lane_mode_account = ACCOUNT
+    eng._sim_dispatch_ids = set()
+    assert eng._account_allowed(ACCOUNT) and not eng._account_allowed("acc_00000002")
+
+
+def test_a_lane_result_children(env: Env) -> None:
+    req = make_request(env.film)
+    run = env.lane(req)
+    assert run.code == 0, run.out + run.err
+    res = result_of(env, req)
+    assert res == run.json
+    for key in ("contract", "status", "batch_id", "muse_tag", "muse_commit", "runtime_manifest_sha256", "incarnation_id",
+                "halt_publication", "children", "passed_count", "remaining_shot_ids", "failed_shots", "batch_errors"):
+        assert key in res, key
+    assert (res["muse_tag"], res["muse_commit"], res["runtime_manifest_sha256"]) == (TAG, COMMIT, MSHA)
+    assert res["batch_id"] == req["batch_id"] and res["halt_publication"] is None and res["passed_count"] == 2
+    for child, slot in zip(res["children"], req["slots"]):
+        assert child["custody"] == "RESULT" and child["child_key"] == slot["child_key"]
+        ev = child["evidence"]
+        assert len(ev["sha256"]) == 64 and ev["bytes"] > 0
+        assert {"width", "height", "fps", "duration", "codec", "has_audio"} <= set(ev["probe"])
+    assert not list(env.job_dir(req).glob("*.tmp")) and not list(env.job_dir(req).glob("lane_result*.tmp*"))
+    ledger = json.loads((env.job_dir(req) / lp.LEDGER_NAME).read_text(encoding="utf-8"))
+    assert [e["status"] for e in ledger["entries"]] == ["RESOLVED", "RESOLVED"]
+    assert all(e["result_eligible"] for e in ledger["entries"]) and [e["take"] for e in ledger["entries"]] == [1, 1]
+    # the film-ledger attempt is the AFP ledger's single-writer record: it stays PENDING_SEND (blocking) after the run
+    assert [a["status"] for a in film_attempts(env)] == ["PENDING_SEND", "PENDING_SEND"]
+
+
+def test_a_job_dir_single_use(env: Env) -> None:
+    req = make_request(env.film)
+    assert env.lane(req).code == 0
+    before = (env.job_dir(req) / "lane_result.json").read_bytes()
+    again = env.lane(req)
+    assert again.code == 1 and "BATCH_ALREADY_STARTED" in again.json["reason"]
+    assert (env.job_dir(req) / "lane_result.json").read_bytes() == before  # never overwritten
+
+
+# ---- token ----------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("stdin", ["", "\n", "not json\n", '{"lease_token": ""}\n', '{"other": "x"}\n', "[1]\n",
+                                   '{"lease_token": 5}\n'])
+def test_a_token_missing(env: Env, stdin: str) -> None:
+    req = make_request(env.film)
+    run = env.lane(req, patches="count_sends", stdin=stdin)
+    assert run.code == 1, run.out + run.err
+    assert run.json["status"] == "REFUSED" and run.json["code"] in ("LEASE_TOKEN_MISSING", "LEASE_TOKEN_INVALID")
+    assert not env.job_dir(req).exists() and film_ledger(env) is None
+    assert not Path(env.marker + ".sent").exists()
+
+
+def test_a_token_never_stored(env: Env) -> None:
+    """The token is in memory only: not in argv, env, stdout, stderr, the job dir, the film dir or the data dir."""
+    req = make_request(env.film)
+    rf = env.request_file(req)
+    argv = env.argv(req, rf)
+    assert not any(TOKEN in a for a in argv) and TOKEN not in json.dumps(env.popen_env())
+    run = env.run(argv)
+    assert run.code == 0
+    assert TOKEN not in run.out and TOKEN not in run.err
+    for root in (env.tmp,):
+        assert TOKEN not in tree_text(root)
+    tok = lp.LeaseToken(TOKEN)
+    assert TOKEN not in repr(tok) and TOKEN not in str(tok)
+    import pickle
+    with pytest.raises(Exception):
+        pickle.dumps(tok)
+    assert lp.scrub({"a": [f"x {TOKEN} y"], f"k{TOKEN}": 1}, [TOKEN]) == {"a": ["x <redacted> y"], "k<redacted>": 1} \
+        or TOKEN not in json.dumps(lp.scrub({"a": [f"x {TOKEN} y"]}, [TOKEN]))
+
+
+def test_a_token_never_stored_after_kill(env: Env) -> None:
+    req = make_request(env.film)
+    p = env.start(env.argv(req, env.request_file(req)), stdin=json.dumps({"lease_token": TOKEN}) + "\n",
+                  patches="sleep")
+    try:
+        _wait_for(Path(env.marker + ".sending"))
+    finally:
+        p.kill()
+        p.communicate()
+    assert TOKEN not in tree_text(env.tmp)
+
+
+def _wait_for(path: Path, seconds: float = 60.0) -> None:
+    end = time.time() + seconds
+    while time.time() < end:
+        if path.exists():
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"timed out waiting for {path.name}")
+
+
+# ---- runtime identity (exit 7) --------------------------------------------------------------------------------------
+@pytest.mark.parametrize("field", ["muse_tag", "muse_commit", "runtime_manifest_sha256"])
+def test_a_tag_mismatch(env: Env, field: str) -> None:
+    req = make_request(env.film)
+    req[field] = "something-else"
+    run = env.lane(req, patches="count_sends")
+    assert run.code == 7, run.out + run.err
+    assert run.json["status"] == "RUNTIME_REFUSED" and "RUNTIME_MANIFEST_MISMATCH" in run.json["reason"]
+    assert not env.job_dir(req).exists() and film_ledger(env) is None and not Path(env.marker + ".sent").exists()
+
+
+def test_a_no_manifest_refused(env: Env) -> None:
+    req = make_request(env.film)
+    run = env.lane(req, patches="count_sends", no_ident=True)
+    assert run.code == 7 and "RUNTIME_LANE_NO_MANIFEST" in run.json["reason"]
+    assert film_ledger(env) is None
+
+
+# ---- exit 2 / exit 3 write no film-ledger attempt --------------------------------------------------------------------
+def test_a_exit23_no_attempt(env: Env) -> None:
+    req = make_request(env.film)
+    # exit 3: another lane run holds this batch
+    with lp.BatchLock(env.film, req["batch_id"]):
+        run = env.lane(req, patches="count_sends")
+    assert run.code == 3, run.out + run.err
+    assert run.json["status"] == "SESSION_CONFLICT"
+    assert film_ledger(env) is None and not Path(env.marker + ".sent").exists()
+    assert not (env.job_dir(req) / "lane_result.json").exists()
+    # exit 2: the leased account is not usable (real mode; the capacity check is patched, no browser exists)
+    run = env.run(env.argv(req, env.request_file(req), simulate=False), patches="no_capacity,count_sends")
+    assert run.code == 2, run.out + run.err
+    assert run.json["status"] == "BLOCKED_NO_ACCOUNTS"
+    assert all(c["custody"] == "NOT_SENT_PROVEN" for c in run.json["children"])
+    assert film_ledger(env) is None and not Path(env.marker + ".sent").exists()
+
+
+# ---- record before Enter ---------------------------------------------------------------------------------------------
+def test_a_ledger_blocks_after_kill(env: Env) -> None:
+    """Job A is killed (kill -9) mid-send: its attempt stays PENDING_SEND in the film ledger. Job B for the same take
+    identity (another wave) is refused by the film ledger and sends nothing."""
+    a = make_request(env.film, batch_id="aaaa11112222", wave="w1")
+    p = env.start(env.argv(a, env.request_file(a)), stdin=json.dumps({"lease_token": TOKEN}) + "\n", patches="sleep")
+    try:
+        _wait_for(Path(env.marker + ".sending"))
+    finally:
+        p.kill()
+        p.communicate()
+    assert [x["status"] for x in film_attempts(env)] == ["PENDING_SEND", "PENDING_SEND"]
+    ledger_a = json.loads((env.job_dir(a) / lp.LEDGER_NAME).read_text(encoding="utf-8"))
+    assert [e["status"] for e in ledger_a["entries"]] == ["PENDING_SEND", "PENDING_SEND"]  # durable before the send
+    assert not (env.job_dir(a) / "lane_result.json").exists()
+    b = make_request(env.film, batch_id="bbbb33334444", wave="w2")
+    run = env.lane(b, patches="count_sends")
+    assert run.code == 1, run.out + run.err
+    assert "BLOCKED_BY_FILM_LEDGER" in run.json["reason"] or "TAKE_IDENTITY_EXISTS" in run.json["reason"]
+    assert not Path(env.marker + ".sent").exists()
+    assert not (env.job_dir(b) / "BATCHES_V2").exists()
+    assert all(c["custody"] in ("NOT_SENT_PROVEN", "AMBIGUOUS") for c in run.json["children"])
+    assert len(film_attempts(env)) == 2  # B recorded nothing
+
+
+def test_a_record_timeout_blocks(env: Env) -> None:
+    """A bridge timeout is UNCERTAIN (the attempt may be recorded): no Enter, children AMBIGUOUS."""
+    req = make_request(env.film)
+    run = env.lane(req, patches="record_timeout,count_sends")
+    assert run.code == 1, run.out + run.err
+    assert run.json["status"] == "UNCERTAIN" and "RECORD_UNCERTAIN" in run.json["reason"]
+    assert all(c["custody"] == "AMBIGUOUS" for c in run.json["children"])
+    assert not Path(env.marker + ".sent").exists()
+    assert not (env.job_dir(req) / "BATCHES_V2").exists()
+
+
+def test_a_design_change_outstanding(env: Env) -> None:
+    """A killed send leaves PENDING_SEND. Changing the shot design afterwards never releases it: the entry stays
+    blocking with result_eligible false, the dead job dir is not re-run, and the new version is a new take identity."""
+    a = make_request(env.film, batch_id="aaaa11112222", shot_ids=("S001",))
+    p = env.start(env.argv(a, env.request_file(a)), stdin=json.dumps({"lease_token": TOKEN}) + "\n", patches="sleep")
+    try:
+        _wait_for(Path(env.marker + ".sending"))
+    finally:
+        p.kill()
+        p.communicate()
+    manifest_path = env.film / "shots_manifest.json"
+    m = json.loads(manifest_path.read_text(encoding="utf-8"))
+    m["shots"][0]["compiled_prompt"] = "a different design"
+    manifest_path.write_text(json.dumps(m, indent=2), encoding="utf-8")
+    again = env.lane(a, patches="count_sends")  # re-running the dead job: refused, nothing released
+    assert again.code == 1 and "BATCH_ALREADY_STARTED" in again.json["reason"]
+    ledger_a = json.loads((env.job_dir(a) / lp.LEDGER_NAME).read_text(encoding="utf-8"))
+    assert [(e["status"], e["result_eligible"]) for e in ledger_a["entries"]] == [("PENDING_SEND", False)]
+    assert [x["status"] for x in film_attempts(env)] == ["PENDING_SEND"]
+    b = make_request(env.film, batch_id="bbbb33334444", shot_ids=("S001",), version=2, wave="w2")
+    run = env.lane(b)
+    assert run.code == 0, run.out + run.err  # a new shot version is not blocked by the old identity
+    assert sorted(x["shot_version"] for x in film_attempts(env)) == [1, 2]
+    assert [x["status"] for x in film_attempts(env) if x["shot_version"] == 1] == ["PENDING_SEND"]
+
+
+def test_a_two_lanes_parallel(env: Env) -> None:
+    """Two lanes of one film (different batches and shots) run at once: both complete, both attempts recorded."""
+    a = make_request(env.film, batch_id="aaaa11112222", shot_ids=("S001",), wave="w1")
+    b = make_request(env.film, batch_id="bbbb33334444", shot_ids=("S003",), wave="w1")
+    inp = json.dumps({"lease_token": TOKEN}) + "\n"
+    pa = env.start(env.argv(a, env.request_file(a)), stdin=inp)
+    pb = env.start(env.argv(b, env.request_file(b)), stdin=inp)
+    oa, _ = pa.communicate(timeout=180)
+    ob, _ = pb.communicate(timeout=180)
+    assert (pa.returncode, pb.returncode) == (0, 0), (oa[-800:], ob[-800:])
+    assert result_of(env, a)["status"] == "COMPLETED" and result_of(env, b)["status"] == "COMPLETED"
+    assert sorted(x["shot_id"] for x in film_attempts(env)) == ["S001", "S003"]
+
+
+# ---- strict per-child RESULT (contract section 10) --------------------------------------------------------------------
+def test_a_partial_zip(env: Env) -> None:
+    """A ZIP that misses one slot: only the matching slot is RESULT, the other is AMBIGUOUS (NO_RESULT_IN_BATCH)."""
+    req = make_request(env.film)
+    run = env.lane(req, patches="drop_last")
+    assert run.code == 1, run.out + run.err
+    res = result_of(env, req)
+    assert [c["custody"] for c in res["children"]] == ["RESULT", "AMBIGUOUS"]
+    assert res["children"][1]["reason"] == "NO_RESULT_IN_BATCH" and res["status"] == "INCOMPLETE"
+    ledger = json.loads((env.job_dir(req) / lp.LEDGER_NAME).read_text(encoding="utf-8"))
+    assert [(e["status"], e["result_eligible"]) for e in ledger["entries"]] == [("RESOLVED", True),
+                                                                              ("UNCONFIRMED", False)]
+
+
+@pytest.mark.parametrize("patch,slot_index,reason", [("swap_request_id", 0, "REQUEST_ID_MISMATCH"),
+                                                      ("wrong_sha", 0, "SHA_MISMATCH")])
+def test_a_result_mismatch(env: Env, patch: str, slot_index: int, reason: str) -> None:
+    req = make_request(env.film)
+    run = env.lane(req, patches=patch)
+    assert run.code == 1, run.out + run.err
+    kids = result_of(env, req)["children"]
+    assert kids[slot_index]["custody"] == "AMBIGUOUS" and kids[slot_index]["reason"] == reason
+    assert kids[1 - slot_index]["custody"] == "RESULT"  # the untouched slot is not dragged down
+
+
+def test_a_result_unknown_slot(env: Env) -> None:
+    req = make_request(env.film)
+    run = env.lane(req, patches="unknown_slot")
+    assert run.code == 1
+    kids = result_of(env, req)["children"]
+    assert [c["custody"] for c in kids] == ["AMBIGUOUS", "AMBIGUOUS"]
+    assert {c["reason"] for c in kids} == {"UNKNOWN_SLOT_IN_RESULT"}
+
+
+def _mini_batch(tmp: Path, slots: list, batch_id: str = "b1", receipts: Optional[dict] = None,
+                clips: Optional[dict] = None) -> Path:
+    import hashlib
+    out = tmp / "batch"
+    ex = out / "verified_clips"
+    ex.mkdir(parents=True)
+    (out / "integrity_failed.json").write_text(json.dumps({"clips": []}), encoding="utf-8")
+    for s in slots:
+        data = (clips or {}).get(s["slot_id"], b"clip-" + s["slot_id"].encode() * 50)
+        (ex / f"{s['slot_id']}.mp4").write_bytes(data)
+        rec = {"batch_id": batch_id, "slot_id": s["slot_id"], "shot_id": s["shot_id"], "request_id": s["request_id"],
+               "output_file": f"{s['slot_id']}.mp4", "sha256": hashlib.sha256(data).hexdigest(), "status": "ok"}
+        rec.update((receipts or {}).get(s["slot_id"], {}))
+        (ex / f"{s['slot_id']}_receipt.json").write_text(json.dumps(rec), encoding="utf-8")
+    return out
+
+
+def _slots() -> list:
+    return [{"slot_id": f"shot_0{i}", "child_key": f"ck{i}", "shot_id": f"S00{i}", "request_id": f"rid{i}"}
+            for i in (1, 2, 3)]
+
+
+def test_a_result_mismatch_unit(tmp_path: Path) -> None:
+    slots = _slots()
+    batch = _mini_batch(tmp_path, slots, receipts={"shot_01": {"request_id": "other"}, "shot_02": {"sha256": ""},
+                                                   "shot_03": {"batch_id": "elsewhere"}})
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    assert [(c["custody"], c["reason"]) for c in kids] == [
+        ("AMBIGUOUS", "REQUEST_ID_MISMATCH"), ("AMBIGUOUS", "NO_RECEIPT_SHA"), ("AMBIGUOUS", "BATCH_ID_MISMATCH")]
+    # a clean batch is RESULT for every slot (probe errors are evidence, not a verdict)
+    clean = _mini_batch(tmp_path / "ok", slots)
+    kids, problems = lp.classify_children(slots, clean, "b1")
+    assert [c["custody"] for c in kids] == ["RESULT"] * 3 and not problems
+
+
+def test_a_result_duplicates_unit(tmp_path: Path) -> None:
+    slots = _slots()
+    batch = _mini_batch(tmp_path, slots)
+    ex = batch / "verified_clips"
+    (ex / "sub").mkdir()
+    (ex / "sub" / "shot_01.mp4").write_bytes(b"second clip")
+    (ex / "sub" / "shot_02_receipt.json").write_text((ex / "shot_02_receipt.json").read_text(encoding="utf-8"))
+    kids, _ = lp.classify_children(slots, batch, "b1")
+    assert [(c["custody"], c["reason"]) for c in kids[:2]] == [("AMBIGUOUS", "DUPLICATE_CLIP"),
+                                                              ("AMBIGUOUS", "DUPLICATE_RECEIPT")]
+    assert kids[2]["custody"] == "RESULT"
+
+
+def test_a_no_result_not_readmitted(env: Env) -> None:
+    """A slot with no result stays AMBIGUOUS and blocking: the dead job dir is not re-run and the same take identity in
+    a new batch is refused by the film ledger. Nothing is resent."""
+    a = make_request(env.film, batch_id="aaaa11112222", wave="w1")
+    run = env.lane(a, patches="drop_last")
+    assert run.code == 1
+    kids = result_of(env, a)["children"]
+    assert kids[1]["custody"] == "AMBIGUOUS" and kids[1]["reason"] == "NO_RESULT_IN_BATCH"
+    again = env.lane(a, patches="count_sends")
+    assert again.code == 1 and "BATCH_ALREADY_STARTED" in again.json["reason"]
+    b = make_request(env.film, batch_id="bbbb33334444", wave="w2")
+    run = env.lane(b, patches="count_sends")
+    assert run.code == 1 and ("BLOCKED_BY_FILM_LEDGER" in run.json["reason"] or "TAKE_IDENTITY_EXISTS" in run.json["reason"])
+    assert not Path(env.marker + ".sent").exists()
+
+
+# ---- the bridge call holds no Muse lock ------------------------------------------------------------------------------
+def test_a_record_holds_only_the_batch_lock(env: Env) -> None:
+    """The record call may run under the lane's private per-batch lock and under nothing else Muse owns: the halt file,
+    the accounts file and the lane-lease registry are all free while the bridge call is in flight."""
+    req = make_request(env.film)
+    probe = r"""
+import json, os
+from pathlib import Path
+from muse_studio.core import broker_bridge as bb
+real = bb.record_attempt
+def _free(label, ctx):
+    try:
+        with ctx():
+            return True
+    except Exception as exc:
+        return f"{label}: {type(exc).__name__}"
+def probed(payload, **kw):
+    from muse_studio.core import send_halt, lane_leases
+    from muse_studio.core.account_manager import AccountManager
+    os.environ["MUSE_ACCOUNTS_LOCK_TIMEOUT_S"] = "0.5"
+    leases = lane_leases.default_leases_path()
+    snap = {"halt": _free("halt", lambda: send_halt.halt_file_lock(timeout_s=0.5)),
+            "accounts": _free("accounts", AccountManager()._os_lock),
+            "leases": _free("leases", lambda: lane_leases._os_file_lock(leases.with_name(leases.name + ".lock"), 0.5)),
+            "film_locks": sorted(p.name for p in Path(os.environ["LANE_TEST_FILM"]).rglob("*.lock"))}
+    Path(os.environ["LANE_TEST_MARKER"] + ".probe").write_text(json.dumps(snap))
+    return real(payload, **kw)
+bb.record_attempt = probed
+"""
+    rf = env.request_file(req)
+    penv = env.popen_env()
+    penv["LANE_TEST_FILM"] = str(env.film)
+    code = probe + WRAPPER
+    p = subprocess.Popen([sys.executable, "-c", code, *env.argv(req, rf)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, encoding="utf-8", env=penv)
+    out, err = p.communicate(json.dumps({"lease_token": TOKEN}) + "\n", timeout=120)
+    assert p.returncode == 0, out + err
+    snap = json.loads(Path(env.marker + ".probe").read_text(encoding="utf-8"))
+    assert snap["film_locks"] == [f".{req['batch_id']}.lock"]
+    assert (snap["halt"], snap["accounts"], snap["leases"]) == (True, True, True), snap

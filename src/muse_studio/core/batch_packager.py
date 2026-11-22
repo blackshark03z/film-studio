@@ -145,6 +145,9 @@ class ShotItem:
     request_id: Optional[str] = None
     audio_mode: str = "NATIVE_DIALOGUE"
     extra_refs: List[Path] = field(default_factory=list)
+    # Lane mode: the AFP slot id names the clip and receipt files (<slot_id>.mp4,
+    # <slot_id>_receipt.json). Default keeps the positional shot_NN names.
+    slot_id: Optional[str] = None
 
 
 @dataclass
@@ -208,7 +211,7 @@ class BatchPackager:
 
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
             for idx, shot in enumerate(shots, start=1):
-                slot_id = f"shot_{idx:02d}"
+                slot_id = shot.slot_id or f"shot_{idx:02d}"
                 folder = f"shots/{slot_id}_{shot.shot_id}"
 
                 # 1. Đọc và lưu 00.png

@@ -22,14 +22,14 @@ from pathlib import Path
 from typing import List, Optional, Set
 
 try:
-    from .core import send_halt
+    from .core import lane_producer, send_halt
     from .core.account_manager import AccountManager
     from .core.autoprod_orchestrator import SessionConflictError
     from .core.config import ACCOUNTS_FILE, PROFILES_DIR
     from .core.lane_leases import LaneContext, LeaseRegistry, default_leases_path, read_lane_file, real_leases_path
     from .core.parallel_pool_engine import ParallelPoolEngine
 except ImportError:
-    from core import send_halt
+    from core import lane_producer, send_halt
     from core.account_manager import AccountManager
     from core.autoprod_orchestrator import SessionConflictError
     from core.config import ACCOUNTS_FILE, PROFILES_DIR
@@ -55,6 +55,14 @@ def _add_common_pool_args(p: argparse.ArgumentParser) -> None:
         default=None,
         help="Lane id: chỉ dùng tài khoản lane này đang giữ lease (mặc định lấy từ <project_dir>/lane.json nếu đang open)",
     )
+
+
+def _add_lane_args(p: argparse.ArgumentParser) -> None:
+    """AFP/Muse lane mode (contract afp-muse-lane/1). The lease token is NEVER an argument: it arrives on stdin."""
+    p.add_argument("--batch-request", default=None, metavar="PATH",
+                   help="Lane mode: the AFP batch_request.json (the lease token is read once from stdin)")
+    p.add_argument("--film-project", default=None, metavar="DIR", help="Lane mode: the AFP film project directory")
+    p.add_argument("--account", default=None, metavar="ID", help="Lane mode: the one account leased to this run")
 
 
 def _parse_csv_set(raw: str) -> Set[str]:
@@ -121,6 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Release the unconfirmed sends of one keyframe id (repeatable); same check on Muse first",
     )
     p_kf.add_argument("--no-ui-sync", action="store_true")
+    _add_lane_args(p_kf)
     _add_common_pool_args(p_kf)
 
     p_vid = sub.add_parser("videos", help="Sản xuất video hàng đợi động trên N tài khoản (N x 6 shots song song)")
@@ -151,6 +160,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Remove the machine-wide Muse halt (muse_halt.json, left by a CAPTCHA / verification "
                             "page) after clearing it on Muse")
     p_vid.add_argument("--no-ui-sync", action="store_true")
+    _add_lane_args(p_vid)
     _add_common_pool_args(p_vid)
 
     return parser
@@ -182,10 +192,54 @@ def _halted_exit(res) -> int:
     return HALTED_EXIT_CODE
 
 
+def _refuse_lane(code: str, reason: str, exit_code: int = 1) -> int:
+    print(json.dumps({"status": "REFUSED", "code": code, "reason": reason}, indent=2, ensure_ascii=False))
+    return exit_code
+
+
+def _main_lane(args: argparse.Namespace, given: List[str]) -> int:
+    """`videos --batch-request ... --film-project ... --account ...`: one AFP batch on one leased account.
+
+    The lease token is read once from stdin and kept in memory only; it never reaches argv, env, logs or files."""
+    if args.subcommand != "videos":
+        return _refuse_lane("LANE_VIDEOS_ONLY", f"--{given[0].replace('_', '-')} is only valid for 'videos'")
+    missing = [f"--{f.replace('_', '-')}" for f in ("batch_request", "film_project", "account")
+               if not getattr(args, f, None)]
+    if missing:
+        return _refuse_lane("LANE_ARGS_INCOMPLETE", "lane mode needs " + ", ".join(missing))
+    bad = lane_producer.lane_flag_problem(args)
+    if bad:
+        return _refuse_lane("LANE_FLAG_REFUSED", f"{bad} is not valid in lane mode (one account, no failover)")
+    try:
+        token = lane_producer.read_token_stdin()
+    except lane_producer.LaneRefusal as r:
+        return _refuse_lane(r.code, r.reason, r.exit_code)
+    # Lane mode: never a UI sync, no Muse lease registry; the broker lease is the only authority.
+    args.no_ui_sync = True
+    args.lane = None
+    storage_f = Path(args.accounts_file) if getattr(args, "accounts_file", None) else ACCOUNTS_FILE
+    profiles_d = Path(args.profiles_dir) if getattr(args, "profiles_dir", None) else PROFILES_DIR
+    engine = ParallelPoolEngine(account_manager=AccountManager(storage_file=storage_f, profiles_dir=profiles_d),
+                                sync_ui=False, lane=None)
+    try:
+        res, code = lane_producer.run_lane_videos(engine, args, token)
+    except lane_producer.LaneRefusal as r:
+        return _refuse_lane(r.code, r.reason, r.exit_code)
+    print(json.dumps(lane_producer.scrub(res, [token.reveal()]), indent=2, ensure_ascii=False))
+    if code == lane_producer.EXIT_HALTED:
+        print(send_halt.halted_line(res.get("halted")), file=sys.stderr)
+    elif code == lane_producer.EXIT_INTEGRITY:
+        print("[!] INTEGRITY_UNPERSISTED: the batch is AMBIGUOUS; reconcile by hand.", file=sys.stderr)
+    return code
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     _runtime_bootstrap.recheck_import_origins()  # after all imports, before the first account is read
+    lane_flags = [f for f in ("batch_request", "film_project", "account") if getattr(args, f, None)]
+    if lane_flags:
+        return _main_lane(args, lane_flags)
     engine = _build_engine(args)
     if getattr(engine, "lane", None) is not None:
         send_halt.set_lane_id(engine.lane.lane_id)

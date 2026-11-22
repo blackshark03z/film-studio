@@ -652,17 +652,23 @@ class HeadlessMuseClient:
             receipt_shots = []
             with zipfile.ZipFile(result_zip, "w", zipfile.ZIP_DEFLATED) as zf:
                 for idx, sh in enumerate(shots, start=1):
-                    slot_id = f"shot_{idx:02d}"
+                    slot_id = sh.slot_id or f"shot_{idx:02d}"
                     mp4_p = tdp / f"{slot_id}.mp4"
                     VideoProcessor.create_synthetic_test_clip(mp4_p, duration_s=min(4.0, sh.duration_s), text=sh.shot_id)
                     raw = mp4_p.read_bytes()
                     zf.writestr(f"{slot_id}.mp4", raw)
-                    receipt_shots.append({
+                    entry = {
                         "slot_id": slot_id,
                         "shot_id": sh.shot_id,
                         "output_file": f"{slot_id}.mp4",
                         "bytes": len(raw),
                         "sha256": compute_sha256(raw),
                         "status": "ok",
-                    })
+                    }
+                    if sh.request_id:
+                        # Lane mode: the slot receipt carries the full identity (batch + slot + request).
+                        entry["request_id"] = sh.request_id
+                        zf.writestr(f"{slot_id}_receipt.json", json.dumps(
+                            {"batch_id": batch_id, **entry}, indent=2))
+                    receipt_shots.append(entry)
                 zf.writestr("batch_receipt.json", json.dumps({"batch_id": batch_id, "shots": receipt_shots, "failed_shots": []}, indent=2))
