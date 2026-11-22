@@ -25,8 +25,15 @@
 - Codex on 732755e0..b5b71bc3 (D4/D5 fixes): ACCEPT, no High, no Medium.
 - B3 confirmed covered: broker check before every Enter (55c40b31) + lane mode accepts only BrokerLeaseGuard
   (e60cc053). B5 merged (b2061825).
-- In progress: B6 = contract §14 "Round B tests" coverage map + missing tests (worker, tests only; map ->
-  `docs/muse/ROUND_B_TEST_COVERAGE.md` on studio/round-b). Next: B7 -> rename/one project.
+- B6 done (e5b1b23b on studio/round-b): v8 §14 Round B coverage map `docs/muse/ROUND_B_TEST_COVERAGE.md` + 9 new
+  tests (7 AFP, 2 Muse), 9/9 three runs. First pass wrongly used v7_full (false "absent claim" finding) -> redone
+  against v8; v7-only rows marked OUT_OF_SCOPE. Two v8 items had no code: (a) intake resumes the not-published Muse
+  halt (§7.4), (b) supervisor stops every Muse lane on HALT_PENDING_UNWRITTEN (§11 accepted residual).
+- In progress: B7a (worker) = (a) Muse `halt-resume` child run by intake; (b) `lane_supervisor.stop_all_muse_lanes`
+  (CIM command-line match + taskkill /T, refuses under pytest) called by intake on HALT_PENDING_UNWRITTEN; (c) AFP
+  `halt clear` also runs a new Muse `clear-halt` (contract "one AFP command"). Decision: intake is the supervisor
+  step (no supervisor process exists); Muse writes its own halt file so AFP never takes the Muse writer lock.
+- Next: B7a review + Codex -> B7 (full suite, tag -5, drills, report, merge, push) -> rename/one project.
 
 # 2026-11-23 (night) — R2/R3 accepted, tag -1 built; D3 found, fix in progress (Owner asleep, autonomous)
 
