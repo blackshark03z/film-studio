@@ -732,6 +732,111 @@ def lane_flag_problem(args: Any) -> Optional[str]:
     return None
 
 
+class BrokerGate:
+    """The lane's pre-Enter broker gate (contract section 11, "Pre-Enter gate (v2 #4)"). One per lane run.
+
+    ``before_enter`` is called from Muse's pre-submit ``lease_guard`` (the last synchronous step before the keystroke):
+    it asks the broker to move EVERY child of the batch PREPARING -> SUBMITTING bound to this lane's incarnation. No
+    Enter is ever issued unless that one check answered OK for exactly these child keys. The first outcome is final:
+    the gate is never consulted twice, so a second call can never open a second Enter.
+
+    State read by the engine afterwards: ``consulted``, ``check_ok``, ``enter_issued`` (set immediately BEFORE the
+    keystroke and never reset), ``refusal`` (``NOT_SENT_PROVEN`` | ``UNCERTAIN`` | None). The token lives only in the
+    ``LeaseToken`` and is revealed only into the bridge call (stdin of its subprocess); nothing here stores it."""
+
+    def __init__(self, *, lease_key: str, token: LeaseToken, epoch: Optional[int], incarnation_id: str,
+                 child_keys: List[str], bridge: Any = None) -> None:
+        self._lease_key = str(lease_key)
+        self._token = token
+        self._epoch = epoch
+        self._incarnation = str(incarnation_id)
+        self.child_keys = [str(k) for k in child_keys]
+        self._bridge = bridge if bridge is not None else broker_bridge
+        self.consulted = False
+        self.check_ok = False
+        self.enter_issued = False
+        self.refusal: Optional[str] = None
+        self.refusal_refused = False      # the broker ANSWERED with a possibly-sent refusal (not a transport failure)
+        self.check_code = ""
+        self.check_cause = ""
+        self.marks: List[Dict[str, Any]] = []
+
+    def before_enter(self, still_allowed: Any) -> bool:
+        """True = the caller may issue the Enter now. ``still_allowed`` is Muse's own gate, re-read synchronously
+        after the broker said OK (a halt that arrived during the ~1 s check must still stop the keystroke)."""
+        if self.consulted:
+            return False
+        self.consulted = True
+        try:
+            res = self._bridge.check(lease_key=self._lease_key, lease_token=self._token.reveal(),
+                                     child_keys=list(self.child_keys), epoch=self._epoch,
+                                     incarnation=self._incarnation)
+        except Exception as exc:   # the bridge never puts the token in a message; keep only the type anyway
+            self.refusal, self.check_code = "UNCERTAIN", f"BRIDGE_{type(exc).__name__}"
+            return False
+        self.check_code = str(getattr(res, "code", "") or "")
+        if getattr(res, "ok", False) is True:
+            self.check_ok = True
+            try:
+                allowed = bool(still_allowed())
+            except Exception:
+                allowed = False
+            if not allowed:
+                return False        # check passed, Enter never issued: the ENTER_NOT_ISSUED path
+            self.enter_issued = True  # immediately before the keystroke; never reset
+            return True
+        if getattr(res, "not_sent_proven", False) is True:
+            self.refusal = "NOT_SENT_PROVEN"
+            data = getattr(res, "data", None) or {}
+            self.check_cause = str(data.get("cause") or getattr(res, "reason", "") or "")[:80]
+            return False
+        self.refusal = "UNCERTAIN"
+        self.refusal_refused = getattr(res, "uncertain", True) is False
+        return False
+
+    def mark_each(self, state: str, reason: str) -> List[Dict[str, Any]]:
+        """``mark`` every child with the same state; returns the failures (empty = all accepted). Blocking."""
+        failures: List[Dict[str, Any]] = []
+        for key in self.child_keys:
+            entry: Dict[str, Any] = {"child_key": key, "state": state, "reason": reason}
+            try:
+                res = self._bridge.mark(lease_key=self._lease_key, lease_token=self._token.reveal(), child_key=key,
+                                        state=state, epoch=self._epoch, incarnation=self._incarnation, reason=reason)
+                entry["ok"] = bool(getattr(res, "ok", False))
+                entry["code"] = str(getattr(res, "code", "") or "")
+            except Exception as exc:
+                entry["ok"], entry["code"] = False, f"BRIDGE_{type(exc).__name__}"
+            self.marks.append(entry)
+            if not entry["ok"]:
+                failures.append(entry)
+        return failures
+
+    def hold_after_send(self, children: List[Mapping[str, Any]]) -> None:
+        """After an Enter that may have reached Muse: ``mark(AMBIGUOUS)`` per child. The lane never closes a child
+        (finals and the spend belong to lane intake: QC, receipts and the reservation amount); AMBIGUOUS parks it HELD
+        until intake settles it. A failed mark leaves the child SUBMITTING, which is still "possibly sent"."""
+        by_key = {c.get("child_key"): c for c in children}
+        for key in self.child_keys:
+            custody = str((by_key.get(key) or {}).get("custody") or CUSTODY_AMBIGUOUS)
+            entry: Dict[str, Any] = {"child_key": key, "state": "AMBIGUOUS", "reason": f"LANE_{custody}_AWAITS_INTAKE"}
+            try:
+                res = self._bridge.mark(lease_key=self._lease_key, lease_token=self._token.reveal(), child_key=key,
+                                        state="AMBIGUOUS", epoch=self._epoch, incarnation=self._incarnation,
+                                        reason=entry["reason"])
+                entry["ok"] = bool(getattr(res, "ok", False))
+                entry["code"] = str(getattr(res, "code", "") or "")
+            except Exception as exc:
+                entry["ok"], entry["code"] = False, f"BRIDGE_{type(exc).__name__}"
+            self.marks.append(entry)
+
+    def report(self) -> Dict[str, Any]:
+        """What the gate did, for ``lane_result.json`` (no token, no reply bodies)."""
+        return {"consulted": self.consulted, "check_ok": self.check_ok, "enter_issued": self.enter_issued,
+                "refusal": self.refusal, "check_code": self.check_code, "check_cause": self.check_cause,
+                "child_keys": list(self.child_keys), "marks": list(self.marks),
+                "mark_failures": [m for m in self.marks if not m.get("ok")]}
+
+
 def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str, Any], int]:
     """Admission, record-before-Enter, one send, strict classification, ``lane_result.json``.
     Returns (result dict, exit code). Raises nothing for a refusal: it is returned as a result."""
@@ -788,15 +893,18 @@ def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str
         except JobDirError as exc:
             status = "STALE_INPUT" if exc.code == "STALE_INPUT" else "REFUSED"
             return refusal(LaneRefusal(exc.code, exc.reason, EXIT_INCOMPLETE, status))
+        lease = req.get("lease") or {}
+        gate = BrokerGate(lease_key=str(lease.get("lease_key") or ""), token=token, epoch=lease.get("epoch"),
+                          incarnation_id=incarnation_id, child_keys=[s["child_key"] for s in slots])
         res = asyncio.run(engine._run_with_lane(
             engine._lane_send_async, job_dir=job_dir, film=film, req=req, slots=slots, account_id=args.account,
-            simulate=simulate, incarnation_id=incarnation_id))
+            simulate=simulate, incarnation_id=incarnation_id, gate=gate))
         children = res.pop("children", None) or uniform_children(slots, CUSTODY_AMBIGUOUS, "NO_CLASSIFICATION")
         final = build_result(req=req, status=res.pop("status"), reason=str(res.pop("reason", "") or ""),
                              children=children, ident=ident, incarnation_id=incarnation_id, simulate=simulate,
                              ledger=res.pop("ledger", None), batch_errors=res.pop("batch_errors", None),
                              extra={k: v for k, v in res.items() if k in (
-                                 "halted", "halt_file", "halt_cleared", "integrity_unpersisted", "record", "stage")})
+                                 "halted", "halt_file", "halt_cleared", "integrity_unpersisted", "record", "stage", "broker")})
         if final["status"] == "HALTED":
             # Publication of the halt to AFP, reported by its real name (what intake's HALT_NOT_PUBLISHED matches):
             # PUBLISHED | HALT_PUBLICATION_PENDING | HALT_PENDING_UNWRITTEN | None (this process published nothing).

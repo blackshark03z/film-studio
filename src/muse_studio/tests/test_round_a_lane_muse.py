@@ -141,6 +141,67 @@ if "probe_locks" in patches:      # records which Muse locks are held at the mom
         Path(marker + ".probe").write_text(json.dumps({"bridge_called": True}))
         return real(payload, **kw)
     bb.record_attempt = probed
+if "real_stub" in patches:   # a REAL (non-simulate) lane run with a stub Muse client: no browser, no network
+    ppe.ParallelPoolEngine.inspect_capacity = lambda self, **kw: {"active_account_ids": [os.environ["LANE_TEST_ACCOUNT"]], "granted_accounts": 1}
+    class _Stub:
+        allow_auto_login = True
+        def __init__(self, am=None, *a, **k): self.am = am
+        @staticmethod
+        def compute_adaptive_timeout(n, is_video=True): return 60
+        async def generate_videos_batch(self, *, account_id, shots, batch_id, output_dir, timeout_seconds, simulate, lease_guard=None, **kw):
+            mode = os.environ.get("LANE_TEST_STUB", "ok")
+            if mode != "bypass":    # the real client: guard first, then submitted = True, then the Enter keystroke
+                if lease_guard is None or not lease_guard():
+                    raise hmc.LeaseLostException("the lease guard refused")
+            touch("enter")
+            if mode == "crash_after_enter":
+                err = RuntimeError("the connection died after the Enter")
+                err.submitted = True
+                raise err
+            return await orig(hmc.HeadlessMuseClient(self.am), account_id=account_id, shots=shots, batch_id=batch_id,
+                              output_dir=output_dir, timeout_seconds=timeout_seconds, simulate=True)
+    async def _no_kw(self, *, account_id, shots, batch_id, output_dir, timeout_seconds, simulate):
+        touch("enter")
+    if os.environ.get("LANE_TEST_STUB") == "no_kw":
+        _Stub.generate_videos_batch = _no_kw
+    ppe.HeadlessMuseClient = _Stub
+if "close_after_check" in patches:   # Muse's own gate closes between the broker check and the keystroke
+    _orig_allowed = ppe.ParallelPoolEngine._account_allowed
+    ppe.ParallelPoolEngine._account_allowed = lambda self, acc: (not os.path.exists(marker + ".closed")) and _orig_allowed(self, acc)
+if "fake_broker" in patches:   # the bridge's check / mark are recorders with a scripted answer; the token is never logged
+    def _log(rec):
+        with open(marker + ".bridge", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+    def _res(kind, code="", reason="", data=None):
+        return bb.BridgeResult(bb.Outcome[kind], code, reason, data or {})
+    def fake_check(*, lease_key, lease_token, child_keys, epoch, incarnation, **kw):
+        mode = os.environ.get("LANE_TEST_CHECK", "ok")
+        _log({"fn": "check", "lease_key": lease_key, "child_keys": list(child_keys), "epoch": epoch,
+              "incarnation": incarnation, "token_ok": lease_token == os.environ["LANE_TEST_TOKEN"],
+              "entered": os.path.exists(marker + ".enter")})
+        if mode == "raise":
+            raise OSError("the broker process exploded")
+        if mode == "ok":
+            return _res("OK", "CHECK_GO")
+        if mode == "ok_then_close":
+            Path(marker + ".closed").write_text("1")
+            return _res("OK", "CHECK_GO")
+        if mode == "not_sent":
+            return _res("NOT_SENT_PROVEN", "NOT_SENT_PROVEN", "LEASE_NOT_HELD", {"cause": "LEASE_NOT_HELD"})
+        if mode == "refused":
+            return _res("REFUSED", "ALREADY_SUBMITTING", "a child is already submitting")
+        return _res("UNCERTAIN", "", "timeout")
+    def fake_mark(*, lease_key, lease_token, child_key, state, epoch=None, incarnation="", spent=0.0, reason="", **kw):
+        _log({"fn": "mark", "child_key": child_key, "state": state, "reason": reason, "epoch": epoch,
+              "incarnation": incarnation, "token_ok": lease_token == os.environ["LANE_TEST_TOKEN"],
+              "entered": os.path.exists(marker + ".enter")})
+        if os.environ.get("LANE_TEST_MARK") == "refused" or (os.environ.get("LANE_TEST_MARK") == "raise"):
+            if os.environ.get("LANE_TEST_MARK") == "raise":
+                raise OSError("the broker process exploded")
+            return _res("REFUSED", "STALE_INCARNATION", "refused")
+        return _res("OK", "MARKED")
+    bb.check = fake_check
+    bb.mark = fake_mark
 from muse_studio import pool_runner
 sys.exit(pool_runner.main())
 """

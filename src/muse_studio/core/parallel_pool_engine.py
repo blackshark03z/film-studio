@@ -224,6 +224,10 @@ def _fresh_batch_dir(bid: str, out_dir: Path) -> Tuple[str, Path]:
     return bid, out_dir
 
 
+class _GateBypassed(RuntimeError):
+    """The client's send call returned with no Enter allowed by the broker gate (never raised in simulate)."""
+
+
 def _was_submitted(exc: BaseException) -> bool:
     """True when the client reports the batch reached Muse (message sent) before the failure."""
     return bool(getattr(exc, "submitted", False))
@@ -1686,7 +1690,22 @@ class ParallelPoolEngine:
         return asyncio.run(self._run_with_lane(self._run_videos_async, **kwargs))
 
     async def _lane_send_async(self, job_dir: Path, film: Path, req: Dict[str, Any], slots: List[Dict[str, Any]],
-                               account_id: str, simulate: bool, incarnation_id: str) -> Dict[str, Any]:
+                               account_id: str, simulate: bool, incarnation_id: str,
+                               gate: Any = None) -> Dict[str, Any]:
+        """``_lane_send_inner`` plus the broker bookkeeping that follows any Enter: after a keystroke that may have
+        reached Muse, ``mark(AMBIGUOUS)`` per child (the lane never closes a child; lane intake owns finals and spend),
+        and the gate's own report goes into the result (``broker``; never the token)."""
+        res = await self._lane_send_inner(job_dir=job_dir, film=film, req=req, slots=slots, account_id=account_id,
+                                          simulate=simulate, incarnation_id=incarnation_id, gate=gate)
+        if gate is not None and gate.consulted:
+            if gate.enter_issued:
+                await asyncio.to_thread(gate.hold_after_send, res.get("children") or [])
+            res["broker"] = gate.report()
+        return res
+
+    async def _lane_send_inner(self, job_dir: Path, film: Path, req: Dict[str, Any], slots: List[Dict[str, Any]],
+                               account_id: str, simulate: bool, incarnation_id: str,
+                               gate: Any = None) -> Dict[str, Any]:
         """One lane batch (contract afp-muse-lane/1): one account, no failover, no QC, no retry, no auto-release.
 
         Order: halt gate -> account -> film-ledger attempt (before ANY Enter) -> job-dir PENDING_SEND -> one send ->
@@ -1714,6 +1733,9 @@ class ParallelPoolEngine:
         if refused is not None:
             return out("HALTED", "HALTED_BEFORE_SEND", NOT_SENT, halted=refused.get("halted"))
 
+        if not simulate and gate is None:   # contract s11: a real send without the broker gate never happens
+            return out("REFUSED", "NO_BROKER_GATE", NOT_SENT)
+
         # One account only, failover off. A real run needs the account to be usable now (no auto-login here).
         self._lane_mode_account = account_id
         client = self.client_factory(self.account_manager)
@@ -1726,6 +1748,10 @@ class ParallelPoolEngine:
                     return out("HALTED", "HALTED_AT_CAPACITY", NOT_SENT, halted=dict(self._halt))
                 if account_id not in (cap.get("active_account_ids") or []):
                     return out("BLOCKED_NO_ACCOUNTS", "ACCOUNT_NOT_ACTIVE", NOT_SENT)
+
+            if not simulate and not _accepts_kw(client.generate_videos_batch, "lease_guard"):
+                # The pre-Enter broker check rides on the client's lease_guard; without it there is no gate.
+                return out("REFUSED", "NO_LEASE_GUARD", NOT_SENT)
 
             # Film-ledger attempt BEFORE any Enter. Holds only the private per-batch lock (no Muse halt/accounts/
             # lease lock). Off the event loop: the bridge is a blocking subprocess call.
@@ -1768,7 +1794,13 @@ class ParallelPoolEngine:
                     slot_id=s["slot_id"], request_id=s["request_id"]))
             kw: Dict[str, Any] = {}
             if _accepts_kw(client.generate_videos_batch, "lease_guard"):
-                kw["lease_guard"] = lambda acc=account_id: self._send_allowed(acc)
+                if gate is not None and not simulate:
+                    # Muse's own gate, then the broker batch check (record -> check -> Enter; contract s11). The
+                    # client sets submitted and presses Enter right after this returns True, nothing in between.
+                    kw["lease_guard"] = lambda acc=account_id: (
+                        self._send_allowed(acc) and gate.before_enter(lambda: self._send_allowed(acc)))
+                else:
+                    kw["lease_guard"] = lambda acc=account_id: self._send_allowed(acc)
 
             def settle(children: List[Dict[str, Any]]) -> None:
                 for c in children:
@@ -1784,25 +1816,78 @@ class ParallelPoolEngine:
                     e["resolved_at" if e["status"] == "RESOLVED" else "updated_at"] = stamp
                 flush()
 
-            def unsettled(status: str, reason: str, custody: str, exc: BaseException, **extra: Any) -> Dict[str, Any]:
-                children = lp.uniform_children(slots, custody, reason)
+            def unsettled(status: str, reason: str, custody: str, exc: BaseException, evidence: Any = None,
+                          entry_extra: Any = None, **extra: Any) -> Dict[str, Any]:
+                children = lp.uniform_children(slots, custody, reason, evidence)
                 if custody == AMBIG:
                     for e in entries:
                         e.update(status="UNCONFIRMED", error=str(exc)[:300], result_eligible=False)
                 else:
                     for e in entries:
                         e.update(status="RESOLVED", reason="NOT_SENT", resolved_at=stamp, result_eligible=False)
+                if entry_extra:
+                    for e in entries:
+                        e.update(entry_extra)
                 flush()
                 return {"status": status, "reason": reason, "children": children,
                         "ledger": {"ttl_min": ttl_min, "entries": entries},
                         "batch_errors": [f"{batch_id} ({account_id}): {type(exc).__name__}: {str(exc)[:200]}"],
                         **extra}
 
+            async def gate_failure(exc: BaseException) -> Optional[Dict[str, Any]]:
+                """The broker gate's verdict on a failed (or gate-bypassing) send; None = not the gate's business
+                (nothing consulted in simulate, or the Enter was issued: the normal exception mapping applies, with
+                ``submitted`` forced True so the batch is never called NOT_SENT)."""
+                if gate is None or simulate:
+                    return None
+                if not gate.consulted:
+                    if isinstance(exc, _GateBypassed):   # the client returned without ever asking the guard
+                        return unsettled("UNCERTAIN", "GATE_NOT_CONSULTED", AMBIG, exc)
+                    return None                          # failed before the guard: nothing was sent
+                if gate.enter_issued:
+                    try:
+                        exc.submitted = True
+                    except Exception:
+                        pass
+                    return None
+                evidence = {"broker_check": {"code": gate.check_code, "cause": gate.check_cause,
+                                             "refusal": gate.refusal}}
+                if gate.refusal == "NOT_SENT_PROVEN":    # fenced: this batch must never be sent under this lease
+                    return unsettled("REFUSED", "BROKER_NOT_SENT_PROVEN", NOT_SENT, exc, evidence=evidence,
+                                     entry_extra={"fenced": True})
+                if gate.refusal == "UNCERTAIN":
+                    if gate.refusal_refused:             # the broker ANSWERED a possibly-sent refusal: hold them
+                        await asyncio.to_thread(gate.mark_each, "AMBIGUOUS", "BROKER_CHECK_REFUSED")
+                    return unsettled("UNCERTAIN", "BROKER_CHECK_UNCERTAIN", AMBIG, exc, evidence=evidence)
+                # check OK for every child, then Enter never issued (Muse's own gate closed in between)
+                if isinstance(exc, LeaseLostException):
+                    self._adopt_halt_refusal(exc, account_id, batch_id)
+                failures = await asyncio.to_thread(gate.mark_each, "NOT_SENT", "ENTER_NOT_ISSUED")
+                if failures:
+                    return unsettled("UNCERTAIN", "ENTER_NOT_ISSUED_MARK_FAILED", AMBIG, exc, evidence=evidence)
+                halted = {"halted": dict(self._halt)} if self._halt is not None else {}
+                return unsettled("HALTED" if halted else "REFUSED", "ENTER_NOT_ISSUED", NOT_SENT, exc,
+                                 evidence=evidence, **halted)
+
+            async def attempt() -> Optional[Dict[str, Any]]:
+                try:
+                    await client.generate_videos_batch(
+                        account_id=account_id, shots=items, batch_id=batch_id, output_dir=out_dir,
+                        timeout_seconds=HeadlessMuseClient.compute_adaptive_timeout(len(items), is_video=True),
+                        simulate=simulate, **kw)
+                    if not simulate and gate is not None and not gate.enter_issued:
+                        raise _GateBypassed("the client returned although the pre-Enter gate never allowed an Enter")
+                except Exception as exc:
+                    gated = await gate_failure(exc)
+                    if gated is not None:
+                        return gated
+                    raise
+                return None
+
             try:
-                await client.generate_videos_batch(
-                    account_id=account_id, shots=items, batch_id=batch_id, output_dir=out_dir,
-                    timeout_seconds=HeadlessMuseClient.compute_adaptive_timeout(len(items), is_video=True),
-                    simulate=simulate, **kw)
+                early = await attempt()
+                if early is not None:
+                    return early
             except BlockedException as exc:
                 self._on_blocked(exc, account_id, batch_id)
                 sub = _was_submitted(exc)
