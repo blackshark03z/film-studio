@@ -1,3 +1,24 @@
+# 2026-11-23 (night, later) — pilot reconciled: S15/S16/S20 REGISTERED, L-pilot2b spent; 2 more defects fixed
+
+- D3 fixed 5226291b + race fixes 732755e0 (refusals before BatchLock; reclassify re-reads under the lock).
+  Codex D3: 1 High + 1 Medium -> fixed -> ACCEPT. Tag `studio-rt-20261123-2` (732755e0) built + checked.
+- Pilot 5b7651c5547e: rejudge cleared S15/S16/S20 (`_pilot_logs/23_rejudge.json`), reclassify -> RESULT
+  (`24`), `lane intake --reconcile-prepared` (`25`): 3 children REGISTERED (`RESULT_EXACT_EVIDENCE_RECONCILED`),
+  broker settled. Broker DB (read-only query): L-pilot2b RELEASED, 3 reservations SPENT 1.0 with receipt audit.
+- Alarms in `25`: AFP_EVIDENCE_CONFLICT lane_result.json / unconfirmed_submissions.json = the intake-17 evidence
+  copy differs from the files rejudge/reclassify rewrote; new copies kept under conflicts/, nothing lost.
+  BACKLOG: reconcile intake should version evidence instead of alarming.
+- DEFECT D4: qc-audit child crashed (UnicodeEncodeError, cp1252 console, Vietnamese output) -> qc FAILED.
+  Fix be4fd022: one `_child_env()` with UTF-8 stdio for every Muse child. Tag -3; re-intake (`27`): OK, qc DONE,
+  ui DONE, no alarm. Stage that missed it: tests ran with a UTF-8 console only.
+- DEFECT D5: qc-audit reported MISSING_CLIP for the 3 registered takes: lane batch dir `BATCHES_V2/<job>/` has no
+  `*_manifest.json`, so `shot_01..03.mp4` were never mapped to shots. Fix b5b71bc3: map via batch_receipt.json
+  (known shots only; receipt SHA check unchanged). Tag `studio-rt-20261123-4` (b5b71bc3) built + checked;
+  qc-audit (`28`): S15/S16/S20 PASS (S15 trims 0.5 s, S20 trims 2.25 s settle). Stage that missed it: lane
+  tests never ran qc-audit on a lane batch.
+- In progress: independent creative review of S15/S16/S20 (sheets `_pilot_logs/review_29/`); Codex on
+  732755e0..b5b71bc3. Next: B3 check -> B6 -> B7 -> rename/one project.
+
 # 2026-11-23 (night) — R2/R3 accepted, tag -1 built; D3 found, fix in progress (Owner asleep, autonomous)
 
 - Codex R2 on e494e47f: 3 High (H1 direct `generate_videos_batch` in lane mode skipped CHECK_GO with
