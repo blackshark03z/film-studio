@@ -174,6 +174,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rc.add_argument("job_dir")
 
+    p_rj = sub.add_parser(
+        "rejudge-marks",
+        help="Lane job dir: clear DESIGN_CHANGED marks the live design no longer justifies (fingerprint matches); "
+             "ledger and result are kept as *.prev-<utc>.json first (no network, no send)",
+    )
+    p_rj.add_argument("job_dir")
+
     return parser
 
 
@@ -259,6 +266,17 @@ def _main_reclassify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _main_rejudge_marks(args: argparse.Namespace) -> int:
+    """`rejudge-marks <job_dir>`: offline audited clearing of false DESIGN_CHANGED marks. No account, token or bridge."""
+    try:
+        out = lane_producer.rejudge_design_marks(Path(args.job_dir))
+    except lane_producer.LaneRefusal as r:
+        return _refuse_lane(r.code, r.reason, r.exit_code)
+    print(json.dumps({"status": "REJUDGED" if out["changed"] else "UNCHANGED", **out}, indent=2,
+                     ensure_ascii=False))
+    return 0
+
+
 def _allocator_guard(args: argparse.Namespace, lane_mode: bool) -> Optional[int]:
     """Allocator single mode (contract section 11): one plain read of the AFP claim, before any write or browser start.
 
@@ -299,6 +317,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     _runtime_bootstrap.recheck_import_origins()  # after all imports, before the first account is read
     if args.subcommand == "reclassify":
         return _main_reclassify(args)
+    if args.subcommand == "rejudge-marks":
+        return _main_rejudge_marks(args)
     lane_flags = [f for f in ("batch_request", "film_project", "account") if getattr(args, f, None)]
     if not lane_flags:
         blocked = _lane_mode_standalone_guard(args)

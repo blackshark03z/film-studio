@@ -51,9 +51,27 @@ def render_fingerprint(shot: Mapping[str, Any], simulate: bool) -> str:
 
 def load_shots(film: Path) -> Dict[str, Any]:
     """``{shot_id: shot}`` of the live film manifest. Raises ``OSError``/``ValueError``/``KeyError``/``TypeError`` when
-    the manifest cannot be read: the caller decides what an unreadable design means."""
-    live = json.loads((Path(film) / MANIFEST_NAME).read_text(encoding="utf-8"))
-    return {s["shot_id"]: s for s in live["shots"]}
+    the manifest cannot be read: the caller decides what an unreadable design means.
+
+    The film manifest stores ``first_frame_path`` / ``extra_refs`` relative to the film dir; ``render_fingerprint`` hashes
+    a file only if the path resolves, and a bare relative path would resolve against the process cwd. So each shot is a
+    shallow copy whose non-empty relative image paths are resolved against ``film``. Absolute and empty/None values are
+    left as they are."""
+    film = Path(film)
+
+    def resolve(raw: Any) -> Any:
+        return str(film / raw) if isinstance(raw, str) and raw and not Path(raw).is_absolute() else raw
+
+    live = json.loads((film / MANIFEST_NAME).read_text(encoding="utf-8"))
+    shots: Dict[str, Any] = {}
+    for s in live["shots"]:
+        shot = dict(s)
+        if "first_frame_path" in shot:
+            shot["first_frame_path"] = resolve(shot["first_frame_path"])
+        if isinstance(shot.get("extra_refs"), list):
+            shot["extra_refs"] = [resolve(r) for r in shot["extra_refs"]]
+        shots[s["shot_id"]] = shot
+    return shots
 
 
 def design_mark(shots: Mapping[str, Any], shot_id: Any, fingerprint: Any) -> Optional[str]:

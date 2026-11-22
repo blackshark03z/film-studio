@@ -733,6 +733,118 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
             lock.__exit__(None, None, None)
 
 
+def _prev_copy_path(job_dir: Path, base: str, stamp: str) -> Path:
+    """``<base>.prev-<stamp>.json`` in ``job_dir``; ``-2``, ``-3`` ... when that name is taken (never overwritten)."""
+    prev = job_dir / f"{base}.prev-{stamp}.json"
+    n = 1
+    while prev.exists():
+        n += 1
+        prev = job_dir / f"{base}.prev-{stamp}-{n}.json"
+    return prev
+
+
+def rejudge_design_marks(job_dir: Path, *, film_project: Optional[Path] = None, now: Optional[float] = None
+                         ) -> Dict[str, Any]:
+    """Audited rejudge of ``DESIGN_CHANGED`` marks that the LIVE design no longer justifies (``lane rejudge-marks``).
+
+    A mark is cleared only when the entry's recorded ``fingerprint`` is non-empty and ``design_mark`` against the live
+    film manifest now returns None (the bytes the take was sent under match the current design). A still-true
+    ``DESIGN_CHANGED`` and every other mark (``SHOT_REMOVED`` ...) are kept. Before anything is written, the ledger and
+    the result (when present) are copied byte-exact to ``*.prev-<utc>.json``; each cleared ledger entry gets a
+    ``rejudged`` record and each cleared result child loses its mark (custody/reason stay: the next ``reclassify``
+    recomputes them). Nothing is renamed, moved or deleted; no network, no bridge.
+
+    Returns ``{"changed", "batch_id", "cleared": {slot: fingerprint}, "kept": {slot: mark}, "prev_ledger",
+    "prev_result"}``. Raises ``LaneRefusal`` when the job cannot be judged; then nothing has been written."""
+    job_dir = Path(job_dir).resolve()
+    if job_dir.parent.name != "jobs":
+        raise LaneRefusal("REJUDGE_NO_FILM", "the job dir is not under <film>/jobs/")
+    film = Path(film_project).resolve() if film_project else job_dir.parent.parent
+    try:
+        req = load_request(job_dir / REQUEST_NAME)
+    except LaneRefusal:
+        raise LaneRefusal("REJUDGE_REQUEST_INVALID", "batch_request.json is missing or unreadable") from None
+    batch_id = str(req.get("batch_id") or "")
+    if not batch_id:
+        raise LaneRefusal("REJUDGE_REQUEST_INVALID", "batch_request.json has no batch_id")
+    try:
+        lock = BatchLock(film, batch_id)
+        lock.__enter__()
+    except SessionConflictError:
+        raise LaneRefusal("REJUDGE_BATCH_LOCKED", "another run holds this batch") from None
+    try:
+        ledger_path = job_dir / LEDGER_NAME
+        result_path = job_dir / LANE_RESULT_NAME
+        ledger = _load_json(ledger_path)
+        if not isinstance(ledger, dict) or not isinstance(ledger.get("entries"), list):
+            raise LaneRefusal("REJUDGE_NO_LEDGER", f"{LEDGER_NAME} is missing or unreadable")
+        result: Optional[Dict[str, Any]] = None
+        if result_path.exists():
+            loaded = _load_json(result_path)
+            if not isinstance(loaded, dict):
+                raise LaneRefusal("REJUDGE_RESULT_UNREADABLE", f"{LANE_RESULT_NAME} is unreadable")
+            if loaded.get("simulate") is not False or loaded.get("halted"):
+                raise LaneRefusal("REJUDGE_NOT_APPLICABLE",
+                                  f"{LANE_RESULT_NAME} is a simulated or halted run; nothing is rejudged")
+            result = loaded
+        try:
+            shots = load_shots(film)
+        except (OSError, ValueError, KeyError, TypeError):
+            raise LaneRefusal("REJUDGE_DESIGN_UNREADABLE", "the live film manifest cannot be read") from None
+
+        cleared: Dict[str, str] = {}
+        kept: Dict[str, str] = {}
+        cleared_entries: List[Dict[str, Any]] = []
+        for e in ledger["entries"]:
+            if not isinstance(e, dict) or e.get(INELIGIBLE_KEY) != DESIGN_CHANGED:
+                continue
+            slot = str(e.get("slot_id"))
+            fp = e.get("fingerprint")
+            mark = design_mark(shots, e.get("shot_id"), fp)
+            if mark is None and _nonempty_str(fp):
+                cleared[slot] = fp
+                cleared_entries.append(e)
+            else:
+                kept[slot] = mark or DESIGN_CHANGED       # no fingerprint to compare: the mark stays
+        out: Dict[str, Any] = {"changed": False, "batch_id": batch_id, "cleared": cleared, "kept": kept,
+                               "prev_ledger": None, "prev_result": None}
+        if not cleared:
+            return out
+
+        t = now if now is not None else time.time()
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(t))
+        prev_ledger = _prev_copy_path(job_dir, "unconfirmed_submissions", stamp)
+        _copy_durable(ledger_path, prev_ledger)
+        prev_result: Optional[Path] = None
+        if result is not None:
+            prev_result = _prev_copy_path(job_dir, "lane_result", stamp)
+            _copy_durable(result_path, prev_result)
+
+        for e in cleared_entries:
+            del e[INELIGIBLE_KEY]
+            e["rejudged"] = {"at": at, "cleared_mark": DESIGN_CHANGED, "fingerprint": e["fingerprint"],
+                             "rule": "fingerprint matches live design"}
+        write_json_durable(ledger_path, ledger)
+        if result is not None:
+            children = result.get("children")
+            for c in children if isinstance(children, list) else []:
+                if (isinstance(c, dict) and str(c.get("slot_id")) in cleared
+                        and c.get(INELIGIBLE_KEY) == DESIGN_CHANGED):
+                    del c[INELIGIBLE_KEY]
+            records = result.get("rejudged")
+            if not isinstance(records, list):
+                records = []
+            records.append({"at": at, "cleared": list(cleared), "prev_ledger": prev_ledger.name,
+                            "prev_result": prev_result.name if prev_result else None})
+            result["rejudged"] = records
+            write_json_durable(result_path, result)
+        out.update(changed=True, prev_ledger=prev_ledger.name, prev_result=prev_result.name if prev_result else None)
+        return out
+    finally:
+        lock.__exit__(None, None, None)
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # result assembly
 
