@@ -96,7 +96,7 @@ halt under the halt-file lock: `muse_studio/data/muse_halt.json` (env `MUSE_HALT
 the Web UI queue — runs ONE gate right before the submit keystroke: page challenge probe, the in-memory stop, the
 machine-wide signals (`MUSE_HALT_FILE`, `<AFP_STATE_DIR>/halt_pending/*.json`, optional `AFP_HALT_FILE`; read under
 the lock, unreadable = refuse), then the lease. `videos` / `keyframes` report `"halted"` and `"halt_publication"`
-(`PUBLISHED` / `PENDING` / `HALT_PENDING_UNWRITTEN` / `ALREADY_HALTED`) and exit **4**; `cli run-pool` and
+(`PUBLISHED` / `HALT_PUBLICATION_PENDING` / `HALT_PENDING_UNWRITTEN` / `ALREADY_HALTED`) and exit **4**; `cli run-pool` and
 `cli accounts-verify` (stops at the first BLOCKED account) exit 4 too. Every later run refuses until the Owner clears it
 on Muse and reruns with `--clear-halt` (`pool_runner keyframes|videos`); `--clear-halt` never removes `halt_pending`
 markers or the AFP halt (Owner-only), and `--simulate` ignores the halt (reported as `halt_file`). `--clear-halt`
