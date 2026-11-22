@@ -330,4 +330,27 @@ Commits: A5.1 `9b1146ad`, A5.2 `8807aafb`, A5.3 `e46ab34f` (halt publication nam
 - `send_halt.notify_broker` keeps `kind="CAPTCHA"`: `halt_info()` carries no block kind, so there is none to pass.
 - The PUBLISHED lane case is not run end to end (`notify_broker` would call the real broker bridge); only the two
   not-published names use a real lane run.
-- A6 not started.
+- A6-fix: see the next section.
+
+## 9. Checkpoint A6-fix (executor) - 2026-11-22
+
+One commit per item, each with a test that failed before the fix, on `studio/round-b`:
+- **H2** `b53dd7eb`.
+- **H3** `804134f2`: take identity of existing ledger entries and attempts is validated.
+- **M4** `dee1463e`: `_main_lane` sets the lane id, so a published halt reaches the broker.
+- **M5** `bfe22fa1`: a missing per-slot receipt is AMBIGUOUS `RECEIPT_MISSING`, not RESULT.
+- **H1** `5e3abf86`: intake re-checks every RESULT child against the LIVE design with the same predicate as
+  `lp.design_marks`, now ONE function in the new light module `muse_studio/core/design_check.py` (also the single
+  definition of the render fingerprint, used by `autoprod_orchestrator._render_fingerprint`). Redesigned -> AMBIGUOUS
+  `SLOT_INELIGIBLE_DESIGN_CHANGED`; removed -> `SLOT_INELIGIBLE_SHOT_REMOVED`; unreadable design -> AMBIGUOUS
+  `DESIGN_UNREADABLE` (fail closed; the lane stays fail open). AFP calls it through a child process (no in-process import).
+  Contract s10 (#6 and the table) updated.
+
+**Tests (offline, targeted):** 14-file set + `test_design_check.py` = 507 passed, 2 skipped, 0 failed (8m44s).
+
+**B14 `--simulate` parity rerun: yes**, because H1 touched `_render_fingerprint` (non-lane code path). Baseline `c011774f`
+output reused; run side `5e3abf86` on a fresh fixture copy: `B14_PARITY_OK: 21 children, 8 batches, 448 fields identical`
+(both sides exit 1 / INCOMPLETE, as pinned in MANIFEST.json). No real send.
+
+**Open:** symlink tests cannot run on this Windows box (skipped); leftover scratch `C:14` (~470 MB, `fx_*`, `data_*`,
+`afp_*`, `dump*`), delete not done (a recursive delete of the whole dir was denied).
