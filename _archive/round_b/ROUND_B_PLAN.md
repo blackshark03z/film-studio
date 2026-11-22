@@ -374,5 +374,7 @@ Codex round 2 left two partial items; one commit each, each with a test that fai
 **Backlog:** make every design writer take the film-ledger lock innermost (move or duplicate the lock primitive into
 `muse_studio`, fix the order `.autoprod.lock` -> film lock -> ledger lock, test with a writer racing intake).
 
+**Tests (offline, targeted):** 14-file set + `test_design_check.py` = 514 passed, 2 skipped, 0 failed (9m14s).
+
 **B14 rerun: no.** Only lane-only code changed (`lane_intake`, `lane_producer.classify_children`); no non-lane path
 (`_render_fingerprint`, compile, pool engine) was touched in A6-fix2.
