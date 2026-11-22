@@ -30,17 +30,29 @@
     §5, NEW Round A), but the producer requires them. The tests built requests directly, so the gap was never caught.
   - Halt OWNER_PAUSE cleared (record_equal True); the Muse halt is absent now.
   - Lease L-pilot1 was left ACTIVE with 3 PREPARING children; rb-pilot is settling them with `settle-not-sent`.
-- **Fix in progress (rb-pilot, `studio/round-b`):**
-  - prepare resolves the runtime identity from `<runtime_root>/<tag>.runtime_manifest.json` (+ sidecar sha);
-    callers cannot supply it;
-  - the identity goes into the request, the frozen digest and the job record;
-  - a test proves the prepare output passes producer `validate_lane_request` + `check_runtime`.
-  After the coordinator reviews the diff: cut tag `studio-rt-20261122-5`, then pilot run 2 (same film, S01-S03).
+- Lease L-pilot1: rb-pilot ran `settle-not-sent` ×3; RELEASED, settled 0.0, no ACTIVE lease left.
+- **Fix done: feae52b0 on `studio/round-b`** ("lane prepare resolves muse_commit and runtime_manifest_sha256 from the
+  pinned runtime"; 4 files: `lane_jobs.py`, `tests/conftest.py`, `tests/s2_lite_support.py`,
+  `tests/test_s2_lite_prepare.py`). Coordinator reviewed it and found it OK:
+  - `resolve_runtime_identity(muse_tag)` reads `<runtime_root>/<tag>.runtime_manifest.json`, requires the same tag
+    and a commit, and checks the sha256 of the raw bytes against the sidecar. Any failure → RUNTIME_UNAVAILABLE.
+  - Callers cannot supply the identity (SPEC_KEYS unchanged).
+  - The identity goes into the request (§5 order), the frozen digest, the job row (schema v3 with v1/v2 ALTER) and
+    `frozen.json`.
+  - 8 new tests, including the round trip through producer `validate_lane_request` + `check_runtime`.
+  - Side effect: replaying an old v2 job → JOB_DIGEST_CONFLICT, so pilot run 2 must use a NEW wave id.
+  - rb-pilot run: 329 passed, 2 skipped, 1 failed. The failure is `test_isolation_guard::test_subprocess_with_empty_env_gets_the_guard`.
+    It is environmental: the child is `python -c` with an empty env, so it has no PYTHONPATH and does not import
+    film_studio unless installed. Not touched by feae52b0. B7 must run the full suite from an installed venv.
+- Tag `studio-rt-20261122-5` (annotated, local only) = feae52b0. Runtime build log:
+  `C:ilm-work\_pilot_lane_20261122\_pilot_logs
+_build_rt5.log`.
+  Pilot run 2 → rb-pilot, after `runtime check` passes.
 - Backlog:
   - (b) `afp-film new` leaves `04_shots.json` = `{}`, so `broker acquire` fails FILM_BUDGET_UNAVAILABLE (KeyError
     'shots').
   - AFP `halt clear` does not run the Muse clear.
-- Next: review fix → tag -5 → pilot run 2 → B5 → B3 → B6 (executor) → B7 (coordinator).
+- Next: build/check tag -5 → pilot run 2 (new wave, S01-S03) → B5 → B3 → B6 (executor) → B7 (coordinator).
 
 # 2026-11-22 (late) — ONE coordinator; Round B at A6; pilot film = farmer
 
