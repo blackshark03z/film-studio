@@ -1,3 +1,30 @@
+# 2026-11-22 (night) — coordinator moved; executors restarted after the 5-hour limit
+
+- At ~22:15 the coordinator `local_f2b7d582` and executors `local_edb65856` / `local_f32725f9` all hit the 5-hour
+  limit. They cannot be reached from the current account. The new coordinator is `local_051e2b1f` ("Khôi phục phiên
+  techlead 2211", cwd `D:\AI FILM MAKER`), working from the transcripts plus this file.
+- A6-fix3 (worktree `wt-a6fix3`, branch `studio/a6-fix3` from f093c070) was left UNCOMMITTED. The coordinator
+  reviewed the diff and found it OK:
+  - new `src/muse_studio/core/film_ledger_lock.py` (byte-compatible with AFP `lane_ledger.film_ledger_lock`);
+  - all design writers wrapped (compiler, PromptRepair ×3, keyframe/anchor/setup/turnaround, `upload_ref_image`);
+  - 3 new tests.
+  The first suite run showed 25 failures, all from child processes exiting 0xC0000142 at the moment of the limit hit
+  (environmental). Re-run: 453 passed, 2 skipped. Committed as c95abba4 and merged into `studio/round-b` as d2410a1a.
+  The 3 new lock test files on the merged tree: 15 passed. **A6 is closed; B3 is unblocked.**
+- Pilot halt: no documented route cleared the Muse OWNER_PAUSE halt.
+  - The contract says AFP `halt clear` "also runs Muse --clear-halt"; this is NOT implemented. Backlog for B7.
+  - The coordinator approved a one-off `send_halt.clear_halt()` from the tag -4 runtime, with no send. Conditions:
+    reason exactly OWNER_PAUSE, sha d96b396e…, no live lane, and the cleared record must match the pre-read one or be
+    written back.
+- Tag `studio-rt-20261122-3` is retired; the pilot runtime is `studio-rt-20261122-4` = ce3e7e6c.
+- Real lane pilot → executor `local_68cd163e` ("rb-pilot", Sonnet):
+  - film = a COPY of `C:\b14\fx_head` at `C:\film-work\_pilot_lane_20261122`;
+  - S01-S03 (silent, 5 s, existing first frames), 1 batch, the account with the most quota;
+  - H1 mitigation: no compile, repair or keyframe command while the lane is outstanding.
+  - Why this film: `BLACK_PILOT_P0_20261120` is not generation-ready (0/171 keyframes), and BIKER is a production
+    film.
+- Next: A6-fix3 commit + merge into `studio/round-b` → B5 → B3 → B6 (executor) → B7 (coordinator).
+
 # 2026-11-22 (late) — ONE coordinator; Round B at A6; pilot film = farmer
 
 **Owner decisions (2026-11-22, this session):**
