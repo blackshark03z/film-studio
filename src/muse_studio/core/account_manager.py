@@ -911,7 +911,17 @@ class AccountManager:
 
     @staticmethod
     def _extract_usage_info_sync(page) -> Optional[Dict[str, Any]]:
-        """Mở modal Settings (Ctrl+,) chỉ đọc inner_text vùng Usage và bấm Escape."""
+        """Đọc hạn mức: ưu tiên server action (không mở UI), lùi về modal Settings (Ctrl+,) đọc inner_text vùng Usage."""
+        try:
+            try:
+                from .muse_quota_action import fetch_usage_via_server_action
+            except ImportError:
+                from core.muse_quota_action import fetch_usage_via_server_action
+            fast = fetch_usage_via_server_action(page)
+            if isinstance(fast, dict):
+                return fast
+        except Exception:
+            pass
         try:
             dlg = AccountManager._open_settings_dialog_sync(page)
             if dlg.count() > 0 and dlg.is_visible():
@@ -923,6 +933,7 @@ class AccountManager:
                     print(f"[!] Usage text unparsed: {txt[:350]!r}")
                 else:
                     parsed["raw_usage_snippet"] = txt[:600]
+                    parsed["source"] = "settings_dialog"
                 return parsed
         except Exception:
             pass

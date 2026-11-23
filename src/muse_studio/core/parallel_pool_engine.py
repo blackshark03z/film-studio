@@ -411,6 +411,22 @@ class ParallelPoolEngine:
             return False
         return True
 
+    def _may_hold_profile_lease(self) -> bool:
+        """Whether orphan cleanup can ever be authorized in this run: only with a writable LaneContext, whose `owns()`
+        re-reads the lease registry at call time. Broker lane mode never qualifies: the broker has no non-consuming
+        "still held" check (its gate is one-shot, reserved for the pre-Enter step) and the requested account alone
+        does not prove a live lease. Without it, no cleanup callback is passed to the client."""
+        return self._lane_mode_account is None and self.lane is not None and not self.lane.read_only
+
+    def _holds_profile_lease(self, account_id: str) -> bool:
+        """True only when a writable LaneContext confirms, at call time, that this lane holds the account's lease.
+        Broker lane mode, simulated ids, read-only and no-lane runs never qualify (no cleanup without a live lease)."""
+        if account_id in self._sim_dispatch_ids or self._lane_mode_account is not None:
+            return False
+        if self.lane is not None and not self.lane.read_only:
+            return bool(self.lane.owns(account_id))
+        return False
+
     @property
     def _halt(self) -> Optional[Dict[str, Any]]:
         """The run's halt. A real run also adopts the machine-wide stop (a block seen by another engine, project or
@@ -725,6 +741,8 @@ class ParallelPoolEngine:
                 kw: Dict[str, Any] = {}
                 if _accepts_kw(client.generate_keyframes_batch, "lease_guard"):
                     kw["lease_guard"] = lambda acc=cur_acc: self._send_allowed(acc)
+                if self._may_hold_profile_lease() and _accepts_kw(client.generate_keyframes_batch, "profile_owner_check"):
+                    kw["profile_owner_check"] = lambda acc=cur_acc: self._holds_profile_lease(acc)
                 try:
                     res = await client.generate_keyframes_batch(
                         account_id=cur_acc,
@@ -1422,6 +1440,8 @@ class ParallelPoolEngine:
                             if _accepts_kw(client.generate_videos_batch, "lease_guard"):
                                 # Checked by the client right before the submit keystroke.
                                 kw["lease_guard"] = lambda acc=cur_acc: self._send_allowed(acc)
+                            if self._may_hold_profile_lease() and _accepts_kw(client.generate_videos_batch, "profile_owner_check"):
+                                kw["profile_owner_check"] = lambda acc=cur_acc: self._holds_profile_lease(acc)
                             try:
                                 wres = await client.generate_videos_batch(
                                     account_id=cur_acc,
@@ -1811,6 +1831,8 @@ class ParallelPoolEngine:
                     kw["lease_guard"] = lp.BrokerLeaseGuard(gate, lambda acc=account_id: self._send_allowed(acc))
                 else:
                     kw["lease_guard"] = lambda acc=account_id: self._send_allowed(acc)
+            if self._may_hold_profile_lease() and _accepts_kw(client.generate_videos_batch, "profile_owner_check"):
+                kw["profile_owner_check"] = lambda acc=account_id: self._holds_profile_lease(acc)
 
             def settle(children: List[Dict[str, Any]]) -> None:
                 for c in children:

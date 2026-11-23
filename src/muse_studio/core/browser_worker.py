@@ -9,12 +9,14 @@ from playwright.async_api import async_playwright, BrowserContext, Page
 try:
     from .account_manager import AccountManager
     from .config import DEFAULT_MUSE_URL
+    from .image_shrink import fit_images_in_memory
     from .headless_muse_client import (
         BlockedException, HaltedException, HeadlessMuseClient, pre_submit_gate, raise_if_halted,
     )
 except ImportError:
     from core.account_manager import AccountManager
     from core.config import DEFAULT_MUSE_URL
+    from core.image_shrink import fit_images_in_memory
     from core.headless_muse_client import (
         BlockedException, HaltedException, HeadlessMuseClient, pre_submit_gate, raise_if_halted,
     )
@@ -107,6 +109,18 @@ class MuseBrowserWorker:
 
         self.submitted = False
         raise_if_halted(self.account_id)  # Muse sending halted machine-wide: do not even open the browser
+
+        # Reference images (max 9), shrunk in memory under Muse's 8 MiB attachment limit. Done before the browser opens
+        # and outside the try below: a failure aborts the generation before anything is uploaded or submitted.
+        valid_refs = [str(Path(r).resolve()) for r in reference_images if Path(r).exists()]
+        try:
+            attachments = fit_images_in_memory([(Path(p).name, Path(p).read_bytes()) for p in valid_refs[:9]])
+        except (ValueError, OSError) as e:
+            raise GenerationFailedException(str(e))
+        if any(a.shrunk for a in attachments):
+            print(f"[i] Reference images shrunk: {sum(a.shrunk for a in attachments)}/{len(attachments)} re-encoded, "
+                  f"total {sum(len(a.data) for a in attachments)} bytes")
+
         await self.start(headless=True)
         assert self.page is not None
 
@@ -127,13 +141,14 @@ class MuseBrowserWorker:
                 progress_callback(20, "Đang tải ảnh tham chiếu...")
 
             # 2. Nạp ảnh tham chiếu (tối đa 9 ảnh)
-            valid_refs = [str(Path(r).resolve()) for r in reference_images if Path(r).exists()]
-            if valid_refs:
+            if attachments:
                 file_inputs = self.page.locator('input[type="file"]')
                 if await file_inputs.count() > 0:
                     try:
                         # Gán file vào input
-                        await file_inputs.first.set_input_files(valid_refs[:9])
+                        await file_inputs.first.set_input_files(
+                            [{"name": a.name, "mimeType": a.mime, "buffer": a.data} for a in attachments]
+                        )
                         await asyncio.sleep(2)
                     except Exception as e:
                         print(f"[!] Warning khi upload refs: {e}")

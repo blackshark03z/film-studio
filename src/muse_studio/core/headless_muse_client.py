@@ -21,11 +21,13 @@ try:
     from . import send_halt
     from .account_manager import BLOCK_TEXT_MARKERS, CHALLENGE_PROBE_JS, AccountManager, challenge_reason
     from .batch_packager import BatchPackager, KeyframeItem, ShotItem, compute_sha256
+    from .chrome_orphan_guard import kill_orphan_profile_chrome
     from .config import DEFAULT_MUSE_URL
 except ImportError:
     from core import send_halt
     from core.account_manager import BLOCK_TEXT_MARKERS, CHALLENGE_PROBE_JS, AccountManager, challenge_reason
     from core.batch_packager import BatchPackager, KeyframeItem, ShotItem, compute_sha256
+    from core.chrome_orphan_guard import kill_orphan_profile_chrome
     from core.config import DEFAULT_MUSE_URL
 
 
@@ -304,6 +306,44 @@ class HeadlessMuseClient:
             usage_info=u_info,
         )
 
+    async def _launch_profile_context(
+        self,
+        pw: Any,
+        launch_args: Dict[str, Any],
+        account_id: str,
+        profile_owner_check: Optional[Callable[[], bool]] = None,
+    ) -> BrowserContext:
+        """Launch the persistent context; on failure, clean an orphan headless browser of THIS profile and retry once.
+
+        Cleanup only runs when `profile_owner_check()` confirms this process holds the account's lease; it only ever
+        targets the headless Playwright browser root bound to this one profile folder (never a profile sweep).
+        """
+        try:
+            return await pw.chromium.launch_persistent_context(**launch_args)
+        except Exception:
+            try:
+                owner = profile_owner_check is not None and bool(profile_owner_check())
+            except Exception:
+                owner = False
+            if not owner:
+                raise
+            killed = await asyncio.to_thread(
+                kill_orphan_profile_chrome,
+                Path(launch_args["user_data_dir"]),
+                profiles_root=self.account_manager.profiles_dir,
+                owner_check=profile_owner_check,
+            )
+            if not killed:
+                raise
+            await asyncio.sleep(1.5)
+            try:
+                still_owner = bool(profile_owner_check())
+            except Exception:
+                still_owner = False
+            if not still_owner:  # lease lost while cleaning up: never relaunch on a profile we no longer hold
+                raise
+            return await pw.chromium.launch_persistent_context(**launch_args)  # one retry only
+
     async def _dispatch_zip_and_wait_result(
         self,
         account_id: str,
@@ -312,6 +352,7 @@ class HeadlessMuseClient:
         expected_result_zip: Path,
         timeout_seconds: int = 480,
         lease_guard: Optional[Callable[[], bool]] = None,
+        profile_owner_check: Optional[Callable[[], bool]] = None,
     ) -> Path:
         """Thực thi gửi ZIP handoff qua Playwright Headless (tái sử dụng warm session nếu bật), chờ kết quả và tải về đúng file.
 
@@ -367,7 +408,7 @@ class HeadlessMuseClient:
 
                 if not reused:
                     pw = await async_playwright().start()
-                    context = await pw.chromium.launch_persistent_context(**launch_args)
+                    context = await self._launch_profile_context(pw, launch_args, account_id, profile_owner_check)
                     if acc.get("raw_cookie"):
                         parsed = self.account_manager.parse_cookie_string(acc["raw_cookie"])
                         if parsed:
@@ -396,7 +437,7 @@ class HeadlessMuseClient:
                         if res.get("status") != "READY":
                             raise SessionInvalidException(f"Không thể đăng nhập lại {account_id}: {res.get('message')}")
                         acc = self.account_manager.get_account(account_id) or acc
-                        context = await pw.chromium.launch_persistent_context(**launch_args)
+                        context = await self._launch_profile_context(pw, launch_args, account_id, profile_owner_check)
                         if acc.get("raw_cookie"):
                             parsed = self.account_manager.parse_cookie_string(acc["raw_cookie"])
                             if parsed:
@@ -539,6 +580,7 @@ class HeadlessMuseClient:
         timeout_seconds: Optional[int] = None,
         simulate: bool = False,
         lease_guard: Optional[Callable[[], bool]] = None,
+        profile_owner_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Sinh tối đa 4 keyframe 16:9 trên Muse VM, tải và giải nén đối soát."""
         eff_timeout = (
@@ -562,6 +604,7 @@ class HeadlessMuseClient:
                 expected_result_zip=result_zip,
                 timeout_seconds=eff_timeout,
                 lease_guard=lease_guard,
+                **({"profile_owner_check": profile_owner_check} if profile_owner_check is not None else {}),
             )
 
         try:
@@ -589,6 +632,7 @@ class HeadlessMuseClient:
         timeout_seconds: Optional[int] = None,
         simulate: bool = False,
         lease_guard: Optional[Callable[[], bool]] = None,
+        profile_owner_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Sinh tối đa 6 video shot trên Muse VM, tải và đối soát chặt chẽ với manifest."""
         eff_timeout = (
@@ -612,6 +656,7 @@ class HeadlessMuseClient:
                 expected_result_zip=result_zip,
                 timeout_seconds=eff_timeout,
                 lease_guard=lease_guard,
+                **({"profile_owner_check": profile_owner_check} if profile_owner_check is not None else {}),
             )
 
         try:
