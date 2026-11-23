@@ -184,3 +184,69 @@ def test_reclassify_refuses_a_failed_run_without_a_late_result(tmp_path):
     job = _gave_up_job(tmp_path)
     with pytest.raises(lp.LaneRefusal):
         lp.reclassify_job(job)
+
+
+# ---- _download_from_card: a challenge once the card is open trips the halt (Codex L47 #2) ----------------------------
+class _Nothing:
+    async def count(self):
+        return 0
+
+
+class _ChallengeAfterClickPage:
+    """The chat passed its check; clicking the result card shows a CAPTCHA and no Download button."""
+    url = CHAT
+
+    def __init__(self):
+        self.clicked = False
+
+    async def evaluate(self, script, *a):
+        from muse_studio.core.headless_muse_client import CHALLENGE_PROBE_JS
+        if script == CHALLENGE_PROBE_JS:
+            return {"widget": self.clicked, "text": ""}
+        return None
+
+    def get_by_role(self, *a, **k):
+        return _Nothing()
+
+    def locator(self, *a, **k):
+        return _Nothing()
+
+
+class _Card:
+    def __init__(self, page):
+        self.page = page
+
+    async def scroll_into_view_if_needed(self):
+        pass
+
+    async def click(self, **k):
+        self.page.clicked = True
+
+
+def test_a_challenge_after_opening_the_card_is_a_block_not_a_failure(tmp_path, monkeypatch):
+    from muse_studio.core import headless_muse_client as H
+    halts = []
+    monkeypatch.setattr(H.send_halt, "publish_halt", lambda info: halts.append(info))
+
+    async def no_sleep(*_a):
+        return None
+    monkeypatch.setattr(H.asyncio, "sleep", no_sleep)
+    client = object.__new__(H.HeadlessMuseClient)
+    page = _ChallengeAfterClickPage()
+    with pytest.raises(BlockedException):
+        asyncio.run(client._download_from_card(page, _Card(page), tmp_path / "b1_result.zip", "b1_result.zip",
+                                               "acct-1"))
+    assert len(halts) == 1 and not (tmp_path / "b1_result.zip").exists()
+
+
+@pytest.mark.parametrize("batch_id", ["../../victim", r"..\..\victim", "b2", "b1/../b1"])
+def test_a_batch_id_that_is_not_the_job_dir_name_is_refused(tmp_path, no_unpack, batch_id):
+    """Codex L47 #3: a request-derived batch_id must never steer the zip path outside the job."""
+    job = _gave_up_job(tmp_path)
+    req = json.loads((job / lp.REQUEST_NAME).read_text(encoding="utf-8"))
+    req["batch_id"] = batch_id
+    (job / lp.REQUEST_NAME).write_text(json.dumps(req), encoding="utf-8")
+    client = FakeClient()
+    before = _tree(job)
+    out = _run(job, client)
+    assert out["status"] == "NOT_APPLICABLE" and client.calls == [] and _tree(job) == before, out

@@ -159,3 +159,40 @@ def test_late_reconcile_refuses_a_child_that_never_passed_the_pre_enter_check(tm
     _recover(w)
     _refused(w, reconcile_late_result=True)
     assert all(w.child_row(i)["phase"] == "PREPARING" for i in range(2))
+
+
+def test_late_reconcile_refuses_when_a_take_destination_holds_other_bytes(tmp_path):
+    """Codex L47 #1: placement must not downgrade one child while the other is committed and settled."""
+    w = _gave_up_world(tmp_path)
+    _recover(w)
+    (w.film / "takes").mkdir(parents=True, exist_ok=True)
+    (w.film / "takes" / "S2_v1_t1.mp4").write_bytes(b"someone else's take")
+    before = _frozen(w)
+    out = intake(w, reconcile_late_result=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED" and "shot_02" in out["reason"], out
+    assert _frozen(w) == before and take_files(w) == ["S2_v1_t1.mp4"] and _audit_rows(w) == []
+    assert all(w.child_row(i)["final"] == 0 for i in range(2))
+
+
+def test_late_reconcile_settles_nothing_when_a_register_is_refused_after_placement(tmp_path, monkeypatch):
+    from film_pipeline.production import takes as T
+    real = T.register_take
+
+    def flaky(afp_root, film_id, shot_id, *a, **k):
+        if shot_id == w.slot(1)["shot_id"]:
+            raise ValueError("refused")
+        return real(afp_root, film_id, shot_id, *a, **k)
+
+    w = _gave_up_world(tmp_path)
+    _recover(w)
+    ledger_before = json.dumps(w.read_ledger(), sort_keys=True)
+    monkeypatch.setattr(T, "register_take", flaky)
+    out = intake(w, reconcile_late_result=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert json.dumps(w.read_ledger(), sort_keys=True) == ledger_before and _audit_rows(w) == []
+    assert all(w.child_row(i)["final"] == 0 for i in range(2))
+    assert {s for s, _r in states(w).values()} == {"AMBIGUOUS"}
+    monkeypatch.setattr(T, "register_take", real)   # the re-run is idempotent and completes
+    again = intake(w, reconcile_late_result=True)
+    assert again["ok"] and again["state"] == "REGISTERED", again
+    assert all(w.child_row(i)["final"] == 1 for i in range(2))

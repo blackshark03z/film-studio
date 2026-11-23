@@ -83,8 +83,12 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
     slots = [s for s in (req.get("slots") or []) if isinstance(s, dict)]
     if not batch_id or kind not in lp.OUTPUT_FOLDER or not slots or old.get("batch_id") not in (None, batch_id):
         return _out("NOT_APPLICABLE", "request has no usable batch_id / kind / slots")
+    if batch_id != job_dir.name:   # the lane contract: <film>/jobs/<batch_id>; also no path components in the id
+        return _out("NOT_APPLICABLE", "batch_id differs from the job dir name")
     account_id = str(old.get("account_id") or "")
     batch_dir = job_dir / lp.BATCHES_DIR / batch_id
+    if not batch_dir.resolve().is_relative_to(job_dir / lp.BATCHES_DIR):
+        return _out("NOT_APPLICABLE", "batch dir escapes the job dir")
     if not account_id or not batch_dir.is_dir():
         return _out("NOT_APPLICABLE", "no account_id in lane_result or no batch dir")
     zip_name = result_zip_name(batch_id, kind)

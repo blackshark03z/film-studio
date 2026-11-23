@@ -573,7 +573,7 @@ class HeadlessMuseClient:
                     )
 
                 # 4. Cuộn & bấm thẻ để mở nút Download, sau đó tải về chính xác
-                await self._download_from_card(page, found_card, expected_result_zip, expected_zip_name)
+                await self._download_from_card(page, found_card, expected_result_zip, expected_zip_name, account_id)
 
                 try:
                     # Best-effort: the result is already on disk, a bookkeeping error must not discard it.
@@ -634,8 +634,11 @@ class HeadlessMuseClient:
                             pass
 
     async def _download_from_card(self, page: Page, found_card: Any, expected_result_zip: Path,
-                                  expected_zip_name: str) -> Path:
-        """Open the result attachment card and save its download to `expected_result_zip` (must be a valid ZIP)."""
+                                  expected_zip_name: str, account_id: Optional[str] = None) -> Path:
+        """Open the result attachment card and save its download to `expected_result_zip` (must be a valid ZIP).
+
+        A challenge that appears once the card is open (or that makes the download fail) trips the machine-wide halt
+        (BlockedException), never a plain GenerationFailedException."""
         await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         await asyncio.sleep(0.8)
         await found_card.scroll_into_view_if_needed()
@@ -647,6 +650,7 @@ class HeadlessMuseClient:
         except Exception:
             await found_card.dispatch_event("click")
         await asyncio.sleep(1.5)
+        await self._check_page_errors(page, account_id)
 
         dl_btn = page.get_by_role("button", name="Download", exact=True)
         if await dl_btn.count() == 0:
@@ -655,12 +659,19 @@ class HeadlessMuseClient:
             dl_btn = page.locator('[aria-label*="download" i], [title*="download" i]')
 
         if await dl_btn.count() == 0:
+            await self._check_page_errors(page, account_id)
             raise GenerationFailedException(f"Tìm thấy thẻ {expected_zip_name} nhưng không thấy nút Download")
 
-        async with page.expect_download(timeout=90000) as download_info:
-            await dl_btn.first.click(force=True)
-        download = await download_info.value
-        await download.save_as(str(expected_result_zip))
+        try:
+            async with page.expect_download(timeout=90000) as download_info:
+                await dl_btn.first.click(force=True)
+            download = await download_info.value
+            await download.save_as(str(expected_result_zip))
+        except (BlockedException, QuotaExceededException):
+            raise
+        except Exception:
+            await self._check_page_errors(page, account_id)
+            raise
 
         if not expected_result_zip.exists() or not zipfile.is_zipfile(expected_result_zip):
             raise GenerationFailedException(f"File tải về {expected_result_zip} bị rỗng hoặc không phải ZIP hợp lệ")
@@ -733,7 +744,7 @@ class HeadlessMuseClient:
                     card = await self._find_attachment_card(page, expected_result_zip.name)
                     if card is not None:
                         return await self._download_from_card(page, card, expected_result_zip,
-                                                              expected_result_zip.name)
+                                                              expected_result_zip.name, account_id)
                     if time.time() - start_t >= wait_seconds:
                         return None
                     await asyncio.sleep(2.5)

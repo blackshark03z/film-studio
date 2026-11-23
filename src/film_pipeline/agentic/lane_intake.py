@@ -1125,6 +1125,12 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
         held = [f"{d.slot['slot_id']}:{d.reason}" for d in decisions if d.state != "REGISTERED"]
         if held:
             raise ReconcileRefused("every child must be an exact RESULT; held under the locks: " + ", ".join(held))
+        # placement may not downgrade a child either: preflight every take destination before anything moves
+        clash = [d.slot["slot_id"] for d in decisions if d.clip is not None
+                 and (dst := afp_root / "takes" / _take_file_name(d.slot, d.clip.suffix)).exists()
+                 and sha256_file(dst) != sha256_file(d.clip)]
+        if clash:
+            raise ReconcileRefused("take file already exists with other bytes: " + ", ".join(clash))
     # 2. files: the Muse side (BATCHES_V2/<batch>, verified_clips), the AFP side (takes, quarantine, evidence)
     conflict_root = afp_root / "takes" / "jobs" / job_dir_name / "intake_conflicts"
     for rel, dst_root in (("BATCHES_V2/" + batch_id, muse_film / "BATCHES_V2" / batch_id),):
@@ -1172,6 +1178,11 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
                 alarms.append(("VERIFIED_CLIP_CONFLICT", p.name))
     for c in merge_move(stage_afp, afp_root / "takes" / "jobs" / job_dir_name / "intake", conflict_root):
         alarms.append(("AFP_EVIDENCE_CONFLICT", c))
+    if ctx.reconciling:   # a register refusal after placement: no ledger update, no settlement (the job stays held;
+        # a re-run is idempotent: same bytes place again, register_take finds its own provider_job_id)
+        held = [f"{d.slot['slot_id']}:{d.reason}" for d in decisions if d.state != "REGISTERED"]
+        if held:
+            raise ReconcileRefused("a child was downgraded while placing files: " + ", ".join(held))
     # 3. the ledger: update the attempts the lane published (never create one)
     if ledger is not None:
         patches: dict[tuple[str, str, str], Any] = {}
