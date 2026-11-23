@@ -6,7 +6,8 @@
     "target_duration_s": 85.0,
     "bible_warnings": [],
     "coverage_warnings": [
-      "CH02: Thiếu Wide Shot hoặc Two-Shot thiết lập không gian."
+      "CH02: Thiếu Wide Shot hoặc Two-Shot thiết lập không gian.",
+      "SHORT_LINE_LONG_WINDOW (S10): 2-word line in a 10s shot/speech window; the model tends to pad or repeat it. Give the line a tight timing window (e.g. [1-2 s]) or use a shorter shot. No per-beat duration_s override exists yet (dialogue shots are fixed at 10 s)."
     ],
     "staging_review": [
       {
@@ -728,7 +729,8 @@
     "target_duration_s": 80.0,
     "bible_warnings": [],
     "coverage_warnings": [
-      "CH02: Thiếu Wide Shot hoặc Two-Shot thiết lập không gian."
+      "CH02: Thiếu Wide Shot hoặc Two-Shot thiết lập không gian.",
+      "SHORT_LINE_LONG_WINDOW (S10): 2-word line in a 10s shot/speech window; the model tends to pad or repeat it. Give the line a tight timing window (e.g. [1-2 s]) or use a shorter shot. No per-beat duration_s override exists yet (dialogue shots are fixed at 10 s)."
     ],
     "staging_review": [
       {

@@ -140,6 +140,29 @@ class ScreenplayCompiler:
             "status": "OVER_CAPACITY" if est > capacity else "FITS",
         }
 
+    # A line this short in a window this long invites padding or repeating ("The bet. The bet.", P1 S07).
+    SHORT_LINE_MAX_WORDS = 3
+    SHORT_LINE_WINDOW_S = 8.0
+
+    @classmethod
+    def short_line_window_warning(cls, shot: Dict[str, Any]) -> Optional[str]:
+        """WARN (never blocks) when a spoken line of <=3 words sits in a >=8 s shot or speech window."""
+        timing = shot.get("dialogue_timing") or {}
+        words = timing.get("spoken_words")
+        if not isinstance(words, int) or not 0 < words <= cls.SHORT_LINE_MAX_WORDS:
+            return None
+        window = timing.get("speech_window_s") or [0.0, 0.0]
+        speech_s = float(window[1]) - float(window[0])
+        shot_s = float(shot.get("duration_s") or 0.0)
+        if max(shot_s, speech_s) < cls.SHORT_LINE_WINDOW_S:
+            return None
+        return (
+            f"SHORT_LINE_LONG_WINDOW ({shot.get('shot_id')}): {words}-word line in a {max(shot_s, speech_s):g}s "
+            f"shot/speech window; the model tends to pad or repeat it. Give the line a tight timing window "
+            f"(e.g. [1-2 s]) or use a shorter shot. No per-beat duration_s override exists yet "
+            f"(dialogue shots are fixed at 10 s)."
+        )
+
     @classmethod
     def validate_story_bible(
         cls,
@@ -988,6 +1011,9 @@ class ScreenplayCompiler:
             f"DIALOGUE_OVER_CAPACITY ({s['shot_id']}): ~{s['dialogue_timing']['est_speech_s']}s estimated speech "
             f"exceeds {s['dialogue_timing']['capacity_s']}s; split the line at a sentence boundary before render."
             for s in shots if (s.get("dialogue_timing") or {}).get("status") == "OVER_CAPACITY"
+        )
+        coverage_warnings.extend(
+            w for w in (cls.short_line_window_warning(s) for s in shots) if w
         )
         coverage_warnings.extend(
             f"STAGING_{row['outcome'].upper()} ({row['source_beat_id']}): {row['reason']}"
