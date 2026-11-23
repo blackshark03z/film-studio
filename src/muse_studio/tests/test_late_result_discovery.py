@@ -902,6 +902,68 @@ def test_a_download_served_under_another_batchs_name_is_not_saved(tmp_path, monk
         dest.unlink()
 
 
+def test_a_challenge_shown_during_the_scroll_stops_the_card_click(tmp_path, monkeypatch):
+    _no_waits(monkeypatch)
+    clicks, seen = [], {"challenge": False}
+    name = "9428125c72e4_result.zip"
+
+    class Card(_SwapCard):
+        async def scroll_into_view_if_needed(self):
+            seen["challenge"] = True          # the challenge page appears while the list scrolls
+
+    async def check(cls, pg, account_id=None, batch_id=None):
+        if seen["challenge"]:
+            raise BlockedException("captcha")
+    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors", classmethod(check))
+    with pytest.raises(BlockedException):
+        asyncio.run(_client()._download_from_card(_DlPage(clicks, name), Card(name, name, clicks), tmp_path / name,
+                                                  name, "acct-1", honour_halt=True, exact_name=True))
+    assert clicks == ["pin"] and not (tmp_path / name).exists(), clicks
+
+
+def test_receipt_chat_recovery_honours_the_halt_and_pins_the_card(tmp_path, monkeypatch):
+    c, seen = _client(), {}
+
+    class Pg:
+        url = MUSE + "/chat/abc"
+
+        async def goto(self, *_a, **_k):
+            return None
+
+    @contextlib.asynccontextmanager
+    async def session(account_id, check=None):
+        yield Pg()
+    c._readonly_session = session
+
+    async def none(*_a, **_k):
+        return None
+
+    async def ready(_pg):
+        return True
+
+    async def find(pg, name, exact=False):
+        return ("card", name)
+
+    async def download(self_, pg, card, dest, name, account_id=None, honour_halt=False, exact_name=False):
+        seen.update(honour_halt=honour_halt, exact_name=exact_name)
+        return Path(dest)
+    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors", classmethod(lambda cls, *a, **k: none()))
+    monkeypatch.setattr(H.HeadlessMuseClient, "_is_chat_ready", staticmethod(ready))
+    monkeypatch.setattr(H.HeadlessMuseClient, "_find_attachment_card", staticmethod(find))
+    monkeypatch.setattr(H.HeadlessMuseClient, "_download_from_card", download)
+    monkeypatch.setattr(H, "safe_chat_url", lambda u, base: u)
+    got = asyncio.run(c.recover_result_zip("acct-1", Pg.url, tmp_path / "b1_result.zip", wait_seconds=0))
+    assert got == tmp_path / "b1_result.zip" and seen == {"honour_halt": True, "exact_name": True}
+
+    def halted(*_a, **_k):
+        raise H.HaltedException("machine-wide halt")
+    monkeypatch.setattr(H, "raise_if_halted", halted)
+    seen.clear()
+    with pytest.raises(H.HaltedException):
+        asyncio.run(c.recover_result_zip("acct-1", Pg.url, tmp_path / "b1_result.zip", wait_seconds=0))
+    assert seen == {}
+
+
 class _ScrollPage:
     """Activity list that adds an older group only after three scrolls (a group spanning several viewports)."""
 

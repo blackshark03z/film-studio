@@ -909,12 +909,14 @@ class HeadlessMuseClient:
 
         A challenge that appears once the card is open (or that makes the download fail) trips the machine-wide halt
         (BlockedException), never a plain GenerationFailedException. With `honour_halt` (late-result discovery) a
-        machine-wide halt is checked right before each click. With `exact_name` (late-result recovery) the card is
+        machine-wide halt and a challenge page are checked right before each click. With `exact_name` (late-result recovery) the card is
         pinned to its DOM node before scrolling and its exact file name is checked again right before the click, so
         a virtualised list that remounts another batch's card at the same index can never be opened and saved under
         this batch's name; a download whose own file name names another result zip is refused too."""
-        def _halt_gate() -> None:
+        async def _halt_gate() -> None:
             if honour_halt:
+                raise_if_halted(account_id)
+                await self._check_page_errors(page, account_id)   # a challenge shown during the scroll/wait
                 raise_if_halted(account_id)
 
         if exact_name:
@@ -940,11 +942,11 @@ class HeadlessMuseClient:
                 raise GenerationFailedException(
                     f"Thẻ kết quả đổi sau khi cuộn, không còn đúng tên {expected_zip_name}; không tải")
 
-        _halt_gate()
+        await _halt_gate()
         try:
             await found_card.click(force=True, timeout=5000)
         except Exception:
-            _halt_gate()
+            await _halt_gate()
             await found_card.dispatch_event("click")
         await asyncio.sleep(1.5)
         await self._check_page_errors(page, account_id)
@@ -959,7 +961,7 @@ class HeadlessMuseClient:
             await self._check_page_errors(page, account_id)
             raise GenerationFailedException(f"Tìm thấy thẻ {expected_zip_name} nhưng không thấy nút Download")
 
-        _halt_gate()
+        await _halt_gate()
         try:
             async with page.expect_download(timeout=90000) as download_info:
                 await dl_btn.first.click(force=True)
@@ -1068,11 +1070,13 @@ class HeadlessMuseClient:
                 return None  # redirected away from the recorded chat: it is gone or belongs elsewhere
             start_t = time.time()
             while True:
+                raise_if_halted(account_id)
                 await self._check_page_errors(page, account_id)
                 card = await self._find_attachment_card(page, expected_result_zip.name, exact=True)
                 if card is not None:
                     return await self._download_from_card(page, card, expected_result_zip,
-                                                          expected_result_zip.name, account_id, exact_name=True)
+                                                          expected_result_zip.name, account_id,
+                                                          honour_halt=True, exact_name=True)
                 if time.time() - start_t >= wait_seconds:
                     return None
                 await asyncio.sleep(2.5)
