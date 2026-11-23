@@ -1,0 +1,1613 @@
+"""Fast Muse pre-production: SRT/script -> rated `shots_manifest.json` in minutes.
+
+Two machine steps around one LLM fan-out:
+
+1. `prepare(P, source)` splits the source into numbered segments (sentences, speaker turns `>>`, sound tags
+   `[...]`), groups them into chunks per chapter and writes one bible task plus one task per chunk under
+   `<P>/preprod/tasks/`. Each task names its answer file under `<P>/preprod/answers/`.
+2. The LLM step answers the tasks: the bible task first, then every chunk task in parallel. Answers reference
+   segment ids, never retyped text, so the source words reach the beats verbatim. Any runner works: Claude Code
+   subagents (recipe in `.claude/skills/muse-director/references/preprod.md`) or `run_with_callable` with a
+   `llm_callable(prompt) -> dict | str`.
+3. `finish(P)` validates every answer (bad chunks are listed for re-run only), merges them into
+   `story_bible.json` + `beats.json` with deterministic interaction-contract defaults, splits over-long lines at
+   segment/comma boundaries, checks that every source segment is used exactly once, compiles, rates each shot's
+   generability by rule (`references/generability.md`), restages RED shots by rule, recompiles and writes
+   `preprod_report.json` + `generability_review.md`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+try:
+    from .srt_diarizer import parse_srt
+    from .srt_normalizer import SRTNormalizer
+    from .screenplay_compiler import ScreenplayCompiler, StoryBibleError
+    from .staging import plan_staging
+    from .film_ledger_lock import film_ledger_lock
+except ImportError:  # pragma: no cover - legacy flat import path
+    from core.srt_diarizer import parse_srt
+    from core.srt_normalizer import SRTNormalizer
+    from core.screenplay_compiler import ScreenplayCompiler, StoryBibleError
+    from core.staging import plan_staging
+    from core.film_ledger_lock import film_ledger_lock
+
+
+SCHEMA_VERSION = "preprod/1"
+DEFAULT_CHUNK_SEGMENTS = 30
+MAX_FORCED_SEGMENT_WORDS = 40
+MIN_TAIL_SEGMENTS = 8
+SYNTH_WORDS_PER_S = 2.4
+
+FRAMINGS = (
+    "Wide Establishing Shot",
+    "Wide Shot",
+    "Medium Wide Shot",
+    "Medium Shot",
+    "Medium Two-Shot",
+    "Medium Close-up",
+    "Medium Close-up over-the-shoulder",
+    "Close-up",
+    "Extreme Close-up",
+    "Insert",
+)
+_FRAMING_BY_KEY = {f.lower(): f for f in FRAMINGS}
+LISTENER_ANCHORS = ("VISIBLE", "OTS_FOREGROUND", "OFF_FRAME", "NONE")
+SIDES = ("screen-left", "screen-right")
+STAGING_KINDS = ("omit", "reaction", "state_insert", "source_action")
+TAKES_BY_LEVEL = {"GREEN": 1, "AMBER": 2, "UNKNOWN": 3, "RED": 0}
+LEVEL_RANK = {"GREEN": 0, "AMBER": 1, "UNKNOWN": 2, "RED": 3}
+
+_ABBREV = {"mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.", "vs.", "etc.", "mt.", "no."}
+_TAG_RE = re.compile(r"\[[^\]]{1,40}\]")
+_TOKEN_RE = re.compile(r">>|\[[^\]]{1,40}\]|\S+")
+_SENT_END_RE = re.compile(r"[.!?…]+[\"'”’)\]]*$")
+_COLON_SPEAKER_RE = re.compile(r"^\s*([A-Z][A-Za-z .'\-]{0,30}):\s+(.+)$")
+
+
+# --------------------------------------------------------------------------------------------------- paths
+
+
+def preprod_dir(project_dir: Path) -> Path:
+    return Path(project_dir) / "preprod"
+
+
+def _manifest_path(project_dir: Path) -> Path:
+    return preprod_dir(project_dir) / "manifest.json"
+
+
+def _read_json(path: Path) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _words(text: str) -> int:
+    return len(re.findall(r"[^\W_]+(?:'[^\W_]+)*", text or ""))
+
+
+def _norm_tokens(text: str) -> List[str]:
+    return re.sub(r"[^\w\s']", " ", (text or "").lower().replace("’", "'")).split()
+
+
+# ------------------------------------------------------------------------------------------------ segmenter
+
+
+def _is_sentence_end(word: str) -> bool:
+    low = word.lower()
+    if low in _ABBREV or re.fullmatch(r"(?:[A-Za-z]\.){2,}", word):
+        return False
+    return bool(_SENT_END_RE.search(word))
+
+
+def _cue_lines_dedup(cues: List[Any]) -> List[Tuple[Any, str]]:
+    """Drop exact repeats and rolling-caption overlap (first line == previous cue's last line)."""
+    out: List[Tuple[Any, str]] = []
+    prev_lines: List[str] = []
+    for cue in cues:
+        lines = [ln.strip() for ln in (cue.text or "").splitlines() if ln.strip()]
+        if not lines:
+            continue
+        if lines == prev_lines:
+            continue
+        if prev_lines and len(lines) > 1 and lines[0] == prev_lines[-1]:
+            lines = lines[1:]
+        prev_lines = [ln.strip() for ln in (cue.text or "").splitlines() if ln.strip()]
+        out.append((cue, " ".join(lines)))
+    return out
+
+
+def segment_srt(srt_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Split an SRT into sentence segments; `>>` starts a new speaker turn, `[tag]` becomes a sound segment.
+
+    Returns (segments, dropped_cta_texts). Times are interpolated per word inside each cue; an overlapping
+    YouTube cue ends where the next cue starts.
+    """
+    cues = parse_srt(Path(srt_path))
+    entries = _cue_lines_dedup(cues)
+    words: List[Dict[str, Any]] = []  # {"w", "t0", "t1", "cue", "turn"} or {"tag", ...}
+    for i, (cue, text) in enumerate(entries):
+        start, end = float(cue.start_s), float(cue.end_s)
+        if i + 1 < len(entries):
+            nxt = float(entries[i + 1][0].start_s)
+            if start < nxt < end:
+                end = nxt
+        tokens = _TOKEN_RE.findall(text)
+        spoken = [t for t in tokens if t != ">>" and not _TAG_RE.fullmatch(t)]
+        step = (end - start) / max(1, len(spoken))
+        k = 0
+        turn = False
+        for tok in tokens:
+            if tok == ">>":
+                turn = True
+                continue
+            t0 = start + k * step
+            if _TAG_RE.fullmatch(tok):
+                words.append({"tag": tok.strip("[]").strip(), "t0": round(t0, 2), "t1": round(t0, 2), "cue": cue.index})
+                continue
+            words.append({"w": tok, "t0": round(t0, 2), "t1": round(t0 + step, 2), "cue": cue.index, "turn": turn})
+            turn = False
+            k += 1
+
+    segments: List[Dict[str, Any]] = []
+    buf: List[Dict[str, Any]] = []
+    pending_turn = True
+
+    def flush() -> None:
+        nonlocal buf, pending_turn
+        if not buf:
+            return
+        segments.append({
+            "kind": "text",
+            "text": " ".join(w["w"] for w in buf),
+            "start_s": buf[0]["t0"],
+            "end_s": buf[-1]["t1"],
+            "turn_start": pending_turn,
+            "cues": sorted({w["cue"] for w in buf}),
+        })
+        buf = []
+        pending_turn = False
+
+    for w in words:
+        if "tag" in w:
+            flush()
+            segments.append({
+                "kind": "sound", "text": f"[{w['tag']}]", "start_s": w["t0"], "end_s": w["t1"],
+                "turn_start": False, "cues": [w["cue"]],
+            })
+            continue
+        if w["turn"]:
+            flush()
+            pending_turn = True
+        buf.append(w)
+        if _is_sentence_end(w["w"]) or len(buf) >= MAX_FORCED_SEGMENT_WORDS:
+            flush()
+    flush()
+    return _drop_cta_and_number(segments)
+
+
+def segment_text_script(path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Plain-text script: paragraphs -> sentences; `NAME: line` starts a turn. Synthetic timing at 2.4 words/s."""
+    raw = Path(path).read_text(encoding="utf-8-sig", errors="ignore")
+    segments: List[Dict[str, Any]] = []
+    t = 0.0
+    for para in re.split(r"\n\s*\n", raw):
+        para = " ".join(ln.strip() for ln in para.splitlines() if ln.strip())
+        if not para:
+            continue
+        hint = None
+        m = _COLON_SPEAKER_RE.match(para)
+        if m:
+            hint, para = m.group(1).strip(), m.group(2).strip()
+        first = True
+        for tag_or_text in re.split(r"(\[[^\]]{1,40}\])", para):
+            if not tag_or_text.strip():
+                continue
+            if _TAG_RE.fullmatch(tag_or_text.strip()):
+                segments.append({"kind": "sound", "text": tag_or_text.strip(), "start_s": round(t, 2),
+                                 "end_s": round(t, 2), "turn_start": False, "cues": []})
+                continue
+            for sent in re.split(r"(?<=[.!?…])\s+", tag_or_text.strip()):
+                if not sent:
+                    continue
+                dur = max(0.8, _words(sent) / SYNTH_WORDS_PER_S)
+                seg = {"kind": "text", "text": sent, "start_s": round(t, 2), "end_s": round(t + dur, 2),
+                       "turn_start": first, "cues": []}
+                if hint and first:
+                    seg["speaker_hint"] = hint
+                segments.append(seg)
+                first = False
+                t += dur + 0.3
+    return _drop_cta_and_number(segments)
+
+
+def _drop_cta_and_number(segments: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    kept: List[Dict[str, Any]] = []
+    dropped: List[str] = []
+    carry_turn = False
+    for seg in segments:
+        low = seg["text"].lower()
+        if seg["kind"] == "text" and any(ph in low for ph in SRTNormalizer.CTA_PHRASES):
+            dropped.append(seg["text"])
+            carry_turn = carry_turn or seg["turn_start"]
+            continue
+        if carry_turn and seg["kind"] == "text":
+            seg["turn_start"] = True
+            carry_turn = False
+        kept.append(seg)
+    for n, seg in enumerate(kept, start=1):
+        seg["id"] = f"L{n:04d}"
+    if kept:
+        kept[0]["turn_start"] = True
+    return [{"id": s.pop("id"), **s} for s in kept], dropped
+
+
+def segment_source(path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
+    path = Path(path)
+    if path.suffix.lower() == ".srt":
+        return segment_srt(path)
+    return segment_text_script(path)
+
+
+# -------------------------------------------------------------------------------------------------- chunker
+
+
+def assign_chapters(segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]]) -> None:
+    for seg in segments:
+        ch = chapters[0]
+        for c in chapters:
+            if float(c["start_s"]) <= float(seg["start_s"]) + 1e-6:
+                ch = c
+        seg["chapter_id"] = ch["chapter_id"]
+
+
+def build_chunks(segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
+                 target: int = DEFAULT_CHUNK_SEGMENTS) -> List[Dict[str, Any]]:
+    """Chunks never cross a chapter; cut at the first speaker turn after `target`, hard cut at 1.5x target."""
+    hard = max(target + 1, int(target * 1.5))
+    titles = {c["chapter_id"]: c.get("title") or c["chapter_id"] for c in chapters}
+    groups: List[Tuple[str, List[Dict[str, Any]]]] = []
+    for seg in segments:
+        if not groups or groups[-1][0] != seg["chapter_id"]:
+            groups.append((seg["chapter_id"], []))
+        groups[-1][1].append(seg)
+
+    chunks: List[Dict[str, Any]] = []
+    for ch_id, segs in groups:
+        parts: List[List[Dict[str, Any]]] = [[]]
+        for seg in segs:
+            cur = parts[-1]
+            if cur and ((len(cur) >= target and seg["turn_start"]) or len(cur) >= hard):
+                parts.append([])
+            parts[-1].append(seg)
+        if len(parts) > 1 and len(parts[-1]) < MIN_TAIL_SEGMENTS:
+            tail = parts.pop()
+            parts[-1].extend(tail)
+        for part in parts:
+            n = len(chunks) + 1
+            chunks.append({
+                "chunk_id": f"chunk_{n:02d}",
+                "chapter_id": ch_id,
+                "chapter_title": titles.get(ch_id, ch_id),
+                "segment_ids": [s["id"] for s in part],
+                "start_s": part[0]["start_s"],
+                "end_s": part[-1]["end_s"],
+                "words": sum(_words(s["text"]) for s in part if s["kind"] == "text"),
+            })
+    return chunks
+
+
+# ---------------------------------------------------------------------------------------------- task files
+
+
+def bible_schema() -> Dict[str, Any]:
+    s = {"type": "string", "minLength": 1}
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "preprod bible answer",
+        "type": "object",
+        "required": ["project_title", "world_rules", "characters", "locations", "props", "must_show", "treatment"],
+        "properties": {
+            "project_title": s,
+            "world_rules": {"type": "object", "required": ["visual_style", "audio_policy"],
+                            "properties": {"visual_style": s, "audio_policy": s}},
+            "characters": {"type": "array", "minItems": 1, "items": {
+                "type": "object",
+                "required": ["id", "name", "age", "gender", "look_verbatim", "voice_profile", "axis_gaze",
+                             "wardrobe_by_chapter"],
+                "properties": {
+                    "id": {"type": "string", "pattern": "^CHAR_[A-Z0-9_]+$"}, "name": s,
+                    "aliases": {"type": "array", "items": s}, "age": s, "gender": s, "role": s,
+                    "look_verbatim": s, "voice_profile": s,
+                    "axis_gaze": {"enum": ["looking screen-left", "looking screen-right"]},
+                    "wardrobe_by_chapter": {"type": "object", "additionalProperties": s},
+                }}},
+            "locations": {"type": "array", "minItems": 1, "items": {
+                "type": "object", "required": ["id", "name", "look_verbatim", "set_facts"],
+                "properties": {
+                    "id": {"type": "string", "pattern": "^LOC_[A-Z0-9_]+$"}, "name": s, "look_verbatim": s,
+                    "set_facts": {"type": "array", "items": s}, "time_of_day_lock": s, "ambient_sound": s,
+                    "lighting_mood": s, "color_mood": s,
+                }}},
+            "props": {"type": "array", "items": {
+                "type": "object", "required": ["id", "name", "description", "keywords"],
+                "properties": {"id": {"type": "string", "pattern": "^PROP_[A-Z0-9_]+$"}, "name": s,
+                               "description": s, "keywords": {"type": "array", "minItems": 1, "items": s}}}},
+            "must_show": {"type": "array", "items": {
+                "type": "object", "required": ["what"], "properties": {"what": s, "chapter_id": s}}},
+            "treatment": {"type": "object", "required": ["theme", "value_at_stake", "emotional_curve", "motifs"],
+                          "properties": {"theme": s, "value_at_stake": s,
+                                         "emotional_curve": {"type": "array"}, "motifs": {"type": "array"},
+                                         "restraint_rules": {"type": "array"}}},
+        },
+    }
+
+
+def chunk_schema() -> Dict[str, Any]:
+    s = {"type": "string", "minLength": 1}
+    ids = {"type": "array", "items": {"type": "string", "pattern": "^L[0-9]{4}$"}}
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "preprod chunk answer",
+        "type": "object",
+        "required": ["chunk_id", "beats"],
+        "properties": {
+            "chunk_id": s,
+            "beats": {"type": "array", "minItems": 1, "items": {
+                "type": "object",
+                "required": ["scene_id", "location", "characters_present", "framing", "action_summary",
+                             "opening_state", "dialogue", "narration", "sound"],
+                "properties": {
+                    "scene_id": s,
+                    "location": {"type": "string", "pattern": "^LOC_[A-Z0-9_]+$"},
+                    "characters_present": {"type": "array", "items": {"type": "string", "pattern": "^CHAR_"}},
+                    "framing": {"enum": list(FRAMINGS)},
+                    "camera_angle": {"type": "string"},
+                    "action_summary": s,
+                    "opening_state": s,
+                    "dialogue": ids, "narration": ids, "sound": ids,
+                    "speaker": {"type": ["string", "null"], "pattern": "^CHAR_"},
+                    "addressee": {"type": ["string", "null"]},
+                    "listener_anchor": {"enum": list(LISTENER_ANCHORS)},
+                    "listener_side": {"enum": list(SIDES)},
+                    "gaze": {"type": "string"},
+                    "subtext": {"type": "string"},
+                    "prop_states": {"type": "object", "additionalProperties": s},
+                    "staging": {"type": "object"},
+                    "is_flashback": {"type": "boolean"},
+                    "transition_in": {"type": "string"},
+                    "target_trim_duration_s": {"type": "number"},
+                }}},
+        },
+    }
+
+
+def _fmt_t(sec: float) -> str:
+    m, s = divmod(float(sec), 60)
+    return f"{int(m):02d}:{s:04.1f}"
+
+
+def _seg_line(seg: Dict[str, Any]) -> str:
+    turn = ">> " if seg.get("turn_start") else ""
+    hint = f"({seg['speaker_hint']}) " if seg.get("speaker_hint") else ""
+    kind = "SOUND " if seg["kind"] == "sound" else ""
+    return f"{seg['id']} [{_fmt_t(seg['start_s'])}] {kind}{turn}{hint}{seg['text']}"
+
+
+_BIBLE_RULES = """\
+Rules
+- Characters: every person who speaks or acts on screen. A third-person narrator is NOT a character (its lines
+  become picture). A first-person narrator IS a character. Do not merge two people; give nicknames in `aliases`.
+- `id`: CHAR_<UPPER_SNAKE> (e.g. CHAR_ANDRE). `name`: the full name used in the source.
+- `look_verbatim`: 30-70 words, one paragraph, concrete and photoreal-safe: age, ethnicity, build, height, face,
+  hair, skin, base outfit. Stay faithful to the source; invent plausibly only where it is silent. No celebrities,
+  no logos, no text on clothing.
+- `axis_gaze`: "looking screen-left" or "looking screen-right". Two characters who face each other in a scene
+  get opposite sides (e.g. hero screen-left, antagonist screen-right). Keep it fixed for the whole film.
+- `wardrobe_by_chapter`: one entry per chapter id in which the character appears (ids listed below).
+- `voice_profile`: pitch, pace, accent, texture in one line.
+- Locations: every distinct place. `id` LOC_<UPPER_SNAKE>; `look_verbatim` 25-60 words with time of day and
+  light; `set_facts`: 2-4 layout locks naming screen-left / screen-right (who stands where, fixed objects).
+- Props: only story-critical objects that recur or must be seen. `keywords`: lowercase words exactly as they
+  appear in the source text. No state here; the chunk passes track states.
+- `must_show`: 3-10 items the audience must see (plants and payoffs), each `{"what": ..., "chapter_id": ...}`.
+- `treatment`: theme (one line), value_at_stake, emotional_curve `[{"chapter_id", "note"}]`, motifs
+  `[{"motif", "plant", "payoff"}]`, restraint_rules (list of short rules).
+- `world_rules`: visual_style (one line, photoreal film look), audio_policy (native clip audio; what carries
+  narration).
+"""
+
+_CHUNK_RULES = """\
+Rules (read all before writing)
+1. Coverage: every id listed under SEGMENTS goes into exactly one beat, in exactly one of that beat's lists
+   `dialogue`, `narration` or `sound`. Keep source order: within a beat and across beats the ids only increase.
+   CONTEXT lines are read-only; never use their ids. Do not retype or change source text: list ids only.
+2. Dialogue: a line spoken by a character on screen -> `dialogue` ids + `speaker` (CHAR id, must be in
+   `characters_present`). One speaker per beat. Keep a beat's dialogue to about 20 words (2 short sentences);
+   a longer speech becomes several consecutive beats. `>>` marks a new speaker turn in the source; a turn may
+   still be the narrator.
+3. Narration (third-person narrator lines) -> `narration` ids; the beat's `action_summary` shows what the line
+   tells as picture, performance or sound. Narration about faces, hands or props becomes performance, not text.
+4. SOUND segments ([laughter], [applause]...) -> `sound` ids of the beat where the sound happens.
+5. One principal observable action per beat. `action_summary`: present tense, names characters by name,
+   at most 45 words, what the camera sees. Silent beats (all three lists empty) are allowed for an
+   establishing wide or a reaction, at most one per four voiced beats.
+6. Avoid designs the video model cannot do (they are restaged automatically): hands handling small objects
+   (keys, coins, glasses, tickets, pens, phones being typed on), pouring, counting, readable text, a held object
+   released to fall, a door/drawer stopping part way, a body squeezing through a gap. Prefer faces, looks,
+   small gestures with empty hands, one body movement.
+7. `opening_state`: the first frame: who stands where (screen-left/right), posture, where the eyes look,
+   hands empty and away from props, mouth closed.
+8. Interaction contract on every dialogue beat: `addressee` (a CHAR id, or "CROWD", "OFFSCREEN:<who>",
+   "PHONE:<who>", "VO", "SELF"); `listener_anchor` VISIBLE (listener in frame) | OTS_FOREGROUND (listener's
+   shoulder in the foreground) | OFF_FRAME (listener just outside the frame) | NONE; `listener_side`
+   screen-left/screen-right for OTS_FOREGROUND and OFF_FRAME. The speaker's gaze must point to the listener's
+   side; keep each character's `axis_gaze` from the bible (never name the opposite side in `gaze`).
+9. Props from the bible that are visible: `prop_states` {{PROP_ID: "state, incl. who holds it or where it is"}}.
+10. `framing` is one of: {framings}. Use a wide at each new scene or location, two-shots and OTS for exchanges,
+   close-ups for peaks; no more than three close shots in a row.
+11. `scene_id`: same string for consecutive beats in one place and time (e.g. "{chunk}_S1").
+12. `location`: a LOC id from the bible; `characters_present`: CHAR ids in frame.
+13. Optional `staging` (rarely needed): {{"kind": "omit"|"reaction"|"state_insert", "purpose": ...,
+    "source_field": "dialogue"|"narration"|"action_summary", "source_excerpt": exact substring of the beat's
+    text, "character_id": listener for reaction, "prop_id": for state_insert}}. Never use "source_action".
+14. Optional: `gaze`, `subtext` (the unspoken intention), `camera_angle`, `is_flashback`, `transition_in`.
+"""
+
+
+def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
+                      title: str, answer_path: Path, schema_path: Path) -> Path:
+    lines = [
+        f"# Pre-production task: story bible for \"{title}\"",
+        "",
+        "You are the director's story analyst. Read the whole source below and write ONE JSON object to",
+        f"`{answer_path.as_posix()}` (UTF-8, nothing else in the file). It must match the JSON Schema",
+        f"`{schema_path.as_posix()}`. Do not write any other file.",
+        "",
+        _BIBLE_RULES,
+        "Chapters",
+        *[f"- {c['chapter_id']} [{_fmt_t(c['start_s'])}-{_fmt_t(c['end_s'])}] {c.get('title') or ''}" for c in chapters],
+        "",
+        "SOURCE (segment id, start time, `>>` = new speaker turn)",
+        "```",
+        *[_seg_line(s) for s in segments],
+        "```",
+    ]
+    path = pdir / "tasks" / "bible_task.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[str, Any]],
+                      ordered_ids: List[str], bible_answer: Path, answer_path: Path, schema_path: Path) -> Path:
+    first = ordered_ids.index(chunk["segment_ids"][0])
+    last = ordered_ids.index(chunk["segment_ids"][-1])
+    before = [seg_by_id[i] for i in ordered_ids[max(0, first - 5):first]]
+    after = [seg_by_id[i] for i in ordered_ids[last + 1:last + 4]]
+    rules = _CHUNK_RULES.format(framings=" | ".join(FRAMINGS), chunk=chunk["chunk_id"].upper())
+    lines = [
+        f"# Pre-production task: beats for {chunk['chunk_id']} ({chunk['chapter_id']} \"{chunk['chapter_title']}\")",
+        "",
+        "You are the director's breakdown artist. First read the story bible JSON at",
+        f"`{bible_answer.as_posix()}` (characters, axis_gaze, locations, props). Then write ONE JSON object",
+        f"`{{\"chunk_id\": \"{chunk['chunk_id']}\", \"beats\": [...]}}` to `{answer_path.as_posix()}`",
+        f"(UTF-8, nothing else in the file) matching the JSON Schema `{schema_path.as_posix()}`.",
+        "Do not write any other file.",
+        "",
+        rules,
+        "CONTEXT BEFORE (read-only)",
+        "```",
+        *([_seg_line(s) for s in before] or ["(start of film)"]),
+        "```",
+        "SEGMENTS (use every id exactly once)",
+        "```",
+        *[_seg_line(seg_by_id[i]) for i in chunk["segment_ids"]],
+        "```",
+        "CONTEXT AFTER (read-only)",
+        "```",
+        *([_seg_line(s) for s in after] or ["(end of film)"]),
+        "```",
+    ]
+    path = pdir / "tasks" / f"{chunk['chunk_id']}_task.md"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] = None,
+            chunk_segments: int = DEFAULT_CHUNK_SEGMENTS, title: Optional[str] = None) -> Dict[str, Any]:
+    """Machine step 1: segments, chunks and task files under `<P>/preprod/`. Returns the preprod manifest."""
+    t0 = time.perf_counter()
+    project_dir = Path(project_dir).resolve()
+    source_path = Path(source_path).resolve()
+    if not source_path.is_file():
+        raise FileNotFoundError(f"source not found: {source_path}")
+    pdir = preprod_dir(project_dir)
+    pdir.mkdir(parents=True, exist_ok=True)
+    source_sha = _sha256(source_path)
+
+    old = _manifest_path(project_dir)
+    answers = pdir / "answers"
+    if old.is_file() and answers.is_dir() and any(answers.iterdir()):
+        prev = _read_json(old)
+        if prev.get("source_sha256") != source_sha or prev.get("chunk_segments") != chunk_segments:
+            stale = pdir / f"answers_stale_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            shutil.move(str(answers), str(stale))
+
+    segments, dropped = segment_source(source_path)
+    if not segments:
+        raise ValueError(f"no usable text in {source_path}")
+    story_end = max(float(s["end_s"]) for s in segments)
+    chapters = SRTNormalizer.parse_chapters_file(Path(chapters_path) if chapters_path else None, story_end)
+    assign_chapters(segments, chapters)
+    chunks = build_chunks(segments, chapters, target=chunk_segments)
+
+    schemas = pdir / "schemas"
+    _write_json(schemas / "bible.schema.json", bible_schema())
+    _write_json(schemas / "chunk.schema.json", chunk_schema())
+    _write_json(pdir / "segments.json", segments)
+    answers.mkdir(parents=True, exist_ok=True)
+
+    title = title or project_dir.name
+    bible_answer = answers / "bible.json"
+    bible_task = _write_bible_task(pdir, segments, chapters, title, bible_answer, schemas / "bible.schema.json")
+    seg_by_id = {s["id"]: s for s in segments}
+    ordered = [s["id"] for s in segments]
+    for ch in chunks:
+        ans = answers / f"{ch['chunk_id']}.json"
+        ch["task"] = str(_write_chunk_task(pdir, ch, seg_by_id, ordered, bible_answer, ans,
+                                           schemas / "chunk.schema.json"))
+        ch["answer"] = str(ans)
+
+    if source_path.suffix.lower() == ".srt":
+        try:  # keeps `cli srt-audit` usable on the same skeleton the manual route uses
+            skeleton = SRTNormalizer.normalize_srt_to_beats_skeleton(
+                source_path, Path(chapters_path) if chapters_path else None)
+            _write_json(project_dir / "beats_norm.json", skeleton)
+        except Exception as exc:  # pragma: no cover - advisory only
+            dropped.append(f"(beats_norm skipped: {exc})")
+
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "title": title,
+        "source_path": str(source_path),
+        "source_sha256": source_sha,
+        "chapters_path": str(Path(chapters_path).resolve()) if chapters_path else None,
+        "chunk_segments": chunk_segments,
+        "story_end_s": story_end,
+        "chapters": chapters,
+        "segments_total": len(segments),
+        "segments_text": sum(1 for s in segments if s["kind"] == "text"),
+        "words_total": sum(_words(s["text"]) for s in segments if s["kind"] == "text"),
+        "dropped_cta": dropped,
+        "bible": {"task": str(bible_task), "answer": str(bible_answer)},
+        "chunks": chunks,
+        "prepared_at": _now_iso(),
+        "prepared_epoch": time.time(),
+        "prepare_s": round(time.perf_counter() - t0, 3),
+    }
+    _write_json(_manifest_path(project_dir), manifest)
+    return manifest
+
+
+# ------------------------------------------------------------------------------------------------ validate
+
+
+def _load_answer(path: Path) -> Tuple[Optional[Any], Optional[str]]:
+    if not Path(path).is_file():
+        return None, "missing"
+    text = Path(path).read_text(encoding="utf-8-sig").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text)
+    try:
+        return json.loads(text), None
+    except json.JSONDecodeError as exc:
+        return None, f"invalid JSON: {exc}"
+
+
+def _nonempty_str(v: Any) -> bool:
+    return isinstance(v, str) and bool(v.strip())
+
+
+def validate_bible(ans: Any, chapters: List[Dict[str, Any]]) -> Tuple[List[str], List[str]]:
+    errors: List[str] = []
+    warnings: List[str] = []
+    if not isinstance(ans, dict):
+        return ["bible answer is not a JSON object"], warnings
+    for key in ("project_title", "characters", "locations"):
+        if not ans.get(key):
+            errors.append(f"bible: missing {key}")
+    seen: set = set()
+    for c in ans.get("characters") or []:
+        cid = c.get("id") if isinstance(c, dict) else None
+        if not isinstance(cid, str) or not re.fullmatch(r"CHAR_[A-Z0-9_]+", cid):
+            errors.append(f"bible: bad character id {cid!r}")
+            continue
+        if cid in seen:
+            errors.append(f"bible: duplicate id {cid}")
+        seen.add(cid)
+        for k in ("name", "look_verbatim"):
+            if not _nonempty_str(c.get(k)):
+                errors.append(f"bible: {cid} missing {k}")
+        if _words(c.get("look_verbatim") or "") < 25:
+            warnings.append(f"bible: {cid} look_verbatim under 25 words")
+        gaze = str(c.get("axis_gaze") or "")
+        if "screen-left" not in gaze and "screen-right" not in gaze:
+            errors.append(f"bible: {cid} axis_gaze must name screen-left or screen-right")
+    for loc in ans.get("locations") or []:
+        lid = loc.get("id") if isinstance(loc, dict) else None
+        if not isinstance(lid, str) or not re.fullmatch(r"LOC_[A-Z0-9_]+", lid):
+            errors.append(f"bible: bad location id {lid!r}")
+            continue
+        if lid in seen:
+            errors.append(f"bible: duplicate id {lid}")
+        seen.add(lid)
+        if not _nonempty_str(loc.get("look_verbatim")):
+            errors.append(f"bible: {lid} missing look_verbatim")
+    for p in ans.get("props") or []:
+        pid = p.get("id") if isinstance(p, dict) else None
+        if not isinstance(pid, str) or not re.fullmatch(r"PROP_[A-Z0-9_]+", pid):
+            errors.append(f"bible: bad prop id {pid!r}")
+            continue
+        if pid in seen:
+            errors.append(f"bible: duplicate id {pid}")
+        seen.add(pid)
+        kws = p.get("keywords")
+        if not isinstance(kws, list) or not [k for k in kws if _nonempty_str(k)]:
+            errors.append(f"bible: {pid} needs keywords")
+    if not ans.get("treatment"):
+        warnings.append("bible: no treatment")
+    return errors, warnings
+
+
+def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[str, Any]],
+                   bible: Dict[str, Any]) -> Tuple[List[str], List[str]]:
+    """Structural + semantic checks of one chunk answer. Any error rejects the chunk (re-run it only)."""
+    errors: List[str] = []
+    warnings: List[str] = []
+    cid = chunk["chunk_id"]
+    if not isinstance(ans, dict):
+        return [f"{cid}: answer is not a JSON object"], warnings
+    if ans.get("chunk_id") not in (None, cid):
+        errors.append(f"{cid}: chunk_id is {ans.get('chunk_id')!r}")
+    beats = ans.get("beats")
+    if not isinstance(beats, list) or not beats:
+        return errors + [f"{cid}: beats must be a non-empty list"], warnings
+    chars = {c["id"] for c in bible.get("characters", [])}
+    locs = {loc["id"] for loc in bible.get("locations", [])}
+    props = {p["id"] for p in bible.get("props", [])}
+    expected = chunk["segment_ids"]
+    order = {sid: n for n, sid in enumerate(expected)}
+    used: List[str] = []
+    silent = 0
+    for n, b in enumerate(beats, start=1):
+        tag = f"{cid} beat {n}"
+        if not isinstance(b, dict):
+            errors.append(f"{tag}: not an object")
+            continue
+        for k in ("action_summary", "opening_state", "scene_id"):
+            if not _nonempty_str(b.get(k)):
+                errors.append(f"{tag}: missing {k}")
+        if b.get("location") not in locs:
+            errors.append(f"{tag}: location {b.get('location')!r} not in bible")
+        present = b.get("characters_present")
+        if not isinstance(present, list) or any(c not in chars for c in present):
+            errors.append(f"{tag}: characters_present {present!r} has ids not in bible")
+            present = [c for c in present or [] if c in chars] if isinstance(present, list) else []
+        if str(b.get("framing") or "").strip().lower() not in _FRAMING_BY_KEY:
+            errors.append(f"{tag}: framing {b.get('framing')!r} not in enum")
+        lists: Dict[str, List[str]] = {}
+        for field in ("dialogue", "narration", "sound"):
+            val = b.get(field, [])
+            if val is None:
+                val = []
+            if not isinstance(val, list) or any(not isinstance(x, str) for x in val):
+                errors.append(f"{tag}: {field} must be a list of segment ids")
+                val = []
+            lists[field] = val
+            for sid in val:
+                if sid not in order:
+                    errors.append(f"{tag}: {field} id {sid} is not in this chunk")
+                    continue
+                kind = seg_by_id[sid]["kind"]
+                if field == "sound" and kind != "sound":
+                    errors.append(f"{tag}: {sid} is text, not a sound segment")
+                if field != "sound" and kind == "sound":
+                    errors.append(f"{tag}: {sid} is a sound segment; put it in `sound`")
+        ids = sorted((x for x in lists["dialogue"] + lists["narration"] + lists["sound"] if x in order),
+                     key=order.get)
+        used.extend(ids)
+        if not ids:
+            silent += 1
+        if lists["dialogue"]:
+            spk = b.get("speaker")
+            if spk not in chars:
+                errors.append(f"{tag}: dialogue beat needs speaker CHAR id (got {spk!r})")
+            elif spk not in present:
+                errors.append(f"{tag}: speaker {spk} not in characters_present")
+            if lists["narration"]:
+                warnings.append(f"{tag}: dialogue and narration in one beat")
+        elif b.get("speaker"):
+            warnings.append(f"{tag}: speaker set on a beat without dialogue (dropped)")
+        la = b.get("listener_anchor")
+        if la is not None and la not in LISTENER_ANCHORS:
+            errors.append(f"{tag}: listener_anchor {la!r} not in {LISTENER_ANCHORS}")
+        side = b.get("listener_side")
+        if side is not None and side not in SIDES:
+            errors.append(f"{tag}: listener_side {side!r} not in {SIDES}")
+        ps = b.get("prop_states") or {}
+        if not isinstance(ps, dict) or any(k not in props or not _nonempty_str(v) for k, v in ps.items()):
+            errors.append(f"{tag}: prop_states must map bible PROP ids to non-empty states")
+        st = b.get("staging")
+        if st is not None:
+            if not isinstance(st, dict) or st.get("kind") not in STAGING_KINDS:
+                errors.append(f"{tag}: staging.kind must be one of {STAGING_KINDS}")
+            elif st.get("kind") == "source_action":
+                errors.append(f"{tag}: staging source_action is not allowed (RED macro shape)")
+    # exactly-once, in order
+    dup = sorted({x for x in used if used.count(x) > 1})
+    if dup:
+        errors.append(f"{cid}: ids used more than once: {', '.join(dup[:8])}")
+    missing = [x for x in expected if x not in set(used)]
+    if missing:
+        errors.append(f"{cid}: ids never used: {', '.join(missing[:12])}{' ...' if len(missing) > 12 else ''}")
+    if used != sorted(used, key=order.get):
+        errors.append(f"{cid}: segment ids out of source order across beats")
+    voiced = len(beats) - silent
+    if silent > max(2, voiced // 3):
+        warnings.append(f"{cid}: {silent} silent beats for {voiced} voiced")
+    return errors, warnings
+
+
+def validate_answers(project_dir: Path) -> Dict[str, Any]:
+    """Validate bible + every chunk answer. Writes `<P>/preprod/validation.json`."""
+    project_dir = Path(project_dir).resolve()
+    man = _read_json(_manifest_path(project_dir))
+    segments = _read_json(preprod_dir(project_dir) / "segments.json")
+    seg_by_id = {s["id"]: s for s in segments}
+    result: Dict[str, Any] = {"checked_at": _now_iso(), "missing": [], "rejected": {}, "warnings": [], "ok": []}
+    bible, err = _load_answer(Path(man["bible"]["answer"]))
+    if err == "missing":
+        result["missing"].append("bible")
+    elif err:
+        result["rejected"]["bible"] = [err]
+    else:
+        e, w = validate_bible(bible, man["chapters"])
+        if e:
+            result["rejected"]["bible"] = e
+        else:
+            result["ok"].append("bible")
+        result["warnings"].extend(w)
+    bible_ok = "bible" in result["ok"]
+    for ch in man["chunks"]:
+        ans, err = _load_answer(Path(ch["answer"]))
+        if err == "missing":
+            result["missing"].append(ch["chunk_id"])
+            continue
+        if err:
+            result["rejected"][ch["chunk_id"]] = [err]
+            continue
+        if not bible_ok:
+            continue
+        e, w = validate_chunk(ans, ch, seg_by_id, bible)
+        if e:
+            result["rejected"][ch["chunk_id"]] = e
+        else:
+            result["ok"].append(ch["chunk_id"])
+        result["warnings"].extend(w)
+    result["rerun"] = result["missing"] + sorted(result["rejected"])
+    _write_json(preprod_dir(project_dir) / "validation.json", result)
+    return result
+
+
+# --------------------------------------------------------------------------------------------------- merge
+
+
+def _side(text: str) -> Optional[str]:
+    t = (text or "").lower()
+    has_l, has_r = "screen-left" in t, "screen-right" in t
+    if has_l and not has_r:
+        return "screen-left"
+    if has_r and not has_l:
+        return "screen-right"
+    return None
+
+
+def _opposite(side: Optional[str]) -> Optional[str]:
+    return {"screen-left": "screen-right", "screen-right": "screen-left"}.get(side or "")
+
+
+def build_story_bible(ans: Dict[str, Any], source_path: str) -> Dict[str, Any]:
+    chars = []
+    for c in ans["characters"]:
+        side = _side(c.get("axis_gaze")) or "screen-right"
+        chars.append({
+            "id": c["id"],
+            "name": c["name"].strip(),
+            "aliases": [a for a in c.get("aliases") or [] if _nonempty_str(a)],
+            "age": str(c.get("age") or ""),
+            "gender": str(c.get("gender") or ""),
+            "look_verbatim": c["look_verbatim"].strip(),
+            "voice_profile": c.get("voice_profile") or "calm, natural measured English voice",
+            "anchor_image": f"{c['id']}.png",
+            "axis_gaze": f"looking {side}",
+            "wardrobe_by_chapter": {k: v for k, v in (c.get("wardrobe_by_chapter") or {}).items() if _nonempty_str(v)},
+        })
+    locs = []
+    for loc in ans["locations"]:
+        out = {"id": loc["id"], "name": loc.get("name") or loc["id"], "look_verbatim": loc["look_verbatim"].strip(),
+               "set_facts": [f for f in loc.get("set_facts") or [] if _nonempty_str(f)]}
+        for k in ("time_of_day_lock", "ambient_sound", "lighting_mood", "color_mood"):
+            if _nonempty_str(loc.get(k)):
+                out[k] = loc[k]
+        locs.append(out)
+    props = [{"id": p["id"], "name": p.get("name") or p["id"], "description": p.get("description") or p.get("name"),
+              "keywords": [k.lower() for k in p.get("keywords") or [] if _nonempty_str(k)], "state_tracking": {}}
+             for p in ans.get("props") or []]
+    must = []
+    for m in ans.get("must_show") or []:
+        if isinstance(m, str) and m.strip():
+            must.append(m.strip())
+        elif isinstance(m, dict) and _nonempty_str(m.get("what")):
+            must.append({k: m[k] for k in ("what", "chapter_id") if _nonempty_str(m.get(k))})
+    wr = ans.get("world_rules") or {}
+    return {
+        "project_title": ans.get("project_title") or "AI Film Project",
+        "source_srt_path": source_path,
+        "world_rules": {
+            "visual_style": wr.get("visual_style") or "cinematic photorealistic 35mm film, natural film grain",
+            "audio_policy": wr.get("audio_policy") or "native clip audio only; ambience and foley carry the room",
+        },
+        "characters": chars,
+        "locations": locs,
+        "props_ledger": props,
+        "must_show": must,
+    }
+
+
+def _split_long_text(text: str) -> List[str]:
+    """Split one over-long line at commas/semicolons so each piece fits a 10 s clip; text kept verbatim."""
+    if ScreenplayCompiler.estimate_dialogue_timing(text)["status"] != "OVER_CAPACITY":
+        return [text]
+    parts = re.split(r"(?<=[,;:])\s+", text)
+    out: List[str] = []
+    cur = ""
+    for p in parts:
+        cand = f"{cur} {p}".strip()
+        if cur and ScreenplayCompiler.estimate_dialogue_timing(cand)["status"] == "OVER_CAPACITY":
+            out.append(cur)
+            cur = p
+        else:
+            cur = cand
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _dialogue_groups(texts: List[str]) -> List[str]:
+    """Greedy grouping of verbatim sentences into lines that fit one dialogue clip."""
+    pieces: List[str] = []
+    for t in texts:
+        pieces.extend(_split_long_text(t))
+    groups: List[str] = []
+    cur = ""
+    for p in pieces:
+        cand = f"{cur} {p}".strip()
+        if cur and ScreenplayCompiler.estimate_dialogue_timing(cand)["status"] == "OVER_CAPACITY":
+            groups.append(cur)
+            cur = p
+        else:
+            cur = cand
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[str, Any]]
+                  ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
+    """Answers -> (story_bible, beats, merge_stats). Pure function of the answer files."""
+    seg_by_id = {s["id"]: s for s in segments}
+    bible_ans, _ = _load_answer(Path(man["bible"]["answer"]))
+    bible = build_story_bible(bible_ans, man["source_path"])
+    char = {c["id"]: c for c in bible["characters"]}
+    stats: Dict[str, Any] = {"defaults": {}, "dialogue_splits": 0, "gaze_dropped": [], "staging_dropped": []}
+
+    def bump(key: str) -> None:
+        stats["defaults"][key] = stats["defaults"].get(key, 0) + 1
+
+    src_name = Path(man["source_path"]).name
+    raw: List[Dict[str, Any]] = []
+    for ch in man["chunks"]:
+        ans, _ = _load_answer(Path(ch["answer"]))
+        for b in ans["beats"]:
+            b = dict(b)
+            b["_chunk"] = ch
+            raw.append(b)
+
+    # scene membership, so a listener outside the frame can still be named
+    scene_cast: Dict[str, List[str]] = {}
+    for b in raw:
+        key = f"{b['_chunk']['chunk_id']}::{b.get('scene_id')}"
+        for c in b.get("characters_present") or []:
+            scene_cast.setdefault(key, [])
+            if c not in scene_cast[key]:
+                scene_cast[key].append(c)
+
+    beats: List[Dict[str, Any]] = []
+    for b in raw:
+        ch = b["_chunk"]
+        dlg_ids = list(b.get("dialogue") or [])
+        nar_ids = list(b.get("narration") or [])
+        snd_ids = list(b.get("sound") or [])
+        all_ids = sorted(dlg_ids + nar_ids + snd_ids)
+        present = list(b.get("characters_present") or [])
+        speaker_id = b.get("speaker") if dlg_ids else None
+        base: Dict[str, Any] = {
+            "chapter_id": ch["chapter_id"],
+            "chapter_title": ch["chapter_title"],
+            "location": b["location"],
+            "scene_id": f"{ch['chunk_id']}::{b.get('scene_id')}",
+            "characters_present": present,
+            "framing": _FRAMING_BY_KEY[str(b["framing"]).strip().lower()],
+            "action_summary": b["action_summary"].strip(),
+            "opening_state": b["opening_state"].strip(),
+            "segment_ids": all_ids,
+        }
+        if all_ids:
+            segs = [seg_by_id[i] for i in all_ids]
+            cues = sorted({c for s in segs for c in s.get("cues") or []})
+            base["source_start_s"] = round(min(s["start_s"] for s in segs), 2)
+            base["source_end_s"] = round(max(s["end_s"] for s in segs), 2)
+            ref = f"{src_name} segments {all_ids[0]}-{all_ids[-1]}"
+            base["source_reference"] = ref + (f" (cues {cues[0]}-{cues[-1]})" if cues else "")
+        if nar_ids:
+            base["narration"] = " ".join(seg_by_id[i]["text"] for i in nar_ids)
+        if snd_ids:
+            base["sound_cues"] = [seg_by_id[i]["text"].strip("[]") for i in snd_ids]
+        for k in ("camera_angle", "subtext", "transition_in"):
+            if _nonempty_str(b.get(k)):
+                base[k] = b[k].strip()
+        if b.get("is_flashback"):
+            base["is_flashback"] = True
+        if isinstance(b.get("target_trim_duration_s"), (int, float)) and b["target_trim_duration_s"] > 0:
+            base["target_trim_duration_s"] = float(b["target_trim_duration_s"])
+        if b.get("prop_states"):
+            base["prop_states"] = dict(b["prop_states"])
+        if isinstance(b.get("staging"), dict):
+            base["staging"] = dict(b["staging"])
+
+        primary = speaker_id or (present[0] if present else None)
+        axis = _side(char[primary]["axis_gaze"]) if primary in char else None
+        gaze = (b.get("gaze") or "").strip()
+        if gaze and axis and _side(gaze) == _opposite(axis):
+            stats["gaze_dropped"].append(f"{ch['chunk_id']}: '{gaze}' vs axis {axis}")
+            gaze = ""
+
+        if speaker_id:
+            base["speaker"] = char[speaker_id]["name"]
+            others = [c for c in present if c != speaker_id]
+            scene_others = [c for c in scene_cast.get(base["scene_id"], []) if c != speaker_id]
+            addressee = b.get("addressee")
+            if not addressee:
+                addressee = (others or scene_others or [None])[0]
+                if addressee:
+                    bump("addressee")
+            anchor = b.get("listener_anchor")
+            if not anchor:
+                if addressee in present:
+                    anchor = "VISIBLE"
+                elif addressee in char:
+                    anchor = "OFF_FRAME"
+                else:
+                    anchor = "NONE"
+                bump("listener_anchor")
+            side = b.get("listener_side")
+            if anchor in ("OFF_FRAME", "OTS_FOREGROUND") and not side:
+                side = axis or "screen-right"
+                bump("listener_side")
+            addr_name = char[addressee]["name"] if addressee in char else (addressee or "no one")
+            if anchor == "OTS_FOREGROUND" and addressee in char:
+                base["foreground_element"] = (
+                    f"{addr_name}'s shoulder and the back of the head, out of focus, in the {side} foreground")
+                bump("foreground_element")
+            if not gaze and axis:
+                gaze = f"looking {axis} toward {addr_name}" if addressee in char else f"looking {axis}"
+                bump("gaze")
+            base["addressee"] = addressee
+            base["listener_anchor"] = anchor
+            if side:
+                base["listener_side"] = side
+            props_note = "; ".join(f"{k}: {v}" for k, v in (b.get("prop_states") or {}).items())
+            base["contract"] = (
+                f"{char[speaker_id]['name']} -> {addr_name}; listener {anchor}{' ' + side if side else ''}; "
+                f"gaze {gaze or 'axis'}" + (f"; props {props_note}" if props_note else ""))
+        if gaze:
+            base["gaze"] = gaze
+
+        if dlg_ids:
+            lines = _dialogue_groups([seg_by_id[i]["text"] for i in dlg_ids])
+            if len(lines) > 1:
+                stats["dialogue_splits"] += len(lines) - 1
+            for n, line in enumerate(lines):
+                beat = dict(base)
+                beat["dialogue"] = line
+                if n > 0:
+                    addr = char.get(base.get("addressee") or "", {}).get("name") or "the listener"
+                    beat["action_summary"] = (
+                        f"{char[speaker_id]['name']} keeps speaking to {addr}, holding the look, hands still.")
+                    beat.pop("narration", None)
+                    beat.pop("sound_cues", None)
+                    beat.pop("staging", None)
+                    beat["transition_in"] = "cut"
+                if n < len(lines) - 1:
+                    beat.pop("narration", None) if n > 0 else None
+                beats.append(beat)
+        else:
+            beats.append(base)
+
+    # silent beats take their time window from the neighbours
+    for i, b in enumerate(beats):
+        if "source_start_s" not in b:
+            prev_end = next((x["source_end_s"] for x in reversed(beats[:i]) if "source_end_s" in x), 0.0)
+            nxt = next((x["source_start_s"] for x in beats[i + 1:] if "source_start_s" in x), prev_end)
+            b["source_start_s"] = round(prev_end, 2)
+            b["source_end_s"] = round(max(prev_end, nxt), 2)
+            b["source_reference"] = f"{src_name} (silent beat, picture only)"
+
+    for n, b in enumerate(beats, start=1):
+        b["beat_id"] = f"B{n:03d}"
+        b["shot_id"] = f"S{n:03d}"
+    beats = [{"beat_id": b.pop("beat_id"), "shot_id": b.pop("shot_id"), **b} for b in beats]
+
+    ledger = {p["id"]: p for p in bible["props_ledger"]}
+    for b in beats:
+        for pid, state in (b.get("prop_states") or {}).items():
+            if pid in ledger:
+                ledger[pid]["state_tracking"][b["beat_id"]] = state
+
+    # staging that fails the resolver is dropped (logged), so one bad optional direction never blocks a film
+    for _ in range(3):
+        try:
+            _, review = plan_staging(bible, beats, include_optional=True)
+        except Exception as exc:  # pragma: no cover - resolver raises only on malformed input
+            stats["staging_dropped"].append(f"resolver error: {exc}")
+            for b in beats:
+                b.pop("staging", None)
+            break
+        bad = {r["source_beat_id"] for r in review if r.get("outcome") == "invalid"}
+        if not bad:
+            break
+        for b in beats:
+            if b["beat_id"] in bad and "staging" in b:
+                stats["staging_dropped"].append(
+                    f"{b['beat_id']}: " + next(r["reason"] for r in review if r["source_beat_id"] == b["beat_id"]))
+                b.pop("staging")
+    return bible, beats, stats
+
+
+def coverage_check(segments: List[Dict[str, Any]], beats: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Every source segment used exactly once (by id) and its words present verbatim in the beat text."""
+    used: List[str] = []
+    seen_ids: set = set()
+    for b in beats:
+        for sid in b.get("segment_ids") or []:
+            if sid not in seen_ids:  # a split dialogue beat repeats its ids
+                used.append(sid)
+        seen_ids.update(b.get("segment_ids") or [])
+    all_ids = [s["id"] for s in segments]
+    missing = [i for i in all_ids if i not in seen_ids]
+    corpus = " ".join(
+        " ".join(_norm_tokens(" ".join([b.get("dialogue") or "", b.get("narration") or "",
+                                        " ".join(b.get("sound_cues") or [])])))
+        for b in beats)
+    text_missing = []
+    for s in segments:
+        toks = _norm_tokens(s["text"].strip("[]"))
+        if toks and " ".join(toks) not in corpus:
+            text_missing.append(s["id"])
+    dialogue_segments = sum(1 for b in beats for _ in [0] if b.get("dialogue"))
+    return {
+        "segments_total": len(all_ids),
+        "segments_used": len(seen_ids & set(all_ids)),
+        "missing_ids": missing,
+        "text_missing_ids": text_missing,
+        "dialogue_beats": dialogue_segments,
+        "passed": not missing and not text_missing,
+    }
+
+
+# ---------------------------------------------------------------------------------------------- rating
+
+
+def _rx(words: str) -> re.Pattern:
+    return re.compile(r"\b(?:" + words + r")\b", re.I)
+
+
+_SMALL_OBJ = (r"keys?|coins?|glass(?:es)?|tickets?|pens?|pencils?|cards?|cash|bills|banknotes?|money|envelopes?|"
+              r"letters?|notes?|needles?|cups?|mugs?|bottles?|wallets?|lighters?|cigarettes?|matches|watch|"
+              r"necklace|ring|rings|buttons?|screws?|bolts?|zippers?|spoons?|forks?|knife|phone|smartphone|"
+              r"remote|photo|photograph|paper|papers|documents?|contract|check|cheque|receipt|badge|chips?|dice|"
+              r"cards")
+_HAND_VERB = (r"picks? up|picking up|pick up|hands? over|handing over|hands? (?:him|her|them)|passes|passing|"
+              r"flips?|flipping|unlocks?|unlocking|inserts?|inserting|twists?|twisting|pulls? out|takes? out|"
+              r"slides? (?:across|over)|fumbles?|fumbling|grips?|gripping|holds? up|holding up|holds?|holding|"
+              r"clutch(?:es|ing)?|turns? over|opens? the|unfolds?|unfolding|tears?|tearing|rips?|signs?|signing|"
+              r"writes?|writing|types?|typing|dials?|dialing|taps? (?:the|on)|scrolls?|counts?|counting|"
+              r"pockets?|tucks?|places? (?:the|a)|sets? down|puts? down|lays? down|offers?|accepts?|takes the")
+
+RED_RULES: List[Tuple[str, re.Pattern]] = [
+    ("pouring", _rx(r"pour(?:s|ed|ing)?")),
+    ("counting", _rx(r"count(?:s|ing)? (?:out |the )?(?:money|cash|bills|coins|notes)")),
+    ("readable text", _rx(r"(?:reads?|reading) (?:the |a )?(?:sign|label|letter|note|screen|text|message|headline)|"
+                          r"text (?:on|that) |words? on the|screen (?:shows|reads)|sign (?:says|reads)|"
+                          r"headline|written on")),
+    ("released object falls", _rx(r"(?:drops?|dropping|dropped|lets? (?:it |the \w+ )?(?:fall|go|slip)|"
+                                  r"falls? from (?:his|her|their) hand|slips? from (?:his|her|their)|releases?)")),
+    ("mechanism stops part way", _rx(r"half[- ]open|halfway (?:open|closed|down|up)|part way|stops? mid")),
+    ("body enters fixed gap", _rx(r"squeez(?:es|ing) (?:through|into|between)|crawls? (?:into|under|through)|"
+                                  r"climbs? (?:through|into the (?:window|vent|car))|slides? (?:into|under)")),
+]
+AMBER_RULES: List[Tuple[str, re.Pattern]] = [
+    ("walks in/out", _rx(r"walks?|walking|enters?|entering|exits?|exiting|strides?|steps? (?:in|out|into|"
+                         r"forward|back|away|toward|towards|closer)|approaches|runs?|running|leaves|arrives?")),
+    ("sit/stand", _rx(r"sits? down|sitting down|stands? up|standing up|rises|gets? up|kneels?|kneeling|"
+                      r"crouch(?:es)?|lies? down|sits on|stands from")),
+    ("door", _rx(r"doors?|gates?")),
+    ("places a large object", _rx(r"(?:carries|carrying|lifts?|lifting|drags?|pushes) (?:a |the )?"
+                                  r"(?:box|crate|bag|sack|chair|table|bale|bucket|suitcase|body)")),
+    ("turns toward partner", _rx(r"turns? (?:to|toward|towards|around|away)|spins?|swivels?")),
+    ("crowd", _rx(r"crowd|audience|onlookers|spectators|people (?:watch|cheer|laugh|gasp)")),
+    ("throw/toss", _rx(r"throws?|tossed|tosses|tossing|thrown|flings?|hurls?")),
+]
+_TWO_BODY = _rx(r"shoves?|shoving|pushes|pushing|grabs?|grabbing|hugs?|hugging|embraces?|punch(?:es|ing)?|"
+                r"hits?|strikes?|slaps?|shakes? (?:his|her|their)? ?hands?|handshake|wrestles?|tackles?|"
+                r"kicks?|pulls? (?:him|her|them)|drags? (?:him|her|them)|kiss(?:es)?|swings? at|blocks?|"
+                r"dodges?|ducks?|lunges?|catches? (?:his|her) (?:fist|arm|wrist)")
+_OFFSCREEN_TURN = _rx(r"(?:turns?|looks?|glances?|stares?) (?:\w+ )?(?:to|toward|towards|at|into|out at) "
+                      r"(?:the )?(?:crowd|audience|off-?screen|someone off|camera|lens|room)")
+_HAND_ON = re.compile(r"\b(?:hand|hands|palm|palms|fingers|fingertips|fist)\b[^.;]{0,40}?\b(?:on|resting on|rests on|"
+                      r"around|gripping|grips|holding|holds|clutching|over)\b[^.;]{0,30}", re.I)
+_NO_HANDS = re.compile(r"hands? (?:empty|still|at (?:his|her|their) sides?|down|below the (?:bottom )?frame|"
+                       r"out of frame|in (?:his|her|their) pockets?)|empty hands|hands below|no hands", re.I)
+_DIGITS = re.compile(r"\d")
+
+
+def _strip_no_hand_phrases(text: str) -> str:
+    return _NO_HANDS.sub(" ", text or "")
+
+
+def rate_shot(shot: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Any]:
+    """Rule rating of one compiled shot (generability.md). Returns {level, reasons[], takes}."""
+    reasons: List[Dict[str, str]] = []
+    action = shot.get("action_summary") or ""
+    opening = shot.get("opening_state") or ""
+    stage_kind = (shot.get("staging") or {}).get("kind")
+    present = shot.get("characters_present") or []
+    prop_kw = sorted({k.lower() for p in bible.get("props_ledger", []) for k in p.get("keywords") or [] if k},
+                     key=len, reverse=True)
+
+    def add(level: str, phase: str, family: str, evidence: str) -> None:
+        reasons.append({"level": level, "phase": phase, "family": family, "evidence": evidence.strip()[:160]})
+
+    if stage_kind == "source_action":
+        add("RED", "action", "source_action macro (hand on prop)", action)
+    for phase, text in (("action", action), ("opening", opening)):
+        clean = _strip_no_hand_phrases(text)
+        for fam, rx in RED_RULES:
+            m = rx.search(clean)
+            if m:
+                add("RED", phase, fam, m.group(0))
+        hv = re.search(rf"\b(?:{_HAND_VERB})\b[^.;]{{0,30}}?\b(?:{_SMALL_OBJ})\b", clean, re.I)
+        if hv and stage_kind != "state_insert":
+            add("RED", phase, "hands on small object", hv.group(0))
+        for m in _HAND_ON.finditer(clean):
+            frag = m.group(0).lower()
+            hit = next((k for k in prop_kw if re.search(rf"\b{re.escape(k)}\b", frag)), None)
+            if hit:
+                add("RED", phase, "hand rests on pinned prop", m.group(0))
+                break
+    clean_action = _strip_no_hand_phrases(action)
+    if _OFFSCREEN_TURN.search(clean_action):
+        add("UNKNOWN", "action", "turn/look toward off-screen person or crowd", _OFFSCREEN_TURN.search(clean_action).group(0))
+    for fam, rx in AMBER_RULES:
+        m = rx.search(clean_action)
+        if m:
+            add("AMBER", "action", fam, m.group(0))
+    if len(present) >= 2:
+        m = _TWO_BODY.search(clean_action)
+        if m:
+            add("AMBER", "action", "two people with a body action", m.group(0))
+    if shot.get("dialogue") and _DIGITS.search(shot["dialogue"]):
+        add("AMBER", "dialogue", "number must be heard", _DIGITS.search(shot["dialogue"]).string[:60])
+    if stage_kind == "state_insert":
+        add("GREEN", "action", "state_insert without hands", action)
+
+    level = "GREEN"
+    for r in reasons:
+        if LEVEL_RANK[r["level"]] > LEVEL_RANK[level]:
+            level = r["level"]
+    takes = TAKES_BY_LEVEL[level]
+    if shot.get("dialogue") and level != "RED":
+        takes = max(2, takes)
+    return {"level": level, "reasons": reasons, "takes": takes, "rated_by": "preprod-rules/1"}
+
+
+def rate_manifest(manifest: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    return {s["shot_id"]: rate_shot(s, bible) for s in manifest.get("shots", [])}
+
+
+def _source_beat_id(shot: Dict[str, Any]) -> str:
+    st = shot.get("staging") or {}
+    return st.get("source_beat_id") or str(shot.get("beat_id") or "").split("__")[0]
+
+
+def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: Dict[str, Dict[str, Any]],
+                bible: Dict[str, Any], cinematic_cutaways: bool) -> List[Dict[str, Any]]:
+    """Rule restage of RED beats (option 1/4 of generability.md): frame the hands and the prop out, carry the
+    action by off-screen sound, keep the face. A `source_action` becomes a `state_insert` (cutaways on and a
+    ledger state exists) or `omit`. The original design is kept in `restage_from`. Returns the change log."""
+    by_id = {b["beat_id"]: b for b in beats}
+    char_by_name = {c["name"]: c for c in bible.get("characters", [])}
+    char_by_id = {c["id"]: c for c in bible.get("characters", [])}
+    ledger = {p["id"]: p for p in bible.get("props_ledger", [])}
+    log: List[Dict[str, Any]] = []
+    done: set = set()
+    for shot in manifest.get("shots", []):
+        r = ratings.get(shot["shot_id"]) or {}
+        if r.get("level") != "RED":
+            continue
+        bid = _source_beat_id(shot)
+        b = by_id.get(bid)
+        if not b or bid in done:
+            continue
+        done.add(bid)
+        fams = sorted({x["family"] for x in r["reasons"] if x["level"] == "RED"})
+        before = {k: b.get(k) for k in ("action_summary", "opening_state", "framing", "staging")}
+        st = b.get("staging") or {}
+        if st.get("kind") == "source_action":
+            pid = st.get("prop_id")
+            if cinematic_cutaways and pid in ledger and ledger[pid]["state_tracking"].get(bid):
+                b["staging"] = {"kind": "state_insert", "purpose": "restaged RED source_action: show the state, "
+                                "no hands", "source_field": "action_summary",
+                                "source_excerpt": b["action_summary"], "prop_id": pid}
+                choice = "state_insert"
+            else:
+                b["staging"] = {"kind": "omit", "purpose": "restaged RED source_action: cut around it",
+                                "source_field": "action_summary", "source_excerpt": b["action_summary"]}
+                choice = "omit (cut around)"
+        else:
+            spk = char_by_name.get(b.get("speaker") or "")
+            cid = (spk or {}).get("id") or next(iter(b.get("characters_present") or []), None)
+            c = char_by_id.get(cid or "", {})
+            name = c.get("name") or "The character"
+            side = _side(c.get("axis_gaze")) or "screen-right"
+            obj = "the object"
+            for p in ledger.values():
+                if any(re.search(rf"\b{re.escape(k)}\b", (b.get("action_summary") or "").lower())
+                       for k in p.get("keywords") or []):
+                    obj = f"the {p.get('name') or p['id']}"
+                    break
+            if cid:
+                b["framing"] = "Medium Close-up"
+                b["action_summary"] = (
+                    f"{name}'s face carries the moment; the hands and {obj} stay below the bottom frame edge, "
+                    f"the action heard only as a soft off-screen sound. {name} looks {side}, breathing once.")
+                b["opening_state"] = (f"{name} framed chest-up, hands below the bottom frame edge, eyes looking "
+                                      f"{side}, mouth closed.")
+                b.pop("staging", None)
+                choice = "frame-out (face, hands and prop below frame, off-screen sound)"
+            else:
+                loc = b.get("location") or "the set"
+                b["framing"] = "Wide Shot"
+                b["action_summary"] = (f"The empty set of {loc} holds still; the action is heard off-screen "
+                                       f"only, no hands and no moving object in frame.")
+                b["opening_state"] = "Empty set, nothing moving, no hands in frame."
+                b.pop("staging", None)
+                choice = "empty set + off-screen sound"
+        b.setdefault("restage_from", []).append({**before, "level": "RED", "families": fams})
+        b["restage_note"] = choice
+        log.append({"beat_id": bid, "shot_id": shot["shot_id"], "families": fams, "restage": choice})
+    return log
+
+
+# ---------------------------------------------------------------------------------------------- finish
+
+
+def _guard_overwrite(project_dir: Path, name: str, man: Dict[str, Any], force: bool) -> None:
+    """Never write over an authored beats.json / story_bible.json: only over a file preprod wrote itself."""
+    path = project_dir / name
+    if not path.is_file() or force:
+        return
+    written = (man.get("written") or {}).get(name)
+    if written and written == _sha256(path):
+        return
+    raise FileExistsError(f"{path} exists and was not written by preprod; pass --force to overwrite it")
+
+
+def _write_review_md(path: Path, manifest: Dict[str, Any], ratings: Dict[str, Dict[str, Any]],
+                     beats_by_id: Dict[str, Dict[str, Any]]) -> None:
+    rows = ["# Generability review (preprod rules, auto)", "",
+            "Rated by code from `references/generability.md` families; review AMBER/UNKNOWN before stills.", "",
+            "| shot_id | level | phase/reason | evidence | restage chosen | cap | Owner exception |",
+            "|---|---|---|---|---|---|---|"]
+    for s in manifest.get("shots", []):
+        r = ratings[s["shot_id"]]
+        worst = [x for x in r["reasons"] if x["level"] == r["level"]] or r["reasons"]
+        reason = "; ".join(f"{x['phase']}: {x['family']}" for x in worst) or "faces/looks/dialogue (no risk family)"
+        ev = "; ".join(x["evidence"] for x in worst)[:120].replace("|", "/")
+        b = beats_by_id.get(_source_beat_id(s), {})
+        rows.append(f"| {s['shot_id']} | {r['level']} | {reason} | {ev or '-'} | {b.get('restage_note') or '-'} | "
+                    f"{r['takes']} takes | - |")
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def _write_treatment(path: Path, bible_ans: Dict[str, Any]) -> None:
+    t = bible_ans.get("treatment") or {}
+    if not t:
+        return
+    lines = [f"# Treatment — {bible_ans.get('project_title', '')}", "",
+             f"**Theme:** {t.get('theme', '')}", "", f"**Value at stake:** {t.get('value_at_stake', '')}", ""]
+    if t.get("emotional_curve"):
+        lines += ["## Emotional curve", *[f"- {x.get('chapter_id', '')}: {x.get('note', '')}" if isinstance(x, dict)
+                                          else f"- {x}" for x in t["emotional_curve"]], ""]
+    if t.get("motifs"):
+        lines += ["## Motifs", *[f"- {x.get('motif', '')}: plant {x.get('plant', '')} -> payoff {x.get('payoff', '')}"
+                                 if isinstance(x, dict) else f"- {x}" for x in t["motifs"]], ""]
+    if t.get("restraint_rules"):
+        lines += ["## Restraint rules", *[f"- {x}" for x in t["restraint_rules"]], ""]
+    lines += ["```json", json.dumps(t, indent=2, ensure_ascii=False), "```"]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _warning_codes(warnings: List[str]) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for w in warnings:
+        code = re.match(r"[A-Z0-9_]+", w)
+        key = code.group(0) if code else "OTHER"
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
+def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutaways: bool = False,
+           force: bool = False, max_restage_rounds: int = 2) -> Tuple[int, Dict[str, Any]]:
+    """Machine step 2. Returns (exit_code, report). Exit: 0 ok, 2 missing answers, 3 rejected answers,
+    4 coverage hole, 5 compile/bible error."""
+    t_all = time.perf_counter()
+    project_dir = Path(project_dir).resolve()
+    pdir = preprod_dir(project_dir)
+    man = _read_json(_manifest_path(project_dir))
+    segments = _read_json(pdir / "segments.json")
+    phases: Dict[str, float] = {}
+    report: Dict[str, Any] = {"schema_version": SCHEMA_VERSION, "project_dir": str(project_dir),
+                              "finished_at": _now_iso(), "phases_s": phases}
+
+    def save(code: int) -> Tuple[int, Dict[str, Any]]:
+        phases["finish_total"] = round(time.perf_counter() - t_all, 3)
+        report["exit_code"] = code
+        _write_json(project_dir / "preprod_report.json", report)
+        return code, report
+
+    t = time.perf_counter()
+    val = validate_answers(project_dir)
+    phases["validate"] = round(time.perf_counter() - t, 3)
+    report["validation"] = {"ok": len(val["ok"]), "missing": val["missing"], "rejected": val["rejected"],
+                            "warnings": val["warnings"][:50], "rerun": val["rerun"]}
+    if val["missing"] and not val["rejected"]:
+        return save(2)
+    if val["rejected"] or val["missing"]:
+        return save(3)
+
+    # agent phase: from the end of prepare to the newest answer file
+    answer_files = [Path(man["bible"]["answer"])] + [Path(c["answer"]) for c in man["chunks"]]
+    mtimes = [p.stat().st_mtime for p in answer_files]
+    bible_mtime = mtimes[0]
+    phases["prepare"] = man.get("prepare_s")
+    phases["agents_bible_est"] = round(max(0.0, bible_mtime - man["prepared_epoch"]), 1)
+    phases["agents_chunks_est"] = round(max(0.0, max(mtimes[1:]) - bible_mtime), 1)
+    phases["agents_total_est"] = round(max(0.0, max(mtimes) - man["prepared_epoch"]), 1)
+
+    t = time.perf_counter()
+    bible, beats, mstats = merge_answers(project_dir, man, segments)
+    phases["merge"] = round(time.perf_counter() - t, 3)
+    report["merge"] = mstats
+
+    cov = coverage_check(segments, beats)
+    report["coverage"] = cov
+    if not cov["passed"]:
+        return save(4)
+
+    try:
+        _guard_overwrite(project_dir, "beats.json", man, force)
+        _guard_overwrite(project_dir, "story_bible.json", man, force)
+    except FileExistsError as exc:
+        report["error"] = str(exc)
+        return save(5)
+
+    bible_path = project_dir / "story_bible.json"
+    beats_path = project_dir / "beats.json"
+
+    def write_inputs() -> None:
+        _write_json(bible_path, bible)
+        _write_json(beats_path, beats)
+        man.setdefault("written", {})
+        man["written"]["story_bible.json"] = _sha256(bible_path)
+        man["written"]["beats.json"] = _sha256(beats_path)
+        _write_json(_manifest_path(project_dir), man)
+
+    def compile_once() -> Dict[str, Any]:
+        _, _, m = ScreenplayCompiler.compile_project_dir(
+            project_dir, story_bible_path=bible_path, beats_path=beats_path, audio_mode=audio_mode,
+            strict_bible=True, cinematic_cutaways=cinematic_cutaways)
+        return m
+
+    write_inputs()
+    bible_ans, _ = _load_answer(Path(man["bible"]["answer"]))
+    _write_treatment(project_dir / "treatment.md", bible_ans)
+    t = time.perf_counter()
+    try:
+        manifest = compile_once()
+    except (StoryBibleError, ValueError, KeyError) as exc:
+        report["error"] = f"compile failed: {exc}"
+        return save(5)
+    phases["compile_1"] = round(time.perf_counter() - t, 3)
+
+    t = time.perf_counter()
+    ratings = rate_manifest(manifest, bible)
+    phases["rate_1"] = round(time.perf_counter() - t, 3)
+    levels_before = _count_levels(ratings)
+    restage_log: List[Dict[str, Any]] = []
+    t_restage = 0.0
+    t_recompile = 0.0
+    for _ in range(max_restage_rounds):
+        if not any(r["level"] == "RED" for r in ratings.values()):
+            break
+        t = time.perf_counter()
+        changes = restage_red(beats, manifest, ratings, bible, cinematic_cutaways)
+        t_restage += time.perf_counter() - t
+        if not changes:
+            break
+        restage_log.extend(changes)
+        write_inputs()
+        t = time.perf_counter()
+        manifest = compile_once()
+        ratings = rate_manifest(manifest, bible)
+        t_recompile += time.perf_counter() - t
+    phases["restage"] = round(t_restage, 3)
+    phases["recompile_rate"] = round(t_recompile, 3)
+
+    for s in manifest["shots"]:
+        s["generability"] = ratings[s["shot_id"]]
+    manifest["generability_summary"] = _count_levels(ratings)
+    manifest_path = project_dir / "shots_manifest.json"
+    text = json.dumps(manifest, indent=2, ensure_ascii=False)
+    with film_ledger_lock(project_dir):
+        manifest_path.write_text(text, encoding="utf-8")
+    _write_review_md(project_dir / "generability_review.md", manifest, ratings, {b["beat_id"]: b for b in beats})
+
+    chars_in_beats = {c for b in beats for c in b.get("characters_present") or []}
+    report.update({
+        "counts": {
+            "segments": len(segments), "chunks": len(man["chunks"]), "beats": len(beats),
+            "shots": manifest["total_shots"], "characters": len(bible["characters"]),
+            "characters_on_screen": len(chars_in_beats), "locations": len(bible["locations"]),
+            "props": len(bible["props_ledger"]), "must_show": len(bible["must_show"]),
+            "dialogue_beats": sum(1 for b in beats if b.get("dialogue")),
+            "narration_beats": sum(1 for b in beats if b.get("narration")),
+            "silent_beats": sum(1 for b in beats if not b.get("dialogue") and not b.get("narration")),
+            "target_duration_s": manifest.get("target_duration_s"),
+            "source_end_s": man.get("story_end_s"),
+        },
+        "levels_before_restage": levels_before,
+        "levels_final": manifest["generability_summary"],
+        "restaged": restage_log,
+        "compile": {"coverage_warnings": _warning_codes(manifest.get("coverage_warnings") or []),
+                    "bible_warnings": len(manifest.get("bible_warnings") or []),
+                    "staging_review": len(manifest.get("staging_review") or [])},
+        "remaining": [
+            {"shot_id": s["shot_id"], "level": ratings[s["shot_id"]]["level"],
+             "reasons": [f"{x['phase']}: {x['family']}" for x in ratings[s["shot_id"]]["reasons"]
+                         if x["level"] == ratings[s["shot_id"]]["level"]]}
+            for s in manifest["shots"] if ratings[s["shot_id"]]["level"] != "GREEN"],
+        "outputs": {"story_bible": str(bible_path), "beats": str(beats_path), "manifest": str(manifest_path),
+                    "review": str(project_dir / "generability_review.md"),
+                    "treatment": str(project_dir / "treatment.md")},
+    })
+    return save(0)
+
+
+def _count_levels(ratings: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
+    out = {k: 0 for k in ("GREEN", "AMBER", "UNKNOWN", "RED")}
+    for r in ratings.values():
+        out[r["level"]] += 1
+    return out
+
+
+# ---------------------------------------------------------------------------------------- status / runner
+
+
+def status(project_dir: Path) -> Dict[str, Any]:
+    project_dir = Path(project_dir).resolve()
+    man = _read_json(_manifest_path(project_dir))
+    val_path = preprod_dir(project_dir) / "validation.json"
+    val = _read_json(val_path) if val_path.is_file() else {}
+    tasks = [("bible", man["bible"]["task"], man["bible"]["answer"])] + [
+        (c["chunk_id"], c["task"], c["answer"]) for c in man["chunks"]]
+    rows = []
+    for name, task, ans in tasks:
+        state = "answered" if Path(ans).is_file() else "pending"
+        if name in (val.get("rejected") or {}):
+            state = "rejected" if Path(ans).is_file() else "pending"
+        rows.append({"task": name, "state": state, "task_file": task, "answer_file": ans,
+                     "errors": (val.get("rejected") or {}).get(name, [])[:5]})
+    return {"project_dir": str(project_dir), "chunks": len(man["chunks"]),
+            "segments": man["segments_total"], "words": man["words_total"], "tasks": rows}
+
+
+def _parse_llm_output(out: Any) -> Any:
+    if isinstance(out, (dict, list)):
+        return out
+    text = str(out).strip()
+    m = re.search(r"```(?:json)?\s*(.+?)```", text, re.S)
+    if m:
+        text = m.group(1)
+    start = text.find("{")
+    end = text.rfind("}")
+    return json.loads(text[start:end + 1] if start >= 0 and end > start else text)
+
+
+def run_with_callable(project_dir: Path, llm_callable: Callable[[str], Any], max_workers: int = 8,
+                      only: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Answer the tasks with any `llm_callable(prompt) -> dict | JSON str` (e.g. a Gemini/API client).
+    The bible runs first; chunk prompts get the bible answer appended. `only` limits to named tasks (re-run)."""
+    project_dir = Path(project_dir).resolve()
+    man = _read_json(_manifest_path(project_dir))
+    timings: Dict[str, float] = {}
+    bible_answer = Path(man["bible"]["answer"])
+    if only is None or "bible" in only:
+        t = time.perf_counter()
+        prompt = Path(man["bible"]["task"]).read_text(encoding="utf-8")
+        _write_json(bible_answer, _parse_llm_output(llm_callable(prompt)))
+        timings["bible"] = round(time.perf_counter() - t, 3)
+    bible_text = bible_answer.read_text(encoding="utf-8")
+
+    def one(ch: Dict[str, Any]) -> Tuple[str, float, Optional[str]]:
+        t0 = time.perf_counter()
+        prompt = Path(ch["task"]).read_text(encoding="utf-8") + (
+            f"\n\nSTORY BIBLE ({bible_answer.as_posix()})\n```json\n{bible_text}\n```\n"
+            "Reply with the JSON object only.\n")
+        try:
+            _write_json(Path(ch["answer"]), _parse_llm_output(llm_callable(prompt)))
+            return ch["chunk_id"], round(time.perf_counter() - t0, 3), None
+        except Exception as exc:  # one failed chunk is re-run alone later
+            return ch["chunk_id"], round(time.perf_counter() - t0, 3), str(exc)
+
+    todo = [c for c in man["chunks"] if only is None or c["chunk_id"] in only]
+    errors: Dict[str, str] = {}
+    t = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+        for cid, dt, err in pool.map(one, todo):
+            timings[cid] = dt
+            if err:
+                errors[cid] = err
+    timings["chunks_wall"] = round(time.perf_counter() - t, 3)
+    return {"timings_s": timings, "errors": errors}

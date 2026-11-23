@@ -495,6 +495,56 @@ def cmd_normalize_srt(args) -> int:
     return 0
 
 
+def cmd_preprod(args) -> int:
+    """Fast pre-production: prepare tasks -> (LLM fan-out) -> finish. Prints a short summary only."""
+    try:
+        from .core import preprod as pp
+    except ImportError:  # pragma: no cover
+        from core import preprod as pp
+    project_dir = Path(args.project_dir).resolve()
+    if args.preprod_cmd == "prepare":
+        project_dir.mkdir(parents=True, exist_ok=True)
+        man = pp.prepare(project_dir, Path(args.srt).resolve(),
+                         chapters_path=Path(args.chapters).resolve() if args.chapters else None,
+                         chunk_segments=int(args.chunk_segments), title=args.title)
+        print(f"[+] preprod prepare: {man['segments_total']} segments, {man['words_total']} words, "
+              f"{len(man['chunks'])} chunks in {man['prepare_s']} s")
+        print(f"    bible task : {man['bible']['task']}")
+        print(f"    chunk tasks: {pp.preprod_dir(project_dir) / 'tasks'} (answers -> {pp.preprod_dir(project_dir) / 'answers'})")
+        return 0
+    if args.preprod_cmd == "status":
+        st = pp.status(project_dir)
+        counts: Dict[str, int] = {}
+        for row in st["tasks"]:
+            counts[row["state"]] = counts.get(row["state"], 0) + 1
+        print(f"[i] preprod status: {st['chunks']} chunks, {st['segments']} segments; "
+              + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+        for row in st["tasks"]:
+            if row["state"] != "answered":
+                print(f"    {row['task']}: {row['state']} {('- ' + row['errors'][0]) if row['errors'] else ''}")
+        return 0
+    code, rep = pp.finish(project_dir, audio_mode=args.audio_mode, cinematic_cutaways=args.cinematic_cutaways,
+                          force=args.force)
+    val = rep.get("validation", {})
+    if code in (2, 3):
+        print(f"[!] preprod finish exit {code}: re-run only {', '.join(val.get('rerun', []))}")
+        for name, errs in list((val.get("rejected") or {}).items())[:10]:
+            print(f"    {name}: {errs[0]}{f' (+{len(errs) - 1} more)' if len(errs) > 1 else ''}")
+    elif code == 4:
+        cov = rep.get("coverage", {})
+        print(f"[!] preprod finish exit 4: coverage hole, missing {cov.get('missing_ids', [])[:10]} "
+              f"text {cov.get('text_missing_ids', [])[:10]}")
+    elif code == 5:
+        print(f"[!] preprod finish exit 5: {rep.get('error')}")
+    else:
+        c = rep["counts"]
+        print(f"[+] preprod finish: {c['beats']} beats -> {c['shots']} shots; {c['characters']} characters, "
+              f"{c['locations']} locations, {c['props']} props; levels {rep['levels_final']} "
+              f"(before restage {rep['levels_before_restage']}); finish {rep['phases_s']['finish_total']} s")
+    print(f"    report: {project_dir / 'preprod_report.json'}")
+    return code
+
+
 def cmd_srt_audit(args) -> int:
     target = Path(args.target)
     if target.is_dir():
@@ -1517,6 +1567,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--no-export-srt", action="store_true",
                         help="Do not save the adapted SRT to <source srt folder>/final/ after compiling")
     p_comp.set_defaults(func=cmd_compile)
+
+    p_pre = sub.add_parser("preprod", help="Fast pre-production: prepare LLM tasks, then finish to a rated manifest")
+    pre_sub = p_pre.add_subparsers(dest="preprod_cmd", required=True)
+    p_pre_prep = pre_sub.add_parser("prepare")
+    p_pre_prep.add_argument("project_dir")
+    p_pre_prep.add_argument("--srt", required=True, help="Source .srt or plain-text script")
+    p_pre_prep.add_argument("--chapters", default=None)
+    p_pre_prep.add_argument("--chunk-segments", type=int, default=30)
+    p_pre_prep.add_argument("--title", default=None)
+    p_pre_fin = pre_sub.add_parser("finish")
+    p_pre_fin.add_argument("project_dir")
+    p_pre_fin.add_argument("--audio-mode", default="native_drama", choices=["native_drama", "hybrid_narrated"])
+    p_pre_fin.add_argument("--cinematic-cutaways", action="store_true")
+    p_pre_fin.add_argument("--force", action="store_true",
+                           help="Overwrite a beats.json / story_bible.json that preprod did not write")
+    p_pre_st = pre_sub.add_parser("status")
+    p_pre_st.add_argument("project_dir")
+    for _p in (p_pre_prep, p_pre_fin, p_pre_st):
+        _p.set_defaults(func=cmd_preprod)
 
     p_norm = sub.add_parser("normalize-srt")
     p_norm.add_argument("srt", help="Đường dẫn file phụ đề .srt nguồn")
