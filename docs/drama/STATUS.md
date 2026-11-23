@@ -1,3 +1,88 @@
+# 2026-11-23 22:52 — Coordinator: preprod-fast step 1 merged; all children paused on the usage limit until 01:20
+
+- Merged preprod-fast f43b6e01 into main (948a91e9). It adds `muse_studio.cli preprod prepare|condense-apply|finish|status`:
+  per-chapter files, a name index, per-chapter time budgets and condense tasks. The work is code only: file I/O in the
+  project's `_preprod/` dir, no network. Tests: 23 preprod + 66 lane tests passed on main.
+- The review gate (`preprod_review.py`) is still uncommitted WIP in the preprod-fast worktree.
+- All 4 children hit the shared Claude 5-hour limit, which resets at 01:20 (Asia/Ho_Chi_Minh): throughput-opt, preprod-fast,
+  farmer25-run, recovery. P1 is idle and waits for an account release; it sends nothing.
+- Measured constraint: the parallel tracks drain the 5-hour quota in about 2-3 h of real work. More quota (accounts or plan)
+  is an Owner decision.
+- After the reset, resume in this order: recovery (chat discovery, to free the 4 Muse accounts), farmer25 (CH02-CH10 in waves
+  of 3-4, using `preprod prepare --target-minutes`), preprod-fast (review gate), throughput-opt (async submit-then-collect).
+
+# 2026-11-23 20:35 — Coordinator: late-result recovery merged, runtime tag -13 built
+
+- Merged `claude/relaxed-joliot-8128fb` into main (6b3ef998). Contents: dispatch receipts, `pool_runner recover-result`,
+  `lane intake --reconcile-late-result`. Codex R1 (2 High, 1 Medium) and R2 (1 High, 1 Medium) were all fixed
+  (814c1c2e, a7e4ec92). 477 recovery + regression tests passed.
+- The first `runtime build` failed with `RUNTIME_BUILD_SCANNER`: the test URLs `user@...` sat next to `secret`/`token`.
+  c735423f makes those strings neutral; the test meaning is unchanged.
+- Tag `studio-rt-20261123-13` (annotated, local) is on c735423f, built under `D:/film-work/_rt` with `--browsers-from` -12.
+  Manifest sha256 `d18e8aa83f44f9f706c9905032119ac43dbf14cf94dac8ef7f79667f7ad7fd77`; `runtime check` ok.
+  Before the build, run `git worktree prune` if a deleted runtime dir is still registered.
+- All 4 lane accounts are still held: A vt1b1, B vt1b2, C kr6, D wd1b2. These sends predate receipts.
+  The recovery session local_9399cdbb now builds automatic chat discovery (read-only scan of recent chats for
+  `<batch_id>_result.zip`), so no Owner manual work is needed. After the merge it runs real recover + reconcile intake.
+- P1 (local_a27ae844) waits for the account release, then moves to -13 and reruns take-1 waves b3/b1/b2/b4 with fresh versions.
+- Next: review and merge chat discovery, preprod-fast and throughput-opt, then tag -14.
+
+# 2026-11-23 - P1 update (coordinator-2 child, Sonnet): wd1b2 on acc D SUBMITTED_NO_RESULT, all 4 lane accounts held
+
+- wd1b2 (D acc_2d9dce62, S07-S12 v3 take 1) timed out after the L47 2400 s wait: SUBMITTED_NO_RESULT, 6 AMBIGUOUS, lease
+  `L-p1-wd1b2-video` held. Later waves (we1b3, we1b1) -> NO_ACCOUNT_LEASE; nothing sent after wd1b2.
+- 3rd occurrence of the late-result class after pipeline fixes: sends stopped (stop rule). Recovery code is on branch
+  `claude/relaxed-joliot-8128fb` (cc0171b4, 814c1c2e), not merged into main; no lease freed yet. Reported to the coordinator.
+- Next: merge/tag recovery, free A/B/C/D leases, then take-1 waves b3, b1, b2, b4 with fresh shot versions (max used+1
+  from all `_lane_logs/s_*.json`; used: S01-06 v2,v3; S07-12 v1,v2; S13-18 v1; S19-23 v1), then takes 2-3, intake,
+  qc-audit, self-review, assemble, creative review. LANE_REVIEW.md has the entry.
+
+# 2026-11-23 — farmer25 handoff (run session local_d37dd8e2, after 2nd auto-compact): bible + chapter split done
+
+- Goal: farmer script (58.5 min, 1496 cues) condensed to ~25 min / ~280 shots, made end to end through the Muse lane
+  (tag -12+), every stage timed in `projects/farmer25/TIMINGS.jsonl`, ranked `BOTTLENECKS.md`.
+- Done: whole source read; 10-chapter split (`projects/farmer25/chapters.txt`; CH06 training and CH07 fight night split
+  because keyframe_composer reads only chapter wardrobe keys); `story_bible.json` (13 characters, 13 locations,
+  14 props; no race words in looks, skin tone instead; slurs/comments implied, never shown or voiced).
+  Full plan + chapter table: `projects/farmer25/HANDOFF.md` (copy `FARMER25_HANDOFF.md` in the coordinator notes folder).
+- Decisions: audio `native_drama` (hybrid_narrated uses edge-tts with unclear rights); narrator moralizing/CTA cut,
+  epilogue keeps cues 1466-1467 and 1495-1496 for the SRT tail gate; adapted SRT goes to `...armerinal\` via
+  `cli export-srt projects/farmer25 --out-dir`.
+- Open defect (P1): `projects/p1_farmer_demo` bible has Andre "white American man"; the source says "Black farmer"
+  (cue 129) and the plot is race-based (cues 831, 894, 1069, 1082, 1266); P1 cold-open ring is an outdoor fair ring in
+  flannel, the source is a converted livestock barn arena, barefoot in cut-off jeans and a white tee. Cause: bible
+  built from cues 1-51 only. Proposed check: bible look words from a whole-source grep. farmer25 does not reuse P1's
+  Andre anchors.
+- Next: chapter beats (preprod-fast `cli preprod` if on main, else 10 parallel subagents) -> merge `beats.json` ->
+  srt-audit + compile -> treatment -> adapt `_lane/` scripts -> keyframes per chapter -> video waves (takes 3).
+- No sends yet; no shared code changed.
+
+# 2026-11-23 — Coordinator handoff (many compacts): farmer25 real run + 3 parallel speed tracks
+
+- Owner goals: (a) 25-min film; pre-production must take ≤ 10-20 min, with the LLM work done by Claude Code subagents (no API
+  key; `claude` not on PATH). (b) One real run on the farmer script (`D:\Youtube\Vận hành kênh\Black Drama\wanglin08ma\Test\farmer`,
+  condensed to ~25 min) to find bottlenecks, while the production system is finished in parallel. (c) A pre-production
+  review gate so the story stays continuous and more shots pass on the first send.
+- Sessions (coordinator local_f5bdbe1e is the only writer of main and merges after diff + test review):
+  - farmer25-run local_d37dd8e2: shares this folder, no worktree. Project `projects/farmer25`, SRT
+    `...\farmer\final\farmer25_adapted.srt`. Writes `TIMINGS.jsonl` and `BOTTLENECKS.md`. Shared code fixes come to
+    the coordinator as notes.
+  - preprod-fast local_b0c88541: worktree branch `preprod-fast`. Builds `cli preprod prepare/finish` (agent fan-out per
+    chapter) and the new review gate (continuity / story flow / generability, `PREPROD_REVIEW.json`, one fix round,
+    HARD blocks keyframes). Benchmark: does the gate flag the 9 of 23 P1 keyframe restages?
+  - throughput-opt local_8f998163: worktree branch `throughput-opt`. Owns keyframe/video throughput: per-stage
+    measured table, per-chapter pipelining, all free accounts at once, timeouts/quarantine, `timings.jsonl`. Also owns
+    P1 defect: `vchain2.sh` drops a wave at rc=13 after 6 × 45 s acquire tries; it must re-queue instead.
+  - Muse late-result recovery local_9399cdbb: branch `claude/relaxed-joliot-8128fb`. Owns
+    `headless_muse_client.py`; frees accounts A/B/C.
+  - P1 local_a27ae844: video waves on acc D (tag -12).
+- Baseline numbers: offline ingest 0.17 s, but it finds only 1 character and 1 location (the hand pack has 4 and 2), so an
+  LLM pass is needed. Compile takes 2.7 s and needs `PYTHONIOENCODING=utf-8`. Video: 6 shots per batch, 30-40 min per
+  wave, ~10 videos/h per account. A 25-min film is ~300 shots and ~1000 generations.
+- Next coordinator steps: on each child report, review the diff and run its tests, then merge into main, push (check
+  visibility is PRIVATE) and build runtime tag -13 with recovery + throughput + preprod. Start a fresh coordinator
+  session from this entry.
+
 # 2026-11-23 — P1 coordinator handoff (videos on acc D): tag -12 built, acc_2d9dce62 onboarded, waves resumed
 
 - Tag `studio-rt-20261123-12` (annotated, local, not pushed) on 1c78476b, built under `D:/film-work/_rt`

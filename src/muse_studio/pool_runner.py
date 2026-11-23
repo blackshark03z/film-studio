@@ -174,6 +174,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rc.add_argument("job_dir")
 
+    p_rr = sub.add_parser(
+        "recover-result",
+        help="Lane job dir of a sent batch with no result (FAILED/SUBMITTED_NO_RESULT): reopen its Muse chat headless "
+             "(read-only, no send, no login), download <batch>_result.zip and recompute lane_result.json; no result "
+             "leaves everything as it was",
+    )
+    p_rr.add_argument("job_dir")
+    p_rr.add_argument("--chat-url", default=None,
+                      help="Muse chat URL found by the operator (only when the dispatch receipt has none)")
+    p_rr.add_argument("--wait-s", type=float, default=60.0, help="How long to wait for the result card (s)")
+    _add_common_pool_args(p_rr)
+
     p_rj = sub.add_parser(
         "rejudge-marks",
         help="Lane job dir: clear DESIGN_CHANGED marks the live design no longer justifies (fingerprint matches); "
@@ -269,6 +281,29 @@ def _main_reclassify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _main_recover_result(args: argparse.Namespace) -> int:
+    """`recover-result <job_dir>`: late-result recovery (L47). Read-only on Muse; never prints cookies or tokens."""
+    import asyncio
+    try:
+        from .core import late_result
+        from .core.headless_muse_client import HeadlessMuseClient
+    except ImportError:
+        from core import late_result
+        from core.headless_muse_client import HeadlessMuseClient
+
+    storage_f = Path(args.accounts_file) if getattr(args, "accounts_file", None) else ACCOUNTS_FILE
+    profiles_d = Path(args.profiles_dir) if getattr(args, "profiles_dir", None) else PROFILES_DIR
+    client = HeadlessMuseClient(AccountManager(storage_file=storage_f, profiles_dir=profiles_d))
+    client.allow_auto_login = False
+    job_dir = Path(args.job_dir)
+    project_dir = job_dir.resolve().parent.parent if job_dir.resolve().parent.name == "jobs" else None
+    out = asyncio.run(late_result.recover_job(job_dir, client, chat_url_override=args.chat_url,
+                                              wait_seconds=args.wait_s, project_dir=project_dir))
+    print(json.dumps(out, indent=2, ensure_ascii=False, default=str))
+    return {"RECOVERED": 0, "NO_RESULT": 3, "BLOCKED": HALTED_EXIT_CODE, "HALTED": HALTED_EXIT_CODE}.get(
+        out.get("status"), 1)
+
+
 def _main_rejudge_marks(args: argparse.Namespace) -> int:
     """`rejudge-marks <job_dir>`: offline audited clearing of false DESIGN_CHANGED marks. No account, token or bridge."""
     try:
@@ -322,6 +357,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return _main_reclassify(args)
     if args.subcommand == "rejudge-marks":
         return _main_rejudge_marks(args)
+    if args.subcommand == "recover-result":
+        return _main_recover_result(args)
     lane_flags = [f for f in ("batch_request", "film_project", "account") if getattr(args, f, None)]
     if not lane_flags:
         blocked = _lane_mode_standalone_guard(args)
