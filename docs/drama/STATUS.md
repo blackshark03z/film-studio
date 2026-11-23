@@ -1,3 +1,30 @@
+# 2026-11-23 — P1 coordinator handoff (keyframes): tag -11, 14 KF promoted, 9 KF restaged and resending
+
+- Goal: P1 farmer 2-min demo (`projects/p1_farmer_demo`, native_drama, 23 shots) through the tag lane to an
+  assembled master + creative review. Owner accepts the master.
+- Runtime tags (annotated, local only, never pushed): `-9` = 4b3853f1 (L41 keyframe handoff fix; all KF v3 sends),
+  `-10` = ce3b641e (L42 empty-scene cast leak, L43 second-character wardrobe), `-11` = abda2119 (L44 beat-window
+  wardrobe key). Built under `D:/film-work/_rt/studio-rt-20261123-11` (manifest sha256 e33477e0ec22…0a9e,
+  `runtime check` ok). Scratch lane helpers `env.sh`/`wave.sh`/`chain.sh` (coordinator scratchpad) now point at -11.
+- Keyframes v3 (kw1-kw6, accounts acc_7e5b5970 / acc_1dd1bc12 / acc_bcad6f3c): all REGISTERED. Self-review in
+  `projects/p1_farmer_demo/LANE_REVIEW.md`. PASS + promoted (`lane-design promote` -> `assets/setups/KF_Sxx.png`):
+  S01 S02 S04 S05 S07 S08 S09 S17-S21 S23 (S14 promoted then re-judged RESTAGE: boots on the mat).
+- RESTAGE -> fixed upstream, resent on tag -11 with `--shot-version 4`: waves kr1 (A: S03 S06 S10), kr2 (B: S12 S13
+  S14), kr3 (C: S15 S16 S22). Fixes: pipeline L42/L43/L44; bible Andre `wardrobe_by_chapter["B09-B14"]` = no towel
+  (towel taken in S08); opening_state rewritten for B03 B06 B10 B12 B13 B22 (log
+  `films/p1_farmer_demo/os_restage_log.json`; staging only, no dialogue/story change).
+- Open defect (logged, not fixed): `keyframe_key` includes only the primary's wardrobe; a beat whose costume changes
+  needs its own `opening_state`. Two-person non-dialogue video prompts (S14) still omit the second character's
+  wardrobe (the keyframe carries it).
+- Tests: `PYTHONPATH=src .venv/Scripts/python.exe -m pytest -q -p no:cacheprovider
+  src/muse_studio/tests/test_empty_scene_and_second_wardrobe.py src/muse_studio/tests/test_v4_preproduction.py
+  src/muse_studio/tests/test_directing_staging.py src/muse_studio/tests/test_compiler_source_behavior.py` (+ the
+  related set: 120 passed on abda2119).
+- Next: review kr1-kr3 (contact sheet ≤1280) -> promote -> write `assets/keyframes/keyframes_index.json`
+  ({kf_id: abs path}) -> `muse compile $M --audio-mode native_drama --beats <abs beats.json>` -> `muse preflight $M
+  --no-srt-gate` 0 HARD -> video waves `--takes 3`, ≤6 per batch, no two takes of one shot in a batch -> qc-audit +
+  take review -> assemble (load film-sound-design, film-lessons) -> creative review -> Owner report.
+
 # 2026-11-23 — Disk: film-work consolidated on D: (Owner: "tự đánh giá và xử lý")
 
 - `C:\film-work` vs `D:\film-work`: runtimes live on D: since tag -5, but the code default was still C:. 9d110dec:
