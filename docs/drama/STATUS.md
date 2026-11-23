@@ -1,3 +1,25 @@
+# 2026-11-23 — Coordinator handoff (2nd compact): post-hardening merged; waiting on P1 lane onboarding
+
+- Goal: P1 farmer 2-min demo through the tag lane (native_drama, no narrator).
+- Merged 84d1147c: post-hardening h1/h2 3387f45b. h1: `assemble` exits 1 with `MISSING_SHOTS` (lists ids) when a
+  manifest shot has no clip >= 100 KB; small clips are logged to stderr; `--allow-missing` builds a partial master on
+  purpose. h2: `export-srt` / compile hook write to `<project>/final/` (`--out-dir` overrides), never the script
+  folder. 107 passed on the merged tree (h1h2, srt_export, lane_review_r2, e2e, v4 cli, r15b/c, ebur128 peak,
+  16x9 default).
+- In flight: Opus session "P1 lane onboarding" (local_94a4c612) resumed after its 5-h limit. Done = AFP film package for
+  a Muse project (film.json, populated 04_shots.json, cap), backlog (b) fixed, setup/turnaround anchors through the
+  stills lane, dry run on a copy in `D:/tmp_fs/p1_onboard/`, runbook section, report `P1_LANE_ONBOARDING_REPORT.md`
+  in the coordinator notes folder.
+- Next (serial): review + merge onboarding → tag `studio-rt-20261123-7` + `studio runtime check` → mark A3 done in
+  MERGE_INVENTORY → P1 film package → anchors/keyframes via stills lane (watch the first real batch) → recompile →
+  preflight 0 HARD → videos `--takes 3` → assemble in background (~13 min; now fails on missing shots) → creative
+  review. Load muse-director, film-craft, film-creative-review, film-lessons, film-sound-design before stage work.
+- Test command: `TMP=D:/tmp_fs/<x> TEMP=D:/tmp_fs/<x> MUSE_TEST_DATA_DIR=D:/tmp_fs/<x>/data PYTHONIOENCODING=utf-8
+  PYTHONPATH=$PWD/src .venv/Scripts/python -m pytest -q -p no:cacheprovider --basetemp=D:/tmp_fs/<x>/base <files>`.
+  Known flakes: `test_round_b_halt.py::test_halt_broker_unreachable`, `test_a_accounts_json_survives_parallel_lanes_and_ui_edit`.
+- Open later: prompt-skill trial sends (after tag -7 + keyframes), InnoMuse I2 after P1 demo, dead `D:\Muse` legacy
+  scripts, Owner deletes empty `D:\Muse` by hand.
+
 # 2026-11-23 — S5 + L1-L3 merged; P1 lane onboarding is the next blocker
 
 - Merged suite (46 files): 754 passed, 1 failed = known flake `test_halt_broker_unreachable` (11/11 on re-run).
