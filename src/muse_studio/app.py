@@ -42,6 +42,7 @@ try:
     from .core.video_processor import VideoProcessor
     from .core.queue_dispatcher import QueueDispatcher
     from .core.master_assembler import MasterAssembler
+    from .core.local_api_guard import LocalApiGuard, local_hosts, local_origins
 except ImportError:
     from core.config import (
         BASE_DIR, DATA_DIR, PROJECTS_DIR, OUTPUT_DIR, DEFAULT_HOST, DEFAULT_PORT
@@ -53,16 +54,21 @@ except ImportError:
     from core.video_processor import VideoProcessor
     from core.queue_dispatcher import QueueDispatcher
     from core.master_assembler import MasterAssembler
+    from core.local_api_guard import LocalApiGuard, local_hosts, local_origins
 
 app = FastAPI(title="Muse Video Studio", version="1.0.0")
 
+_LOCAL_HOSTS = local_hosts(DEFAULT_HOST, DEFAULT_PORT)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=sorted(local_origins(_LOCAL_HOSTS)),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Added after CORS so it is the outermost layer (Starlette: last added = outermost). The token file is created lazily.
+app.add_middleware(LocalApiGuard, token_file=DATA_DIR / "local_api_token", allowed_hosts=_LOCAL_HOSTS)
 
 # Khởi tạo các manager cốt lõi
 account_mgr = AccountManager()
