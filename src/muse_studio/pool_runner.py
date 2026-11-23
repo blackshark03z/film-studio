@@ -185,9 +185,12 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Muse chat URL found by the operator (only when the dispatch receipt has none)")
     p_rr.add_argument("--wait-s", type=float, default=60.0, help="How long to wait for the result card (s)")
     p_rr.add_argument("--discover", action="store_true",
-                      help="No receipt and no chat URL: list the account's recent Muse chats (read-only) and open them "
-                           "newest first until one holds <batch>_result.zip; no result keeps the lease held")
-    p_rr.add_argument("--max-chats", type=int, default=40, help="With --discover: most chats to open (default 40)")
+                      help="No receipt and no chat URL: look for <batch>_result.zip in the account's main Muse chat, "
+                           "then open the Activity tasks nearest the submit time (read-only) until one shows it; a "
+                           "task that proves the handoff never reached Muse exits 6 (MUSE_TASK_FAILED); no result "
+                           "exits 3 and keeps the lease held")
+    p_rr.add_argument("--max-chats", type=int, default=40,
+                      help="With --discover: most Activity tasks to open (default 40)")
     _add_common_pool_args(p_rr)
 
     p_rj = sub.add_parser(
@@ -213,6 +216,8 @@ def _halt_publication(res) -> None:
 
 
 INTEGRITY_EXIT_CODE = 5
+# recover-result --discover: a Muse task proves the handoff never reached Muse (or nothing rendered); no result can come.
+MUSE_TASK_FAILED_EXIT_CODE = 6
 
 
 def _integrity_exit(res) -> int:
@@ -306,8 +311,8 @@ def _main_recover_result(args: argparse.Namespace) -> int:
                                               discover=bool(getattr(args, "discover", False)),
                                               max_chats=max(1, int(getattr(args, "max_chats", 40) or 40))))
     print(json.dumps(out, indent=2, ensure_ascii=False, default=str))
-    return {"RECOVERED": 0, "NO_RESULT": 3, "BLOCKED": HALTED_EXIT_CODE, "HALTED": HALTED_EXIT_CODE}.get(
-        out.get("status"), 1)
+    return {"RECOVERED": 0, "NO_RESULT": 3, "BLOCKED": HALTED_EXIT_CODE, "HALTED": HALTED_EXIT_CODE,
+            "MUSE_TASK_FAILED": MUSE_TASK_FAILED_EXIT_CODE}.get(out.get("status"), 1)
 
 
 def _main_rejudge_marks(args: argparse.Namespace) -> int:
