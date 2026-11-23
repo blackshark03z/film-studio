@@ -139,6 +139,29 @@ def test_websocket_bearer_without_origin_passes(tmp_path):
     assert inner.calls == ["websocket"] and sent == []
 
 
+def test_websocket_foreign_origin_with_valid_bearer_passes(tmp_path):
+    # same rule as HTTP: a presented bearer decides; a browser page cannot set Authorization on a WebSocket
+    guard, inner = _make(tmp_path)
+    token = ensure_local_api_token(tmp_path / "tok")
+    hdrs = {"host": HOST, "origin": "http://evil.example", "authorization": f"Bearer {token}"}
+    sent = _run(guard, _scope("/ws", hdrs, kind="websocket"))
+    assert inner.calls == ["websocket"] and sent == []
+
+
+@pytest.mark.parametrize("origin", ["http://evil.example", ORIGIN])
+def test_websocket_bad_bearer_closed_whatever_the_origin(tmp_path, origin):
+    guard, inner = _make(tmp_path)
+    hdrs = {"host": HOST, "origin": origin, "authorization": "Bearer nope"}
+    sent = _run(guard, _scope("/ws", hdrs, kind="websocket"))
+    assert sent == [{"type": "websocket.close", "code": 1008}] and inner.calls == []
+
+
+def test_websocket_ipv6_loopback_host_and_origin_pass(tmp_path):
+    guard = LocalApiGuard(_Inner(), token_file=tmp_path / "tok", allowed_hosts=local_hosts("::1", 8000))
+    sent = _run(guard, _scope("/ws", {"host": "[::1]:8000", "origin": "http://[::1]:8000"}, kind="websocket"))
+    assert sent == [] and guard.app.calls == ["websocket"]
+
+
 def test_token_file_created_once_and_stable(tmp_path):
     path = tmp_path / "sub" / "tok"
     g1 = LocalApiGuard(_Inner(), token_file=path, allowed_hosts=[HOST])
@@ -162,9 +185,15 @@ def test_empty_token_file_is_error(tmp_path):
 
 
 def test_local_hosts_and_origins():
-    assert local_hosts("0.0.0.0", 9) == {"127.0.0.1:9", "localhost:9"}
-    assert local_hosts("::", 9) == {"127.0.0.1:9", "localhost:9"}
-    assert local_hosts("10.0.0.5", 9) == {"127.0.0.1:9", "localhost:9", "10.0.0.5:9"}
+    base = {"127.0.0.1:9", "localhost:9", "[::1]:9"}
+    assert local_hosts("0.0.0.0", 9) == base
+    assert local_hosts("::", 9) == base
+    assert local_hosts("10.0.0.5", 9) == base | {"10.0.0.5:9"}
+    # browsers send IPv6 Host values bracketed
+    assert local_hosts("::1", 9) == base
+    assert local_hosts("fe80::1", 9) == base | {"[fe80::1]:9"}
+    assert local_hosts("[fe80::1]", 9) == base | {"[fe80::1]:9"}
+    assert "http://[::1]:9" in local_origins(local_hosts("::1", 9))
     assert local_origins(["a:1"]) == {"http://a:1"}
 
 

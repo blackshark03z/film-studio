@@ -21,9 +21,10 @@ _ANY_ADDRESS = ("0.0.0.0", "::", "")
 
 def local_hosts(host: str, port: int) -> FrozenSet[str]:
     """Host header values the local server legitimately answers to."""
-    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
     if host not in _ANY_ADDRESS:
-        hosts.add(f"{host}:{port}")
+        literal = host.strip("[]")
+        hosts.add(f"[{literal}]:{port}" if ":" in literal else f"{literal}:{port}")  # IPv6 literals are bracketed
     return frozenset(hosts)
 
 
@@ -110,11 +111,11 @@ class LocalApiGuard:
     def _check_ws(self, headers: dict) -> bool:
         if headers.get("host") not in self._allowed_hosts:
             return False
-        origin = headers.get("origin")
-        if origin is not None:
-            return origin in self._allowed_origins
         auth = headers.get("authorization")
-        return auth is not None and self._bearer_ok(auth)
+        if auth is not None:  # same rule as HTTP: a presented bearer decides (a browser page cannot set it)
+            return self._bearer_ok(auth)
+        origin = headers.get("origin")
+        return origin is not None and origin in self._allowed_origins
 
     @staticmethod
     async def _respond(send: Send, status: int, detail: str) -> None:
