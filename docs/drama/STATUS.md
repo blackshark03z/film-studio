@@ -1,3 +1,46 @@
+# 2026-11-23 23:30 - farmer25 (run session, Sonnet): preprod done, lane offline-ready, waiting on a free account
+
+- Preprod finished before the limit: 313 beats (about 24.3 min planned, 98 dialogue), 0 coverage / bible / staging warnings,
+  treatment.md written. Chapter fan-out took 507 s wall (9 parallel agents, slowest CH09). The coordinator's request to
+  re-run CH02-CH10 in waves of 3-4 is already satisfied; nothing to redo. Lesson for the next film: probe one chapter first
+  (10 agents at once hit the shared 5-hour limit).
+- Lane prepared offline: `films/farmer25` onboarded (cap 3000), `projects/farmer25/design_stills.json` planned (26 stills:
+  13 characters + 13 plates), tag -13 scripts in `projects/farmer25/_lane/`. Every stage is in `projects/farmer25/TIMINGS.jsonl`.
+- No Muse send yet: the broker still holds A/B/C/D as quarantined leases (see the entries below). farmer25 does not take
+  an account before P1 and the recovery session; no force or release.
+- Next: when an account is free, run the stills waves (anchors + plates, 4 per batch), review, promote, then keyframes,
+  compile 3b, animatic, videos (3 takes), qc, assemble.
+- Known doc defect: `_preprod/BRIEF.md` axis was the opposite of the bible; the brief template must take the axis from the bible.
+
+# 2026-11-23 22:52 — Coordinator: preprod-fast step 1 merged; all children paused on the usage limit until 01:20
+
+- Merged preprod-fast f43b6e01 into main (948a91e9). It adds `muse_studio.cli preprod prepare|condense-apply|finish|status`:
+  per-chapter files, a name index, per-chapter time budgets and condense tasks. The work is code only: file I/O in the
+  project's `_preprod/` dir, no network. Tests: 23 preprod + 66 lane tests passed on main.
+- The review gate (`preprod_review.py`) is still uncommitted WIP in the preprod-fast worktree.
+- All 4 children hit the shared Claude 5-hour limit, which resets at 01:20 (Asia/Ho_Chi_Minh): throughput-opt, preprod-fast,
+  farmer25-run, recovery. P1 is idle and waits for an account release; it sends nothing.
+- Measured constraint: the parallel tracks drain the 5-hour quota in about 2-3 h of real work. More quota (accounts or plan)
+  is an Owner decision.
+- After the reset, resume in this order: recovery (chat discovery, to free the 4 Muse accounts), farmer25 (CH02-CH10 in waves
+  of 3-4, using `preprod prepare --target-minutes`), preprod-fast (review gate), throughput-opt (async submit-then-collect).
+
+# 2026-11-23 20:35 — Coordinator: late-result recovery merged, runtime tag -13 built
+
+- Merged `claude/relaxed-joliot-8128fb` into main (6b3ef998). Contents: dispatch receipts, `pool_runner recover-result`,
+  `lane intake --reconcile-late-result`. Codex R1 (2 High, 1 Medium) and R2 (1 High, 1 Medium) were all fixed
+  (814c1c2e, a7e4ec92). 477 recovery + regression tests passed.
+- The first `runtime build` failed with `RUNTIME_BUILD_SCANNER`: the test URLs `user@...` sat next to `secret`/`token`.
+  c735423f makes those strings neutral; the test meaning is unchanged.
+- Tag `studio-rt-20261123-13` (annotated, local) is on c735423f, built under `D:/film-work/_rt` with `--browsers-from` -12.
+  Manifest sha256 `d18e8aa83f44f9f706c9905032119ac43dbf14cf94dac8ef7f79667f7ad7fd77`; `runtime check` ok.
+  Before the build, run `git worktree prune` if a deleted runtime dir is still registered.
+- All 4 lane accounts are still held: A vt1b1, B vt1b2, C kr6, D wd1b2. These sends predate receipts.
+  The recovery session local_9399cdbb now builds automatic chat discovery (read-only scan of recent chats for
+  `<batch_id>_result.zip`), so no Owner manual work is needed. After the merge it runs real recover + reconcile intake.
+- P1 (local_a27ae844) waits for the account release, then moves to -13 and reruns take-1 waves b3/b1/b2/b4 with fresh versions.
+- Next: review and merge chat discovery, preprod-fast and throughput-opt, then tag -14.
+
 # 2026-11-23 - P1 update (coordinator-2 child, Sonnet): wd1b2 on acc D SUBMITTED_NO_RESULT, all 4 lane accounts held
 
 - wd1b2 (D acc_2d9dce62, S07-S12 v3 take 1) timed out after the L47 2400 s wait: SUBMITTED_NO_RESULT, 6 AMBIGUOUS, lease
