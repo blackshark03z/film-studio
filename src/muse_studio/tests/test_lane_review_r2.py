@@ -398,7 +398,8 @@ def test_assemble_without_audit_still_uses_raw_clips(tmp_path: Path, monkeypatch
     used = {}
     monkeypatch.setattr(cli, "_discover_existing_clip_map", lambda *a, **k: used.setdefault("raw", {}))
     monkeypatch.setattr(cli.MasterAssembler, "assemble_project", staticmethod(lambda **k: {"success": True}))
-    assert cli.main(["assemble", str(proj)]) == 0
+    # discovery is stubbed to find nothing: the new missing-shot check would (rightly) refuse without the flag
+    assert cli.main(["assemble", str(proj), "--allow-missing"]) == 0
     capsys.readouterr()
     assert "raw" in used
 

@@ -129,11 +129,12 @@
 
 - Goal: start P1 farmer 2-min demo (step 3 of the coordinator handoff).
 - SRT `final\` export (done, this commit): new `muse_studio/core/srt_export.py` + CLI `export-srt <project_dir>
-  [--source-srt] [--name] [--prefer auto|manifest|master]`. Writes `<source SRT folder>\final\<name>_adapted.srt`
+  [--source-srt] [--name] [--prefer auto|manifest|master]`. Writes `<project_dir>\final\<name>_adapted.srt`
+  (post-hardening h2, 2026-11-23: was `<source SRT folder>\final\`; `--out-dir` overrides; the script folder is never written)
   (original SRT only read; refuses to overwrite it). `auto` = `MASTER_OUTPUT/final_master_1080p.srt` if present, else
   cues from `shots_manifest.json` (source timeline, "SPEAKER: line" or narration). `compile` now runs it best effort
   after compiling when the bible has `source_srt_path` (`--no-export-srt` turns it off; failure only warns).
-  For P1 pass `--source-srt` = the original farmer SRT so `final\` lands in the farmer input folder.
+  For P1 the shipped adapted SRT stays in the farmer input `final\`; future writes go to the project `final\`.
   Tests: `test_srt_export.py` (19) + `test_v4_cli_integration.py`: 22 passed; worker also ran
   `test_end_to_end_pipeline.py`, `test_lane_review_r2.py`, `test_v50_speed_and_quality_upgrades.py`: green.
 - Decision (tech lead, delegated): P1 keyframes go through the lane, not standalone Muse. Why: `pool_runner`
