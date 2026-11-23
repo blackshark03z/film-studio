@@ -41,6 +41,7 @@ try:
     from .film_qc_engine import FilmQCEngine
     from .job_dir import (CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, STILLS_INPUTS_NAME, JobDirError,
                               build_job_dir)
+    from . import stage_timings
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     import _runtime_bootstrap
     from core import broker_bridge, send_halt
@@ -50,6 +51,7 @@ except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.film_qc_engine import FilmQCEngine
     from core.job_dir import (CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, STILLS_INPUTS_NAME, JobDirError,
                                 build_job_dir)
+    from core import stage_timings
 
 LANE_RESULT_NAME = "lane_result.json"
 LEDGER_NAME = "unconfirmed_submissions.json"
@@ -1168,7 +1170,30 @@ class BrokerLeaseGuard:
 
 def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str, Any], int]:
     """Admission, record-before-Enter, one send, strict classification, ``lane_result.json``.
-    Returns (result dict, exit code). Raises nothing for a refusal: it is returned as a result."""
+    Returns (result dict, exit code). Raises nothing for a refusal: it is returned as a result.
+    Each run leaves one ``timings.jsonl`` row in the film project (stage = keyframes|videos); it never alters the
+    result."""
+    t0 = time.time()
+    res: Dict[str, Any] = {}
+    code: Optional[int] = None
+    try:
+        res, code = _run_lane_videos(engine, args, token)
+        return res, code
+    finally:
+        try:
+            kids = res.get("children") if isinstance(res, dict) else None
+            stage_timings.record(
+                Path(args.film_project) if getattr(args, "film_project", None) else None,
+                str(getattr(args, "subcommand", None) or "videos"), t0, time.time(),
+                str(res.get("status") or ("ERROR" if code is None else "UNKNOWN")) if isinstance(res, dict) else "ERROR",
+                batch_id=res.get("batch_id") if isinstance(res, dict) else None, account=getattr(args, "account", None),
+                kind=LANE_SUBCOMMAND_KIND.get(getattr(args, "subcommand", None) or "videos"),
+                n=len(kids) if isinstance(kids, list) else None, exit_code=code)
+        except Exception:  # timing is best-effort: it must never change a lane outcome
+            pass
+
+
+def _run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str, Any], int]:
     film = Path(args.film_project).resolve()
     job_dir = Path(args.project_dir).resolve()
     simulate = bool(getattr(args, "simulate", False))

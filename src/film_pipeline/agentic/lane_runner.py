@@ -1,0 +1,515 @@
+"""Multi-account lane runner: every free Muse account pulls the next ready wave from one shared queue.
+
+Replaces the hand-run per-account chains (one fixed account per chain, 45 s acquire retries, prepare before
+acquire). Per wave, on the account that picked it:
+
+    spec (muse lane-design, pure) -> broker ACQUIRE -> lane PREPARE -> producer (pool_runner, token on stdin) -> intake
+
+Acquire comes before prepare, so an account refusal leaves no prepared job behind (the old order left ADMITTED
+jobs with PENDING children that blocked the shot version: SHOT_VERSION_BUSY). A prepare failure releases the lease
+at once. An account refusal puts the wave back on the queue for another account (work stealing); the refused
+account waits (cooldown, busy) or retires (quarantine, non-ACTIVE, daily cap/quota). A halt stops all new acquires;
+a running producer is never interrupted. ``after`` dependencies let chapter N's videos start while chapter N+1's
+keyframes still run (pipelining instead of stage barriers); an optional per-wave ``pre`` command (review/promote
+gate) runs before the spec.
+
+The lease token stays in memory: it is piped to the producer and to ``broker release`` on stdin and scrubbed from
+every log this module writes. Sends happen only in the producer; this module never touches a browser.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+# (argv, cwd, env, stdin_text, err_path) -> (exit code, stdout text)
+Runner = Callable[[Sequence[str], Optional[str], Mapping[str, str], Optional[str], Optional[Path]], Tuple[int, str]]
+
+SUBCOMMAND = {"video": "videos", "stills": "keyframes"}
+STOP_CODES = frozenset({"PRODUCTION_HALT", "HALT_PENDING", "STALE_EPOCH", "PROVIDER_DAILY_EXCEEDED"})
+WAVE_FATAL_CODES = frozenset({"BATCH_INVALID", "NO_PRICE", "SHOT_VERSION_UNRESOLVED", "TAKE_REUSED", "CHILD_FENCED",
+                              "USAGE"})
+NEW_KEY_CODES = frozenset({"LEASE_EXISTS", "LEASE_HELD"})
+EXIT_HALTED = 4   # muse_studio.core.lane_producer.EXIT_HALTED
+TERMINAL = ("DONE", "FAILED", "SKIPPED", "NOT_RUN")
+TIMINGS_NAME = "timings.jsonl"   # same rows as muse_studio.core.stage_timings (schema 1); no import across packages
+
+
+class PlanError(ValueError):
+    pass
+
+
+@dataclass
+class Wave:
+    wave_id: str
+    kind: str
+    ids: List[str]
+    spec_args: List[str] = field(default_factory=list)
+    after: List[str] = field(default_factory=list)
+    accounts: Optional[List[str]] = None
+    pre: Optional[List[str]] = None
+    state: str = "PENDING"
+    account: str = ""
+    attempts: int = 0
+    excluded: set = field(default_factory=set)
+    detail: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Account:
+    account_id: str
+    retired: str = ""
+    waits: int = 0
+    busy_s: float = 0.0
+    idle_s: float = 0.0
+    waves: List[str] = field(default_factory=list)
+
+
+def _classify_account_refusal(reason: str) -> Tuple[str, float]:
+    """(action, seconds) for a NO_ACCOUNT_LEASE reason of a pinned account: WAIT n | RETIRE | WAVE_SKIP | BACKOFF."""
+    r = reason or ""
+    if "QUARANTINED_PENDING_RECONCILE" in r:
+        return "RETIRE", 0.0
+    if re.search(r"is busy \(lease \S+ ACTIVE\)", r):
+        return "BUSY", 0.0
+    m = re.search(r"cools down for (\d+(?:\.\d+)?) s", r)
+    if m:
+        return "WAIT", float(m.group(1))
+    if re.search(r"daily video cap|daily quota|weekly quota|; needs \d", r):
+        return "RETIRE", 0.0
+    if "slot(s); the batch has" in r:
+        return "WAVE_SKIP", 0.0
+    if re.search(r"is [A-Z_]+ \(", r) or "is not registered" in r:
+        return "RETIRE", 0.0
+    return "BACKOFF", 0.0
+
+
+def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate a plan dict; returns a normalized copy. Raises PlanError."""
+    if not isinstance(raw, Mapping):
+        raise PlanError("the plan must be a JSON object")
+    need = ("film_root", "muse_film", "muse_tag", "python", "logs_dir", "accounts", "waves")
+    miss = [k for k in need if not raw.get(k)]
+    if miss:
+        raise PlanError("the plan needs " + ", ".join(miss))
+    accounts = [str(a) for a in raw["accounts"]]
+    if len(set(accounts)) != len(accounts):
+        raise PlanError("accounts repeat")
+    waves: List[Wave] = []
+    seen: set = set()
+    for w in raw["waves"]:
+        wid = str(w.get("wave_id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", wid):
+            raise PlanError(f"wave_id {wid!r}: 1-40 of [A-Za-z0-9_.-]")
+        if wid in seen:
+            raise PlanError(f"wave_id {wid} repeats")
+        if w.get("kind") not in SUBCOMMAND:
+            raise PlanError(f"{wid}: kind must be one of {sorted(SUBCOMMAND)}")
+        ids = [str(i) for i in (w.get("ids") or [])]
+        if not ids:
+            raise PlanError(f"{wid}: ids is empty")
+        allowed = [str(a) for a in w["accounts"]] if w.get("accounts") else None
+        if allowed and not set(allowed) <= set(accounts):
+            raise PlanError(f"{wid}: accounts outside the plan's accounts")
+        pre = [str(x) for x in w["pre"]] if w.get("pre") else None
+        waves.append(Wave(wid, w["kind"], ids, [str(x) for x in (w.get("spec_args") or [])],
+                          [str(x) for x in (w.get("after") or [])], allowed, pre))
+        seen.add(wid)
+    for w in waves:
+        bad = [d for d in w.after if d not in seen]
+        if bad:
+            raise PlanError(f"{w.wave_id}: after names unknown waves {bad}")
+    _check_acyclic(waves)
+    policy = raw.get("dep_policy", "done")
+    if policy not in ("done", "finished"):
+        raise PlanError("dep_policy is 'done' or 'finished'")
+    return {
+        "film_root": str(raw["film_root"]), "muse_film": str(raw["muse_film"]), "muse_tag": str(raw["muse_tag"]),
+        "python": str(raw["python"]), "cwd": str(raw["cwd"]) if raw.get("cwd") else None,
+        "logs_dir": str(raw["logs_dir"]), "accounts": accounts, "waves": waves,
+        "env": {str(k): str(v) for k, v in (raw.get("env") or {}).items()},
+        "producer_env": {str(k): str(v) for k, v in (raw.get("producer_env") or {}).items()},
+        "epoch": int(raw.get("epoch", 1)), "holder": str(raw.get("holder") or "agent:lane-runner"),
+        "lease_prefix": str(raw.get("lease_prefix") or "L-run"), "dep_policy": policy,
+        "backoff_s": float(raw.get("backoff_s", 60)), "max_wait_s": float(raw.get("max_wait_s", 600)),
+        "max_account_waits": int(raw.get("max_account_waits", 60)),
+        "max_wave_attempts": int(raw.get("max_wave_attempts", 6)),
+    }
+
+
+def _check_acyclic(waves: List[Wave]) -> None:
+    deps = {w.wave_id: list(w.after) for w in waves}
+    state: Dict[str, int] = {}
+
+    def visit(n: str, path: List[str]) -> None:
+        if state.get(n) == 2:
+            return
+        if state.get(n) == 1:
+            raise PlanError("after forms a cycle: " + " -> ".join(path + [n]))
+        state[n] = 1
+        for d in deps[n]:
+            visit(d, path + [n])
+        state[n] = 2
+
+    for n in deps:
+        visit(n, [])
+
+
+def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, str], stdin_text: Optional[str],
+                   err_path: Optional[Path]) -> Tuple[int, str]:
+    err = open(err_path, "wb") if err_path else subprocess.DEVNULL
+    try:
+        p = subprocess.run(list(argv), cwd=cwd, env=dict(env), input=(stdin_text or "").encode("utf-8"),
+                           stdout=subprocess.PIPE, stderr=err)
+    finally:
+        if err_path:
+            err.close()
+    return p.returncode, p.stdout.decode("utf-8", errors="replace")
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds")
+
+
+def _json(text: str) -> Dict[str, Any]:
+    try:
+        out = json.loads(text)
+    except ValueError:
+        # a tool may print a banner before its JSON object: take the last top-level object
+        i = text.find("{")
+        try:
+            out = json.loads(text[i:]) if i >= 0 else {}
+        except ValueError:
+            out = {}
+    return out if isinstance(out, dict) else {}
+
+
+class LaneRunner:
+    def __init__(self, plan: Dict[str, Any], *, runner: Runner = default_runner,
+                 sleep: Optional[Callable[[float], None]] = None, clock: Callable[[], float] = time.time,
+                 base_env: Optional[Mapping[str, str]] = None) -> None:
+        self.plan = plan
+        self.run_cmd = runner
+        self.clock = clock
+        self.stop_event = threading.Event()
+        self._sleep = sleep or (lambda s: self.stop_event.wait(s))
+        self.waves: Dict[str, Wave] = {w.wave_id: w for w in plan["waves"]}
+        self.order = [w.wave_id for w in plan["waves"]]
+        self.accounts: Dict[str, Account] = {a: Account(a) for a in plan["accounts"]}
+        self.cond = threading.Condition()
+        self.stop_reason = ""
+        self.logs = Path(plan["logs_dir"])
+        self.env = {**(dict(base_env) if base_env is not None else dict(os.environ)), **plan["env"]}
+        self.t_start = 0.0
+
+    # ---- bookkeeping -------------------------------------------------------------------------------------------
+    def _timing(self, stage: str, t0: float, t1: float, status: str, **fields: Any) -> None:
+        row = {"schema": 1, "stage": stage, "status": status, "start": _iso(t0), "end": _iso(t1),
+               "wall_s": round(max(0.0, t1 - t0), 2)}
+        row.update({k: v for k, v in fields.items() if v is not None})
+        try:
+            line = json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
+            fd = os.open(str(Path(self.plan["muse_film"]) / TIMINGS_NAME), os.O_WRONLY | os.O_APPEND | os.O_CREAT,
+                         0o644)
+            try:
+                os.write(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def _save_state(self) -> None:
+        try:
+            doc = self.summary()
+            tmp = self.logs / "runner_state.json.tmp"
+            tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, self.logs / "runner_state.json")
+        except OSError:
+            pass
+
+    def summary(self) -> Dict[str, Any]:
+        wall = (self.clock() - self.t_start) if self.t_start else 0.0
+        return {
+            "stop_reason": self.stop_reason,
+            "wall_s": round(wall, 1),
+            "waves": {wid: {"state": w.state, "account": w.account, "attempts": w.attempts, **w.detail}
+                      for wid, w in ((i, self.waves[i]) for i in self.order)},
+            "accounts": {a.account_id: {"retired": a.retired, "waves": a.waves, "busy_s": round(a.busy_s, 1),
+                                        "idle_s": round(a.idle_s, 1)} for a in self.accounts.values()},
+            "counts": {s: sum(1 for w in self.waves.values() if w.state == s)
+                       for s in ("DONE", "FAILED", "SKIPPED", "NOT_RUN", "PENDING", "RUNNING")},
+        }
+
+    # ---- scheduling (call with self.cond held) -------------------------------------------------------------------
+    def _live_for(self, w: Wave) -> List[str]:
+        allowed = w.accounts or list(self.accounts)
+        return [a for a in allowed if not self.accounts[a].retired and a not in w.excluded]
+
+    def _sweep(self) -> None:
+        """Settle PENDING waves that can never run: a dependency that will not be DONE, or no live account."""
+        changed = True
+        while changed:
+            changed = False
+            for wid in self.order:
+                w = self.waves[wid]
+                if w.state != "PENDING":
+                    continue
+                dead = [d for d in w.after if self.waves[d].state in ("SKIPPED", "NOT_RUN")
+                        or (self.plan["dep_policy"] == "done" and self.waves[d].state == "FAILED")]
+                if dead:
+                    w.state, w.detail["reason"] = "SKIPPED", f"dependency not done: {dead}"
+                    changed = True
+                elif self.stop_event.is_set():
+                    w.state, w.detail["reason"] = "NOT_RUN", f"stopped: {self.stop_reason}"
+                    changed = True
+                elif not self._live_for(w):
+                    w.state, w.detail["reason"] = "NOT_RUN", "no live account may take this wave"
+                    changed = True
+
+    def _ready(self, w: Wave, acct: str) -> bool:
+        if w.state != "PENDING" or acct not in self._live_for(w):
+            return False
+        want = ("DONE",) if self.plan["dep_policy"] == "done" else ("DONE", "FAILED")
+        return all(self.waves[d].state in want for d in w.after)
+
+    def _next(self, acct: str) -> Optional[Wave]:
+        """Block until a wave is ready for ``acct``; None when this account has nothing left to do."""
+        with self.cond:
+            while True:
+                self._sweep()
+                if self.stop_event.is_set() or self.accounts[acct].retired:
+                    self.cond.notify_all()
+                    return None
+                for wid in self.order:
+                    w = self.waves[wid]
+                    if self._ready(w, acct):
+                        w.state, w.account = "RUNNING", acct
+                        return w
+                # anything that might still become ready for this account?
+                if not any(w.state in ("PENDING", "RUNNING") and acct in (w.accounts or list(self.accounts))
+                           and acct not in w.excluded for w in self.waves.values()):
+                    self.cond.notify_all()
+                    return None
+                self.cond.wait(timeout=5.0)
+
+    def _finish(self, w: Wave, state: str, **detail: Any) -> None:
+        with self.cond:
+            w.state = state
+            w.detail.update(detail)
+            self._sweep()
+            self.cond.notify_all()
+        self._save_state()
+
+    def _requeue(self, w: Wave, exclude: bool = False) -> None:
+        with self.cond:
+            if exclude:
+                w.excluded.add(w.account)
+            w.state, w.account = "PENDING", ""
+            self._sweep()
+            self.cond.notify_all()
+
+    def _stop(self, reason: str) -> None:
+        with self.cond:
+            if not self.stop_event.is_set():
+                self.stop_reason = reason
+                self.stop_event.set()
+            self._sweep()
+            self.cond.notify_all()
+
+    def _retire(self, acct: str, why: str) -> None:
+        with self.cond:
+            self.accounts[acct].retired = why[:200]
+            self._sweep()
+            self.cond.notify_all()
+
+    # ---- one wave on one account ---------------------------------------------------------------------------------
+    def _cmd(self, *module_args: str) -> List[str]:
+        return [self.plan["python"], "-m", *module_args]
+
+    def _step(self, stage: str, argv: List[str], stem: str, w: Wave, acct: str, *, stdin: Optional[str] = None,
+              env: Optional[Mapping[str, str]] = None, scrub: Sequence[str] = ()) -> Tuple[int, str]:
+        t0 = self.clock()
+        rc, out = self.run_cmd(argv, self.plan["cwd"], env or self.env, stdin, self.logs / f"{stem}.{stage}.err")
+        for s in scrub:
+            if s:
+                out = out.replace(s, "<redacted>")
+        try:
+            (self.logs / f"{stem}.{stage}.out").write_text(out, encoding="utf-8")
+        except OSError:
+            pass
+        self._timing(f"lane_{stage}", t0, self.clock(), "OK" if rc == 0 else f"EXIT_{rc}", wave_id=w.wave_id,
+                     account=acct, kind=w.kind, n=len(w.ids), exit_code=rc)
+        return rc, out
+
+    def _attempt(self, w: Wave, acct: str) -> str:
+        """Run one attempt. Returns 'done' | 'requeue' | 'requeue_exclude' | 'wait:<s>' | 'busy' | 'retire:<why>'."""
+        p = self.plan
+        w.attempts += 1
+        stem = f"{w.wave_id}-{acct}-{w.attempts}"
+        lease_key = f"{p['lease_prefix']}-{w.wave_id}-{w.kind}-{acct}-{w.attempts}"
+        if w.pre:
+            rc, _ = self._step("pre", list(w.pre), stem, w, acct)
+            if rc != 0:
+                self._finish(w, "FAILED", reason=f"PRE_FAILED rc={rc}")
+                return "done"
+        spec_path = self.logs / f"{stem}.spec.json"
+        rc, out = self._step("spec", self._cmd(
+            "muse_studio.cli", "lane-design", p["muse_film"], "spec", "--kind", w.kind, "--ids", ",".join(w.ids),
+            "--film-root", p["film_root"], "--wave-id", w.wave_id, "--account-id", acct, "--lease-key", lease_key,
+            "--epoch", str(p["epoch"]), "--muse-tag", p["muse_tag"], *w.spec_args, "--out", str(spec_path)),
+            stem, w, acct)
+        spec_out = _json(out)
+        children = spec_out.get("broker_children") or []
+        if rc != 0 or not spec_out.get("ok") or not children:
+            self._finish(w, "FAILED", reason=f"SPEC_FAILED {spec_out.get('code') or rc}: "
+                                             f"{str(spec_out.get('reason') or '')[:200]}")
+            return "done"
+        kid_args: List[str] = []
+        for c in children:
+            kid_args += ["--child", str(c)]
+        rc, out = self._step("acquire", self._cmd(
+            "film_pipeline.cli", "broker", "acquire", "--film", p["film_root"], "--job-kind", w.kind,
+            "--unit", "muse_requests", "--provider", "muse", "--account", acct, "--lease-key", lease_key,
+            "--holder", p["holder"], "--epoch", str(p["epoch"]), *kid_args), stem, w, acct,
+            scrub=[])  # placeholder: the token is scrubbed below once parsed
+        acq = _json(out)
+        token = str((acq.get("lease") or {}).get("lease_token") or "")
+        if token:  # rewrite the log without the token
+            try:
+                (self.logs / f"{stem}.acquire.out").write_text(out.replace(token, "<redacted>"), encoding="utf-8")
+            except OSError:
+                pass
+        code = str(acq.get("code") or "")
+        if code != "OK" or not token:
+            return self._on_refusal(w, acct, code or f"EXIT_{rc}", str(acq.get("reason") or ""))
+        tok_line = json.dumps({"lease_token": token}) + "\n"
+        rc, out = self._step("prepare", self._cmd("film_pipeline.cli", "lane", "prepare", "--spec", str(spec_path)),
+                             stem, w, acct, scrub=[token])
+        prep = _json(out)
+        if rc != 0 or not prep.get("ok") or not prep.get("job_dir_path"):
+            rrc, rout = self._step("release", self._cmd("film_pipeline.cli", "broker", "release", "--lease-key",
+                                                        lease_key, "--token-stdin"), stem, w, acct, stdin=tok_line,
+                                   scrub=[token])
+            self._finish(w, "FAILED", reason=f"PREPARE_FAILED {prep.get('code') or rc}: "
+                                             f"{str(prep.get('reason') or '')[:200]}",
+                         lease_released=(_json(rout).get("code") == "OK"), lease_key=lease_key)
+            return "done"
+        jd, jd_path = str(prep.get("job_dir") or ""), str(prep["job_dir_path"])
+        br = str(prep.get("batch_request") or (Path(jd_path) / "batch_request.json"))
+        penv = {**self.env, **p["producer_env"], "STUDIO_LANE_MODE": "1"}
+        rc_prod, _ = self._step("producer", self._cmd(
+            "muse_studio.pool_runner", SUBCOMMAND[w.kind], jd_path, "--batch-request", br, "--film-project",
+            p["muse_film"], "--account", acct), stem, w, acct, stdin=tok_line, env=penv, scrub=[token])
+        token = tok_line = ""  # noqa: F841 - drop the secret as soon as the producer is done
+        rc, out = self._step("intake", self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd,
+                                                 "--lane-exit-code", str(rc_prod)), stem, w, acct)
+        intake = _json(out)
+        ok = rc_prod == 0 and intake.get("code") == "OK"
+        self._finish(w, "DONE" if ok else "FAILED", job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,
+                     intake_code=intake.get("code"), intake_state=intake.get("state"),
+                     children=[(c.get("slot_id"), c.get("state")) for c in intake.get("children") or []])
+        if rc_prod == EXIT_HALTED or intake.get("code") in STOP_CODES:
+            self._stop(f"halted after {w.wave_id} on {acct}")
+        return "done"
+
+    def _on_refusal(self, w: Wave, acct: str, code: str, reason: str) -> str:
+        if code in STOP_CODES:
+            self._requeue(w)
+            self._stop(f"{code}: {reason[:200]}")
+            return "done"
+        if code in WAVE_FATAL_CODES:
+            self._finish(w, "FAILED", reason=f"ACQUIRE_{code}: {reason[:200]}")
+            return "done"
+        if code == "NO_ACCOUNT_LEASE":
+            action, secs = _classify_account_refusal(reason)
+            if action == "RETIRE":
+                self._requeue(w)
+                return f"retire:{reason[:200]}"
+            if action == "WAVE_SKIP":
+                self._requeue(w, exclude=True)
+                return "requeue"
+            self._requeue(w)
+            if action == "WAIT":
+                return f"wait:{secs:.0f}"
+            return "busy" if action == "BUSY" else f"wait:{self.plan['backoff_s']:.0f}"
+        # LEASE_EXISTS / LEASE_HELD and anything unknown: try again (a new attempt is a new lease key)
+        if w.attempts >= self.plan["max_wave_attempts"]:
+            self._finish(w, "FAILED", reason=f"ACQUIRE_{code} x{w.attempts}: {reason[:200]}")
+            return "done"
+        self._requeue(w)
+        return "requeue" if code in NEW_KEY_CODES else f"wait:{self.plan['backoff_s']:.0f}"
+
+    # ---- workers -------------------------------------------------------------------------------------------------
+    def _worker(self, acct: str) -> None:
+        a = self.accounts[acct]
+        while True:
+            t_idle = self.clock()
+            w = self._next(acct)
+            a.idle_s += self.clock() - t_idle
+            if w is None:
+                return
+            t0 = self.clock()
+            try:
+                outcome = self._attempt(w, acct)
+            except Exception as exc:  # a runner bug must not leave a wave RUNNING forever
+                self._finish(w, "FAILED", reason=f"RUNNER_ERROR {type(exc).__name__}: {exc}"[:300])
+                outcome = "done"
+            a.busy_s += self.clock() - t0
+            if outcome == "done":
+                a.waves.append(w.wave_id)
+                continue
+            if outcome.startswith("retire:"):
+                self._retire(acct, outcome[len("retire:"):])
+                return
+            if outcome == "requeue":
+                continue
+            a.waits += 1
+            if a.waits > self.plan["max_account_waits"]:
+                self._retire(acct, f"waited {a.waits - 1} times without a lease")
+                return
+            secs = self.plan["backoff_s"] if outcome == "busy" else float(outcome.split(":", 1)[1])
+            secs = max(1.0, min(secs + 1.0, self.plan["max_wait_s"]))
+            t_w = self.clock()
+            self._sleep(secs)
+            self._timing("lane_wait", t_w, self.clock(), outcome.split(":", 1)[0].upper(), account=acct,
+                         wave_id=w.wave_id)
+
+    def run(self) -> Dict[str, Any]:
+        self.logs.mkdir(parents=True, exist_ok=True)
+        self.t_start = self.clock()
+        threads = [threading.Thread(target=self._worker, args=(a,), name=f"lane-{a}", daemon=True)
+                   for a in self.accounts]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        with self.cond:
+            self._sweep()
+            for w in self.waves.values():   # nothing may stay PENDING once every worker has exited
+                if w.state == "PENDING":
+                    w.state, w.detail["reason"] = "NOT_RUN", "every account exited"
+        self._timing("lane_run", self.t_start, self.clock(), self.stop_reason and "STOPPED" or "OK",
+                     n=len(self.waves))
+        self._save_state()
+        return self.summary()
+
+
+def run_plan(plan_path: Path, *, runner: Runner = default_runner) -> Tuple[Dict[str, Any], int]:
+    """Exit 0 all DONE, 1 some wave not DONE, 2 bad plan, 4 stopped by a halt."""
+    try:
+        raw = json.loads(Path(plan_path).read_text(encoding="utf-8"))
+        plan = load_plan(raw)
+    except (OSError, ValueError) as exc:   # PlanError is a ValueError
+        return {"ok": False, "code": "USAGE", "reason": f"{type(exc).__name__}: {exc}"[:300]}, 2
+    out = LaneRunner(plan, runner=runner).run()
+    halted = bool(out["stop_reason"]) and "halt" in out["stop_reason"].lower()
+    all_done = out["counts"]["DONE"] == len(plan["waves"])
+    return {"ok": all_done, "code": "OK" if all_done else ("HALTED" if halted else "INCOMPLETE"), **out}, (
+        0 if all_done else (4 if halted else 1))

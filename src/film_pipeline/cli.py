@@ -288,6 +288,14 @@ def _lane(args: argparse.Namespace) -> int:
     from film_pipeline.agentic import lane_jobs as LJ
     if args.verb == "record-attempt":   # the lane's locked check-and-record: no job store, no token, no broker call
         return _lane_record_attempt(args)
+    if args.verb == "run":   # multi-account wave runner (agentic/lane_runner.py); no job store of its own
+        from film_pipeline.agentic import lane_runner as LR
+        if not args.plan:
+            out, code = {"ok": False, "code": "USAGE", "reason": "run needs --plan"}, 2
+        else:
+            out, code = LR.run_plan(args.plan)
+        _emit(out)
+        return code
     if args.verb == "onboard":   # create / refresh the lane-only film package of a Muse project; no job store
         if not args.muse_film:
             out = {"ok": False, "code": "USAGE", "reason": "onboard needs --muse-film"}
@@ -794,14 +802,18 @@ def main(argv: list[str] | None = None) -> int:
                     "04_shots.json {\"generations\": []}); idempotent, never rewrites a non-empty 04_shots.json.\n"
                     "record-attempt (JSON payload on stdin, no token): the lane's one locked check-and-record of a whole "
                     "batch in the film ledger before Enter (contract section 5), all slots or none; refuses with "
-                    "FILM_LEDGER_UNREADABLE, BLOCKED_BY_FILM_LEDGER, TAKE_IDENTITY_EXISTS or REBIND_REFUSED (exit 3).")
-    ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt", "onboard"])
+                    "FILM_LEDGER_UNREADABLE, BLOCKED_BY_FILM_LEDGER, TAKE_IDENTITY_EXISTS or REBIND_REFUSED (exit 3).\n"
+                    "run --plan FILE: every free account pulls the next ready wave (spec -> acquire -> prepare -> "
+                    "producer -> intake); a refused wave is re-queued for another account, never dropped. Exit 0 all "
+                    "done, 1 incomplete, 2 bad plan, 4 halted.")
+    ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt", "onboard", "run"])
     ln.add_argument("--muse-film", type=Path, help="onboard: the Muse project directory")
     ln.add_argument("--cap", help="onboard: the film's muse_requests cap (a number or 'unlimited'; required on create)")
     ln.add_argument("--film-id", help="onboard: film id (default: the bible's film_id, else the Muse dir name)")
     ln.add_argument("--root", type=Path, default=DEFAULT_FILMS_DIR, help="onboard: directory holding film packages")
     ln.add_argument("--title", help="onboard: film title on create (default: the bible's project_title)")
     ln.add_argument("--spec", type=Path, help="prepare: the batch spec (JSON)")
+    ln.add_argument("--plan", type=Path, help="run: the wave plan (JSON): accounts pull waves from one shared queue")
     ln.add_argument("--job", default="", help="intake/status: the job_key or the 12-hex job_dir")
     ln.add_argument("--jobs-db", type=Path, help="job database (default: <state dir>/studio_jobs.sqlite3)")
     ln.add_argument("--broker-db", type=Path, help="intake: broker database (default: the machine-wide one)")
