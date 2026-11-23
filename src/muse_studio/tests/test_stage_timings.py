@@ -51,6 +51,7 @@ def test_read_rows_skips_torn_lines(tmp_path: Path) -> None:
 
 
 def _lane_args(film: Path, sub: str = "keyframes") -> SimpleNamespace:
+    (film / "jobs" / "j1").mkdir(parents=True, exist_ok=True)
     return SimpleNamespace(film_project=str(film), project_dir=str(film / "jobs" / "j1"), subcommand=sub,
                            account="acc_x", batch_request="br.json", simulate=True)
 
@@ -61,7 +62,8 @@ def test_run_lane_videos_writes_row_and_keeps_result(tmp_path: Path, monkeypatch
     monkeypatch.setattr(lp, "_run_lane_videos", lambda engine, args, token: want)
     got = lp.run_lane_videos(None, _lane_args(tmp_path), None)
     assert got == want
-    (row,) = st.read_rows(tmp_path)
+    assert not (tmp_path / st.TIMINGS_NAME).exists()   # lane write set: nothing in the film root
+    (row,) = st.read_rows(tmp_path / "jobs" / "j1")
     assert row["stage"] == "keyframes" and row["kind"] == "stills" and row["status"] == "PASSED"
     assert row["batch_id"] == "B1" and row["n"] == 2 and row["account"] == "acc_x" and row["exit_code"] == 0
 
@@ -72,7 +74,7 @@ def test_run_lane_videos_row_on_exception(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(lp, "_run_lane_videos", boom)
     with pytest.raises(lp.LaneRefusal):
         lp.run_lane_videos(None, _lane_args(tmp_path, "videos"), None)
-    (row,) = st.read_rows(tmp_path)
+    (row,) = st.read_rows(tmp_path / "jobs" / "j1")
     assert row["stage"] == "videos" and row["status"] == "ERROR" and row["kind"] == "video"
 
 

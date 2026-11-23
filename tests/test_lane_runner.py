@@ -26,6 +26,7 @@ class Fake:
         self.prepare_ok = True
         self.spec_ok = True
         self.intake_code = "OK"
+        self.intake_extra: Callable[[str, int], Dict[str, Any]] = lambda wave, n: {}   # n = this job's intake call no.
 
     @staticmethod
     def _opt(argv, name):
@@ -58,8 +59,12 @@ class Fake:
             wave = a[4].rsplit("job-", 1)[1]
             return self.producer_rc(acct, wave), ""
         if (verb, sub) == ("lane", "intake"):
+            job = self._opt(a, "--job")
+            with self.lock:
+                n = sum(1 for c in self.calls if c["sub"] == "intake" and self._opt(c["argv"], "--job") == job)
             return 0, json.dumps({"ok": True, "code": self.intake_code, "state": "SETTLED",
-                                  "children": [{"slot_id": "s1", "state": "RESULT"}]})
+                                  "children": [{"slot_id": "s1", "state": "RESULT"}],
+                                  **self.intake_extra(job.split("job-")[1], n)})
         if (verb, sub) == ("broker", "release"):
             return 0, json.dumps({"ok": True, "code": "OK"})
         raise AssertionError(f"unexpected command {a}")
@@ -284,8 +289,10 @@ class AsyncFake(Fake):
                 self.calls.append({"mod": a[2], "verb": "lane", "sub": "reconcile", "argv": a, "stdin": stdin_text,
                                    "env": dict(env)})
             ok = self.reconcile_code == "OK"
+            job = self._opt(a, "--job")
             return (0 if ok else 3), json.dumps({"ok": ok, "code": self.reconcile_code, "state": "REGISTERED",
-                                                 "children": [{"slot_id": "s1", "state": "REGISTERED"}]})
+                                                 "children": [{"slot_id": "s1", "state": "REGISTERED"}],
+                                                 **self.intake_extra(job.split("job-")[1], 0)})
         return super().__call__(argv, cwd, env, stdin_text, err_path)
 
 
@@ -401,3 +408,105 @@ def test_parallel_waves_run_on_different_accounts_at_the_same_time(tmp_path):
     fake.producer_rc = prod
     out = run(make_plan(tmp_path, [wave("w1"), wave("w2")]), fake)
     assert out["counts"]["DONE"] == 2 and sorted(seen) == ["A", "B"]
+
+
+# ---- review fixes: custody after an exception, and DONE only on a verified broker settlement -------------------------
+class Boom(Fake):
+    """Raises (like a failed subprocess start or an unwritable log) at one step of wave w1, once."""
+
+    def __init__(self, at: str) -> None:
+        super().__init__()
+        self.at, self.fired = at, False
+
+    def _wave_of(self, a):
+        verb = a[3] if a[2] == "film_pipeline.cli" else ""
+        sub = a[4] if verb in ("broker", "lane") else ""
+        if (verb, sub) == ("broker", "acquire"):
+            return "acquire", self._opt(a, "--lease-key").split("-")[2]
+        if (verb, sub) == ("lane", "prepare"):
+            return "prepare", Path(self._opt(a, "--spec")).name.split("-")[0]
+        if a[2] == "muse_studio.pool_runner":
+            return "producer", a[4].rsplit("job-", 1)[1]
+        return "", ""
+
+    def __call__(self, argv, cwd, env, stdin_text, err_path):
+        step, wid = self._wave_of(list(argv))
+        if step == self.at and wid == "w1" and not self.fired:
+            self.fired = True
+            with self.lock:
+                self.calls.append({"mod": "BOOM", "verb": "", "sub": step, "argv": list(argv), "stdin": stdin_text,
+                                   "env": {}})
+            raise OSError(f"cannot start {step}")
+        return super().__call__(argv, cwd, env, stdin_text, err_path)
+
+
+def test_exception_before_producer_releases_the_lease(tmp_path):
+    """Proven unsent (prepare blew up after acquire): the lease is released with its token, nothing was sent."""
+    fake = Boom("prepare")
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")]), fake)
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and "RUNNER_ERROR" in w1["reason"]
+    assert w1["lease_released"] is True and w1["producer_started"] is False
+    (rel,) = fake.of("release")
+    assert json.loads(rel["stdin"]) == {"lease_token": TOKEN} and "--token-stdin" in rel["argv"]
+    assert out["waves"]["w2"]["state"] == "DONE"
+    assert not any(a["retired"] for a in out["accounts"].values())     # unsent + released: the account is fine
+
+
+def test_exception_at_producer_keeps_custody_runs_intake_and_retires_the_account(tmp_path):
+    """The batch may have been sent: no release, no resend; intake classifies the job, the account is retired and the
+    report carries the lease key and job dir to reconcile by."""
+    fake = Boom("producer")
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")]), fake)
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and w1["custody_held"] is True and w1["producer_started"] is True
+    assert w1["job_dir"] == "job-w1" and w1["lease_key"].endswith("-1") and "job-w1" in w1["reconcile_with"]
+    assert fake.of("release") == []
+    assert [c["argv"][c["argv"].index("--job") + 1] for c in fake.of("intake")].count("job-w1") == 1
+    sent = [c["argv"][4] for c in fake.calls if c["sub"] == "producer" or c["mod"] == "muse_studio.pool_runner"]
+    assert sorted(sent) == ["/jobs/job-w1", "/jobs/job-w2"]        # w1 tried once (it raised), never resent
+    assert out["accounts"][w1["account"]]["retired"]
+    assert out["waves"]["w2"]["state"] == "DONE" and out["waves"]["w2"]["account"] != w1["account"]
+    assert TOKEN not in json.dumps(out)
+
+
+def test_exception_during_acquire_retires_the_account_and_reports_the_lease_key(tmp_path):
+    """Acquire may have succeeded without the runner seeing the token: no release possible, report and retire."""
+    fake = Boom("acquire")
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")]), fake)
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and w1["custody_held"] is True and w1["lease_key"] and "acquire outcome" in w1["reconcile_with"]
+    assert fake.of("release") == [] and fake.of("prepare") and out["accounts"][w1["account"]]["retired"]
+    assert out["waves"]["w2"]["state"] == "DONE"
+
+
+def test_unsettled_broker_is_retried_through_intake_then_done(tmp_path):
+    """post.broker_settled=false once, then true on the idempotent re-intake: DONE, and the producer ran once."""
+    fake = Fake()
+    fake.intake_extra = lambda wave_id, n: {"post": {"broker_settled": n >= 2}}
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    assert out["waves"]["w1"]["state"] == "DONE" and not out["accounts"]["A"]["retired"]
+    assert len(fake.of("intake")) == 2 and len(fake.of("pool_runner")) == 1
+
+
+def test_still_unsettled_broker_is_reported_as_a_hold_and_the_account_retired(tmp_path):
+    """Never DONE on an unsettled lease; never resend the producer; the other account carries on."""
+    fake = Fake()
+    fake.intake_extra = lambda wave_id, n: ({"post": {"broker_settled": False, "broker_settle_failures": ["K1: busy"]}}
+                                            if wave_id == "w1" else {})
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")], intake_retries=2), fake)
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and "BROKER_UNSETTLED" in w1["reason"] and w1["broker_hold"] == ["K1: busy"]
+    assert "lane intake --job job-w1" in w1["reconcile_with"] and w1["lease_key"] and w1["job_dir"] == "job-w1"
+    assert len([c for c in fake.of("intake") if c["argv"][c["argv"].index("--job") + 1] == "job-w1"]) == 3
+    assert len(fake.of("pool_runner")) == 2                       # one producer per wave, w1 never resent
+    assert out["accounts"][w1["account"]]["retired"]
+    assert out["waves"]["w2"]["state"] == "DONE" and out["waves"]["w2"]["account"] != w1["account"]
+
+
+def test_async_collect_is_not_done_while_the_reconcile_is_unsettled(tmp_path, submitted):
+    fake = AsyncFake()
+    fake.intake_extra = lambda wave_id, n: {"post": {"broker_settled": False}}
+    out = run(aplan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and "BROKER_UNSETTLED" in w1["reason"] and out["accounts"]["A"]["retired"]

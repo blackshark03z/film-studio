@@ -141,6 +141,7 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "backoff_s": float(raw.get("backoff_s", 60)), "max_wait_s": float(raw.get("max_wait_s", 600)),
         "max_account_waits": int(raw.get("max_account_waits", 60)),
         "max_wave_attempts": int(raw.get("max_wave_attempts", 6)),
+        "intake_retries": max(0, int(raw.get("intake_retries", 2))),
         "async_collect": bool(raw.get("async_collect", False)),
         "submit_wait_s": float(raw.get("submit_wait_s", 90)),
         "collect_interval_s": float(raw.get("collect_interval_s", 180)),
@@ -206,6 +207,9 @@ class LaneRunner:
         self.stop_event = threading.Event()
         self._sleep = sleep or (lambda s: self.stop_event.wait(s))
         self.waves: Dict[str, Wave] = {w.wave_id: w for w in plan["waves"]}
+        # per-account custody of the attempt in flight: lease key, token (until the producer starts), job dir, whether
+        # the producer step began. Read only by _runner_error, when an exception leaves a lease behind.
+        self._custody: Dict[str, Dict[str, Any]] = {}
         self.order = [w.wave_id for w in plan["waves"]]
         self.accounts: Dict[str, Account] = {a: Account(a) for a in plan["accounts"]}
         self.cond = threading.Condition()
@@ -379,6 +383,9 @@ class LaneRunner:
         kid_args: List[str] = []
         for c in children:
             kid_args += ["--child", str(c)]
+        # from here an exception may leave a lease behind (acquire may even have succeeded without us seeing the token)
+        cust = self._custody[acct] = {"lease_key": lease_key, "token": "", "producer": False, "jd": "", "jd_path": "",
+                                      "rc": 1}
         rc, out = self._step("acquire", self._cmd(
             "film_pipeline.cli", "broker", "acquire", "--film", p["film_root"], "--job-kind", w.kind,
             "--unit", "muse_requests", "--provider", "muse", "--account", acct, "--lease-key", lease_key,
@@ -393,7 +400,9 @@ class LaneRunner:
                 pass
         code = str(acq.get("code") or "")
         if code != "OK" or not token:
+            self._custody.pop(acct, None)   # refused: no lease exists
             return self._on_refusal(w, acct, code or f"EXIT_{rc}", str(acq.get("reason") or ""))
+        cust["token"] = token
         tok_line = json.dumps({"lease_token": token}) + "\n"
         rc, out = self._step("prepare", self._cmd("film_pipeline.cli", "lane", "prepare", "--spec", str(spec_path)),
                              stem, w, acct, scrub=[token])
@@ -407,26 +416,110 @@ class LaneRunner:
                          lease_released=(_json(rout).get("code") == "OK"), lease_key=lease_key)
             return "done"
         jd, jd_path = str(prep.get("job_dir") or ""), str(prep["job_dir_path"])
+        cust.update(jd=jd, jd_path=jd_path)
         br = str(prep.get("batch_request") or (Path(jd_path) / "batch_request.json"))
         penv = {**self.env, **p["producer_env"], "STUDIO_LANE_MODE": "1"}
         if p["async_collect"]:   # submit only: the producer gives up waiting early, the result is collected later
             penv["MUSE_VIDEO_TIMEOUT_S"] = penv["MUSE_KF_TIMEOUT_S"] = str(max(1, int(p["submit_wait_s"])))
+        cust["producer"] = True   # from here the batch may have been sent: custody stays until intake decides
         rc_prod, _ = self._step("producer", self._cmd(
             "muse_studio.pool_runner", SUBCOMMAND[w.kind], jd_path, "--batch-request", br, "--film-project",
             p["muse_film"], "--account", acct), stem, w, acct, stdin=tok_line, env=penv, scrub=[token])
-        token = tok_line = ""  # noqa: F841 - drop the secret as soon as the producer is done
-        rc, out = self._step("intake", self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd,
-                                                 "--lane-exit-code", str(rc_prod)), stem, w, acct)
+        token = tok_line = cust["token"] = ""  # noqa: F841 - drop the secret as soon as the producer is done
+        cust["rc"] = rc_prod
+        intake_argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code", str(rc_prod))
+        rc, out = self._step("intake", intake_argv, stem, w, acct)
         intake = _json(out)
         if p["async_collect"] and rc_prod not in (0, EXIT_HALTED) and self._submitted_no_result(jd_path):
             return self._collect(w, acct, jd, jd_path, lease_key, stem, rc_prod, intake)
-        ok = rc_prod == 0 and intake.get("code") == "OK"
+        intake, unsettled = self._settled_intake(w, acct, stem, intake_argv, intake)
+        ok = rc_prod == 0 and intake.get("code") == "OK" and not unsettled
+        self._custody.pop(acct, None)
         self._finish(w, "DONE" if ok else "FAILED", job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,
                      intake_code=intake.get("code"), intake_state=intake.get("state"),
-                     children=[(c.get("slot_id"), c.get("state")) for c in intake.get("children") or []])
+                     children=[(c.get("slot_id"), c.get("state")) for c in intake.get("children") or []],
+                     **self._hold_detail(jd, unsettled))
         if rc_prod == EXIT_HALTED or intake.get("code") in STOP_CODES:
             self._stop(f"halted after {w.wave_id} on {acct}")
+        if unsettled:   # the lease is not settled at the broker: this account must not take another batch
+            return f"retire:broker settlement of {jd} not verified ({lease_key})"
         return "done"
+
+    # ---- broker settlement ---------------------------------------------------------------------------------------
+    @staticmethod
+    def _unsettled(intake: Mapping[str, Any]) -> List[str]:
+        """Why an intake result is not a verified broker settlement ([] = settled, or nothing to settle)."""
+        post = intake.get("post")
+        if not isinstance(post, Mapping):
+            return []
+        if post.get("broker_settle_failures"):
+            return [str(f)[:120] for f in list(post["broker_settle_failures"])[:5]]
+        if post.get("broker_settled") is False:
+            return ["broker_settled=false"]
+        return []
+
+    def _settled_intake(self, w: Wave, acct: str, stem: str, argv: List[str], intake: Dict[str, Any]
+                        ) -> Tuple[Dict[str, Any], List[str]]:
+        """Retry the idempotent intake of the same job while the broker settlement is not verified. The producer is
+        never touched, so nothing is resent."""
+        why = self._unsettled(intake)
+        for n in range(1, int(self.plan["intake_retries"]) + 1):
+            if not why:
+                break
+            self._sleep(self.plan["backoff_s"])
+            _, out = self._step(f"intake_retry{n}", list(argv), stem, w, acct)
+            intake = _json(out) or intake
+            why = self._unsettled(intake)
+        return intake, why
+
+    @staticmethod
+    def _hold_detail(jd: str, unsettled: Sequence[str]) -> Dict[str, Any]:
+        if not unsettled:
+            return {}
+        return {"reason": "BROKER_UNSETTLED: " + "; ".join(unsettled)[:200], "broker_hold": list(unsettled),
+                "reconcile_with": f"lane intake --job {jd} (idempotent; never resend the batch)"}
+
+    def _runner_error(self, w: Wave, acct: str, exc: Exception) -> str:
+        """An exception escaped an attempt. If it happened while a lease was held, the lease must not be orphaned.
+        Producer step never began (proven unsent): release the lease. Otherwise keep custody, run intake where
+        possible and retire the account with the exact reconcile details."""
+        why = f"RUNNER_ERROR {type(exc).__name__}: {exc}"[:300]
+        cust = self._custody.pop(acct, None)
+        if not cust:
+            self._finish(w, "FAILED", reason=why)
+            return "done"
+        lease_key, jd, jd_path = cust["lease_key"], cust["jd"], cust["jd_path"]
+        extra: Dict[str, Any] = {"lease_key": lease_key, **({"job_dir": jd} if jd else {})}
+        stem = f"{w.wave_id}-{acct}-{w.attempts}"
+        if not cust["token"] and not cust["producer"]:   # acquire outcome unknown: the lease may exist
+            self._finish(w, "FAILED", reason=why, custody_held=True, producer_started=False,
+                         reconcile_with=f"inspect broker lease {lease_key} (acquire outcome unknown); release if unsent",
+                         **extra)
+            return f"retire:acquire outcome unknown ({lease_key})"
+        if not cust["producer"]:   # proven unsent
+            released = False
+            try:
+                _, rout = self._step("release", self._cmd("film_pipeline.cli", "broker", "release", "--lease-key",
+                                                          lease_key, "--token-stdin"), stem, w, acct,
+                                     stdin=json.dumps({"lease_token": cust["token"]}) + "\n", scrub=[cust["token"]])
+                released = _json(rout).get("code") == "OK"
+            except Exception:   # noqa: BLE001 - reporting must survive a second failure
+                pass
+            self._finish(w, "FAILED", reason=why, lease_released=released, producer_started=False, **extra)
+            return "done" if released else f"retire:lease {lease_key} not released after a runner error"
+        intake_code = None
+        if jd:   # the job's files hold the truth: let intake classify them
+            try:
+                _, out = self._step("intake", self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd,
+                                                        "--lane-exit-code", str(cust["rc"])), stem, w, acct)
+                intake_code = _json(out).get("code")
+            except Exception:   # noqa: BLE001
+                pass
+        self._finish(w, "FAILED", reason=why, producer_started=True, custody_held=True, intake_code=intake_code,
+                     reconcile_with=(f"lane intake --job {jd}; if the batch was sent: pool_runner recover-result "
+                                     f"{jd_path} then lane intake --job {jd} --reconcile-late-result" if jd else
+                                     f"broker lease {lease_key} is held; find its job dir and intake it"), **extra)
+        return f"retire:custody held after a runner error ({lease_key})"
 
     # ---- async submit-then-collect ---------------------------------------------------------------------------------
     @staticmethod
@@ -478,17 +571,18 @@ class LaneRunner:
                 self._finish(w, "FAILED", reason=f"COLLECT_{rec.get('status') or rc}: {str(rec.get('reason') or '')[:160]}",
                              uncollected=True, collect_with=cmd_hint, collect_polls=polls)
                 return f"retire:collect {rec.get('status') or rc} for {jd}"
-            rc, out = self._step("reconcile", self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd,
-                                                        "--reconcile-late-result"), stem, w, acct)
-            rcn = _json(out)
-            ok = bool(rcn.get("ok")) and rcn.get("code") == "OK"
+            rec_argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--reconcile-late-result")
+            rc, out = self._step("reconcile", rec_argv, stem, w, acct)
+            rcn, unsettled = self._settled_intake(w, acct, stem, rec_argv, _json(out))
+            ok = bool(rcn.get("ok")) and rcn.get("code") == "OK" and not unsettled
+            self._custody.pop(acct, None)
             self._finish(w, "DONE" if ok else "FAILED", job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,
                          intake_code=rcn.get("code"), intake_state=rcn.get("state"), collected=True,
                          collect_polls=polls, collect_wall_s=round(self.clock() - t_sub, 1),
                          children=[(c.get("slot_id"), c.get("state")) for c in rcn.get("children") or []],
                          **({} if ok else {"reason": f"RECONCILE_{rcn.get('code') or rc}: "
                                                      f"{str(rcn.get('reason') or '')[:160]}",
-                            "collect_with": cmd_hint}))
+                            "collect_with": cmd_hint}) | self._hold_detail(jd, unsettled))
             if not ok:
                 return f"retire:reconcile refused for {jd} (lease held)"
             return "done"
@@ -532,9 +626,9 @@ class LaneRunner:
             t0 = self.clock()
             try:
                 outcome = self._attempt(w, acct)
-            except Exception as exc:  # a runner bug must not leave a wave RUNNING forever
-                self._finish(w, "FAILED", reason=f"RUNNER_ERROR {type(exc).__name__}: {exc}"[:300])
-                outcome = "done"
+            except Exception as exc:  # a runner bug must not leave a wave RUNNING forever, nor a lease orphaned
+                outcome = self._runner_error(w, acct, exc)
+            self._custody.pop(acct, None)
             a.busy_s += self.clock() - t0
             if outcome == "done":
                 a.waves.append(w.wave_id)

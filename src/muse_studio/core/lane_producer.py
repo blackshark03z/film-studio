@@ -1180,8 +1180,8 @@ class BrokerLeaseGuard:
 def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str, Any], int]:
     """Admission, record-before-Enter, one send, strict classification, ``lane_result.json``.
     Returns (result dict, exit code). Raises nothing for a refusal: it is returned as a result.
-    Each run leaves one ``timings.jsonl`` row in the film project (stage = keyframes|videos); it never alters the
-    result."""
+    Each run leaves one ``timings.jsonl`` row in its own job dir (stage = keyframes|videos); the lane write set allows
+    nothing else, so the film root is never touched. It never alters the result."""
     t0 = time.time()
     res: Dict[str, Any] = {}
     code: Optional[int] = None
@@ -1192,7 +1192,7 @@ def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str
         try:
             kids = res.get("children") if isinstance(res, dict) else None
             stage_timings.record(
-                Path(args.film_project) if getattr(args, "film_project", None) else None,
+                Path(args.project_dir) if getattr(args, "project_dir", None) else None,
                 str(getattr(args, "subcommand", None) or "videos"), t0, time.time(),
                 str(res.get("status") or ("ERROR" if code is None else "UNKNOWN")) if isinstance(res, dict) else "ERROR",
                 batch_id=res.get("batch_id") if isinstance(res, dict) else None, account=getattr(args, "account", None),
