@@ -1,3 +1,29 @@
+# 2026-11-23 — Coordinator handoff (many compacts): farmer25 real run + 3 parallel speed tracks
+
+- Owner goals: (a) 25-min film; pre-production must take ≤ 10-20 min, with the LLM work done by Claude Code subagents (no API
+  key; `claude` not on PATH). (b) One real run on the farmer script (`D:\Youtube\Vận hành kênh\Black Drama\wanglin08ma\Test\farmer`,
+  condensed to ~25 min) to find bottlenecks, while the production system is finished in parallel. (c) A pre-production
+  review gate so the story stays continuous and more shots pass on the first send.
+- Sessions (coordinator local_f5bdbe1e is the only writer of main and merges after diff + test review):
+  - farmer25-run local_d37dd8e2: shares this folder, no worktree. Project `projects/farmer25`, SRT
+    `...\farmer\final\farmer25_adapted.srt`. Writes `TIMINGS.jsonl` and `BOTTLENECKS.md`. Shared code fixes come to
+    the coordinator as notes.
+  - preprod-fast local_b0c88541: worktree branch `preprod-fast`. Builds `cli preprod prepare/finish` (agent fan-out per
+    chapter) and the new review gate (continuity / story flow / generability, `PREPROD_REVIEW.json`, one fix round,
+    HARD blocks keyframes). Benchmark: does the gate flag the 9 of 23 P1 keyframe restages?
+  - throughput-opt local_8f998163: worktree branch `throughput-opt`. Owns keyframe/video throughput: per-stage
+    measured table, per-chapter pipelining, all free accounts at once, timeouts/quarantine, `timings.jsonl`. Also owns
+    P1 defect: `vchain2.sh` drops a wave at rc=13 after 6 × 45 s acquire tries; it must re-queue instead.
+  - Muse late-result recovery local_9399cdbb: branch `claude/relaxed-joliot-8128fb`. Owns
+    `headless_muse_client.py`; frees accounts A/B/C.
+  - P1 local_a27ae844: video waves on acc D (tag -12).
+- Baseline numbers: offline ingest 0.17 s, but it finds only 1 character and 1 location (the hand pack has 4 and 2), so an
+  LLM pass is needed. Compile takes 2.7 s and needs `PYTHONIOENCODING=utf-8`. Video: 6 shots per batch, 30-40 min per
+  wave, ~10 videos/h per account. A 25-min film is ~300 shots and ~1000 generations.
+- Next coordinator steps: on each child report, review the diff and run its tests, then merge into main, push (check
+  visibility is PRIVATE) and build runtime tag -13 with recovery + throughput + preprod. Start a fresh coordinator
+  session from this entry.
+
 # 2026-11-23 — P1 coordinator handoff (videos on acc D): tag -12 built, acc_2d9dce62 onboarded, waves resumed
 
 - Tag `studio-rt-20261123-12` (annotated, local, not pushed) on 1c78476b, built under `D:/film-work/_rt`
