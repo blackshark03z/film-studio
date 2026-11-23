@@ -1759,6 +1759,15 @@ class ParallelPoolEngine:
             return out("REFUSED", "MANIFEST_UNREADABLE", NOT_SENT)
         if any(s["shot_id"] not in shots_by_id for s in slots):
             return out("REFUSED", "SHOT_NOT_IN_MANIFEST", NOT_SENT)
+        # kind=stills goes through the existing keyframe path (generate_keyframes_batch); everything else is shared.
+        kind = req.get("kind") or "video"
+        if kind not in lp.SLOTS_MAX:
+            return out("REFUSED", "KIND_NOT_SUPPORTED", NOT_SENT)
+        stills_inputs = None
+        if kind == "stills":
+            stills_inputs = lp.load_stills_inputs(job_dir, slots, batch_id)
+            if stills_inputs is None:
+                return out("REFUSED", "STILLS_INPUTS_UNREADABLE", NOT_SENT)
 
         refused = self._halt_gate(job_dir, simulate, False)
         if refused is not None:
@@ -1771,6 +1780,9 @@ class ParallelPoolEngine:
         self._lane_mode_account = account_id
         client = self.client_factory(self.account_manager)
         client.allow_auto_login = False        # contract s11: no implicit login, no OTP fallback in lane mode
+        # Resolved lazily (attribute looked up at each use, as before): a client without the method must fail at the
+        # same point the video path always did, not before the film-ledger attempt.
+        send_name = "generate_videos_batch" if kind == "video" else "generate_keyframes_batch"
         async with _warm_pool(client):
             if not simulate:
                 cap = self.inspect_capacity(max_accounts=1, only_accounts={account_id}, auto_verify_unchecked=False,
@@ -1780,7 +1792,7 @@ class ParallelPoolEngine:
                 if account_id not in (cap.get("active_account_ids") or []):
                     return out("BLOCKED_NO_ACCOUNTS", "ACCOUNT_NOT_ACTIVE", NOT_SENT)
 
-            if not simulate and not _accepts_kw(client.generate_videos_batch, "lease_guard"):
+            if not simulate and not _accepts_kw(getattr(client, send_name), "lease_guard"):
                 # The pre-Enter broker check rides on the client's lease_guard; without it there is no gate.
                 return out("REFUSED", "NO_LEASE_GUARD", NOT_SENT)
 
@@ -1813,8 +1825,15 @@ class ParallelPoolEngine:
             out_dir.mkdir(parents=True, exist_ok=False)
             _write_json_atomic(out_dir / BATCH_FINGERPRINTS_FILE,
                                {"batch_id": batch_id, "take": 1, "simulate": simulate, "shots": fps})
-            items = []
+            items: List[Any] = []
             for s in slots:
+                if stills_inputs is not None:
+                    st = stills_inputs[s["slot_id"]]
+                    items.append(KeyframeItem(
+                        kf_id=s["slot_id"], prompt=st["prompt"], reference_images=list(st["refs"]),
+                        aspect_ratio=st["aspect_ratio"], request_id=s["request_id"], slot_id=s["slot_id"],
+                        shot_id=s["shot_id"]))
+                    continue
                 shot = shots_by_id[s["shot_id"]]
                 items.append(ShotItem(
                     shot_id=s["shot_id"], prompt=shot["compiled_prompt"],
@@ -1824,14 +1843,14 @@ class ParallelPoolEngine:
                     extra_refs=[Path(r) for r in (shot.get("extra_refs") or []) if r and Path(r).exists()],
                     slot_id=s["slot_id"], request_id=s["request_id"]))
             kw: Dict[str, Any] = {}
-            if _accepts_kw(client.generate_videos_batch, "lease_guard"):
+            if _accepts_kw(getattr(client, send_name), "lease_guard"):
                 if gate is not None and not simulate:
                     # Muse's own gate, then the broker batch check (record -> check -> Enter; contract s11). The
                     # client sets submitted and presses Enter right after this returns True, nothing in between.
                     kw["lease_guard"] = lp.BrokerLeaseGuard(gate, lambda acc=account_id: self._send_allowed(acc))
                 else:
                     kw["lease_guard"] = lambda acc=account_id: self._send_allowed(acc)
-            if self._may_hold_profile_lease() and _accepts_kw(client.generate_videos_batch, "profile_owner_check"):
+            if self._may_hold_profile_lease() and _accepts_kw(getattr(client, send_name), "profile_owner_check"):
                 kw["profile_owner_check"] = lambda acc=account_id: self._holds_profile_lease(acc)
 
             def settle(children: List[Dict[str, Any]]) -> None:
@@ -1903,10 +1922,11 @@ class ParallelPoolEngine:
 
             async def attempt() -> Optional[Dict[str, Any]]:
                 try:
-                    await client.generate_videos_batch(
-                        account_id=account_id, shots=items, batch_id=batch_id, output_dir=out_dir,
-                        timeout_seconds=HeadlessMuseClient.compute_adaptive_timeout(len(items), is_video=True),
-                        simulate=simulate, **kw)
+                    await getattr(client, send_name)(
+                        account_id=account_id, batch_id=batch_id, output_dir=out_dir,
+                        timeout_seconds=HeadlessMuseClient.compute_adaptive_timeout(len(items),
+                                                                                   is_video=kind == "video"),
+                        simulate=simulate, **({"shots": items} if kind == "video" else {"keyframes": items}), **kw)
                     if not simulate and gate is not None and not gate.enter_issued:
                         raise _GateBypassed("the client returned although the pre-Enter gate never allowed an Enter")
                 except Exception as exc:
@@ -1947,7 +1967,7 @@ class ParallelPoolEngine:
                 return unsettled("FAILED", "SUBMITTED_NO_RESULT" if sub else "BATCH_ERROR", AMBIG if sub else NOT_SENT,
                                  exc)
 
-            children, problems = lp.classify_children(slots, out_dir, batch_id)
+            children, problems = lp.classify_children(slots, out_dir, batch_id, kind=kind)
             # Design change / shot removal while outstanding (contract s5): no release, no RESULT claim. The mark goes
             # on the job-dir entry (durable via settle's flush, under the batch lock the caller holds) and the child.
             for sid, mark in lp.design_marks(entries, film).items():

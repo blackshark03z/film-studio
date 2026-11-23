@@ -203,6 +203,14 @@ tag, commit or manifest sha it runs from differ from the request (**NEW (Round A
 
 `rebind_of` is null for a first attempt, or `{"batch_id", "request_id"}` of the settled attempt it replaces.
 
+**Stills (S5, MERGE_INVENTORY A3).** A `kind: "stills"` slot carries
+`"still": {"prompt", "aspect_ratio", "refs": [{"role": "ref", "path", "sha256"}]}` (≤4 refs, absolute frozen paths;
+a `still` on a video slot is refused). Run it with `pool_runner keyframes` (subcommand must match `kind`, else
+`LANE_KIND_MISMATCH`); the job dir freezes the block as `stills_inputs.json`. The lane sends one batch through the
+existing keyframe sender with the same halt, broker gate, lease guard, PENDING_SEND ledger and classification as
+video; outputs are `BATCHES_V2/<batch>/keyframes/<slot>.png` + `<slot>_receipt.json` + `kf_receipt.json`, and AFP
+intake registers each still as a `.png` take.
+
 ### Lease token (#9, AFP TL v3 #4)
 
 - **Delivery.** `lease_token` is not in any file. The supervisor passes it to pool_runner once, through the inherited

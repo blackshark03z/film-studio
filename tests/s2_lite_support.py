@@ -167,7 +167,8 @@ class World:
         self.write_lane_result([self.lane_child(i) for i in idx])
 
 
-def make_world(tmp_path: Path, n: int = 2, *, wave: str = "w1", slot_ids: list[str] | None = None) -> World:
+def make_world(tmp_path: Path, n: int = 2, *, wave: str = "w1", slot_ids: list[str] | None = None,
+               kind: str = "video") -> World:
     film = tmp_path / "afp" / FILM_ID
     muse = tmp_path / "muse" / FILM_ID
     film.mkdir(parents=True)
@@ -183,15 +184,16 @@ def make_world(tmp_path: Path, n: int = 2, *, wave: str = "w1", slot_ids: list[s
     (muse / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
     children = [Child(f"c{i}", 1.0, take_id=f"t{i}", shot_key=f"S{i}:v1") for i in range(1, n + 1)]
     out = broker.admit(AdmitRequest(lease_key=lease_key, children=children, unit="muse_requests", provider="muse",
-                                    job_kind="video", film_id=FILM_ID, account_id="acc_1", epoch=1, holder="lane"))
+                                    job_kind=kind, film_id=FILM_ID, account_id="acc_1", epoch=1, holder="lane"))
     assert out["ok"], out
     token = out["lease"]["lease_token"]
     store = LJ.JobStore(tmp_path / "jobs.sqlite3")
-    spec = {"film_root": str(film), "muse_film": str(muse), "wave_id": wave, "kind": "video", "account_id": "acc_1",
+    spec = {"film_root": str(film), "muse_film": str(muse), "wave_id": wave, "kind": kind, "account_id": "acc_1",
             "lease_key": lease_key, "epoch": 1, "muse_tag": "muse-v1.0-r15", "quality": "max",
             "slots": [{"slot_id": (slot_ids[i - 1] if slot_ids else f"shot_{i:02d}"), "child_key": f"c{i}", "shot_id": f"S{i}", "shot_version": 1,
                        "take_index": 1, "input_digest": render_fingerprint(shots[i - 1], False), "prompt_text": f"prompt {i}",
-                       "inputs": [{"role": "first_frame", "path": str(ff)}]} for i in range(1, n + 1)]}
+                       "inputs": [{"role": "first_frame" if kind == "video" else "ref", "path": str(ff)}]}
+              for i in range(1, n + 1)]}
     res = LJ.prepare_job(spec, store=store)
     assert res["ok"], res
     job = store.find_job(res["job_key"])

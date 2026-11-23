@@ -39,7 +39,10 @@ Integrity failures are quarantined, never deleted: the job dir is never modified
 Layout assumed under the job dir (the contract names the files, not every path; confirm with the Muse TL): clips and
 receipts under ``BATCHES_V2/<batch_id>/`` at any depth, ``integrity_failed.json`` in that dir or the job dir,
 ``lane_result.json`` / ``render_fingerprints.json`` / ``unconfirmed_*.json`` / ``verified_clips/`` in the job dir.
-Not in S2-lite: resuming a pending Muse halt publication (reported, not done), stills batches.
+Stills batches (``kind: stills``, S5) use the same rules with an image in place of the clip: ``<slot_id>.png`` (or
+.jpg/.jpeg/.webp) under ``BATCHES_V2/<batch_id>/keyframes/`` and ``kf_receipt.json`` (``keyframes`` /
+``failed_keyframes``) in place of ``batch_receipt.json``; the registered take keeps the image's extension.
+Not in S2-lite: resuming a pending Muse halt publication (reported, not done).
 """
 from __future__ import annotations
 
@@ -171,6 +174,18 @@ def read_lane_result(job_dir: Path, request: dict[str, Any]) -> tuple[dict[str, 
     return data, "", by_slot
 
 
+# the take file per request kind (lane contract §5) and the batch-receipt names / entry groups of both kinds
+_OUTPUT_EXTS = {"video": (".mp4",), "stills": (".png", ".jpg", ".jpeg", ".webp")}
+# kf_receipt.json is a batch receipt only in a stills batch: in a video batch it stays the receipt of a slot named "kf"
+_BATCH_RECEIPT_NAMES = {"video": ("batch_receipt.json",), "stills": ("batch_receipt.json", "kf_receipt.json")}
+_BATCH_GROUPS = ("shots", "failed_shots", "keyframes", "failed_keyframes")
+_FAILED_GROUPS = ("failed_shots", "failed_keyframes")
+
+
+def _output_exts(request: dict[str, Any]) -> tuple[str, ...]:
+    return _OUTPUT_EXTS.get(request.get("kind") or "video", _OUTPUT_EXTS["video"])
+
+
 def _claimed_name(rec: dict[str, Any]) -> str:
     of = rec.get("output_file")
     return Path(of).name if isinstance(of, str) and of else ""
@@ -200,7 +215,7 @@ def _map_foreign_clips(ev: Evidence, request: dict[str, Any], foreign: list[tupl
         rec, _problem = _parse_receipt(path)
         if rec is None:
             return set()   # an unreadable batch receipt proves nothing: map nothing
-        for group in ("shots", "failed_shots"):
+        for group in _BATCH_GROUPS:
             items = rec.get(group, [])
             if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
                 return set()
@@ -253,6 +268,8 @@ def discover(job_dir: Path, request: dict[str, Any]) -> Evidence:
     batch_id = request["batch_id"]
     ev = Evidence(batch_dir=job_dir / "BATCHES_V2" / batch_id)
     slots = {s["slot_id"] for s in request["slots"]}
+    exts = _output_exts(request)
+    batch_names = _BATCH_RECEIPT_NAMES.get(request.get("kind") or "video", _BATCH_RECEIPT_NAMES["video"])
     foreign: list[tuple[str, Path]] = []   # (kind, path) of clips / receipts whose name is not a slot id, in walk order
     if ev.batch_dir.is_dir() and not ev.batch_dir.is_symlink():
         for path in sorted(ev.batch_dir.rglob("*")):
@@ -262,12 +279,12 @@ def discover(job_dir: Path, request: dict[str, Any]) -> Evidence:
             if not path.is_file() or "integrity_failed" in path.relative_to(ev.batch_dir).parts[:-1]:
                 continue
             name = path.name
-            if name.endswith(".mp4"):
+            if name.lower().endswith(exts):
                 if path.stem in slots:
                     ev.clips.setdefault(path.stem, []).append(path)
                 else:
                     foreign.append(("clip", path))
-            elif name == "batch_receipt.json":
+            elif name in batch_names:
                 ev.batch_receipts.append(path)
             elif name.endswith("_receipt.json"):
                 slot = name[: -len("_receipt.json")]
@@ -462,12 +479,17 @@ def _batch_entries(ev: Evidence, slot: dict[str, Any]) -> tuple[list[dict[str, A
         rec, problem = _parse_receipt(path)
         if rec is None:
             return [], "BATCH_RECEIPT_MALFORMED"
-        for group in ("shots", "failed_shots"):
+        if rec.get("batch_id") not in (None, ev.batch_dir.name):
+            return [], "BATCH_RECEIPT_MALFORMED"   # a batch receipt of another batch proves nothing for this one
+        for group in _BATCH_GROUPS:
             items = rec.get(group, [])
             if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
                 return [], "BATCH_RECEIPT_MALFORMED"
-            out += [{**i, "__group": group} for i in items
+            mine = [i for i in items
                     if i.get("slot_id") == slot["slot_id"] or i.get("request_id") == slot["request_id"]]
+            if any(i.get("batch_id") not in (None, ev.batch_dir.name) for i in mine):
+                return [], "BATCH_RECEIPT_MALFORMED"   # an entry of another batch contradicts this one
+            out += [{**i, "__group": group} for i in mine]
     return out, ""
 
 
@@ -712,7 +734,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     for entry in batch_entries:   # the batch receipt may say more; it may never say something else
         if entry.get("slot_id") not in (None, sid) or entry.get("request_id") not in (None, slot["request_id"]) \
                 or (cls == "ok" and entry.get("sha256") not in (None, sha)) \
-                or (entry["__group"] == "failed_shots") != (cls == "failed") \
+                or (entry["__group"] in _FAILED_GROUPS) != (cls == "failed") \
                 or (entry.get("status") is not None and _status_class(entry) != cls):
             return ambiguous("BATCH_RECEIPT_CONTRADICTS_SLOT_RECEIPT")
     resolved_as = attempt.get("reason") if status == "RESOLVED" else None
@@ -792,8 +814,8 @@ def _place_file(src: Path, dst: Path) -> bool:
     return True
 
 
-def _take_file_name(slot: dict[str, Any]) -> str:
-    return f"{slot['shot_id']}_v{slot['shot_version']}_t{slot['take_index']}.mp4"
+def _take_file_name(slot: dict[str, Any], suffix: str = ".mp4") -> str:
+    return f"{slot['shot_id']}_v{slot['shot_version']}_t{slot['take_index']}{suffix.lower()}"
 
 
 def _aggregate(states: list[str]) -> str:
@@ -1044,7 +1066,7 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
                 if not _place_file(staged, dst):
                     shutil.copyfile(staged, dst.with_name(f"{dst.stem}.{sha256_file(staged)[:12]}{dst.suffix}"))
         if d.state == "REGISTERED" and d.clip is not None:
-            dst = afp_root / "takes" / _take_file_name(slot)
+            dst = afp_root / "takes" / _take_file_name(slot, d.clip.suffix)
             if not _place_file(d.clip, dst):
                 d.state, d.reason, d.clip = "AMBIGUOUS", "TAKE_FILE_CONFLICT", None
                 continue

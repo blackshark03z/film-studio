@@ -158,6 +158,9 @@ class KeyframeItem:
     aspect_ratio: str = "16:9"
     output_format: str = "png"
     request_id: Optional[str] = None
+    # Lane mode (AFP stills batch): the slot id names the folder, the output and the per-slot receipt.
+    slot_id: Optional[str] = None
+    shot_id: Optional[str] = None
 
 
 # Per-batch durable list of clip files that failed the receipt SHA-256 check.
@@ -372,12 +375,15 @@ class BatchPackager:
         zip_path = output_dir / f"{batch_id}_kf_handoff.zip"
         result_zip_name = f"{batch_id}_kf_result.zip"
 
+        lane_mode = any(kf.slot_id for kf in keyframes)
+        if lane_mode and not all(kf.slot_id for kf in keyframes):
+            raise ValueError("A lane keyframe batch needs a slot_id on every keyframe.")
         entries = []
         zip_buffer = io.BytesIO()
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
             for idx, kf in enumerate(keyframes, start=1):
-                slot_id = f"kf_{idx:02d}"
-                folder = f"keyframes/{slot_id}_{kf.kf_id}"
+                slot_id = kf.slot_id or f"kf_{idx:02d}"
+                folder = f"keyframes/{slot_id}" if lane_mode else f"keyframes/{slot_id}_{kf.kf_id}"
 
                 ref_entries = []
                 for r_idx, r_path in enumerate(kf.reference_images or [], start=1):
@@ -409,6 +415,8 @@ class BatchPackager:
                     "references": ref_entries,
                     "output": f"{kf.kf_id}.{kf.output_format}"
                 }
+                if kf.shot_id:
+                    req_dict["shot_id"] = kf.shot_id
                 zf.writestr(f"{folder}/request.json", json.dumps(req_dict, indent=2, ensure_ascii=False).encode("utf-8"))
 
                 entries.append({
@@ -418,7 +426,8 @@ class BatchPackager:
                     "request_id": req_id,
                     "folder": folder,
                     "expected_output": f"{kf.kf_id}.{kf.output_format}",
-                    "prompt_sha256": prompt_sha
+                    "prompt_sha256": prompt_sha,
+                    **({"shot_id": kf.shot_id, "aspect": kf.aspect_ratio} if lane_mode else {})
                 })
 
             manifest_data = {
@@ -432,15 +441,35 @@ class BatchPackager:
 
         zip_path.write_bytes(zip_buffer.getvalue())
 
-        relay_message = (
-            f"AFP MUSE KEYFRAME BATCH {batch_id}\n"
-            f"Generate all {len(keyframes)} 16:9 PNG keyframes with media.generate_image using the attached {zip_path.name}. "
-            f"For each entry in kf_manifest.json, pass its reference images in order + prompt.txt verbatim. "
-            f"Save each output strictly as <kf_id>.png (no text, no subtitles, no watermarks). "
-            f"Verify image dimensions (16:9) and SHA-256 on the VM into kf_receipt.json, "
-            f"package all PNG files and kf_receipt.json into {result_zip_name}, and return it as a downloadable attachment. "
-            f"Use existing account entitlement only; stop at payment or quota warnings."
-        )
+        if lane_mode:
+            # Same rule as the video lane: list every exact file name (an index example gets copied literally), and ask
+            # for one receipt per slot, because a RESULT needs exactly one <slot_id>_receipt.json.
+            out_names = ", ".join(e["expected_output"] for e in entries)
+            receipt_names = ", ".join(f"{e['slot_id']}_receipt.json" for e in entries)
+            relay_message = (
+                f"AFP MUSE KEYFRAME BATCH {batch_id}\n"
+                f"Generate all {len(keyframes)} keyframes with media.generate_image using the attached {zip_path.name}. "
+                f"For each entry in kf_manifest.json, pass its reference images in order + prompt.txt verbatim, at the "
+                f"aspect ratio given in its request.json. Treat this batch_id and each request_id as a fresh independent "
+                f"run. Save each image under EXACTLY these file names, no other name: {out_names} "
+                f"(no text, no subtitles, no watermarks). Write one receipt per image under EXACTLY these names: "
+                f"{receipt_names}, each with batch_id, slot_id, shot_id, request_id, output_file, bytes, sha256 and "
+                f"status='ok' (or status='failed' with a reason when an image could not be made). "
+                f"Verify image dimensions and SHA-256 on the VM into kf_receipt.json ('batch_id', 'keyframes' with "
+                f"slot_id, request_id, kf_id, output_file, sha256 per image, 'failed_keyframes' for failures), "
+                f"package all images, every *_receipt.json and kf_receipt.json into {result_zip_name}, and return it "
+                f"as a downloadable attachment. Use existing account entitlement only; stop at payment or quota warnings."
+            )
+        else:
+            relay_message = (
+                f"AFP MUSE KEYFRAME BATCH {batch_id}\n"
+                f"Generate all {len(keyframes)} 16:9 PNG keyframes with media.generate_image using the attached {zip_path.name}. "
+                f"For each entry in kf_manifest.json, pass its reference images in order + prompt.txt verbatim. "
+                f"Save each output strictly as <kf_id>.png (no text, no subtitles, no watermarks). "
+                f"Verify image dimensions (16:9) and SHA-256 on the VM into kf_receipt.json, "
+                f"package all PNG files and kf_receipt.json into {result_zip_name}, and return it as a downloadable attachment. "
+                f"Use existing account entitlement only; stop at payment or quota warnings."
+            )
         (output_dir / f"{batch_id}_kf_relay_message.txt").write_text(relay_message, encoding="utf-8")
         (output_dir / f"{batch_id}_kf_manifest.json").write_text(
             json.dumps(manifest_data, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -839,6 +868,7 @@ class BatchPackager:
             return out
         receipt_sha = BatchPackager.keyframe_receipt_sha_by_file(extract_dir)
         out["integrity_failed_keyframes"] = []
+        unpersisted: List[str] = []
 
         imgs = sorted(extract_dir.glob("**/*.png")) + sorted(extract_dir.glob("**/*.jpg")) + sorted(extract_dir.glob("**/*.webp"))
         for img in imgs:
@@ -856,16 +886,27 @@ class BatchPackager:
                 out["integrity_failed_keyframes"].append(resolved_id)
                 out["errors"].append(
                     f"SHA-256 mismatch for keyframe {img.name}: actual={sha[:12]} != receipt={expected_sha[:12]}")
+                # The received image is kept where it is (never deleted); integrity_failed.json is what excludes it.
                 try:
                     BatchPackager.record_integrity_failure(extract_dir.parent, img.name)
                 except OSError as e:
                     out["errors"].append(f"Could not record {INTEGRITY_FAILED_FILE}: {e}")
+                    unpersisted.append(img.name)
                 continue
             out["keyframes"][resolved_id] = {
                 "path": str(img),
                 "bytes": img.stat().st_size,
                 "sha256": sha
             }
+
+        if unpersisted:
+            # The exclusion list could not be written: nothing marks these images as untrusted.
+            out["verified"] = False
+            out["status"] = INTEGRITY_UNPERSISTED
+            out["integrity_unpersisted"] = sorted(unpersisted)
+            raise IntegrityUnpersistedError(
+                f"Integrity-failed keyframe(s) {sorted(unpersisted)} could not be listed in {INTEGRITY_FAILED_FILE}; stopping",
+                results=out, clips=unpersisted)
 
         if expected_kf_ids:
             for kfid in expected_kf_ids:

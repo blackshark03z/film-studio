@@ -218,11 +218,14 @@ def _refuse_lane(code: str, reason: str, exit_code: int = 1) -> int:
 
 
 def _main_lane(args: argparse.Namespace, given: List[str]) -> int:
-    """`videos --batch-request ... --film-project ... --account ...`: one AFP batch on one leased account.
+    """`videos|keyframes --batch-request ... --film-project ... --account ...`: one AFP batch on one leased account.
 
+    `videos` runs a kind=video request, `keyframes` a kind=stills request (the existing keyframe send path); the
+    request kind must match the subcommand (checked in lane_producer.run_lane_videos).
     The lease token is read once from stdin and kept in memory only; it never reaches argv, env, logs or files."""
-    if args.subcommand != "videos":
-        return _refuse_lane("LANE_VIDEOS_ONLY", f"--{given[0].replace('_', '-')} is only valid for 'videos'")
+    if args.subcommand not in lane_producer.LANE_SUBCOMMAND_KIND:
+        return _refuse_lane("LANE_SUBCOMMAND_REFUSED",
+                            f"--{given[0].replace('_', '-')} is only valid for 'videos' or 'keyframes'")
     missing = [f"--{f.replace('_', '-')}" for f in ("batch_request", "film_project", "account")
                if not getattr(args, f, None)]
     if missing:

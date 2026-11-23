@@ -39,7 +39,8 @@ try:
     from .autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint
     from .batch_packager import INTEGRITY_FAILED_FILE, BatchPackager
     from .film_qc_engine import FilmQCEngine
-    from .job_dir import CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, JobDirError, build_job_dir
+    from .job_dir import (CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, STILLS_INPUTS_NAME, JobDirError,
+                              build_job_dir)
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     import _runtime_bootstrap
     from core import broker_bridge, send_halt
@@ -47,12 +48,26 @@ except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint
     from core.batch_packager import INTEGRITY_FAILED_FILE, BatchPackager
     from core.film_qc_engine import FilmQCEngine
-    from core.job_dir import CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, JobDirError, build_job_dir
+    from core.job_dir import (CONTRACT, FINGERPRINTS_NAME, MANIFEST_NAME, REQUEST_NAME, STILLS_INPUTS_NAME, JobDirError,
+                                build_job_dir)
 
 LANE_RESULT_NAME = "lane_result.json"
 LEDGER_NAME = "unconfirmed_submissions.json"
 BATCHES_DIR = "BATCHES_V2"
 VIDEO_SLOTS_MAX = 6
+STILLS_SLOTS_MAX = 4
+SLOTS_MAX = {"video": VIDEO_SLOTS_MAX, "stills": STILLS_SLOTS_MAX}   # contract section 2
+# Lane output per kind: the file each slot's take is, under BATCHES_V2/<batch>/<folder>/<slot_id><ext>.
+OUTPUT_FOLDER = {"video": "verified_clips", "stills": "keyframes"}
+OUTPUT_EXTS = {"video": (".mp4",), "stills": (".png", ".jpg", ".jpeg", ".webp")}
+# Batch receipt file names and entry groups per kind. kf_receipt.json is a batch receipt only in a stills batch: in a
+# video batch it stays the per-slot receipt of a slot named "kf" (video parsing is unchanged).
+BATCH_RECEIPT_NAMES = {"video": ("batch_receipt.json",), "stills": ("batch_receipt.json", "kf_receipt.json")}
+_BATCH_OK_GROUPS = {"video": ("shots",), "stills": ("shots", "keyframes")}
+_BATCH_FAILED_GROUPS = {"video": ("failed_shots",), "stills": ("failed_shots", "failed_keyframes")}
+# lane subcommand <-> request kind (contract section 11: `pool_runner videos|keyframes ... --batch-request`)
+LANE_SUBCOMMAND_KIND = {"videos": "video", "keyframes": "stills"}
+LANE_KIND_SUBCOMMAND = {v: k for k, v in LANE_SUBCOMMAND_KIND.items()}
 
 CUSTODY_NOT_SENT = "NOT_SENT_PROVEN"
 CUSTODY_RESULT = "RESULT"
@@ -217,10 +232,9 @@ def validate_lane_request(req: Mapping[str, Any], *, film_project: Path, job_dir
     """Muse-side half of the lane contract. Raises ``LaneRefusal``; returns the slots in request order."""
     if req.get("contract") != CONTRACT:
         raise LaneRefusal("REQUEST_INVALID", f"contract must be {CONTRACT!r}")
-    if req.get("kind") == "stills":
-        raise LaneRefusal("STILLS_LANE_NOT_IMPLEMENTED", "only kind=video batches are produced in this round")
-    if req.get("kind") != "video":
-        raise LaneRefusal("REQUEST_INVALID", "kind must be 'video'")
+    kind = req.get("kind")
+    if kind not in SLOTS_MAX:
+        raise LaneRefusal("REQUEST_INVALID", f"kind must be one of {sorted(SLOTS_MAX)}")
     for key in ("film_id", "wave_id", "batch_id", "muse_tag", "muse_commit", "runtime_manifest_sha256"):
         if not _nonempty_str(req.get(key)):
             raise LaneRefusal("REQUEST_INVALID", f"{key} must be a non-empty string")
@@ -238,8 +252,8 @@ def validate_lane_request(req: Mapping[str, Any], *, film_project: Path, job_dir
     slots = req.get("slots")
     if not isinstance(slots, list) or not slots:
         raise LaneRefusal("REQUEST_INVALID", "slots must be a non-empty list")
-    if len(slots) > VIDEO_SLOTS_MAX:
-        raise LaneRefusal("TOO_MANY_SLOTS", f"a video batch holds at most {VIDEO_SLOTS_MAX} slots")
+    if len(slots) > SLOTS_MAX[kind]:
+        raise LaneRefusal("TOO_MANY_SLOTS", f"a {kind} batch holds at most {SLOTS_MAX[kind]} slots")
     seen: Dict[str, set] = {k: set() for k in ("slot_id", "child_key", "request_id")}
     for i, slot in enumerate(slots):
         if not isinstance(slot, dict):
@@ -380,32 +394,80 @@ def uniform_children(slots: List[Mapping[str, Any]], custody: str, reason: str,
     return [_child(s, custody, reason, dict(evidence or {})) for s in slots]
 
 
-def _receipt_items(extract_dir: Path, batch_id: str) -> Tuple[Dict[str, List[Tuple[str, Dict[str, Any]]]],
-                                                             List[Tuple[str, Dict[str, Any]]], List[str]]:
-    """Returns (per-slot receipts by slot id [(kind, item)], failure records [(kind, item)], unreadable file names).
-    ``kind`` is 'slot' for a ``<slot_id>_receipt.json`` file and 'batch' for an item of a batch receipt."""
+def load_stills_inputs(job_dir: Path, slots: List[Mapping[str, Any]], batch_id: str
+                       ) -> Optional[Dict[str, Dict[str, Any]]]:
+    """``{slot_id: {prompt, aspect_ratio, refs: [Path]}}`` from the job dir's ``stills_inputs.json``, or None when it is
+    missing, unreadable, of another batch, lacks a slot, or a frozen reference is missing or no longer matches its
+    sha256. Read before any send: None means the batch is refused NOT_SENT."""
+    data = _load_json(Path(job_dir) / STILLS_INPUTS_NAME)
+    if not isinstance(data, dict) or data.get("batch_id") != batch_id or not isinstance(data.get("slots"), dict):
+        return None
+    out: Dict[str, Dict[str, Any]] = {}
+    for slot in slots:
+        e = data["slots"].get(slot["slot_id"])
+        if not isinstance(e, dict):
+            return None
+        prompt, aspect, refs, shas = e.get("prompt"), e.get("aspect_ratio"), e.get("refs"), e.get("ref_sha256")
+        if (not isinstance(prompt, str) or not prompt.strip() or not isinstance(aspect, str)
+                or not isinstance(refs, list) or not isinstance(shas, list) or len(refs) != len(shas)):
+            return None
+        paths: List[Path] = []
+        for ref, want in zip(refs, shas):
+            if not isinstance(ref, str) or not isinstance(want, str):
+                return None
+            path = Path(ref)
+            try:
+                if not path.is_file() or sha256_file(path) != want:
+                    return None
+            except OSError:
+                return None
+            paths.append(path)
+        out[slot["slot_id"]] = {"prompt": prompt, "aspect_ratio": aspect, "refs": paths}
+    return out
+
+
+def _output_files(folder: Path, exts: Tuple[str, ...]) -> List[Path]:
+    """Sorted output files (case-insensitive extension match) under ``folder``; [] when it is not a directory."""
+    if not folder.is_dir():
+        return []
+    return sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in exts)
+
+
+def _as_list(v: Any) -> List[Any]:
+    return v if isinstance(v, list) else []
+
+
+def _receipt_items(extract_dir: Path, batch_id: str, kind: str = "video") -> Tuple[Dict[str, List[Tuple[str, Dict[str, Any]]]],
+                                                             List[Tuple[str, Dict[str, Any]]], List[str], List[str]]:
+    """Returns (per-slot receipts by slot id [(kind, item)], failure records [(kind, item)], unreadable file names,
+    names of batch receipts whose top-level batch_id is another batch). The item kind is 'slot' for a
+    ``<slot_id>_receipt.json`` file and 'batch' for an item of a batch receipt."""
     by_slot: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
     failures: List[Tuple[str, Dict[str, Any]]] = []
     bad: List[str] = []
+    foreign: List[str] = []
     for jf in sorted(extract_dir.rglob("*receipt*.json")):
         data = _load_json(jf)
         if not isinstance(data, dict):
             bad.append(jf.name)
             continue
-        if jf.name == "batch_receipt.json" or isinstance(data.get("shots"), list):
-            for item in data.get("shots") or []:
+        # A batch receipt: the video one lists "shots"; a stills batch also has kf_receipt.json listing "keyframes".
+        if jf.name in BATCH_RECEIPT_NAMES[kind] or any(isinstance(data.get(g), list) for g in _BATCH_OK_GROUPS[kind]):
+            if data.get("batch_id") not in (None, batch_id):   # whatever its entries say, it is not this batch's receipt
+                foreign.append(jf.name)
+            for item in [i for g in _BATCH_OK_GROUPS[kind] for i in _as_list(data.get(g))]:
                 if isinstance(item, dict):
                     item = {"batch_id": data.get("batch_id"), **item}
                     key = str(item.get("slot_id") or Path(str(item.get("output_file") or "")).stem or "")
                     by_slot.setdefault(key, []).append(("batch", item))
-            for item in data.get("failed_shots") or []:
+            for item in [i for g in _BATCH_FAILED_GROUPS[kind] for i in _as_list(data.get(g))]:
                 if isinstance(item, dict):
                     failures.append(("batch", {"batch_id": data.get("batch_id"), **item}))
             continue
         stem = jf.stem[:-len("_receipt")] if jf.stem.endswith("_receipt") else jf.stem
         key = str(data.get("slot_id") or stem)
         by_slot.setdefault(key, []).append(("slot", data))
-    return by_slot, failures, bad
+    return by_slot, failures, bad, foreign
 
 
 def map_foreign_clips(slots: List[Mapping[str, Any]], clips: Mapping[str, List[Path]],
@@ -468,27 +530,32 @@ def map_foreign_clips(slots: List[Mapping[str, Any]], clips: Mapping[str, List[P
 
 
 def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id: str,
-                      shots_by_id: Optional[Mapping[str, Any]] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
+                      shots_by_id: Optional[Mapping[str, Any]] = None,
+                      kind: str = "video") -> Tuple[List[Dict[str, Any]], List[str]]:
     """Custody per slot from the files on disk. RESULT needs an exact receipt (batch_id, request_id, shot_id, slot_id)
-    and clip sha256 == receipt sha256. Returns (children, batch-level problems)."""
+    and clip sha256 == receipt sha256. ``kind`` picks the output folder and file types (video: verified_clips/*.mp4,
+    stills: keyframes/*.png|jpg|webp); the custody rules are the same. Returns (children, batch-level problems)."""
     batch_dir = Path(batch_dir)
-    extract_dir = batch_dir / "verified_clips"
+    extract_dir = batch_dir / OUTPUT_FOLDER[kind]
+    exts = OUTPUT_EXTS[kind]
     problems: List[str] = []
     slot_ids = {s["slot_id"] for s in slots}
 
     ok_list, excluded = BatchPackager.read_integrity_failed(batch_dir)
     excluded_stems = {Path(n).stem for n in excluded} | {n for n in excluded}
-    quarantined = {p.stem for p in (batch_dir / "integrity_failed").rglob("*.mp4")} \
-        if (batch_dir / "integrity_failed").is_dir() else set()
+    quarantined = {p.stem for p in _output_files(batch_dir / "integrity_failed", exts)}
     clips: Dict[str, List[Path]] = {}
-    if extract_dir.is_dir():
-        for p in sorted(extract_dir.rglob("*.mp4")):
-            clips.setdefault(p.stem, []).append(p)
-    receipts, failures, bad_receipts = _receipt_items(extract_dir, batch_id) if extract_dir.is_dir() else ({}, [], [])
+    for p in _output_files(extract_dir, exts):
+        clips.setdefault(p.stem, []).append(p)
+    receipts, failures, bad_receipts, foreign = (_receipt_items(extract_dir, batch_id, kind) if extract_dir.is_dir()
+                                                 else ({}, [], [], []))
 
     if not ok_list:
         problems.append(f"{INTEGRITY_FAILED_FILE} is unreadable: the whole batch is untrusted")
         return uniform_children(slots, CUSTODY_AMBIGUOUS, "INTEGRITY_LIST_UNREADABLE"), problems
+    if foreign:
+        problems.append("batch receipt(s) of another batch: " + ", ".join(foreign[:5]))
+        return uniform_children(slots, CUSTODY_AMBIGUOUS, "RECEIPT_CONFLICT"), problems
     mapped = map_foreign_clips(slots, clips, receipts, batch_id, excluded_stems | quarantined)
     mapped_stems = {p.stem for p in mapped.values()}
     unknown = sorted((set(clips) | set(receipts)) - slot_ids - excluded_stems - quarantined - mapped_stems)
@@ -526,7 +593,8 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
         item = slot_items[0] if slot_items else (batch_items[0] if batch_items else None)
         if item is not None and slot_items and batch_items:
             a, b = slot_items[0], batch_items[0]
-            if (a.get("request_id"), a.get("sha256")) != (b.get("request_id"), b.get("sha256")):
+            if ((a.get("request_id"), a.get("sha256")) != (b.get("request_id"), b.get("sha256"))
+                    or b.get("batch_id") != batch_id):   # a batch receipt of another batch contradicts the slot
                 out.append(_child(slot, CUSTODY_AMBIGUOUS, "RECEIPT_CONFLICT"))
                 continue
         if item is None and not paths:
@@ -580,7 +648,8 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
         if have != want:
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "SHA_MISMATCH", {"integrity": "INTEGRITY_FAILED"}))
             continue
-        ev = {**ev, "clip": str(paths[0]), "sha256": have, "bytes": paths[0].stat().st_size, **_probe(paths[0])}
+        ev = {**ev, "clip": str(paths[0]), "sha256": have, "bytes": paths[0].stat().st_size,
+              **(_probe(paths[0]) if kind == "video" else {})}
         out.append(_child(slot, CUSTODY_RESULT, "RESULT_RECEIVED", ev))
     return out, problems
 
@@ -662,6 +731,9 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
     batch_id = str(req.get("batch_id") or "")
     if not batch_id:
         raise LaneRefusal("RECLASSIFY_REQUEST_INVALID", "batch_request.json has no batch_id")
+    kind = req.get("kind") or "video"
+    if kind not in OUTPUT_FOLDER:
+        raise LaneRefusal("RECLASSIFY_REQUEST_INVALID", f"batch_request.json has an unknown kind {kind!r}")
     result_path = job_dir / LANE_RESULT_NAME
     batch_dir = job_dir / BATCHES_DIR / batch_id
 
@@ -701,7 +773,7 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
     try:
         # Re-read under the batch lock: a concurrent rejudge may have cleared a mark since the first read.
         old, ledger, marks = read_state()
-        children, problems = classify_children(slots, batch_dir, batch_id)
+        children, problems = classify_children(slots, batch_dir, batch_id, kind=kind)
         for i, c in enumerate(children):
             mark = marks.get(c["slot_id"])
             if mark:
@@ -958,8 +1030,11 @@ def lane_flag_problem(args: Any) -> Optional[str]:
         return "--max-accounts"
     if getattr(args, "takes", 1) not in (None, 1):
         return "--takes"
-    if getattr(args, "release_unconfirmed", False) or getattr(args, "release_unconfirmed_shot", None):
+    if (getattr(args, "release_unconfirmed", False) or getattr(args, "release_unconfirmed_shot", None)
+            or getattr(args, "release_unconfirmed_kf", None)):
         return "--release-unconfirmed"
+    if getattr(args, "include_setups", False) or getattr(args, "include_turnarounds", False):
+        return "--include-setups/--include-turnarounds"   # a stills lane sends exactly the request's slots
     if getattr(args, "clear_halt", False):
         return "--clear-halt"
     if getattr(args, "unconfirmed_ttl_min", None) is not None:
@@ -1122,6 +1197,10 @@ def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str
     try:
         req = load_request(Path(args.batch_request))
         slots = validate_lane_request(req, film_project=film, job_dir=job_dir, account_id=args.account)
+        want = LANE_SUBCOMMAND_KIND.get(getattr(args, "subcommand", None) or "videos")
+        if req.get("kind") != want:
+            raise LaneRefusal("LANE_KIND_MISMATCH", f"a kind={req.get('kind')!r} request needs the "
+                              f"{LANE_KIND_SUBCOMMAND.get(req.get('kind'), '?')!r} subcommand")
         ident = runtime_identity()
         check_runtime(req, ident)
     except LaneRefusal as r:

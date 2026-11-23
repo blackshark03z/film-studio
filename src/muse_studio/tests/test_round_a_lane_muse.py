@@ -41,6 +41,7 @@ from muse_studio.core import parallel_pool_engine as ppe
 from muse_studio.core import headless_muse_client as hmc
 from muse_studio.core import broker_bridge as bb
 orig = hmc.HeadlessMuseClient.generate_videos_batch
+orig_kf = hmc.HeadlessMuseClient.generate_keyframes_batch   # the stills lane (S5) sends through the keyframe path
 
 def touch(name, text="1"):
     if marker:
@@ -56,6 +57,10 @@ if "count_sends" in patches:
         touch("sent", kw.get("batch_id", ""))
         return await orig(self, **kw)
     hmc.HeadlessMuseClient.generate_videos_batch = counted
+    async def counted_kf(self, **kw):
+        touch("sent", kw.get("batch_id", ""))
+        return await orig_kf(self, **kw)
+    hmc.HeadlessMuseClient.generate_keyframes_batch = counted_kf
 if "drop_last" in patches or "swap_request_id" in patches or "wrong_sha" in patches or "unknown_slot" in patches or "drop_slot_receipt" in patches:
     async def tamper(self, **kw):
         res = await orig(self, **kw)
@@ -82,6 +87,15 @@ if "drop_last" in patches or "swap_request_id" in patches or "wrong_sha" in patc
             (out / "shot_99.mp4").write_bytes(b"x" * 4096)
         return res
     hmc.HeadlessMuseClient.generate_videos_batch = tamper
+if "tamper_stills_inputs" in patches:   # a frozen stills reference changes between the job-dir build and the send
+    _build = lp.build_job_dir
+    def _tampered_build(film, rf):
+        out = _build(film, rf)
+        req = json.loads(Path(rf).read_text(encoding="utf-8"))
+        si = json.loads((Path(film) / "jobs" / req["batch_id"] / "stills_inputs.json").read_text(encoding="utf-8"))
+        Path(next(iter(si["slots"].values()))["refs"][0]).write_bytes(b"not the frozen reference")
+        return out
+    lp.build_job_dir = _tampered_build
 if "mutate_design" in patches or "remove_shot" in patches:   # the film design changes WHILE the send is in flight
     async def mutated(self, **kw):
         mp = Path(os.environ["LANE_TEST_FILM"]) / "shots_manifest.json"
@@ -109,6 +123,7 @@ if "block" in patches:    # a CAPTCHA page right before Enter: trip_block publis
     async def blocked(self, **kw):
         raise hmc.trip_block("captcha page", kw["account_id"], kw.get("batch_id"))
     hmc.HeadlessMuseClient.generate_videos_batch = blocked
+    hmc.HeadlessMuseClient.generate_keyframes_batch = blocked
 if "lock_held" in patches:    # the machine halt-file lock stays held by someone else: every locked publication times out
     from muse_studio.core import send_halt as _sh
     def _held(info, timeout_s=None):
@@ -160,6 +175,13 @@ if "real_stub" in patches:   # a REAL (non-simulate) lane run with a stub Muse c
                 raise err
             return await orig(hmc.HeadlessMuseClient(self.am), account_id=account_id, shots=shots, batch_id=batch_id,
                               output_dir=output_dir, timeout_seconds=timeout_seconds, simulate=True)
+        async def generate_keyframes_batch(self, *, account_id, keyframes, batch_id, output_dir, timeout_seconds, simulate,
+                                           lease_guard=None, **kw):
+            if lease_guard is None or not lease_guard():
+                raise hmc.LeaseLostException("the lease guard refused")
+            touch("enter")
+            return await orig_kf(hmc.HeadlessMuseClient(self.am), account_id=account_id, keyframes=keyframes,
+                                 batch_id=batch_id, output_dir=output_dir, timeout_seconds=timeout_seconds, simulate=True)
     async def _no_kw(self, *, account_id, shots, batch_id, output_dir, timeout_seconds, simulate):
         touch("enter")
     if os.environ.get("LANE_TEST_STUB") == "no_kw":
@@ -365,7 +387,7 @@ def test_a_request_exact_slots_validation(env: Env) -> None:
     req = make_request(env.film)
     ok = lp.validate_lane_request(req, film_project=env.film, job_dir=env.job_dir(req), account_id=ACCOUNT)
     assert [s["slot_id"] for s in ok] == [s["slot_id"] for s in req["slots"]]
-    for bad, code in (({"slots": []}, "REQUEST_INVALID"), ({"kind": "stills"}, "STILLS_LANE_NOT_IMPLEMENTED"),
+    for bad, code in (({"slots": []}, "REQUEST_INVALID"), ({"kind": "reels"}, "REQUEST_INVALID"),
                       ({"account_id": "acc_other"}, "ACCOUNT_MISMATCH"), ({"batch_id": "zzz"}, "BATCH_ID_MISMATCH"),
                       ({"contract": "afp-muse-lane/2"}, "REQUEST_INVALID")):
         with pytest.raises(lp.LaneRefusal) as exc:
@@ -375,6 +397,10 @@ def test_a_request_exact_slots_validation(env: Env) -> None:
                               "shot_id": f"S{i:03d}"} for i in range(7)]}
     with pytest.raises(lp.LaneRefusal) as exc:
         lp.validate_lane_request(seven, film_project=env.film, job_dir=env.job_dir(req), account_id=ACCOUNT)
+    assert exc.value.code == "TOO_MANY_SLOTS"
+    five_stills = {**seven, "kind": "stills", "slots": seven["slots"][:5]}  # a stills batch holds at most 4
+    with pytest.raises(lp.LaneRefusal) as exc:
+        lp.validate_lane_request(five_stills, film_project=env.film, job_dir=env.job_dir(req), account_id=ACCOUNT)
     assert exc.value.code == "TOO_MANY_SLOTS"
 
 
