@@ -55,7 +55,7 @@ def _unpack(kind: str, batch_id: str, batch_dir: Path, result_zip: Path, slots: 
 
 async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional[str] = None,
                       wait_seconds: float = 60.0, project_dir: Optional[Path] = None,
-                      now: Optional[float] = None) -> Dict[str, Any]:
+                      now: Optional[float] = None, discover: bool = False, max_chats: int = 40) -> Dict[str, Any]:
     """Fetch a late result for one FAILED / SUBMITTED_NO_RESULT lane job. Returns ``{"status": CODE, ...}``:
 
     RECOVERED       result zip on disk, unpacked, lane_result.json recomputed (``reclassify`` keys included)
@@ -105,16 +105,23 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
         chat_url, source = str(receipt.get("chat_url") or ""), "dispatch_receipt"
     muse_url = getattr(client, "muse_url", "")
 
+    discovery: Dict[str, Any] = {}
     if result_zip.is_file() and zipfile.is_zipfile(result_zip):
         # Already on disk (an earlier recovery, or the Owner saved it from the chat): never download again.
         source = "existing_file" if not chat_url else source
     else:
-        if not chat_url:
-            return _out("NO_CHAT_URL", "no chat URL recorded; find the chat (Owner-reconcile) and pass --chat-url")
-        if not safe_chat_url(chat_url, muse_url):
+        if chat_url and not safe_chat_url(chat_url, muse_url):
             return _out("BAD_CHAT_URL", "the chat URL is not a Muse chat URL on the configured host")
+        if not chat_url and not discover:
+            return _out("NO_CHAT_URL", "no chat URL recorded; pass --chat-url, or --discover to search the account's "
+                                       "recent chats for the result")
         try:
-            got = await client.recover_result_zip(account_id, chat_url, result_zip, wait_seconds=wait_seconds)
+            if chat_url:
+                got = await client.recover_result_zip(account_id, chat_url, result_zip, wait_seconds=wait_seconds)
+            else:
+                discovery = await client.discover_result_zip(account_id, result_zip, max_chats=max_chats)
+                got = discovery.get("path")
+                chat_url, source = str(discovery.get("chat_url") or ""), "discovered"
         except BlockedException as exc:
             send_halt.record_block(project_dir, send_halt.halt_info(exc, account_id, batch_id),
                                    getattr(client, "account_manager", None), simulate=False)
@@ -124,7 +131,9 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
         except NeedsLoginException as exc:
             return _out("NEEDS_LOGIN", str(exc)[:200])
         if got is None:
-            return _out("NO_RESULT", f"no {zip_name} in the chat; the lease stays held", chat_url_source=source)
+            extra = {"candidates": discovery.get("candidates"), "scanned": discovery.get("scanned")} if discovery else {}
+            return _out("NO_RESULT", f"no {zip_name} in the {'recent chats' if discovery else 'chat'}; the lease "
+                                     "stays held", chat_url_source="discovery" if discovery else source, **extra)
         result_zip = Path(got)
 
     try:

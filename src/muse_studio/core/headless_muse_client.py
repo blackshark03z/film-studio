@@ -9,6 +9,7 @@ trên từng profile tài khoản để:
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import time
@@ -58,6 +59,34 @@ def safe_chat_url(url: Any, muse_url: str) -> str:
     if path.rstrip("/") in ("", (base.path or "").rstrip("/")):
         return ""
     return urlunsplit((got.scheme, got.netloc, path, "", ""))
+
+
+# Muse chat discovery (L47): anchors on the page, and the sidebar scroll that lazily loads older chats. Read-only.
+COLLECT_LINKS_JS = "Array.from(document.querySelectorAll('a[href]')).map(a => a.href)"
+SCROLL_SIDEBAR_JS = (
+    "(() => { const els = Array.from(document.querySelectorAll('nav, aside, [role=navigation]')); "
+    "els.forEach(e => { e.scrollTop = e.scrollHeight; "
+    "e.querySelectorAll('*').forEach(c => { if (c.scrollHeight > c.clientHeight + 20) c.scrollTop = c.scrollHeight; }); }); "
+    "return els.length; })()"
+)
+_NON_CHAT_SEGMENTS = frozenset({
+    "settings", "setting", "pricing", "plans", "billing", "account", "login", "logout", "signin", "signup", "auth",
+    "docs", "help", "support", "terms", "privacy", "legal", "blog", "about", "download", "downloads", "api",
+})
+
+
+def _is_chat_path(url: str, muse_url: str) -> bool:
+    """A sidebar link worth opening as a chat: a non-root path whose first segment is not a known site page."""
+    from urllib.parse import urlsplit
+    try:
+        path = urlsplit(url).path
+        base = urlsplit(muse_url).path.rstrip("/")
+    except Exception:
+        return False
+    if base and path.startswith(base + "/"):
+        path = path[len(base):]
+    segs = [x for x in path.split("/") if x]
+    return bool(segs) and segs[0].lower() not in _NON_CHAT_SEGMENTS
 
 
 def write_dispatch_receipt(directory: Path, receipt: Dict[str, Any]) -> bool:
@@ -678,22 +707,12 @@ class HeadlessMuseClient:
             raise
         return expected_result_zip
 
-    async def recover_result_zip(
-        self,
-        account_id: str,
-        chat_url: str,
-        expected_result_zip: Path,
-        wait_seconds: float = 60.0,
-        profile_owner_check: Optional[Callable[[], bool]] = None,
-    ) -> Optional[Path]:
-        """Late-result recovery (L47): reopen an already-sent chat and download `<batch>_result.zip` if Muse posted it.
+    @contextlib.asynccontextmanager
+    async def _readonly_session(self, account_id: str, profile_owner_check: Optional[Callable[[], bool]] = None):
+        """Read-only headless session on the account's own profile (L47 recovery / discovery). Yields a page.
 
-        Read-only on Muse: never attaches a file, never types, never presses Enter, never logs in (a lapsed session
-        raises NeedsLoginException). A challenge page trips the machine-wide halt (BlockedException). Returns the zip
-        path, or None when the chat holds no result card (yet)."""
-        url = safe_chat_url(chat_url, self.muse_url)
-        if not url:
-            raise GenerationFailedException("recover: chat URL is not a Muse chat URL on the configured host")
+        Never logs in (a lapsed session raises NeedsLoginException), never uploads or types. Holds the account's
+        profile lock for the whole session and closes the browser on the way out."""
         raise_if_halted(account_id)
         lock = self._get_lock(account_id)
         async with lock:
@@ -705,8 +724,6 @@ class HeadlessMuseClient:
                 raise NeedsLoginException(f"NEEDS_LOGIN: account {account_id} is not READY; recovery never logs in")
             profile_dir = self.account_manager.get_profile_dir(account_id)
             proxy_cfg = self.account_manager.parse_proxy(acc.get("proxy"))
-            expected_result_zip = Path(expected_result_zip)
-            expected_result_zip.parent.mkdir(parents=True, exist_ok=True)
             # Warm sessions hold a different chat: evict so this one is opened cleanly.
             await self._evict_warm_session(account_id)
             pw: Any = None
@@ -731,24 +748,7 @@ class HeadlessMuseClient:
                         except Exception:
                             pass
                 page = context.pages[0] if context.pages else await context.new_page()
-                await page.goto(url, timeout=45000, wait_until="domcontentloaded")
-                await asyncio.sleep(2.0)
-                await self._check_page_errors(page, account_id)
-                if not await self._is_chat_ready(page):
-                    raise NeedsLoginException(
-                        f"NEEDS_LOGIN: session of {account_id} expired; recovery never logs in")
-                if safe_chat_url(page.url, self.muse_url) != url:
-                    return None  # redirected away from the recorded chat: it is gone or belongs elsewhere
-                start_t = time.time()
-                while True:
-                    await self._check_page_errors(page, account_id)
-                    card = await self._find_attachment_card(page, expected_result_zip.name)
-                    if card is not None:
-                        return await self._download_from_card(page, card, expected_result_zip,
-                                                              expected_result_zip.name, account_id)
-                    if time.time() - start_t >= wait_seconds:
-                        return None
-                    await asyncio.sleep(2.5)
+                yield page
             finally:
                 if context is not None:
                     try:
@@ -760,6 +760,122 @@ class HeadlessMuseClient:
                         await pw.stop()
                     except Exception:
                         pass
+
+    async def recover_result_zip(
+        self,
+        account_id: str,
+        chat_url: str,
+        expected_result_zip: Path,
+        wait_seconds: float = 60.0,
+        profile_owner_check: Optional[Callable[[], bool]] = None,
+    ) -> Optional[Path]:
+        """Late-result recovery (L47): reopen an already-sent chat and download `<batch>_result.zip` if Muse posted it.
+
+        Read-only on Muse: never attaches a file, never types, never presses Enter, never logs in (a lapsed session
+        raises NeedsLoginException). A challenge page trips the machine-wide halt (BlockedException). Returns the zip
+        path, or None when the chat holds no result card (yet)."""
+        url = safe_chat_url(chat_url, self.muse_url)
+        if not url:
+            raise GenerationFailedException("recover: chat URL is not a Muse chat URL on the configured host")
+        expected_result_zip = Path(expected_result_zip)
+        expected_result_zip.parent.mkdir(parents=True, exist_ok=True)
+        async with self._readonly_session(account_id, profile_owner_check) as page:
+            await page.goto(url, timeout=45000, wait_until="domcontentloaded")
+            await asyncio.sleep(2.0)
+            await self._check_page_errors(page, account_id)
+            if not await self._is_chat_ready(page):
+                raise NeedsLoginException(
+                    f"NEEDS_LOGIN: session of {account_id} expired; recovery never logs in")
+            if safe_chat_url(page.url, self.muse_url) != url:
+                return None  # redirected away from the recorded chat: it is gone or belongs elsewhere
+            start_t = time.time()
+            while True:
+                await self._check_page_errors(page, account_id)
+                card = await self._find_attachment_card(page, expected_result_zip.name)
+                if card is not None:
+                    return await self._download_from_card(page, card, expected_result_zip,
+                                                          expected_result_zip.name, account_id)
+                if time.time() - start_t >= wait_seconds:
+                    return None
+                await asyncio.sleep(2.5)
+
+    async def collect_chat_links(self, page: Page, limit: int) -> List[str]:
+        """Chat URLs listed on the Muse home page / sidebar, most recent first (as the page orders them), filtered
+        through `safe_chat_url` (same host, non-root path, no query) and `_is_chat_path`, de-duplicated, at most
+        `limit`. Read-only: it only scrolls the sidebar to load more entries."""
+        found: List[str] = []
+        seen = set()
+        for round_i in range(4):  # a few scroll rounds for lazily loaded sidebars; stops as soon as nothing new shows up
+            try:
+                hrefs = await page.evaluate(COLLECT_LINKS_JS)
+            except Exception:
+                hrefs = []
+            before = len(found)
+            for raw in hrefs or []:
+                url = safe_chat_url(raw, self.muse_url)
+                if url and url not in seen and _is_chat_path(url, self.muse_url):
+                    seen.add(url)
+                    found.append(url)
+            if len(found) >= limit or (round_i > 0 and len(found) == before):
+                break
+            try:
+                await page.evaluate(SCROLL_SIDEBAR_JS)
+            except Exception:
+                break
+            await asyncio.sleep(1.0)
+        return found[:limit]
+
+    async def discover_result_zip(
+        self,
+        account_id: str,
+        expected_result_zip: Path,
+        *,
+        max_chats: int = 40,
+        pause_s: float = 2.5,
+        per_chat_wait_s: float = 6.0,
+        profile_owner_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """Late-result discovery (L47): the batch has no receipt and no chat URL. List the account's recent Muse
+        chats and open them one at a time (newest first, at most `max_chats`, `pause_s` apart) until one holds the
+        `<batch>_result.zip` card, then download it. Same read-only rules as `recover_result_zip`.
+
+        Returns {"path": Path | None, "chat_url": str, "candidates": int, "scanned": int}. A challenge page trips the
+        machine-wide halt (BlockedException) and ends the scan at once."""
+        expected_result_zip = Path(expected_result_zip)
+        expected_result_zip.parent.mkdir(parents=True, exist_ok=True)
+        async with self._readonly_session(account_id, profile_owner_check) as page:
+            await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
+            await asyncio.sleep(3.0)
+            await self._check_page_errors(page, account_id)
+            if not await self._is_chat_ready(page):
+                raise NeedsLoginException(
+                    f"NEEDS_LOGIN: session of {account_id} expired; discovery never logs in")
+            links = await self.collect_chat_links(page, max_chats)
+            out: Dict[str, Any] = {"path": None, "chat_url": "", "candidates": len(links), "scanned": 0}
+            for url in links:
+                raise_if_halted(account_id)
+                if out["scanned"]:
+                    await asyncio.sleep(pause_s)
+                out["scanned"] += 1
+                await page.goto(url, timeout=45000, wait_until="domcontentloaded")
+                await asyncio.sleep(2.0)
+                await self._check_page_errors(page, account_id)
+                if safe_chat_url(page.url, self.muse_url) != url:
+                    continue  # redirected away: not a chat of this account
+                card = await self._find_attachment_card(page, expected_result_zip.name)
+                waited = 0.0
+                while card is None and waited < per_chat_wait_s:  # cards of a long chat render a moment after load
+                    await asyncio.sleep(2.0)
+                    waited += 2.0
+                    await self._check_page_errors(page, account_id)
+                    card = await self._find_attachment_card(page, expected_result_zip.name)
+                if card is None:
+                    continue
+                out["path"] = await self._download_from_card(page, card, expected_result_zip,
+                                                             expected_result_zip.name, account_id)
+                out["chat_url"] = url
+                return out
+            return out
 
     async def generate_keyframes_batch(
         self,

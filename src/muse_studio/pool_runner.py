@@ -184,6 +184,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rr.add_argument("--chat-url", default=None,
                       help="Muse chat URL found by the operator (only when the dispatch receipt has none)")
     p_rr.add_argument("--wait-s", type=float, default=60.0, help="How long to wait for the result card (s)")
+    p_rr.add_argument("--discover", action="store_true",
+                      help="No receipt and no chat URL: list the account's recent Muse chats (read-only) and open them "
+                           "newest first until one holds <batch>_result.zip; no result keeps the lease held")
+    p_rr.add_argument("--max-chats", type=int, default=40, help="With --discover: most chats to open (default 40)")
     _add_common_pool_args(p_rr)
 
     p_rj = sub.add_parser(
@@ -298,7 +302,9 @@ def _main_recover_result(args: argparse.Namespace) -> int:
     job_dir = Path(args.job_dir)
     project_dir = job_dir.resolve().parent.parent if job_dir.resolve().parent.name == "jobs" else None
     out = asyncio.run(late_result.recover_job(job_dir, client, chat_url_override=args.chat_url,
-                                              wait_seconds=args.wait_s, project_dir=project_dir))
+                                              wait_seconds=args.wait_s, project_dir=project_dir,
+                                              discover=bool(getattr(args, "discover", False)),
+                                              max_chats=max(1, int(getattr(args, "max_chats", 40) or 40))))
     print(json.dumps(out, indent=2, ensure_ascii=False, default=str))
     return {"RECOVERED": 0, "NO_RESULT": 3, "BLOCKED": HALTED_EXIT_CODE, "HALTED": HALTED_EXIT_CODE}.get(
         out.get("status"), 1)
