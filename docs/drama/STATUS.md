@@ -1,3 +1,23 @@
+# 2026-11-23 — farmer25 handoff (run session local_d37dd8e2, after 2nd auto-compact): bible + chapter split done
+
+- Goal: farmer script (58.5 min, 1496 cues) condensed to ~25 min / ~280 shots, made end to end through the Muse lane
+  (tag -12+), every stage timed in `projects/farmer25/TIMINGS.jsonl`, ranked `BOTTLENECKS.md`.
+- Done: whole source read; 10-chapter split (`projects/farmer25/chapters.txt`; CH06 training and CH07 fight night split
+  because keyframe_composer reads only chapter wardrobe keys); `story_bible.json` (13 characters, 13 locations,
+  14 props; no race words in looks, skin tone instead; slurs/comments implied, never shown or voiced).
+  Full plan + chapter table: `projects/farmer25/HANDOFF.md` (copy `FARMER25_HANDOFF.md` in the coordinator notes folder).
+- Decisions: audio `native_drama` (hybrid_narrated uses edge-tts with unclear rights); narrator moralizing/CTA cut,
+  epilogue keeps cues 1466-1467 and 1495-1496 for the SRT tail gate; adapted SRT goes to `...armerinal\` via
+  `cli export-srt projects/farmer25 --out-dir`.
+- Open defect (P1): `projects/p1_farmer_demo` bible has Andre "white American man"; the source says "Black farmer"
+  (cue 129) and the plot is race-based (cues 831, 894, 1069, 1082, 1266); P1 cold-open ring is an outdoor fair ring in
+  flannel, the source is a converted livestock barn arena, barefoot in cut-off jeans and a white tee. Cause: bible
+  built from cues 1-51 only. Proposed check: bible look words from a whole-source grep. farmer25 does not reuse P1's
+  Andre anchors.
+- Next: chapter beats (preprod-fast `cli preprod` if on main, else 10 parallel subagents) -> merge `beats.json` ->
+  srt-audit + compile -> treatment -> adapt `_lane/` scripts -> keyframes per chapter -> video waves (takes 3).
+- No sends yet; no shared code changed.
+
 # 2026-11-23 — Coordinator handoff (many compacts): farmer25 real run + 3 parallel speed tracks
 
 - Owner goals: (a) 25-min film; pre-production must take ≤ 10-20 min, with the LLM work done by Claude Code subagents (no API
