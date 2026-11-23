@@ -19,11 +19,14 @@ logger = logging.getLogger(__name__)
 # Playwright's default headless Chromium is the separate headless-shell binary; headed/channel launches use chrome.exe.
 _BROWSER_EXES = frozenset({"chrome.exe", "chrome-headless-shell.exe"})
 
-_PS_LIST = (
-    "Get-CimInstance Win32_Process | ForEach-Object { "
-    "'{0}`t{1}`t{2}`t{3}' -f $_.ProcessId, $_.ParentProcessId, $_.Name, "
-    "(($_.CommandLine -replace '[\\r\\n\\t]+', ' ')) }"
+# One tab-separated row per process. Fields are joined with [char]9 (a real TAB): inside a single-quoted PowerShell
+# string a backtick escape such as `t stays literal, so it must not be used here.
+_PS_ROW = (
+    "ForEach-Object { @($_.ProcessId, $_.ParentProcessId, $_.Name, "
+    "(([string]$_.CommandLine) -replace '[\\r\\n\\t]+', ' ')) -join [char]9 }"
 )
+# UTF-8 stdout so non-ASCII profile paths decode exactly (the default is the console code page).
+_PS_LIST = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process | " + _PS_ROW
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,21 @@ def extract_user_data_dir(cmdline: str) -> Optional[str]:
     return value.strip() or None
 
 
+def parse_process_rows(text: str) -> List[ProcInfo]:
+    """Parse `_PS_ROW` output: `pid<TAB>ppid<TAB>name<TAB>cmdline` per line; malformed lines are skipped."""
+    out: List[ProcInfo] = []
+    for line in (text or "").splitlines():
+        parts = line.rstrip("\r\n").split("\t", 3)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        out.append(ProcInfo(pid=pid, ppid=ppid, name=parts[2], cmdline=parts[3] if len(parts) > 3 else ""))
+    return out
+
+
 def list_processes() -> List[ProcInfo]:
     """Snapshot of running processes (Windows only; read-only). Any failure -> []."""
     if sys.platform != "win32":
@@ -74,17 +92,7 @@ def list_processes() -> List[ProcInfo]:
         )
         if proc.returncode != 0:
             return []
-        out: List[ProcInfo] = []
-        for line in proc.stdout.splitlines():
-            parts = line.rstrip("\r\n").split("\t", 3)
-            if len(parts) < 3:
-                continue
-            try:
-                pid, ppid = int(parts[0]), int(parts[1])
-            except ValueError:
-                continue
-            out.append(ProcInfo(pid=pid, ppid=ppid, name=parts[2], cmdline=parts[3] if len(parts) > 3 else ""))
-        return out
+        return parse_process_rows(proc.stdout)
     except Exception:
         return []
 

@@ -412,17 +412,17 @@ class ParallelPoolEngine:
         return True
 
     def _may_hold_profile_lease(self) -> bool:
-        """Whether this run can hold any profile lease at all (lane-mode account or a writable LaneContext). Without
-        one, no orphan-cleanup callback is passed to the client."""
-        return self._lane_mode_account is not None or (self.lane is not None and not self.lane.read_only)
+        """Whether orphan cleanup can ever be authorized in this run: only with a writable LaneContext, whose `owns()`
+        re-reads the lease registry at call time. Broker lane mode never qualifies: the broker has no non-consuming
+        "still held" check (its gate is one-shot, reserved for the pre-Enter step) and the requested account alone
+        does not prove a live lease. Without it, no cleanup callback is passed to the client."""
+        return self._lane_mode_account is None and self.lane is not None and not self.lane.read_only
 
     def _holds_profile_lease(self, account_id: str) -> bool:
-        """True only when this process holds the account's lease: the broker-leased lane-mode account, or a live
-        LaneContext lease (not read-only). Simulated ids and no-lane runs never qualify (no cleanup without a lease)."""
-        if account_id in self._sim_dispatch_ids:
+        """True only when a writable LaneContext confirms, at call time, that this lane holds the account's lease.
+        Broker lane mode, simulated ids, read-only and no-lane runs never qualify (no cleanup without a live lease)."""
+        if account_id in self._sim_dispatch_ids or self._lane_mode_account is not None:
             return False
-        if self._lane_mode_account is not None:
-            return account_id == self._lane_mode_account
         if self.lane is not None and not self.lane.read_only:
             return bool(self.lane.owns(account_id))
         return False

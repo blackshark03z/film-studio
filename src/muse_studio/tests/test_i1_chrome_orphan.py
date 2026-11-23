@@ -265,10 +265,30 @@ class _Lane:
         return account_id in self.owned
 
 
-def test_holds_lease_lane_mode_account_match_and_mismatch():
+def test_broker_lane_mode_never_authorizes_cleanup():
+    # The requested account alone is no proof of a live broker lease (stale lane): never clean up in lane mode.
     eng = _engine(lane_mode_account="acc_a")
-    assert eng._holds_profile_lease("acc_a") is True
+    assert eng._holds_profile_lease("acc_a") is False
     assert eng._holds_profile_lease("acc_b") is False
+    assert eng._may_hold_profile_lease() is False
+    # Even with a writable LaneContext alongside, broker lane mode wins.
+    eng2 = _engine(lane=_Lane(["acc_a"]), lane_mode_account="acc_a")
+    assert eng2._holds_profile_lease("acc_a") is False
+    assert eng2._may_hold_profile_lease() is False
+
+
+def test_may_hold_lease_only_writable_lane_context():
+    assert _engine()._may_hold_profile_lease() is False
+    assert _engine(lane=_Lane(["acc_a"], read_only=True))._may_hold_profile_lease() is False
+    assert _engine(lane=_Lane(["acc_a"]))._may_hold_profile_lease() is True
+
+
+def test_owning_lane_is_rechecked_on_every_call():
+    lane = _Lane(["acc_a"])
+    eng = _engine(lane=lane)
+    assert eng._holds_profile_lease("acc_a") is True
+    lane.owned.discard("acc_a")  # lease lost / taken over by another lane
+    assert eng._holds_profile_lease("acc_a") is False
 
 
 def test_holds_lease_sim_id_never_qualifies():
@@ -288,3 +308,41 @@ def test_holds_lease_owning_lane_true_other_false():
     eng = _engine(lane=_Lane(["acc_a"]))
     assert eng._holds_profile_lease("acc_a") is True
     assert eng._holds_profile_lease("acc_b") is False
+
+
+# ---- process-table parsing ----------------------------------------------------------------------------------------
+
+def test_parse_process_rows_real_tabs():
+    text = ("10\t1\tchrome-headless-shell.exe\tx --user-data-dir=D:\\p\\acc_a --headless\r\n"
+            "11\t10\tchrome.exe\t\r\nbad line\nx\ty\tz\n12\t3\n")
+    rows = cog.parse_process_rows(text)
+    assert [(r.pid, r.ppid, r.name) for r in rows] == [(10, 1, "chrome-headless-shell.exe"), (11, 10, "chrome.exe")]
+    assert rows[0].cmdline.endswith("--headless") and rows[1].cmdline == ""
+
+
+def test_parse_process_rows_rejects_literal_backtick_t():
+    # The old single-quoted PowerShell format emitted a literal "`t": such rows must not parse as fields.
+    assert cog.parse_process_rows("10`t1`tchrome.exe`tcmd") == []
+
+
+def test_ps_list_does_not_use_backtick_escapes():
+    assert "`t" not in cog._PS_LIST and "[char]9" in cog._PS_LIST
+
+
+@pytest.mark.skipif(not __import__("shutil").which("powershell"), reason="needs Windows PowerShell")
+def test_ps_row_emits_real_tabs_on_synthetic_objects():
+    # Runs only the row formatter on fake objects (no Get-CimInstance, no real process listed).
+    import subprocess
+    script = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+              "@([pscustomobject]@{ProcessId=42; ParentProcessId=7; Name='chrome-headless-shell.exe'; "
+              "CommandLine=('a --user-data-dir=D:\\x\\acc_' + [char]0x1EA1 + [char]13 + [char]10 + 'b' + [char]9 + 'c')}, "
+              "[pscustomobject]@{ProcessId=43; ParentProcessId=42; Name='chrome.exe'; CommandLine=$null}) | "
+              + cog._PS_ROW)
+    proc = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=60, stdin=subprocess.DEVNULL)
+    assert proc.returncode == 0, proc.stderr[-400:]
+    rows = cog.parse_process_rows(proc.stdout)
+    assert [(r.pid, r.ppid, r.name) for r in rows] == [(42, 7, "chrome-headless-shell.exe"), (43, 42, "chrome.exe")]
+    assert rows[0].cmdline == "a --user-data-dir=D:\\x\\acc_\u1ea1 b c"
+    assert extract_user_data_dir(rows[0].cmdline) == "D:\\x\\acc_\u1ea1"
+    assert rows[1].cmdline == ""
