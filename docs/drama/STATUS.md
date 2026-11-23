@@ -53,6 +53,10 @@
   435M (pre-migration copy incl. old browser profiles), _archive_scripts, _backups, Default, docs/evidence/v50; and
   pruned 3 GiB unreachable loose blobs (git prune/gc --prune=now). After: fsck clean, no untracked/ignored files,
   main/docs/pilot branches = origin; D:\Muse 13G -> 3.5G; D: 6.1 -> 15 GB free.
+- Owner asked: blackshark03z/Muse kept, now PAUSED. main 025eb8a adds the final verification report
+  (docs/research/Bao-cao-tong-hop-kiem-chung-Muse-FINAL.md, secret scan 0 hits), README.md pause notice and a
+  PAUSED banner atop CLAUDE.md/AGENTS.md; GitHub description starts "[PAUSED 2026-11-23]". Not archived (archive
+  would make it read-only; unarchive is one click if the Owner wants it). Develop Muse code only in this repo.
 
 # 2026-11-23 (late night) — Round B done: B7a + B7 closed, tag -5 built, merged (Owner asleep, autonomous)
 
