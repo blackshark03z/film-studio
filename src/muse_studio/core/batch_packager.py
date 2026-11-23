@@ -25,12 +25,28 @@ T0_TARGET_SIZES: Dict[str, Tuple[int, int]] = {"16:9": (1280, 720), "9:16": (720
 T0_MAX_ASPECT_DEVIATION = 0.01
 # 8-bit modes only: Pillow's convert("RGB") clamps 16-bit/float data instead of scaling it.
 T0_ACCEPTED_MODES = {"RGB", "RGBA", "L", "LA", "P", "PA"}
-# Keyframe reference images are re-encoded above this size: handoffs of ~30 MB (12 refs of ~2.7 MB PNG) never
-# returned a result on Muse (P1 k1-k3, kv1-kv3, 2026-11-23) while <= 8 MB handoffs did. A reference only anchors
-# identity / set, so a 1536 px JPEG keeps what the model uses.
+# Reference images (keyframe and video handoffs) are re-encoded above this size: handoffs of ~30-41 MB never
+# returned a result on Muse (P1 keyframes k1-k3, kv1-kv3 and video batches dd79a0dd7dc1, 4c05690f085d,
+# 9428125c72e4, 2026-11-23; the Muse agent reported the file missing from user files) while <= 8.3 MB handoffs did.
+# A reference only anchors identity / set, so a 1536 px JPEG keeps what the model uses.
 REF_MAX_BYTES = 1_000_000
 REF_MAX_SIDE = 1536
 REF_JPEG_QUALITY = 90
+# Hard ceiling for any handoff zip. Above it the batch is refused before an account is touched (it would hold a
+# lease for the full result timeout and come back empty). Split the batch or shrink its inputs instead.
+MAX_HANDOFF_BYTES = 16_000_000
+
+
+class HandoffTooLargeError(ValueError):
+    """HANDOFF_TOO_LARGE: the packed handoff exceeds MAX_HANDOFF_BYTES; nothing was written or sent."""
+
+
+def _check_handoff_size(zip_name: str, data: bytes) -> None:
+    if len(data) > MAX_HANDOFF_BYTES:
+        raise HandoffTooLargeError(
+            f"HANDOFF_TOO_LARGE: {zip_name} is {len(data):,} bytes (limit {MAX_HANDOFF_BYTES:,}); "
+            f"split the batch or shrink its images. Nothing was sent."
+        )
 
 
 def _shrink_reference(path: Path) -> Tuple[bytes, str]:
@@ -258,11 +274,11 @@ class BatchPackager:
                 for r_idx, r_path in enumerate(shot.extra_refs or [], start=1):
                     rp = Path(r_path)
                     if rp.exists():
-                        r_bytes = rp.read_bytes()
-                        arc_ref = f"{folder}/assets/ref_{r_idx:02d}{rp.suffix or '.png'}"
+                        r_bytes, r_suffix = _shrink_reference(rp)
+                        arc_ref = f"{folder}/assets/ref_{r_idx:02d}{r_suffix}"
                         zf.writestr(arc_ref, r_bytes)
                         extra_ref_entries.append({
-                            "path": f"assets/ref_{r_idx:02d}{rp.suffix or '.png'}",
+                            "path": f"assets/ref_{r_idx:02d}{r_suffix}",
                             "sha256": compute_sha256(r_bytes)
                         })
 
@@ -360,6 +376,7 @@ class BatchPackager:
             )
             zf.writestr("relay_batch.txt", relay_txt.encode("utf-8"))
 
+        _check_handoff_size(zip_path.name, zip_buffer.getvalue())
         zip_path.write_bytes(zip_buffer.getvalue())
 
         relay_message = (
@@ -379,6 +396,18 @@ class BatchPackager:
             json.dumps(manifest_data, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         return zip_path, relay_message
+
+    @staticmethod
+    def preflight_handoff(batch_id: str, items: List[Any], kind: str = "video") -> None:
+        """Pack the handoff into a throwaway directory and discard it. Raises exactly what the real packing would
+        (HandoffTooLargeError, a missing or unusable input), so a caller can refuse a batch BEFORE it touches an
+        account, a lease or a ledger. Packing is deterministic for the same inputs."""
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="afp_preflight_") as tmp:
+            if kind == "video":
+                BatchPackager.create_batch_handoff(batch_id, items, Path(tmp))
+            else:
+                BatchPackager.create_keyframe_handoff(batch_id, items, Path(tmp))
 
     @staticmethod
     def create_keyframe_handoff(
@@ -466,6 +495,7 @@ class BatchPackager:
             }
             zf.writestr("kf_manifest.json", json.dumps(manifest_data, indent=2, ensure_ascii=False).encode("utf-8"))
 
+        _check_handoff_size(zip_path.name, zip_buffer.getvalue())
         zip_path.write_bytes(zip_buffer.getvalue())
 
         if lane_mode:

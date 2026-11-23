@@ -42,6 +42,18 @@ def _mark_submitted(exc: BaseException) -> None:
 
 DISPATCH_RECEIPT_NAME = "dispatch_receipt.json"
 
+# Wait between attaching the handoff and pressing Enter. The old 2 s + 1 s/MB (cap 60 s) sent 37-41 MB handoffs
+# before the upload finished: the Muse agent then reported the file missing from user files and no result ever came
+# (P1 video batches, 2026-11-23). Budget a slow uplink (~0.25 MB/s) instead; the packager caps handoffs at 16 MB.
+UPLOAD_SETTLE_BASE_S = 3.0
+UPLOAD_SETTLE_S_PER_MB = 4.0
+UPLOAD_SETTLE_MAX_S = 90.0
+
+
+def upload_settle_seconds(zip_bytes: int) -> float:
+    """Seconds to let an attached handoff upload before the message is sent."""
+    return min(UPLOAD_SETTLE_MAX_S, UPLOAD_SETTLE_BASE_S + UPLOAD_SETTLE_S_PER_MB * zip_bytes / 1_000_000)
+
 
 def safe_chat_url(url: Any, muse_url: str) -> str:
     """The Muse chat URL worth recording: same scheme + host as `muse_url`, a non-root path; query and fragment are
@@ -793,8 +805,7 @@ class HeadlessMuseClient:
                 # 1. Đính kèm file handoff ZIP
                 file_input = page.locator('input[type="file"]').first
                 await file_input.set_input_files(str(handoff_zip.resolve()))
-                # Let the upload finish before the message goes out: 2 s plus ~1 s per MB, capped at 60 s.
-                await asyncio.sleep(min(60.0, 2.0 + handoff_zip.stat().st_size / 1_000_000))
+                await asyncio.sleep(upload_settle_seconds(handoff_zip.stat().st_size))
 
                 # 2. Nhập relay message & gửi
                 box = page.locator('textarea[placeholder*="Message" i], textarea').first
