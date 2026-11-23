@@ -59,6 +59,7 @@
   (the L45 DESIGN_STALE guard refuses a hand-edited design_stills.json). Lanes run from a runtime tag, so the fix
   reaches farmer25 only through a new tag `studio-rt-20261124-17` (built + checked: commit b4b2643d, manifest sha256 04c87d8c...357af4); farmer25
   switches after chains A/B/C + 20 retry waves, re-plans unsent KFs and resends 45 RESEND ids as v2.
+- Disk event 2026-11-24 (L59): D: hit 100% during the farmer25 v2 resend (8 waves PREPARE ENOSPC, 4 NOT_SENT, no credit lost). Removed unused runtime tags 20261123-6..-14 and partial 20261124-15 (tree, .venv, .browsers; manifests kept): 16 GB free; tags -16/-17 kept, -17 re-checked ok. farmer25 resumes the 12 waves on -17 and may delete BATCHES_V2 of intake-done jobs. Backlog: tag retention (keep last 2) + LOW_DISK preflight.
 - Open: a positive "upload finished" signal from the Muse page (L55); keyword failure classification (Medium).
 - Tests: last full run 1137 passed (712 s). Commands: `PYTHONPATH=src python -m pytest -q` (background, ~12 min).
 
