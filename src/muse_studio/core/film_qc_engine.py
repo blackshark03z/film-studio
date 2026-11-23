@@ -1012,6 +1012,72 @@ class FilmQCEngine:
                 out_toks.append(tok)
         return " ".join(out_toks)
 
+    # Lines of <=3 words: one wrong letter is a 33-50% WER, so compare characters instead (P1 S07 "the bet" / "the bed").
+    SHORT_LINE_MAX_WORDS = 3
+    SHORT_LINE_MIN_SIMILARITY = 0.75
+
+    @staticmethod
+    def _short_tokens(text: str) -> List[str]:
+        """Lowercase and strip punctuation (apostrophes dropped, so "don't" stays one word)."""
+        s = (text or "").lower().replace("'", "").replace("’", "")
+        return [t for t in re.split(r"[^a-z0-9]+", s) if t]
+
+    @staticmethod
+    def _char_similarity(a: str, b: str) -> float:
+        """1 - Levenshtein(a, b) / max(len); 1.0 means identical."""
+        if a == b:
+            return 1.0
+        if not a or not b:
+            return 0.0
+        prev = list(range(len(b) + 1))
+        for i, ca in enumerate(a, 1):
+            cur = [i]
+            for j, cb in enumerate(b, 1):
+                cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+            prev = cur
+        return 1.0 - prev[-1] / max(len(a), len(b))
+
+    @classmethod
+    def short_line_compare(cls, expected: str, transcript: str) -> Optional[Dict[str, Any]]:
+        """Character-level check for expected lines of <=3 words; None for longer lines (those keep the WER)."""
+        exp = cls._short_tokens(expected)
+        if not exp or len(exp) > cls.SHORT_LINE_MAX_WORDS:
+            return None
+        hyp = cls._short_tokens(transcript)
+        ref_s = " ".join(exp)
+        sim = cls._char_similarity(ref_s, " ".join(hyp))
+        # Also try the number-normalised form, so "7" and "seven" count as the same word.
+        alt_ref, alt_hyp = cls._normalize_asr_text(expected), cls._normalize_asr_text(transcript)
+        if alt_ref and alt_hyp:
+            sim = max(sim, cls._char_similarity(alt_ref, alt_hyp))
+        # Count back-to-back near-copies of the line ("The bet. The bet.").
+        n, i, hits, best = len(exp), 0, 0, 0.0
+        while i + n <= len(hyp):
+            chunk_sim = cls._char_similarity(ref_s, " ".join(hyp[i:i + n]))
+            if chunk_sim >= cls.SHORT_LINE_MIN_SIMILARITY:
+                hits += 1
+                best = max(best, chunk_sim)
+                i += n
+            else:
+                i += 1
+        repeated = hits > 1
+        if repeated:
+            # The line itself was said; the repeat is flagged separately instead of failing the take.
+            sim = max(sim, best)
+        warnings = []
+        if repeated:
+            warnings.append(
+                f"REPEATED_LINE: expected short line {expected.strip()!r} heard {hits} times in {transcript.strip()!r}; "
+                f"use a tight timing window (e.g. [1-2 s]) or a shorter shot."
+            )
+        return {
+            "similarity": round(sim, 3),
+            "passed": sim >= cls.SHORT_LINE_MIN_SIMILARITY,
+            "repeat_count": hits,
+            "repeated_line": repeated,
+            "warnings": warnings,
+        }
+
     @classmethod
     def verify_native_dialogue(
         cls,
@@ -1108,6 +1174,15 @@ class FilmQCEngine:
                             hyp = p_hyp
                             break
 
+            # Lines of <=3 words: character similarity instead of WER (long lines keep the WER above untouched).
+            short = cls.short_line_compare(expected_dialogue, full_transcript)
+            word_wer_kept = wer
+            if short is not None:
+                wer = round(1.0 - short["similarity"], 3)
+                line_ok = short["passed"]
+            else:
+                line_ok = wer <= max_wer
+
             # Kiểm tra lỗi AI đọc thành tiếng chỉ dẫn sân khấu ("brief pause", "short pause", ...)
             stage_leak_phrases = ("brief pause", "short pause", "point three", "natural breath")
             spoken_stage_direction = any(ph in hyp and ph not in ref for ph in stage_leak_phrases)
@@ -1115,8 +1190,19 @@ class FilmQCEngine:
             speech_start = all_words[0]["start"] if all_words else None
             speech_end = all_words[-1]["end"] if all_words else None
 
+            extra: Dict[str, Any] = {}
+            if short is not None:
+                extra = {
+                    "mode": "short_line",
+                    "similarity": short["similarity"],
+                    "word_wer": word_wer_kept,
+                    "repeat_count": short["repeat_count"],
+                    "warnings": short["warnings"],
+                }
+
             return {
-                "passed": (wer <= max_wer) and (not spoken_stage_direction),
+                **extra,
+                "passed": line_ok and (not spoken_stage_direction),
                 "spoken_stage_direction": spoken_stage_direction,
                 "transcript": full_transcript,
                 "expected": expected_dialogue,
@@ -1257,7 +1343,14 @@ class FilmQCEngine:
                 defects.append("DEFECT_SPOKEN_STAGE_DIRECTION: AI đọc thành tiếng chỉ dẫn sân khấu ('brief pause'/'short pause').")
             elif not asr_res.get("passed", False):
                 wer_val = asr_res.get("wer", 1.0)
-                defects.append(f"DEFECT_DIALOGUE_MISMATCH: Lời thoại nhận diện không khớp kịch bản (WER {wer_val * 100:.1f}% > 15%).")
+                if asr_res.get("mode") == "short_line":
+                    defects.append(
+                        f"DEFECT_DIALOGUE_MISMATCH: Lời thoại ngắn không khớp kịch bản "
+                        f"(similarity {asr_res.get('similarity', 0.0):.2f} < {cls.SHORT_LINE_MIN_SIMILARITY})."
+                    )
+                else:
+                    defects.append(f"DEFECT_DIALOGUE_MISMATCH: Lời thoại nhận diện không khớp kịch bản (WER {wer_val * 100:.1f}% > 15%).")
+            warnings.extend(asr_res.get("warnings") or [])
 
         # Gate 5B: Audio Signal Quality & Ventriloquist Lip-Sync Check
         try:
