@@ -140,6 +140,7 @@ def _read(pkg, folder: Path) -> Packet:
         if not path.is_relative_to(folder) or T.sha256_file(path) != frame.sha256:
             raise ValueError("exported reference hash mismatch")
     expected = {"request.json", "prompt.txt", "relay.txt", *(f.path for f in _frames(packet.request))}
+    _check_size(folder / "handoff.zip")   # a bundle prepared before the ceiling existed is refused too
     try:
         with zipfile.ZipFile(folder / "handoff.zip") as archive:
             if set(archive.namelist()) != expected or len(archive.namelist()) != len(expected):
@@ -197,6 +198,21 @@ def pending_muse_claims(root: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
+# Same ceiling as muse_studio.core.batch_packager.MAX_HANDOFF_BYTES: Muse never returned a result for ~30-41 MB
+# handoffs (P1, 2026-11-23, lesson L56); a bigger bundle is refused before anything is sent.
+MAX_HANDOFF_BYTES = 16_000_000
+
+
+def _check_size(zip_path: Path) -> None:
+    try:
+        size = zip_path.stat().st_size
+    except OSError:
+        return   # a missing archive is reported by the caller's own check
+    if size > MAX_HANDOFF_BYTES:
+        raise ValueError(f"HANDOFF_TOO_LARGE: handoff.zip is {size:,} bytes (limit {MAX_HANDOFF_BYTES:,}); "
+                         "shrink the reference images. Nothing is sent.")
+
+
 @film_writer()
 def prepare(pkg, generation_id: str, *, condition_camera: bool = False) -> Path:
     packet, originals = _planned(pkg, generation_id, condition_camera=condition_camera)
@@ -227,6 +243,8 @@ def prepare(pkg, generation_id: str, *, condition_camera: bool = False) -> Path:
             for path in sorted(stage.rglob("*")):
                 if path.is_file() and path.name != "handoff.zip":
                     archive.write(path, path.relative_to(stage).as_posix())
+        # Disposable staging is dropped with the temp dir: no oversize bundle gets its deterministic name.
+        _check_size(stage / "handoff.zip")
         # Only a complete bundle receives its deterministic name. Interrupted staging is disposable.
         stage.rename(folder)
     return folder

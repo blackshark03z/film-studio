@@ -31,7 +31,8 @@ try:
         _write_json_atomic,
     )
     from .film_ledger_lock import write_design_bytes
-    from .batch_packager import BatchPackager, IntegrityUnpersistedError, KeyframeItem, ShotItem, compute_sha256
+    from .batch_packager import (BatchPackager, HandoffTooLargeError, IntegrityUnpersistedError, KeyframeItem,
+                                 ShotItem, compute_sha256)
     from .film_qc_engine import FilmQCEngine
     from .headless_muse_client import (
         BlockedException,
@@ -56,7 +57,8 @@ except ImportError:
         _write_json_atomic,
     )
     from core.film_ledger_lock import write_design_bytes
-    from core.batch_packager import BatchPackager, IntegrityUnpersistedError, KeyframeItem, ShotItem, compute_sha256
+    from core.batch_packager import (BatchPackager, HandoffTooLargeError, IntegrityUnpersistedError, KeyframeItem,
+                                     ShotItem, compute_sha256)
     from core.film_qc_engine import FilmQCEngine
     from core.headless_muse_client import (
         BlockedException,
@@ -756,6 +758,16 @@ class ParallelPoolEngine:
                     if not simulate:
                         self._kf_ledger_mark(bid, chunk, cur_acc, "RESOLVED", reason="RESULT_RECEIVED")
                     results.append(res)
+                except HandoffTooLargeError as exc:
+                    # Raised while packing, before the browser is touched: not sent, the account stays usable.
+                    # Deterministic, so never re-queued on another account.
+                    if not simulate:
+                        self._kf_ledger_mark(bid, chunk, cur_acc, "RESOLVED", reason="NOT_SENT")
+                    self._kf_batch_errors.append(
+                        {"batch_id": bid, "account_id": cur_acc, "submitted": False, "error": str(exc),
+                         "kf_ids": [k.kf_id for k in chunk]}
+                    )
+                    continue
                 except BlockedException as exc:
                     # Never re-queued, never handed to a standby account. The halt is set before any await.
                     self._on_blocked(exc, cur_acc, bid)
@@ -1769,6 +1781,32 @@ class ParallelPoolEngine:
             if stills_inputs is None:
                 return out("REFUSED", "STILLS_INPUTS_UNREADABLE", NOT_SENT)
 
+        items: List[Any] = []
+        for s in slots:
+            if stills_inputs is not None:
+                st = stills_inputs[s["slot_id"]]
+                items.append(KeyframeItem(
+                    kf_id=s["slot_id"], prompt=st["prompt"], reference_images=list(st["refs"]),
+                    aspect_ratio=st["aspect_ratio"], request_id=s["request_id"], slot_id=s["slot_id"],
+                    shot_id=s["shot_id"]))
+                continue
+            shot = shots_by_id[s["shot_id"]]
+            items.append(ShotItem(
+                shot_id=s["shot_id"], prompt=shot["compiled_prompt"],
+                first_frame_path=Path(shot["first_frame_path"]),
+                duration_s=float(shot.get("duration_s", 10.0)), dialogue=shot.get("dialogue") or "",
+                speaker=shot.get("speaker") or "", audio_mode=shot.get("audio_mode") or "NATIVE_DIALOGUE",
+                extra_refs=[Path(r) for r in (shot.get("extra_refs") or []) if r and Path(r).exists()],
+                slot_id=s["slot_id"], request_id=s["request_id"]))
+        # Pack once into a throwaway dir BEFORE the account check, the film-ledger attempt and PENDING_SEND: an
+        # oversize or unpackable batch is refused here, provably not sent, and never holds a lease (L56).
+        try:
+            await asyncio.to_thread(BatchPackager.preflight_handoff, batch_id, items, kind)
+        except HandoffTooLargeError as exc:
+            return out("REFUSED", "HANDOFF_TOO_LARGE", NOT_SENT, error=str(exc)[:300])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return out("REFUSED", "HANDOFF_PACKAGING_FAILED", NOT_SENT, error=str(exc)[:300])
+
         refused = self._halt_gate(job_dir, simulate, False)
         if refused is not None:
             return out("HALTED", "HALTED_BEFORE_SEND", NOT_SENT, halted=refused.get("halted"))
@@ -1825,23 +1863,6 @@ class ParallelPoolEngine:
             out_dir.mkdir(parents=True, exist_ok=False)
             _write_json_atomic(out_dir / BATCH_FINGERPRINTS_FILE,
                                {"batch_id": batch_id, "take": 1, "simulate": simulate, "shots": fps})
-            items: List[Any] = []
-            for s in slots:
-                if stills_inputs is not None:
-                    st = stills_inputs[s["slot_id"]]
-                    items.append(KeyframeItem(
-                        kf_id=s["slot_id"], prompt=st["prompt"], reference_images=list(st["refs"]),
-                        aspect_ratio=st["aspect_ratio"], request_id=s["request_id"], slot_id=s["slot_id"],
-                        shot_id=s["shot_id"]))
-                    continue
-                shot = shots_by_id[s["shot_id"]]
-                items.append(ShotItem(
-                    shot_id=s["shot_id"], prompt=shot["compiled_prompt"],
-                    first_frame_path=Path(shot["first_frame_path"]),
-                    duration_s=float(shot.get("duration_s", 10.0)), dialogue=shot.get("dialogue") or "",
-                    speaker=shot.get("speaker") or "", audio_mode=shot.get("audio_mode") or "NATIVE_DIALOGUE",
-                    extra_refs=[Path(r) for r in (shot.get("extra_refs") or []) if r and Path(r).exists()],
-                    slot_id=s["slot_id"], request_id=s["request_id"]))
             kw: Dict[str, Any] = {}
             if _accepts_kw(getattr(client, send_name), "lease_guard"):
                 if gate is not None and not simulate:

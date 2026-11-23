@@ -167,6 +167,24 @@ def test_failed_prepare_can_resume_without_losing_evidence(shot, monkeypatch):
     assert (folder / "handoff.zip").is_file()
 
 
+def test_oversize_handoff_is_refused_and_nothing_is_prepared(shot, monkeypatch):
+    pkg, _, _ = shot
+    limit = M.MAX_HANDOFF_BYTES
+    monkeypatch.setattr(M, "MAX_HANDOFF_BYTES", 10)
+    with pytest.raises(ValueError, match="HANDOFF_TOO_LARGE"):
+        M.prepare(pkg, "SC01_g1")
+    assert not M._base(pkg).exists() or not list(M._base(pkg).glob("*/request.json"))
+    monkeypatch.setattr(M, "MAX_HANDOFF_BYTES", limit)
+    folder = M.prepare(pkg, "SC01_g1")
+    assert (folder / "handoff.zip").is_file()
+    # A bundle prepared before the ceiling (or under a higher one) is refused on reuse and on dispatch.
+    monkeypatch.setattr(M, "MAX_HANDOFF_BYTES", 10)
+    with pytest.raises(ValueError, match="HANDOFF_TOO_LARGE"):
+        M.prepare(pkg, "SC01_g1")
+    with pytest.raises(ValueError, match="HANDOFF_TOO_LARGE"):
+        M.dispatch(pkg, folder)
+
+
 def test_tampered_upload_archive_is_not_dispatched(shot):
     pkg, _, _ = shot
     folder = M.prepare(pkg, "SC01_g1")
