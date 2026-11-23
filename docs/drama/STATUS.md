@@ -1,3 +1,42 @@
+# 2026-11-23 — One project "Film Studio" (O2): repo renamed, single folder D:\FilmStudio
+
+- Goal: Owner "Tiếp tục bước đổi tên, gộp về dự án duy nhất". Plan + decisions: `docs/production/ONE_PROJECT_RENAME_PLAN.md`.
+- Done:
+  - Safety bundle of every local branch and tag of the old repo: `D:\_film_archivefp-all-refs-20261123.bundle`
+    (333 MB, `git bundle verify` OK).
+  - One line: local `main` (Oct-18 policy commit 3d432432) merged into the studio line, AGENTS.md kept from the studio
+    side (8ffac56d); `main` fast-forwarded to it; both pushed, no force. `main` is the working branch from now on;
+    `feature/drama-preprod-p0` stays as an alias at the same commit.
+  - GitHub repo renamed `blackshark03z/AI-Film-Pipeline` -> `blackshark03z/film-studio` (PRIVATE, default `main`;
+    the old URL redirects). The old repo's `origin` points at the new URL.
+  - New folder `D:\FilmStudio` = fresh clone (`.git` 319 MB, fsck clean) + the 10 local `studio-rt-*` tags.
+  - Git-ignored data moved by same-drive rename: 7834 files, 17,191,829,772 bytes, all present and byte-total equal
+    (films 07/08 hold hard links, so `du` shows 5.6 GB). 8 NTFS junctions into `C:\Tempfp_ntfs_offload\`
+    (film03/06/07/08 `audio/stems`, film07 `media/cut`, film07/08 `.render_cache`) re-created in the new tree with
+    the same targets; the old tree still has its 8 junctions to the same targets.
+  - `CLAUDE.md` (context-budget rules, paths now repo-relative, junction warning) added; the old parent
+    `.claude/settings*.json` permissions (15 allow, 6 deny) merged into the new local `.claude/settings.local.json`;
+    `launch.json` copied (local, excluded). Claude memory copied to the project key `D--FilmStudio`.
+- Decisions + why:
+  - Fresh clone, not a moved worktree: the old `.git` also serves the runtime tree `studio-rt-20261123-5`, a Codex
+    worktree and two `D:\MAR` trees; moving it would break them. They keep working from the old folder.
+  - Old film JSON records (161 files in films 06/07/08: mix, titles, versions, intents) still name
+    `D:\AI FILM MAKER\AFP-stableilms\...`. Not rewritten: they are records of finished runs (some are inside
+    delivery packages with hashes); tools write fresh paths on the next run.
+  - Legacy Flow tools keep their hard-coded `D:\AI FILM MAKER\Flow-*` paths (Flow paused).
+- Checks: `pytest --collect-only` from `D:\FilmStudio` = 3515 tests; `tests/test_round_b_contract.py` +
+  `src/muse_studio/tests/test_round_b_contract_muse.py` 11 passed; `git status` clean before this commit.
+- Not done / open:
+  - The old folder `D:\AI FILM MAKER` is left in place until the Owner says yes to a delete list (permanent delete).
+    When deleting: remove the 8 junctions first (`rmdir` without `/s`), never recurse through them.
+  - Not merged, decide before deleting: `feature/muse-flight-pilot` (+2 commits, 9 dirty files in
+    `wt-muse-flight-pilot`), `codex/muse-video-gateway`, `mission/quality-v2-022-120s`; all are in the bundle.
+  - Untracked leftovers in the old `AFP-stable`: `_archive/m3_merge_plan/step2/b14_custody/full/verified_clips/`
+    (240 KB), `_archive/m3_merge_plan/step6/6b_drill_results.json`, `docs/production/MUSE_CONSOLIDATION.md`
+    (obsolete proposal).
+  - The next `studio runtime build` must run from `D:\FilmStudio` (needs a venv there: `uv sync`).
+- Next step: Owner opens `D:\FilmStudio` as the Claude project; Owner answers the delete list.
+
 # 2026-11-23 — InnoMuse wave I1 done (quota fast path, local API guard, concat, shrink, orphan cleanup), merged
 
 - Goal: `docs/muse/INNOMUSE_ADOPTION_PLAN.md` wave I1 (report §8.3/8.6/8.7/8.8), branch `studio/innomuse-i1`
