@@ -1,3 +1,17 @@
+# 2026-11-24 — Coordinator: throughput merged, discovery v1 failed live, redesign running
+
+- Discovery v1 (-14) found nothing live: all 4 held leases NO_RESULT, candidates 0, scanned 0. Live Muse lists chats as
+  buttons in an Activity panel (no per-chat URL, URL stays `/`), not sidebar links. Lesson L55 (0f2d192f): code that reads
+  a provider page needs a live read-only DOM fixture before merge. Redesign runs in session muse-discovery-activity
+  (Opus, own worktree): Activity-panel buttons matched by submit time/title, exact zip card, separate outcome for
+  "receipt not found in user files" (Muse-side failure).
+- Merged throughput-opt (dab5682f): `afp-film lane run --plan` async submit-then-collect, lease custody kept until a
+  verified broker settlement, reconcile retry via plain intake, stage timings in the job dir. Codex r3: NO HIGH, r2
+  items fixed. Full suite: 3350 passed, 49 failed only in test_m3_data_migrate / test_m3_data_marker, same on main
+  (lock-holder subprocess cannot import muse_studio: environment).
+- Next: merge discovery v2, build tag -15, fresh P1 session reruns recovery D/B/C/A then waves b3/b1/b2/b4
+  (handoff `projects/p1_farmer_demo/LANE_REVIEW.md`); farmer25 waits for a free account.
+
 # 2026-11-24 — Coordinator: chat discovery + preprod gate/axis merged, runtime tag -14 built
 
 - Merged `claude/l47-chat-discovery` (e7e7e2ff): `pool_runner recover-result <job> --discover --max-chats N` finds the
