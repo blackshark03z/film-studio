@@ -1,3 +1,39 @@
+# 2026-11-23 — D: cleanup (Owner "Group 1 + D:\Muse") + coordinator handoff
+
+- Owner asked for an audit of leftover old-pipeline folders on D: and chose "Group 1 + D:\Muse".
+- Moved (kept): 8 e2e proof builds (`film-e2e-*`, `Film-Local-20261105-v2-*`, `film-v2-*-1105`, 60 MB) to
+  `D:\_film_archive\e2e-proof-builds-20261104\`.
+- Deleted (group 1): `D:\m3tmp*` (10 test temp trees; a deny-ACL test artifact needed takeown + icacls grant first),
+  `tmp`, `tmpwork`, `tmp_film`, `tmp_film07`, `tmp_s3`, `tmp_s4`, `tmp_i1`, `film-tmp`, `afm_tmp`, `film-work-tmp`,
+  `film-work-shards`, `film-work\tmp`, `film-work\film07-manual`, `audio`, `titles`, 4 stray `frame_*.png`.
+  Reparse scan 0 before every delete.
+- D:\Muse (3.75 GB, 2086 files, all tracked, tree clean, HEAD 025eb8a "pause development"): full repo kept as
+  `D:\_film_archive\muse-all-refs-20261123.bundle` (1.74 GB, `git bundle verify` OK, 8 refs) + 241 text docs
+  browsable in `D:\_film_archive\muse-docs-20261123\` (INDEX.md). Contents deleted; the **empty** `D:\Muse` folder
+  remains (Claude Code safety check refuses to rmdir it) — Owner can delete it by hand.
+- Side effects: `fixtures/muse_b14/MANIFEST.json` and ~15 legacy one-off scripts in `src/muse_studio/scripts/`
+  (assemble_batch_02, login_acc2, test_auto_otp_login, ...) hard-code `D:\Muse\...` paths that were already gone
+  before today (BLACK_PILOT_* folders, `data\profiles`). Not on any live path; candidates for removal later.
+- Kept on D: `film-work\_rt` (runtime -6), `film-work\eutlzb7ycky-part01-finishing`,
+  `film-work\BIKER_DEAD_ENGINE_20261120_MEDIA`, `_film_archive`, `tmp_fs`. Not ours (left): MAR*, AutoEdit, etc.
+- D: free 58 GB after cleanup.
+
+## Handoff (coordinator local_f5bdbe1e, after 2nd compact)
+
+- Goal: S5 stills lane merged + tag `studio-rt-20261123-7`, then P1 farmer 2-min demo (keyframes -> video sends ->
+  assembly -> creative review), then the prompt-skill trial (plan above) and InnoMuse I2.
+- Executors: S5 local_7057e45f (branch `studio/s5-stills-lane`, report `S5_REPORT.md`, still working);
+  P1 pack local_490b66de done: `projects/p1_farmer_demo`, cues 1-51, 0-121.8 s, 23 shots; preflight exit 1 with 27
+  HARD errors, all missing anchor/ref files (expected before keyframes), 0 DOP warnings; no sends, no commit.
+  Report `P1_PACK_REPORT.md` in the coordinator notes folder — **not reviewed yet**.
+- Next step: (1) review P1 pack (excerpt ratings, `final\` SRT, original SRT sha256 unchanged, dialogue issues for
+  Owner); (2) on S5 report: review diff, lane suites, merge, push (PRIVATE check), build tag -7,
+  `studio runtime check`; (3) keyframe stage for P1 (load muse-director, film-craft, film-creative-review,
+  film-lessons first).
+- Test command: `TMP=D:/tmp_fs/<x> TEMP=D:/tmp_fs/<x> MUSE_TEST_DATA_DIR=D:/tmp_fs/<x>/data PYTHONIOENCODING=utf-8
+  .venv/Scripts/python -m pytest -q -p no:cacheprovider --basetemp=D:/tmp_fs/<x>/base <files>`.
+- Open defects: none new in code; legacy `D:\Muse` script paths (above).
+
 # 2026-11-23 — New coordinator; S5 and P1 executors started
 
 - Coordinator session local_f5bdbe1e (single writer of `main`) took over after the previous one's 2nd compact.
