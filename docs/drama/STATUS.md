@@ -52,7 +52,7 @@
   BLACK_PILOT_EXTENDED 113M, _director_review_B14 227M, _archive M11/M12 media 169M, muse_studio/data.MOVED_PRE_M3
   435M (pre-migration copy incl. old browser profiles), _archive_scripts, _backups, Default, docs/evidence/v50; and
   pruned 3 GiB unreachable loose blobs (git prune/gc --prune=now). After: fsck clean, no untracked/ignored files,
-  main/docs/pilot branches = origin; D:\Muse 17G -> 3.5G; D: 6.1 -> 15 GB free.
+  main/docs/pilot branches = origin; D:\Muse 13G -> 3.5G; D: 6.1 -> 15 GB free.
 
 # 2026-11-23 (late night) — Round B done: B7a + B7 closed, tag -5 built, merged (Owner asleep, autonomous)
 
