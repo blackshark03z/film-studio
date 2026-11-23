@@ -1,7 +1,8 @@
 """Muse project -> AFP stills / video lane slots (P1 onboarding).
 
 ``plan``    runs the keyframe planner (``KeyframeComposer.plan_missing_*``) and records each missing design still
-            (character anchor, character turnaround, location plate) in ``design_stills.json``: same prompts, same
+            (character anchor, character turnaround, location plate, scene keyframe ``KF_<first shot>``) in
+            ``design_stills.json``: same prompts, same
             reference images and same target files as ``pool_runner keyframes --include-setups --include-turnarounds``.
 ``spec``    builds an ``afp-film lane prepare`` spec for design stills (kind=stills) or manifest shots (kind=video),
             with each slot's ``input_digest`` taken from ``design_check.render_fingerprint`` (the lane's own check),
@@ -31,7 +32,7 @@ except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
 
 BIBLE_NAME = "story_bible.json"
 MANIFEST_NAME = "shots_manifest.json"
-GROUPS = ("anchors", "plates", "turnarounds")
+GROUPS = ("anchors", "plates", "turnarounds", "scenes")
 STILLS_MAX_SLOTS = 4
 VIDEO_MAX_SLOTS = 6
 MUSE_REQUESTS_PER_SLOT = 1
@@ -57,30 +58,75 @@ def _relative(path: Path, project: Path, what: str) -> str:
         raise LanePlanError("DESIGN_PATH_OUTSIDE", f"{what} {path} is outside {project}") from None
 
 
-def _manifest_ids(project: Path) -> set:
+def _load_manifest(project: Path) -> Dict[str, Any]:
     manifest = _read_json(project / MANIFEST_NAME, "MANIFEST_INVALID")
     if not isinstance(manifest, dict) or not isinstance(manifest.get("shots"), list):
         raise LanePlanError("MANIFEST_INVALID", f"{project / MANIFEST_NAME} has no shots list")
-    return {s.get("shot_id") for s in manifest["shots"] if isinstance(s, dict)}
+    return manifest
 
 
-def _planned(project: Path, bible: Dict[str, Any], group: str):
-    """``(design_kind, KeyframeItem, target)`` of the planner's missing stills of one group."""
+def _manifest_ids(project: Path) -> set:
+    return {s.get("shot_id") for s in _load_manifest(project)["shots"] if isinstance(s, dict)}
+
+
+def _planned(project: Path, bible: Dict[str, Any], manifest: Dict[str, Any], group: str):
+    """``(design_kind, KeyframeItem, target, design_id)`` of the planner's missing stills of one group."""
     dirs = KeyframeComposer.ensure_asset_dirs(project)
     if group == "anchors":
         targets = {KeyframeComposer._anchor_path(c["anchor_image"], dirs["anchors"]).stem:
                    KeyframeComposer._anchor_path(c["anchor_image"], dirs["anchors"])
                    for c in bible.get("characters", []) if c.get("anchor_image")}
         for item in KeyframeComposer.plan_missing_character_anchors(bible, dirs["anchors"]):
-            yield "anchor", item, targets[item.kf_id]
+            yield "anchor", item, targets[item.kf_id], item.kf_id
     elif group == "turnarounds":
         for item in KeyframeComposer.plan_missing_character_turnarounds(bible, dirs["anchors"]):
-            yield "turnaround", item, dirs["anchors"] / f"{item.kf_id}.png"
+            yield "turnaround", item, dirs["anchors"] / f"{item.kf_id}.png", item.kf_id
     elif group == "plates":
         for item in KeyframeComposer.plan_missing_location_plates(bible, dirs["setups"]):
-            yield "plate", item, dirs["setups"] / f"{item.kf_id}.png"
+            yield "plate", item, dirs["setups"] / f"{item.kf_id}.png", item.kf_id
+    elif group == "scenes":
+        # a scene keyframe is drawn as a plate-kind design still named after the first manifest shot of its key
+        first_shot: Dict[str, str] = {}
+        for shot in manifest["shots"]:
+            if isinstance(shot, dict) and shot.get("keyframe_key") and shot.get("shot_id"):
+                first_shot.setdefault(shot["keyframe_key"], shot["shot_id"])
+        try:
+            scene_items = KeyframeComposer.plan_missing_scene_keyframes(bible, manifest, project)
+        except (OSError, ValueError) as exc:
+            raise LanePlanError("MANIFEST_INVALID", f"scene keyframe planner: {type(exc).__name__}: {exc}") from None
+        for item in scene_items:
+            sid = "KF_" + str(first_shot.get(item.kf_id, item.kf_id))
+            yield "plate", item, dirs["setups"] / f"{sid}.png", sid
     else:
         raise LanePlanError("USAGE", f"group must be one of {GROUPS}: {group!r}")
+
+
+def _current_plan(project: Path, groups: Sequence[str] = GROUPS) -> Dict[str, Dict[str, Any]]:
+    """``{design_id: validated item}`` of what the planner would record now for ``groups`` (nothing is written). The one
+    code path of both ``plan`` and the freshness check of ``spec``."""
+    bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
+    if not isinstance(bible, dict):
+        raise LanePlanError("BIBLE_INVALID", f"{project / BIBLE_NAME} is not an object")
+    manifest = _load_manifest(project)
+    manifest_ids = {s.get("shot_id") for s in manifest["shots"] if isinstance(s, dict)}
+    this_run: Dict[str, Dict[str, Any]] = {}
+    for group in groups:
+        for kind, kf, target, sid in _planned(project, bible, manifest, group):
+            if not NAME_RE.match(sid):
+                raise LanePlanError("DESIGN_ID_INVALID", f"{sid!r} is not a lane slot name")
+            if sid in manifest_ids:
+                raise LanePlanError("DESIGN_ID_CONFLICT", f"{sid} is also a manifest shot id")
+            if target.suffix.lower() != ".png":
+                raise LanePlanError("DESIGN_TARGET_INVALID", f"{sid}: the design target {target} is not a .png")
+            item = validate_item({
+                "shot_id": sid, "design_kind": kind, "kf_id": kf.kf_id, "compiled_prompt": kf.prompt,
+                "aspect_ratio": kf.aspect_ratio,
+                "extra_refs": [_relative(r, project, f"{sid} ref") for r in kf.reference_images],
+                "design_target": _relative(target, project, f"{sid} target")})
+            if sid in this_run and this_run[sid] != item:
+                raise LanePlanError("DESIGN_ID_CONFLICT", f"{sid} names two different design stills")
+            this_run[sid] = item
+    return this_run
 
 
 def plan(project: Path, groups: Sequence[str] = GROUPS) -> Dict[str, Any]:
@@ -88,38 +134,18 @@ def plan(project: Path, groups: Sequence[str] = GROUPS) -> Dict[str, Any]:
     item the planner lists again is replaced by its current form (prompt or refs may have changed). Turnarounds are
     planned only for characters whose anchor file exists (the planner's own rule), so they come in a second wave."""
     project = Path(project)
-    bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
-    if not isinstance(bible, dict):
-        raise LanePlanError("BIBLE_INVALID", f"{project / BIBLE_NAME} is not an object")
-    manifest_ids = _manifest_ids(project)
+    current = _current_plan(project, groups)
     try:
         items = load_design_items(project)
     except (OSError, ValueError) as exc:
         raise LanePlanError("DESIGN_STILLS_INVALID", str(exc)) from None
     planned: List[str] = []
-    this_run: Dict[str, Dict[str, Any]] = {}
-    for group in groups:
-        for kind, kf, target in _planned(project, bible, group):
-            if not NAME_RE.match(kf.kf_id):
-                raise LanePlanError("DESIGN_ID_INVALID", f"{kf.kf_id!r} is not a lane slot name")
-            if kf.kf_id in manifest_ids:
-                raise LanePlanError("DESIGN_ID_CONFLICT", f"{kf.kf_id} is also a manifest shot id")
-            if target.suffix.lower() != ".png":
-                raise LanePlanError("DESIGN_TARGET_INVALID", f"{kf.kf_id}: the design target {target} is not a .png")
-            item = validate_item({
-                "shot_id": kf.kf_id, "design_kind": kind, "kf_id": kf.kf_id, "compiled_prompt": kf.prompt,
-                "aspect_ratio": kf.aspect_ratio,
-                "extra_refs": [_relative(r, project, f"{kf.kf_id} ref") for r in kf.reference_images],
-                "design_target": _relative(target, project, f"{kf.kf_id} target")})
-            if item["shot_id"] in this_run and this_run[item["shot_id"]] != item:
-                raise LanePlanError("DESIGN_ID_CONFLICT", f"{item['shot_id']} names two different design stills")
-            old = items.get(item["shot_id"])
-            if old and (old["design_kind"], old["design_target"]) != (item["design_kind"], item["design_target"]):
-                raise LanePlanError("DESIGN_ID_CONFLICT", f"{item['shot_id']} is already planned as another design still")
-            this_run[item["shot_id"]] = item
-            items[item["shot_id"]] = item
-            if item["shot_id"] not in planned:
-                planned.append(item["shot_id"])
+    for sid, item in current.items():
+        old = items.get(sid)
+        if old and (old["design_kind"], old["design_target"]) != (item["design_kind"], item["design_target"]):
+            raise LanePlanError("DESIGN_ID_CONFLICT", f"{sid} is already planned as another design still")
+        items[sid] = item
+        planned.append(sid)
     doc = {"version": 1, "items": [items[k] for k in sorted(items)]}
     data = (json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     write_design_bytes(project, project / DESIGN_STILLS_NAME, data)
@@ -152,6 +178,9 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
         design = load_design_items(project)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise LanePlanError("DESIGN_STILLS_INVALID", f"{type(exc).__name__}: {exc}") from None
+    fresh: Dict[str, Dict[str, Any]] = {}
+    if kind == "stills":  # the recorded prompt/refs must still be what the planner writes now (L45)
+        fresh = _current_plan(project)
     slots: List[Dict[str, Any]] = []
     children: List[str] = []
     for sid in ids:
@@ -159,6 +188,13 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
         if kind == "stills":
             if sid not in design:
                 raise LanePlanError("DESIGN_STILL_UNKNOWN", f"{sid} is not in {DESIGN_STILLS_NAME} (run plan first)")
+            if sid not in fresh:
+                raise LanePlanError("DESIGN_STALE", f"{sid} is not planned any more (already made or the plan "
+                                    "changed); run lane-design plan again")
+            for field in ("compiled_prompt", "extra_refs", "aspect_ratio", "kf_id"):
+                if design[sid][field] != fresh[sid][field]:
+                    raise LanePlanError("DESIGN_STALE", f"{sid}: design_stills.json differs from the current planner "
+                                        f"({field}); run lane-design plan again")
             shot = shots[sid]
             refs = [Path(r) for r in shot["extra_refs"]]
             missing = [str(r) for r in refs if not r.is_file()]

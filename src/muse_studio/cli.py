@@ -1590,8 +1590,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ld = sub.add_parser("lane-design", help="Muse project -> AFP lane slots: plan design stills / spec / promote")
     p_ld.add_argument("project", help="Muse film project dir")
     p_ld.add_argument("action", choices=["plan", "spec", "promote"])
-    p_ld.add_argument("--group", action="append", choices=["anchors", "plates", "turnarounds"],
-                      help="plan: planner group (repeatable; default all three)")
+    p_ld.add_argument("--group", action="append", choices=["anchors", "plates", "turnarounds", "scenes"],
+                      help="plan: planner group (repeatable; default all four)")
     p_ld.add_argument("--kind", choices=["stills", "video"])
     p_ld.add_argument("--ids", help="spec: comma-separated design still ids (stills) or manifest shot ids (video)")
     p_ld.add_argument("--film-root", help="spec: the AFP film package (afp-film lane onboard)")

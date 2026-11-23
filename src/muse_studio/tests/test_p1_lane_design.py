@@ -42,7 +42,7 @@ def _make_project(root: Path, extra_shot_ids=()) -> Path:
     proj = root / "p1"
     bible = {
         "world_rules": {"visual_style": "illustrated storybook style"},
-        "characters": [{"name": "Andre", "anchor_image": "CHAR_ANDRE.png", "look_verbatim": "a tall farmer in overalls"}],
+        "characters": [{"id": "ANDRE", "name": "Andre","anchor_image": "CHAR_ANDRE.png", "look_verbatim": "a tall farmer in overalls"}],
         "locations": [{"id": "LOC_FARM", "name": "Farm", "look_verbatim": "a red barn and a muddy yard"}],
     }
     _write(proj / "story_bible.json", json.dumps(bible, indent=2).encode("utf-8"))
@@ -208,11 +208,11 @@ def test_spec_refusals(proj):
     assert _code(_spec, proj, "stills", ["CHAR_ANDRE", "CHAR_ANDRE"]) == "USAGE"
     assert _code(_spec, proj, "audio", ["S001"]) == "USAGE"
     assert _code(_spec, proj, "stills", ["a", "b", "c", "d", "e"]) == "USAGE"
-    # turnaround whose anchor reference is gone
+    # turnaround whose anchor reference is gone: the planner no longer lists it (checked before the ref check)
     _image(proj / "assets" / "anchors" / "CHAR_ANDRE.png")
     turn = lp.plan(proj, ["turnarounds"])["planned"][0]
     (proj / "assets" / "anchors" / "CHAR_ANDRE.png").unlink()
-    assert _code(_spec, proj, "stills", [turn]) == "REF_MISSING"
+    assert _code(_spec, proj, "stills", [turn]) == "DESIGN_STALE"
     (proj / "assets" / "keyframes" / "S001.png").unlink()
     assert _code(_spec, proj, "video", ["S001"]) == "FIRST_FRAME_MISSING"
 
@@ -223,7 +223,8 @@ def test_job_dir_builds_a_stills_job_for_design_items(tmp_path, proj):
     lp.plan(proj)
     _image(proj / "assets" / "anchors" / "CHAR_ANDRE.png")
     turn = lp.plan(proj, ["turnarounds"])["planned"][0]
-    spec = _spec(proj, "stills", ["CHAR_ANDRE", "LOC_FARM__master_plate", turn])["spec"]
+    # the anchor file exists now, so the planner no longer lists the anchor (spec would say DESIGN_STALE)
+    spec = _spec(proj, "stills", ["LOC_FARM__master_plate", turn])["spec"]
     out = jd.build_job_dir(proj, _req_file(tmp_path, _batch_request(spec)))
     assert out["status"] == "created"
 
@@ -391,3 +392,84 @@ def test_cli_lane_design_plan_and_spec(tmp_path, proj):
                   "--wave-id", "w01", "--account-id", "acctdry", "--lease-key", "dry-lease", "--epoch", "1",
                   "--muse-tag", TAG)
     assert rc == 1 and out["code"] == "DESIGN_STILL_UNKNOWN"
+
+
+# ---- scene keyframes group + stale design check (L45) ----------------------------------------------------------------
+
+def _scene_project(tmp_path: Path) -> Path:
+    """The fixture project whose manifest shots S001 / S002 share one scene keyframe key (planned as KF_S001)."""
+    proj = _make_project(tmp_path, extra_shot_ids=("S002",))
+    mpath = proj / "shots_manifest.json"
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    for shot in manifest["shots"]:
+        shot.update({"keyframe_key": "KEY_FARM_A", "location": "LOC_FARM", "characters_present": ["ANDRE"],
+                     "primary_character_id": "ANDRE", "framing": "Medium Shot"})
+    mpath.write_text(json.dumps(manifest), encoding="utf-8")
+    return proj
+
+
+def _bible_edit(proj: Path, fn) -> None:
+    path = proj / "story_bible.json"
+    bible = json.loads(path.read_text(encoding="utf-8"))
+    fn(bible)
+    path.write_text(json.dumps(bible, indent=2), encoding="utf-8")
+
+
+def test_plan_scenes_group_names_the_item_after_the_first_shot_of_the_key(tmp_path):
+    proj = _scene_project(tmp_path)
+    out = lp.plan(proj, ["scenes"])
+    assert out["planned"] == ["KF_S001"]
+    item = load_design_items(proj)["KF_S001"]
+    assert item["design_kind"] == "plate" and item["kf_id"] == "KEY_FARM_A"
+    assert item["design_target"] == "assets/setups/KF_S001.png"
+    bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
+    manifest = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))
+    (kf,) = lp.KeyframeComposer.plan_missing_scene_keyframes(bible, manifest, proj)
+    assert item["compiled_prompt"] == kf.prompt and item["aspect_ratio"] == kf.aspect_ratio
+    assert "a red barn and a muddy yard" in item["compiled_prompt"]
+    # the default groups include the scenes group
+    assert "KF_S001" in lp.plan(proj)["planned"]
+
+
+def test_spec_stills_passes_after_plan_and_goes_stale_when_the_bible_changes(tmp_path):
+    proj = _scene_project(tmp_path)
+    lp.plan(proj)
+    ids = ["CHAR_ANDRE", "LOC_FARM__master_plate", "KF_S001"]
+    assert [s["slot_id"] for s in _spec(proj, "stills", ids)["spec"]["slots"]] == ids
+    # a location look changes (plate + scene prompts) without re-planning
+    _bible_edit(proj, lambda b: b["locations"][0].update(look_verbatim="a blue silo and a dry field"))
+    for sid in ("LOC_FARM__master_plate", "KF_S001"):
+        with pytest.raises(lp.LanePlanError) as ei:
+            _spec(proj, "stills", [sid])
+        assert ei.value.code == "DESIGN_STALE" and "compiled_prompt" in ei.value.reason
+    assert _spec(proj, "stills", ["CHAR_ANDRE"])["ok"]  # an unchanged design still is still fine
+    lp.plan(proj)
+    assert _spec(proj, "stills", ids)["ok"]
+    # a character look changes: the anchor goes stale too
+    _bible_edit(proj, lambda b: b["characters"][0].update(look_verbatim="a short farmer in a hat"))
+    assert _code(_spec, proj, "stills", ["CHAR_ANDRE"]) == "DESIGN_STALE"
+    lp.plan(proj)
+    assert _spec(proj, "stills", ["CHAR_ANDRE"])["ok"]
+
+
+def test_spec_stills_refuses_a_design_the_planner_no_longer_lists(tmp_path):
+    proj = _scene_project(tmp_path)
+    lp.plan(proj)
+    mpath = proj / "shots_manifest.json"
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    for shot in manifest["shots"]:
+        shot.pop("keyframe_key")
+    mpath.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(lp.LanePlanError) as ei:
+        _spec(proj, "stills", ["KF_S001"])
+    assert ei.value.code == "DESIGN_STALE" and "not planned any more" in ei.value.reason
+
+
+def test_cli_accepts_the_scenes_group(tmp_path):
+    proj = _scene_project(tmp_path)
+    env = {**os.environ, "PYTHONPATH": str(SRC), "MUSE_DATA_DIR": str(tmp_path / "muse-data"),
+           "AFP_STATE_DIR": str(tmp_path / "afp"), "MUSE_HALT_FILE": str(tmp_path / "muse_halt.json"),
+           "PYTHONIOENCODING": "utf-8"}
+    done = subprocess.run([sys.executable, "-m", "muse_studio.cli", "lane-design", str(proj), "plan", "--group", "scenes"],
+                          env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0 and json.loads(done.stdout)["planned"] == ["KF_S001"]
