@@ -171,9 +171,9 @@ def _scan_client(monkeypatch, page, *, card_on=(), block_on=None, tmp=None):
             raise BlockedException("captcha")
 
     async def ready(pg):
-        return True
+        return "/login" not in pg.url   # a lapsed session lands on the login page
 
-    async def find_card(pg, name):
+    async def find_card(pg, name, exact=False):
         return ("card", pg.url) if pg.url in card_on else None
 
     async def download(self_, pg, card, dest, name, account_id=None):
@@ -216,11 +216,89 @@ def test_a_challenge_stops_the_scan_at_once(tmp_path, monkeypatch):
     assert page.visited == [MUSE, CHATS[0], CHATS[1]]          # c3..c5 were never opened
 
 
-def test_a_chat_that_redirects_away_is_skipped_not_searched(tmp_path, monkeypatch):
-    page = _Page(hrefs=CHATS[:3], pages={CHATS[0]: {"redirect": MUSE + "login"}})
+def test_a_chat_that_redirects_to_another_ready_page_is_skipped_not_searched(tmp_path, monkeypatch):
+    page = _Page(hrefs=CHATS[:3], pages={CHATS[0]: {"redirect": MUSE + "pricing"}})
     c, _checked = _scan_client(monkeypatch, page, card_on={CHATS[0], CHATS[1]})
     out = asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip"))
     assert out["chat_url"] == CHATS[1] and out["scanned"] == 2
+
+
+def test_a_session_that_lapses_mid_scan_is_needs_login_not_no_result(tmp_path, monkeypatch):
+    page = _Page(hrefs=CHATS, pages={CHATS[1]: {"redirect": MUSE + "login"}})
+    c, _checked = _scan_client(monkeypatch, page, card_on={CHATS[4]})
+    with pytest.raises(NeedsLoginException):
+        asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip"))
+    assert page.visited == [MUSE, CHATS[0], CHATS[1]]
+
+
+def test_a_challenge_revealed_while_scrolling_the_sidebar_stops_collection(tmp_path, monkeypatch):
+    page = _Page(hrefs=CHATS)
+    c, _checked = _scan_client(monkeypatch, page, card_on={CHATS[0]})
+
+    async def check_errors(pg, account_id=None, batch_id=None):
+        if page.scrolls:                  # the challenge shows up after the lazy load
+            raise BlockedException("captcha")
+    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors", classmethod(lambda cls, *a, **k: check_errors(*a, **k)))
+    with pytest.raises(BlockedException):
+        asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip"))
+    assert page.visited == [MUSE]         # no chat was opened
+
+
+def test_a_halt_published_during_the_pause_stops_the_next_navigation(tmp_path, monkeypatch):
+    page = _Page(hrefs=CHATS)
+    c, _checked = _scan_client(monkeypatch, page)
+    state = {"halted": False}
+
+    async def sleep(seconds, *_a, **_k):
+        if seconds == 7.7:                # the pause between two chats: another lane trips the halt meanwhile
+            state["halted"] = True
+
+    def halted(*_a, **_k):
+        if state["halted"]:
+            raise BlockedException("machine-wide halt")
+    monkeypatch.setattr(H.asyncio, "sleep", sleep)
+    monkeypatch.setattr(H, "raise_if_halted", halted)
+    with pytest.raises(BlockedException):
+        asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip", pause_s=7.7))
+    assert page.visited == [MUSE, CHATS[0]]      # c2 was never opened
+
+
+def test_exact_name_does_not_match_another_batchs_zip():
+    assert H._has_exact_name("b1_result.zip 12 KB", "b1_result.zip")
+    assert H._has_exact_name("Download (b1_result.zip)", "b1_result.zip")
+    assert not H._has_exact_name("xb1_result.zip 12 KB", "b1_result.zip")
+    assert not H._has_exact_name("old-b1_result.zip", "b1_result.zip")
+    assert not H._has_exact_name("b1_result.zip.bak", "b1_result.zip")
+
+
+def test_the_real_card_finder_skips_a_longer_named_card_when_exact(monkeypatch):
+    class _El:
+        def __init__(self, text):
+            self.text = text
+
+        async def inner_text(self, timeout=0):
+            return self.text
+
+    class _Loc:
+        def __init__(self, els):
+            self.els = els
+
+        async def count(self):
+            return len(self.els)
+
+        def nth(self, i):
+            return self.els[i]
+
+    class _Pg:
+        def __init__(self, texts):
+            self.loc = _Loc([_El(t) for t in texts])
+
+        def locator(self, _sel):
+            return self.loc
+    finder = H.HeadlessMuseClient._find_attachment_card
+    pg = _Pg(["b1_result.zip", "xb1_result.zip"])             # the newest card (checked first) is another batch's
+    assert asyncio.run(finder(pg, "b1_result.zip", exact=True)) is pg.loc.els[0]
+    assert asyncio.run(finder(pg, "b1_result.zip")) is pg.loc.els[1]   # the send path keeps its substring match
 
 
 def test_a_lapsed_session_is_needs_login_never_a_login(tmp_path, monkeypatch):

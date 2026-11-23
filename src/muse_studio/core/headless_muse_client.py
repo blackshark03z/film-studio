@@ -75,6 +75,12 @@ _NON_CHAT_SEGMENTS = frozenset({
 })
 
 
+def _has_exact_name(text: str, name: str) -> bool:
+    """`name` appears in `text` as a whole file name (not as the tail or head of a longer one)."""
+    import re
+    return re.search(r"(?<![\w.\-])" + re.escape(name) + r"(?![\w\-]|\.\w)", text) is not None
+
+
 def _is_chat_path(url: str, muse_url: str) -> bool:
     """A sidebar link worth opening as a chat: a non-root path whose first segment is not a known site page."""
     from urllib.parse import urlsplit
@@ -348,7 +354,7 @@ class HeadlessMuseClient:
         await asyncio.sleep(3)
 
     @staticmethod
-    async def _find_attachment_card(page: Page, expected_zip_name: str):
+    async def _find_attachment_card(page: Page, expected_zip_name: str, exact: bool = False):
         """Find the returned attachment card: a `[role="button"]` element (Muse's `span.group/card`) whose text holds the
         expected zip name. Never the user's own message or plain text."""
         btn_cards = page.locator(f'[role="button"]:has-text("{expected_zip_name}")')
@@ -358,6 +364,8 @@ class HeadlessMuseClient:
             try:
                 txt = (await el.inner_text(timeout=1500) or "").strip()
                 if expected_zip_name in txt and "AFP MUSE" not in txt and "The external system owns" not in txt and len(txt) <= 260:
+                    if exact and not _has_exact_name(txt, expected_zip_name):
+                        continue  # `xb1_result.zip` holds `b1_result.zip` as a substring: another batch's card
                     return el
             except Exception:
                 continue
@@ -791,7 +799,7 @@ class HeadlessMuseClient:
             start_t = time.time()
             while True:
                 await self._check_page_errors(page, account_id)
-                card = await self._find_attachment_card(page, expected_result_zip.name)
+                card = await self._find_attachment_card(page, expected_result_zip.name, exact=True)
                 if card is not None:
                     return await self._download_from_card(page, card, expected_result_zip,
                                                           expected_result_zip.name, account_id)
@@ -799,13 +807,15 @@ class HeadlessMuseClient:
                     return None
                 await asyncio.sleep(2.5)
 
-    async def collect_chat_links(self, page: Page, limit: int) -> List[str]:
+    async def collect_chat_links(self, page: Page, limit: int, account_id: Optional[str] = None) -> List[str]:
         """Chat URLs listed on the Muse home page / sidebar, most recent first (as the page orders them), filtered
         through `safe_chat_url` (same host, non-root path, no query) and `_is_chat_path`, de-duplicated, at most
         `limit`. Read-only: it only scrolls the sidebar to load more entries."""
         found: List[str] = []
         seen = set()
         for round_i in range(4):  # a few scroll rounds for lazily loaded sidebars; stops as soon as nothing new shows up
+            raise_if_halted(account_id)
+            await self._check_page_errors(page, account_id)   # a challenge raised by the lazy load ends the scan here
             try:
                 hrefs = await page.evaluate(COLLECT_LINKS_JS)
             except Exception:
@@ -823,6 +833,8 @@ class HeadlessMuseClient:
             except Exception:
                 break
             await asyncio.sleep(1.0)
+        raise_if_halted(account_id)
+        await self._check_page_errors(page, account_id)
         return found[:limit]
 
     async def discover_result_zip(
@@ -850,27 +862,34 @@ class HeadlessMuseClient:
             if not await self._is_chat_ready(page):
                 raise NeedsLoginException(
                     f"NEEDS_LOGIN: session of {account_id} expired; discovery never logs in")
-            links = await self.collect_chat_links(page, max_chats)
+            links = await self.collect_chat_links(page, max_chats, account_id)
             out: Dict[str, Any] = {"path": None, "chat_url": "", "candidates": len(links), "scanned": 0}
             for url in links:
                 raise_if_halted(account_id)
                 if out["scanned"]:
                     await asyncio.sleep(pause_s)
+                    raise_if_halted(account_id)  # a halt published by another lane during the pause
                 out["scanned"] += 1
                 await page.goto(url, timeout=45000, wait_until="domcontentloaded")
                 await asyncio.sleep(2.0)
                 await self._check_page_errors(page, account_id)
+                if not await self._is_chat_ready(page):
+                    # a lapsed session redirects to login: that is not "no result", the scan cannot go on
+                    raise NeedsLoginException(
+                        f"NEEDS_LOGIN: session of {account_id} expired during discovery; it never logs in")
                 if safe_chat_url(page.url, self.muse_url) != url:
                     continue  # redirected away: not a chat of this account
-                card = await self._find_attachment_card(page, expected_result_zip.name)
+                card = await self._find_attachment_card(page, expected_result_zip.name, exact=True)
                 waited = 0.0
                 while card is None and waited < per_chat_wait_s:  # cards of a long chat render a moment after load
                     await asyncio.sleep(2.0)
                     waited += 2.0
+                    raise_if_halted(account_id)
                     await self._check_page_errors(page, account_id)
-                    card = await self._find_attachment_card(page, expected_result_zip.name)
+                    card = await self._find_attachment_card(page, expected_result_zip.name, exact=True)
                 if card is None:
                     continue
+                raise_if_halted(account_id)
                 out["path"] = await self._download_from_card(page, card, expected_result_zip,
                                                              expected_result_zip.name, account_id)
                 out["chat_url"] = url
