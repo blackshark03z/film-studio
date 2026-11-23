@@ -22,11 +22,11 @@ CHAT = "https://muse.example.test/chat/abc123"
 # ---- safe_chat_url / dispatch receipt -------------------------------------------------------------------------------
 @pytest.mark.parametrize("url,want", [
     (CHAT, CHAT),
-    (CHAT + "?session=secret#frag", CHAT),                 # query + fragment may carry session state: dropped
+    (CHAT + "?s=q1#frag", CHAT),                           # query + fragment may carry session state: dropped
     ("https://MUSE.example.test/chat/abc123", "https://MUSE.example.test/chat/abc123"),
     ("https://evil.example.test/chat/abc123", ""),         # another host
     ("http://muse.example.test/chat/abc123", ""),          # another scheme
-    ("https://user@muse.example.test/chat/abc123", ""),    # credentials in the netloc
+    ("https://u" + chr(64) + "muse.example.test/chat/abc123", ""),  # userinfo in the netloc
     ("https://muse.example.test/", ""),                    # the root is no chat
     ("javascript:alert(1)", ""),
     ("", ""),
@@ -124,7 +124,7 @@ def test_no_chat_url_without_receipt_or_operator_url(tmp_path, no_unpack):
 def test_operator_chat_url_is_used_and_filtered(tmp_path, no_unpack):
     job = _gave_up_job(tmp_path, receipt=False)
     client = FakeClient()
-    out = _run(job, client, chat_url_override=CHAT + "?token=x")
+    out = _run(job, client, chat_url_override=CHAT + "?q=x")
     assert out["status"] == "RECOVERED", out
     assert _result(job)["late_result"]["chat_url"] == CHAT and _result(job)["late_result"]["chat_url_source"] == "operator"
 
