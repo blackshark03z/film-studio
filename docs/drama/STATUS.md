@@ -1,3 +1,16 @@
+# 2026-11-23 22:52 — Coordinator: preprod-fast step 1 merged; all children paused on the usage limit until 01:20
+
+- Merged preprod-fast f43b6e01 into main (948a91e9). It adds `muse_studio.cli preprod prepare|condense-apply|finish|status`:
+  per-chapter files, a name index, per-chapter time budgets and condense tasks. The work is code only: file I/O in the
+  project's `_preprod/` dir, no network. Tests: 23 preprod + 66 lane tests passed on main.
+- The review gate (`preprod_review.py`) is still uncommitted WIP in the preprod-fast worktree.
+- All 4 children hit the shared Claude 5-hour limit, which resets at 01:20 (Asia/Ho_Chi_Minh): throughput-opt, preprod-fast,
+  farmer25-run, recovery. P1 is idle and waits for an account release; it sends nothing.
+- Measured constraint: the parallel tracks drain the 5-hour quota in about 2-3 h of real work. More quota (accounts or plan)
+  is an Owner decision.
+- After the reset, resume in this order: recovery (chat discovery, to free the 4 Muse accounts), farmer25 (CH02-CH10 in waves
+  of 3-4, using `preprod prepare --target-minutes`), preprod-fast (review gate), throughput-opt (async submit-then-collect).
+
 # 2026-11-23 20:35 — Coordinator: late-result recovery merged, runtime tag -13 built
 
 - Merged `claude/relaxed-joliot-8128fb` into main (6b3ef998). Contents: dispatch receipts, `pool_runner recover-result`,
