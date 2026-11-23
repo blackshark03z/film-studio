@@ -22,10 +22,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 try:
     from . import preprod as P
     from .film_ledger_lock import film_ledger_lock
+    from .preprod_axis import beat_axis_findings
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core.film_ledger_lock import film_ledger_lock
+    from core.preprod_axis import beat_axis_findings
     from core.screenplay_compiler import ScreenplayCompiler
 
 LENSES = ("continuity", "story_flow", "generability")
@@ -108,6 +110,8 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
             if cid not in present and re.search(rf"\b{re.escape(first)}\b", b.get("opening_state") or ""):
                 out.append(_finding("OPENING_STATE_UNLISTED_CHAR", "HARD", bid,
                                     f"opening_state names {first} ({cid}) who is not in characters_present"))
+        for why in beat_axis_findings(b, bible):  # L48: the screen axis is the bible's, never the agent's
+            out.append(_finding("AXIS_MISMATCH", "HARD", bid, why))
         if b.get("location") not in locs:
             out.append(_finding("LOCATION_UNKNOWN", "HARD", bid, f"location {b.get('location')} is not in the bible"))
         if prev is not None:

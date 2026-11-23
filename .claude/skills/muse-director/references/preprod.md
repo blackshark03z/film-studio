@@ -12,7 +12,7 @@ Prefix: `python -m muse_studio.cli preprod ...` (UTF-8 output).
 | 1 | Prepare | `preprod prepare <P> --srt <abs srt> [--chapters F] [--target-minutes N]` | `preprod/segments.json`, `preprod/chapters/<CH>.md` + name index, per-chapter time budgets, `tasks/bible_task.md`, `tasks/chunk_NN_task.md`, (with a target) `tasks/condense_<CH>_task.md` |
 | 2 | Condense (only with `--target-minutes`) | one subagent per `condense_<CH>_task.md`, in waves; then `preprod condense-apply <P> [--tolerance 0.25]` | keeps only the chosen segments, rebuilds bible and chunk tasks; chapters off budget or with bad answers are listed for re-run |
 | 3 | Bible | one subagent on `tasks/bible_task.md` | `preprod/answers/bible.json` |
-| 4 | Beats | one subagent per `tasks/chunk_NN_task.md`, **in waves** (see Batching), they read the bible answer | `preprod/answers/chunk_NN.json` |
+| 4 | Beats | `preprod axis <P>` (also run by `waves` and `run_with_callable`) copies the bible's screen axis into every chunk brief; then one subagent per `tasks/chunk_NN_task.md`, **in waves** (see Batching), they read the bible answer | `preprod/answers/chunk_NN.json` |
 | 5 | Finish | `preprod finish <P> [--audio-mode ...] [--cinematic-cutaways] [--force]` | validate, merge with contract defaults, coverage, compile, rate, auto-restage RED, recompile -> `beats.json`, `story_bible.json`, `shots_manifest.json`, `generability_review.md`, `preprod_report.json` |
 | 6 | Review gate | `preprod review <P>` (exit 2: writes `preprod/review/review_<lens>_<CH>_task.md`) -> one subagent per task, in waves (`preprod waves <P> --stage review`) -> `preprod review <P>` again | `PREPROD_REVIEW.json`, `PREPROD_REVIEW.md`; exit 0 = keyframes may start |
 
@@ -37,8 +37,20 @@ A unit is a chunk (`chunks`), a chapter (`condense`) or a chapter with its 3 len
 ## Exit codes
 
 `finish`: 0 ok, 2 answers missing, 3 answers rejected, 4 coverage hole, 5 compile or overwrite guard (`--force`).
+`axis`: 0 every chunk brief carries the bible axis, 5 a brief lacks, reverses or is stale against it (`--check` only verifies).
 `review`: 0 clear, 2 lens answers missing (or tasks just written), 3 answers rejected, **6 HARD findings still open:
 do not start keyframes**. After 2/3 re-run only the listed answer files.
+
+## Screen axis (L48)
+
+The axis and blocking come from the bible, never from prose or from the agent. `prepare` writes a placeholder
+`AXIS:BEGIN..AXIS:END` block into each chunk brief (the bible does not exist yet). Once `answers/bible.json` is valid,
+`preprod axis <P>` replaces it with the canonical block: per character `axis_gaze` and the side they stand on when
+facing a partner, the face-to-face pairs, and the location `set_facts` verbatim. `preprod waves` and
+`run_with_callable` do this before any chunk agent starts, so the brief cannot be hand-written or reversed.
+`preprod axis <P> --check` fails (exit 5) on a missing, placeholder or differing block. The review gate then checks
+every beat (`AXIS_MISMATCH`, HARD): `opening_state` / `action_summary` side claims, `gaze` and `listener_side`
+against the bible. A mismatch blocks keyframes (exit 6); fix the beat, never the bible, unless the bible is wrong.
 
 ## Review gate
 
@@ -54,7 +66,7 @@ Deterministic checks run first (free); lens agents add what a rule cannot see.
 - HARD code classes: `SPEAKER_NOT_PRESENT` (auto-fixed once: speaker added to the cast), `SPEAKER_UNKNOWN`,
   `OPENING_STATE_UNLISTED_CHAR`, `LOCATION_UNKNOWN`, `LOCATION_JUMP`, `SOURCE_TIME_REGRESS`, `PROP_AFTER_REMOVAL`,
   `MUST_SHOW_UNSHOWN`, `LOOK_TOKEN_DRIFT` (primary character only), `LOCATION_LOOK_DRIFT`, `BEAT_WITHOUT_SHOT`,
-  `RED_SHOT_OPEN`. WARN: `ADDRESSEE_MISSING` (skipped for hand-pack beats with a `contract`), `CAST_OVER_FRAME`,
+  `RED_SHOT_OPEN`, `AXIS_MISMATCH` (beat contradicts the bible screen axis, L48). WARN: `ADDRESSEE_MISSING` (skipped for hand-pack beats with a `contract`), `CAST_OVER_FRAME`,
   `DAY_NIGHT_CONTRADICTION`, `DUPLICATE_ACTION`, `PROP_NO_CUSTODY`. Each HARD class is a lessons row (L50-L54).
 - A green gate means the declared rules hold and the lens agents found nothing, not that the film is good. The Owner or
   `film-creative-review` still judges stills and takes.

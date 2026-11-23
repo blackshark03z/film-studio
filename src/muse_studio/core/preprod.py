@@ -34,12 +34,14 @@ try:
     from .screenplay_compiler import ScreenplayCompiler, StoryBibleError
     from .staging import plan_staging
     from .film_ledger_lock import film_ledger_lock
+    from . import preprod_axis as axis_mod
 except ImportError:  # pragma: no cover - legacy flat import path
     from core.srt_diarizer import parse_srt
     from core.srt_normalizer import SRTNormalizer
     from core.screenplay_compiler import ScreenplayCompiler, StoryBibleError
     from core.staging import plan_staging
     from core.film_ledger_lock import film_ledger_lock
+    from core import preprod_axis as axis_mod
 
 
 SCHEMA_VERSION = "preprod/1"
@@ -514,6 +516,8 @@ def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Di
         f"`{{\"chunk_id\": \"{chunk['chunk_id']}\", \"beats\": [...]}}` to `{answer_path.as_posix()}`",
         f"(UTF-8, nothing else in the file) matching the JSON Schema `{schema_path.as_posix()}`.",
         "Do not write any other file.",
+        "",
+        axis_mod.PLACEHOLDER,
         "",
         rules,
         "CONTEXT BEFORE (read-only)",
@@ -1874,6 +1878,8 @@ def plan_waves(project_dir: Path, kind: str = "chunks", wave_size: int = DEFAULT
     project_dir = Path(project_dir).resolve()
     wave_size = max(1, int(wave_size))
     man = _read_json(_manifest_path(project_dir))
+    if kind == "chunks":
+        axis_mod.inject_axis(project_dir)  # briefs carry the bible's screen axis, never the agent's guess (L48)
     units = stage_units(project_dir, kind)
     pending = [u for u in units if not u["done"]]
     waves: List[Dict[str, Any]] = []
@@ -1935,6 +1941,7 @@ def run_with_callable(project_dir: Path, llm_callable: Callable[[str], Any], max
         _write_json(bible_answer, _parse_llm_output(llm_callable(prompt)))
         timings["bible"] = round(time.perf_counter() - t, 3)
     bible_text = bible_answer.read_text(encoding="utf-8")
+    axis_mod.inject_axis(project_dir)
 
     def one(ch: Dict[str, Any]) -> Tuple[str, float, Optional[str]]:
         t0 = time.perf_counter()
