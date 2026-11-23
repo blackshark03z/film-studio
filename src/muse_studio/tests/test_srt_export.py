@@ -53,7 +53,7 @@ def test_format_srt_time():
 def test_manifest_happy_case(tmp_path):
     proj, src = _make_project(tmp_path, SHOTS)
     out = export_adapted_srt(proj)
-    assert out == src.parent / "final" / "proj_farmer_adapted.srt"
+    assert out == proj / "final" / "proj_farmer_adapted.srt"
     raw = out.read_bytes()
     assert not raw.startswith(b"\xef\xbb\xbf") and b"\r" not in raw
     assert raw.decode("utf-8") == (
@@ -102,7 +102,7 @@ def test_output_in_final_and_original_unchanged(tmp_path):
     proj, src = _make_project(tmp_path, SHOTS)
     before = src.read_bytes()
     out = export_adapted_srt(proj, name="custom")
-    assert out.parent == src.parent / "final"
+    assert out.parent == proj / "final"
     assert out.name == "custom_adapted.srt"
     assert src.read_bytes() == before
     assert [p.name for p in src.parent.iterdir() if p.is_file()] == ["farmer.srt"]
@@ -114,9 +114,10 @@ def test_explicit_source_srt_and_relative_bible_path(tmp_path):
     other = tmp_path / "elsewhere" / "orig.srt"
     other.parent.mkdir()
     other.write_text(ORIGINAL_SRT, encoding="utf-8")
-    assert export_adapted_srt(proj, source_srt=other).parent == other.parent / "final"
+    assert export_adapted_srt(proj, source_srt=other).parent == proj / "final"
     (proj / "story_bible.json").write_text(json.dumps({"source_srt_path": "../elsewhere/orig.srt"}), encoding="utf-8")
-    assert export_adapted_srt(proj).parent == other.parent / "final"
+    assert export_adapted_srt(proj).parent == proj / "final"
+    assert not (other.parent / "final").exists()
 
 
 def test_refuse_when_no_source(tmp_path):
@@ -149,12 +150,12 @@ def test_refuse_output_outside_final(tmp_path):
 
 def test_source_inside_final_is_never_overwritten(tmp_path):
     proj, src = _make_project(tmp_path, SHOTS)
-    final = src.parent / "final"
+    final = proj / "final"
     final.mkdir()
     clash = final / "proj_farmer_adapted.srt"
     clash.write_text(ORIGINAL_SRT, encoding="utf-8")
-    out = export_adapted_srt(proj, source_srt=clash)
-    assert out == final / "final" / "proj_farmer_adapted.srt"
+    with pytest.raises(ValueError, match="overwrite the source"):
+        export_adapted_srt(proj, source_srt=clash)
     assert clash.read_text(encoding="utf-8") == ORIGINAL_SRT
 
 
@@ -167,14 +168,15 @@ def test_cli_export_srt_ok(tmp_path, capsys):
     out = capsys.readouterr().out
     assert out.startswith("[+] Adapted SRT -> ")
     assert out.strip().endswith("(3 cues)")
-    assert (src.parent / "final" / "proj_farmer_adapted.srt").is_file()
+    assert (proj / "final" / "proj_farmer_adapted.srt").is_file()
+    assert not (src.parent / "final").exists()
 
 
 def test_cli_export_srt_options(tmp_path, capsys):
     proj, src = _make_project(tmp_path, SHOTS, bible=False)
     rc = cli.main(["export-srt", str(proj), "--source-srt", str(src), "--name", "n1", "--prefer", "manifest"])
     assert rc == 0
-    assert (src.parent / "final" / "n1_adapted.srt").is_file()
+    assert (proj / "final" / "n1_adapted.srt").is_file()
 
 
 def test_cli_export_srt_errors_return_2(tmp_path, capsys):
@@ -203,7 +205,7 @@ def test_compile_exports_by_default_and_flag_disables(tmp_path, monkeypatch, cap
     # compile_project_dir is stubbed (a real compile is heavy); the manifest is already on disk.
     _fake_compile(monkeypatch)
     proj, src = _make_project(tmp_path, SHOTS)
-    final_srt = src.parent / "final" / "proj_farmer_adapted.srt"
+    final_srt = proj / "final" / "proj_farmer_adapted.srt"
 
     assert cli.main(["compile", str(proj), "--no-export-srt"]) == 0
     assert not final_srt.exists()
@@ -218,7 +220,7 @@ def test_compile_hook_failure_does_not_fail_compile(tmp_path, monkeypatch, capsy
     proj, src = _make_project(tmp_path, [_shot("S1", 1.0, 2.0)])  # no cues -> export raises ValueError
     assert cli.main(["compile", str(proj)]) == 0
     assert "[!] export-srt skipped" in capsys.readouterr().err
-    assert not (src.parent / "final").exists()
+    assert not (proj / "final").exists()
 
 
 def test_compile_hook_silent_without_source_srt_path(tmp_path, monkeypatch, capsys):
@@ -227,4 +229,4 @@ def test_compile_hook_silent_without_source_srt_path(tmp_path, monkeypatch, caps
     assert cli.main(["compile", str(proj)]) == 0
     captured = capsys.readouterr()
     assert "Adapted SRT" not in captured.out and "[!]" not in captured.err
-    assert not (src.parent / "final").exists()
+    assert not (proj / "final").exists()

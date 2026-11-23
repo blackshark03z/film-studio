@@ -123,6 +123,9 @@ def _clip_integrity_bad(clip: Path, qc_rec: Optional[Dict[str, Any]] = None) -> 
     return bool(want) and _file_sha256(clip) != want
 
 
+MIN_CLIP_BYTES = 100 * 1024  # smaller files are treated as truncated/corrupt and never become candidates
+
+
 def _discover_all_clip_candidates(
     project_dir: Path,
     manifest: Dict[str, Any],
@@ -133,8 +136,18 @@ def _discover_all_clip_candidates(
     cand_map: Dict[str, List[Path]] = {}
     seen_resolved: Dict[str, set] = {}
 
+    logged_small: Set[str] = set()
+
     def _add_candidate(sid: str, path: Path) -> None:
-        if not path.exists() or path.stat().st_size < 100 * 1024:
+        if not path.exists():
+            return
+        size = path.stat().st_size
+        if size < MIN_CLIP_BYTES:
+            key = str(path.resolve())
+            if key not in logged_small:
+                logged_small.add(key)
+                print(f"[!] clip skipped for shot {sid}: {path} is {size} bytes (< {MIN_CLIP_BYTES} bytes, "
+                      "likely truncated or corrupt)", file=sys.stderr)
             return
         res_str = str(path.resolve())
         seen = seen_resolved.setdefault(sid, set())
@@ -415,7 +428,7 @@ def cmd_compile(args) -> int:
 
 
 def _export_srt_after_compile(pdir: Path) -> None:
-    """Best effort: save the adapted SRT next to the original script. Never fails the compile."""
+    """Best effort: save the adapted SRT in `<project>/final/`. Never fails the compile."""
     from muse_studio.core.srt_export import export_adapted_srt_with_count
 
     try:
@@ -438,6 +451,7 @@ def cmd_export_srt(args) -> int:
             source_srt=Path(args.source_srt) if args.source_srt else None,
             name=args.name,
             prefer=args.prefer,
+            out_dir=Path(args.out_dir) if args.out_dir else None,
         )
     except ValueError as exc:
         print(f"[!] export-srt: {exc}", file=sys.stderr)
@@ -1280,6 +1294,25 @@ def cmd_assemble(args) -> int:
     else:
         clip_map = _discover_existing_clip_map(pdir, manifest)
 
+    shot_ids = [str(s["shot_id"]) for s in manifest.get("shots", [])]
+    missing_shots = [sid for sid in shot_ids if sid not in clip_map]
+    allow_missing = bool(getattr(args, "allow_missing", False))
+    if missing_shots and not allow_missing:
+        print(json.dumps({
+            "success": False,
+            "error": "MISSING_SHOTS",
+            "total_shots": len(shot_ids),
+            "shots_found": len(shot_ids) - len(missing_shots),
+            "missing_shots": missing_shots,
+            "message": f"{len(missing_shots)} of {len(shot_ids)} manifest shots have no usable clip "
+                       f"({', '.join(missing_shots)}). Clips under {MIN_CLIP_BYTES} bytes are ignored (see the "
+                       "'clip skipped' lines above). Fix them, or pass --allow-missing to assemble a partial master.",
+        }, indent=2, ensure_ascii=False))
+        return 1
+    if missing_shots:
+        print(f"[!] --allow-missing: assembling {len(shot_ids) - len(missing_shots)}/{len(shot_ids)} shots; "
+              f"missing: {', '.join(missing_shots)}", file=sys.stderr)
+
     out_mp4 = Path(args.output) if args.output else (pdir / "MASTER_OUTPUT" / "final_master_1080p.mp4")
     res = MasterAssembler.assemble_project(
         shots_manifest=manifest,
@@ -1298,6 +1331,9 @@ def cmd_assemble(args) -> int:
         export_stems=not bool(getattr(args, "no_stems", False)),
         build_promo_kit=bool(getattr(args, "promo_kit", False)),
     )
+    if isinstance(res, dict):
+        res["total_shots"] = len(shot_ids)
+        res["missing_shots"] = missing_shots
     sync_project_to_web_ui(pdir)
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0
@@ -1427,7 +1463,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_esrt = sub.add_parser("export-srt")
     p_esrt.add_argument("project_dir")
     p_esrt.add_argument("--source-srt", default=None, help="Original SRT; default: story_bible.json source_srt_path")
-    p_esrt.add_argument("--name", default=None, help="Output base name; default: project folder name")
+    p_esrt.add_argument("--name", default=None,
+                        help="Output base name (a trailing `_adapted.srt`/`.srt` is stripped); default: project folder name")
+    p_esrt.add_argument("--out-dir", default=None,
+                        help="Output folder; default: <project_dir>/final (never the original script folder)")
     p_esrt.add_argument("--prefer", default="auto", choices=["auto", "manifest", "master"])
     p_esrt.set_defaults(func=cmd_export_srt)
 
@@ -1501,6 +1540,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--no-grain", action="store_true", help="Tắt lớp hạt phim 35mm")
     p_asm.add_argument("--no-timbre-lock", action="store_true", help="Tắt khóa màu giọng nhân vật FIR")
     p_asm.add_argument("--no-jl-cuts", action="store_true", help="Tắt gối thoại J/L-Cut")
+    p_asm.add_argument("--allow-missing", action="store_true",
+                       help="Assemble even if some manifest shots have no usable clip (default: fail and list them)")
     p_asm.set_defaults(func=cmd_assemble)
 
     p_del = sub.add_parser("deliver")

@@ -1,6 +1,6 @@
-"""Export the adapted SRT of a film next to its original script, in `<source parent>/final/`.
+"""Export the adapted SRT of a film into `<project_dir>/final/` (or an explicit `out_dir`).
 
-The original SRT is only read, never modified. The adapted SRT is built either from the real cut
+The original SRT (the script input folder) is only read, never written to. The adapted SRT is built either from the real cut
 (`MASTER_OUTPUT/final_master_1080p.srt`) or from the compiled `shots_manifest.json` (source timeline).
 """
 from __future__ import annotations
@@ -134,12 +134,25 @@ def _atomic_write(out: Path, text: str) -> None:
                 pass
 
 
+def _clean_stem(name: str) -> str:
+    """Strip a trailing `.srt` / `_adapted.srt` so the `_adapted.srt` suffix is never doubled."""
+    stem = name.strip()
+    for suffix in ("_adapted.srt", ".srt"):
+        if stem.lower().endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    if stem.lower().endswith("_adapted"):
+        stem = stem[: -len("_adapted")]
+    return stem.strip()
+
+
 def export_adapted_srt_with_count(
     project_dir: Path,
     *,
     source_srt: Optional[Path] = None,
     name: Optional[str] = None,
     prefer: str = "auto",
+    out_dir: Optional[Path] = None,
 ) -> Tuple[Path, int]:
     """Same as `export_adapted_srt` but also returns the number of cues written."""
     if prefer not in PREFER_CHOICES:
@@ -149,8 +162,12 @@ def export_adapted_srt_with_count(
         raise ValueError(f"project dir not found: {project_dir}")
 
     src = _resolve_source_srt(project_dir, source_srt)
-    final_dir = src.parent / FINAL_DIRNAME
-    stem = (name or project_dir.resolve().name).strip()
+    if out_dir is None:
+        final_dir = project_dir / FINAL_DIRNAME
+    else:
+        final_dir = Path(out_dir)
+        final_dir = final_dir if final_dir.is_absolute() else (project_dir / final_dir)
+    stem = _clean_stem(name or project_dir.resolve().name)
     if not stem:
         raise ValueError("empty output name")
     out = final_dir / f"{stem}_adapted.srt"
@@ -192,6 +209,9 @@ def export_adapted_srt(
     source_srt: Optional[Path] = None,
     name: Optional[str] = None,
     prefer: str = "auto",
+    out_dir: Optional[Path] = None,
 ) -> Path:
-    """Write `<source_srt.parent>/final/<name or project dir name>_adapted.srt` and return its path."""
-    return export_adapted_srt_with_count(project_dir, source_srt=source_srt, name=name, prefer=prefer)[0]
+    """Write `<out_dir or project_dir/final>/<name or project dir name>_adapted.srt` and return its path."""
+    return export_adapted_srt_with_count(
+        project_dir, source_srt=source_srt, name=name, prefer=prefer, out_dir=out_dir
+    )[0]
