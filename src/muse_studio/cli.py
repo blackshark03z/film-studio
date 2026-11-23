@@ -495,6 +495,45 @@ def cmd_normalize_srt(args) -> int:
     return 0
 
 
+def _cmd_preprod_review(project_dir: Path, args) -> int:
+    """Review gate after `preprod finish`: prepares lens tasks (exit 2), then applies one fix round (exit 0 / 6)."""
+    try:
+        from .core import preprod_review as rv
+        from .core import preprod as pp
+    except ImportError:  # pragma: no cover
+        from core import preprod_review as rv
+        from core import preprod as pp
+    fa = {}
+    rep_path = project_dir / "preprod_report.json"
+    if rep_path.is_file():
+        fa = (json.loads(rep_path.read_text(encoding="utf-8")).get("finish_args") or {})
+    audio_mode = args.audio_mode or fa.get("audio_mode") or "native_drama"
+    cutaways = args.cinematic_cutaways or bool(fa.get("cinematic_cutaways"))
+    state = rv.review_dir(project_dir) / "review_state.json"
+    if not args.code_only and (args.prepare or not state.is_file()):
+        plan = rv.review_prepare(project_dir)
+        print(f"[i] preprod review: wrote {len(plan['plan'])} lens tasks for {len(plan['chapters'])} chapters; "
+              f"{len(plan['code_findings'])} code findings so far")
+        print("    run one subagent per task (parallel), each writes only its answer file, then re-run `preprod review`")
+        print(f"    tasks: {rv.review_dir(project_dir)}")
+        return rv.EXIT_REVIEW_WAITING
+    code, rep = rv.review_gate(project_dir, audio_mode=audio_mode, cinematic_cutaways=cutaways,
+                               code_only=args.code_only)
+    la = rep.get("lens_answers") or {}
+    if code in (2, 3):
+        print(f"[!] preprod review exit {code}: missing {la.get('missing', [])[:10]} "
+              f"rejected {list((la.get('rejected') or {}).items())[:3]}")
+    else:
+        s = rep["summary"]
+        tag = "[!]" if code else "[+]"
+        print(f"{tag} preprod review exit {code}: HARD {s['hard']} (open {s['hard_open']}, fixed {s['hard_fixed']}), "
+              f"WARN {s['warn']}; classes {s['hard_by_class']}; review {rep['phases_s']['review_total']} s")
+        if code:
+            print("    keyframes are BLOCKED until the open HARD findings are fixed (see PREPROD_REVIEW.md)")
+    print(f"    report: {project_dir / 'PREPROD_REVIEW.md'}")
+    return code
+
+
 def cmd_preprod(args) -> int:
     """Fast pre-production: prepare tasks -> (LLM fan-out) -> finish. Prints a short summary only."""
     try:
@@ -544,6 +583,8 @@ def cmd_preprod(args) -> int:
             if row["state"] != "answered":
                 print(f"    {row['task']}: {row['state']} {('- ' + row['errors'][0]) if row['errors'] else ''}")
         return 0
+    if args.preprod_cmd == "review":
+        return _cmd_preprod_review(project_dir, args)
     code, rep = pp.finish(project_dir, audio_mode=args.audio_mode, cinematic_cutaways=args.cinematic_cutaways,
                           force=args.force)
     val = rep.get("validation", {})
@@ -1611,7 +1652,13 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Overwrite a beats.json / story_bible.json that preprod did not write")
     p_pre_st = pre_sub.add_parser("status")
     p_pre_st.add_argument("project_dir")
-    for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st):
+    p_pre_rv = pre_sub.add_parser("review", help="Review gate after finish: continuity / story flow / generability")
+    p_pre_rv.add_argument("project_dir")
+    p_pre_rv.add_argument("--audio-mode", default=None, choices=["native_drama", "hybrid_narrated"])
+    p_pre_rv.add_argument("--cinematic-cutaways", action="store_true")
+    p_pre_rv.add_argument("--prepare", action="store_true", help="Rewrite the lens tasks (after a new finish)")
+    p_pre_rv.add_argument("--code-only", action="store_true", help="Deterministic checks only, no lens answers")
+    for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st, p_pre_rv):
         _p.set_defaults(func=cmd_preprod)
 
     p_norm = sub.add_parser("normalize-srt")

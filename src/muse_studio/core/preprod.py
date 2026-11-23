@@ -1643,7 +1643,8 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
     segments = _read_json(pdir / "segments.json")
     phases: Dict[str, float] = {}
     report: Dict[str, Any] = {"schema_version": SCHEMA_VERSION, "project_dir": str(project_dir),
-                              "finished_at": _now_iso(), "phases_s": phases}
+                              "finished_at": _now_iso(), "phases_s": phases,
+                              "finish_args": {"audio_mode": audio_mode, "cinematic_cutaways": cinematic_cutaways}}
 
     def save(code: int) -> Tuple[int, Dict[str, Any]]:
         phases["finish_total"] = round(time.perf_counter() - t_all, 3)
