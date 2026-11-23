@@ -14,7 +14,8 @@
 | L3 P1 post rehearsal | `p1-post-rehearsal` | small post-stage fixes only | placeholder-clip run of assembly → subs → mix → master QC on a copy; answer whether backlog (b) blocks the P1 lane |
 
 - Why Sonnet for all three: specs are fixed and scoped; Opus stays on S5 (lane design) and the coordinator review.
-- Owner question open: narration voicing for P1 (native_drama = no narrator voice vs `hybrid_narrated`).
+- Owner decision 2026-11-23: P1 has **no narrator** — `audio_mode: native_drama` (already set in
+  `projects/p1_farmer_demo/shots_manifest.json`); only character dialogue is voiced, narration stays unvoiced.
   Cue 14 truncation is in the source script itself, not a pack error.
 
 # 2026-11-23 — D: cleanup (Owner "Group 1 + D:\Muse") + coordinator handoff
