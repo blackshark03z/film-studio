@@ -151,6 +151,10 @@ _TASK_FAILURE_MARKERS = (
     ("isn't in the workspace", "handoff_not_in_user_files"),
     ("never arrived", "handoff_not_in_user_files"),
 )
+# A "Complete" task whose status / summary also reports a success (a retry, a packaged result) is inconclusive: the
+# failure words may describe an earlier attempt and the result can still be in the chat.
+_TASK_SUCCESS_CUES = ("retried", "retry", "succeeded", "successfully", "packaged", "result zip", "result.zip",
+                      "_result", "delivered", "ready", "saved", "rendered all", "all six", "all 6", "attached")
 _WORD_NUM = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
 
 
@@ -247,7 +251,7 @@ def task_dialog_evidence(dialog: Optional[Dict[str, Any]], batch_id: str) -> Dic
     """Evidence from one open task dialog: whether it names the batch (the identity check) and whether it proves a
     Muse-side failure. Only a FINISHED task can: badge "Error" (reason from its status line / summary, else
     "task_error"), or badge "Complete" whose status line or summary says the handoff was missing / nothing was
-    rendered. A running task, an unknown badge, a failed step later superseded by success, and marker words inside
+    rendered and reports no success (a retry, a packaged result: `_TASK_SUCCESS_CUES`). A running task, an unknown badge, a failed step later superseded by success, and marker words inside
     the step bodies (e.g. a quoted `|| echo "NOT FOUND in user/files"` command) never count."""
     import re
     d = dialog or {}
@@ -264,7 +268,12 @@ def task_dialog_evidence(dialog: Optional[Dict[str, Any]], batch_id: str) -> Dic
     hay = " ".join([str(d.get("status") or ""), summary]).lower()
     marker = next((why for mk, why in _TASK_FAILURE_MARKERS if mk in hay), "")
     state = badge.strip().lower()
-    reason = (marker or "task_error") if state == "error" else (marker if state == "complete" else "")
+    if state == "error":
+        reason = marker or "task_error"
+    elif state == "complete" and not any(cue in hay for cue in _TASK_SUCCESS_CUES):
+        reason = marker
+    else:
+        reason = ""
     return {"names_batch": named, "badge": badge, "title": str(d.get("title") or "")[:200],
             "status": str(d.get("status") or "")[:300], "summary": summary, "failed_steps": failed,
             "failure": reason}
@@ -1037,8 +1046,9 @@ class HeadlessMuseClient:
 
     async def list_activity_items(self, page: Page, account_id: Optional[str] = None,
                                   max_rounds: int = 12) -> List[Dict[str, Any]]:
-        """Every task listed in the Activity panel as {"key", "group", "lines"}, page order (newest first). Opens the
-        panel when no date group shows, expands collapsed date groups, then scrolls it until nothing new appears.
+        """Every task listed in the Activity panel as {"key", "group", "lines", "dup"}, page order (newest first).
+        Opens the panel when no date group shows, expands collapsed date groups, then scrolls it until it stops moving
+        (or `max_rounds`). Tasks sharing (group, title, time) are all kept and flagged `dup`.
         Read-only: panel / group toggles and scrolling only. Keys are only valid until the next enumeration."""
         items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
         if not items:
@@ -1051,17 +1061,23 @@ class HeadlessMuseClient:
             await self._check_page_errors(page, account_id)
             items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
         expanded: set = set()
-        seen: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-        for round_i in range(max(1, int(max_rounds))):
+        seen: Dict[Tuple[str, str, str, int], Dict[str, Any]] = {}
+        dups: set = set()
+        for _round in range(max(1, int(max_rounds))):
             raise_if_halted(account_id)
             if await self._expand_collapsed_groups(page, items, account_id, expanded):
                 items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
-            before = len(seen)
+            occ: Dict[Tuple[str, str, str], int] = {}
             for it in items:
                 if it.get("key"):
-                    seen.setdefault(self._activity_identity(it), it)
-            if round_i and len(seen) == before:
-                break
+                    ident = self._activity_identity(it)
+                    occ[ident] = occ.get(ident, 0) + 1
+                    prev = seen.get(ident + (occ[ident],))
+                    if occ[ident] > 1 or (prev is not None and prev.get("lines") != it.get("lines")):
+                        dups.add(ident)   # two tasks share (group, title, time) (or may): keep both, flag them
+                    seen.setdefault(ident + (occ[ident],), it)
+            # Keep scrolling while the list moves: a group spanning several viewports adds nothing for a few rounds
+            # before the older groups load.
             raise_if_halted(account_id)
             try:
                 moved = await page.evaluate(ACTIVITY_SCROLL_JS)
@@ -1072,7 +1088,10 @@ class HeadlessMuseClient:
             await asyncio.sleep(1.0)
             await self._check_page_errors(page, account_id)   # a challenge raised by the lazy load ends the scan here
             items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
-        return list(seen.values())
+        out = [dict(it) for it in seen.values()]
+        for it in out:
+            it["dup"] = self._activity_identity(it) in dups
+        return out
 
     async def _open_activity_item(self, page: Page, item: Dict[str, Any], account_id: Optional[str],
                                   wait_s: float) -> Optional[Dict[str, Any]]:
@@ -1210,7 +1229,8 @@ class HeadlessMuseClient:
                 dialog = await self._open_activity_item(page, it, account_id, per_chat_wait_s)
                 ev = task_dialog_evidence(dialog, batch_id)
                 ev.update({"group": str(it.get("group") or "")[:60], "lines": list(it.get("lines") or [])[:4],
-                           "time_delta_s": it.get("time_delta_s"), "opened": dialog is not None})
+                           "time_delta_s": it.get("time_delta_s"), "opened": dialog is not None,
+                           "ambiguous": bool(it.get("dup"))})
                 out["matched"].append(ev)
                 card = await self._find_attachment_card(page, name, exact=True)
                 if dialog is not None:
@@ -1225,7 +1245,10 @@ class HeadlessMuseClient:
             if card is not None:
                 return await _download(card)
             named = [e for e in out["matched"] if e.get("names_batch")]
-            if named and all(e.get("failure") for e in named):
+            # A task sharing its (group, title, time) with another may be a twin that is still running and could
+            # not be told apart: no failure verdict then.
+            ambiguous = any(e.get("ambiguous") for e in out["matched"])
+            if named and not ambiguous and all(e.get("failure") for e in named):
                 reasons = sorted({str(e["failure"]) for e in named})
                 out["muse_failure"] = {"reason": reasons[0] if len(reasons) == 1 else "+".join(reasons),
                                        "items": len(named)}

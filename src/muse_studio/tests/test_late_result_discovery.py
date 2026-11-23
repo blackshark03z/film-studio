@@ -259,7 +259,17 @@ def test_dialog_evidence_needs_a_finished_task_and_reads_only_its_status_and_sum
     assert H.task_dialog_evidence(dict(ok, badge="Error", status="Stopped"), "b1")["failure"] == "task_error"
     assert H.task_dialog_evidence(dict(ok, badge="Error", status="Render receipt not found in user files"),
                                   "b1")["failure"] == "handoff_not_in_user_files"
-    assert H.task_dialog_evidence(dict(ok, status="Couldn't render any shot"), "b1")["failure"] == "nothing_rendered"
+    bad = dict(ok, status="Couldn't render any shot", text="b1\nSummary\nNo video was produced.")
+    assert H.task_dialog_evidence(bad, "b1")["failure"] == "nothing_rendered"
+    # a Complete task whose summary also claims success is contradictory: inconclusive, never a failure
+    assert H.task_dialog_evidence(dict(ok, status="Couldn't render any shot"), "b1")["failure"] == ""
+
+
+def test_dialog_evidence_of_a_complete_task_that_retried_successfully_is_not_a_failure():
+    d = {"badge": "Complete", "title": "Render 6 video shots", "status": "Rendered and packaged all 6 shots",
+         "failed_steps": [], "text": "b1\nSummary\nThe first attempt could not render S06; I retried successfully and "
+                                     "packaged all six shots."}
+    assert H.task_dialog_evidence(d, "b1")["failure"] == ""
 
 
 # ---- the client: discovery on the fixture DOM -----------------------------------------------------------------------
@@ -578,6 +588,50 @@ def test_a_halt_published_while_the_list_is_read_again_stops_the_click(tmp_path,
     with pytest.raises(BlockedException):
         _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
     assert page.clicks == []
+
+
+def _clone(node, parent):
+    n = F.Node(node.tag, dict(node.attrs), parent)
+    n.kids = [k if isinstance(k, str) else _clone(k, n) for k in node.kids]
+    return n
+
+
+def test_a_twin_task_with_the_same_title_and_time_blocks_the_failure_verdict(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+    node = page.item_node("18:03")
+    twin = _clone(node, node.parent)
+    node.parent.kids.insert(node.parent.kids.index(node) + 1, twin)
+    for n in [twin] + list(twin.walk()):      # the twin is still running
+        n.kids = ["Rendering shots" if isinstance(k, str) and k.strip() == "Render receipt not found in user files"
+                  else k for k in n.kids]
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert out["activity_items"] == 31 and out["candidates"] == 2, out
+    assert all(e["ambiguous"] for e in out["matched"]) and out["muse_failure"] is None
+
+
+class _ScrollPage:
+    """Activity list that adds an older group only after three scrolls (a group spanning several viewports)."""
+
+    def __init__(self, batches):
+        self.batches, self.i = batches, 0
+
+    async def evaluate(self, script, *a):
+        if script == H.ACTIVITY_ITEMS_JS:
+            return self.batches[min(self.i, len(self.batches) - 1)]
+        if script == H.ACTIVITY_SCROLL_JS:
+            self.i += 1
+            return self.i < len(self.batches)
+        raise AssertionError("unexpected script")
+
+
+def test_scrolling_continues_past_rounds_that_add_nothing(monkeypatch):
+    a = [{"key": "0", "group": "Today", "expanded": True, "lines": ["Render 6 video shots", "Running", "18:03"]}]
+    b = a + [{"key": "1", "group": "Nov 20", "expanded": True, "lines": ["Render 6 video shots", "Done", "16:35"]}]
+    page = _ScrollPage([a, a, a, b])
+    c = _scan_client(monkeypatch, page)
+    got = asyncio.run(c.list_activity_items(page, "acct-1"))
+    assert [it["lines"][-1] for it in got] == ["18:03", "16:35"] and not any(it["dup"] for it in got)
 
 
 def test_a_collapsed_date_group_is_expanded_and_searched(tmp_path, monkeypatch):
