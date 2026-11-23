@@ -19,7 +19,8 @@
   agentic_v2 1 (real film08 data), defect_custody 1 (real film06 review data).
 - Tag `studio-rt-20261123-5` (362615c9) built on `D:/film-work/_rt` (C: is full) + `runtime check` ok, manifest
   sha256 8c8d0196...3531. Merged studio/round-b -> feature/drama-preprod-p0 (90bff83e; code = tested tree).
-- Disk: C: 0.77 GB free. Old tags in C:/film-work/_rt (~1.7 GB each) wait for the Owner's yes to delete.
+- Disk: Owner said yes -> deleted the 9 old runtime tags in C:/film-work/_rt (20261122-1..5, 20261123-1..4: src,
+  .browsers, .venv; manifests kept; worktree records pruned). C: 0.77 -> 8.97 GB free. Only tag -5 (D:) remains.
 - BACKLOG: M3 follow-ups; R3 #2; AFP_EVIDENCE_CONFLICT -> version evidence; embedded unconfirmed copy; qc-audit
   scene-cut detection inside a take; test venv: install film_studio/muse_studio (editable) + Playwright chromium;
   pytest isolation root should honour TMP when MUSE_TEST_DATA_DIR is unset.
