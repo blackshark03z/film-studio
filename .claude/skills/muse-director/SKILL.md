@@ -91,6 +91,8 @@ The SOT diagram draws 2.5 before 3; follow this order instead.
 
 Prefix every command with `python -m muse_studio.`. Full flag notes: `references/commands.md`.
 
+**Fast route for stages 1-3a:** `cli preprod prepare → condense → bible → chunks → finish → review` writes `beats.json`, `story_bible.json` and a rated `shots_manifest.json`; `preprod review` exit 6 blocks keyframes. See `references/preprod.md`.
+
 ## Per-stage director checks
 
 - **1 → 2:** keep source order and provenance. `srt-audit` checks only three HARD gates: no uncovered story tail,
@@ -167,4 +169,5 @@ Stage reached · commands run (simulate or live) · PASS/FAIL counts with report
 - `references/commands.md` — every verified command and flag, exit codes, outputs.
 - `references/generability.md` — beat rating, restage options, send caps.
 - `references/interaction-contract.md` — addressee, listener anchor, marks, gaze, custody, hand-off.
+- `references/preprod.md` — fast pre-production: SRT → rated manifest in code + subagents, and the review gate before keyframes.
 - `references/lessons.md` — defect → evidence → stage → check ledger.
