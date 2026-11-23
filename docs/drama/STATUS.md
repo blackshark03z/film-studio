@@ -1,3 +1,12 @@
+# 2026-11-23 — New coordinator; S5 and P1 executors started
+
+- Coordinator session local_f5bdbe1e (single writer of `main`) took over after the previous one's 2nd compact.
+- Started (the two cards proposed earlier were never clicked): `s5-stills-lane` (local_7057e45f, Opus, own
+  worktree, branch `studio/s5-stills-lane`, fake-engine tests, Codex ≤3 rounds, no merge/tag) and `p1-farmer-pack`
+  (local_490b66de, Sonnet, main checkout, project `p1_farmer_demo`, no sends, no source edits, no commits).
+  Reports: `S5_REPORT.md` / `P1_PACK_REPORT.md` in the coordinator's side-session notes folder.
+- Next: review S5 diff -> merge -> tag `studio-rt-20261123-7`; review P1 pack; then keyframe + video lane sends.
+
 # 2026-11-23 — Old folder D:\AI FILM MAKER deleted; useful text kept in D:\_film_archive
 
 - Owner: "Xem những báo cáo/ nghiên cứu bằng văn bản hữu ích thì giữ lại, những gì không dùng nữa thì xem xét xóa".
