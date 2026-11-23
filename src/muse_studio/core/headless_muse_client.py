@@ -73,38 +73,259 @@ def safe_chat_url(url: Any, muse_url: str) -> str:
     return urlunsplit((got.scheme, got.netloc, path, "", ""))
 
 
-# Muse chat discovery (L47): anchors on the page, and the sidebar scroll that lazily loads older chats. Read-only.
-COLLECT_LINKS_JS = "Array.from(document.querySelectorAll('a[href]')).map(a => a.href)"
-SCROLL_SIDEBAR_JS = (
-    "(() => { const els = Array.from(document.querySelectorAll('nav, aside, [role=navigation]')); "
-    "els.forEach(e => { e.scrollTop = e.scrollHeight; "
-    "e.querySelectorAll('*').forEach(c => { if (c.scrollHeight > c.clientHeight + 20) c.scrollTop = c.scrollHeight; }); }); "
-    "return els.length; })()"
+# Muse late-result discovery (L49, 2026-11-23 live probe). Muse keeps ONE main chat at the root URL; every relay message
+# starts a background task listed in the right-hand Activity panel (date groups "Today" / "Yesterday" / "Nov 20", each
+# item a button with title, status line and local time "18:03"). Clicking an item opens a task dialog (badge "Error" /
+# "Complete", title, status line, step list, "Summary"); the URL does not change. Result zips are attachment cards in
+# the main chat. All of this is read-only: the scripts below only read text, mark item buttons and scroll.
+ACTIVITY_ITEMS_JS = r"""
+(() => {
+  const out = [];
+  let n = 0, g = 0;
+  for (const h of Array.from(document.querySelectorAll('h3 > button[aria-expanded]'))) {
+    if (h.closest('section')) continue;   // the "N scheduled tasks" block holds schedules, not task runs
+    const group = (h.innerText || '').trim().slice(0, 60);
+    const hkey = String(g++);
+    h.setAttribute('data-afp-group', hkey);
+    const expanded = h.getAttribute('aria-expanded') === 'true';
+    const box = h.parentElement && h.parentElement.parentElement && h.parentElement.parentElement.parentElement;
+    const list = box && box.children.length > 1 ? box.children[1] : null;
+    if (!list || !expanded) { out.push({key: '', hkey, group, expanded, lines: []}); continue; }
+    for (const b of Array.from(list.querySelectorAll('button'))) {
+      const lines = (b.innerText || '').split('\n').map(s => s.trim()).filter(Boolean).slice(0, 4).map(s => s.slice(0, 200));
+      if (lines.length < 2) continue;
+      const key = String(n++);
+      b.setAttribute('data-afp-activity', key);
+      out.push({key, group, expanded: true, lines});
+    }
+  }
+  return out;
+})()
+"""
+# Scrolls the Activity panel's scroll container one page down (lazy groups); returns false when nothing scrolls.
+ACTIVITY_SCROLL_JS = r"""
+(() => {
+  const h = Array.from(document.querySelectorAll('h3 > button[aria-expanded]')).find(x => !x.closest('section'));
+  let e = h;
+  while (e && e.parentElement) {
+    if (e.scrollHeight > e.clientHeight + 20 && getComputedStyle(e).overflowY !== 'visible') break;
+    e = e.parentElement;
+  }
+  if (!e || e === document.body || e === document.documentElement) return false;
+  const before = e.scrollTop;
+  e.scrollTop = before + Math.max(200, e.clientHeight - 40);
+  return e.scrollTop > before;
+})()
+"""
+# The open task dialog: badge, title, status line, failed step labels and the whole text (for the batch_id check).
+TASK_DIALOG_JS = r"""
+(() => {
+  const ds = Array.from(document.querySelectorAll('[role=dialog]')).filter(d => d.getAttribute('data-state') !== 'closed');
+  const d = ds.length ? ds[ds.length - 1] : null;
+  if (!d) return null;
+  const h2 = d.querySelector('h2');
+  const spans = h2 ? Array.from(h2.children).filter(c => c.tagName === 'SPAN').map(s => (s.innerText || '').trim()) : [];
+  const p = h2 && h2.parentElement ? Array.from(h2.parentElement.children).find(c => c.tagName === 'P') : null;
+  const failed = Array.from(d.querySelectorAll('[data-testid=goal-action-failed-icon]')).map(i => {
+    const b = i.closest('button'); return b ? (b.innerText || '').trim().slice(0, 200) : ''; });
+  return {badge: spans.length > 1 ? spans[0].slice(0, 40) : '', title: (spans.length ? spans[spans.length - 1] : '').slice(0, 200),
+          status: p ? (p.innerText || '').trim().slice(0, 2000) : '', failed_steps: failed,
+          text: (d.innerText || '').slice(0, 30000)};
+})()
+"""
+# Scrolls every scrollable element outside the Activity panel one page up, so the main chat renders older cards.
+CHAT_SCROLL_UP_JS = r"""
+(() => {
+  let moved = 0;
+  for (const e of Array.from(document.querySelectorAll('main, main *, body > div *'))) {
+    if (e.scrollHeight <= e.clientHeight + 20 || e.scrollTop <= 0) continue;
+    if (e.querySelector('h3 > button[aria-expanded]') || e.closest('[role=dialog]')) continue;
+    const st = getComputedStyle(e).overflowY;
+    if (st !== 'auto' && st !== 'scroll') continue;
+    e.scrollTop = Math.max(0, e.scrollTop - Math.max(400, e.clientHeight)); moved++;
+  }
+  return moved;
+})()
+"""
+
+_TASK_DIALOG_TEXT_CAP = 30000   # the text slice in TASK_DIALOG_JS
+_TASK_SUMMARY_CAP = 6000
+_TASK_STATUS_CAP = 2000     # the status slice in TASK_DIALOG_JS
+_MONTHS = {m: i + 1 for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
+                                           "dec"))}
+# A task that proves Muse never had the handoff (or rendered nothing): its result can never arrive.
+_TASK_FAILURE_MARKERS = (
+    ("not found in user/files", "handoff_not_in_user_files"),
+    ("not found in user files", "handoff_not_in_user_files"),
+    ("receipt not found", "handoff_not_in_user_files"),
+    ("handoff verification failed", "handoff_verification_failed"),
+    ("no files found", "handoff_not_in_user_files"),
+    # whole-batch statements only: "could not render S06" (one shot) is not a failure of the batch
+    ("couldn't render them", "nothing_rendered"),
+    ("could not render them", "nothing_rendered"),
+    ("couldn't render any", "nothing_rendered"),
+    ("could not render any", "nothing_rendered"),
+    ("couldn't render the batch", "nothing_rendered"),
+    ("could not render the batch", "nothing_rendered"),
+    ("nothing was rendered", "nothing_rendered"),
+    ("no shots were rendered", "nothing_rendered"),
+    ("no videos were rendered", "nothing_rendered"),
+    ("can't find that handoff", "handoff_not_in_user_files"),
+    ("isn't in the workspace", "handoff_not_in_user_files"),
+    ("never arrived", "handoff_not_in_user_files"),
 )
-_NON_CHAT_SEGMENTS = frozenset({
-    "settings", "setting", "pricing", "plans", "billing", "account", "login", "logout", "signin", "signup", "auth",
-    "docs", "help", "support", "terms", "privacy", "legal", "blog", "about", "download", "downloads", "api",
-})
+# A "Complete" task whose status / summary also reports a success (a retry, a packaged result) is inconclusive: the
+# failure words may describe an earlier attempt and the result can still be in the chat.
+_TASK_SUCCESS_CUES = ("retried", "retry", "succeeded", "successfully", "packaged", "result zip", "result.zip",
+                      "_result", "delivered", "ready", "saved", "rendered all", "all six", "all 6", "attached",
+                      "generated", "in progress", "delivery", "videos are", "shots are")
+# "could not render any more shots" after rendering some is a partial result, not a failure of the batch
+_TASK_MARKER_QUALIFIER = r"\s*(?:more|further|other|remaining|of the remaining|additional)\b"
+# a report that some shots did render ("Rendered S01 through S05", "produced 4 videos") is a partial success
+_TASK_PARTIAL_RENDER = (r"\b(?:rendered|produced|created|made|finished)\s+(?:s\d|shots?\b|videos?\b|clips?\b|\d|one\b|"
+                        r"two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|the first|some\b|several\b|most\b)")
+_WORD_NUM = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
+
+
+def activity_item_time(group: str, time_txt: str, now_local: Any) -> Any:
+    """Local datetime of an Activity item from its date group ("Today", "Yesterday", "Nov 20", "20 Nov",
+    "20 thg 11") and its time line ("18:03", "6:03 PM"); None when either does not parse."""
+    import re
+    from datetime import datetime, timedelta
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*(?:([ap])\.?\s*m\.?)?\s*", str(time_txt or ""), re.I)
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if m.group(3):
+        if not 1 <= hh <= 12:
+            return None
+        hh = hh % 12 + (12 if m.group(3).lower() == "p" else 0)
+    if hh > 23 or mm > 59:
+        return None
+    g = str(group or "").strip().lower()
+    if g == "today":
+        day = now_local.date()
+    elif g == "yesterday":
+        day = (now_local - timedelta(days=1)).date()
+    else:
+        month = dom = year = None
+        a = re.fullmatch(r"([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?", g)
+        b = re.fullmatch(r"(\d{1,2})\s+([a-z]{3})[a-z]*\.?(?:,?\s+(\d{4}))?", g)
+        c = re.fullmatch(r"(\d{1,2})\s+thg\s+(\d{1,2})(?:,?\s*(\d{4}))?", g)
+        if a and a.group(1) in _MONTHS:
+            month, dom, year = _MONTHS[a.group(1)], int(a.group(2)), a.group(3)
+        elif b and b.group(2) in _MONTHS:
+            month, dom, year = _MONTHS[b.group(2)], int(b.group(1)), b.group(3)
+        elif c:
+            month, dom, year = int(c.group(2)), int(c.group(1)), c.group(3)
+        if month is None:
+            return None
+        try:
+            if year:
+                day = datetime(int(year), month, dom).date()
+            else:
+                day = datetime(now_local.year, month, dom).date()
+                if day > now_local.date():   # "Dec 30" seen on Jan 2 without a year: last year
+                    day = datetime(now_local.year - 1, month, dom).date()
+        except ValueError:
+            return None
+    return datetime(day.year, day.month, day.day, hh, mm)
+
+
+def _title_fits(text: str, kind: str, slot_count: Optional[int]) -> bool:
+    """An Activity title that reads like this batch's task: "Render 6 video shots" / "Generate 3 keyframes"."""
+    import re
+    t = text.lower()
+    if kind == "stills":
+        fits = "keyframe" in t
+    else:
+        fits = bool(re.search(r"\b(render|video|shot)", t)) and "keyframe" not in t
+    if fits and slot_count:
+        n = int(slot_count)
+        counts = re.findall(r"\b\d+\b", t)
+        fits = not counts or str(n) in counts or _WORD_NUM.get(n, "\0") in t
+    return fits
+
+
+def rank_activity_items(items: List[Dict[str, Any]], *, batch_id: str, kind: str, slot_count: Optional[int],
+                        submitted_epoch: Optional[float], now_local: Any, limit: int,
+                        window_s: Tuple[float, float] = (-180.0, 6 * 3600.0)) -> List[Dict[str, Any]]:
+    """The Activity items worth opening for one batch, best first, at most `limit`. An item names the batch, or it
+    started inside `window_s` of the submit time (local clock, minute precision); one naming the batch ranks first,
+    then a fitting title ("Render 6 video shots" / "Generate 3 keyframes"), then the time distance. Without a submit
+    time only items that name the batch or carry a fitting title count, in page order."""
+    import re
+    from datetime import datetime
+    sub = datetime.fromtimestamp(float(submitted_epoch)) if submitted_epoch else None
+    bid = re.compile(r"(?<![0-9a-z])" + re.escape(batch_id.lower()) + r"(?![0-9a-z])") if batch_id else None
+    ranked = []
+    for pos, it in enumerate(items):
+        lines = [str(x) for x in (it.get("lines") or [])]
+        if len(lines) < 2 or not it.get("key"):
+            continue
+        named = bool(bid and bid.search(" ".join(lines).lower()))
+        fits = _title_fits(lines[0], kind, slot_count)
+        t = activity_item_time(str(it.get("group") or ""), lines[-1], now_local)
+        delta = (t - sub).total_seconds() if (t is not None and sub is not None) else None
+        in_window = delta is not None and window_s[0] <= delta <= window_s[1]
+        if not (named or in_window or (sub is None and fits)):
+            continue
+        ranked.append(((0 if named else 1, 0 if fits else 1, abs(delta) if delta is not None else float("inf"), pos),
+                       {**it, "time_delta_s": delta}))
+    ranked.sort(key=lambda r: r[0])
+    return [r[1] for r in ranked[:max(0, int(limit))]]
+
+
+def task_dialog_evidence(dialog: Optional[Dict[str, Any]], batch_id: str) -> Dict[str, Any]:
+    """Evidence from one open task dialog: whether it names the batch (the identity check) and whether it proves a
+    Muse-side failure. Only a FINISHED task can: badge "Error" (reason from its status line / summary, else
+    "task_error"), or badge "Complete" whose status line or summary says the handoff was missing / nothing was
+    rendered. Either way the status line and the whole summary must report no success (a retry, a packaged result:
+    `_TASK_SUCCESS_CUES`), the summary must not be cut off, and the dialog must name no other batch (another
+    12-hex batch id or another `<id>_handoff/_result.zip`): the failure must be attributable to this batch.
+    A running task, an unknown badge, a failed step later superseded by success, and marker words inside the step
+    bodies (e.g. a quoted `|| echo "NOT FOUND in user/files"` command) never count."""
+    import re
+    d = dialog or {}
+    text = str(d.get("text") or "")
+    named = bool(batch_id) and re.search(
+        r"(?<![0-9a-zA-Z])" + re.escape(batch_id) + r"(?![0-9a-zA-Z])", text) is not None
+    bid = str(batch_id or "").lower()
+    others = sorted({t for t in re.findall(r"(?<![0-9a-z])([0-9a-f]{12})(?![0-9a-z])", text.lower()) if t != bid}
+                    | {t for t in re.findall(r"(?<![\w.\-])([\w\-]+?)_(?:kf_)?(?:handoff|result)\.zip", text.lower())
+                       if t != bid})
+    lines = [x.strip() for x in text.split("\n") if x.strip()]
+    summary = ""
+    for i, ln in enumerate(lines):
+        if ln == "Summary" and i + 1 < len(lines):
+            summary = " ".join(lines[i + 1:])     # the whole summary: a success may follow the failure it retried
+    # the dialog text is capped (TASK_DIALOG_JS); a cut summary may have lost its success line
+    truncated = (len(text) >= _TASK_DIALOG_TEXT_CAP or len(summary) > _TASK_SUMMARY_CAP
+                 or len(str(d.get("status") or "")) >= _TASK_STATUS_CAP)
+    summary = summary[:_TASK_SUMMARY_CAP]
+    failed = [str(x)[:200] for x in (d.get("failed_steps") or []) if str(x).strip()]
+    badge = str(d.get("badge") or "")[:40]
+    hay = " ".join([str(d.get("status") or ""), summary]).lower()
+    marker = next((why for mk, why in _TASK_FAILURE_MARKERS
+                   if re.search(re.escape(mk) + r"(?!" + _TASK_MARKER_QUALIFIER + r")", hay)), "")
+    state = badge.strip().lower()
+    conclusive = (not truncated and not others and not any(cue in hay for cue in _TASK_SUCCESS_CUES)
+                  and not re.search(_TASK_PARTIAL_RENDER, hay))
+    if state == "error" and conclusive:
+        reason = marker or "task_error"
+    elif state == "complete" and conclusive:
+        reason = marker
+    else:
+        reason = ""
+    return {"names_batch": named, "badge": badge, "title": str(d.get("title") or "")[:200],
+            "status": str(d.get("status") or "")[:300], "summary": summary[:400], "failed_steps": failed,
+            "other_batches": others[:5], "failure": reason}
 
 
 def _has_exact_name(text: str, name: str) -> bool:
     """`name` appears in `text` as a whole file name (not as the tail or head of a longer one)."""
     import re
     return re.search(r"(?<![\w.\-])" + re.escape(name) + r"(?![\w\-]|\.\w)", text) is not None
-
-
-def _is_chat_path(url: str, muse_url: str) -> bool:
-    """A sidebar link worth opening as a chat: a non-root path whose first segment is not a known site page."""
-    from urllib.parse import urlsplit
-    try:
-        path = urlsplit(url).path
-        base = urlsplit(muse_url).path.rstrip("/")
-    except Exception:
-        return False
-    if base and path.startswith(base + "/"):
-        path = path[len(base):]
-    segs = [x for x in path.split("/") if x]
-    return bool(segs) and segs[0].lower() not in _NON_CHAT_SEGMENTS
 
 
 def write_dispatch_receipt(directory: Path, receipt: Dict[str, Any]) -> bool:
@@ -682,20 +903,50 @@ class HeadlessMuseClient:
                             pass
 
     async def _download_from_card(self, page: Page, found_card: Any, expected_result_zip: Path,
-                                  expected_zip_name: str, account_id: Optional[str] = None) -> Path:
+                                  expected_zip_name: str, account_id: Optional[str] = None,
+                                  honour_halt: bool = False, exact_name: bool = False) -> Path:
         """Open the result attachment card and save its download to `expected_result_zip` (must be a valid ZIP).
 
         A challenge that appears once the card is open (or that makes the download fail) trips the machine-wide halt
-        (BlockedException), never a plain GenerationFailedException."""
+        (BlockedException), never a plain GenerationFailedException. With `honour_halt` (late-result discovery) a
+        machine-wide halt and a challenge page are checked right before each click. With `exact_name` (late-result recovery) the card is
+        pinned to its DOM node before scrolling and its exact file name is checked again right before the click, so
+        a virtualised list that remounts another batch's card at the same index can never be opened and saved under
+        this batch's name; a download whose own file name names another result zip is refused too."""
+        async def _halt_gate() -> None:
+            if honour_halt:
+                raise_if_halted(account_id)
+                await self._check_page_errors(page, account_id)   # a challenge shown during the scroll/wait
+                raise_if_halted(account_id)
+
+        if exact_name:
+            pin = getattr(found_card, "element_handle", None)
+            if pin is not None:
+                found_card = await pin(timeout=3000)   # a live locator re-resolves by index after a scroll
+                if found_card is None:
+                    raise GenerationFailedException(f"Thẻ {expected_zip_name} biến mất trước khi mở")
+
         await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         await asyncio.sleep(0.8)
         await found_card.scroll_into_view_if_needed()
         await page.evaluate("window.scrollBy(0, -150)")
         await asyncio.sleep(0.8)
 
+        if exact_name:
+            try:
+                txt = (await found_card.inner_text() or "").strip()
+            except Exception:
+                txt = ""
+            if (not _has_exact_name(txt, expected_zip_name) or "AFP MUSE" in txt
+                    or "The external system owns" in txt or len(txt) > 260):
+                raise GenerationFailedException(
+                    f"Thẻ kết quả đổi sau khi cuộn, không còn đúng tên {expected_zip_name}; không tải")
+
+        await _halt_gate()
         try:
             await found_card.click(force=True, timeout=5000)
         except Exception:
+            await _halt_gate()
             await found_card.dispatch_event("click")
         await asyncio.sleep(1.5)
         await self._check_page_errors(page, account_id)
@@ -710,10 +961,20 @@ class HeadlessMuseClient:
             await self._check_page_errors(page, account_id)
             raise GenerationFailedException(f"Tìm thấy thẻ {expected_zip_name} nhưng không thấy nút Download")
 
+        await _halt_gate()
         try:
             async with page.expect_download(timeout=90000) as download_info:
                 await dl_btn.first.click(force=True)
             download = await download_info.value
+            if exact_name:
+                import re
+                served = str(getattr(download, "suggested_filename", "") or "")
+                hexid = r"(?<![0-9a-f])[0-9a-f]{12}(?![0-9a-f])"
+                foreign_ids = set(re.findall(hexid, served.lower())) - set(re.findall(hexid, expected_zip_name.lower()))
+                if served and served != expected_zip_name and (
+                        foreign_ids or re.search(r"(?:_result|_handoff)\.zip$", served, re.I)):
+                    raise GenerationFailedException(
+                        f"Tải về {served!r} thay vì {expected_zip_name}; không lưu")
             await download.save_as(str(expected_result_zip))
             if not expected_result_zip.exists() or not zipfile.is_zipfile(expected_result_zip):
                 raise GenerationFailedException(
@@ -809,44 +1070,169 @@ class HeadlessMuseClient:
                 return None  # redirected away from the recorded chat: it is gone or belongs elsewhere
             start_t = time.time()
             while True:
+                raise_if_halted(account_id)
                 await self._check_page_errors(page, account_id)
                 card = await self._find_attachment_card(page, expected_result_zip.name, exact=True)
                 if card is not None:
                     return await self._download_from_card(page, card, expected_result_zip,
-                                                          expected_result_zip.name, account_id)
+                                                          expected_result_zip.name, account_id,
+                                                          honour_halt=True, exact_name=True)
                 if time.time() - start_t >= wait_seconds:
                     return None
                 await asyncio.sleep(2.5)
 
-    async def collect_chat_links(self, page: Page, limit: int, account_id: Optional[str] = None) -> List[str]:
-        """Chat URLs listed on the Muse home page / sidebar, most recent first (as the page orders them), filtered
-        through `safe_chat_url` (same host, non-root path, no query) and `_is_chat_path`, de-duplicated, at most
-        `limit`. Read-only: it only scrolls the sidebar to load more entries."""
-        found: List[str] = []
-        seen = set()
-        for round_i in range(4):  # a few scroll rounds for lazily loaded sidebars; stops as soon as nothing new shows up
+    @staticmethod
+    async def _eval_list(page: Page, script: str) -> List[Dict[str, Any]]:
+        try:
+            got = await page.evaluate(script)
+        except Exception:
+            return []
+        return [x for x in (got or []) if isinstance(x, dict)]
+
+    async def _wait_for_card(self, page: Page, name: str, account_id: Optional[str], wait_s: float):
+        """The exact `name` attachment card, polling up to `wait_s` (cards of a long chat render a moment late)."""
+        card = await self._find_attachment_card(page, name, exact=True)
+        waited = 0.0
+        while card is None and waited < wait_s:
+            await asyncio.sleep(2.0)
+            waited += 2.0
             raise_if_halted(account_id)
-            await self._check_page_errors(page, account_id)   # a challenge raised by the lazy load ends the scan here
+            await self._check_page_errors(page, account_id)
+            card = await self._find_attachment_card(page, name, exact=True)
+        return card
+
+    @staticmethod
+    def _activity_identity(it: Dict[str, Any]) -> Tuple[str, str, str]:
+        """(group, title, time) of an Activity item: stable while the task runs (its status line changes)."""
+        lines = [str(x) for x in (it.get("lines") or [])]
+        return (str(it.get("group") or ""), lines[0] if lines else "", lines[-1] if lines else "")
+
+    async def _expand_collapsed_groups(self, page: Page, items: List[Dict[str, Any]], account_id: Optional[str],
+                                       done: set, limit: int = 12) -> bool:
+        """Expand date groups shown collapsed (their tasks are not mounted). A header toggle only; each group once."""
+        clicked = False
+        for it in items:
+            if it.get("key") or it.get("expanded") or not it.get("hkey"):
+                continue
+            group = str(it.get("group") or "")
+            if group in done or len(done) >= limit:
+                continue
+            done.add(group)
+            raise_if_halted(account_id)
             try:
-                hrefs = await page.evaluate(COLLECT_LINKS_JS)
+                await page.locator(f'[data-afp-group="{it["hkey"]}"]').first.click(timeout=5000)
             except Exception:
-                hrefs = []
-            before = len(found)
-            for raw in hrefs or []:
-                url = safe_chat_url(raw, self.muse_url)
-                if url and url not in seen and _is_chat_path(url, self.muse_url):
-                    seen.add(url)
-                    found.append(url)
-            if len(found) >= limit or (round_i > 0 and len(found) == before):
-                break
+                continue
+            clicked = True
+            await asyncio.sleep(1.0)
+            await self._check_page_errors(page, account_id)
+        return clicked
+
+    async def list_activity_items(self, page: Page, account_id: Optional[str] = None,
+                                  max_rounds: int = 12) -> List[Dict[str, Any]]:
+        """Every task listed in the Activity panel as {"key", "group", "lines", "dup"}, page order (newest first).
+        Opens the panel when no date group shows, expands collapsed date groups, then scrolls it until it stops moving
+        (or `max_rounds`). Tasks sharing (group, title, time) are all kept and flagged `dup`.
+        Read-only: panel / group toggles and scrolling only. Keys are only valid until the next enumeration."""
+        items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
+        if not items:
+            raise_if_halted(account_id)
             try:
-                await page.evaluate(SCROLL_SIDEBAR_JS)
+                await page.locator('button[aria-label="Activity"]:visible').first.click(timeout=5000)
             except Exception:
+                pass
+            await asyncio.sleep(2.0)
+            await self._check_page_errors(page, account_id)
+            items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
+        expanded: set = set()
+        seen: Dict[Tuple[str, str, str, int], Dict[str, Any]] = {}
+        dups: set = set()
+        for _round in range(max(1, int(max_rounds))):
+            raise_if_halted(account_id)
+            if await self._expand_collapsed_groups(page, items, account_id, expanded):
+                items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
+            occ: Dict[Tuple[str, str, str], int] = {}
+            for it in items:
+                if it.get("key"):
+                    ident = self._activity_identity(it)
+                    occ[ident] = occ.get(ident, 0) + 1
+                    prev = seen.get(ident + (occ[ident],))
+                    if occ[ident] > 1 or (prev is not None and prev.get("lines") != it.get("lines")):
+                        dups.add(ident)   # two tasks share (group, title, time) (or may): keep both, flag them
+                    seen.setdefault(ident + (occ[ident],), it)
+            # Keep scrolling while the list moves: a group spanning several viewports adds nothing for a few rounds
+            # before the older groups load.
+            raise_if_halted(account_id)
+            try:
+                moved = await page.evaluate(ACTIVITY_SCROLL_JS)
+            except Exception:
+                moved = False
+            if not moved:
                 break
             await asyncio.sleep(1.0)
+            await self._check_page_errors(page, account_id)   # a challenge raised by the lazy load ends the scan here
+            items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
+        out = []
+        for ukey, it in seen.items():
+            it = dict(it)
+            it["dup"] = self._activity_identity(it) in dups
+            it["uid"] = "\x1f".join(map(str, ukey))   # stable across enumerations, unlike the DOM key
+            out.append(it)
+        return out
+
+    async def _open_activity_item(self, page: Page, item: Dict[str, Any], account_id: Optional[str],
+                                  wait_s: float) -> Optional[Dict[str, Any]]:
+        """Click one Activity item and read the task dialog it opens; None when the item is gone, ambiguous or no
+        dialog shows. Keys change on every enumeration, so the item is found again by (group, title, time); its status
+        line may have changed meanwhile. Two items with that identity resolve only by an exact full match, and the
+        item is then marked `dup` (ambiguous evidence)."""
+        want = self._activity_identity(item)
+        now_items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
+        same = [x for x in now_items if x.get("key") and self._activity_identity(x) == want]
+        if len(same) > 1:
+            item["dup"] = True        # a twin appeared since the list was read: its evidence is ambiguous
+            same = [x for x in same if list(x.get("lines") or []) == list(item.get("lines") or [])]
+        if len(same) != 1:
+            return None
+        raise_if_halted(account_id)   # a halt published while the list was read: no click
+        try:
+            await page.locator(f'[data-afp-activity="{same[0]["key"]}"]').first.click(timeout=5000)
+        except Exception:
+            return None
+        dialog = None
+        waited = 0.0
+        while True:
+            await asyncio.sleep(1.5)
+            waited += 1.5
+            raise_if_halted(account_id)
+            await self._check_page_errors(page, account_id)
+            try:
+                dialog = await page.evaluate(TASK_DIALOG_JS)
+            except Exception:
+                dialog = None
+            if (isinstance(dialog, dict) and dialog.get("text")) or waited >= wait_s:
+                break
+        return dialog if isinstance(dialog, dict) else None
+
+    async def _close_task_dialog(self, page: Page, account_id: Optional[str] = None) -> None:
         raise_if_halted(account_id)
-        await self._check_page_errors(page, account_id)
-        return found[:limit]
+        try:
+            close = page.locator('[role="dialog"] button[aria-label="Close"]')
+            n = await close.count()
+            raise_if_halted(account_id)
+            if n:
+                await close.first.click(timeout=3000)
+            else:
+                await page.keyboard.press("Escape")
+        except (BlockedException, HaltedException):
+            raise
+        except Exception:
+            raise_if_halted(account_id)
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+        await asyncio.sleep(0.8)
 
     async def discover_result_zip(
         self,
@@ -857,15 +1243,44 @@ class HeadlessMuseClient:
         pause_s: float = 2.5,
         per_chat_wait_s: float = 6.0,
         profile_owner_check: Optional[Callable[[], bool]] = None,
+        batch_id: Optional[str] = None,
+        kind: Optional[str] = None,
+        slot_count: Optional[int] = None,
+        submitted_epoch: Optional[float] = None,
+        now: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Late-result discovery (L47): the batch has no receipt and no chat URL. List the account's recent Muse
-        chats and open them one at a time (newest first, at most `max_chats`, `pause_s` apart) until one holds the
-        `<batch>_result.zip` card, then download it. Same read-only rules as `recover_result_zip`.
+        """Late-result discovery (L49): the batch has no receipt and no chat URL. Muse keeps one main chat; every relay
+        message runs as a task in the Activity panel. Look for the exact `<batch>_result.zip` card in the main chat
+        first; otherwise list the Activity tasks, rank them by the submit time and the batch title
+        (`rank_activity_items`), open at most `max_chats` of them one at a time (`pause_s` apart), read each task
+        dialog (`task_dialog_evidence`) and look for the card again. Same read-only rules as `recover_result_zip`: no
+        upload, no typing, no Enter, no login.
 
-        Returns {"path": Path | None, "chat_url": str, "candidates": int, "scanned": int}. A challenge page trips the
-        machine-wide halt (BlockedException) and ends the scan at once."""
+        Returns {"path": Path | None, "chat_url": "", "candidates", "scanned", "activity_items", "matched": [evidence],
+        "muse_failure": {"reason", "items"} | None}. `muse_failure` is set only when no card was found and every
+        opened task that names the batch proves a Muse-side failure (e.g. the handoff never reached user/files): the
+        result can never arrive. A challenge page trips the machine-wide halt (BlockedException) at once."""
+        from datetime import datetime
+        import re
         expected_result_zip = Path(expected_result_zip)
         expected_result_zip.parent.mkdir(parents=True, exist_ok=True)
+        name = expected_result_zip.name
+        if not batch_id or not kind:
+            if name.endswith("_kf_result.zip"):
+                batch_id, kind = batch_id or name[:-len("_kf_result.zip")], kind or "stills"
+            elif name.endswith("_result.zip"):
+                batch_id, kind = batch_id or name[:-len("_result.zip")], kind or "video"
+        batch_id, kind = str(batch_id or ""), str(kind or "video")
+        now_local = datetime.fromtimestamp(now if now is not None else time.time())
+        out: Dict[str, Any] = {"path": None, "chat_url": "", "candidates": 0, "scanned": 0, "activity_items": 0,
+                               "matched": [], "muse_failure": None}
+
+        async def _download(card) -> Dict[str, Any]:
+            raise_if_halted(account_id)
+            out["path"] = await self._download_from_card(page, card, expected_result_zip, name, account_id,
+                                                         honour_halt=True, exact_name=True)
+            return out
+
         async with self._readonly_session(account_id, profile_owner_check) as page:
             await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
             await asyncio.sleep(3.0)
@@ -873,38 +1288,78 @@ class HeadlessMuseClient:
             if not await self._is_chat_ready(page):
                 raise NeedsLoginException(
                     f"NEEDS_LOGIN: session of {account_id} expired; discovery never logs in")
-            links = await self.collect_chat_links(page, max_chats, account_id)
-            out: Dict[str, Any] = {"path": None, "chat_url": "", "candidates": len(links), "scanned": 0}
-            for url in links:
+            # 1) The main chat: the card of a finished task is already there (older ones render on scrolling up).
+            card = await self._wait_for_card(page, name, account_id, per_chat_wait_s)
+            for _ in range(3):
+                if card is not None:
+                    break
+                try:
+                    moved = await page.evaluate(CHAT_SCROLL_UP_JS)
+                except Exception:
+                    moved = 0
+                if not moved:
+                    break
+                await asyncio.sleep(1.5)
+                raise_if_halted(account_id)
+                await self._check_page_errors(page, account_id)
+                card = await self._find_attachment_card(page, name, exact=True)
+            if card is not None:
+                return await _download(card)
+            # 2) The Activity panel: open the tasks that fit this batch, best first.
+            items = await self.list_activity_items(page, account_id)
+            out["activity_items"] = len(items)
+            ranked = rank_activity_items(items, batch_id=batch_id, kind=kind, slot_count=slot_count,
+                                         submitted_epoch=submitted_epoch, now_local=now_local, limit=max_chats)
+            out["candidates"] = len(ranked)
+            for it in ranked:
                 raise_if_halted(account_id)
                 if out["scanned"]:
                     await asyncio.sleep(pause_s)
                     raise_if_halted(account_id)  # a halt published by another lane during the pause
                 out["scanned"] += 1
-                await page.goto(url, timeout=45000, wait_until="domcontentloaded")
-                await asyncio.sleep(2.0)
-                await self._check_page_errors(page, account_id)
-                if not await self._is_chat_ready(page):
-                    # a lapsed session redirects to login: that is not "no result", the scan cannot go on
-                    raise NeedsLoginException(
-                        f"NEEDS_LOGIN: session of {account_id} expired during discovery; it never logs in")
-                if safe_chat_url(page.url, self.muse_url) != url:
-                    continue  # redirected away: not a chat of this account
-                card = await self._find_attachment_card(page, expected_result_zip.name, exact=True)
-                waited = 0.0
-                while card is None and waited < per_chat_wait_s:  # cards of a long chat render a moment after load
-                    await asyncio.sleep(2.0)
-                    waited += 2.0
-                    raise_if_halted(account_id)
-                    await self._check_page_errors(page, account_id)
-                    card = await self._find_attachment_card(page, expected_result_zip.name, exact=True)
+                dialog = await self._open_activity_item(page, it, account_id, per_chat_wait_s)
+                ev = task_dialog_evidence(dialog, batch_id)
+                ev.update({"group": str(it.get("group") or "")[:60], "lines": list(it.get("lines") or [])[:4],
+                           "time_delta_s": it.get("time_delta_s"), "opened": dialog is not None,
+                           "ambiguous": bool(it.get("dup"))})
+                out["matched"].append(ev)
+                card = await self._find_attachment_card(page, name, exact=True)
+                if dialog is not None:
+                    await self._close_task_dialog(page, account_id)
                 if card is None:
-                    continue
-                raise_if_halted(account_id)
-                out["path"] = await self._download_from_card(page, card, expected_result_zip,
-                                                             expected_result_zip.name, account_id)
-                out["chat_url"] = url
-                return out
+                    card = await self._find_attachment_card(page, name, exact=True)
+                if card is not None:
+                    return await _download(card)
+            raise_if_halted(account_id)
+            await self._check_page_errors(page, account_id)
+            card = await self._find_attachment_card(page, name, exact=True)
+            if card is not None:
+                return await _download(card)
+            named = [e for e in out["matched"] if e.get("names_batch")]
+            # A task sharing its (group, title, time) with another may be a twin that is still running and could
+            # not be told apart; a candidate whose dialog could not be read, or a listed task naming the batch that
+            # was never opened, may be the one still producing the result: no failure verdict then.
+            ambiguous = any(e.get("ambiguous") for e in out["matched"])
+            unread = any(not e.get("opened") for e in out["matched"])
+            scanned_uids = {r.get("uid") for r in ranked[:out["scanned"]]}
+            bid = re.compile(r"(?<![0-9a-z])" + re.escape(batch_id.lower()) + r"(?![0-9a-z])") if batch_id else None
+
+            def _lines_name(lines: Any) -> bool:
+                return bool(bid) and bool(bid.search(" ".join(map(str, lines or [])).lower()))
+            unopened_named = any(it.get("uid") not in scanned_uids and _lines_name(it.get("lines")) for it in items)
+            # a task listed under this batch whose dialog no longer shows the id (or shows no failure), and any
+            # opened candidate that has not finished, may still deliver the result
+            named_unresolved = any(_lines_name(e.get("lines")) and not (e.get("names_batch") and e.get("failure"))
+                                   for e in out["matched"])
+            unfinished = any(e.get("opened") and not e.get("other_batches")
+                             and str(e.get("badge") or "").strip().lower() not in ("complete", "error")
+                             for e in out["matched"])
+            out["inconclusive"] = {"ambiguous": ambiguous, "unread": unread, "unopened_named": unopened_named,
+                                   "named_unresolved": named_unresolved, "unfinished": unfinished}
+            if named and not any(out["inconclusive"].values()) and all(e.get("failure") for e in named):
+                reasons = sorted({str(e["failure"]) for e in named})
+                out["muse_failure"] = {"reason": reasons[0] if len(reasons) == 1 else "+".join(reasons),
+                                       "items": len(named)}
             return out
 
     async def generate_keyframes_batch(

@@ -1,34 +1,44 @@
-"""L47 chat discovery: a sent batch with no receipt and no chat URL. ``late_result.recover_job(discover=True)`` asks the
-client to scan the account's recent chats; the client scans read-only. Fakes only: no browser, no network, no send."""
+"""Late-result discovery (L47, redesigned L49 after the 2026-11-23 live probe): a sent batch with no receipt and no chat
+URL. ``late_result.recover_job(discover=True)`` asks the client to look in the Muse main chat and the Activity tasks; the
+client stays read-only. The client tests run on a tiny DOM built from sanitized fixtures of the live page
+(tests/fixtures/muse_*.html). Fakes only: no browser, no network, no send."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from muse_studio.core import headless_muse_client as H
+from muse_studio.core import lane_producer as lp
 from muse_studio.core import late_result as LR
 from muse_studio.core.headless_muse_client import BlockedException, NeedsLoginException
+from muse_studio.tests import muse_dom_fake as F
 from muse_studio.tests.test_late_result_recovery import (CHAT, MUSE, FakeClient, _gave_up_job, _run,  # noqa: F401
                                                          no_unpack)
 from muse_studio.tests.test_lane_reclassify import _tree
 
+FAILURE = {"reason": "handoff_not_in_user_files", "items": 1}
+
 
 class DiscoverClient(FakeClient):
-    def __init__(self, *, found=CHAT, exc=None, candidates=3, scanned=3):
+    def __init__(self, *, found=CHAT, exc=None, candidates=3, scanned=3, failure=None):
         super().__init__()
-        self.found, self.exc, self.candidates, self.scanned = found, exc, candidates, scanned
-        self.discover_calls = []
+        self.found, self.exc, self.candidates, self.scanned, self.failure = found, exc, candidates, scanned, failure
+        self.discover_calls, self.discover_kwargs = [], []
 
-    async def discover_result_zip(self, account_id, expected_result_zip, *, max_chats=40, **_k):
+    async def discover_result_zip(self, account_id, expected_result_zip, *, max_chats=40, **kw):
         self.discover_calls.append((account_id, Path(expected_result_zip).name, max_chats))
+        self.discover_kwargs.append(kw)
         if self.exc:
             raise self.exc
-        out = {"path": None, "chat_url": "", "candidates": self.candidates, "scanned": self.scanned}
+        out = {"path": None, "chat_url": "", "candidates": self.candidates, "scanned": self.scanned,
+               "activity_items": 30, "matched": [{"names_batch": bool(self.failure), "failure": "x"}],
+               "muse_failure": self.failure}
         if self.found:
             with zipfile.ZipFile(expected_result_zip, "w") as z:
                 z.writestr("readme.txt", "result")
@@ -55,11 +65,43 @@ def test_discover_finds_the_chat_and_recovers(tmp_path, no_unpack):
     assert late["chat_url"] == CHAT and late["chat_url_source"] == "discovered"
 
 
+def test_discover_passes_the_batch_identity_and_the_earliest_submit_time(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    res = json.loads((job / lp.LANE_RESULT_NAME).read_text(encoding="utf-8"))
+    res["unconfirmed_submissions"] = [{"submitted_epoch": 1795431800.0}, {"submitted_epoch": 1795431728.35},
+                                      {"submitted_epoch": "x"}, {"submitted_epoch": True}, {"submitted_epoch": -1},
+                                      "junk"]
+    lp.write_json_durable(job / lp.LANE_RESULT_NAME, res)
+    client = DiscoverClient(found=None)
+    _run(job, client, discover=True)
+    kw = client.discover_kwargs[0]
+    assert kw["batch_id"] == "b1" and kw["kind"] == "video" and kw["slot_count"] >= 1
+    assert kw["submitted_epoch"] == 1795431728.35
+
+
+def test_discover_without_a_submit_time_passes_none(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    client = DiscoverClient(found=None)
+    _run(job, client, discover=True)
+    assert client.discover_kwargs[0]["submitted_epoch"] is None
+
+
 def test_discover_with_no_result_writes_nothing_and_keeps_the_lease_held(tmp_path, no_unpack):
     job = _gave_up_job(tmp_path, receipt=False)
     before = _tree(job)
     out = _run(job, DiscoverClient(found=None, candidates=12, scanned=12), discover=True)
     assert out["status"] == "NO_RESULT" and (out["candidates"], out["scanned"]) == (12, 12), out
+    assert out["activity_items"] == 30 and "Activity" in out["detail"]
+    assert _tree(job) == before
+
+
+def test_a_failed_muse_task_is_its_own_outcome_and_writes_nothing(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    before = _tree(job)
+    out = _run(job, DiscoverClient(found=None, candidates=1, scanned=1, failure=FAILURE), discover=True)
+    assert out["status"] == "MUSE_TASK_FAILED", out
+    assert out["evidence"] == FAILURE and out["matched"] and out["chat_url_source"] == "discovery"
+    assert "handoff_not_in_user_files" in out["detail"] and "lease stays held" in out["detail"]
     assert _tree(job) == before
 
 
@@ -91,33 +133,293 @@ def test_discover_block_publishes_the_halt(tmp_path, no_unpack, monkeypatch):
     assert _tree(job) == before
 
 
+def test_an_unexpected_discovery_error_is_recover_error_and_writes_nothing(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    before = _tree(job)
+    out = _run(job, DiscoverClient(exc=TimeoutError("navigation timeout 30000ms")), discover=True)
+    assert out["status"] == "RECOVER_ERROR" and out["detail"].startswith("TimeoutError: navigation timeout"), out
+    assert "lease stays held" in out["detail"]
+    assert _tree(job) == before
+
+
 def test_discover_needs_login_is_reported(tmp_path, no_unpack):
     job = _gave_up_job(tmp_path, receipt=False)
     out = _run(job, DiscoverClient(exc=NeedsLoginException("login needed")), discover=True)
     assert out["status"] == "NEEDS_LOGIN"
 
 
-# ---- the client: link collection ------------------------------------------------------------------------------------
-class _Page:
-    """Only the calls a read-only scan may make. Anything else (click, fill, keyboard, ...) is an AttributeError."""
+# ---- pure helpers: Activity time, ranking, dialog evidence ----------------------------------------------------------
+NOW = datetime(2026, 11, 23, 19, 0)
 
-    def __init__(self, pages=None, hrefs=None):
-        self.pages = dict(pages or {})      # url -> {"card": bool, "redirect": url}
-        self.hrefs = list(hrefs or [])
-        self.url = MUSE
-        self.visited, self.scrolls = [], 0
+
+def test_activity_item_time_reads_the_date_groups_and_clock_formats():
+    t = H.activity_item_time
+    assert t("Today", "18:03", NOW) == datetime(2026, 11, 23, 18, 3)
+    assert t("Yesterday", "23:59", NOW) == datetime(2026, 11, 22, 23, 59)
+    assert t("Nov 20", "16:35", NOW) == datetime(2026, 11, 20, 16, 35)
+    assert t("20 Nov", "6:03 PM", NOW) == datetime(2026, 11, 20, 18, 3)
+    assert t("24 thg 11", "12:05 am", NOW) == datetime(2025, 11, 24, 0, 5)       # a future date is last year's
+    assert t("Dec 30", "10:00", datetime(2027, 1, 2, 9, 0)) == datetime(2026, 12, 30, 10, 0)
+    for bad in (("Today", "25:00"), ("Today", "13:00 pm"), ("Someday", "10:00"), ("Feb 30", "10:00"),
+                ("Today", "Searched files")):
+        assert t(bad[0], bad[1], NOW) is None, bad
+
+
+def test_activity_item_time_honours_an_explicit_year():
+    t = H.activity_item_time
+    assert t("Nov 20, 2025", "16:35", NOW) == datetime(2025, 11, 20, 16, 35)
+    assert t("20 Nov 2025", "16:35", NOW) == datetime(2025, 11, 20, 16, 35)
+    assert t("24 thg 11, 2025", "12:05 am", NOW) == datetime(2025, 11, 24, 0, 5)
+
+
+def _items(name):
+    return F.activity_items(F.load(name))
+
+
+def test_ranking_keeps_the_task_started_right_after_the_submit():
+    sub = datetime(2026, 11, 23, 18, 2, 8).timestamp()
+    got = H.rank_activity_items(_items("muse_activity_panel.html"), batch_id="9428125c72e4", kind="video",
+                                slot_count=6, submitted_epoch=sub, now_local=NOW, limit=40)
+    assert [(g["group"], g["lines"][0], g["lines"][-1]) for g in got] == [("Today", "Render 6 video shots", "18:03")]
+    assert got[0]["time_delta_s"] == 52.0
+
+
+def test_ranking_puts_a_fitting_title_before_a_closer_time_and_respects_the_limit():
+    sub = datetime(2026, 11, 23, 17, 0, 30).timestamp()
+    items = _items("muse_activity_panel_kf.html")
+    got = H.rank_activity_items(items, batch_id="d150f9635380", kind="stills", slot_count=3, submitted_epoch=sub,
+                                now_local=NOW, limit=40)
+    assert [g["lines"][-1] for g in got] == ["17:01", "17:08", "17:24"]   # 16:45 and older started before the send
+    assert len(H.rank_activity_items(items, batch_id="d150f9635380", kind="stills", slot_count=3,
+                                     submitted_epoch=sub, now_local=NOW, limit=2)) == 2
+
+
+def test_ranking_puts_an_item_naming_the_batch_first_even_outside_the_window():
+    sub = datetime(2026, 11, 23, 17, 0, 30).timestamp()
+    items = _items("muse_activity_panel_kf.html")
+    got = H.rank_activity_items(items, batch_id="fb5a8245f4e7", kind="stills", slot_count=3, submitted_epoch=sub,
+                                now_local=NOW, limit=40)
+    assert got[0]["lines"][0] == "Generate 4 keyframes for batch fb5a8245f4e7"
+    # A prefix of a batch id inside a longer id is not a name match: page order stays.
+    got = H.rank_activity_items(items, batch_id="fb5a82", kind="stills", slot_count=None, submitted_epoch=None,
+                                now_local=NOW, limit=40)
+    assert got[0]["lines"][-1] == "17:24"
+
+
+def test_ranking_without_a_submit_time_keeps_fitting_titles_in_page_order():
+    items = _items("muse_activity_panel_nofiles.html")
+    got = H.rank_activity_items(items, batch_id="4c05690f085d", kind="video", slot_count=6, submitted_epoch=None,
+                                now_local=NOW, limit=40)
+    assert got and all("keyframe" not in g["lines"][0].lower() for g in got)
+    assert got[0]["lines"] == ["Render 6 video shots", "Searched workspace for S01–S06 files", "17:22"]
+
+
+def test_title_fits_checks_kind_and_shot_count():
+    assert H._title_fits("Render 6 video shots", "video", 6)
+    assert not H._title_fits("Render 6 video shots", "video", 4)
+    assert not H._title_fits("Generate 3 keyframes", "video", 3)
+    assert H._title_fits("Generate two keyframes", "stills", 2)
+    assert H._title_fits("Generate keyframes from handoff", "stills", 3)
+
+
+def _dialog(name):
+    return F.task_dialog(F.load(name))
+
+
+def test_dialog_evidence_of_the_missing_handoff_is_a_muse_failure():
+    ev = H.task_dialog_evidence(_dialog("muse_task_dialog_error.html"), "9428125c72e4")
+    assert ev["names_batch"] and ev["badge"] == "Error" and ev["failure"] == "handoff_not_in_user_files"
+    assert ev["failed_steps"] == ["Verified 9428125c72e4_handoff.zip receipt"]
+    assert not H.task_dialog_evidence(_dialog("muse_task_dialog_error.html"), "9428125c72")["names_batch"]
+
+
+def test_dialog_evidence_of_a_complete_task_that_rendered_nothing_is_a_muse_failure():
+    ev = H.task_dialog_evidence(_dialog("muse_task_dialog_complete_nofiles.html"), "4c05690f085d")
+    assert ev["names_batch"] and ev["badge"] == "Complete" and ev["failure"], ev
+    assert ev["summary"]
+
+
+def test_dialog_evidence_of_a_finished_keyframe_task_is_not_a_failure():
+    ev = H.task_dialog_evidence(_dialog("muse_task_dialog_complete_kf.html"), "d150f9635380")
+    assert ev["names_batch"] and ev["badge"] == "Complete" and ev["failure"] == "", ev
+    assert H.task_dialog_evidence(None, "b1") == {"names_batch": False, "badge": "", "title": "", "status": "",
+                                                  "summary": "", "failed_steps": [], "other_batches": [],
+                                                  "failure": ""}
+
+
+def test_dialog_evidence_needs_a_finished_task_and_reads_only_its_status_and_summary():
+    quoted = 'Ran `ls user/files/b1_handoff.zip || echo "NOT FOUND in user/files"`'
+    ok = {"badge": "Complete", "title": "Render 6 video shots", "status": "Rendered 6 shots and packaged the result",
+          "failed_steps": ["Checked b1_handoff.zip receipt"],
+          "text": "Render 6 video shots\n" + quoted + "\nSummary\nAll 6 shots of b1 rendered."}
+    ev = H.task_dialog_evidence(ok, "b1")
+    assert ev["names_batch"] and ev["failure"] == "", ev      # quoted command + a superseded failed step: no failure
+    for badge in ("Running", "Queued", ""):                    # an unfinished / unknown task never proves a failure
+        d = dict(ok, badge=badge, status="Render receipt not found in user files")
+        assert H.task_dialog_evidence(d, "b1")["failure"] == "", badge
+    err = dict(ok, badge="Error", text="Render 6 video shots\n" + quoted + "\nSummary\nThe task stopped.")
+    assert H.task_dialog_evidence(dict(err, status="Stopped"), "b1")["failure"] == "task_error"
+    assert H.task_dialog_evidence(dict(err, status="Render receipt not found in user files"),
+                                  "b1")["failure"] == "handoff_not_in_user_files"
+    bad = dict(ok, status="Couldn't render any shot", text="b1\nSummary\nNo video was produced.")
+    assert H.task_dialog_evidence(bad, "b1")["failure"] == "nothing_rendered"
+    # a finished task whose summary also claims success is contradictory: inconclusive, never a failure
+    assert H.task_dialog_evidence(dict(ok, status="Couldn't render any shot"), "b1")["failure"] == ""
+    assert H.task_dialog_evidence(dict(ok, badge="Error", status="Final cleanup failed"), "b1")["failure"] == ""
+
+
+def test_dialog_evidence_naming_another_batch_is_not_attributable():
+    d = {"badge": "Complete", "title": "Render 6 video shots", "status": "Render receipt not found in user files",
+         "failed_steps": [], "text": "Read memory for 9428125c72e4\nChecked dd79a0dd7dc1_handoff.zip\n"
+                                     "Summary\nThe handoff was not found in user files."}
+    ev = H.task_dialog_evidence(d, "9428125c72e4")
+    assert ev["names_batch"] and ev["other_batches"] == ["dd79a0dd7dc1"] and ev["failure"] == "", ev
+    for other in ("Ran ls user/files/b2_handoff.zip", "Listed abcdef012345 files"):
+        ev = H.task_dialog_evidence(dict(d, text="b1\n" + other + "\nSummary\nNothing was found."), "b1")
+        assert ev["other_batches"] and ev["failure"] == "", ev
+    ev = H.task_dialog_evidence(dict(d, text="Checked b1_handoff.zip\nSummary\nNothing was found."), "b1")
+    assert ev["other_batches"] == [] and ev["failure"] == "handoff_not_in_user_files", ev
+
+
+def test_dialog_evidence_of_a_complete_task_that_retried_successfully_is_not_a_failure():
+    d = {"badge": "Complete", "title": "Render 6 video shots", "status": "Rendered and packaged all 6 shots",
+         "failed_steps": [], "text": "b1\nSummary\nThe first attempt could not render S06; I retried successfully and "
+                                     "packaged all six shots."}
+    assert H.task_dialog_evidence(d, "b1")["failure"] == ""
+    # the success sits in a later paragraph of the summary
+    d2 = dict(d, status="Completed", text="b1\nSummary\nThe first attempt could not render S06.\n"
+                                          "I retried successfully and packaged b1_result.zip.")
+    assert H.task_dialog_evidence(d2, "b1")["failure"] == ""
+    # a summary cut off by the dialog text cap is inconclusive
+    d3 = dict(d, status="Completed", text="b1\nSummary\nI could not render any shot.\n" + "x" * H._TASK_DIALOG_TEXT_CAP)
+    assert H.task_dialog_evidence(d3, "b1")["failure"] == ""
+    d4 = dict(d3, text="b1\nSummary\nI could not render any shot.\nNo video was produced.")
+    assert H.task_dialog_evidence(d4, "b1")["failure"] == "nothing_rendered"
+    # a status cut at the dialog's status cap is inconclusive
+    d5 = dict(d4, status="Could not render any shot. " + "x" * H._TASK_STATUS_CAP)
+    assert H.task_dialog_evidence(d5, "b1")["failure"] == ""
+    # one shot that could not render, the rest generated and on their way: not a whole-batch failure
+    d6 = dict(d, status="Completed", text="b1\nSummary\nI could not render S06. Generated five videos; "
+                                          "ZIP delivery is in progress.")
+    assert H.task_dialog_evidence(d6, "b1")["failure"] == ""
+    d7 = dict(d, status="Completed", text="b1\nSummary\nI couldn't render them yet.")
+    assert H.task_dialog_evidence(d7, "b1")["failure"] == "nothing_rendered"
+    # some shots rendered, then "could not render any more": a partial result, never a failure of the batch
+    for summ in ("Rendered S01 through S05; could not render any more shots.",
+                 "Could not render any further shots.", "Produced 4 videos. Nothing was rendered for S05-S06."):
+        d8 = dict(d, status="Completed", text="b1\nSummary\n" + summ)
+        assert H.task_dialog_evidence(d8, "b1")["failure"] == "", summ
+
+
+# ---- the client: discovery on the fixture DOM -----------------------------------------------------------------------
+class _Kb:
+    def __init__(self, page):
+        self.page = page
+
+    async def press(self, key):
+        self.page.keys.append(key)
+        self.page.dialog = None
+
+
+class _Loc:
+    def __init__(self, page, sel):
+        self.page, self.sel = page, sel
+
+    @property
+    def first(self):
+        return self
+
+    async def count(self):
+        return int(self.page.dialog is not None) if "Close" in self.sel else 1
+
+    async def click(self, timeout=0):
+        self.page.on_click(self.sel)
+
+
+class FakePage:
+    """The live Muse page as the fixtures show it. Only the calls a read-only discovery may make exist; anything else
+    (fill, type, an unknown script or selector) fails the test."""
+
+    def __init__(self, panel, dialogs=None, *, cards=(), cards_on_open=None, panel_open=True, scroll_up_reveals=None,
+                 collapsed=(), on_items=None):
+        self.panel = F.load(panel)
+        for h in self._headers():
+            if h.inner_text().strip() in collapsed:
+                h.attrs["aria-expanded"] = "false"
+        self.on_items, self.enumerations, self.expanded = on_items, 0, []
+        self.dialogs = dict(dialogs or {})               # (group, time) -> dialog fixture
+        self.cards = set(cards)                          # result zips visible in the main chat
+        self.cards_on_open = dict(cards_on_open or {})   # (group, time) -> zip that renders once the task is opened
+        self.panel_open, self.scroll_up_reveals = panel_open, scroll_up_reveals
+        self.dialog = None
+        self.url, self.visited, self.clicks, self.closes, self.keys, self.scripts = MUSE, [], [], 0, [], []
+        self.keyboard = _Kb(self)
 
     async def goto(self, url, **_k):
         self.visited.append(url)
-        self.url = self.pages.get(url, {}).get("redirect", url)
+        self.url = url
 
     async def evaluate(self, script, *a):
-        if script == H.COLLECT_LINKS_JS:
-            return list(self.hrefs)
-        if script == H.SCROLL_SIDEBAR_JS:
-            self.scrolls += 1
-            return 1
-        return None
+        self.scripts.append(script)
+        if script == H.ACTIVITY_ITEMS_JS:
+            if not self.panel_open:
+                return []
+            self.enumerations += 1
+            if self.on_items:
+                self.on_items(self)
+            return F.activity_items(self.panel)
+        if script == H.ACTIVITY_SCROLL_JS:
+            return False
+        if script == H.TASK_DIALOG_JS:
+            return F.task_dialog(self.dialog) if self.dialog is not None else None
+        if script == H.CHAT_SCROLL_UP_JS:
+            if self.scroll_up_reveals:
+                self.cards.add(self.scroll_up_reveals)
+                self.scroll_up_reveals = None
+                return 1
+            return 0
+        raise AssertionError("unexpected script")
+
+    def locator(self, sel):
+        assert sel in ('button[aria-label="Activity"]:visible', '[role="dialog"] button[aria-label="Close"]') or \
+            sel.startswith(("[data-afp-activity=", "[data-afp-group=")), sel
+        return _Loc(self, sel)
+
+    def _headers(self):
+        return [x for x in self.panel.walk() if x.tag == "button" and "aria-expanded" in x.attrs
+                and x.parent is not None and x.parent.tag == "h3"]
+
+    def item_node(self, time_txt):
+        return next(x for x in self.panel.walk() if x.tag == "button" and x.inner_text().split("\n")[-1] == time_txt)
+
+    def set_line(self, time_txt, old, new):
+        """Change one text line of the item at `time_txt` (a running task's status moves on)."""
+        node = self.item_node(time_txt)
+        for n in [node] + list(node.walk()):
+            n.kids = [new if isinstance(k, str) and k.strip() == old else k for k in n.kids]
+
+    def on_click(self, sel):
+        if sel.startswith('button[aria-label="Activity"]'):
+            self.panel_open = True
+            return
+        if "Close" in sel:
+            self.closes += 1
+            self.dialog = None
+            return
+        if sel.startswith("[data-afp-group="):
+            h = next(x for x in self._headers() if x.attrs.get("data-afp-group") == sel.split('"')[1])
+            h.attrs["aria-expanded"] = "true"
+            self.expanded.append(h.inner_text().strip())
+            return
+        key = sel.split('"')[1]
+        node = next(x for x in self.panel.walk() if x.attrs.get("data-afp-activity") == key)
+        lines = [s for s in node.inner_text().split("\n") if s.strip()]
+        group = next(it["group"] for it in F.activity_items(self.panel) if it["lines"] == lines[:4])
+        where = (group, lines[-1])
+        self.clicks.append(where)
+        self.dialog = F.load(self.dialogs[where]) if where in self.dialogs else None
+        if where in self.cards_on_open:
+            self.cards.add(self.cards_on_open[where])
 
 
 def _client():
@@ -134,123 +436,142 @@ def _no_sleep(monkeypatch):
     monkeypatch.setattr(H, "raise_if_halted", lambda *a, **k: None)
 
 
-def test_collect_chat_links_keeps_only_safe_distinct_chat_urls_in_page_order():
-    page = _Page(hrefs=[
-        "https://muse.example.test/chat/c1", "https://muse.example.test/chat/c1",           # duplicate
-        "https://muse.example.test/chat/c2?utm=x#frag",                                      # query dropped
-        "https://elsewhere.example.test/chat/c9",                                           # other host
-        "https://muse.example.test/", "https://muse.example.test/settings/profile",          # root, site page
-        "https://muse.example.test/pricing", "mailto:someone", "",                           # not chats
-        "https://muse.example.test/chat/c3",
-    ])
-    got = asyncio.run(_client().collect_chat_links(page, 10))
-    assert got == ["https://muse.example.test/chat/c1", "https://muse.example.test/chat/c2",
-                   "https://muse.example.test/chat/c3"]
-    assert asyncio.run(_client().collect_chat_links(_Page(hrefs=page.hrefs), 2)) == got[:2]
-
-
-def test_collect_chat_links_scrolls_the_sidebar_only_while_new_links_appear():
-    page = _Page(hrefs=["https://muse.example.test/chat/c1"])
-    assert asyncio.run(_client().collect_chat_links(page, 50)) == ["https://muse.example.test/chat/c1"]
-    assert 1 <= page.scrolls <= 3   # the second round found nothing new: it stopped
-
-
-# ---- the client: the scan -------------------------------------------------------------------------------------------
-def _scan_client(monkeypatch, page, *, card_on=(), block_on=None, tmp=None):
+def _scan_client(monkeypatch, page, *, block_when=None, ready=True):
     c = _client()
 
     @contextlib.asynccontextmanager
     async def session(account_id, check=None):
         yield page
     c._readonly_session = session
-    checked = []
 
     async def check_errors(pg, account_id=None, batch_id=None):
-        checked.append(pg.url)
-        if block_on and pg.url == block_on:
+        if block_when and block_when(pg):
             raise BlockedException("captcha")
 
-    async def ready(pg):
-        return "/login" not in pg.url   # a lapsed session lands on the login page
+    async def is_ready(pg):
+        return ready
 
     async def find_card(pg, name, exact=False):
-        return ("card", pg.url) if pg.url in card_on else None
+        assert exact is True              # discovery never takes a substring match
+        return ("card", name) if name in pg.cards else None
 
-    async def download(self_, pg, card, dest, name, account_id=None):
-        Path(dest).write_bytes(b"")
+    async def download(self_, pg, card, dest, name, account_id=None, honour_halt=False, exact_name=False):
+        assert card == ("card", name) and honour_halt is True    # discovery's download honours the halt
+        assert exact_name is True                                 # and re-checks the card's exact name
+
         with zipfile.ZipFile(dest, "w") as z:
             z.writestr("readme.txt", "result")
         return Path(dest)
-    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors", classmethod(lambda cls, *a, **k: check_errors(*a, **k)))
-    monkeypatch.setattr(H.HeadlessMuseClient, "_is_chat_ready", staticmethod(ready))
+    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors",
+                        classmethod(lambda cls, *a, **k: check_errors(*a, **k)))
+    monkeypatch.setattr(H.HeadlessMuseClient, "_is_chat_ready", staticmethod(is_ready))
     monkeypatch.setattr(H.HeadlessMuseClient, "_find_attachment_card", staticmethod(find_card))
     monkeypatch.setattr(H.HeadlessMuseClient, "_download_from_card", download)
-    return c, checked
+    return c
 
 
-CHATS = [f"https://muse.example.test/chat/c{i}" for i in range(1, 6)]
+SUB_9428 = datetime(2026, 11, 23, 18, 2, 8).timestamp()
+SUB_4C05 = datetime(2026, 11, 23, 17, 21, 30).timestamp()
+SUB_D150 = datetime(2026, 11, 23, 17, 0, 30).timestamp()
+T_NOW = NOW.timestamp()
 
 
-def test_the_scan_opens_chats_newest_first_and_stops_at_the_one_with_the_card(tmp_path, monkeypatch):
-    page = _Page(hrefs=CHATS)
-    c, _checked = _scan_client(monkeypatch, page, card_on={CHATS[2]})
-    out = asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip"))
-    assert out["chat_url"] == CHATS[2] and out["scanned"] == 3 and out["candidates"] == 5
-    assert page.visited == [MUSE] + CHATS[:3]                  # nothing after the match was opened
-    assert zipfile.is_zipfile(out["path"])
+def _discover(c, dest, **kw):
+    return asyncio.run(c.discover_result_zip("acct-1", dest, now=T_NOW, **kw))
 
 
-def test_the_scan_reports_no_result_and_downloads_nothing(tmp_path, monkeypatch):
-    page = _Page(hrefs=CHATS)
-    c, _checked = _scan_client(monkeypatch, page, card_on=())
-    out = asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip", max_chats=4))
-    assert out["path"] is None and out["scanned"] == 4 and out["candidates"] == 4
-    assert not (tmp_path / "b1_result.zip").exists()
+def test_the_missing_handoff_task_is_reported_as_a_muse_failure(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert out["path"] is None and out["chat_url"] == "" and out["activity_items"] == 30
+    assert (out["candidates"], out["scanned"]) == (1, 1) and page.clicks == [("Today", "18:03")] and page.closes == 1
+    assert out["muse_failure"] == {"reason": "handoff_not_in_user_files", "items": 1}
+    ev = out["matched"][0]
+    assert ev["names_batch"] and ev["opened"] and ev["badge"] == "Error" and ev["time_delta_s"] == 52.0
+    assert not (tmp_path / "9428125c72e4_result.zip").exists()
+    assert page.visited == [MUSE]
+
+
+def test_a_complete_task_that_rendered_nothing_is_a_muse_failure(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel_nofiles.html", {("Today", "17:22"): "muse_task_dialog_complete_nofiles.html"})
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "4c05690f085d_result.zip", slot_count=6, submitted_epoch=SUB_4C05)
+    assert out["path"] is None and out["scanned"] == 1 and out["muse_failure"], out
+    assert out["matched"][0]["names_batch"] and out["matched"][0]["badge"] == "Complete"
+
+
+def test_no_muse_failure_when_no_opened_task_names_the_batch(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "aaaaaaaaaaaa_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert out["scanned"] == 1 and out["muse_failure"] is None and not out["matched"][0]["names_batch"]
+
+
+def test_a_card_already_in_the_main_chat_is_downloaded_without_opening_the_panel(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel_kf.html", cards={"d150f9635380_kf_result.zip"})
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "d150f9635380_kf_result.zip", slot_count=3, submitted_epoch=SUB_D150)
+    assert zipfile.is_zipfile(out["path"]) and out["chat_url"] == "" and out["scanned"] == 0
+    assert H.ACTIVITY_ITEMS_JS not in page.scripts and page.clicks == []
+
+
+def test_an_older_card_found_by_scrolling_the_chat_up_is_downloaded(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel_kf.html", scroll_up_reveals="d150f9635380_kf_result.zip")
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "d150f9635380_kf_result.zip", slot_count=3, submitted_epoch=SUB_D150)
+    assert zipfile.is_zipfile(out["path"]) and page.clicks == []
+
+
+def test_a_card_that_renders_after_opening_a_task_stops_the_scan_there(tmp_path, monkeypatch):
+    dialogs = {("Today", t): "muse_task_dialog_complete_kf.html" for t in ("17:01", "17:08", "17:24")}
+    page = FakePage("muse_activity_panel_kf.html", dialogs,
+                    cards_on_open={("Today", "17:08"): "d150f9635380_kf_result.zip"})
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "d150f9635380_kf_result.zip", slot_count=3, submitted_epoch=SUB_D150)
+    assert zipfile.is_zipfile(out["path"]) and out["scanned"] == 2 and out["candidates"] == 3
+    assert page.clicks == [("Today", "17:01"), ("Today", "17:08")]   # 17:24 was never opened
+    assert out["muse_failure"] is None
+
+
+def test_another_batchs_card_is_never_taken(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel_kf.html", cards={"0a720b6ff9bf_kf_result.zip"})
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "d150f9635380_kf_result.zip", slot_count=3, submitted_epoch=SUB_D150)
+    assert out["path"] is None and out["scanned"] == 3 and out["muse_failure"] is None
+    assert not (tmp_path / "d150f9635380_kf_result.zip").exists()
+
+
+def test_the_panel_is_opened_when_it_is_closed(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"}, panel_open=False)
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert page.panel_open and out["activity_items"] == 30 and out["scanned"] == 1
+
+
+def test_max_chats_caps_the_tasks_opened(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel_kf.html")
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "d150f9635380_kf_result.zip", max_chats=1, slot_count=3, submitted_epoch=SUB_D150)
+    assert out["candidates"] == 1 and out["scanned"] == 1 and len(page.clicks) == 1
+    assert out["matched"][0]["opened"] is False     # no dialog showed: recorded, not a failure
 
 
 def test_a_challenge_stops_the_scan_at_once(tmp_path, monkeypatch):
-    page = _Page(hrefs=CHATS)
-    c, _checked = _scan_client(monkeypatch, page, card_on={CHATS[4]}, block_on=CHATS[1])
+    page = FakePage("muse_activity_panel_kf.html")
+    c = _scan_client(monkeypatch, page, block_when=lambda pg: bool(pg.clicks))
     with pytest.raises(BlockedException):
-        asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip"))
-    assert page.visited == [MUSE, CHATS[0], CHATS[1]]          # c3..c5 were never opened
+        _discover(c, tmp_path / "d150f9635380_kf_result.zip", slot_count=3, submitted_epoch=SUB_D150)
+    assert len(page.clicks) == 1                    # the second task was never opened
 
 
-def test_a_chat_that_redirects_to_another_ready_page_is_skipped_not_searched(tmp_path, monkeypatch):
-    page = _Page(hrefs=CHATS[:3], pages={CHATS[0]: {"redirect": MUSE + "pricing"}})
-    c, _checked = _scan_client(monkeypatch, page, card_on={CHATS[0], CHATS[1]})
-    out = asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip"))
-    assert out["chat_url"] == CHATS[1] and out["scanned"] == 2
-
-
-def test_a_session_that_lapses_mid_scan_is_needs_login_not_no_result(tmp_path, monkeypatch):
-    page = _Page(hrefs=CHATS, pages={CHATS[1]: {"redirect": MUSE + "login"}})
-    c, _checked = _scan_client(monkeypatch, page, card_on={CHATS[4]})
-    with pytest.raises(NeedsLoginException):
-        asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip"))
-    assert page.visited == [MUSE, CHATS[0], CHATS[1]]
-
-
-def test_a_challenge_revealed_while_scrolling_the_sidebar_stops_collection(tmp_path, monkeypatch):
-    page = _Page(hrefs=CHATS)
-    c, _checked = _scan_client(monkeypatch, page, card_on={CHATS[0]})
-
-    async def check_errors(pg, account_id=None, batch_id=None):
-        if page.scrolls:                  # the challenge shows up after the lazy load
-            raise BlockedException("captcha")
-    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors", classmethod(lambda cls, *a, **k: check_errors(*a, **k)))
-    with pytest.raises(BlockedException):
-        asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip"))
-    assert page.visited == [MUSE]         # no chat was opened
-
-
-def test_a_halt_published_during_the_pause_stops_the_next_navigation(tmp_path, monkeypatch):
-    page = _Page(hrefs=CHATS)
-    c, _checked = _scan_client(monkeypatch, page)
+def test_a_halt_published_during_the_pause_stops_the_next_click(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel_kf.html")
+    c = _scan_client(monkeypatch, page)
     state = {"halted": False}
 
     async def sleep(seconds, *_a, **_k):
-        if seconds == 7.7:                # the pause between two chats: another lane trips the halt meanwhile
+        if seconds == 7.7:                # the pause between two tasks: another lane trips the halt meanwhile
             state["halted"] = True
 
     def halted(*_a, **_k):
@@ -259,13 +580,467 @@ def test_a_halt_published_during_the_pause_stops_the_next_navigation(tmp_path, m
     monkeypatch.setattr(H.asyncio, "sleep", sleep)
     monkeypatch.setattr(H, "raise_if_halted", halted)
     with pytest.raises(BlockedException):
-        asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip", pause_s=7.7))
-    assert page.visited == [MUSE, CHATS[0]]      # c2 was never opened
+        _discover(c, tmp_path / "d150f9635380_kf_result.zip", pause_s=7.7, slot_count=3, submitted_epoch=SUB_D150)
+    assert len(page.clicks) == 1
+
+
+def test_a_lapsed_session_is_needs_login_never_a_login(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel.html")
+    c = _scan_client(monkeypatch, page, ready=False)
+    with pytest.raises(NeedsLoginException):
+        _discover(c, tmp_path / "9428125c72e4_result.zip")
+    assert page.visited == [MUSE] and page.clicks == [] and H.ACTIVITY_ITEMS_JS not in page.scripts
+
+
+def test_an_item_whose_status_line_moved_on_is_still_opened(tmp_path, monkeypatch):
+    def tick(pg):
+        if pg.enumerations == 2:          # between the listing and the open, the running task's status changes
+            pg.set_line("18:03", "Render receipt not found in user files", "Stopped: receipt not found in user files")
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"}, on_items=tick)
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert page.enumerations >= 2 and page.clicks == [("Today", "18:03")] and out["muse_failure"], out
+
+
+def test_two_items_with_the_same_identity_and_no_exact_match_are_never_clicked(tmp_path, monkeypatch):
+    def tick(pg):
+        if pg.enumerations == 2:          # 17:01 is now ambiguous: two tasks, neither shows the listed status
+            pg.set_line("17:01", "Generated 3 keyframes and prepared zip delivery", "Working")
+            pg.set_line("17:08", "17:08", "17:01")
+    page = FakePage("muse_activity_panel_kf.html", on_items=tick)
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "d150f9635380_kf_result.zip", slot_count=3, submitted_epoch=SUB_D150)
+    assert ("Today", "17:01") not in page.clicks and out["path"] is None, page.clicks
+
+
+def test_a_halt_published_while_the_list_is_read_again_stops_the_click(tmp_path, monkeypatch):
+    state = {"halted": False}
+
+    def tick(pg):
+        if pg.enumerations == 2:
+            state["halted"] = True
+
+    def halted(*_a, **_k):
+        if state["halted"]:
+            raise BlockedException("machine-wide halt")
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"}, on_items=tick)
+    c = _scan_client(monkeypatch, page)
+    monkeypatch.setattr(H, "raise_if_halted", halted)
+    with pytest.raises(BlockedException):
+        _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert page.clicks == []
+
+
+def _clone(node, parent):
+    n = F.Node(node.tag, dict(node.attrs), parent)
+    n.kids = [k if isinstance(k, str) else _clone(k, n) for k in node.kids]
+    return n
+
+
+def test_a_twin_task_with_the_same_title_and_time_blocks_the_failure_verdict(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+    node = page.item_node("18:03")
+    twin = _clone(node, node.parent)
+    node.parent.kids.insert(node.parent.kids.index(node) + 1, twin)
+    for n in [twin] + list(twin.walk()):      # the twin is still running
+        n.kids = ["Rendering shots" if isinstance(k, str) and k.strip() == "Render receipt not found in user files"
+                  else k for k in n.kids]
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert out["activity_items"] == 31 and out["candidates"] == 2, out
+    assert all(e["ambiguous"] for e in out["matched"]) and out["muse_failure"] is None
+
+
+def test_a_twin_that_appears_when_the_item_is_found_again_blocks_the_failure_verdict(tmp_path, monkeypatch):
+    def tick(pg):
+        if pg.enumerations == 2:          # listed alone; a running twin shows up before the click
+            node = pg.item_node("18:03")
+            twin = _clone(node, node.parent)
+            node.parent.kids.insert(node.parent.kids.index(node) + 1, twin)
+            for n in [twin] + list(twin.walk()):
+                n.kids = ["Rendering shots" if isinstance(k, str) and
+                          k.strip() == "Render receipt not found in user files" else k for k in n.kids]
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"}, on_items=tick)
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    first = out["matched"][0]
+    assert first["opened"] and first["failure"] and first["ambiguous"], first
+    assert out["muse_failure"] is None, out
+
+
+def test_a_candidate_whose_dialog_could_not_be_read_blocks_the_failure_verdict(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+    node = page.item_node("18:03")
+    later = _clone(node, node.parent)               # a later render task whose dialog never shows
+    node.parent.kids.insert(node.parent.kids.index(node), later)
+    for n in [later] + list(later.walk()):
+        n.kids = ["18:20" if isinstance(k, str) and k.strip() == "18:03" else
+                  "Rendering shots" if isinstance(k, str) and k.strip() == "Render receipt not found in user files"
+                  else k for k in n.kids]
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert out["candidates"] == 2 and out["scanned"] == 2, out
+    assert [e["opened"] for e in out["matched"]].count(False) == 1
+    assert any(e["names_batch"] and e["failure"] for e in out["matched"])
+    assert out["inconclusive"]["unread"] and out["muse_failure"] is None, out
+
+
+def _later_task(page, status):
+    node = page.item_node("18:03")
+    later = _clone(node, node.parent)
+    node.parent.kids.insert(node.parent.kids.index(node), later)
+    for n in [later] + list(later.walk()):
+        n.kids = ["18:20" if isinstance(k, str) and k.strip() == "18:03" else
+                  status if isinstance(k, str) and k.strip() == "Render receipt not found in user files"
+                  else k for k in n.kids]
+
+
+def _running_dialog(monkeypatch):
+    """The error dialog of 9428125c72e4 turned into a running task that no longer shows the batch id."""
+    html = (F.FIXTURES / "muse_task_dialog_error.html").read_text(encoding="utf-8")
+    html = html.replace(">Error<", ">Running<").replace("9428125c72e4", "")
+    real = F.load
+    monkeypatch.setattr(F, "load", lambda name: F.parse(html) if name == "RUNNING" else real(name))
+
+
+@pytest.mark.parametrize("status,named", [("Processing 9428125c72e4", True), ("Rendering shots", False)])
+def test_an_opened_task_still_running_blocks_the_failure_verdict(tmp_path, monkeypatch, status, named):
+    _running_dialog(monkeypatch)
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html",
+                                                 ("Today", "18:20"): "RUNNING"})
+    _later_task(page, status)
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert out["scanned"] == 2 and all(e["opened"] for e in out["matched"]), out
+    running = next(e for e in out["matched"] if e["badge"] == "Running")
+    assert not running["names_batch"] and not running["other_batches"], running
+    assert out["inconclusive"]["named_unresolved"] is named and out["inconclusive"]["unfinished"], out
+    assert out["muse_failure"] is None, out
+
+
+def test_listed_tasks_keep_a_stable_identity_when_dom_keys_are_recycled(monkeypatch):
+    a = {"group": "Today", "expanded": True, "lines": ["Render 6 video shots", "Receipt not found", "18:03"]}
+    b = {"group": "Today", "expanded": True, "lines": ["Render 6 video shots", "Processing 9428125c72e4", "18:20"]}
+    page = _ScrollPage([[dict(a, key="0")], [dict(b, key="0"), dict(a, key="1")]])   # b appears above a
+    c = _scan_client(monkeypatch, page)
+    got = asyncio.run(c.list_activity_items(page, "acct-1"))
+    assert sorted(it["lines"][-1] for it in got) == ["18:03", "18:20"]
+    assert len({it["key"] for it in got}) == 1 and len({it["uid"] for it in got}) == 2
+
+
+def test_a_listed_task_naming_the_batch_that_was_not_opened_blocks_the_failure_verdict(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert not any(out["inconclusive"].values()), out["inconclusive"]
+    assert out["muse_failure"]
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+    page.set_line("18:03", "Render receipt not found in user files", "Receipt for 9428125c72e4 not found")
+    page.set_line("16:35", "Generated 3 keyframes and verified receipt", "Retried batch 9428125c72e4 render")
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428, max_chats=1)
+    assert out["scanned"] == 1 and page.clicks == [("Today", "18:03")], out
+    assert out["inconclusive"]["unopened_named"] and out["muse_failure"] is None, out
+
+
+def _download_page(state, clicks):
+    class Card:
+        async def scroll_into_view_if_needed(self):
+            pass
+
+        async def click(self, **_k):
+            clicks.append("card")
+            state["halted"] = True            # another lane trips the halt while the attachment opens
+
+        async def dispatch_event(self, _e):
+            clicks.append("card-dispatch")
+
+    class Btn:
+        async def count(self):
+            return 1
+
+        @property
+        def first(self):
+            return self
+
+        async def click(self, **_k):
+            clicks.append("download")
+
+    class Pg:
+        async def evaluate(self, *_a):
+            return None
+
+        def get_by_role(self, *_a, **_k):
+            return Btn()
+
+        def expect_download(self, **_k):
+            raise AssertionError("the download must not start after a halt")
+    return Card(), Pg()
+
+
+def test_the_discovery_download_stops_at_a_halt_between_its_clicks(tmp_path, monkeypatch):
+    state, clicks = {"halted": False}, []
+
+    def halted(*_a, **_k):
+        if state["halted"]:
+            raise H.HaltedException("machine-wide halt")
+    monkeypatch.setattr(H, "raise_if_halted", halted)
+
+    async def no_errors(*_a, **_k):
+        return None
+    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors", classmethod(lambda cls, *a, **k: no_errors()))
+    card, pg = _download_page(state, clicks)
+    with pytest.raises(H.HaltedException):
+        asyncio.run(_client()._download_from_card(pg, card, tmp_path / "b1_result.zip", "b1_result.zip", "acct-1",
+                                                  honour_halt=True))
+    assert clicks == ["card"] and not (tmp_path / "b1_result.zip").exists()
+
+
+class _SwapCard:
+    """A live card locator: after the scroll the virtualised list remounts another batch's card at its index."""
+
+    def __init__(self, before, after, clicks, pin=True):
+        self.text, self.after, self.clicks = before, after, clicks
+        if not pin:
+            self.element_handle = None
+
+    async def element_handle(self, timeout=0):
+        self.clicks.append("pin")
+        return self
+
+    async def scroll_into_view_if_needed(self):
+        self.text = self.after
+
+    async def inner_text(self, timeout=0):
+        return self.text
+
+    async def click(self, **_k):
+        self.clicks.append("card")
+
+    async def dispatch_event(self, _e):
+        self.clicks.append("card-dispatch")
+
+
+class _DlPage:
+    def __init__(self, clicks, served):
+        self.clicks, self.served = clicks, served
+
+    async def evaluate(self, *_a):
+        return None
+
+    def get_by_role(self, *_a, **_k):
+        page = self
+
+        class Btn:
+            first = property(lambda self_: self_)
+
+            async def count(self_):
+                return 1
+
+            async def click(self_, **_k):
+                page.clicks.append("download")
+        return Btn()
+
+    def expect_download(self, **_k):
+        page = self
+
+        class Dl:
+            suggested_filename = page.served
+
+            async def save_as(self_, path):
+                with zipfile.ZipFile(path, "w") as z:
+                    z.writestr("readme.txt", "result")
+
+        class Ctx:
+            async def __aenter__(self_):
+                fut =asyncio.get_running_loop().create_future()
+                fut.set_result(Dl())
+                self_.value = fut
+                return self_
+
+            async def __aexit__(self_, *a):
+                return False
+        return Ctx()
+
+
+def _no_waits(monkeypatch):
+    async def none(*_a, **_k):
+        return None
+    monkeypatch.setattr(H.asyncio, "sleep", none)
+    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors", classmethod(lambda cls, *a, **k: none()))
+
+
+@pytest.mark.parametrize("after", ["old-9428125c72e4_result.zip\nZIP", "aaaaaaaaaaaa_result.zip\nZIP", ""])
+def test_a_card_swapped_by_the_scroll_is_never_opened_or_saved(tmp_path, monkeypatch, after):
+    _no_waits(monkeypatch)
+    clicks = []
+    card = _SwapCard("9428125c72e4_result.zip\nZIP", after, clicks)
+    dest = tmp_path / "9428125c72e4_result.zip"
+    with pytest.raises(H.GenerationFailedException):
+        asyncio.run(_client()._download_from_card(_DlPage(clicks, dest.name), card, dest, dest.name, "acct-1",
+                                                  honour_halt=True, exact_name=True))
+    assert clicks == ["pin"] and not dest.exists(), clicks
+
+
+def test_a_download_served_under_another_batchs_name_is_not_saved(tmp_path, monkeypatch):
+    _no_waits(monkeypatch)
+    monkeypatch.setattr(H, "raise_if_halted", lambda *a, **k: None)
+    clicks = []
+    name = "9428125c72e4_result.zip"
+    dest = tmp_path / name
+    for served in ("aaaaaaaaaaaa_result.zip", "aaaaaaaaaaaa.zip", "old-9428125c72e4_result.zip"):
+        card = _SwapCard(name + "\nZIP", name + "\nZIP", clicks)
+        with pytest.raises(H.GenerationFailedException):
+            asyncio.run(_client()._download_from_card(_DlPage(clicks, served), card, dest, name, "acct-1",
+                                                      honour_halt=True, exact_name=True))
+        assert not dest.exists(), served
+    for served in (name, "9428125c72e4_result (1).zip", "download.zip", ""):
+        card = _SwapCard(name + "\nZIP", name + "\nZIP", clicks, pin=False)
+        got = asyncio.run(_client()._download_from_card(_DlPage(clicks, served), card, dest, name, "acct-1",
+                                                        honour_halt=True, exact_name=True))
+        assert got == dest and zipfile.is_zipfile(dest), served
+        dest.unlink()
+
+
+def test_a_challenge_shown_during_the_scroll_stops_the_card_click(tmp_path, monkeypatch):
+    _no_waits(monkeypatch)
+    clicks, seen = [], {"challenge": False}
+    name = "9428125c72e4_result.zip"
+
+    class Card(_SwapCard):
+        async def scroll_into_view_if_needed(self):
+            seen["challenge"] = True          # the challenge page appears while the list scrolls
+
+    async def check(cls, pg, account_id=None, batch_id=None):
+        if seen["challenge"]:
+            raise BlockedException("captcha")
+    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors", classmethod(check))
+    with pytest.raises(BlockedException):
+        asyncio.run(_client()._download_from_card(_DlPage(clicks, name), Card(name, name, clicks), tmp_path / name,
+                                                  name, "acct-1", honour_halt=True, exact_name=True))
+    assert clicks == ["pin"] and not (tmp_path / name).exists(), clicks
+
+
+def test_receipt_chat_recovery_honours_the_halt_and_pins_the_card(tmp_path, monkeypatch):
+    c, seen = _client(), {}
+
+    class Pg:
+        url = MUSE + "/chat/abc"
+
+        async def goto(self, *_a, **_k):
+            return None
+
+    @contextlib.asynccontextmanager
+    async def session(account_id, check=None):
+        yield Pg()
+    c._readonly_session = session
+
+    async def none(*_a, **_k):
+        return None
+
+    async def ready(_pg):
+        return True
+
+    async def find(pg, name, exact=False):
+        return ("card", name)
+
+    async def download(self_, pg, card, dest, name, account_id=None, honour_halt=False, exact_name=False):
+        seen.update(honour_halt=honour_halt, exact_name=exact_name)
+        return Path(dest)
+    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors", classmethod(lambda cls, *a, **k: none()))
+    monkeypatch.setattr(H.HeadlessMuseClient, "_is_chat_ready", staticmethod(ready))
+    monkeypatch.setattr(H.HeadlessMuseClient, "_find_attachment_card", staticmethod(find))
+    monkeypatch.setattr(H.HeadlessMuseClient, "_download_from_card", download)
+    monkeypatch.setattr(H, "safe_chat_url", lambda u, base: u)
+    got = asyncio.run(c.recover_result_zip("acct-1", Pg.url, tmp_path / "b1_result.zip", wait_seconds=0))
+    assert got == tmp_path / "b1_result.zip" and seen == {"honour_halt": True, "exact_name": True}
+
+    def halted(*_a, **_k):
+        raise H.HaltedException("machine-wide halt")
+    monkeypatch.setattr(H, "raise_if_halted", halted)
+    seen.clear()
+    with pytest.raises(H.HaltedException):
+        asyncio.run(c.recover_result_zip("acct-1", Pg.url, tmp_path / "b1_result.zip", wait_seconds=0))
+    assert seen == {}
+
+
+class _ScrollPage:
+    """Activity list that adds an older group only after three scrolls (a group spanning several viewports)."""
+
+    def __init__(self, batches):
+        self.batches, self.i = batches, 0
+
+    async def evaluate(self, script, *a):
+        if script == H.ACTIVITY_ITEMS_JS:
+            return self.batches[min(self.i, len(self.batches) - 1)]
+        if script == H.ACTIVITY_SCROLL_JS:
+            self.i += 1
+            return self.i < len(self.batches)
+        raise AssertionError("unexpected script")
+
+
+def test_scrolling_continues_past_rounds_that_add_nothing(monkeypatch):
+    a = [{"key": "0", "group": "Today", "expanded": True, "lines": ["Render 6 video shots", "Running", "18:03"]}]
+    b = a + [{"key": "1", "group": "Nov 20", "expanded": True, "lines": ["Render 6 video shots", "Done", "16:35"]}]
+    page = _ScrollPage([a, a, a, b])
+    c = _scan_client(monkeypatch, page)
+    got = asyncio.run(c.list_activity_items(page, "acct-1"))
+    assert [it["lines"][-1] for it in got] == ["18:03", "16:35"] and not any(it["dup"] for it in got)
+
+
+def test_a_collapsed_date_group_is_expanded_and_searched(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"},
+                    collapsed=("Today",))
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert page.expanded == ["Today"] and out["activity_items"] == 30
+    assert page.clicks == [("Today", "18:03")] and out["muse_failure"]["reason"] == "handoff_not_in_user_files"
+
+
+# ---- the real card finder on the live chat DOM ----------------------------------------------------------------------
+class _CardEl:
+    def __init__(self, node):
+        self.node = node
+
+    async def inner_text(self, timeout=0):
+        return F.card_text(self.node)
+
+
+class _CardLoc:
+    def __init__(self, els):
+        self.els = els
+
+    async def count(self):
+        return len(self.els)
+
+    def nth(self, i):
+        return self.els[i]
+
+
+class _ChatPage:
+    def __init__(self, root):
+        self.root = root
+
+    def locator(self, sel):
+        prefix = '[role="button"]:has-text("'
+        assert sel.startswith(prefix) and sel.endswith('")'), sel
+        return _CardLoc([_CardEl(n) for n in F.role_buttons_with_text(self.root, sel[len(prefix):-2])])
+
+
+def test_the_real_card_finder_on_the_live_chat_cards():
+    pg = _ChatPage(F.load("muse_chat_result_cards.html"))
+    finder = H.HeadlessMuseClient._find_attachment_card
+    el = asyncio.run(finder(pg, "d150f9635380_kf_result.zip", exact=True))
+    assert el is not None and F.card_text(el.node) == "d150f9635380_kf_result.zip\nZIP"
+    # The aria-live "Assistant message: X_result.zip" spans are not role=button cards: never a match.
+    assert asyncio.run(finder(pg, "45c093c8b32e_kf_result.zip", exact=True)) is None
+    assert asyncio.run(finder(pg, "ffffffffffff_kf_result.zip", exact=True)) is None
 
 
 def test_exact_name_does_not_match_another_batchs_zip():
     assert H._has_exact_name("b1_result.zip 12 KB", "b1_result.zip")
     assert H._has_exact_name("Download (b1_result.zip)", "b1_result.zip")
+    assert H._has_exact_name("b1_result.zip\nZIP", "b1_result.zip")
     assert not H._has_exact_name("xb1_result.zip 12 KB", "b1_result.zip")
     assert not H._has_exact_name("old-b1_result.zip", "b1_result.zip")
     assert not H._has_exact_name("b1_result.zip.bak", "b1_result.zip")
@@ -279,7 +1054,7 @@ def test_the_real_card_finder_skips_a_longer_named_card_when_exact(monkeypatch):
         async def inner_text(self, timeout=0):
             return self.text
 
-    class _Loc:
+    class _Loc2:
         def __init__(self, els):
             self.els = els
 
@@ -291,7 +1066,7 @@ def test_the_real_card_finder_skips_a_longer_named_card_when_exact(monkeypatch):
 
     class _Pg:
         def __init__(self, texts):
-            self.loc = _Loc([_El(t) for t in texts])
+            self.loc = _Loc2([_El(t) for t in texts])
 
         def locator(self, _sel):
             return self.loc
@@ -299,18 +1074,6 @@ def test_the_real_card_finder_skips_a_longer_named_card_when_exact(monkeypatch):
     pg = _Pg(["b1_result.zip", "xb1_result.zip"])             # the newest card (checked first) is another batch's
     assert asyncio.run(finder(pg, "b1_result.zip", exact=True)) is pg.loc.els[0]
     assert asyncio.run(finder(pg, "b1_result.zip")) is pg.loc.els[1]   # the send path keeps its substring match
-
-
-def test_a_lapsed_session_is_needs_login_never_a_login(tmp_path, monkeypatch):
-    page = _Page(hrefs=CHATS)
-    c, _checked = _scan_client(monkeypatch, page)
-
-    async def not_ready(pg):
-        return False
-    monkeypatch.setattr(H.HeadlessMuseClient, "_is_chat_ready", staticmethod(not_ready))
-    with pytest.raises(NeedsLoginException):
-        asyncio.run(c.discover_result_zip("acct-1", tmp_path / "b1_result.zip"))
-    assert page.visited == [MUSE]
 
 
 def test_the_session_refuses_an_account_that_is_not_ready():
@@ -335,13 +1098,38 @@ def test_cli_passes_discover_and_max_chats(tmp_path, monkeypatch):
 
     async def fake_recover(job_dir, client, **kw):
         seen.update(kw)
-        return {"status": "NO_RESULT", "detail": ""}
+        return {"status": seen.get("_status", "NO_RESULT"), "detail": ""}
     monkeypatch.setattr(late_result, "recover_job", fake_recover)
-    args = PR.build_parser().parse_args(["recover-result", str(tmp_path), "--discover", "--max-chats", "9", "--accounts-file",
-                                          str(tmp_path / "a.json"), "--profiles-dir", str(tmp_path / "p")])
+    args = PR.build_parser().parse_args(["recover-result", str(tmp_path), "--discover", "--max-chats", "9",
+                                         "--accounts-file", str(tmp_path / "a.json"), "--profiles-dir",
+                                         str(tmp_path / "p")])
     assert PR._main_recover_result(args) == 3
     assert seen["discover"] is True and seen["max_chats"] == 9 and seen["chat_url_override"] is None
     args = PR.build_parser().parse_args(["recover-result", str(tmp_path), "--accounts-file",
-                                                    str(tmp_path / "a.json"), "--profiles-dir", str(tmp_path / "p")])
+                                         str(tmp_path / "a.json"), "--profiles-dir", str(tmp_path / "p")])
     PR._main_recover_result(args)
     assert seen["discover"] is False
+
+
+def test_cli_exit_code_of_a_failed_muse_task_is_6(tmp_path, monkeypatch):
+    from muse_studio import pool_runner as PR
+    from muse_studio.core import late_result
+
+    async def fake_recover(job_dir, client, **kw):
+        return {"status": "MUSE_TASK_FAILED", "detail": "", "evidence": FAILURE}
+    monkeypatch.setattr(late_result, "recover_job", fake_recover)
+    args = PR.build_parser().parse_args(["recover-result", str(tmp_path), "--discover", "--accounts-file",
+                                         str(tmp_path / "a.json"), "--profiles-dir", str(tmp_path / "p")])
+    assert PR._main_recover_result(args) == PR.MUSE_TASK_FAILED_EXIT_CODE == 6
+
+
+def test_cli_exit_code_of_a_recover_error_is_1(tmp_path, monkeypatch):
+    from muse_studio import pool_runner as PR
+    from muse_studio.core import late_result
+
+    async def fake_recover(job_dir, client, **kw):
+        return {"status": "RECOVER_ERROR", "detail": "TimeoutError: x; nothing unpacked, the lease stays held"}
+    monkeypatch.setattr(late_result, "recover_job", fake_recover)
+    args = PR.build_parser().parse_args(["recover-result", str(tmp_path), "--discover", "--accounts-file",
+                                         str(tmp_path / "a.json"), "--profiles-dir", str(tmp_path / "p")])
+    assert PR._main_recover_result(args) == 1

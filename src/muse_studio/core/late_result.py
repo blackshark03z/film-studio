@@ -8,6 +8,9 @@ typing, no Enter), downloads the result zip, unpacks it with the same packager c
 (``--reconcile-late-result``) is what settles the broker children; nothing here touches a lease.
 
 No result found -> NO_RESULT: nothing is written and the lease stays held (it is never released without a receipt).
+Discovery (no receipt, L49) can also find the batch's Muse task and prove it failed on Muse's side (the handoff never
+reached user/files, or nothing was rendered) -> MUSE_TASK_FAILED: still nothing written and the lease still held, but
+the evidence says no result will ever come, so the batch can be settled through the Owner-reconcile procedure.
 """
 
 from __future__ import annotations
@@ -60,9 +63,13 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
 
     RECOVERED       result zip on disk, unpacked, lane_result.json recomputed (``reclassify`` keys included)
     NO_RESULT       the chat holds no result card: nothing written, the lease stays held
+    MUSE_TASK_FAILED  discovery found the batch's Muse task and it proves a Muse-side failure (``evidence``): nothing
+                    written, the lease stays held, no result can arrive
     NOT_APPLICABLE  the job is not a sent-without-result real run
     NO_CHAT_URL     no dispatch receipt and no operator URL (use the Owner-reconcile procedure)
     ACCOUNT_MISMATCH / BAD_CHAT_URL / UNPACK_FAILED / NEEDS_LOGIN / HALTED
+    RECOVER_ERROR   unexpected error while opening the chat / discovering / downloading: nothing unpacked, the
+                    lease stays held; retry later
     BLOCKED         challenge page: machine-wide halt published, account taken out; tell the Owner
     """
     job_dir = Path(job_dir).resolve()
@@ -119,7 +126,12 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
             if chat_url:
                 got = await client.recover_result_zip(account_id, chat_url, result_zip, wait_seconds=wait_seconds)
             else:
-                discovery = await client.discover_result_zip(account_id, result_zip, max_chats=max_chats)
+                subs = [s.get("submitted_epoch") for s in (old.get("unconfirmed_submissions") or [])
+                        if isinstance(s, dict)]
+                subs = [float(x) for x in subs if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0]
+                discovery = await client.discover_result_zip(
+                    account_id, result_zip, max_chats=max_chats, batch_id=batch_id, kind=kind,
+                    slot_count=len(slots), submitted_epoch=min(subs) if subs else None)
                 got = discovery.get("path")
                 chat_url, source = str(discovery.get("chat_url") or ""), "discovered"
         except BlockedException as exc:
@@ -130,10 +142,20 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
             return _out("HALTED", str(exc)[:200])
         except NeedsLoginException as exc:
             return _out("NEEDS_LOGIN", str(exc)[:200])
+        except Exception as exc:   # navigation timeout, quota page, failed download: retry later, lease stays held
+            return _out("RECOVER_ERROR", f"{type(exc).__name__}: {str(exc)[:200]}; nothing unpacked, the lease stays "
+                                         "held")
         if got is None:
-            extra = {"candidates": discovery.get("candidates"), "scanned": discovery.get("scanned")} if discovery else {}
-            return _out("NO_RESULT", f"no {zip_name} in the {'recent chats' if discovery else 'chat'}; the lease "
-                                     "stays held", chat_url_source="discovery" if discovery else source, **extra)
+            extra = {"candidates": discovery.get("candidates"), "scanned": discovery.get("scanned"),
+                     "activity_items": discovery.get("activity_items"),
+                     "matched": discovery.get("matched") or []} if discovery else {}
+            failure = discovery.get("muse_failure") if discovery else None
+            if failure:
+                return _out("MUSE_TASK_FAILED", f"the Muse task for {batch_id} failed ({failure.get('reason')}): no "
+                                                f"{zip_name} will come; the lease stays held",
+                            chat_url_source="discovery", evidence=failure, **extra)
+            where = "Muse chat or Activity tasks" if discovery else "chat"
+            return _out("NO_RESULT", f"no {zip_name} in the {where}; the lease stays held", chat_url_source="discovery" if discovery else source, **extra)
         result_zip = Path(got)
 
     try:
