@@ -35,7 +35,12 @@
     (240 KB), `_archive/m3_merge_plan/step6/6b_drill_results.json`, `docs/production/MUSE_CONSOLIDATION.md`
     (obsolete proposal).
   - The next `studio runtime build` must run from `D:\FilmStudio` (needs a venv there: `uv sync`).
-- Next step: Owner opens `D:\FilmStudio` as the Claude project; Owner answers the delete list.
+- Owner yes 2026-11-23 ("Xóa 2 nhóm đó"), done: `D:\AI FILM MAKER\_tmp_pytest` (18 GB, 155,952 files) deleted;
+  worktrees `wt-a6fix3`, `wt-innomuse-i1`, `wt-round-b`, `wt-round-b2`, `wt-round-b4`, `wt-round-b5`, `wt-s2-lite`
+  (only an untracked `uv.lock`) removed with `git worktree remove --force` (branches kept, all ancestors of `main`),
+  empty `wt-m3-6b` removed. Scanned first: no junctions inside. D: free 14 -> 35 GB. Old runtime tree unaffected.
+- Next step: Owner opens `D:\FilmStudio` as the Claude project. Still kept in the old folder: `AI-Film-Pipeline`
+  (+ its `.git`), `AFP-stable`, `wt-muse-flight-pilot`, Flow profiles (see above).
 
 # 2026-11-23 — InnoMuse wave I1 done (quota fast path, local API guard, concat, shrink, orphan cleanup), merged
 
