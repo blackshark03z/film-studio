@@ -34,6 +34,13 @@
 - Done 2026-11-24: waves p18 finished, 10 jobs REGISTERED (b1, b2 3 takes; b3, b4 2 takes; account D was at 8%),
   no lease held. P1 session told to run intake/QC/KF_S22/assembly/review; farmer25-run (local_d37dd8e2) told to
   start its production run on tag -16 through the broker (fresh probes first; the broker arbitrates with P1).
+- Overnight 2026-11-24 (Owner: "mọi quyền do bạn quyết định"): P1 cut 22/23 (99.5 s, -16.4 LUFS), S07 missing (all
+  3 takes failed WER on the 2-word line "The bet?"; resend refused by film cap 250, 265 spent). Coordinator raised
+  the p1 cap to 320 (`lane onboard --cap 320`), P1 session re-sends S07 (timing [1-2 s]), fixes Bryce hair drift
+  (3rd occurrence: S04/S09/S10 -> hair colour lock + negation + correct-hair reference, regenerate S10), normalises
+  to -14 LUFS, reassembles 23/23. Short-line checks (lint WARN <=3 words in >=8 s window; edit-distance STT for
+  short lines) go to session short-line-checks (local_cf77c571, worktree branch, coordinator merges).
+  farmer25-run: stills chains on accounts A, B, C; D left to P1.
 - Open: a positive "upload finished" signal from the Muse page (L55); keyword failure classification (Medium).
 - Tests: last full run 1137 passed (712 s). Commands: `PYTHONPATH=src python -m pytest -q` (background, ~12 min).
 
