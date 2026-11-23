@@ -304,6 +304,11 @@ def test_dialog_evidence_of_a_complete_task_that_retried_successfully_is_not_a_f
     assert H.task_dialog_evidence(d6, "b1")["failure"] == ""
     d7 = dict(d, status="Completed", text="b1\nSummary\nI couldn't render them yet.")
     assert H.task_dialog_evidence(d7, "b1")["failure"] == "nothing_rendered"
+    # some shots rendered, then "could not render any more": a partial result, never a failure of the batch
+    for summ in ("Rendered S01 through S05; could not render any more shots.",
+                 "Could not render any further shots.", "Produced 4 videos. Nothing was rendered for S05-S06."):
+        d8 = dict(d, status="Completed", text="b1\nSummary\n" + summ)
+        assert H.task_dialog_evidence(d8, "b1")["failure"] == "", summ
 
 
 # ---- the client: discovery on the fixture DOM -----------------------------------------------------------------------
@@ -679,11 +684,54 @@ def test_a_candidate_whose_dialog_could_not_be_read_blocks_the_failure_verdict(t
     assert out["inconclusive"]["unread"] and out["muse_failure"] is None, out
 
 
+def _later_task(page, status):
+    node = page.item_node("18:03")
+    later = _clone(node, node.parent)
+    node.parent.kids.insert(node.parent.kids.index(node), later)
+    for n in [later] + list(later.walk()):
+        n.kids = ["18:20" if isinstance(k, str) and k.strip() == "18:03" else
+                  status if isinstance(k, str) and k.strip() == "Render receipt not found in user files"
+                  else k for k in n.kids]
+
+
+def _running_dialog(monkeypatch):
+    """The error dialog of 9428125c72e4 turned into a running task that no longer shows the batch id."""
+    html = (F.FIXTURES / "muse_task_dialog_error.html").read_text(encoding="utf-8")
+    html = html.replace(">Error<", ">Running<").replace("9428125c72e4", "")
+    real = F.load
+    monkeypatch.setattr(F, "load", lambda name: F.parse(html) if name == "RUNNING" else real(name))
+
+
+@pytest.mark.parametrize("status,named", [("Processing 9428125c72e4", True), ("Rendering shots", False)])
+def test_an_opened_task_still_running_blocks_the_failure_verdict(tmp_path, monkeypatch, status, named):
+    _running_dialog(monkeypatch)
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html",
+                                                 ("Today", "18:20"): "RUNNING"})
+    _later_task(page, status)
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert out["scanned"] == 2 and all(e["opened"] for e in out["matched"]), out
+    running = next(e for e in out["matched"] if e["badge"] == "Running")
+    assert not running["names_batch"] and not running["other_batches"], running
+    assert out["inconclusive"]["named_unresolved"] is named and out["inconclusive"]["unfinished"], out
+    assert out["muse_failure"] is None, out
+
+
+def test_listed_tasks_keep_a_stable_identity_when_dom_keys_are_recycled(monkeypatch):
+    a = {"group": "Today", "expanded": True, "lines": ["Render 6 video shots", "Receipt not found", "18:03"]}
+    b = {"group": "Today", "expanded": True, "lines": ["Render 6 video shots", "Processing 9428125c72e4", "18:20"]}
+    page = _ScrollPage([[dict(a, key="0")], [dict(b, key="0"), dict(a, key="1")]])   # b appears above a
+    c = _scan_client(monkeypatch, page)
+    got = asyncio.run(c.list_activity_items(page, "acct-1"))
+    assert sorted(it["lines"][-1] for it in got) == ["18:03", "18:20"]
+    assert len({it["key"] for it in got}) == 1 and len({it["uid"] for it in got}) == 2
+
+
 def test_a_listed_task_naming_the_batch_that_was_not_opened_blocks_the_failure_verdict(tmp_path, monkeypatch):
     page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
     c = _scan_client(monkeypatch, page)
     out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
-    assert out["inconclusive"] == {"ambiguous": False, "unread": False, "unopened_named": False}
+    assert not any(out["inconclusive"].values()), out["inconclusive"]
     assert out["muse_failure"]
     page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
     page.set_line("18:03", "Render receipt not found in user files", "Receipt for 9428125c72e4 not found")

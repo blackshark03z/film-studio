@@ -167,6 +167,11 @@ _TASK_FAILURE_MARKERS = (
 _TASK_SUCCESS_CUES = ("retried", "retry", "succeeded", "successfully", "packaged", "result zip", "result.zip",
                       "_result", "delivered", "ready", "saved", "rendered all", "all six", "all 6", "attached",
                       "generated", "in progress", "delivery", "videos are", "shots are")
+# "could not render any more shots" after rendering some is a partial result, not a failure of the batch
+_TASK_MARKER_QUALIFIER = r"\s*(?:more|further|other|remaining|of the remaining|additional)\b"
+# a report that some shots did render ("Rendered S01 through S05", "produced 4 videos") is a partial success
+_TASK_PARTIAL_RENDER = (r"\b(?:rendered|produced|created|made|finished)\s+(?:s\d|shots?\b|videos?\b|clips?\b|\d|one\b|"
+                        r"two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|the first|some\b|several\b|most\b)")
 _WORD_NUM = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
 
 
@@ -289,9 +294,11 @@ def task_dialog_evidence(dialog: Optional[Dict[str, Any]], batch_id: str) -> Dic
     failed = [str(x)[:200] for x in (d.get("failed_steps") or []) if str(x).strip()]
     badge = str(d.get("badge") or "")[:40]
     hay = " ".join([str(d.get("status") or ""), summary]).lower()
-    marker = next((why for mk, why in _TASK_FAILURE_MARKERS if mk in hay), "")
+    marker = next((why for mk, why in _TASK_FAILURE_MARKERS
+                   if re.search(re.escape(mk) + r"(?!" + _TASK_MARKER_QUALIFIER + r")", hay)), "")
     state = badge.strip().lower()
-    conclusive = not truncated and not others and not any(cue in hay for cue in _TASK_SUCCESS_CUES)
+    conclusive = (not truncated and not others and not any(cue in hay for cue in _TASK_SUCCESS_CUES)
+                  and not re.search(_TASK_PARTIAL_RENDER, hay))
     if state == "error" and conclusive:
         reason = marker or "task_error"
     elif state == "complete" and conclusive:
@@ -1121,9 +1128,12 @@ class HeadlessMuseClient:
             await asyncio.sleep(1.0)
             await self._check_page_errors(page, account_id)   # a challenge raised by the lazy load ends the scan here
             items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
-        out = [dict(it) for it in seen.values()]
-        for it in out:
+        out = []
+        for ukey, it in seen.items():
+            it = dict(it)
             it["dup"] = self._activity_identity(it) in dups
+            it["uid"] = "\x1f".join(map(str, ukey))   # stable across enumerations, unlike the DOM key
+            out.append(it)
         return out
 
     async def _open_activity_item(self, page: Page, item: Dict[str, Any], account_id: Optional[str],
@@ -1287,13 +1297,22 @@ class HeadlessMuseClient:
             # was never opened, may be the one still producing the result: no failure verdict then.
             ambiguous = any(e.get("ambiguous") for e in out["matched"])
             unread = any(not e.get("opened") for e in out["matched"])
-            scanned_keys = {r.get("key") for r in ranked[:out["scanned"]]}
+            scanned_uids = {r.get("uid") for r in ranked[:out["scanned"]]}
             bid = re.compile(r"(?<![0-9a-z])" + re.escape(batch_id.lower()) + r"(?![0-9a-z])") if batch_id else None
-            unopened_named = bool(bid) and any(
-                it.get("key") not in scanned_keys and bid.search(" ".join(map(str, it.get("lines") or [])).lower())
-                for it in items)
-            out["inconclusive"] = {"ambiguous": ambiguous, "unread": unread, "unopened_named": unopened_named}
-            if named and not (ambiguous or unread or unopened_named) and all(e.get("failure") for e in named):
+
+            def _lines_name(lines: Any) -> bool:
+                return bool(bid) and bool(bid.search(" ".join(map(str, lines or [])).lower()))
+            unopened_named = any(it.get("uid") not in scanned_uids and _lines_name(it.get("lines")) for it in items)
+            # a task listed under this batch whose dialog no longer shows the id (or shows no failure), and any
+            # opened candidate that has not finished, may still deliver the result
+            named_unresolved = any(_lines_name(e.get("lines")) and not (e.get("names_batch") and e.get("failure"))
+                                   for e in out["matched"])
+            unfinished = any(e.get("opened") and not e.get("other_batches")
+                             and str(e.get("badge") or "").strip().lower() not in ("complete", "error")
+                             for e in out["matched"])
+            out["inconclusive"] = {"ambiguous": ambiguous, "unread": unread, "unopened_named": unopened_named,
+                                   "named_unresolved": named_unresolved, "unfinished": unfinished}
+            if named and not any(out["inconclusive"].values()) and all(e.get("failure") for e in named):
                 reasons = sorted({str(e["failure"]) for e in named})
                 out["muse_failure"] = {"reason": reasons[0] if len(reasons) == 1 else "+".join(reasons),
                                        "items": len(named)}
