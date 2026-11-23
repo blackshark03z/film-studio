@@ -572,6 +572,24 @@ def cmd_preprod(args) -> int:
             print(f"    {r['chapter_id']}: kept {r['kept']}/{r['of']}, {r['kept_est_s']:.0f} s "
                   f"(budget {r['budget_s']:.0f} s, {r['off_pct']:+.0f}%){flag}")
         return 0
+    if args.preprod_cmd == "waves":
+        try:
+            cp = pp.plan_waves(project_dir, args.stage, args.wave_size, limit_hit=args.limit_hit)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[!] preprod waves: {exc}")
+            return 2
+        print(f"[i] preprod waves ({cp['stage']}, wave size {cp['wave_size']}): done {len(cp['done'])}, "
+              f"pending {len(cp['pending'])}, waves left {len(cp['waves'])}; checkpoint {pp.preprod_dir(project_dir) / 'checkpoint.json'}")
+        if cp.get("usage_limit"):
+            print(f"    usage limit hit at {cp['usage_limit']['hit_at']}: wait for the reset, then re-run this command")
+        nxt = cp["next_wave"]
+        if nxt:
+            print(f"    next wave {nxt['wave']}: {', '.join(nxt['units'])} (start only these agents, then re-run `preprod waves`)")
+            for t in nxt["tasks"]:
+                print(f"      task {t['task']}")
+            return 1
+        print("    nothing pending for this stage")
+        return 0
     if args.preprod_cmd == "status":
         st = pp.status(project_dir)
         counts: Dict[str, int] = {}
@@ -1652,13 +1670,19 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Overwrite a beats.json / story_bible.json that preprod did not write")
     p_pre_st = pre_sub.add_parser("status")
     p_pre_st.add_argument("project_dir")
+    p_pre_wv = pre_sub.add_parser("waves", help="Resumable agent batching: bible, 1 probe, then waves; writes checkpoint.json")
+    p_pre_wv.add_argument("project_dir")
+    p_pre_wv.add_argument("--stage", default="chunks", choices=["chunks", "condense", "review"])
+    p_pre_wv.add_argument("--wave-size", type=int, default=4, help="Agents per wave (3-4 keeps the shared usage limit safe)")
+    p_pre_wv.add_argument("--limit-hit", default=None, metavar="MSG",
+                          help="Record that the previous wave stopped on a usage-limit error (the error text)")
     p_pre_rv = pre_sub.add_parser("review", help="Review gate after finish: continuity / story flow / generability")
     p_pre_rv.add_argument("project_dir")
     p_pre_rv.add_argument("--audio-mode", default=None, choices=["native_drama", "hybrid_narrated"])
     p_pre_rv.add_argument("--cinematic-cutaways", action="store_true")
     p_pre_rv.add_argument("--prepare", action="store_true", help="Rewrite the lens tasks (after a new finish)")
     p_pre_rv.add_argument("--code-only", action="store_true", help="Deterministic checks only, no lens answers")
-    for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st, p_pre_rv):
+    for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st, p_pre_wv, p_pre_rv):
         _p.set_defaults(func=cmd_preprod)
 
     p_norm = sub.add_parser("normalize-srt")

@@ -10,14 +10,29 @@ Prefix: `python -m muse_studio.cli preprod ...` (UTF-8 output).
 | # | Step | Command / who | Output |
 |---|---|---|---|
 | 1 | Prepare | `preprod prepare <P> --srt <abs srt> [--chapters F] [--target-minutes N]` | `preprod/segments.json`, `preprod/chapters/<CH>.md` + name index, per-chapter time budgets, `tasks/bible_task.md`, `tasks/chunk_NN_task.md`, (with a target) `tasks/condense_<CH>_task.md` |
-| 2 | Condense (only with `--target-minutes`) | one subagent per `condense_<CH>_task.md`, all in parallel; then `preprod condense-apply <P> [--tolerance 0.25]` | keeps only the chosen segments, rebuilds bible and chunk tasks; chapters off budget or with bad answers are listed for re-run |
+| 2 | Condense (only with `--target-minutes`) | one subagent per `condense_<CH>_task.md`, in waves; then `preprod condense-apply <P> [--tolerance 0.25]` | keeps only the chosen segments, rebuilds bible and chunk tasks; chapters off budget or with bad answers are listed for re-run |
 | 3 | Bible | one subagent on `tasks/bible_task.md` | `preprod/answers/bible.json` |
-| 4 | Beats | one subagent per `tasks/chunk_NN_task.md`, all in parallel (they read the bible answer) | `preprod/answers/chunk_NN.json` |
+| 4 | Beats | one subagent per `tasks/chunk_NN_task.md`, **in waves** (see Batching), they read the bible answer | `preprod/answers/chunk_NN.json` |
 | 5 | Finish | `preprod finish <P> [--audio-mode ...] [--cinematic-cutaways] [--force]` | validate, merge with contract defaults, coverage, compile, rate, auto-restage RED, recompile -> `beats.json`, `story_bible.json`, `shots_manifest.json`, `generability_review.md`, `preprod_report.json` |
-| 6 | Review gate | `preprod review <P>` (exit 2: writes `preprod/review/review_<lens>_<CH>_task.md`) -> one subagent per task, parallel -> `preprod review <P>` again | `PREPROD_REVIEW.json`, `PREPROD_REVIEW.md`; exit 0 = keyframes may start |
+| 6 | Review gate | `preprod review <P>` (exit 2: writes `preprod/review/review_<lens>_<CH>_task.md`) -> one subagent per task, in waves (`preprod waves <P> --stage review`) -> `preprod review <P>` again | `PREPROD_REVIEW.json`, `PREPROD_REVIEW.md`; exit 0 = keyframes may start |
 
 Subagent prompt: "Read the task file <abs path to the *_task.md> and do exactly what it says. Write only the answer
 JSON file it names." Use the exact task file name; a subagent given a bare chunk name has written to the wrong file.
+
+## Batching: probe, then waves (usage limit)
+
+Ten parallel subagents drained the shared 5-hour usage limit in farmer25. Never fan out a whole stage at once.
+`preprod waves <P> [--stage chunks|condense|review] [--wave-size 4] [--limit-hit "<error text>"]` plans it and writes
+`preprod/checkpoint.json`: `done`, `pending`, `waves` (bible, then ONE probe unit, then waves of `--wave-size`),
+`next_wave`, `usage_limit`. Exit 1 = a wave is pending (its task files are printed), 0 = nothing pending.
+
+1. Run `waves`; start one subagent per task file of `next_wave` (bible first, then the probe, then each wave of 3-4).
+2. When the wave has answered, run `waves` again; units with an answer file (and not rejected by `finish`) are skipped.
+3. A usage-limit error (`5-hour limit`, `429`, `rate_limit`): stop launching, run `waves ... --limit-hit "<text>"`
+   (it records the reset note), and resume with the same command after the reset. Nothing already answered is redone.
+
+A unit is a chunk (`chunks`), a chapter (`condense`) or a chapter with its 3 lens tasks (`review`). In code,
+`run_with_callable(..., wave_size=N)` does the same for a pluggable `llm_callable` and returns `stopped="usage_limit"`.
 
 ## Exit codes
 
