@@ -1,3 +1,22 @@
+# 2026-11-23 — S5 + L1-L3 merged; P1 lane onboarding is the next blocker
+
+- Merged suite (46 files): 754 passed, 1 failed = known flake `test_halt_broker_unreachable` (11/11 on re-run).
+- Merged into main (coordinator review): S5 `studio/s5-stills-lane` c9ffc69f (stills kind end to end; Codex 3 rounds,
+  R1#1 declined = same rule as video), L1 gaze fix 20750d32 (axis = screen side, not beat text; 145 passed),
+  L2 sixpart 92cb756c (opt-in `compile --prompt-style sixpart`, default byte-identical golden, ASCII ref-name guard;
+  101 passed), L3 true-peak fix 6c6a6999 (`ebur128 peak=true`).
+- L2 lane answer: the lane has no `resume_from_snapshot_id` and `batch_packager` hard-codes `last_frame: None`, so trial
+  arm C / H4 moves to round 2.
+- L3 rehearsal: assemble → SRT sidecar → mix → deliver all PASS on placeholder clips (master 155.7 s, -16.0 LUFS,
+  TP -1.2 dBFS). Assemble takes ~13 min, so run it in the background. Hardening backlog: (h1) `_add_candidate`
+  (`cli.py:137`) silently drops clips < 100 KB, so it needs a shots-assembled vs total check; (h2) `export-srt`
+  writes beside `story_bible.source_srt_path`, i.e. into the original script folder.
+- **New blocker (L3 Part B):** real sends go only through the tag lane, and that lane needs an AFP film package (`film.json`,
+  populated `04_shots.json`, a cap) for `broker acquire`. P1 is a Muse-native project with none, and backlog (b)
+  crashes `film_budget`. Lane keyframes also refuse `--include-setups/--include-turnarounds`, but P1's 27 HARD
+  are exactly those anchors. → Opus session "P1 lane onboarding" proposed (task_9fad3055). Tag -7 waits for it,
+  so one tag holds S5 + onboarding.
+
 # 2026-11-23 — Parallel lanes to production (Owner: "plan parallel work, finish fast, Opus hard / Sonnet high easy")
 
 - Critical path (serial, unchanged): S5 stills lane (Opus, `studio/s5-stills-lane`) → coordinator review/merge/push →
