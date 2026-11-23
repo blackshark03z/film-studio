@@ -57,7 +57,7 @@
 - Merged claude/keyframe-composer-fixes (62634694, L58): two-shot placement by axis_gaze, chapter wardrobe replaces
   the base costume (KF + video prompts), HARD preflight PAIR_FACES_AWAY. farmer25's `_lane/kffix.py` was dropped
   (the L45 DESIGN_STALE guard refuses a hand-edited design_stills.json). Lanes run from a runtime tag, so the fix
-  reaches farmer25 only through a new tag `studio-rt-20261124-17` (built from main after this commit); farmer25
+  reaches farmer25 only through a new tag `studio-rt-20261124-17` (built + checked: commit b4b2643d, manifest sha256 04c87d8c...357af4); farmer25
   switches after chains A/B/C + 20 retry waves, re-plans unsent KFs and resends 45 RESEND ids as v2.
 - Open: a positive "upload finished" signal from the Muse page (L55); keyword failure classification (Medium).
 - Tests: last full run 1137 passed (712 s). Commands: `PYTHONPATH=src python -m pytest -q` (background, ~12 min).
