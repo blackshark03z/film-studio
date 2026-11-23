@@ -491,7 +491,7 @@ class MasterAssembler:
         """Đo thực tế Integrated Loudness (LUFS) & True Peak (dBTP) trên file xuất xưởng."""
         cmd = [
             "ffmpeg", "-i", str(media_path),
-            "-af", "ebur128=framelog=verbose",
+            "-af", "ebur128=framelog=verbose:peak=true",
             "-f", "null", "-",
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
