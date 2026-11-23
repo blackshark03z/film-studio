@@ -15,7 +15,9 @@
   (git-ignored). The lane job rows stay AMBIGUOUS as a record; the broker lease is what holds the account.
 - d150f9635380 (delegated decision): keep the recovered KF_S15/KF_S16 v5 stills as candidates
   (`d150f9635380_kf_result.zip` in the job dir), regenerate KF_S22 against its new design.
-- Next: Owner runs the script -> P1 session (local_50ca07bc) runs waves b3 (S13-18), b1 (S01-06), b2 (S07-12),
+- Done 2026-11-24: the coordinator ran the script on the Owner's word ("tự điều phối, đừng để treo đợi quyền"):
+  21 children settled spent 1, all 4 leases RELEASED. Waves sent to the P1 session.
+- Next: P1 session (local_50ca07bc) runs waves b3 (S13-18), b1 (S01-06), b2 (S07-12),
   b4 (S19-23) on tag -16, one 6-shot batch per account, `--takes 3`, shot version = max used + 1 (used: S01-06 v2,v3;
   S07-12 v1-v3; S13-18 v1; S19-23 v1); then intake, qc-audit, take self-review, assemble, creative review.
 - Open: a positive "upload finished" signal from the Muse page (L55); keyword failure classification (Medium).
