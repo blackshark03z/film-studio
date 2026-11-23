@@ -1,3 +1,22 @@
+# 2026-11-23 — Parallel lanes to production (Owner: "plan parallel work, finish fast, Opus hard / Sonnet high easy")
+
+- Critical path (serial, unchanged): S5 stills lane (Opus, `studio/s5-stills-lane`) → coordinator review/merge/push →
+  tag `studio-rt-20261123-7` + `studio runtime check` → P1 keyframes → preflight 0 HARD → videos (`--takes 3`) →
+  assembly → creative review.
+- Three side lanes started now, each in its own worktree, Sonnet 5.5 effort high (mechanical, spec already decided).
+  None touches the S5 files or another lane's files. Reports land in the coordinator notes folder; coordinator
+  reviews and merges.
+
+| Lane | Branch | Owns | Done = |
+| --- | --- | --- | --- |
+| L1 gaze preflight fix | `gaze-preflight-fix` | `film_qc_engine.py` + its test, beat-schema/lessons docs | per-beat free-text `gaze` no longer raises AXIS_JUMP_180 / SCENE_AXIS_VIOLATION; real side flip still HARD |
+| L2 prompt trial step 1 | `prompt-trial-sixpart` | `screenplay_compiler.py` + its tests | opt-in `sixpart` style, golden test proves default byte-identical, ASCII ref-name guard, read-only lane snapshot/endpoint answer |
+| L3 P1 post rehearsal | `p1-post-rehearsal` | small post-stage fixes only | placeholder-clip run of assembly → subs → mix → master QC on a copy; answer whether backlog (b) blocks the P1 lane |
+
+- Why Sonnet for all three: specs are fixed and scoped; Opus stays on S5 (lane design) and the coordinator review.
+- Owner question open: narration voicing for P1 (native_drama = no narrator voice vs `hybrid_narrated`).
+  Cue 14 truncation is in the source script itself, not a pack error.
+
 # 2026-11-23 — D: cleanup (Owner "Group 1 + D:\Muse") + coordinator handoff
 
 - Owner asked for an audit of leftover old-pipeline folders on D: and chose "Group 1 + D:\Muse".
