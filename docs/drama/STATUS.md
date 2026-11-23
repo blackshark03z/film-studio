@@ -1,3 +1,17 @@
+# 2026-11-23 23:30 - farmer25 (run session, Sonnet): preprod done, lane offline-ready, waiting on a free account
+
+- Preprod finished before the limit: 313 beats (about 24.3 min planned, 98 dialogue), 0 coverage / bible / staging warnings,
+  treatment.md written. Chapter fan-out took 507 s wall (9 parallel agents, slowest CH09). The coordinator's request to
+  re-run CH02-CH10 in waves of 3-4 is already satisfied; nothing to redo. Lesson for the next film: probe one chapter first
+  (10 agents at once hit the shared 5-hour limit).
+- Lane prepared offline: `films/farmer25` onboarded (cap 3000), `projects/farmer25/design_stills.json` planned (26 stills:
+  13 characters + 13 plates), tag -13 scripts in `projects/farmer25/_lane/`. Every stage is in `projects/farmer25/TIMINGS.jsonl`.
+- No Muse send yet: the broker still holds A/B/C/D as quarantined leases (see the entries below). farmer25 does not take
+  an account before P1 and the recovery session; no force or release.
+- Next: when an account is free, run the stills waves (anchors + plates, 4 per batch), review, promote, then keyframes,
+  compile 3b, animatic, videos (3 takes), qc, assemble.
+- Known doc defect: `_preprod/BRIEF.md` axis was the opposite of the bible; the brief template must take the axis from the bible.
+
 # 2026-11-23 22:52 — Coordinator: preprod-fast step 1 merged; all children paused on the usage limit until 01:20
 
 - Merged preprod-fast f43b6e01 into main (948a91e9). It adds `muse_studio.cli preprod prepare|condense-apply|finish|status`:
