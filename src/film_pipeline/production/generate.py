@@ -333,6 +333,11 @@ def build_payload(pkg: Any, generation_id: str, *, plan_out: Path | None = None,
     return payload
 
 
+class FilmShotsUnset(ValueError):
+    """The film package has no typed 04_shots.json (a fresh scaffold): its budget numbers cannot be read."""
+    code = "FILM_SHOTS_UNSET"
+
+
 def film_budget(pkg: Any, unit: str) -> dict[str, Any]:
     """The film-side numbers a broker admission in ``unit`` reserves against (read them under film_lock): the film's
     cap (None: none set, inf: unlimited), what its money ledger already spent in ``unit``, and every take id the
@@ -343,7 +348,10 @@ def film_budget(pkg: Any, unit: str) -> dict[str, Any]:
     if pkg.header.rehearsal:
         return {"film_cap": 0.0, "film_baseline": 0.0, "film_counted": {}, "rehearsal": True,
                 "experiment": bool(pkg.header.experiment)}
-    shots = pkg.typed["shots"]
+    shots = pkg.typed.get("shots")
+    if shots is None:   # an empty / missing 04_shots.json (a new film): fail closed, never a bare KeyError
+        raise FilmShotsUnset(f"{pkg.header.film_id}: 04_shots.json is empty or missing; a lane-only film needs "
+                             "`afp-film lane onboard` (writes {\"generations\": []})")
     prices = {g.generation_id: _fallback_price(pkg.header, g) for g in shots.generations}
     sent = _sent_receipts(root, pkg.header.film_id, prices)
     log = load_log(root, pkg.header.film_id)

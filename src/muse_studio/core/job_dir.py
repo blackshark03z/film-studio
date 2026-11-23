@@ -34,8 +34,10 @@ from typing import Any, Dict, List, Optional
 
 try:
     from .autoprod_orchestrator import _render_fingerprint
+    from .design_stills import load_design_items, merge_into
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.autoprod_orchestrator import _render_fingerprint
+    from core.design_stills import load_design_items, merge_into
 
 CONTRACT = "afp-muse-lane/1"
 KINDS = ("video", "stills")
@@ -231,6 +233,11 @@ def _stage(film_project: Path, req: Dict[str, Any], req_bytes: bytes, final_dir:
             if shot["shot_id"] in by_id:
                 raise JobDirError("MANIFEST_INVALID", f"duplicate shot_id {shot['shot_id']} in the manifest")
             by_id[shot["shot_id"]] = shot
+    if req["kind"] == "stills":   # design stills (anchors / turnarounds / plates) are stills-only lane shots
+        try:
+            merge_into(by_id, load_design_items(film_project), str(film_project))
+        except (OSError, ValueError) as exc:
+            raise JobDirError("MANIFEST_INVALID", f"design stills: {exc}") from exc
     order: List[str] = []
     for slot in req["slots"]:
         if slot["shot_id"] not in by_id:

@@ -1356,6 +1356,36 @@ def cmd_job_dir(args) -> int:
     return code
 
 
+def cmd_lane_design(args) -> int:
+    """Muse project -> AFP lane slots (P1 onboarding): plan design stills, build a prepare spec, promote a take.
+    One JSON object on stdout; exit 0 ok, 1 refused. Sends nothing."""
+    try:
+        from .core.lane_plan import main_json
+    except ImportError:
+        from core.lane_plan import main_json
+    project = Path(args.project)
+    if args.action == "plan":
+        out = main_json("plan", project, groups=args.group or None)
+    elif args.action == "spec":
+        missing = [n for n in ("kind", "ids", "film_root", "wave_id", "account_id", "lease_key", "epoch", "muse_tag")
+                   if getattr(args, n) in (None, "")]
+        out = ({"ok": False, "code": "USAGE", "reason": f"spec needs --{', --'.join(m.replace('_', '-') for m in missing)}"}
+               if missing else main_json(
+                   "spec", project, kind=args.kind, ids=[i.strip() for i in args.ids.split(",")],
+                   film_root=Path(args.film_root), wave_id=args.wave_id, account_id=args.account_id,
+                   lease_key=args.lease_key, epoch=args.epoch, muse_tag=args.muse_tag, quality=args.quality,
+                   shot_version=args.shot_version, take_index=args.take_index))
+        if out.get("ok") and args.out:
+            Path(args.out).write_text(json.dumps(out["spec"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            out = {**out, "spec_path": str(Path(args.out).resolve())}
+    else:
+        out = (main_json("promote", project, shot_id=args.shot_id, take=Path(args.take))
+               if args.shot_id and args.take else {"ok": False, "code": "USAGE", "reason": "promote needs --shot-id and --take"})
+    sys.stdout.write(json.dumps(out, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+    return 0 if out.get("ok") else 1
+
+
 def cmd_halt_resume(args) -> int:
     """AFP lane intake's resume of a Muse halt the lane could not publish (contract s7.4 / s11 step 4). One bounded
     publication through ``send_halt.publish_halt`` (Muse writer lock first, then the AFP lock, the normal lock timeout);
@@ -1556,6 +1586,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_jd.add_argument("film_project", help="Muse film project dir (holds shots_manifest.json)")
     p_jd.add_argument("batch_request", help="Path of the frozen batch_request.json")
     p_jd.set_defaults(func=cmd_job_dir)
+
+    p_ld = sub.add_parser("lane-design", help="Muse project -> AFP lane slots: plan design stills / spec / promote")
+    p_ld.add_argument("project", help="Muse film project dir")
+    p_ld.add_argument("action", choices=["plan", "spec", "promote"])
+    p_ld.add_argument("--group", action="append", choices=["anchors", "plates", "turnarounds"],
+                      help="plan: planner group (repeatable; default all three)")
+    p_ld.add_argument("--kind", choices=["stills", "video"])
+    p_ld.add_argument("--ids", help="spec: comma-separated design still ids (stills) or manifest shot ids (video)")
+    p_ld.add_argument("--film-root", help="spec: the AFP film package (afp-film lane onboard)")
+    p_ld.add_argument("--wave-id")
+    p_ld.add_argument("--account-id")
+    p_ld.add_argument("--lease-key")
+    p_ld.add_argument("--epoch", type=int)
+    p_ld.add_argument("--muse-tag")
+    p_ld.add_argument("--quality", default="max")
+    p_ld.add_argument("--shot-version", type=int, default=1)
+    p_ld.add_argument("--take-index", type=int, default=1)
+    p_ld.add_argument("--out", help="spec: write the prepare spec JSON here")
+    p_ld.add_argument("--shot-id", help="promote: design still id")
+    p_ld.add_argument("--take", help="promote: the reviewed lane take image")
+    p_ld.set_defaults(func=cmd_lane_design)
 
     p_hr = sub.add_parser("halt-resume", help="Publish the Muse halt a lane could not publish (AFP lane intake)")
     p_hr.add_argument("--job-dir", required=True, help="Lane job dir holding lane_result.json")

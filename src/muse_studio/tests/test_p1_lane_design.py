@@ -1,0 +1,393 @@
+"""P1 onboarding: design stills (anchors / turnarounds / plates) as AFP stills-lane slots (`core/lane_plan.py`,
+`core/design_stills.py`, the design-item merge in `design_check.load_shots` and `job_dir._stage`).
+
+Scratch data only: every film project lives under pytest's tmp_path. Nothing is sent, no browser, no provider.
+"""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from muse_studio.core import job_dir as jd
+from muse_studio.core import lane_plan as lp
+from muse_studio.core.design_check import load_shots, render_fingerprint
+from muse_studio.core.design_stills import DESIGN_STILLS_NAME, load_design_items
+
+SRC = Path(__file__).resolve().parents[2]  # <repo>/src
+BATCH_ID = "d1d2d3d4d5d6"
+TAG = "studio-rt-20261123-7"
+
+
+def _write(path: Path, data: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def _image(path: Path, seed: int = 1) -> Path:
+    """A 16:9 image that passes ``verify_keyframe_image`` (mid-grey noise: no flat, letterbox or hardsub flags)."""
+    rng = np.random.default_rng(seed)
+    arr = rng.integers(60, 200, size=(360, 640, 3), dtype=np.uint8)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(arr, "RGB").save(path, "PNG")
+    return path
+
+
+def _make_project(root: Path, extra_shot_ids=()) -> Path:
+    proj = root / "p1"
+    bible = {
+        "world_rules": {"visual_style": "illustrated storybook style"},
+        "characters": [{"name": "Andre", "anchor_image": "CHAR_ANDRE.png", "look_verbatim": "a tall farmer in overalls"}],
+        "locations": [{"id": "LOC_FARM", "name": "Farm", "look_verbatim": "a red barn and a muddy yard"}],
+    }
+    _write(proj / "story_bible.json", json.dumps(bible, indent=2).encode("utf-8"))
+    shots = [{"shot_id": sid, "compiled_prompt": f"prompt {sid}", "duration_s": 6.0, "audio_mode": "NATIVE_DIALOGUE",
+              "dialogue": "", "speaker": "", "first_frame_path": f"assets/keyframes/{sid}.png", "extra_refs": []}
+             for sid in ("S001", *extra_shot_ids)]
+    _write(proj / "assets" / "keyframes" / "S001.png", b"\x89PNG-frame-1")
+    manifest = {"project_title": "P1", "audio_mode": "NATIVE_DIALOGUE", "total_shots": len(shots),
+                "target_duration_s": 6.0, "bible_warnings": [], "coverage_warnings": [], "staging_review": [],
+                "shots": shots}
+    _write(proj / "shots_manifest.json", json.dumps(manifest, indent=2).encode("utf-8"))
+    return proj
+
+
+@pytest.fixture()
+def proj(tmp_path):
+    return _make_project(tmp_path)
+
+
+def _spec(proj: Path, kind: str, ids, **over):
+    kw = dict(kind=kind, ids=ids, film_root=proj.parent / "afp_film", wave_id="w01", account_id="acctdry",
+              lease_key="dry-lease", epoch=1, muse_tag=TAG)
+    kw.update(over)
+    return lp.spec(proj, **kw)
+
+
+def _batch_request(spec: dict) -> dict:
+    """The batch request AFP writes from a prepared spec (contract afp-muse-lane/1)."""
+    slots = []
+    for i, s in enumerate(spec["slots"], start=1):
+        slot = {"slot_id": s["slot_id"], "child_key": s["child_key"], "shot_id": s["shot_id"],
+                "shot_version": s["shot_version"], "take_index": s["take_index"], "input_digest": s["input_digest"],
+                "request_id": f"rid{i}", "depends_on": [], "rebind_of": None}
+        if spec["kind"] == "stills":
+            import hashlib
+            refs = [{"role": "ref", "path": inp["path"],
+                     "sha256": hashlib.sha256(Path(inp["path"]).read_bytes()).hexdigest()} for inp in s["inputs"]]
+            slot["still"] = {"prompt": s["prompt_text"], "aspect_ratio": s["aspect_ratio"], "refs": refs}
+        slots.append(slot)
+    return {"contract": "afp-muse-lane/1", "film_id": "p1_farmer_demo", "wave_id": spec["wave_id"],
+            "batch_id": BATCH_ID, "kind": spec["kind"], "account_id": spec["account_id"],
+            "lease": {"lease_key": spec["lease_key"], "epoch": spec["epoch"]}, "muse_tag": spec["muse_tag"],
+            "quality": spec["quality"], "slots": slots}
+
+
+def _req_file(tmp_path: Path, req: dict, name="req/batch_request.json") -> Path:
+    p = tmp_path / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(req, indent=2) + "\n", encoding="utf-8")
+    return p
+
+
+def _code(fn, *a, **kw) -> str:
+    with pytest.raises(lp.LanePlanError) as ei:
+        fn(*a, **kw)
+    return ei.value.code
+
+
+# ---- plan ------------------------------------------------------------------------------------------------------------
+
+def test_plan_lists_anchors_and_plates_with_planner_prompts(proj):
+    out = lp.plan(proj)
+    assert out["ok"] and out["planned"] == ["CHAR_ANDRE", "LOC_FARM__master_plate"]
+    items = load_design_items(proj)
+    andre, plate = items["CHAR_ANDRE"], items["LOC_FARM__master_plate"]
+    assert andre["design_kind"] == "anchor" and andre["design_target"] == "assets/anchors/CHAR_ANDRE.png"
+    assert "a tall farmer in overalls" in andre["compiled_prompt"] and "illustrated storybook style" in andre["compiled_prompt"]
+    assert plate["design_kind"] == "plate" and plate["design_target"] == "assets/setups/LOC_FARM__master_plate.png"
+    assert "a red barn and a muddy yard" in plate["compiled_prompt"]
+    # no turnaround before the anchor exists (the planner's own rule)
+    assert not any(i["design_kind"] == "turnaround" for i in items.values())
+    # re-planning is stable
+    before = (proj / DESIGN_STILLS_NAME).read_bytes()
+    assert lp.plan(proj)["items_total"] == 2
+    assert (proj / DESIGN_STILLS_NAME).read_bytes() == before
+
+
+def test_turnarounds_come_after_the_anchor(proj):
+    lp.plan(proj)
+    _image(proj / "assets" / "anchors" / "CHAR_ANDRE.png")
+    out = lp.plan(proj, ["anchors", "turnarounds"])
+    assert out["planned"] and all(p.startswith("CHAR_ANDRE__") for p in out["planned"])
+    items = load_design_items(proj)
+    for sid in out["planned"]:
+        assert items[sid]["design_kind"] == "turnaround"
+        assert items[sid]["extra_refs"] == ["assets/anchors/CHAR_ANDRE.png"]
+        assert items[sid]["design_target"] == f"assets/anchors/{sid}.png"
+    assert out["items_total"] == 2 + len(out["planned"])   # the anchor item is kept
+
+
+def test_plan_refuses_a_design_id_that_is_a_manifest_shot(tmp_path):
+    proj = _make_project(tmp_path, extra_shot_ids=("CHAR_ANDRE",))
+    assert _code(lp.plan, proj) == "DESIGN_ID_CONFLICT"
+    assert not (proj / DESIGN_STILLS_NAME).exists()
+
+
+def test_main_json_reports_refusals(tmp_path):
+    proj = _make_project(tmp_path, extra_shot_ids=("CHAR_ANDRE",))
+    assert lp.main_json("plan", proj) == {"ok": False, "code": "DESIGN_ID_CONFLICT",
+                                          "reason": "CHAR_ANDRE is also a manifest shot id"}
+    assert lp.main_json("nope", proj)["code"] == "USAGE"
+
+
+# ---- design_stills.json / load_shots ---------------------------------------------------------------------------------
+
+def test_load_shots_includes_design_items_and_refuses_a_collision(proj):
+    lp.plan(proj)
+    shots = load_shots(proj)
+    assert {"S001", "CHAR_ANDRE", "LOC_FARM__master_plate"} <= set(shots)
+    manifest = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))
+    manifest["shots"].append({**manifest["shots"][0], "shot_id": "CHAR_ANDRE"})
+    (proj / "shots_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="collide"):
+        load_shots(proj)
+
+
+@pytest.mark.parametrize("doc", [
+    {"version": 2, "items": []},
+    {"version": 1, "items": [{"shot_id": "X"}]},
+    {"version": 1, "items": [{"shot_id": "X", "design_kind": "anchor", "kf_id": "X", "compiled_prompt": "p",
+                              "aspect_ratio": "16:9", "extra_refs": ["../outside.png"],
+                              "design_target": "assets/anchors/X.png"}]},
+    {"version": 1, "items": [{"shot_id": "X", "design_kind": "anchor", "kf_id": "X", "compiled_prompt": "p",
+                              "aspect_ratio": "16:9", "extra_refs": [], "design_target": "assets/keyframes/X.png"}]},
+])
+def test_malformed_design_stills_fail_closed(proj, doc):
+    (proj / DESIGN_STILLS_NAME).write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_design_items(proj)
+    assert _code(_spec, proj, "video", ["S001"]) == "DESIGN_STILLS_INVALID"
+    assert _code(lp.plan, proj) == "DESIGN_STILLS_INVALID"
+
+
+# ---- spec ------------------------------------------------------------------------------------------------------------
+
+def test_spec_stills_matches_the_lane_shape(proj):
+    lp.plan(proj)
+    out = _spec(proj, "stills", ["CHAR_ANDRE", "LOC_FARM__master_plate"])
+    spec = out["spec"]
+    assert spec["kind"] == "stills" and spec["muse_film"] == str(proj.resolve()) and spec["quality"] == "max"
+    shots = load_shots(proj)
+    for slot in spec["slots"]:
+        assert slot["inputs"] == [] and slot["aspect_ratio"] == "16:9"
+        assert slot["prompt_text"] == shots[slot["shot_id"]]["compiled_prompt"]
+        assert slot["input_digest"] == render_fingerprint(shots[slot["shot_id"]], False)
+    assert out["broker_children"] == ["CHAR_ANDRE_v1_t1=1@CHAR_ANDRE:v1",
+                                      "LOC_FARM__master_plate_v1_t1=1@LOC_FARM__master_plate:v1"]
+
+
+def test_spec_video_uses_the_first_frame(proj):
+    out = _spec(proj, "video", ["S001"])
+    slot = out["spec"]["slots"][0]
+    assert slot["inputs"] == [{"role": "first_frame", "path": str(proj.resolve() / "assets" / "keyframes" / "S001.png")}]
+    assert "aspect_ratio" not in slot
+    assert out["broker_children"] == ["S001_v1_t1=1@S001:v1"]
+
+
+def test_spec_refusals(proj):
+    lp.plan(proj)
+    assert _code(_spec, proj, "stills", ["S001"]) == "DESIGN_STILL_UNKNOWN"
+    assert _code(_spec, proj, "video", ["CHAR_ANDRE"]) == "SHOT_NOT_IN_MANIFEST"
+    assert _code(_spec, proj, "video", ["NOPE"]) == "SHOT_NOT_IN_MANIFEST"
+    assert _code(_spec, proj, "stills", ["CHAR_ANDRE", "CHAR_ANDRE"]) == "USAGE"
+    assert _code(_spec, proj, "audio", ["S001"]) == "USAGE"
+    assert _code(_spec, proj, "stills", ["a", "b", "c", "d", "e"]) == "USAGE"
+    # turnaround whose anchor reference is gone
+    _image(proj / "assets" / "anchors" / "CHAR_ANDRE.png")
+    turn = lp.plan(proj, ["turnarounds"])["planned"][0]
+    (proj / "assets" / "anchors" / "CHAR_ANDRE.png").unlink()
+    assert _code(_spec, proj, "stills", [turn]) == "REF_MISSING"
+    (proj / "assets" / "keyframes" / "S001.png").unlink()
+    assert _code(_spec, proj, "video", ["S001"]) == "FIRST_FRAME_MISSING"
+
+
+# ---- job_dir ---------------------------------------------------------------------------------------------------------
+
+def test_job_dir_builds_a_stills_job_for_design_items(tmp_path, proj):
+    lp.plan(proj)
+    _image(proj / "assets" / "anchors" / "CHAR_ANDRE.png")
+    turn = lp.plan(proj, ["turnarounds"])["planned"][0]
+    spec = _spec(proj, "stills", ["CHAR_ANDRE", "LOC_FARM__master_plate", turn])["spec"]
+    out = jd.build_job_dir(proj, _req_file(tmp_path, _batch_request(spec)))
+    assert out["status"] == "created"
+
+
+def test_job_dir_digest_goes_stale_when_the_design_prompt_changes(tmp_path, proj):
+    lp.plan(proj)
+    spec = _spec(proj, "stills", ["CHAR_ANDRE"])["spec"]
+    doc = json.loads((proj / DESIGN_STILLS_NAME).read_text(encoding="utf-8"))
+    for item in doc["items"]:
+        item["compiled_prompt"] += " changed"
+    (proj / DESIGN_STILLS_NAME).write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(jd.JobDirError) as ei:
+        jd.build_job_dir(proj, _req_file(tmp_path, _batch_request(spec)))
+    assert ei.value.code == "STALE_INPUT"
+
+
+def test_job_dir_video_never_sees_design_items(tmp_path, proj):
+    lp.plan(proj)
+    spec = _spec(proj, "stills", ["CHAR_ANDRE"])["spec"]
+    req = _batch_request(spec)
+    req["kind"] = "video"
+    for slot in req["slots"]:
+        slot.pop("still")
+    with pytest.raises(jd.JobDirError) as ei:
+        jd.build_job_dir(proj, _req_file(tmp_path, req))
+    assert ei.value.code == "SHOT_NOT_IN_MANIFEST"
+
+
+def test_job_dir_malformed_design_stills_is_manifest_invalid(tmp_path, proj):
+    lp.plan(proj)
+    spec = _spec(proj, "stills", ["CHAR_ANDRE"])["spec"]
+    (proj / DESIGN_STILLS_NAME).write_text(json.dumps({"version": 9, "items": []}), encoding="utf-8")
+    with pytest.raises(jd.JobDirError) as ei:
+        jd.build_job_dir(proj, _req_file(tmp_path, _batch_request(spec)))
+    assert ei.value.code == "MANIFEST_INVALID"
+
+
+# ---- promote ---------------------------------------------------------------------------------------------------------
+
+def test_promote_writes_once_and_never_replaces(tmp_path, proj):
+    lp.plan(proj)
+    take = _image(tmp_path / "takes" / "andre.png", seed=1)
+    out = lp.promote(proj, "CHAR_ANDRE", take)
+    assert out["status"] == "PROMOTED"
+    dest = proj / "assets" / "anchors" / "CHAR_ANDRE.png"
+    assert dest.read_bytes() == take.read_bytes()
+    assert lp.promote(proj, "CHAR_ANDRE", take)["status"] == "ALREADY_PROMOTED"
+    other = _image(tmp_path / "takes" / "andre2.png", seed=2)
+    assert _code(lp.promote, proj, "CHAR_ANDRE", other) == "DESIGN_STILL_CONFLICT"
+    assert dest.read_bytes() == take.read_bytes()
+
+
+def test_promote_refusals(tmp_path, proj):
+    lp.plan(proj)
+    assert _code(lp.promote, proj, "S001", tmp_path / "x.png") == "DESIGN_STILL_UNKNOWN"
+    assert _code(lp.promote, proj, "CHAR_ANDRE", tmp_path / "missing.png") == "TAKE_MISSING"
+    tiny = _write(tmp_path / "tiny.png", b"\x89PNG tiny")
+    assert _code(lp.promote, proj, "CHAR_ANDRE", tiny) == "TAKE_REJECTED"
+    assert not (proj / "assets" / "anchors" / "CHAR_ANDRE.png").exists()
+
+
+def test_promote_turnaround_updates_the_bible(tmp_path, proj):
+    lp.plan(proj)
+    lp.promote(proj, "CHAR_ANDRE", _image(tmp_path / "takes" / "andre.png", seed=1))
+    turn = lp.plan(proj, ["turnarounds"])["planned"][0]
+    angle = turn.split("__", 1)[1]
+    assert lp.promote(proj, turn, _image(tmp_path / "takes" / "turn.png", seed=3))["status"] == "PROMOTED"
+    bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
+    assert bible["characters"][0]["turnaround_images"][angle] == f"{turn}.png"
+    # the planner no longer lists it
+    assert turn not in lp.plan(proj, ["turnarounds"])["planned"]
+
+
+def test_promote_concurrent_takes_write_exactly_one(tmp_path, proj):
+    import threading
+    lp.plan(proj)
+    takes = [_image(tmp_path / "takes" / f"andre{i}.png", seed=10 + i) for i in range(4)]
+    results = []
+
+    def run(take):
+        try:
+            results.append(lp.promote(proj, "CHAR_ANDRE", take)["status"])
+        except lp.LanePlanError as exc:
+            results.append(exc.code)
+
+    threads = [threading.Thread(target=run, args=(t,)) for t in takes]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == ["DESIGN_STILL_CONFLICT"] * 3 + ["PROMOTED"]
+    dest = (proj / "assets" / "anchors" / "CHAR_ANDRE.png").read_bytes()
+    assert sum(dest == t.read_bytes() for t in takes) == 1
+
+
+def test_promote_refuses_a_design_id_that_became_a_manifest_shot(tmp_path, proj):
+    lp.plan(proj)
+    manifest = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))
+    manifest["shots"].append({**manifest["shots"][0], "shot_id": "CHAR_ANDRE"})
+    (proj / "shots_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert _code(lp.promote, proj, "CHAR_ANDRE", _image(tmp_path / "t.png")) == "DESIGN_ID_CONFLICT"
+    assert not (proj / "assets" / "anchors" / "CHAR_ANDRE.png").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="NTFS junction")
+def test_promote_refuses_a_target_behind_a_junction(tmp_path, proj):
+    lp.plan(proj)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    anchors = proj / "assets" / "anchors"
+    anchors.rmdir()
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(anchors), str(outside)], check=True, capture_output=True)
+    try:
+        assert _code(lp.promote, proj, "CHAR_ANDRE", _image(tmp_path / "t.png")) == "DESIGN_PATH_OUTSIDE"
+        assert list(outside.iterdir()) == []
+    finally:
+        os.rmdir(anchors)  # remove the junction itself, never through it
+
+
+def test_plan_refuses_two_design_stills_with_one_id(tmp_path):
+    proj = _make_project(tmp_path)
+    bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
+    bible["characters"].append({"name": "Odd", "anchor_image": "LOC_FARM__master_plate.png", "look_verbatim": "x"})
+    (proj / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    assert _code(lp.plan, proj) == "DESIGN_ID_CONFLICT"
+    assert not (proj / DESIGN_STILLS_NAME).exists()
+    # the same collision across two plan calls
+    assert lp.plan(proj, ["anchors"])["ok"]
+    before = (proj / DESIGN_STILLS_NAME).read_bytes()
+    assert _code(lp.plan, proj, ["plates"]) == "DESIGN_ID_CONFLICT"
+    assert (proj / DESIGN_STILLS_NAME).read_bytes() == before
+
+
+def test_design_still_fingerprint_covers_the_aspect_ratio(proj):
+    lp.plan(proj)
+    shots = load_shots(proj)
+    andre = shots["CHAR_ANDRE"]
+    assert render_fingerprint(andre, False) != render_fingerprint({**andre, "aspect_ratio": "9:16"}, False)
+    s001 = shots["S001"]  # manifest shots keep their digest (no in-flight job goes stale)
+    assert render_fingerprint(s001, False) == render_fingerprint({**s001, "aspect_ratio": "9:16"}, False)
+
+
+# ---- CLI -------------------------------------------------------------------------------------------------------------
+
+def test_cli_lane_design_plan_and_spec(tmp_path, proj):
+    scratch = tmp_path / "scratch"
+    env = {**os.environ, "PYTHONPATH": str(SRC), "MUSE_DATA_DIR": str(scratch / "muse-data"),
+           "AFP_STATE_DIR": str(scratch / "afp"), "MUSE_HALT_FILE": str(scratch / "muse_halt.json"),
+           "PYTHONIOENCODING": "utf-8"}
+
+    def run(*args):
+        done = subprocess.run([sys.executable, "-m", "muse_studio.cli", "lane-design", str(proj), *args],
+                              env=env, capture_output=True, text=True, timeout=120)
+        return done.returncode, json.loads(done.stdout)
+
+    rc, out = run("plan", "--group", "anchors")
+    assert rc == 0 and out["planned"] == ["CHAR_ANDRE"]
+    spec_path = tmp_path / "spec.json"
+    rc, out = run("spec", "--kind", "stills", "--ids", "CHAR_ANDRE", "--film-root", str(tmp_path / "afp_film"),
+                  "--wave-id", "w01", "--account-id", "acctdry", "--lease-key", "dry-lease", "--epoch", "1",
+                  "--muse-tag", TAG, "--out", str(spec_path))
+    assert rc == 0 and out["broker_children"] == ["CHAR_ANDRE_v1_t1=1@CHAR_ANDRE:v1"]
+    assert json.loads(spec_path.read_text(encoding="utf-8"))["slots"][0]["shot_id"] == "CHAR_ANDRE"
+    rc, out = run("spec", "--kind", "stills", "--ids", "S001", "--film-root", str(tmp_path / "afp_film"),
+                  "--wave-id", "w01", "--account-id", "acctdry", "--lease-key", "dry-lease", "--epoch", "1",
+                  "--muse-tag", TAG)
+    assert rc == 1 and out["code"] == "DESIGN_STILL_UNKNOWN"
