@@ -1,0 +1,70 @@
+[
+  {
+    "beat_id": "B1", "shot_id": "S1", "chapter_id": "CH01", "location": "OFFICE", "framing": "Wide Shot",
+    "characters_present": ["A"], "camera_motion": "slow push-in",
+    "action_summary": "Asha stands motionless by the window while dust drifts through the light."
+  },
+  {
+    "beat_id": "B2", "shot_id": "S2", "chapter_id": "CH01", "location": "OFFICE", "framing": "Close-up",
+    "characters_present": ["A", "I"], "speaker": "Asha", "gaze": "looking screen-right",
+    "dialogue": "You told me the file was closed, and I believed you.",
+    "subtext": "betrayed but controlled", "lens_mm": 85
+  },
+  {
+    "beat_id": "B3", "shot_id": "S3", "chapter_id": "CH01", "location": "OFFICE", "framing": "Medium Two-Shot",
+    "characters_present": ["A", "I"], "speaker": "Ines", "camera_angle": "eye-level",
+    "dialogue": "Closed is a word. Nothing in this room is ever finished.",
+    "action_summary": "Ines turns her palm up and lets the sentence hang."
+  },
+  {
+    "beat_id": "B4", "shot_id": "S4", "chapter_id": "CH01", "location": "OFFICE", "framing": "Medium Shot",
+    "characters_present": ["A"], "gaze": "looking screen-right",
+    "opening_state": "Asha stands at the desk with her arms at her sides.",
+    "action_summary": "Asha picks up the brass key with her right hand and studies it."
+  },
+  {
+    "beat_id": "B5", "shot_id": "S5", "chapter_id": "CH02", "location": "HALL", "framing": "Medium Shot",
+    "characters_present": ["I"], "narration": "She had waited eleven years for this door to open.",
+    "action_summary": "Ines walks away down the corridor and does not look back.", "is_flashback": true
+  },
+  {
+    "beat_id": "B6", "shot_id": "S6", "chapter_id": "CH01", "location": "OFFICE", "framing": "Extreme Close-up",
+    "characters_present": ["A"], "cutaway_type": "prop_insert", "prop_source_beat_id": "B4",
+    "action_summary": "A hand moves into frame and gently rests on the brass key, keeping it in place."
+  },
+  {
+    "beat_id": "B7", "shot_id": "S7", "chapter_id": "CH01", "location": "OFFICE", "framing": "Medium Shot",
+    "characters_present": ["A"],
+    "action_summary": "Asha lifts the brass key lying on the desk and slips it in her jacket pocket.",
+    "staging": {
+      "kind": "source_action", "purpose": "Show the key changing hands.", "prop_id": "KEY",
+      "source_field": "action_summary",
+      "source_excerpt": "Asha lifts the brass key lying on the desk and slips it in her jacket pocket.",
+      "character_id": "A", "before_state": "lying on the desk", "after_state": "in her jacket pocket"
+    }
+  },
+  {
+    "beat_id": "B8", "shot_id": "S8", "chapter_id": "CH01", "location": "OFFICE", "framing": "Medium Two-Shot",
+    "characters_present": ["A", "I"], "speaker": "Ines",
+    "dialogue": "Keep it. It never opened anything.",
+    "staging": {
+      "kind": "reaction", "purpose": "Show Asha taking the insult.", "source_field": "dialogue",
+      "source_excerpt": "It never opened anything.", "character_id": "A",
+      "visible_behavior": "Asha's jaw tightens and her eyes drop to the floor."
+    }
+  },
+  {
+    "beat_id": "B9", "shot_id": "S9", "chapter_id": "CH01", "location": "OFFICE", "framing": "Medium Shot",
+    "characters_present": ["A", "I"], "speaker": "Ines",
+    "dialogue": "The brass key stays on the desk.",
+    "staging": {
+      "kind": "state_insert", "purpose": "Show where the key remains.", "prop_id": "KEY",
+      "source_field": "dialogue", "source_excerpt": "The brass key stays on the desk."
+    }
+  },
+  {
+    "beat_id": "B10", "shot_id": "S10", "chapter_id": "CH01", "location": "OFFICE", "framing": "Close-up",
+    "characters_present": ["I"], "camera_motion": "slow dolly in", "force_native_camera_motion": true,
+    "speaker": "Ines", "dialogue": "Goodbye, Asha.", "action_summary": "Ines blinks once, slowly."
+  }
+]
