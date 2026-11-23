@@ -255,3 +255,149 @@ def test_run_plan_exit_codes(tmp_path):
     p.write_text("{not json", encoding="utf-8")
     out, code = LR.run_plan(p)
     assert code == 2 and out["code"] == "USAGE"
+
+
+# ---- async submit-then-collect (L47 receipt path) -----------------------------------------------------------------
+class AsyncFake(Fake):
+    """Producer gives up waiting after submit (rc 1, SUBMITTED_NO_RESULT); recover-result answers per script."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.producer_rc = lambda acct, wave: 1
+        self.recover: Callable[[str, int], int] = lambda wave, n: 0   # exit code of recover-result by poll number
+        self.reconcile_code = "OK"
+        self.polls: Dict[str, int] = {}
+
+    def __call__(self, argv, cwd, env, stdin_text, err_path):
+        a = list(argv)
+        if a[2] == "muse_studio.pool_runner" and a[3] == "recover-result":
+            wave = a[4].rsplit("job-", 1)[1]
+            with self.lock:
+                self.calls.append({"mod": a[2], "verb": "", "sub": "recover-result", "argv": a, "stdin": stdin_text,
+                                   "env": dict(env)})
+                self.polls[wave] = n = self.polls.get(wave, 0) + 1
+            rc = self.recover(wave, n)
+            status = {0: "RECOVERED", 3: "NO_RESULT", 4: "BLOCKED"}.get(rc, "UNPACK_FAILED")
+            return rc, json.dumps({"status": status})
+        if a[2] == "film_pipeline.cli" and a[3] == "lane" and a[4] == "intake" and "--reconcile-late-result" in a:
+            with self.lock:
+                self.calls.append({"mod": a[2], "verb": "lane", "sub": "reconcile", "argv": a, "stdin": stdin_text,
+                                   "env": dict(env)})
+            ok = self.reconcile_code == "OK"
+            return (0 if ok else 3), json.dumps({"ok": ok, "code": self.reconcile_code, "state": "REGISTERED",
+                                                 "children": [{"slot_id": "s1", "state": "REGISTERED"}]})
+        return super().__call__(argv, cwd, env, stdin_text, err_path)
+
+
+@pytest.fixture
+def submitted(monkeypatch):
+    monkeypatch.setattr(LR.LaneRunner, "_submitted_no_result", staticmethod(lambda jd: True))
+
+
+def aplan(tmp, waves, **kw):
+    return make_plan(tmp, waves, async_collect=True, submit_wait_s=30, collect_interval_s=10, collect_deadline_s=100,
+                     **kw)
+
+
+def test_async_wave_submits_then_collects_through_recover_result(tmp_path, submitted):
+    fake = AsyncFake()
+    fake.recover = lambda wave, n: 3 if n < 3 else 0       # two NO_RESULT polls, then the zip is there
+    sleeps: List[float] = []
+    out = run(aplan(tmp_path, [wave("w1")], accounts=("A",)), fake, sleeps)
+    assert out["counts"]["DONE"] == 1 and out["waves"]["w1"]["collected"] is True
+    prod = fake.of("videos") or [c for c in fake.calls if c["argv"][3] == "videos"]
+    assert prod[0]["env"]["MUSE_VIDEO_TIMEOUT_S"] == "30" and prod[0]["env"]["MUSE_KF_TIMEOUT_S"] == "30"
+    assert len(fake.of("recover-result")) == 3 and len(fake.of("reconcile")) == 1
+    assert not fake.of("release")                              # the reconcile settles the lease, no manual release
+    assert [a for a in fake.calls if a["mod"] == "muse_studio.pool_runner" and a["argv"][3] == "videos"].__len__() == 1
+
+
+def test_async_never_resends_while_waiting(tmp_path, submitted):
+    fake = AsyncFake()
+    fake.recover = lambda wave, n: 3 if n < 4 else 0
+    run(aplan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    sends = [c for c in fake.calls if c["mod"] == "muse_studio.pool_runner" and c["argv"][3] in ("videos", "keyframes")]
+    assert len(sends) == 1 and len(fake.of("acquire")) == 1
+
+
+def test_async_other_accounts_keep_working_while_one_collects(tmp_path, submitted):
+    fake = AsyncFake()
+    fake.recover = lambda wave, n: 3 if (wave == "w1" and n < 5) else 0
+    out = run(aplan(tmp_path, [wave("w1"), wave("w2"), wave("w3")]), fake)
+    assert out["counts"]["DONE"] == 3
+    assert out["waves"]["w1"]["account"] != out["waves"]["w2"]["account"] or out["waves"]["w1"]["account"] != \
+        out["waves"]["w3"]["account"]
+
+
+def test_async_deadline_reports_uncollected_with_the_manual_commands(tmp_path, submitted):
+    fake = AsyncFake()
+    fake.recover = lambda wave, n: 3
+    t = {"now": 0.0}
+    plan = aplan(tmp_path, [wave("w1")], accounts=("A",))
+    r = LR.LaneRunner(plan, runner=fake, sleep=lambda s: t.__setitem__("now", t["now"] + s),
+                      clock=lambda: t["now"], base_env={})
+    out = r.run()
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and w1["uncollected"] is True and "lane intake --job" in w1["collect_with"]
+    assert out["accounts"]["A"]["retired"]                     # the lease is still held: no new batch on this account
+    assert not fake.of("reconcile")
+
+
+def test_async_blocked_collect_stops_new_waves(tmp_path, submitted):
+    fake = AsyncFake()
+    fake.recover = lambda wave, n: 4
+    out = run(aplan(tmp_path, [wave("w1"), wave("w2", after=["w1"])], accounts=("A",)), fake)
+    assert out["waves"]["w1"]["state"] == "FAILED" and out["waves"]["w2"]["state"] in ("SKIPPED", "NOT_RUN")
+    assert "halt" in out["stop_reason"].lower()
+
+
+def test_async_reconcile_refused_is_reported_failed(tmp_path, submitted):
+    fake = AsyncFake()
+    fake.reconcile_code = "RECONCILE_REFUSED"
+    out = run(aplan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and "RECONCILE_RECONCILE_REFUSED" in w1["reason"] and w1["collect_with"]
+
+
+def test_async_off_keeps_the_blocking_flow(tmp_path):
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w1")]), fake)
+    prod = [c for c in fake.calls if c["mod"] == "muse_studio.pool_runner"]
+    assert "MUSE_VIDEO_TIMEOUT_S" not in prod[0]["env"] and out["counts"]["DONE"] == 1
+
+
+def test_async_only_a_submitted_no_result_batch_is_collected(tmp_path):
+    """A producer failure that is not 'sent, no result' (lane_result missing) is not collected: normal intake."""
+    fake = AsyncFake()
+    out = run(aplan(tmp_path, [wave("w1")], accounts=("A",)), fake)   # no lane_result.json on disk
+    assert out["waves"]["w1"]["state"] == "FAILED" and not fake.of("recover-result")
+
+
+def test_wave_that_never_gets_an_account_is_reported_not_dropped(tmp_path):
+    """The old vchain2.sh rc=13 case: every acquire is refused -> the wave is NOT_RUN with a reason, exit 1."""
+    fake = Fake()
+    fake.acquire = lambda a, w: {"ok": False, "code": "NO_ACCOUNT_LEASE",
+                                 "reason": f"pinned account {a} is busy (lease KX ACTIVE)"}
+    out = run(make_plan(tmp_path, [wave("w1")], max_account_waits=2), fake)
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "NOT_RUN" and w1["reason"]
+    plan_file = tmp_path / "p.json"
+    plan_file.write_text(json.dumps({"film_root": "f", "muse_film": str(tmp_path / "muse"), "muse_tag": "t",
+                                     "python": "py", "logs_dir": str(tmp_path / "l2"), "accounts": ["A"],
+                                     "waves": [wave("w1")], "max_account_waits": 1, "backoff_s": 1}))
+    _, code = LR.run_plan(plan_file, runner=fake)
+    assert code == 1
+
+
+def test_parallel_waves_run_on_different_accounts_at_the_same_time(tmp_path):
+    fake = Fake()
+    gate = threading.Barrier(2, timeout=5)
+    seen: List[str] = []
+
+    def prod(acct, w):
+        seen.append(acct)
+        gate.wait()                      # both producers must be running together or this times out
+        return 0
+    fake.producer_rc = prod
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")]), fake)
+    assert out["counts"]["DONE"] == 2 and sorted(seen) == ["A", "B"]

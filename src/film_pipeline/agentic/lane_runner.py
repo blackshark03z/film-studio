@@ -141,6 +141,11 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "backoff_s": float(raw.get("backoff_s", 60)), "max_wait_s": float(raw.get("max_wait_s", 600)),
         "max_account_waits": int(raw.get("max_account_waits", 60)),
         "max_wave_attempts": int(raw.get("max_wave_attempts", 6)),
+        "async_collect": bool(raw.get("async_collect", False)),
+        "submit_wait_s": float(raw.get("submit_wait_s", 90)),
+        "collect_interval_s": float(raw.get("collect_interval_s", 180)),
+        "collect_deadline_s": float(raw.get("collect_deadline_s", 3600)),
+        "collect_wait_s": float(raw.get("collect_wait_s", 45)),
     }
 
 
@@ -244,7 +249,7 @@ class LaneRunner:
             "accounts": {a.account_id: {"retired": a.retired, "waves": a.waves, "busy_s": round(a.busy_s, 1),
                                         "idle_s": round(a.idle_s, 1)} for a in self.accounts.values()},
             "counts": {s: sum(1 for w in self.waves.values() if w.state == s)
-                       for s in ("DONE", "FAILED", "SKIPPED", "NOT_RUN", "PENDING", "RUNNING")},
+                       for s in ("DONE", "FAILED", "SKIPPED", "NOT_RUN", "PENDING", "RUNNING", "SUBMITTED")},
         }
 
     # ---- scheduling (call with self.cond held) -------------------------------------------------------------------
@@ -404,6 +409,8 @@ class LaneRunner:
         jd, jd_path = str(prep.get("job_dir") or ""), str(prep["job_dir_path"])
         br = str(prep.get("batch_request") or (Path(jd_path) / "batch_request.json"))
         penv = {**self.env, **p["producer_env"], "STUDIO_LANE_MODE": "1"}
+        if p["async_collect"]:   # submit only: the producer gives up waiting early, the result is collected later
+            penv["MUSE_VIDEO_TIMEOUT_S"] = penv["MUSE_KF_TIMEOUT_S"] = str(max(1, int(p["submit_wait_s"])))
         rc_prod, _ = self._step("producer", self._cmd(
             "muse_studio.pool_runner", SUBCOMMAND[w.kind], jd_path, "--batch-request", br, "--film-project",
             p["muse_film"], "--account", acct), stem, w, acct, stdin=tok_line, env=penv, scrub=[token])
@@ -411,6 +418,8 @@ class LaneRunner:
         rc, out = self._step("intake", self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd,
                                                  "--lane-exit-code", str(rc_prod)), stem, w, acct)
         intake = _json(out)
+        if p["async_collect"] and rc_prod not in (0, EXIT_HALTED) and self._submitted_no_result(jd_path):
+            return self._collect(w, acct, jd, jd_path, lease_key, stem, rc_prod, intake)
         ok = rc_prod == 0 and intake.get("code") == "OK"
         self._finish(w, "DONE" if ok else "FAILED", job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,
                      intake_code=intake.get("code"), intake_state=intake.get("state"),
@@ -418,6 +427,71 @@ class LaneRunner:
         if rc_prod == EXIT_HALTED or intake.get("code") in STOP_CODES:
             self._stop(f"halted after {w.wave_id} on {acct}")
         return "done"
+
+    # ---- async submit-then-collect ---------------------------------------------------------------------------------
+    @staticmethod
+    def _submitted_no_result(jd_path: str) -> bool:
+        """True when the producer sent the batch and gave up waiting (lane_result FAILED / SUBMITTED_NO_RESULT)."""
+        try:
+            doc = json.loads((Path(jd_path) / "lane_result.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return isinstance(doc, dict) and (doc.get("status"), doc.get("reason")) == ("FAILED", "SUBMITTED_NO_RESULT")             and not doc.get("halted") and not doc.get("simulate")
+
+    def _collect(self, w: Wave, acct: str, jd: str, jd_path: str, lease_key: str, stem: str, rc_prod: int,
+                 intake: Mapping[str, Any]) -> str:
+        """The batch is submitted and the lane held it AMBIGUOUS (lease QUARANTINED_PENDING_RECONCILE). Poll the
+        batch's own chat through ``recover-result`` (read-only, no send) until the result zip is fetched, then settle
+        it with ``lane intake --reconcile-late-result``. Never resends. Past the deadline (or on a block) the wave is
+        reported FAILED with ``uncollected`` and the exact commands to finish it by hand; the account is retired,
+        because its lease stays held until that is done."""
+        p = self.plan
+        with self.cond:
+            w.state = "SUBMITTED"
+            w.detail.update(job_dir=jd, lease_key=lease_key, producer_rc=rc_prod, submitted_at=_iso(self.clock()))
+        self._save_state()
+        t_sub = self.clock()
+        cmd_hint = f"pool_runner recover-result {jd_path}; lane intake --job {jd} --reconcile-late-result"
+        polls = 0
+        while True:
+            if self.stop_event.is_set():
+                self._finish(w, "FAILED", reason=f"UNCOLLECTED stopped: {self.stop_reason}", uncollected=True,
+                             collect_with=cmd_hint, collect_polls=polls)
+                return f"retire:uncollected batch {jd} (lease held)"
+            if polls and self.clock() - t_sub > p["collect_deadline_s"]:
+                self._finish(w, "FAILED", reason=f"UNCOLLECTED after {p['collect_deadline_s']:.0f} s", uncollected=True,
+                             collect_with=cmd_hint, collect_polls=polls)
+                return f"retire:uncollected batch {jd} (lease held)"
+            t_w = self.clock()
+            self._sleep(p["collect_interval_s"] if polls else 1.0)
+            self._timing("lane_wait", t_w, self.clock(), "COLLECT", account=acct, wave_id=w.wave_id)
+            polls += 1
+            rc, out = self._step("collect", self._cmd(
+                "muse_studio.pool_runner", "recover-result", jd_path, "--wait-s", f"{p['collect_wait_s']:.0f}"),
+                stem, w, acct, env={**self.env, **p["producer_env"]})
+            rec = _json(out)
+            if rc == 3:   # NO_RESULT: nothing was written, the lease stays held; ask again later
+                continue
+            if rc != 0:
+                if rc == EXIT_HALTED:
+                    self._stop(f"halt while collecting {w.wave_id}: {rec.get('status')}")
+                self._finish(w, "FAILED", reason=f"COLLECT_{rec.get('status') or rc}: {str(rec.get('reason') or '')[:160]}",
+                             uncollected=True, collect_with=cmd_hint, collect_polls=polls)
+                return f"retire:collect {rec.get('status') or rc} for {jd}"
+            rc, out = self._step("reconcile", self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd,
+                                                        "--reconcile-late-result"), stem, w, acct)
+            rcn = _json(out)
+            ok = bool(rcn.get("ok")) and rcn.get("code") == "OK"
+            self._finish(w, "DONE" if ok else "FAILED", job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,
+                         intake_code=rcn.get("code"), intake_state=rcn.get("state"), collected=True,
+                         collect_polls=polls, collect_wall_s=round(self.clock() - t_sub, 1),
+                         children=[(c.get("slot_id"), c.get("state")) for c in rcn.get("children") or []],
+                         **({} if ok else {"reason": f"RECONCILE_{rcn.get('code') or rc}: "
+                                                     f"{str(rcn.get('reason') or '')[:160]}",
+                            "collect_with": cmd_hint}))
+            if not ok:
+                return f"retire:reconcile refused for {jd} (lease held)"
+            return "done"
 
     def _on_refusal(self, w: Wave, acct: str, code: str, reason: str) -> str:
         if code in STOP_CODES:
