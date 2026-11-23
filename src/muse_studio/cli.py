@@ -516,6 +516,34 @@ def cmd_srt_audit(args) -> int:
     return 0 if rep["passed"] else 1
 
 
+def _keyframe_gate_errors(pdir: Path, manifest: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]]]:
+    """Keyframe gate: once `assets/keyframes/keyframes_index.json` exists, every shot's `first_frame_path` must be an
+    existing file outside `assets/anchors` (compile silently falls back to an anchor / empty when a keyframe is
+    missing). Returns (`PASS` | `FAIL` | `NO_INDEX`, HARD errors). No index -> check skipped."""
+    if not (pdir / "assets" / "keyframes" / "keyframes_index.json").exists():
+        return "NO_INDEX", []
+    anchors_dir = os.path.normcase(str((pdir / "assets" / "anchors").resolve()))
+    errors: List[Dict[str, Any]] = []
+    for shot in manifest.get("shots") or []:
+        sid = shot.get("shot_id", "?")
+        ff = str(shot.get("first_frame_path") or "").strip()
+        if not ff:
+            errors.append({"shot_id": sid, "severity": "HARD", "error": "KEYFRAME_MISSING: first_frame_path is empty"})
+            continue
+        ff_p = Path(ff)
+        if not ff_p.is_file():
+            errors.append({"shot_id": sid, "severity": "HARD", "error": f"KEYFRAME_MISSING: file not found: {ff}"})
+            continue
+        resolved = os.path.normcase(str(ff_p.resolve()))
+        if resolved == anchors_dir or resolved.startswith(anchors_dir + os.sep):
+            errors.append({
+                "shot_id": sid,
+                "severity": "HARD",
+                "error": f"FIRST_FRAME_IS_ANCHOR: first_frame_path is a character anchor, not a scene keyframe: {ff}",
+            })
+    return ("FAIL" if errors else "PASS"), errors
+
+
 def cmd_preflight(args) -> int:
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
@@ -528,6 +556,9 @@ def cmd_preflight(args) -> int:
 
     ok_m, m_findings = FilmQCEngine.validate_manifest_preflight(manifest, bible=bible)
     all_errors.extend(m_findings)
+
+    keyframe_gate, kf_errors = _keyframe_gate_errors(pdir, manifest)
+    all_errors.extend(kf_errors)
 
     srt_coverage: Optional[Dict[str, Any]] = None
     srt_p, ch_p = _resolve_srt_and_chapters(
@@ -552,6 +583,7 @@ def cmd_preflight(args) -> int:
         "errors": all_errors,
         "warnings": cov_warnings,
         "srt_gate": srt_gate,
+        "keyframe_gate": keyframe_gate,
     }
     if srt_coverage is not None:
         report_payload["srt_coverage"] = srt_coverage

@@ -1,3 +1,28 @@
+# 2026-11-23 — P1 coordinator handoff (BLOCKED): all 3 lane accounts held after video waves timed out
+
+- Goal: P1 farmer 2-min demo (`projects/p1_farmer_demo`, native_drama, 23 shots) through the tag lane to an
+  assembled master + creative review. Owner accepts the master.
+- State: keyframes done (22 KF, every shot bound), preflight `--no-srt-gate` 0/0. No video take landed.
+- Blocker (L47): the first video waves vt1b2 (acc B, S07-S12, job dd79a0dd7dc1) and vt1b1 (acc A, S01-S06, job
+  4c05690f085d) returned `SUBMITTED_NO_RESULT` - tag -11 waits only 510 s for a 6-shot max-res batch. Intake went
+  AMBIGUOUS, so the broker holds both leases `QUARANTINED_PENDING_RECONCILE` (L-p1-vt1b1-video on A,
+  L-p1-vt1b2-video on B); C is held the same way by L-p1-kr6-stills. `broker acquire` -> `NO_ACCOUNT_LEASE` for all
+  3 lane accounts. Stop rule applied: no sends. The broker never auto-releases; it settles only with a resolved
+  receipt, and no tool fetches a late result (the client does not record the Muse chat URL).
+- Fixed in main (not in tag -11): L46 preflight `keyframe_gate` (HARD `KEYFRAME_MISSING` / `FIRST_FRAME_IS_ANCHOR`);
+  L47 video wait `max(600, min(2400, 300 + 240 n))`, env `MUSE_VIDEO_TIMEOUT_S` (scratch env.sh sets 2400).
+- Busy shot versions (do not reuse): S01-06 v1 (orphan) + v2 (vt1b1); S07-12 v1 (vt1b2); S19-23 v1 (orphan).
+  S13-18 never sent.
+- Next: (1) Opus session: late-result recovery - record the chat URL at submit, reopen it, download
+  `<batch>_result.zip`, feed lane intake as RESULT so the broker settles and frees the lease (results of
+  dd79a0dd7dc1 / 4c05690f085d / kr6 may still be on the accounts). (2) Runtime tag -12 with L45-L47 +
+  `studio runtime check`. (3) Video waves `--takes 3`, fresh versions: b1 (S01-06) v3/v4/v5, b2 (S07-12) v2/v3/v4,
+  b3 (S13-18) v1/v2/v3, b4 (S19-23) v2/v3/v4; two takes of a shot never in one batch. (4) intake -> qc-audit ->
+  take review in LANE_REVIEW -> assemble (load film-sound-design) -> creative review.
+- acc_2d9dce62 (weekly 8%) is not a lane account; not used.
+- Tests: `PYTHONPATH=src python -m pytest -q src/muse_studio/tests/test_v50_speed_and_quality_upgrades.py
+  src/muse_studio/tests/test_preflight_keyframe_gate.py src/muse_studio/tests/test_round_a_lane_muse.py` (34 passed).
+
 # 2026-11-23 — P1 coordinator handoff (videos): all 23 keyframes bound, preflight 0/0, video waves running
 
 - Goal: P1 farmer 2-min demo (`projects/p1_farmer_demo`, native_drama, 23 shots) through the tag lane to an

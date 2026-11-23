@@ -172,7 +172,9 @@ class HeadlessMuseClient:
             return int(env)
         n = max(1, int(batch_size))
         if is_video:
-            return max(180, min(600, 120 + n * 65))
+            # Max-resolution video batches on Muse take well over the old 120 + 65 n (510 s for 6): P1 vt1b2/vt1b1
+            # timed out with SUBMITTED_NO_RESULT, which holds the account lease until reconciled (L47, 2026-11-23).
+            return max(600, min(2400, 300 + n * 240))
         # Multi-reference stills (plates, per-shot keyframes) often take 4-8 min for a 4-image batch on Muse;
         # the old 90 + 35 n (230 s for 4) timed out before the result zip appeared (P1 k1-k3, 2026-11-23).
         return max(300, min(900, 180 + n * 150))
