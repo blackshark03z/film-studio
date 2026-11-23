@@ -346,6 +346,14 @@ class ScreenplayCompiler:
 
         return False, False
 
+    @staticmethod
+    def wardrobe_sentence(wardrobe: str) -> str:
+        """The chapter wardrobe as a sentence that overrides the base costume.
+
+        `look_verbatim` is one paragraph that still names the base outfit, and the model cannot split it off, so a
+        bare "Current scene wardrobe" line left the base clothing (flannel) in 7 of 12 CH06 keyframes (L58)."""
+        return f"Current scene wardrobe: {str(wardrobe).strip().rstrip('.')}. This replaces any clothing described above."
+
     @classmethod
     def _resolve_chapter_wardrobe(
         cls, char_info: Dict[str, Any], chapter_id: str, beat_id: Optional[str] = None
@@ -572,7 +580,7 @@ class ScreenplayCompiler:
             wardrobe = (b.get("wardrobe_override") or "").strip() or cls._resolve_chapter_wardrobe(primary_char, chapter_id, beat_id)
             if wardrobe:
                 sep = " " if char_desc.rstrip().endswith(".") else ". "
-                char_desc = f"{char_desc.rstrip()}{sep}Current scene wardrobe: {wardrobe.rstrip('.')}."
+                char_desc = f"{char_desc.rstrip()}{sep}{cls.wardrobe_sentence(wardrobe)}"
 
             voice_prof = primary_char.get("voice_profile", "calm, natural measured English voice")
             # Ưu tiên hướng nhìn DOP dàn dựng riêng theo cảnh (b["gaze"]), fallback về axis_gaze mặc định của nhân vật
@@ -695,7 +703,7 @@ class ScreenplayCompiler:
                     # The other character keeps its own chapter wardrobe too (barefoot, towel...).
                     other_wardrobe = cls._resolve_chapter_wardrobe(other_info, chapter_id, beat_id) if other_info else None
                     if other_desc and other_wardrobe:
-                        other_desc = f"{other_desc.rstrip('.')}. Current scene wardrobe: {other_wardrobe.rstrip('.')}"
+                        other_desc = f"{other_desc.rstrip('.')}. {cls.wardrobe_sentence(other_wardrobe)}"
                     subject_block = (
                         f"Primary speaker: {char_desc} ({locked_gaze}). "
                         + (f"Other character present across the axis: {other_desc}." if other_desc else "")

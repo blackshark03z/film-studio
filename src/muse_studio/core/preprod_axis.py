@@ -51,6 +51,24 @@ def opposite(side: Optional[str]) -> Optional[str]:
     return {"screen-left": "screen-right", "screen-right": "screen-left"}.get(side or "")
 
 
+def pair_placement(a: Dict[str, Any], b: Dict[str, Any]) -> tuple:
+    """(screen-left character, screen-right character) for two characters who face each other (lesson L58).
+
+    The one whose eyes point screen-left stands screen-right, and vice versa. The given order is kept when a gaze is
+    missing, or when the two gazes do not point to opposite sides (nothing to infer from)."""
+    sa, sb = side_of(a.get("axis_gaze")), side_of(b.get("axis_gaze"))
+    a_left = sa == "screen-right" or sb == "screen-left"
+    b_left = sa == "screen-left" or sb == "screen-right"
+    if b_left and not a_left:
+        return b, a
+    return a, b
+
+
+def pair_faces_away(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
+    """True when the screen-left character looks screen-left or the screen-right one looks screen-right."""
+    return side_of(left.get("axis_gaze")) == "screen-left" or side_of(right.get("axis_gaze")) == "screen-right"
+
+
 # ------------------------------------------------------------------------------------------------ the table
 def axis_table(bible: Dict[str, Any]) -> List[Dict[str, Any]]:
     """[{id, name, axis, stands}] for every bible character with a valid axis_gaze (stands = side when facing a partner)."""

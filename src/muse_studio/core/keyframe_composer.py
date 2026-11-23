@@ -361,6 +361,9 @@ class KeyframeComposer:
         )
 
         require_current_staging(manifest)
+        from muse_studio.core.preprod_axis import pair_placement
+        from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+
         planned: Dict[str, KeyframeItem] = {}
         for shot in manifest.get("shots", []):
             kf_key = shot.get("keyframe_key")
@@ -423,7 +426,7 @@ class KeyframeComposer:
 
             char_look = primary_char.get("look_verbatim", "")
             if wardrobe:
-                char_look = f"{char_look.rstrip('.')}. Current scene wardrobe: {wardrobe.rstrip('.')}."
+                char_look = f"{char_look.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(wardrobe)}"
 
             scene_context = f"Scene context: {shot.get('action_summary', '')}"
             if state_insert:
@@ -452,24 +455,26 @@ class KeyframeComposer:
                         "every fingertip and the prop, visible from the side. The hand touches neither the prop nor the table."
                     )
             elif shot.get("is_multi_person") and len(chars_present) >= 2:
-                c1 = char_map.get(chars_present[0], {})
-                c2 = char_map.get(chars_present[1], {})
                 def _look_with_wardrobe(cid: str, c: Dict[str, Any]) -> str:
                     # Each character keeps its own chapter wardrobe, not only the primary one (barefoot, towel...).
                     if cid == primary_cid and wardrobe:
                         return char_look
-                    from muse_studio.core.screenplay_compiler import ScreenplayCompiler
-
                     look = c.get("look_verbatim", "")
                     w = ScreenplayCompiler._resolve_chapter_wardrobe(c, chapter_id, shot.get("beat_id")) or ""
-                    return f"{look.rstrip('.')}. Current scene wardrobe: {w.rstrip('.')}." if w else look
+                    return f"{look.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w)}" if w else look
 
-                c1_look = _look_with_wardrobe(chars_present[0], c1)
-                c2_look = _look_with_wardrobe(chars_present[1], c2)
+                # Each one stands on the side its axis_gaze implies (eyes point screen-left -> stands screen-right),
+                # so the pair faces each other whatever the order of characters_present (L58).
+                pair = [(cid, char_map.get(cid, {})) for cid in chars_present[:2]]
+                (left_id, left), (right_id, right) = (
+                    pair if pair_placement(pair[0][1], pair[1][1])[0] is pair[0][1] else pair[::-1]
+                )
+                left_look = _look_with_wardrobe(left_id, left)
+                right_look = _look_with_wardrobe(right_id, right)
                 subject_desc = (
                     f"Two characters in frame facing each other across the space: "
-                    f"Screen-left: {c1_look} ({c1.get('axis_gaze', 'looking screen-right')}). "
-                    f"Screen-right: {c2_look} ({c2.get('axis_gaze', 'looking screen-left')})."
+                    f"Screen-left: {left_look} ({left.get('axis_gaze', 'looking screen-right')}). "
+                    f"Screen-right: {right_look} ({right.get('axis_gaze', 'looking screen-left')})."
                 )
                 # The video prompt holds the authored opening state, so the first frame must show it too.
                 opening = shot.get("opening_state")
