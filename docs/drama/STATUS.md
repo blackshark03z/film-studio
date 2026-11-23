@@ -1,3 +1,23 @@
+# 2026-11-23 — Old folder D:\AI FILM MAKER deleted; useful text kept in D:\_film_archive
+
+- Owner: "Xem những báo cáo/ nghiên cứu bằng văn bản hữu ích thì giữ lại, những gì không dùng nữa thì xem xét xóa".
+- Kept: `D:\_film_archive\ai-film-maker-docs-20261123\` (1028 files, 10.6 MB, same relative paths, `INDEX.md`):
+  research pilot reports/QC/metrics/prompts (R4-R44, identity lock, character DNA), `_archive` design notes,
+  import/export READMEs, 5 untracked operating docs, flight-pilot film text, Flow forensics captures, root
+  README/HANDOFF/CLAUDE.md, bootstrap zip, `_claude_audit_20261031`. Rule: text (md/txt/csv/pdf/html/rst) not already
+  in git history (checked by blob hash against the old repo), minus package/venv/browser-profile files, concat lists
+  and film08 plan snapshots; plus small JSON results of research pilots. All copies size-checked.
+- Dirty work of worktrees that pointed at the old `.git` saved to `D:\_film_archive\orphaned-worktree-dirty-20261123\`
+  (Codex `muse-video-gateway`: 672-line patch + 2 untracked; `D:\MAR` f31dc273: 4 untracked Dola quota files).
+  Those trees (`C:\Users\ADMIN\.codex\worktrees\muse-video-gateway\AFP-stable`, `D:\MAR\.mar\w\*`) are now orphaned
+  (their `.git` file points at nothing); left in place, not ours to delete.
+- Deleted: the rest of `D:\AI FILM MAKER` (19.8 GB, 66k files): old `.git` (refs in the all-refs bundle), old Flow /
+  quality_v2 experiment projects (incl. their browser account profiles), flight-pilot film media, research media,
+  `Flow-Claude-Clean-Profile`, venvs. The 7 junctions in `_exports` were removed first (2 pointed at
+  `C:\AFP-Fixtures-20261110`, which no longer exists); re-scan 0 reparse points before the delete.
+- Side effects: legacy Flow tools that hard-coded `D:\AI FILM MAKER\Flow-*` are gone with it (Flow route = GPM); the
+  old Dola native host registration (`AI-Film-Pipeline-OneClick`) points at a deleted folder (Dola unused).
+
 # 2026-11-23 — Old-folder delete, part 1 (Owner "Yes, delete"): runtime -5 and AFP-stable gone
 
 - Deleted: runtime tree `D:/film-work/_rt/studio-rt-20261123-5` (+ `.venv`, `.browsers`, manifest + sha256) via
