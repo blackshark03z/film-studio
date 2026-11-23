@@ -6,6 +6,9 @@
   (local_490b66de, Sonnet, main checkout, project `p1_farmer_demo`, no sends, no source edits, no commits).
   Reports: `S5_REPORT.md` / `P1_PACK_REPORT.md` in the coordinator's side-session notes folder.
 - Next: review S5 diff -> merge -> tag `studio-rt-20261123-7`; review P1 pack; then keyframe + video lane sends.
+- Owner: "Xóa và cập nhật bản mới này": one Muse verification report kept,
+  `docs/muse/research/Bao-cao-tong-hop-kiem-chung-Muse-FINAL.md` (byte-identical to the Owner's FINAL in
+  Documents); the older 2026-11-20 copy in `docs/production/muse/` deleted, STUDIO_ARCHITECTURE link repointed.
 
 # 2026-11-23 — Old folder D:\AI FILM MAKER deleted; useful text kept in D:\_film_archive
 

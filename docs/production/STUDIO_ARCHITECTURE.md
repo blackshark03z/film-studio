@@ -476,7 +476,7 @@ accounts.
   submission ledger). The S5 lane wraps or ports Muse's proven code paths and rules unchanged; a rewrite is allowed
   only where a parity test proves the same behaviour. The Muse Tech Lead reviews every S5 change that touches
   sending, the ledger, recovery or integrity. Reference: the Muse verification report,
-  `docs/production/muse/Bao-cao-tong-hop-kiem-chung-Muse-FINAL.md`.
+  `docs/muse/research/Bao-cao-tong-hop-kiem-chung-Muse-FINAL.md`.
 - **Until P1 passes, the standalone Muse lanes stay the production path**, with safety fixes only; after its round
   10 Muse gets no new features.
 - D5 (switching Muse production to AFP) is decided on the P1 verdicts.
