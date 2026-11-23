@@ -700,7 +700,9 @@ def mark_outstanding_design_changes(job_dir: Path, film: Path) -> Dict[str, str]
 
 RECLASSIFY_STATUSES = ("COMPLETED", "INCOMPLETE")   # only a normally finished run may be recomputed
 _CARRIED_KEYS = ("halt_publication", "broker_halt", "halted", "halt_file", "halt_cleared", "integrity_unpersisted",
-                 "record", "stage", "broker")
+                 "record", "stage", "broker", "late_result")
+# A sent batch whose result never arrived in the wait window (L47) may be recomputed only with a late-result receipt.
+LATE_RESULT_FROM = ("FAILED", "SUBMITTED_NO_RESULT")
 
 
 def _copy_durable(src: Path, dst: Path) -> None:
@@ -713,8 +715,8 @@ def _copy_durable(src: Path, dst: Path) -> None:
     os.replace(tmp, dst)
 
 
-def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: Optional[float] = None
-                   ) -> Dict[str, Any]:
+def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: Optional[float] = None,
+                   late_result: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Recompute ``lane_result.json`` of a FINISHED job from the files on disk (``lane reclassify``). No network, no
     send, no bridge call: ``classify_children`` is the same classifier the run used (F2 maps an index-named clip to its
     slot only with exact receipt evidence). The previous result is kept byte-exact as
@@ -723,6 +725,10 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
     clears or judges a mark. The job-dir ledger is read, never written. Nothing is renamed, moved or deleted.
 
     Returns ``{"changed", "batch_id", "prev", "before", "after"}`` (before/after: ``{slot_id: [custody, reason]}``).
+    ``late_result`` (``late_result.recover_job`` only): the receipt of a result zip fetched from the batch's own Muse
+    chat after the run gave up waiting. It also admits a FAILED/SUBMITTED_NO_RESULT run and is recorded as
+    ``lane_result.late_result``.
+
     Raises ``LaneRefusal`` when the job is not a finished, single-batch, un-halted run."""
     job_dir = Path(job_dir).resolve()
     req = load_request(job_dir / REQUEST_NAME)
@@ -743,7 +749,8 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         old = _load_json(result_path)
         if not isinstance(old, dict) or not isinstance(old.get("children"), list):
             raise LaneRefusal("RECLASSIFY_NO_RESULT", f"{LANE_RESULT_NAME} is missing or unreadable")
-        if old.get("status") not in RECLASSIFY_STATUSES or old.get("halted"):
+        late_ok = bool(late_result) and (old.get("status"), old.get("reason")) == LATE_RESULT_FROM
+        if (old.get("status") not in RECLASSIFY_STATUSES and not late_ok) or old.get("halted"):
             raise LaneRefusal("RECLASSIFY_NOT_APPLICABLE",
                               f"status {old.get('status')!r} is not a finished run (only COMPLETED/INCOMPLETE)")
         if old.get("batch_id") not in (None, batch_id):
@@ -791,6 +798,8 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         for k in _CARRIED_KEYS:
             if k in old:
                 new[k] = old[k]
+        if late_result:
+            new["late_result"] = dict(late_result)
         before = {str(c.get("slot_id")): [c.get("custody"), c.get("reason")]
                   for c in old["children"] if isinstance(c, dict)}
         after = {c["slot_id"]: [c["custody"], c["reason"]] for c in children}
