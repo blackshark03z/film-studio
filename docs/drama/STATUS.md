@@ -41,6 +41,12 @@
   to -14 LUFS, reassembles 23/23. Short-line checks (lint WARN <=3 words in >=8 s window; edit-distance STT for
   short lines) go to session short-line-checks (local_cf77c571, worktree branch, coordinator merges).
   farmer25-run: stills chains on accounts A, B, C; D left to P1.
+- Overnight update: P1 cut v2 22/23 (99.4 s, -14.5 LUFS, TP -1.4), S10 v7 fixed the hair (bible hair lock +
+  negation + anchor ref). S07 failed 6 takes over 2 designs, so it is CUT for now. Short-line checks merged (84ddbafb). Next:
+  re-run qc-audit on the 6 S07 takes under the new check (no spend); else restage S07 as OTS behind Bryce with the
+  line laid in post from his own take audio (route A, meaning unchanged). Black dips (2 frames at S15-S23 clip
+  starts, from the assembler normalise step) go to short-line-checks (local_cf77c571) as a code fix + check.
+  farmer25: keyframes 25/78 waves, no new errors.
 - Open: a positive "upload finished" signal from the Muse page (L55); keyword failure classification (Medium).
 - Tests: last full run 1137 passed (712 s). Commands: `PYTHONPATH=src python -m pytest -q` (background, ~12 min).
 
