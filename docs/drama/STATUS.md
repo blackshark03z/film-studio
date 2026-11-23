@@ -1,3 +1,23 @@
+# 2026-11-23 — P1 coordinator handoff (videos on acc D): tag -12 built, acc_2d9dce62 onboarded, waves resumed
+
+- Tag `studio-rt-20261123-12` (annotated, local, not pushed) on 1c78476b, built under `D:/film-work/_rt`
+  (`--browsers-from` -11). Manifest sha256 `b2e25b60f3c31672beef26adff505b345a98cd531c774f72fc6782e65ef34c66`,
+  `runtime check` ok. `muse preflight projects/p1_farmer_demo --no-srt-gate` on -12: 0 errors, 0 warnings,
+  keyframe_gate PASS (srt gate skipped by flag: excerpt demo).
+- acc_2d9dce62 (4th lane account, label p1) registered + probed: weekly 8 % (resets Nov 25), bonus 100 %,
+  reserve 5, slots video 6 / stills 4, daily_video_cap 200. A/B/C (acc_7e5b5970, acc_1dd1bc12, acc_bcad6f3c)
+  stay HELD (LANE_AMBIGUOUS_AWAITS_INTAKE) until the recovery session local_9399cdbb frees them.
+- Lesson: an earlier wave that fails at acquire still leaves PENDING children, so its shot versions are busy
+  (`SHOT_VERSION_BUSY` at `lane prepare`). Derive free versions from every `_lane_logs/s_*.json` video spec
+  (max used + 1), not from a hand table. Used now: S01-06 v2-v3, S07-12 v1-v2, S13-18 v1, S19-23 v1.
+- Running on acc D, one 6-shot batch at a time (`--takes` = one take index per wave, two takes of a shot never in
+  one batch): chain 1 `wd1b2` (S07-12 t1 v2), `wd1b4` (S19-23 t1 v2), `wd2b3` (S13-18 t2 v2), `wd2b1`
+  (S01-06 t2 v4), `wd2b2` (t2 v3), `wd2b4` (t2 v3), `wd3b3` (t3 v3), `wd3b1` (t3 v5), `wd3b2` (t3 v4),
+  `wd3b4` (t3 v4); then chain 2 `we1b3` (S13-18 t1 v4), `we1b1` (S01-06 t1 v6). `wd1b1`/`wd1b3` failed
+  prepare (busy versions), nothing sent. ~69 videos, ~6 h on one account.
+- Next: per wave `afp lane intake`; after all waves `muse qc-audit`, take self-review in `LANE_REVIEW.md`,
+  assemble (film-sound-design first), film-creative-review. Add A/B/C as parallel chains when freed.
+
 # 2026-11-23 — Broker: Muse readiness counts bonus tokens + 200 video/day cap (Owner request)
 
 - Owner: readiness must check gifted bonus tokens, not only the weekly quota; real limit is 200 video shots per
