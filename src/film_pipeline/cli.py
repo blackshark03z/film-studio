@@ -311,7 +311,8 @@ def _lane(args: argparse.Namespace) -> int:
             out = LI.intake_job(args.job, store=store, broker_db=args.broker_db, lane_exit_code=args.lane_exit_code,
                                 settle_broker=not args.no_broker_settle, settle_unsent=not args.no_settle_not_sent,
                                 run_muse_steps=not args.no_muse_steps,
-                                reconcile_prepared=args.reconcile_prepared)
+                                reconcile_prepared=args.reconcile_prepared,
+                                reconcile_late_result=args.reconcile_late_result)
         else:
             job = store.find_job(args.job)
             out = {"ok": False, "code": "NOT_FOUND", "reason": f"no job {args.job!r}"} if job is None else {
@@ -810,6 +811,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="intake: audited release of a job sent before the lane consulted the broker (D2): registers "
                          "the exact RESULTs whose broker child is still PREPARING and settles them RECONCILE_RESULT; "
                          "refuses (job stays held) unless EVERY child is an exact RESULT with a PENDING_SEND attempt")
+    ln.add_argument("--reconcile-late-result", action="store_true",
+                    help="intake: audited release of a job held LANE_CUSTODY_AMBIGUOUS after the lane gave up waiting "
+                         "(SUBMITTED_NO_RESULT) once Muse 'pool_runner recover-result' fetched the result zip: registers "
+                         "the exact RESULTs and settles them RECONCILE_LATE_RESULT; refuses (job stays held) unless "
+                         "EVERY child is an exact RESULT")
     ht =actions.add_parser("halt", help="machine-wide production halt (any Flow account warning stops ALL sending): "
                                           "status | set --reason | clear --by human:ID|agent:ID --reason [--include-pending]")
     ht.add_argument("verb", choices=["status", "set", "clear"])

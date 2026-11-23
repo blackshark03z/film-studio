@@ -1,0 +1,186 @@
+"""L47 late-result recovery: the dispatch receipt, the chat-URL filter and ``late_result.recover_job`` against a fake
+client (no browser, no network, no send)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from muse_studio.core import late_result as LR
+from muse_studio.core import lane_producer as lp
+from muse_studio.core.headless_muse_client import (BlockedException, NeedsLoginException, read_dispatch_receipt,
+                                                    safe_chat_url, write_dispatch_receipt)
+from muse_studio.tests.test_lane_reclassify import _job, _result, _tree
+
+MUSE = "https://muse.example.test/"
+CHAT = "https://muse.example.test/chat/abc123"
+
+
+# ---- safe_chat_url / dispatch receipt -------------------------------------------------------------------------------
+@pytest.mark.parametrize("url,want", [
+    (CHAT, CHAT),
+    (CHAT + "?session=secret#frag", CHAT),                 # query + fragment may carry session state: dropped
+    ("https://MUSE.example.test/chat/abc123", "https://MUSE.example.test/chat/abc123"),
+    ("https://evil.example.test/chat/abc123", ""),         # another host
+    ("http://muse.example.test/chat/abc123", ""),          # another scheme
+    ("https://user@muse.example.test/chat/abc123", ""),    # credentials in the netloc
+    ("https://muse.example.test/", ""),                    # the root is no chat
+    ("javascript:alert(1)", ""),
+    ("", ""),
+    (None, ""),
+])
+def test_safe_chat_url(url, want):
+    assert safe_chat_url(url, MUSE) == want
+
+
+def test_dispatch_receipt_round_trip(tmp_path):
+    rec = {"account_id": "acct-1", "batch_zip": "b1.zip", "expected_result_zip": "b1_result.zip",
+           "submitted_at": "2026-11-23T00:00:00Z", "chat_url": CHAT}
+    assert write_dispatch_receipt(tmp_path / "b", rec)
+    assert read_dispatch_receipt(tmp_path / "b") == rec
+    assert not list((tmp_path / "b").glob("*.tmp"))
+    assert read_dispatch_receipt(tmp_path / "missing") is None
+
+
+# ---- recover_job ----------------------------------------------------------------------------------------------------
+class FakeClient:
+    muse_url = MUSE
+    account_manager = None
+
+    def __init__(self, *, result="zip", exc=None):
+        self.result, self.exc, self.calls = result, exc, []
+
+    async def recover_result_zip(self, account_id, chat_url, expected_result_zip, wait_seconds=60.0):
+        self.calls.append((account_id, chat_url, Path(expected_result_zip).name))
+        if self.exc:
+            raise self.exc
+        if self.result is None:
+            return None
+        with zipfile.ZipFile(expected_result_zip, "w") as z:
+            z.writestr("readme.txt", "result")
+        return Path(expected_result_zip)
+
+
+def _gave_up_job(tmp_path, *, receipt=True, account="acct-1"):
+    """A sent batch whose lane gave up waiting: lane_result FAILED / SUBMITTED_NO_RESULT, clips not yet ingested by
+    any classifier (the fixture batch already holds the files a real unpack would write)."""
+    job = _job(tmp_path, status="FAILED")
+    res = _result(job)
+    res["reason"] = "SUBMITTED_NO_RESULT"
+    lp.write_json_durable(job / lp.LANE_RESULT_NAME, res)
+    if receipt:
+        write_dispatch_receipt(job / lp.BATCHES_DIR / "b1", {"account_id": account, "batch_zip": "b1.zip",
+                                                              "expected_result_zip": "b1_result.zip",
+                                                              "submitted_at": "2026-11-23T00:00:00Z",
+                                                              "chat_url": CHAT})
+    return job
+
+
+@pytest.fixture
+def no_unpack(monkeypatch):
+    """The packager has its own tests; here the fixture batch already holds the unpacked files."""
+    calls = []
+    monkeypatch.setattr(LR, "_unpack", lambda *a, **k: calls.append(a) or {"verified": True})
+    return calls
+
+
+def _run(job, client, **kw):
+    return asyncio.run(LR.recover_job(job, client, now=1_800_000_000, **kw))
+
+
+def test_recovered_from_the_receipt_chat_url(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path)
+    client = FakeClient()
+    out = _run(job, client)
+    assert out["status"] == "RECOVERED", out
+    assert client.calls == [("acct-1", CHAT, "b1_result.zip")] and len(no_unpack) == 1
+    res = _result(job)
+    assert res["status"] == "COMPLETED" and [c["custody"] for c in res["children"]] == ["RESULT"] * 3
+    late = res["late_result"]
+    assert late["result_zip"] == "b1_result.zip" and late["chat_url_source"] == "dispatch_receipt"
+    assert len(late["result_zip_sha256"]) == 64 and late["chat_url"] == CHAT and late["unpack_verified"] is True
+    assert (job / lp.BATCHES_DIR / "b1" / "b1_result.zip").is_file()
+    assert "cookie" not in json.dumps(out).lower()
+
+
+def test_no_result_writes_nothing_and_keeps_the_lease_held(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path)
+    before = _tree(job)
+    out = _run(job, FakeClient(result=None))
+    assert out["status"] == "NO_RESULT" and _tree(job) == before and no_unpack == []
+
+
+def test_no_chat_url_without_receipt_or_operator_url(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    client = FakeClient()
+    before = _tree(job)
+    out = _run(job, client)
+    assert out["status"] == "NO_CHAT_URL" and client.calls == [] and _tree(job) == before
+
+
+def test_operator_chat_url_is_used_and_filtered(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    client = FakeClient()
+    out = _run(job, client, chat_url_override=CHAT + "?token=x")
+    assert out["status"] == "RECOVERED", out
+    assert _result(job)["late_result"]["chat_url"] == CHAT and _result(job)["late_result"]["chat_url_source"] == "operator"
+
+
+def test_bad_operator_chat_url_is_refused(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    client = FakeClient()
+    out = _run(job, client, chat_url_override="https://evil.example.test/chat/x")
+    assert out["status"] == "BAD_CHAT_URL" and client.calls == []
+
+
+def test_an_existing_result_zip_is_reused_without_download(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    with zipfile.ZipFile(job / lp.BATCHES_DIR / "b1" / "b1_result.zip", "w") as z:   # the Owner saved it from the chat
+        z.writestr("readme.txt", "result")
+    client = FakeClient()
+    out = _run(job, client)
+    assert out["status"] == "RECOVERED" and client.calls == []
+    assert _result(job)["late_result"]["chat_url_source"] == "existing_file"
+
+
+def test_receipt_for_another_account_is_refused(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, account="acct-other")
+    client = FakeClient()
+    out = _run(job, client)
+    assert out["status"] == "ACCOUNT_MISMATCH" and client.calls == []
+
+
+def test_blocked_publishes_the_halt(tmp_path, no_unpack, monkeypatch):
+    job = _gave_up_job(tmp_path)
+    seen = []
+    monkeypatch.setattr(LR.send_halt, "record_block", lambda *a, **k: seen.append((a, k)))
+    before = _tree(job)
+    out = _run(job, FakeClient(exc=BlockedException("captcha")))
+    assert out["status"] == "BLOCKED" and len(seen) == 1 and seen[0][1]["simulate"] is False
+    assert _tree(job) == before
+
+
+def test_needs_login_is_reported_not_retried(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path)
+    out = _run(job, FakeClient(exc=NeedsLoginException("login needed")))
+    assert out["status"] == "NEEDS_LOGIN"
+
+
+@pytest.mark.parametrize("status,reason", [("COMPLETED", "ALL_SLOTS_RESULT"), ("FAILED", "NEVER_SENT")])
+def test_only_a_sent_batch_without_result_is_recoverable(tmp_path, no_unpack, status, reason):
+    job = _gave_up_job(tmp_path)
+    res = _result(job)
+    res["status"], res["reason"] = status, reason
+    lp.write_json_durable(job / lp.LANE_RESULT_NAME, res)
+    client = FakeClient()
+    out = _run(job, client)
+    assert out["status"] == "NOT_APPLICABLE" and client.calls == []
+
+
+def test_reclassify_refuses_a_failed_run_without_a_late_result(tmp_path):
+    job = _gave_up_job(tmp_path)
+    with pytest.raises(lp.LaneRefusal):
+        lp.reclassify_job(job)

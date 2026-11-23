@@ -39,6 +39,52 @@ def _mark_submitted(exc: BaseException) -> None:
         pass
 
 
+DISPATCH_RECEIPT_NAME = "dispatch_receipt.json"
+
+
+def safe_chat_url(url: Any, muse_url: str) -> str:
+    """The Muse chat URL worth recording: same scheme + host as `muse_url`, a non-root path; query and fragment are
+    dropped (they may carry session state). Anything else gives ""."""
+    from urllib.parse import urlsplit, urlunsplit
+    try:
+        got, base = urlsplit(str(url or "")), urlsplit(str(muse_url or ""))
+    except Exception:
+        return ""
+    if got.scheme not in ("http", "https") or not got.netloc or got.scheme != base.scheme:
+        return ""
+    if got.netloc.lower() != base.netloc.lower() or "@" in got.netloc:
+        return ""
+    path = got.path or "/"
+    if path.rstrip("/") in ("", (base.path or "").rstrip("/")):
+        return ""
+    return urlunsplit((got.scheme, got.netloc, path, "", ""))
+
+
+def write_dispatch_receipt(directory: Path, receipt: Dict[str, Any]) -> bool:
+    """Atomically write `dispatch_receipt.json` (account, zip names, submit time, chat URL; never cookies).
+    Best-effort: returns False instead of raising, so it can never replace a send's own outcome."""
+    try:
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        tmp = directory / (DISPATCH_RECEIPT_NAME + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(receipt, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, directory / DISPATCH_RECEIPT_NAME)
+        return True
+    except Exception:
+        return False
+
+
+def read_dispatch_receipt(directory: Path) -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads((Path(directory) / DISPATCH_RECEIPT_NAME).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 class HeadlessMuseException(Exception):
     pass
 
@@ -383,6 +429,28 @@ class HeadlessMuseClient:
             page: Optional[Page] = None
             keep_alive_on_exit = False
             submitted = False
+            # Dispatch receipt (L47): lets a late result be fetched from the same chat after a wait timeout.
+            receipt: Dict[str, Any] = {
+                "schema": "muse_dispatch_receipt/v1",
+                "account_id": account_id,
+                "handoff_zip": Path(handoff_zip).name,
+                "expected_result_zip": expected_zip_name,
+                "submitted_at": "",
+                "chat_url": "",
+            }
+
+            def _note_chat_url(force: bool = False) -> None:
+                # Sync and best-effort: never raises, never replaces the send's own outcome.
+                try:
+                    url = safe_chat_url(page.url if page is not None else "", self.muse_url)
+                except Exception:
+                    url = ""
+                if url and url != receipt.get("chat_url"):
+                    receipt["chat_url"] = url
+                    force = True
+                if force and submitted:
+                    write_dispatch_receipt(expected_result_zip.parent, receipt)
+
             try:
                 launch_args: Dict[str, Any] = {
                     "user_data_dir": str(profile_dir),
@@ -481,12 +549,16 @@ class HeadlessMuseClient:
                 # From here on the batch may be rendering on Muse (and spending credits): any later failure is
                 # tagged `submitted` so the pool reconciles instead of resending.
                 submitted = True
+                receipt["submitted_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                receipt["submitted_epoch"] = time.time()
                 await page.keyboard.press("Enter")
+                _note_chat_url(force=True)
 
                 # 3. Chờ thẻ result.zip xuất hiện
                 start_t = time.time()
                 found_card = None
                 while time.time() - start_t < timeout_seconds:
+                    _note_chat_url()
                     await self._check_page_errors(page, account_id)
                     card = await self._find_attachment_card(page, expected_zip_name)
                     if card is not None:
@@ -494,40 +566,14 @@ class HeadlessMuseClient:
                         break
                     await asyncio.sleep(2.5)
 
+                _note_chat_url()
                 if found_card is None:
                     raise GenerationFailedException(
                         f"Timeout {timeout_seconds}s không thấy {expected_zip_name} trên tài khoản {account_id}"
                     )
 
                 # 4. Cuộn & bấm thẻ để mở nút Download, sau đó tải về chính xác
-                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                await asyncio.sleep(0.8)
-                await found_card.scroll_into_view_if_needed()
-                await page.evaluate("window.scrollBy(0, -150)")
-                await asyncio.sleep(0.8)
-
-                try:
-                    await found_card.click(force=True, timeout=5000)
-                except Exception:
-                    await found_card.dispatch_event("click")
-                await asyncio.sleep(1.5)
-
-                dl_btn = page.get_by_role("button", name="Download", exact=True)
-                if await dl_btn.count() == 0:
-                    dl_btn = page.locator('button:has-text("Download"), a:has-text("Download")')
-                if await dl_btn.count() == 0:
-                    dl_btn = page.locator('[aria-label*="download" i], [title*="download" i]')
-
-                if await dl_btn.count() == 0:
-                    raise GenerationFailedException(f"Tìm thấy thẻ {expected_zip_name} nhưng không thấy nút Download")
-
-                async with page.expect_download(timeout=90000) as download_info:
-                    await dl_btn.first.click(force=True)
-                download = await download_info.value
-                await download.save_as(str(expected_result_zip))
-
-                if not expected_result_zip.exists() or not zipfile.is_zipfile(expected_result_zip):
-                    raise GenerationFailedException(f"File tải về {expected_result_zip} bị rỗng hoặc không phải ZIP hợp lệ")
+                await self._download_from_card(page, found_card, expected_result_zip, expected_zip_name)
 
                 try:
                     # Best-effort: the result is already on disk, a bookkeeping error must not discard it.
@@ -547,6 +593,7 @@ class HeadlessMuseClient:
             except QuotaExceededException as qe:
                 if submitted:
                     _mark_submitted(qe)
+                    _note_chat_url()
                 # Bookkeeping is best-effort: a failure here must never replace the original exception (and its
                 # `submitted` flag), or the pool would resend a batch that already reached Muse.
                 try:
@@ -557,6 +604,7 @@ class HeadlessMuseClient:
             except SessionInvalidException as se:
                 if submitted:
                     _mark_submitted(se)
+                    _note_chat_url()
                 try:
                     self.account_manager.update_account(account_id, status="ERROR", error_message=str(se))
                 except Exception:
@@ -565,6 +613,11 @@ class HeadlessMuseClient:
             except BaseException as exc:
                 if submitted:
                     _mark_submitted(exc)
+                    _note_chat_url()
+                    try:
+                        setattr(exc, "chat_url", receipt.get("chat_url", ""))
+                    except Exception:
+                        pass
                 raise
             finally:
                 if not keep_alive_on_exit:
@@ -579,6 +632,122 @@ class HeadlessMuseClient:
                             await pw.stop()
                         except Exception:
                             pass
+
+    async def _download_from_card(self, page: Page, found_card: Any, expected_result_zip: Path,
+                                  expected_zip_name: str) -> Path:
+        """Open the result attachment card and save its download to `expected_result_zip` (must be a valid ZIP)."""
+        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        await asyncio.sleep(0.8)
+        await found_card.scroll_into_view_if_needed()
+        await page.evaluate("window.scrollBy(0, -150)")
+        await asyncio.sleep(0.8)
+
+        try:
+            await found_card.click(force=True, timeout=5000)
+        except Exception:
+            await found_card.dispatch_event("click")
+        await asyncio.sleep(1.5)
+
+        dl_btn = page.get_by_role("button", name="Download", exact=True)
+        if await dl_btn.count() == 0:
+            dl_btn = page.locator('button:has-text("Download"), a:has-text("Download")')
+        if await dl_btn.count() == 0:
+            dl_btn = page.locator('[aria-label*="download" i], [title*="download" i]')
+
+        if await dl_btn.count() == 0:
+            raise GenerationFailedException(f"Tìm thấy thẻ {expected_zip_name} nhưng không thấy nút Download")
+
+        async with page.expect_download(timeout=90000) as download_info:
+            await dl_btn.first.click(force=True)
+        download = await download_info.value
+        await download.save_as(str(expected_result_zip))
+
+        if not expected_result_zip.exists() or not zipfile.is_zipfile(expected_result_zip):
+            raise GenerationFailedException(f"File tải về {expected_result_zip} bị rỗng hoặc không phải ZIP hợp lệ")
+        return expected_result_zip
+
+    async def recover_result_zip(
+        self,
+        account_id: str,
+        chat_url: str,
+        expected_result_zip: Path,
+        wait_seconds: float = 60.0,
+        profile_owner_check: Optional[Callable[[], bool]] = None,
+    ) -> Optional[Path]:
+        """Late-result recovery (L47): reopen an already-sent chat and download `<batch>_result.zip` if Muse posted it.
+
+        Read-only on Muse: never attaches a file, never types, never presses Enter, never logs in (a lapsed session
+        raises NeedsLoginException). A challenge page trips the machine-wide halt (BlockedException). Returns the zip
+        path, or None when the chat holds no result card (yet)."""
+        url = safe_chat_url(chat_url, self.muse_url)
+        if not url:
+            raise GenerationFailedException("recover: chat URL is not a Muse chat URL on the configured host")
+        raise_if_halted(account_id)
+        lock = self._get_lock(account_id)
+        async with lock:
+            raise_if_halted(account_id)
+            acc = self.account_manager.get_account(account_id)
+            if not acc:
+                raise SessionInvalidException(f"Không tìm thấy tài khoản {account_id}")
+            if acc.get("status") != "READY":  # recovery never logs in, whatever allow_auto_login says
+                raise NeedsLoginException(f"NEEDS_LOGIN: account {account_id} is not READY; recovery never logs in")
+            profile_dir = self.account_manager.get_profile_dir(account_id)
+            proxy_cfg = self.account_manager.parse_proxy(acc.get("proxy"))
+            expected_result_zip = Path(expected_result_zip)
+            expected_result_zip.parent.mkdir(parents=True, exist_ok=True)
+            # Warm sessions hold a different chat: evict so this one is opened cleanly.
+            await self._evict_warm_session(account_id)
+            pw: Any = None
+            context: Optional[BrowserContext] = None
+            try:
+                launch_args: Dict[str, Any] = {
+                    "user_data_dir": str(profile_dir),
+                    "headless": True,
+                    "accept_downloads": True,
+                    "args": ["--no-first-run", "--no-default-browser-check",
+                             "--disable-blink-features=AutomationControlled"],
+                }
+                if proxy_cfg:
+                    launch_args["proxy"] = proxy_cfg
+                pw = await async_playwright().start()
+                context = await self._launch_profile_context(pw, launch_args, account_id, profile_owner_check)
+                if acc.get("raw_cookie"):
+                    parsed = self.account_manager.parse_cookie_string(acc["raw_cookie"])
+                    if parsed:
+                        try:
+                            await context.add_cookies(parsed)
+                        except Exception:
+                            pass
+                page = context.pages[0] if context.pages else await context.new_page()
+                await page.goto(url, timeout=45000, wait_until="domcontentloaded")
+                await asyncio.sleep(2.0)
+                await self._check_page_errors(page, account_id)
+                if not await self._is_chat_ready(page):
+                    raise NeedsLoginException(
+                        f"NEEDS_LOGIN: session of {account_id} expired; recovery never logs in")
+                if safe_chat_url(page.url, self.muse_url) != url:
+                    return None  # redirected away from the recorded chat: it is gone or belongs elsewhere
+                start_t = time.time()
+                while True:
+                    await self._check_page_errors(page, account_id)
+                    card = await self._find_attachment_card(page, expected_result_zip.name)
+                    if card is not None:
+                        return await self._download_from_card(page, card, expected_result_zip,
+                                                              expected_result_zip.name)
+                    if time.time() - start_t >= wait_seconds:
+                        return None
+                    await asyncio.sleep(2.5)
+            finally:
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
+                if pw is not None:
+                    try:
+                        await pw.stop()
+                    except Exception:
+                        pass
 
     async def generate_keyframes_batch(
         self,
