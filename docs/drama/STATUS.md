@@ -1,3 +1,22 @@
+# 2026-11-24 — Coordinator: discovery v2 merged (5bb973ea), next runtime tag -15
+
+- Merged `claude/nifty-ellis-f3eb23` (head 30c67928): `recover-result --discover` finds the Muse task in the
+  Activity panel (buttons, matched by submit time/title), pins the exact result card before scrolling and re-checks
+  its name before the click, refuses a download named for another batch, probes for a challenge and the halt before
+  every click (discovery and receipt-chat paths). New outcome MUSE_TASK_FAILED (exit 6): Muse-side failure proven by
+  the task dialog; writes nothing and keeps the lease held, so release stays an Owner `allocator-release`.
+- Review: 8 Codex rounds. After round 7 the tech lead capped failure classification/attribution at Medium (it only
+  changes a report) and set one final scoped round; round 8 found 2 in-scope Highs (receipt path without
+  `honour_halt`, challenge probed only after the card click), fixed in 30c67928 and reviewed by the coordinator, not
+  by Codex again. Known limits (keyword-based failure classification; "No videos for S06; S01-S05 completed" can read
+  as nothing_rendered): read the evidence before releasing a lease.
+- Live read-only probe (2026-11-23): 9428125c72e4 Error "NOT FOUND in user/files", dd79a0dd7dc1 "no files found",
+  4c05690f085d "couldn't render" -> expected MUSE_TASK_FAILED (matches the oversize-handoff root cause, L56);
+  d150f9635380 has a result card -> expected RECOVERED.
+- Next: build tag -15 -> fresh P1 session: `recover-result <job> --discover` on the 4 jobs; RECOVERED ->
+  `afp-film lane intake --job <job> --reconcile-late-result`; exit 6 -> Owner `allocator-release` with the evidence;
+  then rerun the video waves (handoffs now ~11 MB).
+
 # 2026-11-24 — Coordinator: root cause of the 4 held leases fixed (oversize handoff), commit 49d8a95e
 
 - Owner: "kết quả video của Muse không về, khiến 4 tài khoản bị giữ ... điều tra và sửa".
