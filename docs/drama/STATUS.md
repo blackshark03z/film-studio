@@ -1,3 +1,13 @@
+# 2026-11-23 - P1 update (coordinator-2 child, Sonnet): wd1b2 on acc D SUBMITTED_NO_RESULT, all 4 lane accounts held
+
+- wd1b2 (D acc_2d9dce62, S07-S12 v3 take 1) timed out after the L47 2400 s wait: SUBMITTED_NO_RESULT, 6 AMBIGUOUS, lease
+  `L-p1-wd1b2-video` held. Later waves (we1b3, we1b1) -> NO_ACCOUNT_LEASE; nothing sent after wd1b2.
+- 3rd occurrence of the late-result class after pipeline fixes: sends stopped (stop rule). Recovery code is on branch
+  `claude/relaxed-joliot-8128fb` (cc0171b4, 814c1c2e), not merged into main; no lease freed yet. Reported to the coordinator.
+- Next: merge/tag recovery, free A/B/C/D leases, then take-1 waves b3, b1, b2, b4 with fresh shot versions (max used+1
+  from all `_lane_logs/s_*.json`; used: S01-06 v2,v3; S07-12 v1,v2; S13-18 v1; S19-23 v1), then takes 2-3, intake,
+  qc-audit, self-review, assemble, creative review. LANE_REVIEW.md has the entry.
+
 # 2026-11-23 — farmer25 handoff (run session local_d37dd8e2, after 2nd auto-compact): bible + chapter split done
 
 - Goal: farmer script (58.5 min, 1496 cues) condensed to ~25 min / ~280 shots, made end to end through the Muse lane
