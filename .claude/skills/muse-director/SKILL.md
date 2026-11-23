@@ -153,6 +153,10 @@ closed" and splits the `keyframe_key`. Dialogue shots get `dialogue_timing` (~2.
 `[0.5, end]`); a line over 8.5 s is `OVER_CAPACITY` and raises `DIALOGUE_OVER_CAPACITY` at compile (copied into
 `preflight_report.json` warnings).
 
+Beat `gaze` is performance direction for the prompt (where the eyes point: down, at the crowd, at a prop); the axis is
+locked by the character's `axis_gaze`. Preflight checks only the screen side (`screen-left` / `screen-right`), so a `gaze`
+that names no side never raises `AXIS_JUMP_180` / `SCENE_AXIS_VIOLATION`; one that names the other side is a real flip (HARD).
+
 ## Report format (to the Owner, in Vietnamese)
 
 Stage reached · commands run (simulate or live) · PASS/FAIL counts with report paths · what needs Owner review
