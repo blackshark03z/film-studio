@@ -20,6 +20,9 @@
 - Next: P1 session (local_50ca07bc) runs waves b3 (S13-18), b1 (S01-06), b2 (S07-12),
   b4 (S19-23) on tag -16, one 6-shot batch per account, `--takes 3`, shot version = max used + 1 (used: S01-06 v2,v3;
   S07-12 v1-v3; S13-18 v1; S19-23 v1); then intake, qc-audit, take self-review, assemble, creative review.
+- Done 2026-11-24: waves p18 finished, 10 jobs REGISTERED (b1, b2 3 takes; b3, b4 2 takes; account D was at 8%),
+  no lease held. P1 session told to run intake/QC/KF_S22/assembly/review; farmer25-run (local_d37dd8e2) told to
+  start its production run on tag -16 through the broker (fresh probes first; the broker arbitrates with P1).
 - Open: a positive "upload finished" signal from the Muse page (L55); keyword failure classification (Medium).
 - Tests: last full run 1137 passed (712 s). Commands: `PYTHONPATH=src python -m pytest -q` (background, ~12 min).
 
