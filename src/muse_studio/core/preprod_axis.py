@@ -1,0 +1,249 @@
+"""Screen axis and blocking: one source of truth (the story bible), copied into every chunk brief by code and checked
+against every compiled beat by the review gate (lesson L48).
+
+The bible fixes, per character, `axis_gaze` ("looking screen-left" / "looking screen-right"): the side the eyes point
+to for the whole film. Two characters who face each other stand on the opposite sides of that: the one whose eyes point
+screen-left stands screen-right. An agent that guesses this from prose can reverse it for a whole film, so:
+
+* `inject_axis` writes a generated AXIS block (marked `AXIS:BEGIN` / `AXIS:END`) into each chunk task once the bible
+  answer is valid; `prepare` writes a placeholder block, because the bible does not exist yet at that point.
+* `verify_briefs` fails a brief whose block is missing, still a placeholder, or differs from the bible (reversed).
+* `beat_axis_findings` / `text_axis_findings` find a beat whose text, gaze or listener side contradicts the bible.
+
+Pure functions over JSON dicts and task files; no provider, no network.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+BEGIN = "<!-- AXIS:BEGIN -->"
+END = "<!-- AXIS:END -->"
+PLACEHOLDER = (
+    f"{BEGIN}\n"
+    "SCREEN AXIS: pending. The bible answer does not exist yet. After the bible is answered, `preprod waves` (or\n"
+    "`preprod axis <project>`) copies each character's axis_gaze and the location blocking here. Until then take\n"
+    "`axis_gaze` from the bible JSON; never guess it from prose and never reverse it.\n"
+    f"{END}"
+)
+_BLOCK_RE = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END), re.S)
+_RULES_ANCHOR = "Rules (read all before writing)"
+
+_SIDE_RE = re.compile(r"screen[- ]?(left|right)", re.I)
+_GAZE_WORD = re.compile(r"\b(look\w*|gaz\w*|glanc\w*|star(?:e|es|ed|ing)|eyes?|eyeline|facing|faces|turn\w*|head)\b", re.I)
+_NOT_POSITION = re.compile(r"^\W*(foreground|background|corner|edge|half|third|side|frame|shoulder|portion)", re.I)
+_SKIP_BETWEEN = 70
+
+
+def side_of(text: Any) -> Optional[str]:
+    """'screen-left' / 'screen-right' when the text names exactly one of them, else None."""
+    sides = {m.group(1).lower() for m in _SIDE_RE.finditer(str(text or ""))}
+    if sides == {"left"}:
+        return "screen-left"
+    if sides == {"right"}:
+        return "screen-right"
+    return None
+
+
+def opposite(side: Optional[str]) -> Optional[str]:
+    return {"screen-left": "screen-right", "screen-right": "screen-left"}.get(side or "")
+
+
+# ------------------------------------------------------------------------------------------------ the table
+def axis_table(bible: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """[{id, name, axis, stands}] for every bible character with a valid axis_gaze (stands = side when facing a partner)."""
+    rows = []
+    for c in bible.get("characters") or []:
+        axis = side_of(c.get("axis_gaze"))
+        if not axis or not c.get("id"):
+            continue
+        rows.append({"id": c["id"], "name": str(c.get("name") or c["id"]).strip(), "axis": axis,
+                     "stands": opposite(axis), "aliases": [a for a in c.get("aliases") or [] if isinstance(a, str)]})
+    return rows
+
+
+def axis_block(bible: Dict[str, Any]) -> str:
+    """The canonical AXIS block for a bible (deterministic; `verify_briefs` compares against it)."""
+    rows = axis_table(bible)
+    lines = [BEGIN,
+             "SCREEN AXIS (copied from the story bible by code; binding. Never guess, reverse or mirror it.)",
+             "Each character's eyes point to the `axis_gaze` side for the whole film. Two characters who face each other",
+             "stand on the opposite sides: the one whose eyes point screen-left stands screen-right."]
+    for r in rows:
+        lines.append(f"- {r['id']} ({r['name']}): eyes point {r['axis']} (axis_gaze \"looking {r['axis']}\"); "
+                     f"facing a partner, stands {r['stands']}")
+    pairs = [(a, b) for i, a in enumerate(rows) for b in rows[i + 1:] if a["axis"] != b["axis"]][:10]
+    if pairs:
+        lines.append("Face-to-face pairs (use these sides in opening_state, action_summary, gaze and listener_side):")
+        for a, b in pairs:
+            lines.append(f"- {a['name']} stands {a['stands']} (looks {a['axis']}); "
+                         f"{b['name']} stands {b['stands']} (looks {b['axis']})")
+    blocking = [(loc, [f for f in loc.get("set_facts") or [] if isinstance(f, str) and f.strip()])
+                for loc in bible.get("locations") or []]
+    blocking = [(loc, facts) for loc, facts in blocking if facts]
+    if blocking:
+        lines.append("Location blocking (set_facts, copied from the bible):")
+        for loc, facts in blocking:
+            lines.append(f"- {loc.get('id')} ({loc.get('name') or loc.get('id')}): " + " | ".join(f.strip() for f in facts))
+    lines.append("The review gate fails (AXIS_MISMATCH, HARD) any beat whose opening_state, action_summary, gaze or "
+                 "listener_side contradicts this table.")
+    lines.append(END)
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------------------------------------ briefs
+def _norm(text: str) -> str:
+    return text.replace("\r\n", "\n").strip()
+
+
+def _read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def _manifest(project_dir: Path) -> Dict[str, Any]:
+    return _read_json(Path(project_dir) / "preprod" / "manifest.json")
+
+
+def load_bible_answer(project_dir: Path) -> Optional[Dict[str, Any]]:
+    """The bible answer (or None while it is missing, unreadable, or has no character with a valid axis_gaze)."""
+    try:
+        man = _manifest(project_dir)
+        bible = _read_json(Path(man["bible"]["answer"]))
+    except (OSError, ValueError, KeyError):
+        return None
+    if not isinstance(bible, dict) or not axis_table(bible):
+        return None
+    return bible
+
+
+def place_block(task_text: str, block: str) -> str:
+    """Replace the AXIS block of a task text, or insert one before the rules when it has none."""
+    text = task_text.replace("\r\n", "\n")
+    if _BLOCK_RE.search(text):
+        return _BLOCK_RE.sub(lambda _m: block, text, count=1)
+    if _RULES_ANCHOR in text:
+        return text.replace(_RULES_ANCHOR, block + "\n\n" + _RULES_ANCHOR, 1)
+    return text.rstrip("\n") + "\n\n" + block + "\n"
+
+
+def inject_axis(project_dir: Path) -> Dict[str, Any]:
+    """Copy the bible's axis table into every chunk task. status: injected | unchanged | no_bible."""
+    project_dir = Path(project_dir)
+    bible = load_bible_answer(project_dir)
+    if bible is None:
+        return {"status": "no_bible", "tasks": 0, "changed": 0}
+    block = axis_block(bible)
+    changed = 0
+    chunks = _manifest(project_dir)["chunks"]
+    for c in chunks:
+        p = Path(c["task"])
+        if not p.is_file():
+            continue
+        old = p.read_text(encoding="utf-8")
+        new = place_block(old, block)
+        if _norm(new) != _norm(old):
+            p.write_text(new, encoding="utf-8")
+            changed += 1
+    return {"status": "injected" if changed else "unchanged", "tasks": len(chunks), "changed": changed}
+
+
+def verify_briefs(project_dir: Path) -> Dict[str, Any]:
+    """Every chunk task must carry the AXIS block generated from the bible. Returns {ok, problems: [{task, problem}]}."""
+    project_dir = Path(project_dir)
+    bible = load_bible_answer(project_dir)
+    if bible is None:
+        return {"ok": False, "problems": [{"task": "bible", "problem": "no valid bible answer with axis_gaze yet"}]}
+    want = _norm(axis_block(bible))
+    problems: List[Dict[str, str]] = []
+    for c in _manifest(project_dir)["chunks"]:
+        name = c["chunk_id"]
+        p = Path(c["task"])
+        if not p.is_file():
+            problems.append({"task": name, "problem": "task file missing"})
+            continue
+        m = _BLOCK_RE.search(p.read_text(encoding="utf-8").replace("\r\n", "\n"))
+        if not m:
+            problems.append({"task": name, "problem": "no AXIS block in the brief"})
+        elif _norm(m.group(0)) == _norm(PLACEHOLDER):
+            problems.append({"task": name, "problem": "AXIS block is still the placeholder (run `preprod axis`)"})
+        elif _norm(m.group(0)) != want:
+            problems.append({"task": name, "problem": "AXIS block differs from the bible (reversed or stale)"})
+    return {"ok": not problems, "problems": problems}
+
+
+# ------------------------------------------------------------------------------------------------ beats
+def _name_patterns(rows: List[Dict[str, Any]]) -> List[tuple]:
+    pats = []
+    for r in rows:
+        names = {r["name"]}
+        first = r["name"].split()[0] if r["name"].split() else ""
+        if len(first) >= 3:
+            names.add(first)
+        names.update(a for a in r["aliases"] if len(a) >= 3)
+        for n in names:
+            pats.append((re.compile(rf"\b{re.escape(n)}\b"), r["id"]))
+    return pats
+
+
+def text_axis_findings(text: str, rows: List[Dict[str, Any]], present: List[str], field: str = "text") -> List[str]:
+    """Contradictions between free text and the bible axis. Conservative: a side counts only when its subject is the
+    nearest character name before it in the same sentence, with nothing but a short plain phrase between them."""
+    by_id = {r["id"]: r for r in rows}
+    pats = _name_patterns(rows)
+    pair_ok = False
+    if len(present) == 2 and all(p in by_id for p in present):
+        pair_ok = by_id[present[0]]["axis"] != by_id[present[1]]["axis"]
+    out: List[str] = []
+    for sent in re.split(r"[.;!?\n]+", text or ""):
+        mentions = sorted(((m.end(), cid) for rx, cid in pats for m in rx.finditer(sent)))
+        for sm in _SIDE_RE.finditer(sent):
+            before = [(e, cid) for e, cid in mentions if e <= sm.start()]
+            if not before:
+                continue
+            end, cid = before[-1]
+            between = sent[end:sm.start()]
+            if len(between) > _SKIP_BETWEEN or "'s" in between or "’s" in between:
+                continue
+            if "," in between and between.strip(" ,") != "":
+                continue
+            if _NOT_POSITION.match(sent[sm.end():sm.end() + 20]):
+                continue
+            side = "screen-" + sm.group(1).lower()
+            row = by_id[cid]
+            if _GAZE_WORD.search(between):
+                if side != row["axis"]:
+                    out.append(f"{field}: {row['name']} ({cid}) looks {side} but the bible axis is {row['axis']}: "
+                               f"'{sent.strip()[:110]}'")
+            elif pair_ok and cid in present and side != row["stands"]:
+                out.append(f"{field}: {row['name']} ({cid}) is placed {side} but facing a partner the bible puts "
+                           f"them {row['stands']}: '{sent.strip()[:110]}'")
+    return out
+
+
+def beat_axis_findings(beat: Dict[str, Any], bible: Dict[str, Any]) -> List[str]:
+    """Every contradiction of one compiled beat with the bible axis (empty list = consistent)."""
+    rows = axis_table(bible)
+    if not rows:
+        return []
+    by_id = {r["id"]: r for r in rows}
+    by_name = {r["name"]: r["id"] for r in rows}
+    present = [str(p) for p in beat.get("characters_present") or []]
+    out: List[str] = []
+    for field in ("opening_state", "action_summary"):
+        out.extend(text_axis_findings(str(beat.get(field) or ""), rows, present, field))
+    spk_raw = str(beat.get("speaker") or "")
+    spk = by_name.get(spk_raw) or (spk_raw if spk_raw in by_id else None)
+    subject = spk or (present[0] if len(present) == 1 else None)
+    row = by_id.get(subject or "")
+    if row:
+        gside = side_of(beat.get("gaze"))
+        if gside and gside != row["axis"]:
+            out.append(f"gaze: {row['name']} ({row['id']}) gaze '{str(beat.get('gaze'))[:80]}' is {gside} but the "
+                       f"bible axis is {row['axis']}")
+        lside = side_of(beat.get("listener_side"))
+        if lside and beat.get("listener_anchor") in ("OFF_FRAME", "OTS_FOREGROUND") and spk and lside != row["axis"]:
+            out.append(f"listener_side: {row['name']} ({row['id']}) speaks toward {row['axis']} but the listener is "
+                       f"placed {lside}")
+    return out
