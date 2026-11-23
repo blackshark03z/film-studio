@@ -1,3 +1,42 @@
+# 2026-11-23 — InnoMuse wave I1 done (quota fast path, local API guard, concat, shrink, orphan cleanup), merged
+
+- Goal: `docs/muse/INNOMUSE_ADOPTION_PLAN.md` wave I1 (report §8.3/8.6/8.7/8.8), branch `studio/innomuse-i1`
+  (from 99c268c4), merged into feature/drama-preprod-p0 (65db54e5).
+- Items (one commit each, then fixes): 290d8bad quota fast path (`core/muse_quota_action.py`, server action
+  `fetchSubscriptionAction`, regex/dialog fallback kept); 748bdbb3 local API guard (`core/local_api_guard.py`,
+  `app.py`: Host allow-list, same-origin via Origin/Sec-Fetch-Site, else bearer from a 0600 token file; CORS no
+  longer `*`); c2b20e60 concat (quote escaping, atomic temp + os.replace after ffprobe, `-c copy` then re-encode);
+  f6ffba9a in-memory image shrink under 8 MiB (`core/image_shrink.py`, `browser_worker.py`); 78f032ac orphan cleanup
+  (`core/chrome_orphan_guard.py`, `headless_muse_client.py`, `parallel_pool_engine.py`).
+- Decisions + why:
+  - Quota read never gates a send: fast path only fills the same dict as the dialog parser; it needs `percentUsed`
+    (else fallback to the dialog); `is_exhausted` from the unrounded percent (99.99 must not read as exhausted);
+    `quotaStatus` copied only. Broker stays the allocator.
+  - BatchPackager / handoff zips are NOT shrunk: T0 frames are hash-locked contract bytes. Shrink runs in RAM
+    before the browser starts.
+  - Orphan cleanup: only the profile whose lease this process holds via a writable LaneContext (`lane.owns()` is
+    re-read each call); never in broker lane mode (`BrokerGate.before_enter` is one-shot, no non-consuming check);
+    only headless `--remote-debugging-pipe` roots (chrome.exe or chrome-headless-shell.exe) bound to exactly that
+    profile dir, not our descendants, and whose parent pid is gone (a live driver/runner = not abandoned);
+    `owner_check()` re-run before listing, before every kill and before the single relaunch. No profile sweep.
+  - Process list via `Get-CimInstance` rows joined with `[char]9` (a backtick `t is literal in single quotes).
+  - WS: a presented bearer decides like HTTP; IPv6 hosts bracketed (`[::1]:port` always allowed).
+- Codex (gpt-6.1-sol, read-only; prompt carries POLICY_REF f6f98d78 + the additive AGENTS.md note): r1 REJECT
+  (3 High: orphan guard selection, literal `t rows, lane-mode cleanup; quota rounding) fixed e467b680/05052034;
+  r2 REJECT (2 High: parent-alive orphan, single owner check; 2 Medium: IPv6 Host, WS bearer) fixed
+  b7b6424e/4ee793c3; r3 ACCEPT (1 Medium: quota JS timeout did not cover the body read -> fixed 93555ba5 with offline node tests).
+- Tests: i1_quota_action 26 passed after 93555ba5; targeted 234 passed (i1_chrome_orphan, i1_local_api_guard, i1_quota_action, account_manager,
+  review6_fixes, lane_broker_gate, lane_mode_headless_gate, lane_mode_standalone, round_a_lane_muse, lane_leases).
+  Full `src/muse_studio/tests` on 78f032ac: 32 failed / 796 passed, all environment/known: m3_data_marker 9
+  (packages not installed), stop_all_r14 10 + r15 12 (Playwright chromium missing), round_a 1 known flake (3/3 alone).
+- Open defects: `QUOTA_ACTION_JS` and the real `Get-CimInstance` listing are not tested against the live Muse page /
+  OS (tests only feed synthetic rows); API clients outside the bundled UI (scripts, curl) now need
+  `Authorization: Bearer <token file>`; residual check-then-kill race is inherent (no atomic kill on Windows).
+- Test command: `TMP=D:/tmp_i1/co TEMP=D:/tmp_i1/co MUSE_TEST_DATA_DIR=D:/tmp_i1/co/data
+  PYTHONPATH=src <venv>/python -m pytest -q -p no:cacheprovider --basetemp=D:/tmp_i1/co/base
+  src/muse_studio/tests/test_i1_*.py` (+ the lane files above).
+- Next step: rename / one project (InnoMuse plan next wave).
+
 # 2026-11-23 (morning) — D:\Muse git tidied and pushed; local data cleanup waits for the Owner
 
 - No open Muse work: Muse TL session stood down 2026-11-22; Muse code lives in this repo since M3. Runtime data was
