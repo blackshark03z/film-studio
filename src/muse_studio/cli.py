@@ -400,6 +400,7 @@ def cmd_compile(args) -> int:
         audio_mode=args.audio_mode,
         strict_bible=not args.no_strict_bible,
         cinematic_cutaways=bool(getattr(args, "cinematic_cutaways", False)),
+        prompt_style=getattr(args, "prompt_style", "default") or "default",
     )
     print(f"[+] Đã biên dịch {manifest['total_shots']} shots -> {j_out}")
     print(f"    CSV: {c_out}")
@@ -1413,6 +1414,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--audio-mode", default="native_drama", choices=["native_drama", "hybrid_narrated"])
     p_comp.add_argument("--no-strict-bible", action="store_true")
     p_comp.add_argument("--cinematic-cutaways", action="store_true", help="Chèn cảnh phản ứng im lặng và đặc tả đạo cụ")
+    p_comp.add_argument("--prompt-style", default="default", choices=["default", "sixpart"],
+                        help="Prompt layout: default (frozen arm A) or sixpart (opt-in labelled sections, arm B)")
     p_comp.add_argument("--no-export-srt", action="store_true",
                         help="Do not save the adapted SRT to <source srt folder>/final/ after compiling")
     p_comp.set_defaults(func=cmd_compile)

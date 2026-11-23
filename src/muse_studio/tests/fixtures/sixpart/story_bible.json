@@ -1,0 +1,30 @@
+{
+  "project_title": "Sixpart Golden Fixture",
+  "world_rules": {"visual_style": "cinematic photorealistic 35mm film, soft window light, natural film grain"},
+  "characters": [
+    {
+      "id": "A", "name": "Asha", "anchor_image": "asha_anchor.png", "axis_gaze": "looking screen-right",
+      "look_verbatim": "Asha, a woman in her forties with short grey-streaked black hair and tired brown eyes, wears a loose orange jacket.",
+      "voice_profile": "low, tired, measured English voice"
+    },
+    {
+      "id": "I", "name": "Ines", "anchor_image": "ines_anchor.png", "axis_gaze": "looking screen-left",
+      "look_verbatim": "Ines, a woman in her thirties with a tight bun and sharp green eyes, wears a green cardigan.",
+      "voice_profile": "clipped, precise English voice"
+    }
+  ],
+  "locations": [
+    {
+      "id": "OFFICE", "name": "Records Office", "look_verbatim": "A small records office with a walnut desk and a tall window.",
+      "set_facts": ["the desk is on the left", "the window is behind the desk"],
+      "ambient_sound": "soft room tone and a distant clock", "lighting_mood": "overcast window light"
+    },
+    {"id": "HALL", "name": "Hallway", "look_verbatim": "A long empty corridor with scuffed green walls."}
+  ],
+  "props_ledger": [
+    {
+      "id": "KEY", "name": "brass key", "description": "a small brass key on a red cord",
+      "state_tracking": {"CH01": "lying on the desk", "B7": "lying on the desk", "B9": "lying on the desk"}
+    }
+  ]
+}

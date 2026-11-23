@@ -28,6 +28,21 @@ class StoryBibleError(ValueError):
     pass
 
 
+class ReferenceFileNameError(ValueError):
+    """A reference image has a non-ASCII file name (Muse answers HTTP 400 to such an upload)."""
+
+
+# Prompt styles. "default" is arm A of the prompt-skill trial and must never change; "sixpart" is arm B (opt-in).
+PROMPT_STYLE_DEFAULT = "default"
+PROMPT_STYLE_SIXPART = "sixpart"
+PROMPT_STYLES = (PROMPT_STYLE_DEFAULT, PROMPT_STYLE_SIXPART)
+SIXPART_LABELS = ("Characters", "Scene", "Timeline", "Camera", "Sound", "Restrictions")
+# The trial plan names no length limit. Guard rails measured on the golden fixture (default prompts are 1.3-2.0k
+# characters): the six-part prompt may add its reference-scope, identity-lock and failure-negative lines, no more.
+SIXPART_MAX_EXTRA_CHARS = 700
+SIXPART_MAX_CHARS = 2800
+
+
 class ScreenplayCompiler:
     """Biên dịch kịch bản chuẩn hóa điện ảnh 5-Aspect Taxonomy cho Muse."""
 
@@ -414,6 +429,50 @@ class ScreenplayCompiler:
         notes, _ = cls._match_props(chapter_id, combined, props_ledger, beat_id=beat_id)
         return notes
 
+    SIXPART_SCOPE_FACE = (
+        "Reference scope: use the reference image only for the face and identity, not for clothing or background; "
+        "clothing and setting follow the written descriptions."
+    )
+    SIXPART_SCOPE_PROP = (
+        "Reference scope: use the reference image only for the prop and framing; no face is shown."
+    )
+    SIXPART_LOCK_FACE = (
+        "Identity lock: keep the exact face, hair, skin tone and body proportions of the reference "
+        "from the first frame to the last."
+    )
+    SIXPART_LOCK_PROP = (
+        "Identity lock: keep the prop's shape and colour, and any visible hand's skin tone and sleeve, "
+        "identical to the reference."
+    )
+    SIXPART_NEGATIVES = (
+        "No face drift, no body-proportion change, no clothing deformation, no finger deformation, "
+        "no clipping, no skin smoothing."
+    )
+
+    @classmethod
+    def _sixpart_prompt(cls, sections: Dict[str, str], faces_visible: bool) -> str:
+        """Arm B layout: one labelled line per section, the reference scope and identity lock under Characters."""
+        sections = dict(sections)
+        scope = cls.SIXPART_SCOPE_FACE if faces_visible else cls.SIXPART_SCOPE_PROP
+        lock = cls.SIXPART_LOCK_FACE if faces_visible else cls.SIXPART_LOCK_PROP
+        sections["Characters"] = f"{sections['Characters']} {scope} {lock}"
+        sections["Restrictions"] = f"{sections['Restrictions']} {cls.SIXPART_NEGATIVES}"
+        lines = []
+        for label in SIXPART_LABELS:
+            text = re.sub(r"\s+", " ", sections[label]).strip()
+            lines.append(f"{label}: {text}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _check_ascii_reference(path: Any, shot_id: str, role: str) -> None:
+        """Muse answers HTTP 400 to an upload whose file name has non-ASCII characters; fail at compile instead."""
+        name = Path(str(path)).name
+        if name and not name.isascii():
+            raise ReferenceFileNameError(
+                f"{shot_id}: {role} file name {name!r} has non-ASCII characters; "
+                "rename the file to ASCII (letters, digits, _ . -) before compiling"
+            )
+
     @classmethod
     def compile_shots(
         cls,
@@ -424,13 +483,18 @@ class ScreenplayCompiler:
         keyframes_map: Optional[Dict[str, str]] = None,
         strict_bible: bool = True,
         cinematic_cutaways: bool = False,
+        prompt_style: str = PROMPT_STYLE_DEFAULT,
     ) -> Dict[str, Any]:
         """
         Biên dịch toàn bộ beats + story_bible thành `shots_manifest`.
         audio_mode: 'native_drama' (mặc định) hoặc 'hybrid_narrated'.
+        prompt_style: 'default' (arm A, frozen byte-for-byte) or 'sixpart' (arm B, opt-in labelled layout).
         """
         if audio_mode not in ("native_drama", "hybrid_narrated"):
             raise ValueError(f"audio_mode không hợp lệ: {audio_mode}")
+        if prompt_style not in PROMPT_STYLES:
+            raise ValueError(f"prompt_style không hợp lệ: {prompt_style} (one of {', '.join(PROMPT_STYLES)})")
+        sixpart = prompt_style == PROMPT_STYLE_SIXPART
 
         bible_errors = cls.validate_story_bible(bible, anchors_dir=anchors_dir, strict_files=False)
         if strict_bible and bible_errors:
@@ -629,6 +693,26 @@ class ScreenplayCompiler:
                     f"{cast_clause} "
                     f"No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens."
                 ).strip()
+                if sixpart:
+                    six_faces = True
+                    six = {
+                        "Characters": f"{subject_block} {prop_notes} {cast_clause}",
+                        "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
+                        "Timeline": (
+                            f"[0-0.5s] Subtle pre-speech listening reaction and natural breath, clear view of lips, {locked_gaze}. "
+                            f"[0.5-{speech_end:g}s] Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim: \"{dialogue}\" "
+                            f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
+                            f"[{speech_end:g}-{shot_duration_s:g}s] Mouth closes cleanly and lingering gaze holds quiet emotional weight. "
+                            f"No further words from anyone after the line."
+                        ),
+                        "Camera": (
+                            f"Image 1 is the exact first frame of the shot, {framing}, {locked_gaze}. "
+                            f"Start exactly from image 1. {dlg_cam_clause} "
+                            f"Single continuous unedited take, zero scene cuts, zero camera angle changes. {cinema_extra_str}"
+                        ),
+                        "Sound": f"{ambient}, no background music.",
+                        "Restrictions": "No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens.",
+                    }
             else:
                 # Beat không có thoại trực tiếp (chỉ có narration hoặc hành động chuyển cảnh)
                 if audio_mode == "hybrid_narrated" and narration:
@@ -725,9 +809,24 @@ class ScreenplayCompiler:
                     f"{cast_clause} "
                     f"No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens."
                 ).strip()
+                if sixpart:
+                    six_faces = not (state_insert or source_action or is_prop_insert)
+                    six = {
+                        "Characters": f"{subject} {cast_clause}",
+                        "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
+                        "Timeline": timeline,
+                        "Camera": (
+                            f"{opening}Start exactly from image 1. {cam_motion_clause} "
+                            f"Single continuous unedited take, zero scene cuts, zero camera angle changes. {cinema_extra_str}"
+                        ),
+                        "Sound": f"{ambient}, no background music, no speech.",
+                        "Restrictions": "No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens.",
+                    }
 
             # Làm sạch khoảng trắng thừa
             prompt = re.sub(r"\s+", " ", prompt)
+            if sixpart:
+                prompt = cls._sixpart_prompt(six, six_faces)
 
             # Xác định keyframe key chống va chạm đa nhân vật / phục trang theo hồi / góc đặt máy / flashback
             framing_slug = re.sub(r"[^a-z0-9]+", "_", framing.lower()).strip("_")
@@ -780,6 +879,10 @@ class ScreenplayCompiler:
                 plate_cand = anchors_dir.parent / "setups" / f"{loc_id}__master_plate.png"
                 if plate_cand.exists() and str(plate_cand) != str(resolved_first_frame):
                     extra_refs.append(str(plate_cand))
+            if resolved_first_frame:
+                cls._check_ascii_reference(resolved_first_frame, shot_id, "first-frame reference")
+            for extra_ref in extra_refs:
+                cls._check_ascii_reference(extra_ref, shot_id, "extra reference")
 
             is_climax = (
                 "Close-up" in framing or "Extreme Close-up" in framing
@@ -844,6 +947,8 @@ class ScreenplayCompiler:
                 "source_reference": b.get("source_reference"),
                 "compiled_prompt": prompt,
             })
+            if sixpart:
+                shots[-1]["prompt_style"] = prompt_style
             if cutaway_type:
                 shots[-1]["cutaway_type"] = cutaway_type
             if is_prop_insert:
@@ -868,7 +973,7 @@ class ScreenplayCompiler:
             f"STAGING_{row['outcome'].upper()} ({row['source_beat_id']}): {row['reason']}"
             for row in staging_review if row["outcome"] == "invalid"
         )
-        return {
+        manifest = {
             "project_title": bible.get("project_title", "AI Film Project"),
             "audio_mode": audio_mode,
             "total_shots": len(shots),
@@ -878,6 +983,9 @@ class ScreenplayCompiler:
             "staging_review": staging_review,
             "shots": shots,
         }
+        if sixpart:
+            manifest["prompt_style"] = prompt_style
+        return manifest
 
     @classmethod
     def audit_coverage(cls, shots: List[Dict[str, Any]], bible: Optional[Dict[str, Any]] = None) -> List[str]:
@@ -1017,6 +1125,7 @@ class ScreenplayCompiler:
         audio_mode: str = "native_drama",
         strict_bible: bool = True,
         cinematic_cutaways: bool = False,
+        prompt_style: str = PROMPT_STYLE_DEFAULT,
     ) -> Tuple[Path, Path, Dict[str, Any]]:
         """Biên dịch từ thư mục dự án, lưu `shots_manifest.json` và `shots_manifest.csv`."""
         project_dir = Path(project_dir)
@@ -1057,6 +1166,7 @@ class ScreenplayCompiler:
             keyframes_map=keyframes_map,
             strict_bible=strict_bible,
             cinematic_cutaways=cinematic_cutaways,
+            prompt_style=prompt_style,
         )
 
         json_out = project_dir / "shots_manifest.json"
