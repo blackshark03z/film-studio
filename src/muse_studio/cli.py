@@ -409,6 +409,40 @@ def cmd_compile(args) -> int:
         print(f"[!] Coverage warnings ({len(manifest['coverage_warnings'])}):")
         for w in manifest["coverage_warnings"][:10]:
             print(f"    - {w}")
+    if not getattr(args, "no_export_srt", False):
+        _export_srt_after_compile(pdir)
+    return 0
+
+
+def _export_srt_after_compile(pdir: Path) -> None:
+    """Best effort: save the adapted SRT next to the original script. Never fails the compile."""
+    from muse_studio.core.srt_export import export_adapted_srt_with_count
+
+    try:
+        sb_p = pdir / "story_bible.json"
+        bible = json.loads(sb_p.read_text(encoding="utf-8-sig")) if sb_p.exists() else None
+        if not (isinstance(bible, dict) and bible.get("source_srt_path")):
+            return
+        out, n_cues = export_adapted_srt_with_count(pdir, prefer="manifest")
+        print(f"[+] Adapted SRT -> {out} ({n_cues} cues)")
+    except (ValueError, OSError) as exc:
+        print(f"[!] export-srt skipped: {exc}", file=sys.stderr)
+
+
+def cmd_export_srt(args) -> int:
+    from muse_studio.core.srt_export import export_adapted_srt_with_count
+
+    try:
+        out, n_cues = export_adapted_srt_with_count(
+            Path(args.project_dir),
+            source_srt=Path(args.source_srt) if args.source_srt else None,
+            name=args.name,
+            prefer=args.prefer,
+        )
+    except ValueError as exc:
+        print(f"[!] export-srt: {exc}", file=sys.stderr)
+        return 2
+    print(f"[+] Adapted SRT -> {out} ({n_cues} cues)")
     return 0
 
 
@@ -1379,6 +1413,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--audio-mode", default="native_drama", choices=["native_drama", "hybrid_narrated"])
     p_comp.add_argument("--no-strict-bible", action="store_true")
     p_comp.add_argument("--cinematic-cutaways", action="store_true", help="Chèn cảnh phản ứng im lặng và đặc tả đạo cụ")
+    p_comp.add_argument("--no-export-srt", action="store_true",
+                        help="Do not save the adapted SRT to <source srt folder>/final/ after compiling")
     p_comp.set_defaults(func=cmd_compile)
 
     p_norm = sub.add_parser("normalize-srt")
@@ -1387,6 +1423,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_norm.add_argument("--output", default=None)
     p_norm.add_argument("--window", type=float, default=22.0)
     p_norm.set_defaults(func=cmd_normalize_srt)
+
+    p_esrt = sub.add_parser("export-srt")
+    p_esrt.add_argument("project_dir")
+    p_esrt.add_argument("--source-srt", default=None, help="Original SRT; default: story_bible.json source_srt_path")
+    p_esrt.add_argument("--name", default=None, help="Output base name; default: project folder name")
+    p_esrt.add_argument("--prefer", default="auto", choices=["auto", "manifest", "master"])
+    p_esrt.set_defaults(func=cmd_export_srt)
 
     p_saud = sub.add_parser("srt-audit")
     p_saud.add_argument("target", help="Thư mục dự án hoặc file beats JSON")

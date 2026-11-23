@@ -1,3 +1,27 @@
+# 2026-11-23 — P1 prep: adapted SRT saved to `final\`; stills route = S5 lane kind; 2 executor cards proposed
+
+- Goal: start P1 farmer 2-min demo (step 3 of the coordinator handoff).
+- SRT `final\` export (done, this commit): new `muse_studio/core/srt_export.py` + CLI `export-srt <project_dir>
+  [--source-srt] [--name] [--prefer auto|manifest|master]`. Writes `<source SRT folder>\final\<name>_adapted.srt`
+  (original SRT only read; refuses to overwrite it). `auto` = `MASTER_OUTPUT/final_master_1080p.srt` if present, else
+  cues from `shots_manifest.json` (source timeline, "SPEAKER: line" or narration). `compile` now runs it best effort
+  after compiling when the bible has `source_srt_path` (`--no-export-srt` turns it off; failure only warns).
+  For P1 pass `--source-srt` = the original farmer SRT so `final\` lands in the farmer input folder.
+  Tests: `test_srt_export.py` (19) + `test_v4_cli_integration.py`: 22 passed; worker also ran
+  `test_end_to_end_pipeline.py`, `test_lane_review_r2.py`, `test_v50_speed_and_quality_upgrades.py`: green.
+- Decision (tech lead, delegated): P1 keyframes go through the lane, not standalone Muse. Why: `pool_runner`
+  `_allocator_guard` refuses standalone real sends while allocator_owner = afp-broker, and `allocator-release` is
+  Owner-run (contract v8 §11). Contract v8 and `broker.JOB_KINDS` already define `stills`; only AFP `lane_jobs.KINDS`
+  (video only) and the Muse lane producer lack it = MERGE_INVENTORY A3 / S5 adapter, the step before P1 in
+  M3_MERGE_PLAN Step 9.
+- Proposed executor sessions (wait for a click): "S5: stills kind in the AFP-Muse lane" (Opus, worktree, branch
+  `studio/s5-stills-lane`, fake-engine tests, Codex review ≤3 rounds) and "P1 farmer 2-min demo: adaptation pack, no
+  sends" (Sonnet, project `p1_farmer_demo`: excerpt ~110-130 s, normalize/audit/bible/beats/treatment/generability,
+  compile, preflight; no sends, no dialogue meaning change). Reports go to the shared notes folder.
+- Fixed: 3 control chars (BEL/FF) in Windows paths of the O2 entry (Bash heredoc backslash trap).
+- Open: Owner yes/no on the permanent-delete list (O2 entry). Next: review S5 branch -> merge -> tag -7; review P1
+  pack -> keyframe + video lane sends -> assembly -> review; then InnoMuse I2.
+
 # 2026-11-23 — D:\FilmStudio runnable: own venv, tests green, runtime tag -6 built from the new folder
 
 - Goal: coordinator handoff into `D:\FilmStudio` (steps 1-2): make the new folder runnable, build the next runtime
@@ -27,7 +51,7 @@
 
 - Goal: Owner "Tiếp tục bước đổi tên, gộp về dự án duy nhất". Plan + decisions: `docs/production/ONE_PROJECT_RENAME_PLAN.md`.
 - Done:
-  - Safety bundle of every local branch and tag of the old repo: `D:\_film_archivefp-all-refs-20261123.bundle`
+  - Safety bundle of every local branch and tag of the old repo: `D:\_film_archive\afp-all-refs-20261123.bundle`
     (333 MB, `git bundle verify` OK).
   - One line: local `main` (Oct-18 policy commit 3d432432) merged into the studio line, AGENTS.md kept from the studio
     side (8ffac56d); `main` fast-forwarded to it; both pushed, no force. `main` is the working branch from now on;
@@ -36,7 +60,7 @@
     the old URL redirects). The old repo's `origin` points at the new URL.
   - New folder `D:\FilmStudio` = fresh clone (`.git` 319 MB, fsck clean) + the 10 local `studio-rt-*` tags.
   - Git-ignored data moved by same-drive rename: 7834 files, 17,191,829,772 bytes, all present and byte-total equal
-    (films 07/08 hold hard links, so `du` shows 5.6 GB). 8 NTFS junctions into `C:\Tempfp_ntfs_offload\`
+    (films 07/08 hold hard links, so `du` shows 5.6 GB). 8 NTFS junctions into `C:\Temp\afp_ntfs_offload\`
     (film03/06/07/08 `audio/stems`, film07 `media/cut`, film07/08 `.render_cache`) re-created in the new tree with
     the same targets; the old tree still has its 8 junctions to the same targets.
   - `CLAUDE.md` (context-budget rules, paths now repo-relative, junction warning) added; the old parent
@@ -46,7 +70,7 @@
   - Fresh clone, not a moved worktree: the old `.git` also serves the runtime tree `studio-rt-20261123-5`, a Codex
     worktree and two `D:\MAR` trees; moving it would break them. They keep working from the old folder.
   - Old film JSON records (161 files in films 06/07/08: mix, titles, versions, intents) still name
-    `D:\AI FILM MAKER\AFP-stableilms\...`. Not rewritten: they are records of finished runs (some are inside
+    `D:\AI FILM MAKER\AFP-stable\films\...`. Not rewritten: they are records of finished runs (some are inside
     delivery packages with hashes); tools write fresh paths on the next run.
   - Legacy Flow tools keep their hard-coded `D:\AI FILM MAKER\Flow-*` paths (Flow paused).
 - Checks: `pytest --collect-only` from `D:\FilmStudio` = 3515 tests; `tests/test_round_b_contract.py` +
