@@ -1,3 +1,23 @@
+# 2026-11-24 — Coordinator: root cause of the 4 held leases fixed (oversize handoff), commit 49d8a95e
+
+- Owner: "kết quả video của Muse không về, khiến 4 tài khoản bị giữ ... điều tra và sửa".
+- Root cause (size-vs-outcome over every P1 `*_handoff.zip`): every handoff >= 29.5 MB never returned a result,
+  every one <= 8.3 MB did. Video handoffs shipped refs byte-for-byte (37-41 MB; the L41 shrink only covered
+  keyframes), and the attach-to-Enter wait (2 s + 1 s/MB) was too short, so the Muse agent saw no file
+  ("Render receipt not found in user files"). The 4 held jobs (9428125c72e4, dd79a0dd7dc1, 4c05690f085d, d150f9635380)
+  most likely have no result at all; d150f9635380 (1.3 MB stills) is an unexplained outlier.
+- Fix 49d8a95e (lesson L56): video refs shrunk like keyframe refs; 16 MB ceiling (`HANDOFF_TOO_LARGE`), checked
+  in a lane preflight BEFORE the halt gate, account check, film-ledger attempt and PENDING_SEND, so a refusal is
+  NOT_SENT and holds no lease; same ceiling in the keyframe pool and `afp-film muse prepare/dispatch`; upload wait
+  3 s + 4 s/MB capped at 90 s. Codex r1 HIGH fixed, r2 "NO HIGH" + 1 MEDIUM fixed. Tests: lane/pool/gateway set
+  426 passed; `test_blocked_halt::test_halt_file_blocks_next_run_and_clear_halt_releases_it` failed once in the big
+  run and passes alone and with its file (order-dependent flake, run_videos path, not touched).
+- Still unproven: a positive "upload finished" signal from the Muse page (needs a live fixture, L55).
+- Discovery v2 (muse-discovery-activity, branch claude/nifty-ellis-f3eb23, 657ed31c) waits on its Codex round 6.
+- Next: merge discovery v2 -> build tag -15 (both fixes) -> fresh P1 session: `recover-result --discover` on the 4
+  held jobs (expect NO_RESULT / MUSE_TASK_FAILED), reconcile or Owner `allocator-release`, then rerun video waves
+  (new handoffs ~11 MB).
+
 # 2026-11-24 — Coordinator: throughput merged, discovery v1 failed live, redesign running
 
 - Discovery v1 (-14) found nothing live: all 4 held leases NO_RESULT, candidates 0, scanned 0. Live Muse lists chats as
