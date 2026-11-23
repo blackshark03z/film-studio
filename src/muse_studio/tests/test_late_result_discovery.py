@@ -270,6 +270,15 @@ def test_dialog_evidence_of_a_complete_task_that_retried_successfully_is_not_a_f
          "failed_steps": [], "text": "b1\nSummary\nThe first attempt could not render S06; I retried successfully and "
                                      "packaged all six shots."}
     assert H.task_dialog_evidence(d, "b1")["failure"] == ""
+    # the success sits in a later paragraph of the summary
+    d2 = dict(d, status="Completed", text="b1\nSummary\nThe first attempt could not render S06.\n"
+                                          "I retried successfully and packaged b1_result.zip.")
+    assert H.task_dialog_evidence(d2, "b1")["failure"] == ""
+    # a summary cut off by the dialog text cap is inconclusive
+    d3 = dict(d, status="Completed", text="b1\nSummary\nI could not render any shot.\n" + "x" * H._TASK_DIALOG_TEXT_CAP)
+    assert H.task_dialog_evidence(d3, "b1")["failure"] == ""
+    d4 = dict(d3, text="b1\nSummary\nI could not render any shot.\nNo video was produced.")
+    assert H.task_dialog_evidence(d4, "b1")["failure"] == "nothing_rendered"
 
 
 # ---- the client: discovery on the fixture DOM -----------------------------------------------------------------------
@@ -416,8 +425,9 @@ def _scan_client(monkeypatch, page, *, block_when=None, ready=True):
         assert exact is True              # discovery never takes a substring match
         return ("card", name) if name in pg.cards else None
 
-    async def download(self_, pg, card, dest, name, account_id=None):
-        assert card == ("card", name)
+    async def download(self_, pg, card, dest, name, account_id=None, honour_halt=False):
+        assert card == ("card", name) and honour_halt is True    # discovery's download honours the halt
+
         with zipfile.ZipFile(dest, "w") as z:
             z.writestr("readme.txt", "result")
         return Path(dest)
@@ -608,6 +618,76 @@ def test_a_twin_task_with_the_same_title_and_time_blocks_the_failure_verdict(tmp
     out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
     assert out["activity_items"] == 31 and out["candidates"] == 2, out
     assert all(e["ambiguous"] for e in out["matched"]) and out["muse_failure"] is None
+
+
+def test_a_twin_that_appears_when_the_item_is_found_again_blocks_the_failure_verdict(tmp_path, monkeypatch):
+    def tick(pg):
+        if pg.enumerations == 2:          # listed alone; a running twin shows up before the click
+            node = pg.item_node("18:03")
+            twin = _clone(node, node.parent)
+            node.parent.kids.insert(node.parent.kids.index(node) + 1, twin)
+            for n in [twin] + list(twin.walk()):
+                n.kids = ["Rendering shots" if isinstance(k, str) and
+                          k.strip() == "Render receipt not found in user files" else k for k in n.kids]
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"}, on_items=tick)
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    first = out["matched"][0]
+    assert first["opened"] and first["failure"] and first["ambiguous"], first
+    assert out["muse_failure"] is None, out
+
+
+def _download_page(state, clicks):
+    class Card:
+        async def scroll_into_view_if_needed(self):
+            pass
+
+        async def click(self, **_k):
+            clicks.append("card")
+            state["halted"] = True            # another lane trips the halt while the attachment opens
+
+        async def dispatch_event(self, _e):
+            clicks.append("card-dispatch")
+
+    class Btn:
+        async def count(self):
+            return 1
+
+        @property
+        def first(self):
+            return self
+
+        async def click(self, **_k):
+            clicks.append("download")
+
+    class Pg:
+        async def evaluate(self, *_a):
+            return None
+
+        def get_by_role(self, *_a, **_k):
+            return Btn()
+
+        def expect_download(self, **_k):
+            raise AssertionError("the download must not start after a halt")
+    return Card(), Pg()
+
+
+def test_the_discovery_download_stops_at_a_halt_between_its_clicks(tmp_path, monkeypatch):
+    state, clicks = {"halted": False}, []
+
+    def halted(*_a, **_k):
+        if state["halted"]:
+            raise H.HaltedException("machine-wide halt")
+    monkeypatch.setattr(H, "raise_if_halted", halted)
+
+    async def no_errors(*_a, **_k):
+        return None
+    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors", classmethod(lambda cls, *a, **k: no_errors()))
+    card, pg = _download_page(state, clicks)
+    with pytest.raises(H.HaltedException):
+        asyncio.run(_client()._download_from_card(pg, card, tmp_path / "b1_result.zip", "b1_result.zip", "acct-1",
+                                                  honour_halt=True))
+    assert clicks == ["card"] and not (tmp_path / "b1_result.zip").exists()
 
 
 class _ScrollPage:

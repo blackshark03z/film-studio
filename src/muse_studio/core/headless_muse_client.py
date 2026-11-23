@@ -136,6 +136,8 @@ CHAT_SCROLL_UP_JS = r"""
 })()
 """
 
+_TASK_DIALOG_TEXT_CAP = 30000   # the text slice in TASK_DIALOG_JS
+_TASK_SUMMARY_CAP = 6000
 _MONTHS = {m: i + 1 for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
                                            "dec"))}
 # A task that proves Muse never had the handoff (or rendered nothing): its result can never arrive.
@@ -251,7 +253,8 @@ def task_dialog_evidence(dialog: Optional[Dict[str, Any]], batch_id: str) -> Dic
     """Evidence from one open task dialog: whether it names the batch (the identity check) and whether it proves a
     Muse-side failure. Only a FINISHED task can: badge "Error" (reason from its status line / summary, else
     "task_error"), or badge "Complete" whose status line or summary says the handoff was missing / nothing was
-    rendered and reports no success (a retry, a packaged result: `_TASK_SUCCESS_CUES`). A running task, an unknown badge, a failed step later superseded by success, and marker words inside
+    rendered and reports no success anywhere in the whole summary (a retry, a packaged result:
+    `_TASK_SUCCESS_CUES`); a cut-off summary is inconclusive. A running task, an unknown badge, a failed step later superseded by success, and marker words inside
     the step bodies (e.g. a quoted `|| echo "NOT FOUND in user/files"` command) never count."""
     import re
     d = dialog or {}
@@ -262,7 +265,10 @@ def task_dialog_evidence(dialog: Optional[Dict[str, Any]], batch_id: str) -> Dic
     summary = ""
     for i, ln in enumerate(lines):
         if ln == "Summary" and i + 1 < len(lines):
-            summary = lines[i + 1][:400]
+            summary = " ".join(lines[i + 1:])     # the whole summary: a success may follow the failure it retried
+    # the dialog text is capped (TASK_DIALOG_JS); a cut summary may have lost its success line
+    truncated = len(text) >= _TASK_DIALOG_TEXT_CAP or len(summary) > _TASK_SUMMARY_CAP
+    summary = summary[:_TASK_SUMMARY_CAP]
     failed = [str(x)[:200] for x in (d.get("failed_steps") or []) if str(x).strip()]
     badge = str(d.get("badge") or "")[:40]
     hay = " ".join([str(d.get("status") or ""), summary]).lower()
@@ -270,12 +276,12 @@ def task_dialog_evidence(dialog: Optional[Dict[str, Any]], batch_id: str) -> Dic
     state = badge.strip().lower()
     if state == "error":
         reason = marker or "task_error"
-    elif state == "complete" and not any(cue in hay for cue in _TASK_SUCCESS_CUES):
+    elif state == "complete" and not truncated and not any(cue in hay for cue in _TASK_SUCCESS_CUES):
         reason = marker
     else:
         reason = ""
     return {"names_batch": named, "badge": badge, "title": str(d.get("title") or "")[:200],
-            "status": str(d.get("status") or "")[:300], "summary": summary, "failed_steps": failed,
+            "status": str(d.get("status") or "")[:300], "summary": summary[:400], "failed_steps": failed,
             "failure": reason}
 
 
@@ -861,20 +867,28 @@ class HeadlessMuseClient:
                             pass
 
     async def _download_from_card(self, page: Page, found_card: Any, expected_result_zip: Path,
-                                  expected_zip_name: str, account_id: Optional[str] = None) -> Path:
+                                  expected_zip_name: str, account_id: Optional[str] = None,
+                                  honour_halt: bool = False) -> Path:
         """Open the result attachment card and save its download to `expected_result_zip` (must be a valid ZIP).
 
         A challenge that appears once the card is open (or that makes the download fail) trips the machine-wide halt
-        (BlockedException), never a plain GenerationFailedException."""
+        (BlockedException), never a plain GenerationFailedException. With `honour_halt` (late-result discovery) a
+        machine-wide halt is checked right before each click."""
+        def _halt_gate() -> None:
+            if honour_halt:
+                raise_if_halted(account_id)
+
         await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         await asyncio.sleep(0.8)
         await found_card.scroll_into_view_if_needed()
         await page.evaluate("window.scrollBy(0, -150)")
         await asyncio.sleep(0.8)
 
+        _halt_gate()
         try:
             await found_card.click(force=True, timeout=5000)
         except Exception:
+            _halt_gate()
             await found_card.dispatch_event("click")
         await asyncio.sleep(1.5)
         await self._check_page_errors(page, account_id)
@@ -889,6 +903,7 @@ class HeadlessMuseClient:
             await self._check_page_errors(page, account_id)
             raise GenerationFailedException(f"Tìm thấy thẻ {expected_zip_name} nhưng không thấy nút Download")
 
+        _halt_gate()
         try:
             async with page.expect_download(timeout=90000) as download_info:
                 await dl_btn.first.click(force=True)
@@ -1097,11 +1112,13 @@ class HeadlessMuseClient:
                                   wait_s: float) -> Optional[Dict[str, Any]]:
         """Click one Activity item and read the task dialog it opens; None when the item is gone, ambiguous or no
         dialog shows. Keys change on every enumeration, so the item is found again by (group, title, time); its status
-        line may have changed meanwhile. Two items with that identity resolve only by an exact full match."""
+        line may have changed meanwhile. Two items with that identity resolve only by an exact full match, and the
+        item is then marked `dup` (ambiguous evidence)."""
         want = self._activity_identity(item)
         now_items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
         same = [x for x in now_items if x.get("key") and self._activity_identity(x) == want]
         if len(same) > 1:
+            item["dup"] = True        # a twin appeared since the list was read: its evidence is ambiguous
             same = [x for x in same if list(x.get("lines") or []) == list(item.get("lines") or [])]
         if len(same) != 1:
             return None
@@ -1187,7 +1204,8 @@ class HeadlessMuseClient:
 
         async def _download(card) -> Dict[str, Any]:
             raise_if_halted(account_id)
-            out["path"] = await self._download_from_card(page, card, expected_result_zip, name, account_id)
+            out["path"] = await self._download_from_card(page, card, expected_result_zip, name, account_id,
+                                                         honour_halt=True)
             return out
 
         async with self._readonly_session(account_id, profile_owner_check) as page:
