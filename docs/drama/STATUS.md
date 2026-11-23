@@ -541,7 +541,7 @@ runtime tag. Reached. Next milestone: Round B (backlog item 2, Muse TL), then th
   the extra D1 lock errors were not on the known list. `a2full` absorbed them.
 - qc-audit gets `--no-ui-sync`; lane intake passes it, so intake projects the UI once (Round A Low item from S2-lite M1).
 - New tag `studio-rt-20261122-2` instead of moving `-1`: tags are never moved. Lanes pin `-2`; `-1` lacks F1.
-- Drills reused the Step 6-live script on a fresh fixture copy (the old one was consumed, `C:\m3tmp14_plus` gone;
+- Drills reused the Step 6-live script on a fresh fixture copy (the old one was consumed, `C:\m3tmp\b14_plus` gone;
   `--baseline-root` is only a prefix string). B1/B2 can only fail under `--simulate`; H1 closed by the non-simulate
   gate probe from the `-2` interpreter.
 
