@@ -333,3 +333,117 @@ def test_reprepare_with_new_source_moves_answers_aside(tmp_path):
     pp.prepare(P, _write(tmp_path, SRT.replace("waited", "waited again")))
     assert list((P / "preprod").glob("answers_stale_*/bible.json"))
     assert not (P / "preprod" / "answers" / "bible.json").exists()
+
+
+# ------------------------------------------------------------------------------------------ chapters + condense
+
+def _long_srt(n_cues=130, step=5):
+    """~650 s story: 300 s fallback bins give 3 chapters. Andre/Bryce named mid-sentence."""
+    lines = []
+    for i in range(n_cues):
+        a, b = i * step, i * step + 4
+        fmt = lambda t: f"00:{t // 60:02d}:{t % 60:02d},000"
+        lines += [str(i + 1), f"{fmt(a)} --> {fmt(b)}",
+                  f">> Then Andre Quinn walked to the barn and Bryce Holden said line number {i} out loud today.", ""]
+    return "\n".join(lines)
+
+
+def _condensed_prepared(tmp_path, target=6.0):
+    P = tmp_path / "proj"
+    man = pp.prepare(P, _write(tmp_path, _long_srt()), target_minutes=target)
+    return P, man
+
+
+def test_prepare_writes_chapter_files_name_index_and_budgets(tmp_path):
+    P, man = _condensed_prepared(tmp_path, target=6.0)
+    chs = man["chapters"]
+    assert len(chs) >= 2
+    cdir = P / "preprod" / "chapters"
+    for ch in chs:
+        text = (cdir / f"{ch['chapter_id']}.md").read_text(encoding="utf-8")
+        assert "TIME BUDGET" in text and "Andre" in text
+        assert (P / "preprod" / "tasks" / f"condense_{ch['chapter_id']}_task.md").is_file()
+        assert ch["segments"] > 0 and ch["words"] > 0
+        assert any(n == "Andre" for n, _ in ch["name_index"]["names"])
+    assert abs(sum(c["budget_s"] for c in chs) - 6.0 * 60) < 3.0
+    lines = pp.chapter_summary_lines(chs)
+    assert len(lines) == len(chs) and "budget" in lines[0] and "Andre" in lines[0]
+    # a chapter file holds only its own segments
+    first = (cdir / f"{chs[0]['chapter_id']}.md").read_text(encoding="utf-8")
+    last = (cdir / f"{chs[-1]['chapter_id']}.md").read_text(encoding="utf-8")
+    ids_first = set(re.findall(r"^(L\d{4}) ", first, re.M))
+    ids_last = set(re.findall(r"^(L\d{4}) ", last, re.M))
+    assert ids_first and ids_last and not (ids_first & ids_last)
+
+
+def test_prepare_without_target_has_no_budget_or_condense_task(tmp_path):
+    P, man, _segs = _prepared(tmp_path)
+    assert "budget_s" not in man["chapters"][0]
+    assert not list((P / "preprod" / "tasks").glob("condense_*"))
+    assert (P / "preprod" / "chapters" / "CH01.md").is_file()
+
+
+def _write_condense(P, man, keep_fn):
+    segs = json.loads((P / "preprod" / "segments.json").read_text(encoding="utf-8"))
+    for ch in man["chapters"]:
+        ids = [s["id"] for s in segs if s["chapter_id"] == ch["chapter_id"]]
+        ans = {"chapter_id": ch["chapter_id"], "keep": keep_fn(ids), "story_cost": []}
+        (P / "preprod" / "answers" / f"condense_{ch['chapter_id']}.json").write_text(json.dumps(ans), encoding="utf-8")
+
+
+def test_condense_apply_keeps_only_kept_ids_and_rebuilds_chunks(tmp_path):
+    P, man = _condensed_prepared(tmp_path)
+    n_full = man["segments_total"]
+    _write_condense(P, man, lambda ids: ids[::2])
+    rep = pp.apply_condense(P)
+    assert rep["ok"] and rep["segments_full"] == n_full
+    assert rep["segments_kept"] < n_full
+    kept = json.loads((P / "preprod" / "segments.json").read_text(encoding="utf-8"))
+    full = json.loads((P / "preprod" / "segments_full.json").read_text(encoding="utf-8"))
+    assert len(full) == n_full and len(kept) == rep["segments_kept"]
+    kept_ids = {s["id"] for s in kept}
+    man2 = json.loads((P / "preprod" / "manifest.json").read_text(encoding="utf-8"))
+    chunk_ids = {i for c in man2["chunks"] for i in c["segment_ids"]}
+    assert chunk_ids == kept_ids and man2["condensed"] is True
+    assert (P / "preprod" / "condense_report.json").is_file()
+
+
+def test_condense_apply_lists_bad_and_missing_chapters_for_rerun(tmp_path):
+    P, man = _condensed_prepared(tmp_path)
+    _write_condense(P, man, lambda ids: ids[::2])
+    c0, c1 = man["chapters"][0]["chapter_id"], man["chapters"][1]["chapter_id"]
+    (P / "preprod" / "answers" / f"condense_{c0}.json").write_text(
+        json.dumps({"chapter_id": c0, "keep": ["L9999"], "story_cost": []}), encoding="utf-8")
+    (P / "preprod" / "answers" / f"condense_{c1}.json").unlink()
+    rep = pp.apply_condense(P)
+    assert rep["ok"] is False and set(rep["rerun"]) == {c0, c1}
+    man_after = json.loads((P / "preprod" / "manifest.json").read_text(encoding="utf-8"))
+    assert man_after["condensed"] is False  # nothing changed
+
+
+def test_condense_apply_flags_chapters_off_budget(tmp_path):
+    P, man = _condensed_prepared(tmp_path, target=2.0)
+    _write_condense(P, man, lambda ids: ids)  # keep everything: far over a 2-minute budget
+    rep = pp.apply_condense(P)
+    assert rep["ok"] and rep["off_tolerance"]
+
+
+def test_coverage_after_condense_counts_kept_segments_only(tmp_path):
+    P, man = _condensed_prepared(tmp_path)
+    _write_condense(P, man, lambda ids: ids[::2])
+    pp.apply_condense(P)
+    man2 = json.loads((P / "preprod" / "manifest.json").read_text(encoding="utf-8"))
+    segs = json.loads((P / "preprod" / "segments.json").read_text(encoding="utf-8"))
+    assert man2["segments_total"] == len(segs)
+    st = pp.status(P)
+    assert st["segments"] == len(segs) and st["chunks"] == len(man2["chunks"])
+
+
+def test_reprepare_after_condense_discards_stale_answers(tmp_path):
+    P, man = _condensed_prepared(tmp_path)
+    _write_condense(P, man, lambda ids: ids[::2])
+    pp.apply_condense(P)
+    man3 = pp.prepare(P, tmp_path / "src.srt", target_minutes=6.0)
+    assert man3["condensed"] is False and man3["segments_total"] > 0
+    assert not (P / "preprod" / "segments_full.json").exists()
+    assert list((P / "preprod").glob("answers_stale_*"))

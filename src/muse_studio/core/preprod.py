@@ -534,8 +534,35 @@ def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Di
     return path
 
 
+def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
+                 chunk_segments: int, title: str) -> Tuple[List[Dict[str, Any]], Path]:
+    """Write schemas, segments.json, the bible task and one task per chunk for exactly these segments."""
+    chunks = build_chunks(segments, chapters, target=chunk_segments)
+    schemas = pdir / "schemas"
+    answers = pdir / "answers"
+    _write_json(schemas / "bible.schema.json", bible_schema())
+    _write_json(schemas / "chunk.schema.json", chunk_schema())
+    _write_json(pdir / "segments.json", segments)
+    answers.mkdir(parents=True, exist_ok=True)
+    tasks = pdir / "tasks"
+    if tasks.is_dir():
+        for old in list(tasks.glob("chunk_*_task.md")):
+            old.unlink()
+    bible_answer = answers / "bible.json"
+    bible_task = _write_bible_task(pdir, segments, chapters, title, bible_answer, schemas / "bible.schema.json")
+    seg_by_id = {s["id"]: s for s in segments}
+    ordered = [s["id"] for s in segments]
+    for ch in chunks:
+        ans = answers / f"{ch['chunk_id']}.json"
+        ch["task"] = str(_write_chunk_task(pdir, ch, seg_by_id, ordered, bible_answer, ans,
+                                           schemas / "chunk.schema.json"))
+        ch["answer"] = str(ans)
+    return chunks, bible_task
+
+
 def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] = None,
-            chunk_segments: int = DEFAULT_CHUNK_SEGMENTS, title: Optional[str] = None) -> Dict[str, Any]:
+            chunk_segments: int = DEFAULT_CHUNK_SEGMENTS, title: Optional[str] = None,
+            target_minutes: Optional[float] = None) -> Dict[str, Any]:
     """Machine step 1: segments, chunks and task files under `<P>/preprod/`. Returns the preprod manifest."""
     t0 = time.perf_counter()
     project_dir = Path(project_dir).resolve()
@@ -550,34 +577,26 @@ def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] 
     answers = pdir / "answers"
     if old.is_file() and answers.is_dir() and any(answers.iterdir()):
         prev = _read_json(old)
-        if prev.get("source_sha256") != source_sha or prev.get("chunk_segments") != chunk_segments:
+        if (prev.get("source_sha256") != source_sha or prev.get("chunk_segments") != chunk_segments
+                or prev.get("target_minutes") != target_minutes or prev.get("condensed")):
             stale = pdir / f"answers_stale_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
             shutil.move(str(answers), str(stale))
 
+    (pdir / "segments_full.json").unlink(missing_ok=True)
     segments, dropped = segment_source(source_path)
     if not segments:
         raise ValueError(f"no usable text in {source_path}")
     story_end = max(float(s["end_s"]) for s in segments)
     chapters = SRTNormalizer.parse_chapters_file(Path(chapters_path) if chapters_path else None, story_end)
     assign_chapters(segments, chapters)
-    chunks = build_chunks(segments, chapters, target=chunk_segments)
-
-    schemas = pdir / "schemas"
-    _write_json(schemas / "bible.schema.json", bible_schema())
-    _write_json(schemas / "chunk.schema.json", chunk_schema())
-    _write_json(pdir / "segments.json", segments)
-    answers.mkdir(parents=True, exist_ok=True)
 
     title = title or project_dir.name
+    chunks, bible_task = _materialize(project_dir, pdir, segments, chapters, chunk_segments, title)
     bible_answer = answers / "bible.json"
-    bible_task = _write_bible_task(pdir, segments, chapters, title, bible_answer, schemas / "bible.schema.json")
-    seg_by_id = {s["id"]: s for s in segments}
-    ordered = [s["id"] for s in segments]
-    for ch in chunks:
-        ans = answers / f"{ch['chunk_id']}.json"
-        ch["task"] = str(_write_chunk_task(pdir, ch, seg_by_id, ordered, bible_answer, ans,
-                                           schemas / "chunk.schema.json"))
-        ch["answer"] = str(ans)
+    _enrich_chapters(chapters, segments, target_minutes)
+    _write_chapter_files(pdir, chapters, segments, target_minutes)
+    if target_minutes:
+        _write_condense_tasks(pdir, chapters, target_minutes)
 
     if source_path.suffix.lower() == ".srt":
         try:  # keeps `cli srt-audit` usable on the same skeleton the manual route uses
@@ -594,6 +613,7 @@ def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] 
         "source_sha256": source_sha,
         "chapters_path": str(Path(chapters_path).resolve()) if chapters_path else None,
         "chunk_segments": chunk_segments,
+        "target_minutes": target_minutes,
         "story_end_s": story_end,
         "chapters": chapters,
         "segments_total": len(segments),
@@ -601,6 +621,7 @@ def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] 
         "words_total": sum(_words(s["text"]) for s in segments if s["kind"] == "text"),
         "dropped_cta": dropped,
         "bible": {"task": str(bible_task), "answer": str(bible_answer)},
+        "condensed": False,
         "chunks": chunks,
         "prepared_at": _now_iso(),
         "prepared_epoch": time.time(),
@@ -608,6 +629,229 @@ def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] 
     }
     _write_json(_manifest_path(project_dir), manifest)
     return manifest
+
+
+# ------------------------------------------------------------------------------------- chapters + condense
+
+_NAME_STOP = {
+    "The", "A", "An", "And", "But", "So", "Then", "He", "She", "They", "We", "I", "You", "It", "His", "Her", "Their",
+    "This", "That", "These", "Those", "What", "When", "Where", "Why", "How", "Who", "If", "Oh", "Yeah", "Yes", "No",
+    "Okay", "Well", "Now", "Just", "Not", "Do", "Did", "Don't", "Didn't", "There", "Here", "In", "On", "At", "To",
+    "For", "With", "As", "My", "Your", "Our", "Mr.", "Mrs.", "Ms.", "Dr.", "Let", "Look", "Come", "Go", "Get", "Is",
+    "Was", "Are", "Were", "Be", "Can", "Could", "Would", "Will", "Should", "Let's", "I'm", "I'll", "I've", "It's",
+}
+_PLACE_RE = re.compile(r"\b(?:in|at|to|into|inside|outside|from|toward|towards|across|behind)\s+"
+                       r"(?:the|a|his|her|their)\s+([a-z][a-z\-]{2,}(?:\s+[a-z][a-z\-]{2,})?)", re.I)
+
+
+def seg_est_s(seg: Dict[str, Any]) -> float:
+    """Screen-time estimate for one segment: speech capacity 2.4 words/s, at least 1.2 s per text segment."""
+    if seg.get("kind") != "text":
+        return 0.0
+    return max(1.2, _words(seg["text"]) / SYNTH_WORDS_PER_S)
+
+
+def name_index(segments: List[Dict[str, Any]], top: int = 12) -> Dict[str, List[List[Any]]]:
+    """Name-frequency scan: capitalised words that are not at a sentence start, and `in/at/to the <place>` phrases."""
+    names: Dict[str, int] = {}
+    places: Dict[str, int] = {}
+    for seg in segments:
+        if seg.get("kind") != "text":
+            continue
+        words = seg["text"].split()
+        for i, w in enumerate(words):
+            core = re.sub(r"[^A-Za-z'\-]", "", w)
+            if core.endswith("'s"):
+                core = core[:-2]
+            if len(core) < 3 or not core[0].isupper() or core in _NAME_STOP:
+                continue
+            if i == 0 or _is_sentence_end(words[i - 1]):
+                continue
+            names[core] = names.get(core, 0) + 1
+        for m in _PLACE_RE.finditer(seg["text"]):
+            ph = m.group(1).lower()
+            places[ph] = places.get(ph, 0) + 1
+
+    def rank(d: Dict[str, int]) -> List[List[Any]]:
+        return [[k, v] for k, v in sorted(d.items(), key=lambda kv: (-kv[1], kv[0])) if v >= 2][:top]
+
+    return {"names": rank(names), "places": rank(places)}
+
+
+def _enrich_chapters(chapters: List[Dict[str, Any]], segments: List[Dict[str, Any]],
+                     target_minutes: Optional[float]) -> None:
+    """Per chapter: segment/word counts, source and estimated screen seconds, name index and (if a target length
+    is given) a time budget proportional to the chapter's estimated screen time."""
+    by_ch: Dict[str, List[Dict[str, Any]]] = {}
+    for seg in segments:
+        by_ch.setdefault(seg["chapter_id"], []).append(seg)
+    total_est = sum(seg_est_s(s) for s in segments) or 1.0
+    for ch in chapters:
+        segs = by_ch.get(ch["chapter_id"], [])
+        est = sum(seg_est_s(s) for s in segs)
+        ch["segments"] = len(segs)
+        ch["words"] = sum(_words(s["text"]) for s in segs if s["kind"] == "text")
+        ch["source_s"] = round(float(ch["end_s"]) - float(ch["start_s"]), 1)
+        ch["est_s"] = round(est, 1)
+        ch["name_index"] = name_index(segs)
+        if target_minutes:
+            ch["budget_s"] = round(float(target_minutes) * 60.0 * est / total_est, 1)
+
+
+def chapter_summary_lines(chapters: List[Dict[str, Any]]) -> List[str]:
+    out = []
+    for c in chapters:
+        names = ", ".join(n for n, _ in c.get("name_index", {}).get("names", [])[:5]) or "-"
+        bud = f" budget {c['budget_s']:.0f}s" if c.get("budget_s") is not None else ""
+        out.append(f"{c['chapter_id']} [{_fmt_t(c['start_s'])}-{_fmt_t(c['end_s'])}] {c.get('title') or ''}: "
+                   f"{c['segments']} seg, {c['words']} w, est {c['est_s']:.0f}s{bud}; names: {names}")
+    return out
+
+
+def _write_chapter_files(pdir: Path, chapters: List[Dict[str, Any]], segments: List[Dict[str, Any]],
+                         target_minutes: Optional[float]) -> None:
+    """One compact file per chapter (id, time, text only) so no agent ever opens the whole source."""
+    cdir = pdir / "chapters"
+    cdir.mkdir(parents=True, exist_ok=True)
+    glob_idx = name_index(segments, 16)
+    glob_names = ", ".join(f"{n} x{k}" for n, k in glob_idx["names"]) or "-"
+    glob_places = ", ".join(f"{n} x{k}" for n, k in glob_idx["places"]) or "-"
+    for ch in chapters:
+        segs = [s for s in segments if s["chapter_id"] == ch["chapter_id"]]
+        idx = ch.get("name_index", {})
+        budget = (f", TIME BUDGET {ch['budget_s']:.0f} s (film target {target_minutes:g} min)"
+                  if ch.get("budget_s") is not None and target_minutes else "")
+        lines = [
+            f"# {ch['chapter_id']} \"{ch.get('title') or ''}\" [{_fmt_t(ch['start_s'])}-{_fmt_t(ch['end_s'])}]",
+            f"segments {ch['segments']}, words {ch['words']}, estimated screen time {ch['est_s']:.0f} s{budget}",
+            "chapter names: " + (", ".join(f"{n} x{k}" for n, k in idx.get("names", [])) or "-"),
+            "chapter places: " + (", ".join(f"{n} x{k}" for n, k in idx.get("places", [])) or "-"),
+            "film names: " + glob_names,
+            "film places: " + glob_places,
+            "(`>>` = new speaker turn; SOUND = sound note)",
+            "```",
+            *[_seg_line(s) for s in segs],
+            "```",
+        ]
+        (cdir / f"{ch['chapter_id']}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+_CONDENSE_RULES = """\
+Rules
+1. Choose which segment ids to KEEP. You never edit, merge or reword text: a segment is kept whole or dropped whole.
+2. Keep the estimated screen time of the kept segments within +-10% of the TIME BUDGET (est = words / 2.4 s,
+   min 1.2 s per text segment; the sum of your kept segments is what counts).
+3. Keep cause and effect: every kept payoff keeps its setup; drop repetition, recaps, filler, asides and the
+   viewer-address ("subscribe", "comment below"). Source order is implicit (ids ascend).
+4. Keep the lines that carry the turn of each scene, and the chapter's first and last beat of action.
+5. No line with a slur or a race word survives; if it carried plot, say so in story_cost.
+6. `story_cost`: plot facts that the cut removes (short strings); `[]` if none.
+"""
+
+
+def _write_condense_tasks(pdir: Path, chapters: List[Dict[str, Any]], target_minutes: float) -> None:
+    tdir = pdir / "tasks"
+    tdir.mkdir(parents=True, exist_ok=True)
+    for ch in chapters:
+        ans = pdir / "answers" / f"condense_{ch['chapter_id']}.json"
+        cfile = pdir / "chapters" / f"{ch['chapter_id']}.md"
+        body = [
+            f"# Condense task: {ch['chapter_id']} \"{ch.get('title') or ''}\"",
+            "",
+            f"Read ONLY `{cfile.as_posix()}` (one chapter; do not open the full source or other chapters).",
+            "Then write ONE JSON object",
+            f"`{{\"chapter_id\": \"{ch['chapter_id']}\", \"keep\": [\"L0001\", ...], \"story_cost\": [...]}}` to",
+            f"`{ans.as_posix()}` (UTF-8, nothing else in the file). Do not write any other file.",
+            "",
+            f"TIME BUDGET for this chapter: {ch.get('budget_s', ch['est_s']):.0f} s of screen time "
+            f"(film target {target_minutes:g} min; this chapter's uncut estimate {ch['est_s']:.0f} s).",
+            "",
+            _CONDENSE_RULES,
+        ]
+        (tdir / f"condense_{ch['chapter_id']}_task.md").write_text("\n".join(body) + "\n", encoding="utf-8")
+
+
+def apply_condense(project_dir: Path, tolerance: float = 0.25) -> Dict[str, Any]:
+    """Read `answers/condense_<CH>.json`, keep only the chosen segments and rebuild the bible + chunk tasks.
+
+    A chapter whose answer is missing or invalid is listed in `rerun` and nothing is changed. Kept ids are stable
+    (`finish` coverage then works on the kept segments only). The full list stays in `segments_full.json`."""
+    project_dir = Path(project_dir).resolve()
+    pdir = preprod_dir(project_dir)
+    man = _read_json(_manifest_path(project_dir))
+    if not man.get("target_minutes"):
+        raise ValueError("prepare was run without --target-minutes: nothing to condense")
+    full_path = pdir / "segments_full.json"
+    segments = _read_json(full_path if full_path.is_file() else pdir / "segments.json")
+    by_ch: Dict[str, List[Dict[str, Any]]] = {}
+    for seg in segments:
+        by_ch.setdefault(seg["chapter_id"], []).append(seg)
+    rerun: List[str] = []
+    errors: Dict[str, List[str]] = {}
+    keep_all: set = set()
+    rows: List[Dict[str, Any]] = []
+    costs: Dict[str, Any] = {}
+    for ch in man["chapters"]:
+        cid = ch["chapter_id"]
+        ans, err = _load_answer(pdir / "answers" / f"condense_{cid}.json")
+        if err:
+            rerun.append(cid)
+            errors[cid] = [err]
+            continue
+        ids = {s["id"] for s in by_ch.get(cid, [])}
+        keep = ans.get("keep") if isinstance(ans, dict) else None
+        bad: List[str] = []
+        if not isinstance(keep, list) or not keep or not all(isinstance(k, str) for k in keep):
+            bad.append("`keep` must be a non-empty list of segment ids")
+        else:
+            unknown = [k for k in keep if k not in ids]
+            if unknown:
+                bad.append(f"ids not in this chapter: {unknown[:5]}")
+            if len(set(keep)) != len(keep):
+                bad.append("duplicate ids in keep")
+        if bad:
+            rerun.append(cid)
+            errors[cid] = bad
+            continue
+        keep_set = set(keep)
+        kept_est = sum(seg_est_s(s) for s in by_ch[cid] if s["id"] in keep_set)
+        budget = float(ch.get("budget_s") or ch["est_s"])
+        off = (kept_est - budget) / budget if budget else 0.0
+        rows.append({"chapter_id": cid, "budget_s": round(budget, 1), "kept_est_s": round(kept_est, 1),
+                     "off_pct": round(100 * off, 1), "kept": len(keep), "of": len(ids),
+                     "within_tolerance": abs(off) <= tolerance})
+        costs[cid] = (ans.get("story_cost") if isinstance(ans, dict) else None) or []
+        keep_all.update(keep)
+    if rerun:
+        return {"ok": False, "rerun": rerun, "errors": errors}
+    if not full_path.is_file():
+        _write_json(full_path, segments)
+    kept = [s for s in segments if s["id"] in keep_all]
+    answers = pdir / "answers"
+    old_answers = [p for p in list(answers.glob("chunk_*.json")) + [answers / "bible.json"] if p.is_file()]
+    if old_answers:
+        stale = pdir / f"answers_stale_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        stale.mkdir()
+        for p in old_answers:
+            shutil.move(str(p), str(stale / p.name))
+    chunks, bible_task = _materialize(project_dir, pdir, kept, man["chapters"], int(man["chunk_segments"]),
+                                      man["title"])
+    man["chunks"] = chunks
+    man["bible"] = {"task": str(bible_task), "answer": str(answers / "bible.json")}
+    man["segments_total"] = len(kept)
+    man["segments_text"] = sum(1 for s in kept if s["kind"] == "text")
+    man["words_total"] = sum(_words(s["text"]) for s in kept if s["kind"] == "text")
+    man["condensed"] = True
+    total_est = sum(seg_est_s(s) for s in kept)
+    report = {"ok": True, "rerun": [], "target_s": float(man["target_minutes"]) * 60.0,
+              "kept_est_s": round(total_est, 1), "chapters": rows, "story_cost": costs,
+              "off_tolerance": [r["chapter_id"] for r in rows if not r["within_tolerance"]],
+              "segments_kept": len(kept), "segments_full": len(segments), "chunks": len(chunks)}
+    man["condense"] = {k: report[k] for k in ("target_s", "kept_est_s", "off_tolerance", "segments_kept",
+                                              "segments_full")}
+    _write_json(_manifest_path(project_dir), man)
+    _write_json(pdir / "condense_report.json", report)
+    return report
 
 
 # ------------------------------------------------------------------------------------------------ validate

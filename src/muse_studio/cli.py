@@ -506,11 +506,32 @@ def cmd_preprod(args) -> int:
         project_dir.mkdir(parents=True, exist_ok=True)
         man = pp.prepare(project_dir, Path(args.srt).resolve(),
                          chapters_path=Path(args.chapters).resolve() if args.chapters else None,
-                         chunk_segments=int(args.chunk_segments), title=args.title)
+                         chunk_segments=int(args.chunk_segments), title=args.title,
+                         target_minutes=args.target_minutes)
         print(f"[+] preprod prepare: {man['segments_total']} segments, {man['words_total']} words, "
-              f"{len(man['chunks'])} chunks in {man['prepare_s']} s")
+              f"{len(man['chunks'])} chunks, {len(man['chapters'])} chapters in {man['prepare_s']} s")
+        for line in pp.chapter_summary_lines(man["chapters"]):
+            print(f"    {line}")
+        print(f"    chapter files: {pp.preprod_dir(project_dir) / 'chapters'}")
+        if args.target_minutes:
+            print(f"    condense tasks (one per chapter): {pp.preprod_dir(project_dir) / 'tasks'}/condense_*_task.md; "
+                  f"then `preprod condense-apply`")
         print(f"    bible task : {man['bible']['task']}")
         print(f"    chunk tasks: {pp.preprod_dir(project_dir) / 'tasks'} (answers -> {pp.preprod_dir(project_dir) / 'answers'})")
+        return 0
+    if args.preprod_cmd == "condense-apply":
+        rep = pp.apply_condense(project_dir, tolerance=float(args.tolerance))
+        if not rep["ok"]:
+            print(f"[!] preprod condense-apply: re-run only {', '.join(rep['rerun'])}")
+            for cid, errs in rep["errors"].items():
+                print(f"    {cid}: {errs[0]}")
+            return 3
+        print(f"[+] preprod condense-apply: kept {rep['segments_kept']}/{rep['segments_full']} segments, "
+              f"est {rep['kept_est_s']:.0f} s vs target {rep['target_s']:.0f} s; {rep['chunks']} chunks")
+        for r in rep["chapters"]:
+            flag = "" if r["within_tolerance"] else "  <-- off budget"
+            print(f"    {r['chapter_id']}: kept {r['kept']}/{r['of']}, {r['kept_est_s']:.0f} s "
+                  f"(budget {r['budget_s']:.0f} s, {r['off_pct']:+.0f}%){flag}")
         return 0
     if args.preprod_cmd == "status":
         st = pp.status(project_dir)
@@ -1576,6 +1597,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre_prep.add_argument("--chapters", default=None)
     p_pre_prep.add_argument("--chunk-segments", type=int, default=30)
     p_pre_prep.add_argument("--title", default=None)
+    p_pre_prep.add_argument("--target-minutes", type=float, default=None,
+                            help="Film length to condense to: writes a per-chapter time budget and condense tasks")
+    p_pre_cond = pre_sub.add_parser("condense-apply", help="Keep only the segments the condense answers chose")
+    p_pre_cond.add_argument("project_dir")
+    p_pre_cond.add_argument("--tolerance", type=float, default=0.25,
+                            help="Flag a chapter whose kept time is off budget by more than this fraction")
     p_pre_fin = pre_sub.add_parser("finish")
     p_pre_fin.add_argument("project_dir")
     p_pre_fin.add_argument("--audio-mode", default="native_drama", choices=["native_drama", "hybrid_narrated"])
@@ -1584,7 +1611,7 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Overwrite a beats.json / story_bible.json that preprod did not write")
     p_pre_st = pre_sub.add_parser("status")
     p_pre_st.add_argument("project_dir")
-    for _p in (p_pre_prep, p_pre_fin, p_pre_st):
+    for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st):
         _p.set_defaults(func=cmd_preprod)
 
     p_norm = sub.add_parser("normalize-srt")
