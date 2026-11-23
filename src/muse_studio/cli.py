@@ -495,6 +495,45 @@ def cmd_normalize_srt(args) -> int:
     return 0
 
 
+def _cmd_preprod_review(project_dir: Path, args) -> int:
+    """Review gate after `preprod finish`: prepares lens tasks (exit 2), then applies one fix round (exit 0 / 6)."""
+    try:
+        from .core import preprod_review as rv
+        from .core import preprod as pp
+    except ImportError:  # pragma: no cover
+        from core import preprod_review as rv
+        from core import preprod as pp
+    fa = {}
+    rep_path = project_dir / "preprod_report.json"
+    if rep_path.is_file():
+        fa = (json.loads(rep_path.read_text(encoding="utf-8")).get("finish_args") or {})
+    audio_mode = args.audio_mode or fa.get("audio_mode") or "native_drama"
+    cutaways = args.cinematic_cutaways or bool(fa.get("cinematic_cutaways"))
+    state = rv.review_dir(project_dir) / "review_state.json"
+    if not args.code_only and (args.prepare or not state.is_file()):
+        plan = rv.review_prepare(project_dir)
+        print(f"[i] preprod review: wrote {len(plan['plan'])} lens tasks for {len(plan['chapters'])} chapters; "
+              f"{len(plan['code_findings'])} code findings so far")
+        print("    run one subagent per task (parallel), each writes only its answer file, then re-run `preprod review`")
+        print(f"    tasks: {rv.review_dir(project_dir)}")
+        return rv.EXIT_REVIEW_WAITING
+    code, rep = rv.review_gate(project_dir, audio_mode=audio_mode, cinematic_cutaways=cutaways,
+                               code_only=args.code_only)
+    la = rep.get("lens_answers") or {}
+    if code in (2, 3):
+        print(f"[!] preprod review exit {code}: missing {la.get('missing', [])[:10]} "
+              f"rejected {list((la.get('rejected') or {}).items())[:3]}")
+    else:
+        s = rep["summary"]
+        tag = "[!]" if code else "[+]"
+        print(f"{tag} preprod review exit {code}: HARD {s['hard']} (open {s['hard_open']}, fixed {s['hard_fixed']}), "
+              f"WARN {s['warn']}; classes {s['hard_by_class']}; review {rep['phases_s']['review_total']} s")
+        if code:
+            print("    keyframes are BLOCKED until the open HARD findings are fixed (see PREPROD_REVIEW.md)")
+    print(f"    report: {project_dir / 'PREPROD_REVIEW.md'}")
+    return code
+
+
 def cmd_preprod(args) -> int:
     """Fast pre-production: prepare tasks -> (LLM fan-out) -> finish. Prints a short summary only."""
     try:
@@ -533,6 +572,24 @@ def cmd_preprod(args) -> int:
             print(f"    {r['chapter_id']}: kept {r['kept']}/{r['of']}, {r['kept_est_s']:.0f} s "
                   f"(budget {r['budget_s']:.0f} s, {r['off_pct']:+.0f}%){flag}")
         return 0
+    if args.preprod_cmd == "waves":
+        try:
+            cp = pp.plan_waves(project_dir, args.stage, args.wave_size, limit_hit=args.limit_hit)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[!] preprod waves: {exc}")
+            return 2
+        print(f"[i] preprod waves ({cp['stage']}, wave size {cp['wave_size']}): done {len(cp['done'])}, "
+              f"pending {len(cp['pending'])}, waves left {len(cp['waves'])}; checkpoint {pp.preprod_dir(project_dir) / 'checkpoint.json'}")
+        if cp.get("usage_limit"):
+            print(f"    usage limit hit at {cp['usage_limit']['hit_at']}: wait for the reset, then re-run this command")
+        nxt = cp["next_wave"]
+        if nxt:
+            print(f"    next wave {nxt['wave']}: {', '.join(nxt['units'])} (start only these agents, then re-run `preprod waves`)")
+            for t in nxt["tasks"]:
+                print(f"      task {t['task']}")
+            return 1
+        print("    nothing pending for this stage")
+        return 0
     if args.preprod_cmd == "status":
         st = pp.status(project_dir)
         counts: Dict[str, int] = {}
@@ -544,6 +601,8 @@ def cmd_preprod(args) -> int:
             if row["state"] != "answered":
                 print(f"    {row['task']}: {row['state']} {('- ' + row['errors'][0]) if row['errors'] else ''}")
         return 0
+    if args.preprod_cmd == "review":
+        return _cmd_preprod_review(project_dir, args)
     code, rep = pp.finish(project_dir, audio_mode=args.audio_mode, cinematic_cutaways=args.cinematic_cutaways,
                           force=args.force)
     val = rep.get("validation", {})
@@ -1611,7 +1670,19 @@ def build_parser() -> argparse.ArgumentParser:
                            help="Overwrite a beats.json / story_bible.json that preprod did not write")
     p_pre_st = pre_sub.add_parser("status")
     p_pre_st.add_argument("project_dir")
-    for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st):
+    p_pre_wv = pre_sub.add_parser("waves", help="Resumable agent batching: bible, 1 probe, then waves; writes checkpoint.json")
+    p_pre_wv.add_argument("project_dir")
+    p_pre_wv.add_argument("--stage", default="chunks", choices=["chunks", "condense", "review"])
+    p_pre_wv.add_argument("--wave-size", type=int, default=4, help="Agents per wave (3-4 keeps the shared usage limit safe)")
+    p_pre_wv.add_argument("--limit-hit", default=None, metavar="MSG",
+                          help="Record that the previous wave stopped on a usage-limit error (the error text)")
+    p_pre_rv = pre_sub.add_parser("review", help="Review gate after finish: continuity / story flow / generability")
+    p_pre_rv.add_argument("project_dir")
+    p_pre_rv.add_argument("--audio-mode", default=None, choices=["native_drama", "hybrid_narrated"])
+    p_pre_rv.add_argument("--cinematic-cutaways", action="store_true")
+    p_pre_rv.add_argument("--prepare", action="store_true", help="Rewrite the lens tasks (after a new finish)")
+    p_pre_rv.add_argument("--code-only", action="store_true", help="Deterministic checks only, no lens answers")
+    for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st, p_pre_wv, p_pre_rv):
         _p.set_defaults(func=cmd_preprod)
 
     p_norm = sub.add_parser("normalize-srt")

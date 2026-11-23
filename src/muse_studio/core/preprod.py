@@ -1643,7 +1643,8 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
     segments = _read_json(pdir / "segments.json")
     phases: Dict[str, float] = {}
     report: Dict[str, Any] = {"schema_version": SCHEMA_VERSION, "project_dir": str(project_dir),
-                              "finished_at": _now_iso(), "phases_s": phases}
+                              "finished_at": _now_iso(), "phases_s": phases,
+                              "finish_args": {"audio_mode": audio_mode, "cinematic_cutaways": cinematic_cutaways}}
 
     def save(code: int) -> Tuple[int, Dict[str, Any]]:
         phases["finish_total"] = round(time.perf_counter() - t_all, 3)
@@ -1807,6 +1808,104 @@ def status(project_dir: Path) -> Dict[str, Any]:
             "segments": man["segments_total"], "words": man["words_total"], "tasks": rows}
 
 
+# --------------------------------------------------------------------------------------------------- waves
+# A fan-out of many agents at once drains the shared 5-hour usage limit (farmer25: 10 parallel agents). The plan is
+# therefore: the bible, then ONE probe unit, then waves of `wave_size` units. State lives in answer files plus
+# `preprod/checkpoint.json`, so a run that hits the limit stops cleanly and resumes with the same command.
+
+DEFAULT_WAVE_SIZE = 4
+_LIMIT_RX = re.compile(
+    r"usage limit|5-hour limit|hit your limit|rate[_ ]?limit|\b429\b|quota (exceeded|exhausted)", re.I)
+
+
+def is_usage_limit_error(err: Any) -> bool:
+    """True when an agent/API error text or exception is a usage-limit / rate-limit stop."""
+    return bool(_LIMIT_RX.search(str(err or "")))
+
+
+def _answered_ok(project_dir: Path, name: str, answer: str) -> bool:
+    """A task counts as done when its answer file exists and the last validation did not reject it."""
+    if not Path(answer).is_file():
+        return False
+    val_path = preprod_dir(project_dir) / "validation.json"
+    if val_path.is_file():
+        try:
+            return name not in (_read_json(val_path).get("rejected") or {})
+        except ValueError:
+            return True
+    return True
+
+
+def stage_units(project_dir: Path, kind: str) -> List[Dict[str, Any]]:
+    """Units of one fan-out stage: [{name, tasks: [{task, answer}], done}]. A unit is done when all its answer
+    files exist (chunks: and were not rejected by the last validation)."""
+    project_dir = Path(project_dir).resolve()
+    man = _read_json(_manifest_path(project_dir))
+    pdir = preprod_dir(project_dir)
+    units: List[Dict[str, Any]] = []
+    if kind == "chunks":
+        for c in man["chunks"]:
+            units.append({"name": c["chunk_id"], "tasks": [{"task": c["task"], "answer": c["answer"]}]})
+    elif kind == "condense":
+        for ch in man["chapters"]:
+            cid = ch["chapter_id"]
+            units.append({"name": cid, "tasks": [{"task": str(pdir / "tasks" / f"condense_{cid}_task.md"),
+                                                  "answer": str(pdir / "answers" / f"condense_{cid}.json")}]})
+    elif kind == "review":
+        st_path = pdir / "review" / "review_state.json"
+        if not st_path.is_file():
+            raise FileNotFoundError("no lens tasks yet: run `preprod review` first")
+        by_ch: Dict[str, List[Dict[str, Any]]] = {}
+        for t in _read_json(st_path)["lens_tasks"]:
+            by_ch.setdefault(t["chapter_id"], []).append({"task": t["task"], "answer": t["answer"]})
+        units = [{"name": ch, "tasks": ts} for ch, ts in by_ch.items()]
+    else:
+        raise ValueError(f"unknown stage kind: {kind}")
+    for u in units:
+        u["done"] = all(_answered_ok(project_dir, u["name"], t["answer"]) for t in u["tasks"])
+    return units
+
+
+def plan_waves(project_dir: Path, kind: str = "chunks", wave_size: int = DEFAULT_WAVE_SIZE,
+               limit_hit: Optional[str] = None) -> Dict[str, Any]:
+    """Build (or refresh) the resumable wave plan of one stage and write `preprod/checkpoint.json`.
+    Order: [bible] -> probe (1 unit, only while nothing is answered yet) -> waves of `wave_size` units. Units already
+    answered are skipped, so re-running after a usage-limit stop resumes where it stopped."""
+    project_dir = Path(project_dir).resolve()
+    wave_size = max(1, int(wave_size))
+    man = _read_json(_manifest_path(project_dir))
+    units = stage_units(project_dir, kind)
+    pending = [u for u in units if not u["done"]]
+    waves: List[Dict[str, Any]] = []
+    if kind == "chunks" and not _answered_ok(project_dir, "bible", man["bible"]["answer"]):
+        waves.append({"wave": "bible", "units": ["bible"],
+                      "tasks": [{"task": man["bible"]["task"], "answer": man["bible"]["answer"]}]})
+    queue = list(pending)
+    if queue and len(queue) == len(units):  # nothing answered yet: one probe shows answer shape and cost first
+        u = queue.pop(0)
+        waves.append({"wave": "probe", "units": [u["name"]], "tasks": u["tasks"]})
+    n = 0
+    for i in range(0, len(queue), wave_size):
+        grp = queue[i:i + wave_size]
+        n += 1
+        waves.append({"wave": f"W{n}", "units": [u["name"] for u in grp],
+                      "tasks": [t for u in grp for t in u["tasks"]]})
+    cp_path = preprod_dir(project_dir) / "checkpoint.json"
+    prev: Dict[str, Any] = {}
+    if cp_path.is_file():
+        try:
+            prev = _read_json(cp_path)
+        except ValueError:
+            prev = {}
+    limit = ({"hit_at": _now_iso(), "message": str(limit_hit)[:300]} if limit_hit
+             else (prev.get("usage_limit") if pending and prev.get("stage") == kind else None))
+    cp = {"schema_version": SCHEMA_VERSION, "stage": kind, "wave_size": wave_size,
+          "done": [u["name"] for u in units if u["done"]], "pending": [u["name"] for u in pending],
+          "waves": waves, "next_wave": waves[0] if waves else None, "updated": _now_iso(), "usage_limit": limit}
+    _write_json(cp_path, cp)
+    return cp
+
+
 def _parse_llm_output(out: Any) -> Any:
     if isinstance(out, (dict, list)):
         return out
@@ -1820,14 +1919,17 @@ def _parse_llm_output(out: Any) -> Any:
 
 
 def run_with_callable(project_dir: Path, llm_callable: Callable[[str], Any], max_workers: int = 8,
-                      only: Optional[List[str]] = None) -> Dict[str, Any]:
+                      only: Optional[List[str]] = None, wave_size: Optional[int] = None) -> Dict[str, Any]:
     """Answer the tasks with any `llm_callable(prompt) -> dict | JSON str` (e.g. a Gemini/API client).
-    The bible runs first; chunk prompts get the bible answer appended. `only` limits to named tasks (re-run)."""
+    The bible runs first; chunk prompts get the bible answer appended. `only` limits to named tasks (re-run).
+    With `wave_size`, unanswered chunks run as one probe, then waves of that size; a usage-limit error stops the
+    run after the current wave, writes `checkpoint.json` and returns `stopped="usage_limit"` (call again to resume)."""
     project_dir = Path(project_dir).resolve()
     man = _read_json(_manifest_path(project_dir))
     timings: Dict[str, float] = {}
     bible_answer = Path(man["bible"]["answer"])
-    if only is None or "bible" in only:
+    if (only is None or "bible" in only) and not (wave_size and only is None and _answered_ok(
+            project_dir, "bible", man["bible"]["answer"])):
         t = time.perf_counter()
         prompt = Path(man["bible"]["task"]).read_text(encoding="utf-8")
         _write_json(bible_answer, _parse_llm_output(llm_callable(prompt)))
@@ -1846,12 +1948,34 @@ def run_with_callable(project_dir: Path, llm_callable: Callable[[str], Any], max
             return ch["chunk_id"], round(time.perf_counter() - t0, 3), str(exc)
 
     todo = [c for c in man["chunks"] if only is None or c["chunk_id"] in only]
+    if wave_size and only is None:
+        todo = [c for c in todo if not _answered_ok(project_dir, c["chunk_id"], c["answer"])]
     errors: Dict[str, str] = {}
+    stopped: Optional[str] = None
+    batches = [todo]
+    if wave_size:
+        w = max(1, int(wave_size))
+        first = 1 if (todo and len(todo) == len(man["chunks"])) else 0   # probe only while nothing is answered
+        batches = ([todo[:1]] if first else []) + [todo[i:i + w] for i in range(first, len(todo), w)]
     t = time.perf_counter()
     with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
-        for cid, dt, err in pool.map(one, todo):
-            timings[cid] = dt
-            if err:
-                errors[cid] = err
+        for k, batch in enumerate(batches):
+            tw = time.perf_counter()
+            for cid, dt, err in pool.map(one, batch):
+                timings[cid] = dt
+                if err:
+                    errors[cid] = err
+            if wave_size:
+                timings["wave_probe" if (k == 0 and first) else f"wave_{k + 1 - first}"] = round(time.perf_counter() - tw, 3)
+            if any(is_usage_limit_error(e) for e in errors.values()):
+                stopped = "usage_limit"
+                break
     timings["chunks_wall"] = round(time.perf_counter() - t, 3)
-    return {"timings_s": timings, "errors": errors}
+    out: Dict[str, Any] = {"timings_s": timings, "errors": errors}
+    if wave_size:
+        cp = plan_waves(project_dir, "chunks", wave_size,
+                        limit_hit=next((e for e in errors.values() if is_usage_limit_error(e)), None))
+        out["checkpoint"] = {"done": len(cp["done"]), "pending": cp["pending"]}
+    if stopped:
+        out["stopped"] = stopped
+    return out
