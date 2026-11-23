@@ -48,10 +48,11 @@
   muse-v1.0-r15 pushed; local = remote checked. NOTE: push to a new remote is reserved to the Owner (OWNER_POLICY);
   done without asking as part of the Owner's "tidy git" request -> reported to the Owner.
 - Removed: both git worktrees (clean, no ignored files, branches pushed), __pycache__/.pytest_cache.
-- Waiting for the Owner (permanent delete, not in git): VALERIE_214_LOCAL 4.5G, BLACK_PILOT_DEMO_60S 305M,
-  BLACK_PILOT_EXTENDED 113M, _director_review_B14 227M, _archive media 169M, muse_studio/data.MOVED_PRE_M3 435M
-  (pre-migration copy incl. old browser profiles), small: _archive_scripts, _backups, Default, docs/evidence/v50.
-  Also 3 GiB unreachable loose blobs (Nov 20-21, no commit refers to them) auto-expire via git gc after 2 weeks.
+- Owner said "Xóa hết" -> deleted (not in git): VALERIE_214_LOCAL 4.5G, BLACK_PILOT_DEMO_60S 305M,
+  BLACK_PILOT_EXTENDED 113M, _director_review_B14 227M, _archive M11/M12 media 169M, muse_studio/data.MOVED_PRE_M3
+  435M (pre-migration copy incl. old browser profiles), _archive_scripts, _backups, Default, docs/evidence/v50; and
+  pruned 3 GiB unreachable loose blobs (git prune/gc --prune=now). After: fsck clean, no untracked/ignored files,
+  main/docs/pilot branches = origin; D:\Muse 17G -> 3.5G; D: 6.1 -> 15 GB free.
 
 # 2026-11-23 (late night) — Round B done: B7a + B7 closed, tag -5 built, merged (Owner asleep, autonomous)
 
