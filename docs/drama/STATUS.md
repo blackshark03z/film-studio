@@ -1,3 +1,19 @@
+# 2026-11-23 — Old-folder delete, part 1 (Owner "Yes, delete"): runtime -5 and AFP-stable gone
+
+- Deleted: runtime tree `D:/film-work/_rt/studio-rt-20261123-5` (+ `.venv`, `.browsers`, manifest + sha256) via
+  `git worktree remove --force`; no process was running from it. `AFP-stable` (1.06 GB: `.venv` + docs; film data
+  had been moved): its 8 junctions removed one by one (`os.rmdir` on the junction), re-scan 0 reparse points, then
+  `git worktree remove --force`. Targets in `C:\Temp\afp_ntfs_offload\` intact; `D:\FilmStudio` junctions intact.
+- Saved first: `wt-muse-flight-pilot` dirty work -> `D:\_film_archive\wt-muse-flight-pilot-dirty-20261123\`
+  (`tracked-changes.patch` for edit.py/versions.py, HEAD, the 3 untracked docs).
+- Not deleted, held for a second Owner answer: a scan showed ~17 GB of data the delete question had not named:
+  `AI-Film-Pipeline\projects` 8.4 GB (old Flow / quality_v2 experiment projects), `wt-muse-flight-pilot\films`
+  6.6 GB (`film_woman_slapped_nurse` 6 GB, `demo_slapped_nurse_2min`, `film_flight_one_call`), `_research_pilots`
+  2.3 GB, `Flow-Claude-Clean-Profile` 0.5 GB (Flow login profile), `_archive`/`_exports`/`_imports`.
+  `_exports\CODEX_BRANCH_AUDIT_20261117` holds 7 junctions (2 into `C:\AFP-Fixtures-20261110`): remove them first.
+  The old `.git` still serves the Codex worktree `C:/Users/ADMIN/.codex/worktrees/muse-video-gateway/AFP-stable`
+  and two `D:/MAR/.mar/w/*` trees; deleting it breaks them.
+
 # 2026-11-23 — P1 prep: adapted SRT saved to `final\`; stills route = S5 lane kind; 2 executor cards proposed
 
 - Goal: start P1 farmer 2-min demo (step 3 of the coordinator handoff).
