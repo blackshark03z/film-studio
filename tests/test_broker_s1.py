@@ -276,6 +276,83 @@ def test_a_stale_or_low_probe_is_refused_with_a_reprobe_request(tmp_path):
     assert broker.admit(req("k", 1.0, unit="muse_requests", provider="muse", now=now))["ok"]
 
 
+def test_bonus_tokens_keep_a_low_weekly_account_usable(tmp_path):
+    broker = Broker(tmp_path / "pool.sqlite3", cooldown_s=0.0, **NO_CAPS)
+    broker.register_account("m1", provider="muse", quota_mode="probed", probe_max_age_s=3600, reserve_pct=10)
+    now = 100_000.0
+    broker.record_probe("m1", 8.0, bonus_remaining_pct=100.0, probed_at=now)
+    assert broker.accounts_view(now=now)[0]["quota"]["bonus_remaining_pct"] == 100.0
+    out = broker.admit(req("k", 1.0, unit="muse_requests", provider="muse", now=now))
+    assert out["ok"]
+    broker.finish_child("k", lease_token=out["lease"]["lease_token"], child_key="k#0", outcome="PASSED", spent=1.0)
+    for bonus in (0.0, None):   # no bonus left, or a probe that does not know the bonus: the reserve applies again
+        broker.record_probe("m1", 8.0, bonus_remaining_pct=bonus, probed_at=now)
+        low = broker.admit(req("k2", 1.0, unit="muse_requests", provider="muse", now=now))
+        assert not low["ok"] and low["reprobe"] == ["m1"] and "no bonus tokens left" in low["reason"]
+    broker.record_probe("m1", 8.0, bonus_remaining_pct=100.0, probed_at=now)
+    broker.record_probe("m1", 8.0, probed_at=now)   # an unknown bonus clears the stored one
+    assert broker.accounts_view(now=now)[0]["quota"]["bonus_remaining_pct"] is None
+
+
+def test_record_probe_rejects_a_bonus_outside_0_100(tmp_path):
+    broker = Broker(tmp_path / "pool.sqlite3", **NO_CAPS)
+    broker.register_account("m1", provider="muse", quota_mode="probed")
+    for bad in (150.0, -1.0):
+        with pytest.raises(ValueError, match="bonus_remaining_pct"):
+            broker.record_probe("m1", 50.0, bonus_remaining_pct=bad)
+
+
+def _use(broker, key, amount, now, *, job_kind="video", **kw):
+    """Admit one child of ``amount`` on m1 and settle it as spent (the day's usage the cap counts)."""
+    out = broker.admit(req(key, amount, unit="muse_requests", provider="muse", job_kind=job_kind, now=now, **kw))
+    assert out["ok"], out
+    broker.finish_child(key, lease_token=out["lease"]["lease_token"], child_key=f"{key}#0", outcome="PASSED",
+                        spent=amount, now=now)
+
+
+def test_muse_daily_video_cap_counts_video_only(tmp_path):
+    broker = Broker(tmp_path / "pool.sqlite3", cooldown_s=0.0, **NO_CAPS)
+    broker.register_account("m1", provider="muse", quota_mode="probed", probe_max_age_s=3600)
+    now = 1_700_000_000.0
+    broker.record_probe("m1", 80.0, probed_at=now)
+    _use(broker, "stills1", 50.0, now, job_kind="stills")   # stills never count toward the video cap
+    _use(broker, "v1", 194.0, now)
+    quota = broker.accounts_view(now=now)[0]["quota"]
+    assert quota["video_today"] == 194.0 and quota["daily_video_cap"] == 200.0
+    batch = req("b", 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, unit="muse_requests", provider="muse", now=now)
+    assert broker.admit(batch)["ok"]   # 194 + 6 = 200 is within the cap
+    other = Broker(tmp_path / "pool2.sqlite3", cooldown_s=0.0, **NO_CAPS)
+    other.register_account("m1", provider="muse", quota_mode="probed", probe_max_age_s=3600)
+    other.record_probe("m1", 80.0, probed_at=now)
+    _use(other, "v1", 198.0, now)
+    over = other.admit(req("b", 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, unit="muse_requests", provider="muse", now=now))
+    assert not over["ok"] and "daily video cap" in over["reason"] and over["reprobe"] == []
+    assert other.admit(req("s", 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, unit="muse_requests", provider="muse",
+                           job_kind="stills", now=now))["ok"] is False   # 6 > 4 stills slots, not the video cap
+    assert other.admit(req("s2", 1.0, unit="muse_requests", provider="muse", job_kind="stills", now=now))["ok"]
+
+
+def test_an_explicit_daily_video_cap_overrides_the_default(tmp_path):
+    broker = Broker(tmp_path / "pool.sqlite3", cooldown_s=0.0, **NO_CAPS)
+    broker.register_account("m1", provider="muse", quota_mode="probed", probe_max_age_s=3600, daily_video_cap=10)
+    now = 1_700_000_000.0
+    broker.record_probe("m1", 80.0, probed_at=now)
+    _use(broker, "v1", 8.0, now)
+    assert broker.accounts_view(now=now)[0]["quota"]["daily_video_cap"] == 10.0
+    out = broker.admit(req("b", 1.0, 1.0, 1.0, unit="muse_requests", provider="muse", now=now))
+    assert not out["ok"] and "daily video cap: 8 used" in out["reason"] and "3 > 10" in out["reason"]
+    assert broker.admit(req("b2", 1.0, 1.0, unit="muse_requests", provider="muse", now=now))["ok"]
+
+
+def test_the_daily_video_cap_applies_in_constant_mode_too(tmp_path):
+    broker = Broker(tmp_path / "pool.sqlite3", cooldown_s=0.0, **NO_CAPS)
+    broker.register_account("m1", 1000.0, provider="muse", quota_unit="muse_requests", daily_video_cap=3)
+    now = 1_700_000_000.0
+    _use(broker, "v1", 2.0, now)
+    assert not broker.admit(req("b", 1.0, 1.0, unit="muse_requests", provider="muse", now=now))["ok"]
+    assert broker.admit(req("b2", 1.0, unit="muse_requests", provider="muse", now=now))["ok"]
+
+
 # ---- batches -----------------------------------------------------------------------------------------------------
 
 def test_an_ambiguous_child_keeps_the_account_held_until_settled(tmp_path):
@@ -493,7 +570,7 @@ def test_accounts_cli_lists_by_id_and_label_and_never_prints_a_profile(tmp_path)
     assert body["accounts"] == [{"account": "flow-1", "label": "Flow one", "provider": "flow", "state": "NEEDS_LOGIN",
                                  "film": "", "in_flight": "0/1", "job_kind": "video",
                                  "quota": {"mode": "constant", "unit": "credits", "remaining": 500.0,
-                                           "daily_quota": None},
+                                           "daily_quota": None, "video_today": 0.0, "daily_video_cap": None},
                                  "epoch": 1, "held_reason": "expired", "relogin_failures": 0}]
     code, out = cli("set-state", "--account", "flow-1", "--state", "BUSY", "--by", "agent:t", "--reason", "nope")
     assert code == 1 and "BUSY" in out
@@ -1259,3 +1336,17 @@ def test_only_an_explicit_sent_false_is_a_dry_run_and_a_broker_marker_needs_its_
     ledger = G._sent_receipts(package, "a", {})
     assert ledger["g_t1"]["result"] == "PENDING" and "g_t4" not in ledger
     assert G._receipt_sent(package, "g_t1") and not G._receipt_sent(package, "g_t4")
+
+
+def test_a_schema5_broker_gains_the_quota_columns_without_a_version_bump(tmp_path):
+    """Frozen runtime tags check the broker schema for equality: the bonus/video-cap columns are additive at v5."""
+    db = tmp_path / "pool.sqlite3"
+    Broker(db, **NO_CAPS)
+    with sqlite3.connect(db) as conn:   # a v5 database written before the columns existed
+        conn.execute("ALTER TABLE accounts DROP COLUMN bonus_remaining_pct")
+        conn.execute("ALTER TABLE accounts DROP COLUMN daily_video_cap")
+    Broker(db, **NO_CAPS)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+    assert {"bonus_remaining_pct", "daily_video_cap"} <= cols

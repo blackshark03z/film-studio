@@ -7,7 +7,7 @@ Muse production lanes: persistent per-lane account leases (one Antigravity chat 
   python -m muse_studio.lane renew  --lane L [--ttl-hours H]
   python -m muse_studio.lane close  --lane L
   python -m muse_studio.lane gc
-  python -m muse_studio.lane accounts --json   (probe: JSON list of account_id/status/weekly_remaining_pct/probed_at)
+  python -m muse_studio.lane accounts --json   (probe: JSON list of account_id/status/weekly_remaining_pct/bonus_remaining_pct/probed_at)
 
 Every subcommand prints ONE JSON object on stdout. Exit 0 on success; `open` exits 2 when no account is granted;
 exit 3 on a lane/project binding conflict (`LANE_ID_IN_USE`, `PROJECT_IN_USE`): a lane is bound to its project at
@@ -331,7 +331,7 @@ def cmd_close(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 # The probe's whole output contract (section 8): exactly these keys, nothing else (never cookies, emails, proxies).
-ACCOUNT_PROBE_FIELDS = ("account_id", "status", "weekly_remaining_pct", "probed_at")
+ACCOUNT_PROBE_FIELDS = ("account_id", "status", "weekly_remaining_pct", "bonus_remaining_pct", "probed_at")
 
 
 def cmd_accounts(args: argparse.Namespace) -> List[Dict[str, Any]]:
@@ -348,6 +348,7 @@ def cmd_accounts(args: argparse.Namespace) -> List[Dict[str, Any]]:
             "account_id": acc.get("id"),
             "status": acc.get("status"),
             "weekly_remaining_pct": usage.get("weekly_remaining_pct"),
+            "bonus_remaining_pct": usage.get("bonus_remaining_pct"),
             "probed_at": usage.get("checked_at"),
         })
     return sorted(out, key=lambda r: str(r["account_id"]))
@@ -402,7 +403,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc = sub.add_parser("gc", help="Drop expired leases")
     _add_registry_args(p_gc)
 
-    p_acc = sub.add_parser("accounts", help="Read-only probe: account_id, status, weekly_remaining_pct, probed_at")
+    p_acc = sub.add_parser("accounts", help="Read-only probe: account_id, status, weekly_remaining_pct, bonus_remaining_pct, probed_at")
     p_acc.add_argument("--json", action="store_true", help="Accepted for the contract; the output is always JSON")
     _add_accounts_args(p_acc)
     return parser

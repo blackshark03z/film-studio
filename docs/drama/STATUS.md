@@ -1,3 +1,21 @@
+# 2026-11-23 — Broker: Muse readiness counts bonus tokens + 200 video/day cap (Owner request)
+
+- Owner: readiness must check gifted bonus tokens, not only the weekly quota; real limit is 200 video shots per
+  account per day.
+- Decision: a probed Muse account below its weekly reserve is still usable while `bonus_remaining_pct > 0`
+  (NULL = unknown = old rule). Video leases are refused once `video_today + n > daily_video_cap` (default 200 for
+  muse, per-account override `accounts register --daily-video-cap`). Count = video reservations today (RESERVED
+  amount + SPENT spent).
+- Schema stays 5 on purpose: frozen runtime tags check `user_version == 5`, so the two new REAL columns
+  (`bonus_remaining_pct`, `daily_video_cap`) are added by `_ensure_quota_columns` on every open, no version bump.
+- CLI: `broker probe --bonus-remaining-pct`, lane `accounts` reports `bonus_remaining_pct` from `usage_info`.
+- Takes effect in the next runtime tag (-12); tag -11 lanes keep the old rule.
+- Readiness 2026-11-23 15:29 (snapshot): all 4 Muse accounts have 1B bonus (100%), 0-6 videos today.
+  acc_2d9dce62 (weekly 8%, resets Nov 25) is usable through bonus -> candidate 4th lane account. The 3 lane accounts
+  are held by quarantined leases (see P1 entry below), not by quota.
+- Tests: `PYTHONPATH=src python -m pytest -q -p no:cacheprovider tests/test_broker_s1.py
+  tests/test_broker_lane_contract.py tests/test_lease_exclusivity.py src/muse_studio/tests/test_b5_allocator.py`.
+
 # 2026-11-23 — P1 coordinator handoff (BLOCKED): all 3 lane accounts held after video waves timed out
 
 - Goal: P1 farmer 2-min demo (`projects/p1_farmer_demo`, native_drama, 23 shots) through the tag lane to an
