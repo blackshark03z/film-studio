@@ -465,7 +465,8 @@ class HeadlessMuseClient:
                 # 1. Đính kèm file handoff ZIP
                 file_input = page.locator('input[type="file"]').first
                 await file_input.set_input_files(str(handoff_zip.resolve()))
-                await asyncio.sleep(2.0)
+                # Let the upload finish before the message goes out: 2 s plus ~1 s per MB, capped at 60 s.
+                await asyncio.sleep(min(60.0, 2.0 + handoff_zip.stat().st_size / 1_000_000))
 
                 # 2. Nhập relay message & gửi
                 box = page.locator('textarea[placeholder*="Message" i], textarea').first

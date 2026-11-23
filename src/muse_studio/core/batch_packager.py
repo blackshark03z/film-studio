@@ -25,6 +25,33 @@ T0_TARGET_SIZES: Dict[str, Tuple[int, int]] = {"16:9": (1280, 720), "9:16": (720
 T0_MAX_ASPECT_DEVIATION = 0.01
 # 8-bit modes only: Pillow's convert("RGB") clamps 16-bit/float data instead of scaling it.
 T0_ACCEPTED_MODES = {"RGB", "RGBA", "L", "LA", "P", "PA"}
+# Keyframe reference images are re-encoded above this size: handoffs of ~30 MB (12 refs of ~2.7 MB PNG) never
+# returned a result on Muse (P1 k1-k3, kv1-kv3, 2026-11-23) while <= 8 MB handoffs did. A reference only anchors
+# identity / set, so a 1536 px JPEG keeps what the model uses.
+REF_MAX_BYTES = 1_000_000
+REF_MAX_SIDE = 1536
+REF_JPEG_QUALITY = 90
+
+
+def _shrink_reference(path: Path) -> Tuple[bytes, str]:
+    """Return (bytes, suffix) to ship for one keyframe reference: as-is when small, else a <= REF_MAX_SIDE JPEG."""
+    path = Path(path)
+    raw = path.read_bytes()
+    suffix = path.suffix or ".png"
+    if len(raw) <= REF_MAX_BYTES:
+        return raw, suffix
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            im = ImageOps.exif_transpose(im)
+            if im.mode != "RGB":
+                im = im.convert("RGB")
+            im.thumbnail((REF_MAX_SIDE, REF_MAX_SIDE), Image.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=REF_JPEG_QUALITY, optimize=True)
+    except Exception:
+        return raw, suffix
+    out = buf.getvalue()
+    return (out, ".jpg") if len(out) < len(raw) else (raw, suffix)
 
 
 def normalize_first_frame(image_path: Path, aspect_ratio: str) -> Tuple[bytes, Dict[str, Any]]:
@@ -390,11 +417,11 @@ class BatchPackager:
                     rp = Path(r_path)
                     if not rp.exists():
                         raise FileNotFoundError(f"Không tìm thấy ảnh tham chiếu keyframe: {rp}")
-                    rb = rp.read_bytes()
-                    arc_ref = f"{folder}/refs/ref_{r_idx:02d}{rp.suffix or '.png'}"
+                    rb, suffix = _shrink_reference(rp)
+                    arc_ref = f"{folder}/refs/ref_{r_idx:02d}{suffix}"
                     zf.writestr(arc_ref, rb)
                     ref_entries.append({
-                        "path": f"refs/ref_{r_idx:02d}{rp.suffix or '.png'}",
+                        "path": f"refs/ref_{r_idx:02d}{suffix}",
                         "sha256": compute_sha256(rb)
                     })
 
