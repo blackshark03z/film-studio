@@ -253,14 +253,20 @@ def task_dialog_evidence(dialog: Optional[Dict[str, Any]], batch_id: str) -> Dic
     """Evidence from one open task dialog: whether it names the batch (the identity check) and whether it proves a
     Muse-side failure. Only a FINISHED task can: badge "Error" (reason from its status line / summary, else
     "task_error"), or badge "Complete" whose status line or summary says the handoff was missing / nothing was
-    rendered and reports no success anywhere in the whole summary (a retry, a packaged result:
-    `_TASK_SUCCESS_CUES`); a cut-off summary is inconclusive. A running task, an unknown badge, a failed step later superseded by success, and marker words inside
-    the step bodies (e.g. a quoted `|| echo "NOT FOUND in user/files"` command) never count."""
+    rendered. Either way the status line and the whole summary must report no success (a retry, a packaged result:
+    `_TASK_SUCCESS_CUES`), the summary must not be cut off, and the dialog must name no other batch (another
+    12-hex batch id or another `<id>_handoff/_result.zip`): the failure must be attributable to this batch.
+    A running task, an unknown badge, a failed step later superseded by success, and marker words inside the step
+    bodies (e.g. a quoted `|| echo "NOT FOUND in user/files"` command) never count."""
     import re
     d = dialog or {}
     text = str(d.get("text") or "")
     named = bool(batch_id) and re.search(
         r"(?<![0-9a-zA-Z])" + re.escape(batch_id) + r"(?![0-9a-zA-Z])", text) is not None
+    bid = str(batch_id or "").lower()
+    others = sorted({t for t in re.findall(r"(?<![0-9a-z])([0-9a-f]{12})(?![0-9a-z])", text.lower()) if t != bid}
+                    | {t for t in re.findall(r"(?<![\w.\-])([\w\-]+?)_(?:kf_)?(?:handoff|result)\.zip", text.lower())
+                       if t != bid})
     lines = [x.strip() for x in text.split("\n") if x.strip()]
     summary = ""
     for i, ln in enumerate(lines):
@@ -274,15 +280,16 @@ def task_dialog_evidence(dialog: Optional[Dict[str, Any]], batch_id: str) -> Dic
     hay = " ".join([str(d.get("status") or ""), summary]).lower()
     marker = next((why for mk, why in _TASK_FAILURE_MARKERS if mk in hay), "")
     state = badge.strip().lower()
-    if state == "error":
+    conclusive = not truncated and not others and not any(cue in hay for cue in _TASK_SUCCESS_CUES)
+    if state == "error" and conclusive:
         reason = marker or "task_error"
-    elif state == "complete" and not truncated and not any(cue in hay for cue in _TASK_SUCCESS_CUES):
+    elif state == "complete" and conclusive:
         reason = marker
     else:
         reason = ""
     return {"names_batch": named, "badge": badge, "title": str(d.get("title") or "")[:200],
             "status": str(d.get("status") or "")[:300], "summary": summary[:400], "failed_steps": failed,
-            "failure": reason}
+            "other_batches": others[:5], "failure": reason}
 
 
 def _has_exact_name(text: str, name: str) -> bool:

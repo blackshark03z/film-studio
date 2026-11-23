@@ -243,7 +243,8 @@ def test_dialog_evidence_of_a_finished_keyframe_task_is_not_a_failure():
     ev = H.task_dialog_evidence(_dialog("muse_task_dialog_complete_kf.html"), "d150f9635380")
     assert ev["names_batch"] and ev["badge"] == "Complete" and ev["failure"] == "", ev
     assert H.task_dialog_evidence(None, "b1") == {"names_batch": False, "badge": "", "title": "", "status": "",
-                                                  "summary": "", "failed_steps": [], "failure": ""}
+                                                  "summary": "", "failed_steps": [], "other_batches": [],
+                                                  "failure": ""}
 
 
 def test_dialog_evidence_needs_a_finished_task_and_reads_only_its_status_and_summary():
@@ -256,13 +257,28 @@ def test_dialog_evidence_needs_a_finished_task_and_reads_only_its_status_and_sum
     for badge in ("Running", "Queued", ""):                    # an unfinished / unknown task never proves a failure
         d = dict(ok, badge=badge, status="Render receipt not found in user files")
         assert H.task_dialog_evidence(d, "b1")["failure"] == "", badge
-    assert H.task_dialog_evidence(dict(ok, badge="Error", status="Stopped"), "b1")["failure"] == "task_error"
-    assert H.task_dialog_evidence(dict(ok, badge="Error", status="Render receipt not found in user files"),
+    err = dict(ok, badge="Error", text="Render 6 video shots\n" + quoted + "\nSummary\nThe task stopped.")
+    assert H.task_dialog_evidence(dict(err, status="Stopped"), "b1")["failure"] == "task_error"
+    assert H.task_dialog_evidence(dict(err, status="Render receipt not found in user files"),
                                   "b1")["failure"] == "handoff_not_in_user_files"
     bad = dict(ok, status="Couldn't render any shot", text="b1\nSummary\nNo video was produced.")
     assert H.task_dialog_evidence(bad, "b1")["failure"] == "nothing_rendered"
-    # a Complete task whose summary also claims success is contradictory: inconclusive, never a failure
+    # a finished task whose summary also claims success is contradictory: inconclusive, never a failure
     assert H.task_dialog_evidence(dict(ok, status="Couldn't render any shot"), "b1")["failure"] == ""
+    assert H.task_dialog_evidence(dict(ok, badge="Error", status="Final cleanup failed"), "b1")["failure"] == ""
+
+
+def test_dialog_evidence_naming_another_batch_is_not_attributable():
+    d = {"badge": "Complete", "title": "Render 6 video shots", "status": "Render receipt not found in user files",
+         "failed_steps": [], "text": "Read memory for 9428125c72e4\nChecked dd79a0dd7dc1_handoff.zip\n"
+                                     "Summary\nThe handoff was not found in user files."}
+    ev = H.task_dialog_evidence(d, "9428125c72e4")
+    assert ev["names_batch"] and ev["other_batches"] == ["dd79a0dd7dc1"] and ev["failure"] == "", ev
+    for other in ("Ran ls user/files/b2_handoff.zip", "Listed abcdef012345 files"):
+        ev = H.task_dialog_evidence(dict(d, text="b1\n" + other + "\nSummary\nNothing was found."), "b1")
+        assert ev["other_batches"] and ev["failure"] == "", ev
+    ev = H.task_dialog_evidence(dict(d, text="Checked b1_handoff.zip\nSummary\nNothing was found."), "b1")
+    assert ev["other_batches"] == [] and ev["failure"] == "handoff_not_in_user_files", ev
 
 
 def test_dialog_evidence_of_a_complete_task_that_retried_successfully_is_not_a_failure():
