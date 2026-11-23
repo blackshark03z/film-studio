@@ -1,3 +1,25 @@
+# 2026-11-23 — P1 coordinator handoff (videos): all 23 keyframes bound, preflight 0/0, video waves running
+
+- Goal: P1 farmer 2-min demo (`projects/p1_farmer_demo`, native_drama, 23 shots) through the tag lane to an
+  assembled master + creative review. Owner accepts the master.
+- Keyframes DONE: 22 KF files (S10/S11 share), every shot's `first_frame_path` is a scene keyframe (compile16).
+  v5 (kr4-kr6) + v6 (kr7, A) self-reviewed in `projects/p1_farmer_demo/LANE_REVIEW.md`; S10/S13 mirrored (axis flip),
+  S12 cropped to 16:9. Restaged (staging only, before/after in LANE_REVIEW): B03 (opening = contact frame, take plays
+  the push), B13 (eyes off-screen left), B22 (3rd raised-head still -> opening = looking off at the field, action =
+  turns to look past camera). Preflight `--no-srt-gate`: passed, 0 errors, 0 warnings.
+- Pipeline: L45 committed e13d61a8 (`lane-design plan --group scenes`, spec DESIGN_STALE). L46 (preflight passed
+  with shots bound to the anchor) logged in lessons.md; preflight keyframe gate being implemented by a worker, not
+  in tag -11. Until it lands: after any beats change run compile -> `kfindex.py --write` -> compile again.
+- Accounts: A acc_7e5b5970, B acc_1dd1bc12 OK. C acc_bcad6f3c held by lease `L-p1-kr6-stills`
+  QUARANTINED_PENDING_RECONCILE (kr6 + earlier k1-k3 SUBMITTED_NO_RESULT); no CAPTCHA/halt seen. C's waves moved to A/B.
+  Two prepared-never-acquired jobs (C vt1b1 = b14835c543d8, a duplicate B vt2b4) hold S01-S06 v1 and S19-S23 v1, so
+  b1/b4 go out as `--shot-version 2`.
+- Video waves (tag -11, scratch `vchain.sh <acct> wave:ids:take[:shotver]`): A = vt1b1 vt1b3 vt1b4 vt2b2 vt2b3 vt3b2
+  vt3b4; B = vt1b2, then vt2b1 vt2b4 vt3b1 vt3b3. Groups b1 S01-06, b2 S07-12, b3 S13-18, b4 S19-23.
+  Logs: coordinator scratchpad `vchainA.log`/`vchainB.log`/`vchainB2.log`, `films/p1_farmer_demo/_lane_logs/`.
+- Next: intake per wave -> qc-audit -> take review (whole clip, LANE_REVIEW) -> restage only failed shots -> assemble
+  (film-sound-design) -> creative review of the cut -> Owner report. Tests: as below + the L46 test file when merged.
+
 # 2026-11-23 — P1 coordinator handoff (keyframes): tag -11, 14 KF promoted, 9 KF restaged and resending
 
 - Goal: P1 farmer 2-min demo (`projects/p1_farmer_demo`, native_drama, 23 shots) through the tag lane to an
