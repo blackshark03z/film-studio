@@ -166,10 +166,16 @@ class HeadlessMuseClient:
     @staticmethod
     def compute_adaptive_timeout(batch_size: int, is_video: bool = True) -> int:
         """Tính timeout thích ứng theo kích thước batch thay vì chờ cứng 240s/480s."""
+        # A positive MUSE_VIDEO_TIMEOUT_S / MUSE_KF_TIMEOUT_S fixes the wait for that kind (operator override).
+        env = os.environ.get("MUSE_VIDEO_TIMEOUT_S" if is_video else "MUSE_KF_TIMEOUT_S", "").strip()
+        if env.isdigit() and int(env) > 0:
+            return int(env)
         n = max(1, int(batch_size))
         if is_video:
             return max(180, min(600, 120 + n * 65))
-        return max(120, min(320, 90 + n * 35))
+        # Multi-reference stills (plates, per-shot keyframes) often take 4-8 min for a 4-image batch on Muse;
+        # the old 90 + 35 n (230 s for 4) timed out before the result zip appeared (P1 k1-k3, 2026-11-23).
+        return max(300, min(900, 180 + n * 150))
 
     async def _evict_warm_session(self, account_id: str) -> None:
         """Đóng và loại bỏ phiên trình duyệt giữ ấm của một tài khoản."""

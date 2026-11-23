@@ -130,9 +130,20 @@ def test_v50_cinema_audio_deesser_and_jl_cut_window(tmp_path):
     assert samples[2 * sr] == pytest.approx(4500, abs=3)
 
 
-def test_v50_warm_session_pool_lifecycle_and_adaptive_timeout(tmp_path):
+def test_adaptive_timeout_env_override(monkeypatch):
+    monkeypatch.setenv("MUSE_KF_TIMEOUT_S", "1200")
+    monkeypatch.setenv("MUSE_VIDEO_TIMEOUT_S", "abc")   # not a positive integer: formula kept
+    assert HeadlessMuseClient.compute_adaptive_timeout(4, False) == 1200
+    assert HeadlessMuseClient.compute_adaptive_timeout(6) == 510
+    monkeypatch.setenv("MUSE_VIDEO_TIMEOUT_S", "900")
+    assert HeadlessMuseClient.compute_adaptive_timeout(6) == 900
+
+
+def test_v50_warm_session_pool_lifecycle_and_adaptive_timeout(tmp_path, monkeypatch):
+    monkeypatch.delenv("MUSE_KF_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("MUSE_VIDEO_TIMEOUT_S", raising=False)
     assert [HeadlessMuseClient.compute_adaptive_timeout(n) for n in (0, 1, 6, 100)] == [185, 185, 510, 600]
-    assert [HeadlessMuseClient.compute_adaptive_timeout(n, False) for n in (0, 1, 4, 100)] == [125, 125, 230, 320]
+    assert [HeadlessMuseClient.compute_adaptive_timeout(n, False) for n in (0, 1, 4, 100)] == [330, 330, 780, 900]
     mgr = AccountManager(storage_file=tmp_path / "accounts.json", profiles_dir=tmp_path / "profiles")
     external, active = [mgr.add_account(name=name)["id"] for name in ("external", "worker")]
     for aid in (external, active):
