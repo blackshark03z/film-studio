@@ -1,3 +1,14 @@
+# 2026-11-24 - farmer25 run (Sonnet): design stills done, 312 keyframes running on A/B/C (tag -16)
+
+- Done: 13 CHAR anchors + 13 plates + 26 turnarounds generated, self-reviewed PASS (`projects/farmer25/LANE_REVIEW.md`) and promoted.
+  3 of the first 25 stills came back 3:2: resent or cropped to 16:9 (lesson L57).
+- Running: 312 keyframes (every beat has an `opening_state`, so one keyframe per shot) as 78 waves of 4 over chains
+  `chainK_*` in `films/farmer25/_lane_logs/` (start time in `kf_start.txt`). Plan: `projects/farmer25/_lane/kf_chains.json`.
+- Next: contact-sheet review of KF_*, promote, `kfindex.py --write`, 3b compile + preflight, animatic, video waves (takes 3, <=6/batch),
+  qc-audit, assemble, deliver. Timings: `projects/farmer25/TIMINGS.jsonl`. D (acc_2d9dce62) is left to P1.
+- Open: `afp lane intake` always alarms `UNKNOWN_EVIDENCE dispatch_receipt.json` on stills (settle succeeds; benign, proposed
+  intake allowlist). Broker cooldown makes every 2nd/3rd wave per account retry acquire (rc 13) - costs ~45-90 s per wave.
+
 # 2026-11-24 — Coordinator handoff: recovery done on tag -16, 4 leases wait for the Owner reconcile
 
 - Goal: free the 4 P1 accounts, then rerun the P1 video waves and finish the 2-min demo; farmer25 waits for accounts.
