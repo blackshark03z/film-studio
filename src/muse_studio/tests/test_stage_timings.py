@@ -56,10 +56,29 @@ def _lane_args(film: Path, sub: str = "keyframes") -> SimpleNamespace:
                            account="acc_x", batch_request="br.json", simulate=True)
 
 
+def _validated(want):
+    """Stand-in for _run_lane_videos that got past request validation (what authorises the timing row)."""
+    def fake(engine, args, token):
+        lp._TRUSTED_JOB_DIR.set(Path(args.project_dir).resolve())
+        return want
+    return fake
+
+
+def test_refused_request_leaves_no_timing_row_even_when_project_dir_is_the_film_root(tmp_path: Path) -> None:
+    class Tok:
+        def reveal(self) -> str:
+            return "tok"
+    args = SimpleNamespace(film_project=str(tmp_path), project_dir=str(tmp_path), subcommand="videos",
+                           account="acc_x", batch_request=str(tmp_path / "missing.json"), simulate=True)
+    res, code = lp.run_lane_videos(None, args, Tok())
+    assert code != 0 and res.get("status") in ("REFUSED", "RUNTIME_REFUSED")
+    assert not (tmp_path / st.TIMINGS_NAME).exists()
+
+
 def test_run_lane_videos_writes_row_and_keeps_result(tmp_path: Path, monkeypatch) -> None:
     kids = [{"slot_id": "s1"}, {"slot_id": "s2"}]
     want = ({"status": "PASSED", "batch_id": "B1", "children": kids}, 0)
-    monkeypatch.setattr(lp, "_run_lane_videos", lambda engine, args, token: want)
+    monkeypatch.setattr(lp, "_run_lane_videos", _validated(want))
     got = lp.run_lane_videos(None, _lane_args(tmp_path), None)
     assert got == want
     assert not (tmp_path / st.TIMINGS_NAME).exists()   # lane write set: nothing in the film root
@@ -70,6 +89,7 @@ def test_run_lane_videos_writes_row_and_keeps_result(tmp_path: Path, monkeypatch
 
 def test_run_lane_videos_row_on_exception(tmp_path: Path, monkeypatch) -> None:
     def boom(engine, args, token):
+        lp._TRUSTED_JOB_DIR.set(Path(args.project_dir).resolve())   # the request validated, then the run blew up
         raise lp.LaneRefusal("X", "y")
     monkeypatch.setattr(lp, "_run_lane_videos", boom)
     with pytest.raises(lp.LaneRefusal):
@@ -80,7 +100,7 @@ def test_run_lane_videos_row_on_exception(tmp_path: Path, monkeypatch) -> None:
 
 def test_run_lane_videos_timing_failure_does_not_change_result(tmp_path: Path, monkeypatch) -> None:
     want = ({"status": "PASSED", "batch_id": "B1", "children": []}, 0)
-    monkeypatch.setattr(lp, "_run_lane_videos", lambda engine, args, token: want)
+    monkeypatch.setattr(lp, "_run_lane_videos", _validated(want))
 
     def broken(*a, **k):
         raise RuntimeError("disk")

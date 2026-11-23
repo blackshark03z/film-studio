@@ -458,18 +458,31 @@ class LaneRunner:
             return ["broker_settled=false"]
         return []
 
-    def _settled_intake(self, w: Wave, acct: str, stem: str, argv: List[str], intake: Dict[str, Any]
-                        ) -> Tuple[Dict[str, Any], List[str]]:
-        """Retry the idempotent intake of the same job while the broker settlement is not verified. The producer is
+    @staticmethod
+    def _positively_settled(intake: Mapping[str, Any]) -> bool:
+        """A retry counts as settled only on positive evidence: post.broker_settled true and no settle failures. An
+        ERROR (e.g. SQLite locked) or a missing ``post`` proves nothing."""
+        post = intake.get("post")
+        return isinstance(post, Mapping) and post.get("broker_settled") is True and not post.get("broker_settle_failures")
+
+    def _settled_intake(self, w: Wave, acct: str, stem: str, argv: List[str], intake: Dict[str, Any],
+                        retry_argv: Optional[List[str]] = None) -> Tuple[Dict[str, Any], List[str]]:
+        """Retry the idempotent intake of the same job (``retry_argv``, default ``argv``) while the broker settlement is
+        not verified. Once a hold is known it is kept until a retry returns a positive settlement. The producer is
         never touched, so nothing is resent."""
         why = self._unsettled(intake)
         for n in range(1, int(self.plan["intake_retries"]) + 1):
             if not why:
                 break
             self._sleep(self.plan["backoff_s"])
-            _, out = self._step(f"intake_retry{n}", list(argv), stem, w, acct)
-            intake = _json(out) or intake
-            why = self._unsettled(intake)
+            _, out = self._step(f"intake_retry{n}", list(retry_argv or argv), stem, w, acct)
+            res = _json(out)
+            if self._positively_settled(res):
+                intake, why = res, []
+            elif isinstance(res.get("post"), Mapping):   # a settle attempt that failed again: the newest reasons
+                intake, why = res, self._unsettled(res) or why
+            else:   # ERROR / unparseable: no evidence either way, the last known hold stands
+                why = (why + [f"intake_retry{n}: {res.get('code') or 'no result'}"])[:5]
         return intake, why
 
     @staticmethod
@@ -573,7 +586,10 @@ class LaneRunner:
                 return f"retire:collect {rec.get('status') or rc} for {jd}"
             rec_argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--reconcile-late-result")
             rc, out = self._step("reconcile", rec_argv, stem, w, acct)
-            rcn, unsettled = self._settled_intake(w, acct, stem, rec_argv, _json(out))
+            # the first reconcile registered the job: a settlement retry is a plain (idempotent) intake, because
+            # --reconcile-late-result is RECONCILE_NOT_APPLICABLE on a job that is no longer AMBIGUOUS
+            retry_argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd)
+            rcn, unsettled = self._settled_intake(w, acct, stem, rec_argv, _json(out), retry_argv=retry_argv)
             ok = bool(rcn.get("ok")) and rcn.get("code") == "OK" and not unsettled
             self._custody.pop(acct, None)
             self._finish(w, "DONE" if ok else "FAILED", job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,

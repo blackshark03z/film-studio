@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 import pytest
 
@@ -27,6 +27,8 @@ class Fake:
         self.spec_ok = True
         self.intake_code = "OK"
         self.intake_extra: Callable[[str, int], Dict[str, Any]] = lambda wave, n: {}   # n = this job's intake call no.
+        # whole-response override for an intake call (None = the normal answer), e.g. an ERROR without ``post``
+        self.intake_override: Callable[[str, int], Optional[Dict[str, Any]]] = lambda wave, n: None
 
     @staticmethod
     def _opt(argv, name):
@@ -62,6 +64,9 @@ class Fake:
             job = self._opt(a, "--job")
             with self.lock:
                 n = sum(1 for c in self.calls if c["sub"] == "intake" and self._opt(c["argv"], "--job") == job)
+            over = self.intake_override(job.split("job-")[1], n)
+            if over is not None:
+                return 0, json.dumps(over)
             return 0, json.dumps({"ok": True, "code": self.intake_code, "state": "SETTLED",
                                   "children": [{"slot_id": "s1", "state": "RESULT"}],
                                   **self.intake_extra(job.split("job-")[1], n)})
@@ -502,6 +507,51 @@ def test_still_unsettled_broker_is_reported_as_a_hold_and_the_account_retired(tm
     assert len(fake.of("pool_runner")) == 2                       # one producer per wave, w1 never resent
     assert out["accounts"][w1["account"]]["retired"]
     assert out["waves"]["w2"]["state"] == "DONE" and out["waves"]["w2"]["account"] != w1["account"]
+
+
+LOCKED = {"ok": False, "code": "ERROR", "reason": "database is locked"}   # an intake error carries no ``post``
+
+
+def test_hold_survives_a_retry_that_errors_without_post(tmp_path):
+    """First intake: broker_settled=false. Every retry: ERROR (SQLite locked), no post. The hold must stand:
+    FAILED BROKER_UNSETTLED, the account retired, custody reported, nothing resent."""
+    fake = Fake()
+    fake.intake_override = lambda wave_id, n: ({"ok": True, "code": "OK", "state": "SETTLED",
+                                                "post": {"broker_settled": False}} if n == 1 else dict(LOCKED))
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), intake_retries=2), fake)
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and "BROKER_UNSETTLED" in w1["reason"]
+    assert "broker_settled=false" in w1["broker_hold"] and "lane intake --job job-w1" in w1["reconcile_with"]
+    assert out["accounts"]["A"]["retired"] and len(fake.of("intake")) == 3 and len(fake.of("pool_runner")) == 1
+
+
+def test_error_retry_then_positive_settlement_is_done(tmp_path):
+    """An ERROR retry is not a settlement, but a later positive one clears the hold."""
+    fake = Fake()
+
+    def over(wave_id, n):
+        if n == 1:
+            return {"ok": True, "code": "OK", "state": "SETTLED", "post": {"broker_settled": False}}
+        if n == 2:
+            return dict(LOCKED)
+        return None
+    fake.intake_override = over
+    fake.intake_extra = lambda wave_id, n: {"post": {"broker_settled": True}}
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), intake_retries=2), fake)
+    assert out["waves"]["w1"]["state"] == "DONE" and not out["accounts"]["A"]["retired"]
+
+
+def test_async_unsettled_reconcile_retries_with_plain_intake_not_the_reconcile_flag(tmp_path, submitted):
+    """After the first reconcile registered the job, --reconcile-late-result is RECONCILE_NOT_APPLICABLE; the settlement
+    retry must be a plain `lane intake --job <jd>` and it settles."""
+    fake = AsyncFake()
+    fake.intake_extra = lambda wave_id, n: {"post": {"broker_settled": n >= 2}}   # reconcile (n=0) unsettled
+    out = run(aplan(tmp_path, [wave("w1")], accounts=("A",), intake_retries=2), fake)
+    assert out["waves"]["w1"]["state"] == "DONE" and not out["accounts"]["A"]["retired"]
+    assert len(fake.of("reconcile")) == 1
+    retries = [c["argv"] for c in fake.calls if c["sub"] == "intake" and "--reconcile-late-result" not in c["argv"]
+               and "--lane-exit-code" not in c["argv"]]
+    assert retries and all(a[-2:] == ["--job", "job-w1"] for a in retries)
 
 
 def test_async_collect_is_not_done_while_the_reconcile_is_unsettled(tmp_path, submitted):
