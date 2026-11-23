@@ -71,6 +71,42 @@ class MasterAssembler:
         return float(out) if out else 0.0
 
     @staticmethod
+    def _wants_fade_in(shot: Dict[str, Any], prev_shot: Optional[Dict[str, Any]]) -> bool:
+        """Fade in only where the cut really enters something new.
+
+        A flashback fades in once, on the shot that enters it; the following flashback shots are hard cuts inside
+        the same sequence (before this, every flashback shot opened on 2 black frames: P1 S15-S23).
+        """
+        if shot.get("transition_in") in ("fade_in", "dissolve"):
+            return True
+        if shot.get("is_flashback"):
+            return prev_shot is None or not bool(prev_shot.get("is_flashback"))
+        return False
+
+    @staticmethod
+    def _starts_black(media_path: Path, start_s: float = 0.0, window_s: float = 0.25) -> bool:
+        """True when the video is black from its first frame (ffmpeg blackdetect over a short window)."""
+        cmd = [
+            "ffmpeg", "-hide_banner", "-nostats",
+            "-ss", f"{max(0.0, start_s):.3f}", "-t", f"{window_s:.3f}", "-i", str(media_path),
+            "-vf", "blackdetect=d=0.02:pix_th=0.10", "-an", "-f", "null", "-",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        for m in re.finditer(r"black_start:\s*(-?[0-9.]+)", res.stderr or ""):
+            if float(m.group(1)) <= 0.001:
+                return True
+        return False
+
+    @classmethod
+    def _unwanted_black_start(
+        cls, norm_path: Path, raw_clip: Path, trim_in_s: float, fade_in_requested: bool
+    ) -> bool:
+        """Normalised clip opens on black although no fade-in was asked for and the source frame is not black."""
+        if fade_in_requested or not cls._starts_black(norm_path):
+            return False
+        return not cls._starts_black(raw_clip, start_s=trim_in_s)
+
+    @staticmethod
     def _probe_has_audio(media_path: Path) -> bool:
         cmd = [
             "ffprobe", "-v", "error",
@@ -672,8 +708,9 @@ class MasterAssembler:
             sc_key = (s.get("chapter_id", "CH01"), s.get("location", "LOC"))
             med_yrgb = scene_color_medians.get(sc_key, color_by_shot[sid])
             shot_mood = "warm_flashback" if s.get("is_flashback") else str(s.get("color_mood") or color_mood)
-            add_fade_in = bool(s.get("is_flashback") or s.get("transition_in") in ("fade_in", "dissolve"))
+            prev_shot = usable_shots[shot_idx - 1] if shot_idx > 0 else None
             next_shot = usable_shots[shot_idx + 1] if (shot_idx + 1 < len(usable_shots)) else None
+            add_fade_in = cls._wants_fade_in(s, prev_shot)
             add_fade_out = bool(
                 s.get("transition_out") in ("fade_out", "dissolve")
                 or (
@@ -870,6 +907,8 @@ class MasterAssembler:
                 "post_lap_wav": post_lap_wav,
                 "cmd_norm": cmd_norm,
                 "norm_out": norm_out,
+                "raw_clip": raw_clip,
+                "add_fade_in": add_fade_in,
                 "qc_m": qc_m,
             })
 
@@ -884,6 +923,20 @@ class MasterAssembler:
                 norm_durs = list(pool.map(_run_norm_job, norm_jobs))
         else:
             norm_durs = [_run_norm_job(job) for job in norm_jobs]
+
+        # Post-normalise guard: a clip must not open on black frames its source does not have.
+        black_starts = [
+            job["shot_id"]
+            for job in norm_jobs
+            if cls._unwanted_black_start(
+                job["norm_out"], job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
+            )
+        ]
+        if black_starts:
+            raise RuntimeError(
+                "Normalised clip(s) start with black frames that the source clip does not have: "
+                + ", ".join(black_starts)
+            )
 
         # Phase C: Cộng dồn timeline tuần tự theo đúng thứ tự shot
         for job, actual_seg_dur in zip(norm_jobs, norm_durs):
