@@ -667,14 +667,15 @@ class HeadlessMuseClient:
                 await dl_btn.first.click(force=True)
             download = await download_info.value
             await download.save_as(str(expected_result_zip))
+            if not expected_result_zip.exists() or not zipfile.is_zipfile(expected_result_zip):
+                raise GenerationFailedException(
+                    f"File tải về {expected_result_zip} bị rỗng hoặc không phải ZIP hợp lệ")
         except (BlockedException, QuotaExceededException):
             raise
         except Exception:
+            # a challenge page served as the "download" (or in place of it) is a block, not a plain failure
             await self._check_page_errors(page, account_id)
             raise
-
-        if not expected_result_zip.exists() or not zipfile.is_zipfile(expected_result_zip):
-            raise GenerationFailedException(f"File tải về {expected_result_zip} bị rỗng hoặc không phải ZIP hợp lệ")
         return expected_result_zip
 
     async def recover_result_zip(

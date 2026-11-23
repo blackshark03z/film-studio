@@ -239,14 +239,78 @@ def test_a_challenge_after_opening_the_card_is_a_block_not_a_failure(tmp_path, m
     assert len(halts) == 1 and not (tmp_path / "b1_result.zip").exists()
 
 
-@pytest.mark.parametrize("batch_id", ["../../victim", r"..\..\victim", "b2", "b1/../b1"])
+@pytest.mark.parametrize("batch_id", ["../../victim", "..{0}..{0}victim".format(chr(92)), "b2", "b1/../b1"])
 def test_a_batch_id_that_is_not_the_job_dir_name_is_refused(tmp_path, no_unpack, batch_id):
-    """Codex L47 #3: a request-derived batch_id must never steer the zip path outside the job."""
+    """Codex L47 #3: a request-derived batch_id must never steer the zip path outside the job. The request AND the
+    lane result carry the same escaped id (so the older old-vs-request guard passes) and the escaped dir exists."""
     job = _gave_up_job(tmp_path)
     req = json.loads((job / lp.REQUEST_NAME).read_text(encoding="utf-8"))
     req["batch_id"] = batch_id
     (job / lp.REQUEST_NAME).write_text(json.dumps(req), encoding="utf-8")
+    res = _result(job)
+    res["batch_id"] = batch_id
+    lp.write_json_durable(job / lp.LANE_RESULT_NAME, res)
+    (job / lp.BATCHES_DIR / batch_id).mkdir(parents=True, exist_ok=True)   # the escaped target exists
     client = FakeClient()
     before = _tree(job)
     out = _run(job, client)
     assert out["status"] == "NOT_APPLICABLE" and client.calls == [] and _tree(job) == before, out
+    assert "job dir name" in out["detail"] or "escapes" in out["detail"], out
+
+
+def test_a_download_that_is_a_challenge_page_is_a_block(tmp_path, monkeypatch):
+    """Codex L47 round 2: the download itself succeeds but is not a ZIP and a challenge is on screen."""
+    from muse_studio.core import headless_muse_client as H
+    halts = []
+    monkeypatch.setattr(H.send_halt, "publish_halt", lambda info: halts.append(info))
+
+    async def no_sleep(*_a):
+        return None
+    monkeypatch.setattr(H.asyncio, "sleep", no_sleep)
+
+    class _Btn:
+        async def count(self):
+            return 1
+
+        @property
+        def first(self):
+            return self
+
+        async def click(self, **k):
+            page.challenge = True
+
+    class _Dl:
+        async def save_as(self, path):
+            Path(path).write_text("<html>captcha</html>", encoding="utf-8")
+
+    class _Info:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        @property
+        def value(self):
+            async def _v():
+                return _Dl()
+            return _v()
+
+    class _Page(_ChallengeAfterClickPage):
+        challenge = False
+
+        async def evaluate(self, script, *a):
+            from muse_studio.core.headless_muse_client import CHALLENGE_PROBE_JS
+            return {"widget": self.challenge, "text": ""} if script == CHALLENGE_PROBE_JS else None
+
+        def get_by_role(self, *a, **k):
+            return _Btn()
+
+        def expect_download(self, **k):
+            return _Info()
+
+    page = _Page()
+    client = object.__new__(H.HeadlessMuseClient)
+    with pytest.raises(BlockedException):
+        asyncio.run(client._download_from_card(page, _Card(page), tmp_path / "b1_result.zip", "b1_result.zip", "acct-1"))
+    assert len(halts) == 1
