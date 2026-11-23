@@ -33,6 +33,27 @@ except ImportError:
     from core.staging import is_legacy_generated_cutaway
 
 
+_SCREEN_SIDE_RE = re.compile(r"\bscreen[\s_-]*(left|right)\b", re.IGNORECASE)
+
+
+def screen_side(text: Any) -> Optional[str]:
+    """Screen side ("left" / "right") named by the project's own `axis_gaze` vocabulary ("looking screen-right").
+
+    Not a free-text classifier: only the fixed `screen-left` / `screen-right` token counts. Wording that only moves
+    the eyes (down, at the crowd, at a prop) names no side and returns None.
+    """
+    m = _SCREEN_SIDE_RE.search(str(text or ""))
+    return m.group(1).lower() if m else None
+
+
+def shot_screen_side(shot: Dict[str, Any]) -> Optional[str]:
+    """Screen side locked for the shot's primary character: explicit side field, then `axis_gaze`, then `gaze`."""
+    explicit = str(shot.get("screen_side") or "").strip().lower()
+    if explicit in ("left", "right"):
+        return explicit
+    return screen_side(shot.get("axis_gaze")) or screen_side(shot.get("gaze"))
+
+
 class FilmQCEngine:
     """Bộ máy kiểm định chất lượng điện ảnh toàn diện (Preflight & Postflight 5-Gate)."""
 
@@ -100,18 +121,19 @@ class FilmQCEngine:
             if curr_order != prev_order + 1:
                 errors.append(f"NON_CONSECUTIVE_ORDER: Thứ tự cảnh không liên tục ({prev_order} -> {curr_order}).")
 
-            # Khóa hướng nhìn cùng nhân vật trong cùng chương/bối cảnh
+            # Axis lock: compare the screen SIDE, never the free-text per-beat gaze wording.
+            side, prev_side = shot_screen_side(shot), shot_screen_side(prev_shot)
             if (
                 shot.get("chapter_id") == prev_shot.get("chapter_id")
                 and shot.get("location") == prev_shot.get("location")
                 and shot.get("primary_character_id")
                 and shot.get("primary_character_id") == prev_shot.get("primary_character_id")
-                and shot.get("gaze")
-                and prev_shot.get("gaze")
-                and shot.get("gaze") != prev_shot.get("gaze")
+                and side
+                and prev_side
+                and side != prev_side
             ):
                 errors.append(
-                    f"AXIS_JUMP_180: Nhân vật {shot.get('primary_character_id')} đổi hướng nhìn giữa 2 shot liên tiếp ({prev_shot.get('gaze')} -> {shot.get('gaze')})."
+                    f"AXIS_JUMP_180: Nhân vật {shot.get('primary_character_id')} đổi phía màn hình giữa 2 shot liên tiếp (screen-{prev_side} -> screen-{side})."
                 )
 
         # Kiểm tra mâu thuẫn thoại vs im lặng
@@ -138,12 +160,22 @@ class FilmQCEngine:
         return len(errors) == 0, errors
 
     @classmethod
-    def validate_manifest_preflight(cls, manifest: Dict[str, Any]) -> Tuple[bool, List[Dict[str, Any]]]:
-        """Tiền kiểm toàn bộ `shots_manifest` (từng shot + trục 180° toàn cảnh)."""
+    def validate_manifest_preflight(
+        cls, manifest: Dict[str, Any], bible: Optional[Dict[str, Any]] = None
+    ) -> Tuple[bool, List[Dict[str, Any]]]:
+        """Tiền kiểm toàn bộ `shots_manifest` (từng shot + trục 180° toàn cảnh).
+
+        The axis is the character's locked screen side: the bible's `axis_gaze` when `bible` is given, else the first
+        side the character shows in the chapter. Per-beat `gaze` wording that names no side never raises an axis error.
+        """
         findings: List[Dict[str, Any]] = []
         shots = manifest.get("shots", [])
         prev_shot = None
-        seen_gaze_by_scene_char: Dict[Tuple[str, str], str] = {}
+        seen_side_by_scene_char: Dict[Tuple[str, str], str] = {}
+        bible_side: Dict[str, str] = {}
+        for c in (bible or {}).get("characters") or []:
+            if isinstance(c, dict) and c.get("id") and screen_side(c.get("axis_gaze")):
+                bible_side[str(c["id"])] = screen_side(c.get("axis_gaze"))  # type: ignore[assignment]
 
         for shot in shots:
             sid = shot.get("shot_id") or shot.get("id") or "?"
@@ -153,17 +185,18 @@ class FilmQCEngine:
 
             ch = shot.get("chapter_id") or "CH01"
             cid = shot.get("primary_character_id")
-            gaze = shot.get("gaze")
-            if cid and gaze:
+            side = shot_screen_side(shot)
+            if cid and side:
                 key = (ch, cid)
-                if key in seen_gaze_by_scene_char and seen_gaze_by_scene_char[key] != gaze:
+                locked = bible_side.get(str(cid)) or seen_side_by_scene_char.get(key)
+                if locked and locked != side:
                     findings.append({
                         "shot_id": sid,
                         "severity": "HARD",
-                        "error": f"SCENE_AXIS_VIOLATION: {cid} trong {ch} đổi hướng nhìn ({seen_gaze_by_scene_char[key]} -> {gaze})."
+                        "error": f"SCENE_AXIS_VIOLATION: {cid} trong {ch} đổi phía màn hình (screen-{locked} -> screen-{side})."
                     })
                 else:
-                    seen_gaze_by_scene_char[key] = gaze
+                    seen_side_by_scene_char[key] = side
 
             prev_shot = shot
 

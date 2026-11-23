@@ -511,7 +511,7 @@ def cmd_preflight(args) -> int:
         for e in b_errs:
             all_errors.append({"shot_id": "STORY_BIBLE", "severity": "HARD", "error": e})
 
-    ok_m, m_findings = FilmQCEngine.validate_manifest_preflight(manifest)
+    ok_m, m_findings = FilmQCEngine.validate_manifest_preflight(manifest, bible=bible)
     all_errors.extend(m_findings)
 
     srt_coverage: Optional[Dict[str, Any]] = None
