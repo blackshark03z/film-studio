@@ -1,3 +1,28 @@
+# 2026-11-23 — D:\FilmStudio runnable: own venv, tests green, runtime tag -6 built from the new folder
+
+- Goal: coordinator handoff into `D:\FilmStudio` (steps 1-2): make the new folder runnable, build the next runtime
+  from it, then P1 farmer demo.
+- Venv: `uv sync --all-extras` in `D:\FilmStudio\.venv` (Python 3.11.9; `film-studio` installed editable, so
+  `film_studio`/`muse_studio`/`film_pipeline` import without PYTHONPATH; playwright 1.65.2). `uv.lock` added to
+  `.git/info/exclude` (never committed). Playwright chromium 1255 installed in the default browser dir. Closes the
+  BACKLOG item "test venv: install film_studio/muse_studio (editable) + Playwright chromium".
+- Tests from `D:\FilmStudio` (17 files: Round B contract/halt/alloc AFP+Muse, Round A lane/ledger, i1_* x5,
+  account_manager, review6_fixes, lane_broker_gate, lane_mode_headless_gate, lane_mode_standalone,
+  round_a_lane_muse, lane_leases): 343 passed, 2 skipped, 1 failed = the known flake
+  `test_a_accounts_json_survives_parallel_lanes_and_ui_edit` (simulate-only; 3/3 alone). No env-only failures.
+  Command: `TMP=D:/tmp_fs/t1 TEMP=D:/tmp_fs/t1 MUSE_TEST_DATA_DIR=D:/tmp_fs/t1/data PYTHONIOENCODING=utf-8
+  .venv/Scripts/python -m pytest -q -p no:cacheprovider --basetemp=D:/tmp_fs/t1/base <files>`.
+- Runtime: annotated tag `studio-rt-20261123-6` on `main` 116fc018 (Round B + InnoMuse I1; local only, never
+  pushed), built from `D:\FilmStudio` on `D:/film-work/_rt` (browsers copied from -5, revision 1255; constraints
+  unchanged since -5), manifest sha256 `b1562a7b...4238`, `studio runtime check --manifest-sha256` ok. Lane jobs
+  from now on use tag -6.
+- No longer needed by production: runtime tree `D:/film-work/_rt/studio-rt-20261123-5` (+ `.venv`, `.browsers`,
+  manifest) and therefore the old repo `.git` in `D:\AI FILM MAKER\AI-Film-Pipeline` (it only serves that worktree,
+  a Codex worktree and two `D:\MAR` trees). `~/.afp/studio_jobs.sqlite3` (read-only query): no job on tag -5; one
+  REGISTERED job on 20261122-5, one AMBIGUOUS job on 20261122-4 (old, R1 backlog). Deleting the -5 tree and the old
+  folder is a permanent delete: Owner list (below in the O2 entry).
+- Next: P1 farmer 2-min demo (SRT `final\` export first: not implemented yet), then InnoMuse I2.
+
 # 2026-11-23 — One project "Film Studio" (O2): repo renamed, single folder D:\FilmStudio
 
 - Goal: Owner "Tiếp tục bước đổi tên, gộp về dự án duy nhất". Plan + decisions: `docs/production/ONE_PROJECT_RENAME_PLAN.md`.
