@@ -73,7 +73,7 @@ def untracked_importables(tree: Path, commit: str) -> list[str]:
 # --- runtime build / check / launch (M3 step 6b) ----------------------------------------------------------------
 
 RUNTIME_ROOT_ENV = "STUDIO_RUNTIME_ROOT"
-DEFAULT_RUNTIME_ROOT = r"C:\film-work\_rt"
+DEFAULT_RUNTIME_ROOT = r"D:\film-work\_rt"  # C: is nearly full; runtimes live on D: since tag -5
 PINNED_PYTHON = "3.11"
 MANIFEST_SCHEMA = 1
 MANIFEST_SUFFIX = ".runtime_manifest.json"
