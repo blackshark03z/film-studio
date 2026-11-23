@@ -50,6 +50,7 @@ try:
     from .core.delivery_packager import DeliveryPackager
     from .core.film_qc_engine import FilmQCEngine
     from .core import send_halt
+    from .core import stage_timings
     from .core.headless_muse_client import (
         GenerationFailedException,
         HeadlessMuseClient,
@@ -72,6 +73,7 @@ except ImportError:
     from core.delivery_packager import DeliveryPackager
     from core.film_qc_engine import FilmQCEngine
     from core import send_halt
+    from core import stage_timings
     from core.headless_muse_client import (
         GenerationFailedException,
         HeadlessMuseClient,
@@ -954,12 +956,15 @@ def _quarantine_copy(cp: Path) -> Tuple[Optional[str], Optional[str]]:
 
 def cmd_qc_audit(args) -> int:
     # Every project-state writer holds the project lock (generation, keyframes, qc-audit, promote-take).
-    try:
-        with SessionLock(Path(args.project_dir), session_tag="qc_audit"):
-            return _qc_audit(args)
-    except SessionConflictError as ce:
-        print(f"[!] qc-audit refused: {ce}", file=sys.stderr)
-        return 3
+    with stage_timings.timed(Path(args.project_dir), "qc_audit") as span:
+        try:
+            with SessionLock(Path(args.project_dir), session_tag="qc_audit"):
+                code = _qc_audit(args)
+        except SessionConflictError as ce:
+            print(f"[!] qc-audit refused: {ce}", file=sys.stderr)
+            code = 3
+        span.set(stage_timings.status_for_exit(code), exit_code=code)
+        return code
 
 
 def _qc_audit(args) -> int:
@@ -1452,6 +1457,13 @@ def cmd_run_pool(args) -> int:
 
 
 def cmd_assemble(args) -> int:
+    with stage_timings.timed(Path(args.project_dir), "assemble") as span:
+        code = int(_assemble(args) or 0)
+        span.set(stage_timings.status_for_exit(code), exit_code=code)
+        return code
+
+
+def _assemble(args) -> int:
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
     audit_path = pdir / "qc_audit_report.json"
