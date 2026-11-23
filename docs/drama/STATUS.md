@@ -1,3 +1,26 @@
+# 2026-11-24 — Coordinator handoff: recovery done on tag -16, 4 leases wait for the Owner reconcile
+
+- Goal: free the 4 P1 accounts, then rerun the P1 video waves and finish the 2-min demo; farmer25 waits for accounts.
+- Recovery results (tag -16, read-only, no challenge): 9428125c72e4 (L-p1-wd1b2-video, acc_2d9dce62) exit 6
+  "Render receipt not found in user files"; dd79a0dd7dc1 (L-p1-vt1b2-video, acc_1dd1bc12) exit 3 NO_RESULT, but the
+  task shows Error "Render handoff verification failed; no files found" (an other-batch mention blocked the proof:
+  the known Medium limit); 4c05690f085d (L-p1-vt1b1-video, acc_7e5b5970) exit 6 nothing_rendered; d150f9635380
+  (L-p1-kr6-stills, acc_bcad6f3c) exit 0 RECOVERED, but `--reconcile-late-result` refused (KF_S22
+  SLOT_INELIGIBLE_DESIGN_CHANGED; it needs every child an exact RESULT).
+- Release path (decided): `allocator-release` is NOT a lease release (it removes the afp-broker claim and is refused
+  while a lease is held). The held leases (QUARANTINED_PENDING_RECONCILE) close through the broker reconcile path
+  `afp-film broker settle --lease-key K --child C --spent 1 --reason ...` (no token), one child at a time, spent 1
+  per child because every request was really sent (same as settled leases such as L-p1-kr5-stills). Contract v8 §11
+  makes this the Owner reconcile. Script, parse-checked: `projects/p1_farmer_demo/owner_reconcile_4_leases.ps1`
+  (git-ignored). The lane job rows stay AMBIGUOUS as a record; the broker lease is what holds the account.
+- d150f9635380 (delegated decision): keep the recovered KF_S15/KF_S16 v5 stills as candidates
+  (`d150f9635380_kf_result.zip` in the job dir), regenerate KF_S22 against its new design.
+- Next: Owner runs the script -> P1 session (local_50ca07bc) runs waves b3 (S13-18), b1 (S01-06), b2 (S07-12),
+  b4 (S19-23) on tag -16, one 6-shot batch per account, `--takes 3`, shot version = max used + 1 (used: S01-06 v2,v3;
+  S07-12 v1-v3; S13-18 v1; S19-23 v1); then intake, qc-audit, take self-review, assemble, creative review.
+- Open: a positive "upload finished" signal from the Muse page (L55); keyword failure classification (Medium).
+- Tests: last full run 1137 passed (712 s). Commands: `PYTHONPATH=src python -m pytest -q` (background, ~12 min).
+
 # 2026-11-24 — Coordinator: discovery v2 merged (5bb973ea), runtime tag -16 built
 
 - Merged `claude/nifty-ellis-f3eb23` (head 30c67928): `recover-result --discover` finds the Muse task in the
