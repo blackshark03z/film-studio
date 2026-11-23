@@ -19,6 +19,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional
 
+try:
+    from .design_stills import load_design_items, merge_into
+except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
+    from core.design_stills import load_design_items, merge_into
+
 DESIGN_CHANGED = "DESIGN_CHANGED"
 SHOT_REMOVED = "SHOT_REMOVED"
 MANIFEST_NAME = "shots_manifest.json"
@@ -71,6 +76,11 @@ def load_shots(film: Path) -> Dict[str, Any]:
         if isinstance(shot.get("extra_refs"), list):
             shot["extra_refs"] = [resolve(r) for r in shot["extra_refs"]]
         shots[s["shot_id"]] = shot
+    # design stills (anchors / turnarounds / plates sent through the stills lane) are shots of the design too
+    design = load_design_items(film)
+    for item in design.values():
+        item["extra_refs"] = [resolve(r) for r in item["extra_refs"]]
+    merge_into(shots, design, str(film))
     return shots
 
 

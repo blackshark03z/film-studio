@@ -108,7 +108,7 @@ def _film_admission(film_root: str | Path | None, unit: str, broker: Broker) -> 
     ledger spend and counted takes (read under film_lock, released before the broker is touched: F2), and its films
     directory's pre-S1 spend imported into the broker. ``{"ok": False, ...}`` when any of it is unavailable."""
     from film_pipeline.production import leases as L
-    from film_pipeline.production.generate import film_budget
+    from film_pipeline.production.generate import FilmShotsUnset, film_budget
     from film_pipeline.production.package import load_package
     from film_pipeline.production.runtime import film_lock
     if not film_root or not str(film_root).strip():
@@ -120,6 +120,8 @@ def _film_admission(film_root: str | Path | None, unit: str, broker: Broker) -> 
         with film_lock(root, timeout_s=15.0):
             pkg = load_package(root)
             numbers = film_budget(pkg, unit)
+    except FilmShotsUnset as exc:
+        return _no(FilmShotsUnset.code, str(exc)[:300])
     except Exception as exc:   # an unreadable package or a busy film: no budget, no admission
         return _no("FILM_BUDGET_UNAVAILABLE", f"{root}: {type(exc).__name__}: {exc}"[:300])
     film_id = pkg.header.film_id
@@ -142,7 +144,7 @@ def acquire(account_id: str, lease_key: str, children: list[dict[str, Any]], *, 
     fail closed without it), the provider's and the machine's daily caps. Returns ``{"ok": True, "lease": {...,
     "lease_token"}}`` (the only result that carries the token) or a refusal (``code``: PRODUCTION_HALT,
     HALT_PENDING, ALLOCATOR_NOT_OWNED, ALLOCATOR_UNKNOWN, NO_ACCOUNT_LEASE, CHILD_FENCED, LEASE_HELD, LEASE_EXISTS (a replay: the token is never
-    re-issued), SHOT_VERSION_UNRESOLVED, TAKE_REUSED, STALE_EPOCH, NO_PRICE, BATCH_INVALID, FILM_BUDGET_UNAVAILABLE,
+    re-issued), SHOT_VERSION_UNRESOLVED, TAKE_REUSED, STALE_EPOCH, NO_PRICE, BATCH_INVALID, FILM_BUDGET_UNAVAILABLE, FILM_SHOTS_UNSET,
     BUDGET_NOT_SET, LEGACY_IMPORT_PENDING or a cap code; ``reprobe``: accounts to probe again)."""
     if not (account_id or "").strip():
         return _no("USAGE", "acquire needs an account id")

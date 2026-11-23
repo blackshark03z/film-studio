@@ -213,6 +213,72 @@ def _lane_record_attempt(args: argparse.Namespace) -> int:
     return 2 if out.get("code") == "USAGE" else 3
 
 
+LANE_SHOTS_STUB = {"generations": []}
+
+
+def lane_onboard(muse_film: str | Path, *, cap: str | None, film_id: str | None = None,
+                 root: Path = DEFAULT_FILMS_DIR, title: str | None = None) -> dict:
+    """Create or refresh the lane-only AFP film package of an existing Muse project (idempotent).
+
+    The package carries what the lane reads from AFP: film.json (film_id, a ``muse_requests`` cap), an empty-but-typed
+    04_shots.json (``{"generations": []}``: Muse shots have no AFP choreography/coverage, so none are invented; the
+    lane's slots and takes come from the Muse manifest) and the takes ledger. A refresh never rewrites a non-empty
+    04_shots.json and changes the cap only when ``cap`` is given. Fail closed: ``{"ok": False, "code", "reason"}``."""
+    def no(code: str, reason: str) -> dict:
+        return {"ok": False, "code": code, "reason": reason}
+    muse = Path(muse_film).resolve()
+    bible_path, manifest_path = muse / "story_bible.json", muse / "shots_manifest.json"
+    try:
+        bible = json.loads(bible_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return no("MUSE_PROJECT_INVALID", f"{muse}: story_bible.json / shots_manifest.json unreadable "
+                                          f"({type(exc).__name__})")
+    if not isinstance(bible, dict) or not isinstance(manifest, dict) or not isinstance(manifest.get("shots"), list):
+        return no("MUSE_PROJECT_INVALID", f"{muse}: story_bible.json or shots_manifest.json is not a Muse project")
+    bible_id = str(bible.get("film_id") or "").strip()
+    fid = (film_id or bible_id or muse.name).strip()
+    if bible_id and fid != bible_id:
+        return no("FILM_ID_CONFLICT", f"--film-id {fid!r} differs from the Muse bible's film_id {bible_id!r}")
+    cap_value: float | str | None = None
+    if cap is not None:
+        if str(cap).strip().lower() == "unlimited":
+            cap_value = "unlimited"
+        else:
+            try:
+                cap_value = float(cap)
+            except ValueError:
+                cap_value = -1.0
+            if not cap_value >= 0:
+                return no("USAGE", "--cap must be a number >= 0 or 'unlimited'")
+    target = Path(root) / fid
+    created = not (target / "film.json").is_file()
+    try:
+        if created:
+            if target.exists() and any(target.iterdir()):
+                return no("PACKAGE_NOT_EMPTY", f"{target} exists without film.json; refusing to overwrite")
+            if cap_value is None:
+                return no("USAGE", "a new lane film needs --cap N|unlimited (muse_requests)")
+            scaffold(fid, "drama", Path(root), title or str(bible.get("project_title") or fid))
+        header = FilmHeader.model_validate(json.loads((target / "film.json").read_text(encoding="utf-8")))
+        if header.film_id != fid:
+            return no("FILM_ID_CONFLICT", f"{target}/film.json is film {header.film_id!r}, not {fid!r}")
+        if cap_value is not None:
+            header.budget.caps["muse_requests"] = cap_value
+            save_header(target, header)
+        shots_file = target / STAGE_FILES["shots"]
+        shots_raw = json.loads(shots_file.read_text(encoding="utf-8")) if shots_file.is_file() else {}
+        stubbed = shots_raw == {}
+        if stubbed:
+            shots_file.write_text(json.dumps(LANE_SHOTS_STUB) + "\n", encoding="utf-8", newline="\n")
+    except (OSError, ValueError, PackageError) as exc:
+        return no("ERROR", f"{type(exc).__name__}: {exc}"[:300])
+    cap_now = FilmHeader.model_validate(json.loads((target / "film.json").read_text(encoding="utf-8"))).budget.caps.get("muse_requests")
+    return {"ok": True, "code": "OK", "reason": "", "film_id": fid, "film_root": str(target.resolve()),
+            "muse_film": str(muse), "created": created, "shots_stubbed": stubbed, "cap_muse_requests": cap_now,
+            "manifest_shots": len(manifest["shots"])}
+
+
 def _lane(args: argparse.Namespace) -> int:
     """``afp-film lane``: S2-lite jobs and intake, synchronous. Exit 0 ok, 1 needs attention, 2 usage, 3 refused/error."""
     import sqlite3
@@ -220,6 +286,13 @@ def _lane(args: argparse.Namespace) -> int:
     from film_pipeline.agentic import lane_jobs as LJ
     if args.verb == "record-attempt":   # the lane's locked check-and-record: no job store, no token, no broker call
         return _lane_record_attempt(args)
+    if args.verb == "onboard":   # create / refresh the lane-only film package of a Muse project; no job store
+        if not args.muse_film:
+            out = {"ok": False, "code": "USAGE", "reason": "onboard needs --muse-film"}
+        else:
+            out = lane_onboard(args.muse_film, cap=args.cap, film_id=args.film_id, root=args.root, title=args.title)
+        _emit(out)
+        return 0 if out.get("ok") else (2 if out.get("code") == "USAGE" else 3)
     try:
         store = LJ.JobStore(args.jobs_db)
         if args.verb == "prepare":
@@ -709,10 +782,18 @@ def main(argv: list[str] | None = None) -> int:
                     "failures (never deletes), updates the film ledger attempts, writes event rows in the same "
                     "transaction as each state change. Idempotent.\n"
                     "status --job KEY_OR_DIR: the job, its children and events.\n"
+                    "onboard --muse-film DIR [--cap N|unlimited] [--film-id ID] [--root DIR]: create or refresh the "
+                    "lane-only film package of an existing Muse project (film.json with a muse_requests cap, "
+                    "04_shots.json {\"generations\": []}); idempotent, never rewrites a non-empty 04_shots.json.\n"
                     "record-attempt (JSON payload on stdin, no token): the lane's one locked check-and-record of a whole "
                     "batch in the film ledger before Enter (contract section 5), all slots or none; refuses with "
                     "FILM_LEDGER_UNREADABLE, BLOCKED_BY_FILM_LEDGER, TAKE_IDENTITY_EXISTS or REBIND_REFUSED (exit 3).")
-    ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt"])
+    ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt", "onboard"])
+    ln.add_argument("--muse-film", type=Path, help="onboard: the Muse project directory")
+    ln.add_argument("--cap", help="onboard: the film's muse_requests cap (a number or 'unlimited'; required on create)")
+    ln.add_argument("--film-id", help="onboard: film id (default: the bible's film_id, else the Muse dir name)")
+    ln.add_argument("--root", type=Path, default=DEFAULT_FILMS_DIR, help="onboard: directory holding film packages")
+    ln.add_argument("--title", help="onboard: film title on create (default: the bible's project_title)")
     ln.add_argument("--spec", type=Path, help="prepare: the batch spec (JSON)")
     ln.add_argument("--job", default="", help="intake/status: the job_key or the 12-hex job_dir")
     ln.add_argument("--jobs-db", type=Path, help="job database (default: <state dir>/studio_jobs.sqlite3)")
