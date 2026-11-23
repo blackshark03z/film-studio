@@ -1,0 +1,198 @@
+"""L47 late-result reconcile: a lane that sent its batch but gave up waiting (SUBMITTED_NO_RESULT) leaves the job
+AMBIGUOUS / LANE_CUSTODY_AMBIGUOUS and the lease held; once Muse ``recover-result`` fetched the result zip and
+recomputed the lane result, ``intake --reconcile-late-result`` registers the exact RESULTs and settles the broker
+children with an audited RECONCILE_LATE_RESULT. Fixtures only: no Muse process, no network."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import zipfile
+
+from film_pipeline.agentic import broker as B
+from test_s2_lite_intake import intake, states, take_files, attempt_of
+from s2_lite_support import make_world
+
+ZIP = "batch_result.zip"
+
+
+def _audit_rows(w, action="RECONCILE_LATE_RESULT"):
+    with sqlite3.connect(w.broker.db_path) as conn:   # explicit columns: never the lease token
+        return conn.execute("SELECT child_key, action, reason FROM child_audit WHERE lease_key = ? AND action = ? "
+                            "ORDER BY id", (w.lease_key, action)).fetchall()
+
+
+def _gave_up_world(tmp_path, n=2):
+    """The lane passed the pre-Enter check (broker children SUBMITTING), sent, and timed out waiting: lane result
+    FAILED / SUBMITTED_NO_RESULT with every child AMBIGUOUS. A first intake holds the job AMBIGUOUS."""
+    w = make_world(tmp_path, n=n)
+    assert w.check(*range(n))["go"]
+    w.write_ledger([w.attempt(i, "PENDING_SEND") for i in range(n)])
+    w.write_lane_result([w.lane_child(i, "AMBIGUOUS") for i in range(n)], status="FAILED",
+                        reason="SUBMITTED_NO_RESULT", simulate=False)
+    first = intake(w)
+    assert first["state"] == "AMBIGUOUS", first
+    assert {r for _s, r in states(w).values()} == {"LANE_CUSTODY_AMBIGUOUS"}, states(w)
+    assert all(w.child_row(i)["final"] == 0 for i in range(n))
+    return w
+
+
+def _recover(w, *, custody=None, late=True, zip_sha=None):
+    """What Muse ``recover-result`` leaves: the result zip in the batch dir, clips + receipts unpacked, and a
+    recomputed lane result carrying the ``late_result`` record."""
+    n = len(w.slots)
+    zpath = w.batch_dir() / ZIP
+    with zipfile.ZipFile(zpath, "w") as z:
+        z.writestr("readme.txt", "late result")
+    for i in range(n):
+        w.write_clip(i)
+        w.write_receipt(i)
+    custody = custody or ["RESULT"] * n
+    extra = {"simulate": False}
+    if late:
+        extra["late_result"] = {"result_zip": ZIP,
+                                "result_zip_sha256": zip_sha or hashlib.sha256(zpath.read_bytes()).hexdigest(),
+                                "chat_url_source": "operator", "unpack_verified": True}
+    w.write_lane_result([w.lane_child(i, c) for i, c in enumerate(custody)], **extra)
+
+
+def _frozen(w):
+    return (states(w), take_files(w), json.dumps(w.read_ledger(), sort_keys=True),
+            [w.child_row(i) for i in range(len(w.slots))], len(_audit_rows(w)))
+
+
+def test_reconcile_actions_include_the_late_result_transition():
+    assert B.RECONCILE_ACTIONS == ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT")
+
+
+def test_late_reconcile_registers_exact_results_and_settles_the_children_with_an_audit(tmp_path):
+    w = _gave_up_world(tmp_path)
+    _recover(w)
+    out = intake(w, reconcile_late_result=True)
+    assert out["ok"] and out["state"] == "REGISTERED", out
+    assert states(w) == {"shot_01": ("REGISTERED", "RESULT_EXACT_EVIDENCE_LATE"),
+                         "shot_02": ("REGISTERED", "RESULT_EXACT_EVIDENCE_LATE")}
+    assert take_files(w) == ["S1_v1_t1.mp4", "S2_v1_t1.mp4"]
+    for i in (0, 1):
+        assert attempt_of(w, i)["status"] == "RESOLVED"
+        row = w.child_row(i)
+        assert row["final"] == 1 and row["outcome"] != "NOT_SENT"
+    assert w.store.find_job(w.job["job_key"])["broker_settled"] == 1
+    rows = _audit_rows(w)
+    assert [r[0] for r in rows] == [w.slot(0)["child_key"], w.slot(1)["child_key"]]
+    for i, (_ck, action, reason) in enumerate(rows):
+        assert action == "RECONCILE_LATE_RESULT"
+        assert f"request_id={w.slot(i)['request_id']}" in reason
+        assert f"{w.slot(i)['slot_id']}_receipt.json" in reason and "source=operator" in reason
+    assert "lease_token" not in json.dumps(w.store.events(job_key=w.job["job_key"]), default=str)
+
+
+def test_a_normal_intake_does_not_reopen_the_held_job(tmp_path):
+    w = _gave_up_world(tmp_path)
+    _recover(w)
+    before = _frozen(w)
+    again = intake(w)
+    assert again["state"] == "AMBIGUOUS" and _frozen(w) == before
+
+
+def _refused(w, **kw):
+    before = _frozen(w)
+    out = intake(w, **kw)
+    assert not out["ok"] and out["changed"] is False, out
+    assert _frozen(w) == before and take_files(w) == [] and _audit_rows(w) == []
+    assert all(w.child_row(i)["final"] == 0 for i in range(len(w.slots)))
+    return out
+
+
+def test_late_reconcile_refuses_without_a_late_result_record(tmp_path):
+    w = _gave_up_world(tmp_path)
+    _recover(w, late=False)
+    out = _refused(w, reconcile_late_result=True)
+    assert out["code"] == "RECONCILE_NOT_APPLICABLE" and "late_result" in out["reason"]
+
+
+def test_late_reconcile_refuses_when_the_zip_no_longer_matches_its_sha(tmp_path):
+    w = _gave_up_world(tmp_path)
+    _recover(w, zip_sha="0" * 64)
+    out = _refused(w, reconcile_late_result=True)
+    assert out["code"] == "RECONCILE_NOT_APPLICABLE" and "sha256" in out["reason"]
+
+
+def test_late_reconcile_refuses_a_missing_zip(tmp_path):
+    w = _gave_up_world(tmp_path)
+    _recover(w)
+    (w.batch_dir() / ZIP).unlink()
+    out = _refused(w, reconcile_late_result=True)
+    assert out["code"] == "RECONCILE_NOT_APPLICABLE"
+
+
+def test_late_reconcile_is_all_or_nothing(tmp_path):
+    w = _gave_up_world(tmp_path)
+    _recover(w, custody=["RESULT", "AMBIGUOUS"])
+    out = _refused(w, reconcile_late_result=True)
+    assert {s for s, _r in states(w).values()} == {"AMBIGUOUS"}, out
+
+
+def test_the_two_reconcile_flags_are_exclusive(tmp_path):
+    w = _gave_up_world(tmp_path)
+    _recover(w)
+    out = _refused(w, reconcile_late_result=True, reconcile_prepared=True)
+    assert out["code"] == "RECONCILE_NOT_APPLICABLE" and "exclusive" in out["reason"]
+
+
+def test_late_reconcile_refuses_a_job_that_is_not_held_for_lane_custody(tmp_path):
+    w = make_world(tmp_path)
+    w.clean_run()
+    assert intake(w)["state"] == "REGISTERED"
+    out = intake(w, reconcile_late_result=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and out["changed"] is False
+
+
+def test_late_reconcile_refuses_a_child_that_never_passed_the_pre_enter_check(tmp_path):
+    # No check(): broker children stay PREPARING; the held reason is then CHILD_PREPARING_WITH_EVIDENCE or the lane
+    # custody, and in either case a late reconcile must not settle a never-submitted child.
+    w = make_world(tmp_path)
+    w.write_ledger([w.attempt(i, "PENDING_SEND") for i in range(2)])
+    w.write_lane_result([w.lane_child(i, "AMBIGUOUS") for i in range(2)], status="FAILED",
+                        reason="SUBMITTED_NO_RESULT", simulate=False)
+    assert intake(w)["state"] == "AMBIGUOUS"
+    _recover(w)
+    _refused(w, reconcile_late_result=True)
+    assert all(w.child_row(i)["phase"] == "PREPARING" for i in range(2))
+
+
+def test_late_reconcile_refuses_when_a_take_destination_holds_other_bytes(tmp_path):
+    """Codex L47 #1: placement must not downgrade one child while the other is committed and settled."""
+    w = _gave_up_world(tmp_path)
+    _recover(w)
+    (w.film / "takes").mkdir(parents=True, exist_ok=True)
+    (w.film / "takes" / "S2_v1_t1.mp4").write_bytes(b"someone else's take")
+    before = _frozen(w)
+    out = intake(w, reconcile_late_result=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED" and "shot_02" in out["reason"], out
+    assert _frozen(w) == before and take_files(w) == ["S2_v1_t1.mp4"] and _audit_rows(w) == []
+    assert all(w.child_row(i)["final"] == 0 for i in range(2))
+
+
+def test_late_reconcile_settles_nothing_when_a_register_is_refused_after_placement(tmp_path, monkeypatch):
+    from film_pipeline.production import takes as T
+    real = T.register_take
+
+    def flaky(afp_root, film_id, shot_id, *a, **k):
+        if shot_id == w.slot(1)["shot_id"]:
+            raise ValueError("refused")
+        return real(afp_root, film_id, shot_id, *a, **k)
+
+    w = _gave_up_world(tmp_path)
+    _recover(w)
+    ledger_before = json.dumps(w.read_ledger(), sort_keys=True)
+    monkeypatch.setattr(T, "register_take", flaky)
+    out = intake(w, reconcile_late_result=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert json.dumps(w.read_ledger(), sort_keys=True) == ledger_before and _audit_rows(w) == []
+    assert all(w.child_row(i)["final"] == 0 for i in range(2))
+    assert {s for s, _r in states(w).values()} == {"AMBIGUOUS"}
+    monkeypatch.setattr(T, "register_take", real)   # the re-run is idempotent and completes
+    again = intake(w, reconcile_late_result=True)
+    assert again["ok"] and again["state"] == "REGISTERED", again
+    assert all(w.child_row(i)["final"] == 1 for i in range(2))

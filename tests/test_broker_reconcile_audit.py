@@ -25,7 +25,7 @@ def _lease_state(w):
 
 
 def test_the_only_audited_reconcile_action_is_reconcile_result():
-    assert RECONCILE_ACTIONS == ("RECONCILE_RESULT",)
+    assert RECONCILE_ACTIONS == ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT")
 
 
 def test_a_preparing_child_is_closed_as_spent_with_one_audit_row_in_the_same_transaction(tmp_path):
