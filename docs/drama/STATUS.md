@@ -1,3 +1,19 @@
+# 2026-11-23 20:35 — Coordinator: late-result recovery merged, runtime tag -13 built
+
+- Merged `claude/relaxed-joliot-8128fb` into main (6b3ef998). Contents: dispatch receipts, `pool_runner recover-result`,
+  `lane intake --reconcile-late-result`. Codex R1 (2 High, 1 Medium) and R2 (1 High, 1 Medium) were all fixed
+  (814c1c2e, a7e4ec92). 477 recovery + regression tests passed.
+- The first `runtime build` failed with `RUNTIME_BUILD_SCANNER`: the test URLs `user@...` sat next to `secret`/`token`.
+  c735423f makes those strings neutral; the test meaning is unchanged.
+- Tag `studio-rt-20261123-13` (annotated, local) is on c735423f, built under `D:/film-work/_rt` with `--browsers-from` -12.
+  Manifest sha256 `d18e8aa83f44f9f706c9905032119ac43dbf14cf94dac8ef7f79667f7ad7fd77`; `runtime check` ok.
+  Before the build, run `git worktree prune` if a deleted runtime dir is still registered.
+- All 4 lane accounts are still held: A vt1b1, B vt1b2, C kr6, D wd1b2. These sends predate receipts.
+  The recovery session local_9399cdbb now builds automatic chat discovery (read-only scan of recent chats for
+  `<batch_id>_result.zip`), so no Owner manual work is needed. After the merge it runs real recover + reconcile intake.
+- P1 (local_a27ae844) waits for the account release, then moves to -13 and reruns take-1 waves b3/b1/b2/b4 with fresh versions.
+- Next: review and merge chat discovery, preprod-fast and throughput-opt, then tag -14.
+
 # 2026-11-23 - P1 update (coordinator-2 child, Sonnet): wd1b2 on acc D SUBMITTED_NO_RESULT, all 4 lane accounts held
 
 - wd1b2 (D acc_2d9dce62, S07-S12 v3 take 1) timed out after the L47 2400 s wait: SUBMITTED_NO_RESULT, 6 AMBIGUOUS, lease
