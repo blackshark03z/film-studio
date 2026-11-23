@@ -194,10 +194,13 @@ def claim_profile(account_id: str, *, claimant: str, epoch: int, db: str | Path 
 
 
 @_guard
-def probe(account_id: str, *, weekly_remaining_pct: float, db: str | Path | None = None) -> dict[str, Any]:
-    """Record a quota probe (Muse: ``weekly_remaining_pct`` from the Settings page)."""
-    acct = _broker(db).record_probe(account_id, weekly_remaining_pct)
-    return _ok(account_id=acct["account_id"], weekly_remaining_pct=acct["weekly_remaining_pct"])
+def probe(account_id: str, *, weekly_remaining_pct: float, bonus_remaining_pct: float | None = None,
+          db: str | Path | None = None) -> dict[str, Any]:
+    """Record a quota probe (Muse: ``weekly_remaining_pct`` and, when known, ``bonus_remaining_pct`` from the
+    Settings page)."""
+    acct = _broker(db).record_probe(account_id, weekly_remaining_pct, bonus_remaining_pct=bonus_remaining_pct)
+    return _ok(account_id=acct["account_id"], weekly_remaining_pct=acct["weekly_remaining_pct"],
+               bonus_remaining_pct=acct["bonus_remaining_pct"])
 
 
 @_guard

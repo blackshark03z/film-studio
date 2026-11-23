@@ -154,7 +154,8 @@ def _accounts(args: argparse.Namespace) -> int:
                 slots[kind.strip()] = int(n)
             broker.register_account(args.account, args.credits, provider=args.provider, label=args.label,
                                     slots=slots or None, quota_mode=args.quota_mode, quota_unit=args.quota_unit,
-                                    daily_quota=args.daily_quota, probe_max_age_s=args.probe_max_age_s,
+                                    daily_quota=args.daily_quota, daily_video_cap=args.daily_video_cap,
+                                    probe_max_age_s=args.probe_max_age_s,
                                     reserve_pct=args.reserve_pct, cdp_endpoint=args.cdp_endpoint, project=args.project)
         elif args.verb == "set-state":
             if not args.state:
@@ -165,7 +166,8 @@ def _accounts(args: argparse.Namespace) -> int:
             if args.weekly_remaining_pct is None:
                 _emit({"ok": False, "error": "accounts probe needs --weekly-remaining-pct"})
                 return 2
-            broker.record_probe(args.account, args.weekly_remaining_pct)
+            broker.record_probe(args.account, args.weekly_remaining_pct,
+                                bonus_remaining_pct=args.bonus_remaining_pct)
     except (KeyError, ValueError, RuntimeError) as exc:
         _emit({"ok": False, "error": str(exc.args[0] if isinstance(exc, KeyError) and exc.args else exc)})
         return 1
@@ -393,7 +395,8 @@ def _broker_api(args: argparse.Namespace) -> int:
         if args.weekly_remaining_pct is None:
             out = {"ok": False, "code": "USAGE", "reason": "probe needs --weekly-remaining-pct"}
         else:
-            out = api.probe(args.account, weekly_remaining_pct=args.weekly_remaining_pct, db=db)
+            out = api.probe(args.account, weekly_remaining_pct=args.weekly_remaining_pct,
+                            bonus_remaining_pct=args.bonus_remaining_pct, db=db)
     elif args.verb == "import-legacy":
         out = api.import_legacy(args.films_dir or "", db=db) if args.films_dir else             {"ok": False, "code": "USAGE", "reason": "import-legacy needs --films-dir"}
     elif args.verb == "import-resolve":
@@ -695,6 +698,8 @@ def main(argv: list[str] | None = None) -> int:
     ac.add_argument("--quota-mode", choices=["constant", "probed"], help="register: where the quota comes from")
     ac.add_argument("--quota-unit", choices=["credits", "VND", "USD", "muse_requests"])
     ac.add_argument("--daily-quota", type=float, help="register: a per-day quota on this account (constant mode)")
+    ac.add_argument("--daily-video-cap", type=float,
+                    help="register: video generations per day on this account (default: the provider's, Muse 200)")
     ac.add_argument("--probe-max-age-s", type=float, help="register: a probe older than this is refused")
     ac.add_argument("--reserve-pct", type=float, help="register: a probe below this weekly %% is refused")
     ac.add_argument("--slots", action="append", default=[], metavar="KIND=N",
@@ -705,6 +710,7 @@ def main(argv: list[str] | None = None) -> int:
     ac.add_argument("--by", default="", help="set-state: human:<id> or agent:<id>")
     ac.add_argument("--reason", default="")
     ac.add_argument("--weekly-remaining-pct", type=float, help="probe: the weekly quota left, in percent")
+    ac.add_argument("--bonus-remaining-pct", type=float, help="probe: the bonus tokens left, in percent (optional)")
     bk = actions.add_parser(
         "broker", formatter_class=argparse.RawDescriptionHelpFormatter,
         help="the broker's public lane API (agentic/broker_api.py), JSON out; exit 0 ok, 1 refused (NOT_SENT_PROVEN, "
@@ -760,6 +766,7 @@ def main(argv: list[str] | None = None) -> int:
     bk.add_argument("--claimant", default="", help="login-check/claim: the lane's profile-claim id")
     bk.add_argument("--result", default="", help="login-result: ok or failed")
     bk.add_argument("--weekly-remaining-pct", type=float, help="probe: the weekly quota left, in percent")
+    bk.add_argument("--bonus-remaining-pct", type=float, help="probe: the bonus tokens left, in percent (optional)")
     bk.add_argument("--holder", default="")
     bk.add_argument("--epoch", type=int)
     bk.add_argument("--state", default="", help="mark: SUBMITTING, AMBIGUOUS, PASSED, PROVIDER_FAILED, "

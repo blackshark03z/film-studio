@@ -69,6 +69,7 @@ RELOGIN_INTERVAL_S = 2 * 3600.0
 RELOGIN_MAX_FAILURES = 2
 DEFAULT_PROBE_MAX_AGE_S = 6 * 3600.0
 DEFAULT_RESERVE_PCT = 10.0
+DEFAULT_DAILY_VIDEO_CAP = {"muse": 200.0}  # Muse: 200 video generations per account per day
 _PROCESS_HOLDER: tuple[int, str] | None = None
 
 
@@ -281,6 +282,7 @@ class Broker:
         with closing(self._connect()) as conn, self._tx(conn):
             version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if version >= SCHEMA_VERSION:
+                self._ensure_quota_columns(conn)
                 return
             if version < 2:
                 self._schema_v1(conn)
@@ -289,6 +291,7 @@ class Broker:
                 self._migrate_v3(conn)
             self._migrate_v4(conn)
             self._migrate_v5(conn)
+            self._ensure_quota_columns(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
@@ -333,6 +336,7 @@ class Broker:
             "slots": "TEXT NOT NULL DEFAULT ''", "epoch": "INTEGER NOT NULL DEFAULT 1",
             "quota_mode": "TEXT NOT NULL DEFAULT 'constant'", "quota_unit": "TEXT NOT NULL DEFAULT 'credits'",
             "daily_quota": "REAL", "weekly_remaining_pct": "REAL", "probed_at": "REAL",
+            "bonus_remaining_pct": "REAL", "daily_video_cap": "REAL",
             "probe_max_age_s": f"REAL NOT NULL DEFAULT {DEFAULT_PROBE_MAX_AGE_S}",
             "reserve_pct": f"REAL NOT NULL DEFAULT {DEFAULT_RESERVE_PCT}",
             "reprobe_requested": "INTEGER NOT NULL DEFAULT 0",
@@ -437,6 +441,17 @@ class Broker:
             action TEXT NOT NULL, incarnation TEXT NOT NULL DEFAULT '', epoch INTEGER, reason TEXT NOT NULL DEFAULT '')""")
 
     @staticmethod
+    def _ensure_quota_columns(conn: sqlite3.Connection) -> None:
+        """Additive columns, no schema bump: a probe may carry the gifted bonus-token percentage
+        (``bonus_remaining_pct``) and an account may carry its own daily video cap (``daily_video_cap``; NULL = the
+        provider default). Both nullable. Kept at schema 5 on purpose: frozen runtime tags check the broker schema for
+        equality, and extra nullable columns do not change anything they read or write."""
+        acols = {r["name"] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        for col in ("bonus_remaining_pct", "daily_video_cap"):
+            if col not in acols:
+                conn.execute(f"ALTER TABLE accounts ADD COLUMN {col} REAL")
+
+    @staticmethod
     def _audit(conn: sqlite3.Connection, lease_key: str, child_key: str, action: str, *, incarnation: str = "",
                epoch: int | None = None, reason: str = "") -> None:
         conn.execute("INSERT INTO child_audit (at, lease_key, child_key, action, incarnation, epoch, reason) VALUES "
@@ -456,6 +471,7 @@ class Broker:
         quota_mode: str | None = None,
         quota_unit: str | None = None,
         daily_quota: float | None = None,
+        daily_video_cap: float | None = None,
         probe_max_age_s: float | None = None,
         reserve_pct: float | None = None,
         cdp_endpoint: str | None = None,
@@ -493,7 +509,7 @@ class Broker:
                 "label": None if label is None else label.strip(),
                 "slots": None if slots is None else json.dumps({k: int(v) for k, v in slots.items()}, sort_keys=True),
                 "quota_mode": quota_mode, "quota_unit": quota_unit,
-                "daily_quota": daily_quota, "probe_max_age_s": probe_max_age_s, "reserve_pct": reserve_pct,
+                "daily_quota": daily_quota, "daily_video_cap": daily_video_cap, "probe_max_age_s": probe_max_age_s, "reserve_pct": reserve_pct,
                 "cdp_endpoint": None if cdp_endpoint is None else _norm_cdp(cdp_endpoint),
                 "project": None if project is None else project.strip(),
             }
@@ -510,15 +526,22 @@ class Broker:
         own = json.loads(acct["slots"]) if acct["slots"] else {}
         return {**DEFAULT_SLOTS.get(acct["provider"], {"video": 1, "stills": 1}), **own}
 
-    def record_probe(self, account_id: str, weekly_remaining_pct: float, *, probed_at: float | None = None) -> dict:
-        """A lane's quota probe (Muse: ``weekly_remaining_pct`` from the Settings page). Clears a re-probe request."""
+    def record_probe(self, account_id: str, weekly_remaining_pct: float, *, bonus_remaining_pct: float | None = None,
+                     probed_at: float | None = None) -> dict:
+        """A lane's quota probe (Muse: ``weekly_remaining_pct`` and, when known, the gifted ``bonus_remaining_pct``
+        from the Settings page; both 0..100). A probe that does not know the bonus clears the stored one (None = no
+        bonus known). Clears a re-probe request."""
         pct = float(weekly_remaining_pct)
         if not 0.0 <= pct <= 100.0:
             raise ValueError("weekly_remaining_pct must be within 0..100")
+        bonus = None if bonus_remaining_pct is None else float(bonus_remaining_pct)
+        if bonus is not None and not 0.0 <= bonus <= 100.0:
+            raise ValueError("bonus_remaining_pct must be within 0..100")
         ts = float(time.time() if probed_at is None else probed_at)
         with closing(self._connect()) as conn, self._tx(conn):
-            if conn.execute("UPDATE accounts SET weekly_remaining_pct = ?, probed_at = ?, reprobe_requested = 0, "
-                            "updated_at = ? WHERE account_id = ?", (pct, ts, _iso_now(), account_id)).rowcount == 0:
+            if conn.execute("UPDATE accounts SET weekly_remaining_pct = ?, bonus_remaining_pct = ?, probed_at = ?, "
+                            "reprobe_requested = 0, updated_at = ? WHERE account_id = ?",
+                            (pct, bonus, ts, _iso_now(), account_id)).rowcount == 0:
                 raise KeyError(f"unknown account {account_id!r}")
             return dict(conn.execute("SELECT * FROM accounts WHERE account_id = ?", (account_id,)).fetchone())
 
@@ -607,6 +630,21 @@ class Broker:
                 return self._usage(conn, "unit = ? AND day = ?", (unit, d))
             return self._usage(conn, "unit = ? AND day = ? AND provider = ?", (unit, d, provider))
 
+    @staticmethod
+    def _video_cap(acct: sqlite3.Row | dict[str, Any]) -> float | None:
+        """The effective daily video-generation cap of an account: its own, else the provider default (None = none)."""
+        if acct["daily_video_cap"] is not None:
+            return float(acct["daily_video_cap"])
+        return DEFAULT_DAILY_VIDEO_CAP.get(acct["provider"])
+
+    @staticmethod
+    def _video_used(conn: sqlite3.Connection, account_id: str, day: str) -> float:
+        """Video generations reserved or spent by one account on ``day`` (local date); stills do not count."""
+        row = conn.execute("SELECT COALESCE(SUM(CASE r.state WHEN 'RESERVED' THEN r.amount WHEN 'SPENT' THEN r.spent "
+                           "ELSE 0 END), 0) FROM reservations r JOIN leases l ON l.lease_key = r.lease_key "
+                           "WHERE r.account_id = ? AND r.day = ? AND l.job_kind = 'video'", (account_id, day)).fetchone()
+        return float(row[0] or 0.0)
+
     # ---- eligibility ----------------------------------------------------------------------------------------------
     def _account_refusal(self, conn: sqlite3.Connection, acct: sqlite3.Row, req: AdmitRequest, total: float,
                          ts: float, day: str) -> tuple[str, bool]:
@@ -623,14 +661,21 @@ class Broker:
         slots = self._slots(acct).get(req.job_kind, 0)
         if len(req.children) > slots:
             return f"{aid} has {slots} {req.job_kind} slot(s); the batch has {len(req.children)}", False
+        if req.job_kind == "video":
+            cap = self._video_cap(acct)
+            if cap is not None:
+                used = self._video_used(conn, aid, day)
+                if used + len(req.children) > cap:
+                    return f"{aid} daily video cap: {used:g} used on {day} + {len(req.children)} > {cap:g}", False
         if acct["quota_mode"] == "probed":
             pct, at = acct["weekly_remaining_pct"], acct["probed_at"]
             if pct is None or at is None or ts - float(at) > float(acct["probe_max_age_s"]):
                 age = "never probed" if at is None else f"probe is {ts - float(at):.0f} s old"
                 return f"{aid}: {age} (max {acct['probe_max_age_s']:g} s); re-probe requested", True
-            if float(pct) < float(acct["reserve_pct"]):
-                return f"{aid}: weekly quota {float(pct):g}% is below the reserve {acct['reserve_pct']:g}%; " \
-                       f"re-probe requested", True
+            bonus = acct["bonus_remaining_pct"]
+            if float(pct) < float(acct["reserve_pct"]) and (bonus is None or float(bonus) <= 0.0):
+                return f"{aid}: weekly quota {float(pct):g}% is below the reserve {acct['reserve_pct']:g}% and no " \
+                       f"bonus tokens left; re-probe requested", True
         else:
             if acct["quota_unit"] != req.unit:
                 return f"{aid} keeps its quota in {acct['quota_unit']}, not {req.unit}", False
@@ -1707,12 +1752,14 @@ class Broker:
                 if acct["quota_mode"] == "probed":
                     age = None if acct["probed_at"] is None else round(ts - float(acct["probed_at"]))
                     quota = {"mode": "probed", "weekly_remaining_pct": acct["weekly_remaining_pct"],
-                             "probe_age_s": age, "max_age_s": acct["probe_max_age_s"], "reserve_pct": acct["reserve_pct"],
+                             "bonus_remaining_pct": acct["bonus_remaining_pct"], "probe_age_s": age, "max_age_s": acct["probe_max_age_s"], "reserve_pct": acct["reserve_pct"],
                              "reprobe_requested": bool(acct["reprobe_requested"])}
                 else:
                     quota = {"mode": "constant", "unit": acct["quota_unit"], "remaining": acct["credits"],
                              "daily_quota": acct["daily_quota"]}
-                state = self.account_state(conn, acct, ts, halted)
+                quota["video_today"] = self._video_used(conn, acct["account_id"], local_day(ts))
+                quota["daily_video_cap"] = self._video_cap(acct)
+                state =self.account_state(conn, acct, ts, halted)
                 held = ""
                 if state == "HELD" and lease is not None:
                     held = lease["note"]

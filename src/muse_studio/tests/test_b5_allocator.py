@@ -154,9 +154,9 @@ def test_probe_whitelist_and_shape(tmp_path, capsys, state):
     rows = json.loads(out)
     assert isinstance(rows, list) and [r["account_id"] for r in rows] == ["acc_00000001", "acc_00000002"]
     for row in rows:
-        assert list(row) == ["account_id", "status", "weekly_remaining_pct", "probed_at"]
+        assert list(row) == ["account_id", "status", "weekly_remaining_pct", "bonus_remaining_pct", "probed_at"]
     assert rows[0] == {"account_id": "acc_00000001", "status": "READY", "weekly_remaining_pct": 41.5,
-                       "probed_at": "2026-11-22T01:02:03"}
+                       "bonus_remaining_pct": None, "probed_at": "2026-11-22T01:02:03"}
     for secret in ("dummy-", "injected", "sid"):
         assert secret not in out
 
@@ -165,7 +165,8 @@ def test_probe_account_without_usage_info(tmp_path, capsys, state):
     rc, out, _ = _run(tmp_path, capsys, _accounts_file(tmp_path, [_acct(1, usage_info=None), {"id": "acc_x"}]))
     assert rc == 0
     rows = {r["account_id"]: r for r in json.loads(out)}
-    assert rows["acc_x"] == {"account_id": "acc_x", "status": None, "weekly_remaining_pct": None, "probed_at": None}
+    assert rows["acc_x"] == {"account_id": "acc_x", "status": None, "weekly_remaining_pct": None,
+                             "bonus_remaining_pct": None, "probed_at": None}
     assert rows["acc_00000001"]["weekly_remaining_pct"] is None
 
 
