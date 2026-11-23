@@ -396,6 +396,8 @@ class KeyframeComposer:
             stage = shot.get("staging") or {}
             state_insert = stage.get("kind") == "state_insert"
             source_action = stage.get("kind") == "source_action"
+            # The compiler leaves primary_character_id empty when nobody is present in the beat.
+            empty_scene = not chars_present and not primary_cid and not state_insert and not is_prop_insert
             hand_appearance_ref = None
             refs: List[Path] = []
             if is_prop_insert and not state_insert:
@@ -408,7 +410,7 @@ class KeyframeComposer:
                     cp = cls._resolve_character_ref(c_info, framing, anchors_dir)
                     if cp and cp not in refs:
                         refs.append(cp)
-                if not refs:
+                if not refs and not empty_scene:
                     cp = cls._resolve_character_ref(primary_char, framing, anchors_dir)
                     if cp:
                         refs.append(cp)
@@ -452,18 +454,32 @@ class KeyframeComposer:
             elif shot.get("is_multi_person") and len(chars_present) >= 2:
                 c1 = char_map.get(chars_present[0], {})
                 c2 = char_map.get(chars_present[1], {})
-                c1_look = c1.get("look_verbatim", "")
-                if chars_present[0] == primary_cid and wardrobe:
-                    c1_look = char_look
+                def _look_with_wardrobe(cid: str, c: Dict[str, Any]) -> str:
+                    # Each character keeps its own chapter wardrobe, not only the primary one (barefoot, towel...).
+                    if cid == primary_cid and wardrobe:
+                        return char_look
+                    look = c.get("look_verbatim", "")
+                    w_map = c.get("wardrobe_by_chapter")
+                    w = str(w_map.get(chapter_id) or "").strip() if isinstance(w_map, dict) else ""
+                    return f"{look.rstrip('.')}. Current scene wardrobe: {w.rstrip('.')}." if w else look
+
+                c1_look = _look_with_wardrobe(chars_present[0], c1)
+                c2_look = _look_with_wardrobe(chars_present[1], c2)
                 subject_desc = (
                     f"Two characters in frame facing each other across the space: "
                     f"Screen-left: {c1_look} ({c1.get('axis_gaze', 'looking screen-right')}). "
-                    f"Screen-right: {c2.get('look_verbatim', '')} ({c2.get('axis_gaze', 'looking screen-left')})."
+                    f"Screen-right: {c2_look} ({c2.get('axis_gaze', 'looking screen-left')})."
                 )
                 # The video prompt holds the authored opening state, so the first frame must show it too.
                 opening = shot.get("opening_state")
                 if opening:
                     subject_desc += f" Opening state: {opening.rstrip('.')}."
+            elif empty_scene:
+                # Nobody is present in this beat: draw the setting alone.
+                opening = shot.get("opening_state")
+                subject_desc = "An empty scene: no people, no figures and no silhouettes anywhere in frame." + (
+                    f" Opening state: {opening.rstrip('.')}." if opening else ""
+                )
             else:
                 # The authored opening state of the beat wins over the generic neutral pose.
                 opening = shot.get("opening_state")
@@ -487,7 +503,7 @@ class KeyframeComposer:
             elif shot.get("is_flashback"):
                 kf_cinema_notes.append("Lighting: warm nostalgic golden-hour flashback tones.")
             kf_cinema_str = " ".join(kf_cinema_notes)
-            anatomy_note = "" if state_insert else "Five distinct fingers on visible hands, no extra fingers. "
+            anatomy_note = "" if (state_insert or empty_scene) else "Five distinct fingers on visible hands, no extra fingers. "
 
             prompt = (
                 f"16:9 widescreen cinematic film still, {framing}, {visual_style}. {kf_cinema_str} "

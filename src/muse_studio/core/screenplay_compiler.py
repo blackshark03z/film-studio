@@ -534,7 +534,9 @@ class ScreenplayCompiler:
                 speaker, chars_present, char_map
             )
             primary_cid = primary_char.get("id") or (chars_present[0] if chars_present else "CHAR_DEFAULT")
-            if state_insert:
+            # A beat with nobody present is an empty setting: no cast, no character reference.
+            empty_scene = not chars_present and not speaker and not stage.get("character_id") and not state_insert
+            if state_insert or empty_scene:
                 primary_char, primary_cid = {}, None
             char_desc = primary_char.get("look_verbatim", "a realistic adult character")
             wardrobe = (b.get("wardrobe_override") or "").strip() or cls._resolve_chapter_wardrobe(primary_char, chapter_id)
@@ -658,7 +660,12 @@ class ScreenplayCompiler:
                 # Ghép mô tả đa nhân vật nếu là Two-Shot/OTS
                 if is_multi:
                     other_cids = [c for c in chars_present if c != primary_cid]
-                    other_desc = char_map.get(other_cids[0], {}).get("look_verbatim", "") if other_cids else ""
+                    other_info = char_map.get(other_cids[0], {}) if other_cids else {}
+                    other_desc = other_info.get("look_verbatim", "")
+                    # The other character keeps its own chapter wardrobe too (barefoot, towel...).
+                    other_wardrobe = cls._resolve_chapter_wardrobe(other_info, chapter_id) if other_info else None
+                    if other_desc and other_wardrobe:
+                        other_desc = f"{other_desc.rstrip('.')}. Current scene wardrobe: {other_wardrobe.rstrip('.')}"
                     subject_block = (
                         f"Primary speaker: {char_desc} ({locked_gaze}). "
                         + (f"Other character present across the axis: {other_desc}." if other_desc else "")
@@ -779,6 +786,12 @@ class ScreenplayCompiler:
                     )
                     subject = f"Subject: The prop and one hand with the wardrobe sleeve matching Image 1. {prop_notes}"
                     cast_clause = "Keep all faces out of frame for the entire take."
+                elif empty_scene:
+                    opening = f"Image 1 is the exact first frame of the shot, {framing}. "
+                    subject = f"Subject: the empty setting itself. {prop_notes}"
+                    hold = f"Hold the exact opening state of image 1: {opening_state.rstrip('.')}. " if opening_state else ""
+                    timeline = f"{hold}{action_safe} "
+                    cast_clause = "Keep all people, figures and silhouettes out of frame for the entire take."
                 else:
                     opening = f"Image 1 is the exact first frame of the shot, {framing}, {locked_gaze}. "
                     silence_clause = (
@@ -810,7 +823,7 @@ class ScreenplayCompiler:
                     f"No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens."
                 ).strip()
                 if sixpart:
-                    six_faces = not (state_insert or source_action or is_prop_insert)
+                    six_faces = not (state_insert or source_action or is_prop_insert or empty_scene)
                     six = {
                         "Characters": f"{subject} {cast_clause}",
                         "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
