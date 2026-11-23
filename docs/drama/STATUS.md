@@ -1,3 +1,20 @@
+# 2026-11-24 — Coordinator: chat discovery + preprod gate/axis merged, runtime tag -14 built
+
+- Merged `claude/l47-chat-discovery` (e7e7e2ff): `pool_runner recover-result <job> --discover --max-chats N` finds the
+  result chat of a lease that has no dispatch receipt (read-only headless scan, newest first, exact zip name, halt and
+  challenge honoured, login expiry -> NEEDS_LOGIN). Not yet proven on the live Muse sidebar.
+- Merged preprod-fast review gate + resumable waves (c1c1af2c) and `claude/preprod-axis-fix` (a73db94c, L48): chunk
+  briefs get the bible screen axis by code (`preprod axis`), the review gate fails AXIS_MISMATCH as HARD.
+- Tests on main after merge: 333 passed (preprod, axis, discovery, recovery, data marker, broker lane contract, P1
+  onboard). Run with an absolute PYTHONPATH (`PYTHONPATH="$(pwd -W)/src"`): a relative one makes the subprocess tests of
+  test_m3_data_marker fail (environment, not code).
+- Runtime tag `studio-rt-20261123-14` (a73db94c, local, not pushed), manifest sha256
+  229eba6ebf1b9c6e6888fbec55ea9b0452ebafd49acd77d54038df40899d43a7, runtime check ok.
+- P1 now runs the real discovery recovery for the 4 held leases through -14 (D first, A last after orphan b14835c543d8).
+- throughput-opt (`afp-film lane run --plan`, stage timings) not merged: Codex r2 NO HIGH but 3 Medium (hold lost on an
+  ERROR retry, reconcile retry repeats a non-idempotent flag, timing row written on a refused job path). Fixes in
+  progress; it goes into tag -15.
+
 # 2026-11-23 23:30 - farmer25 (run session, Sonnet): preprod done, lane offline-ready, waiting on a free account
 
 - Preprod finished before the limit: 313 beats (about 24.3 min planned, 98 dialogue), 0 coverage / bible / staging warnings,
