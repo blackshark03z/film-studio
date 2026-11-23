@@ -324,10 +324,17 @@ class ScreenplayCompiler:
         return False, False
 
     @classmethod
-    def _resolve_chapter_wardrobe(cls, char_info: Dict[str, Any], chapter_id: str) -> Optional[str]:
+    def _resolve_chapter_wardrobe(
+        cls, char_info: Dict[str, Any], chapter_id: str, beat_id: Optional[str] = None
+    ) -> Optional[str]:
+        """Wardrobe for one character: a beat key ("B09-B14") wins over its chapter key ("CH01")."""
         w_map = char_info.get("wardrobe_by_chapter") or {}
         if not isinstance(w_map, dict) or not w_map:
             return None
+        if beat_id:
+            for wk, val in w_map.items():
+                if val and cls._match_window_key(str(wk), chapter_id=None, beat_id=beat_id)[0]:
+                    return str(val).strip()
         if chapter_id in w_map and w_map[chapter_id]:
             return str(w_map[chapter_id]).strip()
         for wk, val in w_map.items():
@@ -539,7 +546,7 @@ class ScreenplayCompiler:
             if state_insert or empty_scene:
                 primary_char, primary_cid = {}, None
             char_desc = primary_char.get("look_verbatim", "a realistic adult character")
-            wardrobe = (b.get("wardrobe_override") or "").strip() or cls._resolve_chapter_wardrobe(primary_char, chapter_id)
+            wardrobe = (b.get("wardrobe_override") or "").strip() or cls._resolve_chapter_wardrobe(primary_char, chapter_id, beat_id)
             if wardrobe:
                 sep = " " if char_desc.rstrip().endswith(".") else ". "
                 char_desc = f"{char_desc.rstrip()}{sep}Current scene wardrobe: {wardrobe.rstrip('.')}."
@@ -663,7 +670,7 @@ class ScreenplayCompiler:
                     other_info = char_map.get(other_cids[0], {}) if other_cids else {}
                     other_desc = other_info.get("look_verbatim", "")
                     # The other character keeps its own chapter wardrobe too (barefoot, towel...).
-                    other_wardrobe = cls._resolve_chapter_wardrobe(other_info, chapter_id) if other_info else None
+                    other_wardrobe = cls._resolve_chapter_wardrobe(other_info, chapter_id, beat_id) if other_info else None
                     if other_desc and other_wardrobe:
                         other_desc = f"{other_desc.rstrip('.')}. Current scene wardrobe: {other_wardrobe.rstrip('.')}"
                     subject_block = (

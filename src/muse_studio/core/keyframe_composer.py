@@ -458,9 +458,10 @@ class KeyframeComposer:
                     # Each character keeps its own chapter wardrobe, not only the primary one (barefoot, towel...).
                     if cid == primary_cid and wardrobe:
                         return char_look
+                    from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+
                     look = c.get("look_verbatim", "")
-                    w_map = c.get("wardrobe_by_chapter")
-                    w = str(w_map.get(chapter_id) or "").strip() if isinstance(w_map, dict) else ""
+                    w = ScreenplayCompiler._resolve_chapter_wardrobe(c, chapter_id, shot.get("beat_id")) or ""
                     return f"{look.rstrip('.')}. Current scene wardrobe: {w.rstrip('.')}." if w else look
 
                 c1_look = _look_with_wardrobe(chars_present[0], c1)
