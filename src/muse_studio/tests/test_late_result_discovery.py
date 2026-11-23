@@ -295,6 +295,15 @@ def test_dialog_evidence_of_a_complete_task_that_retried_successfully_is_not_a_f
     assert H.task_dialog_evidence(d3, "b1")["failure"] == ""
     d4 = dict(d3, text="b1\nSummary\nI could not render any shot.\nNo video was produced.")
     assert H.task_dialog_evidence(d4, "b1")["failure"] == "nothing_rendered"
+    # a status cut at the dialog's status cap is inconclusive
+    d5 = dict(d4, status="Could not render any shot. " + "x" * H._TASK_STATUS_CAP)
+    assert H.task_dialog_evidence(d5, "b1")["failure"] == ""
+    # one shot that could not render, the rest generated and on their way: not a whole-batch failure
+    d6 = dict(d, status="Completed", text="b1\nSummary\nI could not render S06. Generated five videos; "
+                                          "ZIP delivery is in progress.")
+    assert H.task_dialog_evidence(d6, "b1")["failure"] == ""
+    d7 = dict(d, status="Completed", text="b1\nSummary\nI couldn't render them yet.")
+    assert H.task_dialog_evidence(d7, "b1")["failure"] == "nothing_rendered"
 
 
 # ---- the client: discovery on the fixture DOM -----------------------------------------------------------------------
@@ -651,6 +660,38 @@ def test_a_twin_that_appears_when_the_item_is_found_again_blocks_the_failure_ver
     first = out["matched"][0]
     assert first["opened"] and first["failure"] and first["ambiguous"], first
     assert out["muse_failure"] is None, out
+
+
+def test_a_candidate_whose_dialog_could_not_be_read_blocks_the_failure_verdict(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+    node = page.item_node("18:03")
+    later = _clone(node, node.parent)               # a later render task whose dialog never shows
+    node.parent.kids.insert(node.parent.kids.index(node), later)
+    for n in [later] + list(later.walk()):
+        n.kids = ["18:20" if isinstance(k, str) and k.strip() == "18:03" else
+                  "Rendering shots" if isinstance(k, str) and k.strip() == "Render receipt not found in user files"
+                  else k for k in n.kids]
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert out["candidates"] == 2 and out["scanned"] == 2, out
+    assert [e["opened"] for e in out["matched"]].count(False) == 1
+    assert any(e["names_batch"] and e["failure"] for e in out["matched"])
+    assert out["inconclusive"]["unread"] and out["muse_failure"] is None, out
+
+
+def test_a_listed_task_naming_the_batch_that_was_not_opened_blocks_the_failure_verdict(tmp_path, monkeypatch):
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert out["inconclusive"] == {"ambiguous": False, "unread": False, "unopened_named": False}
+    assert out["muse_failure"]
+    page = FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+    page.set_line("18:03", "Render receipt not found in user files", "Receipt for 9428125c72e4 not found")
+    page.set_line("16:35", "Generated 3 keyframes and verified receipt", "Retried batch 9428125c72e4 render")
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "9428125c72e4_result.zip", slot_count=6, submitted_epoch=SUB_9428, max_chats=1)
+    assert out["scanned"] == 1 and page.clicks == [("Today", "18:03")], out
+    assert out["inconclusive"]["unopened_named"] and out["muse_failure"] is None, out
 
 
 def _download_page(state, clicks):

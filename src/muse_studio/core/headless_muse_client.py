@@ -117,7 +117,7 @@ TASK_DIALOG_JS = r"""
   const failed = Array.from(d.querySelectorAll('[data-testid=goal-action-failed-icon]')).map(i => {
     const b = i.closest('button'); return b ? (b.innerText || '').trim().slice(0, 200) : ''; });
   return {badge: spans.length > 1 ? spans[0].slice(0, 40) : '', title: (spans.length ? spans[spans.length - 1] : '').slice(0, 200),
-          status: p ? (p.innerText || '').trim().slice(0, 300) : '', failed_steps: failed,
+          status: p ? (p.innerText || '').trim().slice(0, 2000) : '', failed_steps: failed,
           text: (d.innerText || '').slice(0, 30000)};
 })()
 """
@@ -138,6 +138,7 @@ CHAT_SCROLL_UP_JS = r"""
 
 _TASK_DIALOG_TEXT_CAP = 30000   # the text slice in TASK_DIALOG_JS
 _TASK_SUMMARY_CAP = 6000
+_TASK_STATUS_CAP = 2000     # the status slice in TASK_DIALOG_JS
 _MONTHS = {m: i + 1 for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
                                            "dec"))}
 # A task that proves Muse never had the handoff (or rendered nothing): its result can never arrive.
@@ -147,8 +148,16 @@ _TASK_FAILURE_MARKERS = (
     ("receipt not found", "handoff_not_in_user_files"),
     ("handoff verification failed", "handoff_verification_failed"),
     ("no files found", "handoff_not_in_user_files"),
-    ("couldn't render", "nothing_rendered"),
-    ("could not render", "nothing_rendered"),
+    # whole-batch statements only: "could not render S06" (one shot) is not a failure of the batch
+    ("couldn't render them", "nothing_rendered"),
+    ("could not render them", "nothing_rendered"),
+    ("couldn't render any", "nothing_rendered"),
+    ("could not render any", "nothing_rendered"),
+    ("couldn't render the batch", "nothing_rendered"),
+    ("could not render the batch", "nothing_rendered"),
+    ("nothing was rendered", "nothing_rendered"),
+    ("no shots were rendered", "nothing_rendered"),
+    ("no videos were rendered", "nothing_rendered"),
     ("can't find that handoff", "handoff_not_in_user_files"),
     ("isn't in the workspace", "handoff_not_in_user_files"),
     ("never arrived", "handoff_not_in_user_files"),
@@ -156,7 +165,8 @@ _TASK_FAILURE_MARKERS = (
 # A "Complete" task whose status / summary also reports a success (a retry, a packaged result) is inconclusive: the
 # failure words may describe an earlier attempt and the result can still be in the chat.
 _TASK_SUCCESS_CUES = ("retried", "retry", "succeeded", "successfully", "packaged", "result zip", "result.zip",
-                      "_result", "delivered", "ready", "saved", "rendered all", "all six", "all 6", "attached")
+                      "_result", "delivered", "ready", "saved", "rendered all", "all six", "all 6", "attached",
+                      "generated", "in progress", "delivery", "videos are", "shots are")
 _WORD_NUM = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
 
 
@@ -273,7 +283,8 @@ def task_dialog_evidence(dialog: Optional[Dict[str, Any]], batch_id: str) -> Dic
         if ln == "Summary" and i + 1 < len(lines):
             summary = " ".join(lines[i + 1:])     # the whole summary: a success may follow the failure it retried
     # the dialog text is capped (TASK_DIALOG_JS); a cut summary may have lost its success line
-    truncated = len(text) >= _TASK_DIALOG_TEXT_CAP or len(summary) > _TASK_SUMMARY_CAP
+    truncated = (len(text) >= _TASK_DIALOG_TEXT_CAP or len(summary) > _TASK_SUMMARY_CAP
+                 or len(str(d.get("status") or "")) >= _TASK_STATUS_CAP)
     summary = summary[:_TASK_SUMMARY_CAP]
     failed = [str(x)[:200] for x in (d.get("failed_steps") or []) if str(x).strip()]
     badge = str(d.get("badge") or "")[:40]
@@ -1196,6 +1207,7 @@ class HeadlessMuseClient:
         opened task that names the batch proves a Muse-side failure (e.g. the handoff never reached user/files): the
         result can never arrive. A challenge page trips the machine-wide halt (BlockedException) at once."""
         from datetime import datetime
+        import re
         expected_result_zip = Path(expected_result_zip)
         expected_result_zip.parent.mkdir(parents=True, exist_ok=True)
         name = expected_result_zip.name
@@ -1271,9 +1283,17 @@ class HeadlessMuseClient:
                 return await _download(card)
             named = [e for e in out["matched"] if e.get("names_batch")]
             # A task sharing its (group, title, time) with another may be a twin that is still running and could
-            # not be told apart: no failure verdict then.
+            # not be told apart; a candidate whose dialog could not be read, or a listed task naming the batch that
+            # was never opened, may be the one still producing the result: no failure verdict then.
             ambiguous = any(e.get("ambiguous") for e in out["matched"])
-            if named and not ambiguous and all(e.get("failure") for e in named):
+            unread = any(not e.get("opened") for e in out["matched"])
+            scanned_keys = {r.get("key") for r in ranked[:out["scanned"]]}
+            bid = re.compile(r"(?<![0-9a-z])" + re.escape(batch_id.lower()) + r"(?![0-9a-z])") if batch_id else None
+            unopened_named = bool(bid) and any(
+                it.get("key") not in scanned_keys and bid.search(" ".join(map(str, it.get("lines") or [])).lower())
+                for it in items)
+            out["inconclusive"] = {"ambiguous": ambiguous, "unread": unread, "unopened_named": unopened_named}
+            if named and not (ambiguous or unread or unopened_named) and all(e.get("failure") for e in named):
                 reasons = sorted({str(e["failure"]) for e in named})
                 out["muse_failure"] = {"reason": reasons[0] if len(reasons) == 1 else "+".join(reasons),
                                        "items": len(named)}
