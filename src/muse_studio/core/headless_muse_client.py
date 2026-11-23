@@ -595,7 +595,7 @@ class HeadlessMuseClient:
 
         dry = simulate or os.environ.get("MUSE_SIMULATE") == "1"
         if dry:
-            self._simulate_keyframe_zip(keyframes, result_zip)
+            self._simulate_keyframe_zip(keyframes, result_zip, batch_id)
         else:
             await self._dispatch_zip_and_wait_result(
                 account_id=account_id,
@@ -684,7 +684,7 @@ class HeadlessMuseClient:
         return unpacked
 
     @staticmethod
-    def _simulate_keyframe_zip(keyframes: List[KeyframeItem], result_zip: Path) -> None:
+    def _simulate_keyframe_zip(keyframes: List[KeyframeItem], result_zip: Path, batch_id: Optional[str] = None) -> None:
         from PIL import Image, ImageDraw
         import io as _io
         import numpy as _np
@@ -702,8 +702,19 @@ class HeadlessMuseClient:
                 img.save(buf, format="PNG")
                 raw = buf.getvalue()
                 zf.writestr(f"{kf.kf_id}.png", raw)
-                receipt_items.append({"kf_id": kf.kf_id, "output_file": f"{kf.kf_id}.png", "sha256": compute_sha256(raw)})
-            zf.writestr("kf_receipt.json", json.dumps({"keyframes": receipt_items}, indent=2))
+                item = {"kf_id": kf.kf_id, "output_file": f"{kf.kf_id}.png", "sha256": compute_sha256(raw)}
+                if kf.slot_id:
+                    # Lane mode: the same per-slot receipt a VM agent writes for a lane batch.
+                    item.update({"slot_id": kf.slot_id, "request_id": kf.request_id})
+                    zf.writestr(f"{kf.slot_id}_receipt.json", json.dumps({
+                        "batch_id": batch_id, "slot_id": kf.slot_id, "shot_id": kf.shot_id,
+                        "request_id": kf.request_id, "output_file": f"{kf.kf_id}.png", "bytes": len(raw),
+                        "sha256": item["sha256"], "status": "ok"}, indent=2))
+                receipt_items.append(item)
+            receipt = {"keyframes": receipt_items}
+            if any(kf.slot_id for kf in keyframes):
+                receipt = {"batch_id": batch_id, **receipt}
+            zf.writestr("kf_receipt.json", json.dumps(receipt, indent=2))
 
     @staticmethod
     def _simulate_video_zip(shots: List[ShotItem], batch_id: str, result_zip: Path) -> None:

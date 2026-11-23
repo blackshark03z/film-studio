@@ -31,14 +31,20 @@ from typing import Any, Iterator
 
 from film_studio.paths import require_test_owned
 from film_studio.runtime import layout as runtime_layout, runtime_root
+from film_pipeline.agentic.broker import DEFAULT_SLOTS, JOB_KINDS
 from film_pipeline.production.halt import state_dir
 from film_pipeline.production.runtime import atomic_json, atomic_text
 
 JOBS_DB_FILENAME = "studio_jobs.sqlite3"
 SCHEMA_VERSION = 3
 CONTRACT = "afp-muse-lane/1"
-KINDS = ("video",)   # S2-lite: stills intake is not built yet, so a stills job is refused at prepare, not stranded
+KINDS = JOB_KINDS    # the broker's job kinds are the single source (S5: stills batches are produced and taken in)
+MAX_SLOTS = DEFAULT_SLOTS["muse"]   # video 6, stills 4 per Muse batch (contract §2)
 QUALITIES = ("max",)
+# a stills slot: its prompt and reference images travel in batch_request.json (``still``); one image per slot
+STILL_INPUT_ROLES = ("ref",)
+STILL_MAX_REFS = 4
+STILL_ASPECTS = ("16:9", "9:16", "1:1")
 
 # job states (STUDIO_ARCHITECTURE §3); QUEUED = row + frozen assets durable, ADMITTED = batch request written for a
 # broker-admitted lease, the rest are what intake decides
@@ -53,7 +59,7 @@ _SECRET_KEY = re.compile(r"token|password|passwd|secret|cookie|credential|api[_-
 SPEC_KEYS = {"film_root", "muse_film", "wave_id", "kind", "account_id", "lease_key", "epoch", "muse_tag", "quality",
              "slots"}
 SLOT_KEYS = {"slot_id", "child_key", "shot_id", "shot_version", "take_index", "input_digest", "request_id",
-             "depends_on", "rebind_of", "prompt_text", "inputs"}
+             "depends_on", "rebind_of", "prompt_text", "inputs", "aspect_ratio"}
 
 
 class SpecError(ValueError):
@@ -314,7 +320,7 @@ def normalize_spec(spec: Any) -> dict[str, Any]:
             raise SpecError("SPEC_INVALID", f"the spec needs {key!r}")
     kind = spec["kind"]
     if kind not in KINDS:
-        raise SpecError("KIND_NOT_SUPPORTED", f"kind must be one of {KINDS} (S2-lite intake has no stills path): {kind!r}")
+        raise SpecError("KIND_NOT_SUPPORTED", f"kind must be one of {KINDS}: {kind!r}")
     quality = spec.get("quality", "max")
     if quality not in QUALITIES:
         raise SpecError("SPEC_INVALID", f"quality must be one of {QUALITIES}")
@@ -331,7 +337,7 @@ def normalize_spec(spec: Any) -> dict[str, Any]:
         "quality": quality, "slots": []}
     out.update(resolve_runtime_identity(muse_tag))   # from the runtime manifest only; SPEC_KEYS cannot carry them
     slots = spec["slots"]
-    max_slots = {"video": 6, "stills": 4}[kind]
+    max_slots = MAX_SLOTS[kind]
     if not isinstance(slots, list) or not 1 <= len(slots) <= max_slots:
         raise SpecError("SPEC_INVALID", f"slots must be a list of 1..{max_slots}")
     seen_slot, seen_child, seen_version = set(), set(), set()
@@ -375,12 +381,39 @@ def normalize_spec(spec: Any) -> dict[str, Any]:
             if not (isinstance(item, dict) and set(item) == {"role", "path"} and isinstance(item["path"], str)):
                 raise SpecError("SPEC_INVALID", f"slots[{i}].inputs[{j}] must be {{role, path}}")
             _name(item["role"], f"slots[{i}].inputs[{j}].role")
-        out["slots"].append({
+        entry = {
             "slot_id": slot_id, "child_key": child_key, "shot_id": shot_id, "shot_version": version,
             "take_index": _int(raw["take_index"], f"slots[{i}].take_index"), "input_digest": digest,
             "request_id": raw.get("request_id") or "", "depends_on": deps, "rebind_of": rebind,
-            "prompt_text": prompt, "inputs": inputs})
+            "prompt_text": prompt, "inputs": inputs}
+        if kind == "stills":
+            entry["aspect_ratio"] = _still_inputs(raw, inputs, i)
+        elif "aspect_ratio" in raw:
+            raise SpecError("SPEC_INVALID", f"slots[{i}].aspect_ratio is only valid for kind=stills")
+        out["slots"].append(entry)
     return out
+
+
+def _still_inputs(raw: dict[str, Any], inputs: list[dict[str, Any]], i: int) -> str:
+    """A stills slot is one image: its prompt is sent as is, its inputs are reference images (role ``ref``, at most
+    ``STILL_MAX_REFS``, each file named once). Returns the aspect ratio (default 16:9)."""
+    if str(raw.get("slot_id") or "").casefold() in ("batch", "kf"):   # <slot>_receipt.json would be a stills batch
+    # receipt name; Windows file names ignore case
+        raise SpecError("SPEC_INVALID", f"slots[{i}].slot_id {raw.get('slot_id')!r} is reserved in a stills batch")
+    if len(inputs) > STILL_MAX_REFS:
+        raise SpecError("SPEC_INVALID", f"slots[{i}]: a still takes at most {STILL_MAX_REFS} reference images")
+    names = set()
+    for j, item in enumerate(inputs):
+        if item["role"] not in STILL_INPUT_ROLES:
+            raise SpecError("SPEC_INVALID", f"slots[{i}].inputs[{j}].role must be one of {STILL_INPUT_ROLES} for stills")
+        name = Path(item["path"]).name
+        if name in names:
+            raise SpecError("SPEC_INVALID", f"slots[{i}].inputs[{j}]: two references named {name!r}")
+        names.add(name)
+    aspect = raw.get("aspect_ratio", "16:9")
+    if aspect not in STILL_ASPECTS:
+        raise SpecError("SPEC_INVALID", f"slots[{i}].aspect_ratio must be one of {STILL_ASPECTS}")
+    return aspect
 
 
 def _freeze(slots: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -405,23 +438,44 @@ def _frozen_digest(job_key: str, spec: dict[str, Any], frozen: dict[str, dict[st
                        "shot_version": s["shot_version"], "take_index": s["take_index"],
                        "input_digest": s["input_digest"], "request_id": s["request_id"], "depends_on": s["depends_on"],
                        "rebind_of": s["rebind_of"], "prompt_sha256": frozen[s["slot_id"]]["prompt_sha256"],
-                       "inputs": [{"role": f["role"], "sha256": f["sha256"]} for f in frozen[s["slot_id"]]["inputs"]]}
+                       "inputs": [{"role": f["role"], "sha256": f["sha256"]} for f in frozen[s["slot_id"]]["inputs"]],
+                       **({"aspect_ratio": s["aspect_ratio"]} if "aspect_ratio" in s else {})}
                       for s in spec["slots"]]}
     return sha256_text(canonical(body))
 
 
-def build_batch_request(job: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
-    """``batch_request.json`` exactly as contract §5 shows it (key order included); no capability, no token."""
+def frozen_input_name(item: dict[str, Any]) -> str:
+    """File name of a frozen input copy under ``<film>/takes/jobs/<job_dir>/<slot_id>/``."""
+    return f"{item['role']}__{item['name']}"
+
+
+def build_batch_request(job: dict[str, Any], spec: dict[str, Any],
+                        frozen: dict[str, dict[str, Any]] | None = None, afp_frozen: Path | None = None) -> dict[str, Any]:
+    """``batch_request.json`` exactly as contract §5 shows it (key order included); no capability, no token.
+
+    A stills slot also carries ``still`` (contract §5, S5): the prompt text, the aspect ratio and the reference images as
+    AFP's frozen copies (absolute path + sha256). Muse's job-dir helper copies those references into the job dir and
+    the lane sends exactly that prompt and those bytes. A video request has no ``still`` key (unchanged)."""
+    def slot_doc(s: dict[str, Any]) -> dict[str, Any]:
+        doc = {"slot_id": s["slot_id"], "child_key": s["child_key"], "shot_id": s["shot_id"],
+               "shot_version": s["shot_version"], "take_index": s["take_index"], "input_digest": s["input_digest"],
+               "request_id": s["request_id"], "depends_on": s["depends_on"], "rebind_of": s["rebind_of"]}
+        if spec["kind"] == "stills":
+            if frozen is None or afp_frozen is None:
+                raise ValueError("a stills batch request needs the frozen inputs")
+            doc["still"] = {
+                "prompt": s["prompt_text"], "aspect_ratio": s["aspect_ratio"],
+                "refs": [{"role": f["role"], "path": str(afp_frozen / s["slot_id"] / frozen_input_name(f)),
+                          "sha256": f["sha256"]} for f in frozen[s["slot_id"]]["inputs"]]}
+        return doc
+
     return {
         "contract": CONTRACT, "film_id": job["film_id"], "wave_id": spec["wave_id"], "batch_id": job["job_dir"],
         "kind": spec["kind"], "account_id": spec["account_id"],
         "lease": {"lease_key": spec["lease_key"], "epoch": spec["epoch"]},
         "muse_tag": spec["muse_tag"], "muse_commit": spec["muse_commit"],
         "runtime_manifest_sha256": spec["runtime_manifest_sha256"], "quality": spec["quality"],
-        "slots": [{"slot_id": s["slot_id"], "child_key": s["child_key"], "shot_id": s["shot_id"],
-                   "shot_version": s["shot_version"], "take_index": s["take_index"], "input_digest": s["input_digest"],
-                   "request_id": s["request_id"], "depends_on": s["depends_on"], "rebind_of": s["rebind_of"]}
-                  for s in spec["slots"]]}
+        "slots": [slot_doc(s) for s in spec["slots"]]}
 
 
 def _refuse(code: str, reason: str, **extra: Any) -> dict[str, Any]:
@@ -476,7 +530,7 @@ def prepare_job(spec_raw: Any, *, store: JobStore | None = None) -> dict[str, An
     job_dir_path = muse_film / "jobs" / job_dir
     afp_frozen = film_root / "takes" / "jobs" / job_dir
     job = {"film_id": film_id, "job_dir": job_dir}
-    request = build_batch_request(job, spec)
+    request = build_batch_request(job, spec, frozen, afp_frozen)
     request_text = json.dumps(request, indent=2, ensure_ascii=False) + "\n"
     request_sha = sha256_text(request_text)
 
@@ -536,7 +590,7 @@ def prepare_job(spec_raw: Any, *, store: JobStore | None = None) -> dict[str, An
             atomic_text(slot_dir / "prompt.txt", s["prompt_text"])
             files = []
             for f in frozen[s["slot_id"]]["inputs"]:
-                dst = slot_dir / f"{f['role']}__{f['name']}"
+                dst = slot_dir / frozen_input_name(f)
                 shutil.copy2(f["src"], dst)
                 if sha256_file(dst) != f["sha256"]:
                     raise OSError(f"{dst}: the frozen copy does not match its source hash")

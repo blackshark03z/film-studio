@@ -8,6 +8,7 @@ Builds ``<film_project>/jobs/<batch_id>/`` from a frozen ``batch_request.json``:
     shots_manifest.json       subset: only the shots named by the request's slots (Muse schema), paths rewritten
     assets/keyframes/...      frozen copies of the first frames and extra references of those shots
     render_fingerprints.json  shot_id -> input digest, from the engine's own ``_render_fingerprint`` (simulate=False)
+    stills_inputs.json        stills batches only: slot_id -> frozen ``still`` block (prompt, aspect_ratio, refs)
 
 Properties:
   * Deterministic: the same inputs give a byte-identical job dir (sorted keys, fixed JSON layout, content-addressed
@@ -41,7 +42,13 @@ KINDS = ("video", "stills")
 MANIFEST_NAME = "shots_manifest.json"
 REQUEST_NAME = "batch_request.json"
 FINGERPRINTS_NAME = "render_fingerprints.json"
+STILLS_INPUTS_NAME = "stills_inputs.json"   # kind=stills only: per slot prompt, aspect ratio, frozen reference copies
+STILL_ASPECTS = ("16:9", "9:16", "1:1")
+# <slot>_receipt.json of these would be a stills batch receipt (batch_receipt.json / kf_receipt.json)
+STILL_RESERVED_SLOT_IDS = ("batch", "kf")
+STILL_MAX_REFS = 4
 KEYFRAMES_REL = ("assets", "keyframes")
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _SECRET_KEY_RE = re.compile(r"token|secret|password|cookie|credential", re.IGNORECASE)
 
@@ -113,7 +120,51 @@ def _parse_request(raw: bytes) -> Dict[str, Any]:
         seen_slots.add(slot["slot_id"])
         if digests.setdefault(slot["shot_id"], slot["input_digest"]) != slot["input_digest"]:
             raise JobDirError("REQUEST_INVALID", f"slots of {slot['shot_id']} carry different input_digest values")
+        if req["kind"] == "stills":
+            _check_still(slot, i)
+        elif "still" in slot:
+            raise JobDirError("REQUEST_INVALID", f"slots[{i}].still is only valid for kind=stills")
     return req
+
+
+def _check_still(slot: Dict[str, Any], i: int) -> None:
+    """A stills slot names its prompt, aspect ratio and reference images (path + sha256) under ``still`` (S5)."""
+    if str(slot.get("slot_id") or "").casefold() in STILL_RESERVED_SLOT_IDS:   # Windows file names ignore case
+        raise JobDirError("REQUEST_INVALID", f"slots[{i}].slot_id {slot['slot_id']!r} collides with a batch receipt name")
+    still = slot.get("still")
+    if not isinstance(still, dict) or set(still) != {"prompt", "aspect_ratio", "refs"}:
+        raise JobDirError("REQUEST_INVALID", f"slots[{i}].still must be {{prompt, aspect_ratio, refs}}")
+    if not isinstance(still["prompt"], str) or not still["prompt"].strip():
+        raise JobDirError("REQUEST_INVALID", f"slots[{i}].still.prompt must be a non-empty string")
+    if still["aspect_ratio"] not in STILL_ASPECTS:
+        raise JobDirError("REQUEST_INVALID", f"slots[{i}].still.aspect_ratio must be one of {list(STILL_ASPECTS)}")
+    refs = still["refs"]
+    if not isinstance(refs, list) or len(refs) > STILL_MAX_REFS:
+        raise JobDirError("REQUEST_INVALID", f"slots[{i}].still.refs must be a list of at most {STILL_MAX_REFS}")
+    for j, ref in enumerate(refs):
+        if not (isinstance(ref, dict) and set(ref) == {"role", "path", "sha256"}
+                and all(isinstance(ref[k], str) and ref[k] for k in ref) and _SHA_RE.match(ref["sha256"])
+                and Path(ref["path"]).is_absolute() and ref["role"] == "ref"):
+            raise JobDirError("REQUEST_INVALID", f"slots[{i}].still.refs[{j}] must be {{role: 'ref', absolute path, sha256}}")
+
+
+def _freeze_still_refs(req: Dict[str, Any], assets: "_Assets") -> Dict[str, Any]:
+    """``stills_inputs.json``: per slot the prompt, aspect ratio and the job-dir copies of its references. Each source
+    file must still hash to the sha256 the request names (else STALE_INPUT; a missing file is INPUT_MISSING)."""
+    slots: Dict[str, Any] = {}
+    for slot in req["slots"]:
+        still = slot["still"]
+        refs: List[str] = []
+        for ref in still["refs"]:
+            src = Path(ref["path"])
+            if not src.is_file():
+                raise JobDirError("INPUT_MISSING", f"{slot['slot_id']}: reference {src} is not a file")
+            if _sha256_bytes(src.read_bytes()) != ref["sha256"]:
+                raise JobDirError("STALE_INPUT", f"{slot['slot_id']}: reference {src.name} differs from its sha256")
+            refs.append(assets.add(src))
+        slots[slot["slot_id"]] = {"prompt": still["prompt"], "aspect_ratio": still["aspect_ratio"], "refs": refs,
+                                  "ref_sha256": [r["sha256"] for r in still["refs"]]}
+    return {"batch_id": req["batch_id"], "slots": slots}
 
 
 def _load_manifest(film_project: Path) -> Dict[str, Any]:
@@ -228,6 +279,8 @@ def _stage(film_project: Path, req: Dict[str, Any], req_bytes: bytes, final_dir:
         FINGERPRINTS_NAME: _json_bytes({"batch_id": req["batch_id"], "simulate": False, "shots": fingerprints}),
         MANIFEST_NAME: _json_bytes(subset),
     }
+    if req["kind"] == "stills":
+        files[STILLS_INPUTS_NAME] = _json_bytes(_freeze_still_refs(req, assets))
     files.update(assets.files)
     return files
 

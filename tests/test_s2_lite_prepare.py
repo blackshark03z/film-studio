@@ -78,7 +78,23 @@ def test_the_job_dir_is_created_exclusively(tmp_path):
     (lambda s: s.update(lease_token="x"), "SECRET_IN_SPEC"),
     (lambda s: s["slots"][0].update(cookie="x"), "SECRET_IN_SPEC"),
     (lambda s: s.update(extra=1), "SPEC_INVALID"),
-    (lambda s: s.update(kind="stills"), "KIND_NOT_SUPPORTED"),
+    (lambda s: s.update(kind="reels"), "KIND_NOT_SUPPORTED"),
+    (lambda s: s.update(kind="stills"), "SPEC_INVALID"),   # a first frame is not a stills input (role ref only)
+    (lambda s: s["slots"][0].update(aspect_ratio="16:9"), "SPEC_INVALID"),   # aspect_ratio is for stills only
+    (lambda s: (s.update(kind="stills"), s["slots"][0].update(aspect_ratio="4:3", inputs=[
+        {"role": "ref", "path": s["slots"][0]["inputs"][0]["path"]}])), "SPEC_INVALID"),
+    (lambda s: (s.update(kind="stills"), s["slots"][0].update(inputs=[
+        {"role": "ref", "path": s["slots"][0]["inputs"][0]["path"]}] * 5)), "SPEC_INVALID"),   # at most 4 refs
+    (lambda s: (s.update(kind="stills"), s["slots"][0].update(inputs=[
+        {"role": "ref", "path": s["slots"][0]["inputs"][0]["path"]}] * 2)), "SPEC_INVALID"),   # one name per ref
+    (lambda s: (s.update(kind="stills"), s["slots"][0].update(slot_id="kf", inputs=[
+        {"role": "ref", "path": s["slots"][0]["inputs"][0]["path"]}])), "SPEC_INVALID"),   # kf_receipt.json is reserved
+    (lambda s: (s.update(kind="stills"), s["slots"][0].update(slot_id="Batch", inputs=[
+        {"role": "ref", "path": s["slots"][0]["inputs"][0]["path"]}])), "SPEC_INVALID"),   # case-insensitive on Windows
+    (lambda s: (s.update(kind="stills"), s.update(slots=[
+        {**s["slots"][0], "slot_id": f"shot_{k:02d}", "child_key": f"k{k}", "shot_id": f"S{k}",
+         "inputs": [{"role": "ref", "path": s["slots"][0]["inputs"][0]["path"]}]} for k in range(1, 6)])),
+     "SPEC_INVALID"),   # a stills batch holds at most 4 slots
     (lambda s: s["slots"][0].pop("prompt_text"), "SPEC_INVALID"),
     (lambda s: s["slots"][0].update(input_digest="nothex"), "SPEC_INVALID"),
     (lambda s: s["slots"][0]["inputs"][0].update(path="C:/nope/missing.png"), "INPUT_MISSING"),

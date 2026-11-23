@@ -238,6 +238,7 @@ def test_refuse_missing_first_frame_for_video_but_not_stills(tmp_path, proj):
     by_id = {s["shot_id"]: s for s in manifest["shots"]}
     for slot in req_stills["slots"]:
         slot["input_digest"] = _render_fingerprint(by_id[slot["shot_id"]], False)
+        slot["still"] = {"prompt": "a still", "aspect_ratio": "16:9", "refs": []}   # S5: a stills slot names its still
     out = jd.build_job_dir(proj, _req_file(tmp_path, req_stills, "r2/batch_request.json"))
     assert out["status"] == "created"
 
