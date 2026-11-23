@@ -1,3 +1,13 @@
+# 2026-11-23 — Disk: film-work consolidated on D: (Owner: "tự đánh giá và xử lý")
+
+- `C:\film-work` vs `D:\film-work`: runtimes live on D: since tag -5, but the code default was still C:. 9d110dec:
+  `DEFAULT_RUNTIME_ROOT = D:\film-work\_rt` (51 runtime tests pass); `--root` is no longer needed.
+- Moved old film data C: → `D:\film-work\<same name>` (robocopy, file count + bytes verified before the source was
+  removed): `black-drama-eutlzb7ycky` 11.6 GB, `_archive` 1.4 GB, `BIKER_DEAD_ENGINE_20261120`,
+  `BLACK_PILOT_P0_20261120`, `_pilot_lane_20261122` (referenced by `~/.afp` job/lease DBs). Each old C: path is now a
+  JUNCTION to D:, so recorded paths still resolve. Never delete through these junctions (`rmdir` the junction only).
+  `C:\film-work\_rt` keeps 8 old manifests (64 KB). Free: C: 8.7 → 22 GB, D: 43 → 29 GB.
+
 # 2026-11-23 — Coordinator handoff (3rd compact): onboarding merged, tag -7 built + checked; P1 production next
 
 - Goal: P1 farmer 2-min demo through the tag lane (native_drama, no narrator).
