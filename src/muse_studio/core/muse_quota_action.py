@@ -182,7 +182,8 @@ def subscription_to_usage_info(sub: Any) -> Optional[Dict[str, Any]]:
         (bonus_tokens_left is not None and bonus_tokens_left > 0)
         or (bonus_remaining_pct is not None and bonus_remaining_pct > 0.0)
     )
-    is_exhausted = bool(weekly_used_pct is not None and weekly_used_pct >= 100.0 and not has_bonus)
+    # Exhaustion uses the unrounded value: 99.99 must not round up to 100 and read as exhausted.
+    is_exhausted = bool(percent_used >= 100.0 and not has_bonus)
 
     resets_ms = _resets_at_ms(_pick(sub, "resetsAt"))
     reset_text: Optional[str] = None

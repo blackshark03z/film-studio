@@ -95,6 +95,9 @@ def test_exhausted_with_and_without_bonus():
     assert with_bonus["is_exhausted"] is False
     under = subscription_to_usage_info({"percentUsed": 99.9})
     assert under["is_exhausted"] is False
+    # Display rounds 99.99 to 100.0, but exhaustion uses the raw value (parity with the dialog parser).
+    edge = subscription_to_usage_info({"percentUsed": 99.99})
+    assert edge["weekly_used_pct"] == 100.0 and edge["is_exhausted"] is False
 
 
 def test_quota_status_never_drives_is_exhausted():
