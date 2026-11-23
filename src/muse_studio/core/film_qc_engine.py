@@ -198,9 +198,39 @@ class FilmQCEngine:
                 else:
                     seen_side_by_scene_char[key] = side
 
+            findings.extend(cls._pair_facing_findings(sid, shot, bible))
             prev_shot = shot
 
         return len(findings) == 0, findings
+
+    @staticmethod
+    def _pair_facing_findings(sid: Any, shot: Dict[str, Any], bible: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """HARD PAIR_FACES_AWAY when the two-shot keyframe would place the pair facing away from each other (L58).
+
+        Uses the same placement as the keyframe composer: each character stands on the side its `axis_gaze` implies.
+        It still fails when both gazes point the same way, because no placement makes that pair face each other."""
+        present = shot.get("characters_present") or []
+        stage = shot.get("staging") or {}
+        if (not bible or not shot.get("is_multi_person") or len(present) < 2
+                or shot.get("cutaway_type") == "prop_insert" or stage.get("kind") == "state_insert"):
+            return []
+        from muse_studio.core.preprod_axis import pair_faces_away, pair_placement
+
+        by_id = {str(c.get("id")): c for c in bible.get("characters") or [] if isinstance(c, dict)}
+        a, b = by_id.get(str(present[0])), by_id.get(str(present[1]))
+        if a is None or b is None:
+            return []
+        left, right = pair_placement(a, b)
+        if not pair_faces_away(left, right):
+            return []
+        return [{
+            "shot_id": sid,
+            "severity": "HARD",
+            "error": (
+                f"PAIR_FACES_AWAY: {left.get('id')} (screen-left, {left.get('axis_gaze')}) and {right.get('id')} "
+                f"(screen-right, {right.get('axis_gaze')}) face away from each other; fix axis_gaze in the bible."
+            ),
+        }]
 
     # ----------------- 2. HẬU KIỂM KỸ THUẬT & QUANG HỌC (GATE 1-4) -----------------
     @staticmethod
