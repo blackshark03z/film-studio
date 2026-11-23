@@ -9,6 +9,10 @@
 - Owner: "Xóa và cập nhật bản mới này": one Muse verification report kept,
   `docs/muse/research/Bao-cao-tong-hop-kiem-chung-Muse-FINAL.md` (byte-identical to the Owner's FINAL in
   Documents); the older 2026-11-20 copy in `docs/production/muse/` deleted, STUDIO_ARCHITECTURE link repointed.
+- Owner asked for a trial of `masonmosen/muse-video-prompt-skill`, adopted only if it improves current quality.
+  Plan: `docs/muse/MUSE_PROMPT_SKILL_TRIAL_PLAN.md` (arms A current / B six-part prompt + identity-lock +
+  failure negatives / C B + snapshot chain; blind review; runs on P1 shots after tag -7; default = keep current).
+- 10:19: both executors stopped on the 5-hour usage limit (resets 12:40); resume them after the reset.
 
 # 2026-11-23 — Old folder D:\AI FILM MAKER deleted; useful text kept in D:\_film_archive
 
