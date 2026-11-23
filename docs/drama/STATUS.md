@@ -1,3 +1,26 @@
+# 2026-11-23 — Coordinator handoff (3rd compact): onboarding merged, tag -7 built + checked; P1 production next
+
+- Goal: P1 farmer 2-min demo through the tag lane (native_drama, no narrator).
+- Merged 31afbfe2: P1 lane onboarding (dc3bbe0f + 9edf4917, Codex-reviewed in its session). Delta tests 86 passed;
+  premerge suite 799 passed, 1 failed = known flake `test_halt_broker_unreachable`. New: `afp-film lane onboard`
+  (film.json + `muse_requests` cap + `04_shots.json` stub), broker refuses `FILM_SHOTS_UNSET` (fail closed),
+  `muse_studio.cli lane-design plan|spec|promote` (`design_stills.json`; promote is exclusive-create under the film
+  ledger lock, never overwrites). Runbook: `docs/production/DAILY_PRODUCTION_RUNBOOK.md` section 7.
+- Runtime: annotated tag `studio-rt-20261123-7` (local only, never pushed) → commit 31afbfe2. Built under
+  `D:/film-work/_rt/studio-rt-20261123-7` (+ `.venv`, `.browsers` rev 1255); manifest sha256
+  `3d8f96074ff733406fcfcc3d05e461a5b45a3c43cf4b972ac9986a6166caa2df`; `runtime check` → ok, no errors.
+  MERGE_INVENTORY A3 marked done.
+- Next (serial, runbook section 7, run from the -7 tree with its venv python and `PYTHONPATH=<tree>/src`, pass
+  `--root` every time): onboard P1 with a cap → `lane-design plan --group anchors --group plates` → batch 1 stills
+  (CHAR_ANDRE, CHAR_BRYCE, LOC_FAIR_RING__master_plate, LOC_COLTEN_FARM__master_plate; watch it live) → intake →
+  review → promote → batch 2 (CHAR_DOG, CHAR_NEIGHBOR) → turnarounds → recompile keyframes (FIRST_FRAME_MISSING
+  clears only after promote + recompile) → preflight 0 HARD → videos `--takes 3` (≤6/batch) → assemble in background
+  → creative review. Account/lease/holder: read from existing lane state, never print tokens.
+- Open later: onboarding follow-ups (pool_runner `--film-project` help text; add `FILM_SHOTS_UNSET` to
+  `test_a_bridge_known_codes`; `--simulate` skips quota checks), prompt-skill trial sends, InnoMuse I2, dead
+  `D:\Muse` legacy scripts, Owner deletes empty `D:\Muse` by hand.
+- Test command and known flakes: as in the entry below.
+
 # 2026-11-23 — Coordinator handoff (2nd compact): post-hardening merged; waiting on P1 lane onboarding
 
 - Goal: P1 farmer 2-min demo through the tag lane (native_drama, no narrator).
