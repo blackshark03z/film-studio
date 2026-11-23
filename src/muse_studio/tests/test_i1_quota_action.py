@@ -225,3 +225,54 @@ def test_quota_read_never_gates_a_send():
         low = src.lower()
         assert "usage_info" not in low
         assert "quota" not in low
+
+
+# ---- QUOTA_ACTION_JS run offline in node with stubbed fetch (no browser, no network) ------------------------------
+
+_NODE_HARNESS = r"""
+const mode = process.argv[2];
+globalThis.window = { __afpQuotaActionId: "abcdef0123456789abcdef" };
+globalThis.location = { origin: "https://muse.example" };
+globalThis.performance = { getEntriesByType: () => [] };
+const never = new Promise(() => {});
+globalThis.fetch = async (url, init) => {
+  const body = mode === "stall"
+    ? () => never
+    : async () => '0:["$@1"]\n1:{"success":true,"subscription":{"percentUsed":42}}\n';
+  return { ok: true, text: body };
+};
+const fn = eval(require("fs").readFileSync(process.argv[3], "utf8"));
+const t0 = Date.now();
+fn().then((r) => {
+  console.log(JSON.stringify({ result: r, ms: Date.now() - t0 }));
+  process.exit(0);
+});
+"""
+
+
+def _run_js(tmp_path, mode):
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    js = QUOTA_ACTION_JS.replace("FETCH_TIMEOUT_MS = 5000", "FETCH_TIMEOUT_MS = 300")
+    assert js != QUOTA_ACTION_JS
+    (tmp_path / "action.js").write_text(js, encoding="utf-8")
+    (tmp_path / "harness.js").write_text(_NODE_HARNESS, encoding="utf-8")
+    out = subprocess.run([node, str(tmp_path / "harness.js"), mode, str(tmp_path / "action.js")],
+                         capture_output=True, text=True, timeout=20)
+    assert out.returncode == 0, out.stderr[-500:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_js_stalled_body_times_out_to_null(tmp_path):
+    res = _run_js(tmp_path, "stall")
+    assert res["result"] is None and res["ms"] < 5000
+
+
+def test_js_reads_subscription(tmp_path):
+    res = _run_js(tmp_path, "ok")
+    assert res["result"] == {"percentUsed": 42}

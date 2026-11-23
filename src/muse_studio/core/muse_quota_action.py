@@ -22,11 +22,23 @@ async () => {
   const DISCOVERY_BUDGET_MS = 20000;
   const ID_RE = /createServerReference\)?\(\s*["']([0-9a-f]{20,})["'][^)]{0,300}?["']fetchSubscriptionAction["']/;
   try {
-    const timedFetch = async (url, init) => {
+    // Fetch AND read the body under one timeout: a stalled body must not hang page.evaluate.
+    const timedFetchText = async (url, init) => {
       const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
+      let timer;
+      const expired = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          ctl.abort();
+          reject(new Error("timeout"));
+        }, FETCH_TIMEOUT_MS);
+      });
+      const work = (async () => {
+        const resp = await fetch(url, Object.assign({}, init, { signal: ctl.signal }));
+        return { ok: resp.ok, text: resp.ok ? await resp.text() : "" };
+      })();
+      work.catch(() => {});
       try {
-        return await fetch(url, Object.assign({}, init, { signal: ctl.signal }));
+        return await Promise.race([work, expired]);
       } finally {
         clearTimeout(timer);
       }
@@ -53,9 +65,9 @@ async () => {
       for (const href of urls) {
         if (Date.now() > deadline) break;
         try {
-          const resp = await timedFetch(href, { credentials: "include" });
+          const resp = await timedFetchText(href, { credentials: "include" });
           if (!resp.ok) continue;
-          const m = ID_RE.exec(await resp.text());
+          const m = ID_RE.exec(resp.text);
           if (m) return m[1];
         } catch (e) {
           continue;
@@ -71,7 +83,7 @@ async () => {
       window.__afpQuotaActionId = id;
     }
 
-    const resp = await timedFetch("/", {
+    const resp = await timedFetchText("/", {
       method: "POST",
       credentials: "include",
       headers: {
@@ -85,7 +97,7 @@ async () => {
       window.__afpQuotaActionId = null;
       return null;
     }
-    const text = await resp.text();
+    const text = resp.text;
     for (const line of text.split("\n")) {
       const idx = line.indexOf(":");
       if (idx < 0) continue;
