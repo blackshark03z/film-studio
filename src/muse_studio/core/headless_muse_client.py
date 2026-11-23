@@ -331,11 +331,17 @@ class HeadlessMuseClient:
                 kill_orphan_profile_chrome,
                 Path(launch_args["user_data_dir"]),
                 profiles_root=self.account_manager.profiles_dir,
-                lease_verified=True,
+                owner_check=profile_owner_check,
             )
             if not killed:
                 raise
             await asyncio.sleep(1.5)
+            try:
+                still_owner = bool(profile_owner_check())
+            except Exception:
+                still_owner = False
+            if not still_owner:  # lease lost while cleaning up: never relaunch on a profile we no longer hold
+                raise
             return await pw.chromium.launch_persistent_context(**launch_args)  # one retry only
 
     async def _dispatch_zip_and_wait_result(

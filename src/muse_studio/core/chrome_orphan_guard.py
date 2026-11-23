@@ -134,9 +134,14 @@ def _is_descendant(pid: int, ancestor: int, parent_of: Dict[int, int]) -> bool:
 
 
 def find_orphan_browsers(profile_dir: Path, procs: List[ProcInfo], *, self_pid: int) -> List[ProcInfo]:
-    """Headless Playwright browser roots bound to exactly `profile_dir` that are not our own descendants."""
+    """Headless Playwright browser roots bound to exactly `profile_dir` whose launching parent is gone.
+
+    A real orphan is a browser whose Playwright driver / runner has exited. A root whose parent pid is still in the
+    snapshot belongs to a live runner (our own, or another lane still collecting a result) and is never chosen. A
+    reused parent pid only ever makes this refuse (fail safe)."""
     target = _norm_path(str(profile_dir))
     parent_of = {p.pid: p.ppid for p in procs}
+    alive = set(parent_of)
     found: List[ProcInfo] = []
     for p in procs:
         if (p.name or "").lower() not in _BROWSER_EXES:
@@ -153,6 +158,8 @@ def find_orphan_browsers(profile_dir: Path, procs: List[ProcInfo], *, self_pid: 
             continue
         if p.pid == self_pid or _is_descendant(p.pid, self_pid, parent_of):
             continue
+        if p.ppid in alive:  # launching driver/runner still running: not abandoned
+            continue
         found.append(p)
     return found
 
@@ -161,16 +168,24 @@ def kill_orphan_profile_chrome(
     profile_dir: Path,
     *,
     profiles_root: Path,
-    lease_verified: bool,
+    owner_check: Callable[[], bool],
     list_fn: Optional[Callable[[], List[ProcInfo]]] = None,
     kill_fn: Optional[Callable[[int], bool]] = None,
     self_pid: Optional[int] = None,
 ) -> int:
     """Kill the orphan headless browser(s) of one leased profile; returns how many were killed.
 
-    Refuses unless the caller verified the lease and `profile_dir` is a direct child of `profiles_root`.
+    `owner_check()` must return True (this process holds the profile's lease) before the process listing and again
+    right before every kill; a False, non-bool or raising check refuses / stops. `profile_dir` must be a direct child
+    of `profiles_root`.
     """
-    if lease_verified is not True:
+    def owned() -> bool:
+        try:
+            return callable(owner_check) and owner_check() is True
+        except Exception:
+            return False
+
+    if not owned():
         raise PermissionError("orphan cleanup requires a verified lease on the profile")
     profile = Path(profile_dir).resolve()
     root = Path(profiles_root).resolve()
@@ -181,6 +196,9 @@ def kill_orphan_profile_chrome(
     kill = kill_fn or _taskkill
     killed = 0
     for p in find_orphan_browsers(profile, procs, self_pid=me):
+        if not owned():
+            logger.info("orphan cleanup stopped: lease no longer held for profile=%s", profile.name)
+            break
         if kill(p.pid):
             killed += 1
             logger.info("killed orphan headless chrome pid=%s profile=%s", p.pid, profile.name)

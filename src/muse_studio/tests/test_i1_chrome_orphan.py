@@ -52,7 +52,7 @@ def _killer():
 
 def _run(root, procs, account="acc_a"):
     killed, kill = _killer()
-    n = kill_orphan_profile_chrome(root / account, profiles_root=root, lease_verified=True,
+    n = kill_orphan_profile_chrome(root / account, profiles_root=root, owner_check=lambda: True,
                                    list_fn=lambda: procs, kill_fn=kill, self_pid=SELF)
     return n, killed
 
@@ -118,7 +118,31 @@ def test_descendant_of_self_untouched_two_level_chain(roots):
 def test_parent_cycle_does_not_hang(roots):
     cmd = _cmd(str(roots / "acc_a"))
     procs = [ProcInfo(50, 60, "chrome.exe", cmd), ProcInfo(60, 50, "node.exe", "node")]
-    assert _run(roots, procs) == (1, [50])
+    assert _run(roots, procs) == (0, [])  # parent 60 is present -> not abandoned; and no hang
+
+
+def test_browser_with_live_unrelated_parent_untouched(roots):
+    # Another lane's runner (python -> node driver) is still alive and collecting a result: never an orphan.
+    cmd = _cmd(str(roots / "acc_a"))
+    procs = [
+        ProcInfo(SELF, 4, "python.exe", "python"),
+        ProcInfo(300, 4, "python.exe", "other lane runner"),
+        ProcInfo(301, 300, "node.exe", "node driver"),
+        ProcInfo(50, 301, "chrome.exe", cmd),
+    ]
+    assert _run(roots, procs) == (0, [])
+    # once that driver has exited, the same browser is an orphan
+    assert _run(roots, [procs[0], procs[1], procs[3]]) == (1, [50])
+
+
+def test_owner_lost_mid_loop_stops_kills(roots):
+    killed, kill = _killer()
+    procs = [ProcInfo(50, 4, "chrome.exe", _cmd(str(roots / "acc_a"))),
+             ProcInfo(51, 4, "chrome-headless-shell.exe", _cmd(str(roots / "acc_a")))]
+    answers = iter([True, True, False])  # entry check, before kill #1, before kill #2
+    n = kill_orphan_profile_chrome(roots / "acc_a", profiles_root=roots, owner_check=lambda: next(answers),
+                                   list_fn=lambda: procs, kill_fn=kill, self_pid=SELF)
+    assert (n, killed) == (1, [50])
 
 
 def test_quoted_and_unquoted_and_case_differences(roots):
@@ -137,9 +161,12 @@ def test_quoted_and_unquoted_and_case_differences(roots):
 def test_lease_not_verified_raises_and_never_kills(roots):
     killed, kill = _killer()
     procs = [ProcInfo(50, 4, "chrome.exe", _cmd(str(roots / "acc_a")))]
-    for flag in (False, None, 1, "yes"):
+    def boom():
+        raise RuntimeError("registry unreadable")
+
+    for check in (None, True, lambda: False, lambda: 1, lambda: "yes", boom):
         with pytest.raises(PermissionError):
-            kill_orphan_profile_chrome(roots / "acc_a", profiles_root=roots, lease_verified=flag,
+            kill_orphan_profile_chrome(roots / "acc_a", profiles_root=roots, owner_check=check,
                                        list_fn=lambda: procs, kill_fn=kill, self_pid=SELF)
     assert killed == []
 
@@ -152,7 +179,7 @@ def test_profile_must_be_direct_child_of_root(roots, tmp_path):
     procs = [ProcInfo(50, 4, "chrome.exe", _cmd(str(roots)))]
     for bad in (roots, outside, roots / "acc_a" / "nested"):
         with pytest.raises(ValueError):
-            kill_orphan_profile_chrome(bad, profiles_root=roots, lease_verified=True,
+            kill_orphan_profile_chrome(bad, profiles_root=roots, owner_check=lambda: True,
                                        list_fn=lambda: procs, kill_fn=kill, self_pid=SELF)
     assert killed == []
 
@@ -187,8 +214,8 @@ def client_env(roots, monkeypatch):
     monkeypatch.setattr(hmc.asyncio, "sleep", no_sleep)
     kills = []
 
-    def fake_kill(profile_dir, *, profiles_root, lease_verified):
-        kills.append((Path(profile_dir), Path(profiles_root), lease_verified))
+    def fake_kill(profile_dir, *, profiles_root, owner_check):
+        kills.append((Path(profile_dir), Path(profiles_root), owner_check()))
         return fake_kill.ret
 
     fake_kill.ret = 1
@@ -244,6 +271,17 @@ def test_launch_retry_failure_propagates_once(client_env):
     with pytest.raises(RuntimeError, match="two"):
         _launch(client, pw, args, lambda: True)
     assert pw.calls == 2 and len(kills) == 1
+
+
+def test_launch_lease_lost_during_cleanup_never_relaunches(client_env):
+    client, args, kills, _ = client_env
+    first = RuntimeError("original")
+    pw = _FakePw([first, "CTX2"])
+    # True: pre-cleanup check; True: recorded by fake_kill; False: re-check before the retry
+    answers = iter([True, True, False])
+    with pytest.raises(RuntimeError) as ei:
+        _launch(client, pw, args, lambda: next(answers))
+    assert ei.value is first and pw.calls == 1 and len(kills) == 1
 
 
 # ---- engine._holds_profile_lease ----------------------------------------------------------------------------------
