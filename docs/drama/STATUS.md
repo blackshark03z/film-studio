@@ -47,6 +47,18 @@
   line laid in post from his own take audio (route A, meaning unchanged). Black dips (2 frames at S15-S23 clip
   starts, from the assembler normalise step) go to short-line-checks (local_cf77c571) as a code fix + check.
   farmer25: keyframes 25/78 waves, no new errors.
+- Overnight update 2: P1 master 23/23 done (102.6 s, -14.6 LUFS, LRA 6.2, TP -1.5,
+  `projects/p1_farmer_demo/MASTER_OUTPUT/final_master_1080p_-14LUFS.mp4`). S07 = v7 t3 trimmed 1.0-4.2 s
+  (`trim_window` in qc_audit_report.json: a qc-audit re-run overwrites it). STT on S07: 4/5 decodes "the bet", low
+  confidence; a human listen is still needed (route A only if it reads "bed"). S09 back to t1. Black dips fixed:
+  merged claude/norm-black-frames (63b58937: fade in only on the shot that enters a flashback; post-normalise
+  black-start guard); only the film start and the S15 flashback entry remain black. Technical PASS, self-review
+  RECOMMEND_ACCEPT_LIMITED; Owner acceptance pending (listen S07 + full mix). ~271/320 spent.
+- Merged claude/keyframe-composer-fixes (62634694, L58): two-shot placement by axis_gaze, chapter wardrobe replaces
+  the base costume (KF + video prompts), HARD preflight PAIR_FACES_AWAY. farmer25's `_lane/kffix.py` was dropped
+  (the L45 DESIGN_STALE guard refuses a hand-edited design_stills.json). Lanes run from a runtime tag, so the fix
+  reaches farmer25 only through a new tag `studio-rt-20261124-17` (built from main after this commit); farmer25
+  switches after chains A/B/C + 20 retry waves, re-plans unsent KFs and resends 45 RESEND ids as v2.
 - Open: a positive "upload finished" signal from the Muse page (L55); keyword failure classification (Medium).
 - Tests: last full run 1137 passed (712 s). Commands: `PYTHONPATH=src python -m pytest -q` (background, ~12 min).
 
