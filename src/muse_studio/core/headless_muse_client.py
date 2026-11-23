@@ -893,21 +893,41 @@ class HeadlessMuseClient:
 
     async def _download_from_card(self, page: Page, found_card: Any, expected_result_zip: Path,
                                   expected_zip_name: str, account_id: Optional[str] = None,
-                                  honour_halt: bool = False) -> Path:
+                                  honour_halt: bool = False, exact_name: bool = False) -> Path:
         """Open the result attachment card and save its download to `expected_result_zip` (must be a valid ZIP).
 
         A challenge that appears once the card is open (or that makes the download fail) trips the machine-wide halt
         (BlockedException), never a plain GenerationFailedException. With `honour_halt` (late-result discovery) a
-        machine-wide halt is checked right before each click."""
+        machine-wide halt is checked right before each click. With `exact_name` (late-result recovery) the card is
+        pinned to its DOM node before scrolling and its exact file name is checked again right before the click, so
+        a virtualised list that remounts another batch's card at the same index can never be opened and saved under
+        this batch's name; a download whose own file name names another result zip is refused too."""
         def _halt_gate() -> None:
             if honour_halt:
                 raise_if_halted(account_id)
+
+        if exact_name:
+            pin = getattr(found_card, "element_handle", None)
+            if pin is not None:
+                found_card = await pin(timeout=3000)   # a live locator re-resolves by index after a scroll
+                if found_card is None:
+                    raise GenerationFailedException(f"Thẻ {expected_zip_name} biến mất trước khi mở")
 
         await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
         await asyncio.sleep(0.8)
         await found_card.scroll_into_view_if_needed()
         await page.evaluate("window.scrollBy(0, -150)")
         await asyncio.sleep(0.8)
+
+        if exact_name:
+            try:
+                txt = (await found_card.inner_text() or "").strip()
+            except Exception:
+                txt = ""
+            if (not _has_exact_name(txt, expected_zip_name) or "AFP MUSE" in txt
+                    or "The external system owns" in txt or len(txt) > 260):
+                raise GenerationFailedException(
+                    f"Thẻ kết quả đổi sau khi cuộn, không còn đúng tên {expected_zip_name}; không tải")
 
         _halt_gate()
         try:
@@ -933,6 +953,15 @@ class HeadlessMuseClient:
             async with page.expect_download(timeout=90000) as download_info:
                 await dl_btn.first.click(force=True)
             download = await download_info.value
+            if exact_name:
+                import re
+                served = str(getattr(download, "suggested_filename", "") or "")
+                hexid = r"(?<![0-9a-f])[0-9a-f]{12}(?![0-9a-f])"
+                foreign_ids = set(re.findall(hexid, served.lower())) - set(re.findall(hexid, expected_zip_name.lower()))
+                if served and served != expected_zip_name and (
+                        foreign_ids or re.search(r"(?:_result|_handoff)\.zip$", served, re.I)):
+                    raise GenerationFailedException(
+                        f"Tải về {served!r} thay vì {expected_zip_name}; không lưu")
             await download.save_as(str(expected_result_zip))
             if not expected_result_zip.exists() or not zipfile.is_zipfile(expected_result_zip):
                 raise GenerationFailedException(
@@ -1032,7 +1061,7 @@ class HeadlessMuseClient:
                 card = await self._find_attachment_card(page, expected_result_zip.name, exact=True)
                 if card is not None:
                     return await self._download_from_card(page, card, expected_result_zip,
-                                                          expected_result_zip.name, account_id)
+                                                          expected_result_zip.name, account_id, exact_name=True)
                 if time.time() - start_t >= wait_seconds:
                     return None
                 await asyncio.sleep(2.5)
@@ -1234,7 +1263,7 @@ class HeadlessMuseClient:
         async def _download(card) -> Dict[str, Any]:
             raise_if_halted(account_id)
             out["path"] = await self._download_from_card(page, card, expected_result_zip, name, account_id,
-                                                         honour_halt=True)
+                                                         honour_halt=True, exact_name=True)
             return out
 
         async with self._readonly_session(account_id, profile_owner_check) as page:

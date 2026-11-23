@@ -455,8 +455,9 @@ def _scan_client(monkeypatch, page, *, block_when=None, ready=True):
         assert exact is True              # discovery never takes a substring match
         return ("card", name) if name in pg.cards else None
 
-    async def download(self_, pg, card, dest, name, account_id=None, honour_halt=False):
+    async def download(self_, pg, card, dest, name, account_id=None, honour_halt=False, exact_name=False):
         assert card == ("card", name) and honour_halt is True    # discovery's download honours the halt
+        assert exact_name is True                                 # and re-checks the card's exact name
 
         with zipfile.ZipFile(dest, "w") as z:
             z.writestr("readme.txt", "result")
@@ -793,6 +794,112 @@ def test_the_discovery_download_stops_at_a_halt_between_its_clicks(tmp_path, mon
         asyncio.run(_client()._download_from_card(pg, card, tmp_path / "b1_result.zip", "b1_result.zip", "acct-1",
                                                   honour_halt=True))
     assert clicks == ["card"] and not (tmp_path / "b1_result.zip").exists()
+
+
+class _SwapCard:
+    """A live card locator: after the scroll the virtualised list remounts another batch's card at its index."""
+
+    def __init__(self, before, after, clicks, pin=True):
+        self.text, self.after, self.clicks = before, after, clicks
+        if not pin:
+            self.element_handle = None
+
+    async def element_handle(self, timeout=0):
+        self.clicks.append("pin")
+        return self
+
+    async def scroll_into_view_if_needed(self):
+        self.text = self.after
+
+    async def inner_text(self, timeout=0):
+        return self.text
+
+    async def click(self, **_k):
+        self.clicks.append("card")
+
+    async def dispatch_event(self, _e):
+        self.clicks.append("card-dispatch")
+
+
+class _DlPage:
+    def __init__(self, clicks, served):
+        self.clicks, self.served = clicks, served
+
+    async def evaluate(self, *_a):
+        return None
+
+    def get_by_role(self, *_a, **_k):
+        page = self
+
+        class Btn:
+            first = property(lambda self_: self_)
+
+            async def count(self_):
+                return 1
+
+            async def click(self_, **_k):
+                page.clicks.append("download")
+        return Btn()
+
+    def expect_download(self, **_k):
+        page = self
+
+        class Dl:
+            suggested_filename = page.served
+
+            async def save_as(self_, path):
+                with zipfile.ZipFile(path, "w") as z:
+                    z.writestr("readme.txt", "result")
+
+        class Ctx:
+            async def __aenter__(self_):
+                fut =asyncio.get_running_loop().create_future()
+                fut.set_result(Dl())
+                self_.value = fut
+                return self_
+
+            async def __aexit__(self_, *a):
+                return False
+        return Ctx()
+
+
+def _no_waits(monkeypatch):
+    async def none(*_a, **_k):
+        return None
+    monkeypatch.setattr(H.asyncio, "sleep", none)
+    monkeypatch.setattr(H.HeadlessMuseClient, "_check_page_errors", classmethod(lambda cls, *a, **k: none()))
+
+
+@pytest.mark.parametrize("after", ["old-9428125c72e4_result.zip\nZIP", "aaaaaaaaaaaa_result.zip\nZIP", ""])
+def test_a_card_swapped_by_the_scroll_is_never_opened_or_saved(tmp_path, monkeypatch, after):
+    _no_waits(monkeypatch)
+    clicks = []
+    card = _SwapCard("9428125c72e4_result.zip\nZIP", after, clicks)
+    dest = tmp_path / "9428125c72e4_result.zip"
+    with pytest.raises(H.GenerationFailedException):
+        asyncio.run(_client()._download_from_card(_DlPage(clicks, dest.name), card, dest, dest.name, "acct-1",
+                                                  honour_halt=True, exact_name=True))
+    assert clicks == ["pin"] and not dest.exists(), clicks
+
+
+def test_a_download_served_under_another_batchs_name_is_not_saved(tmp_path, monkeypatch):
+    _no_waits(monkeypatch)
+    monkeypatch.setattr(H, "raise_if_halted", lambda *a, **k: None)
+    clicks = []
+    name = "9428125c72e4_result.zip"
+    dest = tmp_path / name
+    for served in ("aaaaaaaaaaaa_result.zip", "aaaaaaaaaaaa.zip", "old-9428125c72e4_result.zip"):
+        card = _SwapCard(name + "\nZIP", name + "\nZIP", clicks)
+        with pytest.raises(H.GenerationFailedException):
+            asyncio.run(_client()._download_from_card(_DlPage(clicks, served), card, dest, name, "acct-1",
+                                                      honour_halt=True, exact_name=True))
+        assert not dest.exists(), served
+    for served in (name, "9428125c72e4_result (1).zip", "download.zip", ""):
+        card = _SwapCard(name + "\nZIP", name + "\nZIP", clicks, pin=False)
+        got = asyncio.run(_client()._download_from_card(_DlPage(clicks, served), card, dest, name, "acct-1",
+                                                        honour_halt=True, exact_name=True))
+        assert got == dest and zipfile.is_zipfile(dest), served
+        dest.unlink()
 
 
 class _ScrollPage:
