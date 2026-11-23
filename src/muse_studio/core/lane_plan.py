@@ -21,12 +21,12 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 try:
     from .design_check import load_shots, render_fingerprint
     from .design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
-    from .film_ledger_lock import write_design_bytes
+    from .film_ledger_lock import film_ledger_lock, write_design_bytes
     from .keyframe_composer import KeyframeComposer
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.design_check import load_shots, render_fingerprint
     from core.design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
-    from core.film_ledger_lock import write_design_bytes
+    from core.film_ledger_lock import film_ledger_lock, write_design_bytes
     from core.keyframe_composer import KeyframeComposer
 
 BIBLE_NAME = "story_bible.json"
@@ -97,6 +97,7 @@ def plan(project: Path, groups: Sequence[str] = GROUPS) -> Dict[str, Any]:
     except (OSError, ValueError) as exc:
         raise LanePlanError("DESIGN_STILLS_INVALID", str(exc)) from None
     planned: List[str] = []
+    this_run: Dict[str, Dict[str, Any]] = {}
     for group in groups:
         for kind, kf, target in _planned(project, bible, group):
             if not NAME_RE.match(kf.kf_id):
@@ -110,8 +111,15 @@ def plan(project: Path, groups: Sequence[str] = GROUPS) -> Dict[str, Any]:
                 "aspect_ratio": kf.aspect_ratio,
                 "extra_refs": [_relative(r, project, f"{kf.kf_id} ref") for r in kf.reference_images],
                 "design_target": _relative(target, project, f"{kf.kf_id} target")})
+            if item["shot_id"] in this_run and this_run[item["shot_id"]] != item:
+                raise LanePlanError("DESIGN_ID_CONFLICT", f"{item['shot_id']} names two different design stills")
+            old = items.get(item["shot_id"])
+            if old and (old["design_kind"], old["design_target"]) != (item["design_kind"], item["design_target"]):
+                raise LanePlanError("DESIGN_ID_CONFLICT", f"{item['shot_id']} is already planned as another design still")
+            this_run[item["shot_id"]] = item
             items[item["shot_id"]] = item
-            planned.append(item["shot_id"])
+            if item["shot_id"] not in planned:
+                planned.append(item["shot_id"])
     doc = {"version": 1, "items": [items[k] for k in sorted(items)]}
     data = (json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     write_design_bytes(project, project / DESIGN_STILLS_NAME, data)
@@ -202,19 +210,33 @@ def promote(project: Path, shot_id: str, take: Path) -> Dict[str, Any]:
         raise LanePlanError("TAKE_REJECTED", f"{take.name}: {', '.join(map(str, errors))[:300]}")
     data = take.read_bytes()
     dest = project / item["design_target"]
-    status = "PROMOTED"
-    if dest.is_file():
-        if _sha(dest.read_bytes()) != _sha(data):
-            raise LanePlanError("DESIGN_STILL_CONFLICT", f"{dest} exists with other bytes; not replaced")
-        status = "ALREADY_PROMOTED"
-    else:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        write_design_bytes(project, dest, data)
-    if item["design_kind"] == "turnaround":
-        bible_path = project / BIBLE_NAME
-        bible = _read_json(bible_path, "BIBLE_INVALID")
-        report: Dict[str, Any] = {"rejected": [], "turnarounds_generated": []}
-        KeyframeComposer.save_character_turnarounds(bible_path, bible, project / "assets" / "anchors", [], [], report)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    _relative(dest, project, f"{shot_id} target")  # a junction/symlink on the way must not lead outside the project
+    # the id checks, the existence check, the write and the bible sync under one lock: never two promotions to one
+    # target, never a promotion racing a design writer that turns the id into a manifest shot
+    with film_ledger_lock(project):
+        try:
+            current = load_design_items(project).get(shot_id)
+        except (OSError, ValueError) as exc:
+            raise LanePlanError("DESIGN_STILLS_INVALID", str(exc)) from None
+        if current != item:
+            raise LanePlanError("DESIGN_STILL_CHANGED", f"{shot_id} changed in {DESIGN_STILLS_NAME}; promote again")
+        if shot_id in _manifest_ids(project):
+            raise LanePlanError("DESIGN_ID_CONFLICT", f"{shot_id} is also a manifest shot id")
+        try:
+            with open(dest, "xb") as fh:  # exclusive create: an existing file is never replaced
+                fh.write(data)
+            status = "PROMOTED"
+        except FileExistsError:
+            if _sha(dest.read_bytes()) != _sha(data):
+                raise LanePlanError("DESIGN_STILL_CONFLICT", f"{dest} exists with other bytes; not replaced") from None
+            status = "ALREADY_PROMOTED"
+        if item["design_kind"] == "turnaround":  # nothing planned: the call only syncs and saves the bible
+            bible_path = project / BIBLE_NAME
+            bible = _read_json(bible_path, "BIBLE_INVALID")
+            report: Dict[str, Any] = {"rejected": [], "turnarounds_generated": []}
+            KeyframeComposer.save_character_turnarounds(bible_path, bible, project / "assets" / "anchors", [], [],
+                                                        report)
     return {"ok": True, "status": status, "shot_id": shot_id, "design_target": str(dest), "sha256": _sha(data)}
 
 

@@ -297,6 +297,75 @@ def test_promote_turnaround_updates_the_bible(tmp_path, proj):
     assert turn not in lp.plan(proj, ["turnarounds"])["planned"]
 
 
+def test_promote_concurrent_takes_write_exactly_one(tmp_path, proj):
+    import threading
+    lp.plan(proj)
+    takes = [_image(tmp_path / "takes" / f"andre{i}.png", seed=10 + i) for i in range(4)]
+    results = []
+
+    def run(take):
+        try:
+            results.append(lp.promote(proj, "CHAR_ANDRE", take)["status"])
+        except lp.LanePlanError as exc:
+            results.append(exc.code)
+
+    threads = [threading.Thread(target=run, args=(t,)) for t in takes]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == ["DESIGN_STILL_CONFLICT"] * 3 + ["PROMOTED"]
+    dest = (proj / "assets" / "anchors" / "CHAR_ANDRE.png").read_bytes()
+    assert sum(dest == t.read_bytes() for t in takes) == 1
+
+
+def test_promote_refuses_a_design_id_that_became_a_manifest_shot(tmp_path, proj):
+    lp.plan(proj)
+    manifest = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))
+    manifest["shots"].append({**manifest["shots"][0], "shot_id": "CHAR_ANDRE"})
+    (proj / "shots_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    assert _code(lp.promote, proj, "CHAR_ANDRE", _image(tmp_path / "t.png")) == "DESIGN_ID_CONFLICT"
+    assert not (proj / "assets" / "anchors" / "CHAR_ANDRE.png").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="NTFS junction")
+def test_promote_refuses_a_target_behind_a_junction(tmp_path, proj):
+    lp.plan(proj)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    anchors = proj / "assets" / "anchors"
+    anchors.rmdir()
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(anchors), str(outside)], check=True, capture_output=True)
+    try:
+        assert _code(lp.promote, proj, "CHAR_ANDRE", _image(tmp_path / "t.png")) == "DESIGN_PATH_OUTSIDE"
+        assert list(outside.iterdir()) == []
+    finally:
+        os.rmdir(anchors)  # remove the junction itself, never through it
+
+
+def test_plan_refuses_two_design_stills_with_one_id(tmp_path):
+    proj = _make_project(tmp_path)
+    bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
+    bible["characters"].append({"name": "Odd", "anchor_image": "LOC_FARM__master_plate.png", "look_verbatim": "x"})
+    (proj / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    assert _code(lp.plan, proj) == "DESIGN_ID_CONFLICT"
+    assert not (proj / DESIGN_STILLS_NAME).exists()
+    # the same collision across two plan calls
+    assert lp.plan(proj, ["anchors"])["ok"]
+    before = (proj / DESIGN_STILLS_NAME).read_bytes()
+    assert _code(lp.plan, proj, ["plates"]) == "DESIGN_ID_CONFLICT"
+    assert (proj / DESIGN_STILLS_NAME).read_bytes() == before
+
+
+def test_design_still_fingerprint_covers_the_aspect_ratio(proj):
+    lp.plan(proj)
+    shots = load_shots(proj)
+    andre = shots["CHAR_ANDRE"]
+    assert render_fingerprint(andre, False) != render_fingerprint({**andre, "aspect_ratio": "9:16"}, False)
+    s001 = shots["S001"]  # manifest shots keep their digest (no in-flight job goes stale)
+    assert render_fingerprint(s001, False) == render_fingerprint({**s001, "aspect_ratio": "9:16"}, False)
+
+
 # ---- CLI -------------------------------------------------------------------------------------------------------------
 
 def test_cli_lane_design_plan_and_spec(tmp_path, proj):

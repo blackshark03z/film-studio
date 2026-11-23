@@ -51,6 +51,8 @@ def render_fingerprint(shot: Mapping[str, Any], simulate: bool) -> str:
         extra_refs=[digest for raw in shot.get("extra_refs") or [] if (digest := file_hash(raw))],
         simulate=simulate,
     )
+    if shot.get("design_kind"):  # design stills (design_stills.json): the aspect ratio decides the render too
+        payload["aspect_ratio"] = shot.get("aspect_ratio")
     return _sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
 
 

@@ -95,3 +95,46 @@ afp-film status --package films/<film_id>/delivery
 ```
 
 Verifies every manifest hash, package integrity, and release disclosure compliance.
+
+## 7. Muse Project Through the Lane (P1 onboarding)
+
+An existing Muse project (story bible + `shots_manifest.json`) is sent through the AFP runtime-tag lane without an AFP
+`04_shots.json`: the lane only needs a film package with a `muse_requests` cap. A new film whose shots were never set
+fails closed with `FILM_SHOTS_UNSET` (never a `KeyError`). Design stills (character anchors, location plates,
+turnarounds) become stills-lane slots through `design_stills.json`, built from the keyframe planner's own prompts.
+
+P1 after tag `studio-rt-20261123-7` is built and checked (`$RT` = the runtime root holding the tag, `$TREE=$RT/studio-rt-20261123-7`;
+run every `afp-film` / `muse_studio` command from `$TREE` with `PYTHONPATH=$TREE/src` and the tag's venv python):
+
+```bash
+M=D:/FilmStudio/projects/p1_farmer_demo; F=D:/FilmStudio/films/p1_farmer_demo; TAG=studio-rt-20261123-7
+# 1. film package (once; refresh is idempotent, --cap only when changing it)
+afp-film lane onboard --muse-film $M --film-id p1_farmer_demo --root D:/FilmStudio/films --cap <muse_requests cap>
+# 2. design stills from the planner (anchors + plates; add --group turnarounds in wave 2, after anchors land)
+python -m muse_studio.cli lane-design $M plan --group anchors --group plates
+# 3. one stills batch (<= 4 slots); stdout carries broker_children for step 5
+python -m muse_studio.cli lane-design $M spec --kind stills \
+  --ids CHAR_ANDRE,CHAR_BRYCE,LOC_FAIR_RING__master_plate,LOC_COLTEN_FARM__master_plate \
+  --film-root $F --wave-id w01 --account-id <acct> --lease-key <lease> --epoch 1 --muse-tag $TAG --out w01_stills.json
+# 4. prepare (frozen inputs, job row, batch_request.json in $M/jobs/<job_dir>)
+afp-film lane prepare --spec w01_stills.json
+# 5. lease: one --child per broker_children entry of step 3
+afp-film broker acquire --film $F --job-kind stills --unit muse_requests --provider muse --account <acct> \
+  --lease-key <lease> --holder <holder> --epoch 1 --child CHAR_ANDRE_v1_t1=1@CHAR_ANDRE:v1 ...
+# 6. producer: launched by the supervisor via film_studio.runtime.build_lane_argv (STUDIO_LANE_MODE=1,
+#    STUDIO_RUNTIME_MANIFEST=$RT/$TAG.runtime_manifest.json); the lease token goes on stdin as one JSON line, never argv
+python -m muse_studio.pool_runner keyframes $M/jobs/<job_dir> --batch-request $M/jobs/<job_dir>/batch_request.json \
+  --film-project $M --account <acct>
+# 7. intake, review, then promote each accepted still into assets/anchors|setups (never overwrites)
+afp-film lane intake --job <job_dir> --lane-exit-code <rc>
+python -m muse_studio.cli lane-design $M promote --shot-id CHAR_ANDRE --take <reviewed take .png>
+```
+
+- Video: after the anchors are promoted, recompile the keyframes so every manifest shot has a real `first_frame_path`
+  (today P1's point at anchor file names that do not exist yet; `spec --kind video` refuses with `FIRST_FRAME_MISSING`).
+  Then repeat steps 3-6 with `--kind video --ids S01,...` (<= 6 slots), `--job-kind video` and `pool_runner videos`,
+  then `lane intake` and the take review (no `promote`: it is for design stills only).
+- A design still id equal to a manifest shot id is refused (`DESIGN_STILLS_INVALID`): one id never names two renders.
+- Pass `--root` explicitly: run from `$TREE`, the default film root would be the runtime tree's own `films/`.
+- P1 has no bible `film_id`, so `--film-id p1_farmer_demo` is required (else the dir name is used).
+- Dry run of this sequence on a copy (isolated state, `--simulate`, scratch, not in the repo): `D:/tmp_fs/p1_onboard_dryrun.sh`, logs in `D:/tmp_fs/p1_onboard/logs/`.
