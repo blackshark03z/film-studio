@@ -713,8 +713,15 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "REQUEST_ID_MISMATCH"))
             continue
         if item.get("batch_id") != batch_id:
-            out.append(_child(slot, CUSTODY_AMBIGUOUS, "BATCH_ID_MISMATCH"))
-            continue
+            # D18: a slot receipt WITHOUT a batch_id is attributable when the batch receipt positively names this batch
+            # for the slot (already checked above: a batch item of another batch is a RECEIPT_CONFLICT). A different
+            # batch_id, or no batch receipt to vouch for it, stays a mismatch.
+            vouched = (item.get("batch_id") is None and bool(slot_items) and bool(batch_items)
+                       and batch_items[0].get("batch_id") == batch_id)
+            if not vouched:
+                out.append(_child(slot, CUSTODY_AMBIGUOUS, "BATCH_ID_MISMATCH"))
+                continue
+            ev["batch_id_from"] = "batch_receipt"
         if item.get("shot_id") not in (None, slot["shot_id"]):
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "SHOT_ID_MISMATCH"))
             continue

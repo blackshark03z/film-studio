@@ -46,6 +46,62 @@
 - Owner 2026-11-25: 9 Muse accounts (~1800 sends/day). Video quota is no longer a bottleneck; the video cost is
   rounds x ~7-10 min render. Decision: send 2-3 takes per shot in one round (quota for wall time), cut rework rounds.
 
+# 2026-11-25 WS-C lane custody (branch claude/lane-custody-ws-c): D18 D20 D13 D14 D21 D25
+- Ledger ids L69-L74 are provisional (WS-A/WS-B may claim the same range); renumber at merge if they collide.
+- L69 slot receipt without `batch_id` read as AMBIGUOUS (D18) — status CHECK_ADDED + code fixed.
+  defect class: attribution. Stage that missed it: `classify_children` (producer) and `_receipt_problem` (intake) both
+  demanded the id on every slot receipt; Muse sometimes omits it (rq_02 S614: valid clip, AMBIGUOUS/BATCH_ID_MISMATCH).
+  New check: the batch receipt that names the batch id vouches for a slot receipt without one (same slot, same request,
+  ids agree); a wrong id still mismatches. Tests: tests/test_s2_lite_intake.py (7 cases), test_round_a_lane_muse.py.
+- L70 runner "retired" flag read as quota-out (D20) — CHECK_ADDED. defect class: reporting. Stage that missed it: the
+  runner summary only had a free-text `retired` string, so the bench loop could not tell a held lease / quarantine /
+  failed re-probe from a real quota-out. New check: `retire_kind()` -> `retired_kind` + `quota_out` per account in the
+  summary (QUOTA_OUT only for a provider quota-out or daily cap; CUSTODY_HELD, QUARANTINED, REPROBE_FAILED, WAITS,
+  ACCOUNT_STATE, OTHER otherwise). Tests: tests/test_lane_runner.py `test_d20_*`.
+- L71 crashed runner left prepared jobs and held leases unsettled (D13) — CHECK_ADDED. defect class: custody. Stage that
+  missed it: runner state was in memory only; after a crash the next run never saw the job or the lease. New check: one
+  journal file per runner process, `runner_custody.<pid>.json` in logs_dir (atomic write, no token ever written), put
+  at custody creation (acquire / prepare) and dropped only when `lane intake` PROVED the job settled (ok, a code, no
+  broker hold). The next run first settles every entry through `lane intake` (idempotent, never resends); what is not
+  proven stays in the journal and its account is held (CUSTODY_HELD); an entry with no job dir (crash between acquire
+  and prepare) is held as "acquire outcome unknown"; a journal of a pid that is still alive is left alone; an unreadable
+  or corrupt journal STOPS the run (CUSTODY_JOURNAL_UNREADABLE, file kept); a journal that cannot be written stops the
+  run before any send. Plan `resume: true` also credits a wave in flight at the crash only with the same fingerprint, an
+  OK intake and exactly the wave's REGISTERED children. Codex round 1 (7 High) drove this design. Tests: `test_d13_*`.
+- L72 video auto-resend (D14) — mostly on main (outage gate 1635b6e7: resend wave `_o<n>`, take+1, max 3, canary).
+  Gap fixed — CHECK_ADDED: the gate resent every shot whose receipt said upstream-unavailable even when intake had the
+  child AMBIGUOUS/PENDING (possibly sent). Now only children intake proves unsent (FAILED, FAILED_TERMINAL, NOT_SENT)
+  are resent, each attempt with a new lease/child key; the rest go to `outage_held` + a `lane_outage_resend` HELD row.
+  Spec alignment (coordinator 2026-11-25): `outage_resend_max` default 3 -> 2; each resend waits
+  `outage_resend_backoff_s` x round (default 120 s, 240 s; timing row `lane_outage_backoff`); a wave is never resent
+  when Muse exited quota-out or any failed receipt of its job carries a quota/429/CAPTCHA/verification/blocked marker
+  (`outage_resend_blocked`, timing `BLOCKED`); a resend is a new take index, hence a new child key. Tests: `test_d14_*`.
+- L73 disk headroom (D21) — partly on main: `lane prepare` already refuses below `AFP_MIN_FREE_GB` (5 GB), but only after
+  the lease was taken. CHECK_ADDED: the runner gates every wave before spec/acquire (plan `min_free_gb` > env >
+  5 GB; worst of film_root, muse_film, logs; `disk_warn_gb` default 2x floor; floor 0 disables) and stops with
+  `LOW_DISK` — no lease taken, nothing sent, no attempt burnt, wave stays NOT_RUN for a rerun. Relative roots resolve
+  against the plan's `cwd`; when every probe fails the wave is refused (fail closed). Tests: `test_d21_*`.
+- L74 several takes of one shot version could not run in one round (D25) — CHECK_ADDED. defect class: throughput /
+  over-strict invariant. Stage that missed it: the one-unresolved-send-per-shot-version rule (broker `admit`
+  SHOT_VERSION_UNRESOLVED, job store SHOT_VERSION_BUSY, film ledger BLOCKED_BY_FILM_LEDGER) had no way to say "these
+  are deliberate sibling takes"; p1 bench R1 t2/t3 waves without an `after` chain were refused at acquire, so each take
+  cost a round. New check/opt-in: `lane-design spec --parallel-take` (plan `spec_args`) gives the wave child keys ending
+  `_par` and the broker shot key `<shot>:v<N>#t<take>`; two such children conflict only with the same take, and every
+  non-opted-in send still conflicts with any take of its version (a batch still never holds two takes of one version;
+  a take id is still used once). Different `--take-index` per wave, one account per wave. Note: the outage resend bumps
+  take_index by 1 and can land on a sibling's index (then TAKE_REUSED, fatal for that wave) — give resend-prone parallel
+  takes spaced indexes. Tests: `tests/test_d25_parallel_takes.py`, `test_spec_parallel_take_*`.
+- L75 lane intake held an unsorted batch as REQUEST_MODIFIED_OR_MISSING (D26) — CHECK_ADDED. defect: a batch whose
+  `request.slots` were not in slot_id order was held AMBIGUOUS. Stage that missed it: the intake request check compared
+  the request's slot list with `JobStore.children()` (ORDER BY slot_id) as an ordered list. Check: `_same_slot_set`
+  compares them as sets (duplicates and extra/missing ids still refused). Tests: `test_s2_lite_intake.py` unsorted cases.
+- L76 `--reconcile-late-result` refused a mixed batch (D27) — CHECK_ADDED. defect: after an outage a batch holds RESULTs
+  and 502/503 failures; one failure kept the delivered RESULTs held. Check: the late reconcile also accepts a
+  FAILED_TERMINAL child proven by its own failed slot receipt with no clip (settled at 0, audited
+  `RECONCILE_LATE_FAILED`); RESULTs register and settle at spend (`RECONCILE_LATE_RESULT`); one transaction, all-or-
+  nothing; a child with no receipt, or a failed child with a clip, keeps the whole job held. Tests:
+  `tests/test_late_result_intake.py::test_late_reconcile_*mixed*|*failed*`.
+
 # 2026-11-25 00:10 — Owner goal: least wall time per film minute at good quality (no full run)
 - Owner: no full farmer25 run; finish the system, test + benchmark on the 3-5 min sample, find bottlenecks across the
   whole pipeline. Plan + metric + workstreams: `docs/drama/SPEED_PLAN.md`.

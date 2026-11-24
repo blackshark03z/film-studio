@@ -461,10 +461,18 @@ def _parse_receipt(path: Path) -> tuple[dict[str, Any] | None, str]:
     return (data, "") if isinstance(data, dict) else (None, "RECEIPT_MALFORMED")
 
 
-def _receipt_problem(rec: dict[str, Any], slot: dict[str, Any], request: dict[str, Any]) -> str:
+def _receipt_problem(rec: dict[str, Any], slot: dict[str, Any], request: dict[str, Any],
+                     batch_entries: list[dict[str, Any]] | None = None) -> str:
     for key, want in (("batch_id", request["batch_id"]), ("slot_id", slot["slot_id"]),
                       ("request_id", slot["request_id"])):
         if rec.get(key) != want:
+            # D18: a slot receipt that carries NO batch_id is attributable when the batch receipt positively names this
+            # batch for the slot (its top-level batch_id, or the entry's own). Another batch_id still mismatches, and
+            # a batch receipt that says nothing about the batch proves nothing.
+            if key == "batch_id" and rec.get(key) is None and any(
+                    e.get("__batch_id") == want and e.get("slot_id") in (None, slot["slot_id"])
+                    and e.get("request_id") == slot["request_id"] for e in (batch_entries or [])):
+                continue
             return f"RECEIPT_IDENTITY_MISMATCH:{key}"
     if "shot_id" in rec and rec["shot_id"] != slot["shot_id"]:
         return "RECEIPT_IDENTITY_MISMATCH:shot_id"
@@ -499,7 +507,7 @@ def _batch_entries(ev: Evidence, slot: dict[str, Any]) -> tuple[list[dict[str, A
                     if i.get("slot_id") == slot["slot_id"] or i.get("request_id") == slot["request_id"]]
             if any(i.get("batch_id") not in (None, ev.batch_dir.name) for i in mine):
                 return [], "BATCH_RECEIPT_MALFORMED"   # an entry of another batch contradicts this one
-            out += [{**i, "__group": group} for i in mine]
+            out += [{**i, "__group": group, "__batch_id": i.get("batch_id") or rec.get("batch_id")} for i in mine]
     return out, ""
 
 
@@ -722,11 +730,17 @@ def _settle_pending(decisions: list[Decision], lease_key: str, broker_db: Path) 
 def _reconcile_held(ctx: "Context", decisions: list[Decision]) -> list[str]:
     """The children that stop a reconcile (empty = go ahead). A reconcile is all-or-nothing in one of two shapes: every
     child an exact RESULT (REGISTERED), or - ``--reconcile-prepared`` only - every child proven NOT_SENT (the broker already
-    closed it NOT_SENT, or the lane proved it unsent before the Enter). A mix of the two, or any other state, holds."""
+    closed it NOT_SENT, or the lane proved it unsent before the Enter). A mix of the two, or any other state, holds.
+    ``--reconcile-late-result`` (D27) also accepts a FAILED_TERMINAL child proven by its own failed receipt (no clip): an
+    outage leaves a batch of RESULTs and failures, and the failures must not keep the RESULTs held."""
     if ctx.reconcile_prepared and decisions and all(d.state == "NOT_SENT" for d in decisions):
         return []
+
+    def fine(d: Decision) -> bool:
+        return d.state == "REGISTERED" or (ctx.reconcile_late and d.state == "FAILED_TERMINAL"
+                                           and bool(d.evidence.get("reconcile_late_failed")))
     return [f"{d.slot['slot_id']}:{d.reason}" + (f" ({str(d.evidence['why'])[:120]})" if d.evidence.get("why") else "")
-            for d in decisions if d.state != "REGISTERED"]
+            for d in decisions if not fine(d)]
 
 
 def _lane_refused_before_ledger(ctx: Context, lane_entry: dict[str, Any] | None, custody: Any, has_files: bool,
@@ -957,8 +971,10 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         why = ("broker child is final" if final else
                "broker child never left PREPARING" if bro["phase"] == "PREPARING" else
                "broker child never passed the pre-Enter check" if bro.get("passed_check") is False else
-               "lane custody is not RESULT" if custody != "RESULT" else
-               "no clip or receipt on disk" if not has_files else "")
+               "lane custody is neither RESULT nor FAILED_TERMINAL" if custody not in ("RESULT", "FAILED_TERMINAL") else
+               "no clip or receipt on disk" if not has_files else
+               "a FAILED_TERMINAL child has no slot receipt" if custody == "FAILED_TERMINAL" and not receipts else
+               "a FAILED_TERMINAL child has a clip on disk" if custody == "FAILED_TERMINAL" and clips else "")
         if why:
             return ambiguous("RECONCILE_REFUSED", why=why)
     # -- the broker committed a NOT_SENT (the only proof): contradictions first --------------------------------------
@@ -1074,7 +1090,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     rec, problem = _parse_receipt(receipts[0])
     if rec is None:
         return ambiguous(problem)
-    problem = _receipt_problem(rec, slot, request)
+    problem = _receipt_problem(rec, slot, request, batch_entries)
     if problem:
         return ambiguous(problem)
     cls = _status_class(rec)
@@ -1098,6 +1114,14 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         d.state, d.reason = "FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE"
         d.evidence["receipt_status"] = str(rec.get("status"))[:40]
         d.ledger_status, d.ledger_reason = "RESOLVED", "FAILED_TERMINAL"
+        if ctx.reconcile_late:   # D27: cited by the audited RECONCILE_LATE_FAILED broker settle (post-commit, spent 0)
+            late = ctx.lane.get("late_result") if isinstance(ctx.lane, dict) else None
+            late = late if isinstance(late, dict) else {}
+            d.reason = "RECEIPT_EXPLICIT_FAILURE_LATE"
+            d.evidence["reconcile_late_failed"] = {
+                "request_id": slot["request_id"], "receipt_status": str(rec.get("status"))[:40],
+                "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix(),
+                "result_zip_sha256": str(late.get("result_zip_sha256", ""))[:64]}
         return d
     if custody != "RESULT":
         return ambiguous("LANE_RECEIPT_DISAGREE")
@@ -1203,6 +1227,17 @@ def _history(attempt: dict[str, Any], job_dir: str, status: str, reason: str, no
 
 
 # ---- the intake ---------------------------------------------------------------------------------------------------
+def _same_slot_set(slots: Any, kids: list[dict[str, Any]]) -> bool:
+    """D26: the request's slots are the job's children as a SET keyed by slot_id. ``JobStore.children`` is ORDER BY
+    slot_id while a batch lists its slots in plan order, so an order compare falsely flags every unsorted batch as
+    modified. A duplicate slot_id on either side never matches."""
+    if not isinstance(slots, list) or any(not isinstance(s, dict) for s in slots):
+        return False
+    ids = [s.get("slot_id") for s in slots]
+    kid_ids = [k["slot_id"] for k in kids]
+    return len(set(ids)) == len(ids) and len(set(kid_ids)) == len(kid_ids) and set(ids) == set(kid_ids)
+
+
 def _result(job: dict[str, Any], store: JobStore, **extra: Any) -> dict[str, Any]:
     kids = store.children(job["job_key"])
     row = store.find_job(job["job_key"]) or job
@@ -1244,8 +1279,10 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     ``LANE_CUSTODY_AMBIGUOUS`` whose lane result now carries a ``late_result`` record (Muse ``pool_runner
     recover-result``: the result zip fetched from the batch's own chat after the lane gave up waiting) and whose result
     zip on disk still has that sha256. Every child must then be an exact RESULT through the normal evidence checks (open,
-    submitted broker child; film-ledger attempt; receipt + sha256 + clip; design unchanged), all-or-nothing as above; the
-    broker children are settled as spent with the audited ``RECONCILE_LATE_RESULT`` transition.
+    submitted broker child; film-ledger attempt; receipt + sha256 + clip; design unchanged) OR (D27) a FAILED_TERMINAL
+    proven by its own failed slot receipt with no clip; all-or-nothing as above; the RESULT children are settled as spent
+    with the audited ``RECONCILE_LATE_RESULT`` transition and the failed ones at 0 with ``RECONCILE_LATE_FAILED``. A child
+    with no receipt keeps the whole job held.
 
     A stills job's registered keyframes are then checked against their shot rows (V5, ``kf_check.check_keyframes``;
     ``kf_checker`` replaces it in tests): the result carries ``kf_check`` (per-keyframe PASS / FAIL / NOT_RUN and the
@@ -1311,7 +1348,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         request, request_ok = None, False
     kids = store.children(job["job_key"])
     if not isinstance(request, dict) or not request_ok or request.get("batch_id") != job["job_dir"] \
-            or [s.get("slot_id") for s in request.get("slots", [])] != [k["slot_id"] for k in kids]:
+            or not _same_slot_set(request.get("slots"), kids):
         if reconciling:   # a reconcile never takes the writing REQUEST_MODIFIED_OR_MISSING branch
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False, "reason": "batch_request.json is missing, unreadable, modified (sha256) or does "
@@ -1370,7 +1407,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     settled: list[str] = []
     if reconciling:
         held = _reconcile_held(ctx, decisions)
-        refused = "a reconcile settles a job only when every child is an exact RESULT or every child is proven NOT_SENT; held: " + ", ".join(held)[:300] if held else ""
+        refused = "a reconcile settles a job only when every child is an exact RESULT (a late reconcile also: or a receipt-proven failure) or every child is proven NOT_SENT; held: " + ", ".join(held)[:300] if held else ""
         if not held:   # every child agrees: only now the broker settle of the proven-unsent children (audited, idempotent)
             failed = []
             for d in decisions:
@@ -1509,7 +1546,7 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
     if ctx.reconciling:   # the locked re-reads may have downgraded a slot: a reconcile is all-or-nothing
         held = _reconcile_held(ctx, decisions)
         if held:
-            raise ReconcileRefused("every child must be an exact RESULT (or all proven NOT_SENT); held under the locks: "
+            raise ReconcileRefused("every child must be an exact RESULT, a late-reconcile receipt-proven failure, or all proven NOT_SENT; held under the locks: "
                                    + ", ".join(held))
         # placement may not downgrade a child either: preflight every take destination before anything moves
         clash = [d.slot["slot_id"] for d in decisions if d.clip is not None
@@ -1987,12 +2024,18 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
             if amount is None:
                 failures.append(f"{c['slot_id']}: no reservation amount")
                 continue
-            audit_action, evidence = "", ""
+            audit_action, evidence, spent = "", "", amount
             try:
-                late = json.loads(c["evidence"] or "{}").get("reconcile_late")
+                marks = json.loads(c["evidence"] or "{}")
+                late, late_failed = marks.get("reconcile_late"), marks.get("reconcile_late_failed")
             except ValueError:
-                late = None
-            if isinstance(late, dict) and c["state"] == "REGISTERED" and c["clip_sha256"] \
+                late = late_failed = None
+            if isinstance(late_failed, dict) and c["state"] == "FAILED_TERMINAL" and row.get("phase") != "PREPARING":
+                audit_action, spent = "RECONCILE_LATE_FAILED", 0.0   # a failure receipt, no clip: nothing was delivered
+                evidence = (f"request_id={c['request_id']} status={str(late_failed.get('receipt_status', ''))[:40]} "
+                            f"receipt={str(late_failed.get('receipt', ''))[:120]} "
+                            f"result_zip_sha256={str(late_failed.get('result_zip_sha256', ''))[:64]}")
+            elif isinstance(late, dict) and c["state"] == "REGISTERED" and c["clip_sha256"] \
                     and row.get("phase") != "PREPARING":
                 audit_action = "RECONCILE_LATE_RESULT"
                 evidence = (f"request_id={c['request_id']} sha256={c['clip_sha256']} "
@@ -2010,7 +2053,7 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
                 audit_action = "RECONCILE_RESULT"
                 evidence = (f"request_id={c['request_id']} sha256={c['clip_sha256']} "
                             f"receipt={str(rec.get('receipt', ''))[:120]}")
-            out = broker_api.settle(job["lease_key"], spent=amount, child_key=c["child_key"],
+            out = broker_api.settle(job["lease_key"], spent=spent, child_key=c["child_key"],
                                     note=f"lane intake {job['job_dir']}: {c['state']}", audit_action=audit_action,
                                     evidence=evidence, db=broker_db)
             if not out.get("ok"):

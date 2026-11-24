@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -45,8 +46,24 @@ TERMINAL = ("DONE", "FAILED", "SKIPPED", "NOT_RUN")
 # Muse video outage (HTTP 502/503, overloaded) in a failed receipt's reason/error text; quota/limit/policy text is not one
 OUTAGE_TEXT = ("upstream unavailable", "upstream_unavailable", "overloaded", "http 502", "http 503", "502/503",
                "upstream_failure", "generation did not complete")
-NOT_OUTAGE_TEXT = ("429", "quota", "limit", "captcha", "blocked", "policy")
+NOT_OUTAGE_TEXT = ("429", "quota", "limit", "captcha", "blocked", "policy", "verification", "unusual activity", "robot")
+# a failed receipt with this text is a block on the account (quota, CAPTCHA, verification): D14 never resends a wave
+# whose job carries one, even for its other (outage-text) shots
+BLOCK_TEXT = ("429", "quota", "captcha", "verification", "unusual activity", "robot")
 OUTAGE_FIELDS = ("reason", "error", "error_kind", "upstream_kind", "upstream_status")
+# intake child states that prove a send did NOT deliver: only these may be resent (D14). AMBIGUOUS / PENDING /
+# REGISTERED / a missing child are never resent.
+RESEND_SAFE_STATES = frozenset({"FAILED", "FAILED_TERMINAL", "NOT_SENT"})
+# Custody journal (never the token): what a runner owes if it dies. One file PER RUNNER PROCESS, so two runners that
+# share a logs_dir never overwrite each other; a dead runner's file is taken over (and removed) by the next run.
+CUSTODY_GLOB = "runner_custody.*.json"
+
+
+def custody_file(logs: Path, pid: int) -> Path:
+    return Path(logs) / f"runner_custody.{pid}.json"
+
+
+MIN_FREE_GB_ENV, DEFAULT_MIN_FREE_GB = "AFP_MIN_FREE_GB", 5.0   # mirrors lane_jobs (LOW_DISK floor of lane prepare)
 TIMINGS_NAME = "timings.jsonl"   # same rows as muse_studio.core.stage_timings (schema 1); no import across packages
 
 
@@ -70,12 +87,14 @@ class Wave:
     detail: Dict[str, Any] = field(default_factory=dict)
     resend_of: str = ""      # the first wave of a keyframe-resend chain ("" for a planned wave)
     resend_round: int = 0    # 0 for a planned wave, n for the nth automatic keyframe resend
+    backoff_s: float = 0.0   # D14: an outage resend waits this long (once) before its first attempt
 
 
 @dataclass
 class Account:
     account_id: str
     retired: str = ""
+    retired_kind: str = ""   # RETIRE_KINDS: why the flag is set (only QUOTA_OUT means the account is out of quota)
     waits: int = 0
     busy_s: float = 0.0
     idle_s: float = 0.0
@@ -113,6 +132,31 @@ def _classify_account_refusal(reason: str) -> Tuple[str, float]:
     return "BACKOFF", 0.0
 
 
+RETIRE_KINDS = ("QUOTA_OUT", "QUARANTINED", "CUSTODY_HELD", "REPROBE_FAILED", "WAITS", "ACCOUNT_STATE", "OTHER")
+
+
+def retire_kind(why: str) -> str:
+    """Why a runner stopped using an account. D20: a held lease / unsettled custody / failed re-probe is NOT a quota-out;
+    callers that drop an account from a rotation must do so on ``QUOTA_OUT`` only."""
+    r = (why or "").strip()
+    # custody first: the runner's own custody reasons embed lease keys / job dirs that carry the wave id, and a wave
+    # may be called "quota-out"; a provider quota text never contains these phrases
+    if re.search(r"broker settlement|custody held|not released|acquire outcome unknown|did not prove|uncollected|^collect |"
+                 r"reconcile refused|\(lease held\)|startup custody", r):
+        return "CUSTODY_HELD"
+    if r.startswith(("re-probe", "broker probe", "still refused as stale")):
+        return "REPROBE_FAILED"
+    if "QUARANTINED_PENDING_RECONCILE" in r:
+        return "QUARANTINED"
+    if re.search(r"out of quota|quota-out|daily video cap|daily quota|weekly quota|; needs \d", r):
+        return "QUOTA_OUT"
+    if r.startswith("waited "):
+        return "WAITS"
+    if re.search(r"is [A-Z_]+ \(|is not registered", r):
+        return "ACCOUNT_STATE"
+    return "OTHER"
+
+
 def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     """Validate a plan dict; returns a normalized copy. Raises PlanError."""
     if not isinstance(raw, Mapping):
@@ -147,9 +191,12 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     kf_resend_max = raw.get("kf_resend_max", 1)
     if isinstance(kf_resend_max, bool) or not isinstance(kf_resend_max, int) or kf_resend_max < 0:
         raise PlanError("kf_resend_max is an integer >= 0")
-    outage_resend_max = raw.get("outage_resend_max", 3)
+    outage_resend_max = raw.get("outage_resend_max", 2)   # D14: at most 2 resends of one child
     if isinstance(outage_resend_max, bool) or not isinstance(outage_resend_max, int) or outage_resend_max < 0:
         raise PlanError("outage_resend_max is an integer >= 0")
+    outage_backoff = raw.get("outage_resend_backoff_s", 120)   # round n waits n * this (120 s, 240 s)
+    if isinstance(outage_backoff, bool) or not isinstance(outage_backoff, (int, float)) or outage_backoff < 0:
+        raise PlanError("outage_resend_backoff_s is a number >= 0")
     canary_max_fail = raw.get("canary_max_fail", 10)
     if isinstance(canary_max_fail, bool) or not isinstance(canary_max_fail, int) or canary_max_fail < 1:
         raise PlanError("canary_max_fail is an integer >= 1")
@@ -182,11 +229,30 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "kf_resend_max": kf_resend_max,
         # Muse video outage: one 1-shot canary wave at a time while it lasts, resend the outage-failed shots
         "outage_canary": bool(raw.get("outage_canary", True)), "outage_resend_max": outage_resend_max,
+        "outage_resend_backoff_s": float(outage_backoff),
         "canary_max_fail": canary_max_fail,
         # L63: re-probe an idle account before the broker's probe_max_age_s (6 h) runs out; 0 = only on a refusal
         "reprobe_after_s": max(0.0, float(raw.get("reprobe_after_s", 18000))),
         "max_reprobes": max(1, int(raw.get("max_reprobes", 3))),
+        # D21: refuse a wave (before any lease) when a working drive has less than this free; None = AFP_MIN_FREE_GB / 5
+        "min_free_gb": None if raw.get("min_free_gb") is None else _gb(raw["min_free_gb"], "min_free_gb"),
+        "disk_warn_gb": None if raw.get("disk_warn_gb") is None else _gb(raw["disk_warn_gb"], "disk_warn_gb"),
+        # D13: skip waves a crashed run of this plan already finished (same wave fingerprint, state DONE)
+        "resume": bool(raw.get("resume", False)),
     }
+
+
+def _gb(v: Any, name: str) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+        raise PlanError(f"{name} is a number >= 0")
+    return float(v)
+
+
+def wave_fingerprint(w: "Wave") -> str:
+    """Identity of a planned wave across runs: what it sends, not where it ran."""
+    import hashlib
+    body = json.dumps([w.wave_id, w.kind, w.ids, w.spec_args], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
 
 
 def _check_acyclic(waves: List[Wave]) -> None:
@@ -236,11 +302,57 @@ def _json(text: str) -> Dict[str, Any]:
     return out if isinstance(out, dict) else {}
 
 
+def _pid_alive(pid: int) -> bool:
+    """True when a process with this pid is running (never signals it: on Windows os.kill would terminate it)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)   # type: ignore[attr-defined]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            # ERROR_ACCESS_DENIED (5): the process exists but we may not query it -> treat as alive (never guess dead)
+            return ctypes.get_last_error() == 5
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return True
+            return code.value == 259   # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _free_bytes(path: Path) -> int:
+    """Free bytes on the drive holding ``path`` (its nearest existing ancestor; the dir may not exist yet)."""
+    probe = Path(path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    return shutil.disk_usage(probe).free
+
+
 class LaneRunner:
     def __init__(self, plan: Dict[str, Any], *, runner: Runner = default_runner,
                  sleep: Optional[Callable[[float], None]] = None, clock: Callable[[], float] = time.time,
-                 base_env: Optional[Mapping[str, str]] = None) -> None:
+                 base_env: Optional[Mapping[str, str]] = None,
+                 disk_probe: Optional[Callable[[Path], int]] = None) -> None:
         self.plan = plan
+        self.disk_probe = disk_probe or _free_bytes   # path -> free bytes of its drive (injectable for fakes)
+        self.disk: Dict[str, Any] = {}                # last disk check (D21), shown in the summary
+        self.resumed: Dict[str, Any] = {}             # what the start-up resume found and did (D13)
+        self._journal: Dict[str, Dict[str, Any]] = {}  # lease_key -> custody entry on disk (never the token)
+        self._journal_lock = threading.Lock()
         self.run_cmd = runner
         self.clock = clock
         self.stop_event = threading.Event()
@@ -294,8 +406,12 @@ class LaneRunner:
             "wall_s": round(wall, 1),
             "waves": {wid: {"state": w.state, "account": w.account, "attempts": w.attempts, **w.detail}
                       for wid, w in ((i, self.waves[i]) for i in self.order)},
-            "accounts": {a.account_id: {"retired": a.retired, "waves": a.waves, "busy_s": round(a.busy_s, 1),
-                                        "idle_s": round(a.idle_s, 1)} for a in self.accounts.values()},
+            "accounts": {a.account_id: {"retired": a.retired, "retired_kind": a.retired_kind,
+                                        "quota_out": a.retired_kind == "QUOTA_OUT", "waves": a.waves,
+                                        "busy_s": round(a.busy_s, 1), "idle_s": round(a.idle_s, 1)}
+                         for a in self.accounts.values()},
+            "fingerprints": {wid: wave_fingerprint(w) for wid, w in self.waves.items() if not w.resend_of},
+            "disk": dict(self.disk), "resumed": dict(self.resumed),
             "counts": {s: sum(1 for w in self.waves.values() if w.state == s)
                        for s in ("DONE", "FAILED", "SKIPPED", "NOT_RUN", "PENDING", "RUNNING", "SUBMITTED")},
             "outage": {"active": self.outage, "canary_inflight": self.canary_inflight,
@@ -399,7 +515,8 @@ class LaneRunner:
             if cid not in self.waves:
                 break
         c = Wave(cid, w.kind, [w.ids[0]], list(w.spec_args), list(w.after), w.accounts, None,
-                 resend_of=w.resend_of, resend_round=w.resend_round)
+                 resend_of=w.resend_of, resend_round=w.resend_round, backoff_s=w.backoff_s)
+        w.backoff_s = 0.0   # D14: the canary waits out the backoff; the rest of the wave goes after it
         c.detail.update(canary_of=w.wave_id)
         if w.resend_of:
             c.detail.update(resend_of=w.resend_of, resend_round=w.resend_round)
@@ -469,11 +586,239 @@ class LaneRunner:
             self._sweep()
             self.cond.notify_all()
 
-    def _retire(self, acct: str, why: str) -> None:
+    def _retire(self, acct: str, why: str, kind: str = "") -> None:
         with self.cond:
             self.accounts[acct].retired = why[:200]
+            self.accounts[acct].retired_kind = kind or retire_kind(why)
             self._sweep()
             self.cond.notify_all()
+
+    # ---- custody journal (D13) -----------------------------------------------------------------------------------
+    def _journal_path(self) -> Path:
+        return custody_file(self.logs, os.getpid())
+
+    def _journal_write(self) -> bool:
+        """Persist this process's journal atomically (call with ``_journal_lock`` held). The lease token is never
+        written. Nothing owed -> no file. Returns False when the write failed (the caller decides what that means)."""
+        path = self._journal_path()
+        try:
+            self.logs.mkdir(parents=True, exist_ok=True)
+            if not self._journal:
+                if path.exists():
+                    path.unlink()
+                return True
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"schema": 2, "owner_pid": os.getpid(), "entries": list(self._journal.values())},
+                                      indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+        except OSError:
+            return False
+
+    def _journal_put(self, lease_key: str, **fields: Any) -> bool:
+        with self._journal_lock:
+            self._journal.setdefault(lease_key, {"lease_key": lease_key}).update(fields)
+            return self._journal_write()
+
+    def _journal_drop(self, lease_key: str) -> bool:
+        with self._journal_lock:
+            if self._journal.pop(lease_key, None) is None:
+                return True
+            return self._journal_write()
+
+    @staticmethod
+    def _read_journal_file(path: Path) -> Optional[Tuple[int, List[Dict[str, Any]]]]:
+        """(owner pid, entries) of one journal file, or None when it exists but cannot be read or understood."""
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        entries = doc.get("entries") if isinstance(doc, dict) else None
+        owner = doc.get("owner_pid") if isinstance(doc, dict) else None
+        if not isinstance(entries, list) or isinstance(owner, bool) or not isinstance(owner, int):
+            return None
+        good = [e for e in entries if isinstance(e, dict) and e.get("lease_key")]
+        return (owner, good) if len(good) == len(entries) else None
+
+    def _read_prior_state(self) -> Dict[str, Any]:
+        try:
+            doc = json.loads((self.logs / "runner_state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return doc if isinstance(doc, dict) else {}
+
+    def _hold_account(self, acct: str, why: str) -> None:
+        if acct in self.accounts:
+            self._retire(acct, why, "CUSTODY_HELD")
+
+    @staticmethod
+    def _proven_settled(intake: Mapping[str, Any]) -> bool:
+        """An intake result that PROVES the job is settled: it ran (ok true, code OK or ATTENTION), the job is no longer
+        QUEUED/ADMITTED/AMBIGUOUS, no child is AMBIGUOUS or PENDING and no broker hold is reported. An ERROR, FILM_BUSY,
+        a lock, a refusal, an unparseable answer or a job that may still hold a sent child proves nothing."""
+        if intake.get("ok") is not True or intake.get("code") not in ("OK", "ATTENTION"):
+            return False
+        if intake.get("state") in ("QUEUED", "ADMITTED", "AMBIGUOUS"):
+            return False
+        kids = intake.get("children") or []
+        if not isinstance(kids, list) or any(not isinstance(k, Mapping) or k.get("state") in ("AMBIGUOUS", "PENDING")
+                                             for k in kids):
+            return False
+        return not LaneRunner._unsettled(intake)
+
+    def _resume(self) -> None:
+        """D13: a runner that died mid-wave left custody entries behind. Before any new wave, run the idempotent
+        ``lane intake`` of every job that was prepared (it settles a result, a failure or a proven-unsent batch and the
+        broker rows; it never resends), keep what is not PROVEN settled in the journal and retire its account for this
+        run. A journal that cannot be read stops the run (custody is unknown). A journal of a runner that is still alive
+        is left alone. With ``resume`` in the plan, planned waves the previous run finished (same fingerprint) are not
+        run again."""
+        report: Dict[str, Any] = {"intake": [], "held": [], "waves_skipped": []}
+        self.resumed = report
+        prior = self._read_prior_state() if self.plan["resume"] else {}
+        entries: List[Dict[str, Any]] = []
+        taken: List[Path] = []
+        unreadable: List[str] = []
+        mine = self._journal_path()
+        for path in sorted(p for p in self.logs.glob(CUSTODY_GLOB) if p.is_file()):
+            got = self._read_journal_file(path)
+            if got is None:   # custody unknown: never overwrite it, never guess it
+                unreadable.append(path.name)
+                report["held"].append({"file": path.name, "why": "custody journal unreadable",
+                                       "reconcile_with": f"inspect {path} by hand; fix or remove it, then rerun"})
+                continue
+            owner, ents = got
+            if owner != os.getpid() and _pid_alive(owner):   # another runner still owns it: not ours to touch
+                for e in ents:
+                    report["held"].append({"lease_key": e["lease_key"], "account": e.get("account"),
+                                           "why": f"runner pid {owner} is still running",
+                                           "reconcile_with": "wait for that runner (or stop it) and rerun"})
+                continue
+            entries.extend(ents)
+            if path != mine:
+                taken.append(path)
+        if unreadable:
+            self._stop("CUSTODY_JOURNAL_UNREADABLE: " + ", ".join(unreadable) + " in " + str(self.logs)
+                       + "; its custody is unknown, so nothing was started")
+            return
+        if entries:   # take every entry over in ONE write (a crash mid-way loses none), then retire the old files
+            with self._journal_lock:
+                for e in entries:
+                    self._journal[str(e["lease_key"])] = dict(e)
+                ok = self._journal_write()
+            if not ok:
+                self._stop(f"CUSTODY_JOURNAL_UNWRITABLE: cannot write {mine}; nothing was started")
+                return
+            for path in taken:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+        for e in entries:
+            lk, acct, jd = str(e["lease_key"]), str(e.get("account") or ""), str(e.get("jd") or "")
+            w = Wave(str(e.get("wave_id") or "resume"), str(e.get("kind") or "video"), [])
+            if not jd:   # the crash came between acquire and prepare: no job to intake, the lease may be held
+                report["held"].append({"lease_key": lk, "account": acct, "why": "acquire outcome unknown",
+                                       "reconcile_with": f"inspect broker lease {lk}; release it if nothing was sent"})
+                self._hold_account(acct, f"startup custody: lease {lk} may be held (no job dir)")
+                continue
+            argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code",
+                             str(e.get("rc", 1)))
+            stem = f"resume-{lk}"[:80]
+            _, out = self._step("intake", argv, stem, w, acct)
+            res, why = self._settled_intake(w, acct, stem, argv, _json(out))
+            settled = not why and self._proven_settled(res)
+            report["intake"].append({"lease_key": lk, "job": jd, "code": res.get("code"), "state": res.get("state"),
+                                     "settled": settled,
+                                     "children": [(c.get("slot_id"), c.get("state")) for c in res.get("children") or []]})
+            if settled:
+                self._journal_drop(lk)
+                self._resume_wave(e, res, prior, report)
+            else:
+                report["held"].append({"lease_key": lk, "account": acct, "job": jd,
+                                       "why": ("; ".join(why) or f"intake {res.get('code') or 'gave no result'}")[:200],
+                                       "reconcile_with": f"lane intake --job {jd} (idempotent; never resend)"})
+                self._hold_account(acct, f"startup custody: {jd} not settled ({lk})")
+        if self.plan["resume"]:
+            done_before = {wid: wv for wid, wv in (prior.get("waves") or {}).items() if isinstance(wv, Mapping)}
+            for wid, w in self.waves.items():
+                fp = (prior.get("fingerprints") or {}).get(wid)
+                if w.state == "PENDING" and fp and fp == wave_fingerprint(w) \
+                        and done_before.get(wid, {}).get("state") == "DONE":
+                    w.state = "DONE"
+                    w.detail.update(resumed=True, reason="finished by the previous run (same fingerprint)")
+                    report["waves_skipped"].append(wid)
+        if entries:
+            self._timing("lane_resume", self.t_start, self.clock(), "HELD" if report["held"] else "OK",
+                         n=len(entries), held=len(report["held"]))
+
+    def _resume_wave(self, entry: Mapping[str, Any], res: Mapping[str, Any], prior: Mapping[str, Any],
+                     report: Dict[str, Any]) -> None:
+        """A wave in flight when the runner died is DONE only when the plan opted in (``resume``), the previous run's
+        fingerprint of that wave is on record and equal to today's, and the intake is OK with exactly the wave's ids,
+        every one REGISTERED."""
+        wid = str(entry.get("wave_id") or "")
+        w = self.waves.get(wid)
+        kids = [c for c in res.get("children") or [] if isinstance(c, Mapping)]
+        if not (self.plan["resume"] and w is not None and w.state == "PENDING" and res.get("code") == "OK" and kids
+                and all(c.get("state") == "REGISTERED" for c in kids)):
+            return
+        if sorted(str(c.get("slot_id")) for c in kids) != sorted(w.ids):
+            return   # not the shots this wave asked for
+        fp = (prior.get("fingerprints") or {}).get(wid)
+        if not fp or fp != wave_fingerprint(w):
+            return   # no record of this wave, or the plan changed since: do not credit it
+        w.state = "DONE"
+        w.detail.update(resumed=True, job_dir=entry.get("jd"), reason="settled at start-up from the custody journal")
+        report["waves_skipped"].append(wid)
+
+    # ---- disk headroom (D21) -------------------------------------------------------------------------------------
+    def _disk_floor_gb(self) -> float:
+        v = self.plan["min_free_gb"]
+        if v is not None:
+            return float(v)
+        raw = str(self.env.get(MIN_FREE_GB_ENV, "")).strip()
+        try:
+            return max(0.0, float(raw)) if raw else DEFAULT_MIN_FREE_GB
+        except ValueError:
+            return DEFAULT_MIN_FREE_GB
+
+    def _disk_gate(self, w: Wave, acct: str) -> str:
+        """Before any lease or send: '' when there is room, else the refusal text. Warns (timing row + summary) when
+        the headroom is under ``disk_warn_gb`` (default twice the floor). A floor of 0 disables the gate."""
+        floor = self._disk_floor_gb()
+        if floor <= 0:
+            return ""
+        warn = self.plan["disk_warn_gb"]
+        warn = floor * 2 if warn is None else max(float(warn), floor)
+        worst_gb, worst_path = None, ""
+        base = Path(self.plan["cwd"]) if self.plan.get("cwd") else None   # the subprocesses run (and resolve paths) there
+        unreadable: List[str] = []
+        for path in (self.plan["film_root"], self.plan["muse_film"], str(self.logs)):
+            p = Path(path)
+            if base is not None and not p.is_absolute():
+                p = base / p
+            try:
+                gb = self.disk_probe(p) / 1024 ** 3
+            except OSError:
+                unreadable.append(str(p))
+                continue
+            if worst_gb is None or gb < worst_gb:
+                worst_gb, worst_path = gb, str(p)
+        if unreadable or worst_gb is None:   # headroom unknown on any root: fail closed, before any lease
+            return (f"LOW_DISK: cannot read the free space of {', '.join(unreadable)}; set {MIN_FREE_GB_ENV}=0 or "
+                    f"min_free_gb 0 to run without the gate. No lease was taken and nothing was sent")
+        status = "REFUSED" if worst_gb < floor else ("WARN" if worst_gb < warn else "OK")
+        self.disk = {"free_gb": round(worst_gb, 2), "floor_gb": floor, "warn_gb": warn, "status": status,
+                     "path": worst_path}
+        if status != "OK":
+            now = self.clock()
+            self._timing("lane_disk", now, now, status, wave_id=w.wave_id, account=acct, free_gb=round(worst_gb, 2),
+                         floor_gb=floor, path=worst_path)
+        if status == "REFUSED":
+            return (f"LOW_DISK: {worst_path} has {worst_gb:.1f} GB free, below the {floor:g} GB floor "
+                    f"({MIN_FREE_GB_ENV}); free space and rerun. No lease was taken and nothing was sent")
+        return ""
 
     # ---- one wave on one account ---------------------------------------------------------------------------------
     def _cmd(self, *module_args: str) -> List[str]:
@@ -497,6 +842,25 @@ class LaneRunner:
     def _attempt(self, w: Wave, acct: str) -> str:
         """Run one attempt. Returns 'done' | 'requeue' | 'requeue_exclude' | 'wait:<s>' | 'busy' | 'retire:<why>'."""
         p = self.plan
+        low = self._disk_gate(w, acct)
+        if low:   # D21: before the attempt counts, before any lease: the wave goes back, the run stops with the reason
+            self._requeue(w)
+            self._stop(low)
+            return "stopped"
+        if w.backoff_s > 0:   # D14: space an outage resend out; no lease is held yet, only this wave waits
+            wait, w.backoff_s = w.backoff_s, 0.0
+            t0 = self.clock()
+            self._sleep(wait)
+            self._timing("lane_outage_backoff", t0, self.clock(), "WAITED", wave_id=w.wave_id, kind=w.kind,
+                         n=len(w.ids), wait_s=round(wait, 1))
+            if self.stop_event.is_set():   # the run stopped while this wave slept: nothing is sent
+                self._requeue(w)
+                return "stopped"
+            low = self._disk_gate(w, acct)   # the headroom may have shrunk during the wait
+            if low:
+                self._requeue(w)
+                self._stop(low)
+                return "stopped"
         w.attempts += 1
         stem = f"{w.wave_id}-{acct}-{w.attempts}"
         lease_key = f"{p['lease_prefix']}-{w.wave_id}-{w.kind}-{acct}-{w.attempts}"
@@ -521,6 +885,14 @@ class LaneRunner:
         for c in children:
             kid_args += ["--child", str(c)]
         # from here an exception may leave a lease behind (acquire may even have succeeded without us seeing the token)
+        if not self._journal_put(lease_key, account=acct, wave_id=w.wave_id, kind=w.kind, jd="", jd_path="",
+                                 producer=False, rc=1, pid=os.getpid(), started_at=_iso(self.clock())):
+            # no durable record of the custody we are about to create: take no lease, send nothing
+            self._journal_drop(lease_key)
+            w.attempts -= 1
+            self._requeue(w)
+            self._stop(f"CUSTODY_JOURNAL_UNWRITABLE: cannot write {self._journal_path()}; no lease was taken")
+            return "stopped"
         cust = self._custody[acct] = {"lease_key": lease_key, "token": "", "producer": False, "jd": "", "jd_path": "",
                                       "rc": 1}
         rc, out = self._step("acquire", self._cmd(
@@ -536,9 +908,16 @@ class LaneRunner:
             except OSError:
                 pass
         code = str(acq.get("code") or "")
-        if code != "OK" or not token:
-            self._custody.pop(acct, None)   # refused: no lease exists
-            return self._on_refusal(w, acct, code or f"EXIT_{rc}", str(acq.get("reason") or ""))
+        if not token and (not code or code == "OK"):
+            # no refusal was reported and no token came back (empty output, a crash after the broker granted the lease):
+            # the lease may exist, so the journal entry stays and the account is held until it is reconciled
+            self._custody.pop(acct, None)
+            self._requeue(w, exclude=True)
+            return f"retire:acquire outcome unknown ({lease_key})"
+        if code != "OK":
+            self._custody.pop(acct, None)   # the broker refused: no lease exists
+            self._journal_drop(lease_key)
+            return self._on_refusal(w, acct, code, str(acq.get("reason") or ""))
         cust["token"] = token
         tok_line = json.dumps({"lease_token": token}) + "\n"
         rc, out = self._step("prepare", self._cmd("film_pipeline.cli", "lane", "prepare", "--spec", str(spec_path)),
@@ -548,22 +927,39 @@ class LaneRunner:
             rrc, rout = self._step("release", self._cmd("film_pipeline.cli", "broker", "release", "--lease-key",
                                                         lease_key, "--token-stdin"), stem, w, acct, stdin=tok_line,
                                    scrub=[token])
+            released = _json(rout).get("code") == "OK"
+            if released:
+                self._journal_drop(lease_key)
             self._finish(w, "FAILED", reason=f"PREPARE_FAILED {prep.get('code') or rc}: "
                                              f"{str(prep.get('reason') or '')[:200]}",
-                         lease_released=(_json(rout).get("code") == "OK"), lease_key=lease_key)
+                         lease_released=released, lease_key=lease_key)
             return "done"
         jd, jd_path = str(prep.get("job_dir") or ""), str(prep["job_dir_path"])
         cust.update(jd=jd, jd_path=jd_path)
+        # the job dir and the "producer may send" mark go to disk in ONE write, before the producer starts
+        if not self._journal_put(lease_key, jd=jd, jd_path=jd_path, producer=True):
+            rrc, rout = self._step("release", self._cmd("film_pipeline.cli", "broker", "release", "--lease-key",
+                                                        lease_key, "--token-stdin"), stem, w, acct, stdin=tok_line,
+                                   scrub=[token])
+            released = _json(rout).get("code") == "OK"
+            if released:
+                self._journal_drop(lease_key)
+            self._custody.pop(acct, None)
+            self._finish(w, "FAILED", reason="CUSTODY_JOURNAL_UNWRITABLE: nothing was sent",
+                         lease_released=released, lease_key=lease_key)
+            self._stop(f"CUSTODY_JOURNAL_UNWRITABLE: cannot write {self._journal_path()}; nothing was sent")
+            return "done" if released else f"retire:lease {lease_key} not released (journal unwritable)"
         br = str(prep.get("batch_request") or (Path(jd_path) / "batch_request.json"))
         penv = {**self.env, **p["producer_env"], "STUDIO_LANE_MODE": "1"}
         if p["async_collect"]:   # submit only: the producer gives up waiting early, the result is collected later
             penv["MUSE_VIDEO_TIMEOUT_S"] = penv["MUSE_KF_TIMEOUT_S"] = str(max(1, int(p["submit_wait_s"])))
         cust["producer"] = True   # from here the batch may have been sent: custody stays until intake decides
-        rc_prod, _ = self._step("producer", self._cmd(
+        rc_prod, _ =self._step("producer", self._cmd(
             "muse_studio.pool_runner", SUBCOMMAND[w.kind], jd_path, "--batch-request", br, "--film-project",
             p["muse_film"], "--account", acct), stem, w, acct, stdin=tok_line, env=penv, scrub=[token])
         token = tok_line = cust["token"] = ""  # noqa: F841 - drop the secret as soon as the producer is done
         cust["rc"] = rc_prod
+        self._journal_put(lease_key, rc=rc_prod)
         intake_argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code", str(rc_prod))
         rc, out = self._step("intake", intake_argv, stem, w, acct)
         intake = _json(out)
@@ -575,8 +971,12 @@ class LaneRunner:
         kf_wave: Optional[Wave] = None
         if not ok:
             ok, kf_detail, kf_wave = self._kf_gate(w, intake, rc_prod == 0 and not unsettled)
-        verdict, out_detail, out_wave = self._outage_gate(w, intake, jd_path)
+        verdict, out_detail, out_wave = self._outage_gate(w, intake, jd_path,
+                                                          "QUOTA_OUT" if rc_prod == EXIT_QUOTA_OUT else "")
         self._custody.pop(acct, None)
+        proven = not unsettled and self._proven_settled(intake)
+        if proven:   # intake PROVED the job settled: nothing is owed any more (anything else stays journalled)
+            self._journal_drop(lease_key)
         self._finish(w, "DONE" if ok else "FAILED", kf_wave or out_wave, verdict, job_dir=jd, lease_key=lease_key,
                      producer_rc=rc_prod, intake_code=intake.get("code"), intake_state=intake.get("state"),
                      children=[(c.get("slot_id"), c.get("state")) for c in intake.get("children") or []],
@@ -585,6 +985,8 @@ class LaneRunner:
             self._stop(f"halted after {w.wave_id} on {acct}")
         if unsettled:   # the lease is not settled at the broker: this account must not take another batch
             return f"retire:broker settlement of {jd} not verified ({lease_key})"
+        if not proven:   # an intake error / lock / refusal: the job may still hold its lease
+            return f"retire:intake did not prove {jd} settled, custody held ({lease_key})"
         if rc_prod == EXIT_QUOTA_OUT:   # Muse's own quota-out: intake parked the account for a backoff
             return f"retire:Muse reported quota-out on {acct} (parked with a backoff by intake, retried after it)"
         return "done"
@@ -683,10 +1085,10 @@ class LaneRunner:
 
     # ---- Muse video outage (canary + resend) -----------------------------------------------------------------------
     @staticmethod
-    def _outage_ids(jd_path: str) -> List[str]:
-        """Slot ids of the failed shot receipts below ``jd_path`` whose failure text is an upstream outage (502/503,
-        overloaded), not a quota / policy / block. Read-only; unreadable or malformed files are ignored."""
-        out: List[str] = []
+    def _failed_texts(jd_path: str) -> List[Tuple[str, str]]:
+        """(slot id, lower-cased failure text) of every failed shot receipt below ``jd_path``. Read-only; unreadable or
+        malformed files are ignored."""
+        out: List[Tuple[str, str]] = []
         try:
             files = sorted(Path(jd_path).rglob("*receipt*.json"))
         except (OSError, ValueError):
@@ -702,14 +1104,31 @@ class LaneRunner:
             failed = doc.get("failed_shots")
             entries += [e for e in failed if isinstance(e, Mapping)] if isinstance(failed, list) else []
             for e in entries:
-                text = " ".join(str(e.get(k) or "") for k in OUTAGE_FIELDS).lower()
-                sid = str(e.get("slot_id") or e.get("shot_id") or "")
-                if sid and sid not in out and any(t in text for t in OUTAGE_TEXT) \
-                        and not any(t in text for t in NOT_OUTAGE_TEXT):
-                    out.append(sid)
+                out.append((str(e.get("slot_id") or e.get("shot_id") or ""),
+                            " ".join(str(e.get(k) or "") for k in OUTAGE_FIELDS).lower()))
         return out
 
-    def _outage_gate(self, w: Wave, intake: Mapping[str, Any], jd_path: str
+    @staticmethod
+    def _outage_ids(jd_path: str) -> List[str]:
+        """Slot ids of the failed shot receipts below ``jd_path`` whose failure text is an upstream outage (502/503,
+        overloaded), not a quota / policy / block. Read-only; unreadable or malformed files are ignored."""
+        out: List[str] = []
+        for sid, text in LaneRunner._failed_texts(jd_path):
+            if sid and sid not in out and any(t in text for t in OUTAGE_TEXT) \
+                    and not any(t in text for t in NOT_OUTAGE_TEXT):
+                out.append(sid)
+        return out
+
+    @staticmethod
+    def _block_text(jd_path: str) -> str:
+        """The first quota / CAPTCHA / verification marker in a failed receipt below ``jd_path`` ('' when none)."""
+        for _sid, text in LaneRunner._failed_texts(jd_path):
+            for t in BLOCK_TEXT:
+                if t in text:
+                    return t
+        return ""
+
+    def _outage_gate(self, w: Wave, intake: Mapping[str, Any], jd_path: str, blocked: str = ""
                      ) -> Tuple[Optional[Tuple[int, List[str]]], Dict[str, Any], Optional[Wave]]:
         """Classify a finished video wave. Returns (verdict (n videos produced, outage-failed ids) or None when there is
         nothing to classify, extra wave detail, resend wave for the outage-failed shots or None). The resend uses the
@@ -720,15 +1139,33 @@ class LaneRunner:
             return None, {}, None
         done = {str(c.get("slot_id")) for c in kids if c.get("state") == "REGISTERED"}
         n_ok = sum(1 for c in kids if c.get("state") == "REGISTERED")
-        outage = [i for i in self._outage_ids(jd_path) if i not in done]
-        if not outage:
-            return (n_ok, outage), {}, None
+        outage_all = [i for i in self._outage_ids(jd_path) if i not in done]
+        if not outage_all:
+            return (n_ok, outage_all), {}, None
+        # D14: only a child intake PROVED undelivered (failed / never sent) may be resent. A child that is AMBIGUOUS,
+        # still PENDING or has no child row may have been sent: it is held for the reconcile, never resent. The outage
+        # verdict (canary bookkeeping) still counts every outage-text failure.
+        safe = {str(c.get("slot_id")) for c in kids if c.get("state") in RESEND_SAFE_STATES}
+        outage = [i for i in outage_all if i in safe]
         now, detail = self.clock(), {}
+        held = [i for i in outage_all if i not in safe]
+        if held:
+            detail["outage_held"] = held
+            self._timing("lane_outage_resend", now, now, "HELD", wave_id=w.wave_id, kind=w.kind, n=len(held),
+                         shots=",".join(held))
+        if not outage:
+            return (n_ok, outage_all), detail, None
+        block = blocked or self._block_text(jd_path)
+        if block:   # D14: a quota-out / CAPTCHA / verification block is not an outage; never resend into it
+            detail["outage_resend_blocked"] = block
+            self._timing("lane_outage_resend", now, now, "BLOCKED", wave_id=w.wave_id, kind=w.kind, n=len(outage),
+                         shots=",".join(outage), reason=block)
+            return (n_ok, outage_all), detail, None
         if w.resend_round >= self.plan["outage_resend_max"]:
             detail["outage_unresolved"] = outage
             self._timing("lane_outage_resend", now, now, "UNRESOLVED", wave_id=w.wave_id, kind=w.kind, n=len(outage),
                          shots=",".join(outage))
-            return (n_ok, outage), detail, None
+            return (n_ok, outage_all), detail, None
         root = w.resend_of or w.wave_id
         suffix = f"_o{w.resend_round + 1}"
         new_id, n = root[:40 - len(suffix)] + suffix, 0
@@ -739,12 +1176,13 @@ class LaneRunner:
                 new_id = root[:40 - len(suffix) - len(tag)] + tag + suffix
         new = Wave(new_id, "video", list(outage),
                    self._spec_args_for_resend(w.spec_args, self._take_index_of(w.spec_args) + 1),
-                   list(w.after), w.accounts, None, resend_of=root, resend_round=w.resend_round + 1)
+                   list(w.after), w.accounts, None, resend_of=root, resend_round=w.resend_round + 1,
+                   backoff_s=self.plan["outage_resend_backoff_s"] * (w.resend_round + 1))
         new.detail.update(resend_of=root, resend_round=new.resend_round)
         detail["outage_resend"] = {"wave_id": new_id, "ids": list(outage)}
         self._timing("lane_outage_resend", now, now, "QUEUED", wave_id=w.wave_id, kind=w.kind, n=len(outage),
                      shots=",".join(outage))
-        return (n_ok, outage), detail, new
+        return (n_ok, outage_all), detail, new
 
     # ---- broker settlement ---------------------------------------------------------------------------------------
     @staticmethod
@@ -819,6 +1257,8 @@ class LaneRunner:
                 released = _json(rout).get("code") == "OK"
             except Exception:   # noqa: BLE001 - reporting must survive a second failure
                 pass
+            if released:
+                self._journal_drop(lease_key)
             self._finish(w, "FAILED", reason=why, lease_released=released, producer_started=False, **extra)
             return "done" if released else f"retire:lease {lease_key} not released after a runner error"
         intake_code = None
@@ -896,8 +1336,11 @@ class LaneRunner:
             kf_wave: Optional[Wave] = None
             if not ok:
                 ok, kf_detail, kf_wave = self._kf_gate(w, rcn, bool(rcn.get("ok")) and not unsettled)
-            verdict, out_detail, out_wave = self._outage_gate(w, rcn, jd_path)
+            verdict, out_detail, out_wave = self._outage_gate(w, rcn, jd_path,
+                                                              "QUOTA_OUT" if rc_prod == EXIT_QUOTA_OUT else "")
             self._custody.pop(acct, None)
+            if not unsettled and self._proven_settled(rcn):
+                self._journal_drop(lease_key)
             self._finish(w, "DONE" if ok else "FAILED", kf_wave or out_wave, verdict, job_dir=jd, lease_key=lease_key,
                          producer_rc=rc_prod, intake_code=rcn.get("code"), intake_state=rcn.get("state"), collected=True,
                          collect_polls=polls, collect_wall_s=round(self.clock() - t_sub, 1),
@@ -1031,6 +1474,8 @@ class LaneRunner:
                 outcome = self._runner_error(w, acct, exc)
             self._custody.pop(acct, None)
             a.busy_s += self.clock() - t0
+            if outcome == "stopped":   # the run is stopping (e.g. LOW_DISK); the wave is already back in the queue
+                return
             if outcome == "done":
                 a.waves.append(w.wave_id)
                 a.reprobes = 0
@@ -1067,6 +1512,8 @@ class LaneRunner:
     def run(self) -> Dict[str, Any]:
         self.logs.mkdir(parents=True, exist_ok=True)
         self.t_start = self.clock()
+        self._resume()
+        self._save_state()
         threads = [threading.Thread(target=self._worker, args=(a,), name=f"lane-{a}", daemon=True)
                    for a in self.accounts]
         for t in threads:
@@ -1094,5 +1541,7 @@ def run_plan(plan_path: Path, *, runner: Runner = default_runner) -> Tuple[Dict[
     out = LaneRunner(plan, runner=runner).run()
     halted = bool(out["stop_reason"]) and "halt" in out["stop_reason"].lower()
     all_done = out["counts"]["DONE"] == len(out["waves"])   # resend waves are added while running
-    return {"ok": all_done, "code": "OK" if all_done else ("HALTED" if halted else "INCOMPLETE"), **out}, (
+    low = out["stop_reason"].startswith("LOW_DISK")
+    code = "OK" if all_done else ("LOW_DISK" if low else ("HALTED" if halted else "INCOMPLETE"))
+    return {"ok": all_done, "code": code, **out}, (
         0 if all_done else (4 if halted else 1))

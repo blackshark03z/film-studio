@@ -31,6 +31,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from film_pipeline.agentic.broker import is_parallel_take
 from film_pipeline.production.runtime import atomic_json
 
 LEDGER_NAME = "film_send_ledger.json"
@@ -333,6 +334,9 @@ def _slot_refusal(ledger: dict[str, Any], payload: dict[str, Any], slot: dict[st
     for a in all_attempts:
         if a.get("shot_id") == slot["shot_id"] and a.get("shot_version") == slot["shot_version"] \
                 and a.get("wave_id") != payload["wave_id"] and a.get("status") != "RESOLVED":
+            if is_parallel_take(slot["child_key"]) and is_parallel_take(a.get("child_key")) \
+                    and a.get("take_index") != slot["take_index"]:
+                continue   # D25: another take of this version made side by side; both opted in, distinct take index
             return "BLOCKED_BY_FILM_LEDGER", (f"{slot['shot_id']} v{slot['shot_version']} has an unresolved attempt "
                                               f"({a.get('status')}) from another wave")
     # (b) the take identity

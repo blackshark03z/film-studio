@@ -774,6 +774,55 @@ def test_a_result_mismatch_unit(tmp_path: Path) -> None:
     assert [c["custody"] for c in kids] == ["RESULT"] * 3 and not problems
 
 
+def _drop_batch_id(batch: Path, sid: str) -> None:
+    p = batch / "verified_clips" / f"{sid}_receipt.json"
+    rec = json.loads(p.read_text(encoding="utf-8"))
+    rec.pop("batch_id")
+    p.write_text(json.dumps(rec), encoding="utf-8")
+
+
+def _batch_receipt(batch: Path, slots: list, top: Optional[str]) -> None:
+    sha = {s["slot_id"]: json.loads((batch / "verified_clips" / f"{s['slot_id']}_receipt.json")
+                                    .read_text(encoding="utf-8"))["sha256"] for s in slots}
+    body = {"shots": [{"slot_id": s["slot_id"], "request_id": s["request_id"], "sha256": sha[s["slot_id"]],
+                       "status": "ok"} for s in slots]}
+    if top is not None:
+        body["batch_id"] = top
+    (batch / "verified_clips" / "batch_receipt.json").write_text(json.dumps(body), encoding="utf-8")
+
+
+def test_d18_slot_receipt_without_batch_id_is_attributed_by_the_batch_receipt(tmp_path: Path) -> None:
+    slots = _slots()
+    # attributable: the batch receipt names this batch for every slot -> RESULT, the evidence says where it came from
+    ok = _mini_batch(tmp_path / "ok", slots)
+    for s in slots:
+        _drop_batch_id(ok, s["slot_id"])
+    _batch_receipt(ok, slots, "b1")
+    kids, _ = lp.classify_children(slots, ok, "b1")
+    assert [c["custody"] for c in kids] == ["RESULT"] * 3
+    assert {c["evidence"]["batch_id_from"] for c in kids} == {"batch_receipt"}
+    # not attributable: no batch receipt, or one that does not name the batch -> still AMBIGUOUS
+    for name, top, reason in (("none", False, "BATCH_ID_MISMATCH"), ("silent", None, "RECEIPT_CONFLICT")):
+        b = _mini_batch(tmp_path / name, slots)
+        for s in slots:
+            _drop_batch_id(b, s["slot_id"])
+        if top is not False:
+            _batch_receipt(b, slots, top)
+        kids, _ = lp.classify_children(slots, b, "b1")
+        assert [(c["custody"], c["reason"]) for c in kids] == [("AMBIGUOUS", reason)] * 3, name
+    # a batch receipt of ANOTHER batch is never a voucher (whole batch RECEIPT_CONFLICT); a WRONG slot batch_id stays wrong
+    other = _mini_batch(tmp_path / "other", slots)
+    for s in slots:
+        _drop_batch_id(other, s["slot_id"])
+    _batch_receipt(other, slots, "elsewhere")
+    kids, _ = lp.classify_children(slots, other, "b1")
+    assert {c["reason"] for c in kids} == {"RECEIPT_CONFLICT"}
+    wrong = _mini_batch(tmp_path / "wrong", slots, receipts={"shot_01": {"batch_id": "elsewhere"}})
+    _batch_receipt(wrong, slots, "b1")
+    kids, _ = lp.classify_children(slots, wrong, "b1")
+    assert kids[0]["reason"] == "BATCH_ID_MISMATCH" and kids[1]["custody"] == "RESULT"
+
+
 def test_a_result_duplicates_unit(tmp_path: Path) -> None:
     slots = _slots()
     batch = _mini_batch(tmp_path, slots)

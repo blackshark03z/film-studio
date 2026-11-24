@@ -200,6 +200,17 @@ def test_spec_video_uses_the_first_frame(proj):
     assert out["broker_children"] == ["S001_v1_t1=1@S001:v1"]
 
 
+def test_spec_parallel_take_marks_the_child_key_and_the_broker_shot_key(proj):
+    """D25: the opt-in is explicit; without it the spec is exactly what it was."""
+    plain = _spec(proj, "video", ["S001"], take_index=2)
+    assert plain["broker_children"] == ["S001_v1_t2=1@S001:v1"]
+    assert plain["spec"]["slots"][0]["child_key"] == "S001_v1_t2"
+    par = _spec(proj, "video", ["S001"], take_index=2, parallel=True)
+    assert par["spec"]["slots"][0]["child_key"] == "S001_v1_t2_par" and par["spec"]["slots"][0]["take_index"] == 2
+    assert par["broker_children"] == ["S001_v1_t2_par=1@S001:v1#t2"]
+    assert lp.PARALLEL_TAKE_SUFFIX == "_par"
+
+
 def test_spec_refusals(proj):
     lp.plan(proj)
     assert _code(_spec, proj, "stills", ["S001"]) == "DESIGN_STILL_UNKNOWN"

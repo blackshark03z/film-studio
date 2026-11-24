@@ -1745,7 +1745,7 @@ def cmd_lane_design(args) -> int:
                    film_root=Path(args.film_root), wave_id=args.wave_id, account_id=args.account_id,
                    lease_key=args.lease_key, epoch=args.epoch, muse_tag=args.muse_tag, quality=args.quality,
                    shot_version=args.shot_version, take_index=args.take_index,
-                   corrections=corrections))
+                   corrections=corrections, parallel=bool(args.parallel_take)))
         if out.get("ok") and args.out:
             Path(args.out).write_text(json.dumps(out["spec"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             out = {**out, "spec_path": str(Path(args.out).resolve())}
@@ -2018,6 +2018,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ld.add_argument("--quality", default="max")
     p_ld.add_argument("--shot-version", type=int, default=1)
     p_ld.add_argument("--take-index", type=int, default=1)
+    p_ld.add_argument("--parallel-take", action="store_true",
+                      help="spec: this wave is one of several takes of the same shot version made in one round on "
+                           "different accounts (each its own --take-index); without it a second send of a shot version "
+                           "is refused while the first is unresolved")
     p_ld.add_argument("--corrections", help="spec (stills): JSON object {id: sentence} appended to that id's prompt")
     p_ld.add_argument("--out", help="spec: write the prepare spec JSON here")
     p_ld.add_argument("--shot-id", help="promote: design still id")

@@ -36,6 +36,8 @@ GROUPS = ("anchors", "plates", "turnarounds", "scenes")
 STILLS_MAX_SLOTS = 4
 VIDEO_MAX_SLOTS = 6
 MUSE_REQUESTS_PER_SLOT = 1
+# D25: must equal the broker's PARALLEL_TAKE_SUFFIX (Muse imports nothing from the AFP package; a test pins both)
+PARALLEL_TAKE_SUFFIX = "_par"
 
 
 class LanePlanError(Exception):
@@ -158,12 +160,16 @@ def _abs_shot(item: Dict[str, Any], project: Path) -> Dict[str, Any]:
 
 def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_id: str, account_id: str,
          lease_key: str, epoch: int, muse_tag: str, quality: str = "max", shot_version: int = 1,
-         take_index: int = 1, corrections: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+         take_index: int = 1, corrections: Optional[Mapping[str, str]] = None,
+         parallel: bool = False) -> Dict[str, Any]:
     """The ``afp-film lane prepare`` spec for ``ids`` plus the broker ``--child`` arguments. Stills: design still ids
     (``design_stills.json``); video: manifest shot ids with an existing first frame. A missing reference image is
     refused here, because the fingerprint silently drops it and the take would be made without it. ``corrections``
     (stills only, ``{id: sentence}``) is appended to that id's prompt text; the input digest stays the design
-    fingerprint."""
+    fingerprint. ``parallel`` (D25, opt-in) marks this wave as one of several takes of the same shot version made in
+    one round on different accounts: its child key ends with ``PARALLEL_TAKE_SUFFIX`` and its broker shot key carries the
+    take (``<shot>:v<N>#t<take>``), so a sibling parallel take (different ``take_index``) is not refused as an unresolved
+    send of the same shot version. Without it nothing changes."""
     project = Path(project).resolve()
     ids = [i for i in ids if i]
     if not ids:
@@ -191,7 +197,7 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
     slots: List[Dict[str, Any]] = []
     children: List[str] = []
     for sid in ids:
-        child_key = f"{sid}_v{shot_version}_t{take_index}"
+        child_key = f"{sid}_v{shot_version}_t{take_index}" + (PARALLEL_TAKE_SUFFIX if parallel else "")
         if kind == "stills":
             if sid not in design:
                 raise LanePlanError("DESIGN_STILL_UNKNOWN", f"{sid} is not in {DESIGN_STILLS_NAME} (run plan first)")
@@ -223,7 +229,8 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
                       "take_index": take_index, "input_digest": render_fingerprint(shot, False),
                       "prompt_text": prompt.rstrip() + " " + corrections[sid].strip()
                       if corrections.get(sid, "").strip() else prompt, **slot})
-        children.append(f"{child_key}={MUSE_REQUESTS_PER_SLOT}@{sid}:v{shot_version}")
+        children.append(f"{child_key}={MUSE_REQUESTS_PER_SLOT}@{sid}:v{shot_version}"
+                        + (f"#t{take_index}" if parallel else ""))
     out = {"film_root": str(Path(film_root).resolve()), "muse_film": str(project), "wave_id": wave_id, "kind": kind,
            "account_id": account_id, "lease_key": lease_key, "epoch": int(epoch), "muse_tag": muse_tag,
            "quality": quality, "slots": slots}
