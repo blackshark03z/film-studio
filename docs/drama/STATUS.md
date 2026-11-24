@@ -1,3 +1,28 @@
+# 2026-11-24 21:00 — face-gate MERGED (9dfae010); next: runtime tag + trim/chain resend
+- face-gate (L67) merged: cf766f4b..ec0416c4. Codex 3 rounds: round-1 7 findings fixed; round-2 4 findings (A lead
+  ownership hold across face gaps, B trim_in-seeded drift runs, C QC_ENGINE_VERSION 2026-11-24.4 + GATE_VERSION in the
+  cache key) fixed; fix D (identity-first assignment) REVERTED in ec0416c4 because it created 2 High false PASSes.
+  Known limitation (test documents it): actors swapping positions may give a false REJECT (conservative).
+  Tests on branch: gate+kf 62, wide qc 159. Validation `_investigation/face_gate_check.csv` = c515b519 rows.
+  Coordinator viewed S604/S614 (REJECT->PASS after round 1, median 0.52/0.49): same grey-bearded man as the Andre
+  anchor through the take; S604 lower score is profile pose. PASS accepted.
+- A/B final (farmer25-run): arm B FAIL; S604 B never sent (3x upstream_unavailable with portrait extra_ref; cause not
+  proven). No portrait leak. T0 lock ~32.4 dB even on arm A (< ~35). Files: `_investigation/ab_extra_refs.csv`,
+  `ab_sheet.jpg`.
+- Backlog (lane, shared code, not fixed): after quota-out / NOT_SENT_PROVEN the broker children stay PREPARING ->
+  intake AMBIGUOUS CHILD_PREPARING_WITH_EVIDENCE, lease ACTIVE, `lane intake --reconcile-prepared` RECONCILE_REFUSED
+  (lane_intake.py ~l.925-990), SHOT_VERSION_BUSY -> manual `broker settle-not-sent` + burn a shot-version (8 burned in
+  farmer25_ab). ADMITTED-but-not-acquired jobs also block a shot-version. Stale ADMITTED: ab_b1, ab_b3, ab_b6 (no
+  spend). Post-settle cooldown ~12.5 min -> NO_ACCOUNT_LEASE rc 13 (chain retry copes).
+- Plan from here (fresh coordinator session recommended):
+  1. New runtime tag from main (face gate + exposure floor); prune old tags after reconciling stale job rows.
+  2. Fix the lane PREPARING/NOT_SENT defect above (Sonnet executor, own branch) — it burns shot-versions every resend.
+  3. farmer25-run: re-key S504/510/518/520/610/611/613/614 with kf_check (lead >= 0.50); resend failing shots
+     (+S502/509/602/604/605/609, S508/S521-S523) on the new tag; take QC uses the face gate; drift after the needed
+     duration -> TRIM; drift before it -> chain the next send from the last good frame (endpoint chaining).
+  4. Re-assemble CH05-06 with the exposure floor; creative review; send the redone sample to the Owner (Owner approves).
+  5. Only after Owner approval: farmer25 full run. p1-v2-bench master still awaits Owner acceptance.
+
 # 2026-11-24 20:10 — A/B verdict: arm B FAILS; face-gate round 2 fixes in progress
 - A/B lead anchor as video extra_refs (farmer25-run, `_investigation/ab_extra_refs.csv`): face median vs anchor
   S602 A 0.332 / B 0.303, S605 A 0.365 / B 0.274 (rule: B >= 0.6, no regression). B is worse; S604 (ab_b7, 3rd try
