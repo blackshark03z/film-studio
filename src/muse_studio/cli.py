@@ -27,6 +27,7 @@ import copy
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1421,7 +1422,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
 
     # Kept takes the agent should still look at: the engine trimmed them on its own (cut / repeated line) or saw a
     # clothing-colour change. Everything else that passed needs no frame review (SPEED_PLAN WS-A).
-    _review_codes = ("WARDROBE_DRIFT_REVIEW", "HARD_CUT_TRIMMED", "REPEATED_LINE_TRIMMED")
+    _review_codes = ("WARDROBE_DRIFT_REVIEW", "HARD_CUT_TRIMMED", "REPEATED_LINE_TRIMMED",
+                     "FACE_IDENTITY_INCONCLUSIVE_SMALL_FACE")
     review_flags: dict[str, list[str]] = {}
     for _sid in passed_clips:
         _hits = [w.split(":", 1)[0] for w in ((per_shot.get(_sid) or {}).get("warnings") or [])
@@ -1627,12 +1629,21 @@ def _promote_take(args) -> int:
         t_in = float(trim_in_arg) if trim_in_arg is not None else float(tw0.get("trim_in_s") or 0.0)
         t_out = float(trim_out_arg) if trim_out_arg is not None else float(tw0.get("trim_out_s") or dur)
         t_out = min(t_out, dur)
-        if t_in < 0 or t_out - t_in < 1.0:
-            return _fail("TRIM_INVALID", f"Trim {t_in:.2f}-{t_out:.2f}s of a {dur:.2f}s clip keeps under 1.0 s",
-                         duration_s=round(dur, 2))
+        if not (math.isfinite(t_in) and math.isfinite(t_out)) or t_in < 0 or t_out - t_in < 1.0:
+            return _fail("TRIM_INVALID", f"Trim {t_in:.2f}-{t_out:.2f}s of a {dur:.2f}s clip keeps under 1.0 s "
+                                         f"or is not a finite number", duration_s=round(dur, 2))
         pin.update(trim_in_s=round(t_in, 3), trim_out_s=round(t_out, 3))
     if allow_rej:
         pin["allow_qc_reject"] = True
+        if "trim_in_s" not in pin:
+            # A rejected take can carry a degenerate engine window; the assembler would silently fall back to the whole
+            # clip. Record the window actually used so the pin is explicit about it.
+            tw1 = (chosen.get("metrics") or {}).get("trim_window") or {}
+            a1, b1 = tw1.get("trim_in_s"), tw1.get("trim_out_s")
+            if a1 is None or b1 is None or float(b1) - float(a1) < 1.0:
+                probe, _perr = FilmQCEngine.probe_clip(src)
+                if probe is not None:
+                    pin.update(trim_in_s=0.0, trim_out_s=round(float(probe["duration"]), 3))
     if pin:
         pin["why"] = why
     dest.parent.mkdir(parents=True, exist_ok=True)

@@ -453,3 +453,37 @@ def test_tiny_background_face_does_not_replace_the_drifting_lead():
     tracks = _run(frames)
     assert [round(a, 2) for _, a, _ in tracks["CHAR_ANDRE"]][3:] == [0.3] * 5
     assert FI.judge_take(tracks, needed_s=4.0, lead="CHAR_ANDRE")["status"] == "REJECT"
+
+
+# ---- small faces: INCONCLUSIVE_SMALL_FACE (not PASS, not REJECT) ------------------------------------------------------
+def _hs(hr, n=6, step=0.5):
+    return [[step / 2 + i * step, hr] for i in range(n)]
+
+
+def test_small_face_drift_with_a_good_keyframe_is_inconclusive_not_reject():
+    low = samples([0.75, 0.40, 0.42, 0.41, 0.43, 0.40])      # drift run from 0.75 s
+    r = FI.judge_take({"CHAR_ANDRE": low}, lead="CHAR_ANDRE", kf_cos={"CHAR_ANDRE": 0.79}, heights={"CHAR_ANDRE": _hs(0.09)})
+    assert r["status"] == FI.INCONCLUSIVE == "INCONCLUSIVE_SMALL_FACE" and r["inconclusive_characters"] == ["CHAR_ANDRE"]
+    assert r["reject_characters"] == [] and r["characters"]["CHAR_ANDRE"]["median_face_hr"] == 0.09
+    again = FI.rejudge(r, needed_s=None)                    # stored heights + keyframe cos re-judge the same
+    assert again["status"] == FI.INCONCLUSIVE
+
+
+def test_normal_size_face_or_off_identity_keyframe_or_unknown_size_keeps_reject():
+    low = samples([0.75, 0.40, 0.42, 0.41, 0.43, 0.40])
+    ok = dict(lead="CHAR_ANDRE")
+    assert FI.judge_take({"CHAR_ANDRE": low}, kf_cos={"CHAR_ANDRE": 0.79}, heights={"CHAR_ANDRE": _hs(0.30)}, **ok)["status"] == "REJECT"
+    assert FI.judge_take({"CHAR_ANDRE": low}, kf_cos={"CHAR_ANDRE": 0.55}, heights={"CHAR_ANDRE": _hs(0.09)}, **ok)["status"] == "REJECT"
+    assert FI.judge_take({"CHAR_ANDRE": low}, kf_cos={"CHAR_ANDRE": None}, heights={"CHAR_ANDRE": _hs(0.09)}, **ok)["status"] == "REJECT"
+    assert FI.judge_take({"CHAR_ANDRE": low}, kf_cos={"CHAR_ANDRE": 0.79}, **ok)["status"] == "REJECT"   # old result, no heights
+    mixed = FI.judge_take({"CHAR_ANDRE": low, "CHAR_BRYCE": samples([0.2] * 6)}, kf_cos={"CHAR_ANDRE": 0.79, "CHAR_BRYCE": 0.8},
+                          heights={"CHAR_ANDRE": _hs(0.09), "CHAR_BRYCE": _hs(0.4)}, lead="CHAR_ANDRE")
+    assert mixed["status"] == "REJECT" and mixed["reject_characters"] == ["CHAR_BRYCE"]    # a real reject elsewhere wins
+
+
+def test_analyse_clip_records_face_heights():
+    frames = [(0.25, "a"), (0.75, "b")]
+    faces = lambda f: [{"hr": 0.1 if f == "a" else 0.2, "score": 0.9, "emb": vec(0.7), "box": (100.0, 100.0, 50.0)}]
+    out = {}
+    FI.analyse_clip(Path("x.mp4"), {"CHAR_ANDRE": [ANCHOR]}, None, frames_fn=lambda c, s: frames, faces_fn=faces, heights_out=out)
+    assert out == {"CHAR_ANDRE": [[0.25, 0.1], [0.75, 0.2]]}

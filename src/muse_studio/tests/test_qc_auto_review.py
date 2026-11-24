@@ -257,6 +257,8 @@ def test_trim_pin_replaces_trim_window_and_survives_audit(tmp_path: Path, monkey
         assert tw["override"] == "promote-take" and rec["pin"]["why"] == "cut at 1.21"
     assert cli.main(["promote-take", str(proj), sid, str(c2), "--trim-in", "5.5", "--why", "too short"]) == 1
     assert json.loads(capsys.readouterr().out)["error"] == "TRIM_INVALID"
+    assert cli.main(["promote-take", str(proj), sid, str(c2), "--trim-in", "nan", "--why", "nan trim"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "TRIM_INVALID"      # NaN passes plain comparisons
 
 
 def test_allow_qc_reject_pin_keeps_a_rejected_take_and_records_the_engine_verdict(tmp_path: Path, monkeypatch, capsys):

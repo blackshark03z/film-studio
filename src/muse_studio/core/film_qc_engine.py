@@ -38,7 +38,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-24.6"
+QC_ENGINE_VERSION = "2026-11-25.1"
 
 _SCREEN_SIDE_RE = re.compile(r"\bscreen[\s_-]*(left|right)\b", re.IGNORECASE)
 
@@ -1898,6 +1898,13 @@ class FilmQCEngine:
             if face_gate_res.get("status") == "NOT_RUN":
                 # explicit, never a PASS by omission
                 warnings.append(f"FACE_GATE_NOT_RUN: {face_gate_res.get('reason') or 'unknown'}")
+            if face_gate_res.get("status") == "INCONCLUSIVE_SMALL_FACE":
+                # drift judged on small faces (wide shot / head down) with a keyframe that matches the anchor: not a PASS,
+                # not a REJECT -> the agent checks identity visually (review_flags in qc_audit_report.json)
+                _ic = face_gate_res.get("inconclusive_characters") or []
+                _hr = [((face_gate_res.get("characters") or {}).get(c) or {}).get("median_face_hr") for c in _ic]
+                warnings.append(f"FACE_IDENTITY_INCONCLUSIVE_SMALL_FACE: {','.join(_ic)} similarity below threshold on faces "
+                                f"only {_hr} of frame height; keyframe matches the anchor, check identity visually.")
             if face_gate_res.get("status") == "REJECT":
                 from studio_face import face_identity as _fid
                 defects.append(_fid.defect_message(face_gate_res))
