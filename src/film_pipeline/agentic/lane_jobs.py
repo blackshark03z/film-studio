@@ -584,6 +584,9 @@ def prepare_job(spec_raw: Any, *, store: JobStore | None = None) -> dict[str, An
             if existing["frozen_digest"] != digest:
                 return _refuse("JOB_DIGEST_CONFLICT", f"{job_key} exists with another frozen input digest "
                                                       f"({existing['state']}); a changed input needs a new wave/job")
+            if existing["state"] not in ("QUEUED", "ADMITTED"):   # closed (NOT_SENT / REGISTERED / FAILED) or held: never hand it to a lane
+                return _refuse("JOB_NOT_OPEN", f"{job_key} is {existing['state']}: it is closed or held and is not run again; "
+                                               f"a new attempt is a new wave with fresh child keys")
             if existing["state"] != "QUEUED":
                 return {"ok": True, "code": "OK", "reason": "", "created": False, **_summary(existing)}
             resume = True
