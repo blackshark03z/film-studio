@@ -6,6 +6,11 @@
   lane_result.preD18b-*.json), `pool_runner recover-result --discover` -> S522/S609 RESULT, S523/S602/S604/S605
   FAILED_TERMINAL; `studio lane intake --reconcile-late-result` -> REGISTERED S522_t3, S609_t4, lease RELEASED, 2.0
   credits. Alarm AFP_EVIDENCE_CONFLICT on lane_result.json is the expected one (file rewritten by recover-result).
+- Runtime tag studio-rt-20261125-2 (fc564659, manifest sha256 9f6b2e29...bca4) built + pushed; farmer25 told to use it.
+  Prune freed 2.5 GB (-24 whole, -25 browsers): D: 4.6 -> 7.4 GB. Defect D28: prune removed -25's .browsers while its
+  tree+venv were locked by farmer25's face_qc loop (ad-hoc runtime use, no QUEUED/ADMITTED job) -> half-removed tag.
+  Prune should skip a tag whose any part fails to remove before touching the others, and ad-hoc users must take a
+  runtime tag lease or use the newest tag. farmer25 asked to move face_qc to -2; prune -25 after it confirms.
 - All 9 Muse accounts free; farmer25 told. a47efd8404c3 S502/S509 stay unregistered extra candidates (lease settled by
   hand before D27).
 
