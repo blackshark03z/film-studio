@@ -1,3 +1,17 @@
+# 2026-11-24 23:10 — lane fix review round 1; boundary test red on main
+- farmer25 redo executor started by the user (local_3967834f), re-keying stills on -24.
+- Lane fix f505b2b7 (branch claude/lane-prepared-fix-792bbb), Codex r1 (log only; out.md empty, usage limit hit):
+  HIGH `_settle_never_started` writes NOT_SENT in JobStore only, no broker fence; acquire/pre-Enter never read
+  JobStore and `prepare_job` still returns ok -> a lane between admission and acquire could send a NOT_SENT job.
+  MEDIUM per-child settle on the normal intake path checks only that child, not batch siblings; MEDIUM reconcile
+  partial failure reports changed=False after earlier broker settles committed. Sent back to local_6f9bb13c; NOT merged.
+  Next: Codex r2 (scope = fix commits, stop rule: merge when no new High), merge, push (PRIVATE check), tag -25,
+  `lane intake --reconcile-prepared` on kv010-018, ab_b1/b3/b6, k043/k045, p1_farmer_demo rows, prune -17.
+- `tests/test_m3_import_boundary.py` fails on main since 9dfae010: muse_studio imports
+  film_pipeline.agentic.face_identity (cli.py l.1042/1066, core/film_qc_engine.py l.1547/1720/1729, its test).
+  Fix decided: neutral package `src/studio_face/`, film_pipeline re-exports it; worker subagent on branch
+  claude/boundary-studio-face (first attempt died at the usage limit with no changes).
+
 # 2026-11-24 21:45 — runtime -24 built; -16 pruned; lane fix + farmer25 redo dispatched
 - New coordinator session (local_06ab40ac child). Tag `studio-rt-20261124-24` on 26d054ff (face gate + exposure floor),
   manifest sha256 41b22d32...a6de, built with `--browsers-from .../studio-rt-20261124-23.browsers --no-prune`,
