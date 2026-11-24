@@ -1,3 +1,17 @@
+# 2026-11-25 06:15 — runtime tag studio-rt-20261125-3 (4ccffe40); D28 merged; next round L66/L68/L69
+- Merged D28 6d5d6c5a (prune renames all parts first; a locked part rolls back and keeps the tag whole) and WS-A
+  694f0f46 (hard-cut fit keeps a tail trim). Lock-guard test fixed (2c06940a: WS-B D6 check inside the lock block was a
+  false positive). Committed farmer25's lessons L69 (wide/turned lead framing never passes the face gate).
+- Tests on main: lane regression 726 passed/2 skipped; muse_studio suite 1339 passed + 9 data-marker tests that only
+  fail with a relative PYTHONPATH (subprocess cwd) -> 23 passed under `uv run --no-sync`; prune+QC 95 passed.
+  Run the muse_studio suite with `uv run --no-sync python -m pytest`, not `PYTHONPATH=src`.
+- Tag -3 built + pushed (manifest sha256 dfc526d4...bcfb). Auto-prune removed -1 and -25; kept -23 (ADMITTED job
+  farmer25:ab_b6:video:acc_2d9dce62, lease L-f25-ab_b6-video), -2, -3. D: 7.8 GB.
+- Usage limit hit ~02:40-05:40 by all sessions; resumed and re-briefed at 05:41.
+- Next round (pipeline fixes for open lessons): WS-A L66 burned-in text OCR gate + L68c exposure WARN in take/master
+  QC; WS-B L69a lead-beat framing flag at compile/generability + L68d night exposure prompt; WS-C L68a/b grade median
+  keyed on lighting_mood + exposure floor in master_assembler.
+
 # 2026-11-25 02:40 — WS-C round 2, WS-A and WS-B merged; decisions on small-face and D2 rekey
 - WS-C 68ee5fff (merge 471cc9e7): M1 live producer pid holds custody (CUSTODY_HELD), M2 BLOCK_TEXT covers Muse quota +
   CAPTCHA markers, M3 EXIT_QUOTA_OUT/EXIT_HALTED/stop codes block resend, D14 resend takes the next free take index
