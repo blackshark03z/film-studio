@@ -1,3 +1,26 @@
+# 2026-11-24 19:20 — exposure-fix merged; face-gate in review; arm B sending
+- Disk: D: was 4.3 GB free (LOW_DISK halted arm B). Pruned runtime studio-rt-20261124-21 (`runtime.prune(keep=1)`,
+  1.7 GB; -16/-17 kept by stale QUEUED job rows, -23 newest) and removed 2 merged clean worktrees (frosty-mclaren,
+  relaxed-joliot). Now ~6.4 GB free. preprod-fast-fe6280 kept (uncommitted lessons.md).
+- exposure-fix (L68) MERGED to main (bd62303a + fe79c754: redo filter-swap guard -> report.exposure.relift_skipped;
+  whole-word mood match, day words win). 39 master/exposure tests pass on main.
+  Film check: `projects/farmer25_sample/MASTER_OUTPUT/farmer25_sample_ch05_06_regrade_v2.mp4` (0 sends, -14.7 LUFS).
+  Mean Y limited: CH05 74.9 -> 85.9, CH06 52.6 -> 70.6; no shot < 60. Many night shots stop at 65-72 (< floor 75)
+  because of the gamma cap 2.2 — accepted for now (raising it risks noise/banding). Coordinator viewed
+  `_investigation/regrade_v2_before_after.jpg`: blacks not lifted grey, CH06 faces readable.
+  Open: report["exposure"] is not written to a file by the CLI.
+- face-gate (L67) commit cf766f4b on claude/face-gate-f46ff4: FACE_IDENTITY_DRIFT take gate (lead 0.45, supporting
+  0.30, sustained >= 1 s or median; trim hint if drift after needed duration; NOT_RUN explicit), kf_check lead >= 0.50
+  (LEAD_IDENTITY_LOW). Validation (`_investigation/face_gate_check.csv`): catches S502/S510/S520/S605/S610 Andre;
+  S518 take slips (0.49) but its keyframe (0.30) is blocked by kf_check; scene 6 Andre rejects almost everywhere.
+  Possible false reject: S512 Jaylen (head down). Codex review running; merge after it.
+- farmer25-run: arm B (lead anchor as extra_refs, S602/S604/S605, wave ab_b4, shot-version 6, runtime -23) sending.
+  Arm A baseline face median 0.33/0.45/0.37. Verdict rule: B median >= 0.6, no T0/scene regression.
+- p1-v2-bench (local_e1aec461): DONE — 22/23 shots (S12 cut by stop rule), 98.8 s, -16.3 LUFS; BENCHMARK.md,
+  LANE_REVIEW.md, defects D21b-D24 written in films/p1_farmer_v2 (uncommitted, film data). Owner acceptance pending.
+- Next: merge face-gate -> new runtime tag -> farmer25-run re-keys S504/510/518/520/610/611/613/614 (kf_check lead
+  gate) and resends failing shots with the A/B winner route -> re-assemble with exposure floor -> sample to Owner.
+
 # 2026-11-24 17:00 — Coordination for the face + darkness fixes (cheap, context-safe)
 Model: this Opus session only coordinates and reviews; each fix is one fresh Sonnet executor with a self-contained brief
 (own worktree + branch, no push/merge), so no executor needs this session's history and no two write the same file.
