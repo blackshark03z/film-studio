@@ -19,5 +19,10 @@ lượng tốt". No full farmer25 run; the CH05-06 sample (3:08) is the test bed
 | C Lane custody | #5 custody + #7 disk | after the lane-prepared fix merges: D18 receipt without batch_id, D20 retired flag vs quota-out, D13 runner resume, D14 video auto-resend, D21 disk headroom alert | lane_runner / lane_intake / lane_producer (same executor as the lane fix, sequential) |
 | D Sample run | test bed | farmer25 CH05-06 redo on all usable accounts, per-shot pipeline; at the end bench_* -> `projects/farmer25_sample/BENCHMARK.md` with min per film minute vs baseline | films/farmer25, projects/farmer25_sample |
 
+Video quota (Owner 2026-11-25): 9 Muse accounts ≈ 1800 sends/day, ≈ 54 concurrent jobs; a 25-min film needs
+≈ 400–600 sends. Quota is not the bottleneck; video wall = serial rounds × ~7–10 min render (median 436 s, p90 572 s).
+So: 2–3 takes per shot in the first round (spend quota to save rounds), fewer rework rounds (WS-A/B), no idle or stuck
+accounts (WS-C).
+
 Merge order: whatever passes review first; new runtime tag after each merge batch; the sample's later waves pick up
 the newest tag between waves.

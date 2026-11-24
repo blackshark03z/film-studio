@@ -1,3 +1,23 @@
+# 2026-11-25 — lane fix MERGED (6af25db9), stale rows closed, -17 pruned, tag -25; WS-B r1 = 4 High
+- Lane fix round 3 be561156 (film-scoped never-started fence, normal-path settles reported, broker_api keys exact)
+  reviewed by coordinator, merged 6af25db9, pushed. Tests on main: intake/prepare/cli/boundary 264 passed; broker
+  lane_contract/reconcile_audit/s1 115 passed (4 s1 CLI-subprocess tests need the venv: `uv run --no-sync python -m
+  pytest`; with system python they fail with JSONDecodeError, environment only).
+- `studio lane intake --job <key> --reconcile-prepared --no-muse-steps` on 44 stale rows: 27 -> NOT_SENT
+  (ADMITTED_NEVER_ACQUIRED: farmer25 kv010-018, k043, k045, ab_b1, ab_b3 + p1_farmer_demo never-started). Held (correct,
+  a lane ran): farmer25 ab_b6 (LANE_RESULT_MISSING, pins -23), p1_farmer_demo k4-6/vt1b1(bcad)/x1b3 (LANE_RESULT_MISSING)
+  and 11 p1_farmer_demo LANE_CUSTODY_AMBIGUOUS rows -> backlog (demo film superseded). Live farmer25 rows untouched.
+- Pruned -17 (1.73 GB). Tag `studio-rt-20261124-25` on 6af25db9, manifest sha256 736e78eb...1508, runtime check ok
+  (`--browsers-from ...-24.browsers --no-prune`). D: 5.8 GB free (floor 5); -23 kept (pinned by ab_b6 ADMITTED).
+- WS-B bb3cb53d Codex r1 (`scratchpad/codex_wsb_r1_out.md`): 4 High (D1 nearest-name binding blocks valid text, D2
+  "taken in hand" re-keys and drops approved still, D6 lock never clears after reconcile, D3 "only hands visible
+  through the window" blocks wide shot) + 2 Medium (removed outstanding shot bypasses D6, plan TOCTOU). Sent back with
+  decisions (free-text HARD only when clause-bound, else WARN; explicit leave-scene states only + KEY_PROP_STATE_REKEY
+  report; outstanding from film ledger). Not merged.
+- WS-C (D18/D20/D13/D14/D21) handed to the lane executor local_6f9bb13c, new branch off 6af25db9.
+- Owner 2026-11-25: 9 Muse accounts (~1800 sends/day). Video quota is no longer a bottleneck; the video cost is
+  rounds x ~7-10 min render. Decision: send 2-3 takes per shot in one round (quota for wall time), cut rework rounds.
+
 # 2026-11-25 00:10 — Owner goal: least wall time per film minute at good quality (no full run)
 - Owner: no full farmer25 run; finish the system, test + benchmark on the 3-5 min sample, find bottlenecks across the
   whole pipeline. Plan + metric + workstreams: `docs/drama/SPEED_PLAN.md`.
