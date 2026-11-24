@@ -19,9 +19,13 @@ from typing import Any, Dict, List, Optional, Tuple
 try:
     from .staging import plan_staging
     from .film_ledger_lock import film_ledger_lock
+    from . import kf_staging
+    from .design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 except ImportError:
     from core.staging import plan_staging
     from core.film_ledger_lock import film_ledger_lock
+    from core import kf_staging
+    from core.design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 
 
 class StoryBibleError(ValueError):
@@ -550,6 +554,7 @@ class ScreenplayCompiler:
         shots: List[Dict[str, Any]] = []
         prev_chapter = None
         prev_location = None
+        carried_props = kf_staging.CarriedProps(props_ledger, beats)  # D2: props that already left the scene
 
         for idx, b in enumerate(beats, start=1):
             chapter_id = b.get("chapter_id") or "CH01"
@@ -619,6 +624,10 @@ class ScreenplayCompiler:
                     prop_notes += f" Established state: {stage['state']}."
             elif listener_reaction:
                 prop_notes, prop_tag = "", "default"
+            prop_state_carried = ""
+            if not stage:
+                prop_state_carried = kf_staging.carried_state_text(
+                    carried_props.at(b.get("prop_source_beat_id") or beat_id, chapter_id))
             ambient = loc_info.get("ambient_sound") or cls.DEFAULT_AMBIENT_BY_LOC.get(
                 loc_id, "quiet realistic interior ambient tone"
             )
@@ -902,6 +911,8 @@ class ScreenplayCompiler:
                 # os2_ on two-shots: older two-shot stills under os_ were drawn without the opening state.
                 os_tag = "os2_" if is_multi else "os_"
                 ctx_parts.append(os_tag + hashlib.sha256(opening_state.encode("utf-8")).hexdigest()[:8])
+            if prop_state_carried:  # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it
+                ctx_parts.append("ps_" + hashlib.sha256(prop_state_carried.encode("utf-8")).hexdigest()[:8])
             ctx_suffix = ("__" + "__".join(ctx_parts)) if ctx_parts else ""
             kf_key = f"{loc_id}__{framing_slug}__{cast_slug}{ctx_suffix}__{prop_tag}"
 
@@ -1008,6 +1019,8 @@ class ScreenplayCompiler:
                 shots[-1]["staging"] = stage
             if dialogue_timing:
                 shots[-1]["dialogue_timing"] = dialogue_timing
+            if prop_state_carried:
+                shots[-1]["prop_state_carried"] = prop_state_carried
             if opening_state:
                 shots[-1]["opening_state"] = opening_state
 
@@ -1180,8 +1193,12 @@ class ScreenplayCompiler:
         strict_bible: bool = True,
         cinematic_cutaways: bool = False,
         prompt_style: str = PROMPT_STYLE_DEFAULT,
+        allow_wave_conflict: bool = False,
     ) -> Tuple[Path, Path, Dict[str, Any]]:
-        """Biên dịch từ thư mục dự án, lưu `shots_manifest.json` và `shots_manifest.csv`."""
+        """Biên dịch từ thư mục dự án, lưu `shots_manifest.json` và `shots_manifest.csv`.
+
+        D6 design lock: raises `WaveInFlightError` (nothing written) when the new manifest would re-fingerprint a slot of
+        a lane wave that is still outstanding, unless `allow_wave_conflict`."""
         project_dir = Path(project_dir)
         sb_path = story_bible_path or (project_dir / "story_bible.json")
         canonical_beats = project_dir / "beats.json"
@@ -1228,6 +1245,11 @@ class ScreenplayCompiler:
         manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
         # the design write: under the film-ledger lock (lane contract §10 #6), innermost, only the write itself
         with film_ledger_lock(project_dir):
+            if not allow_wave_conflict:
+                conflicts = outstanding_wave_conflicts(
+                    project_dir, {s["shot_id"]: resolve_paths(project_dir, s) for s in manifest["shots"]})
+                if conflicts:
+                    raise WaveInFlightError(conflicts)
             json_out.write_text(manifest_text, encoding="utf-8")
 
         with open(csv_out, "w", newline="", encoding="utf-8-sig") as f:

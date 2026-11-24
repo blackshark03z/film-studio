@@ -35,6 +35,7 @@ try:
     from .staging import plan_staging
     from .film_ledger_lock import film_ledger_lock
     from . import preprod_axis as axis_mod
+    from . import kf_staging
 except ImportError:  # pragma: no cover - legacy flat import path
     from core.srt_diarizer import parse_srt
     from core.srt_normalizer import SRTNormalizer
@@ -42,6 +43,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core.staging import plan_staging
     from core.film_ledger_lock import film_ledger_lock
     from core import preprod_axis as axis_mod
+    from core import kf_staging
 
 
 SCHEMA_VERSION = "preprod/1"
@@ -1459,6 +1461,10 @@ def rate_shot(shot: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Any]:
 
     if stage_kind == "source_action":
         add("RED", "action", "source_action macro (hand on prop)", action)
+    bp = kf_staging.body_part_only(shot) if stage_kind != "state_insert" else None
+    if bp:  # D17: a body-part-only frame (shins and feet) is restored to a full figure by the image-to-video model
+        add(bp["level"], "opening", "body-part-only frame" if bp["level"] == "RED" else "hands/eyes-only frame",
+            bp["evidence"])
     for phase, text in (("action", action), ("opening", opening)):
         clean = _strip_no_hand_phrases(text)
         for fam, rx in RED_RULES:
@@ -1555,7 +1561,16 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
                        for k in p.get("keywords") or []):
                     obj = f"the {p.get('name') or p['id']}"
                     break
-            if cid:
+            if cid and "body-part-only frame" in fams:  # D17: widen to the whole figure, never a crop of a body part
+                b["framing"] = "Low-angle Medium Wide Shot"
+                b["action_summary"] = (f"Low angle at ground level: {name} stands whole in frame from head to feet, "
+                                       f"still, weight shifting once; the feet are part of the full figure, not the "
+                                       f"frame.")
+                b["opening_state"] = (f"{name} standing, whole body in frame from head to feet, arms down, mouth "
+                                      f"closed, eyes looking {side}.")
+                b.pop("staging", None)
+                choice = "widen to the whole figure (body-part-only frame is RED)"
+            elif cid:
                 b["framing"] = "Medium Close-up"
                 b["action_summary"] = (
                     f"{name}'s face carries the moment; the hands and {obj} stay below the bottom frame edge, "

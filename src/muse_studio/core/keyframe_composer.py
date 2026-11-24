@@ -508,6 +508,8 @@ class KeyframeComposer:
                 kf_cinema_notes.append(f"Lighting: {str(shot['lighting_mood']).rstrip('.')}.")
             elif shot.get("is_flashback"):
                 kf_cinema_notes.append("Lighting: warm nostalgic golden-hour flashback tones.")
+            if shot.get("prop_state_carried"):  # D2: a prop already gone must not be drawn again
+                kf_cinema_notes.append(f"Continuity: {str(shot['prop_state_carried']).rstrip('.')}; do not draw it.")
             kf_cinema_str = " ".join(kf_cinema_notes)
             anatomy_note = "" if (state_insert or empty_scene) else "Five distinct fingers on visible hands, no extra fingers. "
 

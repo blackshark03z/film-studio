@@ -17,7 +17,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 try:
     from .design_stills import load_design_items, merge_into
@@ -54,6 +54,21 @@ def render_fingerprint(shot: Mapping[str, Any], simulate: bool) -> str:
     if shot.get("design_kind"):  # design stills (design_stills.json): the aspect ratio decides the render too
         payload["aspect_ratio"] = shot.get("aspect_ratio")
     return _sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
+def resolve_paths(film: Path, shot: Mapping[str, Any]) -> Dict[str, Any]:
+    """Shallow copy of a manifest/design shot whose non-empty relative image paths are resolved against ``film``."""
+    film = Path(film)
+
+    def resolve(raw: Any) -> Any:
+        return str(film / raw) if isinstance(raw, str) and raw and not Path(raw).is_absolute() else raw
+
+    out = dict(shot)
+    if "first_frame_path" in out:
+        out["first_frame_path"] = resolve(out["first_frame_path"])
+    if isinstance(out.get("extra_refs"), list):
+        out["extra_refs"] = [resolve(r) for r in out["extra_refs"]]
+    return out
 
 
 def load_shots(film: Path) -> Dict[str, Any]:
@@ -95,6 +110,61 @@ def design_mark(shots: Mapping[str, Any], shot_id: Any, fingerprint: Any) -> Opt
     if fingerprint and fingerprint not in (render_fingerprint(shot, False), render_fingerprint(shot, True)):
         return DESIGN_CHANGED
     return None
+
+
+# ---------------------------------------------------------------------------------------------------- design lock (D6)
+# Same set as lane_producer._OUTSTANDING (a test pins them together); copied so this module stays stdlib-only.
+OUTSTANDING_STATUSES = ("PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE", "RESULT_CORRUPT")
+LEDGER_NAME = "unconfirmed_submissions.json"
+INELIGIBLE_KEY = "ineligible_reason"
+WAVE_IN_FLIGHT = "WAVE_IN_FLIGHT"
+
+
+class WaveInFlightError(Exception):
+    """A design write would change what an outstanding (sent, unresolved) wave slot was sent under."""
+
+    def __init__(self, conflicts: List[Dict[str, Any]]):
+        self.conflicts = conflicts
+        names = ", ".join(f"{c['shot_id']} (job {c['job']}, {c['status']})" for c in conflicts[:6])
+        more = f" +{len(conflicts) - 6} more" if len(conflicts) > 6 else ""
+        super().__init__(f"{WAVE_IN_FLIGHT}: this change would re-fingerprint {len(conflicts)} slot(s) of a wave still "
+                         f"in flight: {names}{more}. Wait for the wave to settle (reconcile/settle it), or pass the "
+                         f"explicit override.")
+
+
+def outstanding_wave_conflicts(film: Path, new_shots: Mapping[str, Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Outstanding job-dir slots (``film/jobs/*/unconfirmed_submissions.json``) that still match the LIVE design but
+    would stop matching ``new_shots`` (``{shot_id: shot}``, image paths resolved; ids absent from it are untouched).
+
+    Read-only. A slot already marked ineligible, or one whose fingerprint no longer matches the live design anyway,
+    is not this change's doing and is not reported."""
+    film = Path(film)
+    jobs = film / "jobs"
+    if not jobs.is_dir():
+        return []
+    try:
+        live = load_shots(film)
+    except (OSError, ValueError, KeyError, TypeError):
+        live = {}
+    out: List[Dict[str, Any]] = []
+    for ledger in sorted(jobs.glob(f"*/{LEDGER_NAME}")):
+        try:
+            doc = json.loads(ledger.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for e in (doc.get("entries") if isinstance(doc, dict) else None) or []:
+            if not isinstance(e, dict) or e.get("status") not in OUTSTANDING_STATUSES or e.get(INELIGIBLE_KEY):
+                continue
+            sid, fp = e.get("shot_id"), e.get("fingerprint")
+            new = new_shots.get(sid)
+            if new is None or not fp:
+                continue
+            if sid in live and design_mark(live, sid, fp):
+                continue  # the live design already differs from what was sent: not caused by this write
+            if design_mark({sid: new}, sid, fp):
+                out.append({"job": ledger.parent.name, "shot_id": sid, "slot_id": e.get("slot_id"),
+                            "status": e.get("status")})
+    return out
 
 
 def check_slots(film: Path, slots: Iterable[Mapping[str, Any]]) -> Dict[str, str]:
