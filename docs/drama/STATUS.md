@@ -1,3 +1,54 @@
+# 2026-11-24 15:35 — L63 + quota park wait merged; runtime -21; Muse video outage confirmed
+- Merged claude/exciting-babbage-e97282 (47bc49af): the runner waits out a broker quota-out park (PARK n, broker adds
+  "[retry in N s]", max_park_s 24 h) instead of retiring the account; L63: a stale / never-probed account is re-probed
+  (accounts-verify + lane accounts + broker probe), max 3 re-probes; idle re-probe before the 6 h probe age. Conflicts
+  with V5 kf-resend resolved by keeping both. 282 runner/broker/intake + 48 lane-design/reclassify tests pass.
+- Runtime `studio-rt-20261124-21` (47bc49af) built + checked, manifest sha256 3933787f...0eef0f0f, tag pushed. Prune
+  removed -19; kept -16/-17 (queued), -20, -21.
+- Muse outage (Owner asked to look in the browser): the pane has no Muse login, so the lane client's own read-only
+  session (`_readonly_session`, cookies in memory only) opened the live Muse page of acc_39d43480. Muse's own
+  agent reports `media.generate_video upstream unavailable after 3 attempts (502)` / `service overloaded (503)`;
+  `media.generate_image` (keyframes) works. Receipts by hour: 07-09 h 313 ok / 9 fails; 10-14 h 55 ok / 214 upstream
+  fails, all accounts incl. new ones -> Muse-side, not account or prompt. Not a quota-out (never parks).
+- farmer25-run, p1-v2-bench, qc-incremental resumed on -21 (their 5-h limit lifted). farmer25: assemble the sample from
+  existing takes now, swap in resends as they land; bench: outage gets its own bottleneck row.
+- Backlog: outage canary — when every account's last batch is all-upstream, send 1-shot canary batches instead of full
+  waves, so an outage burns fewer attempts; resume full waves on the first OK.
+
+# 2026-11-24 15:20 — V10 verdict; farmer25 sample = CH05+CH06
+- V10 (p1-v2-bench): C 3D grey blockout wins for two-person KFs (kf_check axis 3/4, identity 3/4 vs A 1/4; SFace C 0.61,
+  B 0.51); Phase B uses C. Details projects/p1_farmer_v2/V10_RESULT.md.
+- farmer25 sample (Owner rule, farmer only this phase): CH05+CH06, 42 shots, ~4:00, every shot has >=1 take; qc-audit
+  picks takes, resend QC fails only (D+B, -20), then assemble/mix/review -> Owner. Chains stopped. m9 released 13:59 ->
+  bench; m8 follows. A/C quota-out 13:50/13:52. Upstream outages heavy (m9 5/6 upstream_unavailable, B 2 waves
+  "generation did not complete"): bench measures outage rate as its own bottleneck row.
+
+# 2026-11-24 15:10 — L64 dispatch_receipt intake fix; runtime tag -20
+- L64 (status CHECK_ADDED + FILM_FIXED for new waves): every real stills batch on -19 ended FAILED/ATTENTION, so V5
+  auto-resend never fired. Cause: Muse client (cc0171b4, L47 late-result) writes `dispatch_receipt.json` into
+  BATCHES_V2/<batch>; intake `discover` read it as a foreign slot receipt -> UNKNOWN_EVIDENCE. Found by p1-v2-bench.
+  Stage that should have caught it: the cc0171b4 merge — no test ran intake on a batch dir as the real client leaves it.
+  Fix a51a78ed: discover skips it (unless a slot is named "dispatch"), `stage` copies it with the other lane metadata;
+  regression test in tests/test_s2_lite_intake.py. 247 intake/runner/kf tests pass. Backlog check: one shared list of
+  producer-written batch-dir names (muse_studio) imported by an intake contract test, so a new file cannot slip again.
+- Runtime `studio-rt-20261124-20` (a51a78ed: quota-out park + L64) built + checked, manifest sha256 36152868...afc0917b.
+  Prune removed -18 (1.7 GB), kept -16/-17 (queued jobs), -19, -20. bench + farmer25 told: -20 for waves not started.
+- farmer25 had restarted a 360-take full run before the sample rule reached it; re-sent: sample 3-5 min only.
+
+# 2026-11-24 14:40 — quota-out merged; Owner: farmer = 3-5 min sample first
+- Owner: "chọn mẫu 3-5 phút sản xuất thử là đủ, chỉ chạy full khi chất lượng đạt (mình duyệt)", then "Không phải mỗi
+  phim, chỉ áp dụng cho farmer trong giai đoạn ta đang hoàn thiện hệ thống và thử nghiệm sản xuất thực tế + benchmark".
+  Scope: farmer (farmer25) during this system-completion + real-production test + benchmark phase only; NOT a rule
+  for every film. farmer25-run told: one contiguous 3-5 min stretch (extend CH08-CH09), finish only its missing
+  shots, QC, assemble, creative review, hand the sample master to the Owner; full 25 min only after Owner approval.
+  m8/m9 go to p1-v2-bench when free.
+- muse-quota-out 0fc47cbf merged 3a316256, pushed: no default daily cap; exit 8 -> intake `broker_api.quota_out`
+  parks the account 2 h, doubling to 24 h (rolling 24 h window); a successful send clears it; outages never park.
+  Tests 334 passed (broker_s1, lane_runner, s2 intake, reclassify, kf_check, p1_lane_design).
+  Follow-up sent to muse-quota-out: runner maps the park to RETIRE (account lost for the rest of a long run) -> make
+  it WAIT for the remaining park; plus L63 auto-reprobe of stale probes.
+- p1-v2-bench: V10 dropped from the critical path, Phase B (m5-m9) starts now on -19. Runtime -20 after L63 + V9.
+
 # 2026-11-24 13:50 — V5 auto-resend merged; runtime tag -19
 - Owner: "Làm luôn auto-resend keyframe lỗi cho V5 đi. Trong quá trình test sản xuất thực video 2p đo tốc độ/ không
   gian,... của từng khâu nhé, đánh giá để tìm ra các bottle neck về mặt quy trình".
@@ -363,6 +414,27 @@ Source: `C:\Users\ADMIN\Documents\Nghiên cứu\Video\Kiểm chứng muse\Bao-ca
   amount + SPENT spent).
 - Schema stays 5 on purpose: frozen runtime tags check `user_version == 5`, so the two new REAL columns
   (`bonus_remaining_pct`, `daily_video_cap`) are added by `_ensure_quota_columns` on every open, no version bump.
+- SUPERSEDED 2026-11-24 (Owner): no default daily video cap any more (`DEFAULT_DAILY_VIDEO_CAP = {}`; the per-account
+  override still works). Only Muse's own quota-out ends an account's day: lane producer exit code 8
+  (`QUOTAEXCEEDEDEXCEPTION`) -> `lane intake` calls `broker_api.quota_out` -> `accounts.quota_out_until` (additive
+  columns `quota_out_until` + `quota_out_strikes`, schema still 5). The real Muse quota-out (2026-11-24 12:53, HTTP 429
+  "account video limit for the last 24 hours reached, daily budget exhausted") is a ROLLING 24 h window, so the park is
+  a backoff, not the local midnight: 2 h, x2 per consecutive quota-out, cap 24 h. Idempotent while parked. After the
+  park ends the account is admitted again and the first batch is the re-probe: a successful send (spent > 0) clears
+  park + strikes, another quota-out doubles the backoff. `upstream_unavailable` / "generation did not complete" /
+  5xx are outages and never park (`HeadlessMuseClient.is_quota_out_text`). Other accounts keep running, no halt.
+  CAPTCHA/verification stays exit 4 = full halt. Takes effect after merge + a new runtime build.
+- L63 stale broker probe (2026-11-24): the lane runner re-probes an account itself. A "; re-probe requested" refusal
+  (probe older than `probe_max_age_s` or never probed; NOT the "below the reserve" case, which still retires) runs
+  `muse_studio.cli accounts-verify --account-id`, reads weekly/bonus % from `muse_studio.lane accounts --json`, records
+  `broker probe`, then retries on the same account (timings row `lane_reprobe`). Before the age limit the idle account is
+  re-probed after `reprobe_after_s` (plan, default 18000 = 5 h, 0 = off) since this runner's last probe. COOLDOWN /
+  weekly<=0 without bonus / failed verify or probe retires the account; a login block (exit 4) stops the run. At most
+  `max_reprobes` (3) refusal-driven re-probes without an admitted wave, then retire. Needs merge + a new runtime build.
+- Quota park in a long run (2026-11-24): the broker refusal now ends with `[retry in N s]`; the lane runner treats
+  "is out of quota until" + that token as a PARK (not RETIRE): the lane sleeps in `max_wait_s` chunks (not counted in
+  `max_account_waits`, other accounts take the waves meanwhile, sleep ends early when no wave is left) and uses the account
+  again after the park. Retire only if N > plan `max_park_s` (default 86400) or the text has no token (older broker).
 - CLI: `broker probe --bonus-remaining-pct`, lane `accounts` reports `bonus_remaining_pct` from `usage_info`.
 - Takes effect in the next runtime tag (-12); tag -11 lanes keep the old rule.
 - Readiness 2026-11-23 15:29 (snapshot): all 4 Muse accounts have 1B bonus (100%), 0-6 videos today.

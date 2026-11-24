@@ -403,6 +403,27 @@ def test_lane_exit_code_4_sets_the_afp_halt_once(tmp_path):
     assert kinds(w).count("HALT_SET") == 1
 
 
+def test_lane_exit_code_8_parks_the_account_with_a_backoff_and_does_not_halt(tmp_path):
+    import sqlite3
+    import time
+    from film_pipeline.production import halt as H
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    aid = w.store.find_job(w.job["job_key"])["account_id"]
+    out = intake(w, lane_exit_code=8)
+    assert out["post"].get("quota_out_parked") is True and not H.is_halted()
+    assert w.store.find_job(w.job["job_key"])["halt_set"] == 0
+    with sqlite3.connect(w.broker.db_path) as conn:
+        until, strikes = conn.execute("SELECT quota_out_until, quota_out_strikes FROM accounts WHERE account_id = ?",
+                                      (aid,)).fetchone()
+    assert 2 * 3600 - 120 <= until - time.time() <= 2 * 3600 + 5 and strikes == 1   # a 2 h backoff, not the midnight
+    again = intake(w, lane_exit_code=8)   # idempotent while parked: no second strike, the park is not extended
+    assert again["post"].get("quota_out_parked") is True
+    with sqlite3.connect(w.broker.db_path) as conn:
+        assert conn.execute("SELECT quota_out_until, quota_out_strikes FROM accounts WHERE account_id = ?",
+                            (aid,)).fetchone() == (until, 1)
+
+
 def test_modified_batch_request_holds_every_child(tmp_path):
     w = make_world(tmp_path, n=2)
     w.clean_run()
@@ -429,6 +450,18 @@ def test_unknown_files_in_the_batch_are_reported_not_trusted(tmp_path):
     (w.batch_dir() / "shot_77.mp4").write_bytes(b"stranger")
     out = intake(w)
     assert out["state"] == "REGISTERED" and "UNKNOWN_EVIDENCE" in alarm_codes(w) and out["attention"]
+    assert take_files(w) == ["S1_v1_t1.mp4"]
+
+
+def test_the_dispatch_receipt_is_send_metadata_not_unknown_evidence(tmp_path):
+    # the Muse client writes dispatch_receipt.json into the batch dir (late-result recovery); intake of -19 called it
+    # UNKNOWN_EVIDENCE, so every real batch ended in attention and the V5 keyframe auto-resend never fired
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    (w.batch_dir() / "dispatch_receipt.json").write_text(
+        '{"schema": "muse_dispatch_receipt/v1", "account_id": "acc", "chat_url": ""}', encoding="utf-8")
+    out = intake(w)
+    assert out["state"] == "REGISTERED" and "UNKNOWN_EVIDENCE" not in alarm_codes(w) and not out["attention"], out
     assert take_files(w) == ["S1_v1_t1.mp4"]
 
 

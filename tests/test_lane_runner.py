@@ -29,6 +29,11 @@ class Fake:
         self.intake_extra: Callable[[str, int], Dict[str, Any]] = lambda wave, n: {}   # n = this job's intake call no.
         # whole-response override for an intake call (None = the normal answer), e.g. an ERROR without ``post``
         self.intake_override: Callable[[str, int], Optional[Dict[str, Any]]] = lambda wave, n: None
+        # L63 re-probe: accounts-verify exit code, the `muse_studio.lane accounts` rows, and the broker probe answer
+        self.verify_rc = 0
+        self.rows: Dict[str, Dict[str, Any]] = {}
+        self.probe_rc = 0
+        self.probes: List[str] = []   # accounts the fake broker holds a fresh probe for (one entry per probe call)
 
     @staticmethod
     def _opt(argv, name):
@@ -41,6 +46,14 @@ class Fake:
         sub = a[4] if mod == "film_pipeline.cli" and verb in ("broker", "lane") else ""
         with self.lock:
             self.calls.append({"mod": mod, "verb": verb, "sub": sub, "argv": a, "stdin": stdin_text, "env": dict(env)})
+        if mod == "muse_studio.cli" and a[3] == "accounts-verify":
+            return self.verify_rc, "[*] verify"
+        if mod == "muse_studio.lane" and a[3] == "accounts":
+            return 0, json.dumps(list(self.rows.values()))
+        if (verb, sub) == ("broker", "probe"):
+            with self.lock:
+                self.probes.append(self._opt(a, "--account"))
+            return self.probe_rc, json.dumps({"ok": self.probe_rc == 0, "code": "OK" if self.probe_rc == 0 else "ERR"})
         if mod == "muse_studio.cli":
             out = {"ok": self.spec_ok, "broker_children": ["K1", "K2"] if self.spec_ok else [],
                    "code": "SPEC" if not self.spec_ok else "OK"}
@@ -458,6 +471,66 @@ def test_exception_before_producer_releases_the_lease(tmp_path):
     assert not any(a["retired"] for a in out["accounts"].values())     # unsent + released: the account is fine
 
 
+def test_provider_quota_out_retires_only_that_account_and_the_other_account_carries_on(tmp_path):
+    """Producer exit 8 (Muse reported quota-out): the wave is FAILED, that account stops taking waves, the other
+    account's lane keeps running and the runner does not stop."""
+    fake = Fake()
+    fake.producer_rc = lambda acct, wave: 8 if wave == "w1" else 0
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2"), wave("w3")]), fake)
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and w1["producer_rc"] == 8
+    assert out["accounts"][w1["account"]]["retired"]
+    assert out["waves"]["w2"]["state"] == "DONE" and out["waves"]["w3"]["state"] == "DONE"
+    assert {out["waves"][w]["account"] for w in ("w2", "w3")} == {a for a in ("A", "B") if a != w1["account"]}
+    assert not out["stop_reason"]
+
+
+PARK = "pinned account A is out of quota until 2026-11-25 00:00 (the provider reported quota-out) [retry in {n} s]"
+
+
+def test_classify_quota_park_waits_with_the_remaining_seconds_and_retires_when_untimed():
+    assert LR._classify_account_refusal(PARK.format(n=7200)) == ("PARK", 7200.0)
+    untimed = "pinned account A is out of quota until 2026-11-25 00:00 (the provider reported quota-out)"
+    assert LR._classify_account_refusal(untimed) == ("RETIRE", 0.0)        # an older broker: cannot be timed
+
+
+def test_a_quota_parked_account_waits_out_the_park_and_takes_the_wave_afterwards(tmp_path):
+    """The park outlasts max_account_waits (3) and max_wait_s (5): it is one long wait in chunks, then A is used again."""
+    fake = Fake()
+    n = {"A": 0}
+
+    def acquire(a, w):
+        n["A"] += 1
+        if n["A"] <= 8:
+            return {"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": PARK.format(n=(9 - n["A"]) * 5)}
+        return {"ok": True, "code": "OK", "lease": {"lease_token": TOKEN}}
+    fake.acquire = acquire
+    sleeps: List[float] = []
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    out = run(plan, fake, sleeps)
+    assert out["counts"]["DONE"] == 1 and not out["accounts"]["A"]["retired"]
+    assert sleeps == [5.0] * 8                                              # chunks capped at max_wait_s
+    assert {r["status"] for r in timing_rows(plan, "lane_wait")} == {"PARK"}
+
+
+def test_a_park_longer_than_max_park_s_retires_the_account_and_the_other_account_carries_on(tmp_path):
+    fake = Fake()
+    fake.acquire = lambda a, w: ({"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": PARK.format(n=7200)} if a == "A" else
+                                 {"ok": True, "code": "OK", "lease": {"lease_token": TOKEN}})
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")], max_park_s=3600), fake)
+    assert out["counts"]["DONE"] == 2 and "out of quota until" in out["accounts"]["A"]["retired"]
+    assert not out["accounts"]["B"]["retired"]
+
+
+def test_an_untimed_quota_refusal_retires_the_account_at_acquire(tmp_path):
+    reason = "pinned account A is out of quota until 2026-11-25 00:00 (the provider reported quota-out)"
+    fake = Fake()
+    fake.acquire = lambda a, w: ({"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": reason} if a == "A" else
+                                 {"ok": True, "code": "OK", "lease": {"lease_token": TOKEN}})
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")]), fake)
+    assert out["counts"]["DONE"] == 2 and out["accounts"]["A"]["retired"] and not out["accounts"]["B"]["retired"]
+
+
 def test_exception_at_producer_keeps_custody_runs_intake_and_retires_the_account(tmp_path):
     """The batch may have been sent: no release, no resend; intake classifies the job, the account is retired and the
     report carries the lease key and job dir to reconcile by."""
@@ -693,3 +766,167 @@ def test_run_plan_counts_resend_waves_as_done(tmp_path):
     (tmp_path / "muse").mkdir()
     out, code = LR.run_plan(plan_path, runner=fake)
     assert code == 0 and out["ok"] and out["counts"]["DONE"] == 3
+
+
+# ---- L63: a stale or never-probed broker probe is re-probed by the runner, not left to refuse every wave ------------
+STALE = "pinned account {a}: {a}: probe is 21700 s old (max 21600 s); re-probe requested"
+NEVER = "pinned account {a}: {a}: never probed (max 21600 s); re-probe requested"
+BELOW = ("pinned account {a}: {a}: weekly quota 3% is below the reserve 10% and no bonus tokens left; "
+         "re-probe requested")
+OK_LEASE = {"ok": True, "code": "OK", "lease": {"lease_token": TOKEN}}
+
+
+def refuse(text: str, a: str) -> Dict[str, Any]:
+    return {"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": text.format(a=a)}
+
+
+def reprobe_fake(stale: str = STALE) -> Fake:
+    """Acquire refuses an account as stale until the fake broker holds a probe for it."""
+    fake = Fake()
+    fake.rows = {a: {"account_id": a, "status": "READY", "weekly_remaining_pct": 80.0, "bonus_remaining_pct": 100.0,
+                     "probed_at": "2026-11-24T00:00:00"} for a in ("A", "B")}
+    fake.acquire = lambda a, w: OK_LEASE if a in fake.probes else refuse(stale, a)
+    return fake
+
+
+def seq(fake: Fake) -> List[str]:
+    out = []
+    for c in fake.calls:
+        if "accounts-verify" in c["argv"]:
+            out.append("verify")
+        elif c["mod"] == "muse_studio.lane":
+            out.append("accounts")
+        elif c["sub"] in ("probe", "acquire"):
+            out.append(c["sub"])
+    return out
+
+
+def timing_rows(plan, stage: str) -> List[Dict[str, Any]]:
+    path = Path(plan["muse_film"]) / "timings.jsonl"
+    if not path.exists():
+        return []
+    return [r for r in (json.loads(x) for x in path.read_text("utf-8").splitlines()) if r["stage"] == stage]
+
+
+def test_classify_stale_and_never_probed_reprobe_but_below_reserve_retires():
+    assert LR._classify_account_refusal(STALE.format(a="A"))[0] == "REPROBE"
+    assert LR._classify_account_refusal(NEVER.format(a="A"))[0] == "REPROBE"
+    assert LR._classify_account_refusal(BELOW.format(a="A"))[0] == "RETIRE"   # a quota signal, never re-probed
+
+
+@pytest.mark.parametrize("text", [STALE, NEVER])
+def test_stale_probe_is_reprobed_and_the_wave_runs_on_the_same_account(tmp_path, text):
+    fake = reprobe_fake(text)
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    out = run(plan, fake)
+    assert out["counts"]["DONE"] == 1 and out["waves"]["w1"]["account"] == "A" and not out["accounts"]["A"]["retired"]
+    assert seq(fake) == ["acquire", "verify", "accounts", "probe", "acquire"]
+    probe = [c for c in fake.calls if c["sub"] == "probe"][0]["argv"]
+    assert probe[-4:] == ["--weekly-remaining-pct", "80", "--bonus-remaining-pct", "100"]
+    (row,) = timing_rows(plan, "lane_reprobe")
+    assert row["status"] == "OK" and row["account"] == "A" and row["wave_id"] == "w1"
+    assert "re-probe requested" in row["reason"] and row["weekly_remaining_pct"] == 80.0 and row["verify_rc"] == 0
+
+
+def test_below_reserve_refusal_retires_without_a_reprobe(tmp_path):
+    fake = reprobe_fake(BELOW)
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A", "B")), fake)
+    assert out["accounts"]["A"]["retired"] and out["accounts"]["B"]["retired"]
+    assert seq(fake) == ["acquire", "acquire"] and fake.probes == []     # no verify, no probe
+    assert out["waves"]["w1"]["state"] == "NOT_RUN"
+
+
+def test_reprobe_quota_out_records_the_probe_and_retires_the_account(tmp_path):
+    fake = reprobe_fake()
+    fake.rows["A"].update(status="COOLDOWN", weekly_remaining_pct=0.0, bonus_remaining_pct=0.0)
+    fake.verify_rc = 1      # accounts-verify exits 1 when no account is READY: the status decides, not the exit code
+    fake.acquire = lambda a, w: OK_LEASE if a == "B" else refuse(STALE, a)
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A", "B"))
+    out = run(plan, fake)
+    assert "out of quota on re-probe" in out["accounts"]["A"]["retired"]
+    assert out["counts"]["DONE"] == 1 and out["waves"]["w1"]["account"] == "B"
+    assert fake.probes == ["A"]    # the quota-out probe is recorded so the broker refuses A for every runner
+    (row,) = timing_rows(plan, "lane_reprobe")
+    assert row["status"] == "QUOTA_OUT" and row["account_status"] == "COOLDOWN"
+
+
+@pytest.mark.parametrize("break_it", ["probe_rc", "no_weekly", "no_row", "verify_rc"])
+def test_failed_reprobe_retires_the_account_and_the_wave_goes_elsewhere(tmp_path, break_it):
+    fake = reprobe_fake()
+    fake.acquire = lambda a, w: OK_LEASE if a == "B" else refuse(STALE, a)   # only A's probe is stale
+    if break_it == "probe_rc":
+        fake.probe_rc = 1
+    elif break_it == "no_weekly":
+        fake.rows["A"]["weekly_remaining_pct"] = None
+    elif break_it == "no_row":
+        del fake.rows["A"]
+    else:
+        fake.verify_rc = 2
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A", "B"))
+    out = run(plan, fake)
+    assert out["accounts"]["A"]["retired"] and out["counts"]["DONE"] == 1 and out["waves"]["w1"]["account"] == "B"
+    (row,) = timing_rows(plan, "lane_reprobe")
+    assert row["status"] == "FAILED"
+
+
+def test_reprobe_login_block_stops_everything_and_probes_nothing(tmp_path):
+    fake = reprobe_fake()
+    fake.verify_rc = LR.EXIT_HALTED
+    plan = make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A", "B"))
+    out = run(plan, fake)
+    assert "PRODUCTION_HALT" in out["stop_reason"] and fake.probes == []
+    assert out["counts"]["DONE"] == 0 and out["counts"]["NOT_RUN"] == 2
+    assert all(r["status"] == "HALTED" for r in timing_rows(plan, "lane_reprobe"))
+
+
+def test_a_probe_the_broker_keeps_calling_stale_retires_the_account_after_max_reprobes(tmp_path):
+    fake = reprobe_fake()
+    fake.acquire = lambda a, w: refuse(STALE, a)   # never clears
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",), max_reprobes=2)
+    out = run(plan, fake)
+    assert fake.probes == ["A", "A"] and "still refused as stale after 2 re-probes" in out["accounts"]["A"]["retired"]
+    assert out["waves"]["w1"]["state"] == "NOT_RUN"
+
+
+def test_idle_account_is_reprobed_before_the_age_limit(tmp_path):
+    fake = reprobe_fake()
+    now = [1000.0]
+    fake.producer_rc = lambda a, w: now.__setitem__(0, now[0] + 200.0) or 0   # each wave takes 200 s of fake clock
+    plan = make_plan(tmp_path, [wave("w1"), wave("w2"), wave("w3")], accounts=("A",), reprobe_after_s=300)
+    out = LR.LaneRunner(plan, runner=fake, sleep=lambda s: None, base_env={}, clock=lambda: now[0]).run()
+    assert out["counts"]["DONE"] == 3
+    # w1: the broker calls A stale -> reactive probe at t=1000; w2 starts 200 s later (no probe); w3 starts 400 s after
+    # the probe (>= 300) -> a proactive probe before its acquire
+    assert seq(fake) == ["acquire", "verify", "accounts", "probe", "acquire", "acquire",
+                         "verify", "accounts", "probe", "acquire"]
+    reasons = [r["reason"] for r in timing_rows(plan, "lane_reprobe")]
+    assert len(reasons) == 2 and "re-probe requested" in reasons[0] and reasons[1].startswith("idle 400 s")
+
+
+@pytest.mark.parametrize("extra", [{"reprobe_after_s": 0}, {}])
+def test_proactive_reprobe_is_off_when_disabled_or_the_probe_age_is_unknown(tmp_path, extra):
+    fake = Fake()          # the broker admits at once: this runner never probed, so it has nothing to age
+    now = [1000.0]
+    fake.producer_rc = lambda a, w: now.__setitem__(0, now[0] + 99999.0) or 0
+    plan = make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",), **extra)
+    out = LR.LaneRunner(plan, runner=fake, sleep=lambda s: None, base_env={}, clock=lambda: now[0]).run()
+    assert out["counts"]["DONE"] == 2 and seq(fake) == ["acquire", "acquire"]
+    assert timing_rows(plan, "lane_reprobe") == []
+
+
+def test_proactive_reprobe_failure_requeues_the_wave_and_retires_the_account(tmp_path):
+    fake = reprobe_fake()
+    now = [1000.0]
+    fake.producer_rc = lambda a, w: now.__setitem__(0, now[0] + 400.0) or 0
+    n = {"probe": 0}
+
+    def flaky(argv, cwd, env, stdin_text, err_path):
+        if list(argv)[3:5] == ["broker", "probe"]:
+            n["probe"] += 1
+            fake.probe_rc = 0 if n["probe"] == 1 else 1   # the reactive probe works, the proactive one fails
+        return fake(argv, cwd, env, stdin_text, err_path)
+    plan = make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",), reprobe_after_s=300)
+    out = LR.LaneRunner(plan, runner=flaky, sleep=lambda s: None, base_env={}, clock=lambda: now[0]).run()
+    assert out["waves"]["w1"]["state"] == "DONE" and out["waves"]["w2"]["state"] == "NOT_RUN"   # nobody left for w2
+    assert out["accounts"]["A"]["retired"]
+    assert [r["status"] for r in timing_rows(plan, "lane_reprobe")] == ["OK", "FAILED"]

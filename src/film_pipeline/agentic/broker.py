@@ -46,7 +46,7 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -63,13 +63,20 @@ UNITS = ("credits", "VND", "USD", "muse_requests")
 JOB_KINDS = ("video", "stills")
 DEFAULT_SLOTS = {"flow": {"video": 1, "stills": 1}, "muse": {"video": 6, "stills": 4}}
 ADMIN_STATUSES = ("ACTIVE", "COOLDOWN_QUARANTINE", "NEEDS_LOGIN", "HALTED")
-SHOWN_STATES = ("FREE", "BUSY", "COOLDOWN", "NEEDS_LOGIN", "QUARANTINED", "HELD", "HALTED")
+SHOWN_STATES = ("FREE", "BUSY", "COOLDOWN", "QUOTA_OUT", "NEEDS_LOGIN", "QUARANTINED", "HELD", "HALTED")
 WARNING_KINDS = ("CAPTCHA", "VERIFICATION", "UNUSUAL_ACTIVITY", "ACCOUNT_WARNING")
 RELOGIN_INTERVAL_S = 2 * 3600.0
 RELOGIN_MAX_FAILURES = 2
 DEFAULT_PROBE_MAX_AGE_S = 6 * 3600.0
 DEFAULT_RESERVE_PCT = 10.0
-DEFAULT_DAILY_VIDEO_CAP = {"muse": 200.0}  # Muse: 200 video generations per account per day
+# No provider has a default daily video cap (Owner 2026-11-24): an account is out only when the provider itself says
+# so (Muse quota-out -> ``mark_quota_out``). A per-account ``daily_video_cap`` still applies when one is set.
+DEFAULT_DAILY_VIDEO_CAP: dict[str, float] = {}
+# Muse's quota-out is a rolling 24 h video limit, not a calendar day (seen 2026-11-24 12:53): a parked account is tried
+# again after a backoff that starts at 2 h and doubles per consecutive quota-out, capped at 24 h; only a successful
+# send clears the park (and the count).
+QUOTA_OUT_BACKOFF_S = 2 * 3600.0
+QUOTA_OUT_BACKOFF_MAX_S = 24 * 3600.0
 _PROCESS_HOLDER: tuple[int, str] | None = None
 
 
@@ -136,6 +143,17 @@ def _iso_now() -> str:
 def local_day(ts: float | None = None) -> str:
     """The local calendar date (the day a reservation counts against)."""
     return (date.today() if ts is None else datetime.fromtimestamp(ts).date()).isoformat()
+
+
+def next_local_midnight(ts: float | None = None) -> float:
+    """The epoch second of the next local midnight after ``ts`` (now when None)."""
+    day = date.today() if ts is None else datetime.fromtimestamp(ts).date()
+    return datetime.combine(day + timedelta(days=1), datetime.min.time()).timestamp()
+
+
+def quota_out_backoff_s(strikes: int) -> float:
+    """Park length after the ``strikes``-th consecutive quota-out: 2 h, 4 h, 8 h, 16 h, then 24 h."""
+    return min(QUOTA_OUT_BACKOFF_MAX_S, QUOTA_OUT_BACKOFF_S * 2.0 ** max(0, int(strikes) - 1))
 
 
 def _norm_cdp(endpoint: str) -> str:
@@ -444,10 +462,11 @@ class Broker:
     def _ensure_quota_columns(conn: sqlite3.Connection) -> None:
         """Additive columns, no schema bump: a probe may carry the gifted bonus-token percentage
         (``bonus_remaining_pct``) and an account may carry its own daily video cap (``daily_video_cap``; NULL = the
-        provider default). Both nullable. Kept at schema 5 on purpose: frozen runtime tags check the broker schema for
-        equality, and extra nullable columns do not change anything they read or write."""
+        provider default), and ``quota_out_until`` (epoch s: the provider reported quota-out, the account is parked until
+        then, NULL = not parked). All nullable. Kept at schema 5 on purpose: frozen runtime tags check the broker schema
+        for equality, and extra nullable columns do not change anything they read or write."""
         acols = {r["name"] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
-        for col in ("bonus_remaining_pct", "daily_video_cap"):
+        for col in ("bonus_remaining_pct", "daily_video_cap", "quota_out_until", "quota_out_strikes"):
             if col not in acols:
                 conn.execute(f"ALTER TABLE accounts ADD COLUMN {col} REAL")
 
@@ -658,6 +677,9 @@ class Broker:
             return f"{aid} is busy (lease {held['lease_key']} {held['state']})", False
         if acct["cooldown_until"] > ts:
             return f"{aid} cools down for {acct['cooldown_until'] - ts:.0f} s", False
+        if (acct["quota_out_until"] or 0.0) > ts:
+            return f"{aid} is out of quota until {datetime.fromtimestamp(float(acct['quota_out_until'])):%Y-%m-%d %H:%M} " \
+                   f"(the provider reported quota-out) [retry in {float(acct['quota_out_until']) - ts:.0f} s]", False
         slots = self._slots(acct).get(req.job_kind, 0)
         if len(req.children) > slots:
             return f"{aid} has {slots} {req.job_kind} slot(s); the batch has {len(req.children)}", False
@@ -1477,6 +1499,10 @@ class Broker:
                 conn.execute("UPDATE accounts SET credits = MAX(0.0, credits - ?), updated_at = ? WHERE account_id = ? "
                              "AND quota_mode = 'constant' AND quota_unit = ?",
                              (float(spent), _iso_now(), lease["account_id"], lease["unit"]))
+                # a send that succeeded after the quota-out park ended is the re-probe: clear the park and the count
+                conn.execute("UPDATE accounts SET quota_out_until = NULL, quota_out_strikes = NULL WHERE account_id = ? "
+                             "AND (quota_out_until IS NOT NULL OR quota_out_strikes IS NOT NULL) "
+                             "AND COALESCE(quota_out_until, 0.0) <= ?", (lease["account_id"], ts))
         self._settle_batch(conn, lease["lease_key"], ts, cooldown, note)
 
     def _settle_batch(self, conn: sqlite3.Connection, lease_key: str, ts: float, cooldown: float | None,
@@ -1583,6 +1609,30 @@ class Broker:
                                   cooldown=cooldown_s, note=note or "settled")
             self._settle_batch(conn, lease_key, ts, cooldown_s, note or "settled")
             return dict(conn.execute("SELECT * FROM leases WHERE lease_key = ?", (lease_key,)).fetchone())
+
+    # ---- provider quota-out ---------------------------------------------------------------------------------------
+    def mark_quota_out(self, account_id: str, *, reason: str = "", now: float | None = None) -> dict[str, Any]:
+        """The provider itself reported quota-out (Muse 429 / "account video limit for the last 24 hours reached"): park
+        ``account_id`` for a backoff (2 h, doubled per consecutive quota-out, capped at 24 h; the limit is a rolling
+        24 h window). Admission refuses it (``_account_refusal``) until the park ends, every other account keeps being
+        admitted; the first batch admitted after the park is the re-probe: a successful send clears the park and the
+        count (``_close_child``), another quota-out doubles the backoff. Idempotent while parked (a repeated intake of
+        the same job neither extends the park nor counts a second strike). No halt, no quarantine, no lease change: a
+        CAPTCHA or verification block is ``account_warning`` and stays a machine-wide halt."""
+        ts = float(time.time() if now is None else now)
+        with closing(self._connect()) as conn, self._tx(conn):
+            row = conn.execute("SELECT quota_out_until, quota_out_strikes FROM accounts WHERE account_id = ?",
+                               (account_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"unknown account {account_id!r}")
+            until, strikes = float(row["quota_out_until"] or 0.0), int(row["quota_out_strikes"] or 0)
+            if until <= ts:   # a new quota-out (the first, or the re-probe failed): back off longer each time
+                strikes += 1
+                until = ts + quota_out_backoff_s(strikes)
+                conn.execute("UPDATE accounts SET quota_out_until = ?, quota_out_strikes = ?, updated_at = ? "
+                             "WHERE account_id = ?", (until, strikes, _iso_now(), account_id))
+        return {"account_id": account_id, "quota_out_until": until, "strikes": strikes,
+                "backoff_s": quota_out_backoff_s(strikes), "reason": (reason or "").strip()[:200]}
 
     # ---- account warnings -----------------------------------------------------------------------------------------
     def account_warning(self, account_id: str, reason: str, *, kind: str = "ACCOUNT_WARNING",
@@ -1730,6 +1780,8 @@ class Broker:
             return "BUSY"
         if acct["cooldown_until"] > ts:
             return "COOLDOWN"
+        if (acct["quota_out_until"] or 0.0) > ts:
+            return "QUOTA_OUT"
         return "FREE"
 
     def accounts_view(self, *, now: float | None = None) -> list[dict[str, Any]]:
@@ -1763,6 +1815,8 @@ class Broker:
                 held = ""
                 if state == "HELD" and lease is not None:
                     held = lease["note"]
+                elif state == "QUOTA_OUT":
+                    held = f"provider quota-out, parked until {datetime.fromtimestamp(float(acct['quota_out_until'])):%Y-%m-%d %H:%M}"
                 elif state in ("QUARANTINED", "NEEDS_LOGIN", "HALTED"):
                     held = acct["quarantined_reason"] or (self._halt_reason() if state == "HALTED" else "")
                 out.append({"account": acct["account_id"], "label": acct["label"], "provider": acct["provider"],

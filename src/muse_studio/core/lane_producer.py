@@ -88,6 +88,11 @@ EXIT_NO_ACCOUNTS = 2
 EXIT_SESSION_CONFLICT = 3
 EXIT_HALTED = 4
 EXIT_INTEGRITY = 5
+# 6 = pool_runner MUSE_TASK_FAILED_EXIT_CODE (recover-result), 7 = EXIT_RUNTIME. 8: Muse itself reported quota-out for
+# this account (429 / "account video limit for the last 24 hours reached"): not a halt; AFP intake parks the account with
+# a backoff (2 h, growing; the limit is a rolling 24 h window). An upstream outage / 5xx never gets 8.
+EXIT_QUOTA_OUT = 8
+QUOTA_OUT_REASON = "QUOTAEXCEEDEDEXCEPTION"
 EXIT_RUNTIME = _runtime_bootstrap.EXIT_RUNTIME_REFUSED
 
 _SLOT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
@@ -1105,6 +1110,8 @@ def exit_code_for(res: Mapping[str, Any]) -> int:
         return EXIT_INTEGRITY
     if status == "BLOCKED_NO_ACCOUNTS":
         return EXIT_NO_ACCOUNTS
+    if status == "FAILED" and res.get("reason") == QUOTA_OUT_REASON:   # Muse's own quota-out, not a block
+        return EXIT_QUOTA_OUT
     return EXIT_INCOMPLETE
 
 

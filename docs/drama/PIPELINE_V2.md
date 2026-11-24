@@ -25,7 +25,7 @@ Owner order 2026-11-24: implement this first, then run it on the 2-min demo as b
 | V7 | Per-scene overlap: a scene's video jobs start as soon as its KFs pass V5, not after all KFs | wall time ≈ max(KF, video) instead of sum | `lane_runner` already supports per-wave `after` deps; benchmark declares one KF wave + one video wave per scene | in the run spec |
 | V8 | Endpoint-frame chaining for consecutive same-location+cast shots (proven 34.7 dB) | fewer KFs, steadier identity | exists only in the drama generate path (`film_pipeline/production/generate.py` end_frame), not in Muse lanes; needs serial order | deferred, not in this benchmark |
 | V9 | ASR on all shots (catch speech on silent shots) on GPU (faster-whisper, GTX 1650) | catches unwanted talking; faster | follow-up of qc-incremental (same files); ctranslate2 sees 1 CUDA device | next (V1 merged) |
-| V10 | KF layout-reference test: fixed character refs + (A) text only, (B) 2D top-down sketch, (C) 3D grey blockout; sketch never first image | pick the layout route by axis-correct rate | run inside the benchmark | running (p1-v2-bench, m5-m7) |
+| V10 | KF layout-reference test: fixed character refs + (A) text only, (B) 2D top-down sketch, (C) 3D grey blockout; sketch never first image | pick the layout route by axis-correct rate | C (3D blockout) wins: kf_check axis 3/4 and identity 3/4 (A 1/4), SFace C 0.61 > B 0.51; 12 KFs in 205 s; projects/p1_farmer_v2/V10_RESULT.md | done, C used for all two-person KFs |
 | V11 | Burned-in text (subtitle) OCR check (L66) | — | — | DROPPED by Owner 2026-11-24 ("Bỏ phụ đề không làm nhé") |
 
 ## Benchmark protocol (P1 2-min demo)

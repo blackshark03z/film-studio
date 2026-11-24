@@ -97,6 +97,7 @@ LANE_REFUSED_PRE_LEDGER_CODES = frozenset({
     "JOB_DIR_EXISTS_DIFFERENT"})
 LANE_REFUSED_BEFORE_LEDGER = "LANE_REFUSED_BEFORE_LEDGER"   # the decision reason of the narrow ledger-absent NOT_SENT
 EXIT_OK, EXIT_ATTENTION, EXIT_USAGE, EXIT_ERROR = 0, 1, 2, 3
+LANE_EXIT_QUOTA_OUT = 8   # muse_studio.core.lane_producer.EXIT_QUOTA_OUT: Muse reported quota-out, park the account
 STEP_OPEN = ("PENDING", "RUNNING", "FAILED")   # qc_state / ui_state values that still owe the step (s7.3)
 STEP_CLAIM_TTL_S = 3600.0                       # a RUNNING claim older than this belongs to a dead intake
 STEP_TIMEOUT_S = 1800.0
@@ -181,6 +182,9 @@ def read_lane_result(job_dir: Path, request: dict[str, Any]) -> tuple[dict[str, 
 _OUTPUT_EXTS = {"video": (".mp4",), "stills": (".png", ".jpg", ".jpeg", ".webp")}
 # kf_receipt.json is a batch receipt only in a stills batch: in a video batch it stays the receipt of a slot named "kf"
 _BATCH_RECEIPT_NAMES = {"video": ("batch_receipt.json",), "stills": ("batch_receipt.json", "kf_receipt.json")}
+# send metadata the Muse client writes into the batch dir (muse_studio.core.headless_muse_client.DISPATCH_RECEIPT_NAME:
+# account, zip names, submit time, chat URL for late-result recovery). Not take evidence: staged, never an unknown file.
+_DISPATCH_RECEIPT_NAME = "dispatch_receipt.json"
 _BATCH_GROUPS = ("shots", "failed_shots", "keyframes", "failed_keyframes")
 _FAILED_GROUPS = ("failed_shots", "failed_keyframes")
 
@@ -289,6 +293,8 @@ def discover(job_dir: Path, request: dict[str, Any]) -> Evidence:
                     foreign.append(("clip", path))
             elif name in batch_names:
                 ev.batch_receipts.append(path)
+            elif name == _DISPATCH_RECEIPT_NAME and "dispatch" not in slots:
+                continue   # send metadata, staged by ``stage``; never a slot or batch receipt
             elif name.endswith("_receipt.json"):
                 slot = name[: -len("_receipt.json")]
                 if slot in slots:
@@ -332,7 +338,7 @@ def stage(job_dir: Path, ev: Evidence, stage_roots: tuple[Path, Path]) -> dict[s
     files: list[Path] = [p for ps in ev.clips.values() for p in ps] + [p for ps in ev.slot_receipts.values() for p in ps] \
         + ev.batch_receipts
     for name in ("lane_result.json", "render_fingerprints.json", "integrity_failed.json", "unconfirmed_submissions.json",
-                 "unconfirmed_keyframes.json", "muse_halt.json"):
+                 "unconfirmed_keyframes.json", "muse_halt.json", _DISPATCH_RECEIPT_NAME):
         for base in (job_dir, ev.batch_dir):
             if (base / name).is_file() and not (base / name).is_symlink() and (base / name) not in files:
                 files.append(base / name)
@@ -1618,6 +1624,13 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
             post["halt_error"] = f"{type(exc).__name__}: {exc}"[:200]
     elif why:
         post["halt_set"] = True
+    if lane_exit_code == LANE_EXIT_QUOTA_OUT and job["account_id"]:
+        # Muse itself reported quota-out (not a block): park only this account for a backoff (2 h, growing; the limit is a
+        # rolling 24 h window); no halt. Idempotent while parked, so a retried intake re-marks harmlessly.
+        out = broker_api.quota_out(job["account_id"], f"Muse lane {job['job_dir']} ended with quota-out", db=broker_db)
+        post["quota_out_parked"] = bool(out.get("ok"))
+        if not out.get("ok"):
+            post["quota_out_error"] = f"{out.get('code')}: {str(out.get('reason'))[:160]}"
     pub = (lane or {}).get("halt_publication")
     if pub == HALT_PENDING_UNWRITTEN:
         # supervisor stop-all (s11 'Accepted residual'): the AFP halt above refuses new lane starts; stop the running ones
