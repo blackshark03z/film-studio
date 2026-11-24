@@ -713,8 +713,25 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "REQUEST_ID_MISMATCH"))
             continue
         if item.get("batch_id") != batch_id:
-            out.append(_child(slot, CUSTODY_AMBIGUOUS, "BATCH_ID_MISMATCH"))
-            continue
+            # D18: a slot receipt WITHOUT a batch_id is attributable when the batch receipt positively names this batch
+            # for the slot (already checked above: a batch item of another batch is a RECEIPT_CONFLICT). A different
+            # batch_id, or no batch receipt to vouch for it, stays a mismatch.
+            vouched = (item.get("batch_id") is None and bool(slot_items) and bool(batch_items)
+                       and batch_items[0].get("batch_id") == batch_id)
+            source = "batch_receipt"
+            if not vouched and item.get("batch_id") is None and slot_items:
+                # D18b: a FAILED slot is listed only in the batch receipt's failed_shots, never in its shots, so it has
+                # no batch item. The same rule as the exact check above vouches for it: that fail item names this slot's
+                # request AND this batch, and the slot receipt itself says failed (an "ok" slot receipt with a failed
+                # batch entry is a contradiction and stays held). A non-None foreign batch_id never reaches this.
+                failed_here = str(item.get("status") or "ok").lower() in _FAILED_STATUSES
+                vouched = failed_here and any(f.get("request_id") == slot["request_id"] and f.get("batch_id") == batch_id
+                                              for f in fail_items)
+                source = "batch_receipt_failed_shots"
+            if not vouched:
+                out.append(_child(slot, CUSTODY_AMBIGUOUS, "BATCH_ID_MISMATCH"))
+                continue
+            ev["batch_id_from"] = source
         if item.get("shot_id") not in (None, slot["shot_id"]):
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "SHOT_ID_MISMATCH"))
             continue
@@ -729,7 +746,7 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
         status = str(item.get("status") or "ok").lower()
         if status in _FAILED_STATUSES:
             reason = str(item.get("reason") or item.get("error") or status)[:200]
-            out.append(_child(slot, CUSTODY_FAILED, reason, {"failure": reason}))
+            out.append(_child(slot, CUSTODY_FAILED, reason, {**ev, "failure": reason}))
             continue
         if not paths:
             out.append(_child(slot, CUSTODY_AMBIGUOUS, "CLIP_MISSING"))

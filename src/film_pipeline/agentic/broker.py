@@ -40,6 +40,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import socket
 import sqlite3
 import time
@@ -58,10 +59,35 @@ SCHEMA_VERSION = 5
 DB_FILENAME = "lease_pool.sqlite3"
 UNCERTAIN = "QUARANTINED_PENDING_RECONCILE"
 _HELD = ("ACTIVE", UNCERTAIN)
-RECONCILE_ACTIONS = ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT")
+RECONCILE_ACTIONS = ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED")
 UNITS = ("credits", "VND", "USD", "muse_requests")
 JOB_KINDS = ("video", "stills")
 DEFAULT_SLOTS = {"flow": {"video": 1, "stills": 1}, "muse": {"video": 6, "stills": 4}}
+
+# D25: takes of ONE shot version made side by side in one round (each on its own account) are an explicit opt-in. A
+# parallel take names its shot version with a take qualifier (``<shot>:v<N>#t<take>``) and its child key ends with the
+# suffix below. Two unresolved children of one shot version conflict unless BOTH carry different qualifiers; a child
+# without a qualifier conflicts with every take of its shot version (the one-unresolved-send rule is unchanged for it).
+PARALLEL_TAKE_SUFFIX = "_par"
+TAKE_QUALIFIER = "#t"
+_TAKE_TAIL = re.compile(r"^(.*)#t(\d*)$", re.DOTALL)
+
+
+def is_parallel_take(child_key: Any) -> bool:
+    """True for a child key that opted in to a parallel take of its shot version (see ``PARALLEL_TAKE_SUFFIX``)."""
+    return isinstance(child_key, str) and len(child_key) > len(PARALLEL_TAKE_SUFFIX) and child_key.endswith(PARALLEL_TAKE_SUFFIX)
+
+
+def split_shot_key(shot_key: str) -> tuple[str, str]:
+    """``("<shot>:v<N>", "<take>")``; the take part is "" for an unqualified key."""
+    m = _TAKE_TAIL.match(str(shot_key))   # only a TRAILING '#t<digits>' qualifies; '#t' inside a shot id does not
+    return (m.group(1), m.group(2)) if m else (str(shot_key), "")
+
+
+def shot_keys_conflict(a: str, b: str) -> bool:
+    """Two shot keys name a conflicting send: the same shot version, unless both are qualified with different takes."""
+    (ba, ta), (bb, tb) = split_shot_key(a), split_shot_key(b)
+    return ba == bb and (not ta or not tb or ta == tb)
 ADMIN_STATUSES = ("ACTIVE", "COOLDOWN_QUARANTINE", "NEEDS_LOGIN", "HALTED")
 SHOWN_STATES = ("FREE", "BUSY", "COOLDOWN", "QUOTA_OUT", "NEEDS_LOGIN", "QUARANTINED", "HELD", "HALTED")
 WARNING_KINDS = ("CAPTCHA", "VERIFICATION", "UNUSUAL_ACTIVITY", "ACCOUNT_WARNING")
@@ -1023,7 +1049,7 @@ class Broker:
         takes = [c.take_id for c in req.children]
         if len(set(takes)) != len(takes):
             return "take ids must be unique in a batch"
-        shots = [c.shot_key for c in req.children]
+        shots = [split_shot_key(c.shot_key)[0] for c in req.children]   # a take qualifier does not make a second take of one version fit one batch
         if len(set(shots)) != len(shots):
             return "two takes of one shot version are never in one batch"
         if req.epoch is not None and not (req.account_id or "").strip():
@@ -1085,12 +1111,13 @@ class Broker:
             if legacy:
                 return refuse(legacy_code, legacy)
             film_key = req.film_key or req.film_id
-            for c in req.children:   # one unresolved send per film + shot version, on any lease or account
-                held = conn.execute(
-                    "SELECT c.lease_key, c.child_key, c.phase, c.outcome FROM lease_children c JOIN leases l "
-                    "ON l.lease_key = c.lease_key WHERE c.final = 0 AND c.film_key = ? AND (c.shot_key = ? OR "
-                    "(c.shot_key = '' AND l.generation_id || ':v' || l.shot_version = ?)) LIMIT 1",
-                    (film_key, c.shot_key, c.shot_key)).fetchone()
+            unresolved = conn.execute(
+                "SELECT c.lease_key, c.child_key, c.phase, c.outcome, CASE WHEN c.shot_key = '' THEN l.generation_id || "
+                "':v' || l.shot_version ELSE c.shot_key END AS eff_key FROM lease_children c JOIN leases l ON "
+                "l.lease_key = c.lease_key WHERE c.final = 0 AND c.film_key = ?", (film_key,)).fetchall()
+            for c in req.children:   # one unresolved send per film + shot version, on any lease or account (D25: unless
+                # both are explicitly qualified parallel takes of different take ids)
+                held = next((u for u in unresolved if shot_keys_conflict(u["eff_key"], c.shot_key)), None)
                 if held is not None:
                     return refuse("SHOT_VERSION_UNRESOLVED",
                                   f"shot version {c.shot_key} of {film_key} has an unresolved child ({held['child_key']} "

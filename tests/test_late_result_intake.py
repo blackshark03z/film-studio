@@ -62,7 +62,7 @@ def _frozen(w):
 
 
 def test_reconcile_actions_include_the_late_result_transition():
-    assert B.RECONCILE_ACTIONS == ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT")
+    assert B.RECONCILE_ACTIONS == ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED")
 
 
 def test_late_reconcile_registers_exact_results_and_settles_the_children_with_an_audit(tmp_path):
@@ -196,3 +196,112 @@ def test_late_reconcile_settles_nothing_when_a_register_is_refused_after_placeme
     again = intake(w, reconcile_late_result=True)
     assert again["ok"] and again["state"] == "REGISTERED", again
     assert all(w.child_row(i)["final"] == 1 for i in range(2))
+
+
+# ---- D27: a mixed batch (RESULTs + receipt-proven failures) -------------------------------------------------------------
+def _recover_mixed(w, failed=(1,), *, failed_receipt=True, failed_clip=False):
+    """An outage leaves some slots RESULT and others FAILED_TERMINAL (502/503 receipts, no clip)."""
+    n = len(w.slots)
+    zpath = w.batch_dir() / ZIP
+    with zipfile.ZipFile(zpath, "w") as z:
+        z.writestr("readme.txt", "late result")
+    custody = []
+    for i in range(n):
+        if i in failed:
+            if failed_clip:
+                w.write_clip(i)
+            if failed_receipt:
+                w.write_receipt(i, digest="0" * 64, status="failed")
+            custody.append("FAILED_TERMINAL")
+        else:
+            w.write_clip(i)
+            w.write_receipt(i)
+            custody.append("RESULT")
+    late = {"result_zip": ZIP, "result_zip_sha256": hashlib.sha256(zpath.read_bytes()).hexdigest(),
+            "chat_url_source": "operator", "unpack_verified": True}
+    w.write_lane_result([w.lane_child(i, c) for i, c in enumerate(custody)], simulate=False, late_result=late)
+
+
+def test_late_reconcile_accepts_a_mixed_batch_results_at_spend_failures_at_zero(tmp_path):
+    w = _gave_up_world(tmp_path, n=3)
+    _recover_mixed(w, failed=(1,))
+    out = intake(w, reconcile_late_result=True)
+    assert out["ok"], out
+    st = states(w)
+    assert st["shot_01"] == ("REGISTERED", "RESULT_EXACT_EVIDENCE_LATE")
+    assert st["shot_02"] == ("FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE_LATE")
+    assert st["shot_03"] == ("REGISTERED", "RESULT_EXACT_EVIDENCE_LATE")
+    assert take_files(w) == ["S1_v1_t1.mp4", "S3_v1_t1.mp4"]
+    assert w.store.find_job(w.job["job_key"])["broker_settled"] == 1
+    assert [r[0] for r in _audit_rows(w)] == [w.slot(0)["child_key"], w.slot(2)["child_key"]]
+    failed = _audit_rows(w, "RECONCILE_LATE_FAILED")
+    assert [r[0] for r in failed] == [w.slot(1)["child_key"]]
+    assert f"request_id={w.slot(1)['request_id']}" in failed[0][2] and "status=failed" in failed[0][2]
+    assert all(w.child_row(i)["final"] == 1 for i in range(3))
+
+
+def test_late_reconcile_keeps_the_job_held_when_a_failed_child_has_no_receipt(tmp_path):
+    w = _gave_up_world(tmp_path)
+    _recover_mixed(w, failed=(1,), failed_receipt=False)
+    out = _refused(w, reconcile_late_result=True)
+    assert {s for s, _r in states(w).values()} == {"AMBIGUOUS"}, out
+    assert _audit_rows(w, "RECONCILE_LATE_FAILED") == []
+
+
+def test_late_reconcile_refuses_a_failed_child_that_has_a_clip(tmp_path):
+    w = _gave_up_world(tmp_path)
+    _recover_mixed(w, failed=(1,), failed_clip=True)
+    out = _refused(w, reconcile_late_result=True)
+    assert {s for s, _r in states(w).values()} == {"AMBIGUOUS"}, out
+    assert _audit_rows(w, "RECONCILE_LATE_FAILED") == []
+
+
+def _failed_run(w, failed=(0,)):
+    """A lane that finished: some slots RESULT, the others FAILED_TERMINAL with their own failed receipt, no clip."""
+    n = len(w.slots)
+    assert w.check(*range(n))["go"]
+    attempts, custody = [], []
+    for i in range(n):
+        if i in failed:
+            w.write_receipt(i, digest="0" * 64, status="failed")
+            attempts.append(w.attempt(i))
+            custody.append("FAILED_TERMINAL")
+        else:
+            attempts.append(w.good_slot(i))
+            custody.append("RESULT")
+    w.write_ledger(attempts)
+    w.write_lane_result([w.lane_child(i, c) for i, c in enumerate(custody)])
+
+
+def test_normal_intake_settles_a_failed_receipt_child_at_zero_and_a_result_at_spend(tmp_path):
+    w = make_world(tmp_path, n=2)
+    _failed_run(w, failed=(0,))
+    out = intake(w)
+    assert out["post"].get("broker_settled") is True, out
+    assert states(w)["shot_01"] == ("FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE")
+    failed, ok = w.child_row(0), w.child_row(1)
+    assert (failed["final"], failed["spent"]) == (1, 0.0)
+    assert ok["final"] == 1 and ok["spent"] > 0
+    assert _audit_rows(w, "RECONCILE_LATE_FAILED") == []   # a normal settle needs no reconcile audit
+
+
+def test_normal_intake_failed_children_do_not_clear_a_quota_out_park(tmp_path):
+    w = make_world(tmp_path, n=1)
+    _failed_run(w, failed=(0,))
+    aid = w.store.find_job(w.job["job_key"])["account_id"]
+    out = intake(w, lane_exit_code=8)
+    assert out["post"].get("quota_out_parked") is True and out["post"].get("broker_settled") is True, out
+    assert w.child_row(0)["spent"] == 0.0
+    with sqlite3.connect(w.broker.db_path) as conn:
+        until, strikes = conn.execute("SELECT quota_out_until, quota_out_strikes FROM accounts WHERE account_id = ?",
+                                      (aid,)).fetchone()
+    assert until is not None and strikes == 1   # the park (and its strike count) survived the settle
+
+
+def test_late_reconcile_of_only_failed_children_settles_them_at_zero(tmp_path):
+    w = _gave_up_world(tmp_path)
+    _recover_mixed(w, failed=(0, 1))
+    out = intake(w, reconcile_late_result=True)
+    assert out["ok"], out
+    assert {s for s, _r in states(w).values()} == {"FAILED_TERMINAL"}
+    assert len(_audit_rows(w, "RECONCILE_LATE_FAILED")) == 2 and take_files(w) == []
