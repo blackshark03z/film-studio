@@ -1,3 +1,13 @@
+# 2026-11-24 13:30 — Owner added 5 Muse accounts; V4/V6 merged; benchmark started
+- Owner: "Đã thêm 5 tài khoản. Tiếp tục cải thiện các bottle neck, thử nghiệm phương án tạo shot như đã bàn, tối ưu
+  tốc độ và đảm bảo chất lượng". Studio UI: `.claude/launch.json` "muse-studio" (uvicorn app:app, port 8000).
+- Broker registered (Free plan, weekly 100 %, slots video 6 / stills 4, reserve 0, cap 100000): m5 acc_aecf92e2,
+  m6 acc_39d43480, m7 acc_af885766 -> P1 v2 benchmark; m8 acc_7b96073f, m9 acc_c336dd85 -> farmer25.
+  Register needs `PYTHONPATH=src python -m film_pipeline.cli accounts register|probe`.
+- producer-timing merged 98b39a26 (V4 substep rows, V6 KF downscale 1280x720 with receipt sha rewrite, original kept).
+- Executor p1-v2-bench (local_e1aec461, Opus high): Phase A V10 KF layout test (A text / B 2D sketch / C 3D blockout,
+  CH02, 4 setups), Phase B full v2 benchmark -> `projects/p1_farmer_v2/BENCHMARK.md`. Tell it when V1/V2/V5 merge.
+
 # 2026-11-24 13:00 — Owner: Muse cap = Muse's own quota-out only
 - Owner: "Khi nào muse báo hết quota thì lúc đó mới chạm 429". Our 200/day video cap (broker DEFAULT_DAILY_VIDEO_CAP)
   is not a Muse limit. Stopgap: accounts.daily_video_cap=100000 on the 4 Muse accounts in ~/.afp/lease_pool.sqlite3
