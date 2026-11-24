@@ -2,8 +2,11 @@
 Synthetic clips written to tmp_path only: no real film, no provider, no model download."""
 import cv2
 import numpy as np
+from PIL import Image
 
+from muse_studio.core import exposure as X
 from muse_studio.core import film_qc_engine as E
+from muse_studio.core.keyframe_composer import KeyframeComposer
 from muse_studio.core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
 from muse_studio.tests.test_v4_qc_engine import _build_textured_canvas, _encode_frames_with_audio
 
@@ -128,3 +131,40 @@ def test_off_centre_sign_and_texture_are_not_captions():
             cv2.rectangle(fence, (x, y), (x + 2, y + 8), (255, 255, 255), -1)
             cv2.rectangle(fence, (x + 3, y), (x + 4, y + 8), (5, 5, 5), -1)
     assert E.detect_caption_rows(fence) == []
+
+
+# ---- keyframe review: KF_EXPOSURE_LOW (lesson L68 part c) ---------------------------------------------------------------
+def _still(tmp_path, name, mean_full, w=1280, h=720):
+    """16:9 noise still around `mean_full` (full range) that passes every other keyframe check."""
+    rng = np.random.default_rng(7)
+    a = np.clip(rng.normal(mean_full, 28, (h, w)), 0, 255).astype(np.uint8)
+    p = tmp_path / name
+    Image.fromarray(np.stack([a, a, a], axis=-1)).save(p)
+    return p
+
+
+def test_dark_keyframe_warns_but_stays_ok(tmp_path):
+    ok, errs, m = KeyframeComposer.verify_keyframe_image(_still(tmp_path, "KF_S1.png", 40))
+    assert ok and errs == []                                   # a warning never rejects the still
+    assert m["luma_mean_limited"] < X.KF_EXPOSURE_LOW_Y
+    (w,) = m["warnings"]
+    assert w["code"] == "KF_EXPOSURE_LOW" and w["scope"] == "keyframe" and w["id"] == "KF_S1"
+    assert w["threshold"] == X.KF_EXPOSURE_LOW_Y and w["mean_y"] == m["luma_mean_limited"]
+
+
+def test_lit_keyframe_has_no_warning(tmp_path):
+    ok, errs, m = KeyframeComposer.verify_keyframe_image(_still(tmp_path, "KF_S2.png", 110))
+    assert ok and errs == [] and "warnings" not in m and m["luma_mean_limited"] > X.KF_EXPOSURE_LOW_Y
+
+
+def test_kf_threshold_is_the_take_mapping_and_matches_the_take_measure(tmp_path):
+    """64 sits just above the still that maps to take Y 60 (calibration: take = 0.94 * kf + 0.12 -> kf 63.7)."""
+    assert 0.94 * X.KF_EXPOSURE_LOW_Y + 0.12 >= X.EXPOSURE_LOW_Y - 0.5
+    p = _still(tmp_path, "KF_S3.png", 90)
+    _ok, _e, m = KeyframeComposer.verify_keyframe_image(p)
+    assert m["luma_mean_limited"] == X.mean_luma_limited(p)    # same measure as the take / master EXPOSURE_LOW
+
+
+def test_exposure_warning_code_default_unchanged():
+    assert X.exposure_warning(50.0, "take", "S1")["code"] == "EXPOSURE_LOW"
+    assert X.exposure_warning(70.0, "take", "S1") is None

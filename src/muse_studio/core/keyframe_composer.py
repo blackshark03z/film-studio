@@ -19,6 +19,7 @@ _DIM_LIGHT_RE = re.compile(
     r"\b(?:night|nighttime|dim|dimly|dark|low[- ]key|moonlit?|moonlight|candle(?:light)?|lamplight|dusk|twilight|gloom\w*)\b", re.I)
 
 try:
+    from . import exposure as exposure_mod
     from .batch_packager import BatchPackager, KeyframeItem
     from .staging import require_current_staging
     from .film_ledger_lock import write_design_bytes
@@ -30,6 +31,7 @@ try:
         SessionInvalidException,
     )
 except ImportError:
+    from core import exposure as exposure_mod
     from core.batch_packager import BatchPackager, KeyframeItem
     from core.staging import require_current_staging
     from core.film_ledger_lock import write_design_bytes
@@ -183,6 +185,13 @@ class KeyframeComposer:
                 mean_luma = float(stat.mean[0])
                 metrics["luma_mean"] = round(mean_luma, 2)
                 metrics["luma_stddev"] = round(stddev, 2)
+                # Lesson L68: a dark still makes a dark take (take Y ~ 0.94 * still Y). Warning only: never an error.
+                y_lim = round(exposure_mod.full_to_limited(mean_luma), 1)
+                metrics["luma_mean_limited"] = y_lim
+                kfw = exposure_mod.exposure_warning(
+                    y_lim, "keyframe", img_path.stem, exposure_mod.KF_EXPOSURE_LOW_Y, code="KF_EXPOSURE_LOW")
+                if kfw:
+                    metrics.setdefault("warnings", []).append(kfw)
 
                 if stddev < 5.0:
                     errors.append(f"FLAT_IMAGE: Ảnh phẳng/đơn sắc (stddev={stddev:.2f} < 5.0)")
@@ -750,12 +759,14 @@ class KeyframeComposer:
                 )
                 for kf_id, kinfo in res.get("keyframes", {}).items():
                     src_p = Path(kinfo["path"])
-                    ok, errs, _ = cls.verify_keyframe_image(src_p)
+                    ok, errs, kfm = cls.verify_keyframe_image(src_p)
                     if ok:
                         dest_p = dirs["keyframes"] / f"{kf_id}.png"
                         write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                         kf_index[kf_id] = str(dest_p)
                         report["keyframes_generated"].append(str(dest_p))
+                        for w in kfm.get("warnings", []):    # KF_EXPOSURE_LOW: a warning, the still is kept
+                            report.setdefault("warnings", []).append({**w, "id": kf_id})
                     else:
                         report["rejected"].append({"id": kf_id, "errors": errs})
 
