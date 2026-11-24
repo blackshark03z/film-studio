@@ -26,6 +26,7 @@ Owner order 2026-11-24: implement this first, then run it on the 2-min demo as b
 | V8 | Endpoint-frame chaining for consecutive same-location+cast shots (proven 34.7 dB) | fewer KFs, steadier identity | exists only in the drama generate path (`film_pipeline/production/generate.py` end_frame), not in Muse lanes; needs serial order | deferred, not in this benchmark |
 | V9 | ASR on all shots (catch speech on silent shots) on GPU (faster-whisper, GTX 1650) | catches unwanted talking; faster | follow-up of qc-incremental (same files); ctranslate2 sees 1 CUDA device | after V1 |
 | V10 | KF layout-reference test: fixed character refs + (A) text only, (B) 2D top-down sketch, (C) 3D grey blockout; sketch never first image | pick the layout route by axis-correct rate | run inside the benchmark | to run |
+| V11 | Burned-in text check (L66): OCR/text-region pass on the bottom third of every take; text found → QC_REJECT | stops takes like farmer25 S910 (baked subtitle, typo) passing QC at 96.32 | follow-up of qc-incremental with V9 (same QC files) | after V1 |
 
 ## Benchmark protocol (P1 2-min demo)
 
