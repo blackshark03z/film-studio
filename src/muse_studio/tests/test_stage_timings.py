@@ -118,3 +118,98 @@ def test_qc_audit_and_assemble_write_rows(tmp_path: Path, monkeypatch) -> None:
     assert [(r["stage"], r["status"], r["exit_code"]) for r in rows] == [("qc_audit", "OK", 0),
                                                                          ("assemble", "EXIT_1", 1)]
     json.dumps(rows)  # rows stay plain JSON
+
+
+# ---- V4: substeps of one lane producer run --------------------------------------------------------------------------
+def test_substep_is_a_noop_without_a_bound_sink(tmp_path: Path) -> None:
+    st.bind_substeps(None)
+    with st.substep("upload") as span:
+        span.set("OK")
+    ph = st.Phases()
+    ph.begin("x")
+    ph.end()
+    assert st.wrap_substep("y", lambda a: a + 1)(1) == 2
+    assert st.read_rows(tmp_path) == []
+
+
+def test_substep_rows_carry_sink_fields_and_status(tmp_path: Path) -> None:
+    st.bind_substeps(tmp_path, job_dir="j1", kind="stills", account="acc_x", lease_token="abc")
+    try:
+        with st.substep("upload"):
+            pass
+        with pytest.raises(ValueError):
+            with st.substep("verify"):
+                raise ValueError("bad")
+        assert st.wrap_substep("unpack", lambda: 7)() == 7
+    finally:
+        st.bind_substeps(None)
+    rows = st.read_rows(tmp_path)
+    assert [(r["stage"], r["status"]) for r in rows] == [("producer.upload", "OK"), ("producer.verify", "ERROR"),
+                                                         ("producer.unpack", "OK")]
+    assert all(r["job_dir"] == "j1" and r["kind"] == "stills" and r["account"] == "acc_x" for r in rows)
+    assert "abc" not in (tmp_path / st.TIMINGS_NAME).read_text(encoding="utf-8")
+
+
+def test_phases_write_back_to_back_rows_and_close_an_open_phase_as_error(tmp_path: Path) -> None:
+    st.bind_substeps(tmp_path, job_dir="j1")
+    try:
+        ph = st.Phases()
+        ph.begin("browser_start")
+        ph.begin("upload")
+        ph.end()
+        ph.begin("render_wait")
+        ph.end("ERROR")      # what the client's finally does after an exception
+        ph.end("ERROR")      # nothing open: no extra row
+    finally:
+        st.bind_substeps(None)
+    assert [(r["stage"], r["status"]) for r in st.read_rows(tmp_path)] == [
+        ("producer.browser_start", "OK"), ("producer.upload", "OK"), ("producer.render_wait", "ERROR")]
+
+
+def test_substep_sink_follows_asyncio_run_and_to_thread(tmp_path: Path) -> None:
+    import asyncio
+
+    async def work() -> None:
+        with st.substep("a"):
+            await asyncio.to_thread(st.wrap_substep("b", lambda: None))
+
+    st.bind_substeps(tmp_path, job_dir="j1")
+    try:
+        asyncio.run(work())
+    finally:
+        st.bind_substeps(None)
+    assert sorted(r["stage"] for r in st.read_rows(tmp_path)) == ["producer.a", "producer.b"]
+
+
+def test_run_lane_videos_binds_then_unbinds_the_sink(tmp_path: Path, monkeypatch) -> None:
+    seen = {}
+
+    def fake(engine, args, token):
+        lp._TRUSTED_JOB_DIR.set(Path(args.project_dir).resolve())
+        st.bind_substeps(Path(args.project_dir), job_dir="j1", kind="stills")
+        with st.substep("send"):
+            pass
+        seen["bound"] = st._SUBSTEP_SINK.get() is not None
+        return {"status": "PASSED", "children": []}, 0
+    monkeypatch.setattr(lp, "_run_lane_videos", fake)
+    lp.run_lane_videos(None, _lane_args(tmp_path), None)
+    assert seen["bound"] and st._SUBSTEP_SINK.get() is None
+    assert sorted(r["stage"] for r in st.read_rows(tmp_path / "jobs" / "j1")) == ["keyframes", "producer.send"]
+
+
+def test_timings_report_summarises_stages_and_substeps(tmp_path: Path) -> None:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "timings_report", Path(__file__).resolve().parents[3] / "tools" / "timings_report.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for secs in (1, 2, 3, 4, 10):
+        st.record(tmp_path, "lane_wait", 0.0, float(secs), "OK")
+    (tmp_path / "jobs" / "j1").mkdir(parents=True)
+    st.record(tmp_path / "jobs" / "j1", "producer.render_wait", 0.0, 70.0, "OK")
+    st.record(tmp_path / "jobs" / "j1", "videos", 0.0, 300.0, "COMPLETED")
+    stats = mod.summarize(mod.load_rows(tmp_path))
+    assert stats["lane_wait"] == {"n": 5, "total": 20.0, "median": 3.0, "p90": 10.0}
+    text = mod.report(tmp_path)
+    assert "render_wait" in text and "producer.render_wait" not in text and len(text.splitlines()) < 12
+    assert mod.report(tmp_path / "nothing").startswith("no timing rows")

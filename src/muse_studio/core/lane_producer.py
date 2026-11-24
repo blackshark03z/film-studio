@@ -532,6 +532,96 @@ def map_foreign_clips(slots: List[Mapping[str, Any]], clips: Mapping[str, List[P
     return out
 
 
+# V6: Muse normalises a first frame to 1280x720, so a larger still (~2048x1152) is dead weight on disk. The producer
+# downscales a still it received (Lanczos, PNG, 16:9 only) before classification. Set False to keep Muse's images as is.
+KEYFRAME_DOWNSCALE_ENABLED = True
+KEYFRAME_TARGET_SIZE = (1280, 720)
+_ASPECT_16_9_TOLERANCE = 0.01
+
+
+def _receipt_item_names(item: Mapping[str, Any], doc_stem: str) -> set:
+    """Names an item of a receipt file can be found under: output file stem, slot id, kf id, the file's own stem."""
+    names = {str(item[k]) for k in ("slot_id", "kf_id") if item.get(k)}
+    if item.get("output_file"):
+        names.add(Path(str(item["output_file"])).stem)
+    if not names:
+        names.add(doc_stem[:-len("_receipt")] if doc_stem.endswith("_receipt") else doc_stem)
+    return names
+
+
+def _receipt_items_for(doc: Any, doc_stem: str, stem: str) -> List[Dict[str, Any]]:
+    """The dicts of one parsed receipt document that carry a sha256 and name ``stem``."""
+    found: List[Dict[str, Any]] = []
+    if not isinstance(doc, dict):
+        return found
+    groups = [doc] if "sha256" in doc and not isinstance(doc.get("keyframes"), list) else []
+    for g in ("keyframes", "shots"):
+        groups += [i for i in _as_list(doc.get(g)) if isinstance(i, dict)]
+    for item in groups:
+        if item.get("sha256") and stem in _receipt_item_names(item, doc_stem):
+            found.append(item)
+    return found
+
+
+def downscale_keyframes(batch_dir: Path) -> Dict[str, Any]:
+    """Downscale each received still larger than ``KEYFRAME_TARGET_SIZE`` (PNG only, 16:9 only), then rewrite its sha256
+    in every receipt item that names it (the old value is kept as ``original_sha256``) so the receipt check of
+    ``classify_children`` and of intake still holds. Only an image whose bytes equal its receipt sha256 is touched; a
+    failure leaves that image as Muse sent it. Returns ``{"resized": [...], "errors": [...]}``; never raises."""
+    out: Dict[str, Any] = {"resized": [], "errors": []}
+    if not KEYFRAME_DOWNSCALE_ENABLED:
+        return out
+    try:
+        from PIL import Image
+        extract_dir = Path(batch_dir) / OUTPUT_FOLDER["stills"]
+        ok_list, excluded = BatchPackager.read_integrity_failed(Path(batch_dir))
+        if not ok_list or not extract_dir.is_dir():
+            return out
+        tw, th = KEYFRAME_TARGET_SIZE
+        for img in sorted(extract_dir.rglob("*.png")):
+            if img.name in excluded:
+                continue
+            tmp = img.with_name(f".{img.name}.tmp.{os.getpid()}")
+            try:
+                with Image.open(img) as im:
+                    w, h = im.size
+                    if (w <= tw and h <= th) or abs(w / h - 16 / 9) > (16 / 9) * _ASPECT_16_9_TOLERANCE:
+                        continue
+                    work = im if im.mode in ("RGB", "RGBA", "L", "LA") else im.convert(
+                        "RGBA" if "transparency" in im.info or "A" in im.getbands() else "RGB")
+                    work.resize((tw, th), Image.LANCZOS).save(tmp, format="PNG")
+                old_sha = sha256_file(img)
+                docs: List[Tuple[Path, Any, List[Dict[str, Any]]]] = []
+                for jf in sorted(extract_dir.rglob("*receipt*.json")):
+                    doc = _load_json(jf)
+                    items = _receipt_items_for(doc, jf.stem, img.stem)
+                    if items:
+                        docs.append((jf, doc, items))
+                matched = [i for _, _, items in docs for i in items]
+                if not matched or any(str(i["sha256"]).lower() != old_sha for i in matched):
+                    continue   # not proven to be what Muse's receipt describes: leave it alone
+                new_sha = sha256_file(tmp)
+                for _, _, items in docs:
+                    for i in items:
+                        i["original_sha256"] = i["sha256"]
+                        i["sha256"] = new_sha
+                        i["downscaled_from"] = f"{w}x{h}"
+                os.replace(tmp, img)
+                for jf, doc, _ in docs:
+                    write_json_durable(jf, doc)
+                out["resized"].append(img.name)
+            except Exception as exc:   # one bad image must not stop the batch or change its custody
+                out["errors"].append(f"{img.name}: {type(exc).__name__}: {str(exc)[:120]}")
+            finally:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    except Exception as exc:
+        out["errors"].append(f"{type(exc).__name__}: {str(exc)[:120]}")
+    return out
+
+
 def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id: str,
                       shots_by_id: Optional[Mapping[str, Any]] = None,
                       kind: str = "video") -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -1191,6 +1281,7 @@ def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str
     leaves no row). It never alters the result."""
     t0 = time.time()
     _TRUSTED_JOB_DIR.set(None)
+    stage_timings.bind_substeps(None)
     res: Dict[str, Any] = {}
     code: Optional[int] = None
     try:
@@ -1212,6 +1303,8 @@ def run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str
                     n=len(kids) if isinstance(kids, list) else None, exit_code=code)
         except Exception:  # timing is best-effort: it must never change a lane outcome
             pass
+        finally:
+            stage_timings.bind_substeps(None)
 
 
 def _run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[str, Any], int]:
@@ -1245,6 +1338,7 @@ def _run_lane_videos(engine: Any, args: Any, token: LeaseToken) -> Tuple[Dict[st
         slots = validate_lane_request(req, film_project=film, job_dir=job_dir, account_id=args.account)
         _TRUSTED_JOB_DIR.set(job_dir)
         want = LANE_SUBCOMMAND_KIND.get(getattr(args, "subcommand", None) or "videos")
+        stage_timings.bind_substeps(job_dir, job_dir=job_dir.name, kind=want, account=args.account)
         if req.get("kind") != want:
             raise LaneRefusal("LANE_KIND_MISMATCH", f"a kind={req.get('kind')!r} request needs the "
                               f"{LANE_KIND_SUBCOMMAND.get(req.get('kind'), '?')!r} subcommand")
