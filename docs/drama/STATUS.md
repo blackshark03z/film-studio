@@ -1,3 +1,14 @@
+# 2026-11-25 02:10 — D18b merged; m8 RELEASED with S522_t3 + S609_t4 registered
+- WS-C commit 8197ca5e (D18b): a failed slot receipt without batch_id is vouched when the batch receipt's failed_shots
+  has an exact item (request_id + batch_id; items without their own batch_id inherit the receipt's top-level one) and the
+  slot receipt says failed. Merged to main (merge commit below this entry).
+- m8 job 282f5e30684f: restored lane_result.json from lane_result.prev-20261124T183346Z.json (pre-D18b copy kept as
+  lane_result.preD18b-*.json), `pool_runner recover-result --discover` -> S522/S609 RESULT, S523/S602/S604/S605
+  FAILED_TERMINAL; `studio lane intake --reconcile-late-result` -> REGISTERED S522_t3, S609_t4, lease RELEASED, 2.0
+  credits. Alarm AFP_EVIDENCE_CONFLICT on lane_result.json is the expected one (file rewritten by recover-result).
+- All 9 Muse accounts free; farmer25 told. a47efd8404c3 S502/S509 stay unregistered extra candidates (lease settled by
+  hand before D27).
+
 # 2026-11-25 01:45 — WS-C merged (e3a511fe), runtime tag studio-rt-20261125-1; m8 held on new defect D18b
 - Merged claude/lane-custody-ws-c: D18 slot receipt without batch_id, D25 opt-in `--parallel-take`, D13 runner custody
   journal + resume, D14 resend max 2 (no resend into quota/CAPTCHA/verification), D20 quota-out flag, D21 disk floor,
