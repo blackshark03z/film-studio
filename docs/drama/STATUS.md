@@ -1,3 +1,10 @@
+# 2026-11-24 13:00 — Owner: Muse cap = Muse's own quota-out only
+- Owner: "Khi nào muse báo hết quota thì lúc đó mới chạm 429". Our 200/day video cap (broker DEFAULT_DAILY_VIDEO_CAP)
+  is not a Muse limit. Stopgap: accounts.daily_video_cap=100000 on the 4 Muse accounts in ~/.afp/lease_pool.sqlite3
+  (backup lease_pool.backup_20261124_cap.sqlite3). farmer25-run told to start A/B/C now (resends first).
+- Executor muse-quota-out (local_1b36c99f, Sonnet): drop the default cap, park an account until local midnight on a
+  real QuotaExceededException. V11 subtitle OCR check dropped by the Owner.
+
 # 2026-11-24 12:40 — Coordinator: pipeline v2 first, then the 2-min demo benchmark
 - Owner: "Không, hãy cập nhật phương án mới trước, sau đó áp dụng với demo 2 phút, vừa chạy benchmark vừa thử chất
   lượng". The farmer25 demo assembly was cancelled (message sent to farmer25-run).
