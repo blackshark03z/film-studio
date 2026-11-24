@@ -1,3 +1,13 @@
+# 2026-11-24 — Coordinator: Owner asked for a real demo + delegated the fix order
+- Owner: "Tiếp tục điều phối triển khai thử, bạn tự quyết định ... cần video demo thật để kiểm chứng chất lượng".
+- farmer25-run (local_d37dd8e2): assemble a 3-5 min contiguous block with all shots verified (normal path, no stills),
+  self-review at real speed, report MP4 + defect list. D waves keep running; A/B/C resume after 00:00.
+- qc-incremental (local_87b6d391, Opus high, own branch): per-candidate QC cache (clip sha + shot fields + engine
+  version), lock wait with backoff, measured pool; verdict-identical. Why: qc_audit 43 s -> 1464 s/run, 193 min.
+- hard-link-job-input (local_75d52e63, own branch): lane_jobs input copies -> hard links. Why: takes/jobs = 4.2 GB.
+- L59 runtime prune + LOW_DISK merged (ede051fa) and pushed.
+- Next: keyframe test (Muse char refs + 2D/3D layout ref, 3 variants on one scene) once an account has image quota.
+
 # 2026-11-24 12:20 — Coordinator: account D released to farmer25
 - A/B/C near the Muse 200/day video cap (174/195/198 at 12:15, reset 00:00 local); wave.sh has a daily-cap gate (rc=15).
 - Decision: D (acc_2d9dce62, 16/200 today) goes to farmer25, capped at 170 today; ~14 kept for a possible P1 S07 redo
