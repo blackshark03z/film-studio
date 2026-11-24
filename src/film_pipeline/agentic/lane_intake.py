@@ -136,6 +136,7 @@ class Decision:
     quarantine: list[tuple[Path, str]] = field(default_factory=list)   # (staged AFP copy, file name)
     alarms: list[tuple[str, str]] = field(default_factory=list)        # (code, detail)
     take_id: str = ""
+    pending_settle: str = ""       # reconcile only: the evidence for a broker settle-not-sent made after the all-or-nothing check
 
 
 @dataclass
@@ -535,6 +536,199 @@ class ReconcileRefused(Exception):
     """A reconcile run that is not all-or-nothing clean: raised before anything is written (the job stays held)."""
 
 
+def _never_acquired_why(job: dict[str, Any], request: dict[str, Any], broker_db: Path, job_dir: Path,
+                        muse_film: Path) -> str:
+    """Why a QUEUED / ADMITTED / BROKER_CHILD_MISSING job is NOT provably "never started" (``""`` = proven; fail closed).
+    No lane can run without a lease token, so: the broker database is readable and has NO child row (and no live lease)
+    for this job, the job dir holds nothing but the frozen batch_request.json, the batch dir holds no file,
+    no slot has a dispatch receipt or unresolved job-dir ledger entry, and the film ledger (absent, or readable) holds no
+    attempt of this batch. The caller has already checked that there is no lane_result.json."""
+    try:
+        if not Path(broker_db).is_file():
+            return f"broker database {broker_db} does not exist"
+        with closing(sqlite3.connect(f"file:{Path(broker_db).as_posix()}?mode=ro", uri=True, timeout=30.0)) as conn:
+            if int(conn.execute("PRAGMA user_version").fetchone()[0]) != BROKER_SCHEMA_VERSION:
+                return "broker database has another schema version"
+            keys = [str(s["child_key"]) for s in request["slots"]]
+            marks = ",".join("?" for _ in keys) or "''"
+            rows = conn.execute(f"SELECT final, outcome, note FROM lease_children WHERE lease_key = ? OR child_key IN "
+                                f"({marks})", (job["lease_key"], *keys)).fetchall()
+            # a replay of this very settlement (the broker committed, the job write did not) is not another history
+            if any(not (r[0] and r[1] == "NOT_SENT" and str(r[2]).startswith("SETTLED_NEVER_STARTED")) for r in rows):
+                return "the broker has a child row for this job (not 'never started'): use the normal intake"
+            lease = conn.execute("SELECT state FROM leases WHERE lease_key = ?", (job["lease_key"],)).fetchone()
+            if lease is not None and lease[0] != "RELEASED":
+                return f"the broker has a {lease[0]} lease for this job (not 'never acquired'): use the normal intake"
+    except (sqlite3.Error, OSError) as exc:
+        return f"broker database unreadable: {type(exc).__name__}"
+    try:   # the lane writes lane_result.json, BATCHES_V2/, logs and ledgers here: only the frozen request may exist
+        extra = [p.name for p in job_dir.iterdir() if p.name != "batch_request.json"] if job_dir.exists() else []
+    except OSError as exc:
+        return f"job dir unreadable: {type(exc).__name__}"
+    if extra:
+        return "the job dir holds more than batch_request.json: " + ", ".join(sorted(extra)[:4])
+    batch_dir = job_dir / "BATCHES_V2" / request["batch_id"]
+    if batch_dir.is_symlink() or (batch_dir.exists() and (not batch_dir.is_dir() or any(batch_dir.rglob("*")))):
+        return "the batch dir is not empty"
+    for slot in request["slots"]:
+        trace = _send_traces(job_dir, batch_dir, request, slot)
+        if trace:
+            return f"{slot['slot_id']}: {trace}"
+    try:
+        ledger = read_ledger(muse_film)
+    except LedgerAbsent:
+        return ""
+    except LedgerError as exc:
+        return f"film ledger unreadable: {str(exc)[:120]}"
+    for slot in request["slots"]:
+        if attempts_of_batch(ledger, request["batch_id"], slot["slot_id"]):
+            return f"{slot['slot_id']}: the film ledger holds an attempt"
+    return ""
+
+
+def _held_broker_child_missing(store: JobStore, job: dict[str, Any]) -> bool:
+    """An AMBIGUOUS job whose children are ALL held for BROKER_CHILD_MISSING (the intake found no broker row)."""
+    if job["state"] != "AMBIGUOUS":
+        return False
+    kids = store.children(job["job_key"])
+    return bool(kids) and all(k["state"] == "AMBIGUOUS" and k["reason"] == "BROKER_CHILD_MISSING" and not k["take_id"]
+                              for k in kids)
+
+
+def _never_started_fenced(store: JobStore, job: dict[str, Any], broker_db: Path) -> bool:
+    """True when the broker holds exactly the fence ``settle_never_started`` writes for this job: the lease RELEASED and
+    one final NOT_SENT row per child, each noted ``SETTLED_NEVER_STARTED``, and nothing else under the lease. That commit
+    precedes the job store's close, so after a crash between the two (or a lost job write) this is the proof the job
+    never started: the next intake, normal or reconcile, closes it NOT_SENT instead of holding it AMBIGUOUS."""
+    kids = store.children(job["job_key"])
+    if not kids:
+        return False
+    keys = {str(k["child_key"]) for k in kids}
+    from film_pipeline.production import leases as L
+    film_key = L.film_scope(job["film_id"], Path(job["film_root"]))   # the fence of ANOTHER film is not this job's proof
+    try:
+        if not Path(broker_db).is_file():
+            return False
+        with closing(sqlite3.connect(f"file:{Path(broker_db).as_posix()}?mode=ro", uri=True, timeout=30.0)) as conn:
+            if int(conn.execute("PRAGMA user_version").fetchone()[0]) != BROKER_SCHEMA_VERSION:
+                return False
+            lease = conn.execute("SELECT state, note, film_key FROM leases WHERE lease_key = ?",
+                                 (job["lease_key"],)).fetchone()
+            if lease is None or lease[0] != "RELEASED" or not str(lease[1] or "").startswith("NEVER_STARTED")                     or (lease[2] or "") != film_key:
+                return False
+            rows = conn.execute("SELECT child_key, final, outcome, note, film_key FROM lease_children WHERE lease_key = ?",
+                                (job["lease_key"],)).fetchall()
+    except (sqlite3.Error, OSError):
+        return False
+    return len(rows) == len(keys) and {str(r[0]) for r in rows} == keys and all(
+        r[1] and r[2] == "NOT_SENT" and str(r[3] or "").startswith("SETTLED_NEVER_STARTED")
+        and (r[4] or "") == film_key for r in rows)
+
+
+def _settle_never_started(store: JobStore, job: dict[str, Any], broker_db: Path) -> dict[str, Any] | None:
+    """``--reconcile-prepared`` on a job that provably never started (QUEUED with an empty dir, ADMITTED with only its
+    frozen batch_request.json, or an AMBIGUOUS BROKER_CHILD_MISSING one): settle every child NOT_SENT (no lease, no spend,
+    no file, so the shot version is free again). ``None`` = not proven and the job is an ADMITTED one with a lane
+    footprint (the caller carries on with the normal reconcile); a dict = the result (settled, or the refusal)."""
+    held = job["state"] == "AMBIGUOUS"
+    kids = store.children(job["job_key"])
+    job_dir = Path(job["job_dir_path"])
+    request = {"batch_id": job["job_dir"], "slots": [
+        {"slot_id": k["slot_id"], "child_key": k["child_key"], "shot_id": k["shot_id"], "shot_version": k["shot_version"],
+         "take_index": k["take_index"], "request_id": k["request_id"], "input_digest": k["input_digest"]} for k in kids]}
+    why = "" if kids else "the job has no children"
+    why = why or _never_acquired_why(job, request, broker_db, job_dir, Path(job["muse_film"]))
+    if why:
+        if held or job["state"] == "QUEUED":
+            return {"ok": False, "code": "RECONCILE_REFUSED", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False, "reason": ("not provably never started: " + why)[:400]}
+        return None
+    note = (f"{job['state']} job: the broker has no child row or live lease, the job dir holds only its frozen request "
+            f"and no ledger attempt exists: the lane never ran and nothing was sent")
+    # the fence where the send path looks: one broker transaction (RELEASED lease + final NOT_SENT row per child), BEFORE
+    # the job store closes: a later acquire / check of these children is refused, nothing is sendable under them
+    fence = broker_api.settle_never_started(
+        job["lease_key"], [{"child_key": s["child_key"], "take_id": "", "shot_key": f"{s['shot_id']}:v{s['shot_version']}"}
+                           for s in request["slots"]], f"lane intake {job['job_dir']}: {note}"[:280],
+        film_id=job["film_id"], film_root=job["film_root"], db=broker_db)
+    if not fence.get("ok"):
+        return {"ok": False, "code": "RECONCILE_REFUSED", "job_key": job["job_key"], "state": job["state"],
+                "changed": False, "reason": f"the broker refused to fence the never-started job: {fence.get('code')}: "
+                                            f"{str(fence.get('reason', ''))[:200]}"[:400]}
+    decisions = [Decision(slot=s, state="NOT_SENT", reason=ADMITTED_NEVER_ACQUIRED, fenced=True,
+                          evidence={"broker": "no child row, no live lease; fenced NOT_SENT in the broker",
+                                    "job_dir": "only batch_request.json", "was": job["state"]}) for s in request["slots"]]
+    _write_decisions(store, job, decisions, [(ADMITTED_NEVER_ACQUIRED, note)], None, job["lane_exit_code"],
+                     reopen=held, reopen_reason="BROKER_CHILD_MISSING")
+    fresh = store.find_job(job["job_key"]) or job
+    if fresh["state"] != "NOT_SENT":   # decided concurrently (or the write guard refused); the broker fence stands
+        return {"ok": False, "code": "RECONCILE_REFUSED", "job_key": job["job_key"], "state": fresh["state"],
+                "changed": fence.get("changed", True), "reason": "the job changed while it was being reconciled (the "
+                "broker fence is committed: re-run the reconcile)"}
+    project_events_safely(store, Path(job["film_root"]), job["film_id"])
+    return _result(fresh, store, changed=True, post={}, alarms=[{"code": ADMITTED_NEVER_ACQUIRED, "detail": note}])
+
+
+def _after_settle(reason: str, settled: list[str]) -> str:
+    """A failure after the broker settles committed: the job store is unchanged but the broker is not, say so."""
+    if not settled:
+        return reason
+    return (f"{reason}; ALREADY settled NOT_SENT in the broker: {', '.join(settled)} (the job is unchanged; re-run the "
+            f"reconcile)")
+
+
+def _demote(d: Decision, reason: str, **evidence: Any) -> None:
+    """Turn a tentative NOT_SENT decision back into a held AMBIGUOUS one (its broker settle was not made)."""
+    d.state, d.reason, d.fenced = "AMBIGUOUS", reason, False
+    d.ledger_status = d.ledger_reason = ""
+    d.pending_settle = ""
+    d.evidence.update(evidence)
+
+
+def _settle_pending(decisions: list[Decision], lease_key: str, broker_db: Path) -> tuple[list[str], list[str]]:
+    """Non-reconcile intake: the broker settle-not-sent of the children the lane proved unsent runs only when the WHOLE
+    batch is decided and none of its children is held AMBIGUOUS (a sibling that may have been sent means the batch is
+    not proven as a whole: settle nothing, hold those children for the audited reconcile). A refused settle holds that
+    child only. Returns ``(settled, demoted)``: the slot ids the broker closed NOT_SENT, and the children it demoted
+    (``slot:reason``)."""
+    pending = [d for d in decisions if d.pending_settle]
+    if not pending:
+        return [], []
+    if any(d.state == "AMBIGUOUS" for d in decisions):
+        for d in pending:
+            _demote(d, str(d.evidence.get("demote_reason") or "LANE_NOT_SENT_NOT_SETTLED"),
+                    batch="a sibling child is unresolved: nothing is settled before the whole batch is proven")
+        return [], [f"{d.slot['slot_id']}:{d.reason}" for d in pending]
+    demoted: list[str] = []
+    settled: list[str] = []
+    for n, d in enumerate(pending):
+        out = broker_api.settle_not_sent(d.slot["child_key"], d.pending_settle, lease_key=lease_key, db=broker_db)
+        if out.get("ok"):
+            d.pending_settle = ""
+            settled.append(d.slot["slot_id"])
+            continue
+        # the batch is no longer proven as a whole: this child AND every one not yet settled is held for the reconcile
+        # (children already settled stay NOT_SENT: the broker closed them, that is final)
+        _demote(d, "SETTLE_NOT_SENT_REFUSED", code=out.get("code"))
+        demoted.append(f"{d.slot['slot_id']}:{d.reason}")
+        for rest in pending[n + 1:]:
+            _demote(rest, str(rest.evidence.get("demote_reason") or "LANE_NOT_SENT_NOT_SETTLED"),
+                    batch=f"a sibling's settle was refused ({out.get('code')}): nothing more is settled")
+            demoted.append(f"{rest.slot['slot_id']}:{rest.reason}")
+        break
+    return settled, demoted
+
+
+def _reconcile_held(ctx: "Context", decisions: list[Decision]) -> list[str]:
+    """The children that stop a reconcile (empty = go ahead). A reconcile is all-or-nothing in one of two shapes: every
+    child an exact RESULT (REGISTERED), or - ``--reconcile-prepared`` only - every child proven NOT_SENT (the broker already
+    closed it NOT_SENT, or the lane proved it unsent before the Enter). A mix of the two, or any other state, holds."""
+    if ctx.reconcile_prepared and decisions and all(d.state == "NOT_SENT" for d in decisions):
+        return []
+    return [f"{d.slot['slot_id']}:{d.reason}" + (f" ({str(d.evidence['why'])[:120]})" if d.evidence.get("why") else "")
+            for d in decisions if d.state != "REGISTERED"]
+
+
 def _lane_refused_before_ledger(ctx: Context, lane_entry: dict[str, Any] | None, custody: Any, has_files: bool,
                                 bro: dict[str, Any]) -> str:
     """The refusal code when the film ledger is ABSENT because the lane refused the whole request before it ever wrote
@@ -560,6 +754,92 @@ def _lane_refused_before_ledger(ctx: Context, lane_entry: dict[str, Any] | None,
     if has_files:
         return ""
     return code
+
+
+LANE_NOT_SENT_SETTLED = "LANE_NOT_SENT_PROVEN_SETTLED"   # child reason: PREPARING + lane NOT_SENT_PROVEN + no send evidence
+ADMITTED_NEVER_ACQUIRED = "ADMITTED_NEVER_ACQUIRED"        # child reason: the job was admitted but no lease was ever taken
+
+
+def _job_ledger_entries(job_dir: Path) -> tuple[list[dict[str, Any]], str]:
+    """``(entries, problem)`` of the job-dir send ledger (``unconfirmed_submissions.json``); an absent ledger has no
+    entries, one that cannot be read (or is not a regular file) is a problem (fail closed)."""
+    path = job_dir / "unconfirmed_submissions.json"
+    if not path.exists() and not path.is_symlink():
+        return [], ""
+    if path.is_symlink() or not path.is_file():
+        return [], f"{path.name} is not a regular file"
+    try:
+        entries = _read_json(path)["entries"]
+        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            raise ValueError("entries")
+    except (OSError, ValueError, KeyError, TypeError):
+        return [], f"{path.name} is unreadable or invalid"
+    return entries, ""
+
+
+def _send_traces(job_dir: Path, batch_dir: Path, request: dict[str, Any], slot: dict[str, Any]) -> str:
+    """A trace of a possible send for this slot beyond the clips / receipts the evidence already counts (``""`` = none):
+    a dispatch receipt (the Muse client writes it once it has a submission to name), or a job-dir ledger entry for this
+    slot that is not RESOLVED / NOT_SENT (PENDING_SEND or UNCONFIRMED means the engine got as far as a send)."""
+    for base in (batch_dir, job_dir):
+        if os.path.lexists(base / _DISPATCH_RECEIPT_NAME):
+            return f"{_DISPATCH_RECEIPT_NAME} exists"
+    entries, problem = _job_ledger_entries(job_dir)
+    if problem:
+        return problem
+    for e in entries:
+        if e.get("batch_id") not in (None, request["batch_id"]) or e.get("slot_id") not in (None, slot["slot_id"]):
+            continue
+        if not (e.get("status") == "RESOLVED" and e.get("reason") == "NOT_SENT"):
+            return f"job-dir ledger entry is {e.get('status')}/{str(e.get('reason', ''))[:40]}, not RESOLVED/NOT_SENT"
+    return ""
+
+
+def _prepared_not_sent_why(ctx: "Context", slot: dict[str, Any], custody: Any, has_files: bool, bro: dict[str, Any],
+                           attempt: dict[str, Any] | None) -> str:
+    """Why a PREPARING broker child is NOT proven unsent (``""`` = proven; fail closed, every line must hold). The
+    shape: a quota-out or other refusal BEFORE the Enter, so the lane never took the pre-Enter check (the broker child
+    never left PREPARING, no ``CHECK_GO`` audit row) and left no clip, receipt, dispatch receipt, provider trace or
+    unresolved ledger entry. Nothing that might have been sent is ever settled here:
+      * the broker child is PREPARING, not final, and never passed the pre-Enter check (the only way to SUBMITTING);
+      * EVERY slot of the batch is NOT_SENT_PROVEN in the lane result (a batch is sent as one) and no slot carries a
+        late result or an ineligible mark;
+      * the lane's own gate report (if any) shows the check was not passed and no Enter was issued;
+      * no clip / receipt / batch entry / unknown or quarantined file, no dispatch receipt, no unresolved job-dir entry;
+      * the film-ledger attempt is the PENDING_SEND the lane published before the Enter (or already RESOLVED/NOT_SENT)."""
+    if not (bro["phase"] == "PREPARING" and not bro["final"]):
+        return "broker child is not PREPARING"
+    if bro.get("passed_check") is not False:
+        return "broker child passed (or may have passed) the pre-Enter check"
+    lane = ctx.lane
+    if not isinstance(lane, dict):
+        return "no lane result"
+    if custody != "NOT_SENT_PROVEN":
+        return "lane custody is not NOT_SENT_PROVEN"
+    for s in ctx.request["slots"]:
+        other = ctx.lane_children.get(s["slot_id"])
+        if not isinstance(other, dict) or other.get("custody") != "NOT_SENT_PROVEN":
+            return f"slot {s['slot_id']} is not NOT_SENT_PROVEN in the lane result (a batch is sent as one)"
+        if other.get(INELIGIBLE_KEY):
+            return f"slot {s['slot_id']} carries an ineligible mark"
+    if lane.get("late_result") is not None:
+        return "the lane result carries a late_result record"
+    gate = lane.get("broker")
+    if gate is not None and (not isinstance(gate, dict) or gate.get("enter_issued") is not False
+                             or gate.get("check_ok") is not False):
+        return "the lane's broker gate report does not show check not passed and no Enter issued"
+    ev = ctx.evidence
+    if has_files or ev.batch_receipts or ev.unknown or ev.failed_names or ev.failed_problem:
+        return "a clip, receipt or other evidence file exists for the batch"
+    if ctx.job_marks.get(slot["slot_id"]) or ctx.job_marks_problem:
+        return "the job-dir ledger carries a mark or cannot be read"
+    if attempt is None:
+        return "no film-ledger attempt"
+    if not (attempt.get("status") == "PENDING_SEND"
+            or (attempt.get("status") == "RESOLVED" and attempt.get("reason") == "NOT_SENT")):
+        return f"film-ledger attempt is {attempt.get('status')}, not PENDING_SEND"
+    trace = _send_traces(Path(ctx.job["job_dir_path"]), ev.batch_dir, ctx.request, slot)
+    return trace
 
 
 def _simulation_evidence(lane: Any, sidecars: list[Path]) -> str:
@@ -652,13 +932,21 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         # backlog R1 (a send made before the lane consulted the broker, D2): only a PREPARING child with an exact RESULT,
         # its files and a PENDING_SEND film-ledger attempt may continue into the normal evidence checks below; anything
         # else is refused (never settle-not-sent, never a FAILED_TERMINAL, never a closed or submitting child)
+        # The other shape it settles: a PREPARING child the lane proved NOT_SENT (quota-out / refusal before the Enter)
+        # that an older intake left held; it needs the full ``_prepared_not_sent_why`` proof and is settled NOT_SENT after
+        # the job-wide all-or-nothing check. A child the broker already closed NOT_SENT goes on to the normal branch.
         sim = _simulation_evidence(ctx.lane, [ctx.evidence.batch_dir / "render_fingerprints.json"])
-        why = ("broker child is not PREPARING" if not (bro["phase"] == "PREPARING" and not final) else
-               sim if sim else
-               "lane custody is not RESULT" if custody != "RESULT" else
-               "no clip or receipt on disk" if not has_files else
-               "no film-ledger attempt" if attempt is None else
-               "film-ledger attempt is not PENDING_SEND" if attempt.get("status") != "PENDING_SEND" else "")
+        if final and bro["outcome"] == "NOT_SENT":
+            why = ""
+        elif custody == "NOT_SENT_PROVEN" and bro["phase"] == "PREPARING" and not final:
+            why = sim or _prepared_not_sent_why(ctx, slot, custody, has_files, bro, attempt)
+        else:
+            why = ("broker child is not PREPARING" if not (bro["phase"] == "PREPARING" and not final) else
+                   sim if sim else
+                   "lane custody is not RESULT" if custody != "RESULT" else
+                   "no clip or receipt on disk" if not has_files else
+                   "no film-ledger attempt" if attempt is None else
+                   "film-ledger attempt is not PENDING_SEND" if attempt.get("status") != "PENDING_SEND" else "")
         if why:
             return ambiguous("RECONCILE_REFUSED", why=why)
         d.evidence["reconcile_prepared"] = True
@@ -704,19 +992,40 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     if ctx.ledger is None:
         return ambiguous("FILM_LEDGER_UNREADABLE_OR_INVALID", detail=ctx.ledger_problem)
     # -- never passed the pre-Enter check ------------------------------------------------------------------------------
+    if bro["phase"] == "PREPARING" and not final and custody == "NOT_SENT_PROVEN":
+        # quota-out / refusal before the Enter: the broker child never left PREPARING and everything agrees that nothing was
+        # sent -> settle it NOT_SENT (terminal, fenced, lease released, no cooldown) instead of holding it AMBIGUOUS
+        why = _prepared_not_sent_why(ctx, slot, custody, has_files, bro, attempt)
+        if not why:
+            proof = (f"lane intake {batch_id}: lane NOT_SENT_PROVEN ({str(lane_entry.get('reason', ''))[:60]}), broker child "
+                     f"PREPARING and never passed the pre-Enter check, no clip/receipt/dispatch/provider trace for {sid}")
+            d.evidence["not_sent_proof"] = proof
+
+            def not_sent() -> Decision:
+                d.state, d.reason, d.fenced = "NOT_SENT", LANE_NOT_SENT_SETTLED, True
+                d.ledger_status, d.ledger_reason = "RESOLVED", "NOT_SENT"
+                return d
+
+            if ctx.reconcile_prepared:   # all-or-nothing first: the broker settle happens once every child agrees
+                d.pending_settle = proof
+                return not_sent()
+            if not ctx.settle_not_sent:
+                return ambiguous("LANE_NOT_SENT_NOT_SETTLED")
+            d.pending_settle = proof   # settled by ``_settle_pending`` once the whole batch is decided (never per child)
+            d.evidence["demote_reason"] = "LANE_NOT_SENT_NOT_SETTLED"
+            return not_sent()
+        d.evidence["not_sent_unproven"] = why[:200]
     if bro["phase"] == "PREPARING" and not final and not ctx.reconcile_prepared:
         if lane_entry is not None or has_files or attempt is not None:
             return ambiguous("CHILD_PREPARING_WITH_EVIDENCE", lane=bool(lane_entry), files=has_files,
                              attempt=attempt is not None)
         if not ctx.settle_not_sent:
             return ambiguous("NO_ATTEMPT_NOT_SETTLED")
-        out = broker_api.settle_not_sent(
-            slot["child_key"], f"lane intake {batch_id}: no film-ledger attempt and no lane or receipt evidence for "
-                               f"{sid} (valid ledger read)", lease_key=ctx.job["lease_key"], db=ctx.broker_db)
-        if out.get("ok"):
-            d.state, d.reason, d.fenced = "NOT_SENT", "SETTLE_NOT_SENT_COMMITTED", True
-            return d
-        return ambiguous("SETTLE_NOT_SENT_REFUSED", code=out.get("code"))
+        d.pending_settle = (f"lane intake {batch_id}: no film-ledger attempt and no lane or receipt evidence for "
+                            f"{sid} (valid ledger read)")
+        d.evidence["demote_reason"] = "NO_ATTEMPT_NOT_SETTLED"
+        d.state, d.reason, d.fenced = "NOT_SENT", "SETTLE_NOT_SENT_COMMITTED", True
+        return d
     # -- possibly sent: only exact evidence can make it a RESULT or a proven failure -------------------------------------
     # a take outstanding while its shot was re-designed or removed is never registered or settled (contract s5, s10). The
     # mark is read from the lane child AND the job-dir ledger, so it holds even when lane_result.json is lost (custody None).
@@ -951,6 +1260,10 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     if job is None:
         return {"ok": False, "code": "NOT_FOUND", "reason": f"no job {ref!r}"}
     broker_db = Path(broker_db) if broker_db else default_db_path()
+    if (reconcile_prepared and (job["state"] in ("QUEUED", "ADMITTED") or _held_broker_child_missing(store, job)))             or (job["state"] == "ADMITTED" and not reconcile_late_result and _never_started_fenced(store, job, broker_db)):
+        out = _settle_never_started(store, job, broker_db)
+        if out is not None:
+            return out
     if job["state"] == "QUEUED":
         return {"ok": False, "code": "JOB_NOT_ADMITTED", "reason": f"{job['job_key']} has no batch_request.json yet "
                                                                  f"(prepare it again)"}
@@ -1054,13 +1367,32 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                   reconcile_late=reconcile_late_result)
     slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
     decisions = [decide_child(s, ctx) for s in slots]
+    settled: list[str] = []
     if reconciling:
-        held = [f"{d.slot['slot_id']}:{d.reason}" for d in decisions if d.state != "REGISTERED"]
-        if held:   # all-or-nothing, before any file moves or any write
+        held = _reconcile_held(ctx, decisions)
+        refused = "a reconcile settles a job only when every child is an exact RESULT or every child is proven NOT_SENT; held: " + ", ".join(held)[:300] if held else ""
+        if not held:   # every child agrees: only now the broker settle of the proven-unsent children (audited, idempotent)
+            failed = []
+            for d in decisions:
+                if d.pending_settle:
+                    out = broker_api.settle_not_sent(d.slot["child_key"], d.pending_settle, lease_key=job["lease_key"],
+                                                     db=broker_db)
+                    if out.get("ok"):
+                        settled.append(d.slot["slot_id"])
+                    else:
+                        failed.append(f"{d.slot['slot_id']}:{out.get('code')}")
+            if failed:
+                refused = "the broker refused to settle NOT_SENT (the child may have moved on): " + ", ".join(failed)
+                if settled:   # a partial run: earlier settles are committed (fenced, final); a re-run is idempotent
+                    refused += (f"; ALREADY settled NOT_SENT in the broker: {', '.join(settled)} (the job is unchanged; "
+                                f"re-run the reconcile)")
+        if refused:   # all-or-nothing for the job: no file moves, no job write
             for root in (stage_muse, stage_afp):
                 shutil.rmtree(root, ignore_errors=True)
             return {"ok": False, "code": "RECONCILE_REFUSED", "job_key": job["job_key"], "state": job["state"],
-                    "changed": False, "reason": "every child must be an exact RESULT; held: " + ", ".join(held)[:300]}
+                    "changed": bool(settled), "settled_not_sent": settled, "reason": refused[:400]}
+    else:
+        settled, _held = _settle_pending(decisions, job["lease_key"], broker_db)
     alarms: list[tuple[str, str]] = [("UNKNOWN_EVIDENCE", u) for u in ev.unknown] + \
         [("EVIDENCE_PROBLEM", p) for p in ev.problems]
     if lane is not None and "lease_token" in json.dumps(lane):
@@ -1076,14 +1408,15 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     except ReconcileRefused as exc:
         for root in (stage_muse, stage_afp):
             shutil.rmtree(root, ignore_errors=True)
-        return {"ok": False, "code": "RECONCILE_REFUSED", "reason": str(exc)[:300], "job_key": job["job_key"],
-                "state": job["state"], "changed": False}
+        return {"ok": False, "code": "RECONCILE_REFUSED", "reason": _after_settle(str(exc), settled)[:400],
+                "job_key": job["job_key"], "state": job["state"], "changed": bool(settled),
+                "settled_not_sent": settled}
     except WriterBusy as exc:
-        return {"ok": False, "code": "FILM_BUSY", "reason": str(exc), "job_key": job["job_key"],
-                "state": job["state"], "changed": False}
+        return {"ok": False, "code": "FILM_BUSY", "reason": _after_settle(str(exc), settled)[:400],
+                "job_key": job["job_key"], "state": job["state"], "changed": bool(settled), "settled_not_sent": settled}
     except TimeoutError as exc:
-        return {"ok": False, "code": "LEDGER_LOCK_BUSY", "reason": str(exc), "job_key": job["job_key"],
-                "state": job["state"], "changed": False}
+        return {"ok": False, "code": "LEDGER_LOCK_BUSY", "reason": _after_settle(str(exc), settled)[:400],
+                "job_key": job["job_key"], "state": job["state"], "changed": bool(settled), "settled_not_sent": settled}
     # -- C: post-commit (no lock) -------------------------------------------------------------------------------------
     fresh = store.find_job(job["job_key"]) or job
     post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, lane, decisions,
@@ -1174,9 +1507,10 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
     # 1b. the design as it is now (A6-H1): the check before the locks may be stale by the time they are ours
     _recheck_design(decisions, muse_film, design_checker)
     if ctx.reconciling:   # the locked re-reads may have downgraded a slot: a reconcile is all-or-nothing
-        held = [f"{d.slot['slot_id']}:{d.reason}" for d in decisions if d.state != "REGISTERED"]
+        held = _reconcile_held(ctx, decisions)
         if held:
-            raise ReconcileRefused("every child must be an exact RESULT; held under the locks: " + ", ".join(held))
+            raise ReconcileRefused("every child must be an exact RESULT (or all proven NOT_SENT); held under the locks: "
+                                   + ", ".join(held))
         # placement may not downgrade a child either: preflight every take destination before anything moves
         clash = [d.slot["slot_id"] for d in decisions if d.clip is not None
                  and (dst := afp_root / "takes" / _take_file_name(d.slot, d.clip.suffix)).exists()
@@ -1232,7 +1566,7 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
         alarms.append(("AFP_EVIDENCE_CONFLICT", c))
     if ctx.reconciling:   # a register refusal after placement: no ledger update, no settlement (the job stays held;
         # a re-run is idempotent: same bytes place again, register_take finds its own provider_job_id)
-        held = [f"{d.slot['slot_id']}:{d.reason}" for d in decisions if d.state != "REGISTERED"]
+        held = _reconcile_held(ctx, decisions)
         if held:
             raise ReconcileRefused("a child was downgraded while placing files: " + ", ".join(held))
     # 3. the ledger: update the attempts the lane published (never create one)
@@ -1298,13 +1632,13 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
     """``reopen`` (the audited reconcile): the job may be AMBIGUOUS and its children AMBIGUOUS-held for
     ``reopen_reason`` (CHILD_PREPARING_WITH_EVIDENCE, or LANE_CUSTODY_AMBIGUOUS for a late result) instead of
     ADMITTED/PENDING; ``broker_settled`` is reset so the post-commit settle runs."""
-    if reopen_reason not in ("CHILD_PREPARING_WITH_EVIDENCE", "LANE_CUSTODY_AMBIGUOUS"):
+    if reopen_reason not in ("CHILD_PREPARING_WITH_EVIDENCE", "LANE_CUSTODY_AMBIGUOUS", "BROKER_CHILD_MISSING"):
         raise ValueError(f"unknown reopen reason {reopen_reason!r}")
     states = [d.state for d in decisions]
     new_state = _aggregate(states)
     with store.transaction() as conn:
         cur = conn.execute("SELECT state FROM jobs WHERE job_key = ?", (job["job_key"],)).fetchone()
-        if cur is None or cur["state"] != ("AMBIGUOUS" if reopen else "ADMITTED"):   # decided concurrently: nothing to write
+        if cur is None or cur["state"] not in (("AMBIGUOUS",) if reopen else ("ADMITTED", "QUEUED")):   # decided concurrently
             return
         at = _now()
         child_guard = (f"state = 'AMBIGUOUS' AND reason = '{reopen_reason}' AND take_id = ''"

@@ -328,8 +328,8 @@ def normalize_spec(spec: Any) -> dict[str, Any]:
     if quality not in QUALITIES:
         raise SpecError("SPEC_INVALID", f"quality must be one of {QUALITIES}")
     lease_key = spec["lease_key"]
-    if not isinstance(lease_key, str) or not lease_key.strip():
-        raise SpecError("SPEC_INVALID", "lease_key must be a non-empty string")
+    if not isinstance(lease_key, str) or not lease_key.strip() or lease_key != lease_key.strip():
+        raise SpecError("SPEC_INVALID", "lease_key must be a non-empty string without leading or trailing whitespace")
     muse_tag = spec["muse_tag"]
     if not isinstance(muse_tag, str) or not muse_tag.strip():
         raise SpecError("SPEC_INVALID", "muse_tag must be a non-empty string")
@@ -355,8 +355,9 @@ def normalize_spec(spec: Any) -> dict[str, Any]:
                 raise SpecError("SPEC_INVALID", f"slots[{i}] needs {key!r}")
         slot_id = _name(raw["slot_id"], f"slots[{i}].slot_id")
         child_key = raw["child_key"]
-        if not isinstance(child_key, str) or not child_key.strip():
-            raise SpecError("SPEC_INVALID", f"slots[{i}].child_key must be a non-empty string")
+        if not isinstance(child_key, str) or not child_key.strip() or child_key != child_key.strip():
+            raise SpecError("SPEC_INVALID", f"slots[{i}].child_key must be a non-empty string without leading or "
+                                            f"trailing whitespace (keys are compared exactly)")
         shot_id = _name(raw["shot_id"], f"slots[{i}].shot_id")
         version = _int(raw["shot_version"], f"slots[{i}].shot_version")
         digest = raw["input_digest"]
@@ -584,6 +585,9 @@ def prepare_job(spec_raw: Any, *, store: JobStore | None = None) -> dict[str, An
             if existing["frozen_digest"] != digest:
                 return _refuse("JOB_DIGEST_CONFLICT", f"{job_key} exists with another frozen input digest "
                                                       f"({existing['state']}); a changed input needs a new wave/job")
+            if existing["state"] not in ("QUEUED", "ADMITTED"):   # closed (NOT_SENT / REGISTERED / FAILED) or held: never hand it to a lane
+                return _refuse("JOB_NOT_OPEN", f"{job_key} is {existing['state']}: it is closed or held and is not run again; "
+                                               f"a new attempt is a new wave with fresh child keys")
             if existing["state"] != "QUEUED":
                 return {"ok": True, "code": "OK", "reason": "", "created": False, **_summary(existing)}
             resume = True

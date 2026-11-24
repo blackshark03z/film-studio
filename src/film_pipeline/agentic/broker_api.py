@@ -340,11 +340,30 @@ def settle_not_sent(child_key: str, evidence: str, *, lease_key: str = "", lease
     naming it is CHILD_FENCED; a new attempt needs a fresh child key. A child past the check (SUBMITTING) is refused
     (``CHILD_PAST_ENTER``, ``possibly_sent`` True) and nothing changes; reconcile it with ``settle``. Already NOT_SENT:
     ok (``changed`` False). ``evidence`` (why it is known unsent) is required and audited; ``lease_key`` picks the
-    lease when the child key is not unique; a ``lease_token`` given must be the lease's."""
+    lease when the child key is not unique; a ``lease_token`` given must be the lease's. A lease or child key with
+    leading or trailing whitespace is refused (``USAGE``), never trimmed: keys are compared exactly."""
     if not (child_key or "").strip():
         return _no("USAGE", "settle-not-sent needs the child key (--child)")
-    out = _broker(db).settle_not_sent(child_key.strip(), evidence=evidence, lease_key=lease_key.strip() or None,
+    out = _broker(db).settle_not_sent(child_key, evidence=evidence, lease_key=lease_key or None,
                                       lease_token=lease_token or None)
+    if out["ok"]:
+        return _ok(**{k: v for k, v in out.items() if k not in ("ok", "code", "reason")})
+    return _no(out["code"], out["reason"], **{k: v for k, v in out.items() if k not in ("ok", "code", "reason")})
+
+
+@_guard
+def settle_never_started(lease_key: str, children: list[dict[str, Any]], evidence: str, *, film_id: str,
+                         film_root: str | Path, db: str | Path | None = None) -> dict[str, Any]:
+    """Close a prepared job that never reached the broker (no lease, no child row) as terminal NOT_SENT and FENCED, in
+    one transaction (``children``: ``[{"child_key", "take_id", "shot_key"}]``): a later admission naming any child is
+    refused (CHILD_FENCED / TAKE_REUSED) and nothing is sendable under the lease key. The film scope is the one
+    ``acquire`` uses (``<film_id>@<package of film_root>``). A live lease or any existing child row of the batch refuses
+    (``LEASE_LIVE`` / ``CHILD_EXISTS``); an exact replay is ok (``changed`` False)."""
+    from film_pipeline.production import leases as L
+    if not (lease_key or "").strip() or not children:
+        return _no("USAGE", "settle-never-started needs the lease key and the children")
+    out = _broker(db).settle_never_started(lease_key, [dict(c) for c in children],
+                                           film_key=L.film_scope(film_id, Path(film_root)), evidence=evidence)
     if out["ok"]:
         return _ok(**{k: v for k, v in out.items() if k not in ("ok", "code", "reason")})
     return _no(out["code"], out["reason"], **{k: v for k, v in out.items() if k not in ("ok", "code", "reason")})
