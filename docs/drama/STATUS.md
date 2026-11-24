@@ -1,3 +1,18 @@
+# 2026-11-25 07:00 — held-job cleanup; D29 to WS-C; farmer25 restage unblocked
+- D26-held jobs farmer25 vid11_s17b (4c9cfae82e2e) and vid11_s18b (dc2da40bdf76): all children
+  REQUEST_MODIFIED_OR_MISSING, but the request now passes sha/batch/_same_slot_set; lane_result COMPLETED 5 RESULT
+  (S508 S518 S522 S523 S613). Leases QUARANTINED_PENDING_RECONCILE (m6/m9 held), broker children SUBMITTING/AMBIGUOUS.
+  Plain intake changed=False. D29 to WS-C: `lane intake --reconcile-request-held` (audited reopen + broker settle).
+  Other REQUEST_MODIFIED_OR_MISSING jobs (vid2_b, vid8_a, p1 w01) are already RELEASED: out of scope.
+- a47efd8404c3 (vid6_a): late-result reconcile now refuses "broker child is final" (lease hand-settled before D27:
+  S502/S509 spent 1, S602/S604/S605/S609 failed spent 0). D29 addendum to WS-C: accept an already-final broker child
+  only when it agrees exactly with the decision (idempotent, no second settle).
+- Decision: farmer25 may compile the L69 restage with `--allow-wave-conflict` (S602/S609 are not in flight: lease
+  RELEASED, FAILED_TERMINAL HTTP 502/503, spent 0). Cost accepted: a47's S502/S509 stay extra candidates.
+- ab_b6 (0905af240ffe, tag -23): ADMITTED, never ran, no lease. Intake -> AMBIGUOUS/BROKER_CHILD_MISSING;
+  --reconcile-prepared refuses because child_key S604_v8_t1 also has a NOT_SENT row under vid2_a's lease (child_key
+  reused across projects farmer25 / farmer25_ab). Left held (no spend). Tag -23 pruned (1.7 GB); D: 9.4 GB.
+
 # 2026-11-25 06:15 — runtime tag studio-rt-20261125-3 (4ccffe40); D28 merged; next round L66/L68/L69
 - Merged D28 6d5d6c5a (prune renames all parts first; a locked part rolls back and keeps the tag whole) and WS-A
   694f0f46 (hard-cut fit keeps a tail trim). Lock-guard test fixed (2c06940a: WS-B D6 check inside the lock block was a
