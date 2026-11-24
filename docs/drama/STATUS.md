@@ -1,3 +1,18 @@
+# 2026-11-24 17:00 — Coordination for the face + darkness fixes (cheap, context-safe)
+Model: this Opus session only coordinates and reviews; each fix is one fresh Sonnet executor with a self-contained brief
+(own worktree + branch, no push/merge), so no executor needs this session's history and no two write the same file.
+- exposure-fix (local_9dece189, branch exposure-fix): master_assembler colour median keyed by day/night mood, exposure
+  floor (night >= ~75, day >= ~95 mean Y), EXPOSURE_LOW warn < 60, tests; then regrade the sample (0 sends) to a NEW
+  file `MASTER_OUTPUT/farmer25_sample_ch05_06_regrade_v2.mp4` + before/after contact sheet.
+- face-gate (local_cd3fb2c5, branch face-gate): SFace take gate in film_qc_engine (every 0.5 s vs anchor + keyframe,
+  < 0.45 -> FACE_IDENTITY_DRIFT reject or trim hint, NOT_RUN explicit), lead threshold ~0.50 in kf_check, QC version
+  bump, tests, read-only validation on the sample takes -> `_investigation/face_gate_check.csv`.
+- farmer25-run (local_d37dd8e2): A/B lead anchor as video extra_refs on S602/S604/S605, 6 Muse sends on runtime -23,
+  measured with face_drift.py -> `_investigation/ab_extra_refs.csv`. Full run still ON HOLD.
+- Next (coordinator): review + merge both branches, new runtime tag; farmer25-run re-keys S504/510/518/520/610/611/613/
+  614 and resends ~14 shots (+S508/S521-S523) with the A/B winner; re-assemble with the new grade; redone sample to the
+  Owner; then handoff + fresh coordinator session.
+
 # 2026-11-24 16:40 — COORDINATOR HANDOFF: farmer25 face + darkness root causes; cleanup
 Goal now: fix the two Owner complaints on the farmer25 sample in the pipeline stage that missed them, regrade/redo the
 sample, show it to the Owner. farmer25 full run stays ON HOLD until the Owner approves the redone sample.
