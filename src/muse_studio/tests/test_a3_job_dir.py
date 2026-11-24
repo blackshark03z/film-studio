@@ -322,3 +322,36 @@ def test_cli_refusal_exit_code_and_json(tmp_path, proj, capsys):
     rc = cli.main(["job-dir", str(proj), str(_req_file(tmp_path, req))])
     out = json.loads(capsys.readouterr().out)
     assert rc == 1 and out == {"ok": False, "code": "STALE_INPUT", "reason": out["reason"]}
+
+
+def test_a_job_dir_assets_are_hard_links_of_their_sources(tmp_path, proj):
+    jd.build_job_dir(proj, _req_file(tmp_path, _request(proj)))
+    job = proj / "jobs" / BATCH_ID
+    frozen = sorted((job / "assets" / "keyframes").iterdir())
+    assert frozen
+    for f in frozen:
+        src = next(p for p in (proj / "assets" / "keyframes").iterdir() if f.name.endswith("_" + p.name))
+        assert os.path.samefile(f, src) and f.read_bytes() == src.read_bytes()   # one copy on disk
+
+    # an atomic replace of a source (new inode) leaves the frozen bytes alone
+    plate = proj / "assets" / "keyframes" / "plate.png"
+    new = plate.with_name(".plate.tmp")
+    new.write_bytes(b"plate-v2")
+    os.replace(new, plate)
+    kept = next(f for f in frozen if f.name.endswith("_plate.png"))
+    assert kept.read_bytes() == b"plate-bytes" and plate.read_bytes() == b"plate-v2"
+
+
+def test_a_job_dir_falls_back_to_copies_when_os_link_raises(tmp_path, proj, monkeypatch):
+    def boom(*_a, **_k):
+        raise OSError(18, "cross-device link")
+
+    monkeypatch.setattr(jd.os, "link", boom)
+    req = _req_file(tmp_path, _request(proj))
+    out = jd.build_job_dir(proj, req)
+    assert out["status"] == "created"
+    job = proj / "jobs" / BATCH_ID
+    frozen = sorted((job / "assets" / "keyframes").iterdir())
+    assert frozen and not any(os.path.samefile(f, p) for f in frozen
+                              for p in (proj / "assets" / "keyframes").iterdir())
+    assert [p.name for p in (job / "assets" / "keyframes").iterdir()] == [f.name for f in frozen]  # no temp file left
