@@ -1039,7 +1039,7 @@ def _face_gate_inputs(pdir: Path) -> Tuple[Optional[str], List[Dict[str, Any]], 
     """(lead character id, characters, not-run reason) of the project for the take identity gate. The reason is set
     when the characters cannot be read: every shot with a character then carries an explicit NOT_RUN gate."""
     try:
-        from film_pipeline.agentic import face_identity
+        from studio_face import face_identity
         lead, chars, _shots = face_identity.lead_for_project(pdir)
     except Exception as exc:  # noqa: BLE001 - the gate is then NOT_RUN per shot, the audit goes on
         return None, [], f"FACE_GATE_SETUP_ERROR: {type(exc).__name__}: {exc}"[:200]
@@ -1063,7 +1063,7 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
     if setup_error:
         return not_run(setup_error)
     try:
-        from film_pipeline.agentic import face_identity
+        from studio_face import face_identity
         ctx = face_identity.build_context(shot, chars, face_identity.anchors_dir_for(shot, pdir), lead=lead)
     except Exception as exc:  # noqa: BLE001
         return not_run(f"FACE_GATE_CONTEXT_ERROR: {type(exc).__name__}: {exc}")

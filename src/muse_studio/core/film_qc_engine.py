@@ -1544,7 +1544,7 @@ class FilmQCEngine:
         face_gate_res: Optional[Dict[str, Any]] = None
         if isinstance(face_gate_ctx, dict):
             try:
-                from film_pipeline.agentic import face_identity as _fid
+                from studio_face import face_identity as _fid
                 face_gate_res = _fid.run_gate(clip_path, face_gate_ctx)
             except Exception as fe:   # recorded, never a silent PASS
                 face_gate_res = {"status": "NOT_RUN", "reason": f"GATE_ERROR: {type(fe).__name__}: {fe}"[:200]}
@@ -1717,7 +1717,7 @@ class FilmQCEngine:
                 # only the kept window [trim_in, trim_out) is judged: a drift that starts at/after trim_out is a trim hint,
                 # drift in a discarded prefix is ignored
                 try:
-                    from film_pipeline.agentic import face_identity as _fid
+                    from studio_face import face_identity as _fid
                     face_gate_res = _fid.rejudge(face_gate_res, needed_s=float(trim_out), from_s=float(trim_in))
                 except Exception as fe:
                     face_gate_res = {"status": "NOT_RUN", "reason": f"GATE_ERROR: {type(fe).__name__}: {fe}"[:200]}
@@ -1726,7 +1726,7 @@ class FilmQCEngine:
                 # explicit, never a PASS by omission
                 warnings.append(f"FACE_GATE_NOT_RUN: {face_gate_res.get('reason') or 'unknown'}")
             if face_gate_res.get("status") == "REJECT":
-                from film_pipeline.agentic import face_identity as _fid
+                from studio_face import face_identity as _fid
                 defects.append(_fid.defect_message(face_gate_res))
             elif face_gate_res.get("suggested_trim_out_s") is not None:
                 suggested = float(face_gate_res["suggested_trim_out_s"])

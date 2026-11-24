@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from film_pipeline.agentic import face_identity as FI
-from film_pipeline.drama import autoqc
+from studio_face import backend
+from studio_face import face_identity as FI
 from muse_studio.core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
 from muse_studio.tests.test_v4_qc_engine import _make_panning_or_steady_clip
 
@@ -131,9 +131,9 @@ def test_run_gate_not_run_paths(tmp_path, monkeypatch):
     assert FI.run_gate(clip, None)["status"] == "NOT_RUN"
     assert FI.run_gate(clip, {"anchors": {}})["status"] == "NOT_APPLICABLE"
     ctx = {"anchors": {"CHAR_ANDRE": [[str(tmp_path / "a.png"), "x"]]}, "keyframe": None, "lead": "CHAR_ANDRE"}
-    monkeypatch.setattr(autoqc, "models_available", lambda: False)
+    monkeypatch.setattr(backend, "models_available", lambda: False)
     assert FI.run_gate(clip, ctx)["reason"] == "MODELS_MISSING"
-    monkeypatch.setattr(autoqc, "models_available", lambda: True)
+    monkeypatch.setattr(backend, "models_available", lambda: True)
     monkeypatch.setattr(FI, "reference_embeddings_from_paths", lambda paths: {})
     assert FI.run_gate(clip, ctx)["reason"] == "NO_ANCHOR_FACE"
     monkeypatch.setattr(FI, "reference_embeddings_from_paths", lambda paths: {"CHAR_ANDRE": [ANCHOR]})
@@ -274,7 +274,7 @@ def test_f2_drifting_lead_is_not_handed_to_another_character():
 def test_f3_unprepared_gate_is_recorded_as_not_run(tmp_path, monkeypatch, steady_clip):
     import sys
 
-    import film_pipeline.agentic as agentic_pkg
+    import studio_face as face_pkg
     from muse_studio import cli
     shot = {"shot_id": "S1", "characters_present": ["CHAR_ANDRE"]}
     lead, chars, why = cli._face_gate_inputs(tmp_path)                    # no story bible at all
@@ -291,8 +291,8 @@ def test_f3_unprepared_gate_is_recorded_as_not_run(tmp_path, monkeypatch, steady
         ctxerr = cli._with_face_gate(shot, tmp_path, [{"id": "CHAR_ANDRE"}], "CHAR_ANDRE")
         assert ctxerr["face_gate"]["not_run"].startswith("FACE_GATE_CONTEXT_ERROR: OSError: disk")
     with monkeypatch.context() as m:                                       # face_identity cannot be imported
-        m.setitem(sys.modules, "film_pipeline.agentic.face_identity", None)
-        m.delattr(agentic_pkg, "face_identity")
+        m.setitem(sys.modules, "studio_face.face_identity", None)
+        m.delattr(face_pkg, "face_identity")
         noimp = cli._with_face_gate(shot, tmp_path, [{"id": "CHAR_ANDRE"}], "CHAR_ANDRE")
         assert noimp["face_gate"]["not_run"].startswith("FACE_GATE_CONTEXT_ERROR")
     assert FI.run_gate(tmp_path / "c.mp4", blocked["face_gate"])["status"] == "NOT_RUN"
@@ -374,8 +374,8 @@ def test_f7_detector_calls_are_serialised(monkeypatch):
             return None, None
 
     det = SlowDetector()
-    monkeypatch.setattr(autoqc, "_detector", lambda: det)
-    threads = [threading.Thread(target=lambda: [autoqc.detect_faces(Frame()) for _ in range(5)]) for _ in range(6)]
+    monkeypatch.setattr(backend, "_detector", lambda: det)
+    threads = [threading.Thread(target=lambda: [backend.detect_faces(Frame()) for _ in range(5)]) for _ in range(6)]
     for th in threads:
         th.start()
     for th in threads:

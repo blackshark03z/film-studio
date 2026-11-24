@@ -83,7 +83,7 @@ MANIFEST_HASH_SUFFIX = ".runtime_manifest.sha256"
 DEFAULT_KEEP_TAGS = 2   # L59: runtime tags kept on disk (newest N) besides any tag a QUEUED/ADMITTED job still names
 JOBS_DB_FILENAME = "studio_jobs.sqlite3"
 TAG_RE = re.compile(r"^studio-rt-[A-Za-z0-9][A-Za-z0-9.]*(-[A-Za-z0-9.]+)*$")
-_OUR_TOP_LEVEL = ("film_studio", "film_pipeline", "muse_studio")
+_OUR_TOP_LEVEL = ("film_studio", "film_pipeline", "muse_studio", "studio_face")
 _OUR_DIST_NAMES = ("film-studio", "film-pipeline", "muse-studio")
 _BROWSER_EXE_NAMES = ("chrome-headless-shell.exe", "chrome.exe", "chrome-headless-shell", "chrome")
 # Names that must never exist in a runtime tree (the data side lives in MUSE_DATA_DIR).
