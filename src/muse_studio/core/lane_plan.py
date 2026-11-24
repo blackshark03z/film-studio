@@ -21,14 +21,14 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 try:
     from .design_check import WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint, resolve_paths
-    from . import kf_staging
+    from . import kf_face_check, kf_staging
     from .design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from .film_ledger_lock import film_ledger_lock
     from .keyframe_composer import KeyframeComposer
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.design_check import (WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint,
                                    resolve_paths)
-    from core import kf_staging
+    from core import kf_face_check, kf_staging
     from core.design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from core.film_ledger_lock import film_ledger_lock
     from core.keyframe_composer import KeyframeComposer
@@ -206,7 +206,7 @@ def _abs_shot(item: Dict[str, Any], project: Path) -> Dict[str, Any]:
 def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_id: str, account_id: str,
          lease_key: str, epoch: int, muse_tag: str, quality: str = "max", shot_version: int = 1,
          take_index: int = 1, corrections: Optional[Mapping[str, str]] = None,
-         parallel: bool = False) -> Dict[str, Any]:
+         parallel: bool = False, strict_face: bool = False) -> Dict[str, Any]:
     """The ``afp-film lane prepare`` spec for ``ids`` plus the broker ``--child`` arguments. Stills: design still ids
     (``design_stills.json``); video: manifest shot ids with an existing first frame. A missing reference image is
     refused here, because the fingerprint silently drops it and the take would be made without it. ``corrections``
@@ -214,7 +214,12 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
     fingerprint. ``parallel`` (D25, opt-in) marks this wave as one of several takes of the same shot version made in
     one round on different accounts: its child key ends with ``PARALLEL_TAKE_SUFFIX`` and its broker shot key carries the
     take (``<shot>:v<N>#t<take>``), so a sibling parallel take (different ``take_index``) is not refused as an unresolved
-    send of the same shot version. Without it nothing changes."""
+    send of the same shot version. Without it nothing changes.
+
+    Video only (L69b): each lead shot's first frame is measured with the take face gate's detector and thresholds
+    (``kf_face_check``); the result carries ``face_warnings`` (``KF_LEAD_FACE_WEAK`` findings) and ``face_check`` (the
+    summary). ``strict_face`` (opt-in) refuses the spec with ``KF_LEAD_FACE_WEAK`` instead, and also when the check
+    could not run (no models): never a silent pass."""
     project = Path(project).resolve()
     ids = [i for i in ids if i]
     if not ids:
@@ -279,7 +284,31 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
     out = {"film_root": str(Path(film_root).resolve()), "muse_film": str(project), "wave_id": wave_id, "kind": kind,
            "account_id": account_id, "lease_key": lease_key, "epoch": int(epoch), "muse_tag": muse_tag,
            "quality": quality, "slots": slots}
-    return {"ok": True, "spec": out, "broker_children": children}
+    result: Dict[str, Any] = {"ok": True, "spec": out, "broker_children": children}
+    if kind == "video":
+        findings, summary = _face_check(project, shots, ids, strict_face)
+        if strict_face:
+            hard = [f for f in findings if f.get("severity") == "HARD"]
+            if hard:
+                raise LanePlanError("KF_LEAD_FACE_WEAK", "; ".join(
+                    f"{f.get('shot_id')}: {f.get('finding')}" for f in hard)[:600] + f" | fix: {kf_face_check.FIX}")
+            if kf_face_check.unverified(summary):
+                raise LanePlanError("KF_LEAD_FACE_UNVERIFIED", f"--strict-face could not measure the keyframes "
+                                    f"({kf_face_check.why_unverified(summary)}); run without it to accept an unchecked send")
+        result["face_warnings"] = [kf_staging.format_finding(f) for f in findings]
+        result["face_check"] = {k: summary[k] for k in ("checked", "weak", "skipped", "unmeasured")}
+    return result
+
+
+def _face_check(project: Path, shots: Mapping[str, Any], ids: Sequence[str], strict: bool):
+    """``(findings, summary)`` of the keyframe face preflight for the listed video ids. The lead is picked from the
+    whole film (so a wave of supporting shots still has a lead); a crash is reported as ``skipped``, never raised."""
+    try:
+        bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
+        film = [s for s in shots.values() if isinstance(s, dict)]
+        return kf_face_check.check_shots(film, bible, project, strict=strict, only_ids=list(ids))
+    except Exception as exc:  # noqa: BLE001 - a WARN-only check must not break a send; strict reports it as unverified
+        return [], {"checked": 0, "weak": 0, "skipped": f"ERROR: {type(exc).__name__}: {exc}"[:160], "rows": []}
 
 
 def _sha(data: bytes) -> str:
