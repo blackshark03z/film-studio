@@ -1,3 +1,13 @@
+# 2026-11-25 00:50 — overnight: all executors hit the 5-hour usage limit (reset 02:20 local)
+- WS-A (local_2baa0737), WS-B (local_9da50036), lane/WS-C (local_6f9bb13c), farmer25 (local_3967834f) stopped on the
+  plan limit. Coordinator resumes all four at ~02:22 with: WS-B fix Codex r1 (4 High/2 Medium), WS-C on a new branch
+  off 6af25db9, WS-A finish farmer25 calibration + commit + Codex, farmer25 switch to -25 and multi-take rounds.
+- Muse outage again 14:50-16:35Z: 19 farmer25 video jobs FAILED (lane_result INCOMPLETE, every slot
+  `media.generate_video` HTTP 502/503 after 3 attempts, no MP4 produced -> no spend); mostly acc_af885766 resend loop
+  on vid1_d/vid3_a/vid7_a (S523, S508, S522). vid2_b, vid8_a AMBIGUOUS REQUEST_MODIFIED_OR_MISSING, vid6_a AMBIGUOUS
+  LANE_CUSTODY_AMBIGUOUS -> farmer25 executor reconciles. Registered since 14:50: vid2_c, vid2_c_o2, vid3_a_o1/_o2,
+  vid7_a, vid9_a. No lane process running now. D14 (auto-resend on 502/503) is in WS-C.
+
 # 2026-11-25 — lane fix MERGED (6af25db9), stale rows closed, -17 pruned, tag -25; WS-B r1 = 4 High
 - Lane fix round 3 be561156 (film-scoped never-started fence, normal-path settles reported, broker_api keys exact)
   reviewed by coordinator, merged 6af25db9, pushed. Tests on main: intake/prepare/cli/boundary 264 passed; broker
