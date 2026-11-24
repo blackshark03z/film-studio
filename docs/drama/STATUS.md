@@ -1,3 +1,12 @@
+# 2026-11-24 23:50 — speed-up; lane fix Codex r2 = 2 High
+- Lane fix f0d442bf, Codex r2 (`scratchpad/codex_lane_fix_r2_out.md`): HIGH child_key strip mismatch (fence "c1" vs
+  API " c1 "), HIGH crash between broker fence and JobStore -> normal intake AMBIGUOUS, reconcile refuses; MEDIUM
+  `_settle_pending` keeps settling after a failure; MEDIUM changed=False after broker settle when JobStore commit
+  fails. Sent back to local_6f9bb13c. Not merged.
+- Owner asked to speed up: farmer25 executor told to run every usable Muse account in parallel, send shots whose
+  keyframes already pass while the 8 re-keys finish, stay on -24 (manual settle-not-sent if stuck), pipeline per
+  shot. Full run still ON HOLD (Owner sample approval) unless the Owner lifts it.
+
 # 2026-11-24 23:10 — lane fix review round 1; boundary test red on main
 - farmer25 redo executor started by the user (local_3967834f), re-keying stills on -24.
 - Lane fix f505b2b7 (branch claude/lane-prepared-fix-792bbb), Codex r1 (log only; out.md empty, usage limit hit):
