@@ -429,7 +429,9 @@ def lead_face_findings(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> Li
     for it in items:
         if lead not in [str(c) for c in it.get("characters_present") or []]:
             continue
-        if str(it.get("shot_role") or "").lower() == "insert" or "insert" in str(it.get("framing") or "").lower():
+        if (str(it.get("shot_role") or "").lower() == "insert" or "insert" in str(it.get("framing") or "").lower()
+                or it.get("cutaway_type") == "prop_insert"
+                or (it.get("staging") or {}).get("kind") == "state_insert"):
             continue
         framing = str(it.get("framing") or "")
         why = ""

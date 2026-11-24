@@ -478,3 +478,10 @@ def test_l68d_changes_neither_the_key_nor_the_video_prompt():
     a, b = _dim_shot("night"), _dim_shot("overcast morning")
     assert a["keyframe_key"] == b["keyframe_key"]
     assert "Readable exposure" not in a["compiled_prompt"] and "motivated key light" not in a["compiled_prompt"]
+
+
+def test_l69a_l68d_skip_compiled_prop_and_state_inserts(tmp_path: Path):
+    shots = [dict(framing="Wide Shot", characters_present=[ANDRE], beat_id="B01", shot_id="S01", cutaway_type="prop_insert"),
+             dict(framing="Wide Shot", characters_present=[ANDRE], beat_id="B02", shot_id="S02", staging={"kind": "state_insert"}),
+             dict(framing="Wide Shot", characters_present=[ANDRE], beat_id="B03", shot_id="S03")]
+    assert [f["beat_id"] for f in K.lead_face_findings(shots, _lead_bible())] == ["B03"]

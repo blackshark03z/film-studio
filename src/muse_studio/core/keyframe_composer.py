@@ -509,7 +509,7 @@ class KeyframeComposer:
                 kf_cinema_notes.append(f"Foreground depth: {shot['foreground_element']}.")
             if shot.get("lighting_mood"):
                 kf_cinema_notes.append(f"Lighting: {str(shot['lighting_mood']).rstrip('.')}.")
-                if _DIM_LIGHT_RE.search(str(shot["lighting_mood"])) and not state_insert and not empty_scene:
+                if _DIM_LIGHT_RE.search(str(shot["lighting_mood"])) and not state_insert and not is_prop_insert and not empty_scene:
                     # L68d: night/dim keyframes came out under-exposed (master mean Y 67); keep faces readable
                     kf_cinema_notes.append("Readable exposure on faces, motivated key light.")
             elif shot.get("is_flashback"):
