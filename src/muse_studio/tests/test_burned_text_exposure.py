@@ -111,3 +111,20 @@ def test_mean_y_skips_fade_edges(tmp_path):
     plain = FilmQCEngine.analyze_temporal_motion_and_freeze(_clip(tmp_path, "a.mp4", base), sample_fps=4)["mean_y_limited"]
     fade = FilmQCEngine.analyze_temporal_motion_and_freeze(_clip(tmp_path, "b.mp4", faded), sample_fps=4)["mean_y_limited"]
     assert abs(plain - fade) < 6.0
+
+
+def test_off_centre_sign_and_texture_are_not_captions():
+    """Diegetic lettering at the side of the frame and glyph-sized texture are not subtitles."""
+    side = _frames(1)[0]
+    _caption(side, text="OPEN 24 HOURS", y=664)          # x 180..~560: centre far left of the frame middle
+    assert E.detect_caption_rows(side) == []
+    fence = _frames(1)[0]
+    for x in range(40, 1240, 8):                         # 150 tiny white-on-dark ticks in a row: well under the cap
+        cv2.rectangle(fence, (x, 650), (x + 2, 668), (255, 255, 255), -1)
+        cv2.rectangle(fence, (x + 3, 650), (x + 4, 668), (5, 5, 5), -1)
+    assert len(E.detect_caption_rows(fence)) <= 1
+    for y in range(490, 710, 14):                        # >400 glyph-sized parts: texture, skipped
+        for x in range(10, 1270, 10):
+            cv2.rectangle(fence, (x, y), (x + 2, y + 8), (255, 255, 255), -1)
+            cv2.rectangle(fence, (x + 3, y), (x + 4, y + 8), (5, 5, 5), -1)
+    assert E.detect_caption_rows(fence) == []

@@ -52,6 +52,8 @@ BURNED_TEXT_BRIGHT = 225        # glyph fill: gray >= this
 BURNED_TEXT_DARK = 70           # glyph outline: gray <= this within ~2 px
 BURNED_TEXT_MIN_GLYPHS = 6      # glyph-like components that make a text row
 BURNED_TEXT_MIN_SPAN = 0.12     # row width / frame width
+BURNED_TEXT_CENTER_TOL = 0.10   # the row's centre is within this fraction of the frame width from the middle (subtitles are centred; signs rarely are)
+BURNED_TEXT_MAX_GLYPHS = 400    # a texture (fence, glints) makes thousands of glyph-sized parts; a caption far fewer
 BURNED_TEXT_MIN_S = 1.0         # the row must persist this long (same band, sampled frames)
 
 
@@ -78,7 +80,7 @@ def detect_caption_rows(bgr: np.ndarray) -> List[Tuple[float, int, int, int]]:
         x, y, cw, ch, area = (int(v) for v in st[i])
         if 6 * sc <= ch <= 70 * sc and 1 <= cw <= 70 * sc and area >= 4 * sc * sc:
             glyphs.append((x, y, cw, ch))
-    if len(glyphs) < BURNED_TEXT_MIN_GLYPHS:
+    if len(glyphs) < BURNED_TEXT_MIN_GLYPHS or len(glyphs) > BURNED_TEXT_MAX_GLYPHS:
         return []
     glyphs.sort(key=lambda g: g[1] + g[3] / 2.0)
     rows: List[Tuple[float, int, int, int]] = []
@@ -95,7 +97,8 @@ def detect_caption_rows(bgr: np.ndarray) -> List[Tuple[float, int, int, int]]:
         ok = [j for j in grp if 0.5 * mh <= glyphs[j][3] <= 1.6 * mh]
         x0 = min(glyphs[j][0] for j in ok) if ok else 0
         x1 = max(glyphs[j][0] + glyphs[j][2] for j in ok) if ok else 0
-        if len(ok) >= BURNED_TEXT_MIN_GLYPHS and (x1 - x0) >= BURNED_TEXT_MIN_SPAN * w:
+        if (len(ok) >= BURNED_TEXT_MIN_GLYPHS and (x1 - x0) >= BURNED_TEXT_MIN_SPAN * w
+                and abs((x0 + x1) / 2.0 - w / 2.0) <= BURNED_TEXT_CENTER_TOL * w):
             rows.append((round(y0 + cy, 1), x0, x1, len(ok)))
             for j in grp:
                 used[j] = True
@@ -576,7 +579,7 @@ class FilmQCEngine:
 
         # Exposure (lesson L68): limited-range mean Y over the clip without its fade-in/out edges (0.5 s each side).
         edge = int(round(0.5 * sample_fps))
-        core_means = luma_means[edge:-edge] if len(luma_means) > 2 * edge + 2 else luma_means
+        core_means = luma_means[edge:len(luma_means) - edge] if len(luma_means) > 2 * edge + 2 else luma_means
         mean_y_limited = round(exposure_mod.full_to_limited(sum(core_means) / len(core_means)), 1) if core_means else None
 
         return {
