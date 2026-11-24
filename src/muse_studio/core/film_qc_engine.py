@@ -14,6 +14,7 @@ Film QA/QC Engine for Muse Studio & AI Filmmaking Pipeline (Preflight + 5-Gate P
 """
 
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -37,7 +38,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-24.1"
+QC_ENGINE_VERSION = "2026-11-24.2"
 
 _SCREEN_SIDE_RE = re.compile(r"\bscreen[\s_-]*(left|right)\b", re.IGNORECASE)
 
@@ -64,22 +65,107 @@ class FilmQCEngine:
     """Bộ máy kiểm định chất lượng điện ảnh toàn diện (Preflight & Postflight 5-Gate)."""
 
     _whisper_model = None
+    _whisper_device: Optional[str] = None
     _whisper_lock = threading.Lock()
     _whisper_transcribe_lock = threading.Lock()
 
+    # `MUSE_ASR_DEVICE`: auto (default: CUDA when ctranslate2 sees a device, else CPU), cuda, or cpu.
+    ASR_DEVICE_ENV = "MUSE_ASR_DEVICE"
+    # Extra folders holding cuBLAS 12 / cuDNN 9 DLLs (os.pathsep-separated). The `nvidia-cublas-cu12` and
+    # `nvidia-cudnn-cu12` wheels, when installed, are found without it.
+    CUDA_DLL_DIRS_ENV = "MUSE_CUDA_DLL_DIRS"
+
+    @classmethod
+    def _register_cuda_dll_dirs(cls) -> List[str]:
+        """Make the CUDA runtime DLLs loadable by ctranslate2 on Windows; returns the folders added."""
+        dirs = [d for d in (os.environ.get(cls.CUDA_DLL_DIRS_ENV) or "").split(os.pathsep) if d.strip()]
+        try:
+            import nvidia  # namespace package of the nvidia-*-cu12 wheels
+            for root in list(getattr(nvidia, "__path__", [])):
+                for sub in ("cublas", "cudnn", "cuda_runtime"):
+                    dirs.append(os.path.join(root, sub, "bin"))
+        except Exception:
+            pass
+        added: List[str] = []
+        for d in dirs:
+            if not os.path.isdir(d):
+                continue
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    os.add_dll_directory(d)
+                except OSError:
+                    pass
+            # ctranslate2 loads cuBLAS lazily by name, which searches PATH rather than the add_dll_directory list.
+            if d not in os.environ.get("PATH", "").split(os.pathsep):
+                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+            added.append(d)
+        return added
+
+    @staticmethod
+    def _cuda_libs_loadable() -> bool:
+        """cuBLAS 12 and cuDNN 9, which ctranslate2's CUDA path loads lazily, can be loaded in this process."""
+        import ctypes
+        names = (["cublas64_12.dll", "cudnn64_9.dll"] if os.name == "nt" else ["libcublas.so.12", "libcudnn.so.9"])
+        loader = getattr(ctypes, "WinDLL", ctypes.CDLL)
+        for name in names:
+            try:
+                loader(name)
+            except OSError:
+                return False
+        return True
+
+    @classmethod
+    def _whisper_device_candidates(cls) -> List[Tuple[str, str]]:
+        pref = (os.environ.get(cls.ASR_DEVICE_ENV) or "auto").strip().lower()
+        cpu = [("cpu", "int8")]
+        if pref == "cpu":
+            return cpu
+        n_cuda = 0
+        try:
+            import ctranslate2
+            n_cuda = int(ctranslate2.get_cuda_device_count())
+        except Exception:
+            n_cuda = 0
+        if n_cuda <= 0 and pref != "cuda":
+            return cpu
+        cls._register_cuda_dll_dirs()
+        if pref != "cuda" and not cls._cuda_libs_loadable():
+            # Without cuBLAS 12 / cuDNN 9 the first CUDA transcribe can hang instead of raising: never try it.
+            return cpu
+        # One CUDA attempt only: a failed CUDA context is not worth a second compute type before the CPU fallback.
+        return [("cuda", "float16")] + cpu
+
     @classmethod
     def get_whisper_model(cls, model_size: str = "base.en"):
-        """Singleton cache an toàn đa luồng cho model Faster-Whisper để tối ưu hóa tốc độ CPU."""
+        """Thread-safe Faster-Whisper singleton: GPU first when available, verified by a warm-up, else CPU int8."""
         if cls._whisper_model is None:
             with cls._whisper_lock:
                 if cls._whisper_model is None:
-                    try:
-                        from faster_whisper import WhisperModel
-                        cls._whisper_model = WhisperModel(model_size, device="cpu", compute_type="int8")
-                    except Exception as e:
-                        print(f"[!] Warning: Cannot initialize Faster-Whisper model: {e}")
+                    errors: List[str] = []
+                    for device, compute_type in cls._whisper_device_candidates():
+                        try:
+                            from faster_whisper import WhisperModel
+                            model = WhisperModel(model_size, device=device, compute_type=compute_type)
+                            if device != "cpu":
+                                # A CUDA model can load and still fail on the first transcribe (missing cuBLAS/cuDNN).
+                                list(model.transcribe(np.zeros(16000, dtype=np.float32), language="en")[0])
+                            cls._whisper_model = model
+                            cls._whisper_device = f"{device}:{compute_type}"
+                            break
+                        except Exception as e:
+                            errors.append(f"{device}/{compute_type}: {e}")
+                    if cls._whisper_model is None:
+                        print(f"[!] Warning: Cannot initialize Faster-Whisper model: {'; '.join(errors)}")
                         cls._whisper_model = False
+                        cls._whisper_device = None
+                    elif errors:
+                        print(f"[!] ASR fell back to {cls._whisper_device}: {'; '.join(errors)}")
         return cls._whisper_model if cls._whisper_model is not False else None
+
+    @classmethod
+    def whisper_device(cls) -> Optional[str]:
+        """Device the loaded ASR model runs on (`cuda:float16`, `cpu:int8`, ...); None before load or when unavailable."""
+        return cls._whisper_device
 
     # ----------------- 1. TIỀN KIỂM (PREFLIGHT QA) -----------------
     @staticmethod
@@ -904,6 +990,21 @@ class FilmQCEngine:
             "identity_similarity": identity_sim_val,
         }
 
+    @staticmethod
+    def _decode_pcm16k(clip_path: Path) -> np.ndarray:
+        """Mono 16 kHz float32 PCM of the clip's audio via ffmpeg (empty when there is no audio stream)."""
+        res = subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-i", str(clip_path),
+                "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
+            ],
+            capture_output=True,
+        )
+        raw_bytes = res.stdout[: (len(res.stdout) // 2) * 2] if res.stdout else b""
+        if len(raw_bytes) < 2:
+            return np.zeros(0, dtype=np.float32)
+        return np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+
     @classmethod
     def analyze_audio_signal_and_lipsync(
         cls,
@@ -913,16 +1014,8 @@ class FilmQCEngine:
         speech_end_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Gate 5B: Giải mã PCM 16kHz đo biên độ/clipping và đo chuyển động khẩu hình vùng mặt trung tâm."""
-        res = subprocess.run(
-            [
-                "ffmpeg", "-v", "error", "-i", str(clip_path),
-                "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-",
-            ],
-            capture_output=True,
-        )
-        raw_bytes = res.stdout[: (len(res.stdout) // 2) * 2] if res.stdout else b""
-        if len(raw_bytes) >= 2:
-            samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        samples = cls._decode_pcm16k(clip_path)
+        if samples.size >= 1:
             rms = float(np.sqrt(np.mean(np.square(samples))))
             peak = float(np.max(np.abs(samples)))
             rms_dbfs = round(float(20.0 * np.log10(max(rms, 1e-5))), 2)
@@ -1249,6 +1342,7 @@ class FilmQCEngine:
                 "speech_end_s": speech_end,
                 "pauses": pauses,
                 "has_long_pause": len(pauses) > 0,
+                "device": cls.whisper_device(),
             }
         except Exception as e:
             return {
@@ -1258,6 +1352,84 @@ class FilmQCEngine:
                 "pauses": [],
                 "words": [],
             }
+
+    # Gate 5C: a shot without dialogue can still carry off-script talking or PA voices (Muse research report, R49).
+    STRAY_SPEECH_SILENT_DBFS = -60.0  # quieter audio track: nothing to listen to, ASR skipped
+    STRAY_SPEECH_MIN_PROB = 0.50  # a recognised word counts as speech from this Whisper word probability
+    STRAY_SPEECH_DEFECT_WORDS = 3  # this many distinct confident lexical words -> DEFECT_STRAY_SPEECH; fewer -> warning
+    # Calibrated on 187 farmer25 shots without dialogue: on punches, footsteps, music and laughter Whisper "hears"
+    # counting ("one, two, three, four"), "ha ha", "B-B-B" or a lone "you" with high word probability. Such tokens never
+    # count towards a DEFECT; real off-script talk uses varied words.
+    STRAY_SPEECH_NON_LEXICAL = frozenset(
+        "one two three four five six seven eight nine ten ah ahh aah ha haha oh ooh uh ugh um hmm mm huh hey yeah "
+        "yes no you whoa wow".split()
+    )
+    STRAY_SPEECH_SEGMENT_SKIP = (0.60, -1.0)  # Whisper's own silence rule: no_speech_prob > a and avg_logprob < b
+    # Real talk is heard clearly throughout (>=90% confident words on the bench dialogue clips); Whisper's stock
+    # hallucination "I'm going to go ahead and get a little bit of a" on farmer25 S919 noise had 3 of 12.
+    STRAY_SPEECH_MIN_CONFIDENT_SHARE = 0.5
+    STRAY_SPEECH_MAX_COMPRESSION = 2.4  # Whisper's own loop rule: a more compressible segment is a hallucinated loop
+
+    @classmethod
+    def detect_stray_speech(cls, clip_path: Path, rms_dbfs: Optional[float] = None) -> Dict[str, Any]:
+        """Listen to a shot that has no dialogue: VAD-filtered Whisper, returns the words it is sure it heard."""
+        base: Dict[str, Any] = {"checked": False, "transcript": "", "words": [], "confident_words": 0}
+        if rms_dbfs is not None and rms_dbfs < cls.STRAY_SPEECH_SILENT_DBFS:
+            return {**base, "checked": True, "skipped": "silent_track"}
+        model = cls.get_whisper_model()
+        if not model:
+            return {**base, "error": "Faster-Whisper unavailable on this machine."}
+        try:
+            # Decoded with ffmpeg, as Gate 5B does: PyAV path decoding inside faster-whisper is not needed (and av 19
+            # breaks it).
+            samples = cls._decode_pcm16k(clip_path)
+            if samples.size < 1600:
+                return {**base, "checked": True, "skipped": "no_audio"}
+            with cls._whisper_transcribe_lock:
+                # Greedy, one temperature: on noise Whisper's default fallback re-decodes up to 6 times with beam 5,
+                # which cost ~15 s per farmer25 clip on CPU. The loops that fallback would have retried are dropped
+                # below by compression ratio instead.
+                segments_gen, _ = model.transcribe(
+                    samples,
+                    beam_size=1,
+                    temperature=0.0,
+                    word_timestamps=True,
+                    language="en",
+                    vad_filter=True,
+                    condition_on_previous_text=False,
+                )
+                segments = list(segments_gen)
+        except Exception as e:
+            return {**base, "error": f"Faster-Whisper ASR error: {e}", "device": cls.whisper_device()}
+        nsp_max, lp_min = cls.STRAY_SPEECH_SEGMENT_SKIP
+        words: List[Dict[str, Any]] = []
+        parts: List[str] = []
+        for seg in segments:
+            if seg.no_speech_prob > nsp_max and seg.avg_logprob < lp_min:
+                continue
+            if float(getattr(seg, "compression_ratio", 0.0) or 0.0) > cls.STRAY_SPEECH_MAX_COMPRESSION:
+                continue  # greedy decoding on noise loops ("I'm not going to do this." x8); not speech
+            parts.append(seg.text.strip())
+            for w in seg.words or []:
+                if w.word.strip():
+                    words.append({"word": w.word.strip(), "start": round(w.start, 3), "end": round(w.end, 3),
+                                  "probability": round(w.probability, 3)})
+        confident = [w for w in words if w["probability"] >= cls.STRAY_SPEECH_MIN_PROB]
+        lexical = set()
+        for w in confident:
+            token = "".join(ch for ch in w["word"].lower() if ch.isalpha() or ch == "'")
+            if len(token) >= 2 and token not in cls.STRAY_SPEECH_NON_LEXICAL:
+                lexical.add(token)
+        return {
+            **base,
+            "checked": True,
+            "transcript": " ".join(p for p in parts if p).strip(),
+            "words": words,
+            "confident_words": len(confident),
+            "lexical_words": sorted(lexical),
+            "confident_share": round(len(confident) / len(words), 3) if words else 0.0,
+            "device": cls.whisper_device(),
+        }
 
     # ----------------- 4. TỔNG HỢP & PHÁN QUYẾT QC 5 CỔNG (VERDICT) -----------------
     @classmethod
@@ -1418,6 +1590,25 @@ class FilmQCEngine:
                         )
         except Exception as ale:
             metrics["audio_lipsync_error"] = str(ale)
+
+        # Gate 5C: stray speech on a shot without dialogue. Kept out of speech_start_s/speech_end_s on purpose: those
+        # drive the dialogue trim, lip-sync window and defensive cut, which a silent shot must not get.
+        if not has_dialogue:
+            rms_known = metrics.get("audio_lipsync", {}).get("rms_dbfs") if isinstance(metrics.get("audio_lipsync"), dict) else None
+            stray = cls.detect_stray_speech(clip_path, rms_dbfs=rms_known)
+            metrics["stray_speech_qc"] = stray
+            n_lex = len(stray.get("lexical_words") or [])
+            heard = (stray.get("transcript") or "").strip()
+            if (n_lex >= cls.STRAY_SPEECH_DEFECT_WORDS
+                    and float(stray.get("confident_share") or 0.0) >= cls.STRAY_SPEECH_MIN_CONFIDENT_SHARE
+                    and shot_spec.get("allow_background_speech") is not True):
+                defects.append(
+                    f"DEFECT_STRAY_SPEECH: Shot không có thoại nhưng nghe thấy {n_lex} từ rõ ({heard[:80]!r})."
+                )
+            elif int(stray.get("confident_words") or 0) > 0:
+                warnings.append(f"STRAY_SPEECH_WARNING: Shot không có thoại có âm giống tiếng nói ({heard[:80]!r}).")
+            elif stray.get("error"):
+                warnings.append(f"STRAY_SPEECH_UNCHECKED: {stray['error']}")
 
         # Gate 4: Giải phẫu bàn tay & Defensive Cut Point
         prompt_text = (shot_spec.get("prompt") or shot_spec.get("compiled_prompt") or shot_spec.get("text") or "").lower()
