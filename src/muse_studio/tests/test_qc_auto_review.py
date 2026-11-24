@@ -50,6 +50,15 @@ def test_cut_inside_dialogue_window_trims_past_it_when_the_line_is_after():
     assert r["inside"] == [1.21]
 
 
+def test_cut_after_the_line_trims_the_tail_even_when_trim_in_is_already_after_speech_start():
+    # settled-in / early-transition trim_in (0.6) sits after speech_start - 0.05 (0.45): the cut at 5.0 is after the line
+    r = _fit([_cut(5.0)], 0.6, 6.0, duration=8.0, has_dialogue=True, speech_start_s=0.5, speech_end_s=3.0)
+    assert r["action"] == "trimmed" and r["trim_in"] == pytest.approx(0.6) and r["trim_out"] == pytest.approx(4.9)
+    # a cut before the line's end is still a reject, whatever trim_in is
+    r2 = _fit([_cut(2.0)], 0.6, 6.0, duration=8.0, has_dialogue=True, speech_start_s=0.5, speech_end_s=3.0)
+    assert r2["action"] == "reject"
+
+
 def test_cut_through_the_line_rejects():
     r = _fit([_cut(2.5)], 0.0, 5.0, has_dialogue=True, speech_start_s=1.0, speech_end_s=4.0)
     assert r["action"] == "reject" and "2.50s" in r["reason"]

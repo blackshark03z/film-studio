@@ -38,7 +38,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-25.2"
+QC_ENGINE_VERSION = "2026-11-25.3"
 
 _SCREEN_SIDE_RE = re.compile(r"\bscreen[\s_-]*(left|right)\b", re.IGNORECASE)
 
@@ -1507,7 +1507,9 @@ class FilmQCEngine:
             lo = edges[k] + (m if k > 0 else 0.0)
             hi = edges[k + 1] - (m if k < len(edges) - 2 else 0.0)
             if need_lo is not None:
-                if lo > need_lo or hi < need_hi:
+                # The first segment starts at the engine's own trim_in, which may already sit after the speech start
+                # (settled-in / early-transition trim): that start is not this cut's doing, so only the end must fit.
+                if (k > 0 and lo > need_lo) or hi < need_hi:
                     continue                       # the segment must hold the whole spoken line
                 length = hi - lo
                 if length < max(min_keep_s, 1.5):
