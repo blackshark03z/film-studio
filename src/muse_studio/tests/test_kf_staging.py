@@ -380,3 +380,20 @@ def test_d2_rekey_reports_a_ps_key_that_changed_to_another_ps_key():
     assert b09["keyframe_key"] != old_key and "__ps_" in b09["keyframe_key"]
     assert b09["key_prop_state_rekey"]["old_key"] == old_key and not b09["first_frame_path"].endswith("approved.png")
     assert "KEY_PROP_STATE_REKEY" in {f["class"] for f in K.rekey_findings(out)}
+
+
+def test_d2_rekey_does_not_steal_another_shots_still():
+    """B09 (towel gone) and B13 (towel + hat gone) share a base key; B09's approved still must not be B13's old key."""
+    bible = _bible()
+    for c in bible["characters"]:
+        c["wardrobe_by_chapter"] = {}
+    bible["props_ledger"].append({"id": "PROP_HAT", "name": "straw hat", "state_tracking": {"B12": "gone, out of frame"}})
+    bible["props_ledger"][0]["state_tracking"] = {"B08": "thrown out of frame"}
+    base = dict(action_summary="They stand and talk.", opening_state="Both standing, arms down.")
+    beats = [_beat(f"B{n:02d}", **base) for n in (3, 8, 9, 12, 13)]
+    first = ScreenplayCompiler.compile_shots(bible=copy.deepcopy(bible), beats=beats, strict_bible=False)["shots"]
+    b09 = next(s for s in first if s["beat_id"] == "B09")
+    out = ScreenplayCompiler.compile_shots(bible=bible, beats=beats, strict_bible=False,
+                                           keyframes_map={b09["keyframe_key"]: "assets/keyframes/b09.png"})["shots"]
+    assert [s["beat_id"] for s in out if "key_prop_state_rekey" in s] == []
+    assert next(s for s in out if s["beat_id"] == "B09")["first_frame_path"].endswith("b09.png")

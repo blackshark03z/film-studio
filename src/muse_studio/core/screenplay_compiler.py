@@ -926,10 +926,7 @@ class ScreenplayCompiler:
                 ps_rx = re.compile(re.escape(head + "__ps_") + "[0-9a-f]{8}" + re.escape(f"__{prop_tag}"))
                 other_keys = ([f"{head}__{prop_tag}"] if prop_state_carried else []) + sorted(
                     k for k in keyframes_map if isinstance(k, str) and k != kf_key and ps_rx.fullmatch(k))
-                for other in other_keys:
-                    if other in keyframes_map:
-                        rekey = {"old_key": other, "new_key": kf_key, "old_still": keyframes_map[other]}
-                        break
+                rekey = {"new_key": kf_key, "candidates": other_keys}  # resolved after the loop (needs every shot's key)
 
             anchor_file = primary_char.get("anchor_image", "")
             if keyframes_map and shot_id in keyframes_map:
@@ -1043,6 +1040,18 @@ class ScreenplayCompiler:
 
             prev_chapter = chapter_id
             prev_location = loc_id
+
+        if keyframes_map:  # D2: a candidate old key still bound by ANY shot of this compile is that shot's, not an orphan
+            live_keys = {sh.get("keyframe_key") for sh in shots} | {sh.get("shot_id") for sh in shots}
+            for sh in shots:
+                rk = sh.pop("key_prop_state_rekey", None)
+                if not rk:
+                    continue
+                for other in rk["candidates"]:
+                    if other in keyframes_map and other not in live_keys:
+                        sh["key_prop_state_rekey"] = {"old_key": other, "new_key": rk["new_key"],
+                                                      "old_still": keyframes_map[other]}
+                        break
 
         coverage_warnings = cls.audit_coverage(shots, bible=bible)
         coverage_warnings.extend(
