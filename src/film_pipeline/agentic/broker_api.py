@@ -340,10 +340,11 @@ def settle_not_sent(child_key: str, evidence: str, *, lease_key: str = "", lease
     naming it is CHILD_FENCED; a new attempt needs a fresh child key. A child past the check (SUBMITTING) is refused
     (``CHILD_PAST_ENTER``, ``possibly_sent`` True) and nothing changes; reconcile it with ``settle``. Already NOT_SENT:
     ok (``changed`` False). ``evidence`` (why it is known unsent) is required and audited; ``lease_key`` picks the
-    lease when the child key is not unique; a ``lease_token`` given must be the lease's."""
+    lease when the child key is not unique; a ``lease_token`` given must be the lease's. A lease or child key with
+    leading or trailing whitespace is refused (``USAGE``), never trimmed: keys are compared exactly."""
     if not (child_key or "").strip():
         return _no("USAGE", "settle-not-sent needs the child key (--child)")
-    out = _broker(db).settle_not_sent(child_key.strip(), evidence=evidence, lease_key=lease_key.strip() or None,
+    out = _broker(db).settle_not_sent(child_key, evidence=evidence, lease_key=lease_key or None,
                                       lease_token=lease_token or None)
     if out["ok"]:
         return _ok(**{k: v for k, v in out.items() if k not in ("ok", "code", "reason")})

@@ -1440,7 +1440,8 @@ class Broker:
         is sendable under them (the same fence ``settle_not_sent`` gives a PREPARING child). Re-verified under the
         write lock: a live lease, or a child row under this lease or this ``film_key`` + child key that is not exactly
         this settlement, refuses (``CHILD_EXISTS`` / ``LEASE_LIVE``) and nothing changes; an exact replay is an
-        idempotent success (``changed`` False). Audited (``child_audit``)."""
+        idempotent success (``changed`` False) only when the lease and every row belong to this ``film_key``
+        (another film's rows of the same names are ``CHILD_EXISTS``). Audited (``child_audit``)."""
         evidence = (evidence or "").strip()
         if len(evidence) < 3:
             raise ValueError("settle_never_started needs the evidence (at least 3 characters)")
@@ -1456,12 +1457,15 @@ class Broker:
             if lease is not None and lease["state"] != "RELEASED":
                 return {"ok": False, "code": "LEASE_LIVE", "reason": f"lease {lease_key} is {lease['state']}: it is not "
                         f"'never started'", **base}
+            if lease is not None and (lease["film_key"] or "") != film_key:   # another film's lease of the same name
+                return {"ok": False, "code": "CHILD_EXISTS", "reason": f"lease {lease_key} belongs to another film "
+                        f"({lease['film_key'] or 'none'}), not {film_key}", **base}
             marks = ",".join("?" for _ in keys)
             rows = conn.execute(f"SELECT * FROM lease_children WHERE lease_key = ? OR (film_key = ? AND child_key IN "
                                 f"({marks}))", (lease_key, film_key, *keys)).fetchall()
             if rows:
                 same = {r["child_key"] for r in rows if r["lease_key"] == lease_key and r["final"]
-                        and r["outcome"] == "NOT_SENT"}
+                        and r["outcome"] == "NOT_SENT" and (r["film_key"] or "") == film_key}
                 if len(rows) == len(keys) and same == set(keys):
                     return {"ok": True, "code": "", "reason": "already NOT_SENT", **base, "fenced": True,
                             "changed": False}

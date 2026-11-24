@@ -2035,3 +2035,51 @@ def test_a_reconcile_whose_job_commit_fails_after_the_settles_reports_them_and_a
     monkeypatch.setattr(LI, "_commit", real)
     again = intake(w, reconcile_prepared=True)
     assert again["ok"] and again["state"] == "NOT_SENT", again
+
+
+# ---- Codex round 3: the fence belongs to one film; the normal intake reports its settles; padded keys in the API --------
+def test_another_films_never_started_fence_is_not_this_jobs_proof(tmp_path):
+    """Two films share a lease key and child keys (nothing makes them unique across films): film A's fence neither
+    closes film B's job nor lets B's settle replay succeed, and B can still be acquired by nobody it was not fenced for."""
+    import sqlite3
+
+    from film_pipeline.agentic import broker_api
+    wa, db = _never_started_world(tmp_path / "a", "admitted", n=2)
+    wb = make_world(tmp_path / "b", n=2)
+    assert wa.lease_key == wb.lease_key and wa.slot(0)["child_key"] == wb.slot(0)["child_key"]
+    assert wa.job["film_root"] != wb.job["film_root"]
+    _fence_only(wa, db)                                              # film A fenced L-w1 / c1, c2
+    out = intake(wb, broker_db=db)                                   # film B's NORMAL intake: A's fence is not its proof
+    assert LI.ADMITTED_NEVER_ACQUIRED not in {r for _s, r in states(wb).values()}, (out, states(wb))
+    assert all(st != "NOT_SENT" for st, _r in states(wb).values()), states(wb)
+    rec = intake(wb, broker_db=db, reconcile_prepared=True)          # nor does B's reconcile replay A's rows
+    assert not (rec["ok"] and rec.get("state") == "NOT_SENT"), rec
+    kids = [{"child_key": wb.slot(i)["child_key"], "take_id": "", "shot_key": f"S{i + 1}:v1"} for i in range(2)]
+    direct = broker_api.settle_never_started(wb.lease_key, kids, "test evidence", film_id=wb.job["film_id"],
+                                             film_root=wb.job["film_root"], db=db)
+    assert not direct["ok"] and direct["code"] == "CHILD_EXISTS", direct
+    with sqlite3.connect(db) as conn:                                # still only film A's two rows
+        assert conn.execute("SELECT COUNT(*) FROM lease_children").fetchone()[0] == 2
+
+
+def test_a_normal_intake_that_loses_the_job_commit_after_its_settles_reports_them(tmp_path, monkeypatch):
+    w = _quota_world(tmp_path, n=2)
+    monkeypatch.setattr(LI, "_commit", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("film ledger lock busy")))
+    out = intake(w)
+    assert not out["ok"], out
+    assert out["changed"] is True and out["settled_not_sent"] == ["shot_01", "shot_02"], out
+    assert "ALREADY settled" in out["reason"], out
+    assert all(w.child_row(i)["final"] == 1 for i in (0, 1))
+    monkeypatch.undo()
+    again = intake(w)
+    assert again["ok"] and again["state"] == "NOT_SENT", again
+
+
+def test_the_api_settle_not_sent_refuses_a_padded_key(tmp_path):
+    from film_pipeline.agentic import broker_api
+    w = make_world(tmp_path, n=1)
+    key = w.slot(0)["child_key"]
+    for child, lease in ((f" {key} ", ""), (key, f" {w.lease_key} ")):
+        out = broker_api.settle_not_sent(child, "test evidence", lease_key=lease, db=w.broker.db_path)
+        assert not out["ok"] and "whitespace" in out["reason"], out
+    assert w.child_row(0)["final"] == 0

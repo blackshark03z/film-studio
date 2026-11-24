@@ -604,21 +604,25 @@ def _never_started_fenced(store: JobStore, job: dict[str, Any], broker_db: Path)
     if not kids:
         return False
     keys = {str(k["child_key"]) for k in kids}
+    from film_pipeline.production import leases as L
+    film_key = L.film_scope(job["film_id"], Path(job["film_root"]))   # the fence of ANOTHER film is not this job's proof
     try:
         if not Path(broker_db).is_file():
             return False
         with closing(sqlite3.connect(f"file:{Path(broker_db).as_posix()}?mode=ro", uri=True, timeout=30.0)) as conn:
             if int(conn.execute("PRAGMA user_version").fetchone()[0]) != BROKER_SCHEMA_VERSION:
                 return False
-            lease = conn.execute("SELECT state, note FROM leases WHERE lease_key = ?", (job["lease_key"],)).fetchone()
-            if lease is None or lease[0] != "RELEASED" or not str(lease[1] or "").startswith("NEVER_STARTED"):
+            lease = conn.execute("SELECT state, note, film_key FROM leases WHERE lease_key = ?",
+                                 (job["lease_key"],)).fetchone()
+            if lease is None or lease[0] != "RELEASED" or not str(lease[1] or "").startswith("NEVER_STARTED")                     or (lease[2] or "") != film_key:
                 return False
-            rows = conn.execute("SELECT child_key, final, outcome, note FROM lease_children WHERE lease_key = ?",
+            rows = conn.execute("SELECT child_key, final, outcome, note, film_key FROM lease_children WHERE lease_key = ?",
                                 (job["lease_key"],)).fetchall()
     except (sqlite3.Error, OSError):
         return False
     return len(rows) == len(keys) and {str(r[0]) for r in rows} == keys and all(
-        r[1] and r[2] == "NOT_SENT" and str(r[3] or "").startswith("SETTLED_NEVER_STARTED") for r in rows)
+        r[1] and r[2] == "NOT_SENT" and str(r[3] or "").startswith("SETTLED_NEVER_STARTED")
+        and (r[4] or "") == film_key for r in rows)
 
 
 def _settle_never_started(store: JobStore, job: dict[str, Any], broker_db: Path) -> dict[str, Any] | None:
@@ -681,24 +685,27 @@ def _demote(d: Decision, reason: str, **evidence: Any) -> None:
     d.evidence.update(evidence)
 
 
-def _settle_pending(decisions: list[Decision], lease_key: str, broker_db: Path) -> list[str]:
+def _settle_pending(decisions: list[Decision], lease_key: str, broker_db: Path) -> tuple[list[str], list[str]]:
     """Non-reconcile intake: the broker settle-not-sent of the children the lane proved unsent runs only when the WHOLE
     batch is decided and none of its children is held AMBIGUOUS (a sibling that may have been sent means the batch is
     not proven as a whole: settle nothing, hold those children for the audited reconcile). A refused settle holds that
-    child only. Returns the children it demoted (``slot:reason``)."""
+    child only. Returns ``(settled, demoted)``: the slot ids the broker closed NOT_SENT, and the children it demoted
+    (``slot:reason``)."""
     pending = [d for d in decisions if d.pending_settle]
     if not pending:
-        return []
+        return [], []
     if any(d.state == "AMBIGUOUS" for d in decisions):
         for d in pending:
             _demote(d, str(d.evidence.get("demote_reason") or "LANE_NOT_SENT_NOT_SETTLED"),
                     batch="a sibling child is unresolved: nothing is settled before the whole batch is proven")
-        return [f"{d.slot['slot_id']}:{d.reason}" for d in pending]
+        return [], [f"{d.slot['slot_id']}:{d.reason}" for d in pending]
     demoted: list[str] = []
+    settled: list[str] = []
     for n, d in enumerate(pending):
         out = broker_api.settle_not_sent(d.slot["child_key"], d.pending_settle, lease_key=lease_key, db=broker_db)
         if out.get("ok"):
             d.pending_settle = ""
+            settled.append(d.slot["slot_id"])
             continue
         # the batch is no longer proven as a whole: this child AND every one not yet settled is held for the reconcile
         # (children already settled stay NOT_SENT: the broker closed them, that is final)
@@ -709,7 +716,7 @@ def _settle_pending(decisions: list[Decision], lease_key: str, broker_db: Path) 
                     batch=f"a sibling's settle was refused ({out.get('code')}): nothing more is settled")
             demoted.append(f"{rest.slot['slot_id']}:{rest.reason}")
         break
-    return demoted
+    return settled, demoted
 
 
 def _reconcile_held(ctx: "Context", decisions: list[Decision]) -> list[str]:
@@ -1385,7 +1392,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
             return {"ok": False, "code": "RECONCILE_REFUSED", "job_key": job["job_key"], "state": job["state"],
                     "changed": bool(settled), "settled_not_sent": settled, "reason": refused[:400]}
     else:
-        _settle_pending(decisions, job["lease_key"], broker_db)
+        settled, _held = _settle_pending(decisions, job["lease_key"], broker_db)
     alarms: list[tuple[str, str]] = [("UNKNOWN_EVIDENCE", u) for u in ev.unknown] + \
         [("EVIDENCE_PROBLEM", p) for p in ev.problems]
     if lane is not None and "lease_token" in json.dumps(lane):
