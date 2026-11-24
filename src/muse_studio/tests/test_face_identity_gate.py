@@ -192,7 +192,7 @@ def evaluate(clip, ctx):
 
 
 def test_engine_version_bumped():
-    assert QC_ENGINE_VERSION >= "2026-11-24.3"
+    assert QC_ENGINE_VERSION >= "2026-11-24.4"
 
 
 def test_engine_steady_match_passes(steady_clip, gate):
@@ -381,3 +381,60 @@ def test_f7_detector_calls_are_serialised(monkeypatch):
     for th in threads:
         th.join()
     assert det.violations == 0 and det.peak == 1
+
+
+# ---- round 3 (Codex re-review of c515b519) ----------------------------------------------------------------------------
+def _face(emb, cx=300.0):
+    return {"hr": 0.3, "score": 0.9, "emb": emb, "box": (cx, 200.0, 120.0)}
+
+
+def _run(frames, refs=None):
+    refs = refs or {"CHAR_ANDRE": [ANCHOR], "CHAR_JAYLEN": [[0.0, 1.0]]}
+    return FI.analyse_clip(Path("x.mp4"), refs, None, lead="CHAR_ANDRE", frames_fn=lambda c, st: frames,
+                           faces_fn=lambda f: f)[0]
+
+
+# A. a lead that loses its face keeps the track: the face returning at its last position is the lead's, not the supporter's
+def test_a_lead_keeps_ownership_across_a_face_gap():
+    frames = ([(0.25 + 0.5 * i, [_face(vec(0.9))]) for i in range(3)] + [(1.75, []), (2.25, [])]
+              + [(2.75 + 0.5 * i, [_face([0.0, 1.0])]) for i in range(5)])
+    tracks = _run(frames)
+    andre = [None if a is None else round(a, 2) for _, a, _ in tracks["CHAR_ANDRE"]]
+    assert andre == [0.9, 0.9, 0.9, None, None, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert all(a is None for _, a, _ in tracks["CHAR_JAYLEN"])
+    assert FI.judge_take(tracks, needed_s=5.25, lead="CHAR_ANDRE")["status"] == "REJECT"
+    # a face that returns far from the lead's last box is somebody else: similarity names it
+    far = frames[:5] + [(2.75, [_face([0.0, 1.0], cx=2000.0)]), (3.25, [_face([0.0, 1.0], cx=2000.0)])]
+    t2 = _run(far)
+    assert t2["CHAR_ANDRE"][5][1] is None and t2["CHAR_JAYLEN"][5][1] == pytest.approx(1.0)
+
+
+# B. a match before trim_in seeds the run: low samples inside the kept window still count
+def test_b_low_run_inside_kept_window_counts_without_an_in_window_match():
+    s = samples([0.7, 0.3, 0.3, 0.3] + [0.7] * 6)                        # centres 0.25, 0.75, ...; low 0.75 .. 1.75
+    assert FI.judge_face_track(s, needed_s=5.0, from_s=0.5)["status"] == "REJECT"
+    assert FI.judge_take({"CHAR_ANDRE": s}, needed_s=5.0, from_s=0.5, lead="CHAR_ANDRE")["status"] == "REJECT"
+    assert FI.judge_face_track(samples([0.7] * 10), needed_s=5.0, from_s=0.5)["status"] == "PASS"
+    # no match anywhere before: the old rule (a take that never matched is judged by the median only) is unchanged
+    assert FI.drift_start(samples([0.3, 0.3, 0.7])) is None
+    assert FI.drift_start(samples([0.3, 0.3, 0.3]), matched0=True) == 0.25
+
+
+# C. the cache key follows the engine and the gate version
+def test_c_engine_and_gate_version_feed_the_cache_key(tmp_path):
+    assert QC_ENGINE_VERSION >= "2026-11-24.4" and FI.GATE_VERSION
+    shot = {"shot_id": "S1", "characters_present": []}
+    assert FI.build_context(shot, [], None, lead="CHAR_ANDRE")["gate"] == FI.GATE_VERSION
+    import muse_studio.cli as cli
+    src = Path(cli.__file__).read_text(encoding="utf-8")
+    assert '"engine": QC_ENGINE_VERSION' in src and '.get("engine_version") != QC_ENGINE_VERSION' in src
+
+
+# D. two correctly identified actors swapping places keep their own tracks
+def test_d_actors_swapping_places_keep_their_tracks():
+    frames = [(0.25 + 0.5 * i, [_face(vec(0.9), cx=100.0 + 120.0 * (i % 2)), _face([0.0, 1.0], cx=220.0 - 120.0 * (i % 2))])
+              for i in range(8)]
+    tracks = _run(frames)
+    assert [round(a, 2) for _, a, _ in tracks["CHAR_ANDRE"]] == [0.9] * 8
+    assert [round(a, 2) for _, a, _ in tracks["CHAR_JAYLEN"]] == [1.0] * 8
+    assert FI.judge_take(tracks, needed_s=4.0, lead="CHAR_ANDRE")["status"] == "PASS"
