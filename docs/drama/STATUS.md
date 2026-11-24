@@ -3,6 +3,8 @@
 - Decision: D (acc_2d9dce62, 16/200 today) goes to farmer25, capped at 170 today; ~14 kept for a possible P1 S07 redo
   while the Owner listens. Update: weekly is 0% on all 4 (reset 2026-11-25), A/B/C already run on bonus; D runs on
   bonus too (967M tokens, ~2M/video) and stops when bonus < 100M tokens.
+- Owner rule 2026-11-24 ("chạy cho tới khi hết sạch token thì thôi"): run every account until its tokens are used
+  up; no reserve, no 100M/170 limits. Only the provider cap (200/day) and quota-out stop an account.
 - Throughput/keyframe/QC/disk analysis given to the Owner (QC re-audits all clips each run: 43 s -> 1464 s, 193 min;
   half of the 190 min keyframe time was resends; 13.9 GB disk, ~11 GB of it copies). Owner to pick the first fix.
 
