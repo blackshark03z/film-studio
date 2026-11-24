@@ -46,7 +46,10 @@ TERMINAL = ("DONE", "FAILED", "SKIPPED", "NOT_RUN")
 # Muse video outage (HTTP 502/503, overloaded) in a failed receipt's reason/error text; quota/limit/policy text is not one
 OUTAGE_TEXT = ("upstream unavailable", "upstream_unavailable", "overloaded", "http 502", "http 503", "502/503",
                "upstream_failure", "generation did not complete")
-NOT_OUTAGE_TEXT = ("429", "quota", "limit", "captcha", "blocked", "policy")
+NOT_OUTAGE_TEXT = ("429", "quota", "limit", "captcha", "blocked", "policy", "verification", "unusual activity", "robot")
+# a failed receipt with this text is a block on the account (quota, CAPTCHA, verification): D14 never resends a wave
+# whose job carries one, even for its other (outage-text) shots
+BLOCK_TEXT = ("429", "quota", "captcha", "verification", "unusual activity", "robot")
 OUTAGE_FIELDS = ("reason", "error", "error_kind", "upstream_kind", "upstream_status")
 # intake child states that prove a send did NOT deliver: only these may be resent (D14). AMBIGUOUS / PENDING /
 # REGISTERED / a missing child are never resent.
@@ -84,6 +87,7 @@ class Wave:
     detail: Dict[str, Any] = field(default_factory=dict)
     resend_of: str = ""      # the first wave of a keyframe-resend chain ("" for a planned wave)
     resend_round: int = 0    # 0 for a planned wave, n for the nth automatic keyframe resend
+    backoff_s: float = 0.0   # D14: an outage resend waits this long (once) before its first attempt
 
 
 @dataclass
@@ -187,9 +191,12 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     kf_resend_max = raw.get("kf_resend_max", 1)
     if isinstance(kf_resend_max, bool) or not isinstance(kf_resend_max, int) or kf_resend_max < 0:
         raise PlanError("kf_resend_max is an integer >= 0")
-    outage_resend_max = raw.get("outage_resend_max", 3)
+    outage_resend_max = raw.get("outage_resend_max", 2)   # D14: at most 2 resends of one child
     if isinstance(outage_resend_max, bool) or not isinstance(outage_resend_max, int) or outage_resend_max < 0:
         raise PlanError("outage_resend_max is an integer >= 0")
+    outage_backoff = raw.get("outage_resend_backoff_s", 120)   # round n waits n * this (120 s, 240 s)
+    if isinstance(outage_backoff, bool) or not isinstance(outage_backoff, (int, float)) or outage_backoff < 0:
+        raise PlanError("outage_resend_backoff_s is a number >= 0")
     canary_max_fail = raw.get("canary_max_fail", 10)
     if isinstance(canary_max_fail, bool) or not isinstance(canary_max_fail, int) or canary_max_fail < 1:
         raise PlanError("canary_max_fail is an integer >= 1")
@@ -222,6 +229,7 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "kf_resend_max": kf_resend_max,
         # Muse video outage: one 1-shot canary wave at a time while it lasts, resend the outage-failed shots
         "outage_canary": bool(raw.get("outage_canary", True)), "outage_resend_max": outage_resend_max,
+        "outage_resend_backoff_s": float(outage_backoff),
         "canary_max_fail": canary_max_fail,
         # L63: re-probe an idle account before the broker's probe_max_age_s (6 h) runs out; 0 = only on a refusal
         "reprobe_after_s": max(0.0, float(raw.get("reprobe_after_s", 18000))),
@@ -507,7 +515,8 @@ class LaneRunner:
             if cid not in self.waves:
                 break
         c = Wave(cid, w.kind, [w.ids[0]], list(w.spec_args), list(w.after), w.accounts, None,
-                 resend_of=w.resend_of, resend_round=w.resend_round)
+                 resend_of=w.resend_of, resend_round=w.resend_round, backoff_s=w.backoff_s)
+        w.backoff_s = 0.0   # D14: the canary waits out the backoff; the rest of the wave goes after it
         c.detail.update(canary_of=w.wave_id)
         if w.resend_of:
             c.detail.update(resend_of=w.resend_of, resend_round=w.resend_round)
@@ -838,6 +847,20 @@ class LaneRunner:
             self._requeue(w)
             self._stop(low)
             return "stopped"
+        if w.backoff_s > 0:   # D14: space an outage resend out; no lease is held yet, only this wave waits
+            wait, w.backoff_s = w.backoff_s, 0.0
+            t0 = self.clock()
+            self._sleep(wait)
+            self._timing("lane_outage_backoff", t0, self.clock(), "WAITED", wave_id=w.wave_id, kind=w.kind,
+                         n=len(w.ids), wait_s=round(wait, 1))
+            if self.stop_event.is_set():   # the run stopped while this wave slept: nothing is sent
+                self._requeue(w)
+                return "stopped"
+            low = self._disk_gate(w, acct)   # the headroom may have shrunk during the wait
+            if low:
+                self._requeue(w)
+                self._stop(low)
+                return "stopped"
         w.attempts += 1
         stem = f"{w.wave_id}-{acct}-{w.attempts}"
         lease_key = f"{p['lease_prefix']}-{w.wave_id}-{w.kind}-{acct}-{w.attempts}"
@@ -948,7 +971,8 @@ class LaneRunner:
         kf_wave: Optional[Wave] = None
         if not ok:
             ok, kf_detail, kf_wave = self._kf_gate(w, intake, rc_prod == 0 and not unsettled)
-        verdict, out_detail, out_wave = self._outage_gate(w, intake, jd_path)
+        verdict, out_detail, out_wave = self._outage_gate(w, intake, jd_path,
+                                                          "QUOTA_OUT" if rc_prod == EXIT_QUOTA_OUT else "")
         self._custody.pop(acct, None)
         proven = not unsettled and self._proven_settled(intake)
         if proven:   # intake PROVED the job settled: nothing is owed any more (anything else stays journalled)
@@ -1061,10 +1085,10 @@ class LaneRunner:
 
     # ---- Muse video outage (canary + resend) -----------------------------------------------------------------------
     @staticmethod
-    def _outage_ids(jd_path: str) -> List[str]:
-        """Slot ids of the failed shot receipts below ``jd_path`` whose failure text is an upstream outage (502/503,
-        overloaded), not a quota / policy / block. Read-only; unreadable or malformed files are ignored."""
-        out: List[str] = []
+    def _failed_texts(jd_path: str) -> List[Tuple[str, str]]:
+        """(slot id, lower-cased failure text) of every failed shot receipt below ``jd_path``. Read-only; unreadable or
+        malformed files are ignored."""
+        out: List[Tuple[str, str]] = []
         try:
             files = sorted(Path(jd_path).rglob("*receipt*.json"))
         except (OSError, ValueError):
@@ -1080,14 +1104,31 @@ class LaneRunner:
             failed = doc.get("failed_shots")
             entries += [e for e in failed if isinstance(e, Mapping)] if isinstance(failed, list) else []
             for e in entries:
-                text = " ".join(str(e.get(k) or "") for k in OUTAGE_FIELDS).lower()
-                sid = str(e.get("slot_id") or e.get("shot_id") or "")
-                if sid and sid not in out and any(t in text for t in OUTAGE_TEXT) \
-                        and not any(t in text for t in NOT_OUTAGE_TEXT):
-                    out.append(sid)
+                out.append((str(e.get("slot_id") or e.get("shot_id") or ""),
+                            " ".join(str(e.get(k) or "") for k in OUTAGE_FIELDS).lower()))
         return out
 
-    def _outage_gate(self, w: Wave, intake: Mapping[str, Any], jd_path: str
+    @staticmethod
+    def _outage_ids(jd_path: str) -> List[str]:
+        """Slot ids of the failed shot receipts below ``jd_path`` whose failure text is an upstream outage (502/503,
+        overloaded), not a quota / policy / block. Read-only; unreadable or malformed files are ignored."""
+        out: List[str] = []
+        for sid, text in LaneRunner._failed_texts(jd_path):
+            if sid and sid not in out and any(t in text for t in OUTAGE_TEXT) \
+                    and not any(t in text for t in NOT_OUTAGE_TEXT):
+                out.append(sid)
+        return out
+
+    @staticmethod
+    def _block_text(jd_path: str) -> str:
+        """The first quota / CAPTCHA / verification marker in a failed receipt below ``jd_path`` ('' when none)."""
+        for _sid, text in LaneRunner._failed_texts(jd_path):
+            for t in BLOCK_TEXT:
+                if t in text:
+                    return t
+        return ""
+
+    def _outage_gate(self, w: Wave, intake: Mapping[str, Any], jd_path: str, blocked: str = ""
                      ) -> Tuple[Optional[Tuple[int, List[str]]], Dict[str, Any], Optional[Wave]]:
         """Classify a finished video wave. Returns (verdict (n videos produced, outage-failed ids) or None when there is
         nothing to classify, extra wave detail, resend wave for the outage-failed shots or None). The resend uses the
@@ -1114,6 +1155,12 @@ class LaneRunner:
                          shots=",".join(held))
         if not outage:
             return (n_ok, outage_all), detail, None
+        block = blocked or self._block_text(jd_path)
+        if block:   # D14: a quota-out / CAPTCHA / verification block is not an outage; never resend into it
+            detail["outage_resend_blocked"] = block
+            self._timing("lane_outage_resend", now, now, "BLOCKED", wave_id=w.wave_id, kind=w.kind, n=len(outage),
+                         shots=",".join(outage), reason=block)
+            return (n_ok, outage_all), detail, None
         if w.resend_round >= self.plan["outage_resend_max"]:
             detail["outage_unresolved"] = outage
             self._timing("lane_outage_resend", now, now, "UNRESOLVED", wave_id=w.wave_id, kind=w.kind, n=len(outage),
@@ -1129,7 +1176,8 @@ class LaneRunner:
                 new_id = root[:40 - len(suffix) - len(tag)] + tag + suffix
         new = Wave(new_id, "video", list(outage),
                    self._spec_args_for_resend(w.spec_args, self._take_index_of(w.spec_args) + 1),
-                   list(w.after), w.accounts, None, resend_of=root, resend_round=w.resend_round + 1)
+                   list(w.after), w.accounts, None, resend_of=root, resend_round=w.resend_round + 1,
+                   backoff_s=self.plan["outage_resend_backoff_s"] * (w.resend_round + 1))
         new.detail.update(resend_of=root, resend_round=new.resend_round)
         detail["outage_resend"] = {"wave_id": new_id, "ids": list(outage)}
         self._timing("lane_outage_resend", now, now, "QUEUED", wave_id=w.wave_id, kind=w.kind, n=len(outage),
@@ -1288,7 +1336,8 @@ class LaneRunner:
             kf_wave: Optional[Wave] = None
             if not ok:
                 ok, kf_detail, kf_wave = self._kf_gate(w, rcn, bool(rcn.get("ok")) and not unsettled)
-            verdict, out_detail, out_wave = self._outage_gate(w, rcn, jd_path)
+            verdict, out_detail, out_wave = self._outage_gate(w, rcn, jd_path,
+                                                              "QUOTA_OUT" if rc_prod == EXIT_QUOTA_OUT else "")
             self._custody.pop(acct, None)
             if not unsettled and self._proven_settled(rcn):
                 self._journal_drop(lease_key)

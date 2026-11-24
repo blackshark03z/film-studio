@@ -24,7 +24,10 @@
   Gap fixed — CHECK_ADDED: the gate resent every shot whose receipt said upstream-unavailable even when intake had the
   child AMBIGUOUS/PENDING (possibly sent). Now only children intake proves unsent (FAILED, FAILED_TERMINAL, NOT_SENT)
   are resent, each attempt with a new lease/child key; the rest go to `outage_held` + a `lane_outage_resend` HELD row.
-  Tests: `test_d14_*`.
+  Spec alignment (coordinator 2026-11-25): `outage_resend_max` default 3 -> 2; each resend waits
+  `outage_resend_backoff_s` x round (default 120 s, 240 s; timing row `lane_outage_backoff`); a wave is never resent
+  when Muse exited quota-out or any failed receipt of its job carries a quota/429/CAPTCHA/verification/blocked marker
+  (`outage_resend_blocked`, timing `BLOCKED`); a resend is a new take index, hence a new child key. Tests: `test_d14_*`.
 - L73 disk headroom (D21) — partly on main: `lane prepare` already refuses below `AFP_MIN_FREE_GB` (5 GB), but only after
   the lease was taken. CHECK_ADDED: the runner gates every wave before spec/acquire (plan `min_free_gb` > env >
   5 GB; worst of film_root, muse_film, logs; `disk_warn_gb` default 2x floor; floor 0 disables) and stops with
@@ -40,6 +43,16 @@
   a take id is still used once). Different `--take-index` per wave, one account per wave. Note: the outage resend bumps
   take_index by 1 and can land on a sibling's index (then TAKE_REUSED, fatal for that wave) — give resend-prone parallel
   takes spaced indexes. Tests: `tests/test_d25_parallel_takes.py`, `test_spec_parallel_take_*`.
+- L75 lane intake held an unsorted batch as REQUEST_MODIFIED_OR_MISSING (D26) — CHECK_ADDED. defect: a batch whose
+  `request.slots` were not in slot_id order was held AMBIGUOUS. Stage that missed it: the intake request check compared
+  the request's slot list with `JobStore.children()` (ORDER BY slot_id) as an ordered list. Check: `_same_slot_set`
+  compares them as sets (duplicates and extra/missing ids still refused). Tests: `test_s2_lite_intake.py` unsorted cases.
+- L76 `--reconcile-late-result` refused a mixed batch (D27) — CHECK_ADDED. defect: after an outage a batch holds RESULTs
+  and 502/503 failures; one failure kept the delivered RESULTs held. Check: the late reconcile also accepts a
+  FAILED_TERMINAL child proven by its own failed slot receipt with no clip (settled at 0, audited
+  `RECONCILE_LATE_FAILED`); RESULTs register and settle at spend (`RECONCILE_LATE_RESULT`); one transaction, all-or-
+  nothing; a child with no receipt, or a failed child with a clip, keeps the whole job held. Tests:
+  `tests/test_late_result_intake.py::test_late_reconcile_*mixed*|*failed*`.
 
 # 2026-11-25 00:10 — Owner goal: least wall time per film minute at good quality (no full run)
 - Owner: no full farmer25 run; finish the system, test + benchmark on the 3-5 min sample, find bottlenecks across the

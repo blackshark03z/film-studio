@@ -1005,8 +1005,7 @@ def test_canaries_that_keep_failing_give_up_the_video_but_not_the_stills(tmp_pat
     fake = OutageFake(tmp_path, lambda w, s: "" if w == "k1" else OUTAGE)
     plan = make_plan(tmp_path, [vwave("v1"), wave("k1", "stills"), vwave("v2", 2)], accounts=("A",), canary_max_fail=2)
     out = run(plan, fake)
-    assert states_of(out) == {"v1": "FAILED", "v1_o1_c1": "FAILED", "v1_o2": "FAILED", "v1_o3": "NOT_RUN",
-                              "v1_o1": "NOT_RUN", "k1": "DONE", "v2": "NOT_RUN"}
+    assert states_of(out) == {"v1": "FAILED", "v1_o1_c1": "FAILED", "v1_o2": "FAILED", "v1_o1": "NOT_RUN", "k1": "DONE", "v2": "NOT_RUN"}
     assert out["waves"]["v2"]["reason"] == "MUSE_VIDEO_OUTAGE: 2 canaries failed"
     assert [w for w, _ in spec_ids(fake)] == ["v1", "v1_o1_c1", "v1_o2", "k1"]   # full waves never went out again
     assert statuses(plan, "lane_outage") == ["ENTER", "GAVE_UP"]
@@ -1054,6 +1053,65 @@ def test_outage_resend_max_caps_the_resend_rounds(tmp_path, cap):
     assert list(out["waves"]) == (["v1"] if cap == 0 else ["v1", "v1_o1"])
     assert out["waves"][last]["outage_unresolved"] == ["s1", "s2"] and "outage_resend" not in out["waves"][last]
     assert statuses(plan, "lane_outage_resend") == (["UNRESOLVED"] if cap == 0 else ["QUEUED", "UNRESOLVED"])
+
+
+def test_d14_resends_at_most_twice_with_a_growing_backoff_and_a_fresh_child_each_time(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE)
+    plan = make_plan(tmp_path, [vwave("v1", 2)], accounts=("A",), outage_canary=False)
+    assert plan["outage_resend_max"] == 2 and plan["outage_resend_backoff_s"] == 120.0
+    sleeps: List[float] = []
+    out = run(plan, fake, sleeps)
+    assert list(out["waves"]) == ["v1", "v1_o1", "v1_o2"]   # the original + 2 resends, never a third
+    assert out["waves"]["v1_o2"]["outage_unresolved"] == ["s1", "s2"]
+    assert [x for x in sleeps if x >= 100] == [120.0, 240.0]
+    assert [r["wait_s"] for r in timing_rows(plan, "lane_outage_backoff")] == [120.0, 240.0]
+    takes = [spec_argv(fake, w)[0] for w in ("v1", "v1_o1", "v1_o2")]
+    assert [a[a.index("--take-index") + 1] for a in takes] == ["3", "4", "5"]   # a new take => a new child key
+
+
+@pytest.mark.parametrize("block", ["captcha required before generating", "account verification required (HTTP 503)",
+                                   "daily quota exceeded"])
+def test_d14_never_resends_when_a_receipt_carries_a_quota_captcha_or_verification_block(tmp_path, block):
+    # s1/s2 failed with an outage text, s3 with a block text: the account is blocked, so nothing is resent
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if s in ("s1", "s2") else block)
+    plan = make_plan(tmp_path, [vwave("v1", 3)], accounts=("A",), outage_canary=False)
+    out = run(plan, fake)
+    assert list(out["waves"]) == ["v1"] and out["waves"]["v1"]["outage_resend_blocked"]
+    assert statuses(plan, "lane_outage_resend") == ["BLOCKED"] and timing_rows(plan, "lane_outage_backoff") == []
+
+
+def test_d14_the_canary_of_a_resend_waits_out_the_backoff_not_the_rest(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" else "")
+    plan = make_plan(tmp_path, [vwave("v1")], accounts=("A",))
+    out = run(plan, fake)
+    assert states_of(out)["v1_o1_c1"] == "DONE" and states_of(out)["v1_o1"] == "DONE"
+    rows = timing_rows(plan, "lane_outage_backoff")
+    assert [(r["wave_id"], r["wait_s"]) for r in rows] == [("v1_o1_c1", 120.0)]
+
+
+def test_d14_a_stop_during_the_backoff_sends_nothing(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE)
+    plan = make_plan(tmp_path, [vwave("v1", 2)], accounts=("A",), outage_canary=False)
+    holder: Dict[str, Any] = {}
+
+    def sleeper(secs: float) -> None:
+        if secs >= 100:
+            holder["r"].stop_event.set()
+
+    holder["r"] = LR.LaneRunner(plan, runner=fake, sleep=sleeper, base_env={})
+    holder["r"].run()
+    assert [w for w, _ in spec_ids(fake)] == ["v1"]   # the resend never reached spec / acquire
+    assert not fake.of("acquire") or len(fake.of("acquire")) == 1
+
+
+def test_d14_never_resends_after_a_muse_quota_out(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE)
+    plan = make_plan(tmp_path, [vwave("v1", 2)], accounts=("A",), outage_canary=False)
+    produce = fake.producer_rc
+    fake.producer_rc = lambda acct, wave: (produce(acct, wave), LR.EXIT_QUOTA_OUT)[1]
+    out = run(plan, fake)
+    assert list(out["waves"]) == ["v1"] and out["waves"]["v1"]["outage_resend_blocked"] == "QUOTA_OUT"
+    assert statuses(plan, "lane_outage_resend") == ["BLOCKED"]
 
 
 def test_canary_refused_at_acquire_is_requeued_and_the_run_still_finishes(tmp_path):
@@ -1124,7 +1182,7 @@ def test_outage_ids_reads_failed_receipts_and_never_raises(tmp_path):
 
 def test_bad_outage_plan_keys_are_rejected_and_defaults_apply(tmp_path):
     plan = make_plan(tmp_path, [wave("a")])
-    assert (plan["outage_canary"], plan["outage_resend_max"], plan["canary_max_fail"]) == (True, 3, 10)
+    assert (plan["outage_canary"], plan["outage_resend_max"], plan["canary_max_fail"]) == (True, 2, 10)
     for key, bad in (("outage_resend_max", -1), ("outage_resend_max", True), ("outage_resend_max", 1.5),
                      ("canary_max_fail", 0), ("canary_max_fail", "x"), ("canary_max_fail", False)):
         with pytest.raises(LR.PlanError):

@@ -835,8 +835,9 @@ def main(argv: list[str] | None = None) -> int:
     ln.add_argument("--reconcile-late-result", action="store_true",
                     help="intake: audited release of a job held LANE_CUSTODY_AMBIGUOUS after the lane gave up waiting "
                          "(SUBMITTED_NO_RESULT) once Muse 'pool_runner recover-result' fetched the result zip: registers "
-                         "the exact RESULTs and settles them RECONCILE_LATE_RESULT; refuses (job stays held) unless "
-                         "EVERY child is an exact RESULT")
+                         "the exact RESULTs and settles them RECONCILE_LATE_RESULT (a child whose own failed receipt has no "
+                         "clip settles at 0 as RECONCILE_LATE_FAILED); refuses (job stays held) unless EVERY child "
+                         "is one of the two")
     ht =actions.add_parser("halt", help="machine-wide production halt (any Flow account warning stops ALL sending): "
                                           "status | set --reason | clear --by human:ID|agent:ID --reason [--include-pending]")
     ht.add_argument("verb", choices=["status", "set", "clear"])
