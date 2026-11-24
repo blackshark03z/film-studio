@@ -1,3 +1,10 @@
+# 2026-11-24 15:25 — Owner APPROVED farmer25 sample; full run starts
+- Owner, in chat, on `projects/farmer25_sample/MASTER_OUTPUT/farmer25_sample_ch05_06_mixed.mp4` (3:08, 42/42,
+  -14.7 LUFS): "Duyệt, chạy full". The sample-first rule for farmer is satisfied; farmer25-run starts the full 25-min run.
+- Known defects carried into the full run as resend targets: S508 (scene cut), S521 (camera drift), S522/S523 (dialogue
+  misaligned). Sound of the sample was not listened to by an agent; the full-run mix gets the sound review.
+- Full run starts on runtime -21 now (no wait); waves not yet started switch to -22 (outage canary) once it is built.
+
 # 2026-11-24 15:10 — farmer25 sample CH05+CH06 assembled (executor, Sonnet)
 - Sample master `D:/FilmStudio/projects/farmer25_sample/MASTER_OUTPUT/farmer25_sample_ch05_06_mixed.mp4`: 42/42 shots,
   188.3 s, -14.7 LUFS / -1.3 dBTP on the encoded file (gain +2.6 dB + alimiter on the assemble output, video copied).
@@ -12,7 +19,7 @@
   the batch receipt's batch_id. m8/m9 released to bench; A/C parked after real quota-outs (13:50/13:52).
 - Next: resend the 4 QC-fail shots via -21 on D/B once Muse video recovers, re-run qc-audit, swap clips, re-mix.
 
-# 2026-11-24 15:35 — L63 + quota park wait merged; runtime -21; Muse video outage confirmed
+# 2026-11-24 14:48 — L63 + quota park wait merged; runtime -21; Muse video outage confirmed
 - Merged claude/exciting-babbage-e97282 (47bc49af): the runner waits out a broker quota-out park (PARK n, broker adds
   "[retry in N s]", max_park_s 24 h) instead of retiring the account; L63: a stale / never-probed account is re-probed
   (accounts-verify + lane accounts + broker probe), max 3 re-probes; idle re-probe before the 6 h probe age. Conflicts
