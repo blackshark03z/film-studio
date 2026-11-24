@@ -264,7 +264,9 @@ def test_d1_position_of_another_thing_or_a_negation_is_only_a_warning():
     for text in ("Andre stands beside a lamp in the foreground left",
                  "Andre does not stand in the foreground left",
                  "Andre and a lamp in the foreground left",
-                 "Andre's lamp sits in the foreground left"):
+                 "Andre's lamp sits in the foreground left",
+                 "Andre places the towel in the foreground left",
+                 "Andre hangs a towel in the foreground left"):
         out = K.axis_text_conflicts(_beat("B02", action_summary=text), _bible())
         assert [f["severity"] for f in out] == ["WARN"], text
     own = K.axis_text_conflicts(_beat("B02", action_summary="Andre stands in the foreground left"), _bible())
@@ -277,12 +279,16 @@ def test_d3_a_part_seen_through_something_is_not_a_frame_with_only_that_part():
     out = K.framing_opening_conflicts(b)
     assert [f["severity"] for f in out] == ["WARN"] and K.body_part_only(b) is None
     assert pp.rate_shot(b, _bible())["level"] != "RED"
+    sticking = _beat("B06", framing="Wide Shot",
+                     opening_state="A house fills the frame; only her hands are visible sticking out of the window.")
+    assert [f["severity"] for f in K.framing_opening_conflicts(sticking)] == ["WARN"] and K.body_part_only(sticking) is None
     strong = _beat("B05", framing="Wide Shot", opening_state="only her hands visible in the frame")
     assert [f["severity"] for f in K.framing_opening_conflicts(strong)] == ["HARD"]
 
 
 def test_d2_only_explicit_leave_the_scene_states_carry():
     for state in ("taken in his hand, held at chest height", "not removed from the scene", "dropped on the mat",
+                  "no longer on his shoulder, folded on the bench", "carried away by Bryce", "leaves the towel on the bench",
                   "removed from his shoulder and folded", "he takes it and holds it"):
         assert not K.is_gone(state), state
     for state in ("thrown out of frame", "gone", "leaves the scene with Bryce", "destroyed", "off-screen"):
@@ -334,3 +340,25 @@ def test_d2_rekey_keeps_the_old_still_out_of_the_manifest_but_reports_it(tmp_pat
     f = K.rekey_findings(out)
     assert {x["class"] for x in f} == {"KEY_PROP_STATE_REKEY"} and {x["severity"] for x in f} == {"WARN"}
     assert {x["beat_id"] for x in f} == {"B09", "B10"}          # both beats shared the legacy key; both are named
+
+
+def test_d2_rekey_reports_a_key_that_narrowed_away_from_an_approved_ps_still():
+    """Old code carried 'taken in his hand, held ...' (ps_ key). It is no longer gone: the still approved under the old
+    ps_ key must be reported, not silently unbound."""
+    shots = _compile(_d2_beats())["shots"]
+    gone_key = shots[2]["keyframe_key"]
+    assert "__ps_" in gone_key
+    bible = _bible()
+    for c in bible["characters"]:
+        c["wardrobe_by_chapter"] = {}
+    bible["props_ledger"][0]["state_tracking"] = {"B03": "draped over his shoulder",
+                                                  "B08": "taken in his hand, held at chest height"}
+    ps_key = gone_key                                           # a key drawn while the state still counted as gone
+    out = ScreenplayCompiler.compile_shots(bible=bible, beats=_d2_beats(), strict_bible=False,
+                                           keyframes_map={ps_key: "assets/keyframes/old.png"})["shots"]
+    b09 = out[2]
+    assert "__ps_" not in b09["keyframe_key"] and "prop_state_carried" not in b09
+    r = b09.get("key_prop_state_rekey")
+    assert r and r["old_key"] == ps_key and r["new_key"] == b09["keyframe_key"] and r["old_still"].endswith("old.png")
+    assert not b09["first_frame_path"].endswith("old.png")
+    assert "KEY_PROP_STATE_REKEY" in {f["class"] for f in K.rekey_findings(out)}

@@ -45,11 +45,21 @@ _GAP_BREAKS = re.compile(
 _BODYISH = r"(?:shoulders?|backs?|heads?|silhouettes?|profiles?|faces?|figures?|bod(?:y|ies)|hair|hats?|torsos?|arms?|hands?)"
 
 
+_OWN_WORDS = frozenset(
+    "is are was were be been stands stand standing stood sits sit sitting waits wait waiting stays stay staying remains "
+    "remain positioned located appears fill fills filling occupy occupies occupying dominate dominates dominating "
+    "in at on to of the his her their and s side edge".split())
+_OWN_BODY = re.compile(rf"^{_BODYISH}$", re.I)
+
+
 def _own_position(gap: str) -> bool:
     """True when ``gap`` (the text between a character's name and a placement phrase) keeps the phrase the character's
     own: no negation, no other entity, no indefinite article, and a possessive only on the character's body."""
     g = gap.strip(" ,:-")
     if len(g.split()) > 12 or _GAP_BREAKS.search(g) or re.search(r"\b(?:a|an)\b", g, re.I):
+        return False
+    # whitelist: any other word between the name and the phrase may be another object ("places the towel in the ...")
+    if any(w not in _OWN_WORDS and not _OWN_BODY.match(w) for w in re.findall(r"[a-z]+", g.lower())):
         return False
     if re.search(r"['’]s", g):
         if not all(re.match(rf"(?:\w+\s+)?{_BODYISH}\b", x, re.I) for x in re.split(r"['’]s\s+", g)[1:2]):
@@ -129,9 +139,8 @@ def framing_tier(framing: Any) -> str:
     return ""
 
 
-_PART_QUALIFIER = re.compile(
-    r"^\s*(?:through|behind|beyond|from|inside|outside|under|over|past|between|around|across|via|within|"
-    r"in\s+(?!the\s+(?:frame|shot|view)\b)|at\b|on\b|against|beneath|above|below)", re.I)
+# The only tail that keeps an "only X visible" clause STRONG; any other tail (through/behind/sticking out of ...) is weak.
+_STRONG_TAIL = re.compile(r"(?:(?:in|within)\s+(?:the\s+)?(?:frame|shot|view))?", re.I)
 
 
 def only_clause(item: Dict[str, Any]) -> Optional[tuple]:
@@ -143,7 +152,8 @@ def only_clause(item: Dict[str, Any]) -> Optional[tuple]:
         text = str(item.get(field) or "")
         m = _ONLY_RE.search(text)
         if m:
-            strong = bool(re.match(r"\s*in\s+(?:the\s+)?(?:frame|shot|view)", text[m.end("parts"):], re.I)) or                 not _PART_QUALIFIER.match(text[m.end():])
+            tail = re.split(r"[.;,:\n]| and | while | as | but ", text[m.end():], maxsplit=1)[0].strip()
+            strong = bool(_STRONG_TAIL.fullmatch(tail))  # anything else after it ("through", "sticking out of" ...) is weak
             return m.group("parts").strip(), strong
     return None
 
@@ -291,9 +301,10 @@ def reverse_ots_findings(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> 
 # Only EXPLICIT leave-the-scene states count. "taken in his hand", "held", "carried", "dropped" and a bare "removed"
 # leave the prop in the scene, so they never carry (a wrong carry re-keys an approved still for nothing).
 _GONE_RE = re.compile(
-    r"\b(?:gone|destroyed|no longer (?:in|visible|present|on)|leaves?|left the (?:scene|room|frame|shot)|"
+    r"\b(?:gone|destroyed|no longer (?:in (?:the )?(?:scene|room|frame|shot|view)|on[- ]?screen)|"
+    r"leaves? (?:the )?(?:scene|room|frame|shot)|left the (?:scene|room|frame|shot)|"
     r"removed from the (?:scene|room|frame|shot)|off-?screen|off-?frame|out of (?:the )?(?:frame|shot|scene|view)|"
-    r"thrown away|carried (?:away|off)|taken away|taken out of)\b", re.I)
+    r"taken out of (?:the )?(?:scene|room|frame|shot))\b", re.I)
 _NEG_RE = re.compile(r"\b(?:not|never|nor|without|hasn['’]t|isn['’]t|doesn['’]t|won['’]t)\b|n['’]t\b", re.I)
 _HELD_RE = re.compile(r"\b(?:held|holds?|holding|in (?:his|her|their|one|the) hands?|in hand|clutch\w*|gripp\w*)\b", re.I)
 
