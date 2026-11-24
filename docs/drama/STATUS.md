@@ -312,6 +312,10 @@ Source: `C:\Users\ADMIN\Documents\Nghiên cứu\Video\Kiểm chứng muse\Bao-ca
   re-probed after `reprobe_after_s` (plan, default 18000 = 5 h, 0 = off) since this runner's last probe. COOLDOWN /
   weekly<=0 without bonus / failed verify or probe retires the account; a login block (exit 4) stops the run. At most
   `max_reprobes` (3) refusal-driven re-probes without an admitted wave, then retire. Needs merge + a new runtime build.
+- Quota park in a long run (2026-11-24): the broker refusal now ends with `[retry in N s]`; the lane runner treats
+  "is out of quota until" + that token as a PARK (not RETIRE): the lane sleeps in `max_wait_s` chunks (not counted in
+  `max_account_waits`, other accounts take the waves meanwhile, sleep ends early when no wave is left) and uses the account
+  again after the park. Retire only if N > plan `max_park_s` (default 86400) or the text has no token (older broker).
 - CLI: `broker probe --bonus-remaining-pct`, lane `accounts` reports `bonus_remaining_pct` from `usage_info`.
 - Takes effect in the next runtime tag (-12); tag -11 lanes keep the old rule.
 - Readiness 2026-11-23 15:29 (snapshot): all 4 Muse accounts have 1B bonus (100%), 0-6 videos today.

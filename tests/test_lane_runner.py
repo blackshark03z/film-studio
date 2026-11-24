@@ -485,9 +485,45 @@ def test_provider_quota_out_retires_only_that_account_and_the_other_account_carr
     assert not out["stop_reason"]
 
 
-def test_a_broker_quota_out_refusal_retires_the_account_at_acquire(tmp_path):
+PARK = "pinned account A is out of quota until 2026-11-25 00:00 (the provider reported quota-out) [retry in {n} s]"
+
+
+def test_classify_quota_park_waits_with_the_remaining_seconds_and_retires_when_untimed():
+    assert LR._classify_account_refusal(PARK.format(n=7200)) == ("PARK", 7200.0)
+    untimed = "pinned account A is out of quota until 2026-11-25 00:00 (the provider reported quota-out)"
+    assert LR._classify_account_refusal(untimed) == ("RETIRE", 0.0)        # an older broker: cannot be timed
+
+
+def test_a_quota_parked_account_waits_out_the_park_and_takes_the_wave_afterwards(tmp_path):
+    """The park outlasts max_account_waits (3) and max_wait_s (5): it is one long wait in chunks, then A is used again."""
+    fake = Fake()
+    n = {"A": 0}
+
+    def acquire(a, w):
+        n["A"] += 1
+        if n["A"] <= 8:
+            return {"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": PARK.format(n=(9 - n["A"]) * 5)}
+        return {"ok": True, "code": "OK", "lease": {"lease_token": TOKEN}}
+    fake.acquire = acquire
+    sleeps: List[float] = []
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    out = run(plan, fake, sleeps)
+    assert out["counts"]["DONE"] == 1 and not out["accounts"]["A"]["retired"]
+    assert sleeps == [5.0] * 8                                              # chunks capped at max_wait_s
+    assert {r["status"] for r in timing_rows(plan, "lane_wait")} == {"PARK"}
+
+
+def test_a_park_longer_than_max_park_s_retires_the_account_and_the_other_account_carries_on(tmp_path):
+    fake = Fake()
+    fake.acquire = lambda a, w: ({"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": PARK.format(n=7200)} if a == "A" else
+                                 {"ok": True, "code": "OK", "lease": {"lease_token": TOKEN}})
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")], max_park_s=3600), fake)
+    assert out["counts"]["DONE"] == 2 and "out of quota until" in out["accounts"]["A"]["retired"]
+    assert not out["accounts"]["B"]["retired"]
+
+
+def test_an_untimed_quota_refusal_retires_the_account_at_acquire(tmp_path):
     reason = "pinned account A is out of quota until 2026-11-25 00:00 (the provider reported quota-out)"
-    assert LR._classify_account_refusal(reason) == ("RETIRE", 0.0)
     fake = Fake()
     fake.acquire = lambda a, w: ({"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": reason} if a == "A" else
                                  {"ok": True, "code": "OK", "lease": {"lease_token": TOKEN}})

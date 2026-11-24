@@ -77,7 +77,8 @@ class Account:
 
 def _classify_account_refusal(reason: str) -> Tuple[str, float]:
     """(action, seconds) for a NO_ACCOUNT_LEASE reason of a pinned account:
-    WAIT n | RETIRE | WAVE_SKIP | BACKOFF | BUSY | REPROBE (stale or never-probed quota probe)."""
+    WAIT n | PARK n (broker quota-out park, n s left) | RETIRE | WAVE_SKIP | BACKOFF | BUSY | REPROBE (stale or
+    never-probed quota probe)."""
     r = reason or ""
     if "QUARANTINED_PENDING_RECONCILE" in r:
         return "RETIRE", 0.0
@@ -86,7 +87,12 @@ def _classify_account_refusal(reason: str) -> Tuple[str, float]:
     m = re.search(r"cools down for (\d+(?:\.\d+)?) s", r)
     if m:
         return "WAIT", float(m.group(1))
-    if re.search(r"daily video cap|daily quota|weekly quota|; needs \d|is out of quota until", r):
+    if "is out of quota until" in r:
+        # a broker quota-out park (rolling window, backoff): the account is usable again when it ends. The broker
+        # appends "[retry in N s]"; a refusal without it cannot be timed, so it retires like a hard quota signal.
+        m = re.search(r"\[retry in (\d+) s\]", r)
+        return ("PARK", float(m.group(1))) if m else ("RETIRE", 0.0)
+    if re.search(r"daily video cap|daily quota|weekly quota|; needs \d", r):
         return "RETIRE", 0.0
     # after the RETIRE rule: "weekly quota X% is below the reserve ...; re-probe requested" is a quota signal, not a stale probe
     if "re-probe requested" in r:
@@ -147,6 +153,7 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "lease_prefix": str(raw.get("lease_prefix") or "L-run"), "dep_policy": policy,
         "backoff_s": float(raw.get("backoff_s", 60)), "max_wait_s": float(raw.get("max_wait_s", 600)),
         "max_account_waits": int(raw.get("max_account_waits", 60)),
+        "max_park_s": float(raw.get("max_park_s", 86400)),   # longest broker quota park a lane sits out (else retire)
         "max_wave_attempts": int(raw.get("max_wave_attempts", 6)),
         "intake_retries": max(0, int(raw.get("intake_retries", 2))),
         "async_collect": bool(raw.get("async_collect", False)),
@@ -215,7 +222,7 @@ class LaneRunner:
         self.run_cmd = runner
         self.clock = clock
         self.stop_event = threading.Event()
-        self._sleep = sleep or (lambda s: self.stop_event.wait(s))
+        self._sleep = sleep or self._idle_sleep
         self.waves: Dict[str, Wave] = {w.wave_id: w for w in plan["waves"]}
         # per-account custody of the attempt in flight: lease key, token (until the producer starts), job dir, whether
         # the producer step began. Read only by _runner_error, when an exception leaves a lease behind.
@@ -299,6 +306,20 @@ class LaneRunner:
             return False
         want = ("DONE",) if self.plan["dep_policy"] == "done" else ("DONE", "FAILED")
         return all(self.waves[d].state in want for d in w.after)
+
+    def _idle_sleep(self, secs: float) -> None:
+        """Sleep ``secs`` s; end early on a stop or once no wave is left to run (so a lane waiting out a long quota park
+        does not hold the run open after the other lanes finished everything)."""
+        end = time.monotonic() + secs
+        with self.cond:
+            while not self.stop_event.is_set() and not self._none_left():
+                left = end - time.monotonic()
+                if left <= 0:
+                    return
+                self.cond.wait(timeout=min(left, 5.0))
+
+    def _none_left(self) -> bool:
+        return not any(w.state in ("PENDING", "RUNNING") for w in self.waves.values())
 
     def _next(self, acct: str) -> Optional[Wave]:
         """Block until a wave is ready for ``acct``; None when this account has nothing left to do."""
@@ -627,6 +648,8 @@ class LaneRunner:
             return "done"
         if code == "NO_ACCOUNT_LEASE":
             action, secs = _classify_account_refusal(reason)
+            if action == "PARK" and secs > self.plan["max_park_s"]:   # beyond the horizon this run is willing to sit out
+                action = "RETIRE"
             if action == "RETIRE":
                 self._requeue(w)
                 return f"retire:{reason[:200]}"
@@ -638,6 +661,8 @@ class LaneRunner:
                 return f"reprobe:{reason[:200]}"
             if action == "WAIT":
                 return f"wait:{secs:.0f}"
+            if action == "PARK":      # another account may take the wave meanwhile; this one comes back when the park ends
+                return f"park:{secs:.0f}"
             return "busy" if action == "BUSY" else f"wait:{self.plan['backoff_s']:.0f}"
         # LEASE_EXISTS / LEASE_HELD and anything unknown: try again (a new attempt is a new lease key)
         if w.attempts >= self.plan["max_wave_attempts"]:
@@ -756,10 +781,11 @@ class LaneRunner:
                 return
             if outcome == "requeue":
                 continue
-            a.waits += 1
-            if a.waits > self.plan["max_account_waits"]:
-                self._retire(acct, f"waited {a.waits - 1} times without a lease")
-                return
+            if not outcome.startswith("park:"):   # a quota park is one long wait in max_wait_s chunks, not N failed waits
+                a.waits += 1
+                if a.waits > self.plan["max_account_waits"]:
+                    self._retire(acct, f"waited {a.waits - 1} times without a lease")
+                    return
             secs = self.plan["backoff_s"] if outcome == "busy" else float(outcome.split(":", 1)[1])
             secs = max(1.0, min(secs + 1.0, self.plan["max_wait_s"]))
             t_w = self.clock()
