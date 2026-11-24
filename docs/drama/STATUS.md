@@ -1,3 +1,19 @@
+# 2026-11-24 21:45 — runtime -24 built; -16 pruned; lane fix + farmer25 redo dispatched
+- New coordinator session (local_06ab40ac child). Tag `studio-rt-20261124-24` on 26d054ff (face gate + exposure floor),
+  manifest sha256 41b22d32...a6de, built with `--browsers-from .../studio-rt-20261124-23.browsers --no-prune`,
+  `runtime check` ok.
+- Stale job rows: farmer25 k043, k045, ab_b1 (ADMITTED, never started: job dir holds only batch_request.json, no broker
+  children) -> `lane intake --no-muse-steps` -> AMBIGUOUS `BROKER_CHILD_MISSING` (no spend). kv010-kv018 (QUEUED, empty
+  dir, pin -17) and ab_b3/ab_b6 (ADMITTED, pin -23) cannot be closed by any CLI today (intake refuses QUEUED
+  JOB_NOT_ADMITTED) -> folded into the lane fix brief; reconcile them after merge, then prune -17.
+  p1_farmer_demo has 21 stale ADMITTED rows (11-23) naming already-pruned tags (pin nothing): same cleanup after merge.
+- Pruned -16 (1.73 GB, dry run first); removed merged clean worktree throughput-opt-44a669 (0 reparse points).
+  D: 4.7 -> 6.6 GB free (lane LOW_DISK floor = 5 GB, AFP_MIN_FREE_GB).
+- Executor lane-prepared-fix (local_6f9bb13c, Sonnet, worktree branch claude/lane-prepared-fix-792bbb): PREPARING after
+  NOT_SENT_PROVEN/quota-out, `--reconcile-prepared` refusal, SHOT_VERSION_BUSY burns, ADMITTED/QUEUED never-started rows.
+- farmer25 redo executor (re-key 8 + resend ~18 shots on -24, face gate trim/chain): proposed as a card (task_8225523e);
+  the app refused an automatic start from an event turn -> needs one click by the user.
+
 # 2026-11-24 21:00 — face-gate MERGED (9dfae010); next: runtime tag + trim/chain resend
 - face-gate (L67) merged: cf766f4b..ec0416c4. Codex 3 rounds: round-1 7 findings fixed; round-2 4 findings (A lead
   ownership hold across face gaps, B trim_in-seeded drift runs, C QC_ENGINE_VERSION 2026-11-24.4 + GATE_VERSION in the
