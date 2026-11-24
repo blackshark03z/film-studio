@@ -1757,3 +1757,157 @@ def test_d21_a_relative_root_is_probed_where_the_subprocesses_run(tmp_path):
     LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={},
                   disk_probe=lambda p: seen.append(str(p)) or 50 * GB).run()
     assert str(cwd / "filmrel") in seen and all(Path(s).is_absolute() for s in seen)
+
+
+# ---- WS-C round 2: M1 producer pid, M2 shared block markers, M3 halt blocks resends, next free take index -----------------
+LIMIT_24H = "account video limit for the last 24 hours reached"
+
+
+def test_m2_every_muse_quota_and_captcha_marker_is_a_resend_block(tmp_path):
+    from muse_studio.core.headless_muse_client import HeadlessMuseClient as H
+    for marker in (*H.QUOTA_MARKERS, *H.CAPTCHA_MARKERS):
+        d = tmp_path / marker.replace(" ", "_").replace("/", "_")
+        d.mkdir()
+        (d / "s1_receipt.json").write_text(json.dumps({"slot_id": "s1", "status": "failed",
+                                                       "reason": f"upstream unavailable; {marker}"}), encoding="utf-8")
+        assert LR.LaneRunner._block_text(str(d)), marker
+
+
+def test_m2_a_mixed_503_and_24h_limit_batch_is_never_resent(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if s in ("s1", "s2") else LIMIT_24H)
+    plan = make_plan(tmp_path, [vwave("v1", 3)], accounts=("A",), outage_canary=False)
+    out = run(plan, fake)
+    assert list(out["waves"]) == ["v1"] and out["waves"]["v1"]["outage_resend_blocked"]
+    assert statuses(plan, "lane_outage_resend") == ["BLOCKED"]
+
+
+@pytest.mark.parametrize("how", ["exit_halted", "stop_code"])
+def test_m3_a_halt_blocks_the_outage_resend(tmp_path, how):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE)
+    if how == "exit_halted":
+        produce = fake.producer_rc
+        fake.producer_rc = lambda acct, wave: (produce(acct, wave), LR.EXIT_HALTED)[1]
+    else:
+        base = fake.intake_override
+        fake.intake_override = lambda wave, n: {**base(wave, n), "code": "PRODUCTION_HALT"}
+    plan = make_plan(tmp_path, [vwave("v1", 2)], accounts=("A",), outage_canary=False)
+    out = run(plan, fake)
+    assert list(out["waves"]) == ["v1"] and "outage_resend" not in out["waves"]["v1"]
+    assert out["waves"]["v1"]["outage_resend_blocked"] in ("HALTED", "STOP_PRODUCTION_HALT")
+    assert statuses(plan, "lane_outage_resend") == ["BLOCKED"] and timing_rows(plan, "lane_outage_backoff") == []
+
+
+def test_d14_a_resend_takes_the_next_free_take_index_not_a_siblings(tmp_path):
+    # D25: v2 is a parallel take (4) of the same shots as v1 (3); v1's resend on +1 would collide with it (TAKE_REUSED)
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" else "")
+    plan = make_plan(tmp_path, [vwave("v1", 2), vwave("v2", 2, spec_args=["--take-index", "4"])], accounts=("A",),
+                     outage_canary=False)
+    out = run(plan, fake)
+    assert out["waves"]["v1"]["outage_resend"]["wave_id"] == "v1_o1"
+    (a,) = spec_argv(fake, "v1_o1")
+    assert a[a.index("--take-index") + 1] == "5"
+    (b,) = spec_argv(fake, "v2")
+    assert b[b.index("--take-index") + 1] == "4"
+
+
+def test_d14_a_resend_ignores_a_sibling_take_of_other_shots(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" else "")
+    other = {"wave_id": "v2", "kind": "video", "ids": ["z1"], "spec_args": ["--take-index", "4"]}
+    plan = make_plan(tmp_path, [vwave("v1", 2), other], accounts=("A",), outage_canary=False)
+    run(plan, fake)
+    (a,) = spec_argv(fake, "v1_o1")
+    assert a[a.index("--take-index") + 1] == "4"
+
+
+def test_d14_two_siblings_resending_at_once_never_pick_the_same_take_index(tmp_path):
+    # review finding: a resend wave is added only after the gate returns, so two D25 siblings (takes 1 and 2) that both
+    # hit an outage used to read the same sibling set and both choose 3 -> TAKE_REUSED on one of them
+    plan = make_plan(tmp_path, [vwave("a", 2, spec_args=["--take-index", "1"]),
+                                vwave("b", 2, spec_args=["--take-index", "2"])], accounts=("A",), outage_canary=False)
+    r = LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={})
+    a, b = r.waves["a"], r.waves["b"]
+    ids = list(a.ids)
+    ta, tb = r._free_take_index(a, ids), r._free_take_index(b, ids)
+    assert ta == 3 and tb == 4 and ta != tb
+    assert r._free_take_index(a, ids) == 5          # asked again: the earlier picks stay reserved
+
+
+def test_m2_a_credits_refunded_outage_text_is_still_an_outage(tmp_path):
+    # review finding: a bare "credit" marker turned "credits refunded" outage text into a block and a non-outage
+    fake = OutageFake(tmp_path, lambda w, s: "HTTP 503 upstream unavailable, credits refunded" if w == "v1" else "")
+    plan = make_plan(tmp_path, [vwave("v1", 2)], accounts=("A",), outage_canary=False)
+    out = run(plan, fake)
+    assert out["waves"]["v1"].get("outage_resend", {}).get("wave_id") == "v1_o1", out["waves"]["v1"]
+
+
+class PidFake(Fake):
+    """A runner that reports the producer's process pid through ``on_start`` like ``default_runner`` does."""
+
+    def __init__(self, logs: Path, pid: int = 4242) -> None:
+        super().__init__()
+        self.logs, self.pid = logs, pid
+        self.seen: List[Any] = []
+
+    def __call__(self, argv, cwd, env, stdin_text, err_path, on_start=None):
+        if argv[2] == "muse_studio.pool_runner" and on_start is not None:
+            on_start(self.pid)
+            self.seen.append([dict(e) for e in journal_of(self.logs)])
+        return super().__call__(argv, cwd, env, stdin_text, err_path)
+
+
+def test_m1_the_producer_pid_is_journalled_while_it_runs_and_cleared_after(tmp_path):
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    logs = Path(plan["logs_dir"])
+    fake = PidFake(logs)
+    out = run(plan, fake)
+    assert out["waves"]["w1"]["state"] == "DONE" and journal_of(logs) == []
+    ((e,),) = fake.seen
+    assert e["producer"] is True and e["producer_pid"] == 4242 and e["pid"] == os.getpid()
+    assert TOKEN not in json.dumps(e)
+
+
+def test_m1_a_crash_after_the_producer_started_leaves_its_pid_in_the_journal(tmp_path):
+    class Crash(PidFake):
+        def __call__(self, argv, cwd, env, stdin_text, err_path, on_start=None):
+            rc = super().__call__(argv, cwd, env, stdin_text, err_path, on_start)
+            if argv[2] == "muse_studio.pool_runner":
+                raise RuntimeError("runner died")
+            return rc
+
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    logs = Path(plan["logs_dir"])
+    run(plan, Crash(logs))
+    (e,) = journal_of(logs)
+    assert e["producer_pid"] == 4242 and e["jd"] == "job-w1"
+
+
+def test_m1_a_live_producer_holds_custody_and_no_intake_runs_while_it_lives(tmp_path):
+    logs = tmp_path / "logs"
+    seed_journal(logs, entry("w9", "A", producer_pid=LIVE_PID))   # the runner (DEAD_PID) died, its producer did not
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w1")]), fake)
+    assert "job-w9" not in intake_jobs(fake) and fake.of("release") == []
+    (held,) = out["resumed"]["held"]
+    assert held["job"] == "job-w9" and f"producer pid {LIVE_PID} is still running" == held["why"]
+    assert out["resumed"]["intake"] == [] and out["accounts"]["A"]["retired_kind"] == "CUSTODY_HELD"
+    assert [e["jd"] for e in journal_of(logs)] == ["job-w9"]        # still owed, now in this run's own journal
+    assert out["waves"]["w1"]["state"] == "DONE" and out["waves"]["w1"]["account"] == "B"
+
+
+def test_m1_a_dead_or_unrecorded_producer_is_settled_by_intake_as_before(tmp_path):
+    logs = tmp_path / "logs"
+    seed_journal(logs, entry("w8", "A", producer_pid=DEAD_PID), entry("w9", "B", producer_pid=0))
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w1")]), fake)
+    assert [j for j in intake_jobs(fake) if j != "job-w1"][:2] == ["job-w8", "job-w9"]
+    assert out["resumed"]["held"] == []
+    assert journal_of(logs) == []
+
+
+def test_m1_default_runner_reports_the_pid_of_the_process_it_started():
+    import sys
+    seen: List[int] = []
+    rc, out = LR.default_runner([sys.executable, "-c", "import sys; print(sys.stdin.read())"], None, dict(os.environ),
+                                "hi", None, on_start=seen.append)
+    assert rc == 0 and out.strip() == "hi" and len(seen) == 1 and seen[0] > 0
+    assert LR.default_runner([sys.executable, "-c", "pass"], None, dict(os.environ), None, None) == (0, "")

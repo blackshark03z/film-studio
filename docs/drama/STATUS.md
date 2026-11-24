@@ -1,5 +1,5 @@
 # 2026-11-25 WS-C lane custody (branch claude/lane-custody-ws-c): D18 D20 D13 D14 D21 D25
-- Ledger ids L69-L74 are provisional (WS-A/WS-B may claim the same range); renumber at merge if they collide.
+- Ledger ids L69-L78 are provisional (WS-A/WS-B may claim the same range); renumber at merge if they collide.
 - L69 slot receipt without `batch_id` read as AMBIGUOUS (D18) — status CHECK_ADDED + code fixed.
   defect class: attribution. Stage that missed it: `classify_children` (producer) and `_receipt_problem` (intake) both
   demanded the id on every slot receipt; Muse sometimes omits it (rq_02 S614: valid clip, AMBIGUOUS/BATCH_ID_MISMATCH).
@@ -20,6 +20,10 @@
   or corrupt journal STOPS the run (CUSTODY_JOURNAL_UNREADABLE, file kept); a journal that cannot be written stops the
   run before any send. Plan `resume: true` also credits a wave in flight at the crash only with the same fingerprint, an
   OK intake and exactly the wave's REGISTERED children. Codex round 1 (7 High) drove this design. Tests: `test_d13_*`.
+  Round 2 (M1): on Windows the producer outlives a dead runner, and an intake before its result is in marks the job
+  AMBIGUOUS LANE_RESULT_MISSING for good. The journal now carries `producer_pid` (set by `default_runner(on_start=...)`
+  the moment the producer exists, 0 after it exits); a resume that finds that pid alive holds custody (no intake, the
+  account CUSTODY_HELD, entry kept) and a rerun after the producer exits settles it. Tests: `test_m1_*`.
 - L72 video auto-resend (D14) — mostly on main (outage gate 1635b6e7: resend wave `_o<n>`, take+1, max 3, canary).
   Gap fixed — CHECK_ADDED: the gate resent every shot whose receipt said upstream-unavailable even when intake had the
   child AMBIGUOUS/PENDING (possibly sent). Now only children intake proves unsent (FAILED, FAILED_TERMINAL, NOT_SENT)
@@ -28,6 +32,11 @@
   `outage_resend_backoff_s` x round (default 120 s, 240 s; timing row `lane_outage_backoff`); a wave is never resent
   when Muse exited quota-out or any failed receipt of its job carries a quota/429/CAPTCHA/verification/blocked marker
   (`outage_resend_blocked`, timing `BLOCKED`); a resend is a new take index, hence a new child key. Tests: `test_d14_*`.
+  Round 2 (Opus review M2/M3): `BLOCK_TEXT` now covers every `HeadlessMuseClient.QUOTA_MARKERS` + `CAPTCHA_MARKERS`
+  entry (a pin test fails when Muse adds one the runner misses), so a 503 + "video limit for the last 24 hours" batch
+  is never resent; a producer exit EXIT_HALTED or an intake STOP code (`_resend_block`) blocks the resend wave; the
+  resend takes the next FREE take index (above its own, not used by another wave of the same shots), so it cannot
+  land on a D25 parallel sibling (TAKE_REUSED). Tests: `test_m2_*`, `test_m3_*`, `test_d14_a_resend_*`.
 - L73 disk headroom (D21) — partly on main: `lane prepare` already refuses below `AFP_MIN_FREE_GB` (5 GB), but only after
   the lease was taken. CHECK_ADDED: the runner gates every wave before spec/acquire (plan `min_free_gb` > env >
   5 GB; worst of film_root, muse_film, logs; `disk_warn_gb` default 2x floor; floor 0 disables) and stops with
@@ -40,9 +49,8 @@
   cost a round. New check/opt-in: `lane-design spec --parallel-take` (plan `spec_args`) gives the wave child keys ending
   `_par` and the broker shot key `<shot>:v<N>#t<take>`; two such children conflict only with the same take, and every
   non-opted-in send still conflicts with any take of its version (a batch still never holds two takes of one version;
-  a take id is still used once). Different `--take-index` per wave, one account per wave. Note: the outage resend bumps
-  take_index by 1 and can land on a sibling's index (then TAKE_REUSED, fatal for that wave) — give resend-prone parallel
-  takes spaced indexes. Tests: `tests/test_d25_parallel_takes.py`, `test_spec_parallel_take_*`.
+  a take id is still used once). Different `--take-index` per wave, one account per wave. The outage resend now picks the next
+  take index no other wave of the same shots uses (L72 round 2), so it no longer lands on a sibling's. Tests: `tests/test_d25_parallel_takes.py`, `test_spec_parallel_take_*`.
 - L75 lane intake held an unsorted batch as REQUEST_MODIFIED_OR_MISSING (D26) — CHECK_ADDED. defect: a batch whose
   `request.slots` were not in slot_id order was held AMBIGUOUS. Stage that missed it: the intake request check compared
   the request's slot list with `JobStore.children()` (ORDER BY slot_id) as an ordered list. Check: `_same_slot_set`
@@ -53,6 +61,22 @@
   `RECONCILE_LATE_FAILED`); RESULTs register and settle at spend (`RECONCILE_LATE_RESULT`); one transaction, all-or-
   nothing; a child with no receipt, or a failed child with a clip, keeps the whole job held. Tests:
   `tests/test_late_result_intake.py::test_late_reconcile_*mixed*|*failed*`.
+- L77 a normal intake settled a failed-receipt child at full spend (ticket after D27) — CHECK_ADDED. defect: a
+  FAILED_TERMINAL child (own failed receipt, no clip) was closed at its whole reservation, so a failed shot counted as
+  spent. Check: decide_child stores `failed_receipt` evidence (same identity/no-clip rule as D27) and the post-commit
+  settle closes such a child at 0 without an audit row; the quota-out park (written before the settle) is untouched,
+  because only a spend > 0 clears a park. Tests: `test_normal_intake_*` in `tests/test_late_result_intake.py`.
+  Known: a failed render Muse still bills (policy block after render start) is counted at 0, same accepted policy as
+  D27, now for every job.
+- L78 D18b a FAILED slot receipt without batch_id was BATCH_ID_MISMATCH (farmer25 job 282f5e30684f, m8 quarantined) —
+  CHECK_ADDED. defect: D18 vouched only through the batch receipt's `shots`; a failed slot is listed only in
+  `failed_shots`. Check: `classify_children` also vouches when `failed_shots` holds an exact item (request_id + job
+  batch_id) and the slot receipt itself says failed; foreign slot batch_id / other-batch fail item / ok slot receipt
+  stay AMBIGUOUS. Tests: `test_d18b_*` in `src/muse_studio/tests/test_round_a_lane_muse.py`.
+- Round 2 review (Opus, not Codex) follow-ups: resend take indexes are reserved under `cond` (two D25 siblings in an
+  outage no longer pick the same index); `credit` block marker narrowed to out of/insufficient credit(s). Known and
+  left: after M1 holds custody for a live producer, the later resume has no producer exit code (intake gets 1), so a
+  quota-out exit of an orphaned producer is not parked from the code (intake evidence still decides).
 
 # 2026-11-25 00:10 — Owner goal: least wall time per film minute at good quality (no full run)
 - Owner: no full farmer25 run; finish the system, test + benchmark on the 3-5 min sample, find bottlenecks across the

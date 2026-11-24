@@ -18,6 +18,7 @@ every log this module writes. Sends happen only in the producer; this module nev
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -46,10 +47,15 @@ TERMINAL = ("DONE", "FAILED", "SKIPPED", "NOT_RUN")
 # Muse video outage (HTTP 502/503, overloaded) in a failed receipt's reason/error text; quota/limit/policy text is not one
 OUTAGE_TEXT = ("upstream unavailable", "upstream_unavailable", "overloaded", "http 502", "http 503", "502/503",
                "upstream_failure", "generation did not complete")
-NOT_OUTAGE_TEXT = ("429", "quota", "limit", "captcha", "blocked", "policy", "verification", "unusual activity", "robot")
+NOT_OUTAGE_TEXT = ("429", "quota", "limit", "captcha", "blocked", "policy", "verification", "unusual activity", "robot",
+                    "turnstile", "out of credit", "insufficient credit", "no credits remaining", "out of usage",
+                    "hết lượt", "verify you are human")
 # a failed receipt with this text is a block on the account (quota, CAPTCHA, verification): D14 never resends a wave
 # whose job carries one, even for its other (outage-text) shots
-BLOCK_TEXT = ("429", "quota", "captcha", "verification", "unusual activity", "robot")
+# (Muse's own QUOTA_MARKERS + CAPTCHA_MARKERS, headless_muse_client.py; a test pins that every one is matched here)
+BLOCK_TEXT = ("429", "quota", "captcha", "verification", "unusual activity", "robot", "turnstile", "verify you are human",
+              "limit reached", "daily limit", "video limit", "daily budget", "out of credit", "insufficient credit",
+              "no credits remaining", "out of usage", "hết lượt")
 OUTAGE_FIELDS = ("reason", "error", "error_kind", "upstream_kind", "upstream_status")
 # intake child states that prove a send did NOT deliver: only these may be resent (D14). AMBIGUOUS / PENDING /
 # REGISTERED / a missing child are never resent.
@@ -274,15 +280,23 @@ def _check_acyclic(waves: List[Wave]) -> None:
 
 
 def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, str], stdin_text: Optional[str],
-                   err_path: Optional[Path]) -> Tuple[int, str]:
+                   err_path: Optional[Path], on_start: Optional[Callable[[int], None]] = None) -> Tuple[int, str]:
+    """Run one command. ``on_start(pid)`` is called right after the process exists (D13: the runner journals the producer
+    pid, because on Windows the producer survives the runner's death)."""
     err = open(err_path, "wb") if err_path else subprocess.DEVNULL
     try:
-        p = subprocess.run(list(argv), cwd=cwd, env=dict(env), input=(stdin_text or "").encode("utf-8"),
-                           stdout=subprocess.PIPE, stderr=err)
+        p = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=err)
+        if on_start is not None:
+            try:
+                on_start(p.pid)
+            except Exception:   # a journal problem must not orphan the process we just started
+                pass
+        stdout, _ = p.communicate((stdin_text or "").encode("utf-8"))
     finally:
         if err_path:
             err.close()
-    return p.returncode, p.stdout.decode("utf-8", errors="replace")
+    return p.returncode, stdout.decode("utf-8", errors="replace")
 
 
 def _iso(ts: float) -> str:
@@ -354,6 +368,10 @@ class LaneRunner:
         self._journal: Dict[str, Dict[str, Any]] = {}  # lease_key -> custody entry on disk (never the token)
         self._journal_lock = threading.Lock()
         self.run_cmd = runner
+        try:   # a runner that takes ``on_start`` reports its process pid (journalled for the producer, D13)
+            self._runner_reports_pid = "on_start" in inspect.signature(runner).parameters
+        except (TypeError, ValueError):
+            self._runner_reports_pid = False
         self.clock = clock
         self.stop_event = threading.Event()
         self._sleep = sleep or self._idle_sleep
@@ -364,6 +382,7 @@ class LaneRunner:
         self.order = [w.wave_id for w in plan["waves"]]
         self.accounts: Dict[str, Account] = {a: Account(a) for a in plan["accounts"]}
         self.cond = threading.Condition()
+        self._take_reserved: set = set()   # (kind, id, take) picked by a resend that is not a wave yet (see _free_take_index)
         self._timing_lock = threading.Lock()
         self.stop_reason = ""
         self.logs = Path(plan["logs_dir"])
@@ -722,6 +741,16 @@ class LaneRunner:
                                        "reconcile_with": f"inspect broker lease {lk}; release it if nothing was sent"})
                 self._hold_account(acct, f"startup custody: lease {lk} may be held (no job dir)")
                 continue
+            ppid = e.get("producer_pid")
+            if isinstance(ppid, int) and not isinstance(ppid, bool) and ppid > 0 and _pid_alive(ppid):
+                # D13: the runner died but its producer is still sending/collecting. Intake now would call the job
+                # AMBIGUOUS (no result yet) and nothing re-decides it: custody stays held until the producer exits.
+                report["held"].append({"lease_key": lk, "account": acct, "job": jd,
+                                       "why": f"producer pid {ppid} is still running",
+                                       "reconcile_with": f"wait for pid {ppid} to exit (or stop it), then rerun: the "
+                                                         f"idempotent lane intake --job {jd} decides"})
+                self._hold_account(acct, f"startup custody: producer pid {ppid} of {jd} still running ({lk})")
+                continue
             argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code",
                              str(e.get("rc", 1)))
             stem = f"resume-{lk}"[:80]
@@ -825,9 +854,12 @@ class LaneRunner:
         return [self.plan["python"], "-m", *module_args]
 
     def _step(self, stage: str, argv: List[str], stem: str, w: Wave, acct: str, *, stdin: Optional[str] = None,
-              env: Optional[Mapping[str, str]] = None, scrub: Sequence[str] = ()) -> Tuple[int, str]:
+              env: Optional[Mapping[str, str]] = None, scrub: Sequence[str] = (),
+              on_start: Optional[Callable[[int], None]] = None) -> Tuple[int, str]:
         t0 = self.clock()
-        rc, out = self.run_cmd(argv, self.plan["cwd"], env or self.env, stdin, self.logs / f"{stem}.{stage}.err")
+        extra = {"on_start": on_start} if on_start is not None and self._runner_reports_pid else {}
+        rc, out = self.run_cmd(argv, self.plan["cwd"], env or self.env, stdin, self.logs / f"{stem}.{stage}.err",
+                               **extra)
         for s in scrub:
             if s:
                 out = out.replace(s, "<redacted>")
@@ -954,12 +986,13 @@ class LaneRunner:
         if p["async_collect"]:   # submit only: the producer gives up waiting early, the result is collected later
             penv["MUSE_VIDEO_TIMEOUT_S"] = penv["MUSE_KF_TIMEOUT_S"] = str(max(1, int(p["submit_wait_s"])))
         cust["producer"] = True   # from here the batch may have been sent: custody stays until intake decides
-        rc_prod, _ =self._step("producer", self._cmd(
+        rc_prod, _ = self._step("producer", self._cmd(
             "muse_studio.pool_runner", SUBCOMMAND[w.kind], jd_path, "--batch-request", br, "--film-project",
-            p["muse_film"], "--account", acct), stem, w, acct, stdin=tok_line, env=penv, scrub=[token])
+            p["muse_film"], "--account", acct), stem, w, acct, stdin=tok_line, env=penv, scrub=[token],
+            on_start=lambda pid: self._journal_put(lease_key, producer_pid=int(pid)))
         token = tok_line = cust["token"] = ""  # noqa: F841 - drop the secret as soon as the producer is done
         cust["rc"] = rc_prod
-        self._journal_put(lease_key, rc=rc_prod)
+        self._journal_put(lease_key, rc=rc_prod, producer_pid=0)
         intake_argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code", str(rc_prod))
         rc, out = self._step("intake", intake_argv, stem, w, acct)
         intake = _json(out)
@@ -972,7 +1005,7 @@ class LaneRunner:
         if not ok:
             ok, kf_detail, kf_wave = self._kf_gate(w, intake, rc_prod == 0 and not unsettled)
         verdict, out_detail, out_wave = self._outage_gate(w, intake, jd_path,
-                                                          "QUOTA_OUT" if rc_prod == EXIT_QUOTA_OUT else "")
+                                                          self._resend_block(rc_prod, intake))
         self._custody.pop(acct, None)
         proven = not unsettled and self._proven_settled(intake)
         if proven:   # intake PROVED the job settled: nothing is owed any more (anything else stays journalled)
@@ -1037,6 +1070,22 @@ class LaneRunner:
             except ValueError:
                 return 1
         return 1
+
+    def _free_take_index(self, w: Wave, ids: Sequence[str]) -> int:
+        """The smallest take index above ``w``'s own that no other wave of the plan uses for any of ``ids`` (D25 parallel
+        siblings own their take indexes; a resend on ``+1`` would collide and fail the sibling's wave TAKE_REUSED)."""
+        want = {str(i) for i in ids}
+        with self.cond:
+            used = {self._take_index_of(o.spec_args) for o in self.waves.values()
+                    if o is not w and o.kind == w.kind and want & {str(i) for i in o.ids}}
+            # a sibling's resend is only added as a wave later (in _finish): its pick is reserved here, in the same
+            # critical section as the choice, so two siblings that both hit an outage never choose the same index
+            used |= {t for k, i, t in self._take_reserved if k == w.kind and i in want}
+            t = self._take_index_of(w.spec_args) + 1
+            while t in used:
+                t += 1
+            self._take_reserved.update((w.kind, i, t) for i in want)
+        return t
 
     def _kf_gate(self, w: Wave, intake: Mapping[str, Any], base_ok: bool
                  ) -> Tuple[bool, Dict[str, Any], Optional[Wave]]:
@@ -1119,6 +1168,17 @@ class LaneRunner:
                 out.append(sid)
         return out
 
+    def _resend_block(self, rc_prod: int, intake: Mapping[str, Any]) -> str:
+        """D14: why NO outage resend may follow this wave ('' = none): Muse's own quota-out, a halt (producer exit 4 or an
+        intake STOP code) or a run that is already stopping. The receipts' own block markers are read by ``_block_text``."""
+        if rc_prod == EXIT_QUOTA_OUT:
+            return "QUOTA_OUT"
+        if rc_prod == EXIT_HALTED:
+            return "HALTED"
+        if intake.get("code") in STOP_CODES:
+            return f"STOP_{intake.get('code')}"
+        return "RUN_STOPPING" if self.stop_event.is_set() else ""
+
     @staticmethod
     def _block_text(jd_path: str) -> str:
         """The first quota / CAPTCHA / verification marker in a failed receipt below ``jd_path`` ('' when none)."""
@@ -1175,7 +1235,7 @@ class LaneRunner:
                 tag = f"-{n}"
                 new_id = root[:40 - len(suffix) - len(tag)] + tag + suffix
         new = Wave(new_id, "video", list(outage),
-                   self._spec_args_for_resend(w.spec_args, self._take_index_of(w.spec_args) + 1),
+                   self._spec_args_for_resend(w.spec_args, self._free_take_index(w, outage)),
                    list(w.after), w.accounts, None, resend_of=root, resend_round=w.resend_round + 1,
                    backoff_s=self.plan["outage_resend_backoff_s"] * (w.resend_round + 1))
         new.detail.update(resend_of=root, resend_round=new.resend_round)
@@ -1337,7 +1397,7 @@ class LaneRunner:
             if not ok:
                 ok, kf_detail, kf_wave = self._kf_gate(w, rcn, bool(rcn.get("ok")) and not unsettled)
             verdict, out_detail, out_wave = self._outage_gate(w, rcn, jd_path,
-                                                              "QUOTA_OUT" if rc_prod == EXIT_QUOTA_OUT else "")
+                                                              self._resend_block(rc_prod, rcn))
             self._custody.pop(acct, None)
             if not unsettled and self._proven_settled(rcn):
                 self._journal_drop(lease_key)

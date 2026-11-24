@@ -256,6 +256,48 @@ def test_late_reconcile_refuses_a_failed_child_that_has_a_clip(tmp_path):
     assert _audit_rows(w, "RECONCILE_LATE_FAILED") == []
 
 
+def _failed_run(w, failed=(0,)):
+    """A lane that finished: some slots RESULT, the others FAILED_TERMINAL with their own failed receipt, no clip."""
+    n = len(w.slots)
+    assert w.check(*range(n))["go"]
+    attempts, custody = [], []
+    for i in range(n):
+        if i in failed:
+            w.write_receipt(i, digest="0" * 64, status="failed")
+            attempts.append(w.attempt(i))
+            custody.append("FAILED_TERMINAL")
+        else:
+            attempts.append(w.good_slot(i))
+            custody.append("RESULT")
+    w.write_ledger(attempts)
+    w.write_lane_result([w.lane_child(i, c) for i, c in enumerate(custody)])
+
+
+def test_normal_intake_settles_a_failed_receipt_child_at_zero_and_a_result_at_spend(tmp_path):
+    w = make_world(tmp_path, n=2)
+    _failed_run(w, failed=(0,))
+    out = intake(w)
+    assert out["post"].get("broker_settled") is True, out
+    assert states(w)["shot_01"] == ("FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE")
+    failed, ok = w.child_row(0), w.child_row(1)
+    assert (failed["final"], failed["spent"]) == (1, 0.0)
+    assert ok["final"] == 1 and ok["spent"] > 0
+    assert _audit_rows(w, "RECONCILE_LATE_FAILED") == []   # a normal settle needs no reconcile audit
+
+
+def test_normal_intake_failed_children_do_not_clear_a_quota_out_park(tmp_path):
+    w = make_world(tmp_path, n=1)
+    _failed_run(w, failed=(0,))
+    aid = w.store.find_job(w.job["job_key"])["account_id"]
+    out = intake(w, lane_exit_code=8)
+    assert out["post"].get("quota_out_parked") is True and out["post"].get("broker_settled") is True, out
+    assert w.child_row(0)["spent"] == 0.0
+    with sqlite3.connect(w.broker.db_path) as conn:
+        until, strikes = conn.execute("SELECT quota_out_until, quota_out_strikes FROM accounts WHERE account_id = ?",
+                                      (aid,)).fetchone()
+    assert until is not None and strikes == 1   # the park (and its strike count) survived the settle
+
+
 def test_late_reconcile_of_only_failed_children_settles_them_at_zero(tmp_path):
     w = _gave_up_world(tmp_path)
     _recover_mixed(w, failed=(0, 1))
