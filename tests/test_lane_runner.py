@@ -1129,3 +1129,573 @@ def test_bad_outage_plan_keys_are_rejected_and_defaults_apply(tmp_path):
                      ("canary_max_fail", 0), ("canary_max_fail", "x"), ("canary_max_fail", False)):
         with pytest.raises(LR.PlanError):
             make_plan(tmp_path, [wave("a")], **{key: bad})
+
+
+# ---- WS-C: D14 resend only what intake proved unsent ------------------------------------------------------------------
+def held_children(fake: OutageFake, state: str, only: Optional[List[str]] = None):
+    """Intake of wave v1: s1/s2 REGISTERED, the outage shots s3/s4 in ``state`` (or without a child row when
+    ``only`` lists the child rows to keep)."""
+    base = fake._intake
+
+    def over(wave_id: str, n: int) -> Optional[Dict[str, Any]]:
+        if wave_id != "v1":
+            return base(wave_id, n)
+        kids = [{"slot_id": s, "state": "REGISTERED" if s in ("s1", "s2") else state} for s in fake.ids[wave_id]]
+        if only is not None:
+            kids = [k for k in kids if k["slot_id"] in only]
+        return {"ok": True, "code": "ATTENTION", "state": "SETTLED", "children": kids}
+    fake.intake_override = over
+
+
+@pytest.mark.parametrize("state", ["FAILED", "FAILED_TERMINAL", "NOT_SENT"])
+def test_d14_children_proven_unsent_are_resent_with_a_new_take_key(tmp_path, state):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" and s in ("s3", "s4") else "")
+    held_children(fake, state)
+    plan = make_plan(tmp_path, [vwave("v1")], accounts=("A",))
+    out = run(plan, fake)
+    assert spec_ids(fake) == [("v1", "s1,s2,s3,s4"), ("v1_o1", "s3,s4")]
+    (argv,) = spec_argv(fake, "v1_o1")
+    assert argv[argv.index("--take-index") + 1] == "4" and "outage_held" not in out["waves"]["v1"]
+    leases = [Fake._opt(c["argv"], "--lease-key") for c in fake.of("acquire")]
+    assert len(set(leases)) == 2                       # a new child key (lease) per attempt
+
+
+@pytest.mark.parametrize("state,only", [("AMBIGUOUS", None), ("PENDING", None), ("RESULT", None), ("FAILED", ["s1", "s2"])])
+def test_d14_a_child_that_may_have_been_sent_is_held_never_resent(tmp_path, state, only):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" and s in ("s3", "s4") else "")
+    held_children(fake, state, only)
+    plan = make_plan(tmp_path, [vwave("v1")], accounts=("A",))
+    out = run(plan, fake)
+    assert spec_ids(fake) == [("v1", "s1,s2,s3,s4")]                 # nothing resent
+    assert len(fake.of("pool_runner")) == 1
+    assert out["waves"]["v1"]["outage_held"] == ["s3", "s4"] and "outage_resend" not in out["waves"]["v1"]
+    assert statuses(plan, "lane_outage_resend") == ["HELD"]
+
+
+def test_d14_a_registered_child_is_never_resent_even_with_a_failed_receipt(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" and s in ("s3", "s4") else "")
+    held_children(fake, "REGISTERED")
+    out = run(make_plan(tmp_path, [vwave("v1")], accounts=("A",)), fake)
+    assert spec_ids(fake) == [("v1", "s1,s2,s3,s4")] and "outage_held" not in out["waves"]["v1"]
+
+
+def test_d14_a_mixed_wave_resends_only_the_proven_unsent_shot(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" and s in ("s3", "s4") else "")
+    base = fake._intake
+
+    def over(wave_id: str, n: int) -> Optional[Dict[str, Any]]:
+        if wave_id != "v1":
+            return base(wave_id, n)
+        st = {"s1": "REGISTERED", "s2": "REGISTERED", "s3": "FAILED_TERMINAL", "s4": "AMBIGUOUS"}
+        return {"ok": True, "code": "ATTENTION", "state": "SETTLED",
+                "children": [{"slot_id": s, "state": st[s]} for s in fake.ids[wave_id]]}
+    fake.intake_override = over
+    plan = make_plan(tmp_path, [vwave("v1")], accounts=("A", "B"))
+    out = run(plan, fake)
+    assert spec_ids(fake) == [("v1", "s1,s2,s3,s4"), ("v1_o1", "s3")]
+    assert out["waves"]["v1"]["outage_held"] == ["s4"]
+    # the AMBIGUOUS s4 may have been sent: its account is held and its custody entry survives (review D13)
+    assert out["accounts"]["A"]["retired_kind"] == "CUSTODY_HELD" and "v1" in [e["wave_id"] for e in journal_of(Path(plan["logs_dir"]))]
+
+
+# ---- WS-C: D20 the retired flag says why ------------------------------------------------------------------------------
+@pytest.mark.parametrize("why,kind", [
+    ("Muse reported quota-out on A (parked with a backoff by intake, retried after it)", "QUOTA_OUT"),
+    ("A is out of quota on re-probe (status COOLDOWN, weekly 0.0%, bonus 0.0%)", "QUOTA_OUT"),
+    ("pinned account A is out of quota until 2026-11-25 00:00 (the provider reported quota-out)", "QUOTA_OUT"),
+    ("pinned account A is at its daily video cap (12/12); needs 6", "QUOTA_OUT"),
+    ("pinned account A weekly quota 3.0% is below the reserve; re-probe requested", "QUOTA_OUT"),
+    ("broker settlement of job-w1 not verified (L-run-w1-video-A-1)", "CUSTODY_HELD"),
+    ("custody held after a runner error (L-run-w1-video-A-1)", "CUSTODY_HELD"),
+    ("lease L-x not released after a runner error", "CUSTODY_HELD"),
+    ("acquire outcome unknown (L-x)", "CUSTODY_HELD"),
+    ("uncollected batch job-w1 (lease held)", "CUSTODY_HELD"),
+    ("collect FAILED for job-w1", "CUSTODY_HELD"),
+    ("reconcile refused for job-w1 (lease held)", "CUSTODY_HELD"),
+    ("startup custody: job-w1 not settled (L-x)", "CUSTODY_HELD"),
+    ("pinned account A is QUARANTINED_PENDING_RECONCILE (lease L-x)", "QUARANTINED"),
+    ("re-probe of A read no weekly quota (status READY)", "REPROBE_FAILED"),
+    ("re-probe login of A failed (exit 2)", "REPROBE_FAILED"),
+    ("broker probe of A failed (exit 1)", "REPROBE_FAILED"),
+    ("still refused as stale after 3 re-probes: probe is stale", "REPROBE_FAILED"),
+    ("waited 4 times without a lease", "WAITS"),
+    ("pinned account A is DISABLED (admin)", "ACCOUNT_STATE"),
+    ("account Z is not registered", "ACCOUNT_STATE"),
+    ("something nobody planned for", "OTHER"),
+])
+def test_d20_retire_kind_separates_quota_out_from_custody_and_the_rest(why, kind):
+    assert LR.retire_kind(why) == kind and kind in LR.RETIRE_KINDS
+
+
+def test_d20_summary_marks_only_a_real_quota_out_as_quota_out(tmp_path):
+    fake = Fake()
+    fake.producer_rc = lambda acct, wave: 8 if wave == "w1" else 0
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")]), fake)
+    hit = out["accounts"][out["waves"]["w1"]["account"]]
+    assert hit["retired_kind"] == "QUOTA_OUT" and hit["quota_out"] is True
+    other = out["accounts"][out["waves"]["w2"]["account"]]
+    assert other["retired"] == "" and other["quota_out"] is False and other["retired_kind"] == ""
+
+
+def test_d20_a_held_lease_retires_the_account_but_is_not_a_quota_out(tmp_path):
+    fake = Fake()
+    fake.intake_extra = lambda wave_id, n: ({"post": {"broker_settled": False, "broker_settle_failures": ["K1: busy"]}}
+                                            if wave_id == "w1" else {})
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")], intake_retries=1), fake)
+    held = out["accounts"][out["waves"]["w1"]["account"]]
+    assert held["retired"] and held["retired_kind"] == "CUSTODY_HELD" and held["quota_out"] is False
+    assert out["waves"]["w2"]["state"] == "DONE"
+
+
+def test_d20_a_runner_error_with_custody_is_custody_held(tmp_path):
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")]), Boom("producer"))
+    acct = out["waves"]["w1"]["account"]
+    assert out["accounts"][acct]["retired_kind"] == "CUSTODY_HELD" and out["accounts"][acct]["quota_out"] is False
+
+
+def test_d20_untimed_quota_refusal_and_quarantine_are_told_apart(tmp_path):
+    reason = "pinned account A is out of quota until 2026-11-25 00:00 (the provider reported quota-out)"
+    fake = Fake()
+    fake.acquire = lambda a, w: ({"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": reason} if a == "A" else
+                                 {"ok": False, "code": "NO_ACCOUNT_LEASE",
+                                  "reason": "pinned account B is QUARANTINED_PENDING_RECONCILE (lease L-x)"})
+    out = run(make_plan(tmp_path, [wave("w1")]), fake)
+    assert out["accounts"]["A"]["retired_kind"] == "QUOTA_OUT" and out["accounts"]["A"]["quota_out"] is True
+    assert out["accounts"]["B"]["retired_kind"] == "QUARANTINED" and out["accounts"]["B"]["quota_out"] is False
+
+
+# ---- WS-C: D21 disk headroom ------------------------------------------------------------------------------------------
+GB = 1024 ** 3
+
+
+def disk_run(tmp_path, free_gb, waves=None, probe_calls=None, **extra):
+    fake = Fake()
+
+    def probe(path):
+        if probe_calls is not None:
+            probe_calls.append(str(path))
+        return int(free_gb * GB)
+    plan = make_plan(tmp_path, waves or [wave("w1"), wave("w2")], **extra)
+    out = LR.LaneRunner(plan, runner=fake, sleep=lambda s: None, base_env={}, disk_probe=probe).run()
+    return plan, fake, out
+
+
+def test_d21_a_wave_below_the_floor_is_refused_before_any_lease_or_send(tmp_path):
+    plan, fake, out = disk_run(tmp_path, 1.5)
+    assert fake.calls == []                                            # no spec, no acquire, no prepare, no producer
+    assert out["stop_reason"].startswith("LOW_DISK") and "1.5 GB free" in out["stop_reason"] \
+        and "5 GB floor" in out["stop_reason"] and "No lease was taken" in out["stop_reason"]
+    assert out["counts"]["NOT_RUN"] == 2 and out["counts"]["DONE"] == 0 and out["counts"]["FAILED"] == 0
+    assert all(w["attempts"] == 0 for w in out["waves"].values())      # the refusal does not burn an attempt
+    assert out["disk"]["status"] == "REFUSED" and out["disk"]["floor_gb"] == 5.0 and out["disk"]["free_gb"] == 1.5
+    rows = timing_rows(plan, "lane_disk")                              # one row per refused attempt (workers race)
+    assert rows and all(r["status"] == "REFUSED" and r["free_gb"] == 1.5 and r["floor_gb"] == 5.0 for r in rows)
+
+
+def test_d21_the_plan_floor_wins_over_the_env_and_the_default(tmp_path):
+    _, fake, out = disk_run(tmp_path, 6, min_free_gb=8)
+    assert fake.calls == [] and "8 GB floor" in out["stop_reason"]
+    for base in ({}, {"AFP_MIN_FREE_GB": "2"}):
+        plan = make_plan(tmp_path, [wave("w1")], env={"AFP_MIN_FREE_GB": "9"})
+        out = LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env=base,
+                            disk_probe=lambda p: 7 * GB).run()
+        assert "9 GB floor" in out["stop_reason"]          # the plan env is applied last, over the runner env
+
+
+def test_d21_enough_room_runs_every_wave_with_no_alarm(tmp_path):
+    plan, fake, out = disk_run(tmp_path, 40)
+    assert out["counts"]["DONE"] == 2 and not out["stop_reason"]
+    assert out["disk"]["status"] == "OK" and timing_rows(plan, "lane_disk") == []
+
+
+def test_d21_headroom_under_twice_the_floor_warns_and_still_runs(tmp_path):
+    plan, fake, out = disk_run(tmp_path, 7)
+    assert out["counts"]["DONE"] == 2 and not out["stop_reason"]
+    assert out["disk"]["status"] == "WARN" and out["disk"]["warn_gb"] == 10.0
+    rows = timing_rows(plan, "lane_disk")
+    assert rows and {r["status"] for r in rows} == {"WARN"}
+    (tmp_path / "w").mkdir()
+    plan2, _, out2 = disk_run(tmp_path / "w", 7, disk_warn_gb=6)       # a lower warn level silences it
+    assert out2["disk"]["status"] == "OK" and timing_rows(plan2, "lane_disk") == []
+
+
+def test_d21_floor_zero_disables_the_gate(tmp_path):
+    calls: List[str] = []
+    _, fake, out = disk_run(tmp_path, 0.0, min_free_gb=0, probe_calls=calls)
+    assert out["counts"]["DONE"] == 2 and calls == [] and out["disk"] == {}
+
+
+def test_d21_the_tightest_drive_decides_and_an_unreadable_one_is_named(tmp_path):
+    seen: Dict[str, int] = {}
+
+    def probe(path):
+        name = Path(path).name
+        seen[name] = seen.get(name, 0) + 1
+        if name == "film":
+            return 50 * GB
+        if name == "muse":
+            return 2 * GB
+        raise OSError("gone")
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    out = LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={}, disk_probe=probe).run()
+    assert out["stop_reason"].startswith("LOW_DISK") and str(tmp_path / "logs") in out["stop_reason"]   # unreadable
+    assert {"film", "muse", "logs"} <= set(seen)
+
+
+def test_d21_one_unreadable_root_fails_closed_even_when_the_others_have_room(tmp_path):
+    def probe(path):
+        if Path(path).name == "muse":
+            raise OSError("not mounted")
+        return 50 * GB
+    fake = Fake()
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    out = LR.LaneRunner(plan, runner=fake, sleep=lambda s: None, base_env={}, disk_probe=probe).run()
+    assert out["stop_reason"].startswith("LOW_DISK") and str(tmp_path / "muse") in out["stop_reason"]
+    assert fake.of("acquire") == [] and out["counts"].get("DONE", 0) == 0
+
+
+def test_d21_a_gated_wave_runs_after_space_is_freed(tmp_path):
+    """The gate re-checks every attempt: a wave refused while the drive is full is not lost, a rerun takes it."""
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    out = LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={}, disk_probe=lambda p: GB).run()
+    assert out["counts"]["NOT_RUN"] == 1
+    out = LR.LaneRunner(make_plan(tmp_path, [wave("w1")], accounts=("A",)), runner=Fake(), sleep=lambda s: None,
+                        base_env={}, disk_probe=lambda p: 60 * GB).run()
+    assert out["counts"]["DONE"] == 1
+
+
+def test_d21_run_plan_reports_low_disk_with_its_own_code(tmp_path):
+    fake = Fake()
+    raw = {"film_root": str(tmp_path / "film"), "muse_film": str(tmp_path / "muse"), "muse_tag": "t", "python": "py",
+           "logs_dir": str(tmp_path / "logs"), "accounts": ["A"], "waves": [wave("w1")], "min_free_gb": 1e9}
+    (tmp_path / "muse").mkdir()
+    (tmp_path / "plan.json").write_text(json.dumps(raw), encoding="utf-8")
+    doc, rc = LR.run_plan(tmp_path / "plan.json", runner=fake)
+    assert doc["code"] == "LOW_DISK" and doc["ok"] is False and rc == 1 and fake.calls == []
+    for bad in (-1, True, "x"):
+        raw["min_free_gb"] = bad
+        (tmp_path / "plan.json").write_text(json.dumps(raw), encoding="utf-8")
+        assert LR.run_plan(tmp_path / "plan.json", runner=fake)[1] == 2
+
+
+# ---- WS-C: D13 resume after a crash -----------------------------------------------------------------------------------
+import os   # noqa: E402
+import film_pipeline.agentic.lane_runner as lane_mod   # noqa: E402
+
+DEAD_PID, LIVE_PID = 3_999_001, 3_999_002
+
+
+@pytest.fixture(autouse=True)
+def _only_live_pid_is_alive(monkeypatch):
+    monkeypatch.setattr(lane_mod, "_pid_alive", lambda pid: pid == LIVE_PID)
+
+
+def seed_journal(logs: Path, *entries: Dict[str, Any], pid: int = DEAD_PID) -> Path:
+    logs.mkdir(parents=True, exist_ok=True)
+    path = LR.custody_file(logs, pid)
+    path.write_text(json.dumps({"schema": 2, "owner_pid": pid, "entries": list(entries)}), encoding="utf-8")
+    return path
+
+
+def entry(wid: str = "w9", acct: str = "A", **kw: Any) -> Dict[str, Any]:
+    base = {"lease_key": f"L-run-{wid}-video-{acct}-1", "account": acct, "wave_id": wid, "kind": "video",
+            "jd": f"job-{wid}", "jd_path": f"/jobs/job-{wid}", "producer": True, "rc": 0}
+    return {**base, **kw}
+
+
+def journal_files(logs: Path) -> List[Path]:
+    return sorted(logs.glob(LR.CUSTODY_GLOB))
+
+
+def journal_of(logs: Path) -> List[Dict[str, Any]]:
+    """Every entry owed on disk, whichever process's file holds it."""
+    return [e for f in journal_files(logs) for e in json.loads(f.read_text(encoding="utf-8"))["entries"]]
+
+
+def intake_jobs(fake: Fake) -> List[str]:
+    return [Fake._opt(c["argv"], "--job") for c in fake.of("intake")]
+
+
+def test_d13_a_prepared_job_left_by_a_crash_is_settled_by_intake_before_any_new_wave(tmp_path):
+    logs = tmp_path / "logs"
+    old = seed_journal(logs, entry("w9", "A", rc=8))
+    fake = Fake()
+    plan = make_plan(tmp_path, [wave("w1")])
+    out = run(plan, fake)
+    first = fake.calls[0]
+    assert (first["sub"], Fake._opt(first["argv"], "--job"), Fake._opt(first["argv"], "--lane-exit-code")) == \
+        ("intake", "job-w9", "8")                                       # first command of the run, with the recorded rc
+    sent = [c["argv"][4] for c in fake.calls if c["mod"] == "muse_studio.pool_runner"]
+    assert sent == ["/jobs/job-w1"]                                    # nothing resent for the crashed job
+    assert fake.of("release") == [] and fake.of("acquire") and out["waves"]["w1"]["state"] == "DONE"
+    assert out["resumed"]["intake"][0]["job"] == "job-w9" and out["resumed"]["intake"][0]["settled"] is True
+    assert out["resumed"]["held"] == [] and journal_files(logs) == [] and not old.exists()
+    assert not any(a["retired"] for a in out["accounts"].values())
+
+
+def test_d13_an_unsettled_resume_keeps_the_entry_and_idles_that_account_as_custody_held(tmp_path):
+    logs = tmp_path / "logs"
+    old = seed_journal(logs, entry("w9", "A"))
+    fake = Fake()
+    fake.intake_override = lambda w, n: ({"ok": True, "code": "OK", "state": "SETTLED",
+                                          "post": {"broker_settled": False, "broker_settle_failures": ["K1: busy"]}}
+                                         if w == "w9" else None)
+    out = run(make_plan(tmp_path, [wave("w1")], intake_retries=1), fake)
+    a = out["accounts"]["A"]
+    assert a["retired_kind"] == "CUSTODY_HELD" and a["quota_out"] is False and not out["accounts"]["B"]["retired"]
+    assert out["waves"]["w1"]["state"] == "DONE" and out["waves"]["w1"]["account"] == "B"
+    (held,) = out["resumed"]["held"]
+    assert held["job"] == "job-w9" and "lane intake --job job-w9" in held["reconcile_with"]
+    assert [e["jd"] for e in journal_of(logs)] == ["job-w9"]           # still owed, now in this run's own file
+    assert not old.exists() and journal_files(logs) == [LR.custody_file(logs, os.getpid())]
+    assert intake_jobs(fake).count("job-w9") == 2                       # the intake + one settlement retry
+
+
+def test_d13_an_entry_without_a_job_dir_is_reported_never_guessed(tmp_path):
+    logs = tmp_path / "logs"
+    seed_journal(logs, entry("w9", "A", jd="", jd_path="", producer=False))
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w1")]), fake)
+    assert "job-w9" not in intake_jobs(fake) and fake.of("release") == []
+    (held,) = out["resumed"]["held"]
+    assert "inspect broker lease" in held["reconcile_with"] and out["accounts"]["A"]["retired_kind"] == "CUSTODY_HELD"
+    assert [e["lease_key"] for e in journal_of(logs)] == ["L-run-w9-video-A-1"]
+    assert out["waves"]["w1"]["account"] == "B" and out["waves"]["w1"]["state"] == "DONE"
+
+
+@pytest.mark.parametrize("answer", [
+    {"ok": False, "code": "ERROR", "reason": "database is locked"},
+    {"ok": False, "code": "FILM_BUSY", "reason": "film lock held"},
+    {"ok": False, "code": "LEDGER_LOCK_BUSY"},
+    {"ok": False, "code": "RECONCILE_REFUSED"},
+    {"code": "OK"},                                                   # no ``ok`` at all
+    {"ok": True},                                                     # no code
+    {},
+    # review D13: an ATTENTION intake that still leaves a sent-or-unknown child is NOT a proof of settlement
+    {"ok": True, "code": "ATTENTION", "state": "AMBIGUOUS", "children": [{"slot_id": "S1", "state": "AMBIGUOUS"}]},
+    {"ok": True, "code": "ATTENTION", "state": "ADMITTED", "children": []},
+    {"ok": True, "code": "ATTENTION", "state": "REGISTERED",
+     "children": [{"slot_id": "S1", "state": "REGISTERED"}, {"slot_id": "S2", "state": "AMBIGUOUS"}]},
+    {"ok": True, "code": "OK", "state": "REGISTERED", "children": [{"slot_id": "S1", "state": "PENDING"}]},
+])
+def test_d13_an_intake_that_proves_nothing_does_not_drop_the_entry(tmp_path, answer):
+    logs = tmp_path / "logs"
+    seed_journal(logs, entry("w9", "A"))
+    fake = Fake()
+    fake.intake_override = lambda w, n: dict(answer) if w == "w9" else None
+    out = run(make_plan(tmp_path, [wave("w1")]), fake)
+    assert out["resumed"]["intake"][0]["settled"] is False and len(journal_of(logs)) == 1
+    assert out["accounts"]["A"]["retired_kind"] == "CUSTODY_HELD"
+
+
+def test_d13_a_crashed_run_is_resumed_by_the_next_run_and_the_token_is_never_journalled(tmp_path):
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    logs = Path(plan["logs_dir"])
+    first = run(plan, Boom("producer"))
+    assert first["waves"]["w1"]["custody_held"] is True
+    (e,) = journal_of(logs)                                             # custody held: the entry survives the run
+    assert e["jd"] == "job-w1" and e["producer"] is True and e["account"] == "A" and e["pid"]
+    (path,) = journal_files(logs)
+    assert TOKEN not in path.read_text(encoding="utf-8")
+    fake = Fake()
+    second = run(make_plan(tmp_path, [wave("w2")], accounts=("A",)), fake)
+    assert fake.calls[0]["sub"] == "intake" and Fake._opt(fake.calls[0]["argv"], "--job") == "job-w1"
+    assert journal_of(logs) == [] and second["waves"]["w2"]["state"] == "DONE"
+    assert not second["accounts"]["A"]["retired"]
+
+
+def test_d13_a_clean_run_leaves_no_journal_file(tmp_path):
+    plan = make_plan(tmp_path, [wave("w1"), wave("w2")])
+    out = run(plan, Fake())
+    assert out["counts"]["DONE"] == 2 and journal_files(Path(plan["logs_dir"])) == []
+
+
+def test_d13_a_live_foreign_runner_keeps_its_entries_on_disk_and_is_left_alone(tmp_path):
+    logs = tmp_path / "logs"
+    theirs = seed_journal(logs, entry("w9", "A"), pid=LIVE_PID)
+    before = theirs.read_text(encoding="utf-8")
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w1")]), fake)
+    assert "job-w9" not in intake_jobs(fake)                            # not ours to intake or drop
+    assert theirs.read_text(encoding="utf-8") == before                 # byte for byte
+    (held,) = out["resumed"]["held"]
+    assert held["why"].endswith("is still running") and not out["accounts"]["A"]["retired"]
+
+
+def test_d13_an_unreadable_journal_stops_the_run_and_is_never_overwritten(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    bad = LR.custody_file(logs, DEAD_PID)
+    bad.write_text("{broken", encoding="utf-8")
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")]), fake)
+    assert out["stop_reason"].startswith("CUSTODY_JOURNAL_UNREADABLE") and bad.name in out["stop_reason"]
+    assert fake.calls == [] and out["counts"]["DONE"] == 0
+    assert bad.read_text(encoding="utf-8") == "{broken" and journal_files(logs) == [bad]
+    (held,) = out["resumed"]["held"]
+    assert "unreadable" in held["why"]
+    for text in (json.dumps({"entries": "x", "owner_pid": 1}), json.dumps({"entries": [1], "owner_pid": 1}),
+                 json.dumps({"entries": [], "owner_pid": "1"})):       # parsable but not a journal we wrote
+        bad.write_text(text, encoding="utf-8")
+        fake = Fake()
+        assert run(make_plan(tmp_path, [wave("w1")]), fake)["stop_reason"].startswith("CUSTODY_JOURNAL_UNREADABLE")
+        assert fake.calls == []
+
+
+def test_d13_every_old_entry_moves_into_this_runs_journal_before_the_old_file_goes(tmp_path):
+    logs = tmp_path / "logs"
+    older = seed_journal(logs, entry("w8", "A"), entry("w9", "B"), pid=DEAD_PID)
+    other = seed_journal(logs, entry("w7", "A", **{"lease_key": "L-run-w7-video-A-2"}), pid=DEAD_PID + 5)
+    fake = Fake()
+    fake.intake_override = lambda w, n: dict(LOCKED) if w in ("w8", "w9", "w7") else None
+    out = run(make_plan(tmp_path, [wave("w1")]), fake)
+    assert sorted(e["wave_id"] for e in journal_of(logs)) == ["w7", "w8", "w9"]      # nothing lost on the way
+    assert not older.exists() and not other.exists() and len(journal_files(logs)) == 1
+    assert out["waves"]["w1"]["state"] == "NOT_RUN"                    # both accounts hold custody: nothing may start
+
+
+def test_d13_two_runners_on_one_logs_dir_do_not_overwrite_each_other(tmp_path):
+    logs = tmp_path / "logs"
+    a = LR.LaneRunner(make_plan(tmp_path, [wave("w1")]), runner=Fake(), sleep=lambda s: None, base_env={})
+    b = LR.LaneRunner(make_plan(tmp_path, [wave("w2")]), runner=Fake(), sleep=lambda s: None, base_env={})
+    b._journal_path = lambda: LR.custody_file(logs, LIVE_PID)           # another process: its own file
+    assert a._journal_put("L-first", account="A", jd="job-1") and b._journal_put("L-second", account="B", jd="job-2")
+    assert sorted(e["lease_key"] for e in journal_of(logs)) == ["L-first", "L-second"]
+    assert b._journal_drop("L-second") and [e["lease_key"] for e in journal_of(logs)] == ["L-first"]
+
+
+def test_d13_a_journal_that_cannot_be_written_takes_no_lease_and_sends_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(LR.LaneRunner, "_journal_write", lambda self: False)
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")]), fake)
+    assert out["stop_reason"].startswith("CUSTODY_JOURNAL_UNWRITABLE")
+    assert fake.of("acquire") == [] and fake.of("pool_runner") == []
+    assert out["counts"]["DONE"] == 0 and all(w["attempts"] == 0 for w in out["waves"].values())
+
+
+def test_d13_an_acquire_with_no_answer_keeps_the_entry_and_holds_the_account(tmp_path):
+    logs = tmp_path / "logs"
+    fake = Fake()
+    fake.acquire = lambda a, w: {} if a == "A" else {"ok": True, "code": "OK", "lease": {"lease_token": TOKEN}}
+    out = run(make_plan(tmp_path, [wave("w1")]), fake)
+    a = out["accounts"]["A"]
+    assert a["retired_kind"] == "CUSTODY_HELD" and a["quota_out"] is False and "acquire outcome unknown" in a["retired"]
+    assert out["waves"]["w1"]["account"] == "B" and out["waves"]["w1"]["state"] == "DONE"
+    (left,) = journal_of(logs)
+    assert left["account"] == "A" and left["jd"] == "" and left["lease_key"].endswith("-A-1")
+    assert [Fake._opt(c["argv"], "--account") for c in fake.of("acquire")].count("A") == 1   # not tried again
+
+
+def test_d13_a_refused_acquire_drops_its_entry(tmp_path):
+    logs = tmp_path / "logs"
+    fake = Fake()
+    fake.acquire = lambda a, w: {"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": "pinned account A is busy (lease X ACTIVE)"} \
+        if a == "A" else {"ok": True, "code": "OK", "lease": {"lease_token": TOKEN}}
+    out = run(make_plan(tmp_path, [wave("w1")]), fake)
+    assert out["counts"]["DONE"] == 1 and journal_of(logs) == []
+
+
+def test_d13_an_attempt_whose_intake_proved_nothing_keeps_its_entry_and_holds_the_account(tmp_path):
+    logs = tmp_path / "logs"
+    fake = Fake()
+    fake.intake_override = lambda w, n: dict(LOCKED) if w == "w1" else None
+    out = run(make_plan(tmp_path, [wave("w1")], intake_retries=0), fake)
+    (left,) = journal_of(logs)
+    assert left["jd"] == "job-w1" and left["producer"] is True
+    held = [a for a in out["accounts"].values() if a["retired"]]
+    assert len(held) == 1 and held[0]["retired_kind"] == "CUSTODY_HELD" and held[0]["quota_out"] is False
+
+
+def test_d13_a_wave_settled_from_the_journal_needs_the_same_fingerprint_and_exactly_the_waves_children(tmp_path):
+    waves = [wave("w1")]
+    failing = Fake()
+    failing.producer_rc = lambda a, w: 1
+    prior = run(make_plan(tmp_path, waves, accounts=("A",)), failing)  # w1 FAILED, its fingerprint on record
+    assert set(prior["fingerprints"]) == {"w1"} and prior["waves"]["w1"]["state"] == "FAILED"
+    state_file = tmp_path / "logs" / "runner_state.json"
+    recorded = state_file.read_text(encoding="utf-8")
+    for stale in journal_files(tmp_path / "logs"):
+        stale.unlink()
+
+    def resume(children, seed=True):
+        state_file.write_text(recorded, encoding="utf-8")               # every scenario starts from the same record
+        if seed:
+            seed_journal(tmp_path / "logs", entry("w1", "A"))
+        fake = Fake()
+        fake.intake_override = lambda w, n: {"ok": True, "code": "OK", "state": "SETTLED", "children": children}
+        return run(make_plan(tmp_path, waves, accounts=("A",), resume=True), fake), fake
+
+    reg = lambda *ids: [{"slot_id": i, "state": "REGISTERED"} for i in ids]   # noqa: E731
+    out, fake = resume(reg("s1", "s2"))
+    assert out["resumed"]["waves_skipped"] == ["w1"] and out["waves"]["w1"]["resumed"] is True
+    assert fake.of("pool_runner") == [] and out["counts"]["DONE"] == 1
+    out, fake = resume(reg("s1"))                                       # a wave of two shots, one child: not credited
+    assert "w1" not in out["resumed"]["waves_skipped"] and fake.of("pool_runner")
+    out, fake = resume(reg("s1", "s9"))                                 # right count, wrong shots
+    assert "w1" not in out["resumed"]["waves_skipped"] and fake.of("pool_runner")
+    out, fake = resume([{"slot_id": "s1", "state": "REGISTERED"}, {"slot_id": "s2", "state": "RESULT"}])
+    assert "w1" not in out["resumed"]["waves_skipped"]                  # one child not REGISTERED
+    recorded = "{}"                                                     # no record of the earlier run
+    out, fake = resume(reg("s1", "s2"))
+    assert "w1" not in out["resumed"]["waves_skipped"] and fake.of("pool_runner")
+
+
+def test_d13_resume_flag_skips_the_waves_the_previous_run_finished(tmp_path):
+    waves = [wave("w1"), wave("w2"), wave("w3")]
+    plan = make_plan(tmp_path, waves, accounts=("A",))
+    fake1 = Fake()
+    fake1.producer_rc = lambda a, w: 1 if w == "w3" else 0
+    first = run(plan, fake1)
+    assert [first["waves"][w]["state"] for w in ("w1", "w2", "w3")] == ["DONE", "DONE", "FAILED"]
+    assert set(first["fingerprints"]) == {"w1", "w2", "w3"}
+    fake2 = Fake()
+    out = run(make_plan(tmp_path, waves, accounts=("A",), resume=True), fake2)
+    assert [(Fake._opt(c["argv"], "--wave-id")) for c in fake2.calls if c["mod"] == "muse_studio.cli"] == ["w3"]
+    assert out["waves"]["w1"]["resumed"] is True and out["waves"]["w2"]["resumed"] is True
+    assert out["counts"]["DONE"] == 3 and out["resumed"]["waves_skipped"] == ["w1", "w2"]
+
+
+def test_d13_resume_flag_does_not_skip_a_wave_whose_plan_changed_and_is_off_by_default(tmp_path):
+    plan = make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",))
+    run(plan, Fake())
+    changed = [wave("w1"), {**wave("w2"), "ids": ["s9"]}]
+    fake = Fake()
+    out = run(make_plan(tmp_path, changed, accounts=("A",), resume=True), fake)
+    specs = [Fake._opt(c["argv"], "--wave-id") for c in fake.calls if c["mod"] == "muse_studio.cli"]
+    assert specs == ["w2"] and out["waves"]["w1"].get("resumed") is True
+    fake3 = Fake()
+    run(make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",)), fake3)
+    assert [Fake._opt(c["argv"], "--wave-id") for c in fake3.calls if c["mod"] == "muse_studio.cli"] == ["w1", "w2"]
+
+
+def test_d13_a_wave_called_quota_out_does_not_turn_a_custody_hold_into_a_quota_out():
+    assert LR.retire_kind("custody held after a runner error (L-run-quota-out-video-A-1)") == "CUSTODY_HELD"
+    assert LR.retire_kind("acquire outcome unknown (L-run-weekly quota-1)") == "CUSTODY_HELD"
+    assert LR.retire_kind("intake did not prove job-x settled, custody held (L-run-w1-video-A-1)") == "CUSTODY_HELD"
+
+
+def test_d13_a_windows_pid_that_cannot_be_queried_counts_as_alive_not_dead():
+    src = Path(lane_mod.__file__).read_text(encoding="utf-8")
+    assert "get_last_error() == 5" in src and "use_last_error=True" in src   # ERROR_ACCESS_DENIED = the process exists
+
+
+def test_d21_unreadable_free_space_everywhere_refuses_before_any_lease(tmp_path):
+    def probe(path):
+        raise OSError("gone")
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    fake = Fake()
+    out = LR.LaneRunner(plan, runner=fake, sleep=lambda s: None, base_env={}, disk_probe=probe).run()
+    assert fake.calls == [] and out["stop_reason"].startswith("LOW_DISK: cannot read the free space")
+    assert out["counts"]["NOT_RUN"] == 1 and out["waves"]["w1"]["attempts"] == 0
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",), min_free_gb=0)     # floor 0 still turns the gate off
+    assert LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={}, disk_probe=probe).run()["counts"]["DONE"] == 1
+
+
+def test_d21_a_relative_root_is_probed_where_the_subprocesses_run(tmp_path):
+    seen: List[str] = []
+    cwd = tmp_path / "runtime"
+    cwd.mkdir()
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",), film_root="filmrel", cwd=str(cwd))
+    LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={},
+                  disk_probe=lambda p: seen.append(str(p)) or 50 * GB).run()
+    assert str(cwd / "filmrel") in seen and all(Path(s).is_absolute() for s in seen)
