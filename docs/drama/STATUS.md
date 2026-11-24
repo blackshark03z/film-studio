@@ -1,3 +1,21 @@
+# 2026-11-24 20:10 — A/B verdict: arm B FAILS; face-gate round 2 fixes in progress
+- A/B lead anchor as video extra_refs (farmer25-run, `_investigation/ab_extra_refs.csv`): face median vs anchor
+  S602 A 0.332 / B 0.303, S605 A 0.365 / B 0.274 (rule: B >= 0.6, no regression). B is worse; S604 (ab_b7, 3rd try
+  after 2x upstream_unavailable) cannot change the verdict — finish if in flight, no more retries. Bg SSIM unchanged,
+  S605 f0 PSNR -1.3 dB. Lane defect to log: broker children stay PREPARING after NOT_SENT_PROVEN.
+  Decision (coordinator, film-lessons: identity drift is a repeat -> change approach, not more refs): next route is
+  TRIM + ENDPOINT CHAINING — keep each take only up to the face gate's drift start, chain the next send from the last
+  good frame. farmer25-run is told not to re-key/resend until face-gate is on main + new runtime tag.
+- face-gate Codex round 2 on c515b519: #1,#3-#7 FIXED; #2 NOT_FIXED (returning lead re-assigned to support track);
+  new High: trim_in drops the prior match so in-window drift is missed; QC_ENGINE_VERSION not bumped (cached PASS
+  reused); new Medium: actors swapping positions swap tracks -> false REJECT. Sent to face-gate (local_cd3fb2c5) as
+  the LAST round: merge if Codex then finds no new High.
+- Validation rows S604/S614 flipped REJECT->PASS after round 1 (median 0.52/0.49, min 0.38/0.34): visual check due
+  at merge.
+- Next: face-gate fixes -> Codex round 3 -> merge, test, push -> runtime tag -> brief farmer25-run on trim+chain
+  (re-key S504/510/518/520/610/611/613/614 with kf_check; resend failing shots) -> re-assemble with exposure floor ->
+  sample to Owner. Coordinator context is past the 2nd compact: continue in a FRESH coordinator session from here.
+
 # 2026-11-24 19:20 — exposure-fix merged; face-gate in review; arm B sending
 - Disk: D: was 4.3 GB free (LOW_DISK halted arm B). Pruned runtime studio-rt-20261124-21 (`runtime.prune(keep=1)`,
   1.7 GB; -16/-17 kept by stale QUEUED job rows, -23 newest) and removed 2 merged clean worktrees (frosty-mclaren,
