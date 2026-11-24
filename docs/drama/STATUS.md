@@ -7,6 +7,10 @@
 - producer-timing merged 98b39a26 (V4 substep rows, V6 KF downscale 1280x720 with receipt sha rewrite, original kept).
 - Executor p1-v2-bench (local_e1aec461, Opus high): Phase A V10 KF layout test (A text / B 2D sketch / C 3D blockout,
   CH02, 4 setups), Phase B full v2 benchmark -> `projects/p1_farmer_v2/BENCHMARK.md`. Tell it when V1/V2/V5 merge.
+- 12:53 first real Muse quota-out on A (vn2d_04) and C (vt1_48): HTTP 429 "account video limit for the last 24 hours
+  reached" = rolling 24 h; farmer25 retries a small wave ~15:30. Resend job vqr_01 (25 shots) hit SPEC_FAIL (max 6 slots
+  per video batch), split into vqr_01..05 on D after vn1b_01. Outages (upstream_unavailable) still ~5/6 on some waves.
+  muse-quota-out told: rolling-window backoff, not midnight.
 
 # 2026-11-24 13:00 — Owner: Muse cap = Muse's own quota-out only
 - Owner: "Khi nào muse báo hết quota thì lúc đó mới chạm 429". Our 200/day video cap (broker DEFAULT_DAILY_VIDEO_CAP)
