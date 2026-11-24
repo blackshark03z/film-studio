@@ -1574,8 +1574,8 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
     elif why:
         post["halt_set"] = True
     if lane_exit_code == LANE_EXIT_QUOTA_OUT and job["account_id"]:
-        # Muse itself reported quota-out (not a block): park only this account until the next local midnight; no halt.
-        # Idempotent, so a retried intake re-marks harmlessly.
+        # Muse itself reported quota-out (not a block): park only this account for a backoff (2 h, growing; the limit is a
+        # rolling 24 h window); no halt. Idempotent while parked, so a retried intake re-marks harmlessly.
         out = broker_api.quota_out(job["account_id"], f"Muse lane {job['job_dir']} ended with quota-out", db=broker_db)
         post["quota_out_parked"] = bool(out.get("ok"))
         if not out.get("ok"):

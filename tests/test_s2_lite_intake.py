@@ -403,10 +403,9 @@ def test_lane_exit_code_4_sets_the_afp_halt_once(tmp_path):
     assert kinds(w).count("HALT_SET") == 1
 
 
-def test_lane_exit_code_8_parks_the_account_until_local_midnight_and_does_not_halt(tmp_path):
+def test_lane_exit_code_8_parks_the_account_with_a_backoff_and_does_not_halt(tmp_path):
     import sqlite3
     import time
-    from film_pipeline.agentic.broker import next_local_midnight
     from film_pipeline.production import halt as H
     w = make_world(tmp_path, n=1)
     w.clean_run()
@@ -415,10 +414,14 @@ def test_lane_exit_code_8_parks_the_account_until_local_midnight_and_does_not_ha
     assert out["post"].get("quota_out_parked") is True and not H.is_halted()
     assert w.store.find_job(w.job["job_key"])["halt_set"] == 0
     with sqlite3.connect(w.broker.db_path) as conn:
-        until = conn.execute("SELECT quota_out_until FROM accounts WHERE account_id = ?", (aid,)).fetchone()[0]
-    assert until == next_local_midnight(time.time()) or until == next_local_midnight(time.time() - 5)
-    again = intake(w, lane_exit_code=8)   # idempotent: a later intake never fails on the second mark
+        until, strikes = conn.execute("SELECT quota_out_until, quota_out_strikes FROM accounts WHERE account_id = ?",
+                                      (aid,)).fetchone()
+    assert 2 * 3600 - 120 <= until - time.time() <= 2 * 3600 + 5 and strikes == 1   # a 2 h backoff, not the midnight
+    again = intake(w, lane_exit_code=8)   # idempotent while parked: no second strike, the park is not extended
     assert again["post"].get("quota_out_parked") is True
+    with sqlite3.connect(w.broker.db_path) as conn:
+        assert conn.execute("SELECT quota_out_until, quota_out_strikes FROM accounts WHERE account_id = ?",
+                            (aid,)).fetchone() == (until, 1)
 
 
 def test_modified_batch_request_holds_every_child(tmp_path):

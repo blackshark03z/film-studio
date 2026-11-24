@@ -450,6 +450,18 @@ class HeadlessMuseClient:
         "insufficient credits",
         "daily limit",
         "hết lượt",
+        # Muse's real quota-out (2026-11-24 12:53, HTTP 429, rolling 24 h video limit)
+        "video limit for the last 24 hours",
+        "daily budget exhausted",
+        "quotaexceededexception",
+        "http 429",
+        "status 429",
+        "error 429",
+    )
+    # A Muse outage is never a quota-out: it must not park an account.
+    OUTAGE_MARKERS = (
+        "upstream_unavailable",
+        "generation did not complete",
     )
     CAPTCHA_MARKERS = (
         "verify you are human",
@@ -552,6 +564,14 @@ class HeadlessMuseClient:
             return False
 
     @classmethod
+    def is_quota_out_text(cls, text: str) -> bool:
+        """True when ``text`` is Muse itself reporting quota-out; False for an outage (``OUTAGE_MARKERS``)."""
+        low = (text or "").lower()
+        if any(m in low for m in cls.OUTAGE_MARKERS):
+            return False
+        return any(m in low for m in cls.QUOTA_MARKERS)
+
+    @classmethod
     async def _check_page_errors(cls, page: Page, account_id: Optional[str] = None,
                                  batch_id: Optional[str] = None) -> None:
         # Only a visible challenge or a system notice blocks (never chat text, script or resource URLs). A block is
@@ -567,7 +587,7 @@ class HeadlessMuseClient:
             body = (await page.locator("body").inner_text(timeout=2000) or "").lower()
         except Exception:
             return
-        if any(m in body for m in cls.QUOTA_MARKERS):
+        if cls.is_quota_out_text(body):
             raise QuotaExceededException("Tài khoản Muse đã hết quota / credits.")
 
     @staticmethod

@@ -708,7 +708,7 @@ def main(argv: list[str] | None = None) -> int:
     ac.add_argument("--daily-quota", type=float, help="register: a per-day quota on this account (constant mode)")
     ac.add_argument("--daily-video-cap", type=float,
                     help="register: video generations per day on this account (default: none; an account is out "
-                         "only when the provider reports quota-out, which parks it until the next local day)")
+                         "only when the provider reports quota-out, which parks it with a 2 h+ backoff)")
     ac.add_argument("--probe-max-age-s", type=float, help="register: a probe older than this is refused")
     ac.add_argument("--reserve-pct", type=float, help="register: a probe below this weekly %% is refused")
     ac.add_argument("--slots", action="append", default=[], metavar="KIND=N",
@@ -820,7 +820,7 @@ def main(argv: list[str] | None = None) -> int:
     ln.add_argument("--jobs-db", type=Path, help="job database (default: <state dir>/studio_jobs.sqlite3)")
     ln.add_argument("--broker-db", type=Path, help="intake: broker database (default: the machine-wide one)")
     ln.add_argument("--lane-exit-code", type=int, help="intake: the pool_runner exit code (4 sets the AFP halt; 8 = Muse quota-out, "
-                         "parks that account until the next local day)")
+                         "parks that account with a 2 h+ backoff)")
     ln.add_argument("--no-broker-settle", action="store_true",
                     help="intake: do not settle RESULT / FAILED_TERMINAL children in the broker afterwards")
     ln.add_argument("--no-settle-not-sent", action="store_true",

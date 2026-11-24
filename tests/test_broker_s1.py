@@ -348,7 +348,7 @@ def test_the_daily_video_cap_applies_in_constant_mode_too(tmp_path):
     assert broker.admit(req("b2", 1.0, unit="muse_requests", provider="muse", now=now))["ok"]
 
 
-# ---- provider quota-out parks the account until the next local day -----------------------------------------------
+# ---- provider quota-out parks the account with a backoff (rolling 24 h window) ------------------------------------
 
 def _two_muse_accounts(tmp_path, now):
     broker = Broker(tmp_path / "pool.sqlite3", cooldown_s=0.0, **NO_CAPS)
@@ -358,13 +358,19 @@ def _two_muse_accounts(tmp_path, now):
     return broker
 
 
-def test_a_quota_out_parks_that_account_until_local_midnight_and_others_keep_running(tmp_path):
+def _send(broker, key, aid, now):
+    """One video child on ``aid`` that settles as spent (a send that succeeded)."""
+    out = broker.admit(req(key, 1.0, unit="muse_requests", provider="muse", account_id=aid, now=now))
+    assert out["ok"], out
+    broker.finish_child(key, lease_token=out["lease"]["lease_token"], child_key=f"{key}#0", outcome="PASSED",
+                        spent=1.0, now=now)
+
+
+def test_a_quota_out_parks_that_account_for_a_2h_backoff_and_others_keep_running(tmp_path):
     now = 1_700_000_000.0
     broker = _two_muse_accounts(tmp_path, now)
-    midnight = B.next_local_midnight(now)
-    assert now < midnight <= now + 86_400 + 3_700   # the next local day (DST-safe bound)
-    out = broker.mark_quota_out("m1", reason="Muse 429 Out of usage", now=now)
-    assert out["quota_out_until"] == midnight
+    out = broker.mark_quota_out("m1", reason="Muse 429 account video limit for the last 24 hours reached", now=now)
+    assert out["quota_out_until"] == now + 2 * 3600 and out["strikes"] == 1   # not the local midnight
     rows = {r["account"]: r for r in broker.accounts_view(now=now)}
     assert rows["m1"]["state"] == "QUOTA_OUT" and rows["m2"]["state"] == "FREE"
     refused = broker.admit(req("k", 1.0, unit="muse_requests", provider="muse", account_id="m1", now=now))
@@ -374,27 +380,50 @@ def test_a_quota_out_parks_that_account_until_local_midnight_and_others_keep_run
     assert not H.is_halted()   # a quota-out is not a CAPTCHA: no machine-wide halt, no quarantine
 
 
-def test_a_quota_out_expires_at_local_midnight_without_anyone_clearing_it(tmp_path):
+def test_the_backoff_doubles_per_consecutive_quota_out_up_to_24h(tmp_path):
+    assert [B.quota_out_backoff_s(n) for n in (1, 2, 3, 4, 5, 9)] ==         [7200.0, 14400.0, 28800.0, 57600.0, 86400.0, 86400.0]
     now = 1_700_000_000.0
     broker = _two_muse_accounts(tmp_path, now)
-    midnight = B.next_local_midnight(now)
-    broker.mark_quota_out("m1", now=now)
-    assert broker.accounts_view(now=midnight - 1)[0]["state"] == "QUOTA_OUT"
-    assert broker.accounts_view(now=midnight + 1)[0]["state"] == "FREE"
-    broker.record_probe("m1", 80.0, probed_at=midnight + 1)
-    assert broker.admit(req("k", 1.0, unit="muse_requests", provider="muse", account_id="m1",
-                            now=midnight + 1))["ok"]
+    first = broker.mark_quota_out("m1", now=now)
+    again = broker.mark_quota_out("m1", now=now + 60)   # still parked: the same job's retried intake, no new strike
+    assert again["quota_out_until"] == first["quota_out_until"] and again["strikes"] == 1
+    probe_at = first["quota_out_until"] + 1             # the re-probe after the park failed again: back off longer
+    second = broker.mark_quota_out("m1", now=probe_at)
+    assert second["strikes"] == 2 and second["quota_out_until"] == probe_at + 4 * 3600
 
 
-def test_a_later_quota_out_mark_never_shortens_the_parking_and_unknown_accounts_raise(tmp_path):
+def test_a_quota_out_ends_with_the_backoff_and_only_a_successful_send_resets_the_count(tmp_path):
     now = 1_700_000_000.0
     broker = _two_muse_accounts(tmp_path, now)
-    late = B.next_local_midnight(now) + 10
-    first = broker.mark_quota_out("m1", now=late)   # parked past the following midnight
-    second = broker.mark_quota_out("m1", now=now)
-    assert second["quota_out_until"] == first["quota_out_until"] > B.next_local_midnight(now)
+    until = broker.mark_quota_out("m1", now=now)["quota_out_until"]
+    assert broker.accounts_view(now=until - 1)[0]["state"] == "QUOTA_OUT"
+    assert broker.accounts_view(now=until + 1)[0]["state"] == "FREE"   # eligible again: the next batch is the re-probe
+    broker.record_probe("m1", 80.0, probed_at=until + 1)
+    _send(broker, "probe", "m1", until + 1)                             # the re-probe succeeded
+    with sqlite3.connect(broker.db_path) as conn:
+        assert conn.execute("SELECT quota_out_until, quota_out_strikes FROM accounts WHERE account_id = 'm1'"
+                            ).fetchone() == (None, None)
+    nxt = broker.mark_quota_out("m1", now=until + 100)   # a later quota-out starts from 2 h again
+    assert nxt["strikes"] == 1 and nxt["quota_out_until"] == until + 100 + 2 * 3600
+
+
+def test_a_send_settling_while_parked_does_not_clear_the_park(tmp_path):
+    now = 1_700_000_000.0
+    broker = _two_muse_accounts(tmp_path, now)
+    out = broker.admit(req("k", 1.0, unit="muse_requests", provider="muse", account_id="m1", now=now))
+    assert out["ok"]
+    until = broker.mark_quota_out("m1", now=now + 1)["quota_out_until"]   # quota-out lands while a child is in flight
+    broker.finish_child("k", lease_token=out["lease"]["lease_token"], child_key="k#0", outcome="PASSED",
+                        spent=1.0, now=now + 2)
+    assert broker.accounts_view(now=now + 3)[0]["state"] == "QUOTA_OUT"
+    with sqlite3.connect(broker.db_path) as conn:
+        assert conn.execute("SELECT quota_out_until FROM accounts WHERE account_id = 'm1'").fetchone()[0] == until
+
+
+def test_unknown_accounts_cannot_be_parked(tmp_path):
+    broker = _two_muse_accounts(tmp_path, 1_700_000_000.0)
     with pytest.raises(KeyError):
-        broker.mark_quota_out("nope", now=now)
+        broker.mark_quota_out("nope", now=1_700_000_000.0)
 
 
 def test_a_captcha_still_halts_while_a_quota_out_only_parks(tmp_path):
@@ -1400,8 +1429,9 @@ def test_a_schema5_broker_gains_the_quota_columns_without_a_version_bump(tmp_pat
         conn.execute("ALTER TABLE accounts DROP COLUMN bonus_remaining_pct")
         conn.execute("ALTER TABLE accounts DROP COLUMN daily_video_cap")
         conn.execute("ALTER TABLE accounts DROP COLUMN quota_out_until")
+        conn.execute("ALTER TABLE accounts DROP COLUMN quota_out_strikes")
     Broker(db, **NO_CAPS)
     with sqlite3.connect(db) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         cols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
-    assert {"bonus_remaining_pct", "daily_video_cap", "quota_out_until"} <= cols
+    assert {"bonus_remaining_pct", "daily_video_cap", "quota_out_until", "quota_out_strikes"} <= cols

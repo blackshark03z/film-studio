@@ -444,8 +444,8 @@ class LaneRunner:
             self._stop(f"halted after {w.wave_id} on {acct}")
         if unsettled:   # the lease is not settled at the broker: this account must not take another batch
             return f"retire:broker settlement of {jd} not verified ({lease_key})"
-        if rc_prod == EXIT_QUOTA_OUT:   # Muse's own quota-out: intake parked the account until local midnight
-            return f"retire:Muse reported quota-out on {acct} (parked until the next local day by intake)"
+        if rc_prod == EXIT_QUOTA_OUT:   # Muse's own quota-out: intake parked the account for a backoff
+            return f"retire:Muse reported quota-out on {acct} (parked with a backoff by intake, retried after it)"
         return "done"
 
     # ---- broker settlement ---------------------------------------------------------------------------------------

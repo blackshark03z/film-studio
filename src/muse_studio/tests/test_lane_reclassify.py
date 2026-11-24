@@ -211,3 +211,17 @@ def test_exit_code_for_maps_a_provider_quota_out_to_8_and_keeps_halts_at_4():
     assert lp.exit_code_for({"status": "HALTED", "reason": "QUOTAEXCEEDEDEXCEPTION"}) == lp.EXIT_HALTED
     assert lp.exit_code_for({"status": "HALT_PUBLICATION_PENDING"}) == lp.EXIT_HALTED
     assert lp.exit_code_for({"status": "COMPLETED"}) == lp.EXIT_OK
+
+
+def test_muse_quota_out_text_is_a_quota_marker_but_an_outage_never_is():
+    from muse_studio.core.headless_muse_client import HeadlessMuseClient as C
+    # the real quota-out of 2026-11-24 12:53 (HTTP 429 / QuotaExceededException, rolling 24 h limit)
+    assert C.is_quota_out_text("HTTP 429 QuotaExceededException: account video limit for the last 24 hours reached, "
+                               "daily budget exhausted")
+    assert C.is_quota_out_text("Account video limit for the last 24 hours reached")
+    assert C.is_quota_out_text("you are out of usage")   # the older wording still counts
+    # a Muse outage is not a quota-out, even when the page also carries a limit-looking word
+    assert not C.is_quota_out_text("upstream_unavailable")
+    assert not C.is_quota_out_text("Generation did not complete, please try again")
+    assert not C.is_quota_out_text("upstream_unavailable: HTTP 503; rate limit reached, daily limit")
+    assert not C.is_quota_out_text("HTTP 502 bad gateway") and not C.is_quota_out_text("")

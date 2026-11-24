@@ -352,12 +352,14 @@ def settle_not_sent(child_key: str, evidence: str, *, lease_key: str = "", lease
 
 @_guard
 def quota_out(account_id: str, reason: str = "", *, db: str | Path | None = None) -> dict[str, Any]:
-    """The provider reported quota-out for ``account_id`` (Muse lane exit 8): park it until the next local midnight.
-    Not a halt: other accounts keep running. Idempotent; the park expires on its own."""
+    """The provider reported quota-out for ``account_id`` (Muse lane exit 8): park it for a backoff (2 h, doubled per
+    consecutive quota-out, capped at 24 h: Muse's limit is a rolling 24 h window). Not a halt: other accounts keep running.
+    Idempotent while parked; the first batch admitted after the park is the re-probe and a successful send clears it."""
     if not (account_id or "").strip():
         return _no("USAGE", "quota-out needs an account id")
     out = _broker(db).mark_quota_out(account_id.strip(), reason=reason)
-    return _ok(account_id=out["account_id"], parked_until=out["quota_out_until"], day=out["day"])
+    return _ok(account_id=out["account_id"], parked_until=out["quota_out_until"], strikes=out["strikes"],
+               backoff_s=out["backoff_s"])
 
 
 @_guard

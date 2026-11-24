@@ -89,7 +89,8 @@ EXIT_SESSION_CONFLICT = 3
 EXIT_HALTED = 4
 EXIT_INTEGRITY = 5
 # 6 = pool_runner MUSE_TASK_FAILED_EXIT_CODE (recover-result), 7 = EXIT_RUNTIME. 8: Muse itself reported quota-out for
-# this account (429 / "Out of usage"): not a halt; AFP intake parks the account until the next local midnight.
+# this account (429 / "account video limit for the last 24 hours reached"): not a halt; AFP intake parks the account with
+# a backoff (2 h, growing; the limit is a rolling 24 h window). An upstream outage / 5xx never gets 8.
 EXIT_QUOTA_OUT = 8
 QUOTA_OUT_REASON = "QUOTAEXCEEDEDEXCEPTION"
 EXIT_RUNTIME = _runtime_bootstrap.EXIT_RUNTIME_REFUSED
