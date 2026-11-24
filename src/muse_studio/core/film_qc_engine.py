@@ -14,6 +14,7 @@ Film QA/QC Engine for Muse Studio & AI Filmmaking Pipeline (Preflight + 5-Gate P
 """
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -27,9 +28,11 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 try:
+    from . import exposure as exposure_mod
     from .keyframe_composer import KeyframeComposer
     from .staging import is_legacy_generated_cutaway
 except ImportError:
+    from core import exposure as exposure_mod
     from core.keyframe_composer import KeyframeComposer
     from core.staging import is_legacy_generated_cutaway
 
@@ -38,7 +41,86 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-25.3"
+QC_ENGINE_VERSION = "2026-11-25.4"
+
+# --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
+# Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
+# check looks at the bottom third for caption glyphs (near-white strokes with a dark outline, the subtitle style the
+# generator draws), grouped into one text row, that stay at the same place for BURNED_TEXT_MIN_S. Natural scenes
+# (white shirts, hay, fences, specular glints) do not make a persistent row of >= 6 same-height glyphs.
+BURNED_TEXT_BRIGHT = 225        # glyph fill: gray >= this
+BURNED_TEXT_DARK = 70           # glyph outline: gray <= this within ~2 px
+BURNED_TEXT_MIN_GLYPHS = 6      # glyph-like components that make a text row
+BURNED_TEXT_MIN_SPAN = 0.12     # row width / frame width
+BURNED_TEXT_MIN_S = 1.0         # the row must persist this long (same band, sampled frames)
+
+
+def detect_caption_rows(bgr: np.ndarray) -> List[Tuple[float, int, int, int]]:
+    """Caption-like text rows in the bottom third of a BGR frame: ``[(y_center_px, x0, x1, n_glyphs)]``.
+
+    A glyph is a connected component of near-white pixels that touch a dark outline, 6-70 px tall (720p scale) and
+    at most 70 px wide; >= BURNED_TEXT_MIN_GLYPHS glyphs of similar height on one line (and >= BURNED_TEXT_MIN_SPAN
+    of the frame wide) make a row. Pure and cheap (no OCR dependency; the text is not read).
+    """
+    if bgr is None or bgr.ndim < 2:
+        return []
+    h, w = bgr.shape[:2]
+    if h < 120 or w < 160:
+        return []
+    y0 = int(h * 2 / 3)
+    gray = bgr[y0:] if bgr.ndim == 2 else cv2.cvtColor(bgr[y0:], cv2.COLOR_BGR2GRAY)
+    sc = h / 720.0
+    bright = (gray >= BURNED_TEXT_BRIGHT).astype(np.uint8)
+    dark = cv2.dilate((gray <= BURNED_TEXT_DARK).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    n, _lab, st, _cen = cv2.connectedComponentsWithStats(bright & dark, connectivity=8)
+    glyphs = []
+    for i in range(1, n):
+        x, y, cw, ch, area = (int(v) for v in st[i])
+        if 6 * sc <= ch <= 70 * sc and 1 <= cw <= 70 * sc and area >= 4 * sc * sc:
+            glyphs.append((x, y, cw, ch))
+    if len(glyphs) < BURNED_TEXT_MIN_GLYPHS:
+        return []
+    glyphs.sort(key=lambda g: g[1] + g[3] / 2.0)
+    rows: List[Tuple[float, int, int, int]] = []
+    used = [False] * len(glyphs)
+    for i, gi in enumerate(glyphs):
+        if used[i]:
+            continue
+        cy = gi[1] + gi[3] / 2.0
+        grp = [j for j, gj in enumerate(glyphs)
+               if not used[j] and abs(gj[1] + gj[3] / 2.0 - cy) <= 0.6 * max(gi[3], gj[3])]
+        if len(grp) < BURNED_TEXT_MIN_GLYPHS:
+            continue
+        mh = float(np.median([glyphs[j][3] for j in grp]))
+        ok = [j for j in grp if 0.5 * mh <= glyphs[j][3] <= 1.6 * mh]
+        x0 = min(glyphs[j][0] for j in ok) if ok else 0
+        x1 = max(glyphs[j][0] + glyphs[j][2] for j in ok) if ok else 0
+        if len(ok) >= BURNED_TEXT_MIN_GLYPHS and (x1 - x0) >= BURNED_TEXT_MIN_SPAN * w:
+            rows.append((round(y0 + cy, 1), x0, x1, len(ok)))
+            for j in grp:
+                used[j] = True
+    return rows
+
+
+def burned_text_verdict(rows_per_frame: List[List[Tuple[float, int, int, int]]], sample_fps: float,
+                        frame_h: int = 720, frame_w: int = 1280) -> Dict[str, Any]:
+    """Burned-in text when one caption row (same band, +-1.5% height / +-3% width) shows in enough sampled frames to
+    last BURNED_TEXT_MIN_S. ``rows_per_frame`` = ``detect_caption_rows`` per sampled frame (frame order)."""
+    need = max(2, int(math.ceil(BURNED_TEXT_MIN_S * float(sample_fps) - 1e-9)))
+    flat = [(fi, r) for fi, rows in enumerate(rows_per_frame) for r in rows]
+    best_n, best_frames, best_row = 0, [], None
+    for _fi, r in flat:
+        frames = sorted({fj for fj, r2 in flat
+                         if abs(r2[0] - r[0]) <= 0.015 * frame_h and abs(r2[1] - r[1]) <= 0.03 * frame_w})
+        if len(frames) > best_n:
+            best_n, best_frames, best_row = len(frames), frames, r
+    out: Dict[str, Any] = {"detected": best_n >= need, "persist_frames": best_n, "need_frames": need,
+                           "sampled": len(rows_per_frame)}
+    if best_row is not None and best_n >= need:
+        out.update(first_s=round(best_frames[0] / float(sample_fps), 2), last_s=round(best_frames[-1] / float(sample_fps), 2),
+                   y_px=float(best_row[0]), x0=int(best_row[1]), x1=int(best_row[2]), glyphs=int(best_row[3]))
+    return out
+
 
 _SCREEN_SIDE_RE = re.compile(r"\bscreen[\s_-]*(left|right)\b", re.IGNORECASE)
 
@@ -401,6 +483,8 @@ class FilmQCEngine:
         luma_means: List[float] = []
         hand_roi_diffs: List[float] = []
         hist_corrs: List[float] = []
+        caption_rows: List[List[Tuple[float, int, int, int]]] = []
+        frame_hw = (720, 1280)
         black_frames = 0
         sampled_count = 0
         prev_gray = None
@@ -429,6 +513,8 @@ class FilmQCEngine:
 
                     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
                     h, w = gray.shape[:2]
+                    frame_hw = (h, w)
+                    caption_rows.append(detect_caption_rows(bgr))
                     mean_y = float(cv2.mean(gray)[0])
                     luma_means.append(mean_y)
                     if mean_y < 5.0:
@@ -488,9 +574,16 @@ class FilmQCEngine:
                     hand_spike_time_s = round(t_sec, 2)
                     break
 
+        # Exposure (lesson L68): limited-range mean Y over the clip without its fade-in/out edges (0.5 s each side).
+        edge = int(round(0.5 * sample_fps))
+        core_means = luma_means[edge:-edge] if len(luma_means) > 2 * edge + 2 else luma_means
+        mean_y_limited = round(exposure_mod.full_to_limited(sum(core_means) / len(core_means)), 1) if core_means else None
+
         return {
             "total_frames_sampled": sampled_count,
             "sample_fps": sample_fps,
+            "mean_y_limited": mean_y_limited,
+            "burned_text": burned_text_verdict(caption_rows, sample_fps, frame_hw[0], frame_hw[1]),
             "avg_motion_energy": round(avg_energy, 3),
             "max_motion_energy": round(max_energy, 3),
             "max_luma_jump": round(max_luma_jump, 2),
@@ -1630,6 +1723,18 @@ class FilmQCEngine:
                 )
             if motion_res.get("has_black_out"):
                 defects.append("DEFECT_BLACK_FRAMES: Phát hiện quá nhiều khung hình đen trong clip.")
+            bt = motion_res.get("burned_text") or {}
+            if bt.get("detected"):
+                defects.append(
+                    f"DEFECT_BURNED_TEXT: text is drawn into the picture (caption row, {bt.get('glyphs')} glyphs at "
+                    f"y={bt.get('y_px')}px, {bt.get('first_s')}s-{bt.get('last_s')}s); a take with burned-in text cannot ship."
+                )
+            ew = exposure_mod.exposure_warning(motion_res.get("mean_y_limited"), "take", clip_path.stem)
+            if ew:
+                warnings.append(
+                    f"EXPOSURE_LOW: take mean Y {ew['mean_y']} (limited range) < {ew['threshold']:g}; "
+                    "the master grade lifts it, check that the shot still reads."
+                )
         except Exception as me:
             metrics["motion_error"] = str(me)
 
