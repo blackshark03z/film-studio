@@ -1,3 +1,22 @@
+# 2026-11-24 — Coordinator: Muse research report vs pipeline (OPEN, to discuss with the Owner)
+
+Source: `C:\Users\ADMIN\Documents\Nghiên cứu\Video\Kiểm chứng muse\Bao-cao-tong-hop-kiem-chung-Muse-FINAL.md`
+(sections 1-5, 7; only the PROVEN tags were mapped). Nothing changed in code yet; Owner wants to discuss first.
+- Gap 1 (real): silent shots get no ASR. Report proves a "no dialogue" request can still carry spontaneous or
+  off-script speech (R49: 15 off-script words; PA voices). `film_qc_engine.py:1367` runs Gate 5 only when the shot has
+  dialogue, so 215/313 farmer25 shots (SILENT_ACTION) are never listened to. Candidate fix: ASR on silent shots, flag
+  any recognised words.
+- Gap 2 (latent): `film_qc_engine.py:1299` treats a line of <=3 characters ("No.") as silent; farmer25 has none.
+- Gap 3: only machine QC so far. Report proves detectors cannot judge eyes/hands/props/lip-sync; its supervised flow
+  step 3 watches/listens each take at real speed. farmer25 "verified" takes = SHA + decode + qc-audit; no per-take
+  creative review recorded yet. 46 qc-audit runs were refused (`qc-audit refused: Dự án ...`), still open.
+- Matches: T0 normalised to 1280x720 (`batch_packager.py:22,73`; 349/349 takes 1280x720 24 fps, no 1248x704);
+  <=6 videos per batch; relay says duration/aspect are not guaranteed controls + SHA/full-decode intake
+  (`muse_gateway.py:259,327-338`); no snapshot-only chaining (each shot has its own T0); one speaker per dialogue
+  shot (98/98, avoids listener lip motion R50); longest line 19 words (report: ~25 OK, ~42 rushed); freeze/black/
+  camera/ASR gates exist; assembly never fills a missing take with a still + post motion.
+- Not a deviation: trim at ASR end +0.60 s (`film_qc_engine.py:1467`) is our heuristic; report's +0.35 s is UNVERIFIED.
+
 # 2026-11-24 - farmer25 run (Sonnet): design stills done, 312 keyframes running on A/B/C (tag -16)
 
 - Done: 13 CHAR anchors + 13 plates + 26 turnarounds generated, self-reviewed PASS (`projects/farmer25/LANE_REVIEW.md`) and promoted.
