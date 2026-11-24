@@ -62,7 +62,8 @@ def _frozen(w):
 
 
 def test_reconcile_actions_include_the_late_result_transition():
-    assert B.RECONCILE_ACTIONS == ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED")
+    assert B.RECONCILE_ACTIONS == ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED",
+                                "RECONCILE_REQUEST_HELD", "RECONCILE_REQUEST_HELD_FAILED")
 
 
 def test_late_reconcile_registers_exact_results_and_settles_the_children_with_an_audit(tmp_path):
@@ -305,3 +306,60 @@ def test_late_reconcile_of_only_failed_children_settles_them_at_zero(tmp_path):
     assert out["ok"], out
     assert {s for s, _r in states(w).values()} == {"FAILED_TERMINAL"}
     assert len(_audit_rows(w, "RECONCILE_LATE_FAILED")) == 2 and take_files(w) == []
+
+
+def _hand_settle(w, spent_by_index):
+    """What an operator did before D27/D29 existed: close broker children with a plain settle (no audit action)."""
+    for i, spent in spent_by_index.items():
+        w.broker.settle_child(w.lease_key, spent=spent, child_key=w.slot(i)["child_key"], note="hand settled")
+    assert all(w.child_row(i)["final"] == 1 for i in spent_by_index)
+
+
+def _child_evidence(w, i):
+    return json.loads(w.store.children(w.job["job_key"])[i]["evidence"] or "{}")
+
+
+def test_late_reconcile_accepts_a_hand_settled_child_only_when_it_agrees_and_skips_the_broker_write(tmp_path):
+    w = _gave_up_world(tmp_path, n=3)
+    _recover_mixed(w, failed=(1,))
+    _hand_settle(w, {0: 1.0, 1: 0.0, 2: 1.0})
+    out = intake(w, reconcile_late_result=True)
+    assert out["ok"], out
+    st = states(w)
+    assert [st[k][0] for k in sorted(st)] == ["REGISTERED", "FAILED_TERMINAL", "REGISTERED"]
+    assert take_files(w) == ["S1_v1_t1.mp4", "S3_v1_t1.mp4"]
+    assert _audit_rows(w) == [] and _audit_rows(w, "RECONCILE_LATE_FAILED") == []   # no second settle, no audit row
+    assert out["post"].get("broker_settled") is True and w.store.find_job(w.job["job_key"])["broker_settled"] == 1
+    assert [w.child_row(i)["spent"] for i in range(3)] == [1.0, 0.0, 1.0]
+    assert _child_evidence(w, 0)["broker_already_final"] == {"outcome": "SETTLED", "spent": 1.0, "custody": "RESULT"}
+    assert _child_evidence(w, 1)["broker_already_final"]["spent"] == 0.0
+
+
+def test_late_reconcile_refuses_a_hand_settled_result_child_with_zero_spend(tmp_path):
+    w = _gave_up_world(tmp_path, n=2)
+    _recover_mixed(w, failed=())
+    _hand_settle(w, {0: 1.0, 1: 0.0})   # a RESULT settled at 0 disagrees with the decision
+    before = _frozen(w)
+    out = intake(w, reconcile_late_result=True)
+    assert not out["ok"] and out["changed"] is False, out
+    assert _frozen(w) == before and take_files(w) == []
+
+
+def test_late_reconcile_refuses_a_hand_settled_failed_child_with_spend(tmp_path):
+    w = _gave_up_world(tmp_path, n=2)
+    _recover_mixed(w, failed=(1,))
+    _hand_settle(w, {0: 1.0, 1: 1.0})   # a failed receipt settled as spent disagrees
+    before = _frozen(w)
+    out = intake(w, reconcile_late_result=True)
+    assert not out["ok"] and out["changed"] is False, out
+    assert _frozen(w) == before and take_files(w) == []
+
+
+def test_late_reconcile_with_one_final_and_one_open_child_settles_only_the_open_one(tmp_path):
+    w = _gave_up_world(tmp_path, n=2)
+    _recover_mixed(w, failed=())
+    _hand_settle(w, {0: 1.0})   # child 1 stays open and is settled by the audited reconcile
+    out = intake(w, reconcile_late_result=True)
+    assert out["ok"], out
+    assert [r[0] for r in _audit_rows(w)] == [w.slot(1)["child_key"]]
+    assert all(w.child_row(i)["final"] == 1 for i in (0, 1)) and w.store.find_job(w.job["job_key"])["broker_settled"] == 1

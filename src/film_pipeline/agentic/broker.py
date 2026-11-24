@@ -59,7 +59,8 @@ SCHEMA_VERSION = 5
 DB_FILENAME = "lease_pool.sqlite3"
 UNCERTAIN = "QUARANTINED_PENDING_RECONCILE"
 _HELD = ("ACTIVE", UNCERTAIN)
-RECONCILE_ACTIONS = ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED")
+RECONCILE_ACTIONS = ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED",
+                     "RECONCILE_REQUEST_HELD", "RECONCILE_REQUEST_HELD_FAILED")
 UNITS = ("credits", "VND", "USD", "muse_requests")
 JOB_KINDS = ("video", "stills")
 DEFAULT_SLOTS = {"flow": {"video": 1, "stills": 1}, "muse": {"video": 6, "stills": 4}}
@@ -1686,7 +1687,9 @@ class Broker:
         """The reconcile path (no token): give held/open children their resolved outcome. Call it only once the
         child's receipt is resolved (``production.leases.settle_take`` checks that). ``audit_action`` (only
         ``RECONCILE_RESULT``: AFP lane intake registered an exact RESULT whose broker child never left PREPARING;
-        ``RECONCILE_LATE_RESULT``: it registered an exact RESULT fetched after the lane gave up waiting, L47) adds
+        ``RECONCILE_LATE_RESULT``: it registered an exact RESULT fetched after the lane gave up waiting, L47;
+        ``RECONCILE_REQUEST_HELD`` / ``RECONCILE_REQUEST_HELD_FAILED``: it registered an exact RESULT / receipt-proven
+        failure of a job the old D26 bug held REQUEST_MODIFIED_OR_MISSING, D29) adds
         one ``child_audit`` row per child closed, with ``evidence``, in the same transaction; the audit action needs
         evidence and a child key."""
         _check_spent(spent)
