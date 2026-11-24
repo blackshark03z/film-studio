@@ -9,6 +9,8 @@ Model: this Opus session only coordinates and reviews; each fix is one fresh Son
   bump, tests, read-only validation on the sample takes -> `_investigation/face_gate_check.csv`.
 - farmer25-run (local_d37dd8e2): A/B lead anchor as video extra_refs on S602/S604/S605, 6 Muse sends on runtime -23,
   measured with face_drift.py -> `_investigation/ab_extra_refs.csv`. Full run still ON HOLD.
+- 2026-11-24 ~17:30: all 4 executors (exposure-fix, face-gate, farmer25-run A/B, p1-v2-bench) stopped on the 5-hour
+  usage limit; account switched, each resumed by message from where it stopped (check receipts, no double-send).
 - Next (coordinator): review + merge both branches, new runtime tag; farmer25-run re-keys S504/510/518/520/610/611/613/
   614 and resends ~14 shots (+S508/S521-S523) with the A/B winner; re-assemble with the new grade; redone sample to the
   Owner; then handoff + fresh coordinator session.
