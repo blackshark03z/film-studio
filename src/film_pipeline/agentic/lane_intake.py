@@ -58,7 +58,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from film_pipeline.agentic import broker_api
 from film_pipeline.agentic.broker import SCHEMA_VERSION as BROKER_SCHEMA_VERSION
@@ -109,6 +109,9 @@ MuseRunner = Callable[[str, Path], "tuple[int, str]"]
 # stops every running Muse lane (``lane_supervisor.stop_all_muse_lanes``): reason -> {matched, killed, failed, error}
 LaneStopper = Callable[[str], "dict[str, Any]"]
 # (muse_film, [{slot_id, shot_id, digest}]) -> ({slot_id: DESIGN_CHANGED | SHOT_REMOVED}, problem); problem != "" = unreadable
+if TYPE_CHECKING:
+    from film_pipeline.agentic.kf_check import KfChecker
+
 DesignChecker = Callable[[Path, "list[dict[str, Any]]"], "tuple[dict[str, str], str]"]
 DESIGN_CHECK_TIMEOUT_S = 120.0
 DESIGN_RECHECK_TIMEOUT_S = 30.0   # the re-check under the film locks (A6-H1): short, a stuck child must not hold them
@@ -907,7 +910,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                design_checker: DesignChecker | None = None,
                reconcile_prepared: bool = False,
                lane_stopper: LaneStopper | None = None,
-               reconcile_late_result: bool = False) -> dict[str, Any]:
+               reconcile_late_result: bool = False,
+               kf_checker: "KfChecker | None" = None) -> dict[str, Any]:
     """Intake one job (``job_key`` or ``job_dir``): see the module docstring. Returns a JSON-serialisable dict
     (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files. ``run_muse_steps=False``
     leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal);
@@ -926,7 +930,12 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     recover-result``: the result zip fetched from the batch's own chat after the lane gave up waiting) and whose result
     zip on disk still has that sha256. Every child must then be an exact RESULT through the normal evidence checks (open,
     submitted broker child; film-ledger attempt; receipt + sha256 + clip; design unchanged), all-or-nothing as above; the
-    broker children are settled as spent with the audited ``RECONCILE_LATE_RESULT`` transition."""
+    broker children are settled as spent with the audited ``RECONCILE_LATE_RESULT`` transition.
+
+    A stills job's registered keyframes are then checked against their shot rows (V5, ``kf_check.check_keyframes``;
+    ``kf_checker`` replaces it in tests): the result carries ``kf_check`` (per-keyframe PASS / FAIL / NOT_RUN and the
+    ``resend`` shot ids), also written to ``<film>/takes/jobs/<job_dir>/kf_check.json``. A FAIL never changes custody (the
+    take stays registered); it raises a ``KF_CHECK_FAIL`` alarm and puts the shot on the resend list."""
     if reconcile_prepared and reconcile_late_result:
         return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "changed": False,
                 "reason": "--reconcile-prepared and --reconcile-late-result are exclusive"}
@@ -1075,9 +1084,45 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                         run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper)
     for root in (stage_muse, stage_afp):
         shutil.rmtree(root, ignore_errors=True)
+    extra: dict[str, Any] = {}
+    if request.get("kind") == "stills":
+        extra["kf_check"] = _keyframe_check(job, store, afp_root, muse_film, decisions, kf_checker)
+        if extra["kf_check"]["resend"]:
+            alarms.append(("KF_CHECK_FAIL", "resend " + ", ".join(extra["kf_check"]["resend"])))
     project_events_safely(store, afp_root, job["film_id"])
     return _result(job, store, changed=True, post=post, alarms=[{"code": c, "detail": d} for c, d in alarms] +
-                   [{"code": c, "slot_id": d.slot["slot_id"], "detail": x} for d in decisions for c, x in d.alarms])
+                   [{"code": c, "slot_id": d.slot["slot_id"], "detail": x} for d in decisions for c, x in d.alarms],
+                   **extra)
+
+
+def _keyframe_check(job: dict[str, Any], store: JobStore, afp_root: Path, muse_film: Path,
+                    decisions: list[Decision], kf_checker: "KfChecker | None") -> dict[str, Any]:
+    """V5: check the registered keyframes of a stills job; record the verdicts and the resend list (``kf_check.json``
+    in the job's AFP evidence dir and a ``KF_CHECK`` event). Never raises: a broken check is NOT_RUN."""
+    from film_pipeline.agentic.kf_check import NOT_RUN, check_keyframes
+    items = [{"slot_id": d.slot["slot_id"], "shot_id": d.slot["shot_id"], "take_id": d.take_id,
+              "path": str(afp_root / "takes" / _take_file_name(d.slot, d.clip.suffix))}
+             for d in decisions if d.state == "REGISTERED" and d.take_id and d.clip is not None]
+    try:
+        out = (kf_checker or check_keyframes)(muse_film, items) if items else             {"status": NOT_RUN, "reason": "NO_REGISTERED_KEYFRAME", "results": [], "resend": []}
+        out.setdefault("resend", [])
+    except Exception as exc:   # noqa: BLE001 - a broken check must not break the intake; it is reported as NOT_RUN
+        out = {"status": NOT_RUN, "reason": f"CHECK_ERROR: {type(exc).__name__}: {exc}"[:300], "results": [],
+               "resend": []}
+    out["checked_at"] = _now()
+    path = afp_root / "takes" / "jobs" / job["job_dir"] / "kf_check.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
+        out["report_path"] = str(path)
+    except OSError as exc:
+        out["report_error"] = f"{type(exc).__name__}: {exc}"[:200]
+    counts: dict[str, int] = {}
+    for r in out.get("results") or []:
+        counts[r.get("verdict", NOT_RUN)] = counts.get(r.get("verdict", NOT_RUN), 0) + 1
+    _job_event(store, job, "KF_CHECK", state=out["status"], reason=out.get("reason", ""),
+               payload={"verdicts": counts, "resend": out["resend"]})
+    return out
 
 
 def sha256_text_bytes(raw: bytes) -> str:
