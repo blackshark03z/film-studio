@@ -42,6 +42,11 @@ NEW_KEY_CODES = frozenset({"LEASE_EXISTS", "LEASE_HELD"})
 EXIT_HALTED = 4   # muse_studio.core.lane_producer.EXIT_HALTED
 EXIT_QUOTA_OUT = 8   # muse_studio.core.lane_producer.EXIT_QUOTA_OUT: Muse reported quota-out; intake parks the account
 TERMINAL = ("DONE", "FAILED", "SKIPPED", "NOT_RUN")
+# Muse video outage (HTTP 502/503, overloaded) in a failed receipt's reason/error text; quota/limit/policy text is not one
+OUTAGE_TEXT = ("upstream unavailable", "upstream_unavailable", "overloaded", "http 502", "http 503", "502/503",
+               "upstream_failure", "generation did not complete")
+NOT_OUTAGE_TEXT = ("429", "quota", "limit", "captcha", "blocked", "policy")
+OUTAGE_FIELDS = ("reason", "error", "error_kind", "upstream_kind", "upstream_status")
 TIMINGS_NAME = "timings.jsonl"   # same rows as muse_studio.core.stage_timings (schema 1); no import across packages
 
 
@@ -142,6 +147,12 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     kf_resend_max = raw.get("kf_resend_max", 1)
     if isinstance(kf_resend_max, bool) or not isinstance(kf_resend_max, int) or kf_resend_max < 0:
         raise PlanError("kf_resend_max is an integer >= 0")
+    outage_resend_max = raw.get("outage_resend_max", 3)
+    if isinstance(outage_resend_max, bool) or not isinstance(outage_resend_max, int) or outage_resend_max < 0:
+        raise PlanError("outage_resend_max is an integer >= 0")
+    canary_max_fail = raw.get("canary_max_fail", 10)
+    if isinstance(canary_max_fail, bool) or not isinstance(canary_max_fail, int) or canary_max_fail < 1:
+        raise PlanError("canary_max_fail is an integer >= 1")
     for w in waves:
         bad = [d for d in w.after if d not in seen]
         if bad:
@@ -169,6 +180,9 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "collect_deadline_s": float(raw.get("collect_deadline_s", 3600)),
         "collect_wait_s": float(raw.get("collect_wait_s", 45)),
         "kf_resend_max": kf_resend_max,
+        # Muse video outage: one 1-shot canary wave at a time while it lasts, resend the outage-failed shots
+        "outage_canary": bool(raw.get("outage_canary", True)), "outage_resend_max": outage_resend_max,
+        "canary_max_fail": canary_max_fail,
         # L63: re-probe an idle account before the broker's probe_max_age_s (6 h) runs out; 0 = only on a refusal
         "reprobe_after_s": max(0.0, float(raw.get("reprobe_after_s", 18000))),
         "max_reprobes": max(1, int(raw.get("max_reprobes", 3))),
@@ -243,6 +257,9 @@ class LaneRunner:
         self.logs = Path(plan["logs_dir"])
         self.env = {**(dict(base_env) if base_env is not None else dict(os.environ)), **plan["env"]}
         self.t_start = 0.0
+        self.outage = False         # Muse video outage suspected: only a 1-shot canary video wave goes out (cond held)
+        self.canary_inflight = ""   # wave id of the canary in flight
+        self.canary_fails = 0       # consecutive canaries that failed on the outage
 
     # ---- bookkeeping -------------------------------------------------------------------------------------------
     def _timing(self, stage: str, t0: float, t1: float, status: str, **fields: Any) -> None:
@@ -281,6 +298,8 @@ class LaneRunner:
                                         "idle_s": round(a.idle_s, 1)} for a in self.accounts.values()},
             "counts": {s: sum(1 for w in self.waves.values() if w.state == s)
                        for s in ("DONE", "FAILED", "SKIPPED", "NOT_RUN", "PENDING", "RUNNING", "SUBMITTED")},
+            "outage": {"active": self.outage, "canary_inflight": self.canary_inflight,
+                       "canary_fails": self.canary_fails},
         }
 
     # ---- scheduling (call with self.cond held) -------------------------------------------------------------------
@@ -337,9 +356,18 @@ class LaneRunner:
                 if self.stop_event.is_set() or self.accounts[acct].retired:
                     self.cond.notify_all()
                     return None
+                gate = self.plan["outage_canary"] and self.outage
                 for wid in self.order:
                     w = self.waves[wid]
                     if self._ready(w, acct):
+                        if gate and w.kind == "video":   # outage: one 1-shot canary at a time, the rest of the video waits
+                            if self.canary_inflight:
+                                continue
+                            w = self._split_canary(w)
+                            self.canary_inflight = w.wave_id
+                            now = self.clock()
+                            self._timing("lane_canary", now, now, "SENT", wave_id=w.wave_id, account=acct,
+                                         shot=w.ids[0])
                         w.state, w.account = "RUNNING", acct
                         return w
                 # anything that might still become ready for this account?
@@ -358,10 +386,65 @@ class LaneRunner:
                     and new.wave_id not in other.after:
                 other.after.append(new.wave_id)
 
-    def _finish(self, w: Wave, state: str, add_wave: Optional[Wave] = None, **detail: Any) -> None:
+    def _split_canary(self, w: Wave) -> Wave:
+        """The canary for ready video wave ``w``: ``w`` itself when it has one shot, else a new 1-shot wave that takes
+        ``w``'s first id and runs before it; ``w`` stays PENDING with the rest (cond held)."""
+        if len(w.ids) <= 1:
+            return w
+        n = 0
+        while True:
+            n += 1
+            tag = f"_c{n}"
+            cid = w.wave_id[:40 - len(tag)] + tag
+            if cid not in self.waves:
+                break
+        c = Wave(cid, w.kind, [w.ids[0]], list(w.spec_args), list(w.after), w.accounts, None,
+                 resend_of=w.resend_of, resend_round=w.resend_round)
+        c.detail.update(canary_of=w.wave_id)
+        if w.resend_of:
+            c.detail.update(resend_of=w.resend_of, resend_round=w.resend_round)
+        self.waves[cid] = c
+        self.order.insert(self.order.index(w.wave_id), cid)
+        for other in self.waves.values():
+            if other is not c and other.state == "PENDING" and w.wave_id in other.after and cid not in other.after:
+                other.after.append(cid)
+        del w.ids[0]
+        return c
+
+    def _apply_outage(self, w: Wave, was_canary: bool, n_ok: int, outage: Sequence[str]) -> None:
+        """Outage-mode bookkeeping for one classified video wave (cond held)."""
+        now, p = self.clock(), self.plan
+        if n_ok > 0:   # a video was produced: the service is alive
+            if was_canary:
+                self._timing("lane_canary", now, now, "OK", wave_id=w.wave_id)
+            if self.outage:
+                self.outage, self.canary_fails = False, 0
+                self._timing("lane_outage", now, now, "EXIT", wave_id=w.wave_id)
+        elif outage:
+            if not self.outage:
+                self.outage = True
+                self._timing("lane_outage", now, now, "ENTER", wave_id=w.wave_id, n=len(outage))
+            if was_canary:
+                self.canary_fails += 1
+                self._timing("lane_canary", now, now, "FAIL", wave_id=w.wave_id, n=self.canary_fails)
+        if self.canary_fails >= p["canary_max_fail"]:
+            gave = [x for x in self.waves.values() if x.state == "PENDING" and x.kind == "video"]
+            for x in gave:
+                x.state, x.detail["reason"] = "NOT_RUN", f"MUSE_VIDEO_OUTAGE: {self.canary_fails} canaries failed"
+            if gave:
+                self._timing("lane_outage", now, now, "GAVE_UP", wave_id=w.wave_id, n=len(gave))
+
+    def _finish(self, w: Wave, state: str, add_wave: Optional[Wave] = None,
+                verdict: Optional[Tuple[int, Sequence[str]]] = None, **detail: Any) -> None:
+        """Settle ``w``. ``verdict`` = (videos produced, outage-failed ids) of a classified video wave."""
         with self.cond:
             if add_wave is not None:   # same locked section that settles ``w``: no worker sees one without the other
                 self._add_resend_wave(w, add_wave)
+            was_canary = w.wave_id == self.canary_inflight
+            if was_canary:   # whatever the result, the next canary may go
+                self.canary_inflight = ""
+            if verdict is not None:
+                self._apply_outage(w, was_canary, *verdict)
             w.state = state
             w.detail.update(detail)
             self._sweep()
@@ -372,6 +455,8 @@ class LaneRunner:
         with self.cond:
             if exclude:
                 w.excluded.add(w.account)
+            if w.wave_id == self.canary_inflight:   # an unclassified canary must not stall the queue
+                self.canary_inflight = ""
             w.state, w.account = "PENDING", ""
             self._sweep()
             self.cond.notify_all()
@@ -490,11 +575,12 @@ class LaneRunner:
         kf_wave: Optional[Wave] = None
         if not ok:
             ok, kf_detail, kf_wave = self._kf_gate(w, intake, rc_prod == 0 and not unsettled)
+        verdict, out_detail, out_wave = self._outage_gate(w, intake, jd_path)
         self._custody.pop(acct, None)
-        self._finish(w, "DONE" if ok else "FAILED", kf_wave, job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,
-                     intake_code=intake.get("code"), intake_state=intake.get("state"),
+        self._finish(w, "DONE" if ok else "FAILED", kf_wave or out_wave, verdict, job_dir=jd, lease_key=lease_key,
+                     producer_rc=rc_prod, intake_code=intake.get("code"), intake_state=intake.get("state"),
                      children=[(c.get("slot_id"), c.get("state")) for c in intake.get("children") or []],
-                     **self._hold_detail(jd, unsettled), **kf_detail)
+                     **self._hold_detail(jd, unsettled), **kf_detail, **out_detail)
         if rc_prod == EXIT_HALTED or intake.get("code") in STOP_CODES:
             self._stop(f"halted after {w.wave_id} on {acct}")
         if unsettled:   # the lease is not settled at the broker: this account must not take another batch
@@ -522,7 +608,7 @@ class LaneRunner:
         return intake.get("qc_state") not in STEP_OPEN and intake.get("ui_state") not in STEP_OPEN
 
     @staticmethod
-    def _spec_args_for_resend(spec_args: Sequence[str], take_index: int, corrections: str) -> List[str]:
+    def _spec_args_for_resend(spec_args: Sequence[str], take_index: int, corrections: str = "") -> List[str]:
         out: List[str] = []
         skip = False
         for a in spec_args:
@@ -532,7 +618,7 @@ class LaneRunner:
                 skip = True
             elif not a.startswith(("--take-index=", "--corrections=")):
                 out.append(a)
-        return out + ["--take-index", str(take_index), "--corrections", corrections]
+        return out + ["--take-index", str(take_index)] + (["--corrections", corrections] if corrections else [])
 
     @staticmethod
     def _take_index_of(spec_args: Sequence[str]) -> int:
@@ -594,6 +680,71 @@ class LaneRunner:
         self._timing("lane_kf_resend", now, now, "QUEUED", wave_id=w.wave_id, kind=w.kind, n=len(resend),
                      shots=",".join(resend))
         return True, detail, new
+
+    # ---- Muse video outage (canary + resend) -----------------------------------------------------------------------
+    @staticmethod
+    def _outage_ids(jd_path: str) -> List[str]:
+        """Slot ids of the failed shot receipts below ``jd_path`` whose failure text is an upstream outage (502/503,
+        overloaded), not a quota / policy / block. Read-only; unreadable or malformed files are ignored."""
+        out: List[str] = []
+        try:
+            files = sorted(Path(jd_path).rglob("*receipt*.json"))
+        except (OSError, ValueError):
+            return out
+        for f in files:
+            try:
+                doc = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, Mapping):
+                continue
+            entries = [doc] if doc.get("status") == "failed" else []
+            failed = doc.get("failed_shots")
+            entries += [e for e in failed if isinstance(e, Mapping)] if isinstance(failed, list) else []
+            for e in entries:
+                text = " ".join(str(e.get(k) or "") for k in OUTAGE_FIELDS).lower()
+                sid = str(e.get("slot_id") or e.get("shot_id") or "")
+                if sid and sid not in out and any(t in text for t in OUTAGE_TEXT) \
+                        and not any(t in text for t in NOT_OUTAGE_TEXT):
+                    out.append(sid)
+        return out
+
+    def _outage_gate(self, w: Wave, intake: Mapping[str, Any], jd_path: str
+                     ) -> Tuple[Optional[Tuple[int, List[str]]], Dict[str, Any], Optional[Wave]]:
+        """Classify a finished video wave. Returns (verdict (n videos produced, outage-failed ids) or None when there is
+        nothing to classify, extra wave detail, resend wave for the outage-failed shots or None). The resend uses the
+        next take index (the broker refuses a reused take) and no corrections."""
+        kids = intake.get("children")
+        kids = [c for c in kids if isinstance(c, Mapping)] if isinstance(kids, list) else []
+        if w.kind != "video" or not kids:
+            return None, {}, None
+        done = {str(c.get("slot_id")) for c in kids if c.get("state") == "REGISTERED"}
+        n_ok = sum(1 for c in kids if c.get("state") == "REGISTERED")
+        outage = [i for i in self._outage_ids(jd_path) if i not in done]
+        if not outage:
+            return (n_ok, outage), {}, None
+        now, detail = self.clock(), {}
+        if w.resend_round >= self.plan["outage_resend_max"]:
+            detail["outage_unresolved"] = outage
+            self._timing("lane_outage_resend", now, now, "UNRESOLVED", wave_id=w.wave_id, kind=w.kind, n=len(outage),
+                         shots=",".join(outage))
+            return (n_ok, outage), detail, None
+        root = w.resend_of or w.wave_id
+        suffix = f"_o{w.resend_round + 1}"
+        new_id, n = root[:40 - len(suffix)] + suffix, 0
+        with self.cond:
+            while new_id in self.waves:
+                n += 1
+                tag = f"-{n}"
+                new_id = root[:40 - len(suffix) - len(tag)] + tag + suffix
+        new = Wave(new_id, "video", list(outage),
+                   self._spec_args_for_resend(w.spec_args, self._take_index_of(w.spec_args) + 1),
+                   list(w.after), w.accounts, None, resend_of=root, resend_round=w.resend_round + 1)
+        new.detail.update(resend_of=root, resend_round=new.resend_round)
+        detail["outage_resend"] = {"wave_id": new_id, "ids": list(outage)}
+        self._timing("lane_outage_resend", now, now, "QUEUED", wave_id=w.wave_id, kind=w.kind, n=len(outage),
+                     shots=",".join(outage))
+        return (n_ok, outage), detail, new
 
     # ---- broker settlement ---------------------------------------------------------------------------------------
     @staticmethod
@@ -745,14 +896,15 @@ class LaneRunner:
             kf_wave: Optional[Wave] = None
             if not ok:
                 ok, kf_detail, kf_wave = self._kf_gate(w, rcn, bool(rcn.get("ok")) and not unsettled)
+            verdict, out_detail, out_wave = self._outage_gate(w, rcn, jd_path)
             self._custody.pop(acct, None)
-            self._finish(w, "DONE" if ok else "FAILED", kf_wave, job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,
-                         intake_code=rcn.get("code"), intake_state=rcn.get("state"), collected=True,
+            self._finish(w, "DONE" if ok else "FAILED", kf_wave or out_wave, verdict, job_dir=jd, lease_key=lease_key,
+                         producer_rc=rc_prod, intake_code=rcn.get("code"), intake_state=rcn.get("state"), collected=True,
                          collect_polls=polls, collect_wall_s=round(self.clock() - t_sub, 1),
                          children=[(c.get("slot_id"), c.get("state")) for c in rcn.get("children") or []],
                          **({} if ok else {"reason": f"RECONCILE_{rcn.get('code') or rc}: "
                                                      f"{str(rcn.get('reason') or '')[:160]}",
-                            "collect_with": cmd_hint}) | self._hold_detail(jd, unsettled) | kf_detail)
+                            "collect_with": cmd_hint}) | self._hold_detail(jd, unsettled) | kf_detail | out_detail)
             if not ok:
                 return f"retire:reconcile refused for {jd} (lease held)"
             return "done"

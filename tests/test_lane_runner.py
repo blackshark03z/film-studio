@@ -34,6 +34,7 @@ class Fake:
         self.rows: Dict[str, Dict[str, Any]] = {}
         self.probe_rc = 0
         self.probes: List[str] = []   # accounts the fake broker holds a fresh probe for (one entry per probe call)
+        self.jobs_root = "/jobs"      # where prepare puts the job dirs (a tmp dir when a test writes files into them)
 
     @staticmethod
     def _opt(argv, name):
@@ -67,8 +68,8 @@ class Fake:
             if not self.prepare_ok:
                 return 3, json.dumps({"ok": False, "code": "SHOT_VERSION_BUSY", "reason": "busy"})
             wid = Path(self._opt(a, "--spec")).name.split("-")[0]
-            return 0, json.dumps({"ok": True, "job_dir": f"job-{wid}", "job_dir_path": f"/jobs/job-{wid}",
-                                  "batch_request": f"/jobs/job-{wid}/br.json"})
+            return 0, json.dumps({"ok": True, "job_dir": f"job-{wid}", "job_dir_path": f"{self.jobs_root}/job-{wid}",
+                                  "batch_request": f"{self.jobs_root}/job-{wid}/br.json"})
         if mod == "muse_studio.pool_runner":
             acct = self._opt(a, "--account")
             wave = a[4].rsplit("job-", 1)[1]
@@ -930,3 +931,201 @@ def test_proactive_reprobe_failure_requeues_the_wave_and_retires_the_account(tmp
     assert out["waves"]["w1"]["state"] == "DONE" and out["waves"]["w2"]["state"] == "NOT_RUN"   # nobody left for w2
     assert out["accounts"]["A"]["retired"]
     assert [r["status"] for r in timing_rows(plan, "lane_reprobe")] == ["OK", "FAILED"]
+
+
+# ---- Muse video outage canary: 1-shot canary waves while the service is down, automatic resend of outage shots --------
+OUTAGE = "media.generate_video upstream unavailable/overloaded (HTTP 502/503, retry exhausted); no MP4 was produced"
+
+
+class OutageFake(Fake):
+    """Producer writes failed-shot receipts below the (real, tmp) job dir; intake reports REGISTERED / FAILED children.
+    ``down(wave, slot)`` is the failure text of that shot ("" = a video was produced); it must depend on its args only."""
+
+    def __init__(self, root: Path, down: Callable[[str, str], str]) -> None:
+        super().__init__()
+        self.jobs_root = (root / "jobs").as_posix()
+        self.down = down
+        self.ids: Dict[str, List[str]] = {}
+        self.producer_rc = self._produce
+        self.intake_override = self._intake
+
+    def __call__(self, argv, cwd, env, stdin_text, err_path):
+        a = list(argv)
+        if a[2] == "muse_studio.cli" and a[3] == "lane-design":
+            self.ids[self._opt(a, "--wave-id")] = self._opt(a, "--ids").split(",")
+        return super().__call__(argv, cwd, env, stdin_text, err_path)
+
+    def _produce(self, acct: str, wave: str) -> int:
+        d = Path(self.jobs_root) / f"job-{wave}" / "intake" / "BATCHES_V2" / "b" / "verified_clips"
+        for s in self.ids[wave]:
+            if self.down(wave, s):
+                d.mkdir(parents=True, exist_ok=True)
+                (d / f"{s}_receipt.json").write_text(json.dumps(
+                    {"batch_id": "b", "slot_id": s, "shot_id": s, "status": "failed", "reason": self.down(wave, s)}),
+                    encoding="utf-8")
+        return 0
+
+    def _intake(self, wave: str, n: int) -> Dict[str, Any]:
+        kids = [{"slot_id": s, "state": "FAILED" if self.down(wave, s) else "REGISTERED"} for s in self.ids[wave]]
+        bad = any(k["state"] != "REGISTERED" for k in kids)
+        return {"ok": True, "code": "ATTENTION" if bad else "OK", "state": "SETTLED", "children": kids}
+
+
+def vwave(wid: str, n: int = 4, **kw: Any) -> Dict[str, Any]:
+    return {"wave_id": wid, "kind": "video", "ids": [f"s{i}" for i in range(1, n + 1)],
+            "spec_args": ["--take-index", "3"], **kw}
+
+
+def spec_ids(fake: Fake) -> List[Any]:
+    return [(Fake._opt(c["argv"], "--wave-id"), Fake._opt(c["argv"], "--ids")) for c in fake.calls
+            if c["mod"] == "muse_studio.cli" and c["argv"][3] == "lane-design"]
+
+
+def statuses(plan, stage: str) -> List[str]:
+    return [r["status"] for r in timing_rows(plan, stage)]
+
+
+def test_full_wave_outage_enters_outage_then_a_one_shot_canary_resumes_full_waves_and_resends(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" else "")
+    plan = make_plan(tmp_path, [vwave("v1"), vwave("v2", 2)], accounts=("A",))
+    out = run(plan, fake)
+    assert states_of(out) == {"v1": "FAILED", "v1_o1_c1": "DONE", "v1_o1": "DONE", "v2": "DONE"}
+    # the resend wave is split: a 1-shot canary first, the rest of the video only after the canary produced a video
+    assert spec_ids(fake) == [("v1", "s1,s2,s3,s4"), ("v1_o1_c1", "s1"), ("v1_o1", "s2,s3,s4"), ("v2", "s1,s2")]
+    assert out["waves"]["v1"]["outage_resend"] == {"wave_id": "v1_o1", "ids": ["s1", "s2", "s3", "s4"]}
+    (argv,) = spec_argv(fake, "v1_o1_c1")
+    assert argv.count("--take-index") == 1 and argv[argv.index("--take-index") + 1] == "4" and "--corrections" not in argv
+    assert out["waves"]["v1_o1_c1"]["canary_of"] == "v1_o1"
+    assert statuses(plan, "lane_outage") == ["ENTER", "EXIT"] and statuses(plan, "lane_canary") == ["SENT", "OK"]
+    assert statuses(plan, "lane_outage_resend") == ["QUEUED"]
+    assert out["outage"] == {"active": False, "canary_inflight": "", "canary_fails": 0}
+
+
+def test_canaries_that_keep_failing_give_up_the_video_but_not_the_stills(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: "" if w == "k1" else OUTAGE)
+    plan = make_plan(tmp_path, [vwave("v1"), wave("k1", "stills"), vwave("v2", 2)], accounts=("A",), canary_max_fail=2)
+    out = run(plan, fake)
+    assert states_of(out) == {"v1": "FAILED", "v1_o1_c1": "FAILED", "v1_o2": "FAILED", "v1_o3": "NOT_RUN",
+                              "v1_o1": "NOT_RUN", "k1": "DONE", "v2": "NOT_RUN"}
+    assert out["waves"]["v2"]["reason"] == "MUSE_VIDEO_OUTAGE: 2 canaries failed"
+    assert [w for w, _ in spec_ids(fake)] == ["v1", "v1_o1_c1", "v1_o2", "k1"]   # full waves never went out again
+    assert statuses(plan, "lane_outage") == ["ENTER", "GAVE_UP"]
+    assert statuses(plan, "lane_canary") == ["SENT", "FAIL", "SENT", "FAIL"]
+    assert out["outage"] == {"active": True, "canary_inflight": "", "canary_fails": 2}
+
+
+def test_partial_success_is_no_outage_and_only_the_outage_shots_are_resent(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" and s in ("s3", "s4") else "")
+    plan = make_plan(tmp_path, [vwave("v1")], accounts=("A",))
+    out = run(plan, fake)
+    assert states_of(out) == {"v1": "FAILED", "v1_o1": "DONE"}
+    assert spec_ids(fake) == [("v1", "s1,s2,s3,s4"), ("v1_o1", "s3,s4")]
+    assert out["waves"]["v1"]["outage_resend"] == {"wave_id": "v1_o1", "ids": ["s3", "s4"]}
+    assert timing_rows(plan, "lane_outage") == [] and timing_rows(plan, "lane_canary") == []
+    assert out["outage"]["active"] is False
+
+
+@pytest.mark.parametrize("text", ["daily quota exceeded (HTTP 429)", "upstream unavailable: rate limit reached",
+                                  "overloaded; blocked by content policy"])
+def test_quota_or_policy_failure_is_not_an_outage_and_not_resent(tmp_path, text):
+    fake = OutageFake(tmp_path, lambda w, s: text)
+    plan = make_plan(tmp_path, [vwave("v1")], accounts=("A",))
+    out = run(plan, fake)
+    assert states_of(out) == {"v1": "FAILED"}
+    assert "outage_resend" not in out["waves"]["v1"] and "outage_unresolved" not in out["waves"]["v1"]
+    assert timing_rows(plan, "lane_outage") == [] and out["outage"]["active"] is False
+
+
+def test_outage_canary_off_sends_full_waves_but_still_resends(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" else "")
+    plan = make_plan(tmp_path, [vwave("v1"), vwave("v2", 2)], accounts=("A",), outage_canary=False)
+    out = run(plan, fake)
+    assert states_of(out) == {"v1": "FAILED", "v1_o1": "DONE", "v2": "DONE"}
+    assert spec_ids(fake) == [("v1", "s1,s2,s3,s4"), ("v1_o1", "s1,s2,s3,s4"), ("v2", "s1,s2")]
+    assert timing_rows(plan, "lane_canary") == []
+
+
+@pytest.mark.parametrize("cap", [0, 1])
+def test_outage_resend_max_caps_the_resend_rounds(tmp_path, cap):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE)
+    plan = make_plan(tmp_path, [vwave("v1", 2)], accounts=("A",), outage_canary=False, outage_resend_max=cap)
+    out = run(plan, fake)
+    last = "v1" if cap == 0 else "v1_o1"
+    assert list(out["waves"]) == (["v1"] if cap == 0 else ["v1", "v1_o1"])
+    assert out["waves"][last]["outage_unresolved"] == ["s1", "s2"] and "outage_resend" not in out["waves"][last]
+    assert statuses(plan, "lane_outage_resend") == (["UNRESOLVED"] if cap == 0 else ["QUEUED", "UNRESOLVED"])
+
+
+def test_canary_refused_at_acquire_is_requeued_and_the_run_still_finishes(tmp_path):
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" else "")
+    tries: List[str] = []
+
+    def acquire(a: str, w: str) -> Dict[str, Any]:
+        if w == "v1_o1_c1" and not tries:
+            tries.append(w)
+            return {"ok": False, "code": "LEASE_EXISTS", "reason": "held"}
+        return OK_LEASE
+    fake.acquire = acquire
+    plan = make_plan(tmp_path, [vwave("v1"), vwave("v2", 2)], accounts=("A",))
+    r = LR.LaneRunner(plan, runner=fake, sleep=lambda s: None, base_env={})
+    out = r.run()
+    assert states_of(out) == {"v1": "FAILED", "v1_o1_c1": "DONE", "v1_o1": "DONE", "v2": "DONE"}
+    assert r.canary_inflight == "" and statuses(plan, "lane_canary") == ["SENT", "SENT", "OK"]
+
+
+def test_canary_gate_holds_back_video_but_not_stills_and_a_requeue_clears_it(tmp_path):
+    plan = make_plan(tmp_path, [vwave("v1", 2), vwave("v2", 1), wave("k1", "stills")], accounts=("A", "B"))
+    r = LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={})
+    assert r._next("A").wave_id == "v1" and r.canary_inflight == ""   # no outage: plain waves
+    r._requeue(r.waves["v1"])
+    r.outage = True
+    c = r._next("A")
+    assert (c.wave_id, c.ids, r.waves["v1"].ids, r.canary_inflight) == ("v1_c1", ["s1"], ["s2"], "v1_c1")
+    assert r.order[:2] == ["v1_c1", "v1"] and c.pre is None and r.waves["v1"].state == "PENDING"
+    assert r._next("B").wave_id == "k1"   # stills go while the canary is out
+    got: List[LR.Wave] = []
+    t = threading.Thread(target=lambda: got.append(r._next("B")), daemon=True)
+    t.start()
+    t.join(0.3)
+    assert t.is_alive() and not got       # the video waves wait for the canary
+    r._finish(c, "FAILED")                # unclassified end of the canary (e.g. a spec failure): the queue moves on
+    t.join(3)
+    assert got and got[0].wave_id == "v1" and r.canary_inflight == "v1"
+    r._requeue(got[0])
+    assert r.canary_inflight == ""
+
+
+def test_outage_ids_reads_failed_receipts_and_never_raises(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b" / "c"
+    a.mkdir()
+    b.mkdir(parents=True)
+
+    def put(p: Path, doc: Any) -> None:
+        p.write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding="utf-8")
+
+    put(a / "S01_receipt.json", {"slot_id": "S01", "shot_id": "S01", "status": "failed", "reason": OUTAGE})
+    put(a / "S02_receipt.json", {"slot_id": "S02", "status": "failed", "error": "media_subagent upstream service "
+                                 "overloaded (HTTP 503)", "error_kind": "service_overloaded"})
+    put(a / "S03_receipt.json", {"slot_id": "S03", "status": "failed", "reason": "weekly quota used up; overloaded"})
+    put(a / "S04_receipt.json", {"slot_id": "S04", "status": "failed", "reason": "overloaded; blocked by policy"})
+    put(a / "bad_receipt.json", "{not json")
+    put(a / "batch_receipt.json", {"shots": [{"slot_id": "S05", "status": "ok"}], "failed_shots": [
+        {"slot_id": "S01", "status": "failed", "reason": OUTAGE},
+        {"shot_id": "S06", "status": "failed", "reason": "generation did not complete"},
+        {"slot_id": "S07", "status": "failed", "reason": "HTTP 429 overloaded"},
+        "junk", {"status": "failed", "reason": "overloaded"}]})
+    put(a / "list_receipt.json", [1, 2])
+    put(a / "ok_receipt.json", {"slot_id": "S08", "status": "ok", "reason": "overloaded"})
+    put(b / "S14_receipt.json", {"slot_id": "S14", "status": "failed", "error": "x", "upstream_kind": "upstream_failure",
+                                 "upstream_status": "503"})
+    assert sorted(LR.LaneRunner._outage_ids(str(tmp_path))) == ["S01", "S02", "S06", "S14"]   # order = path order
+    assert LR.LaneRunner._outage_ids(str(tmp_path / "missing")) == []
+
+
+def test_bad_outage_plan_keys_are_rejected_and_defaults_apply(tmp_path):
+    plan = make_plan(tmp_path, [wave("a")])
+    assert (plan["outage_canary"], plan["outage_resend_max"], plan["canary_max_fail"]) == (True, 3, 10)
+    for key, bad in (("outage_resend_max", -1), ("outage_resend_max", True), ("outage_resend_max", 1.5),
+                     ("canary_max_fail", 0), ("canary_max_fail", "x"), ("canary_max_fail", False)):
+        with pytest.raises(LR.PlanError):
+            make_plan(tmp_path, [wave("a")], **{key: bad})
