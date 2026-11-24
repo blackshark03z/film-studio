@@ -16,15 +16,15 @@ Owner order 2026-11-24: implement this first, then run it on the 2-min demo as b
 
 | # | Change | Expected gain | Owner of work | State |
 |---|---|---|---|---|
-| V1 | Incremental QC: per-candidate cache (clip sha + shot fields + engine version), lock wait, process pool | QC re-runs ~seconds; no refused runs | executor qc-incremental | running |
-| V2 | Hard links instead of copies for job inputs / verified clips / asset PNGs | disk −6 GB, faster prepare | executor hard-link | running |
+| V1 | Incremental QC: per-candidate cache (clip sha + shot fields + engine version), lock wait, process pool | QC re-runs ~seconds; no refused runs | executor qc-incremental | merged (main) |
+| V2 | Hard links instead of copies for job inputs / verified clips / asset PNGs | disk −6 GB, faster prepare | executor hard-link | merged (main) |
 | V3 | Runtime tag retention (keep 2) + LOW_DISK preflight (L59) | disk −1.6 GB, no mid-wave disk failure | merged ede051fa | done |
 | V4 | Per-substep timing inside lane_producer/intake (refs upload, send, render wait, download, verify) | find the ~240 s overhead | executor producer-timing (Sonnet) | merged 98b39a26 |
-| V5 | KF auto-check at intake: SFace identity vs character ref, person count vs `characters_present`, screen side vs axis plan; fail → resend in the same wave | KF resends move in-wave (no second 80-min wave) | executor kf-intake-check (Opus); reuses SFace/YuNet from `film_pipeline/drama/autoqc.py` | running |
+| V5 | KF auto-check at intake: SFace identity vs character ref, person count vs `characters_present`, screen side vs axis plan; fail → resend in the same wave | KF resends move in-wave (no second 80-min wave) | executor kf-intake-check (Opus); reuses SFace/YuNet from `film_pipeline/drama/autoqc.py` | merged (main; check + resend list in intake report; P 1.00 / R 0.70 on farmer25, see `docs/production/KF_INTAKE_CHECK_CALIBRATION.md`); auto-resend wave in lane_runner still open |
 | V6 | KF at 1280x720 (Muse normalises T0 to 1280x720 anyway) | −0.8 GB, faster upload | with V4 (producer-timing) | merged 98b39a26 |
 | V7 | Per-scene overlap: a scene's video jobs start as soon as its KFs pass V5, not after all KFs | wall time ≈ max(KF, video) instead of sum | `lane_runner` already supports per-wave `after` deps; benchmark declares one KF wave + one video wave per scene | in the run spec |
 | V8 | Endpoint-frame chaining for consecutive same-location+cast shots (proven 34.7 dB) | fewer KFs, steadier identity | exists only in the drama generate path (`film_pipeline/production/generate.py` end_frame), not in Muse lanes; needs serial order | deferred, not in this benchmark |
-| V9 | ASR on all shots (catch speech on silent shots) on GPU (faster-whisper, GTX 1650) | catches unwanted talking; faster | follow-up of qc-incremental (same files); ctranslate2 sees 1 CUDA device | after V1 |
+| V9 | ASR on all shots (catch speech on silent shots) on GPU (faster-whisper, GTX 1650) | catches unwanted talking; faster | follow-up of qc-incremental (same files); ctranslate2 sees 1 CUDA device | next (V1 merged) |
 | V10 | KF layout-reference test: fixed character refs + (A) text only, (B) 2D top-down sketch, (C) 3D grey blockout; sketch never first image | pick the layout route by axis-correct rate | run inside the benchmark | running (p1-v2-bench, m5-m7) |
 | V11 | Burned-in text (subtitle) OCR check (L66) | — | — | DROPPED by Owner 2026-11-24 ("Bỏ phụ đề không làm nhé") |
 

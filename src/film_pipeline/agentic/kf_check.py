@@ -1,0 +1,271 @@
+"""Keyframe check at lane intake (PIPELINE_V2 V5).
+
+A stills job's registered keyframes are checked against their shot row in ``shots_manifest.json`` right after intake, so
+a bad keyframe is found and resent inside the same wave instead of after a video credit. Three checks per keyframe:
+
+* COUNT - the same character recognised on two faces (a clone) fails. A raw face count against ``characters_present`` is
+  reported but never fails: background extras, crowds and people named only in ``opening_state`` made a strict count
+  wrong on 98 of 312 good farmer25 keyframes.
+* IDENTITY - every face is named by its SFace match against the character's reference portraits (anchor + turnarounds):
+  top-1 at or above ``ID_MIN`` and ``ID_MARGIN`` above the runner-up, else unknown. A face named, with cosine at or
+  above ``UNEXPECTED_MIN``, as a character neither in ``characters_present`` nor named in ``opening_state`` fails.
+* AXIS - in a two-person shot the screen side must follow the axis plan (the Muse keyframe composer's ``pair_placement``
+  rule: whoever looks screen-right stands left). Only a strict plan counts: when both gazes agree there is no plan.
+
+Each check is PASS / FAIL(reasons) / NOT_RUN; the keyframe verdict is FAIL if any check failed, PASS if any passed, else
+NOT_RUN. A missing model, image, manifest, bible or reference is NOT_RUN, never PASS. Calibration on farmer25 labels:
+``docs/production/KF_INTAKE_CHECK_CALIBRATION.md``.
+
+``judge_kf`` is pure (tests need no models); the rest needs OpenCV and the autoqc YuNet/SFace models.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, Callable
+
+FACE_MIN_SCORE = 0.7     # YuNet score of a face that counts
+REF_MIN_SCORE = 0.5      # reference portraits: 3/4 anchors score low, the best face of each image is kept
+SIZE_FLOOR = 0.05        # autoqc.people_faces: a face shorter than max(0.05, 0.4 x largest) is background
+SIZE_SHARE = 0.4
+ID_MIN = 0.35            # SFace cosine of a named face (genuine median 0.70, impostor median 0.40 on farmer25)
+ID_MARGIN = 0.10         # top-1 over runner-up
+UNEXPECTED_MIN = 0.55    # an extra named as an unplanned character fails only this sure (extras reached 0.51)
+
+PASS, FAIL, NOT_RUN = "PASS", "FAIL", "NOT_RUN"
+ANIMAL_WORDS = {"dog", "puppy", "cat", "kitten", "horse", "cow", "pig", "goat", "sheep", "bird", "chicken", "animal"}
+TITLE_WORDS = {"pastor", "judge", "mrs", "mr", "ms", "dr", "the", "farm"}
+_SIDE_RE = re.compile(r"screen[^a-z]{0,3}(left|right)", re.I)
+
+KfChecker = Callable[[Path, "list[dict[str, Any]]"], "dict[str, Any]"]
+
+
+# ---- pure rules ---------------------------------------------------------------------------------------------------
+def is_animal(char: dict[str, Any]) -> bool:
+    words = set(re.findall(r"[a-z]+", f"{char.get('id', '')} {char.get('name', '')}".lower()))
+    return bool(words & ANIMAL_WORDS)
+
+
+def side(text: Any) -> str | None:
+    """``"left"`` / ``"right"`` of a gaze like ``"looking screen-left"``, else None."""
+    m = _SIDE_RE.search(text if isinstance(text, str) else "")
+    return m.group(1).lower() if m else None
+
+
+def axis_plan(shot: dict[str, Any], chars_by_id: dict[str, dict[str, Any]]) -> dict[str, str] | None:
+    """``{char_id: "left"|"right"}`` for the composer's placed pair, or None when the shot places no pair or the gazes
+    do not decide it (the composer then falls back to the listed order, which is not a plan to judge against)."""
+    cp = [c for c in shot.get("characters_present") or [] if isinstance(c, str)]
+    if not shot.get("is_multi_person") or len(cp) < 2:
+        return None
+    a, b = cp[:2]
+    sa, sb = side((chars_by_id.get(a) or {}).get("axis_gaze")), side((chars_by_id.get(b) or {}).get("axis_gaze"))
+    a_left = sa == "right" or sb == "left"
+    b_left = sa == "left" or sb == "right"
+    if a_left and not b_left:
+        return {a: "left", b: "right"}
+    if b_left and not a_left:
+        return {b: "left", a: "right"}
+    return None
+
+
+def _name_tokens(char: dict[str, Any]) -> set[str]:
+    cid = str(char.get("id", ""))
+    out = {cid.split("_", 1)[1].lower()} if "_" in cid else {cid.lower()}
+    for w in re.findall(r"[A-Za-z']+", str(char.get("name") or "")):
+        if not w.endswith("'s") and w.lower() not in TITLE_WORDS and w[0].isupper():
+            out.add(w.lower())
+    return out - {""}
+
+
+def named_in_opening(shot: dict[str, Any], chars: list[dict[str, Any]]) -> set[str]:
+    """Characters whose name appears in the shot's ``opening_state`` (they may be in frame without being listed)."""
+    words = set(re.findall(r"[a-z]+", str(shot.get("opening_state") or "").lower()))
+    return {str(c.get("id")) for c in chars if _name_tokens(c) & words}
+
+
+def _people(faces: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    fs = [f for f in faces if float(f.get("score", 0.0)) >= FACE_MIN_SCORE]
+    if not fs:
+        return []
+    floor = max(SIZE_FLOOR, SIZE_SHARE * max(float(f["hr"]) for f in fs))
+    return [f for f in fs if float(f["hr"]) >= floor]
+
+
+def _identify(cos: dict[str, float], humans: set[str]) -> tuple[str | None, float]:
+    ranked = sorted(((float(v), k) for k, v in cos.items() if k in humans), reverse=True)
+    if not ranked:
+        return None, 0.0
+    v1, k1 = ranked[0]
+    v2 = ranked[1][0] if len(ranked) > 1 else 0.0
+    return (k1 if v1 >= ID_MIN and v1 - v2 >= ID_MARGIN else None), v1
+
+
+def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict[str, Any]]) -> dict[str, Any]:
+    """Verdict of one keyframe. ``faces``: every detected face as ``{"cx": centre x 0-1, "hr": height / frame height,
+    "score": detector score, "cos": {char_id: best cosine to that character's references}}``."""
+    by_id = {str(c.get("id")): c for c in chars}
+    human_ids = {cid for cid, c in by_id.items() if not is_animal(c)}
+    expected = [c for c in shot.get("characters_present") or [] if c in by_id and c in human_ids]
+    expected += [c for c in shot.get("characters_present") or [] if c not in by_id and isinstance(c, str)]
+    people = _people(faces)
+    named = [_identify(f.get("cos") or {}, human_ids) for f in people]
+    ids = [k for k, _ in named]
+    known = [k for k in ids if k]
+    notes: list[str] = []
+    items: dict[str, dict[str, Any]] = {}
+
+    # COUNT
+    dup = sorted({k for k in known if known.count(k) > 1})
+    count_detail = f"faces {len(people)}, humans expected {len(expected)}"
+    if dup:
+        items["count"] = {"status": FAIL, "reasons": ["COUNT_DUPLICATE:" + ",".join(dup)], "detail": count_detail}
+    elif people or not expected:
+        items["count"] = {"status": PASS, "reasons": [], "detail": count_detail}
+    else:
+        items["count"] = {"status": NOT_RUN, "reasons": ["NO_FACES"], "detail": count_detail}
+
+    # IDENTITY
+    allowed = set(expected) | named_in_opening(shot, chars)
+    wrong = sorted({k for k, top in named if k and k not in allowed and top >= UNEXPECTED_MIN})
+    seen_expected = [c for c in expected if c in known]
+    if wrong:
+        items["identity"] = {"status": FAIL, "reasons": ["IDENTITY_UNEXPECTED:" + ",".join(wrong)]}
+    elif seen_expected:
+        items["identity"] = {"status": PASS, "reasons": []}
+    else:
+        items["identity"] = {"status": NOT_RUN, "reasons": ["NO_HUMANS_EXPECTED" if not expected else "NO_FACES"
+                                                           if not people else "IDENTITY_UNCONFIRMED"]}
+    missing = [c for c in expected if c not in known]
+    if missing and (seen_expected or wrong or people):
+        notes.append("IDENTITY_UNCONFIRMED:" + ",".join(missing))
+
+    # AXIS
+    plan = axis_plan(shot, by_id)
+    if plan is None:
+        items["axis"] = {"status": NOT_RUN, "reasons": ["AXIS_NO_PLAN"]}
+    else:
+        seen = {k: float(f["cx"]) for k, f in zip(ids, people) if k in plan and known.count(k) == 1}
+        left = next(k for k, v in plan.items() if v == "left")
+        right = next(k for k, v in plan.items() if v == "right")
+        if len(seen) == 2:
+            bad = seen[left] > seen[right]
+            items["axis"] = {"status": FAIL if bad else PASS, "reasons": ["AXIS_REVERSED"] if bad else [],
+                             "plan": plan}
+        elif len(seen) == 1:
+            k, cx = next(iter(seen.items()))
+            bad = (plan[k] == "left" and cx > 0.5) or (plan[k] == "right" and cx < 0.5)
+            items["axis"] = {"status": FAIL if bad else PASS, "reasons": [f"AXIS_SIDE:{k}"] if bad else [],
+                             "plan": plan}
+        else:
+            items["axis"] = {"status": NOT_RUN, "reasons": ["AXIS_UNIDENTIFIED"], "plan": plan}
+
+    statuses = [i["status"] for i in items.values()]
+    verdict = FAIL if FAIL in statuses else PASS if PASS in statuses else NOT_RUN
+    reasons = [r for i in items.values() if i["status"] == FAIL for r in i["reasons"]]
+    return {"verdict": verdict, "reasons": reasons, "items": items, "notes": notes,
+            "faces": [{"cx": round(float(f["cx"]), 3), "hr": round(float(f["hr"]), 3),
+                       "score": round(float(f["score"]), 3), "id": k, "top": round(top, 3)}
+                      for f, (k, top) in zip(people, named)]}
+
+
+# ---- io -------------------------------------------------------------------------------------------------------------
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _manifest_shot(shots: dict[str, dict[str, Any]], shot_id: str) -> dict[str, Any] | None:
+    if shot_id in shots:
+        return shots[shot_id]
+    return shots.get(shot_id[3:]) if shot_id.startswith("KF_") else None
+
+
+def reference_embeddings(muse_film: Path, chars: list[dict[str, Any]]) -> dict[str, list[list[float]]]:
+    """Per human character, the SFace embedding of the best face of its anchor and of each turnaround image."""
+    import cv2
+
+    from film_pipeline.drama.autoqc import detect_faces, face_embedding
+    out: dict[str, list[list[float]]] = {}
+    for c in chars:
+        if is_animal(c):
+            continue
+        turns = c.get("turnaround_images")
+        names = [c.get("anchor_image")] + (list(turns.values()) if isinstance(turns, dict) else [])
+        for name in names:
+            if not isinstance(name, str) or not name:
+                continue
+            img = cv2.imread(str(muse_film / "assets" / "anchors" / name))
+            found = detect_faces(img, min_score=REF_MIN_SCORE) if img is not None else []
+            if found:
+                out.setdefault(str(c["id"]), []).append(face_embedding(img, max(found, key=lambda b: b.score)))
+    return out
+
+
+def face_features(image: Path, refs: dict[str, list[list[float]]]) -> list[dict[str, Any]] | None:
+    """The ``faces`` input of ``judge_kf`` for one image, or None when it cannot be read."""
+    import cv2
+
+    from film_pipeline.drama.autoqc import cosine, detect_faces, face_embedding
+    img = cv2.imread(str(image))
+    if img is None:
+        return None
+    out = []
+    for b in detect_faces(img, min_score=FACE_MIN_SCORE):
+        e = face_embedding(img, b)
+        out.append({"cx": b.center_x_norm, "hr": b.height_ratio, "score": b.score,
+                    "cos": {who: max(cosine(e, r) for r in rs) for who, rs in refs.items()}})
+    return out
+
+
+def _not_run(items: list[dict[str, Any]], reason: str) -> dict[str, Any]:
+    return {"status": NOT_RUN, "reason": reason, "params": PARAMS, "resend": [],
+            "results": [{"slot_id": i.get("slot_id"), "shot_id": i.get("shot_id"), "path": str(i.get("path")),
+                         "verdict": NOT_RUN, "reasons": [], "items": {}, "notes": [reason]} for i in items]}
+
+
+PARAMS = {"face_min_score": FACE_MIN_SCORE, "ref_min_score": REF_MIN_SCORE, "id_min": ID_MIN, "id_margin": ID_MARGIN,
+          "unexpected_min": UNEXPECTED_MIN}
+
+
+def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Check registered keyframes ``items`` (``slot_id``, ``shot_id``, ``path``) of a Muse project. Never raises for
+    missing inputs: they make the affected keyframes (or all) NOT_RUN. ``resend`` lists the shot ids that FAILED."""
+    muse_film = Path(muse_film)
+    try:
+        from film_pipeline.drama.autoqc import models_available
+        import cv2  # noqa: F401
+    except ImportError as exc:
+        return _not_run(items, f"OPENCV_MISSING: {exc}"[:200])
+    if not models_available():
+        return _not_run(items, "MODELS_MISSING")
+    manifest = _read_json(muse_film / "shots_manifest.json")
+    shots_list = manifest.get("shots") if isinstance(manifest, dict) else manifest
+    if not isinstance(shots_list, list):
+        return _not_run(items, "MANIFEST_MISSING")
+    bible = _read_json(muse_film / "story_bible.json")
+    chars = bible.get("characters") if isinstance(bible, dict) else None
+    if not isinstance(chars, list):
+        return _not_run(items, "BIBLE_MISSING")
+    chars = [c for c in chars if isinstance(c, dict) and c.get("id")]
+    shots = {str(s["shot_id"]): s for s in shots_list if isinstance(s, dict) and s.get("shot_id")}
+    refs = reference_embeddings(muse_film, chars)
+    if not refs:
+        return _not_run(items, "NO_REFERENCES")
+    results = []
+    for it in items:
+        row = {"slot_id": it.get("slot_id"), "shot_id": it.get("shot_id"), "path": str(it.get("path"))}
+        shot = _manifest_shot(shots, str(it.get("shot_id") or ""))
+        if shot is None:
+            results.append({**row, "verdict": NOT_RUN, "reasons": [], "items": {}, "notes": ["NOT_A_SCENE_KEYFRAME"]})
+            continue
+        faces = face_features(Path(it["path"]), refs)
+        if faces is None:
+            results.append({**row, "verdict": NOT_RUN, "reasons": [], "items": {}, "notes": ["IMAGE_UNREADABLE"]})
+            continue
+        results.append({**row, **judge_kf(shot, chars, faces)})
+    resend = sorted({str(r["shot_id"]) for r in results if r["verdict"] == FAIL})
+    return {"status": "RUN", "reason": "", "params": PARAMS, "results": results, "resend": resend}
