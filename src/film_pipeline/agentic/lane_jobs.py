@@ -34,7 +34,7 @@ from film_studio.paths import require_test_owned
 from film_studio.runtime import layout as runtime_layout, runtime_root
 from film_pipeline.agentic.broker import DEFAULT_SLOTS, JOB_KINDS
 from film_pipeline.production.halt import state_dir
-from film_pipeline.production.runtime import atomic_json, atomic_text
+from film_pipeline.production.runtime import atomic_json, atomic_text, link_or_copy
 
 JOBS_DB_FILENAME = "studio_jobs.sqlite3"
 MIN_FREE_GB_ENV = "AFP_MIN_FREE_GB"   # L59: lane prepare refuses below this many free GB (0 disables); default 5
@@ -634,7 +634,7 @@ def prepare_job(spec_raw: Any, *, store: JobStore | None = None) -> dict[str, An
             files = []
             for f in frozen[s["slot_id"]]["inputs"]:
                 dst = slot_dir / frozen_input_name(f)
-                shutil.copy2(f["src"], dst)
+                link_or_copy(Path(f["src"]), dst)   # hard link when possible: no second 20-50 MB copy per job
                 if sha256_file(dst) != f["sha256"]:
                     raise OSError(f"{dst}: the frozen copy does not match its source hash")
                 files.append({"role": f["role"], "file": dst.name, "sha256": f["sha256"]})

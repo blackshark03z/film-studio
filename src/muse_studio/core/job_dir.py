@@ -189,18 +189,36 @@ def _resolve(raw: Any, film_project: Path) -> Optional[Path]:
     return p if p.is_absolute() else film_project / p
 
 
+def _link_or_copy(src: Path, dst: Path) -> str:
+    """Hard link ``src`` as ``dst`` (staged under a temp name, then ``os.replace``) so a frozen asset takes no second
+    copy on disk; on any OSError (other volume, FAT, link limit, permission) copy instead. Returns "link" or "copy".
+    Safe only while sources are replaced atomically (a new inode), never rewritten in place."""
+    tmp = dst.with_name(f".{dst.name}.lnk.{os.getpid()}")
+    try:
+        tmp.unlink(missing_ok=True)
+        os.link(src, tmp)
+        os.replace(tmp, dst)
+        return "link"
+    except OSError:
+        tmp.unlink(missing_ok=True)
+    shutil.copy2(src, dst)
+    return "copy"
+
+
 class _Assets:
     """Content-addressed frozen copies: ``assets/keyframes/<sha12>_<name>``. One entry per distinct file content."""
 
     def __init__(self, final_dir: Path):
         self.final_dir = final_dir
         self.files: Dict[str, bytes] = {}  # relative posix path -> bytes
+        self.sources: Dict[str, Path] = {}  # relative posix path -> the source file the bytes were read from
 
     def add(self, src: Path) -> str:
         data = src.read_bytes()
         name = f"{_sha256_bytes(data)[:12]}_{src.name}"
         rel = "/".join((*KEYFRAMES_REL, name))
         self.files[rel] = data
+        self.sources[rel] = src
         return str(self.final_dir.joinpath(*KEYFRAMES_REL, name))
 
 
@@ -225,7 +243,8 @@ def _freeze_shot(shot: Dict[str, Any], kind: str, film_project: Path, assets: _A
     return frozen
 
 
-def _stage(film_project: Path, req: Dict[str, Any], req_bytes: bytes, final_dir: Path) -> Dict[str, bytes]:
+def _stage(film_project: Path, req: Dict[str, Any], req_bytes: bytes, final_dir: Path,
+           sources: Optional[Dict[str, Path]] = None) -> Dict[str, bytes]:
     manifest = _load_manifest(film_project)
     by_id: Dict[str, Dict[str, Any]] = {}
     for shot in manifest["shots"]:
@@ -289,6 +308,8 @@ def _stage(film_project: Path, req: Dict[str, Any], req_bytes: bytes, final_dir:
     if req["kind"] == "stills":
         files[STILLS_INPUTS_NAME] = _json_bytes(_freeze_still_refs(req, assets))
     files.update(assets.files)
+    if sources is not None:
+        sources.update(assets.sources)
     return files
 
 
@@ -322,10 +343,22 @@ def _existing_files(job_dir: Path) -> Dict[str, bytes]:
     return out
 
 
-def _write_tree(root: Path, files: Dict[str, bytes], only: Optional[List[str]] = None) -> None:
+def _write_tree(root: Path, files: Dict[str, bytes], only: Optional[List[str]] = None,
+                sources: Optional[Dict[str, Path]] = None) -> None:
+    """Write ``files`` under ``root``. An entry named in ``sources`` is hard-linked from that file when it still holds
+    exactly the staged bytes (it is re-read after the link; any difference or OSError writes the bytes instead)."""
     for rel in sorted(only if only is not None else files, key=lambda r: (r == MANIFEST_NAME, r)):
         dest = root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
+        src = (sources or {}).get(rel)
+        if src is not None:
+            try:
+                _link_or_copy(src, dest)
+                if dest.stat().st_size == len(files[rel]) and dest.read_bytes() == files[rel]:
+                    continue
+            except OSError:
+                pass
+            dest.unlink(missing_ok=True)   # a changed source never reaches the job dir: write the staged bytes below
         tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
         tmp.write_bytes(files[rel])
         os.replace(tmp, dest)
@@ -344,13 +377,14 @@ def build_job_dir(film_project: Path, batch_request_path: Path) -> Dict[str, Any
 
     jobs_root = film_project / "jobs"
     final_dir = jobs_root / req["batch_id"]
-    files = _stage(film_project, req, req_bytes, final_dir)
+    sources: Dict[str, Path] = {}
+    files = _stage(film_project, req, req_bytes, final_dir, sources)
 
     jobs_root.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=f".{req['batch_id']}.tmp-", dir=jobs_root))
     try:
-        _write_tree(stage_dir, files)
-        status = _publish(stage_dir, final_dir, files)
+        _write_tree(stage_dir, files, sources=sources)
+        status = _publish(stage_dir, final_dir, files, sources)
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
     return {
@@ -363,7 +397,8 @@ def build_job_dir(film_project: Path, batch_request_path: Path) -> Dict[str, Any
     }
 
 
-def _publish(stage_dir: Path, final_dir: Path, files: Dict[str, bytes]) -> str:
+def _publish(stage_dir: Path, final_dir: Path, files: Dict[str, bytes],
+             sources: Optional[Dict[str, Path]] = None) -> str:
     if not final_dir.exists():
         try:
             os.rename(stage_dir, final_dir)
@@ -380,5 +415,5 @@ def _publish(stage_dir: Path, final_dir: Path, files: Dict[str, bytes]) -> str:
     missing = [rel for rel in files if rel not in existing]
     if not missing:
         return "unchanged"
-    _write_tree(final_dir, files, only=missing)  # completes a partial dir; the manifest goes last
+    _write_tree(final_dir, files, only=missing, sources=sources)  # completes a partial dir; the manifest goes last
     return "completed"

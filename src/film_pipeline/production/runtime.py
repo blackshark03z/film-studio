@@ -5,6 +5,7 @@ import hashlib
 import asyncio
 import json
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -89,6 +90,27 @@ def atomic_text(path: Path, value: str) -> None:
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def link_or_copy(src: Path, dst: Path) -> str:
+    """Make ``dst`` hold ``src``'s bytes without a second copy on disk when the volume allows it.
+
+    Tries a hard link (staged under a temp name, then ``os.replace``, so an existing ``dst`` is swapped atomically and
+    never written in place); on any OSError (other volume, FAT, link limit, permission) falls back to ``shutil.copy2``.
+    Returns ``"link"`` or ``"copy"``. Callers still verify the bytes by hash afterwards. A link shares the source's
+    inode: safe only while the source is replaced atomically (new inode), never rewritten in place.
+    """
+    src, dst = Path(src), Path(dst)
+    tmp = dst.with_name(f".{dst.name}.lnk.{os.getpid()}")
+    try:
+        tmp.unlink(missing_ok=True)
+        os.link(src, tmp)
+        os.replace(tmp, dst)
+        return "link"
+    except OSError:
+        Path(tmp).unlink(missing_ok=True)
+    shutil.copy2(src, dst)
+    return "copy"
 
 
 def atomic_json(path: Path, value) -> None:

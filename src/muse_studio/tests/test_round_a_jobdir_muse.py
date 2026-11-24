@@ -213,6 +213,7 @@ def test_a_cli_job_dir_existing_mismatch_refused(tmp_path, tamper):
         (job / "extra.txt").write_text("not from the request", encoding="utf-8")
     elif tamper == "missing_asset_content":
         asset = next((job / "assets" / "keyframes").glob("*S003.png"))
+        asset.unlink()                      # assets are hard links of the sources: replace, never rewrite in place
         asset.write_bytes(b"other bytes")
     elif tamper == "other_request":
         req = _req_file(tmp_path / "req2" / "batch_request.json", _request(proj, quality="high"))  # same batch_id
