@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -36,6 +37,8 @@ from film_pipeline.production.halt import state_dir
 from film_pipeline.production.runtime import atomic_json, atomic_text
 
 JOBS_DB_FILENAME = "studio_jobs.sqlite3"
+MIN_FREE_GB_ENV = "AFP_MIN_FREE_GB"   # L59: lane prepare refuses below this many free GB (0 disables); default 5
+DEFAULT_MIN_FREE_GB = 5.0
 SCHEMA_VERSION = 3
 CONTRACT = "afp-muse-lane/1"
 KINDS = JOB_KINDS    # the broker's job kinds are the single source (S5: stills batches are produced and taken in)
@@ -482,6 +485,41 @@ def _refuse(code: str, reason: str, **extra: Any) -> dict[str, Any]:
     return {"ok": False, "code": code, "reason": reason, **extra}
 
 
+def min_free_bytes() -> int:
+    """The LOW_DISK threshold in bytes from ``AFP_MIN_FREE_GB`` (default 5; 0 disables; an unreadable value = default)."""
+    raw = os.environ.get(MIN_FREE_GB_ENV, "").strip()
+    try:
+        gb = float(raw) if raw else DEFAULT_MIN_FREE_GB
+    except ValueError:
+        gb = DEFAULT_MIN_FREE_GB
+    return int(max(gb, 0.0) * 1024 ** 3)
+
+
+def _free_bytes(path: Path) -> int:
+    """Free bytes on the drive holding `path` (its nearest existing ancestor; the dir itself may not exist yet)."""
+    probe = Path(path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    return shutil.disk_usage(probe).free
+
+
+def _low_disk_refusal(*dirs: Path) -> dict[str, Any] | None:
+    """LOW_DISK when the drive of any of `dirs` has less than the threshold free. Runs before a job row or file is made."""
+    need = min_free_bytes()
+    if need <= 0:
+        return None
+    for d in dirs:
+        try:
+            free = _free_bytes(d)
+        except OSError:
+            continue   # an unreadable drive is not a reason to refuse here; the write below reports its own error
+        if free < need:
+            return _refuse("LOW_DISK", f"{free / 1024 ** 3:.1f} GB free under {d} is below the {need / 1024 ** 3:.1f} GB "
+                                       f"minimum ({MIN_FREE_GB_ENV}); free disk space (runtime prune) before sending",
+                           free_bytes=free, min_free_bytes=need)
+    return None
+
+
 def _identity_refusal(conn: sqlite3.Connection, film_id: str, job_key: str, slot: dict[str, Any]) -> tuple[str, str] | None:
     """The take-identity rules (contract §3, §5): an identity is unique for the life of the film unless this slot is a
     valid rebind of a NOT_SENT attempt; no other job may hold an unresolved child of the same shot version."""
@@ -529,6 +567,11 @@ def prepare_job(spec_raw: Any, *, store: JobStore | None = None) -> dict[str, An
     job_dir = job_dir_name(job_key)
     job_dir_path = muse_film / "jobs" / job_dir
     afp_frozen = film_root / "takes" / "jobs" / job_dir
+    low = _low_disk_refusal(job_dir_path, afp_frozen)
+    if low is not None:   # L59: a full drive fails PREPARE with ENOSPC half way; refuse before any row or file exists
+        prior = store.read("SELECT state FROM jobs WHERE job_key = ?", (job_key,))
+        if not prior or prior[0]["state"] == "QUEUED":   # an already-settled job is returned unchanged below, no writes
+            return low
     job = {"film_id": film_id, "job_dir": job_dir}
     request = build_batch_request(job, spec, frozen, afp_frozen)
     request_text = json.dumps(request, indent=2, ensure_ascii=False) + "\n"

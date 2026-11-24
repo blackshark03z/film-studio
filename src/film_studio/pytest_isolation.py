@@ -126,6 +126,8 @@ for _name, _path in SESSION_PATHS.items():
     os.environ[_name] = str(_path)
 for _name in _POPPED_ENVS:
     os.environ.pop(_name, None)
+# L59: the LOW_DISK preflight must not make a test depend on the host's free space; tests of it set their own value.
+os.environ["AFP_MIN_FREE_GB"] = "0"
 # Even `tempfile.mkdtemp()` in a test lands inside the root (a path made that way is "owned").
 tempfile.tempdir = str(ROOT / "tmp")
 

@@ -10,6 +10,8 @@ import json
 import os
 import re
 import shutil
+import sqlite3
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -78,6 +80,8 @@ PINNED_PYTHON = "3.11"
 MANIFEST_SCHEMA = 1
 MANIFEST_SUFFIX = ".runtime_manifest.json"
 MANIFEST_HASH_SUFFIX = ".runtime_manifest.sha256"
+DEFAULT_KEEP_TAGS = 2   # L59: runtime tags kept on disk (newest N) besides any tag a QUEUED/ADMITTED job still names
+JOBS_DB_FILENAME = "studio_jobs.sqlite3"
 TAG_RE = re.compile(r"^studio-rt-[A-Za-z0-9][A-Za-z0-9.]*(-[A-Za-z0-9.]+)*$")
 _OUR_TOP_LEVEL = ("film_studio", "film_pipeline", "muse_studio")
 _OUR_DIST_NAMES = ("film-studio", "film-pipeline", "muse-studio")
@@ -451,10 +455,12 @@ _LAUNCH_SCRIPT = (
 
 
 def build(tag: str, root: "Path | str | None" = None, repo: "Path | str | None" = None,
-          browsers_from: "Path | str | None" = None) -> dict:
+          browsers_from: "Path | str | None" = None, prune_keep: "int | None" = DEFAULT_KEEP_TAGS,
+          jobs_db: "Path | str | None" = None) -> dict:
     """Build the runtime for an existing annotated tag under `root`; returns a short summary of the manifest. Never
     reuses an existing tree, venv or browsers dir (a tag is never re-made: use a new tag name). The output of a failed
-    build stays in place for inspection; the tag is retired by hand."""
+    build stays in place for inspection; the tag is retired by hand. After a successful build `prune` keeps the newest
+    `prune_keep` tags (L59; `None` skips it); a prune failure never fails the build, it is reported under `prune`."""
     if not TAG_RE.match(tag or ""):
         raise RuntimeFault("RUNTIME_BUILD_TAG", f"{tag!r} is not a studio-rt-<...> tag name")
     root = runtime_root(root).resolve()
@@ -556,5 +562,186 @@ def build(tag: str, root: "Path | str | None" = None, repo: "Path | str | None" 
     problems = check(paths["manifest"], manifest_hash)
     if problems:
         raise RuntimeFault("RUNTIME_BUILD_SELFCHECK", "; ".join(f"{p['code']}: {p['detail']}" for p in problems[:3]))
-    return {"manifest": str(paths["manifest"]), "manifest_sha256": manifest_hash, **{k: manifest[k] for k in (
+    result = {"manifest": str(paths["manifest"]), "manifest_sha256": manifest_hash, **{k: manifest[k] for k in (
         "tag", "tag_object_id", "commit", "source_sha256", "python_version", "venv_fingerprint", "browser_revision")}}
+    if prune_keep is not None:
+        try:
+            result["prune"] = prune(root, keep=prune_keep, jobs_db=jobs_db, protect=(tag,))
+        except Exception as exc:  # noqa: BLE001 - the build succeeded; a failed cleanup is reported, never fatal
+            result["prune"] = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    return result
+
+
+# --- runtime tag retention (L59) --------------------------------------------------------------------------------
+
+_PRUNE_TAG_RE = re.compile(r"^(studio-rt-.+?)(\.venv|\.browsers|\.runtime_manifest\.json|\.runtime_manifest\.sha256)?$")
+_SORTABLE_TAG_RE = re.compile(r"^studio-rt-(\d{8})-(\d+)$")
+_LIVE_JOB_STATES = ("QUEUED", "ADMITTED")
+_REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def default_jobs_db() -> Path:
+    """`$AFP_STATE_DIR/studio_jobs.sqlite3`, else `~/.afp/studio_jobs.sqlite3` (the job store's own default)."""
+    state = os.environ.get("AFP_STATE_DIR", "").strip()
+    return (Path(state) if state else Path.home() / ".afp") / JOBS_DB_FILENAME
+
+
+def _is_reparse(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _REPARSE_FLAG)
+
+
+def _scan_tree(path: Path) -> "tuple[int, str | None]":
+    """(total bytes, first reparse point found). Never descends into a symlink or junction; `path` itself counts."""
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        return 0, f"{path} ({type(exc).__name__})"
+    if _is_reparse(st):
+        return 0, str(path)
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_size, None
+    total, stack = 0, [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    est = entry.stat(follow_symlinks=False)
+                    if _is_reparse(est):
+                        return total, entry.path
+                    if stat.S_ISDIR(est.st_mode):
+                        stack.append(Path(entry.path))
+                    else:
+                        total += est.st_size
+        except OSError as exc:
+            return total, f"{cur} ({type(exc).__name__})"
+    return total, None
+
+
+def _live_manifest_hashes(jobs_db: Path) -> "tuple[set, str]":
+    """sha256 values of the manifests that QUEUED/ADMITTED jobs name, read-only. A missing DB means no jobs; a DB that
+    exists but cannot be read raises RuntimeFault (nothing is pruned on a guess)."""
+    if not jobs_db.is_file():
+        return set(), "missing"
+    try:
+        conn = sqlite3.connect(f"{jobs_db.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+        try:
+            marks = ",".join("?" * len(_LIVE_JOB_STATES))
+            rows = conn.execute(f"SELECT runtime_manifest_sha256 FROM jobs WHERE state IN ({marks})",
+                                _LIVE_JOB_STATES).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise RuntimeFault("RUNTIME_PRUNE_JOBS_DB", f"cannot read {jobs_db} read-only: {type(exc).__name__}: {exc}") from None
+    return {str(r[0]).strip().lower() for r in rows if r[0]}, "ok"
+
+
+def _tag_sort_key(tag: str) -> "tuple[int, int] | None":
+    m = _SORTABLE_TAG_RE.match(tag)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _manifest_hashes(paths: dict) -> set:
+    """The sha256 a job could have recorded for this tag: the manifest file bytes and the sidecar's recorded value."""
+    found = set()
+    try:
+        found.add(sha256_file(paths["manifest"]))
+    except OSError:
+        pass
+    try:
+        found.add(paths["manifest_sha256"].read_text(encoding="utf-8").split()[0].lower())
+    except (OSError, IndexError, ValueError):
+        pass
+    return found
+
+
+def _remove_worktree(tree: Path) -> str:
+    """`git worktree remove --force --force`, run from the worktree's common git dir; falls back to rmtree. Returns the
+    method used. The caller has already checked that nothing under `tree` is a reparse point."""
+    gdir = None
+    try:
+        common = subprocess.run(["git", "-C", str(tree), "rev-parse", "--git-common-dir"], capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=60)
+        if common.returncode == 0 and common.stdout.strip():
+            gdir = Path(common.stdout.strip())
+            gdir = gdir if gdir.is_absolute() else tree / gdir
+            done = subprocess.run(["git", "-C", str(gdir), "worktree", "remove", "--force", "--force", str(tree)],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+            if done.returncode == 0 and not tree.exists():
+                return "git_worktree_remove"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if tree.exists():
+        shutil.rmtree(tree)
+    if gdir is not None:
+        try:
+            subprocess.run(["git", "-C", str(gdir), "worktree", "prune"], capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "rmtree"
+
+
+def prune(root: "Path | str | None" = None, keep: int = DEFAULT_KEEP_TAGS, dry_run: bool = False,
+          jobs_db: "Path | str | None" = None, protect: "tuple | list" = ()) -> dict:
+    """Remove the tree, `.venv` and `.browsers` of old runtime tags under `root` (L59); the manifest files stay.
+
+    Kept: the newest `keep` tags (sorted by the date, then the number, of `studio-rt-<YYYYMMDD>-<N>`), every tag in
+    `protect`, every tag whose manifest sha256 a QUEUED/ADMITTED job names (jobs DB opened read-only), tags without a
+    manifest (a build in progress or a failed build is retired by hand) and tags whose name does not sort. A component
+    that is, or holds, a symlink/junction is skipped and reported, never followed or deleted."""
+    if keep < 0:
+        raise RuntimeFault("RUNTIME_PRUNE_ARGS", "--keep must be >= 0")
+    root = runtime_root(root)
+    db = Path(jobs_db) if jobs_db else default_jobs_db()
+    live, db_state = _live_manifest_hashes(db)
+    names: set = set()
+    if root.is_dir():
+        for entry in os.listdir(root):
+            m = _PRUNE_TAG_RE.match(entry)
+            if m and TAG_RE.match(m.group(1)):
+                names.add(m.group(1))
+    kept, removed, skipped, candidates = [], [], [], []
+    for tag in sorted(names):
+        paths = layout(root, tag)
+        if not paths["manifest"].is_file():
+            kept.append({"tag": tag, "reason": "no_manifest"})
+        elif _tag_sort_key(tag) is None:
+            kept.append({"tag": tag, "reason": "unsortable_name"})
+        elif any(os.path.lexists(paths[k]) for k in ("tree", "venv", "browsers")):
+            candidates.append(tag)   # tags with only their manifest left were pruned before: nothing to count or remove
+    candidates.sort(key=_tag_sort_key, reverse=True)
+    protected, freed = set(protect), 0
+    for rank, tag in enumerate(candidates):
+        paths = layout(root, tag)
+        if tag in protected:
+            kept.append({"tag": tag, "reason": "protected"})
+        elif rank < keep:
+            kept.append({"tag": tag, "reason": f"newest_{keep}"})
+        elif _manifest_hashes(paths) & live:
+            kept.append({"tag": tag, "reason": "queued_or_admitted_job"})
+        else:
+            parts, tag_bytes = [], 0
+            for key in ("tree", "venv", "browsers"):
+                path = paths[key]
+                if not os.path.lexists(path):
+                    continue
+                size, reparse = _scan_tree(path)
+                if reparse:
+                    skipped.append({"path": str(path), "reason": f"reparse_point: {reparse}"})
+                    continue
+                if not dry_run:
+                    try:
+                        _remove_worktree(path) if key == "tree" else shutil.rmtree(path)
+                    except OSError as exc:
+                        skipped.append({"path": str(path),
+                                        "reason": f"remove_failed: {type(exc).__name__}: {str(exc)[:120]}"})
+                        continue
+                parts.append(key)
+                tag_bytes += size
+            if parts:
+                removed.append({"tag": tag, "parts": parts, "bytes": tag_bytes})
+                freed += tag_bytes
+            else:
+                kept.append({"tag": tag, "reason": "skipped_reparse_or_error"})
+    return {"ok": True, "root": str(root), "keep": keep, "dry_run": dry_run, "jobs_db": db_state, "removed": removed,
+            "kept": sorted(kept, key=lambda k: k["tag"]), "skipped": skipped, "bytes_freed": freed}

@@ -76,7 +76,7 @@ def test_runtime_subcommand_needs_a_verb(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["runtime"])
     assert exc.value.code == 2
-    assert "build,check" in capsys.readouterr().err
+    assert "build,prune,check" in capsys.readouterr().err
 
 
 def test_test_subcommand_runs_the_runner_from_repo_root(monkeypatch):

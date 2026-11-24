@@ -30,7 +30,7 @@ def _help_text(prog: str) -> str:
         "                 (`muse prepare|dispatch|ingest` stays the afp-film handoff)\n"
         "  test [--fast] [-k EXPR]\n"
         "                 both suites, sequential, with the production-file canary (tools/run_all_tests.py)\n"
-        "  runtime        runtime tree build/check (M3 plan section 8)\n"
+        "  runtime        runtime tree build/check/prune (M3 plan section 8, L59)\n"
         "  data migrate|rollback --source S --dest D\n"
         "                 one-time Muse data move with sha256 checks (M3 plan section 1.4)\n\n"
         f"All other subcommands are the afp-film ones (`{prog} <subcommand> --help`); their list follows.\n\n"
@@ -60,17 +60,32 @@ def _runtime_main(prog: str, argv: list[str]) -> int:
     b.add_argument("--root", default=None, help=f"runtime root (env {runtime.RUNTIME_ROOT_ENV}, default {runtime.DEFAULT_RUNTIME_ROOT})")
     b.add_argument("--repo", default=None, help="repository holding the tag (default: this checkout)")
     b.add_argument("--browsers-from", default=None, help="copy this Playwright browsers dir instead of downloading Chromium")
+    b.add_argument("--no-prune", action="store_true", help="skip the keep-last-2 retention pass after a successful build")
+    pr = sub.add_parser("prune", help="remove old runtime tags (tree, .venv, .browsers); manifests stay (L59)")
+    pr.add_argument("--root", default=None, help=f"runtime root (env {runtime.RUNTIME_ROOT_ENV}, default {runtime.DEFAULT_RUNTIME_ROOT})")
+    pr.add_argument("--keep", type=int, default=runtime.DEFAULT_KEEP_TAGS, help="newest tags to keep (default %(default)s)")
+    pr.add_argument("--jobs-db", default=None, help="job database to read read-only (default: <AFP_STATE_DIR or ~/.afp>/studio_jobs.sqlite3)")
+    pr.add_argument("--dry-run", action="store_true", help="report what would be removed, remove nothing")
     c = sub.add_parser("check", help="verify a built runtime against its manifest (before spawn)")
     c.add_argument("manifest")
     c.add_argument("--manifest-sha256", default=None, help="the manifest hash recorded for the film/request")
     args = parser.parse_args(argv)
     if args.verb == "build":
         try:
-            result = runtime.build(args.tag, root=args.root, repo=args.repo, browsers_from=args.browsers_from)
+            result = runtime.build(args.tag, root=args.root, repo=args.repo, browsers_from=args.browsers_from,
+                                   prune_keep=None if args.no_prune else runtime.DEFAULT_KEEP_TAGS)
         except runtime.RuntimeFault as exc:
             print(json.dumps({"ok": False, "errors": [{"code": exc.code, "detail": exc.detail}]}))
             return 1
         print(json.dumps({"ok": True, **result}))
+        return 0
+    if args.verb == "prune":
+        try:
+            result = runtime.prune(args.root, keep=args.keep, dry_run=args.dry_run, jobs_db=args.jobs_db)
+        except runtime.RuntimeFault as exc:
+            print(json.dumps({"ok": False, "errors": [{"code": exc.code, "detail": exc.detail}]}))
+            return 1
+        print(json.dumps(result))
         return 0
     problems = runtime.check(args.manifest, args.manifest_sha256)
     print(json.dumps({"ok": not problems, "errors": problems}))
