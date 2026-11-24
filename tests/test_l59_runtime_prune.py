@@ -52,7 +52,7 @@ def rm_calls(monkeypatch):
     calls = []
 
     def fake(tree: Path) -> str:
-        calls.append(Path(tree).name)
+        calls.append(Path(tree).name.split(".prune-")[0])   # D28: the tree arrives staged under a `.prune-<stamp>` name
         import shutil
         shutil.rmtree(tree)
         return "git_worktree_remove"
@@ -208,6 +208,91 @@ def test_a_junction_is_never_followed_or_deleted(tmp_path, rm_calls):
     assert out["removed"] == [{"tag": "studio-rt-20261124-1", "parts": ["tree"], "bytes": 10}]   # the clean part still goes
     os.rmdir(venv)    # remove the links themselves, never through them
     os.rmdir(nested)
+
+
+def _locked_rename(monkeypatch, locked_suffix: str):
+    """Make ``os.rename`` of a path ending in ``locked_suffix`` fail like a directory held by a running process."""
+    real = os.rename
+    calls = []
+
+    def fake(src, dst, *a, **kw):
+        calls.append((Path(src).name, Path(dst).name))
+        if str(src).endswith(locked_suffix):
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return real(src, dst, *a, **kw)
+
+    monkeypatch.setattr(runtime.os, "rename", fake)
+    return calls
+
+
+def test_d28_a_locked_part_keeps_the_whole_tag_and_removes_nothing(tmp_path, rm_calls, monkeypatch):
+    # 2026-11-25: .browsers was deleted while tree + venv were locked by a python from the venv -> half-removed tag
+    root = tmp_path / "rt"
+    for t in ("studio-rt-20261124-1", "studio-rt-20261124-2", "studio-rt-20261124-3"):
+        _tag(root, t)
+    calls = _locked_rename(monkeypatch, ".venv")
+    out = runtime.prune(root, keep=2, jobs_db=tmp_path / "none.sqlite3")
+    old = "studio-rt-20261124-1"
+    assert _left(root, old) == ALL                      # every part is still there under its own name
+    assert not rm_calls and out["removed"] == [] and out["bytes_freed"] == 0
+    assert {"tag": old, "reason": "in_use_or_locked"} in out["kept"]
+    assert any("in_use_or_locked" in s["reason"] and s["path"].endswith(".venv") for s in out["skipped"])
+    assert not [p for p in os.listdir(root) if ".prune-" in p]   # nothing left staged
+    # the tree was staged first and put back; the venv's rename was the one that failed
+    assert calls[0][0] == old and calls[1][0].endswith(".venv") and calls[2][1] == old
+
+
+def test_d28_a_locked_last_part_rolls_back_the_earlier_renames(tmp_path, rm_calls, monkeypatch):
+    root = tmp_path / "rt"
+    for t in ("studio-rt-20261124-1", "studio-rt-20261124-2", "studio-rt-20261124-3"):
+        _tag(root, t, size=7)
+    _locked_rename(monkeypatch, ".browsers")
+    out = runtime.prune(root, keep=2, jobs_db=tmp_path / "none.sqlite3")
+    assert _left(root, "studio-rt-20261124-1") == ALL
+    paths = runtime.layout(root, "studio-rt-20261124-1")
+    assert all((paths[k] / "blob.bin").read_bytes() == b"x" * 7 for k in ("tree", "venv", "browsers"))
+    assert out["removed"] == [] and not rm_calls
+
+
+def test_d28_a_delete_failure_after_staging_puts_the_part_back(tmp_path, monkeypatch):
+    root = tmp_path / "rt"
+    for t in ("studio-rt-20261124-1", "studio-rt-20261124-2", "studio-rt-20261124-3"):
+        _tag(root, t)
+    monkeypatch.setattr(runtime, "_remove_worktree", lambda tree: __import__("shutil").rmtree(tree))
+    real = runtime.shutil.rmtree
+
+    def fake_rmtree(p, *a, **kw):
+        if str(p).split(".prune-")[0].endswith(".venv"):
+            raise PermissionError(13, "locked file inside")
+        return real(p, *a, **kw)
+
+    monkeypatch.setattr(runtime.shutil, "rmtree", fake_rmtree)
+    out = runtime.prune(root, keep=2, jobs_db=tmp_path / "none.sqlite3")
+    old = "studio-rt-20261124-1"
+    assert _left(root, old) == {"venv"} | MANIFESTS     # tree and browsers are gone, the venv is back under its name
+    assert not [p for p in os.listdir(root) if ".prune-" in p]
+    assert out["removed"] == [{"tag": old, "parts": ["tree", "browsers"], "bytes": 20}]
+    assert any("remove_failed" in s["reason"] for s in out["skipped"])
+
+
+def test_d28_dry_run_renames_nothing(tmp_path, rm_calls, monkeypatch):
+    root = tmp_path / "rt"
+    for t in ("studio-rt-20261124-1", "studio-rt-20261124-2", "studio-rt-20261124-3"):
+        _tag(root, t)
+    calls = _locked_rename(monkeypatch, ".venv")
+    out = runtime.prune(root, keep=2, dry_run=True, jobs_db=tmp_path / "none.sqlite3")
+    assert calls == [] and _left(root, "studio-rt-20261124-1") == ALL
+    assert out["removed"][0]["parts"] == ["tree", "venv", "browsers"]
+
+
+def test_d28_a_leftover_staged_part_is_not_taken_for_a_tag(tmp_path, rm_calls):
+    root = tmp_path / "rt"
+    for t in ("studio-rt-20261124-1", "studio-rt-20261124-2", "studio-rt-20261124-3"):
+        _tag(root, t)
+    (root / "studio-rt-20261124-1.venv.prune-9-9").mkdir()
+    out = runtime.prune(root, keep=2, jobs_db=tmp_path / "none.sqlite3")
+    assert all(".prune-" not in k["tag"] for k in out["kept"])
+    assert (root / "studio-rt-20261124-1.venv.prune-9-9").is_dir()
 
 
 def test_worktree_removal_falls_back_to_rmtree(tmp_path, monkeypatch):

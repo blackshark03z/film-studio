@@ -156,6 +156,12 @@
   outage no longer pick the same index); `credit` block marker narrowed to out of/insufficient credit(s). Known and
   left: after M1 holds custody for a live producer, the later resume has no producer exit code (intake gets 1), so a
   quota-out exit of an orphaned producer is not parked from the code (intake evidence still decides).
+- L79 D28 `runtime prune` left a half-removed tag (studio-rt-20261124-25: `.browsers` removed, tree + venv locked by an
+  ad-hoc python from that venv) — CHECK_ADDED. Check: prune stages all parts of a tag by renaming them to
+  `.prune-<stamp>` siblings first; any failure rolls every rename back and keeps the tag whole (`in_use_or_locked`);
+  only then are the staged dirs deleted (a delete failure renames the part back). `_scan_tree`'s reparse rule is
+  unchanged; dry-run renames nothing; leftover `.prune-` dirs are never taken for tags. No psutil probe (not a dep): a
+  running venv python.exe makes the rename fail. Tests: `test_d28_*` in `tests/test_l59_runtime_prune.py`.
 
 # 2026-11-25 00:10 — Owner goal: least wall time per film minute at good quality (no full run)
 - Owner: no full farmer25 run; finish the system, test + benchmark on the 3-5 min sample, find bottlenecks across the
