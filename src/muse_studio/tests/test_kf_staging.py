@@ -417,3 +417,64 @@ def test_d2_rekey_is_reported_when_the_only_other_user_of_the_old_key_is_a_shot_
     assert next(s for s in out if s["beat_id"] == "B09")["first_frame_path"].endswith("b09.png")
     r = next(s for s in out if s["beat_id"] == "B13").get("key_prop_state_rekey")
     assert r and r["old_key"] == b13["keyframe_key"] and r["old_still"].endswith("b13.png")
+
+
+# ------------------------------------------------------------------------------------------------ L69a / L68d
+def _lead_bible() -> dict:
+    b = _bible()
+    b["characters"][0]["is_lead"] = True
+    return b
+
+
+def _lead_codes(items) -> list:
+    return [(f["beat_id"], f["severity"]) for f in K.check(items, _lead_bible()) if f["class"] == "LEAD_FACE_UNVERIFIABLE"]
+
+
+def test_l69a_wide_or_full_framing_with_the_lead_is_a_warning_with_a_fix():
+    beats = [_beat("B01", framing="Wide Shot"), _beat("B02", framing="Full body shot"),
+             _beat("B03", framing="Medium Shot"), _beat("B04", framing="Close-up")]
+    assert _lead_codes(beats) == [("B01", "WARN"), ("B02", "WARN")]
+    f = next(x for x in K.check(beats, _lead_bible()) if x["class"] == "LEAD_FACE_UNVERIFIABLE")
+    assert "medium or closer" in f["fix"] and "second angle" in f["fix"]
+
+
+def test_l69a_face_down_or_away_opening_state_is_flagged_but_a_plain_pose_is_not():
+    beats = [_beat("B01", opening_state="Andre stands, head down, hands in pockets."),
+             _beat("B02", opening_state="Andre seen from behind, facing the ring."),
+             _beat("B03", opening_state="Andre stands, arms down, eyes on Bryce.")]
+    assert _lead_codes(beats) == [("B01", "WARN"), ("B02", "WARN")]
+
+
+def test_l69a_only_the_lead_counts_and_inserts_are_skipped():
+    beats = [_beat("B01", framing="Wide Shot", characters_present=[BRYCE]),
+             _beat("B02", framing="Wide Shot", shot_role="insert"),
+             _beat("B03", framing="Insert close-up of the gloves", opening_state="Andre's head down"),
+             _beat("B04", framing="Wide Shot")]
+    assert _lead_codes(beats) == [("B04", "WARN")]
+
+
+def test_l69a_is_warn_only_so_preflight_stays_green_for_a_wide_lead(tmp_path: Path):
+    beats = [_beat("B01", framing="Wide Shot")]
+    fl = [f for f in K.check(beats, _lead_bible()) if f["class"] == "LEAD_FACE_UNVERIFIABLE"]
+    assert fl and all(f["severity"] == "WARN" for f in fl)
+    assert not any(f["severity"] == "HARD" for f in K.check(beats, _lead_bible()))
+
+
+def _dim_shot(mood: str, **over) -> dict:
+    beat = _beat("B01", lighting_mood=mood, **over)
+    return _compile([beat])["shots"][0]
+
+
+def test_l68d_dim_lighting_gets_the_exposure_note_in_the_kf_prompt_only(tmp_path: Path):
+    night, day = _dim_shot("night, cold blue moonlight"), _dim_shot("bright midday sun")
+    assert night["lighting_mood"] and "Readable exposure" not in night["compiled_prompt"]
+    kf_night = KeyframeComposer.plan_missing_scene_keyframes(_bible(), {"shots": [night]}, tmp_path)
+    kf_day = KeyframeComposer.plan_missing_scene_keyframes(_bible(), {"shots": [day]}, tmp_path)
+    assert kf_night and all("Readable exposure on faces, motivated key light." in k.prompt for k in kf_night)
+    assert kf_day and not any("Readable exposure" in k.prompt for k in kf_day)
+
+
+def test_l68d_changes_neither_the_key_nor_the_video_prompt():
+    a, b = _dim_shot("night"), _dim_shot("overcast morning")
+    assert a["keyframe_key"] == b["keyframe_key"]
+    assert "Readable exposure" not in a["compiled_prompt"] and "motivated key light" not in a["compiled_prompt"]

@@ -15,6 +15,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageStat
 
+_DIM_LIGHT_RE = re.compile(
+    r"\b(?:night|nighttime|dim|dimly|dark|low[- ]key|moonlit?|moonlight|candle(?:light)?|lamplight|dusk|twilight|gloom\w*)\b", re.I)
+
 try:
     from .batch_packager import BatchPackager, KeyframeItem
     from .staging import require_current_staging
@@ -506,6 +509,9 @@ class KeyframeComposer:
                 kf_cinema_notes.append(f"Foreground depth: {shot['foreground_element']}.")
             if shot.get("lighting_mood"):
                 kf_cinema_notes.append(f"Lighting: {str(shot['lighting_mood']).rstrip('.')}.")
+                if _DIM_LIGHT_RE.search(str(shot["lighting_mood"])) and not state_insert and not empty_scene:
+                    # L68d: night/dim keyframes came out under-exposed (master mean Y 67); keep faces readable
+                    kf_cinema_notes.append("Readable exposure on faces, motivated key light.")
             elif shot.get("is_flashback"):
                 kf_cinema_notes.append("Lighting: warm nostalgic golden-hour flashback tones.")
             if shot.get("prop_state_carried"):  # D2: a prop already gone must not be drawn again
