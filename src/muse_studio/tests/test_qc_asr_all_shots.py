@@ -133,6 +133,7 @@ def test_stray_speech_counts_confident_words_and_feeds_pcm(monkeypatch):
     audio, kw = model.calls[0]
     assert isinstance(audio, np.ndarray), "Whisper must get ffmpeg-decoded PCM, not a path"
     assert kw["vad_filter"] is True
+    assert kw["beam_size"] == 1 and kw["temperature"] == 0.0, "no beam/temperature fallback: 15 s per clip on CPU"
 
 
 def test_stray_speech_drops_whisper_silence_segments_and_low_prob_words(monkeypatch):
@@ -204,6 +205,23 @@ def test_whisper_noise_hallucinations_only_warn(monkeypatch, silent_shot_clip, h
     assert not any(d.startswith("DEFECT_STRAY_SPEECH") for d in res["defects"])
     assert len(res["metrics"]["stray_speech_qc"]["lexical_words"]) < 3
     assert any(w.startswith("STRAY_SPEECH_WARNING") for w in res["warnings"])
+
+
+def test_mostly_unsure_hallucination_only_warns(monkeypatch, silent_shot_clip):
+    """Farmer25 S919: 3 confident lexical words, but 9 of 12 words unsure -> Whisper's stock hallucination."""
+    segs = [_seg("I'm going to", prob=0.12), _seg("go ahead", prob=0.93), _seg("and get a", prob=0.13),
+            _seg("little", prob=0.78), _seg("bit of a", prob=0.10)]
+    res, _ = _evaluate(monkeypatch, silent_shot_clip, segs)
+    assert len(res["metrics"]["stray_speech_qc"]["lexical_words"]) >= 3
+    assert not any(d.startswith("DEFECT_STRAY_SPEECH") for d in res["defects"])
+    assert any(w.startswith("STRAY_SPEECH_WARNING") for w in res["warnings"])
+
+
+def test_repetition_loop_segments_are_dropped(monkeypatch):
+    loop = _seg("I'm not going to do this. " * 6, prob=0.95)
+    loop.compression_ratio = 4.1
+    res, _ = _stray(monkeypatch, [loop])
+    assert res["checked"] and res["words"] == [] and res["confident_words"] == 0
 
 
 def test_low_probability_words_alone_are_not_reported(monkeypatch, silent_shot_clip):

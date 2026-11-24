@@ -1365,6 +1365,10 @@ class FilmQCEngine:
         "yes no you whoa wow".split()
     )
     STRAY_SPEECH_SEGMENT_SKIP = (0.60, -1.0)  # Whisper's own silence rule: no_speech_prob > a and avg_logprob < b
+    # Real talk is heard clearly throughout (>=90% confident words on the bench dialogue clips); Whisper's stock
+    # hallucination "I'm going to go ahead and get a little bit of a" on farmer25 S919 noise had 3 of 12.
+    STRAY_SPEECH_MIN_CONFIDENT_SHARE = 0.5
+    STRAY_SPEECH_MAX_COMPRESSION = 2.4  # Whisper's own loop rule: a more compressible segment is a hallucinated loop
 
     @classmethod
     def detect_stray_speech(cls, clip_path: Path, rms_dbfs: Optional[float] = None) -> Dict[str, Any]:
@@ -1382,9 +1386,13 @@ class FilmQCEngine:
             if samples.size < 1600:
                 return {**base, "checked": True, "skipped": "no_audio"}
             with cls._whisper_transcribe_lock:
+                # Greedy, one temperature: on noise Whisper's default fallback re-decodes up to 6 times with beam 5,
+                # which cost ~15 s per farmer25 clip on CPU. The loops that fallback would have retried are dropped
+                # below by compression ratio instead.
                 segments_gen, _ = model.transcribe(
                     samples,
-                    beam_size=5,
+                    beam_size=1,
+                    temperature=0.0,
                     word_timestamps=True,
                     language="en",
                     vad_filter=True,
@@ -1399,6 +1407,8 @@ class FilmQCEngine:
         for seg in segments:
             if seg.no_speech_prob > nsp_max and seg.avg_logprob < lp_min:
                 continue
+            if float(getattr(seg, "compression_ratio", 0.0) or 0.0) > cls.STRAY_SPEECH_MAX_COMPRESSION:
+                continue  # greedy decoding on noise loops ("I'm not going to do this." x8); not speech
             parts.append(seg.text.strip())
             for w in seg.words or []:
                 if w.word.strip():
@@ -1417,6 +1427,7 @@ class FilmQCEngine:
             "words": words,
             "confident_words": len(confident),
             "lexical_words": sorted(lexical),
+            "confident_share": round(len(confident) / len(words), 3) if words else 0.0,
             "device": cls.whisper_device(),
         }
 
@@ -1588,7 +1599,9 @@ class FilmQCEngine:
             metrics["stray_speech_qc"] = stray
             n_lex = len(stray.get("lexical_words") or [])
             heard = (stray.get("transcript") or "").strip()
-            if n_lex >= cls.STRAY_SPEECH_DEFECT_WORDS and shot_spec.get("allow_background_speech") is not True:
+            if (n_lex >= cls.STRAY_SPEECH_DEFECT_WORDS
+                    and float(stray.get("confident_share") or 0.0) >= cls.STRAY_SPEECH_MIN_CONFIDENT_SHARE
+                    and shot_spec.get("allow_background_speech") is not True):
                 defects.append(
                     f"DEFECT_STRAY_SPEECH: Shot không có thoại nhưng nghe thấy {n_lex} từ rõ ({heard[:80]!r})."
                 )
