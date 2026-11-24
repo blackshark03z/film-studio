@@ -40,13 +40,18 @@ CONT_H_RATIO = 0.5        # ... and its height is at least this share of the lar
 MAX_MISS = 1              # consecutive samples a track may lose its face before it is re-associated by similarity
 SIM_DECIMALS = 4          # similarities are rounded to this many decimals BEFORE judging, so a stored result re-judges the same
 
+SMALL_FACE_HR = 0.12      # a drift judged on faces this small (median height / frame height) is not reliable evidence ...
+SMALL_FACE_KF_COS = 0.70  # ... when the shot keyframe itself matches the anchor at least this well (frame 0 is the character)
+
 PASS, REJECT, NOT_RUN, NOT_APPLICABLE = "PASS", "REJECT", "NOT_RUN", "NOT_APPLICABLE"
+INCONCLUSIVE = "INCONCLUSIVE_SMALL_FACE"   # not a PASS and not a REJECT: the agent checks identity visually
 DEFECT_CODE = "FACE_IDENTITY_DRIFT"
-GATE_VERSION = "2026-11-24.3"   # part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
+GATE_VERSION = "2026-11-25.2"   # part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
 
 PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
           "face_min_height": FACE_MIN_HEIGHT, "min_face_frames": MIN_FACE_FRAMES, "size_tie": SIZE_TIE,
-          "cont_dist": CONT_DIST, "cont_h_ratio": CONT_H_RATIO, "max_miss": MAX_MISS}
+          "cont_dist": CONT_DIST, "cont_h_ratio": CONT_H_RATIO, "max_miss": MAX_MISS,
+          "small_face_hr": SMALL_FACE_HR, "small_face_kf_cos": SMALL_FACE_KF_COS}
 
 Sample = tuple[float, "float | None", "float | None"]   # (time s, cosine to anchor, cosine to keyframe or None)
 
@@ -90,13 +95,32 @@ def drift_start(samples: list[Sample], *, min_sim: float = FACE_ID_MIN, run_s: f
     return None
 
 
+def _small_face(heights: list[list[Any]] | None, kf_anchor_cos: float | None, win: list[Sample],
+                needed_s: float | None, min_sim: float = FACE_ID_MIN) -> float | None:
+    """Median face height ratio of the DRIFTING samples (similarity below ``min_sim``) of the judged window when it is
+    small (< SMALL_FACE_HR) and the keyframe matches the anchor (>= SMALL_FACE_KF_COS); else None. Only the drifting
+    samples count: a close-up of a different face after a long wide shot must stay a REJECT. Results stored without
+    heights keep REJECT."""
+    if not heights or kf_anchor_cos is None or float(kf_anchor_cos) < SMALL_FACE_KF_COS:
+        return None
+    seen = {s[0] for s in win if s[1] is not None and s[1] < min_sim and (needed_s is None or s[0] < needed_s - 1e-9)}
+    hs = [float(h) for t, h in heights if h is not None and round(float(t), 3) in seen]
+    if len(hs) < MIN_FACE_FRAMES:
+        return None
+    med = float(median(hs))
+    return round(med, 3) if med < SMALL_FACE_HR else None
+
+
 def judge_face_track(samples: list[Sample], *, needed_s: float | None = None, from_s: float | None = None,
-                     min_sim: float = FACE_ID_MIN, run_s: float = DRIFT_RUN_S, step_s: float = STEP_S) -> dict[str, Any]:
+                     min_sim: float = FACE_ID_MIN, run_s: float = DRIFT_RUN_S, step_s: float = STEP_S,
+                     heights: list[list[Any]] | None = None, kf_anchor_cos: float | None = None) -> dict[str, Any]:
     """Verdict of one character's track over the used window ``[from_s, needed_s)`` of the take (the engine's
     trim-in / trim-out; None = open end). A drift that starts at or after ``needed_s`` is a ``suggested_trim_out_s``;
     one that starts before it is a REJECT. Samples are judged as rounded to ``SIM_DECIMALS``."""
     samples = _rounded(samples)
     out: dict[str, Any] = {"min_sim": min_sim, "samples": [[t, a, k] for t, a, k in samples]}
+    if heights:
+        out["heights"] = [[round(float(t), 3), None if h is None else round(float(h), 4)] for t, h in heights]
     win = [s for s in samples if (from_s is None or s[0] >= from_s - 1e-9)]
     face = [s for s in win if s[1] is not None]
     out.update(frames=len(win), face_frames=len(face), window_from_s=None if from_s is None else round(float(from_s), 2))
@@ -127,22 +151,31 @@ def judge_face_track(samples: list[Sample], *, needed_s: float | None = None, fr
             return {**out, "status": PASS, "reason": "DRIFT_AFTER_NEEDED", "drift_start_s": round(start_all, 2),
                     "suggested_trim_out_s": round(start_all, 2)}
     why = ("median_below_min" if med_all and start_all is None else "run_below_min")
+    small = _small_face(heights, kf_anchor_cos, win, needed_s, min_sim)
+    if small is not None:
+        return {**out, "status": INCONCLUSIVE, "reason": f"small_face_{why}", "median_face_hr": small,
+                "drift_start_s": None if start_all is None else round(start_all, 2)}
     return {**out, "status": REJECT, "reason": why, "drift_start_s": None if start_all is None else round(start_all, 2)}
 
 
 def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None, from_s: float | None = None,
-               lead: str | None = None, kf_cos: dict[str, float | None] | None = None) -> dict[str, Any]:
+               lead: str | None = None, kf_cos: dict[str, float | None] | None = None,
+               heights: dict[str, list[list[Any]]] | None = None) -> dict[str, Any]:
     """Verdict over every gated character. REJECT when any track REJECTs; PASS when at least one is judged and none
     REJECTs; NOT_RUN when no track could be judged. ``kf_cos``: similarity of the shot keyframe to the anchor
     (informational: a keyframe that is already off identity means the shot needs a new keyframe, not another take)."""
     per = {cid: judge_face_track(s, needed_s=needed_s, from_s=from_s,
-                                 min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN)
+                                 min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
+                                 heights=(heights or {}).get(cid), kf_anchor_cos=(kf_cos or {}).get(cid))
            for cid, s in tracks.items()}
     bad = [c for c, r in per.items() if r["status"] == REJECT]
+    inc = [c for c, r in per.items() if r["status"] == INCONCLUSIVE]
     ok = [c for c, r in per.items() if r["status"] == PASS]
-    status = REJECT if bad else PASS if ok else NOT_RUN
+    status = REJECT if bad else INCONCLUSIVE if inc else PASS if ok else NOT_RUN
     res: dict[str, Any] = {"status": status, "params": PARAMS, "lead": lead, "characters": per,
                            "reject_characters": bad}
+    if inc:
+        res["inconclusive_characters"] = inc
     if kf_cos:
         res["keyframe_anchor_cos"] = {k: (None if v is None else round(float(v), SIM_DECIMALS)) for k, v in kf_cos.items()}
     if status == NOT_RUN:
@@ -157,8 +190,9 @@ def rejudge(result: dict[str, Any], *, needed_s: float | None, from_s: float | N
     """Judge again from the samples kept in ``result`` over the take's used window (``trim_in`` .. ``trim_out``)."""
     chars = result.get("characters") or {}
     tracks = {cid: [(float(t), a, k) for t, a, k in r.get("samples") or []] for cid, r in chars.items()}
+    heights = {cid: r["heights"] for cid, r in chars.items() if r.get("heights")}
     out = judge_take(tracks, needed_s=needed_s, from_s=from_s, lead=result.get("lead"),
-                     kf_cos=result.get("keyframe_anchor_cos"))
+                     kf_cos=result.get("keyframe_anchor_cos"), heights=heights)
     out["from_s"] = None if from_s is None else round(float(from_s), 2)
     out["needed_s"] = None if needed_s is None else round(float(needed_s), 2)
     return out
@@ -268,11 +302,13 @@ def _assign(faces: list[dict[str, Any]], refs: dict[str, list[list[float]]]) -> 
 
 def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[dict[str, Any]] | None = None, *,
                  step_s: float = STEP_S, frames_fn: Callable[..., list] | None = None,
-                 faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None
+                 faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None,
+                 heights_out: dict[str, list[list[Any]]] | None = None
                  ) -> tuple[dict[str, list[Sample]], dict[str, float | None]]:
     """Per character ``(t, cos to anchor, cos to keyframe)`` samples of ``clip`` and the keyframe-vs-anchor cosine.
 
-    ``kf_faces``: ``faces_fn`` output of the shot keyframe (None when there is none)."""
+    ``kf_faces``: ``faces_fn`` output of the shot keyframe (None when there is none). ``heights_out``, when given, is
+    filled with ``[t, face height / frame height or None]`` per character (the small-face rule needs it)."""
     frames = (frames_fn or real_frames)(clip, step_s)
     detect = faces_fn or real_faces
     kf_by = _assign(kf_faces, refs) if kf_faces else {}
@@ -310,6 +346,8 @@ def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[
             kf = kf_by.get(cid)
             tracks[cid].append((float(t), None if g is None else float(g["cos"]),
                                 None if (g is None or kf is None) else cosine(g["emb"], kf["emb"])))
+            if heights_out is not None:
+                heights_out.setdefault(cid, []).append([float(t), None if g is None else float(g.get("hr", 1.0))])
     return tracks, {cid: (kf_by[cid]["cos"] if cid in kf_by else None) for cid in refs}
 
 
@@ -403,7 +441,8 @@ def run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None =
             import cv2
             img = cv2.imread(str(kf[0]))
             kf_faces = real_faces(img) if img is not None else None
-        tracks, kf_cos = analyse_clip(clip, refs, kf_faces, frames_fn=frames_fn, faces_fn=faces_fn)
+        heights: dict[str, list[list[Any]]] = {}
+        tracks, kf_cos = analyse_clip(clip, refs, kf_faces, frames_fn=frames_fn, faces_fn=faces_fn, heights_out=heights)
     except Exception as exc:   # noqa: BLE001 - a broken gate is recorded, never a silent PASS
         return {"status": NOT_RUN, "reason": f"GATE_ERROR: {type(exc).__name__}: {exc}"[:200], "params": PARAMS}
-    return judge_take(tracks, needed_s=needed_s, lead=ctx.get("lead"), kf_cos=kf_cos)
+    return judge_take(tracks, needed_s=needed_s, lead=ctx.get("lead"), kf_cos=kf_cos, heights=heights)
