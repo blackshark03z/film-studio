@@ -492,6 +492,39 @@ def test_batch_receipt_that_says_failed_contradicts_an_ok_slot_receipt(tmp_path)
     assert states(w)["shot_01"][1] == "BATCH_RECEIPT_CONTRADICTS_SLOT_RECEIPT" and take_files(w) == []
 
 
+@pytest.mark.parametrize("slot_over, batch_top, entry_over, want", [
+    # D18: no batch_id on the slot receipt, the batch receipt names this batch -> attributable, registered
+    ({"drop": ("batch_id",)}, "JOB", {}, "RESULT_EXACT_EVIDENCE"),
+    ({"batch_id": None}, "JOB", {}, "RESULT_EXACT_EVIDENCE"),
+    ({"drop": ("batch_id",)}, None, {"batch_id": "JOB"}, "RESULT_EXACT_EVIDENCE"),   # the entry's own batch_id
+    # not attributable: nothing names the batch / another batch / the entry is for another request
+    ({"drop": ("batch_id",)}, None, {}, "RECEIPT_IDENTITY_MISMATCH:batch_id"),
+    ({"drop": ("batch_id",)}, "ffffffffffff", {}, "BATCH_RECEIPT_MALFORMED"),
+    ({"batch_id": "ffffffffffff"}, "JOB", {}, "RECEIPT_IDENTITY_MISMATCH:batch_id"),   # a WRONG id never falls back
+    ({"drop": ("batch_id",)}, "JOB", {"request_id": "11111111-1111-1111-1111-111111111111", "slot_id": "shot_01"},
+     "RECEIPT_IDENTITY_MISMATCH:batch_id"),
+])
+def test_d18_slot_receipt_without_batch_id_needs_the_batch_receipt_to_name_the_batch(tmp_path, slot_over, batch_top,
+                                                                                    entry_over, want):
+    w = make_world(tmp_path, n=1)
+    assert w.check(0)["go"]
+    w.write_clip(0)
+    w.write_receipt(0, **slot_over)
+    s = w.slot(0)
+    job = w.job["job_dir"]
+    entry = {"slot_id": s["slot_id"], "request_id": s["request_id"], "status": "ok",
+             **{k: (job if v == "JOB" else v) for k, v in entry_over.items()}}
+    top = {"batch_id": job if batch_top == "JOB" else batch_top} if batch_top else {}
+    (w.batch_dir() / "batch_receipt.json").write_text(json.dumps({**top, "shots": [entry]}), encoding="utf-8")
+    w.write_ledger([w.attempt(0)])
+    w.write_lane_result([w.lane_child(0)])
+    intake(w)
+    state, reason = states(w)["shot_01"]
+    assert reason == want, (state, reason)
+    assert (state == "REGISTERED") == (want == "RESULT_EXACT_EVIDENCE")
+    assert bool(take_files(w)) == (want == "RESULT_EXACT_EVIDENCE")
+
+
 def test_lane_entry_without_the_exact_identity_is_not_a_result(tmp_path):
     w = make_world(tmp_path, n=1)
     assert w.check(0)["go"]

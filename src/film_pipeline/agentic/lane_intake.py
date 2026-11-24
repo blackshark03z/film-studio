@@ -461,10 +461,18 @@ def _parse_receipt(path: Path) -> tuple[dict[str, Any] | None, str]:
     return (data, "") if isinstance(data, dict) else (None, "RECEIPT_MALFORMED")
 
 
-def _receipt_problem(rec: dict[str, Any], slot: dict[str, Any], request: dict[str, Any]) -> str:
+def _receipt_problem(rec: dict[str, Any], slot: dict[str, Any], request: dict[str, Any],
+                     batch_entries: list[dict[str, Any]] | None = None) -> str:
     for key, want in (("batch_id", request["batch_id"]), ("slot_id", slot["slot_id"]),
                       ("request_id", slot["request_id"])):
         if rec.get(key) != want:
+            # D18: a slot receipt that carries NO batch_id is attributable when the batch receipt positively names this
+            # batch for the slot (its top-level batch_id, or the entry's own). Another batch_id still mismatches, and
+            # a batch receipt that says nothing about the batch proves nothing.
+            if key == "batch_id" and rec.get(key) is None and any(
+                    e.get("__batch_id") == want and e.get("slot_id") in (None, slot["slot_id"])
+                    and e.get("request_id") == slot["request_id"] for e in (batch_entries or [])):
+                continue
             return f"RECEIPT_IDENTITY_MISMATCH:{key}"
     if "shot_id" in rec and rec["shot_id"] != slot["shot_id"]:
         return "RECEIPT_IDENTITY_MISMATCH:shot_id"
@@ -499,7 +507,7 @@ def _batch_entries(ev: Evidence, slot: dict[str, Any]) -> tuple[list[dict[str, A
                     if i.get("slot_id") == slot["slot_id"] or i.get("request_id") == slot["request_id"]]
             if any(i.get("batch_id") not in (None, ev.batch_dir.name) for i in mine):
                 return [], "BATCH_RECEIPT_MALFORMED"   # an entry of another batch contradicts this one
-            out += [{**i, "__group": group} for i in mine]
+            out += [{**i, "__group": group, "__batch_id": i.get("batch_id") or rec.get("batch_id")} for i in mine]
     return out, ""
 
 
@@ -1074,7 +1082,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     rec, problem = _parse_receipt(receipts[0])
     if rec is None:
         return ambiguous(problem)
-    problem = _receipt_problem(rec, slot, request)
+    problem = _receipt_problem(rec, slot, request, batch_entries)
     if problem:
         return ambiguous(problem)
     cls = _status_class(rec)
