@@ -38,6 +38,7 @@ WAVE_FATAL_CODES = frozenset({"BATCH_INVALID", "NO_PRICE", "SHOT_VERSION_UNRESOL
                               "USAGE"})
 NEW_KEY_CODES = frozenset({"LEASE_EXISTS", "LEASE_HELD"})
 EXIT_HALTED = 4   # muse_studio.core.lane_producer.EXIT_HALTED
+EXIT_QUOTA_OUT = 8   # muse_studio.core.lane_producer.EXIT_QUOTA_OUT: Muse reported quota-out; intake parks the account
 TERMINAL = ("DONE", "FAILED", "SKIPPED", "NOT_RUN")
 TIMINGS_NAME = "timings.jsonl"   # same rows as muse_studio.core.stage_timings (schema 1); no import across packages
 
@@ -82,7 +83,7 @@ def _classify_account_refusal(reason: str) -> Tuple[str, float]:
     m = re.search(r"cools down for (\d+(?:\.\d+)?) s", r)
     if m:
         return "WAIT", float(m.group(1))
-    if re.search(r"daily video cap|daily quota|weekly quota|; needs \d", r):
+    if re.search(r"daily video cap|daily quota|weekly quota|; needs \d|is out of quota until", r):
         return "RETIRE", 0.0
     if "slot(s); the batch has" in r:
         return "WAVE_SKIP", 0.0
@@ -443,6 +444,8 @@ class LaneRunner:
             self._stop(f"halted after {w.wave_id} on {acct}")
         if unsettled:   # the lease is not settled at the broker: this account must not take another batch
             return f"retire:broker settlement of {jd} not verified ({lease_key})"
+        if rc_prod == EXIT_QUOTA_OUT:   # Muse's own quota-out: intake parked the account until local midnight
+            return f"retire:Muse reported quota-out on {acct} (parked until the next local day by intake)"
         return "done"
 
     # ---- broker settlement ---------------------------------------------------------------------------------------

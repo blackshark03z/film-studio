@@ -295,6 +295,11 @@ Source: `C:\Users\ADMIN\Documents\Nghiên cứu\Video\Kiểm chứng muse\Bao-ca
   amount + SPENT spent).
 - Schema stays 5 on purpose: frozen runtime tags check `user_version == 5`, so the two new REAL columns
   (`bonus_remaining_pct`, `daily_video_cap`) are added by `_ensure_quota_columns` on every open, no version bump.
+- SUPERSEDED 2026-11-24 (Owner): no default daily video cap any more (`DEFAULT_DAILY_VIDEO_CAP = {}`; the per-account
+  override still works). Only Muse's own quota-out ends an account's day: lane producer exit code 8
+  (`QUOTAEXCEEDEDEXCEPTION`) -> `lane intake` calls `broker_api.quota_out` -> `accounts.quota_out_until` = next local
+  midnight (third additive column, schema still 5). The account is refused/`QUOTA_OUT` until then, other accounts keep
+  running, no halt. CAPTCHA/verification stays exit 4 = full halt. Takes effect after merge + a new runtime build.
 - CLI: `broker probe --bonus-remaining-pct`, lane `accounts` reports `bonus_remaining_pct` from `usage_info`.
 - Takes effect in the next runtime tag (-12); tag -11 lanes keep the old rule.
 - Readiness 2026-11-23 15:29 (snapshot): all 4 Muse accounts have 1B bonus (100%), 0-6 videos today.

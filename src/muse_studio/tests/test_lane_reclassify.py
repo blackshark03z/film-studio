@@ -202,3 +202,12 @@ def test_the_cli_subcommand_runs_it_and_reports_json(tmp_path, capsys, monkeypat
     assert pool_runner.main(["reclassify", str(job)]) == 1
     refused = json.loads(capsys.readouterr().out)
     assert refused["status"] == "REFUSED" and refused["code"] == "RECLASSIFY_NO_RESULT"
+
+
+def test_exit_code_for_maps_a_provider_quota_out_to_8_and_keeps_halts_at_4():
+    assert lp.EXIT_QUOTA_OUT == 8
+    assert lp.exit_code_for({"status": "FAILED", "reason": "QUOTAEXCEEDEDEXCEPTION"}) == lp.EXIT_QUOTA_OUT
+    assert lp.exit_code_for({"status": "FAILED", "reason": "OTHER"}) == lp.EXIT_INCOMPLETE
+    assert lp.exit_code_for({"status": "HALTED", "reason": "QUOTAEXCEEDEDEXCEPTION"}) == lp.EXIT_HALTED
+    assert lp.exit_code_for({"status": "HALT_PUBLICATION_PENDING"}) == lp.EXIT_HALTED
+    assert lp.exit_code_for({"status": "COMPLETED"}) == lp.EXIT_OK

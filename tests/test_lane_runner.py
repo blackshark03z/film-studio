@@ -458,6 +458,30 @@ def test_exception_before_producer_releases_the_lease(tmp_path):
     assert not any(a["retired"] for a in out["accounts"].values())     # unsent + released: the account is fine
 
 
+def test_provider_quota_out_retires_only_that_account_and_the_other_account_carries_on(tmp_path):
+    """Producer exit 8 (Muse reported quota-out): the wave is FAILED, that account stops taking waves, the other
+    account's lane keeps running and the runner does not stop."""
+    fake = Fake()
+    fake.producer_rc = lambda acct, wave: 8 if wave == "w1" else 0
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2"), wave("w3")]), fake)
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and w1["producer_rc"] == 8
+    assert out["accounts"][w1["account"]]["retired"]
+    assert out["waves"]["w2"]["state"] == "DONE" and out["waves"]["w3"]["state"] == "DONE"
+    assert {out["waves"][w]["account"] for w in ("w2", "w3")} == {a for a in ("A", "B") if a != w1["account"]}
+    assert not out["stop_reason"]
+
+
+def test_a_broker_quota_out_refusal_retires_the_account_at_acquire(tmp_path):
+    reason = "pinned account A is out of quota until 2026-11-25 00:00 (the provider reported quota-out)"
+    assert LR._classify_account_refusal(reason) == ("RETIRE", 0.0)
+    fake = Fake()
+    fake.acquire = lambda a, w: ({"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": reason} if a == "A" else
+                                 {"ok": True, "code": "OK", "lease": {"lease_token": TOKEN}})
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")]), fake)
+    assert out["counts"]["DONE"] == 2 and out["accounts"]["A"]["retired"] and not out["accounts"]["B"]["retired"]
+
+
 def test_exception_at_producer_keeps_custody_runs_intake_and_retires_the_account(tmp_path):
     """The batch may have been sent: no release, no resend; intake classifies the job, the account is retired and the
     report carries the lease key and job dir to reconcile by."""

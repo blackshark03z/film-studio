@@ -310,37 +310,32 @@ def _use(broker, key, amount, now, *, job_kind="video", **kw):
                         spent=amount, now=now)
 
 
-def test_muse_daily_video_cap_counts_video_only(tmp_path):
+def test_muse_has_no_default_daily_video_cap(tmp_path):
+    """Owner 2026-11-24: only Muse's own quota-out ends an account's day; our 200/day default is gone."""
+    assert B.DEFAULT_DAILY_VIDEO_CAP == {}
     broker = Broker(tmp_path / "pool.sqlite3", cooldown_s=0.0, **NO_CAPS)
     broker.register_account("m1", provider="muse", quota_mode="probed", probe_max_age_s=3600)
     now = 1_700_000_000.0
     broker.record_probe("m1", 80.0, probed_at=now)
-    _use(broker, "stills1", 50.0, now, job_kind="stills")   # stills never count toward the video cap
-    _use(broker, "v1", 194.0, now)
+    _use(broker, "stills1", 50.0, now, job_kind="stills")
+    _use(broker, "v1", 500.0, now)
     quota = broker.accounts_view(now=now)[0]["quota"]
-    assert quota["video_today"] == 194.0 and quota["daily_video_cap"] == 200.0
+    assert quota["video_today"] == 500.0 and quota["daily_video_cap"] is None
     batch = req("b", 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, unit="muse_requests", provider="muse", now=now)
-    assert broker.admit(batch)["ok"]   # 194 + 6 = 200 is within the cap
-    other = Broker(tmp_path / "pool2.sqlite3", cooldown_s=0.0, **NO_CAPS)
-    other.register_account("m1", provider="muse", quota_mode="probed", probe_max_age_s=3600)
-    other.record_probe("m1", 80.0, probed_at=now)
-    _use(other, "v1", 198.0, now)
-    over = other.admit(req("b", 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, unit="muse_requests", provider="muse", now=now))
-    assert not over["ok"] and "daily video cap" in over["reason"] and over["reprobe"] == []
-    assert other.admit(req("s", 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, unit="muse_requests", provider="muse",
-                           job_kind="stills", now=now))["ok"] is False   # 6 > 4 stills slots, not the video cap
-    assert other.admit(req("s2", 1.0, unit="muse_requests", provider="muse", job_kind="stills", now=now))["ok"]
+    assert broker.admit(batch)["ok"]   # 506 videos in a day: no cap refuses it
 
 
-def test_an_explicit_daily_video_cap_overrides_the_default(tmp_path):
+def test_a_per_account_daily_video_cap_counts_video_only_and_is_still_enforced(tmp_path):
     broker = Broker(tmp_path / "pool.sqlite3", cooldown_s=0.0, **NO_CAPS)
     broker.register_account("m1", provider="muse", quota_mode="probed", probe_max_age_s=3600, daily_video_cap=10)
     now = 1_700_000_000.0
     broker.record_probe("m1", 80.0, probed_at=now)
+    _use(broker, "stills1", 50.0, now, job_kind="stills")   # stills never count toward the video cap
     _use(broker, "v1", 8.0, now)
     assert broker.accounts_view(now=now)[0]["quota"]["daily_video_cap"] == 10.0
     out = broker.admit(req("b", 1.0, 1.0, 1.0, unit="muse_requests", provider="muse", now=now))
     assert not out["ok"] and "daily video cap: 8 used" in out["reason"] and "3 > 10" in out["reason"]
+    assert out["reprobe"] == []
     assert broker.admit(req("b2", 1.0, 1.0, unit="muse_requests", provider="muse", now=now))["ok"]
 
 
@@ -351,6 +346,65 @@ def test_the_daily_video_cap_applies_in_constant_mode_too(tmp_path):
     _use(broker, "v1", 2.0, now)
     assert not broker.admit(req("b", 1.0, 1.0, unit="muse_requests", provider="muse", now=now))["ok"]
     assert broker.admit(req("b2", 1.0, unit="muse_requests", provider="muse", now=now))["ok"]
+
+
+# ---- provider quota-out parks the account until the next local day -----------------------------------------------
+
+def _two_muse_accounts(tmp_path, now):
+    broker = Broker(tmp_path / "pool.sqlite3", cooldown_s=0.0, **NO_CAPS)
+    for aid in ("m1", "m2"):
+        broker.register_account(aid, provider="muse", quota_mode="probed", probe_max_age_s=10**9)
+        broker.record_probe(aid, 80.0, probed_at=now)
+    return broker
+
+
+def test_a_quota_out_parks_that_account_until_local_midnight_and_others_keep_running(tmp_path):
+    now = 1_700_000_000.0
+    broker = _two_muse_accounts(tmp_path, now)
+    midnight = B.next_local_midnight(now)
+    assert now < midnight <= now + 86_400 + 3_700   # the next local day (DST-safe bound)
+    out = broker.mark_quota_out("m1", reason="Muse 429 Out of usage", now=now)
+    assert out["quota_out_until"] == midnight
+    rows = {r["account"]: r for r in broker.accounts_view(now=now)}
+    assert rows["m1"]["state"] == "QUOTA_OUT" and rows["m2"]["state"] == "FREE"
+    refused = broker.admit(req("k", 1.0, unit="muse_requests", provider="muse", account_id="m1", now=now))
+    assert not refused["ok"] and "out of quota until" in refused["reason"]
+    other = broker.admit(req("k2", 1.0, unit="muse_requests", provider="muse", now=now))
+    assert other["ok"] and other["lease"]["account_id"] == "m2"   # lanes move to the account that still has quota
+    assert not H.is_halted()   # a quota-out is not a CAPTCHA: no machine-wide halt, no quarantine
+
+
+def test_a_quota_out_expires_at_local_midnight_without_anyone_clearing_it(tmp_path):
+    now = 1_700_000_000.0
+    broker = _two_muse_accounts(tmp_path, now)
+    midnight = B.next_local_midnight(now)
+    broker.mark_quota_out("m1", now=now)
+    assert broker.accounts_view(now=midnight - 1)[0]["state"] == "QUOTA_OUT"
+    assert broker.accounts_view(now=midnight + 1)[0]["state"] == "FREE"
+    broker.record_probe("m1", 80.0, probed_at=midnight + 1)
+    assert broker.admit(req("k", 1.0, unit="muse_requests", provider="muse", account_id="m1",
+                            now=midnight + 1))["ok"]
+
+
+def test_a_later_quota_out_mark_never_shortens_the_parking_and_unknown_accounts_raise(tmp_path):
+    now = 1_700_000_000.0
+    broker = _two_muse_accounts(tmp_path, now)
+    late = B.next_local_midnight(now) + 10
+    first = broker.mark_quota_out("m1", now=late)   # parked past the following midnight
+    second = broker.mark_quota_out("m1", now=now)
+    assert second["quota_out_until"] == first["quota_out_until"] > B.next_local_midnight(now)
+    with pytest.raises(KeyError):
+        broker.mark_quota_out("nope", now=now)
+
+
+def test_a_captcha_still_halts_while_a_quota_out_only_parks(tmp_path):
+    broker = _two_muse_accounts(tmp_path, 1_700_000_000.0)
+    broker.mark_quota_out("m1")
+    assert not H.is_halted()
+    broker.account_warning("m2", "a CAPTCHA appeared", kind="CAPTCHA")
+    assert H.is_halted()
+    states = {r["account"]: r["state"] for r in broker.accounts_view()}
+    assert states["m2"] == "QUARANTINED"
 
 
 # ---- batches -----------------------------------------------------------------------------------------------------
@@ -1345,8 +1399,9 @@ def test_a_schema5_broker_gains_the_quota_columns_without_a_version_bump(tmp_pat
     with sqlite3.connect(db) as conn:   # a v5 database written before the columns existed
         conn.execute("ALTER TABLE accounts DROP COLUMN bonus_remaining_pct")
         conn.execute("ALTER TABLE accounts DROP COLUMN daily_video_cap")
+        conn.execute("ALTER TABLE accounts DROP COLUMN quota_out_until")
     Broker(db, **NO_CAPS)
     with sqlite3.connect(db) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
         cols = {r[1] for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
-    assert {"bonus_remaining_pct", "daily_video_cap"} <= cols
+    assert {"bonus_remaining_pct", "daily_video_cap", "quota_out_until"} <= cols

@@ -97,6 +97,7 @@ LANE_REFUSED_PRE_LEDGER_CODES = frozenset({
     "JOB_DIR_EXISTS_DIFFERENT"})
 LANE_REFUSED_BEFORE_LEDGER = "LANE_REFUSED_BEFORE_LEDGER"   # the decision reason of the narrow ledger-absent NOT_SENT
 EXIT_OK, EXIT_ATTENTION, EXIT_USAGE, EXIT_ERROR = 0, 1, 2, 3
+LANE_EXIT_QUOTA_OUT = 8   # muse_studio.core.lane_producer.EXIT_QUOTA_OUT: Muse reported quota-out, park the account
 STEP_OPEN = ("PENDING", "RUNNING", "FAILED")   # qc_state / ui_state values that still owe the step (s7.3)
 STEP_CLAIM_TTL_S = 3600.0                       # a RUNNING claim older than this belongs to a dead intake
 STEP_TIMEOUT_S = 1800.0
@@ -1572,6 +1573,13 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
             post["halt_error"] = f"{type(exc).__name__}: {exc}"[:200]
     elif why:
         post["halt_set"] = True
+    if lane_exit_code == LANE_EXIT_QUOTA_OUT and job["account_id"]:
+        # Muse itself reported quota-out (not a block): park only this account until the next local midnight; no halt.
+        # Idempotent, so a retried intake re-marks harmlessly.
+        out = broker_api.quota_out(job["account_id"], f"Muse lane {job['job_dir']} ended with quota-out", db=broker_db)
+        post["quota_out_parked"] = bool(out.get("ok"))
+        if not out.get("ok"):
+            post["quota_out_error"] = f"{out.get('code')}: {str(out.get('reason'))[:160]}"
     pub = (lane or {}).get("halt_publication")
     if pub == HALT_PENDING_UNWRITTEN:
         # supervisor stop-all (s11 'Accepted residual'): the AFP halt above refuses new lane starts; stop the running ones
