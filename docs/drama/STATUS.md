@@ -1,3 +1,19 @@
+# 2026-11-25 02:40 — WS-C round 2, WS-A and WS-B merged; decisions on small-face and D2 rekey
+- WS-C 68ee5fff (merge 471cc9e7): M1 live producer pid holds custody (CUSTODY_HELD), M2 BLOCK_TEXT covers Muse quota +
+  CAPTCHA markers, M3 EXIT_QUOTA_OUT/EXIT_HALTED/stop codes block resend, D14 resend takes the next free take index
+  (reserved), normal intake settles a failed-receipt child at 0. Lane regression on main: 726 passed, 2 skipped.
+- WS-A 762b8ab6 (merge f15f3e69): QC auto-review (hard cuts, repeated lines, wardrobe drift, lane custody),
+  INCONCLUSIVE_SMALL_FACE (median over drifting samples; a clean take always ranks above an inconclusive one),
+  QC_ENGINE_VERSION/GATE_VERSION 2026-11-25.2 (audit cache re-scores).
+  Decision: the small-face rule is NOT widened for S604 (face 0.26-0.33 = real REJECT), S502 (kf_cos 0.64) or S609
+  (0.6988): no threshold fitted to single takes -> alternate takes or regenerate.
+  Open (WS-A): Low fit_window_to_cuts rejects when trim_in is later than speech_start-0.05 and a tail trim would fit.
+- WS-B 226b39c0 (merge cb3c9dc5): keyframe staging preflight D1-D3, D6, D17. farmer25 key diff: 278/313 keys
+  identical, 35 changed, all from D2 prop state (S109 towel, S416-S430 nails bucket, S816-S834 phone), video prompts 0
+  changed. Decision: accepted. "Out of frame" and "in pocket" both mean not visible in the keyframe. None of the 35 are
+  in the CH05-06 sample; on a full run each is redrawn or re-imported after a visual check (KEY_PROP_STATE_REKEY).
+- WS-C next: D28 (prune removes a tag atomically or not at all; keeps a tag whose venv python is running).
+
 # 2026-11-25 02:10 — D18b merged; m8 RELEASED with S522_t3 + S609_t4 registered
 - WS-C commit 8197ca5e (D18b): a failed slot receipt without batch_id is vouched when the batch receipt's failed_shots
   has an exact item (request_id + batch_id; items without their own batch_id inherit the receipt's top-level one) and the
