@@ -19,6 +19,10 @@ EXPOSURE_FLOOR_NIGHT_Y = 75.0
 EXPOSURE_FLOOR_DAY_Y = 95.0
 # A clip or master whose mean Y is below this gets an EXPOSURE_LOW warning.
 EXPOSURE_LOW_Y = 60.0
+# Keyframe still whose mean Y (same measure, limited range) is below this gets KF_EXPOSURE_LOW: calibrated read-only on
+# 311 keyframe/take pairs (farmer25 + p1_farmer_v2): take_Y = 0.94 * kf_Y + 0.12 (r = 0.979), so a still at 63.7 gives
+# takes at EXPOSURE_LOW_Y; 64 catches ~96 % of the takes that land below 60 at ~92 % precision.
+KF_EXPOSURE_LOW_Y = 64.0
 # Upper bound of the mid-tone gamma lift (beyond this the picture goes grey/noisy instead of brighter).
 EXPOSURE_MAX_GAMMA = 2.2
 # Blacks below this normalised level are left (almost) untouched by the lift.
@@ -175,12 +179,13 @@ def exposure_warning(
     scope: str,
     ident: str,
     threshold: float = EXPOSURE_LOW_Y,
+    code: str = "EXPOSURE_LOW",
 ) -> Optional[Dict[str, Any]]:
     """EXPOSURE_LOW warning dict when `mean_y` (limited range) is below `threshold`, else None."""
     if mean_y is None or mean_y >= threshold:
         return None
     return {
-        "code": "EXPOSURE_LOW",
+        "code": code,
         "scope": scope,
         "id": ident,
         "mean_y": round(float(mean_y), 1),

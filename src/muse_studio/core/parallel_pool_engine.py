@@ -1052,12 +1052,14 @@ class ParallelPoolEngine:
                     for res in scene_results:
                         for kf_id, kinfo in res.get("keyframes", {}).items():
                             src_p = Path(kinfo["path"])
-                            ok, errs, _ = KeyframeComposer.verify_keyframe_image(src_p)
+                            ok, errs, kfm = KeyframeComposer.verify_keyframe_image(src_p)
                             if ok:
                                 dest_p = dirs["keyframes"] / f"{kf_id}.png"
                                 write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                                 kf_index[kf_id] = str(dest_p)
                                 report["keyframes_generated"].append(str(dest_p))
+                                for w in kfm.get("warnings", []):    # KF_EXPOSURE_LOW: a warning, the still is kept
+                                    report.setdefault("warnings", []).append({**w, "id": kf_id})
                             else:
                                 report["rejected"].append({"id": kf_id, "errors": errs})
                     _write_json_atomic(kf_index_path, kf_index)
