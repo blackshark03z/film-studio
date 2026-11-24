@@ -32,7 +32,7 @@ from typing import Any, Iterator
 
 from film_studio.paths import require_test_owned
 from film_studio.runtime import layout as runtime_layout, runtime_root
-from film_pipeline.agentic.broker import DEFAULT_SLOTS, JOB_KINDS
+from film_pipeline.agentic.broker import DEFAULT_SLOTS, JOB_KINDS, is_parallel_take
 from film_pipeline.production.halt import state_dir
 from film_pipeline.production.runtime import atomic_json, atomic_text, link_or_copy
 
@@ -530,6 +530,9 @@ def _identity_refusal(conn: sqlite3.Connection, film_id: str, job_key: str, slot
                                                                     slot["shot_version"])).fetchall()
     for row in rows:
         if row["state"] not in NON_BLOCKING_CHILD_STATES:
+            if is_parallel_take(slot["child_key"]) and is_parallel_take(row["child_key"]) \
+                    and int(row["take_index"]) != int(slot["take_index"]):
+                continue   # D25: another take of this version made side by side; both opted in, distinct take index
             return ("SHOT_VERSION_BUSY", f"{slot['shot_id']} v{slot['shot_version']} has an unresolved child "
                                          f"({row['state']}) in job {row['job_dir']}")
     same = [r for r in rows if int(r["take_index"]) == slot["take_index"]]
