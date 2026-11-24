@@ -1,3 +1,21 @@
+# 2026-11-25 01:10 — 3 quarantined Muse leases released; defects D26 (slot order) + D27 (mixed late result) to WS-C
+- m6 vid2_b (L-…acc_39d43480-2, job 9c4306560e29) and m9 vid8_a (L-…acc_c336dd85-22, d81bf42568e5): every child
+  receipt status=failed (HTTP 502/503 at generate_video), unconfirmed_submissions RESOLVED FAILED_TERMINAL, no MP4 ->
+  `studio broker settle --spent 0` with that evidence as note -> RELEASED.
+- m5 vid6_a (L-…acc_aecf92e2-38, a47efd8404c3, SUBMITTED_NO_RESULT): `pool_runner recover-result --discover` (read-only)
+  RECOVERED the result zip: S502/S509 RESULT, S602/S604/S605/S609 FAILED_TERMINAL 502/503. Intake
+  `--reconcile-late-result` refused the mixed batch (D27) -> per-child broker settle (S502/S509 1.0, rest 0) -> RELEASED.
+  The two clips stay unregistered in the jobs DB (verified_clips/S502.mp4, S509.mp4); farmer25 runs face gate + QC on
+  them as extra candidates. All three jobs stay AMBIGUOUS in the jobs DB (leases closed; do not re-intake).
+- D26 root cause of the false REQUEST_MODIFIED_OR_MISSING: lane_intake compares request slot order with
+  `JobStore.children()` ORDER BY slot_id -> any unsorted batch is held AMBIGUOUS (hit: the 2 farmer25 jobs + one
+  p1_farmer_demo stills batch with 4 good results). Workaround until fixed: build batches with sorted slot ids.
+- Broker has 9 Muse accounts ACTIVE (m5-m9, 3 labelled p1, acc_7e5b5970); farmer25 executor saw 5 (label filter).
+  Told it to plan the next round across all 9, 2 takes/shot in one round.
+- WS-B HEAD 226b39c0 (Codex r1-r5 fixed, 198 passed, r6 residual = WARN-over-silent, accepted). Merge gate: farmer25 key
+  diff main vs branch (asked). WS-C re-briefed: branch claude/ws-c-custody off 6af25db9, D26, D27, D14, D25, D20, D18,
+  D13, D21.
+
 # 2026-11-25 00:50 — overnight: all executors hit the 5-hour usage limit (reset 02:20 local)
 - WS-A (local_2baa0737), WS-B (local_9da50036), lane/WS-C (local_6f9bb13c), farmer25 (local_3967834f) stopped on the
   plan limit. Coordinator resumes all four at ~02:22 with: WS-B fix Codex r1 (4 High/2 Medium), WS-C on a new branch
