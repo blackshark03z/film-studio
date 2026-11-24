@@ -147,6 +147,25 @@ _UNLOCKED_FORMS = [
 ]
 
 
+def _inside_lock_block(lines, line_no):
+    """True when the nearest enclosing statement (first earlier non-blank line with less indentation) of line `line_no`
+    is a `with film_ledger_lock(...)` block, walking out through nested if/try/for/while blocks; any other enclosing
+    statement (a def, another with) means the write is not under the lock."""
+    indent = len(lines[line_no]) - len(lines[line_no].lstrip())
+    for prev in reversed(lines[:line_no]):
+        if not prev.strip():
+            continue
+        prev_indent = len(prev) - len(prev.lstrip())
+        if prev_indent < indent:
+            if "film_ledger_lock(" in prev:
+                return True
+            if prev.lstrip().startswith(("if ", "else", "elif ", "try", "except", "finally", "for ", "while ")):
+                indent = prev_indent   # a nested block inside the lock: keep walking out
+                continue
+            return False
+    return False
+
+
 def test_no_design_writer_is_left_unlocked():
     offenders = []
     for path in [*CORE.glob("*.py"), SRC / "app.py", SRC / "cli.py"]:
@@ -155,7 +174,7 @@ def test_no_design_writer_is_left_unlocked():
             for m in re.finditer(pattern, text):
                 line_no = text.count(chr(10), 0, m.start())
                 lines = text.splitlines()
-                if "film_ledger_lock(" in lines[line_no - 1]:  # the write sits directly inside the lock's with-block
+                if _inside_lock_block(lines, line_no):  # the write sits inside the lock's with-block
                     continue
                 offenders.append(f"{path.name}:{line_no + 1}: {why}")
     assert not offenders, offenders
