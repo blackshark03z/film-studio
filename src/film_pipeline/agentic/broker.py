@@ -1005,6 +1005,8 @@ class Broker:
     def _batch_refusal(req: AdmitRequest) -> str:
         if not req.lease_key.strip():
             return "the lease key is empty"
+        if req.lease_key != req.lease_key.strip():
+            return "the lease key has leading or trailing whitespace (keys are compared exactly: it is refused, never trimmed)"
         if not req.children:
             return "a batch needs at least one child"
         if req.job_kind not in JOB_KINDS:
@@ -1012,6 +1014,8 @@ class Broker:
         keys = [c.child_key for c in req.children]
         if len(set(keys)) != len(keys) or not all(k.strip() for k in keys):
             return "child keys must be unique and non-empty"
+        if any(k != k.strip() for k in keys):
+            return "a child key has leading or trailing whitespace (keys are compared exactly: it is refused, never trimmed)"
         if not all(c.take_id.strip() and c.shot_key.strip() for c in req.children):
             return "every child names its take id and its shot version (shot_key); neither may be omitted"
         if not (req.film_key or req.film_id).strip():
@@ -1264,6 +1268,8 @@ class Broker:
         keys = [child_key] if child_key is not None else list(child_keys or [])
         if not keys or not all(isinstance(k, str) and k.strip() for k in keys) or len(set(keys)) != len(keys):
             raise ValueError("the pre-Enter check needs one or more distinct, non-empty child keys")
+        if any(k != k.strip() for k in keys) or lease_key != lease_key.strip():
+            raise ValueError("a lease or child key with leading or trailing whitespace is refused (keys are exact)")
         incarnation = (incarnation or "").strip()
         ts = float(time.time() if now is None else now)
 
@@ -1385,6 +1391,8 @@ class Broker:
         evidence = (evidence or "").strip()
         if len(evidence) < 3:
             raise ValueError("settle_not_sent needs the evidence (at least 3 characters)")
+        if child_key != child_key.strip() or (lease_key or "") != (lease_key or "").strip():
+            raise ValueError("a lease or child key with leading or trailing whitespace is refused (keys are exact)")
         ts = float(time.time() if now is None else now)
         with closing(self._connect()) as conn, self._tx(conn):
             q = ("SELECT c.* FROM lease_children c JOIN leases l ON l.lease_key = c.lease_key AND "
@@ -1422,6 +1430,66 @@ class Broker:
             state = conn.execute("SELECT state FROM leases WHERE lease_key = ?", (lease["lease_key"],)).fetchone()[0]
             return {"ok": True, "code": "", "reason": "", **base, "outcome": "NOT_SENT", "fenced": True,
                     "changed": True, "lease_state": state}
+
+    def settle_never_started(self, lease_key: str, children: list[dict[str, str]], *, film_key: str, evidence: str,
+                             now: float | None = None) -> dict[str, Any]:
+        """Close a batch that provably never reached the broker (no lease, no child row: the job was prepared but the
+        lane never acquired or started) as terminal NOT_SENT and FENCE it, in ONE transaction: a RELEASED lease row and
+        one final NOT_SENT ``lease_children`` row per child (``child_key``, ``take_id``, ``shot_key``). A later admission
+        naming any of these children is then ``CHILD_FENCED`` / ``TAKE_REUSED`` and a check finds no live lease: nothing
+        is sendable under them (the same fence ``settle_not_sent`` gives a PREPARING child). Re-verified under the
+        write lock: a live lease, or a child row under this lease or this ``film_key`` + child key that is not exactly
+        this settlement, refuses (``CHILD_EXISTS`` / ``LEASE_LIVE``) and nothing changes; an exact replay is an
+        idempotent success (``changed`` False) only when the lease and every row belong to this ``film_key``
+        (another film's rows of the same names are ``CHILD_EXISTS``). Audited (``child_audit``)."""
+        evidence = (evidence or "").strip()
+        if len(evidence) < 3:
+            raise ValueError("settle_never_started needs the evidence (at least 3 characters)")
+        keys = [str(c["child_key"]) for c in children]
+        if not lease_key.strip() or not film_key.strip() or not keys or len(set(keys)) != len(keys)                 or not all(k.strip() for k in keys):
+            raise ValueError("settle_never_started needs a lease key, a film key and distinct child keys")
+        if lease_key != lease_key.strip() or any(k != k.strip() for k in keys):
+            raise ValueError("a lease or child key with leading or trailing whitespace is refused (keys are exact)")
+        ts = float(time.time() if now is None else now)
+        base = {"lease_key": lease_key, "children": keys}
+        with closing(self._connect()) as conn, self._tx(conn):
+            lease = conn.execute("SELECT * FROM leases WHERE lease_key = ?", (lease_key,)).fetchone()
+            if lease is not None and lease["state"] != "RELEASED":
+                return {"ok": False, "code": "LEASE_LIVE", "reason": f"lease {lease_key} is {lease['state']}: it is not "
+                        f"'never started'", **base}
+            if lease is not None and (lease["film_key"] or "") != film_key:   # another film's lease of the same name
+                return {"ok": False, "code": "CHILD_EXISTS", "reason": f"lease {lease_key} belongs to another film "
+                        f"({lease['film_key'] or 'none'}), not {film_key}", **base}
+            marks = ",".join("?" for _ in keys)
+            rows = conn.execute(f"SELECT * FROM lease_children WHERE lease_key = ? OR (film_key = ? AND child_key IN "
+                                f"({marks}))", (lease_key, film_key, *keys)).fetchall()
+            if rows:
+                same = {r["child_key"] for r in rows if r["lease_key"] == lease_key and r["final"]
+                        and r["outcome"] == "NOT_SENT" and (r["film_key"] or "") == film_key}
+                if len(rows) == len(keys) and same == set(keys):
+                    return {"ok": True, "code": "", "reason": "already NOT_SENT", **base, "fenced": True,
+                            "changed": False}
+                return {"ok": False, "code": "CHILD_EXISTS", "reason": "the broker already holds a child row of this "
+                        f"batch ({rows[0]['child_key']} of {rows[0]['lease_key']}): it is not 'never started'", **base}
+            if lease is None:
+                token = uuid.uuid4().hex
+                conn.execute("INSERT INTO leases (lease_key, film_id, generation_id, shot_version, account_id, "
+                             "lease_token, leased_at, state, settled_credits, holder, note, film_key) VALUES (?, ?, ?, 1, "
+                             "'', ?, ?, 'RELEASED', 0.0, '', ?, ?)",
+                             (lease_key, film_key.partition("@")[0], lease_key, token, ts,
+                              f"NEVER_STARTED: {evidence}"[:300], film_key))
+            else:
+                token = lease["lease_token"]
+            note = f"SETTLED_NEVER_STARTED: {evidence}"[:300]
+            at = _iso_now()
+            for c in children:
+                conn.execute("INSERT INTO lease_children (lease_key, lease_token, child_key, take_id, shot_key, "
+                             "film_key, phase, outcome, final, spent, note, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'DONE', "
+                             "'NOT_SENT', 1, 0.0, ?, ?)", (lease_key, token, str(c["child_key"]),
+                                                           str(c.get("take_id") or ""), str(c.get("shot_key") or ""),
+                                                           film_key, note, at))
+                self._audit(conn, lease_key, str(c["child_key"]), "SETTLE_NEVER_STARTED", reason=evidence)
+            return {"ok": True, "code": "", "reason": "", **base, "fenced": True, "changed": True}
 
     # ---- the allocator claim --------------------------------------------------------------------------------------
     def _db_identity(self) -> str:

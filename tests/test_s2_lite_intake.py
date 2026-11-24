@@ -1422,3 +1422,664 @@ def test_post_commit_refuses_to_close_a_preparing_child_without_reconcile_eviden
     assert "BROKER_SETTLE_FAILED" in alarm_codes(w)
     assert w.store.find_job(jk)["broker_settled"] == 0
 
+
+
+# ---- quota-out / NOT_SENT_PROVEN before the Enter: the PREPARING child is settled NOT_SENT, not held --------------------
+_QUOTA_GATE = {"consulted": False, "check_ok": False, "enter_issued": False, "refusal": None, "marks": []}
+
+
+def _quota_world(tmp_path, *, n=1, status="PENDING_SEND", lane_extra=None, custodies=None):
+    """What a lane leaves after a quota-out before the Enter: every broker child still PREPARING (the lane never took the
+    pre-Enter check), a NOT_SENT_PROVEN lane result, a PENDING_SEND film-ledger attempt per slot, no file at all."""
+    w = make_world(tmp_path, n=n)
+    w.write_ledger([w.attempt(i, status) for i in range(n)])
+    kids = [w.lane_child(i, (custodies or {}).get(i, "NOT_SENT_PROVEN"), reason="QUOTAEXCEEDEDEXCEPTION")
+            for i in range(n)]
+    w.write_lane_result(kids, **{"status": "FAILED", "simulate": False, "broker": dict(_QUOTA_GATE),
+                                 **(lane_extra or {})})
+    return w
+
+
+def _lease_state(w):
+    import sqlite3
+    with sqlite3.connect(w.broker.db_path) as conn:
+        return conn.execute("SELECT state FROM leases WHERE lease_key = ?", (w.lease_key,)).fetchone()[0]
+
+
+def _cooldown(w):
+    import sqlite3
+    with sqlite3.connect(w.broker.db_path) as conn:
+        return conn.execute("SELECT cooldown_until FROM accounts WHERE account_id = 'acc_1'").fetchone()[0]
+
+
+def _quota_parked_until(w):
+    import sqlite3
+    with sqlite3.connect(w.broker.db_path) as conn:
+        return conn.execute("SELECT quota_out_until FROM accounts WHERE account_id = 'acc_1'").fetchone()[0] or 0.0
+
+
+def test_a_quota_out_before_the_enter_settles_not_sent_releases_the_lease_and_frees_the_shot_version(tmp_path):
+    import copy
+
+    from film_pipeline.agentic import lane_jobs as LJ
+    w = _quota_world(tmp_path, n=1)
+    w.broker.cooldown_s = 60.0                       # a NOT_SENT settle must set no cooldown whatever the default is
+    spec = _new_wave_spec(w)
+    assert LJ.prepare_job(copy.deepcopy(spec), store=w.store)["code"] == "SHOT_VERSION_BUSY"
+    out = intake(w)
+    assert out["state"] == "NOT_SENT", out
+    assert states(w) == {"shot_01": ("NOT_SENT", LI.LANE_NOT_SENT_SETTLED)}
+    row = w.child_row(0)
+    assert row["final"] == 1 and row["outcome"] == "NOT_SENT" and row["phase"] == "DONE", row
+    a = attempt_of(w, 0)
+    assert (a["status"], a["reason"], a["fenced"]) == ("RESOLVED", "NOT_SENT", True)
+    assert _lease_state(w) == "RELEASED" and _cooldown(w) == 0
+    assert take_files(w) == [] and list_takes(w.film) == []
+    # the same shot version is free again for the next send of the same take (the usual rebind), nothing is burned
+    assert LJ.prepare_job(copy.deepcopy(spec), store=w.store)["code"] == "TAKE_IDENTITY_EXISTS"
+    spec["slots"][0]["rebind_of"] = {"batch_id": w.job["job_dir"], "request_id": w.slot(0)["request_id"]}
+    assert LJ.prepare_job(spec, store=w.store)["ok"]
+
+
+def test_a_two_slot_quota_out_settles_both_children(tmp_path):
+    w = _quota_world(tmp_path, n=2)
+    out = intake(w)
+    assert out["state"] == "NOT_SENT", out
+    assert set(states(w).values()) == {("NOT_SENT", LI.LANE_NOT_SENT_SETTLED)}
+    assert all(w.child_row(i)["final"] == 1 and w.child_row(i)["outcome"] == "NOT_SENT" for i in (0, 1))
+    assert _lease_state(w) == "RELEASED"
+
+
+def test_a_quota_out_exit_code_8_still_parks_the_account_after_the_settle(tmp_path):
+    w = _quota_world(tmp_path)
+    out = intake(w, lane_exit_code=LI.LANE_EXIT_QUOTA_OUT)
+    assert out["state"] == "NOT_SENT" and w.child_row(0)["outcome"] == "NOT_SENT"
+    assert _lease_state(w) == "RELEASED" and _cooldown(w) == 0
+    assert _quota_parked_until(w) > 0                              # the quota backoff is the quota-out's, not the settle's
+
+
+def test_the_ledger_attempt_may_already_be_resolved_not_sent(tmp_path):
+    w = _quota_world(tmp_path)
+    w.write_ledger([w.attempt(0, "RESOLVED", reason="NOT_SENT")])
+    assert intake(w)["state"] == "NOT_SENT" and w.child_row(0)["outcome"] == "NOT_SENT"
+
+
+def _dispatch_receipt(w):
+    (w.batch_dir() / "dispatch_receipt.json").write_text(json.dumps({"chat_url": "https://example.invalid/c/1"}),
+                                                          encoding="utf-8")
+
+
+def _job_ledger(w, status, reason=""):
+    s = w.slot(0)
+    (w.job_dir / "unconfirmed_submissions.json").write_text(json.dumps({"entries": [
+        {"shot_id": s["shot_id"], "slot_id": s["slot_id"], "batch_id": w.request["batch_id"], "status": status,
+         "reason": reason}]}), encoding="utf-8")
+
+
+def _break(w, what):
+    kid = w.lane_child(0, "NOT_SENT_PROVEN")
+    if what == "dispatch_receipt":
+        _dispatch_receipt(w)
+    elif what == "clip":
+        w.write_clip(0)
+    elif what == "slot_receipt":
+        w.write_clip(0)
+        w.write_receipt(0)
+    elif what == "batch_receipt":
+        (w.batch_dir() / "batch_receipt.json").write_text(json.dumps({"shots": []}), encoding="utf-8")
+    elif what == "unknown_file":
+        (w.batch_dir() / "stray.mp4").write_bytes(b"x" * 100)
+    elif what == "job_ledger_pending":
+        _job_ledger(w, "PENDING_SEND")
+    elif what == "job_ledger_unconfirmed":
+        _job_ledger(w, "UNCONFIRMED", "TimeoutError")
+    elif what == "job_ledger_unreadable":
+        (w.job_dir / "unconfirmed_submissions.json").write_text("{not json", encoding="utf-8")
+    elif what == "late_result":
+        w.write_lane_result([kid], status="FAILED", simulate=False, broker=dict(_QUOTA_GATE),
+                            late_result={"result_zip": "r.zip", "result_zip_sha256": "0" * 64})
+    elif what == "gate_enter_issued":
+        w.write_lane_result([kid], status="FAILED", simulate=False,
+                            broker={**_QUOTA_GATE, "consulted": True, "check_ok": True, "enter_issued": True})
+    elif what == "gate_check_ok":
+        w.write_lane_result([kid], status="FAILED", simulate=False,
+                            broker={**_QUOTA_GATE, "consulted": True, "check_ok": True})
+    elif what == "gate_malformed":
+        w.write_lane_result([kid], status="FAILED", simulate=False, broker="ok")
+    elif what == "attempt_unconfirmed":
+        w.write_ledger([w.attempt(0, "UNCONFIRMED")])
+    elif what == "attempt_missing":
+        w.write_ledger([])
+    elif what == "ineligible_mark":
+        w.write_lane_result([w.lane_child(0, "NOT_SENT_PROVEN", ineligible_reason="DESIGN_CHANGED")], status="FAILED",
+                            simulate=False, broker=dict(_QUOTA_GATE))
+    else:
+        raise AssertionError(what)
+
+
+SEND_EVIDENCE = ["dispatch_receipt", "clip", "slot_receipt", "batch_receipt", "unknown_file", "job_ledger_pending",
+                 "job_ledger_unconfirmed", "job_ledger_unreadable", "late_result", "gate_enter_issued", "gate_check_ok",
+                 "gate_malformed", "attempt_unconfirmed", "attempt_missing", "ineligible_mark"]
+
+
+@pytest.mark.parametrize("what", SEND_EVIDENCE)
+def test_any_trace_of_a_possible_send_keeps_a_preparing_child_held(tmp_path, what):
+    w = _quota_world(tmp_path)
+    _break(w, what)
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert states(w)["shot_01"][0] == "AMBIGUOUS" and states(w)["shot_01"][1] != LI.LANE_NOT_SENT_SETTLED
+    row = w.child_row(0)
+    assert row["final"] == 0 and row["phase"] == "PREPARING"        # nothing settled, the lease stays ACTIVE
+    assert _lease_state(w) == "ACTIVE" and _audit_rows(w, "SETTLE_NOT_SENT") == []
+
+
+def test_a_batch_with_one_slot_that_is_not_proven_unsent_is_held_whole(tmp_path):
+    w = _quota_world(tmp_path, n=2, custodies={1: "AMBIGUOUS"})
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS"
+    assert all(w.child_row(i)["final"] == 0 for i in (0, 1)) and _audit_rows(w, "SETTLE_NOT_SENT") == []
+
+
+def test_a_child_that_passed_the_pre_enter_check_is_never_settled_by_a_lane_claim(tmp_path):
+    w = _quota_world(tmp_path)
+    assert w.check(0)["go"]                                          # SUBMITTING: possibly sent
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS" and w.child_row(0)["final"] == 0 and w.child_row(0)["outcome"] != "NOT_SENT"
+
+
+def test_without_settle_unsent_the_proven_child_is_held_not_settled(tmp_path):
+    w = _quota_world(tmp_path)
+    intake(w, settle_unsent=False)
+    assert states(w)["shot_01"][1] == "LANE_NOT_SENT_NOT_SETTLED" and w.child_row(0)["final"] == 0
+
+
+def test_a_broker_that_refuses_the_settle_holds_the_child(tmp_path, monkeypatch):
+    from film_pipeline.agentic import broker_api
+    w = _quota_world(tmp_path)
+    monkeypatch.setattr(broker_api, "settle_not_sent", lambda *a, **k: {"ok": False, "code": "CHILD_PAST_ENTER"})
+    intake(w)
+    assert states(w)["shot_01"][1] == "SETTLE_NOT_SENT_REFUSED" and w.child_row(0)["final"] == 0
+
+
+# ---- the audited reconcile settles the held ones (jobs an older intake already parked AMBIGUOUS) -----------------------
+def _held_quota_world(tmp_path, *, n=1, lane_extra=None):
+    """A job an older intake parked AMBIGUOUS / CHILD_PREPARING_WITH_EVIDENCE: a dispatch receipt made the first intake
+    hold it; the receipt is removed afterwards (the batch is confirmed never sent)."""
+    w = _quota_world(tmp_path, n=n, lane_extra=lane_extra)
+    _dispatch_receipt(w)
+    first = intake(w)
+    assert first["state"] == "AMBIGUOUS", first
+    assert {r for _s, r in states(w).values()} == {"CHILD_PREPARING_WITH_EVIDENCE"}
+    (w.batch_dir() / "dispatch_receipt.json").unlink()
+    return w
+
+
+def test_reconcile_settles_a_held_not_sent_proven_job_not_sent_and_frees_the_lease(tmp_path):
+    w = _held_quota_world(tmp_path, n=2)
+    out = intake(w, reconcile_prepared=True)
+    assert out["ok"] and out["state"] == "NOT_SENT", out
+    assert set(states(w).values()) == {("NOT_SENT", LI.LANE_NOT_SENT_SETTLED)}
+    assert all(w.child_row(i)["final"] == 1 and w.child_row(i)["outcome"] == "NOT_SENT" for i in (0, 1))
+    assert _lease_state(w) == "RELEASED" and len(_audit_rows(w, "SETTLE_NOT_SENT")) == 2
+    assert take_files(w) == [] and attempt_of(w, 0)["reason"] == "NOT_SENT"
+    assert kinds(w).count("RECONCILE_REOPEN") == 2
+
+
+def test_reconcile_still_refuses_a_not_sent_claim_with_a_trace_of_a_send(tmp_path):
+    w = _held_quota_world(tmp_path, n=2)
+    _dispatch_receipt(w)                                            # the receipt is still there: not proven
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert "dispatch_receipt.json" in out["reason"], out
+    assert _frozen(w) == before and _lease_state(w) == "ACTIVE" and _audit_rows(w, "SETTLE_NOT_SENT") == []
+
+
+def test_reconcile_refuses_a_mixed_job_and_settles_nothing(tmp_path):
+    w = make_world(tmp_path, n=2)
+    w.write_ledger([w.attempt(0, "PENDING_SEND"), w.good_slot(1, "PENDING_SEND")])
+    w.write_lane_result([w.lane_child(0, "NOT_SENT_PROVEN"), w.lane_child(1)], simulate=False)
+    assert intake(w)["state"] == "AMBIGUOUS"
+    before = _frozen(w)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert _frozen(w) == before and all(w.child_row(i)["final"] == 0 for i in (0, 1))
+    assert _audit_rows(w, "SETTLE_NOT_SENT") == [] and _lease_state(w) == "ACTIVE"
+
+
+def test_reconcile_refuses_a_not_sent_claim_on_a_simulated_run(tmp_path):
+    w = _held_quota_world(tmp_path, lane_extra={"simulate": True})
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE", out
+    assert w.child_row(0)["final"] == 0 and _lease_state(w) == "ACTIVE"
+
+
+def test_reconcile_finishes_a_job_whose_child_the_broker_already_closed_not_sent(tmp_path):
+    w = _held_quota_world(tmp_path)
+    assert w.settle_not_sent(0)["ok"]                                # the manual `broker settle-not-sent` of the old days
+    out = intake(w, reconcile_prepared=True)
+    assert out["ok"] and out["state"] == "NOT_SENT", out
+    assert states(w)["shot_01"] == ("NOT_SENT", "BROKER_COMMITTED_NOT_SENT")
+
+
+# ---- ADMITTED but never acquired: no lease, nothing sent ----------------------------------------------------------------
+def _ghost_broker(tmp_path):
+    from s2_lite_support import Broker, NO_CAPS
+    return Broker(tmp_path / "empty.sqlite3", min_reserve_credits=0.0, cooldown_s=0.0, require_owner=False, **NO_CAPS)
+
+
+def test_an_admitted_job_that_never_acquired_a_lease_settles_not_sent_under_the_reconcile(tmp_path):
+    import copy
+
+    from film_pipeline.agentic import lane_jobs as LJ
+    w = make_world(tmp_path, n=1)
+    ghost = _ghost_broker(tmp_path)                                  # a broker that never saw this job's lease key
+    spec = _new_wave_spec(w)
+    assert LJ.prepare_job(copy.deepcopy(spec), store=w.store)["code"] == "SHOT_VERSION_BUSY"   # the stale ADMITTED row
+    out = intake(w, broker_db=ghost.db_path, reconcile_prepared=True)
+    assert out["ok"] and out["state"] == "NOT_SENT", out
+    assert states(w) == {"shot_01": ("NOT_SENT", LI.ADMITTED_NEVER_ACQUIRED)}
+    assert LI.ADMITTED_NEVER_ACQUIRED in alarm_codes(w)
+    assert w.child_row(0)["final"] == 0                              # the real broker (other db) was never touched
+    assert LJ.prepare_job(copy.deepcopy(spec), store=w.store)["code"] == "TAKE_IDENTITY_EXISTS"
+    spec["slots"][0]["rebind_of"] = {"batch_id": w.job["job_dir"], "request_id": w.slot(0)["request_id"]}
+    assert LJ.prepare_job(spec, store=w.store)["ok"]
+
+
+@pytest.mark.parametrize("what", ["lease_exists", "clip", "dispatch_receipt", "job_ledger", "film_attempt", "lane_result"])
+def test_an_admitted_job_with_any_sign_of_a_run_is_not_settled_as_never_acquired(tmp_path, what):
+    w = make_world(tmp_path, n=1)
+    broker_db = w.broker.db_path if what == "lease_exists" else _ghost_broker(tmp_path).db_path
+    if what == "clip":
+        w.write_clip(0)
+    elif what == "dispatch_receipt":
+        _dispatch_receipt(w)
+    elif what == "job_ledger":
+        _job_ledger(w, "PENDING_SEND")
+    elif what == "film_attempt":
+        w.write_ledger([w.attempt(0, "PENDING_SEND")])
+    elif what == "lane_result":
+        w.write_lane_result([w.lane_child(0, "NOT_SENT_PROVEN")], simulate=False)
+    out = intake(w, broker_db=broker_db, reconcile_prepared=True)
+    assert not (out["ok"] and out["state"] == "NOT_SENT" and states(w)["shot_01"][1] == LI.ADMITTED_NEVER_ACQUIRED), out
+    assert states(w)["shot_01"][1] != LI.ADMITTED_NEVER_ACQUIRED
+
+
+# ---- the three never-started shapes (real stale rows: QUEUED + empty dir, ADMITTED + only batch_request.json, AMBIGUOUS
+#      BROKER_CHILD_MISSING): the broker has no child row, the dir holds no lane output -> NOT_SENT, shot version free ----
+def _never_started_world(tmp_path, shape, n=2):
+    w = make_world(tmp_path, n=n)
+    ghost = _ghost_broker(tmp_path)                                  # a broker that has no row for this job
+    if shape == "queued":
+        (w.job_dir / "batch_request.json").unlink()
+        with w.store.transaction() as conn:
+            conn.execute("UPDATE jobs SET state = 'QUEUED' WHERE job_key = ?", (w.job["job_key"],))
+        assert list(w.job_dir.iterdir()) == []
+    elif shape == "ambiguous":
+        first = intake(w, broker_db=ghost.db_path)                   # what the real `lane intake` did to ab_b1
+        assert first["state"] == "AMBIGUOUS", first
+        assert {r for _s, r in states(w).values()} == {"BROKER_CHILD_MISSING"}, states(w)
+    else:
+        assert shape == "admitted" and [p.name for p in w.job_dir.iterdir()] == ["batch_request.json"]
+    return w, ghost.db_path
+
+
+@pytest.mark.parametrize("shape", ["queued", "admitted", "ambiguous"])
+def test_a_job_that_never_started_closes_not_sent_and_frees_the_shot_version(tmp_path, shape):
+    import copy
+
+    from film_pipeline.agentic import lane_jobs as LJ
+    w, db = _never_started_world(tmp_path, shape)
+    spec = _new_wave_spec(w)
+    assert LJ.prepare_job(copy.deepcopy(spec), store=w.store)["code"] == "SHOT_VERSION_BUSY"
+    out = intake(w, broker_db=db, reconcile_prepared=True)
+    assert out["ok"] and out["state"] == "NOT_SENT", out
+    assert set(states(w).values()) == {("NOT_SENT", LI.ADMITTED_NEVER_ACQUIRED)}
+    assert LI.ADMITTED_NEVER_ACQUIRED in alarm_codes(w)
+    assert w.film.joinpath("takes").exists() is False or take_files(w) == []
+    assert w.child_row(0)["final"] == 0 and _lease_state(w) == "ACTIVE"      # the other (real) broker is untouched
+    assert LJ.prepare_job(copy.deepcopy(spec), store=w.store)["code"] == "TAKE_IDENTITY_EXISTS"
+    spec["slots"][0]["rebind_of"] = {"batch_id": w.job["job_dir"], "request_id": w.slot(0)["request_id"]}
+    assert LJ.prepare_job(spec, store=w.store)["ok"]
+    again = intake(w, broker_db=db, reconcile_prepared=True)          # decided: nothing to reconcile twice
+    assert not again["ok"] or again["changed"] is False
+
+
+@pytest.mark.parametrize("shape", ["queued", "admitted", "ambiguous"])
+@pytest.mark.parametrize("what", ["lane_result", "clip", "dispatch_receipt", "job_log", "film_attempt", "broker_child"])
+def test_a_job_with_any_footprint_is_never_closed_as_never_started(tmp_path, shape, what):
+    w, db = _never_started_world(tmp_path, shape, n=1)
+    if what == "lane_result":
+        w.write_lane_result([w.lane_child(0, "NOT_SENT_PROVEN")], simulate=False)
+    elif what == "clip":
+        w.write_clip(0)
+    elif what == "dispatch_receipt":
+        _dispatch_receipt(w)
+    elif what == "job_log":
+        (w.job_dir / "lane.log").write_text("started", encoding="utf-8")
+    elif what == "film_attempt":
+        w.write_ledger([w.attempt(0, "PENDING_SEND")])
+    else:
+        db = w.broker.db_path                                         # the broker does hold this job's child
+    out = intake(w, broker_db=db, reconcile_prepared=True)
+    assert LI.ADMITTED_NEVER_ACQUIRED not in {r for _s, r in states(w).values()}
+    assert all(st != "NOT_SENT" for st, _r in states(w).values())
+    assert not (out["ok"] and out.get("state") == "NOT_SENT"), out
+    if shape in ("queued", "ambiguous"):
+        assert not out["ok"] and out["code"] == "RECONCILE_REFUSED" and "never started" in out["reason"], out
+
+
+def test_a_reconcile_of_a_live_active_lease_without_children_is_refused(tmp_path):
+    w, db = _never_started_world(tmp_path, "admitted", n=1)
+    import sqlite3
+    with sqlite3.connect(db) as conn:                                 # an ACTIVE lease row with no child: not provably idle
+        conn.execute("INSERT INTO leases (lease_key, film_id, generation_id, account_id, leased_at, state) "
+                     "VALUES (?, 'f1', 'g', 'acc_1', 0, 'ACTIVE')", (w.lease_key,))
+    out = intake(w, broker_db=db, reconcile_prepared=True)
+    assert not (out["ok"] and out.get("state") == "NOT_SENT"), out
+    assert {s for s, _r in states(w).values()} == {"PENDING"}
+
+
+def test_a_normal_intake_never_closes_a_never_started_job(tmp_path):
+    w, db = _never_started_world(tmp_path, "admitted", n=1)
+    out = intake(w, broker_db=db)
+    assert out["state"] != "NOT_SENT" and LI.ADMITTED_NEVER_ACQUIRED not in {r for _s, r in states(w).values()}
+
+
+# ---- Codex round 1: the never-started close is fenced in the broker; the inline settle needs the whole batch ------------
+def _never_started_reconciled(tmp_path, shape="admitted", n=2):
+    w, db = _never_started_world(tmp_path, shape, n=n)
+    out = intake(w, broker_db=db, reconcile_prepared=True)
+    assert out["ok"] and out["state"] == "NOT_SENT", out
+    return w, db
+
+
+@pytest.mark.parametrize("shape", ["queued", "admitted", "ambiguous"])
+def test_a_never_started_close_is_fenced_in_the_broker_so_a_later_acquire_and_check_are_refused(tmp_path, shape):
+    import sqlite3
+
+    from film_pipeline.agentic.broker import Broker
+    w, db = _never_started_reconciled(tmp_path, shape)
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute("SELECT child_key, phase, outcome, final FROM lease_children WHERE lease_key = ? "
+                            "ORDER BY id", (w.lease_key,)).fetchall()
+        lease = conn.execute("SELECT state FROM leases WHERE lease_key = ?", (w.lease_key,)).fetchone()
+        audit = conn.execute("SELECT COUNT(*) FROM child_audit WHERE action = 'SETTLE_NEVER_STARTED'").fetchone()[0]
+    assert rows == [(w.slot(i)["child_key"], "DONE", "NOT_SENT", 1) for i in range(2)], rows
+    assert lease == ("RELEASED",) and audit == 2
+    # the lane (or a retry) tries the same job's children again: acquire is refused, nothing sendable
+    from film_pipeline.production import leases as L
+    from s2_lite_support import AdmitRequest, Child
+    kids = [Child(w.slot(i)["child_key"], 1.0, take_id=f"t_new{i}", shot_key=f"S{i}:v9") for i in range(2)]
+    acq = Broker(db).admit(AdmitRequest(
+        lease_key=w.lease_key, children=kids, unit="muse_requests", provider="muse", film_id=w.job["film_id"],
+        film_key=L.film_scope(w.job["film_id"], Path(w.job["film_root"])), account_id="acc_1", epoch=1, holder="lane"))
+    assert not acq["ok"] and acq["code"] == "CHILD_FENCED", acq
+    try:   # no live lease under the key: the pre-Enter check cannot be granted
+        go = Broker(db).before_enter(w.lease_key, lease_token="x" * 32, child_key=w.slot(0)["child_key"])
+        assert not go["go"], go
+    except (ValueError, KeyError):
+        pass
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM lease_children WHERE phase != 'DONE'").fetchone()[0] == 0
+
+
+def test_a_never_started_close_is_refused_when_the_broker_gained_a_child_before_the_fence(tmp_path):
+    from film_pipeline.agentic import broker_api
+    w, db = _never_started_world(tmp_path, "admitted", n=1)
+    kids = [{"child_key": w.slot(0)["child_key"], "take_id": "", "shot_key": "shot_01:v1"}]
+    first = broker_api.settle_never_started(w.lease_key, kids, "test evidence", film_id=w.job["film_id"],
+                                            film_root=w.job["film_root"], db=db)
+    assert first["ok"] and first["changed"] is True, first
+    again = broker_api.settle_never_started(w.lease_key, kids, "test evidence", film_id=w.job["film_id"],
+                                            film_root=w.job["film_root"], db=db)
+    assert again["ok"] and again["changed"] is False, again                      # an exact replay is idempotent
+    other = broker_api.settle_never_started(w.lease_key, [{**kids[0], "child_key": "other"}], "test evidence",
+                                            film_id=w.job["film_id"], film_root=w.job["film_root"], db=db)
+    assert not other["ok"] and other["code"] == "CHILD_EXISTS", other
+
+
+def test_a_never_started_close_is_refused_when_a_live_lease_appears_in_the_broker(tmp_path):
+    from film_pipeline.agentic import broker_api
+    w, db = _never_started_world(tmp_path, "admitted", n=1)
+    import sqlite3
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO leases (lease_key, film_id, generation_id, account_id, leased_at, state) "
+                     "VALUES (?, 'f1', 'g', 'acc_1', 0, 'ACTIVE')", (w.lease_key,))
+    out = broker_api.settle_never_started(w.lease_key, [{"child_key": "c"}], "test evidence",
+                                          film_id=w.job["film_id"], film_root=w.job["film_root"], db=db)
+    assert not out["ok"] and out["code"] == "LEASE_LIVE", out
+
+
+def test_prepare_job_refuses_a_job_that_is_no_longer_open(tmp_path):
+    import copy
+
+    from film_pipeline.agentic import lane_jobs as LJ
+    w, db = _never_started_reconciled(tmp_path, "admitted", n=1)
+    spec = {"film_root": str(w.film), "muse_film": str(w.muse), "wave_id": "w1", "kind": "video", "account_id": "acc_1",
+            "lease_key": w.lease_key, "epoch": 1, "muse_tag": "muse-v1.0-r15", "quality": "max",
+            "slots": [{"slot_id": "shot_01", "child_key": "c1", "shot_id": "S1", "shot_version": 1, "take_index": 1,
+                       "input_digest": w.slot(0)["input_digest"], "prompt_text": "prompt 1",
+                       "inputs": [{"role": "first_frame", "path": str(w.tmp / "first_frame.png")}]}]}
+    out = LJ.prepare_job(copy.deepcopy(spec), store=w.store)
+    assert not out["ok"] and out["code"] == "JOB_NOT_OPEN", out
+
+
+def test_the_inline_not_sent_settle_waits_for_the_whole_batch(tmp_path):
+    """One child lane-proven unsent, its sibling has a clip on disk (possibly sent): nothing is settled in the broker."""
+    w = _quota_world(tmp_path, n=2)
+    w.write_clip(1)
+    out = intake(w)
+    assert out["state"] == "AMBIGUOUS", out
+    assert all(w.child_row(i)["final"] == 0 and w.child_row(i)["phase"] == "PREPARING" for i in (0, 1))
+    assert _audit_rows(w, "SETTLE_NOT_SENT") == [] and _lease_state(w) == "ACTIVE"
+    assert states(w)["shot_01"] == ("AMBIGUOUS", "LANE_NOT_SENT_NOT_SETTLED"), states(w)   # tentative NOT_SENT demoted
+    assert states(w)["shot_02"][0] == "AMBIGUOUS"
+
+
+def test_the_inline_not_sent_settle_still_settles_a_wholly_proven_batch(tmp_path):
+    w = _quota_world(tmp_path, n=2)
+    out = intake(w)
+    assert out["state"] == "NOT_SENT", out
+    assert all(w.child_row(i)["final"] == 1 for i in (0, 1)) and _lease_state(w) == "RELEASED"
+    assert len(_audit_rows(w, "SETTLE_NOT_SENT")) == 2
+
+
+def test_a_reconcile_that_fails_half_way_reports_what_it_settled_and_a_rerun_finishes(tmp_path, monkeypatch):
+    from film_pipeline.agentic import broker_api
+    w = _held_quota_world(tmp_path, n=2)
+    real, calls = broker_api.settle_not_sent, []
+
+    def flaky(child_key, evidence, **kw):
+        calls.append(child_key)
+        if len(calls) == 2:
+            return {"ok": False, "code": "CHILD_PAST_ENTER", "reason": "moved on"}
+        return real(child_key, evidence, **kw)
+
+    monkeypatch.setattr(broker_api, "settle_not_sent", flaky)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED", out
+    assert out["changed"] is True and out["settled_not_sent"] == ["shot_01"], out       # honest: one child is committed
+    assert "ALREADY settled" in out["reason"] and "re-run" in out["reason"], out
+    assert w.child_row(0)["final"] == 1 and w.child_row(1)["final"] == 0 and _lease_state(w) == "ACTIVE"
+    assert {s for s, _r in states(w).values()} == {"AMBIGUOUS"}                         # the job write did not happen
+    monkeypatch.setattr(broker_api, "settle_not_sent", real)
+    again = intake(w, reconcile_prepared=True)                                           # idempotent re-run
+    assert again["ok"] and again["state"] == "NOT_SENT", again
+    assert all(w.child_row(i)["final"] == 1 for i in (0, 1)) and _lease_state(w) == "RELEASED"
+
+
+# ---- Codex round 2: exact keys, a crash between the two stores, an all-or-nothing inline settle, honest failed commits -----
+def _fence_only(w, db, *, n=None):
+    """The broker half of ``--reconcile-prepared`` on a never-started job: the fence is committed, the job store untouched
+    (the process died between the two)."""
+    from film_pipeline.agentic import broker_api
+    kids = w.store.children(w.job["job_key"])
+    out = broker_api.settle_never_started(
+        w.lease_key, [{"child_key": k["child_key"], "take_id": "", "shot_key": f"{k['shot_id']}:v{k['shot_version']}"}
+                      for k in kids], "test: fence only", film_id=w.job["film_id"], film_root=w.job["film_root"], db=db)
+    assert out["ok"] and out["changed"] is True, out
+    assert w.store.find_job(w.job["job_key"])["state"] == "ADMITTED"
+    return out
+
+
+def test_a_key_with_surrounding_whitespace_is_refused_everywhere_never_trimmed(tmp_path):
+    import copy
+    import sqlite3
+
+    from film_pipeline.agentic import broker_api, lane_jobs as LJ
+    from film_pipeline.agentic.broker import Broker
+    from film_pipeline.production import leases as L
+    from s2_lite_support import AdmitRequest, Child
+    w, db = _never_started_world(tmp_path, "admitted", n=1)
+    spec = _new_wave_spec(w)
+    spec["slots"][0]["child_key"] = " c_new "
+    out = LJ.prepare_job(copy.deepcopy(spec), store=w.store)
+    assert not out["ok"] and out["code"] == "SPEC_INVALID" and "whitespace" in out["reason"], out
+    spec = _new_wave_spec(w)
+    spec["lease_key"] = w.lease_key + " "
+    out = LJ.prepare_job(copy.deepcopy(spec), store=w.store)
+    assert not out["ok"] and out["code"] == "SPEC_INVALID" and "whitespace" in out["reason"], out
+    key, film_key = w.slot(0)["child_key"], L.film_scope(w.job["film_id"], Path(w.job["film_root"]))
+    out = broker_api.settle_never_started(w.lease_key, [{"child_key": f" {key} ", "shot_key": "S1:v1"}], "test evidence",
+                                          film_id=w.job["film_id"], film_root=w.job["film_root"], db=db)
+    assert not out["ok"] and "whitespace" in out["reason"], out
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM lease_children").fetchone()[0] == 0     # nothing was written
+    _fence_only(w, db)
+    b = Broker(db)
+    for padded in (f" {key} ", f"{key}\n", f"\t{key}"):   # the real key is fenced; a padded one is not a way round it
+        acq = b.admit(AdmitRequest(lease_key="L_other", children=[Child(padded, 1.0, take_id="t_x", shot_key="Sx:v9")],
+                                   unit="muse_requests", provider="muse", film_id=w.job["film_id"], film_key=film_key,
+                                   account_id="acc_1", epoch=1, holder="lane"))
+        assert not acq["ok"] and acq["code"] == "BATCH_INVALID" and "whitespace" in acq["reason"], acq
+    real = b.admit(AdmitRequest(lease_key="L_other", children=[Child(key, 1.0, take_id="t_x", shot_key="Sx:v9")],
+                                unit="muse_requests", provider="muse", film_id=w.job["film_id"], film_key=film_key,
+                                account_id="acc_1", epoch=1, holder="lane"))
+    assert not real["ok"] and real["code"] == "CHILD_FENCED", real
+    with pytest.raises(ValueError):
+        b.before_enter(w.lease_key, lease_token="x" * 32, child_key=f" {key} ")
+    with pytest.raises(ValueError):
+        b.settle_not_sent(f" {key} ", evidence="test evidence")
+
+
+def test_a_fence_committed_before_a_crash_closes_the_job_not_sent_on_a_normal_intake(tmp_path):
+    w, db = _never_started_world(tmp_path, "admitted", n=2)
+    _fence_only(w, db)                                               # the broker committed, the job store never closed
+    out = intake(w, broker_db=db)                                    # the NEXT intake is a normal one
+    assert out["ok"] and out["state"] == "NOT_SENT", out
+    assert set(states(w).values()) == {("NOT_SENT", LI.ADMITTED_NEVER_ACQUIRED)}, states(w)
+    assert LI.ADMITTED_NEVER_ACQUIRED in alarm_codes(w) and "LEDGER_UNREADABLE_NOT_SENT" not in alarm_codes(w)
+    again = intake(w, broker_db=db, reconcile_prepared=True)         # either order afterwards: decided, nothing to redo
+    assert not again["ok"] or again["changed"] is False, again
+
+
+def test_a_fence_committed_before_a_crash_closes_the_job_not_sent_on_the_reconcile_too(tmp_path):
+    w, db = _never_started_world(tmp_path, "admitted", n=2)
+    _fence_only(w, db)
+    out = intake(w, broker_db=db, reconcile_prepared=True)
+    assert out["ok"] and out["state"] == "NOT_SENT", out
+    assert set(states(w).values()) == {("NOT_SENT", LI.ADMITTED_NEVER_ACQUIRED)}, states(w)
+    again = intake(w, broker_db=db)                                  # the reverse order: reconcile, then a normal intake
+    assert again["ok"] and again["changed"] is False and again["state"] == "NOT_SENT", again
+
+
+def test_a_job_with_a_lane_footprint_is_not_closed_by_a_lookalike_fence(tmp_path):
+    """A fence in the broker never overrides evidence of a run: a clip on disk keeps the normal (held) path."""
+    w, db = _never_started_world(tmp_path, "admitted", n=1)
+    _fence_only(w, db)
+    w.write_clip(0)
+    out = intake(w, broker_db=db)
+    assert LI.ADMITTED_NEVER_ACQUIRED not in {r for _s, r in states(w).values()}, (out, states(w))
+
+
+def test_the_inline_settle_stops_at_the_first_refusal_and_holds_the_rest(tmp_path, monkeypatch):
+    from film_pipeline.agentic import broker_api
+    w = _quota_world(tmp_path, n=3)
+    real, calls = broker_api.settle_not_sent, []
+
+    def flaky(child_key, evidence, **kw):
+        calls.append(child_key)
+        if len(calls) == 1:
+            return {"ok": False, "code": "ERROR", "reason": "database is locked"}
+        return real(child_key, evidence, **kw)
+
+    monkeypatch.setattr(broker_api, "settle_not_sent", flaky)
+    out = intake(w)
+    assert len(calls) == 1, calls                                    # the 2nd and 3rd children were never settled
+    assert out["state"] == "AMBIGUOUS", out
+    assert {s for s, _r in states(w).values()} == {"AMBIGUOUS"}, states(w)
+    assert all(w.child_row(i)["final"] == 0 for i in range(3)) and _audit_rows(w, "SETTLE_NOT_SENT") == []
+    assert _lease_state(w) == "ACTIVE"
+
+
+@pytest.mark.parametrize("failure", ["refused", "timeout"])
+def test_a_reconcile_whose_job_commit_fails_after_the_settles_reports_them_and_a_rerun_finishes(tmp_path, monkeypatch,
+                                                                                               failure):
+    w = _held_quota_world(tmp_path, n=2)
+    real = LI._commit
+
+    def boom(*a, **kw):
+        if failure == "refused":
+            raise LI.ReconcileRefused("the ledger moved")
+        raise TimeoutError("film ledger lock busy")
+
+    monkeypatch.setattr(LI, "_commit", boom)
+    out = intake(w, reconcile_prepared=True)
+    assert not out["ok"], out
+    assert out["changed"] is True and out["settled_not_sent"] == ["shot_01", "shot_02"], out
+    assert "ALREADY settled" in out["reason"] and "re-run" in out["reason"], out
+    assert all(w.child_row(i)["final"] == 1 for i in (0, 1))        # the broker committed
+    assert {s for s, _r in states(w).values()} == {"AMBIGUOUS"}      # the job store did not
+    monkeypatch.setattr(LI, "_commit", real)
+    again = intake(w, reconcile_prepared=True)
+    assert again["ok"] and again["state"] == "NOT_SENT", again
+
+
+# ---- Codex round 3: the fence belongs to one film; the normal intake reports its settles; padded keys in the API --------
+def test_another_films_never_started_fence_is_not_this_jobs_proof(tmp_path):
+    """Two films share a lease key and child keys (nothing makes them unique across films): film A's fence neither
+    closes film B's job nor lets B's settle replay succeed, and B can still be acquired by nobody it was not fenced for."""
+    import sqlite3
+
+    from film_pipeline.agentic import broker_api
+    wa, db = _never_started_world(tmp_path / "a", "admitted", n=2)
+    wb = make_world(tmp_path / "b", n=2)
+    assert wa.lease_key == wb.lease_key and wa.slot(0)["child_key"] == wb.slot(0)["child_key"]
+    assert wa.job["film_root"] != wb.job["film_root"]
+    _fence_only(wa, db)                                              # film A fenced L-w1 / c1, c2
+    out = intake(wb, broker_db=db)                                   # film B's NORMAL intake: A's fence is not its proof
+    assert LI.ADMITTED_NEVER_ACQUIRED not in {r for _s, r in states(wb).values()}, (out, states(wb))
+    assert all(st != "NOT_SENT" for st, _r in states(wb).values()), states(wb)
+    rec = intake(wb, broker_db=db, reconcile_prepared=True)          # nor does B's reconcile replay A's rows
+    assert not (rec["ok"] and rec.get("state") == "NOT_SENT"), rec
+    kids = [{"child_key": wb.slot(i)["child_key"], "take_id": "", "shot_key": f"S{i + 1}:v1"} for i in range(2)]
+    direct = broker_api.settle_never_started(wb.lease_key, kids, "test evidence", film_id=wb.job["film_id"],
+                                             film_root=wb.job["film_root"], db=db)
+    assert not direct["ok"] and direct["code"] == "CHILD_EXISTS", direct
+    with sqlite3.connect(db) as conn:                                # still only film A's two rows
+        assert conn.execute("SELECT COUNT(*) FROM lease_children").fetchone()[0] == 2
+
+
+def test_a_normal_intake_that_loses_the_job_commit_after_its_settles_reports_them(tmp_path, monkeypatch):
+    w = _quota_world(tmp_path, n=2)
+    monkeypatch.setattr(LI, "_commit", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("film ledger lock busy")))
+    out = intake(w)
+    assert not out["ok"], out
+    assert out["changed"] is True and out["settled_not_sent"] == ["shot_01", "shot_02"], out
+    assert "ALREADY settled" in out["reason"], out
+    assert all(w.child_row(i)["final"] == 1 for i in (0, 1))
+    monkeypatch.undo()
+    again = intake(w)
+    assert again["ok"] and again["state"] == "NOT_SENT", again
+
+
+def test_the_api_settle_not_sent_refuses_a_padded_key(tmp_path):
+    from film_pipeline.agentic import broker_api
+    w = make_world(tmp_path, n=1)
+    key = w.slot(0)["child_key"]
+    for child, lease in ((f" {key} ", ""), (key, f" {w.lease_key} ")):
+        out = broker_api.settle_not_sent(child, "test evidence", lease_key=lease, db=w.broker.db_path)
+        assert not out["ok"] and "whitespace" in out["reason"], out
+    assert w.child_row(0)["final"] == 0
