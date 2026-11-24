@@ -1,3 +1,15 @@
+# 2026-11-24 15:55 — Outage canary merged; runtime -23
+- 1635b6e7 `feat(lane)`: while Muse video is in an outage (no video, 502/503/overloaded receipts) the lane sends one
+  1-shot canary video wave at a time, resumes full waves on the first canary with a video, resends outage-failed shots
+  (`_o<n>`, take+1, `outage_resend_max` 3), gives up after `canary_max_fail` 10. Never parks an account, no timers.
+  Tests: test_lane_runner 87 passed, `-k lane` 234 passed.
+- Tag `studio-rt-20261124-23` on 1635b6e7, manifest sha256 9082cfa0...5449e7, `runtime check` ok, built with
+  `--browsers-from D:/film-work/_rt/studio-rt-20261124-21.browsers --no-prune` (the browsers dir is a SIBLING
+  `<tag>.browsers`, not inside the worktree). Tag -22 (same commit) is a dead partial build: the first try pointed at a
+  wrong browsers dir and a runtime is never re-made. Do not use -22; retention can remove it.
+- Owner feedback on the farmer25 sample: the farmer's (older Black man) face is not consistent across shots, and the
+  video is quite dark. Root-cause investigation running (Opus agent); farmer25 full run stays ON HOLD.
+
 # 2026-11-24 15:30 — farmer25 full run ON HOLD (approval withdrawn)
 - Right after "Duyệt, chạy full" the Owner wrote "khoan, đợi mình xem đã": the Owner is watching the sample first.
   The 15:25 approval below is suspended. farmer25-run was stopped mid-turn and told HOLD: no new Muse sends, full run
