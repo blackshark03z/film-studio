@@ -1042,7 +1042,7 @@ class ScreenplayCompiler:
             prev_location = loc_id
 
         if keyframes_map:  # D2: a candidate old key still bound by ANY shot of this compile is that shot's, not an orphan
-            live_keys = {sh.get("keyframe_key") for sh in shots} | {sh.get("shot_id") for sh in shots}
+            live_keys = {sh["shot_id"] if sh.get("shot_id") in keyframes_map else sh.get("keyframe_key") for sh in shots}
             for sh in shots:
                 rk = sh.pop("key_prop_state_rekey", None)
                 if not rk:
