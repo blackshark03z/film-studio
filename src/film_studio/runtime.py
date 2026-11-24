@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 SOURCE_ROOTS = ("src", "pyproject.toml", "constraints")
@@ -577,6 +578,7 @@ def build(tag: str, root: "Path | str | None" = None, repo: "Path | str | None" 
 _PRUNE_TAG_RE = re.compile(r"^(studio-rt-.+?)(\.venv|\.browsers|\.runtime_manifest\.json|\.runtime_manifest\.sha256)?$")
 _SORTABLE_TAG_RE = re.compile(r"^studio-rt-(\d{8})-(\d+)$")
 _LIVE_JOB_STATES = ("QUEUED", "ADMITTED")
+_PRUNE_STAGE = ".prune-"   # D28: suffix of a part renamed away before it is deleted
 _REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
@@ -688,7 +690,10 @@ def prune(root: "Path | str | None" = None, keep: int = DEFAULT_KEEP_TAGS, dry_r
     Kept: the newest `keep` tags (sorted by the date, then the number, of `studio-rt-<YYYYMMDD>-<N>`), every tag in
     `protect`, every tag whose manifest sha256 a QUEUED/ADMITTED job names (jobs DB opened read-only), tags without a
     manifest (a build in progress or a failed build is retired by hand) and tags whose name does not sort. A component
-    that is, or holds, a symlink/junction is skipped and reported, never followed or deleted."""
+    that is, or holds, a symlink/junction is skipped and reported, never followed or deleted. D28: the parts of a tag
+    are first all renamed to `.prune-<stamp>` siblings; if any rename fails (in use / locked) every rename is rolled back
+    and the tag is kept whole with reason `in_use_or_locked`. A running process image of the venv is not probed
+    separately (no psutil dependency): its locked python.exe makes the rename fail."""
     if keep < 0:
         raise RuntimeFault("RUNTIME_PRUNE_ARGS", "--keep must be >= 0")
     root = runtime_root(root)
@@ -697,6 +702,8 @@ def prune(root: "Path | str | None" = None, keep: int = DEFAULT_KEEP_TAGS, dry_r
     names: set = set()
     if root.is_dir():
         for entry in os.listdir(root):
+            if _PRUNE_STAGE in entry:
+                continue   # a part staged by an earlier prune whose delete failed and whose rename back failed too
             m = _PRUNE_TAG_RE.match(entry)
             if m and TAG_RE.match(m.group(1)):
                 names.add(m.group(1))
@@ -720,7 +727,7 @@ def prune(root: "Path | str | None" = None, keep: int = DEFAULT_KEEP_TAGS, dry_r
         elif _manifest_hashes(paths) & live:
             kept.append({"tag": tag, "reason": "queued_or_admitted_job"})
         else:
-            parts, tag_bytes = [], 0
+            parts, tag_bytes, plan, staged = [], 0, [], {}
             for key in ("tree", "venv", "browsers"):
                 path = paths[key]
                 if not os.path.lexists(path):
@@ -729,10 +736,43 @@ def prune(root: "Path | str | None" = None, keep: int = DEFAULT_KEEP_TAGS, dry_r
                 if reparse:
                     skipped.append({"path": str(path), "reason": f"reparse_point: {reparse}"})
                     continue
-                if not dry_run:
+                plan.append((key, path, size))
+            if plan and not dry_run:
+                # D28: stage every part by renaming it to a `.prune-<stamp>` sibling BEFORE deleting any. A part held by a
+                # running process (a python from the venv, a browser, a shell cwd) cannot be renamed on Windows; then the
+                # renames are rolled back and the tag keeps all its parts instead of being left half removed.
+                stamp = f"{os.getpid()}-{int(time.time())}"
+                locked = None
+                for key, path, _ in plan:
+                    dest = path.with_name(f"{path.name}{_PRUNE_STAGE}{stamp}")
                     try:
-                        _remove_worktree(path) if key == "tree" else shutil.rmtree(path)
+                        os.rename(path, dest)
                     except OSError as exc:
+                        locked = (path, exc)
+                        break
+                    staged[key] = dest
+                if locked is not None:
+                    for key, dest in reversed(list(staged.items())):
+                        try:
+                            os.rename(dest, paths[key])
+                        except OSError as exc:
+                            skipped.append({"path": str(dest), "reason": f"rollback_failed: {type(exc).__name__}: "
+                                                                         f"{str(exc)[:120]}"})
+                    skipped.append({"path": str(locked[0]), "reason": f"in_use_or_locked: {type(locked[1]).__name__}: "
+                                                                     f"{str(locked[1])[:120]}"})
+                    kept.append({"tag": tag, "reason": "in_use_or_locked"})
+                    continue
+            for key, path, size in plan:
+                if not dry_run:
+                    target = staged[key]
+                    try:
+                        _remove_worktree(target) if key == "tree" else shutil.rmtree(target)
+                    except OSError as exc:
+                        try:
+                            if os.path.lexists(target):
+                                os.rename(target, path)   # what is left stays findable by the next prune
+                        except OSError:
+                            pass
                         skipped.append({"path": str(path),
                                         "reason": f"remove_failed: {type(exc).__name__}: {str(exc)[:120]}"})
                         continue
