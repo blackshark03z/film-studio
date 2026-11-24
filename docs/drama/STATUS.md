@@ -4,6 +4,10 @@
   (backup lease_pool.backup_20261124_cap.sqlite3). farmer25-run told to start A/B/C now (resends first).
 - Executor muse-quota-out (local_1b36c99f, Sonnet): drop the default cap, park an account until local midnight on a
   real QuotaExceededException. V11 subtitle OCR check dropped by the Owner.
+- 12:49 farmer25-run: wave.sh rc=15 cap gate removed (backup wave.sh.bak_cap); A/B/C restarted on vchain2.sh (stops an
+  account only on QuotaExceeded / Out of usage / HTTP 429 -> QUOTA_OUT; CAPTCHA/unusual -> HALT_F25). Resends
+  S910/S103/S211/S217/S218 ride D's job vqr_01 (queued after vt1r_01). A/B/C order: stranded jobs, SA25 take 2, take 3.
+  S423 excluded (RESTAGE). Re-probe A/B/C ~14:30. Muse Studio UI opened (localhost:8000) for the Owner to add accounts.
 
 # 2026-11-24 12:40 — Coordinator: pipeline v2 first, then the 2-min demo benchmark
 - Owner: "Không, hãy cập nhật phương án mới trước, sau đó áp dụng với demo 2 phút, vừa chạy benchmark vừa thử chất
