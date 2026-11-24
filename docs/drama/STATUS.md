@@ -1,3 +1,34 @@
+# 2026-11-24 16:40 — COORDINATOR HANDOFF: farmer25 face + darkness root causes; cleanup
+Goal now: fix the two Owner complaints on the farmer25 sample in the pipeline stage that missed them, regrade/redo the
+sample, show it to the Owner. farmer25 full run stays ON HOLD until the Owner approves the redone sample.
+- Root causes (Opus agent, read-only, evidence in `projects/farmer25_sample/_investigation/`: face_drift.csv,
+  face_sheet_andre.jpg, luma_stages.csv; coordinator spot-checked master_assembler ~l.708 and film_qc_engine ~l.880):
+  - Face (L67): identity drifts inside the takes (frame 0 = keyframe, mid/end another man: S605 0.82->0.15, S502
+    0.64->0.19) and some keyframes are already off (S510 0.34, S518 0.30, S610 0.28; SFace, same person ~0.70). No gate
+    looks at faces: take QC `identity_similarity` is a whole-frame HSV/Lab histogram; `kf_check` (SFace) landed after
+    the farmer25 keyframes and is not run before video sends. The lead anchor is not sent with video requests.
+  - Darkness (L68): designed dark (24/42 night/dim moods, keyframes -20 Y vs plates) and made darker by the grade, which
+    keys the colour median on (chapter, location) so day shots in a mixed location drop 13-17 Y. No exposure check
+    exists. Master mean Y 67.4, CH06 47-56. Not a range/matrix bug.
+- Next steps (decided):
+  1. Executor (Sonnet) implements the proposed checks in muse_studio: SFace take gate + auto-trim (replaces
+     identity_similarity), kf_check in the Muse lane before video sends (lead ~0.5), grade median keyed on
+     lighting_mood + exposure floor, exposure WARN (<60 mean Y) at keyframe review and master QC. Tests, then a new
+     runtime tag.
+  2. Regrade + re-assemble the sample master: 0 sends.
+  3. A/B lead anchor as video extra_refs on 2-3 CH06 shots, then re-key 8 keyframes (S504/510/518/520/610/611/613/614)
+     and resend ~14 shots (+ S502/509/602/604/605/609), ~20-25 Muse sends; include S508/S521/S522/S523 QC rejects.
+  4. Redone sample to the Owner. Full run only on the Owner's approval.
+- Cleanup done: archived 6 finished child sessions (branches 0 ahead of main). Runtime -22 (dead partial build)
+  worktree + venv removed by hand (no reparse points); tag stays. `runtime prune` removes nothing now: -16/-17 are held
+  by 2 ADMITTED + 8 QUEUED farmer25 job rows from 2026-11-23 22:05-22:56 (no lane running; reconcile them when
+  farmer25 resumes, then prune). -20 was already pruned. On disk: -16, -17, -21, -23.
+- Open sessions: p1-v2-bench (running, uses -21 then -23), qc-incremental (branch claude/qc-incremental-d4cc4b, review
+  + merge V9 when it reports), farmer25-run (idle, HOLD). Backlog: lane_producer classify_children should fall back to
+  the batch receipt batch_id.
+- Tests: `PYTHONPATH=src timeout 1200 python -m pytest tests -q -k lane`; runtime: `python -m film_studio.cli runtime
+  check|prune --dry-run`.
+
 # 2026-11-24 15:55 — Outage canary merged; runtime -23
 - 1635b6e7 `feat(lane)`: while Muse video is in an outage (no video, 502/503/overloaded receipts) the lane sends one
   1-shot canary video wave at a time, resumes full waves on the first canary with a video, resends outage-failed shots
