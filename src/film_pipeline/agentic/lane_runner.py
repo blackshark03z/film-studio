@@ -71,10 +71,13 @@ class Account:
     busy_s: float = 0.0
     idle_s: float = 0.0
     waves: List[str] = field(default_factory=list)
+    probed_at: float = 0.0   # runner clock of the last re-probe this runner did (0 = unknown: the broker decides)
+    reprobes: int = 0        # consecutive refusal-driven re-probes without an admitted wave
 
 
 def _classify_account_refusal(reason: str) -> Tuple[str, float]:
-    """(action, seconds) for a NO_ACCOUNT_LEASE reason of a pinned account: WAIT n | RETIRE | WAVE_SKIP | BACKOFF."""
+    """(action, seconds) for a NO_ACCOUNT_LEASE reason of a pinned account:
+    WAIT n | RETIRE | WAVE_SKIP | BACKOFF | BUSY | REPROBE (stale or never-probed quota probe)."""
     r = reason or ""
     if "QUARANTINED_PENDING_RECONCILE" in r:
         return "RETIRE", 0.0
@@ -85,6 +88,9 @@ def _classify_account_refusal(reason: str) -> Tuple[str, float]:
         return "WAIT", float(m.group(1))
     if re.search(r"daily video cap|daily quota|weekly quota|; needs \d|is out of quota until", r):
         return "RETIRE", 0.0
+    # after the RETIRE rule: "weekly quota X% is below the reserve ...; re-probe requested" is a quota signal, not a stale probe
+    if "re-probe requested" in r:
+        return "REPROBE", 0.0
     if "slot(s); the batch has" in r:
         return "WAVE_SKIP", 0.0
     if re.search(r"is [A-Z_]+ \(", r) or "is not registered" in r:
@@ -148,6 +154,9 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "collect_interval_s": float(raw.get("collect_interval_s", 180)),
         "collect_deadline_s": float(raw.get("collect_deadline_s", 3600)),
         "collect_wait_s": float(raw.get("collect_wait_s", 45)),
+        # L63: re-probe an idle account before the broker's probe_max_age_s (6 h) runs out; 0 = only on a refusal
+        "reprobe_after_s": max(0.0, float(raw.get("reprobe_after_s", 18000))),
+        "max_reprobes": max(1, int(raw.get("max_reprobes", 3))),
     }
 
 
@@ -214,6 +223,7 @@ class LaneRunner:
         self.order = [w.wave_id for w in plan["waves"]]
         self.accounts: Dict[str, Account] = {a: Account(a) for a in plan["accounts"]}
         self.cond = threading.Condition()
+        self._timing_lock = threading.Lock()
         self.stop_reason = ""
         self.logs = Path(plan["logs_dir"])
         self.env = {**(dict(base_env) if base_env is not None else dict(os.environ)), **plan["env"]}
@@ -226,12 +236,13 @@ class LaneRunner:
         row.update({k: v for k, v in fields.items() if v is not None})
         try:
             line = json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
-            fd = os.open(str(Path(self.plan["muse_film"]) / TIMINGS_NAME), os.O_WRONLY | os.O_APPEND | os.O_CREAT,
-                         0o644)
-            try:
-                os.write(fd, line.encode("utf-8"))
-            finally:
-                os.close(fd)
+            with self._timing_lock:   # worker threads share one file: no interleaved rows
+                fd = os.open(str(Path(self.plan["muse_film"]) / TIMINGS_NAME),
+                             os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+                try:
+                    os.write(fd, line.encode("utf-8"))
+                finally:
+                    os.close(fd)
         except (OSError, TypeError, ValueError):
             pass
 
@@ -623,6 +634,8 @@ class LaneRunner:
                 self._requeue(w, exclude=True)
                 return "requeue"
             self._requeue(w)
+            if action == "REPROBE":   # L63: stale or never-probed quota probe; the worker probes, then retries
+                return f"reprobe:{reason[:200]}"
             if action == "WAIT":
                 return f"wait:{secs:.0f}"
             return "busy" if action == "BUSY" else f"wait:{self.plan['backoff_s']:.0f}"
@@ -633,6 +646,74 @@ class LaneRunner:
         self._requeue(w)
         return "requeue" if code in NEW_KEY_CODES else f"wait:{self.plan['backoff_s']:.0f}"
 
+    # ---- quota re-probe (L63) --------------------------------------------------------------------------------------
+    def _reprobe(self, acct: str, why: str, wave_id: str = "") -> str:
+        """Refresh the broker's quota probe for ``acct``: headless login/verify (refreshes usage_info), read the weekly
+        and bonus remaining %, ``broker probe``. Returns 'ok' | 'retire:<why>' | 'halt' (a login block: stop all)."""
+        p = self.plan
+        t0 = self.clock()
+        stem = f"reprobe-{acct}-{int(t0)}"
+        seen: Dict[str, Any] = {}
+
+        def run(stage: str, argv: List[str]) -> Tuple[int, str]:
+            rc, out = self.run_cmd(argv, p["cwd"], self.env, None, self.logs / f"{stem}.{stage}.err")
+            try:
+                (self.logs / f"{stem}.{stage}.out").write_text(out, encoding="utf-8")
+            except OSError:
+                pass
+            return rc, out
+
+        def end(result: str, status: str) -> str:
+            self._timing("lane_reprobe", t0, self.clock(), status, account=acct, wave_id=wave_id or None,
+                         reason=why[:120], **seen)
+            return result
+
+        try:
+            rc, _ = run("verify", self._cmd("muse_studio.cli", "accounts-verify", "--account-id", acct))
+            seen["verify_rc"] = rc
+            if rc == EXIT_HALTED:   # the login met a CAPTCHA / block: nobody touches Muse until the halt is lifted
+                self._stop(f"PRODUCTION_HALT: re-probe login of {acct} was blocked")
+                return end("halt", "HALTED")
+            if rc not in (0, 1):    # 1 = no account READY (a COOLDOWN login): the status below decides
+                return end(f"retire:re-probe login of {acct} failed (exit {rc})", "FAILED")
+            rc, out = run("accounts", self._cmd("muse_studio.lane", "accounts", "--json"))
+            try:
+                rows = json.loads(out) if rc == 0 else []
+            except ValueError:
+                rows = []
+            row = next((r for r in rows if isinstance(r, dict) and r.get("account_id") == acct), None) \
+                if isinstance(rows, list) else None
+            if row is None:
+                return end(f"retire:re-probe could not read {acct} (lane accounts exit {rc})", "FAILED")
+            weekly, bonus, status = row.get("weekly_remaining_pct"), row.get("bonus_remaining_pct"), row.get("status")
+            seen.update(weekly_remaining_pct=weekly, bonus_remaining_pct=bonus, account_status=status)
+            if not isinstance(weekly, (int, float)) or isinstance(weekly, bool):
+                return end(f"retire:re-probe of {acct} read no weekly quota (status {status})", "FAILED")
+            argv = self._cmd("film_pipeline.cli", "broker", "probe", "--account", acct,
+                             "--weekly-remaining-pct", f"{float(weekly):g}")
+            if isinstance(bonus, (int, float)) and not isinstance(bonus, bool):
+                argv += ["--bonus-remaining-pct", f"{float(bonus):g}"]
+            rc, out = run("probe", argv)   # recorded even when quota-out, so the broker refuses it for every runner
+            if rc != 0 or _json(out).get("code") != "OK":
+                return end(f"retire:broker probe of {acct} failed (exit {rc})", "FAILED")
+            has_bonus = isinstance(bonus, (int, float)) and not isinstance(bonus, bool) and bonus > 0
+            if status == "COOLDOWN" or (weekly <= 0 and not has_bonus):
+                return end(f"retire:{acct} is out of quota on re-probe (status {status}, weekly {weekly}%, "
+                           f"bonus {bonus}%)", "QUOTA_OUT")
+            self.accounts[acct].probed_at = self.clock()
+            return end("ok", "OK")
+        except Exception as exc:   # a runner bug must not strand the wave: retire the account, keep the others going
+            return end(f"retire:re-probe of {acct} crashed: {type(exc).__name__}: {str(exc)[:120]}", "ERROR")
+
+    def _after_reprobe(self, w: Wave, acct: str, res: str) -> bool:
+        """Settle a failed re-probe (the wave goes back to the queue); True when the worker must exit."""
+        if res == "ok":
+            return False
+        self._requeue(w)
+        if res.startswith("retire:"):
+            self._retire(acct, res[len("retire:"):])
+        return True
+
     # ---- workers -------------------------------------------------------------------------------------------------
     def _worker(self, acct: str) -> None:
         a = self.accounts[acct]
@@ -642,6 +723,11 @@ class LaneRunner:
             a.idle_s += self.clock() - t_idle
             if w is None:
                 return
+            after = self.plan["reprobe_after_s"]
+            if after and a.probed_at and self.clock() - a.probed_at >= after:   # before the broker's age limit
+                if self._after_reprobe(w, acct, self._reprobe(acct, f"idle {self.clock() - a.probed_at:.0f} s since "
+                                                                    f"the last probe", w.wave_id)):
+                    return
             t0 = self.clock()
             try:
                 outcome = self._attempt(w, acct)
@@ -651,6 +737,19 @@ class LaneRunner:
             a.busy_s += self.clock() - t0
             if outcome == "done":
                 a.waves.append(w.wave_id)
+                a.reprobes = 0
+                continue
+            if outcome.startswith("reprobe:"):
+                a.reprobes += 1
+                if a.reprobes > self.plan["max_reprobes"]:
+                    self._retire(acct, f"still refused as stale after {a.reprobes - 1} re-probes: "
+                                       f"{outcome[len('reprobe:'):][:120]}")
+                    return
+                res = self._reprobe(acct, outcome[len("reprobe:"):], w.wave_id)
+                if res != "ok":   # the wave is already back in the queue (see _on_refusal)
+                    if res.startswith("retire:"):
+                        self._retire(acct, res[len("retire:"):])
+                    return
                 continue
             if outcome.startswith("retire:"):
                 self._retire(acct, outcome[len("retire:"):])
