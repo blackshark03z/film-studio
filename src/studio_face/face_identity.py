@@ -46,7 +46,7 @@ SMALL_FACE_KF_COS = 0.70  # ... when the shot keyframe itself matches the anchor
 PASS, REJECT, NOT_RUN, NOT_APPLICABLE = "PASS", "REJECT", "NOT_RUN", "NOT_APPLICABLE"
 INCONCLUSIVE = "INCONCLUSIVE_SMALL_FACE"   # not a PASS and not a REJECT: the agent checks identity visually
 DEFECT_CODE = "FACE_IDENTITY_DRIFT"
-GATE_VERSION = "2026-11-25.1"   # part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
+GATE_VERSION = "2026-11-25.2"   # part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
 
 PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
           "face_min_height": FACE_MIN_HEIGHT, "min_face_frames": MIN_FACE_FRAMES, "size_tie": SIZE_TIE,
@@ -96,12 +96,14 @@ def drift_start(samples: list[Sample], *, min_sim: float = FACE_ID_MIN, run_s: f
 
 
 def _small_face(heights: list[list[Any]] | None, kf_anchor_cos: float | None, win: list[Sample],
-                needed_s: float | None) -> float | None:
-    """Median face height ratio of the judged window when it is small (< SMALL_FACE_HR) and the keyframe matches the
-    anchor (>= SMALL_FACE_KF_COS); else None. Results stored without heights keep REJECT."""
+                needed_s: float | None, min_sim: float = FACE_ID_MIN) -> float | None:
+    """Median face height ratio of the DRIFTING samples (similarity below ``min_sim``) of the judged window when it is
+    small (< SMALL_FACE_HR) and the keyframe matches the anchor (>= SMALL_FACE_KF_COS); else None. Only the drifting
+    samples count: a close-up of a different face after a long wide shot must stay a REJECT. Results stored without
+    heights keep REJECT."""
     if not heights or kf_anchor_cos is None or float(kf_anchor_cos) < SMALL_FACE_KF_COS:
         return None
-    seen = {s[0] for s in win if s[1] is not None and (needed_s is None or s[0] < needed_s - 1e-9)}
+    seen = {s[0] for s in win if s[1] is not None and s[1] < min_sim and (needed_s is None or s[0] < needed_s - 1e-9)}
     hs = [float(h) for t, h in heights if h is not None and round(float(t), 3) in seen]
     if len(hs) < MIN_FACE_FRAMES:
         return None
@@ -149,7 +151,7 @@ def judge_face_track(samples: list[Sample], *, needed_s: float | None = None, fr
             return {**out, "status": PASS, "reason": "DRIFT_AFTER_NEEDED", "drift_start_s": round(start_all, 2),
                     "suggested_trim_out_s": round(start_all, 2)}
     why = ("median_below_min" if med_all and start_all is None else "run_below_min")
-    small = _small_face(heights, kf_anchor_cos, win, needed_s)
+    small = _small_face(heights, kf_anchor_cos, win, needed_s, min_sim)
     if small is not None:
         return {**out, "status": INCONCLUSIVE, "reason": f"small_face_{why}", "median_face_hr": small,
                 "drift_start_s": None if start_all is None else round(start_all, 2)}

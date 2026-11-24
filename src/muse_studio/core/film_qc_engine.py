@@ -38,7 +38,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-25.1"
+QC_ENGINE_VERSION = "2026-11-25.2"
 
 _SCREEN_SIDE_RE = re.compile(r"\bscreen[\s_-]*(left|right)\b", re.IGNORECASE)
 
@@ -1438,6 +1438,7 @@ class FilmQCEngine:
     REPEAT_LONG_MIN_WORDS = 3        # a repeated n-gram of >= this many words counts for lines longer than SHORT_LINE_MAX_WORDS
     REPEAT_LONG_MIN_SIMILARITY = 0.85
     REPEAT_MIN_GAP_S = 0.15          # copies closer than this cannot be separated by a trim
+    REPEAT_COVER_MIN = 0.80          # the words up to the end of copy 1 must already read as the whole line (else a trim loses speech)
 
     @staticmethod
     def detect_hard_cuts(clip_path: Path) -> Dict[str, Any]:
@@ -1557,8 +1558,9 @@ class FilmQCEngine:
                     continue
                 if ref_s.count(a) >= 2:
                     continue                       # the script repeats it too
+                covers = cls._char_similarity(" ".join(t[0] for t in toks[:i + n]), ref_s)
                 return {"n": n, "first_start_s": toks[i][1], "first_end_s": toks[i + n - 1][2],
-                        "second_start_s": toks[i + n][1]}
+                        "second_start_s": toks[i + n][1], "covers_line": round(covers, 3)}
         return None
 
     # ----------------- 4. TỔNG HỢP & PHÁN QUYẾT QC 5 CỔNG (VERDICT) -----------------
@@ -1698,6 +1700,11 @@ class FilmQCEngine:
                         defects.append(
                             f"DEFECT_REPEATED_LINE: dòng thoại bị lặp liền nhau ({repeat['n']} từ, copy 2 bắt đầu "
                             f"{float(repeat['second_start_s']):.2f}s ngay sau copy 1) — không cắt tách được."
+                        )
+                    elif float(repeat.get("covers_line", 1.0)) < cls.REPEAT_COVER_MIN:
+                        defects.append(
+                            f"DEFECT_REPEATED_LINE: {repeat['n']} từ lặp giữa câu (copy 1 mới đọc "
+                            f"{float(repeat['covers_line']):.0%} câu thoại) — cắt trước copy 2 sẽ mất phần còn lại của câu."
                         )
                     else:
                         speech_end_s = float(repeat["first_end_s"])
@@ -2050,9 +2057,12 @@ class FilmQCEngine:
         all_results: List[Dict[str, Any]] = [r for _, r in evaluated]
         passed = [(p, r) for p, r in evaluated if r.get("verdict") == "PASS"]
         if passed:
+            def _inconclusive(r: Dict[str, Any]) -> bool:      # a small-face take is not a face-gate PASS: clean takes win
+                return any(str(w).startswith("FACE_IDENTITY_INCONCLUSIVE_SMALL_FACE") for w in r.get("warnings") or [])
             winner_path, chosen_res = max(
                 passed,
-                key=lambda item: float((item[1].get("metrics") or {}).get("quality_score", 0.0)),
+                key=lambda item: (not _inconclusive(item[1]),
+                                  float((item[1].get("metrics") or {}).get("quality_score", 0.0))),
             )
             strip_target_clip = winner_path
         else:

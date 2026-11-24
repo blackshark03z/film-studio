@@ -105,6 +105,18 @@ def test_repeated_ngram_in_long_line():
     assert r and r["second_start_s"] == pytest.approx(2.2)
 
 
+def test_repeat_covers_line_tells_whole_line_twice_from_a_mid_line_stutter():
+    exp = "we leave at dawn and we do not come back"
+    stutter = _words(("we", 0.5, 0.6), ("leave", 0.6, 0.9), ("at", 0.9, 1.0), ("dawn", 1.0, 1.4),
+                     ("we", 2.2, 2.3), ("leave", 2.3, 2.6), ("at", 2.6, 2.7), ("dawn", 2.7, 3.1))
+    assert FilmQCEngine.find_repeated_copy(stutter, exp)["covers_line"] < FilmQCEngine.REPEAT_COVER_MIN
+    exp8 = "we leave at dawn and do not return"
+    whole = [("we", 0.5), ("leave", 0.8), ("at", 1.1), ("dawn", 1.4), ("and", 1.7), ("do", 2.0), ("not", 2.3), ("return", 2.6)]
+    twice = _words(*[(w, t, t + 0.25) for w, t in whole], *[(w, t + 4.0, t + 4.25) for w, t in whole])
+    r = FilmQCEngine.find_repeated_copy(twice, exp8)
+    assert r and r["covers_line"] >= FilmQCEngine.REPEAT_COVER_MIN and r["second_start_s"] == pytest.approx(4.5)
+
+
 # ---- D23: wardrobe ---------------------------------------------------------------------------------------------------
 def _samples(labs, track=0, step=0.5, t0=0.25):
     return [{"t": t0 + i * step, "track": track, "lab": list(lab)} for i, lab in enumerate(labs)]
@@ -320,3 +332,16 @@ def test_wardrobe_ignores_samples_where_the_pose_changed():
     assert wardrobe.judge({"samples": s + shrunk})["status"] == "PASS"           # face height 0.7 of baseline
     same = [{"t": 2.25 + i * 0.5, "track": 0, "lab": list(skin), "box": [110.0, 100.0, 98.0]} for i in range(4)]
     assert wardrobe.judge({"samples": s + same})["status"] == "REVIEW"           # same pose, new colour: clothing
+
+
+def test_choose_best_result_prefers_a_clean_take_over_an_inconclusive_small_face_take():
+    def res(score, warn):
+        return {"verdict": "PASS", "defects": [], "warnings": warn, "metrics": {"quality_score": score}}
+    inc = res(90.0, ["FACE_IDENTITY_INCONCLUSIVE_SMALL_FACE: CHAR_ANDRE ..."])
+    clean = res(88.0, [])
+    path, chosen, _ = FilmQCEngine.choose_best_result([(Path("a.mp4"), inc), (Path("b.mp4"), clean)], {})
+    assert path == Path("b.mp4")
+    path, chosen, _ = FilmQCEngine.choose_best_result([(Path("a.mp4"), inc), (Path("b.mp4"), res(70.0, []))], {})
+    assert path == Path("b.mp4")                                    # clean wins even with a lower score
+    path, chosen, _ = FilmQCEngine.choose_best_result([(Path("a.mp4"), inc)], {})
+    assert path == Path("a.mp4")                                    # only an inconclusive take: still kept for review

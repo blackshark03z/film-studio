@@ -487,3 +487,14 @@ def test_analyse_clip_records_face_heights():
     out = {}
     FI.analyse_clip(Path("x.mp4"), {"CHAR_ANDRE": [ANCHOR]}, None, frames_fn=lambda c, s: frames, faces_fn=faces, heights_out=out)
     assert out == {"CHAR_ANDRE": [[0.25, 0.1], [0.75, 0.2]]}
+
+
+def test_close_up_of_a_different_face_after_a_wide_shot_is_still_a_reject():
+    # 10 wide-shot samples that match, then 6 large-face samples that do not: the drift is on LARGE faces
+    sims = [0.7] * 10 + [0.1] * 6
+    hts = [[0.25 + i * 0.5, 0.06 if i < 10 else 0.35] for i in range(16)]
+    r = FI.judge_take({"CHAR_ANDRE": samples(sims)}, lead="CHAR_ANDRE", kf_cos={"CHAR_ANDRE": 0.8}, heights={"CHAR_ANDRE": hts})
+    assert r["status"] == "REJECT" and r["reject_characters"] == ["CHAR_ANDRE"]
+    small = [[0.25 + i * 0.5, 0.06] for i in range(16)]            # same drift on small faces only -> inconclusive
+    r2 = FI.judge_take({"CHAR_ANDRE": samples(sims)}, lead="CHAR_ANDRE", kf_cos={"CHAR_ANDRE": 0.8}, heights={"CHAR_ANDRE": small})
+    assert r2["status"] == FI.INCONCLUSIVE
