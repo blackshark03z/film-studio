@@ -1,3 +1,15 @@
+# 2026-11-24 15:10 — L64 dispatch_receipt intake fix; runtime tag -20
+- L64 (status CHECK_ADDED + FILM_FIXED for new waves): every real stills batch on -19 ended FAILED/ATTENTION, so V5
+  auto-resend never fired. Cause: Muse client (cc0171b4, L47 late-result) writes `dispatch_receipt.json` into
+  BATCHES_V2/<batch>; intake `discover` read it as a foreign slot receipt -> UNKNOWN_EVIDENCE. Found by p1-v2-bench.
+  Stage that should have caught it: the cc0171b4 merge — no test ran intake on a batch dir as the real client leaves it.
+  Fix a51a78ed: discover skips it (unless a slot is named "dispatch"), `stage` copies it with the other lane metadata;
+  regression test in tests/test_s2_lite_intake.py. 247 intake/runner/kf tests pass. Backlog check: one shared list of
+  producer-written batch-dir names (muse_studio) imported by an intake contract test, so a new file cannot slip again.
+- Runtime `studio-rt-20261124-20` (a51a78ed: quota-out park + L64) built + checked, manifest sha256 36152868...afc0917b.
+  Prune removed -18 (1.7 GB), kept -16/-17 (queued jobs), -19, -20. bench + farmer25 told: -20 for waves not started.
+- farmer25 had restarted a 360-take full run before the sample rule reached it; re-sent: sample 3-5 min only.
+
 # 2026-11-24 14:40 — quota-out merged; Owner: farmer = 3-5 min sample first
 - Owner: "chọn mẫu 3-5 phút sản xuất thử là đủ, chỉ chạy full khi chất lượng đạt (mình duyệt)", then "Không phải mỗi
   phim, chỉ áp dụng cho farmer trong giai đoạn ta đang hoàn thiện hệ thống và thử nghiệm sản xuất thực tế + benchmark".
