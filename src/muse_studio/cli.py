@@ -1692,12 +1692,22 @@ def cmd_lane_design(args) -> int:
     elif args.action == "spec":
         missing = [n for n in ("kind", "ids", "film_root", "wave_id", "account_id", "lease_key", "epoch", "muse_tag")
                    if getattr(args, n) in (None, "")]
+        corrections = None
+        bad = ""
+        if getattr(args, "corrections", None):
+            try:
+                corrections = json.loads(Path(args.corrections).read_text(encoding="utf-8"))
+                if not isinstance(corrections, dict):
+                    bad = "--corrections must hold a JSON object {id: text}"
+            except (OSError, ValueError) as exc:
+                bad = f"--corrections unreadable: {type(exc).__name__}: {exc}"[:300]
         out = ({"ok": False, "code": "USAGE", "reason": f"spec needs --{', --'.join(m.replace('_', '-') for m in missing)}"}
-               if missing else main_json(
+               if missing else {"ok": False, "code": "USAGE", "reason": bad} if bad else main_json(
                    "spec", project, kind=args.kind, ids=[i.strip() for i in args.ids.split(",")],
                    film_root=Path(args.film_root), wave_id=args.wave_id, account_id=args.account_id,
                    lease_key=args.lease_key, epoch=args.epoch, muse_tag=args.muse_tag, quality=args.quality,
-                   shot_version=args.shot_version, take_index=args.take_index))
+                   shot_version=args.shot_version, take_index=args.take_index,
+                   corrections=corrections))
         if out.get("ok") and args.out:
             Path(args.out).write_text(json.dumps(out["spec"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             out = {**out, "spec_path": str(Path(args.out).resolve())}
@@ -1970,6 +1980,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ld.add_argument("--quality", default="max")
     p_ld.add_argument("--shot-version", type=int, default=1)
     p_ld.add_argument("--take-index", type=int, default=1)
+    p_ld.add_argument("--corrections", help="spec (stills): JSON object {id: sentence} appended to that id's prompt")
     p_ld.add_argument("--out", help="spec: write the prepare spec JSON here")
     p_ld.add_argument("--shot-id", help="promote: design still id")
     p_ld.add_argument("--take", help="promote: the reviewed lane take image")

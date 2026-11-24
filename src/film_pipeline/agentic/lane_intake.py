@@ -1106,9 +1106,10 @@ def _keyframe_check(job: dict[str, Any], store: JobStore, afp_root: Path, muse_f
     try:
         out = (kf_checker or check_keyframes)(muse_film, items) if items else             {"status": NOT_RUN, "reason": "NO_REGISTERED_KEYFRAME", "results": [], "resend": []}
         out.setdefault("resend", [])
+        out.setdefault("corrections", {})
     except Exception as exc:   # noqa: BLE001 - a broken check must not break the intake; it is reported as NOT_RUN
         out = {"status": NOT_RUN, "reason": f"CHECK_ERROR: {type(exc).__name__}: {exc}"[:300], "results": [],
-               "resend": []}
+               "resend": [], "corrections": {}}
     out["checked_at"] = _now()
     path = afp_root / "takes" / "jobs" / job["job_dir"] / "kf_check.json"
     try:

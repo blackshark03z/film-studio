@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 try:
     from .design_check import load_shots, render_fingerprint
@@ -158,10 +158,12 @@ def _abs_shot(item: Dict[str, Any], project: Path) -> Dict[str, Any]:
 
 def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_id: str, account_id: str,
          lease_key: str, epoch: int, muse_tag: str, quality: str = "max", shot_version: int = 1,
-         take_index: int = 1) -> Dict[str, Any]:
+         take_index: int = 1, corrections: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
     """The ``afp-film lane prepare`` spec for ``ids`` plus the broker ``--child`` arguments. Stills: design still ids
     (``design_stills.json``); video: manifest shot ids with an existing first frame. A missing reference image is
-    refused here, because the fingerprint silently drops it and the take would be made without it."""
+    refused here, because the fingerprint silently drops it and the take would be made without it. ``corrections``
+    (stills only, ``{id: sentence}``) is appended to that id's prompt text; the input digest stays the design
+    fingerprint."""
     project = Path(project).resolve()
     ids = [i for i in ids if i]
     if not ids:
@@ -173,6 +175,11 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
         raise LanePlanError("USAGE", f"kind must be stills or video: {kind!r}")
     if len(ids) > limit:
         raise LanePlanError("USAGE", f"a {kind} batch holds at most {limit} slots")
+    corrections = dict(corrections or {})
+    if corrections and kind != "stills":
+        raise LanePlanError("USAGE", "corrections apply to stills only")
+    if any(k not in ids for k in corrections) or any(not isinstance(v, str) for v in corrections.values()):
+        raise LanePlanError("USAGE", "corrections must be {id: text} for listed ids")
     try:
         shots = load_shots(project)
         design = load_design_items(project)
@@ -214,7 +221,8 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
             raise LanePlanError("PROMPT_MISSING", f"{sid} has no compiled_prompt")
         slots.append({"slot_id": sid, "child_key": child_key, "shot_id": sid, "shot_version": shot_version,
                       "take_index": take_index, "input_digest": render_fingerprint(shot, False),
-                      "prompt_text": prompt, **slot})
+                      "prompt_text": prompt.rstrip() + " " + corrections[sid].strip()
+                      if corrections.get(sid, "").strip() else prompt, **slot})
         children.append(f"{child_key}={MUSE_REQUESTS_PER_SLOT}@{sid}:v{shot_version}")
     out = {"film_root": str(Path(film_root).resolve()), "muse_film": str(project), "wave_id": wave_id, "kind": kind,
            "account_id": account_id, "lease_key": lease_key, "epoch": int(epoch), "muse_tag": muse_tag,

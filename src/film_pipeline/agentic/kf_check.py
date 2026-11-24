@@ -170,6 +170,40 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
                       for f, (k, top) in zip(people, named)]}
 
 
+def _display_name(chars_by_id: dict[str, dict[str, Any]], cid: str) -> str:
+    return str((chars_by_id.get(cid) or {}).get("name") or cid)
+
+
+def correction_for(result: dict[str, Any], chars: list[dict[str, Any]]) -> str:
+    """One English sentence block (starting ``Correction: ``) that fixes the FAIL reasons of a keyframe ``result`` when
+    appended to its still prompt; ``""`` when no reason maps. Unknown reasons are ignored."""
+    by_id = {str(c.get("id")): c for c in chars if isinstance(c, dict)}
+    reasons = [str(r) for r in (result.get("reasons") or [])]
+    parts: list[str] = []
+
+    def add(text: str) -> None:
+        if text not in parts:
+            parts.append(text)
+
+    for r in reasons:
+        kind, _, arg = r.partition(":")
+        if kind == "COUNT_DUPLICATE":
+            add("Each person appears exactly once in the frame: no twins, doubles or mirror copies of anyone.")
+        elif kind == "IDENTITY_UNEXPECTED":
+            names = ", ".join(_display_name(by_id, i) for i in arg.split(",") if i)
+            if names:
+                add(f"Nobody in the frame looks like {names}; only the characters described here are present.")
+        elif kind in ("AXIS_REVERSED", "AXIS_SIDE"):
+            plan = ((result.get("items") or {}).get("axis") or {}).get("plan")
+            if isinstance(plan, dict):
+                left = next((k for k, v in plan.items() if v == "left"), None)
+                right = next((k for k, v in plan.items() if v == "right"), None)
+                if left and right:
+                    add(f"Strict placement: {_display_name(by_id, str(left))} stands on the left side of the frame "
+                        f"and {_display_name(by_id, str(right))} on the right side of the frame.")
+    return "Correction: " + " ".join(parts) if parts else ""
+
+
 # ---- io -------------------------------------------------------------------------------------------------------------
 def _read_json(path: Path) -> Any:
     try:
@@ -223,7 +257,7 @@ def face_features(image: Path, refs: dict[str, list[list[float]]]) -> list[dict[
 
 def _not_run(items: list[dict[str, Any]], reason: str) -> dict[str, Any]:
     return {"status": NOT_RUN, "reason": reason, "params": PARAMS, "resend": [],
-            "results": [{"slot_id": i.get("slot_id"), "shot_id": i.get("shot_id"), "path": str(i.get("path")),
+            "corrections": {}, "results": [{"slot_id": i.get("slot_id"), "shot_id": i.get("shot_id"), "path": str(i.get("path")),
                          "verdict": NOT_RUN, "reasons": [], "items": {}, "notes": [reason]} for i in items]}
 
 
@@ -267,5 +301,11 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
             results.append({**row, "verdict": NOT_RUN, "reasons": [], "items": {}, "notes": ["IMAGE_UNREADABLE"]})
             continue
         results.append({**row, **judge_kf(shot, chars, faces)})
+    for r in results:
+        if r["verdict"] == FAIL:
+            r["correction"] = correction_for(r, chars)
     resend = sorted({str(r["shot_id"]) for r in results if r["verdict"] == FAIL})
-    return {"status": "RUN", "reason": "", "params": PARAMS, "results": results, "resend": resend}
+    corrections = {str(r["shot_id"]): r["correction"] for r in results
+                   if r["verdict"] == FAIL and r.get("correction") and str(r["shot_id"]) in resend}
+    return {"status": "RUN", "reason": "", "params": PARAMS, "results": results, "resend": resend,
+            "corrections": corrections}

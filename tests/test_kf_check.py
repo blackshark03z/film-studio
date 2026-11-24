@@ -217,3 +217,41 @@ def test_video_jobs_are_not_keyframe_checked(tmp_path):
     out = LI.intake_job(w.job["job_key"], store=w.store, broker_db=w.broker.db_path, muse_runner=FakeMuse(w),
                         kf_checker=checker)
     assert out["ok"] and out["state"] == "REGISTERED" and "kf_check" not in out
+
+
+# ---- corrections (auto-resend) ------------------------------------------------------------------------------------
+def _fail(*reasons, plan=None):
+    return {"verdict": "FAIL", "reasons": list(reasons), "items": {"axis": {"plan": plan}} if plan else {}}
+
+
+def test_correction_for_each_reason_class():
+    assert KC.correction_for(_fail("COUNT_DUPLICATE:CHAR_ANDRE"), CHARS) == (
+        "Correction: Each person appears exactly once in the frame: no twins, doubles or mirror copies of anyone.")
+    assert KC.correction_for(_fail("IDENTITY_UNEXPECTED:CHAR_WELLS,CHAR_BRYCE"), CHARS) == (
+        "Correction: Nobody in the frame looks like Gavin Wells, Bryce Holden; only the characters described here "
+        "are present.")
+    plan = {"CHAR_BRYCE": "left", "CHAR_ANDRE": "right"}
+    want = ("Correction: Strict placement: Bryce Holden stands on the left side of the frame and Andre Quinn on the "
+            "right side of the frame.")
+    assert KC.correction_for(_fail("AXIS_REVERSED", plan=plan), CHARS) == want
+    assert KC.correction_for(_fail("AXIS_SIDE:CHAR_ANDRE", plan=plan), CHARS) == want
+
+
+def test_correction_for_dedupes_ignores_unknown_and_falls_back_to_the_id():
+    both = KC.correction_for(_fail("COUNT_DUPLICATE:CHAR_ANDRE", "SOMETHING_NEW:x", "COUNT_DUPLICATE:CHAR_BRYCE"), CHARS)
+    assert both.count("no twins") == 1 and "SOMETHING_NEW" not in both
+    assert KC.correction_for(_fail("IDENTITY_UNEXPECTED:CHAR_GHOST"), CHARS).startswith(
+        "Correction: Nobody in the frame looks like CHAR_GHOST;")
+    assert KC.correction_for(_fail("SOMETHING_NEW:x"), CHARS) == ""
+    assert KC.correction_for(_fail("AXIS_REVERSED"), CHARS) == ""   # no plan to name the sides
+    assert KC.correction_for({"verdict": "PASS", "reasons": []}, CHARS) == ""
+
+
+def test_check_keyframes_returns_corrections_for_the_resend_ids(tmp_path, monkeypatch, fake_models):
+    faces = {"a.png": [face(0.3, "CHAR_BRYCE"), face(0.7, "CHAR_ANDRE")], "b.png": [face(0.5, "CHAR_ANDRE")]}
+    monkeypatch.setattr(KC, "face_features", lambda path, refs: faces[path.name])
+    out = KC.check_keyframes(write_project(tmp_path / "p"), ITEMS)
+    assert out["resend"] == ["KF_S1"] and list(out["corrections"]) == ["KF_S1"]
+    assert out["corrections"]["KF_S1"].startswith("Correction: Strict placement:")
+    assert out["results"][0]["correction"] == out["corrections"]["KF_S1"] and "correction" not in out["results"][1]
+    assert KC.check_keyframes(tmp_path / "missing", ITEMS)["corrections"] == {}

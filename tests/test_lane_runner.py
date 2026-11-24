@@ -560,3 +560,136 @@ def test_async_collect_is_not_done_while_the_reconcile_is_unsettled(tmp_path, su
     out = run(aplan(tmp_path, [wave("w1")], accounts=("A",)), fake)
     w1 = out["waves"]["w1"]
     assert w1["state"] == "FAILED" and "BROKER_UNSETTLED" in w1["reason"] and out["accounts"]["A"]["retired"]
+
+
+# ---- V5: automatic resend of failed keyframes ---------------------------------------------------------------------
+KF_TEXT = "Correction: Each person appears exactly once in the frame: no twins, doubles or mirror copies of anyone."
+
+
+def kf_attention(wave_id: str, resend=("KF_S07",), extra_alarms=(), **over: Any) -> Dict[str, Any]:
+    alarms = [{"code": "KF_CHECK_FAIL", "detail": "resend " + ", ".join(resend)}, *extra_alarms]
+    out = {"ok": True, "code": "ATTENTION", "state": "SETTLED", "qc_state": "DONE", "ui_state": "DONE",
+           "children": [{"slot_id": "s1", "state": "RESULT"}], "alarms": alarms, "attention": True,
+           "kf_check": {"status": "RUN", "resend": list(resend), "corrections": {i: KF_TEXT for i in resend[:1]}}}
+    out.update(over)
+    return out
+
+
+def kf_waves(**kw: Any):
+    return [wave("k1", "stills", spec_args=["--take-index", "3", "--quality", "max"], **kw),
+            wave("v1", after=["k1"])]
+
+
+def states_of(out):
+    return {k: v["state"] for k, v in out["waves"].items()}
+
+
+def spec_argv(fake, wave_id):
+    return [c["argv"] for c in fake.calls if c["mod"] == "muse_studio.cli" and wave_id in c["argv"]]
+
+
+def test_kf_only_attention_is_done_and_queues_a_corrected_resend_before_the_video(tmp_path):
+    fake = Fake()
+    fake.intake_override = lambda w, n: kf_attention(w) if w == "k1" else None
+    plan = make_plan(tmp_path, kf_waves())
+    out = run(plan, fake)
+    assert states_of(out) == {"k1": "DONE", "k1_r1": "DONE", "v1": "DONE"} and list(out["waves"]) == ["k1", "k1_r1", "v1"]
+    assert out["waves"]["k1"]["kf_resend"] == {"wave_id": "k1_r1", "ids": ["KF_S07"]}
+    assert out["waves"]["k1"]["kf_attention_only"] is True
+    (argv,) = spec_argv(fake, "k1_r1")
+    assert argv[argv.index("--ids") + 1] == "KF_S07" and "--quality" in argv
+    assert argv.count("--take-index") == 1 and argv[argv.index("--take-index") + 1] == "4"
+    corr = Path(argv[argv.index("--corrections") + 1])
+    assert corr.parent == Path(plan["logs_dir"]) and json.loads(corr.read_text("utf-8")) == {"KF_S07": KF_TEXT}
+    assert "--corrections" not in spec_argv(fake, "k1")[0]
+    kinds = [(c["argv"][c["argv"].index("--job-kind") + 1]) for c in fake.of("acquire")]
+    assert kinds == ["stills", "stills", "video"]
+    rows = [json.loads(x) for x in (Path(plan["muse_film"]) / "timings.jsonl").read_text("utf-8").splitlines()]
+    (row,) = [r for r in rows if r["stage"] == "lane_kf_resend"]
+    assert (row["status"], row["wave_id"], row["kind"], row["n"], row["shots"]) == ("QUEUED", "k1", "stills", 1, "KF_S07")
+    assert out["waves"]["k1_r1"]["resend_of"] == "k1" and out["waves"]["k1_r1"]["resend_round"] == 1
+
+
+def test_second_failure_is_unresolved_and_the_video_still_runs(tmp_path):
+    fake = Fake()
+    fake.intake_override = lambda w, n: kf_attention(w) if w.startswith("k1") else None
+    plan = make_plan(tmp_path, kf_waves())
+    out = run(plan, fake)
+    assert states_of(out) == {"k1": "DONE", "k1_r1": "DONE", "v1": "DONE"} and "k1_r2" not in out["waves"]
+    assert out["waves"]["k1_r1"]["kf_unresolved"] == ["KF_S07"] and "kf_resend" not in out["waves"]["k1_r1"]
+    rows = [json.loads(x) for x in (Path(plan["muse_film"]) / "timings.jsonl").read_text("utf-8").splitlines()]
+    assert [r["status"] for r in rows if r["stage"] == "lane_kf_resend"] == ["QUEUED", "UNRESOLVED"]
+
+
+def test_resend_rounds_follow_kf_resend_max(tmp_path):
+    fake = Fake()
+    fake.intake_override = lambda w, n: kf_attention(w) if w.startswith("k1") else None
+    out = run(make_plan(tmp_path, kf_waves(), kf_resend_max=2), fake)
+    assert states_of(out) == {"k1": "DONE", "k1_r1": "DONE", "k1_r2": "DONE", "v1": "DONE"}
+    (argv,) = spec_argv(fake, "k1_r2")
+    assert argv[argv.index("--take-index") + 1] == "5"
+    assert out["waves"]["k1_r2"]["kf_unresolved"] == ["KF_S07"]
+
+
+def test_another_alarm_next_to_the_kf_alarm_stays_failed_without_resend(tmp_path):
+    fake = Fake()
+    other = {"code": "TAKE_REJECTED", "detail": "x"}
+    fake.intake_override = lambda w, n: kf_attention(w, extra_alarms=[other]) if w == "k1" else None
+    out = run(make_plan(tmp_path, kf_waves()), fake)
+    assert states_of(out) == {"k1": "FAILED", "v1": "SKIPPED"}
+
+
+@pytest.mark.parametrize("over", [{"state": "AMBIGUOUS"}, {"qc_state": "PENDING"}, {"ui_state": "FAILED"},
+                                  {"children": [{"slot_id": "s1", "state": "AMBIGUOUS"}]}, {"code": "ERROR"}])
+def test_open_custody_or_steps_are_not_kf_only(tmp_path, over):
+    fake = Fake()
+    fake.intake_override = lambda w, n: kf_attention(w, **over) if w == "k1" else None
+    out = run(make_plan(tmp_path, kf_waves()), fake)
+    assert states_of(out) == {"k1": "FAILED", "v1": "SKIPPED"}
+
+
+def test_kf_resend_max_zero_keeps_the_old_behaviour(tmp_path):
+    fake = Fake()
+    fake.intake_override = lambda w, n: kf_attention(w) if w == "k1" else None
+    out = run(make_plan(tmp_path, kf_waves(), kf_resend_max=0), fake)
+    assert states_of(out) == {"k1": "FAILED", "v1": "SKIPPED"}
+
+
+def test_a_failed_producer_exit_is_not_rescued_and_video_waves_are_never_resent(tmp_path):
+    fake = Fake()
+    fake.producer_rc = lambda a, w: 1 if w == "k1" else 0
+    fake.intake_override = lambda w, n: kf_attention(w)
+    out = run(make_plan(tmp_path, kf_waves()), fake)
+    assert states_of(out) == {"k1": "FAILED", "v1": "SKIPPED"}
+    fake2 = Fake()
+    fake2.intake_override = lambda w, n: kf_attention(w) if w == "v1" else None
+    (tmp_path / "b").mkdir()
+    out2 = run(make_plan(tmp_path / "b", kf_waves()), fake2)
+    assert states_of(out2) == {"k1": "DONE", "v1": "FAILED"}
+
+
+def test_resend_id_is_unique_and_within_the_wave_id_limit(tmp_path):
+    long_id = "k" * 40
+    fake = Fake()
+    fake.intake_override = lambda w, n: kf_attention(w) if w == long_id else None
+    out = run(make_plan(tmp_path, [wave(long_id, "stills"), wave("k" * 38 + "_r", "stills")]), fake)
+    new = [k for k in out["waves"] if k not in (long_id, "k" * 38 + "_r")]
+    assert len(new) == 1 and len(new[0]) <= 40 and new[0].endswith("_r1") and out["waves"][new[0]]["state"] == "DONE"
+
+
+def test_bad_kf_resend_max_is_rejected(tmp_path):
+    for bad in (-1, "x", True, 1.5):
+        with pytest.raises(LR.PlanError):
+            make_plan(tmp_path, [wave("a")], kf_resend_max=bad)
+
+
+def test_run_plan_counts_resend_waves_as_done(tmp_path):
+    fake = Fake()
+    fake.intake_override = lambda w, n: kf_attention(w) if w == "k1" else None
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps({"film_root": str(tmp_path / "film"), "muse_film": str(tmp_path / "muse"),
+                                     "muse_tag": "t", "python": "py", "logs_dir": str(tmp_path / "logs"),
+                                     "accounts": ["A"], "waves": kf_waves(), "backoff_s": 1}), encoding="utf-8")
+    (tmp_path / "muse").mkdir()
+    out, code = LR.run_plan(plan_path, runner=fake)
+    assert code == 0 and out["ok"] and out["counts"]["DONE"] == 3
