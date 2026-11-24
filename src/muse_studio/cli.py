@@ -60,7 +60,7 @@ try:
         SessionInvalidException,
     )
     from .core.keyframe_composer import KeyframeComposer
-    from .core import kf_staging
+    from .core import kf_face_check, kf_staging
     from .core.design_check import WaveInFlightError
     from .core.lane_leases import LeaseRegistry
     from .core.master_assembler import MasterAssembler
@@ -85,7 +85,7 @@ except ImportError:
         SessionInvalidException,
     )
     from core.keyframe_composer import KeyframeComposer
-    from core import kf_staging
+    from core import kf_face_check, kf_staging
     from core.design_check import WaveInFlightError
     from core.lane_leases import LeaseRegistry
     from core.master_assembler import MasterAssembler
@@ -735,6 +735,28 @@ def cmd_preflight(args) -> int:
             else:
                 staging_warnings.append(kf_staging.format_finding(f))
 
+    # L69b: measure each lead shot's keyframe still with the take face gate (WARN; --strict-face makes it HARD)
+    face_warnings: List[str] = []
+    face_summary: Dict[str, Any] = {"checked": 0, "weak": 0, "skipped": "NO_MANIFEST_OR_BIBLE"}
+    strict_face = bool(getattr(args, "strict_face", False))
+    if manifest and bible:
+        try:
+            face_findings, face_summary = kf_face_check.check_shots(
+                list(manifest.get("shots") or []), bible, pdir, strict=strict_face)
+        except Exception as exc:  # noqa: BLE001 - never let the WARN check break preflight; strict reports it
+            face_findings, face_summary = [], {"checked": 0, "weak": 0, "rows": [],
+                                               "skipped": f"ERROR: {type(exc).__name__}: {exc}"[:160]}
+        for f in face_findings:
+            if f["severity"] == "HARD":
+                all_errors.append({"shot_id": f.get("shot_id") or "KF_FACE", "severity": "HARD",
+                                   "error": f"{f['class']}: {f['finding']} | fix: {f['fix']}"})
+            else:
+                face_warnings.append(kf_staging.format_finding(f))
+        if strict_face and kf_face_check.unverified(face_summary):
+            all_errors.append({"shot_id": "KF_FACE", "severity": "HARD",
+                               "error": f"KF_LEAD_FACE_UNVERIFIED: --strict-face could not measure the keyframes "
+                                        f"({face_summary.get('skipped')})"})
+
     srt_coverage: Optional[Dict[str, Any]] = None
     srt_p, ch_p = _resolve_srt_and_chapters(
         pdir,
@@ -758,6 +780,8 @@ def cmd_preflight(args) -> int:
         "errors": all_errors,
         "warnings": cov_warnings,
         "kf_staging_warnings": staging_warnings,
+        "kf_face_warnings": face_warnings,
+        "kf_face_check": {k: face_summary.get(k) for k in ("checked", "weak", "skipped")},
         "srt_gate": srt_gate,
         "keyframe_gate": keyframe_gate,
     }
@@ -774,6 +798,10 @@ def cmd_preflight(args) -> int:
         print(f"    [DOP_WARNING] {w}")
     for w in staging_warnings[:8]:
         print(f"    [KF_STAGING_WARN] {w}")
+    for w in face_warnings[:8]:
+        print(f"    [KF_FACE_WARN] {w}")
+    if face_summary.get("skipped") and face_summary.get("skipped") != "NO_LEAD":
+        print(f"    [KF_FACE_SKIPPED] keyframe face check did not run: {face_summary['skipped']}")
     return 0 if len(all_errors) == 0 else 1
 
 
@@ -1949,7 +1977,8 @@ def cmd_lane_design(args) -> int:
                    film_root=Path(args.film_root), wave_id=args.wave_id, account_id=args.account_id,
                    lease_key=args.lease_key, epoch=args.epoch, muse_tag=args.muse_tag, quality=args.quality,
                    shot_version=args.shot_version, take_index=args.take_index,
-                   corrections=corrections, parallel=bool(args.parallel_take)))
+                   corrections=corrections, parallel=bool(args.parallel_take),
+                   strict_face=bool(getattr(args, "strict_face", False))))
         if out.get("ok") and args.out:
             Path(args.out).write_text(json.dumps(out["spec"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             out = {**out, "spec_path": str(Path(args.out).resolve())}
@@ -2132,6 +2161,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--chapters", default=None)
     p_pre.add_argument("--no-srt-gate", action="store_true",
                        help="Skip the SRT coverage gate (preflight_report.json: srt_gate=SKIPPED_BY_FLAG)")
+    p_pre.add_argument("--strict-face", action="store_true",
+                       help="Make KF_LEAD_FACE_WEAK (the keyframe's lead face would fail the take face gate) a HARD "
+                            "error; also HARD when the check cannot run (no models). Default: WARN")
     p_pre.set_defaults(func=cmd_preflight)
 
     p_kf = sub.add_parser("keyframes")
@@ -2242,6 +2274,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="plan: plan scene keyframes despite HARD kf_staging findings (recorded in the result)")
     p_ld.add_argument("--allow-wave-conflict", action="store_true",
                       help="plan: write even though it re-fingerprints a slot of a wave still in flight (recorded)")
+    p_ld.add_argument("--strict-face", action="store_true",
+                      help="spec (video): refuse with KF_LEAD_FACE_WEAK when a lead shot's first frame would fail the "
+                           "take face gate (default: WARN in the result's face_warnings)")
     p_ld.add_argument("--shot-id", help="promote: design still id")
     p_ld.add_argument("--take", help="promote: the reviewed lane take image")
     p_ld.set_defaults(func=cmd_lane_design)

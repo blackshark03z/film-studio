@@ -410,11 +410,30 @@ def rekey_findings(shots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 # cannot verify identity and the video model cannot hold it (L69: 7 farmer25 shots failed 4-7 sends each). No beat or
 # shot field marks "identity-critical" in the code, so this is WARN only.
 _FULL_RE = re.compile(r"\bfull[- ](?:body|shot|figure|length)\b|\bfigure in full\b", re.I)
+_PLACE = r"(?:road|street|path|hall|hallway|corridor|lane|row|aisle|track|valley|river|field|line|slope|tunnel)"
 _FACE_AWAY_RE = re.compile(
     r"\b(?:(?:face|head|gaze|eyes?|chin)\s+(?:is\s+|are\s+)?(?:down(?:cast|ward)?|lowered|bowed|averted|turned away|"
-    r"away|hidden|buried)|(?:looks?|looking|stares?|staring|gazes?|gazing|eyes?)\s+(?:down|away)|heads?\s+(?:down|bowed|"
-    r"lowered)|(?:back|rear) (?:is )?(?:to|toward|towards) (?:the )?camera|faces? away|turned away|seen from behind|"
-    r"from behind)\b", re.I)
+    r"away|hidden|buried)|(?:looks?|looking|stares?|staring|gazes?|gazing|eyes?)\s+(?:down(?!\s+(?:the|a|an)\s+(?:\w+\s+){0,2}"
+    + _PLACE + r"\b)|away)|heads?\s+(?:down|bowed|"
+    r"lowered)|(?:back|rear) (?:is )?(?:to|toward|towards) (?:the )?camera|faces? away|turned away|"
+    r"(?:seen|shown|shot|filmed|viewed|framed|photographed|glimpsed|view|angle)\s+from behind)\b", re.I)
+# "does not look away", "never once looks away": the direction is denied, not directed
+_NEGATED_RE = re.compile(r"(?:\bnot|n['’]t|\bnever|\bno longer|\bwithout|\bnor)\s+(?:\w+\s+){0,2}$", re.I)
+
+
+def face_away_phrase(text: str) -> str:
+    """The first phrase of ``text`` that puts the lead's face down/away, or ``""``. A negated phrase ('does not look
+    away'), 'lit from behind' and 'looks down the road' are not a face turned away."""
+    for m in _FACE_AWAY_RE.finditer(text or ""):
+        if not _NEGATED_RE.search(text[max(0, m.start() - 32):m.start()]):
+            return m.group(0)
+    return ""
+
+
+def is_insert_item(it: Dict[str, Any]) -> bool:
+    """A prop/state insert (no person to verify): by shot_role/framing, ``cutaway_type`` or ``staging.kind``."""
+    return (str(it.get("shot_role") or "").lower() == "insert" or "insert" in str(it.get("framing") or "").lower()
+            or it.get("cutaway_type") == "prop_insert" or (it.get("staging") or {}).get("kind") == "state_insert")
 
 
 def lead_face_findings(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -429,18 +448,16 @@ def lead_face_findings(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> Li
     for it in items:
         if lead not in [str(c) for c in it.get("characters_present") or []]:
             continue
-        if (str(it.get("shot_role") or "").lower() == "insert" or "insert" in str(it.get("framing") or "").lower()
-                or it.get("cutaway_type") == "prop_insert"
-                or (it.get("staging") or {}).get("kind") == "state_insert"):
+        if is_insert_item(it):
             continue
         framing = str(it.get("framing") or "")
         why = ""
         if framing_tier(framing) == "wide" or _FULL_RE.search(framing):
             why = f"framing '{framing}' puts the lead's face under ~10% of the frame height"
         else:
-            m = _FACE_AWAY_RE.search(str(it.get("opening_state") or ""))
-            if m:
-                why = f"opening_state '{m.group(0)}' has the lead's face down/away"
+            phrase = face_away_phrase(str(it.get("opening_state") or ""))
+            if phrase:
+                why = f"opening_state '{phrase}' has the lead's face down/away"
         if why:
             out.append(_f("LEAD_FACE_UNVERIFIABLE", "WARN", it,
                           f"{why}: the face gate cannot verify identity and the video model cannot hold it",

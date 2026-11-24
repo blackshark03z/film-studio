@@ -250,8 +250,18 @@ def real_faces(frame: Any) -> list[dict[str, Any]]:
     "box": (centre x px, centre y px, height px)}``. The shared YuNet/SFace instances are serialised inside ``studio_face.backend``."""
     from studio_face.backend import detect_faces, face_embedding
     return [{"hr": b.height_ratio, "score": b.score, "emb": face_embedding(frame, b),
-             "box": (b.x + b.w / 2, b.y + b.h / 2, b.h)}
+             "box": (b.x + b.w / 2, b.y + b.h / 2, b.h), "yaw": yaw_ratio(b.landmarks)}
             for b in detect_faces(frame, min_score=FACE_MIN_SCORE)]
+
+
+def yaw_ratio(landmarks: list[float]) -> float | None:
+    """Head-turn proxy from the 5 YuNet landmarks (right eye, left eye, nose, ...): nose offset from the eye midpoint
+    over the eye distance. ~0 frontal, about +-0.5 or more a profile; None without landmarks. Informational only."""
+    if len(landmarks) < 6:
+        return None
+    (rx, _ry), (lx, _ly), (nx, _ny) = landmarks[0:2], landmarks[2:4], landmarks[4:6]
+    eye = abs(lx - rx)
+    return None if eye <= 1e-6 else round((nx - (rx + lx) / 2) / eye, 3)
 
 
 def reference_embeddings_from_paths(paths: dict[str, list[str]]) -> dict[str, list[list[float]]]:
@@ -298,6 +308,26 @@ def _assign(faces: list[dict[str, Any]], refs: dict[str, list[list[float]]]) -> 
         biggest = max(float(f["hr"]) for f in fs)
         got[cid] = max((f for f in fs if float(f["hr"]) >= SIZE_TIE * biggest), key=lambda f: f["cos"])
     return got
+
+
+def judge_keyframe_face(kf_faces: list[dict[str, Any]], refs: dict[str, list[list[float]]], lead: str, *,
+                        min_hr: float = SMALL_FACE_HR, min_cos: float = FACE_ID_MIN) -> dict[str, Any]:
+    """Would the lead's face in this keyframe (``real_faces`` output) fail the take gate? The take gate samples faces
+    with the same candidate rule (score, ``FACE_MIN_HEIGHT``), names them with ``_assign`` and judges the cosine to the
+    anchor against ``FACE_ID_MIN``; a face under ``SMALL_FACE_HR`` of the frame height is the size where the gate's
+    verdict stops being reliable. WEAK reasons: NO_FACE (no candidate face is the lead), SMALL_FACE, OFF_IDENTITY."""
+    base: dict[str, Any] = {"lead": lead, "params": {"min_hr": min_hr, "min_cos": min_cos, "face_min_height": FACE_MIN_HEIGHT,
+                                                     "face_min_score": FACE_MIN_SCORE}}
+    if not refs.get(lead):
+        return {**base, "status": NOT_RUN, "reason": "NO_ANCHOR_FACE", "reasons": []}
+    got = _assign(kf_faces, {c: r for c, r in refs.items() if r}).get(lead)
+    if got is None:
+        return {**base, "status": "WEAK", "reasons": ["NO_FACE"], "hr": None, "cos": None, "yaw": None, "score": None,
+                "faces": len(_candidates(kf_faces))}
+    hr, cos = float(got["hr"]), float(got["cos"])
+    reasons = (["SMALL_FACE"] if hr < min_hr else []) + (["OFF_IDENTITY"] if cos < min_cos else [])
+    return {**base, "status": "WEAK" if reasons else "OK", "reasons": reasons, "hr": round(hr, 4),
+            "cos": round(cos, SIM_DECIMALS), "yaw": got.get("yaw"), "score": round(float(got.get("score", 1.0)), 3)}
 
 
 def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[dict[str, Any]] | None = None, *,

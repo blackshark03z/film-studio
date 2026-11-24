@@ -1,0 +1,110 @@
+"""L69b: measure the approved keyframe still itself before any video send.
+
+The take gate (``studio_face.face_identity``) judges the lead's face in every sampled frame of a take. A keyframe
+whose lead face is tiny, missing or off the anchor makes the take fail 4-7 sends in a row (farmer25 L69), and the text
+rules of ``kf_staging`` catch only part of those. This module runs the SAME detector, embedder, candidate rule and
+thresholds (``studio_face.face_identity``: ``judge_keyframe_face`` reuses ``FACE_ID_MIN``, ``SMALL_FACE_HR``,
+``FACE_MIN_HEIGHT``) on the keyframe and reports ``KF_LEAD_FACE_WEAK`` (WARN; ``strict`` makes it HARD).
+
+Read-only: it reads the keyframe and the anchor images, never writes. No models -> an explicit ``skipped`` summary,
+never a silent pass.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from . import kf_staging
+except ImportError:  # script-style import (see cli.py)
+    from core import kf_staging
+
+CODE = "KF_LEAD_FACE_WEAK"
+FIX = ("re-key the shot: the lead's face must be frontal-ish, clear and >= ~12% of the frame height (medium or "
+       "closer, or a second angle) before a video send; do not resend the take with the same keyframe")
+
+
+def _finding(shot: Dict[str, Any], rep: Dict[str, Any], severity: str) -> Dict[str, Any]:
+    bits = []
+    if rep.get("hr") is not None:
+        bits.append(f"face height {rep['hr'] * 100:.1f}% of frame")
+    if rep.get("cos") is not None:
+        bits.append(f"cos to anchor {rep['cos']:.2f}")
+    if rep.get("yaw") is not None:
+        bits.append(f"yaw {rep['yaw']:+.2f}")
+    return {"source": "kf_face_check", "class": CODE, "severity": severity, "beat_id": shot.get("beat_id"),
+            "shot_id": shot.get("shot_id"), "reasons": rep.get("reasons"),
+            "finding": f"the lead's face in the keyframe would fail the take face gate ({', '.join(rep.get('reasons') or [])}"
+                       + (f"; {', '.join(bits)}" if bits else "") + ")",
+            "fix": FIX}
+
+
+def unverified(summary: Dict[str, Any]) -> bool:
+    """True when the check could not run for a reason that matters (models / OpenCV missing, crash). ``NO_LEAD``
+    (nothing to check) is not one. ``--strict-face`` treats an unverified check as a block: never a silent pass."""
+    skipped = summary.get("skipped")
+    return bool(skipped) and skipped != "NO_LEAD"
+
+
+def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_dir: Path, *, strict: bool = False,
+                only_ids: Optional[Sequence[str]] = None,
+                faces_fn: Optional[Callable[[Path], List[Dict[str, Any]]]] = None,
+                refs_fn: Optional[Callable[[Dict[str, List[str]]], Dict[str, List[List[float]]]]] = None
+                ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """``(findings, summary)`` for every non-insert shot that features the lead and has an existing keyframe still.
+    ``faces_fn(path)`` / ``refs_fn({cid: [anchor paths]})`` are injectable for tests (default: the take gate's
+    ``real_faces`` / ``reference_embeddings_from_paths``). ``only_ids`` limits the shots (the rest are not counted)."""
+    from studio_face import face_identity as fi
+    from studio_face.characters import lead_character
+    summary: Dict[str, Any] = {"checked": 0, "weak": 0, "skipped": None, "rows": []}
+    shots = [s for s in shots if isinstance(s, dict)]
+    chars = [c for c in (bible or {}).get("characters") or [] if isinstance(c, dict)]
+    lead = lead_character(shots, chars, bible=bible)
+    if not lead:
+        summary["skipped"] = "NO_LEAD"
+        return [], summary
+    if faces_fn is None or refs_fn is None:
+        try:
+            import cv2  # noqa: F401
+            from studio_face.backend import models_available
+            if not models_available():
+                summary["skipped"] = "MODELS_MISSING"
+                return [], summary
+        except ImportError as exc:
+            summary["skipped"] = f"OPENCV_MISSING: {exc}"[:120]
+            return [], summary
+    if faces_fn is None:
+        def faces_fn(path: Path) -> List[Dict[str, Any]]:  # noqa: E306 - the take gate's own detector on the still
+            import cv2
+            img = cv2.imread(str(path))
+            return fi.real_faces(img) if img is not None else []
+    refs_fn = refs_fn or fi.reference_embeddings_from_paths
+    anchors_dir = Path(project_dir) / "assets" / "anchors"
+    ref_cache: Dict[str, List[List[float]]] = {}
+    keep = set(only_ids) if only_ids is not None else None
+    out: List[Dict[str, Any]] = []
+    for shot in shots:
+        sid = str(shot.get("shot_id") or "")
+        if keep is not None and sid not in keep:
+            continue
+        present = [str(c) for c in shot.get("characters_present") or []]
+        if lead not in present or kf_staging.is_insert_item(shot):
+            continue
+        ff = str(shot.get("first_frame_path") or "")
+        if not ff or not Path(ff).is_file():
+            continue   # preflight's KEYFRAME_MISSING already reports it
+        ctx = fi.build_context(shot, chars, anchors_dir, lead=lead)
+        for cid, lst in (ctx.get("anchors") or {}).items():
+            if cid not in ref_cache:
+                ref_cache[cid] = (refs_fn({cid: [p for p, _ in lst]}) or {}).get(cid, [])
+        refs = {cid: ref_cache[cid] for cid in (ctx.get("anchors") or {}) if ref_cache.get(cid)}
+        rep = fi.judge_keyframe_face(faces_fn(Path(ff)), refs, lead)
+        if rep["status"] == fi.NOT_RUN:
+            summary["rows"].append({"shot_id": sid, **{k: rep.get(k) for k in ("status", "reason")}})
+            continue
+        summary["checked"] += 1
+        summary["rows"].append({"shot_id": sid, **{k: rep.get(k) for k in ("status", "reasons", "hr", "cos", "yaw")}})
+        if rep["status"] == "WEAK":
+            summary["weak"] += 1
+            out.append(_finding(shot, rep, "HARD" if strict else "WARN"))
+    return out, summary
