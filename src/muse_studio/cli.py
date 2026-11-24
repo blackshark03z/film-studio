@@ -60,6 +60,8 @@ try:
         SessionInvalidException,
     )
     from .core.keyframe_composer import KeyframeComposer
+    from .core import kf_staging
+    from .core.design_check import WaveInFlightError
     from .core.lane_leases import LeaseRegistry
     from .core.master_assembler import MasterAssembler
     from .core.autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic
@@ -83,6 +85,8 @@ except ImportError:
         SessionInvalidException,
     )
     from core.keyframe_composer import KeyframeComposer
+    from core import kf_staging
+    from core.design_check import WaveInFlightError
     from core.lane_leases import LeaseRegistry
     from core.master_assembler import MasterAssembler
     from core.autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic
@@ -411,14 +415,19 @@ def cmd_accounts_redeem(args) -> int:
 
 def cmd_compile(args) -> int:
     pdir = Path(args.project_dir)
-    j_out, c_out, manifest = ScreenplayCompiler.compile_project_dir(
-        project_dir=pdir,
-        beats_path=Path(args.beats) if args.beats else None,
-        audio_mode=args.audio_mode,
-        strict_bible=not args.no_strict_bible,
-        cinematic_cutaways=bool(getattr(args, "cinematic_cutaways", False)),
-        prompt_style=getattr(args, "prompt_style", "default") or "default",
-    )
+    try:
+        j_out, c_out, manifest = ScreenplayCompiler.compile_project_dir(
+            project_dir=pdir,
+            beats_path=Path(args.beats) if args.beats else None,
+            audio_mode=args.audio_mode,
+            strict_bible=not args.no_strict_bible,
+            cinematic_cutaways=bool(getattr(args, "cinematic_cutaways", False)),
+            prompt_style=getattr(args, "prompt_style", "default") or "default",
+            allow_wave_conflict=bool(getattr(args, "allow_wave_conflict", False)),
+        )
+    except WaveInFlightError as exc:
+        print(f"[!] compile refused, nothing written: {exc}", file=sys.stderr)
+        return 1
     print(f"[+] Đã biên dịch {manifest['total_shots']} shots -> {j_out}")
     print(f"    CSV: {c_out}")
     if manifest["bible_warnings"]:
@@ -427,6 +436,8 @@ def cmd_compile(args) -> int:
         print(f"[!] Coverage warnings ({len(manifest['coverage_warnings'])}):")
         for w in manifest["coverage_warnings"][:10]:
             print(f"    - {w}")
+    for f in kf_staging.rekey_findings(list(manifest.get("shots") or [])):
+        print(f"[!] {kf_staging.format_finding(f)}")
     if not getattr(args, "no_export_srt", False):
         _export_srt_after_compile(pdir)
     return 0
@@ -714,6 +725,16 @@ def cmd_preflight(args) -> int:
     keyframe_gate, kf_errors = _keyframe_gate_errors(pdir, manifest)
     all_errors.extend(kf_errors)
 
+    # WS-B: keyframe staging defects (axis words, framing vs opening_state, reverse OTS, prop-state key) before any still
+    staging_warnings: List[str] = []
+    if manifest and bible:
+        for f in kf_staging.check(list(manifest.get("shots") or []), bible):
+            if f["severity"] == "HARD":
+                all_errors.append({"shot_id": f.get("shot_id") or f.get("beat_id") or "KF_STAGING",
+                                   "severity": "HARD", "error": f"{f['class']}: {f['finding']} | fix: {f['fix']}"})
+            else:
+                staging_warnings.append(kf_staging.format_finding(f))
+
     srt_coverage: Optional[Dict[str, Any]] = None
     srt_p, ch_p = _resolve_srt_and_chapters(
         pdir,
@@ -736,6 +757,7 @@ def cmd_preflight(args) -> int:
         "passed": len(all_errors) == 0,
         "errors": all_errors,
         "warnings": cov_warnings,
+        "kf_staging_warnings": staging_warnings,
         "srt_gate": srt_gate,
         "keyframe_gate": keyframe_gate,
     }
@@ -750,6 +772,8 @@ def cmd_preflight(args) -> int:
         print(f"    [{item['severity']}] {item['shot_id']}: {item['error']}")
     for w in cov_warnings[:8]:
         print(f"    [DOP_WARNING] {w}")
+    for w in staging_warnings[:8]:
+        print(f"    [KF_STAGING_WARN] {w}")
     return 0 if len(all_errors) == 0 else 1
 
 
@@ -1904,7 +1928,9 @@ def cmd_lane_design(args) -> int:
         from core.lane_plan import main_json
     project = Path(args.project)
     if args.action == "plan":
-        out = main_json("plan", project, groups=args.group or None)
+        out = main_json("plan", project, groups=args.group or None,
+                        allow_staging=getattr(args, "allow_staging", False),
+                        allow_wave_conflict=getattr(args, "allow_wave_conflict", False))
     elif args.action == "spec":
         missing = [n for n in ("kind", "ids", "film_root", "wave_id", "account_id", "lease_key", "epoch", "muse_tag")
                    if getattr(args, n) in (None, "")]
@@ -2033,6 +2059,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Prompt layout: default (frozen arm A) or sixpart (opt-in labelled sections, arm B)")
     p_comp.add_argument("--no-export-srt", action="store_true",
                         help="Do not save the adapted SRT to <source srt folder>/final/ after compiling")
+    p_comp.add_argument("--allow-wave-conflict", action="store_true",
+                        help="Write the manifest even if it re-fingerprints a slot of a lane wave still in flight (D6)")
     p_comp.set_defaults(func=cmd_compile)
 
     p_pre = sub.add_parser("preprod", help="Fast pre-production: prepare LLM tasks, then finish to a rated manifest")
@@ -2210,6 +2238,10 @@ def build_parser() -> argparse.ArgumentParser:
                            "is refused while the first is unresolved")
     p_ld.add_argument("--corrections", help="spec (stills): JSON object {id: sentence} appended to that id's prompt")
     p_ld.add_argument("--out", help="spec: write the prepare spec JSON here")
+    p_ld.add_argument("--allow-staging", action="store_true",
+                      help="plan: plan scene keyframes despite HARD kf_staging findings (recorded in the result)")
+    p_ld.add_argument("--allow-wave-conflict", action="store_true",
+                      help="plan: write even though it re-fingerprints a slot of a wave still in flight (recorded)")
     p_ld.add_argument("--shot-id", help="promote: design still id")
     p_ld.add_argument("--take", help="promote: the reviewed lane take image")
     p_ld.set_defaults(func=cmd_lane_design)

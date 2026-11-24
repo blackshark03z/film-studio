@@ -23,11 +23,13 @@ try:
     from . import preprod as P
     from .film_ledger_lock import film_ledger_lock
     from .preprod_axis import beat_axis_findings
+    from . import kf_staging
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core.film_ledger_lock import film_ledger_lock
     from core.preprod_axis import beat_axis_findings
+    from core import kf_staging
     from core.screenplay_compiler import ScreenplayCompiler
 
 LENSES = ("continuity", "story_flow", "generability")
@@ -134,6 +136,10 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
                     and not b.get("dialogue"):
                 out.append(_finding("DUPLICATE_ACTION", "WARN", bid, "same action_summary as the previous beat"))
         prev = b
+
+    # WS-B keyframe staging: axis words, framing vs opening_state, reverse OTS (the fix hint rides in the finding)
+    for f in kf_staging.check(beats, bible):
+        out.append(_finding(f["class"], f["severity"], f.get("beat_id"), f"{f['finding']} | fix: {f['fix']}"))
 
     # props: a prop named in a beat should have a tracked state somewhere in the ledger
     for prop in bible.get("props_ledger") or []:

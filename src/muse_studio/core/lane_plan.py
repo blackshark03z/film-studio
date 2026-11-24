@@ -20,14 +20,17 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 try:
-    from .design_check import load_shots, render_fingerprint
+    from .design_check import WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint, resolve_paths
+    from . import kf_staging
     from .design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
-    from .film_ledger_lock import film_ledger_lock, write_design_bytes
+    from .film_ledger_lock import film_ledger_lock
     from .keyframe_composer import KeyframeComposer
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
-    from core.design_check import load_shots, render_fingerprint
+    from core.design_check import (WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint,
+                                   resolve_paths)
+    from core import kf_staging
     from core.design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
-    from core.film_ledger_lock import film_ledger_lock, write_design_bytes
+    from core.film_ledger_lock import film_ledger_lock
     from core.keyframe_composer import KeyframeComposer
 
 BIBLE_NAME = "story_bible.json"
@@ -131,11 +134,38 @@ def _current_plan(project: Path, groups: Sequence[str] = GROUPS) -> Dict[str, Di
     return this_run
 
 
-def plan(project: Path, groups: Sequence[str] = GROUPS) -> Dict[str, Any]:
+def staging_gate(project: Path) -> List[Dict[str, Any]]:
+    """HARD keyframe-staging findings (kf_staging: axis words, framing vs opening_state, key/prop-state collision) of
+    the live manifest. Empty when the manifest or bible cannot be read (the planner reports that itself)."""
+    try:
+        bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
+        manifest = _load_manifest(project)
+    except LanePlanError:
+        return []
+    if not isinstance(bible, dict):
+        return []
+    return [f for f in kf_staging.check([s for s in manifest["shots"] if isinstance(s, dict)], bible)
+            if f["severity"] == "HARD"]
+
+
+def plan(project: Path, groups: Sequence[str] = GROUPS, *, allow_staging: bool = False,
+         allow_wave_conflict: bool = False) -> Dict[str, Any]:
     """Record the planner's missing design stills of ``groups`` in ``design_stills.json``. Existing items are kept; an
     item the planner lists again is replaced by its current form (prompt or refs may have changed). Turnarounds are
-    planned only for characters whose anchor file exists (the planner's own rule), so they come in a second wave."""
+    planned only for characters whose anchor file exists (the planner's own rule), so they come in a second wave.
+
+    Two gates (WS-B), both refusals with a fix hint and an explicit override recorded in the result:
+    ``KF_STAGING_BLOCKED`` (a scene keyframe would be drawn from a staging defect) and ``WAVE_IN_FLIGHT`` (the write
+    would re-fingerprint a slot of a wave still outstanding: D6)."""
     project = Path(project)
+    overrides: List[str] = []
+    if "scenes" in groups:
+        blocked = staging_gate(project)
+        if blocked and not allow_staging:
+            raise LanePlanError("KF_STAGING_BLOCKED", "; ".join(kf_staging.format_finding(f) for f in blocked[:5])
+                                + (f" (+{len(blocked) - 5} more)" if len(blocked) > 5 else ""))
+        if blocked:
+            overrides.append("allow_staging")
     current = _current_plan(project, groups)
     try:
         items = load_design_items(project)
@@ -150,8 +180,23 @@ def plan(project: Path, groups: Sequence[str] = GROUPS) -> Dict[str, Any]:
         planned.append(sid)
     doc = {"version": 1, "items": [items[k] for k in sorted(items)]}
     data = (json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-    write_design_bytes(project, project / DESIGN_STILLS_NAME, data)
-    return {"ok": True, "planned": planned, "items_total": len(items), "design_stills": str(project / DESIGN_STILLS_NAME)}
+    # D6: the check and the write are ONE step under the film-ledger lock (a lane may record PENDING_SEND any time before)
+    with film_ledger_lock(project):
+        try:
+            conflicts = outstanding_wave_conflicts(
+                project, {sid: resolve_paths(project, it) for sid, it in current.items()})
+        except (OSError, ValueError) as exc:
+            raise LanePlanError("DESIGN_STILLS_INVALID", str(exc)) from None
+        if conflicts and not allow_wave_conflict:
+            raise LanePlanError("WAVE_IN_FLIGHT", str(WaveInFlightError(conflicts)))
+        if conflicts:
+            overrides.append("allow_wave_conflict")
+        (project / DESIGN_STILLS_NAME).write_bytes(data)
+    result = {"ok": True, "planned": planned, "items_total": len(items),
+              "design_stills": str(project / DESIGN_STILLS_NAME)}
+    if overrides:
+        result["overrides"] = overrides
+    return result
 
 
 def _abs_shot(item: Dict[str, Any], project: Path) -> Dict[str, Any]:
@@ -295,7 +340,8 @@ def main_json(action: str, project: Path, **kw: Any) -> Dict[str, Any]:
     """CLI entry: one result object, ``{"ok": False, "code", "reason"}`` on a refusal."""
     try:
         if action == "plan":
-            return plan(project, kw.get("groups") or GROUPS)
+            return plan(project, kw.get("groups") or GROUPS, allow_staging=bool(kw.get("allow_staging")),
+                        allow_wave_conflict=bool(kw.get("allow_wave_conflict")))
         if action == "spec":
             return spec(project, **kw)
         if action == "promote":
