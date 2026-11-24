@@ -1129,9 +1129,9 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
         # JSON round trip: fresh and cached results then have the same types, and the cache gets its own copy.
         return json.loads(json.dumps(res, ensure_ascii=False, default=str))
 
-    if len(jobs) > 1 and any(len((s.get("dialogue") or s.get("dialogue_text") or "").strip()) > 3
-                             for _, s, _ in jobs.values()):
-        FilmQCEngine.get_whisper_model()
+    # Every evaluated shot is listened to (dialogue WER, or stray speech on a silent shot). The ASR model (GPU when
+    # usable) loads on first use under FilmQCEngine's lock, so worker threads do not race; nothing loads when every
+    # candidate comes from the cache.
     fresh: Dict[Any, Dict[str, Any]] = {}
     if len(jobs) > 1:
         with ThreadPoolExecutor(max_workers=_qc_workers(len(jobs))) as pool:
@@ -1143,6 +1143,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
             fresh[job] = _evaluate(cp, s, md)
     n_items = sum(len(v) for v in shot_items.values())
     stats.update(qc_evaluated=len(jobs), qc_reused=n_items - len(jobs), qc_full=full)
+    if jobs:
+        stats["asr_device"] = FilmQCEngine.whisper_device() or "unavailable"
 
     eval_map: Dict[str, Tuple[Optional[Path], Dict[str, Any], List[Dict[str, Any]]]] = {}
     for s, _cands, strip_p, min_dur, _fp in shots_with_cands:
@@ -1300,7 +1302,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
         "render_fingerprints": render_fingerprints,
         # This run's incremental-audit counters (`qc_audit_cache.json` holds the reused evaluations).
         "qc_cache": {"engine_version": QC_ENGINE_VERSION, "evaluated": stats.get("qc_evaluated", 0),
-                     "reused": stats.get("qc_reused", 0), "full": full},
+                     "reused": stats.get("qc_reused", 0), "full": full, "asr_device": stats.get("asr_device")},
     }
     audit_path.write_text(json.dumps(audit_data, indent=2, ensure_ascii=False), encoding="utf-8")
     try:
