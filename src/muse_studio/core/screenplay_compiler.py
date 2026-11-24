@@ -920,14 +920,12 @@ class ScreenplayCompiler:
                 # D2: the carried prop state moved this shot's key (either way). An approved still under the OTHER key
                 # was drawn for a different prop state, so it is not bound (no silent reuse) but it is reported (no
                 # silent loss): KEY_PROP_STATE_REKEY.
-                if prop_state_carried:
-                    legacy_parts = ctx_parts[:-1]  # ps_ is appended last
-                    legacy_suffix = ("__" + "__".join(legacy_parts)) if legacy_parts else ""
-                    other_keys = [f"{loc_id}__{framing_slug}__{cast_slug}{legacy_suffix}__{prop_tag}"]
-                else:  # the state no longer counts as gone: a still approved under a ps_ key is the same shot
-                    ps_rx = re.compile(re.escape(f"{loc_id}__{framing_slug}__{cast_slug}{ctx_suffix}__ps_")
-                                       + "[0-9a-f]{8}" + re.escape(f"__{prop_tag}"))
-                    other_keys = sorted(k for k in keyframes_map if isinstance(k, str) and ps_rx.fullmatch(k))
+                base_parts = ctx_parts[:-1] if prop_state_carried else ctx_parts  # ps_ is appended last
+                base_suffix = ("__" + "__".join(base_parts)) if base_parts else ""
+                head = f"{loc_id}__{framing_slug}__{cast_slug}{base_suffix}"
+                ps_rx = re.compile(re.escape(head + "__ps_") + "[0-9a-f]{8}" + re.escape(f"__{prop_tag}"))
+                other_keys = ([f"{head}__{prop_tag}"] if prop_state_carried else []) + sorted(
+                    k for k in keyframes_map if isinstance(k, str) and k != kf_key and ps_rx.fullmatch(k))
                 for other in other_keys:
                     if other in keyframes_map:
                         rekey = {"old_key": other, "new_key": kf_key, "old_still": keyframes_map[other]}

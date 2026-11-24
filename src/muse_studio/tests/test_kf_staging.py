@@ -362,3 +362,21 @@ def test_d2_rekey_reports_a_key_that_narrowed_away_from_an_approved_ps_still():
     assert r and r["old_key"] == ps_key and r["new_key"] == b09["keyframe_key"] and r["old_still"].endswith("old.png")
     assert not b09["first_frame_path"].endswith("old.png")
     assert "KEY_PROP_STATE_REKEY" in {f["class"] for f in K.rekey_findings(out)}
+
+
+def test_d2_rekey_reports_a_ps_key_that_changed_to_another_ps_key():
+    """Two props carried; narrowing one of them changes the ps_ hash: the still under the old ps_ key is reported."""
+    bible = _bible()
+    for c in bible["characters"]:
+        c["wardrobe_by_chapter"] = {}
+    bible["props_ledger"].append({"id": "PROP_HAT", "name": "straw hat", "state_tracking": {"B08": "gone, out of frame"}})
+    bible["props_ledger"][0]["state_tracking"] = {"B08": "thrown out of frame"}
+    both = ScreenplayCompiler.compile_shots(bible=copy.deepcopy(bible), beats=_d2_beats(), strict_bible=False)["shots"]
+    old_key = both[2]["keyframe_key"]
+    bible["props_ledger"][0]["state_tracking"] = {"B08": "no longer on his shoulder, folded on the bench"}
+    out = ScreenplayCompiler.compile_shots(bible=bible, beats=_d2_beats(), strict_bible=False,
+                                           keyframes_map={old_key: "assets/keyframes/approved.png"})["shots"]
+    b09 = out[2]
+    assert b09["keyframe_key"] != old_key and "__ps_" in b09["keyframe_key"]
+    assert b09["key_prop_state_rekey"]["old_key"] == old_key and not b09["first_frame_path"].endswith("approved.png")
+    assert "KEY_PROP_STATE_REKEY" in {f["class"] for f in K.rekey_findings(out)}
