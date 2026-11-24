@@ -222,7 +222,9 @@ def test_engine_late_drift_gives_a_trim_hint_or_rejects_by_used_window(steady_cl
 def test_engine_no_face_is_not_run_and_changes_nothing_else(steady_clip, gate):
     base = FilmQCEngine.evaluate_generated_clip(steady_clip, {"id": "S1"}, min_duration_s=2.0)
     res = evaluate(steady_clip, gate([None] * 10))
-    assert res["verdict"] == base["verdict"] and res["warnings"] == base["warnings"]
+    assert res["verdict"] == base["verdict"]
+    assert [w for w in res["warnings"] if not w.startswith("FACE_GATE_NOT_RUN")] == base["warnings"]
+    assert any(w.startswith("FACE_GATE_NOT_RUN: NO_FACE") for w in res["warnings"])   # explicit, never a silent skip
     assert res["metrics"]["face_identity"]["status"] == "NOT_RUN"
     assert "face_identity" not in base["metrics"]      # no context: the gate is simply absent, as before
 
@@ -235,3 +237,147 @@ def test_engine_gate_error_is_recorded_not_a_pass(steady_clip, gate, monkeypatch
     monkeypatch.setattr(FI, "run_gate", boom)
     res = evaluate(steady_clip, ctx)
     assert res["metrics"]["face_identity"]["status"] == "NOT_RUN" and "boom" in res["metrics"]["face_identity"]["reason"]
+
+
+# ---- Codex review of cf766f4b: one test per finding --------------------------------------------------------------------
+# 1. stored (rounded) samples must re-judge to the first verdict
+def test_f1_rounding_makes_judge_and_rejudge_agree():
+    sims = [0.7, 0.7, 0.44996, 0.44996, 0.44996, 0.44996, 0.7, 0.7]   # 0.44996 is stored as 0.45: on the threshold, not below
+    res = FI.judge_take({"CHAR_ANDRE": samples(sims)}, needed_s=4.0, lead="CHAR_ANDRE")
+    again = FI.rejudge(res, needed_s=4.0)
+    assert res["characters"]["CHAR_ANDRE"]["samples"][2][1] == 0.45
+    assert res["status"] == again["status"] == "PASS"
+    assert res["characters"]["CHAR_ANDRE"]["min"] == again["characters"]["CHAR_ANDRE"]["min"] == 0.45
+    low = [0.7, 0.7] + [0.44994] * 4 + [0.7, 0.7]                       # stored as 0.4499: below, both times
+    res = FI.judge_take({"CHAR_ANDRE": samples(low)}, needed_s=4.0, lead="CHAR_ANDRE")
+    assert res["status"] == FI.rejudge(res, needed_s=4.0)["status"] == "REJECT"
+
+
+# 2. spatial continuity: a lead that drifts to another look keeps its own track
+def test_f2_drifting_lead_is_not_handed_to_another_character():
+    def face(emb, cx=300.0):
+        return {"hr": 0.3, "score": 0.9, "emb": emb, "box": (cx, 200.0, 120.0)}
+    refs = {"CHAR_ANDRE": [ANCHOR], "CHAR_JAYLEN": [[0.0, 1.0]]}
+    frames = [(0.25 + 0.5 * i, [face(vec(0.9)) if i < 3 else face([0.0, 1.0])]) for i in range(8)]
+    tracks, _ = FI.analyse_clip(Path("x.mp4"), refs, None, frames_fn=lambda c, st: frames, faces_fn=lambda f: f)
+    andre = [None if a is None else round(a, 2) for _, a, _ in tracks["CHAR_ANDRE"]]
+    assert andre == [0.9, 0.9, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0]            # the same box stays Andre's whatever it looks like
+    assert all(a is None for _, a, _ in tracks["CHAR_JAYLEN"])          # ... and Jaylen does not absorb it
+    assert FI.judge_take(tracks, needed_s=4.0, lead="CHAR_ANDRE")["status"] == "REJECT"
+    # a different face far from the track is a different person: similarity names it, Andre's track just loses a frame
+    far = [(0.25, [face(vec(0.9))]), (0.75, [face(vec(0.9))]), (1.25, [face([0.0, 1.0], cx=2000.0)])]
+    t2, _ = FI.analyse_clip(Path("x.mp4"), refs, None, frames_fn=lambda c, st: far, faces_fn=lambda f: f)
+    assert t2["CHAR_ANDRE"][2][1] is None and t2["CHAR_JAYLEN"][2][1] == pytest.approx(1.0)
+
+
+# 3. a shot the audit could not prepare is an explicit NOT_RUN, not a silent skip
+def test_f3_unprepared_gate_is_recorded_as_not_run(tmp_path, monkeypatch, steady_clip):
+    import sys
+
+    import film_pipeline.agentic as agentic_pkg
+    from muse_studio import cli
+    shot = {"shot_id": "S1", "characters_present": ["CHAR_ANDRE"]}
+    lead, chars, why = cli._face_gate_inputs(tmp_path)                    # no story bible at all
+    assert chars == [] and why.startswith("NO_CHARACTERS")
+    blocked = cli._with_face_gate(shot, tmp_path, chars, lead, why)
+    assert blocked["face_gate"]["not_run"].startswith("NO_CHARACTERS") and blocked["face_gate"]["anchors"] == {}
+    nobody = {"shot_id": "S2", "characters_present": []}
+    assert cli._with_face_gate(nobody, tmp_path, [], None, why) == nobody   # no character in the shot: nothing to gate
+    with monkeypatch.context() as m:                                       # setup raises
+        m.setattr(FI, "lead_for_project", lambda p: (_ for _ in ()).throw(ValueError("bad bible")))
+        assert cli._face_gate_inputs(tmp_path)[2].startswith("FACE_GATE_SETUP_ERROR: ValueError: bad bible")
+    with monkeypatch.context() as m:                                       # building the context raises
+        m.setattr(FI, "build_context", lambda *a, **k: (_ for _ in ()).throw(OSError("disk")))
+        ctxerr = cli._with_face_gate(shot, tmp_path, [{"id": "CHAR_ANDRE"}], "CHAR_ANDRE")
+        assert ctxerr["face_gate"]["not_run"].startswith("FACE_GATE_CONTEXT_ERROR: OSError: disk")
+    with monkeypatch.context() as m:                                       # face_identity cannot be imported
+        m.setitem(sys.modules, "film_pipeline.agentic.face_identity", None)
+        m.delattr(agentic_pkg, "face_identity")
+        noimp = cli._with_face_gate(shot, tmp_path, [{"id": "CHAR_ANDRE"}], "CHAR_ANDRE")
+        assert noimp["face_gate"]["not_run"].startswith("FACE_GATE_CONTEXT_ERROR")
+    assert FI.run_gate(tmp_path / "c.mp4", blocked["face_gate"])["status"] == "NOT_RUN"
+    res = FilmQCEngine.evaluate_generated_clip(steady_clip, blocked, min_duration_s=2.0)
+    fi = res["metrics"]["face_identity"]
+    assert fi["status"] == "NOT_RUN" and fi["reason"].startswith("NO_CHARACTERS")
+    assert any(w.startswith("FACE_GATE_NOT_RUN: NO_CHARACTERS") for w in res["warnings"])
+
+
+# 4. a drift that begins inside the used part is a REJECT, never a trim hint
+def test_f4_drift_before_needed_rejects_drift_at_needed_trims():
+    s = samples([0.7] * 6 + [0.3] * 4)                                   # first low sample at 3.25 s
+    r = FI.judge_face_track(s, needed_s=3.5)
+    assert r["status"] == "REJECT" and r["drift_start_s"] == 3.25 and "suggested_trim_out_s" not in r
+    ok = FI.judge_face_track(s, needed_s=3.25)
+    assert ok["status"] == "PASS" and ok["reason"] == "DRIFT_AFTER_NEEDED" and ok["suggested_trim_out_s"] == 3.25
+    assert "suggested_trim_out_s" not in FI.judge_take({"CHAR_ANDRE": s}, needed_s=3.5)
+
+
+# 5. time without a face does not count towards the drift run
+def test_f5_no_face_gaps_do_not_build_a_drift_run():
+    gappy = samples([0.7, 0.3, None, 0.3, None, 0.3, 0.7, 0.7])          # three single low frames, each isolated
+    assert FI.drift_start(gappy) is None
+    assert FI.judge_face_track(gappy)["status"] == "PASS"
+    jump = [(0.25, 0.7, None), (0.75, 0.3, None), (2.25, 0.3, None), (2.75, 0.3, None)]   # frames missing in between
+    assert FI.drift_start(jump) == 2.25                                  # the run starts after the gap, not at 0.75
+    assert FI.drift_start([(0.25, 0.7, None), (0.75, 0.3, None), (1.25, 0.3, None)]) == 0.75   # consecutive: still counts
+
+
+# 6. drift in the part the engine trims away must not reject the kept window
+def test_f6_drift_in_discarded_prefix_is_ignored(steady_clip, gate, monkeypatch):
+    s = samples([0.7] + [0.3] * 4 + [0.7] * 5)                           # drift 0.75 .. 2.75 s, clean afterwards
+    full = FI.judge_take({"CHAR_ANDRE": s}, needed_s=5.0, lead="CHAR_ANDRE")
+    assert full["status"] == "REJECT"
+    kept = FI.judge_take({"CHAR_ANDRE": s}, needed_s=5.0, from_s=2.75, lead="CHAR_ANDRE")
+    assert kept["status"] == "PASS" and kept["characters"]["CHAR_ANDRE"]["window_from_s"] == 2.75
+    assert FI.rejudge(full, needed_s=5.0, from_s=2.75)["status"] == "PASS"
+    seen = {}                                                            # the engine hands the take's trim-in to the rejudge
+    real = FI.rejudge
+
+    def spy(result, **kw):
+        seen.update(kw)
+        return real(result, **kw)
+    monkeypatch.setattr(FI, "rejudge", spy)
+    res = evaluate(steady_clip, gate([0.7] * 10))
+    assert seen["from_s"] == pytest.approx(res["metrics"]["trim_window"]["trim_in_s"])
+    assert seen["needed_s"] == pytest.approx(res["metrics"]["trim_window"]["trim_out_s"])
+
+
+# 7. the shared YuNet/SFace instances are never used by two threads at once
+def test_f7_detector_calls_are_serialised(monkeypatch):
+    import threading
+    import time
+
+    class Frame:
+        shape = (10, 10, 3)
+
+    class SlowDetector:
+        def __init__(self):
+            self.owner = None
+            self.violations = 0
+            self.active = 0
+            self.peak = 0
+
+        def setInputSize(self, size):   # noqa: N802 - cv2 API name
+            self.owner = threading.get_ident()
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            time.sleep(0.01)
+
+        def setScoreThreshold(self, v):   # noqa: N802
+            time.sleep(0.005)
+
+        def detect(self, frame):
+            time.sleep(0.01)
+            if self.owner != threading.get_ident():
+                self.violations += 1      # another thread re-configured the shared instance in between
+            self.active -= 1
+            return None, None
+
+    det = SlowDetector()
+    monkeypatch.setattr(autoqc, "_detector", lambda: det)
+    threads = [threading.Thread(target=lambda: [autoqc.detect_faces(Frame()) for _ in range(5)]) for _ in range(6)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert det.violations == 0 and det.peak == 1

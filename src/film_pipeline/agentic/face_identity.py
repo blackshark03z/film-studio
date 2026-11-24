@@ -35,12 +35,17 @@ FACE_MIN_SCORE = 0.7      # YuNet score of a take face
 FACE_MIN_HEIGHT = 0.05    # take faces smaller than this share of the frame height are background (wall portraits)
 MIN_FACE_FRAMES = 2       # fewer face frames than this is NOT_RUN (no basis for a verdict)
 SIZE_TIE = 0.5            # faces at least this share of the character's largest face compete for that character
+CONT_DIST = 1.5           # a face continues a track when its centre moved less than this x the larger face height ...
+CONT_H_RATIO = 0.5        # ... and its height is at least this share of the larger one
+MAX_MISS = 1              # consecutive samples a track may lose its face before it is re-associated by similarity
+SIM_DECIMALS = 4          # similarities are rounded to this many decimals BEFORE judging, so a stored result re-judges the same
 
 PASS, REJECT, NOT_RUN, NOT_APPLICABLE = "PASS", "REJECT", "NOT_RUN", "NOT_APPLICABLE"
 DEFECT_CODE = "FACE_IDENTITY_DRIFT"
 
 PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
-          "face_min_height": FACE_MIN_HEIGHT, "min_face_frames": MIN_FACE_FRAMES, "size_tie": SIZE_TIE}
+          "face_min_height": FACE_MIN_HEIGHT, "min_face_frames": MIN_FACE_FRAMES, "size_tie": SIZE_TIE,
+          "cont_dist": CONT_DIST, "cont_h_ratio": CONT_H_RATIO, "max_miss": MAX_MISS}
 
 Sample = tuple[float, "float | None", "float | None"]   # (time s, cosine to anchor, cosine to keyframe or None)
 
@@ -50,36 +55,49 @@ def _stats(values: list[float]) -> dict[str, Any]:
     return {"min": round(min(values), 3), "median": round(float(median(values)), 3)} if values else {"min": None, "median": None}
 
 
+def _rounded(samples: list[Sample]) -> list[Sample]:
+    """The samples exactly as they are stored: judging these (initially and on every rejudge) gives one verdict."""
+    r = lambda v: None if v is None else round(float(v), SIM_DECIMALS)   # noqa: E731
+    return [(round(float(t), 3), r(a), r(k)) for t, a, k in samples]
+
+
 def drift_start(samples: list[Sample], *, min_sim: float = FACE_ID_MIN, run_s: float = DRIFT_RUN_S,
                 step_s: float = STEP_S) -> float | None:
-    """Start time of the first run of face frames under ``min_sim`` lasting ``run_s`` that follows a matched frame
-    (a matched frame is one at or above ``min_sim``). Frames without a face neither extend nor break a run."""
+    """Start time of the first run of CONSECUTIVE face frames under ``min_sim`` covering ``run_s`` that follows a
+    matched frame (one at or above ``min_sim``). A frame without a face (or a time gap above one step) breaks the run:
+    the run is made of low samples only, never of the time between them."""
     matched = False
     start: float | None = None
-    last = 0.0
+    prev_t: float | None = None
     for t, sim, _ in samples:
         if sim is None:
+            start = None
             continue
         if sim >= min_sim:
             matched, start = True, None
+            prev_t = t
             continue
         if not matched:
+            prev_t = t
             continue
-        if start is None:
+        if start is None or prev_t is None or t - prev_t > step_s + 1e-9:
             start = t
-        last = t
-        if last - start + step_s >= run_s - 1e-9:
+        prev_t = t
+        if t - start + step_s >= run_s - 1e-9:
             return start
     return None
 
 
-def judge_face_track(samples: list[Sample], *, needed_s: float | None = None, min_sim: float = FACE_ID_MIN,
-                     run_s: float = DRIFT_RUN_S, step_s: float = STEP_S) -> dict[str, Any]:
-    """Verdict of one character's track. ``needed_s``: the take is only used up to here (the engine's trim-out)."""
-    face = [s for s in samples if s[1] is not None]
-    out: dict[str, Any] = {"frames": len(samples), "face_frames": len(face), "min_sim": min_sim,
-                           "samples": [[round(t, 2), None if a is None else round(a, 3), None if k is None else round(k, 3)]
-                                       for t, a, k in samples]}
+def judge_face_track(samples: list[Sample], *, needed_s: float | None = None, from_s: float | None = None,
+                     min_sim: float = FACE_ID_MIN, run_s: float = DRIFT_RUN_S, step_s: float = STEP_S) -> dict[str, Any]:
+    """Verdict of one character's track over the used window ``[from_s, needed_s)`` of the take (the engine's
+    trim-in / trim-out; None = open end). A drift that starts at or after ``needed_s`` is a ``suggested_trim_out_s``;
+    one that starts before it is a REJECT. Samples are judged as rounded to ``SIM_DECIMALS``."""
+    samples = _rounded(samples)
+    out: dict[str, Any] = {"min_sim": min_sim, "samples": [[t, a, k] for t, a, k in samples]}
+    win = [s for s in samples if (from_s is None or s[0] >= from_s - 1e-9)]
+    face = [s for s in win if s[1] is not None]
+    out.update(frames=len(win), face_frames=len(face), window_from_s=None if from_s is None else round(float(from_s), 2))
     if len(face) < MIN_FACE_FRAMES:
         return {**out, "status": NOT_RUN, "reason": "NO_FACE" if not face else "TOO_FEW_FACE_FRAMES", **_stats([]),
                 "first_below_s": None, "kf_min": None, "kf_median": None}
@@ -94,25 +112,25 @@ def judge_face_track(samples: list[Sample], *, needed_s: float | None = None, mi
         low_median = len(fs) >= MIN_FACE_FRAMES and float(median(fs)) < min_sim
         return drift_start(sub, min_sim=min_sim, run_s=run_s, step_s=step_s), low_median
 
-    start_all, med_all = drift(samples)
+    start_all, med_all = drift(win)
     if start_all is None and not med_all:
         return {**out, "status": PASS, "reason": ""}
-    if needed_s is not None:
-        used = [s for s in samples if s[0] < needed_s - 1e-9]
+    if needed_s is not None and start_all is not None and start_all >= needed_s - 1e-9:
+        used = [s for s in win if s[0] < needed_s - 1e-9]
         start_used, med_used = drift(used)
-        if start_used is None and not med_used and start_all is not None:
+        if start_used is None and not med_used:
             return {**out, "status": PASS, "reason": "DRIFT_AFTER_NEEDED", "drift_start_s": round(start_all, 2),
                     "suggested_trim_out_s": round(start_all, 2)}
     why = ("median_below_min" if med_all and start_all is None else "run_below_min")
     return {**out, "status": REJECT, "reason": why, "drift_start_s": None if start_all is None else round(start_all, 2)}
 
 
-def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None, lead: str | None = None,
-               kf_cos: dict[str, float | None] | None = None) -> dict[str, Any]:
+def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None, from_s: float | None = None,
+               lead: str | None = None, kf_cos: dict[str, float | None] | None = None) -> dict[str, Any]:
     """Verdict over every gated character. REJECT when any track REJECTs; PASS when at least one is judged and none
     REJECTs; NOT_RUN when no track could be judged. ``kf_cos``: similarity of the shot keyframe to the anchor
     (informational: a keyframe that is already off identity means the shot needs a new keyframe, not another take)."""
-    per = {cid: judge_face_track(s, needed_s=needed_s,
+    per = {cid: judge_face_track(s, needed_s=needed_s, from_s=from_s,
                                  min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN)
            for cid, s in tracks.items()}
     bad = [c for c, r in per.items() if r["status"] == REJECT]
@@ -121,7 +139,7 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
     res: dict[str, Any] = {"status": status, "params": PARAMS, "lead": lead, "characters": per,
                            "reject_characters": bad}
     if kf_cos:
-        res["keyframe_anchor_cos"] = {k: (None if v is None else round(float(v), 3)) for k, v in kf_cos.items()}
+        res["keyframe_anchor_cos"] = {k: (None if v is None else round(float(v), SIM_DECIMALS)) for k, v in kf_cos.items()}
     if status == NOT_RUN:
         res["reason"] = next((r["reason"] for r in per.values()), "NO_TRACKS")
     trims = [r["suggested_trim_out_s"] for r in per.values() if r.get("suggested_trim_out_s") is not None]
@@ -130,11 +148,13 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
     return res
 
 
-def rejudge(result: dict[str, Any], *, needed_s: float | None) -> dict[str, Any]:
-    """Judge again from the samples kept in ``result`` with the take's needed duration (``trim_out``)."""
+def rejudge(result: dict[str, Any], *, needed_s: float | None, from_s: float | None = None) -> dict[str, Any]:
+    """Judge again from the samples kept in ``result`` over the take's used window (``trim_in`` .. ``trim_out``)."""
     chars = result.get("characters") or {}
     tracks = {cid: [(float(t), a, k) for t, a, k in r.get("samples") or []] for cid, r in chars.items()}
-    out = judge_take(tracks, needed_s=needed_s, lead=result.get("lead"), kf_cos=result.get("keyframe_anchor_cos"))
+    out = judge_take(tracks, needed_s=needed_s, from_s=from_s, lead=result.get("lead"),
+                     kf_cos=result.get("keyframe_anchor_cos"))
+    out["from_s"] = None if from_s is None else round(float(from_s), 2)
     out["needed_s"] = None if needed_s is None else round(float(needed_s), 2)
     return out
 
@@ -187,9 +207,11 @@ def real_frames(clip: Path, step_s: float = STEP_S) -> list[tuple[float, Any]]:
 
 
 def real_faces(frame: Any) -> list[dict[str, Any]]:
-    """Faces of a BGR frame: ``{"hr": height ratio, "score": detector score, "emb": SFace embedding}``."""
+    """Faces of a BGR frame: ``{"hr": height ratio, "score": detector score, "emb": SFace embedding,
+    "box": (centre x px, centre y px, height px)}``. The shared YuNet/SFace instances are serialised inside autoqc."""
     from film_pipeline.drama.autoqc import detect_faces, face_embedding
-    return [{"hr": b.height_ratio, "score": b.score, "emb": face_embedding(frame, b)}
+    return [{"hr": b.height_ratio, "score": b.score, "emb": face_embedding(frame, b),
+             "box": (b.x + b.w / 2, b.y + b.h / 2, b.h)}
             for b in detect_faces(frame, min_score=FACE_MIN_SCORE)]
 
 
@@ -207,11 +229,25 @@ def reference_embeddings_from_paths(paths: dict[str, list[str]]) -> dict[str, li
     return out
 
 
+def _candidates(faces: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [f for f in faces if float(f.get("score", 1.0)) >= FACE_MIN_SCORE and float(f.get("hr", 1.0)) >= FACE_MIN_HEIGHT]
+
+
+def _continues(prev: tuple[float, float, float] | None, face: dict[str, Any]) -> float | None:
+    """Distance of ``face`` from a track's previous box when it plausibly is the same face (spatial continuity), else None."""
+    box = face.get("box")
+    if prev is None or box is None:
+        return None
+    big, small = max(prev[2], box[2]), min(prev[2], box[2])
+    dist = math.hypot(box[0] - prev[0], box[1] - prev[1])
+    return dist if big > 0 and small >= CONT_H_RATIO * big and dist <= CONT_DIST * big else None
+
+
 def _assign(faces: list[dict[str, Any]], refs: dict[str, list[list[float]]]) -> dict[str, dict[str, Any]]:
     """Name each (non-tiny) face by its best-matching character. Per character keep the best-matching face among the
     faces at least ``SIZE_TIE`` x as large as its largest one (a bystander of similar size must not be scored as the
     character when the character is also in frame)."""
-    cands = [f for f in faces if float(f.get("score", 1.0)) >= FACE_MIN_SCORE and float(f.get("hr", 1.0)) >= FACE_MIN_HEIGHT]
+    cands = _candidates(faces)
     named: dict[str, list[dict[str, Any]]] = {}
     for f in cands:
         cos = {cid: max(cosine(f["emb"], r) for r in rs) for cid, rs in refs.items() if rs}
@@ -236,8 +272,35 @@ def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[
     detect = faces_fn or real_faces
     kf_by = _assign(kf_faces, refs) if kf_faces else {}
     tracks: dict[str, list[Sample]] = {cid: [] for cid in refs}
+    state: dict[str, dict[str, Any]] = {cid: {"box": None, "miss": 0} for cid in refs}
     for t, frame in frames:
-        got = _assign(detect(frame), refs)
+        cands = _candidates(detect(frame))
+        got: dict[str, dict[str, Any]] = {}
+        claimed: set[int] = set()
+        # 1. a track that already owns a face keeps the face next to its previous position, whatever it looks like now:
+        #    a lead whose face drifts to another person stays the lead's track (it must not jump into a supporting
+        #    character's track and hide the drift)
+        pairs = sorted((d, cid, i) for cid, st in state.items() if st["box"] is not None
+                       for i, f in enumerate(cands) if (d := _continues(st["box"], f)) is not None)
+        for _d, cid, i in pairs:
+            if cid in got or i in claimed:
+                continue
+            got[cid] = {**cands[i], "cos": max(cosine(cands[i]["emb"], r) for r in refs[cid])}
+            claimed.add(i)
+        for cid, st in state.items():
+            if cid in got:
+                st["box"], st["miss"] = got[cid].get("box"), 0
+            elif st["box"] is not None:
+                st["miss"] += 1
+                if st["miss"] > MAX_MISS:
+                    st["box"], st["miss"] = None, 0
+        # 2. similarity only names the faces of tracks that have none (start of the take, or a lost track)
+        free = {cid: refs[cid] for cid in refs if cid not in got and state[cid]["box"] is None and refs[cid]}
+        rest = [f for i, f in enumerate(cands) if i not in claimed]
+        if free and rest:
+            for cid, g in _assign(rest, free).items():
+                got[cid] = g
+                state[cid]["box"], state[cid]["miss"] = g.get("box"), 0
         for cid in tracks:
             g = got.get(cid)
             kf = kf_by.get(cid)
@@ -312,6 +375,8 @@ def run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None =
     ``refs`` (character -> anchor embeddings) skips loading the anchor images (tests, validation script)."""
     if not isinstance(ctx, dict):
         return {"status": NOT_RUN, "reason": "NO_CONTEXT", "params": PARAMS}
+    if ctx.get("not_run"):   # (cli.py builds this block) the audit could not prepare this shot's context: recorded, never skipped
+        return {"status": NOT_RUN, "reason": str(ctx["not_run"])[:200], "params": PARAMS}
     anchors = ctx.get("anchors") or {}
     if not anchors and refs is None:
         return {"status": NOT_APPLICABLE, "reason": "NO_ANCHORED_CHARACTER", "params": PARAMS}

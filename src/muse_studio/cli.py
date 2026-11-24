@@ -1035,27 +1035,38 @@ def _qc_workers(n_tasks: int) -> int:
     return max(1, min(6, max(1, (os.cpu_count() or 2) - 2), n_tasks))
 
 
-def _face_gate_inputs(pdir: Path) -> Tuple[Optional[str], List[Dict[str, Any]]]:
-    """(lead character id, characters) of the project for the take identity gate; (None, []) when unreadable."""
+def _face_gate_inputs(pdir: Path) -> Tuple[Optional[str], List[Dict[str, Any]], Optional[str]]:
+    """(lead character id, characters, not-run reason) of the project for the take identity gate. The reason is set
+    when the characters cannot be read: every shot with a character then carries an explicit NOT_RUN gate."""
     try:
         from film_pipeline.agentic import face_identity
         lead, chars, _shots = face_identity.lead_for_project(pdir)
-        return lead, chars
-    except Exception:  # noqa: BLE001 - the gate is then NOT_RUN per shot, the audit goes on
-        return None, []
+    except Exception as exc:  # noqa: BLE001 - the gate is then NOT_RUN per shot, the audit goes on
+        return None, [], f"FACE_GATE_SETUP_ERROR: {type(exc).__name__}: {exc}"[:200]
+    if not chars:
+        return lead, [], "NO_CHARACTERS: story_bible.json missing, unreadable or without characters"
+    return lead, chars, None
 
 
-def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]], lead: Optional[str]) -> Dict[str, Any]:
+def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]], lead: Optional[str],
+                    setup_error: Optional[str] = None) -> Dict[str, Any]:
     """A copy of ``shot`` carrying the ``face_gate`` context (anchor images + SHA-256, keyframe, lead) the QC engine's
     take identity gate reads; being part of the shot record it is part of the QC cache key, so a new anchor re-audits.
-    Shots with no anchored human character are returned unchanged."""
-    if not chars:
+    A shot that lists characters whose context cannot be prepared gets an explicit NOT_RUN block (reason recorded by the
+    engine), never none. Shots with no character at all, or no anchored human character, are returned unchanged."""
+    if not shot.get("characters_present"):
         return shot
+
+    def not_run(reason: str) -> Dict[str, Any]:   # plain dict: must work even when face_identity cannot be imported
+        return {**shot, "face_gate": {"anchors": {}, "keyframe": None, "lead": None, "not_run": reason[:200]}}
+
+    if setup_error:
+        return not_run(setup_error)
     try:
         from film_pipeline.agentic import face_identity
         ctx = face_identity.build_context(shot, chars, face_identity.anchors_dir_for(shot, pdir), lead=lead)
-    except Exception:  # noqa: BLE001
-        return shot
+    except Exception as exc:  # noqa: BLE001
+        return not_run(f"FACE_GATE_CONTEXT_ERROR: {type(exc).__name__}: {exc}")
     return {**shot, "face_gate": ctx} if ctx.get("anchors") else shot
 
 
@@ -1080,7 +1091,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
     prev_idx = _prev_candidate_index(prev_audit)
 
     shots = manifest.get("shots", [])
-    lead_id, bible_chars = _face_gate_inputs(pdir)
+    lead_id, bible_chars, gate_setup_error = _face_gate_inputs(pdir)
     # Only takes rendered for the CURRENT design may win. A shot with no fingerprint knowledge at all (legacy batches)
     # is audited as before, but its winner gets no fingerprint (the next generation run treats it as unproven).
     plans: Dict[str, List[Tuple[Path, Dict[str, Any]]]] = {}
@@ -1113,7 +1124,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
         if eligible:
             strip_p = (strips_dir / f"{sid}_strip.jpg") if args.strips else None
             min_dur = 2.5 if shot.get("duration_s", 10.0) <= 5.5 else 3.0
-            shots_with_cands.append((_with_face_gate(shot, pdir, bible_chars, lead_id), eligible, strip_p, min_dur, render_fp))
+            shots_with_cands.append((_with_face_gate(shot, pdir, bible_chars, lead_id, gate_setup_error), eligible, strip_p, min_dur, render_fp))
 
     # Incremental audit: a candidate's `evaluate_generated_clip` result is reused from the cache while its key (engine
     # version, clip SHA-256, shot record, render fingerprint, min duration) is unchanged, and byte-identical candidates

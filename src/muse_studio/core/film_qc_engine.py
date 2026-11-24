@@ -1714,13 +1714,17 @@ class FilmQCEngine:
 
         if face_gate_res is not None:
             if face_gate_res.get("characters"):
-                # the take is only used up to trim_out: a drift that starts after it is a trim hint, not a reject
+                # only the kept window [trim_in, trim_out) is judged: a drift that starts at/after trim_out is a trim hint,
+                # drift in a discarded prefix is ignored
                 try:
                     from film_pipeline.agentic import face_identity as _fid
-                    face_gate_res = _fid.rejudge(face_gate_res, needed_s=float(trim_out))
+                    face_gate_res = _fid.rejudge(face_gate_res, needed_s=float(trim_out), from_s=float(trim_in))
                 except Exception as fe:
                     face_gate_res = {"status": "NOT_RUN", "reason": f"GATE_ERROR: {type(fe).__name__}: {fe}"[:200]}
             metrics["face_identity"] = face_gate_res
+            if face_gate_res.get("status") == "NOT_RUN":
+                # explicit, never a PASS by omission
+                warnings.append(f"FACE_GATE_NOT_RUN: {face_gate_res.get('reason') or 'unknown'}")
             if face_gate_res.get("status") == "REJECT":
                 from film_pipeline.agentic import face_identity as _fid
                 defects.append(_fid.defect_message(face_gate_res))
