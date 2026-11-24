@@ -34,13 +34,18 @@ from PIL import Image, ImageDraw, ImageFont, ImageStat
 try:
     from .cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from .delivery_packager import DeliveryPackager
+    from . import exposure as exposure_mod
 except ImportError:
     from core.cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from core.delivery_packager import DeliveryPackager
+    from core import exposure as exposure_mod
 
 
 class MasterAssembler:
     """Bộ hậu kỳ điện ảnh hoàn chỉnh từ clips đã qua 5-Gate QC -> Final 1080p Master."""
+
+    # A normalised clip counts as missing its exposure floor when it is more than this many Y below it.
+    EXPOSURE_TOLERANCE_Y = 2.5
 
     ROLE_COLORS = {
         "CAPTAIN": (234, 179, 8, 255),     # Vàng kim phi công
@@ -201,6 +206,32 @@ class MasterAssembler:
         return cls._measure_clip_color_stats(clip_path)[0]
 
     @staticmethod
+    def _predict_exposure(
+        clip_stats: Tuple[float, float, float, float],
+        scene_med: Tuple[float, float, float, float],
+        floor_y: Optional[float],
+        offset_y: float = 0.0,
+    ) -> Tuple[float, float]:
+        """(predicted full-range mean Y after the colour-match shift, mid-tone lift gamma; 1.0 = no lift)."""
+        y_c = clip_stats[0]
+        b_shift = max(-0.06, min(0.06, (scene_med[0] - y_c) * 0.6 / 255.0))
+        pred_full = exposure_mod.predict_post_match_mean_full(y_c, b_shift)
+        if floor_y is None or exposure_mod.full_to_limited(pred_full) >= floor_y - offset_y:
+            return pred_full, 1.0
+        target_full = exposure_mod.limited_to_full(floor_y - offset_y)
+        return pred_full, exposure_mod.solve_lift_gamma(pred_full / 255.0, target_full / 255.0)
+
+    @staticmethod
+    def _plan_exposure_gamma(
+        clip_stats: Tuple[float, float, float, float],
+        scene_med: Tuple[float, float, float, float],
+        floor_y: Optional[float],
+        offset_y: float = 0.0,
+    ) -> float:
+        """Mid-tone lift gamma (1.0 = none) that takes the colour-matched clip up to `floor_y` (limited-range Y)."""
+        return MasterAssembler._predict_exposure(clip_stats, scene_med, floor_y, offset_y)[1]
+
+    @staticmethod
     def _build_di_grade_vf(
         clip_stats: Tuple[float, float, float, float],
         scene_med: Tuple[float, float, float, float],
@@ -209,8 +240,15 @@ class MasterAssembler:
         add_fade_in: bool,
         add_fade_out: bool = False,
         clip_dur: float = 3.0,
+        exposure_floor_y: Optional[float] = None,
+        exposure_offset_y: float = 0.0,
     ) -> str:
-        """Tạo chuỗi filter DI Color Match + Mood LUT/Parametric Grade + 35mm Film Grain."""
+        """Tạo chuỗi filter DI Color Match + Mood LUT/Parametric Grade + 35mm Film Grain.
+
+        `exposure_floor_y` (limited-range mean Y, see core/exposure.py): when the colour-matched clip would land
+        below it, a black-protected mid-tone lift is added; clips at/above the floor are never touched.
+        `exposure_offset_y` corrects the model after a measured miss (re-encode pass).
+        """
         y_c, r_c, g_c, b_c = clip_stats
         y_m, r_m, g_m, b_m = scene_med
 
@@ -251,8 +289,12 @@ class MasterAssembler:
                 f"rm={rm_tot:.4f}:gm={gm_tot:.4f}:bm={bm_tot:.4f}:"
                 f"rh={rh:.3f}:bh={bh:.3f}"
             ),
-            "unsharp=3:3:0.25",
         ]
+        lift_gamma = MasterAssembler._plan_exposure_gamma(clip_stats, scene_med, exposure_floor_y, exposure_offset_y)
+        lift_vf = exposure_mod.lift_curves_filter(lift_gamma)
+        if lift_vf:
+            parts.append(lift_vf)
+        parts.append("unsharp=3:3:0.25")
         if enable_film_grain:
             parts.append("noise=c0s=3:c0f=t+u")
         parts.append("fps=24")
@@ -615,7 +657,7 @@ class MasterAssembler:
 
         # 1. Đo (Y, R, G, B) theo từng cảnh (chapter_id + location) để cân bằng DI Color Match (song song đa luồng)
         color_by_shot: Dict[str, Tuple[float, float, float, float]] = {}
-        color_by_scene: Dict[Tuple[str, str], List[Tuple[float, float, float, float]]] = {}
+        color_by_scene: Dict[Tuple[str, ...], List[Tuple[float, float, float, float]]] = {}
         color_workers = min(6, max(1, os.cpu_count() or 2), max(1, len(usable_shots)))
         if color_workers > 1:
             with ThreadPoolExecutor(max_workers=color_workers) as pool:
@@ -633,10 +675,10 @@ class MasterAssembler:
         for s, stats_yrgb in zip(usable_shots, measured_stats):
             sid = s["shot_id"]
             color_by_shot[sid] = stats_yrgb
-            sc_key = (s.get("chapter_id", "CH01"), s.get("location", "LOC"))
+            sc_key = exposure_mod.scene_color_key(s)
             color_by_scene.setdefault(sc_key, []).append(stats_yrgb)
 
-        scene_color_medians: Dict[Tuple[str, str], Tuple[float, float, float, float]] = {}
+        scene_color_medians: Dict[Tuple[str, ...], Tuple[float, float, float, float]] = {}
         for sc_k, vals in color_by_scene.items():
             arr = np.asarray(vals, dtype=np.float64)
             med = np.median(arr, axis=0)
@@ -705,8 +747,9 @@ class MasterAssembler:
                     clip_dur = min(raw_dur - trim_in, max(clip_dur, vo_dur + 0.4))
 
             # DI Color Match + Mood Grade + 35mm Grain + Smooth Transition Fade-in/out + Virtual Camera Rig
-            sc_key = (s.get("chapter_id", "CH01"), s.get("location", "LOC"))
+            sc_key = exposure_mod.scene_color_key(s)
             med_yrgb = scene_color_medians.get(sc_key, color_by_shot[sid])
+            floor_y = exposure_mod.exposure_floor_y(s.get("lighting_mood"))
             shot_mood = "warm_flashback" if s.get("is_flashback") else str(s.get("color_mood") or color_mood)
             prev_shot = usable_shots[shot_idx - 1] if shot_idx > 0 else None
             next_shot = usable_shots[shot_idx + 1] if (shot_idx + 1 < len(usable_shots)) else None
@@ -729,6 +772,7 @@ class MasterAssembler:
                 add_fade_in=add_fade_in,
                 add_fade_out=add_fade_out,
                 clip_dur=clip_dur,
+                exposure_floor_y=floor_y,
             )
             base_vf = cls._build_virtual_camera_vf(s, clip_dur=clip_dur, di_tail_vf=di_tail_vf)
 
@@ -910,6 +954,12 @@ class MasterAssembler:
                 "raw_clip": raw_clip,
                 "add_fade_in": add_fade_in,
                 "qc_m": qc_m,
+                "base_vf": base_vf,
+                "floor_y": floor_y,
+                "grade_args": (
+                    color_by_shot[sid], med_yrgb, shot_mood, enable_film_grain, add_fade_in, add_fade_out, clip_dur,
+                ),
+                "vc_shot": s,
             })
 
         # Phase B: Encode normalize đa luồng FFmpeg song song
@@ -923,6 +973,56 @@ class MasterAssembler:
                 norm_durs = list(pool.map(_run_norm_job, norm_jobs))
         else:
             norm_durs = [_run_norm_job(job) for job in norm_jobs]
+
+        # Exposure floor verification (L68): measure every normalised clip; re-encode once with a corrected lift
+        # when the model missed its floor. Measured on the encoded clips, fades at the ends skipped.
+        def _measure_norm(job: Dict[str, Any]) -> Optional[float]:
+            return exposure_mod.mean_luma_limited(job["norm_out"])
+
+        def _exposure_pass(jobs: List[Dict[str, Any]]) -> List[Optional[float]]:
+            if len(jobs) > 1 and norm_workers > 1:
+                with ThreadPoolExecutor(max_workers=norm_workers) as pool:
+                    return list(pool.map(_measure_norm, jobs))
+            return [_measure_norm(j) for j in jobs]
+
+        clip_means: List[Optional[float]] = _exposure_pass(norm_jobs)
+        exposure_retried: List[str] = []
+        redo: List[int] = []
+        offsets: Dict[int, float] = {}
+        for i, (job, y) in enumerate(zip(norm_jobs, clip_means)):
+            if y is None or y >= job["floor_y"] - cls.EXPOSURE_TOLERANCE_Y:
+                continue
+            pred_full, gamma0 = cls._predict_exposure(job["grade_args"][0], job["grade_args"][1], job["floor_y"])
+            if gamma0 >= exposure_mod.EXPOSURE_MAX_GAMMA:
+                continue  # already at the lift cap: a re-encode would not help
+            pred_after = exposure_mod.full_to_limited(255.0 * exposure_mod.lift_curve(pred_full / 255.0, gamma0))
+            offsets[i] = float(y) - pred_after  # measured - modelled (negative: the model was too bright)
+            redo.append(i)
+        if redo:
+            for i in redo:
+                job = norm_jobs[i]
+                a = job["grade_args"]
+                new_vf_tail = cls._build_di_grade_vf(
+                    a[0], a[1], mood=a[2], enable_film_grain=a[3], add_fade_in=a[4], add_fade_out=a[5],
+                    clip_dur=a[6], exposure_floor_y=job["floor_y"], exposure_offset_y=offsets[i],
+                )
+                new_vf = cls._build_virtual_camera_vf(job["vc_shot"], clip_dur=a[6], di_tail_vf=new_vf_tail)
+                cmd = list(job["cmd_norm"])
+                fc_idx = cmd.index("-filter_complex") + 1
+                cmd[fc_idx] = cmd[fc_idx].replace(job["base_vf"], new_vf, 1)
+                job["cmd_norm"] = cmd
+                job["base_vf"] = new_vf
+                exposure_retried.append(job["shot_id"])
+            redo_jobs = [norm_jobs[i] for i in redo]
+            if len(redo_jobs) > 1 and norm_workers > 1:
+                with ThreadPoolExecutor(max_workers=norm_workers) as pool:
+                    list(pool.map(_run_norm_job, redo_jobs))
+            else:
+                for j in redo_jobs:
+                    _run_norm_job(j)
+            for i, y in zip(redo, _exposure_pass(redo_jobs)):
+                clip_means[i] = y
+            norm_durs = [cls._probe_duration(job["norm_out"]) for job in norm_jobs]
 
         # Post-normalise guard: a clip must not open on black frames its source does not have.
         black_starts = [
@@ -1198,6 +1298,14 @@ class MasterAssembler:
             "ebur128": loudness,
             "capcut_draft_requested": capcut_draft,
         }
+        exposure = exposure_mod.exposure_report(
+            {job["shot_id"]: y for job, y in zip(norm_jobs, clip_means)},
+            {job["shot_id"]: d for job, d in zip(norm_jobs, norm_durs)},
+        )
+        exposure["floor_y"] = {job["shot_id"]: job["floor_y"] for job in norm_jobs}
+        exposure["relifted"] = exposure_retried
+        report["exposure"] = exposure
+        report["qc_warnings"] = list(exposure["warnings"])
 
         if export_stems and me_stem_m4a and dialogue_stem_m4a:
             report["me_stem"] = str(me_stem_m4a)
