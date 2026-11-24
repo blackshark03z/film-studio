@@ -6,18 +6,19 @@ caller's result: a full disk or a locked file only loses the timing row.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 TIMINGS_NAME = "timings.jsonl"
 SCHEMA = 1
 # Fields a row may carry besides the fixed ones; anything else a caller passes is dropped.
-_EXTRA = ("batch_id", "account", "kind", "n", "wave_id", "exit_code", "reason", "shots")
+_EXTRA = ("batch_id", "account", "kind", "n", "wave_id", "exit_code", "reason", "shots", "job_dir")
 _SECRET_HINTS = ("token", "cookie", "password", "secret")
 
 
@@ -91,6 +92,66 @@ def timed(project_dir: Optional[Path], stage: str, **fields: Any) -> Iterator[_S
         raise
     finally:
         record(project_dir, stage, t0, time.time(), span.status, **span.fields)
+
+
+# ---- substeps of one lane producer run ------------------------------------------------------------------------------
+# The lane producer binds a sink (job dir + fixed fields) once its request validated; code deep in the send path then
+# wraps a step in ``with substep("upload"):`` without knowing where the row goes. Unbound (standalone runs, tests,
+# refused requests) ``substep`` is a no-op, so it can sit in shared code. Rows are ``stage = "producer.<name>"``.
+SUBSTEP_PREFIX = "producer."
+_SUBSTEP_SINK: contextvars.ContextVar[Optional[Tuple[Path, Dict[str, Any]]]] = contextvars.ContextVar(
+    "stage_timings_substep_sink", default=None)
+
+
+def bind_substeps(project_dir: Optional[Path], **fields: Any) -> None:
+    """Send later ``substep`` rows of this context to ``project_dir`` with ``fields`` (job_dir, kind, account, ...).
+    ``None`` unbinds. The binding follows asyncio tasks and ``asyncio.to_thread`` started after it."""
+    _SUBSTEP_SINK.set(None if project_dir is None else (Path(project_dir), dict(fields)))
+
+
+@contextmanager
+def substep(name: str, **fields: Any) -> Iterator[_Span]:
+    """``with substep("upload") as span:`` writes one ``producer.upload`` row on exit (OK, or ERROR when the block raises;
+    ``span.set("STATUS", ...)`` overrides). A no-op when no sink is bound. Never changes the block's outcome."""
+    sink = _SUBSTEP_SINK.get()
+    if sink is None:
+        yield _Span()
+        return
+    with timed(sink[0], SUBSTEP_PREFIX + name, **{**sink[1], **fields}) as span:
+        yield span
+        if span.status == "UNKNOWN":
+            span.set("OK")
+
+
+def wrap_substep(name: str, fn: Any) -> Any:
+    """``fn`` wrapped so each call is one ``substep(name)``: lets a call site time ``fn(*a)`` without re-indenting it."""
+    def run(*args: Any, **kwargs: Any) -> Any:
+        with substep(name):
+            return fn(*args, **kwargs)
+    return run
+
+
+class Phases:
+    """Back-to-back substeps in one long function: ``ph.begin("a")`` ... ``ph.begin("b")`` ... ``ph.end()`` writes one
+    row per phase without wrapping the code in ``with`` blocks. ``end("ERROR")`` in a ``finally`` closes a phase that
+    an exception left open (a no-op when none is open). No-op rows when no sink is bound."""
+
+    def __init__(self) -> None:
+        self._name: Optional[str] = None
+        self._t0 = 0.0
+        self._sink = _SUBSTEP_SINK.get()
+
+    def begin(self, name: str) -> None:
+        self.end("OK")
+        self._name, self._t0 = name, time.time()
+
+    def end(self, status: str = "OK") -> None:
+        name, self._name = self._name, None
+        if name is not None and self._sink is not None:
+            try:
+                record(self._sink[0], SUBSTEP_PREFIX + name, self._t0, time.time(), status, **self._sink[1])
+            except Exception:   # timing never changes the send's outcome
+                pass
 
 
 def read_rows(project_dir: Path) -> List[Dict[str, Any]]:

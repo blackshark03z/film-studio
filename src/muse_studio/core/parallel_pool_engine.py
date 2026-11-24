@@ -47,7 +47,7 @@ try:
     from .keyframe_composer import KeyframeComposer
     from .lane_leases import LaneContext, LeaseRegistry, heartbeat_interval_s
     from .prompt_repair_agent import PromptRepairAgent
-    from . import lane_producer, send_halt
+    from . import lane_producer, send_halt, stage_timings
     from .send_halt import CLEAR_HALT_HINT, HALT_FILE, halt_info, record_block  # noqa: F401 (re-export)
     from .staging import require_current_staging
 except ImportError:
@@ -73,7 +73,7 @@ except ImportError:
     from core.keyframe_composer import KeyframeComposer
     from core.lane_leases import LaneContext, LeaseRegistry, heartbeat_interval_s
     from core.prompt_repair_agent import PromptRepairAgent
-    from core import lane_producer, send_halt
+    from core import lane_producer, send_halt, stage_timings
     from core.send_halt import CLEAR_HALT_HINT, HALT_FILE, halt_info, record_block  # noqa: F401 (re-export)
     from core.staging import require_current_staging
 
@@ -1801,7 +1801,8 @@ class ParallelPoolEngine:
         # Pack once into a throwaway dir BEFORE the account check, the film-ledger attempt and PENDING_SEND: an
         # oversize or unpackable batch is refused here, provably not sent, and never holds a lease (L56).
         try:
-            await asyncio.to_thread(BatchPackager.preflight_handoff, batch_id, items, kind)
+            await asyncio.to_thread(stage_timings.wrap_substep("preflight_pack", BatchPackager.preflight_handoff),
+                                    batch_id, items, kind)
         except HandoffTooLargeError as exc:
             return out("REFUSED", "HANDOFF_TOO_LARGE", NOT_SENT, error=str(exc)[:300])
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1823,8 +1824,9 @@ class ParallelPoolEngine:
         send_name = "generate_videos_batch" if kind == "video" else "generate_keyframes_batch"
         async with _warm_pool(client):
             if not simulate:
-                cap = self.inspect_capacity(max_accounts=1, only_accounts={account_id}, auto_verify_unchecked=False,
-                                            simulate=False, owned_profile_ids=getattr(client, "warm_account_ids", None))
+                cap = stage_timings.wrap_substep("account_check", self.inspect_capacity)(
+                    max_accounts=1, only_accounts={account_id}, auto_verify_unchecked=False,
+                    simulate=False, owned_profile_ids=getattr(client, "warm_account_ids", None))
                 if self._halt is not None:
                     return out("HALTED", "HALTED_AT_CAPACITY", NOT_SENT, halted=dict(self._halt))
                 if account_id not in (cap.get("active_account_ids") or []):
@@ -1836,7 +1838,8 @@ class ParallelPoolEngine:
 
             # Film-ledger attempt BEFORE any Enter. Holds only the private per-batch lock (no Muse halt/accounts/
             # lease lock). Off the event loop: the bridge is a blocking subprocess call.
-            ok, custody, why, _code = await asyncio.to_thread(lp.record_before_enter, slots, req, film)
+            ok, custody, why, _code = await asyncio.to_thread(stage_timings.wrap_substep("record_attempt", lp.record_before_enter),
+                                                    slots, req, film)
             if not ok:
                 return out("REFUSED" if custody == NOT_SENT else "UNCERTAIN", why, custody)
 
@@ -1988,7 +1991,10 @@ class ParallelPoolEngine:
                 return unsettled("FAILED", "SUBMITTED_NO_RESULT" if sub else "BATCH_ERROR", AMBIG if sub else NOT_SENT,
                                  exc)
 
-            children, problems = lp.classify_children(slots, out_dir, batch_id, kind=kind)
+            if kind == "stills":   # V6: store 1280x720 (a no-op for a smaller image; lp.KEYFRAME_DOWNSCALE_ENABLED)
+                await asyncio.to_thread(stage_timings.wrap_substep("downscale", lp.downscale_keyframes), out_dir)
+            children, problems = stage_timings.wrap_substep("verify", lp.classify_children)(
+                slots, out_dir, batch_id, kind=kind)
             # Design change / shot removal while outstanding (contract s5): no release, no RESULT claim. The mark goes
             # on the job-dir entry (durable via settle's flush, under the batch lock the caller holds) and the child.
             for sid, mark in lp.design_marks(entries, film).items():

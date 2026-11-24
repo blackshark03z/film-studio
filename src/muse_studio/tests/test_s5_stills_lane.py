@@ -294,3 +294,81 @@ def test_stills_kf_receipt_of_another_batch_is_a_conflict(tmp_path: Path) -> Non
                                               kind="stills")
         assert [(c["custody"], c["reason"]) for c in kids] == [("AMBIGUOUS", "RECEIPT_CONFLICT")] * 2, name
         assert any("another batch" in p for p in problems), name
+
+
+# ---- V6: received stills are downscaled to 1280x720 -----------------------------------------------------------------
+def _real_stills(tmp: Path, slots: list, sizes: dict) -> Path:
+    """Like _mini_stills but with real PNGs of the given (w, h) per slot id and matching receipts."""
+    from PIL import Image
+    out = tmp / "batch"
+    ex = out / lp.OUTPUT_FOLDER["stills"]
+    ex.mkdir(parents=True)
+    (out / "integrity_failed.json").write_text(json.dumps({"clips": []}), encoding="utf-8")
+    items = []
+    for s in slots:
+        img = ex / f"{s['slot_id']}.png"
+        Image.new("RGB", sizes[s["slot_id"]], (40, 90, 160)).save(img, format="PNG")
+        rec = {"batch_id": "b1", "slot_id": s["slot_id"], "shot_id": s["shot_id"], "request_id": s["request_id"],
+               "output_file": img.name, "sha256": hashlib.sha256(img.read_bytes()).hexdigest(), "status": "ok"}
+        (ex / f"{s['slot_id']}_receipt.json").write_text(json.dumps(rec), encoding="utf-8")
+        items.append({k: rec[k] for k in ("slot_id", "request_id", "output_file", "sha256")})
+    (ex / "kf_receipt.json").write_text(json.dumps({"batch_id": "b1", "keyframes": items, "failed_keyframes": []}),
+                                        encoding="utf-8")
+    return out
+
+
+def _size(path: Path):
+    from PIL import Image
+    with Image.open(path) as im:
+        return im.size
+
+
+def test_downscale_keyframes_resizes_and_keeps_the_receipt_chain(tmp_path: Path) -> None:
+    slots = _slots()[:3]
+    sizes = {slots[0]["slot_id"]: (2048, 1152), slots[1]["slot_id"]: (1280, 720), slots[2]["slot_id"]: (2000, 1500)}
+    batch = _real_stills(tmp_path, slots, sizes)
+    ex = batch / lp.OUTPUT_FOLDER["stills"]
+    before = {s["slot_id"]: (ex / f"{s['slot_id']}.png").read_bytes() for s in slots}
+    res = lp.downscale_keyframes(batch)
+    assert res == {"resized": [f"{slots[0]['slot_id']}.png"], "errors": []}
+    assert _size(ex / f"{slots[0]['slot_id']}.png") == (1280, 720)
+    assert (ex / f"{slots[1]['slot_id']}.png").read_bytes() == before[slots[1]["slot_id"]]   # already small
+    assert (ex / f"{slots[2]['slot_id']}.png").read_bytes() == before[slots[2]["slot_id"]]   # not 16:9
+    assert not list(ex.glob(".*.tmp.*"))
+    new_sha = hashlib.sha256((ex / f"{slots[0]['slot_id']}.png").read_bytes()).hexdigest()
+    rec = json.loads((ex / f"{slots[0]['slot_id']}_receipt.json").read_text(encoding="utf-8"))
+    assert rec["sha256"] == new_sha and rec["original_sha256"] == hashlib.sha256(before[slots[0]["slot_id"]]).hexdigest()
+    assert rec["downscaled_from"] == "2048x1152"
+    kf = json.loads((ex / "kf_receipt.json").read_text(encoding="utf-8"))
+    assert {i["slot_id"]: i["sha256"] for i in kf["keyframes"]}[slots[0]["slot_id"]] == new_sha
+    kids, problems = lp.classify_children(slots, batch, "b1", kind="stills")
+    assert [c["custody"] for c in kids] == ["RESULT"] * 3 and not problems
+
+
+def test_downscale_keyframes_leaves_an_unproven_image_alone(tmp_path: Path) -> None:
+    slots = _slots()[:1]
+    sid = slots[0]["slot_id"]
+    batch = _real_stills(tmp_path, slots, {sid: (2048, 1152)})
+    ex = batch / lp.OUTPUT_FOLDER["stills"]
+    rec_path = ex / f"{sid}_receipt.json"
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["sha256"] = "0" * 64                      # image no longer matches what Muse's receipt says
+    rec_path.write_text(json.dumps(rec), encoding="utf-8")
+    before = (ex / f"{sid}.png").read_bytes()
+    assert lp.downscale_keyframes(batch) == {"resized": [], "errors": []}
+    assert (ex / f"{sid}.png").read_bytes() == before
+
+
+def test_downscale_keyframes_can_be_switched_off(tmp_path: Path, monkeypatch) -> None:
+    slots = _slots()[:1]
+    sid = slots[0]["slot_id"]
+    batch = _real_stills(tmp_path, slots, {sid: (2048, 1152)})
+    monkeypatch.setattr(lp, "KEYFRAME_DOWNSCALE_ENABLED", False)
+    assert lp.downscale_keyframes(batch) == {"resized": [], "errors": []}
+    assert _size(batch / lp.OUTPUT_FOLDER["stills"] / f"{sid}.png") == (2048, 1152)
+    kids, _ = lp.classify_children(slots, batch, "b1", kind="stills")
+    assert [c["custody"] for c in kids] == ["RESULT"]
+
+
+def test_downscale_keyframes_never_raises_on_a_missing_batch(tmp_path: Path) -> None:
+    assert lp.downscale_keyframes(tmp_path / "nothing") == {"resized": [], "errors": []}

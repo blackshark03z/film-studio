@@ -19,13 +19,13 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from playwright.async_api import async_playwright, BrowserContext, Page
 
 try:
-    from . import send_halt
+    from . import send_halt, stage_timings
     from .account_manager import BLOCK_TEXT_MARKERS, CHALLENGE_PROBE_JS, AccountManager, challenge_reason
     from .batch_packager import BatchPackager, KeyframeItem, ShotItem, compute_sha256
     from .chrome_orphan_guard import kill_orphan_profile_chrome
     from .config import DEFAULT_MUSE_URL
 except ImportError:
-    from core import send_halt
+    from core import send_halt, stage_timings
     from core.account_manager import BLOCK_TEXT_MARKERS, CHALLENGE_PROBE_JS, AccountManager, challenge_reason
     from core.batch_packager import BatchPackager, KeyframeItem, ShotItem, compute_sha256
     from core.chrome_orphan_guard import kill_orphan_profile_chrome
@@ -687,7 +687,8 @@ class HeadlessMuseClient:
         lock = self._get_lock(account_id)
         async with lock:
             raise_if_halted(account_id)
-            acc = await self._ensure_logged_in(account_id)
+            with stage_timings.substep("login_check"):
+                acc = await self._ensure_logged_in(account_id)
             profile_dir = self.account_manager.get_profile_dir(account_id)
             proxy_cfg = self.account_manager.parse_proxy(acc.get("proxy"))
             expected_result_zip = Path(expected_result_zip)
@@ -699,6 +700,7 @@ class HeadlessMuseClient:
             page: Optional[Page] = None
             keep_alive_on_exit = False
             submitted = False
+            ph = stage_timings.Phases()   # substep rows of this send (a no-op outside a lane producer run)
             # Dispatch receipt (L47): lets a late result be fetched from the same chat after a wait timeout.
             receipt: Dict[str, Any] = {
                 "schema": "muse_dispatch_receipt/v1",
@@ -735,6 +737,7 @@ class HeadlessMuseClient:
                 if proxy_cfg:
                     launch_args["proxy"] = proxy_cfg
 
+                ph.begin("browser_start")
                 reused = False
                 if self._keep_warm and account_id in self._warm_sessions:
                     pw, context, page = self._warm_sessions[account_id]
@@ -764,6 +767,7 @@ class HeadlessMuseClient:
                                 pass
                     page = context.pages[0] if context.pages else await context.new_page()
 
+                    ph.begin("session_check")
                     await page.goto(self.muse_url, timeout=45000, wait_until="domcontentloaded")
                     await asyncio.sleep(2.0)
                     await self._check_page_errors(page, account_id)
@@ -802,12 +806,14 @@ class HeadlessMuseClient:
                         raise SessionInvalidException(f"Không thấy ô chat/upload trên tài khoản {account_id}")
 
                 assert page is not None
+                ph.begin("upload")
                 # 1. Đính kèm file handoff ZIP
                 file_input = page.locator('input[type="file"]').first
                 await file_input.set_input_files(str(handoff_zip.resolve()))
                 await asyncio.sleep(upload_settle_seconds(handoff_zip.stat().st_size))
 
                 # 2. Nhập relay message & gửi
+                ph.begin("prompt_send")
                 box = page.locator('textarea[placeholder*="Message" i], textarea').first
                 await box.click()
                 await box.fill(relay_message)
@@ -824,6 +830,7 @@ class HeadlessMuseClient:
                 _note_chat_url(force=True)
 
                 # 3. Chờ thẻ result.zip xuất hiện
+                ph.begin("render_wait")
                 start_t = time.time()
                 found_card = None
                 while time.time() - start_t < timeout_seconds:
@@ -842,7 +849,9 @@ class HeadlessMuseClient:
                     )
 
                 # 4. Cuộn & bấm thẻ để mở nút Download, sau đó tải về chính xác
+                ph.begin("download")
                 await self._download_from_card(page, found_card, expected_result_zip, expected_zip_name, account_id)
+                ph.end()
 
                 try:
                     # Best-effort: the result is already on disk, a bookkeeping error must not discard it.
@@ -889,6 +898,7 @@ class HeadlessMuseClient:
                         pass
                 raise
             finally:
+                ph.end("ERROR")   # only an exception leaves a phase open
                 if not keep_alive_on_exit:
                     self._warm_sessions.pop(account_id, None)
                     if context is not None:
@@ -1380,7 +1390,8 @@ class HeadlessMuseClient:
             else self.compute_adaptive_timeout(len(keyframes), is_video=False)
         )
         output_dir = Path(output_dir)
-        handoff_zip, relay_msg = BatchPackager.create_keyframe_handoff(batch_id, keyframes, output_dir)
+        with stage_timings.substep("handoff_pack"):
+            handoff_zip, relay_msg = BatchPackager.create_keyframe_handoff(batch_id, keyframes, output_dir)
         result_zip = output_dir / f"{batch_id}_kf_result.zip"
         extract_dir = output_dir / "keyframes"
 
@@ -1399,7 +1410,7 @@ class HeadlessMuseClient:
             )
 
         try:
-            unpacked = BatchPackager.unpack_keyframe_result(
+            unpacked = stage_timings.wrap_substep("unpack", BatchPackager.unpack_keyframe_result)(
                 result_zip,
                 extract_dir,
                 expected_kf_ids=[k.kf_id for k in keyframes],
@@ -1432,7 +1443,8 @@ class HeadlessMuseClient:
             else self.compute_adaptive_timeout(len(shots), is_video=True)
         )
         output_dir = Path(output_dir)
-        handoff_zip, relay_msg = BatchPackager.create_batch_handoff(batch_id, shots, output_dir)
+        with stage_timings.substep("handoff_pack"):
+            handoff_zip, relay_msg = BatchPackager.create_batch_handoff(batch_id, shots, output_dir)
         result_zip = output_dir / f"{batch_id}_result.zip"
         extract_dir = output_dir / "verified_clips"
 
@@ -1451,7 +1463,7 @@ class HeadlessMuseClient:
             )
 
         try:
-            unpacked = BatchPackager.unpack_batch_result(
+            unpacked = stage_timings.wrap_substep("unpack", BatchPackager.unpack_batch_result)(
                 result_zip,
                 extract_dir,
                 handoff_manifest_path=output_dir / f"{batch_id}_manifest.json",
