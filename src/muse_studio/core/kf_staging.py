@@ -405,6 +405,50 @@ def rekey_findings(shots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+# ---------------------------------------------------------------------------------------------------------- L69a
+# A lead beat shot wide/full, or with the face down/away, puts the face under ~10 % of the frame height: the face gate
+# cannot verify identity and the video model cannot hold it (L69: 7 farmer25 shots failed 4-7 sends each). No beat or
+# shot field marks "identity-critical" in the code, so this is WARN only.
+_FULL_RE = re.compile(r"\bfull[- ](?:body|shot|figure|length)\b|\bfigure in full\b", re.I)
+_FACE_AWAY_RE = re.compile(
+    r"\b(?:(?:face|head|gaze|eyes?|chin)\s+(?:is\s+|are\s+)?(?:down(?:cast|ward)?|lowered|bowed|averted|turned away|"
+    r"away|hidden|buried)|(?:looks?|looking|stares?|staring|gazes?|gazing|eyes?)\s+(?:down|away)|heads?\s+(?:down|bowed|"
+    r"lowered)|(?:back|rear) (?:is )?(?:to|toward|towards) (?:the )?camera|faces? away|turned away|seen from behind|"
+    r"from behind)\b", re.I)
+
+
+def lead_face_findings(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """L69a. WARN ``LEAD_FACE_UNVERIFIABLE`` for a beat/shot that features the lead character and is framed wide or full,
+    or whose opening_state puts the face down/away. Skips insert/prop shots (no person to verify)."""
+    from studio_face.characters import lead_character  # neutral package (import boundary)
+    chars = [c for c in (bible or {}).get("characters") or [] if isinstance(c, dict)]
+    lead = lead_character([i for i in items if isinstance(i, dict)], chars, bible=bible)
+    out: List[Dict[str, Any]] = []
+    if not lead:
+        return out
+    for it in items:
+        if lead not in [str(c) for c in it.get("characters_present") or []]:
+            continue
+        if (str(it.get("shot_role") or "").lower() == "insert" or "insert" in str(it.get("framing") or "").lower()
+                or it.get("cutaway_type") == "prop_insert"
+                or (it.get("staging") or {}).get("kind") == "state_insert"):
+            continue
+        framing = str(it.get("framing") or "")
+        why = ""
+        if framing_tier(framing) == "wide" or _FULL_RE.search(framing):
+            why = f"framing '{framing}' puts the lead's face under ~10% of the frame height"
+        else:
+            m = _FACE_AWAY_RE.search(str(it.get("opening_state") or ""))
+            if m:
+                why = f"opening_state '{m.group(0)}' has the lead's face down/away"
+        if why:
+            out.append(_f("LEAD_FACE_UNVERIFIABLE", "WARN", it,
+                          f"{why}: the face gate cannot verify identity and the video model cannot hold it",
+                          "frame the lead medium or closer (face >= ~10% of frame height), or cut to a second angle; "
+                          "do not resend an identical wide design after the 2nd gate failure"))
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------- entry
 def _f(code: str, severity: str, item: Dict[str, Any], text: str, fix: str) -> Dict[str, Any]:
     return {"source": SOURCE, "class": code, "severity": severity, "beat_id": item.get("beat_id"),
@@ -420,6 +464,7 @@ def check(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, 
     out.extend(reverse_ots_findings(items, bible))
     out.extend(key_prop_collisions(items))
     out.extend(rekey_findings(items))
+    out.extend(lead_face_findings(items, bible))
     return out
 
 
