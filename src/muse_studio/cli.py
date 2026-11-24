@@ -435,6 +435,8 @@ def cmd_compile(args) -> int:
         print(f"[!] Coverage warnings ({len(manifest['coverage_warnings'])}):")
         for w in manifest["coverage_warnings"][:10]:
             print(f"    - {w}")
+    for f in kf_staging.rekey_findings(list(manifest.get("shots") or [])):
+        print(f"[!] {kf_staging.format_finding(f)}")
     if not getattr(args, "no_export_srt", False):
         _export_srt_after_compile(pdir)
     return 0

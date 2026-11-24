@@ -36,6 +36,27 @@ _PLACE_RE = re.compile(
     r"(?:side|edge|third|half|corner)(?: of (?:the )?(?:frame|shot|screen|image))?|of (?:the )?(?:frame|shot|screen|image)|"
     r"frame))\b", re.I)
 _OWNER_MAX = 90
+# Words between the character's name and the placement phrase that break "the character's own position": a negation,
+# or a preposition/verb that brings in ANOTHER thing ("beside a lamp", "holding a flag", "with the dog").
+_GAP_BREAKS = re.compile(
+    r"\b(?:not|never|no|nor|without|instead|rather|than|unless|if|while|as|beside|next|near|behind|by|with|from|"
+    r"toward|towards|away|opposite|facing|past|between|around|holding|carrying|carries|holds|over|under|above|"
+    r"below|through|against|but|except)\b|n['’]t", re.I)
+_BODYISH = r"(?:shoulders?|backs?|heads?|silhouettes?|profiles?|faces?|figures?|bod(?:y|ies)|hair|hats?|torsos?|arms?|hands?)"
+
+
+def _own_position(gap: str) -> bool:
+    """True when ``gap`` (the text between a character's name and a placement phrase) keeps the phrase the character's
+    own: no negation, no other entity, no indefinite article, and a possessive only on the character's body."""
+    g = gap.strip(" ,:-")
+    if len(g.split()) > 12 or _GAP_BREAKS.search(g) or re.search(r"\b(?:a|an)\b", g, re.I):
+        return False
+    if re.search(r"['’]s", g):
+        if not all(re.match(rf"(?:\w+\s+)?{_BODYISH}\b", x, re.I) for x in re.split(r"['’]s\s+", g)[1:2]):
+            return False
+    elif re.search(r"\band\b", g, re.I):
+        return False
+    return True
 
 
 def _place_side(m: "re.Match[str]") -> str:
@@ -68,8 +89,11 @@ def axis_text_conflicts(item: Dict[str, Any], bible: Dict[str, Any]) -> List[Dic
                 side = _place_side(pm)
                 row = by_id[cid]
                 if side != row["stands"]:
+                    # HARD only when the phrase is grammatically the character's own; a free-text regex that cannot
+                    # tell ("stands beside a lamp in the foreground left", "does not stand ...") only warns.
+                    own = _own_position(sent[end:pm.start()])
                     out.append(_f(
-                        "AXIS_TEXT_CONFLICT", "HARD", item,
+                        "AXIS_TEXT_CONFLICT", "HARD" if own else "WARN", item,
                         f"{field}: '{pm.group(0)}' puts {row['name']} ({cid}) {side}, but the bible axis "
                         f"(looks {row['axis']}) stands them {row['stands']} when facing their partner: "
                         f"'{sent.strip()[:120]}'",
@@ -105,13 +129,29 @@ def framing_tier(framing: Any) -> str:
     return ""
 
 
-def only_parts(item: Dict[str, Any]) -> Optional[str]:
-    """The 'only X in frame' clause of opening_state/action_summary (parts text), else None."""
+_PART_QUALIFIER = re.compile(
+    r"^\s*(?:through|behind|beyond|from|inside|outside|under|over|past|between|around|across|via|within|"
+    r"in\s+(?!the\s+(?:frame|shot|view)\b)|at\b|on\b|against|beneath|above|below)", re.I)
+
+
+def only_clause(item: Dict[str, Any]) -> Optional[tuple]:
+    """``(parts, strong)`` of the first 'only X in frame / visible' clause of opening_state/action_summary, else None.
+    ``strong`` = the clause says the FRAME holds only that part ('only X in the frame/shot/view', or 'only X visible'
+    with nothing after it); 'only her hands are visible through the window' is weak (the part is seen THROUGH or
+    BEHIND something, so the frame holds more)."""
     for field in ("opening_state", "action_summary"):
-        m = _ONLY_RE.search(str(item.get(field) or ""))
+        text = str(item.get(field) or "")
+        m = _ONLY_RE.search(text)
         if m:
-            return m.group("parts").strip()
+            strong = bool(re.match(r"\s*in\s+(?:the\s+)?(?:frame|shot|view)", text[m.end("parts"):], re.I)) or                 not _PART_QUALIFIER.match(text[m.end():])
+            return m.group("parts").strip(), strong
     return None
+
+
+def only_parts(item: Dict[str, Any]) -> Optional[str]:
+    """The STRONG 'only X in frame' clause of opening_state/action_summary (parts text), else None."""
+    c = only_clause(item)
+    return c[0] if c and c[1] else None
 
 
 def body_part_kind(parts: str) -> str:
@@ -160,9 +200,16 @@ def framing_opening_conflicts(item: Dict[str, Any]) -> List[Dict[str, Any]]:
     if not tier:
         return []
     out: List[Dict[str, Any]] = []
-    parts = only_parts(item)
+    clause = only_clause(item)
+    parts = clause[0] if clause else ""
     kind = body_part_kind(parts) if parts else ""
     framing = item.get("framing")
+    if clause and not clause[1]:  # a part seen THROUGH/BEHIND something does not say the frame holds only that part
+        if (kind == "lower" and tier in ("wide", "medium", "mcu")) or (kind == "hands" and tier in ("wide", "medium"))                 or (kind == "face" and tier == "wide"):
+            out.append(_f("FRAMING_OPENING_CONFLICT", "WARN", item,
+                          f"opening_state 'only {parts} ...' with framing '{framing}': check the frame holds more than that part",
+                          "say what else the frame holds, or use a close framing if the part really is all of it"))
+        return out
     if kind == "lower" and tier in ("wide", "medium", "mcu"):
         out.append(_f("FRAMING_OPENING_CONFLICT", "HARD", item,
                       f"framing '{framing}' cannot hold opening_state 'only {parts} in frame' (a {tier} frame shows "
@@ -241,8 +288,23 @@ def reverse_ots_findings(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> 
 
 
 # ---------------------------------------------------------------------------------------------------------- D2 carry
-_GONE_RE = re.compile(r"\b(thrown|throws?|flung|tossed|hurled|pulled off|pulls? off|ripped|torn off|taken|takes|"
-                      r"removed|dropped|discarded|gone|off-?frame|out of frame|snatched)\b", re.I)
+# Only EXPLICIT leave-the-scene states count. "taken in his hand", "held", "carried", "dropped" and a bare "removed"
+# leave the prop in the scene, so they never carry (a wrong carry re-keys an approved still for nothing).
+_GONE_RE = re.compile(
+    r"\b(?:gone|destroyed|no longer (?:in|visible|present|on)|leaves?|left the (?:scene|room|frame|shot)|"
+    r"removed from the (?:scene|room|frame|shot)|off-?screen|off-?frame|out of (?:the )?(?:frame|shot|scene|view)|"
+    r"thrown away|carried (?:away|off)|taken away|taken out of)\b", re.I)
+_NEG_RE = re.compile(r"\b(?:not|never|nor|without|hasn['’]t|isn['’]t|doesn['’]t|won['’]t)\b|n['’]t\b", re.I)
+_HELD_RE = re.compile(r"\b(?:held|holds?|holding|in (?:his|her|their|one|the) hands?|in hand|clutch\w*|gripp\w*)\b", re.I)
+
+
+def is_gone(state: Any) -> bool:
+    """True when a tracked prop state says the prop LEFT the scene: an explicit leave-the-scene phrase in a clause that
+    is neither negated nor about the prop being held."""
+    for clause in re.split(r"[.;]", str(state or "")):
+        if _GONE_RE.search(clause) and not _NEG_RE.search(clause) and not _HELD_RE.search(clause):
+            return True
+    return False
 
 
 def _nums(key: str) -> List[int]:
@@ -269,7 +331,7 @@ class CarriedProps:
                 ns = _nums(key)
                 if ns:
                     wins.append((ns[0], ns[-1], str(val)))
-            if any(_GONE_RE.search(w[2]) for w in wins):
+            if any(is_gone(w[2]) for w in wins):
                 self.props.append((str(p.get("id") or ""), str(p.get("name") or p.get("id") or ""), sorted(wins)))
 
     def at(self, beat_id: Optional[str], chapter_id: Optional[str]) -> List[tuple]:
@@ -285,7 +347,7 @@ class CarriedProps:
             if not before:
                 continue
             last = before[-1]
-            if _GONE_RE.search(last[2]) and self.chapter_of.get(last[0], "") == str(chapter_id or ""):
+            if is_gone(last[2]) and self.chapter_of.get(last[0], "") == str(chapter_id or ""):
                 out.append((pid, name, last[2]))
         return out
 
@@ -316,6 +378,22 @@ def key_prop_collisions(shots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def rekey_findings(shots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """D2: shots the compiler could not bind to an approved still because the carried prop state changed their key
+    (`key_prop_state_rekey` = {old_key, new_key, old_still}). WARN: the old still drew the prop, so it must not be reused
+    silently, and it must not vanish silently either."""
+    out: List[Dict[str, Any]] = []
+    for s in shots:
+        r = s.get("key_prop_state_rekey")
+        if isinstance(r, dict):
+            out.append(_f("KEY_PROP_STATE_REKEY", "WARN", s,
+                          f"approved still {r.get('old_still')} was drawn under key '{r.get('old_key')}' but the prop "
+                          f"state now gives key '{r.get('new_key')}': the shot has no keyframe until it is redrawn",
+                          "redraw this keyframe without the prop (the KF prompt carries the continuity note), or keep "
+                          "the old still only after a human confirms it shows the prop gone"))
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------- entry
 def _f(code: str, severity: str, item: Dict[str, Any], text: str, fix: str) -> Dict[str, Any]:
     return {"source": SOURCE, "class": code, "severity": severity, "beat_id": item.get("beat_id"),
@@ -330,6 +408,7 @@ def check(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, 
         out.extend(framing_opening_conflicts(it))
     out.extend(reverse_ots_findings(items, bible))
     out.extend(key_prop_collisions(items))
+    out.extend(rekey_findings(items))
     return out
 
 

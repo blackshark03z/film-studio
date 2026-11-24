@@ -140,3 +140,82 @@ def test_clean_staging_and_non_scene_groups_are_not_gated(tmp_path):
     assert lp.staging_gate(clean) == []
     dirty = _staged_project(tmp_path / "d", "Andre's shoulder fills the foreground left")
     assert lp.plan(dirty, ["anchors"])["ok"]                    # anchors never wait on scene staging
+
+
+# ---------------------------------------------------------------------------------------------- r1 regressions (H3/M5/M6)
+def _film_ledger(proj: Path, attempts: list) -> None:
+    (proj / dc.FILM_LEDGER_NAME).write_text(
+        json.dumps({"entries": [{"take_identity": "t1", "attempts": attempts}]}), encoding="utf-8")
+
+
+def test_a_slot_settled_in_the_film_ledger_no_longer_locks_the_design(tmp_path):
+    """UNCONFIRMED -> reconcile -> intake registers it in the FILM ledger (the job ledger stays UNCONFIRMED)."""
+    proj = _compile_project(tmp_path, "They stand and talk.")
+    _compile(proj)
+    sid = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))["shots"][0]["shot_id"]
+    entry = {"status": "UNCONFIRMED", "slot_id": "s1", "shot_id": sid, "fingerprint": _fp(proj, sid),
+             "batch_id": "job1", "request_id": "r1"}
+    _ledger(proj, "job1", [entry])
+    _film_ledger(proj, [{"batch_id": "job1", "slot_id": "s1", "request_id": "r1", "status": "UNCONFIRMED"}])
+    edited = [_beat("B01", action_summary="Andre crosses to the ropes."), _beat("B02", action_summary="They talk.")]
+    (proj / "beats.json").write_text(json.dumps(edited), encoding="utf-8")
+    with pytest.raises(dc.WaveInFlightError):                   # film ledger agrees: still outstanding
+        _compile(proj)
+    for settled in ("RESOLVED", "NOT_SENT"):
+        _film_ledger(proj, [{"batch_id": "job1", "slot_id": "s1", "request_id": "r1", "status": settled}])
+        _compile(proj)                                          # settled in the film ledger: no override needed
+        (proj / "shots_manifest.json").unlink()
+
+
+def test_removing_an_outstanding_shot_is_a_wave_in_flight_conflict(tmp_path):
+    proj = _compile_project(tmp_path, "They stand and talk.")
+    _compile(proj)
+    manifest = proj / "shots_manifest.json"
+    shots = json.loads(manifest.read_text(encoding="utf-8"))["shots"]
+    sid = shots[0]["shot_id"]
+    _ledger(proj, "job1", [{"status": "UNCONFIRMED", "slot_id": "s1", "shot_id": sid, "fingerprint": _fp(proj, sid)}])
+    before = manifest.read_bytes()
+    (proj / "beats.json").write_text(json.dumps([_beat("B02", action_summary="They talk.")]), encoding="utf-8")
+    with pytest.raises(dc.WaveInFlightError) as ei:
+        _compile(proj)
+    assert ei.value.conflicts[0]["shot_id"] == sid and ei.value.conflicts[0].get("removed") is True
+    assert "removed" in str(ei.value) and manifest.read_bytes() == before
+    _compile(proj, allow_wave_conflict=True)
+
+
+def test_plan_rechecks_inside_the_lock_before_writing(tmp_path, monkeypatch):
+    """A lane records an outstanding slot AFTER the plan was computed but before it writes: the write must refuse."""
+    proj = _make_project(tmp_path)
+    lp.plan(proj, ["anchors"])
+    sid = "CHAR_ANDRE"
+    fp_old = _fp(proj, sid)
+    bible_p = proj / "story_bible.json"
+    bible = json.loads(bible_p.read_text(encoding="utf-8"))
+    bible["characters"][0]["look_verbatim"] = "a short farmer in a straw hat"
+    bible_p.write_text(json.dumps(bible), encoding="utf-8")
+    stills = proj / lp.DESIGN_STILLS_NAME
+    before = stills.read_bytes()
+    real = lp._current_plan
+
+    def racing(project, groups=lp.GROUPS):
+        out = real(project, groups)
+        _ledger(project, "job1", [{"status": "PENDING_SEND", "slot_id": "s1", "shot_id": sid, "fingerprint": fp_old}])
+        return out
+
+    monkeypatch.setattr(lp, "_current_plan", racing)
+    with pytest.raises(lp.LanePlanError) as ei:
+        lp.plan(proj, ["anchors"])
+    assert ei.value.code == "WAVE_IN_FLIGHT" and stills.read_bytes() == before
+
+
+def test_status_and_ledger_name_constants_are_pinned_to_the_afp_lane_ledger():
+    """Muse must not import the AFP package (import boundary), so the pin reads its lane ledger as source text."""
+    found = list(Path(__file__).resolve().parents[2].glob("*/agentic/lane_ledger.py"))
+    assert len(found) == 1
+    src = found[0].read_text(encoding="utf-8")
+    import re
+    blocking = re.search(r"^BLOCKING_STATUSES\s*=\s*\(([^)]*)\)", src, re.M)
+    name = re.search(r'^LEDGER_NAME\s*=\s*"([^"]+)"', src, re.M)
+    assert blocking and name
+    assert tuple(re.findall(r'"([A-Z_]+)"', blocking.group(1))) == tuple(dc.BLOCKING_STATUSES)
+    assert name.group(1) == dc.FILM_LEDGER_NAME

@@ -23,14 +23,14 @@ try:
     from .design_check import WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint, resolve_paths
     from . import kf_staging
     from .design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
-    from .film_ledger_lock import film_ledger_lock, write_design_bytes
+    from .film_ledger_lock import film_ledger_lock
     from .keyframe_composer import KeyframeComposer
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.design_check import (WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint,
                                    resolve_paths)
     from core import kf_staging
     from core.design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
-    from core.film_ledger_lock import film_ledger_lock, write_design_bytes
+    from core.film_ledger_lock import film_ledger_lock
     from core.keyframe_composer import KeyframeComposer
 
 BIBLE_NAME = "story_bible.json"
@@ -166,14 +166,6 @@ def plan(project: Path, groups: Sequence[str] = GROUPS, *, allow_staging: bool =
             overrides.append("allow_staging")
     current = _current_plan(project, groups)
     try:
-        conflicts = outstanding_wave_conflicts(project, {sid: resolve_paths(project, it) for sid, it in current.items()})
-    except (OSError, ValueError) as exc:
-        raise LanePlanError("DESIGN_STILLS_INVALID", str(exc)) from None
-    if conflicts and not allow_wave_conflict:
-        raise LanePlanError("WAVE_IN_FLIGHT", str(WaveInFlightError(conflicts)))
-    if conflicts:
-        overrides.append("allow_wave_conflict")
-    try:
         items = load_design_items(project)
     except (OSError, ValueError) as exc:
         raise LanePlanError("DESIGN_STILLS_INVALID", str(exc)) from None
@@ -186,7 +178,18 @@ def plan(project: Path, groups: Sequence[str] = GROUPS, *, allow_staging: bool =
         planned.append(sid)
     doc = {"version": 1, "items": [items[k] for k in sorted(items)]}
     data = (json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-    write_design_bytes(project, project / DESIGN_STILLS_NAME, data)
+    # D6: the check and the write are ONE step under the film-ledger lock (a lane may record PENDING_SEND any time before)
+    with film_ledger_lock(project):
+        try:
+            conflicts = outstanding_wave_conflicts(
+                project, {sid: resolve_paths(project, it) for sid, it in current.items()})
+        except (OSError, ValueError) as exc:
+            raise LanePlanError("DESIGN_STILLS_INVALID", str(exc)) from None
+        if conflicts and not allow_wave_conflict:
+            raise LanePlanError("WAVE_IN_FLIGHT", str(WaveInFlightError(conflicts)))
+        if conflicts:
+            overrides.append("allow_wave_conflict")
+        (project / DESIGN_STILLS_NAME).write_bytes(data)
     result = {"ok": True, "planned": planned, "items_total": len(items),
               "design_stills": str(project / DESIGN_STILLS_NAME)}
     if overrides:

@@ -117,6 +117,10 @@ def design_mark(shots: Mapping[str, Any], shot_id: Any, fingerprint: Any) -> Opt
 OUTSTANDING_STATUSES = ("PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE", "RESULT_CORRUPT")
 LEDGER_NAME = "unconfirmed_submissions.json"
 INELIGIBLE_KEY = "ineligible_reason"
+# The film ledger (AFP's single-writer file) is where intake settles an attempt; a job-dir entry that stayed
+# UNCONFIRMED is settled once its film-ledger attempt left the blocking set. Pinned to AFP's lane_ledger by a test.
+FILM_LEDGER_NAME = "film_send_ledger.json"
+BLOCKING_STATUSES = OUTSTANDING_STATUSES + ("AMBIGUOUS",)
 WAVE_IN_FLIGHT = "WAVE_IN_FLIGHT"
 
 
@@ -125,19 +129,41 @@ class WaveInFlightError(Exception):
 
     def __init__(self, conflicts: List[Dict[str, Any]]):
         self.conflicts = conflicts
-        names = ", ".join(f"{c['shot_id']} (job {c['job']}, {c['status']})" for c in conflicts[:6])
+        names = ", ".join(f"{c['shot_id']} (job {c['job']}, {c['status']}{', removed' if c.get('removed') else ''})"
+                          for c in conflicts[:6])
         more = f" +{len(conflicts) - 6} more" if len(conflicts) > 6 else ""
-        super().__init__(f"{WAVE_IN_FLIGHT}: this change would re-fingerprint {len(conflicts)} slot(s) of a wave still "
-                         f"in flight: {names}{more}. Wait for the wave to settle (reconcile/settle it), or pass the "
-                         f"explicit override.")
+        super().__init__(f"{WAVE_IN_FLIGHT}: this change would re-fingerprint or remove {len(conflicts)} slot(s) of a "
+                         f"wave still in flight: {names}{more}. Wait for the wave to settle (reconcile/settle it), or "
+                         f"pass the explicit override.")
 
 
-def outstanding_wave_conflicts(film: Path, new_shots: Mapping[str, Mapping[str, Any]]) -> List[Dict[str, Any]]:
+def _film_attempt_status(film: Path) -> Dict[tuple, str]:
+    """``{(batch_id, slot_id, request_id): status}`` of the film ledger's attempts. Read-only; an absent or unreadable
+    ledger gives ``{}`` (the job-dir ledger then decides alone, the conservative side)."""
+    try:
+        doc = json.loads((film / FILM_LEDGER_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: Dict[tuple, str] = {}
+    for entry in (doc.get("entries") if isinstance(doc, dict) else None) or []:
+        for a in (entry.get("attempts") if isinstance(entry, dict) else None) or []:
+            if isinstance(a, dict):
+                out[(a.get("batch_id"), a.get("slot_id"), a.get("request_id"))] = str(a.get("status") or "")
+    return out
+
+
+def outstanding_wave_conflicts(film: Path, new_shots: Mapping[str, Mapping[str, Any]],
+                               *, complete: bool = False) -> List[Dict[str, Any]]:
     """Outstanding job-dir slots (``film/jobs/*/unconfirmed_submissions.json``) that still match the LIVE design but
-    would stop matching ``new_shots`` (``{shot_id: shot}``, image paths resolved; ids absent from it are untouched).
+    would stop matching ``new_shots`` (``{shot_id: shot}``, image paths resolved).
 
-    Read-only. A slot already marked ineligible, or one whose fingerprint no longer matches the live design anyway,
-    is not this change's doing and is not reported."""
+    ``complete=True``: ``new_shots`` is the whole new manifest, so a live MANIFEST shot absent from it is being removed
+    and counts as a conflict too (design items such as anchors are not manifest shots and are never "removed" here).
+    Otherwise ids absent from ``new_shots`` are untouched.
+
+    A slot is outstanding only while BOTH ledgers say so: the job-dir entry is in an outstanding status and the film
+    ledger (where reconcile/intake settle it) does not show its attempt settled. Read-only. A slot already marked
+    ineligible, or one whose fingerprint no longer matches the live design anyway, is not this change's doing."""
     film = Path(film)
     jobs = film / "jobs"
     if not jobs.is_dir():
@@ -146,6 +172,11 @@ def outstanding_wave_conflicts(film: Path, new_shots: Mapping[str, Mapping[str, 
         live = load_shots(film)
     except (OSError, ValueError, KeyError, TypeError):
         live = {}
+    try:
+        manifest_ids = {s.get("shot_id") for s in json.loads((film / MANIFEST_NAME).read_text(encoding="utf-8"))["shots"]}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        manifest_ids = set()
+    film_status = _film_attempt_status(film)
     out: List[Dict[str, Any]] = []
     for ledger in sorted(jobs.glob(f"*/{LEDGER_NAME}")):
         try:
@@ -156,8 +187,16 @@ def outstanding_wave_conflicts(film: Path, new_shots: Mapping[str, Mapping[str, 
             if not isinstance(e, dict) or e.get("status") not in OUTSTANDING_STATUSES or e.get(INELIGIBLE_KEY):
                 continue
             sid, fp = e.get("shot_id"), e.get("fingerprint")
+            if not fp:
+                continue
+            settled = film_status.get((e.get("batch_id") or ledger.parent.name, e.get("slot_id"), e.get("request_id")))
+            if settled and settled not in BLOCKING_STATUSES:
+                continue  # reconcile/intake already settled it in the film ledger
             new = new_shots.get(sid)
-            if new is None or not fp:
+            if new is None:
+                if complete and sid in manifest_ids and sid in live and not design_mark(live, sid, fp):
+                    out.append({"job": ledger.parent.name, "shot_id": sid, "slot_id": e.get("slot_id"),
+                                "status": e.get("status"), "removed": True})
                 continue
             if sid in live and design_mark(live, sid, fp):
                 continue  # the live design already differs from what was sent: not caused by this write

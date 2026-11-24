@@ -257,3 +257,80 @@ def test_preflight_blocks_a_hard_staging_finding_and_lists_warnings(tmp_path: Pa
     hits = [e for e in rep["errors"] if str(e["error"]).startswith("AXIS_TEXT_CONFLICT")]
     assert rc == 1 and hits and hits[0]["severity"] == "HARD" and "| fix:" in hits[0]["error"]
     assert any("FRAMING_OPENING_CONFLICT" in w for w in rep["kf_staging_warnings"])
+
+
+# ------------------------------------------------------------------------------------------- Codex r1 regressions
+def test_d1_position_of_another_thing_or_a_negation_is_only_a_warning():
+    for text in ("Andre stands beside a lamp in the foreground left",
+                 "Andre does not stand in the foreground left",
+                 "Andre and a lamp in the foreground left",
+                 "Andre's lamp sits in the foreground left"):
+        out = K.axis_text_conflicts(_beat("B02", action_summary=text), _bible())
+        assert [f["severity"] for f in out] == ["WARN"], text
+    own = K.axis_text_conflicts(_beat("B02", action_summary="Andre stands in the foreground left"), _bible())
+    assert [f["severity"] for f in own] == ["HARD"]
+
+
+def test_d3_a_part_seen_through_something_is_not_a_frame_with_only_that_part():
+    b = _beat("B04", framing="Wide Establishing Shot",
+              opening_state="A house fills the frame; only her hands are visible through the window.")
+    out = K.framing_opening_conflicts(b)
+    assert [f["severity"] for f in out] == ["WARN"] and K.body_part_only(b) is None
+    assert pp.rate_shot(b, _bible())["level"] != "RED"
+    strong = _beat("B05", framing="Wide Shot", opening_state="only her hands visible in the frame")
+    assert [f["severity"] for f in K.framing_opening_conflicts(strong)] == ["HARD"]
+
+
+def test_d2_only_explicit_leave_the_scene_states_carry():
+    for state in ("taken in his hand, held at chest height", "not removed from the scene", "dropped on the mat",
+                  "removed from his shoulder and folded", "he takes it and holds it"):
+        assert not K.is_gone(state), state
+    for state in ("thrown out of frame", "gone", "leaves the scene with Bryce", "destroyed", "off-screen"):
+        assert K.is_gone(state), state
+    bible = _bible()
+    bible["props_ledger"][0]["state_tracking"] = {"B03": "draped over his shoulder",
+                                                  "B08": "taken in his hand, held at chest height"}
+    beats = [_beat(f"B{n:02d}") for n in (3, 8, 9)]
+    assert K.CarriedProps(bible["props_ledger"], beats).at("B09", "CH01") == []
+
+
+def test_d2_keys_of_shots_without_a_carried_prop_are_byte_identical(tmp_path: Path):
+    """A held / taken-in-hand prop is still in the scene: nothing is carried and no key may change."""
+    bible = _bible()
+    for c in bible["characters"]:
+        c["wardrobe_by_chapter"] = {}
+    beats = _d2_beats()
+    plain = copy.deepcopy(bible)
+    plain["props_ledger"][0]["state_tracking"] = {}
+    held = copy.deepcopy(bible)
+    held["props_ledger"][0]["state_tracking"] = {"B03": "draped over his shoulder",
+                                                 "B08": "taken in his hand, held at chest height"}
+    a = ScreenplayCompiler.compile_shots(bible=plain, beats=beats, strict_bible=False)["shots"]
+    b = ScreenplayCompiler.compile_shots(bible=held, beats=beats, strict_bible=False)["shots"]
+    head = lambda shots: [s["keyframe_key"].rsplit("__", 1)[0] for s in shots]   # last segment = pre-existing prop tag
+    assert head(a) == head(b)
+    assert all("__ps_" not in s["keyframe_key"] and "prop_state_carried" not in s for s in b)
+    gone = copy.deepcopy(bible)
+    gone["props_ledger"][0]["state_tracking"] = {"B08": "gone, no longer in the scene"}
+    c = ScreenplayCompiler.compile_shots(bible=gone, beats=beats, strict_bible=False)["shots"]
+    for x, y in zip(a, c):                                      # only shots after the change point get a new key
+        assert (x["keyframe_key"].rsplit("__", 1)[0] == y["keyframe_key"].rsplit("__", 1)[0]) == (
+            x["beat_id"] in ("B03", "B08"))
+
+
+def test_d2_rekey_keeps_the_old_still_out_of_the_manifest_but_reports_it(tmp_path: Path):
+    shots = _compile(_d2_beats())["shots"]
+    new_key = shots[2]["keyframe_key"]
+    old_key = new_key.replace(new_key[new_key.index("__ps_"):new_key.index("__ps_") + 13], "")
+    assert old_key != new_key
+    bible = _bible()
+    for c in bible["characters"]:
+        c["wardrobe_by_chapter"] = {}
+    out = ScreenplayCompiler.compile_shots(bible=bible, beats=_d2_beats(), strict_bible=False,
+                                           keyframes_map={old_key: "assets/keyframes/old.png"})["shots"]
+    s09 = out[2]
+    assert s09["keyframe_key"] == new_key and not s09["first_frame_path"].endswith("old.png")
+    assert s09["key_prop_state_rekey"] == {"old_key": old_key, "new_key": new_key, "old_still": "assets/keyframes/old.png"}
+    f = K.rekey_findings(out)
+    assert {x["class"] for x in f} == {"KEY_PROP_STATE_REKEY"} and {x["severity"] for x in f} == {"WARN"}
+    assert {x["beat_id"] for x in f} == {"B09", "B10"}          # both beats shared the legacy key; both are named
