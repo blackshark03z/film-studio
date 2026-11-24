@@ -434,6 +434,26 @@ def test_modified_batch_request_holds_every_child(tmp_path):
     assert {r for _, r in states(w).values()} == {"REQUEST_MODIFIED_OR_MISSING"} and take_files(w) == []
 
 
+def test_d26_a_batch_whose_slots_are_not_sorted_is_not_flagged_modified(tmp_path):
+    """The request lists slots in plan order, the job store returns children ORDER BY slot_id: that is not a change."""
+    w = make_world(tmp_path, n=3, slot_ids=["S523", "S508", "S510"])
+    assert [s["slot_id"] for s in w.request["slots"]] != sorted(s["slot_id"] for s in w.request["slots"])
+    w.clean_run()
+    out = intake(w)
+    assert "REQUEST_MODIFIED_OR_MISSING" not in {r for _, r in states(w).values()}
+    assert out["state"] == "REGISTERED" and {s for s, _ in states(w).values()} == {"REGISTERED"}
+
+
+def test_d26_a_removed_or_duplicated_slot_is_still_a_modified_request(tmp_path):
+    from film_pipeline.agentic.lane_intake import _same_slot_set
+    kids = [{"slot_id": "A"}, {"slot_id": "B"}]
+    assert _same_slot_set([{"slot_id": "B"}, {"slot_id": "A"}], kids) is True
+    assert _same_slot_set([{"slot_id": "A"}], kids) is False
+    assert _same_slot_set([{"slot_id": "A"}, {"slot_id": "A"}], kids) is False
+    assert _same_slot_set([{"slot_id": "A"}, {"slot_id": "B"}, {"slot_id": "C"}], kids) is False
+    assert _same_slot_set(None, kids) is False and _same_slot_set(["A", "B"], kids) is False
+
+
 def test_a_take_file_conflict_is_ambiguous_and_nothing_is_overwritten(tmp_path):
     w = make_world(tmp_path, n=1)
     w.clean_run()

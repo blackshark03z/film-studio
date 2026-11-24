@@ -1211,6 +1211,17 @@ def _history(attempt: dict[str, Any], job_dir: str, status: str, reason: str, no
 
 
 # ---- the intake ---------------------------------------------------------------------------------------------------
+def _same_slot_set(slots: Any, kids: list[dict[str, Any]]) -> bool:
+    """D26: the request's slots are the job's children as a SET keyed by slot_id. ``JobStore.children`` is ORDER BY
+    slot_id while a batch lists its slots in plan order, so an order compare falsely flags every unsorted batch as
+    modified. A duplicate slot_id on either side never matches."""
+    if not isinstance(slots, list) or any(not isinstance(s, dict) for s in slots):
+        return False
+    ids = [s.get("slot_id") for s in slots]
+    kid_ids = [k["slot_id"] for k in kids]
+    return len(set(ids)) == len(ids) and len(set(kid_ids)) == len(kid_ids) and set(ids) == set(kid_ids)
+
+
 def _result(job: dict[str, Any], store: JobStore, **extra: Any) -> dict[str, Any]:
     kids = store.children(job["job_key"])
     row = store.find_job(job["job_key"]) or job
@@ -1319,7 +1330,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         request, request_ok = None, False
     kids = store.children(job["job_key"])
     if not isinstance(request, dict) or not request_ok or request.get("batch_id") != job["job_dir"] \
-            or [s.get("slot_id") for s in request.get("slots", [])] != [k["slot_id"] for k in kids]:
+            or not _same_slot_set(request.get("slots"), kids):
         if reconciling:   # a reconcile never takes the writing REQUEST_MODIFIED_OR_MISSING branch
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False, "reason": "batch_request.json is missing, unreadable, modified (sha256) or does "
