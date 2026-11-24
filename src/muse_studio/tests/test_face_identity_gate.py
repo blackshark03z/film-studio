@@ -390,7 +390,7 @@ def _face(emb, cx=300.0):
 
 def _run(frames, refs=None):
     refs = refs or {"CHAR_ANDRE": [ANCHOR], "CHAR_JAYLEN": [[0.0, 1.0]]}
-    return FI.analyse_clip(Path("x.mp4"), refs, None, lead="CHAR_ANDRE", frames_fn=lambda c, st: frames,
+    return FI.analyse_clip(Path("x.mp4"), refs, None, frames_fn=lambda c, st: frames,
                            faces_fn=lambda f: f)[0]
 
 
@@ -430,11 +430,26 @@ def test_c_engine_and_gate_version_feed_the_cache_key(tmp_path):
     assert '"engine": QC_ENGINE_VERSION' in src and '.get("engine_version") != QC_ENGINE_VERSION' in src
 
 
-# D. two correctly identified actors swapping places keep their own tracks
-def test_d_actors_swapping_places_keep_their_tracks():
-    frames = [(0.25 + 0.5 * i, [_face(vec(0.9), cx=100.0 + 120.0 * (i % 2)), _face([0.0, 1.0], cx=220.0 - 120.0 * (i % 2))])
-              for i in range(8)]
+# D (reverted): identity-first assignment hid drift in two ways, so assignment stays position/size based. Known
+# limitation, deliberately conservative: two actors who swap places can swap tracks -> a false REJECT (goes to review).
+def test_d_known_limitation_actors_swapping_places_may_reject():
+    frames = [(0.25 + 0.5 * i, [_face(vec(0.9), cx=100.0 if i < 4 else 220.0),
+                                _face([0.0, 1.0], cx=220.0 if i < 4 else 100.0)]) for i in range(8)]
+    assert FI.judge_take(_run(frames), needed_s=4.0, lead="CHAR_ANDRE")["status"] == "REJECT"
+
+
+# Codex round 3, scenario 1: a drifting lead must not be handed a better-looking second face (a supporter who resembles it)
+def test_drifting_lead_is_not_given_the_second_best_face():
+    frames = [(0.25 + 0.5 * i, [_face(vec(0.9 if i < 3 else 0.3), cx=300.0), _face(vec(0.5), cx=700.0)]) for i in range(8)]
     tracks = _run(frames)
-    assert [round(a, 2) for _, a, _ in tracks["CHAR_ANDRE"]] == [0.9] * 8
-    assert [round(a, 2) for _, a, _ in tracks["CHAR_JAYLEN"]] == [1.0] * 8
-    assert FI.judge_take(tracks, needed_s=4.0, lead="CHAR_ANDRE")["status"] == "PASS"
+    assert [round(a, 2) for _, a, _ in tracks["CHAR_ANDRE"]][3:] == [0.3] * 5
+    assert FI.judge_take(tracks, needed_s=4.0, lead="CHAR_ANDRE")["status"] == "REJECT"
+
+
+# Codex round 3, scenario 2: a tiny background face that matches the lead must not replace the drifting foreground lead
+def test_tiny_background_face_does_not_replace_the_drifting_lead():
+    tiny = {"hr": 0.06, "score": 0.9, "emb": vec(0.9), "box": (900.0, 100.0, 30.0)}
+    frames = [(0.25 + 0.5 * i, [_face(vec(0.9 if i < 3 else 0.3), cx=300.0), tiny]) for i in range(8)]
+    tracks = _run(frames)
+    assert [round(a, 2) for _, a, _ in tracks["CHAR_ANDRE"]][3:] == [0.3] * 5
+    assert FI.judge_take(tracks, needed_s=4.0, lead="CHAR_ANDRE")["status"] == "REJECT"

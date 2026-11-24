@@ -42,7 +42,7 @@ SIM_DECIMALS = 4          # similarities are rounded to this many decimals BEFOR
 
 PASS, REJECT, NOT_RUN, NOT_APPLICABLE = "PASS", "REJECT", "NOT_RUN", "NOT_APPLICABLE"
 DEFECT_CODE = "FACE_IDENTITY_DRIFT"
-GATE_VERSION = "2026-11-24.2"   # part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
+GATE_VERSION = "2026-11-24.3"   # part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
 
 PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
           "face_min_height": FACE_MIN_HEIGHT, "min_face_frames": MIN_FACE_FRAMES, "size_tie": SIZE_TIE,
@@ -267,7 +267,7 @@ def _assign(faces: list[dict[str, Any]], refs: dict[str, list[list[float]]]) -> 
 
 
 def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[dict[str, Any]] | None = None, *,
-                 lead: str | None = None, step_s: float = STEP_S, frames_fn: Callable[..., list] | None = None,
+                 step_s: float = STEP_S, frames_fn: Callable[..., list] | None = None,
                  faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None
                  ) -> tuple[dict[str, list[Sample]], dict[str, float | None]]:
     """Per character ``(t, cos to anchor, cos to keyframe)`` samples of ``clip`` and the keyframe-vs-anchor cosine.
@@ -282,20 +282,6 @@ def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[
         cands = _candidates(detect(frame))
         got: dict[str, dict[str, Any]] = {}
         claimed: set[int] = set()
-        # 0. identity first: when at least two characters each have a face that clearly is them (one distinct face per
-        #    character), those faces are theirs wherever they stand (two actors swapping places keep their tracks)
-        cos_of = {(cid, i): max(cosine(f["emb"], r) for r in refs[cid])
-                  for i, f in enumerate(cands) for cid in refs if refs[cid]}
-        strong = sorted((-c, cid, i) for (cid, i), c in cos_of.items()
-                        if c >= (FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN))
-        ident: dict[str, int] = {}
-        for _neg, cid, i in strong:
-            if cid not in ident and i not in ident.values():
-                ident[cid] = i
-        if len(ident) >= 2:
-            for cid, i in ident.items():
-                got[cid] = {**cands[i], "cos": cos_of[(cid, i)]}
-                claimed.add(i)
         # 1. a track that already owns a face keeps the face next to its previous position, whatever it looks like now:
         #    a lead whose face drifts to another person stays the lead's track (it must not jump into a supporting
         #    character's track and hide the drift)
@@ -417,7 +403,7 @@ def run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None =
             import cv2
             img = cv2.imread(str(kf[0]))
             kf_faces = real_faces(img) if img is not None else None
-        tracks, kf_cos = analyse_clip(clip, refs, kf_faces, lead=ctx.get("lead"), frames_fn=frames_fn, faces_fn=faces_fn)
+        tracks, kf_cos = analyse_clip(clip, refs, kf_faces, frames_fn=frames_fn, faces_fn=faces_fn)
     except Exception as exc:   # noqa: BLE001 - a broken gate is recorded, never a silent PASS
         return {"status": NOT_RUN, "reason": f"GATE_ERROR: {type(exc).__name__}: {exc}"[:200], "params": PARAMS}
     return judge_take(tracks, needed_s=needed_s, lead=ctx.get("lead"), kf_cos=kf_cos)
