@@ -26,6 +26,8 @@ The Tech Lead may tighten it or record what was done under it.
 - 2026-11-22, on autonomy: "Tự chủ với vai trò techlead kỹ thuật, không hỏi mình nhé. Chỉ những thứ liên quan
   tới tài khoản, cách hoạt động của hệ thống mình mong muốn,... thì mới dừng hỏi. Mọi thứ liên quan tới việc triển
   khai, push, merge,... không cần hỏi".
+- 2026-11-24, restated to the new coordinator: "Mọi yêu cầu liên quan tới kỹ thuật bạn toàn quyền quyết định, chỉ
+  các quyết định về chức năng của hệ thống mới hỏi mình ( tức là what)".
 
 - 2026-11-22, on real Muse sends and pace: "Với muse mình cho phép gửi thật để tăng tốc độ hoàn thành, không giới
   hạn credit, hết qouta/ tài khoản dùng được thì báo để nạp thêm. Ưu tiên cao nhất bây giờ là tốc độ hoàn thành
