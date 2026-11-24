@@ -1,3 +1,17 @@
+# 2026-11-24 14:40 — quota-out merged; Owner: farmer = 3-5 min sample first
+- Owner: "chọn mẫu 3-5 phút sản xuất thử là đủ, chỉ chạy full khi chất lượng đạt (mình duyệt)", then "Không phải mỗi
+  phim, chỉ áp dụng cho farmer trong giai đoạn ta đang hoàn thiện hệ thống và thử nghiệm sản xuất thực tế + benchmark".
+  Scope: farmer (farmer25) during this system-completion + real-production test + benchmark phase only; NOT a rule
+  for every film. farmer25-run told: one contiguous 3-5 min stretch (extend CH08-CH09), finish only its missing
+  shots, QC, assemble, creative review, hand the sample master to the Owner; full 25 min only after Owner approval.
+  m8/m9 go to p1-v2-bench when free.
+- muse-quota-out 0fc47cbf merged 3a316256, pushed: no default daily cap; exit 8 -> intake `broker_api.quota_out`
+  parks the account 2 h, doubling to 24 h (rolling 24 h window); a successful send clears it; outages never park.
+  Tests 334 passed (broker_s1, lane_runner, s2 intake, reclassify, kf_check, p1_lane_design).
+  Follow-up sent to muse-quota-out: runner maps the park to RETIRE (account lost for the rest of a long run) -> make
+  it WAIT for the remaining park; plus L63 auto-reprobe of stale probes.
+- p1-v2-bench: V10 dropped from the critical path, Phase B (m5-m9) starts now on -19. Runtime -20 after L63 + V9.
+
 # 2026-11-24 13:50 — V5 auto-resend merged; runtime tag -19
 - Owner: "Làm luôn auto-resend keyframe lỗi cho V5 đi. Trong quá trình test sản xuất thực video 2p đo tốc độ/ không
   gian,... của từng khâu nhé, đánh giá để tìm ra các bottle neck về mặt quy trình".
