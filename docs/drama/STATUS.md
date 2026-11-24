@@ -1,3 +1,20 @@
+# 2026-11-24 15:35 — L63 + quota park wait merged; runtime -21; Muse video outage confirmed
+- Merged claude/exciting-babbage-e97282 (47bc49af): the runner waits out a broker quota-out park (PARK n, broker adds
+  "[retry in N s]", max_park_s 24 h) instead of retiring the account; L63: a stale / never-probed account is re-probed
+  (accounts-verify + lane accounts + broker probe), max 3 re-probes; idle re-probe before the 6 h probe age. Conflicts
+  with V5 kf-resend resolved by keeping both. 282 runner/broker/intake + 48 lane-design/reclassify tests pass.
+- Runtime `studio-rt-20261124-21` (47bc49af) built + checked, manifest sha256 3933787f...0eef0f0f, tag pushed. Prune
+  removed -19; kept -16/-17 (queued), -20, -21.
+- Muse outage (Owner asked to look in the browser): the pane has no Muse login, so the lane client's own read-only
+  session (`_readonly_session`, cookies in memory only) opened the live Muse page of acc_39d43480. Muse's own
+  agent reports `media.generate_video upstream unavailable after 3 attempts (502)` / `service overloaded (503)`;
+  `media.generate_image` (keyframes) works. Receipts by hour: 07-09 h 313 ok / 9 fails; 10-14 h 55 ok / 214 upstream
+  fails, all accounts incl. new ones -> Muse-side, not account or prompt. Not a quota-out (never parks).
+- farmer25-run, p1-v2-bench, qc-incremental resumed on -21 (their 5-h limit lifted). farmer25: assemble the sample from
+  existing takes now, swap in resends as they land; bench: outage gets its own bottleneck row.
+- Backlog: outage canary — when every account's last batch is all-upstream, send 1-shot canary batches instead of full
+  waves, so an outage burns fewer attempts; resume full waves on the first OK.
+
 # 2026-11-24 15:20 — V10 verdict; farmer25 sample = CH05+CH06
 - V10 (p1-v2-bench): C 3D grey blockout wins for two-person KFs (kf_check axis 3/4, identity 3/4 vs A 1/4; SFace C 0.61,
   B 0.51); Phase B uses C. Details projects/p1_farmer_v2/V10_RESULT.md.
