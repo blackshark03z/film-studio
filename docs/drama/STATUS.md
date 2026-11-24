@@ -9,7 +9,8 @@
 - Runtime tag `studio-rt-20261124-19` (local) built + checked, manifest sha256 1787a0b7...
 - Bottleneck brief for p1-v2-bench (per-stage time, disk, queue, yield, critical path ->
   `projects/p1_farmer_v2/BENCHMARK.md`, scripts `tools/bench_*.py`): side-session note P1_BENCH_BOTTLENECK_BRIEF.md,
-  sent when its usage window reopens (~16:55).
+  sent 13:40 (no wait: Owner "chỉ dừng chờ khi hết hạn mức là bất khả kháng"). Same time: muse-quota-out resumed,
+  qc-incremental got V9 (ASR all shots, GPU, V1 cache), farmer25-run resumed on -19 (m8/m9 = outage, re-probe).
 
 # 2026-11-24 14:20 — V1/V2/V5 merged; runtime tag -18
 - Merged into main: V1 qc-incremental f1028330 (conflict in stage_timings `_EXTRA`: union of job_dir + qc fields),
