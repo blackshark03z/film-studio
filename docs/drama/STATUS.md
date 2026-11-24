@@ -1,3 +1,17 @@
+# 2026-11-24 15:10 — farmer25 sample CH05+CH06 assembled (executor, Sonnet)
+- Sample master `D:/FilmStudio/projects/farmer25_sample/MASTER_OUTPUT/farmer25_sample_ch05_06_mixed.mp4`: 42/42 shots,
+  188.3 s, -14.7 LUFS / -1.3 dBTP on the encoded file (gain +2.6 dB + alimiter on the assemble output, video copied).
+  Self-review (RECOMMEND_ACCEPT_LIMITED, sound not heard) in `projects/farmer25_sample/SAMPLE_REVIEW.md`; contact sheet
+  beside the master. qc-audit 14:13: 38/42 pass; S508, S521, S522, S523 are QC_REJECT and kept provisionally (sample
+  copy of the audit report only; the real report is unchanged). Resends rs_01/rs_02 on acct B (sv 2, tag -20) failed
+  with Muse upstream "generation did not complete"; env.sh now on -21 for further resends.
+- Lease reconciles (evidence, no tokens): vqr_01 settled spent 1 x5; vn2d_04 spent 0 x6; rq_04 6 children spent 0
+  (quota-rejected 13:50); rq_02 (m8) settled 14:22: S614 spent 1, S701-S705 spent 0 (upstream 502/503).
+- Defect for the coordinator (shared code, not edited): `core/lane_producer.py` classify_children ~l.715 marks a valid
+  clip AMBIGUOUS/BATCH_ID_MISMATCH when its slot receipt has no `batch_id` (rq_02 S614); suggested fix: fall back to
+  the batch receipt's batch_id. m8/m9 released to bench; A/C parked after real quota-outs (13:50/13:52).
+- Next: resend the 4 QC-fail shots via -21 on D/B once Muse video recovers, re-run qc-audit, swap clips, re-mix.
+
 # 2026-11-24 15:35 — L63 + quota park wait merged; runtime -21; Muse video outage confirmed
 - Merged claude/exciting-babbage-e97282 (47bc49af): the runner waits out a broker quota-out park (PARK n, broker adds
   "[retry in N s]", max_park_s 24 h) instead of retiring the account; L63: a stale / never-probed account is re-probed
