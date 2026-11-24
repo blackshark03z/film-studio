@@ -1,3 +1,16 @@
+# 2026-11-24 13:50 — V5 auto-resend merged; runtime tag -19
+- Owner: "Làm luôn auto-resend keyframe lỗi cho V5 đi. Trong quá trình test sản xuất thực video 2p đo tốc độ/ không
+  gian,... của từng khâu nhé, đánh giá để tìm ra các bottle neck về mặt quy trình".
+- kf-auto-resend f20e6df1 merged 2feea66a, pushed. kf_check adds `correction_for` + `corrections` {id: text};
+  `lane-design --corrections PATH` appends the sentence to stills prompts (input_digest unchanged); lane_runner plan
+  key `kf_resend_max` (default 1, 0 = old behaviour): KF-only attention -> wave DONE + `<wave>_r1` (take index +1),
+  PENDING dependents wait for it; exhausted -> `kf_unresolved`, timings `lane_kf_resend` UNRESOLVED. The runner does
+  not promote: the wave `pre` / session promotes the passing take. Tests: 260 passed (runner, design, kf, s5/s2 intake).
+- Runtime tag `studio-rt-20261124-19` (local) built + checked, manifest sha256 1787a0b7...
+- Bottleneck brief for p1-v2-bench (per-stage time, disk, queue, yield, critical path ->
+  `projects/p1_farmer_v2/BENCHMARK.md`, scripts `tools/bench_*.py`): side-session note P1_BENCH_BOTTLENECK_BRIEF.md,
+  sent when its usage window reopens (~16:55).
+
 # 2026-11-24 14:20 — V1/V2/V5 merged; runtime tag -18
 - Merged into main: V1 qc-incremental f1028330 (conflict in stage_timings `_EXTRA`: union of job_dir + qc fields),
   V2 hard-link ce3d7b04, V5 kf-intake-check 2b2a39b6 (check + resend list in intake report; auto-resend wave in
