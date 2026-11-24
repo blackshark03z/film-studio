@@ -322,7 +322,8 @@ def _lane(args: argparse.Namespace) -> int:
                                 settle_broker=not args.no_broker_settle, settle_unsent=not args.no_settle_not_sent,
                                 run_muse_steps=not args.no_muse_steps,
                                 reconcile_prepared=args.reconcile_prepared,
-                                reconcile_late_result=args.reconcile_late_result)
+                                reconcile_late_result=args.reconcile_late_result,
+                                reconcile_request_held=args.reconcile_request_held)
         else:
             job = store.find_job(args.job)
             out = {"ok": False, "code": "NOT_FOUND", "reason": f"no job {args.job!r}"} if job is None else {
@@ -838,6 +839,13 @@ def main(argv: list[str] | None = None) -> int:
                          "the exact RESULTs and settles them RECONCILE_LATE_RESULT (a child whose own failed receipt has no "
                          "clip settles at 0 as RECONCILE_LATE_FAILED); refuses (job stays held) unless EVERY child "
                          "is one of the two")
+    ln.add_argument("--reconcile-request-held", action="store_true",
+                    help="intake: audited release of a job the old D26 bug held REQUEST_MODIFIED_OR_MISSING although "
+                         "the lane finished (D29): only when EVERY child is held for that reason and the request now "
+                         "passes its sha256 / batch / slot checks; registers the exact RESULTs and settles them "
+                         "RECONCILE_REQUEST_HELD (a receipt-proven failure settles at 0 as RECONCILE_REQUEST_HELD_FAILED); "
+                         "exclusive with the other reconcile flags; refuses (job stays held) unless EVERY child is one "
+                         "of the two")
     ht =actions.add_parser("halt", help="machine-wide production halt (any Flow account warning stops ALL sending): "
                                           "status | set --reason | clear --by human:ID|agent:ID --reason [--include-pending]")
     ht.add_argument("verb", choices=["status", "set", "clear"])

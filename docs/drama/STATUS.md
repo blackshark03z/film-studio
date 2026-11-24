@@ -207,6 +207,18 @@
   only then are the staged dirs deleted (a delete failure renames the part back). `_scan_tree`'s reparse rule is
   unchanged; dry-run renames nothing; leftover `.prune-` dirs are never taken for tags. No psutil probe (not a dep): a
   running venv python.exe makes the rename fail. Tests: `test_d28_*` in `tests/test_l59_runtime_prune.py`.
+- L80 D29 two finished farmer25 jobs (job_dir 4c9cfae82e2e, dc2da40bdf76) stayed AMBIGUOUS / REQUEST_MODIFIED_OR_MISSING
+  with open broker children and a QUARANTINED_PENDING_RECONCILE lease after the D26 request bug, with no audited way out
+  (the request is fine again, the lane RESULTs exist) — CHECK_ADDED. Check: `lane intake --job K --reconcile-request-held`
+  (exclusive with the other reconcile flags). Gate: job AMBIGUOUS and every child AMBIGUOUS/REQUEST_MODIFIED_OR_MISSING
+  with no take, and the request now passes sha256/batch_id/slot-set; else RECONCILE_NOT_APPLICABLE, nothing written.
+  Then the normal exact-evidence path (lane RESULT custody + receipt + sha256 + clip + ledger attempt, no simulation),
+  all-or-nothing; FAILED_TERMINAL only with its own failed receipt. Broker settle is audited: RECONCILE_REQUEST_HELD
+  (spent) / RECONCILE_REQUEST_HELD_FAILED (0), lease RELEASED. Tests: `tests/test_request_held_reconcile.py`.
+  Addendum (vid6_a a47efd8404c3, lease hand-settled before D27): in both the late-result and request-held reconcile a
+  broker child that is ALREADY final is accepted only when it agrees exactly (RESULT: outcome SETTLED and spent > 0;
+  FAILED_TERMINAL: outcome SETTLED and spent 0); the broker write is skipped (no second settle, no audit row; the job
+  child evidence records `broker_already_final`). Any disagreement refuses all-or-nothing; design checks unchanged.
 
 # 2026-11-25 00:10 — Owner goal: least wall time per film minute at good quality (no full run)
 - Owner: no full farmer25 run; finish the system, test + benchmark on the 3-5 min sample, find bottlenecks across the
