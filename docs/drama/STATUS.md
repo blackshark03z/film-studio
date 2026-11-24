@@ -1,3 +1,8 @@
+# 2026-11-24 15:30 — farmer25 full run ON HOLD (approval withdrawn)
+- Right after "Duyệt, chạy full" the Owner wrote "khoan, đợi mình xem đã": the Owner is watching the sample first.
+  The 15:25 approval below is suspended. farmer25-run was stopped mid-turn and told HOLD: no new Muse sends, full run
+  not started. Resume only on the Owner's new decision after viewing.
+
 # 2026-11-24 15:25 — Owner APPROVED farmer25 sample; full run starts
 - Owner, in chat, on `projects/farmer25_sample/MASTER_OUTPUT/farmer25_sample_ch05_06_mixed.mp4` (3:08, 42/42,
   -14.7 LUFS): "Duyệt, chạy full". The sample-first rule for farmer is satisfied; farmer25-run starts the full 25-min run.
