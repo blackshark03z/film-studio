@@ -1,3 +1,14 @@
+# 2026-11-24 14:20 — V1/V2/V5 merged; runtime tag -18
+- Merged into main: V1 qc-incremental f1028330 (conflict in stage_timings `_EXTRA`: union of job_dir + qc fields),
+  V2 hard-link ce3d7b04, V5 kf-intake-check 2b2a39b6 (check + resend list in intake report; auto-resend wave in
+  lane_runner still open). L59 branch had nothing left to merge (already in ede051fa).
+- Tests on merged main: V1 47 passed, V2 39 passed, V5 20 passed, `tests/ -k "intake or lane_jobs or runtime"` 327
+  passed, muse_studio lane/pool suite 200 passed (the earlier hanging run was stopped; the rerun finished in 5.5 min).
+- Runtime tag `studio-rt-20261124-18` (local) built + checked: commit 2b2a39b6, manifest
+  `D:/film-work/_rt/studio-rt-20261124-18.runtime_manifest.json`, sha256 43becbec...dc3493c6. Prune kept -16 (queued job) and -17.
+- Next: p1-v2-bench and muse-quota-out resume after their usage window (~16:50); qc-incremental gets V9 (ASR all
+  shots, GPU); V5 follow-up = auto-resend wave for failed KFs.
+
 # 2026-11-24 13:30 — Owner added 5 Muse accounts; V4/V6 merged; benchmark started
 - Owner: "Đã thêm 5 tài khoản. Tiếp tục cải thiện các bottle neck, thử nghiệm phương án tạo shot như đã bàn, tối ưu
   tốc độ và đảm bảo chất lượng". Studio UI: `.claude/launch.json` "muse-studio" (uvicorn app:app, port 8000).
