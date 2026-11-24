@@ -1,3 +1,11 @@
+# 2026-11-24 15:20 — V10 verdict; farmer25 sample = CH05+CH06
+- V10 (p1-v2-bench): C 3D grey blockout wins for two-person KFs (kf_check axis 3/4, identity 3/4 vs A 1/4; SFace C 0.61,
+  B 0.51); Phase B uses C. Details projects/p1_farmer_v2/V10_RESULT.md.
+- farmer25 sample (Owner rule, farmer only this phase): CH05+CH06, 42 shots, ~4:00, every shot has >=1 take; qc-audit
+  picks takes, resend QC fails only (D+B, -20), then assemble/mix/review -> Owner. Chains stopped. m9 released 13:59 ->
+  bench; m8 follows. A/C quota-out 13:50/13:52. Upstream outages heavy (m9 5/6 upstream_unavailable, B 2 waves
+  "generation did not complete"): bench measures outage rate as its own bottleneck row.
+
 # 2026-11-24 15:10 — L64 dispatch_receipt intake fix; runtime tag -20
 - L64 (status CHECK_ADDED + FILM_FIXED for new waves): every real stills batch on -19 ended FAILED/ATTENTION, so V5
   auto-resend never fired. Cause: Muse client (cc0171b4, L47 late-result) writes `dispatch_receipt.json` into
