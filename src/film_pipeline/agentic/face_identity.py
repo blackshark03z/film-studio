@@ -1,0 +1,340 @@
+"""Take identity gate: does the face in a generated take still look like the character's anchor portrait?
+
+The keyframe check (``kf_check``) only sees the first frame. Video models drift afterwards (farmer25: lead face
+similarity to the anchor fell to 0.28-0.35 mid-take while every histogram check passed), so the QC engine calls this
+module for every take of a shot that lists a character with an anchor portrait.
+
+* Sample the clip every ``STEP_S`` seconds, detect faces (YuNet), embed them (SFace, 128-d, same models as
+  ``autoqc``), name each face by its best match among the shot's expected characters, keep the largest face per
+  character (the best-matching face among those of comparable size) and record its cosine to the anchor references
+  and to the shot keyframe.
+* ``judge_face_track`` is pure (numbers in, verdict out): DEFECT when the similarity stays under ``FACE_ID_MIN`` for
+  ``DRIFT_RUN_S`` after the face matched once, or when the median over the face frames is under ``FACE_ID_MIN``. A drift
+  that only starts at or after the needed duration (``needed_s``, the trim-out) is not a defect: it is reported as a
+  ``suggested_trim_out_s``.
+* No face / no models / no anchors is ``NOT_RUN`` with a reason, never a silent PASS.
+
+Everything that reads files or runs a model takes injectable ``frames_fn`` / ``faces_fn`` so tests need no models.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from pathlib import Path
+from statistics import median
+from typing import Any, Callable
+
+from film_pipeline.agentic.kf_check import REF_MIN_SCORE, is_animal, lead_character
+
+FACE_ID_MIN = 0.45        # similarity under this = not the character (same person ~0.70, different people ~0.40)
+DRIFT_RUN_S = 1.0         # ... for at least this long after the face matched once
+STEP_S = 0.5              # sampling step
+OTHER_ID_MIN = 0.30       # supporting (non-lead) characters: looser, they are small/profile/looking down in most takes
+FACE_MIN_SCORE = 0.7      # YuNet score of a take face
+FACE_MIN_HEIGHT = 0.05    # take faces smaller than this share of the frame height are background (wall portraits)
+MIN_FACE_FRAMES = 2       # fewer face frames than this is NOT_RUN (no basis for a verdict)
+SIZE_TIE = 0.5            # faces at least this share of the character's largest face compete for that character
+
+PASS, REJECT, NOT_RUN, NOT_APPLICABLE = "PASS", "REJECT", "NOT_RUN", "NOT_APPLICABLE"
+DEFECT_CODE = "FACE_IDENTITY_DRIFT"
+
+PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
+          "face_min_height": FACE_MIN_HEIGHT, "min_face_frames": MIN_FACE_FRAMES, "size_tie": SIZE_TIE}
+
+Sample = tuple[float, "float | None", "float | None"]   # (time s, cosine to anchor, cosine to keyframe or None)
+
+
+# ------------------------------------------------------------------------------------------------ pure judgement
+def _stats(values: list[float]) -> dict[str, Any]:
+    return {"min": round(min(values), 3), "median": round(float(median(values)), 3)} if values else {"min": None, "median": None}
+
+
+def drift_start(samples: list[Sample], *, min_sim: float = FACE_ID_MIN, run_s: float = DRIFT_RUN_S,
+                step_s: float = STEP_S) -> float | None:
+    """Start time of the first run of face frames under ``min_sim`` lasting ``run_s`` that follows a matched frame
+    (a matched frame is one at or above ``min_sim``). Frames without a face neither extend nor break a run."""
+    matched = False
+    start: float | None = None
+    last = 0.0
+    for t, sim, _ in samples:
+        if sim is None:
+            continue
+        if sim >= min_sim:
+            matched, start = True, None
+            continue
+        if not matched:
+            continue
+        if start is None:
+            start = t
+        last = t
+        if last - start + step_s >= run_s - 1e-9:
+            return start
+    return None
+
+
+def judge_face_track(samples: list[Sample], *, needed_s: float | None = None, min_sim: float = FACE_ID_MIN,
+                     run_s: float = DRIFT_RUN_S, step_s: float = STEP_S) -> dict[str, Any]:
+    """Verdict of one character's track. ``needed_s``: the take is only used up to here (the engine's trim-out)."""
+    face = [s for s in samples if s[1] is not None]
+    out: dict[str, Any] = {"frames": len(samples), "face_frames": len(face), "min_sim": min_sim,
+                           "samples": [[round(t, 2), None if a is None else round(a, 3), None if k is None else round(k, 3)]
+                                       for t, a, k in samples]}
+    if len(face) < MIN_FACE_FRAMES:
+        return {**out, "status": NOT_RUN, "reason": "NO_FACE" if not face else "TOO_FEW_FACE_FRAMES", **_stats([]),
+                "first_below_s": None, "kf_min": None, "kf_median": None}
+    sims = [float(s[1]) for s in face]
+    kfs = [float(s[2]) for s in face if s[2] is not None]
+    below = next((s[0] for s in face if s[1] < min_sim), None)
+    out.update(_stats(sims), first_below_s=None if below is None else round(below, 2),
+               kf_min=round(min(kfs), 3) if kfs else None, kf_median=round(float(median(kfs)), 3) if kfs else None)
+
+    def drift(sub: list[Sample]) -> tuple[float | None, bool]:
+        fs = [float(s[1]) for s in sub if s[1] is not None]
+        low_median = len(fs) >= MIN_FACE_FRAMES and float(median(fs)) < min_sim
+        return drift_start(sub, min_sim=min_sim, run_s=run_s, step_s=step_s), low_median
+
+    start_all, med_all = drift(samples)
+    if start_all is None and not med_all:
+        return {**out, "status": PASS, "reason": ""}
+    if needed_s is not None:
+        used = [s for s in samples if s[0] < needed_s - 1e-9]
+        start_used, med_used = drift(used)
+        if start_used is None and not med_used and start_all is not None:
+            return {**out, "status": PASS, "reason": "DRIFT_AFTER_NEEDED", "drift_start_s": round(start_all, 2),
+                    "suggested_trim_out_s": round(start_all, 2)}
+    why = ("median_below_min" if med_all and start_all is None else "run_below_min")
+    return {**out, "status": REJECT, "reason": why, "drift_start_s": None if start_all is None else round(start_all, 2)}
+
+
+def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None, lead: str | None = None,
+               kf_cos: dict[str, float | None] | None = None) -> dict[str, Any]:
+    """Verdict over every gated character. REJECT when any track REJECTs; PASS when at least one is judged and none
+    REJECTs; NOT_RUN when no track could be judged. ``kf_cos``: similarity of the shot keyframe to the anchor
+    (informational: a keyframe that is already off identity means the shot needs a new keyframe, not another take)."""
+    per = {cid: judge_face_track(s, needed_s=needed_s,
+                                 min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN)
+           for cid, s in tracks.items()}
+    bad = [c for c, r in per.items() if r["status"] == REJECT]
+    ok = [c for c, r in per.items() if r["status"] == PASS]
+    status = REJECT if bad else PASS if ok else NOT_RUN
+    res: dict[str, Any] = {"status": status, "params": PARAMS, "lead": lead, "characters": per,
+                           "reject_characters": bad}
+    if kf_cos:
+        res["keyframe_anchor_cos"] = {k: (None if v is None else round(float(v), 3)) for k, v in kf_cos.items()}
+    if status == NOT_RUN:
+        res["reason"] = next((r["reason"] for r in per.values()), "NO_TRACKS")
+    trims = [r["suggested_trim_out_s"] for r in per.values() if r.get("suggested_trim_out_s") is not None]
+    if trims and status != REJECT:
+        res["suggested_trim_out_s"] = min(trims)
+    return res
+
+
+def rejudge(result: dict[str, Any], *, needed_s: float | None) -> dict[str, Any]:
+    """Judge again from the samples kept in ``result`` with the take's needed duration (``trim_out``)."""
+    chars = result.get("characters") or {}
+    tracks = {cid: [(float(t), a, k) for t, a, k in r.get("samples") or []] for cid, r in chars.items()}
+    out = judge_take(tracks, needed_s=needed_s, lead=result.get("lead"), kf_cos=result.get("keyframe_anchor_cos"))
+    out["needed_s"] = None if needed_s is None else round(float(needed_s), 2)
+    return out
+
+
+def defect_message(result: dict[str, Any]) -> str:
+    """The ``DEFECT_FACE_IDENTITY_DRIFT`` line for a REJECT result (names the worst character and the numbers)."""
+    chars = result.get("characters") or {}
+    bad = result.get("reject_characters") or []
+    worst = min(bad, key=lambda c: chars[c].get("median") if chars[c].get("median") is not None else 9.0)
+    r = chars[worst]
+    kf_anchor = (result.get("keyframe_anchor_cos") or {}).get(worst)
+    note = ""
+    if kf_anchor is not None and kf_anchor < FACE_ID_MIN:
+        note = f" The keyframe itself is off identity (cos {kf_anchor:.2f}): re-key the shot, do not only resend the take."
+    when = "" if r.get("drift_start_s") is None else f" from {r['drift_start_s']:.1f}s"
+    return (f"DEFECT_{DEFECT_CODE}: {worst} no longer looks like its anchor{when} "
+            f"(min {r['min']:.2f}, median {r['median']:.2f}, threshold {r['min_sim']:.2f}).{note}")
+
+
+# ------------------------------------------------------------------------------------------------ model-backed IO
+def cosine(a: list[float], b: list[float]) -> float:
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(x * x for x in b))
+    return sum(x * y for x, y in zip(a, b)) / (na * nb) if na and nb else 0.0
+
+
+def real_frames(clip: Path, step_s: float = STEP_S) -> list[tuple[float, Any]]:
+    """``(t, BGR frame)`` every ``step_s`` seconds (frame centres) of ``clip``."""
+    import cv2
+    cap = cv2.VideoCapture(str(clip))
+    if not cap.isOpened():
+        raise OSError(f"cannot open {clip}")
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        total = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        dur = total / fps
+        out, k = [], 0
+        while True:
+            t = round(k * step_s + step_s / 2, 3)
+            if t >= dur:
+                break
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
+            ok, frame = cap.read()
+            if ok:
+                out.append((t, frame))
+            k += 1
+        return out
+    finally:
+        cap.release()
+
+
+def real_faces(frame: Any) -> list[dict[str, Any]]:
+    """Faces of a BGR frame: ``{"hr": height ratio, "score": detector score, "emb": SFace embedding}``."""
+    from film_pipeline.drama.autoqc import detect_faces, face_embedding
+    return [{"hr": b.height_ratio, "score": b.score, "emb": face_embedding(frame, b)}
+            for b in detect_faces(frame, min_score=FACE_MIN_SCORE)]
+
+
+def reference_embeddings_from_paths(paths: dict[str, list[str]]) -> dict[str, list[list[float]]]:
+    """Per character, the embedding of the best face of each reference image (anchor + turnarounds)."""
+    import cv2
+    from film_pipeline.drama.autoqc import detect_faces, face_embedding
+    out: dict[str, list[list[float]]] = {}
+    for cid, names in paths.items():
+        for p in names:
+            img = cv2.imread(str(p))
+            found = detect_faces(img, min_score=REF_MIN_SCORE) if img is not None else []
+            if found:
+                out.setdefault(cid, []).append(face_embedding(img, max(found, key=lambda b: b.score)))
+    return out
+
+
+def _assign(faces: list[dict[str, Any]], refs: dict[str, list[list[float]]]) -> dict[str, dict[str, Any]]:
+    """Name each (non-tiny) face by its best-matching character. Per character keep the best-matching face among the
+    faces at least ``SIZE_TIE`` x as large as its largest one (a bystander of similar size must not be scored as the
+    character when the character is also in frame)."""
+    cands = [f for f in faces if float(f.get("score", 1.0)) >= FACE_MIN_SCORE and float(f.get("hr", 1.0)) >= FACE_MIN_HEIGHT]
+    named: dict[str, list[dict[str, Any]]] = {}
+    for f in cands:
+        cos = {cid: max(cosine(f["emb"], r) for r in rs) for cid, rs in refs.items() if rs}
+        if cos:
+            cid = max(cos, key=lambda k: cos[k])
+            named.setdefault(cid, []).append({**f, "cos": cos[cid]})
+    got: dict[str, dict[str, Any]] = {}
+    for cid, fs in named.items():
+        biggest = max(float(f["hr"]) for f in fs)
+        got[cid] = max((f for f in fs if float(f["hr"]) >= SIZE_TIE * biggest), key=lambda f: f["cos"])
+    return got
+
+
+def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[dict[str, Any]] | None = None, *,
+                 step_s: float = STEP_S, frames_fn: Callable[..., list] | None = None,
+                 faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None
+                 ) -> tuple[dict[str, list[Sample]], dict[str, float | None]]:
+    """Per character ``(t, cos to anchor, cos to keyframe)`` samples of ``clip`` and the keyframe-vs-anchor cosine.
+
+    ``kf_faces``: ``faces_fn`` output of the shot keyframe (None when there is none)."""
+    frames = (frames_fn or real_frames)(clip, step_s)
+    detect = faces_fn or real_faces
+    kf_by = _assign(kf_faces, refs) if kf_faces else {}
+    tracks: dict[str, list[Sample]] = {cid: [] for cid in refs}
+    for t, frame in frames:
+        got = _assign(detect(frame), refs)
+        for cid in tracks:
+            g = got.get(cid)
+            kf = kf_by.get(cid)
+            tracks[cid].append((float(t), None if g is None else float(g["cos"]),
+                                None if (g is None or kf is None) else cosine(g["emb"], kf["emb"])))
+    return tracks, {cid: (kf_by[cid]["cos"] if cid in kf_by else None) for cid in refs}
+
+
+# ------------------------------------------------------------------------------------------------ shot context
+def _sha(p: Path) -> str:
+    try:
+        return hashlib.sha1(p.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return ""
+
+
+def anchors_dir_for(shot: dict[str, Any], project_dir: Path | None = None) -> Path | None:
+    """The project's ``assets/anchors`` folder: under ``project_dir`` or found above ``first_frame_path`` / refs."""
+    if project_dir is not None and (Path(project_dir) / "assets" / "anchors").is_dir():
+        return Path(project_dir) / "assets" / "anchors"
+    for raw in [shot.get("first_frame_path"), *(shot.get("extra_refs") or [])]:
+        if not isinstance(raw, str) or not raw:
+            continue
+        for parent in Path(raw).parents:
+            if (parent / "assets" / "anchors").is_dir():
+                return parent / "assets" / "anchors"
+    return None
+
+
+def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir: Path | None, *,
+                  lead: str | None = None) -> dict[str, Any]:
+    """The JSON ``face_gate`` block put into a shot record: the expected human characters that have anchor images
+    (path + sha, so the QC cache key follows the anchors), the lead and the shot keyframe. Empty ``anchors`` when the
+    shot has no gated character."""
+    by_id = {str(c.get("id")): c for c in chars if isinstance(c, dict) and c.get("id")}
+    anchors: dict[str, list[list[str]]] = {}
+    if anchors_dir is not None:
+        for cid in shot.get("characters_present") or []:
+            c = by_id.get(cid)
+            if not c or is_animal(c) or cid in anchors:
+                continue
+            turns = c.get("turnaround_images")
+            names = [c.get("anchor_image")] + (list(turns.values()) if isinstance(turns, dict) else [])
+            files = [Path(anchors_dir) / n for n in names if isinstance(n, str) and n]
+            files = [f for f in files if f.is_file()]
+            if files:
+                anchors[str(cid)] = [[str(f), _sha(f)] for f in files]
+    ff = shot.get("first_frame_path")
+    ffp = Path(ff) if isinstance(ff, str) and ff else None
+    kf = [str(ffp), _sha(ffp)] if ffp is not None and ffp.is_file() else None
+    return {"anchors": anchors, "keyframe": kf, "lead": lead}
+
+
+def lead_for_project(muse_film: Path) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    """``(lead id, characters, shots)`` of a Muse project folder (story_bible.json + shots_manifest.json)."""
+    def read(name: str) -> Any:
+        try:
+            return json.loads((Path(muse_film) / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    bible, manifest = read("story_bible.json"), read("shots_manifest.json")
+    chars = [c for c in (bible.get("characters") if isinstance(bible, dict) else None) or [] if isinstance(c, dict)]
+    shots = manifest.get("shots") if isinstance(manifest, dict) else manifest
+    shots = [s for s in shots or [] if isinstance(s, dict)]
+    return lead_character(shots, chars, manifest=manifest, bible=bible), chars, shots
+
+
+def run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None = None,
+             frames_fn: Callable[..., list] | None = None, faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None,
+             refs: dict[str, list[list[float]]] | None = None) -> dict[str, Any]:
+    """The whole gate for one take. ``ctx``: ``build_context`` output (None = not configured -> NOT_RUN).
+    ``refs`` (character -> anchor embeddings) skips loading the anchor images (tests, validation script)."""
+    if not isinstance(ctx, dict):
+        return {"status": NOT_RUN, "reason": "NO_CONTEXT", "params": PARAMS}
+    anchors = ctx.get("anchors") or {}
+    if not anchors and refs is None:
+        return {"status": NOT_APPLICABLE, "reason": "NO_ANCHORED_CHARACTER", "params": PARAMS}
+    if frames_fn is None and faces_fn is None:
+        try:
+            from film_pipeline.drama.autoqc import models_available
+            import cv2  # noqa: F401
+            if not models_available():
+                return {"status": NOT_RUN, "reason": "MODELS_MISSING", "params": PARAMS}
+        except ImportError as exc:
+            return {"status": NOT_RUN, "reason": f"OPENCV_MISSING: {exc}"[:200], "params": PARAMS}
+    try:
+        if refs is None:
+            refs = reference_embeddings_from_paths({cid: [p for p, _ in lst] for cid, lst in anchors.items()})
+        if not refs:
+            return {"status": NOT_RUN, "reason": "NO_ANCHOR_FACE", "params": PARAMS}
+        kf_faces = None
+        kf = ctx.get("keyframe")
+        if kf and faces_fn is None:
+            import cv2
+            img = cv2.imread(str(kf[0]))
+            kf_faces = real_faces(img) if img is not None else None
+        tracks, kf_cos = analyse_clip(clip, refs, kf_faces, frames_fn=frames_fn, faces_fn=faces_fn)
+    except Exception as exc:   # noqa: BLE001 - a broken gate is recorded, never a silent PASS
+        return {"status": NOT_RUN, "reason": f"GATE_ERROR: {type(exc).__name__}: {exc}"[:200], "params": PARAMS}
+    return judge_take(tracks, needed_s=needed_s, lead=ctx.get("lead"), kf_cos=kf_cos)

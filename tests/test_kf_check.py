@@ -255,3 +255,54 @@ def test_check_keyframes_returns_corrections_for_the_resend_ids(tmp_path, monkey
     assert out["corrections"]["KF_S1"].startswith("Correction: Strict placement:")
     assert out["results"][0]["correction"] == out["corrections"]["KF_S1"] and "correction" not in out["results"][1]
     assert KC.check_keyframes(tmp_path / "missing", ITEMS)["corrections"] == {}
+
+
+# ---- lead character: stricter identity threshold ------------------------------------------------------------------
+def lead_face(cx: float, top: float) -> dict:
+    """A face whose best match is the lead at ``top`` (an unnamed face when ``top`` is under ID_MIN)."""
+    return face(cx, "CHAR_ANDRE", top=top)
+
+
+@pytest.mark.parametrize("top", [0.34, 0.28, 0.49])   # S510 / S610 style keyframes and just under the bar
+def test_off_identity_lead_keyframe_fails(top):
+    r = KC.judge_kf(ONE, CHARS, [lead_face(0.5, top)], lead="CHAR_ANDRE")
+    assert r["verdict"] == "FAIL" and r["reasons"] == ["LEAD_IDENTITY_LOW:CHAR_ANDRE"]
+    assert r["items"]["lead"]["cos"] == round(top, 3)
+    assert "exact face" in KC.correction_for(r, CHARS)
+
+
+def test_lead_at_the_threshold_passes_and_stays_off_without_lead():
+    assert KC.judge_kf(ONE, CHARS, [lead_face(0.5, KC.LEAD_ID_MIN)], lead="CHAR_ANDRE")["verdict"] == "PASS"
+    r = KC.judge_kf(ONE, CHARS, [lead_face(0.5, 0.34)])   # no lead given: behaviour unchanged (0.34 = unknown face)
+    assert "lead" not in r["items"] and r["items"]["identity"]["status"] == "NOT_RUN"
+
+
+def test_lead_check_ignores_the_other_named_character_and_needs_a_face():
+    r = KC.judge_kf(TWO, CHARS, [face(0.3, "CHAR_ANDRE", top=0.8), face(0.7, "CHAR_BRYCE")], lead="CHAR_ANDRE")
+    assert r["items"]["lead"]["status"] == "PASS"
+    only_bryce = KC.judge_kf(TWO, CHARS, [face(0.7, "CHAR_BRYCE")], lead="CHAR_ANDRE")
+    assert only_bryce["items"]["lead"] == {"status": "NOT_RUN", "reasons": ["LEAD_NOT_VISIBLE"], "lead": "CHAR_ANDRE"}
+    assert KC.judge_kf(ONE, CHARS, [], lead="CHAR_ANDRE")["items"]["lead"]["reasons"] == ["NO_FACES"]
+    assert "lead" not in KC.judge_kf({**ONE, "characters_present": ["CHAR_BRYCE"]}, CHARS, [face(0.5)], lead="CHAR_ANDRE")["items"]
+
+
+def test_lead_character_is_explicit_else_most_frequent_human():
+    shots = [{"characters_present": ["CHAR_BRYCE", "CHAR_DOG"]}, {"characters_present": ["CHAR_ANDRE", "CHAR_BRYCE"]},
+             {"characters_present": ["CHAR_BRYCE"]}, {"characters_present": ["CHAR_ANDRE"]}]
+    assert KC.lead_character(shots, CHARS) == "CHAR_BRYCE"                                   # 3 vs 2, the dog never leads
+    assert KC.lead_character(shots, CHARS, manifest={"lead": "CHAR_ANDRE"}) == "CHAR_ANDRE"
+    assert KC.lead_character(shots, CHARS, bible={"lead": "CHAR_DOG"}) == "CHAR_BRYCE"       # an animal cannot be the lead
+    flagged = [{**c, "is_lead": c["id"] == "CHAR_WELLS"} for c in CHARS]
+    assert KC.lead_character(shots, flagged) == "CHAR_WELLS"
+    tie = [{"characters_present": ["CHAR_WELLS"]}, {"characters_present": ["CHAR_ANDRE"]}]
+    assert KC.lead_character(tie, CHARS) == "CHAR_WELLS"                                      # first seen wins a tie
+    assert KC.lead_character([], CHARS) is None
+
+
+def test_check_keyframes_applies_the_lead_threshold(tmp_path, monkeypatch, fake_models):
+    faces = {"a.png": [face(0.3, "CHAR_ANDRE", top=0.8), face(0.7, "CHAR_BRYCE")], "b.png": [lead_face(0.5, 0.34)]}
+    monkeypatch.setattr(KC, "face_features", lambda path, refs: faces[path.name])
+    out = KC.check_keyframes(write_project(tmp_path / "p"), ITEMS)
+    assert out["lead"] == "CHAR_ANDRE" and out["resend"] == ["KF_S2"]
+    assert out["results"][1]["reasons"] == ["LEAD_IDENTITY_LOW:CHAR_ANDRE"]
+    assert "lead_id_min" in out["params"]

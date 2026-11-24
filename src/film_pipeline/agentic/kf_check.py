@@ -9,6 +9,9 @@ a bad keyframe is found and resent inside the same wave instead of after a video
 * IDENTITY - every face is named by its SFace match against the character's reference portraits (anchor + turnarounds):
   top-1 at or above ``ID_MIN`` and ``ID_MARGIN`` above the runner-up, else unknown. A face named, with cosine at or
   above ``UNEXPECTED_MIN``, as a character neither in ``characters_present`` nor named in ``opening_state`` fails.
+* LEAD - the lead character (an explicit ``lead``, else the most frequent human in the manifest) must look like its
+  anchor at cosine ``LEAD_ID_MIN`` (stricter than ``ID_MIN``: off-identity farmer25 keyframes scored 0.28-0.35 and passed).
+  Judged on the faces not named as another expected character; no such face is NOT_RUN. Needs ``lead=`` in ``judge_kf``.
 * AXIS - in a two-person shot the screen side must follow the axis plan (the Muse keyframe composer's ``pair_placement``
   rule: whoever looks screen-right stands left). Only a strict plan counts: when both gazes agree there is no plan.
 
@@ -32,6 +35,7 @@ SIZE_SHARE = 0.4
 ID_MIN = 0.35            # SFace cosine of a named face (genuine median 0.70, impostor median 0.40 on farmer25)
 ID_MARGIN = 0.10         # top-1 over runner-up
 UNEXPECTED_MIN = 0.55    # an extra named as an unplanned character fails only this sure (extras reached 0.51)
+LEAD_ID_MIN = 0.50       # the lead's best face must reach this cosine to its references (off-identity keyframes: 0.28-0.35)
 
 PASS, FAIL, NOT_RUN = "PASS", "FAIL", "NOT_RUN"
 ANIMAL_WORDS = {"dog", "puppy", "cat", "kitten", "horse", "cow", "pig", "goat", "sheep", "bird", "chicken", "animal"}
@@ -45,6 +49,26 @@ KfChecker = Callable[[Path, "list[dict[str, Any]]"], "dict[str, Any]"]
 def is_animal(char: dict[str, Any]) -> bool:
     words = set(re.findall(r"[a-z]+", f"{char.get('id', '')} {char.get('name', '')}".lower()))
     return bool(words & ANIMAL_WORDS)
+
+
+def lead_character(shots: list[dict[str, Any]], chars: list[dict[str, Any]], *, manifest: Any = None,
+                   bible: Any = None) -> str | None:
+    """The lead character id: an explicit ``lead`` (manifest, bible, or a character flagged ``is_lead`` / ``role`` lead or
+    protagonist) that names a human character, else the human appearing in the most shots' ``characters_present`` (the
+    first one seen on a tie). None when there is no human character."""
+    humans = [str(c["id"]) for c in chars if isinstance(c, dict) and c.get("id") and not is_animal(c)]
+    flagged = [c.get("id") for c in chars if isinstance(c, dict)
+               and (c.get("is_lead") is True or str(c.get("role") or "").lower() in ("lead", "protagonist"))]
+    for cand in (manifest.get("lead") if isinstance(manifest, dict) else None,
+                 bible.get("lead") if isinstance(bible, dict) else None, *flagged):
+        if isinstance(cand, str) and cand in humans:
+            return cand
+    counts: dict[str, int] = {}
+    for sh in shots:
+        for cid in (sh.get("characters_present") or []) if isinstance(sh, dict) else []:
+            if cid in humans:
+                counts[cid] = counts.get(cid, 0) + 1
+    return max(counts, key=lambda k: counts[k]) if counts else None   # max() keeps the first of equal counts
 
 
 def side(text: Any) -> str | None:
@@ -102,9 +126,11 @@ def _identify(cos: dict[str, float], humans: set[str]) -> tuple[str | None, floa
     return (k1 if v1 >= ID_MIN and v1 - v2 >= ID_MARGIN else None), v1
 
 
-def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict[str, Any]]) -> dict[str, Any]:
+def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict[str, Any]],
+             lead: str | None = None) -> dict[str, Any]:
     """Verdict of one keyframe. ``faces``: every detected face as ``{"cx": centre x 0-1, "hr": height / frame height,
-    "score": detector score, "cos": {char_id: best cosine to that character's references}}``."""
+    "score": detector score, "cos": {char_id: best cosine to that character's references}}``. ``lead`` (a character id)
+    switches on the stricter LEAD check for shots that list the lead."""
     by_id = {str(c.get("id")): c for c in chars}
     human_ids = {cid for cid, c in by_id.items() if not is_animal(c)}
     expected = [c for c in shot.get("characters_present") or [] if c in by_id and c in human_ids]
@@ -140,6 +166,18 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
     missing = [c for c in expected if c not in known]
     if missing and (seen_expected or wrong or people):
         notes.append("IDENTITY_UNCONFIRMED:" + ",".join(missing))
+
+    # LEAD
+    if lead and lead in expected:
+        others = {c for c in expected if c != lead}
+        cands = [f for f, (k, _) in zip(people, named) if k not in others and lead in (f.get("cos") or {})]
+        if not cands:
+            items["lead"] = {"status": NOT_RUN, "reasons": ["LEAD_NOT_VISIBLE" if people else "NO_FACES"], "lead": lead}
+        else:
+            best = max(float(f["cos"][lead]) for f in cands)
+            bad = best < LEAD_ID_MIN
+            items["lead"] = {"status": FAIL if bad else PASS, "lead": lead, "cos": round(best, 3),
+                             "reasons": [f"LEAD_IDENTITY_LOW:{lead}"] if bad else []}
 
     # AXIS
     plan = axis_plan(shot, by_id)
@@ -193,6 +231,9 @@ def correction_for(result: dict[str, Any], chars: list[dict[str, Any]]) -> str:
             names = ", ".join(_display_name(by_id, i) for i in arg.split(",") if i)
             if names:
                 add(f"Nobody in the frame looks like {names}; only the characters described here are present.")
+        elif kind == "LEAD_IDENTITY_LOW":
+            add(f"{_display_name(by_id, arg)} must keep the exact face, age, skin tone, hair and build of the reference "
+                f"portrait: the same person as in every other shot, not a lookalike.")
         elif kind in ("AXIS_REVERSED", "AXIS_SIDE"):
             plan = ((result.get("items") or {}).get("axis") or {}).get("plan")
             if isinstance(plan, dict):
@@ -262,7 +303,7 @@ def _not_run(items: list[dict[str, Any]], reason: str) -> dict[str, Any]:
 
 
 PARAMS = {"face_min_score": FACE_MIN_SCORE, "ref_min_score": REF_MIN_SCORE, "id_min": ID_MIN, "id_margin": ID_MARGIN,
-          "unexpected_min": UNEXPECTED_MIN}
+          "unexpected_min": UNEXPECTED_MIN, "lead_id_min": LEAD_ID_MIN}
 
 
 def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -289,6 +330,7 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
     refs = reference_embeddings(muse_film, chars)
     if not refs:
         return _not_run(items, "NO_REFERENCES")
+    lead = lead_character([s for s in shots_list if isinstance(s, dict)], chars, manifest=manifest, bible=bible)
     results = []
     for it in items:
         row = {"slot_id": it.get("slot_id"), "shot_id": it.get("shot_id"), "path": str(it.get("path"))}
@@ -300,7 +342,7 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
         if faces is None:
             results.append({**row, "verdict": NOT_RUN, "reasons": [], "items": {}, "notes": ["IMAGE_UNREADABLE"]})
             continue
-        results.append({**row, **judge_kf(shot, chars, faces)})
+        results.append({**row, **judge_kf(shot, chars, faces, lead=lead)})
     for r in results:
         if r["verdict"] == FAIL:
             r["correction"] = correction_for(r, chars)
@@ -308,4 +350,4 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
     corrections = {str(r["shot_id"]): r["correction"] for r in results
                    if r["verdict"] == FAIL and r.get("correction") and str(r["shot_id"]) in resend}
     return {"status": "RUN", "reason": "", "params": PARAMS, "results": results, "resend": resend,
-            "corrections": corrections}
+            "corrections": corrections, "lead": lead}

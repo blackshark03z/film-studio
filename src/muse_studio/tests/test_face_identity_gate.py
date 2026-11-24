@@ -1,0 +1,237 @@
+"""Take identity gate (Gate 4C): a take whose lead face stops looking like the anchor is REJECTed FACE_IDENTITY_DRIFT.
+The embedder is mocked (2-d unit vectors: cosine to the anchor == the chosen similarity): no model download, no real
+film, no provider, no browser."""
+import math
+from pathlib import Path
+
+import pytest
+
+from film_pipeline.agentic import face_identity as FI
+from film_pipeline.drama import autoqc
+from muse_studio.core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
+from muse_studio.tests.test_v4_qc_engine import _make_panning_or_steady_clip
+
+ANCHOR = [1.0, 0.0]
+
+
+def vec(sim: float) -> list:
+    """A unit vector whose cosine to ANCHOR is ``sim``."""
+    return [sim, math.sqrt(max(0.0, 1.0 - sim * sim))]
+
+
+def samples(sims, step=0.5):
+    """(t, cos to anchor, None) at frame centres; None = no face in that frame."""
+    return [(step / 2 + i * step, s, None) for i, s in enumerate(sims)]
+
+
+# ---- pure judgement ---------------------------------------------------------------------------------------------------
+def test_steady_match_passes():
+    r = FI.judge_face_track(samples([0.71, 0.68, 0.72, 0.66, 0.7, 0.69]))
+    assert r["status"] == "PASS" and r["min"] == 0.66 and r["median"] == 0.695 and r["first_below_s"] is None
+
+
+def test_mid_take_drift_rejects_with_numbers():
+    sims = [0.7, 0.68, 0.7, 0.3, 0.28, 0.31, 0.3, 0.29]
+    r = FI.judge_face_track(samples(sims), needed_s=4.0)
+    assert r["status"] == "REJECT" and r["reason"] == "run_below_min"
+    assert r["drift_start_s"] == 1.75 and r["first_below_s"] == 1.75 and r["min"] == 0.28
+    res = FI.judge_take({"CHAR_ANDRE": samples(sims)}, needed_s=4.0, lead="CHAR_ANDRE")
+    assert res["status"] == "REJECT" and res["reject_characters"] == ["CHAR_ANDRE"]
+    msg = FI.defect_message(res)
+    assert msg.startswith("DEFECT_FACE_IDENTITY_DRIFT: CHAR_ANDRE") and "min 0.28" in msg
+
+
+def test_low_median_rejects_even_without_a_matched_start():
+    r = FI.judge_face_track(samples([0.30, 0.34, 0.31, 0.33, 0.29, 0.32]))   # never matched: off identity from the start
+    assert r["status"] == "REJECT" and r["reason"] == "median_below_min" and r["drift_start_s"] is None
+
+
+def test_short_dip_is_not_a_drift():
+    r = FI.judge_face_track(samples([0.7, 0.4, 0.7, 0.7, 0.4, 0.7, 0.7, 0.7]))   # single 0.5 s dips
+    assert r["status"] == "PASS" and r["first_below_s"] == 0.75
+
+
+def test_late_drift_suggests_a_trim_instead_of_rejecting():
+    s = samples([0.7] * 7 + [0.3] * 3)   # drift from 3.75 s
+    assert FI.judge_face_track(s)["status"] == "REJECT"
+    r = FI.judge_face_track(s, needed_s=3.5)
+    assert r["status"] == "PASS" and r["reason"] == "DRIFT_AFTER_NEEDED" and r["suggested_trim_out_s"] == 3.75
+    assert FI.judge_take({"CHAR_ANDRE": s}, needed_s=3.5)["suggested_trim_out_s"] == 3.75
+    assert FI.judge_face_track(s, needed_s=4.5)["status"] == "REJECT"   # the drift is inside the used part
+
+
+def test_no_face_is_not_run_never_pass():
+    r = FI.judge_face_track(samples([None] * 6))
+    assert r["status"] == "NOT_RUN" and r["reason"] == "NO_FACE"
+    assert FI.judge_face_track(samples([0.7, None, None, None]))["status"] == "NOT_RUN"
+    res = FI.judge_take({"CHAR_ANDRE": samples([None] * 6)})
+    assert res["status"] == "NOT_RUN"
+    assert FI.judge_take({})["status"] == "NOT_RUN"
+
+
+def test_one_bad_character_rejects_the_take_and_flags_a_bad_keyframe():
+    good = samples([0.7] * 6)
+    bad = [(t, c, 0.29) for t, c, _ in samples([0.3] * 6)]
+    res = FI.judge_take({"CHAR_BRYCE": good, "CHAR_ANDRE": bad})
+    assert res["status"] == "REJECT" and res["reject_characters"] == ["CHAR_ANDRE"]
+
+
+def test_supporting_character_uses_the_looser_threshold_but_the_lead_does_not():
+    mid = samples([0.38] * 6)   # between OTHER_ID_MIN and FACE_ID_MIN
+    assert FI.OTHER_ID_MIN < 0.38 < FI.FACE_ID_MIN
+    as_lead = FI.judge_take({"CHAR_ANDRE": mid}, lead="CHAR_ANDRE")
+    assert as_lead["status"] == "REJECT"
+    as_support = FI.judge_take({"CHAR_JAYLEN": mid}, lead="CHAR_ANDRE")
+    assert as_support["status"] == "PASS"
+    assert as_support["characters"]["CHAR_JAYLEN"]["min_sim"] == FI.OTHER_ID_MIN
+    low = FI.judge_take({"CHAR_JAYLEN": samples([0.1] * 6)}, lead="CHAR_ANDRE")
+    assert low["status"] == "REJECT"
+    # no known lead: every character is held to the strict threshold
+    assert FI.judge_take({"CHAR_JAYLEN": mid})["status"] == "REJECT"
+
+
+# ---- analysis with the mocked embedder --------------------------------------------------------------------------------
+def fake_faces(frame):
+    """Frame = similarity to the anchor of the main (large) face, or None for no face."""
+    return [] if frame is None else [{"hr": 0.3, "score": 0.9, "emb": vec(frame)}]
+
+
+def test_analyse_clip_tracks_similarity_and_keyframe():
+    refs = {"CHAR_ANDRE": [ANCHOR]}
+    frames = [(0.25, 0.7), (0.75, 0.6), (1.25, None)]
+    tracks, kf_cos = FI.analyse_clip(Path("x.mp4"), refs, fake_faces(0.7), frames_fn=lambda c, st: frames,
+                                     faces_fn=fake_faces)
+    t = tracks["CHAR_ANDRE"]
+    assert [None if a is None else round(a, 2) for _, a, _ in t] == [0.7, 0.6, None]
+    assert t[0][2] == pytest.approx(1.0) and t[2][2] is None
+    assert kf_cos["CHAR_ANDRE"] == pytest.approx(0.7)
+
+
+def test_small_faces_are_ignored_and_best_character_wins():
+    refs = {"CHAR_ANDRE": [ANCHOR], "CHAR_BRYCE": [[0.0, 1.0]]}
+    tiny = {"hr": 0.02, "score": 0.9, "emb": vec(0.9)}
+    real = {"hr": 0.3, "score": 0.9, "emb": vec(0.5)}
+    assert len(FI._assign([tiny, real], refs)) == 1           # the tiny background face is dropped
+    off = FI._assign([{"hr": 0.3, "score": 0.9, "emb": [0.0, 1.0]}], refs)
+    assert list(off) == ["CHAR_BRYCE"]                         # a Bryce face is not scored against Andre
+
+
+def test_bystander_of_similar_size_does_not_replace_the_matching_face():
+    refs = {"CHAR_ANDRE": [ANCHOR]}
+    andre = {"hr": 0.23, "score": 0.9, "emb": vec(0.7)}
+    bystander = {"hr": 0.24, "score": 0.9, "emb": vec(0.2)}   # slightly larger, a different person
+    assert FI._assign([andre, bystander], refs)["CHAR_ANDRE"]["cos"] == pytest.approx(0.7)
+    far = {"hr": 0.5, "score": 0.9, "emb": vec(0.2)}          # clearly the main face: it decides (Andre drifted)
+    assert FI._assign([andre, far], refs)["CHAR_ANDRE"]["cos"] == pytest.approx(0.2)
+
+
+# ---- run_gate: configuration and NOT_RUN paths ----------------------------------------------------------------------
+def test_run_gate_not_run_paths(tmp_path, monkeypatch):
+    clip = tmp_path / "c.mp4"
+    assert FI.run_gate(clip, None)["status"] == "NOT_RUN"
+    assert FI.run_gate(clip, {"anchors": {}})["status"] == "NOT_APPLICABLE"
+    ctx = {"anchors": {"CHAR_ANDRE": [[str(tmp_path / "a.png"), "x"]]}, "keyframe": None, "lead": "CHAR_ANDRE"}
+    monkeypatch.setattr(autoqc, "models_available", lambda: False)
+    assert FI.run_gate(clip, ctx)["reason"] == "MODELS_MISSING"
+    monkeypatch.setattr(autoqc, "models_available", lambda: True)
+    monkeypatch.setattr(FI, "reference_embeddings_from_paths", lambda paths: {})
+    assert FI.run_gate(clip, ctx)["reason"] == "NO_ANCHOR_FACE"
+    monkeypatch.setattr(FI, "reference_embeddings_from_paths", lambda paths: {"CHAR_ANDRE": [ANCHOR]})
+
+    def boom(c, step=0.5):
+        raise OSError("cannot open")
+    monkeypatch.setattr(FI, "real_frames", boom)
+    r = FI.run_gate(clip, ctx)
+    assert r["status"] == "NOT_RUN" and r["reason"].startswith("GATE_ERROR")
+
+
+def test_build_context_lists_anchors_with_sha_and_skips_animals(tmp_path):
+    anchors = tmp_path / "assets" / "anchors"
+    anchors.mkdir(parents=True)
+    (anchors / "andre.png").write_bytes(b"a")
+    (anchors / "andre_side.png").write_bytes(b"b")
+    chars = [{"id": "CHAR_ANDRE", "anchor_image": "andre.png",
+              "turnaround_images": {"side": "andre_side.png", "back": "gone.png"}},
+             {"id": "CHAR_DOG", "name": "the farm dog", "species": "dog", "anchor_image": "andre.png"}]
+    shot = {"shot_id": "S1", "characters_present": ["CHAR_ANDRE", "CHAR_DOG"]}
+    assert FI.anchors_dir_for(shot, tmp_path) == anchors
+    ctx = FI.build_context(shot, chars, anchors, lead="CHAR_ANDRE")
+    assert len(ctx["anchors"]["CHAR_ANDRE"]) == 2 and ctx["lead"] == "CHAR_ANDRE"
+    (anchors / "andre.png").write_bytes(b"changed")
+    assert FI.build_context(shot, chars, anchors, lead="CHAR_ANDRE") != ctx   # anchor SHA is part of the cache key
+    assert FI.build_context({"characters_present": []}, chars, anchors)["anchors"] == {}
+
+
+# ---- wiring in evaluate_generated_clip -------------------------------------------------------------------------------
+@pytest.fixture
+def steady_clip(tmp_path):
+    clip, _ = _make_panning_or_steady_clip(tmp_path / "steady.mp4", duration_s=5.0)
+    return clip
+
+
+@pytest.fixture
+def gate(monkeypatch):
+    """Route the engine's gate to the mocked embedder; returns set_sims(list) -> the shot's face_gate context."""
+    script = {}
+    ctx = {"anchors": {"CHAR_ANDRE": [["a.png", "sha"]]}, "keyframe": None, "lead": "CHAR_ANDRE"}
+    real_run = FI.run_gate
+
+    def fake_run(clip, c, **kw):
+        return real_run(clip, c, frames_fn=lambda cl, st: script["frames"], faces_fn=fake_faces,
+                        refs={"CHAR_ANDRE": [ANCHOR]}, **kw)
+    monkeypatch.setattr(FI, "run_gate", fake_run)
+
+    def set_sims(sims):
+        script["frames"] = [(0.25 + 0.5 * i, s) for i, s in enumerate(sims)]
+        return ctx
+    return set_sims
+
+
+def evaluate(clip, ctx):
+    return FilmQCEngine.evaluate_generated_clip(clip, {"id": "S1", "face_gate": ctx}, min_duration_s=2.0)
+
+
+def test_engine_version_bumped():
+    assert QC_ENGINE_VERSION >= "2026-11-24.3"
+
+
+def test_engine_steady_match_passes(steady_clip, gate):
+    res = evaluate(steady_clip, gate([0.7] * 10))
+    fi = res["metrics"]["face_identity"]
+    assert res["verdict"] == "PASS", res["defects"]
+    assert fi["status"] == "PASS" and fi["characters"]["CHAR_ANDRE"]["min"] == 0.7
+
+
+def test_engine_mid_take_drift_rejects(steady_clip, gate):
+    res = evaluate(steady_clip, gate([0.7, 0.7, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3]))
+    assert res["verdict"] == "REJECT"
+    assert any(d.startswith("DEFECT_FACE_IDENTITY_DRIFT") for d in res["defects"])
+    assert res["metrics"]["face_identity"]["status"] == "REJECT"
+
+
+def test_engine_late_drift_gives_a_trim_hint_or_rejects_by_used_window(steady_clip, gate):
+    res = evaluate(steady_clip, gate([0.7] * 7 + [0.3] * 3))     # drift from 3.75 s
+    fi = res["metrics"]["face_identity"]
+    if res["metrics"]["trim_window"]["trim_out_s"] <= 3.75 + 1e-6 or fi["status"] == "PASS":
+        assert fi["status"] == "PASS" and not any("FACE_IDENTITY" in d for d in res["defects"])
+        assert res["metrics"]["face_identity_suggested_trim_out_s"] == 3.75
+    else:
+        assert fi["status"] == "REJECT"
+
+
+def test_engine_no_face_is_not_run_and_changes_nothing_else(steady_clip, gate):
+    base = FilmQCEngine.evaluate_generated_clip(steady_clip, {"id": "S1"}, min_duration_s=2.0)
+    res = evaluate(steady_clip, gate([None] * 10))
+    assert res["verdict"] == base["verdict"] and res["warnings"] == base["warnings"]
+    assert res["metrics"]["face_identity"]["status"] == "NOT_RUN"
+    assert "face_identity" not in base["metrics"]      # no context: the gate is simply absent, as before
+
+
+def test_engine_gate_error_is_recorded_not_a_pass(steady_clip, gate, monkeypatch):
+    ctx = gate([0.7] * 10)
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(FI, "run_gate", boom)
+    res = evaluate(steady_clip, ctx)
+    assert res["metrics"]["face_identity"]["status"] == "NOT_RUN" and "boom" in res["metrics"]["face_identity"]["reason"]
