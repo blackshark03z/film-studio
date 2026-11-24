@@ -1,3 +1,10 @@
+# 2026-11-24 12:20 — Coordinator: account D released to farmer25
+- A/B/C near the Muse 200/day video cap (174/195/198 at 12:15, reset 00:00 local); wave.sh has a daily-cap gate (rc=15).
+- Decision: D (acc_2d9dce62, 16/200 today) goes to farmer25, capped at 170 today; ~14 kept for a possible P1 S07 redo
+  while the Owner listens. Stop D at weekly_remaining_pct < 10%.
+- Throughput/keyframe/QC/disk analysis given to the Owner (QC re-audits all clips each run: 43 s -> 1464 s, 193 min;
+  half of the 190 min keyframe time was resends; 13.9 GB disk, ~11 GB of it copies). Owner to pick the first fix.
+
 # 2026-11-24 — Coordinator: Muse research report vs pipeline (OPEN, to discuss with the Owner)
 
 Source: `C:\Users\ADMIN\Documents\Nghiên cứu\Video\Kiểm chứng muse\Bao-cao-tong-hop-kiem-chung-Muse-FINAL.md`
