@@ -1,3 +1,18 @@
+# 2026-11-25 01:45 — WS-C merged (e3a511fe), runtime tag studio-rt-20261125-1; m8 held on new defect D18b
+- Merged claude/lane-custody-ws-c: D18 slot receipt without batch_id, D25 opt-in `--parallel-take`, D13 runner custody
+  journal + resume, D14 resend max 2 (no resend into quota/CAPTCHA/verification), D20 quota-out flag, D21 disk floor,
+  D26 slot set compare, D27 mixed late reconcile (RECONCILE_LATE_FAILED). Tests on the branch: 739 passed, 2 skipped.
+  Review: Codex out of quota until 2026-11-27 19:12 -> read-only Opus subagent review (NOT Codex), NO HIGH, 3 Medium
+  -> WS-C follow-up M1 producer pid in journal, M2 shared block-marker list, M3 EXIT_HALTED blocks resend.
+- Tag studio-rt-20261125-1 (commit e3a511fe, manifest sha256 82637155...a35) built + pushed. farmer25 told to switch.
+- m8 vid10_s15b (L-f25redo-vid10_s15b-video-acc_7b96073f-2, job 282f5e30684f) still QUARANTINED: with merged code
+  recover-result gives S522/S609 RESULT but S523/S602/S604/S605 BATCH_ID_MISMATCH -> reconcile refused. D18b: the
+  batch_id vouch in lane_producer.classify_children reads only the batch receipt "shots", not "failed_shots", so a
+  failed slot receipt without batch_id is never vouched. Sent to WS-C as top priority. After merge: restore
+  lane_result.json from lane_result.prev-20261124T183346Z.json, rerun recover-result --discover + intake
+  --reconcile-late-result -> expect RELEASED with S522/S609 registered. Do NOT hand-settle (loses registration).
+- D: 6.7 GB free (floor 5.4 GB).
+
 # 2026-11-25 01:10 — 3 quarantined Muse leases released; defects D26 (slot order) + D27 (mixed late result) to WS-C
 - m6 vid2_b (L-…acc_39d43480-2, job 9c4306560e29) and m9 vid8_a (L-…acc_c336dd85-22, d81bf42568e5): every child
   receipt status=failed (HTTP 502/503 at generate_video), unconfirmed_submissions RESOLVED FAILED_TERMINAL, no MP4 ->
