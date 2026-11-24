@@ -1114,6 +1114,10 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         d.state, d.reason = "FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE"
         d.evidence["receipt_status"] = str(rec.get("status"))[:40]
         d.ledger_status, d.ledger_reason = "RESOLVED", "FAILED_TERMINAL"
+        # the D27 evidence rule (exact identity, own failed receipt, no clip, lane agrees) also lets a NORMAL intake close
+        # the broker child at 0: a failure delivered nothing, and a spend would also clear a quota-out park
+        d.evidence["failed_receipt"] = {"request_id": slot["request_id"], "receipt_status": str(rec.get("status"))[:40],
+                                        "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()}
         if ctx.reconcile_late:   # D27: cited by the audited RECONCILE_LATE_FAILED broker settle (post-commit, spent 0)
             late = ctx.lane.get("late_result") if isinstance(ctx.lane, dict) else None
             late = late if isinstance(late, dict) else {}
@@ -2028,13 +2032,17 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
             try:
                 marks = json.loads(c["evidence"] or "{}")
                 late, late_failed = marks.get("reconcile_late"), marks.get("reconcile_late_failed")
+                failed_rec = marks.get("failed_receipt")
             except ValueError:
-                late = late_failed = None
+                late = late_failed = failed_rec = None
             if isinstance(late_failed, dict) and c["state"] == "FAILED_TERMINAL" and row.get("phase") != "PREPARING":
                 audit_action, spent = "RECONCILE_LATE_FAILED", 0.0   # a failure receipt, no clip: nothing was delivered
                 evidence = (f"request_id={c['request_id']} status={str(late_failed.get('receipt_status', ''))[:40]} "
                             f"receipt={str(late_failed.get('receipt', ''))[:120]} "
                             f"result_zip_sha256={str(late_failed.get('result_zip_sha256', ''))[:64]}")
+            elif isinstance(failed_rec, dict) and c["state"] == "FAILED_TERMINAL" and not c["clip_sha256"] \
+                    and row.get("phase") != "PREPARING":
+                spent = 0.0   # a failed receipt and no clip: nothing was delivered; an untouched quota-out park stays
             elif isinstance(late, dict) and c["state"] == "REGISTERED" and c["clip_sha256"] \
                     and row.get("phase") != "PREPARING":
                 audit_action = "RECONCILE_LATE_RESULT"
