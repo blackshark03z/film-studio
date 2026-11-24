@@ -16,6 +16,7 @@ numbers and for what the checks do NOT catch.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Any, Literal
 
@@ -201,6 +202,9 @@ def models_available() -> bool:
 
 
 _CACHE: dict[str, Any] = {}
+# YuNet (setInputSize + detect) and SFace (alignCrop + feature) are shared stateful instances: parallel audit workers
+# must not interleave calls on them.
+_MODEL_LOCK = threading.RLock()
 
 
 def _detector():
@@ -301,10 +305,11 @@ def last_frame(clip: Path):
 
 def detect_faces(frame, *, min_score: float = 0.7) -> list[FaceBox]:
     height, width = frame.shape[:2]
-    det = _detector()
-    det.setInputSize((width, height))
-    det.setScoreThreshold(min_score)
-    _, rows = det.detect(frame)
+    with _MODEL_LOCK:
+        det = _detector()
+        det.setInputSize((width, height))
+        det.setScoreThreshold(min_score)
+        _, rows = det.detect(frame)
     boxes = []
     for r in [] if rows is None else rows:
         x, y, w, h = (float(v) for v in r[:4])
@@ -322,9 +327,10 @@ def _face_row(box: FaceBox):
 
 
 def face_embedding(frame, box: FaceBox) -> list[float]:
-    rec = _recognizer()
-    aligned = rec.alignCrop(frame, _face_row(box))
-    return [float(v) for v in rec.feature(aligned).flatten()]
+    with _MODEL_LOCK:
+        rec = _recognizer()
+        aligned = rec.alignCrop(frame, _face_row(box))
+        return [float(v) for v in rec.feature(aligned).flatten()]
 
 
 # ------------------------------------------------------- head / hair crop

@@ -38,7 +38,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-24.2"
+QC_ENGINE_VERSION = "2026-11-24.4"
 
 _SCREEN_SIDE_RE = re.compile(r"\bscreen[\s_-]*(left|right)\b", re.IGNORECASE)
 
@@ -1539,6 +1539,16 @@ class FilmQCEngine:
         except Exception as ae:
             metrics["actor_consistency_error"] = str(ae)
 
+        # Gate 4C: take identity vs the character anchor (SFace). Analysed here, decided after the trim window.
+        face_gate_ctx = shot_spec.get("face_gate")
+        face_gate_res: Optional[Dict[str, Any]] = None
+        if isinstance(face_gate_ctx, dict):
+            try:
+                from film_pipeline.agentic import face_identity as _fid
+                face_gate_res = _fid.run_gate(clip_path, face_gate_ctx)
+            except Exception as fe:   # recorded, never a silent PASS
+                face_gate_res = {"status": "NOT_RUN", "reason": f"GATE_ERROR: {type(fe).__name__}: {fe}"[:200]}
+
         # Gate 5: Faster-Whisper ASR (chạy trước Gate 4 trim để biết chính xác speech_end_s)
         speech_start_s = None
         speech_end_s = None
@@ -1701,6 +1711,30 @@ class FilmQCEngine:
             "defensive_trim_out_s": defensive_trim_out_s,
             "trimmed_duration_s": round(max(0.1, trim_out - trim_in), 2),
         }
+
+        if face_gate_res is not None:
+            if face_gate_res.get("characters"):
+                # only the kept window [trim_in, trim_out) is judged: a drift that starts at/after trim_out is a trim hint,
+                # drift in a discarded prefix is ignored
+                try:
+                    from film_pipeline.agentic import face_identity as _fid
+                    face_gate_res = _fid.rejudge(face_gate_res, needed_s=float(trim_out), from_s=float(trim_in))
+                except Exception as fe:
+                    face_gate_res = {"status": "NOT_RUN", "reason": f"GATE_ERROR: {type(fe).__name__}: {fe}"[:200]}
+            metrics["face_identity"] = face_gate_res
+            if face_gate_res.get("status") == "NOT_RUN":
+                # explicit, never a PASS by omission
+                warnings.append(f"FACE_GATE_NOT_RUN: {face_gate_res.get('reason') or 'unknown'}")
+            if face_gate_res.get("status") == "REJECT":
+                from film_pipeline.agentic import face_identity as _fid
+                defects.append(_fid.defect_message(face_gate_res))
+            elif face_gate_res.get("suggested_trim_out_s") is not None:
+                suggested = float(face_gate_res["suggested_trim_out_s"])
+                metrics["face_identity_suggested_trim_out_s"] = suggested
+                if suggested > trim_in + 1.0:
+                    trim_out = min(trim_out, suggested)
+                    metrics["trim_window"]["trim_out_s"] = round(trim_out, 2)
+                    metrics["trim_window"]["trimmed_duration_s"] = round(max(0.1, trim_out - trim_in), 2)
 
         if strip_output_path is not None:
             ts_points = [
