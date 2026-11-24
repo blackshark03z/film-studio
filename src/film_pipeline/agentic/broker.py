@@ -679,8 +679,8 @@ class Broker:
             return f"{aid} cools down for {acct['cooldown_until'] - ts:.0f} s", False
         if (acct["quota_out_until"] or 0.0) > ts:
             return f"{aid} is out of quota until {datetime.fromtimestamp(float(acct['quota_out_until'])):%Y-%m-%d %H:%M} " \
-                   f"(the provider reported quota-out)", False
-        slots =self._slots(acct).get(req.job_kind, 0)
+                   f"(the provider reported quota-out) [retry in {float(acct['quota_out_until']) - ts:.0f} s]", False
+        slots = self._slots(acct).get(req.job_kind, 0)
         if len(req.children) > slots:
             return f"{aid} has {slots} {req.job_kind} slot(s); the batch has {len(req.children)}", False
         if req.job_kind == "video":
