@@ -9,8 +9,11 @@
   `lane intake --reconcile-prepared` on kv010-018, ab_b1/b3/b6, k043/k045, p1_farmer_demo rows, prune -17.
 - `tests/test_m3_import_boundary.py` fails on main since 9dfae010: muse_studio imports
   film_pipeline.agentic.face_identity (cli.py l.1042/1066, core/film_qc_engine.py l.1547/1720/1729, its test).
-  Fix decided: neutral package `src/studio_face/`, film_pipeline re-exports it; worker subagent on branch
-  claude/boundary-studio-face (first attempt died at the usage limit with no changes).
+  FIXED + MERGED e385e714 (pushed): neutral package `src/studio_face/` (face_identity moved unchanged, backend.py =
+  verbatim copy of autoqc YuNet/SFace detect/embed, characters.py from kf_check); film_pipeline.agentic.face_identity
+  is a sys.modules alias; studio_face added to runtime/bootstrap origin guards. Tests on main: boundary 7 passed,
+  runtime bootstrap 59, face/kf (muse) 41, face/kf (tests) 46 + 5 skipped. Later cleanup: autoqc could import
+  studio_face.backend instead of keeping its own copy. Next tag (-25) carries it.
 
 # 2026-11-24 21:45 — runtime -24 built; -16 pruned; lane fix + farmer25 redo dispatched
 - New coordinator session (local_06ab40ac child). Tag `studio-rt-20261124-24` on 26d054ff (face gate + exposure floor),
