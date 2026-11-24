@@ -109,7 +109,7 @@ def test_run_lane_videos_timing_failure_does_not_change_result(tmp_path: Path, m
 
 
 def test_qc_audit_and_assemble_write_rows(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(cli, "_qc_audit", lambda args: 0)
+    monkeypatch.setattr(cli, "_qc_audit", lambda args, stats=None: 0)
     monkeypatch.setattr(cli, "_assemble", lambda args: 1)
     args = SimpleNamespace(project_dir=str(tmp_path))
     assert cli.cmd_qc_audit(args) == 0

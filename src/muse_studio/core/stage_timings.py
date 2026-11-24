@@ -18,7 +18,8 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 TIMINGS_NAME = "timings.jsonl"
 SCHEMA = 1
 # Fields a row may carry besides the fixed ones; anything else a caller passes is dropped.
-_EXTRA = ("batch_id", "account", "kind", "n", "wave_id", "exit_code", "reason", "shots", "job_dir")
+_EXTRA = ("batch_id", "account", "kind", "n", "wave_id", "exit_code", "reason", "shots", "job_dir",
+          "lock_wait_s", "qc_evaluated", "qc_reused", "qc_full")
 _SECRET_HINTS = ("token", "cookie", "password", "secret")
 
 
