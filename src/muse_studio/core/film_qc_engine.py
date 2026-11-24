@@ -33,6 +33,12 @@ except ImportError:
     from core.staging import is_legacy_generated_cutaway
 
 
+# Version of the per-clip QC verdict logic. `qc-audit` reuses a candidate's cached evaluation only while this matches,
+# so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
+# shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
+# refactors, logging and selection-only changes (`choose_best_result`) need no bump.
+QC_ENGINE_VERSION = "2026-11-24.1"
+
 _SCREEN_SIDE_RE = re.compile(r"\bscreen[\s_-]*(left|right)\b", re.IGNORECASE)
 
 
@@ -1595,7 +1601,6 @@ class FilmQCEngine:
             return None, empty_res, []
 
         evaluated: List[Tuple[Path, Dict[str, Any]]] = []
-        all_results: List[Dict[str, Any]] = []
         for cand_p in existing:
             res = cls.evaluate_generated_clip(
                 cand_p,
@@ -1605,8 +1610,22 @@ class FilmQCEngine:
             )
             res["candidate_path"] = str(cand_p)
             evaluated.append((cand_p, res))
-            all_results.append(res)
+        return cls.choose_best_result(evaluated, shot_spec, strip_output_path=strip_output_path)
 
+    @classmethod
+    def choose_best_result(
+        cls,
+        evaluated: List[Tuple[Path, Dict[str, Any]]],
+        shot_spec: Dict[str, Any],
+        strip_output_path: Optional[Path] = None,
+        reuse_strip_for: Optional[Path] = None,
+    ) -> Tuple[Optional[Path], Dict[str, Any], List[Dict[str, Any]]]:
+        """Best-of-N selection over already evaluated candidates (`[(path, evaluate_generated_clip result)]`, in
+        candidate order): the PASS take with the highest quality score wins, else the last candidate is reported.
+
+        `reuse_strip_for`: the clip an existing `strip_output_path` file was rendered from with this same evaluation
+        (the caller proves that). When the strip target is that clip and the file exists, it is kept, not re-rendered."""
+        all_results: List[Dict[str, Any]] = [r for _, r in evaluated]
         passed = [(p, r) for p, r in evaluated if r.get("verdict") == "PASS"]
         if passed:
             winner_path, chosen_res = max(
@@ -1618,7 +1637,11 @@ class FilmQCEngine:
             winner_path = None
             strip_target_clip, chosen_res = evaluated[-1]
 
-        if strip_output_path is not None:
+        if (strip_output_path is not None and reuse_strip_for is not None and Path(strip_output_path).is_file()
+                and (chosen_res.get("metrics") or {}).get("probe")
+                and Path(reuse_strip_for).resolve() == Path(strip_target_clip).resolve()):
+            chosen_res.setdefault("metrics", {})["qc_strip"] = str(Path(strip_output_path))
+        elif strip_output_path is not None:
             m = chosen_res.get("metrics") or {}
             probe = m.get("probe") or {}
             if probe:

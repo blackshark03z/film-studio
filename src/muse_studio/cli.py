@@ -23,6 +23,7 @@ except ImportError:
 
 import argparse
 import asyncio
+import copy
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -48,7 +49,7 @@ try:
     from .core.batch_packager import BatchPackager, ShotItem
     from .core.config import PROJECTS_DIR
     from .core.delivery_packager import DeliveryPackager
-    from .core.film_qc_engine import FilmQCEngine
+    from .core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
     from .core import send_halt
     from .core import stage_timings
     from .core.headless_muse_client import (
@@ -71,7 +72,7 @@ except ImportError:
     from core.batch_packager import BatchPackager, ShotItem
     from core.config import PROJECTS_DIR
     from core.delivery_packager import DeliveryPackager
-    from core.film_qc_engine import FilmQCEngine
+    from core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
     from core import send_halt
     from core import stage_timings
     from core.headless_muse_client import (
@@ -954,20 +955,88 @@ def _quarantine_copy(cp: Path) -> Tuple[Optional[str], Optional[str]]:
         return None, str(e)
 
 
+QC_AUDIT_CACHE_FILE = "qc_audit_cache.json"
+QC_LOCK_WAIT_S = 600.0          # how long qc-audit waits for another holder of the project lock before exit 3
+QC_LOCK_BACKOFF_MAX_S = 30.0
+
+
+def _acquire_lock_with_wait(project_dir: Path, session_tag: str, wait_s: float, *,
+                            sleep=time.sleep, clock=time.monotonic) -> Tuple[SessionLock, float]:
+    """Take the project `SessionLock`, retrying with bounded exponential backoff (1 s .. 30 s) while another session
+    holds it, for at most `wait_s` seconds. Returns (the held lock, seconds waited); raises the last
+    `SessionConflictError` once the wait is over. The lock itself is unchanged: this only retries `acquire()`."""
+    t0 = clock()
+    deadline = t0 + max(0.0, float(wait_s))
+    delay = 1.0
+    announced = False
+    while True:
+        lock = SessionLock(project_dir, session_tag=session_tag)
+        try:
+            lock.acquire()
+            return lock, clock() - t0
+        except SessionConflictError as ce:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise
+            if not announced:
+                print(f"[*] {session_tag}: project lock busy ({ce}); waiting up to {wait_s:.0f}s", file=sys.stderr)
+                announced = True
+            sleep(min(delay, remaining))
+            delay = min(delay * 2.0, QC_LOCK_BACKOFF_MAX_S)
+
+
 def cmd_qc_audit(args) -> int:
     # Every project-state writer holds the project lock (generation, keyframes, qc-audit, promote-take).
     with stage_timings.timed(Path(args.project_dir), "qc_audit") as span:
+        stats: Dict[str, Any] = {}
+        wait_s = getattr(args, "lock_wait_s", None)
+        wait_s = QC_LOCK_WAIT_S if wait_s is None else float(wait_s)
         try:
-            with SessionLock(Path(args.project_dir), session_tag="qc_audit"):
-                code = _qc_audit(args)
+            lock, waited = _acquire_lock_with_wait(Path(args.project_dir), "qc_audit", wait_s)
         except SessionConflictError as ce:
             print(f"[!] qc-audit refused: {ce}", file=sys.stderr)
-            code = 3
-        span.set(stage_timings.status_for_exit(code), exit_code=code)
+            span.set(stage_timings.status_for_exit(3), exit_code=3, lock_wait_s=round(wait_s, 1))
+            return 3
+        try:
+            code = _qc_audit(args, stats)
+        finally:
+            lock.release()
+        span.set(stage_timings.status_for_exit(code), exit_code=code, lock_wait_s=round(waited, 1), **stats)
         return code
 
 
-def _qc_audit(args) -> int:
+def _qc_cache_key(clip_sha: str, shot: Dict[str, Any], render_fp: str, min_dur: float) -> str:
+    """Everything one `evaluate_generated_clip` result depends on: the engine version, the clip content, the whole shot
+    record (every field the gates read) and its render fingerprint (which hashes the first-frame / extra-ref files the
+    identity gate compares against), and the minimum duration. The clip's path is not part of it: the engine only
+    reads the file, so a byte-identical copy (the canonical `verified_clips/<shot>.mp4`) shares its source's result."""
+    payload = {
+        "engine": QC_ENGINE_VERSION, "clip_sha256": clip_sha, "shot": shot,
+        "render_fingerprint": render_fp, "min_duration_s": min_dur,
+    }
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _load_qc_cache(path: Path) -> Dict[str, Dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("engine_version") != QC_ENGINE_VERSION:
+        return {}
+    entries = data.get("entries")
+    return {k: v for k, v in entries.items() if isinstance(v, dict)} if isinstance(entries, dict) else {}
+
+
+def _qc_workers(n_tasks: int) -> int:
+    # Measured on farmer25 clips: threads beat processes (ffmpeg/cv2/ASR release the GIL; each process would reload
+    # the ASR model). Capped so the host keeps cores for the lanes.
+    return max(1, min(6, max(1, (os.cpu_count() or 2) - 2), n_tasks))
+
+
+def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
+    stats = {} if stats is None else stats
     pdir = Path(args.project_dir)
     manifest, _ = _load_manifest_and_bible(pdir)
     cand_map = _discover_all_clip_candidates(pdir, manifest, prefer_canonical=True)
@@ -991,13 +1060,14 @@ def _qc_audit(args) -> int:
     # is audited as before, but its winner gets no fingerprint (the next generation run treats it as unproven).
     plans: Dict[str, List[Tuple[Path, Dict[str, Any]]]] = {}
     integrity_dropped: Dict[str, Dict[str, Any]] = {}
-    shots_with_cands: List[Tuple[Dict[str, Any], List[Path], Optional[Path], float]] = []
+    shots_with_cands: List[Tuple[Dict[str, Any], List[Path], Optional[Path], float, str]] = []
     for shot in shots:
         sid = shot["shot_id"]
         cands = [p for p in cand_map.get(sid, []) if p.exists()]
         if not cands:
             continue
-        current = {_render_fingerprint(shot, False), _render_fingerprint(shot, True)}
+        render_fp = _render_fingerprint(shot, False)
+        current = {render_fp, _render_fingerprint(shot, True)}
         infos = []
         for cp in cands:
             info = _candidate_info(sid, cp, prev_idx)
@@ -1018,38 +1088,89 @@ def _qc_audit(args) -> int:
         if eligible:
             strip_p = (strips_dir / f"{sid}_strip.jpg") if args.strips else None
             min_dur = 2.5 if shot.get("duration_s", 10.0) <= 5.5 else 3.0
-            shots_with_cands.append((shot, eligible, strip_p, min_dur))
+            shots_with_cands.append((shot, eligible, strip_p, min_dur, render_fp))
 
-    if len(shots_with_cands) > 1 and any(
-        len((s.get("dialogue") or s.get("dialogue_text") or "").strip()) > 3
-        for s, _, _, _ in shots_with_cands
-    ):
+    # Incremental audit: a candidate's `evaluate_generated_clip` result is reused from the cache while its key (engine
+    # version, clip SHA-256, shot record, render fingerprint, min duration) is unchanged, and byte-identical candidates
+    # of one shot are evaluated once; `--full` ignores the cache. Selection then runs over cached + fresh results
+    # exactly as `select_best_candidate` does.
+    cache_path = pdir / QC_AUDIT_CACHE_FILE
+    full = bool(getattr(args, "full", False))
+    cache_in = {} if full else _load_qc_cache(cache_path)
+    cache_out: Dict[str, Dict[str, Any]] = {}
+    sha_cache: Dict[str, Optional[str]] = {}
+
+    def _sha(cp: Path) -> Optional[str]:
+        k = _resolved(cp)
+        if k not in sha_cache:
+            sha_cache[k] = _file_sha256(cp)
+        return sha_cache[k]
+
+    # per shot: [(path, cache key, cached result or None, evaluation job id)] in candidate order
+    shot_items: Dict[str, List[Tuple[Path, Optional[str], Optional[Dict[str, Any]], Any]]] = {}
+    jobs: Dict[Any, Tuple[Path, Dict[str, Any], float]] = {}
+    for s, cands, _strip_p, min_dur, render_fp in shots_with_cands:
+        items: List[Tuple[Path, Optional[str], Optional[Dict[str, Any]], Any]] = []
+        for cp in cands:
+            if not Path(cp).is_file():
+                continue  # select_best_candidate skips these too
+            digest = _sha(cp)
+            key = _qc_cache_key(digest, s, render_fp, min_dur) if digest else None
+            hit = cache_in.get(key) if key else None
+            job = None
+            if hit is None:
+                job = key or ("unhashed", s["shot_id"], len(items))
+                jobs.setdefault(job, (cp, s, min_dur))
+            items.append((cp, key, copy.deepcopy(hit) if hit is not None else None, job))
+        shot_items[s["shot_id"]] = items
+
+    def _evaluate(cp: Path, s: Dict[str, Any], min_dur: float) -> Dict[str, Any]:
+        res = FilmQCEngine.evaluate_generated_clip(cp, shot_spec=s, min_duration_s=min_dur, strip_output_path=None)
+        # JSON round trip: fresh and cached results then have the same types, and the cache gets its own copy.
+        return json.loads(json.dumps(res, ensure_ascii=False, default=str))
+
+    if len(jobs) > 1 and any(len((s.get("dialogue") or s.get("dialogue_text") or "").strip()) > 3
+                             for _, s, _ in jobs.values()):
         FilmQCEngine.get_whisper_model()
+    fresh: Dict[Any, Dict[str, Any]] = {}
+    if len(jobs) > 1:
+        with ThreadPoolExecutor(max_workers=_qc_workers(len(jobs))) as pool:
+            futs = {job: pool.submit(_evaluate, cp, s, md) for job, (cp, s, md) in jobs.items()}
+            for job, fut in futs.items():
+                fresh[job] = fut.result()
+    else:
+        for job, (cp, s, md) in jobs.items():
+            fresh[job] = _evaluate(cp, s, md)
+    n_items = sum(len(v) for v in shot_items.values())
+    stats.update(qc_evaluated=len(jobs), qc_reused=n_items - len(jobs), qc_full=full)
 
     eval_map: Dict[str, Tuple[Optional[Path], Dict[str, Any], List[Dict[str, Any]]]] = {}
-    if len(shots_with_cands) > 1:
-        max_w = min(4, max(2, os.cpu_count() or 2), len(shots_with_cands))
-        with ThreadPoolExecutor(max_workers=max_w) as pool:
-            futs = {
-                s["shot_id"]: pool.submit(
-                    FilmQCEngine.select_best_candidate,
-                    cands,
-                    s,
-                    min_duration_s=min_dur,
-                    strip_output_path=strip_p,
-                )
-                for s, cands, strip_p, min_dur in shots_with_cands
-            }
-            for sid, fut in futs.items():
-                eval_map[sid] = fut.result()
-    else:
-        for s, cands, strip_p, min_dur in shots_with_cands:
-            eval_map[s["shot_id"]] = FilmQCEngine.select_best_candidate(
-                cands,
-                s,
-                min_duration_s=min_dur,
-                strip_output_path=strip_p,
-            )
+    for s, _cands, strip_p, min_dur, _fp in shots_with_cands:
+        sid = s["shot_id"]
+        items = shot_items.get(sid) or []
+        if not items:
+            eval_map[sid] = FilmQCEngine.select_best_candidate([], s, min_duration_s=min_dur, strip_output_path=strip_p)
+            continue
+        evaluated: List[Tuple[Path, Dict[str, Any]]] = []
+        for cp, key, hit, job in items:
+            res = hit if hit is not None else copy.deepcopy(fresh[job])
+            if key:
+                cache_out[key] = copy.deepcopy(res)
+            res["candidate_path"] = str(cp)
+            evaluated.append((cp, res))
+        reuse_for = None
+        if strip_p is not None and all(hit is not None for _, _, hit, _ in items):
+            # Every result is the one the last audit saw: its strip still shows the same winner and trim window.
+            prev_rec = (prev_audit.get("per_shot_qc") or {}).get(sid) or {}
+            prev_cp = prev_rec.get("candidate_path")
+            prev_sha = next((c.get("sha256") for c in prev_rec.get("candidates") or []
+                             if prev_cp and c.get("candidate_path") == prev_cp), None)
+            if (prev_cp and prev_rec.get("selected_by") != "promote-take"
+                    and (prev_rec.get("metrics") or {}).get("qc_strip") == str(strip_p)
+                    and prev_sha and Path(prev_cp).is_file() and _sha(Path(prev_cp)) == prev_sha):
+                reuse_for = Path(prev_cp)
+        eval_map[sid] = FilmQCEngine.choose_best_result(evaluated, s, strip_output_path=strip_p,
+                                                        reuse_strip_for=reuse_for)
 
     passed_clips: Dict[str, str] = {}
     failed_or_missing: List[Dict[str, Any]] = []
@@ -1074,7 +1195,7 @@ def _qc_audit(args) -> int:
         sha_by_cp: Dict[str, Optional[str]] = {}
         for cp, info in infos:
             r = res_by_path.get(_resolved(cp))
-            sha_by_cp[_resolved(cp)] = _file_sha256(cp)
+            sha_by_cp[_resolved(cp)] = _sha(cp)
             candidates.append({
                 "candidate_path": str(cp),
                 "clip_path": info["clip_path"],
@@ -1177,8 +1298,16 @@ def _qc_audit(args) -> int:
         "per_shot_qc": per_shot,
         # Fingerprint of each kept clip, taken from the winning take itself (never inherited per shot).
         "render_fingerprints": render_fingerprints,
+        # This run's incremental-audit counters (`qc_audit_cache.json` holds the reused evaluations).
+        "qc_cache": {"engine_version": QC_ENGINE_VERSION, "evaluated": stats.get("qc_evaluated", 0),
+                     "reused": stats.get("qc_reused", 0), "full": full},
     }
     audit_path.write_text(json.dumps(audit_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    try:
+        # Only this run's keys are kept, so the cache never outgrows the current candidate set.
+        _write_json_atomic(cache_path, {"engine_version": QC_ENGINE_VERSION, "entries": cache_out})
+    except OSError as e:
+        print(f"[!] qc-audit: cache not written ({e}); the next run re-evaluates", file=sys.stderr)
     if not getattr(args, "no_ui_sync", False):
         sync_project_to_web_ui(pdir)
 
@@ -1776,6 +1905,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_qc.add_argument("--strips", action="store_true")
     p_qc.add_argument("--no-ui-sync", action="store_true",
                       help="skip the Web UI sync; the caller runs the projection itself")
+    p_qc.add_argument("--full", action="store_true",
+                      help="re-evaluate every candidate, ignoring qc_audit_cache.json")
+    p_qc.add_argument("--lock-wait-s", type=float, default=QC_LOCK_WAIT_S,
+                      help="seconds to wait for a busy project lock before exit 3 (default 600)")
     p_qc.set_defaults(func=cmd_qc_audit)
 
     p_promote = sub.add_parser(

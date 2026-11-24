@@ -224,7 +224,8 @@ def test_session_lock_is_exclusive_under_race(monkeypatch, tmp_path: Path):
     assert len(wins) == 1, f"two sessions acquired the project lock: {wins}"
 
 
-@pytest.mark.parametrize("argv", [["qc-audit"], ["promote-take", "_SID_", "1"]])
+# qc-audit waits for the lock by default (up to QC_LOCK_WAIT_S); `--lock-wait-s 0` is the immediate refusal.
+@pytest.mark.parametrize("argv", [["qc-audit", "--lock-wait-s", "0"], ["promote-take", "_SID_", "1"]])
 def test_project_state_cli_writers_take_the_project_lock(tmp_path: Path, monkeypatch, capsys, argv):
     proj = _seed_manifest_project(tmp_path / "proj", num_shots=1)
     sid, shot = next(iter(_shots(proj).items()))
@@ -306,7 +307,8 @@ def test_qc_audit_drops_promoted_take_once_it_no_longer_passes(tmp_path: Path, m
     assert cli.main(["promote-take", str(proj), sid, "2"]) == 0
     capsys.readouterr()
     monkeypatch.setattr(FilmQCEngine, "evaluate_generated_clip", _fake_eval({"A": 80.0, "B": None}))
-    assert cli.main(["qc-audit", str(proj)]) == 0
+    # A changed verdict for the same clip and shot is an engine change: `--full` (or a QC_ENGINE_VERSION bump).
+    assert cli.main(["qc-audit", str(proj), "--full"]) == 0
     capsys.readouterr()
     rec = _audit(proj)["per_shot_qc"][sid]
     assert rec["take"] == 1 and rec.get("selected_by") != "promote-take"
