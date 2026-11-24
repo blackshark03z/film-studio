@@ -850,6 +850,63 @@ def _resolved(raw: Any) -> str:
         return str(raw)
 
 
+def _lane_custody_block(pdir: Path, clip: Path, shot_id: str) -> Optional[str]:
+    """Why ``clip`` (a batch clip of ``shot_id``) may not be selected: its lane did not prove custody, else None.
+
+    Read from the Muse-side record the lane wrote (``jobs/<batch>/lane_result.json`` + ``unconfirmed_submissions.json``;
+    never from the AFP package). A batch with no lane record (legacy batches) is eligible. An unreadable record fails
+    closed. A take whose child is not RESULT (AMBIGUOUS = unregistered/unproven, FAILED_TERMINAL, NOT_SENT_PROVEN), or
+    that carries ``ineligible_reason``, or whose submission is still unconfirmed, is blocked."""
+    bdir = _batch_dir_of(Path(clip))
+    if bdir is None:
+        return None
+    jdir = Path(pdir) / "jobs" / bdir.name
+    lane = jdir / "lane_result.json"
+    if not lane.is_file():
+        return None
+    try:
+        data = json.loads(lane.read_text(encoding="utf-8"))
+        kids = [c for c in (data.get("children") or []) if c.get("slot_id") == shot_id]
+        unconf = jdir / "unconfirmed_submissions.json"
+        entries = ([e for e in (json.loads(unconf.read_text(encoding="utf-8")).get("entries") or [])
+                    if e.get("shot_id") == shot_id] if unconf.is_file() else [])
+    except (OSError, ValueError, AttributeError, TypeError):
+        return f"lane record of batch {bdir.name} is unreadable"
+    for c in kids:
+        if c.get("custody") != "RESULT":
+            return f"lane custody {c.get('custody')} ({c.get('reason') or 'no reason'}) in batch {bdir.name}"
+        if c.get("ineligible_reason"):
+            return f"lane ineligible ({c.get('ineligible_reason')}) in batch {bdir.name}"
+    for e in entries:
+        if e.get("status") in ("UNCONFIRMED", "PENDING_SEND"):
+            return f"submission still {e.get('status')} in batch {bdir.name}"
+    return None
+
+
+def _apply_pin_to_result(res: Dict[str, Any], pin: Dict[str, Any]) -> Dict[str, Any]:
+    """A copy of an evaluation ``res`` with a promote-take pin applied: the reviewer's trim window replaces the
+    engine's (``master_assembler`` reads ``metrics.trim_window``) and an accepted QC reject becomes PASS, the engine
+    verdict kept as ``qc_verdict``. With no pin it is an unchanged copy."""
+    out = copy.deepcopy(res)
+    if not pin:
+        return out
+    if pin.get("allow_qc_reject") and out.get("verdict") != "PASS":
+        out["qc_verdict"] = out.get("verdict")
+        out["qc_defects"] = list(out.get("defects") or [])
+        out["verdict"] = "PASS"
+    if pin.get("trim_in_s") is not None and pin.get("trim_out_s") is not None:
+        m = dict(out.get("metrics") or {})
+        tw = dict(m.get("trim_window") or {})
+        tw["engine_trim_in_s"], tw["engine_trim_out_s"] = tw.get("trim_in_s"), tw.get("trim_out_s")
+        tw["trim_in_s"], tw["trim_out_s"] = float(pin["trim_in_s"]), float(pin["trim_out_s"])
+        tw["trimmed_duration_s"] = round(tw["trim_out_s"] - tw["trim_in_s"], 2)
+        tw["override"] = "promote-take"
+        m["trim_window"] = tw
+        out["metrics"] = m
+    out["pin_why"] = pin.get("why")
+    return out
+
+
 def _prev_candidate_index(prev: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Resolved clip path -> what an earlier audit / generation run knew about it (fingerprint, take, source)."""
     idx: Dict[str, Dict[str, Any]] = {}
@@ -1096,6 +1153,12 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
     # is audited as before, but its winner gets no fingerprint (the next generation run treats it as unproven).
     plans: Dict[str, List[Tuple[Path, Dict[str, Any]]]] = {}
     integrity_dropped: Dict[str, Dict[str, Any]] = {}
+    lane_excluded: Dict[str, List[Dict[str, Any]]] = {}
+    # A `promote-take` pin (trim / allow-qc-reject / cut) survives re-audits until a plain
+    # promote-take of another take replaces the record.
+    prev_pins: Dict[str, Dict[str, Any]] = {
+        psid: dict(prec["pin"]) for psid, prec in (prev_audit.get("per_shot_qc") or {}).items()
+        if isinstance(prec, dict) and prec.get("selected_by") == "promote-take" and isinstance(prec.get("pin"), dict)}
     shots_with_cands: List[Tuple[Dict[str, Any], List[Path], Optional[Path], float, str]] = []
     for shot in shots:
         sid = shot["shot_id"]
@@ -1114,6 +1177,12 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
                 integrity_dropped[sid] = {"quarantined_to": moved} if moved else {"quarantine_error": err}
                 if prev_rec.get("copy_sha256") and info["clip_path"] != str(cp):
                     integrity_dropped[sid]["cause"] = "CANONICAL_SHA_MISMATCH"
+                continue
+            block = _lane_custody_block(pdir, Path(info["clip_path"]), sid)
+            if block:
+                # No proven lane custody (AMBIGUOUS / unregistered / unconfirmed): never evaluated, never selected.
+                lane_excluded.setdefault(sid, []).append(
+                    {"clip_path": info["clip_path"], "take": info["take"], "batch_id": info["batch_id"], "reason": block})
                 continue
             fp = info["fingerprint"]
             info["fingerprint_status"] = "current" if fp in current else ("stale" if fp else "unknown")
@@ -1218,6 +1287,27 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
     for shot in shots:
         sid = shot["shot_id"]
         infos = plans.get(sid)
+        cut_pin = prev_pins.get(sid) or {}
+        if cut_pin.get("cut"):
+            # Reviewer's CUT override: the shot stays out of the cut until a plain promote-take replaces it.
+            cut_rec = (prev_audit.get("per_shot_qc") or {}).get(sid) or {}
+            why = str(cut_pin.get("why") or "cut by reviewer")
+            per_shot[sid] = {**{k: cut_rec[k] for k in ("selected_by", "promoted_at", "pin", "candidates") if k in cut_rec},
+                             "verdict": "CUT", "defect_code": "CUT_OVERRIDE", "defects": [why]}
+            cut_canon = canonical_dir / f"{sid}.mp4"
+            if cut_canon.exists():
+                cut_canon.unlink()
+            failed_or_missing.append({"shot_id": sid, "reason": "CUT_OVERRIDE", "defects": [why]})
+            continue
+        if not infos and sid in lane_excluded:
+            why = [f"{e['reason']} ({e['clip_path']})" for e in lane_excluded[sid]]
+            per_shot[sid] = {"verdict": "REJECT", "defect_code": "LANE_CUSTODY_AMBIGUOUS", "defects": why,
+                             "lane_custody_excluded": lane_excluded[sid]}
+            stale_lane = canonical_dir / f"{sid}.mp4"
+            if stale_lane.exists():
+                stale_lane.unlink()
+            failed_or_missing.append({"shot_id": sid, "reason": "LANE_CUSTODY_AMBIGUOUS", "defects": why})
+            continue
         if not infos:
             if sid in integrity_dropped:
                 dropped = dict(integrity_dropped[sid])
@@ -1278,12 +1368,13 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
             ordered = sorted(infos, key=lambda ci: _resolved(ci[0]) != want)  # the source itself first
             for cp, info in ordered:
                 r = res_by_path.get(_resolved(cp))
-                if (_is_promoted(cp, info) and r and r.get("verdict") == "PASS"
+                pin = prev_pins.get(sid) or {}
+                if (_is_promoted(cp, info) and r and (r.get("verdict") == "PASS" or pin.get("allow_qc_reject"))
                         and info["fingerprint_status"] == "current"):
-                    passed_cpath, best_res = cp, r
+                    passed_cpath, best_res = cp, _apply_pin_to_result(r, pin)
                     kept_promotion = {k: prev_rec[k] for k in ("selected_by", "promoted_at", "previous_take",
                                                                  "previous_clip_path", "sha256", "source_clip_path",
-                                                                 "copy_source_path") if k in prev_rec}
+                                                                 "copy_source_path", "pin") if k in prev_rec}
                     strip_p = (strips_dir / f"{sid}_strip.jpg") if args.strips else None
                     if strip_p is not None:
                         try:
@@ -1304,6 +1395,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
             "fingerprint": chosen_info["fingerprint"],
             **kept_promotion,
             "candidates": candidates,
+            **({"lane_custody_excluded": lane_excluded[sid]} if sid in lane_excluded else {}),
         }
         if passed_cpath is not None:
             dest = canonical_dir / f"{sid}.mp4"
@@ -1327,12 +1419,22 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
                 "defects": best_res.get("defects", []),
             })
 
+    # Kept takes the agent should still look at: the engine trimmed them on its own (cut / repeated line) or saw a
+    # clothing-colour change. Everything else that passed needs no frame review (SPEED_PLAN WS-A).
+    _review_codes = ("WARDROBE_DRIFT_REVIEW", "HARD_CUT_TRIMMED", "REPEATED_LINE_TRIMMED")
+    review_flags: dict[str, list[str]] = {}
+    for _sid in passed_clips:
+        _hits = [w.split(":", 1)[0] for w in ((per_shot.get(_sid) or {}).get("warnings") or [])
+                 if isinstance(w, str) and w.split(":", 1)[0] in _review_codes]
+        if _hits:
+            review_flags[_sid] = sorted(set(_hits))
     audit_data = {
         "total_shots": len(shots),
         "passed_count": len(passed_clips),
         "failed_or_missing_count": len(failed_or_missing),
         "passed_clips": passed_clips,
         "failed_or_missing": failed_or_missing,
+        "review_flags": review_flags,
         "per_shot_qc": per_shot,
         # Fingerprint of each kept clip, taken from the winning take itself (never inherited per shot).
         "render_fingerprints": render_fingerprints,
@@ -1388,6 +1490,40 @@ def _promote_take(args) -> int:
     cands = list(rec.get("candidates") or [])
     available = sorted({c.get("take") for c in cands if c.get("take") is not None})
 
+    # Reviewer overrides recorded as a pin on the shot's record (they survive qc-audit re-runs):
+    # --trim-in/--trim-out replace the engine's trim window, --allow-qc-reject keeps a take the engine rejected
+    # (the reviewer saw it), --cut drops the shot from the cut. Every override needs --why.
+    cut = bool(getattr(args, "cut", False))
+    trim_in_arg, trim_out_arg = getattr(args, "trim_in", None), getattr(args, "trim_out", None)
+    allow_rej = bool(getattr(args, "allow_qc_reject", False))
+    why = str(getattr(args, "why", None) or "").strip()
+    if (cut or allow_rej or trim_in_arg is not None or trim_out_arg is not None) and not why:
+        return _fail("WHY_REQUIRED", "--cut, --trim-in/--trim-out and --allow-qc-reject need --why (the reviewer's reason)")
+    if cut and (args.take or allow_rej or trim_in_arg is not None or trim_out_arg is not None):
+        return _fail("CUT_EXCLUSIVE", "--cut takes no take, trim or --allow-qc-reject")
+    if not cut and not args.take:
+        return _fail("TAKE_REQUIRED", "Give the take to promote (or --cut)", available_takes=available)
+    if cut:
+        pin = {"cut": True, "why": why}
+        new_rec = {
+            "verdict": "CUT", "defect_code": "CUT_OVERRIDE", "defects": [why], "selected_by": "promote-take",
+            "promoted_at": datetime.now().isoformat(timespec="seconds"), "pin": pin, "candidates": cands,
+            "previous_take": rec.get("take"), "previous_clip_path": rec.get("clip_path"),
+        }
+        audit.setdefault("per_shot_qc", {})[sid] = new_rec
+        (audit.setdefault("passed_clips", {})).pop(sid, None)
+        (audit.setdefault("render_fingerprints", {})).pop(sid, None)
+        audit["failed_or_missing"] = [f for f in audit.get("failed_or_missing") or [] if f.get("shot_id") != sid] + [
+            {"shot_id": sid, "reason": "CUT_OVERRIDE", "defects": [why]}]
+        audit["passed_count"] = len(audit["passed_clips"])
+        audit["failed_or_missing_count"] = len(audit["failed_or_missing"])
+        canon = pdir / "verified_clips" / f"{sid}.mp4"
+        if canon.exists():
+            canon.unlink()   # never leave a clip of a cut shot where `assemble` could pick it up
+        _write_json_atomic(audit_path, audit)
+        print(json.dumps({"success": True, "cut": {"shot_id": sid, "why": why}}, indent=2, ensure_ascii=False))
+        return 0
+
     sel = str(args.take).strip()
     if sel.isdigit():
         matches = [c for c in cands if c.get("take") == int(sel)]
@@ -1399,9 +1535,13 @@ def _promote_take(args) -> int:
         uniq.setdefault(_resolved(c.get("clip_path") or c.get("candidate_path")), c)
     if not uniq:
         return _fail("TAKE_NOT_FOUND", f"No take {sel!r} recorded for {sid}", available_takes=available)
-    passing = [c for c in uniq.values() if c.get("verdict") == "PASS"]
+    if allow_rej:
+        passing = [c for c in uniq.values() if c.get("verdict") not in (None, "NOT_EVALUATED", "ERROR")]
+    else:
+        passing = [c for c in uniq.values() if c.get("verdict") == "PASS"]
     if not passing:
-        return _fail("TAKE_NOT_PASSING", f"Take {sel!r} of {sid} did not pass FilmQC: only passing takes are promoted")
+        return _fail("TAKE_NOT_PASSING", f"Take {sel!r} of {sid} did not pass FilmQC: only passing takes are promoted "
+                                         f"(a reviewer who watched it may use --allow-qc-reject --why ...)")
     current = {_render_fingerprint(shot, False), _render_fingerprint(shot, True)}
     valid = [c for c in passing if c.get("fingerprint") in current]
     if not valid:
@@ -1473,6 +1613,28 @@ def _promote_take(args) -> int:
     if _clip_integrity_bad(prov):
         return _fail("CLIP_INTEGRITY_FAILED", f"The source batch clip of take {sel!r} of {sid} is excluded or fails its "
                                               f"receipt SHA-256: it cannot be promoted.", clip_path=str(prov))
+    block = _lane_custody_block(pdir, prov, sid)
+    if block:
+        return _fail("LANE_CUSTODY_AMBIGUOUS", f"Take {sel!r} of {sid} has no proven lane custody ({block}): it cannot be "
+                                               f"promoted. Nothing was copied.", clip_path=str(prov))
+    pin: Dict[str, Any] = {}
+    if trim_in_arg is not None or trim_out_arg is not None:
+        probe, perr = FilmQCEngine.probe_clip(src)
+        if probe is None:
+            return _fail("PROBE_FAILED", f"Cannot read the duration of take {sel!r} of {sid}: {perr}")
+        dur = float(probe["duration"])
+        tw0 = (chosen.get("metrics") or {}).get("trim_window") or {}
+        t_in = float(trim_in_arg) if trim_in_arg is not None else float(tw0.get("trim_in_s") or 0.0)
+        t_out = float(trim_out_arg) if trim_out_arg is not None else float(tw0.get("trim_out_s") or dur)
+        t_out = min(t_out, dur)
+        if t_in < 0 or t_out - t_in < 1.0:
+            return _fail("TRIM_INVALID", f"Trim {t_in:.2f}-{t_out:.2f}s of a {dur:.2f}s clip keeps under 1.0 s",
+                         duration_s=round(dur, 2))
+        pin.update(trim_in_s=round(t_in, 3), trim_out_s=round(t_out, 3))
+    if allow_rej:
+        pin["allow_qc_reject"] = True
+    if pin:
+        pin["why"] = why
     dest.parent.mkdir(parents=True, exist_ok=True)
     if src.resolve() != dest.resolve():
         shutil.copyfile(src, dest)
@@ -1493,10 +1655,15 @@ def _promote_take(args) -> int:
         if strip_out is None and canonical_strip.exists():
             canonical_strip.unlink()  # never leave another take's strip under the canonical name
 
+    applied = _apply_pin_to_result({"verdict": chosen.get("verdict"), "defects": list(chosen.get("defects") or []),
+                                    "metrics": dict(chosen.get("metrics") or {"quality_score": chosen.get("quality_score", 0.0)})},
+                                   pin)
     new_rec = {
+        **({"qc_verdict": applied["qc_verdict"], "qc_defects": applied["qc_defects"]} if "qc_verdict" in applied else {}),
+        **({"pin": pin, "pin_why": why} if pin else {}),
         "verdict": "PASS",
         "defects": list(chosen.get("defects") or []),
-        "metrics": dict(chosen.get("metrics") or {"quality_score": chosen.get("quality_score", 0.0)}),
+        "metrics": applied["metrics"],
         "take": chosen.get("take"),
         "clip_path": str(prov),
         "source_clip_path": str(prov),  # provenance: exclusion checks always go through this batch clip
@@ -1964,7 +2131,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_promote.add_argument("project_dir")
     p_promote.add_argument("shot_id")
-    p_promote.add_argument("take", help="Take number (as in per_shot_qc[shot].candidates[].take) or the take's clip path")
+    p_promote.add_argument("take", nargs="?", default=None,
+                           help="Take number (as in per_shot_qc[shot].candidates[].take) or the take's clip path "
+                                "(omit with --cut)")
+    p_promote.add_argument("--trim-in", type=float, default=None, help="reviewer's trim-in (s); replaces the engine's")
+    p_promote.add_argument("--trim-out", type=float, default=None, help="reviewer's trim-out (s); replaces the engine's")
+    p_promote.add_argument("--allow-qc-reject", action="store_true",
+                           help="keep a take the engine rejected (needs --why); the engine verdict stays as qc_verdict")
+    p_promote.add_argument("--cut", action="store_true", help="drop the shot from the cut (needs --why)")
+    p_promote.add_argument("--why", default=None, help="reviewer's reason (required with any override)")
     p_promote.set_defaults(func=cmd_promote_take)
 
     p_run = sub.add_parser("run-pool")

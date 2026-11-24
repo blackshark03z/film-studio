@@ -38,7 +38,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-24.4"
+QC_ENGINE_VERSION = "2026-11-24.6"
 
 _SCREEN_SIDE_RE = re.compile(r"\bscreen[\s_-]*(left|right)\b", re.IGNORECASE)
 
@@ -1431,6 +1431,136 @@ class FilmQCEngine:
             "device": cls.whisper_device(),
         }
 
+    # ----------------- 3D. HARD CUTS & REPEATED COPIES (window-aware) -----------------
+    HARD_CUT_MIN_BHATT = 0.25        # HSV-histogram Bhattacharyya distance of two consecutive frames: 16 contact-sheet-confirmed cuts on the bench 0.26-0.63, worst non-cut 0.237
+    HARD_CUT_MIN_GRAY_DIFF = 8.0     # ... and mean absolute grey difference (cuts 10.6-51; the 0.22-0.24 non-cuts have 8.0-11.6, below the histogram bar)
+    HARD_CUT_MARGIN_S = 0.10         # the rescued window starts/ends this far from the cut frame
+    REPEAT_LONG_MIN_WORDS = 3        # a repeated n-gram of >= this many words counts for lines longer than SHORT_LINE_MAX_WORDS
+    REPEAT_LONG_MIN_SIMILARITY = 0.85
+    REPEAT_MIN_GAP_S = 0.15          # copies closer than this cannot be separated by a trim
+
+    @staticmethod
+    def detect_hard_cuts(clip_path: Path) -> Dict[str, Any]:
+        """Hard cuts (an instant scene change) at native fps: ``{"cuts": [{"t", "bhatt", "gray_diff"}], "fps", "frames"}``.
+
+        ``t`` is the timestamp of the first frame AFTER the cut. Both the colour-histogram distance and the pixel
+        difference must exceed their thresholds, so fast motion / flicker (large pixel diff, same histogram) is not a cut."""
+        cap = cv2.VideoCapture(str(clip_path))
+        if not cap.isOpened():
+            raise OSError(f"cannot open {clip_path}")
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+            prev_h = prev_g = None
+            cuts: List[Dict[str, Any]] = []
+            i = 0
+            while cap.grab():
+                ok, frame = cap.retrieve()
+                if not ok:
+                    break
+                small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
+                hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+                hist = cv2.calcHist([hsv], [0, 1], None, [32, 32], [0, 180, 0, 256])
+                cv2.normalize(hist, hist, norm_type=cv2.NORM_L1)
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                if prev_h is not None:
+                    bh = float(cv2.compareHist(prev_h.astype(np.float32), hist.astype(np.float32), cv2.HISTCMP_BHATTACHARYYA))
+                    gd = float(np.mean(np.abs(gray - prev_g)))
+                    if bh >= FilmQCEngine.HARD_CUT_MIN_BHATT and gd >= FilmQCEngine.HARD_CUT_MIN_GRAY_DIFF:
+                        cuts.append({"t": round(i / fps, 3), "bhatt": round(bh, 3), "gray_diff": round(gd, 1)})
+                prev_h, prev_g = hist, gray
+                i += 1
+            return {"cuts": cuts, "fps": round(fps, 3), "frames": i}
+        finally:
+            cap.release()
+
+    @classmethod
+    def fit_window_to_cuts(
+        cls,
+        cuts: List[Dict[str, Any]],
+        trim_in: float,
+        trim_out: float,
+        duration: float,
+        *,
+        has_dialogue: bool,
+        speech_start_s: Optional[float],
+        speech_end_s: Optional[float],
+        min_keep_s: float,
+    ) -> Dict[str, Any]:
+        """Window-aware verdict on hard cuts, in the same spirit as the face gate: a cut outside ``[trim_in, trim_out)``
+        is harmless; one inside is rescued by moving the window into the longest cut-free segment that still holds
+        the speech (dialogue) or ``min_keep_s`` of picture (no dialogue), else REJECT.
+
+        Returns ``{"action": none|trimmed|reject, "trim_in", "trim_out", "inside": [cut t], "reason"}``."""
+        eps = 0.05
+        inside = [float(c["t"]) for c in cuts if trim_in + eps < float(c["t"]) < trim_out - eps]
+        res: Dict[str, Any] = {"action": "none", "trim_in": trim_in, "trim_out": trim_out, "inside": inside, "reason": None}
+        if not inside:
+            return res
+        m = cls.HARD_CUT_MARGIN_S
+        edges = [trim_in] + inside + [trim_out]
+        need_lo = need_hi = None
+        if has_dialogue and speech_start_s is not None and speech_end_s is not None:
+            need_lo, need_hi = float(speech_start_s) - 0.05, float(speech_end_s) + 0.05
+        best = None
+        for k in range(len(edges) - 1):
+            lo = edges[k] + (m if k > 0 else 0.0)
+            hi = edges[k + 1] - (m if k < len(edges) - 2 else 0.0)
+            if need_lo is not None:
+                if lo > need_lo or hi < need_hi:
+                    continue                       # the segment must hold the whole spoken line
+                length = hi - lo
+                if length < max(min_keep_s, 1.5):
+                    continue
+            else:
+                # no speech to anchor: the segment may grow back to the original length, bounded by the next cut/clip end
+                nxt = [float(c["t"]) for c in cuts if float(c["t"]) > lo + eps]
+                hi = min(duration, (nxt[0] - m) if nxt else duration, lo + (trim_out - trim_in))
+                length = hi - lo
+                if length < min_keep_s:
+                    continue
+            if best is None or length > best[2]:
+                best = (lo, hi, length)
+        if best is None:
+            res.update(action="reject", reason=(
+                f"hard cut at {', '.join(f'{t:.2f}s' for t in inside)} inside the kept window "
+                f"[{trim_in:.2f}, {trim_out:.2f}] and no cut-free segment holds the "
+                f"{'line' if need_lo is not None else f'{min_keep_s:.1f}s of picture'}"))
+            return res
+        res.update(action="trimmed", trim_in=round(best[0], 2), trim_out=round(best[1], 2),
+                   reason=f"hard cut at {', '.join(f'{t:.2f}s' for t in inside)}; window moved to the cut-free segment")
+        return res
+
+    @classmethod
+    def find_repeated_copy(cls, words: List[Dict[str, Any]], expected: str) -> Optional[Dict[str, Any]]:
+        """First back-to-back repeat in the timed ASR words: ``{"n", "first_start_s", "first_end_s", "second_start_s"}``.
+
+        A line of <=3 words repeats when the whole line is heard twice in a row; a longer line when an n-gram (n >= 3)
+        is. A repeat the script itself contains ("no, no, no") is ignored."""
+        toks: List[Tuple[str, float, float]] = []
+        for w in words or []:
+            for t in cls._short_tokens(w.get("word") or w.get("text") or ""):
+                toks.append((t, float(w.get("start", 0.0)), float(w.get("end", 0.0))))
+        exp = cls._short_tokens(expected)
+        if len(toks) < 2 or not exp:
+            return None
+        ref_s = " ".join(exp)
+        if len(exp) <= cls.SHORT_LINE_MAX_WORDS:
+            sizes, min_sim = [len(exp)], cls.SHORT_LINE_MIN_SIMILARITY
+        else:
+            sizes = list(range(min(8, len(toks) // 2), cls.REPEAT_LONG_MIN_WORDS - 1, -1))
+            min_sim = cls.REPEAT_LONG_MIN_SIMILARITY
+        for n in sizes:
+            for i in range(0, len(toks) - 2 * n + 1):
+                a = " ".join(t[0] for t in toks[i:i + n])
+                b = " ".join(t[0] for t in toks[i + n:i + 2 * n])
+                if cls._char_similarity(a, b) < min_sim:
+                    continue
+                if ref_s.count(a) >= 2:
+                    continue                       # the script repeats it too
+                return {"n": n, "first_start_s": toks[i][1], "first_end_s": toks[i + n - 1][2],
+                        "second_start_s": toks[i + n][1]}
+        return None
+
     # ----------------- 4. TỔNG HỢP & PHÁN QUYẾT QC 5 CỔNG (VERDICT) -----------------
     @classmethod
     def evaluate_generated_clip(
@@ -1552,11 +1682,26 @@ class FilmQCEngine:
         # Gate 5: Faster-Whisper ASR (chạy trước Gate 4 trim để biết chính xác speech_end_s)
         speech_start_s = None
         speech_end_s = None
+        repeat_cap_out_s: Optional[float] = None
         if has_dialogue:
             asr_res = cls.verify_native_dialogue(clip_path, expected_dialogue)
             metrics["dialogue_qc"] = asr_res
             speech_start_s = asr_res.get("speech_start_s")
             speech_end_s = asr_res.get("speech_end_s")
+            if asr_res.get("passed") and asr_res.get("words"):
+                # the line said twice in a row: keep the first copy (the window is cut before the second one)
+                repeat = cls.find_repeated_copy(asr_res["words"], expected_dialogue)
+                if repeat is not None:
+                    asr_res["repeat"] = repeat
+                    gap = float(repeat["second_start_s"]) - float(repeat["first_end_s"])
+                    if gap < cls.REPEAT_MIN_GAP_S:
+                        defects.append(
+                            f"DEFECT_REPEATED_LINE: dòng thoại bị lặp liền nhau ({repeat['n']} từ, copy 2 bắt đầu "
+                            f"{float(repeat['second_start_s']):.2f}s ngay sau copy 1) — không cắt tách được."
+                        )
+                    else:
+                        speech_end_s = float(repeat["first_end_s"])
+                        repeat_cap_out_s = round(float(repeat["second_start_s"]) - 0.05, 2)
             if asr_res.get("spoken_stage_direction"):
                 defects.append("DEFECT_SPOKEN_STAGE_DIRECTION: AI đọc thành tiếng chỉ dẫn sân khấu ('brief pause'/'short pause').")
             elif not asr_res.get("passed", False):
@@ -1705,6 +1850,34 @@ class FilmQCEngine:
                 if s_in > 0.25:
                     warnings.append(f"AUTO_SETTLE_TRIM: Đã cắt bỏ chuyển trạng thái đầu clip [0..{s_in:.2f}s].")
 
+        if repeat_cap_out_s is not None and trim_out > repeat_cap_out_s:
+            trim_out = repeat_cap_out_s
+            warnings.append(f"REPEATED_LINE_TRIMMED: dòng thoại lặp, cắt trước copy thứ hai tại {trim_out:.2f}s.")
+            if trim_out - trim_in < 1.0:
+                defects.append(
+                    f"DEFECT_REPEATED_LINE: sau khi cắt bỏ copy lặp chỉ còn {max(0.0, trim_out - trim_in):.2f}s (< 1.0s)."
+                )
+
+        # Gate 3D: hard cut (instant scene change) inside the kept window. A cut in a discarded head/tail is harmless;
+        # one inside moves the window into the cut-free segment that still holds the line, else REJECT.
+        if staging_kind != "source_action":
+            try:
+                hc = cls.detect_hard_cuts(clip_path)
+                fit = cls.fit_window_to_cuts(
+                    hc["cuts"], trim_in, trim_out, duration,
+                    has_dialogue=has_dialogue, speech_start_s=speech_start_s, speech_end_s=speech_end_s,
+                    min_keep_s=float(min_duration_s),
+                )
+                metrics["hard_cuts"] = {"cuts": hc["cuts"], "inside_window": fit["inside"], "action": fit["action"]}
+                if fit["action"] == "reject":
+                    defects.append(f"DEFECT_HARD_CUT: {fit['reason']}.")
+                elif fit["action"] == "trimmed":
+                    trim_in, trim_out = float(fit["trim_in"]), float(fit["trim_out"])
+                    warnings.append(f"HARD_CUT_TRIMMED: {fit['reason']} [{trim_in:.2f}, {trim_out:.2f}].")
+            except Exception as ce:   # recorded, never a silent PASS
+                metrics["hard_cuts_error"] = f"{type(ce).__name__}: {ce}"[:200]
+                warnings.append(f"HARD_CUT_UNCHECKED: {metrics['hard_cuts_error']}")
+
         metrics["trim_window"] = {
             "trim_in_s": round(trim_in, 2),
             "trim_out_s": round(trim_out, 2),
@@ -1735,6 +1908,23 @@ class FilmQCEngine:
                     trim_out = min(trim_out, suggested)
                     metrics["trim_window"]["trim_out_s"] = round(trim_out, 2)
                     metrics["trim_window"]["trimmed_duration_s"] = round(max(0.1, trim_out - trim_in), 2)
+
+        # Gate 3E: wardrobe drift (torso colour under the tracked face changes inside the kept window). Colour is a coarse
+        # signal, so a hit is a REVIEW warning for the agent's eyes (never a defect, never an automatic trim).
+        if shot_spec.get("face_gate") is not None and not defects:
+            try:
+                from studio_face import wardrobe as _wd
+                kf_img = None
+                kf_path = shot_spec.get("first_frame_path")
+                if kf_path and Path(str(kf_path)).is_file():
+                    kf_img = cv2.imread(str(kf_path))
+                wres = _wd.judge(_wd.analyse_clip(clip_path, kf_img), from_s=float(trim_in), to_s=float(trim_out))
+                metrics["wardrobe"] = {**wres, "version": _wd.ANALYSIS_VERSION}
+                if wres["status"] == "REVIEW":
+                    warnings.append(_wd.flag_message(wres))
+            except Exception as we:   # recorded, never silent
+                metrics["wardrobe"] = {"status": "NOT_RUN", "reason": f"{type(we).__name__}: {we}"[:200]}
+                warnings.append(f"WARDROBE_UNCHECKED: {metrics['wardrobe']['reason']}")
 
         if strip_output_path is not None:
             ts_points = [
