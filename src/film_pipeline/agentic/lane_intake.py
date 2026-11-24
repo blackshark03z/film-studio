@@ -182,6 +182,9 @@ def read_lane_result(job_dir: Path, request: dict[str, Any]) -> tuple[dict[str, 
 _OUTPUT_EXTS = {"video": (".mp4",), "stills": (".png", ".jpg", ".jpeg", ".webp")}
 # kf_receipt.json is a batch receipt only in a stills batch: in a video batch it stays the receipt of a slot named "kf"
 _BATCH_RECEIPT_NAMES = {"video": ("batch_receipt.json",), "stills": ("batch_receipt.json", "kf_receipt.json")}
+# send metadata the Muse client writes into the batch dir (muse_studio.core.headless_muse_client.DISPATCH_RECEIPT_NAME:
+# account, zip names, submit time, chat URL for late-result recovery). Not take evidence: staged, never an unknown file.
+_DISPATCH_RECEIPT_NAME = "dispatch_receipt.json"
 _BATCH_GROUPS = ("shots", "failed_shots", "keyframes", "failed_keyframes")
 _FAILED_GROUPS = ("failed_shots", "failed_keyframes")
 
@@ -290,6 +293,8 @@ def discover(job_dir: Path, request: dict[str, Any]) -> Evidence:
                     foreign.append(("clip", path))
             elif name in batch_names:
                 ev.batch_receipts.append(path)
+            elif name == _DISPATCH_RECEIPT_NAME and "dispatch" not in slots:
+                continue   # send metadata, staged by ``stage``; never a slot or batch receipt
             elif name.endswith("_receipt.json"):
                 slot = name[: -len("_receipt.json")]
                 if slot in slots:
@@ -333,7 +338,7 @@ def stage(job_dir: Path, ev: Evidence, stage_roots: tuple[Path, Path]) -> dict[s
     files: list[Path] = [p for ps in ev.clips.values() for p in ps] + [p for ps in ev.slot_receipts.values() for p in ps] \
         + ev.batch_receipts
     for name in ("lane_result.json", "render_fingerprints.json", "integrity_failed.json", "unconfirmed_submissions.json",
-                 "unconfirmed_keyframes.json", "muse_halt.json"):
+                 "unconfirmed_keyframes.json", "muse_halt.json", _DISPATCH_RECEIPT_NAME):
         for base in (job_dir, ev.batch_dir):
             if (base / name).is_file() and not (base / name).is_symlink() and (base / name) not in files:
                 files.append(base / name)

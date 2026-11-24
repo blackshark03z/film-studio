@@ -453,6 +453,18 @@ def test_unknown_files_in_the_batch_are_reported_not_trusted(tmp_path):
     assert take_files(w) == ["S1_v1_t1.mp4"]
 
 
+def test_the_dispatch_receipt_is_send_metadata_not_unknown_evidence(tmp_path):
+    # the Muse client writes dispatch_receipt.json into the batch dir (late-result recovery); intake of -19 called it
+    # UNKNOWN_EVIDENCE, so every real batch ended in attention and the V5 keyframe auto-resend never fired
+    w = make_world(tmp_path, n=1)
+    w.clean_run()
+    (w.batch_dir() / "dispatch_receipt.json").write_text(
+        '{"schema": "muse_dispatch_receipt/v1", "account_id": "acc", "chat_url": ""}', encoding="utf-8")
+    out = intake(w)
+    assert out["state"] == "REGISTERED" and "UNKNOWN_EVIDENCE" not in alarm_codes(w) and not out["attention"], out
+    assert take_files(w) == ["S1_v1_t1.mp4"]
+
+
 def test_intake_of_an_unknown_or_unprepared_job(tmp_path):
     w = make_world(tmp_path, n=1)
     assert LI.intake_job("nope", store=w.store, broker_db=w.broker.db_path)["code"] == "NOT_FOUND"
