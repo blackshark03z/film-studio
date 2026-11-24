@@ -30,6 +30,11 @@ def _stats(y_lim: float):
     ("dark corridor", True),
     ("flat overcast morning", False),
     ("cool overhead fluorescent", False),
+    ("dark clouds, overcast day", False),
+    ("sunny noon, dark shadows under the porch", False),
+    ("morning haze", False),
+    ("darkroom red safelight", False),   # whole words only: "darkroom" is not "dark"
+    ("dusty shaft of light", False),
     ("", None),
     (None, None),
 ])
@@ -188,3 +193,20 @@ def test_assemble_lifts_dark_night_clips_and_reports_exposure(tmp_path: Path):
     codes = {(w["code"], w["id"]) for w in rep["qc_warnings"]}
     assert all(c == "EXPOSURE_LOW" for c, _ in codes)
     assert rep["qc_warnings"] == exp["warnings"]
+    assert exp["relift_skipped"] == []
+
+
+# ---------- redo filter swap ----------
+
+def test_swap_filter_in_cmd_replaces_once_and_does_not_mutate_input():
+    cmd = ["ffmpeg", "-i", "a.mp4", "-filter_complex", "[0:v]OLD,fps=24[v0]", "-map", "[v0]"]
+    out = MasterAssembler._swap_filter_in_cmd(cmd, "OLD", "NEW")
+    assert out is not None and out[4] == "[0:v]NEW,fps=24[v0]"
+    assert cmd[4] == "[0:v]OLD,fps=24[v0]"
+
+
+def test_swap_filter_in_cmd_returns_none_when_filter_not_found():
+    cmd = ["ffmpeg", "-filter_complex", "[0:v]OTHER[v0]"]
+    assert MasterAssembler._swap_filter_in_cmd(cmd, "OLD", "NEW") is None
+    assert MasterAssembler._swap_filter_in_cmd(["ffmpeg", "-i", "a.mp4"], "OLD", "NEW") is None
+    assert MasterAssembler._swap_filter_in_cmd(["ffmpeg", "-filter_complex"], "OLD", "NEW") is None

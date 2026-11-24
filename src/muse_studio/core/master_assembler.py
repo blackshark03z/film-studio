@@ -206,6 +206,19 @@ class MasterAssembler:
         return cls._measure_clip_color_stats(clip_path)[0]
 
     @staticmethod
+    def _swap_filter_in_cmd(cmd: List[str], old_vf: str, new_vf: str) -> Optional[List[str]]:
+        """Copy of `cmd` with `old_vf` replaced by `new_vf` in -filter_complex; None when `old_vf` is not found verbatim."""
+        out = list(cmd)
+        try:
+            fc_idx = out.index("-filter_complex") + 1
+        except ValueError:
+            return None
+        if fc_idx >= len(out) or old_vf not in out[fc_idx]:
+            return None
+        out[fc_idx] = out[fc_idx].replace(old_vf, new_vf, 1)
+        return out
+
+    @staticmethod
     def _predict_exposure(
         clip_stats: Tuple[float, float, float, float],
         scene_med: Tuple[float, float, float, float],
@@ -987,6 +1000,7 @@ class MasterAssembler:
 
         clip_means: List[Optional[float]] = _exposure_pass(norm_jobs)
         exposure_retried: List[str] = []
+        relift_skipped: List[str] = []
         redo: List[int] = []
         offsets: Dict[int, float] = {}
         for i, (job, y) in enumerate(zip(norm_jobs, clip_means)):
@@ -998,6 +1012,8 @@ class MasterAssembler:
             pred_after = exposure_mod.full_to_limited(255.0 * exposure_mod.lift_curve(pred_full / 255.0, gamma0))
             offsets[i] = float(y) - pred_after  # measured - modelled (negative: the model was too bright)
             redo.append(i)
+        redo_jobs: List[Dict[str, Any]] = []
+        redo_idx: List[int] = []
         if redo:
             for i in redo:
                 job = norm_jobs[i]
@@ -1007,20 +1023,23 @@ class MasterAssembler:
                     clip_dur=a[6], exposure_floor_y=job["floor_y"], exposure_offset_y=offsets[i],
                 )
                 new_vf = cls._build_virtual_camera_vf(job["vc_shot"], clip_dur=a[6], di_tail_vf=new_vf_tail)
-                cmd = list(job["cmd_norm"])
-                fc_idx = cmd.index("-filter_complex") + 1
-                cmd[fc_idx] = cmd[fc_idx].replace(job["base_vf"], new_vf, 1)
-                job["cmd_norm"] = cmd
+                swapped = cls._swap_filter_in_cmd(job["cmd_norm"], job["base_vf"], new_vf)
+                if swapped is None:
+                    # Never silently re-encode with the unchanged filter.
+                    relift_skipped.append(job["shot_id"])
+                    continue
+                job["cmd_norm"] = swapped
                 job["base_vf"] = new_vf
                 exposure_retried.append(job["shot_id"])
-            redo_jobs = [norm_jobs[i] for i in redo]
+                redo_jobs.append(job)
+                redo_idx.append(i)
             if len(redo_jobs) > 1 and norm_workers > 1:
                 with ThreadPoolExecutor(max_workers=norm_workers) as pool:
                     list(pool.map(_run_norm_job, redo_jobs))
             else:
                 for j in redo_jobs:
                     _run_norm_job(j)
-            for i, y in zip(redo, _exposure_pass(redo_jobs)):
+            for i, y in zip(redo_idx, _exposure_pass(redo_jobs) if redo_jobs else []):
                 clip_means[i] = y
             norm_durs = [cls._probe_duration(job["norm_out"]) for job in norm_jobs]
 
@@ -1304,6 +1323,7 @@ class MasterAssembler:
         )
         exposure["floor_y"] = {job["shot_id"]: job["floor_y"] for job in norm_jobs}
         exposure["relifted"] = exposure_retried
+        exposure["relift_skipped"] = relift_skipped
         report["exposure"] = exposure
         report["qc_warnings"] = list(exposure["warnings"])
 

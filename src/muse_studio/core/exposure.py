@@ -26,6 +26,10 @@ EXPOSURE_BLACK_PROTECT = 0.20
 
 NIGHT_MOOD_KEYWORDS: Tuple[str, ...] = ("night", "dusk", "dim", "dark", "evening", "twilight", "moonlit")
 
+DAY_MOOD_KEYWORDS: Tuple[str, ...] = ("day", "daytime", "noon", "midday", "morning", "sunny", "overcast", "afternoon")
+_NIGHT_MOOD_RE = re.compile(r"\b(?:" + "|".join(NIGHT_MOOD_KEYWORDS) + r")\b")
+_DAY_MOOD_RE = re.compile(r"\b(?:" + "|".join(DAY_MOOD_KEYWORDS) + r")\b")
+
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 
@@ -34,7 +38,10 @@ def is_night_mood(mood: Optional[str]) -> Optional[bool]:
     text = (mood or "").strip().lower()
     if not text:
         return None
-    return any(k in text for k in NIGHT_MOOD_KEYWORDS)
+    # Whole words only; an explicit day word wins ("dark clouds, overcast day" is a day shot).
+    if _DAY_MOOD_RE.search(text):
+        return False
+    return bool(_NIGHT_MOOD_RE.search(text))
 
 
 def exposure_floor_y(mood: Optional[str]) -> float:
