@@ -1,3 +1,11 @@
+# 2026-11-24 12:40 — Coordinator: pipeline v2 first, then the 2-min demo benchmark
+- Owner: "Không, hãy cập nhật phương án mới trước, sau đó áp dụng với demo 2 phút, vừa chạy benchmark vừa thử chất
+  lượng". The farmer25 demo assembly was cancelled (message sent to farmer25-run).
+- Plan: `docs/drama/PIPELINE_V2.md` (V1-V10, benchmark protocol on `projects/p1_farmer_v2` with P1 frozen inputs,
+  quality test). Executors: qc-incremental (V1), hard-link (V2), kf-intake-check (local_f3daf107, Opus, V5),
+  producer-timing (local_2111dfe6, Sonnet, V4+V6). V9 (ASR all shots, GPU) follows V1 in the same files.
+- Next: review + merge each branch; then run the benchmark on the account with quota.
+
 # 2026-11-24 — Coordinator: Owner asked for a real demo + delegated the fix order
 - Owner: "Tiếp tục điều phối triển khai thử, bạn tự quyết định ... cần video demo thật để kiểm chứng chất lượng".
 - farmer25-run (local_d37dd8e2): assemble a 3-5 min contiguous block with all shots verified (normal path, no stills),
