@@ -126,6 +126,19 @@ def test_check_without_models_is_an_explicit_skip(tmp_path, monkeypatch):
     assert not K.unverified({"skipped": "NO_LEAD"}) and not K.unverified({"skipped": None})
 
 
+def test_check_unmeasurable_lead_shots_count_as_unverified(tmp_path):
+    """No anchor embedding or no keyframe: nothing is measured, so strict must not read it as a pass."""
+    _image(tmp_path / "a.png")
+    proj = _project(tmp_path)
+    found, summary = K.check_shots([_shot("S1", tmp_path / "a.png")], _bible(), proj, strict=True,
+                                   faces_fn=lambda p: [_face()], refs_fn=lambda paths: {})
+    assert found == [] and summary["checked"] == 0 and summary["unmeasured"] == ["S1:NO_ANCHOR_FACE"]
+    assert K.unverified(summary) and "S1:NO_ANCHOR_FACE" in K.why_unverified(summary)
+    found, summary = K.check_shots([_shot("S2", tmp_path / "gone.png")], _bible(), proj, strict=True,
+                                   faces_fn=lambda p: [_face()], refs_fn=lambda paths: REFS)
+    assert summary["unmeasured"] == ["S2:NO_KEYFRAME"] and K.unverified(summary)
+
+
 def test_check_no_lead_is_not_unverified(tmp_path):
     found, summary = K.check_shots([{"shot_id": "S1", "characters_present": []}], {"characters": []}, _project(tmp_path))
     assert found == [] and summary["skipped"] == "NO_LEAD" and not K.unverified(summary)
@@ -159,7 +172,7 @@ def test_preflight_warns_by_default_and_does_not_block(tmp_path, monkeypatch, ca
     rc, rep, out = _pre(proj, capsys)
     assert not [e for e in rep["errors"] if "KF_LEAD_FACE" in str(e["error"])]
     assert len(rep["kf_face_warnings"]) == 1 and "KF_LEAD_FACE_WEAK [SHOT_002_CH01]" in rep["kf_face_warnings"][0]
-    assert rep["kf_face_check"] == {"checked": 2, "weak": 1, "skipped": None}
+    assert rep["kf_face_check"] == {"checked": 2, "weak": 1, "skipped": None, "unmeasured": []}
     assert "[KF_FACE_WARN]" in out
 
 
@@ -221,7 +234,7 @@ def test_spec_video_reports_face_warnings_but_still_builds(tmp_path, monkeypatch
     out = _spec(proj)
     assert out["ok"] and out["broker_children"] == ["S001_v1_t1=1@S001:v1"]
     assert len(out["face_warnings"]) == 1 and out["face_warnings"][0].startswith("KF_LEAD_FACE_WEAK [S001]")
-    assert out["face_check"] == {"checked": 1, "weak": 1, "skipped": None}
+    assert out["face_check"] == {"checked": 1, "weak": 1, "skipped": None, "unmeasured": []}
 
 
 def test_spec_video_strict_face_refuses(tmp_path, monkeypatch):

@@ -40,10 +40,16 @@ def _finding(shot: Dict[str, Any], rep: Dict[str, Any], severity: str) -> Dict[s
 
 
 def unverified(summary: Dict[str, Any]) -> bool:
-    """True when the check could not run for a reason that matters (models / OpenCV missing, crash). ``NO_LEAD``
-    (nothing to check) is not one. ``--strict-face`` treats an unverified check as a block: never a silent pass."""
+    """True when the check could not measure every lead shot for a reason that matters: models / OpenCV missing, a
+    crash, a lead shot whose anchor gave no face embedding or whose keyframe is missing. ``NO_LEAD`` (nothing to check)
+    is not one. ``--strict-face`` treats it as a block: never a silent pass."""
     skipped = summary.get("skipped")
-    return bool(skipped) and skipped != "NO_LEAD"
+    return (bool(skipped) and skipped != "NO_LEAD") or bool(summary.get("unmeasured"))
+
+
+def why_unverified(summary: Dict[str, Any]) -> str:
+    um = summary.get("unmeasured") or []
+    return str(summary.get("skipped") or "") or (f"not measured: {', '.join(um[:6])}" + (" ..." if len(um) > 6 else ""))
 
 
 def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_dir: Path, *, strict: bool = False,
@@ -56,7 +62,7 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
     ``real_faces`` / ``reference_embeddings_from_paths``). ``only_ids`` limits the shots (the rest are not counted)."""
     from studio_face import face_identity as fi
     from studio_face.characters import lead_character
-    summary: Dict[str, Any] = {"checked": 0, "weak": 0, "skipped": None, "rows": []}
+    summary: Dict[str, Any] = {"checked": 0, "weak": 0, "skipped": None, "unmeasured": [], "rows": []}
     shots = [s for s in shots if isinstance(s, dict)]
     chars = [c for c in (bible or {}).get("characters") or [] if isinstance(c, dict)]
     lead = lead_character(shots, chars, bible=bible)
@@ -92,7 +98,8 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
             continue
         ff = str(shot.get("first_frame_path") or "")
         if not ff or not Path(ff).is_file():
-            continue   # preflight's KEYFRAME_MISSING already reports it
+            summary["unmeasured"].append(f"{sid}:NO_KEYFRAME")   # strict refuses it; preflight's KEYFRAME_MISSING may too
+            continue
         ctx = fi.build_context(shot, chars, anchors_dir, lead=lead)
         for cid, lst in (ctx.get("anchors") or {}).items():
             if cid not in ref_cache:
@@ -101,6 +108,7 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
         rep = fi.judge_keyframe_face(faces_fn(Path(ff)), refs, lead)
         if rep["status"] == fi.NOT_RUN:
             summary["rows"].append({"shot_id": sid, **{k: rep.get(k) for k in ("status", "reason")}})
+            summary["unmeasured"].append(f"{sid}:{rep.get('reason')}")
             continue
         summary["checked"] += 1
         summary["rows"].append({"shot_id": sid, **{k: rep.get(k) for k in ("status", "reasons", "hr", "cos", "yaw")}})

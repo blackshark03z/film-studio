@@ -294,9 +294,9 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
                     f"{f.get('shot_id')}: {f.get('finding')}" for f in hard)[:600] + f" | fix: {kf_face_check.FIX}")
             if kf_face_check.unverified(summary):
                 raise LanePlanError("KF_LEAD_FACE_UNVERIFIED", f"--strict-face could not measure the keyframes "
-                                    f"({summary.get('skipped')}); run without it to accept an unchecked send")
+                                    f"({kf_face_check.why_unverified(summary)}); run without it to accept an unchecked send")
         result["face_warnings"] = [kf_staging.format_finding(f) for f in findings]
-        result["face_check"] = {k: summary[k] for k in ("checked", "weak", "skipped")}
+        result["face_check"] = {k: summary[k] for k in ("checked", "weak", "skipped", "unmeasured")}
     return result
 
 

@@ -755,7 +755,7 @@ def cmd_preflight(args) -> int:
         if strict_face and kf_face_check.unverified(face_summary):
             all_errors.append({"shot_id": "KF_FACE", "severity": "HARD",
                                "error": f"KF_LEAD_FACE_UNVERIFIED: --strict-face could not measure the keyframes "
-                                        f"({face_summary.get('skipped')})"})
+                                        f"({kf_face_check.why_unverified(face_summary)})"})
 
     srt_coverage: Optional[Dict[str, Any]] = None
     srt_p, ch_p = _resolve_srt_and_chapters(
@@ -781,7 +781,7 @@ def cmd_preflight(args) -> int:
         "warnings": cov_warnings,
         "kf_staging_warnings": staging_warnings,
         "kf_face_warnings": face_warnings,
-        "kf_face_check": {k: face_summary.get(k) for k in ("checked", "weak", "skipped")},
+        "kf_face_check": {k: face_summary.get(k) for k in ("checked", "weak", "skipped", "unmeasured")},
         "srt_gate": srt_gate,
         "keyframe_gate": keyframe_gate,
     }
