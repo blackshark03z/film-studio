@@ -51,7 +51,7 @@ TOKEN_DATA_NOT_MIGRATED = "RUNTIME_DATA_NOT_MIGRATED"
 DATA_DIR_ENV = "MUSE_DATA_DIR"
 DATA_MARKER_NAME = "MIGRATED_FROM.json"
 
-_ORIGIN_NAMES = ("muse_studio", "core", "film_pipeline", "film_studio", "_runtime_bootstrap")
+_ORIGIN_NAMES = ("muse_studio", "core", "film_pipeline", "film_studio", "studio_face", "_runtime_bootstrap")
 _IMPORTABLE_SUFFIXES = (".py", ".pyd", ".dll")
 _MISSING = "<missing>"
 _TREE = Path(__file__).resolve().parents[2]  # <tree>/src/muse_studio/_runtime_bootstrap.py

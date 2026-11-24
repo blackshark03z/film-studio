@@ -28,8 +28,9 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
+from studio_face.characters import ANIMAL_WORDS, REF_MIN_SCORE, is_animal, lead_character  # noqa: F401 - re-exported
+
 FACE_MIN_SCORE = 0.7     # YuNet score of a face that counts
-REF_MIN_SCORE = 0.5      # reference portraits: 3/4 anchors score low, the best face of each image is kept
 SIZE_FLOOR = 0.05        # autoqc.people_faces: a face shorter than max(0.05, 0.4 x largest) is background
 SIZE_SHARE = 0.4
 ID_MIN = 0.35            # SFace cosine of a named face (genuine median 0.70, impostor median 0.40 on farmer25)
@@ -38,7 +39,6 @@ UNEXPECTED_MIN = 0.55    # an extra named as an unplanned character fails only t
 LEAD_ID_MIN = 0.50       # the lead's best face must reach this cosine to its references (off-identity keyframes: 0.28-0.35)
 
 PASS, FAIL, NOT_RUN = "PASS", "FAIL", "NOT_RUN"
-ANIMAL_WORDS = {"dog", "puppy", "cat", "kitten", "horse", "cow", "pig", "goat", "sheep", "bird", "chicken", "animal"}
 TITLE_WORDS = {"pastor", "judge", "mrs", "mr", "ms", "dr", "the", "farm"}
 _SIDE_RE = re.compile(r"screen[^a-z]{0,3}(left|right)", re.I)
 
@@ -46,31 +46,6 @@ KfChecker = Callable[[Path, "list[dict[str, Any]]"], "dict[str, Any]"]
 
 
 # ---- pure rules ---------------------------------------------------------------------------------------------------
-def is_animal(char: dict[str, Any]) -> bool:
-    words = set(re.findall(r"[a-z]+", f"{char.get('id', '')} {char.get('name', '')}".lower()))
-    return bool(words & ANIMAL_WORDS)
-
-
-def lead_character(shots: list[dict[str, Any]], chars: list[dict[str, Any]], *, manifest: Any = None,
-                   bible: Any = None) -> str | None:
-    """The lead character id: an explicit ``lead`` (manifest, bible, or a character flagged ``is_lead`` / ``role`` lead or
-    protagonist) that names a human character, else the human appearing in the most shots' ``characters_present`` (the
-    first one seen on a tie). None when there is no human character."""
-    humans = [str(c["id"]) for c in chars if isinstance(c, dict) and c.get("id") and not is_animal(c)]
-    flagged = [c.get("id") for c in chars if isinstance(c, dict)
-               and (c.get("is_lead") is True or str(c.get("role") or "").lower() in ("lead", "protagonist"))]
-    for cand in (manifest.get("lead") if isinstance(manifest, dict) else None,
-                 bible.get("lead") if isinstance(bible, dict) else None, *flagged):
-        if isinstance(cand, str) and cand in humans:
-            return cand
-    counts: dict[str, int] = {}
-    for sh in shots:
-        for cid in (sh.get("characters_present") or []) if isinstance(sh, dict) else []:
-            if cid in humans:
-                counts[cid] = counts.get(cid, 0) + 1
-    return max(counts, key=lambda k: counts[k]) if counts else None   # max() keeps the first of equal counts
-
-
 def side(text: Any) -> str | None:
     """``"left"`` / ``"right"`` of a gaze like ``"looking screen-left"``, else None."""
     m = _SIDE_RE.search(text if isinstance(text, str) else "")
