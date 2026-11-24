@@ -361,7 +361,7 @@ def settle_never_started(lease_key: str, children: list[dict[str, Any]], evidenc
     from film_pipeline.production import leases as L
     if not (lease_key or "").strip() or not children:
         return _no("USAGE", "settle-never-started needs the lease key and the children")
-    out = _broker(db).settle_never_started(lease_key.strip(), [dict(c) for c in children],
+    out = _broker(db).settle_never_started(lease_key, [dict(c) for c in children],
                                            film_key=L.film_scope(film_id, Path(film_root)), evidence=evidence)
     if out["ok"]:
         return _ok(**{k: v for k, v in out.items() if k not in ("ok", "code", "reason")})

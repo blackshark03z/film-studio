@@ -1005,6 +1005,8 @@ class Broker:
     def _batch_refusal(req: AdmitRequest) -> str:
         if not req.lease_key.strip():
             return "the lease key is empty"
+        if req.lease_key != req.lease_key.strip():
+            return "the lease key has leading or trailing whitespace (keys are compared exactly: it is refused, never trimmed)"
         if not req.children:
             return "a batch needs at least one child"
         if req.job_kind not in JOB_KINDS:
@@ -1012,6 +1014,8 @@ class Broker:
         keys = [c.child_key for c in req.children]
         if len(set(keys)) != len(keys) or not all(k.strip() for k in keys):
             return "child keys must be unique and non-empty"
+        if any(k != k.strip() for k in keys):
+            return "a child key has leading or trailing whitespace (keys are compared exactly: it is refused, never trimmed)"
         if not all(c.take_id.strip() and c.shot_key.strip() for c in req.children):
             return "every child names its take id and its shot version (shot_key); neither may be omitted"
         if not (req.film_key or req.film_id).strip():
@@ -1264,6 +1268,8 @@ class Broker:
         keys = [child_key] if child_key is not None else list(child_keys or [])
         if not keys or not all(isinstance(k, str) and k.strip() for k in keys) or len(set(keys)) != len(keys):
             raise ValueError("the pre-Enter check needs one or more distinct, non-empty child keys")
+        if any(k != k.strip() for k in keys) or lease_key != lease_key.strip():
+            raise ValueError("a lease or child key with leading or trailing whitespace is refused (keys are exact)")
         incarnation = (incarnation or "").strip()
         ts = float(time.time() if now is None else now)
 
@@ -1385,6 +1391,8 @@ class Broker:
         evidence = (evidence or "").strip()
         if len(evidence) < 3:
             raise ValueError("settle_not_sent needs the evidence (at least 3 characters)")
+        if child_key != child_key.strip() or (lease_key or "") != (lease_key or "").strip():
+            raise ValueError("a lease or child key with leading or trailing whitespace is refused (keys are exact)")
         ts = float(time.time() if now is None else now)
         with closing(self._connect()) as conn, self._tx(conn):
             q = ("SELECT c.* FROM lease_children c JOIN leases l ON l.lease_key = c.lease_key AND "
@@ -1436,9 +1444,11 @@ class Broker:
         evidence = (evidence or "").strip()
         if len(evidence) < 3:
             raise ValueError("settle_never_started needs the evidence (at least 3 characters)")
-        keys = [str(c["child_key"]).strip() for c in children]
-        if not lease_key.strip() or not film_key.strip() or not keys or len(set(keys)) != len(keys) or not all(keys):
+        keys = [str(c["child_key"]) for c in children]
+        if not lease_key.strip() or not film_key.strip() or not keys or len(set(keys)) != len(keys)                 or not all(k.strip() for k in keys):
             raise ValueError("settle_never_started needs a lease key, a film key and distinct child keys")
+        if lease_key != lease_key.strip() or any(k != k.strip() for k in keys):
+            raise ValueError("a lease or child key with leading or trailing whitespace is refused (keys are exact)")
         ts = float(time.time() if now is None else now)
         base = {"lease_key": lease_key, "children": keys}
         with closing(self._connect()) as conn, self._tx(conn):
@@ -1471,10 +1481,10 @@ class Broker:
             for c in children:
                 conn.execute("INSERT INTO lease_children (lease_key, lease_token, child_key, take_id, shot_key, "
                              "film_key, phase, outcome, final, spent, note, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'DONE', "
-                             "'NOT_SENT', 1, 0.0, ?, ?)", (lease_key, token, str(c["child_key"]).strip(),
+                             "'NOT_SENT', 1, 0.0, ?, ?)", (lease_key, token, str(c["child_key"]),
                                                            str(c.get("take_id") or ""), str(c.get("shot_key") or ""),
                                                            film_key, note, at))
-                self._audit(conn, lease_key, str(c["child_key"]).strip(), "SETTLE_NEVER_STARTED", reason=evidence)
+                self._audit(conn, lease_key, str(c["child_key"]), "SETTLE_NEVER_STARTED", reason=evidence)
             return {"ok": True, "code": "", "reason": "", **base, "fenced": True, "changed": True}
 
     # ---- the allocator claim --------------------------------------------------------------------------------------

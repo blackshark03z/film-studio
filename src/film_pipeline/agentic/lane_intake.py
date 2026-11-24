@@ -595,6 +595,32 @@ def _held_broker_child_missing(store: JobStore, job: dict[str, Any]) -> bool:
                               for k in kids)
 
 
+def _never_started_fenced(store: JobStore, job: dict[str, Any], broker_db: Path) -> bool:
+    """True when the broker holds exactly the fence ``settle_never_started`` writes for this job: the lease RELEASED and
+    one final NOT_SENT row per child, each noted ``SETTLED_NEVER_STARTED``, and nothing else under the lease. That commit
+    precedes the job store's close, so after a crash between the two (or a lost job write) this is the proof the job
+    never started: the next intake, normal or reconcile, closes it NOT_SENT instead of holding it AMBIGUOUS."""
+    kids = store.children(job["job_key"])
+    if not kids:
+        return False
+    keys = {str(k["child_key"]) for k in kids}
+    try:
+        if not Path(broker_db).is_file():
+            return False
+        with closing(sqlite3.connect(f"file:{Path(broker_db).as_posix()}?mode=ro", uri=True, timeout=30.0)) as conn:
+            if int(conn.execute("PRAGMA user_version").fetchone()[0]) != BROKER_SCHEMA_VERSION:
+                return False
+            lease = conn.execute("SELECT state, note FROM leases WHERE lease_key = ?", (job["lease_key"],)).fetchone()
+            if lease is None or lease[0] != "RELEASED" or not str(lease[1] or "").startswith("NEVER_STARTED"):
+                return False
+            rows = conn.execute("SELECT child_key, final, outcome, note FROM lease_children WHERE lease_key = ?",
+                                (job["lease_key"],)).fetchall()
+    except (sqlite3.Error, OSError):
+        return False
+    return len(rows) == len(keys) and {str(r[0]) for r in rows} == keys and all(
+        r[1] and r[2] == "NOT_SENT" and str(r[3] or "").startswith("SETTLED_NEVER_STARTED") for r in rows)
+
+
 def _settle_never_started(store: JobStore, job: dict[str, Any], broker_db: Path) -> dict[str, Any] | None:
     """``--reconcile-prepared`` on a job that provably never started (QUEUED with an empty dir, ADMITTED with only its
     frozen batch_request.json, or an AMBIGUOUS BROKER_CHILD_MISSING one): settle every child NOT_SENT (no lease, no spend,
@@ -639,6 +665,14 @@ def _settle_never_started(store: JobStore, job: dict[str, Any], broker_db: Path)
     return _result(fresh, store, changed=True, post={}, alarms=[{"code": ADMITTED_NEVER_ACQUIRED, "detail": note}])
 
 
+def _after_settle(reason: str, settled: list[str]) -> str:
+    """A failure after the broker settles committed: the job store is unchanged but the broker is not, say so."""
+    if not settled:
+        return reason
+    return (f"{reason}; ALREADY settled NOT_SENT in the broker: {', '.join(settled)} (the job is unchanged; re-run the "
+            f"reconcile)")
+
+
 def _demote(d: Decision, reason: str, **evidence: Any) -> None:
     """Turn a tentative NOT_SENT decision back into a held AMBIGUOUS one (its broker settle was not made)."""
     d.state, d.reason, d.fenced = "AMBIGUOUS", reason, False
@@ -660,14 +694,21 @@ def _settle_pending(decisions: list[Decision], lease_key: str, broker_db: Path) 
             _demote(d, str(d.evidence.get("demote_reason") or "LANE_NOT_SENT_NOT_SETTLED"),
                     batch="a sibling child is unresolved: nothing is settled before the whole batch is proven")
         return [f"{d.slot['slot_id']}:{d.reason}" for d in pending]
-    demoted = []
-    for d in pending:
+    demoted: list[str] = []
+    for n, d in enumerate(pending):
         out = broker_api.settle_not_sent(d.slot["child_key"], d.pending_settle, lease_key=lease_key, db=broker_db)
         if out.get("ok"):
             d.pending_settle = ""
-        else:
-            _demote(d, "SETTLE_NOT_SENT_REFUSED", code=out.get("code"))
-            demoted.append(f"{d.slot['slot_id']}:{d.reason}")
+            continue
+        # the batch is no longer proven as a whole: this child AND every one not yet settled is held for the reconcile
+        # (children already settled stay NOT_SENT: the broker closed them, that is final)
+        _demote(d, "SETTLE_NOT_SENT_REFUSED", code=out.get("code"))
+        demoted.append(f"{d.slot['slot_id']}:{d.reason}")
+        for rest in pending[n + 1:]:
+            _demote(rest, str(rest.evidence.get("demote_reason") or "LANE_NOT_SENT_NOT_SETTLED"),
+                    batch=f"a sibling's settle was refused ({out.get('code')}): nothing more is settled")
+            demoted.append(f"{rest.slot['slot_id']}:{rest.reason}")
+        break
     return demoted
 
 
@@ -1212,7 +1253,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     if job is None:
         return {"ok": False, "code": "NOT_FOUND", "reason": f"no job {ref!r}"}
     broker_db = Path(broker_db) if broker_db else default_db_path()
-    if reconcile_prepared and (job["state"] in ("QUEUED", "ADMITTED") or _held_broker_child_missing(store, job)):
+    if (reconcile_prepared and (job["state"] in ("QUEUED", "ADMITTED") or _held_broker_child_missing(store, job)))             or (job["state"] == "ADMITTED" and not reconcile_late_result and _never_started_fenced(store, job, broker_db)):
         out = _settle_never_started(store, job, broker_db)
         if out is not None:
             return out
@@ -1319,10 +1360,10 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                   reconcile_late=reconcile_late_result)
     slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
     decisions = [decide_child(s, ctx) for s in slots]
+    settled: list[str] = []
     if reconciling:
         held = _reconcile_held(ctx, decisions)
         refused = "a reconcile settles a job only when every child is an exact RESULT or every child is proven NOT_SENT; held: " + ", ".join(held)[:300] if held else ""
-        settled: list[str] = []
         if not held:   # every child agrees: only now the broker settle of the proven-unsent children (audited, idempotent)
             failed = []
             for d in decisions:
@@ -1360,14 +1401,15 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     except ReconcileRefused as exc:
         for root in (stage_muse, stage_afp):
             shutil.rmtree(root, ignore_errors=True)
-        return {"ok": False, "code": "RECONCILE_REFUSED", "reason": str(exc)[:300], "job_key": job["job_key"],
-                "state": job["state"], "changed": False}
+        return {"ok": False, "code": "RECONCILE_REFUSED", "reason": _after_settle(str(exc), settled)[:400],
+                "job_key": job["job_key"], "state": job["state"], "changed": bool(settled),
+                "settled_not_sent": settled}
     except WriterBusy as exc:
-        return {"ok": False, "code": "FILM_BUSY", "reason": str(exc), "job_key": job["job_key"],
-                "state": job["state"], "changed": False}
+        return {"ok": False, "code": "FILM_BUSY", "reason": _after_settle(str(exc), settled)[:400],
+                "job_key": job["job_key"], "state": job["state"], "changed": bool(settled), "settled_not_sent": settled}
     except TimeoutError as exc:
-        return {"ok": False, "code": "LEDGER_LOCK_BUSY", "reason": str(exc), "job_key": job["job_key"],
-                "state": job["state"], "changed": False}
+        return {"ok": False, "code": "LEDGER_LOCK_BUSY", "reason": _after_settle(str(exc), settled)[:400],
+                "job_key": job["job_key"], "state": job["state"], "changed": bool(settled), "settled_not_sent": settled}
     # -- C: post-commit (no lock) -------------------------------------------------------------------------------------
     fresh = store.find_job(job["job_key"]) or job
     post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, lane, decisions,
