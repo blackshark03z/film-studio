@@ -473,3 +473,52 @@ def test_cli_accepts_the_scenes_group(tmp_path):
     done = subprocess.run([sys.executable, "-m", "muse_studio.cli", "lane-design", str(proj), "plan", "--group", "scenes"],
                           env=env, capture_output=True, text=True, timeout=120)
     assert done.returncode == 0 and json.loads(done.stdout)["planned"] == ["KF_S001"]
+
+
+# ---- corrections for an automatic keyframe resend --------------------------------------------------------------------
+def test_spec_stills_corrections_extend_the_prompt_but_not_the_digest(proj):
+    lp.plan(proj)
+    ids = ["CHAR_ANDRE", "LOC_FARM__master_plate"]
+    plain = _spec(proj, "stills", ids)["spec"]["slots"]
+    text = "Correction: Each person appears exactly once in the frame.  "
+    fixed = _spec(proj, "stills", ids, corrections={"CHAR_ANDRE": text})
+    a, b = fixed["spec"]["slots"]
+    assert a["prompt_text"] == plain[0]["prompt_text"].rstrip() + " " + text.strip()
+    assert b["prompt_text"] == plain[1]["prompt_text"]
+    assert [s["input_digest"] for s in (a, b)] == [s["input_digest"] for s in plain]
+    assert [set(s) for s in (a, b)] == [set(s) for s in plain]
+    assert fixed["broker_children"] == _spec(proj, "stills", ids)["broker_children"]
+
+
+def test_spec_corrections_refusals(proj):
+    lp.plan(proj)
+    assert _code(_spec, proj, "video", ["S001"], corrections={"S001": "x"}) == "USAGE"
+    assert _code(_spec, proj, "stills", ["CHAR_ANDRE"], corrections={"LOC_FARM__master_plate": "x"}) == "USAGE"
+
+
+def test_cli_lane_design_spec_corrections(tmp_path, proj):
+    scratch = tmp_path / "scratch"
+    env = {**os.environ, "PYTHONPATH": str(SRC), "MUSE_DATA_DIR": str(scratch / "muse-data"),
+           "AFP_STATE_DIR": str(scratch / "afp"), "MUSE_HALT_FILE": str(scratch / "muse_halt.json"),
+           "PYTHONIOENCODING": "utf-8"}
+
+    def run(*args):
+        done = subprocess.run([sys.executable, "-m", "muse_studio.cli", "lane-design", str(proj), *args],
+                              env=env, capture_output=True, text=True, timeout=120)
+        return done.returncode, json.loads(done.stdout)
+
+    assert run("plan", "--group", "anchors")[0] == 0
+    base = ["spec", "--kind", "stills", "--ids", "CHAR_ANDRE", "--film-root", str(tmp_path / "afp_film"),
+            "--wave-id", "w01", "--account-id", "acctdry", "--lease-key", "dry-lease", "--epoch", "1",
+            "--muse-tag", TAG]
+    good = tmp_path / "corr.json"
+    good.write_text(json.dumps({"CHAR_ANDRE": "Correction: one person only."}), encoding="utf-8")
+    rc, out = run(*base, "--take-index", "2", "--corrections", str(good))
+    assert rc == 0 and out["spec"]["slots"][0]["prompt_text"].endswith(" Correction: one person only.")
+    assert out["broker_children"] == ["CHAR_ANDRE_v1_t2=1@CHAR_ANDRE:v1"]
+    for name, body in (("missing.json", None), ("list.json", "[1]"), ("junk.json", "{nope")):
+        path = tmp_path / name
+        if body is not None:
+            path.write_text(body, encoding="utf-8")
+        rc, out = run(*base, "--corrections", str(path))
+        assert rc == 1 and out["code"] == "USAGE"

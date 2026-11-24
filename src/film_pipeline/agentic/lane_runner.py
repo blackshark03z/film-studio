@@ -33,6 +33,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 Runner = Callable[[Sequence[str], Optional[str], Mapping[str, str], Optional[str], Optional[Path]], Tuple[int, str]]
 
 SUBCOMMAND = {"video": "videos", "stills": "keyframes"}
+STEP_OPEN = ("PENDING", "RUNNING", "FAILED")   # mirrors lane_intake.STEP_OPEN: qc_state / ui_state that still owe a step
+KF_OPEN_JOB_STATES = ("AMBIGUOUS", "ADMITTED", "QUEUED")   # the job states lane_intake counts as attention
 STOP_CODES = frozenset({"PRODUCTION_HALT", "HALT_PENDING", "STALE_EPOCH", "PROVIDER_DAILY_EXCEEDED"})
 WAVE_FATAL_CODES = frozenset({"BATCH_INVALID", "NO_PRICE", "SHOT_VERSION_UNRESOLVED", "TAKE_REUSED", "CHILD_FENCED",
                               "USAGE"})
@@ -60,6 +62,8 @@ class Wave:
     attempts: int = 0
     excluded: set = field(default_factory=set)
     detail: Dict[str, Any] = field(default_factory=dict)
+    resend_of: str = ""      # the first wave of a keyframe-resend chain ("" for a planned wave)
+    resend_round: int = 0    # 0 for a planned wave, n for the nth automatic keyframe resend
 
 
 @dataclass
@@ -122,6 +126,9 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         waves.append(Wave(wid, w["kind"], ids, [str(x) for x in (w.get("spec_args") or [])],
                           [str(x) for x in (w.get("after") or [])], allowed, pre))
         seen.add(wid)
+    kf_resend_max = raw.get("kf_resend_max", 1)
+    if isinstance(kf_resend_max, bool) or not isinstance(kf_resend_max, int) or kf_resend_max < 0:
+        raise PlanError("kf_resend_max is an integer >= 0")
     for w in waves:
         bad = [d for d in w.after if d not in seen]
         if bad:
@@ -147,6 +154,7 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "collect_interval_s": float(raw.get("collect_interval_s", 180)),
         "collect_deadline_s": float(raw.get("collect_deadline_s", 3600)),
         "collect_wait_s": float(raw.get("collect_wait_s", 45)),
+        "kf_resend_max": kf_resend_max,
     }
 
 
@@ -308,8 +316,19 @@ class LaneRunner:
                     return None
                 self.cond.wait(timeout=5.0)
 
-    def _finish(self, w: Wave, state: str, **detail: Any) -> None:
+    def _add_resend_wave(self, w: Wave, new: Wave) -> None:
+        """Queue ``new`` right after ``w`` and make every PENDING dependent of ``w`` wait for it too (cond held)."""
+        self.waves[new.wave_id] = new
+        self.order.insert(self.order.index(w.wave_id) + 1, new.wave_id)
+        for other in self.waves.values():
+            if other is not new and other.state == "PENDING" and w.wave_id in other.after \
+                    and new.wave_id not in other.after:
+                other.after.append(new.wave_id)
+
+    def _finish(self, w: Wave, state: str, add_wave: Optional[Wave] = None, **detail: Any) -> None:
         with self.cond:
+            if add_wave is not None:   # same locked section that settles ``w``: no worker sees one without the other
+                self._add_resend_wave(w, add_wave)
             w.state = state
             w.detail.update(detail)
             self._sweep()
@@ -434,16 +453,112 @@ class LaneRunner:
             return self._collect(w, acct, jd, jd_path, lease_key, stem, rc_prod, intake)
         intake, unsettled = self._settled_intake(w, acct, stem, intake_argv, intake)
         ok = rc_prod == 0 and intake.get("code") == "OK" and not unsettled
+        kf_detail: Dict[str, Any] = {}
+        kf_wave: Optional[Wave] = None
+        if not ok:
+            ok, kf_detail, kf_wave = self._kf_gate(w, intake, rc_prod == 0 and not unsettled)
         self._custody.pop(acct, None)
-        self._finish(w, "DONE" if ok else "FAILED", job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,
+        self._finish(w, "DONE" if ok else "FAILED", kf_wave, job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,
                      intake_code=intake.get("code"), intake_state=intake.get("state"),
                      children=[(c.get("slot_id"), c.get("state")) for c in intake.get("children") or []],
-                     **self._hold_detail(jd, unsettled))
+                     **self._hold_detail(jd, unsettled), **kf_detail)
         if rc_prod == EXIT_HALTED or intake.get("code") in STOP_CODES:
             self._stop(f"halted after {w.wave_id} on {acct}")
         if unsettled:   # the lease is not settled at the broker: this account must not take another batch
             return f"retire:broker settlement of {jd} not verified ({lease_key})"
         return "done"
+
+    # ---- keyframe resend (V5) --------------------------------------------------------------------------------------
+    @staticmethod
+    def _kf_attention_only(intake: Mapping[str, Any]) -> bool:
+        """True when the intake's only reason for ATTENTION is KF_CHECK_FAIL alarms: the job is registered and settled,
+        a failed keyframe is a quality verdict, not a custody problem."""
+        alarms = intake.get("alarms")
+        if intake.get("code") != "ATTENTION" or intake.get("error") or intake.get("ok") is False:
+            return False
+        if not isinstance(alarms, list) or not alarms:
+            return False
+        if not all(isinstance(a, Mapping) and a.get("code") == "KF_CHECK_FAIL" for a in alarms):
+            return False
+        if intake.get("state") in KF_OPEN_JOB_STATES:
+            return False
+        if any(isinstance(c, Mapping) and c.get("state") == "AMBIGUOUS" for c in intake.get("children") or []):
+            return False
+        return intake.get("qc_state") not in STEP_OPEN and intake.get("ui_state") not in STEP_OPEN
+
+    @staticmethod
+    def _spec_args_for_resend(spec_args: Sequence[str], take_index: int, corrections: str) -> List[str]:
+        out: List[str] = []
+        skip = False
+        for a in spec_args:
+            if skip:
+                skip = False
+            elif a in ("--take-index", "--corrections"):
+                skip = True
+            elif not a.startswith(("--take-index=", "--corrections=")):
+                out.append(a)
+        return out + ["--take-index", str(take_index), "--corrections", corrections]
+
+    @staticmethod
+    def _take_index_of(spec_args: Sequence[str]) -> int:
+        args = list(spec_args)
+        for i, a in enumerate(args):
+            if a == "--take-index" and i + 1 < len(args):
+                raw = args[i + 1]
+            elif a.startswith("--take-index="):
+                raw = a.split("=", 1)[1]
+            else:
+                continue
+            try:
+                return int(raw)
+            except ValueError:
+                return 1
+        return 1
+
+    def _kf_gate(self, w: Wave, intake: Mapping[str, Any], base_ok: bool
+                 ) -> Tuple[bool, Dict[str, Any], Optional[Wave]]:
+        """A stills wave whose intake is ATTENTION only because of failed keyframes counts as DONE. Failed ids go into a
+        new resend wave (corrected prompt, next take index) while ``kf_resend_max`` rounds remain; otherwise they are
+        reported as ``kf_unresolved``. Returns (ok, extra wave detail, resend wave to add or None)."""
+        p = self.plan
+        if w.kind != "stills" or p["kf_resend_max"] <= 0 or not base_ok or not self._kf_attention_only(intake):
+            return False, {}, None
+        kf = intake.get("kf_check") if isinstance(intake.get("kf_check"), Mapping) else {}
+        resend = [str(i) for i in (kf.get("resend") or [])]
+        detail: Dict[str, Any] = {"kf_attention_only": True}
+        if not resend:
+            return True, detail, None
+        now = self.clock()
+        if w.resend_round >= p["kf_resend_max"]:
+            detail["kf_unresolved"] = resend
+            self._timing("lane_kf_resend", now, now, "UNRESOLVED", wave_id=w.wave_id, kind=w.kind, n=len(resend),
+                         shots=",".join(resend))
+            return True, detail, None
+        root = w.resend_of or w.wave_id
+        suffix = f"_r{w.resend_round + 1}"
+        new_id, n = root[:40 - len(suffix)] + suffix, 0
+        with self.cond:
+            while new_id in self.waves:
+                n += 1
+                tag = f"-{n}"
+                new_id = root[:40 - len(suffix) - len(tag)] + tag + suffix
+        texts = kf.get("corrections") if isinstance(kf.get("corrections"), Mapping) else {}
+        corr_path = self.logs / f"{new_id}.corrections.json"
+        try:
+            corr_path.write_text(json.dumps({i: str(texts[i]) for i in resend if texts.get(i)}, indent=2,
+                                            ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError as exc:
+            detail["kf_unresolved"] = resend
+            detail["kf_resend_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            return True, detail, None
+        new = Wave(new_id, "stills", list(resend),
+                   self._spec_args_for_resend(w.spec_args, self._take_index_of(w.spec_args) + 1, str(corr_path)),
+                   list(w.after), w.accounts, None, resend_of=root, resend_round=w.resend_round + 1)
+        new.detail.update(resend_of=root, resend_round=new.resend_round)
+        detail["kf_resend"] = {"wave_id": new_id, "ids": list(resend)}
+        self._timing("lane_kf_resend", now, now, "QUEUED", wave_id=w.wave_id, kind=w.kind, n=len(resend),
+                     shots=",".join(resend))
+        return True, detail, new
 
     # ---- broker settlement ---------------------------------------------------------------------------------------
     @staticmethod
@@ -591,14 +706,18 @@ class LaneRunner:
             retry_argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd)
             rcn, unsettled = self._settled_intake(w, acct, stem, rec_argv, _json(out), retry_argv=retry_argv)
             ok = bool(rcn.get("ok")) and rcn.get("code") == "OK" and not unsettled
+            kf_detail: Dict[str, Any] = {}
+            kf_wave: Optional[Wave] = None
+            if not ok:
+                ok, kf_detail, kf_wave = self._kf_gate(w, rcn, bool(rcn.get("ok")) and not unsettled)
             self._custody.pop(acct, None)
-            self._finish(w, "DONE" if ok else "FAILED", job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,
+            self._finish(w, "DONE" if ok else "FAILED", kf_wave, job_dir=jd, lease_key=lease_key, producer_rc=rc_prod,
                          intake_code=rcn.get("code"), intake_state=rcn.get("state"), collected=True,
                          collect_polls=polls, collect_wall_s=round(self.clock() - t_sub, 1),
                          children=[(c.get("slot_id"), c.get("state")) for c in rcn.get("children") or []],
                          **({} if ok else {"reason": f"RECONCILE_{rcn.get('code') or rc}: "
                                                      f"{str(rcn.get('reason') or '')[:160]}",
-                            "collect_with": cmd_hint}) | self._hold_detail(jd, unsettled))
+                            "collect_with": cmd_hint}) | self._hold_detail(jd, unsettled) | kf_detail)
             if not ok:
                 return f"retire:reconcile refused for {jd} (lease held)"
             return "done"
@@ -694,6 +813,6 @@ def run_plan(plan_path: Path, *, runner: Runner = default_runner) -> Tuple[Dict[
         return {"ok": False, "code": "USAGE", "reason": f"{type(exc).__name__}: {exc}"[:300]}, 2
     out = LaneRunner(plan, runner=runner).run()
     halted = bool(out["stop_reason"]) and "halt" in out["stop_reason"].lower()
-    all_done = out["counts"]["DONE"] == len(plan["waves"])
+    all_done = out["counts"]["DONE"] == len(out["waves"])   # resend waves are added while running
     return {"ok": all_done, "code": "OK" if all_done else ("HALTED" if halted else "INCOMPLETE"), **out}, (
         0 if all_done else (4 if halted else 1))
