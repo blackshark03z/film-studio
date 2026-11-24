@@ -1,3 +1,10 @@
+# 2026-11-25 00:10 — Owner goal: least wall time per film minute at good quality (no full run)
+- Owner: no full farmer25 run; finish the system, test + benchmark on the 3-5 min sample, find bottlenecks across the
+  whole pipeline. Plan + metric + workstreams: `docs/drama/SPEED_PLAN.md`.
+- Started WS-A QC automation (local_2baa0737, Sonnet, branch qc-auto-review: D15/D19/D22/D23/D24) and WS-B KF
+  preflight (local_9da50036, Sonnet, branch kf-preflight: D1-D4/D6/D17). WS-C lane custody (D13/D14/D18/D20/D21)
+  goes to the lane-fix executor after its merge. WS-D: farmer25 executor writes projects/farmer25_sample/BENCHMARK.md.
+
 # 2026-11-24 23:50 — speed-up; lane fix Codex r2 = 2 High
 - Lane fix f0d442bf, Codex r2 (`scratchpad/codex_lane_fix_r2_out.md`): HIGH child_key strip mismatch (fence "c1" vs
   API " c1 "), HIGH crash between broker fence and JobStore -> normal intake AMBIGUOUS, reconcile refuses; MEDIUM
