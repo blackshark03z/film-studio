@@ -130,6 +130,13 @@
   unfrozen by DERIVATION (in-flight prompt changes). H2: lane_autopilot.py:1644 requeue resets attempts, so a CAPPED
   shot can get a send past max_attempts_per_shot. M3-M5: continuity facts from quoted speech / wrong bearer
   ("Mia watches Andre limp") / tear guard too broad. M6: runtime preflight abspath("python") vs PATH (use which).
+- AP1 fixes 5 merged (7799c1a3: 3b2a780a, 902b7574): `lane autopilot --spec F --approve ID=PATH --why TEXT`
+  (agent review PASS of flagged stills/takes via lane-design promote / promote-take --allow-qc-reject, signed rows in
+  <run>/approvals.jsonl, shots that waited on approved stills go back to PENDING; same refusals as requeue); a
+  films/takes copy maps to its BATCHES_V2 clip by size+sha256; an unscored candidate gets `qc-audit --shots ID` once.
+  Requeue take_index now skips every take file on disk. Tests: 9 targeted files 389 passed. AP1 p7 on rt -23
+  (3b2a780a) since 15:24Z; AP1 confirms no in-flight shot was recompiled (compile11 ran with p6 stopped, current=None).
+  AP1 is fixing H1, H2, M3-M6 + 2 Lows next.
 - Test env: C: has ~4.9 GB free, below the 5 GB LOW_DISK floor -> lane_runner tests fail falsely when TMP is on C:.
   Run pytest with TMP=TEMP=D:/film-work/_pytest_tmp.
 
