@@ -108,6 +108,9 @@ Phase 3 — one batch of fixes, ranked (decided 2026-11-25 from the M-audit D:/f
   two thirds of each paid render thrown away on silent shots. Rule from now: always request 10 s and choose the
   window ourselves (inserts and reactions too: a short use is our edit, not a short request).
   3A quick logic fixes, one executor, no Muse spend:
+     - request 10 s for every shot (`screenplay_compiler.py:151-222` silent_clip_plan: drop the 5 s request; inserts,
+       reactions, close-ups keep their short trim 2.5-4.5 s chosen from the 10 s take; prompt timing written for
+       10 s). Keeps T1's trim rules; the `long_shots` flag then only controls the long 8 s trim on silent beats.
      - lines of 3 characters or fewer treated as silent (`film_qc_engine.py:1729`, ASR gate `:1821`): "No." / "Go!" must
        take the dialogue path (audit row 4).
      - one word budget: chunker ~20 words (`preprod.py:450`) vs ingestor 26 (`script_ingestor.py:177`) vs compiler
