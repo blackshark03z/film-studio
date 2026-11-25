@@ -36,7 +36,7 @@ AP_KEYS = ("stills", "video", "needs", "wave_size", "max_attempts_per_shot", "ma
            "stills_spec_args", "video_spec_args", "run_id", "streaming", "variants", "variant_daily_cap", "breaker_n",
            "probe_interval_s", "probe_interval_max_s", "max_probes", "quota_probe_s", "max_quota_wait_s", "cleanup",
            "disk_margin_gb", "max_disk_wait_s", "reconcile_settle_s", "held_max_wait_s", "jobs_db", "broker_db")
-PLAN_OWN_KEYS = ("waves", "logs_dir", "resume", "qc_scope")
+PLAN_OWN_KEYS = ("waves", "logs_dir", "resume", "qc_scope", "qc_async")
 # what every autopilot round plan forces (R2: no in-runner resend, no canary split; every resend is an autopilot attempt)
 FORCED = {"kf_resend_max": 0, "outage_resend_max": 0, "qc_resend_max": 0, "outage_canary": False}
 RESTAGE_ACTIONS = ("restage_clean_character_still", "regenerate_start_still", "restage_start_still")
@@ -613,6 +613,8 @@ class Ctx:
                     self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
                 else:
                     self._retry_or_cap("video", sid, "NOT_REGISTERED")
+            elif row.get("qc_unverified"):   # THROUGHPUT_WP1 (Codex pre-1 H1): the report was never refreshed for this
+                self.set_status("video", sid, "FLAGGED", "QC_UNVERIFIED")   # wave: never MISSING -> retry (a new send)
             else:
                 status, reason, lines = shot_verdict(report, sid)
                 if no_ev and status != "PASS":   # a sibling's take passed = settled; anything else would resend
@@ -987,7 +989,8 @@ class Ctx:
 
     def _write_plan(self, cur: Mapping[str, Any]) -> None:
         plan = {**self.base, "waves": list(cur["initial"]) + list(self.st["fed_waves"]),
-                "logs_dir": str(self.D / f"round_{cur['round']}"), "resume": True, "qc_scope": "wave"}
+                "logs_dir": str(self.D / f"round_{cur['round']}"), "resume": True, "qc_scope": "wave",
+                "qc_async": True}   # THROUGHPUT_WP1 item 2: qc-audit / UI projection off the account path
         _write_json(Path(cur["plan"]), plan)
 
     def _followups(self) -> Tuple[List[Dict[str, Any]], str]:
