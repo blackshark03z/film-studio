@@ -1003,6 +1003,18 @@ def test_a_speech_verb_drops_the_rest_of_its_sentence_and_single_quotes_are_neve
     assert st["S4"]["characters"]["ANDRE"]["wet"]
 
 
+def test_a_sentence_that_is_a_single_quoted_line_is_speech_even_without_a_verb():
+    # Codex AP1 fix6c Medium: the exact input, outer quotes kept; an inner plural possessive does not close the line
+    shots = [shot(1, chars=("ANDRE",), action_summary="'The farmers' coats are soaked.'"),
+             shot(2, chars=("ANDRE",), opening_state="Andre stands still.",
+                  action_summary="'The farmers' coats are soaked at night.' Andre waits."),
+             shot(3, chars=("ANDRE",), action_summary="'Run!' Andre is soaked.")]
+    st = _each_alone(shots)
+    assert st["S1"]["characters"]["ANDRE"]["wet"] is None
+    assert st["S2"]["characters"]["ANDRE"]["wet"] is None and st["S2"]["time_of_day"] != "night"
+    assert st["S3"]["characters"]["ANDRE"]["wet"]
+
+
 def test_a_speaking_clause_drops_its_own_time_and_weather():
     # fixes-6 finding 6, accepted fail-safe: the whole clause with the speech verb goes, acted night/rain included.
     st = _each_alone([shot(1, chars=("ANDRE",), action_summary="At night Andre whispers under the falling rain.")])

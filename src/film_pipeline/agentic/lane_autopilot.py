@@ -1610,6 +1610,11 @@ def _take_lock(lock: Path, body: Mapping[str, Any]) -> Tuple[Optional[int], Opti
         info = _lock_info(lock)
         return None, {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": info.get("pid"), "run_id": info.get("run_id"),
                       "reason": "autopilot.lock is held by another process"}
+    legacy = _legacy_holder(fd)
+    if legacy is not None:   # an older runtime's O_EXCL lock: no OS lock, so its owner is judged here, fail-closed
+        _unlock(fd)
+        os.close(fd)
+        return None, legacy
     try:   # the note is information only: a failed write leaves the lock held and valid
         data = b"\n" + json.dumps(dict(body)).encode("utf-8")
         os.lseek(fd, 0, os.SEEK_SET)
@@ -1618,6 +1623,56 @@ def _take_lock(lock: Path, body: Mapping[str, Any]) -> Tuple[Optional[int], Opti
     except OSError:
         pass
     return fd, None
+
+
+def _legacy_holder(fd: int) -> Optional[Dict[str, Any]]:
+    """Read the whole lock file through the held ``fd`` before it is overwritten: None when it may be taken (empty, or
+    a note of this format: ``\n`` + JSON), else an AUTOPILOT_RUNNING refusal. A file starting with ``{`` is the
+    pre-OS-lock format (O_EXCL + pid JSON at byte 0, unlinked at exit, no OS lock held), so the OS lock alone does not
+    prove its writer gone: it is taken over only when it parses with a pid that is not alive; an unparseable, pid-less
+    or live one is refused, as is any other content. Codex AP1 fix6c High (rt -23 -> new runtime transition)."""
+    chunks: List[bytes] = []
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            chunks.append(b)
+    except OSError as exc:
+        return {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": None, "run_id": None,
+                "reason": f"autopilot.lock could not be read: {type(exc).__name__}"}
+    data = b"".join(chunks)
+    if not data or data[:1] == b"\n":
+        return None
+    doc: Any = None
+    if data[:1] == b"{":
+        try:
+            doc = json.loads(data.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            doc = None
+    pid = doc.get("pid") if isinstance(doc, dict) else None
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and not LR._pid_alive(pid):
+        return None
+    alive = isinstance(pid, int) and not isinstance(pid, bool)
+    return {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": pid if alive else None,
+            "run_id": doc.get("run_id") if isinstance(doc, dict) else None,
+            "reason": ("autopilot.lock is held by a live older-runtime autopilot" if alive else
+                       "autopilot.lock has unreadable or pid-less content (an older runtime may be writing it); "
+                       "remove the file only once no autopilot runs")}
+
+
+def _unlock(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
 
 
 def _drop_lock(fd: Optional[int]) -> None:
@@ -1629,15 +1684,7 @@ def _drop_lock(fd: Optional[int]) -> None:
             os.ftruncate(fd, 1)   # clear the note; byte 0 is ours until the unlock
         except OSError:
             pass
-        if os.name == "nt":
-            import msvcrt
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
+        _unlock(fd)
     finally:
         os.close(fd)
 

@@ -35,8 +35,9 @@ except ImportError:  # pragma: no cover - legacy flat import path
 VERSION = "take_chaining/1"
 # bump when the fact derivation changes: an accepted/sent shot whose continuity sentence an older derivation wrote is
 # re-derived (a derivation fix is a design change); an in-flight shot stays frozen (AP1: the tear/speech leak)
-DERIVATION = 4   # 3: single-quoted speech, speech-free time/weather, possessive bearer, "eyes" as a verb;
-                 # 4: a speech verb drops the rest of its sentence, "and" never moves the bearer, "eyes that"
+DERIVATION = 5   # 3: single-quoted speech, speech-free time/weather, possessive bearer, "eyes" as a verb;
+                 # 4: a speech verb drops the rest of its sentence, "and" never moves the bearer, "eyes that";
+                 # 5: a sentence that is a single-quoted line on its own is speech
 FLAG = "take_chaining_v1"
 MAX_CHAIN_DEPTH = 2  # shots per run including the root; world_rules.take_chaining_max_depth overrides (int >= 2)
 PAIRS_KEY = "take_chaining_pairs"  # "all" disables the action -> consequence pair filter
@@ -81,6 +82,9 @@ _SPEECH_RX = re.compile(r"\b(?:asks?|asked|asking|says?|said|saying|answers?|ans
 _QUOTED_RX = re.compile(r"\"[^\"]*\"|“[^”]*”")
 # a single quote that closes a spoken line: right after its end punctuation ("... soaked.'"), never inside a word
 _SINGLE_CLOSE_RX = re.compile(r"[.!?,]['’](?!\w)")
+# a whole sentence that opens on a single quote and closes on '. or .' is a spoken line with no speech verb
+# ("'The farmers' coats are soaked.'"); an inner apostrophe ("farmers' ") does not close it (Codex AP1 fix6c Medium)
+_SINGLE_LINE_RX = re.compile(r"(?:^|(?<=[.!?])|(?<=[.!?]['’\"”]))(\s*)['‘].*?(?:[.!?]['’]|['’][.!?])(?!\w)", re.S)
 # "eyes" followed by an object is the verb ("eyes the barn"), not a tear marker
 # (determiners only: "wet eyes that glisten" / "eyes it" read as a tear, fixes-6 M5)
 _EYE_OBJECT_RX = re.compile(r"(?:the|a|an|his|her|their|its|my|our|your|him|them)", re.I)
@@ -177,7 +181,9 @@ def _unspoken(text: str) -> str:
     a double quote (a double-quoted line closing on its own end punctuation ends the sentence too); a line opened by a
     single quote right after the verb runs to its closing quote (``_SINGLE_CLOSE_RX``), or to the end of the text.
     The verb itself is kept, so the clause split still drops the whole speaking clause (fail-safe, fixes-6 finding 6).
-    Double-quoted lines anywhere are dropped too. Codex AP1 fixes-6 M3."""
+    Double-quoted lines anywhere are dropped too, and so is a sentence that is a single-quoted line on its own
+    (``_SINGLE_LINE_RX``). Codex AP1 fixes-6 M3, fix6c Medium."""
+    text = _SINGLE_LINE_RX.sub(r"\1 . ", text)
     out: List[str] = []
     pos = 0
     while True:

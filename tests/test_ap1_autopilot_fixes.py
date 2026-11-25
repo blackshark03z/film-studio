@@ -640,6 +640,59 @@ def test_run_autopilot_is_refused_while_an_editor_holds_the_lock(tmp_path):
     assert lock.exists() and _lock_is_free(lock)
 
 
+# Codex AP1 fix6c High: an older runtime's lock (O_EXCL + pid JSON at byte 0, no OS lock) is judged before overwrite.
+def test_a_live_legacy_lock_refuses_requeue_approve_and_the_autopilot_and_is_left_intact(tmp_path):
+    import os
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    lock = w.film / "_autopilot" / "autopilot.lock"
+    legacy = json.dumps({"pid": os.getpid(), "run_id": "old"}).encode("utf-8")   # this test process: alive
+    lock.write_bytes(legacy)
+    before = w.state()
+    out, code = AP.requeue(w.spec_path, ["S1"])
+    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING" and out["pid"] == os.getpid() and out["run_id"] == "old"
+    out, code = AP.approve(w.spec_path, ["S1=x.png"], "why")
+    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING"
+    rounds = []
+    out, code = AP.run_autopilot(w.spec_path, run_round=lambda *a, **k: rounds.append(1) or ({}, 1))
+    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING" and rounds == []
+    assert w.state() == before and lock.read_bytes() == legacy
+
+
+def test_a_dead_legacy_lock_is_taken_over(tmp_path, monkeypatch):
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    lock = w.film / "_autopilot" / "autopilot.lock"
+    lock.write_bytes(json.dumps({"pid": 4242, "run_id": "old"}).encode("utf-8"))
+    monkeypatch.setattr(AP.LR, "_pid_alive", lambda pid: False)
+    out, code = AP.requeue(w.spec_path, ["S1"])
+    assert code == 0, out
+    assert lock.exists() and _lock_is_free(lock) and lock.read_bytes() == b"\n"
+
+
+@pytest.mark.parametrize("content", [b'{"pi', b'{"run_id": "old"}', b'{"pid": "4242"}', b"[4242]", b"\r\n{}"])
+def test_a_partial_pid_less_or_unknown_lock_is_refused_fail_closed(tmp_path, monkeypatch, content):
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    lock = w.film / "_autopilot" / "autopilot.lock"
+    lock.write_bytes(content)
+    monkeypatch.setattr(AP.LR, "_pid_alive", lambda pid: False)
+    before = w.state()
+    out, code = AP.requeue(w.spec_path, ["S1"])
+    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING", out
+    assert w.state() == before and lock.read_bytes() == content
+
+
+def test_an_empty_or_released_lock_file_is_taken(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    for content in (b"", b"\n"):
+        lock = tmp_path / "autopilot.lock"
+        lock.write_bytes(content)
+        fd, refused = AP._take_lock(lock, {"pid": 9})
+        assert refused is None and AP._lock_info(lock) == {"pid": 9}
+        AP._drop_lock(fd)
+
+
 def test_an_unreadable_state_on_the_re_read_under_the_lock_is_a_usage_error(tmp_path, monkeypatch):
     from film_pipeline.agentic import lane_autopilot as AP
     w = _requeue_world(tmp_path)
