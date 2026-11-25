@@ -95,6 +95,13 @@
   projects/farmer25_ap1 with autopilot + wave intake + take_chaining_v1 + ref_pack_v2 ON; report AP1_REPORT.md vs
   baselines 49 / 270. Fixes on branch claude/ap1-fixes, coordinator merges. Brief: side-session notes
   brief_ap1_farmer_sample.md.
+- 21:50 AP1 r1 found an autopilot defect: stills chunked at 6 > 4-slot batch limit, SPEC_FAILED burned all
+  attempts in seconds, 0 sends. Fixed 964a3f24 (chunks capped by SLOTS_MAX; spec refusal flags once, attempt refunded),
+  merged 491c1958, 364 tests pass; Codex out of credits, coordinator reviewed. Open risk: a transient SPEC_FAILED now
+  flags the item for the rest of the run. Runtime tag -17 built on 964a3f24; AP1 r2 running.
+- Disk: Owner OK to remove The Spare Jacket (EuTlZB7YCkY) data: black-drama-eutlzb7ycky (11 GB) and
+  eutlzb7ycky-part01-finishing (2.1 GB) deleted after copying 40 notes (.md/.txt) to
+  D:/_film_archive/spare_jacket_notes_20261125. D: 7.0 -> 20 GB. Keep D:/film-work/BLACK_PILOT_P0_20261120 (Owner record).
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
