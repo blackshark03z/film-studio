@@ -67,6 +67,13 @@
   - 1b6ddbe2: receipt drift. Held job dbe4532e8bf4 reconciled, 5 takes registered, acc_aecf92e2 ACTIVE again.
   - S1 interim Codex review is running; the coordinator merges that point before the next real run.
 - S2b (identity gate gaps): tests written, Codex running.
+- 19:30 S1 interim merged (9af06e82, through 465048c2). Codex interim2 APPROVED. 546 tests pass on main.
+  - Fixes: budget double count, receipt drift, cap fail-fast, reclassify citation.
+  - Wave-scoped intake (opt-in: --qc-scope wave).
+  - The `lane autopilot` command is on main but has open Highs F1-F3: DO NOT RUN until the final S1 merge.
+  - Open Mediums R2a/R2b/R3a are fixed in the autopilot round.
+  - S1 continues with the autopilot fixes, then wires take_chaining.chain_dependencies().
+  - S2b: Codex round 3 no High (3 P2 logged); commit after the full suite.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
