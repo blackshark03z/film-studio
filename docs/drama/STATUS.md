@@ -1,3 +1,15 @@
+# 2026-11-25 evening (latest) — speed + gap WPs running in parallel (Owner: speed up, parallel, find/fix gaps + bottlenecks)
+- Bottlenecks (farmer25 redo): lane overhead (Muse renders ~1-1.5 h of 6.7 h; intake 10-30 min/wave), ~5 h agent idle
+  between runs, video gate pass 23 %. Craft gaps R1-R4 in docs/muse/CRAFT_GAP_BACKLOG.md (6c627df1).
+- Running: gpt1min (Codex CLI image_gen stills + Muse video, 1-min film, adds char_refs A/B); WP-S1 lane throughput
+  (Opus: wall breakdown, wave-scoped intake, autopilot); WP-S2 reference pack v2 (Sonnet, flag ref_pack_v2 OFF);
+  take judge R3 (Codex task, worktree D:/film-work/_wt_takejudge, branch codex/take-judge, advisory only).
+- Briefs + shared invariants: D:/film-work/_codex/wp_speed_common.md, wp_s1_lane_throughput.md, wp_s2_ref_pack.md,
+  task_take_judge.md, brief_gpt1min.md; side gaps go to D:/film-work/_codex/GAPS_FOUND.md.
+- Deferred: R2 take chaining + continuity state (next slot; needs Muse start-frame capability check), 3C probe resumes
+  after the 17:30 usage reset. Constraints: weekly usage 70 % (resets 11-29), D: 6.3 GB (removed clean worktree
+  _merge_t1245). Next: review each branch diff + tests, Codex review, merge set, merge; then R2.
+
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
