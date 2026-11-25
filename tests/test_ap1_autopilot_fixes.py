@@ -182,3 +182,26 @@ def test_a_named_id_must_match_whole():
     r = "SPEC_FAILED KF_LEAD_FACE_WEAK: S610__dp_arrival1: small face"
     assert _named_ids(r, ["S610", "S610__dp_arrival1", "KF_S610"]) == {"S610__dp_arrival1"}
     assert _named_ids("SPEC_FAILED USAGE: a stills batch holds at most 4 slots", ["S1", "S2"]) == set()
+
+
+def test_the_first_frame_check_runs_after_an_in_flight_round_is_re_intaken(tmp_path, monkeypatch):
+    # coordinator review (Low): the start check ran before run_current, so a resume with an in-flight round stopped
+    # before re-intaking it. Now the in-flight wave is intaken first; only shots still PENDING are checked.
+    import pytest
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = World(tmp_path, streaming=True)
+    real_save, state = AP.Ctx.save, {"fed": 0}
+
+    def save(self):
+        real_save(self)
+        if self.st["fed_waves"] and not state["fed"]:
+            state["fed"] = 1
+            raise RuntimeError("crash")
+    monkeypatch.setattr(AP.Ctx, "save", save)
+    with pytest.raises(RuntimeError):
+        w.go()
+    monkeypatch.setattr(AP.Ctx, "save", real_save)
+    assert w.state()["current"] is not None
+    _set_first_frame(w, "V1", "")          # would fail the start check if it ran before the re-intake
+    out, code = w.go()
+    assert out["code"] == "DONE" and code == 0 and out["items"]["video"]["V1"] == "PASS"
