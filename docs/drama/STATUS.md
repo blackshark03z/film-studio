@@ -6,8 +6,12 @@
   take judge R3 (Codex task, worktree D:/film-work/_wt_takejudge, branch codex/take-judge, advisory only).
 - Briefs + shared invariants: D:/film-work/_codex/wp_speed_common.md, wp_s1_lane_throughput.md, wp_s2_ref_pack.md,
   task_take_judge.md, brief_gpt1min.md; side gaps go to D:/film-work/_codex/GAPS_FOUND.md.
-- Update: take judge committed 7ec2e123 on codex/take-judge (52 tests pass; ffmpeg 9 needs -fps_mode, not -vsync),
-  awaiting merge review. R2 started as WP-S3 (Opus, worktree, flag take_chaining_v1 OFF; brief
+- Take judge merged to main (7ec2e123; Codex MERGE, 1 Medium: parser ignores text outside the JSON fence; 52 tests
+  pass). External review adopted 2026-11-25: S2 tiers refs by shot count (>=6 full, 3-5 front+3/4, <=2 anchor; reverse
+  plate only for two-way exchanges); S3 chains from the kept trim-out frame, max_chain_depth 2; S1 autopilot frees
+  registered intermediates, auto-reconciles AMBIGUOUS, audits upload settle + T0 size; new WP-S4 windowed take
+  selection (measure first on farmer25 face REJECTs; brief D:/film-work/_codex/wp_s4_take_window.md); L/J split for risky
+  lines logged in GAPS_FOUND. Flow path unaffected: Flow + broker tests 489 passed, 1 skipped on main. R2 started as WP-S3 (Opus, worktree, flag take_chaining_v1 OFF; brief
   D:/film-work/_codex/wp_s3_chaining.md; exposes chain_dependencies() for S1, touches no S1/S2 files).
   Runtime -14 pruned (D: 7.4 GB). 3C probe resumed now on tag -15 (Owner: coordinator running = account switched,
   never wait for a usage reset; run at full capacity).
