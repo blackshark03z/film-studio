@@ -146,6 +146,12 @@
 - H2 design (AP1): "design changed" = current render_fingerprint differs from the last-send fingerprint in
   BATCHES_V2/*/render_fingerprints.json (farmer25_ap1 probe: 76/99 equal, the 23 different are exactly the redesigned
   ones); unchanged/unknown keeps attempts, at cap refuses CAP_REACHED; same cap on approve's STILL_* requeue.
+- AP1 fixes 6 merged (bb9165e0: b76374d9, 26b706f7) for the Codex AP1 batch: H1 in flight wins over re-derivation;
+  H2 requeue/approve reset attempts only when the render fingerprint differs from the newest
+  BATCHES_V2/*/render_fingerprints.json (unknown = unchanged; at cap requeue exits 3 CAP_REACHED, approve leaves the
+  shot FLAGGED); M3 quoted speech stripped; M4 bearer = nearest in-shot name before the fact; M5 tear guard 3 words
+  before / 2 after; M6 bare python via shutil.which; Lows: pid-less lock < 30 s = AUTOPILOT_RUNNING, unreadable
+  re-read = usage; KF_NOT_RUN names item reasons (NO_FACES). 9 targeted files 400 passed. Codex re-review running.
 - Owner 2026-11-25 ("Yes, after AP1"): InnoMuse wave I2 starts once AP1 finishes (plan
   docs/muse/INNOMUSE_ADOPTION_PLAN.md: read-only spike on one real session first; `__mss` RPC only as download
   fallback, never to send/cancel; `session_id` into the job-dir ledger after contract + intake parity update).
