@@ -60,7 +60,7 @@ try:
         SessionInvalidException,
     )
     from .core.keyframe_composer import KeyframeComposer
-    from .core import framing_gate, kf_face_check, kf_staging
+    from .core import director_wiring, framing_gate, kf_face_check, kf_staging
     from .core.design_check import WaveInFlightError
     from .core.lane_leases import LeaseRegistry
     from .core.master_assembler import MasterAssembler
@@ -85,7 +85,7 @@ except ImportError:
         SessionInvalidException,
     )
     from core.keyframe_composer import KeyframeComposer
-    from core import framing_gate, kf_face_check, kf_staging
+    from core import director_wiring, framing_gate, kf_face_check, kf_staging
     from core.design_check import WaveInFlightError
     from core.lane_leases import LeaseRegistry
     from core.master_assembler import MasterAssembler
@@ -424,9 +424,13 @@ def cmd_compile(args) -> int:
             cinematic_cutaways=bool(getattr(args, "cinematic_cutaways", False)),
             prompt_style=getattr(args, "prompt_style", "default") or "default",
             allow_wave_conflict=bool(getattr(args, "allow_wave_conflict", False)),
+            director_pass=getattr(args, "director_pass", None),
         )
     except WaveInFlightError as exc:
         print(f"[!] compile refused, nothing written: {exc}", file=sys.stderr)
+        return 1
+    except director_wiring.DirectorPassError as exc:
+        print(f"[!] compile refused, director pass failed: {exc}", file=sys.stderr)
         return 1
     print(f"[+] Đã biên dịch {manifest['total_shots']} shots -> {j_out}")
     print(f"    CSV: {c_out}")
@@ -761,6 +765,10 @@ def cmd_preflight(args) -> int:
     keyframe_gate, kf_errors = _keyframe_gate_errors(pdir, manifest)
     all_errors.extend(kf_errors)
 
+    # 3B: a pending or failed merge / director pass is an error, the pass's findings are warnings
+    dp_errors, dp_warnings = director_wiring.preflight_items(pdir, bible)
+    all_errors.extend(dp_errors)
+
     # T2: strict face is the default (film opt-out: story_bible face_gate.strict false; CLI flags win)
     strict_face = _strict_face_arg(args, bible)
     # the compiler drops lead_face_required: every shot check below reads it from the shot's beat
@@ -845,6 +853,7 @@ def cmd_preflight(args) -> int:
         "strict_face": strict_face,
         "framing_gate_warnings": framing_warnings,
         "framing_gate": {k: framing_summary.get(k) for k in ("lead", "counts", "skipped")},
+        **({"director_pass_warnings": dp_warnings} if dp_warnings else {}),
         "srt_gate": srt_gate,
         "keyframe_gate": keyframe_gate,
     }
@@ -863,6 +872,8 @@ def cmd_preflight(args) -> int:
         print(f"    [KF_STAGING_WARN] {w}")
     for w in framing_warnings[:8]:
         print(f"    [FRAMING_GATE_WARN] {w}")
+    for w in dp_warnings[:8]:
+        print(f"    [DIRECTOR_PASS_WARN] {w}")
     for w in face_warnings[:8]:
         print(f"    [KF_FACE_WARN] {w}")
     if face_summary.get("skipped") and face_summary.get("skipped") != "NO_LEAD":
@@ -2159,6 +2170,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Do not save the adapted SRT to <source srt folder>/final/ after compiling")
     p_comp.add_argument("--allow-wave-conflict", action="store_true",
                         help="Write the manifest even if it re-fingerprints a slot of a lane wave still in flight (D6)")
+    p_comp.add_argument("--director-pass", dest="director_pass", action=argparse.BooleanOptionalAction, default=None,
+                        help="Run the T5 director pass (fills + framing rebalance) into beats.directed.json before "
+                             "compiling; default: story_bible world_rules.director_pass, a missing key is OFF")
     p_comp.set_defaults(func=cmd_compile)
 
     p_pre = sub.add_parser("preprod", help="Fast pre-production: prepare LLM tasks, then finish to a rated manifest")

@@ -37,6 +37,8 @@ try:
     from .film_ledger_lock import film_ledger_lock
     from . import preprod_axis as axis_mod
     from . import kf_staging
+    from . import beat_merge, director_wiring
+    from .director_pass import TIGHTNESS as _TIGHTNESS, size_class
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import dialogue_budget
     from core.srt_diarizer import parse_srt
@@ -46,6 +48,8 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core.film_ledger_lock import film_ledger_lock
     from core import preprod_axis as axis_mod
     from core import kf_staging
+    from core import beat_merge, director_wiring
+    from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class
 
 
 SCHEMA_VERSION = "preprod/1"
@@ -1189,7 +1193,9 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
     bible_ans, _ = _load_answer(Path(man["bible"]["answer"]))
     bible = build_story_bible(bible_ans, man["source_path"])
     bible["world_rules"][ScreenplayCompiler.REQUEST_10S_KEY] = ScreenplayCompiler.request_10s_for_project(project_dir)
-    char = {c["id"]: c for c in bible["characters"]}
+    bible["world_rules"][ScreenplayCompiler.DIRECTOR_PASS_KEY] = ScreenplayCompiler.director_pass_for_project(project_dir)
+    beat_merge.carry_flag(project_dir, bible)
+    char ={c["id"]: c for c in bible["characters"]}
     stats: Dict[str, Any] = {"defaults": {}, "dialogue_splits": 0, "gaze_dropped": [], "staging_dropped": []}
 
     def bump(key: str) -> None:
@@ -1529,10 +1535,15 @@ def _source_beat_id(shot: Dict[str, Any]) -> str:
 
 
 def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: Dict[str, Dict[str, Any]],
-                bible: Dict[str, Any], cinematic_cutaways: bool) -> List[Dict[str, Any]]:
+                bible: Dict[str, Any], cinematic_cutaways: bool, allow_tighten: bool = True,
+                frozen: Any = ()) -> List[Dict[str, Any]]:
     """Rule restage of RED beats (option 1/4 of generability.md): frame the hands and the prop out, carry the
     action by off-screen sound, keep the face. A `source_action` becomes a `state_insert` (cutaways on and a
-    ledger state exists) or `omit`. The original design is kept in `restage_from`. Returns the change log."""
+    ledger state exists) or `omit`. The original design is kept in `restage_from`. Returns the change log.
+
+    `allow_tighten=False` (opt-in projects, Owner rule: never tighten a framing): the face restage keeps a framing that
+    is already looser than a Medium Close-up and only moves the hands and the prop out of view.
+    `frozen` = beat ids with an approved still or take: they are never restaged (an approved shot is not rewritten)."""
     by_id = {b["beat_id"]: b for b in beats}
     char_by_name = {c["name"]: c for c in bible.get("characters", [])}
     char_by_id = {c["id"]: c for c in bible.get("characters", [])}
@@ -1545,10 +1556,10 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
             continue
         bid = _source_beat_id(shot)
         b = by_id.get(bid)
-        if not b or bid in done:
+        if not b or bid in done or bid in frozen:
             continue
         done.add(bid)
-        fams = sorted({x["family"] for x in r["reasons"] if x["level"] == "RED"})
+        fams =sorted({x["family"] for x in r["reasons"] if x["level"] == "RED"})
         before = {k: b.get(k) for k in ("action_summary", "opening_state", "framing", "staging")}
         st = b.get("staging") or {}
         if st.get("kind") == "source_action":
@@ -1583,6 +1594,13 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
                                       f"closed, eyes looking {side}.")
                 b.pop("staging", None)
                 choice = "widen to the whole figure (body-part-only frame is RED)"
+            elif cid and not allow_tighten and _TIGHTNESS[size_class(b.get("framing"))] < _TIGHTNESS["MCU"]:
+                b["action_summary"] = (
+                    f"{name}'s face carries the moment; the hands and {obj} stay out of view, the action heard only "
+                    f"as a soft off-screen sound. {name} looks {side}, breathing once.")
+                b["opening_state"] = (f"{name} in frame, hands out of view, eyes looking {side}, mouth closed.")
+                b.pop("staging", None)
+                choice = "frame-out kept at the beat's own size (hands and prop out of view, off-screen sound)"
             elif cid:
                 b["framing"] = "Medium Close-up"
                 b["action_summary"] = (
@@ -1594,7 +1612,8 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
                 choice = "frame-out (face, hands and prop below frame, off-screen sound)"
             else:
                 loc = b.get("location") or "the set"
-                b["framing"] = "Wide Shot"
+                if allow_tighten or _TIGHTNESS[size_class(b.get("framing"))] > _TIGHTNESS[size_class("Wide Shot")]:
+                    b["framing"] = "Wide Shot"           # (a looser framing is kept when tightening is not allowed)
                 b["action_summary"] = (f"The empty set of {loc} holds still; the action is heard off-screen "
                                        f"only, no hands and no moving object in frame.")
                 b["opening_state"] = "Empty set, nothing moving, no hands in frame."
@@ -1708,6 +1727,43 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
     phases["merge"] = round(time.perf_counter() - t, 3)
     report["merge"] = mstats
 
+    # 3B: opt-in beat consolidation (world_rules.beat_merge_v2 + muse_request_10s), before the coverage check so the
+    # check sees the merged list. Any failure is an error here and in preflight, never a silent fallback.
+    if beat_merge.enabled(bible):
+        t = time.perf_counter()
+        try:
+            frozen = director_wiring.frozen_beat_ids(project_dir, beats)
+            merge_rep = None
+            if frozen and _previously_merged(project_dir):
+                # approved shots exist on a merged list: a new merge would renumber or re-cut them, so the existing
+                # merged beats.json is resumed as it is (and its merge report is left alone)
+                existing = director_wiring._read_json(project_dir / "beats.json")
+                existing = existing.get("beats") if isinstance(existing, dict) else existing
+                if not isinstance(existing, list) or not existing:
+                    raise director_wiring.DirectorPassError(
+                        "stills or takes exist and the project was merged before, but beats.json cannot be resumed")
+                beats = existing
+                # reconcile the report from the resumed list so preflight sees a valid one (never a stale error / gap)
+                merge_rep = beat_merge.reconcile_report(
+                    beats, director_wiring._read_json(project_dir / beat_merge.REPORT_NAME))
+                beat_merge.write_report(project_dir, merge_rep)
+                report["beat_merge"] = {"state": "resumed", "beats_after": len(beats),
+                                        **{k: merge_rep[k] for k in ("beats_before", "merges_by_type", "refusals")}}
+            else:
+                beats, merge_rep = beat_merge.merge_beats(beats, bible, frozen_beat_ids=frozen, audio_mode=audio_mode)
+                beat_merge.write_report(project_dir, merge_rep)
+        except Exception as exc:  # noqa: BLE001
+            report["error"] = f"beat merge failed: {exc}"
+            report["beat_merge"] = {"error": str(exc)}
+            (project_dir / beat_merge.REPORT_NAME).write_text(
+                json.dumps({"schema_version": beat_merge.SCHEMA_VERSION, "error": str(exc)}, indent=2), encoding="utf-8")
+            return save(5)
+        if merge_rep is not None:
+            report["beat_merge"] = {k: merge_rep[k] for k in ("beats_before", "beats_after", "merges_by_type", "refusals")}
+            if merge_rep.get("state"):
+                report["beat_merge"]["state"] = merge_rep["state"]
+        phases["beat_merge"] = round(time.perf_counter() - t, 3)
+
     cov = coverage_check(segments, beats)
     report["coverage"] = cov
     if not cov["passed"]:
@@ -1731,10 +1787,47 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         man["written"]["beats.json"] = _sha256(beats_path)
         _write_json(_manifest_path(project_dir), man)
 
+    # 3B: the directed candidate is built ONCE here (never re-run by a recompile, never read back from a stale file); the
+    # restage loop works on it and beats.directed.json is written once from the final list.
+    dp_on = director_wiring.enabled(bible)
+    work: List[Dict[str, Any]] = beats
+    pass_report: Optional[Dict[str, Any]] = None
+    resumed = False
+    dp_frozen: Dict[str, str] = {}
+    if dp_on:
+        t = time.perf_counter()
+        dp_frozen = director_wiring.frozen_beat_ids(project_dir, beats)
+        directed, dstate = director_wiring.read_directed(project_dir, beats)
+        old = director_wiring._read_json(project_dir / director_wiring.REPORT_NAME)
+        sha = director_wiring.beats_sha256(beats)
+        if directed is not None and isinstance(old, dict) and not old.get("error") and old.get("source_sha256") == sha:
+            # a rerun on an unchanged source whose report is valid for the saved file: the directed list is
+            # authoritative (frozen beats and fills come from it verbatim, nothing is re-directed); a changed restage
+            # may still rewrite it below. A missing / failed / mismatched report is never resumed over (it would leave
+            # a preflight blocker behind): the pass is rebuilt with the frozen beats and fills kept verbatim.
+            resumed = True
+            work = directed
+            pass_report = {**old, "source_sha256": sha}
+            report["director_pass"] = {"state": "resumed", "beats": len(work)}
+        else:
+            try:
+                pass_report = director_wiring.direct(bible, beats, dp_frozen,
+                                                     director_wiring.previous_directed(project_dir))
+            except director_wiring.DirectorPassError as exc:
+                report["error"] = str(exc)
+                report["director_pass"] = {"error": str(exc)}
+                director_wiring.write_error(project_dir, str(exc), director_wiring.beats_sha256(beats))
+                return save(5)
+            work = pass_report["beats"]
+            report["director_pass"] = {"added": len(pass_report["added"]), "adjusted": len(pass_report["adjusted"]),
+                                       "findings_after": len(pass_report["findings_after"])}
+        phases["director_pass"] = round(time.perf_counter() - t, 3)
+
     def compile_once() -> Dict[str, Any]:
         _, _, m = ScreenplayCompiler.compile_project_dir(
             project_dir, story_bible_path=bible_path, beats_path=beats_path, audio_mode=audio_mode,
-            strict_bible=True, cinematic_cutaways=cinematic_cutaways)
+            strict_bible=True, cinematic_cutaways=cinematic_cutaways,
+            beats=work if dp_on else None)
         return m
 
     write_inputs()
@@ -1759,7 +1852,9 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         if not any(r["level"] == "RED" for r in ratings.values()):
             break
         t = time.perf_counter()
-        changes = restage_red(beats, manifest, ratings, bible, cinematic_cutaways)
+        changes = restage_red(work, manifest, ratings, bible, cinematic_cutaways,
+                              allow_tighten=not (dp_on or bible["world_rules"].get(ScreenplayCompiler.REQUEST_10S_KEY)),
+                              frozen=dp_frozen)
         t_restage += time.perf_counter() - t
         if not changes:
             break
@@ -1771,6 +1866,8 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         t_recompile += time.perf_counter() - t
     phases["restage"] = round(t_restage, 3)
     phases["recompile_rate"] = round(t_recompile, 3)
+    if dp_on and pass_report is not None and (not resumed or restage_log):
+        director_wiring.write_directed(project_dir, work, pass_report)
 
     for s in manifest["shots"]:
         s["generability"] = ratings[s["shot_id"]]
@@ -1779,7 +1876,7 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
     text = json.dumps(manifest, indent=2, ensure_ascii=False)
     with film_ledger_lock(project_dir):
         manifest_path.write_text(text, encoding="utf-8")
-    _write_review_md(project_dir / "generability_review.md", manifest, ratings, {b["beat_id"]: b for b in beats})
+    _write_review_md(project_dir / "generability_review.md", manifest, ratings, {b["beat_id"]: b for b in work})
 
     chars_in_beats = {c for b in beats for c in b.get("characters_present") or []}
     report.update({
@@ -1810,6 +1907,16 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
                     "treatment": str(project_dir / "treatment.md")},
     })
     return save(0)
+
+
+def _previously_merged(project_dir: Path) -> bool:
+    """True when the project's current beats.json already holds a merged beat (a rerun must not re-cut it)."""
+    try:
+        data = json.loads((project_dir / "beats.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    beats = data.get("beats") if isinstance(data, dict) else data
+    return any(isinstance(b, dict) and b.get("merged_from") for b in beats or [])
 
 
 def _count_levels(ratings: Dict[str, Dict[str, Any]]) -> Dict[str, int]:

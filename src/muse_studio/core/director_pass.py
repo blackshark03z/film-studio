@@ -146,6 +146,18 @@ def _is_role_name(name: str) -> bool:
 
 # --------------------------------------------------------------------------------------------- config / model
 
+LEGACY_FILL_TRIM_S: Dict[str, float] = {
+    "establish": 4.0, "time": 4.0, "movement": 4.5, "arrival": 4.0, "chain_step": 3.0,
+    "listener": 3.0, "onlooker": 3.0, "prop_insert": 2.5,
+}
+REQUEST_10S_FILL_TRIM_S: Dict[str, float] = {
+    "establish": 6.0, "time": 5.0, "movement": 7.0, "arrival": 6.0, "chain_step": 4.0,
+    "listener": 3.5, "onlooker": 3.5, "prop_insert": 3.0,
+}
+# fill classes that the compiler treats as a short use of the 10 s clip (reaction / insert cutaways, close framing)
+SHORT_USE_FILLS = frozenset({"listener", "onlooker", "prop_insert"})
+
+
 @dataclass
 class DirectorPassConfig:
     max_fill_ratio: float = 0.25          # hard cap of added shots vs source beats
@@ -162,10 +174,17 @@ class DirectorPassConfig:
     mark_lead_face: bool = True
     use_drafter: bool = False             # LLM step for chain gaps a rule cannot fill
     frozen_beat_ids: frozenset = frozenset()   # beats with approved stills: never re-framed
-    fill_trim_s: Dict[str, float] = field(default_factory=lambda: {
-        "establish": 4.0, "time": 4.0, "movement": 4.5, "arrival": 4.0, "chain_step": 3.0,
-        "listener": 3.0, "onlooker": 3.0, "prop_insert": 2.5,
-    })
+    fill_trim_s: Dict[str, float] = field(default_factory=lambda: dict(LEGACY_FILL_TRIM_S))
+    # opt-in project (`world_rules.muse_request_10s`): a fill requests the 10 s clip like every shot and keeps its
+    # configured trim (no 4.5 clamp); the legacy 5 s fill is unchanged for every other project
+    request_10s: bool = False
+
+    @classmethod
+    def for_request_10s(cls, **overrides: Any) -> "DirectorPassConfig":
+        """Config of a 10 s-request project: longer fill trims, 10 s fill requests."""
+        kw: Dict[str, Any] = {"request_10s": True, "fill_trim_s": dict(REQUEST_10S_FILL_TRIM_S)}
+        kw.update(overrides)
+        return cls(**kw)
 
 
 FILL_PRIORITY = ("time", "establish", "chain_step", "movement", "arrival", "listener", "onlooker", "prop_insert")
@@ -202,6 +221,51 @@ def _is_silent(b: Dict[str, Any]) -> bool:
 
 def _scene_key(b: Dict[str, Any]) -> str:
     return _t(b.get("scene_id")) or _t(b.get("location")) or "SCENE"
+
+
+def _contract(b: Dict[str, Any]) -> Dict[str, Any]:
+    """The interaction contract as a dict. P0-style beats carry a dict; preproduction writes a STRING (and the
+    addressee / listener_anchor / listener_side at beat level): the string form yields no keys here."""
+    return b.get("contract") if isinstance(b.get("contract"), dict) else {}
+
+
+def _addressee(b: Dict[str, Any]) -> Optional[str]:
+    value = _contract(b).get("addressee")
+    value = value if isinstance(value, str) and value else b.get("addressee")
+    return value if isinstance(value, str) and value else None
+
+
+def _listener_anchor(b: Dict[str, Any]) -> Dict[str, Any]:
+    """{mode, character, side} from a dict contract or from the beat-level string fields."""
+    anchor = _contract(b).get("listener_anchor")
+    if isinstance(anchor, dict):
+        return anchor
+    mode = anchor if isinstance(anchor, str) and anchor else b.get("listener_anchor")
+    side = _SIDE_WORD.search(str(b.get("listener_side") or ""))
+    out: Dict[str, Any] = {}
+    if isinstance(mode, str) and mode:
+        out["mode"] = mode
+    if side:
+        out["side"] = side.group(1).lower()
+    addressee = _addressee(b)
+    if out.get("side") and addressee:
+        out["character"] = addressee
+    return out
+
+
+_SIDE_WORD = re.compile(r"\b(left|right)\b", re.I)
+
+
+def _contract_mode(b: Dict[str, Any]) -> str:
+    """How the line reaches the listener (phone / video / voice / off-screen), from either contract form."""
+    contract = b.get("contract")
+    if isinstance(contract, dict):
+        return str(contract.get("mode") or "").lower()
+    parts = [str(b.get("addressee") or "")]
+    if isinstance(contract, str):   # "Speaker -> Listener; <mode>; listener ANCHOR side; gaze ...; props ..."
+        parts += [p for p in contract.split(";")[1:]
+                  if not re.match(r"\s*(?:listener|gaze|props)\b", p, re.I)]
+    return " ".join(parts).lower()
 
 
 class _Cast:
@@ -349,9 +413,8 @@ def _peak_score(b: Dict[str, Any], is_last: bool) -> int:
 
 
 def _listener_of(b: Dict[str, Any], cast: _Cast) -> Optional[str]:
-    contract = b.get("contract") if isinstance(b.get("contract"), dict) else {}
     speaker = cast.resolve(_t(b.get("speaker")))
-    addressee = contract.get("addressee")
+    addressee = _addressee(b)
     present = [c for c in b.get("characters_present") or [] if c != speaker]
     if isinstance(addressee, str) and addressee in present:
         return addressee
@@ -518,8 +581,7 @@ def _sides(b: Dict[str, Any], cast: _Cast) -> Dict[str, str]:
                 if re.search(r"\b(?:look\w*|gaz\w*|eyes|toward|towards|reach\w*|points?|arm|hand)\b", between, re.I):
                     continue   # a gaze or a reach toward a side, not where the character stands
                 sides[last[1]] = m.group(2).lower()
-    contract = b.get("contract") if isinstance(b.get("contract"), dict) else {}
-    anchor = contract.get("listener_anchor") if isinstance(contract.get("listener_anchor"), dict) else {}
+    anchor = _listener_anchor(b)
     if anchor.get("character") and str(anchor.get("side", "")).lower() in ("left", "right"):
         sides.setdefault(anchor["character"], str(anchor["side"]).lower())
     return sides
@@ -583,7 +645,7 @@ def _runs_by_scene(beats) -> List[Tuple[int, int]]:
     out = []
     start = 0
     for i in range(1, len(beats) + 1):
-        if i == len(beats) or _scene_key(beats[i]).split("_")[0] != _scene_key(beats[start]).split("_")[0]:
+        if i == len(beats) or _scene_key(beats[i]) != _scene_key(beats[start]):
             if beats:
                 out.append((start, i))
             start = i
@@ -692,14 +754,23 @@ def run_director_pass(
 
 # ----------------------------------------------------------------------------------- framing adjustments
 
-def _set_framing(b: Dict[str, Any], framing: str, reason: str, rows: List[Dict[str, Any]]) -> None:
+# Tightness of a size class (higher = closer). The pass may only move a beat to a LOOSER (or equal) class: Owner rule,
+# never tighten a framing.
+TIGHTNESS = {"EWS": 0, "WS": 1, "MWS": 2, "TWO": 3, "OTS": 3, "INSERT": 3, "MS": 4, "UNKNOWN": 4,
+             "MCU": 5, "CU": 6, "ECU": 7}
+
+
+def _set_framing(b: Dict[str, Any], framing: str, reason: str, rows: List[Dict[str, Any]]) -> bool:
     old = b.get("framing")
+    if TIGHTNESS.get(size_class(framing), 4) > TIGHTNESS.get(size_class(old), 4):
+        return False   # never tighten
     b["framing"] = framing
     if framing in FRAMING_LENS:
         b["lens_mm"] = FRAMING_LENS[framing]
     b.setdefault("director_pass", {}).setdefault("adjusted", []).append(
         {"field": "framing", "before": old, "after": framing, "reason": reason})
     rows.append({"beat_id": b.get("beat_id"), "field": "framing", "before": old, "after": framing, "reason": reason})
+    return True
 
 
 def _can_touch(b: Dict[str, Any], cfg: DirectorPassConfig) -> bool:
@@ -717,8 +788,7 @@ def _same_setup(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
 def _loosen(beats: List[Dict[str, Any]], i: int) -> Optional[str]:
     """A looser framing for beat i that does not repeat a neighbour's framing on the same person."""
     b = beats[i]
-    contract = b.get("contract") if isinstance(b.get("contract"), dict) else {}
-    anchor = contract.get("listener_anchor") if isinstance(contract.get("listener_anchor"), dict) else {}
+    anchor = _listener_anchor(b)
     options = ["Medium Shot", "Medium Wide Shot"]
     if _is_dialogue(b) and anchor.get("mode") == "OTS_FOREGROUND":
         options.insert(0, "Over-the-shoulder Medium Shot")
@@ -823,13 +893,22 @@ def _base_fill(anchor: Dict[str, Any], cls: str, n: int, cfg: DirectorPassConfig
         "source_start_s": t0, "source_end_s": t0,
         "source_reference": "director_pass gap-fill (no source line)",
         "generability": {"level": generability[0], "reason": generability[1]},
-        # explicit short use (the compiler still requests a 10 s clip): T1 `long_shots` would otherwise read a bare short
-        # trim as a legacy default (trim <= 4.5)
-        "duration_s": 5, "target_trim_duration_s": min(float(cfg.fill_trim_s.get(cls, 3.5)), 4.5),
         "lead_face_required": lead_face,
         "director_pass": {"inserted": True, "class": cls, "anchor_beat_id": anchor.get("beat_id"),
                           "reason": reason, "story_event": False, "new_dialogue": False},
     })
+    trim = float(cfg.fill_trim_s.get(cls, 3.5))
+    if cfg.request_10s:
+        # opt-in project: every shot requests 10 s and the used window is the configured trim (no 4.5 clamp). A
+        # listener / onlooker / prop insert is a short use by role, so it carries no authored duration (a `duration_s: 10`
+        # on it would raise BEAT_DURATION_CLAMPED); the others are long uses of the 10 s clip.
+        beat["target_trim_duration_s"] = trim
+        if cls not in SHORT_USE_FILLS:
+            beat["duration_s"] = 10
+    else:
+        # explicit short use (the compiler still requests a 10 s clip): T1 `long_shots` would otherwise read a bare short
+        # trim as a legacy default (trim <= 4.5)
+        beat["duration_s"], beat["target_trim_duration_s"] = 5, min(trim, 4.5)
     if cls == "establish" or cls == "time":
         beat["shot_role"] = "establishing"
     elif cls == "listener":
@@ -878,7 +957,7 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
                 and not _time_cue(first):
             last_prev = beats[prev[1] - 1]
             shared = [c for c in first.get("characters_present") or [] if c in (last_prev.get("characters_present") or [])]
-            same_scene = _scene_key(first).split("_")[0] == _scene_key(last_prev).split("_")[0]
+            same_scene = _scene_key(first) == _scene_key(last_prev)   # the FULL scene id, never a prefix
             new_place_line = _NEW_PLACE_LINE.match(_t(first.get("action_summary")))
             if shared and same_scene and not new_place_line \
                     and not _ARRIVE.search(_t(first.get("action_summary"))) \
@@ -935,7 +1014,7 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
                     continue
                 if _ARRIVE.search(_t(b.get("action_summary"))):
                     continue   # the beat already shows the arrival
-                mode = str((b.get("contract") or {}).get("mode") or "").lower()
+                mode = _contract_mode(b)
                 if re.search(r"phone|remote|voice|video|\bPA\b|called|off-screen", mode, re.I):
                     continue   # heard from elsewhere, not walking in
                 add("arrival", i, b, f"{cast.name(cid)} appears mid-scene without being shown arriving",

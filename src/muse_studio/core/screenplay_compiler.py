@@ -172,6 +172,21 @@ class ScreenplayCompiler:
     LONG_SILENT_TRIM_S = 8.0
     LONG_TRIM_OVERRIDE_MIN_S = 6.5    # long_shots default: a beat trim below this is a legacy 2-5 s trim, not an override
 
+    # A dialogue beat of an opt-in project may carry business BEFORE the line (`pre_action` + `pre_action_s`, written by
+    # beat_merge v2): speech then starts at SPEECH_START_S + pre_action_s and the business fills the pre-speech window.
+    PRE_ACTION_MAX_S = 6.0
+
+    @classmethod
+    def pre_action_plan(cls, beat: Dict[str, Any], request_10s: bool) -> Tuple[float, str]:
+        """(pre_action_s, pre_action text) of a dialogue beat, (0.0, "") when absent, not opt-in or invalid."""
+        if not request_10s or not beat.get("dialogue"):
+            return 0.0, ""
+        secs, text = beat.get("pre_action_s"), beat.get("pre_action")
+        if (isinstance(secs, bool) or not isinstance(secs, (int, float)) or not 0 < float(secs) <= cls.PRE_ACTION_MAX_S
+                or not isinstance(text, str) or not text.strip()):
+            return 0.0, ""
+        return float(secs), " ".join(text.split())
+
     @classmethod
     def request_10s_for_project(cls, project_dir: Path) -> bool:
         """`world_rules.muse_request_10s` to write into a bible that is being (re)generated for `project_dir`: True for a
@@ -182,6 +197,20 @@ class ScreenplayCompiler:
         except (OSError, ValueError):
             return True
         return bool(((old or {}).get("world_rules") or {}).get(cls.REQUEST_10S_KEY)) if isinstance(old, dict) else False
+
+    # `world_rules.director_pass`: run the director pass (fills + framing rebalance) before the first compile. Written True
+    # into the bible of a NEW project at the same places as REQUEST_10S_KEY; a project without the key keeps no pass.
+    DIRECTOR_PASS_KEY = "director_pass"
+
+    @classmethod
+    def director_pass_for_project(cls, project_dir: Path) -> bool:
+        """`world_rules.director_pass` to write into a bible being (re)generated for `project_dir`: True for a new
+        project, the existing bible's own value (missing key = False) otherwise."""
+        try:
+            old = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return True
+        return bool(((old or {}).get("world_rules") or {}).get(cls.DIRECTOR_PASS_KEY)) if isinstance(old, dict) else False
 
     @classmethod
     def beat_duration_issues(cls, beat: Dict[str, Any]) -> List[str]:
@@ -749,6 +778,7 @@ class ScreenplayCompiler:
             is_multi = cls._is_multi_person_shot(framing, chars_present)
             dialogue = b.get("dialogue")
             narration = b.get("narration")
+            pre_s, pre_text = cls.pre_action_plan(b, request_10s)
             action_raw = b.get("action_summary") or "Character maintains composed presence in the scene."
             action_safe = action_raw if source_action else cls.sanitize_hand_action(action_raw)
             subtext_note = (b.get("subtext") or b.get("acting_note") or "").strip()
@@ -764,7 +794,7 @@ class ScreenplayCompiler:
                     "The hovering hand lowers and the fingertips gently rest on ",
                     1,
                 )
-            combined_beat_text = f"{action_safe} {dialogue or ''} {narration or ''}"
+            combined_beat_text = f"{action_safe} {dialogue or ''} {narration or ''}" + (f" {pre_text}" if pre_text else "")
             prop_notes, prop_tag = cls._match_props(
                 chapter_id=chapter_id,
                 combined_text=combined_beat_text,
@@ -828,6 +858,8 @@ class ScreenplayCompiler:
             opening_hands_hidden = bool(opening_state and cls.HANDS_HIDDEN_RE.search(opening_state))
             opening_for_hands = "" if opening_hands_hidden else opening_state
             combined_for_hands = f"{action_safe} {prop_notes} {opening_for_hands}".lower()
+            if pre_text:
+                combined_for_hands += f" {pre_text.lower()}"
             # Word-start match: "hands"/"holding" count, a name like "Chandler" does not.
             needs_hand_guard = any(re.search(rf"\b{k}", combined_for_hands) for k in cls.HAND_KEYWORDS)
             hand_clause = cls.HAND_GUARD if needs_hand_guard else "Hands stay naturally out of frame or relaxed at sides."
@@ -849,8 +881,26 @@ class ScreenplayCompiler:
             if dialogue:
                 shot_duration_s = 10.0
                 target_trim_s = None
-                dialogue_timing = cls.estimate_dialogue_timing(dialogue, shot_duration_s)
+                speech_start = cls.SPEECH_START_S
+                if pre_s:
+                    # business before the line: the speech window moves right by the business length and the clip left
+                    # for the line shrinks by it (capacity = clip - pre - start - tail)
+                    dialogue_timing = cls.estimate_dialogue_timing(dialogue, shot_duration_s - pre_s)
+                    speech_start = round(cls.SPEECH_START_S + pre_s, 2)
+                    dialogue_timing["speech_window_s"] = [speech_start, round(dialogue_timing["speech_window_s"][1] + pre_s, 1)]
+                    dialogue_timing["pre_action_s"] = pre_s
+                else:
+                    dialogue_timing = cls.estimate_dialogue_timing(dialogue, shot_duration_s)
                 speech_end = dialogue_timing["speech_window_s"][1]
+                if pre_s:
+                    pre_window = (
+                        f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouth closed, natural breath, "
+                        f"clear view of lips by the end of this window, {locked_gaze}. "
+                    )
+                else:
+                    pre_window = (
+                        f"[0-0.5s] Subtle pre-speech listening reaction and natural breath, clear view of lips, {locked_gaze}. "
+                    )
                 shot_audio_mode = "NATIVE_DIALOGUE"
                 voiceover_text = None
                 cast_clause = (
@@ -892,8 +942,8 @@ class ScreenplayCompiler:
                     f"Visual style: {visual_style}. {cinema_extra_str} "
                     f"Setting ({loc_name}): {loc_desc}. {set_facts_str} "
                     f"{subject_block} {prop_notes} "
-                    f"[0-0.5s] Subtle pre-speech listening reaction and natural breath, clear view of lips, {locked_gaze}. "
-                    f"[0.5-{speech_end:g}s] Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim: \"{dialogue}\" "
+                    f"{pre_window}"
+                    f"[{speech_start:g}-{speech_end:g}s] Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim: \"{dialogue}\" "
                     f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
                     f"[{speech_end:g}-{shot_duration_s:g}s] Mouth closes cleanly and lingering gaze holds quiet emotional weight. "
                     f"No further words from anyone after the line. "
@@ -907,8 +957,8 @@ class ScreenplayCompiler:
                         "Characters": f"{subject_block} {prop_notes} {cast_clause}",
                         "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
                         "Timeline": (
-                            f"[0-0.5s] Subtle pre-speech listening reaction and natural breath, clear view of lips, {locked_gaze}. "
-                            f"[0.5-{speech_end:g}s] Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim: \"{dialogue}\" "
+                            f"{pre_window}"
+                            f"[{speech_start:g}-{speech_end:g}s] Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim: \"{dialogue}\" "
                             f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
                             f"[{speech_end:g}-{shot_duration_s:g}s] Mouth closes cleanly and lingering gaze holds quiet emotional weight. "
                             f"No further words from anyone after the line."
@@ -1193,6 +1243,8 @@ class ScreenplayCompiler:
                 shots[-1]["staging"] = stage
             if dialogue_timing:
                 shots[-1]["dialogue_timing"] = dialogue_timing
+            if pre_s:
+                shots[-1]["pre_action_s"] = pre_s
             if prop_state_carried:
                 shots[-1]["prop_state_carried"] = prop_state_carried
             if rekey:
@@ -1232,6 +1284,14 @@ class ScreenplayCompiler:
             f"BEAT_DURATION_INVALID ({b.get('beat_id') or b.get('shot_id') or i}): {issue}; default used"
             for i, b in enumerate(authored_beats, start=1) if isinstance(b, dict) and (long_shots or "duration_s" in b)
             for issue in cls.beat_duration_issues(b)
+        )
+        coverage_warnings.extend(
+            f"PRE_ACTION_IGNORED ({b.get('beat_id') or b.get('shot_id') or i}): pre_action / pre_action_s need a dialogue "
+            f"beat in a project that requests 10 s clips, pre_action_s in (0, {cls.PRE_ACTION_MAX_S:g}] and a text; "
+            f"the business is not in the prompt"
+            for i, b in enumerate(authored_beats, start=1)
+            if isinstance(b, dict) and ("pre_action" in b or "pre_action_s" in b)
+            and not cls.pre_action_plan(b, request_10s)[1]
         )
         by_shot = {s["shot_id"]: s for s in shots}
         if request_10s:   # QC: the kept window of a short use is cut from a 10 s take (min_duration_for_shot)
@@ -1405,17 +1465,24 @@ class ScreenplayCompiler:
         allow_wave_conflict: bool = False,
         long_shots: Optional[bool] = None,
         request_10s: Optional[bool] = None,
+        beats: Optional[List[Dict[str, Any]]] = None,
+        director_pass: Optional[bool] = None,
     ) -> Tuple[Path, Path, Dict[str, Any]]:
         """Biên dịch từ thư mục dự án, lưu `shots_manifest.json` và `shots_manifest.csv`.
+
+        `director_pass`: None reads `world_rules.director_pass` (missing = OFF), True/False override it. When on, the
+        compile uses the directed beats (`beats.directed.json` when fresh, else the pass runs once; see director_wiring).
+        `beats`: an already final beat list (preprod `finish` compiles its directed candidate): used as is, nothing is
+        read from the beats files and the pass is never run; the director-pass lead-face copy still follows the flag.
 
         D6 design lock: raises `WaveInFlightError` (nothing written) when the new manifest would re-fingerprint a slot of
         a lane wave that is still outstanding, unless `allow_wave_conflict`."""
         project_dir = Path(project_dir)
         sb_path = story_bible_path or (project_dir / "story_bible.json")
         canonical_beats = project_dir / "beats.json"
-        if not beats_path and canonical_beats.is_file():
+        if beats is None and not beats_path and canonical_beats.is_file():
             beats_path = canonical_beats
-        if not beats_path:
+        if beats is None and not beats_path:
             candidates = sorted(project_dir.glob("*beats*.json"))
             chosen = None
             for cand in candidates:
@@ -1431,8 +1498,16 @@ class ScreenplayCompiler:
             beats_path = chosen
 
         bible = json.loads(Path(sb_path).read_text(encoding="utf-8"))
-        raw_beats = json.loads(Path(beats_path).read_text(encoding="utf-8"))
-        beats = raw_beats if isinstance(raw_beats, list) else raw_beats.get("beats", [])
+        try:  # local import: director_wiring imports this module
+            from . import director_wiring
+        except ImportError:  # pragma: no cover - legacy flat import path
+            from core import director_wiring
+        dp_on = director_wiring.enabled(bible, director_pass)
+        if beats is None:
+            raw_beats = json.loads(Path(beats_path).read_text(encoding="utf-8"))
+            beats = raw_beats if isinstance(raw_beats, list) else raw_beats.get("beats", [])
+            if dp_on:
+                beats, _ = director_wiring.resolve(project_dir, bible, beats)
 
         anchors_dir = project_dir / "assets" / "anchors"
         kf_index_path = project_dir / "assets" / "keyframes" / "keyframes_index.json"
@@ -1452,6 +1527,8 @@ class ScreenplayCompiler:
             long_shots=long_shots,
             request_10s=request_10s,
         )
+        if dp_on:
+            director_wiring.copy_lead_face_flags(manifest["shots"], beats)
 
         json_out = project_dir / "shots_manifest.json"
         csv_out = project_dir / "shots_manifest.csv"

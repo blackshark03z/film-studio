@@ -372,6 +372,10 @@ def with_beat_flags(shots: Sequence[Mapping[str, Any]], beats_by_id: Mapping[str
             s["lead_face_required"] = b["lead_face_required"]
             if "framing_gate" not in s and isinstance(b.get("framing_gate"), Mapping):
                 s["framing_gate"] = dict(b["framing_gate"])     # tells this gate's own mark from the author's
+        elif ("framing_gate" not in s and isinstance(s.get("lead_face_required"), bool)
+              and s["lead_face_required"] is b.get("lead_face_required") and isinstance(b.get("framing_gate"), Mapping)):
+            # a shot that carries the flag but lost the provenance: without it this gate's own mark reads as authored
+            s["framing_gate"] = dict(b["framing_gate"])
         out.append(s)
     return out
 

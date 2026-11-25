@@ -31,7 +31,7 @@ def _bible():
     }
 
 
-def _beat(i, action, *, loc="LOC_OFFICE", scene="SC01_OFFICE", framing="Medium Shot", chars=("CHAR_ANNA",),
+def _beat(i, action, *, loc="LOC_OFFICE", scene="SC01", framing="Medium Shot", chars=("CHAR_ANNA",),
           speaker=None, line=None, chapter="CH01", **extra):
     b = {
         "beat_id": f"B{i}", "shot_id": f"S{i}", "order": i, "chapter_id": chapter, "scene_id": scene,
@@ -233,9 +233,9 @@ def test_listener_shot_after_three_lines_only_when_the_listener_is_there():
 def test_movement_between_places_keeps_one_travel_direction_per_pair():
     beats = [
         _beat(1, "Anna packs her bag.", framing="Wide Shot"),
-        _beat(2, "Anna stands by the window.", loc="LOC_HALL", scene="SC01_HALL"),
-        _beat(3, "Anna stands at the desk again.", scene="SC01_OFFICE"),
-        _beat(4, "Anna stands by the window again.", loc="LOC_HALL", scene="SC01_HALL"),
+        _beat(2, "Anna stands by the window.", loc="LOC_HALL", scene="SC01"),
+        _beat(3, "Anna stands at the desk again.", scene="SC01"),
+        _beat(4, "Anna stands by the window again.", loc="LOC_HALL", scene="SC01"),
     ]
     report = run_director_pass(beats, _bible(), DirectorPassConfig(max_fill_ratio=1.0))
     moves = _added(report, "movement")

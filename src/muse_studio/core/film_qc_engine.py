@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-25.7"
+QC_ENGINE_VERSION = "2026-11-25.8"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1958,6 +1958,14 @@ class FilmQCEngine:
         except Exception as se:
             metrics["spatial_continuity_error"] = str(se)
 
+        # A merged business+line beat (compiler `pre_action_s`, opt-in projects only) must keep the whole business, so
+        # neither the speech-start trim nor the early-transition / settle trims may move trim_in past the clip start.
+        pre_action_s = shot_spec.get("pre_action_s")
+        keeps_business = bool(
+            has_dialogue and isinstance(pre_action_s, (int, float)) and not isinstance(pre_action_s, bool)
+            and pre_action_s > 0
+        )
+
         # Tính toán cửa sổ cắt tối ưu cho hậu kỳ (khử khoảng chết 2 đầu)
         if staging_kind == "source_action":
             # The whole clip, except for a short use cut from a 10 s request (`short_use`, set by the compiler only when the
@@ -1969,6 +1977,8 @@ class FilmQCEngine:
             trim_out = hold if shot_spec.get("short_use") and hold is not None and duration > hold + 0.5 else duration
         elif has_dialogue and speech_end_s is not None:
             trim_in = max(0.0, round((speech_start_s or 0.0) - 0.25, 2))
+            if keeps_business:
+                trim_in = 0.0   # business before the line: the kept window opens with the business (pre-speech window)
             trim_out = min(duration, round(speech_end_s + 0.60, 2))
             if defensive_trim_out_s is not None:
                 trim_out = min(trim_out, defensive_trim_out_s)
@@ -1979,7 +1989,7 @@ class FilmQCEngine:
             trim_out = min(duration, target_dur)
 
         early_cut_s = motion_res.get("early_transition_cut_s")
-        if staging_kind != "source_action" and early_cut_s is not None and (
+        if staging_kind != "source_action" and not keeps_business and early_cut_s is not None and (
             not has_dialogue or speech_start_s is None or speech_start_s >= 1.10
         ):
             trim_in = max(trim_in, float(early_cut_s))
@@ -1987,7 +1997,7 @@ class FilmQCEngine:
             warnings.append("EARLY_TRANSITION_TRIMMED: Cắt bỏ chuyển trạng thái đầu clip trước 1.25s.")
 
         if has_dialogue:
-            if spatial_res.get("settled_in_s") is not None:
+            if spatial_res.get("settled_in_s") is not None and not keeps_business:
                 trim_in = max(trim_in, float(spatial_res["settled_in_s"]))
                 trim_out = min(duration, max(trim_in + 1.5, trim_out))
         elif staging_kind != "source_action":
