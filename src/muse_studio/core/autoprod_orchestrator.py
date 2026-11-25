@@ -29,7 +29,7 @@ try:
     from .film_qc_engine import FilmQCEngine
     from .headless_muse_client import BlockedException, HeadlessMuseClient
     from .lane_leases import LeaseRegistry
-    from . import send_halt
+    from . import framing_gate, send_halt
     from .keyframe_composer import KeyframeComposer
     from .master_assembler import MasterAssembler
     from .prompt_repair_agent import PromptRepairAgent
@@ -44,7 +44,7 @@ except ImportError:
     from core.film_qc_engine import FilmQCEngine
     from core.headless_muse_client import BlockedException, HeadlessMuseClient
     from core.lane_leases import LeaseRegistry
-    from core import send_halt
+    from core import framing_gate, send_halt
     from core.keyframe_composer import KeyframeComposer
     from core.master_assembler import MasterAssembler
     from core.prompt_repair_agent import PromptRepairAgent
@@ -506,6 +506,32 @@ class AutoprodOrchestrator:
                 state["stage"] = "STAGE_1_INGESTED"
                 state["ingest_summary"] = ingest_res
                 self._save_state(project_dir, state)
+
+            # T2 framing gate (before any compile / still): restage face-needed lead shots the face gate cannot verify
+            # (camera only, shot size never changed, a wide never tightened) and mark the rest lead_face_required: false in beats.json.
+            # Only before the first still: on a resume with stills the framing/angle are part of the keyframe keys, so
+            # the gate only reports (and apply_project itself never rewrites a beat with a bound still).
+            fg_report_only = framing_gate.has_keyframes(project_dir)
+            fg_rep = framing_gate.apply_project(project_dir, write=not fg_report_only)
+            state["stage"] = "STAGE_1_5_FRAMING_GATE"
+            state["framing_gate"] = {"lead": fg_rep.get("lead"), "restaged": [r["id"] for r in fg_rep.get("restaged") or []],
+                                     "marked": [r["id"] for r in fg_rep.get("marked") or []],
+                                     "report_only": fg_report_only, "written": bool(fg_rep.get("written")),
+                                     "frozen": [r["id"] for r in fg_rep.get("frozen") or []],
+                                     "strict_face": fg_rep.get("strict_face"),
+                                     "unresolved": fg_rep.get("unresolved") or [], "skipped": fg_rep.get("skipped"),
+                                     "warnings": [w["finding"] for w in fg_rep.get("warnings") or []]}
+            try:
+                film_bible = json.loads(bible_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                film_bible = None
+            if fg_rep.get("unresolved") and framing_gate.strict_face(film_bible if isinstance(film_bible, dict) else None):
+                state["status"] = "BLOCKED_FRAMING"
+                state["message"] = ("framing gate: a beat declares lead_face_required: true on an off-face framing; "
+                                    "restage it by hand or drop the flag (`framing-gate <project>` lists them)")
+                self._save_state(project_dir, state)
+                return state
+            self._save_state(project_dir, state)
 
             # Trạm 2: Biên dịch sơ bộ để lập danh sách Keyframe cần sinh
             ScreenplayCompiler.compile_project_dir(

@@ -44,9 +44,11 @@ SMALL_FACE_HR = 0.12      # a drift judged on faces this small (median height / 
 SMALL_FACE_KF_COS = 0.70  # ... when the shot keyframe itself matches the anchor at least this well (frame 0 is the character)
 
 PASS, REJECT, NOT_RUN, NOT_APPLICABLE = "PASS", "REJECT", "NOT_RUN", "NOT_APPLICABLE"
+ADVISORY = "ADVISORY"                 # T2: a lead_face_required-false lead track whose miss is recorded, not judged
+LEAD_NOT_REQUIRED = "NOT_REQUIRED"    # T2: the record's lead_gate when the lead is marked lead_face_required: false
 INCONCLUSIVE = "INCONCLUSIVE_SMALL_FACE"   # not a PASS and not a REJECT: the agent checks identity visually
 DEFECT_CODE = "FACE_IDENTITY_DRIFT"
-GATE_VERSION = "2026-11-25.2"   # part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
+GATE_VERSION = "2026-11-25.3"   # part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
 
 PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
           "face_min_height": FACE_MIN_HEIGHT, "min_face_frames": MIN_FACE_FRAMES, "size_tie": SIZE_TIE,
@@ -158,22 +160,97 @@ def judge_face_track(samples: list[Sample], *, needed_s: float | None = None, fr
     return {**out, "status": REJECT, "reason": why, "drift_start_s": None if start_all is None else round(start_all, 2)}
 
 
+def _drift_face_hr(r: dict[str, Any], from_s: float | None, needed_s: float | None) -> float | None:
+    """Median face height ratio of the samples of track result ``r`` below its threshold inside the judged window;
+    None when the track kept no heights."""
+    hs = {round(float(t), 3): h for t, h in r.get("heights") or []}
+    vals = [float(hs[round(float(t), 3)]) for t, a, _k in r.get("samples") or []
+            if a is not None and float(a) < float(r["min_sim"]) and hs.get(round(float(t), 3)) is not None
+            and (from_s is None or float(t) >= from_s - 1e-9) and (needed_s is None or float(t) < needed_s - 1e-9)]
+    return round(float(median(vals)), 4) if vals else None
+
+
+def _large_off_identity_run(r: dict[str, Any], from_s: float | None, needed_s: float | None, *,
+                            run_s: float = DRIFT_RUN_S, step_s: float = STEP_S) -> tuple[float, float] | None:
+    """``(start_s, median_hr)`` of the first run of CONSECUTIVE samples of track result ``r`` inside the judged window
+    whose face is below the track's threshold AND large enough to judge (>= ``SMALL_FACE_HR``), covering ``run_s``
+    with at least ``MIN_FACE_FRAMES`` samples; None when there is none. A sample with no face, an unknown height, a
+    matching face, a small face or a time gap above one step breaks the run. This window is judged on its own: a long
+    stretch of small faces elsewhere in the take does not dilute it (Codex T2b H1)."""
+    hs = {round(float(t), 3): h for t, h in r.get("heights") or []}
+    min_sim = float(r["min_sim"])
+    start: float | None = None
+    prev: float | None = None
+    run_h: list[float] = []
+    for t, a, _k in r.get("samples") or []:
+        t = float(t)
+        if from_s is not None and t < from_s - 1e-9:
+            continue
+        if needed_s is not None and t >= needed_s - 1e-9:
+            break
+        h = hs.get(round(t, 3))
+        if a is None or float(a) >= min_sim or h is None or float(h) < SMALL_FACE_HR:
+            start, prev, run_h = None, t, []
+            continue
+        if start is None or prev is None or t - prev > step_s + 1e-9:
+            start, run_h = t, []
+        run_h.append(float(h))
+        prev = t
+        if len(run_h) >= MIN_FACE_FRAMES and t - start + step_s >= run_s - 1e-9:
+            return round(start, 2), round(float(median(run_h)), 4)
+    return None
+
+
 def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None, from_s: float | None = None,
                lead: str | None = None, kf_cos: dict[str, float | None] | None = None,
-               heights: dict[str, list[list[Any]]] | None = None) -> dict[str, Any]:
+               heights: dict[str, list[list[Any]]] | None = None,
+               advisory: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
     """Verdict over every gated character. REJECT when any track REJECTs; PASS when at least one is judged and none
     REJECTs; NOT_RUN when no track could be judged. ``kf_cos``: similarity of the shot keyframe to the anchor
-    (informational: a keyframe that is already off identity means the shot needs a new keyframe, not another take)."""
+    (informational: a keyframe that is already off identity means the shot needs a new keyframe, not another take).
+
+    ``advisory`` (T2: lead marked ``lead_face_required: false``): such a track only REJECTs on a judgeable wrong face:
+    any sustained run (``DRIFT_RUN_S``) of off-identity faces >= ``SMALL_FACE_HR`` inside the window, judged on its own
+    before any downgrade; or a REJECT whose drifting faces have a median height >= ``SMALL_FACE_HR`` or unknown size.
+    Any other non-PASS outcome becomes ``ADVISORY`` (kept in the record with ``advisory_status``, not counted).
+    Nothing else judged -> NOT_APPLICABLE."""
     per = {cid: judge_face_track(s, needed_s=needed_s, from_s=from_s,
                                  min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
                                  heights=(heights or {}).get(cid), kf_anchor_cos=(kf_cos or {}).get(cid))
            for cid, s in tracks.items()}
+    adv = sorted({str(c) for c in advisory or []})
+    for cid in adv:
+        r = per.get(cid)
+        if r is None or r["status"] == PASS:
+            continue
+        run = _large_off_identity_run(r, from_s, needed_s)
+        hr = _drift_face_hr(r, from_s, needed_s) if r["status"] == REJECT else None
+        if run is not None or (r["status"] == REJECT and (hr is None or hr >= SMALL_FACE_HR)):
+            r["advisory_reject"] = "LARGE_FACE_OFF_IDENTITY"   # a judgeable wrong face: still a REJECT
+            if run is not None:
+                r["large_face_run_s"], r["large_face_run_hr"] = run
+            if r["status"] != REJECT:
+                r["judged_status"], r["status"] = r["status"], REJECT
+            continue
+        r["advisory_status"], r["status"] = r["status"], ADVISORY
+        if hr is not None:
+            r["median_face_hr"] = hr
     bad = [c for c, r in per.items() if r["status"] == REJECT]
     inc = [c for c, r in per.items() if r["status"] == INCONCLUSIVE]
     ok = [c for c, r in per.items() if r["status"] == PASS]
-    status = REJECT if bad else INCONCLUSIVE if inc else PASS if ok else NOT_RUN
+    advised = [c for c, r in per.items() if r["status"] == ADVISORY]
+    status = REJECT if bad else INCONCLUSIVE if inc else PASS if ok else NOT_APPLICABLE if advised else NOT_RUN
     res: dict[str, Any] = {"status": status, "params": PARAMS, "lead": lead, "characters": per,
                            "reject_characters": bad}
+    if adv:
+        res["advisory_characters"] = adv
+        if lead in adv:
+            res["lead_face_required"] = False
+            res["lead_gate"] = LEAD_NOT_REQUIRED
+    if advised:
+        res["advised_characters"] = advised
+        if status == NOT_APPLICABLE:
+            res["reason"] = "LEAD_FACE_NOT_REQUIRED"
     if inc:
         res["inconclusive_characters"] = inc
     if kf_cos:
@@ -192,7 +269,8 @@ def rejudge(result: dict[str, Any], *, needed_s: float | None, from_s: float | N
     tracks = {cid: [(float(t), a, k) for t, a, k in r.get("samples") or []] for cid, r in chars.items()}
     heights = {cid: r["heights"] for cid, r in chars.items() if r.get("heights")}
     out = judge_take(tracks, needed_s=needed_s, from_s=from_s, lead=result.get("lead"),
-                     kf_cos=result.get("keyframe_anchor_cos"), heights=heights)
+                     kf_cos=result.get("keyframe_anchor_cos"), heights=heights,
+                     advisory=result.get("advisory_characters"))
     out["from_s"] = None if from_s is None else round(float(from_s), 2)
     out["needed_s"] = None if needed_s is None else round(float(needed_s), 2)
     return out
@@ -423,7 +501,15 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     ff = shot.get("first_frame_path")
     ffp = Path(ff) if isinstance(ff, str) and ff else None
     kf = [str(ffp), _sha(ffp)] if ffp is not None and ffp.is_file() else None
-    return {"anchors": anchors, "keyframe": kf, "lead": lead, "gate": GATE_VERSION}
+    ctx: dict[str, Any] = {"anchors": anchors, "keyframe": kf, "lead": lead, "gate": GATE_VERSION}
+    if shot.get("lead_face_required") is False and lead:
+        # T2 framing gate: the lead is off-face by design (wide, back, insert, OTS): identity is carried by costume and
+        # continuity. The gate still runs, advisory for the lead: a small, missing or weak lead face is recorded, never
+        # a REJECT; a lead face large enough to judge (>= SMALL_FACE_HR) that does not match the anchor still REJECTs
+        # (a wrong person in a "not required" shot is still a wrong person).
+        ctx["lead_face_required"] = False
+        ctx["advisory"] = [str(lead)]
+    return ctx
 
 
 def lead_for_project(muse_film: Path) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:
@@ -443,6 +529,18 @@ def lead_for_project(muse_film: Path) -> tuple[str | None, list[dict[str, Any]],
 def run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None = None,
              frames_fn: Callable[..., list] | None = None, faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None,
              refs: dict[str, list[list[float]]] | None = None) -> dict[str, Any]:
+    """``_run_gate``; a shot whose lead is marked ``lead_face_required: false`` (T2) always carries that in its record
+    (``lead_face_required: false``, ``lead_gate: NOT_REQUIRED``), whatever the outcome."""
+    res = _run_gate(clip, ctx, needed_s=needed_s, frames_fn=frames_fn, faces_fn=faces_fn, refs=refs)
+    if isinstance(ctx, dict) and ctx.get("lead_face_required") is False:
+        res.setdefault("lead_face_required", False)
+        res.setdefault("lead_gate", LEAD_NOT_REQUIRED)
+    return res
+
+
+def _run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None = None,
+              frames_fn: Callable[..., list] | None = None, faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None,
+              refs: dict[str, list[list[float]]] | None = None) -> dict[str, Any]:
     """The whole gate for one take. ``ctx``: ``build_context`` output (None = not configured -> NOT_RUN).
     ``refs`` (character -> anchor embeddings) skips loading the anchor images (tests, validation script)."""
     if not isinstance(ctx, dict):
@@ -475,4 +573,5 @@ def run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None =
         tracks, kf_cos = analyse_clip(clip, refs, kf_faces, frames_fn=frames_fn, faces_fn=faces_fn, heights_out=heights)
     except Exception as exc:   # noqa: BLE001 - a broken gate is recorded, never a silent PASS
         return {"status": NOT_RUN, "reason": f"GATE_ERROR: {type(exc).__name__}: {exc}"[:200], "params": PARAMS}
-    return judge_take(tracks, needed_s=needed_s, lead=ctx.get("lead"), kf_cos=kf_cos, heights=heights)
+    return judge_take(tracks, needed_s=needed_s, lead=ctx.get("lead"), kf_cos=kf_cos, heights=heights,
+                      advisory=ctx.get("advisory"))   # T2: lead_face_required false (see build_context)
