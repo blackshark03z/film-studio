@@ -711,6 +711,13 @@ class LaneRunner:
         for jd in carried if isinstance(carried, list) else []:
             if isinstance(jd, str) and jd:
                 self._qc_deferred.setdefault(jd, 0)
+        # a qc/UI step that failed in the previous run's drain is an outstanding obligation too: it stays on the report
+        # and is re-run (idempotent intake) until an intake proves it done
+        issues = self._read_prior_state().get("qc_drain_issues")
+        for jd, why in (issues.items() if isinstance(issues, dict) else []):
+            if isinstance(jd, str) and jd:
+                self._qc_issues.setdefault(jd, str(why))
+                self._qc_deferred.setdefault(jd, 0)
         if self._qc_deferred:
             report["qc_deferred_restored"] = sorted(self._qc_deferred)
         entries: List[Dict[str, Any]] = []
@@ -928,14 +935,16 @@ class LaneRunner:
                 post = res.get("post") if isinstance(res.get("post"), Mapping) else {}
                 deferred = post.get("qc") == "DEFERRED"
                 qc_done = not deferred and (res.get("qc_state") == "DONE" or post.get("qc") == "DONE")
-                ui_bad = qc_done and (post.get("ui") in ("FAILED", "ERROR") or res.get("ui_state") == "FAILED")
+                ui_state = post.get("ui") or res.get("ui_state")   # None: the output carries no UI state (rc decides)
+                # qc recorded but the UI projection is not proven finished (FAILED / RUNNING / BUSY / exit != 0): still owed
+                ui_bad = qc_done and (rc != 0 or (ui_state is not None and ui_state not in ("DONE", "SKIPPED")))
                 self._timing("lane_qc_drain", t0, self.clock(),
                              "STILL_DEFERRED" if deferred else ("OK" if qc_done and not ui_bad else "OPEN"), job_dir=jd)
                 with self.cond:
                     if qc_done:   # qc is recorded whatever the UI projection did: leave the qc queue, report the UI apart
                         self._qc_deferred[jd] = -1
                         if ui_bad:
-                            self._qc_issues[jd] = f"UI projection failed after qc-audit (intake exit {rc})"
+                            self._qc_issues[jd] = f"UI projection not done after qc-audit (ui {ui_state}, intake exit {rc})"
                         else:
                             self._qc_issues.pop(jd, None)
                     else:

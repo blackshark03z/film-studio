@@ -2078,3 +2078,57 @@ def test_drain_drops_a_job_whose_qc_is_done_even_when_the_ui_failed_and_reaches_
     assert calls.count("job-w1") == 2 and calls.count("job-w2") == 2   # wave intake + ONE drain each: no 3x on w1
     assert out["qc_deferred"] == []                                      # qc is recorded for both
     assert list(out["qc_drain_issues"]) == ["job-w1"] and "UI" in out["qc_drain_issues"]["job-w1"]   # UI apart
+
+
+def test_a_ui_failure_from_the_drain_is_an_obligation_a_resumed_run_re_runs(tmp_path):
+    def plan_file():
+        (tmp_path / "muse").mkdir(exist_ok=True)
+        p = tmp_path / "plan.json"
+        p.write_text(json.dumps({"film_root": str(tmp_path / "film"), "muse_film": str(tmp_path / "muse"),
+                                 "muse_tag": "t", "python": "py", "logs_dir": str(tmp_path / "logs"), "resume": True,
+                                 "accounts": ["A"], "waves": [wave("w1")], "backoff_s": 1}), encoding="utf-8")
+        return p
+    fake = Fake()
+    fake.intake_override = lambda w, n: _intake("DEFERRED") if n == 1 else _intake("DONE", ui="FAILED", code="ATTENTION")
+    out, code = LR.run_plan(plan_file(), runner=fake)
+    assert code == 1 and out["code"] == "MUSE_STEP_FAILED" and list(out["qc_drain_issues"]) == ["job-w1"]
+    # resume the same plan with the UI still failing: the failure is carried over, never silently dropped
+    fake4 = Fake()
+    fake4.intake_override = lambda w, n: _intake("DONE", ui="FAILED", code="ATTENTION")
+    out4, code4 = LR.run_plan(plan_file(), runner=fake4)
+    assert code4 == 1 and "job-w1" in out4["qc_drain_issues"]
+    assert any(fake4._opt(c["argv"], "--job") == "job-w1" for c in fake4.of("intake"))   # the UI step was re-run
+    assert out4["resumed"]["qc_deferred_restored"] == ["job-w1"]                          # ... from the persisted state
+    # resume once more with a healthy UI: the intake proves it done and the run is OK
+    fake2 = Fake()
+    fake2.intake_override = lambda w, n: _intake("DONE")
+    out2, code2 = LR.run_plan(plan_file(), runner=fake2)
+    assert any(fake2._opt(c["argv"], "--job") == "job-w1" for c in fake2.of("intake"))
+    assert code2 == 0 and out2["code"] == "OK" and out2["qc_drain_issues"] == {}
+
+
+@pytest.mark.parametrize("ui", ["RUNNING", "BUSY", "PENDING", "FAILED"])
+def test_a_ui_step_that_is_not_done_stays_outstanding_and_later_jobs_still_run(tmp_path, ui):
+    fake = Fake()
+
+    def over(w, n):
+        if n == 1:
+            return _intake("DEFERRED")
+        return _intake("DONE", ui=ui, code="ATTENTION") if w == "w1" else _intake("DONE")
+    fake.intake_override = over
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",)), fake)
+    calls = [fake._opt(c["argv"], "--job") for c in fake.of("intake")]
+    assert calls.count("job-w1") == 2 and calls.count("job-w2") == 2     # no retry loop on w1, w2 still reached
+    assert list(out["qc_drain_issues"]) == ["job-w1"] and out["qc_deferred"] == []
+
+
+def test_a_drain_intake_that_exits_non_zero_is_not_done_even_with_a_done_ui(tmp_path):
+    class Rc1Drain(Fake):
+        def __call__(self, argv, cwd, env, stdin_text, err_path):
+            rc, out = super().__call__(argv, cwd, env, stdin_text, err_path)
+            drain = "intake" in argv and "--job" in argv and "--lane-exit-code" not in argv
+            return (1, out) if drain else (rc, out)
+    fake = Rc1Drain()
+    fake.intake_override = lambda w, n: _intake("DEFERRED") if n == 1 else _intake("DONE", code="ATTENTION")
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    assert "job-w1" in out["qc_drain_issues"] and out["qc_deferred"] == []
