@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import kf_staging
-from .director_pass import CLOSE, TIGHTNESS, size_class
+from .director_pass import CLOSE, size_class, tightness
 from .screenplay_compiler import ScreenplayCompiler
 
 KEY = "beat_merge_v2"
@@ -215,7 +215,7 @@ class _Ctx:
 # ---------------------------------------------------------------------------------------------------- combining
 
 def _widest(group: List[Dict[str, Any]]) -> Dict[str, Any]:
-    return min(group, key=lambda b: TIGHTNESS.get(size_class(b.get("framing")), 4))
+    return min(group, key=lambda b: tightness(b.get("framing")))
 
 
 def _union_fields(beat: Dict[str, Any], group: List[Dict[str, Any]]) -> None:
