@@ -210,6 +210,11 @@ def _parse_spec(raw: Any) -> Tuple[Dict[str, Any], str]:
 
 
 # ---- the run -----------------------------------------------------------------------------------------------------
+
+def _named_ids(reason: str, ids: Sequence[str]) -> Set[str]:
+    """Wave ids a spec refusal names as ``<id>:`` (word-bounded, so ``S610:`` never matches ``S610__dp_x:``)."""
+    return {i for i in ids if re.search(r"(?<![\w])" + re.escape(str(i)) + r":", reason)}
+
 class Ctx:
     """State + spec + paths + injected callables of one autopilot run (also the home of ``_process_wave``)."""
 
@@ -361,10 +366,17 @@ class Ctx:
         return self.on_row(w.wave_id, {"state": state, "account": w.account, **detail})
 
     # -- unsent / held / breaker --
-    def _unsent(self, kind: str, ident: str, row: Mapping[str, Any]) -> None:
+    def _unsent(self, kind: str, ident: str, row: Mapping[str, Any], wave_ids: Sequence[str] = ()) -> None:
         it = self.st[kind][ident]
         why = str(row.get("reason") or "")
         if why.startswith("SPEC_FAILED"):
+            named = _named_ids(why, wave_ids)
+            if named and ident not in named:
+                # AP1 r2: one shot's refusal (e.g. "KF_LEAD_FACE_WEAK: S516: ...") fails the whole wave spec; only the
+                # named shot is flagged, its wave mates are refunded and stay PENDING for the next wave.
+                it["attempts"] = max(0, it["attempts"] - 1)
+                it["reason"] = f"NOT_SENT: wave spec refused for {','.join(sorted(named))}"[:200]
+                return
             # AP1: the spec step runs before any lease or send, and the same spec fails the same way again:
             # refund the attempt and flag the item instead of burning its attempts on identical retries.
             it["attempts"] = max(0, it["attempts"] - 1)
@@ -435,7 +447,7 @@ class Ctx:
                     if self.stills[i]["status"] == "PENDING":
                         self.set_status("stills", i, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
                 else:
-                    self._unsent("stills", i, row)
+                    self._unsent("stills", i, row, ids)
             return
         self.st["jobs"][jd] = {"wave": wid, "slots": ids}
         held = self._detect_held(wid, row, meta)
@@ -543,7 +555,7 @@ class Ctx:
             if not it["sent_any"] and (no_ev or row.get("state") == "DONE"):   # F2: it ran; never refund or resend
                 self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
             elif not it["sent_any"]:
-                self._unsent("video", sid, row)
+                self._unsent("video", sid, row, ids)
             elif not it["reg_any"]:
                 if no_ev:
                     self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")

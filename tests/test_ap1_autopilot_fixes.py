@@ -148,3 +148,37 @@ def test_a_take_rejected_every_time_caps_with_the_reject_reason(tmp_path):
     st = w.state()
     assert st["stills"]["S1"]["status"] == "CAPPED" and st["stills"]["S1"]["reason"].startswith("TAKE_REJECTED")
     assert sum(1 for x in w.sent if x["wave"]["kind"] == "stills") == 2 and code == 1
+
+
+class VideoSpecFailWorld(World):
+    """The spec of every video wave holding ``bad`` is refused, naming only ``bad`` (as the KF lead-face check does)."""
+
+    def __init__(self, tmp, bad="V1", **kw: Any) -> None:
+        super().__init__(tmp, **kw)
+        self.bad = bad
+
+    def exec_wave(self, wd: Dict[str, Any], prefix: str = "j-") -> Dict[str, Any]:
+        if wd["kind"] == "video" and self.bad in wd["ids"]:
+            self.sent.append({"wave": wd, "spec_failed": True})
+            return {"state": "FAILED", "account": "A",
+                    "reason": f"SPEC_FAILED KF_LEAD_FACE_WEAK: {self.bad}: the lead's face would fail (SMALL_FACE)"}
+        return super().exec_wave(wd, prefix)
+
+
+def test_a_wave_spec_refusal_flags_only_the_named_shot_and_requeues_its_wave_mates(tmp_path):
+    # AP1 r2: "KF_LEAD_FACE_WEAK: S516: ..." refused the wave spec and S511/S514/S516/S517 were all FLAGGED with it
+    w = VideoSpecFailWorld(tmp_path, bad="V1", stills=("S1", "S2", "S3"), video=("V1", "V2", "V3"), wave_size=3)
+    out, code = w.go()
+    st = w.state()
+    assert st["video"]["V1"]["status"] == "FLAGGED" and "KF_LEAD_FACE_WEAK" in st["video"]["V1"]["reason"]
+    assert st["video"]["V2"]["status"] == "PASS" and st["video"]["V3"]["status"] == "PASS"
+    assert st["video"]["V2"]["attempts"] == 1 and st["video"]["V3"]["attempts"] == 1   # the refusal was refunded
+    assert sum(1 for x in w.sent if x.get("spec_failed")) == 1
+    assert "FLAGGED V2" not in w.attention() and "FLAGGED V1" in w.attention() and code == 1
+
+
+def test_a_named_id_must_match_whole():
+    from film_pipeline.agentic.lane_autopilot import _named_ids
+    r = "SPEC_FAILED KF_LEAD_FACE_WEAK: S610__dp_arrival1: small face"
+    assert _named_ids(r, ["S610", "S610__dp_arrival1", "KF_S610"]) == {"S610__dp_arrival1"}
+    assert _named_ids("SPEC_FAILED USAGE: a stills batch holds at most 4 slots", ["S1", "S2"]) == set()
