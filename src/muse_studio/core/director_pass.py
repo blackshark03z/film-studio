@@ -766,19 +766,21 @@ def tightness(framing: Any) -> int:
     rank (wider than a single Medium Shot)."""
     size = size_class(framing)
     rank = TIGHTNESS.get(size, 4)
-    if size in ("TWO", "OTS"):
-        f = str(framing or "").lower()
-        if "extreme close" in f:
-            return TIGHTNESS["ECU"]
-        if "extreme wide" in f or "extreme long" in f:
-            return TIGHTNESS["EWS"]
-        if "close" in f:
-            return TIGHTNESS["MCU"]   # faces at MCU size: tighter than a Medium Shot
-        if "medium wide" in f or "medium long" in f or "full" in f:
-            return TIGHTNESS["MWS"]
-        if "wide" in f or "long" in f:
-            return TIGHTNESS["WS"]
-    return rank
+    if size not in ("TWO", "OTS"):
+        return rank
+    # the qualifier = the framing without its two-shot / OTS words, read with the same size classes
+    q = _TWO_OTS_WORDS.sub(" ", str(framing or "").lower())
+    qs = size_class(q)
+    if qs == "UNKNOWN" and re.search(r"\bcu\b", q):
+        qs = "CU"
+    if qs == "CU" and not re.search(r"close[\s-]?up|\bcu\b", q):
+        qs = "MCU"                    # a bare "close" two-shot / OTS: faces at MCU size, tighter than a Medium Shot
+    if qs in ("UNKNOWN", "MS", "TWO", "OTS"):
+        return rank                   # bare or medium two-shot / OTS keeps its class rank
+    return TIGHTNESS[qs]
+
+
+_TWO_OTS_WORDS = re.compile(r"over[\s-]the[\s-]shoulder|\bots\b|two[\s-]shot|\bgroup\b")
 
 
 def _set_framing(b: Dict[str, Any], framing: str, reason: str, rows: List[Dict[str, Any]]) -> bool:

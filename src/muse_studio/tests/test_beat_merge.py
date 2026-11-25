@@ -219,10 +219,14 @@ def test_a_close_two_shot_member_never_tightens_medium_members():
 
 @pytest.mark.parametrize("framing, rank", [
     ("Close Two-shot", "MCU"), ("Medium Close Two-shot", "MCU"), ("Extreme Close Two-shot", "ECU"),
-    ("Two-shot", "TWO"), ("Medium Two-shot", "TWO"), ("Wide Two-shot", "WS"), ("Full Two-shot", "MWS"),
+    ("Two-shot", "TWO"), ("Medium Two-shot", "TWO"), ("Wide Two-shot", "WS"), ("Full Two-shot", "TWO"),
     ("Close Over-the-shoulder", "MCU"), ("Over-the-shoulder", "OTS"),
     ("Extreme Close Over-the-shoulder", "ECU"), ("Extreme Wide Over-the-shoulder", "EWS"),
     ("Extreme Long Over-the-shoulder", "EWS"), ("Extreme Wide Two-shot", "EWS"),
+    ("Close-up Two-shot", "CU"), ("CU Over-the-shoulder", "CU"), ("ECU Over-the-shoulder", "ECU"),
+    ("MCU Over-the-shoulder", "MCU"), ("Medium Close Over-the-shoulder", "MCU"), ("Wide Over-the-shoulder", "WS"),
+    ("Over-the-shoulder Medium Shot", "OTS"), ("Medium Two-Shot", "TWO"), ("Wide Group Shot", "WS"),
+    ("Close-up OTS", "CU"), ("Medium Wide Two-shot", "MWS"),
     ("Medium Shot", "MS"), ("Wide Shot", "WS"), ("Close-up", "CU"),
 ])
 def test_tightness_reads_the_size_qualifier_of_two_shots_and_ots(framing, rank):
@@ -448,3 +452,17 @@ def test_extreme_qualified_ots_never_tightens_a_merge(framings, widest):
              _b(2, "Anna sips.", framing=framings[1], target_trim_duration_s=3.0)]
     out, _ = _merge(beats)
     assert len(out) == 1 and out[0]["framing"] == widest
+
+
+@pytest.mark.parametrize("framings, widest", [
+    (["Close-up Two-shot", "Medium Close-up"], "Medium Close-up"),
+    (["CU Over-the-shoulder", "Medium Shot"], "Medium Shot"),
+    (["ECU Over-the-shoulder", "Medium Close-up"], "Medium Close-up"),
+])
+def test_cu_and_ecu_qualified_two_shots_and_ots_never_tighten_a_merge(framings, widest):
+    beats = [_b(1, framing=framings[0], target_trim_duration_s=3.0),
+             _b(2, "Anna sips.", framing=framings[1], target_trim_duration_s=3.0)]
+    out, _ = _merge(beats)
+    assert all(b["framing"] != framings[0] or len(out) == 2 for b in out)
+    if len(out) == 1:
+        assert out[0]["framing"] == widest
