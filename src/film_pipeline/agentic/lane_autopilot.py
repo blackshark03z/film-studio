@@ -1683,6 +1683,33 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
     return _stopped_edit(spec_path, ids, "requeue", edit, pid_alive=pid_alive, clock=clock)
 
 
+def _batch_clip(muse: str, ident: str, take: Path) -> Path:
+    """The project clip promote-take knows for a take copy (AP1 r7: ``films/<id>/takes/S513_v7_t1.mp4`` is a copy of
+    ``<muse>/BATCHES_V2/<batch>/verified_clips/S513.mp4``; promote-take matches only recorded candidate paths).
+    Same size and sha256; the given path when it already lives in the project or nothing matches."""
+    root = Path(muse)
+    try:
+        take.resolve().relative_to(root.resolve())
+        return take
+    except (OSError, ValueError):
+        pass
+    try:
+        size = take.stat().st_size
+    except OSError:
+        return take
+    digest = ""
+    for cand in sorted((root / "BATCHES_V2").glob(f"*/verified_clips/{ident}.mp4")):
+        try:
+            if cand.stat().st_size != size:
+                continue
+        except OSError:
+            continue
+        digest = digest or _sha256(take)
+        if _sha256(cand) == digest:
+            return cand
+    return take
+
+
 def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGENT_SIGNED,
             muse_cmd: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
             pid_alive: Optional[Callable[[int], bool]] = None,
@@ -1715,20 +1742,31 @@ def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGE
         for i in wanted:
             p = Path(items[i])
             still = i in st["stills"]
+            clip = p if still else _batch_clip(muse, i, p)
             argv = ([py, "-m", "muse_studio.cli", "lane-design", muse, "promote", "--shot-id", i, "--take", str(p)]
-                    if still else [py, "-m", "muse_studio.cli", "promote-take", muse, i, str(p), "--allow-qc-reject",
+                    if still else [py, "-m", "muse_studio.cli", "promote-take", muse, i, str(clip), "--allow-qc-reject",
                                    "--why", why])
             rc, out = run(argv)
             res = _json_out(out)
-            code = str(res.get("code") or "")
-            if not ((rc == 0 and res.get("ok") is not False) or code == "ALREADY_PROMOTED"):
+            code = str(res.get("code") or res.get("error") or "")
+            if not still and code in ("TAKE_NOT_FOUND", "TAKE_NOT_PASSING"):
+                # AP1 r7: a take of the last wave is not yet a scored candidate of the project report (NOT_EVALUATED,
+                # or absent): score this shot only, then promote once more
+                run([py, "-m", "muse_studio.cli", "qc-audit", muse, "--shots", i])
+                rc, out = run(argv)
+                res = _json_out(out)
+                code = str(res.get("code") or res.get("error") or "")
+            if not ((rc == 0 and res.get("ok") is not False and res.get("success") is not False)
+                    or code == "ALREADY_PROMOTED"):
                 tail = (out or "").strip().splitlines()[-1:]
                 # promotes already done stay on disk; the state is not written, so the run sees none of them
+                detail = str(res.get("reason") or res.get("message") or "")
                 return {"ok": False, "code": "PROMOTE_FAILED", "id": i, "rc": rc,
-                        "reason": (code or str(res.get("reason") or "") or (tail[0] if tail else ""))[:300],
+                        "reason": (": ".join(x for x in (code, detail) if x) or (tail[0] if tail else ""))[:300],
                         "promoted_before_failure": [d["id"] for d in done]}, 1
             rows.append({"at": iso, "id": i, "kind": "still" if still else "take", "take": str(p),
-                         "sha256": _sha256(p), "why": why, "signed": signed})
+                         "sha256": _sha256(p), "why": why, "signed": signed,
+                         **({} if clip == p else {"clip": str(clip)})})
             if still:
                 s = st["stills"][i]
                 s.update(status="PASS", reason=f"AGENT_REVIEW_PASS:{why}"[:200], promoted=str(p), pending=[],

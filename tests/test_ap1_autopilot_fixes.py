@@ -428,3 +428,42 @@ def test_requeue_advances_take_index_past_take_files_a_hand_promote_left_behind(
     out, code = AP.requeue(w.spec_path, ["S1"])
     assert code == 0, out
     assert w.state()["stills"]["S1"]["take_index"] == 6
+
+
+# AP1 r7: the reviewed take is the film-package copy (films/<id>/takes/S513_v7_t1.mp4) while promote-take matches only
+# the project's candidate paths (BATCHES_V2/<batch>/verified_clips/S513.mp4); a take of the last wave can also be an
+# unscored candidate (TAKE_NOT_PASSING). promote-take reports {"success": false, "error", "message"} in pretty JSON.
+def test_approve_maps_a_take_copy_to_its_batch_clip_scores_an_unscored_candidate_and_names_the_failure(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    batch = w.muse / "BATCHES_V2" / "b2" / "verified_clips"
+    batch.mkdir(parents=True, exist_ok=True)
+    (w.muse / "BATCHES_V2" / "b1" / "verified_clips").mkdir(parents=True, exist_ok=True)
+    (w.muse / "BATCHES_V2" / "b1" / "verified_clips" / "V2.mp4").write_bytes(b"othr")   # same size, other bytes
+    (batch / "V2.mp4").write_bytes(b"clip")
+    copy = tmp_path / "film_takes" / "V2_v7_t1.mp4"
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    copy.write_bytes(b"clip")
+    _edit_state(w, lambda st: st["video"]["V2"].update(status="FLAGGED", reason="ESCALATE_TO_TECH_LEAD", attempts=3))
+    not_scored = '{\n  "success": false,\n  "error": "TAKE_NOT_PASSING",\n  "message": "did not pass FilmQC"\n}'
+    replies = [(1, not_scored), (0, '{"qc": 1}'), (0, '{\n  "success": true\n}')]
+    calls = []
+
+    def cmd(argv):
+        calls.append(argv)
+        return replies.pop(0)
+    out, code = AP.approve(w.spec_path, [f"V2={copy}"], "hidden face by design", muse_cmd=cmd)
+    assert code == 0, out
+    assert calls[0][3:7] == ["promote-take", str(w.muse), "V2", str(batch / "V2.mp4")]
+    assert calls[1][3:] == ["qc-audit", str(w.muse), "--shots", "V2"] and calls[2] == calls[0]
+    assert w.state()["video"]["V2"]["status"] == "PASS"
+    rows = [json.loads(x) for x in (w.film / "_autopilot" / "r1" / "approvals.jsonl").read_text(
+        encoding="utf-8").splitlines() if x.strip()]
+    mine = [r for r in rows if r.get("signed") == AP.AGENT_SIGNED]
+    assert mine[-1]["take"] == str(copy) and mine[-1]["clip"] == str(batch / "V2.mp4")
+
+    _edit_state(w, lambda st: st["video"]["V2"].update(status="FLAGGED", reason="ESCALATE_TO_TECH_LEAD"))
+    before = w.state()
+    out, code = AP.approve(w.spec_path, [f"V2={copy}"], "why", muse_cmd=lambda argv: (1, not_scored))
+    assert code == 1 and out["reason"] == "TAKE_NOT_PASSING: did not pass FilmQC"
+    assert w.state() == before
