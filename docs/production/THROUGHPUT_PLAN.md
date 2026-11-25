@@ -101,16 +101,37 @@ Phase 2 — find out what we got wrong about Muse (read-only, runs during phase 
   docs/muse/research/Bao-cao-tong-hop-kiem-chung-Muse-FINAL.md, our own takes and memory muse-video-limits.
   S-review: the 4 external Muse skills (Owner 2026-11-25), each idea marked ADOPT / HAVE / REJECT / UNPROVEN.
   Output: one ranked gap list, written into this file under Phase 3. No code yet.
-Phase 3 — one batch of fixes, ranked by impact (decided at the end of phase 2)
-  Known entries already: (a) beats sized for 7-10 s screen time at the chunker (the post-hoc beat_merge pass on
-  branch codex/beat-merge only took P0 from 243 to 242 shots, so it stays parked); (b) T5-B wiring of the director
-  pass; (c) the research-report gaps: ASR on silent shots, lines of 3 characters or fewer treated as silent,
-  real-speed per-take creative review. Plus whatever phase 2 ranks above them.
-  A single Muse probe batch (6 slots, one account) settles the UNPROVEN capability questions together, e.g. two
-  ordered actions in one 10 s clip, two speakers in one clip.
-Phase 4 — T3 pipelining (per-chapter overlap), after the T5-B wiring, because both touch the orchestrator.
+Phase 3 — one batch of fixes, ranked (decided 2026-11-25 from the M-audit D:/film-work/_codex/muse_audit_out.md and
+  the S-review). Correction to the audit: it says a 5 s request is unreliable (old pilot: 14/14 came back 10 s), but
+  our own farmer25 takes show Muse honours 5 s now (274 raw clips at 5.0 s, receipts duration_seconds 5.0), so clip
+  length is a real choice (5 or 10; >10 untested). The 3.5 s default was our choice, not a Muse limit.
+  3A quick logic fixes, one executor, no Muse spend:
+     - lines of 3 characters or fewer treated as silent (`film_qc_engine.py:1729`, ASR gate `:1821`): "No." / "Go!" must
+       take the dialogue path (audit row 4).
+     - one word budget: chunker ~20 words (`preprod.py:450`) vs ingestor 26 (`script_ingestor.py:177`) vs compiler
+       capacity 2.4 w/s over ~8.5 s (`screenplay_compiler.py:115-144`); 26 words overruns the clip (row 10).
+     - read the effective lease cooldown (`broker.py:260`, `AFP_LEASE_COOLDOWN_S`, default 60 s) and quota
+       `reserve_pct` 10% / per-account caps (`broker.py:98-107`, `:725`) on the real accounts; change only what is
+       wrong (rows 8, 17).
+     - warn when the keyframe/video refs drop a present character (`characters_present[:2]`,
+       `keyframe_composer.py:423`, `:480`) instead of failing silently (row 3).
+  3B beats sized for 7-10 s screen time at the chunker (row 1), together with T5-B wiring of the director pass.
+  3C one probe batch, at most 2 x 6 slots on one account, settles the open capability questions together:
+     duration request 5/10/15 s on one T0 (is >10 s possible); one 10 s silent clip with 2-3 timed sub-beats vs
+     separate clips (low-risk actions); text-to-video for an empty establishing shot vs keyframe-first; dialogue
+     18/24/30 words (full words, speech tail); the already-coded six-part prompt arm; ask the agent in text whether
+     `--last-frame-image` exists.
+  3D decided by 3C results only: takes per shot by risk instead of one global K (row 9); trim window chosen on the
+     performance, not only ASR start-0.25/end+0.6 (row 12); endpoint chaining for same-action shot pairs (row 11);
+     a text-to-video route for shots with no identity to hold (row 5).
+  Not now: portrait 9:16 end to end (row 18, no portrait film planned); old Flow/Vilao routing in
+  capability_router.py (row 19: document as not on the Muse lane path, no code change).
+Phase 4 — T3 pipelining (per-chapter overlap), after the T5-B wiring, because both touch the orchestrator. Includes
+  the audit's preprod barriers (plates and anchors run one after the other, `parallel_pool_engine.py:949-1049`) and
+  taking QC/UI off the account path (`lane_intake.py:2114-2129`) (rows 6, 7).
 Phase 5 — benchmark chapter B: one fresh 3-5 min chapter on the merged tag. Wall min per film min (gate 15, then
-  10) and a creative review against Black Pilot. The Owner judges.
+  10) and a creative review against Black Pilot. The Owner judges. Measured end to end on one chapter: all wall time
+  from preprod to delivery, every take and rework, accepted screen seconds; first pass and total reported apart (row 20).
 
 ### Intake (triaged at phase ends only)
 - S-review done 2026-11-25 (report D:/film-work/_codex/skill_review_4.md): ADOPT none. masonmosen = weak evidence
