@@ -426,16 +426,16 @@ class Ctx:
             if named and ident not in named:
                 # AP1 r2: one shot's refusal (e.g. "KF_LEAD_FACE_WEAK: S516: ...") fails the whole wave spec; only the
                 # named shot is flagged, its wave mates are refunded and stay PENDING for the next wave.
-                it["attempts"] = max(0, it["attempts"] - 1)
+                _refund(it)
                 it["reason"] = f"NOT_SENT: wave spec refused for {','.join(sorted(named))}"[:200]
                 return
             # AP1: the spec step runs before any lease or send, and the same spec fails the same way again:
             # refund the attempt and flag the item instead of burning its attempts on identical retries.
-            it["attempts"] = max(0, it["attempts"] - 1)
+            _refund(it)
             self.set_status(kind, ident, "FLAGGED", why[:200])
             return
         if row.get("state") in ("NOT_RUN", "SKIPPED", "PENDING", "RUNNING", "SUBMITTED", "") or row.get("state") is None:
-            it["attempts"] = max(0, it["attempts"] - 1)   # nothing left the machine: the attempt is refunded
+            _refund(it)   # nothing left the machine: the attempt is refunded
             it["reason"] = f"NOT_SENT: {row.get('reason') or row.get('state') or ''}"[:200]
         else:
             self._retry_or_cap(kind, ident, f"NOT_SENT: {row.get('reason') or row.get('state')}")
@@ -925,6 +925,10 @@ class Ctx:
                 it["waves"].append(wid)
                 if meta["take"] == 1:
                     it["attempts"] += 1
+                    # H1 (Codex AP1 fixes-6): the design this attempt sends, recorded where the attempt is counted;
+                    # requeue/approve give attempts back only when the design differs from it. A refund restores it.
+                    it["sent_fingerprint_prev"] = it.get("sent_fingerprint")
+                    it["sent_fingerprint"] = _design_fingerprint(self.muse, i)
                 if meta["kind"] == "video":
                     it.update(shot_version=meta["shot_version"], sent_any=False, reg_any=False)
                     if meta["take"] == 1:
@@ -1571,70 +1575,118 @@ _TAKE_NO = re.compile(r"_t(\d+)\.[A-Za-z0-9]+$")
 
 
 AGENT_SIGNED = "agent:tech-lead (delegated by Owner, OWNER_POLICY.md; self-review)"
-LOCK_FRESH_S = 30.0   # a pid-less autopilot.lock younger than this belongs to an autopilot that is starting
 
 
-def _lock_snapshot(lock: Path) -> Optional[Tuple[bytes, float]]:
+def _lock_info(lock: Path) -> Dict[str, Any]:
+    """The holder's note in ``autopilot.lock`` (information only: the OS lock decides). Byte 0 is the locked byte, so
+    the note is read from byte 1, which Windows lets other processes read while the lock is held."""
     try:
-        return lock.read_bytes(), lock.stat().st_mtime
+        with open(lock, "rb") as fh:
+            fh.seek(1)
+            doc = json.loads(fh.read().decode("utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+
+
+def _take_lock(lock: Path, body: Mapping[str, Any]) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
+    """Take the OS lock on ``autopilot.lock`` for the autopilot and for a stopped-run editor alike: (fd, None) when
+    taken, else (None, AUTOPILOT_RUNNING refusal). The fd is held for the writer's whole life and released by
+    ``_drop_lock``; the OS frees it when the process dies, so no stale lock exists and the file is never deleted
+    (Codex AP1 fixes-6 H2: the pid/age/snapshot judgement had a check-then-unlink race). Windows: ``msvcrt.locking``
+    on byte 0; posix: ``flock``. The pid/run note written after byte 0 is information only."""
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)   # no CRLF on nt
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        os.close(fd)
+        info = _lock_info(lock)
+        return None, {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": info.get("pid"), "run_id": info.get("run_id"),
+                      "reason": "autopilot.lock is held by another process"}
+    legacy = _legacy_holder(fd)
+    if legacy is not None:   # an older runtime's O_EXCL lock: no OS lock, so its owner is judged here, fail-closed
+        _unlock(fd)
+        os.close(fd)
+        return None, legacy
+    try:   # the note is information only: a failed write leaves the lock held and valid
+        data = b"\n" + json.dumps(dict(body)).encode("utf-8")
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, data)
+        os.ftruncate(fd, len(data))
+    except OSError:
+        pass
+    return fd, None
+
+
+def _legacy_holder(fd: int) -> Optional[Dict[str, Any]]:
+    """Read the whole lock file through the held ``fd`` before it is overwritten: None when it may be taken (empty, or
+    a note of this format: ``\n`` + JSON), else an AUTOPILOT_RUNNING refusal. A file starting with ``{`` is the
+    pre-OS-lock format (O_EXCL + pid JSON at byte 0, unlinked at exit, no OS lock held), so the OS lock alone does not
+    prove its writer gone: it is taken over only when it parses with a pid that is not alive; an unparseable, pid-less
+    or live one is refused, as is any other content. Codex AP1 fix6c High (rt -23 -> new runtime transition)."""
+    chunks: List[bytes] = []
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            chunks.append(b)
+    except OSError as exc:
+        return {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": None, "run_id": None,
+                "reason": f"autopilot.lock could not be read: {type(exc).__name__}"}
+    data = b"".join(chunks)
+    if not data or data[:1] == b"\n":
         return None
-
-
-def _take_lock(lock: Path, alive: Callable[[int], bool], body: Mapping[str, Any]
-               ) -> Tuple[Optional[bytes], Optional[Dict[str, Any]]]:
-    """Take ``autopilot.lock`` for the autopilot and for a stopped-run editor alike: (token, None) when taken, else
-    (None, refusal). A lock with a live pid, or without a pid and younger than LOCK_FRESH_S (its owner is between
-    create and write), is refused. A stale one (dead pid, or pid-less and old) is deleted only if a re-read finds it
-    unchanged, so a lock another process just wrote is never removed on an old read (Codex AP1 fixes-6 H2)."""
-    for _ in range(3):
+    doc: Any = None
+    if data[:1] == b"{":
         try:
-            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            snap = _lock_snapshot(lock)
-            if snap is None:
-                continue   # gone meanwhile: try again
-            try:
-                doc = json.loads(snap[0].decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
-                doc = None
-            pid = doc.get("pid") if isinstance(doc, dict) else None
-            has_pid = isinstance(pid, int) and not isinstance(pid, bool)
-            if has_pid and alive(pid):
-                return None, {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": pid,
-                              "run_id": doc.get("run_id") if isinstance(doc, dict) else None}
-            if not has_pid:
-                age = time.time() - snap[1]
-                if age < LOCK_FRESH_S:
-                    return None, {"ok": False, "code": "AUTOPILOT_RUNNING",
-                                  "reason": f"a lock without a pid, {age:.0f} s old: an autopilot is starting"}
-            if _lock_snapshot(lock) != snap:
-                continue   # rewritten since the read: judge it again
-            try:
-                os.unlink(lock)   # stale: its owner was killed
-            except OSError:
-                pass
-            continue
-        token = json.dumps(dict(body)).encode("utf-8")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(token)
-        except BaseException:
-            _drop_lock(lock, b"")
-            raise
-        return token, None
-    return None, {"ok": False, "code": "AUTOPILOT_RUNNING", "reason": "the lock could not be taken"}
+            doc = json.loads(data.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            doc = None
+    pid = doc.get("pid") if isinstance(doc, dict) else None
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and not LR._pid_alive(pid):
+        return None
+    alive = isinstance(pid, int) and not isinstance(pid, bool)
+    return {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": pid if alive else None,
+            "run_id": doc.get("run_id") if isinstance(doc, dict) else None,
+            "reason": ("autopilot.lock is held by a live older-runtime autopilot" if alive else
+                       "autopilot.lock has unreadable or pid-less content (an older runtime may be writing it); "
+                       "remove the file only once no autopilot runs")}
 
 
-def _drop_lock(lock: Path, token: bytes) -> None:
-    """Remove the lock only while it still holds ``token`` (ours; b"" = the empty file a failed write left): a lock a
-    later owner took over is theirs and stays."""
-    snap = _lock_snapshot(lock)
-    if snap is not None and snap[0] == token:
+def _unlock(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _drop_lock(fd: Optional[int]) -> None:
+    """Release the OS lock taken by ``_take_lock`` and close its fd; the file stays."""
+    if fd is None:
+        return
+    try:
         try:
-            os.unlink(lock)
+            os.ftruncate(fd, 1)   # clear the note; byte 0 is ours until the unlock
         except OSError:
             pass
+        _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[..., Any], *,
@@ -1668,9 +1720,8 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
     unknown = [i for i in wanted if i not in st["stills"] and i not in st["video"]]
     if unknown:
         return usage(f"unknown ids: {', '.join(unknown)}")
-    alive = pid_alive or LR._pid_alive
     lock = root / "autopilot.lock"
-    token, refused = _take_lock(lock, alive, {"pid": os.getpid(), tag: True})
+    lock_fd, refused = _take_lock(lock, {"pid": os.getpid(), tag: True})
     if refused is not None:
         return refused, 3
     try:
@@ -1692,7 +1743,7 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
         _write_json(D / "autopilot_state.json", st)
         return {"ok": True, "code": f"{tag.upper()}D", "run_id": cfg["run_id"], f"{tag}d": done}, 0
     finally:
-        _drop_lock(lock, token or b"")
+        _drop_lock(lock_fd)
 
 
 def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool]) -> bool:
@@ -1732,35 +1783,22 @@ def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[
     return [int(m.group(1)) for n in names for m in [_TAKE_NO.search(n or "")] if m]
 
 
-def _last_sent_fingerprints(muse: Path) -> Dict[str, str]:
-    """{id: render fingerprint of its newest send}, from the ``render_fingerprints.json`` sidecar the engine writes in
-    every ``BATCHES_V2/<batch>/`` (stills and video alike).
+def _refund(it: Dict[str, Any]) -> None:
+    """Give back an attempt that never left the machine, with the design fingerprint recorded before it."""
+    it["attempts"] = max(0, it["attempts"] - 1)
+    if "sent_fingerprint_prev" in it:
+        it["sent_fingerprint"] = it.pop("sent_fingerprint_prev")
 
-    An unreadable sidecar may hold the newest send of any id, so every id whose newest readable entry is older than
-    it maps to "" (unknown = unchanged: the cap holds; Codex AP1 fixes-6 H1), never to an older fingerprint."""
-    rows: List[Tuple[float, Dict[str, Any]]] = []
-    unreadable_at = float("-inf")
-    for f in Path(muse).glob("BATCHES_V2/*/render_fingerprints.json"):
-        try:
-            mtime = f.stat().st_mtime
-        except OSError:
-            unreadable_at = float("inf")
-            continue
-        try:
-            shots = json.loads(f.read_text(encoding="utf-8")).get("shots") or {}
-            if not isinstance(shots, dict):
-                raise ValueError("shots is not an object")
-        except (OSError, ValueError, AttributeError):
-            unreadable_at = max(unreadable_at, mtime)
-            continue
-        rows.append((mtime, shots))
-    out: Dict[str, str] = {}
-    seen_at: Dict[str, float] = {}
-    for mtime, shots in sorted(rows, key=lambda r: r[0]):
-        for k, v in shots.items():
-            if v:
-                out[str(k)], seen_at[str(k)] = str(v), mtime
-    return {k: ("" if seen_at[k] <= unreadable_at else v) for k, v in out.items()}
+
+def _design_changed(it: Mapping[str, Any], muse: Path, ident: str) -> bool:
+    """The design of ``ident`` changed since its last counted send: the recorded ``sent_fingerprint`` is a non-empty
+    string and the current render fingerprint is known and differs. Missing, null, non-string or empty records (older
+    state, never sent) and an unknown current design all mean unchanged: the cap holds (Codex AP1 fixes-6 H1)."""
+    sent = it.get("sent_fingerprint")
+    if not isinstance(sent, str) or not sent:
+        return False
+    cur = _design_fingerprint(muse, ident)
+    return bool(cur) and cur != sent
 
 
 def _design_fingerprint(muse: Path, ident: str) -> str:
@@ -1783,16 +1821,15 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
     """Put stills / video shots of a stopped run back to PENDING after an upstream fix (beat restage, recompile).
 
     Attempts restart from 0 only when the design changed since the last send (its render fingerprint now differs from
-    the one the engine recorded for that send); an unchanged or unknown design keeps its attempts, and one already at
-    max_attempts_per_shot refuses the whole requeue (exit 3 CAP_REACHED; Codex AP1 batch H2). A still is re-keyed:
-    redo, take_index past every take it already made or promoted. Other refusals: see ``_stopped_edit``.
+    the ``sent_fingerprint`` the autopilot recorded when it counted that send); an unchanged or unknown design keeps
+    its attempts, and one already at max_attempts_per_shot refuses the whole requeue (exit 3 CAP_REACHED; Codex AP1
+    batch H2). A still is re-keyed: redo, take_index past every take it already made or promoted. Other refusals: see ``_stopped_edit``.
     """
     why = f"REQUEUE:{reason}" if reason else "REQUEUE"
 
     def edit(st: Dict[str, Any], raw: Mapping[str, Any], cfg: Mapping[str, Any], D: Path, wanted: List[str]) -> Any:
         muse = Path(str(raw["muse_film"]))
-        last = _last_sent_fingerprints(muse)
-        changed = {i: bool(last.get(i)) and _design_fingerprint(muse, i) not in ("", last[i]) for i in wanted}
+        changed = {i: _design_changed(st["stills"].get(i) or st["video"][i], muse, i) for i in wanted}
         cap = int(cfg["max_attempts_per_shot"])
         capped = [i for i in wanted if not changed[i]
                   and int((st["stills"].get(i) or st["video"].get(i) or {}).get("attempts") or 0) >= cap]
@@ -1912,17 +1949,14 @@ def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGE
             else:
                 st["video"][i].update(status="PASS", reason=f"AGENT_REVIEW_PASS:{why}"[:200], pending=[])
             done.append({"id": i, "kind": "still" if still else "take"})
-        last: Optional[Dict[str, str]] = None
         for sid, need in cfg["needs"].items():
             v = st["video"].get(sid)
             if (v and sid not in items and v["status"] in ("FLAGGED", "CAPPED")
                     and str(v.get("reason") or "").startswith("STILL_") and set(need) & set(items)
                     and all(st["stills"][n]["status"] == "PASS" for n in need)):
-                if last is None:
-                    last = _last_sent_fingerprints(Path(muse))
                 # same cap rule as requeue (Codex AP1 batch H2): only a changed design (the approved still is a new
                 # first frame since the last send) earns attempts back; an unchanged one at the cap stays put
-                changed = bool(last.get(sid)) and _design_fingerprint(Path(muse), sid) not in ("", last[sid])
+                changed = _design_changed(v, Path(muse), sid)
                 had = int(v.get("attempts") or 0)
                 if not changed and had >= int(cfg["max_attempts_per_shot"]):
                     done.append({"id": sid, "kind": "video", "requeued": False, "code": "CAP_REACHED", "attempts": had})
@@ -1968,18 +2002,17 @@ def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dic
     film_root = Path(base["film_root"])
     rid = run_id or cfg["run_id"] or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     root = film_root / "_autopilot"
-    alive = pid_alive or LR._pid_alive
     lock = root / "autopilot.lock"
     root.mkdir(parents=True, exist_ok=True)
-    token, refused = _take_lock(lock, alive, {"pid": os.getpid(), "run_id": rid,
-                                              "started_at": datetime.now(timezone.utc).isoformat()})
+    lock_fd, refused = _take_lock(lock, {"pid": os.getpid(), "run_id": rid,
+                                                 "started_at": datetime.now(timezone.utc).isoformat()})
     if refused is not None:
         return refused, 3
     try:
         return _run(cfg, base, raw, rid, root / rid, run_round, muse_cmd or _default_cmd, lane_cmd or _default_cmd,
                     sleep, clock, free_bytes, custody_check, probe_age, reprobe, job_children)
     finally:
-        _drop_lock(lock, token or b"")
+        _drop_lock(lock_fd)
 
 
 def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, free_bytes, custody_check, probe_age,
