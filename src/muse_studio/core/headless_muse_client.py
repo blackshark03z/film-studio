@@ -977,6 +977,16 @@ class HeadlessMuseClient:
 
     async def _rpc_fallback_download(self, page: Any, expected_result_zip: Path, expected_zip_name: str,
                                      account_id: Optional[str], halt_gate: Callable[[], Any]) -> bool:
+        """I2 (a), see `_rpc_fallback_attempt`. Every "no" answer is checked against the page once more: a challenge
+        that made an RPC call fail (or appeared while the identity was being proven) is a block, never a plain
+        failure."""
+        if await self._rpc_fallback_attempt(page, expected_result_zip, expected_zip_name, account_id, halt_gate):
+            return True
+        await self._check_page_errors(page, account_id)
+        return False
+
+    async def _rpc_fallback_attempt(self, page: Any, expected_result_zip: Path, expected_zip_name: str,
+                                    account_id: Optional[str], halt_gate: Callable[[], Any]) -> bool:
         """I2 (a): the result card is open but shows no Download button. Read the result zip through the page's own
         read-only RPC instead, only when its identity is proven (docs/muse/I2_NOTES.md s2.1):
         the batch's dispatch receipt names this zip and its handoff zip; exactly one Muse session carries that handoff

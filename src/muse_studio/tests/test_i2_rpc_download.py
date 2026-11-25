@@ -35,6 +35,17 @@ def zip_bytes(n: int = 3) -> bytes:
 GOOD = zip_bytes()
 
 
+def crc_broken(data: bytes) -> bytes:
+    """A ZIP whose directory is intact (is_zipfile is True) but whose first member's bytes no longer match its CRC."""
+    i = data.index(b"x" * 64)
+    out = data[:i] + b"y" + data[i + 1:]
+    assert zipfile.is_zipfile(io.BytesIO(out)) and zipfile.ZipFile(io.BytesIO(out)).testzip() is not None
+    return out
+
+
+CRC_BAD = crc_broken(GOOD)
+
+
 def file_event(label: str = ZIP, path: Optional[str] = None, byte_len: Any = None, missing: Any = None) -> dict:
     f = {"label": label, "path": path if path is not None else f"sandbox://workspace/{label}",
          "byte_len": len(GOOD) if byte_len is None else byte_len,
@@ -247,6 +258,7 @@ def fails_closed(tmp: Path, page: Page) -> None:
     ("bytes are not a zip", Page(blob=b"<html>nope</html>" * 10,
                                  events=[user_event(HANDOFF), file_event(byte_len=170)])),
     ("bytes are a broken zip", Page(blob=GOOD[:-40] + b"\0" * 40)),
+    ("a member fails its crc", Page(blob=CRC_BAD)),
     ("no gateway runtime", Page(unavailable=True)),
 ])
 def test_an_identity_or_content_failure_raises_the_original_error(tmp_path: Path, quiet: List[Any], case: str,
@@ -298,6 +310,47 @@ def test_a_challenge_during_the_read_is_a_block_and_nothing_is_saved(tmp_path: P
     with pytest.raises(BlockedException):
         download(tmp_path, Page(challenge_on="fs.raw"))
     assert len(quiet) == 1 and nothing_written(tmp_path)
+
+
+@pytest.mark.parametrize("on", ["sessions.list", "chat.history"])
+def test_a_challenge_that_breaks_an_identity_call_is_a_block(tmp_path: Path, quiet: List[Any], on: str) -> None:
+    receipt(tmp_path)
+
+    class BreakingPage(Page):
+        async def evaluate(self, script: str, *a: Any) -> Any:
+            if script == muse_rpc._RPC_JS and a[0][0] == on:
+                self.calls.append(on)
+                self.challenge = True
+                raise RuntimeError("gateway gone")
+            return await super().evaluate(script, *a)
+
+    page = BreakingPage()
+    with pytest.raises(BlockedException):
+        download(tmp_path, page)
+    assert len(quiet) == 1 and "fs.raw" not in page.calls and nothing_written(tmp_path)
+
+
+def test_a_challenge_with_a_failed_proof_is_a_block(tmp_path: Path, quiet: List[Any]) -> None:
+    receipt(tmp_path)
+
+    class LatePage(Page):
+        async def evaluate(self, script: str, *a: Any) -> Any:
+            if script == muse_rpc._RPC_JS and a[0][0] == "chat.history":
+                self.challenge = True             # shown while the history is read; the proof then fails
+            return await super().evaluate(script, *a)
+
+    page = LatePage(events=[user_event(HANDOFF)])
+    with pytest.raises(BlockedException):
+        download(tmp_path, page)
+    assert "fs.raw" not in page.calls and nothing_written(tmp_path)
+
+
+def test_a_crc_broken_zip_keeps_an_existing_target_untouched(tmp_path: Path, quiet: List[Any]) -> None:
+    receipt(tmp_path)
+    (tmp_path / ZIP).write_bytes(b"old")
+    with pytest.raises(GenerationFailedException):
+        download(tmp_path, Page(blob=CRC_BAD))
+    assert (tmp_path / ZIP).read_bytes() == b"old" and not list(tmp_path.glob("*.part"))
 
 
 def test_a_challenge_after_opening_the_card_never_reaches_the_rpc(tmp_path: Path, quiet: List[Any]) -> None:
