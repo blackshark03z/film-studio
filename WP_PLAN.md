@@ -367,3 +367,20 @@ addendum.
 - 31. R5: a variant shot → both waves `parallel_take`, accepted by the fake acquire.
 - 32. R6: the held order `recover-result --discover` → flag → clear check, with a fake `lane_cmd` (exit codes 0/3/6).
 - 33. R8: a stop_reason with all waves DONE → the autopilot is not DONE (exit ≠ 0, ATTENTION line).
+
+## gpt1min defects (coordinator, 2026-11-25) — fixed in this WP
+
+**(1) Receipt schema drift (High)** — commit 1b6ddbe2.
+- Muse batch receipts now carry `{file, shot_id, request_id, status, sha256}` with no `slot_id` or `output_file`. Every item was keyed `''`, so the whole batch went UNKNOWN_SLOT_IN_RESULT and the job was held AMBIGUOUS.
+- `lane_producer._batch_item_key` keys an item by its file stem. Failing that, it needs a **unique** `request_id` (plus `shot_id` when present) match in the job's own slot manifest, and never guesses.
+- A batch item whose `shot_id` disagrees is a RECEIPT_CONFLICT. The sha256 checks are unchanged.
+- `reclassify_job` now cites the batch's own `<batch>_result.zip` and its sha256 in `reclassified`. `lane_intake._late_record` accepts that record as the late-result evidence (`source=reclassify`) under the same exact-evidence, all-or-nothing rules.
+- This changes no evaluated result: classification of a correct receipt is unchanged, and the intake fingerprint is untouched.
+- Real job dbe4532e8bf4 (farmer_gpt1min): reclassify gave COMPLETED. `intake --reconcile-late-result` then registered 5/5 with RESULT_EXACT_EVIDENCE_LATE and settled the broker. Lease L-gpt1min-v1_a-video-acc_aecf92e2-2 is RELEASED and acc_aecf92e2 is ACTIVE. Nothing was re-sent.
+- One alarm: AFP_EVIDENCE_CONFLICT on lane_result.json. The first intake's evidence copy is the pre-reclassify file; the new one is kept in the conflict folder. Expected, and both are kept.
+
+**(2) Cap refusal retried 6x** — commit ea9b0999.
+- BUDGET_EXCEEDED and BUDGET_DAILY_EXCEEDED are now in WAVE_FATAL_CODES: the wave fails on the first refusal and other waves still run. Test: tests/test_s1_cap_failfast.py.
+- The budget double count itself was fixed in 70fe8eb5.
+
+**(3) Stale probe** — covered by the part 3 autopilot re-probe (3C (2) above).
