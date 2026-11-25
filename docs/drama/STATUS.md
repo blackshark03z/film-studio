@@ -1,3 +1,16 @@
+# 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
+- 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
+  so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
+  size qualifier of TWO/OTS framings (CU/ECU/MCU/wide); used by _set_framing, beat_merge._widest, preprod restage
+  checks. Opt-in paths only: flag-off unchanged, no QC/fingerprint change (no version bump needed).
+- Codex: BLOCK (extreme OTS lost rank) -> BLOCK (CU/ECU OTS, Close-up Two-shot) -> NO HIGH, MERGE
+  (D:/film-work/_codex/review_tight3_out.md). Commits 5c146c84, d5dd73bf, 9cbe7b2a.
+- Merge set on main: 1186 passed, 2 skipped (D:/film-work/_merge_tight_main.log). Runtimes kept: -14, -15 (-13 pruned).
+  D: free 6.43 GB.
+- 3C decisions: lane tag -15; re-merge from beats.premerge.json and recompile (C2 must now be Medium Shot);
+  C4 relaxed to any same-character business + line pair merge v2 produces on farmer25 (>= 6 words); if none,
+  NOT_BUILT and business-before-line stays OFF (1-of-2 rule). D2/D3 DIALOGUE_OVER_CAPACITY warns are expected.
+
 # 2026-11-25 night (latest) — 3B merged (7f44f9f9), pushed, tag studio-rt-20261125-14 built; 3C next
 - Codex rounds on 3B: BLOCK (H1 resume re-direct, H2 frozen fill content, H3 restage_red EWS->WS, M4 backspace
   regex) -> BLOCK (resume left BEAT_MERGE_FAILED/PENDING, DIRECTOR_PASS_FAILED behind an OK finish) -> NO HIGH, MERGE
