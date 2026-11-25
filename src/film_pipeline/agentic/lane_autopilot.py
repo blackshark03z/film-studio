@@ -27,6 +27,7 @@ from film_pipeline.agentic import lane_runner as LR
 from film_pipeline.agentic.causal_repair import CausalRepairRouter
 
 SCHEMA = 2
+STATE_REV = 2   # 2: video items carry done_no_ev (F2); an older state with processed rows is not resumed
 SIGNED = "agent:autopilot (delegated by owner-khoikk03, OWNER_POLICY.md)"
 GIB = 1024 ** 3
 AP_KEYS = ("stills", "video", "needs", "wave_size", "max_attempts_per_shot", "max_sends", "max_rounds",
@@ -614,6 +615,9 @@ class Ctx:
         v: List[str] = []
         for sid, it in self.video.items():
             if it["status"] != "PENDING" or it["pending"] or sid in held:
+                continue
+            if it.get("done_no_ev"):
+                self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
                 continue
             need = self.cfg["needs"].get(sid, [])
             bad = [n for n in need if self.stills[n]["status"] in ("FLAGGED", "CAPPED")]
@@ -1283,7 +1287,9 @@ class Ctx:
         again = False
         for s in regressed:
             it = self.video[s]
-            if st["final_loops"] < 1 and st["round"] < self.cfg["max_rounds"] and it["attempts"] < self.max_attempts:
+            if it.get("done_no_ev"):   # F2: a resend could double a take whose result is still unknown
+                self.set_status("video", s, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+            elif st["final_loops"] < 1 and st["round"] < self.cfg["max_rounds"] and it["attempts"] < self.max_attempts:
                 it.update(status="PENDING", reason="FINAL_AUDIT_REJECT", rejected=True)
                 again = True
             else:
@@ -1355,7 +1361,7 @@ def _new_state(run_id: str, cfg: Mapping[str, Any]) -> Dict[str, Any]:
             "breaker": {"dead": 0, "open": False, "probes": 0, "next_probe_at": 0, "opened_at": 0, "attn": False},
             "quota": {"waits": 0, "wait_s": 0, "probe": False, "attn": False},
             "held": {}, "jobs": {}, "disk": {"waited_s": 0, "attn": False}, "reprobe_retry": 0, "final_audit": None,
-            "final_loops": 0, "variants_sent_today": {"day": "", "n": 0},
+            "final_loops": 0, "variants_sent_today": {"day": "", "n": 0}, "state_rev": STATE_REV,
             "metrics": {"done_at": {}, "queued_at": {}, "still_pass_at": {}, "still_to_video_s": [], "variant_slots": 0}}
 
 
@@ -1437,15 +1443,19 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
     D = Path(D)
     D.mkdir(parents=True, exist_ok=True)
     st = _read_json(D / "autopilot_state.json", None)
+    predates = False
     if not isinstance(st, dict) or st.get("schema") != SCHEMA:
         st = _new_state(rid, cfg)
     else:
+        predates = int(st.get("state_rev") or 0) < STATE_REV and bool(st.get("processed"))
         fresh = _new_state(rid, cfg)
         for kind in ("stills", "video"):
             for i, it in fresh[kind].items():
                 st[kind].setdefault(i, it)
         for k, v in fresh.items():
             st.setdefault(k, v)
+        if predates:
+            st["state_rev"] = 0   # stays refused on every rerun until a person moves the state aside
         for k, h in list(st["held"].items()):   # F3: migrate holds saved before F4 (key = shot id, no sid/kind)
             if isinstance(h, dict) and not h.get("sid"):
                 h["sid"] = k
@@ -1467,7 +1477,11 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
               free_bytes=free_bytes, custody_check=custody_check, probe_age=probe_age, reprobe=reprobe,
               job_children=job_children)
     ctx.save()
-    ctx.run()
+    if predates:   # F2a: never resume it (a refunded DONE wave could be resent); a person decides
+        ctx.stop("STATE_PREDATES_F2", "autopilot_state.json was written before the done_no_ev marker; "
+                 "check every processed video wave for a DONE row without job evidence, then move the state aside")
+    else:
+        ctx.run()
     # DONE gate: every item PASS, a clean full audit, clear custody everywhere, nothing held, no stop
     items = {"stills": {i: it["status"] for i, it in st["stills"].items()},
              "video": {s: it["status"] for s, it in st["video"].items()}}

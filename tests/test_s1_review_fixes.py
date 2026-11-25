@@ -341,3 +341,45 @@ def test_a_changed_classification_keeps_the_existing_zip_citation(tmp_path):
     (job / "lane_result.json").write_text(json.dumps(doc), encoding="utf-8")
     assert lp.reclassify_job(job, now=1_800_000_100)["changed"]
     assert _result(job)["reclassified"]["result_zip_sha256"] == hashlib.sha256(b"zip A").hexdigest()
+
+
+# ---- re-review 2 F2a: a state written before the done_no_ev marker is never resumed ----
+def test_a_state_from_before_the_marker_stops_instead_of_resuming(tmp_path):
+    w = World(tmp_path, stills=(), video=("V1",), needs={})
+    w.go()
+    sp = next(Path(tmp_path).rglob("autopilot_state.json"))
+    st = json.loads(sp.read_text(encoding="utf-8"))
+    st.pop("state_rev")
+    st["stop"] = ""
+    st["video"]["V1"].update(status="PENDING", pending=[])
+    sp.write_text(json.dumps(st), encoding="utf-8")
+    n = len(w.sent)
+    for _ in range(2):   # refused on every rerun
+        out, code = w.go()
+        assert (code, out["code"]) == (1, "STATE_PREDATES_F2") and len(w.sent) == n
+
+
+# ---- re-review 2 F2b: neither the final audit nor pick re-opens a shot marked done_no_ev ----
+def _bare_ctx(tmp_path, muse):
+    cx = AP.Ctx.__new__(AP.Ctx)
+    cx.st = AP._new_state("r9", {"stills": [], "video": ["V1"]})
+    cx.cfg = {"reconcile_settle_s": 10, "max_rounds": 9, "needs": {}}
+    cx.D, cx.muse, cx.film_root, cx.py = tmp_path / "logs9", muse, tmp_path / "f9", "python"
+    cx.attn_path, cx.max_attempts, cx._defer, cx.clock = tmp_path / "f9" / "ATTENTION.md", 3, 0, lambda: 0.0
+    cx.lock, cx.run_id, cx.base = __import__("threading").RLock(), "r9", {"accounts": ["A"]}
+    return cx
+
+
+def test_a_final_audit_regression_flags_a_done_no_ev_shot_instead_of_rebuilding(tmp_path):
+    muse = tmp_path / "m"
+    muse.mkdir()
+    (muse / "qc_audit_report.json").write_text(json.dumps({"failed_or_missing": [{"shot_id": "V1", "reason": "MISSING_CLIP"}],
+                                                          "passed_clips": {}}), encoding="utf-8")
+    cx = _bare_ctx(tmp_path, muse)
+    cx.muse_cmd = lambda argv: (0, "")
+    it = cx.video["V1"]
+    it.update(status="PASS", attempts=1, done_no_ev=True)
+    assert cx.final_audit() is False
+    assert (it["status"], it["reason"]) == ("FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+    it.update(status="PENDING")
+    assert cx.pick() == ([], []) and it["status"] == "FLAGGED"
