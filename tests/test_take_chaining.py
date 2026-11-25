@@ -938,3 +938,64 @@ def test_the_tear_guard_only_drops_a_fact_word_next_to_the_eyes():
     shots = [shot(1, chars=("ANDRE",), action_summary="Andre has a bleeding nose and swollen eyes.")]
     st = tc.continuity_states(BIBLE, beats_for(shots), shots)
     assert st["S1"]["characters"]["ANDRE"]["injury"]
+
+
+# ------------------------------------------------------------------------------------- Codex AP1 fixes-6 M3-M6
+def _each_alone(shots):
+    """Each shot in its own scene: facts are never inherited from the shot before."""
+    return {s["shot_id"]: tc.continuity_states(BIBLE, beats_for([s]), [s])[s["shot_id"]] for s in shots}
+
+
+def test_single_quoted_speech_is_not_a_fact_and_not_time_or_weather():
+    # M3: 'It will rain at night' is a line, not night and not rain; an apostrophe ("Andre's") is not a quote.
+    shots = [shot(1, chars=("ANDRE",), action_summary="Andre whispers, 'It will rain at night, I am soaked.'"),
+             shot(2, chars=("ANDRE",), action_summary="Andre says it will rain at night."),
+             shot(3, chars=("ANDRE",), action_summary="Andre's shirt is soaked.")]
+    st = _each_alone(shots)
+    assert st["S1"]["characters"]["ANDRE"]["wet"] is None
+    assert st["S1"]["time_of_day"] != "night" and st["S1"]["weather"] == "indoors, dry"
+    assert st["S2"]["time_of_day"] != "night" and st["S2"]["weather"] == "indoors, dry"   # speech clause
+    assert st["S3"]["characters"]["ANDRE"]["wet"]
+
+
+def test_acted_time_and_weather_still_count_outside_speech():
+    shots = [shot(1, chars=("ANDRE",), action_summary="Andre walks out into the rain at night.")]
+    st = _each_alone(shots)
+    assert st["S1"]["time_of_day"] == "night" and st["S1"]["weather"] not in (None, "indoors, dry")
+
+
+def test_a_possessive_pronoun_after_an_object_belongs_to_the_clause_subject():
+    # M4: "Andre lifts Mia with his bruised wrist" -> Andre's injury; a verb before the pronoun keeps the nearest name.
+    shots = [shot(1, chars=("ANDRE", "MIA"), action_summary="Andre lifts Mia with his bruised wrist."),
+             shot(2, chars=("ANDRE", "MIA"), action_summary="Mia watches Andre rub his bruised wrist."),
+             shot(3, chars=("ANDRE", "MIA"), action_summary="Andre holds Mia's bruised wrist.")]
+    st = _each_alone(shots)
+    assert st["S1"]["characters"]["ANDRE"]["injury"] and st["S1"]["characters"]["MIA"]["injury"] is None
+    assert st["S2"]["characters"]["ANDRE"]["injury"] and st["S2"]["characters"]["MIA"]["injury"] is None
+    assert st["S3"]["characters"]["MIA"]["injury"] and st["S3"]["characters"]["ANDRE"]["injury"] is None
+
+
+def test_eyes_as_a_verb_is_not_a_tear_marker():
+    # M5: "soaked and eyes the barn" keeps wet; "wet eyes" / "eyes red and wet" stay tears.
+    shots = [shot(1, chars=("ANDRE",), action_summary="Andre stands soaked and eyes the barn."),
+             shot(2, chars=("ANDRE",), action_summary="Andre looks down with wet eyes."),
+             shot(3, chars=("ANDRE",), opening_state="Andre, eyes red and wet, stands still.")]
+    st = _each_alone(shots)
+    assert st["S1"]["characters"]["ANDRE"]["wet"]
+    assert st["S2"]["characters"]["ANDRE"]["wet"] is None and st["S3"]["characters"]["ANDRE"]["wet"] is None
+
+
+def test_derivation_2_facts_on_an_accepted_take_are_re_derived(tmp_path):
+    # M6: a sentence compiled by derivation 2 (before the fixes-6 rules) must not stay frozen as current.
+    assert tc.DERIVATION >= 3
+    raw = _old_derivation_film(tmp_path)
+    m = json.loads((tmp_path / "shots_manifest.json").read_text(encoding="utf-8"))
+    for s in m["shots"]:
+        s["continuity"]["derivation"] = 2
+    (tmp_path / "shots_manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    accept(tmp_path, "S1")
+    manifest = {"shots": copy.deepcopy(raw)}
+    tc.annotate(tmp_path, BIBLE, beats_for(raw), manifest)
+    s1 = by_id(manifest, "S1")
+    assert "frozen" not in s1["chain"] and "asks it quietly" not in s1["compiled_prompt"]
+    assert s1["continuity"]["derivation"] == tc.DERIVATION
