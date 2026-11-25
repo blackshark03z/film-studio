@@ -123,6 +123,13 @@
 - Full muse_studio suite (TMP on D:): 1833 passed, 1 failed - test_v50_turnarounds_and_cinematic_cutaways (resume
   manifest 13 shots, expected 12). Pre-existing: fails on eb8ff733, 22d6120f and before the S1 merge. Open, not AP1.
 - Owner 2026-11-25: never call Gemini or agy from this project (OWNER_POLICY Video provider item 5).
+  Hard block in code (6f9f11c4): film_pipeline/no_gemini.refuse_real_call before every Gemini urlopen (qc_media
+  list/advisory, gemini_semantic); script_ingestor._call_gemini_llm returns None. No flag lifts it. tests/test_no_gemini.py.
+- Codex review of the AP1 batch (HEAD 1ee70062; out: D:/film-work/_codex/review_ap1_batch_out.md): 2 High, 4 Medium,
+  sent to AP1 to fix on claude/ap1-fixes. H1: take_chaining.py:749 a shot in both passed_old and in_flight gets
+  unfrozen by DERIVATION (in-flight prompt changes). H2: lane_autopilot.py:1644 requeue resets attempts, so a CAPPED
+  shot can get a send past max_attempts_per_shot. M3-M5: continuity facts from quoted speech / wrong bearer
+  ("Mia watches Andre limp") / tear guard too broad. M6: runtime preflight abspath("python") vs PATH (use which).
 - Test env: C: has ~4.9 GB free, below the 5 GB LOW_DISK floor -> lane_runner tests fail falsely when TMP is on C:.
   Run pytest with TMP=TEMP=D:/film-work/_pytest_tmp.
 
