@@ -14,7 +14,7 @@ import math
 import unicodedata
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 try:
     from . import dialogue_budget as _budget
@@ -411,6 +411,43 @@ class ScreenplayCompiler:
             k in f_low for k in ("wide", "two", "over-the-shoulder", "ots", "group", "across", "standoff")
         )
 
+    # Words that describe a face (or what sits on it) in a `look_verbatim` clause.
+    _FACE_TRAIT_RX = re.compile(
+        r"\b(face|faces|facial|eyes?|eyebrows?|brows?|eyelids?|lashes|gaze|hair|haired|stubble|beard|bearded|"
+        r"moustache|mustache|goatee|sideburns|lips?|mouth|smile|smiling|smirk\w*|grin\w*|jaw\w*|chin|cheeks?|"
+        r"cheekbones?|temples?|forehead|nose|teeth|freckles|glasses|spectacles|expression|features)\b",
+        re.I,
+    )
+
+    @staticmethod
+    def _is_face_free_insert(beat: Mapping[str, Any]) -> bool:
+        """An insert whose lead face is out of frame by design: `lead_face_required` is false and the beat is an
+        insert / body-part shot (framing gate class or insert/macro framing). AP1 S603: the face description and
+        "isolating facial emotion" in such a prompt pulled the camera back until the lead's face entered the frame."""
+        if beat.get("lead_face_required") is not False:
+            return False
+        gate = beat.get("framing_gate") if isinstance(beat.get("framing_gate"), Mapping) else {}
+        if "INSERT_OR_BODY_PART" in (gate.get("classes") or []):
+            return True
+        f_low = str(beat.get("framing") or "").lower()
+        return any(k in f_low for k in ("insert", "macro"))
+
+    @classmethod
+    def strip_face_traits(cls, look: str) -> str:
+        """`look` without its face clauses (face, hair, eyes, beard, glasses...): age, build, skin tone and clothing
+        stay, so a hands-only insert keeps the skin tone and sleeves. A leading clause that names the face keeps the
+        text before " with "."""
+        clauses = [c.strip() for c in re.split(r"[,;]", look or "") if c.strip()]
+        kept: List[str] = []
+        for n, clause in enumerate(clauses):
+            if not cls._FACE_TRAIT_RX.search(clause):
+                kept.append(clause)
+            elif n == 0:
+                head = re.split(r"\s+with\s+", clause, maxsplit=1)[0].strip()
+                if head and not cls._FACE_TRAIT_RX.search(head):
+                    kept.append(head)
+        return ", ".join(kept) if kept else "a realistic adult character"
+
     @staticmethod
     def _infer_lens_and_depth(framing: str, explicit_lens: Optional[str]) -> Tuple[int, str]:
         """Tự động chọn tiêu cự điện ảnh (Lens Psychology) và chiều sâu trường ảnh theo cỡ cảnh."""
@@ -770,6 +807,9 @@ class ScreenplayCompiler:
             if state_insert or empty_scene:
                 primary_char, primary_cid = {}, None
             char_desc = primary_char.get("look_verbatim", "a realistic adult character")
+            face_free_insert = cls._is_face_free_insert(b)
+            if face_free_insert:
+                char_desc = cls.strip_face_traits(char_desc)
             wardrobe = (b.get("wardrobe_override") or "").strip() or cls._resolve_chapter_wardrobe(primary_char, chapter_id, beat_id)
             if wardrobe:
                 sep = " " if char_desc.rstrip().endswith(".") else ". "
@@ -829,6 +869,8 @@ class ScreenplayCompiler:
                 dof_clause = "shallow macro depth of field with the stationary prop in focus"
             elif is_prop_insert:
                 dof_clause = "shallow macro depth of field with the prop and fingers in focus"
+            elif face_free_insert:
+                dof_clause = dof_clause.replace("isolating facial emotion", "isolating the detail in focus")
             camera_angle = (b.get("camera_angle") or "").strip() or None
             lighting_mood = (b.get("lighting_mood") or loc_info.get("lighting_mood") or "").strip() or None
             raw_cam_motion = (b.get("camera_motion") or "static").strip()
