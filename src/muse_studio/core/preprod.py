@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
+    from . import dialogue_budget
     from .srt_diarizer import parse_srt
     from .srt_normalizer import SRTNormalizer
     from .screenplay_compiler import ScreenplayCompiler, StoryBibleError
@@ -37,6 +38,7 @@ try:
     from . import preprod_axis as axis_mod
     from . import kf_staging
 except ImportError:  # pragma: no cover - legacy flat import path
+    from core import dialogue_budget
     from core.srt_diarizer import parse_srt
     from core.srt_normalizer import SRTNormalizer
     from core.screenplay_compiler import ScreenplayCompiler, StoryBibleError
@@ -50,7 +52,7 @@ SCHEMA_VERSION = "preprod/1"
 DEFAULT_CHUNK_SEGMENTS = 30
 MAX_FORCED_SEGMENT_WORDS = 40
 MIN_TAIL_SEGMENTS = 8
-SYNTH_WORDS_PER_S = 2.4
+SYNTH_WORDS_PER_S = dialogue_budget.SPEECH_WORDS_PER_S
 
 FRAMINGS = (
     "Wide Establishing Shot",
@@ -448,8 +450,8 @@ Rules (read all before writing)
    `dialogue`, `narration` or `sound`. Keep source order: within a beat and across beats the ids only increase.
    CONTEXT lines are read-only; never use their ids. Do not retype or change source text: list ids only.
 2. Dialogue: a line spoken by a character on screen -> `dialogue` ids + `speaker` (CHAR id, must be in
-   `characters_present`). One speaker per beat. Keep a beat's dialogue to about 20 words (2 short sentences);
-   a longer speech becomes several consecutive beats. `>>` marks a new speaker turn in the source; a turn may
+   `characters_present`). One speaker per beat. Keep a beat's dialogue to at most {dlg_words} words (one sentence;
+   {dlg_words_2} words in two sentences); a longer speech becomes several consecutive beats. `>>` marks a new speaker turn in the source; a turn may
    still be the narrator.
 3. Narration (third-person narrator lines) -> `narration` ids; the beat's `action_summary` shows what the line
    tells as picture, performance or sound. Narration about faces, hands or props becomes performance, not text.
@@ -510,7 +512,9 @@ def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Di
     last = ordered_ids.index(chunk["segment_ids"][-1])
     before = [seg_by_id[i] for i in ordered_ids[max(0, first - 5):first]]
     after = [seg_by_id[i] for i in ordered_ids[last + 1:last + 4]]
-    rules = _CHUNK_RULES.format(framings=" | ".join(FRAMINGS), chunk=chunk["chunk_id"].upper())
+    rules = _CHUNK_RULES.format(
+        framings=" | ".join(FRAMINGS), chunk=chunk["chunk_id"].upper(),
+        dlg_words=dialogue_budget.max_words(), dlg_words_2=dialogue_budget.max_words(sentences=2))
     lines = [
         f"# Pre-production task: beats for {chunk['chunk_id']} ({chunk['chapter_id']} \"{chunk['chapter_title']}\")",
         "",
@@ -1184,6 +1188,7 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
     seg_by_id = {s["id"]: s for s in segments}
     bible_ans, _ = _load_answer(Path(man["bible"]["answer"]))
     bible = build_story_bible(bible_ans, man["source_path"])
+    bible["world_rules"][ScreenplayCompiler.REQUEST_10S_KEY] = ScreenplayCompiler.request_10s_for_project(project_dir)
     char = {c["id"]: c for c in bible["characters"]}
     stats: Dict[str, Any] = {"defaults": {}, "dialogue_splits": 0, "gaze_dropped": [], "staging_dropped": []}
 

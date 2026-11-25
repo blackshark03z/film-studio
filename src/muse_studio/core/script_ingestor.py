@@ -14,10 +14,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
+    from . import dialogue_budget
+    from .screenplay_compiler import ScreenplayCompiler
     from .staging import plan_staging
     from .srt_diarizer import parse_srt
     from .srt_normalizer import SRTNormalizer
 except ImportError:
+    from core import dialogue_budget
+    from core.screenplay_compiler import ScreenplayCompiler
     from core.staging import plan_staging
     from core.srt_diarizer import parse_srt
     from core.srt_normalizer import SRTNormalizer
@@ -174,33 +178,45 @@ class ScriptIngestor:
         }
 
     @staticmethod
-    def _split_long_dialogue(text: str, max_words: int = 26) -> List[str]:
+    def _split_long_dialogue(text: str, clip_s: float = dialogue_budget.CLIP_S) -> List[str]:
+        """Split a spoken line so every part fits one clip. The fit is the compiler's own estimate
+        (`ScreenplayCompiler.estimate_dialogue_timing`: same tokenizer, sentence pauses, start and speech tail), never a
+        separate word count. Parts are verbatim slices: whole sentences are grouped while they fit; one sentence over the
+        capacity is cut at a word boundary (preferably after a comma or semicolon)."""
         cleaned = re.sub(r"\s+", " ", (text or "").strip()).strip('"“”')
-        words = cleaned.split()
-        if len(words) <= max_words:
-            return [cleaned] if cleaned else []
+        if not cleaned:
+            return []
+
+        def fits(part: str) -> bool:
+            return ScreenplayCompiler.estimate_dialogue_timing(part, clip_s)["status"] == "FITS"
+
+        if fits(cleaned):
+            return [cleaned]
 
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
-        if len(sentences) <= 1:
-            chunks = []
-            for i in range(0, len(words), max_words):
-                chunks.append(" ".join(words[i : i + max_words]))
-            return chunks
+        pieces: List[str] = []
+        for sent in sentences:
+            if fits(sent):
+                pieces.append(sent)
+                continue
+            words = sent.split()
+            while words:
+                n = 1
+                while n < len(words) and fits(" ".join(words[: n + 1])):
+                    n += 1
+                comma = [k for k in range(n // 2, n) if words[k - 1].endswith((",", ";"))]
+                if n < len(words) and comma:
+                    n = comma[-1]
+                pieces.append(" ".join(words[:n]))
+                words = words[n:]
 
         grouped: List[str] = []
-        buf: List[str] = []
-        buf_count = 0
-        for sent in sentences:
-            wc = len(sent.split())
-            if buf and (buf_count + wc > max_words):
-                grouped.append(" ".join(buf))
-                buf = [sent]
-                buf_count = wc
+        for piece in pieces:
+            cand = f"{grouped[-1]} {piece}" if grouped else ""
+            if grouped and fits(cand):
+                grouped[-1] = cand
             else:
-                buf.append(sent)
-                buf_count += wc
-        if buf:
-            grouped.append(" ".join(buf))
+                grouped.append(piece)
         return grouped
 
     @classmethod
@@ -991,6 +1007,7 @@ class ScriptIngestor:
 
         bible_out = project_dir / "story_bible.json"
         beats_out = project_dir / "beats.json"
+        story_bible["world_rules"][ScreenplayCompiler.REQUEST_10S_KEY] = ScreenplayCompiler.request_10s_for_project(project_dir)
         bible_out.write_text(json.dumps(story_bible, indent=2, ensure_ascii=False), encoding="utf-8")
         beats_out.write_text(json.dumps(beats_doc, indent=2, ensure_ascii=False), encoding="utf-8")
 

@@ -8,6 +8,7 @@ Chuẩn hóa thư mục `assets/{anchors,setups,keyframes}` trong từng dự á
 """
 
 import json
+import logging
 import re
 import secrets
 from pathlib import Path
@@ -44,8 +45,24 @@ except ImportError:
     )
 
 
+logger = logging.getLogger(__name__)
+
+# A still draws at most this many characters (reference slots and the two-shot prompt); the limit is a
+# generator constraint, so a third present character is dropped from the still, never silently.
+MAX_STILL_CHARACTERS = 2
+REF_CHARACTER_DROPPED = "REF_CHARACTER_DROPPED"
+
+
+def dropped_still_characters(chars_present: List[str]) -> Tuple[List[str], List[str]]:
+    """Return (kept, dropped) character ids for a still, keeping the first MAX_STILL_CHARACTERS."""
+    return list(chars_present[:MAX_STILL_CHARACTERS]), list(chars_present[MAX_STILL_CHARACTERS:])
+
+
 class KeyframeComposer:
     """Quản lý sinh, kiểm định và lập chỉ mục bộ Keyframe `00.png` theo từng bối cảnh."""
+
+    # Structured warnings of the last plan_missing_scene_keyframes call (reset on every call).
+    last_plan_warnings: List[Dict[str, Any]] = []
 
     TURNAROUND_PROMPTS = {
         "three_quarter": (
@@ -377,6 +394,8 @@ class KeyframeComposer:
         from muse_studio.core.screenplay_compiler import ScreenplayCompiler
 
         planned: Dict[str, KeyframeItem] = {}
+        plan_warnings: List[Dict[str, Any]] = []
+        cls.last_plan_warnings = plan_warnings
         for shot in manifest.get("shots", []):
             kf_key = shot.get("keyframe_key")
             if not kf_key:
@@ -420,7 +439,19 @@ class KeyframeComposer:
                 if hand_appearance_ref:
                     refs.append(hand_appearance_ref)
             else:
-                for cid in chars_present[:2]:
+                kept_ids, dropped_ids = dropped_still_characters(chars_present)
+                if dropped_ids:
+                    warning = {
+                        "code": REF_CHARACTER_DROPPED,
+                        "shot_id": shot.get("shot_id"),
+                        "kf_id": kf_key,
+                        "kept": kept_ids,
+                        "dropped": dropped_ids,
+                        "limit": MAX_STILL_CHARACTERS,
+                    }
+                    plan_warnings.append(warning)
+                    logger.warning("%s %s", REF_CHARACTER_DROPPED, json.dumps(warning, ensure_ascii=False))
+                for cid in kept_ids:
                     c_info = char_map.get(cid)
                     cp = cls._resolve_character_ref(c_info, framing, anchors_dir)
                     if cp and cp not in refs:
@@ -477,7 +508,7 @@ class KeyframeComposer:
 
                 # Each one stands on the side its axis_gaze implies (eyes point screen-left -> stands screen-right),
                 # so the pair faces each other whatever the order of characters_present (L58).
-                pair = [(cid, char_map.get(cid, {})) for cid in chars_present[:2]]
+                pair = [(cid, char_map.get(cid, {})) for cid in chars_present[:MAX_STILL_CHARACTERS]]
                 (left_id, left), (right_id, right) = (
                     pair if pair_placement(pair[0][1], pair[1][1])[0] is pair[0][1] else pair[::-1]
                 )

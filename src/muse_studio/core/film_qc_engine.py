@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-25.5"
+QC_ENGINE_VERSION = "2026-11-25.7"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1663,6 +1663,12 @@ class FilmQCEngine:
 
     # ----------------- 4. TỔNG HỢP & PHÁN QUYẾT QC 5 CỔNG (VERDICT) -----------------
     @staticmethod
+    def is_spoken_line(text: Optional[str]) -> bool:
+        """A line is dialogue when it holds at least one letter or digit once punctuation and whitespace are stripped:
+        "No." and "Go!" are spoken lines (they take the ASR path), "" / " " / "..." are silent."""
+        return bool(re.sub(r"[\W_]+", "", text or ""))
+
+    @staticmethod
     def fallback_trim_target_s(shot_spec: Dict[str, Any], clip_duration_s: float) -> float:
         """Trim target of a non-dialogue clip: the shot's `target_trim_duration_s` (a `long_shots` silent shot always
         carries its 8 s), else 3.5 s for a <=5.5 s clip and 7.5 s for a longer one."""
@@ -1673,13 +1679,16 @@ class FilmQCEngine:
 
     @staticmethod
     def min_duration_for_shot(shot_spec: Dict[str, Any]) -> float:
-        """Shortest clip / kept window accepted for a shot: 2.5 s (<=5.5 s shot), 3.0 s otherwise. Only a long SILENT
-        clip (`long_shots`: a >5.5 s silent shot with a trim target >=6.5 s) raises it to 60% of the target, capped at
-        5.0 s; dialogue and narrated shots (10 s clip, 7.5 s trim) keep 3.0 s, so a flag-off project is unchanged."""
+        """Shortest clip / kept window accepted for a shot: 2.5 s (<=5.5 s shot, or a silent shot whose short trim of
+        <=5 s is cut from a 10 s take), 3.0 s otherwise. Only a long SILENT clip (a >5.5 s silent shot with a trim
+        target >=6.5 s) raises it to 60% of the target, capped at 5.0 s; dialogue and narrated shots (10 s clip,
+        7.5 s trim) keep 3.0 s."""
         dur = float(shot_spec.get("duration_s", 10.0))
-        base = 2.5 if dur <= 5.5 else 3.0
         trim = shot_spec.get("target_trim_duration_s")
-        if trim and float(trim) >= 6.5 and dur > 5.5 and shot_spec.get("audio_mode") == "SILENT_ACTION":
+        silent = shot_spec.get("audio_mode") == "SILENT_ACTION"
+        short_trim_of_long_clip = bool(silent and shot_spec.get("short_use") and trim and 0 < float(trim) <= 5.0)
+        base = 2.5 if dur <= 5.5 or short_trim_of_long_clip else 3.0
+        if trim and float(trim) >= 6.5 and dur > 5.5 and silent:
             return max(base, min(5.0, round(0.6 * float(trim), 2)))
         return base
 
@@ -1725,7 +1734,7 @@ class FilmQCEngine:
             defects.append(f"DEFECT_CORRUPT_STREAM: {decode_msg}")
 
         expected_dialogue = (shot_spec.get("dialogue") or shot_spec.get("dialogue_text") or "").strip()
-        has_dialogue = len(expected_dialogue) > 3
+        has_dialogue = cls.is_spoken_line(expected_dialogue)
         staging_kind = (shot_spec.get("staging") or {}).get("kind")
 
         # Gate 2 & Gate 3 (Luma / Freeze / Flicker)
@@ -1951,7 +1960,13 @@ class FilmQCEngine:
 
         # Tính toán cửa sổ cắt tối ưu cho hậu kỳ (khử khoảng chết 2 đầu)
         if staging_kind == "source_action":
-            trim_in, trim_out = 0.0, duration
+            # The whole clip, except for a short use cut from a 10 s request (`short_use`, set by the compiler only when the
+            # project opted in to the 10 s request): its authored hold (target_trim 5 s) is the used window, so the
+            # request changed and the window did not. Every other source action keeps its whole clip, as before.
+            hold = shot_spec.get("target_trim_duration_s")
+            hold = float(hold) if isinstance(hold, (int, float)) and not isinstance(hold, bool) and hold > 0 else None
+            trim_in = 0.0
+            trim_out = hold if shot_spec.get("short_use") and hold is not None and duration > hold + 0.5 else duration
         elif has_dialogue and speech_end_s is not None:
             trim_in = max(0.0, round((speech_start_s or 0.0) - 0.25, 2))
             trim_out = min(duration, round(speech_end_s + 0.60, 2))

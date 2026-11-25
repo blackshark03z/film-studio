@@ -823,7 +823,8 @@ def _base_fill(anchor: Dict[str, Any], cls: str, n: int, cfg: DirectorPassConfig
         "source_start_s": t0, "source_end_s": t0,
         "source_reference": "director_pass gap-fill (no source line)",
         "generability": {"level": generability[0], "reason": generability[1]},
-        # explicit short clip: T1 `long_shots` would otherwise read a bare short trim as a legacy default (trim <= 4.5)
+        # explicit short use (the compiler still requests a 10 s clip): T1 `long_shots` would otherwise read a bare short
+        # trim as a legacy default (trim <= 4.5)
         "duration_s": 5, "target_trim_duration_s": min(float(cfg.fill_trim_s.get(cls, 3.5)), 4.5),
         "lead_face_required": lead_face,
         "director_pass": {"inserted": True, "class": cls, "anchor_beat_id": anchor.get("beat_id"),
