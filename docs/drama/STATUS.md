@@ -1,4 +1,4 @@
-# 2026-11-25 ~late — Muse 10 s finding; phased plan; T1 + T4 merged; T2 in Codex re-review
+# 2026-11-25 ~late — Phase 1 DONE: T1 + T2 + T4 merged, main pushed, tag studio-rt-20261125-12; Muse 10 s finding; phased plan
 - Owner-confirmed fact: Muse renders every shot natively at 10 s (1280x720, 24 fps); shorter/longer clips are the
   Muse agent cutting/joining. Our 5 s / 3.5 s silent defaults (from 725a7f06) wasted ~2/3 of each render. New rule:
   always request 10 s, choose the used window ourselves (trim). Memory muse-video-limits updated.
@@ -14,11 +14,13 @@
 - Merged: T1 long shots (df43513b, Codex MERGE; fixes e5b9e10c: QC_ENGINE_VERSION 2026-11-25.5, clamped 10 s short
   beats keep trim <=4.5 + BEAT_DURATION_CLAMPED warning); T4 qc lock + poll overhead (0b8eb2c6, Codex MERGE after two
   re-reviews: resume keeps qc_drain_issues; UI RUNNING/BUSY stays outstanding). tests/test_lane_runner.py 201 passed.
-- T2 framing gate (claude/happy-heisenberg-7bcb95 tip 03747b9e): fixes Codex H1 (sustained large wrong lead face now
-  REJECTs) and H2 (a wide is never tightened); child reports 270 passed; Codex re-review running.
-- Main is NOT pushed yet (local plan commits + merges). Next: T2 verdict -> merge -> full merge test set
-  (D:/film-work/_merge_tests.txt) -> visibility PRIVATE check -> push -> tag studio-rt-20261125-12
-  (--browsers-from D:/film-work/_rt/studio-rt-20261125-11.browsers) -> P3A executor (Sonnet).
+- T2 framing gate merged (fd86247f, Codex MERGE after 3 re-reviews: sustained large wrong lead face REJECTs; a wide
+  is never tightened; a beat with a bound still stays frozen/WARN on resume, fresh beats still gated).
+- Full merge set (D:/film-work/_merge_tests.txt): 1019 passed, 2 skipped. Visibility PRIVATE; main pushed
+  (f53219c2..7d32b9db). Annotated tag studio-rt-20261125-12 on 7d32b9db pushed + runtime built (pruned -10, -5;
+  kept -11). Note: runtime build needs the annotated tag to exist first.
+- Next: P3A quick fixes executor (Sonnet, own worktree) per THROUGHPUT_PLAN.md 3A; then 3B chunker 7-10 s + T5-B;
+  then 3C probe batch on runtime -12 (or later tag).
 
 # 2026-11-25 ~12:35 — D29e merged, tag -11; s27 closed; sample delivered; Owner throughput + directing goals; T1/T2/T4/T5-A running
 - D29e merged (cd02cdb9): receipt status "succeeded" accepted by exact identity; --reconcile-request-held re-opens
