@@ -115,6 +115,11 @@ LANE_EXIT_QUOTA_OUT = 8   # muse_studio.core.lane_producer.EXIT_QUOTA_OUT: Muse 
 STEP_OPEN = ("PENDING", "RUNNING", "FAILED")   # qc_state / ui_state values that still owe the step (s7.3)
 STEP_CLAIM_TTL_S = 3600.0                       # a RUNNING claim older than this belongs to a dead intake
 STEP_TIMEOUT_S = 1800.0
+# T4: qc-audit is project-wide and idempotent (cached), so an intake must never fail or block a lane because another
+# writer holds Muse's project lock. The child waits at most this long for it; exit QC_LOCK_BUSY_EXIT then DEFERS the step
+# (back to PENDING, no ALARM) for the next intake / the runner's end-of-run drain instead of failing it.
+QC_INTAKE_LOCK_WAIT_S = 90.0
+QC_LOCK_BUSY_EXIT = 3          # muse_studio.cli.cmd_qc_audit: project lock still held after the wait
 HALT_RESUME_TIMEOUT_S = 180.0   # intake must not block on the Muse halt publication (Muse's own lock timeout is 60 s)
 CLEAR_HALT_TIMEOUT_S = 180.0
 UI_PROJECTED, UI_SKIPPED = "UI_PROJECTED", "UI_SKIPPED"
@@ -1504,9 +1509,11 @@ def _result(job: dict[str, Any], store: JobStore, **extra: Any) -> dict[str, Any
     kids = store.children(job["job_key"])
     row = store.find_job(job["job_key"]) or job
     states = [c["state"] for c in kids]
+    # a qc-audit DEFERRED behind another writer's project lock is queued (qc/ui stay PENDING), not a defect
+    deferred = isinstance(extra.get("post"), dict) and extra["post"].get("qc") == "DEFERRED"
     attention = row["state"] in ("AMBIGUOUS", "ADMITTED", "QUEUED") or any(s == "AMBIGUOUS" for s in states) \
         or bool(extra.get("alarms")) or bool(extra.get("error")) \
-        or row.get("qc_state") in STEP_OPEN or row.get("ui_state") in STEP_OPEN
+        or (not deferred and (row.get("qc_state") in STEP_OPEN or row.get("ui_state") in STEP_OPEN))
     return {"ok": not extra.get("error"), "code": extra.pop("code", "OK" if not attention else "ATTENTION"),
             "reason": extra.pop("reason", ""), "job_key": row["job_key"], "job_dir": row["job_dir"],
             "state": row["state"], "qc_state": row.get("qc_state", ""), "ui_state": row.get("ui_state", ""),
@@ -2108,7 +2115,8 @@ def run_muse_cli(op: str, project: Path, *, timeout_s: float = STEP_TIMEOUT_S) -
     """The default :data:`MuseRunner`: Muse's CLI / API in a child process (the environment, incl. ``MUSE_DATA_DIR``, is
     inherited). Returns ``(exit code, last line of output)``; a start failure or timeout is exit code -1."""
     if op == "qc-audit":
-        argv = [sys.executable, "-m", "muse_studio.cli", "qc-audit", str(project), "--no-ui-sync"]
+        argv = [sys.executable, "-m", "muse_studio.cli", "qc-audit", str(project), "--no-ui-sync",
+                "--lock-wait-s", f"{QC_INTAKE_LOCK_WAIT_S:.0f}"]
     elif op == "halt-resume":   # ``project`` is the lane's job dir for this op; bounded: intake must not block
         argv = [sys.executable, "-m", "muse_studio.cli", "halt-resume", "--job-dir", str(project)]
         timeout_s = min(timeout_s, HALT_RESUME_TIMEOUT_S)
@@ -2176,6 +2184,40 @@ def _finish_step(store: JobStore, job: dict[str, Any], col: str, at_col: str, st
     return True
 
 
+def _defer_step(store: JobStore, job: dict[str, Any], col: str, at_col: str, stamp: str, detail: str) -> bool:
+    """Give a claimed step back (RUNNING -> PENDING, the claim stamp is kept as the 'queued at' time) because Muse's
+    project lock is held by another writer. Not a failure: no ALARM, the step is retried by the next intake of the job,
+    by a sibling's project-wide audit (:func:`_cover_sibling_qc`) or by the runner's end-of-run drain. False = the claim
+    was taken over."""
+    with store.transaction() as conn:
+        if not conn.execute(f"UPDATE jobs SET {col} = 'PENDING', updated_at = ? WHERE job_key = ? AND {col} = 'RUNNING' "
+                            f"AND {at_col} = ?", (_now(), job["job_key"], stamp)).rowcount:
+            return False
+        add_event(conn, film_id=job["film_id"], job_key=job["job_key"], kind="QC_AUDIT_DEFERRED", state="PENDING",
+                  reason=detail)
+    return True
+
+
+def _cover_sibling_qc(store: JobStore, job: dict[str, Any], started: str) -> int:
+    """After this job's project-wide qc-audit succeeded: another job of the same Muse film whose qc was DEFERRED (claimed
+    at ``qc_at`` < ``started``, i.e. its takes were registered before this audit began) is covered by this audit's report
+    (it audits every clip of the project): mark it DONE. A PENDING step never claimed (``qc_at`` empty), a FAILED one and
+    a later one are left alone. Returns the number of jobs closed."""
+    n = 0
+    for row in store.read("SELECT job_key FROM jobs WHERE muse_film = ? AND job_key != ? AND qc_state = 'PENDING' "
+                          "AND qc_at != '' AND qc_at < ?", (job["muse_film"], job["job_key"], started)):
+        sib = store.find_job(row["job_key"])
+        if not sib or sib.get("qc_state") != "PENDING" or not sib.get("qc_at") or sib["qc_at"] >= started:
+            continue
+        stamp = _claim_step(store, sib["job_key"], "qc_state", "qc_at")
+        if stamp is None:
+            continue
+        if _finish_step(store, sib, "qc_state", "qc_at", stamp, "DONE", "QC_AUDIT_DONE",
+                        f"covered by the project-wide qc-audit run for {job['job_key']}"):
+            n += 1
+    return n
+
+
 def _report_identity(muse_film: Path) -> tuple[int, int] | None:
     try:
         st = (muse_film / "qc_audit_report.json").stat()
@@ -2218,10 +2260,16 @@ def _muse_steps(job: dict[str, Any], store: JobStore, runner: MuseRunner) -> dic
                     break
                 continue
             before = _report_identity(muse_film)
+            started = _now()
             try:
                 code, tail = runner(op, muse_film)
             except Exception as exc:   # a runner bug is a failed step, not a crashed intake
                 code, tail = -1, f"{type(exc).__name__}: {exc}"[:200]
+            if step == "qc" and code == QC_LOCK_BUSY_EXIT:   # another writer holds the project lock: queue, never fail
+                out[step] = "DEFERRED" if _defer_step(store, job, col, at_col, stamp,
+                                                      f"qc-audit: project lock busy after {QC_INTAKE_LOCK_WAIT_S:.0f} s: "
+                                                      f"{tail}") else "FENCED"
+                break
             if step == "qc":
                 report, why = _audit_report(muse_film, before) if code == 0 else (None, "")
                 if report is None:
@@ -2236,6 +2284,12 @@ def _muse_steps(job: dict[str, Any], store: JobStore, runner: MuseRunner) -> dic
                     out[step] = "FENCED"   # the claim expired and another intake owns the step now
                     break
                 out[step] = "DONE"
+                try:
+                    covered = _cover_sibling_qc(store, job, started)
+                except Exception:   # noqa: BLE001 - bookkeeping only; each sibling is retried by its own intake
+                    covered = 0
+                if covered:
+                    out["qc_covered_siblings"] = covered
             else:
                 if code != 0 or tail not in (UI_PROJECTED, UI_SKIPPED):
                     out[step] = "FAILED"

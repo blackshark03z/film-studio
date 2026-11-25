@@ -1911,3 +1911,87 @@ def test_m1_default_runner_reports_the_pid_of_the_process_it_started():
                                 "hi", None, on_start=seen.append)
     assert rc == 0 and out.strip() == "hi" and len(seen) == 1 and seen[0] > 0
     assert LR.default_runner([sys.executable, "-c", "pass"], None, dict(os.environ), None, None) == (0, "")
+
+
+# ---- T4: control overhead (busy backoff, collect polls, qc drain) -----------------------------------------------------
+BUSY = {"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": "pinned account A is busy (lease K1 ACTIVE)"}
+COOL = {"ok": False, "code": "NO_ACCOUNT_LEASE", "reason": "pinned account A cools down for 30 s"}
+GRANT = {"ok": True, "code": "OK", "lease": {"lease_token": TOKEN}}
+
+
+def _scripted_acquire(fake, script):
+    seen = {"n": 0}
+
+    def acq(a, w):
+        seen["n"] += 1
+        return script[seen["n"] - 1] if seen["n"] <= len(script) else GRANT
+    fake.acquire = acq
+
+
+def test_busy_backoff_starts_short_doubles_and_caps_at_backoff_s(tmp_path):
+    fake = Fake()
+    _scripted_acquire(fake, [BUSY] * 5)
+    sleeps: List[float] = []
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",), backoff_s=60, max_wait_s=600, max_account_waits=10)
+    assert plan["busy_backoff_first_s"] == 12.0
+    out = run(plan, fake, sleeps)
+    assert out["counts"]["DONE"] == 1
+    assert sleeps == [13.0, 25.0, 49.0, 61.0, 61.0]          # 12, 24, 48, then capped at backoff_s (+1 s each)
+
+
+def test_busy_backoff_resets_after_a_non_busy_wait_and_cooldown_is_not_shortened(tmp_path):
+    fake = Fake()
+    _scripted_acquire(fake, [BUSY, BUSY, COOL, BUSY])
+    sleeps: List[float] = []
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), backoff_s=60, max_wait_s=600, max_account_waits=10),
+              fake, sleeps)
+    assert out["counts"]["DONE"] == 1
+    assert sleeps == [13.0, 25.0, 31.0, 13.0]                # the broker's 30 s cooldown is waited in full
+
+
+def test_busy_backoff_never_exceeds_backoff_s(tmp_path):
+    fake = Fake()
+    _scripted_acquire(fake, [BUSY] * 3)
+    sleeps: List[float] = []
+    run(make_plan(tmp_path, [wave("w1")], accounts=("A",), backoff_s=20, max_wait_s=600, max_account_waits=10),
+        fake, sleeps)
+    assert sleeps == [13.0, 21.0, 21.0]
+
+
+def test_collect_polls_early_then_settle_at_the_interval(tmp_path, submitted):
+    fake = AsyncFake()
+    fake.recover = lambda wave, n: 3 if n < 6 else 0           # five NO_RESULT polls, then the zip
+    sleeps: List[float] = []
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",), async_collect=True, submit_wait_s=30,
+                     collect_deadline_s=3600)
+    assert plan["collect_interval_s"] == 180.0 and plan["collect_early_s"] == [30.0, 60.0]
+    out = run(plan, fake, sleeps)
+    assert out["counts"]["DONE"] == 1 and out["waves"]["w1"]["collect_polls"] == 6
+    assert sleeps == [1.0, 30.0, 60.0, 180.0, 180.0, 180.0]
+
+
+def test_collect_early_polls_are_capped_by_a_shorter_interval(tmp_path, submitted):
+    fake = AsyncFake()
+    fake.recover = lambda wave, n: 3 if n < 4 else 0
+    sleeps: List[float] = []
+    run(aplan(tmp_path, [wave("w1")], accounts=("A",)), fake, sleeps)       # collect_interval_s=10
+    assert sleeps == [1.0, 10.0, 10.0, 10.0]
+
+
+def test_qc_deferred_by_intake_is_drained_once_the_lanes_are_done(tmp_path):
+    fake = Fake()
+    fake.intake_extra = lambda wave, n: {"post": {"broker_settled": True, "qc": "DEFERRED" if n == 1 else "DONE"}}
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    assert out["counts"]["DONE"] == 1 and out["qc_deferred"] == []
+    intakes = fake.of("intake")
+    assert len(intakes) == 2 and intakes[1]["argv"][-2:] == ["--job", "job-w1"]   # the drain: a plain idempotent intake
+    assert "--reconcile-late-result" not in intakes[1]["argv"]
+    assert len(fake.of("acquire")) == 1                                    # the drain sends and acquires nothing
+
+
+def test_a_qc_that_stays_deferred_is_reported_after_bounded_drain_rounds(tmp_path):
+    fake = Fake()
+    fake.intake_extra = lambda wave, n: {"post": {"broker_settled": True, "qc": "DEFERRED"}}
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    assert out["counts"]["DONE"] == 1 and out["qc_deferred"] == ["job-w1"]
+    assert len(fake.of("intake")) == 1 + 3                                 # the wave's intake + 3 drain rounds

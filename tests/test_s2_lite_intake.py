@@ -697,7 +697,7 @@ def test_a_decided_job_is_not_qc_audited_twice(tmp_path):
 
 
 @pytest.mark.parametrize("fake_kw, why", [
-    ({"qc_code": 3}, "exit 3"),
+    ({"qc_code": 1}, "exit 1"),
     ({"write_report": False}, "not rewritten"),
     ({"raises": RuntimeError("boom")}, "boom"),
 ])
@@ -715,6 +715,48 @@ def test_a_failed_qc_audit_fails_closed_and_the_next_intake_retries_only_qc(tmp_
     out = intake(w, muse_runner=good)
     assert good.ops() == ["qc-audit", "ui-projection"] and (out["qc_state"], out["ui_state"]) == ("DONE", "DONE")
     assert (take_files(w), states(w)) == before and job_row(w)["qc_pending"] == 0
+
+
+def test_qc_audit_behind_the_project_lock_is_deferred_not_failed(tmp_path):
+    """T4: exit 3 (Muse project lock held by another writer) queues the step: PENDING, no ALARM, no attention; the next
+    intake runs it and the result is recorded."""
+    w = make_world(tmp_path, n=2)
+    w.clean_run()
+    busy = FakeMuse(w, qc_code=LI.QC_LOCK_BUSY_EXIT)
+    out = intake(w, muse_runner=busy)
+    assert busy.ops() == ["qc-audit"] and out["post"]["qc"] == "DEFERRED" and out["attention"] is False
+    row = job_row(w)
+    assert (row["qc_state"], row["ui_state"], row["qc_pending"]) == ("PENDING", "PENDING", 1)
+    assert "QC_AUDIT_DEFERRED" in kinds(w) and not alarm_codes(w)
+    good = FakeMuse(w)
+    out = intake(w, muse_runner=good)
+    assert good.ops() == ["qc-audit", "ui-projection"] and (out["qc_state"], out["ui_state"]) == ("DONE", "DONE")
+    row = job_row(w)
+    assert row["qc_pending"] == 0 and kinds(w).count("QC_AUDIT_DONE") == 1
+
+
+def _clone_job(w, suffix, qc_state, qc_at):
+    """A second job row of the same Muse film (fixture helper: only the columns the qc step reads matter)."""
+    row = w.store.find_job(w.job["job_key"])
+    row = {**row, "job_key": row["job_key"] + suffix, "job_dir": row["job_dir"] + suffix,
+           "qc_state": qc_state, "qc_at": qc_at}
+    cols = ", ".join(row)
+    with w.store.transaction() as conn:
+        conn.execute(f"INSERT INTO jobs ({cols}) VALUES ({', '.join('?' for _ in row)})", tuple(row.values()))
+    return row["job_key"]
+
+
+def test_a_project_wide_audit_closes_the_deferred_qc_of_a_sibling_job(tmp_path):
+    w = make_world(tmp_path, n=2)
+    w.clean_run()
+    old = _clone_job(w, "-old", "PENDING", "2020-01-01T00:00:00.000000Z")       # deferred long before this audit
+    never = _clone_job(w, "-never", "PENDING", "")                               # never claimed: not ours to close
+    failed = _clone_job(w, "-failed", "FAILED", "2020-01-01T00:00:00.000000Z")   # a real failure stays open
+    out = intake(w, muse_runner=FakeMuse(w))
+    assert out["post"]["qc"] == "DONE" and out["post"]["qc_covered_siblings"] == 1
+    got = {k: w.store.find_job(k)["qc_state"] for k in (old, never, failed)}
+    assert got == {old: "DONE", never: "PENDING", failed: "FAILED"}
+    assert any(e["kind"] == "QC_AUDIT_DONE" and "covered by" in e["reason"] for e in w.store.events(job_key=old))
 
 
 def test_a_stale_audit_report_is_not_success(tmp_path):
@@ -851,7 +893,8 @@ def test_default_muse_runner_runs_qc_audit_without_its_own_ui_sync(tmp_path, mon
 
     monkeypatch.setattr(LI.subprocess, "run", fake_run)
     assert LI.run_muse_cli("qc-audit", tmp_path) == (0, "ok")
-    assert seen[0][1:] == ["-m", "muse_studio.cli", "qc-audit", str(tmp_path), "--no-ui-sync"]
+    assert seen[0][1:] == ["-m", "muse_studio.cli", "qc-audit", str(tmp_path), "--no-ui-sync",
+                           "--lock-wait-s", f"{LI.QC_INTAKE_LOCK_WAIT_S:.0f}"]
 
 
 # ---- A6-H1: the design may move between lane completion and intake ----------------------------------------------------

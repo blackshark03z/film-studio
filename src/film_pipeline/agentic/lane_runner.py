@@ -107,6 +107,7 @@ class Account:
     waves: List[str] = field(default_factory=list)
     probed_at: float = 0.0   # runner clock of the last re-probe this runner did (0 = unknown: the broker decides)
     reprobes: int = 0        # consecutive refusal-driven re-probes without an admitted wave
+    busy_streak: int = 0     # consecutive "busy" refusals (another ACTIVE lease): drives the short-then-growing backoff
 
 
 def _classify_account_refusal(reason: str) -> Tuple[str, float]:
@@ -223,6 +224,9 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "epoch": int(raw.get("epoch", 1)), "holder": str(raw.get("holder") or "agent:lane-runner"),
         "lease_prefix": str(raw.get("lease_prefix") or "L-run"), "dep_policy": policy,
         "backoff_s": float(raw.get("backoff_s", 60)), "max_wait_s": float(raw.get("max_wait_s", 600)),
+        # T4: a "busy" refusal (the account's lease is still ACTIVE) is retried after busy_backoff_first_s, doubling up to
+        # backoff_s; the counter resets on any admitted wave. Cooldown / quota / outage waits are NOT shortened.
+        "busy_backoff_first_s": max(1.0, float(raw.get("busy_backoff_first_s", 12))),
         "max_account_waits": int(raw.get("max_account_waits", 60)),
         "max_park_s": float(raw.get("max_park_s", 86400)),   # longest broker quota park a lane sits out (else retire)
         "max_wave_attempts": int(raw.get("max_wave_attempts", 6)),
@@ -230,6 +234,9 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "async_collect": bool(raw.get("async_collect", False)),
         "submit_wait_s": float(raw.get("submit_wait_s", 90)),
         "collect_interval_s": float(raw.get("collect_interval_s", 180)),
+        # T4: sleeps before the 2nd and 3rd collect poll (Muse jobs take ~4-8 min, a poll is read-only and cheap);
+        # every later poll waits collect_interval_s. Each is capped at collect_interval_s.
+        "collect_early_s": [max(1.0, float(x)) for x in raw.get("collect_early_s", (30, 60))],
         "collect_deadline_s": float(raw.get("collect_deadline_s", 3600)),
         "collect_wait_s": float(raw.get("collect_wait_s", 45)),
         "kf_resend_max": kf_resend_max,
@@ -379,6 +386,7 @@ class LaneRunner:
         # per-account custody of the attempt in flight: lease key, token (until the producer starts), job dir, whether
         # the producer step began. Read only by _runner_error, when an exception leaves a lease behind.
         self._custody: Dict[str, Dict[str, Any]] = {}
+        self._qc_deferred: Dict[str, int] = {}   # T4: job dir -> drain attempts; its qc-audit was queued behind a lock
         self.order = [w.wave_id for w in plan["waves"]]
         self.accounts: Dict[str, Account] = {a: Account(a) for a in plan["accounts"]}
         self.cond = threading.Condition()
@@ -431,6 +439,7 @@ class LaneRunner:
                          for a in self.accounts.values()},
             "fingerprints": {wid: wave_fingerprint(w) for wid, w in self.waves.items() if not w.resend_of},
             "disk": dict(self.disk), "resumed": dict(self.resumed),
+            "qc_deferred": sorted(jd for jd, n in self._qc_deferred.items() if n >= 0),   # still queued behind a lock
             "counts": {s: sum(1 for w in self.waves.values() if w.state == s)
                        for s in ("DONE", "FAILED", "SKIPPED", "NOT_RUN", "PENDING", "RUNNING", "SUBMITTED")},
             "outage": {"active": self.outage, "canary_inflight": self.canary_inflight,
@@ -869,7 +878,44 @@ class LaneRunner:
             pass
         self._timing(f"lane_{stage}", t0, self.clock(), "OK" if rc == 0 else f"EXIT_{rc}", wave_id=w.wave_id,
                      account=acct, kind=w.kind, n=len(w.ids), exit_code=rc)
+        if stage.startswith(("intake", "reconcile")):
+            self._note_qc_deferred(argv, out)
         return rc, out
+
+    def _note_qc_deferred(self, argv: Sequence[str], out: str) -> None:
+        """T4: an intake that queued its qc-audit behind another writer's project lock (post.qc == DEFERRED) is
+        remembered; ``_drain_qc`` re-runs that (idempotent) intake once the lanes are done."""
+        try:
+            jd = argv[list(argv).index("--job") + 1]
+        except (ValueError, IndexError):
+            return
+        post = _json(out).get("post")
+        if isinstance(post, Mapping) and post.get("qc") == "DEFERRED":
+            with self.cond:
+                self._qc_deferred.setdefault(str(jd), 0)
+
+    def _drain_qc(self, rounds: int = 3) -> None:
+        """T4 single drainer: after every lane has stopped (so none of our own waves holds Muse's project lock) re-run the
+        idempotent ``lane intake --job`` of each job whose qc-audit was DEFERRED, up to ``rounds`` times, until it is no
+        longer deferred. A siblings' project-wide audit may already have closed it. Sends nothing, settles nothing new."""
+        for _ in range(max(0, rounds)):
+            with self.cond:
+                todo = [jd for jd in self._qc_deferred if self._qc_deferred[jd] >= 0]
+            if not todo:
+                return
+            for jd in todo:
+                t0 = self.clock()
+                stem = "qc_drain_" + re.sub(r"[^A-Za-z0-9_.-]", "_", Path(jd).name)[:60]
+                try:
+                    rc, out = self.run_cmd(self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd),
+                                           self.plan["cwd"], self.env, None, self.logs / f"{stem}.err")
+                except Exception as exc:   # noqa: BLE001 - the job stays queued; reported, never fatal
+                    rc, out = -1, f"{type(exc).__name__}: {exc}"[:200]
+                post = _json(out).get("post")
+                done = rc == 0 and isinstance(post, Mapping) and post.get("qc") != "DEFERRED"
+                self._timing("lane_qc_drain", t0, self.clock(), "OK" if done else "STILL_DEFERRED", job_dir=jd)
+                with self.cond:
+                    self._qc_deferred[jd] = -1 if done else self._qc_deferred[jd] + 1
 
     def _attempt(self, w: Wave, acct: str) -> str:
         """Run one attempt. Returns 'done' | 'requeue' | 'requeue_exclude' | 'wait:<s>' | 'busy' | 'retire:<why>'."""
@@ -1370,7 +1416,7 @@ class LaneRunner:
                              collect_with=cmd_hint, collect_polls=polls)
                 return f"retire:uncollected batch {jd} (lease held)"
             t_w = self.clock()
-            self._sleep(p["collect_interval_s"] if polls else 1.0)
+            self._sleep(self._collect_sleep(polls))
             self._timing("lane_wait", t_w, self.clock(), "COLLECT", account=acct, wave_id=w.wave_id)
             polls += 1
             rc, out = self._step("collect", self._cmd(
@@ -1411,6 +1457,22 @@ class LaneRunner:
             if not ok:
                 return f"retire:reconcile refused for {jd} (lease held)"
             return "done"
+
+    def _collect_sleep(self, polls: int) -> float:
+        """Seconds to sleep before collect poll number ``polls + 1``: 1 s before the first, ``collect_early_s`` for the
+        next ones, then ``collect_interval_s``. Never longer than ``collect_interval_s``."""
+        p = self.plan
+        if polls <= 0:
+            return 1.0
+        early = p["collect_early_s"]
+        if polls <= len(early):
+            return min(early[polls - 1], p["collect_interval_s"])
+        return p["collect_interval_s"]
+
+    def _busy_backoff(self, streak: int) -> float:
+        """Seconds to wait after the ``streak``-th consecutive busy refusal (1-based): first, 2x, 4x ... up to backoff_s."""
+        p = self.plan
+        return min(p["busy_backoff_first_s"] * (2.0 ** max(0, streak - 1)), p["backoff_s"])
 
     def _on_refusal(self, w: Wave, acct: str, code: str, reason: str) -> str:
         if code in STOP_CODES:
@@ -1536,6 +1598,8 @@ class LaneRunner:
             a.busy_s += self.clock() - t0
             if outcome == "stopped":   # the run is stopping (e.g. LOW_DISK); the wave is already back in the queue
                 return
+            if outcome != "busy":
+                a.busy_streak = 0
             if outcome == "done":
                 a.waves.append(w.wave_id)
                 a.reprobes = 0
@@ -1562,7 +1626,11 @@ class LaneRunner:
                 if a.waits > self.plan["max_account_waits"]:
                     self._retire(acct, f"waited {a.waits - 1} times without a lease")
                     return
-            secs = self.plan["backoff_s"] if outcome == "busy" else float(outcome.split(":", 1)[1])
+            if outcome == "busy":
+                a.busy_streak += 1
+                secs = self._busy_backoff(a.busy_streak)
+            else:
+                secs = float(outcome.split(":", 1)[1])
             secs = max(1.0, min(secs + 1.0, self.plan["max_wait_s"]))
             t_w = self.clock()
             self._sleep(secs)
@@ -1580,6 +1648,7 @@ class LaneRunner:
             t.start()
         for t in threads:
             t.join()
+        self._drain_qc()
         with self.cond:
             self._sweep()
             for w in self.waves.values():   # nothing may stay PENDING once every worker has exited

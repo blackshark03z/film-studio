@@ -242,6 +242,29 @@ def test_project_state_cli_writers_take_the_project_lock(tmp_path: Path, monkeyp
     assert (proj / "qc_audit_report.json").read_bytes() == before
 
 
+def test_qc_audit_waits_out_a_held_project_lock_and_records_its_result(tmp_path: Path, monkeypatch, capsys):
+    """T4: a writer that holds the project lock for a while does not make qc-audit exit 3: it gets the lock when the
+    holder lets go and the report is written."""
+    proj = _seed_manifest_project(tmp_path / "proj", num_shots=1)
+    sid, shot = next(iter(_shots(proj).items()))
+    _make_batch(proj, "POOL_A_R01_B01", sid, b"A", fingerprint=_render_fingerprint(shot, False))
+    monkeypatch.setattr(FilmQCEngine, "evaluate_generated_clip", _fake_eval({"A": 70.0}))
+    holder = SessionLock(proj, session_tag="pool_videos")
+    holder.acquire()
+    threading.Timer(1.5, holder.release).start()
+    t0 = time.monotonic()
+    rc = cli.main(["qc-audit", str(proj), "--lock-wait-s", "30"])
+    out = capsys.readouterr()
+    assert rc == 0, f"qc-audit failed while another writer held the lock ({rc}): {(out.out + out.err)[-300:]}"
+    assert time.monotonic() - t0 >= 1.0                                   # it really waited for the holder
+    report = json.loads((proj / "qc_audit_report.json").read_text(encoding="utf-8"))
+    assert sid in report["per_shot_qc"] and report["passed_count"] == 1
+
+
+def test_qc_audit_default_lock_bound_is_a_deadlock_bound_not_a_busy_bound():
+    assert cli.QC_LOCK_WAIT_S >= 3600.0                                   # was 600 s: exit 3 only for a real deadlock
+
+
 # ---- r7#6: batch ids are unique per invocation and an existing batch's sidecar is never overwritten ------------------
 def test_batch_ids_unique_across_invocations_in_same_second(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(time, "strftime", lambda *a, **k: "120000")
