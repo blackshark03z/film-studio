@@ -1541,6 +1541,94 @@ def _default_probe_age(db: Optional[str]) -> Callable[[str], Optional[float]]:
     return age
 
 
+_TAKE_NO = re.compile(r"_t(\d+)\.[A-Za-z0-9]+$")
+
+
+def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: Optional[Callable[[int], bool]] = None,
+            clock: Callable[[], float] = time.time) -> Tuple[Dict[str, Any], int]:
+    """Put stills / video shots of a stopped run back to PENDING after an upstream fix (beat restage, recompile).
+
+    A still is re-keyed from a new design: attempts 0, redo, take_index past every take it already made or promoted.
+    A PASS shot (stale after a recompile) is re-made from attempts 0; any other shot keeps at most one attempt.
+    Refused while the autopilot runs (exit 3 AUTOPILOT_RUNNING), with a round in flight (exit 3 ROUND_IN_FLIGHT) or for
+    a held slot (exit 3 HELD_IN_SCOPE: reconcile first). The old state is kept as autopilot_state.pre_requeue_<ts>.json.
+    """
+    def usage(why: str) -> Tuple[Dict[str, Any], int]:
+        return {"ok": False, "code": "USAGE", "reason": why[:300]}, 2
+
+    try:
+        raw = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        return usage(f"{type(exc).__name__}: {exc}")
+    cfg, why = _parse_spec(raw)
+    if why:
+        return usage(why)
+    if not cfg["run_id"]:
+        return usage("requeue needs the spec's run_id")
+    wanted = [i for i in dict.fromkeys(x.strip() for x in ids) if i]
+    if not wanted:
+        return usage("requeue needs at least one id")
+    root = Path(raw["film_root"]) / "_autopilot"
+    D = root / cfg["run_id"]
+    st = _read_json(D / "autopilot_state.json", None)
+    if not isinstance(st, dict):
+        return usage(f"no autopilot state under {D}")
+    unknown = [i for i in wanted if i not in st["stills"] and i not in st["video"]]
+    if unknown:
+        return usage(f"unknown ids: {', '.join(unknown)}")
+    alive = pid_alive or LR._pid_alive
+    lock = root / "autopilot.lock"
+    fd = -1
+    for _ in range(2):
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            pid = (_read_json(lock, {}) or {}).get("pid")
+            if isinstance(pid, int) and not isinstance(pid, bool) and alive(pid):
+                return {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": pid}, 3
+            try:
+                os.unlink(lock)   # stale: the autopilot was killed
+            except OSError:
+                pass
+    if fd < 0:
+        return {"ok": False, "code": "AUTOPILOT_RUNNING", "reason": "the lock could not be taken"}, 3
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"pid": os.getpid(), "requeue": True}))
+        st = _read_json(D / "autopilot_state.json", None)   # re-read under the lock
+        if st.get("current"):
+            return {"ok": False, "code": "ROUND_IN_FLIGHT", "reason": "a round is in flight: resume the autopilot"}, 3
+        held = sorted({str(k).split("|")[-1] for k in (st.get("held") or {})} & set(wanted))
+        if held:
+            return {"ok": False, "code": "HELD_IN_SCOPE", "held": held, "reason": "reconcile the held slot first"}, 3
+        why = f"REQUEUE:{reason}" if reason else "REQUEUE"
+        done: List[Dict[str, Any]] = []
+        for i in wanted:
+            if i in st["stills"]:
+                s = st["stills"][i]
+                made = [int(m.group(1)) for p in [s.get("promoted") or ""] for m in [_TAKE_NO.search(p)] if m]
+                s.update(status="PENDING", redo=True, correction="", reason=why, pending=[], attempts=0,
+                         take_index=max([int(s.get("take_index") or 0)] + made) + 1)
+                done.append({"id": i, "kind": "still", "take_index": s["take_index"]})
+            else:
+                v = st["video"][i]
+                was = v["status"]
+                v.update(status="PENDING", reason=why, pending=[],
+                         attempts=0 if was == "PASS" else min(int(v.get("attempts") or 0), 1))
+                done.append({"id": i, "kind": "video", "was": was, "attempts": v["attempts"]})
+        st["stop"], st["stop_reason"] = "", ""
+        stamp = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        _write_json(D / f"autopilot_state.pre_requeue_{stamp}.json", _read_json(D / "autopilot_state.json", {}))
+        _write_json(D / "autopilot_state.json", st)
+        return {"ok": True, "code": "REQUEUED", "run_id": cfg["run_id"], "requeued": done}, 0
+    finally:
+        try:
+            os.unlink(lock)
+        except OSError:
+            pass
+
+
 def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dict[str, Any], int]]] = None,
                   muse_cmd: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
                   lane_cmd: Optional[Callable[[List[str]], Tuple[int, str]]] = None,

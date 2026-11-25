@@ -300,6 +300,8 @@ def _lane(args: argparse.Namespace) -> int:
         from film_pipeline.agentic import lane_autopilot as AP
         if not args.spec:
             out, code = {"ok": False, "code": "USAGE", "reason": "autopilot needs --spec"}, 2
+        elif args.requeue:
+            out, code = AP.requeue(args.spec, args.requeue.split(","), args.requeue_reason)
         else:
             out, code = AP.run_autopilot(args.spec)
         _emit(out)
@@ -820,7 +822,9 @@ def main(argv: list[str] | None = None) -> int:
                     "producer -> intake); a refused wave is re-queued for another account, never dropped. Exit 0 all "
                     "done, 1 incomplete, 2 bad plan, 4 halted.\n"
                     "autopilot --spec FILE: drive one film to PASS in bounded rounds of `run` (stills, then video, "
-                    "routing defects, reconciling held takes); exit 0 DONE, 1 stopped, 2 usage, 3 already running.")
+                    "routing defects, reconciling held takes); exit 0 DONE, 1 stopped, 2 usage, 3 already running. "
+                    "autopilot --spec FILE --requeue ID[,ID]: put stills/shots of a stopped run back to PENDING after an "
+                    "upstream fix (exit 3 while running, with a round in flight or for a held slot).")
     ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt", "onboard", "run", "autopilot"])
     ln.add_argument("--muse-film", type=Path, help="onboard: the Muse project directory")
     ln.add_argument("--cap", help="onboard: the film's muse_requests cap (a number or 'unlimited'; required on create)")
@@ -828,6 +832,9 @@ def main(argv: list[str] | None = None) -> int:
     ln.add_argument("--root", type=Path, default=DEFAULT_FILMS_DIR, help="onboard: directory holding film packages")
     ln.add_argument("--title", help="onboard: film title on create (default: the bible's project_title)")
     ln.add_argument("--spec", type=Path, help="prepare/autopilot: the batch / autopilot spec (JSON)")
+    ln.add_argument("--requeue", default="", help="autopilot: comma-separated still / shot ids to put back to PENDING "
+                    "(stills re-key from attempts 0; a PASS shot is re-made; refused while the autopilot runs)")
+    ln.add_argument("--requeue-reason", default="", help="autopilot --requeue: reason recorded on each item")
     ln.add_argument("--plan", type=Path, help="run: the wave plan (JSON): accounts pull waves from one shared queue")
     ln.add_argument("--job", default="", help="intake/status: the job_key or the 12-hex job_dir")
     ln.add_argument("--jobs-db", type=Path, help="job database (default: <state dir>/studio_jobs.sqlite3)")
