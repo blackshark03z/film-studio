@@ -189,6 +189,8 @@
   Windows frees a dead process's byte lock asynchronously (<0.2 s). Test now kills the reported holder pid and
   retries the take up to 5 s (test-only). Targeted 455 passed; test 3x stable. Next: AP1 rebuilds rt -25 on main,
   finishes the film + AP1_REPORT; then InnoMuse I2.
+- AP1 live on runtime studio-rt-20261126-26 = bcd86e6b (manifest checked; OS lock held on autopilot.lock). Round 12,
+  KF_S505__dp_arrival1 still resend, then video; then review, master, report. Stale rt -25 (43761ab5) unused.
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
