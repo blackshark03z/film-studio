@@ -43,7 +43,12 @@ RESTAGE_ACTIONS = ("restage_clean_character_still", "regenerate_start_still", "r
 DEFECT_MAP = {"FACE_IDENTITY_DRIFT": "IDENTITY_DRIFT", "CAMERA_DRIFT": "CAMERA_INSTABILITY",
               "DIALOGUE_MISMATCH": "WRONG_SPEAKER_LIPSYNC", "SILENT_DIALOGUE_TRACK": "WRONG_SPEAKER_LIPSYNC",
               "INTERNAL_SCENE_CUT": "PROVIDER_ARTEFACT", "HARD_CUT": "PROVIDER_ARTEFACT",
-              "PROBE_FAILED": "PROVIDER_ARTEFACT"}
+              "PROBE_FAILED": "PROVIDER_ARTEFACT",
+              # AP1: every QC speech defect is "an unscripted line is heard / the mouth does not follow the line";
+              # unmapped they stopped the whole run (STOP_UNKNOWN_DEFECT) instead of flagging the one shot
+              "STRAY_SPEECH": "WRONG_SPEAKER_LIPSYNC", "REPEATED_LINE": "WRONG_SPEAKER_LIPSYNC",
+              "SPOKEN_STAGE_DIRECTION": "WRONG_SPEAKER_LIPSYNC", "LIPSYNC_FROZEN_MOUTH": "WRONG_SPEAKER_LIPSYNC",
+              "VISUAL_IDENTITY_DRIFT": "IDENTITY_DRIFT"}
 MISSING_REASONS = ("MISSING", "MISSING_CLIP", "STALE_RENDER", "INTEGRITY_FAILED")
 REGISTERED = ("RESULT", "REGISTERED")
 RESTAGE_TEXT = "Keep the same framing and shot size; match each character's face to their reference portrait."
@@ -99,7 +104,27 @@ def _default_cmd(argv: Sequence[str]) -> Tuple[int, str]:
                            timeout=600, env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
     except (OSError, subprocess.SubprocessError) as exc:
         return 127, f"{type(exc).__name__}: {exc}"[:300]
-    return p.returncode, p.stdout or ""
+    out = p.stdout or ""
+    if p.returncode != 0 and not _json_out(out) and (p.stderr or "").strip():
+        # AP1: a refusal (e.g. exit 7 RUNTIME_MANIFEST_MISMATCH) prints only on stderr; keep its tail for the reason
+        out = (out + "\n" + p.stderr.strip()[-300:]).strip()
+    return p.returncode, out
+
+
+def _runtime_mismatch(python: str, environ: Optional[Mapping[str, str]] = None) -> str:
+    """Why `python` (the spec interpreter for child CLIs) cannot run under the runtime manifest in the environment;
+    "" when it can or no manifest is set. AP1: a spec left on the previous runtime's venv made every child CLI exit 7."""
+    env = os.environ if environ is None else environ
+    mpath = str(env.get("STUDIO_RUNTIME_MANIFEST") or "").strip()
+    if not mpath:
+        return ""
+    man = _read_json(Path(mpath), None)
+    want = str((man or {}).get("python_executable") or "") if isinstance(man, dict) else ""
+    if not want:
+        return f"runtime manifest {mpath} is unreadable or names no python_executable"
+    if os.path.normcase(os.path.abspath(python)) != os.path.normcase(os.path.abspath(want)):
+        return f"spec python {python} is not the manifest interpreter {want} ({mpath})"
+    return ""
 
 
 def _pctl(vals: Sequence[float], q: float) -> float:
@@ -488,7 +513,8 @@ class Ctx:
             self._retry_or_cap("stills", ident, f"TAKE_REJECTED: {res.get('reason') or ''}")
             return
         if not (res.get("ok") is True or code == "ALREADY_PROMOTED"):
-            self.set_status("stills", ident, "FLAGGED", code or f"PROMOTE_RC_{rc}")
+            tail = (out or "").strip().splitlines()[-1:] if not code else []
+            self.set_status("stills", ident, "FLAGGED", (code or f"PROMOTE_RC_{rc}" + (f": {tail[0]}" if tail else ""))[:200])
             return
         sha = _sha256(Path(path))
         seen = {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
@@ -1415,6 +1441,10 @@ class Ctx:
     def run(self) -> None:
         st, cfg = self.st, self.cfg
         st["stop"] = ""
+        why = _runtime_mismatch(self.py)
+        if why:   # before any child CLI (re-intake, promote, qc-audit) runs on the wrong interpreter
+            self.stop("STOP_RUNTIME_MISMATCH", why)
+            return
         bind_checked = False
         while True:
             if st["current"]:

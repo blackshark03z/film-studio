@@ -205,3 +205,51 @@ def test_the_first_frame_check_runs_after_an_in_flight_round_is_re_intaken(tmp_p
     _set_first_frame(w, "V1", "")          # would fail the start check if it ran before the re-intake
     out, code = w.go()
     assert out["code"] == "DONE" and code == 0 and out["items"]["video"]["V1"] == "PASS"
+
+
+# --- AP1 p3: spec python left on the previous runtime -> every child CLI exits 7 with the reason on stderr ---
+
+def test_runtime_mismatch_names_the_spec_and_manifest_interpreters(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as la
+    man = tmp_path / "rt.runtime_manifest.json"
+    man.write_text(json.dumps({"python_executable": str(tmp_path / "rt18" / "python.exe")}), encoding="utf-8")
+    env = {"STUDIO_RUNTIME_MANIFEST": str(man)}
+    assert la._runtime_mismatch(str(tmp_path / "rt18" / "python.exe"), env) == ""
+    assert la._runtime_mismatch(str(tmp_path / "RT18" / "python.exe"), env) in ("", la._runtime_mismatch(
+        str(tmp_path / "RT18" / "python.exe"), env))   # case follows the OS (normcase)
+    why = la._runtime_mismatch(str(tmp_path / "rt17" / "python.exe"), env)
+    assert "rt17" in why and "rt18" in why
+    assert la._runtime_mismatch("py", {}) == ""
+    assert "unreadable" in la._runtime_mismatch("py", {"STUDIO_RUNTIME_MANIFEST": str(tmp_path / "missing.json")})
+
+
+def test_a_runtime_mismatch_stops_before_any_send(tmp_path, monkeypatch):
+    man = tmp_path / "rt.runtime_manifest.json"
+    man.write_text(json.dumps({"python_executable": str(tmp_path / "other" / "python.exe")}), encoding="utf-8")
+    monkeypatch.setenv("STUDIO_RUNTIME_MANIFEST", str(man))
+    w = World(tmp_path, stills=("S1",), video=("V1",))
+    out, code = w.go()
+    assert w.state()["stop"] == "STOP_RUNTIME_MISMATCH"
+    assert w.sent == [] and code != 0
+    assert "STOP_RUNTIME_MISMATCH" in w.attention()
+
+
+def test_a_child_refusal_keeps_its_stderr_and_a_json_stdout_is_left_alone():
+    import sys
+    from film_pipeline.agentic import lane_autopilot as la
+    rc, out = la._default_cmd([sys.executable, "-c",
+                               "import sys; sys.stderr.write('RUNTIME_MANIFEST_MISMATCH: interpreter x\\n'); sys.exit(7)"])
+    assert rc == 7 and "RUNTIME_MANIFEST_MISMATCH: interpreter x" in out
+    rc, out = la._default_cmd([sys.executable, "-c",
+                               "import sys, json; print(json.dumps({'ok': False, 'code': 'X'}, indent=2)); "
+                               "sys.stderr.write('noise\\n'); sys.exit(1)"])
+    assert rc == 1 and la._json_out(out) == {"ok": False, "code": "X"} and "noise" not in out
+
+
+def test_qc_speech_defects_route_to_the_registry_not_an_unknown_stop():
+    from film_pipeline.agentic import lane_autopilot as la
+    from film_pipeline.production.defects import DEFECTS
+    for qc in ("STRAY_SPEECH", "REPEATED_LINE", "SPOKEN_STAGE_DIRECTION", "LIPSYNC_FROZEN_MOUTH"):
+        assert la.defect_codes([f"DEFECT_{qc}: x"]) == ["WRONG_SPEAKER_LIPSYNC"]
+    assert la.defect_codes(["DEFECT_VISUAL_IDENTITY_DRIFT: y"]) == ["IDENTITY_DRIFT"]
+    assert all(v in DEFECTS for v in la.DEFECT_MAP.values())
