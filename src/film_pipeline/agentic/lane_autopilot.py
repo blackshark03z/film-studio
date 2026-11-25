@@ -1499,6 +1499,8 @@ class Ctx:
         status, reason, lines = shot_verdict(_read_json(self.muse / "qc_audit_report.json", {}), sid)
         if it.get("done_no_ev") and status != "PASS":   # F2: another wave of the shot ran with no evidence
             self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+        elif it.get("qc_unv_any") and status != "PASS":   # Codex final r2 H: a sibling take is registered, QC unproven
+            self.set_status("video", sid, "FLAGGED", "QC_UNVERIFIED")
         elif status == "PASS" or reason not in ("MISSING", "LANE_CUSTODY_AMBIGUOUS"):
             meta = {**(self.st["wmeta"].get(str(h.get("wave") or "")) or {}), "wave": h.get("wave", "")}
             self._apply_video(sid, status, reason, lines, meta=meta, row={"job_dir": jd})

@@ -404,6 +404,34 @@ def test_a_qc_unverified_variant_take_is_not_lost_when_the_sibling_take_settles_
     assert len(vids) == 2 and "--parallel-take" in vids[1]["spec_args"]   # first send + take 1; no new version
 
 
+class UnverifiedHeldVariantWorld(PullWorld):
+    """Retry variants: take 1 registers with QC never proven; take 2 is held (custody ambiguous) and reconciled later,
+    while the report still holds the first send's HARD_CUT reject."""
+
+    def exec_wave(self, wd, prefix="j-"):
+        sargs = wd["spec_args"]
+        if wd["kind"] == "video" and "--parallel-take" in sargs:
+            self.sent.append({"wave": wd})
+            if sargs[sargs.index("--take-index") + 1] == "2":
+                return {"state": "DONE", "account": "A", "job_dir": f"{prefix}{wd['wave_id']}",
+                        "children": [("V1", "AMBIGUOUS")]}
+            return {"state": "FAILED", "account": "A", "job_dir": f"{prefix}{wd['wave_id']}",
+                    "children": [("V1", "REGISTERED")], "qc_unverified": True, "reason": "QC_UNVERIFIED"}
+        return super().exec_wave(wd, prefix)
+
+
+def test_a_qc_unverified_variant_take_is_not_lost_when_the_held_sibling_is_reconciled(tmp_path):
+    # Codex final review r2 H: the held sibling's reconcile read the stale reject and routed a retry (a new version).
+    w = UnverifiedHeldVariantWorld(tmp_path, stills=(), video=("V1",), needs={})
+    w.video_script["V1"] = [("QC_REJECT", ["DEFECT_HARD_CUT"])]
+    out, code = w.go()
+    st = w.state()
+    assert (st["video"]["V1"]["status"], st["video"]["V1"]["reason"]) == ("FLAGGED", "QC_UNVERIFIED")
+    assert not st["held"]
+    vids = [x["wave"] for x in w.sent if x["wave"]["kind"] == "video"]
+    assert len(vids) == 3 and all("--parallel-take" in v["spec_args"] for v in vids[1:])   # no new version
+
+
 def test_retry_variants_off_keeps_a_single_retry(tmp_path):
     w = PullWorld(tmp_path, stills=(), video=("V1",), needs={}, retry_variants=False)
     w.video_script["V1"] = [("QC_REJECT", ["DEFECT_HARD_CUT"]), "PASS"]
