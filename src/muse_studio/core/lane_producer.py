@@ -445,6 +445,11 @@ def _as_list(v: Any) -> List[Any]:
     return v if isinstance(v, list) else []
 
 
+def own_result_zip_name(batch_id: str, kind: str) -> str:
+    """The result zip a batch downloads (same names as ``late_result.result_zip_name``, which imports this module)."""
+    return f"{batch_id}_kf_result.zip" if kind == "stills" else f"{batch_id}_result.zip"
+
+
 def _batch_item_key(item: Mapping[str, Any], slots: Optional[List[Mapping[str, Any]]]) -> str:
     """The slot key of one batch-receipt item. Legacy items name ``slot_id`` or ``output_file``. The drifted Muse schema
     (``{file, shot_id, request_id, status, sha256}``, gpt1min 2026-11-25) names only ``file``: its stem is the key, and
@@ -941,7 +946,7 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
                                "from_status": old.get("status")}
         # gpt1min: the batch's own result zip (already on disk) is cited so that `lane intake --reconcile-late-result`
         # can re-open a job the old classifier held (the same zip + sha256 rule as a recovered late result).
-        own_zip = batch_dir / f"{batch_id}_result.zip"
+        own_zip = batch_dir / own_result_zip_name(batch_id, kind)
         if not late_result and own_zip.is_file() and not own_zip.is_symlink():
             new["reclassified"].update(result_zip=own_zip.name, result_zip_sha256=sha256_file(own_zip))
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now if now is not None else time.time()))

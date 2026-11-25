@@ -112,3 +112,10 @@ def test_reclassify_cites_the_batch_own_result_zip_for_the_late_reconcile(tmp_pa
     bare = _job(tmp_path / "b")   # no zip on disk: nothing is cited, the late reconcile keeps refusing
     assert lp.reclassify_job(bare, now=1_800_000_000)["changed"]
     assert "result_zip" not in _result(bare)["reclassified"]
+
+
+def test_reclassify_looks_for_the_result_zip_name_of_its_kind():
+    from muse_studio.core import late_result
+    for kind in ("stills", "video"):
+        assert lp.own_result_zip_name("b1", kind) == late_result.result_zip_name("b1", kind)
+    assert lp.own_result_zip_name("b1", "stills") == "b1_kf_result.zip"
