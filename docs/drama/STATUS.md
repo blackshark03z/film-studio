@@ -158,6 +158,7 @@
   the dead round_1 journal on the live run). Codex (review_ap1_custody_out.md): NO HIGH; Medium sent to AP1:
   lane_runner._pid_alive treats every OpenProcess error except 5 as dead (e.g. 1450) -> fail closed instead.
   401 passed. AP1 holds rt -24 until the fixes-6 Codex re-review is NO HIGH.
+- AP1 fix 20ef5c9b merged (74d1607f): _pid_alive fails closed (dead only on 87 or exit code); 402 passed.
 - Codex fixes-6 re-review (review_ap1_fix6_out.md): 2 HIGH, 4 Medium -> sent to AP1; rt -25 stays parked.
   H: unreadable newest fingerprint sidecar falls back to an older one -> cap bypass (requeue/approve);
   run_autopilot still deletes a pid-less lock without the freshness check (two writers). M: single-quote speech and
