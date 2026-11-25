@@ -2004,3 +2004,77 @@ def test_drain_stops_a_round_at_the_first_still_deferred_job(tmp_path):
     out = run(make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",)), fake)
     assert out["counts"]["DONE"] == 2 and sorted(out["qc_deferred"]) == ["job-w1", "job-w2"]
     assert len(fake.of("intake")) == 2 + 3                                 # 2 wave intakes + 1 job x 3 rounds
+
+
+# ---- T4 Codex review: a qc that is still owed is never a plain OK; a resumed run drains it; the drain keys on qc ------
+def _intake(qc: str, ui: str = "DONE", code: str = "OK") -> Dict[str, Any]:
+    return {"ok": True, "code": code, "state": "SETTLED", "qc_state": qc if qc != "DEFERRED" else "PENDING",
+            "ui_state": ui, "children": [{"slot_id": "s1", "state": "RESULT"}], "post": {"qc": qc, "ui": ui}}
+
+
+def test_a_qc_still_deferred_after_the_drain_is_not_an_ok_run(tmp_path):
+    fake = Fake()
+    fake.intake_override = lambda w, n: _intake("DEFERRED")
+    plan_path = tmp_path / "plan.json"
+    (tmp_path / "muse").mkdir()
+    plan_path.write_text(json.dumps({"film_root": str(tmp_path / "film"), "muse_film": str(tmp_path / "muse"),
+                                     "muse_tag": "t", "python": "py", "logs_dir": str(tmp_path / "logs"),
+                                     "accounts": ["A"], "waves": [wave("w1")], "backoff_s": 1}), encoding="utf-8")
+    out, code = LR.run_plan(plan_path, runner=fake)
+    assert out["counts"]["DONE"] == 1                       # the wave itself settled
+    assert out["ok"] is False and out["code"] == "QC_DEFERRED" and code == 1
+    assert out["qc_deferred"] == ["job-w1"]                 # the owed job is listed
+
+
+def test_a_qc_drained_in_time_is_still_an_ok_run(tmp_path):
+    fake = Fake()
+    fake.intake_override = lambda w, n: _intake("DEFERRED" if n == 1 else "DONE")
+    plan_path = tmp_path / "plan.json"
+    (tmp_path / "muse").mkdir()
+    plan_path.write_text(json.dumps({"film_root": str(tmp_path / "film"), "muse_film": str(tmp_path / "muse"),
+                                     "muse_tag": "t", "python": "py", "logs_dir": str(tmp_path / "logs"),
+                                     "accounts": ["A"], "waves": [wave("w1")], "backoff_s": 1}), encoding="utf-8")
+    out, code = LR.run_plan(plan_path, runner=fake)
+    assert code == 0 and out["ok"] and out["code"] == "OK" and out["qc_deferred"] == []
+
+
+def test_a_deferred_qc_survives_a_crash_and_is_drained_by_the_resumed_run(tmp_path):
+    fake = Fake()
+    fake.intake_override = lambda w, n: _intake("DEFERRED")
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",), resume=True)
+    first = run(plan, fake)
+    assert first["qc_deferred"] == ["job-w1"]
+    state = json.loads((tmp_path / "logs" / "runner_state.json").read_text("utf-8"))
+    assert state["qc_deferred"] == ["job-w1"]               # persisted: the next run can see it
+    # the next run: the lock is free; it does not re-run the wave, it drains the owed qc
+    fake2 = Fake()
+    fake2.intake_override = lambda w, n: _intake("DONE")
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), resume=True), fake2)
+    assert out["qc_deferred"] == [] and out["resumed"]["qc_deferred_restored"] == ["job-w1"]
+    drains = [c for c in fake2.of("intake") if c["argv"][-2:] == ["--job", "job-w1"]]
+    assert drains, "the restored job was drained"
+
+
+def test_resume_restores_a_deferred_qc_even_without_the_resume_flag(tmp_path):
+    """The queue is a pointer to owed work, not a wave credit: a crash must not lose it whatever the plan says."""
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "runner_state.json").write_text(json.dumps({"qc_deferred": ["job-A"]}), encoding="utf-8")
+    fake = Fake()
+    fake.intake_override = lambda w, n: _intake("DONE")
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    assert out["qc_deferred"] == [] and any(c["argv"][-2:] == ["--job", "job-A"] for c in fake.of("intake"))
+
+
+def test_drain_drops_a_job_whose_qc_is_done_even_when_the_ui_failed_and_reaches_the_next_job(tmp_path):
+    fake = Fake()
+
+    def over(w, n):
+        if n == 1:
+            return _intake("DEFERRED")
+        return _intake("DONE", ui="FAILED", code="ATTENTION") if w == "w1" else _intake("DONE")
+    fake.intake_override = over
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",)), fake)
+    calls = [fake._opt(c["argv"], "--job") for c in fake.of("intake")]
+    assert calls.count("job-w1") == 2 and calls.count("job-w2") == 2   # wave intake + ONE drain each: no 3x on w1
+    assert out["qc_deferred"] == []                                      # qc is recorded for both
+    assert list(out["qc_drain_issues"]) == ["job-w1"] and "UI" in out["qc_drain_issues"]["job-w1"]   # UI apart
