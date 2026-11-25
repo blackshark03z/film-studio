@@ -81,6 +81,15 @@
   - Ref view names now resolve.
   - 3 fail-closed P2 parsing edges are in GAPS_FOUND.
   - S2 session is done; S4 and gpt1min are done. Only S1 (autopilot) is still running.
+- 20:45 S1 final merged (e4b523b7, through 1dd982a6). All speed/gap WPs (S1-S4, S2b, gpt1min) are now on main.
+  - Autopilot Highs F1-F7 and Mediums R2a/R2b/R3a fixed; Codex re-reviews APPROVED, no High.
+  - take_chaining wired into the autopilot (flag take_chaining_v1, default OFF): chained shots wait for their
+    predecessor (PASS/FLAGGED/CAPPED), refresh() before budget (2 failures -> STOP_CHAIN_REFRESH, no send), a chained
+    shot left without a ref is FLAGGED CHAIN_REF_NOT_APPLIED (Codex ap_chain F1, fixed 1dd982a6, not re-reviewed).
+  - Tests on main: S1 + lane + broker + late intake + receipt drift + reclassify + take_chaining + S2b + kf_check:
+    592 passed in 131.72s.
+  - `lane autopilot` is now runnable, but has never run for real. First run: one film, coordinator watching.
+  - Intake (farmer25 copy, 313 shots): wave-scoped qc-audit 5 s vs 83 s film-wide; cold film-wide audit 1353 s.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
