@@ -1,3 +1,26 @@
+# 2026-11-25 ~12:35 — D29e merged, tag -11; s27 closed; sample delivered; Owner throughput + directing goals; T1/T2/T4/T5-A running
+- D29e merged (cd02cdb9): receipt status "succeeded" accepted by exact identity; --reconcile-request-held re-opens
+  RECEIPT_STATUS_UNKNOWN. Tag studio-rt-20261125-11 built + pushed. Opus review (Codex out of quota until 2026-11-27
+  19:12): NO HIGH; MEDIUM precondition verified true. Backlog LOW: (a) sibling-agree rule not enforced in code;
+  (b) rowcount==0 skip too wide; (c) D29d does not require batch_id.
+- vid15_s27 (8b370c291884) reconciled: S520_t12, S602_t12, S609_t9, S611_t10 REGISTERED; S613 stays FAILED_TERMINAL
+  (Muse integrity_check_failed); lease L-f25redo-vid15_s27-video-acc_aecf92e2-2 RELEASED. Job code ATTENTION with
+  post ui=FAILED (qc DONE) - cosmetic UI step, not blocking the sample.
+- tools/bench_stages.py fixed (21999c28): null wall_s, outcome, explicit failure rule, TIMINGS.jsonl.
+- CH05-06 sample DELIVERED: projects/farmer25_sample/MASTER_OUTPUT/farmer25_sample_ch05_06_redo_mixed.mp4, 42/42 shots,
+  180.8 s, -14.9 LUFS, TP -1.3 dBTP, exposure floor 0 warnings. Coordinator decision: the 7 out-of-scope first-pass
+  face-gate shots are ACCEPTED as residual (no resend; fix is upstream framing preflight = T2). Owner acceptance of
+  the sample is Owner-reserved and still open. Figures: projects/farmer25_sample/BENCHMARK.md (first pass ~49, redo
+  ~270 wall min per film min).
+- Owner goals 2026-11-25: 5-10 wall min per film minute for mass production; long shots 7-10 s allowed; directing
+  better than the published Black Pilot film (fewer face CUs, ordered cause->action->result chains, gap-fill shots,
+  no new story/dialogue). Plan: docs/production/THROUGHPUT_PLAN.md (bf069f70, dae824aa, e15b690e).
+- Sessions (own worktrees, coordinator merges): T1 long shots local_6eb56306; T2 framing gate before stills
+  local_c0c90afc; T4 qc lock + poll overhead local_6da1dc24; T5-A director pass design+module local_76dabf39.
+  All four hit the 5-hour limit and were re-briefed after the reset (~12:30).
+- Next: review + merge T1/T2/T4 (--no-ff, pipefail), cut tag -12 (--browsers-from studio-rt-20261125-11.browsers);
+  then T5-B wiring, then T3 pipelining; then benchmark chapter (target 15, then 10 wall min per film min).
+
 # 2026-11-25 ~14:00 — D29d merged, tag -10; 475a registered; D29e (receipt status "succeeded") in WS-C
 - eb5fffc6 (WS-C, ff): a slot receipt with NO slot_id is attributable by exact request_id + batch_id + shot_id; a
   different slot_id still mismatches. --reconcile-request-held also re-opens RECEIPT_IDENTITY_MISMATCH:slot_id. The video
