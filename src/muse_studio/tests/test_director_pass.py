@@ -352,3 +352,24 @@ def test_loosened_framings_never_make_a_jump_cut_on_the_same_person():
     assert "JUMP_CUT" not in {f["code"] for f in report["findings_after"]}
     assert "JUMP_CUT" in {f["code"] for f in validate(
         [_beat(1, "Anna sits.", framing="Medium Shot"), _beat(2, "Anna reads.", framing="Medium Shot")], _bible())}
+
+
+def test_arrival_fill_keeps_the_anchor_time_of_day_and_frames_the_arriver_alone():
+    # AP1 S505__dp_arrival1: the fill had no lighting_mood, so the compiler used the location's two-condition mood
+    # ("flat overcast daylight; warm porch bulb at night") and the take came out in daylight between night shots;
+    # "stops a few steps from the others" with only the arriver in frame made the model invent an extra person.
+    bible = _bible()
+    bible["locations"][0]["lighting_mood"] = "flat overcast daylight; warm porch bulb at night"
+    beats = [
+        _beat(1, "Anna waits at the counter.", framing="Wide Shot", lighting_mood="warm porch bulb at night"),
+        _beat(2, "The clerk slides a form across.", chars=("CHAR_ANNA", "CHAR_CLERK"),
+              lighting_mood="warm porch bulb at night", color_mood="amber night"),
+    ]
+    report = run_director_pass(beats, bible)
+    arrival = [b for b in report["beats"] if (b.get("director_pass") or {}).get("class") == "arrival"]
+    assert len(arrival) == 1
+    assert arrival[0]["lighting_mood"] == "warm porch bulb at night"
+    assert arrival[0]["color_mood"] == "amber night"
+    assert "the others" not in arrival[0]["action_summary"]
+    assert "alone" in arrival[0]["action_summary"]
+

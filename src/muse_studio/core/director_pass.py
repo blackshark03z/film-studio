@@ -905,8 +905,13 @@ def _base_fill(anchor: Dict[str, Any], cls: str, n: int, cfg: DirectorPassConfig
         k: anchor[k] for k in ("chapter_id", "chapter_title", "scene_id", "location", "wardrobe_override")
         if k in anchor
     }
-    if location:
+    if location and location != anchor.get("location"):
         beat["location"] = location
+    else:
+        # same place as the anchor: keep its time of day. Without it the compiler falls back to the location's
+        # lighting_mood, which may name several conditions ("flat overcast daylight; warm porch bulb at night") and
+        # gave a daylight arrival between two night shots (AP1 S505__dp_arrival1).
+        beat.update({k: anchor[k] for k in ("lighting_mood", "color_mood", "time_of_day_lock") if anchor.get(k)})
     t0 = anchor.get("source_start_s")
     beat.update({
         "beat_id": bid, "shot_id": sid, "characters_present": characters, "speaker": None,
@@ -1042,7 +1047,8 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
                     continue   # heard from elsewhere, not walking in
                 add("arrival", i, b, f"{cast.name(cid)} appears mid-scene without being shown arriving",
                     framing="Wide Shot",
-                    action=f"{cast.name(cid)} walks into {loc_name} and stops a few steps from the others.",
+                    # the fill frames the arriver alone: "the others" made the model invent an extra person
+                    action=f"{cast.name(cid)} walks into {loc_name} alone and stops, looking ahead.",
                     characters=[cid], lead_face=False, generability=("GREEN", "walk in a wide"))
             present_so_far.update(b.get("characters_present") or [])
             present_so_far.update(cid for _, cid in cast.mentioned(_text(b)))
