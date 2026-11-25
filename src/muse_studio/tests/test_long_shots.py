@@ -130,6 +130,51 @@ def test_medium_and_wide_silent_beats_still_take_the_long_default():
     assert d == {"S1": (10.0, 8.0), "S2": (10.0, 8.0), "S3": (10.0, 8.0)}
 
 
+def test_explicit_duration_10_on_a_short_only_beat_is_clamped_to_5s():
+    d = _durations(_compile([
+        _beat(1, duration_s=10, shot_role="insert", target_trim_duration_s=2.5),
+        _beat(2, duration_s=10, framing="Close-Up"),
+        _beat(3, duration_s=10, shot_role="reaction", target_trim_duration_s=9.0),
+    ], long_shots=True))
+    assert d == {"S1": (5.0, 2.5), "S2": (5.0, 3.5), "S3": (5.0, 3.5)}
+
+
+@pytest.mark.parametrize("trim, want", [(5.0, 3.5), (4.8, 3.5), (4.5, 4.5), (2.5, 2.5)])
+def test_clamped_short_only_beat_keeps_the_explicit_duration_trim_bound(trim, want):
+    manifest = _compile([_beat(1, duration_s=10, shot_role="insert", target_trim_duration_s=trim)], long_shots=True)
+    shot = _by_id(manifest)["S1"]
+    assert (shot["duration_s"], shot["target_trim_duration_s"]) == (5.0, want)
+    assert any(w.startswith("BEAT_DURATION_CLAMPED (B1)") for w in manifest["coverage_warnings"])
+
+
+def test_no_clamp_warning_for_a_normal_long_beat_or_a_flag_off_project():
+    assert not any("CLAMPED" in w for w in _compile([_beat(1, duration_s=10)], long_shots=True)["coverage_warnings"])
+    assert not any("CLAMPED" in w for w in _compile()["coverage_warnings"])
+
+
+def test_qc_engine_version_was_bumped_for_the_fallback_change():
+    from muse_studio.core.film_qc_engine import QC_ENGINE_VERSION
+    assert QC_ENGINE_VERSION >= "2026-11-25.5"
+
+
+def _legacy_chunk_errors(bible, **beat_kw):
+    beat = {"scene_id": "S1", "location": "LOC_X", "characters_present": ["CHAR_A"], "framing": pp.FRAMINGS[0],
+            "action_summary": "A looks up.", "opening_state": "A seated.", "dialogue": [], "narration": [],
+            "sound": [], **beat_kw}
+    return pp.validate_chunk({"chunk_id": "c1", "beats": [beat]}, {"chunk_id": "c1", "segment_ids": []}, {}, bible)[0]
+
+
+def test_flag_off_validate_chunk_keeps_the_old_unchecked_trim():
+    """An old answer with a 2.0 s trim (no duration_s) is not rejected when long_shots is off."""
+    bible = {"characters": [{"id": "CHAR_A"}], "locations": [{"id": "LOC_X"}], "props": [], "world_rules": {}}
+    assert not any("target_trim_duration_s" in e for e in _legacy_chunk_errors(bible, target_trim_duration_s=2.0))
+    assert not any("target_trim_duration_s" in e for e in _legacy_chunk_errors(bible, target_trim_duration_s=9.9))
+    # a duration_s-bearing beat, or the flag on, gets the new bounds
+    assert any("target_trim_duration_s" in e for e in _legacy_chunk_errors(bible, duration_s=10, target_trim_duration_s=9.9))
+    on = {**bible, "world_rules": {**bible["world_rules"], "long_shots": True}}
+    assert any("target_trim_duration_s" in e for e in _legacy_chunk_errors(on, target_trim_duration_s=2.0))
+
+
 @pytest.mark.parametrize("beat, bad", [
     ({"duration_s": 7}, "duration_s"), ({"target_trim_duration_s": 9.9}, "target_trim_duration_s"),
     ({"target_trim_duration_s": 2.0}, "target_trim_duration_s"),
@@ -175,7 +220,7 @@ def test_validate_chunk_checks_duration_and_trim_bounds():
     assert _chunk_errors() == []
     assert _chunk_errors(duration_s=10, target_trim_duration_s=8.0) == []
     assert any("duration_s" in e for e in _chunk_errors(duration_s=7))
-    assert any("target_trim_duration_s" in e for e in _chunk_errors(target_trim_duration_s=9.9))
+    assert any("target_trim_duration_s" in e for e in _chunk_errors(duration_s=10, target_trim_duration_s=9.9))
     assert any("<= duration_s" in e for e in _chunk_errors(duration_s=5, target_trim_duration_s=5.0))
 
 
@@ -185,7 +230,7 @@ def test_validate_chunk_checks_duration_and_trim_bounds():
 def test_trim_fallback_follows_clip_length_and_audio_mode():
     f = FilmQCEngine.fallback_trim_target_s
     assert f({}, 5.0) == 3.5                                              # legacy short clip
-    assert f({"audio_mode": "SILENT_ACTION"}, 10.0) == 8.0                # long silent clip
+    assert f({"audio_mode": "SILENT_ACTION"}, 10.0) == 7.5                # flag-off fallback unchanged
     assert f({"audio_mode": "HYBRID_VO"}, 10.0) == 7.5                    # narration constant unchanged
     assert f({}, 10.0) == 7.5
     assert f({"target_trim_duration_s": 6.0, "audio_mode": "SILENT_ACTION"}, 10.0) == 6.0
@@ -217,7 +262,7 @@ def test_min_duration_is_unchanged_for_dialogue_narrated_and_legacy_silent_shots
     assert got == {"HYBRID_VO": 3.0, "SILENT_ACTION": 2.5, "NATIVE_DIALOGUE": 3.0}
 
 
-def test_engine_trims_a_long_silent_clip_to_8s_without_an_authored_trim(tmp_path):
+def test_engine_trims_a_long_silent_clip_to_its_trim_and_keeps_the_old_fallback(tmp_path):
     import subprocess
 
     clip = tmp_path / "hold.mp4"
@@ -226,11 +271,11 @@ def test_engine_trims_a_long_silent_clip_to_8s_without_an_authored_trim(tmp_path
         "-i", "testsrc2=s=640x360:r=24,trim=end_frame=1,tpad=stop_mode=clone:stop_duration=10",
         "-t", "10", "-c:v", "libx264", "-g", "1", "-threads", "2", "-pix_fmt", "yuv420p", str(clip),
     ], check=True)
-    for spec in ({"audio_mode": "SILENT_ACTION", "duration_s": 10.0},
-                 {"audio_mode": "SILENT_ACTION", "duration_s": 10.0, "target_trim_duration_s": 8.0}):
+    for spec, want in (({"audio_mode": "SILENT_ACTION", "duration_s": 10.0}, 7.5),                 # old fallback
+                       ({"audio_mode": "SILENT_ACTION", "duration_s": 10.0, "target_trim_duration_s": 8.0}, 8.0)):
         res = FilmQCEngine.evaluate_generated_clip(clip, spec, min_duration_s=4.8)   # verdict is irrelevant (frozen clip)
         tw = res["metrics"]["trim_window"]
-        assert (tw["trim_in_s"], tw["trim_out_s"]) == (0.0, 8.0)
+        assert (tw["trim_in_s"], tw["trim_out_s"]) == (0.0, want)
 
 
 # ------------------------------------------------------------------------------------------------ animatic
@@ -260,3 +305,23 @@ def test_animatic_uses_the_trim_and_not_the_4s_clamp_when_long_shots_is_on(tmp_p
     long = _animatic_len(tmp_path, "long", long_shots=True)
     assert 11.8 <= legacy <= 12.6         # 8 s trim + 4 s clamp for the untrimmed dialogue shot
     assert 15.3 <= long <= 16.1           # 8 s trim + 7.5 s for the untrimmed dialogue shot
+
+
+# ------------------------------------------------------------------------------------------------ director_pass
+def test_director_pass_fills_stay_short_when_long_shots_is_on():
+    from muse_studio.core.director_pass import run_director_pass
+    from muse_studio.tests import test_director_pass as tdp
+
+    beats = [tdp._beat(1, "Anna studies the report.", framing="Close-up"),
+             tdp._beat(2, "Ivan, bored, has just tossed the coffee cup onto the desk.", chars=("CHAR_IVAN",)),
+             tdp._beat(3, "Anna faces Ivan.", speaker="Captain Anna Reyes", line="Pick it up.",
+                       chars=("CHAR_ANNA", "CHAR_IVAN"), framing="Medium Close-up")]
+    report = run_director_pass(beats, tdp._bible())
+    fills = [b for b in report["beats"] if "director_pass" in b and b["director_pass"].get("inserted")]
+    assert fills and all(b["duration_s"] == 5 and b["target_trim_duration_s"] <= 4.5 for b in fills)
+    assert not any(ScreenplayCompiler.beat_duration_issues(b) for b in fills)
+    shots = {s["beat_id"]: s for s in ScreenplayCompiler.compile_shots(
+        tdp._bible(), report["beats"], strict_bible=False, long_shots=True)["shots"]}
+    for b in fills:
+        s = shots[b["beat_id"]]
+        assert (s["duration_s"], s["target_trim_duration_s"]) == (5.0, b["target_trim_duration_s"]), b["beat_id"]

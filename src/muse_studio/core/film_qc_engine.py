@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-25.4"
+QC_ENGINE_VERSION = "2026-11-25.5"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1664,14 +1664,12 @@ class FilmQCEngine:
     # ----------------- 4. TỔNG HỢP & PHÁN QUYẾT QC 5 CỔNG (VERDICT) -----------------
     @staticmethod
     def fallback_trim_target_s(shot_spec: Dict[str, Any], clip_duration_s: float) -> float:
-        """Trim target of a non-dialogue clip: the shot's `target_trim_duration_s`, else 3.5 s for a <=5.5 s clip,
-        8.0 s for a long silent clip and 7.5 s for a long narrated one."""
+        """Trim target of a non-dialogue clip: the shot's `target_trim_duration_s` (a `long_shots` silent shot always
+        carries its 8 s), else 3.5 s for a <=5.5 s clip and 7.5 s for a longer one."""
         raw = shot_spec.get("target_trim_duration_s")
         if raw:
             return float(raw)
-        if clip_duration_s <= 5.5:
-            return 3.5
-        return 8.0 if shot_spec.get("audio_mode") == "SILENT_ACTION" else 7.5
+        return 3.5 if clip_duration_s <= 5.5 else 7.5
 
     @staticmethod
     def min_duration_for_shot(shot_spec: Dict[str, Any]) -> float:

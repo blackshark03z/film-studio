@@ -163,7 +163,7 @@ class DirectorPassConfig:
     use_drafter: bool = False             # LLM step for chain gaps a rule cannot fill
     frozen_beat_ids: frozenset = frozenset()   # beats with approved stills: never re-framed
     fill_trim_s: Dict[str, float] = field(default_factory=lambda: {
-        "establish": 4.0, "time": 4.0, "movement": 5.0, "arrival": 4.0, "chain_step": 3.0,
+        "establish": 4.0, "time": 4.0, "movement": 4.5, "arrival": 4.0, "chain_step": 3.0,
         "listener": 3.0, "onlooker": 3.0, "prop_insert": 2.5,
     })
 
@@ -823,7 +823,8 @@ def _base_fill(anchor: Dict[str, Any], cls: str, n: int, cfg: DirectorPassConfig
         "source_start_s": t0, "source_end_s": t0,
         "source_reference": "director_pass gap-fill (no source line)",
         "generability": {"level": generability[0], "reason": generability[1]},
-        "target_trim_duration_s": cfg.fill_trim_s.get(cls, 3.5),
+        # explicit short clip: T1 `long_shots` would otherwise read a bare short trim as a legacy default (trim <= 4.5)
+        "duration_s": 5, "target_trim_duration_s": min(float(cfg.fill_trim_s.get(cls, 3.5)), 4.5),
         "lead_face_required": lead_face,
         "director_pass": {"inserted": True, "class": cls, "anchor_beat_id": anchor.get("beat_id"),
                           "reason": reason, "story_event": False, "new_dialogue": False},
