@@ -60,7 +60,7 @@ try:
         SessionInvalidException,
     )
     from .core.keyframe_composer import KeyframeComposer
-    from .core import kf_face_check, kf_staging
+    from .core import framing_gate, kf_face_check, kf_staging
     from .core.design_check import WaveInFlightError
     from .core.lane_leases import LeaseRegistry
     from .core.master_assembler import MasterAssembler
@@ -85,7 +85,7 @@ except ImportError:
         SessionInvalidException,
     )
     from core.keyframe_composer import KeyframeComposer
-    from core import kf_face_check, kf_staging
+    from core import framing_gate, kf_face_check, kf_staging
     from core.design_check import WaveInFlightError
     from core.lane_leases import LeaseRegistry
     from core.master_assembler import MasterAssembler
@@ -709,6 +709,40 @@ def _keyframe_gate_errors(pdir: Path, manifest: Dict[str, Any]) -> Tuple[str, Li
     return ("FAIL" if errors else "PASS"), errors
 
 
+def cmd_framing_gate(args) -> int:
+    """T2: report (or with ``--apply`` settle) every lead framing the take face gate cannot verify. Exit 1 when an
+    UNRESOLVED item remains (or, without --apply, when anything is left to settle)."""
+    pdir = Path(args.project_dir)
+    if args.apply:
+        rep = framing_gate.apply_project(pdir)
+        print(json.dumps({k: rep.get(k) for k in ("lead", "restaged", "marked", "unresolved", "written", "skipped")},
+                         indent=2, ensure_ascii=False))
+        for w in rep.get("warnings") or []:
+            print(f"[!] {framing_gate.format_finding(w)}")
+        return 1 if rep.get("unresolved") or rep.get("skipped") else 0
+    try:
+        data = json.loads((pdir / "beats.json").read_text(encoding="utf-8"))
+        bible = json.loads((pdir / "story_bible.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"[-] framing-gate: cannot read beats.json / story_bible.json: {type(exc).__name__}: {exc}")
+        return 1
+    beats = data.get("beats") if isinstance(data, dict) else data
+    findings, summary = framing_gate.check(list(beats or []), bible, strict=True)
+    for f in findings:
+        print(f"[{'!' if f['severity'] == 'WARN' else '-'}] {framing_gate.format_finding(f)}")
+    print(f"[+] framing-gate: lead={summary.get('lead')} counts={summary.get('counts')} "
+          f"to settle={sum(1 for f in findings if f['severity'] == 'HARD')}")
+    return 1 if any(f["severity"] == "HARD" for f in findings) else 0
+
+
+def _strict_face_arg(args, bible: Optional[Dict[str, Any]]) -> bool:
+    """T2: ``--strict-face`` / ``--no-strict-face`` win; else the film's ``story_bible.json`` ``face_gate.strict``;
+    else strict (the default for lead video shots)."""
+    cli: Optional[bool] = True if getattr(args, "strict_face", False) else (
+        False if getattr(args, "no_strict_face", False) else None)
+    return framing_gate.strict_face(bible, cli)
+
+
 def cmd_preflight(args) -> int:
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
@@ -725,20 +759,37 @@ def cmd_preflight(args) -> int:
     keyframe_gate, kf_errors = _keyframe_gate_errors(pdir, manifest)
     all_errors.extend(kf_errors)
 
+    # T2: strict face is the default (film opt-out: story_bible face_gate.strict false; CLI flags win)
+    strict_face = _strict_face_arg(args, bible)
+    # the compiler drops lead_face_required: every shot check below reads it from the shot's beat
+    flagged_shots = framing_gate.with_beat_flags(list((manifest or {}).get("shots") or []), framing_gate.load_beats(pdir))
+
     # WS-B: keyframe staging defects (axis words, framing vs opening_state, reverse OTS, prop-state key) before any still
     staging_warnings: List[str] = []
     if manifest and bible:
-        for f in kf_staging.check(list(manifest.get("shots") or []), bible):
+        for f in kf_staging.check(flagged_shots, bible):
             if f["severity"] == "HARD":
                 all_errors.append({"shot_id": f.get("shot_id") or f.get("beat_id") or "KF_STAGING",
                                    "severity": "HARD", "error": f"{f['class']}: {f['finding']} | fix: {f['fix']}"})
             else:
                 staging_warnings.append(kf_staging.format_finding(f))
 
-    # L69b: measure each lead shot's keyframe still with the take face gate (WARN; --strict-face makes it HARD)
+    # T2 framing gate: every lead framing the face gate cannot verify must be settled (restaged when the face is
+    # needed, else marked lead_face_required: false) before any still; HARD under strict face
+    framing_warnings: List[str] = []
+    framing_summary: Dict[str, Any] = {"skipped": "NO_MANIFEST_OR_BIBLE"}
+    if manifest and bible:
+        fg_findings, framing_summary = framing_gate.check(flagged_shots, bible, strict=strict_face)
+        for f in fg_findings:
+            if f["severity"] == "HARD":
+                all_errors.append({"shot_id": f.get("shot_id") or f.get("beat_id") or "FRAMING_GATE",
+                                   "severity": "HARD", "error": f"{f['class']}: {f['finding']} | fix: {f['fix']}"})
+            else:
+                framing_warnings.append(framing_gate.format_finding(f))
+
+    # L69b: measure each lead shot's keyframe still with the take face gate (HARD under strict face, else WARN)
     face_warnings: List[str] = []
     face_summary: Dict[str, Any] = {"checked": 0, "weak": 0, "skipped": "NO_MANIFEST_OR_BIBLE"}
-    strict_face = bool(getattr(args, "strict_face", False))
     if manifest and bible:
         try:
             face_findings, face_summary = kf_face_check.check_shots(
@@ -752,10 +803,16 @@ def cmd_preflight(args) -> int:
                                    "error": f"{f['class']}: {f['finding']} | fix: {f['fix']}"})
             else:
                 face_warnings.append(kf_staging.format_finding(f))
-        if strict_face and kf_face_check.unverified(face_summary):
+        # explicit --strict-face also refuses a lead shot whose still is not drawn yet; the default (T2) does not, so
+        # preflight can run before stills (KEYFRAME_MISSING and the video spec's own strict check cover a missing still)
+        unverified_summary = face_summary if getattr(args, "strict_face", False) else {
+            **face_summary, "unmeasured": [u for u in face_summary.get("unmeasured") or []
+                                           if not str(u).endswith(":NO_KEYFRAME")]}
+        if strict_face and kf_face_check.unverified(unverified_summary):
             all_errors.append({"shot_id": "KF_FACE", "severity": "HARD",
-                               "error": f"KF_LEAD_FACE_UNVERIFIED: --strict-face could not measure the keyframes "
-                                        f"({kf_face_check.why_unverified(face_summary)})"})
+                               "error": f"KF_LEAD_FACE_UNVERIFIED: strict face could not measure the keyframes "
+                                        f"({kf_face_check.why_unverified(unverified_summary)}); opt out per film with "
+                                        f"story_bible face_gate.strict false, or --no-strict-face"})
 
     srt_coverage: Optional[Dict[str, Any]] = None
     srt_p, ch_p = _resolve_srt_and_chapters(
@@ -781,7 +838,10 @@ def cmd_preflight(args) -> int:
         "warnings": cov_warnings,
         "kf_staging_warnings": staging_warnings,
         "kf_face_warnings": face_warnings,
-        "kf_face_check": {k: face_summary.get(k) for k in ("checked", "weak", "skipped", "unmeasured")},
+        "kf_face_check": {k: face_summary.get(k) for k in ("checked", "weak", "skipped", "unmeasured", "not_required")},
+        "strict_face": strict_face,
+        "framing_gate_warnings": framing_warnings,
+        "framing_gate": {k: framing_summary.get(k) for k in ("lead", "counts", "skipped")},
         "srt_gate": srt_gate,
         "keyframe_gate": keyframe_gate,
     }
@@ -798,6 +858,8 @@ def cmd_preflight(args) -> int:
         print(f"    [DOP_WARNING] {w}")
     for w in staging_warnings[:8]:
         print(f"    [KF_STAGING_WARN] {w}")
+    for w in framing_warnings[:8]:
+        print(f"    [FRAMING_GATE_WARN] {w}")
     for w in face_warnings[:8]:
         print(f"    [KF_FACE_WARN] {w}")
     if face_summary.get("skipped") and face_summary.get("skipped") != "NO_LEAD":
@@ -1174,7 +1236,9 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
         return not_run(setup_error)
     try:
         from studio_face import face_identity
-        ctx = face_identity.build_context(shot, chars, face_identity.anchors_dir_for(shot, pdir), lead=lead)
+        # T2: the compiler drops lead_face_required; read the framing-gate flag back from beats.json by beat_id
+        flagged = framing_gate.shot_with_beat_flag(shot, pdir)
+        ctx = face_identity.build_context(flagged, chars, face_identity.anchors_dir_for(shot, pdir), lead=lead)
     except Exception as exc:  # noqa: BLE001
         return not_run(f"FACE_GATE_CONTEXT_ERROR: {type(exc).__name__}: {exc}")
     return {**shot, "face_gate": ctx} if ctx.get("anchors") else shot
@@ -1978,7 +2042,8 @@ def cmd_lane_design(args) -> int:
                    lease_key=args.lease_key, epoch=args.epoch, muse_tag=args.muse_tag, quality=args.quality,
                    shot_version=args.shot_version, take_index=args.take_index,
                    corrections=corrections, parallel=bool(args.parallel_take),
-                   strict_face=bool(getattr(args, "strict_face", False))))
+                   strict_face=(True if getattr(args, "strict_face", False) else
+                                False if getattr(args, "no_strict_face", False) else None)))
         if out.get("ok") and args.out:
             Path(args.out).write_text(json.dumps(out["spec"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             out = {**out, "spec_path": str(Path(args.out).resolve())}
@@ -2162,9 +2227,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--no-srt-gate", action="store_true",
                        help="Skip the SRT coverage gate (preflight_report.json: srt_gate=SKIPPED_BY_FLAG)")
     p_pre.add_argument("--strict-face", action="store_true",
-                       help="Make KF_LEAD_FACE_WEAK (the keyframe's lead face would fail the take face gate) a HARD "
-                            "error; also HARD when the check cannot run (no models). Default: WARN")
+                       help="KF_LEAD_FACE_WEAK and framing-gate findings are HARD (the T2 default), and a lead shot "
+                            "the check cannot measure (no models, no still yet) is HARD too")
+    p_pre.add_argument("--no-strict-face", action="store_true",
+                       help="Opt out of the strict face default for this run: face/framing findings are WARN "
+                            "(per film: story_bible.json face_gate.strict false)")
     p_pre.set_defaults(func=cmd_preflight)
+
+    p_fg = sub.add_parser("framing-gate", help="T2: settle lead framings the face gate cannot verify, before stills")
+    p_fg.add_argument("project_dir")
+    p_fg.add_argument("--apply", action="store_true",
+                      help="write beats.json: restage face-needed shots (camera only), mark the rest "
+                           "lead_face_required: false. Without it: report only")
+    p_fg.set_defaults(func=cmd_framing_gate)
 
     p_kf = sub.add_parser("keyframes")
     p_kf.add_argument("project_dir")
@@ -2276,7 +2351,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="plan: write even though it re-fingerprints a slot of a wave still in flight (recorded)")
     p_ld.add_argument("--strict-face", action="store_true",
                       help="spec (video): refuse with KF_LEAD_FACE_WEAK when a lead shot's first frame would fail the "
-                           "take face gate (default: WARN in the result's face_warnings)")
+                           "take face gate (the T2 default unless the film opts out: story_bible face_gate.strict false)")
+    p_ld.add_argument("--no-strict-face", action="store_true",
+                      help="spec (video): face findings are WARN in the result's face_warnings for this run")
     p_ld.add_argument("--shot-id", help="promote: design still id")
     p_ld.add_argument("--take", help="promote: the reviewed lane take image")
     p_ld.set_defaults(func=cmd_lane_design)

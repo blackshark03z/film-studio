@@ -21,14 +21,14 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 try:
     from .design_check import WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint, resolve_paths
-    from . import kf_face_check, kf_staging
+    from . import framing_gate, kf_face_check, kf_staging
     from .design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from .film_ledger_lock import film_ledger_lock
     from .keyframe_composer import KeyframeComposer
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.design_check import (WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint,
                                    resolve_paths)
-    from core import kf_face_check, kf_staging
+    from core import framing_gate, kf_face_check, kf_staging
     from core.design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from core.film_ledger_lock import film_ledger_lock
     from core.keyframe_composer import KeyframeComposer
@@ -136,7 +136,9 @@ def _current_plan(project: Path, groups: Sequence[str] = GROUPS) -> Dict[str, Di
 
 def staging_gate(project: Path) -> List[Dict[str, Any]]:
     """HARD keyframe-staging findings (kf_staging: axis words, framing vs opening_state, key/prop-state collision) of
-    the live manifest. Empty when the manifest or bible cannot be read (the planner reports that itself)."""
+    the live manifest, plus (T2, under the film's strict face default) the framing-gate items still to settle: a lead
+    framing the face gate cannot verify that is neither restaged nor marked ``lead_face_required: false``. Empty when
+    the manifest or bible cannot be read (the planner reports that itself)."""
     try:
         bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
         manifest = _load_manifest(project)
@@ -144,8 +146,12 @@ def staging_gate(project: Path) -> List[Dict[str, Any]]:
         return []
     if not isinstance(bible, dict):
         return []
-    return [f for f in kf_staging.check([s for s in manifest["shots"] if isinstance(s, dict)], bible)
-            if f["severity"] == "HARD"]
+    shots = framing_gate.with_beat_flags([s for s in manifest["shots"] if isinstance(s, dict)],
+                                         framing_gate.load_beats(project))
+    found = [f for f in kf_staging.check(shots, bible) if f["severity"] == "HARD"]
+    if framing_gate.strict_face(bible):
+        found += [f for f in framing_gate.check(shots, bible, strict=True)[0] if f["severity"] == "HARD"]
+    return found
 
 
 def plan(project: Path, groups: Sequence[str] = GROUPS, *, allow_staging: bool = False,
@@ -206,7 +212,7 @@ def _abs_shot(item: Dict[str, Any], project: Path) -> Dict[str, Any]:
 def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_id: str, account_id: str,
          lease_key: str, epoch: int, muse_tag: str, quality: str = "max", shot_version: int = 1,
          take_index: int = 1, corrections: Optional[Mapping[str, str]] = None,
-         parallel: bool = False, strict_face: bool = False) -> Dict[str, Any]:
+         parallel: bool = False, strict_face: Optional[bool] = None) -> Dict[str, Any]:
     """The ``afp-film lane prepare`` spec for ``ids`` plus the broker ``--child`` arguments. Stills: design still ids
     (``design_stills.json``); video: manifest shot ids with an existing first frame. A missing reference image is
     refused here, because the fingerprint silently drops it and the take would be made without it. ``corrections``
@@ -218,8 +224,9 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
 
     Video only (L69b): each lead shot's first frame is measured with the take face gate's detector and thresholds
     (``kf_face_check``); the result carries ``face_warnings`` (``KF_LEAD_FACE_WEAK`` findings) and ``face_check`` (the
-    summary). ``strict_face`` (opt-in) refuses the spec with ``KF_LEAD_FACE_WEAK`` instead, and also when the check
-    could not run (no models): never a silent pass."""
+    summary). Strict face (T2: the default; ``strict_face=None`` reads the film's opt-out ``story_bible.json``
+    ``face_gate.strict``, an explicit bool wins) refuses the spec with ``KF_LEAD_FACE_WEAK`` instead, and also when the
+    check could not run (no models): never a silent pass. Shots marked ``lead_face_required: false`` are not measured."""
     project = Path(project).resolve()
     ids = [i for i in ids if i]
     if not ids:
@@ -286,6 +293,12 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
            "quality": quality, "slots": slots}
     result: Dict[str, Any] = {"ok": True, "spec": out, "broker_children": children}
     if kind == "video":
+        if strict_face is None:
+            try:
+                film_bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
+            except LanePlanError:
+                film_bible = None
+            strict_face = framing_gate.strict_face(film_bible if isinstance(film_bible, dict) else None)
         findings, summary = _face_check(project, shots, ids, strict_face)
         if strict_face:
             hard = [f for f in findings if f.get("severity") == "HARD"]
@@ -293,10 +306,12 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
                 raise LanePlanError("KF_LEAD_FACE_WEAK", "; ".join(
                     f"{f.get('shot_id')}: {f.get('finding')}" for f in hard)[:600] + f" | fix: {kf_face_check.FIX}")
             if kf_face_check.unverified(summary):
-                raise LanePlanError("KF_LEAD_FACE_UNVERIFIED", f"--strict-face could not measure the keyframes "
-                                    f"({kf_face_check.why_unverified(summary)}); run without it to accept an unchecked send")
+                raise LanePlanError("KF_LEAD_FACE_UNVERIFIED", f"strict face could not measure the keyframes "
+                                    f"({kf_face_check.why_unverified(summary)}); --no-strict-face (or the film's "
+                                    f"face_gate.strict false) accepts an unchecked send")
         result["face_warnings"] = [kf_staging.format_finding(f) for f in findings]
-        result["face_check"] = {k: summary[k] for k in ("checked", "weak", "skipped", "unmeasured")}
+        result["face_check"] = {k: summary.get(k) for k in ("checked", "weak", "skipped", "unmeasured", "not_required")}
+        result["strict_face"] = bool(strict_face)
     return result
 
 

@@ -423,7 +423,17 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     ff = shot.get("first_frame_path")
     ffp = Path(ff) if isinstance(ff, str) and ff else None
     kf = [str(ffp), _sha(ffp)] if ffp is not None and ffp.is_file() else None
-    return {"anchors": anchors, "keyframe": kf, "lead": lead, "gate": GATE_VERSION}
+    ctx: dict[str, Any] = {"anchors": anchors, "keyframe": kf, "lead": lead, "gate": GATE_VERSION}
+    if shot.get("lead_face_required") is False and lead:
+        # T2 framing gate: the lead is off-face by design (wide, back, insert, OTS): identity is carried by costume and
+        # continuity. A lead-only shot has nothing left to gate; with other characters the lead's anchor stays (so
+        # their faces are not matched to the lead) but the lead's own track is not judged.
+        ctx["lead_face_required"] = False
+        if set(anchors) <= {str(lead)}:
+            ctx["anchors"] = {}
+        else:
+            ctx["not_judged"] = [str(lead)]
+    return ctx
 
 
 def lead_for_project(muse_film: Path) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:
@@ -475,4 +485,9 @@ def run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None =
         tracks, kf_cos = analyse_clip(clip, refs, kf_faces, frames_fn=frames_fn, faces_fn=faces_fn, heights_out=heights)
     except Exception as exc:   # noqa: BLE001 - a broken gate is recorded, never a silent PASS
         return {"status": NOT_RUN, "reason": f"GATE_ERROR: {type(exc).__name__}: {exc}"[:200], "params": PARAMS}
+    skip = {str(c) for c in ctx.get("not_judged") or []}   # T2: lead_face_required false (see build_context)
+    if skip:
+        tracks = {c: t for c, t in tracks.items() if c not in skip}
+        kf_cos = {c: v for c, v in (kf_cos or {}).items() if c not in skip}
+        heights = {c: v for c, v in heights.items() if c not in skip}
     return judge_take(tracks, needed_s=needed_s, lead=ctx.get("lead"), kf_cos=kf_cos, heights=heights)

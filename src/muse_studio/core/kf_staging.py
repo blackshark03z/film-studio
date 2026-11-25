@@ -448,7 +448,7 @@ def lead_face_findings(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> Li
     for it in items:
         if lead not in [str(c) for c in it.get("characters_present") or []]:
             continue
-        if is_insert_item(it):
+        if is_insert_item(it) or it.get("lead_face_required") is False:   # T2: off-face by design / not needed
             continue
         framing = str(it.get("framing") or "")
         why = ""
@@ -461,7 +461,8 @@ def lead_face_findings(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> Li
         if why:
             out.append(_f("LEAD_FACE_UNVERIFIABLE", "WARN", it,
                           f"{why}: the face gate cannot verify identity and the video model cannot hold it",
-                          "frame the lead medium or closer (face >= ~10% of frame height), or cut to a second angle; "
+                          "run `framing-gate <project> --apply` (T2): it marks the shot lead_face_required: false "
+                          "when the face is not needed, or restages a face-needed shot to a medium frontal camera; "
                           "do not resend an identical wide design after the 2nd gate failure"))
     return out
 

@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
-    from . import kf_staging
+    from . import framing_gate, kf_staging
 except ImportError:  # script-style import (see cli.py)
-    from core import kf_staging
+    from core import framing_gate, kf_staging
 
 CODE = "KF_LEAD_FACE_WEAK"
 FIX = ("re-key the shot: the lead's face must be frontal-ish, clear and >= ~12% of the frame height (medium or "
@@ -57,12 +57,15 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
                 faces_fn: Optional[Callable[[Path], List[Dict[str, Any]]]] = None,
                 refs_fn: Optional[Callable[[Dict[str, List[str]]], Dict[str, List[List[float]]]]] = None
                 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """``(findings, summary)`` for every non-insert shot that features the lead and has an existing keyframe still.
+    """``(findings, summary)`` for every non-insert shot that features the lead and has an existing keyframe still,
+    except shots marked ``lead_face_required: false`` (on the shot or its beat; T2 framing gate), listed in
+    ``summary["not_required"]``.
     ``faces_fn(path)`` / ``refs_fn({cid: [anchor paths]})`` are injectable for tests (default: the take gate's
     ``real_faces`` / ``reference_embeddings_from_paths``). ``only_ids`` limits the shots (the rest are not counted)."""
     from studio_face import face_identity as fi
     from studio_face.characters import lead_character
-    summary: Dict[str, Any] = {"checked": 0, "weak": 0, "skipped": None, "unmeasured": [], "rows": []}
+    summary: Dict[str, Any] = {"checked": 0, "weak": 0, "skipped": None, "unmeasured": [], "rows": [],
+                               "not_required": []}
     shots = [s for s in shots if isinstance(s, dict)]
     chars = [c for c in (bible or {}).get("characters") or [] if isinstance(c, dict)]
     lead = lead_character(shots, chars, bible=bible)
@@ -88,6 +91,7 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
     anchors_dir = Path(project_dir) / "assets" / "anchors"
     ref_cache: Dict[str, List[List[float]]] = {}
     keep = set(only_ids) if only_ids is not None else None
+    beats = framing_gate.load_beats(Path(project_dir))   # the compiler drops lead_face_required: read it from the beat
     out: List[Dict[str, Any]] = []
     for shot in shots:
         sid = str(shot.get("shot_id") or "")
@@ -95,6 +99,9 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
             continue
         present = [str(c) for c in shot.get("characters_present") or []]
         if lead not in present or kf_staging.is_insert_item(shot):
+            continue
+        if not framing_gate.lead_face_required(shot, beats.get(str(shot.get("beat_id")))):
+            summary["not_required"].append(sid)               # T2: off-face by design, identity carried by costume
             continue
         ff = str(shot.get("first_frame_path") or "")
         if not ff or not Path(ff).is_file():

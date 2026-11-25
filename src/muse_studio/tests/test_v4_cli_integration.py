@@ -131,6 +131,7 @@ def test_cli_v4_end_to_end_animatic_multitake_qc_titles_stems_and_deliver(tmp_pa
 
     with patch("muse_studio.cli.AccountManager", return_value=temp_mgr):
         # 1. Compile + Keyframes with --include-setups + Re-compile + Preflight
+        assert cli_main(["framing-gate", str(pdir), "--apply"]) == 0  # T2: wide lead -> lead_face_required false
         assert cli_main(["compile", str(pdir)]) == 0
         assert cli_main(["keyframes", str(pdir), "--simulate", "--include-setups"]) == 0
         assert (pdir / "assets" / "setups" / "LOC_JETBRIDGE__master_plate.png").exists()

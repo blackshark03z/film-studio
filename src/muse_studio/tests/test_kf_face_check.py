@@ -167,13 +167,32 @@ def _pre(proj, capsys, *flags):
     return rc, json.loads((proj / "preflight_report.json").read_text(encoding="utf-8")), out
 
 
-def test_preflight_warns_by_default_and_does_not_block(tmp_path, monkeypatch, capsys):
+def test_preflight_no_strict_face_warns_and_does_not_block(tmp_path, monkeypatch, capsys):
     proj = _preflight_project(tmp_path, monkeypatch, weak=True)
-    rc, rep, out = _pre(proj, capsys)
+    rc, rep, out = _pre(proj, capsys, "--no-strict-face")
     assert not [e for e in rep["errors"] if "KF_LEAD_FACE" in str(e["error"])]
     assert len(rep["kf_face_warnings"]) == 1 and "KF_LEAD_FACE_WEAK [SHOT_002_CH01]" in rep["kf_face_warnings"][0]
-    assert rep["kf_face_check"] == {"checked": 2, "weak": 1, "skipped": None, "unmeasured": []}
-    assert "[KF_FACE_WARN]" in out
+    assert rep["kf_face_check"] == {"checked": 2, "weak": 1, "skipped": None, "unmeasured": [], "not_required": []}
+    assert rep["strict_face"] is False and "[KF_FACE_WARN]" in out
+
+
+def test_preflight_strict_face_is_the_default(tmp_path, monkeypatch, capsys):
+    proj = _preflight_project(tmp_path, monkeypatch, weak=True)
+    rc, rep, _ = _pre(proj, capsys)
+    hits = [e for e in rep["errors"] if str(e["error"]).startswith("KF_LEAD_FACE_WEAK")]
+    assert rc == 1 and rep["strict_face"] is True and len(hits) == 1 and hits[0]["severity"] == "HARD"
+
+
+def test_preflight_film_opt_out_in_the_bible_and_cli_wins(tmp_path, monkeypatch, capsys):
+    proj = _preflight_project(tmp_path, monkeypatch, weak=True)
+    bp = proj / "story_bible.json"
+    bible = json.loads(bp.read_text(encoding="utf-8"))
+    bible["face_gate"] = {"strict": False}
+    bp.write_text(json.dumps(bible), encoding="utf-8")
+    rc, rep, _ = _pre(proj, capsys)
+    assert rep["strict_face"] is False and not [e for e in rep["errors"] if "KF_LEAD_FACE" in str(e["error"])]
+    rc, rep, _ = _pre(proj, capsys, "--strict-face")
+    assert rc == 1 and rep["strict_face"] is True
 
 
 def test_preflight_strict_face_blocks(tmp_path, monkeypatch, capsys):
@@ -200,10 +219,10 @@ def test_preflight_strict_face_blocks_when_models_are_missing(tmp_path, monkeypa
         shot["characters_present"] = [LEAD]
     mp.write_text(json.dumps(manifest), encoding="utf-8")
     monkeypatch.setattr(be, "models_available", lambda: False)
-    rc, rep, out = _pre(proj, capsys)                       # default: reported, not blocking
+    rc, rep, out = _pre(proj, capsys, "--no-strict-face")   # opt-out: reported, not blocking
     assert rep["kf_face_check"]["skipped"] == "MODELS_MISSING" and "[KF_FACE_SKIPPED]" in out
     assert not [e for e in rep["errors"] if "KF_LEAD_FACE" in str(e["error"])]
-    rc, rep, _ = _pre(proj, capsys, "--strict-face")
+    rc, rep, _ = _pre(proj, capsys)                          # default strict blocks
     assert rc == 1 and [e for e in rep["errors"] if str(e["error"]).startswith("KF_LEAD_FACE_UNVERIFIED")]
 
 
@@ -229,12 +248,19 @@ def _spec(proj, kind="video", **over):
     return lp.spec(proj, **kw)
 
 
-def test_spec_video_reports_face_warnings_but_still_builds(tmp_path, monkeypatch):
+def test_spec_video_no_strict_face_reports_face_warnings_but_still_builds(tmp_path, monkeypatch):
     proj = _video_project(tmp_path, monkeypatch, [_face(0.04)])
-    out = _spec(proj)
+    out = _spec(proj, strict_face=False)
     assert out["ok"] and out["broker_children"] == ["S001_v1_t1=1@S001:v1"]
     assert len(out["face_warnings"]) == 1 and out["face_warnings"][0].startswith("KF_LEAD_FACE_WEAK [S001]")
-    assert out["face_check"] == {"checked": 1, "weak": 1, "skipped": None, "unmeasured": []}
+    assert out["face_check"] == {"checked": 1, "weak": 1, "skipped": None, "unmeasured": [], "not_required": []}
+
+
+def test_spec_video_strict_face_is_the_default(tmp_path, monkeypatch):
+    proj = _video_project(tmp_path, monkeypatch, [_face(0.04)])
+    with pytest.raises(lp.LanePlanError) as e:
+        _spec(proj)
+    assert e.value.code == "KF_LEAD_FACE_WEAK"
 
 
 def test_spec_video_strict_face_refuses(tmp_path, monkeypatch):
@@ -261,10 +287,10 @@ def test_spec_video_strict_face_refuses_when_unverified(tmp_path, monkeypatch):
     manifest = json.loads(mp.read_text(encoding="utf-8"))
     manifest["shots"][0]["characters_present"] = ["ANDRE"]
     mp.write_text(json.dumps(manifest), encoding="utf-8")
-    out = _spec(proj)                                           # default: a skipped check is reported, send allowed
+    out = _spec(proj, strict_face=False)                        # opt-out: a skipped check is reported, send allowed
     assert out["face_check"]["skipped"] == "MODELS_MISSING"
     with pytest.raises(lp.LanePlanError) as e:
-        _spec(proj, strict_face=True)
+        _spec(proj)                                             # default strict refuses
     assert e.value.code == "KF_LEAD_FACE_UNVERIFIED"
 
 

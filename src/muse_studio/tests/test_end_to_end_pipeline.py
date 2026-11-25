@@ -290,6 +290,7 @@ def test_cli_pipeline_simulate_e2e(tmp_path: Path):
         }
     ]), encoding="utf-8")
 
+    assert cli_main(["framing-gate", str(pdir), "--apply"]) == 0  # T2: wide lead -> lead_face_required false
     assert cli_main(["compile", str(pdir)]) == 0
     assert cli_main(["keyframes", str(pdir), "--simulate"]) == 0
     assert cli_main(["compile", str(pdir)]) == 0

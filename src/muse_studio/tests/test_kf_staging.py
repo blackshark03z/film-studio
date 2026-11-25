@@ -435,7 +435,7 @@ def test_l69a_wide_or_full_framing_with_the_lead_is_a_warning_with_a_fix():
              _beat("B03", framing="Medium Shot"), _beat("B04", framing="Close-up")]
     assert _lead_codes(beats) == [("B01", "WARN"), ("B02", "WARN")]
     f = next(x for x in K.check(beats, _lead_bible()) if x["class"] == "LEAD_FACE_UNVERIFIABLE")
-    assert "medium or closer" in f["fix"] and "second angle" in f["fix"]
+    assert "framing-gate" in f["fix"] and "lead_face_required: false" in f["fix"]  # T2: never push to MCU/CU
 
 
 def test_l69a_face_down_or_away_opening_state_is_flagged_but_a_plain_pose_is_not():
