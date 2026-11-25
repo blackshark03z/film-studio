@@ -113,6 +113,16 @@
   DEFECT_MAP: STRAY_SPEECH / REPEATED_LINE / SPOKEN_STAGE_DIRECTION / LIPSYNC_FROZEN_MOUTH -> WRONG_SPEAKER_LIPSYNC,
   VISUAL_IDENTITY_DRIFT -> IDENTITY_DRIFT (S514 STRAY_SPEECH had stopped the whole run). Targeted set 361 passed.
   AP1 p4 on rt -19 (built from 78a73794), round 3, 149 sends.
+- AP1 fixes 4 merged (9f138774, 89139fed, 9c561659, 802586fb), targeted set 380 passed: tears/eye states and speech
+  clauses never become continuity facts, the first-named character owns a fact (S513-S528 tear leak, S527 STRAY_SPEECH);
+  every film_qc_engine code mapped (+ test that fails on an unmapped one); take_chaining DERIVATION=2 re-derives
+  accepted/sent shots (never in flight); `lane autopilot --spec F --requeue ID,..` (refused while running / round in
+  flight / held slot; backup pre_requeue_<ts>.json); face drift that starts mid-take from an on-identity keyframe
+  resends the take once (cap still applies), a 2nd drift restages. Lows: requeue treats an empty lock file as stale;
+  st None on re-read. AP1 p5 on rt -21, 159+ sends, max_sends 290.
+- Full muse_studio suite (TMP on D:): 1833 passed, 1 failed - test_v50_turnarounds_and_cinematic_cutaways (resume
+  manifest 13 shots, expected 12). Pre-existing: fails on eb8ff733, 22d6120f and before the S1 merge. Open, not AP1.
+- Owner 2026-11-25: never call Gemini or agy from this project (OWNER_POLICY Video provider item 5).
 - Test env: C: has ~4.9 GB free, below the 5 GB LOW_DISK floor -> lane_runner tests fail falsely when TMP is on C:.
   Run pytest with TMP=TEMP=D:/film-work/_pytest_tmp.
 
