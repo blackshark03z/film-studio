@@ -38,7 +38,7 @@ try:
     from . import preprod_axis as axis_mod
     from . import kf_staging
     from . import beat_merge, director_wiring
-    from .director_pass import TIGHTNESS as _TIGHTNESS, size_class
+    from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import dialogue_budget
     from core.srt_diarizer import parse_srt
@@ -49,7 +49,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod_axis as axis_mod
     from core import kf_staging
     from core import beat_merge, director_wiring
-    from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class
+    from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness
 
 
 SCHEMA_VERSION = "preprod/1"
@@ -1594,7 +1594,7 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
                                       f"closed, eyes looking {side}.")
                 b.pop("staging", None)
                 choice = "widen to the whole figure (body-part-only frame is RED)"
-            elif cid and not allow_tighten and _TIGHTNESS[size_class(b.get("framing"))] < _TIGHTNESS["MCU"]:
+            elif cid and not allow_tighten and _tightness(b.get("framing")) < _TIGHTNESS["MCU"]:
                 b["action_summary"] = (
                     f"{name}'s face carries the moment; the hands and {obj} stay out of view, the action heard only "
                     f"as a soft off-screen sound. {name} looks {side}, breathing once.")
@@ -1612,7 +1612,7 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
                 choice = "frame-out (face, hands and prop below frame, off-screen sound)"
             else:
                 loc = b.get("location") or "the set"
-                if allow_tighten or _TIGHTNESS[size_class(b.get("framing"))] > _TIGHTNESS[size_class("Wide Shot")]:
+                if allow_tighten or _tightness(b.get("framing")) > _TIGHTNESS["WS"]:
                     b["framing"] = "Wide Shot"           # (a looser framing is kept when tightening is not allowed)
                 b["action_summary"] = (f"The empty set of {loc} holds still; the action is heard off-screen "
                                        f"only, no hands and no moving object in frame.")

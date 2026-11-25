@@ -760,9 +760,26 @@ TIGHTNESS = {"EWS": 0, "WS": 1, "MWS": 2, "TWO": 3, "OTS": 3, "INSERT": 3, "MS":
              "MCU": 5, "CU": 6, "ECU": 7}
 
 
+def tightness(framing: Any) -> int:
+    """Tightness of a framing string for never-tighten comparisons. A two-shot / OTS carries its own size qualifier
+    ("Close Two-shot" is a close framing of two faces, tighter than a Medium Shot); a bare or medium two-shot keeps its
+    rank (wider than a single Medium Shot)."""
+    size = size_class(framing)
+    rank = TIGHTNESS.get(size, 4)
+    if size in ("TWO", "OTS"):
+        f = str(framing or "").lower()
+        if "close" in f:
+            return TIGHTNESS["MCU"]   # faces at MCU size: tighter than a Medium Shot
+        if "medium wide" in f or "medium long" in f or "full" in f:
+            return TIGHTNESS["MWS"]
+        if "wide" in f or "long" in f:
+            return TIGHTNESS["WS"]
+    return rank
+
+
 def _set_framing(b: Dict[str, Any], framing: str, reason: str, rows: List[Dict[str, Any]]) -> bool:
     old = b.get("framing")
-    if TIGHTNESS.get(size_class(framing), 4) > TIGHTNESS.get(size_class(old), 4):
+    if tightness(framing) > tightness(old):
         return False   # never tighten
     b["framing"] = framing
     if framing in FRAMING_LENS:

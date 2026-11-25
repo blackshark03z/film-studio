@@ -207,6 +207,35 @@ def test_merged_framing_is_the_widest_member():
     assert _merge(beats)[0][0]["framing"] == "Wide Shot"
 
 
+def test_a_close_two_shot_member_never_tightens_medium_members():
+    # 3C probe arm C2 (farmer25 B748-B750): MS, Close Two-shot, MS -> the merge picked the close two-shot
+    two = ["CHAR_A", "CHAR_B"]
+    beats = [_b(1, framing="Medium Shot", characters_present=two, target_trim_duration_s=3.0),
+             _b(2, "Anna sips.", framing="Close Two-shot", characters_present=two, target_trim_duration_s=3.0),
+             _b(3, "Anna sets the cup down.", framing="Medium Shot", characters_present=two, target_trim_duration_s=3.0)]
+    out, _ = _merge(beats)
+    assert len(out) == 1 and out[0]["framing"] == "Medium Shot"
+
+
+@pytest.mark.parametrize("framing, rank", [
+    ("Close Two-shot", "MCU"), ("Medium Close Two-shot", "MCU"), ("Extreme Close Two-shot", "ECU"),
+    ("Two-shot", "TWO"), ("Medium Two-shot", "TWO"), ("Wide Two-shot", "WS"), ("Full Two-shot", "MWS"),
+    ("Close Over-the-shoulder", "MCU"), ("Over-the-shoulder", "OTS"),
+    ("Medium Shot", "MS"), ("Wide Shot", "WS"), ("Close-up", "CU"),
+])
+def test_tightness_reads_the_size_qualifier_of_two_shots_and_ots(framing, rank):
+    from muse_studio.core.director_pass import TIGHTNESS, tightness
+    assert tightness(framing) == TIGHTNESS[rank]
+
+
+def test_director_pass_never_sets_a_framing_tighter_than_a_close_two_shot_member():
+    from muse_studio.core.director_pass import _set_framing
+    b = {"beat_id": "B1", "framing": "Medium Shot"}
+    assert _set_framing(b, "Close Two-shot", "test", []) is False and b["framing"] == "Medium Shot"
+    c = {"beat_id": "B2", "framing": "Close Two-shot"}
+    assert _set_framing(c, "Medium Shot", "test", []) is True and c["framing"] == "Medium Shot"
+
+
 # ------------------------------------------------------------------------------------------------ refusal reasons
 
 
