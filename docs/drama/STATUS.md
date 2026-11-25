@@ -137,6 +137,15 @@
   Requeue take_index now skips every take file on disk. Tests: 9 targeted files 389 passed. AP1 p7 on rt -23
   (3b2a780a) since 15:24Z; AP1 confirms no in-flight shot was recompiled (compile11 ran with p6 stopped, current=None).
   AP1 is fixing H1, H2, M3-M6 + 2 Lows next.
+- AP1 p7 stopped idle 15:28Z (208/290 sends); p8 from 15:41Z on rt -23. r8: KF_S612 t6 PASS (approved, S612
+  requeued); S603 v5 CAMERA_INSTABILITY (tilts up off the insert to find a face) -> B603 restaged as a top-down
+  hand/forearm-only insert, compile12 (nothing in flight; 43 PASS fingerprints unchanged), KF_S603+S603 requeued.
+  Left: S505 (held slot reconciled), S506, S603, S612.
+- OPEN gap (compiler): insert prompts (lead_face_required=false) still carry the face description and "isolating
+  facial emotion" -> invites the camera to find a face (S603). Fix in screenplay_compiler with a test.
+- H2 design (AP1): "design changed" = current render_fingerprint differs from the last-send fingerprint in
+  BATCHES_V2/*/render_fingerprints.json (farmer25_ap1 probe: 76/99 equal, the 23 different are exactly the redesigned
+  ones); unchanged/unknown keeps attempts, at cap refuses CAP_REACHED; same cap on approve's STILL_* requeue.
 - Test env: C: has ~4.9 GB free, below the 5 GB LOW_DISK floor -> lane_runner tests fail falsely when TMP is on C:.
   Run pytest with TMP=TEMP=D:/film-work/_pytest_tmp.
 
