@@ -171,6 +171,35 @@ class Evidence:
     mapped: dict[str, str] = field(default_factory=dict)   # slot_id -> file name of a clip the VM named by index
 
 
+TIMINGS_NAME = "timings.jsonl"   # same schema-1 rows as lane_runner._timing / muse_studio stage_timings
+
+
+def _intake_timing(muse_film: Path | str, stage: str, t0: float, status: str, **fields: Any) -> None:
+    """WP-S1: one schema-1 stage row (``intake_<step>``) in the Muse film's ``timings.jsonl`` so the lane wall breakdown
+    sees each intake step. Bookkeeping only: never raises, never changes a decision."""
+    import time as _time
+    t1 = _time.time()
+    row = {"schema": 1, "stage": stage, "status": status,
+           "start": datetime.fromtimestamp(t0, tz=timezone.utc).isoformat(timespec="seconds"),
+           "end": datetime.fromtimestamp(t1, tz=timezone.utc).isoformat(timespec="seconds"),
+           "wall_s": round(max(0.0, t1 - t0), 2)}
+    row.update({k: v for k, v in fields.items() if v is not None})
+    try:
+        line = json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
+        fd = os.open(str(Path(muse_film) / TIMINGS_NAME), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _clock() -> float:
+    import time as _time
+    return _time.time()
+
+
 # ---- phase A: reading ---------------------------------------------------------------------------------------------
 def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
@@ -1716,6 +1745,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         if why:
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False, "reason": "a no-result reconcile needs proof that nothing came back: " + why}
+    t_stage = _clock()
     ev = discover(job_dir, request)
     stage_muse = muse_film / ".staging" / job["job_dir"]
     stage_afp = afp_root / ".staging" / job["job_dir"]
@@ -1724,6 +1754,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     try:
         shas = stage(job_dir, ev, (stage_muse, stage_afp))
     except OSError as exc:
+        _intake_timing(muse_film, "intake_stage", t_stage, "FAILED", job=job["job_dir"])
         return {"ok": False, "code": "STAGING_FAILED", "reason": f"{type(exc).__name__}: {exc}"[:300],
                 "job_key": job["job_key"], "state": job["state"], "changed": False}
     ledger_absent = False
@@ -1738,7 +1769,11 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     results = [{"slot_id": s["slot_id"], "shot_id": s["shot_id"], "digest": s.get("input_digest")}
                for s in request["slots"]
                if isinstance(lane_children.get(s["slot_id"]), dict) and lane_children[s["slot_id"]].get("custody") == "RESULT"]
+    _intake_timing(muse_film, "intake_stage", t_stage, "OK", job=job["job_dir"], files=len(shas))
+    t_design = _clock()
     design_marks, design_problem = (design_checker or run_design_check)(muse_film, results) if results else ({}, "")
+    _intake_timing(muse_film, "intake_design_check", t_design, "FAILED" if design_problem else "OK",
+                   job=job["job_dir"], results=len(results))
     ctx = Context(request=request, job=job, lane=lane, lane_problem=lane_problem, lane_children=lane_children,
                   evidence=ev, stage_afp=stage_afp, stage_shas=shas, ledger=ledger, ledger_problem=ledger_problem,
                   broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent, ledger_absent=ledger_absent,
@@ -1782,11 +1817,13 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
 
     # -- B: commit (film_lock -> film ledger lock; no broker call) --------------------------------------------------------
     from film_pipeline.production.runtime import WriterBusy, film_lock
+    t_commit, commit_status = _clock(), "FAILED"
     try:
         with film_lock(afp_root, timeout_s=30.0):
             with film_ledger_lock(muse_film):
                 _commit(job, request, ctx, decisions, ledger, alarms, store, lane, lane_exit_code, afp_root, muse_film,
                         stage_muse, stage_afp, design_checker, reopen=reopen)
+        commit_status = "OK"
     except ReconcileRefused as exc:
         for root in (stage_muse, stage_afp):
             shutil.rmtree(root, ignore_errors=True)
@@ -1799,6 +1836,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     except TimeoutError as exc:
         return {"ok": False, "code": "LEDGER_LOCK_BUSY", "reason": _after_settle(str(exc), settled)[:400],
                 "job_key": job["job_key"], "state": job["state"], "changed": bool(settled), "settled_not_sent": settled}
+    finally:   # wall includes the film / ledger lock waits (WriterBusy / TimeoutError end here as FAILED)
+        _intake_timing(muse_film, "intake_commit", t_commit, commit_status, job=job["job_dir"])
     # -- C: post-commit (no lock) -------------------------------------------------------------------------------------
     fresh = store.find_job(job["job_key"]) or job
     post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, lane, decisions,
@@ -1807,7 +1846,10 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         shutil.rmtree(root, ignore_errors=True)
     extra: dict[str, Any] = {}
     if request.get("kind") == "stills":
+        t_kf = _clock()
         extra["kf_check"] = _keyframe_check(job, store, afp_root, muse_film, decisions, kf_checker)
+        _intake_timing(muse_film, "intake_kf_check", t_kf, str(extra["kf_check"].get("status") or ""),
+                       job=job["job_dir"], resend=len(extra["kf_check"].get("resend") or []))
         if extra["kf_check"]["resend"]:
             alarms.append(("KF_CHECK_FAIL", "resend " + ", ".join(extra["kf_check"]["resend"])))
     project_events_safely(store, afp_root, job["film_id"])
@@ -2261,10 +2303,14 @@ def _muse_steps(job: dict[str, Any], store: JobStore, runner: MuseRunner) -> dic
                 continue
             before = _report_identity(muse_film)
             started = _now()
+            t_step = _clock()
             try:
                 code, tail = runner(op, muse_film)
             except Exception as exc:   # a runner bug is a failed step, not a crashed intake
                 code, tail = -1, f"{type(exc).__name__}: {exc}"[:200]
+            _intake_timing(muse_film, "intake_" + step, t_step, "OK" if code == 0 else f"EXIT_{code}",
+                           job=job.get("job_dir"),
+                           wait_reason="QC_LOCK_BUSY" if step == "qc" and code == QC_LOCK_BUSY_EXIT else None)
             if step == "qc" and code == QC_LOCK_BUSY_EXIT:   # another writer holds the project lock: queue, never fail
                 out[step] = "DEFERRED" if _defer_step(store, job, col, at_col, stamp,
                                                       f"qc-audit: project lock busy after {QC_INTAKE_LOCK_WAIT_S:.0f} s: "
