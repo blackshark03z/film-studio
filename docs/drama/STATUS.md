@@ -239,6 +239,13 @@
   coordinator: I2 tests 155 passed on branch, 137 passed on main after merge. NOT yet exercised on a real Muse batch.
   Throughput + Blocking WPs hit the 5-hour limit and were resumed. Sound & Delivery / Dialogue QC cards: the app
   refused auto-start on event turns, waiting for an Owner click.
+- Throughput WP1 MERGED 2026-11-26 (bc008857, branch claude/busy-golick-c1ad6c, 9 commits, notes
+  docs/production/THROUGHPUT_WP1.md): face-floor waiver for on-identity small lead face, async intake QC,
+  promote --replace / requeue re-plans re-keyed stills / max_rounds per run, preprod warnings, scheduler packing.
+  Codex 3 rounds, each High fixed; r3 fix 5ac1a51c reviewed by the coordinator (mirrors resumed-DONE path).
+  Main after merge: 673 passed (lane/autopilot/scheduler/qc_async/kf/preprod/I2 set). Not yet run on a real film.
+  Unblocked: Gates WP (M1, M3 lane side) and #7 runtime; start together with Causal state once Blocking merges
+  (M3 manifest side is in screenplay_compiler).
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
