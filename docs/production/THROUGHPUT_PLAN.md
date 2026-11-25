@@ -42,3 +42,11 @@ per film min around the clock. More accounts is the Owner's call.
 | B benchmark | fresh 3-5 min chapter end to end on the merged tag | - | Sonnet | BENCHMARK row; gate 15 then 10 wall min/film min |
 
 Rules: each WS runs in its own worktree; the coordinator reviews and merges. Tests never touch ~/.afp or providers.
+
+## Reference: published Black Pilot film (Owner: "quality fairly good")
+- Published 2026-11-04, Khoia1k57 channel, made with the old Muse + Antigravity workflow (project `D:\Muse\BLACK_PILOT_EXTENDED_FEATURE_FILM`, deleted in the
+  one-project merge; only the published folder and the P0 rebuild `D:\film-work\BLACK_PILOT_P0_20261120` remain).
+- 19:33 film from a 58 min source. 160 subtitle cues (94 character dialogue, 66 narration), cue mean 7.0 s / median 7.2 s.
+- Cut detection (ffmpeg scene > 0.3): 149 cuts, 150 shots, median 7.5 s, mean 7.8 s; 121 of 150 shots >= 6 s, only 10 < 3 s.
+  => about 1 shot per cue, ~7.7 clips per film minute. This is the T1 target structure, already proven at acceptable quality.
+- The P0 rebuild of the same story in the current pipeline compiled 246 shots, average trim 4.1 s: 1.6x more clips for the same story.
