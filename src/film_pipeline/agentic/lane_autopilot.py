@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 from film_pipeline.agentic import lane_ledger
 from film_pipeline.agentic import lane_runner as LR
 from film_pipeline.agentic.causal_repair import CausalRepairRouter
+from muse_studio.core import take_chaining
 
 SCHEMA = 2
 STATE_REV = 2   # 2: video items carry done_no_ev (F2); an older state with processed rows is not resumed
@@ -613,6 +614,7 @@ class Ctx:
                 self.set_status("stills", i, "CAPPED", "KF_CHECK_UNRESOLVED")
         s = [i for i, it in self.stills.items() if it["status"] == "PENDING" and not it["pending"] and i not in held]
         v: List[str] = []
+        deps = self._chain_deps() if self._chain_on() else {}
         for sid, it in self.video.items():
             if it["status"] != "PENDING" or it["pending"] or sid in held:
                 continue
@@ -625,13 +627,62 @@ class Ctx:
                 self.set_status("video", sid, "FLAGGED", f"STILL_{self.stills[bad[0]]['status']}:{bad[0]}")
             elif it["attempts"] >= self.max_attempts:
                 self.set_status("video", sid, "CAPPED", it["reason"] or "ATTEMPTS")
-            elif all(self.stills[n]["status"] == "PASS" for n in need):
+            elif all(self.stills[n]["status"] == "PASS" for n in need) and not self._chain_wait(sid, deps):
                 v.append(sid)
         if single:
             return ([], v[:1]) if v else (s[:1], [])
         if both:
             return s, v
         return (s, []) if s else ([], v)
+
+    # -- take chaining (WP-S3; story_bible world_rules.take_chaining_v1, missing/false = OFF: nothing here runs) --
+    def _chain_on(self) -> bool:
+        return take_chaining.enabled(_read_json(self.muse / "story_bible.json", {}) or {})
+
+    def _chain_deps(self) -> Dict[str, Optional[str]]:
+        """{shot: predecessor} from the manifest as it is now (never the cached copy: refresh rewrites it)."""
+        doc = _read_json(self.muse / "shots_manifest.json", {})
+        shots = doc.get("shots") if isinstance(doc, dict) else doc
+        shots = [x for x in (shots or []) if isinstance(x, dict) and x.get("shot_id")]
+        return take_chaining.chain_dependencies(shots) if shots else {}
+
+    def _chain_wait(self, sid: str, deps: Mapping[str, Optional[str]]) -> str:
+        """The predecessor a chained shot still waits for, or "" when it may go: predecessor PASS (its last frame becomes
+        the chain ref), FLAGGED/CAPPED (released: sent unchained) or not in this run (refresh decides). Unchained = ""."""
+        p = deps.get(sid)
+        pit = self.video.get(str(p)) if p else None
+        return str(p) if pit is not None and pit["status"] not in ("PASS", "FLAGGED", "CAPPED") else ""
+
+    def _chain_refresh(self, videos: List[str]) -> List[str]:
+        """Apply the chain refs before the video waves are built. A chained shot whose predecessor PASSed in this run but
+        got no ref (no accepted take seen, frame extraction failed) is flagged, never sent without its ref."""
+        deps = self._chain_deps()
+        chained = [x for x in videos if deps.get(x)]
+        if not chained:
+            return videos
+        res: Dict[str, Any] = {}
+        for _ in range(2):   # MANIFEST_CHANGED = another writer between read and lock: one more try
+            try:
+                res = take_chaining.refresh(self.muse) or {}
+            except Exception as exc:   # noqa: BLE001
+                res = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+            if not res.get("error"):
+                break
+        self._manifest = None
+        self._jsonl("chain.jsonl", {"at": self.iso(), "round": self.st["round"], "videos": list(videos),
+                                    "chained": chained, "refresh": res})
+        if res.get("error"):
+            self.stop("STOP_CHAIN_REFRESH", f"take_chaining.refresh: {res['error']}", chained)
+            return []
+        waiting = set(res.get("waiting") or [])
+        out: List[str] = []
+        for x in videos:
+            p = deps.get(x)
+            if p and x in waiting and (self.video.get(str(p)) or {}).get("status") == "PASS":
+                self.set_status("video", x, "FLAGGED", f"CHAIN_REF_NOT_APPLIED: {p}")
+            else:
+                out.append(x)
+        return out
 
     def _ledger_attempts(self) -> Tuple[List[Dict[str, Any]], str]:
         """(attempts with their identity merged in, "") or ([], why) when the ledger is unreadable."""
@@ -690,6 +741,13 @@ class Ctx:
             if blocked:
                 self.stop("STOP_HELD", f"the film ledger holds {','.join(blocked)} (blocking attempt); not held by this run", blocked)
                 return [], "AUTOPILOT_STOP: STOP_HELD"
+            if self._chain_on():
+                videos = self._chain_refresh(videos)
+                if st["stop"]:
+                    return [], "AUTOPILOT_STOP: " + st["stop"]
+                if not (stills or videos):
+                    self.save()
+                    return [], ""   # every picked shot was flagged: the next pick re-evaluates
         variants: List[str] = []
         if cfg["variants"]:
             room = cfg["variant_daily_cap"] - self._variants_today(attempts)
@@ -1339,8 +1397,10 @@ class Ctx:
                 return
             before = st["sends"]
             waves, rstop = self.build(s, v, trim=cfg["streaming"])
-            if st["stop"] or not waves:
+            if st["stop"]:
                 return
+            if not waves:
+                continue
             st["_cost"] = st["sends"] - before
             self.start_round(waves, "+".join(k for k, ids in (("stills", s), ("video", v)) if ids))
             st["current"]["sends_before"] = before

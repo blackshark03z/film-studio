@@ -384,3 +384,10 @@ addendum.
 - The budget double count itself was fixed in 70fe8eb5.
 
 **(3) Stale probe** — covered by the part 3 autopilot re-probe (3C (2) above).
+
+## Autopilot x take chaining (WP-S3, coordinator 2026-11-25) — decisions
+Gate: story_bible `world_rules.take_chaining_v1`. If the flag is missing or false, `_chain_on()` is False: no manifest re-read, no refresh, and the waves are byte-for-byte as before. Test: `tests/test_s1_chaining.py::test_flag_off_never_waits_or_refreshes`.
+- **Wait.** `pick()` holds a shot whose `chain_dependencies()` predecessor is in this run and is not yet settled. Unchained shots stay in the same parallel wave.
+- **Release.** A chained shot goes when its predecessor is PASS, FLAGGED or CAPPED (attempt budget used up), or when the predecessor is not in this run. With no accepted predecessor take, `refresh()` strips the chain sentence and ref, so the shot is sent unchained, as in S3 §5.
+- **Refresh before budgeting.** `build()` calls `take_chaining.refresh(muse)` only when a picked video is chained. It is called with no extractor or duration_probe arguments, so the S3 defaults apply. MANIFEST_CHANGED or an exception gets one more try. A second error stops the run with STOP_CHAIN_REFRESH and sends nothing. Each call is logged to `_autopilot/<run>/chain.jsonl`.
+- **No ref after a PASS predecessor** (no accepted take seen, frame extraction failed): the shot is FLAGGED `CHAIN_REF_NOT_APPLIED: <prev>`. It is never sent without the ref its prompt was planned around. The run then re-picks: an empty build with no stop now means `continue`, which only this path can produce.
