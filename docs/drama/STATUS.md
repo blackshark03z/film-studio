@@ -16,6 +16,14 @@
   Runtime -14 pruned (D: 7.4 GB). 3C probe resumed now on tag -15 (Owner: coordinator running = account switched,
   never wait for a usage reset; run at full capacity).
   Next: review each branch diff + tests, Codex review, merge set, merge.
+- 17:20 update. Take judge v2 on main (15133d76, 53 tests pass). Calibration on 8 farmer25 takes
+  (D:/film-work/_codex/tj_calib/CALIBRATION.md) agreed 4/8 with v1. v2 adds these rules: off-screen listener ok,
+  wider framing ok, burned-in text <=2, posed acting <=2, identity left to the face gate.
+  WP-S4 merged (f56e7f3b) and stopped after Part 1. The windowed face gate recovers only 2/59 farmer25 REJECTs; the
+  non-dialogue REJECTs are 5 s clips. Re-measure once 10 s short_use requests land. The cheapest change is dropping
+  the tail after trim-out from the median (gap b); it is held because S2 owns face_identity.py.
+  Waiting on: S1 (Codex pre-review 2), S2 (suite + Codex diff review), S3 (Codex diff review), gpt1min (lane running),
+  3C probe (wave 2 BUDGET_EXCEEDED being handled). D: 6.5 GB.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
