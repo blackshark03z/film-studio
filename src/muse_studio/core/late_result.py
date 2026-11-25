@@ -13,8 +13,9 @@ AFP ``lane intake --reconcile-no-result`` needs to close a send that never retur
 a re-check under its locks). A chat-URL check, or a scan with any ``inconclusive`` flag set or nothing scanned, writes no
 record and removes an older one.
 Discovery (no receipt, L49) can also find the batch's Muse task and prove it failed on Muse's side (the handoff never
-reached user/files, or nothing was rendered) -> MUSE_TASK_FAILED: still nothing written and the lease still held, but
-the evidence says no result will ever come, so the batch can be settled through the Owner-reconcile procedure.
+reached user/files, or nothing was rendered) -> MUSE_TASK_FAILED: the lease is still held, and that proof (a full,
+unambiguous scan) is recorded in ``no_result_check.json`` too (``outcome`` MUSE_TASK_FAILED + ``muse_failure``) so
+``--reconcile-no-result`` can close the batch after its own gates.
 """
 
 from __future__ import annotations
@@ -73,7 +74,8 @@ def _clear_no_result_record(job_dir: Path) -> None:
 
 
 def _write_no_result_record(job_dir: Path, *, batch_id: str, account_id: str, zip_name: str, chat_url_source: str,
-                            checked_epoch: float, extra: Dict[str, Any], inconclusive: Dict[str, Any]) -> str:
+                            checked_epoch: float, extra: Dict[str, Any], inconclusive: Dict[str, Any],
+                            muse_failure: Optional[Dict[str, Any]] = None) -> str:
     """D29c: the evidence AFP ``lane intake --reconcile-no-result`` reads: a CONCLUSIVE discovery (see
     ``_conclusive_no_result``) that looked for the result zip and found none. ``lane_result.json`` is never touched (the
     lease stays held until AFP settles it). The latest check wins. Returns the file name, or "" if it could not be written
@@ -88,6 +90,9 @@ def _write_no_result_record(job_dir: Path, *, batch_id: str, account_id: str, zi
         "scanned": extra.get("scanned"), "activity_items": extra.get("activity_items"),
         "matched_count": len(matched) if isinstance(matched, list) else None,
     }
+    if muse_failure:   # the batch's own Muse task is proven failed: still a NO_RESULT, with the evidence kept
+        record["outcome"] = "MUSE_TASK_FAILED"
+        record["muse_failure"] = {str(k): v for k, v in muse_failure.items()}
     try:
         path = job_dir / NO_RESULT_RECORD_NAME
         tmp = path.with_suffix(".json.tmp")
@@ -208,9 +213,20 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
                      "matched": discovery.get("matched") or []} if discovery else {}
             failure = discovery.get("muse_failure") if discovery else None
             if failure:
+                # D29c: a proven Muse-side failure comes only from a full, unambiguous scan (see discover_result_zip),
+                # so it is conclusive evidence that nothing is coming: record it for ``--reconcile-no-result``.
+                # Anything less (not conclusive) writes nothing and removes an older record.
+                record = ""
+                if _conclusive_no_result(discovery):
+                    record = _write_no_result_record(
+                        job_dir, batch_id=batch_id, account_id=account_id, zip_name=zip_name,
+                        chat_url_source="discovery", checked_epoch=now if now is not None else time.time(),
+                        extra=extra, inconclusive=discovery["inconclusive"], muse_failure=failure)
+                else:
+                    _clear_no_result_record(job_dir)
                 return _out("MUSE_TASK_FAILED", f"the Muse task for {batch_id} failed ({failure.get('reason')}): no "
                                                 f"{zip_name} will come; the lease stays held",
-                            chat_url_source="discovery", evidence=failure, **extra)
+                            chat_url_source="discovery", evidence=failure, no_result_record=record, **extra)
             where = "Muse chat or Activity tasks" if discovery else "chat"
             checked = now if now is not None else time.time()
             record, note = "", ""

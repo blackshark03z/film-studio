@@ -150,14 +150,46 @@ def test_a_later_chat_url_check_removes_the_older_conclusive_record(tmp_path, no
     assert out["status"] == "NO_RESULT" and "no_result_check.json" not in _tree(job)
 
 
-def test_a_failed_muse_task_is_its_own_outcome_and_writes_nothing(tmp_path, no_unpack):
+def test_a_failed_muse_task_is_its_own_outcome_and_records_the_proof_only(tmp_path, no_unpack):
     job = _gave_up_job(tmp_path, receipt=False)
     before = _tree(job)
     out = _run(job, DiscoverClient(found=None, candidates=1, scanned=1, failure=FAILURE), discover=True)
     assert out["status"] == "MUSE_TASK_FAILED", out
     assert out["evidence"] == FAILURE and out["matched"] and out["chat_url_source"] == "discovery"
     assert "handoff_not_in_user_files" in out["detail"] and "lease stays held" in out["detail"]
+    after = _tree(job)
+    assert set(after) - set(before) == {"no_result_check.json"} and out["no_result_record"] == "no_result_check.json"
+    assert {k: v for k, v in after.items() if k != "no_result_check.json"} == before   # lane_result.json untouched
+    rec = json.loads(after["no_result_check.json"])
+    # the record keeps the NO_RESULT shape the AFP gate reads, plus the failure evidence
+    assert rec["status"] == "NO_RESULT" and rec["chat_url_source"] == "discovery" and rec["conclusive"] is True
+    assert rec["inconclusive"] == CLEAR_FLAGS and rec["scanned"] == 1
+    assert rec["outcome"] == "MUSE_TASK_FAILED" and rec["muse_failure"] == FAILURE
+
+
+@pytest.mark.parametrize("flags", [{"ambiguous": True}, {"unfinished": True}, {"unread": True}])
+def test_a_failed_muse_task_from_an_inconclusive_scan_writes_nothing(tmp_path, no_unpack, flags):
+    """Defence in depth: the client only reports a failure from a clean scan; if a flag is set anyway, no record."""
+    job = _gave_up_job(tmp_path, receipt=False)
+    before = _tree(job)
+    out = _run(job, DiscoverClient(found=None, candidates=1, scanned=1, failure=FAILURE, inconclusive=flags),
+               discover=True)
+    assert out["status"] == "MUSE_TASK_FAILED" and out["no_result_record"] == "", out
     assert _tree(job) == before
+
+
+def test_a_failed_muse_task_from_a_scan_that_read_nothing_writes_nothing(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    before = _tree(job)
+    out = _run(job, DiscoverClient(found=None, candidates=1, scanned=0, failure=FAILURE), discover=True)
+    assert out["no_result_record"] == "" and _tree(job) == before
+
+
+def test_an_unclean_failed_muse_task_check_removes_the_older_conclusive_record(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    assert _run(job, DiscoverClient(found=None), discover=True)["no_result_record"] == "no_result_check.json"
+    out = _run(job, DiscoverClient(found=None, failure=FAILURE, inconclusive={"ambiguous": True}), discover=True)
+    assert out["no_result_record"] == "" and "no_result_check.json" not in _tree(job)
 
 
 def test_discover_is_not_used_when_a_chat_url_finds_the_result(tmp_path, no_unpack):
@@ -208,11 +240,13 @@ def test_receipt_chat_url_with_discover_recovers_a_zip_found_only_in_the_activit
     assert out["late_result"]["chat_url_source"] == "discovered"
 
 
-def test_receipt_chat_url_with_discover_reports_a_failed_muse_task(tmp_path, no_unpack):
+def test_receipt_chat_url_with_discover_records_a_proven_failed_muse_task(tmp_path, no_unpack):
+    """The real job 7b6707c5fb12: receipt chat URL, Muse task badge Error -> MUSE_TASK_FAILED, and the record exists."""
     job = _gave_up_job(tmp_path)
-    before = _tree(job)
     out = _run(job, DiscoverClient(found=None, result=None, failure=FAILURE), discover=True)
-    assert out["status"] == "MUSE_TASK_FAILED" and _tree(job) == before
+    assert out["status"] == "MUSE_TASK_FAILED" and out["no_result_record"] == "no_result_check.json", out
+    rec = json.loads(_tree(job)["no_result_check.json"])
+    assert rec["status"] == "NO_RESULT" and rec["outcome"] == "MUSE_TASK_FAILED" and rec["conclusive"] is True
 
 
 def test_discover_is_not_used_when_the_zip_is_already_on_disk(tmp_path, no_unpack):
