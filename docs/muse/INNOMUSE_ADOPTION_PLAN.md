@@ -20,7 +20,7 @@ code (broker check, ledger, intake) in the same commit as anything else.
 | Wave | When | Items (report §) | Condition |
 | --- | --- | --- | --- |
 | I1 | Right after B7 merge + push, before the P1 farmer demo sends | Quota fast-path via the server action, keeping the regex fallback (8.3). Local API guard: same-origin CORS + local bearer on `/api/*` (8.8, API part). Concat quote escaping + atomic write + copy→re-encode fallback (8.7, merge part). RAM image shrink under the 8 MB upload limit (8.7). Chrome orphan cleanup that only kills the profile whose lease this process holds, with no profile sweep (8.6, cleanup part) | Unit tests. A quota read never gates a send by itself; the broker stays the allocator |
-| I2 | After the P1 demo is delivered | `window.__mss` RPC only as a fallback when the Download button is missing (8.4). Write `session_id` into the job-dir ledger | First a read-only spike on one real session. Adding `session_id` changes the lane contract, so update the contract + intake parity first. The RPC is never used to send or cancel a send |
+| I2 | After the P1 demo is delivered (Owner 2026-11-25: start once AP1 finishes) | `window.__mss` RPC only as a fallback when the Download button is missing (8.4). Write `session_id` into the job-dir ledger | First a read-only spike on one real session. Adding `session_id` changes the lane contract, so update the contract + intake parity first. The RPC is never used to send or cancel a send |
 | I3 | Delivery stage of the full P1 film | 2K/4K upscale (FFmpeg; Real-ESRGAN Vulkan if a GPU is present), low priority (8.7, upscale part) | Only on the locked cut, never on review takes |
 | I4 | Only if the Owner asks | FastMCP server (8.8, MCP part) | Must respect halt + approval |
 

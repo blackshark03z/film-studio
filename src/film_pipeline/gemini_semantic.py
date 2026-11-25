@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from .core import canonical_json, sha256
+from .no_gemini import refuse_real_call
 from .semantic_qc import (
     SemanticQCEvaluator,
     SemanticQCRequest,
@@ -97,6 +98,7 @@ class GeminiSemanticQCEvaluator(SemanticQCEvaluator):
             data=json.dumps(body).encode("utf-8"),
             headers={"x-goog-api-key": key, "Content-Type": "application/json"},
             method="POST")
+        refuse_real_call("gemini_semantic.evaluate")
         try:
             with urllib.request.urlopen(request_obj, timeout=120) as response:
                 result = json.load(response)

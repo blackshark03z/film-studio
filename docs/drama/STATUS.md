@@ -105,7 +105,59 @@
 - AP1 fixes 2 merged (14d892a3, through e6fa999b), 486 tests pass, coordinator-reviewed (Codex out of credits):
   STOP_FIRST_FRAME_UNBOUND before any send; kf UNVERIFIED_BY_DESIGN -> FLAGGED (no identical resends); promote
   TAKE_REJECTED (e.g. Muse 3:2) -> resend under cap; a wave spec refusal flags only the shot it names, mates re-queued.
-  Low: the unbound check also runs on resume of an in-flight round (stall risk, no send risk). AP1 r2 live.
+  Low (unbound check on resume) fixed c4f3a1a0, merged; runtime -18 = main code. AP1 r2 live.
+- AP1 fixes 3 merged: c293c4fb (a68fcf67) compiler: inserted-beat series key "BA05" names one beat, never chapter 05
+  (root cause of the kitchen-mug state leaking into all 31 CH05 shots; 13 academy PASS takes went stale on recompile
+  and were resent). 78a73794: start stop STOP_RUNTIME_MISMATCH when spec python != manifest python (p3 had run on
+  spec -17 under env -18 -> every child exit 7 RUNTIME_MANIFEST_MISMATCH); child stderr kept in PROMOTE_RC flags;
+  DEFECT_MAP: STRAY_SPEECH / REPEATED_LINE / SPOKEN_STAGE_DIRECTION / LIPSYNC_FROZEN_MOUTH -> WRONG_SPEAKER_LIPSYNC,
+  VISUAL_IDENTITY_DRIFT -> IDENTITY_DRIFT (S514 STRAY_SPEECH had stopped the whole run). Targeted set 361 passed.
+  AP1 p4 on rt -19 (built from 78a73794), round 3, 149 sends.
+- AP1 fixes 4 merged (9f138774, 89139fed, 9c561659, 802586fb), targeted set 380 passed: tears/eye states and speech
+  clauses never become continuity facts, the first-named character owns a fact (S513-S528 tear leak, S527 STRAY_SPEECH);
+  every film_qc_engine code mapped (+ test that fails on an unmapped one); take_chaining DERIVATION=2 re-derives
+  accepted/sent shots (never in flight); `lane autopilot --spec F --requeue ID,..` (refused while running / round in
+  flight / held slot; backup pre_requeue_<ts>.json); face drift that starts mid-take from an on-identity keyframe
+  resends the take once (cap still applies), a 2nd drift restages. Lows: requeue treats an empty lock file as stale;
+  st None on re-read. AP1 p5 on rt -21, 159+ sends, max_sends 290.
+- Full muse_studio suite (TMP on D:): 1833 passed, 1 failed - test_v50_turnarounds_and_cinematic_cutaways (resume
+  manifest 13 shots, expected 12). Pre-existing: fails on eb8ff733, 22d6120f and before the S1 merge. Open, not AP1.
+- Owner 2026-11-25: never call Gemini or agy from this project (OWNER_POLICY Video provider item 5).
+  Hard block in code (6f9f11c4): film_pipeline/no_gemini.refuse_real_call before every Gemini urlopen (qc_media
+  list/advisory, gemini_semantic); script_ingestor._call_gemini_llm returns None. No flag lifts it. tests/test_no_gemini.py.
+- Codex review of the AP1 batch (HEAD 1ee70062; out: D:/film-work/_codex/review_ap1_batch_out.md): 2 High, 4 Medium,
+  sent to AP1 to fix on claude/ap1-fixes. H1: take_chaining.py:749 a shot in both passed_old and in_flight gets
+  unfrozen by DERIVATION (in-flight prompt changes). H2: lane_autopilot.py:1644 requeue resets attempts, so a CAPPED
+  shot can get a send past max_attempts_per_shot. M3-M5: continuity facts from quoted speech / wrong bearer
+  ("Mia watches Andre limp") / tear guard too broad. M6: runtime preflight abspath("python") vs PATH (use which).
+- AP1 fixes 5 merged (7799c1a3: 3b2a780a, 902b7574): `lane autopilot --spec F --approve ID=PATH --why TEXT`
+  (agent review PASS of flagged stills/takes via lane-design promote / promote-take --allow-qc-reject, signed rows in
+  <run>/approvals.jsonl, shots that waited on approved stills go back to PENDING; same refusals as requeue); a
+  films/takes copy maps to its BATCHES_V2 clip by size+sha256; an unscored candidate gets `qc-audit --shots ID` once.
+  Requeue take_index now skips every take file on disk. Tests: 9 targeted files 389 passed. AP1 p7 on rt -23
+  (3b2a780a) since 15:24Z; AP1 confirms no in-flight shot was recompiled (compile11 ran with p6 stopped, current=None).
+  AP1 is fixing H1, H2, M3-M6 + 2 Lows next.
+- AP1 p7 stopped idle 15:28Z (208/290 sends); p8 from 15:41Z on rt -23. r8: KF_S612 t6 PASS (approved, S612
+  requeued); S603 v5 CAMERA_INSTABILITY (tilts up off the insert to find a face) -> B603 restaged as a top-down
+  hand/forearm-only insert, compile12 (nothing in flight; 43 PASS fingerprints unchanged), KF_S603+S603 requeued.
+  Left: S505 (held slot reconciled), S506, S603, S612.
+- OPEN gap (compiler): insert prompts (lead_face_required=false) still carry the face description and "isolating
+  facial emotion" -> invites the camera to find a face (S603). Fix in screenplay_compiler with a test.
+- H2 design (AP1): "design changed" = current render_fingerprint differs from the last-send fingerprint in
+  BATCHES_V2/*/render_fingerprints.json (farmer25_ap1 probe: 76/99 equal, the 23 different are exactly the redesigned
+  ones); unchanged/unknown keeps attempts, at cap refuses CAP_REACHED; same cap on approve's STILL_* requeue.
+- AP1 fixes 6 merged (bb9165e0: b76374d9, 26b706f7) for the Codex AP1 batch: H1 in flight wins over re-derivation;
+  H2 requeue/approve reset attempts only when the render fingerprint differs from the newest
+  BATCHES_V2/*/render_fingerprints.json (unknown = unchanged; at cap requeue exits 3 CAP_REACHED, approve leaves the
+  shot FLAGGED); M3 quoted speech stripped; M4 bearer = nearest in-shot name before the fact; M5 tear guard 3 words
+  before / 2 after; M6 bare python via shutil.which; Lows: pid-less lock < 30 s = AUTOPILOT_RUNNING, unreadable
+  re-read = usage; KF_NOT_RUN names item reasons (NO_FACES). 9 targeted files 400 passed. Codex re-review running.
+- Owner 2026-11-25 ("Yes, after AP1"): InnoMuse wave I2 starts once AP1 finishes (plan
+  docs/muse/INNOMUSE_ADOPTION_PLAN.md: read-only spike on one real session first; `__mss` RPC only as download
+  fallback, never to send/cancel; `session_id` into the job-dir ledger after contract + intake parity update).
+  Why now: helps reconcile AMBIGUOUS batches (receipt without slot_id) and takes stuck without a Download button.
+- Test env: C: has ~4.9 GB free, below the 5 GB LOW_DISK floor -> lane_runner tests fail falsely when TMP is on C:.
+  Run pytest with TMP=TEMP=D:/film-work/_pytest_tmp.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),

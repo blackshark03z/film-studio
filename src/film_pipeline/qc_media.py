@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .core import canonical_json
 from .live_runtime import Asset, file_sha256
+from .no_gemini import refuse_real_call
 from .qc import POLICY_VERSION, QCEvidence, evidence
 
 SAMPLE_FRACTIONS = (0.025, 0.25, 0.5, 0.75, 0.975)
@@ -140,6 +141,7 @@ def make_pair_sheet(first: dict, second: dict, output_dir: Path) -> dict:
 
 def list_gemini_models(key_file: Path) -> list[str]:
     """Read the existing local key without printing or persisting it."""
+    refuse_real_call("qc_media.list_gemini_models")
     keys = [line.strip() for line in key_file.read_text(encoding="utf-8-sig").splitlines()
             if line.strip() and not line.lstrip().startswith("#")]
     if not keys:
@@ -183,6 +185,7 @@ def gemini_advisory(asset: Asset, frames: list[dict], *, key_file: Path,
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         data=json.dumps(body).encode("utf-8"),
         headers={"x-goog-api-key": keys[0], "Content-Type": "application/json"}, method="POST")
+    refuse_real_call("qc_media.gemini_advisory")
     started = time.perf_counter()
     try:
         with urllib.request.urlopen(request, timeout=90) as response:
