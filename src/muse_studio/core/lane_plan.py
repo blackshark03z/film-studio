@@ -150,7 +150,8 @@ def staging_gate(project: Path) -> List[Dict[str, Any]]:
                                          framing_gate.load_beats(project))
     found = [f for f in kf_staging.check(shots, bible) if f["severity"] == "HARD"]
     if framing_gate.strict_face(bible):
-        found += [f for f in framing_gate.check(shots, bible, strict=True)[0] if f["severity"] == "HARD"]
+        found += [f for f in framing_gate.check_project_shots(manifest["shots"], bible, project, strict=True)[0]
+                  if f["severity"] == "HARD"]
     return found
 
 

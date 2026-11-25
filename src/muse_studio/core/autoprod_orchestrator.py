@@ -508,11 +508,17 @@ class AutoprodOrchestrator:
                 self._save_state(project_dir, state)
 
             # T2 framing gate (before any compile / still): restage face-needed lead shots the face gate cannot verify
-            # (camera only, never tighter than a Medium Shot) and mark the rest lead_face_required: false in beats.json
-            fg_rep = framing_gate.apply_project(project_dir)
+            # (camera only, never tighter than a Medium Shot) and mark the rest lead_face_required: false in beats.json.
+            # Only before the first still: on a resume with stills the framing/angle are part of the keyframe keys, so
+            # the gate only reports (and apply_project itself never rewrites a beat with a bound still).
+            fg_report_only = framing_gate.has_keyframes(project_dir)
+            fg_rep = framing_gate.apply_project(project_dir, write=not fg_report_only)
             state["stage"] = "STAGE_1_5_FRAMING_GATE"
             state["framing_gate"] = {"lead": fg_rep.get("lead"), "restaged": [r["id"] for r in fg_rep.get("restaged") or []],
                                      "marked": [r["id"] for r in fg_rep.get("marked") or []],
+                                     "report_only": fg_report_only, "written": bool(fg_rep.get("written")),
+                                     "frozen": [r["id"] for r in fg_rep.get("frozen") or []],
+                                     "strict_face": fg_rep.get("strict_face"),
                                      "unresolved": fg_rep.get("unresolved") or [], "skipped": fg_rep.get("skipped"),
                                      "warnings": [w["finding"] for w in fg_rep.get("warnings") or []]}
             try:

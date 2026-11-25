@@ -715,7 +715,8 @@ def cmd_framing_gate(args) -> int:
     pdir = Path(args.project_dir)
     if args.apply:
         rep = framing_gate.apply_project(pdir)
-        print(json.dumps({k: rep.get(k) for k in ("lead", "restaged", "marked", "unresolved", "written", "skipped")},
+        print(json.dumps({k: rep.get(k) for k in ("lead", "restaged", "marked", "unmarked", "unresolved", "frozen",
+                                                  "written", "strict_face", "skipped")},
                          indent=2, ensure_ascii=False))
         for w in rep.get("warnings") or []:
             print(f"[!] {framing_gate.format_finding(w)}")
@@ -726,8 +727,9 @@ def cmd_framing_gate(args) -> int:
     except (OSError, ValueError) as exc:
         print(f"[-] framing-gate: cannot read beats.json / story_bible.json: {type(exc).__name__}: {exc}")
         return 1
-    beats = data.get("beats") if isinstance(data, dict) else data
-    findings, summary = framing_gate.check(list(beats or []), bible, strict=True)
+    beats = [b for b in (data.get("beats") if isinstance(data, dict) else data) or [] if isinstance(b, dict)]
+    findings, summary = framing_gate.check(beats, bible, strict=True,
+                                           frozen=framing_gate.frozen_beats(pdir, beats))
     for f in findings:
         print(f"[{'!' if f['severity'] == 'WARN' else '-'}] {framing_gate.format_finding(f)}")
     print(f"[+] framing-gate: lead={summary.get('lead')} counts={summary.get('counts')} "
@@ -779,7 +781,8 @@ def cmd_preflight(args) -> int:
     framing_warnings: List[str] = []
     framing_summary: Dict[str, Any] = {"skipped": "NO_MANIFEST_OR_BIBLE"}
     if manifest and bible:
-        fg_findings, framing_summary = framing_gate.check(flagged_shots, bible, strict=strict_face)
+        fg_findings, framing_summary = framing_gate.check_project_shots(list(manifest.get("shots") or []), bible, pdir,
+                                                                        strict=strict_face)
         for f in fg_findings:
             if f["severity"] == "HARD":
                 all_errors.append({"shot_id": f.get("shot_id") or f.get("beat_id") or "FRAMING_GATE",

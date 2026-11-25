@@ -58,8 +58,9 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
                 refs_fn: Optional[Callable[[Dict[str, List[str]]], Dict[str, List[List[float]]]]] = None
                 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """``(findings, summary)`` for every non-insert shot that features the lead and has an existing keyframe still,
-    except shots marked ``lead_face_required: false`` (on the shot or its beat; T2 framing gate), listed in
-    ``summary["not_required"]``.
+    Shots marked ``lead_face_required: false`` (on the shot or its beat; T2 framing gate) are listed in
+    ``summary["not_required"]`` and checked advisory: a missing still is not "unmeasured", and only a large
+    (>= ``SMALL_FACE_HR``) off-identity lead face is a finding.
     ``faces_fn(path)`` / ``refs_fn({cid: [anchor paths]})`` are injectable for tests (default: the take gate's
     ``real_faces`` / ``reference_embeddings_from_paths``). ``only_ids`` limits the shots (the rest are not counted)."""
     from studio_face import face_identity as fi
@@ -100,12 +101,15 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
         present = [str(c) for c in shot.get("characters_present") or []]
         if lead not in present or kf_staging.is_insert_item(shot):
             continue
-        if not framing_gate.lead_face_required(shot, beats.get(str(shot.get("beat_id")))):
-            summary["not_required"].append(sid)               # T2: off-face by design, identity carried by costume
-            continue
+        # T2: off-face by design -> advisory: measured when a still exists, but only a large off-identity lead face
+        # (a wrong person, not a small / turned one) is a finding; never "unmeasured"
+        advisory = not framing_gate.lead_face_required(shot, beats.get(str(shot.get("beat_id"))))
+        if advisory:
+            summary["not_required"].append(sid)
         ff = str(shot.get("first_frame_path") or "")
         if not ff or not Path(ff).is_file():
-            summary["unmeasured"].append(f"{sid}:NO_KEYFRAME")   # strict refuses it; preflight's KEYFRAME_MISSING may too
+            if not advisory:
+                summary["unmeasured"].append(f"{sid}:NO_KEYFRAME")   # strict refuses it; preflight's KEYFRAME_MISSING may too
             continue
         ctx = fi.build_context(shot, chars, anchors_dir, lead=lead)
         for cid, lst in (ctx.get("anchors") or {}).items():
@@ -114,11 +118,18 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
         refs = {cid: ref_cache[cid] for cid in (ctx.get("anchors") or {}) if ref_cache.get(cid)}
         rep = fi.judge_keyframe_face(faces_fn(Path(ff)), refs, lead)
         if rep["status"] == fi.NOT_RUN:
-            summary["rows"].append({"shot_id": sid, **{k: rep.get(k) for k in ("status", "reason")}})
-            summary["unmeasured"].append(f"{sid}:{rep.get('reason')}")
+            summary["rows"].append({"shot_id": sid, **{k: rep.get(k) for k in ("status", "reason")},
+                                    **({"advisory": True} if advisory else {})})
+            if not advisory:
+                summary["unmeasured"].append(f"{sid}:{rep.get('reason')}")
             continue
         summary["checked"] += 1
-        summary["rows"].append({"shot_id": sid, **{k: rep.get(k) for k in ("status", "reasons", "hr", "cos", "yaw")}})
+        if advisory and rep["status"] == "WEAK" and not (
+                "OFF_IDENTITY" in (rep.get("reasons") or []) and rep.get("hr") is not None
+                and float(rep["hr"]) >= fi.SMALL_FACE_HR):
+            rep = {**rep, "status": "ADVISORY"}     # small / missing / turned lead face: recorded, not a finding
+        summary["rows"].append({"shot_id": sid, **{k: rep.get(k) for k in ("status", "reasons", "hr", "cos", "yaw")},
+                                **({"advisory": True} if advisory else {})})
         if rep["status"] == "WEAK":
             summary["weak"] += 1
             out.append(_finding(shot, rep, "HARD" if strict else "WARN"))

@@ -176,8 +176,19 @@ def test_preflight_no_strict_face_warns_and_does_not_block(tmp_path, monkeypatch
     assert rep["strict_face"] is False and "[KF_FACE_WARN]" in out
 
 
-def test_preflight_strict_face_is_the_default(tmp_path, monkeypatch, capsys):
+def _set_face_gate(proj: Path, block) -> None:
+    bp = proj / "story_bible.json"
+    bible = json.loads(bp.read_text(encoding="utf-8"))
+    bible["face_gate"] = block
+    bp.write_text(json.dumps(bible), encoding="utf-8")
+
+
+def test_preflight_strict_face_follows_the_bible_legacy_film_warns(tmp_path, monkeypatch, capsys):
     proj = _preflight_project(tmp_path, monkeypatch, weak=True)
+    rc, rep, _ = _pre(proj, capsys)                     # T2 review H3: no face_gate block = legacy film, WARN only
+    assert rep["strict_face"] is False and not [e for e in rep["errors"] if "KF_LEAD_FACE" in str(e["error"])]
+    assert len(rep["kf_face_warnings"]) == 1
+    _set_face_gate(proj, {"strict": True})              # what `framing-gate --apply` writes before the first still
     rc, rep, _ = _pre(proj, capsys)
     hits = [e for e in rep["errors"] if str(e["error"]).startswith("KF_LEAD_FACE_WEAK")]
     assert rc == 1 and rep["strict_face"] is True and len(hits) == 1 and hits[0]["severity"] == "HARD"
@@ -222,7 +233,10 @@ def test_preflight_strict_face_blocks_when_models_are_missing(tmp_path, monkeypa
     rc, rep, out = _pre(proj, capsys, "--no-strict-face")   # opt-out: reported, not blocking
     assert rep["kf_face_check"]["skipped"] == "MODELS_MISSING" and "[KF_FACE_SKIPPED]" in out
     assert not [e for e in rep["errors"] if "KF_LEAD_FACE" in str(e["error"])]
-    rc, rep, _ = _pre(proj, capsys)                          # default strict blocks
+    rc, rep, _ = _pre(proj, capsys)                          # legacy film (no face_gate block): WARN only
+    assert not [e for e in rep["errors"] if "KF_LEAD_FACE" in str(e["error"])]
+    _set_face_gate(proj, {"strict": True})
+    rc, rep, _ = _pre(proj, capsys)                          # strict film blocks
     assert rc == 1 and [e for e in rep["errors"] if str(e["error"]).startswith("KF_LEAD_FACE_UNVERIFIED")]
 
 
@@ -256,8 +270,11 @@ def test_spec_video_no_strict_face_reports_face_warnings_but_still_builds(tmp_pa
     assert out["face_check"] == {"checked": 1, "weak": 1, "skipped": None, "unmeasured": [], "not_required": []}
 
 
-def test_spec_video_strict_face_is_the_default(tmp_path, monkeypatch):
+def test_spec_video_strict_face_follows_the_bible_legacy_film_warns(tmp_path, monkeypatch):
     proj = _video_project(tmp_path, monkeypatch, [_face(0.04)])
+    out = _spec(proj)                                   # T2 review H3: legacy film (no face_gate block): WARN
+    assert out["ok"] and len(out["face_warnings"]) == 1
+    _set_face_gate(proj, {"strict": True})
     with pytest.raises(lp.LanePlanError) as e:
         _spec(proj)
     assert e.value.code == "KF_LEAD_FACE_WEAK"
@@ -289,8 +306,10 @@ def test_spec_video_strict_face_refuses_when_unverified(tmp_path, monkeypatch):
     mp.write_text(json.dumps(manifest), encoding="utf-8")
     out = _spec(proj, strict_face=False)                        # opt-out: a skipped check is reported, send allowed
     assert out["face_check"]["skipped"] == "MODELS_MISSING"
+    assert _spec(proj)["face_check"]["skipped"] == "MODELS_MISSING"   # legacy film: reported, send allowed
+    _set_face_gate(proj, {"strict": True})
     with pytest.raises(lp.LanePlanError) as e:
-        _spec(proj)                                             # default strict refuses
+        _spec(proj)                                             # strict film refuses
     assert e.value.code == "KF_LEAD_FACE_UNVERIFIED"
 
 

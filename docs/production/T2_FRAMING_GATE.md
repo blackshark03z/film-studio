@@ -1,7 +1,7 @@
 # T2 — Framing gate (lead framings the face gate cannot verify, settled before any still)
 
 Status: implemented on branch `claude/happy-heisenberg-7bcb95` (not merged). Module
-`src/muse_studio/core/framing_gate.py`, version `2026-11-25.1`. Tests: `src/muse_studio/tests/test_framing_gate.py`.
+`src/muse_studio/core/framing_gate.py`, version `2026-11-25.2` (review fixes H1–H3, M1–M3, L1 of 2026-11-25). Tests: `src/muse_studio/tests/test_framing_gate.py`.
 
 ## Why
 
@@ -62,7 +62,9 @@ the author's call.
 | # | Condition | Verdict | Effect |
 |---|---|---|---|
 | 1 | the lead is not in `characters_present` | `NOT_LEAD` | untouched |
-| 2 | `lead_face_required: false` declared | `NOT_REQUIRED` (`DECLARED_OFF_FACE`) | author's opt-out, always respected |
+| 1b | a shot the staging planner / compiler made: `staging` block, non-empty `staging_plan`, `cutaway_type`, or a `__st_` beat id (state insert, source action reframed to a prop insert, reaction cutaway) | `NOT_REQUIRED` for an insert, else `OK` (`COMPILER_STAGING`) | never a finding, never written: the framing is the planner's, there is no authored beat to write |
+| 2 | `lead_face_required: false` declared by the author | `NOT_REQUIRED` (`DECLARED_OFF_FACE`) | author's opt-out, always respected |
+| 2b | `lead_face_required: false` written by this gate (`framing_gate.action == NOT_REQUIRED`) | assessed again from the text | a mark that no longer holds is `FRAMING_GATE_STALE_MARK` (WARN); `--apply` drops it, or restages and drops it |
 | 3 | off-face by design: insert / hands / top-down; OTS or soft-focus lead who does not speak; silhouette; wide + establishing or travel action | `NOT_REQUIRED` (or `UNRESOLVED` if `lead_face_required: true` is declared) | framing kept; `lead_face_required: false` |
 | 4 | no risk class: not wide, not back, not head-down, not side-on | `OK` | the face gates judge the lead |
 | 5 | risk class and the face is **not** needed | `NOT_REQUIRED` | framing kept; `lead_face_required: false` |
@@ -78,6 +80,10 @@ the author's call.
 
 Two-shots and group shots never need it. Their coverage belongs to T5.
 
+A **wide** (`WIDE_OR_SMALL_FACE`) is restaged only for a dialogue single or a declared `lead_face_required: true`.
+An emotion read on a wide is carried by staging and body, so the wide keeps its framing and is marked
+`NOT_REQUIRED` (Owner 2026-11-25: keep the long shots).
+
 Restage patches (never touch `opening_state`, `action_summary` or dialogue; never tighter than Medium Shot):
 
 | Risk class | Patch |
@@ -92,25 +98,42 @@ The phrase "face is readable" marks a restaged beat, so re-runs are idempotent.
 
 | Place | What happens |
 |---|---|
-| `autoprod_orchestrator` stage `STAGE_1_5_FRAMING_GATE` (after ingest, before compile and keyframes) | `apply_project`: restages and marks `beats.json`, records `state["framing_gate"]`. UNRESOLVED under strict → `BLOCKED_FRAMING`, stop before compile. |
+| `autoprod_orchestrator` stage `STAGE_1_5_FRAMING_GATE` (after ingest, before compile and keyframes) | Before the first still: `apply_project` restages and marks `beats.json`. Once any still exists (`has_keyframes`), report only (`write=False`): the framing/angle are part of the keyframe key and the take fingerprint. Records `state["framing_gate"]` (`report_only`, `written`, `frozen`, `strict_face`). UNRESOLVED under strict → `BLOCKED_FRAMING`, stop before compile. |
 | `muse_studio framing-gate <project> [--apply]` | Read-only check (exit 1 if anything is unsettled), or apply (exit 1 if anything is unresolved). |
-| `preflight` | `framing_gate.check` on the manifest (beat flags merged by `beat_id`): HARD under strict, WARN with `--no-strict-face` (`[FRAMING_GATE_WARN]`). Report keys `framing_gate`, `framing_gate_warnings`, `strict_face`. |
+| `preflight` | `check_project_shots` on the manifest (beat flags merged by `beat_id`): HARD under strict, WARN otherwise (`[FRAMING_GATE_WARN]`). Only a finding `--apply` can settle is HARD: a shot whose beat is frozen or not in `beats.json` is a WARN (`not_settleable`). Report keys `framing_gate`, `framing_gate_warnings`, `strict_face`. |
 | `lane_plan.plan` (scene stills) | Unsettled items → `KF_STAGING_BLOCKED` before any still is drawn (override: `allow_staging`). |
-| `kf_face_check` (keyframe face) | Shots marked not-required are skipped and listed in `summary["not_required"]`. |
+| `kf_face_check` (keyframe face) | Shots marked not-required are listed in `summary["not_required"]` and checked advisory: a missing still is not "unmeasured"; a small / missing / turned lead face is row status `ADVISORY`; only a lead face ≥ `SMALL_FACE_HR` that is off identity is a `KF_LEAD_FACE_WEAK` finding. |
 | `kf_staging` L69a lead-face WARN | Skipped for not-required shots. The fix text now points to `framing-gate --apply`, not to "medium or closer". |
-| take face gate (`face_identity.build_context` / `run_gate`, QC audit `_with_face_gate`) | Lead-only not-required shot: no anchors, so `NOT_APPLICABLE`. With other characters: the lead's anchor stays, so others are not matched to the lead, but the lead's own track is not judged (`not_judged`). |
+| take face gate (`face_identity.build_context` / `run_gate` / `rejudge`, QC audit `_with_face_gate`) | The gate still runs, advisory for the lead (`ctx["advisory"]`, anchors kept). The lead's track REJECTs only when its drifting faces are large enough to judge (median ≥ `SMALL_FACE_HR`, or size unknown): `advisory_reject: LARGE_FACE_OFF_IDENTITY`. Any other miss becomes `ADVISORY` (`advisory_status` kept). Nothing else judged → `NOT_APPLICABLE` (`LEAD_FACE_NOT_REQUIRED`). Every record of such a shot carries `lead_face_required: false`, `lead_gate: NOT_REQUIRED`. `GATE_VERSION` bumped to `2026-11-25.2`, so stored results re-audit. |
 
 The compiler (`screenplay_compiler`, owned by T1) does not copy `lead_face_required` into the manifest. Every
 consumer therefore reads the flag back from `beats.json` by `beat_id` (`with_beat_flags`,
 `shot_with_beat_flag`, `load_beats`).
 
-## Strict face default
+### Writes (`apply_project`)
+
+- Beats with a bound still are **frozen** (`frozen_beats`): a still in `assets/keyframes/keyframes_index.json`
+  under one of the beat's shot ids or its current `keyframe_key`. Stills on disk but no manifest → every beat is
+  frozen. Frozen beats are listed in `report["frozen"]`, never rewritten.
+- Writes happen under `film_ledger_lock`, each file atomically (temp file + `os.replace`). When
+  `preprod/manifest.json` `written[name]` equals the old file's sha256, it is updated to the new sha, so preprod still
+  owns a file it wrote; a mismatching sha is left alone.
+
+## Strict face and migration of legacy films
 
 `strict_face(bible, cli_value)` decides the mode for lead video shots:
 
 1. An explicit CLI flag wins (`--strict-face` / `--no-strict-face` on `preflight` and `lane-design`).
-2. Otherwise the film's `story_bible.json` `{"face_gate": {"strict": false, "why": "..."}}` (per-film opt-out).
-3. Otherwise True.
+2. Otherwise the film's `story_bible.json` `face_gate` block: `strict` true/false; a block without a boolean
+   `strict` means strict.
+3. No `face_gate` block = a **legacy film**: not strict (WARN). Films mid-production never hard-block on a default
+   they did not opt into.
+
+Migration: the first `framing-gate <project> --apply` (or the orchestrator's stage 1.5) on a film **without any
+still** writes `face_gate: {"strict": true, "since": "2026-11-25.2", "why": "T2 framing gate applied before any
+still"}`. New films therefore run strict from their first still. A film that already has stills stays legacy; to
+make it strict, settle what `framing-gate <project>` lists, then set `face_gate.strict: true` in its bible by hand
+(or pass `--strict-face`).
 
 Under strict, an unverified keyframe check is HARD (models missing, or a lead keyframe not measured). Before stills
 exist, `preflight` without an explicit `--strict-face` ignores the expected `:NO_KEYFRAME` entries, so it can run
@@ -126,8 +149,11 @@ ahead of stills.
   not this gate.
 - Restages are rare: one shot in 42 (S614, close-up head-down → low front three-quarter). The gate does not move the
   film to close-ups.
-- Risk: a not-required shot can now pass with a wrong-looking lead. Identity there rests on costume and continuity.
-  Creative review (and T5) should spot-check marked shots. Each beat's `framing_gate` block lists the classes, so
+- That 39 is an upper bound: the take gate still runs advisory on those shots, and a take whose drifting lead face
+  is ≥ 12 % of the frame height (or of unknown size) still REJECTs. The review fixes (no restage of wide emotion
+  shots, frozen beats, compiler shots skipped) do not change the restage count on farmer25: S614 stays the only one.
+- Risk: a not-required shot can now pass with a small wrong-looking lead. Identity there rests on costume and
+  continuity. Creative review (and T5) should spot-check marked shots. Each beat's `framing_gate` block lists the classes, so
   the audit trail is in the beat.
 
 ## Limits / backlog
@@ -138,5 +164,5 @@ ahead of stills.
   manifest, so the `beats.json` look-up can go.
 - **T5:** read each beat's `framing_gate` block (`action`, `classes`, `face_needed`, `from`/`to`) for coverage
   decisions. This gate never rebalances shot sizes.
-- `GATE_VERSION` of the take face gate was not bumped. Shots marked not-required change their QC cache key through
-  the context block (`lead_face_required`, `not_judged`, or no gate at all), so they re-audit.
+- **T1 note (not changed here):** `autoprod_orchestrator.py` ~717 computes the shot minimum duration itself; once
+  T1 merges it should call `FilmQCEngine.min_duration_for_shot(...)`.

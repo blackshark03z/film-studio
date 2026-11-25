@@ -24,29 +24,41 @@ Owner 2026-11-25: the face gate must not push the film to close-ups. Wides, esta
 and insert shots stay as they are; the shot-size mix is owned by the T5 director pass, which can read this module's
 per-shot output (``assess`` / the ``framing_gate`` block written on each settled beat).
 
-An explicit ``lead_face_required: false`` on a beat/shot is the author's opt-out and is always respected.
+An explicit ``lead_face_required: false`` written by the author is always respected. A ``false`` this gate wrote
+itself (the beat's ``framing_gate.action`` is ``NOT_REQUIRED``) is re-assessed on every run.
+
+The gate only settles items it can write back: authored beats of ``beats.json``. Shots the staging planner or the
+compiler made (``staging`` / ``staging_plan`` / ``cutaway_type`` / ``__st_`` beat ids) are never findings and never
+written. Beats whose still is already bound (``keyframes_index.json`` holds the shot id or its ``keyframe_key``) are
+frozen: the framing/camera are part of the keyframe key, so a rewrite would unbind an approved still. They are
+reported, never rewritten.
 
 The compiler (``screenplay_compiler``) does not copy ``lead_face_required`` into the manifest, so consumers look the
 flag up on the shot first and then on its beat (``beats.json`` by ``beat_id``): ``lead_face_required()``.
 
-Strict face default (T2): ``strict_face(bible, cli_value)`` - an explicit CLI value wins, else the film's
-``story_bible.json`` ``face_gate.strict`` (opt-out: ``{"face_gate": {"strict": false, "why": "..."}}``), else True.
+Strict face (T2): ``strict_face(bible, cli_value)`` - an explicit CLI value wins, else the film's ``story_bible.json``
+``face_gate.strict``. A bible without a ``face_gate`` block is a legacy film: WARN only, until the first
+``framing-gate --apply`` (or the orchestrator's pre-still stage) writes ``face_gate.strict: true``.
 """
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from . import kf_staging
+    from .film_ledger_lock import film_ledger_lock
 except ImportError:  # pragma: no cover - script-style import (see cli.py)
     from core import kf_staging
+    from core.film_ledger_lock import film_ledger_lock
 
 SOURCE = "framing_gate"
-VERSION = "2026-11-25.1"
+VERSION = "2026-11-25.2"
 
 OK, NOT_LEAD, RESTAGE, NOT_REQUIRED, UNRESOLVED = "OK", "NOT_LEAD", "RESTAGE", "NOT_REQUIRED", "UNRESOLVED"
 
@@ -60,6 +72,7 @@ C_WIDE = "WIDE_OR_SMALL_FACE"         # wide / full / medium-wide lead framing: 
 C_BACK = "BACK_TO_CAMERA"             # lead's back / seen from behind
 C_FACE_DOWN = "HEAD_DOWN"             # head down / looking down / eyes lowered
 C_PROFILE = "PROFILE_SIDE_ON"         # side-on camera: the lead's face in profile
+C_GENERATED = "COMPILER_STAGING"      # a staging insert / cutaway the planner or compiler made: not an authored beat
 
 # the camera phrases a restage writes; FACE_READABLE marks an item this gate already restaged (idempotent re-runs)
 FACE_READABLE = "face is readable"
@@ -157,6 +170,29 @@ def face_needed(item: Mapping[str, Any], lead: str, chars: Sequence[Mapping[str,
     return f"emotion: '{m.group(0)}'" if m else None
 
 
+def compiler_owned(item: Mapping[str, Any]) -> Optional[str]:
+    """Why ``item`` is a shot the staging planner / compiler made (``state_insert`` / ``source_action`` reframed to a
+    prop insert / ``reaction`` cutaway), or None for an authored beat. Such items are not this gate's to settle: their
+    framing is the planner's, and ``apply`` has no authored beat to write them back to."""
+    plan = item.get("staging_plan")
+    if item.get("staging"):
+        return "compiler staging block"
+    if isinstance(plan, Mapping) and plan:
+        return f"staging_plan {plan.get('kind') or ''}".strip()
+    if item.get("cutaway_type"):
+        return f"cutaway_type {item.get('cutaway_type')}"
+    if "__st_" in str(item.get("beat_id") or ""):
+        return "generated staging beat id"
+    return None
+
+
+def machine_marked(item: Mapping[str, Any]) -> bool:
+    """True when ``lead_face_required: false`` on ``item`` was written by this gate (re-assessed on every run), not
+    declared by the author."""
+    fg = item.get("framing_gate")
+    return item.get("lead_face_required") is False and isinstance(fg, Mapping) and fg.get("action") == NOT_REQUIRED
+
+
 def assess(item: Mapping[str, Any], lead: Optional[str], chars: Sequence[Mapping[str, Any]] = ()) -> Dict[str, Any]:
     """The verdict for one beat or compiled shot (same field names). Pure, deterministic.
 
@@ -167,10 +203,21 @@ def assess(item: Mapping[str, Any], lead: Optional[str], chars: Sequence[Mapping
     if not lead or lead not in present:
         out["verdict"] = NOT_LEAD
         return out
+    gen = compiler_owned(item)
+    if gen:
+        # staging inserts / reframed source actions / reaction cutaways: never restaged or marked here. Inserts are
+        # off-face; a reaction cutaway (Medium Close-up of a listener) keeps the face gates on.
+        insert = (kf_staging.is_insert_item(dict(item)) or item.get("cutaway_type") == "prop_insert"
+                  or str(item.get("shot_role") or "").lower() == "insert" or "insert" in str(item.get("framing") or "").lower())
+        out.update(verdict=NOT_REQUIRED if insert else OK, classes=[C_GENERATED],
+                   reasons=[f"made by the staging planner / compiler ({gen}): not an authored beat"])
+        return out
     declared = item.get("lead_face_required")
-    if declared is False:
+    if declared is False and not machine_marked(item):
         out.update(verdict=NOT_REQUIRED, classes=[C_DECLARED], reasons=["lead_face_required: false (declared)"])
         return out
+    if declared is False:
+        declared = None                   # this gate's own mark: assess again (rules or beat text may have changed)
     names = _names(lead, chars)
     framing = str(item.get("framing") or "")
     camera = str(item.get("camera_angle") or "")
@@ -215,6 +262,10 @@ def assess(item: Mapping[str, Any], lead: Optional[str], chars: Sequence[Mapping
         return out
     out["classes"] = [c for c, _, _ in risk]
     why = face_needed(item, lead, chars)
+    if wide and why and declared is not True and not why.startswith("dialogue"):
+        # Owner 2026-11-25: keep the long / wide shots. An emotion read on a wide is carried by staging and body, so a
+        # wide is restaged only for a dialogue single or an author's explicit lead_face_required: true
+        why = None
     out["face_needed"] = why
     if not why:
         # 3. the shot does not need the face: keep the framing (the shot-size mix is T5's), stop gating the lead
@@ -305,66 +356,172 @@ def with_beat_flags(shots: Sequence[Mapping[str, Any]], beats_by_id: Mapping[str
         b = beats_by_id.get(str(s.get("beat_id"))) or {}
         if "lead_face_required" not in s and isinstance(b.get("lead_face_required"), bool):
             s["lead_face_required"] = b["lead_face_required"]
+            if "framing_gate" not in s and isinstance(b.get("framing_gate"), Mapping):
+                s["framing_gate"] = dict(b["framing_gate"])     # tells this gate's own mark from the author's
         out.append(s)
     return out
 
 
-def check(items: Sequence[Mapping[str, Any]], bible: Mapping[str, Any], *, strict: bool = True) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def keyframe_index(project_dir: Path) -> Dict[str, Any]:
+    """``assets/keyframes/keyframes_index.json`` (shot id / keyframe key -> still), the map the compiler binds stills
+    from; empty when missing or unreadable."""
+    try:
+        data = json.loads((Path(project_dir) / "assets" / "keyframes" / "keyframes_index.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def has_keyframes(project_dir: Path) -> bool:
+    """True once any scene still exists (a keyframes index entry or an image under ``assets/keyframes``)."""
+    if keyframe_index(project_dir):
+        return True
+    kd = Path(project_dir) / "assets" / "keyframes"
+    return kd.is_dir() and any(p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") for p in kd.rglob("*"))
+
+
+def frozen_beats(project_dir: Path, beats: Sequence[Mapping[str, Any]] = ()) -> Dict[str, str]:
+    """``{beat_id: why}`` of beats this gate must not rewrite: a still is bound to one of their shots by shot id or by
+    the current ``keyframe_key`` (which contains the framing / angle slug: a rewrite would unbind it and change the
+    take fingerprint). With stills on disk but no manifest to map them, every beat is frozen."""
+    idx = keyframe_index(project_dir)
+    if not idx and not has_keyframes(project_dir):
+        return {}
+    try:
+        man = json.loads((Path(project_dir) / "shots_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        man = None
+    shots = man.get("shots") if isinstance(man, dict) else man
+    shots = [s for s in shots or [] if isinstance(s, dict)]
+    out: Dict[str, str] = {}
+    if not shots:
+        for b in beats:
+            if isinstance(b, Mapping) and b.get("beat_id"):
+                out[str(b["beat_id"])] = "stills exist but no shots_manifest.json maps them to beats"
+        return out
+    for s in shots:
+        bid = s.get("beat_id")
+        if not bid:
+            continue
+        for key in (s.get("shot_id"), s.get("keyframe_key")):
+            if isinstance(key, str) and key in idx:
+                out[str(bid)] = f"still bound to {s.get('shot_id')} ({'shot id' if key == s.get('shot_id') else 'keyframe key'})"
+                break
+    return out
+
+
+def check(items: Sequence[Mapping[str, Any]], bible: Mapping[str, Any], *, strict: bool = True,
+          beat_ids: Optional[Collection[str]] = None, frozen: Optional[Mapping[str, str]] = None
+          ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Read-only. ``(findings, summary)`` for beats or compiled shots (merge beat flags first: ``with_beat_flags``).
 
     A finding is an item still to settle: ``FRAMING_GATE_RESTAGE`` (a camera fix not yet applied),
-    ``FRAMING_GATE_MARK`` (off-face by design but not yet marked ``lead_face_required: false``) or
-    ``FRAMING_GATE_UNRESOLVED`` (declared required on an off-face design). HARD when ``strict``, else WARN.
-    ``framing-gate --apply`` (or the orchestrator) settles the first two on beats.json."""
+    ``FRAMING_GATE_MARK`` (off-face by design but not yet marked ``lead_face_required: false``),
+    ``FRAMING_GATE_STALE_MARK`` (this gate's own mark no longer holds) or ``FRAMING_GATE_UNRESOLVED`` (declared
+    required on an off-face design). Only items ``apply`` can settle are HARD (under ``strict``): an item whose beat
+    is not in ``beat_ids`` (when given) or is ``frozen`` (a bound still) is a WARN. Shots the staging planner or the
+    compiler made are never findings."""
     items = [i for i in items if isinstance(i, Mapping)]
     lead, chars = _lead_of(items, bible)
-    summary: Dict[str, Any] = {"lead": lead, "version": VERSION, "counts": {}, "rows": []}
+    frozen = dict(frozen or {})
+    summary: Dict[str, Any] = {"lead": lead, "version": VERSION, "counts": {}, "rows": [], "frozen": []}
     findings: List[Dict[str, Any]] = []
     if not lead:
         summary["skipped"] = "NO_LEAD"
         return findings, summary
-    sev = "HARD" if strict else "WARN"
     for it in items:
         a = assess(it, lead, chars)
         summary["counts"][a["verdict"]] = summary["counts"].get(a["verdict"], 0) + 1
-        if a["verdict"] in (OK, NOT_LEAD) or (a["verdict"] == NOT_REQUIRED and C_DECLARED in a["classes"]):
+        if C_GENERATED in a["classes"] or a["verdict"] == NOT_LEAD:
             continue
-        summary["rows"].append({"beat_id": it.get("beat_id"), "shot_id": it.get("shot_id"), **a})
-        code = {RESTAGE: "FRAMING_GATE_RESTAGE", NOT_REQUIRED: "FRAMING_GATE_MARK", UNRESOLVED: "FRAMING_GATE_UNRESOLVED"}[a["verdict"]]
-        fix = {RESTAGE: f"apply the camera restage {a['patch']} (`framing-gate <project> --apply`, then compile) before any still",
-               NOT_REQUIRED: "mark the beat lead_face_required: false (`framing-gate <project> --apply`) so the face gates skip the lead",
-               UNRESOLVED: "restage the beat by hand (a framing that shows the lead's face) or drop lead_face_required: true"}[a["verdict"]]
+        marked = it.get("lead_face_required") is False
+        if a["verdict"] == OK and machine_marked(it):
+            code = "FRAMING_GATE_STALE_MARK"
+        elif a["verdict"] == OK or (a["verdict"] == NOT_REQUIRED and marked):
+            continue                                   # settled: face framed, or marked (by the author or this gate)
+        else:
+            code = {RESTAGE: "FRAMING_GATE_RESTAGE", NOT_REQUIRED: "FRAMING_GATE_MARK",
+                    UNRESOLVED: "FRAMING_GATE_UNRESOLVED"}[a["verdict"]]
+        bid = str(it.get("beat_id") or "")
+        why_not = (f"beat frozen: {frozen[bid]}" if bid in frozen else
+                   "no authored beat in beats.json" if beat_ids is not None and bid not in beat_ids else None)
+        summary["rows"].append({"beat_id": it.get("beat_id"), "shot_id": it.get("shot_id"), **a,
+                                **({"not_settleable": why_not} if why_not else {})})
+        if bid in frozen:
+            summary["frozen"].append(bid)
+        fix = {"FRAMING_GATE_RESTAGE": f"apply the camera restage {a['patch']} (`framing-gate <project> --apply`, "
+                                       "then compile) before any still",
+               "FRAMING_GATE_MARK": "mark the beat lead_face_required: false (`framing-gate <project> --apply`) so the "
+                                    "face gates skip the lead",
+               "FRAMING_GATE_STALE_MARK": "`framing-gate <project> --apply` drops the stale lead_face_required: false",
+               "FRAMING_GATE_UNRESOLVED": "restage the beat by hand (a framing that shows the lead's face) or drop "
+                                          "lead_face_required: true"}[code]
+        if why_not:
+            fix = f"{why_not}: framing-gate will not rewrite it; settle it by hand if the take gate keeps failing ({fix})"
+        sev = "HARD" if strict and not why_not and code != "FRAMING_GATE_STALE_MARK" else "WARN"
         findings.append({"source": SOURCE, "class": code, "severity": sev, "beat_id": it.get("beat_id"),
                          "shot_id": it.get("shot_id"), "classes": a["classes"],
-                         "finding": f"{'/'.join(a['classes'])}: {'; '.join(a['reasons'])}", "fix": fix})
+                         "finding": f"{'/'.join(a['classes']) or 'NO_RISK_CLASS'}: "
+                                    f"{'; '.join(a['reasons']) or 'the face is framed'}",
+                         "fix": fix})
     findings.extend(look_findings(bible, lead))
     return findings, summary
 
 
-def apply(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def check_project_shots(shots: Sequence[Mapping[str, Any]], bible: Mapping[str, Any], project_dir: Path, *,
+                        strict: bool) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """``check`` on compiled shots of ``project_dir``: beat flags merged; only authored, unfrozen beats can be HARD."""
+    beats = load_beats(Path(project_dir))
+    flagged = with_beat_flags([s for s in shots if isinstance(s, Mapping)], beats)
+    return check(flagged, bible, strict=strict, beat_ids=set(beats),
+                 frozen=frozen_beats(Path(project_dir), list(beats.values())))
+
+
+def apply(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any], *,
+          frozen: Optional[Mapping[str, str]] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """``(new_beats, report)``: RESTAGE patches ``framing``/``camera_angle`` (the old values kept in the beat's
-    ``framing_gate.from``), NOT_REQUIRED sets ``lead_face_required: false``. UNRESOLVED items are left as they are and
-    listed. Idempotent: a second run changes nothing. Never touches opening_state/action/dialogue."""
+    ``framing_gate.from``), NOT_REQUIRED sets ``lead_face_required: false``, a stale mark of this gate is dropped.
+    UNRESOLVED items are left as they are and listed. Beats in ``frozen`` (a bound still) and beats the staging
+    planner made are never written: frozen ones are listed in ``report["frozen"]``. Idempotent: a second run changes
+    nothing. Never touches opening_state/action/dialogue."""
     new = [copy.deepcopy(dict(b)) for b in beats if isinstance(b, Mapping)]
+    frozen = dict(frozen or {})
     lead, chars = _lead_of(new, bible)
-    report: Dict[str, Any] = {"lead": lead, "version": VERSION, "restaged": [], "marked": [], "unresolved": [],
-                              "changed": False, "warnings": look_findings(bible, lead) if lead else []}
+    report: Dict[str, Any] = {"lead": lead, "version": VERSION, "restaged": [], "marked": [], "unmarked": [],
+                              "unresolved": [], "frozen": [], "changed": False,
+                              "warnings": look_findings(bible, lead) if lead else []}
     if not lead:
         report["skipped"] = "NO_LEAD"
         return new, report
     for b in new:
         a = assess(b, lead, chars)
         bid = b.get("beat_id") or b.get("shot_id")
+        if C_GENERATED in a["classes"]:
+            continue
+        stale = a["verdict"] == OK and machine_marked(b)
+        todo = (a["verdict"] == RESTAGE or stale
+                or (a["verdict"] == NOT_REQUIRED and b.get("lead_face_required") is not False))
+        if todo and str(b.get("beat_id")) in frozen:
+            report["frozen"].append({"id": bid, "verdict": "STALE_MARK" if stale else a["verdict"],
+                                     "classes": a["classes"], "patch": a["patch"], "why": frozen[str(b.get("beat_id"))]})
+            continue
         if a["verdict"] == RESTAGE:
             frm = {k: b.get(k) for k in a["patch"]}
+            if machine_marked(b):
+                b.pop("lead_face_required", None)      # the face is now needed and framed
             b.update(a["patch"])
             b["framing_gate"] = {"action": "RESTAGED", "classes": a["classes"], "face_needed": a["face_needed"],
                                  "from": frm, "to": dict(a["patch"]), "version": VERSION}
             report["restaged"].append({"id": bid, "classes": a["classes"], "from": frm, "to": a["patch"]})
             report["changed"] = True
-        elif a["verdict"] == NOT_REQUIRED and C_DECLARED not in a["classes"]:
+        elif stale:
+            b.pop("lead_face_required", None)
+            b.pop("framing_gate", None)
+            report["unmarked"].append({"id": bid})
+            report["changed"] = True
+        elif a["verdict"] == NOT_REQUIRED and b.get("lead_face_required") is not False:
             b["lead_face_required"] = False
-            b["framing_gate"] = {"action": "NOT_REQUIRED", "classes": a["classes"], "version": VERSION}  # framing kept
+            b["framing_gate"] = {"action": NOT_REQUIRED, "classes": a["classes"], "version": VERSION}  # framing kept
             report["marked"].append({"id": bid, "classes": a["classes"]})
             report["changed"] = True
         elif a["verdict"] == UNRESOLVED:
@@ -372,35 +529,90 @@ def apply(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any]) -> Tuple
     return new, report
 
 
+def _dump(data: Any) -> bytes:
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _replace_bytes(path: Path, data: bytes) -> None:
+    """Atomic write: a temp file next to ``path``, then ``os.replace`` (a reader never sees half a file)."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.framing_gate.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _keep_preprod_sha(project_dir: Path, name: str, old: bytes, new: bytes) -> None:
+    """preprod refuses to overwrite inputs it did not write (``_guard_overwrite``: ``preprod/manifest.json``
+    ``written[name]`` == the file's sha256). A file preprod wrote stays preprod's after this gate edits it."""
+    mp = project_dir / "preprod" / "manifest.json"
+    try:
+        man = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    written = man.get("written") if isinstance(man, dict) else None
+    if isinstance(written, dict) and written.get(name) == hashlib.sha256(old).hexdigest():
+        written[name] = hashlib.sha256(new).hexdigest()
+        _replace_bytes(mp, json.dumps(man, indent=2, ensure_ascii=False).encode("utf-8"))
+
+
 def apply_project(project_dir: Path, *, write: bool = True) -> Dict[str, Any]:
     """Run ``apply`` on ``project_dir/beats.json`` (keeps its list / ``{"beats": [...]}`` shape) with the film's bible.
-    Writes only when something changed and ``write``. A missing beats.json or bible is reported as ``skipped``."""
+    Beats with a bound still are frozen (reported, never rewritten).
+
+    Writes only when ``write``: under the film ledger lock, each file atomically (temp + ``os.replace``), keeping
+    preprod's ``written`` sha of a file preprod wrote. It also opts a legacy film (bible without a ``face_gate``
+    block) into strict face, ``face_gate: {"strict": true}``, but only when no beat is frozen: a film with stills
+    keeps its legacy WARN mode until someone sets ``face_gate.strict`` by hand. A missing beats.json or bible is
+    ``skipped``. ``report["strict_face"]``: ``explicit`` (the bible already says), ``enabled`` (written now) or
+    ``legacy``."""
     project_dir = Path(project_dir)
     bp, sp = project_dir / "beats.json", project_dir / "story_bible.json"
-    try:
-        data = json.loads(bp.read_text(encoding="utf-8"))
-        bible = json.loads(sp.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return {"skipped": f"NO_BEATS_OR_BIBLE: {type(exc).__name__}", "restaged": [], "marked": [], "unresolved": [],
-                "changed": False, "warnings": []}
-    beats = data.get("beats") if isinstance(data, dict) else data
-    new, report = apply(beats or [], bible if isinstance(bible, dict) else {})
-    if report["changed"] and write:
-        out = {**data, "beats": new} if isinstance(data, dict) else new
-        bp.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    report["written"] = bool(report["changed"] and write)
-    return report
+
+    def run() -> Dict[str, Any]:
+        try:
+            raw_beats, raw_bible = bp.read_bytes(), sp.read_bytes()
+            data, bible = json.loads(raw_beats.decode("utf-8")), json.loads(raw_bible.decode("utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"skipped": f"NO_BEATS_OR_BIBLE: {type(exc).__name__}", "restaged": [], "marked": [],
+                    "unmarked": [], "unresolved": [], "frozen": [], "changed": False, "warnings": [], "written": False}
+        bible = bible if isinstance(bible, dict) else {}
+        beats = (data.get("beats") if isinstance(data, dict) else data) or []
+        frozen = frozen_beats(project_dir, [b for b in beats if isinstance(b, Mapping)])
+        new, report = apply(beats, bible, frozen=frozen)
+        legacy = not isinstance(bible.get("face_gate"), Mapping)
+        report["strict_face"] = "legacy" if legacy else "explicit"
+        report["written"] = False
+        if not write:
+            return report
+        if report["changed"]:
+            out = _dump({**data, "beats": new} if isinstance(data, dict) else new)
+            _replace_bytes(bp, out)
+            _keep_preprod_sha(project_dir, "beats.json", raw_beats, out)
+            report["written"] = True
+        if legacy and not frozen and not report.get("skipped"):
+            nb = _dump({**bible, "face_gate": {"strict": True, "since": VERSION,
+                                               "why": "T2 framing gate applied before any still"}})
+            _replace_bytes(sp, nb)
+            _keep_preprod_sha(project_dir, "story_bible.json", raw_bible, nb)
+            report["strict_face"] = "enabled"
+        return report
+
+    if not write:
+        return run()
+    with film_ledger_lock(project_dir):
+        return run()
 
 
 def strict_face(bible: Optional[Mapping[str, Any]], cli_value: Optional[bool] = None) -> bool:
-    """T2: strict face is the default for lead video shots. An explicit CLI value wins; else the film's opt-out
-    ``story_bible.json`` ``{"face_gate": {"strict": false}}``; else True."""
+    """T2 strict face for lead video shots. An explicit CLI value wins; else the film's ``story_bible.json``
+    ``face_gate.strict`` (a ``face_gate`` block without a boolean ``strict`` means strict). A bible without a
+    ``face_gate`` block is a legacy film: not strict (WARN) until ``framing-gate --apply`` writes
+    ``face_gate.strict: true``, so films mid-production do not hard-block on a default they never opted into."""
     if isinstance(cli_value, bool):
         return cli_value
     fg = (bible or {}).get("face_gate") if isinstance(bible, Mapping) else None
-    if isinstance(fg, Mapping) and isinstance(fg.get("strict"), bool):
-        return bool(fg["strict"])
-    return True
+    if isinstance(fg, Mapping):
+        return bool(fg["strict"]) if isinstance(fg.get("strict"), bool) else True
+    return False
 
 
 def format_finding(f: Mapping[str, Any]) -> str:
