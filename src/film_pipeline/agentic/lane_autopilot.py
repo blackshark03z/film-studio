@@ -25,8 +25,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 from film_pipeline.agentic import lane_ledger
 from film_pipeline.agentic import lane_runner as LR
 from film_pipeline.agentic.causal_repair import CausalRepairRouter
+from muse_studio.core import take_chaining
 
 SCHEMA = 2
+STATE_REV = 2   # 2: video items carry done_no_ev (F2); an older state with processed rows is not resumed
 SIGNED = "agent:autopilot (delegated by owner-khoikk03, OWNER_POLICY.md)"
 GIB = 1024 ** 3
 AP_KEYS = ("stills", "video", "needs", "wave_size", "max_attempts_per_shot", "max_sends", "max_rounds",
@@ -231,6 +233,7 @@ class Ctx:
         self.router = CausalRepairRouter(max_attempts=self.max_attempts)
         self.floor = float(os.environ.get("AFP_MIN_FREE_GB") or 5.0)
         self._manifest: Optional[Dict[str, Any]] = None
+        self._defer = 0   # F1: >0 while on_row builds one atomic state commit
 
     # -- bookkeeping --
     @property
@@ -247,7 +250,9 @@ class Ctx:
     def iso(self) -> str:
         return datetime.fromtimestamp(self.now(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def save(self) -> None:
+    def save(self, force: bool = False) -> None:
+        if getattr(self, "_defer", 0) and not force:
+            return   # F1: on_row saves once, after processed + pending + fed_waves are all in place
         _write_json(self.D / "autopilot_state.json", self.st)
 
     def sleep(self, secs: float) -> None:
@@ -278,13 +283,14 @@ class Ctx:
     def _approvals(self) -> Path:
         return self.D / "approvals.jsonl"
 
-    def _jsonl(self, name: str, row: Dict[str, Any]) -> None:
+    def _jsonl(self, name: str, row: Dict[str, Any]) -> bool:
         try:
             self.D.mkdir(parents=True, exist_ok=True)
             with open(self.D / name, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
         except OSError:
-            pass
+            return False
+        return True
 
     def manifest_shot(self, sid: str) -> Dict[str, Any]:
         if self._manifest is None:
@@ -334,14 +340,20 @@ class Ctx:
     def on_row(self, wid: str, row: Mapping[str, Any]) -> Tuple[List[Any], str]:
         """The feed body (R1/R7): process the wave, validate + persist the follow-ups BEFORE returning them."""
         with self.lock:
-            new, stop = self.process_wave(wid, row, True)
             waves: List[Any] = []
+            self._defer += 1
+            try:
+                new, stop = self.process_wave(wid, row, True)
+                if new:
+                    waves = LR.load_plan({**self.base, "waves": new, "logs_dir": str(self.D)})["waves"]
+                    self.st["fed_waves"].extend(new)
+            finally:
+                self._defer -= 1
+            # F1: ONE commit holds the processed row, the follow-ups' pending/wmeta/sends AND their wave definitions;
+            # the plan file is derived from it (run_current rewrites it from the state before any replay).
+            self.save()
             if new:
-                cur = self.st["current"]
-                waves = LR.load_plan({**self.base, "waves": new, "logs_dir": str(self.D)})["waves"]
-                self.st["fed_waves"].extend(new)
-                self._write_plan(cur)
-                self.save()
+                self._write_plan(self.st["current"])
             return waves, stop
 
     def feed(self, w: Any, state: str, detail: Dict[str, Any]) -> Tuple[List[Any], str]:   # the runner callback
@@ -373,11 +385,18 @@ class Ctx:
         ids = [i for i in meta["ids"] if i in amb] or list(meta["ids"])
         jd, now = str(row.get("job_dir") or ""), self.now()
         for i in ids:
-            self.st["held"][i] = {"since": now, "job_dir": jd, "next_try": now + self.cfg["reconcile_settle_s"],
-                                  "wave": wid, "tries": 0, "kind": meta["kind"]}
+            self._hold(jd, i, wid, meta["kind"], now)
         if not jd:
             self.stop("STOP_HELD", f"held with no job dir known: {','.join(ids)}", ids)
         return set(ids)
+
+    def _hold(self, jd: str, sid: str, wid: str, kind: str, now: float) -> None:
+        """F4: one held entry per (job, shot): two variant takes of one shot held in two jobs keep both pointers."""
+        self.st["held"][f"{jd}|{sid}"] = {"since": now, "job_dir": jd, "sid": sid, "wave": wid, "tries": 0, "kind": kind,
+                                          "next_try": now + self.cfg["reconcile_settle_s"]}
+
+    def _held_ids(self) -> Set[str]:
+        return {str(h.get("sid") or k) for k, h in self.st["held"].items()}
 
     def _breaker(self, row: Mapping[str, Any]) -> None:
         if not row.get("job_dir"):
@@ -403,7 +422,11 @@ class Ctx:
                 self.stills[i]["pending"].remove(wid)
         if not jd:
             for i in ids:
-                self._unsent("stills", i, row)
+                if row.get("state") == "DONE":   # F2: it ran; never refund or resend on missing evidence
+                    if self.stills[i]["status"] == "PENDING":
+                        self.set_status("stills", i, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+                else:
+                    self._unsent("stills", i, row)
             return
         self.st["jobs"][jd] = {"wave": wid, "slots": ids}
         held = self._detect_held(wid, row, meta)
@@ -437,13 +460,15 @@ class Ctx:
             self.set_status("stills", ident, "FLAGGED", code or f"PROMOTE_RC_{rc}")
             return
         sha = _sha256(Path(path))
+        seen = {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
+        if (ident, sha) not in seen and not self._jsonl(
+                "approvals.jsonl", {"at": self.iso(), "kind": "still", "id": ident, "take": path, "sha256": sha,
+                                    "kf_verdict": dict(krow), "signed": SIGNED}):
+            self.set_status("stills", ident, "FLAGGED", "APPROVAL_NOT_RECORDED")   # F5: no signature, no PASS
+            return
         it.update(promoted=path, redo=False, correction="")
         self.set_status("stills", ident, "PASS", "")
         self.st["metrics"]["still_pass_at"][ident] = self.now()
-        seen = {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
-        if (ident, sha) not in seen:
-            self._jsonl("approvals.jsonl", {"at": self.iso(), "kind": "still", "id": ident, "take": path, "sha256": sha,
-                                            "kf_verdict": dict(krow), "signed": SIGNED})
         for sid, need in self.cfg["needs"].items():
             sh = self.video.get(sid)
             if sh and ident in need and sh["status"] == "PENDING" and all(self.stills[n]["status"] == "PASS" for n in need) \
@@ -483,6 +508,8 @@ class Ctx:
                 it["pending"].remove(wid)
             it["sent_any"] = it["sent_any"] or bool(jd)
             it["reg_any"] = it["reg_any"] or sid in reg or (bool(jd) and not children)
+            if not jd and row.get("state") == "DONE":
+                it["done_no_ev"] = True   # F2: that wave ran, its result is unknown: never refund, retry or resend
         held = self._detect_held(wid, row, meta)
         if jd:
             self.st["jobs"][jd] = {"wave": wid, "slots": ids}
@@ -493,12 +520,22 @@ class Ctx:
             it = self.video[sid]
             if sid in held or it["status"] != "PENDING" or it["pending"]:
                 continue   # held / settled / a sibling (variant) wave still in flight: its verdict decides
-            if not it["sent_any"]:
+            no_ev = bool(it.get("done_no_ev"))
+            if not it["sent_any"] and (no_ev or row.get("state") == "DONE"):   # F2: it ran; never refund or resend
+                self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+            elif not it["sent_any"]:
                 self._unsent("video", sid, row)
             elif not it["reg_any"]:
-                self._retry_or_cap("video", sid, "NOT_REGISTERED")
+                if no_ev:
+                    self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+                else:
+                    self._retry_or_cap("video", sid, "NOT_REGISTERED")
             else:
-                self._apply_video(sid, *shot_verdict(report, sid), meta=meta, row=row)
+                status, reason, lines = shot_verdict(report, sid)
+                if no_ev and status != "PASS":   # a sibling's take passed = settled; anything else would resend
+                    self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+                else:
+                    self._apply_video(sid, status, reason, lines, meta=meta, row=row)
 
     def _apply_video(self, sid: str, status: str, reason: str, lines: List[str], *, meta: Mapping[str, Any],
                      row: Mapping[str, Any]) -> None:
@@ -508,11 +545,9 @@ class Ctx:
             self.set_status("video", sid, "PASS", "")
             return
         if reason == "LANE_CUSTODY_AMBIGUOUS":
-            now = self.now()
-            self.st["held"][sid] = {"since": now, "job_dir": str(row.get("job_dir") or ""),
-                                    "next_try": now + self.cfg["reconcile_settle_s"], "wave": meta.get("wave", ""),
-                                    "tries": 0, "kind": "video"}
-            if not self.st["held"][sid]["job_dir"]:
+            jd = str(row.get("job_dir") or "")
+            self._hold(jd, sid, str(meta.get("wave", "")), "video", self.now())
+            if not jd:
                 self.stop("STOP_HELD", f"{sid} is LANE_CUSTODY_AMBIGUOUS and no job dir is known", [sid])
         elif reason in MISSING_REASONS:
             self._retry_or_cap("video", sid, reason)
@@ -573,14 +608,18 @@ class Ctx:
 
     def pick(self, single: bool = False, both: bool = False) -> Tuple[List[str], List[str]]:
         """(stills, video) ready to send now: not in flight, not held. Round mode: stills first, else video."""
-        held = self.st["held"]
+        held = self._held_ids()
         for i, it in self.stills.items():   # a still PENDING at its cap can never be sent again
             if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts:
                 self.set_status("stills", i, "CAPPED", "KF_CHECK_UNRESOLVED")
         s = [i for i, it in self.stills.items() if it["status"] == "PENDING" and not it["pending"] and i not in held]
         v: List[str] = []
+        deps = self._chain_deps() if self._chain_on() else {}
         for sid, it in self.video.items():
             if it["status"] != "PENDING" or it["pending"] or sid in held:
+                continue
+            if it.get("done_no_ev"):
+                self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
                 continue
             need = self.cfg["needs"].get(sid, [])
             bad = [n for n in need if self.stills[n]["status"] in ("FLAGGED", "CAPPED")]
@@ -588,13 +627,69 @@ class Ctx:
                 self.set_status("video", sid, "FLAGGED", f"STILL_{self.stills[bad[0]]['status']}:{bad[0]}")
             elif it["attempts"] >= self.max_attempts:
                 self.set_status("video", sid, "CAPPED", it["reason"] or "ATTEMPTS")
-            elif all(self.stills[n]["status"] == "PASS" for n in need):
+            elif all(self.stills[n]["status"] == "PASS" for n in need) and not self._chain_wait(sid, deps):
                 v.append(sid)
         if single:
             return ([], v[:1]) if v else (s[:1], [])
         if both:
             return s, v
         return (s, []) if s else ([], v)
+
+    # -- take chaining (WP-S3; story_bible world_rules.take_chaining_v1, missing/false = OFF: nothing here runs) --
+    def _chain_on(self) -> bool:
+        return take_chaining.enabled(_read_json(self.muse / "story_bible.json", {}) or {})
+
+    def _chain_deps(self) -> Dict[str, Optional[str]]:
+        """{shot: predecessor} from the manifest as it is now (never the cached copy: refresh rewrites it)."""
+        doc = _read_json(self.muse / "shots_manifest.json", {})
+        shots = doc.get("shots") if isinstance(doc, dict) else doc
+        shots = [x for x in (shots or []) if isinstance(x, dict) and x.get("shot_id")]
+        return take_chaining.chain_dependencies(shots) if shots else {}
+
+    def _chain_wait(self, sid: str, deps: Mapping[str, Optional[str]]) -> str:
+        """The predecessor a chained shot still waits for, or "" when it may go: predecessor PASS (its last frame becomes
+        the chain ref), FLAGGED/CAPPED (released: sent unchained) or not in this run (refresh decides). Unchained = ""."""
+        p = deps.get(sid)
+        pit = self.video.get(str(p)) if p else None
+        return str(p) if pit is not None and pit["status"] not in ("PASS", "FLAGGED", "CAPPED") else ""
+
+    def _chain_refresh(self, videos: List[str]) -> List[str]:
+        """Apply the chain refs before the video waves are built. A chained shot whose predecessor PASSed in this run but
+        got no ref (no accepted take seen, frame extraction failed) is flagged, never sent without its ref."""
+        deps = self._chain_deps()
+        chained = [x for x in videos if deps.get(x)]
+        if not chained:
+            return videos
+        res: Dict[str, Any] = {}
+        for _ in range(2):   # MANIFEST_CHANGED = another writer between read and lock: one more try
+            try:
+                res = take_chaining.refresh(self.muse) or {}
+            except Exception as exc:   # noqa: BLE001
+                res = {"error": f"{type(exc).__name__}: {exc}"[:200]}
+            if not res.get("error"):
+                break
+        self._manifest = None
+        self._jsonl("chain.jsonl", {"at": self.iso(), "round": self.st["round"], "videos": list(videos),
+                                    "chained": chained, "refresh": res})
+        if res.get("error"):
+            self.stop("STOP_CHAIN_REFRESH", f"take_chaining.refresh: {res['error']}", chained)
+            return []
+        waiting = set(res.get("waiting") or [])
+        doc = _read_json(self.muse / "shots_manifest.json", {})   # the manifest as refresh left it
+        blocks = {str(s.get("shot_id")): s.get("chain") for s in ((doc.get("shots") if isinstance(doc, dict) else doc) or [])
+                  if isinstance(s, dict)}
+        out: List[str] = []
+        for x in videos:
+            p = deps.get(x)
+            b = blocks.get(x)
+            # still CHAIN after refresh but no applied ref (waiting, or skipped e.g. skipped_take_sent): never send it
+            # unchained after its predecessor PASSed; a refresh demotion to NONE is S3's own decision and is sent
+            no_ref = x in waiting or not isinstance(b, dict) or (b.get("decision") == "CHAIN" and not b.get("applied"))
+            if p and no_ref and (self.video.get(str(p)) or {}).get("status") == "PASS":
+                self.set_status("video", x, "FLAGGED", f"CHAIN_REF_NOT_APPLIED: {p}")
+            else:
+                out.append(x)
+        return out
 
     def _ledger_attempts(self) -> Tuple[List[Dict[str, Any]], str]:
         """(attempts with their identity merged in, "") or ([], why) when the ledger is unreadable."""
@@ -623,7 +718,11 @@ class Ctx:
             dest.parent.mkdir(parents=True, exist_ok=True)
             os.replace(tgt, dest)
             it["moved_from"], it["moved_to"] = str(tgt), str(dest)
-        self.save()
+        d, self._defer = getattr(self, "_defer", 0), 0   # the file moved: record it now (no pending is set yet)
+        try:
+            self.save()
+        finally:
+            self._defer = d
 
     def _variant_ok(self, sid: str) -> bool:
         gen = self.manifest_shot(sid).get("generability")
@@ -649,6 +748,13 @@ class Ctx:
             if blocked:
                 self.stop("STOP_HELD", f"the film ledger holds {','.join(blocked)} (blocking attempt); not held by this run", blocked)
                 return [], "AUTOPILOT_STOP: STOP_HELD"
+            if self._chain_on():
+                videos = self._chain_refresh(videos)
+                if st["stop"]:
+                    return [], "AUTOPILOT_STOP: " + st["stop"]
+                if not (stills or videos):
+                    self.save()
+                    return [], ""   # every picked shot was flagged: the next pick re-evaluates
         variants: List[str] = []
         if cfg["variants"]:
             room = cfg["variant_daily_cap"] - self._variants_today(attempts)
@@ -808,14 +914,13 @@ class Ctx:
 
     def _junction_in(self, path: Path, root: Path) -> bool:
         try:
-            rel = path.relative_to(root)
+            path.relative_to(root)
         except ValueError:
             return True
-        cur = root
-        if self._reparse(cur):
-            return True
-        for part in rel.parts:
-            cur = cur / part
+        # F6: the path and EVERY ancestor up to the drive (a junction above the project root redirects the delete too)
+        for cur in (path, *path.parents):
+            if cur == Path(cur.anchor):
+                break
             if self._reparse(cur):
                 return True
         return False
@@ -986,10 +1091,11 @@ class Ctx:
     def reconcile_held(self) -> None:
         st, cfg = self.st, self.cfg
         by_job: Dict[str, List[str]] = {}
-        for sid, h in st["held"].items():
-            by_job.setdefault(h["job_dir"], []).append(sid)
-        for jd, sids in by_job.items():
-            h = st["held"][sids[0]]
+        for key, h in st["held"].items():
+            by_job.setdefault(h["job_dir"], []).append(key)
+        for jd, keys in by_job.items():
+            h = st["held"][keys[0]]
+            sids = [str(st["held"][k].get("sid") or k) for k in keys]
             now = self.now()
             if now < h["next_try"]:
                 continue
@@ -1016,15 +1122,67 @@ class Ctx:
             if not ok and why == "UNSETTLED":   # committed but the broker settlement is missing: the idempotent intake
                 self._lane(self._intake_argv(jd))
                 ok, why = self.custody_clear(jd, info)
-            for sid in sids:
-                st["held"][sid]["tries"] += 1
-                st["held"][sid]["next_try"] = now + cfg["reconcile_settle_s"]
+            for k in keys:
+                st["held"][k]["tries"] += 1
+                st["held"][k]["next_try"] = now + cfg["reconcile_settle_s"]
                 if rc1 == 3 and not aged and send is not None:   # discovery ran before send + 2 h: run it once more after
-                    st["held"][sid]["next_try"] = max(st["held"][sid]["next_try"], send + NO_RESULT_MIN_AGE_S + 1)
+                    st["held"][k]["next_try"] = max(st["held"][k]["next_try"], send + NO_RESULT_MIN_AGE_S + 1)
             if ok:
-                for sid in sids:
-                    st["held"].pop(sid, None)
+                for k in keys:
+                    hk = st["held"].pop(k)
+                    self._consume_reconciled(jd, {**hk, "sid": str(hk.get("sid") or k)})
         self.save()
+
+    def _children_states(self, jd: str) -> List[Tuple[str, str]]:
+        """(shot_id, child state) of a job from the jobs DB (read-only); [] = unknown (injected reasons, no DB)."""
+        if self._job_children is not None:
+            return []
+        import sqlite3
+        try:
+            from film_pipeline.agentic import lane_jobs
+            con = sqlite3.connect(f"file:{Path(self.cfg['jobs_db'] or lane_jobs.default_jobs_db()).as_posix()}?mode=ro", uri=True)
+            try:
+                return [(str(r[0]), str(r[1])) for r in con.execute(
+                    "SELECT c.shot_id, c.state FROM children c JOIN jobs j ON j.job_key = c.job_key WHERE j.job_dir = ?",
+                    (jd,))]
+            finally:
+                con.close()
+        except Exception:   # noqa: BLE001
+            return []
+
+    def _consume_reconciled(self, jd: str, h: Mapping[str, Any]) -> None:
+        """F3: custody cleared. Read the reconciled result (kf-check / qc verdict) BEFORE the item may be picked again:
+        a verdict settles it; no verdict with the take registered (or its state unknown) is flagged, never resent; only a
+        take known NOT registered goes back to retry."""
+        sid, kind = str(h.get("sid") or ""), str(h.get("kind") or "video")
+        items = self.stills if kind == "stills" else self.video
+        it = items.get(sid)
+        if it is None or it["status"] != "PENDING" or it["pending"] or sid in self._held_ids():
+            return   # settled, a sibling wave in flight, or another job of the shot still held: that one decides
+        mine = [s for x, s in self._children_states(jd) if x == sid]
+        known_unregistered = bool(mine) and not any(s in REGISTERED for s in mine)
+        if kind == "stills":
+            kf = _read_json(self.film_root / "takes" / "jobs" / jd / "kf_check.json", None)
+            res = [r for r in ((kf or {}).get("results") or []) if isinstance(r, dict)] if isinstance(kf, dict) else []
+            passes = [r for r in res if (r.get("shot_id") or r.get("slot_id")) == sid
+                      and str(r.get("verdict") or "").upper() == "PASS"]
+            if passes:
+                self._promote(sid, passes[-1])
+            elif known_unregistered:
+                self._retry_or_cap("stills", sid, "RECONCILED_NOT_REGISTERED")
+            else:
+                self.set_status("stills", sid, "FLAGGED", "RECONCILED_NO_VERDICT")
+            return
+        status, reason, lines = shot_verdict(_read_json(self.muse / "qc_audit_report.json", {}), sid)
+        if it.get("done_no_ev") and status != "PASS":   # F2: another wave of the shot ran with no evidence
+            self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+        elif status == "PASS" or reason not in ("MISSING", "LANE_CUSTODY_AMBIGUOUS"):
+            meta = {**(self.st["wmeta"].get(str(h.get("wave") or "")) or {}), "wave": h.get("wave", "")}
+            self._apply_video(sid, status, reason, lines, meta=meta, row={"job_dir": jd})
+        elif known_unregistered:
+            self._retry_or_cap("video", sid, "RECONCILED_NOT_REGISTERED")
+        else:
+            self.set_status("video", sid, "FLAGGED", "RECONCILED_NO_VERDICT")
 
     # -- quota / probes --
     def _stale_probe(self) -> None:
@@ -1059,7 +1217,7 @@ class Ctx:
         sent = 0
         for wid in plan_ids:
             row = rows.get(wid) or {"state": "NOT_RUN", "reason": "never reached the runner"}
-            if row.get("job_dir"):
+            if row.get("job_dir") or row.get("state") == "DONE":   # F2: a DONE wave was sent, evidence or not
                 sent += len(row.get("children") or []) or len((st["wmeta"].get(wid) or {}).get("ids") or [])
             self.process_wave(wid, row, False)
         st["sends"] = max(cur["sends_before"], st["sends"] - cur["budgeted"] + sent)
@@ -1164,6 +1322,7 @@ class Ctx:
         st = self.st
         cur = st["current"]
         plan_path = Path(cur["plan"])
+        self._write_plan(cur)   # F1: the plan always matches the committed state (initial + fed waves)
         if self.cfg["streaming"]:
             rs = _read_json(plan_path.parent / "runner_state.json", {}) or {}
             for w in [x["wave_id"] for x in list(cur["initial"]) + list(st["fed_waves"])]:   # R1 replay
@@ -1193,7 +1352,9 @@ class Ctx:
         again = False
         for s in regressed:
             it = self.video[s]
-            if st["final_loops"] < 1 and st["round"] < self.cfg["max_rounds"] and it["attempts"] < self.max_attempts:
+            if it.get("done_no_ev"):   # F2: a resend could double a take whose result is still unknown
+                self.set_status("video", s, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+            elif st["final_loops"] < 1 and st["round"] < self.cfg["max_rounds"] and it["attempts"] < self.max_attempts:
                 it.update(status="PENDING", reason="FINAL_AUDIT_REJECT", rejected=True)
                 again = True
             else:
@@ -1243,8 +1404,10 @@ class Ctx:
                 return
             before = st["sends"]
             waves, rstop = self.build(s, v, trim=cfg["streaming"])
-            if st["stop"] or not waves:
+            if st["stop"]:
                 return
+            if not waves:
+                continue
             st["_cost"] = st["sends"] - before
             self.start_round(waves, "+".join(k for k, ids in (("stills", s), ("video", v)) if ids))
             st["current"]["sends_before"] = before
@@ -1265,7 +1428,7 @@ def _new_state(run_id: str, cfg: Mapping[str, Any]) -> Dict[str, Any]:
             "breaker": {"dead": 0, "open": False, "probes": 0, "next_probe_at": 0, "opened_at": 0, "attn": False},
             "quota": {"waits": 0, "wait_s": 0, "probe": False, "attn": False},
             "held": {}, "jobs": {}, "disk": {"waited_s": 0, "attn": False}, "reprobe_retry": 0, "final_audit": None,
-            "final_loops": 0, "variants_sent_today": {"day": "", "n": 0},
+            "final_loops": 0, "variants_sent_today": {"day": "", "n": 0}, "state_rev": STATE_REV,
             "metrics": {"done_at": {}, "queued_at": {}, "still_pass_at": {}, "still_to_video_s": [], "variant_slots": 0}}
 
 
@@ -1347,15 +1510,26 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
     D = Path(D)
     D.mkdir(parents=True, exist_ok=True)
     st = _read_json(D / "autopilot_state.json", None)
+    predates = False
     if not isinstance(st, dict) or st.get("schema") != SCHEMA:
         st = _new_state(rid, cfg)
     else:
+        predates = int(st.get("state_rev") or 0) < STATE_REV and bool(st.get("processed"))
         fresh = _new_state(rid, cfg)
         for kind in ("stills", "video"):
             for i, it in fresh[kind].items():
                 st[kind].setdefault(i, it)
         for k, v in fresh.items():
             st.setdefault(k, v)
+        if predates:
+            st["state_rev"] = 0   # stays refused on every rerun until a person moves the state aside
+        for k, h in list(st["held"].items()):   # F3: migrate holds saved before F4 (key = shot id, no sid/kind)
+            if isinstance(h, dict) and not h.get("sid"):
+                h["sid"] = k
+                h.setdefault("kind", "stills" if k in st["stills"] and k not in st["video"] else "video")
+                h.setdefault("job_dir", "")
+                h.setdefault("tries", 0)
+                h.setdefault("next_try", 0.0)
     if free_bytes is None:
         def free_bytes(p: Path) -> int:   # noqa: F811 - the nearest existing ancestor holds the drive
             q = Path(p)
@@ -1370,7 +1544,11 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
               free_bytes=free_bytes, custody_check=custody_check, probe_age=probe_age, reprobe=reprobe,
               job_children=job_children)
     ctx.save()
-    ctx.run()
+    if predates:   # F2a: never resume it (a refunded DONE wave could be resent); a person decides
+        ctx.stop("STATE_PREDATES_F2", "autopilot_state.json was written before the done_no_ev marker; "
+                 "check every processed video wave for a DONE row without job evidence, then move the state aside")
+    else:
+        ctx.run()
     # DONE gate: every item PASS, a clean full audit, clear custody everywhere, nothing held, no stop
     items = {"stills": {i: it["status"] for i, it in st["stills"].items()},
              "video": {s: it["status"] for s, it in st["video"].items()}}
@@ -1384,9 +1562,12 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
     all_pass = all(v == "PASS" for k in items.values() for v in k.values())
     audit_ok = (fa.get("rc") == 0 and not fa.get("scoped") and not fa.get("regressed")) or not st["video"] \
         or not any(v == "PASS" for v in items["video"].values())
-    code = st["stop"] or ("DONE" if all_pass and audit_ok and not not_clear and not st["held"] else "")
+    signed = {r.get("id") for r in ctx._approval_rows() if r.get("kind") == "still"}
+    unsigned = sorted(i for i, v in items["stills"].items() if v == "PASS" and i not in signed)   # F5
+    code = st["stop"] or ("DONE" if all_pass and audit_ok and not not_clear and not st["held"] and not unsigned else "")
     if not code:
-        code = "CUSTODY_OPEN" if not_clear or st["held"] else ("FINAL_AUDIT_FAILED" if all_pass else "ITEMS_FLAGGED")
+        code = "CUSTODY_OPEN" if not_clear or st["held"] else ("APPROVAL_MISSING" if unsigned else (
+            "FINAL_AUDIT_FAILED" if all_pass else "ITEMS_FLAGGED"))
         ctx.attention(code, [i for k in items.values() for i, v in k.items() if v != "PASS"] or not_clear,
                       "not every item is PASS with a clean audit and clear custody; see autopilot_state.json")
     elif code == "DONE":
@@ -1394,6 +1575,6 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
     ctx.save()
     out = {"ok": code == "DONE", "code": code, "run_id": rid, "state_path": str(D / "autopilot_state.json"),
            "rounds": st["round"], "sends": st["sends"], "items": items, "final_audit_rc": fa.get("rc"),
-           "final_audit": fa or None, "held": sorted(st["held"]), "custody_open": not_clear,
+           "final_audit": fa or None, "held": sorted(ctx._held_ids()), "custody_open": not_clear,
            "stop_reason": st.get("stop_reason", ""), "attention": str(ctx.attn_path)}
     return out, 0 if code == "DONE" else 1

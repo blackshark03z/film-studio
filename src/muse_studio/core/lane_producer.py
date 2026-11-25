@@ -949,11 +949,14 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         old_rec = old.get("reclassified") if isinstance(old.get("reclassified"), dict) else None
         if json.loads(json.dumps(new)) == {k: v for k, v in old.items() if k != "reclassified"}:
             # same classification; a job reclassified before the citation existed gets it now (interim review R3)
-            if not (old_rec is not None and cite and any(old_rec.get(k) != v for k, v in cite.items())):
+            # never REPLACE an existing citation (interim R3a): a zip whose sha256 no longer matches stays a mismatch
+            if not (old_rec is not None and cite and "result_zip_sha256" not in old_rec):
                 return {"changed": False, "batch_id": batch_id, "prev": None, "before": before, "after": after}
             new["reclassified"] = {**old_rec, **cite, "cited_at": at}
-        else:
-            new["reclassified"] = {"at": at, "from_status": old.get("status"), **cite}
+        else:   # never REPLACE an existing citation here either (R3a): a changed zip stays a sha256 mismatch
+            keep = {k: old_rec[k] for k in ("result_zip", "result_zip_sha256") if k in old_rec} \
+                if old_rec is not None and "result_zip_sha256" in old_rec else cite
+            new["reclassified"] = {"at": at, "from_status": old.get("status"), **keep}
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now if now is not None else time.time()))
         prev = job_dir / f"lane_result.prev-{stamp}.json"
         n = 1

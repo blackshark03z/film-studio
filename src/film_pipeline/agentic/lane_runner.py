@@ -98,6 +98,8 @@ class Wave:
     excluded: set = field(default_factory=set)
     detail: Dict[str, Any] = field(default_factory=dict)
     resend_of: str = ""      # the first wave of a keyframe-resend chain ("" for a planned wave)
+    cap_wait_acct: str = ""  # interim R2a: the account that sits out a transient cap refusal of this wave ...
+    cap_wait_until: float = 0.0   # ... and the clock time before which no OTHER account may take the wave
     resend_round: int = 0    # 0 for a planned wave, n for the nth automatic keyframe resend
     backoff_s: float = 0.0   # D14: an outage resend waits this long (once) before its first attempt
 
@@ -496,6 +498,8 @@ class LaneRunner:
     def _ready(self, w: Wave, acct: str) -> bool:
         if w.state != "PENDING" or acct not in self._live_for(w):
             return False
+        if w.cap_wait_acct and acct != w.cap_wait_acct and self.clock() < w.cap_wait_until:
+            return False   # R2a: the cap backoff belongs to the wave, not only to the refused worker
         want = ("DONE",) if self.plan["dep_policy"] == "done" else ("DONE", "FAILED")
         return all(self.waves[d].state in want for d in w.after)
 
@@ -659,12 +663,13 @@ class LaneRunner:
                 self.waves[n.wave_id] = n
                 self.order.insert(pos, n.wave_id)
                 pos += 1
-            self._sweep()   # a stop already set settles the new waves at once
+            if stop and not self.stop_event.is_set():   # F7: set under cond before any worker wakes to take a wave
+                self.stop_reason = stop
+                self.stop_event.set()
+            self._sweep()   # a stop settles the new waves at once
             self._feeding.discard(wid)
             self.cond.notify_all()
         self._save_state()
-        if stop:
-            self._stop(stop)
 
     def _requeue(self, w: Wave, exclude: bool = False) -> None:
         with self.cond:
@@ -868,7 +873,11 @@ class LaneRunner:
                 if w.state == "PENDING" and fp and fp == wave_fingerprint(w) \
                         and done_before.get(wid, {}).get("state") == "DONE":
                     w.state = "DONE"
-                    w.detail.update(resumed=True, reason="finished by the previous run (same fingerprint)")
+                    # F2: keep the previous run's evidence (job_dir, children, intake code ...): a caller must not
+                    # read a resumed DONE wave as "nothing was sent"
+                    prev = {k: v for k, v in done_before[wid].items()
+                            if k not in ("state", "account", "attempts", "resumed", "reason")}
+                    w.detail.update(prev, resumed=True, reason="finished by the previous run (same fingerprint)")
                     report["waves_skipped"].append(wid)
         if entries:
             self._timing("lane_resume", self.t_start, self.clock(), "HELD" if report["held"] else "OK",
@@ -891,7 +900,8 @@ class LaneRunner:
         if not fp or fp != wave_fingerprint(w):
             return   # no record of this wave, or the plan changed since: do not credit it
         w.state = "DONE"
-        w.detail.update(resumed=True, job_dir=entry.get("jd"), reason="settled at start-up from the custody journal")
+        w.detail.update(resumed=True, job_dir=entry.get("jd"), reason="settled at start-up from the custody journal",
+                        children=[(c.get("slot_id"), c.get("state")) for c in kids])
         report["waves_skipped"].append(wid)
 
     # ---- disk headroom (D21) -------------------------------------------------------------------------------------
@@ -1611,7 +1621,10 @@ class LaneRunner:
             return "done"
         if code in BUDGET_CAP_CODES and w.attempts < self.plan["max_wave_attempts"]:
             with self.cond:   # a sibling wave of this run still holds a reservation: its settle may return capacity
-                sibling = any(o is not w and o.state == "RUNNING" for o in self.waves.values())
+                # R2b: a SUBMITTED sibling (async collect) still holds its reservation too
+                sibling = any(o is not w and o.state in ("RUNNING", "SUBMITTED") for o in self.waves.values())
+                if sibling:
+                    w.cap_wait_acct, w.cap_wait_until = acct, self.clock() + self.plan["backoff_s"]
             if sibling:
                 self._requeue(w)
                 return f"wait:{self.plan['backoff_s']:.0f}"
