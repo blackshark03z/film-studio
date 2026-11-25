@@ -337,7 +337,7 @@ def _lane(args: argparse.Namespace) -> int:
                                 reconcile_late_result=args.reconcile_late_result,
                                 reconcile_request_held=args.reconcile_request_held,
                                 reconcile_no_result=args.reconcile_no_result,
-                                qc_scope=args.qc_scope)
+                                qc_scope=args.qc_scope, defer_muse_steps=args.defer_muse_steps)
         else:
             job = store.find_job(args.job)
             out = {"ok": False, "code": "NOT_FOUND", "reason": f"no job {args.job!r}"} if job is None else {
@@ -859,6 +859,10 @@ def main(argv: list[str] | None = None) -> int:
     ln.add_argument("--no-muse-steps", action="store_true",
                     help="intake: do not run qc-audit / the UI projection (they stay PENDING and block 'ok' until a "
                          "later intake runs them)")
+    ln.add_argument("--defer-muse-steps", action="store_true",
+                    help="intake: everything as usual (halt publication, broker settle, kf_check) except qc-audit / "
+                         "the UI projection; a job that still owes them reports post.qc DEFERRED (RUNNER_ASYNC) and "
+                         "the lane runner (qc_async) runs the plain intake for them off the account path")
     ln.add_argument("--reconcile-prepared", action="store_true",
                     help="intake: audited release of a job sent before the lane consulted the broker (D2): registers "
                          "the exact RESULTs whose broker child is still PREPARING and settles them RECONCILE_RESULT; "

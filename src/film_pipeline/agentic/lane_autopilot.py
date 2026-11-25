@@ -10,7 +10,9 @@ the exact round plan that was running. Exit 0 = every item PASS + a clean final 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import math
 import os
 import re
 import shutil
@@ -35,8 +37,9 @@ GIB = 1024 ** 3
 AP_KEYS = ("stills", "video", "needs", "wave_size", "max_attempts_per_shot", "max_sends", "max_rounds",
            "stills_spec_args", "video_spec_args", "run_id", "streaming", "variants", "variant_daily_cap", "breaker_n",
            "probe_interval_s", "probe_interval_max_s", "max_probes", "quota_probe_s", "max_quota_wait_s", "cleanup",
-           "disk_margin_gb", "max_disk_wait_s", "reconcile_settle_s", "held_max_wait_s", "jobs_db", "broker_db")
-PLAN_OWN_KEYS = ("waves", "logs_dir", "resume", "qc_scope")
+           "disk_margin_gb", "max_disk_wait_s", "reconcile_settle_s", "held_max_wait_s", "jobs_db", "broker_db",
+           "pull", "retry_variants")
+PLAN_OWN_KEYS = ("waves", "logs_dir", "resume", "qc_scope", "qc_async", "spec_prune")
 # what every autopilot round plan forces (R2: no in-runner resend, no canary split; every resend is an autopilot attempt)
 FORCED = {"kf_resend_max": 0, "outage_resend_max": 0, "qc_resend_max": 0, "outage_canary": False}
 RESTAGE_ACTIONS = ("restage_clean_character_still", "regenerate_start_still", "restage_start_still")
@@ -244,8 +247,9 @@ def _parse_spec(raw: Any) -> Tuple[Dict[str, Any], str]:
         cfg["reconcile_settle_s"] = num("reconcile_settle_s", 300, 0)
         cfg["held_max_wait_s"] = num("held_max_wait_s", 9000, 0)
         cfg["stills_spec_args"], cfg["video_spec_args"] = args("stills_spec_args"), args("video_spec_args")
-        for key in ("streaming", "variants", "cleanup"):
-            v = raw.get(key, False)
+        for key, dflt in (("streaming", False), ("variants", False), ("cleanup", False),
+                          ("pull", True), ("retry_variants", True)):   # THROUGHPUT_WP1 item 5: pull / retry_variants
+            v = raw.get(key, dflt)
             if not isinstance(v, bool):
                 raise ValueError(f"{key} must be true or false")
             cfg[key] = v
@@ -265,7 +269,36 @@ def _parse_spec(raw: Any) -> Tuple[Dict[str, Any], str]:
 
 def _named_ids(reason: str, ids: Sequence[str]) -> Set[str]:
     """Wave ids a spec refusal names as ``<id>:`` (word-bounded, so ``S610:`` never matches ``S610__dp_x:``)."""
-    return {i for i in ids if re.search(r"(?<![\w])" + re.escape(str(i)) + r":", reason)}
+    return LR.named_ids(reason, ids)
+
+
+def pack_sizes(n: int, free: int, cap: int) -> List[int]:
+    """THROUGHPUT_WP1 item 5a: wave sizes for ``n`` ids over ``free`` accounts, at most ``cap`` per wave. As many waves
+    as free accounts (never more than ids, never fewer than ``ceil(n/cap)``), sizes balanced, none empty:
+    9 over 5 free, cap 6 -> [2, 2, 2, 2, 1] (not [6, 3] on two accounts while three idle)."""
+    if n <= 0:
+        return []
+    cap = max(1, int(cap))
+    k = max(min(max(int(free), 1), n), math.ceil(n / cap))
+    base, rem = divmod(n, k)
+    return [base + 1] * rem + [base] * (k - rem)
+
+
+def _chunks(ids: Sequence[str], sizes: Sequence[int]) -> List[List[str]]:
+    out, off = [], 0
+    for z in sizes:
+        out.append(list(ids[off:off + z]))
+        off += z
+    return out
+
+
+def _accepts(fn: Any, name: str) -> bool:
+    """``fn`` takes keyword ``name`` (or ``**kw``): a round runner without ``pull`` keeps push-mode follow-ups."""
+    try:
+        ps = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in ps or any(q.kind == q.VAR_KEYWORD for q in ps.values())
 
 class Ctx:
     """State + spec + paths + injected callables of one autopilot run (also the home of ``_process_wave``)."""
@@ -276,7 +309,8 @@ class Ctx:
                  clock: Callable[[], float], free_bytes: Callable[[Path], int],
                  custody_check: Optional[Callable[..., Any]], probe_age: Optional[Callable[[str], Optional[float]]],
                  reprobe: Optional[Callable[[str, str], str]],
-                 job_children: Optional[Callable[[str], List[Tuple[str, str]]]]) -> None:
+                 job_children: Optional[Callable[[str], List[Tuple[str, str]]]],
+                 free_check: Optional[Callable[[List[str]], List[str]]] = None) -> None:
         self.cfg, self.D, self.st = cfg, Path(run_dir), st
         self.base = {**base, **FORCED}
         self.film_root, self.muse = Path(base["film_root"]), Path(base["muse_film"])
@@ -292,6 +326,11 @@ class Ctx:
         self.floor = float(os.environ.get("AFP_MIN_FREE_GB") or 5.0)
         self._manifest: Optional[Dict[str, Any]] = None
         self._defer = 0   # F1: >0 while on_row builds one atomic state commit
+        # THROUGHPUT_WP1 item 5: pull mode (streaming + cfg pull + a round runner that takes ``pull``): a finished wave
+        # is only processed; the runner asks for follow-ups when an account is idle and they are packed over the free
+        # accounts. free_check(accounts) -> the ones the broker would lease now (read-only); None = all of them.
+        self.free_check = free_check
+        self.pull_mode = bool(cfg.get("streaming") and cfg.get("pull") and _accepts(run_round, "pull"))
 
     # -- bookkeeping --
     @property
@@ -366,7 +405,8 @@ class Ctx:
         return self.muse / item["design_target"] if item else None
 
     # -- the pure per-wave verdict (streaming feed and round end both call it) --
-    def process_wave(self, wid: str, row: Mapping[str, Any], streaming: bool) -> Tuple[List[Dict[str, Any]], str]:
+    def process_wave(self, wid: str, row: Mapping[str, Any], streaming: bool,
+                     build: bool = True) -> Tuple[List[Dict[str, Any]], str]:
         """Settle ONE runner summary row. Idempotent: a processed wave id is skipped. Returns (follow-up wave dicts,
         runner stop text); the follow-ups are only built when ``streaming``."""
         with self.lock:
@@ -389,7 +429,8 @@ class Ctx:
             stop = ""
             if streaming:
                 self._reeval_restage()
-                new, stop = self._followups()
+                if build:
+                    new, stop = self._followups()
                 if st["stop"] and not stop:
                     stop = "AUTOPILOT_STOP: " + st["stop"]
             self.save()
@@ -401,7 +442,7 @@ class Ctx:
             waves: List[Any] = []
             self._defer += 1
             try:
-                new, stop = self.process_wave(wid, row, True)
+                new, stop = self.process_wave(wid, row, True, build=not self.pull_mode)
                 if new:
                     waves = LR.load_plan({**self.base, "waves": new, "logs_dir": str(self.D)})["waves"]
                     self.st["fed_waves"].extend(new)
@@ -416,6 +457,43 @@ class Ctx:
 
     def feed(self, w: Any, state: str, detail: Dict[str, Any]) -> Tuple[List[Any], str]:   # the runner callback
         return self.on_row(w.wave_id, {"state": state, "account": w.account, **detail})
+
+    def free_count(self, accounts: Sequence[str]) -> int:
+        """How many of ``accounts`` the broker would lease now (read-only; an error counts them all). At least 1."""
+        accts = [str(a) for a in accounts if a]
+        if self.free_check is not None and accts:
+            try:
+                accts = [a for a in self.free_check(list(accts)) if a in accts]
+            except Exception:   # noqa: BLE001 - a broker read error must not stop the run: pack as if all were free
+                pass
+        return max(1, len(accts))
+
+    def on_pull(self, idle: List[str]) -> Tuple[List[Any], str]:
+        """The pull body (item 5b; runner callback when an account is idle): build follow-ups packed over the free idle
+        accounts, validate + persist them BEFORE returning them (F1, as on_row). No idle account: nothing is built (the
+        next finished wave frees one and pulls again)."""
+        with self.lock:
+            st = self.st
+            if st["stop"]:
+                return [], "AUTOPILOT_STOP: " + st["stop"]
+            if not idle:
+                return [], ""
+            waves: List[Any] = []
+            self._defer += 1
+            try:
+                self._reeval_restage()
+                new, stop = self._followups(free=self.free_count(idle))
+                if st["stop"] and not stop:
+                    stop = "AUTOPILOT_STOP: " + st["stop"]
+                if new:
+                    waves = LR.load_plan({**self.base, "waves": new, "logs_dir": str(self.D)})["waves"]
+                    st["fed_waves"].extend(new)
+            finally:
+                self._defer -= 1
+            self.save()
+            if new:
+                self._write_plan(st["current"])
+            return waves, stop
 
     # -- unsent / held / breaker --
     def _unsent(self, kind: str, ident: str, row: Mapping[str, Any], wave_ids: Sequence[str] = ()) -> None:
@@ -489,10 +567,18 @@ class Ctx:
 
     # -- stills --
     def _proc_stills(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
-        ids, jd = list(meta["ids"]), str(row.get("job_dir") or "")
-        for i in ids:
+        all_ids, jd = list(meta["ids"]), str(row.get("job_dir") or "")
+        for i in all_ids:
             if wid in self.stills[i]["pending"]:
                 self.stills[i]["pending"].remove(wid)
+        # item 5b: the runner re-ran the spec without the ids it refused; those were never sent (refund + FLAGGED as a
+        # whole-wave refusal did), the rest of the wave ran
+        dropped = [i for i in all_ids if i in set(row.get("spec_dropped") or [])]
+        for i in dropped:
+            if self.stills[i]["status"] == "PENDING":
+                self._unsent("stills", i, {"state": "FAILED", "reason": _spec_why(row)}, all_ids)
+        ids = [i for i in all_ids if i not in dropped]
+        meta = {**meta, "ids": ids}
         if not jd:
             for i in ids:
                 if row.get("state") == "DONE":   # F2: it ran; never refund or resend on missing evidence
@@ -528,8 +614,9 @@ class Ctx:
 
     def _promote(self, ident: str, krow: Mapping[str, Any]) -> None:
         it, path = self.stills[ident], str(krow.get("path") or "")
+        # a re-keyed still (requeue / restage) replaces its design image: the old one is archived, not a conflict
         rc, out = self.muse_cmd([self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "promote",
-                                 "--shot-id", ident, "--take", path])
+                                 "--shot-id", ident, "--take", path] + (["--replace"] if it.get("redo") else []))
         res = _json_out(out)
         code = str(res.get("code") or "")
         if code == "TAKE_REJECTED":
@@ -581,27 +668,41 @@ class Ctx:
 
     # -- video --
     def _proc_video(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
-        ids, jd = list(meta["ids"]), str(row.get("job_dir") or "")
+        all_ids, jd = list(meta["ids"]), str(row.get("job_dir") or "")
         children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
         reg = {str(c[0]) for c in children if c[1] in REGISTERED}
+        dropped = {i for i in all_ids if i in set(row.get("spec_dropped") or [])}   # item 5b: never sent by this wave
+        ids = [i for i in all_ids if i not in dropped]
+        for sid in dropped:
+            it = self.video[sid]
+            if wid in it["pending"]:
+                it["pending"].remove(wid)
+            it["spec_refused"] = _spec_why(row)
         for sid in ids:
             it = self.video[sid]
             if wid in it["pending"]:
                 it["pending"].remove(wid)
             it["sent_any"] = it["sent_any"] or bool(jd)
             it["reg_any"] = it["reg_any"] or sid in reg or (bool(jd) and not children)
+            if row.get("qc_unverified") and (sid in reg or (bool(jd) and not children)):
+                it["qc_unv_any"] = True   # Codex final H: kept per shot, a sibling variant's later row must not drop it
             if not jd and row.get("state") == "DONE":
                 it["done_no_ev"] = True   # F2: that wave ran, its result is unknown: never refund, retry or resend
-        held = self._detect_held(wid, row, meta)
+        meta = {**meta, "ids": ids}
+        held = self._detect_held(wid, row, meta) if ids else set()
         if jd:
             self.st["jobs"][jd] = {"wave": wid, "slots": ids}
             if not held:
                 self._breaker(row)
         report = _read_json(self.muse / "qc_audit_report.json", {}) if jd else {}
-        for sid in ids:
+        for sid in all_ids:
             it = self.video[sid]
             if sid in held or it["status"] != "PENDING" or it["pending"]:
                 continue   # held / settled / a sibling (variant) wave still in flight: its verdict decides
+            refused = it.pop("spec_refused", "")
+            if refused and not it["sent_any"] and not it.get("done_no_ev"):
+                self._unsent("video", sid, {"state": "FAILED", "reason": refused}, all_ids)   # item 5b: never sent
+                continue   # (a dropped shot whose sibling take was sent is decided from that take below)
             no_ev = bool(it.get("done_no_ev"))
             if not it["sent_any"] and (no_ev or row.get("state") == "DONE"):   # F2: it ran; never refund or resend
                 self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
@@ -612,6 +713,15 @@ class Ctx:
                     self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
                 else:
                     self._retry_or_cap("video", sid, "NOT_REGISTERED")
+            elif row.get("qc_unverified") or it.get("qc_unv_any"):
+                # THROUGHPUT_WP1 (Codex pre-1 H1): a registered take whose QC was never proven: never MISSING -> retry
+                # (a new send). Codex final H: also when that was a sibling variant's row; only a proven PASS in the
+                # report of a QC-verified row settles the shot otherwise.
+                status, reason, lines = (("", "", []) if row.get("qc_unverified") else shot_verdict(report, sid))
+                if status == "PASS":
+                    self._apply_video(sid, status, reason, lines, meta=meta, row=row)
+                else:
+                    self.set_status("video", sid, "FLAGGED", "QC_UNVERIFIED")
             else:
                 status, reason, lines = shot_verdict(report, sid)
                 if no_ev and status != "PASS":   # a sibling's take passed = settled; anything else would resend
@@ -654,6 +764,18 @@ class Ctx:
             return
         route = self.router.route_defects(sid, codes, failed_attempts=it["attempts"], max_attempts=self.max_attempts)
         action = str(route.get("action") or "")
+        # THROUGHPUT_WP1 item 5c: the same raw defect (e.g. HARD_CUT) twice on one shot is not transient: re-key the
+        # still at the 2nd occurrence instead of a blind 3rd send. Only when the re-key can happen (a still to restage,
+        # no sharer already PASSed on it); otherwise the router's answer stands.
+        seen = it.setdefault("defects_seen", {})
+        raw = list(dict.fromkeys(m.group(1) for ln in lines for m in re.finditer(r"DEFECT_([A-Z0-9_]+)", str(ln))))
+        repeat = [c for c in raw if seen.get(c, 0) >= 1]
+        for c in raw:
+            seen[c] = int(seen.get(c, 0)) + 1
+        if action == "retry_transient_once" and repeat and self.cfg["needs"].get(sid) \
+                and not any(self.video[o]["status"] == "PASS" for o in self._sharers(sid)):
+            action = "restage_start_still"
+            route = {**route, "actions": list(route.get("actions") or []) + [f"early_rekey:{repeat[0]}"]}
         it.update(last_defect=codes[0] if codes else "", rejected=True,
                   route={"action": action, "defect_codes": list(route.get("defect_codes") or codes),
                          "actions": list(route.get("actions") or [])})
@@ -704,6 +826,16 @@ class Ctx:
             if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts:
                 self.set_status("stills", i, "CAPPED", "KF_CHECK_UNRESOLVED")
         s = [i for i, it in self.stills.items() if it["status"] == "PENDING" and not it["pending"] and i not in held]
+        sdeps = self._still_deps()   # item 5d: a view waits for its character's anchor / its ref still to PASS
+        if sdeps:
+            ready = []
+            for i in s:
+                bad = [d for d in sdeps.get(i, ()) if self.stills[d]["status"] in ("FLAGGED", "CAPPED")]
+                if bad:
+                    self.set_status("stills", i, "FLAGGED", f"STILL_DEP_{self.stills[bad[0]]['status']}:{bad[0]}")
+                elif all(self.stills[d]["status"] == "PASS" for d in sdeps.get(i, ())):
+                    ready.append(i)
+            s = ready
         v: List[str] = []
         deps = self._chain_deps() if self._chain_on() else {}
         for sid, it in self.video.items():
@@ -725,6 +857,45 @@ class Ctx:
         if both:
             return s, v
         return (s, []) if s else ([], v)
+
+    def _still_deps(self) -> Dict[str, List[str]]:
+        """{still: stills of this run it needs PASSed first} (item 5d). A turnaround ``<ANCHOR>__<view>`` needs
+        ``<ANCHOR>``; an ``extra_refs`` path that is another still's design target needs that still. Ids outside this
+        run are ignored (their image is already on disk). Edges on a cycle are dropped (never a deadlock)."""
+        try:
+            from muse_studio.core.design_stills import load_design_items
+            items = load_design_items(self.muse)
+        except Exception:   # noqa: BLE001 - no design file / unreadable: no ordering (today's behaviour)
+            return {}
+        mine = set(self.stills)
+        by_target = {str(it.get("design_target") or "").replace("\\", "/"): i for i, it in items.items()
+                     if i in mine and isinstance(it, Mapping)}
+        deps: Dict[str, List[str]] = {}
+        for i in mine:
+            it = items.get(i) if isinstance(items.get(i), Mapping) else {}
+            d: List[str] = []
+            anchor = i.split("__", 1)[0] if "__" in i else ""
+            if anchor and anchor in mine and str((it or {}).get("design_kind") or "") == "turnaround":
+                d.append(anchor)
+            for r in (it or {}).get("extra_refs") or []:
+                j = by_target.get(str(r).replace("\\", "/"))
+                if j and j != i and j not in d:
+                    d.append(j)
+            if d:
+                deps[i] = d
+
+        def reaches(a: str, b: str) -> bool:   # a depends (transitively) on b
+            seen, todo = set(), [a]
+            while todo:
+                x = todo.pop()
+                for y in deps.get(x, ()):
+                    if y == b:
+                        return True
+                    if y not in seen:
+                        seen.add(y)
+                        todo.append(y)
+            return False
+        return {i: [j for j in d if not reaches(j, i)] for i, d in deps.items()}
 
     # -- take chaining (WP-S3; story_bible world_rules.take_chaining_v1, missing/false = OFF: nothing here runs) --
     def _chain_on(self) -> bool:
@@ -815,6 +986,37 @@ class Ctx:
         finally:
             self._defer = d
 
+    def _replan(self, ids: Sequence[str]) -> None:
+        """Re-record the planner's current form of re-keyed stills (their targets were just moved aside) before the
+        spec reads ``design_stills.json``: after a restage / recompile the recorded prompt is stale and the spec would
+        refuse DESIGN_STALE, losing a round (AP1 redo). Only the groups of ``ids``; a refusal is logged and left to the
+        spec (same outcome as before)."""
+        if not ids:
+            return
+        try:
+            from muse_studio.core.design_stills import load_design_items
+            design = load_design_items(self.muse)
+        except Exception as exc:   # noqa: BLE001 - the spec reports the unreadable design file itself
+            self._jsonl("replan.jsonl", {"at": self.iso(), "ids": list(ids), "error": f"{type(exc).__name__}: {exc}"[:300]})
+            return
+        groups: List[str] = []
+        for i in ids:
+            kind = str((design.get(i) or {}).get("design_kind") or "")
+            g = {"anchor": "anchors", "turnaround": "turnarounds"}.get(kind) or (
+                ("scenes" if i.startswith("KF_") else "plates") if kind == "plate" else "")
+            if g and g not in groups:
+                groups.append(g)
+        if not groups:
+            return
+        argv = [self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "plan"]
+        for g in groups:
+            argv += ["--group", g]
+        rc, out = self.muse_cmd(argv)
+        res = _json_out(out)
+        self._jsonl("replan.jsonl", {"at": self.iso(), "round": self.st["round"], "ids": list(ids), "groups": groups,
+                                     "rc": rc, "ok": res.get("ok") is True, "code": res.get("code") or "",
+                                     "reason": str(res.get("reason") or "")[:300]})
+
     def _variant_ok(self, sid: str) -> bool:
         gen = self.manifest_shot(sid).get("generability")
         level = str((gen.get("level") if isinstance(gen, Mapping) else gen) or "").upper()
@@ -826,9 +1028,11 @@ class Ctx:
         v = self.st["variants_sent_today"]
         return ledger_n + (v["n"] if v["day"] == today else 0)
 
-    def build(self, stills: List[str], videos: List[str], *, trim: bool = False) -> Tuple[List[Dict[str, Any]], str]:
+    def build(self, stills: List[str], videos: List[str], *, trim: bool = False,
+              free: Optional[int] = None) -> Tuple[List[Dict[str, Any]], str]:
         """Wave dicts for the picked ids (state committed: attempts, pending, sends, wmeta) and the runner stop text, or
-        ([], text) with ``state["stop"]`` set when nothing may go out."""
+        ([], text) with ``state["stop"]`` set when nothing may go out. ``free`` (item 5a, pull mode): the number of
+        accounts free now; the waves are packed over them (balanced, never empty). None = chunks of the cap (today)."""
         st, cfg = self.st, self.cfg
         attempts, why = self._ledger_attempts()
         if videos:
@@ -854,6 +1058,20 @@ class Ctx:
                 variants = variants[:max(0, room)]
         n = len(stills) + len(videos)
         left = cfg["max_sends"] - st["sends"]
+        vsize = min(cfg["wave_size"], SLOTS_MAX["video"])
+        ssize = min(cfg["wave_size"], SLOTS_MAX["stills"])   # AP1: a stills batch holds at most 4 slots
+        if free is not None and cfg["retry_variants"] and not cfg["variants"] and videos:
+            # item 5c: a retry of a rejected take goes as two parallel takes while the waves still fit the free accounts
+            room = min(cfg["variant_daily_cap"] - self._variants_today(attempts), left - n)
+            cand = [x for x in videos if self.video[x]["rejected"]][:max(0, room)]
+            while cand:
+                plain_n = len(videos) - len(cand)
+                need = (math.ceil(len(stills) / ssize) + math.ceil(plain_n / vsize)
+                        + 2 * math.ceil(len(cand) / vsize))
+                if need <= free:
+                    break
+                cand.pop()
+            variants = cand
         if n + len(variants) > left:
             variants = []   # a variant is the first thing to give up
         if n > left:
@@ -868,6 +1086,7 @@ class Ctx:
         rdir.mkdir(parents=True, exist_ok=True)
         for i in stills:
             self._move_aside(i)
+        self._replan([i for i in stills if self.stills[i].get("redo")])
         seq = dict(st["seq"])
         waves: List[Dict[str, Any]] = []
         metas: Dict[str, Dict[str, Any]] = {}
@@ -878,9 +1097,19 @@ class Ctx:
             seq[key] = k + 1
             return f"ap{rnd}_{kind}_{k}", k
 
-        ssize = min(cfg["wave_size"], SLOTS_MAX["stills"])   # AP1: a stills batch holds at most 4 slots
-        for off in range(0, len(stills), ssize):
-            chunk = stills[off:off + ssize]
+        plain = [x for x in videos if x not in variants]
+        if free is None:
+            s_chunks = [stills[o:o + ssize] for o in range(0, len(stills), ssize)]
+            p_chunks = [plain[o:o + vsize] for o in range(0, len(plain), vsize)]
+        else:   # item 5a: every group gets its minimum waves; spare accounts split plain video first, then stills
+            s_min, p_min = math.ceil(len(stills) / ssize), math.ceil(len(plain) / vsize)
+            spare = max(0, free - s_min - p_min - 2 * math.ceil(len(variants) / vsize))
+            p_k = min(len(plain), p_min + spare)
+            spare -= p_k - p_min
+            s_k = min(len(stills), s_min + spare)
+            s_chunks = _chunks(stills, pack_sizes(len(stills), s_k, ssize))
+            p_chunks = _chunks(plain, pack_sizes(len(plain), p_k, vsize))
+        for chunk in s_chunks:
             wid, k = new_id("stills")
             sargs = list(cfg["stills_spec_args"]) + ["--take-index", str(max(self.stills[i]["take_index"] for i in chunk))]
             corr = {i: self.stills[i]["correction"] for i in chunk if self.stills[i]["correction"]}
@@ -890,9 +1119,7 @@ class Ctx:
                 sargs += ["--corrections", str(cf)]
             waves.append({"wave_id": wid, "kind": "stills", "ids": chunk, "spec_args": sargs})
             metas[wid] = {"kind": "stills", "ids": chunk, "round": rnd, "take": 1}
-        plain = [s for s in videos if s not in variants]
-        vsize = min(cfg["wave_size"], SLOTS_MAX["video"])
-        groups: List[Tuple[List[str], bool]] = [(plain[o:o + vsize], False) for o in range(0, len(plain), vsize)]
+        groups: List[Tuple[List[str], bool]] = [(c, False) for c in p_chunks]
         groups += [(variants[o:o + vsize], True) for o in range(0, len(variants), vsize)]
         led_ver: Dict[str, int] = {}
         for a in attempts:
@@ -930,7 +1157,8 @@ class Ctx:
                     it["sent_fingerprint_prev"] = it.get("sent_fingerprint")
                     it["sent_fingerprint"] = _design_fingerprint(self.muse, i)
                 if meta["kind"] == "video":
-                    it.update(shot_version=meta["shot_version"], sent_any=False, reg_any=False)
+                    it.update(shot_version=meta["shot_version"], sent_any=False, reg_any=False, qc_unv_any=False)
+                    it.pop("spec_refused", None)
                     if meta["take"] == 1:
                         st["metrics"]["queued_at"][i] = now
                         need = [st["metrics"]["still_pass_at"].get(x) for x in self.cfg["needs"].get(i, [])]
@@ -954,10 +1182,12 @@ class Ctx:
 
     def _write_plan(self, cur: Mapping[str, Any]) -> None:
         plan = {**self.base, "waves": list(cur["initial"]) + list(self.st["fed_waves"]),
-                "logs_dir": str(self.D / f"round_{cur['round']}"), "resume": True, "qc_scope": "wave"}
+                "logs_dir": str(self.D / f"round_{cur['round']}"), "resume": True, "qc_scope": "wave",
+                "qc_async": True,   # THROUGHPUT_WP1 item 2: qc-audit / UI projection off the account path
+                "spec_prune": True}   # item 5b: one refused shot no longer fails its whole wave with 0 children
         _write_json(Path(cur["plan"]), plan)
 
-    def _followups(self) -> Tuple[List[Dict[str, Any]], str]:
+    def _followups(self, free: Optional[int] = None) -> Tuple[List[Dict[str, Any]], str]:
         st = self.st
         if st["stop"]:
             return [], "AUTOPILOT_STOP: " + st["stop"]
@@ -971,7 +1201,7 @@ class Ctx:
         s, v = self.pick(both=True)
         if not (s or v):
             return [], ""
-        waves, stop = self.build(s, v, trim=True)
+        waves, stop = self.build(s, v, trim=True, free=free)
         return waves, stop
 
     # -- disk --
@@ -1269,6 +1499,8 @@ class Ctx:
         status, reason, lines = shot_verdict(_read_json(self.muse / "qc_audit_report.json", {}), sid)
         if it.get("done_no_ev") and status != "PASS":   # F2: another wave of the shot ran with no evidence
             self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+        elif it.get("qc_unv_any") and status != "PASS":   # Codex final r2 H: a sibling take is registered, QC unproven
+            self.set_status("video", sid, "FLAGGED", "QC_UNVERIFIED")
         elif status == "PASS" or reason not in ("MISSING", "LANE_CUSTODY_AMBIGUOUS"):
             meta = {**(self.st["wmeta"].get(str(h.get("wave") or "")) or {}), "wave": h.get("wave", "")}
             self._apply_video(sid, status, reason, lines, meta=meta, row={"job_dir": jd})
@@ -1422,7 +1654,8 @@ class Ctx:
                 row = (rs.get("waves") or {}).get(w)
                 if row and row.get("state") in ("DONE", "FAILED") and w not in st["processed"]:
                     self.on_row(w, row)
-            out = self.run_round(plan_path, feed=self.feed)
+            out = (self.run_round(plan_path, feed=self.feed, pull=self.on_pull) if self.pull_mode
+                   else self.run_round(plan_path, feed=self.feed))
         else:
             out = self.run_round(plan_path)
         summary, rc = out if isinstance(out, tuple) else (out, 0)
@@ -1447,7 +1680,7 @@ class Ctx:
             it = self.video[s]
             if it.get("done_no_ev"):   # F2: a resend could double a take whose result is still unknown
                 self.set_status("video", s, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
-            elif st["final_loops"] < 1 and st["round"] < self.cfg["max_rounds"] and it["attempts"] < self.max_attempts:
+            elif st["final_loops"] < 1 and self._rounds_used() < self.cfg["max_rounds"] and it["attempts"] < self.max_attempts:
                 it.update(status="PENDING", reason="FINAL_AUDIT_REJECT", rejected=True)
                 again = True
             else:
@@ -1474,9 +1707,15 @@ class Ctx:
         self._manifest = None   # later checks read the manifest as it is then, as before
         return out
 
+    def _rounds_used(self) -> int:
+        """Rounds started by THIS run (max_rounds is per run, not across resumes: AP1 redo had to raise it 10 -> 16).
+        A round in flight at resume was started by the earlier run and is not counted again."""
+        return self.st["round"] - int(getattr(self, "_round_start", 0))   # not run(): every round counts (as before)
+
     def run(self) -> None:
         st, cfg = self.st, self.cfg
         st["stop"] = ""
+        self._round_start = st["round"] + (1 if st["current"] else 0)
         why = _runtime_mismatch(self.py)
         if why:   # before any child CLI (re-intake, promote, qc-audit) runs on the wrong interpreter
             self.stop("STOP_RUNTIME_MISMATCH", why)
@@ -1516,8 +1755,9 @@ class Ctx:
                 if self.final_audit():
                     continue
                 return
-            if st["round"] >= cfg["max_rounds"]:
-                self.stop("STOP_ROUNDS", f"max_rounds {cfg['max_rounds']} used")
+            if self._rounds_used() >= cfg["max_rounds"]:
+                self.stop("STOP_ROUNDS", f"max_rounds {cfg['max_rounds']} used by this run "
+                          f"(rounds {self._round_start}-{st['round'] - 1})")
                 return
             if st["breaker"]["open"]:
                 b = st["breaker"]
@@ -1529,7 +1769,8 @@ class Ctx:
             if st["stop"]:
                 return
             before = st["sends"]
-            waves, rstop = self.build(s, v, trim=cfg["streaming"])
+            waves, rstop = self.build(s, v, trim=cfg["streaming"],
+                                      free=self.free_count(self.base.get("accounts") or []) if self.pull_mode else None)
             if st["stop"]:
                 return
             if not waves:
@@ -1569,6 +1810,25 @@ def _default_probe_age(db: Optional[str]) -> Callable[[str], Optional[float]]:
             con.close()
         return None if not row or row[0] is None else max(0.0, time.time() - float(row[0]))
     return age
+
+
+def _default_free_check(db: Optional[str]) -> Callable[[List[str]], List[str]]:
+    """Item 5a: the accounts the broker would lease a muse request on now: read-only ``Broker.availability`` (no lease,
+    no write), looked at one cooldown ahead (an account that just released is idle, not refused)."""
+    def check(accts: List[str]) -> List[str]:
+        from film_pipeline.agentic.broker_api import _broker
+        b = _broker(db)
+        ahead = time.time() + float(getattr(b, "cooldown_s", 0.0) or 0.0) + 1.0
+        out = []
+        for a in accts:
+            try:
+                ok, _ = b.availability(account_id=a, provider="muse", unit="muse_requests", cost_credits=1.0, now=ahead)
+            except Exception:   # noqa: BLE001 - unknown counts as free
+                ok = True
+            if ok:
+                out.append(a)
+        return out
+    return check
 
 
 _TAKE_NO = re.compile(r"_t(\d+)\.[A-Za-z0-9]+$")
@@ -1783,6 +2043,11 @@ def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[
     return [int(m.group(1)) for n in names for m in [_TAKE_NO.search(n or "")] if m]
 
 
+def _spec_why(row: Mapping[str, Any]) -> str:
+    why = str(row.get("spec_dropped_reason") or "")
+    return why if why.startswith("SPEC_FAILED") else ("SPEC_FAILED: " + why)[:420]
+
+
 def _refund(it: Dict[str, Any]) -> None:
     """Give back an attempt that never left the machine, with the design fingerprint recorded before it."""
     it["attempts"] = max(0, it["attempts"] - 1)
@@ -1846,12 +2111,15 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
                 it.update(status="PENDING", redo=True, correction="", reason=why, pending=[], attempts=attempts,
                           take_index=max([int(it.get("take_index") or 0)] + made) + 1)
                 done.append({"id": i, "kind": "still", "take_index": it["take_index"], "attempts": attempts,
-                             "design_changed": changed[i]})
+                             "design_changed": changed[i], "fingerprint_recorded": bool(it.get("sent_fingerprint")),
+                             "replan": "at the next stills build (target moved aside, lane-design plan)"})
             else:
                 was = it["status"]
                 it.pop("drift_resent", None)
+                it.pop("defects_seen", None)
                 it.update(status="PENDING", reason=why, pending=[], attempts=attempts)
-                done.append({"id": i, "kind": "video", "was": was, "attempts": attempts, "design_changed": changed[i]})
+                done.append({"id": i, "kind": "video", "was": was, "attempts": attempts, "design_changed": changed[i],
+                             "fingerprint_recorded": bool(it.get("sent_fingerprint"))})
         return done
 
     return _stopped_edit(spec_path, ids, "requeue", edit, pid_alive=pid_alive, clock=clock)
@@ -1918,6 +2186,7 @@ def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGE
             still = i in st["stills"]
             clip = p if still else _batch_clip(muse, i, p)
             argv = ([py, "-m", "muse_studio.cli", "lane-design", muse, "promote", "--shot-id", i, "--take", str(p)]
+                    + (["--replace"] if st["stills"][i].get("redo") else [])
                     if still else [py, "-m", "muse_studio.cli", "promote-take", muse, i, str(clip), "--allow-qc-reject",
                                    "--why", why])
             rc, out = run(argv)
@@ -2047,12 +2316,13 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
                 q = q.parent
             return shutil.disk_usage(q).free
     if run_round is None:
-        run_round = lambda p, feed=None: LR.run_plan(p, feed=feed)   # noqa: E731
+        run_round = lambda p, feed=None, pull=None: LR.run_plan(p, feed=feed, pull=pull)   # noqa: E731
     if probe_age is None and not os.environ.get("AFP_AUTOPILOT_NO_PROBE_CHECK"):
         probe_age = _default_probe_age(cfg["broker_db"])
     ctx = Ctx(cfg, base, D, st, run_round=run_round, muse_cmd=muse_cmd, lane_cmd=lane_cmd, sleep=sleep, clock=clock,
               free_bytes=free_bytes, custody_check=custody_check, probe_age=probe_age, reprobe=reprobe,
-              job_children=job_children)
+              job_children=job_children,
+              free_check=None if os.environ.get("AFP_AUTOPILOT_NO_PROBE_CHECK") else _default_free_check(cfg["broker_db"]))
     ctx.save()
     if predates:   # F2a: never resume it (a refunded DONE wave could be resent); a person decides
         ctx.stop("STATE_PREDATES_F2", "autopilot_state.json was written before the done_no_ev marker; "

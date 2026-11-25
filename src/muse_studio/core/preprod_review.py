@@ -541,11 +541,23 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
                     "hard_fixed": sum(1 for f in findings if f["severity"] == "HARD" and f.get("status") == "fixed"),
                     "warn": sum(1 for f in findings if f["severity"] == "WARN"),
                     "hard_by_class": classes},
+        "shot_budget": _shot_budget(project_dir, final_manifest),
         "auto_fixes": auto, "restaged": restage_log,
         "levels_final": P._count_levels(ratings) if ratings else {},
         "keyframes_blocked": bool(opened),
     })
     return save(EXIT_REVIEW_OPEN if opened else 0)
+
+
+def _shot_budget(project_dir: Path, manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """WP1 item 4: the preprod target (if any) against the shots now in the manifest. Advisory, never blocks."""
+    pm = P._manifest_path(project_dir)
+    try:
+        target = P._read_json(pm).get("target_minutes") if pm.is_file() else None
+    except (OSError, ValueError):
+        return None
+    shots = (manifest or {}).get("shots")
+    return P.shot_budget(target, len(shots) if isinstance(shots, list) else None)
 
 
 def _write_md(path: Path, report: Dict[str, Any]) -> None:
@@ -554,6 +566,8 @@ def _write_md(path: Path, report: Dict[str, Any]) -> None:
              f"- exit: {report.get('exit_code')}  keyframes blocked: {report.get('keyframes_blocked', 'n/a')}",
              f"- HARD {s.get('hard', 0)} (open {s.get('hard_open', 0)}, fixed {s.get('hard_fixed', 0)}); "
              f"WARN {s.get('warn', 0)}"]
+    if report.get("shot_budget"):
+        lines.append(f"- {P.shot_budget_line(report['shot_budget'])}")
     if report.get("lens_answers"):
         la = report["lens_answers"]
         lines.append(f"- lens answers ok {la['ok']}, missing {len(la['missing'])}, rejected {len(la['rejected'])}")

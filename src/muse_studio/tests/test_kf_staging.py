@@ -485,3 +485,32 @@ def test_l69a_l68d_skip_compiled_prop_and_state_inserts(tmp_path: Path):
              dict(framing="Wide Shot", characters_present=[ANDRE], beat_id="B02", shot_id="S02", staging={"kind": "state_insert"}),
              dict(framing="Wide Shot", characters_present=[ANDRE], beat_id="B03", shot_id="S03")]
     assert [f["beat_id"] for f in K.lead_face_findings(shots, _lead_bible())] == ["B03"]
+
+
+# ------------------------------------------------------------------------------------------------ WP1 item 4
+def _wide_dlg(items) -> list:
+    return [(f["beat_id"], f["severity"]) for f in K.check(items, _bible()) if f["class"] == "WIDE_LONG_DIALOGUE"]
+
+
+def test_wp1_wide_or_full_framing_with_a_long_line_is_a_warning():
+    long_line = "I told you the water would come back before the rice was ready to cut this year"  # 17 words
+    twelve = "one two three four five six seven eight nine ten eleven twelve"
+    beats = [_beat("B01", framing="Wide Shot", dialogue=long_line),
+             _beat("B02", framing="Full body shot", dialogue=long_line),
+             _beat("B03", framing="Medium Shot", dialogue=long_line),
+             _beat("B04", framing="Wide Shot", dialogue=twelve),
+             _beat("B05", framing="Wide Shot", dialogue=long_line, shot_role="insert"),
+             _beat("B06", framing="Wide Shot")]
+    assert _wide_dlg(beats) == [("B01", "WARN"), ("B02", "WARN")]
+    f = next(x for x in K.check(beats, _bible()) if x["class"] == "WIDE_LONG_DIALOGUE")
+    assert "17-word" in f["finding"] and "medium" in f["fix"]
+    assert not any(x["severity"] == "HARD" for x in K.check(beats, _bible()))
+
+
+def test_wp1_anchor_and_three_quarter_prompts_carry_the_wide_frame_cue(tmp_path: Path):
+    bible = _bible()
+    bible["characters"][0]["anchor_image"] = "assets/anchors/ANDRE.png"
+    items = KeyframeComposer.plan_missing_character_anchors(bible, tmp_path)
+    assert items and KeyframeComposer.WIDE_FRAME_CUE in items[0].prompt
+    assert "horizontal" in KeyframeComposer.WIDE_FRAME_CUE
+    assert KeyframeComposer.WIDE_FRAME_CUE in KeyframeComposer.TURNAROUND_PROMPTS["three_quarter"]

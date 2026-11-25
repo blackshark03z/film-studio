@@ -1631,10 +1631,14 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                kf_checker: "KfChecker | None" = None,
                reconcile_request_held: bool = False,
                reconcile_no_result: bool = False,
-               now: float | None = None, qc_scope: str = "full") -> dict[str, Any]:
+               now: float | None = None, qc_scope: str = "full",
+               defer_muse_steps: bool = False) -> dict[str, Any]:
     """Intake one job (``job_key`` or ``job_dir``): see the module docstring. Returns a JSON-serialisable dict
     (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files. ``run_muse_steps=False``
-    leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal);
+    leaves qc-audit / UI projection PENDING; ``defer_muse_steps=True`` (THROUGHPUT_WP1 item 2, the lane runner's
+    ``qc_async``) skips only qc-audit / UI projection (halt publication, broker settle and kf_check still run) and, when
+    the job still owes one of them, reports ``post.qc = "DEFERRED"`` / ``post.qc_deferred_by = "RUNNER_ASYNC"``: the
+    runner runs the plain intake for them later, off the account path; ``muse_runner`` replaces the child-process runner (tests, rehearsal);
     ``lane_stopper`` replaces the stop-all of Muse lanes run on ``HALT_PENDING_UNWRITTEN`` (tests).
 
     ``reconcile_prepared=True`` (backlog R1, ``lane intake --reconcile-prepared``) is the one audited way to release a job
@@ -1777,7 +1781,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         reopen = True
     if job["state"] != "ADMITTED" and not reopen:   # decided: never re-decide, only finish the post-commit steps
         out = _post_commit(job, store, broker_db, lane_exit_code, settle_broker, afp_root, None, [],
-                           run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper)
+                           run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper,
+                        defer_muse_steps=defer_muse_steps)
         return _result(job, store, changed=False, post=out, alarms=[], note="already intaken")
 
     # -- A: the frozen request and the lane's files (no lock) ---------------------------------------------------------
@@ -1800,7 +1805,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                                     "request_id": k["request_id"], "input_digest": k["input_digest"]},
                               state="AMBIGUOUS", reason="REQUEST_MODIFIED_OR_MISSING") for k in kids]
         return _commit_only_ambiguous(job, store, decisions, lane_exit_code, broker_db, afp_root, settle_broker,
-                                      run_muse_steps, muse_runner, lane_stopper)
+                                      run_muse_steps, muse_runner, lane_stopper, defer_muse_steps=defer_muse_steps)
     lane, lane_problem, lane_children = read_lane_result(job_dir, request)
     if reconcile_late_result:
         why = _late_result_problem(lane, job_dir / "BATCHES_V2" / request["batch_id"])
@@ -1918,7 +1923,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     # -- C: post-commit (no lock) -------------------------------------------------------------------------------------
     fresh = store.find_job(job["job_key"]) or job
     post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, lane, decisions,
-                        run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper)
+                        run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper,
+                        defer_muse_steps=defer_muse_steps)
     for root in (stage_muse, stage_afp):
         shutil.rmtree(root, ignore_errors=True)
     extra: dict[str, Any] = {}
@@ -2218,12 +2224,14 @@ def _safe_status(lane: dict[str, Any] | None) -> str | None:
 def _commit_only_ambiguous(job: dict[str, Any], store: JobStore, decisions: list[Decision], lane_exit_code: int | None,
                            broker_db: Path, afp_root: Path, settle_broker: bool = True, run_muse_steps: bool = True,
                            muse_runner: MuseRunner | None = None,
-                           lane_stopper: LaneStopper | None = None) -> dict[str, Any]:
+                           lane_stopper: LaneStopper | None = None, *,
+                           defer_muse_steps: bool = False) -> dict[str, Any]:
     _write_decisions(store, job, decisions, [("REQUEST_MODIFIED_OR_MISSING", job["job_key"])], None, lane_exit_code)
     fresh = store.find_job(job["job_key"]) or job
     # the halt signals (lane exit 4, muse_halt.json, HALT_PUBLICATION_PENDING / HALT_PENDING_UNWRITTEN) apply even when the request is unusable (s7.4)
     post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, None, decisions,
-                        run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper)
+                        run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper,
+                        defer_muse_steps=defer_muse_steps)
     project_events_safely(store, afp_root, job["film_id"])
     return _result(job, store, changed=True, post=post,
                    alarms=[{"code": "REQUEST_MODIFIED_OR_MISSING", "detail": job["job_key"]}])
@@ -2525,8 +2533,10 @@ def _halt_signals(job: dict[str, Any], lane: dict[str, Any] | None, lane_exit_co
 
 def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exit_code: int | None, settle_broker: bool,
                  afp_root: Path, lane: dict[str, Any] | None, decisions: list[Decision], *, run_muse_steps: bool = True,
-                 muse_runner: MuseRunner | None = None, lane_stopper: LaneStopper | None = None) -> dict[str, Any]:
-    """The steps after the job DB commit; each is retried by a later intake until it is recorded done."""
+                 muse_runner: MuseRunner | None = None, lane_stopper: LaneStopper | None = None,
+                 defer_muse_steps: bool = False) -> dict[str, Any]:
+    """The steps after the job DB commit; each is retried by a later intake until it is recorded done.
+    ``defer_muse_steps`` skips only ``_muse_steps`` (the qc/ui columns stay as they are, so any later intake runs them)."""
     post: dict[str, Any] = {}
     if lane is None:
         try:
@@ -2666,7 +2676,11 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
         post["broker_settled"] = not failures
         if failures:
             post["broker_settle_failures"] = failures
-    if run_muse_steps:
+    if run_muse_steps and defer_muse_steps:   # THROUGHPUT_WP1 item 2: the runner's QC thread runs them later
+        row = store.find_job(job["job_key"]) or job
+        if row.get("qc_state") in STEP_OPEN or row.get("ui_state") in STEP_OPEN:
+            post["qc"], post["qc_deferred_by"] = "DEFERRED", "RUNNER_ASYNC"
+    elif run_muse_steps:
         post.update(_muse_steps(job, store, muse_runner or run_muse_cli))
     project_events_safely(store, afp_root, job["film_id"])
     return post

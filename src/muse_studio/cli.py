@@ -574,6 +574,8 @@ def cmd_preprod(args) -> int:
         if args.target_minutes:
             print(f"    condense tasks (one per chapter): {pp.preprod_dir(project_dir) / 'tasks'}/condense_*_task.md; "
                   f"then `preprod condense-apply`")
+            if man.get("shot_budget"):
+                print(f"    {pp.shot_budget_line(man['shot_budget'])}")
         print(f"    bible task : {man['bible']['task']}")
         print(f"    chunk tasks: {pp.preprod_dir(project_dir) / 'tasks'} (answers -> {pp.preprod_dir(project_dir) / 'answers'})")
         return 0
@@ -2119,7 +2121,8 @@ def cmd_lane_design(args) -> int:
             Path(args.out).write_text(json.dumps(out["spec"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             out = {**out, "spec_path": str(Path(args.out).resolve())}
     else:
-        out = (main_json("promote", project, shot_id=args.shot_id, take=Path(args.take))
+        out = (main_json("promote", project, shot_id=args.shot_id, take=Path(args.take),
+                         replace=bool(getattr(args, "replace", False)))
                if args.shot_id and args.take else {"ok": False, "code": "USAGE", "reason": "promote needs --shot-id and --take"})
     sys.stdout.write(json.dumps(out, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
     sys.stdout.flush()
@@ -2433,6 +2436,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="spec (video): face findings are WARN in the result's face_warnings for this run")
     p_ld.add_argument("--shot-id", help="promote: design still id")
     p_ld.add_argument("--take", help="promote: the reviewed lane take image")
+    p_ld.add_argument("--replace", action="store_true",
+                      help="promote: a deliberate re-key; archive the existing design image (other bytes) under "
+                           "_archive/design_replaced/ and write the take instead of refusing DESIGN_STILL_CONFLICT")
     p_ld.set_defaults(func=cmd_lane_design)
 
     p_hr = sub.add_parser("halt-resume", help="Publish the Muse halt a lane could not publish (AFP lane intake)")

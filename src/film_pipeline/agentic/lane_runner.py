@@ -36,6 +36,7 @@ Runner = Callable[[Sequence[str], Optional[str], Mapping[str, str], Optional[str
 
 SUBCOMMAND = {"video": "videos", "stills": "keyframes"}
 STEP_OPEN = ("PENDING", "RUNNING", "FAILED")   # mirrors lane_intake.STEP_OPEN: qc_state / ui_state that still owe a step
+RUNNER_ASYNC = "RUNNER_ASYNC"   # lane_intake post.qc_deferred_by of an intake run with --defer-muse-steps (qc_async)
 KF_OPEN_JOB_STATES = ("AMBIGUOUS", "ADMITTED", "QUEUED")   # the job states lane_intake counts as attention
 STOP_CODES = frozenset({"PRODUCTION_HALT", "HALT_PENDING", "STALE_EPOCH", "PROVIDER_DAILY_EXCEEDED"})
 # a budget cap refusal is deterministic for this wave (the same total against the same cap): retrying it only burns
@@ -215,6 +216,15 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     outage_backoff = raw.get("outage_resend_backoff_s", 120)   # round n waits n * this (120 s, 240 s)
     if isinstance(outage_backoff, bool) or not isinstance(outage_backoff, (int, float)) or outage_backoff < 0:
         raise PlanError("outage_resend_backoff_s is a number >= 0")
+    qc_async = raw.get("qc_async", False)   # THROUGHPUT_WP1 item 2: qc-audit / UI projection off the account path
+    if not isinstance(qc_async, bool):
+        raise PlanError("qc_async is true or false")
+    qc_async_retries = raw.get("qc_async_retries", 2)
+    if isinstance(qc_async_retries, bool) or not isinstance(qc_async_retries, int) or qc_async_retries < 0:
+        raise PlanError("qc_async_retries is an integer >= 0")
+    spec_prune = raw.get("spec_prune", False)   # THROUGHPUT_WP1 item 5b: re-run a spec without the ids it names
+    if not isinstance(spec_prune, bool):
+        raise PlanError("spec_prune is true or false")
     canary_max_fail = raw.get("canary_max_fail", 10)
     if isinstance(canary_max_fail, bool) or not isinstance(canary_max_fail, int) or canary_max_fail < 1:
         raise PlanError("canary_max_fail is an integer >= 1")
@@ -252,6 +262,7 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "collect_wait_s": float(raw.get("collect_wait_s", 45)),
         "kf_resend_max": kf_resend_max,
         "qc_scope": qc_scope,
+        "qc_async": qc_async, "qc_async_retries": qc_async_retries, "spec_prune": spec_prune,
         # Muse video outage: one 1-shot canary wave at a time while it lasts, resend the outage-failed shots
         "outage_canary": bool(raw.get("outage_canary", True)), "outage_resend_max": outage_resend_max,
         "outage_resend_backoff_s": float(outage_backoff),
@@ -271,6 +282,11 @@ def _gb(v: Any, name: str) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
         raise PlanError(f"{name} is a number >= 0")
     return float(v)
+
+
+def named_ids(reason: str, ids: Sequence[str]) -> Set[str]:
+    """Wave ids a spec refusal names as ``<id>:`` (word-bounded, so ``S610:`` never matches ``S610__dp_x:``)."""
+    return {i for i in ids if re.search(r"(?<![\w])" + re.escape(str(i)) + r":", str(reason or ""))}
 
 
 def wave_fingerprint(w: "Wave") -> str:
@@ -388,7 +404,8 @@ class LaneRunner:
                  sleep: Optional[Callable[[float], None]] = None, clock: Callable[[], float] = time.time,
                  base_env: Optional[Mapping[str, str]] = None,
                  disk_probe: Optional[Callable[[Path], int]] = None,
-                 feed: Optional[Callable[[Wave, str, Dict[str, Any]], Tuple[List[Wave], str]]] = None) -> None:
+                 feed: Optional[Callable[[Wave, str, Dict[str, Any]], Tuple[List[Wave], str]]] = None,
+                 pull: Optional[Callable[[List[str]], Tuple[List[Wave], str]]] = None) -> None:
         self.plan = plan
         # WP-S1 part 3: feed(wave, state, detail) -> (new waves, stop reason) is called OUTSIDE the lock, after a wave was
         # saved DONE/FAILED. Not a plan key; None (the default) is today's behaviour on every path.
@@ -396,6 +413,12 @@ class LaneRunner:
         self._feed_due: List[str] = []     # settled waves whose feed has not started
         self._feeding: Set[str] = set()    # settled waves whose feed is running
         self._fed_seen: Set[str] = set()   # a wave is fed once
+        # THROUGHPUT_WP1 item 5b: pull(idle accounts) -> (new waves, stop) builds follow-ups when an account is idle,
+        # instead of each feed pushing its own. Only with a feed; None (the default) is today's behaviour. A pull runs
+        # once per state change (_pull_gen is bumped when a feed completes), one at a time, outside the lock.
+        self.pull = pull if feed is not None else None
+        self._pulling = False
+        self._pull_gen, self._pulled_gen = 1, 0
         self.disk_probe = disk_probe or _free_bytes   # path -> free bytes of its drive (injectable for fakes)
         self.disk: Dict[str, Any] = {}                # last disk check (D21), shown in the summary
         self.resumed: Dict[str, Any] = {}             # what the start-up resume found and did (D13)
@@ -416,6 +439,11 @@ class LaneRunner:
         self._qc_deferred: Dict[str, int] = {}   # T4: job dir -> drain attempts; its qc-audit was queued behind a lock
         self._qc_full: Optional[Dict[str, Any]] = None   # WP-S1 qc_scope='wave': the end-of-run full audit
         self._qc_issues: Dict[str, str] = {}     # T4: job dir -> a Muse step (qc / UI projection) that failed in the drain
+        # THROUGHPUT_WP1 item 2 (qc_async): the QC thread's FIFO ({"wid", "jd", "bg"}; wave items first), the private
+        # context of each QC_PENDING wave (its custody intake, producer exit, outage resend) and the thread's stop flag
+        self._qc_queue: List[Dict[str, Any]] = []
+        self._qc_ctx: Dict[str, Dict[str, Any]] = {}
+        self._qc_closing = False
         self.order = [w.wave_id for w in plan["waves"]]
         self.accounts: Dict[str, Account] = {a: Account(a) for a in plan["accounts"]}
         self.cond = threading.Condition()
@@ -472,7 +500,8 @@ class LaneRunner:
             "qc_drain_issues": dict(list(self._qc_issues.items())),   # a Muse step that failed in the end-of-run drain
             **({"qc_full": self._qc_full} if self.plan.get("qc_scope") == "wave" else {}),
             "counts": {s: sum(1 for w in self.waves.values() if w.state == s)
-                       for s in ("DONE", "FAILED", "SKIPPED", "NOT_RUN", "PENDING", "RUNNING", "SUBMITTED")},
+                       for s in ("DONE", "FAILED", "SKIPPED", "NOT_RUN", "PENDING", "RUNNING", "SUBMITTED",
+                                 "QC_PENDING")},
             "outage": {"active": self.outage, "canary_inflight": self.canary_inflight,
                        "canary_fails": self.canary_fails},
         }
@@ -523,11 +552,23 @@ class LaneRunner:
                 self.cond.wait(timeout=min(left, 5.0))
 
     def _none_left(self) -> bool:
+        # QC_PENDING (qc_async): its finish may still add a resend wave or feed new ones
         if self.feed is None:
-            return not any(w.state in ("PENDING", "RUNNING") for w in self.waves.values())
+            return not any(w.state in ("PENDING", "RUNNING", "QC_PENDING") for w in self.waves.values())
         # feed on: a SUBMITTED wave and a settled wave whose feed is due or running may still add waves
-        return not (any(w.state in ("PENDING", "RUNNING", "SUBMITTED") for w in self.waves.values())
-                    or self._feed_due or self._feeding)
+        return not (any(w.state in ("PENDING", "RUNNING", "SUBMITTED", "QC_PENDING") for w in self.waves.values())
+                    or self._feed_due or self._feeding or self._pull_owed())
+
+    def _pull_owed(self) -> bool:
+        """A pull is running, or the state changed since the last one (item 5b; cond held)."""
+        return self.pull is not None and (self._pulling or self._pull_gen != self._pulled_gen)
+
+    def _idle_accounts(self) -> List[str]:
+        """Accounts that could take a wave now: not retired, no wave running / submitted on them (cond held)."""
+        busy = {w.account for w in self.waves.values() if w.state in ("RUNNING", "SUBMITTED") and w.account}
+        idle = [a for a in self.accounts if not self.accounts[a].retired and a not in busy]
+        queued = sum(1 for w in self.waves.values() if w.state == "PENDING")   # already owed an account
+        return idle[:max(0, len(idle) - queued)]
 
     def _next(self, acct: str) -> Any:
         """Block until a wave is ready for ``acct``; None when this account has nothing left to do. With a feed it may
@@ -556,9 +597,14 @@ class LaneRunner:
                                          shot=w.ids[0])
                         w.state, w.account = "RUNNING", acct
                         return w
+                if self.pull is not None and not self._pulling and not self._feed_due and not self._feeding \
+                        and self._pull_gen != self._pulled_gen:
+                    self._pulling, self._pulled_gen = True, self._pull_gen
+                    return ("PULL", self._idle_accounts())
                 # anything that might still become ready for this account? (feed on: wait until nothing is left at all)
                 if (self._none_left() if self.feed is not None else
-                        not any(w.state in ("PENDING", "RUNNING") and acct in (w.accounts or list(self.accounts))
+                        not any(w.state in ("PENDING", "RUNNING", "QC_PENDING")
+                                and acct in (w.accounts or list(self.accounts))
                                 and acct not in w.excluded for w in self.waves.values())):
                     self.cond.notify_all()
                     return None
@@ -651,6 +697,20 @@ class LaneRunner:
             fed, stop = list(fed or []), str(stop or "")
         except Exception as exc:   # noqa: BLE001 - a feed bug must stop the run, not hang it
             fed, stop = [], f"FEED_ERROR: {type(exc).__name__}: {exc}"[:200]
+        self._add_fed(fed, stop, wid)
+
+    def _run_pull(self, idle: List[str]) -> None:
+        """Run the pull (never under ``cond``) and queue the waves it returns at the end (item 5b). An exception or an
+        invalid answer adds nothing and stops the run, like a feed."""
+        try:
+            fed, stop = self.pull(list(idle))   # type: ignore[misc]
+            fed, stop = list(fed or []), str(stop or "")
+        except Exception as exc:   # noqa: BLE001 - a pull bug must stop the run, not hang it
+            fed, stop = [], f"PULL_ERROR: {type(exc).__name__}: {exc}"[:200]
+        self._add_fed(fed, stop, "")
+
+    def _add_fed(self, fed: List[Wave], stop: str, wid: str) -> None:
+        """Validate and queue fed / pulled waves (after ``wid``, or at the end when ``wid`` is "")."""
         with self.cond:
             ids = [n.wave_id for n in fed]
             bad = ""
@@ -665,8 +725,8 @@ class LaneRunner:
                         bad = f"{n.wave_id}: after names unknown waves {unknown}"
                         break
             if bad:
-                fed, stop = [], f"FEED_INVALID: {bad}"[:200]
-            pos = self.order.index(wid) + 1
+                fed, stop = [], f"{'FEED' if wid else 'PULL'}_INVALID: {bad}"[:200]
+            pos = self.order.index(wid) + 1 if wid else len(self.order)
             for n in fed:
                 self.waves[n.wave_id] = n
                 self.order.insert(pos, n.wave_id)
@@ -675,7 +735,11 @@ class LaneRunner:
                 self.stop_reason = stop
                 self.stop_event.set()
             self._sweep()   # a stop settles the new waves at once
-            self._feeding.discard(wid)
+            if wid:
+                self._feeding.discard(wid)
+                self._pull_gen += 1   # the state changed: one more pull may find work
+            else:
+                self._pulling = False
             self.cond.notify_all()
         self._save_state()
 
@@ -887,9 +951,47 @@ class LaneRunner:
                             if k not in ("state", "account", "attempts", "resumed", "reason")}
                     w.detail.update(prev, resumed=True, reason="finished by the previous run (same fingerprint)")
                     report["waves_skipped"].append(wid)
+                elif w.state == "PENDING" and fp and fp == wave_fingerprint(w) \
+                        and done_before.get(wid, {}).get("state") == "QC_PENDING":
+                    self._resume_qc_pending(w, done_before[wid], report)
+                elif w.state == "PENDING" and fp and fp == wave_fingerprint(w) \
+                        and done_before.get(wid, {}).get("state") == "FAILED" \
+                        and done_before[wid].get("qc_unverified") is True:
+                    # Codex final r3 H: the take is registered and only its QC is unproven; re-attempting it would
+                    # lose that evidence (the broker refuses the take as reused) and the caller would resend the shot
+                    w.state = "FAILED"
+                    prev = {k: v for k, v in done_before[wid].items() if k not in ("state", "account", "attempts")}
+                    w.detail.update(prev, resumed=True)
+                    report["waves_skipped"].append(wid)
         if entries:
             self._timing("lane_resume", self.t_start, self.clock(), "HELD" if report["held"] else "OK",
                          n=len(entries), held=len(report["held"]))
+
+    def _resume_qc_pending(self, w: Wave, prev_row: Mapping[str, Any], report: Dict[str, Any]) -> None:
+        """qc_async (M4, I8): a wave the previous run left QC_PENDING had its custody settled and its journal entry
+        dropped; it is re-queued for QC (whatever ``qc_async`` says now), never re-sent. Without its saved custody
+        intake it is finished QC_UNVERIFIED. No outage resend wave is derived on resume."""
+        prev = {k: v for k, v in prev_row.items() if k not in ("state", "account", "attempts", "resumed", "reason")}
+        jd = str(prev.get("job_dir") or "")
+        custody: Dict[str, Any] = {}
+        try:
+            got = json.loads(Path(str(prev.get("custody_intake") or "")).read_text(encoding="utf-8"))
+            custody = dict(got) if isinstance(got, Mapping) else {}
+        except (OSError, ValueError, TypeError):
+            custody = {}
+        w.detail.update(prev, resumed=True)
+        report.setdefault("qc_pending_restored", []).append(w.wave_id)
+        rc_prod = prev.get("producer_rc")
+        if not jd or not custody or not self._runner_deferred(custody) or not isinstance(rc_prod, int):
+            self._finish(w, "FAILED", reason="QC_UNVERIFIED: QC_PENDING in the previous run, its custody intake is "
+                                             "missing or unreadable", qc_unverified=True)
+            return
+        with self.cond:
+            w.state = "QC_PENDING"
+            self._qc_ctx[w.wave_id] = {"custody": custody, "rc_prod": rc_prod, "jd": jd, "out_detail": {},
+                                       "out_wave": None}
+            self._qc_queue.append({"wid": w.wave_id, "jd": jd, "bg": False})
+            self._qc_deferred.setdefault(jd, 0)
 
     def _resume_wave(self, entry: Mapping[str, Any], res: Mapping[str, Any], prior: Mapping[str, Any],
                      report: Dict[str, Any]) -> None:
@@ -902,7 +1004,12 @@ class LaneRunner:
         if not (self.plan["resume"] and w is not None and w.state == "PENDING" and res.get("code") == "OK" and kids
                 and all(c.get("state") == "REGISTERED" for c in kids)):
             return
-        if sorted(str(c.get("slot_id")) for c in kids) != sorted(w.ids):
+        # item 5b spec prune: the custody journal entry holds the dropped ids (written before acquire); the prior row
+        # is only a fallback for an entry written before that field existed
+        prev = (prior.get("waves") or {}).get(wid) or {}
+        src = entry if entry.get("spec_dropped") else prev
+        dropped = set(src.get("spec_dropped") or [])
+        if sorted(str(c.get("slot_id")) for c in kids) != sorted(i for i in w.ids if i not in dropped):
             return   # not the shots this wave asked for
         fp = (prior.get("fingerprints") or {}).get(wid)
         if not fp or fp != wave_fingerprint(w):
@@ -910,6 +1017,9 @@ class LaneRunner:
         w.state = "DONE"
         w.detail.update(resumed=True, job_dir=entry.get("jd"), reason="settled at start-up from the custody journal",
                         children=[(c.get("slot_id"), c.get("state")) for c in kids])
+        if dropped:   # the autopilot settles the dropped ids from the row (item 5b)
+            w.detail.update(spec_dropped=[i for i in w.ids if i in dropped],
+                            spec_dropped_reason=str(src.get("spec_dropped_reason") or "SPEC_FAILED: pruned"))
         report["waves_skipped"].append(wid)
 
     # ---- disk headroom (D21) -------------------------------------------------------------------------------------
@@ -1041,12 +1151,7 @@ class LaneRunner:
                 except Exception as exc:   # noqa: BLE001 - the job stays queued; reported, never fatal
                     rc, out = -1, f"{type(exc).__name__}: {exc}"[:200]
                 res = _json(out)
-                post = res.get("post") if isinstance(res.get("post"), Mapping) else {}
-                deferred = post.get("qc") == "DEFERRED"
-                qc_done = not deferred and (res.get("qc_state") == "DONE" or post.get("qc") == "DONE")
-                ui_state = post.get("ui") or res.get("ui_state")   # None: the output carries no UI state (rc decides)
-                # qc recorded but the UI projection is not proven finished (FAILED / RUNNING / BUSY / exit != 0): still owed
-                ui_bad = qc_done and (rc != 0 or (ui_state is not None and ui_state not in ("DONE", "SKIPPED")))
+                deferred, qc_done, ui_bad, ui_state = self._qc_outcome(res, rc)
                 self._timing("lane_qc_drain", t0, self.clock(),
                              "STILL_DEFERRED" if deferred else ("OK" if qc_done and not ui_bad else "OPEN"), job_dir=jd)
                 with self.cond:
@@ -1063,6 +1168,138 @@ class LaneRunner:
                 if deferred:
                     break   # the project lock is still busy: the other jobs would wait the same lock out
         self._save_state()
+
+    @staticmethod
+    def _qc_outcome(res: Mapping[str, Any], rc: int) -> Tuple[bool, bool, bool, Any]:
+        """(still deferred, qc recorded DONE, UI projection not proven finished, ui state) of a plain intake answer."""
+        post = res.get("post") if isinstance(res.get("post"), Mapping) else {}
+        deferred = post.get("qc") == "DEFERRED"
+        qc_done = not deferred and (res.get("qc_state") == "DONE" or post.get("qc") == "DONE")
+        ui_state = post.get("ui") or res.get("ui_state")   # None: the output carries no UI state (rc decides)
+        # qc recorded but the UI projection is not proven finished (FAILED / RUNNING / BUSY / exit != 0): still owed
+        ui_bad = qc_done and (rc != 0 or (ui_state is not None and ui_state not in ("DONE", "SKIPPED")))
+        return deferred, qc_done, ui_bad, ui_state
+
+    # ---- qc_async (THROUGHPUT_WP1 item 2): qc-audit / UI projection off the account path ---------------------------
+    @staticmethod
+    def _runner_deferred(intake: Mapping[str, Any]) -> bool:
+        """The intake ran with ``--defer-muse-steps`` and the job still owes qc-audit / the UI projection."""
+        post = intake.get("post")
+        return isinstance(post, Mapping) and post.get("qc") == "DEFERRED" and post.get("qc_deferred_by") == RUNNER_ASYNC
+
+    def _custody_intake_path(self, wid: str) -> Path:
+        return self.logs / f"{wid}.custody_intake.json"
+
+    def _keep_custody(self, w: Wave, intake: Mapping[str, Any]) -> str:
+        """Keep the custody intake as written (Codex pre-1 M3: a later intake must not erase its alarms); '' when it
+        could not be written (a QC_PENDING wave without it is finished QC_UNVERIFIED on resume)."""
+        path = self._custody_intake_path(w.wave_id)
+        try:
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(dict(intake), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except (OSError, TypeError, ValueError):
+            return ""
+        return str(path)
+
+    def _qc_attempts(self, w: Wave, acct: str, jd: str) -> Optional[Dict[str, Any]]:
+        """Run the plain idempotent ``lane intake --job jd`` (custody is settled: it only runs the owed Muse steps; it
+        sends nothing, settles nothing new) up to 1 + ``qc_async_retries`` times. Returns the intake answer once it is
+        ``code == OK`` with qc and UI done, else None (QC not proven). Keeps the ``qc_deferred`` bookkeeping."""
+        argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, *self._qc_scope_args())
+        got: Optional[Dict[str, Any]] = None
+        for n in range(1 + int(self.plan["qc_async_retries"])):
+            if n:
+                self._sleep(self.plan["backoff_s"])
+            try:
+                rc, out = self._step("qc_async", argv, f"{w.wave_id}-qc-{n + 1}", w, acct or "qc")
+            except Exception:   # noqa: BLE001 - a failed QC run proves nothing; retried, then QC_UNVERIFIED
+                continue
+            res = _json(out)
+            deferred, qc_done, ui_bad, ui_state = self._qc_outcome(res, rc)
+            with self.cond:
+                if qc_done:   # the same bookkeeping as _drain_qc: the end drain re-runs only what is still owed
+                    self._qc_deferred[jd] = -1
+                    if ui_bad:
+                        self._qc_issues[jd] = f"UI projection not done after qc-audit (ui {ui_state}, intake exit {rc})"
+                    else:
+                        self._qc_issues.pop(jd, None)
+                else:
+                    self._qc_deferred.setdefault(jd, 0)
+            if rc == 0 and qc_done and not ui_bad and res.get("code") == "OK" and res.get("ok") is not False:
+                got = res
+                break
+        self._save_state()
+        return got
+
+    def _qc_enqueue(self, wid: str, jd: str, *, bg: bool) -> None:
+        with self.cond:
+            self._qc_queue.append({"wid": wid, "jd": jd, "bg": bg})
+            self.cond.notify_all()
+
+    def _to_qc_pending(self, w: Wave, verdict: Optional[Tuple[int, Sequence[str]]], base: Mapping[str, Any],
+                       ctx: Dict[str, Any], **detail: Any) -> None:
+        """A clean video wave whose QC is owed: QC_PENDING, queued for the QC thread. Its outage verdict (custody
+        children) is applied NOW, once, before the account takes another wave (Codex pre-2 H); the finish after QC
+        passes no verdict."""
+        with self.cond:
+            was_canary = w.wave_id == self.canary_inflight
+            if was_canary:
+                self.canary_inflight = ""
+            if verdict is not None:
+                self._apply_outage(w, was_canary, *verdict)
+            w.state = "QC_PENDING"
+            w.detail.update(base, qc_async=True, **detail)
+            self._qc_ctx[w.wave_id] = ctx
+            self._qc_queue.append({"wid": w.wave_id, "jd": str(ctx.get("jd") or ""), "bg": False})
+            self._sweep()
+            self.cond.notify_all()
+        self._save_state()
+
+    def _qc_finish_wave(self, w: Wave, qc: Optional[Mapping[str, Any]]) -> None:
+        """Finish a QC_PENDING wave: ok needs the custody intake AND the QC intake OK (Codex pre-1 M3). QC not proven
+        (``qc`` None): FAILED ``QC_UNVERIFIED`` with no resend wave (Codex pre-1 H1)."""
+        with self.cond:
+            ctx = self._qc_ctx.pop(w.wave_id, None) or {}
+        custody = ctx.get("custody") if isinstance(ctx.get("custody"), Mapping) else {}
+        if qc is None or not custody:
+            self._finish(w, "FAILED", reason="QC_UNVERIFIED: the deferred qc-audit / UI projection was not proven done",
+                         qc_unverified=True)
+            return
+        ok = ctx.get("rc_prod") == 0 and custody.get("code") == "OK" and qc.get("code") == "OK"
+        self._finish(w, "DONE" if ok else "FAILED", ctx.get("out_wave"), None,
+                     **{**dict(ctx.get("out_detail") or {}), "qc_intake_code": qc.get("code")})
+
+    def _qc_worker(self) -> None:
+        """The one QC thread: wave items (QC_PENDING video waves) before background items (stills). Drains its queue
+        after a stop; exits once told to close and the queue is empty. Never touches a lease, the journal or custody."""
+        while True:
+            with self.cond:
+                while not self._qc_queue and not self._qc_closing:
+                    self.cond.wait(timeout=5.0)
+                if not self._qc_queue:
+                    return
+                item = next((i for i in self._qc_queue if not i["bg"]), self._qc_queue[0])
+                self._qc_queue.remove(item)
+            w = self.waves.get(item["wid"])
+            if w is None:
+                continue
+            got: Optional[Dict[str, Any]] = None
+            try:
+                got = self._qc_attempts(w, "", item["jd"])
+            except Exception:   # noqa: BLE001 - a QC bug must not strand a QC_PENDING wave: QC_UNVERIFIED below
+                got = None
+            if item["bg"] or w.state != "QC_PENDING":
+                continue
+            try:
+                self._qc_finish_wave(w, got)
+            except Exception as exc:   # noqa: BLE001 - never leave the wave QC_PENDING (workers would wait forever)
+                with self.cond:
+                    w.state = "FAILED"
+                    w.detail.update(reason=f"QC_UNVERIFIED: {type(exc).__name__}: {exc}"[:200], qc_unverified=True)
+                    self._sweep()
+                    self.cond.notify_all()
+                self._save_state()
 
     def _attempt(self, w: Wave, acct: str) -> str:
         """Run one attempt. Returns 'done' | 'requeue' | 'requeue_exclude' | 'wait:<s>' | 'busy' | 'retire:<why>'."""
@@ -1094,24 +1331,53 @@ class LaneRunner:
             if rc != 0:
                 self._finish(w, "FAILED", reason=f"PRE_FAILED rc={rc}")
                 return "done"
-        spec_path = self.logs / f"{stem}.spec.json"
-        rc, out = self._step("spec", self._cmd(
-            "muse_studio.cli", "lane-design", p["muse_film"], "spec", "--kind", w.kind, "--ids", ",".join(w.ids),
-            "--film-root", p["film_root"], "--wave-id", w.wave_id, "--account-id", acct, "--lease-key", lease_key,
-            "--epoch", str(p["epoch"]), "--muse-tag", p["muse_tag"], *w.spec_args, "--out", str(spec_path)),
-            stem, w, acct)
-        spec_out = _json(out)
-        children = spec_out.get("broker_children") or []
+        w.detail.pop("spec_dropped", None)   # item 5b: each attempt runs the spec on the whole wave again
+        w.detail.pop("spec_dropped_reason", None)
+
+        def spec(ids: Sequence[str], sfx: str) -> Tuple[int, Dict[str, Any], List[Any], str]:
+            spec_paths.append(self.logs / f"{stem}{sfx}.spec.json")
+            spec_path = spec_paths[-1]
+            rc, out = self._step("spec", self._cmd(
+                "muse_studio.cli", "lane-design", p["muse_film"], "spec", "--kind", w.kind, "--ids", ",".join(ids),
+                "--film-root", p["film_root"], "--wave-id", w.wave_id, "--account-id", acct, "--lease-key", lease_key,
+                "--epoch", str(p["epoch"]), "--muse-tag", p["muse_tag"], *w.spec_args, "--out", str(spec_path)),
+                stem + sfx, w, acct)
+            so = _json(out)
+            return rc, so, so.get("broker_children") or [], (f"SPEC_FAILED {so.get('code') or rc}: "
+                                                            f"{str(so.get('reason') or '')[:200]}")
+
+        spec_paths: List[Path] = []   # the last spec run is the one prepared
+        rc, spec_out, children, why = spec(w.ids, "")
+        if (rc != 0 or not spec_out.get("ok") or not children) and p["spec_prune"]:
+            # THROUGHPUT_WP1 item 5b: one shot's refusal (e.g. KF_LEAD_FACE_WEAK: S402: ...) failed the whole wave with
+            # 0 children. Still before any journal entry or lease: run the spec once more without the named ids. The
+            # wave's ids and fingerprint stay as planned; the dropped ids are reported in the detail.
+            named = named_ids(str(spec_out.get("reason") or ""), w.ids)
+            keep = [i for i in w.ids if i not in named]
+            if named and keep:
+                rc2, spec_out, children, why2 = spec(keep, "-p")
+                if rc2 != 0 or not spec_out.get("ok") or not children:
+                    why = f"{why} | {why2}"[:420]
+                else:
+                    rc = rc2
+                    w.detail.update(spec_dropped=[i for i in w.ids if i in named], spec_dropped_reason=why)
+                    self._timing("lane_spec_prune", self.clock(), self.clock(), "PRUNED", wave_id=w.wave_id,
+                                 account=acct, kind=w.kind, dropped=sorted(named), n=len(keep))
         if rc != 0 or not spec_out.get("ok") or not children:
-            self._finish(w, "FAILED", reason=f"SPEC_FAILED {spec_out.get('code') or rc}: "
-                                             f"{str(spec_out.get('reason') or '')[:200]}")
+            self._finish(w, "FAILED", reason=why)
             return "done"
+        spec_path = spec_paths[-1]
         kid_args: List[str] = []
         for c in children:
             kid_args += ["--child", str(c)]
         # from here an exception may leave a lease behind (acquire may even have succeeded without us seeing the token)
+        # item 5b (Codex pre-5 H1): a pruned wave's dropped ids are custody facts: they go into the SAME checked write
+        # before acquire, so a crash before the runner state is saved still resumes with the ids actually sent
+        pruned = ({"spec_dropped": list(w.detail["spec_dropped"]),
+                   "spec_dropped_reason": str(w.detail.get("spec_dropped_reason") or "")}
+                  if w.detail.get("spec_dropped") else {})
         if not self._journal_put(lease_key, account=acct, wave_id=w.wave_id, kind=w.kind, jd="", jd_path="",
-                                 producer=False, rc=1, pid=os.getpid(), started_at=_iso(self.clock())):
+                                 producer=False, rc=1, pid=os.getpid(), started_at=_iso(self.clock()), **pruned):
             # no durable record of the custody we are about to create: take no lease, send nothing
             self._journal_drop(lease_key)
             w.attempts -= 1
@@ -1186,14 +1452,32 @@ class LaneRunner:
         token = tok_line = cust["token"] = ""  # noqa: F841 - drop the secret as soon as the producer is done
         cust["rc"] = rc_prod
         self._journal_put(lease_key, rc=rc_prod, producer_pid=0)
+        # THROUGHPUT_WP1 item 2: with qc_async the account's intake defers qc-audit / UI projection (the async-collect
+        # path keeps today's intake)
+        defer = p["qc_async"] and not p["async_collect"]
         intake_argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code", str(rc_prod),
-                                *self._qc_scope_args())
+                                *self._qc_scope_args(), *(["--defer-muse-steps"] if defer else []))
         rc, out = self._step("intake", intake_argv, stem, w, acct)
         intake = _json(out)
         if p["async_collect"] and rc_prod not in (0, EXIT_HALTED) and self._submitted_no_result(jd_path):
             return self._collect(w, acct, jd, jd_path, lease_key, stem, rc_prod, intake)
         intake, unsettled = self._settled_intake(w, acct, stem, intake_argv, intake)
-        ok = rc_prod == 0 and intake.get("code") == "OK" and not unsettled
+        proven = not unsettled and self._proven_settled(intake)
+        # mode: "" = today (qc ran in the intake) | "video_async" | "stills_bg" | "inline" | "unverified"; ``qc`` = the
+        # intake that ran the Muse steps. The custody intake (``intake``) alone feeds the gates, custody and journal.
+        mode, qc = "", intake
+        custody_path = ""
+        if defer and self._runner_deferred(intake):
+            custody_path = self._keep_custody(w, intake)
+            clean = proven and rc_prod != EXIT_HALTED and intake.get("code") == "OK" and not self.stop_event.is_set()
+            if clean:
+                mode = "video_async" if w.kind == "video" else "stills_bg"
+            elif proven:   # a hard case: run the deferred Muse steps now, on the account path (today's cost)
+                got = self._qc_attempts(w, acct, jd)
+                mode, qc = ("inline", got) if got is not None else ("unverified", {})
+            else:   # custody not proven: held as today; the qc stays owed in qc_deferred for the end drain
+                mode, qc = "unverified", {}
+        ok = rc_prod == 0 and intake.get("code") == "OK" and qc.get("code") == "OK" and not unsettled
         kf_detail: Dict[str, Any] = {}
         kf_wave: Optional[Wave] = None
         if not ok:
@@ -1201,13 +1485,30 @@ class LaneRunner:
         verdict, out_detail, out_wave = self._outage_gate(w, intake, jd_path,
                                                           self._resend_block(rc_prod, intake))
         self._custody.pop(acct, None)
-        proven = not unsettled and self._proven_settled(intake)
         if proven:   # intake PROVED the job settled: nothing is owed any more (anything else stays journalled)
             self._journal_drop(lease_key)
-        self._finish(w, "DONE" if ok else "FAILED", kf_wave or out_wave, verdict, job_dir=jd, lease_key=lease_key,
-                     producer_rc=rc_prod, intake_code=intake.get("code"), intake_state=intake.get("state"),
-                     children=[(c.get("slot_id"), c.get("state")) for c in intake.get("children") or []],
-                     **self._hold_detail(jd, unsettled), **kf_detail, **out_detail)
+        base = {"job_dir": jd, "lease_key": lease_key, "producer_rc": rc_prod, "intake_code": intake.get("code"),
+                "intake_state": intake.get("state"),
+                "children": [(c.get("slot_id"), c.get("state")) for c in intake.get("children") or []]}
+        if mode == "video_async":   # settled custody, QC owed: the account goes on, the QC thread finishes the wave
+            self._to_qc_pending(w, verdict, base, {"custody": intake, "rc_prod": rc_prod, "jd": jd,
+                                                   "out_detail": out_detail, "out_wave": out_wave},
+                                jd_path=jd_path, custody_intake=custody_path)
+        else:
+            extra: Dict[str, Any] = {}
+            if mode == "inline":
+                extra["qc_intake_code"] = qc.get("code")
+            if mode == "unverified" and w.kind == "video":   # Codex pre-1 H1: never MISSING -> retry for this wave
+                extra.update(qc_unverified=True, reason="QC_UNVERIFIED: the deferred qc-audit / UI projection did "
+                                                        "not run or was not proven done")
+                if proven and out_wave is not None:   # QC not proven: no automatic resend (design 4)
+                    out_detail = {k: v for k, v in out_detail.items() if k != "outage_resend"}
+                    out_detail["outage_resend_dropped"] = "QC_UNVERIFIED"
+                    out_wave = None
+            self._finish(w, "DONE" if ok else "FAILED", kf_wave or out_wave, verdict,
+                         **{**base, **self._hold_detail(jd, unsettled), **kf_detail, **out_detail, **extra})
+            if mode == "stills_bg":   # the stills feed reads kf_check (custody): QC runs in the background
+                self._qc_enqueue(w.wave_id, jd, bg=True)
         if rc_prod == EXIT_HALTED or intake.get("code") in STOP_CODES:
             self._stop(f"halted after {w.wave_id} on {acct}")
         if unsettled:   # the lease is not settled at the broker: this account must not take another batch
@@ -1234,6 +1535,8 @@ class LaneRunner:
             return False
         if any(isinstance(c, Mapping) and c.get("state") == "AMBIGUOUS" for c in intake.get("children") or []):
             return False
+        if LaneRunner._runner_deferred(intake):   # qc_async (Codex pre-1 M2): exactly the deferred steps are open
+            return True
         return intake.get("qc_state") not in STEP_OPEN and intake.get("ui_state") not in STEP_OPEN
 
     @staticmethod
@@ -1741,8 +2044,11 @@ class LaneRunner:
             a.idle_s += self.clock() - t_idle
             if w is None:
                 return
-            if isinstance(w, tuple):   # ("FEED", wave_id): only with a feed
-                self._run_feed(w[1])
+            if isinstance(w, tuple):   # ("FEED", wave_id) / ("PULL", idle accounts): only with a feed
+                if w[0] == "PULL":
+                    self._run_pull(w[1])
+                else:
+                    self._run_feed(w[1])
                 continue
             after = self.plan["reprobe_after_s"]
             if after and a.probed_at and self.clock() - a.probed_at >= after:   # before the broker's age limit
@@ -1802,12 +2108,23 @@ class LaneRunner:
         self.t_start = self.clock()
         self._resume()
         self._save_state()
+        qc_thread = None
+        if self.plan["qc_async"] or self._qc_queue:   # Codex pre-1 M4: also when a QC_PENDING wave was restored
+            qc_thread = threading.Thread(target=self._qc_worker, name="lane-qc", daemon=True)
+            qc_thread.start()
         threads = [threading.Thread(target=self._worker, args=(a,), name=f"lane-{a}", daemon=True)
                    for a in self.accounts]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
+        if qc_thread is not None:   # it drains its queue (sends nothing), then exits
+            with self.cond:
+                self._qc_closing = True
+                self.cond.notify_all()
+            qc_thread.join()
+        for w in [x for x in list(self.waves.values()) if x.state == "QC_PENDING"]:   # only a bug leaves one
+            self._qc_finish_wave(w, None)
         self._drain_qc()
         if self.plan.get("qc_scope") == "wave":
             self._qc_full_audit()
@@ -1823,7 +2140,8 @@ class LaneRunner:
 
 
 def run_plan(plan_path: Path, *, runner: Runner = default_runner,
-             feed: Optional[Callable[[Wave, str, Dict[str, Any]], Tuple[List[Wave], str]]] = None
+             feed: Optional[Callable[[Wave, str, Dict[str, Any]], Tuple[List[Wave], str]]] = None,
+             pull: Optional[Callable[[List[str]], Tuple[List[Wave], str]]] = None
              ) -> Tuple[Dict[str, Any], int]:
     """Exit 0 all DONE, 1 some wave not DONE or a Muse step still owed (code QC_DEFERRED / MUSE_STEP_FAILED, the jobs are
     listed under ``qc_deferred`` / ``qc_drain_issues``), 2 bad plan, 4 stopped by a halt."""
@@ -1832,7 +2150,8 @@ def run_plan(plan_path: Path, *, runner: Runner = default_runner,
         plan = load_plan(raw)
     except (OSError, ValueError) as exc:   # PlanError is a ValueError
         return {"ok": False, "code": "USAGE", "reason": f"{type(exc).__name__}: {exc}"[:300]}, 2
-    out = (LaneRunner(plan, runner=runner) if feed is None else LaneRunner(plan, runner=runner, feed=feed)).run()
+    out = (LaneRunner(plan, runner=runner) if feed is None else
+           LaneRunner(plan, runner=runner, feed=feed, **({"pull": pull} if pull is not None else {}))).run()
     halted = bool(out["stop_reason"]) and "halt" in out["stop_reason"].lower()
     all_done = out["counts"]["DONE"] == len(out["waves"])   # resend waves are added while running
     low = out["stop_reason"].startswith("LOW_DISK")

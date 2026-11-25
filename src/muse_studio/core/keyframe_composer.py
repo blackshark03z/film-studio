@@ -67,9 +67,14 @@ class KeyframeComposer:
     # Structured warnings of the last plan_missing_scene_keyframes call (reset on every call).
     last_plan_warnings: List[Dict[str, Any]] = []
 
+    # Portrait wording pulls the image model to 3:2/4:5 (agy 3-min run: 3 anchors came back 3:2 and were redrawn);
+    # the explicit horizontal cue keeps the frame 16:9.
+    WIDE_FRAME_CUE = "wide 16:9 horizontal cinema frame with generous background space left and right"
+
     TURNAROUND_PROMPTS = {
         "three_quarter": (
-            "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, "
+            "16:9 cinematic medium portrait, " + WIDE_FRAME_CUE + ", 45-degree three-quarter view, "
+            "looking slightly off-camera, "
             "preserving the exact face, hair, and wardrobe of Image 1."
         ),
         "full_body": (
@@ -312,7 +317,7 @@ class KeyframeComposer:
             gaze = ch.get("axis_gaze", "looking screen-right")
             anchor_setting = ch.get("anchor_setting") or "neutral realistic interior background softly blurred"
             prompt = (
-                f"16:9 cinematic medium close-up portrait film still, {visual_style}. "
+                f"16:9 cinematic medium close-up portrait film still, {cls.WIDE_FRAME_CUE}, {visual_style}. "
                 f"Subject: {ch.get('look_verbatim', ch.get('name'))}. "
                 f"Composition: {gaze}, eyes clearly open and attentive, {anchor_setting}, "
                 f"natural lighting, crisp facial details, five distinct fingers if hands visible. "
