@@ -24,6 +24,20 @@
   the tail after trim-out from the median (gap b); it is held because S2 owns face_identity.py.
   Waiting on: S1 (Codex pre-review 2), S2 (suite + Codex diff review), S3 (Codex diff review), gpt1min (lane running),
   3C probe (wave 2 BUDGET_EXCEEDED being handled). D: 6.5 GB.
+- 17:40 3C probe done: projects/probe_3c/_review/P3C_REPORT.md. 10 of 10 slots SPENT, 27 min lane wall, about 1.4 min
+  Muse time per slot when batched, intake 1.7-5.3 min per wave. Coordinator decisions:
+  - beat_merge_v2 silent chains: OFF. The 3-chains C1 and C2 fail the face gate, the camera is not locked and roles
+    swap. The 2-chain C5 is UNVERIFIED.
+  - Business-before-line: OFF (C3, C4 and C6 fail).
+  - Six-part prompt: not adopted (D6 WER 50 % vs control).
+  - Dialogue budget stays at 20 words per 10 s clip, unchanged. 18 words PASS; 24 words PASS on n=1, but lip-sync is
+    unreadable because the face is small; 30 words FAIL with a hard re-frame. So 24 stays UNVERIFIED.
+  - Binding ASR: QC Whisper.
+  - S3 builds chaining option A only (trim-out frame as a still ref). Muse continue-from-clip is UNVERIFIED because the
+    lane has no text ask.
+  - Lane defects sent to S1 (autopilot): the budget double-counts a registered take (cap workaround: probe_3c cap 15),
+    and a stale quota probe gives NO_ACCOUNT_LEASE.
+  - T2V-without-first-frame and the vosk-in-venv gap are logged in GAPS_FOUND.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
