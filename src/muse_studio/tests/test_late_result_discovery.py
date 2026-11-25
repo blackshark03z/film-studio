@@ -28,8 +28,9 @@ CLEAR_FLAGS = {"ambiguous": False, "unread": False, "unopened_named": False, "na
 
 
 class DiscoverClient(FakeClient):
-    def __init__(self, *, found=CHAT, exc=None, candidates=3, scanned=3, failure=None, inconclusive=None):
-        super().__init__()
+    def __init__(self, *, found=CHAT, exc=None, candidates=3, scanned=3, failure=None, inconclusive=None,
+                 result="zip"):
+        super().__init__(result=result)   # ``result`` = what the chat-URL check finds (None: no result card there)
         self.found, self.exc, self.candidates, self.scanned, self.failure = found, exc, candidates, scanned, failure
         # a full scan reports every flag; ``inconclusive={"unfinished": True}`` overrides single ones, ``False`` = no key
         self.inconclusive = (None if inconclusive is False else {**CLEAR_FLAGS, **(inconclusive or {})})
@@ -159,11 +160,59 @@ def test_a_failed_muse_task_is_its_own_outcome_and_writes_nothing(tmp_path, no_u
     assert _tree(job) == before
 
 
-def test_discover_is_not_used_when_a_chat_url_is_known(tmp_path, no_unpack):
+def test_discover_is_not_used_when_a_chat_url_finds_the_result(tmp_path, no_unpack):
     job = _gave_up_job(tmp_path)   # the receipt carries a chat URL
     client = DiscoverClient()
     out = _run(job, client, discover=True)
     assert out["status"] == "RECOVERED" and client.discover_calls == [] and len(client.calls) == 1
+    assert out["late_result"]["chat_url_source"] == "dispatch_receipt"
+
+
+def test_discover_is_not_used_without_the_flag_when_a_chat_url_is_known(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path)
+    client = DiscoverClient(result=None)
+    out = _run(job, client)
+    assert out["status"] == "NO_RESULT" and client.discover_calls == [] and len(client.calls) == 1
+    assert out["no_result_record"] == "" and "use --discover" in out["detail"]
+
+
+def test_receipt_chat_url_with_discover_and_a_conclusive_scan_writes_the_record(tmp_path, no_unpack):
+    """D29c gap on the real job 7b6707c5fb12: every dispatched job has a receipt chat URL, and --discover used to be
+    ignored then. The chat is checked first; when it holds nothing, the Activity tasks are searched too."""
+    job = _gave_up_job(tmp_path)
+    client = DiscoverClient(found=None, result=None)
+    out = _run(job, client, discover=True)
+    assert out["status"] == "NO_RESULT" and out["chat_url_source"] == "discovery", out
+    assert len(client.calls) == 1 and len(client.discover_calls) == 1
+    assert out["no_result_record"] == "no_result_check.json"
+    rec = json.loads(_tree(job)["no_result_check.json"])
+    assert rec["schema"] == 2 and rec["conclusive"] is True and rec["inconclusive"] == CLEAR_FLAGS
+
+
+def test_receipt_chat_url_with_discover_and_an_inconclusive_scan_writes_no_record(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path)
+    before = _tree(job)
+    client = DiscoverClient(found=None, result=None, inconclusive={"unfinished": True})
+    out = _run(job, client, discover=True)
+    assert out["status"] == "NO_RESULT" and out["no_result_record"] == "" and "unfinished" in out["detail"], out
+    assert len(client.calls) == 1 and len(client.discover_calls) == 1
+    assert _tree(job) == before
+
+
+def test_receipt_chat_url_with_discover_recovers_a_zip_found_only_in_the_activity_tasks(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path)
+    client = DiscoverClient(result=None)   # the receipt chat is empty, the Activity scan finds the card
+    out = _run(job, client, discover=True)
+    assert out["status"] == "RECOVERED", out
+    assert len(client.calls) == 1 and len(client.discover_calls) == 1
+    assert out["late_result"]["chat_url_source"] == "discovered"
+
+
+def test_receipt_chat_url_with_discover_reports_a_failed_muse_task(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path)
+    before = _tree(job)
+    out = _run(job, DiscoverClient(found=None, result=None, failure=FAILURE), discover=True)
+    assert out["status"] == "MUSE_TASK_FAILED" and _tree(job) == before
 
 
 def test_discover_is_not_used_when_the_zip_is_already_on_disk(tmp_path, no_unpack):

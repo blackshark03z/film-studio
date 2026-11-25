@@ -185,7 +185,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Muse chat URL found by the operator (only when the dispatch receipt has none)")
     p_rr.add_argument("--wait-s", type=float, default=60.0, help="How long to wait for the result card (s)")
     p_rr.add_argument("--discover", action="store_true",
-                      help="No receipt and no chat URL: look for <batch>_result.zip in the account's main Muse chat, "
+                      help="Also when the receipt chat holds no result (or there is no chat URL): look for "
+                           "<batch>_result.zip in the account's main Muse chat, "
                            "then open the Activity tasks nearest the submit time (read-only) until one shows it; a "
                            "task that proves the handoff never reached Muse exits 6 (MUSE_TASK_FAILED); no result "
                            "exits 3 and keeps the lease held")

@@ -177,9 +177,12 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
             return _out("NO_CHAT_URL", "no chat URL recorded; pass --chat-url, or --discover to search the account's "
                                        "recent chats for the result")
         try:
+            got = None
             if chat_url:
                 got = await client.recover_result_zip(account_id, chat_url, result_zip, wait_seconds=wait_seconds)
-            else:
+            # --discover: a recorded chat URL is only the first look. When it holds no result, the Activity tasks are
+            # searched as well (D29c: a chat-URL check alone proves nothing, and every dispatched job has a receipt URL).
+            if got is None and discover:
                 subs = [s.get("submitted_epoch") for s in (old.get("unconfirmed_submissions") or [])
                         if isinstance(s, dict)]
                 subs = [float(x) for x in subs if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0]
