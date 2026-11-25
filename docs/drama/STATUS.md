@@ -146,6 +146,10 @@
 - H2 design (AP1): "design changed" = current render_fingerprint differs from the last-send fingerprint in
   BATCHES_V2/*/render_fingerprints.json (farmer25_ap1 probe: 76/99 equal, the 23 different are exactly the redesigned
   ones); unchanged/unknown keeps attempts, at cap refuses CAP_REACHED; same cap on approve's STILL_* requeue.
+- Owner 2026-11-25 ("Yes, after AP1"): InnoMuse wave I2 starts once AP1 finishes (plan
+  docs/muse/INNOMUSE_ADOPTION_PLAN.md: read-only spike on one real session first; `__mss` RPC only as download
+  fallback, never to send/cancel; `session_id` into the job-dir ledger after contract + intake parity update).
+  Why now: helps reconcile AMBIGUOUS batches (receipt without slot_id) and takes stuck without a Download button.
 - Test env: C: has ~4.9 GB free, below the 5 GB LOW_DISK floor -> lane_runner tests fail falsely when TMP is on C:.
   Run pytest with TMP=TEMP=D:/film-work/_pytest_tmp.
 
