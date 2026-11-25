@@ -91,3 +91,55 @@ def test_ingestor_keeps_lines_that_fit_whole(text):
     from muse_studio.core.script_ingestor import ScriptIngestor
 
     assert ScriptIngestor._split_long_dialogue(text) == [text]
+
+
+# --- 3A-5: a still draws at most two characters, and dropping a third is never silent ---
+
+def _three_person_bible():
+    return {
+        "characters": [
+            {"id": cid, "name": cid, "look_verbatim": f"{cid} wears a grey coat.", "anchor_image": f"{cid}.png"}
+            for cid in ("A", "B", "C")
+        ],
+        "locations": [{"id": "HALL", "look_verbatim": "A hallway."}],
+    }
+
+
+def _plan(tmp_path, present, caplog):
+    import logging
+    from PIL import Image
+    from muse_studio.core.keyframe_composer import KeyframeComposer
+    from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+
+    anchors = tmp_path / "assets" / "anchors"
+    anchors.mkdir(parents=True, exist_ok=True)
+    for cid in ("A", "B", "C"):
+        Image.new("RGB", (640, 360), (90, 90, 90)).save(anchors / f"{cid}.png")
+    beats = [{
+        "beat_id": "B1", "shot_id": "S1", "chapter_id": "CH01", "location": "HALL",
+        "dialogue": "We are late.", "speaker": "A", "characters_present": present,
+    }]
+    compiled = ScreenplayCompiler.compile_shots(_three_person_bible(), beats)
+    with caplog.at_level(logging.WARNING, logger="muse_studio.core.keyframe_composer"):
+        planned = KeyframeComposer.plan_missing_scene_keyframes(_three_person_bible(), compiled, tmp_path)
+    return KeyframeComposer, planned
+
+
+def test_third_present_character_is_reported_not_silently_dropped(tmp_path, caplog):
+    composer, planned = _plan(tmp_path, ["A", "B", "C"], caplog)
+    (warning,) = composer.last_plan_warnings
+    assert warning["code"] == "REF_CHARACTER_DROPPED"
+    assert warning["shot_id"] == "S1"
+    assert warning["kept"] == ["A", "B"]
+    assert warning["dropped"] == ["C"]
+    assert warning["limit"] == 2
+    assert any("REF_CHARACTER_DROPPED" in r.getMessage() and '"C"' in r.getMessage() for r in caplog.records)
+    # the limit itself is unchanged: two character refs at most (C.png never reaches the batch)
+    ref_names = {p.name for item in planned for p in item.reference_images}
+    assert "C.png" not in ref_names and {"A.png", "B.png"} <= ref_names
+
+
+def test_two_present_characters_raise_no_warning(tmp_path, caplog):
+    composer, _ = _plan(tmp_path, ["A", "B"], caplog)
+    assert composer.last_plan_warnings == []
+    assert not [r for r in caplog.records if "REF_CHARACTER_DROPPED" in r.getMessage()]
