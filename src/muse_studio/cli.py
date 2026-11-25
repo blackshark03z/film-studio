@@ -1253,7 +1253,8 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
         from studio_face import face_identity
         # T2: the compiler drops lead_face_required; read the framing-gate flag back from beats.json by beat_id
         flagged = framing_gate.shot_with_beat_flag(shot, pdir)
-        ctx = face_identity.build_context(flagged, chars, face_identity.anchors_dir_for(shot, pdir), lead=lead)
+        ctx = face_identity.build_context(flagged, chars, face_identity.anchors_dir_for(shot, pdir), lead=lead,
+                                         ref_pack_v2=face_identity.ref_pack_v2_for_project(pdir))
     except Exception as exc:  # noqa: BLE001
         return not_run(f"FACE_GATE_CONTEXT_ERROR: {type(exc).__name__}: {exc}")
     return {**shot, "face_gate": ctx} if ctx.get("anchors") else shot
