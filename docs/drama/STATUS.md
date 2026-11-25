@@ -1,3 +1,17 @@
+# 2026-11-25 night (latest) — 3B merged (7f44f9f9), pushed, tag studio-rt-20261125-14 built; 3C next
+- Codex rounds on 3B: BLOCK (H1 resume re-direct, H2 frozen fill content, H3 restage_red EWS->WS, M4 backspace
+  regex) -> BLOCK (resume left BEAT_MERGE_FAILED/PENDING, DIRECTOR_PASS_FAILED behind an OK finish) -> NO HIGH, MERGE
+  (D:/film-work/_codex/review_p3b3_out.md). Fix commits b1b98f97, fa1533b7, 74b59e5b, 57e68e9f.
+- Resume rules now: merged list + stills/takes -> existing beats.json resumed and its merge report reconciled from
+  merged_from; beats.directed.json resumed only with a valid report (no error, matching source_sha256), else the pass
+  is rebuilt with frozen beats/fills verbatim. Trade-off: a bible-only change no longer re-runs the pass (as compile).
+- Merge set on main: 1152 passed, 2 skipped (D:/film-work/_merge_3b.log); branch full set 1193 passed.
+  Runtimes kept: -13, -14 (-12 pruned; next build uses --browsers-from D:/film-work/_rt/studio-rt-20261125-14.browsers).
+  D: free 6.61 GB.
+- Defaults: director_pass True for new projects; beat_merge_v2 never written (OFF until 3C proves it).
+- Next: 3C probe per D:/film-work/_codex/brief_p3c.md rev 2 on lane tag studio-rt-20261125-14.
+- Parked D:/film-work/_wt_beatmerge (codex/beat-merge, uncommitted old beat_merge.py) is superseded by 3B; retire later.
+
 # 2026-11-25 night (later) — 3B implemented, Codex post-review BLOCK, fix round running
 - Branch claude/p3b-merge-director (worktree D:/film-work/_wt_p3b), 5 commits on e2da6731, head 8d980c3b:
   merge v2 (core/beat_merge.py, behind world_rules.beat_merge_v2, never written by default), pre_action_s timeline,
