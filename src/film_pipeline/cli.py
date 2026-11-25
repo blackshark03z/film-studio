@@ -302,6 +302,8 @@ def _lane(args: argparse.Namespace) -> int:
             out, code = {"ok": False, "code": "USAGE", "reason": "autopilot needs --spec"}, 2
         elif args.requeue:
             out, code = AP.requeue(args.spec, args.requeue.split(","), args.requeue_reason)
+        elif args.approve:
+            out, code = AP.approve(args.spec, args.approve, args.why)
         else:
             out, code = AP.run_autopilot(args.spec)
         _emit(out)
@@ -824,7 +826,9 @@ def main(argv: list[str] | None = None) -> int:
                     "autopilot --spec FILE: drive one film to PASS in bounded rounds of `run` (stills, then video, "
                     "routing defects, reconciling held takes); exit 0 DONE, 1 stopped, 2 usage, 3 already running. "
                     "autopilot --spec FILE --requeue ID[,ID]: put stills/shots of a stopped run back to PENDING after an "
-                    "upstream fix (exit 3 while running, with a round in flight or for a held slot).")
+                    "upstream fix (exit 3 while running, with a round in flight or for a held slot). "
+                    "autopilot --spec FILE --approve ID=PATH [--approve ...] --why TEXT: agent review PASS of flagged "
+                    "stills (lane-design promote) / takes (promote-take --allow-qc-reject), signed in approvals.jsonl.")
     ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt", "onboard", "run", "autopilot"])
     ln.add_argument("--muse-film", type=Path, help="onboard: the Muse project directory")
     ln.add_argument("--cap", help="onboard: the film's muse_requests cap (a number or 'unlimited'; required on create)")
@@ -835,6 +839,9 @@ def main(argv: list[str] | None = None) -> int:
     ln.add_argument("--requeue", default="", help="autopilot: comma-separated still / shot ids to put back to PENDING "
                     "(stills re-key from attempts 0; a PASS shot is re-made; refused while the autopilot runs)")
     ln.add_argument("--requeue-reason", default="", help="autopilot --requeue: reason recorded on each item")
+    ln.add_argument("--approve", action="append", default=[], help="autopilot: ID=PATH of a flagged still (take png) "
+                    "or shot (clip) the agent review passed; repeatable; refused while the autopilot runs")
+    ln.add_argument("--why", default="", help="autopilot --approve: the review evidence (required)")
     ln.add_argument("--plan", type=Path, help="run: the wave plan (JSON): accounts pull waves from one shared queue")
     ln.add_argument("--job", default="", help="intake/status: the job_key or the 12-hex job_dir")
     ln.add_argument("--jobs-db", type=Path, help="job database (default: <state dir>/studio_jobs.sqlite3)")
