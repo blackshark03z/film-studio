@@ -102,9 +102,11 @@ Phase 2 — find out what we got wrong about Muse (read-only, runs during phase 
   S-review: the 4 external Muse skills (Owner 2026-11-25), each idea marked ADOPT / HAVE / REJECT / UNPROVEN.
   Output: one ranked gap list, written into this file under Phase 3. No code yet.
 Phase 3 — one batch of fixes, ranked (decided 2026-11-25 from the M-audit D:/film-work/_codex/muse_audit_out.md and
-  the S-review). Correction to the audit: it says a 5 s request is unreliable (old pilot: 14/14 came back 10 s), but
-  our own farmer25 takes show Muse honours 5 s now (274 raw clips at 5.0 s, receipts duration_seconds 5.0), so clip
-  length is a real choice (5 or 10; >10 untested). The 3.5 s default was our choice, not a Muse limit.
+  the S-review). Owner confirmed 2026-11-25: Muse renders every
+  shot at 10 s natively; shorter or longer clips are the Muse agent cutting or joining renders. So a 5 s request
+  is a 10 s render cut down by the agent (farmer25: 274 clips at 5.0 s), and we then trimmed again to 3.5 s: about
+  two thirds of each paid render thrown away on silent shots. Rule from now: always request 10 s and choose the
+  window ourselves (inserts and reactions too: a short use is our edit, not a short request).
   3A quick logic fixes, one executor, no Muse spend:
      - lines of 3 characters or fewer treated as silent (`film_qc_engine.py:1729`, ASR gate `:1821`): "No." / "Go!" must
        take the dialogue path (audit row 4).
@@ -117,7 +119,7 @@ Phase 3 — one batch of fixes, ranked (decided 2026-11-25 from the M-audit D:/f
        `keyframe_composer.py:423`, `:480`) instead of failing silently (row 3).
   3B beats sized for 7-10 s screen time at the chunker (row 1), together with T5-B wiring of the director pass.
   3C one probe batch, at most 2 x 6 slots on one account, settles the open capability questions together:
-     duration request 5/10/15 s on one T0 (is >10 s possible); one 10 s silent clip with 2-3 timed sub-beats vs
+     one 10 s silent clip with 2-3 timed sub-beats vs
      separate clips (low-risk actions); text-to-video for an empty establishing shot vs keyframe-first; dialogue
      18/24/30 words (full words, speech tail); the already-coded six-part prompt arm; ask the agent in text whether
      `--last-frame-image` exists.
