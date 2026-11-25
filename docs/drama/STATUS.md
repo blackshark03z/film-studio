@@ -233,6 +233,12 @@
   * QUEUED after Blocking merges (screenplay_compiler/keyframe_composer): Causal state WP = #5 KF state_in/state_out
     (agy S410 nails spilled before the kick), M4 post camera obeys restraint, #2 climax/motif from treatment beats.
   * QUEUED after Throughput: #7 runtime from kept windows (preprod).
+- I2 MERGED 2026-11-26 (ac2c5410, branch claude/admiring-greider-8c882a): muse_session_id recorded per sent batch
+  (informational, never custody evidence); read-only page-RPC zip download fallback (allowlist sessions.list,
+  chat.history, fs.raw; refused in Python and in the page). Codex round 3 no High; child suite 630 passed;
+  coordinator: I2 tests 155 passed on branch, 137 passed on main after merge. NOT yet exercised on a real Muse batch.
+  Throughput + Blocking WPs hit the 5-hour limit and were resumed. Sound & Delivery / Dialogue QC cards: the app
+  refused auto-start on event turns, waiting for an Owner click.
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
