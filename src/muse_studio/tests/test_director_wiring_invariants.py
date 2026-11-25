@@ -410,10 +410,9 @@ def test_finish_never_re_merges_a_merged_project_that_has_stills(tmp_path):
     kf.mkdir(parents=True, exist_ok=True)
     (kf / "keyframes_index.json").write_text(json.dumps({man["shots"][0]["shot_id"]: "s.png"}), encoding="utf-8")
     (kf / "s.png").write_bytes(b"x")
-    before = (P / "beats.json").read_bytes()
-    code, rep = pp.finish(P, force=True)
-    assert code == 5 and "renumber" in rep["error"]
-    assert (P / "beats.json").read_bytes() == before
+    code, rep = pp.finish(P, force=True)                      # resumes the existing list (see the Codex tests below)
+    assert code == 0, rep.get("error")
+    assert json.loads((P / "beats.json").read_text(encoding="utf-8")) == beats
 
 
 # ------------------------------------------------------------------------------------------------ 4 + 6
@@ -467,3 +466,94 @@ def test_finish_rerun_with_a_still_keeps_the_framing_the_still_was_drawn_for(tmp
     assert pp.finish(P)[0] == 0
     second = json.loads((P / dw.DIRECTED_NAME).read_text(encoding="utf-8"))["beats"]
     assert [(b["beat_id"], b["framing"]) for b in second] == [(b["beat_id"], b["framing"]) for b in first]
+
+
+# ------------------------------------------------------------------------------------------------ Codex post-review
+
+
+def test_finish_rerun_resumes_the_directed_file_and_never_re_directs(tmp_path, monkeypatch):
+    P = _answers(tmp_path)
+    assert pp.finish(P)[0] == 0
+    doc = json.loads((P / dw.DIRECTED_NAME).read_text(encoding="utf-8"))
+    doc["beats"][0]["action_summary"] = "Approved directed action."
+    (P / dw.DIRECTED_NAME).write_text(json.dumps(doc), encoding="utf-8")
+    before = (P / dw.DIRECTED_NAME).read_bytes()
+    calls = []
+    real = dw.run_director_pass
+    monkeypatch.setattr(dw, "run_director_pass", lambda *a, **k: calls.append(1) or real(*a, **k))
+    code, rep = pp.finish(P)
+    assert code == 0, rep.get("error")
+    assert calls == []                                           # resumed, the pass did not run again
+    assert (P / dw.DIRECTED_NAME).read_bytes() == before         # nothing rewritten
+    man = json.loads((P / "shots_manifest.json").read_text(encoding="utf-8"))
+    assert any("Approved directed action." in s["compiled_prompt"] for s in man["shots"])
+    assert rep["director_pass"]["state"] == "resumed"
+
+
+def test_finish_with_a_merged_project_and_stills_resumes_the_existing_list(tmp_path):
+    P = _answers(tmp_path, muse_request_10s=True, director_pass=True, beat_merge_v2=True)
+    assert pp.finish(P, force=True)[0] == 0
+    beats = json.loads((P / "beats.json").read_text(encoding="utf-8"))
+    beats[0]["merged_from"] = [beats[0]["beat_id"], "B999"]                      # pretend a merge happened
+    (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    man = json.loads((P / "shots_manifest.json").read_text(encoding="utf-8"))
+    kf = P / "assets" / "keyframes"
+    kf.mkdir(parents=True, exist_ok=True)
+    (kf / "keyframes_index.json").write_text(json.dumps({man["shots"][0]["shot_id"]: "s.png"}), encoding="utf-8")
+    (kf / "s.png").write_bytes(b"x")
+    code, rep = pp.finish(P, force=True)
+    assert code == 0, rep.get("error")
+    assert json.loads((P / "beats.json").read_text(encoding="utf-8")) == beats     # the existing list, not a re-cut
+    assert rep["beat_merge"]["state"] == "resumed"
+
+
+def test_a_frozen_fill_is_kept_verbatim_from_the_previous_file_never_regenerated():
+    bible = _bible(muse_request_10s=True, director_pass=True)
+    src = _movie()
+    first = dw.direct(bible, src, {})
+    fill = next(b for b in first["beats"] if (b.get("director_pass") or {}).get("inserted"))
+    prev = json.loads(json.dumps(first["beats"]))
+    for b in prev:
+        if b["beat_id"] == fill["beat_id"]:
+            b["action_summary"] = "Approved silent composition."
+    second = dw.direct(bible, src, {fill["beat_id"]: "still drawn"}, prev)
+    got = next(b for b in second["beats"] if b["beat_id"] == fill["beat_id"])
+    assert got == next(b for b in prev if b["beat_id"] == fill["beat_id"])
+    # an unfrozen fill is regenerated as before
+    third = dw.direct(bible, src, {}, prev)
+    assert next(b for b in third["beats"] if b["beat_id"] == fill["beat_id"])["action_summary"] != \
+        "Approved silent composition."
+
+
+def test_restage_red_without_a_character_never_tightens_when_not_allowed():
+    bible, beat, manifest, _ = _red("Extreme Wide Shot")
+    beat["characters_present"] = []
+    beat["speaker"] = None
+    beat["action_summary"] = "A machine pours water into a cup."
+    beat["opening_state"] = "The machine stands still."
+    manifest = {"shots": [{"shot_id": "S001", "beat_id": "B001", **beat}]}
+    ratings = pp.rate_manifest(manifest, bible)
+    assert ratings["S001"]["level"] == "RED"
+    legacy = json.loads(json.dumps(beat))
+    pp.restage_red([legacy], manifest, ratings, bible, False)
+    assert legacy["framing"] == "Wide Shot"                       # flag-off behaviour is unchanged
+    log = pp.restage_red([beat], manifest, ratings, bible, False, allow_tighten=False)
+    assert log and beat["framing"] == "Extreme Wide Shot"
+
+
+def test_listener_side_and_props_part_of_a_string_contract():
+    from muse_studio.core import director_pass as dpass
+    assert dpass._listener_anchor({"listener_side": "screen-left"}).get("side") == "left"
+    mode = dpass._contract_mode({"contract": "Anna -> Ivan; listener VISIBLE; gaze axis; props phone on desk"})
+    assert "phone" not in mode
+    assert "phone" in dpass._contract_mode({"contract": "Anna -> Ivan; on the phone; listener OFF_FRAME"})
+
+
+def test_no_source_file_carries_a_control_character():
+    root = Path(pp.__file__).resolve().parents[1]
+    bad = []
+    for path in root.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if any(c in text for c in "\x07\x08\x0c"):
+            bad.append(str(path.relative_to(root)))
+    assert bad == []
