@@ -169,6 +169,13 @@ if "real_stub" in patches:   # a REAL (non-simulate) lane run with a stub Muse c
                 if lease_guard is None or not lease_guard():
                     raise hmc.LeaseLostException("the lease guard refused")
             touch("enter")
+            if os.environ.get("LANE_TEST_SESSION"):   # I2: the client found the batch's Muse session after the Enter
+                hmc.write_dispatch_receipt(output_dir, {"schema": "muse_dispatch_receipt/v1", "account_id": account_id,
+                                                        "handoff_zip": f"{batch_id}_handoff.zip",
+                                                        "expected_result_zip": f"{batch_id}_result.zip",
+                                                        "submitted_at": "", "submitted_epoch": time.time(),
+                                                        "chat_url": "", "muse_session_id": os.environ["LANE_TEST_SESSION"],
+                                                        "muse_session_source": "sessions.list"})
             if mode == "crash_after_enter":
                 err = RuntimeError("the connection died after the Enter")
                 err.submitted = True

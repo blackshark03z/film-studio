@@ -24,12 +24,14 @@ try:
     from .batch_packager import BatchPackager, KeyframeItem, ShotItem, compute_sha256
     from .chrome_orphan_guard import kill_orphan_profile_chrome
     from .config import DEFAULT_MUSE_URL
+    from . import muse_rpc
 except ImportError:
     from core import send_halt, stage_timings
     from core.account_manager import BLOCK_TEXT_MARKERS, CHALLENGE_PROBE_JS, AccountManager, challenge_reason
     from core.batch_packager import BatchPackager, KeyframeItem, ShotItem, compute_sha256
     from core.chrome_orphan_guard import kill_orphan_profile_chrome
     from core.config import DEFAULT_MUSE_URL
+    from core import muse_rpc
 
 
 def _mark_submitted(exc: BaseException) -> None:
@@ -41,6 +43,16 @@ def _mark_submitted(exc: BaseException) -> None:
 
 
 DISPATCH_RECEIPT_NAME = "dispatch_receipt.json"
+# I2: after the Enter, look up the batch's Muse session (read-only page RPC) at most this often until found.
+SESSION_CAPTURE_EVERY_S = 20.0
+SESSION_CAPTURE_TIMEOUT_S = 25.0
+
+
+def batch_id_of_result_zip(name: str) -> str:
+    """``<batch>`` of ``<batch>_result.zip`` / ``<batch>_kf_result.zip`` (``""`` for any other name)."""
+    import re
+    m = re.match(r"^([0-9A-Za-z][0-9A-Za-z_\-]*?)_(?:kf_)?result\.zip$", str(name or ""))
+    return m.group(1) if m else ""
 
 # Wait between attaching the handoff and pressing Enter. The old 2 s + 1 s/MB (cap 60 s) sent 37-41 MB handoffs
 # before the upload finished: the Muse agent then reported the file missing from user files and no result ever came
@@ -743,6 +755,17 @@ class HeadlessMuseClient:
                 if force and submitted:
                     write_dispatch_receipt(expected_result_zip.parent, receipt)
 
+            session_next = 0.0
+
+            async def _note_session_id() -> None:
+                # I2, after the Enter only: the batch's Muse session id as an informational pointer in the receipt
+                # (never custody evidence). Read-only page RPC, best-effort: never raises, never changes the outcome.
+                nonlocal session_next
+                if not submitted or page is None or receipt.get("muse_session_id") or time.time() < session_next:
+                    return
+                session_next = time.time() + SESSION_CAPTURE_EVERY_S
+                await self._capture_session_id(page, receipt, expected_result_zip)
+
             try:
                 launch_args: Dict[str, Any] = {
                     "user_data_dir": str(profile_dir),
@@ -856,6 +879,7 @@ class HeadlessMuseClient:
                 while time.time() - start_t < timeout_seconds:
                     _note_chat_url()
                     await self._check_page_errors(page, account_id)
+                    await _note_session_id()
                     card = await self._find_attachment_card(page, expected_zip_name)
                     if card is not None:
                         found_card = card
@@ -931,6 +955,25 @@ class HeadlessMuseClient:
                             await pw.stop()
                         except Exception:
                             pass
+
+    @staticmethod
+    async def _capture_session_id(page: Any, receipt: Dict[str, Any], expected_result_zip: Path) -> bool:
+        """I2: look up the Muse session of the batch `receipt` describes (read-only page RPC) and, when exactly one
+        session matches, record it in the receipt and rewrite `dispatch_receipt.json` next to the result zip. Call only
+        after the Enter (the receipt already exists then). An informational pointer, never custody evidence.
+        Best-effort: returns False on any failure and never raises."""
+        try:
+            sid = await asyncio.wait_for(muse_rpc.find_batch_session(
+                page, batch_id=batch_id_of_result_zip(Path(expected_result_zip).name),
+                handoff_zip=str(receipt.get("handoff_zip") or ""), submitted_epoch=receipt.get("submitted_epoch")),
+                timeout=SESSION_CAPTURE_TIMEOUT_S)
+        except Exception:
+            return False
+        if not sid:
+            return False
+        receipt["muse_session_id"] = sid
+        receipt["muse_session_source"] = "sessions.list"
+        return write_dispatch_receipt(Path(expected_result_zip).parent, receipt)
 
     async def _download_from_card(self, page: Page, found_card: Any, expected_result_zip: Path,
                                   expected_zip_name: str, account_id: Optional[str] = None,

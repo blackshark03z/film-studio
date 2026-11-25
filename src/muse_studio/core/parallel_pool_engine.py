@@ -43,8 +43,10 @@ try:
         NeedsLoginException,
         QuotaExceededException,
         SessionInvalidException,
+        read_dispatch_receipt,
     )
     from .keyframe_composer import KeyframeComposer
+    from .muse_rpc import SESSION_ID_RE
     from .lane_leases import LaneContext, LeaseRegistry, heartbeat_interval_s
     from .prompt_repair_agent import PromptRepairAgent
     from . import lane_producer, send_halt, stage_timings
@@ -69,8 +71,10 @@ except ImportError:
         NeedsLoginException,
         QuotaExceededException,
         SessionInvalidException,
+        read_dispatch_receipt,
     )
     from core.keyframe_composer import KeyframeComposer
+    from core.muse_rpc import SESSION_ID_RE
     from core.lane_leases import LaneContext, LeaseRegistry, heartbeat_interval_s
     from core.prompt_repair_agent import PromptRepairAgent
     from core import lane_producer, send_halt, stage_timings
@@ -1858,14 +1862,34 @@ class ParallelPoolEngine:
                 for s in slots
             ]
             by_slot = {e["slot_id"]: e for e in entries}
+            batches_dir = job_dir / lp.BATCHES_DIR
+            out_dir = batches_dir / batch_id
+            out_dir_made = [False]   # only a receipt in the batch dir THIS send created is read
+
+            def note_session_id() -> None:
+                # I2: the Muse session id the client found after the Enter (dispatch receipt) as an informational
+                # pointer on every entry; never custody evidence, never read by intake. Best-effort, never raises.
+                if not out_dir_made[0]:
+                    return
+                try:
+                    sid = (read_dispatch_receipt(out_dir) or {}).get("muse_session_id")
+                    if not (isinstance(sid, str) and SESSION_ID_RE.match(sid)):
+                        return
+                    for e in entries:
+                        if e.get("muse_session_id") in (None, sid):
+                            e["muse_session_id"] = sid
+                        else:
+                            e["muse_session_id_conflict"] = True
+                except Exception:
+                    pass
 
             def flush() -> None:
+                note_session_id()
                 lp.write_json_durable(ledger_path, {"ttl_min": ttl_min, "entries": entries})
 
             flush()  # durable BEFORE the send: a kill from here on leaves PENDING_SEND (blocking, never auto-released)
-            batches_dir = job_dir / lp.BATCHES_DIR
-            out_dir = batches_dir / batch_id
             out_dir.mkdir(parents=True, exist_ok=False)
+            out_dir_made[0] = True
             _write_json_atomic(out_dir / BATCH_FINGERPRINTS_FILE,
                                {"batch_id": batch_id, "take": 1, "simulate": simulate, "shots": fps})
             kw: Dict[str, Any] = {}

@@ -495,6 +495,18 @@ dirs, one per destination volume.
 **`unconfirmed_submissions.json`** — job dir
 - Entries: `shot_id`, `batch_id`, `take`, `submitted_at`, `submitted_epoch`, `fingerprint`, `status`, `reason`,
   `age_min`, history (`parallel_pool_engine.py` ~:1005-1015).
+- **I2 (optional, informational):** `muse_session_id`, the Muse session the batch was sent in, copied from the
+  dispatch receipt on every write after the Enter (`muse_session_id_conflict: true` if the receipt ever names a
+  different one). It is a pointer for an operator or a reconcile tool, **never custody evidence**: it never makes a
+  slot NOT_SENT_PROVEN or RESULT, never clears AMBIGUOUS, never ages or releases an entry, and its absence means
+  nothing (the lookup is best-effort; older jobs lack it). Intake ignores it; `lane_result.json`
+  `unconfirmed_submissions` carries the same entries. Not a schema change for readers (unknown keys are ignored).
+
+**`dispatch_receipt.json`** — `BATCHES_V2/<batch>/` (schema `muse_dispatch_receipt/v1`)
+- Written by the Muse client only once the Enter is issued: `account_id`, `handoff_zip`, `expected_result_zip`,
+  `submitted_at`, `submitted_epoch`, `chat_url`. Intake stages it and counts its existence as a send trace.
+- **I2 (optional):** `muse_session_id` + `muse_session_source` (`sessions.list` after the Enter, or
+  `download_fallback`), found by a read-only page RPC (`core/muse_rpc.py`); same "never evidence" rule as above.
 
 **`unconfirmed_keyframes.json`** — job dir
 - Keyframe ledger, same state model (`parallel_pool_engine.py:83`, :86).

@@ -211,7 +211,14 @@ inspect. It is **never custody evidence**.
   - A source scan: no other RPC method literal.
 
 ## 3. Codex pre-review
-(pending)
+- Run: `codex-review.sh` (gpt-6.1-sol, read-only) on the design in §2 plus the draft custody code, pinned at HEAD
+  `1640f151`. Prompt `D:/film-work/_codex/review_i2_pre_prompt.md`, verdict `review_i2_pre_out.md`, exit 0.
+- Verdict: **NO HIGH**. Codex also ran four in-memory intake checks and found marks, send traces, send ages and the
+  staged file set unchanged with the session metadata added.
+- Medium (accepted, goes to GAPS): the B14-adjacent rule tests do not replace contract §12/§14 parity. B14 fixtures
+  hold no job-dir ledger, so they cannot show that the new `flush()` output keeps parity. At merge, the candidate
+  runtime still needs the full B14 lanes→intake parity run and the runtime drills; the rule tests and the new parity
+  tests only add to that. §2.3 is read with this correction.
 
 ## 4. Implementation, test output and diff review
 (pending)
