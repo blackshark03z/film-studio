@@ -1,3 +1,14 @@
+# 2026-11-25 ~11:00 — scope freeze until the CH05-06 sample is delivered
+- Decision (coordinator, after Owner asked when the project ends): the only goal is the CH05-06 sample + BENCHMARK.md.
+  No new pipeline workstreams until it is delivered; open lessons/D-items go to a backlog. Still in flight and kept:
+  WS-C D29b/D29c (vid11 -> S523, 3 quarantined leases) and the L68 gamma test (sample exposure).
+- Stop rule for the restaged L69 shots: max 2 video sends each on -5; then best take trimmed to its passing window
+  or cut on the best existing take, residual defect logged in SAMPLE_REVIEW.md. No 3rd send.
+- Done = CH05-06 re-assembled with all checks run, BENCHMARK.md written, sample handed to the Owner (acceptance is
+  Owner-reserved).
+- Tag studio-rt-20261125-5 (85b179f1, manifest sha256 858f1558...edf1) built + pushed; farmer25 videos use -5 with
+  --strict-face. -3 kept (in use).
+
 # 2026-11-25 ~09:00 — D29 + L66/L68c/L69a/L68d/L69b/KF exposure merged; tag -4; a47 reconciled
 - Merged on main (pushed e9d81281): D29 021f5473 (`lane intake --reconcile-request-held`; reconcile accepts an
   already-final broker child only when it agrees: RESULT spent>0, FAILED_TERMINAL spent 0); WS-A 7d7594c2 (L66
