@@ -130,8 +130,55 @@ def _film_admission(film_root: str | Path | None, unit: str, broker: Broker) -> 
         # as generate's BUDGET_NOT_SET: only an experiment film is held by the machine daily cap alone
         return _no("BUDGET_NOT_SET", f"{film_id}: film.json budget has no cap in {unit}")
     legacy_root = L.import_legacy_spend(broker, root)
-    return _ok(film_id=film_id, film_key=L.film_scope(film_id, root), film_cap=cap,
-               film_baseline=numbers["film_baseline"], film_counted=numbers["film_counted"], legacy_root=legacy_root)
+    film_key = L.film_scope(film_id, root)
+    counted = _with_lane_aliases(numbers["film_counted"], film_id, film_key, broker)
+    return _ok(film_id=film_id, film_key=film_key, film_cap=cap,
+               film_baseline=numbers["film_baseline"], film_counted=counted, legacy_root=legacy_root)
+
+
+def _with_lane_aliases(counted: dict[str, float], film_id: str, film_key: str, broker: Broker) -> dict[str, float]:
+    """Lane reservations carry the lane child key as their take id (``<shot>_v<ver>_t<idx>``), while the film log
+    counts the registered take under its own id (``<generation>_t<N>``): without a bridge the cap check counts such a
+    take twice (ledger baseline + reservation; 3C probe: 9 slots under cap 9 refused "12 spent + 3 > cap 9"). The lane
+    jobs DB (next to the broker DB) records child_key -> log take id at REGISTERED; credit the child key with that
+    take's counted amount. Skipped (full count, refuse-never-overspend) when the jobs DB is missing or unreadable, when
+    one log take id maps to more than one child (or a child to
+    more than one take), when the child key is already a counted id, or when a live
+    reservation of this film scope already carries the log take id itself."""
+    from film_pipeline.agentic.lane_jobs import JOBS_DB_FILENAME
+    jobs_db = Path(broker.db_path).parent / JOBS_DB_FILENAME
+    if not jobs_db.is_file():
+        return counted
+    prefix = f"{film_id}:"
+    try:
+        conn = sqlite3.connect(f"file:{jobs_db.as_posix()}?mode=ro", uri=True, timeout=10.0)
+        try:
+            rows = conn.execute("SELECT child_key, take_id FROM children WHERE take_id != '' AND "
+                                "substr(job_key, 1, ?) = ?", (len(prefix), prefix)).fetchall()
+        finally:
+            conn.close()
+        bconn = sqlite3.connect(f"file:{Path(broker.db_path).as_posix()}?mode=ro", uri=True, timeout=10.0)
+        try:
+            direct = {r[0] for r in bconn.execute(
+                "SELECT take_id FROM reservations WHERE film_key = ? AND state IN ('RESERVED', 'SPENT')",
+                (film_key,))}
+        finally:
+            bconn.close()
+    except sqlite3.Error:
+        return counted
+    by_take: dict[str, set[str]] = {}
+    by_child: dict[str, set[str]] = {}
+    for child_key, take_id in rows:
+        by_take.setdefault(str(take_id), set()).add(str(child_key))
+        by_child.setdefault(str(child_key), set()).add(str(take_id))
+    out = dict(counted)
+    for take_id, kids in by_take.items():
+        if len(kids) != 1 or take_id not in counted or take_id in direct:
+            continue
+        child_key = next(iter(kids))
+        if child_key not in counted and len(by_child[child_key]) == 1:
+            out[child_key] = counted[take_id]
+    return out
 
 
 @_guard

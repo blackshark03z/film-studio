@@ -320,3 +320,50 @@ cannot be proven without real sends. Gap line added.
 26. Held → reconcile commands called in order with `--job` (fake runner); cleared → continue; still held after the
     max → STOP_HELD.
 27. A second autopilot on the same film → exit 3 AUTOPILOT_RUNNING.
+
+## Codex pre-review 2 (D:/film-work/_codex/s1/pre2_out.md, CHANGES REQUIRED) — responses
+
+All 8 findings were confirmed in the code and are accepted. The design changes below replace the matching text in the
+addendum.
+
+| # | Sev | Finding | Decision |
+|---|-----|---------|----------|
+| R1 | High | The custody journal is dropped before `_finish` (lane_runner.py:1125-1127, 1516-1518), so a crash between the journal drop and the feed's persist loses the feed | Feed **after** settle. `_finish(w)` saves the wave DONE/FAILED with `feed_pending` += 1 (in memory; `_none_left` is false while it is > 0). The feed runs outside the lock. Then `_add_fed(w, waves, stop)` inserts the waves under the lock, decrements, and calls `notify_all`. **Replay:** at autopilot start (and before each round), every DONE/FAILED wave in the runner state without a `fed_for` entry gets its feed run before the runner opens. The feed reads only durable facts (jobs DB, kf_check, scoped report) and is idempotent. The journal → `_finish` window is today's runner behaviour, unchanged. |
+| R2 | High | `outage_canary` defaults True (lane_runner.py:248); `_split_canary` (541-565) makes `_c1` waves and changes the parent's ids outside the persisted plan | Autopilot round plans set `outage_canary: false` (and `outage_resend_max: 0`, `qc_resend_max: 0`). Outage probing is the autopilot breaker's 1-shot canary round only. Test: a fed plan never contains a runtime-split wave. |
+| R3 | High | The ledger goes RESOLVED before broker settlement (lane_intake.py:2058-2075 vs 2555-2651); REFUSED can follow side effects | The "cleared" check reuses the runner's `_settled_intake` / `_positively_settled` (lane_runner.py:1375-1399). It is not a fork: they are called through a runner instance, or lifted unchanged to module functions. A held shot is clear only when all of these hold: (a) the ledger attempt is not blocking; (b) the job is REGISTERED/FAILED with `broker_settled=1`; (c) no RESERVED reservation is left for its child; (d) no custody journal entry. If the job is committed but unsettled → run plain `lane intake --job <jd>` (post-commit retry) before any reconcile flag. **DONE gate**, across all rounds: every item PASS + every job of the film satisfies (b)-(d) + no stop reason. |
+| R4 | High | A restage in the feed can move aside a still that a sibling in-flight take uses; design_check fingerprints first-frame bytes, so the sibling becomes INELIGIBLE_SPENT | A restage is **deferred**: the shot goes to `RESTAGE_WAIT` until every item whose first frame is that still has no wave PENDING/RUNNING/SUBMITTED (variants included). Its verdict is re-read, and only then is the restage decided. The check runs at each feed call and in the outer loop. |
+| R5 | Med | A variant needs `--parallel-take` on **both** take 1 and take 2 (lane_plan.py:258,290-291; lane_jobs.py:532-536; lane_ledger.py:335-341; broker.py:89-92,1120-1127) | Variant eligibility is decided when take 1 is queued. Then both waves are built with `parallel_take: true` before the first acquire. A shot that becomes eligible only after a reject gets its variant on the **next** attempt (new shot_version, both takes parallel). It never gets one added beside a plain take 1 already in flight. |
+| R6 | Med | Reconcile flags do not discover anything; late-result needs a downloaded zip and no-result needs `no_result_check.json` (lane_intake.py:1004-1018, 1074-1137) | The order per held job: (1) `python -m muse_studio.pool_runner recover-result <job_dir> --discover` (read-only, no send; exit 0 result / 3 none / 6 MUSE_TASK_FAILED); (2) the matching intake flag (`--reconcile-late-result` after exit 0; `--reconcile-request-held` for REQUEST_HELD reasons; `--reconcile-no-result` after exit 6, or after exit 3 when `checked_epoch - send_epoch` ≥ 7200 s); (3) the R3 clear check. Discovery is re-run once after send + 2 h when the first one was earlier. Then `STOP_HELD` + ATTENTION. |
+| R7 | Med | Workers exit on per-account eligibility (lane_runner.py:525-529) and ignore SUBMITTED (1470-1473, 500-501) | With `feed` set only: `_none_left` also counts SUBMITTED and `feed_pending`. The account-eligibility exit in `_next` is replaced by a wait (`cond.wait(5)`) until `_none_left`. With `feed=None` both are unchanged (invariant 2; test 19). |
+| R8 | Med | `run_plan` returns OK/exit 0 with all waves DONE even after a feed `stop_reason` (lane_runner.py:1742-1754) | The autopilot never reads OK from `run_plan` as DONE. It reads `stop_reason` from the runner summary first, and DONE is decided only by the R3 gate. `run_plan` itself is unchanged. |
+
+## 3C probe defects (coordinator, 2026-11-25; projects/probe_3c/_review/P3C_REPORT.md §5)
+
+**(1) Budget double count — fixed in this WP** (broker_api.py `_with_lane_aliases`; test tests/test_s1_budget_alias.py).
+- Lane reservations carry the child key (`<shot>_v<ver>_t<idx>`) as their take id. `film_budget` counts a registered take under its log id (`<gen>_t<N>`).
+- `broker._cap_refusal` credits `film_counted[take_id]`, so it never credited a lane take. Each one was counted as baseline + reservation: 9 under cap 9 was refused as "12 spent + 3 > cap 9".
+- `_film_admission` now adds, from the lane jobs DB (`children.child_key → take_id`, written at REGISTERED), an alias `counted[child_key] = counted[log take id]`.
+- It falls back to today's full count (refuse, never overspend) when:
+  - the jobs DB is missing or unreadable;
+  - one take maps to several children, or one child to several takes;
+  - the child key is already a counted id;
+  - another film's rows are involved;
+  - a live reservation already carries the log take id.
+- Only admission reads it. The ledger, gate verdicts and fingerprints are untouched, so there is no version bump (invariant 3).
+
+**(2) Stale quota probe.**
+- Inside a runner round, L63 already covers it: `_classify_account_refusal` maps "re-probe requested" to REPROBE, and `_reprobe` runs accounts-verify → `lane accounts --json` → `broker probe`, then retries, up to `max_reprobes`. The 3C refusal came from a plain `broker acquire` outside the runner.
+- Autopilot additions:
+  - (a) Before each round and each canary probe, read the broker's probe age per account. Any account at or above `reprobe_after_s` gets `_reprobe` (the runner's method, through a runner instance; not forked).
+  - (b) A round that ends with every account retired for REPROBE/NO_ACCOUNT_LEASE gets one more re-probe per account and **one** retry round. Only then comes `STOP_REPROBE` + ATTENTION.
+- Test 29: a fake broker refuses "probe is 30030 s old (max 21600 s); re-probe requested" once. The fake re-probe is called with accounts-verify, the wave registers, and no ATTENTION line is written.
+
+**3C wall numbers** (added to LANE_WALL_BREAKDOWN.md): intake + qc-audit took 1.7-5.3 min per wave (the largest slice of wave 1); the Muse producer took ~1.4 min per slot when batched.
+
+### Tests added for pre-review 2
+- 28. R1: a crash after `_finish` saved DONE but before the feed persisted → restart → replay runs the feed once, with no lost video wave and no duplicate.
+- 29. 3C (2): stale probe → re-probe → retry (above).
+- 30. R4: A REJECT while B (same still) is RUNNING → `RESTAGE_WAIT`; after B settles → the restage happens once.
+- 31. R5: a variant shot → both waves `parallel_take`, accepted by the fake acquire.
+- 32. R6: the held order `recover-result --discover` → flag → clear check, with a fake `lane_cmd` (exit codes 0/3/6).
+- 33. R8: a stop_reason with all waves DONE → the autopilot is not DONE (exit ≠ 0, ATTENTION line).

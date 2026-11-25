@@ -33,6 +33,9 @@ Stills intake: median 639 s, p90 1812 s, max 1816 s. That is about **4.5× the s
    → part 2: a timeout sized to the wave.
 3. **Idle time between waves (~6 h of 12 h)** and parallel runs fighting over leases (BUSY + spec re-runs ≈ 160 min
    union). → part 3: one autopilot runner per film, no agent between waves.
+4. **3C probe cross-check (2026-11-25, P3C_REPORT.md):** intake + qc-audit 1.7-5.3 min per wave, the largest single
+   slice of wave 1; the Muse producer ~1.4 min per slot when batched. One acquire was lost to a budget double count
+   (fixed here: `broker_api._with_lane_aliases`) and one to a stale quota probe (autopilot re-probe, WP_PLAN 3C (2)).
 
 ## New timing rows (this WP)
 `lane intake` now writes one schema-1 row per step to the film's `timings.jsonl`, so the next breakdown needs no
