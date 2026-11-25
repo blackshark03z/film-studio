@@ -38,6 +38,24 @@
   - Lane defects sent to S1 (autopilot): the budget double-counts a registered take (cap workaround: probe_3c cap 15),
     and a stale quota probe gives NO_ACCOUNT_LEASE.
   - T2V-without-first-frame and the vosk-in-venv gap are logged in GAPS_FOUND.
+- 18:00 merges.
+  - WP-S2 merged (05b75016). ref_pack_v2 stays OFF; flag-off is byte-identical (golden). Codex found no High. farmer25
+    would draw 130 -> 108 new stills.
+  - gpt1min merged (5f7081c9): tools/codex_stills.py, 26 tests.
+- 1-min film farmer_gpt1min (projects/farmer_gpt1min/_review/GPT1MIN_REPORT.md).
+  - Master: 70.7 s, 15/15 shots, Owner not yet reviewed.
+  - Speed: 74.6 wall min per film minute (two video re-sends; ~45 estimated on a clean route).
+  - Multi-ref still arm B holds two-shot faces better (SA22 .375 -> .672) at ~19 s more per still.
+- Sent to S1:
+  - Muse receipt schema drift (no slot_id), which made a whole batch AMBIGUOUS. Job dbe4532e8bf4 is held and
+    acc_aecf92e2 is in CUSTODY_HELD; S1 fixes the matching and reconciles it.
+  - Budget double count, now confirmed twice.
+  - Cap refusal should fail fast.
+- Sent to S2 as WP-S2b (identity gate gaps that forced manual overrides):
+  - back-to-camera opening_state;
+  - COUNT_DUPLICATE on extras;
+  - second-character-led shots get no identity check;
+  - `profile` ref key.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
