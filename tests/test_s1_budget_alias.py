@@ -33,8 +33,17 @@ def _setup(tmp_path, *, registered=6, jobs_rows=None):
             "INSERT INTO children (job_key, slot_id, child_key, shot_id, shot_version, take_index, input_digest, "
             "request_id, state, take_id, updated_at) VALUES (?, ?, ?, ?, 1, 1, 'd', 'r', 'REGISTERED', ?, 'x')",
             [(f"{FILM}:w1:videos:A", f"slot{i}", ck, f"shot{i}", tid) for i, (ck, tid) in enumerate(rows)])
+        _job_row(conn, f"{FILM}:w1:videos:A", "L1")
     counted = {f"G{i}_t1": 1.0 for i in range(registered)}
     return broker, counted
+
+
+def _job_row(conn, job_key, lease_key, film_id=FILM):
+    conn.execute(
+        "INSERT INTO jobs (job_key, job_dir, film_id, film_root, muse_film, wave_id, kind, account_id, lease_key, "
+        "epoch, muse_tag, quality, state, frozen_digest, job_dir_path, created_at, updated_at) VALUES "
+        "(?, ?, ?, 'r', 'm', 'w1', 'video', 'a', ?, 1, 't', 'q', 'REGISTERED', 'd', ?, 'x', 'x')",
+        (job_key, job_key, film_id, lease_key, job_key))
 
 
 def test_nine_slots_under_cap_nine_are_admitted_once_counted(tmp_path):
@@ -67,3 +76,31 @@ def test_other_films_rows_and_a_direct_log_take_reservation_get_no_alias(tmp_pat
     # a live reservation that already carries the log take id G0_t1 itself: the ledger credit is used there
     assert _admit(broker, "L9", ["G0_t1"], {}, 0.0)["ok"]
     assert api._with_lane_aliases(counted, FILM, FKEY, broker) == counted
+
+
+def test_a_jobs_row_of_another_lease_never_credits_this_scope_reservation(tmp_path):
+    """Interim review R1: cap 2, ledger G0_t1 = 1, this package's live reservation S2_v1_t1 = 1, and a jobs row of
+    another package copy / older run mapping S2_v1_t1 -> G0_t1. Crediting it would admit a 3rd unit over cap 2."""
+    broker = Broker(tmp_path / "lease_pool.sqlite3", **NO_CAPS)
+    req = lambda key, kids, counted: broker.admit(AdmitRequest(
+        lease_key=key, children=[Child(k, 1.0, take_id=k, shot_key=f"{k}:v1") for k in kids], unit=UNIT,
+        provider="http-test", needs_account=False, holder="h", film_id=FILM, film_key=FKEY, film_cap=2.0,
+        film_baseline=1.0, film_counted=counted))
+    assert req("CUR", ["S2_v1_t1"], {"G0_t1": 1.0})["ok"]
+    with closing(sqlite3.connect(tmp_path / lane_jobs.JOBS_DB_FILENAME)) as conn, conn:
+        conn.executescript(lane_jobs._DDL)
+        conn.execute("INSERT INTO children (job_key, slot_id, child_key, shot_id, shot_version, take_index, "
+                     "input_digest, request_id, state, take_id, updated_at) VALUES "
+                     "(?, 's0', 'S2_v1_t1', 'S2', 1, 1, 'd', 'r', 'REGISTERED', 'G0_t1', 'x')", (f"{FILM}:old:videos:A",))
+        _job_row(conn, f"{FILM}:old:videos:A", "OTHER_PACKAGE_LEASE")
+    counted = {"G0_t1": 1.0}
+    assert api._with_lane_aliases(counted, FILM, FKEY, broker) == counted
+    assert req("NEXT", ["S3_v1_t1"], api._with_lane_aliases(counted, FILM, FKEY, broker))["code"] == "BUDGET_EXCEEDED"
+    # a children row without its jobs row (restored / partial jobs DB) is not bound either
+    with closing(sqlite3.connect(tmp_path / lane_jobs.JOBS_DB_FILENAME)) as conn, conn:
+        conn.execute("DELETE FROM jobs")
+    assert api._with_lane_aliases(counted, FILM, FKEY, broker) == counted
+    # the same mapping made by the lease that holds the reservation is credited
+    with closing(sqlite3.connect(tmp_path / lane_jobs.JOBS_DB_FILENAME)) as conn, conn:
+        _job_row(conn, f"{FILM}:old:videos:A", "CUR")
+    assert api._with_lane_aliases(counted, FILM, FKEY, broker)["S2_v1_t1"] == 1.0

@@ -939,16 +939,21 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         before = {str(c.get("slot_id")): [c.get("custody"), c.get("reason")]
                   for c in old["children"] if isinstance(c, dict)}
         after = {c["slot_id"]: [c["custody"], c["reason"]] for c in children}
-        if json.loads(json.dumps(new)) == {k: v for k, v in old.items() if k != "reclassified"}:
-            return {"changed": False, "batch_id": batch_id, "prev": None, "before": before, "after": after}
-        new["reclassified"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now if now is not None
-                                                                                    else time.time())),
-                               "from_status": old.get("status")}
         # gpt1min: the batch's own result zip (already on disk) is cited so that `lane intake --reconcile-late-result`
         # can re-open a job the old classifier held (the same zip + sha256 rule as a recovered late result).
         own_zip = batch_dir / own_result_zip_name(batch_id, kind)
+        cite: Dict[str, str] = {}
         if not late_result and own_zip.is_file() and not own_zip.is_symlink():
-            new["reclassified"].update(result_zip=own_zip.name, result_zip_sha256=sha256_file(own_zip))
+            cite = {"result_zip": own_zip.name, "result_zip_sha256": sha256_file(own_zip)}
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now if now is not None else time.time()))
+        old_rec = old.get("reclassified") if isinstance(old.get("reclassified"), dict) else None
+        if json.loads(json.dumps(new)) == {k: v for k, v in old.items() if k != "reclassified"}:
+            # same classification; a job reclassified before the citation existed gets it now (interim review R3)
+            if not (old_rec is not None and cite and any(old_rec.get(k) != v for k, v in cite.items())):
+                return {"changed": False, "batch_id": batch_id, "prev": None, "before": before, "after": after}
+            new["reclassified"] = {**old_rec, **cite, "cited_at": at}
+        else:
+            new["reclassified"] = {"at": at, "from_status": old.get("status"), **cite}
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now if now is not None else time.time()))
         prev = job_dir / f"lane_result.prev-{stamp}.json"
         n = 1

@@ -119,3 +119,23 @@ def test_reclassify_looks_for_the_result_zip_name_of_its_kind():
     for kind in ("stills", "video"):
         assert lp.own_result_zip_name("b1", kind) == late_result.result_zip_name("b1", kind)
     assert lp.own_result_zip_name("b1", "stills") == "b1_kf_result.zip"
+
+
+def test_a_job_reclassified_before_the_citation_existed_gets_it_on_a_rerun(tmp_path):
+    """Interim review R3: the classification is already right, ``reclassified`` has no zip citation, the zip is on
+    disk: the rerun adds the citation (the old record is kept as a prev copy); a second rerun changes nothing."""
+    from muse_studio.tests.test_lane_reclassify import _job, _result
+    job = _job(tmp_path)
+    assert lp.reclassify_job(job, now=1_800_000_000)["changed"]          # no zip yet: nothing cited
+    rec = _result(job)["reclassified"]
+    assert "result_zip" not in rec
+    zpath = job / lp.BATCHES_DIR / "b1" / "b1_result.zip"
+    zpath.write_bytes(b"own result zip")
+    out = lp.reclassify_job(job, now=1_800_000_100)
+    assert out["changed"] and out["prev"]
+    new = _result(job)["reclassified"]
+    assert new["result_zip"] == "b1_result.zip"
+    assert new["result_zip_sha256"] == hashlib.sha256(b"own result zip").hexdigest()
+    assert new["at"] == rec["at"] and new["from_status"] == rec["from_status"] and new["cited_at"].endswith("Z")
+    assert not lp.reclassify_job(job, now=1_800_000_200)["changed"]
+

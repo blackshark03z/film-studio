@@ -42,6 +42,10 @@ STOP_CODES = frozenset({"PRODUCTION_HALT", "HALT_PENDING", "STALE_EPOCH", "PROVI
 # acquire rounds (gpt1min: 6 retries), so it fails the wave at once; a smaller wave later in the queue may still fit
 WAVE_FATAL_CODES = frozenset({"BATCH_INVALID", "NO_PRICE", "SHOT_VERSION_UNRESOLVED", "TAKE_REUSED", "CHILD_FENCED",
                               "USAGE", "BUDGET_EXCEEDED", "BUDGET_DAILY_EXCEEDED"})
+# interim review R2: a cap refusal while a sibling wave of this run is RUNNING may be transient (the sibling's live
+# reservation counts until it settles, possibly at 0): such a wave waits backoff_s and retries (max_wave_attempts);
+# with no sibling running it fails at once
+BUDGET_CAP_CODES = frozenset({"BUDGET_EXCEEDED", "BUDGET_DAILY_EXCEEDED"})
 NEW_KEY_CODES = frozenset({"LEASE_EXISTS", "LEASE_HELD"})
 EXIT_HALTED = 4   # muse_studio.core.lane_producer.EXIT_HALTED
 EXIT_QUOTA_OUT = 8   # muse_studio.core.lane_producer.EXIT_QUOTA_OUT: Muse reported quota-out; intake parks the account
@@ -1605,6 +1609,12 @@ class LaneRunner:
             self._requeue(w)
             self._stop(f"{code}: {reason[:200]}")
             return "done"
+        if code in BUDGET_CAP_CODES and w.attempts < self.plan["max_wave_attempts"]:
+            with self.cond:   # a sibling wave of this run still holds a reservation: its settle may return capacity
+                sibling = any(o is not w and o.state == "RUNNING" for o in self.waves.values())
+            if sibling:
+                self._requeue(w)
+                return f"wait:{self.plan['backoff_s']:.0f}"
         if code in WAVE_FATAL_CODES:
             self._finish(w, "FAILED", reason=f"ACQUIRE_{code}: {reason[:200]}")
             return "done"
