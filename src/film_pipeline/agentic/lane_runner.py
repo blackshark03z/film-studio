@@ -954,6 +954,15 @@ class LaneRunner:
                 elif w.state == "PENDING" and fp and fp == wave_fingerprint(w) \
                         and done_before.get(wid, {}).get("state") == "QC_PENDING":
                     self._resume_qc_pending(w, done_before[wid], report)
+                elif w.state == "PENDING" and fp and fp == wave_fingerprint(w) \
+                        and done_before.get(wid, {}).get("state") == "FAILED" \
+                        and done_before[wid].get("qc_unverified") is True:
+                    # Codex final r3 H: the take is registered and only its QC is unproven; re-attempting it would
+                    # lose that evidence (the broker refuses the take as reused) and the caller would resend the shot
+                    w.state = "FAILED"
+                    prev = {k: v for k, v in done_before[wid].items() if k not in ("state", "account", "attempts")}
+                    w.detail.update(prev, resumed=True)
+                    report["waves_skipped"].append(wid)
         if entries:
             self._timing("lane_resume", self.t_start, self.clock(), "HELD" if report["held"] else "OK",
                          n=len(entries), held=len(report["held"]))

@@ -214,6 +214,32 @@ def test_resume_without_the_custody_file_finishes_qc_unverified(tmp_path):
     assert v1["state"] == "FAILED" and v1["qc_unverified"] is True and fake.of("pool_runner") == []
 
 
+@pytest.mark.parametrize("unverified", [True, False])
+def test_resume_keeps_a_qc_unverified_wave_finished_and_never_re_attempts_it(tmp_path, unverified):
+    # Codex final review r3 H: a crash after a FAILED/qc_unverified wave was saved re-attempted it on resume; the
+    # broker refused the reused take, the new row lost job_dir/children/qc_unverified and the shot was resent.
+    plan = make_plan(tmp_path, [wave("v1")], accounts=("A",), resume=True)
+    logs = Path(plan["logs_dir"])
+    logs.mkdir(parents=True, exist_ok=True)
+    w = LR.LaneRunner(plan, runner=QcFake(), sleep=lambda s: None, base_env={}).waves["v1"]
+    row = {"state": "FAILED", "account": "A", "job_dir": "job-v1", "children": [["v1", "REGISTERED"]],
+           "reason": "QC_UNVERIFIED: the deferred qc-audit / UI projection was not proven done"}
+    if unverified:
+        row["qc_unverified"] = True
+    (logs / "runner_state.json").write_text(json.dumps({"waves": {"v1": row},
+                                                         "fingerprints": {"v1": LR.wave_fingerprint(w)}}),
+                                            encoding="utf-8")
+    fake = QcFake()
+    out = run(plan, fake)
+    v1 = out["waves"]["v1"]
+    if unverified:
+        assert v1["state"] == "FAILED" and v1["qc_unverified"] is True and v1["job_dir"] == "job-v1"
+        assert v1["children"] == [["v1", "REGISTERED"]] and v1["resumed"] is True
+        assert fake.of("pool_runner") == [] and fake.of("acquire") == [] and out["resumed"]["waves_skipped"] == ["v1"]
+    else:   # any other FAILED wave is still re-attempted as before
+        assert fake.of("pool_runner") and "v1" not in out["resumed"]["waves_skipped"]
+
+
 def test_kf_attention_only_accepts_the_runner_deferred_steps():
     base = {"ok": True, "code": "ATTENTION", "state": "REGISTERED", "alarms": [{"code": "KF_CHECK_FAIL"}],
             "qc_state": "PENDING", "ui_state": "PENDING", "children": [{"slot_id": "s1", "state": "REGISTERED"}]}
