@@ -26,6 +26,7 @@ from film_pipeline.agentic import lane_ledger
 from film_pipeline.agentic import lane_runner as LR
 from film_pipeline.agentic.causal_repair import CausalRepairRouter
 from muse_studio.core import take_chaining
+from muse_studio.core.lane_producer import SLOTS_MAX
 
 SCHEMA = 2
 STATE_REV = 2   # 2: video items carry done_no_ev (F2); an older state with processed rows is not resumed
@@ -362,6 +363,13 @@ class Ctx:
     # -- unsent / held / breaker --
     def _unsent(self, kind: str, ident: str, row: Mapping[str, Any]) -> None:
         it = self.st[kind][ident]
+        why = str(row.get("reason") or "")
+        if why.startswith("SPEC_FAILED"):
+            # AP1: the spec step runs before any lease or send, and the same spec fails the same way again:
+            # refund the attempt and flag the item instead of burning its attempts on identical retries.
+            it["attempts"] = max(0, it["attempts"] - 1)
+            self.set_status(kind, ident, "FLAGGED", why[:200])
+            return
         if row.get("state") in ("NOT_RUN", "SKIPPED", "PENDING", "RUNNING", "SUBMITTED", "") or row.get("state") is None:
             it["attempts"] = max(0, it["attempts"] - 1)   # nothing left the machine: the attempt is refunded
             it["reason"] = f"NOT_SENT: {row.get('reason') or row.get('state') or ''}"[:200]
@@ -787,8 +795,9 @@ class Ctx:
             seq[key] = k + 1
             return f"ap{rnd}_{kind}_{k}", k
 
-        for off in range(0, len(stills), cfg["wave_size"]):
-            chunk = stills[off:off + cfg["wave_size"]]
+        ssize = min(cfg["wave_size"], SLOTS_MAX["stills"])   # AP1: a stills batch holds at most 4 slots
+        for off in range(0, len(stills), ssize):
+            chunk = stills[off:off + ssize]
             wid, k = new_id("stills")
             sargs = list(cfg["stills_spec_args"]) + ["--take-index", str(max(self.stills[i]["take_index"] for i in chunk))]
             corr = {i: self.stills[i]["correction"] for i in chunk if self.stills[i]["correction"]}
@@ -799,9 +808,8 @@ class Ctx:
             waves.append({"wave_id": wid, "kind": "stills", "ids": chunk, "spec_args": sargs})
             metas[wid] = {"kind": "stills", "ids": chunk, "round": rnd, "take": 1}
         plain = [s for s in videos if s not in variants]
-        groups: List[Tuple[List[str], bool]] = [(plain[o:o + cfg["wave_size"]], False)
-                                                for o in range(0, len(plain), cfg["wave_size"])]
-        vsize = min(cfg["wave_size"], 6)
+        vsize = min(cfg["wave_size"], SLOTS_MAX["video"])
+        groups: List[Tuple[List[str], bool]] = [(plain[o:o + vsize], False) for o in range(0, len(plain), vsize)]
         groups += [(variants[o:o + vsize], True) for o in range(0, len(variants), vsize)]
         led_ver: Dict[str, int] = {}
         for a in attempts:
