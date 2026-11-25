@@ -1066,7 +1066,8 @@ def _quarantine_copy(cp: Path) -> Tuple[Optional[str], Optional[str]]:
 
 
 QC_AUDIT_CACHE_FILE = "qc_audit_cache.json"
-QC_LOCK_WAIT_S = 600.0          # how long qc-audit waits for another holder of the project lock before exit 3
+QC_LOCK_WAIT_S = 3600.0         # how long a manual qc-audit waits for another holder of the project lock before exit 3
+                                # (a real deadlock bound; lane intake passes a short --lock-wait-s and DEFERS on exit 3)
 QC_LOCK_BACKOFF_MAX_S = 30.0
 
 
@@ -2194,7 +2195,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_qc.add_argument("--full", action="store_true",
                       help="re-evaluate every candidate, ignoring qc_audit_cache.json")
     p_qc.add_argument("--lock-wait-s", type=float, default=QC_LOCK_WAIT_S,
-                      help="seconds to wait for a busy project lock before exit 3 (default 600)")
+                      help="seconds to wait for a busy project lock before exit 3 (default 3600)")
     p_qc.set_defaults(func=cmd_qc_audit)
 
     p_promote = sub.add_parser(
