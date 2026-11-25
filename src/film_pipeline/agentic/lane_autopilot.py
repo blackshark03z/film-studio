@@ -1,0 +1,1398 @@
+"""WP-S1 part 3: ``lane autopilot`` - one film, stills then video, in bounded rounds of ``lane run``.
+
+The autopilot is a plain process (no model): it writes one ``LaneRunner`` plan per round, reads the evidence the lane
+leaves (``kf_check.json`` per stills job, ``qc_audit_report.json`` per video shot), promotes passed stills, routes
+defects through ``CausalRepairRouter``, reconciles held takes and stops with a named reason. It never sends outside
+a round plan, never re-sends over a held slot, never deletes a still (it moves it aside) and never quarantines an
+account. All state is in ``<film_root>/_autopilot/<run_id>/autopilot_state.json`` (atomic writes), so a crash resumes
+the exact round plan that was running. Exit 0 = every item PASS + a clean final full audit + clear custody.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from film_pipeline.agentic import lane_ledger
+from film_pipeline.agentic import lane_runner as LR
+from film_pipeline.agentic.causal_repair import CausalRepairRouter
+
+SCHEMA = 2
+SIGNED = "agent:autopilot (delegated by owner-khoikk03, OWNER_POLICY.md)"
+GIB = 1024 ** 3
+AP_KEYS = ("stills", "video", "needs", "wave_size", "max_attempts_per_shot", "max_sends", "max_rounds",
+           "stills_spec_args", "video_spec_args", "run_id", "streaming", "variants", "variant_daily_cap", "breaker_n",
+           "probe_interval_s", "probe_interval_max_s", "max_probes", "quota_probe_s", "max_quota_wait_s", "cleanup",
+           "disk_margin_gb", "max_disk_wait_s", "reconcile_settle_s", "held_max_wait_s", "jobs_db", "broker_db")
+PLAN_OWN_KEYS = ("waves", "logs_dir", "resume", "qc_scope")
+# what every autopilot round plan forces (R2: no in-runner resend, no canary split; every resend is an autopilot attempt)
+FORCED = {"kf_resend_max": 0, "outage_resend_max": 0, "qc_resend_max": 0, "outage_canary": False}
+RESTAGE_ACTIONS = ("restage_clean_character_still", "regenerate_start_still", "restage_start_still")
+DEFECT_MAP = {"FACE_IDENTITY_DRIFT": "IDENTITY_DRIFT", "CAMERA_DRIFT": "CAMERA_INSTABILITY",
+              "DIALOGUE_MISMATCH": "WRONG_SPEAKER_LIPSYNC", "SILENT_DIALOGUE_TRACK": "WRONG_SPEAKER_LIPSYNC",
+              "INTERNAL_SCENE_CUT": "PROVIDER_ARTEFACT", "HARD_CUT": "PROVIDER_ARTEFACT",
+              "PROBE_FAILED": "PROVIDER_ARTEFACT"}
+MISSING_REASONS = ("MISSING", "MISSING_CLIP", "STALE_RENDER", "INTEGRITY_FAILED")
+REGISTERED = ("RESULT", "REGISTERED")
+RESTAGE_TEXT = "Keep the same framing and shot size; match each character's face to their reference portrait."
+REQUEST_HELD_REASONS = ("REQUEST_MODIFIED_OR_MISSING", "RECEIPT_IDENTITY_MISMATCH:slot_id", "RECEIPT_STATUS_UNKNOWN")
+NO_RESULT_MIN_AGE_S = 7200.0
+MEDIA_EXT = (".mp4", ".mov", ".png", ".jpg", ".jpeg", ".webp")
+_lstat = os.lstat   # indirection: tests simulate a junction by replacing it
+
+
+# ---- small helpers ----------------------------------------------------------------------------------------------
+def _read_json(path: Path, default: Any = None) -> Any:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json(path: Path, doc: Any) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _sha256(path: Path) -> str:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def _json_out(text: str) -> Dict[str, Any]:
+    """The JSON object a command printed (whole stdout, else the last line that starts with '{')."""
+    for cand in [text or ""] + [ln for ln in reversed((text or "").splitlines()) if ln.lstrip().startswith("{")]:
+        try:
+            doc = json.loads(cand)
+        except ValueError:
+            continue
+        if isinstance(doc, dict):
+            return doc
+    return {}
+
+
+def _default_cmd(argv: Sequence[str]) -> Tuple[int, str]:
+    try:
+        p = subprocess.run(list(argv), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=600, env=os.environ)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, f"{type(exc).__name__}: {exc}"[:300]
+    return p.returncode, p.stdout or ""
+
+
+def _pctl(vals: Sequence[float], q: float) -> float:
+    s = sorted(vals)
+    return round(s[min(len(s) - 1, int(q * len(s)))], 1) if s else 0.0
+
+
+def defect_codes(lines: Sequence[str]) -> List[str]:
+    """Every ``DEFECT_<X>`` token of the defect lines, mapped to the router's code, de-duplicated in order."""
+    out: List[str] = []
+    for ln in lines:
+        for m in re.finditer(r"DEFECT_([A-Z0-9_]+)", str(ln)):
+            code = DEFECT_MAP.get(m.group(1), m.group(1))
+            if code not in out:
+                out.append(code)
+    return out
+
+
+def shot_verdict(report: Any, sid: str) -> Tuple[str, str, List[str]]:
+    """One verdict per shot from BOTH structures of qc_audit_report.json: ("PASS", "", lines) or ("FAIL", reason, lines)
+    with reason QC_REJECT | MISSING_CLIP | STALE_RENDER | INTEGRITY_FAILED | LANE_CUSTODY_AMBIGUOUS | CUT_OVERRIDE | MISSING."""
+    rep = report if isinstance(report, Mapping) else {}
+    passed = rep.get("passed_clips")
+    pq = (rep.get("per_shot_qc") or {}).get(sid) if isinstance(rep.get("per_shot_qc"), Mapping) else None
+    pq = pq if isinstance(pq, Mapping) else {}
+    extra: List[str] = []
+    if isinstance(pq.get("issues"), list):
+        extra += [str(x) for x in pq["issues"]]
+    if (isinstance(passed, (Mapping, list)) and sid in passed) or pq.get("passed") is True \
+            or str(pq.get("status") or "").upper() == "PASS":
+        return "PASS", "", extra
+    rows = [r for r in (rep.get("failed_or_missing") or []) if isinstance(r, Mapping) and r.get("shot_id") == sid]
+    if rows:
+        row = rows[-1]
+        return "FAIL", str(row.get("reason") or "QC_REJECT"), [str(x) for x in (row.get("defects") or [])] + extra
+    return "FAIL", "MISSING", extra
+
+
+def _parse_spec(raw: Any) -> Tuple[Dict[str, Any], str]:
+    """(cfg, "") or ({}, why). Validates types; the base plan keys are checked by LR.load_plan."""
+    if not isinstance(raw, dict):
+        return {}, "the spec must be a JSON object"
+
+    def num(key: str, default: Any, lo: float = 0, integer: bool = False, required: bool = False) -> Any:
+        v = raw.get(key, None)
+        if v is None:
+            if required:
+                raise ValueError(f"{key} is required")
+            return default
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or (integer and not isinstance(v, int)) or v < lo:
+            raise ValueError(f"{key} must be {'an integer' if integer else 'a number'} >= {lo}")
+        return v
+
+    def names(key: str) -> List[str]:
+        v = raw.get(key, [])
+        if not isinstance(v, list) or not all(isinstance(x, str) and x for x in v):
+            raise ValueError(f"{key} must be a list of ids")
+        return list(dict.fromkeys(v))
+
+    def args(key: str) -> List[str]:
+        v = raw.get(key, [])
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            raise ValueError(f"{key} must be a list of strings")
+        return list(v)
+
+    try:
+        cfg: Dict[str, Any] = {"stills": names("stills"), "video": names("video")}
+        needs = raw.get("needs", {})
+        if not isinstance(needs, dict) or not all(isinstance(k, str) and isinstance(v, list)
+                                                   and all(isinstance(x, str) for x in v) for k, v in needs.items()):
+            raise ValueError("needs must be {shot: [design ids]}")
+        for k, v in needs.items():
+            bad = [x for x in v if x not in cfg["stills"]]
+            if bad:
+                raise ValueError(f"needs[{k}] names ids that are not in stills: {bad}")
+        cfg["needs"] = {k: list(dict.fromkeys(v)) for k, v in needs.items()}
+        cfg["wave_size"] = num("wave_size", 6, 1, True)
+        cfg["max_attempts_per_shot"] = num("max_attempts_per_shot", 3, 1, True)
+        cfg["max_sends"] = num("max_sends", 0, 1, True, required=True)
+        cfg["max_rounds"] = num("max_rounds", 10, 1, True)
+        cfg["variant_daily_cap"] = num("variant_daily_cap", 200, 0, True)
+        cfg["breaker_n"] = num("breaker_n", 3, 1, True)
+        cfg["probe_interval_s"] = num("probe_interval_s", 300, 0)
+        cfg["probe_interval_max_s"] = num("probe_interval_max_s", 1800, 0)
+        cfg["max_probes"] = num("max_probes", 12, 1, True)
+        cfg["quota_probe_s"] = num("quota_probe_s", 1800, 0)
+        cfg["max_quota_wait_s"] = num("max_quota_wait_s", 86400, 0)
+        cfg["disk_margin_gb"] = num("disk_margin_gb", 0.5, 0)
+        cfg["max_disk_wait_s"] = num("max_disk_wait_s", 86400, 0)
+        cfg["reconcile_settle_s"] = num("reconcile_settle_s", 300, 0)
+        cfg["held_max_wait_s"] = num("held_max_wait_s", 9000, 0)
+        cfg["stills_spec_args"], cfg["video_spec_args"] = args("stills_spec_args"), args("video_spec_args")
+        for key in ("streaming", "variants", "cleanup"):
+            v = raw.get(key, False)
+            if not isinstance(v, bool):
+                raise ValueError(f"{key} must be true or false")
+            cfg[key] = v
+        for key in ("run_id", "jobs_db", "broker_db"):
+            v = raw.get(key)
+            if v is not None and not (isinstance(v, str) and v):
+                raise ValueError(f"{key} must be a non-empty string")
+            cfg[key] = v
+        if cfg["run_id"] is not None and not re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", cfg["run_id"]):
+            raise ValueError("run_id must be 1-60 of [A-Za-z0-9_.-]")
+    except ValueError as exc:
+        return {}, str(exc)
+    return cfg, ""
+
+
+# ---- the run -----------------------------------------------------------------------------------------------------
+class Ctx:
+    """State + spec + paths + injected callables of one autopilot run (also the home of ``_process_wave``)."""
+
+    def __init__(self, cfg: Dict[str, Any], base: Dict[str, Any], run_dir: Path, st: Dict[str, Any], *,
+                 run_round: Callable[..., Tuple[Dict[str, Any], int]], muse_cmd: Callable[[List[str]], Tuple[int, str]],
+                 lane_cmd: Callable[[List[str]], Tuple[int, str]], sleep: Callable[[float], None],
+                 clock: Callable[[], float], free_bytes: Callable[[Path], int],
+                 custody_check: Optional[Callable[..., Any]], probe_age: Optional[Callable[[str], Optional[float]]],
+                 reprobe: Optional[Callable[[str, str], str]],
+                 job_children: Optional[Callable[[str], List[Tuple[str, str]]]]) -> None:
+        self.cfg, self.D, self.st = cfg, Path(run_dir), st
+        self.base = {**base, **FORCED}
+        self.film_root, self.muse = Path(base["film_root"]), Path(base["muse_film"])
+        self.py = str(base["python"])
+        self.run_round, self.muse_cmd, self.lane_cmd = run_round, muse_cmd, lane_cmd
+        self._sleep, self.clock, self.free_bytes = sleep, clock, free_bytes
+        self._custody, self._probe_age, self._reprobe, self._job_children = custody_check, probe_age, reprobe, job_children
+        self.lock = threading.RLock()
+        self.run_id = st["run_id"]
+        self.attn_path = self.film_root / "_autopilot" / "ATTENTION.md"
+        self.max_attempts = cfg["max_attempts_per_shot"]
+        self.router = CausalRepairRouter(max_attempts=self.max_attempts)
+        self.floor = float(os.environ.get("AFP_MIN_FREE_GB") or 5.0)
+        self._manifest: Optional[Dict[str, Any]] = None
+
+    # -- bookkeeping --
+    @property
+    def stills(self) -> Dict[str, Any]:
+        return self.st["stills"]
+
+    @property
+    def video(self) -> Dict[str, Any]:
+        return self.st["video"]
+
+    def now(self) -> float:
+        return float(self.clock())
+
+    def iso(self) -> str:
+        return datetime.fromtimestamp(self.now(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def save(self) -> None:
+        _write_json(self.D / "autopilot_state.json", self.st)
+
+    def sleep(self, secs: float) -> None:
+        self.save()
+        self._sleep(secs)
+
+    def attention(self, code: str, ids: Sequence[str], text: str) -> None:
+        line = f"- {self.iso()} [{self.run_id}] {code} {','.join(ids) if ids else '-'} — {' '.join(str(text).split())}"
+        try:
+            self.attn_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.attn_path, "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+
+    def stop(self, code: str, reason: str, ids: Sequence[str] = ()) -> None:
+        if not self.st["stop"]:
+            self.st["stop"], self.st["stop_reason"] = code, str(reason)[:300]
+            self.attention(code, ids, reason)
+        self.save()
+
+    def set_status(self, kind: str, ident: str, status: str, reason: str = "") -> None:
+        it = self.st[kind][ident]
+        it["status"], it["reason"] = status, str(reason)[:200]
+        if status in ("FLAGGED", "CAPPED"):
+            self.attention(status, [ident], f"{kind} {reason}")
+
+    def _approvals(self) -> Path:
+        return self.D / "approvals.jsonl"
+
+    def _jsonl(self, name: str, row: Dict[str, Any]) -> None:
+        try:
+            self.D.mkdir(parents=True, exist_ok=True)
+            with open(self.D / name, "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+        except OSError:
+            pass
+
+    def manifest_shot(self, sid: str) -> Dict[str, Any]:
+        if self._manifest is None:
+            doc = _read_json(self.muse / "shots_manifest.json", {})
+            shots = doc.get("shots") if isinstance(doc, dict) else doc
+            self._manifest = {str(s.get("shot_id")): s for s in (shots or []) if isinstance(s, dict)}
+        return self._manifest.get(sid) or {}
+
+    def design_target(self, ident: str) -> Optional[Path]:
+        try:
+            from muse_studio.core.design_stills import load_design_items
+            item = load_design_items(self.muse).get(ident)
+        except Exception:   # noqa: BLE001 - a malformed design file means "no known target", never a crash
+            return None
+        return self.muse / item["design_target"] if item else None
+
+    # -- the pure per-wave verdict (streaming feed and round end both call it) --
+    def process_wave(self, wid: str, row: Mapping[str, Any], streaming: bool) -> Tuple[List[Dict[str, Any]], str]:
+        """Settle ONE runner summary row. Idempotent: a processed wave id is skipped. Returns (follow-up wave dicts,
+        runner stop text); the follow-ups are only built when ``streaming``."""
+        with self.lock:
+            st = self.st
+            if wid in st["processed"]:
+                return [], ""
+            meta = st["wmeta"].get(wid)
+            if meta is None:
+                st["processed"].append(wid)
+                return [], ""
+            state = str(row.get("state") or "")
+            if state in ("DONE", "FAILED"):
+                st["metrics"]["done_at"][wid] = self.now()
+            if meta["kind"] == "stills":
+                self._proc_stills(wid, row, meta)
+            else:
+                self._proc_video(wid, row, meta)
+            st["processed"].append(wid)
+            new: List[Dict[str, Any]] = []
+            stop = ""
+            if streaming:
+                self._reeval_restage()
+                new, stop = self._followups()
+                if st["stop"] and not stop:
+                    stop = "AUTOPILOT_STOP: " + st["stop"]
+            self.save()
+            return new, stop
+
+    def on_row(self, wid: str, row: Mapping[str, Any]) -> Tuple[List[Any], str]:
+        """The feed body (R1/R7): process the wave, validate + persist the follow-ups BEFORE returning them."""
+        with self.lock:
+            new, stop = self.process_wave(wid, row, True)
+            waves: List[Any] = []
+            if new:
+                cur = self.st["current"]
+                waves = LR.load_plan({**self.base, "waves": new, "logs_dir": str(self.D)})["waves"]
+                self.st["fed_waves"].extend(new)
+                self._write_plan(cur)
+                self.save()
+            return waves, stop
+
+    def feed(self, w: Any, state: str, detail: Dict[str, Any]) -> Tuple[List[Any], str]:   # the runner callback
+        return self.on_row(w.wave_id, {"state": state, "account": w.account, **detail})
+
+    # -- unsent / held / breaker --
+    def _unsent(self, kind: str, ident: str, row: Mapping[str, Any]) -> None:
+        it = self.st[kind][ident]
+        if row.get("state") in ("NOT_RUN", "SKIPPED", "PENDING", "RUNNING", "SUBMITTED", "") or row.get("state") is None:
+            it["attempts"] = max(0, it["attempts"] - 1)   # nothing left the machine: the attempt is refunded
+            it["reason"] = f"NOT_SENT: {row.get('reason') or row.get('state') or ''}"[:200]
+        else:
+            self._retry_or_cap(kind, ident, f"NOT_SENT: {row.get('reason') or row.get('state')}")
+
+    def _retry_or_cap(self, kind: str, ident: str, why: str) -> None:
+        it = self.st[kind][ident]
+        if it["attempts"] >= self.max_attempts:
+            self.set_status(kind, ident, "CAPPED", why if kind == "video" else "KF_CHECK_UNRESOLVED")
+        else:
+            it["reason"] = str(why)[:200]
+            if kind == "stills":
+                it["take_index"] += 1
+
+    def _detect_held(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> Set[str]:
+        children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
+        amb = {str(c[0]) for c in children if c[1] == "AMBIGUOUS"}
+        if not (row.get("broker_hold") or amb or row.get("intake_code") == "LANE_CUSTODY_AMBIGUOUS"):
+            return set()
+        ids = [i for i in meta["ids"] if i in amb] or list(meta["ids"])
+        jd, now = str(row.get("job_dir") or ""), self.now()
+        for i in ids:
+            self.st["held"][i] = {"since": now, "job_dir": jd, "next_try": now + self.cfg["reconcile_settle_s"],
+                                  "wave": wid, "tries": 0, "kind": meta["kind"]}
+        if not jd:
+            self.stop("STOP_HELD", f"held with no job dir known: {','.join(ids)}", ids)
+        return set(ids)
+
+    def _breaker(self, row: Mapping[str, Any]) -> None:
+        if not row.get("job_dir"):
+            return
+        b = self.st["breaker"]
+        children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
+        if any(c[1] in REGISTERED for c in children):
+            b.update(dead=0, open=False, probes=0, attn=False)
+            self.st["quota"]["probe"] = False
+            return
+        was_open = b["open"]
+        b["dead"] += 1
+        if was_open:
+            b["probes"] += 1
+        if b["dead"] >= self.cfg["breaker_n"] and not was_open:
+            b.update(open=True, opened_at=self.now(), attn=False)
+
+    # -- stills --
+    def _proc_stills(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
+        ids, jd = list(meta["ids"]), str(row.get("job_dir") or "")
+        for i in ids:
+            if wid in self.stills[i]["pending"]:
+                self.stills[i]["pending"].remove(wid)
+        if not jd:
+            for i in ids:
+                self._unsent("stills", i, row)
+            return
+        self.st["jobs"][jd] = {"wave": wid, "slots": ids}
+        held = self._detect_held(wid, row, meta)
+        self._breaker(row) if not held else None
+        kf = _read_json(self.film_root / "takes" / "jobs" / jd / "kf_check.json", None)
+        kf = kf if isinstance(kf, dict) else None
+        results = [r for r in ((kf or {}).get("results") or []) if isinstance(r, dict)]
+        for i in ids:
+            it = self.stills[i]
+            if i in held or it["status"] != "PENDING":
+                continue
+            mine = [r for r in results if (r.get("shot_id") or r.get("slot_id")) == i]
+            passes = [r for r in mine if str(r.get("verdict") or "").upper() == "PASS"]
+            if passes:
+                self._promote(i, passes[-1])
+            elif kf is not None and (str(kf.get("status") or "").upper() == "NOT_RUN"
+                                     or any(str(r.get("verdict") or "").upper() == "NOT_RUN" for r in mine)):
+                notes = next((r.get("notes") for r in mine if r.get("notes")), None) or []
+                note = str(notes[0]) if notes else str(kf.get("reason") or "")
+                self.set_status("stills", i, "FLAGGED", f"KF_NOT_RUN:{note}")
+            else:
+                self._retry_or_cap("stills", i, "KF_CHECK_UNRESOLVED")
+
+    def _promote(self, ident: str, krow: Mapping[str, Any]) -> None:
+        it, path = self.stills[ident], str(krow.get("path") or "")
+        rc, out = self.muse_cmd([self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "promote",
+                                 "--shot-id", ident, "--take", path])
+        res = _json_out(out)
+        code = str(res.get("code") or "")
+        if not (res.get("ok") is True or code == "ALREADY_PROMOTED"):
+            self.set_status("stills", ident, "FLAGGED", code or f"PROMOTE_RC_{rc}")
+            return
+        sha = _sha256(Path(path))
+        it.update(promoted=path, redo=False, correction="")
+        self.set_status("stills", ident, "PASS", "")
+        self.st["metrics"]["still_pass_at"][ident] = self.now()
+        seen = {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
+        if (ident, sha) not in seen:
+            self._jsonl("approvals.jsonl", {"at": self.iso(), "kind": "still", "id": ident, "take": path, "sha256": sha,
+                                            "kf_verdict": dict(krow), "signed": SIGNED})
+        for sid, need in self.cfg["needs"].items():
+            sh = self.video.get(sid)
+            if sh and ident in need and sh["status"] == "PENDING" and all(self.stills[n]["status"] == "PASS" for n in need) \
+                    and not self._bound(sid, need):
+                self.set_status("video", sid, "FLAGGED", "FIRST_FRAME_NOT_BOUND")
+
+    def _approval_rows(self) -> List[Dict[str, Any]]:
+        try:
+            return [json.loads(ln) for ln in self._approvals().read_text(encoding="utf-8").splitlines() if ln.strip()]
+        except (OSError, ValueError):
+            return []
+
+    def _bound(self, sid: str, need: Sequence[str]) -> bool:
+        """The shot's manifest first frame is one of its promoted design stills (same file or same bytes)."""
+        ff = str(self.manifest_shot(sid).get("first_frame_path") or "")
+        if not ff:
+            return False
+        p = Path(ff) if Path(ff).is_absolute() else self.muse / ff
+        sha = _sha256(p) if p.is_file() else ""
+        for n in need:
+            tgt = self.design_target(n)
+            if tgt is not None and p.exists() and tgt.exists() and p.resolve() == tgt.resolve():
+                return True
+            prom = self.stills[n].get("promoted")
+            if sha and prom and _sha256(Path(prom)) == sha:
+                return True
+        return False
+
+    # -- video --
+    def _proc_video(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
+        ids, jd = list(meta["ids"]), str(row.get("job_dir") or "")
+        children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
+        reg = {str(c[0]) for c in children if c[1] in REGISTERED}
+        for sid in ids:
+            it = self.video[sid]
+            if wid in it["pending"]:
+                it["pending"].remove(wid)
+            it["sent_any"] = it["sent_any"] or bool(jd)
+            it["reg_any"] = it["reg_any"] or sid in reg or (bool(jd) and not children)
+        held = self._detect_held(wid, row, meta)
+        if jd:
+            self.st["jobs"][jd] = {"wave": wid, "slots": ids}
+            if not held:
+                self._breaker(row)
+        report = _read_json(self.muse / "qc_audit_report.json", {}) if jd else {}
+        for sid in ids:
+            it = self.video[sid]
+            if sid in held or it["status"] != "PENDING" or it["pending"]:
+                continue   # held / settled / a sibling (variant) wave still in flight: its verdict decides
+            if not it["sent_any"]:
+                self._unsent("video", sid, row)
+            elif not it["reg_any"]:
+                self._retry_or_cap("video", sid, "NOT_REGISTERED")
+            else:
+                self._apply_video(sid, *shot_verdict(report, sid), meta=meta, row=row)
+
+    def _apply_video(self, sid: str, status: str, reason: str, lines: List[str], *, meta: Mapping[str, Any],
+                     row: Mapping[str, Any]) -> None:
+        it = self.video[sid]
+        if status == "PASS":
+            it.update(reason="", rejected=False)
+            self.set_status("video", sid, "PASS", "")
+            return
+        if reason == "LANE_CUSTODY_AMBIGUOUS":
+            now = self.now()
+            self.st["held"][sid] = {"since": now, "job_dir": str(row.get("job_dir") or ""),
+                                    "next_try": now + self.cfg["reconcile_settle_s"], "wave": meta.get("wave", ""),
+                                    "tries": 0, "kind": "video"}
+            if not self.st["held"][sid]["job_dir"]:
+                self.stop("STOP_HELD", f"{sid} is LANE_CUSTODY_AMBIGUOUS and no job dir is known", [sid])
+        elif reason in MISSING_REASONS:
+            self._retry_or_cap("video", sid, reason)
+        elif reason == "CUT_OVERRIDE":
+            self.set_status("video", sid, "FLAGGED", "CUT_OVERRIDE")
+        elif reason == "QC_REJECT":
+            self._route(sid, lines)
+        else:
+            self.set_status("video", sid, "FLAGGED", reason or "UNKNOWN_VERDICT")
+
+    def _route(self, sid: str, lines: List[str]) -> None:
+        it = self.video[sid]
+        codes = defect_codes(lines)
+        route = self.router.route_defects(sid, codes, failed_attempts=it["attempts"], max_attempts=self.max_attempts)
+        action = str(route.get("action") or "")
+        it.update(last_defect=codes[0] if codes else "", rejected=True,
+                  route={"action": action, "defect_codes": list(route.get("defect_codes") or codes),
+                         "actions": list(route.get("actions") or [])})
+        if action in RESTAGE_ACTIONS:
+            self._restage(sid, action)
+        elif action == "retry_transient_once":
+            it["reason"] = "RETRY_TRANSIENT"
+        else:
+            self.set_status("video", sid, "FLAGGED", action or "NO_ROUTE")
+
+    def _sharers(self, sid: str) -> List[str]:
+        mine = set(self.cfg["needs"].get(sid, []))
+        return [o for o in self.video if o != sid and mine & set(self.cfg["needs"].get(o, []))]
+
+    def _restage(self, sid: str, action: str) -> None:
+        it, needs = self.video[sid], self.cfg["needs"].get(sid, [])
+        if not needs:
+            self.set_status("video", sid, "FLAGGED", "NO_STILL_TO_RESTAGE")
+            return
+        sharers = self._sharers(sid)
+        if any(self.video[o]["status"] == "PASS" for o in sharers):
+            self.set_status("video", sid, "FLAGGED", "RESTAGE_SHARED_STILL")
+        elif any(self.video[o]["pending"] for o in sharers):
+            it["status"], it["reason"] = "RESTAGE_WAIT", f"RESTAGE_WAIT:{action}"   # R4: decide after the sharer settles
+        else:
+            for n in needs:
+                s = self.stills[n]
+                if s["redo"] and s["status"] == "PENDING":
+                    continue   # one restage, not two
+                s.update(status="PENDING", redo=True, correction=RESTAGE_TEXT, reason=f"RESTAGE:{sid}")
+                s["take_index"] += 1
+            it["status"], it["reason"] = "PENDING", f"RESTAGE:{action}"
+
+    def _reeval_restage(self) -> None:
+        for sid, it in self.video.items():
+            if it["status"] == "RESTAGE_WAIT" and not any(self.video[o]["pending"] for o in self._sharers(sid)):
+                it["status"] = "PENDING"
+                self._restage(sid, (it.get("route") or {}).get("action", "restage_start_still"))
+
+    # -- picking and building --
+    def _inflight(self) -> bool:
+        return any(it["pending"] for kind in ("stills", "video") for it in self.st[kind].values())
+
+    def pick(self, single: bool = False, both: bool = False) -> Tuple[List[str], List[str]]:
+        """(stills, video) ready to send now: not in flight, not held. Round mode: stills first, else video."""
+        held = self.st["held"]
+        for i, it in self.stills.items():   # a still PENDING at its cap can never be sent again
+            if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts:
+                self.set_status("stills", i, "CAPPED", "KF_CHECK_UNRESOLVED")
+        s = [i for i, it in self.stills.items() if it["status"] == "PENDING" and not it["pending"] and i not in held]
+        v: List[str] = []
+        for sid, it in self.video.items():
+            if it["status"] != "PENDING" or it["pending"] or sid in held:
+                continue
+            need = self.cfg["needs"].get(sid, [])
+            bad = [n for n in need if self.stills[n]["status"] in ("FLAGGED", "CAPPED")]
+            if bad:
+                self.set_status("video", sid, "FLAGGED", f"STILL_{self.stills[bad[0]]['status']}:{bad[0]}")
+            elif it["attempts"] >= self.max_attempts:
+                self.set_status("video", sid, "CAPPED", it["reason"] or "ATTEMPTS")
+            elif all(self.stills[n]["status"] == "PASS" for n in need):
+                v.append(sid)
+        if single:
+            return ([], v[:1]) if v else (s[:1], [])
+        if both:
+            return s, v
+        return (s, []) if s else ([], v)
+
+    def _ledger_attempts(self) -> Tuple[List[Dict[str, Any]], str]:
+        """(attempts with their identity merged in, "") or ([], why) when the ledger is unreadable."""
+        try:
+            led = lane_ledger.read_ledger(self.muse)
+        except lane_ledger.LedgerAbsent:
+            return [], ""
+        except lane_ledger.LedgerError as exc:
+            return [], str(exc)[:200]
+        out: List[Dict[str, Any]] = []
+        for e in led.get("entries") or []:
+            ident = e.get("take_identity") or {}
+            for a in e.get("attempts") or []:
+                out.append({**a, "_shot": a.get("shot_id") or ident.get("shot_id"),
+                            "_version": a.get("shot_version", ident.get("shot_version"))})
+        return out, ""
+
+    def _move_aside(self, ident: str) -> None:
+        it = self.stills[ident]
+        if not it["redo"] or it["moved_take"] == it["take_index"]:
+            return
+        tgt = self.design_target(ident)
+        it["moved_take"] = it["take_index"]
+        if tgt is not None and tgt.exists():
+            dest = self.muse / "assets" / "setups" / f"_replaced_{datetime.fromtimestamp(self.now(), tz=timezone.utc):%Y%m%dT%H%M%SZ}" / tgt.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(tgt, dest)
+            it["moved_from"], it["moved_to"] = str(tgt), str(dest)
+        self.save()
+
+    def _variant_ok(self, sid: str) -> bool:
+        gen = self.manifest_shot(sid).get("generability")
+        level = str((gen.get("level") if isinstance(gen, Mapping) else gen) or "").upper()
+        return level in ("RED", "AMBER") or bool(self.video[sid]["rejected"])
+
+    def _variants_today(self, attempts: Sequence[Mapping[str, Any]]) -> int:
+        today = datetime.fromtimestamp(self.now(), tz=timezone.utc).strftime("%Y-%m-%d")
+        ledger_n = sum(1 for a in attempts if str(a.get("recorded_at") or "").startswith(today))
+        v = self.st["variants_sent_today"]
+        return ledger_n + (v["n"] if v["day"] == today else 0)
+
+    def build(self, stills: List[str], videos: List[str], *, trim: bool = False) -> Tuple[List[Dict[str, Any]], str]:
+        """Wave dicts for the picked ids (state committed: attempts, pending, sends, wmeta) and the runner stop text, or
+        ([], text) with ``state["stop"]`` set when nothing may go out."""
+        st, cfg = self.st, self.cfg
+        attempts, why = self._ledger_attempts()
+        if videos:
+            if why:
+                self.stop("STOP_HELD", f"custody unknown: the film ledger is unreadable ({why})", videos)
+                return [], "AUTOPILOT_STOP: STOP_HELD"
+            blocked = sorted({a["_shot"] for a in attempts if a["_shot"] in videos and a.get("status") in lane_ledger.BLOCKING_STATUSES})
+            if blocked:
+                self.stop("STOP_HELD", f"the film ledger holds {','.join(blocked)} (blocking attempt); not held by this run", blocked)
+                return [], "AUTOPILOT_STOP: STOP_HELD"
+        variants: List[str] = []
+        if cfg["variants"]:
+            room = cfg["variant_daily_cap"] - self._variants_today(attempts)
+            variants = [s for s in videos if self._variant_ok(s)][:max(0, room)]
+            if room < len(variants):
+                variants = variants[:max(0, room)]
+        n = len(stills) + len(videos)
+        left = cfg["max_sends"] - st["sends"]
+        if n + len(variants) > left:
+            variants = []   # a variant is the first thing to give up
+        if n > left:
+            if not trim or left <= 0:
+                self.stop("STOP_BUDGET", f"max_sends {cfg['max_sends']}: {st['sends']} used, next round needs {n}")
+                return [], "AUTOPILOT_BUDGET"
+            keep = (stills + videos)[:left]
+            stills, videos = [i for i in stills if i in keep], [i for i in videos if i in keep]
+            n = len(keep)
+        rnd = st["round"]
+        rdir = self.D / f"round_{rnd}"
+        rdir.mkdir(parents=True, exist_ok=True)
+        for i in stills:
+            self._move_aside(i)
+        seq = dict(st["seq"])
+        waves: List[Dict[str, Any]] = []
+        metas: Dict[str, Dict[str, Any]] = {}
+
+        def new_id(kind: str) -> str:
+            key = f"{rnd}_{kind}"
+            k = seq.get(key, 0)
+            seq[key] = k + 1
+            return f"ap{rnd}_{kind}_{k}", k
+
+        for off in range(0, len(stills), cfg["wave_size"]):
+            chunk = stills[off:off + cfg["wave_size"]]
+            wid, k = new_id("stills")
+            sargs = list(cfg["stills_spec_args"]) + ["--take-index", str(max(self.stills[i]["take_index"] for i in chunk))]
+            corr = {i: self.stills[i]["correction"] for i in chunk if self.stills[i]["correction"]}
+            if corr:
+                cf = rdir / f"corrections_{k}.json"
+                _write_json(cf, corr)
+                sargs += ["--corrections", str(cf)]
+            waves.append({"wave_id": wid, "kind": "stills", "ids": chunk, "spec_args": sargs})
+            metas[wid] = {"kind": "stills", "ids": chunk, "round": rnd, "take": 1}
+        plain = [s for s in videos if s not in variants]
+        groups: List[Tuple[List[str], bool]] = [(plain[o:o + cfg["wave_size"]], False)
+                                                for o in range(0, len(plain), cfg["wave_size"])]
+        vsize = min(cfg["wave_size"], 6)
+        groups += [(variants[o:o + vsize], True) for o in range(0, len(variants), vsize)]
+        led_ver: Dict[str, int] = {}
+        for a in attempts:
+            if isinstance(a["_version"], int):
+                led_ver[a["_shot"]] = max(led_ver.get(a["_shot"], 0), a["_version"])
+        for chunk, var in groups:
+            ver = 1 + max(max(led_ver.get(s, 0), self.video[s]["shot_version"]) for s in chunk)
+            for take in ((1, 2) if var else (1,)):
+                wid, _ = new_id("video")
+                sargs = list(cfg["video_spec_args"]) + ["--shot-version", str(ver), "--take-index", str(take)]
+                if var:
+                    sargs.append("--parallel-take")
+                waves.append({"wave_id": wid, "kind": "video", "ids": list(chunk), "spec_args": sargs})
+                metas[wid] = {"kind": "video", "ids": list(chunk), "round": rnd, "take": take, "variant": var,
+                              "shot_version": ver}
+        try:   # validate before anything is committed
+            LR.load_plan({**self.base, "waves": waves, "logs_dir": str(rdir)})
+        except LR.PlanError as exc:
+            self.stop("STOP_PLAN_ERROR", str(exc))
+            return [], "AUTOPILOT_STOP: STOP_PLAN_ERROR"
+        now = self.now()
+        st["seq"] = seq
+        cost = n
+        for wid, meta in metas.items():
+            st["wmeta"][wid] = meta
+            ids = meta["ids"]
+            for i in ids:
+                it = self.stills[i] if meta["kind"] == "stills" else self.video[i]
+                it["pending"].append(wid)
+                it["waves"].append(wid)
+                if meta["take"] == 1:
+                    it["attempts"] += 1
+                if meta["kind"] == "video":
+                    it.update(shot_version=meta["shot_version"], sent_any=False, reg_any=False)
+                    if meta["take"] == 1:
+                        st["metrics"]["queued_at"][i] = now
+                        need = [st["metrics"]["still_pass_at"].get(x) for x in self.cfg["needs"].get(i, [])]
+                        if need and all(x is not None for x in need):
+                            st["metrics"]["still_to_video_s"].append(round(now - max(need), 1))
+        if variants:
+            cost += len(variants)
+            today = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+            v = st["variants_sent_today"]
+            v["n"] = (v["n"] if v["day"] == today else 0) + len(variants)
+            v["day"] = today
+            st["metrics"]["variant_slots"] += len(variants)
+        st["sends"] += cost
+        st["final_audit"] = None
+        if st["current"]:
+            st["current"]["budgeted"] += cost
+        else:
+            st["_cost"] = cost
+        self.save()
+        return waves, ""
+
+    def _write_plan(self, cur: Mapping[str, Any]) -> None:
+        plan = {**self.base, "waves": list(cur["initial"]) + list(self.st["fed_waves"]),
+                "logs_dir": str(self.D / f"round_{cur['round']}"), "resume": True, "qc_scope": "wave"}
+        _write_json(Path(cur["plan"]), plan)
+
+    def _followups(self) -> Tuple[List[Dict[str, Any]], str]:
+        st = self.st
+        if st["stop"]:
+            return [], "AUTOPILOT_STOP: " + st["stop"]
+        if st["breaker"]["open"]:
+            return [], "AUTOPILOT_BREAKER_OPEN"
+        if self._disk_low() and not (self.cfg["cleanup"] and self.cleanup_registered() and not self._disk_low()):
+            if not st["disk"]["attn"]:
+                st["disk"]["attn"] = True
+                self.attention("DISK_PAUSE", [], "free space is below the floor; waiting")
+            return [], "AUTOPILOT_DISK_PAUSE"
+        s, v = self.pick(both=True)
+        if not (s or v):
+            return [], ""
+        waves, stop = self.build(s, v, trim=True)
+        return waves, stop
+
+    # -- disk --
+    def _disk_low(self) -> bool:
+        return self.free_bytes(self.film_root) < (self.floor + self.cfg["disk_margin_gb"]) * GIB
+
+    def _disk_gate(self) -> str:
+        d = self.st["disk"]
+        if not self._disk_low():
+            d.update(waited_s=0, attn=False)
+            return "ok"
+        if self.cfg["cleanup"]:
+            self.cleanup_registered()
+            if not self._disk_low():
+                return "ok"
+        if not d["attn"]:
+            d["attn"] = True
+            self.attention("DISK_PAUSE", [], f"free space below {self.floor + self.cfg['disk_margin_gb']:g} GiB; waiting")
+        if d["waited_s"] >= self.cfg["max_disk_wait_s"]:
+            self.stop("STOP_DISK", "free space stayed below the floor")
+            return "stop"
+        self.sleep(600)
+        d["waited_s"] += 600
+        return "wait"
+
+    @staticmethod
+    def _reparse(path: Path) -> bool:
+        try:
+            attrs = getattr(_lstat(path), "st_file_attributes", None)
+        except OSError:
+            return True   # unknown = refuse
+        if attrs is None:
+            return os.name == "nt"
+        return bool(attrs & 0x400)
+
+    def _junction_in(self, path: Path, root: Path) -> bool:
+        try:
+            rel = path.relative_to(root)
+        except ValueError:
+            return True
+        cur = root
+        if self._reparse(cur):
+            return True
+        for part in rel.parts:
+            cur = cur / part
+            if self._reparse(cur):
+                return True
+        return False
+
+    def cleanup_registered(self) -> int:
+        """Delete the handoff / result zips of jobs whose takes are all registered (never rmtree, never through a
+        junction, a result zip only when every media member is already stored elsewhere). Returns the freed bytes."""
+        attempts, why = self._ledger_attempts()
+        if why or not attempts:
+            return 0
+        by_wave: Dict[str, List[Mapping[str, Any]]] = {}
+        for a in attempts:
+            by_wave.setdefault(str(a.get("wave_id") or ""), []).append(a)
+        freed = 0
+        for jd, info in list(self.st["jobs"].items()):
+            wid = info.get("wave")
+            rows = by_wave.get(str(wid))
+            if wid not in self.st["processed"] or not rows or not all(
+                    a.get("status") == "RESOLVED" and a.get("reason") == "RESULT_RECEIVED" for a in rows):
+                continue
+            jdir, tdir = self.muse / "jobs" / jd, self.film_root / "takes" / "jobs" / jd
+            for z in sorted(jdir.glob("BATCHES_V2/*/*_handoff.zip")) + sorted(jdir.glob("BATCHES_V2/*/*_result.zip")):
+                freed += self._cleanup_one(z, jdir, tdir)
+        return freed
+
+    def _cleanup_one(self, z: Path, jdir: Path, tdir: Path) -> int:
+        is_result = z.name.endswith("_result.zip")
+        row = {"at": self.iso(), "path": str(z), "bytes": 0, "sha256": "", "nlink_before": 0, "action": ""}
+        try:
+            stz = z.stat()
+        except OSError:
+            return 0
+        row.update(bytes=stz.st_size, nlink_before=stz.st_nlink)
+        if self._junction_in(z, self.muse):
+            row["action"] = "SKIP_JUNCTION"
+            self._jsonl("cleanup.jsonl", row)
+            return 0
+        links = [z]
+        if is_result:
+            row["sha256"] = _sha256(z)
+            have = {_sha256(f) for f in tdir.rglob("*") if f.is_file()} if tdir.is_dir() else set()
+            try:
+                with zipfile.ZipFile(z) as zf:
+                    members = [m for m in zf.namelist() if m.lower().endswith(MEDIA_EXT)]
+                    ok = bool(members) and all(hashlib.sha256(zf.read(m)).hexdigest() in have for m in members)
+            except (OSError, zipfile.BadZipFile, RuntimeError):
+                ok = False
+            if not ok:
+                row["action"] = "SKIP_NOT_STORED"
+                self._jsonl("cleanup.jsonl", row)
+                return 0
+            for base, root in ((tdir, self.film_root), (jdir, self.muse)):   # every other link of the same file
+                for f in (base.rglob("*") if base.is_dir() else []):
+                    try:
+                        s = f.stat()
+                    except OSError:
+                        continue
+                    if f != z and f.is_file() and s.st_ino and (s.st_dev, s.st_ino) == (stz.st_dev, stz.st_ino) \
+                            and f not in links:
+                        if self._junction_in(f, root):
+                            row["action"] = "SKIP_JUNCTION"
+                            self._jsonl("cleanup.jsonl", row)
+                            return 0
+                        links.append(f)
+        for f in links:
+            try:
+                os.unlink(f)
+            except OSError:
+                row["action"] = "SKIP_UNLINK_FAILED"
+                self._jsonl("cleanup.jsonl", row)
+                return 0
+        row["action"] = "DELETED"
+        self._jsonl("cleanup.jsonl", row)
+        return stz.st_size if len(links) >= stz.st_nlink or stz.st_nlink <= 1 else 0
+
+    # -- held: reconcile (R6) + custody (R3) --
+    def _intake_argv(self, jd: str, *flags: str) -> List[str]:
+        argv = [self.py, "-m", "film_pipeline.cli", "lane", "intake", "--job", jd]
+        if self.cfg["jobs_db"]:
+            argv += ["--jobs-db", self.cfg["jobs_db"]]
+        if self.cfg["broker_db"]:
+            argv += ["--broker-db", self.cfg["broker_db"]]
+        return argv + list(flags)
+
+    def _lane(self, argv: List[str]) -> Tuple[int, str]:
+        rc, out = self.lane_cmd(argv)
+        self._jsonl("reconcile.jsonl", {"at": self.iso(), "argv": [a for a in argv[2:]], "rc": rc, "out": (out or "")[:300]})
+        return rc, out
+
+    def _send_epoch(self, jobp: Path) -> Optional[float]:
+        best: Optional[float] = None
+        try:
+            for ln in (jobp / "timings.jsonl").read_text(encoding="utf-8").splitlines():
+                r = json.loads(ln)
+                if r.get("stage") == "producer.prompt_send" and r.get("status") == "OK" and r.get("end"):
+                    t = datetime.strptime(str(r["end"])[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+                    best = t if best is None else max(best, t)
+        except (OSError, ValueError):
+            pass
+        if best is None:
+            for f in jobp.rglob("dispatch_receipt.json"):
+                v = (_read_json(f, {}) or {}).get("submitted_epoch")
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    best = float(v) if best is None else max(best, float(v))
+        return best
+
+    def custody_clear(self, jd: str, info: Mapping[str, Any]) -> Tuple[bool, str]:
+        if self._custody is not None:
+            res = self._custody(jd, dict(info))
+            return (bool(res[0]), str(res[1])) if isinstance(res, tuple) else (bool(res), "")
+        return self._custody_default(jd, info)
+
+    def _custody_default(self, jd: str, info: Mapping[str, Any]) -> Tuple[bool, str]:
+        """Read-only. Not clear on any doubt: ledger attempt blocking, job not REGISTERED/FAILED+settled, a RESERVED broker
+        reservation of the job's lease, a custody journal entry naming the job."""
+        import sqlite3
+        attempts, why = self._ledger_attempts()
+        if why:
+            return False, "LEDGER_UNREADABLE"
+        shots, wid = set(info.get("slots") or []), info.get("wave")
+        if any(a.get("status") in lane_ledger.BLOCKING_STATUSES and (a.get("wave_id") == wid or a["_shot"] in shots)
+               for a in attempts):
+            return False, "LEDGER_BLOCKING"
+        try:
+            from film_pipeline.agentic import lane_jobs, broker
+            jdb = Path(self.cfg["jobs_db"] or lane_jobs.default_jobs_db())
+            bdb = Path(self.cfg["broker_db"] or broker.default_db_path())
+            con = sqlite3.connect(f"file:{jdb.as_posix()}?mode=ro", uri=True)
+            try:
+                job = con.execute("SELECT state, broker_settled, lease_key FROM jobs WHERE job_dir = ?", (jd,)).fetchone()
+            finally:
+                con.close()
+            if job is None or job[0] not in ("REGISTERED", "FAILED", "NOT_SENT"):
+                return False, "JOB_NOT_SETTLED"
+            if int(job[1]) != 1:
+                return False, "UNSETTLED"
+            con = sqlite3.connect(f"file:{bdb.as_posix()}?mode=ro", uri=True)
+            try:
+                held = con.execute("SELECT 1 FROM reservations WHERE lease_key = ? AND state = 'RESERVED' LIMIT 1",
+                                   (job[2],)).fetchone()
+            finally:
+                con.close()
+            if held:
+                return False, "RESERVATION_OPEN"
+        except Exception as exc:   # noqa: BLE001 - fail closed
+            return False, f"CUSTODY_UNREADABLE:{type(exc).__name__}"
+        for f in self.D.glob("round_*/runner_custody.*.json"):
+            doc = _read_json(f, None)
+            if not isinstance(doc, dict) or any(isinstance(e, dict) and e.get("jd") == jd for e in doc.get("entries") or []):
+                return False, "CUSTODY_JOURNAL"
+        return True, ""
+
+    def _children_reasons(self, jd: str) -> List[str]:
+        if self._job_children is not None:
+            return [str(r) for _, r in self._job_children(jd)]
+        import sqlite3
+        try:
+            from film_pipeline.agentic import lane_jobs
+            con = sqlite3.connect(f"file:{Path(self.cfg['jobs_db'] or lane_jobs.default_jobs_db()).as_posix()}?mode=ro", uri=True)
+            try:
+                return [r[0] for r in con.execute(
+                    "SELECT c.reason FROM children c JOIN jobs j ON j.job_key = c.job_key WHERE j.job_dir = ?", (jd,))]
+            finally:
+                con.close()
+        except Exception:   # noqa: BLE001
+            return []
+
+    def reconcile_held(self) -> None:
+        st, cfg = self.st, self.cfg
+        by_job: Dict[str, List[str]] = {}
+        for sid, h in st["held"].items():
+            by_job.setdefault(h["job_dir"], []).append(sid)
+        for jd, sids in by_job.items():
+            h = st["held"][sids[0]]
+            now = self.now()
+            if now < h["next_try"]:
+                continue
+            if now - h["since"] >= cfg["held_max_wait_s"]:
+                self.stop("STOP_HELD", f"{jd} still not clear after {int(now - h['since'])} s", sids)
+                return
+            jobp = self.muse / "jobs" / jd
+            rc1, _ = self._lane([self.py, "-m", "muse_studio.pool_runner", "recover-result", str(jobp), "--discover"])
+            reasons = self._children_reasons(jd)
+            send = self._send_epoch(jobp)
+            checked = (_read_json(jobp / "no_result_check.json", {}) or {}).get("checked_epoch")
+            aged = bool(send is not None and isinstance(checked, (int, float)) and checked - send >= NO_RESULT_MIN_AGE_S)
+            flag = ""
+            if reasons and all(r in REQUEST_HELD_REASONS for r in reasons):
+                flag = "--reconcile-request-held"
+            elif rc1 == 0:
+                flag = "--reconcile-late-result"
+            elif rc1 == 6 or (rc1 == 3 and aged):
+                flag = "--reconcile-no-result"
+            if flag:
+                self._lane(self._intake_argv(jd, flag))
+            info = st["jobs"].get(jd) or {"slots": sids, "wave": h.get("wave")}
+            ok, why = self.custody_clear(jd, info)
+            if not ok and why == "UNSETTLED":   # committed but the broker settlement is missing: the idempotent intake
+                self._lane(self._intake_argv(jd))
+                ok, why = self.custody_clear(jd, info)
+            for sid in sids:
+                st["held"][sid]["tries"] += 1
+                st["held"][sid]["next_try"] = now + cfg["reconcile_settle_s"]
+                if rc1 == 3 and not aged and send is not None:   # discovery ran before send + 2 h: run it once more after
+                    st["held"][sid]["next_try"] = max(st["held"][sid]["next_try"], send + NO_RESULT_MIN_AGE_S + 1)
+            if ok:
+                for sid in sids:
+                    st["held"].pop(sid, None)
+        self.save()
+
+    # -- quota / probes --
+    def _stale_probe(self) -> None:
+        if self._probe_age is None:
+            return
+        after = float(self.base.get("reprobe_after_s", 18000))
+        for acct in self.base["accounts"]:
+            try:
+                age = self._probe_age(acct)
+            except Exception:   # noqa: BLE001 - unknown age: the runner's own refusal path handles a stale probe
+                age = None
+            if age is not None and age >= after:
+                res = self._do_reprobe(acct, f"probe is {int(age)} s old")
+                if res == "halt":
+                    self.stop("STOP_HALTED", f"re-probe login of {acct} was blocked")
+
+    def _do_reprobe(self, acct: str, why: str) -> str:
+        if self._reprobe is not None:
+            return str(self._reprobe(acct, why) or "")
+        logs = self.D / "reprobe"
+        logs.mkdir(parents=True, exist_ok=True)
+        plan = LR.load_plan({**self.base, "logs_dir": str(logs),
+                             "waves": [{"wave_id": "reprobe", "kind": "video", "ids": ["x"]}]})
+        return str(LR.LaneRunner(plan)._reprobe(acct, why))
+
+    # -- after a round --
+    def after_round(self, cur: Dict[str, Any], summary: Mapping[str, Any], rc: int) -> None:
+        st = self.st
+        sr = str(summary.get("stop_reason") or "")   # R8: read before anything else
+        rows = summary.get("waves") or {}
+        plan_ids = [w["wave_id"] for w in list(cur["initial"]) + list(st["fed_waves"])]
+        sent = 0
+        for wid in plan_ids:
+            row = rows.get(wid) or {"state": "NOT_RUN", "reason": "never reached the runner"}
+            if row.get("job_dir"):
+                sent += len(row.get("children") or []) or len((st["wmeta"].get(wid) or {}).get("ids") or [])
+            self.process_wave(wid, row, False)
+        st["sends"] = max(cur["sends_before"], st["sends"] - cur["budgeted"] + sent)
+        accounts = summary.get("accounts") or {}
+        live = any(any(c[1] in REGISTERED for c in (rows.get(w, {}).get("children") or []) if len(c) > 1) for w in plan_ids)
+        summ = self._round_summary(cur, rows, plan_ids, sent, sr, rc)
+        _write_json(self.D / f"round_{cur['round']}" / "summary.json", summ)
+        self._jsonl("autopilot_summary.jsonl", {k: summ[k] for k in ("round", "kind", "n", "sent", "pass", "reject", "flagged", "stop")})
+        st["current"], st["fed_waves"] = None, []
+        st["round"] += 1
+        if live:
+            st["reprobe_retry"] = 0
+            st["disk"].update(waited_s=0)
+        self._map_stop(sr, accounts, live)
+        self.save()
+
+    def _round_summary(self, cur: Mapping[str, Any], rows: Mapping[str, Any], plan_ids: Sequence[str], sent: int,
+                       sr: str, rc: int) -> Dict[str, Any]:
+        st = self.st
+        ids = [i for w in plan_ids for i in (st["wmeta"].get(w) or {}).get("ids", [])]
+        kinds = [st["wmeta"][w]["kind"] for w in plan_ids if w in st["wmeta"]]
+        items = {**{i: self.stills[i] for i in self.stills}, **{i: self.video[i] for i in self.video}}
+        picked = [i for i in dict.fromkeys(ids)]
+        report = _read_json(self.muse / "qc_audit_report.json", {}) or {}
+        passed = report.get("passed_clips") if isinstance(report.get("passed_clips"), Mapping) else {}
+        v2 = [i for w in plan_ids if (st["wmeta"].get(w) or {}).get("take") == 2 for i in st["wmeta"][w]["ids"]]
+        m = st["metrics"]
+        return {"round": cur["round"], "kind": "+".join(sorted(set(kinds))) or "-", "n": len(ids), "sent": sent,
+                "waves": {w: {"state": (rows.get(w) or {}).get("state"), "job_dir": (rows.get(w) or {}).get("job_dir"),
+                              "wall_s": (rows.get(w) or {}).get("wall_s")} for w in plan_ids},
+                "registered": sum(1 for w in plan_ids for c in (rows.get(w, {}).get("children") or []) if len(c) > 1 and c[1] in REGISTERED),
+                "pass": [i for i in picked if items[i]["status"] == "PASS"],
+                "reject": [{"id": i, "code": items[i].get("last_defect", ""), "action": (items[i].get("route") or {}).get("action", "")}
+                           for i in picked if i in self.video and items[i].get("route")],
+                "flagged": [i for i in picked if items[i]["status"] in ("FLAGGED", "CAPPED")],
+                "promoted": [i for i in picked if i in self.stills and items[i]["status"] == "PASS"],
+                "variant_slots": len(v2), "variant_pass": [i for i in v2 if "_t2" in str(passed.get(i, ""))],
+                "still_to_video_s": {"p50": _pctl(m["still_to_video_s"], 0.5), "p90": _pctl(m["still_to_video_s"], 0.9)},
+                "runner_stop": sr, "runner_exit": rc, "stop": st["stop"]}
+
+    def _map_stop(self, sr: str, accounts: Mapping[str, Any], live: bool) -> None:
+        st, cfg = self.st, self.cfg
+        if st["stop"]:
+            return
+        low = sr.lower()
+        if "halt" in low:
+            self.stop("STOP_HALTED", sr)
+        elif "quota" in low or (accounts and all(a.get("quota_out") for a in accounts.values())):
+            q = st["quota"]
+            q["wait_s"] += cfg["quota_probe_s"]
+            if q["wait_s"] > cfg["max_quota_wait_s"]:
+                self.stop("STOP_QUOTA", f"quota stayed out for {q['wait_s']} s")
+                return
+            if not q["attn"]:
+                q["attn"] = True
+                self.attention("QUOTA_WAIT", [], "every account is out of quota; probing every "
+                               f"{cfg['quota_probe_s']} s")
+            q["waits"] += 1
+            q["probe"] = True
+            self.sleep(cfg["quota_probe_s"])
+        elif sr.startswith("AUTOPILOT_BUDGET"):
+            self.stop("STOP_BUDGET", sr)
+        elif sr.startswith("AUTOPILOT_BREAKER_OPEN") or sr.startswith("AUTOPILOT_DISK_PAUSE"):
+            pass
+        elif sr.startswith("LOW_DISK"):
+            d = st["disk"]
+            if d["waited_s"] >= cfg["max_disk_wait_s"]:
+                self.stop("STOP_DISK", sr)
+            else:
+                d["waited_s"] += 600
+                self.sleep(600)
+        elif sr.startswith("AUTOPILOT_STOP"):
+            pass
+        elif sr:
+            self.stop("STOP_RUNNER", sr)
+        elif accounts and all(a.get("retired") and a.get("retired_kind") in ("REPROBE_FAILED", "WAITS")
+                              for a in accounts.values()):
+            if st["reprobe_retry"] >= 1:
+                self.stop("STOP_REPROBE", "every account stayed retired after a re-probe and one retry round")
+            else:
+                st["reprobe_retry"] += 1
+                for acct in accounts:
+                    if self._do_reprobe(acct, "every account retired for a stale or failed probe") == "halt":
+                        self.stop("STOP_HALTED", f"re-probe login of {acct} was blocked")
+                        return
+        b = st["breaker"]
+        if b["open"] and b["probes"] >= cfg["max_probes"] and not st["stop"]:
+            self.stop("STOP_OUTAGE", f"Muse produced nothing for {b['dead']} waves and {b['probes']} probes")
+
+    # -- the round loop --
+    def start_round(self, waves: List[Dict[str, Any]], kind: str) -> None:
+        st, rnd = self.st, self.st["round"]
+        rdir = self.D / f"round_{rnd}"
+        st["fed_waves"] = []
+        st["current"] = {"round": rnd, "kind": kind, "plan": str(rdir / "plan.json"), "budgeted": st.pop("_cost", 0),
+                         "sends_before": st["sends"] - st.get("_cost_last", 0), "initial": waves}
+        st["current"]["sends_before"] = st["current"]["sends_before"]
+        self._write_plan(st["current"])
+        self.save()
+
+    def run_current(self) -> None:
+        st = self.st
+        cur = st["current"]
+        plan_path = Path(cur["plan"])
+        if self.cfg["streaming"]:
+            rs = _read_json(plan_path.parent / "runner_state.json", {}) or {}
+            for w in [x["wave_id"] for x in list(cur["initial"]) + list(st["fed_waves"])]:   # R1 replay
+                row = (rs.get("waves") or {}).get(w)
+                if row and row.get("state") in ("DONE", "FAILED") and w not in st["processed"]:
+                    self.on_row(w, row)
+            out = self.run_round(plan_path, feed=self.feed)
+        else:
+            out = self.run_round(plan_path)
+        summary, rc = out if isinstance(out, tuple) else (out, 0)
+        self.after_round(cur, summary, rc)
+
+    def final_audit(self) -> bool:
+        """The full qc-audit; True when shots regressed and another round should run."""
+        st = self.st
+        pass_shots = [s for s, it in self.video.items() if it["status"] == "PASS"]
+        if not pass_shots:
+            st["final_audit"] = {"rc": None, "scoped": False, "pass_count": 0, "regressed": []}
+            return False
+        rc, _ = self.muse_cmd([self.py, "-m", "muse_studio.cli", "qc-audit", str(self.muse), "--no-ui-sync",
+                               "--lock-wait-s", "90"])
+        report = _read_json(self.muse / "qc_audit_report.json", {}) or {}
+        scoped = "audit_scope" in report
+        regressed = [s for s in pass_shots if shot_verdict(report, s)[0] != "PASS"] if not scoped else []
+        st["final_audit"] = {"rc": rc, "scoped": scoped, "pass_count": len(pass_shots) - len(regressed),
+                             "regressed": regressed}
+        again = False
+        for s in regressed:
+            it = self.video[s]
+            if st["final_loops"] < 1 and st["round"] < self.cfg["max_rounds"] and it["attempts"] < self.max_attempts:
+                it.update(status="PENDING", reason="FINAL_AUDIT_REJECT", rejected=True)
+                again = True
+            else:
+                self.set_status("video", s, "FLAGGED", "FINAL_AUDIT_REJECT")
+        if again:
+            st["final_loops"] += 1
+        return again
+
+    def run(self) -> None:
+        st, cfg = self.st, self.cfg
+        st["stop"] = ""
+        while True:
+            if st["current"]:
+                self.run_current()
+                if st["stop"]:
+                    return
+                continue
+            self._reeval_restage()
+            self.reconcile_held()
+            if st["stop"]:
+                return
+            gate = self._disk_gate()
+            if gate == "stop":
+                return
+            if gate == "wait":
+                continue
+            probing = st["breaker"]["open"] or st["quota"]["probe"]
+            s, v = self.pick(single=probing, both=cfg["streaming"])
+            if not (s or v):
+                if st["held"]:
+                    self.sleep(cfg["reconcile_settle_s"])
+                    continue
+                if self.final_audit():
+                    continue
+                return
+            if st["round"] >= cfg["max_rounds"]:
+                self.stop("STOP_ROUNDS", f"max_rounds {cfg['max_rounds']} used")
+                return
+            if st["breaker"]["open"]:
+                b = st["breaker"]
+                if not b["attn"] and self.now() - b["opened_at"] >= 3600:
+                    b["attn"] = True
+                    self.attention("OUTAGE", [], "Muse has produced nothing for over an hour; probing")
+                self.sleep(min(cfg["probe_interval_s"] * 2 ** b["probes"], cfg["probe_interval_max_s"]))
+            self._stale_probe()
+            if st["stop"]:
+                return
+            before = st["sends"]
+            waves, rstop = self.build(s, v, trim=cfg["streaming"])
+            if st["stop"] or not waves:
+                return
+            st["_cost"] = st["sends"] - before
+            self.start_round(waves, "+".join(k for k, ids in (("stills", s), ("video", v)) if ids))
+            st["current"]["sends_before"] = before
+            self.run_current()
+            if st["stop"]:
+                return
+
+
+# ---- entry point ---------------------------------------------------------------------------------------------------
+def _new_state(run_id: str, cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    still = lambda: {"status": "PENDING", "attempts": 0, "take_index": 1, "redo": False, "correction": "", "reason": "",
+                     "promoted": "", "waves": [], "pending": [], "moved_from": "", "moved_to": "", "moved_take": 0}
+    video = lambda: {"status": "PENDING", "attempts": 0, "shot_version": 0, "last_defect": "", "route": {}, "reason": "",
+                     "waves": [], "pending": [], "rejected": False, "sent_any": False, "reg_any": False}
+    return {"schema": SCHEMA, "run_id": run_id, "round": 0, "sends": 0, "stop": "", "stop_reason": "", "current": None,
+            "stills": {i: still() for i in cfg["stills"]}, "video": {s: video() for s in cfg["video"]},
+            "processed": [], "fed_waves": [], "wmeta": {}, "seq": {},
+            "breaker": {"dead": 0, "open": False, "probes": 0, "next_probe_at": 0, "opened_at": 0, "attn": False},
+            "quota": {"waits": 0, "wait_s": 0, "probe": False, "attn": False},
+            "held": {}, "jobs": {}, "disk": {"waited_s": 0, "attn": False}, "reprobe_retry": 0, "final_audit": None,
+            "final_loops": 0, "variants_sent_today": {"day": "", "n": 0},
+            "metrics": {"done_at": {}, "queued_at": {}, "still_pass_at": {}, "still_to_video_s": [], "variant_slots": 0}}
+
+
+def _default_probe_age(db: Optional[str]) -> Callable[[str], Optional[float]]:
+    def age(acct: str) -> Optional[float]:
+        import sqlite3
+        from film_pipeline.agentic import broker
+        con = sqlite3.connect(f"file:{Path(db or broker.default_db_path()).as_posix()}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT probed_at FROM accounts WHERE account_id = ?", (acct,)).fetchone()
+        finally:
+            con.close()
+        return None if not row or row[0] is None else max(0.0, time.time() - float(row[0]))
+    return age
+
+
+def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dict[str, Any], int]]] = None,
+                  muse_cmd: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
+                  lane_cmd: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
+                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time,
+                  run_id: Optional[str] = None, free_bytes: Optional[Callable[[Path], int]] = None,
+                  pid_alive: Optional[Callable[[int], bool]] = None,
+                  custody_check: Optional[Callable[..., Any]] = None,
+                  probe_age: Optional[Callable[[str], Optional[float]]] = None,
+                  reprobe: Optional[Callable[[str, str], str]] = None,
+                  job_children: Optional[Callable[[str], List[Tuple[str, str]]]] = None) -> Tuple[Dict[str, Any], int]:
+    def usage(why: str) -> Tuple[Dict[str, Any], int]:
+        return {"ok": False, "code": "USAGE", "reason": why[:300]}, 2
+
+    try:
+        raw = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        return usage(f"{type(exc).__name__}: {exc}")
+    cfg, why = _parse_spec(raw)
+    if why:
+        return usage(why)
+    base = {k: v for k, v in raw.items() if k not in AP_KEYS and k not in PLAN_OWN_KEYS}
+    try:
+        LR.load_plan({**base, "logs_dir": "x", "waves": [{"wave_id": "x", "kind": "video", "ids": ["x"]}]})
+    except LR.PlanError as exc:
+        return usage(str(exc))
+    base.setdefault("collect_interval_s", 60)
+    film_root = Path(base["film_root"])
+    rid = run_id or cfg["run_id"] or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    root = film_root / "_autopilot"
+    alive = pid_alive or LR._pid_alive
+    lock = root / "autopilot.lock"
+    root.mkdir(parents=True, exist_ok=True)
+    fd = -1
+    for _ in range(2):
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            doc = _read_json(lock, {}) or {}
+            pid = doc.get("pid")
+            if isinstance(pid, int) and not isinstance(pid, bool) and alive(pid):
+                return {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": pid, "run_id": doc.get("run_id")}, 3
+            try:
+                os.unlink(lock)   # stale
+            except OSError:
+                pass
+    if fd < 0:
+        return {"ok": False, "code": "AUTOPILOT_RUNNING", "reason": "the lock could not be taken"}, 3
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"pid": os.getpid(), "run_id": rid, "started_at": datetime.now(timezone.utc).isoformat()}))
+        return _run(cfg, base, raw, rid, root / rid, run_round, muse_cmd or _default_cmd, lane_cmd or _default_cmd,
+                    sleep, clock, free_bytes, custody_check, probe_age, reprobe, job_children)
+    finally:
+        try:
+            os.unlink(lock)
+        except OSError:
+            pass
+
+
+def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, free_bytes, custody_check, probe_age,
+         reprobe, job_children) -> Tuple[Dict[str, Any], int]:
+    D = Path(D)
+    D.mkdir(parents=True, exist_ok=True)
+    st = _read_json(D / "autopilot_state.json", None)
+    if not isinstance(st, dict) or st.get("schema") != SCHEMA:
+        st = _new_state(rid, cfg)
+    else:
+        fresh = _new_state(rid, cfg)
+        for kind in ("stills", "video"):
+            for i, it in fresh[kind].items():
+                st[kind].setdefault(i, it)
+        for k, v in fresh.items():
+            st.setdefault(k, v)
+    if free_bytes is None:
+        def free_bytes(p: Path) -> int:   # noqa: F811 - the nearest existing ancestor holds the drive
+            q = Path(p)
+            while not q.exists() and q.parent != q:
+                q = q.parent
+            return shutil.disk_usage(q).free
+    if run_round is None:
+        run_round = lambda p, feed=None: LR.run_plan(p, feed=feed)   # noqa: E731
+    if probe_age is None and not os.environ.get("AFP_AUTOPILOT_NO_PROBE_CHECK"):
+        probe_age = _default_probe_age(cfg["broker_db"])
+    ctx = Ctx(cfg, base, D, st, run_round=run_round, muse_cmd=muse_cmd, lane_cmd=lane_cmd, sleep=sleep, clock=clock,
+              free_bytes=free_bytes, custody_check=custody_check, probe_age=probe_age, reprobe=reprobe,
+              job_children=job_children)
+    ctx.save()
+    ctx.run()
+    # DONE gate: every item PASS, a clean full audit, clear custody everywhere, nothing held, no stop
+    items = {"stills": {i: it["status"] for i, it in st["stills"].items()},
+             "video": {s: it["status"] for s, it in st["video"].items()}}
+    fa = st.get("final_audit") or {}
+    not_clear: List[str] = []
+    if not st["stop"]:
+        for jd, info in st["jobs"].items():
+            ok, _ = ctx.custody_clear(jd, info)
+            if not ok:
+                not_clear.append(jd)
+    all_pass = all(v == "PASS" for k in items.values() for v in k.values())
+    audit_ok = (fa.get("rc") == 0 and not fa.get("scoped") and not fa.get("regressed")) or not st["video"] \
+        or not any(v == "PASS" for v in items["video"].values())
+    code = st["stop"] or ("DONE" if all_pass and audit_ok and not not_clear and not st["held"] else "")
+    if not code:
+        code = "CUSTODY_OPEN" if not_clear or st["held"] else ("FINAL_AUDIT_FAILED" if all_pass else "ITEMS_FLAGGED")
+        ctx.attention(code, [i for k in items.values() for i, v in k.items() if v != "PASS"] or not_clear,
+                      "not every item is PASS with a clean audit and clear custody; see autopilot_state.json")
+    elif code == "DONE":
+        ctx.attention("DONE", [], f"{sum(len(k) for k in items.values())} items PASS; final audit rc {fa.get('rc')}")
+    ctx.save()
+    out = {"ok": code == "DONE", "code": code, "run_id": rid, "state_path": str(D / "autopilot_state.json"),
+           "rounds": st["round"], "sends": st["sends"], "items": items, "final_audit_rc": fa.get("rc"),
+           "final_audit": fa or None, "held": sorted(st["held"]), "custody_open": not_clear,
+           "stop_reason": st.get("stop_reason", ""), "attention": str(ctx.attn_path)}
+    return out, 0 if code == "DONE" else 1

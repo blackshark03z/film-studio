@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 # (argv, cwd, env, stdin_text, err_path) -> (exit code, stdout text)
 Runner = Callable[[Sequence[str], Optional[str], Mapping[str, str], Optional[str], Optional[Path]], Tuple[int, str]]
@@ -373,8 +373,15 @@ class LaneRunner:
     def __init__(self, plan: Dict[str, Any], *, runner: Runner = default_runner,
                  sleep: Optional[Callable[[float], None]] = None, clock: Callable[[], float] = time.time,
                  base_env: Optional[Mapping[str, str]] = None,
-                 disk_probe: Optional[Callable[[Path], int]] = None) -> None:
+                 disk_probe: Optional[Callable[[Path], int]] = None,
+                 feed: Optional[Callable[[Wave, str, Dict[str, Any]], Tuple[List[Wave], str]]] = None) -> None:
         self.plan = plan
+        # WP-S1 part 3: feed(wave, state, detail) -> (new waves, stop reason) is called OUTSIDE the lock, after a wave was
+        # saved DONE/FAILED. Not a plan key; None (the default) is today's behaviour on every path.
+        self.feed = feed
+        self._feed_due: List[str] = []     # settled waves whose feed has not started
+        self._feeding: Set[str] = set()    # settled waves whose feed is running
+        self._fed_seen: Set[str] = set()   # a wave is fed once
         self.disk_probe = disk_probe or _free_bytes   # path -> free bytes of its drive (injectable for fakes)
         self.disk: Dict[str, Any] = {}                # last disk check (D21), shown in the summary
         self.resumed: Dict[str, Any] = {}             # what the start-up resume found and did (D13)
@@ -500,16 +507,25 @@ class LaneRunner:
                 self.cond.wait(timeout=min(left, 5.0))
 
     def _none_left(self) -> bool:
-        return not any(w.state in ("PENDING", "RUNNING") for w in self.waves.values())
+        if self.feed is None:
+            return not any(w.state in ("PENDING", "RUNNING") for w in self.waves.values())
+        # feed on: a SUBMITTED wave and a settled wave whose feed is due or running may still add waves
+        return not (any(w.state in ("PENDING", "RUNNING", "SUBMITTED") for w in self.waves.values())
+                    or self._feed_due or self._feeding)
 
-    def _next(self, acct: str) -> Optional[Wave]:
-        """Block until a wave is ready for ``acct``; None when this account has nothing left to do."""
+    def _next(self, acct: str) -> Any:
+        """Block until a wave is ready for ``acct``; None when this account has nothing left to do. With a feed it may
+        return ``("FEED", wave_id)``: the worker must run that wave's feed."""
         with self.cond:
             while True:
                 self._sweep()
                 if self.stop_event.is_set() or self.accounts[acct].retired:
                     self.cond.notify_all()
                     return None
+                if self.feed is not None and self._feed_due:
+                    fed_wid = self._feed_due.pop(0)
+                    self._feeding.add(fed_wid)
+                    return ("FEED", fed_wid)
                 gate = self.plan["outage_canary"] and self.outage
                 for wid in self.order:
                     w = self.waves[wid]
@@ -524,9 +540,10 @@ class LaneRunner:
                                          shot=w.ids[0])
                         w.state, w.account = "RUNNING", acct
                         return w
-                # anything that might still become ready for this account?
-                if not any(w.state in ("PENDING", "RUNNING") and acct in (w.accounts or list(self.accounts))
-                           and acct not in w.excluded for w in self.waves.values()):
+                # anything that might still become ready for this account? (feed on: wait until nothing is left at all)
+                if (self._none_left() if self.feed is not None else
+                        not any(w.state in ("PENDING", "RUNNING") and acct in (w.accounts or list(self.accounts))
+                                and acct not in w.excluded for w in self.waves.values())):
                     self.cond.notify_all()
                     return None
                 self.cond.wait(timeout=5.0)
@@ -603,8 +620,47 @@ class LaneRunner:
             w.state = state
             w.detail.update(detail)
             self._sweep()
+            if self.feed is not None and state in ("DONE", "FAILED") and w.wave_id not in self._fed_seen:
+                self._fed_seen.add(w.wave_id)   # saved settled first; the feed runs after, outside the lock
+                self._feed_due.append(w.wave_id)
             self.cond.notify_all()
         self._save_state()
+
+    def _run_feed(self, wid: str) -> None:
+        """Run the feed of settled wave ``wid`` (never under ``cond``) and queue the waves it returns right after ``wid``.
+        An exception or an invalid answer adds nothing and stops the run (in-flight waves finish)."""
+        w = self.waves[wid]
+        try:
+            fed, stop = self.feed(w, w.state, dict(w.detail))   # type: ignore[misc]
+            fed, stop = list(fed or []), str(stop or "")
+        except Exception as exc:   # noqa: BLE001 - a feed bug must stop the run, not hang it
+            fed, stop = [], f"FEED_ERROR: {type(exc).__name__}: {exc}"[:200]
+        with self.cond:
+            ids = [n.wave_id for n in fed]
+            bad = ""
+            if len(set(ids)) != len(ids):
+                bad = "a fed wave id repeats"
+            elif any(i in self.waves for i in ids):
+                bad = "a fed wave id already exists"
+            else:
+                for n in fed:
+                    unknown = [d for d in n.after if d not in self.waves and d not in ids]
+                    if unknown:
+                        bad = f"{n.wave_id}: after names unknown waves {unknown}"
+                        break
+            if bad:
+                fed, stop = [], f"FEED_INVALID: {bad}"[:200]
+            pos = self.order.index(wid) + 1
+            for n in fed:
+                self.waves[n.wave_id] = n
+                self.order.insert(pos, n.wave_id)
+                pos += 1
+            self._sweep()   # a stop already set settles the new waves at once
+            self._feeding.discard(wid)
+            self.cond.notify_all()
+        self._save_state()
+        if stop:
+            self._stop(stop)
 
     def _requeue(self, w: Wave, exclude: bool = False) -> None:
         with self.cond:
@@ -1654,6 +1710,9 @@ class LaneRunner:
             a.idle_s += self.clock() - t_idle
             if w is None:
                 return
+            if isinstance(w, tuple):   # ("FEED", wave_id): only with a feed
+                self._run_feed(w[1])
+                continue
             after = self.plan["reprobe_after_s"]
             if after and a.probed_at and self.clock() - a.probed_at >= after:   # before the broker's age limit
                 if self._after_reprobe(w, acct, self._reprobe(acct, f"idle {self.clock() - a.probed_at:.0f} s since "
@@ -1732,7 +1791,9 @@ class LaneRunner:
         return self.summary()
 
 
-def run_plan(plan_path: Path, *, runner: Runner = default_runner) -> Tuple[Dict[str, Any], int]:
+def run_plan(plan_path: Path, *, runner: Runner = default_runner,
+             feed: Optional[Callable[[Wave, str, Dict[str, Any]], Tuple[List[Wave], str]]] = None
+             ) -> Tuple[Dict[str, Any], int]:
     """Exit 0 all DONE, 1 some wave not DONE or a Muse step still owed (code QC_DEFERRED / MUSE_STEP_FAILED, the jobs are
     listed under ``qc_deferred`` / ``qc_drain_issues``), 2 bad plan, 4 stopped by a halt."""
     try:
@@ -1740,7 +1801,7 @@ def run_plan(plan_path: Path, *, runner: Runner = default_runner) -> Tuple[Dict[
         plan = load_plan(raw)
     except (OSError, ValueError) as exc:   # PlanError is a ValueError
         return {"ok": False, "code": "USAGE", "reason": f"{type(exc).__name__}: {exc}"[:300]}, 2
-    out = LaneRunner(plan, runner=runner).run()
+    out = (LaneRunner(plan, runner=runner) if feed is None else LaneRunner(plan, runner=runner, feed=feed)).run()
     halted = bool(out["stop_reason"]) and "halt" in out["stop_reason"].lower()
     all_done = out["counts"]["DONE"] == len(out["waves"])   # resend waves are added while running
     low = out["stop_reason"].startswith("LOW_DISK")
