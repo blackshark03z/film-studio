@@ -1,3 +1,16 @@
+# 2026-11-25 night (later) — 3B implemented, Codex post-review BLOCK, fix round running
+- Branch claude/p3b-merge-director (worktree D:/film-work/_wt_p3b), 5 commits on e2da6731, head 8d980c3b:
+  merge v2 (core/beat_merge.py, behind world_rules.beat_merge_v2, never written by default), pre_action_s timeline,
+  QC trim window keeps business (QC_ENGINE_VERSION 2026-11-25.8), director pass wired into preprod finish
+  (core/director_wiring.py, world_rules.director_pass written True for new projects, CLI --director-pass).
+  Full set 1182 passed, 2 skipped. Dry run P0 copy: keys absent == main; keys on 243->226 beats, 256 shots,
+  11.02 clips/film min (no merge 274 / 11.77). Silent trims still ~5 s: long_shots not on in the dry run (lever).
+- Codex post-review (D:/film-work/_codex/review_p3b_out.md) BLOCK: H1 finish re-runs direct() and rewrites
+  beats.directed.json on resume; H2 frozen fill regenerated with same id passes; H3 restage_red EWS->WS tighten on
+  no-character beats; M4 literal backspace in director_pass regex (heredoc trap) + props read as phone mode.
+  Sent to the worker subagent aca3187e009693367 with test-first rule; next: verify diff, Codex re-review, merge,
+  tag studio-rt-20261125-14, then 3C probe (brief_p3c.md rev 2).
+
 # 2026-11-25 night — 3A merged (10ed68bb), main pushed, tag studio-rt-20261125-13 built; 3B brief pre-reviewed
 - 3A (branch claude/p3a-quick-fixes-d75681, 6 commits + QC bump 6b803081): 10 s request gated by
   `world_rules.muse_request_10s`, written only for NEW projects (old projects keep fingerprints and PASS takes);
