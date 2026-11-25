@@ -152,6 +152,12 @@
   shot FLAGGED); M3 quoted speech stripped; M4 bearer = nearest in-shot name before the fact; M5 tear guard 3 words
   before / 2 after; M6 bare python via shutil.which; Lows: pid-less lock < 30 s = AUTOPILOT_RUNNING, unreadable
   re-read = usage; KF_NOT_RUN names item reasons (NO_FACES). 9 targeted files 400 passed. Codex re-review running.
+- AP1 fix 7 merged (0ef636b0: 88632288, custody gate): a dead runner's round_N custody journal no longer holds a
+  job the jobs DB proved settled (REGISTERED/FAILED/NOT_SENT, broker_settled, no RESERVED, no blocking ledger);
+  unreadable journal / no owner_pid / live owner still hold. Cause: AP1 p8 KF_S505 held 2 h+ (MANUAL #35 renamed
+  the dead round_1 journal on the live run). Codex (review_ap1_custody_out.md): NO HIGH; Medium sent to AP1:
+  lane_runner._pid_alive treats every OpenProcess error except 5 as dead (e.g. 1450) -> fail closed instead.
+  401 passed. AP1 holds rt -24 until the fixes-6 Codex re-review is NO HIGH.
 - Owner 2026-11-25 ("Yes, after AP1"): InnoMuse wave I2 starts once AP1 finishes (plan
   docs/muse/INNOMUSE_ADOPTION_PLAN.md: read-only spike on one real session first; `__mss` RPC only as download
   fallback, never to send/cancel; `session_id` into the job-dir ledger after contract + intake parity update).
