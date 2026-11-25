@@ -128,7 +128,12 @@ def _runtime_mismatch(python: str, environ: Optional[Mapping[str, str]] = None) 
     want = str((man or {}).get("python_executable") or "") if isinstance(man, dict) else ""
     if not want:
         return f"runtime manifest {mpath} is unreadable or names no python_executable"
-    if os.path.normcase(os.path.abspath(python)) != os.path.normcase(os.path.abspath(want)):
+    def where(exe: str) -> str:
+        # a bare name ("python") is looked up on PATH, not under the cwd (Codex AP1 batch M6)
+        found = shutil.which(exe) if exe and os.path.dirname(exe) == "" else None
+        return os.path.normcase(os.path.abspath(found or exe))
+
+    if where(python) != where(want):
         return f"spec python {python} is not the manifest interpreter {want} ({mpath})"
     return ""
 
@@ -512,9 +517,7 @@ class Ctx:
                 self._promote(i, passes[-1])
             elif kf is not None and (str(kf.get("status") or "").upper() == "NOT_RUN"
                                      or any(str(r.get("verdict") or "").upper() == "NOT_RUN" for r in mine)):
-                notes = next((r.get("notes") for r in mine if r.get("notes")), None) or []
-                note = str(notes[0]) if notes else str(kf.get("reason") or "")
-                self.set_status("stills", i, "FLAGGED", f"KF_NOT_RUN:{note}")
+                self.set_status("stills", i, "FLAGGED", f"KF_NOT_RUN:{_kf_not_run_note(kf, mine)}"[:200])
             elif any(str(r.get("verdict") or "").upper() == "UNVERIFIED_BY_DESIGN" for r in mine):
                 # AP1: the staging hides the face the check needs (head down, back to camera); an identical resend
                 # gets the same verdict, so the still goes to agent review instead of burning its attempts.
@@ -1570,6 +1573,7 @@ _TAKE_NO = re.compile(r"_t(\d+)\.[A-Za-z0-9]+$")
 
 
 AGENT_SIGNED = "agent:tech-lead (delegated by Owner, OWNER_POLICY.md; self-review)"
+LOCK_FRESH_S = 30.0   # a pid-less autopilot.lock younger than this belongs to an autopilot that is starting
 
 
 def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[..., Any], *,
@@ -1611,9 +1615,21 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
             fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
         except FileExistsError:
-            pid = (_read_json(lock, {}) or {}).get("pid")
-            if isinstance(pid, int) and not isinstance(pid, bool) and alive(pid):
+            doc = _read_json(lock, None)
+            pid = doc.get("pid") if isinstance(doc, dict) else None
+            has_pid = isinstance(pid, int) and not isinstance(pid, bool)
+            if has_pid and alive(pid):
                 return {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": pid}, 3
+            if not has_pid:
+                # empty / half-written: a starting autopilot creates the file and writes its pid just after, so a
+                # fresh one is that autopilot, not a stale lock (coordinator AP1 Low)
+                try:
+                    age = time.time() - lock.stat().st_mtime
+                except OSError:
+                    continue   # gone meanwhile: try again
+                if age < LOCK_FRESH_S:
+                    return {"ok": False, "code": "AUTOPILOT_RUNNING",
+                            "reason": f"a lock without a pid, {age:.0f} s old: an autopilot is starting"}, 3
             try:
                 os.unlink(lock)   # stale: the autopilot was killed
             except OSError:
@@ -1624,6 +1640,8 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps({"pid": os.getpid(), tag: True}))
         st = _read_json(D / "autopilot_state.json", None)   # re-read under the lock
+        if not isinstance(st, dict):
+            return usage(f"autopilot state under {D} unreadable on re-read")
         if st.get("current"):
             return {"ok": False, "code": "ROUND_IN_FLIGHT", "reason": "a round is in flight: resume the autopilot"}, 3
         held = sorted({str(k).split("|")[-1] for k in (st.get("held") or {})} & set(wanted))
@@ -1645,6 +1663,19 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
             pass
 
 
+def _kf_not_run_note(kf: Mapping[str, Any], mine: Sequence[Mapping[str, Any]]) -> str:
+    """Why the keyframe check did not run on a still: its notes, the check's reason, else the item reasons
+    (AP1 p8 KF_S603: a face-free insert flagged as "KF_NOT_RUN:" with no word of NO_FACES)."""
+    notes = next((r.get("notes") for r in mine if r.get("notes")), None) or []
+    if notes:
+        return str(notes[0])
+    if kf.get("reason"):
+        return str(kf["reason"])
+    why = sorted({str(x) for r in mine for it in (r.get("items") or {}).values() if isinstance(it, dict)
+                  for x in it.get("reasons") or []})
+    return ",".join(why)
+
+
 def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[int]:
     """Take numbers a still already used: its promoted file and every take file under <film_root>/takes (a hand
     promote does not move take_index; reusing a number fails the wave with ACQUIRE_TAKE_REUSED, AP1 p5 KF_S603)."""
@@ -1652,32 +1683,73 @@ def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[
     return [int(m.group(1)) for n in names for m in [_TAKE_NO.search(n or "")] if m]
 
 
+def _last_sent_fingerprints(muse: Path) -> Dict[str, str]:
+    """{id: render fingerprint of its newest send}, from the ``render_fingerprints.json`` sidecar the engine writes in
+    every ``BATCHES_V2/<batch>/`` (stills and video alike). An unreadable sidecar is skipped."""
+    rows: List[Tuple[float, Dict[str, Any]]] = []
+    for f in Path(muse).glob("BATCHES_V2/*/render_fingerprints.json"):
+        try:
+            rows.append((f.stat().st_mtime, json.loads(f.read_text(encoding="utf-8")).get("shots") or {}))
+        except (OSError, ValueError, AttributeError):
+            continue
+    out: Dict[str, str] = {}
+    for _, shots in sorted(rows, key=lambda r: r[0]):
+        out.update({str(k): str(v) for k, v in shots.items() if v})
+    return out
+
+
+def _design_fingerprint(muse: Path, ident: str) -> str:
+    """The render fingerprint ``ident`` (manifest shot or design still) would be sent with now; "" when unknown."""
+    try:
+        from muse_studio.core import design_check
+        from muse_studio.core.design_stills import load_design_items
+        shot = load_design_items(muse).get(ident)
+        if shot is None:
+            doc = _read_json(Path(muse) / "shots_manifest.json", {})
+            shots = doc.get("shots") if isinstance(doc, dict) else doc
+            shot = next((s for s in shots or [] if isinstance(s, dict) and str(s.get("shot_id")) == ident), None)
+        return design_check.render_fingerprint(design_check.resolve_paths(Path(muse), shot), False) if shot else ""
+    except Exception:   # noqa: BLE001 - unknown design = unchanged: requeue keeps the attempts (fails closed)
+        return ""
+
+
 def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: Optional[Callable[[int], bool]] = None,
             clock: Callable[[], float] = time.time) -> Tuple[Dict[str, Any], int]:
     """Put stills / video shots of a stopped run back to PENDING after an upstream fix (beat restage, recompile).
 
-    A still is re-keyed from a new design: attempts 0, redo, take_index past every take it already made or promoted.
-    A PASS shot (stale after a recompile) is re-made from attempts 0; any other shot keeps at most one attempt.
-    Refusals: see ``_stopped_edit``.
+    Attempts restart from 0 only when the design changed since the last send (its render fingerprint now differs from
+    the one the engine recorded for that send); an unchanged or unknown design keeps its attempts, and one already at
+    max_attempts_per_shot refuses the whole requeue (exit 3 CAP_REACHED; Codex AP1 batch H2). A still is re-keyed:
+    redo, take_index past every take it already made or promoted. Other refusals: see ``_stopped_edit``.
     """
     why = f"REQUEUE:{reason}" if reason else "REQUEUE"
 
     def edit(st: Dict[str, Any], raw: Mapping[str, Any], cfg: Mapping[str, Any], D: Path, wanted: List[str]) -> Any:
+        muse = Path(str(raw["muse_film"]))
+        last = _last_sent_fingerprints(muse)
+        changed = {i: bool(last.get(i)) and _design_fingerprint(muse, i) not in ("", last[i]) for i in wanted}
+        cap = int(cfg["max_attempts_per_shot"])
+        capped = [i for i in wanted if not changed[i]
+                  and int((st["stills"].get(i) or st["video"].get(i) or {}).get("attempts") or 0) >= cap]
+        if capped:
+            return {"ok": False, "code": "CAP_REACHED", "ids": capped,
+                    "reason": f"design unchanged since the last send and attempts at max_attempts_per_shot {cap}: "
+                              "change the design (beats/staging/still) and recompile first"}, 3
         done: List[Dict[str, Any]] = []
         for i in wanted:
+            it = st["stills"].get(i) or st["video"][i]
+            attempts = 0 if changed[i] else int(it.get("attempts") or 0)
             if i in st["stills"]:
-                s = st["stills"][i]
-                made = _made_takes(raw, i, s.get("promoted") or "")
-                s.update(status="PENDING", redo=True, correction="", reason=why, pending=[], attempts=0,
-                         take_index=max([int(s.get("take_index") or 0)] + made) + 1)
-                done.append({"id": i, "kind": "still", "take_index": s["take_index"]})
+                made = _made_takes(raw, i, it.get("promoted") or "")
+                it.update(status="PENDING", redo=True, correction="", reason=why, pending=[], attempts=attempts,
+                          take_index=max([int(it.get("take_index") or 0)] + made) + 1)
+                done.append({"id": i, "kind": "still", "take_index": it["take_index"], "attempts": attempts,
+                             "design_changed": changed[i]})
             else:
-                v = st["video"][i]
-                was = v["status"]
-                v.pop("drift_resent", None)
-                v.update(status="PENDING", reason=why, pending=[],
-                         attempts=0 if was == "PASS" else min(int(v.get("attempts") or 0), 1))
-                done.append({"id": i, "kind": "video", "was": was, "attempts": v["attempts"]})
+                was = it["status"]
+                it.pop("drift_resent", None)
+                it.update(status="PENDING", reason=why, pending=[], attempts=attempts)
+                done.append({"id": i, "kind": "video", "was": was, "attempts": attempts, "design_changed": changed[i]})
         return done
 
     return _stopped_edit(spec_path, ids, "requeue", edit, pid_alive=pid_alive, clock=clock)
@@ -1775,14 +1847,25 @@ def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGE
             else:
                 st["video"][i].update(status="PASS", reason=f"AGENT_REVIEW_PASS:{why}"[:200], pending=[])
             done.append({"id": i, "kind": "still" if still else "take"})
+        last: Optional[Dict[str, str]] = None
         for sid, need in cfg["needs"].items():
             v = st["video"].get(sid)
             if (v and sid not in items and v["status"] in ("FLAGGED", "CAPPED")
                     and str(v.get("reason") or "").startswith("STILL_") and set(need) & set(items)
                     and all(st["stills"][n]["status"] == "PASS" for n in need)):
+                if last is None:
+                    last = _last_sent_fingerprints(Path(muse))
+                # same cap rule as requeue (Codex AP1 batch H2): only a changed design (the approved still is a new
+                # first frame since the last send) earns attempts back; an unchanged one at the cap stays put
+                changed = bool(last.get(sid)) and _design_fingerprint(Path(muse), sid) not in ("", last[sid])
+                had = int(v.get("attempts") or 0)
+                if not changed and had >= int(cfg["max_attempts_per_shot"]):
+                    done.append({"id": sid, "kind": "video", "requeued": False, "code": "CAP_REACHED", "attempts": had})
+                    continue
                 v.update(status="PENDING", reason="REQUEUE:still approved", pending=[],
-                         attempts=min(int(v.get("attempts") or 0), 1))
-                done.append({"id": sid, "kind": "video", "requeued": True, "attempts": v["attempts"]})
+                         attempts=min(had, 1) if changed else had)
+                done.append({"id": sid, "kind": "video", "requeued": True, "attempts": v["attempts"],
+                             "design_changed": changed})
         with open(D / "approvals.jsonl", "a", encoding="utf-8") as fh:
             for r in rows:
                 fh.write(json.dumps(r) + "\n")
