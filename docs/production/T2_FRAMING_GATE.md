@@ -116,7 +116,9 @@ consumer therefore reads the flag back from `beats.json` by `beat_id` (`with_bea
 
 - Beats with a bound still are **frozen** (`frozen_beats`): a still in `assets/keyframes/keyframes_index.json`
   under one of the beat's shot ids or its current `keyframe_key`. Stills on disk but no manifest → every beat is
-  frozen. Frozen beats are listed in `report["frozen"]`, never rewritten.
+  frozen. Frozen beats are listed in `report["frozen"]`, never rewritten, whatever their verdict: a frozen
+  `UNRESOLVED` (e.g. a declared `lead_face_required: true` wide) is a WARN, not in `report["unresolved"]`, so a
+  resume never turns `BLOCKED_FRAMING` on a beat whose still is already bound (Codex re-review T2c).
 - Writes happen under `film_ledger_lock`, each file atomically (temp file + `os.replace`). When
   `preprod/manifest.json` `written[name]` equals the old file's sha256, it is updated to the new sha, so preprod still
   owns a file it wrote; a mismatching sha is left alone.

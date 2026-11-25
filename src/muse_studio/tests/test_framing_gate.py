@@ -284,15 +284,47 @@ def test_orchestrator_settles_beats_before_compile_and_blocks_unresolved(tmp_pat
     assert not (proj / "shots_manifest.json").exists()                  # stopped before compile / any still
 
 
+def _bind_stills(proj: Path, beats, bound: dict) -> None:
+    """A compiled manifest (one shot per beat, S<n>) and a keyframes index binding ``{shot_id: still}``."""
+    shots = [{**b, "shot_id": f"S{i}"} for i, b in enumerate(beats, 1)]
+    (proj / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
+    kd = proj / "assets" / "keyframes"
+    for still in bound.values():
+        _make_clean_16_9_png(kd / still)
+    (kd / "keyframes_index.json").write_text(json.dumps(bound), encoding="utf-8")
+
+
 def test_orchestrator_resume_with_stills_only_reports(tmp_path):
     proj = _project(tmp_path, beats=UNRESOLVED_BEATS, bible=STRICT)
-    _make_clean_16_9_png(proj / "assets" / "keyframes" / "S1.png")      # H2: a still exists (resume)
+    _bind_stills(proj, UNRESOLVED_BEATS, {"S1": "S1.png"})              # H2: a still exists (resume), bound to B01
     before = (proj / "beats.json").read_bytes()
     state = _orchestrate(tmp_path, proj)
     fgs = state["framing_gate"]
-    assert state["status"] == "BLOCKED_FRAMING"
+    assert state["status"] == "BLOCKED_FRAMING"                          # B02 has no still: still a blocker
     assert fgs["report_only"] is True and fgs["written"] is False and fgs["frozen"] == ["B01"]
+    assert [u["id"] for u in fgs["unresolved"]] == ["B02"]
     assert (proj / "beats.json").read_bytes() == before
+
+
+def test_resume_frozen_declared_true_wide_stays_frozen_not_blocked(tmp_path):
+    """Codex T2c probe: strict project, a Wide beat declaring lead_face_required: true with a bound still. The new
+    verdict (UNRESOLVED: a wide is never tightened) must not override the frozen protection on resume."""
+    beats = [_beat("B1", "Wide Shot", lead_face_required=True)]
+    proj = _project(tmp_path, beats=beats, bible=STRICT)
+    _bind_stills(proj, beats, {"S1": "S1.png"})
+    lead, chars = fg._lead_of(beats, STRICT)
+    assert fg.assess(beats[0], lead, chars)["verdict"] == fg.UNRESOLVED
+    rep = fg.apply_project(proj)
+    assert rep["unresolved"] == [] and [(r["id"], r["verdict"]) for r in rep["frozen"]] == [("B1", fg.UNRESOLVED)]
+    shots = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))["shots"]
+    found, _ = fg.check_project_shots(shots, STRICT, proj, strict=True)
+    assert [(f["class"], f["severity"]) for f in found] == [("FRAMING_GATE_UNRESOLVED", "WARN")]
+    before = (proj / "beats.json").read_bytes()
+    state = _orchestrate(tmp_path, proj)
+    fgs = state["framing_gate"]
+    assert state.get("status") != "BLOCKED_FRAMING", state.get("message")
+    assert fgs["report_only"] is True and fgs["frozen"] == ["B1"] and fgs["unresolved"] == []
+    assert json.loads((proj / "beats.json").read_bytes()) == json.loads(before)   # the beat is never rewritten
 
 
 # ------------------------------------------------------------------------------- H1: compiler / staging-made shots

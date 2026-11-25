@@ -496,7 +496,8 @@ def apply(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any], *,
     """``(new_beats, report)``: RESTAGE patches ``framing``/``camera_angle`` (the old values kept in the beat's
     ``framing_gate.from``), NOT_REQUIRED sets ``lead_face_required: false``, a stale mark of this gate is dropped.
     UNRESOLVED items are left as they are and listed. Beats in ``frozen`` (a bound still) and beats the staging
-    planner made are never written: frozen ones are listed in ``report["frozen"]``. Idempotent: a second run changes
+    planner made are never written: frozen ones are listed in ``report["frozen"]`` whatever their verdict (a frozen
+    UNRESOLVED is not in ``report["unresolved"]``, so it never blocks a resume). Idempotent: a second run changes
     nothing. Never touches opening_state/action/dialogue."""
     new = [copy.deepcopy(dict(b)) for b in beats if isinstance(b, Mapping)]
     frozen = dict(frozen or {})
@@ -513,9 +514,11 @@ def apply(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any], *,
         if C_GENERATED in a["classes"]:
             continue
         stale = a["verdict"] == OK and machine_marked(b)
-        todo = (a["verdict"] == RESTAGE or stale
+        todo = (a["verdict"] in (RESTAGE, UNRESOLVED) or stale
                 or (a["verdict"] == NOT_REQUIRED and b.get("lead_face_required") is not False))
         if todo and str(b.get("beat_id")) in frozen:
+            # a bound still keeps its beat frozen whatever the verdict (UNRESOLVED included): reported, never a
+            # blocker on resume (Codex T2c)
             report["frozen"].append({"id": bid, "verdict": "STALE_MARK" if stale else a["verdict"],
                                      "classes": a["classes"], "patch": a["patch"], "why": frozen[str(b.get("beat_id"))]})
             continue
