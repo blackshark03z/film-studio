@@ -198,6 +198,22 @@
   text-legibility check), S608 name super outlasts the dog, assembler targets -16 LUFS (mix pass fixes). New GAPS:
   --requeue does not re-plan design stills; max_rounds counts across resumes. OWNER ACCEPTANCE PENDING.
   Next: InnoMuse I2 read-only spike (Owner "Yes, after AP1").
+- 2026-11-26 coordinator: InnoMuse I2 running (local_5be23717). Throughput WP running (local_76b88561): face floor,
+  intake QC off the account thread, rekey/requeue friction, preprod warnings, + item 5 SCHEDULER (verified on
+  runner_state: agy round_0 30 waves mostly 0-1 child, AP1 round_1 34 waves mostly 1 child; build() chunks by
+  wave_size without free accounts; streaming _followups pushes fragment waves; a 1-shot wave costs a full ~127 s
+  producer cycle). The "3 accounts idle" claim in the agy note was wrong (round_1 used all 5).
+- Directing defect (agy 3-min farmer, contact sheet all_27_kept_takes): nearly every farmyard take shows the same
+  camera direction (road + truck left, porch right), so characters pop in and out of one wide yard. Verdict: mostly
+  PIPELINE gaps, made worse by agy's authoring (21/27 single-character beats in a 4-person scene). Evidence:
+  (1) ref_pack.choose_location_angle gives "master" to every face-right/camera single shot (18/27 KFs master, 8
+  reverse); (2) the generated LOC_FARMYARD__reverse_plate is a mirror of the master, not a 180 degree reverse, and
+  nothing checks it; (3) the KF ignores its plate anyway (reverse-plate KFs S402/S406/S411/S413 still show the master
+  view), and kf_check has no background/plate match; (4) the compiler's "Only this character in frame" lock comes from
+  beat characters_present, with no scene-level presence or blocking, so wide shots erase people who are in the scene
+  (AP1 has 8 such wide solo-locked shots too); (5) take_chaining carries light/wardrobe/props only and tells the
+  model not to copy position; (6) director_pass adds arrivals but no group/movement shots at distance changes.
+  Routed to a new Blocking & coverage WP (design-heavy, Opus).
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
