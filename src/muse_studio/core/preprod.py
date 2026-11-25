@@ -936,6 +936,7 @@ def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[st
     """Structural + semantic checks of one chunk answer. Any error rejects the chunk (re-run it only)."""
     errors: List[str] = []
     warnings: List[str] = []
+    long_shots = bool(((bible or {}).get("world_rules") or {}).get("long_shots"))
     cid = chunk["chunk_id"]
     if not isinstance(ans, dict):
         return [f"{cid}: answer is not a JSON object"], warnings
@@ -1006,8 +1007,9 @@ def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[st
         side = b.get("listener_side")
         if side is not None and side not in SIDES:
             errors.append(f"{tag}: listener_side {side!r} not in {SIDES}")
-        for issue in ScreenplayCompiler.beat_duration_issues(b):
-            errors.append(f"{tag}: {issue}")
+        if long_shots or "duration_s" in b:     # flag off and no duration_s: the old (unchecked) trim is kept as is
+            for issue in ScreenplayCompiler.beat_duration_issues(b):
+                errors.append(f"{tag}: {issue}")
         ps = b.get("prop_states") or {}
         if not isinstance(ps, dict) or any(k not in props or not _nonempty_str(v) for k, v in ps.items()):
             errors.append(f"{tag}: prop_states must map bible PROP ids to non-empty states")

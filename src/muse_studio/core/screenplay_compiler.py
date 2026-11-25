@@ -205,9 +205,13 @@ class ScreenplayCompiler:
             trim_raw = float(beat["target_trim_duration_s"]) if beat.get("target_trim_duration_s") is not None else None
         except (TypeError, ValueError):
             trim_raw = None
-        if explicit_dur is not None:
+        if short_only:
+            # inserts, reactions, close-ups, cutaways: short wins over a (chunker-emitted) duration_s of 10
+            explicit_dur = None if explicit_dur == cls.LONG_SILENT_DURATION_S else explicit_dur
+            duration = 5.0
+        elif explicit_dur is not None:
             duration = explicit_dur
-        elif long_shots and not short_only:
+        elif long_shots:
             duration = cls.LONG_SILENT_DURATION_S
         else:
             duration = 5.0
