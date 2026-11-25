@@ -67,6 +67,10 @@ The safety rules at the end of this file were NOT removed.
    `--clear-halt`. Real-send pilots and drills are allowed and preferred over simulate-only proof when they finish
    the merge faster. A CAPTCHA, verification or unusual-activity halt is never cleared this way (see below). When
    quota or usable accounts run out, tell the Owner so they can add more.
+5. **Never call Gemini or agy (Antigravity) from this project** (Owner, 2026-11-25: "Tuyệt đối không gọi gemini/
+   agy từ đây nhé, ban account đó"). No Gemini API, Gemini CLI or agy call from any session, script, child session
+   or QC/judge path; the Gemini code paths (`film_pipeline/gemini_semantic.py`, `qc_media.gemini_advisory`) stay
+   unused. Spare model quota goes to Codex only.
 
 ## Delegated to the agent (Tech Lead and film brain sessions, AFP and Muse)
 
