@@ -6,9 +6,11 @@
   take judge R3 (Codex task, worktree D:/film-work/_wt_takejudge, branch codex/take-judge, advisory only).
 - Briefs + shared invariants: D:/film-work/_codex/wp_speed_common.md, wp_s1_lane_throughput.md, wp_s2_ref_pack.md,
   task_take_judge.md, brief_gpt1min.md; side gaps go to D:/film-work/_codex/GAPS_FOUND.md.
-- Deferred: R2 take chaining + continuity state (next slot; needs Muse start-frame capability check), 3C probe resumes
-  after the 17:30 usage reset. Constraints: weekly usage 70 % (resets 11-29), D: 6.3 GB (removed clean worktree
-  _merge_t1245). Next: review each branch diff + tests, Codex review, merge set, merge; then R2.
+- Update: take judge committed 7ec2e123 on codex/take-judge (52 tests pass; ffmpeg 9 needs -fps_mode, not -vsync),
+  awaiting merge review. R2 started as WP-S3 (Opus, worktree, flag take_chaining_v1 OFF; brief
+  D:/film-work/_codex/wp_s3_chaining.md; exposes chain_dependencies() for S1, touches no S1/S2 files).
+  Runtime -14 pruned (D: 7.4 GB). 3C probe resumes after the 17:30 usage reset. Weekly usage 70 % (resets 11-29).
+  Next: review each branch diff + tests, Codex review, merge set, merge.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
