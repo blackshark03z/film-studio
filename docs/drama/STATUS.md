@@ -9,7 +9,8 @@
 - Update: take judge committed 7ec2e123 on codex/take-judge (52 tests pass; ffmpeg 9 needs -fps_mode, not -vsync),
   awaiting merge review. R2 started as WP-S3 (Opus, worktree, flag take_chaining_v1 OFF; brief
   D:/film-work/_codex/wp_s3_chaining.md; exposes chain_dependencies() for S1, touches no S1/S2 files).
-  Runtime -14 pruned (D: 7.4 GB). 3C probe resumes after the 17:30 usage reset. Weekly usage 70 % (resets 11-29).
+  Runtime -14 pruned (D: 7.4 GB). 3C probe resumed now on tag -15 (Owner: coordinator running = account switched,
+  never wait for a usage reset; run at full capacity).
   Next: review each branch diff + tests, Codex review, merge set, merge.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
