@@ -507,6 +507,12 @@ dirs, one per destination volume.
   `submitted_at`, `submitted_epoch`, `chat_url`. Intake stages it and counts its existence as a send trace.
 - **I2 (optional):** `muse_session_id` + `muse_session_source` (`sessions.list` after the Enter, or
   `download_fallback`), found by a read-only page RPC (`core/muse_rpc.py`); same "never evidence" rule as above.
+- **I2 download fallback:** when an opened result card shows no Download button, the client may read the result zip
+  through the page's read-only `fs.raw` instead, only after proving its identity from this receipt (handoff upload in
+  exactly one session, exactly one assistant file named exactly `expected_result_zip`, announced size, valid ZIP).
+  Any failed proof keeps the old "no Download button" failure and writes nothing; a challenge is still a block.
+  Custody is unchanged: the zip's receipts and hashes decide RESULT as before. Kill switch
+  `MUSE_RPC_DOWNLOAD_FALLBACK=0`.
 
 **`unconfirmed_keyframes.json`** — job dir
 - Keyframe ledger, same state model (`parallel_pool_engine.py:83`, :86).

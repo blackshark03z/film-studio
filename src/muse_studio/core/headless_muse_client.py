@@ -975,6 +975,79 @@ class HeadlessMuseClient:
         receipt["muse_session_source"] = "sessions.list"
         return write_dispatch_receipt(Path(expected_result_zip).parent, receipt)
 
+    async def _rpc_fallback_download(self, page: Any, expected_result_zip: Path, expected_zip_name: str,
+                                     account_id: Optional[str], halt_gate: Callable[[], Any]) -> bool:
+        """I2 (a): the result card is open but shows no Download button. Read the result zip through the page's own
+        read-only RPC instead, only when its identity is proven (docs/muse/I2_NOTES.md s2.1):
+        the batch's dispatch receipt names this zip and its handoff zip; exactly one Muse session carries that handoff
+        upload; that session has exactly one assistant file that is exactly this zip in its workspace; the bytes have
+        the announced size and are a valid ZIP. Returns True once the zip is in place. Returns False (the caller raises
+        its own "no Download button" error) on any failed proof, RPC failure or bad bytes, and then writes nothing.
+        A challenge or a machine-wide halt is never swallowed: it raises as on the button path.
+        Kill switch: MUSE_RPC_DOWNLOAD_FALLBACK=0."""
+        if os.environ.get("MUSE_RPC_DOWNLOAD_FALLBACK", "1").strip() == "0":
+            return False
+        expected_result_zip = Path(expected_result_zip)
+        receipt = read_dispatch_receipt(expected_result_zip.parent)
+        if not receipt:
+            return False
+        handoff = receipt.get("handoff_zip")
+        if not (isinstance(handoff, str) and handoff) or receipt.get("expected_result_zip") not in (None, expected_zip_name):
+            return False
+        batch_id = batch_id_of_result_zip(expected_zip_name)
+        if not batch_id:
+            return False
+        sid = receipt.get("muse_session_id")
+        found = False
+        part = expected_result_zip.with_name(expected_result_zip.name + ".rpc.part")
+        try:
+            if not (isinstance(sid, str) and muse_rpc.SESSION_ID_RE.match(sid)):
+                sid = await muse_rpc.find_batch_session(page, batch_id=batch_id, handoff_zip=handoff,
+                                                        submitted_epoch=receipt.get("submitted_epoch"), slack_s=600.0)
+                found = bool(sid)
+            if not sid:
+                return False
+            hist = await muse_rpc.rpc_read(page, "chat.history", {"session_id": sid, "limit": 50})
+            if handoff not in muse_rpc._user_attachment_names(hist):
+                return False
+            entry = muse_rpc.result_file_entry(hist, expected_zip_name)
+            if entry is None:
+                return False
+        except (BlockedException, QuotaExceededException, HaltedException):
+            raise
+        except Exception:   # an RPC failure or a malformed receipt/answer: no proof, so the caller's own error
+            return False
+        await halt_gate()
+        await self._check_page_errors(page, account_id)
+        try:
+            data = await muse_rpc.read_sandbox_file(page, entry["path"], expected_size=entry["byte_len"])
+        except (BlockedException, QuotaExceededException, HaltedException):
+            raise
+        except Exception:
+            await self._check_page_errors(page, account_id)   # a challenge in place of the bytes is a block
+            return False
+        await self._check_page_errors(page, account_id)
+        try:
+            with open(part, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if not zipfile.is_zipfile(part):
+                raise ValueError("not a zip")
+            with zipfile.ZipFile(part) as zf:
+                if zf.testzip() is not None:
+                    raise ValueError("a corrupt member")
+            os.replace(part, expected_result_zip)
+        except Exception:
+            with contextlib.suppress(OSError):
+                part.unlink()
+            return False
+        if found:
+            receipt["muse_session_id"] = sid
+            receipt["muse_session_source"] = "download_fallback"
+            write_dispatch_receipt(expected_result_zip.parent, receipt)
+        return True
+
     async def _download_from_card(self, page: Page, found_card: Any, expected_result_zip: Path,
                                   expected_zip_name: str, account_id: Optional[str] = None,
                                   honour_halt: bool = False, exact_name: bool = False) -> Path:
@@ -1032,6 +1105,9 @@ class HeadlessMuseClient:
 
         if await dl_btn.count() == 0:
             await self._check_page_errors(page, account_id)
+            # I2: no button -> the read-only RPC fallback, only on a proven identity; otherwise the same error as before
+            if await self._rpc_fallback_download(page, expected_result_zip, expected_zip_name, account_id, _halt_gate):
+                return expected_result_zip
             raise GenerationFailedException(f"Tìm thấy thẻ {expected_zip_name} nhưng không thấy nút Download")
 
         await _halt_gate()

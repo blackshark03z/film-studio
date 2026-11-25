@@ -78,7 +78,7 @@ def test_the_page_script_allowlist_is_the_python_one_and_names_no_write_method()
     assert set(re.findall(r"'([^']+)'", js_allowed)) == set(muse_rpc.READ_METHODS) == {"sessions.list", "chat.history"}
     src = inspect.getsource(muse_rpc)
     literals = set(re.findall(r"['\"]([a-z_]+\.[a-z_]+)['\"]", src))
-    assert literals <= {"sessions.list", "chat.history"}, literals
+    assert literals <= {"sessions.list", "chat.history", "fs.raw"}, literals   # fs.raw: the read primitive only
 
 
 def test_no_runtime_and_a_page_error_are_rpc_errors() -> None:
