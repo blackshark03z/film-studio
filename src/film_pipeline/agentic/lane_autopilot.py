@@ -1569,14 +1569,16 @@ def _default_probe_age(db: Optional[str]) -> Callable[[str], Optional[float]]:
 _TAKE_NO = re.compile(r"_t(\d+)\.[A-Za-z0-9]+$")
 
 
-def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: Optional[Callable[[int], bool]] = None,
-            clock: Callable[[], float] = time.time) -> Tuple[Dict[str, Any], int]:
-    """Put stills / video shots of a stopped run back to PENDING after an upstream fix (beat restage, recompile).
+AGENT_SIGNED = "agent:tech-lead (delegated by Owner, OWNER_POLICY.md; self-review)"
 
-    A still is re-keyed from a new design: attempts 0, redo, take_index past every take it already made or promoted.
-    A PASS shot (stale after a recompile) is re-made from attempts 0; any other shot keeps at most one attempt.
+
+def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[..., Any], *,
+                  pid_alive: Optional[Callable[[int], bool]], clock: Callable[[], float]) -> Tuple[Dict[str, Any], int]:
+    """Run ``edit(st, raw, cfg, D, wanted)`` on the state of a stopped run under the autopilot lock (requeue / approve).
+
     Refused while the autopilot runs (exit 3 AUTOPILOT_RUNNING), with a round in flight (exit 3 ROUND_IN_FLIGHT) or for
-    a held slot (exit 3 HELD_IN_SCOPE: reconcile first). The old state is kept as autopilot_state.pre_requeue_<ts>.json.
+    a held slot (exit 3 HELD_IN_SCOPE: reconcile first). ``edit`` returns the done list, or an (out, code) refusal that
+    leaves the state untouched; the old state is kept as autopilot_state.pre_<tag>_<ts>.json.
     """
     def usage(why: str) -> Tuple[Dict[str, Any], int]:
         return {"ok": False, "code": "USAGE", "reason": why[:300]}, 2
@@ -1589,10 +1591,10 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
     if why:
         return usage(why)
     if not cfg["run_id"]:
-        return usage("requeue needs the spec's run_id")
+        return usage(f"{tag} needs the spec's run_id")
     wanted = [i for i in dict.fromkeys(x.strip() for x in ids) if i]
     if not wanted:
-        return usage("requeue needs at least one id")
+        return usage(f"{tag} needs at least one id")
     root = Path(raw["film_root"]) / "_autopilot"
     D = root / cfg["run_id"]
     st = _read_json(D / "autopilot_state.json", None)
@@ -1620,19 +1622,52 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
         return {"ok": False, "code": "AUTOPILOT_RUNNING", "reason": "the lock could not be taken"}, 3
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"pid": os.getpid(), "requeue": True}))
+            fh.write(json.dumps({"pid": os.getpid(), tag: True}))
         st = _read_json(D / "autopilot_state.json", None)   # re-read under the lock
         if st.get("current"):
             return {"ok": False, "code": "ROUND_IN_FLIGHT", "reason": "a round is in flight: resume the autopilot"}, 3
         held = sorted({str(k).split("|")[-1] for k in (st.get("held") or {})} & set(wanted))
         if held:
             return {"ok": False, "code": "HELD_IN_SCOPE", "held": held, "reason": "reconcile the held slot first"}, 3
-        why = f"REQUEUE:{reason}" if reason else "REQUEUE"
+        before = json.loads(json.dumps(st))
+        done = edit(st, raw, cfg, D, wanted)
+        if isinstance(done, tuple):
+            return done
+        st["stop"], st["stop_reason"] = "", ""
+        stamp = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        _write_json(D / f"autopilot_state.pre_{tag}_{stamp}.json", before)
+        _write_json(D / "autopilot_state.json", st)
+        return {"ok": True, "code": f"{tag.upper()}D", "run_id": cfg["run_id"], f"{tag}d": done}, 0
+    finally:
+        try:
+            os.unlink(lock)
+        except OSError:
+            pass
+
+
+def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[int]:
+    """Take numbers a still already used: its promoted file and every take file under <film_root>/takes (a hand
+    promote does not move take_index; reusing a number fails the wave with ACQUIRE_TAKE_REUSED, AP1 p5 KF_S603)."""
+    names = [promoted] + [q.name for q in (Path(raw["film_root"]) / "takes").glob(f"{ident}_v*_t*.*")]
+    return [int(m.group(1)) for n in names for m in [_TAKE_NO.search(n or "")] if m]
+
+
+def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: Optional[Callable[[int], bool]] = None,
+            clock: Callable[[], float] = time.time) -> Tuple[Dict[str, Any], int]:
+    """Put stills / video shots of a stopped run back to PENDING after an upstream fix (beat restage, recompile).
+
+    A still is re-keyed from a new design: attempts 0, redo, take_index past every take it already made or promoted.
+    A PASS shot (stale after a recompile) is re-made from attempts 0; any other shot keeps at most one attempt.
+    Refusals: see ``_stopped_edit``.
+    """
+    why = f"REQUEUE:{reason}" if reason else "REQUEUE"
+
+    def edit(st: Dict[str, Any], raw: Mapping[str, Any], cfg: Mapping[str, Any], D: Path, wanted: List[str]) -> Any:
         done: List[Dict[str, Any]] = []
         for i in wanted:
             if i in st["stills"]:
                 s = st["stills"][i]
-                made = [int(m.group(1)) for p in [s.get("promoted") or ""] for m in [_TAKE_NO.search(p)] if m]
+                made = _made_takes(raw, i, s.get("promoted") or "")
                 s.update(status="PENDING", redo=True, correction="", reason=why, pending=[], attempts=0,
                          take_index=max([int(s.get("take_index") or 0)] + made) + 1)
                 done.append({"id": i, "kind": "still", "take_index": s["take_index"]})
@@ -1643,16 +1678,79 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
                 v.update(status="PENDING", reason=why, pending=[],
                          attempts=0 if was == "PASS" else min(int(v.get("attempts") or 0), 1))
                 done.append({"id": i, "kind": "video", "was": was, "attempts": v["attempts"]})
-        st["stop"], st["stop_reason"] = "", ""
-        stamp = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        _write_json(D / f"autopilot_state.pre_requeue_{stamp}.json", _read_json(D / "autopilot_state.json", {}))
-        _write_json(D / "autopilot_state.json", st)
-        return {"ok": True, "code": "REQUEUED", "run_id": cfg["run_id"], "requeued": done}, 0
-    finally:
-        try:
-            os.unlink(lock)
-        except OSError:
-            pass
+        return done
+
+    return _stopped_edit(spec_path, ids, "requeue", edit, pid_alive=pid_alive, clock=clock)
+
+
+def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGENT_SIGNED,
+            muse_cmd: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
+            pid_alive: Optional[Callable[[int], bool]] = None,
+            clock: Callable[[], float] = time.time) -> Tuple[Dict[str, Any], int]:
+    """Agent review verdict PASS on FLAGGED / CAPPED items of a stopped run (``ID=PATH`` pairs).
+
+    A still ``KF_X=<take png>`` is promoted through ``muse_studio.cli lane-design <P> promote``; a shot ``S1=<clip>``
+    through ``muse_studio.cli promote-take <P> S1 <clip> --allow-qc-reject --why``. Each gets a signed approvals.jsonl
+    row and PASS; a shot that waited only on approved stills (STILL_FLAGGED / STILL_CAPPED) goes back to PENDING.
+    Replaces the hand state surgery of AP1 r5/r6. A failed promote stops before any state change (exit 1).
+    """
+    if not why.strip():
+        return {"ok": False, "code": "USAGE", "reason": "approve needs --why (the review evidence)"}, 2
+    items: Dict[str, str] = {}
+    for pair in pairs:
+        ident, _, path = str(pair).partition("=")
+        if not ident.strip() or not path.strip():
+            return {"ok": False, "code": "USAGE", "reason": f"approve wants ID=PATH, got {pair!r}"[:300]}, 2
+        items[ident.strip()] = path.strip()
+    run = muse_cmd or _default_cmd
+
+    def edit(st: Dict[str, Any], raw: Mapping[str, Any], cfg: Mapping[str, Any], D: Path, wanted: List[str]) -> Any:
+        py, muse = str(raw["python"]), str(raw["muse_film"])
+        iso = datetime.fromtimestamp(clock(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        missing = [i for i in wanted if not Path(items[i]).is_file()]
+        if missing:
+            return {"ok": False, "code": "USAGE", "reason": f"no file for {', '.join(missing)}"[:300]}, 2
+        rows: List[Dict[str, Any]] = []
+        done: List[Dict[str, Any]] = []
+        for i in wanted:
+            p = Path(items[i])
+            still = i in st["stills"]
+            argv = ([py, "-m", "muse_studio.cli", "lane-design", muse, "promote", "--shot-id", i, "--take", str(p)]
+                    if still else [py, "-m", "muse_studio.cli", "promote-take", muse, i, str(p), "--allow-qc-reject",
+                                   "--why", why])
+            rc, out = run(argv)
+            res = _json_out(out)
+            code = str(res.get("code") or "")
+            if not ((rc == 0 and res.get("ok") is not False) or code == "ALREADY_PROMOTED"):
+                tail = (out or "").strip().splitlines()[-1:]
+                # promotes already done stay on disk; the state is not written, so the run sees none of them
+                return {"ok": False, "code": "PROMOTE_FAILED", "id": i, "rc": rc,
+                        "reason": (code or str(res.get("reason") or "") or (tail[0] if tail else ""))[:300],
+                        "promoted_before_failure": [d["id"] for d in done]}, 1
+            rows.append({"at": iso, "id": i, "kind": "still" if still else "take", "take": str(p),
+                         "sha256": _sha256(p), "why": why, "signed": signed})
+            if still:
+                s = st["stills"][i]
+                s.update(status="PASS", reason=f"AGENT_REVIEW_PASS:{why}"[:200], promoted=str(p), pending=[],
+                         redo=False, correction="",
+                         take_index=max([int(s.get("take_index") or 0)] + _made_takes(raw, i, str(p))))
+            else:
+                st["video"][i].update(status="PASS", reason=f"AGENT_REVIEW_PASS:{why}"[:200], pending=[])
+            done.append({"id": i, "kind": "still" if still else "take"})
+        for sid, need in cfg["needs"].items():
+            v = st["video"].get(sid)
+            if (v and sid not in items and v["status"] in ("FLAGGED", "CAPPED")
+                    and str(v.get("reason") or "").startswith("STILL_") and set(need) & set(items)
+                    and all(st["stills"][n]["status"] == "PASS" for n in need)):
+                v.update(status="PENDING", reason="REQUEUE:still approved", pending=[],
+                         attempts=min(int(v.get("attempts") or 0), 1))
+                done.append({"id": sid, "kind": "video", "requeued": True, "attempts": v["attempts"]})
+        with open(D / "approvals.jsonl", "a", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+        return done
+
+    return _stopped_edit(spec_path, list(items), "approve", edit, pid_alive=pid_alive, clock=clock)
 
 
 def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dict[str, Any], int]]] = None,
