@@ -19,6 +19,7 @@ from studio_face import face_identity as fi
 LEAD = "CHAR_LEAD"
 GOOD = [1.0, 0.0, 0.0]      # cos 1.0 to the anchor
 OFF = [0.0, 1.0, 0.0]       # cos 0.0 to the anchor
+MID = [0.5, 0.8660254, 0.0]  # cos 0.50: on identity (>= FACE_ID_MIN) but under the small-face waiver
 REFS = {LEAD: [GOOD]}
 
 
@@ -30,7 +31,7 @@ def _face(hr=0.2, emb=GOOD, score=0.95, yaw=0.0):
 def test_judge_ok_weak_reasons_and_constants():
     ok = fi.judge_keyframe_face([_face(0.2)], REFS, LEAD)
     assert ok["status"] == "OK" and ok["reasons"] == [] and ok["hr"] == 0.2 and ok["cos"] == 1.0
-    small = fi.judge_keyframe_face([_face(fi.SMALL_FACE_HR - 0.01)], REFS, LEAD)
+    small = fi.judge_keyframe_face([_face(fi.SMALL_FACE_HR - 0.01, MID)], REFS, LEAD)
     assert small["status"] == "WEAK" and small["reasons"] == ["SMALL_FACE"]
     off = fi.judge_keyframe_face([_face(0.2, OFF)], REFS, LEAD)
     assert off["status"] == "WEAK" and off["reasons"] == ["OFF_IDENTITY"]
@@ -39,6 +40,36 @@ def test_judge_ok_weak_reasons_and_constants():
     # the thresholds are the take gate's constants, not copies
     assert small["params"]["min_hr"] == fi.SMALL_FACE_HR and small["params"]["min_cos"] == fi.FACE_ID_MIN
     assert small["params"]["face_min_height"] == fi.FACE_MIN_HEIGHT and small["params"]["face_min_score"] == fi.FACE_MIN_SCORE
+
+
+def test_judge_small_face_waived_by_a_clear_identity_match():
+    """WP1 item 1: a medium / two-shot lead face (6-12% of the frame) that matches the anchor at >= 0.55 is not WEAK for
+    size; the cosine floor itself (FACE_ID_MIN) is never relaxed, and a waiver under it is impossible."""
+    hi = [0.6, 0.8, 0.0]                                    # cos 0.60
+    w = fi.judge_keyframe_face([_face(0.08, hi)], REFS, LEAD)
+    assert w["status"] == "OK" and w["reasons"] == [] and w["small_face_waived"] is True
+    assert w["params"]["waive_cos"] == fi.KF_SMALL_FACE_WAIVE_COS == 0.55
+    edge = fi.judge_keyframe_face([_face(0.08, [0.55, (1 - 0.55 ** 2) ** 0.5, 0.0])], REFS, LEAD)      # exactly at the waiver
+    assert edge["status"] == "OK" and edge.get("small_face_waived") is True
+    under = fi.judge_keyframe_face([_face(0.08, [0.54, (1 - 0.54 ** 2) ** 0.5, 0.0])], REFS, LEAD)     # just under: floor stays
+    assert under["reasons"] == ["SMALL_FACE"] and "small_face_waived" not in under
+    big = fi.judge_keyframe_face([_face(0.2, hi)], REFS, LEAD)                          # not small: nothing to waive
+    assert big["status"] == "OK" and "small_face_waived" not in big
+    off = fi.judge_keyframe_face([_face(0.08, OFF)], REFS, LEAD)                       # off identity: never waived
+    assert off["reasons"] == ["SMALL_FACE", "OFF_IDENTITY"]
+    bare = fi.judge_keyframe_face([_face(0.08, hi)], REFS, LEAD, waive_cos=None)       # opt-out keeps the bare floor
+    assert bare["reasons"] == ["SMALL_FACE"]
+    low = fi.judge_keyframe_face([_face(0.08, [0.4, 0.9165, 0.0])], REFS, LEAD, waive_cos=0.1)   # clamped to min_cos
+    assert low["reasons"] == ["SMALL_FACE", "OFF_IDENTITY"] and "small_face_waived" not in low
+
+
+def test_check_strict_passes_a_small_on_identity_medium_key(tmp_path):
+    """The agy farmer run: a strict-face Medium Two-Shot key with the lead at 8% height and cos 0.6 is not refused."""
+    _image(tmp_path / "a.png")
+    found, summary = _run(tmp_path, [_shot("S1", tmp_path / "a.png", framing="Medium Two-Shot")],
+                          {"a.png": [_face(0.08, [0.6, 0.8, 0.0])]}, strict=True)
+    assert found == [] and summary["weak"] == 0
+    assert summary["rows"][0]["status"] == "OK" and summary["rows"][0]["small_face_waived"] is True
 
 
 def test_judge_no_face_and_no_anchor():
@@ -81,11 +112,11 @@ def test_check_flags_weak_lead_only_and_reports_numbers(tmp_path):
     for n in ("a.png", "b.png", "c.png"):
         _image(tmp_path / n)
     shots = [_shot("S1", tmp_path / "a.png"), _shot("S2", tmp_path / "b.png"), _shot("S3", tmp_path / "c.png")]
-    faces = {"a.png": [_face(0.2)], "b.png": [_face(0.05)], "c.png": []}
+    faces = {"a.png": [_face(0.2)], "b.png": [_face(0.05, MID)], "c.png": []}
     found, summary = _run(tmp_path, shots, faces)
     assert [f["shot_id"] for f in found] == ["S2", "S3"]
     assert {f["class"] for f in found} == {K.CODE} and {f["severity"] for f in found} == {"WARN"}
-    assert found[0]["reasons"] == ["SMALL_FACE"] and "5.0%" in found[0]["finding"] and "cos to anchor 1.00" in found[0]["finding"]
+    assert found[0]["reasons"] == ["SMALL_FACE"] and "5.0%" in found[0]["finding"] and "cos to anchor 0.50" in found[0]["finding"]
     assert found[1]["reasons"] == ["NO_FACE"]
     assert (summary["checked"], summary["weak"], summary["skipped"]) == (3, 2, None)
     assert {r["shot_id"]: r["status"] for r in summary["rows"]} == {"S1": "OK", "S2": "WEAK", "S3": "WEAK"}
@@ -94,7 +125,7 @@ def test_check_flags_weak_lead_only_and_reports_numbers(tmp_path):
 def test_check_strict_makes_findings_hard(tmp_path):
     _image(tmp_path / "a.png")
     found, _ = _run(tmp_path, [_shot("S1", tmp_path / "a.png"), _shot("S2", tmp_path / "a.png")],
-                    {"a.png": [_face(0.01 + fi.FACE_MIN_HEIGHT)]}, strict=True)
+                    {"a.png": [_face(0.01 + fi.FACE_MIN_HEIGHT, MID)]}, strict=True)
     assert found and {f["severity"] for f in found} == {"HARD"}
 
 

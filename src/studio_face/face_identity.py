@@ -46,6 +46,11 @@ SIM_DECIMALS = 4          # similarities are rounded to this many decimals BEFOR
 
 SMALL_FACE_HR = 0.12      # a drift judged on faces this small (median height / frame height) is not reliable evidence ...
 SMALL_FACE_KF_COS = 0.70  # ... when the shot keyframe itself matches the anchor at least this well (frame 0 is the character)
+# WP1 item 1 (keyframe preflight only, not the take gate): a keyframe lead face under SMALL_FACE_HR whose identity cosine
+# is at least this is not WEAK for size alone. agy farmer 3-min run: 9 medium / two-shot keyframes at cos 0.51-0.76 and
+# face height 6.6-11.6% were refused for size (+17 min). Same person ~0.70, different people ~0.40: 0.55 keeps a 0.10
+# margin over FACE_ID_MIN. The OFF_IDENTITY check (FACE_ID_MIN) is unchanged.
+KF_SMALL_FACE_WAIVE_COS = 0.55
 
 PASS, REJECT, NOT_RUN, NOT_APPLICABLE = "PASS", "REJECT", "NOT_RUN", "NOT_APPLICABLE"
 ADVISORY = "ADVISORY"                 # T2: a lead_face_required-false lead track whose miss is recorded, not judged
@@ -411,13 +416,18 @@ def _assign(faces: list[dict[str, Any]], refs: dict[str, list[list[float]]]) -> 
 
 
 def judge_keyframe_face(kf_faces: list[dict[str, Any]], refs: dict[str, list[list[float]]], lead: str, *,
-                        min_hr: float = SMALL_FACE_HR, min_cos: float = FACE_ID_MIN) -> dict[str, Any]:
+                        min_hr: float = SMALL_FACE_HR, min_cos: float = FACE_ID_MIN,
+                        waive_cos: float | None = KF_SMALL_FACE_WAIVE_COS) -> dict[str, Any]:
     """Would the lead's face in this keyframe (``real_faces`` output) fail the take gate? The take gate samples faces
     with the same candidate rule (score, ``FACE_MIN_HEIGHT``), names them with ``_assign`` and judges the cosine to the
     anchor against ``FACE_ID_MIN``; a face under ``SMALL_FACE_HR`` of the frame height is the size where the gate's
-    verdict stops being reliable. WEAK reasons: NO_FACE (no candidate face is the lead), SMALL_FACE, OFF_IDENTITY."""
+    verdict stops being reliable. WEAK reasons: NO_FACE (no candidate face is the lead), SMALL_FACE, OFF_IDENTITY.
+
+    ``waive_cos`` (WP1 item 1): a small lead face whose cosine to the anchor is at least this is a measured identity
+    pass, so SMALL_FACE is not raised (the result carries ``small_face_waived: true``). ``None`` keeps the bare floor.
+    OFF_IDENTITY is never waived and ``waive_cos`` below ``min_cos`` is clamped up to it."""
     base: dict[str, Any] = {"lead": lead, "params": {"min_hr": min_hr, "min_cos": min_cos, "face_min_height": FACE_MIN_HEIGHT,
-                                                     "face_min_score": FACE_MIN_SCORE}}
+                                                     "face_min_score": FACE_MIN_SCORE, "waive_cos": waive_cos}}
     if not refs.get(lead):
         return {**base, "status": NOT_RUN, "reason": "NO_ANCHOR_FACE", "reasons": []}
     got = _assign(kf_faces, {c: r for c, r in refs.items() if r}).get(lead)
@@ -425,9 +435,11 @@ def judge_keyframe_face(kf_faces: list[dict[str, Any]], refs: dict[str, list[lis
         return {**base, "status": "WEAK", "reasons": ["NO_FACE"], "hr": None, "cos": None, "yaw": None, "score": None,
                 "faces": len(_candidates(kf_faces))}
     hr, cos = float(got["hr"]), float(got["cos"])
-    reasons = (["SMALL_FACE"] if hr < min_hr else []) + (["OFF_IDENTITY"] if cos < min_cos else [])
+    waived = (hr < min_hr and waive_cos is not None and cos >= max(float(waive_cos), min_cos))
+    reasons = (["SMALL_FACE"] if hr < min_hr and not waived else []) + (["OFF_IDENTITY"] if cos < min_cos else [])
     return {**base, "status": "WEAK" if reasons else "OK", "reasons": reasons, "hr": round(hr, 4),
-            "cos": round(cos, SIM_DECIMALS), "yaw": got.get("yaw"), "score": round(float(got.get("score", 1.0)), 3)}
+            "cos": round(cos, SIM_DECIMALS), "yaw": got.get("yaw"), "score": round(float(got.get("score", 1.0)), 3),
+            **({"small_face_waived": True} if waived else {})}
 
 
 def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[dict[str, Any]] | None = None, *,

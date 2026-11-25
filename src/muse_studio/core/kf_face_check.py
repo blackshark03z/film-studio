@@ -4,7 +4,8 @@ The take gate (``studio_face.face_identity``) judges the lead's face in every sa
 whose lead face is tiny, missing or off the anchor makes the take fail 4-7 sends in a row (farmer25 L69), and the text
 rules of ``kf_staging`` catch only part of those. This module runs the SAME detector, embedder, candidate rule and
 thresholds (``studio_face.face_identity``: ``judge_keyframe_face`` reuses ``FACE_ID_MIN``, ``SMALL_FACE_HR``,
-``FACE_MIN_HEIGHT``) on the keyframe and reports ``KF_LEAD_FACE_WEAK`` (WARN; ``strict`` makes it HARD).
+``FACE_MIN_HEIGHT``) on the keyframe and reports ``KF_LEAD_FACE_WEAK`` (WARN; ``strict`` makes it HARD). WP1: a small
+lead face that matches the anchor at ``KF_SMALL_FACE_WAIVE_COS`` or better is not WEAK for size (medium / two-shot keys).
 
 Read-only: it reads the keyframe and the anchor images, never writes. No models -> an explicit ``skipped`` summary,
 never a silent pass.
@@ -21,7 +22,8 @@ except ImportError:  # script-style import (see cli.py)
 
 CODE = "KF_LEAD_FACE_WEAK"
 FIX = ("re-key the shot: the lead's face must be frontal-ish, clear and >= ~12% of the frame height (medium or "
-       "closer, or a second angle) before a video send; do not resend the take with the same keyframe")
+       "closer, or a second angle), or smaller but a clear identity match (cos to anchor >= 0.55), before a video "
+       "send; do not resend the take with the same keyframe")
 
 
 def _finding(shot: Dict[str, Any], rep: Dict[str, Any], severity: str) -> Dict[str, Any]:
@@ -138,7 +140,8 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
                 and float(rep["hr"]) >= fi.SMALL_FACE_HR):
             rep = {**rep, "status": "ADVISORY"}     # small / missing / turned lead face: recorded, not a finding
         summary["rows"].append({"shot_id": sid, **{k: rep.get(k) for k in ("status", "reasons", "hr", "cos", "yaw")},
-                                **({"advisory": True} if advisory else {})})
+                                **({"advisory": True} if advisory else {}),
+                                **({"small_face_waived": True} if rep.get("small_face_waived") else {})})
         if rep["status"] == "WEAK":
             summary["weak"] += 1
             out.append(_finding(shot, rep, "HARD" if strict else "WARN"))
