@@ -253,7 +253,7 @@ def _listener_anchor(b: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-_SIDE_WORD = re.compile(r"(left|right)", re.I)
+_SIDE_WORD = re.compile(r"\b(left|right)\b", re.I)
 
 
 def _contract_mode(b: Dict[str, Any]) -> str:
@@ -264,7 +264,7 @@ def _contract_mode(b: Dict[str, Any]) -> str:
     parts = [str(b.get("addressee") or "")]
     if isinstance(contract, str):   # "Speaker -> Listener; <mode>; listener ANCHOR side; gaze ...; props ..."
         parts += [p for p in contract.split(";")[1:]
-                  if not re.match(r"\s*(?:listener|gaze|props)", p, re.I)]
+                  if not re.match(r"\s*(?:listener|gaze|props)\b", p, re.I)]
     return " ".join(parts).lower()
 
 
