@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from .design_check import MANIFEST_NAME, _sha256, outstanding_wave_conflicts, render_fingerprint, resolve_paths
@@ -75,6 +75,7 @@ _TEAR_RX = re.compile(r"\b(?:eyes?|eyelids?|tears?|tearful|teary|crying|cries|cr
 _SPEECH_RX = re.compile(r"\b(?:asks?|asked|asking|says?|said|saying|answers?|answered|replies|replied|whispers?|whispered|"
                         r"shouts?|shouted|tells?|told|speaks?|spoke|murmurs?|murmured|mutters?|muttered|calls? out|"
                         r"called out)\b", re.I)
+_QUOTED_RX = re.compile(r"\"[^\"]*\"|“[^”]*”")
 _CLAUSE_MAX = 80
 
 
@@ -157,6 +158,26 @@ def _keyword_weather(text: str) -> Optional[str]:
         if rx.search(text):
             return label
     return None
+
+
+def _tear_next_to(clause: str, match: "re.Match[str]", before_words: int = 3, after_words: int = 2) -> bool:
+    """A tear/eye word close to the fact word ("wet eyes", "eyes red and wet", "eyes wet with tears"): a tear, not a
+    fact. A tear word further on in the clause ("soaked and his eyes scan the barn") does not cancel the fact."""
+    before = clause[:match.start()].split()[-before_words:]
+    after = clause[match.end():].split()[:after_words]
+    return bool(_TEAR_RX.search(" ".join(before + [match.group(0)] + after)))
+
+
+def _bearer(clause: str, at: int, name_res: Mapping[str, "re.Pattern[str]"], in_shot: Sequence[str]) -> Optional[str]:
+    """The character who bears a fact found at ``at``: the in-shot name nearest before it ("Mia watches Andre limp" ->
+    Andre), else the first in-shot name after it, else the only character in the shot."""
+    hits = sorted((nm.start(), cid) for cid, nrx in name_res.items() if cid in in_shot for nm in nrx.finditer(clause))
+    before = [cid for pos, cid in hits if pos < at]
+    if before:
+        return before[-1]
+    if hits:
+        return hits[0][1]
+    return in_shot[0] if len(in_shot) == 1 else None
 
 
 def _trim_clause(clause: str, match: "re.Match[str]") -> str:
@@ -262,17 +283,16 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
         # --- per-character facts
         in_shot = _characters(shot)
         derived: Dict[str, Dict[str, str]] = {}
-        for clause in _CLAUSE_SPLIT.split(f"{_txt(shot.get('opening_state'))}. {_txt(shot.get('action_summary'))}"):
+        # quoted speech is a line, never a fact, wherever the clause split puts it (`Andre whispers, "I am soaked."`)
+        text = _QUOTED_RX.sub(" ", f"{_txt(shot.get('opening_state'))}. {_txt(shot.get('action_summary'))}")
+        for clause in _CLAUSE_SPLIT.split(text):
             if not clause.strip() or _SPEECH_RX.search(clause):
                 continue
             for kind, rx in _FACT_RX.items():
-                m = rx.search(clause)
-                if not m or (kind != "dirty" and _TEAR_RX.search(clause)):
+                m = next((x for x in rx.finditer(clause) if kind == "dirty" or not _tear_next_to(clause, x)), None)
+                if not m:
                     continue
-                # the clause's subject (first name in the text) owns the fact, not the first bible character
-                hits = sorted((nm.start(), cid) for cid, nrx in name_res.items() for nm in [nrx.search(clause)] if nm)
-                named = [cid for _, cid in hits]
-                who = next((c for c in named if c in in_shot), None) if named else (in_shot[0] if len(in_shot) == 1 else None)
+                who = _bearer(clause, m.start(), name_res, in_shot)
                 if who and kind not in derived.setdefault(who, {}):
                     derived[who][kind] = _trim_clause(clause, m)
 
@@ -746,7 +766,8 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
         # the flag OFF; chaining adds nothing to that path.
         if previous is not None and (sid in passed_old or sid in in_flight or sid in sent_old) and render_fingerprint(
                 resolve_paths(project, shot), False) == render_fingerprint(resolve_paths(project, _base(previous)), False):
-            frozen = "accepted take" if sid in passed_old else "in flight" if sid in in_flight else "take sent"
+            # in flight wins: a job already holds this payload, so nothing (not even a derivation change) may move it
+            frozen = "in flight" if sid in in_flight else "accepted take" if sid in passed_old else "take sent"
             if frozen != "in flight" and _stale_derivation(previous, states[sid]):
                 frozen = None
         if frozen:

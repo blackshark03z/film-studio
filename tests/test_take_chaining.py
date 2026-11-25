@@ -897,3 +897,44 @@ def test_a_current_derivation_keeps_an_accepted_take_frozen(tmp_path):
     manifest = {"shots": copy.deepcopy(raw)}
     tc.annotate(tmp_path, BIBLE, beats_for(raw), manifest)
     assert by_id(manifest, "S2")["chain"]["frozen"] == "accepted take"
+
+
+def test_an_accepted_take_in_flight_with_an_older_derivation_stays_frozen_in_flight(tmp_path):
+    # H1: in flight wins over the accepted-take re-derivation; the slot's prompt must not change under it.
+    raw = _old_derivation_film(tmp_path)
+    accept(tmp_path, "S2")
+    job = tmp_path / "jobs" / "J1"
+    job.mkdir(parents=True)
+    (job / "batch_request.json").write_text(json.dumps({"slots": [{"shot_id": "S2"}]}), encoding="utf-8")
+    before = by_id(json.loads((tmp_path / "shots_manifest.json").read_text(encoding="utf-8")), "S2")
+    manifest = {"shots": copy.deepcopy(raw)}
+    tc.annotate(tmp_path, BIBLE, beats_for(raw), manifest)
+    s2 = by_id(manifest, "S2")
+    assert s2["chain"]["frozen"] == "in flight"
+    assert s2["compiled_prompt"] == before["compiled_prompt"]
+    assert s2["continuity"] == before["continuity"]
+
+
+def test_quoted_speech_is_not_a_visible_fact():
+    # M3: a fact word inside quoted dialogue is speech, not a state.
+    shots = [shot(1, chars=("ANDRE",), action_summary='Andre whispers, "I am soaked."')]
+    st = tc.continuity_states(BIBLE, beats_for(shots), shots)
+    assert st["S1"]["characters"]["ANDRE"]["wet"] is None
+
+
+def test_a_fact_belongs_to_the_nearest_name_before_the_fact_word():
+    # M4: "Mia watches Andre limp" -> the limp is Andre's.
+    shots = [shot(1, chars=("ANDRE", "MIA"), action_summary="Mia watches Andre limp.")]
+    st = tc.continuity_states(BIBLE, beats_for(shots), shots)
+    assert st["S1"]["characters"]["ANDRE"]["injury"]
+    assert st["S1"]["characters"]["MIA"]["injury"] is None
+
+
+def test_the_tear_guard_only_drops_a_fact_word_next_to_the_eyes():
+    # M5: "eyes" far from the fact word does not cancel it.
+    shots = [shot(1, chars=("ANDRE",), action_summary="Andre is soaked and his eyes scan the barn.")]
+    st = tc.continuity_states(BIBLE, beats_for(shots), shots)
+    assert st["S1"]["characters"]["ANDRE"]["wet"]
+    shots = [shot(1, chars=("ANDRE",), action_summary="Andre has a bleeding nose and swollen eyes.")]
+    st = tc.continuity_states(BIBLE, beats_for(shots), shots)
+    assert st["S1"]["characters"]["ANDRE"]["injury"]

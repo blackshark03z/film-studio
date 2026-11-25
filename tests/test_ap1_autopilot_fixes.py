@@ -292,6 +292,7 @@ def test_requeue_rekeys_a_still_past_its_promoted_take_and_remakes_a_stale_pass_
         st["video"]["V2"].update(status="FLAGGED", attempts=3)
         st["stop"], st["stop_reason"] = "STOP_X", "x"
     _edit_state(w, setup)
+    _sidecar(w, {"S1": "old", "V1": "old", "V2": "old"})   # all three designs changed since their last send
     out, code = AP.requeue(w.spec_path, ["S1", "V1", "V2"], "r5 beat edit")
     assert code == 0, out
     st = w.state()
@@ -299,7 +300,7 @@ def test_requeue_rekeys_a_still_past_its_promoted_take_and_remakes_a_stale_pass_
     assert s1["status"] == "PENDING" and s1["redo"] and s1["attempts"] == 0 and s1["take_index"] == 4
     assert s1["reason"] == "REQUEUE:r5 beat edit"
     assert st["video"]["V1"]["status"] == "PENDING" and st["video"]["V1"]["attempts"] == 0   # was PASS: re-made
-    assert st["video"]["V2"]["attempts"] == 1                                                 # flagged: one left
+    assert st["video"]["V2"]["attempts"] == 0                                                 # changed design
     assert st["stills"]["S2"]["status"] == "PASS" and st["stop"] == ""
     assert list((w.film / "_autopilot" / "r1").glob("autopilot_state.pre_requeue_*.json"))
     assert not (w.film / "_autopilot" / "autopilot.lock").exists()
@@ -375,6 +376,7 @@ def test_approve_promotes_flagged_still_and_take_signs_and_requeues_the_waiting_
         st["video"]["V1"].update(status="FLAGGED", reason="STILL_FLAGGED:S1", attempts=2)
         st["video"]["V2"].update(status="FLAGGED", reason="ESCALATE_TO_TECH_LEAD", attempts=3)
     _edit_state(w, setup)
+    _sidecar(w, {"V1": "old"})   # V1's design changed since its last send: one attempt kept
     calls = []
     out, code = AP.approve(w.spec_path, [f"S1={kf}", f"V2={clip}"], "back to camera by design",
                            muse_cmd=lambda argv: (calls.append(argv), (0, '{"ok": true}'))[1])
@@ -467,3 +469,119 @@ def test_approve_maps_a_take_copy_to_its_batch_clip_scores_an_unscored_candidate
     out, code = AP.approve(w.spec_path, [f"V2={copy}"], "why", muse_cmd=lambda argv: (1, not_scored))
     assert code == 1 and out["reason"] == "TAKE_NOT_PASSING: did not pass FilmQC"
     assert w.state() == before
+
+
+# Codex AP1 batch H2: requeue / approve reset attempts only when the design changed since the last send.
+def _sidecar(w, shots, batch="b1", age=0):
+    import os
+    import time
+    d = w.muse / "BATCHES_V2" / batch
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / "render_fingerprints.json"
+    f.write_text(json.dumps({"batch_id": batch, "shots": shots}), encoding="utf-8")
+    if age:
+        os.utime(f, (time.time() - age,) * 2)
+
+
+def test_requeue_at_the_cap_with_an_unchanged_design_is_refused_and_leaves_the_state(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    assert AP._design_fingerprint(w.muse, "S1") and AP._design_fingerprint(w.muse, "V1")
+    _sidecar(w, {"S1": AP._design_fingerprint(w.muse, "S1")})          # last send = the current design
+    _edit_state(w, lambda st: (st["stills"]["S1"].update(status="FLAGGED", attempts=3),
+                               st["video"]["V2"].update(status="FLAGGED", attempts=3)))
+    before = w.state()
+    out, code = AP.requeue(w.spec_path, ["S1", "V1"], "same design")
+    assert code == 3 and out["code"] == "CAP_REACHED" and out["ids"] == ["S1"]
+    out, code = AP.requeue(w.spec_path, ["V2"], "no sidecar")             # unknown design = unchanged
+    assert code == 3 and out["code"] == "CAP_REACHED" and out["ids"] == ["V2"]
+    assert w.state() == before
+
+
+def test_requeue_resets_a_changed_design_and_keeps_an_unknown_one_below_the_cap(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    _sidecar(w, {"S1": "stale", "V1": "stale"}, batch="old", age=100)
+    _sidecar(w, {"S1": AP._design_fingerprint(w.muse, "S1")}, batch="new")   # newest send wins: S1 unchanged
+    _edit_state(w, lambda st: (st["stills"]["S1"].update(status="FLAGGED", attempts=2),
+                               st["video"]["V1"].update(status="FLAGGED", attempts=3),
+                               st["video"]["V2"].update(status="FLAGGED", attempts=2)))
+    out, code = AP.requeue(w.spec_path, ["S1", "V1", "V2"], "r8 restage")
+    assert code == 0, out
+    st = w.state()
+    assert st["stills"]["S1"]["attempts"] == 2 and st["stills"]["S1"]["status"] == "PENDING"
+    assert st["video"]["V1"]["attempts"] == 0 and st["video"]["V2"]["attempts"] == 2
+    rows = {r["id"]: r for r in out["requeued"]}
+    assert rows["V1"]["design_changed"] and not rows["S1"]["design_changed"]
+
+
+def test_approve_does_not_requeue_a_waiting_shot_at_the_cap_with_an_unchanged_design(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    kf = tmp_path / "takes_in" / "S1_v1_t4.png"
+    kf.parent.mkdir(parents=True, exist_ok=True)
+    kf.write_bytes(b"still")
+    _edit_state(w, lambda st: (st["stills"]["S1"].update(status="FLAGGED", reason="KF_UNVERIFIED_BY_DESIGN:x"),
+                               st["video"]["V1"].update(status="FLAGGED", reason="STILL_FLAGGED:S1", attempts=3)))
+    out, code = AP.approve(w.spec_path, [f"S1={kf}"], "back to camera by design",
+                           muse_cmd=lambda argv: (0, '{"ok": true}'))
+    assert code == 0, out
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "PASS"
+    assert st["video"]["V1"]["status"] == "FLAGGED" and st["video"]["V1"]["attempts"] == 3
+    assert {"id": "V1", "kind": "video", "requeued": False, "code": "CAP_REACHED", "attempts": 3} in out["approved"]
+
+
+# Codex AP1 batch Lows: a pid-less lock of a starting autopilot is not stolen; an unreadable re-read is refused.
+def test_a_fresh_pid_less_lock_is_kept_and_an_old_one_is_taken(tmp_path):
+    import os
+    import time
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    lock = w.film / "_autopilot" / "autopilot.lock"
+    lock.write_text("", encoding="utf-8")
+    out, code = AP.requeue(w.spec_path, ["S1"])
+    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING" and lock.exists()
+    os.utime(lock, (time.time() - 100,) * 2)
+    _sidecar(w, {"S1": "stale"})
+    out, code = AP.requeue(w.spec_path, ["S1"])
+    assert code == 0, out
+    assert not lock.exists()
+
+
+def test_an_unreadable_state_on_the_re_read_under_the_lock_is_a_usage_error(tmp_path, monkeypatch):
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    real, seen = AP._read_json, []
+
+    def flaky(path, default=None):
+        if str(path).endswith("autopilot_state.json"):
+            seen.append(path)
+            if len(seen) > 1:
+                return None
+        return real(path, default)
+    monkeypatch.setattr(AP, "_read_json", flaky)
+    out, code = AP.requeue(w.spec_path, ["S1"])
+    assert code == 2 and "re-read" in out["reason"]
+    assert not (w.film / "_autopilot" / "autopilot.lock").exists()
+
+
+# Codex AP1 batch M6: a bare interpreter name is resolved on PATH before it is compared with the manifest.
+def test_a_bare_python_name_resolving_to_the_manifest_interpreter_is_not_a_mismatch(tmp_path, monkeypatch):
+    from film_pipeline.agentic import lane_autopilot as la
+    exe = tmp_path / "rt24" / "python.exe"
+    man = tmp_path / "rt.runtime_manifest.json"
+    man.write_text(json.dumps({"python_executable": str(exe)}), encoding="utf-8")
+    monkeypatch.setattr(la.shutil, "which", lambda name: str(exe) if name == "python" else None)
+    assert la._runtime_mismatch("python", {"STUDIO_RUNTIME_MANIFEST": str(man)}) == ""
+    assert "python3" in la._runtime_mismatch("python3", {"STUDIO_RUNTIME_MANIFEST": str(man)})
+
+
+# AP1 p8 KF_S603: a face-free insert came back NOT_RUN with no notes and no check reason; the flag named nothing.
+def test_a_kf_not_run_flag_names_the_item_reasons_when_there_are_no_notes():
+    from film_pipeline.agentic import lane_autopilot as AP
+    row = {"verdict": "NOT_RUN", "notes": [], "items": {"count": {"status": "NOT_RUN", "reasons": ["NO_FACES"]},
+                                                       "axis": {"status": "NOT_RUN", "reasons": ["AXIS_NO_PLAN"]}}}
+    assert AP._kf_not_run_note({"status": "RUN", "reason": ""}, [row]) == "AXIS_NO_PLAN,NO_FACES"
+    assert AP._kf_not_run_note({"reason": "r"}, [row]) == "r"
+    assert AP._kf_not_run_note({"reason": "r"}, [dict(row, notes=["why"])]) == "why"
