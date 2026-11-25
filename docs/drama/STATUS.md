@@ -183,6 +183,12 @@
   Medium: "'The farmers' coats are soaked.'" (sentence-wide single quotes) still leaks wet; AP1 fixes if cheap, else
   GAPS. No live legacy holder now (p10b ended). Coordinator reviews the guard itself (stop rule: no more Codex rounds),
   then merges 715fdd09..tip; rt -25 rebuilds on the merged tip.
+- AP1 0ec1452c (fix6c: legacy pid-JSON lock refused while its pid lives / unparseable, fail-closed; lone
+  single-quoted line is speech, DERIVATION=5) reviewed by coordinator, range 715fdd09..0ec1452c merged (10cc1886).
+  On main the killed-holder lock test failed: .venv python.exe is a launcher, so the holder is a grandchild and
+  Windows frees a dead process's byte lock asynchronously (<0.2 s). Test now kills the reported holder pid and
+  retries the take up to 5 s (test-only). Targeted 455 passed; test 3x stable. Next: AP1 rebuilds rt -25 on main,
+  finishes the film + AP1_REPORT; then InnoMuse I2.
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).

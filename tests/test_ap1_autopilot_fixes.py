@@ -611,17 +611,36 @@ def test_a_killed_holder_frees_the_lock(tmp_path):
     lock = tmp_path / "autopilot.lock"
     code = ("import sys, time, os, pathlib; from film_pipeline.agentic import lane_autopilot as AP; "
             "fd, r = AP._take_lock(pathlib.Path(sys.argv[1]), {'pid': os.getpid(), 'run_id': 'child'}); "
-            "print('held' if r is None else 'refused', flush=True); time.sleep(120)")
+            "print(('held ' + str(os.getpid())) if r is None else 'refused', flush=True); time.sleep(120)")
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
     child = subprocess.Popen([sys.executable, "-c", code, str(lock)], stdout=subprocess.PIPE, text=True, env=env)
+    holder = ""
     try:
-        assert child.stdout.readline().strip() == "held"
+        # a venv launcher on Windows runs the interpreter as its own child: compare with the pid it reports
+        word, _, holder = child.stdout.readline().strip().partition(" ")
+        assert word == "held"
         fd, refused = AP._take_lock(lock, {"pid": 1})
-        assert fd is None and refused["pid"] == child.pid and refused["run_id"] == "child"
+        assert fd is None and refused["pid"] == int(holder) and refused["run_id"] == "child"
     finally:
+        if holder.isdigit() and int(holder) != child.pid:
+            import signal
+            import time
+            try:
+                os.kill(int(holder), signal.SIGTERM)   # TerminateProcess on Windows: the real holder
+            except OSError:
+                pass
+            for _ in range(100):   # the OS releases the byte lock once the process is gone
+                if not AP.LR._pid_alive(int(holder)):
+                    break
+                time.sleep(0.1)
         child.kill()
         child.wait(30)
-    fd, refused = AP._take_lock(lock, {"pid": 2})
+    import time
+    for _ in range(50):   # Windows frees a dead process's byte lock asynchronously (observed < 0.2 s)
+        fd, refused = AP._take_lock(lock, {"pid": 2})
+        if refused is None:
+            break
+        time.sleep(0.1)
     assert refused is None and AP._lock_info(lock) == {"pid": 2}
     AP._drop_lock(fd)
 
