@@ -191,6 +191,13 @@
   finishes the film + AP1_REPORT; then InnoMuse I2.
 - AP1 live on runtime studio-rt-20261126-26 = bcd86e6b (manifest checked; OS lock held on autopilot.lock). Round 12,
   KF_S505__dp_arrival1 still resend, then video; then review, master, report. Stale rt -25 (43761ab5) unused.
+- AP1 DONE (2026-11-26): master projects/farmer25_ap1/MASTER_OUTPUT/final_master_1080p_mixed.mp4, 209.75 s, 47/47,
+  1080p24, -15.1 LUFS / -2.3 dBTP / LRA 5.6 (coordinator re-measured; contact sheet coherent). Report
+  projects/farmer25_ap1/_review/AP1_REPORT.md: ~62 wall min/film min first pass, ~72 with the S505 redo; hand
+  gaps = 40% of autopilot phase; identity drift = 23/47 gate rejects. Open notes: S501 gibberish academy sign (no
+  text-legibility check), S608 name super outlasts the dog, assembler targets -16 LUFS (mix pass fixes). New GAPS:
+  --requeue does not re-plan design stills; max_rounds counts across resumes. OWNER ACCEPTANCE PENDING.
+  Next: InnoMuse I2 read-only spike (Owner "Yes, after AP1").
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
