@@ -271,7 +271,7 @@ def test_v50_turnarounds_and_cinematic_cutaways(tmp_path, monkeypatch):
     shots = initial_manifest["shots"]
     cuts = [shot for shot in shots if shot.get("cutaway_type")]
     assert [(cut["staging"]["kind"], cut["lens_mm"], cut["target_trim_duration_s"]) for cut in cuts] == [
-        ("reaction", 85, 2.5), ("state_insert", 100, 2.0), ("source_action", 100, 5.0),
+        ("reaction", 85, 2.5), ("state_insert", 100, 2.0), ("source_action", 100, 10.0),
     ]
     assert [shot["order"] for shot in shots] == list(range(1, 13))
     assert [shot["shot_id"] for shot in shots if shot["dialogue"]] == [
