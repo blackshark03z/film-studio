@@ -70,7 +70,7 @@ from film_pipeline.agentic.lane_ledger import (LedgerAbsent, LedgerError, attemp
 from film_pipeline.agentic.lane_supervisor import stop_all_muse_lanes
 
 _SHA = re.compile(r"^[0-9a-f]{64}$")
-OK_STATUSES = {"ok", "completed"}
+OK_STATUSES = {"ok", "completed", "succeeded", "success"}   # D29e: the in-chat agent also writes "succeeded"
 FAILED_STATUSES = {"failed", "error", "failed_terminal"}
 # ledger statuses under which a RESULT may still be recorded (the lane may or may not have updated its attempt yet)
 BROKER_FAILURE_OUTCOMES = {"PROVIDER_FAILED", "REJECTED_POLICY", "NOT_SUBMITTED", "NOT_SENT"}
@@ -88,7 +88,10 @@ SPENT_INELIGIBLE_MARKS = ("DESIGN_CHANGED", "SHOT_REMOVED")
 NO_RESULT_ABANDONED = "NO_RESULT_ABANDONED"
 # D29 / D29d: the reasons a job may be held for and still be re-opened by ``--reconcile-request-held``: the old D26 bug,
 # and a slot receipt that lacked slot_id (``_receipt_problem`` now attributes it by request_id + shot_id).
-REQUEST_HELD_REASONS = ("REQUEST_MODIFIED_OR_MISSING", "RECEIPT_IDENTITY_MISMATCH:slot_id")
+REQUEST_HELD_REASONS = ("REQUEST_MODIFIED_OR_MISSING", "RECEIPT_IDENTITY_MISMATCH:slot_id", "RECEIPT_STATUS_UNKNOWN")
+# D29e: a sibling the normal intake already closed on its own failed receipt stays as it is (the reconcile re-decides it
+# as a failure and only proceeds when it still agrees; its row and broker child are not touched again)
+REQUEST_HELD_SETTLED_SIBLING = ("FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE")
 NO_RESULT_RECORD_NAME = "no_result_check.json"
 NO_RESULT_MIN_AGE_S = 2 * 3600.0
 # The lane refusal codes that PROVE the lane refused the whole request before it wrote the film ledger or touched a
@@ -1556,6 +1559,10 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     D29d: a child held AMBIGUOUS / ``RECEIPT_IDENTITY_MISMATCH:slot_id`` (a verified-clip receipt with NO slot_id key) is
     re-opened by the same flag; ``_receipt_problem`` now attributes such a receipt by its exact request_id + batch_id +
     shot_id (a present, different slot_id still mismatches). Every child must be held for one of ``REQUEST_HELD_REASONS``.
+    D29e: ``RECEIPT_STATUS_UNKNOWN`` joins them (``OK_STATUSES`` now also has "succeeded" / "success"), and a sibling
+    already FAILED_TERMINAL / RECEIPT_EXPLICIT_FAILURE (closed by a normal intake on its own failed receipt) is allowed
+    and left as it is: it is re-decided (a failure must still agree, else everything refuses), its row is not rewritten
+    and its broker child is only settled at 0 if still open. At least one child must be held for a request-held reason.
 
     D29b (both ``--reconcile-request-held`` and ``--reconcile-late-result``): a child that is an exact RESULT (full
     receipt + sha256 + clip evidence, lane RESULT custody) whose ONLY failure is that its shot was re-designed
@@ -1642,13 +1649,17 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     held_reasons: dict[str, str] = {}
     if reconcile_request_held:   # D29: the gate; the request itself is re-checked below (phase A) before anything is read
         kids_now = store.children(job["job_key"])
+        def held_child(k: dict[str, Any]) -> bool:
+            return k["state"] == "AMBIGUOUS" and k["reason"] in REQUEST_HELD_REASONS and not k["take_id"]
+
         bad = [f"{k['slot_id']}:{k['state']}/{k['reason']}" for k in kids_now
-               if not (k["state"] == "AMBIGUOUS" and k["reason"] in REQUEST_HELD_REASONS and not k["take_id"])]
-        if job["state"] != "AMBIGUOUS" or bad or not kids_now:
+               if not (held_child(k) or ((k["state"], k["reason"]) == REQUEST_HELD_SETTLED_SIBLING and not k["take_id"]))]
+        if job["state"] != "AMBIGUOUS" or bad or not any(held_child(k) for k in kids_now):
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False,
                     "reason": "a request-held reconcile re-opens only an AMBIGUOUS job whose children are ALL held for "
-                              + " / ".join(REQUEST_HELD_REASONS) + (": " + ", ".join(bad)[:300] if bad else "")}
+                              + " / ".join(REQUEST_HELD_REASONS) + " (siblings already FAILED_TERMINAL / "
+                              "RECEIPT_EXPLICIT_FAILURE stay as they are)" + (": " + ", ".join(bad)[:300] if bad else "")}
         held_reasons = {k["slot_id"]: k["reason"] for k in kids_now}
         reopen = True
     if job["state"] != "ADMITTED" and not reopen:   # decided: never re-decide, only finish the post-commit steps
@@ -2037,10 +2048,14 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
         child_guard = (f"state = 'AMBIGUOUS' AND reason IN ({', '.join(repr(r) for r in held_for)}) AND take_id = ''"
                        if reopen else "state = 'PENDING'")
         for d in decisions:
-            conn.execute("UPDATE children SET state = ?, reason = ?, evidence = ?, take_id = ?, clip_sha256 = ?, "
-                         f"updated_at = ? WHERE job_key = ? AND slot_id = ? AND {child_guard}",
-                         (d.state, d.reason, canonical(d.evidence), d.take_id, d.sha, at, job["job_key"],
-                          d.slot["slot_id"]))
+            written = conn.execute("UPDATE children SET state = ?, reason = ?, evidence = ?, take_id = ?, clip_sha256 = ?, "
+                                   f"updated_at = ? WHERE job_key = ? AND slot_id = ? AND {child_guard}",
+                                   (d.state, d.reason, canonical(d.evidence), d.take_id, d.sha, at, job["job_key"],
+                                    d.slot["slot_id"])).rowcount
+            if reopen and not written:
+                # D29e: a sibling the normal intake already closed (FAILED_TERMINAL / RECEIPT_EXPLICIT_FAILURE) is not
+                # re-opened and not re-recorded; only its broker child (still open or already final) is settled after
+                continue
             if reopen:
                 add_event(conn, film_id=job["film_id"], job_key=job["job_key"], slot_id=d.slot["slot_id"],
                           kind="RECONCILE_REOPEN", state=d.state, reason=d.reason,

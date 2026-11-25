@@ -843,7 +843,9 @@ def main(argv: list[str] | None = None) -> int:
     ln.add_argument("--reconcile-request-held", action="store_true",
                     help="intake: audited release of a job the old D26 bug held REQUEST_MODIFIED_OR_MISSING although "
                          "the lane finished (D29), or RECEIPT_IDENTITY_MISMATCH:slot_id because a verified-clip receipt "
-                         "had no slot_id (D29d; attributed by request_id + batch_id + shot_id): only when EVERY child is "
+                         "had no slot_id (D29d; attributed by request_id + batch_id + shot_id), or RECEIPT_STATUS_UNKNOWN "
+                         "for a success status the intake did not know (D29e; siblings already FAILED_TERMINAL / "
+                         "RECEIPT_EXPLICIT_FAILURE stay as they are): only when EVERY child is "
                          "held for one of those reasons and the request now "
                          "passes its sha256 / batch / slot checks; registers the exact RESULTs and settles them "
                          "RECONCILE_REQUEST_HELD (a receipt-proven failure settles at 0 as RECONCILE_REQUEST_HELD_FAILED); "
