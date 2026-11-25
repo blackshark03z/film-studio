@@ -387,6 +387,7 @@ class LaneRunner:
         # the producer step began. Read only by _runner_error, when an exception leaves a lease behind.
         self._custody: Dict[str, Dict[str, Any]] = {}
         self._qc_deferred: Dict[str, int] = {}   # T4: job dir -> drain attempts; its qc-audit was queued behind a lock
+        self._qc_issues: Dict[str, str] = {}     # T4: job dir -> a Muse step (qc / UI projection) that failed in the drain
         self.order = [w.wave_id for w in plan["waves"]]
         self.accounts: Dict[str, Account] = {a: Account(a) for a in plan["accounts"]}
         self.cond = threading.Condition()
@@ -439,7 +440,8 @@ class LaneRunner:
                          for a in self.accounts.values()},
             "fingerprints": {wid: wave_fingerprint(w) for wid, w in self.waves.items() if not w.resend_of},
             "disk": dict(self.disk), "resumed": dict(self.resumed),
-            "qc_deferred": sorted(jd for jd, n in self._qc_deferred.items() if n >= 0),   # still queued behind a lock
+            "qc_deferred": sorted(jd for jd, n in list(self._qc_deferred.items()) if n >= 0),   # qc-audit still owed
+            "qc_drain_issues": dict(list(self._qc_issues.items())),   # a Muse step that failed in the end-of-run drain
             "counts": {s: sum(1 for w in self.waves.values() if w.state == s)
                        for s in ("DONE", "FAILED", "SKIPPED", "NOT_RUN", "PENDING", "RUNNING", "SUBMITTED")},
             "outage": {"active": self.outage, "canary_inflight": self.canary_inflight,
@@ -704,6 +706,20 @@ class LaneRunner:
         report: Dict[str, Any] = {"intake": [], "held": [], "waves_skipped": []}
         self.resumed = report
         prior = self._read_prior_state() if self.plan["resume"] else {}
+        # T4: qc-audits the previous run left queued stay owed (the job DB keeps the truth; this is only the pointer)
+        carried = self._read_prior_state().get("qc_deferred")
+        for jd in carried if isinstance(carried, list) else []:
+            if isinstance(jd, str) and jd:
+                self._qc_deferred.setdefault(jd, 0)
+        # a qc/UI step that failed in the previous run's drain is an outstanding obligation too: it stays on the report
+        # and is re-run (idempotent intake) until an intake proves it done
+        issues = self._read_prior_state().get("qc_drain_issues")
+        for jd, why in (issues.items() if isinstance(issues, dict) else []):
+            if isinstance(jd, str) and jd:
+                self._qc_issues.setdefault(jd, str(why))
+                self._qc_deferred.setdefault(jd, 0)
+        if self._qc_deferred:
+            report["qc_deferred_restored"] = sorted(self._qc_deferred)
         entries: List[Dict[str, Any]] = []
         taken: List[Path] = []
         unreadable: List[str] = []
@@ -893,6 +909,7 @@ class LaneRunner:
         if isinstance(post, Mapping) and post.get("qc") == "DEFERRED":
             with self.cond:
                 self._qc_deferred.setdefault(str(jd), 0)
+            self._save_state()   # the queue survives a crash: a resumed run drains it (see _resume)
 
     def _drain_qc(self, rounds: int = 3) -> None:
         """T4 single drainer: after every lane has stopped (so none of our own waves holds Muse's project lock) re-run the
@@ -914,13 +931,29 @@ class LaneRunner:
                                            self.plan["cwd"], self.env, None, self.logs / f"{stem}.err")
                 except Exception as exc:   # noqa: BLE001 - the job stays queued; reported, never fatal
                     rc, out = -1, f"{type(exc).__name__}: {exc}"[:200]
-                post = _json(out).get("post")
-                done = rc == 0 and isinstance(post, Mapping) and post.get("qc") != "DEFERRED"
-                self._timing("lane_qc_drain", t0, self.clock(), "OK" if done else "STILL_DEFERRED", job_dir=jd)
+                res = _json(out)
+                post = res.get("post") if isinstance(res.get("post"), Mapping) else {}
+                deferred = post.get("qc") == "DEFERRED"
+                qc_done = not deferred and (res.get("qc_state") == "DONE" or post.get("qc") == "DONE")
+                ui_state = post.get("ui") or res.get("ui_state")   # None: the output carries no UI state (rc decides)
+                # qc recorded but the UI projection is not proven finished (FAILED / RUNNING / BUSY / exit != 0): still owed
+                ui_bad = qc_done and (rc != 0 or (ui_state is not None and ui_state not in ("DONE", "SKIPPED")))
+                self._timing("lane_qc_drain", t0, self.clock(),
+                             "STILL_DEFERRED" if deferred else ("OK" if qc_done and not ui_bad else "OPEN"), job_dir=jd)
                 with self.cond:
-                    self._qc_deferred[jd] = -1 if done else self._qc_deferred[jd] + 1
-                if not done:
+                    if qc_done:   # qc is recorded whatever the UI projection did: leave the qc queue, report the UI apart
+                        self._qc_deferred[jd] = -1
+                        if ui_bad:
+                            self._qc_issues[jd] = f"UI projection not done after qc-audit (ui {ui_state}, intake exit {rc})"
+                        else:
+                            self._qc_issues.pop(jd, None)
+                    else:
+                        self._qc_deferred[jd] += 1
+                        if not deferred:
+                            self._qc_issues[jd] = f"qc-audit not done (intake exit {rc}, code {res.get('code')})"
+                if deferred:
                     break   # the project lock is still busy: the other jobs would wait the same lock out
+        self._save_state()
 
     def _attempt(self, w: Wave, acct: str) -> str:
         """Run one attempt. Returns 'done' | 'requeue' | 'requeue_exclude' | 'wait:<s>' | 'busy' | 'retire:<why>'."""
@@ -1666,7 +1699,8 @@ class LaneRunner:
 
 
 def run_plan(plan_path: Path, *, runner: Runner = default_runner) -> Tuple[Dict[str, Any], int]:
-    """Exit 0 all DONE, 1 some wave not DONE, 2 bad plan, 4 stopped by a halt."""
+    """Exit 0 all DONE, 1 some wave not DONE or a Muse step still owed (code QC_DEFERRED / MUSE_STEP_FAILED, the jobs are
+    listed under ``qc_deferred`` / ``qc_drain_issues``), 2 bad plan, 4 stopped by a halt."""
     try:
         raw = json.loads(Path(plan_path).read_text(encoding="utf-8"))
         plan = load_plan(raw)
@@ -1677,5 +1711,8 @@ def run_plan(plan_path: Path, *, runner: Runner = default_runner) -> Tuple[Dict[
     all_done = out["counts"]["DONE"] == len(out["waves"])   # resend waves are added while running
     low = out["stop_reason"].startswith("LOW_DISK")
     code = "OK" if all_done else ("LOW_DISK" if low else ("HALTED" if halted else "INCOMPLETE"))
-    return {"ok": all_done, "code": code, **out}, (
-        0 if all_done else (4 if halted else 1))
+    owed = out.get("qc_deferred") or out.get("qc_drain_issues")
+    if all_done and owed:   # every wave is DONE but a qc-audit / UI step is still owed: never a plain OK
+        code = "QC_DEFERRED" if out.get("qc_deferred") else "MUSE_STEP_FAILED"
+    ok = all_done and not owed
+    return {"ok": ok, "code": code, **out}, (0 if ok else (4 if halted else 1))
