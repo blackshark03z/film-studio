@@ -1008,6 +1008,7 @@ class ScriptIngestor:
         bible_out = project_dir / "story_bible.json"
         beats_out = project_dir / "beats.json"
         story_bible["world_rules"][ScreenplayCompiler.REQUEST_10S_KEY] = ScreenplayCompiler.request_10s_for_project(project_dir)
+        story_bible["world_rules"][ScreenplayCompiler.DIRECTOR_PASS_KEY] = ScreenplayCompiler.director_pass_for_project(project_dir)
         bible_out.write_text(json.dumps(story_bible, indent=2, ensure_ascii=False), encoding="utf-8")
         beats_out.write_text(json.dumps(beats_doc, indent=2, ensure_ascii=False), encoding="utf-8")
 

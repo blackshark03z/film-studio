@@ -198,6 +198,20 @@ class ScreenplayCompiler:
             return True
         return bool(((old or {}).get("world_rules") or {}).get(cls.REQUEST_10S_KEY)) if isinstance(old, dict) else False
 
+    # `world_rules.director_pass`: run the director pass (fills + framing rebalance) before the first compile. Written True
+    # into the bible of a NEW project at the same places as REQUEST_10S_KEY; a project without the key keeps no pass.
+    DIRECTOR_PASS_KEY = "director_pass"
+
+    @classmethod
+    def director_pass_for_project(cls, project_dir: Path) -> bool:
+        """`world_rules.director_pass` to write into a bible being (re)generated for `project_dir`: True for a new
+        project, the existing bible's own value (missing key = False) otherwise."""
+        try:
+            old = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return True
+        return bool(((old or {}).get("world_rules") or {}).get(cls.DIRECTOR_PASS_KEY)) if isinstance(old, dict) else False
+
     @classmethod
     def beat_duration_issues(cls, beat: Dict[str, Any]) -> List[str]:
         """Bounds of the beat-level `duration_s` / `target_trim_duration_s` (empty list = fine or absent)."""
@@ -1451,17 +1465,24 @@ class ScreenplayCompiler:
         allow_wave_conflict: bool = False,
         long_shots: Optional[bool] = None,
         request_10s: Optional[bool] = None,
+        beats: Optional[List[Dict[str, Any]]] = None,
+        director_pass: Optional[bool] = None,
     ) -> Tuple[Path, Path, Dict[str, Any]]:
         """Biên dịch từ thư mục dự án, lưu `shots_manifest.json` và `shots_manifest.csv`.
+
+        `director_pass`: None reads `world_rules.director_pass` (missing = OFF), True/False override it. When on, the
+        compile uses the directed beats (`beats.directed.json` when fresh, else the pass runs once; see director_wiring).
+        `beats`: an already final beat list (preprod `finish` compiles its directed candidate): used as is, nothing is
+        read from the beats files and the pass is never run; the director-pass lead-face copy still follows the flag.
 
         D6 design lock: raises `WaveInFlightError` (nothing written) when the new manifest would re-fingerprint a slot of
         a lane wave that is still outstanding, unless `allow_wave_conflict`."""
         project_dir = Path(project_dir)
         sb_path = story_bible_path or (project_dir / "story_bible.json")
         canonical_beats = project_dir / "beats.json"
-        if not beats_path and canonical_beats.is_file():
+        if beats is None and not beats_path and canonical_beats.is_file():
             beats_path = canonical_beats
-        if not beats_path:
+        if beats is None and not beats_path:
             candidates = sorted(project_dir.glob("*beats*.json"))
             chosen = None
             for cand in candidates:
@@ -1477,8 +1498,16 @@ class ScreenplayCompiler:
             beats_path = chosen
 
         bible = json.loads(Path(sb_path).read_text(encoding="utf-8"))
-        raw_beats = json.loads(Path(beats_path).read_text(encoding="utf-8"))
-        beats = raw_beats if isinstance(raw_beats, list) else raw_beats.get("beats", [])
+        try:  # local import: director_wiring imports this module
+            from . import director_wiring
+        except ImportError:  # pragma: no cover - legacy flat import path
+            from core import director_wiring
+        dp_on = director_wiring.enabled(bible, director_pass)
+        if beats is None:
+            raw_beats = json.loads(Path(beats_path).read_text(encoding="utf-8"))
+            beats = raw_beats if isinstance(raw_beats, list) else raw_beats.get("beats", [])
+            if dp_on:
+                beats, _ = director_wiring.resolve(project_dir, bible, beats)
 
         anchors_dir = project_dir / "assets" / "anchors"
         kf_index_path = project_dir / "assets" / "keyframes" / "keyframes_index.json"
@@ -1498,6 +1527,8 @@ class ScreenplayCompiler:
             long_shots=long_shots,
             request_10s=request_10s,
         )
+        if dp_on:
+            director_wiring.copy_lead_face_flags(manifest["shots"], beats)
 
         json_out = project_dir / "shots_manifest.json"
         csv_out = project_dir / "shots_manifest.csv"

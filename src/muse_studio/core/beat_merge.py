@@ -51,6 +51,17 @@ def enabled(bible: Dict[str, Any]) -> bool:
     return bool(rules.get(KEY)) and bool(rules.get(ScreenplayCompiler.REQUEST_10S_KEY))
 
 
+def carry_flag(project_dir: Path, bible: Dict[str, Any]) -> None:
+    """Keep an Owner-set `world_rules.beat_merge_v2: true` of the project's existing story_bible.json when preprod rebuilds
+    the bible from the answers. The key is never written at creation; a missing key stays missing."""
+    try:
+        old = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(old, dict) and ((old.get("world_rules") or {}).get(KEY)) is True:
+        bible.setdefault("world_rules", {})[KEY] = True
+
+
 def _t(v: Any) -> str:
     return v.strip() if isinstance(v, str) else ""
 

@@ -1,0 +1,245 @@
+"""3B wiring of the T5 director pass: run point, `beats.directed.json`, frozen beats, reports, preflight items.
+
+Gate: `world_rules.director_pass` (story bible) or an explicit override; a missing key is OFF, so a project without the
+key compiles exactly as before. Files written here:
+
+* `beats.directed.json`   {"schema_version", "source_sha256", "beats"}; `source_sha256` is the hash of the source beat list
+  (`beats.json`) the pass ran on. A file whose hash matches the source is authoritative (resume: no re-direct); a file
+  that no longer matches is stale and is rebuilt, never read.
+* `director_pass_report.json`  what the pass added / adjusted / found, or the error that stopped it.
+
+The pass never runs twice inside one preprod `finish`: `finish` builds the directed candidate once, restages it, and
+writes the files once from the final list.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from . import framing_gate
+from .director_pass import DirectorPassConfig, run_director_pass
+from .screenplay_compiler import ScreenplayCompiler
+
+DIRECTED_NAME = "beats.directed.json"
+REPORT_NAME = "director_pass_report.json"
+SCHEMA_VERSION = 1
+KEY = ScreenplayCompiler.DIRECTOR_PASS_KEY
+
+
+class DirectorPassError(ValueError):
+    """The merge / director pass could not produce a beat list: the caller reports an error, never a silent fallback."""
+
+
+def enabled(bible: Mapping[str, Any], override: Optional[bool] = None) -> bool:
+    if override is not None:
+        return bool(override)
+    return bool(((bible or {}).get("world_rules") or {}).get(KEY))
+
+
+def beats_sha256(beats: Sequence[Mapping[str, Any]]) -> str:
+    return hashlib.sha256(json.dumps(list(beats), sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------------------------------------- frozen beats
+
+
+def _takes_shot_ids(project_dir: Path) -> List[str]:
+    """Shot ids with a take recorded in `qc_audit_report.json` (passed clips, per-shot QC, render fingerprints)."""
+    rep = _read_json(Path(project_dir) / "qc_audit_report.json")
+    if not isinstance(rep, dict):
+        return []
+    ids = set()
+    for key in ("passed_clips", "per_shot_qc", "render_fingerprints"):
+        value = rep.get(key)
+        if isinstance(value, dict):
+            ids.update(str(k) for k in value)
+    return sorted(ids)
+
+
+def frozen_beat_ids(project_dir: Path, beats: Sequence[Mapping[str, Any]] = ()) -> Dict[str, str]:
+    """`{beat_id: why}` of beats that already have an approved still or a take: the pass never re-frames them and the
+    merge never folds them. (a) stills: `framing_gate.frozen_beats` (keyframes_index.json mapped through the manifest,
+    every beat when stills exist but no manifest maps them); (b) takes recorded in `qc_audit_report.json`, mapped to
+    beats through the manifest or the beats' own `shot_id`, every beat when a take cannot be mapped."""
+    project_dir = Path(project_dir)
+    out: Dict[str, str] = dict(framing_gate.frozen_beats(project_dir, beats))
+    takes = _takes_shot_ids(project_dir)
+    if not takes:
+        return out
+    man = _read_json(project_dir / "shots_manifest.json")
+    shots = man.get("shots") if isinstance(man, dict) else man
+    by_shot: Dict[str, str] = {}
+    for s in shots or []:
+        if isinstance(s, dict) and s.get("shot_id") and s.get("beat_id"):
+            by_shot[str(s["shot_id"])] = str(s["beat_id"])
+    for b in beats:
+        if isinstance(b, Mapping) and b.get("shot_id") and b.get("beat_id"):
+            by_shot.setdefault(str(b["shot_id"]), str(b["beat_id"]))
+    for sid in takes:
+        bid = by_shot.get(sid)
+        if bid:
+            out.setdefault(bid, f"take recorded for {sid}")
+        else:
+            for b in beats:
+                if isinstance(b, Mapping) and b.get("beat_id"):
+                    out.setdefault(str(b["beat_id"]), f"take for {sid} cannot be mapped to a beat")
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------- the pass
+
+
+def config_for(bible: Mapping[str, Any], frozen: Sequence[str] = ()) -> DirectorPassConfig:
+    request_10s = bool(((bible or {}).get("world_rules") or {}).get(ScreenplayCompiler.REQUEST_10S_KEY))
+    kw = {"frozen_beat_ids": frozenset(frozen)}
+    return DirectorPassConfig.for_request_10s(**kw) if request_10s else DirectorPassConfig(**kw)
+
+
+def previous_directed(project_dir: Path) -> List[Dict[str, Any]]:
+    """The beats of an existing `beats.directed.json` (any freshness), [] when there is none."""
+    doc = _read_json(Path(project_dir) / DIRECTED_NAME)
+    return [b for b in (doc.get("beats") if isinstance(doc, dict) else None) or [] if isinstance(b, dict)]
+
+
+def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Mapping[str, str],
+           previous: Sequence[Mapping[str, Any]] = ()) -> Dict[str, Any]:
+    """Run the pass on `source_beats`; returns the pass report with `source_sha256`. Failures raise DirectorPassError.
+
+    `previous` = the beats of an earlier directed file. A frozen beat (approved still or take) enters the pass as it was
+    directed then, so a rebuild never changes the framing its still was drawn for, and a frozen fill that the rebuilt
+    list would drop is an error (the rebuild would orphan an approved shot)."""
+    prev = {str(b.get("beat_id")): b for b in previous if not (b.get("director_pass") or {}).get("inserted")}
+    inp = [prev[str(b.get("beat_id"))] if str(b.get("beat_id")) in frozen and str(b.get("beat_id")) in prev else b
+           for b in source_beats]
+    try:
+        report = run_director_pass(inp, bible, config_for(bible, list(frozen)))
+    except Exception as exc:  # noqa: BLE001 - any failure is an error for the caller, never a PASS
+        raise DirectorPassError(f"director pass failed: {type(exc).__name__}: {exc}") from exc
+    kept = {str(b.get("beat_id")) for b in report["beats"]}
+    lost = [bid for bid in _fills_of(previous) if bid in frozen and bid not in kept]
+    if lost:
+        raise DirectorPassError(
+            f"the rebuilt director pass drops fill(s) that already have a still or take: {lost}; "
+            f"restore the source beats or approve the change")
+    report["source_sha256"] = beats_sha256(source_beats)
+    report["frozen_beat_ids"] = sorted(frozen)
+    return report
+
+
+def _fills_of(beats: Sequence[Mapping[str, Any]]) -> List[str]:
+    return [str(b.get("beat_id")) for b in beats if (b.get("director_pass") or {}).get("inserted")]
+
+
+def write_directed(project_dir: Path, directed: Sequence[Mapping[str, Any]], pass_report: Mapping[str, Any]) -> None:
+    """Write `beats.directed.json` and `director_pass_report.json` from the FINAL directed list."""
+    project_dir = Path(project_dir)
+    (project_dir / DIRECTED_NAME).write_text(json.dumps({
+        "schema_version": SCHEMA_VERSION, "source_sha256": pass_report["source_sha256"], "beats": list(directed)},
+        indent=2, ensure_ascii=False), encoding="utf-8")
+    slim = {k: v for k, v in pass_report.items() if k != "beats"}
+    slim["beats_after"] = len(directed)
+    (project_dir / REPORT_NAME).write_text(json.dumps(slim, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def write_error(project_dir: Path, message: str, source_sha256: Optional[str] = None) -> None:
+    (Path(project_dir) / REPORT_NAME).write_text(json.dumps(
+        {"schema_version": SCHEMA_VERSION, "error": message, "source_sha256": source_sha256},
+        indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def read_directed(project_dir: Path, source_beats: Sequence[Mapping[str, Any]]) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+    """(beats, state): state is `fresh` (hash matches the source: authoritative), `stale`, `missing` or `unreadable`."""
+    path = Path(project_dir) / DIRECTED_NAME
+    if not path.is_file():
+        return None, "missing"
+    doc = _read_json(path)
+    if not isinstance(doc, dict) or not isinstance(doc.get("beats"), list):
+        return None, "unreadable"
+    if doc.get("source_sha256") != beats_sha256(source_beats):
+        return None, "stale"
+    return [b for b in doc["beats"] if isinstance(b, dict)], "fresh"
+
+
+def resolve(project_dir: Path, bible: Dict[str, Any], source_beats: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """The beat list a compile of `project_dir` uses when the director pass is on.
+
+    A fresh `beats.directed.json` wins untouched (resume). Otherwise the pass runs once on `source_beats` with the frozen
+    beats protected (they keep the framing they were directed to) and the files are written; a rebuild that would drop an
+    approved fill is an error."""
+    project_dir = Path(project_dir)
+    directed, state = read_directed(project_dir, source_beats)
+    if directed is not None:
+        return directed, {"state": "resumed"}
+    frozen = frozen_beat_ids(project_dir, source_beats)
+    try:
+        report = direct(bible, source_beats, frozen, previous_directed(project_dir))
+    except DirectorPassError as exc:
+        write_error(project_dir, str(exc), beats_sha256(source_beats))
+        raise
+    write_directed(project_dir, report["beats"], report)
+    return report["beats"], {"state": "built" if state in ("missing", "unreadable") else "rebuilt_stale",
+                             "added": len(report.get("added") or [])}
+
+
+def copy_lead_face_flags(shots: List[Dict[str, Any]], beats: Sequence[Mapping[str, Any]]) -> None:
+    """Copy `lead_face_required` TOGETHER with its `framing_gate` provenance from the source beat onto the compiled shot
+    (the compiler drops both). Without the provenance a machine-written false reads as authored (framing_gate.assess).
+    A value the shot already carries is kept."""
+    by_id = {str(b.get("beat_id")): b for b in beats if isinstance(b, Mapping) and b.get("beat_id")}
+    for s in shots:
+        b = by_id.get(str(s.get("beat_id")))
+        if b is None or "lead_face_required" in s or not isinstance(b.get("lead_face_required"), bool):
+            continue
+        s["lead_face_required"] = b["lead_face_required"]
+        if isinstance(b.get("framing_gate"), Mapping):
+            s["framing_gate"] = dict(b["framing_gate"])
+
+
+# ---------------------------------------------------------------------------------------------------- preflight
+
+
+def preflight_items(project_dir: Path, bible: Optional[Mapping[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """(HARD errors, WARN strings) for a project with the director pass on: pending or failed work is an error, the
+    pass's `findings_after` are warnings (CHAIN_* and SCREEN_DIRECTION_FLIP block nothing). Empty for any other project."""
+    project_dir = Path(project_dir)
+    errors: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    rules = (bible or {}).get("world_rules") or {}
+
+    def err(code: str, text: str) -> None:
+        errors.append({"shot_id": code, "severity": "HARD", "error": f"{code}: {text}"})
+
+    from . import beat_merge
+    mrep = _read_json(project_dir / beat_merge.REPORT_NAME) if beat_merge.enabled(bible or {}) else None
+    if beat_merge.enabled(bible or {}):
+        if not isinstance(mrep, dict):
+            err("BEAT_MERGE_PENDING", f"world_rules.beat_merge_v2 is on but {beat_merge.REPORT_NAME} is missing")
+        elif mrep.get("error"):
+            err("BEAT_MERGE_FAILED", str(mrep["error"]))
+    if not rules.get(KEY):
+        return errors, warnings
+    report = _read_json(project_dir / REPORT_NAME)
+    if isinstance(report, dict) and report.get("error"):
+        err("DIRECTOR_PASS_FAILED", str(report["error"]))
+        return errors, warnings
+    src = _read_json(project_dir / "beats.json")
+    src_beats = (src.get("beats") if isinstance(src, dict) else src) if src is not None else None
+    if isinstance(src_beats, list):
+        _, state = read_directed(project_dir, src_beats)
+        if state != "fresh":
+            err("DIRECTOR_PASS_PENDING", f"world_rules.director_pass is on but {DIRECTED_NAME} is {state} for beats.json "
+                f"(run compile)")
+    findings = (report.get("findings_after") if isinstance(report, dict) else None) or []
+    for f in findings:
+        warnings.append(f"{f.get('code')}: {f.get('detail')} [{f.get('beat_id') or '-'}]")
+    return errors, warnings
