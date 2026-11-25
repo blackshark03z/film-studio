@@ -84,7 +84,7 @@
   "turnarounds": [
    {
     "kf_id": "CHAR_ANDRE__three_quarter",
-    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "prompt": "16:9 cinematic medium portrait, wide 16:9 horizontal cinema frame with generous background space left and right, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
     "refs": [
      "assets/anchors/CHAR_ANDRE.png"
     ]
@@ -98,7 +98,7 @@
    },
    {
     "kf_id": "CHAR_BRYCE__three_quarter",
-    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "prompt": "16:9 cinematic medium portrait, wide 16:9 horizontal cinema frame with generous background space left and right, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
     "refs": [
      "assets/anchors/CHAR_BRYCE.png"
     ]
@@ -112,7 +112,7 @@
    },
    {
     "kf_id": "CHAR_CLEO__three_quarter",
-    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "prompt": "16:9 cinematic medium portrait, wide 16:9 horizontal cinema frame with generous background space left and right, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
     "refs": [
      "assets/anchors/CHAR_CLEO.png"
     ]
@@ -126,7 +126,7 @@
    },
    {
     "kf_id": "CHAR_DOG__three_quarter",
-    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "prompt": "16:9 cinematic medium portrait, wide 16:9 horizontal cinema frame with generous background space left and right, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
     "refs": [
      "assets/anchors/CHAR_DOG.png"
     ]
@@ -223,7 +223,7 @@
   "turnarounds": [
    {
     "kf_id": "CHAR_ANDRE__three_quarter",
-    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "prompt": "16:9 cinematic medium portrait, wide 16:9 horizontal cinema frame with generous background space left and right, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
     "refs": [
      "assets/anchors/CHAR_ANDRE.png"
     ]
@@ -237,7 +237,7 @@
    },
    {
     "kf_id": "CHAR_BRYCE__three_quarter",
-    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "prompt": "16:9 cinematic medium portrait, wide 16:9 horizontal cinema frame with generous background space left and right, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
     "refs": [
      "assets/anchors/CHAR_BRYCE.png"
     ]
@@ -251,7 +251,7 @@
    },
    {
     "kf_id": "CHAR_CLEO__three_quarter",
-    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "prompt": "16:9 cinematic medium portrait, wide 16:9 horizontal cinema frame with generous background space left and right, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
     "refs": [
      "assets/anchors/CHAR_CLEO.png"
     ]
@@ -265,7 +265,7 @@
    },
    {
     "kf_id": "CHAR_DOG__three_quarter",
-    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "prompt": "16:9 cinematic medium portrait, wide 16:9 horizontal cinema frame with generous background space left and right, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
     "refs": [
      "assets/anchors/CHAR_DOG.png"
     ]

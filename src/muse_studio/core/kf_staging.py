@@ -457,6 +457,32 @@ def lead_face_findings(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> Li
     return out
 
 
+# ---------------------------------------------------------------------------------------------------- WP1 item 4
+# A wide/full-body frame carrying a long line: the mouth is a few pixels, so lip-sync cannot read and the line runs
+# past one clip (agy 3-min run: the long wide dialogue shots were the ones redone or cut). WARN only.
+WIDE_DIALOGUE_MAX_WORDS = 12
+
+
+def wide_dialogue_findings(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """WARN ``WIDE_LONG_DIALOGUE`` for a beat/shot framed wide or full body whose ``dialogue`` has more than
+    ``WIDE_DIALOGUE_MAX_WORDS`` words. Inserts are skipped."""
+    out: List[Dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict) or is_insert_item(it):
+            continue
+        words = len(str(it.get("dialogue") or "").split())
+        framing = str(it.get("framing") or "")
+        if words <= WIDE_DIALOGUE_MAX_WORDS:
+            continue
+        if framing_tier(framing) == "wide" or _FULL_RE.search(framing):
+            out.append(_f("WIDE_LONG_DIALOGUE", "WARN", it,
+                          f"framing '{framing}' carries a {words}-word line (> {WIDE_DIALOGUE_MAX_WORDS}): the mouth "
+                          "is too small to read lip-sync and the line outruns one clip",
+                          "frame the speaker medium/MCU for the line, or split it: keep the wide for the action and "
+                          "move the line to a closer shot or off-screen voice"))
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------- entry
 def _f(code: str, severity: str, item: Dict[str, Any], text: str, fix: str) -> Dict[str, Any]:
     return {"source": SOURCE, "class": code, "severity": severity, "beat_id": item.get("beat_id"),
@@ -473,6 +499,7 @@ def check(items: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, 
     out.extend(key_prop_collisions(items))
     out.extend(rekey_findings(items))
     out.extend(lead_face_findings(items, bible))
+    out.extend(wide_dialogue_findings(items))
     return out
 
 

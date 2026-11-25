@@ -574,6 +574,8 @@ def cmd_preprod(args) -> int:
         if args.target_minutes:
             print(f"    condense tasks (one per chapter): {pp.preprod_dir(project_dir) / 'tasks'}/condense_*_task.md; "
                   f"then `preprod condense-apply`")
+            if man.get("shot_budget"):
+                print(f"    {pp.shot_budget_line(man['shot_budget'])}")
         print(f"    bible task : {man['bible']['task']}")
         print(f"    chunk tasks: {pp.preprod_dir(project_dir) / 'tasks'} (answers -> {pp.preprod_dir(project_dir) / 'answers'})")
         return 0

@@ -629,6 +629,7 @@ def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] 
         "chapters_path": str(Path(chapters_path).resolve()) if chapters_path else None,
         "chunk_segments": chunk_segments,
         "target_minutes": target_minutes,
+        "shot_budget": shot_budget(target_minutes),
         "story_end_s": story_end,
         "chapters": chapters,
         "segments_total": len(segments),
@@ -657,6 +658,45 @@ _NAME_STOP = {
 }
 _PLACE_RE = re.compile(r"\b(?:in|at|to|into|inside|outside|from|toward|towards|across|behind)\s+"
                        r"(?:the|a|his|her|their)\s+([a-z][a-z\-]{2,}(?:\s+[a-z][a-z\-]{2,})?)", re.I)
+
+
+# Measured cut rhythm (agy 3-min farmer run, 2026-11): 270 s of raw takes became a 139.6 s cut at ~5.17 s per shot.
+# A film of T seconds therefore needs about T / 5.17 shots in the plan, plus ~10 % for shots the edit drops.
+CUT_S_PER_SHOT = 5.17
+SHOT_PLAN_MARGIN = 0.10
+
+
+def shot_budget(target_minutes: Optional[float], shots_planned: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """Shots-per-target-minute estimate: ``{target_s, cut_s_per_shot, shots_min, shots_max, shots_planned, note}``,
+    or None without a target. Advisory only (180 s -> 35-38 shots)."""
+    try:
+        target_s = float(target_minutes or 0) * 60.0
+    except (TypeError, ValueError):
+        return None
+    if target_s <= 0:
+        return None
+    est = target_s / CUT_S_PER_SHOT
+    lo, hi = int(-(-est // 1)), int(est * (1.0 + SHOT_PLAN_MARGIN))
+    hi = max(hi, lo)
+    out: Dict[str, Any] = {"target_s": round(target_s, 1), "cut_s_per_shot": CUT_S_PER_SHOT,
+                           "shots_min": lo, "shots_max": hi, "shots_planned": shots_planned, "note": ""}
+    if shots_planned is not None:
+        if shots_planned < lo:
+            out["note"] = (f"{shots_planned} shots planned < {lo}: the cut will run short of {target_s:.0f} s "
+                           f"at ~{CUT_S_PER_SHOT} s per shot")
+        elif shots_planned > hi:
+            out["note"] = (f"{shots_planned} shots planned > {hi}: about {shots_planned - hi} shots will be sent "
+                           f"and then cut to reach {target_s:.0f} s")
+    return out
+
+
+def shot_budget_line(b: Optional[Dict[str, Any]]) -> str:
+    if not b:
+        return ""
+    planned = "" if b.get("shots_planned") is None else f", planned {b['shots_planned']}"
+    note = f" — {b['note']}" if b.get("note") else ""
+    return (f"shot budget: target {b['target_s']:.0f} s at ~{b['cut_s_per_shot']} s/shot in the cut -> "
+            f"plan {b['shots_min']}-{b['shots_max']} shots{planned}{note}")
 
 
 def seg_est_s(seg: Dict[str, Any]) -> float:

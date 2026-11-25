@@ -447,3 +447,25 @@ def test_reprepare_after_condense_discards_stale_answers(tmp_path):
     assert man3["condensed"] is False and man3["segments_total"] > 0
     assert not (P / "preprod" / "segments_full.json").exists()
     assert list((P / "preprod").glob("answers_stale_*"))
+
+
+# ------------------------------------------------------------------------------------------------ WP1 item 4
+def test_wp1_shot_budget_from_the_measured_cut_rhythm():
+    b = pp.shot_budget(3.0)
+    assert (b["target_s"], b["shots_min"], b["shots_max"]) == (180.0, 35, 38)
+    assert pp.shot_budget(None) is None and pp.shot_budget(0) is None and pp.shot_budget("x") is None
+    assert pp.shot_budget(3.0, 36)["note"] == ""
+    assert "run short" in pp.shot_budget(3.0, 27)["note"]
+    assert "cut to reach" in pp.shot_budget(3.0, 52)["note"]
+    assert "plan 35-38 shots, planned 52" in pp.shot_budget_line(pp.shot_budget(3.0, 52))
+
+
+def test_wp1_prepare_manifest_and_review_report_carry_the_shot_budget(tmp_path: Path):
+    from muse_studio.core import preprod_review as rv
+    P = tmp_path / "proj"
+    man = pp.prepare(P, _write(tmp_path, _long_srt()), target_minutes=3.0)
+    assert man["shot_budget"]["shots_min"] == 35
+    assert pp.prepare(tmp_path / "p2", _write(tmp_path, _long_srt()))["shot_budget"] is None
+    got = rv._shot_budget(P, {"shots": [{}] * 30})
+    assert got["shots_planned"] == 30 and "run short" in got["note"]
+    assert rv._shot_budget(tmp_path / "nowhere", {"shots": []}) is None
