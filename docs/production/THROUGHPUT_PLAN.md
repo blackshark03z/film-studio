@@ -132,7 +132,14 @@ Phase 3 — one batch of fixes, ranked (decided 2026-11-25 from the M-audit D:/f
      - warn when the keyframe/video refs drop a present character (`characters_present[:2]`,
        `keyframe_composer.py:423`, `:480`) instead of failing silently (row 3).
   3B beats sized for 7-10 s screen time at the chunker (row 1), together with T5-B wiring of the director pass.
-  3C one probe batch, at most 2 x 6 slots on one account, settles the open capability questions together:
+     Measured on P0 (2026-11-25): 137 dialogue beats (median 11 words, ~4.6 s), 106 silent (2-5 s trims). Joining
+     same-speaker lines rarely fits 8.5 s, so the lever is a deterministic post-chunk pass, not the LLM prompt:
+     business + the same character's line in one clip, and silent chains of up to 3 beats in one 10 s render
+     (prototype 243 -> 210). Old merge failed because "close" matched Medium Close-up and silent pairs needed
+     identical text. Brief: D:/film-work/_codex/brief_p3b.md (Codex pre-review). Merge stays OFF until 3C proves
+     the merged shot types; the director pass goes ON for new projects. Fill trims raised for 10 s requests.
+  3C one probe batch, at most 2 x 6 slots on one account, settles the open capability questions together
+     (adds from 3B: 2-3 ordered silent actions in one 10 s clip; a character's business then their line):
      one 10 s silent clip with 2-3 timed sub-beats vs
      separate clips (low-risk actions); text-to-video for an empty establishing shot vs keyframe-first; dialogue
      18/24/30 words (full words, speech tail); the already-coded six-part prompt arm; ask the agent in text whether
