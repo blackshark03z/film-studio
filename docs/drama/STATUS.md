@@ -1,3 +1,20 @@
+# 2026-11-25 night — 3A merged (10ed68bb), main pushed, tag studio-rt-20261125-13 built; 3B brief pre-reviewed
+- 3A (branch claude/p3a-quick-fixes-d75681, 6 commits + QC bump 6b803081): 10 s request gated by
+  `world_rules.muse_request_10s`, written only for NEW projects (old projects keep fingerprints and PASS takes);
+  source_action hold stays 5 s; lines <=3 chars take the dialogue path; chunker/ingestor size dialogue with the
+  compiler estimator; dropped characters (two-per-still) reported; QC_ENGINE_VERSION 2026-11-25.7. Codex: 3 HIGH in
+  round 1, NO HIGH in round 2. Merge set: 1019 passed, 2 skipped (D:/film-work/_merge_3a.log). Runtimes kept: -12, -13.
+- 3A lease/quota read (no change): cooldown 60 s, quota-out parks the account 2 h doubling to 24 h, 6 video / 4
+  still slots, no default daily_video_cap, reserve 10%. Caveat: a daily cap, if ever set, counts the local calendar
+  day, not a rolling 24 h.
+- 3B measured on P0: 137 dialogue beats (median 11 words), 106 silent; joined same-speaker lines rarely fit 8.5 s.
+  Lever = deterministic post-chunk merge v2 (business before a line, silent chains <=3) 243->210 in a prototype,
+  plus T5-B director-pass wiring. Brief D:/film-work/_codex/brief_p3b.md; Codex PRE-review: REVISE, 4 HIGH + 4 MEDIUM,
+  all folded into the brief (pre-check rule paid off before any code). Merge v2 stays OFF until 3C proves the shot
+  types; director pass ON for new projects.
+- Next: 3B implementation (worker in its own worktree) -> Codex post-review -> merge -> tag -14; then 3C probe design
+  (pre-review), sends via runtime-tag lanes.
+
 # 2026-11-25 ~late — Phase 1 DONE: T1 + T2 + T4 merged, main pushed, tag studio-rt-20261125-12; Muse 10 s finding; phased plan
 - Owner-confirmed fact: Muse renders every shot natively at 10 s (1280x720, 24 fps); shorter/longer clips are the
   Muse agent cutting/joining. Our 5 s / 3.5 s silent defaults (from 725a7f06) wasted ~2/3 of each render. New rule:
