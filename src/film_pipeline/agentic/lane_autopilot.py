@@ -210,6 +210,11 @@ def _parse_spec(raw: Any) -> Tuple[Dict[str, Any], str]:
 
 
 # ---- the run -----------------------------------------------------------------------------------------------------
+
+def _named_ids(reason: str, ids: Sequence[str]) -> Set[str]:
+    """Wave ids a spec refusal names as ``<id>:`` (word-bounded, so ``S610:`` never matches ``S610__dp_x:``)."""
+    return {i for i in ids if re.search(r"(?<![\w])" + re.escape(str(i)) + r":", reason)}
+
 class Ctx:
     """State + spec + paths + injected callables of one autopilot run (also the home of ``_process_wave``)."""
 
@@ -361,10 +366,17 @@ class Ctx:
         return self.on_row(w.wave_id, {"state": state, "account": w.account, **detail})
 
     # -- unsent / held / breaker --
-    def _unsent(self, kind: str, ident: str, row: Mapping[str, Any]) -> None:
+    def _unsent(self, kind: str, ident: str, row: Mapping[str, Any], wave_ids: Sequence[str] = ()) -> None:
         it = self.st[kind][ident]
         why = str(row.get("reason") or "")
         if why.startswith("SPEC_FAILED"):
+            named = _named_ids(why, wave_ids)
+            if named and ident not in named:
+                # AP1 r2: one shot's refusal (e.g. "KF_LEAD_FACE_WEAK: S516: ...") fails the whole wave spec; only the
+                # named shot is flagged, its wave mates are refunded and stay PENDING for the next wave.
+                it["attempts"] = max(0, it["attempts"] - 1)
+                it["reason"] = f"NOT_SENT: wave spec refused for {','.join(sorted(named))}"[:200]
+                return
             # AP1: the spec step runs before any lease or send, and the same spec fails the same way again:
             # refund the attempt and flag the item instead of burning its attempts on identical retries.
             it["attempts"] = max(0, it["attempts"] - 1)
@@ -379,7 +391,8 @@ class Ctx:
     def _retry_or_cap(self, kind: str, ident: str, why: str) -> None:
         it = self.st[kind][ident]
         if it["attempts"] >= self.max_attempts:
-            self.set_status(kind, ident, "CAPPED", why if kind == "video" else "KF_CHECK_UNRESOLVED")
+            self.set_status(kind, ident, "CAPPED",
+                            why if kind == "video" or why.startswith("TAKE_REJECTED") else "KF_CHECK_UNRESOLVED")
         else:
             it["reason"] = str(why)[:200]
             if kind == "stills":
@@ -434,7 +447,7 @@ class Ctx:
                     if self.stills[i]["status"] == "PENDING":
                         self.set_status("stills", i, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
                 else:
-                    self._unsent("stills", i, row)
+                    self._unsent("stills", i, row, ids)
             return
         self.st["jobs"][jd] = {"wave": wid, "slots": ids}
         held = self._detect_held(wid, row, meta)
@@ -455,6 +468,11 @@ class Ctx:
                 notes = next((r.get("notes") for r in mine if r.get("notes")), None) or []
                 note = str(notes[0]) if notes else str(kf.get("reason") or "")
                 self.set_status("stills", i, "FLAGGED", f"KF_NOT_RUN:{note}")
+            elif any(str(r.get("verdict") or "").upper() == "UNVERIFIED_BY_DESIGN" for r in mine):
+                # AP1: the staging hides the face the check needs (head down, back to camera); an identical resend
+                # gets the same verdict, so the still goes to agent review instead of burning its attempts.
+                notes = next((r.get("notes") for r in mine if r.get("notes")), None) or []
+                self.set_status("stills", i, "FLAGGED", f"KF_UNVERIFIED_BY_DESIGN:{notes[0] if notes else ''}"[:200])
             else:
                 self._retry_or_cap("stills", i, "KF_CHECK_UNRESOLVED")
 
@@ -464,6 +482,11 @@ class Ctx:
                                  "--shot-id", ident, "--take", path])
         res = _json_out(out)
         code = str(res.get("code") or "")
+        if code == "TAKE_REJECTED":
+            # AP1: the take failed the image check (e.g. Muse returned 3:2 for a 16:9 ask): a provider miss, not a
+            # design fault, so the still is sent again under the attempt cap instead of being flagged.
+            self._retry_or_cap("stills", ident, f"TAKE_REJECTED: {res.get('reason') or ''}")
+            return
         if not (res.get("ok") is True or code == "ALREADY_PROMOTED"):
             self.set_status("stills", ident, "FLAGGED", code or f"PROMOTE_RC_{rc}")
             return
@@ -532,7 +555,7 @@ class Ctx:
             if not it["sent_any"] and (no_ev or row.get("state") == "DONE"):   # F2: it ran; never refund or resend
                 self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
             elif not it["sent_any"]:
-                self._unsent("video", sid, row)
+                self._unsent("video", sid, row, ids)
             elif not it["reg_any"]:
                 if no_ev:
                     self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
@@ -1371,9 +1394,34 @@ class Ctx:
             st["final_loops"] += 1
         return again
 
+    def _unbound_at_start(self) -> List[str]:
+        """AP1: PENDING shots whose manifest first frame can never bind to one of their `needs` stills (neither the
+        design target path, which may not exist yet, nor an already bound file). Such a shot would only be FLAGGED
+        FIRST_FRAME_NOT_BOUND after its still was paid for, so the run stops before any send instead."""
+        out: List[str] = []
+        for sid, it in self.video.items():
+            need = self.cfg["needs"].get(sid, [])
+            if it["status"] != "PENDING" or not need or self._bound(sid, need):
+                continue
+            ff = str(self.manifest_shot(sid).get("first_frame_path") or "")
+            p = (Path(ff) if Path(ff).is_absolute() else self.muse / ff) if ff else None
+            tgts = [t for t in (self.design_target(n) for n in need) if t is not None]
+            if p is None or not any(os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(t))
+                                    for t in tgts):
+                out.append(sid)
+        self._manifest = None   # later checks read the manifest as it is then, as before
+        return out
+
     def run(self) -> None:
         st, cfg = self.st, self.cfg
         st["stop"] = ""
+        unbound = self._unbound_at_start()
+        if unbound:
+            self.stop("STOP_FIRST_FRAME_UNBOUND",
+                      f"{len(unbound)} shot(s) have a manifest first_frame_path that is not their needs' design "
+                      "target: write assets/keyframes/keyframes_index.json {shot: design target} and compile again "
+                      f"before any send ({', '.join(unbound[:8])})", unbound)
+            return
         while True:
             if st["current"]:
                 self.run_current()

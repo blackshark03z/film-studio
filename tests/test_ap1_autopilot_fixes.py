@@ -68,3 +68,117 @@ def test_a_spec_refusal_flags_the_still_once_refunds_the_attempt_and_costs_no_se
     assert out["items"]["video"]["V1"] == "FLAGGED"
     assert "FLAGGED S1" in w.attention()
     assert code == 1 and out["sends"] == 2   # S2 and V2: the refused spec is not a send
+
+
+def _set_first_frame(w: World, sid: str, ff: str) -> None:
+    doc = json.loads((w.muse / "shots_manifest.json").read_text(encoding="utf-8"))
+    for s in doc["shots"]:
+        if s["shot_id"] == sid:
+            s["first_frame_path"] = ff
+    (w.muse / "shots_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+
+
+def test_a_manifest_first_frame_that_is_not_the_needed_still_stops_the_run_before_any_send(tmp_path):
+    # AP1 r2: compile ran before the keyframes existed, so first_frame_path was "" or the character anchor; every
+    # still was paid for and then each shot was FLAGGED FIRST_FRAME_NOT_BOUND. Now the run stops before any send.
+    w = World(tmp_path, stills=("S1", "S2"), video=("V1", "V2"))
+    _set_first_frame(w, "V1", "")
+    _set_first_frame(w, "V2", str(w.muse / "assets" / "anchors" / "CHAR_X.png"))
+    out, code = w.go()
+    st = w.state()
+    assert code == 1 and out["code"] == "STOP_FIRST_FRAME_UNBOUND"
+    assert w.sent == [] and st["sends"] == 0
+    assert st["video"]["V1"]["status"] == "PENDING" and st["video"]["V2"]["status"] == "PENDING"
+    assert "STOP_FIRST_FRAME_UNBOUND" in w.attention() and "keyframes_index.json" in w.attention()
+
+
+def test_a_first_frame_naming_the_design_target_passes_the_start_check_before_the_still_exists(tmp_path):
+    # the bound path may not exist yet (the still is made by this run): an absolute path to the target is enough
+    w = World(tmp_path)
+    (w.muse / "assets" / "setups" / "S1.png").unlink()
+    _set_first_frame(w, "V1", str(w.muse / "assets" / "setups" / "S1.png"))
+    out, code = w.go()
+    st = w.state()
+    assert out["code"] == "DONE" and code == 0
+    assert st["stills"]["S1"]["status"] == "PASS" and st["video"]["V1"]["status"] == "PASS"
+
+
+def test_unverified_by_design_flags_the_still_for_review_after_one_send(tmp_path):
+    # AP1 r2: KF_S511 (head down by staging) was re-sent three times with the same design and CAPPED
+    w = World(tmp_path, max_attempts_per_shot=3)
+    w.still_script["S1"] = ["UNVERIFIED_BY_DESIGN", "UNVERIFIED_BY_DESIGN", "UNVERIFIED_BY_DESIGN"]
+    out, code = w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "FLAGGED"
+    assert st["stills"]["S1"]["reason"].startswith("KF_UNVERIFIED_BY_DESIGN:why")
+    assert sum(1 for x in w.sent if x["wave"]["kind"] == "stills") == 1
+    assert "FLAGGED S1" in w.attention() and code == 1
+
+
+class RejectWorld(World):
+    """``lane-design promote`` answers each code of ``reject[sid]`` in turn (then OK)."""
+
+    def __init__(self, tmp, reject=None, **kw: Any) -> None:
+        super().__init__(tmp, **kw)
+        self.reject = {k: list(v) for k, v in (reject or {}).items()}
+
+    def muse_cmd(self, argv):
+        if argv[3] == "lane-design":
+            sid = argv[argv.index("--shot-id") + 1]
+            if self.reject.get(sid):
+                self.muse_calls.append(list(argv))
+                return 3, json.dumps({"ok": False, "code": self.reject[sid].pop(0), "reason": "x.png: ASPECT 1.50"})
+        return super().muse_cmd(argv)
+
+
+def test_a_rejected_take_is_sent_again_with_the_next_take_index_and_then_passes(tmp_path):
+    # AP1 r2: KF_S523 came back 3:2; promote refused it (TAKE_REJECTED) and the still was FLAGGED instead of re-sent
+    w = RejectWorld(tmp_path, reject={"S1": ["TAKE_REJECTED"]}, max_attempts_per_shot=3)
+    out, code = w.go()
+    st = w.state()
+    assert out["code"] == "DONE" and code == 0
+    assert st["stills"]["S1"]["status"] == "PASS" and st["stills"]["S1"]["attempts"] == 2
+    second = [x["wave"] for x in w.sent if x["wave"]["kind"] == "stills"][1]["spec_args"]
+    assert second[second.index("--take-index") + 1] == "2"
+
+
+def test_a_take_rejected_every_time_caps_with_the_reject_reason(tmp_path):
+    w = RejectWorld(tmp_path, reject={"S1": ["TAKE_REJECTED"] * 2}, max_attempts_per_shot=2)
+    out, code = w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "CAPPED" and st["stills"]["S1"]["reason"].startswith("TAKE_REJECTED")
+    assert sum(1 for x in w.sent if x["wave"]["kind"] == "stills") == 2 and code == 1
+
+
+class VideoSpecFailWorld(World):
+    """The spec of every video wave holding ``bad`` is refused, naming only ``bad`` (as the KF lead-face check does)."""
+
+    def __init__(self, tmp, bad="V1", **kw: Any) -> None:
+        super().__init__(tmp, **kw)
+        self.bad = bad
+
+    def exec_wave(self, wd: Dict[str, Any], prefix: str = "j-") -> Dict[str, Any]:
+        if wd["kind"] == "video" and self.bad in wd["ids"]:
+            self.sent.append({"wave": wd, "spec_failed": True})
+            return {"state": "FAILED", "account": "A",
+                    "reason": f"SPEC_FAILED KF_LEAD_FACE_WEAK: {self.bad}: the lead's face would fail (SMALL_FACE)"}
+        return super().exec_wave(wd, prefix)
+
+
+def test_a_wave_spec_refusal_flags_only_the_named_shot_and_requeues_its_wave_mates(tmp_path):
+    # AP1 r2: "KF_LEAD_FACE_WEAK: S516: ..." refused the wave spec and S511/S514/S516/S517 were all FLAGGED with it
+    w = VideoSpecFailWorld(tmp_path, bad="V1", stills=("S1", "S2", "S3"), video=("V1", "V2", "V3"), wave_size=3)
+    out, code = w.go()
+    st = w.state()
+    assert st["video"]["V1"]["status"] == "FLAGGED" and "KF_LEAD_FACE_WEAK" in st["video"]["V1"]["reason"]
+    assert st["video"]["V2"]["status"] == "PASS" and st["video"]["V3"]["status"] == "PASS"
+    assert st["video"]["V2"]["attempts"] == 1 and st["video"]["V3"]["attempts"] == 1   # the refusal was refunded
+    assert sum(1 for x in w.sent if x.get("spec_failed")) == 1
+    assert "FLAGGED V2" not in w.attention() and "FLAGGED V1" in w.attention() and code == 1
+
+
+def test_a_named_id_must_match_whole():
+    from film_pipeline.agentic.lane_autopilot import _named_ids
+    r = "SPEC_FAILED KF_LEAD_FACE_WEAK: S610__dp_arrival1: small face"
+    assert _named_ids(r, ["S610", "S610__dp_arrival1", "KF_S610"]) == {"S610__dp_arrival1"}
+    assert _named_ids("SPEC_FAILED USAGE: a stills batch holds at most 4 slots", ["S1", "S2"]) == set()
