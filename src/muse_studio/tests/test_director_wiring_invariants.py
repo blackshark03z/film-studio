@@ -507,6 +507,79 @@ def test_finish_with_a_merged_project_and_stills_resumes_the_existing_list(tmp_p
     assert rep["beat_merge"]["state"] == "resumed"
 
 
+# a resume must not report OK while it leaves a merge / director-pass blocker for preflight
+
+def _blockers(P):
+    bible = json.loads((P / "story_bible.json").read_text(encoding="utf-8"))
+    errors, _ = dw.preflight_items(P, bible)
+    return [e["error"] for e in errors if e["shot_id"].startswith(("BEAT_MERGE_", "DIRECTOR_PASS_"))]
+
+
+def _merged_with_stills(tmp_path):
+    P = _answers(tmp_path, muse_request_10s=True, director_pass=True, beat_merge_v2=True)
+    assert pp.finish(P, force=True)[0] == 0
+    beats = json.loads((P / "beats.json").read_text(encoding="utf-8"))
+    beats[0]["merged_from"] = [beats[0]["beat_id"], "B999"]
+    (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    man = json.loads((P / "shots_manifest.json").read_text(encoding="utf-8"))
+    kf = P / "assets" / "keyframes"
+    kf.mkdir(parents=True, exist_ok=True)
+    (kf / "keyframes_index.json").write_text(json.dumps({man["shots"][0]["shot_id"]: "s.png"}), encoding="utf-8")
+    (kf / "s.png").write_bytes(b"x")
+    return P, beats
+
+
+def _state_merge_report_error(tmp_path):
+    P, beats = _merged_with_stills(tmp_path)
+    (P / beat_merge.REPORT_NAME).write_text(json.dumps({"error": "old failure"}), encoding="utf-8")
+    return P, beats
+
+
+def _state_merge_report_missing(tmp_path):
+    P, beats = _merged_with_stills(tmp_path)
+    (P / beat_merge.REPORT_NAME).unlink()
+    return P, beats
+
+
+def _state_director_report_error(tmp_path):
+    P = _answers(tmp_path)
+    assert pp.finish(P)[0] == 0
+    (P / dw.REPORT_NAME).write_text(json.dumps({"error": "old failure", "source_sha256": None}), encoding="utf-8")
+    return P, None
+
+
+_STATES = [_state_merge_report_error, _state_merge_report_missing, _state_director_report_error]
+
+
+@pytest.mark.parametrize("make", _STATES)
+def test_a_resumed_finish_that_exits_0_leaves_no_merge_or_director_blocker(tmp_path, make):
+    P, beats = make(tmp_path)
+    code, rep = pp.finish(P, force=True)
+    assert code == 0, rep.get("error")
+    assert _blockers(P) == []
+    if beats is not None:                                         # approved beats are never re-merged or renumbered
+        assert json.loads((P / "beats.json").read_text(encoding="utf-8")) == beats
+        mrep = json.loads((P / beat_merge.REPORT_NAME).read_text(encoding="utf-8"))
+        assert mrep["state"] == "resumed" and mrep["beats_after"] == len(beats) and "error" not in mrep
+        assert mrep["merges_by_type"]["silent_chain"] + mrep["merges_by_type"]["business_line"] >= 1
+
+
+def test_every_exit_0_of_finish_has_no_blocker_over_the_three_probe_states(tmp_path):
+    for i, make in enumerate(_STATES):
+        (tmp_path / f"s{i}").mkdir()
+        P, _ = make(tmp_path / f"s{i}")
+        code, rep = pp.finish(P, force=True)
+        assert code == 0 and _blockers(P) == [], (make.__name__, rep.get("error"), _blockers(P))
+
+
+def test_a_failed_director_resume_rebuild_keeps_exit_5(tmp_path, monkeypatch):
+    P, _ = _state_director_report_error(tmp_path)
+    monkeypatch.setattr(dw, "run_director_pass", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    code, rep = pp.finish(P, force=True)
+    assert code == 5 and "boom" in rep["error"]
+    assert any("DIRECTOR_PASS_FAILED" in e for e in _blockers(P))
+
+
 def test_a_frozen_fill_is_kept_verbatim_from_the_previous_file_never_regenerated():
     bible = _bible(muse_request_10s=True, director_pass=True)
     src = _movie()

@@ -1743,10 +1743,12 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
                     raise director_wiring.DirectorPassError(
                         "stills or takes exist and the project was merged before, but beats.json cannot be resumed")
                 beats = existing
-                old = director_wiring._read_json(project_dir / beat_merge.REPORT_NAME)
-                old = old if isinstance(old, dict) and not old.get("error") else {}
+                # reconcile the report from the resumed list so preflight sees a valid one (never a stale error / gap)
+                merge_rep = beat_merge.reconcile_report(
+                    beats, director_wiring._read_json(project_dir / beat_merge.REPORT_NAME))
+                beat_merge.write_report(project_dir, merge_rep)
                 report["beat_merge"] = {"state": "resumed", "beats_after": len(beats),
-                                        **{k: old[k] for k in ("beats_before", "merges_by_type", "refusals") if k in old}}
+                                        **{k: merge_rep[k] for k in ("beats_before", "merges_by_type", "refusals")}}
             else:
                 beats, merge_rep = beat_merge.merge_beats(beats, bible, frozen_beat_ids=frozen, audio_mode=audio_mode)
                 beat_merge.write_report(project_dir, merge_rep)
@@ -1758,6 +1760,8 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
             return save(5)
         if merge_rep is not None:
             report["beat_merge"] = {k: merge_rep[k] for k in ("beats_before", "beats_after", "merges_by_type", "refusals")}
+            if merge_rep.get("state"):
+                report["beat_merge"]["state"] = merge_rep["state"]
         phases["beat_merge"] = round(time.perf_counter() - t, 3)
 
     cov = coverage_check(segments, beats)
@@ -1794,13 +1798,16 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         t = time.perf_counter()
         dp_frozen = director_wiring.frozen_beat_ids(project_dir, beats)
         directed, dstate = director_wiring.read_directed(project_dir, beats)
-        if directed is not None:
-            # a rerun on an unchanged source: the saved directed list is authoritative (frozen beats and fills come
-            # from it verbatim, nothing is re-directed); a changed restage may still rewrite it below
+        old = director_wiring._read_json(project_dir / director_wiring.REPORT_NAME)
+        sha = director_wiring.beats_sha256(beats)
+        if directed is not None and isinstance(old, dict) and not old.get("error") and old.get("source_sha256") == sha:
+            # a rerun on an unchanged source whose report is valid for the saved file: the directed list is
+            # authoritative (frozen beats and fills come from it verbatim, nothing is re-directed); a changed restage
+            # may still rewrite it below. A missing / failed / mismatched report is never resumed over (it would leave
+            # a preflight blocker behind): the pass is rebuilt with the frozen beats and fills kept verbatim.
             resumed = True
             work = directed
-            old = director_wiring._read_json(project_dir / director_wiring.REPORT_NAME)
-            pass_report = {**(old if isinstance(old, dict) else {}), "source_sha256": director_wiring.beats_sha256(beats)}
+            pass_report = {**old, "source_sha256": sha}
             report["director_pass"] = {"state": "resumed", "beats": len(work)}
         else:
             try:

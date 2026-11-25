@@ -381,6 +381,30 @@ def _types(beats: List[Dict[str, Any]]) -> Dict[str, int]:
     return dict(Counter(kind(b) for b in beats))
 
 
+def reconcile_report(beats: List[Dict[str, Any]], previous: Any = None) -> Dict[str, Any]:
+    """The merge report of an already merged list that is resumed as it is (stills or takes exist, nothing is re-cut):
+    counts come from the beats' own `merged_from` evidence; `beats_before` / `refusals` are carried from a valid earlier
+    report. Preflight needs a dict without an `error` key."""
+    prev = previous if isinstance(previous, dict) and not previous.get("error") else {}
+    by_type = {"business_line": 0, "silent_chain": 0}
+    merged: List[Dict[str, Any]] = []
+    for b in beats:
+        members = b.get("merged_from")
+        if not members:
+            continue
+        kind = (b.get("beat_merge") or {}).get("kind") or ("business_line" if b.get("pre_action_s") else "silent_chain")
+        by_type[kind] = by_type.get(kind, 0) + max(0, len(members) - 1)
+        merged.append({"beat_id": b.get("beat_id"), "kind": kind, "merged_from": list(members)})
+    return {
+        "schema_version": SCHEMA_VERSION, "enabled": True, "state": "resumed",
+        "beats_before": prev.get("beats_before", len(beats) + sum(m for m in by_type.values())),
+        "beats_after": len(beats),
+        "beats_by_type_before": prev.get("beats_by_type_before", {}), "beats_by_type_after": _types(beats),
+        "merges_by_type": by_type, "merged": merged,
+        "refusals": prev.get("refusals", {}), "refused": prev.get("refused", []),
+    }
+
+
 def write_report(project_dir: Path, report: Dict[str, Any]) -> Path:
     path = Path(project_dir) / REPORT_NAME
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
