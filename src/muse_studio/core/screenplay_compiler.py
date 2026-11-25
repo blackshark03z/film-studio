@@ -206,8 +206,8 @@ class ScreenplayCompiler:
         except (TypeError, ValueError):
             trim_raw = None
         if short_only:
-            # inserts, reactions, close-ups, cutaways: short wins over a (chunker-emitted) duration_s of 10
-            explicit_dur = None if explicit_dur == cls.LONG_SILENT_DURATION_S else explicit_dur
+            # inserts, reactions, close-ups, cutaways: short wins over a (chunker-emitted) duration_s of 10; an explicit
+            # duration keeps its trim bound (<= clip - 0.5), so a clamped 10 s beat gets a trim <= 4.5 or the 3.5 default
             duration = 5.0
         elif explicit_dur is not None:
             duration = explicit_dur
@@ -1158,6 +1158,14 @@ class ScreenplayCompiler:
             f"BEAT_DURATION_INVALID ({b.get('beat_id') or b.get('shot_id') or i}): {issue}; default used"
             for i, b in enumerate(authored_beats, start=1) if isinstance(b, dict) and (long_shots or "duration_s" in b)
             for issue in cls.beat_duration_issues(b)
+        )
+        by_shot = {s["shot_id"]: s for s in shots}
+        coverage_warnings.extend(
+            f"BEAT_DURATION_CLAMPED ({b.get('beat_id') or b['shot_id']}): duration_s 10 on an insert, reaction, cutaway "
+            f"or close-up beat is a 5 s clip (trim <= 4.5, else 3.5)"
+            for b in authored_beats
+            if isinstance(b, dict) and b.get("shot_id") in by_shot and b.get("duration_s") == 10
+            and by_shot[b["shot_id"]].get("duration_s") == 5.0 and by_shot[b["shot_id"]].get("audio_mode") == "SILENT_ACTION"
         )
         manifest = {
             "project_title": bible.get("project_title", "AI Film Project"),

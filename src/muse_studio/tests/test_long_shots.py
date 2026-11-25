@@ -139,6 +139,24 @@ def test_explicit_duration_10_on_a_short_only_beat_is_clamped_to_5s():
     assert d == {"S1": (5.0, 2.5), "S2": (5.0, 3.5), "S3": (5.0, 3.5)}
 
 
+@pytest.mark.parametrize("trim, want", [(5.0, 3.5), (4.8, 3.5), (4.5, 4.5), (2.5, 2.5)])
+def test_clamped_short_only_beat_keeps_the_explicit_duration_trim_bound(trim, want):
+    manifest = _compile([_beat(1, duration_s=10, shot_role="insert", target_trim_duration_s=trim)], long_shots=True)
+    shot = _by_id(manifest)["S1"]
+    assert (shot["duration_s"], shot["target_trim_duration_s"]) == (5.0, want)
+    assert any(w.startswith("BEAT_DURATION_CLAMPED (B1)") for w in manifest["coverage_warnings"])
+
+
+def test_no_clamp_warning_for_a_normal_long_beat_or_a_flag_off_project():
+    assert not any("CLAMPED" in w for w in _compile([_beat(1, duration_s=10)], long_shots=True)["coverage_warnings"])
+    assert not any("CLAMPED" in w for w in _compile()["coverage_warnings"])
+
+
+def test_qc_engine_version_was_bumped_for_the_fallback_change():
+    from muse_studio.core.film_qc_engine import QC_ENGINE_VERSION
+    assert QC_ENGINE_VERSION >= "2026-11-25.5"
+
+
 def _legacy_chunk_errors(bible, **beat_kw):
     beat = {"scene_id": "S1", "location": "LOC_X", "characters_present": ["CHAR_A"], "framing": pp.FRAMINGS[0],
             "action_summary": "A looks up.", "opening_state": "A seated.", "dialogue": [], "narration": [],
