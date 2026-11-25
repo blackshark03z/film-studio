@@ -979,9 +979,10 @@ class HeadlessMuseClient:
                                      account_id: Optional[str], halt_gate: Callable[[], Any]) -> bool:
         """I2 (a), see `_rpc_fallback_attempt`. Every "no" answer is checked against the page once more: a challenge
         that made an RPC call fail (or appeared while the identity was being proven) is a block, never a plain
-        failure."""
+        failure. A machine-wide halt raised meanwhile is honoured the same way (the caller's halt gate)."""
         if await self._rpc_fallback_attempt(page, expected_result_zip, expected_zip_name, account_id, halt_gate):
             return True
+        await halt_gate()
         await self._check_page_errors(page, account_id)
         return False
 

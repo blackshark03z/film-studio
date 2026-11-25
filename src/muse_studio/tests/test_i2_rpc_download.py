@@ -406,8 +406,24 @@ def test_fs_raw_is_only_reachable_through_the_read_primitive() -> None:
 
 
 def test_the_signed_url_is_never_read() -> None:
-    src = inspect.getsource(muse_rpc) + inspect.getsource(H.HeadlessMuseClient._rpc_fallback_download)
+    src = (inspect.getsource(muse_rpc) + inspect.getsource(H.HeadlessMuseClient._rpc_fallback_download)
+           + inspect.getsource(H.HeadlessMuseClient._rpc_fallback_attempt))
     assert "variants" not in src and "original" not in src and "http" not in src
+
+
+@pytest.mark.parametrize("sessions", [[], [{"session_id": "s_a", "snippet": "another batch", "created_at_ms": 0}]])
+def test_a_halt_raised_while_the_proof_fails_is_a_halt(tmp_path: Path, quiet: List[Any], monkeypatch: Any,
+                                                       sessions: List[dict]) -> None:
+    receipt(tmp_path)
+    page = Page(sessions=sessions)
+
+    def halted(*_a: Any) -> None:
+        if "sessions.list" in page.calls:         # the halt lands during the lookup that finds no session
+            raise H.HaltedException("halted")
+    monkeypatch.setattr(H, "raise_if_halted", halted)
+    with pytest.raises(H.HaltedException):
+        download(tmp_path, page, honour_halt=True)
+    assert "fs.raw" not in page.calls and nothing_written(tmp_path)
 
 
 @pytest.mark.parametrize("epoch", ["not-a-number", [1, 2], {"t": 1}])
