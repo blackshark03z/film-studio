@@ -120,6 +120,10 @@ Prefix every command with `python -m muse_studio.`. Full flag notes: `references
 - **5:** `PASS` + `quality_score` only rank takes. Review the whole clip, not the suggested trim window: the trim
   can keep the defect (macro: trim 2.00–4.00 s kept the tilted key). Record Owner verdicts per take (lane mode:
   self-review verdicts in `LANE_REVIEW.md`).
+  **Scene geography** (L73): lay the kept takes out in story order, one row per scene (contact sheet). Per row check:
+  each speaker keeps one camera side and one background across their shots; everyone present in the scene is
+  visible in each wide; a character changes place only through a shot that shows the move. A miss is RESTAGE at
+  stage 3 (marks / a wide or two-shot for the move, `blocking.lint`), not another send of the same shot.
 - **6–8:** check speaker voice, key words and numbers by ear (ASR WER can pass with a wrong flight number), loudness,
   subtitles on the speaking shot. Creative review with `film-creative-review` before the Owner sees the master.
 

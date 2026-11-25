@@ -229,25 +229,89 @@ def _contract(b: Dict[str, Any]) -> Dict[str, Any]:
     return b.get("contract") if isinstance(b.get("contract"), dict) else {}
 
 
+_CONTRACT_KV = re.compile(r"(?:^|;)\s*(addressee|listener)\s*=\s*([^;]*)", re.I)
+_CONTRACT_ARROW = re.compile(r"^\s*([^;=]*?)\s*->\s*([^;]*)")
+_SCREEN_SIDE = re.compile(r"\bscreen[- ](left|right)\b", re.I)
+
+
+def _string_contract(b: Dict[str, Any]) -> Dict[str, str]:
+    """addressee / listener text of a STRING contract. Two authored forms:
+    AP1  "addressee=Andre off screen-right; listener=OFFSCREEN_ANCHORED (Andre at fence on screen-right); gaze=..."
+    P0   "Speaker -> Listener; <mode>; listener ANCHOR side; gaze ..."."""
+    contract = b.get("contract")
+    if not isinstance(contract, str) or not contract.strip():
+        return {}
+    out = {k.lower(): v.strip() for k, v in _CONTRACT_KV.findall(contract) if v.strip()}
+    if "addressee" not in out:
+        m = _CONTRACT_ARROW.match(contract)
+        if m and m.group(2).strip():
+            out["addressee"] = m.group(2).strip()
+    return out
+
+
 def _addressee(b: Dict[str, Any]) -> Optional[str]:
+    """The authored addressee TEXT (an id, a name or a phrase); `_addressee_id` resolves it."""
     value = _contract(b).get("addressee")
     value = value if isinstance(value, str) and value else b.get("addressee")
+    value = value if isinstance(value, str) and value else _string_contract(b).get("addressee")
     return value if isinstance(value, str) and value else None
 
 
-def _listener_anchor(b: Dict[str, Any]) -> Dict[str, Any]:
+def _addressee_id(b: Dict[str, Any], cast: "_Cast") -> Optional[str]:
+    """The addressee as a character id of the bible, or None. Phrases such as "phone audience and Andre off
+    screen-right" resolve to the first character named that is not the speaker; the addressee does NOT have to be in
+    characters_present (an off-frame listener is still the listener)."""
+    text = _addressee(b)
+    if not text:
+        return None
+    if text in cast.by_id:
+        return text
+    speaker = cast.resolve(_t(b.get("speaker")))
+    for _, cid in cast.mentioned(text):
+        if cid != speaker:
+            return cid
+    return None
+
+
+def _addressee_side(b: Dict[str, Any], marks: Optional[Dict[str, Dict[str, Any]]] = None,
+                    cid: Optional[str] = None) -> Optional[str]:
+    """Screen side of an off-frame addressee: authored listener_side, then a dict contract's listener_anchor.side,
+    then the string contract, then the blocking mark."""
+    side = _SIDE_WORD.search(str(b.get("listener_side") or ""))
+    if side:
+        return side.group(1).lower()
+    anchor = _contract(b).get("listener_anchor")
+    side = _SIDE_WORD.search(str(anchor.get("side") or "")) if isinstance(anchor, dict) else None
+    if side:
+        return side.group(1).lower()
+    sc = _string_contract(b)
+    for key in ("addressee", "listener"):
+        m = _SCREEN_SIDE.search(sc.get(key, ""))
+        if m:
+            return m.group(1).lower()
+    mark = (marks or {}).get(cid or "") if cid else None
+    if isinstance(mark, dict) and mark.get("side") in ("left", "right"):
+        return mark["side"]
+    return None
+
+
+def _listener_anchor(b: Dict[str, Any], cast: Optional["_Cast"] = None) -> Dict[str, Any]:
     """{mode, character, side} from a dict contract or from the beat-level string fields."""
     anchor = _contract(b).get("listener_anchor")
     if isinstance(anchor, dict):
         return anchor
     mode = anchor if isinstance(anchor, str) and anchor else b.get("listener_anchor")
-    side = _SIDE_WORD.search(str(b.get("listener_side") or ""))
+    if not (isinstance(mode, str) and mode):
+        lst = _string_contract(b).get("listener", "")
+        m = re.match(r"\s*([A-Z][A-Z_]+)\b", lst)
+        mode = m.group(1) if m else None
     out: Dict[str, Any] = {}
     if isinstance(mode, str) and mode:
         out["mode"] = mode
+    addressee = _addressee_id(b, cast) if cast is not None else _addressee(b)
+    side = _addressee_side(b)
     if side:
-        out["side"] = side.group(1).lower()
-    addressee = _addressee(b)
+        out["side"] = side
     if out.get("side") and addressee:
         out["character"] = addressee
     return out
@@ -413,11 +477,13 @@ def _peak_score(b: Dict[str, Any], is_last: bool) -> int:
 
 
 def _listener_of(b: Dict[str, Any], cast: _Cast) -> Optional[str]:
+    """The character the line is spoken to: the resolved addressee id, kept even when it is off-frame (not in
+    characters_present); without an addressee, the only other person in frame."""
     speaker = cast.resolve(_t(b.get("speaker")))
-    addressee = _addressee(b)
-    present = [c for c in b.get("characters_present") or [] if c != speaker]
-    if isinstance(addressee, str) and addressee in present:
+    addressee = _addressee_id(b, cast)
+    if addressee and addressee != speaker:
         return addressee
+    present = [c for c in b.get("characters_present") or [] if c != speaker]
     return present[0] if len(present) == 1 else None
 
 
@@ -581,7 +647,7 @@ def _sides(b: Dict[str, Any], cast: _Cast) -> Dict[str, str]:
                 if re.search(r"\b(?:look\w*|gaz\w*|eyes|toward|towards|reach\w*|points?|arm|hand)\b", between, re.I):
                     continue   # a gaze or a reach toward a side, not where the character stands
                 sides[last[1]] = m.group(2).lower()
-    anchor = _listener_anchor(b)
+    anchor = _listener_anchor(b, cast)
     if anchor.get("character") and str(anchor.get("side", "")).lower() in ("left", "right"):
         sides.setdefault(anchor["character"], str(anchor["side"]).lower())
     return sides
@@ -958,6 +1024,10 @@ def _first_sentence(text: str) -> str:
 def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
     fills: List[_Fill] = []
     counter: Counter = Counter()
+    blk_states: Optional[List[Dict[str, Any]]] = None
+    if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:   # only JSON true; off = nothing imported
+        from . import blocking as _blocking
+        blk_states = _blocking.resolve(bible, beats)
 
     def add(cls, before, anchor, reason, **kw) -> _Fill:
         counter[(anchor.get("beat_id"), cls)] += 1
@@ -1066,14 +1136,30 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
             prev_spk = spk
             if same == cfg.monologue_run:
                 listener = _listener_of(b, cast)
+                if listener and listener not in (b.get("characters_present") or []):
+                    # an off-frame addressee is shot only when the scene has them physically there (a line to
+                    # someone never in the scene - a phone call, a name in the air - gets no listener shot).
+                    # Presence AT this beat: blocking presence (arrivals and exits) when on, else everyone shown
+                    # so far in the scene (never a later arrival).
+                    if blk_states and i < len(blk_states):
+                        in_scene = set(blk_states[i].get("present") or [])
+                    else:
+                        in_scene = {c for j in range(start, i + 1) for c in beats[j].get("characters_present") or []}
+                    listener = listener if listener in in_scene else None
                 if listener:
                     spk_id = cast.resolve(spk)
+                    side = None
+                    if listener not in (b.get("characters_present") or []):   # off-frame addressee: keep its side
+                        marks = (blk_states[i].get("marks") if blk_states and i < len(blk_states) else None)
+                        side = _addressee_side(b, marks, listener)
+                    where = (f" from screen-{side}, eyes toward screen-{'left' if side == 'right' else 'right'} "
+                             f"where the speaker stands" if side else ", eyes on the speaker")
                     add("listener", i, b,
                         f"{same} lines in a row from {cast.name(spk_id) if spk_id else spk}; the listener is "
                         f"never seen taking them in",
                         framing="Medium Shot",
                         action=(f"{cast.name(listener)} listens to {cast.name(spk_id) if spk_id else 'the speaker'} "
-                                f"without speaking, eyes on the speaker, mouth closed, a small shift of weight."),
+                                f"without speaking{where}, mouth closed, a small shift of weight."),
                         characters=[listener], lead_face=True,
                         generability=("GREEN", "silent listener, nothing held"))
                     same, prev_spk = 0, None

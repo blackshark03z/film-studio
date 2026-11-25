@@ -394,7 +394,78 @@ class KeyframeComposer:
                 items.append(KeyframeItem(
                     kf_id=kf_id, prompt=prompt, reference_images=list(refs), aspect_ratio="16:9", output_format="png",
                 ))
+        if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:
+            cls.last_plate_warnings = cls._mirror_warnings(bible, setups_dir)
         return items
+
+    last_plate_warnings: List[Dict[str, Any]] = []
+
+    @staticmethod
+    def _mirror_warnings(bible: Dict[str, Any], setups_dir: Path) -> List[Dict[str, Any]]:
+        """blocking_v1: REVERSE_PLATE_MIRROR for every reverse plate that is a horizontal flip of its master. Such a
+        plate is never used (blocking picks master / side / detail); the warning makes the bad file visible."""
+        from muse_studio.core import plate_gate
+
+        out: List[Dict[str, Any]] = []
+        for loc in bible.get("locations", []) or []:
+            loc_id = loc.get("id") if isinstance(loc, dict) else None
+            master = Path(setups_dir) / f"{loc_id}__master_plate.png"
+            reverse = Path(setups_dir) / f"{loc_id}__reverse_plate.png"
+            if not loc_id or not master.is_file() or not reverse.is_file():
+                continue
+            try:
+                res = plate_gate.mirror_check(master, reverse)
+            except Exception as e:  # an unreadable plate must not stop planning; v1 never draws on the reverse
+                logger.warning("REVERSE_PLATE_UNREADABLE %s: %s", reverse.name, e)
+                continue
+            if not res["ok"]:
+                w = {"code": "REVERSE_PLATE_MIRROR", "location": loc_id, "plate": reverse.name, **res}
+                out.append(w)
+                logger.warning("REVERSE_PLATE_MIRROR %s", json.dumps(w, ensure_ascii=False))
+        return out
+
+    @staticmethod
+    def _group_subject(blk: Dict[str, Any], char_map: Dict[str, Any], primary_cid: Optional[str], primary_look: str,
+                       chapter_id: str, shot: Dict[str, Any], max_refs: int) -> str:
+        """blocking_v1 wide shot: everyone present at their mark; the first ``max_refs`` match their identity refs,
+        the rest are drawn from their description (smaller in frame, further back)."""
+        from muse_studio.core.blocking import position_text
+        from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+
+        parts = []
+        for i, cid in enumerate(blk.get("in_frame") or []):
+            c = char_map.get(cid, {})
+            if cid == primary_cid and primary_look:
+                look = primary_look
+            else:
+                look = c.get("look_verbatim", "")
+                w = ScreenplayCompiler._resolve_chapter_wardrobe(c, chapter_id, shot.get("beat_id")) or ""
+                look = f"{look.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w)}" if w else look
+            mark = (blk.get("marks") or {}).get(cid)
+            where = position_text(mark) if mark else "in frame"
+            ident = "matches their identity reference" if i < max_refs else "drawn from this description only"
+            parts.append(f"{look.rstrip('.')} ({c.get('axis_gaze', '')}), {where}, {ident}")
+        opening = shot.get("opening_state")
+        return (f"Group shot, {len(parts)} people, each on their own mark, nobody else in frame: "
+                + "; ".join(parts) + "." + (f" Opening state: {opening.rstrip('.')}." if opening else ""))
+
+    @staticmethod
+    def _blocking_plate(setups_dir: Path, loc_id: Optional[str], plate: Optional[str]) -> Optional[Path]:
+        """blocking_v1: the location plate file for ``shot.blocking.plate`` (side crops made on demand), else master."""
+        if not loc_id:
+            return None
+        if plate in ("side_left", "side_right"):
+            from muse_studio.core.plate_gate import ensure_side_plate
+
+            got = ensure_side_plate(Path(setups_dir), loc_id, plate.split("_", 1)[1])
+            if got is not None:
+                return got
+        if plate == "detail":
+            det = Path(setups_dir) / f"{loc_id}__detail_plate.png"
+            if det.is_file():
+                return det
+        master = Path(setups_dir) / f"{loc_id}__master_plate.png"
+        return master if master.is_file() else None
 
     # framing -> view keys, closest first. Legacy keys first (byte-identical for a legacy-only project), then the
     # ref_pack v2 names. "profile" is a v2 view too (before S2b nothing generated it).
@@ -478,6 +549,7 @@ class KeyframeComposer:
 
         char_map = {c["id"]: c for c in bible.get("characters", [])}
         loc_map = {loc["id"]: loc for loc in bible.get("locations", [])}
+        blocking_on = ((bible.get("world_rules") or {}).get("blocking_v1")) is True
         visual_style = bible.get("world_rules", {}).get(
             "visual_style",
             "cinematic photorealistic 35mm film, realistic lighting"
@@ -531,6 +603,12 @@ class KeyframeComposer:
             loc_desc = loc_info.get("look_verbatim", "realistic airport interior")
             set_facts = loc_info.get("set_facts", [])
             set_str = ("Layout: " + "; ".join(set_facts) + ".") if set_facts else ""
+            blk = (shot.get("blocking") if blocking_on and isinstance(shot.get("blocking"), dict)
+                   else None)  # blocking_v1 only: the CURRENT flag, not a stale manifest key
+            blk_plate = None
+            if blk is not None:
+                set_str = ("Layout: " + "; ".join(blk.get("set_facts") or []) + ".") if blk.get("set_facts") else ""
+                blk_plate = cls._blocking_plate(setups_dir, loc_id, blk.get("plate"))
 
             chars_present = shot.get("characters_present") or []
             primary_cid = shot.get("primary_character_id")
@@ -560,6 +638,10 @@ class KeyframeComposer:
                     pair_ = [(cid, char_map.get(cid, {})) for cid in kept_ids]
                     left_, right_ = pair_ if pair_placement(pair_[0][1], pair_[1][1])[0] is pair_[0][1] else pair_[::-1]
                     placement = {left_[0]: "screen-left", right_[0]: "screen-right"}
+                if blk is not None and blk.get("tier") == "wide":  # blocking_v1: the marks decide the sides
+                    marks_ = blk.get("marks") or {}
+                    placement = {cid: f"screen-{marks_[cid]['side']} {marks_[cid].get('depth', 'front')}" for cid in kept_ids
+                                 if cid in marks_}
                 if is_prop_insert or state_insert:
                     pack_ids = [primary_cid] if primary_cid else []
                 else:
@@ -568,6 +650,7 @@ class KeyframeComposer:
                     bible, shot, anchors_dir, setups_dir, ok=cls._pack_ok, resolve=pack_resolve, match=pack_match,
                     placement=placement, char_ids=pack_ids, prop_insert=is_prop_insert and not state_insert,
                     state_insert=state_insert, empty_scene=empty_scene,
+                    **({"location_plate": blk_plate} if blk_plate is not None else {}),
                 )
                 refs = [r.path for r in packed]
                 if is_prop_insert and not state_insert and packed and packed[0].kind in ("character", "wardrobe"):
@@ -590,7 +673,7 @@ class KeyframeComposer:
                         refs.append(cp)
 
             if loc_id and not pack_on:
-                plate_path = setups_dir / f"{loc_id}__master_plate.png"
+                plate_path = blk_plate or (setups_dir / f"{loc_id}__master_plate.png")
                 if plate_path.exists() and plate_path.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
                     if plate_path not in refs:
                         refs.append(plate_path)
@@ -625,6 +708,9 @@ class KeyframeComposer:
                         "The fingertips hover at least 5 cm above it. Show a clear, unbroken air gap between "
                         "every fingertip and the prop, visible from the side. The hand touches neither the prop nor the table."
                     )
+            elif blk is not None and blk.get("tier") == "wide" and len(blk.get("in_frame") or []) >= 2:
+                subject_desc = cls._group_subject(blk, char_map, primary_cid, char_look, chapter_id, shot,
+                                                  MAX_STILL_CHARACTERS)
             elif shot.get("is_multi_person") and len(chars_present) >= 2:
                 def _look_with_wardrobe(cid: str, c: Dict[str, Any]) -> str:
                     # Each character keeps its own chapter wardrobe, not only the primary one (barefoot, towel...).
