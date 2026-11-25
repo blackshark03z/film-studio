@@ -214,6 +214,25 @@
   (AP1 has 8 such wide solo-locked shots too); (5) take_chaining carries light/wardrobe/props only and tells the
   model not to copy position; (6) director_pass adds arrivals but no group/movement shots at distance changes.
   Routed to a new Blocking & coverage WP (design-heavy, Opus).
+- Whole-pipeline review 2026-11-26 (Owner asked; gpt-6.2-astra reviewer + gpt-6.1-sol advisor, read-only):
+  D:/film-work/_codex/review_pipeline_astra_out.md, review_pipeline_sol_advisor_out.md. Sol: 11/12 CONFIRMED,
+  #3 (dependent actions, agy S418) OVERSTATED as Critical; 5 MISSED (M1 assemble uses a stale QC audit, no
+  render_fingerprints check at cli.py:2007; M2 dialogue QC passes negation flips "I can"->"I can't" 0.833;
+  M3 generability rating never reaches the manifest (0/47 AP1, 0/27 agy), RED not blocked at send; M4 post camera
+  motion overrides locked-off treatment (agy 18/27); M5 promos cut audio before the final mix). Coordinator
+  spot-checked: no-music bible + auto score (master_assembler:1200), `fade` ignored (5 AP1 shots), deliver defaults
+  to un-remixed master (cli:2172), climax by line length (screenplay_compiler:1220), KF gets full action_summary
+  (keyframe_composer:597). Routing (no two writers per file):
+  * Sound & Delivery conform WP (findings 8-11, M5; master_assembler, cinema_audio_engine, delivery_packager,
+    cli deliver only): card task_a5f4b34a (app refused auto-start on an event turn; starts on Owner word/click).
+  * Dialogue & review QC WP (M2, #6 active-speaker lip, #12 take_judge "not assessed", #1 story-fact carrier audit,
+    review/animatic checklists): card task_463a7d0d.
+  * Blocking WP (running): + #4 addressee as ID, off-frame addressee kept as listener (sent 2026-11-26).
+  * QUEUED after Throughput merges (cli/lane files): Gates WP = M1 stale-audit block at assemble + M3 rating into
+    manifest and RED/missing = 0 dispatch.
+  * QUEUED after Blocking merges (screenplay_compiler/keyframe_composer): Causal state WP = #5 KF state_in/state_out
+    (agy S410 nails spilled before the kick), M4 post camera obeys restraint, #2 climax/motif from treatment beats.
+  * QUEUED after Throughput: #7 runtime from kept windows (preprod).
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
