@@ -355,7 +355,9 @@ class BatchPackager:
                 clip_names = ", ".join(f"{n}.mp4" for n in slot_names)
                 receipt_names = ", ".join(f"{n}_receipt.json" for n in slot_names)
                 save_step = (f"Save each video under EXACTLY these file names, no other name: {clip_names}. "
-                             f"Write one receipt per clip under EXACTLY these names: {receipt_names}. "
+                             f"Write one receipt per clip under EXACTLY these names: {receipt_names}, each with batch_id, "
+                             f"slot_id, shot_id, request_id (all copied from that entry of manifest.json), output_file, "
+                             f"bytes, sha256 and status='ok' (D29d: a receipt without slot_id is not attributable). "
                              f"Each entry's expected_output in manifest.json is its video name.")
                 name_clause = (f"name the output videos EXACTLY {clip_names} and the per-shot receipts EXACTLY "
                                f"{receipt_names}, with no other file names.")

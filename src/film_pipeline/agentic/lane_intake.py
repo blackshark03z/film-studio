@@ -86,6 +86,9 @@ SPENT_INELIGIBLE_MARKS = ("DESIGN_CHANGED", "SHOT_REMOVED")
 # D29c: ``--reconcile-no-result`` closes a send that never returned a result. The Muse ``recover-result`` check that found
 # no result (``no_result_check.json``) must itself be at least this old after the batch's prompt_send.
 NO_RESULT_ABANDONED = "NO_RESULT_ABANDONED"
+# D29 / D29d: the reasons a job may be held for and still be re-opened by ``--reconcile-request-held``: the old D26 bug,
+# and a slot receipt that lacked slot_id (``_receipt_problem`` now attributes it by request_id + shot_id).
+REQUEST_HELD_REASONS = ("REQUEST_MODIFIED_OR_MISSING", "RECEIPT_IDENTITY_MISMATCH:slot_id")
 NO_RESULT_RECORD_NAME = "no_result_check.json"
 NO_RESULT_MIN_AGE_S = 2 * 3600.0
 # The lane refusal codes that PROVE the lane refused the whole request before it wrote the film ledger or touched a
@@ -481,6 +484,13 @@ def _receipt_problem(rec: dict[str, Any], slot: dict[str, Any], request: dict[st
                     e.get("__batch_id") == want and e.get("slot_id") in (None, slot["slot_id"])
                     and e.get("request_id") == slot["request_id"] for e in (batch_entries or [])):
                 continue
+            # D29d: a slot receipt that carries NO slot_id (the in-chat agent left the key out) is attributable when the
+            # file is this slot's own (found by name), its request_id and batch_id are exact (the other two iterations)
+            # and it NAMES this slot's shot_id. A different slot_id value, or a missing / different shot_id, still
+            # mismatches.
+            if key == "slot_id" and rec.get(key) is None and rec.get("shot_id") is not None \
+                    and rec["shot_id"] == slot["shot_id"]:
+                continue
             return f"RECEIPT_IDENTITY_MISMATCH:{key}"
     if "shot_id" in rec and rec["shot_id"] != slot["shot_id"]:
         return "RECEIPT_IDENTITY_MISMATCH:shot_id"
@@ -546,6 +556,7 @@ class Context:
     reconcile_no_result: bool = False      # D29c: abandon a send that never returned a result (audited, after the age gate)
     no_result_evidence: dict[str, Any] = field(default_factory=dict)   # D29c: the record + age every child cites
     no_result_now: float | None = None     # D29c: the clock the age gate used (a test hook; None = the real clock)
+    held_reasons: dict[str, str] = field(default_factory=dict)   # D29/D29d: slot_id -> the reason the child was held for
 
     @property
     def reconciling(self) -> bool:     # any audited reconcile: all-or-nothing, nothing written unless every child is exact
@@ -1408,7 +1419,8 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         d.reason = "RESULT_EXACT_EVIDENCE_REQUEST_HELD"
         d.evidence["reconcile_request_held"] = {
             "request_id": slot["request_id"], "sha256": sha,
-            "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()}
+            "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix(),
+            "held_for": str(ctx.held_reasons.get(sid, ""))[:60]}
     return d
 
 
@@ -1541,6 +1553,9 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     reconcile (open SUBMITTING broker child, lane RESULT custody, receipt + sha256 + clip, film-ledger attempt, design
     unchanged, no simulation evidence, a FAILED_TERMINAL only when its own failed receipt proves it), all-or-nothing; the
     broker children are settled by the audited ``RECONCILE_REQUEST_HELD`` (spent) / ``RECONCILE_REQUEST_HELD_FAILED`` (0).
+    D29d: a child held AMBIGUOUS / ``RECEIPT_IDENTITY_MISMATCH:slot_id`` (a verified-clip receipt with NO slot_id key) is
+    re-opened by the same flag; ``_receipt_problem`` now attributes such a receipt by its exact request_id + batch_id +
+    shot_id (a present, different slot_id still mismatches). Every child must be held for one of ``REQUEST_HELD_REASONS``.
 
     D29b (both ``--reconcile-request-held`` and ``--reconcile-late-result``): a child that is an exact RESULT (full
     receipt + sha256 + clip evidence, lane RESULT custody) whose ONLY failure is that its shot was re-designed
@@ -1624,15 +1639,17 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                     "reason": "a no-result reconcile closes only an AMBIGUOUS job whose children are ALL held for "
                               "LANE_CUSTODY_AMBIGUOUS" + (": " + ", ".join(bad)[:300] if bad else "")}
         reopen = True
+    held_reasons: dict[str, str] = {}
     if reconcile_request_held:   # D29: the gate; the request itself is re-checked below (phase A) before anything is read
         kids_now = store.children(job["job_key"])
         bad = [f"{k['slot_id']}:{k['state']}/{k['reason']}" for k in kids_now
-               if not (k["state"] == "AMBIGUOUS" and k["reason"] == "REQUEST_MODIFIED_OR_MISSING" and not k["take_id"])]
+               if not (k["state"] == "AMBIGUOUS" and k["reason"] in REQUEST_HELD_REASONS and not k["take_id"])]
         if job["state"] != "AMBIGUOUS" or bad or not kids_now:
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False,
                     "reason": "a request-held reconcile re-opens only an AMBIGUOUS job whose children are ALL held for "
-                              "REQUEST_MODIFIED_OR_MISSING" + (": " + ", ".join(bad)[:300] if bad else "")}
+                              + " / ".join(REQUEST_HELD_REASONS) + (": " + ", ".join(bad)[:300] if bad else "")}
+        held_reasons = {k["slot_id"]: k["reason"] for k in kids_now}
         reopen = True
     if job["state"] != "ADMITTED" and not reopen:   # decided: never re-decide, only finish the post-commit steps
         out = _post_commit(job, store, broker_db, lane_exit_code, settle_broker, afp_root, None, [],
@@ -1710,7 +1727,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                   job_marks=job_marks, job_marks_problem=job_marks_problem,
                   design_marks=design_marks, design_problem=design_problem, reconcile_prepared=reconcile_prepared,
                   reconcile_late=reconcile_late_result, reconcile_request_held=reconcile_request_held,
-                  reconcile_no_result=reconcile_no_result, no_result_evidence=no_result_ev, no_result_now=now)
+                  reconcile_no_result=reconcile_no_result, no_result_evidence=no_result_ev, no_result_now=now,
+                  held_reasons=held_reasons)
     slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
     decisions = [decide_child(s, ctx) for s in slots]
     settled: list[str] = []
@@ -2014,7 +2032,9 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
         if cur is None or cur["state"] not in (("AMBIGUOUS",) if reopen else ("ADMITTED", "QUEUED")):   # decided concurrently
             return
         at = _now()
-        child_guard = (f"state = 'AMBIGUOUS' AND reason = '{reopen_reason}' AND take_id = ''"
+        # D29d: ``--reconcile-request-held`` re-opens children held for ANY of REQUEST_HELD_REASONS (constants, no input)
+        held_for = REQUEST_HELD_REASONS if reopen_reason == "REQUEST_MODIFIED_OR_MISSING" else (reopen_reason,)
+        child_guard = (f"state = 'AMBIGUOUS' AND reason IN ({', '.join(repr(r) for r in held_for)}) AND take_id = ''"
                        if reopen else "state = 'PENDING'")
         for d in decisions:
             conn.execute("UPDATE children SET state = ?, reason = ?, evidence = ?, take_id = ?, clip_sha256 = ?, "

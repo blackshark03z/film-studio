@@ -217,6 +217,8 @@ def test_lane_relay_texts_list_the_exact_slot_names_and_never_shot_nn(tmp_path):
         assert "S15.mp4, S16.mp4, S20.mp4" in text
         assert "S15_receipt.json, S16_receipt.json, S20_receipt.json" in text
         assert "shot_0" not in text and "shot_NN" not in text and "shot_{" not in text
+    # D29d: the per-slot receipt's identity fields are spelled out (a receipt without slot_id was not attributable)
+    assert "each with batch_id, slot_id, shot_id, request_id" in txt
 
 
 def test_non_lane_relay_texts_keep_the_index_names(tmp_path):
