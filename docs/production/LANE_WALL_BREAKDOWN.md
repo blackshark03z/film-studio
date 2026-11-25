@@ -49,3 +49,60 @@ reconstruction:
 
 Muse's own `qc_audit` row and the runner's `lane_*` rows (spec, acquire, prepare, producer, intake, wait with its
 reason, reprobe, outage, canary, disk) were already logged and are unchanged.
+
+## Wave barrier and agent gap (coordinator addition A, farmer25 since 2026-11-24T13Z)
+- Muse returns one result zip per batch, so the finish time of each item inside a batch is not observable. The
+  barrier inside a wave shows as render_wait by batch size. Video, median s (waves): n1 248 (22), n2 393 (3),
+  n3 157 (9), n4 86 (1), n5 199 (5), n6 406 (11). A 6-shot wave costs about 1.6× a 1-shot wave, not 6×. Keep waves
+  full; there is no per-item streaming gain inside one batch.
+- The barrier that costs wall time sits **between** waves. For a shot, the time from the end of its still's intake to
+  the first video send was: n 9, median **25 min**, p90 **63 min**, max 63. This is the stills-round barrier plus
+  the agent turn. The autopilot's streaming feed removes it: a shot's video wave is queued as soon as its still
+  passes kf_check and is promoted.
+- Producer end → intake end per wave: median 0.5 min, p90 10.7 min (part 2 targets the tail).
+
+## Sleep / poll / timeout audit on the lane path (addition C)
+| where | value | waits for | decision |
+|---|---|---|---|
+| lane_runner.py:297-310 producer `_step` | no timeout | the Muse producer | gap (GAPS_FOUND): a hung producer holds a lease forever |
+| lane_runner.py:489-498, :530 `cond.wait` | ≤ 5 s | the next ready wave / notify | keep (woken by notify) |
+| lane_runner.py:1487, 1529-1538 collect | 1, 30, 60, then **180 s** forever (`collect_interval_s`) | an async job (4-8 min) | autopilot plans use 60 s (a cheap read-only poll); runner default unchanged (invariant 2) |
+| lane_runner.py:1482 collect deadline | 3600 s | async job | keep |
+| lane_runner.py:1490 recover-result `--wait-s` | 45 s | a late result | keep |
+| lane_runner.py:1390 intake retry | `backoff_s` 60 × `intake_retries` 2 | a lock / transient | keep |
+| lane_runner.py:998 outage resend | 120 × (n+1) s | an outage | off in autopilot plans (`outage_resend_max: 0`); the autopilot circuit breaker replaces it |
+| lane_runner.py:1543 busy backoff | min(12 × 2^(k-1), 60) s | a free account | keep |
+| lane_runner.py:1698-1704 wait cap | `max_wait_s` 600 | cooldown / quota | keep |
+| `max_park_s` 86400, `max_account_waits` 60, `submit_wait_s` 90, `reprobe_after_s` 18000 | | | keep |
+| lane_intake.py:116 claim TTL | 3600 s | a crashed intake | keep |
+| lane_intake.py:96 NO_RESULT min age | 7200 s | a send that returned nothing | keep (D29c evidence rule) |
+| lane_intake.py:117 step timeout | 1800 s; scoped `qc_scoped_timeout(n)` (:133-140) | qc-audit | part 2 |
+| lane_intake.py:121 QC lock wait | 90 s | the project lock | keep |
+| lane_intake.py:123-124 halt resume / clear | 180 s | halt | keep |
+| lane_intake.py:188-189 design check / recheck | 120 / 30 s | Muse design check | keep |
+| lane_intake.py:1882 `film_lock` | 30 s | the film lock | keep |
+| broker.py:96-98 relogin / probe age | 7200 / 21600 s | account health | keep |
+| broker.py:106-107 QUOTA_OUT backoff | 7200 s, cap 86400 | quota reset | keep |
+| headless_muse_client.py:493-505 render budget | video max(600, min(2400, 300+240n)) s; stills max(300, min(900, 180+150n)) | the render | keep (ceiling, polled every 2.5 s at :856-863) |
+| headless_muse_client.py:48-55, :833 upload settle | min(90, 3 + 4 s/MB) blind sleep | the attachment upload | **keep**: `set_input_files` returns before the upload ends and the client has no readiness signal before send (`_find_attachment_card` ~:615 is the result card). A replacement cannot be proven without real sends; gap line added |
+| headless_muse_client.py:996 `expect_download` | 90 s | the result download | keep |
+| goto 45 s, 2-3 s settles, `_wait_for_card` 2 s up to 6 s, activity pause 2.5 s | | page events | keep |
+
+No fixed wait on the path is longer than the event it waits for, except the 180 s collect interval against a
+4-8 min job (about 90 s lost on average per wave). Autopilot plans use 60 s.
+
+## AMBIGUOUS, disk and T0 (coordinator additions 2 and 4)
+- **AMBIGUOUS.** The farmer25 ledger has 51 AMBIGUOUS transitions in attempt history (1227 RESOLVED). Broker
+  `child_audit` shows 25 audited reconciles across films: RECONCILE_REQUEST_HELD 13, RECONCILE_LATE_* 6,
+  RECONCILE_RESULT 3, RECONCILE_NO_RESULT 3. `account_history` has **0** account quarantines; 3 farmer25 leases
+  carry an AMBIGUOUS/quarantine note. Every AMBIGUOUS was cleared by a manual (agent) reconcile, never by an account
+  quarantine. The autopilot runs the same reconcile automatically (WP_PLAN part 3, A2).
+- **Disk.** Files written on D: in the last 21.2 h (unique inodes, junctions skipped): worktrees 1.4 GB, batch zips
+  1.2 GB, MASTER_OUTPUT 1.15 GB, film-work runtime tags 0.6 GB, takes 0.26 GB. That is about **0.23 GB/h** in
+  total; the lane's own intermediates (handoff + result zips) are **0.06 GB/h**. The ~6 GB/h peak was not seen in this
+  window: it comes from master builds (`MASTER_OUTPUT/_build_*`, ~190 MB per master plus ~35 MB stems each) and
+  worktree copies, which are outside the lane. Result zips are hardlinked (nlink 2), so deleting one link frees
+  nothing.
+- **T0 frame size.** First frames in the film job dirs are 2048x1152 (337), 1280x720 (41), 1920x1080 (22), but every
+  PNG inside the handoff zips is 1280x720 (103 of 103): `batch_packager.py:22` `T0_TARGET_SIZES` already normalises
+  16:9 to 1280x720 before handoff. Output clips are 1280x720. **No change.**

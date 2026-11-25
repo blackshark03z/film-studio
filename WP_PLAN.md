@@ -167,3 +167,156 @@ budget before the plan runs (worst case), and corrected after the round from the
 | 11 | Medium | missing verdict lives in `failed_or_missing` | Verdicts are normalised from both `per_shot_qc` and `failed_or_missing`. |
 | 12 | Medium | attempts counted per round | With in-runner resends off (#2), every send is one attempt; the cap counts sends. |
 | 13 | Medium | consumers may use a partial report | Fixed: `muse_studio.cli assemble` refuses a report with `audit_scope` (`QC_AUDIT_PARTIAL`, rc 1). Test `test_assemble_refuses_a_scoped_report`. |
+
+## Part 3 addendum — coordinator additions (pre-review 2)
+
+Evidence for each point: `docs/production/LANE_WALL_BREAKDOWN.md` (barrier, sleep audit, AMBIGUOUS, disk, T0).
+
+### A. Streaming per shot (no stills-round barrier)
+Measured gap still-intake → first video send of that shot: median 25 min, p90 63 min. Inside one Muse batch the
+per-item finish time is not observable (one result zip), so streaming works at wave granularity.
+
+- **Runner feed hook** (lane_runner.py): new constructor argument `LaneRunner(plan, ..., feed=None)`. It is not a plan
+  key, so plans and the `lane run` verb are unchanged; `feed=None` is today's behaviour byte-for-byte (invariant 2).
+- `feed(wave, state, detail) -> (new_waves, stop_reason)` is called by the worker for a wave that reached DONE or
+  FAILED, **before** `_finish` takes the lock (the callback runs subprocesses; it must not hold `cond`). While it runs,
+  the wave is still RUNNING, so no worker can see `_none_left()` and exit early.
+- `_finish(w, state, fed=new_waves)` adds the fed waves in the same locked section that settles `w` (like
+  `add_wave`): each is queued right after `w` in `order` (video for ready shots goes before later stills). A duplicate
+  wave id or an `after` naming an unknown wave → `_stop("FEED_INVALID: ...")`, nothing added. An exception in the
+  feed → `_stop("FEED_ERROR: ...")`. A non-empty `stop_reason` → `_stop(stop_reason)` after the waves are added
+  (in-flight waves finish; no new wave starts).
+- Fed waves are ordinary plan waves (not `resend_of`), so they are in the state fingerprints.
+- **Autopilot feed.** It runs in worker threads, so it is serialised by an autopilot lock.
+  - For a stills wave: read kf_check → promote → first-frame binding check → approval line. Then build ONE video
+    wave for the shots whose `needs` are now all PASS and not yet queued (≤ `wave_size`; deterministic id
+    `v<round>_<n>`).
+  - For a video wave: read the wave's verdicts from the scoped report (shot_verdict). Route each shot. A re-send
+    becomes a new video wave with a new shot-version; a restage becomes a stills wave plus the shot waiting in state.
+  - It **persists** the state (items, breaker, `fed_waves`: the full wave dicts, `fed_for[wave_id]`) and rewrites
+    the round's plan file atomically **before** returning.
+- **Resume (invariant 1).** A restart rebuilds the round plan = initial waves + `fed_waves` (same ids, same content)
+  with `resume=True`. The custody journal skips DONE waves and re-intakes in-flight ones.
+  - If the crash happened inside the feed, the wave is still RUNNING in runner state, so the runner re-intakes it and
+    calls the feed again.
+  - The feed is idempotent:
+    - promote answers ALREADY_PROMOTED;
+    - approvals are de-duplicated by (id, sha256);
+    - for a wave that already has a `fed_for` entry, the feed returns `[]`: its waves are already in the rebuilt
+      plan, so returning them again would make FEED_INVALID duplicate ids.
+- Rounds remain, but normally one round runs the whole film. A new round starts only after a runner stop (breaker,
+  quota, disk) or for items still PENDING when the run ended.
+- **Barrier metric.** Each round summary records, per wave, first_item_done → last_item_done. This equals the
+  intake end, since items share one result zip. Per shot it records still PASS → video wave queued → video sent, and
+  the round's p50/p90 `still_to_video_s`, the number that replaces the 25/63 min.
+
+### B. Speculative variants (flag `variants: true` in the spec, default false)
+- Eligible shots:
+  - manifest `generability.level` (or a bare string) is RED or AMBER; or
+  - the shot already has ≥ 1 QC_REJECT in state.
+- A variant is a sibling parallel take: the same shot_version, `take_index` 2. `lane_plan.py:215-291` supports a
+  parallel take (`child_key` with `PARALLEL_TAKE_SUFFIX`). The worker finds the spec flag. If no spec flag reaches it,
+  `variants` stays unsupported: plan error if set, and the reason is recorded.
+- It is queued as its own wave right after the take-1 wave, so the two can run on two accounts at once.
+- Caps:
+  - ≤ 1 variant per shot per attempt;
+  - every wave ≤ 6 slots;
+  - variants count against `max_sends`;
+  - a daily cap `variant_daily_cap` (default 200) minus the film's ledger attempts with `recorded_at` today (UTC).
+    This is conservative: Muse's 200/day is per account and we count per film, all accounts.
+- A shot is PASS if the report passes it: Muse's qc picks the candidate.
+- The round summary records `variant_slots`, `variant_pass` (shots whose only PASS came from take 2) and the attempts
+  saved, so slots-vs-wall can be read per film.
+
+### C. Polls and the circuit breaker
+- Autopilot plans set `collect_interval_s: 60` (the default 180 s against 4-8 min jobs loses ~90 s per wave). The
+  runner defaults are unchanged.
+- Breaker state (persisted): `{"dead": k, "open": bool, "next_probe_at": t, "probes": p}`.
+  - A **dead wave** reached a job_dir and registered nothing.
+  - After `breaker_n` (default 3) consecutive dead waves, the feed returns `stop_reason="AUTOPILOT_BREAKER_OPEN"`.
+  - The outer loop then probes: a round with ONE 1-shot canary (the first PENDING video shot, else still) every
+    `probe_interval_s` (300 s), doubling to `probe_interval_max_s` (1800 s).
+  - The canary registers → the breaker closes and bulk resumes.
+  - After `max_probes` (12) → `STOP_OUTAGE` plus an ATTENTION entry.
+  - A live wave resets `dead` to 0.
+- This replaces the per-round `dead_rounds` backoff of the first plan.
+- Quota: runner `stop_reason` QUOTA* or all accounts retired for quota → pause.
+  - Write one ATTENTION entry, then probe every `quota_probe_s` (1800 s) with a 1-shot canary round, up to
+    `max_quota_wait_s` (86400).
+  - Then `STOP_QUOTA`.
+  - In-runner outage resends stay off (`outage_resend_max: 0`).
+
+### D. Plain Python process, ATTENTION.md
+- `python -m film_pipeline.cli lane autopilot --spec FILE` needs no Claude session. It is meant to be started
+  detached (`Start-Process -WindowStyle Hidden`, stdout/stderr to `_autopilot/<run_id>/autopilot.log`).
+- **Single instance per film:** `_autopilot/autopilot.lock` holds {pid, run_id, heartbeat}, created O_EXCL. A lock is
+  stale only if its pid is gone; otherwise exit 3 `AUTOPILOT_RUNNING`.
+- **`<film_root>/_autopilot/ATTENTION.md`** is the only agent queue: append-only lines
+  `- <UTC> [<run_id>] <CODE> <ids> — <what is needed>`. Written for:
+  - every FLAGGED item;
+  - every STOP_*;
+  - a breaker open with no registered take for ≥ 1 h;
+  - a disk pause;
+  - a held slot not cleared by auto-reconcile;
+  - the final DONE.
+  Agents read it; the autopilot never waits for an answer.
+
+### 1. Disk
+- Before each round and in the feed before returning new waves: free space of the film_root drive vs
+  `AFP_MIN_FREE_GB` (the runner's D21 floor) + `disk_margin_gb` (0.5).
+- Below that floor, first run the cleanup. If it is still below:
+  - the feed returns `stop_reason="AUTOPILOT_DISK_PAUSE"`: in-flight waves finish, none fail mid-wave;
+  - one ATTENTION entry is written;
+  - free space is probed every 600 s; the run resumes at floor + margin.
+- **Cleanup**, the autopilot's own intermediates only, for a wave DONE whose every child is REGISTERED in the ledger:
+  - Delete the job's `BATCHES_V2/<job>/<job>_handoff.zip`.
+  - Delete `<job>_result.zip` only if every media member's sha256 equals the sha256 of a registered take file of
+    that job.
+  - Result zips are hardlinked (nlink 2), so every link the autopilot can name is removed: the BATCHES_V2 path and
+    the same (dev, inode) file under `<film_root>/takes/jobs/<jd>/`.
+  - A path is deleted only if no component from the film/project root down is a reparse point
+    (`st_file_attributes & 0x400`), and never through a junction.
+  - Each deletion → `cleanup.jsonl` {path, bytes, sha256, nlink_before, reason}.
+  - Off by default (`cleanup: true` in the spec).
+- **Measured:** the lane's own intermediates are 0.06 GB/h of 0.23 GB/h written on D:. The ~6 GB/h peak is master
+  builds and worktree copies, outside the lane.
+- Before/after: on a tmp hardlink copy of farmer25, compare eligible vs freed bytes per production hour.
+
+### 2. AMBIGUOUS auto-reconcile (D29 family)
+Before any re-send or shot-version bump of a shot with a ledger attempt in `BLOCKING_STATUSES`, the autopilot does not
+stop at once:
+1. Wait `reconcile_settle_s` (300 s) after the hold.
+2. Run `python -m film_pipeline.cli lane intake --job <jd> --reconcile-request-held`, then `--reconcile-late-result`,
+   then (only if the hold is ≥ 2 h old, the D29c evidence rule) `--reconcile-no-result`. Each flag is audited,
+   exclusive and refuses unless its own preconditions hold; the autopilot only calls them in order.
+3. Re-read the ledger.
+4. If the shot is still held → wait and retry until `held_max_wait_s` (9000 s, so the no-result path can become
+   eligible), then `STOP_HELD` plus ATTENTION.
+
+The autopilot never quarantines accounts and never bumps a version past a held slot (pre-review #3 still holds).
+Farmer25 had 51 AMBIGUOUS transitions and 0 account quarantines; all were cleared by manual reconciles (13
+request-held, 6 late, 3 result, 3 no-result across films).
+
+### 3. Upload settle — kept
+`headless_muse_client.py:48-55, :833` is a blind `min(90, 3 + 4 s/MB)` sleep. There is no readiness signal before
+send: `set_input_files` returns before the upload ends, and `_find_attachment_card` is the result card. A replacement
+cannot be proven without real sends. Gap line added.
+
+### 4. T0 size — no change
+`batch_packager.py:22` normalises to 1280x720 before handoff: 103 of 103 PNGs in the handoff zips are 1280x720.
+
+### Tests added (fakes only)
+19. Feed hook OFF: an existing plan run gives an identical summary (no `feed` key anywhere).
+20. Streaming: two stills waves. The video wave for wave 1's shots is queued (and run by the fake) before stills
+    wave 2 starts, when one account is free.
+21. Crash inside the feed (exception after persist, before return) → restart → no duplicate wave, no double send,
+    same fed wave ids.
+22. A feed returning a duplicate wave id → FEED_INVALID stop.
+23. Variants: AMBER shot → two waves, take 1 and 2; the daily cap reached → no variant; `max_sends` counts both.
+24. Breaker: 3 dead waves → stop → probe round with one 1-shot canary → registers → bulk resumes; 12 dead probes →
+    STOP_OUTAGE plus an ATTENTION line.
+25. Disk: below the floor → cleanup deletes only REGISTERED-and-sha-matching zips (a junction component → skipped);
+    still low → DISK_PAUSE plus ATTENTION, no wave failed.
+26. Held → reconcile commands called in order with `--job` (fake runner); cleared → continue; still held after the
+    max → STOP_HELD.
+27. A second autopilot on the same film → exit 3 AUTOPILOT_RUNNING.
