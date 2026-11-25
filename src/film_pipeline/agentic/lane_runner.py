@@ -335,6 +335,15 @@ def _json(text: str) -> Dict[str, Any]:
     return out if isinstance(out, dict) else {}
 
 
+ERROR_INVALID_PARAMETER = 87   # OpenProcess on a pid that does not exist
+
+
+def _open_error_alive(err: int) -> bool:
+    """OpenProcess failed with ``err``: dead only for "no such pid" (87). Access denied (5), resource errors (1450)
+    and anything else may hide a live process, so they count as alive (fail closed: custody is held, never dropped)."""
+    return err != ERROR_INVALID_PARAMETER
+
+
 def _pid_alive(pid: int) -> bool:
     """True when a process with this pid is running (never signals it: on Windows os.kill would terminate it)."""
     if pid <= 0:
@@ -349,8 +358,7 @@ def _pid_alive(pid: int) -> bool:
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
         if not h:
-            # ERROR_ACCESS_DENIED (5): the process exists but we may not query it -> treat as alive (never guess dead)
-            return ctypes.get_last_error() == 5
+            return _open_error_alive(ctypes.get_last_error())
         try:
             code = wintypes.DWORD()
             if not k32.GetExitCodeProcess(h, ctypes.byref(code)):

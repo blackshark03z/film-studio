@@ -1443,6 +1443,9 @@ import film_pipeline.agentic.lane_runner as lane_mod   # noqa: E402
 DEAD_PID, LIVE_PID = 3_999_001, 3_999_002
 
 
+_REAL_PID_ALIVE = lane_mod._pid_alive   # the autouse fixture below fakes it; d13_b tests the real one
+
+
 @pytest.fixture(autouse=True)
 def _only_live_pid_is_alive(monkeypatch):
     monkeypatch.setattr(lane_mod, "_pid_alive", lambda pid: pid == LIVE_PID)
@@ -1734,7 +1737,24 @@ def test_d13_a_wave_called_quota_out_does_not_turn_a_custody_hold_into_a_quota_o
 
 def test_d13_a_windows_pid_that_cannot_be_queried_counts_as_alive_not_dead():
     src = Path(lane_mod.__file__).read_text(encoding="utf-8")
-    assert "get_last_error() == 5" in src and "use_last_error=True" in src   # ERROR_ACCESS_DENIED = the process exists
+    assert "_open_error_alive(ctypes.get_last_error())" in src and "use_last_error=True" in src
+    # fail closed: only "no such pid" (87) is dead; access denied (5), resource errors (1450) and the rest are alive
+    assert lane_mod._open_error_alive(87) is False
+    for err in (5, 1450, 6, 0, 1):
+        assert lane_mod._open_error_alive(err) is True, err
+
+
+def test_d13_b_pid_alive_on_real_processes():
+    import subprocess
+    import sys
+    alive = _REAL_PID_ALIVE
+    assert alive(os.getpid()) is True
+    assert alive(0) is False and alive(-4) is False
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    assert alive(p.pid) is False          # exited (handle still open on Windows: exit code != 259)
+    if os.name == "nt":
+        assert alive(0x7FFFFFF0) is False  # no such pid -> OpenProcess error 87 -> dead
 
 
 def test_d21_unreadable_free_space_everywhere_refuses_before_any_lease(tmp_path):
