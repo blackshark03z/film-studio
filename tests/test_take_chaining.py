@@ -846,7 +846,7 @@ def test_tears_and_speech_never_become_a_wet_fact_and_the_subject_owns_the_claus
                   action_summary="Mia looks up at Andre with wet eyes and asks it quietly."),
              shot(2, chars=("ANDRE", "MIA"), wardrobe_resolved="x", opening_state="Mia's eyes red and wet, Andre still."),
              shot(3, chars=("ANDRE",), opening_state="Andre, eyes slightly swollen from crying, sits down."),
-             shot(4, chars=("ANDRE",), action_summary="Andre says it, soaked to the skin.")]
+             shot(4, chars=("ANDRE",), action_summary="Andre, soaked to the skin, says it.")]
     st = tc.continuity_states(BIBLE, beats_for(shots), shots)
     for sid in ("S1", "S2", "S3", "S4"):
         for cid, facts in st[sid]["characters"].items():
@@ -854,6 +854,9 @@ def test_tears_and_speech_never_become_a_wet_fact_and_the_subject_owns_the_claus
     assert st["S1"]["characters"]["ANDRE"]["wet"] is None and st["S1"]["characters"]["MIA"]["wet"] is None
     assert st["S3"]["characters"]["ANDRE"]["injury"] is None
     assert st["S4"]["characters"]["ANDRE"]["wet"] == "soaked to the skin"  # the speech clause is dropped, not the fact
+    # fixes-6 M3: after the speech verb the rest of the sentence goes (fail-safe), so this fact is not derived
+    alone = _each_alone([shot(5, chars=("ANDRE",), action_summary="Andre says it, soaked to the skin.")])
+    assert alone["S5"]["characters"]["ANDRE"]["wet"] is None
     assert "asks" not in tc.continuity_sentence(st["S1"]) and "eyes" not in tc.continuity_sentence(st["S2"])
 
 
@@ -983,6 +986,42 @@ def test_eyes_as_a_verb_is_not_a_tear_marker():
     st = _each_alone(shots)
     assert st["S1"]["characters"]["ANDRE"]["wet"]
     assert st["S2"]["characters"]["ANDRE"]["wet"] is None and st["S3"]["characters"]["ANDRE"]["wet"] is None
+
+
+def test_a_speech_verb_drops_the_rest_of_its_sentence_and_single_quotes_are_never_paired():
+    # fixes-6 M3 (re-review 2): an apostrophe inside a single-quoted line ("Don't") must not end the line early, and a
+    # plural possessive ("farmers'") must not open one that swallows an acted fact.
+    shots = [shot(1, chars=("ANDRE",), action_summary="Andre whispers, 'Don't move, it rains at night and I am soaked.'"),
+             shot(2, chars=("ANDRE",), action_summary="Andre whispers, 'Stop. It rains at night.' He stands soaked."),
+             shot(3, chars=("ANDRE",), action_summary='Andre says, "Stop. It rains." He walks into the rain at night.'),
+             shot(4, chars=("ANDRE",), action_summary="The farmers' coats are soaked.")]
+    st = _each_alone(shots)
+    assert st["S1"]["characters"]["ANDRE"]["wet"] is None
+    assert st["S1"]["time_of_day"] != "night" and st["S1"]["weather"] == "indoors, dry"
+    assert st["S2"]["characters"]["ANDRE"]["wet"] and st["S2"]["time_of_day"] != "night"
+    assert st["S3"]["time_of_day"] == "night" and st["S3"]["weather"] not in (None, "indoors, dry")
+    assert st["S4"]["characters"]["ANDRE"]["wet"]
+
+
+def test_a_speaking_clause_drops_its_own_time_and_weather():
+    # fixes-6 finding 6, accepted fail-safe: the whole clause with the speech verb goes, acted night/rain included.
+    st = _each_alone([shot(1, chars=("ANDRE",), action_summary="At night Andre whispers under the falling rain.")])
+    assert st["S1"]["time_of_day"] != "night" and st["S1"]["weather"] == "indoors, dry"
+
+
+def test_and_never_moves_the_fact_to_the_clause_subject():
+    # fixes-6 M4: "Andre lifts Mia and her soaked coat" -> Mia's coat (or nobody's), never Andre's.
+    st = _each_alone([shot(1, chars=("ANDRE", "MIA"), action_summary="Andre lifts Mia and her soaked coat.")])
+    assert st["S1"]["characters"]["ANDRE"]["wet"] is None
+
+
+def test_eyes_followed_by_that_is_a_tear_not_the_verb():
+    # fixes-6 M5: "wet eyes that glisten" is a tear; only a determiner after "eyes" makes it the verb.
+    shots = [shot(1, chars=("ANDRE",), action_summary="Andre has wet eyes that glisten in the lamplight."),
+             shot(2, chars=("ANDRE",), action_summary="Andre stands soaked and eyes the barn.")]
+    st = _each_alone(shots)
+    assert st["S1"]["characters"]["ANDRE"]["wet"] is None
+    assert st["S2"]["characters"]["ANDRE"]["wet"]
 
 
 def test_derivation_2_facts_on_an_accepted_take_are_re_derived(tmp_path):

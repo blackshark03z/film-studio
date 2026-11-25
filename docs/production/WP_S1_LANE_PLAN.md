@@ -249,8 +249,10 @@ per-item finish time is not observable (one result zip), so streaming works at w
 ### D. Plain Python process, ATTENTION.md
 - `python -m film_pipeline.cli lane autopilot --spec FILE` needs no Claude session. It is meant to be started
   detached (`Start-Process -WindowStyle Hidden`, stdout/stderr to `_autopilot/<run_id>/autopilot.log`).
-- **Single instance per film:** `_autopilot/autopilot.lock` holds {pid, run_id, heartbeat}, created O_EXCL. A lock is
-  stale only if its pid is gone; otherwise exit 3 `AUTOPILOT_RUNNING`.
+- **Single instance per film:** the autopilot and the stopped-run editors (`requeue`, `approve`) hold an OS lock on
+  `_autopilot/autopilot.lock` (msvcrt byte 0 / flock) for their whole life; a second taker gets exit 3
+  `AUTOPILOT_RUNNING`. The OS frees it when the holder dies, so the file is never deleted; the {pid, run_id} note in
+  it is information only (AP1 fixes-6 H2).
 - **`<film_root>/_autopilot/ATTENTION.md`** is the only agent queue: append-only lines
   `- <UTC> [<run_id>] <CODE> <ids> — <what is needed>`. Written for:
   - every FLAGGED item;

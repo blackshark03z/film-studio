@@ -5,6 +5,8 @@ import json
 from types import SimpleNamespace
 from typing import Any, Dict
 
+import pytest
+
 from test_s1_autopilot import World, _no_real_probe_db  # noqa: F401  (autouse fixture re-exported)
 
 
@@ -292,7 +294,7 @@ def test_requeue_rekeys_a_still_past_its_promoted_take_and_remakes_a_stale_pass_
         st["video"]["V2"].update(status="FLAGGED", attempts=3)
         st["stop"], st["stop_reason"] = "STOP_X", "x"
     _edit_state(w, setup)
-    _sidecar(w, {"S1": "old", "V1": "old", "V2": "old"})   # all three designs changed since their last send
+    _sent(w, {"S1": "old", "V1": "old", "V2": "old"})   # all three designs changed since their last send
     out, code = AP.requeue(w.spec_path, ["S1", "V1", "V2"], "r5 beat edit")
     assert code == 0, out
     st = w.state()
@@ -303,7 +305,7 @@ def test_requeue_rekeys_a_still_past_its_promoted_take_and_remakes_a_stale_pass_
     assert st["video"]["V2"]["attempts"] == 0                                                 # changed design
     assert st["stills"]["S2"]["status"] == "PASS" and st["stop"] == ""
     assert list((w.film / "_autopilot" / "r1").glob("autopilot_state.pre_requeue_*.json"))
-    assert not (w.film / "_autopilot" / "autopilot.lock").exists()
+    assert _lock_is_free(w.film / "_autopilot" / "autopilot.lock")
 
 
 def test_requeue_refuses_a_running_autopilot_a_round_in_flight_a_held_slot_and_unknown_ids(tmp_path):
@@ -311,10 +313,12 @@ def test_requeue_refuses_a_running_autopilot_a_round_in_flight_a_held_slot_and_u
     w = _requeue_world(tmp_path)
     before = w.state()
     lock = w.film / "_autopilot" / "autopilot.lock"
-    lock.write_text(json.dumps({"pid": 4242, "run_id": "r1"}), encoding="utf-8")
-    out, code = AP.requeue(w.spec_path, ["S1"], pid_alive=lambda pid: True)
-    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING" and lock.exists()
-    out, code = AP.requeue(w.spec_path, ["S1"], pid_alive=lambda pid: False)   # a stale lock (killed run) is taken
+    fd, refused = AP._take_lock(lock, {"pid": 4242, "run_id": "r1"})       # a running autopilot holds the OS lock
+    assert refused is None
+    out, code = AP.requeue(w.spec_path, ["S1"])
+    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING" and out["pid"] == 4242 and out["run_id"] == "r1"
+    AP._drop_lock(fd)
+    out, code = AP.requeue(w.spec_path, ["S1"])                            # released: the editor takes it
     assert code == 0, out
     _edit_state(w, lambda st: st.update(current={"round": 9}))
     out, code = AP.requeue(w.spec_path, ["S2"])
@@ -376,7 +380,7 @@ def test_approve_promotes_flagged_still_and_take_signs_and_requeues_the_waiting_
         st["video"]["V1"].update(status="FLAGGED", reason="STILL_FLAGGED:S1", attempts=2)
         st["video"]["V2"].update(status="FLAGGED", reason="ESCALATE_TO_TECH_LEAD", attempts=3)
     _edit_state(w, setup)
-    _sidecar(w, {"V1": "old"})   # V1's design changed since its last send: one attempt kept
+    _sent(w, {"V1": "old"})   # V1's design changed since its last send: one attempt kept
     calls = []
     out, code = AP.approve(w.spec_path, [f"S1={kf}", f"V2={clip}"], "back to camera by design",
                            muse_cmd=lambda argv: (calls.append(argv), (0, '{"ok": true}'))[1])
@@ -407,10 +411,11 @@ def test_approve_refuses_without_why_a_missing_file_a_running_autopilot_and_a_fa
     assert AP.approve(w.spec_path, ["S1"], "why", muse_cmd=ok)[1] == 2
     out, code = AP.approve(w.spec_path, [f"S1={tmp_path / 'nope.png'}"], "why", muse_cmd=ok)
     assert code == 2 and "S1" in out["reason"]
-    (w.film / "_autopilot" / "autopilot.lock").write_text(json.dumps({"pid": 4242}), encoding="utf-8")
-    out, code = AP.approve(w.spec_path, [f"S1={kf}"], "why", muse_cmd=ok, pid_alive=lambda pid: True)
+    fd, _ = AP._take_lock(w.film / "_autopilot" / "autopilot.lock", {"pid": 4242})
+    out, code = AP.approve(w.spec_path, [f"S1={kf}"], "why", muse_cmd=ok)
     assert code == 3 and out["code"] == "AUTOPILOT_RUNNING"
-    out, code = AP.approve(w.spec_path, [f"S1={kf}"], "why", pid_alive=lambda pid: False,
+    AP._drop_lock(fd)
+    out, code = AP.approve(w.spec_path, [f"S1={kf}"], "why",
                            muse_cmd=lambda argv: (1, '{"ok": false, "code": "TAKE_REJECTED"}'))
     assert code == 1 and out["code"] == "PROMOTE_FAILED" and out["reason"] == "TAKE_REJECTED"
     assert w.state() == before
@@ -471,29 +476,37 @@ def test_approve_maps_a_take_copy_to_its_batch_clip_scores_an_unscored_candidate
     assert w.state() == before
 
 
-# Codex AP1 batch H2: requeue / approve reset attempts only when the design changed since the last send.
-def _sidecar(w, shots, batch="b1", age=0):
-    import os
-    import time
-    d = w.muse / "BATCHES_V2" / batch
-    d.mkdir(parents=True, exist_ok=True)
-    f = d / "render_fingerprints.json"
-    f.write_text(json.dumps({"batch_id": batch, "shots": shots}), encoding="utf-8")
-    if age:
-        os.utime(f, (time.time() - age,) * 2)
+# Codex AP1 batch H2 / fixes-6 H1: requeue / approve reset attempts only when the design changed since the last send,
+# judged against the sent_fingerprint the autopilot recorded when it counted that send (Ellipsis = no record at all).
+def _sent(w, fps):
+    def fn(st):
+        for i, fp in fps.items():
+            it = st["stills"].get(i) or st["video"][i]
+            if fp is ...:
+                it.pop("sent_fingerprint", None)
+            else:
+                it["sent_fingerprint"] = fp
+    _edit_state(w, fn)
+
+
+def _lock_is_free(lock):
+    from film_pipeline.agentic import lane_autopilot as AP
+    fd, refused = AP._take_lock(lock, {"pid": 1})
+    AP._drop_lock(fd)
+    return refused is None
 
 
 def test_requeue_at_the_cap_with_an_unchanged_design_is_refused_and_leaves_the_state(tmp_path):
     from film_pipeline.agentic import lane_autopilot as AP
     w = _requeue_world(tmp_path)
     assert AP._design_fingerprint(w.muse, "S1") and AP._design_fingerprint(w.muse, "V1")
-    _sidecar(w, {"S1": AP._design_fingerprint(w.muse, "S1")})          # last send = the current design
+    _sent(w, {"S1": AP._design_fingerprint(w.muse, "S1"), "V2": ...})   # S1: last send = current design
     _edit_state(w, lambda st: (st["stills"]["S1"].update(status="FLAGGED", attempts=3),
                                st["video"]["V2"].update(status="FLAGGED", attempts=3)))
     before = w.state()
     out, code = AP.requeue(w.spec_path, ["S1", "V1"], "same design")
     assert code == 3 and out["code"] == "CAP_REACHED" and out["ids"] == ["S1"]
-    out, code = AP.requeue(w.spec_path, ["V2"], "no sidecar")             # unknown design = unchanged
+    out, code = AP.requeue(w.spec_path, ["V2"], "no record")              # unknown design = unchanged
     assert code == 3 and out["code"] == "CAP_REACHED" and out["ids"] == ["V2"]
     assert w.state() == before
 
@@ -501,8 +514,7 @@ def test_requeue_at_the_cap_with_an_unchanged_design_is_refused_and_leaves_the_s
 def test_requeue_resets_a_changed_design_and_keeps_an_unknown_one_below_the_cap(tmp_path):
     from film_pipeline.agentic import lane_autopilot as AP
     w = _requeue_world(tmp_path)
-    _sidecar(w, {"S1": "stale", "V1": "stale"}, batch="old", age=100)
-    _sidecar(w, {"S1": AP._design_fingerprint(w.muse, "S1")}, batch="new")   # newest send wins: S1 unchanged
+    _sent(w, {"S1": AP._design_fingerprint(w.muse, "S1"), "V1": "stale", "V2": ...})
     _edit_state(w, lambda st: (st["stills"]["S1"].update(status="FLAGGED", attempts=2),
                                st["video"]["V1"].update(status="FLAGGED", attempts=3),
                                st["video"]["V2"].update(status="FLAGGED", attempts=2)))
@@ -515,29 +527,37 @@ def test_requeue_resets_a_changed_design_and_keeps_an_unknown_one_below_the_cap(
     assert rows["V1"]["design_changed"] and not rows["S1"]["design_changed"]
 
 
-def test_an_unreadable_newest_sidecar_makes_older_fingerprints_unknown_so_the_cap_holds(tmp_path):
-    # Codex AP1 fixes-6 H1: last send NEW (sidecar now corrupt), older sidecar OLD, current design NEW.
-    import os
-    import time
+def test_the_attempt_records_the_sent_design_and_a_refund_restores_the_previous_one(tmp_path):
     from film_pipeline.agentic import lane_autopilot as AP
     w = _requeue_world(tmp_path)
-    _sidecar(w, {"V1": "OLD", "S1": "OLD"}, batch="old", age=100)
-    bad = w.muse / "BATCHES_V2" / "new" / "render_fingerprints.json"
-    bad.parent.mkdir(parents=True, exist_ok=True)
-    bad.write_text("{corrupt", encoding="utf-8")
-    assert AP._last_sent_fingerprints(w.muse) == {"V1": "", "S1": ""}
+    st = w.state()
+    for kind, i in (("stills", "S1"), ("video", "V1")):
+        assert st[kind][i]["sent_fingerprint"] == AP._design_fingerprint(w.muse, i) != ""
+    it = {"attempts": 2, "sent_fingerprint": "B", "sent_fingerprint_prev": "A"}
+    AP._refund(it)
+    assert it == {"attempts": 1, "sent_fingerprint": "A"}
+    it = {"attempts": 0, "sent_fingerprint": "A"}
+    AP._refund(it)
+    assert it == {"attempts": 0, "sent_fingerprint": "A"}
+
+
+@pytest.mark.parametrize("probe", [..., None, [], {}, "", 0, {"V1": "OLD"}])
+def test_a_missing_or_malformed_sent_record_keeps_the_cap_whatever_old_sidecars_say(tmp_path, probe):
+    # Codex AP1 fixes-6 H1 probes: no usable record of the last send (old state, null, [], "") = design unchanged,
+    # and the BATCHES_V2 sidecars (null shots, a list, an older OLD) are no longer read at all.
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    for batch, shots in (("a", {"V1": None}), ("b", []), ("c", {"V1": "OLD", "S1": "OLD"})):
+        d = w.muse / "BATCHES_V2" / batch
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "render_fingerprints.json").write_text(json.dumps({"batch_id": batch, "shots": shots}), encoding="utf-8")
+    _sent(w, {"S1": probe, "V1": probe})
     _edit_state(w, lambda st: (st["stills"]["S1"].update(status="CAPPED", attempts=3),
                                st["video"]["V1"].update(status="CAPPED", attempts=3)))
     before = w.state()
-    out, code = AP.requeue(w.spec_path, ["S1", "V1"], "corrupt newest sidecar")
+    out, code = AP.requeue(w.spec_path, ["S1", "V1"], "probe")
     assert code == 3 and out["code"] == "CAP_REACHED" and sorted(out["ids"]) == ["S1", "V1"]
     assert w.state() == before
-    # a readable sidecar newer than the corrupt one is still trusted; "shots" that is not an object is unreadable
-    os.utime(bad, (time.time() - 50,) * 2)
-    _sidecar(w, {"V1": "NEWEST"}, batch="newest")
-    assert AP._last_sent_fingerprints(w.muse) == {"V1": "NEWEST", "S1": ""}
-    _sidecar(w, ["not", "an", "object"], batch="list")
-    assert AP._last_sent_fingerprints(w.muse) == {"V1": "", "S1": ""}
 
 
 def test_approve_does_not_requeue_a_waiting_shot_at_the_cap_with_an_unchanged_design(tmp_path):
@@ -557,74 +577,67 @@ def test_approve_does_not_requeue_a_waiting_shot_at_the_cap_with_an_unchanged_de
     assert {"id": "V1", "kind": "video", "requeued": False, "code": "CAP_REACHED", "attempts": 3} in out["approved"]
 
 
-# Codex AP1 batch Lows: a pid-less lock of a starting autopilot is not stolen; an unreadable re-read is refused.
-def test_a_fresh_pid_less_lock_is_kept_and_an_old_one_is_taken(tmp_path):
+# Codex AP1 fixes-6 H2: autopilot.lock is an OS lock held for the writer's whole life; the file is never deleted, a
+# second taker is refused (same process or not) and a killed holder frees it.
+def test_only_one_of_many_threads_takes_the_lock(tmp_path):
+    import threading
+    from film_pipeline.agentic import lane_autopilot as AP
+    lock = tmp_path / "_autopilot" / "autopilot.lock"
+    gate, got = threading.Barrier(8), []
+
+    def take(n):
+        gate.wait()
+        fd, refused = AP._take_lock(lock, {"pid": n})
+        got.append((n, fd, refused))
+
+    threads = [threading.Thread(target=take, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    winners = [g for g in got if g[1] is not None]
+    assert len(got) == 8 and len(winners) == 1
+    assert all(r["code"] == "AUTOPILOT_RUNNING" for _, fd, r in got if fd is None)
+    assert AP._lock_info(lock) == {"pid": winners[0][0]}
+    AP._drop_lock(winners[0][1])
+    assert lock.exists() and _lock_is_free(lock)
+
+
+def test_a_killed_holder_frees_the_lock(tmp_path):
     import os
-    import time
+    import subprocess
+    import sys
+    from film_pipeline.agentic import lane_autopilot as AP
+    lock = tmp_path / "autopilot.lock"
+    code = ("import sys, time, os, pathlib; from film_pipeline.agentic import lane_autopilot as AP; "
+            "fd, r = AP._take_lock(pathlib.Path(sys.argv[1]), {'pid': os.getpid(), 'run_id': 'child'}); "
+            "print('held' if r is None else 'refused', flush=True); time.sleep(120)")
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    child = subprocess.Popen([sys.executable, "-c", code, str(lock)], stdout=subprocess.PIPE, text=True, env=env)
+    try:
+        assert child.stdout.readline().strip() == "held"
+        fd, refused = AP._take_lock(lock, {"pid": 1})
+        assert fd is None and refused["pid"] == child.pid and refused["run_id"] == "child"
+    finally:
+        child.kill()
+        child.wait(30)
+    fd, refused = AP._take_lock(lock, {"pid": 2})
+    assert refused is None and AP._lock_info(lock) == {"pid": 2}
+    AP._drop_lock(fd)
+
+
+def test_run_autopilot_is_refused_while_an_editor_holds_the_lock(tmp_path):
     from film_pipeline.agentic import lane_autopilot as AP
     w = _requeue_world(tmp_path)
     lock = w.film / "_autopilot" / "autopilot.lock"
-    lock.write_text("", encoding="utf-8")
-    out, code = AP.requeue(w.spec_path, ["S1"])
-    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING" and lock.exists()
-    os.utime(lock, (time.time() - 100,) * 2)
-    _sidecar(w, {"S1": "stale"})
-    out, code = AP.requeue(w.spec_path, ["S1"])
-    assert code == 0, out
-    assert not lock.exists()
-
-
-# Codex AP1 fixes-6 H2: both sides take the lock with the same rules; a stale lock is deleted only when a re-read finds
-# it unchanged, and a holder removes the lock only while it still holds its own token.
-def test_take_lock_never_deletes_a_lock_rewritten_after_it_was_judged_stale(tmp_path, monkeypatch):
-    import os
-    import time
-    from film_pipeline.agentic import lane_autopilot as AP
-    lock = tmp_path / "autopilot.lock"
-    lock.write_text(json.dumps({"pid": 4242}), encoding="utf-8")           # dead owner
-    os.utime(lock, (time.time() - 100,) * 2)
-    real, calls = AP._lock_snapshot, []
-
-    def racing(path):
-        calls.append(path)
-        snap = real(path)
-        if len(calls) == 1:   # an editor takes the lock right after our first read
-            lock.write_text(json.dumps({"pid": 777, "requeue": True}), encoding="utf-8")
-        return snap
-
-    monkeypatch.setattr(AP, "_lock_snapshot", racing)
-    token, refused = AP._take_lock(lock, lambda pid: pid == 777, {"pid": 1})
-    assert token is None and refused["code"] == "AUTOPILOT_RUNNING" and refused["pid"] == 777
-    assert json.loads(lock.read_text(encoding="utf-8"))["pid"] == 777
-
-
-def test_drop_lock_keeps_a_lock_another_owner_took_over(tmp_path):
-    from film_pipeline.agentic import lane_autopilot as AP
-    lock = tmp_path / "autopilot.lock"
-    token, refused = AP._take_lock(lock, lambda pid: False, {"pid": 1})
-    assert refused is None and json.loads(token) == {"pid": 1}
-    lock.write_text(json.dumps({"pid": 2}), encoding="utf-8")              # taken over meanwhile
-    AP._drop_lock(lock, token)
-    assert json.loads(lock.read_text(encoding="utf-8")) == {"pid": 2}
-    lock.write_bytes(token)
-    AP._drop_lock(lock, token)
-    assert not lock.exists()
-
-
-def test_run_autopilot_keeps_a_fresh_pid_less_lock_and_takes_an_old_one(tmp_path):
-    import os
-    import time
-    from film_pipeline.agentic import lane_autopilot as AP
-    w = _requeue_world(tmp_path)
-    lock = w.film / "_autopilot" / "autopilot.lock"
-    lock.write_text("", encoding="utf-8")
+    fd, _ = AP._take_lock(lock, {"pid": 777, "requeue": True})
     rounds = []
-    out, code = AP.run_autopilot(w.spec_path, run_round=lambda *a, **k: rounds.append(1) or ({}, 1))
-    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING" and "starting" in out["reason"]
-    assert lock.exists() and lock.read_text(encoding="utf-8") == "" and rounds == []
-    os.utime(lock, (time.time() - 100,) * 2)
-    token, refused = AP._take_lock(lock, lambda pid: False, {"pid": 9})   # what run_autopilot does on an old one
-    assert refused is None and json.loads(lock.read_text(encoding="utf-8")) == {"pid": 9}
+    try:
+        out, code = AP.run_autopilot(w.spec_path, run_round=lambda *a, **k: rounds.append(1) or ({}, 1))
+    finally:
+        AP._drop_lock(fd)
+    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING" and out["pid"] == 777 and rounds == []
+    assert lock.exists() and _lock_is_free(lock)
 
 
 def test_an_unreadable_state_on_the_re_read_under_the_lock_is_a_usage_error(tmp_path, monkeypatch):
@@ -641,7 +654,7 @@ def test_an_unreadable_state_on_the_re_read_under_the_lock_is_a_usage_error(tmp_
     monkeypatch.setattr(AP, "_read_json", flaky)
     out, code = AP.requeue(w.spec_path, ["S1"])
     assert code == 2 and "re-read" in out["reason"]
-    assert not (w.film / "_autopilot" / "autopilot.lock").exists()
+    assert _lock_is_free(w.film / "_autopilot" / "autopilot.lock")
 
 
 # Codex AP1 batch M6: a bare interpreter name is resolved on PATH before it is compared with the manifest.

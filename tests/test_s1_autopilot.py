@@ -20,6 +20,13 @@ from film_pipeline.agentic import lane_runner as LR  # noqa: E402
 from test_lane_runner import Fake, make_plan, run, wave  # noqa: E402,F401
 
 
+def _lock_free(lock: Path) -> bool:
+    """autopilot.lock is not held (the file may stay: it is an OS lock, never deleted)."""
+    fd, refused = AP._take_lock(lock, {"pid": 1})
+    AP._drop_lock(fd)
+    return refused is None
+
+
 @pytest.fixture(autouse=True)
 def _no_real_probe_db(monkeypatch):
     monkeypatch.setenv("AFP_AUTOPILOT_NO_PROBE_CHECK", "1")
@@ -207,7 +214,7 @@ def test_happy_path_stills_then_video_then_full_audit_is_done(W):
     assert out["final_audit_rc"] == 0
     assert [c[3] for c in W.muse_calls] == ["lane-design", "qc-audit"]
     assert "DONE" in W.attention()
-    assert not (W.film / "_autopilot" / "autopilot.lock").exists()
+    assert _lock_free(W.film / "_autopilot" / "autopilot.lock")
 
 
 # 2
@@ -435,15 +442,16 @@ def test_unsettled_custody_runs_a_plain_intake_and_rechecks(W):
 
 
 # 14
-def test_a_live_lock_refuses_and_a_stale_lock_is_replaced(W):
+def test_a_held_lock_refuses_and_a_released_one_is_taken(W):
+    # Codex AP1 fixes-6 H2: an OS lock held by the other writer; the file itself is never deleted
     lock = W.film / "_autopilot" / "autopilot.lock"
-    lock.parent.mkdir(parents=True)
-    lock.write_text(json.dumps({"pid": 4242, "run_id": "other"}), encoding="utf-8")
-    out, code = W.go(pid_alive=lambda p: True)
-    assert (code, out["code"]) == (3, "AUTOPILOT_RUNNING") and W.sent == []
-    assert lock.exists()
-    out, code = W.go(pid_alive=lambda p: False)
-    assert code == 0 and not lock.exists()
+    fd, refused = AP._take_lock(lock, {"pid": 4242, "run_id": "other"})
+    assert refused is None
+    out, code = W.go()
+    assert (code, out["code"]) == (3, "AUTOPILOT_RUNNING") and out["run_id"] == "other" and W.sent == []
+    AP._drop_lock(fd)
+    out, code = W.go()
+    assert code == 0 and _lock_free(lock)
 
 
 # 15
@@ -831,7 +839,7 @@ def test_a_run_round_crash_keeps_current_and_releases_the_lock(W):
     with pytest.raises(RuntimeError):
         W.go(run_round=boom)
     assert W.state()["current"]["plan"].endswith("plan.json")
-    assert not (W.film / "_autopilot" / "autopilot.lock").exists()
+    assert _lock_free(W.film / "_autopilot" / "autopilot.lock")
     out, code = W.go()   # resumes the same plan
     assert code == 0 and out["code"] == "DONE" and out["sends"] == 2
 
