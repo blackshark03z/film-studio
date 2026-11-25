@@ -326,3 +326,27 @@ def test_face_away_false_positives_are_gone(text):
                                   "He does not speak; looks away"])
 def test_face_away_real_cases_still_match(text):
     assert S.face_away_phrase(text)
+
+
+def test_check_records_an_opening_state_exemption_instead_of_a_weak_lead(tmp_path):
+    """S2b: a lead the shot's own opening_state turns back-to-camera is UNVERIFIED_BY_DESIGN: not WEAK, not unmeasured."""
+    _image(tmp_path / "a.png")
+    shots = [_shot("S1", tmp_path / "a.png", opening_state="Lead seen from behind, head lifted."),
+             _shot("S2", tmp_path / "a.png", opening_state="Lead studies the gate.")]
+    found, summary = _run(tmp_path, shots, {"a.png": []})
+    assert [f["shot_id"] for f in found] == ["S2"]                       # S2 still has no face: still weak
+    rows = {r["shot_id"]: r for r in summary["rows"]}
+    assert rows["S1"]["status"] == "UNVERIFIED_BY_DESIGN" and "seen from behind" in rows["S1"]["reason"]
+    assert summary["unverified_by_design"] == ["S1"] and summary["checked"] == 1 and summary["weak"] == 1
+    assert not K.unverified(summary)                                    # never blocks --strict-face as "unmeasured"
+
+
+def test_preflight_report_keeps_the_unverified_by_design_shots(tmp_path, monkeypatch, capsys):
+    """S2b: the exemption reaches preflight_report.json (not dropped by the summary projection)."""
+    proj = _preflight_project(tmp_path, monkeypatch, weak=False)
+    mp = proj / "shots_manifest.json"
+    manifest = json.loads(mp.read_text(encoding="utf-8"))
+    manifest["shots"][0]["opening_state"] = "Lead is seen from behind, head lifted."
+    mp.write_text(json.dumps(manifest), encoding="utf-8")
+    rc, rep, _ = _pre(proj, capsys, "--no-strict-face")
+    assert rep["kf_face_check"].get("unverified_by_design") == [manifest["shots"][0]["shot_id"]]

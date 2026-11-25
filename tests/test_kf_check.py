@@ -283,7 +283,8 @@ def test_lead_check_ignores_the_other_named_character_and_needs_a_face():
     only_bryce = KC.judge_kf(TWO, CHARS, [face(0.7, "CHAR_BRYCE")], lead="CHAR_ANDRE")
     assert only_bryce["items"]["lead"] == {"status": "NOT_RUN", "reasons": ["LEAD_NOT_VISIBLE"], "lead": "CHAR_ANDRE"}
     assert KC.judge_kf(ONE, CHARS, [], lead="CHAR_ANDRE")["items"]["lead"]["reasons"] == ["NO_FACES"]
-    assert "lead" not in KC.judge_kf({**ONE, "characters_present": ["CHAR_BRYCE"]}, CHARS, [face(0.5)], lead="CHAR_ANDRE")["items"]
+    # S2b: a shot that does not list the film lead is judged on its own lead (here Bryce), no longer skipped
+    assert KC.judge_kf({**ONE, "characters_present": ["CHAR_BRYCE"]}, CHARS, [face(0.5)], lead="CHAR_ANDRE")["items"]["lead"]["lead"] == "CHAR_BRYCE"
 
 
 def test_lead_character_is_explicit_else_most_frequent_human():

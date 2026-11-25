@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from studio_face.characters import (  # neutral module shared with the face gates: one definition of flag + gate files
-    GATE_LEGACY_KEYS, GATE_VIEW_KEYS, REF_PACK_FLAG, REF_PACK_GATE_SUFFIX, ref_pack_enabled, ref_pack_gate_files,
+    GATE_LEGACY_KEYS, GATE_VIEW_KEYS, REF_PACK_FLAG, REF_PACK_GATE_SUFFIX, ref_pack_enabled, ref_pack_gate_files, view_stem,
 )
 
 FLAG = REF_PACK_FLAG
@@ -85,7 +85,7 @@ def wardrobe_key(wardrobe: str) -> str:
 
 
 def _view_target(stem_dir: Path, anchor: Path, key: str) -> Path:
-    return Path(stem_dir) / f"{anchor.stem}__{key}.png"
+    return Path(stem_dir) / f"{view_stem(anchor.stem, key)}__{key}.png"
 
 
 def shots_of(manifest: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -301,9 +301,10 @@ def character_sync_keys(char: Dict[str, Any], anchors_dir: Path, ok: Ok = _is_fi
         p = _view_target(anchors_dir, anchor, key)
         if ok(p):
             out[key] = p.name
-    for p in sorted(Path(anchors_dir).glob(f"{anchor.stem}__wd_*.png")):
+    stem = view_stem(anchor.stem, "wd_")
+    for p in sorted(Path(anchors_dir).glob(f"{stem}__wd_*.png")):
         if ok(p):
-            out[p.stem[len(anchor.stem) + 2:]] = p.name
+            out[p.stem[len(stem) + 2:]] = p.name
     return out
 
 
