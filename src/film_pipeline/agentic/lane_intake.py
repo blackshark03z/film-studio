@@ -1001,12 +1001,29 @@ def _simulation_evidence(lane: Any, sidecars: list[Path]) -> str:
     return ""
 
 
+def _late_record(lane: Any) -> dict[str, Any] | None:
+    """The record a late reconcile cites: ``late_result`` (Muse ``recover-result``) or, for a run whose own result zip
+    was on disk but was misclassified (gpt1min receipt schema drift), the ``reclassified`` record of Muse
+    ``pool_runner reclassify`` that names that zip. ``chat_url_source`` says which one."""
+    if not isinstance(lane, dict):
+        return None
+    late = lane.get("late_result")
+    if isinstance(late, dict):
+        return late
+    rec = lane.get("reclassified")
+    if isinstance(rec, dict) and rec.get("result_zip"):
+        return {**rec, "chat_url_source": "reclassify"}
+    return None
+
+
 def _late_result_problem(lane: Any, batch_dir: Path) -> str:
-    """Why the lane result does not carry a usable late result (``""`` = it does): a ``late_result`` record with the
-    result zip name and sha256, the zip in the batch dir (not a symlink) and its bytes still hashing to that sha256."""
-    late = lane.get("late_result") if isinstance(lane, dict) else None
+    """Why the lane result does not carry a usable late result (``""`` = it does): a ``late_result`` (or a zip-citing
+    ``reclassified``) record with the result zip name and sha256, the zip in the batch dir (not a symlink) and its bytes
+    still hashing to that sha256."""
+    late = _late_record(lane)
     if not isinstance(late, dict):
-        return "lane_result.json has no late_result record (run Muse pool_runner recover-result first)"
+        return ("lane_result.json has no late_result record (run Muse pool_runner recover-result, or reclassify for a "
+                "result zip already on disk, first)")
     name, sha = late.get("result_zip"), late.get("result_zip_sha256")
     if not isinstance(name, str) or not name or Path(name).name != name or not isinstance(sha, str) \
             or not _SHA.match(sha):
@@ -1442,7 +1459,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         d.evidence["failed_receipt"] = {"request_id": slot["request_id"], "receipt_status": str(rec.get("status"))[:40],
                                         "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()}
         if ctx.reconcile_late:   # D27: cited by the audited RECONCILE_LATE_FAILED broker settle (post-commit, spent 0)
-            late = ctx.lane.get("late_result") if isinstance(ctx.lane, dict) else None
+            late = _late_record(ctx.lane)
             late = late if isinstance(late, dict) else {}
             d.reason = "RECEIPT_EXPLICIT_FAILURE_LATE"
             d.evidence["reconcile_late_failed"] = {
@@ -1495,7 +1512,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         d.evidence["reconcile"] = {"request_id": slot["request_id"], "sha256": sha,
                                    "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()}
     if ctx.reconcile_late:   # cited by the audited RECONCILE_LATE_RESULT broker settle (post-commit)
-        late = ctx.lane.get("late_result") if isinstance(ctx.lane, dict) else None
+        late = _late_record(ctx.lane)
         late = late if isinstance(late, dict) else {}
         d.reason = "RESULT_EXACT_EVIDENCE_LATE"
         d.evidence["reconcile_late"] = {
