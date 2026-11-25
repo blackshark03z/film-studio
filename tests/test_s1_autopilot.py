@@ -164,6 +164,8 @@ class World:
 
     def muse_cmd(self, argv):
         self.muse_calls.append(list(argv))
+        if argv[3] == "lane-design" and argv[5] == "plan":
+            return 0, json.dumps({"ok": True, "planned": []})
         if argv[3] == "lane-design":
             sid = argv[argv.index("--shot-id") + 1]
             code = self.promote_code.get(sid)
@@ -278,7 +280,11 @@ def test_identity_drift_restages_the_still_moving_the_old_one_aside_then_passes(
     corr = [w for x in W.sent for w in [x["wave"]] if w["kind"] == "stills"][1]["spec_args"]
     cf = Path(corr[corr.index("--corrections") + 1])
     assert "reference portrait" in json.loads(cf.read_text(encoding="utf-8"))["S1"]
-    assert len([c for c in W.muse_calls if c[3] == "lane-design"]) == 2
+    assert len([c for c in W.muse_calls if c[3] == "lane-design" and c[5] == "promote"]) == 2
+    # WP1 item 3: the re-keyed still was re-planned before its spec and promoted with --replace
+    assert [c[6:] for c in W.muse_calls if c[3] == "lane-design" and c[5] == "plan"] == [["--group", "plates"]]
+    promotes = [c for c in W.muse_calls if c[3] == "lane-design" and c[5] == "promote"]
+    assert "--replace" not in promotes[0] and promotes[1][-1] == "--replace"
     ap = (W.film / "_autopilot" / "r1" / "approvals.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(ap) == 2 and json.loads(ap[0])["signed"].startswith("agent:autopilot")
 
@@ -831,6 +837,15 @@ def test_max_rounds_stops_with_work_left(W):
     W.spec["max_rounds"] = 1
     out, code = W.go()
     assert out["code"] == "STOP_ROUNDS" and out["rounds"] == 1
+
+
+def test_max_rounds_counts_the_rounds_of_this_run_not_across_resumes(W):
+    # WP1 item 3 (AP1 redo raised max_rounds 10 -> 16 because rounds counted across resumes)
+    W.spec["max_rounds"] = 1
+    out, code = W.go()
+    assert out["code"] == "STOP_ROUNDS" and out["rounds"] == 1 and "by this run" in out["stop_reason"]
+    out2, code2 = W.go()   # the resumed run gets its own round and finishes the video
+    assert (code2, out2["code"]) == (0, "DONE") and out2["rounds"] == 2
 
 
 def test_a_run_round_crash_keeps_current_and_releases_the_lock(W):

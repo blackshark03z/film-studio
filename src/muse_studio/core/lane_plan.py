@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
@@ -342,10 +344,12 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def promote(project: Path, shot_id: str, take: Path) -> Dict[str, Any]:
+def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False) -> Dict[str, Any]:
     """Copy a reviewed lane take of design still ``shot_id`` to its design target. Same bytes already there:
-    ``ALREADY_PROMOTED``; different bytes: ``DESIGN_STILL_CONFLICT`` (a design image is never silently replaced; move
-    the old one away by hand if a redo is wanted). A turnaround also updates the bible's ``turnaround_images``."""
+    ``ALREADY_PROMOTED``; different bytes: ``DESIGN_STILL_CONFLICT`` (a design image is never silently replaced). With
+    ``replace`` (a deliberate re-key, agy S407) the old image is first archived (exclusive create) under
+    ``_archive/design_replaced/`` and the new one is written atomically: ``REPLACED`` with ``archived`` and
+    ``previous_sha256``. A turnaround also updates the bible's ``turnaround_images``."""
     project = Path(project)
     try:
         design = load_design_items(project)
@@ -366,6 +370,7 @@ def promote(project: Path, shot_id: str, take: Path) -> Dict[str, Any]:
     _relative(dest, project, f"{shot_id} target")  # a junction/symlink on the way must not lead outside the project
     # the id checks, the existence check, the write and the bible sync under one lock: never two promotions to one
     # target, never a promotion racing a design writer that turns the id into a manifest shot
+    extra: Dict[str, Any] = {}
     with film_ledger_lock(project):
         try:
             current = load_design_items(project).get(shot_id)
@@ -380,16 +385,46 @@ def promote(project: Path, shot_id: str, take: Path) -> Dict[str, Any]:
                 fh.write(data)
             status = "PROMOTED"
         except FileExistsError:
-            if _sha(dest.read_bytes()) != _sha(data):
-                raise LanePlanError("DESIGN_STILL_CONFLICT", f"{dest} exists with other bytes; not replaced") from None
-            status = "ALREADY_PROMOTED"
+            prev = dest.read_bytes()
+            if _sha(prev) == _sha(data):
+                status = "ALREADY_PROMOTED"
+            elif not replace:
+                raise LanePlanError("DESIGN_STILL_CONFLICT", f"{dest} exists with other bytes; not replaced "
+                                    "(promote --replace archives it and re-keys the still)") from None
+            else:
+                extra["archived"] = str(_archive_design(project, dest, prev))
+                extra["previous_sha256"] = _sha(prev)
+                tmp = dest.with_name(f".{dest.name}.{os.getpid()}.promote.tmp")
+                try:
+                    tmp.write_bytes(data)
+                    os.replace(tmp, dest)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink()
+                status = "REPLACED"
         if item["design_kind"] == "turnaround":  # nothing planned: the call only syncs and saves the bible
             bible_path = project / BIBLE_NAME
             bible = _read_json(bible_path, "BIBLE_INVALID")
             report: Dict[str, Any] = {"rejected": [], "turnarounds_generated": []}
             KeyframeComposer.save_character_turnarounds(bible_path, bible, project / "assets" / "anchors", [], [],
                                                         report)
-    return {"ok": True, "status": status, "shot_id": shot_id, "design_target": str(dest), "sha256": _sha(data)}
+    return {"ok": True, "status": status, "shot_id": shot_id, "design_target": str(dest), "sha256": _sha(data),
+            **extra}
+
+
+def _archive_design(project: Path, dest: Path, data: bytes) -> Path:
+    """Keep the design image a ``--replace`` promotion displaces: ``<project>/_archive/design_replaced/<stem>.<utc>.
+    <sha12><suffix>``, exclusive create (an archive is never overwritten). Returns the archive path."""
+    folder = project / "_archive" / "design_replaced"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    arc = folder / f"{dest.stem}.{stamp}.{_sha(data)[:12]}{dest.suffix}"
+    try:
+        with open(arc, "xb") as fh:   # same stamp + same bytes in one second is the only collision: refuse it
+            fh.write(data)
+    except FileExistsError:
+        raise LanePlanError("DESIGN_ARCHIVE_EXISTS", f"{arc} exists; promote --replace again") from None
+    return arc
 
 
 def main_json(action: str, project: Path, **kw: Any) -> Dict[str, Any]:
@@ -401,7 +436,7 @@ def main_json(action: str, project: Path, **kw: Any) -> Dict[str, Any]:
         if action == "spec":
             return spec(project, **kw)
         if action == "promote":
-            return promote(project, kw["shot_id"], kw["take"])
+            return promote(project, kw["shot_id"], kw["take"], replace=bool(kw.get("replace")))
         raise LanePlanError("USAGE", f"unknown action {action!r}")
     except LanePlanError as exc:
         return {"ok": False, "code": exc.code, "reason": exc.reason}

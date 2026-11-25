@@ -288,6 +288,45 @@ def test_promote_writes_once_and_never_replaces(tmp_path, proj):
     assert dest.read_bytes() == take.read_bytes()
 
 
+def test_promote_replace_archives_the_old_image_and_rekeys(tmp_path, proj):
+    # WP1 item 3 (agy S407): a deliberate re-key replaces the design image instead of DESIGN_STILL_CONFLICT
+    lp.plan(proj)
+    take = _image(tmp_path / "takes" / "andre.png", seed=1)
+    lp.promote(proj, "CHAR_ANDRE", take)
+    dest = proj / "assets" / "anchors" / "CHAR_ANDRE.png"
+    assert lp.promote(proj, "CHAR_ANDRE", take, replace=True)["status"] == "ALREADY_PROMOTED"   # same bytes: no-op
+    assert not (proj / "_archive").exists()
+    other = _image(tmp_path / "takes" / "andre2.png", seed=2)
+    out = lp.promote(proj, "CHAR_ANDRE", other, replace=True)
+    assert out["status"] == "REPLACED" and out["ok"] is True
+    assert dest.read_bytes() == other.read_bytes()
+    arc = Path(out["archived"])
+    assert arc.parent == proj / "_archive" / "design_replaced" and arc.read_bytes() == take.read_bytes()
+    assert out["previous_sha256"] == lp._sha(take.read_bytes()) and out["sha256"] == lp._sha(other.read_bytes())
+    assert not list(dest.parent.glob("*.promote.tmp"))
+    # without --replace the refusal names the way out
+    third = _image(tmp_path / "takes" / "andre3.png", seed=3)
+    with pytest.raises(lp.LanePlanError) as ei:
+        lp.promote(proj, "CHAR_ANDRE", third)
+    assert ei.value.code == "DESIGN_STILL_CONFLICT" and "--replace" in ei.value.reason
+    assert dest.read_bytes() == other.read_bytes()
+    assert lp.main_json("promote", proj, shot_id="CHAR_ANDRE", take=third, replace=True)["status"] == "REPLACED"
+    assert len(list((proj / "_archive" / "design_replaced").iterdir())) == 2
+
+
+def test_promote_replace_keeps_the_old_image_when_the_archive_refuses(tmp_path, proj, monkeypatch):
+    lp.plan(proj)
+    take = _image(tmp_path / "takes" / "andre.png", seed=1)
+    lp.promote(proj, "CHAR_ANDRE", take)
+    monkeypatch.setattr(lp.time, "strftime", lambda *a: "20261126T000000Z")
+    folder = proj / "_archive" / "design_replaced"
+    folder.mkdir(parents=True)
+    (folder / f"CHAR_ANDRE.20261126T000000Z.{lp._sha(take.read_bytes())[:12]}.png").write_bytes(b"x")
+    other = _image(tmp_path / "takes" / "andre2.png", seed=2)
+    assert _code(lp.promote, proj, "CHAR_ANDRE", other, replace=True) == "DESIGN_ARCHIVE_EXISTS"
+    assert (proj / "assets" / "anchors" / "CHAR_ANDRE.png").read_bytes() == take.read_bytes()
+
+
 def test_promote_refusals(tmp_path, proj):
     lp.plan(proj)
     assert _code(lp.promote, proj, "S001", tmp_path / "x.png") == "DESIGN_STILL_UNKNOWN"
@@ -533,3 +572,17 @@ def test_cli_lane_design_spec_corrections(tmp_path, proj):
             path.write_text(body, encoding="utf-8")
         rc, out = run(*base, "--corrections", str(path))
         assert rc == 1 and out["code"] == "USAGE"
+
+
+def test_cli_lane_design_promote_replace_flag(tmp_path, proj, monkeypatch, capsys):
+    from muse_studio import cli
+    lp.plan(proj)
+    take = _image(tmp_path / "takes" / "andre.png", seed=1)
+    other = _image(tmp_path / "takes" / "andre2.png", seed=2)
+    args = ["lane-design", str(proj), "promote", "--shot-id", "CHAR_ANDRE", "--take"]
+    assert cli.main(args + [str(take)]) == 0
+    capsys.readouterr()
+    assert cli.main(args + [str(other)]) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "DESIGN_STILL_CONFLICT"
+    assert cli.main(args + [str(other), "--replace"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "REPLACED"

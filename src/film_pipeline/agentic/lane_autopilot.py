@@ -528,8 +528,9 @@ class Ctx:
 
     def _promote(self, ident: str, krow: Mapping[str, Any]) -> None:
         it, path = self.stills[ident], str(krow.get("path") or "")
+        # a re-keyed still (requeue / restage) replaces its design image: the old one is archived, not a conflict
         rc, out = self.muse_cmd([self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "promote",
-                                 "--shot-id", ident, "--take", path])
+                                 "--shot-id", ident, "--take", path] + (["--replace"] if it.get("redo") else []))
         res = _json_out(out)
         code = str(res.get("code") or "")
         if code == "TAKE_REJECTED":
@@ -815,6 +816,37 @@ class Ctx:
         finally:
             self._defer = d
 
+    def _replan(self, ids: Sequence[str]) -> None:
+        """Re-record the planner's current form of re-keyed stills (their targets were just moved aside) before the
+        spec reads ``design_stills.json``: after a restage / recompile the recorded prompt is stale and the spec would
+        refuse DESIGN_STALE, losing a round (AP1 redo). Only the groups of ``ids``; a refusal is logged and left to the
+        spec (same outcome as before)."""
+        if not ids:
+            return
+        try:
+            from muse_studio.core.design_stills import load_design_items
+            design = load_design_items(self.muse)
+        except Exception as exc:   # noqa: BLE001 - the spec reports the unreadable design file itself
+            self._jsonl("replan.jsonl", {"at": self.iso(), "ids": list(ids), "error": f"{type(exc).__name__}: {exc}"[:300]})
+            return
+        groups: List[str] = []
+        for i in ids:
+            kind = str((design.get(i) or {}).get("design_kind") or "")
+            g = {"anchor": "anchors", "turnaround": "turnarounds"}.get(kind) or (
+                ("scenes" if i.startswith("KF_") else "plates") if kind == "plate" else "")
+            if g and g not in groups:
+                groups.append(g)
+        if not groups:
+            return
+        argv = [self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "plan"]
+        for g in groups:
+            argv += ["--group", g]
+        rc, out = self.muse_cmd(argv)
+        res = _json_out(out)
+        self._jsonl("replan.jsonl", {"at": self.iso(), "round": self.st["round"], "ids": list(ids), "groups": groups,
+                                     "rc": rc, "ok": res.get("ok") is True, "code": res.get("code") or "",
+                                     "reason": str(res.get("reason") or "")[:300]})
+
     def _variant_ok(self, sid: str) -> bool:
         gen = self.manifest_shot(sid).get("generability")
         level = str((gen.get("level") if isinstance(gen, Mapping) else gen) or "").upper()
@@ -868,6 +900,7 @@ class Ctx:
         rdir.mkdir(parents=True, exist_ok=True)
         for i in stills:
             self._move_aside(i)
+        self._replan([i for i in stills if self.stills[i].get("redo")])
         seq = dict(st["seq"])
         waves: List[Dict[str, Any]] = []
         metas: Dict[str, Dict[str, Any]] = {}
@@ -1447,7 +1480,7 @@ class Ctx:
             it = self.video[s]
             if it.get("done_no_ev"):   # F2: a resend could double a take whose result is still unknown
                 self.set_status("video", s, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
-            elif st["final_loops"] < 1 and st["round"] < self.cfg["max_rounds"] and it["attempts"] < self.max_attempts:
+            elif st["final_loops"] < 1 and self._rounds_used() < self.cfg["max_rounds"] and it["attempts"] < self.max_attempts:
                 it.update(status="PENDING", reason="FINAL_AUDIT_REJECT", rejected=True)
                 again = True
             else:
@@ -1474,9 +1507,15 @@ class Ctx:
         self._manifest = None   # later checks read the manifest as it is then, as before
         return out
 
+    def _rounds_used(self) -> int:
+        """Rounds started by THIS run (max_rounds is per run, not across resumes: AP1 redo had to raise it 10 -> 16).
+        A round in flight at resume was started by the earlier run and is not counted again."""
+        return self.st["round"] - int(getattr(self, "_round_start", 0))   # not run(): every round counts (as before)
+
     def run(self) -> None:
         st, cfg = self.st, self.cfg
         st["stop"] = ""
+        self._round_start = st["round"] + (1 if st["current"] else 0)
         why = _runtime_mismatch(self.py)
         if why:   # before any child CLI (re-intake, promote, qc-audit) runs on the wrong interpreter
             self.stop("STOP_RUNTIME_MISMATCH", why)
@@ -1516,8 +1555,9 @@ class Ctx:
                 if self.final_audit():
                     continue
                 return
-            if st["round"] >= cfg["max_rounds"]:
-                self.stop("STOP_ROUNDS", f"max_rounds {cfg['max_rounds']} used")
+            if self._rounds_used() >= cfg["max_rounds"]:
+                self.stop("STOP_ROUNDS", f"max_rounds {cfg['max_rounds']} used by this run "
+                          f"(rounds {self._round_start}-{st['round'] - 1})")
                 return
             if st["breaker"]["open"]:
                 b = st["breaker"]
@@ -1846,12 +1886,14 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
                 it.update(status="PENDING", redo=True, correction="", reason=why, pending=[], attempts=attempts,
                           take_index=max([int(it.get("take_index") or 0)] + made) + 1)
                 done.append({"id": i, "kind": "still", "take_index": it["take_index"], "attempts": attempts,
-                             "design_changed": changed[i]})
+                             "design_changed": changed[i], "fingerprint_recorded": bool(it.get("sent_fingerprint")),
+                             "replan": "at the next stills build (target moved aside, lane-design plan)"})
             else:
                 was = it["status"]
                 it.pop("drift_resent", None)
                 it.update(status="PENDING", reason=why, pending=[], attempts=attempts)
-                done.append({"id": i, "kind": "video", "was": was, "attempts": attempts, "design_changed": changed[i]})
+                done.append({"id": i, "kind": "video", "was": was, "attempts": attempts, "design_changed": changed[i],
+                             "fingerprint_recorded": bool(it.get("sent_fingerprint"))})
         return done
 
     return _stopped_edit(spec_path, ids, "requeue", edit, pid_alive=pid_alive, clock=clock)
@@ -1918,6 +1960,7 @@ def approve(spec_path: Any, pairs: Sequence[str], why: str, *, signed: str = AGE
             still = i in st["stills"]
             clip = p if still else _batch_clip(muse, i, p)
             argv = ([py, "-m", "muse_studio.cli", "lane-design", muse, "promote", "--shot-id", i, "--take", str(p)]
+                    + (["--replace"] if st["stills"][i].get("redo") else [])
                     if still else [py, "-m", "muse_studio.cli", "promote-take", muse, i, str(clip), "--allow-qc-reject",
                                    "--why", why])
             rc, out = run(argv)
