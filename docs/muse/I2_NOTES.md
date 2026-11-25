@@ -221,4 +221,38 @@ inspect. It is **never custody evidence**.
   tests only add to that. §2.3 is read with this correction.
 
 ## 4. Implementation, test output and diff review
-(pending)
+
+### 4.1 Commits (branch `claude/admiring-greider-8c882a`)
+| Commit | What |
+|---|---|
+| `d5f71152` | A, custody: `muse_rpc.find_batch_session` (read-only `sessions.list` + `chat.history`), `_capture_session_id` into the dispatch receipt, `note_session_id` in the lane ledger flush. Informational only; intake ignores it (parity tests). |
+| `b25ae278` | B, download fallback: `muse_rpc.read_sandbox_file` (`fs.raw`, Blob parked under a random key, 512 KiB slices, size check), `result_file_entry`, `_rpc_fallback_download` hooked only where the Download button is missing. Kill switch `MUSE_RPC_DOWNLOAD_FALLBACK=0`. |
+| `8317ddc8` | C, round-1 fix: every failed proof re-checks the page for a challenge (BlockedException); CRC-broken zip tests; a malformed `submitted_epoch` keeps the original typed error. |
+| `fb65a8bf` | D, round-2 fix: a halt raised while the proof fails runs the caller's halt gate (HaltedException); the signed-URL scan also covers `_rpc_fallback_attempt`. |
+
+### 4.2 Tests
+Command (worktree has no .venv):
+```
+TMP=D:/film-work/_pytest_tmp TEMP=D:/film-work/_pytest_tmp PYTHONPATH="$PWD/src:$PWD/tests" \
+D:/FilmStudio/.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider \
+  src/muse_studio/tests/{test_i2_rpc_download,test_i2_session_id,test_review6_fixes,test_review7_fixes,test_review9_fixes,test_r15b_fixes,test_late_result_recovery,test_late_result_discovery,test_round_a_lane_muse,test_lane_broker_gate}.py \
+  tests/{test_i2_intake_parity,test_s2_lite_intake,test_round_a_ledger}.py
+```
+- HEAD `fb65a8bf`: `630 passed, 2 skipped in 381.34s` (log `D:/film-work/_pytest_tmp/i2_d.log`).
+- New tests: `test_i2_session_id.py` 30, `tests/test_i2_intake_parity.py` 5, `test_i2_rpc_download.py` 48.
+- Each review fix was shown to fail without it: round 1 (3 failed → pass), round 2 (2 failed → 48 passed).
+
+### 4.3 Codex diff review (gpt-6.1-sol, read-only, scope = muse_rpc, the fallback, the capture/ledger, the I2 tests)
+- Round 1 on `b25ae278` (`review_i2_diff1_out.md`): **High**, a challenge in the identity phase was swallowed into
+  GenerationFailedException; **Medium**, the broken-zip test never reached `testzip()`. Both fixed in `8317ddc8`.
+- Round 2 on `8317ddc8` (`review_i2_diff2_out.md`): both round-1 fixes verified. **High**, a halt raised while the
+  proof fails surfaced as GenerationFailedException; **Medium**, the signed-URL test skipped `_rpc_fallback_attempt`.
+  Both fixed in `fb65a8bf`.
+- Round 3 on `fb65a8bf` (`review_i2_diff3_out.md`): **NO HIGH**, no new findings; both round-2 fixes verified.
+
+### 4.4 GAPS
+- B14 full lanes→intake parity and the runtime drills must run at merge on a new runtime tag (pre-review Medium).
+- The 120 s capture slack against Muse's session creation time is not measured on a live send.
+- `chat.history limit 50` is not verified for long sessions (a result past event 50 → the fallback refuses, the old
+  error stands).
+- No live Muse run of the fallback: a missing Download button was not reproduced in this wave.
