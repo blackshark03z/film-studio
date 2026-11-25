@@ -113,6 +113,23 @@ def test_staged_cutaways_stay_short_in_long_mode():
     assert cut and all(s["duration_s"] == 5.0 for s in cut)
 
 
+@pytest.mark.parametrize("extra", [
+    {"shot_role": "insert"}, {"shot_role": "reaction"}, {"shot_role": "cutaway"},
+    {"framing": "Insert - the boarding pass"}, {"framing": "Extreme Close-Up"}, {"framing": "Close-Up"},
+    {"staging": {"kind": "state_insert"}},
+])
+def test_author_inserts_reactions_and_close_ups_stay_short_in_long_mode(extra):
+    shot = _by_id(_compile([_beat(1, target_trim_duration_s=2.5, **extra)], long_shots=True))["S1"]
+    assert (shot["duration_s"], shot["target_trim_duration_s"]) == (5.0, 2.5)
+
+
+def test_medium_and_wide_silent_beats_still_take_the_long_default():
+    beats = [_beat(1, framing="Medium Shot"), _beat(2, framing="Wide Shot", shot_role="establishing"),
+             _beat(3, framing="Medium Close-Up", target_trim_duration_s=3.0)]
+    d = _durations(_compile(beats, long_shots=True))
+    assert d == {"S1": (10.0, 8.0), "S2": (10.0, 8.0), "S3": (10.0, 8.0)}
+
+
 @pytest.mark.parametrize("beat, bad", [
     ({"duration_s": 7}, "duration_s"), ({"target_trim_duration_s": 9.9}, "target_trim_duration_s"),
     ({"target_trim_duration_s": 2.0}, "target_trim_duration_s"),
@@ -174,13 +191,30 @@ def test_trim_fallback_follows_clip_length_and_audio_mode():
     assert f({"target_trim_duration_s": 6.0, "audio_mode": "SILENT_ACTION"}, 10.0) == 6.0
 
 
-def test_min_duration_follows_the_trim_target():
+def test_min_duration_follows_the_trim_target_of_a_long_silent_clip():
     m = FilmQCEngine.min_duration_for_shot
-    assert m({"duration_s": 5.0, "target_trim_duration_s": 3.5}) == 2.5   # legacy
-    assert m({"duration_s": 10.0}) == 3.0 and m({"duration_s": 10.0, "target_trim_duration_s": None}) == 3.0
-    assert m({"duration_s": 10.0, "target_trim_duration_s": 7.5}) == 4.5
-    assert m({"duration_s": 10.0, "target_trim_duration_s": 8.0}) == 4.8
-    assert m({"duration_s": 10.0, "target_trim_duration_s": 9.5}) == 5.0  # capped
+    sil = {"audio_mode": "SILENT_ACTION"}
+    assert m({**sil, "duration_s": 5.0, "target_trim_duration_s": 3.5}) == 2.5   # legacy
+    assert m({**sil, "duration_s": 10.0, "target_trim_duration_s": 7.5}) == 4.5
+    assert m({**sil, "duration_s": 10.0, "target_trim_duration_s": 8.0}) == 4.8
+    assert m({**sil, "duration_s": 10.0, "target_trim_duration_s": 9.5}) == 5.0  # capped
+    assert m({**sil, "duration_s": 10.0, "target_trim_duration_s": 4.0}) == 3.0  # short trim: no raise
+
+
+def test_min_duration_is_unchanged_for_dialogue_narrated_and_legacy_silent_shots():
+    """Flag off: the values the QC always used (2.5 s for a <=5.5 s shot, 3.0 s otherwise)."""
+    m = FilmQCEngine.min_duration_for_shot
+    assert m({"audio_mode": "NATIVE_DIALOGUE", "duration_s": 10.0}) == 3.0
+    assert m({"audio_mode": "NATIVE_DIALOGUE", "duration_s": 10.0, "target_trim_duration_s": None}) == 3.0
+    assert m({"audio_mode": "HYBRID_VO", "duration_s": 10.0, "target_trim_duration_s": 7.5}) == 3.0
+    assert m({"audio_mode": "SILENT_ACTION", "duration_s": 5.0, "target_trim_duration_s": 3.5}) == 2.5
+    # and straight from the compiler: a flag-off hybrid_narrated project
+    manifest = ScreenplayCompiler.compile_shots(
+        _bible(), [_beat(1, narration="Todd waited."), _beat(2), _beat(3, dialogue="Hi.", speaker="Todd")],
+        strict_bible=False, audio_mode="hybrid_narrated")
+    assert {s["audio_mode"] for s in manifest["shots"]} >= {"HYBRID_VO", "SILENT_ACTION", "NATIVE_DIALOGUE"}
+    got = {s["audio_mode"]: FilmQCEngine.min_duration_for_shot(s) for s in manifest["shots"]}
+    assert got == {"HYBRID_VO": 3.0, "SILENT_ACTION": 2.5, "NATIVE_DIALOGUE": 3.0}
 
 
 def test_engine_trims_a_long_silent_clip_to_8s_without_an_authored_trim(tmp_path):

@@ -62,11 +62,15 @@ run the gate with `needed_s = 8` and compare the per-shot REJECT rate to the 5 s
 | | shots | silent | avg silent trim | silent screen time | clips |
 |---|---|---|---|---|---|
 | `long_shots` off | 243 | 106 | 4.18 s | 443 s | 106 x 5 s + 137 x 10 s |
-| `long_shots` on | 243 | 106 | 8.0 s | 848 s | 243 x 10 s |
+| `long_shots` on | 243 | 106 | 7.46 s | 791 s | 14 x 5 s + 229 x 10 s |
 
-The compiler maps beats to shots 1:1, so the shot count stays at the beat count (243, not ~160). Reaching ~160 shots
-(one clip per subtitle cue, as in the published film) needs fewer beats upstream: P0 has 137 dialogue beats against 94
-dialogue cues, and 106 silent beats of median 19.5 s source span. That is a beat-planning change (ingest / preprod
-chunker), not part of the compile flag. Note: every P0 silent beat carries a legacy `target_trim_duration_s` of 2-5 s,
-so under `long_shots` a bare trim below 6.5 s is read as that default and replaced by 8.0 s; use `duration_s: 5` on a
-beat to keep it short.
+Under `long_shots`, silent beats that are inserts, reactions, cutaways or close-ups (`shot_role`, "Insert"/close-up
+framing, `kf_staging.is_insert_item`) stay 5 s: 14 of the 106 in P0.
+
+**The shot count does not fall (243, not ~160).** The compiler maps beats to shots 1:1. Reaching ~160 shots (one clip
+per subtitle cue, as in the published film) needs beat merging at ingest / in the preprod chunker: P0 has 137 dialogue
+beats against 94 dialogue cues, and 106 silent beats with a median source span of 19.5 s. That is a separate follow-up,
+not part of this branch.
+
+Note: every P0 silent beat carries a legacy `target_trim_duration_s` of 2-5 s, so under `long_shots` a bare trim below
+6.5 s is read as that default and replaced by 8.0 s; use `duration_s: 5` on a beat to keep it short.

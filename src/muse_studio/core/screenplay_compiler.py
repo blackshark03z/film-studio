@@ -856,10 +856,16 @@ class ScreenplayCompiler:
                     voiceover_text = narration
                 else:
                     # native_drama: legacy 5 s clip -> 3.5 s trim; `long_shots` = 10 s clip -> 8 s trim (silent_clip_plan).
-                    # Staged cutaways, inserts and source actions are short by design and never take the long default.
+                    # Staged cutaways, inserts, reactions, close-ups and source actions are short by design and never take
+                    # the long default.
                     shot_duration_s, target_trim_s = cls.silent_clip_plan(
                         b, long_shots,
-                        short_only=bool(cutaway_type or state_insert or source_action or listener_reaction),
+                        short_only=bool(
+                            cutaway_type or state_insert or source_action or listener_reaction
+                            or kf_staging.is_insert_item(b)
+                            or str(b.get("shot_role") or "").strip().lower() in ("insert", "reaction", "cutaway")
+                            or kf_staging.framing_tier(b.get("framing")) == "close"
+                        ),
                     )
                     if source_action:
                         target_trim_s = shot_duration_s
