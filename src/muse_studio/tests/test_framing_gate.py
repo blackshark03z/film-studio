@@ -1,10 +1,12 @@
 """T2 framing gate: lead framings the face gate cannot verify are settled from the beat TEXT before any still.
 
 Owner 2026-11-25: never push shots to MCU/CU; only face-needed shots (dialogue single, emotion) are restaged (camera
-only, at most Medium Shot); wides, back/OTS shots and inserts keep their framing and get lead_face_required: false.
+only, the shot size is never changed); wides, back/OTS shots and inserts keep their framing and get
+lead_face_required: false.
 Review 2026-11-25 (H1-H3, M1-M3, L1): compiler/staging shots are never findings; beats with a bound still are frozen;
 a bible without ``face_gate`` is legacy (WARN) until the first apply before stills; not-required lead shots run the face
-gate advisory; this gate's own marks are re-assessed; a wide is restaged only for a dialogue single or a declared true.
+gate advisory; this gate's own marks are re-assessed. Codex re-review (T2b H2): the gate never tightens a wide, not even
+for a dialogue single (size kept, advice for T5; a declared true on a wide is UNRESOLVED).
 Everything runs under tmp_path; no face model, no provider."""
 from __future__ import annotations
 
@@ -19,7 +21,6 @@ import pytest
 from muse_studio import cli
 from muse_studio.core import framing_gate as fg
 from muse_studio.core import kf_face_check as K
-from muse_studio.core import kf_staging
 from muse_studio.core import lane_plan as lp
 from muse_studio.tests.test_parallel_pool_nx6 import _make_clean_16_9_png
 
@@ -70,7 +71,7 @@ def _a(bid):
 # ------------------------------------------------------------------------------------------------- per-shot rules
 @pytest.mark.parametrize("bid,verdict,cls", [
     ("B01", fg.NOT_REQUIRED, fg.C_WIDE),
-    ("B02", fg.RESTAGE, fg.C_WIDE),
+    ("B02", fg.NOT_REQUIRED, fg.C_WIDE),          # T2b H2: a wide dialogue single keeps its size
     ("B03", fg.NOT_REQUIRED, fg.C_WIDE),          # M3: an emotion read on a wide is not restaged
     ("B04", fg.NOT_REQUIRED, fg.C_INSERT),
     ("B05", fg.NOT_REQUIRED, fg.C_BACK),
@@ -90,15 +91,15 @@ def test_lead_is_the_bible_role_lead():
     assert fg._lead_of(BEATS, BIBLE)[0] == LEAD
 
 
-def test_restage_is_camera_only_and_never_tighter_than_a_medium_shot():
-    assert _a("B02")["patch"] == {"framing": "Medium Shot"} and "dialogue single" in _a("B02")["face_needed"]
+def test_restage_is_camera_only_and_never_changes_the_shot_size():
     b09 = _a("B09")["patch"]
     assert set(b09) == {"camera_angle"} and fg.FACE_READABLE in b09["camera_angle"] and "Andre" in b09["camera_angle"]
-    for bid in ("B02", "B09"):
-        f = _a(bid)["patch"].get("framing")
-        assert f is None or kf_staging.framing_tier(f) not in ("mcu", "close")
+    assert all("framing" not in _a(b["beat_id"])["patch"] for b in BEATS)
     # not-required verdicts carry no patch: the shot-size mix of the scene is kept
-    assert all(_a(b)["patch"] == {} for b in ("B01", "B03", "B04", "B05", "B06", "B10"))
+    assert all(_a(b)["patch"] == {} for b in ("B01", "B02", "B03", "B04", "B05", "B06", "B10"))
+    b02 = _a("B02")                                     # the face-needed wide: size kept, advice left for T5
+    assert "dialogue single" in b02["face_needed"] and b02["advice"] == fg.ADVICE_WIDE
+    assert "advice" not in _a("B01")
 
 
 def test_declared_flags_win():
@@ -109,17 +110,17 @@ def test_declared_flags_win():
                              lead_face_required=True), lead, chars)
     assert insist["verdict"] == fg.UNRESOLVED
     wide_needed = fg.assess(_beat("X", "Wide Shot", lead_face_required=True), lead, chars)
-    assert wide_needed["verdict"] == fg.RESTAGE and wide_needed["patch"] == {"framing": "Medium Shot"}
+    assert wide_needed["verdict"] == fg.UNRESOLVED and wide_needed["patch"] == {}   # never tightened
 
 
 def test_check_is_hard_under_strict_and_warn_when_opted_out():
     found, summary = fg.check(BEATS, BIBLE)
     codes = {f["beat_id"]: (f["class"], f["severity"]) for f in found}
-    assert codes == {"B01": ("FRAMING_GATE_MARK", "HARD"), "B02": ("FRAMING_GATE_RESTAGE", "HARD"),
+    assert codes == {"B01": ("FRAMING_GATE_MARK", "HARD"), "B02": ("FRAMING_GATE_MARK", "HARD"),
                      "B03": ("FRAMING_GATE_MARK", "HARD"), "B04": ("FRAMING_GATE_MARK", "HARD"),
                      "B05": ("FRAMING_GATE_MARK", "HARD"), "B06": ("FRAMING_GATE_MARK", "HARD"),
                      "B09": ("FRAMING_GATE_RESTAGE", "HARD"), "B10": ("FRAMING_GATE_MARK", "HARD")}
-    assert summary["counts"] == {"NOT_REQUIRED": 6, "RESTAGE": 2, "NOT_LEAD": 1, "OK": 1}
+    assert summary["counts"] == {"NOT_REQUIRED": 7, "RESTAGE": 1, "NOT_LEAD": 1, "OK": 1}
     assert all(f["severity"] == "WARN" for f in fg.check(BEATS, BIBLE, strict=False)[0])
 
 
@@ -144,8 +145,8 @@ def _project(tmp_path: Path, beats=BEATS, bible=BIBLE, wrap=False) -> Path:
 def test_apply_project_restages_marks_keeps_the_rest_and_is_idempotent(tmp_path):
     proj = _project(tmp_path, wrap=True)
     rep = fg.apply_project(proj)
-    assert rep["written"] and sorted(r["id"] for r in rep["restaged"]) == ["B02", "B09"]
-    assert sorted(r["id"] for r in rep["marked"]) == ["B01", "B03", "B04", "B05", "B06", "B10"]
+    assert rep["written"] and sorted(r["id"] for r in rep["restaged"]) == ["B09"]
+    assert sorted(r["id"] for r in rep["marked"]) == ["B01", "B02", "B03", "B04", "B05", "B06", "B10"]
     assert rep["strict_face"] == "enabled" and rep["frozen"] == []      # H3: legacy film opted in before any still
     bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
     assert bible["face_gate"]["strict"] is True and bible["characters"] == BIBLE["characters"]
@@ -153,10 +154,10 @@ def test_apply_project_restages_marks_keeps_the_rest_and_is_idempotent(tmp_path)
     assert data["meta"] == {"keep": 1}                                   # container shape kept
     by = {b["beat_id"]: b for b in data["beats"]}
     orig = {b["beat_id"]: b for b in BEATS}
-    for bid in ("B01", "B03", "B04", "B05", "B06", "B10"):              # framing kept, flag set
+    for bid in ("B01", "B02", "B03", "B04", "B05", "B06", "B10"):        # framing kept, flag set
         assert by[bid]["lead_face_required"] is False and by[bid]["framing"] == orig[bid]["framing"]
         assert by[bid]["framing_gate"]["action"] == "NOT_REQUIRED"
-    assert by["B02"]["framing"] == "Medium Shot" and by["B02"]["framing_gate"]["from"] == {"framing": "Wide Shot"}
+    assert by["B02"]["framing_gate"]["advice"] == fg.ADVICE_WIDE and "dialogue" in by["B02"]["framing_gate"]["face_needed"]
     assert fg.FACE_READABLE in by["B09"]["camera_angle"] and by["B09"]["framing"] == "Medium Shot"
     for bid, b in by.items():                                            # the story text is never touched
         for k in ("action_summary", "opening_state", "dialogue", "speaker", "characters_present"):
@@ -224,7 +225,7 @@ def test_preflight_legacy_film_warns_strict_blocks_and_apply_opts_in(tmp_path, c
     assert _fg_errors(rep) == [] and rep["framing_gate"]["counts"].get("RESTAGE", 0) == 0
     shots = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))["shots"]
     frames = {s["beat_id"]: s.get("framing") for s in shots}
-    assert frames["B01"] == "Wide Shot" and frames["B03"] == "Wide Shot" and frames["B02"] == "Medium Shot"
+    assert frames == {"B01": "Wide Shot", "B02": "Wide Shot", "B03": "Wide Shot"}   # T2b H2: no wide tightened
 
 
 def test_preflight_opt_out_reports_only(tmp_path, capsys):
@@ -323,7 +324,7 @@ def test_shot_without_an_authored_beat_is_only_a_warn():
 # ------------------------------------------------------------------------------------- H2: beats with a bound still
 def _bound(tmp_path: Path, bible=STRICT) -> Path:
     beats = [_beat("B01", "Wide Shot"), _beat("B02", "Wide Shot", speaker=LEAD, dialogue="We hold the line."),
-             _beat("B03", "Wide Shot", speaker=LEAD, dialogue="Again.")]
+             _beat("B03", opening_state="Andre stands with his back to the camera.", speaker=LEAD, dialogue="Again.")]
     proj = _project(tmp_path, beats=beats, bible=bible)
     shots = [{**b, "shot_id": f"S{i}", "keyframe_key": f"farm__wide__andre__{i}"} for i, b in enumerate(beats, 1)]
     (proj / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
@@ -347,7 +348,7 @@ def test_bound_stills_freeze_their_beats_in_check_and_apply(tmp_path):
     assert sorted(r["id"] for r in rep["frozen"]) == ["B01", "B02"] and [r["id"] for r in rep["restaged"]] == ["B03"]
     by = {b["beat_id"]: b for b in json.loads((proj / "beats.json").read_text(encoding="utf-8"))}
     assert by["B01"] == beats[0] and by["B02"] == beats[1]              # a bound still keeps its beat untouched
-    assert by["B03"]["framing"] == "Medium Shot"
+    assert fg.FACE_READABLE in by["B03"]["camera_angle"] and by["B03"]["framing"] == beats[2]["framing"]
 
 
 def test_stills_without_a_manifest_freeze_every_beat_and_keep_a_legacy_film_legacy(tmp_path):
@@ -376,7 +377,8 @@ def _machine(beat):
 def test_machine_mark_is_reassessed_stale_dropped_and_restage_clears_it():
     lead, chars = fg._lead_of(BEATS, BIBLE)
     stale = _machine(_beat("B01", "Medium Shot"))                        # framing changed by hand: face framed now
-    needs = _machine(_beat("B02", "Wide Shot", speaker=LEAD, dialogue="We hold the line."))
+    needs = _machine(_beat("B02", opening_state="Andre stands with his back to the camera.", speaker=LEAD,
+                           dialogue="We hold the line."))
     still = _machine(_beat("B03", "Wide Shot"))
     author = _beat("B04", "Wide Shot", speaker=LEAD, dialogue="Hi.", lead_face_required=False)   # declared: wins
     assert fg.machine_marked(stale) and not fg.machine_marked(author)
@@ -390,17 +392,19 @@ def test_machine_mark_is_reassessed_stale_dropped_and_restage_clears_it():
     by = {b["beat_id"]: b for b in new}
     assert [r["id"] for r in rep["unmarked"]] == ["B01"] and [r["id"] for r in rep["restaged"]] == ["B02"]
     assert "lead_face_required" not in by["B01"] and "framing_gate" not in by["B01"]
-    assert "lead_face_required" not in by["B02"] and by["B02"]["framing"] == "Medium Shot"
+    assert "lead_face_required" not in by["B02"] and fg.FACE_READABLE in by["B02"]["camera_angle"]
     assert by["B03"] == still and by["B04"] == author
     assert fg.apply(new, BIBLE)[1]["changed"] is False
 
 
 # --------------------------------------------------------------------------------- M3: wides keep their framing
-def test_wide_is_restaged_only_for_a_dialogue_single_or_a_declared_true():
+def test_wide_keeps_its_size_even_when_the_beat_needs_the_face():
     lead, chars = fg._lead_of(BEATS, BIBLE)
     emo = _beat("X", "Wide Shot", action_summary="Andre reads the letter; his eyes well up.")
-    assert fg.assess(emo, lead, chars)["verdict"] == fg.NOT_REQUIRED
-    assert fg.assess({**emo, "lead_face_required": True}, lead, chars)["patch"] == {"framing": "Medium Shot"}
+    a = fg.assess(emo, lead, chars)
+    assert a["verdict"] == fg.NOT_REQUIRED and a["patch"] == {} and a["advice"] == fg.ADVICE_WIDE
+    insist = fg.assess({**emo, "lead_face_required": True}, lead, chars)
+    assert insist["verdict"] == fg.UNRESOLVED and insist["patch"] == {}
     med = _beat("Y", "Medium Shot", opening_state="Andre stands with his back to the camera.",
                 action_summary="Andre reads the letter; his eyes well up.")
     assert fg.assess(med, lead, chars)["verdict"] == fg.RESTAGE          # a non-wide emotion beat is still restaged
@@ -493,6 +497,30 @@ def test_judge_take_advisory_lead():
     assert fi.judge_take({LEAD: _track(0.2)}, lead=LEAD, heights={LEAD: _heights(0.06)})["status"] == fi.REJECT
 
 
+def test_advisory_lead_large_face_window_is_judged_on_its_own():
+    """Codex re-review T2b H1: 6 s take, 8 samples of a 6 % face then 4 samples of a 30 % face, similarity 0.20
+    throughout. The median over all drifting samples (6 %) must not hide the sustained large wrong face."""
+    from studio_face import face_identity as fi
+    sims = _track(0.2, n=12)
+    hs = [[i * 0.5, 0.06 if i < 8 else 0.30] for i in range(12)]
+    res = fi.judge_take({LEAD: sims, OTHER: _track(0.8, n=12)}, lead=LEAD, heights={LEAD: hs}, advisory=[LEAD])
+    lead = res["characters"][LEAD]
+    assert res["status"] == fi.REJECT and res["reject_characters"] == [LEAD]
+    assert lead["advisory_reject"] == "LARGE_FACE_OFF_IDENTITY" and lead["large_face_run_s"] == 4.0
+    assert lead["large_face_run_hr"] == 0.3
+    assert fi.rejudge(res, needed_s=None)["status"] == fi.REJECT        # the stored result re-judges the same
+    # the large window outside the used window (trim-out at 4 s) is not judged: advisory again, the other passes
+    assert fi.rejudge(res, needed_s=4.0)["status"] == fi.PASS
+    # one large frame, or large frames split by a no-face gap, is not a sustained run
+    one = [[i * 0.5, 0.06 if i < 11 else 0.30] for i in range(12)]
+    assert fi.judge_take({LEAD: sims, OTHER: _track(0.8, n=12)}, lead=LEAD, heights={LEAD: one},
+                         advisory=[LEAD])["status"] == fi.PASS
+    gap = [(t, None if i == 9 else a, k) for i, (t, a, k) in enumerate(sims[:11])]
+    hs_gap = [[i * 0.5, 0.06 if i < 8 else 0.30] for i in range(11)]
+    assert fi.judge_take({LEAD: gap, OTHER: _track(0.8, n=11)}, lead=LEAD, heights={LEAD: hs_gap},
+                         advisory=[LEAD])["status"] == fi.PASS
+
+
 def test_take_face_context_keeps_the_lead_advisory_when_not_required(tmp_path):
     from studio_face import face_identity as fi
     proj = _project(tmp_path)
@@ -526,3 +554,19 @@ def test_strict_face_resolution():
     assert fg.strict_face({"face_gate": {"strict": False}}) is False
     assert fg.strict_face({"face_gate": {"strict": False}}, True) is True
     assert fg.strict_face({}, True) is True and fg.strict_face({"face_gate": {"strict": True}}, False) is False
+
+
+# ------------------------------------------------- Codex re-review T2b H2: a wide dialogue single is never tightened
+@pytest.mark.parametrize("framing", ["Wide Shot", "Full shot", "Long shot", "Medium-wide shot"])
+def test_wide_dialogue_single_keeps_its_size_through_apply_and_the_orchestrator(tmp_path, framing):
+    lead, chars = fg._lead_of(BEATS, BIBLE)
+    beat = _beat("B01", framing, speaker=LEAD, dialogue="We hold the line.",
+                 opening_state="Andre stands with his back to the camera.")
+    a = fg.assess(beat, lead, chars)
+    assert a["verdict"] == fg.NOT_REQUIRED and a["patch"] == {} and a["advice"] == fg.ADVICE_WIDE
+    proj = _project(tmp_path, beats=[beat])
+    state = _orchestrate(tmp_path, proj)                                 # stage 1.5 applies before any still
+    assert state["framing_gate"]["restaged"] == [] and state["framing_gate"]["marked"] == ["B01"]
+    (b,) = json.loads((proj / "beats.json").read_text(encoding="utf-8"))
+    assert b["framing"] == framing and b.get("camera_angle") == beat.get("camera_angle")
+    assert b["lead_face_required"] is False and b["framing_gate"]["advice"] == fg.ADVICE_WIDE

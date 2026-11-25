@@ -508,7 +508,7 @@ class AutoprodOrchestrator:
                 self._save_state(project_dir, state)
 
             # T2 framing gate (before any compile / still): restage face-needed lead shots the face gate cannot verify
-            # (camera only, never tighter than a Medium Shot) and mark the rest lead_face_required: false in beats.json.
+            # (camera only, shot size never changed, a wide never tightened) and mark the rest lead_face_required: false in beats.json.
             # Only before the first still: on a resume with stills the framing/angle are part of the keyframe keys, so
             # the gate only reports (and apply_project itself never rewrites a beat with a bound still).
             fg_report_only = framing_gate.has_keyframes(project_dir)

@@ -48,7 +48,7 @@ ADVISORY = "ADVISORY"                 # T2: a lead_face_required-false lead trac
 LEAD_NOT_REQUIRED = "NOT_REQUIRED"    # T2: the record's lead_gate when the lead is marked lead_face_required: false
 INCONCLUSIVE = "INCONCLUSIVE_SMALL_FACE"   # not a PASS and not a REJECT: the agent checks identity visually
 DEFECT_CODE = "FACE_IDENTITY_DRIFT"
-GATE_VERSION = "2026-11-25.2"   # part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
+GATE_VERSION = "2026-11-25.3"   # part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
 
 PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
           "face_min_height": FACE_MIN_HEIGHT, "min_face_frames": MIN_FACE_FRAMES, "size_tie": SIZE_TIE,
@@ -170,6 +170,37 @@ def _drift_face_hr(r: dict[str, Any], from_s: float | None, needed_s: float | No
     return round(float(median(vals)), 4) if vals else None
 
 
+def _large_off_identity_run(r: dict[str, Any], from_s: float | None, needed_s: float | None, *,
+                            run_s: float = DRIFT_RUN_S, step_s: float = STEP_S) -> tuple[float, float] | None:
+    """``(start_s, median_hr)`` of the first run of CONSECUTIVE samples of track result ``r`` inside the judged window
+    whose face is below the track's threshold AND large enough to judge (>= ``SMALL_FACE_HR``), covering ``run_s``
+    with at least ``MIN_FACE_FRAMES`` samples; None when there is none. A sample with no face, an unknown height, a
+    matching face, a small face or a time gap above one step breaks the run. This window is judged on its own: a long
+    stretch of small faces elsewhere in the take does not dilute it (Codex T2b H1)."""
+    hs = {round(float(t), 3): h for t, h in r.get("heights") or []}
+    min_sim = float(r["min_sim"])
+    start: float | None = None
+    prev: float | None = None
+    run_h: list[float] = []
+    for t, a, _k in r.get("samples") or []:
+        t = float(t)
+        if from_s is not None and t < from_s - 1e-9:
+            continue
+        if needed_s is not None and t >= needed_s - 1e-9:
+            break
+        h = hs.get(round(t, 3))
+        if a is None or float(a) >= min_sim or h is None or float(h) < SMALL_FACE_HR:
+            start, prev, run_h = None, t, []
+            continue
+        if start is None or prev is None or t - prev > step_s + 1e-9:
+            start, run_h = t, []
+        run_h.append(float(h))
+        prev = t
+        if len(run_h) >= MIN_FACE_FRAMES and t - start + step_s >= run_s - 1e-9:
+            return round(start, 2), round(float(median(run_h)), 4)
+    return None
+
+
 def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None, from_s: float | None = None,
                lead: str | None = None, kf_cos: dict[str, float | None] | None = None,
                heights: dict[str, list[list[Any]]] | None = None,
@@ -178,9 +209,11 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
     REJECTs; NOT_RUN when no track could be judged. ``kf_cos``: similarity of the shot keyframe to the anchor
     (informational: a keyframe that is already off identity means the shot needs a new keyframe, not another take).
 
-    ``advisory`` (T2: lead marked ``lead_face_required: false``): such a track only REJECTs when its drifting faces are
-    large enough to judge (median height >= ``SMALL_FACE_HR``, or unknown size); any other non-PASS outcome becomes
-    ``ADVISORY`` (kept in the record with ``advisory_status``, not counted). Nothing else judged -> NOT_APPLICABLE."""
+    ``advisory`` (T2: lead marked ``lead_face_required: false``): such a track only REJECTs on a judgeable wrong face:
+    any sustained run (``DRIFT_RUN_S``) of off-identity faces >= ``SMALL_FACE_HR`` inside the window, judged on its own
+    before any downgrade; or a REJECT whose drifting faces have a median height >= ``SMALL_FACE_HR`` or unknown size.
+    Any other non-PASS outcome becomes ``ADVISORY`` (kept in the record with ``advisory_status``, not counted).
+    Nothing else judged -> NOT_APPLICABLE."""
     per = {cid: judge_face_track(s, needed_s=needed_s, from_s=from_s,
                                  min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
                                  heights=(heights or {}).get(cid), kf_anchor_cos=(kf_cos or {}).get(cid))
@@ -190,9 +223,14 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
         r = per.get(cid)
         if r is None or r["status"] == PASS:
             continue
+        run = _large_off_identity_run(r, from_s, needed_s)
         hr = _drift_face_hr(r, from_s, needed_s) if r["status"] == REJECT else None
-        if r["status"] == REJECT and (hr is None or hr >= SMALL_FACE_HR):
+        if run is not None or (r["status"] == REJECT and (hr is None or hr >= SMALL_FACE_HR)):
             r["advisory_reject"] = "LARGE_FACE_OFF_IDENTITY"   # a judgeable wrong face: still a REJECT
+            if run is not None:
+                r["large_face_run_s"], r["large_face_run_hr"] = run
+            if r["status"] != REJECT:
+                r["judged_status"], r["status"] = r["status"], REJECT
             continue
         r["advisory_status"], r["status"] = r["status"], ADVISORY
         if hr is not None:

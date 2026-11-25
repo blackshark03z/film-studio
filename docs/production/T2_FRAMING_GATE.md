@@ -1,7 +1,7 @@
 # T2 — Framing gate (lead framings the face gate cannot verify, settled before any still)
 
 Status: implemented on branch `claude/happy-heisenberg-7bcb95` (not merged). Module
-`src/muse_studio/core/framing_gate.py`, version `2026-11-25.2` (review fixes H1–H3, M1–M3, L1 of 2026-11-25). Tests: `src/muse_studio/tests/test_framing_gate.py`.
+`src/muse_studio/core/framing_gate.py`, version `2026-11-25.3` (review fixes H1–H3, M1–M3, L1 of 2026-11-25; Codex re-review T2b H1–H2). Tests: `src/muse_studio/tests/test_framing_gate.py`.
 
 ## Why
 
@@ -14,8 +14,8 @@ and calls no model.
 Owner direction 2026-11-25 (binding):
 
 - The gate must not fix face-gate risk by pushing shots to MCU/CU.
-- Only shots whose intent needs the lead's face (emotion, dialogue single) are restaged: camera only, never tighter
-  than a Medium Shot.
+- Only shots whose intent needs the lead's face (emotion, dialogue single) are restaged: camera only, the shot size
+  is never changed. A wide is never tightened.
 - Wides, establishing shots, two-shots, back/OTS shots and inserts keep their framing and get
   `lead_face_required: false`. Costume and continuity carry identity in those shots.
 - The scene's shot-size mix does not change. The output is per-shot flags plus restages, which T5 (director pass)
@@ -66,9 +66,10 @@ the author's call.
 | 2 | `lead_face_required: false` declared by the author | `NOT_REQUIRED` (`DECLARED_OFF_FACE`) | author's opt-out, always respected |
 | 2b | `lead_face_required: false` written by this gate (`framing_gate.action == NOT_REQUIRED`) | assessed again from the text | a mark that no longer holds is `FRAMING_GATE_STALE_MARK` (WARN); `--apply` drops it, or restages and drops it |
 | 3 | off-face by design: insert / hands / top-down; OTS or soft-focus lead who does not speak; silhouette; wide + establishing or travel action | `NOT_REQUIRED` (or `UNRESOLVED` if `lead_face_required: true` is declared) | framing kept; `lead_face_required: false` |
+| 3b | any other wide (`WIDE_OR_SMALL_FACE`), whatever the beat needs | `NOT_REQUIRED` (or `UNRESOLVED` if `lead_face_required: true` is declared) | size kept; `lead_face_required: false`; a face-needed wide also gets `face_needed` and `advice: WIDE_KEPT_FACE_NEEDED` in its `framing_gate` block for T5 |
 | 4 | no risk class: not wide, not back, not head-down, not side-on | `OK` | the face gates judge the lead |
-| 5 | risk class and the face is **not** needed | `NOT_REQUIRED` | framing kept; `lead_face_required: false` |
-| 6 | risk class and the face **is** needed | `RESTAGE` | camera-only patch (see below) |
+| 5 | non-wide risk class and the face is **not** needed | `NOT_REQUIRED` | framing kept; `lead_face_required: false` |
+| 6 | non-wide risk class and the face **is** needed | `RESTAGE` | camera-only patch (see below) |
 
 "Face needed" (`face_needed`) applies only when the lead is the only human in frame and one of these holds:
 
@@ -80,15 +81,16 @@ the author's call.
 
 Two-shots and group shots never need it. Their coverage belongs to T5.
 
-A **wide** (`WIDE_OR_SMALL_FACE`) is restaged only for a dialogue single or a declared `lead_face_required: true`.
-An emotion read on a wide is carried by staging and body, so the wide keeps its framing and is marked
-`NOT_REQUIRED` (Owner 2026-11-25: keep the long shots).
+A **wide** (`WIDE_OR_SMALL_FACE`) is never restaged, not even a dialogue single (Codex re-review T2b H2; Owner
+2026-11-25: keep the long shots and the shot-size mix). It is marked `NOT_REQUIRED` with its size kept; the take gate
+still judges the lead advisory, so a large wrong face fails. When the beat reads the lead's face, the block carries
+`advice: WIDE_KEPT_FACE_NEEDED`: added coverage (a closer angle, a cut) is the T5 director pass's call. A declared
+`lead_face_required: true` on a wide is `UNRESOLVED` (the author restages by hand or drops the flag).
 
-Restage patches (never touch `opening_state`, `action_summary` or dialogue; never tighter than Medium Shot):
+Restage patches (never touch `framing`, `opening_state`, `action_summary` or dialogue):
 
 | Risk class | Patch |
 |---|---|
-| `WIDE_OR_SMALL_FACE` | `framing` → `Medium Shot` (`Medium Two-shot` if more than one human) |
 | `BACK_TO_CAMERA` / `PROFILE_SIDE_ON` | `camera_angle` → front three-quarter at eye level, "…so the face is readable" |
 | `HEAD_DOWN` | `camera_angle` → low front three-quarter below the lead's eye line, "…so the lowered face is readable" |
 
@@ -104,7 +106,7 @@ The phrase "face is readable" marks a restaged beat, so re-runs are idempotent.
 | `lane_plan.plan` (scene stills) | Unsettled items → `KF_STAGING_BLOCKED` before any still is drawn (override: `allow_staging`). |
 | `kf_face_check` (keyframe face) | Shots marked not-required are listed in `summary["not_required"]` and checked advisory: a missing still is not "unmeasured"; a small / missing / turned lead face is row status `ADVISORY`; only a lead face ≥ `SMALL_FACE_HR` that is off identity is a `KF_LEAD_FACE_WEAK` finding. |
 | `kf_staging` L69a lead-face WARN | Skipped for not-required shots. The fix text now points to `framing-gate --apply`, not to "medium or closer". |
-| take face gate (`face_identity.build_context` / `run_gate` / `rejudge`, QC audit `_with_face_gate`) | The gate still runs, advisory for the lead (`ctx["advisory"]`, anchors kept). The lead's track REJECTs only when its drifting faces are large enough to judge (median ≥ `SMALL_FACE_HR`, or size unknown): `advisory_reject: LARGE_FACE_OFF_IDENTITY`. Any other miss becomes `ADVISORY` (`advisory_status` kept). Nothing else judged → `NOT_APPLICABLE` (`LEAD_FACE_NOT_REQUIRED`). Every record of such a shot carries `lead_face_required: false`, `lead_gate: NOT_REQUIRED`. `GATE_VERSION` bumped to `2026-11-25.2`, so stored results re-audit. |
+| take face gate (`face_identity.build_context` / `run_gate` / `rejudge`, QC audit `_with_face_gate`) | The gate still runs, advisory for the lead (`ctx["advisory"]`, anchors kept). The lead's track REJECTs on a judgeable wrong face: any sustained run (≥ `DRIFT_RUN_S`, ≥ `MIN_FACE_FRAMES` consecutive samples, no gap) of off-identity faces ≥ `SMALL_FACE_HR` inside the used window, judged on its own so small faces elsewhere do not dilute it (`large_face_run_s`, `large_face_run_hr`); or drifting faces whose median is ≥ `SMALL_FACE_HR` or of unknown size. Either way `advisory_reject: LARGE_FACE_OFF_IDENTITY` (a non-REJECT track escalated keeps `judged_status`). Any other miss becomes `ADVISORY` (`advisory_status` kept). Nothing else judged → `NOT_APPLICABLE` (`LEAD_FACE_NOT_REQUIRED`). Every record of such a shot carries `lead_face_required: false`, `lead_gate: NOT_REQUIRED`. `GATE_VERSION` bumped to `2026-11-25.3`, so stored results re-audit. |
 
 The compiler (`screenplay_compiler`, owned by T1) does not copy `lead_face_required` into the manifest. Every
 consumer therefore reads the flag back from `beats.json` by `beat_id` (`with_beat_flags`,
@@ -130,7 +132,7 @@ consumer therefore reads the flag back from `beats.json` by `beat_id` (`with_bea
    they did not opt into.
 
 Migration: the first `framing-gate <project> --apply` (or the orchestrator's stage 1.5) on a film **without any
-still** writes `face_gate: {"strict": true, "since": "2026-11-25.2", "why": "T2 framing gate applied before any
+still** writes `face_gate: {"strict": true, "since": "2026-11-25.3", "why": "T2 framing gate applied before any
 still"}`. New films therefore run strict from their first still. A film that already has stills stays legacy; to
 make it strict, settle what `framing-gate <project>` lists, then set `face_gate.strict: true` in its bible by hand
 (or pass `--strict-face`).
@@ -150,7 +152,7 @@ ahead of stills.
 - Restages are rare: one shot in 42 (S614, close-up head-down → low front three-quarter). The gate does not move the
   film to close-ups.
 - That 39 is an upper bound: the take gate still runs advisory on those shots, and a take whose drifting lead face
-  is ≥ 12 % of the frame height (or of unknown size) still REJECTs. The review fixes (no restage of wide emotion
+  is ≥ 12 % of the frame height (or of unknown size), or holds a sustained ≥ 12 % off-identity window, still REJECTs. The review fixes (no restage of wide emotion
   shots, frozen beats, compiler shots skipped) do not change the restage count on farmer25: S614 stays the only one.
 - Risk: a not-required shot can now pass with a small wrong-looking lead. Identity there rests on costume and
   continuity. Creative review (and T5) should spot-check marked shots. Each beat's `framing_gate` block lists the classes, so

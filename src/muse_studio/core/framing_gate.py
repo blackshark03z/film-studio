@@ -10,15 +10,17 @@ deterministic rules and no model call, one of:
 - ``NOT_LEAD``      the lead is not in the shot: untouched;
 - ``NOT_REQUIRED``  the lead is off-face by design (prop/hands insert, over the lead's shoulder, lead in soft focus
                     behind another speaker, silhouette, wide establishing/travel shot), OR the framing is unverifiable
-                    (wide, back, head down, profile) and the shot's intent does not need the lead's face. The framing
-                    is KEPT and the item is marked ``lead_face_required: false``: identity is carried by costume and
-                    continuity, and neither the keyframe face check nor the take gate judge the lead;
-- ``RESTAGE``       the framing is unverifiable AND the shot needs the lead's face (``face_needed``: a dialogue single
-                    or an emotion beat with the lead alone in frame). Camera-only fix, never tighter than a Medium
-                    Shot: wide -> Medium Shot; back / profile -> front three-quarter camera; head down -> low front
-                    three-quarter under the eye line. ``opening_state`` and ``action_summary`` are never touched;
-- ``UNRESOLVED``    the author declared ``lead_face_required: true`` on a by-design off-face framing: only a human
-                    restage can fix it (HARD under strict face).
+                    (back, head down, profile) and the shot's intent does not need the lead's face, OR the framing is
+                    a wide (always: the gate never tightens a wide). The framing is KEPT and the item is marked
+                    ``lead_face_required: false``: identity is carried by costume and continuity, and the face gates
+                    judge the lead advisory only (a large off-identity face still fails). A wide whose beat needs the
+                    face keeps ``face_needed`` and ``advice: WIDE_KEPT_FACE_NEEDED`` for the T5 coverage pass;
+- ``RESTAGE``       a non-wide framing is unverifiable AND the shot needs the lead's face (``face_needed``: a dialogue
+                    single or an emotion beat with the lead alone in frame). Camera-only fix, the shot size is never
+                    changed: back / profile -> front three-quarter camera; head down -> low front three-quarter under
+                    the eye line. ``opening_state`` and ``action_summary`` are never touched;
+- ``UNRESOLVED``    the author declared ``lead_face_required: true`` on a by-design off-face framing or on a wide: only
+                    a human restage can fix it (HARD under strict face).
 
 Owner 2026-11-25: the face gate must not push the film to close-ups. Wides, establishing shots, two-shots, back, OTS
 and insert shots stay as they are; the shot-size mix is owned by the T5 director pass, which can read this module's
@@ -58,9 +60,10 @@ except ImportError:  # pragma: no cover - script-style import (see cli.py)
     from core.film_ledger_lock import film_ledger_lock
 
 SOURCE = "framing_gate"
-VERSION = "2026-11-25.2"
+VERSION = "2026-11-25.3"
 
 OK, NOT_LEAD, RESTAGE, NOT_REQUIRED, UNRESOLVED = "OK", "NOT_LEAD", "RESTAGE", "NOT_REQUIRED", "UNRESOLVED"
+ADVICE_WIDE = "WIDE_KEPT_FACE_NEEDED"   # a wide whose beat needs the lead's face: size kept, coverage left to T5
 
 # classes (also the evidence table of docs/production/T2_FRAMING_GATE.md)
 C_DECLARED = "DECLARED_OFF_FACE"      # author set lead_face_required: false
@@ -196,8 +199,9 @@ def machine_marked(item: Mapping[str, Any]) -> bool:
 def assess(item: Mapping[str, Any], lead: Optional[str], chars: Sequence[Mapping[str, Any]] = ()) -> Dict[str, Any]:
     """The verdict for one beat or compiled shot (same field names). Pure, deterministic.
 
-    Returns ``{"verdict", "classes", "reasons", "patch", "face_needed"}``; ``patch`` (RESTAGE only) holds the new
-    ``framing`` (never tighter than Medium Shot) and/or ``camera_angle``."""
+    Returns ``{"verdict", "classes", "reasons", "patch", "face_needed"}`` (+ ``advice`` for a face-needed wide);
+    ``patch`` (RESTAGE only) holds a new ``camera_angle``. It never holds ``framing``: the shot size is never changed
+    (Owner 2026-11-25: never tighten a wide, keep the shot-size mix)."""
     out: Dict[str, Any] = {"verdict": OK, "classes": [], "reasons": [], "patch": {}, "face_needed": None}
     present = [str(c) for c in item.get("characters_present") or []]
     if not lead or lead not in present:
@@ -248,8 +252,7 @@ def assess(item: Mapping[str, Any], lead: Optional[str], chars: Sequence[Mapping
     name = _display_name(lead, chars)
     risk: List[Tuple[str, str, Dict[str, Any]]] = []
     if wide:
-        to = "Medium Two-shot" if len(_humans(present, chars)) > 1 else "Medium Shot"
-        risk.append((C_WIDE, f"framing '{framing}' puts the lead's face under the gate's size threshold", {"framing": to}))
+        risk.append((C_WIDE, f"framing '{framing}' puts the lead's face under the gate's size threshold", {}))
     if not restaged:
         face_text = f"{opening} {action}"
         if _BACK_RE.search(face_text):
@@ -262,18 +265,29 @@ def assess(item: Mapping[str, Any], lead: Optional[str], chars: Sequence[Mapping
         return out
     out["classes"] = [c for c, _, _ in risk]
     why = face_needed(item, lead, chars)
-    if wide and why and declared is not True and not why.startswith("dialogue"):
-        # Owner 2026-11-25: keep the long / wide shots. An emotion read on a wide is carried by staging and body, so a
-        # wide is restaged only for a dialogue single or an author's explicit lead_face_required: true
-        why = None
     out["face_needed"] = why
+    if wide:
+        # Owner 2026-11-25: never tighten a wide (keep the long shots and the shot-size mix). The size is kept even when
+        # the beat reads the lead's face; that coverage (an added closer angle, a cut) is the T5 director pass's call.
+        risks = [r for _, r, _ in risk]
+        if declared is True:
+            out.update(verdict=UNRESOLVED, reasons=risks + [
+                "lead_face_required: true on a wide: the gate never tightens a wide; restage by hand or drop the flag"])
+            return out
+        out["verdict"] = NOT_REQUIRED
+        out["reasons"] = risks + ["wide size kept (the gate never tightens a wide)" + (
+            f"; the beat reads the lead's face ({why}): coverage is the T5 director pass's call" if why else
+            ": identity is carried by costume and continuity")]
+        if why:
+            out["advice"] = ADVICE_WIDE
+        return out
     if not why:
         # 3. the shot does not need the face: keep the framing (the shot-size mix is T5's), stop gating the lead
         out["verdict"] = NOT_REQUIRED
         out["reasons"] = [r for _, r, _ in risk] + ["the shot's intent does not need the lead's face: identity is "
                                                     "carried by costume and continuity"]
         return out
-    # 4. face-needed shot: camera-only restage (never tighter than Medium Shot; action untouched)
+    # 4. face-needed non-wide shot: camera-only restage (shot size and action untouched)
     patch: Dict[str, Any] = {}
     for _, _, p in risk:
         patch.update(p)               # a later camera rule (head down) wins over an earlier one (back)
@@ -521,7 +535,8 @@ def apply(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any], *,
             report["changed"] = True
         elif a["verdict"] == NOT_REQUIRED and b.get("lead_face_required") is not False:
             b["lead_face_required"] = False
-            b["framing_gate"] = {"action": NOT_REQUIRED, "classes": a["classes"], "version": VERSION}  # framing kept
+            b["framing_gate"] = {"action": NOT_REQUIRED, "classes": a["classes"], "version": VERSION,   # framing kept
+                                 **({"face_needed": a["face_needed"], "advice": a["advice"]} if a.get("advice") else {})}
             report["marked"].append({"id": bid, "classes": a["classes"]})
             report["changed"] = True
         elif a["verdict"] == UNRESOLVED:
