@@ -364,3 +364,4 @@ def test_director_pass_fills_stay_short_when_long_shots_is_on():
     for b in fills:
         s = shots[b["beat_id"]]
         assert (s["duration_s"], s["target_trim_duration_s"]) == (10.0, b["target_trim_duration_s"]), b["beat_id"]
+

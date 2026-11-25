@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-25.5"
+QC_ENGINE_VERSION = "2026-11-25.6"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1663,6 +1663,12 @@ class FilmQCEngine:
 
     # ----------------- 4. TỔNG HỢP & PHÁN QUYẾT QC 5 CỔNG (VERDICT) -----------------
     @staticmethod
+    def is_spoken_line(text: Optional[str]) -> bool:
+        """A line is dialogue when it holds at least one letter or digit once punctuation and whitespace are stripped:
+        "No." and "Go!" are spoken lines (they take the ASR path), "" / " " / "..." are silent."""
+        return bool(re.sub(r"[\W_]+", "", text or ""))
+
+    @staticmethod
     def fallback_trim_target_s(shot_spec: Dict[str, Any], clip_duration_s: float) -> float:
         """Trim target of a non-dialogue clip: the shot's `target_trim_duration_s` (a `long_shots` silent shot always
         carries its 8 s), else 3.5 s for a <=5.5 s clip and 7.5 s for a longer one."""
@@ -1728,7 +1734,7 @@ class FilmQCEngine:
             defects.append(f"DEFECT_CORRUPT_STREAM: {decode_msg}")
 
         expected_dialogue = (shot_spec.get("dialogue") or shot_spec.get("dialogue_text") or "").strip()
-        has_dialogue = len(expected_dialogue) > 3
+        has_dialogue = cls.is_spoken_line(expected_dialogue)
         staging_kind = (shot_spec.get("staging") or {}).get("kind")
 
         # Gate 2 & Gate 3 (Luma / Freeze / Flicker)
