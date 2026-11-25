@@ -1574,6 +1574,69 @@ AGENT_SIGNED = "agent:tech-lead (delegated by Owner, OWNER_POLICY.md; self-revie
 LOCK_FRESH_S = 30.0   # a pid-less autopilot.lock younger than this belongs to an autopilot that is starting
 
 
+def _lock_snapshot(lock: Path) -> Optional[Tuple[bytes, float]]:
+    try:
+        return lock.read_bytes(), lock.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _take_lock(lock: Path, alive: Callable[[int], bool], body: Mapping[str, Any]
+               ) -> Tuple[Optional[bytes], Optional[Dict[str, Any]]]:
+    """Take ``autopilot.lock`` for the autopilot and for a stopped-run editor alike: (token, None) when taken, else
+    (None, refusal). A lock with a live pid, or without a pid and younger than LOCK_FRESH_S (its owner is between
+    create and write), is refused. A stale one (dead pid, or pid-less and old) is deleted only if a re-read finds it
+    unchanged, so a lock another process just wrote is never removed on an old read (Codex AP1 fixes-6 H2)."""
+    for _ in range(3):
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            snap = _lock_snapshot(lock)
+            if snap is None:
+                continue   # gone meanwhile: try again
+            try:
+                doc = json.loads(snap[0].decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                doc = None
+            pid = doc.get("pid") if isinstance(doc, dict) else None
+            has_pid = isinstance(pid, int) and not isinstance(pid, bool)
+            if has_pid and alive(pid):
+                return None, {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": pid,
+                              "run_id": doc.get("run_id") if isinstance(doc, dict) else None}
+            if not has_pid:
+                age = time.time() - snap[1]
+                if age < LOCK_FRESH_S:
+                    return None, {"ok": False, "code": "AUTOPILOT_RUNNING",
+                                  "reason": f"a lock without a pid, {age:.0f} s old: an autopilot is starting"}
+            if _lock_snapshot(lock) != snap:
+                continue   # rewritten since the read: judge it again
+            try:
+                os.unlink(lock)   # stale: its owner was killed
+            except OSError:
+                pass
+            continue
+        token = json.dumps(dict(body)).encode("utf-8")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(token)
+        except BaseException:
+            _drop_lock(lock, b"")
+            raise
+        return token, None
+    return None, {"ok": False, "code": "AUTOPILOT_RUNNING", "reason": "the lock could not be taken"}
+
+
+def _drop_lock(lock: Path, token: bytes) -> None:
+    """Remove the lock only while it still holds ``token`` (ours; b"" = the empty file a failed write left): a lock a
+    later owner took over is theirs and stays."""
+    snap = _lock_snapshot(lock)
+    if snap is not None and snap[0] == token:
+        try:
+            os.unlink(lock)
+        except OSError:
+            pass
+
+
 def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[..., Any], *,
                   pid_alive: Optional[Callable[[int], bool]], clock: Callable[[], float]) -> Tuple[Dict[str, Any], int]:
     """Run ``edit(st, raw, cfg, D, wanted)`` on the state of a stopped run under the autopilot lock (requeue / approve).
@@ -1607,36 +1670,10 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
         return usage(f"unknown ids: {', '.join(unknown)}")
     alive = pid_alive or LR._pid_alive
     lock = root / "autopilot.lock"
-    fd = -1
-    for _ in range(2):
-        try:
-            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            doc = _read_json(lock, None)
-            pid = doc.get("pid") if isinstance(doc, dict) else None
-            has_pid = isinstance(pid, int) and not isinstance(pid, bool)
-            if has_pid and alive(pid):
-                return {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": pid}, 3
-            if not has_pid:
-                # empty / half-written: a starting autopilot creates the file and writes its pid just after, so a
-                # fresh one is that autopilot, not a stale lock (coordinator AP1 Low)
-                try:
-                    age = time.time() - lock.stat().st_mtime
-                except OSError:
-                    continue   # gone meanwhile: try again
-                if age < LOCK_FRESH_S:
-                    return {"ok": False, "code": "AUTOPILOT_RUNNING",
-                            "reason": f"a lock without a pid, {age:.0f} s old: an autopilot is starting"}, 3
-            try:
-                os.unlink(lock)   # stale: the autopilot was killed
-            except OSError:
-                pass
-    if fd < 0:
-        return {"ok": False, "code": "AUTOPILOT_RUNNING", "reason": "the lock could not be taken"}, 3
+    token, refused = _take_lock(lock, alive, {"pid": os.getpid(), tag: True})
+    if refused is not None:
+        return refused, 3
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"pid": os.getpid(), tag: True}))
         st = _read_json(D / "autopilot_state.json", None)   # re-read under the lock
         if not isinstance(st, dict):
             return usage(f"autopilot state under {D} unreadable on re-read")
@@ -1655,10 +1692,7 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
         _write_json(D / "autopilot_state.json", st)
         return {"ok": True, "code": f"{tag.upper()}D", "run_id": cfg["run_id"], f"{tag}d": done}, 0
     finally:
-        try:
-            os.unlink(lock)
-        except OSError:
-            pass
+        _drop_lock(lock, token or b"")
 
 
 def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool]) -> bool:
@@ -1700,17 +1734,33 @@ def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[
 
 def _last_sent_fingerprints(muse: Path) -> Dict[str, str]:
     """{id: render fingerprint of its newest send}, from the ``render_fingerprints.json`` sidecar the engine writes in
-    every ``BATCHES_V2/<batch>/`` (stills and video alike). An unreadable sidecar is skipped."""
+    every ``BATCHES_V2/<batch>/`` (stills and video alike).
+
+    An unreadable sidecar may hold the newest send of any id, so every id whose newest readable entry is older than
+    it maps to "" (unknown = unchanged: the cap holds; Codex AP1 fixes-6 H1), never to an older fingerprint."""
     rows: List[Tuple[float, Dict[str, Any]]] = []
+    unreadable_at = float("-inf")
     for f in Path(muse).glob("BATCHES_V2/*/render_fingerprints.json"):
         try:
-            rows.append((f.stat().st_mtime, json.loads(f.read_text(encoding="utf-8")).get("shots") or {}))
-        except (OSError, ValueError, AttributeError):
+            mtime = f.stat().st_mtime
+        except OSError:
+            unreadable_at = float("inf")
             continue
+        try:
+            shots = json.loads(f.read_text(encoding="utf-8")).get("shots") or {}
+            if not isinstance(shots, dict):
+                raise ValueError("shots is not an object")
+        except (OSError, ValueError, AttributeError):
+            unreadable_at = max(unreadable_at, mtime)
+            continue
+        rows.append((mtime, shots))
     out: Dict[str, str] = {}
-    for _, shots in sorted(rows, key=lambda r: r[0]):
-        out.update({str(k): str(v) for k, v in shots.items() if v})
-    return out
+    seen_at: Dict[str, float] = {}
+    for mtime, shots in sorted(rows, key=lambda r: r[0]):
+        for k, v in shots.items():
+            if v:
+                out[str(k)], seen_at[str(k)] = str(v), mtime
+    return {k: ("" if seen_at[k] <= unreadable_at else v) for k, v in out.items()}
 
 
 def _design_fingerprint(muse: Path, ident: str) -> str:
@@ -1921,32 +1971,15 @@ def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dic
     alive = pid_alive or LR._pid_alive
     lock = root / "autopilot.lock"
     root.mkdir(parents=True, exist_ok=True)
-    fd = -1
-    for _ in range(2):
-        try:
-            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            doc = _read_json(lock, {}) or {}
-            pid = doc.get("pid")
-            if isinstance(pid, int) and not isinstance(pid, bool) and alive(pid):
-                return {"ok": False, "code": "AUTOPILOT_RUNNING", "pid": pid, "run_id": doc.get("run_id")}, 3
-            try:
-                os.unlink(lock)   # stale
-            except OSError:
-                pass
-    if fd < 0:
-        return {"ok": False, "code": "AUTOPILOT_RUNNING", "reason": "the lock could not be taken"}, 3
+    token, refused = _take_lock(lock, alive, {"pid": os.getpid(), "run_id": rid,
+                                              "started_at": datetime.now(timezone.utc).isoformat()})
+    if refused is not None:
+        return refused, 3
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"pid": os.getpid(), "run_id": rid, "started_at": datetime.now(timezone.utc).isoformat()}))
         return _run(cfg, base, raw, rid, root / rid, run_round, muse_cmd or _default_cmd, lane_cmd or _default_cmd,
                     sleep, clock, free_bytes, custody_check, probe_age, reprobe, job_children)
     finally:
-        try:
-            os.unlink(lock)
-        except OSError:
-            pass
+        _drop_lock(lock, token or b"")
 
 
 def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, free_bytes, custody_check, probe_age,

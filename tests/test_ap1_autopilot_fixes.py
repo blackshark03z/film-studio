@@ -515,6 +515,31 @@ def test_requeue_resets_a_changed_design_and_keeps_an_unknown_one_below_the_cap(
     assert rows["V1"]["design_changed"] and not rows["S1"]["design_changed"]
 
 
+def test_an_unreadable_newest_sidecar_makes_older_fingerprints_unknown_so_the_cap_holds(tmp_path):
+    # Codex AP1 fixes-6 H1: last send NEW (sidecar now corrupt), older sidecar OLD, current design NEW.
+    import os
+    import time
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    _sidecar(w, {"V1": "OLD", "S1": "OLD"}, batch="old", age=100)
+    bad = w.muse / "BATCHES_V2" / "new" / "render_fingerprints.json"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_text("{corrupt", encoding="utf-8")
+    assert AP._last_sent_fingerprints(w.muse) == {"V1": "", "S1": ""}
+    _edit_state(w, lambda st: (st["stills"]["S1"].update(status="CAPPED", attempts=3),
+                               st["video"]["V1"].update(status="CAPPED", attempts=3)))
+    before = w.state()
+    out, code = AP.requeue(w.spec_path, ["S1", "V1"], "corrupt newest sidecar")
+    assert code == 3 and out["code"] == "CAP_REACHED" and sorted(out["ids"]) == ["S1", "V1"]
+    assert w.state() == before
+    # a readable sidecar newer than the corrupt one is still trusted; "shots" that is not an object is unreadable
+    os.utime(bad, (time.time() - 50,) * 2)
+    _sidecar(w, {"V1": "NEWEST"}, batch="newest")
+    assert AP._last_sent_fingerprints(w.muse) == {"V1": "NEWEST", "S1": ""}
+    _sidecar(w, ["not", "an", "object"], batch="list")
+    assert AP._last_sent_fingerprints(w.muse) == {"V1": "", "S1": ""}
+
+
 def test_approve_does_not_requeue_a_waiting_shot_at_the_cap_with_an_unchanged_design(tmp_path):
     from film_pipeline.agentic import lane_autopilot as AP
     w = _requeue_world(tmp_path)
@@ -547,6 +572,59 @@ def test_a_fresh_pid_less_lock_is_kept_and_an_old_one_is_taken(tmp_path):
     out, code = AP.requeue(w.spec_path, ["S1"])
     assert code == 0, out
     assert not lock.exists()
+
+
+# Codex AP1 fixes-6 H2: both sides take the lock with the same rules; a stale lock is deleted only when a re-read finds
+# it unchanged, and a holder removes the lock only while it still holds its own token.
+def test_take_lock_never_deletes_a_lock_rewritten_after_it_was_judged_stale(tmp_path, monkeypatch):
+    import os
+    import time
+    from film_pipeline.agentic import lane_autopilot as AP
+    lock = tmp_path / "autopilot.lock"
+    lock.write_text(json.dumps({"pid": 4242}), encoding="utf-8")           # dead owner
+    os.utime(lock, (time.time() - 100,) * 2)
+    real, calls = AP._lock_snapshot, []
+
+    def racing(path):
+        calls.append(path)
+        snap = real(path)
+        if len(calls) == 1:   # an editor takes the lock right after our first read
+            lock.write_text(json.dumps({"pid": 777, "requeue": True}), encoding="utf-8")
+        return snap
+
+    monkeypatch.setattr(AP, "_lock_snapshot", racing)
+    token, refused = AP._take_lock(lock, lambda pid: pid == 777, {"pid": 1})
+    assert token is None and refused["code"] == "AUTOPILOT_RUNNING" and refused["pid"] == 777
+    assert json.loads(lock.read_text(encoding="utf-8"))["pid"] == 777
+
+
+def test_drop_lock_keeps_a_lock_another_owner_took_over(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    lock = tmp_path / "autopilot.lock"
+    token, refused = AP._take_lock(lock, lambda pid: False, {"pid": 1})
+    assert refused is None and json.loads(token) == {"pid": 1}
+    lock.write_text(json.dumps({"pid": 2}), encoding="utf-8")              # taken over meanwhile
+    AP._drop_lock(lock, token)
+    assert json.loads(lock.read_text(encoding="utf-8")) == {"pid": 2}
+    lock.write_bytes(token)
+    AP._drop_lock(lock, token)
+    assert not lock.exists()
+
+
+def test_run_autopilot_keeps_a_fresh_pid_less_lock_and_takes_an_old_one(tmp_path):
+    import os
+    import time
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    lock = w.film / "_autopilot" / "autopilot.lock"
+    lock.write_text("", encoding="utf-8")
+    rounds = []
+    out, code = AP.run_autopilot(w.spec_path, run_round=lambda *a, **k: rounds.append(1) or ({}, 1))
+    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING" and "starting" in out["reason"]
+    assert lock.exists() and lock.read_text(encoding="utf-8") == "" and rounds == []
+    os.utime(lock, (time.time() - 100,) * 2)
+    token, refused = AP._take_lock(lock, lambda pid: False, {"pid": 9})   # what run_autopilot does on an old one
+    assert refused is None and json.loads(lock.read_text(encoding="utf-8")) == {"pid": 9}
 
 
 def test_an_unreadable_state_on_the_re_read_under_the_lock_is_a_usage_error(tmp_path, monkeypatch):
