@@ -391,6 +391,39 @@ class KeyframeComposer:
                 ))
         return items
 
+    # framing -> view keys, closest first. Legacy keys first (byte-identical for a legacy-only project), then the
+    # ref_pack v2 names. "profile" is a v2 view too (before S2b nothing generated it).
+    _VIEW_PREFS = {
+        "profile": ("profile",),
+        "three_quarter": ("three_quarter", "three_quarter_left", "three_quarter_right"),
+        "full_body": ("full_body", "full_body_standing"),
+    }
+    # the view names tools/codex_stills.py writes (assets/anchors/views/<char id>__<name>.png)
+    _CODEX_VIEW_NAMES = {"front_neutral": "front", "back_ots": "back"}
+
+    @classmethod
+    def _find_view_file(cls, char_info: Dict[str, Any], key: str, anchors_dir: Path) -> Optional[Path]:
+        """One view file of a character: the bible's configured name, then the ref_pack naming convention, then the
+        codex_stills folder. ``None`` when none of them exists."""
+        turnaround = char_info.get("turnaround_images")
+        if isinstance(turnaround, dict) and turnaround.get(key):
+            tp = cls._anchor_path(turnaround[key], anchors_dir)
+            if tp.is_file():
+                return tp
+        anchor_raw = char_info.get("anchor_image")
+        if anchor_raw:
+            anchor = cls._anchor_path(anchor_raw, anchors_dir)
+            if anchor.is_file():
+                tp = ref_pack._view_target(anchors_dir, anchor, key)
+                if tp.is_file():
+                    return tp
+        cid = str(char_info.get("id") or "")
+        if cid:
+            tp = Path(anchors_dir) / "views" / f"{cid}__{cls._CODEX_VIEW_NAMES.get(key, key)}.png"
+            if tp.is_file():
+                return tp
+        return None
+
     @staticmethod
     def _resolve_character_ref(
         char_info: Optional[Dict[str, Any]],
@@ -400,21 +433,19 @@ class KeyframeComposer:
         if not char_info:
             return None
         f_low = (framing or "").lower()
-        turnaround = char_info.get("turnaround_images") or {}
-        preferred_key: Optional[str] = None
-        if isinstance(turnaround, dict) and turnaround:
-            if "profile" in f_low:
-                preferred_key = "profile"
-            elif "ots" in f_low or "over-the-shoulder" in f_low or "over the shoulder" in f_low:
-                preferred_key = "three_quarter"
-            elif "wide" in f_low:
-                preferred_key = "full_body"
-            elif "three-quarter" in f_low or "three quarter" in f_low:
-                preferred_key = "three_quarter"
-
-            if preferred_key and turnaround.get(preferred_key):
-                tp = KeyframeComposer._anchor_path(turnaround[preferred_key], anchors_dir)
-                if tp.is_file():
+        group: Optional[str] = None
+        if "profile" in f_low:
+            group = "profile"
+        elif "ots" in f_low or "over-the-shoulder" in f_low or "over the shoulder" in f_low:
+            group = "three_quarter"
+        elif "wide" in f_low:
+            group = "full_body"
+        elif "three-quarter" in f_low or "three quarter" in f_low:
+            group = "three_quarter"
+        if group:
+            for key in KeyframeComposer._VIEW_PREFS[group]:
+                tp = KeyframeComposer._find_view_file(char_info, key, anchors_dir)
+                if tp is not None:
                     return tp
 
         anchor_raw = char_info.get("anchor_image")

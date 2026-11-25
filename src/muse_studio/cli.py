@@ -849,7 +849,8 @@ def cmd_preflight(args) -> int:
         "warnings": cov_warnings,
         "kf_staging_warnings": staging_warnings,
         "kf_face_warnings": face_warnings,
-        "kf_face_check": {k: face_summary.get(k) for k in ("checked", "weak", "skipped", "unmeasured", "not_required")},
+        "kf_face_check": {k: face_summary.get(k) for k in ("checked", "weak", "skipped", "unmeasured", "not_required")
+                          + (("unverified_by_design",) if face_summary.get("unverified_by_design") else ())},
         "strict_face": strict_face,
         "framing_gate_warnings": framing_warnings,
         "framing_gate": {k: framing_summary.get(k) for k in ("lead", "counts", "skipped")},
@@ -1266,7 +1267,8 @@ def _face_gate_inputs(pdir: Path) -> Tuple[Optional[str], List[Dict[str, Any]], 
 
 
 def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]], lead: Optional[str],
-                    setup_error: Optional[str] = None) -> Dict[str, Any]:
+                    setup_error: Optional[str] = None,
+                    lead_counts: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
     """A copy of ``shot`` carrying the ``face_gate`` context (anchor images + SHA-256, keyframe, lead) the QC engine's
     take identity gate reads; being part of the shot record it is part of the QC cache key, so a new anchor re-audits.
     A shot that lists characters whose context cannot be prepared gets an explicit NOT_RUN block (reason recorded by the
@@ -1284,7 +1286,8 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
         # T2: the compiler drops lead_face_required; read the framing-gate flag back from beats.json by beat_id
         flagged = framing_gate.shot_with_beat_flag(shot, pdir)
         ctx = face_identity.build_context(flagged, chars, face_identity.anchors_dir_for(shot, pdir), lead=lead,
-                                         ref_pack_v2=face_identity.ref_pack_v2_for_project(pdir))
+                                         ref_pack_v2=face_identity.ref_pack_v2_for_project(pdir),
+                                         lead_counts=lead_counts)
     except Exception as exc:  # noqa: BLE001
         return not_run(f"FACE_GATE_CONTEXT_ERROR: {type(exc).__name__}: {exc}")
     return {**shot, "face_gate": ctx} if ctx.get("anchors") else shot
@@ -1315,6 +1318,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
     if scope is not None:
         stats["qc_scope_shots"] = len(scope)
     lead_id, bible_chars, gate_setup_error = _face_gate_inputs(pdir)
+    from studio_face.characters import human_counts as _human_counts
+    lead_counts = _human_counts([s for s in shots if isinstance(s, dict)], bible_chars)
     # Only takes rendered for the CURRENT design may win. A shot with no fingerprint knowledge at all (legacy batches)
     # is audited as before, but its winner gets no fingerprint (the next generation run treats it as unproven).
     plans: Dict[str, List[Tuple[Path, Dict[str, Any]]]] = {}
@@ -1361,7 +1366,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
         if eligible:
             strip_p = (strips_dir / f"{sid}_strip.jpg") if args.strips else None
             min_dur = FilmQCEngine.min_duration_for_shot(shot)
-            shots_with_cands.append((_with_face_gate(shot, pdir, bible_chars, lead_id, gate_setup_error), eligible, strip_p, min_dur, render_fp))
+            shots_with_cands.append((_with_face_gate(shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts), eligible, strip_p, min_dur, render_fp))
 
     # Incremental audit: a candidate's `evaluate_generated_clip` result is reused from the cache while its key (engine
     # version, clip SHA-256, shot record, render fingerprint, min duration) is unchanged, and byte-identical candidates
@@ -1595,7 +1600,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
     # Kept takes the agent should still look at: the engine trimmed them on its own (cut / repeated line) or saw a
     # clothing-colour change. Everything else that passed needs no frame review (SPEED_PLAN WS-A).
     _review_codes = ("WARDROBE_DRIFT_REVIEW", "HARD_CUT_TRIMMED", "REPEATED_LINE_TRIMMED",
-                     "FACE_IDENTITY_INCONCLUSIVE_SMALL_FACE")
+                     "FACE_IDENTITY_INCONCLUSIVE_SMALL_FACE", "FACE_UNVERIFIED_BY_DESIGN")
     review_flags: dict[str, list[str]] = {}
     for _sid in passed_clips:
         _hits = [w.split(":", 1)[0] for w in ((per_shot.get(_sid) or {}).get("warnings") or [])

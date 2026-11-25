@@ -27,8 +27,9 @@ from statistics import median
 from typing import Any, Callable
 
 from studio_face.characters import (
-    REF_MIN_SCORE, REF_PACK_GATE_SUFFIX, is_animal, lead_character, ref_pack_enabled, ref_pack_gate_files,
+    REF_MIN_SCORE, REF_PACK_GATE_SUFFIX, is_animal, lead_character, ref_pack_enabled, ref_pack_gate_files, shot_lead,
 )
+from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, unverified_by_design
 
 FACE_ID_MIN = 0.45        # similarity under this = not the character (same person ~0.70, different people ~0.40)
 DRIFT_RUN_S = 1.0         # ... for at least this long after the face matched once
@@ -51,7 +52,10 @@ ADVISORY = "ADVISORY"                 # T2: a lead_face_required-false lead trac
 LEAD_NOT_REQUIRED = "NOT_REQUIRED"    # T2: the record's lead_gate when the lead is marked lead_face_required: false
 INCONCLUSIVE = "INCONCLUSIVE_SMALL_FACE"   # not a PASS and not a REJECT: the agent checks identity visually
 DEFECT_CODE = "FACE_IDENTITY_DRIFT"
-GATE_VERSION = "2026-11-25.3"   # part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
+# part of the shot's ``face_gate`` block, hence of the QC cache key: bump on any judging change
+# .4: characters the shot's opening_state puts back-to-camera / face down / edge-cropped are UNVERIFIED_BY_DESIGN (never
+#     PASS, never REJECT); a shot led by a second character is judged on that character as its lead
+GATE_VERSION = "2026-11-25.4"
 
 PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
           "face_min_height": FACE_MIN_HEIGHT, "min_face_frames": MIN_FACE_FRAMES, "size_tie": SIZE_TIE,
@@ -207,7 +211,8 @@ def _large_off_identity_run(r: dict[str, Any], from_s: float | None, needed_s: f
 def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None, from_s: float | None = None,
                lead: str | None = None, kf_cos: dict[str, float | None] | None = None,
                heights: dict[str, list[list[Any]]] | None = None,
-               advisory: list[str] | tuple[str, ...] | None = None) -> dict[str, Any]:
+               advisory: list[str] | tuple[str, ...] | None = None,
+               unverified: dict[str, str] | None = None) -> dict[str, Any]:
     """Verdict over every gated character. REJECT when any track REJECTs; PASS when at least one is judged and none
     REJECTs; NOT_RUN when no track could be judged. ``kf_cos``: similarity of the shot keyframe to the anchor
     (informational: a keyframe that is already off identity means the shot needs a new keyframe, not another take).
@@ -216,12 +221,21 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
     any sustained run (``DRIFT_RUN_S``) of off-identity faces >= ``SMALL_FACE_HR`` inside the window, judged on its own
     before any downgrade; or a REJECT whose drifting faces have a median height >= ``SMALL_FACE_HR`` or unknown size.
     Any other non-PASS outcome becomes ``ADVISORY`` (kept in the record with ``advisory_status``, not counted).
-    Nothing else judged -> NOT_APPLICABLE."""
+    Nothing else judged -> NOT_APPLICABLE.
+
+    ``unverified`` (``{character id: reason}``, from the shot's ``opening_state``, see ``design_exempt``): such a
+    character's track is ``UNVERIFIED_BY_DESIGN`` whatever its samples say (its face is back-to-camera, down or cut by
+    the frame edge): never PASS and never REJECT, the measured status is kept as ``judged_status``. Nothing else judged
+    -> the take is ``UNVERIFIED_BY_DESIGN`` with the reasons."""
     per = {cid: judge_face_track(s, needed_s=needed_s, from_s=from_s,
                                  min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
                                  heights=(heights or {}).get(cid), kf_anchor_cos=(kf_cos or {}).get(cid))
            for cid, s in tracks.items()}
-    adv = sorted({str(c) for c in advisory or []})
+    ubd = {str(c): str(why) for c, why in (unverified or {}).items() if str(c) in per}
+    for cid, why in ubd.items():
+        per[cid]["judged_status"], per[cid]["status"] = per[cid]["status"], UNVERIFIED_BY_DESIGN
+        per[cid]["unverified_reason"] = why
+    adv = sorted({str(c) for c in advisory or [] if str(c) not in ubd})
     for cid in adv:
         r = per.get(cid)
         if r is None or r["status"] == PASS:
@@ -242,9 +256,14 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
     inc = [c for c, r in per.items() if r["status"] == INCONCLUSIVE]
     ok = [c for c, r in per.items() if r["status"] == PASS]
     advised = [c for c, r in per.items() if r["status"] == ADVISORY]
-    status = REJECT if bad else INCONCLUSIVE if inc else PASS if ok else NOT_APPLICABLE if advised else NOT_RUN
+    status = (REJECT if bad else INCONCLUSIVE if inc else UNVERIFIED_BY_DESIGN if ubd else PASS if ok
+              else NOT_APPLICABLE if advised else NOT_RUN)
     res: dict[str, Any] = {"status": status, "params": PARAMS, "lead": lead, "characters": per,
                            "reject_characters": bad}
+    if ubd:
+        res["unverified_by_design"] = ubd
+        if status == UNVERIFIED_BY_DESIGN:   # the other characters' tracks stay in ``characters``
+            res["reason"] = "; ".join(f"{c}: {w}" for c, w in sorted(ubd.items()))
     if adv:
         res["advisory_characters"] = adv
         if lead in adv:
@@ -273,7 +292,7 @@ def rejudge(result: dict[str, Any], *, needed_s: float | None, from_s: float | N
     heights = {cid: r["heights"] for cid, r in chars.items() if r.get("heights")}
     out = judge_take(tracks, needed_s=needed_s, from_s=from_s, lead=result.get("lead"),
                      kf_cos=result.get("keyframe_anchor_cos"), heights=heights,
-                     advisory=result.get("advisory_characters"))
+                     advisory=result.get("advisory_characters"), unverified=result.get("unverified_by_design"))
     out["from_s"] = None if from_s is None else round(float(from_s), 2)
     out["needed_s"] = None if needed_s is None else round(float(needed_s), 2)
     return out
@@ -484,11 +503,15 @@ def anchors_dir_for(shot: dict[str, Any], project_dir: Path | None = None) -> Pa
 
 
 def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir: Path | None, *,
-                  lead: str | None = None, ref_pack_v2: bool = False) -> dict[str, Any]:
+                  lead: str | None = None, ref_pack_v2: bool = False,
+                  lead_counts: dict[str, int] | None = None) -> dict[str, Any]:
     """The JSON ``face_gate`` block put into a shot record: the expected human characters that have anchor images
     (path + sha, so the QC cache key follows the anchors), the lead and the shot keyframe. Empty ``anchors`` when the
     shot has no gated character. ``ref_pack_v2`` (world_rules flag, default OFF) swaps in the v2 reference set and appends
-    ``REF_PACK_GATE_SUFFIX`` to the gate version; OFF is the old behaviour byte for byte."""
+    ``REF_PACK_GATE_SUFFIX`` to the gate version. ``lead`` is the FILM lead; the block's ``lead`` is the shot's own
+    (``shot_lead``: the film lead when the shot lists it, else its primary / most frequent listed human, ``lead_counts``
+    = shots per human) so a Jaylen-led shot is judged on Jaylen. ``unverified_by_design`` lists the gated characters
+    whose face ``opening_state`` puts out of reach (see ``design_exempt``)."""
     by_id = {str(c.get("id")): c for c in chars if isinstance(c, dict) and c.get("id")}
     anchors: dict[str, list[list[str]]] = {}
     if anchors_dir is not None:
@@ -508,8 +531,12 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     ff = shot.get("first_frame_path")
     ffp = Path(ff) if isinstance(ff, str) and ff else None
     kf = [str(ffp), _sha(ffp)] if ffp is not None and ffp.is_file() else None
+    lead = shot_lead(shot, chars, lead, lead_counts) if lead else None
     ctx: dict[str, Any] = {"anchors": anchors, "keyframe": kf, "lead": lead,
            "gate": GATE_VERSION + (REF_PACK_GATE_SUFFIX if ref_pack_v2 else "")}
+    exempt = {c: why for c, why in unverified_by_design(shot, chars).items() if c in anchors}
+    if exempt:
+        ctx["unverified_by_design"] = exempt
     if shot.get("lead_face_required") is False and lead:
         # T2 framing gate: the lead is off-face by design (wide, back, insert, OTS): identity is carried by costume and
         # continuity. The gate still runs, advisory for the lead: a small, missing or weak lead face is recorded, never
@@ -599,4 +626,5 @@ def _run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None 
     except Exception as exc:   # noqa: BLE001 - a broken gate is recorded, never a silent PASS
         return {"status": NOT_RUN, "reason": f"GATE_ERROR: {type(exc).__name__}: {exc}"[:200], "params": PARAMS}
     return judge_take(tracks, needed_s=needed_s, lead=ctx.get("lead"), kf_cos=kf_cos, heights=heights,
-                      advisory=ctx.get("advisory"))   # T2: lead_face_required false (see build_context)
+                      advisory=ctx.get("advisory"),   # T2: lead_face_required false (see build_context)
+                      unverified=ctx.get("unverified_by_design"))

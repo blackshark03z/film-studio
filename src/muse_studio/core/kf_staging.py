@@ -410,24 +410,14 @@ def rekey_findings(shots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 # cannot verify identity and the video model cannot hold it (L69: 7 farmer25 shots failed 4-7 sends each). No beat or
 # shot field marks "identity-critical" in the code, so this is WARN only.
 _FULL_RE = re.compile(r"\bfull[- ](?:body|shot|figure|length)\b|\bfigure in full\b", re.I)
-_PLACE = r"(?:road|street|path|hall|hallway|corridor|lane|row|aisle|track|valley|river|field|line|slope|tunnel)"
-_FACE_AWAY_RE = re.compile(
-    r"\b(?:(?:face|head|gaze|eyes?|chin)\s+(?:is\s+|are\s+)?(?:down(?:cast|ward)?|lowered|bowed|averted|turned away|"
-    r"away|hidden|buried)|(?:looks?|looking|stares?|staring|gazes?|gazing|eyes?)\s+(?:down(?!\s+(?:the|a|an)\s+(?:\w+\s+){0,2}"
-    + _PLACE + r"\b)|away)|heads?\s+(?:down|bowed|"
-    r"lowered)|(?:back|rear) (?:is )?(?:to|toward|towards) (?:the )?camera|faces? away|turned away|"
-    r"(?:seen|shown|shot|filmed|viewed|framed|photographed|glimpsed|view|angle)\s+from behind)\b", re.I)
-# "does not look away", "never once looks away": the direction is denied, not directed
-_NEGATED_RE = re.compile(r"(?:\bnot|n['’]t|\bnever|\bno longer|\bwithout|\bnor)\s+(?:\w+\s+){0,2}$", re.I)
 
 
 def face_away_phrase(text: str) -> str:
     """The first phrase of ``text`` that puts the lead's face down/away, or ``""``. A negated phrase ('does not look
-    away'), 'lit from behind' and 'looks down the road' are not a face turned away."""
-    for m in _FACE_AWAY_RE.finditer(text or ""):
-        if not _NEGATED_RE.search(text[max(0, m.start() - 32):m.start()]):
-            return m.group(0)
-    return ""
+    away'), 'lit from behind' and 'looks down the road' are not a face turned away. (The rule lives in the neutral
+    ``studio_face.design_exempt``: the keyframe check and the take gate use the same one.)"""
+    from studio_face.design_exempt import face_away_phrase as _rule  # neutral package (import boundary)
+    return _rule(text)
 
 
 def is_insert_item(it: Dict[str, Any]) -> bool:

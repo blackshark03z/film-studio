@@ -74,6 +74,13 @@
   - Open Mediums R2a/R2b/R3a are fixed in the autopilot round.
   - S1 continues with the autopilot fixes, then wires take_chaining.chain_dependencies().
   - S2b: Codex round 3 no High (3 P2 logged); commit after the full suite.
+- 20:00 S2b merged (5df559ff). GATE_VERSION 2026-11-25.4, KF_CHECK_VERSION 2026-11-25.2. 522 tests pass on main.
+  - Back-to-camera / edge-cropped leads declared in opening_state give UNVERIFIED_BY_DESIGN.
+  - Duplicates among extras are a note.
+  - Each shot is checked against its own lead.
+  - Ref view names now resolve.
+  - 3 fail-closed P2 parsing edges are in GAPS_FOUND.
+  - S2 session is done; S4 and gpt1min are done. Only S1 (autopilot) is still running.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),

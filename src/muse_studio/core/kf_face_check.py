@@ -64,12 +64,14 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
     ``faces_fn(path)`` / ``refs_fn({cid: [anchor paths]})`` are injectable for tests (default: the take gate's
     ``real_faces`` / ``reference_embeddings_from_paths``). ``only_ids`` limits the shots (the rest are not counted)."""
     from studio_face import face_identity as fi
-    from studio_face.characters import lead_character
+    from studio_face.characters import human_counts, lead_character, shot_lead
+    from studio_face.design_exempt import UNVERIFIED_BY_DESIGN
     summary: Dict[str, Any] = {"checked": 0, "weak": 0, "skipped": None, "unmeasured": [], "rows": [],
-                               "not_required": []}
+                               "not_required": [], "unverified_by_design": []}
     shots = [s for s in shots if isinstance(s, dict)]
     chars = [c for c in (bible or {}).get("characters") or [] if isinstance(c, dict)]
     lead = lead_character(shots, chars, bible=bible)
+    counts = human_counts(shots, chars)
     if not lead:
         summary["skipped"] = "NO_LEAD"
         return [], summary
@@ -99,11 +101,18 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
         sid = str(shot.get("shot_id") or "")
         if keep is not None and sid not in keep:
             continue
-        present = [str(c) for c in shot.get("characters_present") or []]
-        if lead not in present or kf_staging.is_insert_item(shot):
+        slead = shot_lead(shot, chars, lead, counts)   # the shot's own lead: a Jaylen-led shot is checked on Jaylen
+        if slead is None or kf_staging.is_insert_item(shot):
             continue
         # T2: off-face by design -> advisory: measured when a still exists, but only a large off-identity lead face
         # (a wrong person, not a small / turned one) is a finding; never "unmeasured"
+        ctx = fi.build_context(shot, chars, anchors_dir, lead=lead, ref_pack_v2=pack_v2, lead_counts=counts)
+        if slead in (ctx.get("unverified_by_design") or {}):
+            # opening_state puts this face back-to-camera / down / cut by the frame edge: recorded, never PASS or WEAK
+            summary["unverified_by_design"].append(sid)
+            summary["rows"].append({"shot_id": sid, "status": UNVERIFIED_BY_DESIGN,
+                                    "reason": ctx["unverified_by_design"][slead]})
+            continue
         advisory = not framing_gate.lead_face_required(shot, beats.get(str(shot.get("beat_id"))))
         if advisory:
             summary["not_required"].append(sid)
@@ -112,12 +121,11 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
             if not advisory:
                 summary["unmeasured"].append(f"{sid}:NO_KEYFRAME")   # strict refuses it; preflight's KEYFRAME_MISSING may too
             continue
-        ctx = fi.build_context(shot, chars, anchors_dir, lead=lead, ref_pack_v2=pack_v2)
         for cid, lst in (ctx.get("anchors") or {}).items():
             if cid not in ref_cache:
                 ref_cache[cid] = (refs_fn({cid: [p for p, _ in lst]}) or {}).get(cid, [])
         refs = {cid: ref_cache[cid] for cid in (ctx.get("anchors") or {}) if ref_cache.get(cid)}
-        rep = fi.judge_keyframe_face(faces_fn(Path(ff)), refs, lead)
+        rep = fi.judge_keyframe_face(faces_fn(Path(ff)), refs, slead)
         if rep["status"] == fi.NOT_RUN:
             summary["rows"].append({"shot_id": sid, **{k: rep.get(k) for k in ("status", "reason")},
                                     **({"advisory": True} if advisory else {})})
