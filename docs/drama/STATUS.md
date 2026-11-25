@@ -56,6 +56,17 @@
   - COUNT_DUPLICATE on extras;
   - second-character-led shots get no identity check;
   - `profile` ref key.
+- 18:40 WP-S3 merged (44a65832): take_chaining_v1, default OFF, option A only.
+  - Option A: the previous accepted take's trim-out frame is used as a still ref, max depth 2.
+  - Codex rounds 1-4 BLOCKed and every High was fixed; round 5 found no High.
+  - farmer25 dry run: 36 pairs CHAIN.
+  - Open risk: the QC write in cli.py holds no film lock (GAPS_FOUND).
+  - Not yet wired into the S1 autopilot (S1 consumes chain_dependencies later).
+- S1 fixes on its branch:
+  - 70fe8eb5: the budget double count.
+  - 1b6ddbe2: receipt drift. Held job dbe4532e8bf4 reconciled, 5 takes registered, acc_aecf92e2 ACTIVE again.
+  - S1 interim Codex review is running; the coordinator merges that point before the next real run.
+- S2b (identity gate gaps): tests written, Codex running.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
