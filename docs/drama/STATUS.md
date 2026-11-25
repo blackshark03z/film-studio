@@ -1,3 +1,36 @@
+# 2026-11-25 ~11:00 — scope freeze until the CH05-06 sample is delivered
+- Decision (coordinator, after Owner asked when the project ends): the only goal is the CH05-06 sample + BENCHMARK.md.
+  No new pipeline workstreams until it is delivered; open lessons/D-items go to a backlog. Still in flight and kept:
+  WS-C D29b/D29c (vid11 -> S523, 3 quarantined leases) and the L68 gamma test (sample exposure).
+- Stop rule for the restaged L69 shots: max 2 video sends each on -5; then best take trimmed to its passing window
+  or cut on the best existing take, residual defect logged in SAMPLE_REVIEW.md. No 3rd send.
+- Done = CH05-06 re-assembled with all checks run, BENCHMARK.md written, sample handed to the Owner (acceptance is
+  Owner-reserved).
+- Tag studio-rt-20261125-5 (85b179f1, manifest sha256 858f1558...edf1) built + pushed; farmer25 videos use -5 with
+  --strict-face. -3 kept (in use).
+
+# 2026-11-25 ~09:00 — D29 + L66/L68c/L69a/L68d/L69b/KF exposure merged; tag -4; a47 reconciled
+- Merged on main (pushed e9d81281): D29 021f5473 (`lane intake --reconcile-request-held`; reconcile accepts an
+  already-final broker child only when it agrees: RESULT spent>0, FAILED_TERMINAL spent 0); WS-A 7d7594c2 (L66
+  DEFECT_BURNED_TEXT reject, L68c take EXPOSURE_LOW warning, QC_ENGINE_VERSION 2026-11-25.4); WS-B 1e6c5ebc (L69a
+  LEAD_FACE_UNVERIFIABLE warning, L68d dim-keyframe note); WS-A 6ed13a84 (KF_EXPOSURE_LOW < 64 at keyframe review,
+  calibrated take_Y = 0.94*kf_Y + 0.12 on 311 pairs; lesson L70 = p1_farmer_demo S10 burned subtitle, shipped take clean);
+  WS-B e9d81281 (L69b keyframe lead-face preflight KF_LEAD_FACE_WEAK in `preflight` + `lane_plan.spec`, WARN by
+  default, `--strict-face` refuses weak or unmeasured lead shots; Opus review NO HIGH).
+- Tests: D29/QC/kf round 376 passed; after the last two merges 211 passed (kf_face_check, kf_staging, preflight,
+  face gate, design lock, p1 lane design, d25, ledger lock, burned_text_exposure).
+- Tag studio-rt-20261125-4 (1e6c5ebc, manifest eb519b7a...e1e) built + pushed; -2 pruned. Next build must use
+  `--browsers-from D:/film-work/_rt/studio-rt-20261125-4.browsers`. Tag -5 waits for D29b/D29c.
+- a47efd8404c3 (vid6_a) reconciled on D29 code: REGISTERED, S502_t6/S509_t6 registered (extra candidates for
+  farmer25), S602/S604/S605/S609 FAILED_TERMINAL. qc-audit post step still FAILED: farmer25's own qc_audit holds the
+  project lock; retry `studio lane intake --job a47efd8404c3` when it is free (plain intake re-runs owed post steps).
+- vid11 jobs: `--reconcile-request-held` refuses because S518/S613 are SLOT_INELIGIBLE_DESIGN_CHANGED after the L69
+  restage -> D29b to WS-C (settle such RESULT children INELIGIBLE_SPENT so S508/S522/S523 can register).
+- 7b6707c5fb12 (kf_redo4a3 stills): recover-result NO_RESULT -> D29c to WS-C (`--reconcile-no-result`, gate: NO_RESULT
+  record >= 2 h after prompt_send; children FAILED_TERMINAL NO_RESULT_ABANDONED, lease RELEASED).
+- After tag -5: run both reconciles; 3 quarantined leases should end RELEASED. Codex out of quota until 2026-11-27 19:12:
+  reviews go to read-only Opus subagents.
+
 # 2026-11-25 07:00 — held-job cleanup; D29 to WS-C; farmer25 restage unblocked
 - D26-held jobs farmer25 vid11_s17b (4c9cfae82e2e) and vid11_s18b (dc2da40bdf76): all children
   REQUEST_MODIFIED_OR_MISSING, but the request now passes sha/batch/_same_slot_set; lane_result COMPLETED 5 RESULT
