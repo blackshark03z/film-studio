@@ -1,3 +1,17 @@
+# 2026-11-25 ~13:15 — all 3 quarantined leases closed; tag -9 (-8 is docs-only)
+- 27ef27a1 (WS-C, merged d72399ff): a proven MUSE_TASK_FAILED from a conclusive discovery now writes
+  no_result_check.json (outcome MUSE_TASK_FAILED + muse_failure) so --reconcile-no-result can close it. 161 passed.
+- studio-rt-20261125-8 was cut on b7745eed BEFORE the merge (ff failed, hidden by a pipe): docs-only, same code as -7.
+  studio-rt-20261125-9 (d72399ff, manifest 6bd97683...) is the D29c tag. -7 pruned; -5 kept (queued job). Next build:
+  --browsers-from D:/film-work/_rt/studio-rt-20261125-9.browsers. Lesson: run merges with `set -o pipefail`.
+- 7b6707c5fb12 (kf_redo4a3 stills, acc_aecf92e2): Muse task "Failed to generate keyframes and receipts" -> record ->
+  --reconcile-no-result: KF_S518/S520/S610 FAILED_TERMINAL NO_RESULT_ABANDONED, broker settled, lease released.
+- vid11 s17b/s18b --reconcile-request-held: S508_t3/t4, S522_t4/t5, S523_t3/t4 REGISTERED; S518/S613
+  INELIGIBLE_SPENT; both leases released. farmer25 told to face-gate them with mix14.
+- Per-job qc-audit keeps failing on the farmer25 project lock (a47, vid11 s17b: exit 3 / 143): concurrent intakes
+  collide with a running qc_audit. Project-wide QC at re-assembly covers these jobs. Backlog: per-job qc-audit should
+  queue or scope to the job instead of failing.
+
 # 2026-11-25 ~12:00 — D29b/D29c + D29c discovery fix merged; tags -6, -7
 - Merged (ff from WS-C): 22ecca8c D29b INELIGIBLE_SPENT reconcile + D29c no-result reconcile; 73be91b7 recover-result
   --discover now also scans Activity tasks when the receipt chat URL holds no zip (before, a known chat URL skipped
