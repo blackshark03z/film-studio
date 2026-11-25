@@ -768,6 +768,10 @@ def tightness(framing: Any) -> int:
     rank = TIGHTNESS.get(size, 4)
     if size in ("TWO", "OTS"):
         f = str(framing or "").lower()
+        if "extreme close" in f:
+            return TIGHTNESS["ECU"]
+        if "extreme wide" in f or "extreme long" in f:
+            return TIGHTNESS["EWS"]
         if "close" in f:
             return TIGHTNESS["MCU"]   # faces at MCU size: tighter than a Medium Shot
         if "medium wide" in f or "medium long" in f or "full" in f:

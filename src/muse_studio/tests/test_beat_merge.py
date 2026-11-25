@@ -221,6 +221,8 @@ def test_a_close_two_shot_member_never_tightens_medium_members():
     ("Close Two-shot", "MCU"), ("Medium Close Two-shot", "MCU"), ("Extreme Close Two-shot", "ECU"),
     ("Two-shot", "TWO"), ("Medium Two-shot", "TWO"), ("Wide Two-shot", "WS"), ("Full Two-shot", "MWS"),
     ("Close Over-the-shoulder", "MCU"), ("Over-the-shoulder", "OTS"),
+    ("Extreme Close Over-the-shoulder", "ECU"), ("Extreme Wide Over-the-shoulder", "EWS"),
+    ("Extreme Long Over-the-shoulder", "EWS"), ("Extreme Wide Two-shot", "EWS"),
     ("Medium Shot", "MS"), ("Wide Shot", "WS"), ("Close-up", "CU"),
 ])
 def test_tightness_reads_the_size_qualifier_of_two_shots_and_ots(framing, rank):
@@ -435,3 +437,14 @@ def test_qc_trim_window_keeps_the_whole_business(tmp_path, monkeypatch):
 def test_qc_engine_version_was_bumped_for_the_business_window():
     from muse_studio.core.film_qc_engine import QC_ENGINE_VERSION
     assert QC_ENGINE_VERSION >= "2026-11-25.8"
+
+
+@pytest.mark.parametrize("framings, widest", [
+    (["Extreme Close Over-the-shoulder", "Medium Close-up"], "Medium Close-up"),
+    (["Wide Shot", "Extreme Wide Over-the-shoulder"], "Extreme Wide Over-the-shoulder"),
+])
+def test_extreme_qualified_ots_never_tightens_a_merge(framings, widest):
+    beats = [_b(1, framing=framings[0], target_trim_duration_s=3.0),
+             _b(2, "Anna sips.", framing=framings[1], target_trim_duration_s=3.0)]
+    out, _ = _merge(beats)
+    assert len(out) == 1 and out[0]["framing"] == widest
