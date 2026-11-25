@@ -82,6 +82,7 @@ class World:
             "film_root": str(self.film), "muse_film": str(self.muse), "muse_tag": "tag", "python": "py",
             "accounts": ["A"], "stills": self.stills, "video": self.video, "needs": self.needs, "max_sends": 40,
             "backoff_s": 1, "max_wait_s": 5, "max_account_waits": 3, "reconcile_settle_s": 10, "held_max_wait_s": 100,
+            "jobs_db": str(tmp / "jobs.sqlite3"), "broker_db": str(tmp / "broker.sqlite3"),   # never the real DBs
             **over}
         self.spec_path = tmp / "spec.json"
 

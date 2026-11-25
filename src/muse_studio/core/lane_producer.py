@@ -949,7 +949,8 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         old_rec = old.get("reclassified") if isinstance(old.get("reclassified"), dict) else None
         if json.loads(json.dumps(new)) == {k: v for k, v in old.items() if k != "reclassified"}:
             # same classification; a job reclassified before the citation existed gets it now (interim review R3)
-            if not (old_rec is not None and cite and any(old_rec.get(k) != v for k, v in cite.items())):
+            # never REPLACE an existing citation (interim R3a): a zip whose sha256 no longer matches stays a mismatch
+            if not (old_rec is not None and cite and "result_zip_sha256" not in old_rec):
                 return {"changed": False, "batch_id": batch_id, "prev": None, "before": before, "after": after}
             new["reclassified"] = {**old_rec, **cite, "cited_at": at}
         else:

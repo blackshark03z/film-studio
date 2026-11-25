@@ -231,6 +231,7 @@ class Ctx:
         self.router = CausalRepairRouter(max_attempts=self.max_attempts)
         self.floor = float(os.environ.get("AFP_MIN_FREE_GB") or 5.0)
         self._manifest: Optional[Dict[str, Any]] = None
+        self._defer = 0   # F1: >0 while on_row builds one atomic state commit
 
     # -- bookkeeping --
     @property
@@ -247,7 +248,9 @@ class Ctx:
     def iso(self) -> str:
         return datetime.fromtimestamp(self.now(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def save(self) -> None:
+    def save(self, force: bool = False) -> None:
+        if getattr(self, "_defer", 0) and not force:
+            return   # F1: on_row saves once, after processed + pending + fed_waves are all in place
         _write_json(self.D / "autopilot_state.json", self.st)
 
     def sleep(self, secs: float) -> None:
@@ -278,13 +281,14 @@ class Ctx:
     def _approvals(self) -> Path:
         return self.D / "approvals.jsonl"
 
-    def _jsonl(self, name: str, row: Dict[str, Any]) -> None:
+    def _jsonl(self, name: str, row: Dict[str, Any]) -> bool:
         try:
             self.D.mkdir(parents=True, exist_ok=True)
             with open(self.D / name, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
         except OSError:
-            pass
+            return False
+        return True
 
     def manifest_shot(self, sid: str) -> Dict[str, Any]:
         if self._manifest is None:
@@ -334,14 +338,20 @@ class Ctx:
     def on_row(self, wid: str, row: Mapping[str, Any]) -> Tuple[List[Any], str]:
         """The feed body (R1/R7): process the wave, validate + persist the follow-ups BEFORE returning them."""
         with self.lock:
-            new, stop = self.process_wave(wid, row, True)
             waves: List[Any] = []
+            self._defer += 1
+            try:
+                new, stop = self.process_wave(wid, row, True)
+                if new:
+                    waves = LR.load_plan({**self.base, "waves": new, "logs_dir": str(self.D)})["waves"]
+                    self.st["fed_waves"].extend(new)
+            finally:
+                self._defer -= 1
+            # F1: ONE commit holds the processed row, the follow-ups' pending/wmeta/sends AND their wave definitions;
+            # the plan file is derived from it (run_current rewrites it from the state before any replay).
+            self.save()
             if new:
-                cur = self.st["current"]
-                waves = LR.load_plan({**self.base, "waves": new, "logs_dir": str(self.D)})["waves"]
-                self.st["fed_waves"].extend(new)
-                self._write_plan(cur)
-                self.save()
+                self._write_plan(self.st["current"])
             return waves, stop
 
     def feed(self, w: Any, state: str, detail: Dict[str, Any]) -> Tuple[List[Any], str]:   # the runner callback
@@ -373,11 +383,18 @@ class Ctx:
         ids = [i for i in meta["ids"] if i in amb] or list(meta["ids"])
         jd, now = str(row.get("job_dir") or ""), self.now()
         for i in ids:
-            self.st["held"][i] = {"since": now, "job_dir": jd, "next_try": now + self.cfg["reconcile_settle_s"],
-                                  "wave": wid, "tries": 0, "kind": meta["kind"]}
+            self._hold(jd, i, wid, meta["kind"], now)
         if not jd:
             self.stop("STOP_HELD", f"held with no job dir known: {','.join(ids)}", ids)
         return set(ids)
+
+    def _hold(self, jd: str, sid: str, wid: str, kind: str, now: float) -> None:
+        """F4: one held entry per (job, shot): two variant takes of one shot held in two jobs keep both pointers."""
+        self.st["held"][f"{jd}|{sid}"] = {"since": now, "job_dir": jd, "sid": sid, "wave": wid, "tries": 0, "kind": kind,
+                                          "next_try": now + self.cfg["reconcile_settle_s"]}
+
+    def _held_ids(self) -> Set[str]:
+        return {str(h.get("sid") or k) for k, h in self.st["held"].items()}
 
     def _breaker(self, row: Mapping[str, Any]) -> None:
         if not row.get("job_dir"):
@@ -403,7 +420,11 @@ class Ctx:
                 self.stills[i]["pending"].remove(wid)
         if not jd:
             for i in ids:
-                self._unsent("stills", i, row)
+                if row.get("state") == "DONE":   # F2: it ran; never refund or resend on missing evidence
+                    if self.stills[i]["status"] == "PENDING":
+                        self.set_status("stills", i, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+                else:
+                    self._unsent("stills", i, row)
             return
         self.st["jobs"][jd] = {"wave": wid, "slots": ids}
         held = self._detect_held(wid, row, meta)
@@ -437,13 +458,15 @@ class Ctx:
             self.set_status("stills", ident, "FLAGGED", code or f"PROMOTE_RC_{rc}")
             return
         sha = _sha256(Path(path))
+        seen = {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
+        if (ident, sha) not in seen and not self._jsonl(
+                "approvals.jsonl", {"at": self.iso(), "kind": "still", "id": ident, "take": path, "sha256": sha,
+                                    "kf_verdict": dict(krow), "signed": SIGNED}):
+            self.set_status("stills", ident, "FLAGGED", "APPROVAL_NOT_RECORDED")   # F5: no signature, no PASS
+            return
         it.update(promoted=path, redo=False, correction="")
         self.set_status("stills", ident, "PASS", "")
         self.st["metrics"]["still_pass_at"][ident] = self.now()
-        seen = {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
-        if (ident, sha) not in seen:
-            self._jsonl("approvals.jsonl", {"at": self.iso(), "kind": "still", "id": ident, "take": path, "sha256": sha,
-                                            "kf_verdict": dict(krow), "signed": SIGNED})
         for sid, need in self.cfg["needs"].items():
             sh = self.video.get(sid)
             if sh and ident in need and sh["status"] == "PENDING" and all(self.stills[n]["status"] == "PASS" for n in need) \
@@ -493,7 +516,9 @@ class Ctx:
             it = self.video[sid]
             if sid in held or it["status"] != "PENDING" or it["pending"]:
                 continue   # held / settled / a sibling (variant) wave still in flight: its verdict decides
-            if not it["sent_any"]:
+            if not it["sent_any"] and row.get("state") == "DONE":   # F2: it ran; never refund or resend
+                self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+            elif not it["sent_any"]:
                 self._unsent("video", sid, row)
             elif not it["reg_any"]:
                 self._retry_or_cap("video", sid, "NOT_REGISTERED")
@@ -508,11 +533,9 @@ class Ctx:
             self.set_status("video", sid, "PASS", "")
             return
         if reason == "LANE_CUSTODY_AMBIGUOUS":
-            now = self.now()
-            self.st["held"][sid] = {"since": now, "job_dir": str(row.get("job_dir") or ""),
-                                    "next_try": now + self.cfg["reconcile_settle_s"], "wave": meta.get("wave", ""),
-                                    "tries": 0, "kind": "video"}
-            if not self.st["held"][sid]["job_dir"]:
+            jd = str(row.get("job_dir") or "")
+            self._hold(jd, sid, str(meta.get("wave", "")), "video", self.now())
+            if not jd:
                 self.stop("STOP_HELD", f"{sid} is LANE_CUSTODY_AMBIGUOUS and no job dir is known", [sid])
         elif reason in MISSING_REASONS:
             self._retry_or_cap("video", sid, reason)
@@ -573,7 +596,7 @@ class Ctx:
 
     def pick(self, single: bool = False, both: bool = False) -> Tuple[List[str], List[str]]:
         """(stills, video) ready to send now: not in flight, not held. Round mode: stills first, else video."""
-        held = self.st["held"]
+        held = self._held_ids()
         for i, it in self.stills.items():   # a still PENDING at its cap can never be sent again
             if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts:
                 self.set_status("stills", i, "CAPPED", "KF_CHECK_UNRESOLVED")
@@ -623,7 +646,11 @@ class Ctx:
             dest.parent.mkdir(parents=True, exist_ok=True)
             os.replace(tgt, dest)
             it["moved_from"], it["moved_to"] = str(tgt), str(dest)
-        self.save()
+        d, self._defer = getattr(self, "_defer", 0), 0   # the file moved: record it now (no pending is set yet)
+        try:
+            self.save()
+        finally:
+            self._defer = d
 
     def _variant_ok(self, sid: str) -> bool:
         gen = self.manifest_shot(sid).get("generability")
@@ -808,14 +835,13 @@ class Ctx:
 
     def _junction_in(self, path: Path, root: Path) -> bool:
         try:
-            rel = path.relative_to(root)
+            path.relative_to(root)
         except ValueError:
             return True
-        cur = root
-        if self._reparse(cur):
-            return True
-        for part in rel.parts:
-            cur = cur / part
+        # F6: the path and EVERY ancestor up to the drive (a junction above the project root redirects the delete too)
+        for cur in (path, *path.parents):
+            if cur == Path(cur.anchor):
+                break
             if self._reparse(cur):
                 return True
         return False
@@ -986,10 +1012,11 @@ class Ctx:
     def reconcile_held(self) -> None:
         st, cfg = self.st, self.cfg
         by_job: Dict[str, List[str]] = {}
-        for sid, h in st["held"].items():
-            by_job.setdefault(h["job_dir"], []).append(sid)
-        for jd, sids in by_job.items():
-            h = st["held"][sids[0]]
+        for key, h in st["held"].items():
+            by_job.setdefault(h["job_dir"], []).append(key)
+        for jd, keys in by_job.items():
+            h = st["held"][keys[0]]
+            sids = [str(st["held"][k].get("sid") or k) for k in keys]
             now = self.now()
             if now < h["next_try"]:
                 continue
@@ -1016,15 +1043,64 @@ class Ctx:
             if not ok and why == "UNSETTLED":   # committed but the broker settlement is missing: the idempotent intake
                 self._lane(self._intake_argv(jd))
                 ok, why = self.custody_clear(jd, info)
-            for sid in sids:
-                st["held"][sid]["tries"] += 1
-                st["held"][sid]["next_try"] = now + cfg["reconcile_settle_s"]
+            for k in keys:
+                st["held"][k]["tries"] += 1
+                st["held"][k]["next_try"] = now + cfg["reconcile_settle_s"]
                 if rc1 == 3 and not aged and send is not None:   # discovery ran before send + 2 h: run it once more after
-                    st["held"][sid]["next_try"] = max(st["held"][sid]["next_try"], send + NO_RESULT_MIN_AGE_S + 1)
+                    st["held"][k]["next_try"] = max(st["held"][k]["next_try"], send + NO_RESULT_MIN_AGE_S + 1)
             if ok:
-                for sid in sids:
-                    st["held"].pop(sid, None)
+                for k in keys:
+                    self._consume_reconciled(jd, st["held"].pop(k))
         self.save()
+
+    def _children_states(self, jd: str) -> List[Tuple[str, str]]:
+        """(shot_id, child state) of a job from the jobs DB (read-only); [] = unknown (injected reasons, no DB)."""
+        if self._job_children is not None:
+            return []
+        import sqlite3
+        try:
+            from film_pipeline.agentic import lane_jobs
+            con = sqlite3.connect(f"file:{Path(self.cfg['jobs_db'] or lane_jobs.default_jobs_db()).as_posix()}?mode=ro", uri=True)
+            try:
+                return [(str(r[0]), str(r[1])) for r in con.execute(
+                    "SELECT c.shot_id, c.state FROM children c JOIN jobs j ON j.job_key = c.job_key WHERE j.job_dir = ?",
+                    (jd,))]
+            finally:
+                con.close()
+        except Exception:   # noqa: BLE001
+            return []
+
+    def _consume_reconciled(self, jd: str, h: Mapping[str, Any]) -> None:
+        """F3: custody cleared. Read the reconciled result (kf-check / qc verdict) BEFORE the item may be picked again:
+        a verdict settles it; no verdict with the take registered (or its state unknown) is flagged, never resent; only a
+        take known NOT registered goes back to retry."""
+        sid, kind = str(h.get("sid") or ""), str(h.get("kind") or "video")
+        items = self.stills if kind == "stills" else self.video
+        it = items.get(sid)
+        if it is None or it["status"] != "PENDING" or it["pending"] or sid in self._held_ids():
+            return   # settled, a sibling wave in flight, or another job of the shot still held: that one decides
+        mine = [s for x, s in self._children_states(jd) if x == sid]
+        known_unregistered = bool(mine) and not any(s in REGISTERED for s in mine)
+        if kind == "stills":
+            kf = _read_json(self.film_root / "takes" / "jobs" / jd / "kf_check.json", None)
+            res = [r for r in ((kf or {}).get("results") or []) if isinstance(r, dict)] if isinstance(kf, dict) else []
+            passes = [r for r in res if (r.get("shot_id") or r.get("slot_id")) == sid
+                      and str(r.get("verdict") or "").upper() == "PASS"]
+            if passes:
+                self._promote(sid, passes[-1])
+            elif known_unregistered:
+                self._retry_or_cap("stills", sid, "RECONCILED_NOT_REGISTERED")
+            else:
+                self.set_status("stills", sid, "FLAGGED", "RECONCILED_NO_VERDICT")
+            return
+        status, reason, lines = shot_verdict(_read_json(self.muse / "qc_audit_report.json", {}), sid)
+        if status == "PASS" or reason not in ("MISSING", "LANE_CUSTODY_AMBIGUOUS"):
+            meta = {**(self.st["wmeta"].get(str(h.get("wave") or "")) or {}), "wave": h.get("wave", "")}
+            self._apply_video(sid, status, reason, lines, meta=meta, row={"job_dir": jd})
+        elif known_unregistered:
+            self._retry_or_cap("video", sid, "RECONCILED_NOT_REGISTERED")
+        else:
+            self.set_status("video", sid, "FLAGGED", "RECONCILED_NO_VERDICT")
 
     # -- quota / probes --
     def _stale_probe(self) -> None:
@@ -1059,7 +1135,7 @@ class Ctx:
         sent = 0
         for wid in plan_ids:
             row = rows.get(wid) or {"state": "NOT_RUN", "reason": "never reached the runner"}
-            if row.get("job_dir"):
+            if row.get("job_dir") or row.get("state") == "DONE":   # F2: a DONE wave was sent, evidence or not
                 sent += len(row.get("children") or []) or len((st["wmeta"].get(wid) or {}).get("ids") or [])
             self.process_wave(wid, row, False)
         st["sends"] = max(cur["sends_before"], st["sends"] - cur["budgeted"] + sent)
@@ -1164,6 +1240,7 @@ class Ctx:
         st = self.st
         cur = st["current"]
         plan_path = Path(cur["plan"])
+        self._write_plan(cur)   # F1: the plan always matches the committed state (initial + fed waves)
         if self.cfg["streaming"]:
             rs = _read_json(plan_path.parent / "runner_state.json", {}) or {}
             for w in [x["wave_id"] for x in list(cur["initial"]) + list(st["fed_waves"])]:   # R1 replay
@@ -1384,9 +1461,12 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
     all_pass = all(v == "PASS" for k in items.values() for v in k.values())
     audit_ok = (fa.get("rc") == 0 and not fa.get("scoped") and not fa.get("regressed")) or not st["video"] \
         or not any(v == "PASS" for v in items["video"].values())
-    code = st["stop"] or ("DONE" if all_pass and audit_ok and not not_clear and not st["held"] else "")
+    signed = {r.get("id") for r in ctx._approval_rows() if r.get("kind") == "still"}
+    unsigned = sorted(i for i, v in items["stills"].items() if v == "PASS" and i not in signed)   # F5
+    code = st["stop"] or ("DONE" if all_pass and audit_ok and not not_clear and not st["held"] and not unsigned else "")
     if not code:
-        code = "CUSTODY_OPEN" if not_clear or st["held"] else ("FINAL_AUDIT_FAILED" if all_pass else "ITEMS_FLAGGED")
+        code = "CUSTODY_OPEN" if not_clear or st["held"] else ("APPROVAL_MISSING" if unsigned else (
+            "FINAL_AUDIT_FAILED" if all_pass else "ITEMS_FLAGGED"))
         ctx.attention(code, [i for k in items.values() for i, v in k.items() if v != "PASS"] or not_clear,
                       "not every item is PASS with a clean audit and clear custody; see autopilot_state.json")
     elif code == "DONE":
@@ -1394,6 +1474,6 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
     ctx.save()
     out = {"ok": code == "DONE", "code": code, "run_id": rid, "state_path": str(D / "autopilot_state.json"),
            "rounds": st["round"], "sends": st["sends"], "items": items, "final_audit_rc": fa.get("rc"),
-           "final_audit": fa or None, "held": sorted(st["held"]), "custody_open": not_clear,
+           "final_audit": fa or None, "held": sorted(ctx._held_ids()), "custody_open": not_clear,
            "stop_reason": st.get("stop_reason", ""), "attention": str(ctx.attn_path)}
     return out, 0 if code == "DONE" else 1
