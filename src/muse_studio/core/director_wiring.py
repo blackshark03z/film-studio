@@ -14,6 +14,7 @@ writes the files once from the final list.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -131,6 +132,11 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
         raise DirectorPassError(
             f"the rebuilt director pass drops fill(s) that already have a still or take: {lost}; "
             f"restore the source beats or approve the change")
+    # a frozen fill is the approved shot: keep the previous one verbatim, never the regenerated one (same id, new content)
+    kept_fill = {str(b.get("beat_id")): b for b in previous
+                 if (b.get("director_pass") or {}).get("inserted") and str(b.get("beat_id")) in frozen}
+    report["beats"] = [copy.deepcopy(kept_fill[str(b.get("beat_id"))]) if str(b.get("beat_id")) in kept_fill else b
+                       for b in report["beats"]]
     report["source_sha256"] = beats_sha256(source_beats)
     report["frozen_beat_ids"] = sorted(frozen)
     return report
