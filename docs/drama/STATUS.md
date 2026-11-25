@@ -246,6 +246,17 @@
   Main after merge: 673 passed (lane/autopilot/scheduler/qc_async/kf/preprod/I2 set). Not yet run on a real film.
   Unblocked: Gates WP (M1, M3 lane side) and #7 runtime; start together with Causal state once Blocking merges
   (M3 manifest side is in screenplay_compiler).
+- Blocking & coverage v1 MERGED 2026-11-26 (96b562bb, branch claude/hopeful-nightingale-ba612e, d7f9d5be): behind
+  `world_rules.blocking_v1` (default OFF, compile byte-identical off). New blocking.py (presence per beat, marks,
+  movement), plate_gate.py (side plates from master, mirror gate P1.00/R0.83 0 FP on 161, KF->plate warn-only:
+  agy 8/8, farmer25 10 FP/276 on CU/MS). director_pass addressee by id incl. off-frame listener (NOT flagged: bug fix).
+  Codex r1+r2 fixed. Main after merge: 31 related test files 727 passed, 1 failed = pre-existing v50.
+  Open (GAPS_FOUND): rendered-vs-planned size warn, director_pass two-shot bridge, no reverse plate in v1, 2-char
+  ref cap, KF check uncalibrated on side crops, tool to retire STILL_PREDATES stills. Handover
+  side-session-notes/blocking_v1_handover.md. To use on a film: set the flag, re-draw stills (all 27 agy stills
+  report BLOCKING_STILL_PREDATES).
+  Next WPs proposed (cards, app refuses auto-start on event turns): Gates WP (M1, M3 send side, #7 runtime) and
+  Causal state WP (#5 state_in, M4 post camera, #2 climax, M3 rating into manifest; owns screenplay_compiler).
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
