@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
 VERSION = "take_chaining/1"
 # bump when the fact derivation changes: an accepted/sent shot whose continuity sentence an older derivation wrote is
 # re-derived (a derivation fix is a design change); an in-flight shot stays frozen (AP1: the tear/speech leak)
-DERIVATION = 2
+DERIVATION = 3   # 3: single-quoted speech, speech-free time/weather, possessive bearer, "eyes" as a verb
 FLAG = "take_chaining_v1"
 MAX_CHAIN_DEPTH = 2  # shots per run including the root; world_rules.take_chaining_max_depth overrides (int >= 2)
 PAIRS_KEY = "take_chaining_pairs"  # "all" disables the action -> consequence pair filter
@@ -75,7 +75,14 @@ _TEAR_RX = re.compile(r"\b(?:eyes?|eyelids?|tears?|tearful|teary|crying|cries|cr
 _SPEECH_RX = re.compile(r"\b(?:asks?|asked|asking|says?|said|saying|answers?|answered|replies|replied|whispers?|whispered|"
                         r"shouts?|shouted|tells?|told|speaks?|spoke|murmurs?|murmured|mutters?|muttered|calls? out|"
                         r"called out)\b", re.I)
-_QUOTED_RX = re.compile(r"\"[^\"]*\"|“[^”]*”")
+# double / typographic quotes, and single quotes that open and close a line (not an apostrophe: "Andre's", "don't")
+_QUOTED_RX = re.compile(r"\"[^\"]*\"|“[^”]*”|‘[^’]*’|(?<!\w)'[^']*?'(?!\w)")
+# "eyes" followed by an object is the verb ("eyes the barn"), not a tear marker
+_EYE_OBJECT_RX = re.compile(r"(?:the|a|an|his|her|their|its|my|our|your|him|them|it|this|that|these|those|each|every)",
+                            re.I)
+_POSSESSIVE_RX = re.compile(r"\b(?:his|her|their)\b", re.I)
+_PREPOSITIONS = {"with", "by", "in", "on", "at", "to", "for", "from", "using", "under", "over", "against", "into",
+                 "onto", "and"}
 _CLAUSE_MAX = 80
 
 
@@ -164,19 +171,40 @@ def _tear_next_to(clause: str, match: "re.Match[str]", before_words: int = 3, af
     """A tear/eye word close to the fact word ("wet eyes", "eyes red and wet", "eyes wet with tears"): a tear, not a
     fact. A tear word further on in the clause ("soaked and his eyes scan the barn") does not cancel the fact."""
     before = clause[:match.start()].split()[-before_words:]
-    after = clause[match.end():].split()[:after_words]
-    return bool(_TEAR_RX.search(" ".join(before + [match.group(0)] + after)))
+    rest = clause[match.end():].split()
+    words = before + [match.group(0)] + rest[:after_words]
+    follow = words + rest[after_words:after_words + 1]
+    for i, word in enumerate(words):
+        core = word.strip(".,;:!?\"'()")
+        hit = _TEAR_RX.search(core)
+        if not hit:
+            continue
+        if core.lower() in ("eye", "eyes") and i + 1 < len(follow) and \
+                _EYE_OBJECT_RX.fullmatch(follow[i + 1].strip(".,;:!?\"'()")):
+            continue   # "soaked and eyes the barn": the verb (Codex AP1 fixes-6 M5)
+        return True
+    return False
 
 
 def _bearer(clause: str, at: int, name_res: Mapping[str, "re.Pattern[str]"], in_shot: Sequence[str]) -> Optional[str]:
     """The character who bears a fact found at ``at``: the in-shot name nearest before it ("Mia watches Andre limp" ->
-    Andre), else the first in-shot name after it, else the only character in the shot."""
-    hits = sorted((nm.start(), cid) for cid, nrx in name_res.items() if cid in in_shot for nm in nrx.finditer(clause))
-    before = [cid for pos, cid in hits if pos < at]
+    Andre), else the first in-shot name after it, else the only character in the shot. A possessive pronoun between
+    that name and the fact points back to the clause subject: "Andre lifts Mia with his bruised wrist" -> Andre
+    (Codex AP1 fixes-6 M4)."""
+    spans = sorted((nm.start(), nm.end(), cid) for cid, nrx in name_res.items() if cid in in_shot
+                   for nm in nrx.finditer(clause))
+    before = [(start, end, cid) for start, end, cid in spans if start < at]
     if before:
-        return before[-1]
-    if hits:
-        return hits[0][1]
+        _start, end, cid = before[-1]
+        subject = before[0][2]
+        pron = _POSSESSIVE_RX.search(clause, end, at)
+        # "lifts Mia with his ...": only prepositions between the object and the pronoun -> the pronoun is the
+        # subject's; "Mia watches Andre rub his wrist" has a verb there -> Andre's own
+        if subject != cid and pron and all(w.lower() in _PREPOSITIONS for w in clause[end:pron.start()].split()):
+            return subject
+        return cid
+    if spans:
+        return spans[0][2]
     return in_shot[0] if len(in_shot) == 1 else None
 
 
@@ -262,7 +290,10 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
         inherit = None if (new_scene or prev_state is None) else prev_state
 
         loc = locs.get(location) or {}
-        shot_text = " ".join(_txt(shot.get(k)) for k in ("lighting_mood", "opening_state", "action_summary"))
+        # quoted lines and speaking clauses are dialogue: "It will rain at night" is no night and no rain (fixes-6 M3)
+        acted = [c for c in _CLAUSE_SPLIT.split(_QUOTED_RX.sub(" ", " . ".join(
+            _txt(shot.get(k)) for k in ("opening_state", "action_summary")))) if c.strip() and not _SPEECH_RX.search(c)]
+        shot_text = " ".join([_txt(shot.get("lighting_mood"))] + acted)
         loc_text = " ".join(_txt(loc.get(k)) for k in ("look_verbatim", "lighting_mood"))
 
         # --- time of day / light / weather
