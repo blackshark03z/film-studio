@@ -253,3 +253,107 @@ def test_qc_speech_defects_route_to_the_registry_not_an_unknown_stop():
         assert la.defect_codes([f"DEFECT_{qc}: x"]) == ["WRONG_SPEAKER_LIPSYNC"]
     assert la.defect_codes(["DEFECT_VISUAL_IDENTITY_DRIFT: y"]) == ["IDENTITY_DRIFT"]
     assert all(v in DEFECTS for v in la.DEFECT_MAP.values())
+
+
+def test_every_film_qc_engine_defect_code_is_mapped():
+    import re
+    from pathlib import Path
+    from film_pipeline.agentic import lane_autopilot as la
+    from muse_studio.core import film_qc_engine
+    src = Path(film_qc_engine.__file__).read_text(encoding="utf-8")
+    codes = set(re.findall(r'"DEFECT_([A-Z_]+):', src)) | set(re.findall(r'f"DEFECT_([A-Z_]+):', src))
+    assert "UNLICENSED_HEAD_MOTION" in codes and len(codes) >= 15
+    assert sorted(c for c in codes if c not in la.DEFECT_MAP) == []
+    assert la.defect_codes(["DEFECT_UNLICENSED_HEAD_MOTION: nod"]) == ["CAMERA_INSTABILITY"]
+
+
+def _requeue_world(tmp_path):
+    w = World(tmp_path, stills=("S1", "S2"), video=("V1", "V2"), wave_size=1)
+    out, code = w.go()
+    assert code == 0, out
+    w.spec["run_id"] = "r1"
+    w.spec_path.write_text(json.dumps(w.spec), encoding="utf-8")
+    return w
+
+
+def _edit_state(w, fn):
+    p = w.film / "_autopilot" / "r1" / "autopilot_state.json"
+    st = json.loads(p.read_text(encoding="utf-8"))
+    fn(st)
+    p.write_text(json.dumps(st), encoding="utf-8")
+
+
+def test_requeue_rekeys_a_still_past_its_promoted_take_and_remakes_a_stale_pass_shot(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+
+    def setup(st):
+        st["stills"]["S1"].update(take_index=2, promoted=str(tmp_path / "takes" / "KF_S1_v1_t3.png"), attempts=3)
+        st["video"]["V2"].update(status="FLAGGED", attempts=3)
+        st["stop"], st["stop_reason"] = "STOP_X", "x"
+    _edit_state(w, setup)
+    out, code = AP.requeue(w.spec_path, ["S1", "V1", "V2"], "r5 beat edit")
+    assert code == 0, out
+    st = w.state()
+    s1 = st["stills"]["S1"]
+    assert s1["status"] == "PENDING" and s1["redo"] and s1["attempts"] == 0 and s1["take_index"] == 4
+    assert s1["reason"] == "REQUEUE:r5 beat edit"
+    assert st["video"]["V1"]["status"] == "PENDING" and st["video"]["V1"]["attempts"] == 0   # was PASS: re-made
+    assert st["video"]["V2"]["attempts"] == 1                                                 # flagged: one left
+    assert st["stills"]["S2"]["status"] == "PASS" and st["stop"] == ""
+    assert list((w.film / "_autopilot" / "r1").glob("autopilot_state.pre_requeue_*.json"))
+    assert not (w.film / "_autopilot" / "autopilot.lock").exists()
+
+
+def test_requeue_refuses_a_running_autopilot_a_round_in_flight_a_held_slot_and_unknown_ids(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = _requeue_world(tmp_path)
+    before = w.state()
+    lock = w.film / "_autopilot" / "autopilot.lock"
+    lock.write_text(json.dumps({"pid": 4242, "run_id": "r1"}), encoding="utf-8")
+    out, code = AP.requeue(w.spec_path, ["S1"], pid_alive=lambda pid: True)
+    assert code == 3 and out["code"] == "AUTOPILOT_RUNNING" and lock.exists()
+    out, code = AP.requeue(w.spec_path, ["S1"], pid_alive=lambda pid: False)   # a stale lock (killed run) is taken
+    assert code == 0, out
+    _edit_state(w, lambda st: st.update(current={"round": 9}))
+    out, code = AP.requeue(w.spec_path, ["S2"])
+    assert code == 3 and out["code"] == "ROUND_IN_FLIGHT"
+    _edit_state(w, lambda st: st.update(current=None, held={"abc123|S2": {"next_try": 0}}))
+    out, code = AP.requeue(w.spec_path, ["S2"])
+    assert code == 3 and out["code"] == "HELD_IN_SCOPE" and out["held"] == ["S2"]
+    out, code = AP.requeue(w.spec_path, ["NOPE"])
+    assert code == 2 and "NOPE" in out["reason"]
+    assert w.state()["stills"]["S2"] == before["stills"]["S2"]
+
+
+# AP1 p5 (S605/S613): a face that drifts only later in the take, from a keyframe that matches the anchor, was routed to
+# "restage the still"; at the still's cap that flagged the shot with no send. Resend the take once instead.
+DRIFT_LATE = ("DEFECT_FACE_IDENTITY_DRIFT: CHAR_A no longer looks like its anchor from 3.2s "
+              "(min 0.43, median 0.56, threshold 0.45).")
+DRIFT_KF = ("DEFECT_FACE_IDENTITY_DRIFT: CHAR_A no longer looks like its anchor from 1.8s (min 0.29, median 0.45, "
+            "threshold 0.45). The keyframe itself is off identity (cos 0.30): re-key the shot, do not only resend the take.")
+
+
+def test_identity_drift_late_in_the_take_resends_the_take_and_keeps_the_still(tmp_path):
+    w = World(tmp_path)
+    w.video_script["V1"] = [("QC_REJECT", [DRIFT_LATE]), "PASS"]
+    out, code = w.go()
+    st = w.state()
+    assert (code, out["code"]) == (0, "DONE")
+    assert st["video"]["V1"]["attempts"] == 2 and st["video"]["V1"]["route"]["action"] == "resend_take"
+    assert st["stills"]["S1"]["take_index"] == 1 and len([x for x in w.sent if x["wave"]["kind"] == "stills"]) == 1
+
+
+def test_identity_drift_twice_or_from_an_off_identity_keyframe_restages_the_still(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = World(tmp_path)
+    w.video_script["V1"] = [("QC_REJECT", [DRIFT_LATE]), ("QC_REJECT", [DRIFT_LATE]), "PASS"]
+    out, code = w.go()
+    st = w.state()
+    assert (code, out["code"]) == (0, "DONE")
+    assert st["video"]["V1"]["route"]["action"] == "restage_clean_character_still"
+    assert st["stills"]["S1"]["take_index"] == 2
+    assert not AP._drift_in_take([DRIFT_KF])
+    assert not AP._drift_in_take(["DEFECT_FACE_IDENTITY_DRIFT: CHAR_A no longer looks like its anchor (min 0.3)."])
+    assert not AP._drift_in_take([DRIFT_LATE, "DEFECT_FACE_IDENTITY_DRIFT: x"])
+    assert AP._drift_in_take([DRIFT_LATE])

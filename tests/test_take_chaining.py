@@ -838,3 +838,62 @@ def test_annotate_freezes_a_legacy_take_qc_has_seen_without_a_job_dir(tmp_path):
     manifest = {"shots": copy.deepcopy(raw)}
     tc.annotate(tmp_path, BIBLE, beats_for(raw), manifest)
     assert by_id(manifest, "S2")["chain"]["frozen"] == "take sent" and by_id(manifest, "S2")["compiled_prompt"] == PROMPT
+
+
+# ------------------------------------------------------------------------------------- AP1 continuity leak (B513)
+def test_tears_and_speech_never_become_a_wet_fact_and_the_subject_owns_the_clause():
+    shots = [shot(1, chars=("ANDRE", "MIA"), wardrobe_resolved="x",
+                  action_summary="Mia looks up at Andre with wet eyes and asks it quietly."),
+             shot(2, chars=("ANDRE", "MIA"), wardrobe_resolved="x", opening_state="Mia's eyes red and wet, Andre still."),
+             shot(3, chars=("ANDRE",), opening_state="Andre, eyes slightly swollen from crying, sits down."),
+             shot(4, chars=("ANDRE",), action_summary="Andre says it, soaked to the skin.")]
+    st = tc.continuity_states(BIBLE, beats_for(shots), shots)
+    for sid in ("S1", "S2", "S3", "S4"):
+        for cid, facts in st[sid]["characters"].items():
+            assert not any("eyes" in str(facts[k]) or "asks" in str(facts[k]) for k in ("wet", "injury")), (sid, cid)
+    assert st["S1"]["characters"]["ANDRE"]["wet"] is None and st["S1"]["characters"]["MIA"]["wet"] is None
+    assert st["S3"]["characters"]["ANDRE"]["injury"] is None
+    assert st["S4"]["characters"]["ANDRE"]["wet"] == "soaked to the skin"  # the speech clause is dropped, not the fact
+    assert "asks" not in tc.continuity_sentence(st["S1"]) and "eyes" not in tc.continuity_sentence(st["S2"])
+
+
+def test_a_fact_belongs_to_the_first_named_character_in_the_clause():
+    shots = [shot(1, chars=("ANDRE", "MIA"), wardrobe_resolved="x", action_summary="Mia, soaked, stares at Andre.")]
+    st = tc.continuity_states(BIBLE, beats_for(shots), shots)
+    assert st["S1"]["characters"]["ANDRE"]["wet"] is None  # Andre is first in the bible but not the clause subject
+
+
+def _old_derivation_film(tmp_path):
+    """A manifest annotated by derivation 1: the tear/speech clause was a 'wet' fact on S1 and S2."""
+    leak = "Mia looks up at Andre with wet eyes and asks it quietly."
+    raw = [shot(1, chars=("ANDRE", "MIA"), action_summary=leak), shot(2, chars=("ANDRE", "MIA"))]
+    m = write_film(tmp_path, raw)
+    for s in m["shots"]:
+        bad = "Continuity (visible facts, keep exactly): Mia Tran: " + leak.rstrip(".") + "."
+        s["compiled_prompt"] = tc._insert_sentence(PROMPT, bad)
+        s["continuity"] = {"version": tc.VERSION, "sentence": bad, "characters": {}}
+    (tmp_path / "shots_manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    return raw
+
+
+def test_an_older_derivation_is_re_derived_for_an_accepted_take_but_not_in_flight(tmp_path):
+    raw = _old_derivation_film(tmp_path)
+    accept(tmp_path, "S1")
+    job = tmp_path / "jobs" / "J1"
+    job.mkdir(parents=True)
+    (job / "batch_request.json").write_text(json.dumps({"slots": [{"shot_id": "S2"}]}), encoding="utf-8")
+    manifest = {"shots": copy.deepcopy(raw)}
+    tc.annotate(tmp_path, BIBLE, beats_for(raw), manifest)
+    s1, s2 = by_id(manifest, "S1"), by_id(manifest, "S2")
+    assert "frozen" not in s1["chain"] and "asks it quietly" not in s1["compiled_prompt"]
+    assert s1["continuity"]["derivation"] == tc.DERIVATION
+    assert s2["chain"]["frozen"] == "in flight" and "asks it quietly" in s2["compiled_prompt"]
+
+
+def test_a_current_derivation_keeps_an_accepted_take_frozen(tmp_path):
+    raw = [shot(1), shot(2)]
+    write_film(tmp_path, raw)
+    accept(tmp_path, "S2")
+    manifest = {"shots": copy.deepcopy(raw)}
+    tc.annotate(tmp_path, BIBLE, beats_for(raw), manifest)
+    assert by_id(manifest, "S2")["chain"]["frozen"] == "accepted take"

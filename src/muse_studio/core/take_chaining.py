@@ -33,6 +33,9 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core.screenplay_compiler import ScreenplayCompiler
 
 VERSION = "take_chaining/1"
+# bump when the fact derivation changes: an accepted/sent shot whose continuity sentence an older derivation wrote is
+# re-derived (a derivation fix is a design change); an in-flight shot stays frozen (AP1: the tear/speech leak)
+DERIVATION = 2
 FLAG = "take_chaining_v1"
 MAX_CHAIN_DEPTH = 2  # shots per run including the root; world_rules.take_chaining_max_depth overrides (int >= 2)
 PAIRS_KEY = "take_chaining_pairs"  # "all" disables the action -> consequence pair filter
@@ -65,6 +68,13 @@ _DIRTY = ("mud", "muddy", "dirty", "dusty", "grimy", "smeared", "filthy", "mud-s
 _INJURY = ("bruise", "bruised", "bleeding", "blood", "bloody", "cut lip", "swollen", "limping", "limp", "bandaged")
 _HOLD_RX = re.compile(r"\b(?:held|holding|holds|grips|gripping|gripped|carries|carrying|clutch(?:es|ed|ing)?)\b", re.I)
 _CLAUSE_SPLIT = re.compile(r";|,\s|(?<=[.!?])\s+")
+# AP1: "looks up with wet eyes and asks it quietly" is a tear, not a soaked character, and a clause that speaks must
+# never enter a prompt as a fact (the model read it aloud as a line)
+_TEAR_RX = re.compile(r"\b(?:eyes?|eyelids?|tears?|tearful|teary|crying|cries|cried|weep(?:s|ing)?|wept|sob(?:s|bing)?)\b",
+                      re.I)
+_SPEECH_RX = re.compile(r"\b(?:asks?|asked|asking|says?|said|saying|answers?|answered|replies|replied|whispers?|whispered|"
+                        r"shouts?|shouted|tells?|told|speaks?|spoke|murmurs?|murmured|mutters?|muttered|calls? out|"
+                        r"called out)\b", re.I)
 _CLAUSE_MAX = 80
 
 
@@ -253,13 +263,15 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
         in_shot = _characters(shot)
         derived: Dict[str, Dict[str, str]] = {}
         for clause in _CLAUSE_SPLIT.split(f"{_txt(shot.get('opening_state'))}. {_txt(shot.get('action_summary'))}"):
-            if not clause.strip():
+            if not clause.strip() or _SPEECH_RX.search(clause):
                 continue
             for kind, rx in _FACT_RX.items():
                 m = rx.search(clause)
-                if not m:
+                if not m or (kind != "dirty" and _TEAR_RX.search(clause)):
                     continue
-                named = [cid for cid, nrx in name_res.items() if nrx.search(clause)]
+                # the clause's subject (first name in the text) owns the fact, not the first bible character
+                hits = sorted((nm.start(), cid) for cid, nrx in name_res.items() for nm in [nrx.search(clause)] if nm)
+                named = [cid for _, cid in hits]
                 who = next((c for c in named if c in in_shot), None) if named else (in_shot[0] if len(in_shot) == 1 else None)
                 if who and kind not in derived.setdefault(who, {}):
                     derived[who][kind] = _trim_clause(clause, m)
@@ -311,7 +323,7 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
             }
 
         state = {
-            "version": VERSION, "scene_key": [chapter_id, location, scene_no],
+            "version": VERSION, "derivation": DERIVATION, "scene_key": [chapter_id, location, scene_no],
             "time_of_day": tod, "light": light, "weather": weather, "characters": out_chars,
         }
         states[sid] = state
@@ -735,6 +747,8 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
         if previous is not None and (sid in passed_old or sid in in_flight or sid in sent_old) and render_fingerprint(
                 resolve_paths(project, shot), False) == render_fingerprint(resolve_paths(project, _base(previous)), False):
             frozen = "accepted take" if sid in passed_old else "in flight" if sid in in_flight else "take sent"
+            if frozen != "in flight" and _stale_derivation(previous, states[sid]):
+                frozen = None
         if frozen:
             shot["compiled_prompt"] = previous.get("compiled_prompt")
             shot["extra_refs"] = copy.deepcopy(previous.get("extra_refs"))
@@ -765,6 +779,18 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
             else:
                 chain["decision"], chain["reason"], chain["depth"] = "NONE", why, 1
     _enforce_depth(shots, max_depth)
+
+
+def _stale_derivation(previous: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
+    """True when ``previous`` carries a continuity sentence an older derivation wrote and the current one differs."""
+    cont = previous.get("continuity") if isinstance(previous.get("continuity"), dict) else None
+    if not cont or not cont.get("sentence"):
+        return False
+    try:
+        old_rev = int(cont.get("derivation") or 1)
+    except (TypeError, ValueError):
+        old_rev = 1
+    return old_rev < DERIVATION and _txt(cont.get("sentence")) != _txt(continuity_sentence(state))
 
 
 def _demote(shot: Dict[str, Any], chain: Dict[str, Any]) -> None:
