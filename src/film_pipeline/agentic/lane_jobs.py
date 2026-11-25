@@ -53,8 +53,8 @@ STILL_ASPECTS = ("16:9", "9:16", "1:1")
 # broker-admitted lease, the rest are what intake decides
 JOB_STATES = ("QUEUED", "ADMITTED", "REGISTERED", "NOT_SENT", "FAILED", "AMBIGUOUS")
 # child states (contract §10): REGISTERED = a RESULT that intake copied and put in the take log
-CHILD_STATES = ("PENDING", "REGISTERED", "NOT_SENT", "FAILED_TERMINAL", "AMBIGUOUS")
-NON_BLOCKING_CHILD_STATES = ("REGISTERED", "NOT_SENT", "FAILED_TERMINAL")
+CHILD_STATES = ("PENDING", "REGISTERED", "NOT_SENT", "FAILED_TERMINAL", "INELIGIBLE_SPENT", "AMBIGUOUS")
+NON_BLOCKING_CHILD_STATES = ("REGISTERED", "NOT_SENT", "FAILED_TERMINAL", "INELIGIBLE_SPENT")
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 _SHA = re.compile(r"^[0-9a-f]{64}$")

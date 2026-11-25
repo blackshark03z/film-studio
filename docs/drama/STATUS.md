@@ -219,6 +219,32 @@
   broker child that is ALREADY final is accepted only when it agrees exactly (RESULT: outcome SETTLED and spent > 0;
   FAILED_TERMINAL: outcome SETTLED and spent 0); the broker write is skipped (no second settle, no audit row; the job
   child evidence records `broker_already_final`). Any disagreement refuses all-or-nothing; design checks unchanged.
+- L81 D29b farmer25 jobs vid11_s17b/s18b stayed held because B518/B613 were restaged after the send
+  (SLOT_INELIGIBLE_DESIGN_CHANGED on an exact RESULT blocked the whole all-or-nothing reconcile) — CHECK_ADDED. Check: in
+  `--reconcile-request-held` / `--reconcile-late-result` an exact RESULT (receipt + sha256 + clip) whose ONLY failure is
+  DESIGN_CHANGED / SHOT_REMOVED becomes job child state INELIGIBLE_SPENT (never registered: empty take_id/clip, ledger
+  attempt RESOLVED) and the broker child settles spent (normal spend) with audit RECONCILE_INELIGIBLE_SPENT; siblings
+  register, lease RELEASED. Every other failure (no clip, mixed reason, non-RESULT, simulation) still refuses all-or-nothing;
+  plain intake unchanged; an already-final broker child must agree (spent > 0). Tests: `tests/test_ineligible_spent_reconcile.py`.
+- L82 D29c farmer25:kf_redo4a3:stills:acc_aecf92e2 (7b6707c5fb12): prompt_send OK, render_wait ERROR 631 s, children
+  AMBIGUOUS/LANE_CUSTODY_AMBIGUOUS, lease QUARANTINED_PENDING_RECONCILE; `recover-result --discover` ~8 h later said
+  NO_RESULT; the only exit was a hand-settle (the a47 gap) — CHECK_ADDED. Check: `lane intake --job K --reconcile-no-result`
+  closes the job when ALL children are AMBIGUOUS/LANE_CUSTODY_AMBIGUOUS (no take), the lane has no RESULT/clip, the batch dir
+  has no result zip (any depth) or other evidence, Muse `recover-result --discover` left `<job_dir>/no_result_check.json`
+  (status NO_RESULT, same batch/account/zip, account present on both sides) from a CONCLUSIVE discovery only
+  (`chat_url_source: discovery`, `conclusive`, scanned >= 1, every `inconclusive` flag false: unfinished / unread /
+  ambiguous / unopened_named / named_unresolved; a chat-URL check or an inconclusive scan writes NO record and clears an
+  older one; lane_result.json is never touched) and that check ran >= 2 h after the LATEST prompt_send (timings.jsonl /
+  dispatch receipt / unconfirmed submission; the last is a PENDING_SEND stamp a few minutes early). The whole proof is
+  re-run under the film locks right before anything moves (a result recovered in between -> RECONCILE_REFUSED). Broker
+  phase UNKNOWN (legacy migrated), custody other than AMBIGUOUS and any batch receipt / unknown file refuse. Otherwise
+  RECONCILE_NOT_APPLICABLE, nothing written. Each child -> FAILED_TERMINAL/NO_RESULT_ABANDONED (evidence: record + age),
+  broker settles the normal per-child spend with audit RECONCILE_NO_RESULT, lease RELEASED; an already-final broker child
+  must agree (spent > 0). A result that arrives AFTER the close is never auto-registered — it needs a new job. Tests:
+  `tests/test_no_result_reconcile.py` (49), Muse side `test_late_result_recovery.py` / `test_late_result_discovery.py`.
+  Not done (optional LOW-3): a D29b re-run after a job-DB failure refuses LEDGER_STATUS_RESOLVED (fails closed).
+  Next, for 7b6707c5fb12: run `pool_runner recover-result --discover` once (writes the record), then
+  `lane intake --job <key> --reconcile-no-result`.
 
 # 2026-11-25 00:10 — Owner goal: least wall time per film minute at good quality (no full run)
 - Owner: no full farmer25 run; finish the system, test + benchmark on the 3-5 min sample, find bottlenecks across the

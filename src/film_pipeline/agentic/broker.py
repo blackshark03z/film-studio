@@ -60,7 +60,8 @@ DB_FILENAME = "lease_pool.sqlite3"
 UNCERTAIN = "QUARANTINED_PENDING_RECONCILE"
 _HELD = ("ACTIVE", UNCERTAIN)
 RECONCILE_ACTIONS = ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED",
-                     "RECONCILE_REQUEST_HELD", "RECONCILE_REQUEST_HELD_FAILED")
+                     "RECONCILE_REQUEST_HELD", "RECONCILE_REQUEST_HELD_FAILED", "RECONCILE_INELIGIBLE_SPENT",
+                     "RECONCILE_NO_RESULT")
 UNITS = ("credits", "VND", "USD", "muse_requests")
 JOB_KINDS = ("video", "stills")
 DEFAULT_SLOTS = {"flow": {"video": 1, "stills": 1}, "muse": {"video": 6, "stills": 4}}
@@ -1689,7 +1690,10 @@ class Broker:
         ``RECONCILE_RESULT``: AFP lane intake registered an exact RESULT whose broker child never left PREPARING;
         ``RECONCILE_LATE_RESULT``: it registered an exact RESULT fetched after the lane gave up waiting, L47;
         ``RECONCILE_REQUEST_HELD`` / ``RECONCILE_REQUEST_HELD_FAILED``: it registered an exact RESULT / receipt-proven
-        failure of a job the old D26 bug held REQUEST_MODIFIED_OR_MISSING, D29) adds
+        failure of a job the old D26 bug held REQUEST_MODIFIED_OR_MISSING, D29; ``RECONCILE_INELIGIBLE_SPENT``: an
+        exact RESULT of a shot re-designed or removed after the send, settled as spent and never registered, D29b;
+        ``RECONCILE_NO_RESULT``: a send that never returned a result, abandoned after the age gate, settled at the
+        normal per-child spend, D29c) adds
         one ``child_audit`` row per child closed, with ``evidence``, in the same transaction; the audit action needs
         evidence and a child key."""
         _check_spent(spent)

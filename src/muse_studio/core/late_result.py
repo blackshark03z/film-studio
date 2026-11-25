@@ -7,7 +7,11 @@ typing, no Enter), downloads the result zip, unpacks it with the same packager c
 ``lane_result.json`` through ``lane_producer.reclassify_job(late_result=...)``. AFP intake
 (``--reconcile-late-result``) is what settles the broker children; nothing here touches a lease.
 
-No result found -> NO_RESULT: nothing is written and the lease stays held (it is never released without a receipt).
+No result found -> NO_RESULT: ``lane_result.json`` is not touched and the lease stays held (it is never released without
+a receipt). Only a CONCLUSIVE ``--discover`` check is recorded in ``<job_dir>/no_result_check.json`` (D29c: the evidence
+AFP ``lane intake --reconcile-no-result`` needs to close a send that never returned a result, after its own age gate and
+a re-check under its locks). A chat-URL check, or a scan with any ``inconclusive`` flag set or nothing scanned, writes no
+record and removes an older one.
 Discovery (no receipt, L49) can also find the batch's Muse task and prove it failed on Muse's side (the handoff never
 reached user/files, or nothing was rendered) -> MUSE_TASK_FAILED: still nothing written and the lease still held, but
 the evidence says no result will ever come, so the batch can be settled through the Owner-reconcile procedure.
@@ -15,6 +19,7 @@ the evidence says no result will ever come, so the batch can be settled through 
 
 from __future__ import annotations
 
+import json
 import time
 import zipfile
 from pathlib import Path
@@ -45,6 +50,54 @@ def _out(code: str, detail: str = "", **extra: Any) -> Dict[str, Any]:
     return {"status": code, "detail": detail, **extra}
 
 
+NO_RESULT_RECORD_NAME = "no_result_check.json"
+
+
+def _conclusive_no_result(discovery: Dict[str, Any]) -> bool:
+    """D29c: only a full Activity-task discovery can prove "nothing is coming": it scanned at least one task and none of
+    its ``inconclusive`` flags (ambiguous / unread / unopened_named / named_unresolved / unfinished) is set. A chat-URL
+    recovery (receipt or operator URL) proves nothing: the chat may have redirected, the card may sit above the fold, or
+    the URL may be another chat."""
+    flags = discovery.get("inconclusive") if isinstance(discovery, dict) else None
+    scanned = discovery.get("scanned") if isinstance(discovery, dict) else None
+    return (isinstance(flags, dict) and bool(flags) and not any(flags.values())
+            and isinstance(scanned, int) and not isinstance(scanned, bool) and scanned >= 1)
+
+
+def _clear_no_result_record(job_dir: Path) -> None:
+    """A later check that is NOT conclusive supersedes an earlier conclusive record (the task may be running again)."""
+    try:
+        (job_dir / NO_RESULT_RECORD_NAME).unlink()
+    except OSError:
+        pass
+
+
+def _write_no_result_record(job_dir: Path, *, batch_id: str, account_id: str, zip_name: str, chat_url_source: str,
+                            checked_epoch: float, extra: Dict[str, Any], inconclusive: Dict[str, Any]) -> str:
+    """D29c: the evidence AFP ``lane intake --reconcile-no-result`` reads: a CONCLUSIVE discovery (see
+    ``_conclusive_no_result``) that looked for the result zip and found none. ``lane_result.json`` is never touched (the
+    lease stays held until AFP settles it). The latest check wins. Returns the file name, or "" if it could not be written
+    (the recovery outcome itself is still NO_RESULT)."""
+    matched = extra.get("matched")
+    record = {
+        "schema": 2, "status": "NO_RESULT", "batch_id": batch_id, "account_id": account_id, "result_zip": zip_name,
+        "checked_epoch": float(checked_epoch),
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(checked_epoch)),
+        "chat_url_source": chat_url_source, "conclusive": True,
+        "inconclusive": {str(k): bool(v) for k, v in inconclusive.items()},
+        "scanned": extra.get("scanned"), "activity_items": extra.get("activity_items"),
+        "matched_count": len(matched) if isinstance(matched, list) else None,
+    }
+    try:
+        path = job_dir / NO_RESULT_RECORD_NAME
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+        return path.name
+    except OSError:
+        return ""
+
+
 def _unpack(kind: str, batch_id: str, batch_dir: Path, result_zip: Path, slots: list) -> Dict[str, Any]:
     if kind == "stills":
         return BatchPackager.unpack_keyframe_result(
@@ -62,7 +115,8 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
     """Fetch a late result for one FAILED / SUBMITTED_NO_RESULT lane job. Returns ``{"status": CODE, ...}``:
 
     RECOVERED       result zip on disk, unpacked, lane_result.json recomputed (``reclassify`` keys included)
-    NO_RESULT       the chat holds no result card: nothing written, the lease stays held
+    NO_RESULT       the chat holds no result card: ``no_result_check.json`` is written only after a conclusive discovery
+                    (D29c); ``lane_result.json`` is untouched and the lease stays held
     MUSE_TASK_FAILED  discovery found the batch's Muse task and it proves a Muse-side failure (``evidence``): nothing
                     written, the lease stays held, no result can arrive
     NOT_APPLICABLE  the job is not a sent-without-result real run
@@ -155,7 +209,21 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
                                                 f"{zip_name} will come; the lease stays held",
                             chat_url_source="discovery", evidence=failure, **extra)
             where = "Muse chat or Activity tasks" if discovery else "chat"
-            return _out("NO_RESULT", f"no {zip_name} in the {where}; the lease stays held", chat_url_source="discovery" if discovery else source, **extra)
+            checked = now if now is not None else time.time()
+            record, note = "", ""
+            if discovery and _conclusive_no_result(discovery):
+                record = _write_no_result_record(job_dir, batch_id=batch_id, account_id=account_id, zip_name=zip_name,
+                                                 chat_url_source="discovery", checked_epoch=checked, extra=extra,
+                                                 inconclusive=discovery["inconclusive"])
+            else:   # not proof that nothing is coming: no record, and an older one no longer stands
+                _clear_no_result_record(job_dir)
+                flags = discovery.get("inconclusive") if discovery else None
+                note = ("; no no-result record written (a chat-URL check proves nothing: use --discover)" if not discovery
+                        else "; no no-result record written (discovery inconclusive: "
+                             + (", ".join(sorted(k for k, v in flags.items() if v)) if isinstance(flags, dict) and any(flags.values())
+                                else "nothing scanned") + ")")
+            return _out("NO_RESULT", f"no {zip_name} in the {where}; the lease stays held{note}",
+                        chat_url_source="discovery" if discovery else source, no_result_record=record, **extra)
         result_zip = Path(got)
 
     try:

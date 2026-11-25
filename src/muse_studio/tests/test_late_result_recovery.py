@@ -106,11 +106,15 @@ def test_recovered_from_the_receipt_chat_url(tmp_path, no_unpack):
     assert "cookie" not in json.dumps(out).lower()
 
 
-def test_no_result_writes_nothing_and_keeps_the_lease_held(tmp_path, no_unpack):
+def test_a_chat_url_no_result_writes_no_record_and_keeps_the_lease_held(tmp_path, no_unpack):
+    """D29c review (MED-1): a chat-URL check proves nothing (the chat may redirect or be another chat), so it leaves no
+    record AFP could abandon the send on. Only ``--discover`` with a conclusive scan writes one."""
     job = _gave_up_job(tmp_path)
     before = _tree(job)
     out = _run(job, FakeClient(result=None))
-    assert out["status"] == "NO_RESULT" and _tree(job) == before and no_unpack == []
+    assert out["status"] == "NO_RESULT" and no_unpack == [] and out["no_result_record"] == ""
+    assert "use --discover" in out["detail"] and "lease stays held" in out["detail"]
+    assert _tree(job) == before   # nothing written at all: lane_result.json untouched, no record
 
 
 def test_no_chat_url_without_receipt_or_operator_url(tmp_path, no_unpack):

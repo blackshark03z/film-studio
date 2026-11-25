@@ -323,7 +323,8 @@ def _lane(args: argparse.Namespace) -> int:
                                 run_muse_steps=not args.no_muse_steps,
                                 reconcile_prepared=args.reconcile_prepared,
                                 reconcile_late_result=args.reconcile_late_result,
-                                reconcile_request_held=args.reconcile_request_held)
+                                reconcile_request_held=args.reconcile_request_held,
+                                reconcile_no_result=args.reconcile_no_result)
         else:
             job = store.find_job(args.job)
             out = {"ok": False, "code": "NOT_FOUND", "reason": f"no job {args.job!r}"} if job is None else {
@@ -845,7 +846,18 @@ def main(argv: list[str] | None = None) -> int:
                          "passes its sha256 / batch / slot checks; registers the exact RESULTs and settles them "
                          "RECONCILE_REQUEST_HELD (a receipt-proven failure settles at 0 as RECONCILE_REQUEST_HELD_FAILED); "
                          "exclusive with the other reconcile flags; refuses (job stays held) unless EVERY child is one "
-                         "of the two")
+                         "of the two (D29b: an exact RESULT whose shot was re-designed or removed after the send is "
+                         "never registered; it settles as spent, RECONCILE_INELIGIBLE_SPENT; the same holds for "
+                         "--reconcile-late-result)")
+    ln.add_argument("--reconcile-no-result", action="store_true",
+                    help="intake: audited close for a send that never returned a result (D29c): only when EVERY child "
+                         "is held LANE_CUSTODY_AMBIGUOUS, the lane has no RESULT / clip / result zip, Muse's "
+                         "recover-result --discover left a conclusive NO_RESULT record (no_result_check.json) and that "
+                         "check ran >= 2 h after "
+                         "the prompt_send; every child becomes FAILED_TERMINAL / NO_RESULT_ABANDONED, the broker settles "
+                         "the normal per-child spend as RECONCILE_NO_RESULT and the lease is RELEASED; a result that "
+                         "arrives afterwards is never auto-registered (it needs a new job); exclusive with the other "
+                         "reconcile flags")
     ht =actions.add_parser("halt", help="machine-wide production halt (any Flow account warning stops ALL sending): "
                                           "status | set --reason | clear --by human:ID|agent:ID --reason [--include-pending]")
     ht.add_argument("verb", choices=["status", "set", "clear"])

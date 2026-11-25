@@ -23,12 +23,16 @@ from muse_studio.tests.test_late_result_recovery import (CHAT, MUSE, FakeClient,
 from muse_studio.tests.test_lane_reclassify import _tree
 
 FAILURE = {"reason": "handoff_not_in_user_files", "items": 1}
+CLEAR_FLAGS = {"ambiguous": False, "unread": False, "unopened_named": False, "named_unresolved": False,
+               "unfinished": False}
 
 
 class DiscoverClient(FakeClient):
-    def __init__(self, *, found=CHAT, exc=None, candidates=3, scanned=3, failure=None):
+    def __init__(self, *, found=CHAT, exc=None, candidates=3, scanned=3, failure=None, inconclusive=None):
         super().__init__()
         self.found, self.exc, self.candidates, self.scanned, self.failure = found, exc, candidates, scanned, failure
+        # a full scan reports every flag; ``inconclusive={"unfinished": True}`` overrides single ones, ``False`` = no key
+        self.inconclusive = (None if inconclusive is False else {**CLEAR_FLAGS, **(inconclusive or {})})
         self.discover_calls, self.discover_kwargs = [], []
 
     async def discover_result_zip(self, account_id, expected_result_zip, *, max_chats=40, **kw):
@@ -39,6 +43,8 @@ class DiscoverClient(FakeClient):
         out = {"path": None, "chat_url": "", "candidates": self.candidates, "scanned": self.scanned,
                "activity_items": 30, "matched": [{"names_batch": bool(self.failure), "failure": "x"}],
                "muse_failure": self.failure}
+        if self.inconclusive is not None:
+            out["inconclusive"] = dict(self.inconclusive)
         if self.found:
             with zipfile.ZipFile(expected_result_zip, "w") as z:
                 z.writestr("readme.txt", "result")
@@ -86,13 +92,61 @@ def test_discover_without_a_submit_time_passes_none(tmp_path, no_unpack):
     assert client.discover_kwargs[0]["submitted_epoch"] is None
 
 
-def test_discover_with_no_result_writes_nothing_and_keeps_the_lease_held(tmp_path, no_unpack):
+def test_discover_with_no_result_writes_only_the_check_record_and_keeps_the_lease_held(tmp_path, no_unpack):
     job = _gave_up_job(tmp_path, receipt=False)
     before = _tree(job)
     out = _run(job, DiscoverClient(found=None, candidates=12, scanned=12), discover=True)
     assert out["status"] == "NO_RESULT" and (out["candidates"], out["scanned"]) == (12, 12), out
     assert out["activity_items"] == 30 and "Activity" in out["detail"]
+    after = _tree(job)
+    assert set(after) - set(before) == {"no_result_check.json"}
+    assert {k: v for k, v in after.items() if k != "no_result_check.json"} == before   # lane_result.json untouched
+    rec = json.loads(after["no_result_check.json"])
+    assert rec["chat_url_source"] == "discovery" and rec["scanned"] == 12 and rec["activity_items"] == 30
+    assert rec["schema"] == 2 and rec["conclusive"] is True and rec["inconclusive"] == CLEAR_FLAGS
+
+
+@pytest.mark.parametrize("flags", [{"unfinished": True}, {"named_unresolved": True}, {"ambiguous": True},
+                                   {"unread": True}, {"unopened_named": True}])
+def test_an_inconclusive_discovery_writes_no_record(tmp_path, no_unpack, flags):
+    """D29c review (MED-1): a scan that left an Activity task unfinished / unread / unresolved is not proof."""
+    job = _gave_up_job(tmp_path, receipt=False)
+    before = _tree(job)
+    out = _run(job, DiscoverClient(found=None, inconclusive=flags), discover=True)
+    assert out["status"] == "NO_RESULT" and out["no_result_record"] == "", out
+    assert "inconclusive" in out["detail"] and next(iter(flags)) in out["detail"]
     assert _tree(job) == before
+
+
+def test_a_scan_that_read_nothing_writes_no_record(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    before = _tree(job)
+    out = _run(job, DiscoverClient(found=None, candidates=0, scanned=0), discover=True)
+    assert out["status"] == "NO_RESULT" and out["no_result_record"] == "" and "nothing scanned" in out["detail"], out
+    assert _tree(job) == before
+
+
+def test_a_discovery_without_the_inconclusive_report_writes_no_record(tmp_path, no_unpack):
+    """An early-return discovery has no ``inconclusive`` key: it is not a full scan."""
+    job = _gave_up_job(tmp_path, receipt=False)
+    out = _run(job, DiscoverClient(found=None, inconclusive=False), discover=True)
+    assert out["status"] == "NO_RESULT" and out["no_result_record"] == ""
+    assert "no_result_check.json" not in _tree(job)
+
+
+def test_a_later_inconclusive_check_removes_the_older_conclusive_record(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    assert _run(job, DiscoverClient(found=None), discover=True)["no_result_record"] == "no_result_check.json"
+    assert "no_result_check.json" in _tree(job)
+    out = _run(job, DiscoverClient(found=None, inconclusive={"unfinished": True}), discover=True)
+    assert out["no_result_record"] == "" and "no_result_check.json" not in _tree(job)
+
+
+def test_a_later_chat_url_check_removes_the_older_conclusive_record(tmp_path, no_unpack):
+    job = _gave_up_job(tmp_path, receipt=False)
+    assert _run(job, DiscoverClient(found=None), discover=True)["no_result_record"] == "no_result_check.json"
+    out = _run(job, FakeClient(result=None), chat_url_override=CHAT)
+    assert out["status"] == "NO_RESULT" and "no_result_check.json" not in _tree(job)
 
 
 def test_a_failed_muse_task_is_its_own_outcome_and_writes_nothing(tmp_path, no_unpack):

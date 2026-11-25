@@ -80,6 +80,14 @@ HALT_NOT_PUBLISHED = (HALT_PUBLICATION_PENDING, HALT_PENDING_UNWRITTEN)   # PUBL
 RESULT_OK_STATUSES ={"PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE"}
 INELIGIBLE_KEY = "ineligible_reason"   # lane mark: the shot was re-designed (DESIGN_CHANGED) or removed (SHOT_REMOVED) while outstanding
 LANE_CUSTODY = ("NOT_SENT_PROVEN", "RESULT", "FAILED_TERMINAL", "AMBIGUOUS")
+# D29b: the only marks a submitted-batch reconcile settles as spent instead of holding (the take is delivered and paid
+# for but its shot was re-designed / removed afterwards, so it is never registered: contract s5, s10).
+SPENT_INELIGIBLE_MARKS = ("DESIGN_CHANGED", "SHOT_REMOVED")
+# D29c: ``--reconcile-no-result`` closes a send that never returned a result. The Muse ``recover-result`` check that found
+# no result (``no_result_check.json``) must itself be at least this old after the batch's prompt_send.
+NO_RESULT_ABANDONED = "NO_RESULT_ABANDONED"
+NO_RESULT_RECORD_NAME = "no_result_check.json"
+NO_RESULT_MIN_AGE_S = 2 * 3600.0
 # The lane refusal codes that PROVE the lane refused the whole request before it wrote the film ledger or touched a
 # provider: every one is raised in ``muse_studio/core/lane_producer.py`` / ``job_dir.py`` strictly before the first
 # ``record_before_enter`` (the first film-ledger write) and before ``before_enter`` (the broker pre-Enter check). Only
@@ -123,7 +131,7 @@ _UI_SNIPPET = ("import sys; from muse_studio.cli import sync_project_to_web_ui a
 @dataclass
 class Decision:
     slot: dict[str, Any]
-    state: str                     # REGISTERED | NOT_SENT | FAILED_TERMINAL | AMBIGUOUS
+    state: str                     # REGISTERED | NOT_SENT | FAILED_TERMINAL | INELIGIBLE_SPENT (D29b) | AMBIGUOUS
     reason: str
     evidence: dict[str, Any] = field(default_factory=dict)
     clip: Path | None = None       # the verified staged AFP copy (REGISTERED only)
@@ -535,10 +543,13 @@ class Context:
     reconcile_prepared: bool = False   # backlog R1: register exact RESULTs whose broker child never left PREPARING (D2)
     reconcile_late: bool = False       # L47: register a late RESULT fetched after the lane gave up (SUBMITTED_NO_RESULT)
     reconcile_request_held: bool = False   # D29: register exact RESULTs of a job held REQUEST_MODIFIED_OR_MISSING by the old D26 bug
+    reconcile_no_result: bool = False      # D29c: abandon a send that never returned a result (audited, after the age gate)
+    no_result_evidence: dict[str, Any] = field(default_factory=dict)   # D29c: the record + age every child cites
+    no_result_now: float | None = None     # D29c: the clock the age gate used (a test hook; None = the real clock)
 
     @property
     def reconciling(self) -> bool:     # any audited reconcile: all-or-nothing, nothing written unless every child is exact
-        return self.reconcile_prepared or self.reconcile_late or self.reconcile_request_held
+        return self.reconcile_prepared or self.reconcile_late or self.reconcile_request_held or self.reconcile_no_result
 
     @property
     def submitted_reconcile(self) -> bool:   # the two reconciles of a batch the lane really sent (broker child SUBMITTING)
@@ -738,14 +749,23 @@ def _reconcile_held(ctx: "Context", decisions: list[Decision]) -> list[str]:
     closed it NOT_SENT, or the lane proved it unsent before the Enter). A mix of the two, or any other state, holds.
     ``--reconcile-late-result`` (D27) and ``--reconcile-request-held`` (D29) also accept a FAILED_TERMINAL child proven by
     its own failed receipt (no clip): an outage leaves a batch of RESULTs and failures, and the failures must not keep the
-    RESULTs held."""
+    RESULTs held. The same two reconciles (D29b) also accept an INELIGIBLE_SPENT child: an exact RESULT (full evidence,
+    like a REGISTERED one) whose shot was re-designed or removed after the send; it is settled as spent, never registered,
+    so it must not keep its REGISTERED siblings held."""
     if ctx.reconcile_prepared and decisions and all(d.state == "NOT_SENT" for d in decisions):
         return []
 
+    if ctx.reconcile_no_result:   # D29c: every child must be abandoned on the same record, nothing else
+        return [f"{d.slot['slot_id']}:{d.reason}" + (f" ({str(d.evidence['why'])[:120]})" if d.evidence.get("why") else "")
+                for d in decisions
+                if not (d.state == "FAILED_TERMINAL" and d.reason == NO_RESULT_ABANDONED
+                        and bool(d.evidence.get("reconcile_no_result")))]
+
     def fine(d: Decision) -> bool:
-        return d.state == "REGISTERED" or (ctx.submitted_reconcile and d.state == "FAILED_TERMINAL"
-                                           and bool(d.evidence.get("reconcile_late_failed")
-                                                    or d.evidence.get("reconcile_request_held_failed")))
+        return d.state == "REGISTERED" or (ctx.submitted_reconcile and (
+            (d.state == "FAILED_TERMINAL" and bool(d.evidence.get("reconcile_late_failed")
+                                                   or d.evidence.get("reconcile_request_held_failed")))
+            or (d.state == "INELIGIBLE_SPENT" and bool(d.evidence.get("reconcile_ineligible_spent")))))
     return [f"{d.slot['slot_id']}:{d.reason}" + (f" ({str(d.evidence['why'])[:120]})" if d.evidence.get("why") else "")
             for d in decisions if not fine(d)]
 
@@ -899,6 +919,172 @@ def _late_result_problem(lane: Any, batch_dir: Path) -> str:
     return ""
 
 
+def _epoch_of(value: Any) -> float | None:
+    """A positive epoch from a number or an ISO-8601 string (``Z`` or an offset); None when it is neither."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    if isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    return None
+
+
+def _send_epochs(job_dir: Path, batch_dir: Path, lane: Any) -> list[tuple[float, str]]:
+    """Every proof of WHEN the batch was sent (epoch, source), D29c: the ``producer.prompt_send`` OK rows of the job's
+    ``timings.jsonl`` (their ``end``), the dispatch receipt's ``submitted_epoch`` and the lane result's
+    ``unconfirmed_submissions[].submitted_epoch``. The caller ages the abandon from the LATEST of them (a later send can
+    only shorten the age, never lengthen it)."""
+    found: list[tuple[float, str]] = []
+    try:
+        for line in (job_dir / "timings.jsonl").read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("stage") == "producer.prompt_send" and row.get("status") == "OK":
+                ts = _epoch_of(row.get("end"))
+                if ts is not None:
+                    found.append((ts, "timings.jsonl:producer.prompt_send"))
+    except OSError:
+        pass
+    try:
+        receipt = json.loads((batch_dir / "dispatch_receipt.json").read_text(encoding="utf-8"))
+        ts = _epoch_of(receipt.get("submitted_epoch")) if isinstance(receipt, dict) else None
+        if ts is not None:
+            found.append((ts, "dispatch_receipt.json"))
+    except (OSError, ValueError):
+        pass
+    # LOW-1: ``unconfirmed_submissions`` is stamped when the lane PUBLISHES the pending send (PENDING_SEND), a few minutes
+    # BEFORE the real Enter. Used alone (no timings row, no receipt) it overstates the age by that gap; the 2 h margin
+    # absorbs it, and it only ever counts when nothing more exact exists (the caller takes the latest proof).
+    for sub in (lane.get("unconfirmed_submissions") if isinstance(lane, dict) else None) or []:
+        ts = _epoch_of(sub.get("submitted_epoch")) if isinstance(sub, dict) else None
+        if ts is not None:
+            found.append((ts, "lane_result.unconfirmed_submissions"))
+    return found
+
+
+def _no_result_problem(job_dir: Path, request: dict[str, Any], lane: Any, lane_problem: str,
+                       batch_dir: Path, now: float | None = None) -> tuple[str, dict[str, Any]]:
+    """D29c job-wide gate of ``--reconcile-no-result``: ``(why not, evidence)``; ``why`` is ``""`` when the send is
+    provably abandoned. ALL must hold (fail closed): the lane result is readable, real (the caller already refused a
+    simulation), has no ``late_result`` and no RESULT / FAILED_TERMINAL custody for any child; the batch dir (any depth)
+    holds no result zip; ``no_result_check.json`` (Muse ``recover-result --discover``) says NO_RESULT for this batch,
+    account (present on BOTH sides, equal) and zip name, comes from a CONCLUSIVE discovery (``chat_url_source`` is
+    ``discovery``, ``conclusive`` true, at least one Activity task scanned, every ``inconclusive`` flag false: a chat-URL
+    check or an unfinished / unread / ambiguous scan proves nothing) and is not from the future; and that check ran at
+    least ``NO_RESULT_MIN_AGE_S`` after the batch's last prompt_send. A result that turns up AFTER this close is never
+    registered by it: it needs a new job. The caller re-runs this gate under the film locks (``_commit``)."""
+    if not isinstance(lane, dict):
+        return "the lane result is missing or unreadable" + (f" ({lane_problem[:120]})" if lane_problem else ""), {}
+    if lane.get("late_result"):
+        return "the lane result already carries a late_result: use --reconcile-late-result", {}
+    for child in lane.get("children") or []:
+        if isinstance(child, dict) and child.get("custody") in ("RESULT", "FAILED_TERMINAL"):
+            return f"the lane result holds a {child.get('custody')} for {child.get('slot_id')}", {}
+    kind = str(request.get("kind") or "video")
+    batch_id = str(request["batch_id"])
+    zip_name = f"{batch_id}_kf_result.zip" if kind == "stills" else f"{batch_id}_result.zip"
+    try:
+        zips = [p.name for p in batch_dir.rglob("*") if p.name.lower().endswith("result.zip")] if batch_dir.is_dir() else []
+    except OSError as exc:
+        return f"the batch dir cannot be read ({type(exc).__name__})", {}
+    if zips:
+        return f"the batch dir holds a result zip ({zips[0][:80]})", {}
+    try:
+        rec = json.loads((job_dir / NO_RESULT_RECORD_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return f"no readable {NO_RESULT_RECORD_NAME} (run Muse pool_runner recover-result --discover first)", {}
+    if not isinstance(rec, dict) or rec.get("status") != "NO_RESULT":
+        return f"{NO_RESULT_RECORD_NAME} does not say NO_RESULT", {}
+    if rec.get("batch_id") != batch_id or rec.get("result_zip") != zip_name:
+        return f"{NO_RESULT_RECORD_NAME} is for another batch or result zip", {}
+    lane_account, rec_account = lane.get("account_id"), rec.get("account_id")
+    if not (isinstance(lane_account, str) and lane_account and isinstance(rec_account, str) and rec_account):
+        return f"the account is missing from the lane result or from {NO_RESULT_RECORD_NAME}", {}
+    if rec_account != lane_account:
+        return f"{NO_RESULT_RECORD_NAME} is for another account", {}
+    flags, scanned = rec.get("inconclusive"), rec.get("scanned")
+    if rec.get("chat_url_source") != "discovery" or rec.get("conclusive") is not True:
+        return (f"{NO_RESULT_RECORD_NAME} is not from a conclusive Activity discovery "
+                "(run Muse pool_runner recover-result --discover)"), {}
+    if not (isinstance(flags, dict) and flags and all(v is False for v in flags.values())):
+        bad = sorted(k for k, v in flags.items() if v is not False) if isinstance(flags, dict) and flags else []
+        return (f"{NO_RESULT_RECORD_NAME}: the discovery was inconclusive" + (f" ({', '.join(bad)[:100]})" if bad else "")), {}
+    if not (isinstance(scanned, int) and not isinstance(scanned, bool) and scanned >= 1):
+        return f"{NO_RESULT_RECORD_NAME}: the discovery scanned no Activity task", {}
+    checked = _epoch_of(rec.get("checked_epoch"))
+    now_ts = float(now) if now is not None else datetime.now(timezone.utc).timestamp()
+    if checked is None or checked > now_ts + 300:
+        return f"{NO_RESULT_RECORD_NAME} has no usable checked_epoch", {}
+    sends = _send_epochs(job_dir, batch_dir, lane)
+    if not sends:
+        return "no send time found (timings.jsonl prompt_send, dispatch receipt, unconfirmed submission)", {}
+    sent, source = max(sends)
+    age = checked - sent
+    ev = {"record": NO_RESULT_RECORD_NAME, "checked_at": str(rec.get("checked_at", ""))[:30], "checked_epoch": checked,
+          "send_at": datetime.fromtimestamp(sent, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          "send_source": source, "age_s": int(age), "min_age_s": int(NO_RESULT_MIN_AGE_S)}
+    if age < NO_RESULT_MIN_AGE_S:
+        return (f"the NO_RESULT check ran only {int(age)} s after the send (needs >= {int(NO_RESULT_MIN_AGE_S)} s): "
+                "run recover-result again later"), ev
+    return "", ev
+
+
+def _delivered_why(ev: "Evidence", bproblem: str) -> str:
+    """D29c: why the batch dir shows ANY sign of delivery or of a problem reading it (a batch receipt, an unknown file,
+    an integrity-failed name, an unreadable failed list, a symlink or other evidence problem, a malformed batch
+    receipt). An abandon needs a batch dir with nothing in it that could be a result."""
+    return ("a batch receipt exists" if ev.batch_receipts else
+            f"unknown evidence on disk ({ev.unknown[0][:80]})" if ev.unknown else
+            "an integrity-failed name is listed" if ev.failed_names else
+            f"the integrity list is unreadable ({ev.failed_problem[:80]})" if ev.failed_problem else
+            f"an evidence problem was recorded ({ev.problems[0][:80]})" if ev.problems else
+            f"the batch receipt is malformed ({bproblem[:80]})" if bproblem else "")
+
+
+def _decide_no_result(d: "Decision", slot: dict[str, Any], ctx: "Context", bro: dict[str, Any], custody: Any,
+                      has_files: bool, attempt: dict[str, Any] | None, bproblem: str = "") -> "Decision":
+    """D29c: one child of ``--reconcile-no-result`` (the job-wide gate already passed). FAILED_TERMINAL /
+    NO_RESULT_ABANDONED only when the child has nothing on disk, its broker child is open and was really submitted (or
+    already hand-settled with a spend > 0, which agrees), and its film-ledger attempt is neither fenced (proven unsent)
+    nor already resolved as something else. Any doubt keeps the child AMBIGUOUS and so the whole reconcile refused."""
+    final = bool(bro["final"])
+    spent_now = bro.get("spent")
+    agrees = (final and bro["outcome"] == "SETTLED" and isinstance(spent_now, (int, float))
+              and not isinstance(spent_now, bool) and spent_now > 0)
+    why = ("broker child is final and disagrees with the decision "
+           f"(outcome {bro['outcome']}, spent {spent_now}; an abandoned send is spent) " if final and not agrees else
+           "broker child never left PREPARING" if bro["phase"] == "PREPARING" else
+           "broker phase is UNKNOWN (a migrated legacy child proves nothing about the send)" if bro["phase"] == "UNKNOWN" else
+           "broker child never passed the pre-Enter check" if bro.get("passed_check") is False else
+           "the film ledger is unreadable or invalid" if ctx.ledger is None else
+           f"lane custody is {custody}, not AMBIGUOUS" if custody != "AMBIGUOUS" else
+           "a clip, receipt or batch receipt exists for this child" if has_files else
+           _delivered_why(ctx.evidence, bproblem) if _delivered_why(ctx.evidence, bproblem) else
+           "no film-ledger attempt" if attempt is None else
+           "the film-ledger attempt is fenced (proven unsent)" if attempt.get("fenced") is True else
+           f"the film-ledger attempt is already RESOLVED as {attempt.get('reason')}"
+           if attempt.get("status") == "RESOLVED" and attempt.get("reason") != NO_RESULT_ABANDONED else "")
+    if why:
+        d.state, d.reason = "AMBIGUOUS", "RECONCILE_REFUSED"
+        d.evidence["why"] = why.strip()
+        return d
+    if agrees:
+        d.evidence["broker_already_final"] = {"outcome": bro["outcome"], "spent": float(spent_now), "custody": custody}
+    d.state, d.reason = "FAILED_TERMINAL", NO_RESULT_ABANDONED
+    d.ledger_status, d.ledger_reason = "RESOLVED", NO_RESULT_ABANDONED
+    d.evidence["reconcile_no_result"] = {**ctx.no_result_evidence, "request_id": slot["request_id"]}
+    return d
+
+
 def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     request = ctx.request
     d = Decision(slot=slot, state="AMBIGUOUS", reason="")
@@ -949,6 +1135,8 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
                                     "fenced": attempt.get("fenced")}
 
     final = bool(bro["final"])
+    if ctx.reconcile_no_result:
+        return _decide_no_result(d, slot, ctx, bro, custody, has_files, attempt, bproblem)
     if ctx.reconcile_prepared:
         # backlog R1 (a send made before the lane consulted the broker, D2): only a PREPARING child with an exact RESULT,
         # its files and a PENDING_SEND film-ledger attempt may continue into the normal evidence checks below; anything
@@ -1064,12 +1252,26 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     # -- possibly sent: only exact evidence can make it a RESULT or a proven failure -------------------------------------
     # a take outstanding while its shot was re-designed or removed is never registered or settled (contract s5, s10). The
     # mark is read from the lane child AND the job-dir ledger, so it holds even when lane_result.json is lost (custody None).
+    # D29b: a submitted-batch reconcile (request-held / late-result) may settle an exact RESULT whose shot was re-designed
+    # or removed as SPENT: ``spent_ineligible`` keeps the mark while the full evidence checks below still run, and the
+    # child ends INELIGIBLE_SPENT instead of REGISTERED. Any other mark, or any other custody, is held as before.
+    spent_ineligible: tuple[str, str] | None = None
+
+    def ineligible_hold(mark: Any, source: str) -> Decision | None:
+        nonlocal spent_ineligible
+        if ctx.submitted_reconcile and custody == "RESULT" and str(mark) in SPENT_INELIGIBLE_MARKS:
+            spent_ineligible = spent_ineligible or (str(mark), source)
+            return None
+        return ambiguous("SLOT_INELIGIBLE_" + str(mark)[:40], ineligible_reason=str(mark)[:40], source=source)
+
     if custody in (None, "RESULT"):
         lane_mark = lane_entry.get(INELIGIBLE_KEY) if lane_entry else None
-        mark = lane_mark or ctx.job_marks.get(sid)
-        if mark:
-            return ambiguous("SLOT_INELIGIBLE_" + str(mark)[:40], ineligible_reason=str(mark)[:40],
-                             source="lane_result" if lane_mark else "job_ledger")
+        job_mark = ctx.job_marks.get(sid)
+        for mark, src in ((lane_mark, "lane_result"), (job_mark, "job_ledger")):   # both sources count (D29b review)
+            if mark:
+                held_now = ineligible_hold(mark, src)
+                if held_now is not None:
+                    return held_now
         if ctx.job_marks_problem and custody == "RESULT":
             return ambiguous("JOB_LEDGER_UNREADABLE", detail=ctx.job_marks_problem)
     # the design may have moved after the lane finished (A6-H1): a RESULT is re-checked against the CURRENT film design,
@@ -1079,7 +1281,9 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
             return ambiguous("DESIGN_UNREADABLE", detail=ctx.design_problem)
         live = ctx.design_marks.get(sid)
         if live:
-            return ambiguous("SLOT_INELIGIBLE_" + str(live)[:40], ineligible_reason=str(live)[:40], source="live_design")
+            held_now = ineligible_hold(live, "live_design")
+            if held_now is not None:
+                return held_now
     if lane_entry is None:
         return ambiguous("LANE_RESULT_MISSING" if ctx.lane is None else "NO_RESULT_IN_BATCH",
                          problem=ctx.lane_problem)
@@ -1174,6 +1378,16 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
                          receipt_sha=str(sha)[:12])
     if staged.stat().st_size == 0:
         return ambiguous("CLIP_EMPTY")
+    if spent_ineligible is not None:
+        # D29b: delivered, paid for, and exact - but the shot moved on, so the take is never registered (s5, s10): no
+        # clip is placed, no take id, no clip sha on the child; the broker child settles as spent (audited post-commit)
+        mark, source = spent_ineligible
+        d.state, d.reason = "INELIGIBLE_SPENT", "INELIGIBLE_SPENT_" + mark[:40]
+        d.ledger_status, d.ledger_reason = "RESOLVED", "INELIGIBLE_SPENT"
+        d.evidence["reconcile_ineligible_spent"] = {
+            "request_id": slot["request_id"], "sha256": sha, "ineligible_reason": mark[:40], "source": source,
+            "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()}
+        return d
     d.state, d.reason, d.clip, d.sha = "REGISTERED", "RESULT_EXACT_EVIDENCE", staged, sha
     d.ledger_status, d.ledger_reason = "RESOLVED", "RESULT_RECEIVED"
     if ctx.reconcile_prepared:   # what the audited broker settle later cites (post-commit reads it back from the child)
@@ -1242,7 +1456,7 @@ def _aggregate(states: list[str]) -> str:
         return "AMBIGUOUS"
     if any(s == "REGISTERED" for s in states):
         return "REGISTERED"
-    if any(s == "FAILED_TERMINAL" for s in states):
+    if any(s in ("FAILED_TERMINAL", "INELIGIBLE_SPENT") for s in states):
         return "FAILED"
     return "NOT_SENT"
 
@@ -1295,7 +1509,9 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                lane_stopper: LaneStopper | None = None,
                reconcile_late_result: bool = False,
                kf_checker: "KfChecker | None" = None,
-               reconcile_request_held: bool = False) -> dict[str, Any]:
+               reconcile_request_held: bool = False,
+               reconcile_no_result: bool = False,
+               now: float | None = None) -> dict[str, Any]:
     """Intake one job (``job_key`` or ``job_dir``): see the module docstring. Returns a JSON-serialisable dict
     (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files. ``run_muse_steps=False``
     leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal);
@@ -1326,21 +1542,43 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     unchanged, no simulation evidence, a FAILED_TERMINAL only when its own failed receipt proves it), all-or-nothing; the
     broker children are settled by the audited ``RECONCILE_REQUEST_HELD`` (spent) / ``RECONCILE_REQUEST_HELD_FAILED`` (0).
 
+    D29b (both ``--reconcile-request-held`` and ``--reconcile-late-result``): a child that is an exact RESULT (full
+    receipt + sha256 + clip evidence, lane RESULT custody) whose ONLY failure is that its shot was re-designed
+    (``DESIGN_CHANGED``) or removed (``SHOT_REMOVED``) after the send - on every ineligible-mark source and in the live
+    design - is settled as spent WITHOUT being registered: job child state ``INELIGIBLE_SPENT`` (empty take_id, no take
+    file, film-ledger attempt RESOLVED), broker audit ``RECONCILE_INELIGIBLE_SPENT`` with the normal per-child spend.
+    Its siblings register, the job closes and the lease ends RELEASED. Any other failure (no clip, a mixed reason,
+    non-RESULT custody, simulation, identity, sha) still refuses the whole reconcile; a plain intake is unchanged.
+
+    ``reconcile_no_result=True`` (D29c, ``lane intake --reconcile-no-result``) is the audited close for a send that
+    never returned anything: the job is AMBIGUOUS and EVERY child is AMBIGUOUS / LANE_CUSTODY_AMBIGUOUS with an empty
+    take_id, the lane result has no RESULT / failed custody and no clip, the batch dir (any depth) has no result zip
+    and no other evidence, Muse's ``recover-result --discover`` left a CONCLUSIVE NO_RESULT record
+    (``no_result_check.json``: same batch / account / zip name, ``chat_url_source`` discovery, at least one Activity task
+    scanned, every ``inconclusive`` flag false; a chat-URL check writes none) and that check ran at least 2 h after the
+    batch's prompt_send (``timings.jsonl`` / dispatch receipt / unconfirmed submission) - otherwise
+    ``RECONCILE_NOT_APPLICABLE``, nothing written. The proof is re-run under the film locks right before anything
+    moves (a result recovered in between refuses the whole reconcile). Every child becomes FAILED_TERMINAL / NO_RESULT_ABANDONED
+    (evidence: the record and its age); the broker children settle as the normal per-child spend (a send that reached
+    prompt_send is spent) under the audited ``RECONCILE_NO_RESULT`` and the lease ends RELEASED. A result that shows up
+    AFTERWARDS is never auto-registered: the job is closed, so it needs a new job (a fresh request) to be taken in.
+
     A stills job's registered keyframes are then checked against their shot rows (V5, ``kf_check.check_keyframes``;
     ``kf_checker`` replaces it in tests): the result carries ``kf_check`` (per-keyframe PASS / FAIL / NOT_RUN and the
     ``resend`` shot ids), also written to ``<film>/takes/jobs/<job_dir>/kf_check.json``. A FAIL never changes custody (the
     take stays registered); it raises a ``KF_CHECK_FAIL`` alarm and puts the shot on the resend list."""
-    if sum(map(bool, (reconcile_prepared, reconcile_late_result, reconcile_request_held))) > 1:
+    if sum(map(bool, (reconcile_prepared, reconcile_late_result, reconcile_request_held, reconcile_no_result))) > 1:
         return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "changed": False,
-                "reason": "--reconcile-prepared, --reconcile-late-result and --reconcile-request-held are exclusive"}
-    reconciling = reconcile_prepared or reconcile_late_result or reconcile_request_held
+                "reason": "--reconcile-prepared, --reconcile-late-result, --reconcile-request-held and "
+                          "--reconcile-no-result are exclusive"}
+    reconciling = reconcile_prepared or reconcile_late_result or reconcile_request_held or reconcile_no_result
     store = store or JobStore()
     job = store.find_job(ref)
     if job is None:
         return {"ok": False, "code": "NOT_FOUND", "reason": f"no job {ref!r}"}
     broker_db = Path(broker_db) if broker_db else default_db_path()
     if (reconcile_prepared and (job["state"] in ("QUEUED", "ADMITTED") or _held_broker_child_missing(store, job)))             or (job["state"] == "ADMITTED" and not reconcile_late_result and not reconcile_request_held
-                and _never_started_fenced(store, job, broker_db)):
+                and not reconcile_no_result and _never_started_fenced(store, job, broker_db)):
         out = _settle_never_started(store, job, broker_db)
         if out is not None:
             return out
@@ -1374,6 +1612,16 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False,
                     "reason": "a late-result reconcile re-opens only an AMBIGUOUS job whose children are ALL held for "
+                              "LANE_CUSTODY_AMBIGUOUS" + (": " + ", ".join(bad)[:300] if bad else "")}
+        reopen = True
+    if reconcile_no_result:   # D29c: the same job gate as the late reconcile; the evidence gate runs in phase A
+        kids_now = store.children(job["job_key"])
+        bad = [f"{k['slot_id']}:{k['state']}/{k['reason']}" for k in kids_now
+               if not (k["state"] == "AMBIGUOUS" and k["reason"] == "LANE_CUSTODY_AMBIGUOUS" and not k["take_id"])]
+        if job["state"] != "AMBIGUOUS" or bad or not kids_now:
+            return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False,
+                    "reason": "a no-result reconcile closes only an AMBIGUOUS job whose children are ALL held for "
                               "LANE_CUSTODY_AMBIGUOUS" + (": " + ", ".join(bad)[:300] if bad else "")}
         reopen = True
     if reconcile_request_held:   # D29: the gate; the request itself is re-checked below (phase A) before anything is read
@@ -1426,6 +1674,13 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         if sim:
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False, "reason": "a reconcile needs a real run: " + (lane_problem or sim)}
+    no_result_ev: dict[str, Any] = {}
+    if reconcile_no_result:   # D29c: the evidence gate (the Muse NO_RESULT check, its age after the send, nothing delivered)
+        why, no_result_ev = _no_result_problem(job_dir, request, lane, lane_problem,
+                                               job_dir / "BATCHES_V2" / request["batch_id"], now)
+        if why:
+            return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
+                    "changed": False, "reason": "a no-result reconcile needs proof that nothing came back: " + why}
     ev = discover(job_dir, request)
     stage_muse = muse_film / ".staging" / job["job_dir"]
     stage_afp = afp_root / ".staging" / job["job_dir"]
@@ -1454,7 +1709,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                   broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent, ledger_absent=ledger_absent,
                   job_marks=job_marks, job_marks_problem=job_marks_problem,
                   design_marks=design_marks, design_problem=design_problem, reconcile_prepared=reconcile_prepared,
-                  reconcile_late=reconcile_late_result, reconcile_request_held=reconcile_request_held)
+                  reconcile_late=reconcile_late_result, reconcile_request_held=reconcile_request_held,
+                  reconcile_no_result=reconcile_no_result, no_result_evidence=no_result_ev, no_result_now=now)
     slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
     decisions = [decide_child(s, ctx) for s in slots]
     settled: list[str] = []
@@ -1596,6 +1852,8 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
                     d.state, d.reason, d.fenced = "AMBIGUOUS", "LEDGER_APPEARED_DURING_INTAKE", False
     # 1b. the design as it is now (A6-H1): the check before the locks may be stale by the time they are ours
     _recheck_design(decisions, muse_film, design_checker)
+    if ctx.reconcile_no_result:   # D29c: phase A ran without a lock and recover-result takes none: re-prove it now
+        _recheck_no_result(job, request, ctx)
     if ctx.reconciling:   # the locked re-reads may have downgraded a slot: a reconcile is all-or-nothing
         held = _reconcile_held(ctx, decisions)
         if held:
@@ -1674,9 +1932,30 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
             alarms.append(("LEDGER_UPDATE_FAILED", str(exc)))
     # 4. ONE job-DB transaction: the children, the job, their events (F1)
     _write_decisions(store, job, decisions, alarms, lane, lane_exit_code, reopen=reopen,
-                     reopen_reason=("LANE_CUSTODY_AMBIGUOUS" if ctx.reconcile_late else
+                     reopen_reason=("LANE_CUSTODY_AMBIGUOUS" if ctx.reconcile_late or ctx.reconcile_no_result else
                                     "REQUEST_MODIFIED_OR_MISSING" if ctx.reconcile_request_held else
                                     "CHILD_PREPARING_WITH_EVIDENCE"))
+
+
+def _recheck_no_result(job: dict[str, Any], request: dict[str, Any], ctx: Context) -> None:
+    """D29c, under the film locks and before anything moves: ``--reconcile-no-result`` decided in phase A with no lock, and
+    Muse ``recover-result`` takes none, so a result may have been recovered (or the Muse record rewritten by a later,
+    inconclusive check) in between. Re-read the lane result, the record and the batch dir; any change refuses the whole
+    reconcile (``ReconcileRefused``: no file, ledger, job or broker write has happened yet)."""
+    job_dir = Path(job["job_dir_path"])
+    batch_dir = job_dir / "BATCHES_V2" / request["batch_id"]
+    lane, lane_problem, _children = read_lane_result(job_dir, request)
+    why, fresh_ev = _no_result_problem(job_dir, request, lane, lane_problem, batch_dir, ctx.no_result_now)
+    if not why and fresh_ev.get("checked_epoch") != ctx.no_result_evidence.get("checked_epoch"):
+        why = f"{NO_RESULT_RECORD_NAME} changed during the intake"
+    if not why:
+        fresh = discover(job_dir, request)
+        if fresh.clips or fresh.slot_receipts:
+            why = "a clip or receipt appeared in the batch dir"
+        else:
+            why = _delivered_why(fresh, "")
+    if why:
+        raise ReconcileRefused("the no-result proof no longer holds under the locks: " + why)
 
 
 def _recheck_design(decisions: list[Decision], muse_film: Path, design_checker: DesignChecker | None) -> None:
@@ -1708,7 +1987,7 @@ def _amount(ctx: Context, slot: dict[str, Any]) -> float | None:
 
 def _patch_for(d: Decision, job_dir: str):
     def patch(attempt: dict[str, Any]) -> None:
-        if d.state in ("REGISTERED", "FAILED_TERMINAL", "NOT_SENT"):
+        if d.state in ("REGISTERED", "FAILED_TERMINAL", "NOT_SENT", "INELIGIBLE_SPENT"):
             attempt["status"], attempt["reason"] = d.ledger_status, d.ledger_reason
             if d.state == "NOT_SENT":
                 attempt["fenced"] = True
@@ -1748,7 +2027,8 @@ def _write_decisions(store: JobStore, job: dict[str, Any], decisions: list[Decis
                           payload={"child_key": d.slot["child_key"]})
             add_event(conn, film_id=job["film_id"], job_key=job["job_key"], slot_id=d.slot["slot_id"],
                       kind={"REGISTERED": "CHILD_REGISTERED", "NOT_SENT": "CHILD_NOT_SENT",
-                            "FAILED_TERMINAL": "CHILD_FAILED_TERMINAL", "AMBIGUOUS": "CHILD_AMBIGUOUS"}[d.state],
+                            "FAILED_TERMINAL": "CHILD_FAILED_TERMINAL", "INELIGIBLE_SPENT": "CHILD_INELIGIBLE_SPENT",
+                            "AMBIGUOUS": "CHILD_AMBIGUOUS"}[d.state],
                       state=d.state, reason=d.reason,
                       payload={"take_id": d.take_id, "clip_sha256": d.sha, "child_key": d.slot["child_key"]})
             for code, detail in d.alarms:
@@ -2067,7 +2347,8 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
         # s7.4 / s11 step 4: Muse code publishes the halt in a child process, with no AFP lock held here
         post["halt_resume"] = _resume_muse_halt(job, store, muse_runner or run_muse_cli)
     if settle_broker and not job["broker_settled"] and job["state"] != "ADMITTED":
-        kids = [c for c in store.children(job["job_key"]) if c["state"] in ("REGISTERED", "FAILED_TERMINAL")]
+        kids = [c for c in store.children(job["job_key"])
+                if c["state"] in ("REGISTERED", "FAILED_TERMINAL", "INELIGIBLE_SPENT")]
         info = read_broker_children(broker_db, job["lease_key"], [c["child_key"] for c in kids])
         failures = []
         for c in kids:
@@ -2087,9 +2368,28 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
                 late, late_failed = marks.get("reconcile_late"), marks.get("reconcile_late_failed")
                 held, held_failed = marks.get("reconcile_request_held"), marks.get("reconcile_request_held_failed")
                 failed_rec = marks.get("failed_receipt")
+                inelig = marks.get("reconcile_ineligible_spent")
+                no_res = marks.get("reconcile_no_result")
             except ValueError:
-                late = late_failed = held = held_failed = failed_rec = None
-            if isinstance(held_failed, dict) and c["state"] == "FAILED_TERMINAL" and not c["clip_sha256"] \
+                late = late_failed = held = held_failed = failed_rec = inelig = no_res = None
+            if isinstance(inelig, dict) and c["state"] == "INELIGIBLE_SPENT" and not c["clip_sha256"] \
+                    and not c["take_id"] and row.get("phase") != "PREPARING":
+                # D29b: delivered and paid for, never registered: the normal per-child spend, audited
+                audit_action = "RECONCILE_INELIGIBLE_SPENT"
+                evidence = (f"request_id={c['request_id']} sha256={str(inelig.get('sha256', ''))[:64]} "
+                            f"ineligible={str(inelig.get('ineligible_reason', ''))[:40]} "
+                            f"source={str(inelig.get('source', ''))[:20]} receipt={str(inelig.get('receipt', ''))[:120]}")
+            elif c["state"] == "INELIGIBLE_SPENT":   # never an unaudited close: no (readable) evidence -> leave it open
+                failures.append(f"{c['slot_id']}: INELIGIBLE_SPENT without audit evidence")
+                continue
+            elif isinstance(no_res, dict) and c["state"] == "FAILED_TERMINAL" and not c["clip_sha256"] \
+                    and not c["take_id"] and row.get("phase") != "PREPARING":
+                # D29c: a send that reached prompt_send and never returned anything: the normal per-child spend, audited
+                audit_action = "RECONCILE_NO_RESULT"
+                evidence = (f"request_id={c['request_id']} record={str(no_res.get('record', ''))[:60]} "
+                            f"checked_at={str(no_res.get('checked_at', ''))[:40]} "
+                            f"send_at={str(no_res.get('send_at', ''))[:40]} age_s={no_res.get('age_s')}")
+            elif isinstance(held_failed, dict) and c["state"] == "FAILED_TERMINAL" and not c["clip_sha256"] \
                     and row.get("phase") != "PREPARING":
                 audit_action, spent = "RECONCILE_REQUEST_HELD_FAILED", 0.0   # a failure receipt, no clip: nothing delivered
                 evidence = (f"request_id={c['request_id']} status={str(held_failed.get('receipt_status', ''))[:40]} "
