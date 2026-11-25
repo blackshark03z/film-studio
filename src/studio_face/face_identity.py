@@ -21,11 +21,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from functools import lru_cache
 from pathlib import Path
 from statistics import median
 from typing import Any, Callable
 
-from studio_face.characters import REF_MIN_SCORE, is_animal, lead_character
+from studio_face.characters import (
+    REF_MIN_SCORE, REF_PACK_GATE_SUFFIX, is_animal, lead_character, ref_pack_enabled, ref_pack_gate_files,
+)
 
 FACE_ID_MIN = 0.45        # similarity under this = not the character (same person ~0.70, different people ~0.40)
 DRIFT_RUN_S = 1.0         # ... for at least this long after the face matched once
@@ -481,10 +484,11 @@ def anchors_dir_for(shot: dict[str, Any], project_dir: Path | None = None) -> Pa
 
 
 def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir: Path | None, *,
-                  lead: str | None = None) -> dict[str, Any]:
+                  lead: str | None = None, ref_pack_v2: bool = False) -> dict[str, Any]:
     """The JSON ``face_gate`` block put into a shot record: the expected human characters that have anchor images
     (path + sha, so the QC cache key follows the anchors), the lead and the shot keyframe. Empty ``anchors`` when the
-    shot has no gated character."""
+    shot has no gated character. ``ref_pack_v2`` (world_rules flag, default OFF) swaps in the v2 reference set and appends
+    ``REF_PACK_GATE_SUFFIX`` to the gate version; OFF is the old behaviour byte for byte."""
     by_id = {str(c.get("id")): c for c in chars if isinstance(c, dict) and c.get("id")}
     anchors: dict[str, list[list[str]]] = {}
     if anchors_dir is not None:
@@ -492,16 +496,20 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
             c = by_id.get(cid)
             if not c or is_animal(c) or cid in anchors:
                 continue
-            turns = c.get("turnaround_images")
-            names = [c.get("anchor_image")] + (list(turns.values()) if isinstance(turns, dict) else [])
-            files = [Path(anchors_dir) / n for n in names if isinstance(n, str) and n]
-            files = [f for f in files if f.is_file()]
+            if ref_pack_v2:
+                files = ref_pack_gate_files(c, Path(anchors_dir))
+            else:
+                turns = c.get("turnaround_images")
+                names = [c.get("anchor_image")] + (list(turns.values()) if isinstance(turns, dict) else [])
+                files = [Path(anchors_dir) / n for n in names if isinstance(n, str) and n]
+                files = [f for f in files if f.is_file()]
             if files:
                 anchors[str(cid)] = [[str(f), _sha(f)] for f in files]
     ff = shot.get("first_frame_path")
     ffp = Path(ff) if isinstance(ff, str) and ff else None
     kf = [str(ffp), _sha(ffp)] if ffp is not None and ffp.is_file() else None
-    ctx: dict[str, Any] = {"anchors": anchors, "keyframe": kf, "lead": lead, "gate": GATE_VERSION}
+    ctx: dict[str, Any] = {"anchors": anchors, "keyframe": kf, "lead": lead,
+           "gate": GATE_VERSION + (REF_PACK_GATE_SUFFIX if ref_pack_v2 else "")}
     if shot.get("lead_face_required") is False and lead:
         # T2 framing gate: the lead is off-face by design (wide, back, insert, OTS): identity is carried by costume and
         # continuity. The gate still runs, advisory for the lead: a small, missing or weak lead face is recorded, never
@@ -510,6 +518,23 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
         ctx["lead_face_required"] = False
         ctx["advisory"] = [str(lead)]
     return ctx
+
+
+@lru_cache(maxsize=16)
+def _ref_pack_flag(bible_path: str, mtime_ns: int) -> bool:
+    try:
+        return ref_pack_enabled(json.loads(Path(bible_path).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return False
+
+
+def ref_pack_v2_for_project(muse_film: Path) -> bool:
+    """``world_rules.ref_pack_v2`` of the project's story bible (False when absent or unreadable); cached by mtime."""
+    path = Path(muse_film) / "story_bible.json"
+    try:
+        return _ref_pack_flag(str(path), path.stat().st_mtime_ns)
+    except OSError:
+        return False
 
 
 def lead_for_project(muse_film: Path) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:

@@ -28,7 +28,9 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from studio_face.characters import ANIMAL_WORDS, REF_MIN_SCORE, is_animal, lead_character  # noqa: F401 - re-exported
+from studio_face.characters import (  # noqa: F401 - re-exported
+    ANIMAL_WORDS, REF_MIN_SCORE, is_animal, lead_character, ref_pack_enabled, ref_pack_gate_files,
+)
 
 FACE_MIN_SCORE = 0.7     # YuNet score of a face that counts
 SIZE_FLOOR = 0.05        # autoqc.people_faces: a face shorter than max(0.05, 0.4 x largest) is background
@@ -234,8 +236,10 @@ def _manifest_shot(shots: dict[str, dict[str, Any]], shot_id: str) -> dict[str, 
     return shots.get(shot_id[3:]) if shot_id.startswith("KF_") else None
 
 
-def reference_embeddings(muse_film: Path, chars: list[dict[str, Any]]) -> dict[str, list[list[float]]]:
-    """Per human character, the SFace embedding of the best face of its anchor and of each turnaround image."""
+def reference_embeddings(muse_film: Path, chars: list[dict[str, Any]], *,
+                         ref_pack_v2: bool = False) -> dict[str, list[list[float]]]:
+    """Per human character, the SFace embedding of the best face of its anchor and of each turnaround image
+    (``ref_pack_v2``: front_neutral, 3/4 views, wardrobe variants, anchor, legacy views; see ``ref_pack_gate_files``)."""
     import cv2
 
     from film_pipeline.drama.autoqc import detect_faces, face_embedding
@@ -243,12 +247,14 @@ def reference_embeddings(muse_film: Path, chars: list[dict[str, Any]]) -> dict[s
     for c in chars:
         if is_animal(c):
             continue
-        turns = c.get("turnaround_images")
-        names = [c.get("anchor_image")] + (list(turns.values()) if isinstance(turns, dict) else [])
-        for name in names:
-            if not isinstance(name, str) or not name:
-                continue
-            img = cv2.imread(str(muse_film / "assets" / "anchors" / name))
+        if ref_pack_v2:
+            paths = [Path(p) for p in ref_pack_gate_files(c, muse_film / "assets" / "anchors")]   # already under the anchors dir
+        else:
+            turns = c.get("turnaround_images")
+            names = [c.get("anchor_image")] + (list(turns.values()) if isinstance(turns, dict) else [])
+            paths = [muse_film / "assets" / "anchors" / n for n in names if isinstance(n, str) and n]
+        for path in paths:
+            img = cv2.imread(str(path))
             found = detect_faces(img, min_score=REF_MIN_SCORE) if img is not None else []
             if found:
                 out.setdefault(str(c["id"]), []).append(face_embedding(img, max(found, key=lambda b: b.score)))
@@ -302,7 +308,8 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
         return _not_run(items, "BIBLE_MISSING")
     chars = [c for c in chars if isinstance(c, dict) and c.get("id")]
     shots = {str(s["shot_id"]): s for s in shots_list if isinstance(s, dict) and s.get("shot_id")}
-    refs = reference_embeddings(muse_film, chars)
+    pack_v2 = ref_pack_enabled(bible)
+    refs = reference_embeddings(muse_film, chars, ref_pack_v2=True) if pack_v2 else reference_embeddings(muse_film, chars)
     if not refs:
         return _not_run(items, "NO_REFERENCES")
     lead = lead_character([s for s in shots_list if isinstance(s, dict)], chars, manifest=manifest, bible=bible)
@@ -324,5 +331,6 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
     resend = sorted({str(r["shot_id"]) for r in results if r["verdict"] == FAIL})
     corrections = {str(r["shot_id"]): r["correction"] for r in results
                    if r["verdict"] == FAIL and r.get("correction") and str(r["shot_id"]) in resend}
-    return {"status": "RUN", "reason": "", "params": PARAMS, "results": results, "resend": resend,
+    return {"status": "RUN", "reason": "", "params": {**PARAMS, "ref_set": "v2"} if pack_v2 else PARAMS,
+            "results": results, "resend": resend,
             "corrections": corrections, "lead": lead}

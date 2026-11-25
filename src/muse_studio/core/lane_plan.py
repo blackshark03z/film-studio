@@ -84,10 +84,10 @@ def _planned(project: Path, bible: Dict[str, Any], manifest: Dict[str, Any], gro
         for item in KeyframeComposer.plan_missing_character_anchors(bible, dirs["anchors"]):
             yield "anchor", item, targets[item.kf_id], item.kf_id
     elif group == "turnarounds":
-        for item in KeyframeComposer.plan_missing_character_turnarounds(bible, dirs["anchors"]):
+        for item in KeyframeComposer.plan_missing_character_turnarounds(bible, dirs["anchors"], manifest=manifest):
             yield "turnaround", item, dirs["anchors"] / f"{item.kf_id}.png", item.kf_id
     elif group == "plates":
-        for item in KeyframeComposer.plan_missing_location_plates(bible, dirs["setups"]):
+        for item in KeyframeComposer.plan_missing_location_plates(bible, dirs["setups"], manifest=manifest):
             yield "plate", item, dirs["setups"] / f"{item.kf_id}.png", item.kf_id
     elif group == "scenes":
         # a scene keyframe is drawn as a plate-kind design still named after the first manifest shot of its key
@@ -199,11 +199,22 @@ def plan(project: Path, groups: Sequence[str] = GROUPS, *, allow_staging: bool =
         if conflicts:
             overrides.append("allow_wave_conflict")
         (project / DESIGN_STILLS_NAME).write_bytes(data)
+        _write_ref_pack_manifest(project)
     result = {"ok": True, "planned": planned, "items_total": len(items),
               "design_stills": str(project / DESIGN_STILLS_NAME)}
     if overrides:
         result["overrides"] = overrides
     return result
+
+
+def _write_ref_pack_manifest(project: Path) -> None:
+    """Flag ON only: record the tier of every character / location and why (``ref_pack_manifest.json``)."""
+    try:
+        bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
+        if isinstance(bible, dict) and KeyframeComposer.ref_pack_on(bible):
+            KeyframeComposer.write_ref_pack_manifest(project, bible, _load_manifest(project))
+    except (LanePlanError, OSError):
+        pass            # a report only: it never blocks the plan
 
 
 def _abs_shot(item: Dict[str, Any], project: Path) -> Dict[str, Any]:
