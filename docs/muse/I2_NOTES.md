@@ -1,0 +1,217 @@
+# InnoMuse wave I2: notes (spike, design, reviews)
+
+Branch `claude/admiring-greider-8c882a`. Plan row: `docs/muse/INNOMUSE_ADOPTION_PLAN.md` (I2).
+Items:
+- (a) A page-RPC download fallback, used ONLY when the result card's Download button is missing.
+- (b) Write Muse's `session_id` into the job-dir ledger, so an AMBIGUOUS batch can be reconciled.
+
+Our own code. Nothing from InnoMuse's source is copied; only the technique (read a finished file through the page's
+own gateway) is used.
+
+## 1. Read-only spike (2026-11-25T18:25Z)
+
+### Setup
+- Account `acc_aecf92e2` (READY, no proxy).
+- Batch `4eec157c266a` (farmer25_ap1, 1 video). It was submitted 2026-11-25T17:26:46Z and its result zip was
+  already downloaded through the button.
+- Pre-checks:
+  - The broker was live with no stop code. All of its leases were RELEASED; none was on this account.
+  - No autopilot or pool_runner process was running.
+  - Muse lane leases: only `acc_2d9dce62` and `acc_1dd1bc12` were held (BIKER), so this account was free.
+- Lease: `LeaseRegistry.acquire("i2-spike-readonly", …, ["acc_aecf92e2"], ttl 0.5 h)`, taken the normal way. It
+  was released in `finally` on both runs (`released: ["acc_aecf92e2"]`).
+- Session: `HeadlessMuseClient._readonly_session` (no login), `goto muse_url`, then `_check_page_errors`.
+  `chat_ready` was true and there was no challenge.
+- What was done on the page:
+  - The spike used three RPC methods, all reads: `sessions.list`, `chat.history` and `fs.raw`.
+  - The JS wrapper refused any other method.
+  - It did not upload, type, press Enter, send, cancel or delete anything.
+- Script: a scratch file outside the repo. Its reports hold a signed VM media URL, so they are not copied here.
+
+### What the page exposes
+- `window.__mss` is **undefined**. It is InnoMuse's own injected wrapper; Muse does not ship it.
+- `window.__hatchEarlyGatewayRuntimeState` is Muse's own gateway runtime.
+  - Its keys: `activeRuntime`, `activeGatewayUrl`, `activeTargetKey`, `descriptors`, `scheduledSourceKeys`,
+    `releaseDocument()`, `started`.
+  - `activeRuntime` has `getSnapshot()`, `subscribe(1)`, `updateConfig(1)`, `updatePolicy(1)`, `isIdle()`,
+    `prepare()`, `retain()` and `retainForDocument()`.
+  - `getSnapshot()` returns the connection: `connectionState`, `isConnected`, `getConnectionHealth()`,
+    **`sendRequest(method, params, opts)`**, `onEvent`, `onClientInvoke`, `ensureLiveConnection`, `reconnect` and
+    `disconnect`.
+  - Other globals: `__HATCH_GATEWAY_QUERY_QUEUE__`, `__HATCH_GATEWAY_ON_QUERY__`, `__hatch_store__` and
+    `__HATCH_CLIENT_PRELOAD__`.
+- So the RPC entry point is `__hatchEarlyGatewayRuntimeState.activeRuntime.getSnapshot().sendRequest(method, params)`.
+  It returns a Promise.
+
+### Methods and shapes
+- **`sessions.list {}`** took 230-672 ms.
+  - It returns `{sessions: [...]}`. The fields of each item: `session_id`, `title`, `snippet`, `status`,
+    `created_at_ms`, `updated_at_ms`, `archived`, `pinned`, `is_primary`, `is_thread`, `unread_count`,
+    `can_send_messages` and `can_send_actions`.
+  - The account had 32 sessions, all `completed`.
+  - **Every batch send is its own session.** The `snippet` holds the relay text, `AFP MUSE BATCH REQUEST <batch_id>`.
+    Exactly one session named the batch.
+- **`chat.history {session_id, limit}`** took 242-310 ms.
+  - It returns `{chat_events: [...], has_more, …}`. Our session had 3 events: user, assistant, assistant.
+  - The user event: `payload.metadata.attachments[]` = `{filename, path "workspace/user/files/<batch>_handoff.zip",
+    mime_type, bytes_len, sha256}`. The relay text is in `payload.content` / `display_text`.
+  - The assistant event: `payload.data.file` = `{label "<batch>_result.zip", path
+    "sandbox://workspace/<batch>_result.zip", mime "application/zip", byte_len, missing: false, variants.original
+    (a signed VM media URL; never used, never logged)}`. `payload.data.fallback_text` is `![name](sandbox://…)`.
+- **`fs.raw {path}`** took 1146 ms.
+  - The `path` is the sandbox path with `sandbox://` removed (`workspace/<batch>_result.zip`). Run 1 passed the
+    bare display name and got `GatewayRequestError: path not found`, so the path has to come from
+    `payload.data.file.path`.
+  - It returns a `Blob` of 3,828,471 bytes, `application/octet-stream`.
+  - Moving it to Python as 512 KiB base64 slices took 148 ms.
+
+### Result
+- The RPC bytes and the zip the button had saved were **byte-identical**. Size: 3,828,471 B.
+- The sha256 matched in three places: in the page (crypto.subtle), in Python, and on the local file. First 16
+  digits: `aaa2ff384edee115`.
+- `dispatch_receipt.chat_url` for this batch is the **root** Muse URL. The chat URL does not name the session, so
+  today nothing on disk links a batch to its Muse session. That is the gap item (b) closes.
+
+## 2. Design
+
+### 2.1 Item (a): the RPC download fallback
+
+**Hook point.** `HeadlessMuseClient._download_from_card`, at the branch that today raises `GenerationFailedException("…
+nhưng không thấy nút Download")`. This is after the card was clicked and the three Download locators all came back
+empty.
+- The fallback runs only there. The button path (`page.expect_download`) is unchanged and always tried first.
+- Both callers get it:
+  - the live send (`_dispatch_zip_and_wait_result`, render_wait → download);
+  - late recovery (`recover_result_zip`, `honour_halt=True, exact_name=True`).
+- Kill switch: env `MUSE_RPC_DOWNLOAD_FALLBACK=0` restores the old raise.
+
+**Identity proof (fail closed).** Any check that fails re-raises the original "no Download button" error, and
+nothing is written.
+1. **Session id.**
+   - First choice: `muse_session_id` from `dispatch_receipt.json` in `expected_result_zip.parent`.
+   - Otherwise, discovery through `sessions.list`. The candidates are sessions whose `snippet` contains the batch id
+     (the receipt's batch dir name, i.e. the zip name before `_result.zip` / `_kf_result.zip`). When the receipt has `submitted_epoch`, the session's `created_at_ms` must
+     be at or after `(submitted_epoch − 600 s) × 1000`.
+   - Each candidate is confirmed by `chat.history`. **Exactly one** may remain, otherwise the fallback stops.
+2. **`chat.history` of that session.**
+   - A user event must carry an attachment whose `filename` equals the receipt's `handoff_zip`. When the receipt
+     has no handoff name, the fallback stops (no guessed handoff name).
+   - There must be **exactly one** assistant `payload.data.file` with:
+     - `label == expected_zip_name`;
+     - `path == "sandbox://workspace/" + expected_zip_name`;
+     - `missing` not true;
+     - an integer `byte_len` > 0.
+   - The path is built by us from the expected name and compared; it is never taken blindly from the page. Path
+     grammar: `[A-Za-z0-9_.-]` only, no `..`.
+3. **Halt gate.**
+   - `_halt_gate()` (honours `honour_halt`, as the button path does) and `_check_page_errors` run right before
+     `fs.raw`.
+   - `_check_page_errors` runs again after the transfer.
+   - A challenge trips the machine-wide halt (`BlockedException`), as the button path already does.
+4. **Read.**
+   - `fs.raw {path}` must return a Blob. The Blob is parked under a per-call random key on `window`, read in
+     512 KiB base64 slices, and the key is deleted in `finally`.
+   - Size must equal `byte_len`.
+   - The bytes go to `<zip>.rpc.part` in the same directory and are fsync'd. Then the ZIP validity check runs (the
+     same `zipfile.is_zipfile` check the button path uses, plus `testzip() is None`), then `os.replace` onto
+     `expected_result_zip`.
+   - Every failure deletes the `.part` file.
+5. **Bookkeeping (best-effort).** When the session id was found by discovery and the batch's receipt exists, it is
+   written into the receipt (`muse_session_id`, `muse_session_source: "download_fallback"`). This never raises.
+
+**RPC surface.** One Python wrapper, `_muse_rpc_read(page, method, params, timeout_ms)`.
+- An allowlist is enforced **twice**: a Python `frozenset({"sessions.list", "chat.history", "fs.raw"})` and the same
+  list inside the JS.
+- There is no generic `sendRequest` passthrough. `chat.send`, `cancel`, `delete` and every other write are never
+  callable.
+- Every call has a timeout race (10 s for list/history, 60 s for fs.raw).
+- The runtime is reached only through `__hatchEarlyGatewayRuntimeState.activeRuntime.getSnapshot()`. If it is
+  missing, the fallback stops; we never inject a wrapper.
+
+**What stays the same.** Custody after a fallback download is unchanged.
+- `classify_children` still verifies each slot's receipt and sha inside the zip.
+- The fallback only replaces *how the bytes arrive*, never *what makes them a RESULT*.
+
+### 2.2 Item (b): `session_id` into the job-dir ledger
+
+**Capture (client).** In `_dispatch_zip_and_wait_result`, during render_wait and only after `submitted = True` (that
+is, after Enter):
+- At most one attempt every 20 s, until one succeeds.
+- It calls `sessions.list` and keeps sessions whose `snippet` contains the batch id (the relay text is `AFP MUSE BATCH REQUEST <id>` or `AFP MUSE KEYFRAME BATCH <id>`) and whose
+  `created_at_ms ≥ (submitted_epoch − 120 s) × 1000`.
+- Exactly one candidate is needed. It is confirmed by `chat.history`: a user attachment `filename == handoff_zip`.
+  The result is set as `receipt["muse_session_id"]` and `receipt["muse_session_source"] = "sessions.list"`, then
+  `write_dispatch_receipt`.
+- Best-effort: every exception is swallowed and the loop continues. It never raises, never changes `submitted` and
+  never replaces the send's outcome.
+- It can never create a receipt before Enter. The receipt already exists after Enter (`_note_chat_url(force=True)`).
+
+**Ledger (engine).** In `_lane_send_inner`, `flush()` copies `muse_session_id` from
+`read_dispatch_receipt(out_dir)` into every entry of the batch, best-effort, before each durable write.
+- The value must match `^[A-Za-z0-9_.:-]{1,128}$`.
+- An existing different value is never overwritten; the conflict is recorded as `muse_session_id_conflict: true`.
+- `out_dir` is computed before the first `flush()`. The pre-send flush finds no receipt and adds nothing.
+- `settle`, `unsettled` and the integrity path all go through `flush()`, so every outcome after Enter carries the id
+  when the client found it.
+- `lane_result.json` embeds the same entries (`build_result`, `unconfirmed_submissions`), so it carries the field too.
+
+**What the field is.** It is **informational**: a pointer for the operator or reconcile tools to the Muse session to
+inspect. It is **never custody evidence**.
+- It never makes a slot NOT_SENT_PROVEN or RESULT.
+- It never clears AMBIGUOUS by itself.
+- It never ages or releases an entry.
+- Its absence means nothing either: a capture can fail, and older jobs do not have it.
+
+### 2.3 Lane contract and intake parity
+- `AFP_MUSE_LANE_CONTRACT.md` §8: add `muse_session_id` (optional, informational) to the `unconfirmed_submissions.json`
+  entry fields, and add `muse_session_id` / `muse_session_source` (optional) to the dispatch receipt. Add a §5 note
+  that the field is never evidence.
+- Intake (`lane_intake.py`):
+  - It already copies both files byte-for-byte (`stage()`).
+  - It reads only `status`, `reason`, `batch_id`, `slot_id`, `submitted_epoch` and the ineligible mark from entries
+    (`read_job_marks`, `_job_ledger_entries`, `_send_traces`, the abandon-age logic).
+  - So the field is ignored by construction, and no intake code changes.
+  - Parity is pinned by tests: every intake verdict for a job dir is identical with and without `muse_session_id`
+    on the entries and on the receipt. The verdicts covered are `read_job_marks`, `_send_traces`, the send-age
+    lookup and `stage()` (the hashes change, the file set does not).
+- B14 (`fixtures/muse_b14/`) predates the job-dir ledger and holds no `unconfirmed_submissions.json` or dispatch
+  receipt, so B14 parity is unaffected. The B14-adjacent rule tests (review6/7/9, r15b) are run as the parity
+  check.
+- Runtime tag: the field changes what a lane writes, so a lane runtime built from this branch needs a new runtime tag
+  at merge (contract §12 change rule). This branch does not tag; the merge does.
+
+### 2.4 Invariant checklist
+| Invariant | How I2 keeps it |
+| --- | --- |
+| `pre_submit_gate` | Not touched. Capture runs only after Enter; the fallback runs only after a card is found. |
+| `CHALLENGE_PROBE_JS` / `_check_page_errors` | Not touched. Called before and after every fallback read; a challenge → halt. |
+| Halt files | Not touched. The fallback honours `raise_if_halted` exactly as the button path does (`honour_halt`). |
+| Lane leases / broker check / `BrokerLeaseGuard` | Not touched. No new lease path; the spike used the normal acquire/release. |
+| Unconfirmed-submissions ledger | Statuses and transitions unchanged. One optional informational key is added, never read as evidence. |
+| Film ledger (`lane record-attempt`) | Not touched. |
+| RPC never sends or cancels | Allowlist of 3 reads in Python and JS; a test fails if any other method name or a passthrough appears. |
+| Dispatch receipt semantics | Still written only when `submitted`. The extra keys are optional and the schema id is unchanged (readers ignore unknown keys). |
+| No anti-detection | No shim, jitter or wrapper injection; we call Muse's own runtime as its UI does. |
+| Secrets | The signed `variants.original` URL is never read or logged. No cookies or tokens. Only ids go to the receipt or ledger. |
+
+### 2.5 Tests planned
+- Commit A (custody):
+  - The engine ledger stamps `muse_session_id` from the receipt, does not overwrite, and is inert with no receipt.
+  - The client capture: exactly one match → receipt field; zero or two → nothing; an exception → swallowed; it never
+    runs before Enter.
+  - Intake parity, with and without the field.
+- Commit B (fallback), on a mock page:
+  - The button is present → no RPC.
+  - The button is missing → bytes are saved and checked.
+  - Each identity check failing → the original error and no file.
+  - Size mismatch / invalid zip → no file.
+  - A challenge → BlockedException.
+  - Allowlist refusal.
+  - Kill switch.
+  - A source scan: no other RPC method literal.
+
+## 3. Codex pre-review
+(pending)
+
+## 4. Implementation, test output and diff review
+(pending)
