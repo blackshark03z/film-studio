@@ -105,7 +105,7 @@
 - AP1 fixes 2 merged (14d892a3, through e6fa999b), 486 tests pass, coordinator-reviewed (Codex out of credits):
   STOP_FIRST_FRAME_UNBOUND before any send; kf UNVERIFIED_BY_DESIGN -> FLAGGED (no identical resends); promote
   TAKE_REJECTED (e.g. Muse 3:2) -> resend under cap; a wave spec refusal flags only the shot it names, mates re-queued.
-  Low: the unbound check also runs on resume of an in-flight round (stall risk, no send risk). AP1 r2 live.
+  Low (unbound check on resume) fixed c4f3a1a0, merged; runtime -18 = main code. AP1 r2 live.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
