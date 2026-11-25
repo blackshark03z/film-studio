@@ -113,4 +113,11 @@ Phase 5 — benchmark chapter B: one fresh 3-5 min chapter on the merged tag. Wa
   10) and a creative review against Black Pilot. The Owner judges.
 
 ### Intake (triaged at phase ends only)
-- (empty: phase 2 results land here first)
+- S-review done 2026-11-25 (report D:/film-work/_codex/skill_review_4.md): ADOPT none. masonmosen = weak evidence
+  (1 take per case; its own snapshot claim retracted); sonlovinbot = `--last-frame-image` not in our measured tool
+  schema, character-sheet-first refs REJECTED by our farmer25 A/B; LuoJiangYong targets Seedance, not Muse; the
+  4th link is a LINE marketing invite, not a skill. Kept as UNPROVEN for the phase-3 probe batch:
+  P1 silent 10 s clip with 2-3 timed sub-beats (low-risk actions only; 3 shots x current vs timed; pass = >=2/3
+  beats in order on >=2/3 shots, face gate not worse) — highest impact; P2 the already-coded six-part prompt arm;
+  P3 ask the Muse agent in text whether `--last-frame-image` exists (no video spend); P4 absolute colour wording.
+  Two speakers in one clip stays REJECTED (R50 lip-sync mis-assignment).
