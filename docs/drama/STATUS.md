@@ -1,3 +1,25 @@
+# 2026-11-25 ~late — Muse 10 s finding; phased plan; T1 + T4 merged; T2 in Codex re-review
+- Owner-confirmed fact: Muse renders every shot natively at 10 s (1280x720, 24 fps); shorter/longer clips are the
+  Muse agent cutting/joining. Our 5 s / 3.5 s silent defaults (from 725a7f06) wasted ~2/3 of each render. New rule:
+  always request 10 s, choose the used window ourselves (trim). Memory muse-video-limits updated.
+- Codex Muse capability audit (D:/film-work/_codex/muse_audit_out.md, 20-row gap table) + review of 4 external Muse
+  skills: none ADOPTED (masonmosen weak evidence; sonlovinbot --last-frame-image not in our schema and
+  character-sheet-first refs lost our farmer25 A/B; LuoJiangYong targets Seedance; t.co link was a marketing invite).
+- docs/production/THROUGHPUT_PLAN.md rewritten as phases with control rules (max 3 code workstreams, intake list
+  triaged only at phase ends, one merge gate per phase, external ideas need a cheap probe first):
+  P1 finish T1/T2/T4 + tag -12; P3A quick fixes (10 s for every shot, <=3-char lines silent, one word budget, lease
+  cooldown/reserve read, ref-drop warning); P3B chunker beats 7-10 s + T5-B wiring (beat_merge pass on
+  codex/beat-merge parked: 243->242 shots); P3C one probe batch (<=2x6 slots); P3D decided by 3C; P4 T3 pipelining;
+  P5 end-to-end benchmark.
+- Merged: T1 long shots (df43513b, Codex MERGE; fixes e5b9e10c: QC_ENGINE_VERSION 2026-11-25.5, clamped 10 s short
+  beats keep trim <=4.5 + BEAT_DURATION_CLAMPED warning); T4 qc lock + poll overhead (0b8eb2c6, Codex MERGE after two
+  re-reviews: resume keeps qc_drain_issues; UI RUNNING/BUSY stays outstanding). tests/test_lane_runner.py 201 passed.
+- T2 framing gate (claude/happy-heisenberg-7bcb95 tip 03747b9e): fixes Codex H1 (sustained large wrong lead face now
+  REJECTs) and H2 (a wide is never tightened); child reports 270 passed; Codex re-review running.
+- Main is NOT pushed yet (local plan commits + merges). Next: T2 verdict -> merge -> full merge test set
+  (D:/film-work/_merge_tests.txt) -> visibility PRIVATE check -> push -> tag studio-rt-20261125-12
+  (--browsers-from D:/film-work/_rt/studio-rt-20261125-11.browsers) -> P3A executor (Sonnet).
+
 # 2026-11-25 ~12:35 — D29e merged, tag -11; s27 closed; sample delivered; Owner throughput + directing goals; T1/T2/T4/T5-A running
 - D29e merged (cd02cdb9): receipt status "succeeded" accepted by exact identity; --reconcile-request-held re-opens
   RECEIPT_STATUS_UNKNOWN. Tag studio-rt-20261125-11 built + pushed. Opus review (Codex out of quota until 2026-11-27
