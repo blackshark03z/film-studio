@@ -68,3 +68,36 @@ def test_a_spec_refusal_flags_the_still_once_refunds_the_attempt_and_costs_no_se
     assert out["items"]["video"]["V1"] == "FLAGGED"
     assert "FLAGGED S1" in w.attention()
     assert code == 1 and out["sends"] == 2   # S2 and V2: the refused spec is not a send
+
+
+def _set_first_frame(w: World, sid: str, ff: str) -> None:
+    doc = json.loads((w.muse / "shots_manifest.json").read_text(encoding="utf-8"))
+    for s in doc["shots"]:
+        if s["shot_id"] == sid:
+            s["first_frame_path"] = ff
+    (w.muse / "shots_manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+
+
+def test_a_manifest_first_frame_that_is_not_the_needed_still_stops_the_run_before_any_send(tmp_path):
+    # AP1 r2: compile ran before the keyframes existed, so first_frame_path was "" or the character anchor; every
+    # still was paid for and then each shot was FLAGGED FIRST_FRAME_NOT_BOUND. Now the run stops before any send.
+    w = World(tmp_path, stills=("S1", "S2"), video=("V1", "V2"))
+    _set_first_frame(w, "V1", "")
+    _set_first_frame(w, "V2", str(w.muse / "assets" / "anchors" / "CHAR_X.png"))
+    out, code = w.go()
+    st = w.state()
+    assert code == 1 and out["code"] == "STOP_FIRST_FRAME_UNBOUND"
+    assert w.sent == [] and st["sends"] == 0
+    assert st["video"]["V1"]["status"] == "PENDING" and st["video"]["V2"]["status"] == "PENDING"
+    assert "STOP_FIRST_FRAME_UNBOUND" in w.attention() and "keyframes_index.json" in w.attention()
+
+
+def test_a_first_frame_naming_the_design_target_passes_the_start_check_before_the_still_exists(tmp_path):
+    # the bound path may not exist yet (the still is made by this run): an absolute path to the target is enough
+    w = World(tmp_path)
+    (w.muse / "assets" / "setups" / "S1.png").unlink()
+    _set_first_frame(w, "V1", str(w.muse / "assets" / "setups" / "S1.png"))
+    out, code = w.go()
+    st = w.state()
+    assert out["code"] == "DONE" and code == 0
+    assert st["stills"]["S1"]["status"] == "PASS" and st["video"]["V1"]["status"] == "PASS"

@@ -764,11 +764,19 @@ def test_open_custody_blocks_done(W):
     assert code == 1 and out["code"] == "CUSTODY_OPEN" and out["custody_open"]
 
 
-# 27: first frame binding
+# 27: first frame binding (AP1: an unbound manifest at start stops before any send, see test_ap1_autopilot_fixes;
+# here the manifest is rebound to another file after the start check, while the still is in flight)
 def test_a_video_shot_whose_first_frame_is_not_the_promoted_still_is_flagged(W):
-    shots = json.loads((W.muse / "shots_manifest.json").read_text(encoding="utf-8"))
-    shots["shots"][0]["first_frame_path"] = "assets/other.png"
-    (W.muse / "shots_manifest.json").write_text(json.dumps(shots), encoding="utf-8")
+    orig = W.exec_wave
+
+    def exec_wave(wd, prefix="j-"):
+        if wd["kind"] == "stills":
+            shots = json.loads((W.muse / "shots_manifest.json").read_text(encoding="utf-8"))
+            shots["shots"][0]["first_frame_path"] = "assets/other.png"
+            (W.muse / "shots_manifest.json").write_text(json.dumps(shots), encoding="utf-8")
+        return orig(wd, prefix)
+
+    W.exec_wave = exec_wave
     out, code = W.go()
     assert code == 1 and W.state()["video"]["V1"]["reason"] == "FIRST_FRAME_NOT_BOUND"
 

@@ -1371,9 +1371,34 @@ class Ctx:
             st["final_loops"] += 1
         return again
 
+    def _unbound_at_start(self) -> List[str]:
+        """AP1: PENDING shots whose manifest first frame can never bind to one of their `needs` stills (neither the
+        design target path, which may not exist yet, nor an already bound file). Such a shot would only be FLAGGED
+        FIRST_FRAME_NOT_BOUND after its still was paid for, so the run stops before any send instead."""
+        out: List[str] = []
+        for sid, it in self.video.items():
+            need = self.cfg["needs"].get(sid, [])
+            if it["status"] != "PENDING" or not need or self._bound(sid, need):
+                continue
+            ff = str(self.manifest_shot(sid).get("first_frame_path") or "")
+            p = (Path(ff) if Path(ff).is_absolute() else self.muse / ff) if ff else None
+            tgts = [t for t in (self.design_target(n) for n in need) if t is not None]
+            if p is None or not any(os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(t))
+                                    for t in tgts):
+                out.append(sid)
+        self._manifest = None   # later checks read the manifest as it is then, as before
+        return out
+
     def run(self) -> None:
         st, cfg = self.st, self.cfg
         st["stop"] = ""
+        unbound = self._unbound_at_start()
+        if unbound:
+            self.stop("STOP_FIRST_FRAME_UNBOUND",
+                      f"{len(unbound)} shot(s) have a manifest first_frame_path that is not their needs' design "
+                      "target: write assets/keyframes/keyframes_index.json {shot: design target} and compile again "
+                      f"before any send ({', '.join(unbound[:8])})", unbound)
+            return
         while True:
             if st["current"]:
                 self.run_current()
