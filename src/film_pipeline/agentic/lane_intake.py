@@ -126,6 +126,58 @@ UI_PROJECTED, UI_SKIPPED = "UI_PROJECTED", "UI_SKIPPED"
 # runs one Muse step (``"qc-audit"`` / ``"ui-projection"`` on the Muse film project, ``"halt-resume"`` on the job dir):
 # (exit code, short output tail)
 MuseRunner = Callable[[str, Path], "tuple[int, str]"]
+# WP-S1 wave-scoped qc-audit: the child's timeout is sized to the work instead of the flat STEP_TIMEOUT_S. Measured
+# steady state is 16-107 s for 0-6 evaluated clips (fixed ~16 s + ASR model load ~30 s); a cache-miss re-evaluation runs
+# ~4 s per clip on 6 threads. 300 s fixed + 60 s per shot covers several candidates per shot with ~5x headroom, so a stuck
+# child no longer holds a 6-shot wave for 30 min (it did with 1800 s).
+QC_SCOPED_FIXED_S = 300.0
+QC_SCOPED_PER_SHOT_S = 60.0
+QC_SCOPES = ("full", "wave")
+
+
+def qc_scoped_timeout(n_shots: int) -> float:
+    """WP-S1: the scoped qc-audit child's timeout: lock wait + fixed + per shot, never above :data:`STEP_TIMEOUT_S`."""
+    return min(STEP_TIMEOUT_S, QC_INTAKE_LOCK_WAIT_S + QC_SCOPED_FIXED_S + QC_SCOPED_PER_SHOT_S * max(0, n_shots))
+
+
+def _qc_engine_version() -> str:
+    """Muse's ``QC_ENGINE_VERSION`` read from its source (no heavy import); '' when it cannot be read."""
+    import importlib.util
+    import re
+    try:
+        spec = importlib.util.find_spec("muse_studio.core.film_qc_engine")
+        text = Path(spec.origin).read_text(encoding="utf-8") if spec and spec.origin else ""
+    except (ImportError, OSError, ValueError):
+        return ""
+    m = re.search(r'^QC_ENGINE_VERSION = "([^"]+)"', text, re.M)
+    return m.group(1) if m else ""
+
+
+def scoped_audit_possible(project: Path) -> bool:
+    """WP-S1: True when Muse's ``qc-audit --shots`` will really scope (it falls back to a full audit when the previous
+    report is missing, has another shape or another engine version). Mirrors ``muse_studio.cli._qc_scope``."""
+    try:
+        prev = json.loads((Path(project) / "qc_audit_report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(prev, dict) or not isinstance(prev.get("per_shot_qc"), dict) \
+            or not isinstance(prev.get("failed_or_missing"), list):
+        return False
+    engine = _qc_engine_version()
+    return bool(engine) and (prev.get("qc_cache") or {}).get("engine_version") == engine
+
+
+class WaveScopedRunner:
+    """WP-S1 ``qc_scope='wave'``: wraps a :data:`MuseRunner` so the intake's qc-audit step audits only the job's own
+    shots (``runner('qc-audit', project, shots=[...])``). Every other op is passed through unchanged. The plain
+    ``runner(op, project)`` contract stays as it is for full-scope intakes and existing fakes."""
+    qc_wave = True
+
+    def __init__(self, base: MuseRunner) -> None:
+        self.base = base
+
+    def __call__(self, op: str, project: Path, **kw: Any) -> "tuple[int, str]":
+        return self.base(op, project, **kw)
 # stops every running Muse lane (``lane_supervisor.stop_all_muse_lanes``): reason -> {matched, killed, failed, error}
 LaneStopper = Callable[[str], "dict[str, Any]"]
 # (muse_film, [{slot_id, shot_id, digest}]) -> ({slot_id: DESIGN_CHANGED | SHOT_REMOVED}, problem); problem != "" = unreadable
@@ -169,6 +221,35 @@ class Evidence:
     failed_problem: str = ""
     problems: list[str] = field(default_factory=list)
     mapped: dict[str, str] = field(default_factory=dict)   # slot_id -> file name of a clip the VM named by index
+
+
+TIMINGS_NAME = "timings.jsonl"   # same schema-1 rows as lane_runner._timing / muse_studio stage_timings
+
+
+def _intake_timing(muse_film: Path | str, stage: str, t0: float, status: str, **fields: Any) -> None:
+    """WP-S1: one schema-1 stage row (``intake_<step>``) in the Muse film's ``timings.jsonl`` so the lane wall breakdown
+    sees each intake step. Bookkeeping only: never raises, never changes a decision."""
+    import time as _time
+    t1 = _time.time()
+    row = {"schema": 1, "stage": stage, "status": status,
+           "start": datetime.fromtimestamp(t0, tz=timezone.utc).isoformat(timespec="seconds"),
+           "end": datetime.fromtimestamp(t1, tz=timezone.utc).isoformat(timespec="seconds"),
+           "wall_s": round(max(0.0, t1 - t0), 2)}
+    row.update({k: v for k, v in fields.items() if v is not None})
+    try:
+        line = json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
+        fd = os.open(str(Path(muse_film) / TIMINGS_NAME), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def _clock() -> float:
+    import time as _time
+    return _time.time()
 
 
 # ---- phase A: reading ---------------------------------------------------------------------------------------------
@@ -920,12 +1001,29 @@ def _simulation_evidence(lane: Any, sidecars: list[Path]) -> str:
     return ""
 
 
+def _late_record(lane: Any) -> dict[str, Any] | None:
+    """The record a late reconcile cites: ``late_result`` (Muse ``recover-result``) or, for a run whose own result zip
+    was on disk but was misclassified (gpt1min receipt schema drift), the ``reclassified`` record of Muse
+    ``pool_runner reclassify`` that names that zip. ``chat_url_source`` says which one."""
+    if not isinstance(lane, dict):
+        return None
+    late = lane.get("late_result")
+    if isinstance(late, dict):
+        return late
+    rec = lane.get("reclassified")
+    if isinstance(rec, dict) and rec.get("result_zip"):
+        return {**rec, "chat_url_source": "reclassify"}
+    return None
+
+
 def _late_result_problem(lane: Any, batch_dir: Path) -> str:
-    """Why the lane result does not carry a usable late result (``""`` = it does): a ``late_result`` record with the
-    result zip name and sha256, the zip in the batch dir (not a symlink) and its bytes still hashing to that sha256."""
-    late = lane.get("late_result") if isinstance(lane, dict) else None
+    """Why the lane result does not carry a usable late result (``""`` = it does): a ``late_result`` (or a zip-citing
+    ``reclassified``) record with the result zip name and sha256, the zip in the batch dir (not a symlink) and its bytes
+    still hashing to that sha256."""
+    late = _late_record(lane)
     if not isinstance(late, dict):
-        return "lane_result.json has no late_result record (run Muse pool_runner recover-result first)"
+        return ("lane_result.json has no late_result record (run Muse pool_runner recover-result, or reclassify for a "
+                "result zip already on disk, first)")
     name, sha = late.get("result_zip"), late.get("result_zip_sha256")
     if not isinstance(name, str) or not name or Path(name).name != name or not isinstance(sha, str) \
             or not _SHA.match(sha):
@@ -1361,7 +1459,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         d.evidence["failed_receipt"] = {"request_id": slot["request_id"], "receipt_status": str(rec.get("status"))[:40],
                                         "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()}
         if ctx.reconcile_late:   # D27: cited by the audited RECONCILE_LATE_FAILED broker settle (post-commit, spent 0)
-            late = ctx.lane.get("late_result") if isinstance(ctx.lane, dict) else None
+            late = _late_record(ctx.lane)
             late = late if isinstance(late, dict) else {}
             d.reason = "RECEIPT_EXPLICIT_FAILURE_LATE"
             d.evidence["reconcile_late_failed"] = {
@@ -1414,7 +1512,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         d.evidence["reconcile"] = {"request_id": slot["request_id"], "sha256": sha,
                                    "receipt": receipts[0].relative_to(Path(ctx.job["job_dir_path"])).as_posix()}
     if ctx.reconcile_late:   # cited by the audited RECONCILE_LATE_RESULT broker settle (post-commit)
-        late = ctx.lane.get("late_result") if isinstance(ctx.lane, dict) else None
+        late = _late_record(ctx.lane)
         late = late if isinstance(late, dict) else {}
         d.reason = "RESULT_EXACT_EVIDENCE_LATE"
         d.evidence["reconcile_late"] = {
@@ -1533,7 +1631,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                kf_checker: "KfChecker | None" = None,
                reconcile_request_held: bool = False,
                reconcile_no_result: bool = False,
-               now: float | None = None) -> dict[str, Any]:
+               now: float | None = None, qc_scope: str = "full") -> dict[str, Any]:
     """Intake one job (``job_key`` or ``job_dir``): see the module docstring. Returns a JSON-serialisable dict
     (``ok``, ``code``, ``state``, ``children``, ``alarms``, ...); never raises for bad lane files. ``run_muse_steps=False``
     leaves qc-audit / UI projection PENDING; ``muse_runner`` replaces the child-process runner (tests, rehearsal);
@@ -1595,7 +1693,15 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     A stills job's registered keyframes are then checked against their shot rows (V5, ``kf_check.check_keyframes``;
     ``kf_checker`` replaces it in tests): the result carries ``kf_check`` (per-keyframe PASS / FAIL / NOT_RUN and the
     ``resend`` shot ids), also written to ``<film>/takes/jobs/<job_dir>/kf_check.json``. A FAIL never changes custody (the
-    take stays registered); it raises a ``KF_CHECK_FAIL`` alarm and puts the shot on the resend list."""
+    take stays registered); it raises a ``KF_CHECK_FAIL`` alarm and puts the shot on the resend list.
+
+    ``qc_scope='wave'`` (WP-S1, ``lane intake --qc-scope wave``) runs the qc-audit step on the job's own shots only
+    (Muse ``qc-audit --shots``, a timeout sized to the shots) and does not mark siblings' qc as covered; the default
+    ``'full'`` is the project-wide audit as before."""
+    if qc_scope not in QC_SCOPES:
+        raise ValueError(f"qc_scope must be one of {QC_SCOPES}, not {qc_scope!r}")
+    if qc_scope == "wave":
+        muse_runner = WaveScopedRunner(muse_runner or run_muse_cli)
     if sum(map(bool, (reconcile_prepared, reconcile_late_result, reconcile_request_held, reconcile_no_result))) > 1:
         return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "changed": False,
                 "reason": "--reconcile-prepared, --reconcile-late-result, --reconcile-request-held and "
@@ -1716,6 +1822,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         if why:
             return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
                     "changed": False, "reason": "a no-result reconcile needs proof that nothing came back: " + why}
+    t_stage = _clock()
     ev = discover(job_dir, request)
     stage_muse = muse_film / ".staging" / job["job_dir"]
     stage_afp = afp_root / ".staging" / job["job_dir"]
@@ -1724,6 +1831,7 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     try:
         shas = stage(job_dir, ev, (stage_muse, stage_afp))
     except OSError as exc:
+        _intake_timing(muse_film, "intake_stage", t_stage, "FAILED", job=job["job_dir"])
         return {"ok": False, "code": "STAGING_FAILED", "reason": f"{type(exc).__name__}: {exc}"[:300],
                 "job_key": job["job_key"], "state": job["state"], "changed": False}
     ledger_absent = False
@@ -1738,7 +1846,11 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     results = [{"slot_id": s["slot_id"], "shot_id": s["shot_id"], "digest": s.get("input_digest")}
                for s in request["slots"]
                if isinstance(lane_children.get(s["slot_id"]), dict) and lane_children[s["slot_id"]].get("custody") == "RESULT"]
+    _intake_timing(muse_film, "intake_stage", t_stage, "OK", job=job["job_dir"], files=len(shas))
+    t_design = _clock()
     design_marks, design_problem = (design_checker or run_design_check)(muse_film, results) if results else ({}, "")
+    _intake_timing(muse_film, "intake_design_check", t_design, "FAILED" if design_problem else "OK",
+                   job=job["job_dir"], results=len(results))
     ctx = Context(request=request, job=job, lane=lane, lane_problem=lane_problem, lane_children=lane_children,
                   evidence=ev, stage_afp=stage_afp, stage_shas=shas, ledger=ledger, ledger_problem=ledger_problem,
                   broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent, ledger_absent=ledger_absent,
@@ -1782,11 +1894,13 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
 
     # -- B: commit (film_lock -> film ledger lock; no broker call) --------------------------------------------------------
     from film_pipeline.production.runtime import WriterBusy, film_lock
+    t_commit, commit_status = _clock(), "FAILED"
     try:
         with film_lock(afp_root, timeout_s=30.0):
             with film_ledger_lock(muse_film):
                 _commit(job, request, ctx, decisions, ledger, alarms, store, lane, lane_exit_code, afp_root, muse_film,
                         stage_muse, stage_afp, design_checker, reopen=reopen)
+        commit_status = "OK"
     except ReconcileRefused as exc:
         for root in (stage_muse, stage_afp):
             shutil.rmtree(root, ignore_errors=True)
@@ -1799,6 +1913,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     except TimeoutError as exc:
         return {"ok": False, "code": "LEDGER_LOCK_BUSY", "reason": _after_settle(str(exc), settled)[:400],
                 "job_key": job["job_key"], "state": job["state"], "changed": bool(settled), "settled_not_sent": settled}
+    finally:   # wall includes the film / ledger lock waits (WriterBusy / TimeoutError end here as FAILED)
+        _intake_timing(muse_film, "intake_commit", t_commit, commit_status, job=job["job_dir"])
     # -- C: post-commit (no lock) -------------------------------------------------------------------------------------
     fresh = store.find_job(job["job_key"]) or job
     post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, lane, decisions,
@@ -1807,7 +1923,10 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         shutil.rmtree(root, ignore_errors=True)
     extra: dict[str, Any] = {}
     if request.get("kind") == "stills":
+        t_kf = _clock()
         extra["kf_check"] = _keyframe_check(job, store, afp_root, muse_film, decisions, kf_checker)
+        _intake_timing(muse_film, "intake_kf_check", t_kf, str(extra["kf_check"].get("status") or ""),
+                       job=job["job_dir"], resend=len(extra["kf_check"].get("resend") or []))
         if extra["kf_check"]["resend"]:
             alarms.append(("KF_CHECK_FAIL", "resend " + ", ".join(extra["kf_check"]["resend"])))
     project_events_safely(store, afp_root, job["film_id"])
@@ -2111,12 +2230,19 @@ def _commit_only_ambiguous(job: dict[str, Any], store: JobStore, decisions: list
 
 
 # ---- phase C: qc-audit and the UI projection (s7.3) -------------------------------------------------------------------
-def run_muse_cli(op: str, project: Path, *, timeout_s: float = STEP_TIMEOUT_S) -> tuple[int, str]:
+def run_muse_cli(op: str, project: Path, *, timeout_s: float = STEP_TIMEOUT_S,
+                 shots: "list[str] | None" = None) -> tuple[int, str]:
     """The default :data:`MuseRunner`: Muse's CLI / API in a child process (the environment, incl. ``MUSE_DATA_DIR``, is
-    inherited). Returns ``(exit code, last line of output)``; a start failure or timeout is exit code -1."""
+    inherited). Returns ``(exit code, last line of output)``; a start failure or timeout is exit code -1. ``shots``
+    (qc-audit only, WP-S1) scopes the audit to those shot ids with a timeout sized to them (:func:`qc_scoped_timeout`);
+    ``None`` = the project-wide audit as before."""
     if op == "qc-audit":
         argv = [sys.executable, "-m", "muse_studio.cli", "qc-audit", str(project), "--no-ui-sync",
                 "--lock-wait-s", f"{QC_INTAKE_LOCK_WAIT_S:.0f}"]
+        if shots is not None:
+            argv += ["--shots", ",".join(shots)]
+            if scoped_audit_possible(project):   # a full fallback keeps the full timeout (a re-evaluation is long)
+                timeout_s = min(timeout_s, qc_scoped_timeout(len(shots)))
     elif op == "halt-resume":   # ``project`` is the lane's job dir for this op; bounded: intake must not block
         argv = [sys.executable, "-m", "muse_studio.cli", "halt-resume", "--job-dir", str(project)]
         timeout_s = min(timeout_s, HALT_RESUME_TIMEOUT_S)
@@ -2247,6 +2373,7 @@ def _muse_steps(job: dict[str, Any], store: JobStore, runner: MuseRunner) -> dic
     out: dict[str, Any] = {}
     muse_film = Path(job["muse_film"])
     key = job["job_key"]
+    wave = bool(getattr(runner, "qc_wave", False))   # WP-S1 qc_scope='wave'
     for step, col, at_col, op in (("qc", "qc_state", "qc_at", "qc-audit"),
                                   ("ui", "ui_state", "ui_at", "ui-projection")):
         try:
@@ -2261,10 +2388,15 @@ def _muse_steps(job: dict[str, Any], store: JobStore, runner: MuseRunner) -> dic
                 continue
             before = _report_identity(muse_film)
             started = _now()
+            t_step = _clock()
+            scope = sorted({str(c["shot_id"]) for c in store.children(key)}) if wave and step == "qc" else None
             try:
-                code, tail = runner(op, muse_film)
+                code, tail = runner(op, muse_film) if scope is None else runner(op, muse_film, shots=scope)
             except Exception as exc:   # a runner bug is a failed step, not a crashed intake
                 code, tail = -1, f"{type(exc).__name__}: {exc}"[:200]
+            _intake_timing(muse_film, "intake_" + step, t_step, "OK" if code == 0 else f"EXIT_{code}",
+                           job=job.get("job_dir"), qc_scope_shots=None if scope is None else len(scope),
+                           wait_reason="QC_LOCK_BUSY" if step == "qc" and code == QC_LOCK_BUSY_EXIT else None)
             if step == "qc" and code == QC_LOCK_BUSY_EXIT:   # another writer holds the project lock: queue, never fail
                 out[step] = "DEFERRED" if _defer_step(store, job, col, at_col, stamp,
                                                       f"qc-audit: project lock busy after {QC_INTAKE_LOCK_WAIT_S:.0f} s: "
@@ -2284,6 +2416,8 @@ def _muse_steps(job: dict[str, Any], store: JobStore, runner: MuseRunner) -> dic
                     out[step] = "FENCED"   # the claim expired and another intake owns the step now
                     break
                 out[step] = "DONE"
+                if scope is not None:   # a scoped audit did not look at siblings' shots: they run their own
+                    continue
                 try:
                     covered = _cover_sibling_qc(store, job, started)
                 except Exception:   # noqa: BLE001 - bookkeeping only; each sibling is retried by its own intake

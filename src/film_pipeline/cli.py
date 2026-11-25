@@ -296,6 +296,14 @@ def _lane(args: argparse.Namespace) -> int:
             out, code = LR.run_plan(args.plan)
         _emit(out)
         return code
+    if args.verb == "autopilot":   # film-level driver over `lane run` rounds (agentic/lane_autopilot.py); no job store
+        from film_pipeline.agentic import lane_autopilot as AP
+        if not args.spec:
+            out, code = {"ok": False, "code": "USAGE", "reason": "autopilot needs --spec"}, 2
+        else:
+            out, code = AP.run_autopilot(args.spec)
+        _emit(out)
+        return code
     if args.verb == "onboard":   # create / refresh the lane-only film package of a Muse project; no job store
         if not args.muse_film:
             out = {"ok": False, "code": "USAGE", "reason": "onboard needs --muse-film"}
@@ -324,7 +332,8 @@ def _lane(args: argparse.Namespace) -> int:
                                 reconcile_prepared=args.reconcile_prepared,
                                 reconcile_late_result=args.reconcile_late_result,
                                 reconcile_request_held=args.reconcile_request_held,
-                                reconcile_no_result=args.reconcile_no_result)
+                                reconcile_no_result=args.reconcile_no_result,
+                                qc_scope=args.qc_scope)
         else:
             job = store.find_job(args.job)
             out = {"ok": False, "code": "NOT_FOUND", "reason": f"no job {args.job!r}"} if job is None else {
@@ -809,14 +818,16 @@ def main(argv: list[str] | None = None) -> int:
                     "FILM_LEDGER_UNREADABLE, BLOCKED_BY_FILM_LEDGER, TAKE_IDENTITY_EXISTS or REBIND_REFUSED (exit 3).\n"
                     "run --plan FILE: every free account pulls the next ready wave (spec -> acquire -> prepare -> "
                     "producer -> intake); a refused wave is re-queued for another account, never dropped. Exit 0 all "
-                    "done, 1 incomplete, 2 bad plan, 4 halted.")
-    ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt", "onboard", "run"])
+                    "done, 1 incomplete, 2 bad plan, 4 halted.\n"
+                    "autopilot --spec FILE: drive one film to PASS in bounded rounds of `run` (stills, then video, "
+                    "routing defects, reconciling held takes); exit 0 DONE, 1 stopped, 2 usage, 3 already running.")
+    ln.add_argument("verb", choices=["prepare", "intake", "status", "record-attempt", "onboard", "run", "autopilot"])
     ln.add_argument("--muse-film", type=Path, help="onboard: the Muse project directory")
     ln.add_argument("--cap", help="onboard: the film's muse_requests cap (a number or 'unlimited'; required on create)")
     ln.add_argument("--film-id", help="onboard: film id (default: the bible's film_id, else the Muse dir name)")
     ln.add_argument("--root", type=Path, default=DEFAULT_FILMS_DIR, help="onboard: directory holding film packages")
     ln.add_argument("--title", help="onboard: film title on create (default: the bible's project_title)")
-    ln.add_argument("--spec", type=Path, help="prepare: the batch spec (JSON)")
+    ln.add_argument("--spec", type=Path, help="prepare/autopilot: the batch / autopilot spec (JSON)")
     ln.add_argument("--plan", type=Path, help="run: the wave plan (JSON): accounts pull waves from one shared queue")
     ln.add_argument("--job", default="", help="intake/status: the job_key or the 12-hex job_dir")
     ln.add_argument("--jobs-db", type=Path, help="job database (default: <state dir>/studio_jobs.sqlite3)")
@@ -827,6 +838,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="intake: do not settle RESULT / FAILED_TERMINAL children in the broker afterwards")
     ln.add_argument("--no-settle-not-sent", action="store_true",
                     help="intake: never call settle_not_sent (a child with no evidence stays AMBIGUOUS)")
+    ln.add_argument("--qc-scope", choices=["full", "wave"], default="full",
+                    help="intake: 'full' (default) = the project-wide qc-audit; 'wave' (WP-S1) = audit only this job's "
+                         "shots (Muse qc-audit --shots) with a timeout sized to them, no sibling cover; the lane run "
+                         "then owes one full audit at its end")
     ln.add_argument("--no-muse-steps", action="store_true",
                     help="intake: do not run qc-audit / the UI projection (they stay PENDING and block 'ok' until a "
                          "later intake runs them)")

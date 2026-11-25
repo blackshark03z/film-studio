@@ -130,8 +130,67 @@ def _film_admission(film_root: str | Path | None, unit: str, broker: Broker) -> 
         # as generate's BUDGET_NOT_SET: only an experiment film is held by the machine daily cap alone
         return _no("BUDGET_NOT_SET", f"{film_id}: film.json budget has no cap in {unit}")
     legacy_root = L.import_legacy_spend(broker, root)
-    return _ok(film_id=film_id, film_key=L.film_scope(film_id, root), film_cap=cap,
-               film_baseline=numbers["film_baseline"], film_counted=numbers["film_counted"], legacy_root=legacy_root)
+    film_key = L.film_scope(film_id, root)
+    counted = _with_lane_aliases(numbers["film_counted"], film_id, film_key, broker)
+    return _ok(film_id=film_id, film_key=film_key, film_cap=cap,
+               film_baseline=numbers["film_baseline"], film_counted=counted, legacy_root=legacy_root)
+
+
+def _with_lane_aliases(counted: dict[str, float], film_id: str, film_key: str, broker: Broker) -> dict[str, float]:
+    """Lane reservations carry the lane child key as their take id (``<shot>_v<ver>_t<idx>``), while the film log
+    counts the registered take under its own id (``<generation>_t<N>``): without a bridge the cap check counts such a
+    take twice (ledger baseline + reservation; 3C probe: 9 slots under cap 9 refused "12 spent + 3 > cap 9"). The lane
+    jobs DB (next to the broker DB) records child_key -> log take id at REGISTERED; credit the child key with that
+    take's counted amount. Skipped (full count, refuse-never-overspend) when the jobs DB is missing or unreadable, when
+    one log take id maps to more than one child (or a child to
+    more than one take), when the child key is already a counted id, when a live
+    reservation of this film scope already carries the log take id itself, or when the child's job is not the lease
+    that holds the child's reservation in this film scope (a jobs row of another package copy, an older run or a
+    restored jobs DB never credits a reservation it did not make)."""
+    from film_pipeline.agentic.lane_jobs import JOBS_DB_FILENAME
+    jobs_db = Path(broker.db_path).parent / JOBS_DB_FILENAME
+    if not jobs_db.is_file():
+        return counted
+    prefix = f"{film_id}:"
+    try:
+        conn = sqlite3.connect(f"file:{jobs_db.as_posix()}?mode=ro", uri=True, timeout=10.0)
+        try:
+            rows = conn.execute(
+                "SELECT c.child_key, c.take_id, COALESCE(j.lease_key, '') FROM children c LEFT JOIN jobs j "
+                "ON j.job_key = c.job_key AND j.film_id = ? WHERE c.take_id != '' AND substr(c.job_key, 1, ?) = ?",
+                (film_id, len(prefix), prefix)).fetchall()
+        finally:
+            conn.close()
+        bconn = sqlite3.connect(f"file:{Path(broker.db_path).as_posix()}?mode=ro", uri=True, timeout=10.0)
+        try:
+            live = bconn.execute("SELECT take_id, child_key, lease_key FROM reservations WHERE film_key = ? AND "
+                                 "state IN ('RESERVED', 'SPENT')", (film_key,)).fetchall()
+        finally:
+            bconn.close()
+    except sqlite3.Error:
+        return counted
+    direct = {str(r[0]) for r in live}
+    held_by: dict[str, set[str]] = {}   # child key -> the leases holding its live reservations in this film scope
+    for _take, child_key, lease_key in live:
+        held_by.setdefault(str(child_key), set()).add(str(lease_key))
+    by_take: dict[str, set[str]] = {}
+    by_child: dict[str, set[str]] = {}
+    job_lease: dict[str, set[str]] = {}
+    for child_key, take_id, lease_key in rows:
+        by_take.setdefault(str(take_id), set()).add(str(child_key))
+        by_child.setdefault(str(child_key), set()).add(str(take_id))
+        job_lease.setdefault(str(child_key), set()).add(str(lease_key))
+    out = dict(counted)
+    for take_id, kids in by_take.items():
+        if len(kids) != 1 or take_id not in counted or take_id in direct:
+            continue
+        child_key = next(iter(kids))
+        if child_key in counted or len(by_child[child_key]) != 1:
+            continue
+        leases = job_lease[child_key]
+        if len(leases) == 1 and "" not in leases and held_by.get(child_key) == leases:
+            out[child_key] = counted[take_id]
+    return out
 
 
 @_guard

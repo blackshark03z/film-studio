@@ -445,11 +445,34 @@ def _as_list(v: Any) -> List[Any]:
     return v if isinstance(v, list) else []
 
 
-def _receipt_items(extract_dir: Path, batch_id: str, kind: str = "video") -> Tuple[Dict[str, List[Tuple[str, Dict[str, Any]]]],
-                                                             List[Tuple[str, Dict[str, Any]]], List[str], List[str]]:
+def own_result_zip_name(batch_id: str, kind: str) -> str:
+    """The result zip a batch downloads (same names as ``late_result.result_zip_name``, which imports this module)."""
+    return f"{batch_id}_kf_result.zip" if kind == "stills" else f"{batch_id}_result.zip"
+
+
+def _batch_item_key(item: Mapping[str, Any], slots: Optional[List[Mapping[str, Any]]]) -> str:
+    """The slot key of one batch-receipt item. Legacy items name ``slot_id`` or ``output_file``. The drifted Muse schema
+    (``{file, shot_id, request_id, status, sha256}``, gpt1min 2026-11-25) names only ``file``: its stem is the key, and
+    the caller still checks request_id / shot_id / sha256 against the slot. An item with no name at all gets a slot only
+    when exactly one slot of this request has its request_id (and its shot_id, when given); otherwise '' (unknown)."""
+    for name in (item.get("output_file"), item.get("file")):
+        if isinstance(name, str) and name:
+            return str(item.get("slot_id") or Path(name).stem)
+    if item.get("slot_id"):
+        return str(item["slot_id"])
+    rid = item.get("request_id")
+    if not rid or not slots:
+        return ""
+    hits = [s for s in slots if s.get("request_id") == rid and item.get("shot_id") in (None, s.get("shot_id"))]
+    return str(hits[0]["slot_id"]) if len(hits) == 1 else ""
+
+
+def _receipt_items(extract_dir: Path, batch_id: str, kind: str = "video",
+                   slots: Optional[List[Mapping[str, Any]]] = None) -> Tuple[Dict[str, List[Tuple[str, Dict[str, Any]]]],
+                                                                          List[Tuple[str, Dict[str, Any]]], List[str], List[str]]:
     """Returns (per-slot receipts by slot id [(kind, item)], failure records [(kind, item)], unreadable file names,
     names of batch receipts whose top-level batch_id is another batch). The item kind is 'slot' for a
-    ``<slot_id>_receipt.json`` file and 'batch' for an item of a batch receipt."""
+    ``<slot_id>_receipt.json`` file and 'batch' for an item of a batch receipt (keyed by ``_batch_item_key``)."""
     by_slot: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
     failures: List[Tuple[str, Dict[str, Any]]] = []
     bad: List[str] = []
@@ -466,7 +489,7 @@ def _receipt_items(extract_dir: Path, batch_id: str, kind: str = "video") -> Tup
             for item in [i for g in _BATCH_OK_GROUPS[kind] for i in _as_list(data.get(g))]:
                 if isinstance(item, dict):
                     item = {"batch_id": data.get("batch_id"), **item}
-                    key = str(item.get("slot_id") or Path(str(item.get("output_file") or "")).stem or "")
+                    key = _batch_item_key(item, slots)
                     by_slot.setdefault(key, []).append(("batch", item))
             for item in [i for g in _BATCH_FAILED_GROUPS[kind] for i in _as_list(data.get(g))]:
                 if isinstance(item, dict):
@@ -645,7 +668,7 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
     clips: Dict[str, List[Path]] = {}
     for p in _output_files(extract_dir, exts):
         clips.setdefault(p.stem, []).append(p)
-    receipts, failures, bad_receipts, foreign = (_receipt_items(extract_dir, batch_id, kind) if extract_dir.is_dir()
+    receipts, failures, bad_receipts, foreign = (_receipt_items(extract_dir, batch_id, kind, slots) if extract_dir.is_dir()
                                                  else ({}, [], [], []))
 
     if not ok_list:
@@ -692,7 +715,7 @@ def classify_children(slots: List[Mapping[str, Any]], batch_dir: Path, batch_id:
         if item is not None and slot_items and batch_items:
             a, b = slot_items[0], batch_items[0]
             if ((a.get("request_id"), a.get("sha256")) != (b.get("request_id"), b.get("sha256"))
-                    or b.get("batch_id") != batch_id):   # a batch receipt of another batch contradicts the slot
+                    or b.get("batch_id") != batch_id or b.get("shot_id") not in (None, slot["shot_id"])):   # a batch receipt of another batch contradicts the slot
                 out.append(_child(slot, CUSTODY_AMBIGUOUS, "RECEIPT_CONFLICT"))
                 continue
         if item is None and not paths:
@@ -916,11 +939,21 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         before = {str(c.get("slot_id")): [c.get("custody"), c.get("reason")]
                   for c in old["children"] if isinstance(c, dict)}
         after = {c["slot_id"]: [c["custody"], c["reason"]] for c in children}
+        # gpt1min: the batch's own result zip (already on disk) is cited so that `lane intake --reconcile-late-result`
+        # can re-open a job the old classifier held (the same zip + sha256 rule as a recovered late result).
+        own_zip = batch_dir / own_result_zip_name(batch_id, kind)
+        cite: Dict[str, str] = {}
+        if not late_result and own_zip.is_file() and not own_zip.is_symlink():
+            cite = {"result_zip": own_zip.name, "result_zip_sha256": sha256_file(own_zip)}
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now if now is not None else time.time()))
+        old_rec = old.get("reclassified") if isinstance(old.get("reclassified"), dict) else None
         if json.loads(json.dumps(new)) == {k: v for k, v in old.items() if k != "reclassified"}:
-            return {"changed": False, "batch_id": batch_id, "prev": None, "before": before, "after": after}
-        new["reclassified"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now if now is not None
-                                                                                    else time.time())),
-                               "from_status": old.get("status")}
+            # same classification; a job reclassified before the citation existed gets it now (interim review R3)
+            if not (old_rec is not None and cite and any(old_rec.get(k) != v for k, v in cite.items())):
+                return {"changed": False, "batch_id": batch_id, "prev": None, "before": before, "after": after}
+            new["reclassified"] = {**old_rec, **cite, "cited_at": at}
+        else:
+            new["reclassified"] = {"at": at, "from_status": old.get("status"), **cite}
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now if now is not None else time.time()))
         prev = job_dir / f"lane_result.prev-{stamp}.json"
         n = 1
