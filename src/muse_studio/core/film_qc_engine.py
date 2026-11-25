@@ -2061,6 +2061,9 @@ class FilmQCEngine:
             if face_gate_res.get("status") == "NOT_RUN":
                 # explicit, never a PASS by omission
                 warnings.append(f"FACE_GATE_NOT_RUN: {face_gate_res.get('reason') or 'unknown'}")
+            if face_gate_res.get("status") == "UNVERIFIED_BY_DESIGN":
+                # opening_state puts the face back-to-camera / down / edge-cropped: not a PASS, not a REJECT, said out loud
+                warnings.append(f"FACE_UNVERIFIED_BY_DESIGN: {face_gate_res.get('reason') or 'no reason recorded'}")
             if face_gate_res.get("status") == "INCONCLUSIVE_SMALL_FACE":
                 # drift judged on small faces (wide shot / head down) with a keyframe that matches the anchor: not a PASS,
                 # not a REJECT -> the agent checks identity visually (review_flags in qc_audit_report.json)

@@ -15,8 +15,8 @@ a bad keyframe is found and resent inside the same wave instead of after a video
 * AXIS - in a two-person shot the screen side must follow the axis plan (the Muse keyframe composer's ``pair_placement``
   rule: whoever looks screen-right stands left). Only a strict plan counts: when both gazes agree there is no plan.
 
-Each check is PASS / FAIL(reasons) / NOT_RUN; the keyframe verdict is FAIL if any check failed, PASS if any passed, else
-NOT_RUN. A missing model, image, manifest, bible or reference is NOT_RUN, never PASS. Calibration on farmer25 labels:
+Each check is PASS / FAIL(reasons) / NOT_RUN; the keyframe verdict is FAIL if any check failed, UNVERIFIED_BY_DESIGN if a
+face is exempted by the shot's own opening_state, PASS if any passed, else NOT_RUN. A missing model, image, manifest, bible or reference is NOT_RUN, never PASS. Calibration on farmer25 labels:
 ``docs/production/KF_INTAKE_CHECK_CALIBRATION.md``.
 
 ``judge_kf`` is pure (tests need no models); the rest needs OpenCV and the autoqc YuNet/SFace models.
@@ -29,8 +29,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from studio_face.characters import (  # noqa: F401 - re-exported
-    ANIMAL_WORDS, REF_MIN_SCORE, is_animal, lead_character, ref_pack_enabled, ref_pack_gate_files,
+    ANIMAL_WORDS, REF_MIN_SCORE, TITLE_WORDS, human_counts, is_animal, lead_character, name_tokens as _name_tokens,
+    ref_pack_enabled, ref_pack_gate_files, shot_lead,
 )
+from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, unverified_by_design
 
 FACE_MIN_SCORE = 0.7     # YuNet score of a face that counts
 SIZE_FLOOR = 0.05        # autoqc.people_faces: a face shorter than max(0.05, 0.4 x largest) is background
@@ -41,7 +43,7 @@ UNEXPECTED_MIN = 0.55    # an extra named as an unplanned character fails only t
 LEAD_ID_MIN = 0.50       # the lead's best face must reach this cosine to its references (off-identity keyframes: 0.28-0.35)
 
 PASS, FAIL, NOT_RUN = "PASS", "FAIL", "NOT_RUN"
-TITLE_WORDS = {"pastor", "judge", "mrs", "mr", "ms", "dr", "the", "farm"}
+KF_CHECK_VERSION = "2026-11-25.2"   # in ``params``: bump on any judging change (2: by-design exemption, extras, per-shot lead)
 _SIDE_RE = re.compile(r"screen[^a-z]{0,3}(left|right)", re.I)
 
 KfChecker = Callable[[Path, "list[dict[str, Any]]"], "dict[str, Any]"]
@@ -71,15 +73,6 @@ def axis_plan(shot: dict[str, Any], chars_by_id: dict[str, dict[str, Any]]) -> d
     return None
 
 
-def _name_tokens(char: dict[str, Any]) -> set[str]:
-    cid = str(char.get("id", ""))
-    out = {cid.split("_", 1)[1].lower()} if "_" in cid else {cid.lower()}
-    for w in re.findall(r"[A-Za-z']+", str(char.get("name") or "")):
-        if not w.endswith("'s") and w.lower() not in TITLE_WORDS and w[0].isupper():
-            out.add(w.lower())
-    return out - {""}
-
-
 def named_in_opening(shot: dict[str, Any], chars: list[dict[str, Any]]) -> set[str]:
     """Characters whose name appears in the shot's ``opening_state`` (they may be in frame without being listed)."""
     words = set(re.findall(r"[a-z]+", str(shot.get("opening_state") or "").lower()))
@@ -104,10 +97,14 @@ def _identify(cos: dict[str, float], humans: set[str]) -> tuple[str | None, floa
 
 
 def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict[str, Any]],
-             lead: str | None = None) -> dict[str, Any]:
+             lead: str | None = None, lead_counts: dict[str, int] | None = None) -> dict[str, Any]:
     """Verdict of one keyframe. ``faces``: every detected face as ``{"cx": centre x 0-1, "hr": height / frame height,
     "score": detector score, "cos": {char_id: best cosine to that character's references}}``. ``lead`` (a character id)
-    switches on the stricter LEAD check for shots that list the lead."""
+    switches on the stricter LEAD check; it is judged on the shot's own lead (``shot_lead``: the film lead when the shot
+    lists it, else the shot's primary / most frequent listed human, ``lead_counts`` = shots per human), so a shot led
+    by a second character is checked too. A character that ``opening_state`` puts out of reach of any face check (back
+    to camera, face down, cropped by the frame edge) is ``UNVERIFIED_BY_DESIGN`` (reason recorded): never PASS and never
+    FAIL. Duplicates among extras (neither listed nor named in ``opening_state``) are noted, they do not fail."""
     by_id = {str(c.get("id")): c for c in chars}
     human_ids = {cid for cid, c in by_id.items() if not is_animal(c)}
     expected = [c for c in shot.get("characters_present") or [] if c in by_id and c in human_ids]
@@ -119,8 +116,15 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
     notes: list[str] = []
     items: dict[str, dict[str, Any]] = {}
 
-    # COUNT
-    dup = sorted({k for k in known if known.count(k) > 1})
+    allowed = set(expected) | named_in_opening(shot, chars)
+    exempt = unverified_by_design(shot, chars)
+
+    # COUNT: a listed or named character on two faces is a clone; an extra matched twice is background, noted only
+    dup_all = sorted({k for k in known if known.count(k) > 1})
+    dup = [k for k in dup_all if k in expected]            # listed in characters_present only
+    dup_extras = [k for k in dup_all if k not in expected]  # named in the opening text or unlisted: background
+    if dup_extras:
+        notes.append("COUNT_DUPLICATE_EXTRA:" + ",".join(dup_extras))
     count_detail = f"faces {len(people)}, humans expected {len(expected)}"
     if dup:
         items["count"] = {"status": FAIL, "reasons": ["COUNT_DUPLICATE:" + ",".join(dup)], "detail": count_detail}
@@ -130,7 +134,6 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
         items["count"] = {"status": NOT_RUN, "reasons": ["NO_FACES"], "detail": count_detail}
 
     # IDENTITY
-    allowed = set(expected) | named_in_opening(shot, chars)
     wrong = sorted({k for k, top in named if k and k not in allowed and top >= UNEXPECTED_MIN})
     seen_expected = [c for c in expected if c in known]
     if wrong:
@@ -140,12 +143,18 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
     else:
         items["identity"] = {"status": NOT_RUN, "reasons": ["NO_HUMANS_EXPECTED" if not expected else "NO_FACES"
                                                            if not people else "IDENTITY_UNCONFIRMED"]}
-    missing = [c for c in expected if c not in known]
+    missing = [c for c in expected if c not in known and c not in exempt]
     if missing and (seen_expected or wrong or people):
         notes.append("IDENTITY_UNCONFIRMED:" + ",".join(missing))
+    for c in expected:
+        if c in exempt and c not in known:
+            notes.append(f"UNVERIFIED_BY_DESIGN:{c}")
 
-    # LEAD
-    if lead and lead in expected:
+    # LEAD (the shot's own lead)
+    lead = shot_lead(shot, chars, lead, lead_counts) if lead else None
+    if lead and lead in expected and lead in exempt:
+        items["lead"] = {"status": UNVERIFIED_BY_DESIGN, "reasons": [], "lead": lead, "reason": exempt[lead]}
+    elif lead and lead in expected:
         others = {c for c in expected if c != lead}
         cands = [f for f, (k, _) in zip(people, named) if k not in others and lead in (f.get("cos") or {})]
         if not cands:
@@ -155,6 +164,10 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
             bad = best < LEAD_ID_MIN
             items["lead"] = {"status": FAIL if bad else PASS, "lead": lead, "cos": round(best, 3),
                              "reasons": [f"LEAD_IDENTITY_LOW:{lead}"] if bad else []}
+
+    others_exempt = {c: why for c, why in exempt.items() if c in expected and c != lead}
+    if others_exempt:
+        items["design_exempt"] = {"status": UNVERIFIED_BY_DESIGN, "reasons": [], "characters": others_exempt}
 
     # AXIS
     plan = axis_plan(shot, by_id)
@@ -177,7 +190,9 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
             items["axis"] = {"status": NOT_RUN, "reasons": ["AXIS_UNIDENTIFIED"], "plan": plan}
 
     statuses = [i["status"] for i in items.values()]
-    verdict = FAIL if FAIL in statuses else PASS if PASS in statuses else NOT_RUN
+    # an exempted lead face is never covered by another item's PASS: the shot says UNVERIFIED_BY_DESIGN
+    verdict = (FAIL if FAIL in statuses else UNVERIFIED_BY_DESIGN if UNVERIFIED_BY_DESIGN in statuses
+               else PASS if PASS in statuses else NOT_RUN)
     reasons = [r for i in items.values() if i["status"] == FAIL for r in i["reasons"]]
     return {"verdict": verdict, "reasons": reasons, "items": items, "notes": notes,
             "faces": [{"cx": round(float(f["cx"]), 3), "hr": round(float(f["hr"]), 3),
@@ -283,7 +298,7 @@ def _not_run(items: list[dict[str, Any]], reason: str) -> dict[str, Any]:
                          "verdict": NOT_RUN, "reasons": [], "items": {}, "notes": [reason]} for i in items]}
 
 
-PARAMS = {"face_min_score": FACE_MIN_SCORE, "ref_min_score": REF_MIN_SCORE, "id_min": ID_MIN, "id_margin": ID_MARGIN,
+PARAMS = {"kf_check_version": KF_CHECK_VERSION, "face_min_score": FACE_MIN_SCORE, "ref_min_score": REF_MIN_SCORE, "id_min": ID_MIN, "id_margin": ID_MARGIN,
           "unexpected_min": UNEXPECTED_MIN, "lead_id_min": LEAD_ID_MIN}
 
 
@@ -313,6 +328,7 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
     if not refs:
         return _not_run(items, "NO_REFERENCES")
     lead = lead_character([s for s in shots_list if isinstance(s, dict)], chars, manifest=manifest, bible=bible)
+    counts = human_counts([s for s in shots_list if isinstance(s, dict)], chars)
     results = []
     for it in items:
         row = {"slot_id": it.get("slot_id"), "shot_id": it.get("shot_id"), "path": str(it.get("path"))}
@@ -324,7 +340,7 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
         if faces is None:
             results.append({**row, "verdict": NOT_RUN, "reasons": [], "items": {}, "notes": ["IMAGE_UNREADABLE"]})
             continue
-        results.append({**row, **judge_kf(shot, chars, faces, lead=lead)})
+        results.append({**row, **judge_kf(shot, chars, faces, lead=lead, lead_counts=counts)})
     for r in results:
         if r["verdict"] == FAIL:
             r["correction"] = correction_for(r, chars)

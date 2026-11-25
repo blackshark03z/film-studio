@@ -1,11 +1,13 @@
 """Character helpers shared by the AFP keyframe check and the take identity gate (neutral: no AFP / Muse imports)."""
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Any, Callable
 
 REF_MIN_SCORE = 0.5      # reference portraits: 3/4 anchors score low, the best face of each image is kept
+TITLE_WORDS = {"pastor", "judge", "mrs", "mr", "ms", "dr", "the", "farm"}
 ANIMAL_WORDS = {"dog", "puppy", "cat", "kitten", "horse", "cow", "pig", "goat", "sheep", "bird", "chicken", "animal"}
 
 
@@ -34,12 +36,61 @@ def lead_character(shots: list[dict[str, Any]], chars: list[dict[str, Any]], *, 
     return max(counts, key=lambda k: counts[k]) if counts else None   # max() keeps the first of equal counts
 
 
+def name_tokens(char: dict[str, Any]) -> set[str]:
+    """Lower-case words a text uses for a character: the id's name part and the capitalised words of ``name`` (not titles)."""
+    cid = str(char.get("id", ""))
+    out = {cid.split("_", 1)[1].lower()} if "_" in cid else {cid.lower()}
+    for w in re.findall(r"[A-Za-z']+", str(char.get("name") or "")):
+        if not w.endswith("'s") and w.lower() not in TITLE_WORDS and w[0].isupper():
+            out.add(w.lower())
+    return out - {""}
+
+
+def shot_lead(shot: dict[str, Any], chars: list[dict[str, Any]], film_lead: str | None,
+              counts: dict[str, int] | None = None) -> str | None:
+    """The lead of ONE shot: the film lead when the shot lists it (unchanged), else the shot's ``primary_character_id``
+    when it is a listed human, else the listed human appearing in the most shots (``counts``; the first listed on a
+    tie). None when the shot lists no human character. A Jaylen-led shot of a film led by Andre is judged on Jaylen."""
+    humans = {str(c["id"]) for c in chars if isinstance(c, dict) and c.get("id") and not is_animal(c)}
+    present = [str(c) for c in dict.fromkeys(shot.get("characters_present") or []) if isinstance(c, str) and c in humans]
+    if film_lead and film_lead in present:
+        return film_lead
+    if not present:
+        return None
+    primary = shot.get("primary_character_id")
+    if isinstance(primary, str) and primary in present:
+        return primary
+    return max(present, key=lambda c: (counts or {}).get(c, 0))     # max() keeps the first of equal counts
+
+
+def human_counts(shots: list[dict[str, Any]], chars: list[dict[str, Any]]) -> dict[str, int]:
+    """Number of shots listing each human character (the input of ``shot_lead``'s tie-break)."""
+    humans = {str(c["id"]) for c in chars if isinstance(c, dict) and c.get("id") and not is_animal(c)}
+    out: dict[str, int] = {}
+    for sh in shots:
+        for cid in dict.fromkeys((sh.get("characters_present") or []) if isinstance(sh, dict) else []):
+            if cid in humans:
+                out[cid] = out.get(cid, 0) + 1
+    return out
+
+
 # --- reference pack v2 (world_rules.ref_pack_v2, default OFF): the face gates' reference files -----------------------
 REF_PACK_FLAG = "ref_pack_v2"
 REF_PACK_GATE_SUFFIX = "+refpack2"                                   # appended to the gate version when the flag is ON
 GATE_VIEW_KEYS = ("front_neutral", "three_quarter_left", "three_quarter_right")   # identity evidence, in this order
 GATE_LEGACY_KEYS = ("three_quarter", "full_body")                    # views of projects made before v2 (kept)
+LANE_ID_MAX = 64                                                     # a lane design id is ``<stem>__<key>``, at most this long
+MAX_VIEW_STEM = LANE_ID_MAX - 2 - len("three_quarter_right")        # longest anchor stem whose longest v2 key still fits
 # NOT gate references: profile, back_ots, full_body_standing (a side, rear or tiny face widens cross-character matches)
+
+
+def view_stem(anchor_stem: str, key: str) -> str:
+    """The stem a pack file ``<stem>__<key>.png`` is named with. Stems up to ``MAX_VIEW_STEM`` and the legacy keys keep
+    their name; a longer stem becomes ``<first 34 chars>-<sha1[:8]>`` (the same for every v2 key, so the ``__wd_*`` glob
+    still finds them) because the lane design id derived from it is capped at ``LANE_ID_MAX`` characters."""
+    if key in GATE_LEGACY_KEYS or len(anchor_stem) <= MAX_VIEW_STEM:
+        return anchor_stem
+    return anchor_stem[:MAX_VIEW_STEM - 9] + "-" + hashlib.sha1(anchor_stem.encode("utf-8")).hexdigest()[:8]
 
 
 def ref_pack_enabled(bible: Any) -> bool:
@@ -69,12 +120,12 @@ def ref_pack_gate_files(char: dict[str, Any], anchors_dir: Path, ok: Callable[[P
             p = Path(named) if Path(named).is_absolute() else anchors_dir / Path(named)
             if ok(p):
                 return p
-        return anchors_dir / f"{anchor.stem}__{key}.png" if anchor is not None else None
+        return anchors_dir / f"{view_stem(anchor.stem, key)}__{key}.png" if anchor is not None else None
 
     for key in GATE_VIEW_KEYS:
         add(view(key))
     if anchor is not None:
-        for p in sorted(anchors_dir.glob(f"{anchor.stem}__wd_*.png")):
+        for p in sorted(anchors_dir.glob(f"{view_stem(anchor.stem, 'wd_')}__wd_*.png")):
             add(p)
     add(anchor)
     for key in GATE_LEGACY_KEYS:
