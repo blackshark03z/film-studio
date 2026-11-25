@@ -168,6 +168,14 @@
   run_autopilot still deletes a pid-less lock without the freshness check (two writers). M: single-quote speech and
   time/weather read before speech strip; bearer picks object ("lifts Mia with his bruised wrist"); verb "eyes" drops
   wet; DERIVATION not bumped so facts from the older build are never re-derived. H1 and M6 (PATH) confirmed fixed.
+- Codex re-review 2 on ed45478a (review_ap1_fix6b_out.md): still 2 HIGH (snapshot->unlink lock race lets two
+  writers in; sidecar with null/[] shots re-opens the cap) + 4 Medium. Custody Medium and M6 confirmed fixed.
+  Decision (why: third patch of the same heuristics would not close them): H2 -> OS byte lock (msvcrt.locking /
+  flock) held for the writer's life, never unlink; H1 -> record sent_fingerprint in autopilot state at send time,
+  reset attempts only when it is non-empty and differs. M3 drop rest of sentence after a speech verb; M4 drop "and";
+  M5 narrow verb objects; finding 6 (speech clause drops real night/rain) accepted as fail-safe + GAPS.
+  Stop rule: one more Codex review scoped to these; remaining Low/Medium -> GAPS. c4fd36cf (director_pass: fills keep
+  anchor lighting; arrival "alone") reviewed Low, merges with the range. Merge waits for AP1 full-suite pass.
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
