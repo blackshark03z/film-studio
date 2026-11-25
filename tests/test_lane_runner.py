@@ -1995,3 +1995,12 @@ def test_a_qc_that_stays_deferred_is_reported_after_bounded_drain_rounds(tmp_pat
     out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
     assert out["counts"]["DONE"] == 1 and out["qc_deferred"] == ["job-w1"]
     assert len(fake.of("intake")) == 1 + 3                                 # the wave's intake + 3 drain rounds
+
+
+def test_drain_stops_a_round_at_the_first_still_deferred_job(tmp_path):
+    """Two deferred jobs, the lock never frees: each round waits the lock out once (one job), not once per job."""
+    fake = Fake()
+    fake.intake_extra = lambda wave, n: {"post": {"broker_settled": True, "qc": "DEFERRED"}}
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",)), fake)
+    assert out["counts"]["DONE"] == 2 and sorted(out["qc_deferred"]) == ["job-w1", "job-w2"]
+    assert len(fake.of("intake")) == 2 + 3                                 # 2 wave intakes + 1 job x 3 rounds

@@ -897,7 +897,10 @@ class LaneRunner:
     def _drain_qc(self, rounds: int = 3) -> None:
         """T4 single drainer: after every lane has stopped (so none of our own waves holds Muse's project lock) re-run the
         idempotent ``lane intake --job`` of each job whose qc-audit was DEFERRED, up to ``rounds`` times, until it is no
-        longer deferred. A siblings' project-wide audit may already have closed it. Sends nothing, settles nothing new."""
+        longer deferred. The audit is project-wide and every job of a run shares the plan's muse_film, so the first job that
+        succeeds closes its deferred siblings' qc (``_cover_sibling_qc``; their intakes then only run the UI step). A job
+        that is still deferred means the project lock is still held: the round stops there (at most ``rounds`` x one
+        lock wait in total). Sends nothing, settles nothing new."""
         for _ in range(max(0, rounds)):
             with self.cond:
                 todo = [jd for jd in self._qc_deferred if self._qc_deferred[jd] >= 0]
@@ -916,6 +919,8 @@ class LaneRunner:
                 self._timing("lane_qc_drain", t0, self.clock(), "OK" if done else "STILL_DEFERRED", job_dir=jd)
                 with self.cond:
                     self._qc_deferred[jd] = -1 if done else self._qc_deferred[jd] + 1
+                if not done:
+                    break   # the project lock is still busy: the other jobs would wait the same lock out
 
     def _attempt(self, w: Wave, acct: str) -> str:
         """Run one attempt. Returns 'done' | 'requeue' | 'requeue_exclude' | 'wait:<s>' | 'busy' | 'retire:<why>'."""

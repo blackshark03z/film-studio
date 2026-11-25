@@ -2195,7 +2195,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_qc.add_argument("--full", action="store_true",
                       help="re-evaluate every candidate, ignoring qc_audit_cache.json")
     p_qc.add_argument("--lock-wait-s", type=float, default=QC_LOCK_WAIT_S,
-                      help="seconds to wait for a busy project lock before exit 3 (default 600)")
+                      help="seconds to wait for a busy project lock before exit 3 (default 3600)")
     p_qc.set_defaults(func=cmd_qc_audit)
 
     p_promote = sub.add_parser(
