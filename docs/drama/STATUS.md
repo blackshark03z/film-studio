@@ -90,6 +90,11 @@
     592 passed in 131.72s.
   - `lane autopilot` is now runnable, but has never run for real. First run: one film, coordinator watching.
   - Intake (farmer25 copy, 313 shots): wave-scoped qc-audit 5 s vs 83 s film-wide; cold film-wide audit 1353 s.
+- 21:00 AP1 started (Owner: 3-5 min film, easy to watch, measure at once): session ap1-farmer
+  (local_69e954fb, Opus high) runs farmer25 CH05-06 (42 shots, same bed as BENCHMARK) from scratch in
+  projects/farmer25_ap1 with autopilot + wave intake + take_chaining_v1 + ref_pack_v2 ON; report AP1_REPORT.md vs
+  baselines 49 / 270. Fixes on branch claude/ap1-fixes, coordinator merges. Brief: side-session notes
+  brief_ap1_farmer_sample.md.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
