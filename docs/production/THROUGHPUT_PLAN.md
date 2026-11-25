@@ -92,6 +92,17 @@ Control rules (Owner: "tránh rối tung"):
 - One merge gate per phase: Codex read-only review with no HIGH, the coordinator's test run, then push and a runtime tag.
 - Nothing from outside (external skills, audit ideas) enters the pipeline without a cheap real probe that proves
   it beats what we run now. Unproven = stays in Intake.
+- Pre-check before implementation (Owner 2026-11-25). Phase 1 needed 9 Codex rounds; 6 of its 7 HIGHs were
+  invariants the brief never stated (resume keeps pending work, old projects not blocked, flag OFF = baseline,
+  never report OK with work pending, Owner framing rule), 2 of them introduced by a fix. So:
+  (a) every executor brief carries the invariant checklist below, each invariant with a test written first;
+  (b) a Codex read-only pre-review of the brief/design (one run, stop rule) for risky WPs only: gates or QC
+      verdicts, lane/state/resume, orchestrator, more than one module, or any Muse spend (probe batch design).
+      Small mechanical fixes skip it. The post-implementation Codex review stays: it catches code bugs.
+  Invariant checklist: resume/restart restores every pending obligation; existing projects with approved
+  stills/takes are never blocked, renumbered or re-sent; flag OFF behaves as baseline; any change to an evaluated
+  result bumps its cache/engine version; no run reports OK while work is pending or failed; Owner rules hold
+  (never tighten framing, request 10 s, no new story); a fix re-checks the invariants, not only the finding.
 
 Phase 1 — finish what is in flight (no new work)
   T1 long shots, T2 framing gate, T4 overhead: fix the Codex findings, re-review, merge, push, tag -12.
