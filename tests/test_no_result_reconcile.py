@@ -96,6 +96,30 @@ def test_no_result_reconcile_closes_the_job_spends_each_child_and_releases_the_l
     assert evidence["age_s"] == 28800 and evidence["record"] == "no_result_check.json"
 
 
+def _add_muse_failure(w):
+    path = w.job_dir / "no_result_check.json"
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    rec.update(outcome="MUSE_TASK_FAILED", muse_failure={"reason": "task_error", "items": 1})
+    path.write_text(json.dumps(rec), encoding="utf-8")
+
+
+def test_a_record_with_proven_muse_task_failure_evidence_closes_the_job(tmp_path):
+    """recover-result --discover on a Muse task that ended in Error writes the NO_RESULT record plus the failure
+    evidence; the same gates apply and the close goes through."""
+    w, now = _no_result_world(tmp_path)
+    _add_muse_failure(w)
+    out = intake(w, reconcile_no_result=True, now=now)
+    assert out["ok"], out
+    assert {s for s, _r in states(w).values()} == {"FAILED_TERMINAL"} and _lease_state(w) == "RELEASED"
+
+
+def test_a_record_with_muse_task_failure_evidence_still_obeys_the_age_gate(tmp_path):
+    w, now = _no_result_world(tmp_path, age_h=1.9)
+    _add_muse_failure(w)
+    out = _refused(w, now)
+    assert out["code"] == "RECONCILE_NOT_APPLICABLE" and "run recover-result again later" in out["reason"], out
+
+
 def test_a_check_less_than_two_hours_after_the_send_is_refused(tmp_path):
     w, now = _no_result_world(tmp_path, age_h=1.9)
     out = _refused(w, now)
