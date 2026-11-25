@@ -158,6 +158,14 @@
   the dead round_1 journal on the live run). Codex (review_ap1_custody_out.md): NO HIGH; Medium sent to AP1:
   lane_runner._pid_alive treats every OpenProcess error except 5 as dead (e.g. 1450) -> fail closed instead.
   401 passed. AP1 holds rt -24 until the fixes-6 Codex re-review is NO HIGH.
+- Codex fixes-6 re-review (review_ap1_fix6_out.md): 2 HIGH, 4 Medium -> sent to AP1; rt -25 stays parked.
+  H: unreadable newest fingerprint sidecar falls back to an older one -> cap bypass (requeue/approve);
+  run_autopilot still deletes a pid-less lock without the freshness check (two writers). M: single-quote speech and
+  time/weather read before speech strip; bearer picks object ("lifts Mia with his bruised wrist"); verb "eyes" drops
+  wet; DERIVATION not bumped so facts from the older build are never re-derived. H1 and M6 (PATH) confirmed fixed.
+- AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
+  87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
+  runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
 - Owner 2026-11-25 ("Yes, after AP1"): InnoMuse wave I2 starts once AP1 finishes (plan
   docs/muse/INNOMUSE_ADOPTION_PLAN.md: read-only spike on one real session first; `__mss` RPC only as download
   fallback, never to send/cancel; `session_id` into the job-dir ledger after contract + intake parity update).
