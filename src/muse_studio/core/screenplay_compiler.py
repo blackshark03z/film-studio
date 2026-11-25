@@ -148,6 +148,79 @@ class ScreenplayCompiler:
     SHORT_LINE_MAX_WORDS = 3
     SHORT_LINE_WINDOW_S = 8.0
 
+    # Silent / action clip lengths. Muse generates 5 s or 10 s clips. Default (legacy): 5 s clip, 3.5 s trim.
+    # `long_shots` (world_rules.long_shots in the story bible, or the compile_shots argument): 10 s clip, 8 s trim
+    # (7-9 s window). A beat can override with `duration_s` (5 or 10) and `target_trim_duration_s`.
+    SHOT_DURATIONS_S = (5.0, 10.0)
+    BEAT_TRIM_MIN_S = 2.5
+    BEAT_TRIM_MAX_S = 9.5
+    BEAT_TRIM_TAIL_S = 0.5            # trim must be <= duration_s - 0.5
+    SHORT_SILENT_TRIM_S = 3.5
+    LONG_SILENT_DURATION_S = 10.0
+    LONG_SILENT_TRIM_S = 8.0
+    LONG_TRIM_OVERRIDE_MIN_S = 6.5    # long_shots default clip: a beat trim below this is a legacy 2-5 s trim, not an override
+
+    @classmethod
+    def beat_duration_issues(cls, beat: Dict[str, Any]) -> List[str]:
+        """Bounds of the beat-level `duration_s` / `target_trim_duration_s` (empty list = fine or absent)."""
+        issues: List[str] = []
+        dur = beat.get("duration_s")
+        trim = beat.get("target_trim_duration_s")
+        dur_f: Optional[float] = None
+        if dur is not None:
+            if isinstance(dur, bool) or not isinstance(dur, (int, float)) or float(dur) not in cls.SHOT_DURATIONS_S:
+                issues.append(f"duration_s {dur!r} must be 5 or 10")
+            else:
+                dur_f = float(dur)
+        if trim is not None:
+            if isinstance(trim, bool) or not isinstance(trim, (int, float)) or not (
+                cls.BEAT_TRIM_MIN_S <= float(trim) <= cls.BEAT_TRIM_MAX_S
+            ):
+                issues.append(
+                    f"target_trim_duration_s {trim!r} must be a number in "
+                    f"[{cls.BEAT_TRIM_MIN_S:g}, {cls.BEAT_TRIM_MAX_S:g}]"
+                )
+            elif dur_f is not None and float(trim) > dur_f - cls.BEAT_TRIM_TAIL_S:
+                issues.append(
+                    f"target_trim_duration_s {trim!r} must be <= duration_s - {cls.BEAT_TRIM_TAIL_S:g} ({dur_f:g})"
+                )
+        return issues
+
+    @classmethod
+    def silent_clip_plan(cls, beat: Dict[str, Any], long_shots: bool, short_only: bool) -> Tuple[float, float]:
+        """(clip duration, trim) of a silent/action beat.
+
+        Duration: valid beat `duration_s` > `long_shots` default (10 s) > legacy 5 s. `short_only` (staged cutaways,
+        inserts, source actions) never takes the long default. To keep one shot short under `long_shots`, set
+        `duration_s: 5` on the beat: preproduction chunkers emitted a 2-5 s `target_trim_duration_s` on every silent beat,
+        so a bare short trim is read as that legacy default and replaced by the long trim.
+        Trim: valid beat override (legacy 0 < trim <= 5 for a 5 s clip; for a 10 s clip 2.5-9.5 and <= duration - 0.5,
+        and, when 10 s only came from the `long_shots` default, >= 6.5), else 3.5 for a 5 s clip and 8.0 for a 10 s clip."""
+        dur_raw = beat.get("duration_s")
+        explicit_dur = (
+            float(dur_raw) if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool)
+            and float(dur_raw) in cls.SHOT_DURATIONS_S else None
+        )
+        try:
+            trim_raw = float(beat["target_trim_duration_s"]) if beat.get("target_trim_duration_s") is not None else None
+        except (TypeError, ValueError):
+            trim_raw = None
+        if explicit_dur is not None:
+            duration = explicit_dur
+        elif long_shots and not short_only:
+            duration = cls.LONG_SILENT_DURATION_S
+        else:
+            duration = 5.0
+        if duration <= 5.0:
+            # legacy beats (no duration_s): any 0 < trim <= 5; an authored duration_s also leaves the 0.5 s tail
+            limit = duration - cls.BEAT_TRIM_TAIL_S if explicit_dur is not None else duration
+            trim = trim_raw if trim_raw is not None and 0.0 < trim_raw <= limit else cls.SHORT_SILENT_TRIM_S
+        else:
+            lo = cls.BEAT_TRIM_MIN_S if explicit_dur is not None else cls.LONG_TRIM_OVERRIDE_MIN_S
+            ok = trim_raw is not None and lo <= trim_raw <= min(cls.BEAT_TRIM_MAX_S, duration - cls.BEAT_TRIM_TAIL_S)
+            trim = trim_raw if ok else cls.LONG_SILENT_TRIM_S
+        return duration, trim
+
     @classmethod
     def short_line_window_warning(cls, shot: Dict[str, Any]) -> Optional[str]:
         """WARN (never blocks) when a spoken line of <=3 words sits in a >=8 s shot or speech window."""
@@ -526,22 +599,29 @@ class ScreenplayCompiler:
         strict_bible: bool = True,
         cinematic_cutaways: bool = False,
         prompt_style: str = PROMPT_STYLE_DEFAULT,
+        long_shots: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Biên dịch toàn bộ beats + story_bible thành `shots_manifest`.
         audio_mode: 'native_drama' (mặc định) hoặc 'hybrid_narrated'.
         prompt_style: 'default' (arm A, frozen byte-for-byte) or 'sixpart' (arm B, opt-in labelled layout).
+        long_shots: silent/action beats generate 10 s clips with an 8 s trim (7-9 s) instead of 5 s / 3.5 s.
+            None reads `world_rules.long_shots` of the story bible (default off: existing projects compile unchanged).
         """
         if audio_mode not in ("native_drama", "hybrid_narrated"):
             raise ValueError(f"audio_mode không hợp lệ: {audio_mode}")
         if prompt_style not in PROMPT_STYLES:
             raise ValueError(f"prompt_style không hợp lệ: {prompt_style} (one of {', '.join(PROMPT_STYLES)})")
         sixpart = prompt_style == PROMPT_STYLE_SIXPART
+        if long_shots is None:
+            long_shots = bool((bible.get("world_rules") or {}).get("long_shots"))
+        long_shots = bool(long_shots)
 
         bible_errors = cls.validate_story_bible(bible, anchors_dir=anchors_dir, strict_files=False)
         if strict_bible and bible_errors:
             raise StoryBibleError("Story Bible có lỗi nghiêm trọng: " + " | ".join(bible_errors))
 
+        authored_beats = list(beats)  # before staging adds cutaways (their short trims are legitimate)
         beats, staging_review = plan_staging(bible, beats, include_optional=cinematic_cutaways)
         char_map: Dict[str, Dict[str, Any]] = {c["id"]: c for c in bible.get("characters", [])}
         loc_map: Dict[str, Dict[str, Any]] = {loc["id"]: loc for loc in bible.get("locations", [])}
@@ -775,14 +855,18 @@ class ScreenplayCompiler:
                     shot_audio_mode = "HYBRID_VO"
                     voiceover_text = narration
                 else:
-                    # native_drama: giữ nhịp cảnh ngắn gọn 5s -> hậu kỳ cắt 3.0-3.8s, thêm thẻ bối cảnh nếu mở cảnh mới
-                    shot_duration_s = 5.0
-                    try:
-                        target_trim_s = float(b.get("target_trim_duration_s", 3.5))
-                    except (TypeError, ValueError):
-                        target_trim_s = 3.5
-                    if not 0.0 < target_trim_s <= shot_duration_s:
-                        target_trim_s = 3.5
+                    # native_drama: legacy 5 s clip -> 3.5 s trim; `long_shots` = 10 s clip -> 8 s trim (silent_clip_plan).
+                    # Staged cutaways, inserts, reactions, close-ups and source actions are short by design and never take
+                    # the long default.
+                    shot_duration_s, target_trim_s = cls.silent_clip_plan(
+                        b, long_shots,
+                        short_only=bool(
+                            cutaway_type or state_insert or source_action or listener_reaction
+                            or kf_staging.is_insert_item(b)
+                            or str(b.get("shot_role") or "").strip().lower() in ("insert", "reaction", "cutaway")
+                            or kf_staging.framing_tier(b.get("framing")) == "close"
+                        ),
+                    )
                     if source_action:
                         target_trim_s = shot_duration_s
                     shot_audio_mode = "SILENT_ACTION"
@@ -1066,6 +1150,11 @@ class ScreenplayCompiler:
             f"STAGING_{row['outcome'].upper()} ({row['source_beat_id']}): {row['reason']}"
             for row in staging_review if row["outcome"] == "invalid"
         )
+        coverage_warnings.extend(
+            f"BEAT_DURATION_INVALID ({b.get('beat_id') or b.get('shot_id') or i}): {issue}; default used"
+            for i, b in enumerate(authored_beats, start=1) if isinstance(b, dict) and (long_shots or "duration_s" in b)
+            for issue in cls.beat_duration_issues(b)
+        )
         manifest = {
             "project_title": bible.get("project_title", "AI Film Project"),
             "audio_mode": audio_mode,
@@ -1078,6 +1167,8 @@ class ScreenplayCompiler:
         }
         if sixpart:
             manifest["prompt_style"] = prompt_style
+        if long_shots:
+            manifest["long_shots"] = True
         return manifest
 
     @classmethod
@@ -1220,6 +1311,7 @@ class ScreenplayCompiler:
         cinematic_cutaways: bool = False,
         prompt_style: str = PROMPT_STYLE_DEFAULT,
         allow_wave_conflict: bool = False,
+        long_shots: Optional[bool] = None,
     ) -> Tuple[Path, Path, Dict[str, Any]]:
         """Biên dịch từ thư mục dự án, lưu `shots_manifest.json` và `shots_manifest.csv`.
 
@@ -1264,6 +1356,7 @@ class ScreenplayCompiler:
             strict_bible=strict_bible,
             cinematic_cutaways=cinematic_cutaways,
             prompt_style=prompt_style,
+            long_shots=long_shots,
         )
 
         json_out = project_dir / "shots_manifest.json"

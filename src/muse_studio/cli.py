@@ -1245,7 +1245,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
         eligible = [cp for cp, i in infos if i["fingerprint_status"] == "current" or not known]
         if eligible:
             strip_p = (strips_dir / f"{sid}_strip.jpg") if args.strips else None
-            min_dur = 2.5 if shot.get("duration_s", 10.0) <= 5.5 else 3.0
+            min_dur = FilmQCEngine.min_duration_for_shot(shot)
             shots_with_cands.append((_with_face_gate(shot, pdir, bible_chars, lead_id, gate_setup_error), eligible, strip_p, min_dur, render_fp))
 
     # Incremental audit: a candidate's `evaluate_generated_clip` result is reused from the cache while its key (engine

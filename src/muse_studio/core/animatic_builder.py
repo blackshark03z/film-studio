@@ -219,7 +219,13 @@ class AnimaticBuilder:
 
             for idx, shot in enumerate(shots, start=1):
                 raw_trim = shot.get("target_trim_duration_s")
-                dur = float(raw_trim) if raw_trim else min(float(shot.get("duration_s", 4.0)), 4.0)
+                if raw_trim:
+                    dur = float(raw_trim)
+                elif manifest.get("long_shots"):
+                    # long_shots: a shot without a trim (dialogue) shows its real length (cap = the 7.5 s narration trim)
+                    dur = min(float(shot.get("duration_s", 4.0)), 7.5)
+                else:
+                    dur = min(float(shot.get("duration_s", 4.0)), 4.0)
                 dur = max(0.5, dur)
 
                 frame_img = cls._render_frame_with_hud(shot, project_dir, dur, loc_map)

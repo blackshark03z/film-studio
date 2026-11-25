@@ -744,7 +744,10 @@ class MasterAssembler:
             tw = qc_m.get("trim_window", {})
 
             trim_in = float(tw.get("trim_in_s", 0.0))
-            trim_out = float(tw.get("trim_out_s", min(raw_dur, s.get("target_trim_duration_s") or raw_dur)))
+            # No QC window and no authored trim: a long silent clip (long_shots) keeps its 8 s default, not all 10 s.
+            default_trim = s.get("target_trim_duration_s") or (
+                8.0 if s.get("audio_mode") == "SILENT_ACTION" and raw_dur > 5.5 else raw_dur)
+            trim_out = float(tw.get("trim_out_s", min(raw_dur, default_trim)))
             if trim_out <= trim_in + 0.5:
                 trim_in = 0.0
                 trim_out = raw_dur
