@@ -26,7 +26,7 @@ def no_real_codex(monkeypatch):
 @pytest.fixture
 def review():
     return {
-        "take_judge_version": 1,
+        "take_judge_version": 2,
         "scores": dict.fromkeys(tj.CRITERIA, 4),
         "notes": dict.fromkeys(tj.CRITERIA, "Frame 3: the listener turns toward the speaker."),
         "structural_reasons": {"INTENT": "", "ADDRESS": ""},
@@ -56,7 +56,7 @@ def test_verdict_rules(review, item, score, structural, expected, rule):
     assert result["overall"] == expected
     assert result["rule"].startswith(rule)
     assert result["advisory"] is True
-    assert result["take_judge_version"] == 1
+    assert result["take_judge_version"] == 2
 
 
 def test_structural_rule_has_priority_over_render_defects(review):
@@ -75,7 +75,7 @@ def test_garbage_is_not_run(bad):
 @pytest.mark.parametrize("field,value", [
     ("scores", {}), ("scores", []), ("notes", {}), ("notes", None),
     ("structural_reasons", {"INTENT": ""}), ("take_judge_version", True),
-    ("take_judge_version", 2), ("overall", "RECOMMEND_ACCEPT"),
+    ("take_judge_version", 1), ("overall", "RECOMMEND_ACCEPT"),
 ])
 def test_schema_rejects_missing_or_unexpected_fields(review, field, value):
     review[field] = value
@@ -105,7 +105,7 @@ def test_continuity_requires_previous_and_current_evidence(review):
 def test_ambiguous_or_duplicate_json_is_not_run(review):
     good = reply(review)
     assert tj.parse_reply(good + "\n" + good)["overall"] == "NOT_RUN"
-    duplicate = good.replace('"take_judge_version": 1', '"take_judge_version": 1, "take_judge_version": 1')
+    duplicate = good.replace('"take_judge_version": 2', '"take_judge_version": 2, "take_judge_version": 2')
     assert tj.parse_reply(duplicate)["overall"] == "NOT_RUN"
     review["structural_reasons"]["INTENT"] = "Contradicts score 4."
     assert tj.parse_reply(reply(review))["overall"] == "NOT_RUN"
@@ -137,7 +137,7 @@ def test_real_media_single_strip_and_fake_runner(video, tmp_path, review, with_p
         called.append(True)
         assert len(images) == 1
         assert json.dumps(spec, ensure_ascii=False) in prompt
-        assert "NEVER tighter than spec" in prompt
+        assert "tighter than spec" in prompt and "Wider than spec" in prompt
         assert "cannot establish motion" in prompt
         assert ("Frame 0 is the previous" in prompt) == with_previous
         with Image.open(images[0]) as strip:
@@ -306,3 +306,11 @@ def test_cli_not_run_and_input_overwrite_guard(tmp_path, monkeypatch, capsys):
         cli["main"](argv[:-1] + [str(spec)])
     assert exc.value.code == 2
     assert spec.read_text(encoding="utf-8") == '{"shot_id": "S1"}'
+
+
+def test_v2_prompt_carries_calibration_rules():
+    prompt = tj.build_prompt({"shot_id": "S1", "listener": "OFFSCREEN_ANCHORED"}, has_previous=True)
+    assert '"take_judge_version": 2' in prompt
+    for rule in ("OFFSCREEN", "Wider than spec", "burned into the frame", "separate face", "left/right swap",
+                 "theatrical"):
+        assert rule in prompt

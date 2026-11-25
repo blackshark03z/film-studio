@@ -98,9 +98,14 @@ def codex_runner(prompt: str, images: list[Path]) -> str:
         return output.read_text(encoding="utf-8")
 
 
+# v2 (2026-11-25 calibration on 8 farmer25 takes, 4/8 agreement): identity left to the face gate, off-screen
+# listeners accepted, wider-than-spec framing accepted, burned-in text and posed/theatrical acting floored at 2.
+TAKE_JUDGE_VERSION = 2
+
+
 def build_prompt(spec: dict[str, Any], *, has_previous: bool) -> str:
     example = {
-        "take_judge_version": 1,
+        "take_judge_version": TAKE_JUDGE_VERSION,
         "scores": dict.fromkeys(CRITERIA, 3),
         "notes": dict.fromkeys(CRITERIA, "Frame 1: specific visible evidence."),
         "structural_reasons": {"INTENT": "", "ADDRESS": ""},
@@ -116,15 +121,27 @@ Score every item with an integer 1-5 (1=failed, 2=weak, 3=adequate,
 4=strong, 5=excellent). Each note must be ONE LINE naming a current Frame 1-6
 and describing visible evidence, not repeating the shot spec.
 INTENT: does the visible action deliver the specified intent and emotional beat?
+Face identity (is it the same person as the reference) is judged by a separate face
+gate: do not score it and do not lower any score for it.
 PERFORMANCE: readable behaviour and reactions across samples; not frozen/mannequin,
-no rubber faces. Sampled stills cannot establish motion quality or timing.
+no rubber faces. Posed or theatrical acting (head thrown back, frozen tableau,
+staring into the lens, exaggerated mime) is <=2.
+Sampled stills cannot establish motion quality or timing.
 ADDRESS: for dialogue, does the speaker face/address the addressee with a visible
-listener anchor? Check gaze and who speaks to whom. For non-dialogue use 5 and
+listener anchor? Check gaze and who speaks to whom. If the spec marks the
+listener or addressee as off-screen (any value containing OFFSCREEN, e.g.
+OFFSCREEN_ANCHORED), a clear eyeline toward the off-screen side IS the anchor:
+do not require a visible listener and give no structural reason for its absence.
+For non-dialogue use 5 and
 an explicit not-applicable note naming a current frame. Do not infer lip-sync.
 CONTINUITY: compare wardrobe, props and light to Frame 0 when present; name BOTH
 Frame 0 and a current frame in the note. Do not invent prior continuity.
-COMPOSITION: framing matches the specified shot size, NEVER tighter than spec.
-SLOP: morphing hands/faces, extra people, text/logos, melting objects; 5=none seen.
+A left/right swap of characters' screen positions versus Frame 0 is <=2.
+COMPOSITION: framing matches the specified shot size. Wider than spec is
+acceptable (>=3 when the subject and action read); NEVER tighter: tighter than spec, or cropping
+the principal action, is <=2.
+SLOP: morphing hands/faces, extra people, melting objects; 5=none seen. Any
+readable text, subtitle, caption, watermark or logo burned into the frame is <=2.
 For INTENT or ADDRESS <=2, structural_reasons must state the staging/design
 reason (e.g. listener excluded by framing), or be empty if a generation defect.
 Use empty structural_reasons for scores >=3. Do not label low scores structural
@@ -147,7 +164,7 @@ def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _not_run(reason: str, raw: str = "") -> dict[str, Any]:
-    return {"take_judge_version": 1, "advisory": True, "scores": {}, "notes": {},
+    return {"take_judge_version": TAKE_JUDGE_VERSION, "advisory": True, "scores": {}, "notes": {},
             "overall": "NOT_RUN", "rule": reason, "raw_head": raw[:1000]}
 
 
@@ -162,7 +179,7 @@ def parse_reply(raw: str, *, has_previous: bool = False) -> dict[str, Any]:
         data = json.loads(blocks[0], object_pairs_hook=_object)
         if not isinstance(data, dict) or set(data) != {"take_judge_version", "scores", "notes", "structural_reasons"}:
             raise ValueError("Unexpected review fields")
-        if type(data["take_judge_version"]) is not int or data["take_judge_version"] != 1:
+        if type(data["take_judge_version"]) is not int or data["take_judge_version"] != TAKE_JUDGE_VERSION:
             raise ValueError("Unsupported take_judge_version")
         scores, notes, reasons = data["scores"], data["notes"], data["structural_reasons"]
         if not isinstance(scores, dict) or set(scores) != set(CRITERIA):
