@@ -106,6 +106,15 @@
   STOP_FIRST_FRAME_UNBOUND before any send; kf UNVERIFIED_BY_DESIGN -> FLAGGED (no identical resends); promote
   TAKE_REJECTED (e.g. Muse 3:2) -> resend under cap; a wave spec refusal flags only the shot it names, mates re-queued.
   Low (unbound check on resume) fixed c4f3a1a0, merged; runtime -18 = main code. AP1 r2 live.
+- AP1 fixes 3 merged: c293c4fb (a68fcf67) compiler: inserted-beat series key "BA05" names one beat, never chapter 05
+  (root cause of the kitchen-mug state leaking into all 31 CH05 shots; 13 academy PASS takes went stale on recompile
+  and were resent). 78a73794: start stop STOP_RUNTIME_MISMATCH when spec python != manifest python (p3 had run on
+  spec -17 under env -18 -> every child exit 7 RUNTIME_MANIFEST_MISMATCH); child stderr kept in PROMOTE_RC flags;
+  DEFECT_MAP: STRAY_SPEECH / REPEATED_LINE / SPOKEN_STAGE_DIRECTION / LIPSYNC_FROZEN_MOUTH -> WRONG_SPEAKER_LIPSYNC,
+  VISUAL_IDENTITY_DRIFT -> IDENTITY_DRIFT (S514 STRAY_SPEECH had stopped the whole run). Targeted set 361 passed.
+  AP1 p4 on rt -19 (built from 78a73794), round 3, 149 sends.
+- Test env: C: has ~4.9 GB free, below the 5 GB LOW_DISK floor -> lane_runner tests fail falsely when TMP is on C:.
+  Run pytest with TMP=TEMP=D:/film-work/_pytest_tmp.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
