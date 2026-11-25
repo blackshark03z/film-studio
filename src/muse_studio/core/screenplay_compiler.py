@@ -492,6 +492,11 @@ class ScreenplayCompiler:
         if not wk:
             return False, False
 
+        # An inserted-beat series id ("BA05": letter after the B) names one beat. It is not a beat range, and it is
+        # never a chapter range either: read as a chapter range, "BA05" put the kitchen mug state on every CH05 shot.
+        if re.match(r"^b[a-z][_\-]?\d+$", wk, flags=re.IGNORECASE):
+            return bool(beat_id) and wk.upper() == str(beat_id).strip().upper(), False
+
         is_beat_key = bool(re.match(r"^(?:beat|b)[_\-\s]*\d+", wk, flags=re.IGNORECASE))
         if beat_id:
             bid = beat_id.strip()
