@@ -684,6 +684,8 @@ class Ctx:
                 it["pending"].remove(wid)
             it["sent_any"] = it["sent_any"] or bool(jd)
             it["reg_any"] = it["reg_any"] or sid in reg or (bool(jd) and not children)
+            if row.get("qc_unverified") and (sid in reg or (bool(jd) and not children)):
+                it["qc_unv_any"] = True   # Codex final H: kept per shot, a sibling variant's later row must not drop it
             if not jd and row.get("state") == "DONE":
                 it["done_no_ev"] = True   # F2: that wave ran, its result is unknown: never refund, retry or resend
         meta = {**meta, "ids": ids}
@@ -711,8 +713,15 @@ class Ctx:
                     self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
                 else:
                     self._retry_or_cap("video", sid, "NOT_REGISTERED")
-            elif row.get("qc_unverified"):   # THROUGHPUT_WP1 (Codex pre-1 H1): the report was never refreshed for this
-                self.set_status("video", sid, "FLAGGED", "QC_UNVERIFIED")   # wave: never MISSING -> retry (a new send)
+            elif row.get("qc_unverified") or it.get("qc_unv_any"):
+                # THROUGHPUT_WP1 (Codex pre-1 H1): a registered take whose QC was never proven: never MISSING -> retry
+                # (a new send). Codex final H: also when that was a sibling variant's row; only a proven PASS in the
+                # report of a QC-verified row settles the shot otherwise.
+                status, reason, lines = (("", "", []) if row.get("qc_unverified") else shot_verdict(report, sid))
+                if status == "PASS":
+                    self._apply_video(sid, status, reason, lines, meta=meta, row=row)
+                else:
+                    self.set_status("video", sid, "FLAGGED", "QC_UNVERIFIED")
             else:
                 status, reason, lines = shot_verdict(report, sid)
                 if no_ev and status != "PASS":   # a sibling's take passed = settled; anything else would resend
@@ -1148,7 +1157,7 @@ class Ctx:
                     it["sent_fingerprint_prev"] = it.get("sent_fingerprint")
                     it["sent_fingerprint"] = _design_fingerprint(self.muse, i)
                 if meta["kind"] == "video":
-                    it.update(shot_version=meta["shot_version"], sent_any=False, reg_any=False)
+                    it.update(shot_version=meta["shot_version"], sent_any=False, reg_any=False, qc_unv_any=False)
                     it.pop("spec_refused", None)
                     if meta["take"] == 1:
                         st["metrics"]["queued_at"][i] = now

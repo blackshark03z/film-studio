@@ -257,7 +257,7 @@ class PullWorld(World):
             row = self.exec_wave(wd)
             rows[wd["wave_id"]] = row
             if feed is not None:
-                new, fstop = feed(SimpleNamespace(wave_id=wd["wave_id"], account="A"), "DONE",
+                new, fstop = feed(SimpleNamespace(wave_id=wd["wave_id"], account="A"), row.get("state") or "DONE",
                                   {k: v for k, v in row.items() if k != "state"})
                 assert pull is None or not new   # pull mode: a feed never pushes follow-ups
                 take(new)
@@ -374,6 +374,34 @@ def test_a_rejected_retry_goes_as_two_parallel_takes_when_accounts_are_free(tmp_
     second = [x["wave"] for x in w.sent if x["wave"]["kind"] == "video"][1:]
     takes = sorted(a["spec_args"][a["spec_args"].index("--take-index") + 1] for a in second)
     assert takes == ["1", "2"] and all("--parallel-take" in a["spec_args"] for a in second)
+
+
+class UnverifiedVariantWorld(PullWorld):
+    """Retry variants: take 1 registers but its QC is never proven; take 2 fails at prepare (no job dir)."""
+
+    def exec_wave(self, wd, prefix="j-"):
+        sargs = wd["spec_args"]
+        if wd["kind"] == "video" and "--parallel-take" in sargs:
+            if sargs[sargs.index("--take-index") + 1] == "2":
+                return {"state": "FAILED", "account": "A", "reason": "PREPARE_FAILED: busy"}
+            row = super().exec_wave(wd, prefix)
+            self.report["passed_clips"].pop("V1", None)   # this wave's QC never refreshed the report
+            self.report["failed_or_missing"] = []
+            (self.muse / "qc_audit_report.json").write_text(json.dumps(self.report), encoding="utf-8")
+            return {**row, "state": "FAILED", "qc_unverified": True, "reason": "QC_UNVERIFIED"}
+        return super().exec_wave(wd, prefix)
+
+
+def test_a_qc_unverified_variant_take_is_not_lost_when_the_sibling_take_settles_last(tmp_path):
+    # Codex final review H: take 1 REGISTERED + qc_unverified was skipped while take 2 was pending; take 2's row (no job
+    # dir) then read an empty report -> MISSING -> a new version of a shot with a registered take.
+    w = UnverifiedVariantWorld(tmp_path, stills=(), video=("V1",), needs={})
+    w.video_script["V1"] = [("QC_REJECT", ["DEFECT_HARD_CUT"])]
+    out, code = w.go()
+    st = w.state()
+    assert (st["video"]["V1"]["status"], st["video"]["V1"]["reason"]) == ("FLAGGED", "QC_UNVERIFIED")
+    vids = [x["wave"] for x in w.sent if x["wave"]["kind"] == "video"]
+    assert len(vids) == 2 and "--parallel-take" in vids[1]["spec_args"]   # first send + take 1; no new version
 
 
 def test_retry_variants_off_keeps_a_single_retry(tmp_path):
