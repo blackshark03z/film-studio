@@ -149,6 +149,22 @@ def defect_codes(lines: Sequence[str]) -> List[str]:
     return out
 
 
+_DRIFT_FROM = re.compile(r"DEFECT_(?:FACE_)?IDENTITY_DRIFT\b.*?\bfrom (\d+(?:\.\d+)?)s\b")
+
+
+def _drift_in_take(lines: Sequence[str]) -> bool:
+    """True when every face-identity defect line says the drift starts after frame 0 ("from 1.8s") and none says the
+    keyframe itself is off identity: the opening frames match the anchor, so the still is not the cause."""
+    hits = [str(ln) for ln in lines if "IDENTITY_DRIFT" in str(ln)]
+    if not hits:
+        return False
+    for ln in hits:
+        m = _DRIFT_FROM.search(ln)
+        if "keyframe itself is off identity" in ln or not m or float(m.group(1)) <= 0.0:
+            return False
+    return True
+
+
 def shot_verdict(report: Any, sid: str) -> Tuple[str, str, List[str]]:
     """One verdict per shot from BOTH structures of qc_audit_report.json: ("PASS", "", lines) or ("FAIL", reason, lines)
     with reason QC_REJECT | MISSING_CLIP | STALE_RENDER | INTEGRITY_FAILED | LANE_CUSTODY_AMBIGUOUS | CUT_OVERRIDE | MISSING."""
@@ -624,6 +640,15 @@ class Ctx:
     def _route(self, sid: str, lines: List[str]) -> None:
         it = self.video[sid]
         codes = defect_codes(lines)
+        if codes == ["IDENTITY_DRIFT"] and not it.get("drift_resent") and _drift_in_take(lines):
+            # AP1 S605/S613: the face drifts only later in the take and the keyframe matches the anchor (the face gate
+            # adds "keyframe itself is off identity" otherwise): the still is not the cause. Re-keying a good still
+            # wasted a still and, at the still's cap, flagged the shot with no send. Resend the take once; a second
+            # drift on this shot takes the restage route (quality stop rule: 2nd occurrence -> change approach).
+            it.update(last_defect="IDENTITY_DRIFT", rejected=True, drift_resent=True,
+                      route={"action": "resend_take", "defect_codes": codes, "actions": ["resend_take"]})
+            it["reason"] = "RETRY_TAKE:IDENTITY_DRIFT_IN_TAKE"
+            return
         route = self.router.route_defects(sid, codes, failed_attempts=it["attempts"], max_attempts=self.max_attempts)
         action = str(route.get("action") or "")
         it.update(last_defect=codes[0] if codes else "", rejected=True,
@@ -1614,6 +1639,7 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
             else:
                 v = st["video"][i]
                 was = v["status"]
+                v.pop("drift_resent", None)
                 v.update(status="PENDING", reason=why, pending=[],
                          attempts=0 if was == "PASS" else min(int(v.get("attempts") or 0), 1))
                 done.append({"id": i, "kind": "video", "was": was, "attempts": v["attempts"]})

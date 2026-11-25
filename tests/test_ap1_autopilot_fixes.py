@@ -324,3 +324,36 @@ def test_requeue_refuses_a_running_autopilot_a_round_in_flight_a_held_slot_and_u
     out, code = AP.requeue(w.spec_path, ["NOPE"])
     assert code == 2 and "NOPE" in out["reason"]
     assert w.state()["stills"]["S2"] == before["stills"]["S2"]
+
+
+# AP1 p5 (S605/S613): a face that drifts only later in the take, from a keyframe that matches the anchor, was routed to
+# "restage the still"; at the still's cap that flagged the shot with no send. Resend the take once instead.
+DRIFT_LATE = ("DEFECT_FACE_IDENTITY_DRIFT: CHAR_A no longer looks like its anchor from 3.2s "
+              "(min 0.43, median 0.56, threshold 0.45).")
+DRIFT_KF = ("DEFECT_FACE_IDENTITY_DRIFT: CHAR_A no longer looks like its anchor from 1.8s (min 0.29, median 0.45, "
+            "threshold 0.45). The keyframe itself is off identity (cos 0.30): re-key the shot, do not only resend the take.")
+
+
+def test_identity_drift_late_in_the_take_resends_the_take_and_keeps_the_still(tmp_path):
+    w = World(tmp_path)
+    w.video_script["V1"] = [("QC_REJECT", [DRIFT_LATE]), "PASS"]
+    out, code = w.go()
+    st = w.state()
+    assert (code, out["code"]) == (0, "DONE")
+    assert st["video"]["V1"]["attempts"] == 2 and st["video"]["V1"]["route"]["action"] == "resend_take"
+    assert st["stills"]["S1"]["take_index"] == 1 and len([x for x in w.sent if x["wave"]["kind"] == "stills"]) == 1
+
+
+def test_identity_drift_twice_or_from_an_off_identity_keyframe_restages_the_still(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    w = World(tmp_path)
+    w.video_script["V1"] = [("QC_REJECT", [DRIFT_LATE]), ("QC_REJECT", [DRIFT_LATE]), "PASS"]
+    out, code = w.go()
+    st = w.state()
+    assert (code, out["code"]) == (0, "DONE")
+    assert st["video"]["V1"]["route"]["action"] == "restage_clean_character_still"
+    assert st["stills"]["S1"]["take_index"] == 2
+    assert not AP._drift_in_take([DRIFT_KF])
+    assert not AP._drift_in_take(["DEFECT_FACE_IDENTITY_DRIFT: CHAR_A no longer looks like its anchor (min 0.3)."])
+    assert not AP._drift_in_take([DRIFT_LATE, "DEFECT_FACE_IDENTITY_DRIFT: x"])
+    assert AP._drift_in_take([DRIFT_LATE])
