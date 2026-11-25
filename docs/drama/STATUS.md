@@ -1,3 +1,18 @@
+# 2026-11-25 ~12:00 — D29b/D29c + D29c discovery fix merged; tags -6, -7
+- Merged (ff from WS-C): 22ecca8c D29b INELIGIBLE_SPENT reconcile + D29c no-result reconcile; 73be91b7 recover-result
+  --discover now also scans Activity tasks when the receipt chat URL holds no zip (before, a known chat URL skipped
+  discovery, so no no_result_check.json could ever be written for a dispatched job; found on 7b6707c5fb12).
+  Tests: test_late_result_discovery/_recovery + tests/test_no_result_reconcile.py -> 154 passed.
+- Tags studio-rt-20261125-6 (93a815ef) and -7 (73be91b7, manifest sha256 2660c2ae...d1db) built + pushed; -3/-4
+  pruned; -5 kept (in use by farmer25 lanes). Next build: --browsers-from D:/film-work/_rt/studio-rt-20261125-7.browsers.
+- Gamma decision: EXPOSURE_MAX_GAMMA stays 2.2 (cap never reached, max used 1.89); night mean Y ~70 < 75 target, the
+  fix is upstream (keyframes/prompts) -> backlog under the freeze.
+- Open: a47efd8404c3 qc-audit timed out twice (exit 143, project lock contention with farmer25 qc_audit); re-run
+  with 1 h timeout. 7b67 (kf_redo4a3 stills) -> recover-result --discover, then --reconcile-no-result once the
+  record is >= 2 h after prompt_send. vid11 s17b/s18b request-held reconciles running.
+- Backlog (freeze): compile ignores restaged keyframe keys (hand-edited keyframes_index.json); tools/bench_stages.py
+  crashes on wall_s null and reads status instead of outcome; ab_b6 child_key reuse farmer25 vs farmer25_ab.
+
 # 2026-11-25 ~11:00 — scope freeze until the CH05-06 sample is delivered
 - Decision (coordinator, after Owner asked when the project ends): the only goal is the CH05-06 sample + BENCHMARK.md.
   No new pipeline workstreams until it is delivered; open lessons/D-items go to a backlog. Still in flight and kept:
