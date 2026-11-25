@@ -1,3 +1,16 @@
+# 2026-11-25 ~14:00 — D29d merged, tag -10; 475a registered; D29e (receipt status "succeeded") in WS-C
+- eb5fffc6 (WS-C, ff): a slot receipt with NO slot_id is attributable by exact request_id + batch_id + shot_id; a
+  different slot_id still mismatches. --reconcile-request-held also re-opens RECEIPT_IDENTITY_MISMATCH:slot_id. The video
+  lane prompt now lists the receipt fields (batch_id, slot_id, shot_id, request_id, status='ok'). 142 passed.
+- studio-rt-20261125-10 (eb5fffc6, manifest 3a93a4d7...) built + pushed; -8 pruned; -5 kept (in use).
+- 475a324025da (vid14_s26): S518_t9, S520_t11 (S520_v26, farmer25's pick), S611_t9 REGISTERED; lease released.
+- vid15_s28 REGISTERED (S520_t10 S602_t11 S609_t8 S611_t8 S613_t6). vid15_s27 (8b370c291884) held AMBIGUOUS:
+  receipts say status "succeeded" (OK_STATUSES = ok/completed) -> D29e in WS-C; S613 there failed on Muse
+  (integrity_check_failed). Lease L-f25redo-vid15_s27-video-acc_aecf92e2-2 quarantined until -11.
+- Lesson (receipt drift): the in-chat agent writes receipts freely (missing slot_id, "succeeded"). Fixed at the
+  source (prompt lists exact fields) + intake accepts only unambiguous synonyms by exact identity.
+- S610: v13 still failed kf_check (lead .43) -> stop rule: S610_v16_t1 kept, Andre face weak logged in SAMPLE_REVIEW.
+
 # 2026-11-25 ~13:15 — all 3 quarantined leases closed; tag -9 (-8 is docs-only)
 - 27ef27a1 (WS-C, merged d72399ff): a proven MUSE_TASK_FAILED from a conclusive discovery now writes
   no_result_check.json (outcome MUSE_TASK_FAILED + muse_failure) so --reconcile-no-result can close it. 161 passed.
