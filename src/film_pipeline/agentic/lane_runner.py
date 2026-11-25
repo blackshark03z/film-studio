@@ -38,8 +38,10 @@ SUBCOMMAND = {"video": "videos", "stills": "keyframes"}
 STEP_OPEN = ("PENDING", "RUNNING", "FAILED")   # mirrors lane_intake.STEP_OPEN: qc_state / ui_state that still owe a step
 KF_OPEN_JOB_STATES = ("AMBIGUOUS", "ADMITTED", "QUEUED")   # the job states lane_intake counts as attention
 STOP_CODES = frozenset({"PRODUCTION_HALT", "HALT_PENDING", "STALE_EPOCH", "PROVIDER_DAILY_EXCEEDED"})
+# a budget cap refusal is deterministic for this wave (the same total against the same cap): retrying it only burns
+# acquire rounds (gpt1min: 6 retries), so it fails the wave at once; a smaller wave later in the queue may still fit
 WAVE_FATAL_CODES = frozenset({"BATCH_INVALID", "NO_PRICE", "SHOT_VERSION_UNRESOLVED", "TAKE_REUSED", "CHILD_FENCED",
-                              "USAGE"})
+                              "USAGE", "BUDGET_EXCEEDED", "BUDGET_DAILY_EXCEEDED"})
 NEW_KEY_CODES = frozenset({"LEASE_EXISTS", "LEASE_HELD"})
 EXIT_HALTED = 4   # muse_studio.core.lane_producer.EXIT_HALTED
 EXIT_QUOTA_OUT = 8   # muse_studio.core.lane_producer.EXIT_QUOTA_OUT: Muse reported quota-out; intake parks the account
