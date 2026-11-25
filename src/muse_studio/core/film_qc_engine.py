@@ -1686,7 +1686,7 @@ class FilmQCEngine:
         dur = float(shot_spec.get("duration_s", 10.0))
         trim = shot_spec.get("target_trim_duration_s")
         silent = shot_spec.get("audio_mode") == "SILENT_ACTION"
-        short_trim_of_long_clip = bool(silent and trim and 0 < float(trim) <= 5.0)
+        short_trim_of_long_clip = bool(silent and shot_spec.get("short_use") and trim and 0 < float(trim) <= 5.0)
         base = 2.5 if dur <= 5.5 or short_trim_of_long_clip else 3.0
         if trim and float(trim) >= 6.5 and dur > 5.5 and silent:
             return max(base, min(5.0, round(0.6 * float(trim), 2)))
@@ -1960,7 +1960,13 @@ class FilmQCEngine:
 
         # Tính toán cửa sổ cắt tối ưu cho hậu kỳ (khử khoảng chết 2 đầu)
         if staging_kind == "source_action":
-            trim_in, trim_out = 0.0, duration
+            # The whole clip, except for a short use cut from a 10 s request (`short_use`, set by the compiler only when the
+            # project opted in to the 10 s request): its authored hold (target_trim 5 s) is the used window, so the
+            # request changed and the window did not. Every other source action keeps its whole clip, as before.
+            hold = shot_spec.get("target_trim_duration_s")
+            hold = float(hold) if isinstance(hold, (int, float)) and not isinstance(hold, bool) and hold > 0 else None
+            trim_in = 0.0
+            trim_out = hold if shot_spec.get("short_use") and hold is not None and duration > hold + 0.5 else duration
         elif has_dialogue and speech_end_s is not None:
             trim_in = max(0.0, round((speech_start_s or 0.0) - 0.25, 2))
             trim_out = min(duration, round(speech_end_s + 0.60, 2))

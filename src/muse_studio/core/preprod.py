@@ -1188,6 +1188,7 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
     seg_by_id = {s["id"]: s for s in segments}
     bible_ans, _ = _load_answer(Path(man["bible"]["answer"]))
     bible = build_story_bible(bible_ans, man["source_path"])
+    bible["world_rules"][ScreenplayCompiler.REQUEST_10S_KEY] = ScreenplayCompiler.request_10s_for_project(project_dir)
     char = {c["id"]: c for c in bible["characters"]}
     stats: Dict[str, Any] = {"defaults": {}, "dialogue_splits": 0, "gaze_dropped": [], "staging_dropped": []}
 
