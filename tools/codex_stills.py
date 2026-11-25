@@ -18,6 +18,12 @@ Per still:
    "ChatGPT image_gen via Codex CLI", sha256, prompt sha256, refs, attempts, wall). One retry with the kf_check
    correction on a failed check, then the still is FLAGGED (not registered).
 
+Character views (``--views all|CHAR,...``): front, 3/4 left, 3/4 right, profile, back, full body standing per
+character, drawn from its anchor (neutral, mid-grey backdrop, no props) into ``assets/anchors/views/<char>__<view>.png``
+(+ ``views_provenance.json``); gate = 16:9 image check + SFace identity vs the bible's references (cos >= LEAD_ID_MIN,
+one face; back view: no face check; profile without a detected face: INCONCLUSIVE, the agent decides). The bible is not
+changed. ``--ref-views <dir>`` then gives each still the closest-angle view per character + the plate (<= 3 refs).
+
 Parallel: ``--workers`` concurrent calls (2-3). A rate/usage-limit answer drops the pool to 1 worker and retries that
 still once; a second limit answer is QUOTA_OUT: every still not yet started is skipped and the run exits 3.
 Exit: 0 all registered, 1 some flagged/failed, 2 usage error, 3 quota-out.
@@ -98,7 +104,75 @@ def ref_label(path: Path, names: dict[str, str]) -> str:
     cid = stem.split("__")[0]
     who = names.get(cid, cid)
     view = stem.split("__")[1].replace("_", " ") if "__" in stem else "portrait"
+    if view == "back":
+        return f"reference back view of {who} (keep this exact hair, build and clothes)"
     return f"reference {view} of {who} (keep this exact face, hair, skin tone, build and clothes)"
+
+
+# Character reference views (--views): drawn from the character's anchor, neutral, grey backdrop, no props.
+VIEWS: dict[str, str] = {
+    "front": "front view: facing the camera straight on, framed from the top of the head to mid-chest",
+    "three_quarter_left": "three-quarter view: head and body turned toward screen-left (the viewer sees more of the "
+                          "right side of the face), framed from the top of the head to mid-chest",
+    "three_quarter_right": "three-quarter view: head and body turned toward screen-right (the viewer sees more of the "
+                           "left side of the face), framed from the top of the head to mid-chest",
+    "profile": "strict side profile facing screen-left, framed from the top of the head to mid-chest",
+    "back": "seen from behind and slightly to one side, like the foreground figure of an over-the-shoulder shot: back "
+            "of the head, shoulders and upper back; the face is not visible",
+    "full_body_standing": "full body standing upright, head to shoes inside the frame, arms relaxed at the sides, "
+                          "facing the camera",
+}
+NO_FACE_VIEWS = {"back"}          # no face check
+INCONCLUSIVE_OK_VIEWS = {"profile"}  # SFace often finds no face in a strict profile: the reviewing agent decides
+HUMAN_NOUN_RE = re.compile(r"\b(boy|girl|man|woman|teen(?:ager)?|child|kid|lady)\b", re.I)
+
+
+def view_prompt(char: dict[str, Any], view: str) -> str:
+    name = char.get("name") or char.get("id")
+    look = (char.get("look_verbatim") or "").strip().rstrip(".")
+    return (f"Character reference photo of {name}" + (f": {look}" if look else "") + f". {VIEWS[view]}. "
+            "Same face, hair, skin tone, build and clothes as the reference image. Neutral expression, mouth closed, "
+            "eyes open. Plain mid-grey seamless studio backdrop, even soft light, nothing in the hands, no props, no "
+            "other people. The figure is centred in a 16:9 frame.")
+
+
+@dataclass
+class ViewItem:
+    kf_id: str  # <char_id>__<view>
+    prompt: str
+    reference_images: list[Path]
+    aspect_ratio: str = "16:9"
+
+
+def _side(text: Any) -> Optional[str]:
+    t = str(text or "").lower()
+    return "left" if "screen-left" in t or "screen left" in t else ("right" if "screen-right" in t or "screen right" in t
+                                                                      else None)
+
+
+def _mentions(text: str, char: dict[str, Any]) -> bool:
+    t = (text or "").lower()
+    name = str(char.get("name") or "").lower()
+    if name and re.search(rf"\b{re.escape(name)}\b", t):
+        return True
+    noun = HUMAN_NOUN_RE.search((char.get("look_verbatim") or "")[:80])
+    return bool(noun and re.search(rf"\b{noun.group(1).lower()}\b", t))
+
+
+def pick_view(shot: dict[str, Any], char: dict[str, Any]) -> str:
+    """The reference view closest to how this character appears in this shot."""
+    framing = str(shot.get("framing") or "").lower()
+    angle = str(shot.get("camera_angle") or "").lower()
+    ots = "over-the-shoulder" in framing or "over the shoulder" in framing or "ots" in framing.split() \
+        or ("shoulder" in angle and "over" in angle)
+    if ots and "shoulder" in angle and _mentions(angle, char):
+        return "back"
+    if "profile" in framing or "profile" in angle:
+        return "profile"
+    if any(w in framing for w in ("wide", "full shot", "full-body", "full body", "establishing")):
+        return "full_body_standing"
+    side = _side(char.get("axis_gaze"))
+    return {"left": "three_quarter_left", "right": "three_quarter_right"}.get(side or "", "front")
 
 
 def build_prompt(still_prompt: str, refs: list[Path], names: dict[str, str], note: str = "") -> str:
@@ -166,8 +240,10 @@ class StillResult:
 class CodexStills:
     def __init__(self, project: Path, *, exe: str, runner: Runner = subprocess_runner, checker: Optional[Checker] = None,
                  workers: int = 2, timeout_s: float = CALL_TIMEOUT_S, note: str = "", timings: Optional[Path] = None,
-                 log: Callable[[str], None] = print) -> None:
+                 log: Callable[[str], None] = print, ref_views: Optional[Path] = None) -> None:
         self.project = Path(project)
+        self.ref_views = Path(ref_views) if ref_views else None
+        self.timing_stage = "stills_image"
         self.exe, self.runner, self.timeout_s, self.note = exe, runner, timeout_s, note
         self.checker = checker or self._default_checker
         self.limiter = Limiter(workers)
@@ -183,6 +259,27 @@ class CodexStills:
         self.manifest = manifest
         self.shots = manifest.get("shots", []) if isinstance(manifest, dict) else manifest
         self.names = {c["id"]: c.get("name") or c["id"] for c in self.bible.get("characters", []) if c.get("id")}
+        self.chars = {c["id"]: c for c in self.bible.get("characters", []) if c.get("id")}
+
+    def view_refs(self, kf_id: str, refs: list[Path]) -> list[Path]:
+        """--ref-views: per character in the key's first shot its closest-angle view (when drawn), then the location
+        plate; at most 3 references. Characters without a view file keep the planner's reference."""
+        if not self.ref_views:
+            return refs
+        shots = self.shots_for(kf_id)
+        shot = self._shot(shots[0]) if shots else {}
+        plates = [r for r in refs if "__master_plate" in r.stem]
+        others = [r for r in refs if "__master_plate" not in r.stem]
+        people: list[Path] = []
+        for cid in shot.get("characters_present") or []:
+            char = self.chars.get(cid)
+            view = self.ref_views / f"{cid}__{pick_view(shot, char)}.png" if char else None
+            if view is not None and view.is_file():
+                people.append(view)
+            else:
+                people += [r for r in others if r.stem.split("__")[0] == cid][:1]
+        people += [r for r in others if r.stem.split("__")[0] not in {p.stem.split("__")[0] for p in people}]
+        return (people[:3 - min(1, len(plates))] + plates[:1])[:3]
 
     # -- helpers ------------------------------------------------------------------------------------------------
     @staticmethod
@@ -298,7 +395,7 @@ class CodexStills:
     def draw(self, item: Any) -> StillResult:
         kf_id = item.kf_id
         res = StillResult(kf_id=kf_id, shots=self.shots_for(kf_id))
-        refs = [Path(p) for p in item.reference_images]
+        refs = self.view_refs(kf_id, [Path(p) for p in item.reference_images])
         note, attempt, limit_retries = self.note, 0, 0
         t_start = time.time()
         while attempt < MAX_ATTEMPTS:
@@ -312,7 +409,7 @@ class CodexStills:
                     break
                 rec = self._call(kf_id, attempt + 1, refs, prompt)
             rec["prompt_sha256"] = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-            self._timing({"stage": "stills_image", "shot": kf_id, "start": rec["start"], "end": rec["end"],
+            self._timing({"stage": self.timing_stage, "shot": kf_id, "start": rec["start"], "end": rec["end"],
                           "wall_s": rec["wall_s"], "outcome": rec["outcome"],
                           "note": f"attempt {rec['attempt']} workers {self.limiter.limit}"})
             res.attempts.append(rec)
@@ -384,6 +481,106 @@ class CodexStills:
                 "stills": [r.__dict__ for r in results]}
 
 
+# face_checker(project_dir, char, image) -> {"status": "RUN"|"NO_FACE"|"NO_REF", "faces": n, "cos": best or None}
+FaceChecker = Callable[[Path, dict[str, Any], Path], dict[str, Any]]
+
+
+class CodexViews(CodexStills):
+    """--views: neutral reference views of each character, drawn from its anchor into ``assets/anchors/views/``.
+    The story bible is not changed (kf_check keeps the same identity references for every still)."""
+
+    def __init__(self, project: Path, *, face_checker: Optional[FaceChecker] = None, out_dir: Optional[Path] = None,
+                 **kw: Any) -> None:
+        super().__init__(project, **kw)
+        self.out_dir = Path(out_dir) if out_dir else self.project / "assets" / "anchors" / "views"
+        self.work_dir = self.out_dir / "_codex"
+        self.face_checker = face_checker or self._default_face_checker
+        self.timing_stage = "char_refs_image"
+        self._refs_cache: dict[str, Any] = {}
+
+    def _default_face_checker(self, project: Path, char: dict[str, Any], img: Path) -> dict[str, Any]:
+        from film_pipeline.agentic.kf_check import face_features, reference_embeddings
+        cid = str(char["id"])
+        with self.lock:
+            if cid not in self._refs_cache:
+                self._refs_cache[cid] = reference_embeddings(project, [char])
+        refs = self._refs_cache[cid]
+        if not refs.get(cid):
+            return {"status": "NO_REF", "faces": 0, "cos": None}
+        faces = face_features(img, refs) or []
+        if not faces:
+            return {"status": "NO_FACE", "faces": 0, "cos": None}
+        return {"status": "RUN", "faces": len(faces), "cos": round(max(f["cos"][cid] for f in faces), 3)}
+
+    def plan_views(self, char_ids: list[str], views: Optional[list[str]] = None) -> list[ViewItem]:
+        anchors = self.project / "assets" / "anchors"
+        items = []
+        for cid in char_ids:
+            char = self.chars[cid]
+            anchor = anchors / str(char.get("anchor_image") or f"{cid}.png")
+            body = anchors / str((char.get("turnaround_images") or {}).get("full_body") or "")
+            for v in views or list(VIEWS):
+                refs = [anchor] + ([body] if v in ("full_body_standing", "back") and body.is_file() else [])
+                items.append(ViewItem(f"{cid}__{v}", view_prompt(char, v), refs))
+        return items
+
+    def shots_for(self, kf_id: str) -> list[str]:
+        return []
+
+    def view_refs(self, kf_id: str, refs: list[Path]) -> list[Path]:
+        return refs
+
+    def _check(self, kf_id: str, shots: list[str], img: Path) -> tuple[bool, dict[str, Any]]:
+        from film_pipeline.agentic.kf_check import LEAD_ID_MIN
+        from muse_studio.core.keyframe_composer import KeyframeComposer
+        cid, view = kf_id.split("__", 1)
+        ok, errs, metrics = KeyframeComposer.verify_keyframe_image(img)
+        info: dict[str, Any] = {"image_ok": ok, "image_errors": errs,
+                                "size": [metrics.get("width"), metrics.get("height")]}
+        if not ok:
+            return False, info
+        if view in NO_FACE_VIEWS:
+            info.update(face={"status": "SKIPPED"}, verdict="PASS_NO_FACE_CHECK", correction="")
+            return True, info
+        face = self.face_checker(self.project, self.chars[cid], img)
+        info["face"] = face
+        who = self.names.get(cid, cid)
+        if face.get("status") == "NO_REF":
+            raise RuntimeError(f"no reference face for {cid}")
+        if face.get("status") == "NO_FACE":
+            if view in INCONCLUSIVE_OK_VIEWS:
+                info.update(verdict="INCONCLUSIVE", correction="")
+                return True, info
+            info.update(verdict="FAIL", correction=f"{who}'s face must be clearly visible and sharp")
+            return False, info
+        if face.get("faces", 0) > 1:
+            info.update(verdict="FAIL", correction=f"only {who}, one person, nobody else in the frame")
+            return False, info
+        if (face.get("cos") or 0) < LEAD_ID_MIN:
+            info.update(verdict="FAIL", correction=f"{who}'s face must match the reference image exactly: same face "
+                                                   "shape, features, skin tone, hair and age")
+            return False, info
+        info.update(verdict="PASS", correction="")
+        return True, info
+
+    def _register(self, kf_id: str, cand: Path, rec: dict[str, Any], res: StillResult, refs: list[Path]) -> None:
+        dest = self.out_dir / f"{kf_id}.png"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".png.tmp")
+        shutil.copy2(cand, tmp)
+        os.replace(tmp, dest)
+        digest = sha256(dest)
+        with self.lock:
+            prov_path = self.out_dir / "views_provenance.json"
+            prov = self._read_json(prov_path)
+            prov[kf_id] = {"source": SOURCE, "sha256": digest, "prompt_sha256": rec["prompt_sha256"],
+                           "refs": [str(r) for r in refs], "attempts": len(res.attempts),
+                           "registered_at": now_iso(time.time()), "check": rec["check"],
+                           "approval": "pending agent creative review"}
+            self._write_json(prov_path, prov)
+        res.status, res.path, res.sha256 = "REGISTERED", str(dest), digest
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("project", type=Path)
@@ -395,22 +592,42 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--timings", type=Path, default=None, help="append one row per codex call to this JSONL")
     ap.add_argument("--report", type=Path, default=None, help="run report JSON (default <project>/_review/)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan, call nothing")
+    ap.add_argument("--views", default="", help="draw character reference views instead of stills: character ids "
+                                                "(comma) or 'all' (every character in the manifest)")
+    ap.add_argument("--view-list", default="", help=f"--views subset (default all: {','.join(VIEWS)})")
+    ap.add_argument("--ref-views", type=Path, default=None,
+                    help="stills: use the closest-angle view from this folder per character (max 3 refs per still)")
     a = ap.parse_args(argv)
     project = a.project.resolve()
     if not (project / "shots_manifest.json").exists():
         print("[codex_stills] no shots_manifest.json; compile first", file=sys.stderr)
         return 2
     exe = "codex" if a.dry_run else find_codex_exe()
-    cs = CodexStills(project, exe=exe, workers=a.workers, timeout_s=a.timeout, note=a.note, timings=a.timings)
     split = lambda s: [x.strip() for x in s.split(",") if x.strip()]  # noqa: E731
-    redo = cs.resolve_keys(split(a.redo))
-    if redo and not a.dry_run:
-        cs.log(f"[codex_stills] set aside: {cs.set_aside(redo)}")
-    wanted = cs.resolve_keys(split(a.ids)) | redo if (a.ids or redo) else None
-    items = cs.plan(wanted)
+    if a.views:
+        cv = CodexViews(project, exe=exe, workers=a.workers, timeout_s=a.timeout, note=a.note, timings=a.timings)
+        in_manifest = {c for s in cv.shots for c in (s.get("characters_present") or [])}
+        chars = sorted(in_manifest & set(cv.chars)) if a.views == "all" else split(a.views)
+        views = split(a.view_list) or None
+        if any(c not in cv.chars for c in chars) or any(v not in VIEWS for v in views or []):
+            print("[codex_stills] unknown character id or view", file=sys.stderr)
+            return 2
+        redo = set(split(a.redo))
+        items = [it for it in cv.plan_views(chars, views)
+                 if it.kf_id in redo or not (cv.out_dir / f"{it.kf_id}.png").exists()]
+        cs: CodexStills = cv
+    else:
+        cs = CodexStills(project, exe=exe, workers=a.workers, timeout_s=a.timeout, note=a.note, timings=a.timings,
+                         ref_views=a.ref_views.resolve() if a.ref_views else None)
+        redo = cs.resolve_keys(split(a.redo))
+        if redo and not a.dry_run:
+            cs.log(f"[codex_stills] set aside: {cs.set_aside(redo)}")
+        wanted = cs.resolve_keys(split(a.ids)) | redo if (a.ids or redo) else None
+        items = cs.plan(wanted)
     if a.dry_run:
         for it in items:
-            print(it.kf_id, cs.shots_for(it.kf_id), [Path(p).name for p in it.reference_images], len(it.prompt))
+            refs = cs.view_refs(it.kf_id, [Path(p) for p in it.reference_images])
+            print(it.kf_id, cs.shots_for(it.kf_id), [p.name for p in refs], len(it.prompt))
         return 0
     if not items:
         print("[codex_stills] nothing to draw")

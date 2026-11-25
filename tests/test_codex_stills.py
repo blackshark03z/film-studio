@@ -216,3 +216,100 @@ def test_parse_png_path_takes_last_existing(tmp_path):
 
 def test_main_refuses_without_manifest(tmp_path):
     assert CS.main([str(tmp_path)]) == 2
+
+
+# -- character views + multi-ref stills ---------------------------------------------------------------------------
+ANDRE = {"id": "CHAR_A", "name": "Andre", "anchor_image": "CHAR_A.png", "axis_gaze": "looking screen-left",
+         "look_verbatim": "A 42-year-old American man with dark skin", "turnaround_images": {"full_body": "CHAR_A__full_body.png"}}
+BOY = {"id": "CHAR_B", "name": "Jaylen", "anchor_image": "CHAR_B.png", "axis_gaze": "looking screen-right",
+       "look_verbatim": "A 10-year-old American boy with brown skin"}
+
+
+@pytest.fixture()
+def project2(project):
+    _png(project / "assets" / "anchors" / "CHAR_A__full_body.png")
+    _png(project / "assets" / "anchors" / "CHAR_B.png")
+    (project / "story_bible.json").write_text(json.dumps({"characters": [ANDRE, BOY]}), "utf-8")
+    return project
+
+
+def _face(status="RUN", faces=1, cos=0.7):
+    return lambda p, char, img: {"status": status, "faces": faces, "cos": cos}
+
+
+def _views(project, runner, face=None, **kw):
+    return CS.CodexViews(project, exe="codex.exe", runner=runner, face_checker=face or _face(), log=lambda m: None, **kw)
+
+
+def test_plan_views_six_per_character_from_anchor(project2, tmp_path):
+    cv = _views(project2, FakeRunner(tmp_path))
+    items = cv.plan_views(["CHAR_A", "CHAR_B"])
+    assert len(items) == 12 and items[0].kf_id == "CHAR_A__front"
+    by = {it.kf_id: it for it in items}
+    assert [p.name for p in by["CHAR_A__front"].reference_images] == ["CHAR_A.png"]
+    assert [p.name for p in by["CHAR_A__full_body_standing"].reference_images] == ["CHAR_A.png", "CHAR_A__full_body.png"]
+    assert [p.name for p in by["CHAR_B__back"].reference_images] == ["CHAR_B.png"]  # no full body file
+    assert "mid-grey" in by["CHAR_A__profile"].prompt and "no props" in by["CHAR_A__profile"].prompt
+
+
+def test_views_register_outside_index_and_timing_stage(project2, tmp_path):
+    timings = tmp_path / "t.jsonl"
+    cv = _views(project2, FakeRunner(tmp_path), timings=timings)
+    rep = cv.run(cv.plan_views(["CHAR_A"], ["front", "back"]))
+    assert rep["counts"] == {"REGISTERED": 2}
+    assert (project2 / "assets/anchors/views/CHAR_A__front.png").exists()
+    assert not (project2 / "assets/keyframes/keyframes_index.json").exists()
+    prov = json.loads((project2 / "assets/anchors/views/views_provenance.json").read_text("utf-8"))
+    assert prov["CHAR_A__back"]["check"]["verdict"] == "PASS_NO_FACE_CHECK"
+    assert {json.loads(x)["stage"] for x in timings.read_text("utf-8").splitlines()} == {"char_refs_image"}
+    assert json.loads((project2 / "story_bible.json").read_text("utf-8"))["characters"][0] == ANDRE  # bible untouched
+
+
+def test_view_low_identity_retries_then_flags(project2, tmp_path):
+    runner = FakeRunner(tmp_path)
+    cv = _views(project2, runner, _face(cos=0.3))
+    rep = cv.run(cv.plan_views(["CHAR_A"], ["front"]))
+    assert rep["stills"][0]["status"] == "FLAGGED" and len(runner.calls) == 2
+    assert "must match the reference image" in runner.calls[1][1]
+
+
+def test_view_two_faces_fail_and_profile_without_face_is_inconclusive(project2, tmp_path):
+    cv = _views(project2, FakeRunner(tmp_path), _face(faces=2))
+    assert cv.run(cv.plan_views(["CHAR_A"], ["front"]))["stills"][0]["status"] == "FLAGGED"
+    cv = _views(project2, FakeRunner(tmp_path), _face(status="NO_FACE", faces=0, cos=None))
+    rep = cv.run(cv.plan_views(["CHAR_A"], ["profile", "front"]))
+    assert [s["status"] for s in rep["stills"]] == ["REGISTERED", "FLAGGED"]
+    assert rep["stills"][0]["attempts"][0]["check"]["verdict"] == "INCONCLUSIVE"
+
+
+@pytest.mark.parametrize("shot,char,view", [
+    ({"framing": "Close-up", "camera_angle": "eye level"}, ANDRE, "three_quarter_left"),
+    ({"framing": "Medium Close-up", "camera_angle": "eye level"}, BOY, "three_quarter_right"),
+    ({"framing": "Medium Wide Shot", "camera_angle": "eye level"}, ANDRE, "full_body_standing"),
+    ({"framing": "Medium Close-up over-the-shoulder", "camera_angle": "eye level, over the boy's shoulder"}, BOY, "back"),
+    ({"framing": "Medium Close-up over-the-shoulder", "camera_angle": "eye level, over the boy's shoulder"}, ANDRE,
+     "three_quarter_left"),
+    ({"framing": "Close-up profile", "camera_angle": ""}, ANDRE, "profile"),
+    ({"framing": "Close-up", "camera_angle": ""}, {"id": "X", "name": "X"}, "front"),
+])
+def test_pick_view(shot, char, view):
+    assert CS.pick_view(shot, char) == view
+
+
+def test_view_refs_closest_angle_plus_plate_max_three(project2, tmp_path):
+    vdir = project2 / "assets/anchors/views"
+    vdir.mkdir(parents=True)
+    for n in ("CHAR_A__three_quarter_left", "CHAR_B__back"):
+        _png(vdir / f"{n}.png")
+    shots = [{"shot_id": "S9", "keyframe_key": "K9", "characters_present": ["CHAR_A", "CHAR_B"],
+              "framing": "Medium Close-up over-the-shoulder", "camera_angle": "over the boy's shoulder"},
+             {"shot_id": "S8", "keyframe_key": "K8", "characters_present": ["CHAR_B"], "framing": "Close-up"}]
+    (project2 / "shots_manifest.json").write_text(json.dumps({"shots": shots}), "utf-8")
+    cs = _cs(project2, FakeRunner(tmp_path), ref_views=vdir)
+    anc = project2 / "assets/anchors"
+    plate = project2 / "assets/setups/LOC_X__master_plate.png"
+    got = cs.view_refs("K9", [anc / "CHAR_A.png", anc / "CHAR_B.png", plate])
+    assert [p.name for p in got] == ["CHAR_A__three_quarter_left.png", "CHAR_B__back.png", plate.name]
+    # no view drawn for CHAR_B's close-up -> its planner reference stays
+    assert [p.name for p in cs.view_refs("K8", [anc / "CHAR_B.png", plate])] == ["CHAR_B.png", plate.name]
+    assert _cs(project2, FakeRunner(tmp_path)).view_refs("K9", [anc / "CHAR_A.png", plate]) == [anc / "CHAR_A.png", plate]
