@@ -65,6 +65,13 @@ _DIRTY = ("mud", "muddy", "dirty", "dusty", "grimy", "smeared", "filthy", "mud-s
 _INJURY = ("bruise", "bruised", "bleeding", "blood", "bloody", "cut lip", "swollen", "limping", "limp", "bandaged")
 _HOLD_RX = re.compile(r"\b(?:held|holding|holds|grips|gripping|gripped|carries|carrying|clutch(?:es|ed|ing)?)\b", re.I)
 _CLAUSE_SPLIT = re.compile(r";|,\s|(?<=[.!?])\s+")
+# AP1: "looks up with wet eyes and asks it quietly" is a tear, not a soaked character, and a clause that speaks must
+# never enter a prompt as a fact (the model read it aloud as a line)
+_TEAR_RX = re.compile(r"\b(?:eyes?|eyelids?|tears?|tearful|teary|crying|cries|cried|weep(?:s|ing)?|wept|sob(?:s|bing)?)\b",
+                      re.I)
+_SPEECH_RX = re.compile(r"\b(?:asks?|asked|asking|says?|said|saying|answers?|answered|replies|replied|whispers?|whispered|"
+                        r"shouts?|shouted|tells?|told|speaks?|spoke|murmurs?|murmured|mutters?|muttered|calls? out|"
+                        r"called out)\b", re.I)
 _CLAUSE_MAX = 80
 
 
@@ -253,13 +260,15 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
         in_shot = _characters(shot)
         derived: Dict[str, Dict[str, str]] = {}
         for clause in _CLAUSE_SPLIT.split(f"{_txt(shot.get('opening_state'))}. {_txt(shot.get('action_summary'))}"):
-            if not clause.strip():
+            if not clause.strip() or _SPEECH_RX.search(clause):
                 continue
             for kind, rx in _FACT_RX.items():
                 m = rx.search(clause)
-                if not m:
+                if not m or (kind != "dirty" and _TEAR_RX.search(clause)):
                     continue
-                named = [cid for cid, nrx in name_res.items() if nrx.search(clause)]
+                # the clause's subject (first name in the text) owns the fact, not the first bible character
+                hits = sorted((nm.start(), cid) for cid, nrx in name_res.items() for nm in [nrx.search(clause)] if nm)
+                named = [cid for _, cid in hits]
                 who = next((c for c in named if c in in_shot), None) if named else (in_shot[0] if len(in_shot) == 1 else None)
                 if who and kind not in derived.setdefault(who, {}):
                     derived[who][kind] = _trim_clause(clause, m)

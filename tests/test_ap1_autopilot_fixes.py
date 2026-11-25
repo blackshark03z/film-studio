@@ -253,3 +253,15 @@ def test_qc_speech_defects_route_to_the_registry_not_an_unknown_stop():
         assert la.defect_codes([f"DEFECT_{qc}: x"]) == ["WRONG_SPEAKER_LIPSYNC"]
     assert la.defect_codes(["DEFECT_VISUAL_IDENTITY_DRIFT: y"]) == ["IDENTITY_DRIFT"]
     assert all(v in DEFECTS for v in la.DEFECT_MAP.values())
+
+
+def test_every_film_qc_engine_defect_code_is_mapped():
+    import re
+    from pathlib import Path
+    from film_pipeline.agentic import lane_autopilot as la
+    from muse_studio.core import film_qc_engine
+    src = Path(film_qc_engine.__file__).read_text(encoding="utf-8")
+    codes = set(re.findall(r'"DEFECT_([A-Z_]+):', src)) | set(re.findall(r'f"DEFECT_([A-Z_]+):', src))
+    assert "UNLICENSED_HEAD_MOTION" in codes and len(codes) >= 15
+    assert sorted(c for c in codes if c not in la.DEFECT_MAP) == []
+    assert la.defect_codes(["DEFECT_UNLICENSED_HEAD_MOTION: nod"]) == ["CAMERA_INSTABILITY"]
