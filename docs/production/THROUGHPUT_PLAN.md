@@ -85,9 +85,32 @@ Goal: a stage between beats and compile that thinks like a director, adds the mi
 - Phases: A = design doc + standalone module + tests (no edits to T1/T2 files). B = wiring into compile/preflight after
   T1+T2 merge. C = benchmark chapter judged with the film-creative-review rubric against Black Pilot, Owner decides.
 
-## Order (keep it simple)
-1. Now in parallel: T1 (long shots), T2 (framing gate), T4 (overhead), T5-A (director pass design + module).
-2. Merge T1, T2, T4 (coordinator review), cut a runtime tag.
-3. T5-B wiring + T3 pipelining (both touch the orchestrator: T5-B first, then T3).
-4. Benchmark chapter B: one fresh 3-5 min chapter. Measure wall min per film min (target 15, then 10) and creative
-   review vs Black Pilot. Owner judges.
+## Order (keep it simple) — revised 2026-11-25 ~14:00 after the Owner's "Muse can do 10 s" finding
+Control rules (Owner: "tránh rối tung"):
+- At most 3 code workstreams in flight. A new finding never starts work by itself: it goes into the Intake list
+  below and is triaged only at the end of the current phase.
+- One merge gate per phase: Codex read-only review with no HIGH, the coordinator's test run, then push and a runtime tag.
+- Nothing from outside (external skills, audit ideas) enters the pipeline without a cheap real probe that proves
+  it beats what we run now. Unproven = stays in Intake.
+
+Phase 1 — finish what is in flight (no new work)
+  T1 long shots, T2 framing gate, T4 overhead: fix the Codex findings, re-review, merge, push, tag -12.
+  T5-A director pass is merged (module only, not wired).
+Phase 2 — find out what we got wrong about Muse (read-only, runs during phase 1)
+  M-audit (Codex): every pipeline constant that depends on a Muse capability, against the evidence in
+  docs/muse/research/Bao-cao-tong-hop-kiem-chung-Muse-FINAL.md, our own takes and memory muse-video-limits.
+  S-review: the 4 external Muse skills (Owner 2026-11-25), each idea marked ADOPT / HAVE / REJECT / UNPROVEN.
+  Output: one ranked gap list, written into this file under Phase 3. No code yet.
+Phase 3 — one batch of fixes, ranked by impact (decided at the end of phase 2)
+  Known entries already: (a) beats sized for 7-10 s screen time at the chunker (the post-hoc beat_merge pass on
+  branch codex/beat-merge only took P0 from 243 to 242 shots, so it stays parked); (b) T5-B wiring of the director
+  pass; (c) the research-report gaps: ASR on silent shots, lines of 3 characters or fewer treated as silent,
+  real-speed per-take creative review. Plus whatever phase 2 ranks above them.
+  A single Muse probe batch (6 slots, one account) settles the UNPROVEN capability questions together, e.g. two
+  ordered actions in one 10 s clip, two speakers in one clip.
+Phase 4 — T3 pipelining (per-chapter overlap), after the T5-B wiring, because both touch the orchestrator.
+Phase 5 — benchmark chapter B: one fresh 3-5 min chapter on the merged tag. Wall min per film min (gate 15, then
+  10) and a creative review against Black Pilot. The Owner judges.
+
+### Intake (triaged at phase ends only)
+- (empty: phase 2 results land here first)
