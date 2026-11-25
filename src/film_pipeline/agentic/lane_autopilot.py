@@ -506,6 +506,8 @@ class Ctx:
                 it["pending"].remove(wid)
             it["sent_any"] = it["sent_any"] or bool(jd)
             it["reg_any"] = it["reg_any"] or sid in reg or (bool(jd) and not children)
+            if not jd and row.get("state") == "DONE":
+                it["done_no_ev"] = True   # F2: that wave ran, its result is unknown: never refund, retry or resend
         held = self._detect_held(wid, row, meta)
         if jd:
             self.st["jobs"][jd] = {"wave": wid, "slots": ids}
@@ -516,14 +518,22 @@ class Ctx:
             it = self.video[sid]
             if sid in held or it["status"] != "PENDING" or it["pending"]:
                 continue   # held / settled / a sibling (variant) wave still in flight: its verdict decides
-            if not it["sent_any"] and row.get("state") == "DONE":   # F2: it ran; never refund or resend
+            no_ev = bool(it.get("done_no_ev"))
+            if not it["sent_any"] and (no_ev or row.get("state") == "DONE"):   # F2: it ran; never refund or resend
                 self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
             elif not it["sent_any"]:
                 self._unsent("video", sid, row)
             elif not it["reg_any"]:
-                self._retry_or_cap("video", sid, "NOT_REGISTERED")
+                if no_ev:
+                    self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+                else:
+                    self._retry_or_cap("video", sid, "NOT_REGISTERED")
             else:
-                self._apply_video(sid, *shot_verdict(report, sid), meta=meta, row=row)
+                status, reason, lines = shot_verdict(report, sid)
+                if no_ev and status != "PASS":   # a sibling's take passed = settled; anything else would resend
+                    self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+                else:
+                    self._apply_video(sid, status, reason, lines, meta=meta, row=row)
 
     def _apply_video(self, sid: str, status: str, reason: str, lines: List[str], *, meta: Mapping[str, Any],
                      row: Mapping[str, Any]) -> None:
@@ -1050,7 +1060,8 @@ class Ctx:
                     st["held"][k]["next_try"] = max(st["held"][k]["next_try"], send + NO_RESULT_MIN_AGE_S + 1)
             if ok:
                 for k in keys:
-                    self._consume_reconciled(jd, st["held"].pop(k))
+                    hk = st["held"].pop(k)
+                    self._consume_reconciled(jd, {**hk, "sid": str(hk.get("sid") or k)})
         self.save()
 
     def _children_states(self, jd: str) -> List[Tuple[str, str]]:
@@ -1094,7 +1105,9 @@ class Ctx:
                 self.set_status("stills", sid, "FLAGGED", "RECONCILED_NO_VERDICT")
             return
         status, reason, lines = shot_verdict(_read_json(self.muse / "qc_audit_report.json", {}), sid)
-        if status == "PASS" or reason not in ("MISSING", "LANE_CUSTODY_AMBIGUOUS"):
+        if it.get("done_no_ev") and status != "PASS":   # F2: another wave of the shot ran with no evidence
+            self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+        elif status == "PASS" or reason not in ("MISSING", "LANE_CUSTODY_AMBIGUOUS"):
             meta = {**(self.st["wmeta"].get(str(h.get("wave") or "")) or {}), "wave": h.get("wave", "")}
             self._apply_video(sid, status, reason, lines, meta=meta, row={"job_dir": jd})
         elif known_unregistered:
@@ -1433,6 +1446,13 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
                 st[kind].setdefault(i, it)
         for k, v in fresh.items():
             st.setdefault(k, v)
+        for k, h in list(st["held"].items()):   # F3: migrate holds saved before F4 (key = shot id, no sid/kind)
+            if isinstance(h, dict) and not h.get("sid"):
+                h["sid"] = k
+                h.setdefault("kind", "stills" if k in st["stills"] and k not in st["video"] else "video")
+                h.setdefault("job_dir", "")
+                h.setdefault("tries", 0)
+                h.setdefault("next_try", 0.0)
     if free_bytes is None:
         def free_bytes(p: Path) -> int:   # noqa: F811 - the nearest existing ancestor holds the drive
             q = Path(p)

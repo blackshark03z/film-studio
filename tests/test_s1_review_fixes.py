@@ -286,3 +286,58 @@ def test_a_rerun_never_replaces_an_existing_zip_citation(tmp_path):
     z.write_bytes(b"zip B")   # the zip changed under the job, the extracted evidence did not
     assert not lp.reclassify_job(job, now=1_800_000_100)["changed"]
     assert _result(job)["reclassified"]["result_zip_sha256"] == hashlib.sha256(b"zip A").hexdigest()
+
+
+# ---- re-review (b9134ef8) F2: a DONE-without-evidence wave is remembered while a sibling variant is pending ----
+def test_a_done_variant_without_evidence_is_never_refunded_when_its_sibling_did_not_run(tmp_path):
+    w = World(tmp_path, stills=(), video=("V1",), needs={})
+    w.go()   # builds a real state + Ctx inputs; then replay two variant rows by hand on a fresh item
+    cx = AP.Ctx.__new__(AP.Ctx)
+    cx.st = AP._new_state("r9", {"stills": [], "video": ["V1"]})
+    cx.cfg, cx.D, cx.muse, cx.film_root = {"reconcile_settle_s": 10}, tmp_path / "logs9", w.muse, tmp_path / "f9"
+    cx.attn_path, cx.max_attempts, cx._defer, cx.clock = tmp_path / "f9" / "ATTENTION.md", 3, 0, lambda: 0.0
+    cx.lock, cx.run_id, cx.base = __import__("threading").RLock(), "r9", {"accounts": ["A"]}
+    it = cx.video["V1"]
+    it.update(pending=["w1", "w2"], attempts=2)
+    meta = {"ids": ["V1"], "kind": "video", "wave": "w1"}
+    cx._proc_video("w1", {"state": "DONE", "account": "A"}, meta)   # ran, evidence lost
+    cx._proc_video("w2", {"state": "NOT_RUN"}, {**meta, "wave": "w2"})
+    assert (it["status"], it["reason"], it["attempts"]) == ("FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE", 2)
+    assert "V1" not in cx.pick()[0]
+
+
+# ---- re-review F3: a hold saved before F4 (key = shot id) is consumed, also after a resume ----
+def test_a_legacy_hold_is_consumed_with_its_key_as_the_shot_id(tmp_path, monkeypatch):
+    def legacy_hold(self, jd, sid, wid, kind, now):
+        self.st["held"][sid] = {"since": now, "job_dir": jd, "next_try": now + self.cfg["reconcile_settle_s"],
+                                "wave": wid, "tries": 0, "kind": kind}
+    monkeypatch.setattr(AP.Ctx, "_hold", legacy_hold)
+
+    def passed(w):
+        w.report["failed_or_missing"] = []
+        w.report["passed_clips"]["V1"] = "x.mp4"
+    w, lane_cmd = _ambiguous_world(tmp_path, passed)
+    real = w.custody
+    w.custody = lambda jd, info: (_ for _ in ()).throw(RuntimeError("crash while held"))
+    with pytest.raises(RuntimeError):
+        w.go(lane_cmd=lane_cmd)
+    assert "V1" in w.state()["held"] and "sid" not in w.state()["held"]["V1"]
+    w.custody = real
+    out, code = w.go(lane_cmd=lane_cmd)
+    assert (code, out["code"]) == (0, "DONE") and len(_video_sends(w)) == 1
+
+
+# ---- re-review R3a: a changed classification keeps the existing citation too ----
+def test_a_changed_classification_keeps_the_existing_zip_citation(tmp_path):
+    from muse_studio.core import lane_producer as lp
+    from muse_studio.tests.test_lane_reclassify import _job, _result
+    job = _job(tmp_path)
+    z = job / lp.BATCHES_DIR / "b1" / "b1_result.zip"
+    z.write_bytes(b"zip A")
+    assert lp.reclassify_job(job, now=1_800_000_000)["changed"]
+    z.write_bytes(b"zip B")
+    doc = _result(job)
+    doc["status"] = "INCOMPLETE" if doc["status"] == "COMPLETED" else "COMPLETED"   # force the changed branch
+    (job / "lane_result.json").write_text(json.dumps(doc), encoding="utf-8")
+    assert lp.reclassify_job(job, now=1_800_000_100)["changed"]
+    assert _result(job)["reclassified"]["result_zip_sha256"] == hashlib.sha256(b"zip A").hexdigest()
