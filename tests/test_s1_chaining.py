@@ -50,6 +50,13 @@ class Refresh:
         ans = self.answers.pop(0) if self.answers else {"applied": ["V2"], "waiting": []}
         if isinstance(ans, Exception):
             raise ans
+        if ans.get("applied"):   # the real refresh writes the applied ref into the chain block
+            mp = self.w.muse / "shots_manifest.json"
+            doc = json.loads(mp.read_text(encoding="utf-8"))
+            for shot in doc["shots"]:
+                if shot["shot_id"] in ans["applied"]:
+                    shot["chain"]["applied"] = {"ref": "assets/chain/V1_last.png"}
+            mp.write_text(json.dumps(doc), encoding="utf-8")
         return ans
 
 
@@ -142,3 +149,30 @@ def test_streaming_feeds_the_chained_shot_after_its_predecessor_row(tmp_path, mo
     vids = _video_ids(w)
     assert vids[-1] == ["V2"] and ["V2"] not in vids[:-1] and "V1" in vids[0]
     assert len(rf.calls) == 1 and "V1" in rf.calls[0]["passed_clips"]
+
+
+def test_a_skipped_chained_shot_without_a_ref_is_flagged_not_sent(tmp_path, monkeypatch):
+    """Codex ap_chain F1: refresh skips a shot (skipped_take_sent) without listing it as waiting."""
+    w = _chain_world(tmp_path)
+    monkeypatch.setattr(AP.take_chaining, "refresh",
+                        Refresh(w, [{"applied": [], "waiting": [], "skipped_take_sent": ["V2"]}]))
+    out, code = w.go()
+    st = w.state()
+    assert st["video"]["V2"]["status"] == "FLAGGED" and st["video"]["V2"]["reason"] == "CHAIN_REF_NOT_APPLIED: V1"
+    assert _video_ids(w) == [["V1", "V3"]]
+
+
+def test_a_refresh_demotion_to_none_is_sent(tmp_path, monkeypatch):
+    w = _chain_world(tmp_path)
+
+    def demote(project_dir, **kw):
+        mp = w.muse / "shots_manifest.json"
+        doc = json.loads(mp.read_text(encoding="utf-8"))
+        for shot in doc["shots"]:
+            if shot["shot_id"] == "V2":
+                shot["chain"].update(decision="NONE", depth=1)
+        mp.write_text(json.dumps(doc), encoding="utf-8")
+        return {"applied": [], "waiting": [], "none": ["V2"]}
+    monkeypatch.setattr(AP.take_chaining, "refresh", demote)
+    out, code = w.go()
+    assert (code, out["code"]) == (0, "DONE") and _video_ids(w) == [["V1", "V3"], ["V2"]]

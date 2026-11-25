@@ -675,10 +675,17 @@ class Ctx:
             self.stop("STOP_CHAIN_REFRESH", f"take_chaining.refresh: {res['error']}", chained)
             return []
         waiting = set(res.get("waiting") or [])
+        doc = _read_json(self.muse / "shots_manifest.json", {})   # the manifest as refresh left it
+        blocks = {str(s.get("shot_id")): s.get("chain") for s in ((doc.get("shots") if isinstance(doc, dict) else doc) or [])
+                  if isinstance(s, dict)}
         out: List[str] = []
         for x in videos:
             p = deps.get(x)
-            if p and x in waiting and (self.video.get(str(p)) or {}).get("status") == "PASS":
+            b = blocks.get(x)
+            # still CHAIN after refresh but no applied ref (waiting, or skipped e.g. skipped_take_sent): never send it
+            # unchained after its predecessor PASSed; a refresh demotion to NONE is S3's own decision and is sent
+            no_ref = x in waiting or not isinstance(b, dict) or (b.get("decision") == "CHAIN" and not b.get("applied"))
+            if p and no_ref and (self.video.get(str(p)) or {}).get("status") == "PASS":
                 self.set_status("video", x, "FLAGGED", f"CHAIN_REF_NOT_APPLIED: {p}")
             else:
                 out.append(x)
