@@ -14,10 +14,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
+    from . import dialogue_budget
     from .staging import plan_staging
     from .srt_diarizer import parse_srt
     from .srt_normalizer import SRTNormalizer
 except ImportError:
+    from core import dialogue_budget
     from core.staging import plan_staging
     from core.srt_diarizer import parse_srt
     from core.srt_normalizer import SRTNormalizer
@@ -174,25 +176,28 @@ class ScriptIngestor:
         }
 
     @staticmethod
-    def _split_long_dialogue(text: str, max_words: int = 26) -> List[str]:
+    def _split_long_dialogue(text: str, max_words: int = dialogue_budget.DIALOGUE_MAX_WORDS) -> List[str]:
+        """Split a spoken line so each part fits one 10 s clip (shared word budget, see dialogue_budget.py): at most
+        ``max_words`` words, and fewer when the part holds several sentences (the pauses cost speech time)."""
         cleaned = re.sub(r"\s+", " ", (text or "").strip()).strip('"“”')
         words = cleaned.split()
-        if len(words) <= max_words:
+        if len(words) <= dialogue_budget.max_words(sentences=len(re.findall(r"[.!?]+(?=\s|$)", cleaned)) or 1):
             return [cleaned] if cleaned else []
 
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
-        if len(sentences) <= 1:
-            chunks = []
-            for i in range(0, len(words), max_words):
-                chunks.append(" ".join(words[i : i + max_words]))
-            return chunks
-
         grouped: List[str] = []
         buf: List[str] = []
         buf_count = 0
         for sent in sentences:
             wc = len(sent.split())
-            if buf and (buf_count + wc > max_words):
+            if wc > max_words:                    # one sentence over the budget: cut it into budget-sized pieces
+                if buf:
+                    grouped.append(" ".join(buf))
+                    buf, buf_count = [], 0
+                sent_words = sent.split()
+                grouped.extend(" ".join(sent_words[i: i + max_words]) for i in range(0, wc, max_words))
+                continue
+            if buf and buf_count + wc > min(max_words, dialogue_budget.max_words(sentences=len(buf) + 1)):
                 grouped.append(" ".join(buf))
                 buf = [sent]
                 buf_count = wc

@@ -17,11 +17,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
+    from . import dialogue_budget as _budget
     from .staging import plan_staging
     from .film_ledger_lock import film_ledger_lock
     from . import kf_staging
     from .design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 except ImportError:
+    from core import dialogue_budget as _budget
     from core.staging import plan_staging
     from core.film_ledger_lock import film_ledger_lock
     from core import kf_staging
@@ -112,11 +114,11 @@ class ScreenplayCompiler:
             out = re.sub(pat, repl, out, flags=re.IGNORECASE)
         return out
 
-    # Planning rate for native dialogue; B14 Todd measured ~2.2 words/s incl. one sentence pause.
-    SPEECH_WORDS_PER_S = 2.4
-    SENTENCE_PAUSE_S = 0.3
-    SPEECH_START_S = 0.5
-    SPEECH_TAIL_S = 1.0
+    # Planning rate for native dialogue (shared word budget, see dialogue_budget.py).
+    SPEECH_WORDS_PER_S = _budget.SPEECH_WORDS_PER_S
+    SENTENCE_PAUSE_S = _budget.SENTENCE_PAUSE_S
+    SPEECH_START_S = _budget.SPEECH_START_S
+    SPEECH_TAIL_S = _budget.SPEECH_TAIL_S
 
     @classmethod
     def estimate_dialogue_timing(cls, dialogue: str, clip_s: float = 10.0) -> Dict[str, Any]:
