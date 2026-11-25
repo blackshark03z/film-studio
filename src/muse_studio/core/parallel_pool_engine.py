@@ -1581,7 +1581,7 @@ class ParallelPoolEngine:
                                 qc_res = self.qc_evaluator(
                                     cpath,
                                     shots_by_id[sid],
-                                    min_duration_s=2.5 if item.duration_s <= 5.5 else 3.0,
+                                    min_duration_s=FilmQCEngine.min_duration_for_shot(shots_by_id[sid]),
                                     strip_output_path=strip_path,
                                 )
                                 qc_res = {**qc_res, "take": take_idx + 1, "clip_path": str(cpath), "batch_id": bid}

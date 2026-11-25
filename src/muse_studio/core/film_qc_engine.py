@@ -1662,6 +1662,27 @@ class FilmQCEngine:
         return None
 
     # ----------------- 4. TỔNG HỢP & PHÁN QUYẾT QC 5 CỔNG (VERDICT) -----------------
+    @staticmethod
+    def fallback_trim_target_s(shot_spec: Dict[str, Any], clip_duration_s: float) -> float:
+        """Trim target of a non-dialogue clip: the shot's `target_trim_duration_s`, else 3.5 s for a <=5.5 s clip,
+        8.0 s for a long silent clip and 7.5 s for a long narrated one."""
+        raw = shot_spec.get("target_trim_duration_s")
+        if raw:
+            return float(raw)
+        if clip_duration_s <= 5.5:
+            return 3.5
+        return 8.0 if shot_spec.get("audio_mode") == "SILENT_ACTION" else 7.5
+
+    @staticmethod
+    def min_duration_for_shot(shot_spec: Dict[str, Any]) -> float:
+        """Shortest clip / kept window accepted for a shot: 2.5 s (<=5.5 s shot), 3.0 s otherwise; a long trim target
+        (>=6.5 s, `long_shots`) raises it to 60% of the target, capped at 5.0 s."""
+        base = 2.5 if float(shot_spec.get("duration_s", 10.0)) <= 5.5 else 3.0
+        trim = shot_spec.get("target_trim_duration_s")
+        if trim and float(trim) >= 6.5:
+            return max(base, min(5.0, round(0.6 * float(trim), 2)))
+        return base
+
     @classmethod
     def evaluate_generated_clip(
         cls,
@@ -1938,7 +1959,7 @@ class FilmQCEngine:
                 trim_out = min(trim_out, defensive_trim_out_s)
             trim_out = max(trim_in + 1.5, trim_out)
         else:
-            target_dur = float(shot_spec.get("target_trim_duration_s") or (3.5 if duration <= 5.5 else 7.5))
+            target_dur = cls.fallback_trim_target_s(shot_spec, duration)
             trim_in = 0.0
             trim_out = min(duration, target_dur)
 

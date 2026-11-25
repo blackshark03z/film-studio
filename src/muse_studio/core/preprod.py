@@ -400,7 +400,8 @@ def chunk_schema() -> Dict[str, Any]:
                     "staging": {"type": "object"},
                     "is_flashback": {"type": "boolean"},
                     "transition_in": {"type": "string"},
-                    "target_trim_duration_s": {"type": "number"},
+                    "target_trim_duration_s": {"type": "number", "minimum": 2.5, "maximum": 9.5},
+                    "duration_s": {"enum": [5, 10]},
                 }}},
         },
     }
@@ -1005,6 +1006,8 @@ def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[st
         side = b.get("listener_side")
         if side is not None and side not in SIDES:
             errors.append(f"{tag}: listener_side {side!r} not in {SIDES}")
+        for issue in ScreenplayCompiler.beat_duration_issues(b):
+            errors.append(f"{tag}: {issue}")
         ps = b.get("prop_states") or {}
         if not isinstance(ps, dict) or any(k not in props or not _nonempty_str(v) for k, v in ps.items()):
             errors.append(f"{tag}: prop_states must map bible PROP ids to non-empty states")
@@ -1241,6 +1244,9 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
             base["is_flashback"] = True
         if isinstance(b.get("target_trim_duration_s"), (int, float)) and b["target_trim_duration_s"] > 0:
             base["target_trim_duration_s"] = float(b["target_trim_duration_s"])
+        if isinstance(b.get("duration_s"), (int, float)) and not isinstance(b["duration_s"], bool) \
+                and float(b["duration_s"]) in ScreenplayCompiler.SHOT_DURATIONS_S:
+            base["duration_s"] = float(b["duration_s"])
         if b.get("prop_states"):
             base["prop_states"] = dict(b["prop_states"])
         if isinstance(b.get("staging"), dict):

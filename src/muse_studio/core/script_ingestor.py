@@ -841,7 +841,7 @@ class ScriptIngestor:
                 "source_start_s", "source_end_s", "source_reference",
                 "lens_mm", "lighting_mood", "is_flashback", "color_mood",
                 "transition_in", "wardrobe_override", "post_camera_motion", "subtext",
-                "shot_role", "target_trim_duration_s", "cutaway_type", "prop_source_beat_id", "scene_id", "staging",
+                "shot_role", "target_trim_duration_s", "duration_s", "cutaway_type", "prop_source_beat_id", "scene_id", "staging",
             ):
                 if b.get(opt_k) is not None:
                     staged_beat[opt_k] = b[opt_k]
