@@ -117,3 +117,24 @@ và điều kiện "xong". Mọi lượt chạy live để kiểm chứng cần 
 - `pool_runner videos --auto-repair` không có tác dụng vì mặc định đã bật; tắt bằng `--no-auto-repair`.
 - Không có kiểm tra thời lượng/độ phân giải clip trả về so với yêu cầu (macro: 5 s → 10 s, 1248×704).
 - Contact sheet mặc định rộng 1920 px (4 × 480); quy tắc duyệt ảnh của phiên Claude là ≤ 1280 px.
+
+## Rà soát lại 25/11/2026 — còn thiếu gì sau bản gộp (coordinator)
+Rà theo thứ tự nghề (skill film-craft), bằng chứng là code đang chạy trên lane Muse. Ưu tiên = mức giảm take/ảnh bị loại.
+- **R1 · Bộ ảnh tham chiếu (cao).** Nhân vật chỉ có anchor + `three_quarter` + `full_body`
+  (`keyframe_composer.py:67`); anchor và 3/4 gần cùng góc; không có chính diện trung tính, 3/4 phải, nghiêng
+  (`_resolve_character_ref` tìm key `profile` ở dòng 343 nhưng không bước nào vẽ), sau lưng; mặt có cảm xúc, nền
+  nội thất, có đạo cụ trong tay. Mỗi ảnh cảnh chỉ nhận 1 ảnh/nhân vật. Bối cảnh 1 `master_plate` (dòng 283-301),
+  không góc ngược. Không có prop sheet; trang phục theo chương chỉ là chữ (`wardrobe_by_chapter`).
+  Vì sao lọt: lấy nguyên từ Muse baseline (725a7f06); duyệt từng ảnh so anchor, không duyệt độ phủ góc
+  (`projects/farmer25/LANE_REVIEW.md:36-38` cho qua cả ảnh toàn thân ngồi); cổng mặt hạ ngưỡng thay vì sửa ảnh gốc
+  (`KF_INTAKE_CHECK_CALIBRATION.md:22` "3/4 anchors score low"). Bằng chứng A/B: test gpt1min (khâu `char_refs`).
+- **R2 · Nối take liên tiếp (cao).** Không dùng khung cuối take trước: `cli.py:329` `last_frame_path: None`,
+  `batch_packager.py:313` `last_frame: None`. Trạng thái liên tục chỉ có đạo cụ + trang phục; không có giờ trong
+  ngày, ánh sáng, ướt/bẩn/thương tích.
+- **R3 · Duyệt sáng tạo take (cao, = G2).** Chỉ có cổng kỹ thuật (mặt, trục); không chấm diễn xuất, ai nói với ai, nhịp.
+- **R4 · Trung bình.** Treatment/color script chỉ có schema (`preprod.py:370`), farmer25 không có (= G1);
+  `generability` do `director_pass.py:918` ghi nhưng không cổng nào đọc; animatic không phải cổng trước khi gửi video;
+  không có khớp màu/LUT giữa shot, không có picture lock; ledger bài học chỉ là bảng trong `causal_repair.py:19-29`.
+- **Đã có:** trục 180°/hướng nhìn (`kf_check.py:167`, `cli.py:2208`); loudness 2-pass -16 LUFS / TP -1.5
+  (`master_assembler.py:512`); ambience/foley/score gọi từ `master_assembler.py:477-503`; giọng theo nhân vật
+  (`voice_profile`) + thoại native.
