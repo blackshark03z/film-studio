@@ -1,0 +1,412 @@
+"""Scene blocking (blocking_v1): who is present in a scene, where each one stands, and what a shot shows.
+
+Design: docs/muse/BLOCKING_COVERAGE_DESIGN.md. Flag ``world_rules.blocking_v1`` (JSON ``true`` only), default OFF.
+Nothing here runs with the flag off: the compiler, ref_pack and the keyframe composer only call in after ``enabled``.
+
+Marks are master-relative (the same frame as ``set_facts``): ``side`` left/right, ``depth`` front/mid/back, ``at`` a
+landmark. A mark changes only through a beat's ``blocking.moves``; presence only through ``enters`` / ``exits`` and
+the cumulative default (a character stays from the beat that first lists them until an explicit exit).
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+from muse_studio.core.director_pass import size_class
+from muse_studio.core.preprod_axis import opposite, side_of
+
+FLAG = "blocking_v1"
+DEPTHS = ("front", "mid", "back")
+SINGLES_RUN_MAX = 4
+SOLO_CLAUSE = "Only this character in frame, same cast and wardrobe as the reference."
+
+_DEPTH_WORD = {"front": "in the foreground", "mid": "in the mid-ground", "back": "in the background"}
+_MOVE_RE = re.compile(r"\b(walks?|walking|steps? (?:up|forward|toward|towards|in|out|onto|off|back)|cross(?:es|ing)?|"
+                      r"approach(?:es|ing)?|backs? away|strides?|advances?|charges?|rushes?|runs?)\b", re.I)
+_LANDMARK_RE = re.compile(r"^(.*?)\s+(?:sit|sits|stand|stands|is|are|lies|lie|runs|run|rests|hangs|leans|waits)\b", re.I)
+
+
+def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
+    """True only for the JSON boolean ``true`` (absent, "true" or 1 = OFF)."""
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get(FLAG) is True
+
+
+# ------------------------------------------------------------------------------------------------------ shot tier
+def tier(framing: Any) -> str:
+    sc = size_class(framing)
+    if sc in ("MWS", "WS", "EWS"):
+        return "wide"
+    if sc == "TWO":
+        return "two"
+    if sc in ("ECU", "CU", "MCU"):
+        return "tight"
+    if sc == "OTS":
+        return "ots"
+    if sc == "INSERT":
+        return "insert"
+    return "medium"
+
+
+# --------------------------------------------------------------------------------------------------------- scenes
+def _beat_loc(b: Mapping[str, Any]) -> str:
+    return str(b.get("location") or b.get("location_id") or "")
+
+
+def scene_keys(beats: Sequence[Mapping[str, Any]]) -> List[str]:
+    """One scene key per beat: an authored ``scene_id``, else the first beat_id of the run of beats with the same
+    (chapter, location)."""
+    keys: List[str] = []
+    prev: Optional[tuple] = None
+    cur = ""
+    for i, b in enumerate(beats):
+        if b.get("scene_id"):
+            cur = str(b["scene_id"])
+            prev = ("__authored__", cur)
+            keys.append(cur)
+            continue
+        sig = (str(b.get("chapter_id") or "CH01"), _beat_loc(b))
+        if sig != prev:
+            cur = str(b.get("beat_id") or f"#{i + 1}")
+            prev = sig
+        keys.append(cur)
+    return keys
+
+
+def landmark(loc: Optional[Mapping[str, Any]], side: str) -> Optional[str]:
+    """The landmark of the first set fact that names exactly ``side`` ("the gravel drive and ..."), else None."""
+    for fact in (loc or {}).get("set_facts") or []:
+        if side_of(fact) == f"screen-{side}":
+            m = _LANDMARK_RE.match(str(fact).strip())
+            if m and m.group(1).strip():
+                head = m.group(1).strip().rstrip(",")
+                return head[0].lower() + head[1:]
+    return None
+
+
+def _norm_mark(raw: Any) -> Optional[Dict[str, str]]:
+    if not isinstance(raw, Mapping):
+        return None
+    side = str(raw.get("side") or "").lower().replace("screen-", "")
+    if side not in ("left", "right"):
+        return None
+    depth = str(raw.get("depth") or "front").lower()
+    out = {"side": side, "depth": depth if depth in DEPTHS else "front"}
+    if raw.get("at"):
+        out["at"] = str(raw["at"]).strip()
+    return out
+
+
+def gaze_side(char: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The side a character stands on from its axis_gaze (eyes screen-left -> stands right), else None."""
+    stand = opposite(side_of((char or {}).get("axis_gaze")))
+    return stand.replace("screen-", "") if stand else None
+
+
+def default_side(char: Optional[Mapping[str, Any]], taken: Sequence[str]) -> str:
+    """The gaze side, else the side with fewer marks so far (tie -> left). ``taken`` = the sides already marked.
+    With the gaze-known characters marked first this matches ``pair_placement``: a partner with no gaze takes the
+    side opposite the one whose gaze is known; two with no gaze keep arrival order (left, right)."""
+    side = gaze_side(char)
+    if side:
+        return side
+    return "right" if list(taken).count("left") > list(taken).count("right") else "left"
+
+
+def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Per beat (index-aligned): {"scene", "present", "marks", "moves", "derived"}.
+
+    ``marks`` are the marks at the START of the beat (the first frame); ``moves`` the marks the beat ends on."""
+    chars = {c.get("id"): c for c in bible.get("characters", []) or [] if isinstance(c, Mapping)}
+    locs = {l.get("id"): l for l in bible.get("locations", []) or [] if isinstance(l, Mapping)}
+    authored = bible.get("scene_blocking") if isinstance(bible.get("scene_blocking"), Mapping) else {}
+    keys = scene_keys(beats)
+    out: List[Dict[str, Any]] = []
+    scene = None
+    present: List[str] = []
+    marks: Dict[str, Dict[str, str]] = {}
+    derived: Dict[str, bool] = {}
+    leaving: List[str] = []
+    loc: Mapping[str, Any] = {}
+    for b, key in zip(beats, keys):
+        if key != scene:
+            scene, present, marks, derived, leaving = key, [], {}, {}, []
+            loc = locs.get(_beat_loc(b)) or {}
+            sb = authored.get(key) if isinstance(authored.get(key), Mapping) else {}
+            for cid in sb.get("present") or []:
+                if cid not in present:
+                    present.append(str(cid))
+            for cid, m in (sb.get("marks") or {}).items():
+                nm = _norm_mark(m)
+                if nm:
+                    marks[str(cid)] = nm
+                    derived[str(cid)] = False
+        for cid in leaving:
+            if cid in present:
+                present.remove(cid)
+        leaving = []
+        bk = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
+        arrivals = [str(c) for c in (b.get("characters_present") or [])] + [str(c) for c in bk.get("enters") or []]
+        for cid in arrivals:
+            if cid and cid not in present:
+                present.append(cid)
+        new = [c for c in present if c not in marks]
+        for cid in [c for c in new if gaze_side(chars.get(c))] + [c for c in new if not gaze_side(chars.get(c))]:
+            if cid not in marks:
+                side = default_side(chars.get(cid), [m["side"] for m in marks.values()])
+                used = sum(1 for m in marks.values() if m["side"] == side)
+                mark = {"side": side, "depth": DEPTHS[min(used, 2)]}
+                lm = landmark(loc, side)
+                if lm:
+                    mark["at"] = lm
+                marks[cid] = mark
+                derived[cid] = True
+        moves = {}
+        for cid, m in (bk.get("moves") or {}).items():
+            nm = _norm_mark(m)
+            if nm:
+                moves[str(cid)] = nm
+        out.append({"scene": key, "present": list(present), "marks": copy.deepcopy({c: marks[c] for c in present}),
+                    "moves": moves, "derived": {c: derived.get(c, True) for c in present}})
+        for cid, nm in moves.items():
+            marks[cid] = nm
+            derived[cid] = False
+        leaving = [str(c) for c in bk.get("exits") or []]
+    return out
+
+
+# ------------------------------------------------------------------------------------------------- shot rendering
+def short_look(char: Optional[Mapping[str, Any]]) -> str:
+    look = str((char or {}).get("look_verbatim") or (char or {}).get("name") or "a person").strip()
+    head = re.split(r"[,.;]", look, maxsplit=1)[0].strip()
+    words = head.split()
+    head = " ".join(words[:12])
+    return (head[0].lower() + head[1:]) if head else "a person"
+
+
+def position_text(mark: Mapping[str, Any]) -> str:
+    txt = f"on screen-{mark['side']} {_DEPTH_WORD.get(mark.get('depth', 'front'), 'in the foreground')}"
+    return txt + (f" by {mark['at']}" if mark.get("at") else "")
+
+
+_SIDE_PHRASE = re.compile(r"\s*\b(?:on |to the |at the |at )?(?:the )?screen[- ](?:left|right)\b", re.I)
+_SIDE_WORD = re.compile(r"\bscreen[- ](left|right)\b", re.I)
+# split a two-sided fact after each side word ("... on screen-left and the porch ... on screen-right") or at ";"
+_CLAUSE_SPLIT = re.compile(r"\s*;\s*|(?:(?<=left)|(?<=right))(?:\s*,\s*(?:and\s+)?|\s+and\s+)", re.I)
+
+
+def _side_clauses(fact: str, want: str) -> Optional[str]:
+    """A fact that names BOTH sides ("the truck sits on screen-left and the porch stands on screen-right"): keep only
+    the clauses on ``want``'s side. None when no clause is on that side or a clause names both (fact dropped)."""
+    keep: List[str] = []
+    for part in (p for p in _CLAUSE_SPLIT.split(fact) if p and p.strip()):
+        sides = {m.group(1).lower() for m in _SIDE_WORD.finditer(part)}
+        if len(sides) > 1:
+            return None
+        if sides == {want}:
+            keep.append(part)
+    return " and ".join(keep) if keep else None
+
+
+def facts_for_plate(loc: Optional[Mapping[str, Any]], plate: str) -> List[str]:
+    """The set facts that hold in ``plate``'s frame.
+
+    master/detail: all facts (master-relative). side_<s>: the facts on that side or on no side, with the screen-side
+    words removed (a side crop re-centres the frame, so "screen-right" of the master is no longer screen-right).
+    reverse: ``locations[].reverse_facts`` only (the master's features are behind the camera); none authored = no
+    facts."""
+    facts = [str(f) for f in (loc or {}).get("set_facts") or [] if f]
+    if plate in ("side_left", "side_right"):
+        want = plate.split("_", 1)[1]
+        kept: List[str] = []
+        for f in facts:
+            sides = {m.group(1).lower() for m in _SIDE_WORD.finditer(f)}
+            if len(sides) > 1:
+                f = _side_clauses(f, want)
+            elif sides and sides != {want}:
+                f = None
+            if f:
+                kept.append(f)
+        return [re.sub(r"\s+", " ", _SIDE_PHRASE.sub("", f)).strip() for f in kept]
+    if plate == "reverse":
+        return [str(f) for f in (loc or {}).get("reverse_facts") or [] if f]
+    return facts
+
+
+def _depth_rank(mark: Mapping[str, Any]) -> int:
+    return DEPTHS.index(mark.get("depth", "front")) if mark.get("depth") in DEPTHS else 0
+
+
+def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing: str, chars_present: Sequence[str],
+                  primary_cid: Optional[str], char_map: Mapping[str, Mapping[str, Any]],
+                  loc: Optional[Mapping[str, Any]], insert: bool = False, empty: bool = False) -> Dict[str, Any]:
+    """The ``blocking`` block of one shot: tier, who is in frame, the location plate, the plate-aware set facts and
+    the cast clause (None = keep the legacy clause)."""
+    t = "insert" if insert else tier(framing)
+    present = [c for c in state.get("present", [])]
+    marks = dict(state.get("marks", {}))
+    chars_present = [str(c) for c in chars_present or []]
+    if empty or (not chars_present and not primary_cid):
+        in_frame: List[str] = []
+    elif t == "wide":
+        # the beat's own cast first (so the first two are the legacy pair the axis / pair gates judge), then the rest
+        # of the scene by depth
+        lead = list(chars_present) + ([primary_cid] if primary_cid and primary_cid not in chars_present else [])
+        others = sorted((c for c in present if c not in lead),
+                        key=lambda c: (_depth_rank(marks.get(c, {})), present.index(c)))
+        in_frame = lead + others
+    elif t == "two" or len(chars_present) >= 2:
+        in_frame = list(chars_present)
+    elif t == "insert":
+        in_frame = []
+    else:
+        in_frame = [primary_cid] if primary_cid else list(chars_present[:1])
+    subject_mark = marks.get(primary_cid or "") if primary_cid else None
+
+    if insert:
+        plate = "detail"
+    elif not in_frame:
+        plate = "master"
+    elif t in ("wide", "two") or len(in_frame) >= 2:
+        plate = "master"
+    elif subject_mark:
+        plate = f"side_{subject_mark['side']}"
+    else:
+        plate = "master"
+
+    warnings: List[str] = []
+    if str(beat.get("camera_side") or "").lower() == "reverse":
+        # v1 does not cross the line: the axis gates lock gaze to the bible (preprod_axis / film_qc_engine)
+        warnings.append("BLOCKING_REVERSE_UNSUPPORTED")
+    off = [c for c in present if c not in in_frame]
+    cast_clause: Optional[str] = None
+    moves = dict(state.get("moves") or {})
+    if t == "wide" and len(in_frame) >= 2:
+        parts = [f"{short_look(char_map.get(c))} " + (
+                     f"starts {position_text(marks[c])} and moves to end {position_text(moves[c])}" if c in moves
+                     else position_text(marks[c]))
+                 for c in in_frame if c in marks]
+        if any(c in moves for c in in_frame):   # a movement beat: only the movers leave their mark
+            cast_clause = ("Blocking: " + "; ".join(parts) + ". Everyone else stays on their mark; all of them stay "
+                           "in frame; nobody else enters.")
+        else:
+            cast_clause = ("Blocking for the whole take: " + "; ".join(parts) + ". Every one of them stays on their "
+                           "mark and in frame; nobody else enters.")
+    elif t in ("medium", "two") and off and in_frame:
+        # in frame: no screen side (a side plate re-centres the frame); off frame: the side they are off to
+        here = "; ".join(
+            f"{short_look(char_map.get(c))} " + (
+                (f"moves to {moves[c]['at']}" if moves[c].get("at") else "moves to their new mark") if c in moves
+                else "stays on their mark" + (f" by {marks[c]['at']}" if marks.get(c, {}).get("at") else ""))
+            for c in in_frame)
+        away = "; ".join(f"{short_look(char_map.get(c))} {position_text(marks[c])}" for c in off if c in marks)
+        cast_clause = (f"Blocking: {here}. The others in the scene stay off-frame on their marks ({away}); nobody "
+                       "walks into frame.")
+    # tight / ots / insert / nobody else present: the legacy clause stands (solo lock only where it is true)
+
+    return {
+        "version": 1,
+        "scene": state.get("scene"),
+        "tier": t,
+        "present": present,
+        "in_frame": in_frame,
+        "off_frame": off,
+        "marks": {c: dict(marks[c]) for c in present if c in marks},
+        "moves": dict(state.get("moves") or {}),
+        "plate": plate,
+        "set_facts": facts_for_plate(loc, plate),
+        "cast_clause": cast_clause,
+        "warnings": warnings,
+    }
+
+
+def fingerprint(block: Mapping[str, Any]) -> str:
+    """kf_key part: a still drawn under one blocking never serves another."""
+    core = {k: block.get(k) for k in ("tier", "in_frame", "marks", "plate")}
+    return "bk_" + hashlib.sha256(json.dumps(core, sort_keys=True).encode("utf-8")).hexdigest()[:8]
+
+
+def positions(block: Mapping[str, Any]) -> Dict[str, str]:
+    """{cid: position text} for the characters in frame (take_chaining ``position`` fact)."""
+    marks = block.get("marks") or {}
+    return {c: position_text(marks[c]) for c in block.get("in_frame") or [] if c in marks}
+
+
+# ------------------------------------------------------------------------------------------------------------ lint
+def lint(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], *, singles_max: int = SINGLES_RUN_MAX
+         ) -> List[Dict[str, Any]]:
+    """Preprod warnings (never blocking): GROUP_SHOT_MISSING, MOVE_SHOT_MISSING, SINGLES_RUN."""
+    states = resolve(bible, beats)
+    warns: List[Dict[str, Any]] = []
+    by_scene: Dict[str, List[int]] = {}
+    for i, st in enumerate(states):
+        by_scene.setdefault(st["scene"], []).append(i)
+    for scene, idxs in by_scene.items():
+        third_at = next((i for i in idxs if len(states[i]["present"]) >= 3), None)
+        if third_at is not None and not any(tier(beats[i].get("framing")) == "wide" for i in idxs if i >= third_at):
+            warns.append({"code": "GROUP_SHOT_MISSING", "scene": scene, "beat_id": beats[third_at].get("beat_id"),
+                          "present": states[third_at]["present"],
+                          "why": "3+ people present and no wide shot after the third arrival"})
+        for j, i in enumerate(idxs):
+            b = beats[i]
+            moving = bool(states[i]["moves"]) or bool(_MOVE_RE.search(str(b.get("action_summary") or "")))
+            if not moving or len(states[i]["present"]) < 2:
+                continue
+            window = [i] + ([idxs[j + 1]] if j + 1 < len(idxs) else [])
+            if not any(tier(beats[k].get("framing")) in ("wide", "two") for k in window):
+                warns.append({"code": "MOVE_SHOT_MISSING", "scene": scene, "beat_id": b.get("beat_id"),
+                              "why": "distance changes but neither this beat nor the next is a wide or two-shot"})
+        run: List[Any] = []
+        for i in idxs:
+            t = tier(beats[i].get("framing"))
+            single = t in ("tight", "medium", "ots") and len(beats[i].get("characters_present") or []) <= 1
+            if single:
+                run.append(beats[i].get("beat_id"))
+                continue
+            if len(run) > singles_max:
+                warns.append({"code": "SINGLES_RUN", "scene": scene, "beats": run, "max": singles_max,
+                              "why": f"{len(run)} singles in a row with no wide re-establish"})
+            run = [] if t in ("wide", "two") else run
+        if len(run) > singles_max:
+            warns.append({"code": "SINGLES_RUN", "scene": scene, "beats": run, "max": singles_max,
+                          "why": f"{len(run)} singles in a row with no wide re-establish"})
+    return warns
+
+
+def report(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    states = resolve(bible, beats)
+    scenes: Dict[str, Any] = {}
+    for b, st in zip(beats, states):
+        sc = scenes.setdefault(st["scene"], {"location": _beat_loc(b), "beats": [], "present_final": [], "marks": {}})
+        sc["beats"].append(b.get("beat_id"))
+        sc["present_final"] = st["present"]
+        sc["marks"] = st["marks"]
+    return {"version": 1, "flag": FLAG, "scenes": scenes, "warnings": lint(bible, beats)}
+
+
+def _main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="blocking_v1 report / lint (read-only)")
+    ap.add_argument("cmd", choices=["lint", "report"])
+    ap.add_argument("project")
+    ap.add_argument("--beats", default=None, help="beats file (default beats.directed.json if present, else beats.json)")
+    a = ap.parse_args(argv)
+    proj = Path(a.project)
+    bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
+    bp = Path(a.beats) if a.beats else (proj / "beats.json")
+    raw = json.loads(bp.read_text(encoding="utf-8"))
+    beats = raw if isinstance(raw, list) else raw.get("beats", [])
+    doc = report(bible, beats) if a.cmd == "report" else {"warnings": lint(bible, beats)}
+    json.dump(doc, sys.stdout, indent=1, ensure_ascii=False)
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

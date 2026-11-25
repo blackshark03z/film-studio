@@ -780,6 +780,10 @@ class ScreenplayCompiler:
         prev_chapter = None
         prev_location = None
         carried_props = kf_staging.CarriedProps(props_ledger, beats)  # D2: props that already left the scene
+        blk_states = None
+        if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:  # blocking_v1 (default OFF): scene marks
+            from muse_studio.core import blocking as _blocking
+            blk_states = _blocking.resolve(bible, beats)
 
         for idx, b in enumerate(beats, start=1):
             chapter_id = b.get("chapter_id") or "CH01"
@@ -833,6 +837,14 @@ class ScreenplayCompiler:
             )
             cutaway_type = b.get("cutaway_type")
             is_prop_insert = cutaway_type == "prop_insert"
+            blk = None
+            if blk_states is not None:  # blocking_v1: presence, marks, plate and plate-aware set facts of this shot
+                blk = _blocking.shot_blocking(
+                    blk_states[idx - 1], b, framing=framing, chars_present=chars_present, primary_cid=primary_cid,
+                    char_map=char_map, loc=loc_info, empty=empty_scene,
+                    insert=bool(state_insert or source_action or is_prop_insert or face_free_insert
+                                or "insert" in framing.lower()))
+                set_facts_str = ("Set layout lock: " + "; ".join(blk["set_facts"]) + ".") if blk["set_facts"] else ""
             if is_prop_insert and not stage:
                 action_safe = action_safe.replace(
                     "A hand moves into frame and gently rests on ",
@@ -955,6 +967,8 @@ class ScreenplayCompiler:
                     if is_multi
                     else "Only this character in frame, same cast and wardrobe as the reference."
                 )
+                if blk and blk["cast_clause"]:
+                    cast_clause = blk["cast_clause"]
                 # Ghép mô tả đa nhân vật nếu là Two-Shot/OTS
                 if is_multi:
                     other_cids = [c for c in chars_present if c != primary_cid]
@@ -1054,6 +1068,8 @@ class ScreenplayCompiler:
                     if is_multi
                     else "Only this character in frame, same cast and wardrobe as the reference."
                 )
+                if blk and blk["cast_clause"]:
+                    cast_clause = blk["cast_clause"]
                 dur_int = int(shot_duration_s)
                 if allow_camera_motion:
                     cam_motion_clause = (
@@ -1170,6 +1186,8 @@ class ScreenplayCompiler:
                 # os2_ on two-shots: older two-shot stills under os_ were drawn without the opening state.
                 os_tag = "os2_" if is_multi else "os_"
                 ctx_parts.append(os_tag + hashlib.sha256(opening_state.encode("utf-8")).hexdigest()[:8])
+            if blk:  # blocking_v1: a still drawn under one blocking/plate never serves another (before ps_, kept last)
+                ctx_parts.append(_blocking.fingerprint(blk))
             if prop_state_carried:  # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it
                 ctx_parts.append("ps_" + hashlib.sha256(prop_state_carried.encode("utf-8")).hexdigest()[:8])
             ctx_suffix = ("__" + "__".join(ctx_parts)) if ctx_parts else ""
@@ -1190,6 +1208,9 @@ class ScreenplayCompiler:
             anchor_file = primary_char.get("anchor_image", "")
             if keyframes_map and shot_id in keyframes_map:
                 resolved_first_frame = keyframes_map[shot_id]
+                if blk and keyframes_map.get(kf_key) != resolved_first_frame:
+                    # the shot-id binding wins (lane contract) but may predate this blocking: say so, never silently
+                    blk["warnings"].append("BLOCKING_STILL_PREDATES")
             elif keyframes_map and kf_key in keyframes_map:
                 resolved_first_frame = keyframes_map[kf_key]
             elif is_prop_insert:
@@ -1298,6 +1319,11 @@ class ScreenplayCompiler:
                 shots[-1]["key_prop_state_rekey"] = rekey
             if opening_state:
                 shots[-1]["opening_state"] = opening_state
+            if blk:
+                shots[-1]["blocking"] = blk
+                if blk["tier"] == "wide" and len(blk["in_frame"]) > len(chars_present):
+                    # canonical render cast: the KF identity gate allows exactly characters_present
+                    shots[-1]["characters_present"] = list(blk["in_frame"])
 
             prev_chapter = chapter_id
             prev_location = loc_id
@@ -1315,6 +1341,13 @@ class ScreenplayCompiler:
                         break
 
         coverage_warnings = cls.audit_coverage(shots, bible=bible)
+        coverage_warnings.extend(  # blocking_v1 only (no shot carries "blocking" with the flag off)
+            f"{w} ({s['shot_id']}): " + {
+                "BLOCKING_REVERSE_UNSUPPORTED": "camera_side reverse is not drawn in blocking_v1; the side plate is used.",
+                "BLOCKING_STILL_PREDATES": "the still bound by shot id was not drawn under this blocking key; redraw "
+                                           "or rebind it to " + str(s.get("keyframe_key")) + ".",
+            }.get(w, w)
+            for s in shots for w in (s.get("blocking") or {}).get("warnings") or [])
         coverage_warnings.extend(
             f"DIALOGUE_OVER_CAPACITY ({s['shot_id']}): ~{s['dialogue_timing']['est_speech_s']}s estimated speech "
             f"exceeds {s['dialogue_timing']['capacity_s']}s; split the line at a sentence boundary before render."
@@ -1609,5 +1642,10 @@ class ScreenplayCompiler:
                     s.get("first_frame_path") or "",
                     s["compiled_prompt"],
                 ])
+
+        if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:  # preprod lint, warnings only
+            from muse_studio.core import blocking as _blocking
+            (project_dir / "blocking_report.json").write_text(
+                json.dumps(_blocking.report(bible, beats), indent=1, ensure_ascii=False), encoding="utf-8")
 
         return json_out, csv_out, manifest

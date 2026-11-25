@@ -34,6 +34,7 @@ See `generability_review.md` (one row per shot). RED shots restaged: <list> · c
 | ★ point | artifact (file) | evidence (cell / timecode) | CREATIVE_REVIEW line | lane verdict | action |
 |---|---|---|---|---|---|
 | anchors | assets/anchors/anchors_contact_sheet.jpg | r1c2: … | CREATIVE_REVIEW … self_review=yes … | PASS / RESTAGE / CUT | … |
+| scene geography | kept takes in story order, one row per scene (contact sheet) | row/cell: speaker side + background per shot, who is visible in each wide, which shot shows each move | CREATIVE_REVIEW … self_review=yes … | PASS / RESTAGE / CUT | … |
 
 ## Defects
 | beat/shot | class | occurrence (1st fix / 2nd new approach / 3rd CUT-BLOCKED) | stage that should have caught it | fix (upstream) | ledger row added |

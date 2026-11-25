@@ -421,6 +421,11 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
                 "name": _txt(info.get("name")) or cid, "wardrobe_id": wid, "wardrobe": wtext or None,
                 "wet": p["wet"], "dirty": p["dirty"], "injury": p["injury"], "held_props": list(held.get(cid, [])),
             }
+            if isinstance(shot.get("blocking"), Mapping):  # blocking_v1 only: the mark this character holds
+                from muse_studio.core.blocking import positions
+                pos = positions(shot["blocking"]).get(cid)
+                if pos:
+                    out_chars[cid]["position"] = pos
 
         state = {
             "version": VERSION, "derivation": DERIVATION, "scene_key": [chapter_id, location, scene_no],
@@ -445,6 +450,8 @@ def continuity_sentence(state: Mapping[str, Any]) -> str:
         items = [clean(h) for h in info.get("held_props") or [] if clean(h)]
         if items:
             bits.append("holding " + " and ".join(items))
+        if clean(info.get("position")):  # blocking_v1 only (absent otherwise)
+            bits.append(clean(info.get("position")))
         if bits:
             parts.append(f"{clean(info.get('name')) or cid}: {', '.join(bits)}")
     return f"Continuity (visible facts, keep exactly): {'; '.join(parts)}." if parts else ""

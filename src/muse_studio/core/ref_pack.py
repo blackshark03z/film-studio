@@ -318,7 +318,15 @@ def _loc_prompt(kind: str, loc: Dict[str, Any]) -> str:
     facts = [str(f) for f in (loc.get("set_facts") or []) if f]
     lighting = (loc.get("lighting_mood") or "").strip().rstrip(".")
     light = f" Lighting as Image 1{': ' + lighting if lighting else ''}."
-    if kind == "reverse":
+    if kind == "reverse" and loc.get("_blocking_v1"):
+        behind = "; ".join(str(f).rstrip(".") for f in loc.get("reverse_facts") or [] if f) or (
+            "the approach to the set, where the master camera of Image 1 stood")
+        hidden = "; ".join(f.rstrip(".") for f in facts)
+        body = ("16:9 widescreen location plate: the reverse angle of the set in Image 1. The camera stands where the "
+                f"back of the set in Image 1 is and looks back toward where Image 1's camera stood. In view: {behind}."
+                + (f" Behind the camera now, NOT in view: {hidden}." if hidden else "")
+                + " Same architecture, materials and light. Do NOT mirror or flip Image 1.")
+    elif kind == "reverse":
         body = ("16:9 widescreen location plate: the same empty set as Image 1 seen from the opposite side, the camera "
                 "turned 180 degrees to the reverse angle. Same architecture, materials, set dressing and light.")
     else:
@@ -332,6 +340,12 @@ def _staged_here(prop: Dict[str, Any], shots: Sequence[Dict[str, Any]], match: C
     """The prop is held in a shot at this location, or changes state between the shots there."""
     states = {_norm(st) for st in (prop_state_in_shot(prop, s, match) for s in shots) if st and not _GONE_RE.search(st)}
     return len(states) >= 2 or any(_HELD_RE.search(st) for st in states)
+
+
+def _blocking_on(bible: Dict[str, Any]) -> bool:
+    """blocking_v1 is read from the CURRENT bible: a manifest compiled with the flag on keeps its ``blocking`` keys
+    until the next compile, and must not steer plates once the flag is off."""
+    return ((bible.get("world_rules") or {}).get("blocking_v1")) is True
 
 
 def location_tiers(bible: Dict[str, Any], manifest: Optional[Dict[str, Any]],
@@ -351,13 +365,17 @@ def location_tiers(bible: Dict[str, Any], manifest: Optional[Dict[str, Any]],
             continue
         here = [s for s in shots_of(manifest) if s.get("location") == loc_id]
         faces = set()
-        for shot in here:
+        blocked = [s for s in here if isinstance(s.get("blocking"), dict)] if _blocking_on(bible) else []
+        for shot in ([] if blocked else here):  # blocking_v1: plates come from marks; a reverse only on request
             ids = _shot_ids(shot, chars_by_id)
             if ids and shot.get("cutaway_type") != "prop_insert":
                 faces.add(_face_of(shot, ids, ids[0], chars_by_id))
         angles: List[str] = []
         why: List[str] = []
-        if {"left", "right"} <= faces:
+        if blocked and any(s["blocking"].get("plate") == "reverse" for s in blocked):
+            angles.append("reverse")
+            why.append("blocking: a shot asks for the reverse plate")
+        elif {"left", "right"} <= faces:
             angles.append("reverse")
             why.append("shots face both ways: reverse")
         staged = sorted(prop_file_id(p) for p in key_props if match is not None and _staged_here(p, here, match))
@@ -389,7 +407,9 @@ def location_slots(bible: Dict[str, Any], setups_dir: Path, manifest: Optional[D
             if kind not in info["angles"]:
                 continue
             target = setups_dir / f"{loc_id}__{kind}_plate.png"
-            yield target.stem, target, [master], _loc_prompt(kind, loc)
+            blocked = (_blocking_on(bible) and manifest is not None
+                       and any(isinstance(s.get("blocking"), dict) for s in shots_of(manifest)))
+            yield target.stem, target, [master], _loc_prompt(kind, dict(loc, _blocking_v1=True) if blocked else loc)
 
 
 # ----------------------------------------------------------------------------------------------------- 4 prop sheets
@@ -514,6 +534,7 @@ def select_refs(
     prop_insert: bool = False,
     state_insert: bool = False,
     empty_scene: bool = False,
+    location_plate: Optional[Path] = None,
 ) -> List[Ref]:
     """The refs for one still, <= ``limit``, deterministic.
 
@@ -575,7 +596,9 @@ def select_refs(
             if var and angle is not None:
                 extras.append(angle)
         loc_id = shot.get("location")
-        if loc_id:
+        if loc_id and location_plate is not None:  # blocking_v1: the plate chosen from the subject's mark
+            add(Ref(Path(location_plate), "location", "set as this camera sees it (background only)"))
+        elif loc_id:
             f_loc = face_of(ids[0]) if ids else None
             add(_location_ref(setups_dir, loc_id, choose_location_angle(
                 shot, insert=False, empty_scene=empty_scene, n_chars=len(ids), face=f_loc), ok))
