@@ -585,3 +585,21 @@ def test_a_kf_not_run_flag_names_the_item_reasons_when_there_are_no_notes():
     assert AP._kf_not_run_note({"status": "RUN", "reason": ""}, [row]) == "AXIS_NO_PLAN,NO_FACES"
     assert AP._kf_not_run_note({"reason": "r"}, [row]) == "r"
     assert AP._kf_not_run_note({"reason": "r"}, [dict(row, notes=["why"])]) == "why"
+
+
+# AP1 p8 KF_S505: a round-1 runner killed mid-wave left its custody journal in round_1/; later rounds' runners resume only
+# their own round's journals, so the settled job stayed "in custody" and its slot held until STOP_HELD.
+def test_a_dead_runners_journal_entry_does_not_hold_a_settled_job_but_a_live_or_unreadable_one_does(tmp_path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    r1 = tmp_path / "round_1"
+    r1.mkdir()
+    j = r1 / "runner_custody.2864.json"
+    j.write_text(json.dumps({"schema": 2, "owner_pid": 2864, "entries": [{"lease_key": "L1", "jd": "jobA"}]}),
+                 encoding="utf-8")
+    assert not AP._journal_holds(tmp_path, "jobA", lambda pid: False)
+    assert AP._journal_holds(tmp_path, "jobA", lambda pid: True)
+    assert not AP._journal_holds(tmp_path, "jobB", lambda pid: True)
+    j.write_text(json.dumps({"entries": [{"lease_key": "L1", "jd": "jobA"}]}), encoding="utf-8")   # no owner pid
+    assert AP._journal_holds(tmp_path, "jobA", lambda pid: False)
+    j.write_text("{", encoding="utf-8")
+    assert AP._journal_holds(tmp_path, "jobB", lambda pid: False)

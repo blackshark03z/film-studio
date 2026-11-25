@@ -1158,10 +1158,8 @@ class Ctx:
                 return False, "RESERVATION_OPEN"
         except Exception as exc:   # noqa: BLE001 - fail closed
             return False, f"CUSTODY_UNREADABLE:{type(exc).__name__}"
-        for f in self.D.glob("round_*/runner_custody.*.json"):
-            doc = _read_json(f, None)
-            if not isinstance(doc, dict) or any(isinstance(e, dict) and e.get("jd") == jd for e in doc.get("entries") or []):
-                return False, "CUSTODY_JOURNAL"
+        if _journal_holds(self.D, jd, LR._pid_alive):
+            return False, "CUSTODY_JOURNAL"
         return True, ""
 
     def _children_reasons(self, jd: str) -> List[str]:
@@ -1661,6 +1659,23 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
             os.unlink(lock)
         except OSError:
             pass
+
+
+def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool]) -> bool:
+    """A runner custody journal of any round still names job ``jd`` (or cannot be read: fail closed). Called only after
+    the jobs DB proved the job settled (REGISTERED/FAILED/NOT_SENT, broker settled, no RESERVED reservation): then an
+    entry of a runner that is dead is a leftover, not custody. Each round's runner resumes only its own round's journals,
+    so a runner killed in round 1 left its entry there for good (AP1 p8: KF_S505 held 2 h on a FAILED, settled job)."""
+    for f in D.glob("round_*/runner_custody.*.json"):
+        doc = _read_json(f, None)
+        if not isinstance(doc, dict):
+            return True
+        if not any(isinstance(e, dict) and e.get("jd") == jd for e in doc.get("entries") or []):
+            continue
+        owner = doc.get("owner_pid")
+        if not isinstance(owner, int) or isinstance(owner, bool) or alive(owner):
+            return True
+    return False
 
 
 def _kf_not_run_note(kf: Mapping[str, Any], mine: Sequence[Mapping[str, Any]]) -> str:
