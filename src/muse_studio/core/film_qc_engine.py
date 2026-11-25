@@ -1673,13 +1673,16 @@ class FilmQCEngine:
 
     @staticmethod
     def min_duration_for_shot(shot_spec: Dict[str, Any]) -> float:
-        """Shortest clip / kept window accepted for a shot: 2.5 s (<=5.5 s shot), 3.0 s otherwise. Only a long SILENT
-        clip (`long_shots`: a >5.5 s silent shot with a trim target >=6.5 s) raises it to 60% of the target, capped at
-        5.0 s; dialogue and narrated shots (10 s clip, 7.5 s trim) keep 3.0 s, so a flag-off project is unchanged."""
+        """Shortest clip / kept window accepted for a shot: 2.5 s (<=5.5 s shot, or a silent shot whose short trim of
+        <=5 s is cut from a 10 s take), 3.0 s otherwise. Only a long SILENT clip (a >5.5 s silent shot with a trim
+        target >=6.5 s) raises it to 60% of the target, capped at 5.0 s; dialogue and narrated shots (10 s clip,
+        7.5 s trim) keep 3.0 s."""
         dur = float(shot_spec.get("duration_s", 10.0))
-        base = 2.5 if dur <= 5.5 else 3.0
         trim = shot_spec.get("target_trim_duration_s")
-        if trim and float(trim) >= 6.5 and dur > 5.5 and shot_spec.get("audio_mode") == "SILENT_ACTION":
+        silent = shot_spec.get("audio_mode") == "SILENT_ACTION"
+        short_trim_of_long_clip = bool(silent and trim and 0 < float(trim) <= 5.0)
+        base = 2.5 if dur <= 5.5 or short_trim_of_long_clip else 3.0
+        if trim and float(trim) >= 6.5 and dur > 5.5 and silent:
             return max(base, min(5.0, round(0.6 * float(trim), 2)))
         return base
 

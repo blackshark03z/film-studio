@@ -1,5 +1,5 @@
-"""T1 long shots: silent/action beats generate 10 s clips with an 8 s trim behind `long_shots`; legacy 5 s / 3.5 s
-otherwise. Beat-level `duration_s` / `target_trim_duration_s` bounds, the trim fallback and the animatic follow it."""
+"""T1 long shots + 3A: every shot requests a 10 s clip; silent/action beats keep an 8 s trim behind `long_shots` and a
+3.5 s short trim otherwise (inserts, reactions, close-ups always short). Beat-level `duration_s` / `target_trim_duration_s` bounds, the trim fallback and the animatic follow it."""
 
 import json
 import math
@@ -52,13 +52,14 @@ def _durations(manifest):
 # ------------------------------------------------------------------------------------------------ compile
 
 
-def test_default_compile_keeps_5s_clip_and_3_5s_trim():
+def test_default_compile_requests_10s_clip_with_3_5s_short_trim():
     manifest = _compile()
     d = _durations(manifest)
-    assert [d["S1"], d["S2"], d["S3"]] == [(5.0, 3.5)] * 3
+    assert [d["S1"], d["S2"], d["S3"]] == [(10.0, 3.5)] * 3
     assert d["S4"] == (10.0, None)
     assert "long_shots" not in manifest
-    assert "exactly 5 seconds" in _by_id(manifest)["S1"]["compiled_prompt"]
+    p1 = _by_id(manifest)["S1"]["compiled_prompt"]
+    assert "exactly 10 seconds" in p1 and "exactly 5 seconds" not in p1
 
 
 def test_long_shots_argument_makes_silent_beats_10s_with_8s_trim():
@@ -67,7 +68,7 @@ def test_long_shots_argument_makes_silent_beats_10s_with_8s_trim():
     assert [d["S1"], d["S2"], d["S3"]] == [(10.0, 8.0)] * 3
     assert d["S4"] == (10.0, None)                    # dialogue is unchanged
     assert long["long_shots"] is True and len(long["shots"]) == len(short["shots"])
-    assert long["target_duration_s"] > short["target_duration_s"]
+    assert long["target_duration_s"] == short["target_duration_s"]       # both request 10 s per shot; only the trim differs
     # same screen time needs fewer clips: three silent beats = 24 s kept at 8 s each vs 3.5 s each
     kept = 3 * 8.0
     assert math.ceil(kept / 8.0) < math.ceil(kept / 3.5)
@@ -77,8 +78,8 @@ def test_world_rules_setting_enables_long_shots_and_argument_overrides_it():
     bible = _bible(long_shots=True)
     assert _durations(_compile(bible=bible))["S1"] == (10.0, 8.0)
     assert _compile(bible=bible)["long_shots"] is True
-    assert _durations(_compile(bible=bible, long_shots=False))["S1"] == (5.0, 3.5)
-    assert _durations(_compile(bible=_bible(), long_shots=None))["S1"] == (5.0, 3.5)
+    assert _durations(_compile(bible=bible, long_shots=False))["S1"] == (10.0, 3.5)
+    assert _durations(_compile(bible=_bible(), long_shots=None))["S1"] == (10.0, 3.5)
 
 
 def test_prompt_says_exactly_10_seconds_and_timeline_matches_the_clip():
@@ -93,10 +94,10 @@ def test_prompt_says_exactly_10_seconds_and_timeline_matches_the_clip():
 
 def test_beat_overrides_win_over_the_long_default():
     d = _durations(_compile(long_shots=True))
-    assert d["S5"] == (5.0, 3.5)       # duration_s 5
+    assert d["S5"] == (10.0, 3.5)       # duration_s 5
     assert d["S6"] == (10.0, 8.0)      # bare legacy 2-5 s trim is replaced; duration_s: 5 keeps it short
     assert d["S7"] == (10.0, 7.0)      # authored trim kept
-    assert d["S8"] == (5.0, 3.5)       # cutaway insert never takes the long default
+    assert d["S8"] == (10.0, 3.5)       # cutaway insert never takes the long default
 
 
 def test_explicit_beat_duration_applies_without_the_flag():
@@ -110,7 +111,7 @@ def test_staged_cutaways_stay_short_in_long_mode():
     beats = _reaction_beats(visible_behavior="Pamela silently takes in the line and holds still.")
     plain = ScreenplayCompiler.compile_shots(cs_bible(), beats, cinematic_cutaways=True, long_shots=True)
     cut = [s for s in plain["shots"] if s.get("cutaway_type")]
-    assert cut and all(s["duration_s"] == 5.0 for s in cut)
+    assert cut and all(s["duration_s"] == 10.0 and s["target_trim_duration_s"] <= 5.0 for s in cut)
 
 
 @pytest.mark.parametrize("extra", [
@@ -120,7 +121,7 @@ def test_staged_cutaways_stay_short_in_long_mode():
 ])
 def test_author_inserts_reactions_and_close_ups_stay_short_in_long_mode(extra):
     shot = _by_id(_compile([_beat(1, target_trim_duration_s=2.5, **extra)], long_shots=True))["S1"]
-    assert (shot["duration_s"], shot["target_trim_duration_s"]) == (5.0, 2.5)
+    assert (shot["duration_s"], shot["target_trim_duration_s"]) == (10.0, 2.5)
 
 
 def test_medium_and_wide_silent_beats_still_take_the_long_default():
@@ -130,20 +131,20 @@ def test_medium_and_wide_silent_beats_still_take_the_long_default():
     assert d == {"S1": (10.0, 8.0), "S2": (10.0, 8.0), "S3": (10.0, 8.0)}
 
 
-def test_explicit_duration_10_on_a_short_only_beat_is_clamped_to_5s():
+def test_explicit_duration_10_on_a_short_only_beat_gets_a_short_trim():
     d = _durations(_compile([
         _beat(1, duration_s=10, shot_role="insert", target_trim_duration_s=2.5),
         _beat(2, duration_s=10, framing="Close-Up"),
         _beat(3, duration_s=10, shot_role="reaction", target_trim_duration_s=9.0),
     ], long_shots=True))
-    assert d == {"S1": (5.0, 2.5), "S2": (5.0, 3.5), "S3": (5.0, 3.5)}
+    assert d == {"S1": (10.0, 2.5), "S2": (10.0, 3.5), "S3": (10.0, 3.5)}
 
 
 @pytest.mark.parametrize("trim, want", [(5.0, 3.5), (4.8, 3.5), (4.5, 4.5), (2.5, 2.5)])
 def test_clamped_short_only_beat_keeps_the_explicit_duration_trim_bound(trim, want):
     manifest = _compile([_beat(1, duration_s=10, shot_role="insert", target_trim_duration_s=trim)], long_shots=True)
     shot = _by_id(manifest)["S1"]
-    assert (shot["duration_s"], shot["target_trim_duration_s"]) == (5.0, want)
+    assert (shot["duration_s"], shot["target_trim_duration_s"]) == (10.0, want)
     assert any(w.startswith("BEAT_DURATION_CLAMPED (B1)") for w in manifest["coverage_warnings"])
 
 
@@ -186,6 +187,42 @@ def test_invalid_beat_values_fall_back_to_defaults_and_warn(beat, bad):
     assert shot["duration_s"] in (5.0, 10.0) and 0 < shot["target_trim_duration_s"] <= shot["duration_s"] - 0.5
     warns = [w for w in manifest["coverage_warnings"] if w.startswith("BEAT_DURATION_INVALID (B1)")]
     assert warns and bad in warns[0]
+
+
+def test_every_shot_requests_10s_whatever_the_flag_or_the_beat_kind():
+    """3A: a 5 s request is a 10 s render cut by the Muse agent; every shot asks for 10 s and trims on our side."""
+    beats = _beats() + [_beat(9, framing="Close-Up"), _beat(10, shot_role="reaction"), _beat(11, duration_s=10)]
+    for flag in (False, True):
+        manifest = _compile(beats, long_shots=flag)
+        assert {s["duration_s"] for s in manifest["shots"]} == {10.0}
+        for s in manifest["shots"]:
+            if s["audio_mode"] == "SILENT_ACTION":
+                assert 0 < s["target_trim_duration_s"] <= 9.5 and "exactly 10 seconds" in s["compiled_prompt"]
+                assert "exactly 5 seconds" not in s["compiled_prompt"]
+    # the flag only switches the trim of the silent beats that are not short by design
+    off, on = _durations(_compile(beats)), _durations(_compile(beats, long_shots=True))
+    assert off["S1"] == (10.0, 3.5) and on["S1"] == (10.0, 8.0)
+    for sid in ("S8", "S9", "S10"):                 # insert, close-up, reaction keep the short trim either way
+        assert off[sid] == on[sid] and on[sid][1] <= 4.5
+
+
+def test_silent_clip_plan_always_requests_10s():
+    plan = ScreenplayCompiler.silent_clip_plan
+    for beat in ({}, {"duration_s": 5}, {"duration_s": 10}, {"target_trim_duration_s": 3.0}):
+        for flag in (False, True):
+            for short in (False, True):
+                assert plan(beat, flag, short)[0] == 10.0
+    assert plan({}, False, False)[1] == 3.5 and plan({}, True, False)[1] == 8.0
+    assert plan({"duration_s": 5}, True, False)[1] == 3.5 and plan({"duration_s": 10}, False, True)[1] == 3.5
+
+
+def test_short_use_of_a_10s_take_is_not_rejected_as_too_short_by_qc():
+    """The kept window of a 2.5-4.5 s insert is shorter than the 3.0 s floor of a long clip."""
+    sil = {"audio_mode": "SILENT_ACTION", "duration_s": 10.0}
+    assert FilmQCEngine.min_duration_for_shot({**sil, "target_trim_duration_s": 2.5}) == 2.5
+    for shot in _compile(_beats())["shots"]:
+        if shot["audio_mode"] == "SILENT_ACTION":
+            assert FilmQCEngine.min_duration_for_shot(shot) <= shot["target_trim_duration_s"]
 
 
 # ------------------------------------------------------------------------------------------------ schema bounds
@@ -243,7 +280,9 @@ def test_min_duration_follows_the_trim_target_of_a_long_silent_clip():
     assert m({**sil, "duration_s": 10.0, "target_trim_duration_s": 7.5}) == 4.5
     assert m({**sil, "duration_s": 10.0, "target_trim_duration_s": 8.0}) == 4.8
     assert m({**sil, "duration_s": 10.0, "target_trim_duration_s": 9.5}) == 5.0  # capped
-    assert m({**sil, "duration_s": 10.0, "target_trim_duration_s": 4.0}) == 3.0  # short trim: no raise
+    assert m({**sil, "duration_s": 10.0, "target_trim_duration_s": 4.0}) == 2.5  # short trim of a 10 s take: no raise
+    assert m({**sil, "duration_s": 10.0, "target_trim_duration_s": 3.5}) == 2.5  # 3A: every shot requests 10 s
+    assert m({"audio_mode": "NATIVE_DIALOGUE", "duration_s": 10.0, "target_trim_duration_s": 3.5}) == 3.0
 
 
 def test_min_duration_is_unchanged_for_dialogue_narrated_and_legacy_silent_shots():
@@ -324,4 +363,4 @@ def test_director_pass_fills_stay_short_when_long_shots_is_on():
         tdp._bible(), report["beats"], strict_bible=False, long_shots=True)["shots"]}
     for b in fills:
         s = shots[b["beat_id"]]
-        assert (s["duration_s"], s["target_trim_duration_s"]) == (5.0, b["target_trim_duration_s"]), b["beat_id"]
+        assert (s["duration_s"], s["target_trim_duration_s"]) == (10.0, b["target_trim_duration_s"]), b["beat_id"]

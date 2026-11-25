@@ -132,7 +132,8 @@ def test_screenplay_compiler_catches_duplicate_anchor_and_preserves_fields(tmp_p
     manifest_native = ScreenplayCompiler.compile_shots(good_bible, beats, audio_mode="native_drama", anchors_dir=anchors)
     s1, s2 = manifest_native["shots"]
     assert "corrugated steel jetbridge tunnel at dawn" in s1["compiled_prompt"]
-    assert s1["duration_s"] == 5.0
+    assert s1["duration_s"] == 10.0   # Muse renders 10 s; the 3.5 s use is the trim
+    assert s1["target_trim_duration_s"] == 3.5
     assert s1["scene_card_overlay"] == "JETBRIDGE B14"
     assert "Lips remain completely closed" in s1["compiled_prompt"]
 

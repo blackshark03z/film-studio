@@ -148,17 +148,23 @@ class ScreenplayCompiler:
     SHORT_LINE_MAX_WORDS = 3
     SHORT_LINE_WINDOW_S = 8.0
 
-    # Silent / action clip lengths. Muse generates 5 s or 10 s clips. Default (legacy): 5 s clip, 3.5 s trim.
-    # `long_shots` (world_rules.long_shots in the story bible, or the compile_shots argument): 10 s clip, 8 s trim
-    # (7-9 s window). A beat can override with `duration_s` (5 or 10) and `target_trim_duration_s`.
+    # Silent / action clip lengths. Muse renders every shot natively at 10 s (Owner 2026-11-25); a 5 s request is a
+    # 10 s render cut down by the Muse agent, so every shot REQUESTS 10 s and we choose the used window by trim.
+    # Short uses (inserts, reactions, cutaways, close-ups, a beat with `duration_s: 5`, and every silent beat while
+    # `long_shots` is off) keep a 2.5-4.5 s trim (default 3.5) taken from the 10 s take; `long_shots`
+    # (world_rules.long_shots in the story bible, or the compile_shots argument) only switches the other silent beats to
+    # the long 8 s trim (7-9 s window). A beat can set `duration_s` (5 = short use, 10 = long use) and
+    # `target_trim_duration_s`.
     SHOT_DURATIONS_S = (5.0, 10.0)
+    REQUEST_DURATION_S = 10.0         # clip length requested from Muse for every shot
     BEAT_TRIM_MIN_S = 2.5
     BEAT_TRIM_MAX_S = 9.5
     BEAT_TRIM_TAIL_S = 0.5            # trim must be <= duration_s - 0.5
     SHORT_SILENT_TRIM_S = 3.5
+    SHORT_USE_CLIP_S = 5.0            # authored short use: trim bound is this clip length - 0.5 (4.5 s)
     LONG_SILENT_DURATION_S = 10.0
     LONG_SILENT_TRIM_S = 8.0
-    LONG_TRIM_OVERRIDE_MIN_S = 6.5    # long_shots default clip: a beat trim below this is a legacy 2-5 s trim, not an override
+    LONG_TRIM_OVERRIDE_MIN_S = 6.5    # long_shots default: a beat trim below this is a legacy 2-5 s trim, not an override
 
     @classmethod
     def beat_duration_issues(cls, beat: Dict[str, Any]) -> List[str]:
@@ -188,14 +194,20 @@ class ScreenplayCompiler:
 
     @classmethod
     def silent_clip_plan(cls, beat: Dict[str, Any], long_shots: bool, short_only: bool) -> Tuple[float, float]:
-        """(clip duration, trim) of a silent/action beat.
+        """(requested clip duration, trim) of a silent/action beat. The clip is always 10 s (see REQUEST_DURATION_S)."""
+        duration, trim, _short_use = cls._silent_clip_plan(beat, long_shots, short_only)
+        return duration, trim
 
-        Duration: valid beat `duration_s` > `long_shots` default (10 s) > legacy 5 s. `short_only` (staged cutaways,
-        inserts, source actions) never takes the long default. To keep one shot short under `long_shots`, set
-        `duration_s: 5` on the beat: preproduction chunkers emitted a 2-5 s `target_trim_duration_s` on every silent beat,
-        so a bare short trim is read as that legacy default and replaced by the long trim.
-        Trim: valid beat override (legacy 0 < trim <= 5 for a 5 s clip; for a 10 s clip 2.5-9.5 and <= duration - 0.5,
-        and, when 10 s only came from the `long_shots` default, >= 6.5), else 3.5 for a 5 s clip and 8.0 for a 10 s clip."""
+    @classmethod
+    def _silent_clip_plan(cls, beat: Dict[str, Any], long_shots: bool, short_only: bool) -> Tuple[float, float, bool]:
+        """(clip duration, trim, short_use) of a silent/action beat.
+
+        Duration: always 10 s. Short use (`short_only` = staged cutaways, inserts, reactions, close-ups, source actions;
+        or a valid beat `duration_s: 5`; or no `long_shots` flag and no authored duration) takes a short trim from the
+        10 s take: a valid beat override (legacy 0 < trim <= 5; with an authored `duration_s` <= 4.5), else 3.5.
+        Long use (`duration_s: 10` or the `long_shots` default): a beat trim of 2.5-9.5 and <= duration - 0.5 (and, when
+        it only comes from the `long_shots` default, >= 6.5 because chunkers emitted a 2-5 s trim on every silent beat),
+        else 8.0."""
         dur_raw = beat.get("duration_s")
         explicit_dur = (
             float(dur_raw) if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool)
@@ -205,25 +217,19 @@ class ScreenplayCompiler:
             trim_raw = float(beat["target_trim_duration_s"]) if beat.get("target_trim_duration_s") is not None else None
         except (TypeError, ValueError):
             trim_raw = None
-        if short_only:
-            # inserts, reactions, close-ups, cutaways: short wins over a (chunker-emitted) duration_s of 10; an explicit
-            # duration keeps its trim bound (<= clip - 0.5), so a clamped 10 s beat gets a trim <= 4.5 or the 3.5 default
-            duration = 5.0
-        elif explicit_dur is not None:
-            duration = explicit_dur
-        elif long_shots:
-            duration = cls.LONG_SILENT_DURATION_S
-        else:
-            duration = 5.0
-        if duration <= 5.0:
+        duration = cls.REQUEST_DURATION_S
+        # `short_only` wins over a (chunker-emitted) duration_s of 10; an explicit duration keeps its trim bound
+        # (<= short clip - 0.5), so a clamped 10 s beat gets a trim <= 4.5 or the 3.5 default
+        short_use = short_only or explicit_dur == cls.SHORT_USE_CLIP_S or (explicit_dur is None and not long_shots)
+        if short_use:
             # legacy beats (no duration_s): any 0 < trim <= 5; an authored duration_s also leaves the 0.5 s tail
-            limit = duration - cls.BEAT_TRIM_TAIL_S if explicit_dur is not None else duration
+            limit = cls.SHORT_USE_CLIP_S - cls.BEAT_TRIM_TAIL_S if explicit_dur is not None else cls.SHORT_USE_CLIP_S
             trim = trim_raw if trim_raw is not None and 0.0 < trim_raw <= limit else cls.SHORT_SILENT_TRIM_S
         else:
             lo = cls.BEAT_TRIM_MIN_S if explicit_dur is not None else cls.LONG_TRIM_OVERRIDE_MIN_S
             ok = trim_raw is not None and lo <= trim_raw <= min(cls.BEAT_TRIM_MAX_S, duration - cls.BEAT_TRIM_TAIL_S)
             trim = trim_raw if ok else cls.LONG_SILENT_TRIM_S
-        return duration, trim
+        return duration, trim, short_use
 
     @classmethod
     def short_line_window_warning(cls, shot: Dict[str, Any]) -> Optional[str]:
@@ -636,6 +642,7 @@ class ScreenplayCompiler:
         )
 
         shots: List[Dict[str, Any]] = []
+        short_use_shot_ids: set = set()   # silent shots that use a short trim from the 10 s take
         prev_chapter = None
         prev_location = None
         carried_props = kf_staging.CarriedProps(props_ledger, beats)  # D2: props that already left the scene
@@ -859,10 +866,10 @@ class ScreenplayCompiler:
                     shot_audio_mode = "HYBRID_VO"
                     voiceover_text = narration
                 else:
-                    # native_drama: legacy 5 s clip -> 3.5 s trim; `long_shots` = 10 s clip -> 8 s trim (silent_clip_plan).
-                    # Staged cutaways, inserts, reactions, close-ups and source actions are short by design and never take
-                    # the long default.
-                    shot_duration_s, target_trim_s = cls.silent_clip_plan(
+                    # native_drama: every shot requests a 10 s clip (silent_clip_plan); short uses keep a 3.5 s trim
+                    # (2.5-4.5), `long_shots` silent beats an 8 s trim. Staged cutaways, inserts, reactions, close-ups and
+                    # source actions are short by design and never take the long trim.
+                    shot_duration_s, target_trim_s, short_use = cls._silent_clip_plan(
                         b, long_shots,
                         short_only=bool(
                             cutaway_type or state_insert or source_action or listener_reaction
@@ -871,6 +878,8 @@ class ScreenplayCompiler:
                             or kf_staging.framing_tier(b.get("framing")) == "close"
                         ),
                     )
+                    if short_use:
+                        short_use_shot_ids.add(shot_id)
                     if source_action:
                         target_trim_s = shot_duration_s
                     shot_audio_mode = "SILENT_ACTION"
@@ -1162,10 +1171,10 @@ class ScreenplayCompiler:
         by_shot = {s["shot_id"]: s for s in shots}
         coverage_warnings.extend(
             f"BEAT_DURATION_CLAMPED ({b.get('beat_id') or b['shot_id']}): duration_s 10 on an insert, reaction, cutaway "
-            f"or close-up beat is a 5 s clip (trim <= 4.5, else 3.5)"
+            f"or close-up beat is a short use of the 10 s clip (trim <= 4.5, else 3.5)"
             for b in authored_beats
             if isinstance(b, dict) and b.get("shot_id") in by_shot and b.get("duration_s") == 10
-            and by_shot[b["shot_id"]].get("duration_s") == 5.0 and by_shot[b["shot_id"]].get("audio_mode") == "SILENT_ACTION"
+            and b["shot_id"] in short_use_shot_ids and by_shot[b["shot_id"]].get("audio_mode") == "SILENT_ACTION"
         )
         manifest = {
             "project_title": bible.get("project_title", "AI Film Project"),
