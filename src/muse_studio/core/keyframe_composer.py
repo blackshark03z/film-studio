@@ -21,6 +21,7 @@ _DIM_LIGHT_RE = re.compile(
 
 try:
     from . import exposure as exposure_mod
+    from . import ref_pack
     from .batch_packager import BatchPackager, KeyframeItem
     from .staging import require_current_staging
     from .film_ledger_lock import write_design_bytes
@@ -33,6 +34,7 @@ try:
     )
 except ImportError:
     from core import exposure as exposure_mod
+    from core import ref_pack
     from core.batch_packager import BatchPackager, KeyframeItem
     from core.staging import require_current_staging
     from core.film_ledger_lock import write_design_bytes
@@ -51,6 +53,7 @@ logger = logging.getLogger(__name__)
 # generator constraint, so a third present character is dropped from the still, never silently.
 MAX_STILL_CHARACTERS = 2
 REF_CHARACTER_DROPPED = "REF_CHARACTER_DROPPED"
+REF_PACK_INCOMPLETE = "REF_PACK_INCOMPLETE"  # ref_pack_v2 only: wanted pack files not drawn yet (a warning, never a block)
 
 
 def dropped_still_characters(chars_present: List[str]) -> Tuple[List[str], List[str]]:
@@ -96,10 +99,44 @@ class KeyframeComposer:
                     continue
                 yield char, angle, anchor, target, prompt
 
+    @staticmethod
+    def _pack_ok(path: Path) -> bool:
+        """A reference-pack file that can be used as a source (same size floor as plates and anchors)."""
+        path = Path(path)
+        return path.is_file() and path.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES
+
+    @staticmethod
+    def ref_pack_on(bible: Dict[str, Any]) -> bool:
+        return ref_pack.enabled(bible)
+
+    @classmethod
+    def write_ref_pack_manifest(cls, project: Path, bible: Dict[str, Any], manifest: Dict[str, Any]) -> Optional[Path]:
+        """ref_pack_manifest.json (tier + reason per character / location); nothing is written with the flag OFF."""
+        resolve, match = cls._pack_callables()
+        return ref_pack.write_manifest(project, bible, manifest, resolve=resolve, match=match)
+
+    @staticmethod
+    def _pack_callables():
+        """The compiler's own wardrobe and state-window resolvers, handed to ref_pack (lazy: heavy import)."""
+        from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+        return ScreenplayCompiler._resolve_chapter_wardrobe, ScreenplayCompiler._match_window_key
+
     @classmethod
     def plan_missing_character_turnarounds(
-        cls, bible: Dict[str, Any], anchors_dir: Path
+        cls, bible: Dict[str, Any], anchors_dir: Path, *, manifest: Optional[Dict[str, Any]] = None
     ) -> List[KeyframeItem]:
+        if ref_pack.enabled(bible):
+            resolve, _ = cls._pack_callables()
+            packed: Dict[str, KeyframeItem] = {}
+            for _, _, refs, target, prompt in ref_pack.character_slots(
+                bible, Path(anchors_dir), manifest, ok=cls._pack_ok, resolve=resolve
+            ):
+                if target.stem in packed or (target.is_file() and cls.verify_keyframe_image(target)[0]):
+                    continue
+                packed[target.stem] = KeyframeItem(
+                    kf_id=target.stem, prompt=prompt, reference_images=list(refs), aspect_ratio="16:9", output_format="png",
+                )
+            return list(packed.values())
         items = {}
         for _, _, anchor, target, prompt in cls._turnaround_slots(bible, Path(anchors_dir)):
             if target.stem in items or (target.is_file() and cls.verify_keyframe_image(target)[0]):
@@ -149,12 +186,25 @@ class KeyframeComposer:
             report["turnarounds_generated"].append(str(target))
 
         changed = False
-        for char, angle, _, target, _ in cls._turnaround_slots(bible, anchors_dir):
-            if target.is_file() and cls.verify_keyframe_image(target)[0]:
-                if not isinstance(char.get("turnaround_images"), dict):
-                    char["turnaround_images"] = {}
-                char["turnaround_images"][angle] = target.name
-                changed = True
+        if ref_pack.enabled(bible):
+            # v2: map every pack file on disk (views, legacy keys, wd_* by glob; needs no manifest)
+            def _usable(p: Path) -> bool:
+                return p.is_file() and cls.verify_keyframe_image(p)[0]
+
+            for char in bible.get("characters", []):
+                found = ref_pack.character_sync_keys(char, anchors_dir, ok=_usable)
+                current = char.get("turnaround_images") if isinstance(char.get("turnaround_images"), dict) else {}
+                merged = {**current, **found}
+                if found and merged != current:
+                    char["turnaround_images"] = merged
+                    changed = True
+        else:
+            for char, angle, _, target, _ in cls._turnaround_slots(bible, anchors_dir):
+                if target.is_file() and cls.verify_keyframe_image(target)[0]:
+                    if not isinstance(char.get("turnaround_images"), dict):
+                        char["turnaround_images"] = {}
+                    char["turnaround_images"][angle] = target.name
+                    changed = True
         if changed:
             _write_json_atomic(bible_path, bible)
 
@@ -283,7 +333,9 @@ class KeyframeComposer:
     def plan_missing_location_plates(
         cls,
         bible: Dict[str, Any],
-        setups_dir: Path
+        setups_dir: Path,
+        *,
+        manifest: Optional[Dict[str, Any]] = None,
     ) -> List[KeyframeItem]:
         """Lập danh sách Master Location Plates 16:9 trống không người (`<loc_id>__master_plate.png`) còn thiếu."""
         setups_dir = Path(setups_dir)
@@ -326,6 +378,17 @@ class KeyframeComposer:
                     output_format="png",
                 )
             )
+        if ref_pack.enabled(bible):
+            # v2: reverse/detail angles (need the master first) and key-prop sheets, in the same design group
+            _, match = cls._pack_callables()
+            extra = list(ref_pack.location_slots(bible, setups_dir, manifest, ok=cls._pack_ok, match=match))
+            extra += list(ref_pack.prop_slots(bible, setups_dir, manifest, match))
+            for kf_id, target, refs, prompt in extra:
+                if cls._pack_ok(target) or any(i.kf_id == kf_id for i in items):
+                    continue
+                items.append(KeyframeItem(
+                    kf_id=kf_id, prompt=prompt, reference_images=list(refs), aspect_ratio="16:9", output_format="png",
+                ))
         return items
 
     @staticmethod
@@ -396,6 +459,23 @@ class KeyframeComposer:
         planned: Dict[str, KeyframeItem] = {}
         plan_warnings: List[Dict[str, Any]] = []
         cls.last_plan_warnings = plan_warnings
+        pack_on = ref_pack.enabled(bible)
+        pack_resolve, pack_match = cls._pack_callables() if pack_on else (None, None)
+
+        def _note_dropped(shot: Dict[str, Any], kf_key: str, kept_ids: List[str], dropped_ids: List[str]) -> None:
+            if not dropped_ids:
+                return
+            warning = {
+                "code": REF_CHARACTER_DROPPED,
+                "shot_id": shot.get("shot_id"),
+                "kf_id": kf_key,
+                "kept": kept_ids,
+                "dropped": dropped_ids,
+                "limit": MAX_STILL_CHARACTERS,
+            }
+            plan_warnings.append(warning)
+            logger.warning("%s %s", REF_CHARACTER_DROPPED, json.dumps(warning, ensure_ascii=False))
+
         for shot in manifest.get("shots", []):
             kf_key = shot.get("keyframe_key")
             if not kf_key:
@@ -434,23 +514,35 @@ class KeyframeComposer:
             empty_scene = not chars_present and not primary_cid and not state_insert and not is_prop_insert
             hand_appearance_ref = None
             refs: List[Path] = []
-            if is_prop_insert and not state_insert:
+            packed: List[ref_pack.Ref] = []
+            if pack_on:
+                kept_ids, dropped_ids = dropped_still_characters(chars_present)
+                if not (is_prop_insert or state_insert):
+                    _note_dropped(shot, kf_key, kept_ids, dropped_ids)
+                placement: Dict[str, str] = {}
+                if len(kept_ids) >= 2:
+                    pair_ = [(cid, char_map.get(cid, {})) for cid in kept_ids]
+                    left_, right_ = pair_ if pair_placement(pair_[0][1], pair_[1][1])[0] is pair_[0][1] else pair_[::-1]
+                    placement = {left_[0]: "screen-left", right_[0]: "screen-right"}
+                if is_prop_insert or state_insert:
+                    pack_ids = [primary_cid] if primary_cid else []
+                else:
+                    pack_ids = kept_ids or ([primary_cid] if primary_cid and not empty_scene else [])
+                packed = ref_pack.select_refs(
+                    bible, shot, anchors_dir, setups_dir, ok=cls._pack_ok, resolve=pack_resolve, match=pack_match,
+                    placement=placement, char_ids=pack_ids, prop_insert=is_prop_insert and not state_insert,
+                    state_insert=state_insert, empty_scene=empty_scene,
+                )
+                refs = [r.path for r in packed]
+                if is_prop_insert and not state_insert and packed and packed[0].kind in ("character", "wardrobe"):
+                    hand_appearance_ref = packed[0].path
+            elif is_prop_insert and not state_insert:
                 hand_appearance_ref = cls._resolve_character_ref(primary_char, "", anchors_dir)
                 if hand_appearance_ref:
                     refs.append(hand_appearance_ref)
             else:
                 kept_ids, dropped_ids = dropped_still_characters(chars_present)
-                if dropped_ids:
-                    warning = {
-                        "code": REF_CHARACTER_DROPPED,
-                        "shot_id": shot.get("shot_id"),
-                        "kf_id": kf_key,
-                        "kept": kept_ids,
-                        "dropped": dropped_ids,
-                        "limit": MAX_STILL_CHARACTERS,
-                    }
-                    plan_warnings.append(warning)
-                    logger.warning("%s %s", REF_CHARACTER_DROPPED, json.dumps(warning, ensure_ascii=False))
+                _note_dropped(shot, kf_key, kept_ids, dropped_ids)
                 for cid in kept_ids:
                     c_info = char_map.get(cid)
                     cp = cls._resolve_character_ref(c_info, framing, anchors_dir)
@@ -461,7 +553,7 @@ class KeyframeComposer:
                     if cp:
                         refs.append(cp)
 
-            if loc_id:
+            if loc_id and not pack_on:
                 plate_path = setups_dir / f"{loc_id}__master_plate.png"
                 if plate_path.exists() and plate_path.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
                     if plate_path not in refs:
@@ -559,8 +651,9 @@ class KeyframeComposer:
             kf_cinema_str = " ".join(kf_cinema_notes)
             anatomy_note = "" if (state_insert or empty_scene) else "Five distinct fingers on visible hands, no extra fingers. "
 
+            ref_label = ref_pack.label_sentence(packed) if pack_on else ""
             prompt = (
-                f"16:9 widescreen cinematic film still, {framing}, {visual_style}. {kf_cinema_str} "
+                f"16:9 widescreen cinematic film still, {framing}, {visual_style}. {kf_cinema_str} {ref_label} "
                 f"Setting: {loc_desc}. {set_str} "
                 f"{subject_desc} "
                 f"{scene_context} "
@@ -576,6 +669,12 @@ class KeyframeComposer:
                 aspect_ratio="16:9",
                 output_format="png",
             )
+
+        if pack_on:
+            lacking = ref_pack.missing_pack(
+                bible, manifest, anchors_dir, setups_dir, ok=cls._pack_ok, resolve=pack_resolve, match=pack_match)
+            if lacking:
+                plan_warnings.append({"code": REF_PACK_INCOMPLETE, "count": len(lacking), "missing": lacking[:40]})
 
         if existing_index:
             kf_index_path.write_text(json.dumps(existing_index, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -725,48 +824,56 @@ class KeyframeComposer:
                     else:
                         report["rejected"].append({"id": kf_id, "errors": errs})
 
-        # 1.5. Sinh Master Location Plates còn thiếu (nếu bật include_setups hoặc bible.generate_location_plates)
-        should_gen_setups = bool(include_setups) or bool(bible.get("generate_location_plates"))
-        if should_gen_setups:
-            missing_plates = cls.plan_missing_location_plates(bible, dirs["setups"])
-            if missing_plates:
-                for b_idx in range(0, len(missing_plates), 4):
-                    chunk = missing_plates[b_idx : b_idx + 4]
-                    batch_id = f"KF_SETUP_{(b_idx // 4) + 1:02d}_{run_token}"
-                    res = await cls._dispatch_kf_batch_with_failover(
+        # v2 pack: later slots draw from earlier ones (anchor -> front_neutral -> views, master -> reverse/detail), so the
+        # setup + turnaround planners repeat (bounded) until nothing new is drawn. One round when the flag is off.
+        pack_rounds = 3 if ref_pack.enabled(bible) else 1
+        for pack_round in range(pack_rounds):
+            round_token = run_token if pack_round == 0 else f"{run_token}r{pack_round}"
+            drawn_before = len(report["setups_generated"]) + len(report["turnarounds_generated"])
+            # 1.5. Sinh Master Location Plates còn thiếu (nếu bật include_setups hoặc bible.generate_location_plates)
+            should_gen_setups = bool(include_setups) or bool(bible.get("generate_location_plates"))
+            if should_gen_setups:
+                missing_plates = cls.plan_missing_location_plates(bible, dirs["setups"], manifest=manifest)
+                if missing_plates:
+                    for b_idx in range(0, len(missing_plates), 4):
+                        chunk = missing_plates[b_idx : b_idx + 4]
+                        batch_id = f"KF_SETUP_{(b_idx // 4) + 1:02d}_{round_token}"
+                        res = await cls._dispatch_kf_batch_with_failover(
+                            client=client,
+                            account_ids=account_ids,
+                            start_offset=b_idx // 4,
+                            chunk=chunk,
+                            batch_id=batch_id,
+                            out_dir=dirs["setups"] / "_batches" / batch_id,
+                            simulate=simulate,
+                        )
+                        for kf_id, kinfo in res.get("keyframes", {}).items():
+                            src_p = Path(kinfo["path"])
+                            ok, errs, _ = cls.verify_keyframe_image(src_p)
+                            if ok:
+                                dest_p = dirs["setups"] / f"{kf_id}.png"
+                                write_design_bytes(project_dir, dest_p, src_p.read_bytes())
+                                report["setups_generated"].append(str(dest_p))
+                            else:
+                                report["rejected"].append({"id": kf_id, "errors": errs})
+
+            if include_turnarounds:
+                turnarounds = cls.plan_missing_character_turnarounds(bible, dirs["anchors"], manifest=manifest)
+                results = []
+                for offset in range(0, len(turnarounds), 4):
+                    batch_id = f"KF_TURN_{offset // 4 + 1:02d}_{round_token}"
+                    results.append(await cls._dispatch_kf_batch_with_failover(
                         client=client,
                         account_ids=account_ids,
-                        start_offset=b_idx // 4,
-                        chunk=chunk,
+                        start_offset=offset // 4,
+                        chunk=turnarounds[offset : offset + 4],
                         batch_id=batch_id,
-                        out_dir=dirs["setups"] / "_batches" / batch_id,
+                        out_dir=dirs["anchors"] / "_batches" / batch_id,
                         simulate=simulate,
-                    )
-                    for kf_id, kinfo in res.get("keyframes", {}).items():
-                        src_p = Path(kinfo["path"])
-                        ok, errs, _ = cls.verify_keyframe_image(src_p)
-                        if ok:
-                            dest_p = dirs["setups"] / f"{kf_id}.png"
-                            write_design_bytes(project_dir, dest_p, src_p.read_bytes())
-                            report["setups_generated"].append(str(dest_p))
-                        else:
-                            report["rejected"].append({"id": kf_id, "errors": errs})
-
-        if include_turnarounds:
-            turnarounds = cls.plan_missing_character_turnarounds(bible, dirs["anchors"])
-            results = []
-            for offset in range(0, len(turnarounds), 4):
-                batch_id = f"KF_TURN_{offset // 4 + 1:02d}_{run_token}"
-                results.append(await cls._dispatch_kf_batch_with_failover(
-                    client=client,
-                    account_ids=account_ids,
-                    start_offset=offset // 4,
-                    chunk=turnarounds[offset : offset + 4],
-                    batch_id=batch_id,
-                    out_dir=dirs["anchors"] / "_batches" / batch_id,
-                    simulate=simulate,
-                ))
-            cls.save_character_turnarounds(bible_path, bible, dirs["anchors"], turnarounds, results, report)
+                    ))
+                cls.save_character_turnarounds(bible_path, bible, dirs["anchors"], turnarounds, results, report)
+            if len(report["setups_generated"]) + len(report["turnarounds_generated"]) == drawn_before:
+                break
 
         # 2. Sinh Scene Keyframes còn thiếu (tự động gắn master_plate vào reference_images nếu có)
         missing_kfs = cls.plan_missing_scene_keyframes(bible, manifest, project_dir)

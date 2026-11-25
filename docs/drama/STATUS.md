@@ -1,3 +1,80 @@
+# 2026-11-25 evening (latest) — speed + gap WPs running in parallel (Owner: speed up, parallel, find/fix gaps + bottlenecks)
+- Bottlenecks (farmer25 redo): lane overhead (Muse renders ~1-1.5 h of 6.7 h; intake 10-30 min/wave), ~5 h agent idle
+  between runs, video gate pass 23 %. Craft gaps R1-R4 in docs/muse/CRAFT_GAP_BACKLOG.md (6c627df1).
+- Running: gpt1min (Codex CLI image_gen stills + Muse video, 1-min film, adds char_refs A/B); WP-S1 lane throughput
+  (Opus: wall breakdown, wave-scoped intake, autopilot); WP-S2 reference pack v2 (Sonnet, flag ref_pack_v2 OFF);
+  take judge R3 (Codex task, worktree D:/film-work/_wt_takejudge, branch codex/take-judge, advisory only).
+- Briefs + shared invariants: D:/film-work/_codex/wp_speed_common.md, wp_s1_lane_throughput.md, wp_s2_ref_pack.md,
+  task_take_judge.md, brief_gpt1min.md; side gaps go to D:/film-work/_codex/GAPS_FOUND.md.
+- Take judge merged to main (7ec2e123; Codex MERGE, 1 Medium: parser ignores text outside the JSON fence; 52 tests
+  pass). External review adopted 2026-11-25: S2 tiers refs by shot count (>=6 full, 3-5 front+3/4, <=2 anchor; reverse
+  plate only for two-way exchanges); S3 chains from the kept trim-out frame, max_chain_depth 2; S1 autopilot frees
+  registered intermediates, auto-reconciles AMBIGUOUS, audits upload settle + T0 size; new WP-S4 windowed take
+  selection (measure first on farmer25 face REJECTs; brief D:/film-work/_codex/wp_s4_take_window.md); L/J split for risky
+  lines logged in GAPS_FOUND. Flow path unaffected: Flow + broker tests 489 passed, 1 skipped on main. R2 started as WP-S3 (Opus, worktree, flag take_chaining_v1 OFF; brief
+  D:/film-work/_codex/wp_s3_chaining.md; exposes chain_dependencies() for S1, touches no S1/S2 files).
+  Runtime -14 pruned (D: 7.4 GB). 3C probe resumed now on tag -15 (Owner: coordinator running = account switched,
+  never wait for a usage reset; run at full capacity).
+  Next: review each branch diff + tests, Codex review, merge set, merge.
+- 17:20 update. Take judge v2 on main (15133d76, 53 tests pass). Calibration on 8 farmer25 takes
+  (D:/film-work/_codex/tj_calib/CALIBRATION.md) agreed 4/8 with v1. v2 adds these rules: off-screen listener ok,
+  wider framing ok, burned-in text <=2, posed acting <=2, identity left to the face gate.
+  WP-S4 merged (f56e7f3b) and stopped after Part 1. The windowed face gate recovers only 2/59 farmer25 REJECTs; the
+  non-dialogue REJECTs are 5 s clips. Re-measure once 10 s short_use requests land. The cheapest change is dropping
+  the tail after trim-out from the median (gap b); it is held because S2 owns face_identity.py.
+  Waiting on: S1 (Codex pre-review 2), S2 (suite + Codex diff review), S3 (Codex diff review), gpt1min (lane running),
+  3C probe (wave 2 BUDGET_EXCEEDED being handled). D: 6.5 GB.
+- 17:40 3C probe done: projects/probe_3c/_review/P3C_REPORT.md. 10 of 10 slots SPENT, 27 min lane wall, about 1.4 min
+  Muse time per slot when batched, intake 1.7-5.3 min per wave. Coordinator decisions:
+  - beat_merge_v2 silent chains: OFF. The 3-chains C1 and C2 fail the face gate, the camera is not locked and roles
+    swap. The 2-chain C5 is UNVERIFIED.
+  - Business-before-line: OFF (C3, C4 and C6 fail).
+  - Six-part prompt: not adopted (D6 WER 50 % vs control).
+  - Dialogue budget stays at 20 words per 10 s clip, unchanged. 18 words PASS; 24 words PASS on n=1, but lip-sync is
+    unreadable because the face is small; 30 words FAIL with a hard re-frame. So 24 stays UNVERIFIED.
+  - Binding ASR: QC Whisper.
+  - S3 builds chaining option A only (trim-out frame as a still ref). Muse continue-from-clip is UNVERIFIED because the
+    lane has no text ask.
+  - Lane defects sent to S1 (autopilot): the budget double-counts a registered take (cap workaround: probe_3c cap 15),
+    and a stale quota probe gives NO_ACCOUNT_LEASE.
+  - T2V-without-first-frame and the vosk-in-venv gap are logged in GAPS_FOUND.
+- 18:00 merges.
+  - WP-S2 merged (05b75016). ref_pack_v2 stays OFF; flag-off is byte-identical (golden). Codex found no High. farmer25
+    would draw 130 -> 108 new stills.
+  - gpt1min merged (5f7081c9): tools/codex_stills.py, 26 tests.
+- 1-min film farmer_gpt1min (projects/farmer_gpt1min/_review/GPT1MIN_REPORT.md).
+  - Master: 70.7 s, 15/15 shots, Owner not yet reviewed.
+  - Speed: 74.6 wall min per film minute (two video re-sends; ~45 estimated on a clean route).
+  - Multi-ref still arm B holds two-shot faces better (SA22 .375 -> .672) at ~19 s more per still.
+- Sent to S1:
+  - Muse receipt schema drift (no slot_id), which made a whole batch AMBIGUOUS. Job dbe4532e8bf4 is held and
+    acc_aecf92e2 is in CUSTODY_HELD; S1 fixes the matching and reconciles it.
+  - Budget double count, now confirmed twice.
+  - Cap refusal should fail fast.
+- Sent to S2 as WP-S2b (identity gate gaps that forced manual overrides):
+  - back-to-camera opening_state;
+  - COUNT_DUPLICATE on extras;
+  - second-character-led shots get no identity check;
+  - `profile` ref key.
+- 18:40 WP-S3 merged (44a65832): take_chaining_v1, default OFF, option A only.
+  - Option A: the previous accepted take's trim-out frame is used as a still ref, max depth 2.
+  - Codex rounds 1-4 BLOCKed and every High was fixed; round 5 found no High.
+  - farmer25 dry run: 36 pairs CHAIN.
+  - Open risk: the QC write in cli.py holds no film lock (GAPS_FOUND).
+  - Not yet wired into the S1 autopilot (S1 consumes chain_dependencies later).
+- S1 fixes on its branch:
+  - 70fe8eb5: the budget double count.
+  - 1b6ddbe2: receipt drift. Held job dbe4532e8bf4 reconciled, 5 takes registered, acc_aecf92e2 ACTIVE again.
+  - S1 interim Codex review is running; the coordinator merges that point before the next real run.
+- S2b (identity gate gaps): tests written, Codex running.
+- 19:30 S1 interim merged (9af06e82, through 465048c2). Codex interim2 APPROVED. 546 tests pass on main.
+  - Fixes: budget double count, receipt drift, cap fail-fast, reclassify citation.
+  - Wave-scoped intake (opt-in: --qc-scope wave).
+  - The `lane autopilot` command is on main but has open Highs F1-F3: DO NOT RUN until the final S1 merge.
+  - Open Mediums R2a/R2b/R3a are fixed in the autopilot round.
+  - S1 continues with the autopilot fixes, then wires take_chaining.chain_dependencies().
+  - S2b: Codex round 3 no High (3 P2 logged); commit after the full suite.
+
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the

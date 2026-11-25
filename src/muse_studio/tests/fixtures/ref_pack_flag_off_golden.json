@@ -1,0 +1,355 @@
+{
+ "bare": {
+  "plates": [
+   {
+    "kf_id": "LOC_ARENA__master_plate",
+    "prompt": "16:9 widescreen architectural master location plate, empty set with zero people, no characters in frame, illustrated storybook style. Setting (Arena): a converted barn arena. Set layout lock: a blue mat in the centre; bleachers on the left. Lighting: hard white rig light. Establishing architectural perspective, consistent room geometry, natural depth and textures. Strictly NO people, NO silhouettes, NO text, NO labels, NO subtitles, NO watermarks, NO logos.",
+    "refs": []
+   },
+   {
+    "kf_id": "LOC_SHED__master_plate",
+    "prompt": "16:9 widescreen architectural master location plate, empty set with zero people, no characters in frame, illustrated storybook style. Setting (Shed): a dusty tool shed. Establishing architectural perspective, consistent room geometry, natural depth and textures. Strictly NO people, NO silhouettes, NO text, NO labels, NO subtitles, NO watermarks, NO logos.",
+    "refs": []
+   }
+  ],
+  "scene_warnings": [],
+  "scenes": [
+   {
+    "kf_id": "KEY_S1",
+    "prompt": "16:9 widescreen cinematic film still, Medium Close-up, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Single character matching the reference image exactly: a broad man of 42. Current scene wardrobe: a faded flannel shirt and jeans. This replaces any clothing described above.. Pose & gaze: looking screen-left, eyes open, mouth closed, natural expressive composure. Scene context: action of S1 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S2",
+    "prompt": "16:9 widescreen cinematic film still, Medium Close-up over-the-shoulder, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Two characters in frame facing each other across the space: Screen-left: a lean man of 30. Current scene wardrobe: a black gi. This replaces any clothing described above. (looking screen-right). Screen-right: a broad man of 42. Current scene wardrobe: a faded flannel shirt and jeans. This replaces any clothing described above. (looking screen-left). Scene context: action of S2 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/anchors/CHAR_BRYCE.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S3",
+    "prompt": "16:9 widescreen cinematic film still, Wide Shot, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Two characters in frame facing each other across the space: Screen-left: a lean man of 30 (looking screen-right). Screen-right: a broad man of 42. Current scene wardrobe: a charcoal suit with a loosened tie. This replaces any clothing described above. (looking screen-left). Scene context: action of S3 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/anchors/CHAR_BRYCE.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S4",
+    "prompt": "16:9 widescreen cinematic film still, Close-up, illustrated storybook style. Setting: a dusty tool shed. Single character matching the reference image exactly: a girl of 9. Pose & gaze: looking screen-right, eyes open, mouth closed, natural expressive composure. Scene context: action of S4 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_CLEO.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S5",
+    "prompt": "16:9 widescreen cinematic film still, Profile Close-up, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Single character matching the reference image exactly: a broad man of 42. Current scene wardrobe: a charcoal suit with a loosened tie. This replaces any clothing described above.. Pose & gaze: looking screen-left, eyes open, mouth closed, natural expressive composure. Scene context: action of S5 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S6",
+    "prompt": "16:9 widescreen cinematic film still, Medium Shot, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Single character matching the reference image exactly: a broad man of 42. Current scene wardrobe: a charcoal suit with a loosened tie. This replaces any clothing described above.. Pose & gaze: looking at the camera, eyes open, mouth closed, natural expressive composure. Scene context: action of S6 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S7",
+    "prompt": "16:9 widescreen cinematic film still, Extreme Close-up, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Table-level macro of only the prop, a single hand and its sleeve. All faces stay out of frame. Use Image 1 only to match the hand's skin tone and the sleeve. Match only the hand's skin tone and the sleeve from this cast description: a broad man of 42. Current scene wardrobe: a faded flannel shirt and jeans. This replaces any clothing described above. The towel lies flat. Opening frame, before any contact. The prop lies flat and fully visible on the tabletop. The fingertips hover at least 5 cm above it. Show a clear, unbroken air gap between every fingertip and the prop, visible from the side. The hand touches neither the prop nor the table. Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S8",
+    "prompt": "16:9 widescreen cinematic film still, Wide Establishing Shot, illustrated storybook style. Setting: a dusty tool shed. An empty scene: no people, no figures and no silhouettes anywhere in frame. Scene context: action of S8 Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": []
+   }
+  ],
+  "turnaround_slot_targets": [
+   "CHAR_ANDRE:full_body:CHAR_ANDRE__full_body.png",
+   "CHAR_ANDRE:three_quarter:CHAR_ANDRE__three_quarter.png",
+   "CHAR_BRYCE:full_body:CHAR_BRYCE__full_body.png",
+   "CHAR_BRYCE:three_quarter:CHAR_BRYCE__three_quarter.png",
+   "CHAR_CLEO:full_body:CHAR_CLEO__full_body.png",
+   "CHAR_CLEO:three_quarter:CHAR_CLEO__three_quarter.png",
+   "CHAR_DOG:full_body:CHAR_DOG__full_body.png",
+   "CHAR_DOG:three_quarter:CHAR_DOG__three_quarter.png"
+  ],
+  "turnarounds": [
+   {
+    "kf_id": "CHAR_ANDRE__three_quarter",
+    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_ANDRE__full_body",
+    "prompt": "16:9 cinematic wide full-body shot, head to toe visible, matching the exact wardrobe, build, and facial features of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_BRYCE__three_quarter",
+    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_BRYCE.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_BRYCE__full_body",
+    "prompt": "16:9 cinematic wide full-body shot, head to toe visible, matching the exact wardrobe, build, and facial features of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_BRYCE.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_CLEO__three_quarter",
+    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_CLEO.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_CLEO__full_body",
+    "prompt": "16:9 cinematic wide full-body shot, head to toe visible, matching the exact wardrobe, build, and facial features of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_CLEO.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_DOG__three_quarter",
+    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_DOG.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_DOG__full_body",
+    "prompt": "16:9 cinematic wide full-body shot, head to toe visible, matching the exact wardrobe, build, and facial features of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_DOG.png"
+    ]
+   }
+  ]
+ },
+ "fresh": {
+  "plates": [],
+  "scene_warnings": [],
+  "scenes": [
+   {
+    "kf_id": "KEY_S1",
+    "prompt": "16:9 widescreen cinematic film still, Medium Close-up, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Single character matching the reference image exactly: a broad man of 42. Current scene wardrobe: a faded flannel shirt and jeans. This replaces any clothing described above.. Pose & gaze: looking screen-left, eyes open, mouth closed, natural expressive composure. Scene context: action of S1 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S2",
+    "prompt": "16:9 widescreen cinematic film still, Medium Close-up over-the-shoulder, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Two characters in frame facing each other across the space: Screen-left: a lean man of 30. Current scene wardrobe: a black gi. This replaces any clothing described above. (looking screen-right). Screen-right: a broad man of 42. Current scene wardrobe: a faded flannel shirt and jeans. This replaces any clothing described above. (looking screen-left). Scene context: action of S2 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/anchors/CHAR_BRYCE.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S3",
+    "prompt": "16:9 widescreen cinematic film still, Wide Shot, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Two characters in frame facing each other across the space: Screen-left: a lean man of 30 (looking screen-right). Screen-right: a broad man of 42. Current scene wardrobe: a charcoal suit with a loosened tie. This replaces any clothing described above. (looking screen-left). Scene context: action of S3 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/anchors/CHAR_BRYCE.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S4",
+    "prompt": "16:9 widescreen cinematic film still, Close-up, illustrated storybook style. Setting: a dusty tool shed. Single character matching the reference image exactly: a girl of 9. Pose & gaze: looking screen-right, eyes open, mouth closed, natural expressive composure. Scene context: action of S4 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_CLEO.png",
+     "assets/setups/LOC_SHED__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S5",
+    "prompt": "16:9 widescreen cinematic film still, Profile Close-up, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Single character matching the reference image exactly: a broad man of 42. Current scene wardrobe: a charcoal suit with a loosened tie. This replaces any clothing described above.. Pose & gaze: looking screen-left, eyes open, mouth closed, natural expressive composure. Scene context: action of S5 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S6",
+    "prompt": "16:9 widescreen cinematic film still, Medium Shot, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Single character matching the reference image exactly: a broad man of 42. Current scene wardrobe: a charcoal suit with a loosened tie. This replaces any clothing described above.. Pose & gaze: looking at the camera, eyes open, mouth closed, natural expressive composure. Scene context: action of S6 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S7",
+    "prompt": "16:9 widescreen cinematic film still, Extreme Close-up, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Table-level macro of only the prop, a single hand and its sleeve. All faces stay out of frame. Use Image 1 only to match the hand's skin tone and the sleeve. Match only the hand's skin tone and the sleeve from this cast description: a broad man of 42. Current scene wardrobe: a faded flannel shirt and jeans. This replaces any clothing described above. The towel lies flat. Opening frame, before any contact. The prop lies flat and fully visible on the tabletop. The fingertips hover at least 5 cm above it. Show a clear, unbroken air gap between every fingertip and the prop, visible from the side. The hand touches neither the prop nor the table. Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S8",
+    "prompt": "16:9 widescreen cinematic film still, Wide Establishing Shot, illustrated storybook style. Setting: a dusty tool shed. An empty scene: no people, no figures and no silhouettes anywhere in frame. Scene context: action of S8 Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/setups/LOC_SHED__master_plate.png"
+    ]
+   }
+  ],
+  "turnaround_slot_targets": [
+   "CHAR_ANDRE:full_body:CHAR_ANDRE__full_body.png",
+   "CHAR_ANDRE:three_quarter:CHAR_ANDRE__three_quarter.png",
+   "CHAR_BRYCE:full_body:CHAR_BRYCE__full_body.png",
+   "CHAR_BRYCE:three_quarter:CHAR_BRYCE__three_quarter.png",
+   "CHAR_CLEO:full_body:CHAR_CLEO__full_body.png",
+   "CHAR_CLEO:three_quarter:CHAR_CLEO__three_quarter.png",
+   "CHAR_DOG:full_body:CHAR_DOG__full_body.png",
+   "CHAR_DOG:three_quarter:CHAR_DOG__three_quarter.png"
+  ],
+  "turnarounds": [
+   {
+    "kf_id": "CHAR_ANDRE__three_quarter",
+    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_ANDRE__full_body",
+    "prompt": "16:9 cinematic wide full-body shot, head to toe visible, matching the exact wardrobe, build, and facial features of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_BRYCE__three_quarter",
+    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_BRYCE.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_BRYCE__full_body",
+    "prompt": "16:9 cinematic wide full-body shot, head to toe visible, matching the exact wardrobe, build, and facial features of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_BRYCE.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_CLEO__three_quarter",
+    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_CLEO.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_CLEO__full_body",
+    "prompt": "16:9 cinematic wide full-body shot, head to toe visible, matching the exact wardrobe, build, and facial features of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_CLEO.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_DOG__three_quarter",
+    "prompt": "16:9 cinematic medium portrait, 45-degree three-quarter view, looking slightly off-camera, preserving the exact face, hair, and wardrobe of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_DOG.png"
+    ]
+   },
+   {
+    "kf_id": "CHAR_DOG__full_body",
+    "prompt": "16:9 cinematic wide full-body shot, head to toe visible, matching the exact wardrobe, build, and facial features of Image 1. No text, subtitles, logos, or watermarks.",
+    "refs": [
+     "assets/anchors/CHAR_DOG.png"
+    ]
+   }
+  ]
+ },
+ "legacy": {
+  "plates": [],
+  "scene_warnings": [],
+  "scenes": [
+   {
+    "kf_id": "KEY_S1",
+    "prompt": "16:9 widescreen cinematic film still, Medium Close-up, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Single character matching the reference image exactly: a broad man of 42. Current scene wardrobe: a faded flannel shirt and jeans. This replaces any clothing described above.. Pose & gaze: looking screen-left, eyes open, mouth closed, natural expressive composure. Scene context: action of S1 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S2",
+    "prompt": "16:9 widescreen cinematic film still, Medium Close-up over-the-shoulder, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Two characters in frame facing each other across the space: Screen-left: a lean man of 30. Current scene wardrobe: a black gi. This replaces any clothing described above. (looking screen-right). Screen-right: a broad man of 42. Current scene wardrobe: a faded flannel shirt and jeans. This replaces any clothing described above. (looking screen-left). Scene context: action of S2 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE__three_quarter.png",
+     "assets/anchors/CHAR_BRYCE__three_quarter.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S3",
+    "prompt": "16:9 widescreen cinematic film still, Wide Shot, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Two characters in frame facing each other across the space: Screen-left: a lean man of 30 (looking screen-right). Screen-right: a broad man of 42. Current scene wardrobe: a charcoal suit with a loosened tie. This replaces any clothing described above. (looking screen-left). Scene context: action of S3 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE__full_body.png",
+     "assets/anchors/CHAR_BRYCE__full_body.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S4",
+    "prompt": "16:9 widescreen cinematic film still, Close-up, illustrated storybook style. Setting: a dusty tool shed. Single character matching the reference image exactly: a girl of 9. Pose & gaze: looking screen-right, eyes open, mouth closed, natural expressive composure. Scene context: action of S4 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_CLEO.png",
+     "assets/setups/LOC_SHED__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S5",
+    "prompt": "16:9 widescreen cinematic film still, Profile Close-up, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Single character matching the reference image exactly: a broad man of 42. Current scene wardrobe: a charcoal suit with a loosened tie. This replaces any clothing described above.. Pose & gaze: looking screen-left, eyes open, mouth closed, natural expressive composure. Scene context: action of S5 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S6",
+    "prompt": "16:9 widescreen cinematic film still, Medium Shot, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Single character matching the reference image exactly: a broad man of 42. Current scene wardrobe: a charcoal suit with a loosened tie. This replaces any clothing described above.. Pose & gaze: looking at the camera, eyes open, mouth closed, natural expressive composure. Scene context: action of S6 Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S7",
+    "prompt": "16:9 widescreen cinematic film still, Extreme Close-up, illustrated storybook style. Setting: a converted barn arena. Layout: a blue mat in the centre; bleachers on the left. Table-level macro of only the prop, a single hand and its sleeve. All faces stay out of frame. Use Image 1 only to match the hand's skin tone and the sleeve. Match only the hand's skin tone and the sleeve from this cast description: a broad man of 42. Current scene wardrobe: a faded flannel shirt and jeans. This replaces any clothing described above. The towel lies flat. Opening frame, before any contact. The prop lies flat and fully visible on the tabletop. The fingertips hover at least 5 cm above it. Show a clear, unbroken air gap between every fingertip and the prop, visible from the side. The hand touches neither the prop nor the table. Five distinct fingers on visible hands, no extra fingers. Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/anchors/CHAR_ANDRE.png",
+     "assets/setups/LOC_ARENA__master_plate.png"
+    ]
+   },
+   {
+    "kf_id": "KEY_S8",
+    "prompt": "16:9 widescreen cinematic film still, Wide Establishing Shot, illustrated storybook style. Setting: a dusty tool shed. An empty scene: no people, no figures and no silhouettes anywhere in frame. Scene context: action of S8 Realistic lighting matching the environment. Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens.",
+    "refs": [
+     "assets/setups/LOC_SHED__master_plate.png"
+    ]
+   }
+  ],
+  "turnaround_slot_targets": [],
+  "turnarounds": []
+ }
+}

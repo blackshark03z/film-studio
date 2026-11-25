@@ -1529,6 +1529,12 @@ class ScreenplayCompiler:
         )
         if dp_on:
             director_wiring.copy_lead_face_flags(manifest["shots"], beats)
+        try:  # local import: take_chaining imports this module
+            from . import take_chaining
+        except ImportError:  # pragma: no cover - legacy flat import path
+            from core import take_chaining
+        if take_chaining.enabled(bible):
+            take_chaining.annotate(project_dir, bible, beats, manifest)
 
         json_out = project_dir / "shots_manifest.json"
         csv_out = project_dir / "shots_manifest.csv"

@@ -90,6 +90,7 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
             return fi.real_faces(img) if img is not None else []
     refs_fn = refs_fn or fi.reference_embeddings_from_paths
     anchors_dir = Path(project_dir) / "assets" / "anchors"
+    pack_v2 = fi.ref_pack_v2_for_project(Path(project_dir))
     ref_cache: Dict[str, List[List[float]]] = {}
     keep = set(only_ids) if only_ids is not None else None
     beats = framing_gate.load_beats(Path(project_dir))   # the compiler drops lead_face_required: read it from the beat
@@ -111,7 +112,7 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
             if not advisory:
                 summary["unmeasured"].append(f"{sid}:NO_KEYFRAME")   # strict refuses it; preflight's KEYFRAME_MISSING may too
             continue
-        ctx = fi.build_context(shot, chars, anchors_dir, lead=lead)
+        ctx = fi.build_context(shot, chars, anchors_dir, lead=lead, ref_pack_v2=pack_v2)
         for cid, lst in (ctx.get("anchors") or {}).items():
             if cid not in ref_cache:
                 ref_cache[cid] = (refs_fn({cid: [p for p, _ in lst]}) or {}).get(cid, [])
