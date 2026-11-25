@@ -1,7 +1,11 @@
-# Throughput plan: 5-10 wall min per finished film minute (2026-11-25)
+# Throughput + directing plan: 5-10 wall min per finished film minute, film-like staging (2026-11-25)
 
 Owner goal (2026-11-25): mass production at 5-10 wall minutes per finished film minute, at quality.
 Owner decision: longer shots (7-10 s, fewer cuts) are allowed.
+Owner 2026-11-25: keep what works in the published Black Pilot film (long shots, 1 clip per cue), but improve the
+directing: it has too many face close-ups, action/event chains that are out of order or skip steps, and it is not
+staged like a real film. Do not only shoot what the script says: find the gaps and add shots that make the film read
+naturally (see T5).
 
 ## Baseline (projects/farmer25_sample/BENCHMARK.md)
 - Full farmer25 first pass: ~49 wall min / film min (preprod ~8, stills ~10, video ~32).
@@ -39,6 +43,7 @@ per film min around the clock. More accounts is the Owner's call.
 | T2 framing gate before stills | compose/preflight rejects or restages lead shots the face gate cannot verify (wide, small face, head down, back) BEFORE STAGE_2_5 | autoprod_orchestrator.py, narrative/director.py or a new framing check module, kf_face_check.py | Opus | a lead shot with a WIDE/small-face framing is flagged before any still; tests |
 | T4 control overhead | qc-audit never fails on lock (queue or per-job scope); busy backoff and collect poll tuned (event-driven where possible) | muse_studio/cli.py (qc lock only), lane_runner.py, lane_intake.py qc step | Sonnet | no exit-3 qc under concurrent intakes in a test; poll defaults justified |
 | T3 pipelining (after T2 merges) | per-chapter overlap preprod -> stills -> video; all accounts in one plan | autoprod_orchestrator.py, lane plan builder | Opus | a 2-chapter dry run shows overlap |
+| T5 director pass (quality track) | see section below | NEW module only in phase A; wiring after T1+T2 merge | Opus | see below |
 | B benchmark | fresh 3-5 min chapter end to end on the merged tag | - | Sonnet | BENCHMARK row; gate 15 then 10 wall min/film min |
 
 Rules: each WS runs in its own worktree; the coordinator reviews and merges. Tests never touch ~/.afp or providers.
@@ -50,3 +55,39 @@ Rules: each WS runs in its own worktree; the coordinator reviews and merges. Tes
 - Cut detection (ffmpeg scene > 0.3): 149 cuts, 150 shots, median 7.5 s, mean 7.8 s; 121 of 150 shots >= 6 s, only 10 < 3 s.
   => about 1 shot per cue, ~7.7 clips per film minute. This is the T1 target structure, already proven at acceptable quality.
 - The P0 rebuild of the same story in the current pipeline compiled 246 shots, average trim 4.1 s: 1.6x more clips for the same story.
+
+## T5: director pass (quality track, Owner 2026-11-25)
+Problem (Black Pilot, Owner): too many face close-ups; action chains out of order or skipping steps; not staged like a
+real film; the film shoots only what the script says.
+Goal: a stage between beats and compile that thinks like a director, adds the missing shots, and is checked by rules.
+- Scene geography: each scene has a location map (who and what is where). A new location or time opens with an
+  establishing shot, and screen direction is kept (180-degree rule) across cuts.
+- Event chains in order: each physical event is shown cause -> action -> result. A badge snatch, for example, is
+  approach -> grab -> rip -> reaction -> badge on the floor. No result shown without its cause, no time jumps inside
+  one scene.
+- Gap-fill: add non-script shots where a real film would have them: arrivals and exits, walking between places, time
+  passing, environment, props and hands, onlookers' reactions, the listener during a line. Cap: about 15-25% of shots.
+  They are silent or play under narration. No new story events, no new dialogue (story changes stay with the Owner).
+- Shot-size variety: a budget per scene (for example CU <= 25%, MS/MCU ~40%, WS/OTS/two-shot ~35%) and no more than 2
+  CUs in a row. Dialogue scenes follow master -> OTS -> singles, with close-ups saved for emotional peaks.
+- Performance and blocking: characters do physical business during lines (no talking heads), the listener reacts, and
+  people move through the set.
+- Checks: deterministic validators for the shot-size histogram, consecutive CUs, an establishing shot per location,
+  screen direction, and each action event having its setup and result. Failures are reported at preflight, before stills.
+- Builds on existing code: `film_pipeline/director_blocking.py` (camera coverage plan), `film_pipeline/drama/coverage.py`,
+  muse directing/staging state inserts (`tests/test_directing_staging.py`), `narrative/director.py` shot grammar.
+  Phase A maps these and reuses them; no parallel second system.
+- Throughput: added shots add screen time as well (~7 s each), so wall per film minute stays about the same.
+  Clips per film minute stay around 8.
+- Interaction with T2: wides and back/insert shots are allowed and needed. A lead in a wide is marked
+  `lead_face_required: false` when identity is carried by costume and continuity. The face gate must not push the
+  film to close-ups.
+- Phases: A = design doc + standalone module + tests (no edits to T1/T2 files). B = wiring into compile/preflight after
+  T1+T2 merge. C = benchmark chapter judged with the film-creative-review rubric against Black Pilot, Owner decides.
+
+## Order (keep it simple)
+1. Now in parallel: T1 (long shots), T2 (framing gate), T4 (overhead), T5-A (director pass design + module).
+2. Merge T1, T2, T4 (coordinator review), cut a runtime tag.
+3. T5-B wiring + T3 pipelining (both touch the orchestrator: T5-B first, then T3).
+4. Benchmark chapter B: one fresh 3-5 min chapter. Measure wall min per film min (target 15, then 10) and creative
+   review vs Black Pilot. Owner judges.
