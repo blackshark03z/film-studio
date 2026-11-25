@@ -594,46 +594,9 @@ class ScriptIngestor:
 
     @classmethod
     def _call_gemini_llm(cls, raw_text: str, preset_cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-        if not api_key:
-            return None
-        try:
-            from google import genai
-            from google.genai import types
-
-            client = genai.Client(api_key=api_key)
-            sys_prompt = (
-                "You are an expert AI Film Showrunner & DOP. Convert the user's screenplay or story into a single JSON object "
-                "with keys: project_title, characters, locations, props_ledger, beats. "
-                "Rules: (1) Omit ZERO events or spoken lines; keep spoken English dialogue verbatim in beat.dialogue. "
-                "(2) Separate narration into beat.narration (with beat.dialogue = null). "
-                "(3) Each character needs id (CHAR_*), name, detailed anatomical/wardrobe look_verbatim (>=25 words), "
-                "voice_profile, unique anchor_image (<slug>.png), and axis_gaze. "
-                "(4) Each location needs id (LOC_*), name, detailed look_verbatim, and set_facts list. "
-                "(5) Group beats by chapter_id (CH01, CH02...) and location. "
-                "(6) Read each scene as a sequence. In beat.staging propose coverage only when it reveals "
-                "a visual fact or a change in what the listener understands. Include kind, purpose, source_field "
-                "(dialogue, narration, or action_summary), and a verbatim source_excerpt. Use omit when coverage "
-                "would repeat what viewers already know. For reaction, specify the present listener as character_id. "
-                "For state_insert, specify prop_id and record its established visible state in state_tracking at this beat ID. "
-                "A mention, promise or warning about a prop is not an enacted gesture. "
-                "For source_action, use an existing silent action beat, copy its complete action verbatim, and specify "
-                "character_id, prop_id, before_state and after_state supported by that action or the same scene's ledger. "
-                "Never invent, replay, or move a physical action to another beat."
-            )
-            resp = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=f"Visual style preset: {preset_cfg['visual_style']}\n\nSOURCE SCRIPT:\n{raw_text}",
-                config=types.GenerateContentConfig(
-                    system_instruction=sys_prompt,
-                    response_mime_type="application/json",
-                    temperature=0.2,
-                ),
-            )
-            if resp and resp.text:
-                return json.loads(resp.text)
-        except Exception:
-            return None
+        """Disabled: the Owner forbids Gemini/agy calls from this project (2026-11-25, account ban risk), so
+        a GEMINI_API_KEY / GOOGLE_API_KEY in the environment never triggers a call. The caller falls back to the
+        local parser exactly as it did with no key."""
         return None
 
     @classmethod
