@@ -379,7 +379,8 @@ class Ctx:
     def _retry_or_cap(self, kind: str, ident: str, why: str) -> None:
         it = self.st[kind][ident]
         if it["attempts"] >= self.max_attempts:
-            self.set_status(kind, ident, "CAPPED", why if kind == "video" else "KF_CHECK_UNRESOLVED")
+            self.set_status(kind, ident, "CAPPED",
+                            why if kind == "video" or why.startswith("TAKE_REJECTED") else "KF_CHECK_UNRESOLVED")
         else:
             it["reason"] = str(why)[:200]
             if kind == "stills":
@@ -455,6 +456,11 @@ class Ctx:
                 notes = next((r.get("notes") for r in mine if r.get("notes")), None) or []
                 note = str(notes[0]) if notes else str(kf.get("reason") or "")
                 self.set_status("stills", i, "FLAGGED", f"KF_NOT_RUN:{note}")
+            elif any(str(r.get("verdict") or "").upper() == "UNVERIFIED_BY_DESIGN" for r in mine):
+                # AP1: the staging hides the face the check needs (head down, back to camera); an identical resend
+                # gets the same verdict, so the still goes to agent review instead of burning its attempts.
+                notes = next((r.get("notes") for r in mine if r.get("notes")), None) or []
+                self.set_status("stills", i, "FLAGGED", f"KF_UNVERIFIED_BY_DESIGN:{notes[0] if notes else ''}"[:200])
             else:
                 self._retry_or_cap("stills", i, "KF_CHECK_UNRESOLVED")
 
@@ -464,6 +470,11 @@ class Ctx:
                                  "--shot-id", ident, "--take", path])
         res = _json_out(out)
         code = str(res.get("code") or "")
+        if code == "TAKE_REJECTED":
+            # AP1: the take failed the image check (e.g. Muse returned 3:2 for a 16:9 ask): a provider miss, not a
+            # design fault, so the still is sent again under the attempt cap instead of being flagged.
+            self._retry_or_cap("stills", ident, f"TAKE_REJECTED: {res.get('reason') or ''}")
+            return
         if not (res.get("ok") is True or code == "ALREADY_PROMOTED"):
             self.set_status("stills", ident, "FLAGGED", code or f"PROMOTE_RC_{rc}")
             return

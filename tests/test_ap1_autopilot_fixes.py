@@ -101,3 +101,50 @@ def test_a_first_frame_naming_the_design_target_passes_the_start_check_before_th
     st = w.state()
     assert out["code"] == "DONE" and code == 0
     assert st["stills"]["S1"]["status"] == "PASS" and st["video"]["V1"]["status"] == "PASS"
+
+
+def test_unverified_by_design_flags_the_still_for_review_after_one_send(tmp_path):
+    # AP1 r2: KF_S511 (head down by staging) was re-sent three times with the same design and CAPPED
+    w = World(tmp_path, max_attempts_per_shot=3)
+    w.still_script["S1"] = ["UNVERIFIED_BY_DESIGN", "UNVERIFIED_BY_DESIGN", "UNVERIFIED_BY_DESIGN"]
+    out, code = w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "FLAGGED"
+    assert st["stills"]["S1"]["reason"].startswith("KF_UNVERIFIED_BY_DESIGN:why")
+    assert sum(1 for x in w.sent if x["wave"]["kind"] == "stills") == 1
+    assert "FLAGGED S1" in w.attention() and code == 1
+
+
+class RejectWorld(World):
+    """``lane-design promote`` answers each code of ``reject[sid]`` in turn (then OK)."""
+
+    def __init__(self, tmp, reject=None, **kw: Any) -> None:
+        super().__init__(tmp, **kw)
+        self.reject = {k: list(v) for k, v in (reject or {}).items()}
+
+    def muse_cmd(self, argv):
+        if argv[3] == "lane-design":
+            sid = argv[argv.index("--shot-id") + 1]
+            if self.reject.get(sid):
+                self.muse_calls.append(list(argv))
+                return 3, json.dumps({"ok": False, "code": self.reject[sid].pop(0), "reason": "x.png: ASPECT 1.50"})
+        return super().muse_cmd(argv)
+
+
+def test_a_rejected_take_is_sent_again_with_the_next_take_index_and_then_passes(tmp_path):
+    # AP1 r2: KF_S523 came back 3:2; promote refused it (TAKE_REJECTED) and the still was FLAGGED instead of re-sent
+    w = RejectWorld(tmp_path, reject={"S1": ["TAKE_REJECTED"]}, max_attempts_per_shot=3)
+    out, code = w.go()
+    st = w.state()
+    assert out["code"] == "DONE" and code == 0
+    assert st["stills"]["S1"]["status"] == "PASS" and st["stills"]["S1"]["attempts"] == 2
+    second = [x["wave"] for x in w.sent if x["wave"]["kind"] == "stills"][1]["spec_args"]
+    assert second[second.index("--take-index") + 1] == "2"
+
+
+def test_a_take_rejected_every_time_caps_with_the_reject_reason(tmp_path):
+    w = RejectWorld(tmp_path, reject={"S1": ["TAKE_REJECTED"] * 2}, max_attempts_per_shot=2)
+    out, code = w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "CAPPED" and st["stills"]["S1"]["reason"].startswith("TAKE_REJECTED")
+    assert sum(1 for x in w.sent if x["wave"]["kind"] == "stills") == 2 and code == 1
