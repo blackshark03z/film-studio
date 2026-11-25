@@ -149,3 +149,21 @@ budget before the plan runs (worst case), and corrected after the round from the
 - A scoped audit leaves out-of-scope verdicts as of the previous run until the final full audit. Consumers that gate
   on the whole report (assemble, compile) must not run between; the autopilot runs the full audit before it reports
   DONE.
+
+## Codex pre-review (D:/film-work/_codex/s1/pre_out.md, VERDICT BLOCK) — responses
+
+| # | Sev | Finding | Decision |
+|---|-----|---------|----------|
+| 1 | High | resume of a partly registered wave re-runs the wave | Confirmed, pre-existing runner behaviour. No double send: prepare refuses the registered child (`TAKE_IDENTITY_EXISTS`), the wave ends FAILED. The autopilot re-plans the unregistered shots next round with a new shot-version. Gap line added for the runner. |
+| 2 | High | dynamic kf/outage resend waves not restored on resume | Autopilot plans set `kf_resend_max: 0` and `outage_resend_max: 0`; every resend is its own autopilot round (persisted in state before the plan runs). Gap line for the runner. |
+| 3 | High | version bump past a held slot | Before a video round, any ledger attempt of the shot (any version) in `BLOCKING_STATUSES` excludes the shot and stops the loop `STOP_HELD`. |
+| 4 | High | final audit rc 0 with REJECT | The final full report is re-read; exit 0 only if every video item has a fresh PASS (`per_shot_qc` and `failed_or_missing`). |
+| 5 | High | promote does not rebind the first frame | After a promote, each dependent shot's manifest `first_frame_path` must resolve to the design target or the same sha256; else the shot is FLAGGED `FIRST_FRAME_NOT_BOUND` (no send). |
+| 6 | High | first defect only | All `DEFECT_*` lines are mapped and `route_defects` picks the most restrictive row; an unknown code is passed raw (STOP → FLAGGED). |
+| 7 | High | outage memory lost between rounds | Persisted in state: after a dead round the next round is a 1-shot canary; bulk resumes only after the canary registers. |
+| 8 | Medium | restage blocked by freshness check | The old still is moved aside to `assets/setups/_replaced_<stamp>/` BEFORE the stills round (only when no PASS shot shares it); a later promote conflict → FLAGGED. |
+| 9 | Medium | scoped timeout vs full fallback | Fixed: `run_muse_cli` keeps 1800 s unless the previous report is usable for a scoped run (shape + `QC_ENGINE_VERSION`, read from Muse's source). Test `test_run_muse_cli_scoped_falls_back_to_the_full_timeout`. |
+| 10 | Medium | anchors/plates cannot pass kf_check | Autopilot stills = scene keyframes only (`KF_<shot>` / manifest shots). kf NOT_RUN → FLAGGED `KF_NOT_RUN:<reason>`, no retry. |
+| 11 | Medium | missing verdict lives in `failed_or_missing` | Verdicts are normalised from both `per_shot_qc` and `failed_or_missing`. |
+| 12 | Medium | attempts counted per round | With in-runner resends off (#2), every send is one attempt; the cap counts sends. |
+| 13 | Medium | consumers may use a partial report | Fixed: `muse_studio.cli assemble` refuses a report with `audit_scope` (`QC_AUDIT_PARTIAL`, rc 1). Test `test_assemble_refuses_a_scoped_report`. |

@@ -195,6 +195,9 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         waves.append(Wave(wid, w["kind"], ids, [str(x) for x in (w.get("spec_args") or [])],
                           [str(x) for x in (w.get("after") or [])], allowed, pre))
         seen.add(wid)
+    qc_scope = raw.get("qc_scope", "full")   # WP-S1: "wave" = scoped intake qc-audit + one full audit at the end
+    if qc_scope not in ("full", "wave"):
+        raise PlanError("qc_scope is 'full' or 'wave'")
     kf_resend_max = raw.get("kf_resend_max", 1)
     if isinstance(kf_resend_max, bool) or not isinstance(kf_resend_max, int) or kf_resend_max < 0:
         raise PlanError("kf_resend_max is an integer >= 0")
@@ -240,6 +243,7 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "collect_deadline_s": float(raw.get("collect_deadline_s", 3600)),
         "collect_wait_s": float(raw.get("collect_wait_s", 45)),
         "kf_resend_max": kf_resend_max,
+        "qc_scope": qc_scope,
         # Muse video outage: one 1-shot canary wave at a time while it lasts, resend the outage-failed shots
         "outage_canary": bool(raw.get("outage_canary", True)), "outage_resend_max": outage_resend_max,
         "outage_resend_backoff_s": float(outage_backoff),
@@ -387,6 +391,7 @@ class LaneRunner:
         # the producer step began. Read only by _runner_error, when an exception leaves a lease behind.
         self._custody: Dict[str, Dict[str, Any]] = {}
         self._qc_deferred: Dict[str, int] = {}   # T4: job dir -> drain attempts; its qc-audit was queued behind a lock
+        self._qc_full: Optional[Dict[str, Any]] = None   # WP-S1 qc_scope='wave': the end-of-run full audit
         self._qc_issues: Dict[str, str] = {}     # T4: job dir -> a Muse step (qc / UI projection) that failed in the drain
         self.order = [w.wave_id for w in plan["waves"]]
         self.accounts: Dict[str, Account] = {a: Account(a) for a in plan["accounts"]}
@@ -442,6 +447,7 @@ class LaneRunner:
             "disk": dict(self.disk), "resumed": dict(self.resumed),
             "qc_deferred": sorted(jd for jd, n in list(self._qc_deferred.items()) if n >= 0),   # qc-audit still owed
             "qc_drain_issues": dict(list(self._qc_issues.items())),   # a Muse step that failed in the end-of-run drain
+            **({"qc_full": self._qc_full} if self.plan.get("qc_scope") == "wave" else {}),
             "counts": {s: sum(1 for w in self.waves.values() if w.state == s)
                        for s in ("DONE", "FAILED", "SKIPPED", "NOT_RUN", "PENDING", "RUNNING", "SUBMITTED")},
             "outage": {"active": self.outage, "canary_inflight": self.canary_inflight,
@@ -777,7 +783,7 @@ class LaneRunner:
                 self._hold_account(acct, f"startup custody: producer pid {ppid} of {jd} still running ({lk})")
                 continue
             argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code",
-                             str(e.get("rc", 1)))
+                             str(e.get("rc", 1)), *self._qc_scope_args())
             stem = f"resume-{lk}"[:80]
             _, out = self._step("intake", argv, stem, w, acct)
             res, why = self._settled_intake(w, acct, stem, argv, _json(out))
@@ -877,6 +883,29 @@ class LaneRunner:
     # ---- one wave on one account ---------------------------------------------------------------------------------
     def _cmd(self, *module_args: str) -> List[str]:
         return [self.plan["python"], "-m", *module_args]
+
+    def _qc_scope_args(self) -> List[str]:
+        """WP-S1: extra ``lane intake`` args for the per-wave intakes; none with the default plan (today's argv)."""
+        return ["--qc-scope", "wave"] if self.plan.get("qc_scope") == "wave" else []
+
+    def _qc_full_audit(self) -> None:
+        """WP-S1 ``qc_scope='wave'``: per-wave intakes audited only their own shots, so once every lane has stopped (and
+        after the deferred-qc drain) one project-wide ``qc-audit`` refreshes the whole report and prunes the cache, off
+        the per-wave critical path. Not run after a halt. A failure or a busy lock is reported in ``qc_full`` and makes
+        ``run_plan`` return QC_DEFERRED, never a plain OK."""
+        if "halt" in (self.stop_reason or "").lower():
+            self._qc_full = {"status": "SKIPPED_HALTED"}
+            return
+        t0 = self.clock()
+        argv = self._cmd("muse_studio.cli", "qc-audit", self.plan["muse_film"], "--no-ui-sync", "--lock-wait-s", "90")
+        try:
+            rc, _ = self.run_cmd(argv, self.plan["cwd"], self.env, None, self.logs / "qc_full.err")
+        except Exception as exc:   # noqa: BLE001 - reported, never fatal: the audit is idempotent and can be rerun
+            rc = -1
+            self._qc_full = {"status": "ERROR", "error": f"{type(exc).__name__}: {exc}"[:200]}
+        status = "OK" if rc == 0 else ("LOCK_BUSY" if rc == 3 else f"EXIT_{rc}")
+        self._qc_full = {**(self._qc_full or {}), "status": status, "rc": rc}
+        self._timing("lane_qc_full", t0, self.clock(), status)
 
     def _step(self, stage: str, argv: List[str], stem: str, w: Wave, acct: str, *, stdin: Optional[str] = None,
               env: Optional[Mapping[str, str]] = None, scrub: Sequence[str] = (),
@@ -1077,7 +1106,8 @@ class LaneRunner:
         token = tok_line = cust["token"] = ""  # noqa: F841 - drop the secret as soon as the producer is done
         cust["rc"] = rc_prod
         self._journal_put(lease_key, rc=rc_prod, producer_pid=0)
-        intake_argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code", str(rc_prod))
+        intake_argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code", str(rc_prod),
+                                *self._qc_scope_args())
         rc, out = self._step("intake", intake_argv, stem, w, acct)
         intake = _json(out)
         if p["async_collect"] and rc_prod not in (0, EXIT_HALTED) and self._submitted_no_result(jd_path):
@@ -1687,6 +1717,8 @@ class LaneRunner:
         for t in threads:
             t.join()
         self._drain_qc()
+        if self.plan.get("qc_scope") == "wave":
+            self._qc_full_audit()
         with self.cond:
             self._sweep()
             for w in self.waves.values():   # nothing may stay PENDING once every worker has exited
@@ -1714,5 +1746,9 @@ def run_plan(plan_path: Path, *, runner: Runner = default_runner) -> Tuple[Dict[
     owed = out.get("qc_deferred") or out.get("qc_drain_issues")
     if all_done and owed:   # every wave is DONE but a qc-audit / UI step is still owed: never a plain OK
         code = "QC_DEFERRED" if out.get("qc_deferred") else "MUSE_STEP_FAILED"
+    if "qc_full" in out and (out["qc_full"] or {}).get("status") != "OK":   # WP-S1: the end-of-run full audit is owed
+        owed = True
+        if all_done and code == "OK":
+            code = "QC_DEFERRED"
     ok = all_done and not owed
     return {"ok": ok, "code": code, **out}, (0 if ok else (4 if halted else 1))

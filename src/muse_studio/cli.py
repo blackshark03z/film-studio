@@ -1036,6 +1036,36 @@ def _apply_pin_to_result(res: Dict[str, Any], pin: Dict[str, Any]) -> Dict[str, 
     return out
 
 
+def _qc_scope(args, shots: List[Dict[str, Any]], prev: Dict[str, Any]) -> Optional[set]:
+    """WP-S1 wave-scoped audit: the manifest shots ``qc-audit --shots`` re-audits, or None for today's full audit (no
+    ``--shots``, or no usable previous report to carry the other shots from: missing, unreadable or another engine
+    version). A manifest shot the previous report has no record of is always audited, so every shot keeps a verdict."""
+    raw = getattr(args, "shots", None)
+    if raw is None:
+        return None
+    per_shot = prev.get("per_shot_qc")
+    if (not isinstance(per_shot, dict) or not isinstance(prev.get("failed_or_missing"), list)
+            or (prev.get("qc_cache") or {}).get("engine_version") != QC_ENGINE_VERSION):
+        return None
+    want = {x.strip() for x in str(raw).split(",") if x.strip()}
+    known = set(per_shot) | {f.get("shot_id") for f in prev["failed_or_missing"] if isinstance(f, dict)}
+    return {s["shot_id"] for s in shots if s["shot_id"] in want or s["shot_id"] not in known}
+
+
+def _carry_prev_shot(sid: str, prev: Dict[str, Any], per_shot: Dict[str, Any], passed_clips: Dict[str, str],
+                     failed_or_missing: List[Dict[str, Any]], render_fingerprints: Dict[str, str]) -> None:
+    """An out-of-scope shot of a wave-scoped audit keeps the previous report's records verbatim (nothing re-read)."""
+    rec = (prev.get("per_shot_qc") or {}).get(sid)
+    if rec is not None:
+        per_shot[sid] = copy.deepcopy(rec)
+    if sid in (prev.get("passed_clips") or {}):
+        passed_clips[sid] = prev["passed_clips"][sid]
+    failed_or_missing.extend(copy.deepcopy(f) for f in prev.get("failed_or_missing") or []
+                             if isinstance(f, dict) and f.get("shot_id") == sid)
+    if sid in (prev.get("render_fingerprints") or {}):
+        render_fingerprints[sid] = prev["render_fingerprints"][sid]
+
+
 def _prev_candidate_index(prev: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Resolved clip path -> what an earlier audit / generation run knew about it (fingerprint, take, source)."""
     idx: Dict[str, Dict[str, Any]] = {}
@@ -1280,6 +1310,9 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
     prev_idx = _prev_candidate_index(prev_audit)
 
     shots = manifest.get("shots", [])
+    scope = _qc_scope(args, shots, prev_audit)   # None: full audit (today's behaviour)
+    if scope is not None:
+        stats["qc_scope_shots"] = len(scope)
     lead_id, bible_chars, gate_setup_error = _face_gate_inputs(pdir)
     # Only takes rendered for the CURRENT design may win. A shot with no fingerprint knowledge at all (legacy batches)
     # is audited as before, but its winner gets no fingerprint (the next generation run treats it as unproven).
@@ -1294,6 +1327,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
     shots_with_cands: List[Tuple[Dict[str, Any], List[Path], Optional[Path], float, str]] = []
     for shot in shots:
         sid = shot["shot_id"]
+        if scope is not None and sid not in scope:
+            continue
         cands = [p for p in cand_map.get(sid, []) if p.exists()]
         if not cands:
             continue
@@ -1334,7 +1369,9 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
     cache_path = pdir / QC_AUDIT_CACHE_FILE
     full = bool(getattr(args, "full", False))
     cache_in = {} if full else _load_qc_cache(cache_path)
-    cache_out: Dict[str, Dict[str, Any]] = {}
+    # A scoped audit keeps every other shot's cache entries (it only adds / replaces its own keys); the full audit at
+    # the end of a lane run prunes the cache to the current candidates as before.
+    cache_out: Dict[str, Dict[str, Any]] = dict(_load_qc_cache(cache_path)) if scope is not None else {}
     sha_cache: Dict[str, Optional[str]] = {}
 
     def _sha(cp: Path) -> Optional[str]:
@@ -1418,6 +1455,9 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
 
     for shot in shots:
         sid = shot["shot_id"]
+        if scope is not None and sid not in scope:
+            _carry_prev_shot(sid, prev_audit, per_shot, passed_clips, failed_or_missing, render_fingerprints)
+            continue
         infos = plans.get(sid)
         cut_pin = prev_pins.get(sid) or {}
         if cut_pin.get("cut"):
@@ -1575,6 +1615,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
         "qc_cache": {"engine_version": QC_ENGINE_VERSION, "evaluated": stats.get("qc_evaluated", 0),
                      "reused": stats.get("qc_reused", 0), "full": full, "asr_device": stats.get("asr_device")},
     }
+    if scope is not None:   # a partial report: only these shots were re-audited, the others carried from the last one
+        audit_data["audit_scope"] = {"shots": sorted(scope), "carried": len(shots) - len(scope)}
     audit_path.write_text(json.dumps(audit_data, indent=2, ensure_ascii=False), encoding="utf-8")
     try:
         # Only this run's keys are kept, so the cache never outgrows the current candidate set.
@@ -1948,6 +1990,14 @@ def _assemble(args) -> int:
     qc_reports: Dict[str, Dict[str, Any]] = {}
     if audit_path.exists():
         audit = json.loads(audit_path.read_text(encoding="utf-8"))
+        if "audit_scope" in audit:
+            # WP-S1: a wave-scoped audit carries other shots' verdicts as of an older run; never cut from it.
+            print(json.dumps({
+                "success": False,
+                "error": "QC_AUDIT_PARTIAL",
+                "message": f"{audit_path} is a scoped (partial) qc-audit; run a full `qc-audit` before assembling.",
+            }, indent=2, ensure_ascii=False))
+            return 1
         for sid, p in audit.get("passed_clips", {}).items():
             # The audit may predate an integrity failure: re-check the current exclusion list per clip.
             if Path(p).exists() and not _clip_integrity_bad(Path(p), (audit.get("per_shot_qc") or {}).get(sid)):
@@ -2286,6 +2336,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="skip the Web UI sync; the caller runs the projection itself")
     p_qc.add_argument("--full", action="store_true",
                       help="re-evaluate every candidate, ignoring qc_audit_cache.json")
+    p_qc.add_argument("--shots", default=None,
+                      help="comma-separated shot ids: re-audit only these (a lane wave); every other shot keeps the "
+                           "previous report's record. Falls back to a full audit without a usable previous report")
     p_qc.add_argument("--lock-wait-s", type=float, default=QC_LOCK_WAIT_S,
                       help="seconds to wait for a busy project lock before exit 3 (default 3600)")
     p_qc.set_defaults(func=cmd_qc_audit)

@@ -324,7 +324,8 @@ def _lane(args: argparse.Namespace) -> int:
                                 reconcile_prepared=args.reconcile_prepared,
                                 reconcile_late_result=args.reconcile_late_result,
                                 reconcile_request_held=args.reconcile_request_held,
-                                reconcile_no_result=args.reconcile_no_result)
+                                reconcile_no_result=args.reconcile_no_result,
+                                qc_scope=args.qc_scope)
         else:
             job = store.find_job(args.job)
             out = {"ok": False, "code": "NOT_FOUND", "reason": f"no job {args.job!r}"} if job is None else {
@@ -827,6 +828,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="intake: do not settle RESULT / FAILED_TERMINAL children in the broker afterwards")
     ln.add_argument("--no-settle-not-sent", action="store_true",
                     help="intake: never call settle_not_sent (a child with no evidence stays AMBIGUOUS)")
+    ln.add_argument("--qc-scope", choices=["full", "wave"], default="full",
+                    help="intake: 'full' (default) = the project-wide qc-audit; 'wave' (WP-S1) = audit only this job's "
+                         "shots (Muse qc-audit --shots) with a timeout sized to them, no sibling cover; the lane run "
+                         "then owes one full audit at its end")
     ln.add_argument("--no-muse-steps", action="store_true",
                     help="intake: do not run qc-audit / the UI projection (they stay PENDING and block 'ok' until a "
                          "later intake runs them)")
