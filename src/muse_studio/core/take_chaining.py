@@ -33,6 +33,9 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core.screenplay_compiler import ScreenplayCompiler
 
 VERSION = "take_chaining/1"
+# bump when the fact derivation changes: an accepted/sent shot whose continuity sentence an older derivation wrote is
+# re-derived (a derivation fix is a design change); an in-flight shot stays frozen (AP1: the tear/speech leak)
+DERIVATION = 2
 FLAG = "take_chaining_v1"
 MAX_CHAIN_DEPTH = 2  # shots per run including the root; world_rules.take_chaining_max_depth overrides (int >= 2)
 PAIRS_KEY = "take_chaining_pairs"  # "all" disables the action -> consequence pair filter
@@ -320,7 +323,7 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
             }
 
         state = {
-            "version": VERSION, "scene_key": [chapter_id, location, scene_no],
+            "version": VERSION, "derivation": DERIVATION, "scene_key": [chapter_id, location, scene_no],
             "time_of_day": tod, "light": light, "weather": weather, "characters": out_chars,
         }
         states[sid] = state
@@ -744,6 +747,8 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
         if previous is not None and (sid in passed_old or sid in in_flight or sid in sent_old) and render_fingerprint(
                 resolve_paths(project, shot), False) == render_fingerprint(resolve_paths(project, _base(previous)), False):
             frozen = "accepted take" if sid in passed_old else "in flight" if sid in in_flight else "take sent"
+            if frozen != "in flight" and _stale_derivation(previous, states[sid]):
+                frozen = None
         if frozen:
             shot["compiled_prompt"] = previous.get("compiled_prompt")
             shot["extra_refs"] = copy.deepcopy(previous.get("extra_refs"))
@@ -774,6 +779,18 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
             else:
                 chain["decision"], chain["reason"], chain["depth"] = "NONE", why, 1
     _enforce_depth(shots, max_depth)
+
+
+def _stale_derivation(previous: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
+    """True when ``previous`` carries a continuity sentence an older derivation wrote and the current one differs."""
+    cont = previous.get("continuity") if isinstance(previous.get("continuity"), dict) else None
+    if not cont or not cont.get("sentence"):
+        return False
+    try:
+        old_rev = int(cont.get("derivation") or 1)
+    except (TypeError, ValueError):
+        old_rev = 1
+    return old_rev < DERIVATION and _txt(cont.get("sentence")) != _txt(continuity_sentence(state))
 
 
 def _demote(shot: Dict[str, Any], chain: Dict[str, Any]) -> None:
