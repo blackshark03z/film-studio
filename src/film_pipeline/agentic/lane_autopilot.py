@@ -1415,19 +1415,23 @@ class Ctx:
     def run(self) -> None:
         st, cfg = self.st, self.cfg
         st["stop"] = ""
-        unbound = self._unbound_at_start()
-        if unbound:
-            self.stop("STOP_FIRST_FRAME_UNBOUND",
-                      f"{len(unbound)} shot(s) have a manifest first_frame_path that is not their needs' design "
-                      "target: write assets/keyframes/keyframes_index.json {shot: design target} and compile again "
-                      f"before any send ({', '.join(unbound[:8])})", unbound)
-            return
+        bind_checked = False
         while True:
             if st["current"]:
                 self.run_current()
                 if st["stop"]:
                     return
                 continue
+            if not bind_checked:
+                # after any in-flight round of a resume is re-intaken, before the first new wave is planned
+                bind_checked = True
+                unbound = self._unbound_at_start()
+                if unbound:
+                    self.stop("STOP_FIRST_FRAME_UNBOUND",
+                              f"{len(unbound)} shot(s) have a manifest first_frame_path that is not their needs' "
+                              "design target: write assets/keyframes/keyframes_index.json {shot: design target} and "
+                              f"compile again before any send ({', '.join(unbound[:8])})", unbound)
+                    return
             self._reeval_restage()
             self.reconcile_held()
             if st["stop"]:
