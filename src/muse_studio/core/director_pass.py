@@ -1,0 +1,1165 @@
+"""T5 director pass (phase A): beats -> directed beats, between beats.json and compile.
+
+Deterministic rules that think like a director on the Muse beat schema:
+
+* scene geography: an establishing shot for each new location (per chapter) or time jump, one travel
+  direction per pair of places, character screen sides kept inside a scene;
+* event chains: cause -> action -> result, with skipped steps detected from the beat text;
+* gap-fill shots (establish, time, movement, arrival, chain step, listener, onlooker, prop insert), silent,
+  no new story event and no new line, capped at ``max_fill_ratio`` of the source beats;
+* a shot-size budget per scene (CU share, CU runs, face share, dialogue master first);
+* ``lead_face_required`` hints for the T2 framing gate (wides, backs and inserts carry identity by
+  costume and continuity, not by the face).
+
+The module is standalone: it reads beats + story bible dicts and returns new beats plus a report. It never
+touches files except through ``main`` (which refuses to write over its input). An optional ``drafter``
+callable (LLM, behind ``DirectorPassConfig.use_drafter``) may draft a missing chain step; every draft must
+quote an exact excerpt of an existing beat, or it is rejected.
+
+Vocabulary is shared with the existing grammar: shot sizes follow ``film_pipeline.narrative.director``
+(``ShotSize``) plus the coverage names of ``film_pipeline.drama.coverage`` (MASTER/TWO_SHOT/OTS/SINGLE/
+REACTION); inserted shots reuse the ``cutaway_type`` / ``shot_role`` values of ``core.staging``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import re
+import sys
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+SCHEMA_VERSION = "director-pass-v1"
+
+# --------------------------------------------------------------------------------------------- shot sizes
+
+SIZE_CLASSES = ("ECU", "CU", "MCU", "MS", "OTS", "TWO", "MWS", "WS", "EWS", "INSERT", "UNKNOWN")
+CLOSE = frozenset({"ECU", "CU"})
+FACE = frozenset({"ECU", "CU", "MCU"})
+OPEN = frozenset({"OTS", "TWO", "MWS", "WS", "EWS", "INSERT"})
+WIDE = frozenset({"MWS", "WS", "EWS"})
+ESTABLISHING = frozenset({"WS", "EWS"})   # a medium wide shows a person, not the geography
+
+FRAMING_LENS = {
+    "Wide Establishing Shot": 24, "Wide Shot": 28, "Wide Group Shot": 28, "Medium Wide Shot": 35,
+    "Medium Two-Shot": 35, "Over-the-shoulder Medium Shot": 50, "Medium Shot": 50,
+    "Medium Close-up": 85, "Insert Shot": 100,
+}
+
+
+def size_class(framing: Any) -> str:
+    """Map a free-text Muse framing to one size class."""
+    f = str(framing or "").lower()
+    if not f.strip():
+        return "UNKNOWN"
+    if "insert" in f or "macro" in f:
+        return "INSERT"
+    if "over-the-shoulder" in f or "over the shoulder" in f or re.search(r"\bots\b", f):
+        return "OTS"
+    if "extreme close" in f or re.search(r"\becu\b", f):
+        return "ECU"
+    if "extreme wide" in f or "extreme long" in f:
+        return "EWS"
+    if "medium wide" in f or "medium long" in f or "full shot" in f:
+        return "MWS"
+    if "wide" in f or "establishing" in f or "long shot" in f:
+        return "WS"
+    if "two-shot" in f or "two shot" in f or "group" in f:
+        return "TWO"
+    if "medium close" in f or re.search(r"\bmcu\b", f):
+        return "MCU"
+    if "close" in f:
+        return "CU"
+    if "medium" in f or "cowboy" in f:
+        return "MS"
+    return "UNKNOWN"
+
+
+# --------------------------------------------------------------------------------------------- lexicons
+
+_DETERMINER_START = re.compile(r"\s+(?:the|a|an|her|his|their|its|my|this|that)\b", re.I)
+_NEW_PLACE_LINE = re.compile(r"(?:In|At|Inside|Outside|Across)\b")
+_VEHICLE = re.compile(r"\b(?:car|taxi|truck|van|bus)\b", re.I)
+_TIME_CUE = re.compile(
+    r"\b(?:(?:\w+|\d+) (?:minutes?|hours?|days?|weeks?|months?|years?) (?:later|after|behind)"
+    r"|later|that (?:evening|night|morning|afternoon)|next (?:morning|day|week|evening)|the following \w+"
+    r"|within \d+ (?:hours?|days?)|at \d{1,2}:\d{2}|late at night|at (?:dawn|sunrise|sunset|dusk|night)"
+    r"|in the (?:morning|evening)|meanwhile)\b",
+    re.I,
+)
+_ARRIVE = re.compile(
+    r"\b(?:arriv\w*|enter\w*|walk\w*|step\w* (?:in|onto|into|out|off|up)|appear\w*|approach\w*|come\w* in|"
+    r"push\w* (?:in|out|through)|turn\w* the corner|run\w*|hurr\w*|rush\w*|stride\w*)\b",
+    re.I,
+)
+_EXIT = re.compile(r"\b(?:walk\w* (?:out|away|back|off)|leav\w*|exit\w*|turn\w* and walk\w*|head\w* (?:out|back))\b", re.I)
+_CROSS = re.compile(r"\b(?:cross\w*|circl\w*|walk\w* around|moves? to the other side|swap\w* places)\b", re.I)
+_CROWD = re.compile(r"\b(?:passengers|crowd|onlookers|bystanders|people (?:watch|stare|turn)|the cabin|cabin goes|"
+                    r"waiting passengers|the whole room|the room goes|spectators|audience)\b", re.I)
+
+# Physical event chain verbs (present form -> past forms). Present tense = the step is shown.
+_ACTION_VERBS: Dict[str, Tuple[str, ...]] = {
+    "grab": ("grabbed",), "snatch": ("snatched",), "rip": ("ripped",), "yank": ("yanked",),
+    "tear": ("tore", "torn"), "pull": ("pulled",), "shove": ("shoved",), "push": ("pushed",),
+    "slap": ("slapped",), "hit": ("hit",), "strike": ("struck",), "punch": ("punched",),
+    "throw": ("threw", "thrown"), "toss": ("tossed",), "drop": ("dropped",), "knock": ("knocked",),
+    "kick": ("kicked",), "smash": ("smashed",), "break": ("broke", "broken"), "unclip": ("unclipped",),
+    "hand": ("handed",), "give": ("gave", "given"), "take": ("took", "taken"), "remove": ("removed",),
+    "snap": ("snapped",), "fling": ("flung",), "spill": ("spilled", "spilt"),
+}
+_CONTACT_VERBS = frozenset({"grab", "snatch", "rip", "yank", "tear", "shove", "push", "slap", "hit", "strike",
+                            "punch", "kick"})
+_RELEASE_VERBS = frozenset({"throw", "toss", "drop", "knock", "fling", "spill", "smash", "break"})
+_SETUP = re.compile(r"\b(?:lung\w*|reach\w* (?:out|for|toward|towards)|reaching|step\w* (?:closer|toward|towards|in)|"
+                    r"lean\w* in|advanc\w*|approach\w*|raises? (?:a|her|his|their|one) (?:hand|arm|fist)|"
+                    r"closes? the distance|inches from|moves? toward)\b", re.I)
+_RESULT = re.compile(r"\b(?:on the (?:floor|carpet|ground|counter|table|desk)|hits the|lands?|falls?|lies|lying|"
+                     r"red line|mark on|bruise|broken|snapped|torn|spilled|scattered|now holds|empty)\b", re.I)
+_RESULT_ONLY = re.compile(r"\b(?:has|have|had) (?:just |already )?(\w+)\b|\balready (\w+ed)\b", re.I)
+_BUSINESS = re.compile(
+    r"\b(?:walk\w*|turn\w*|lean\w*|hold\w*|holding|step\w*|look\w*|glanc\w*|lift\w*|lower\w*|set\w*|pick\w*|"
+    r"point\w*|fold\w*|sit\w*|sits|stand\w*|work\w*|typ\w*|pour\w*|adjust\w*|straighten\w*|jab\w*|scan\w*|"
+    r"raise\w*|nod\w*|shak\w*|smil\w*|laugh\w*|glar\w*|stare\w*|tilt\w*|shift\w*|pac\w*|read\w*|writ\w*|"
+    r"drive\w*|wip\w*|tap\w*|grip\w*|press\w*|pull\w*|push\w*|gestur\w*|extend\w*|cross\w*|breath\w*|"
+    r"handset|phone|headset|radio|eyes|jaw|hand|palm|finger|shoulder)\b",
+    re.I,
+)
+_PEAK = re.compile(
+    r"\b(?:tears?|wet|snaps?|freez\w*|frozen|mouth opens|no sound|breath\w*|exhal\w*|swallow\w*|blink\w*|"
+    r"trembl\w*|crack\w*|whisper\w*|silence|silent|jaw tightens|colou?r drains|burns|realis\w*|realiz\w*|"
+    r"decides|stares?|vein|flushed|still|sinks?|drains?)\b",
+    re.I,
+)
+_TITLES = {"captain", "officer", "judge", "miss", "mr", "mrs", "ms", "dr", "the", "first", "lead", "agent"}
+# A name made of these words is a role, not a person ("Gate Agent", "OCC Dispatcher", "Brianna's Mother").
+_ROLE_NOUNS = {"agent", "dispatcher", "passenger", "mother", "father", "teen", "hopeful", "guard", "nurse",
+               "driver", "clerk", "waiter", "reporter", "attendant", "man", "woman", "boy", "girl", "stranger"}
+
+
+def _is_role_name(name: str) -> bool:
+    return any(w.lower().strip(".'") in _ROLE_NOUNS for w in name.split())
+
+
+# --------------------------------------------------------------------------------------------- config / model
+
+@dataclass
+class DirectorPassConfig:
+    max_fill_ratio: float = 0.25          # hard cap of added shots vs source beats
+    target_fill_ratio: float = 0.15       # informational lower target (never padded to reach it)
+    cu_share_max: float = 0.25            # CU+ECU per scene
+    face_share_max: float = 0.50          # MCU+CU+ECU per scene (matches compiler MCU_CU_OVERLOAD)
+    cu_run_max: int = 2                   # consecutive CU/ECU
+    tight_run_max: int = 3                # consecutive MCU/CU/ECU (matches compiler audit_coverage)
+    establish_window: int = 2             # an open wide in the first N beats of a run establishes it
+    monologue_run: int = 3                # same speaker lines in a row before a listener shot is due
+    min_scene_beats_for_budget: int = 4
+    adjust_framing: bool = True
+    fill_gaps: bool = True
+    mark_lead_face: bool = True
+    use_drafter: bool = False             # LLM step for chain gaps a rule cannot fill
+    frozen_beat_ids: frozenset = frozenset()   # beats with approved stills: never re-framed
+    fill_trim_s: Dict[str, float] = field(default_factory=lambda: {
+        "establish": 4.0, "time": 4.0, "movement": 5.0, "arrival": 4.0, "chain_step": 3.0,
+        "listener": 3.0, "onlooker": 3.0, "prop_insert": 2.5,
+    })
+
+
+FILL_PRIORITY = ("time", "establish", "chain_step", "movement", "arrival", "listener", "onlooker", "prop_insert")
+
+
+@dataclass
+class _Fill:
+    cls: str
+    before_index: int            # insert before this source index (len(beats) = append)
+    anchor_beat_id: str
+    reason: str
+    beat: Dict[str, Any]
+    source_excerpt: str = ""
+    source_beat_id: str = ""
+
+
+# --------------------------------------------------------------------------------------------- helpers
+
+def _t(v: Any) -> str:
+    return v.strip() if isinstance(v, str) else ""
+
+
+def _text(b: Dict[str, Any]) -> str:
+    return " ".join(x for x in (_t(b.get("action_summary")), _t(b.get("camera_angle"))) if x)
+
+
+def _is_dialogue(b: Dict[str, Any]) -> bool:
+    return bool(_t(b.get("dialogue")))
+
+
+def _is_silent(b: Dict[str, Any]) -> bool:
+    return not _t(b.get("dialogue")) and not _t(b.get("narration"))
+
+
+def _scene_key(b: Dict[str, Any]) -> str:
+    return _t(b.get("scene_id")) or _t(b.get("location")) or "SCENE"
+
+
+class _Cast:
+    """Name / id lookup for characters of the bible."""
+
+    def __init__(self, bible: Dict[str, Any]):
+        self.by_id: Dict[str, Dict[str, Any]] = {}
+        self.tokens: List[Tuple[str, str]] = []   # (lowercase phrase, id), longest first
+        for c in bible.get("characters") or []:
+            if not isinstance(c, dict) or not c.get("id"):
+                continue
+            cid = c["id"]
+            self.by_id[cid] = c
+            phrases = {cid.lower(), re.sub(r"^char_", "", cid.lower()).replace("_", " ")}
+            if not _is_role_name(_t(c.get("name"))):   # role names match only as a whole phrase
+                for tok in re.findall(r"[A-Za-z][A-Za-z'-]+", _t(c.get("name"))):
+                    if tok.lower() not in _TITLES and len(tok) > 2:
+                        phrases.add(tok.lower())
+            name = _t(c.get("name")).lower()
+            if name:
+                phrases.add(name)
+            for p in phrases:
+                if p:
+                    self.tokens.append((p, cid))
+        self.tokens.sort(key=lambda x: -len(x[0]))
+
+    def name(self, cid: str) -> str:
+        c = self.by_id.get(cid) or {}
+        full = _t(c.get("name"))
+        if not full:
+            return re.sub(r"^CHAR_", "", cid).replace("_", " ").title()
+        if _is_role_name(full):
+            head, *rest = full.split()
+            tail = " ".join(w.lower() for w in rest)
+            return f"{head} {tail}".strip() if head.endswith("'s") else f"the {full.lower()}"
+        words = [w for w in full.split() if w.lower().strip(".") not in _TITLES]
+        return words[0] if words else full
+
+    def resolve(self, text: str) -> Optional[str]:
+        low = _t(text).lower()
+        if not low:
+            return None
+        for phrase, cid in self.tokens:
+            if phrase == low or re.search(rf"\b{re.escape(phrase)}\b", low):
+                return cid
+        return None
+
+    def last_mention(self, text: str) -> Optional[Tuple[int, str]]:
+        """(end position, id) of the last character mention in text."""
+        low = text.lower()
+        best: Optional[Tuple[int, str]] = None
+        for phrase, cid in self.tokens:
+            for m in re.finditer(rf"\b{re.escape(phrase)}\b", low):
+                if best is None or m.end() > best[0]:
+                    best = (m.end(), cid)
+        return best
+
+    def mentioned(self, text: str) -> List[Tuple[int, str]]:
+        """(position, id) of character mentions in text."""
+        low = text.lower()
+        found: Dict[str, int] = {}
+        for phrase, cid in self.tokens:
+            m = re.search(rf"\b{re.escape(phrase)}\b", low)
+            if m and (cid not in found or m.start() < found[cid]):
+                found[cid] = m.start()
+        return sorted((pos, cid) for cid, pos in found.items())
+
+
+def _time_cue(b: Dict[str, Any]) -> Optional["re.Match[str]"]:
+    """A time jump that opens the beat ("Three hours later, ..."); a cue deep in the sentence is not one."""
+    m = _TIME_CUE.search(_t(b.get("action_summary")))
+    return m if m and m.start() <= 24 else None
+
+
+def _fill_class(b: Dict[str, Any]) -> str:
+    dp = b.get("director_pass") if isinstance(b.get("director_pass"), dict) else {}
+    return str(dp.get("class") or "") if dp.get("inserted") else ""
+
+
+def _opens_time(beats: List[Dict[str, Any]], i: int) -> bool:
+    """Beat i starts a new time: our own time wide, or a time cue not already opened by that wide."""
+    if _fill_class(beats[i]) == "time":
+        return True
+    return bool(_time_cue(beats[i])) and not (i and _fill_class(beats[i - 1]) == "time")
+
+
+def _runs(beats: List[Dict[str, Any]]) -> List[Tuple[int, int]]:
+    """Index ranges [start, end) of consecutive beats at one location, chapter and time."""
+    runs: List[Tuple[int, int]] = []
+    start = 0
+    for i in range(1, len(beats) + 1):
+        if i == len(beats) or _opens_time(beats, i) or (
+            _t(beats[i].get("location")), _t(beats[i].get("chapter_id"))
+        ) != (_t(beats[start].get("location")), _t(beats[start].get("chapter_id"))):
+            if beats:
+                runs.append((start, i))
+            start = i
+    return runs
+
+
+def _verb_present(verb: str) -> str:
+    if verb.endswith(("sh", "ch", "ss", "x", "z", "o")):
+        return verb + "es"
+    return verb + "s"
+
+
+def _shown_actions(text: str) -> List[str]:
+    """Action verbs shown in the present tense (not as an already-finished result)."""
+    low = text.lower()
+    shown = []
+    for verb in _ACTION_VERBS:
+        for m in re.finditer(rf"\b{verb}(?:s|es|ing)?\b", low):
+            before = low[max(0, m.start() - 16):m.start()]
+            if re.search(r"\b(?:has|have|had)\s+(?:just\s+|already\s+)?$", before):
+                continue
+            if verb == "hand" and not re.search(r"\bhands?\s+(?:it|the|her|his|him|over|back)\b", low[m.start():m.start() + 20]):
+                continue  # "hand" as a noun
+            shown.append(verb)
+            break
+    return shown
+
+
+def _finished_actions(text: str) -> List[Tuple[str, str, int, int]]:
+    """(verb, past form, start, end) for 'has just tossed' style results whose action may never be shown."""
+    out = []
+    for m in _RESULT_ONLY.finditer(text):
+        word = (m.group(1) or m.group(2) or "").lower()
+        for verb, pasts in _ACTION_VERBS.items():
+            if word in pasts:
+                out.append((verb, word, m.start(), m.end()))
+    return out
+
+
+def _peak_score(b: Dict[str, Any], is_last: bool) -> int:
+    text = f"{_t(b.get('action_summary'))} {_t(b.get('subtext'))}"
+    score = 2 * len(_PEAK.findall(text))
+    if _is_silent(b):
+        score += 1
+    if is_last:
+        score += 1
+    line = _t(b.get("dialogue"))
+    if line and (len(line.split()) <= 5 or "!" in line):
+        score += 1
+    return score
+
+
+def _listener_of(b: Dict[str, Any], cast: _Cast) -> Optional[str]:
+    contract = b.get("contract") if isinstance(b.get("contract"), dict) else {}
+    speaker = cast.resolve(_t(b.get("speaker")))
+    addressee = contract.get("addressee")
+    present = [c for c in b.get("characters_present") or [] if c != speaker]
+    if isinstance(addressee, str) and addressee in present:
+        return addressee
+    return present[0] if len(present) == 1 else None
+
+
+# --------------------------------------------------------------------------------------------- statistics
+
+def size_histogram(beats: Iterable[Dict[str, Any]]) -> Dict[str, int]:
+    hist = Counter(size_class(b.get("framing")) for b in beats)
+    return {k: hist.get(k, 0) for k in SIZE_CLASSES if hist.get(k, 0)}
+
+
+def stats(beats: List[Dict[str, Any]]) -> Dict[str, Any]:
+    n = len(beats) or 1
+    hist = size_histogram(beats)
+    close = sum(hist.get(k, 0) for k in CLOSE)
+    face = sum(hist.get(k, 0) for k in FACE)
+    open_ = sum(hist.get(k, 0) for k in OPEN)
+    return {
+        "shots": len(beats),
+        "histogram": hist,
+        "cu_share": round(close / n, 3),
+        "face_share": round(face / n, 3),
+        "open_share": round(open_ / n, 3),
+        "max_cu_run": _max_run(beats, CLOSE),
+        "max_tight_run": _max_run(beats, FACE),
+    }
+
+
+def _max_run(beats: List[Dict[str, Any]], classes: frozenset) -> int:
+    best = cur = 0
+    prev_run_key = None
+    for b in beats:
+        key = (_t(b.get("location")), _t(b.get("chapter_id")))
+        if key != prev_run_key:
+            cur = 0
+        prev_run_key = key
+        cur = cur + 1 if size_class(b.get("framing")) in classes else 0
+        best = max(best, cur)
+    return best
+
+
+# --------------------------------------------------------------------------------------------- validators
+
+def _finding(code: str, beat: Optional[Dict[str, Any]], detail: str, severity: str = "WARN", **extra) -> Dict[str, Any]:
+    row = {"code": code, "severity": severity, "beat_id": (beat or {}).get("beat_id"),
+           "scene": _scene_key(beat) if beat else None, "detail": detail}
+    row.update(extra)
+    return row
+
+
+def validate(beats: List[Dict[str, Any]], bible: Dict[str, Any],
+             config: Optional[DirectorPassConfig] = None) -> List[Dict[str, Any]]:
+    """Deterministic directing findings on a beat list (read-only)."""
+    cfg = config or DirectorPassConfig()
+    cast = _Cast(bible)
+    findings: List[Dict[str, Any]] = []
+    findings += _check_size_budget(beats, cfg)
+    findings += _check_runs(beats, cfg)
+    findings += _check_jump_cuts(beats)
+    findings += _check_establishing(beats, cfg)
+    findings += _check_screen_direction(beats, cast)
+    # silent fills (wides, listeners, inserts) do not break a cause -> action -> result window
+    findings += _check_chains([b for b in beats if _fill_class(b) in ("", "chain_step")], cast)
+    findings += _check_dialogue(beats, cast, cfg)
+    return findings
+
+
+def _scenes(beats: List[Dict[str, Any]]) -> Dict[str, List[int]]:
+    out: Dict[str, List[int]] = {}
+    for i, b in enumerate(beats):
+        out.setdefault(_scene_key(b), []).append(i)
+    return out
+
+
+def _check_size_budget(beats, cfg) -> List[Dict[str, Any]]:
+    rows = []
+    for scene, idx in _scenes(beats).items():
+        if len(idx) < cfg.min_scene_beats_for_budget:
+            continue
+        sizes = [size_class(beats[i].get("framing")) for i in idx]
+        cu = sum(s in CLOSE for s in sizes)
+        face = sum(s in FACE for s in sizes)
+        if cu / len(idx) > cfg.cu_share_max:
+            rows.append(_finding("CU_BUDGET", beats[idx[0]],
+                                 f"{scene}: CU/ECU {cu}/{len(idx)} > {int(cfg.cu_share_max * 100)}%"))
+        if face / len(idx) > cfg.face_share_max:
+            rows.append(_finding("FACE_SHARE", beats[idx[0]],
+                                 f"{scene}: MCU/CU/ECU {face}/{len(idx)} > {int(cfg.face_share_max * 100)}%"))
+    return rows
+
+
+def _check_runs(beats, cfg) -> List[Dict[str, Any]]:
+    rows = []
+    for start, end in _runs(beats):
+        cu = tight = 0
+        for i in range(start, end):
+            s = size_class(beats[i].get("framing"))
+            cu = cu + 1 if s in CLOSE else 0
+            tight = tight + 1 if s in FACE else 0
+            if cu == cfg.cu_run_max + 1:
+                rows.append(_finding("CU_RUN", beats[i], f"{cu} CU/ECU in a row"))
+            if tight == cfg.tight_run_max + 1:
+                rows.append(_finding("TIGHT_RUN", beats[i], f"{tight} MCU/CU/ECU in a row"))
+    return rows
+
+
+def _check_jump_cuts(beats) -> List[Dict[str, Any]]:
+    rows = []
+    for i in range(1, len(beats)):
+        a, b = beats[i - 1], beats[i]
+        if _same_setup(a, b) and _t(a.get("framing")).lower() == _t(b.get("framing")).lower() \
+                and _t(a.get("chapter_id")) == _t(b.get("chapter_id")):
+            rows.append(_finding("JUMP_CUT", b, f"same person, same place, same '{_t(b.get('framing'))}' twice"))
+    return rows
+
+
+def _needs_establishing(beats, runs) -> List[Tuple[int, int, str]]:
+    """(run start, run end, why) for runs that open a new place (per chapter) or a new time."""
+    out = []
+    seen: Dict[str, set] = {}
+    for start, end in runs:
+        b = beats[start]
+        chapter, loc = _t(b.get("chapter_id")), _t(b.get("location"))
+        time_cue = _time_cue(b)
+        new_place = loc not in seen.setdefault(chapter, set())
+        seen[chapter].add(loc)
+        if time_cue:
+            out.append((start, end, f"time jump '{time_cue.group(0)}'"))
+        elif new_place:
+            out.append((start, end, "first time at this location in the chapter"))
+    return out
+
+
+def _established(beats, start, end, window) -> bool:
+    return any(size_class(beats[i].get("framing")) in ESTABLISHING for i in range(start, min(end, start + window)))
+
+
+def _check_establishing(beats, cfg) -> List[Dict[str, Any]]:
+    rows = []
+    for start, end, why in _needs_establishing(beats, _runs(beats)):
+        if not _established(beats, start, end, cfg.establish_window):
+            rows.append(_finding("MISSING_ESTABLISHING", beats[start],
+                                 f"{_t(beats[start].get('location'))}: {why}; no wide in the first "
+                                 f"{cfg.establish_window} shots"))
+    return rows
+
+
+_SIDE = re.compile(r"(screen|frame)[- ](left|right)", re.I)
+
+
+def _sides(b: Dict[str, Any], cast: _Cast) -> Dict[str, str]:
+    """Character -> screen side declared by this beat (camera_angle, action text, listener anchor)."""
+    sides: Dict[str, str] = {}
+    for field_name in ("camera_angle", "action_summary"):
+        text = _t(b.get(field_name))
+        for sentence in re.split(r"[.;]", text):
+            for m in _SIDE.finditer(sentence):
+                last = cast.last_mention(sentence[:m.start()])
+                if not last:
+                    continue
+                between = sentence[last[0]:m.start()]
+                if re.search(r"\b(?:look\w*|gaz\w*|eyes|toward|towards|reach\w*|points?|arm|hand)\b", between, re.I):
+                    continue   # a gaze or a reach toward a side, not where the character stands
+                sides[last[1]] = m.group(2).lower()
+    contract = b.get("contract") if isinstance(b.get("contract"), dict) else {}
+    anchor = contract.get("listener_anchor") if isinstance(contract.get("listener_anchor"), dict) else {}
+    if anchor.get("character") and str(anchor.get("side", "")).lower() in ("left", "right"):
+        sides.setdefault(anchor["character"], str(anchor["side"]).lower())
+    return sides
+
+
+def _check_screen_direction(beats, cast) -> List[Dict[str, Any]]:
+    rows = []
+    for scene, idx in _scenes(beats).items():
+        known: Dict[str, str] = {}
+        for i in idx:
+            b = beats[i]
+            if _CROSS.search(_t(b.get("action_summary"))):
+                known.clear()  # the shot walks the audience across the line
+            for cid, side in _sides(b, cast).items():
+                if cid in known and known[cid] != side:
+                    rows.append(_finding("SCREEN_DIRECTION_FLIP", b,
+                                         f"{cast.name(cid)} was screen-{known[cid]}, now screen-{side} "
+                                         f"with no crossing shot", character_id=cid))
+                known[cid] = side
+    return rows
+
+
+def _check_chains(beats, cast) -> List[Dict[str, Any]]:
+    rows = []
+    for start, end in _runs_by_scene(beats):
+        for i in range(start, end):
+            b = beats[i]
+            text = _t(b.get("action_summary"))
+            window_before = [_t(beats[j].get("action_summary")) for j in range(max(start, i - 3), i)]
+            for verb, past, _, _ in _finished_actions(text):
+                if not any(verb in _shown_actions(t) for t in window_before + [text]):
+                    rows.append(_finding("CHAIN_RESULT_WITHOUT_ACTION", b,
+                                         f"'{past}' is shown only as a finished result; the action itself is "
+                                         f"never on screen", verb=verb))
+            shown = _shown_actions(text)
+            if _SETUP.search(text) and not shown:
+                later = [beats[j] for j in range(i + 1, min(end, i + 3))]
+                if not any(_shown_actions(_t(x.get("action_summary"))) for x in later):
+                    rows.append(_finding("CHAIN_SETUP_WITHOUT_ACTION", b,
+                                         "a setup (approach/lunge/reach) is never followed by the action "
+                                         "in the next shots"))
+            for verb in shown:
+                if verb in _CONTACT_VERBS:
+                    prev = window_before[-1:] if window_before else []
+                    if not _SETUP.search(text) and not any(_SETUP.search(t) for t in prev):
+                        rows.append(_finding("CHAIN_ACTION_WITHOUT_SETUP", b,
+                                             f"'{verb}' with no approach/reach shown before it", verb=verb))
+                if verb in _RELEASE_VERBS:
+                    later_text = " ".join(_t(beats[j].get("action_summary")) for j in range(i, min(end, i + 4)))
+                    after_verb = text.lower().split(verb, 1)[-1]
+                    obj = re.search(r"\bthe ([a-z]+(?: [a-z]+)?)", after_verb)
+                    obj_seen = bool(obj) and later_text.lower().count(obj.group(1)) > 1
+                    if not _RESULT.search(later_text) and not obj_seen:
+                        rows.append(_finding("CHAIN_ACTION_WITHOUT_RESULT", b,
+                                             f"'{verb}' with no visible result in the next shots", verb=verb))
+    return rows
+
+
+def _runs_by_scene(beats) -> List[Tuple[int, int]]:
+    """Ranges of consecutive beats in one scene id (intercut location changes stay in the scene)."""
+    out = []
+    start = 0
+    for i in range(1, len(beats) + 1):
+        if i == len(beats) or _scene_key(beats[i]).split("_")[0] != _scene_key(beats[start]).split("_")[0]:
+            if beats:
+                out.append((start, i))
+            start = i
+    return out
+
+
+def _check_dialogue(beats, cast, cfg) -> List[Dict[str, Any]]:
+    rows = []
+    for start, end in _runs(beats):
+        lines = [i for i in range(start, end) if _is_dialogue(beats[i])]
+        if len(lines) >= 3 and len({_t(beats[i].get("speaker")) for i in lines}) >= 2:
+            first = lines[0]
+            if not any(size_class(beats[j].get("framing")) in OPEN for j in range(start, first + 1)):
+                rows.append(_finding("DIALOGUE_NO_MASTER", beats[first],
+                                     "dialogue exchange opens on a single; no master/two-shot/OTS first"))
+        same = 0
+        prev_speaker = None
+        for i in range(start, end):
+            b = beats[i]
+            if _is_dialogue(b):
+                spk = _t(b.get("speaker"))
+                same = same + 1 if spk == prev_speaker else 1
+                prev_speaker = spk
+                if same == cfg.monologue_run:
+                    rows.append(_finding("LONG_MONOLOGUE_NO_LISTENER", b,
+                                         f"{same} lines in a row from {spk or 'one speaker'} without the listener"))
+                action = _t(b.get("action_summary"))
+                if len(action.split()) <= 8 and not _BUSINESS.search(_strip_names(action, cast)):
+                    rows.append(_finding("TALKING_HEAD", b, f"line with no physical business: '{action}'",
+                                         severity="INFO"))
+            else:
+                if prev_speaker and _listener_shown(b, prev_speaker, cast):
+                    same = 0
+                    prev_speaker = None
+    return rows
+
+
+def _strip_names(text: str, cast: _Cast) -> str:
+    out = text
+    for phrase, _ in cast.tokens:
+        out = re.sub(rf"\b{re.escape(phrase)}\b", " ", out, flags=re.I)
+    return out
+
+
+def _listener_shown(b: Dict[str, Any], speaker: str, cast: _Cast) -> bool:
+    spk = cast.resolve(speaker)
+    present = [c for c in b.get("characters_present") or [] if c != spk]
+    return bool(present) or size_class(b.get("framing")) in OPEN
+
+
+# --------------------------------------------------------------------------------------------- the pass
+
+def run_director_pass(
+    beats: List[Dict[str, Any]],
+    bible: Dict[str, Any],
+    config: Optional[DirectorPassConfig] = None,
+    drafter: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """Return {beats, added, adjusted, rejected, findings_before, findings_after, stats_before, stats_after}."""
+    cfg = config or DirectorPassConfig()
+    cast = _Cast(bible)
+    source = [copy.deepcopy(b) for b in beats if not (b.get("director_pass") or {}).get("inserted")]
+    findings_before = validate(source, bible, cfg)
+    stats_before = stats(source)
+
+    adjusted: List[Dict[str, Any]] = []
+    if cfg.adjust_framing:
+        adjusted += _rebalance(source, cast, cfg)
+    if cfg.mark_lead_face:
+        adjusted += _mark_lead_face(source)
+
+    fills: List[_Fill] = []
+    rejected: List[Dict[str, Any]] = []
+    if cfg.fill_gaps:
+        fills = _plan_fills(source, bible, cast, cfg, drafter, rejected)
+    cap = max(1, int(len(source) * cfg.max_fill_ratio)) if cfg.max_fill_ratio > 0 else 0  # a tiny scene still gets its wide
+    rank = {c: i for i, c in enumerate(FILL_PRIORITY)}
+    ordered = sorted(fills, key=lambda f: (rank[f.cls], f.before_index))
+    kept, dropped = ordered[:cap], ordered[cap:]
+    for f in dropped:
+        rejected.append({"class": f.cls, "anchor_beat_id": f.anchor_beat_id, "reason": "fill cap reached"})
+
+    out = _merge(source, kept, cfg)
+    added = [{
+        "beat_id": f.beat["beat_id"], "class": f.cls, "anchor_beat_id": f.anchor_beat_id,
+        "framing": f.beat["framing"], "action_summary": f.beat["action_summary"], "reason": f.reason,
+        **({"source_excerpt": f.source_excerpt, "source_beat_id": f.source_beat_id} if f.source_excerpt else {}),
+    } for f in sorted(kept, key=lambda f: out.index(f.beat))]
+    findings_after = validate(out, bible, cfg)
+    n_src = len(source) or 1
+    if len(kept) > cap:
+        findings_after.append(_finding("FILL_CAP_EXCEEDED", None, f"{len(kept)}/{n_src} added"))
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "beats": out,
+        "added": added,
+        "adjusted": adjusted,
+        "rejected": rejected,
+        "fill_ratio": round(len(kept) / n_src, 3),
+        "findings_before": findings_before,
+        "findings_after": findings_after,
+        "stats_before": stats_before,
+        "stats_after": stats(out),
+    }
+
+
+# ----------------------------------------------------------------------------------- framing adjustments
+
+def _set_framing(b: Dict[str, Any], framing: str, reason: str, rows: List[Dict[str, Any]]) -> None:
+    old = b.get("framing")
+    b["framing"] = framing
+    if framing in FRAMING_LENS:
+        b["lens_mm"] = FRAMING_LENS[framing]
+    b.setdefault("director_pass", {}).setdefault("adjusted", []).append(
+        {"field": "framing", "before": old, "after": framing, "reason": reason})
+    rows.append({"beat_id": b.get("beat_id"), "field": "framing", "before": old, "after": framing, "reason": reason})
+
+
+def _can_touch(b: Dict[str, Any], cfg: DirectorPassConfig) -> bool:
+    return (b.get("beat_id") not in cfg.frozen_beat_ids and not b.get("staging")
+            and not b.get("cutaway_type"))
+
+
+def _same_setup(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Same place and the same single person: an equal framing between them is a jump cut."""
+    ca, cb = a.get("characters_present") or [], b.get("characters_present") or []
+    return (_t(a.get("location")) == _t(b.get("location")) and len(ca) == 1 and ca == cb
+            and _t(a.get("camera_angle")).lower() == _t(b.get("camera_angle")).lower())
+
+
+def _loosen(beats: List[Dict[str, Any]], i: int) -> Optional[str]:
+    """A looser framing for beat i that does not repeat a neighbour's framing on the same person."""
+    b = beats[i]
+    contract = b.get("contract") if isinstance(b.get("contract"), dict) else {}
+    anchor = contract.get("listener_anchor") if isinstance(contract.get("listener_anchor"), dict) else {}
+    options = ["Medium Shot", "Medium Wide Shot"]
+    if _is_dialogue(b) and anchor.get("mode") == "OTS_FOREGROUND":
+        options.insert(0, "Over-the-shoulder Medium Shot")
+    blocked = {_t(beats[j].get("framing")).lower() for j in (i - 1, i + 1)
+               if 0 <= j < len(beats) and _same_setup(b, beats[j])}
+    return next((f for f in options if f.lower() not in blocked), None)
+
+
+def _rebalance(beats: List[Dict[str, Any]], cast: _Cast, cfg: DirectorPassConfig) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    # 1. dialogue master first: an exchange that opens on a single opens on a two-shot instead
+    for start, end in _runs(beats):
+        lines = [i for i in range(start, end) if _is_dialogue(beats[i])]
+        if len(lines) < 3 or len({_t(beats[i].get("speaker")) for i in lines}) < 2:
+            continue
+        first = lines[0]
+        if any(size_class(beats[j].get("framing")) in OPEN for j in range(start, first + 1)):
+            continue
+        b = beats[first]
+        if len(b.get("characters_present") or []) >= 2 and _can_touch(b, cfg):
+            _set_framing(b, "Medium Two-Shot", "dialogue master first: geography before singles", rows)
+
+    for scene, idx in _scenes(beats).items():
+        last = idx[-1]
+        score = {i: _peak_score(beats[i], i == last) for i in idx}
+        # 2. CU budget: keep the strongest peaks, loosen the rest
+        cu = [i for i in idx if size_class(beats[i].get("framing")) in CLOSE]
+        allowed = max(1, int(len(idx) * cfg.cu_share_max)) if len(idx) >= cfg.min_scene_beats_for_budget else 1
+        if len(cu) > allowed:
+            keep = set(sorted(cu, key=lambda i: (-score[i], i))[:allowed])
+            for i in cu:
+                if i not in keep and _can_touch(beats[i], cfg) and _loosen(beats, i):
+                    _set_framing(beats[i], _loosen(beats, i),
+                                 f"CU budget {allowed}/{len(idx)} in {scene}: close-up saved for stronger peaks", rows)
+        # 3. face share: loosen the weakest MCUs
+        if len(idx) >= cfg.min_scene_beats_for_budget:
+            limit = int(len(idx) * cfg.face_share_max)
+            face = [i for i in idx if size_class(beats[i].get("framing")) in FACE]
+            for i in sorted(face, key=lambda i: (score[i], i)):
+                if len([j for j in idx if size_class(beats[j].get("framing")) in FACE]) <= limit:
+                    break
+                if size_class(beats[i].get("framing")) == "MCU" and _can_touch(beats[i], cfg) and _loosen(beats, i):
+                    _set_framing(beats[i], _loosen(beats, i),
+                                 f"face share over {int(cfg.face_share_max * 100)}% in {scene}", rows)
+    # 4. runs: break CU runs > cu_run_max and tight runs > tight_run_max at the weakest shot
+    for classes, limit, label in ((CLOSE, cfg.cu_run_max, "CU run"), (FACE, cfg.tight_run_max, "tight run")):
+        for start, end in _runs(beats):
+            changed = True
+            while changed:
+                changed = False
+                run: List[int] = []
+                for i in range(start, end + 1):
+                    if i < end and size_class(beats[i].get("framing")) in classes:
+                        run.append(i)
+                        continue
+                    if len(run) > limit:
+                        cand = [j for j in run[1:-1] or run if _can_touch(beats[j], cfg) and _loosen(beats, j)]
+                        if cand:
+                            j = min(cand, key=lambda k: (_peak_score(beats[k], False), k))
+                            _set_framing(beats[j], _loosen(beats, j), f"{label} over {limit}", rows)
+                            changed = True
+                            break
+                    run = []
+    return rows
+
+
+def _mark_lead_face(beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Wides / inserts / backs without a line: identity rides on costume + continuity, not the face."""
+    rows = []
+    for b in beats:
+        if "lead_face_required" in b or _is_dialogue(b):
+            continue
+        size = size_class(b.get("framing"))
+        back = re.search(r"\b(?:from behind|back to (?:the )?camera|walks? away|over (?:his|her|their) shoulder)\b",
+                         _text(b), re.I)
+        if size in WIDE or size == "INSERT" or back:
+            b["lead_face_required"] = False
+            rows.append({"beat_id": b.get("beat_id"), "field": "lead_face_required", "before": None,
+                         "after": False, "reason": f"{size}{' from behind' if back else ''}: identity by costume"})
+    return rows
+
+
+# ------------------------------------------------------------------------------------------- gap fills
+
+def _base_fill(anchor: Dict[str, Any], cls: str, n: int, cfg: DirectorPassConfig, *, framing: str,
+               action: str, characters: List[str], reason: str, lead_face: bool,
+               generability: Tuple[str, str], location: Optional[str] = None) -> Dict[str, Any]:
+    bid = f"{anchor.get('beat_id') or 'B'}__dp_{cls}{n}"
+    sid = f"{anchor.get('shot_id') or bid}__dp_{cls}{n}"
+    beat = {
+        k: anchor[k] for k in ("chapter_id", "chapter_title", "scene_id", "location", "wardrobe_override")
+        if k in anchor
+    }
+    if location:
+        beat["location"] = location
+    t0 = anchor.get("source_start_s")
+    beat.update({
+        "beat_id": bid, "shot_id": sid, "characters_present": characters, "speaker": None,
+        "framing": framing, "lens_mm": FRAMING_LENS.get(framing, 50),
+        "action_summary": action[:1].upper() + action[1:],
+        "dialogue": None, "camera_motion": "static", "post_camera_motion": "static",
+        "source_start_s": t0, "source_end_s": t0,
+        "source_reference": "director_pass gap-fill (no source line)",
+        "generability": {"level": generability[0], "reason": generability[1]},
+        "target_trim_duration_s": cfg.fill_trim_s.get(cls, 3.5),
+        "lead_face_required": lead_face,
+        "director_pass": {"inserted": True, "class": cls, "anchor_beat_id": anchor.get("beat_id"),
+                          "reason": reason, "story_event": False, "new_dialogue": False},
+    })
+    if cls == "establish" or cls == "time":
+        beat["shot_role"] = "establishing"
+    elif cls == "listener":
+        beat["shot_role"], beat["cutaway_type"] = "reaction", "reaction"
+    elif cls == "prop_insert":
+        beat["shot_role"], beat["cutaway_type"] = "insert", "prop_insert"
+    return beat
+
+
+def _loc(bible: Dict[str, Any], loc_id: str) -> Dict[str, Any]:
+    return next((l for l in bible.get("locations") or [] if isinstance(l, dict) and l.get("id") == loc_id), {})
+
+
+def _first_sentence(text: str) -> str:
+    text = _t(text)
+    return re.split(r"(?<=[.;:])\s", text, 1)[0].rstrip(".;:") if text else ""
+
+
+def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
+    fills: List[_Fill] = []
+    counter: Counter = Counter()
+
+    def add(cls, before, anchor, reason, **kw) -> _Fill:
+        counter[(anchor.get("beat_id"), cls)] += 1
+        excerpt = kw.pop("source_excerpt", "")
+        src = kw.pop("source_beat_id", "")
+        f = _Fill(cls, before, anchor.get("beat_id"), reason,
+                  _base_fill(anchor, cls, counter[(anchor.get("beat_id"), cls)], cfg, reason=reason, **kw),
+                  excerpt, src)
+        fills.append(f)
+        return f
+
+    runs = _runs(beats)
+    need_est = {start: why for start, _, why in _needs_establishing(beats, runs)}
+    travel: Dict[Tuple[str, str], str] = {}
+
+    for k, (start, end) in enumerate(runs):
+        first = beats[start]
+        loc_id = _t(first.get("location"))
+        loc = _loc(bible, loc_id)
+        loc_name = _t(loc.get("name")) or loc_id
+        # movement between places: a character leaves the previous run and opens this one
+        prev = runs[k - 1] if k else None
+        mover = None
+        if prev and _t(beats[prev[0]].get("chapter_id")) == _t(first.get("chapter_id")) \
+                and not _time_cue(first):
+            last_prev = beats[prev[1] - 1]
+            shared = [c for c in first.get("characters_present") or [] if c in (last_prev.get("characters_present") or [])]
+            same_scene = _scene_key(first).split("_")[0] == _scene_key(last_prev).split("_")[0]
+            new_place_line = _NEW_PLACE_LINE.match(_t(first.get("action_summary")))
+            if shared and same_scene and not new_place_line \
+                    and not _ARRIVE.search(_t(first.get("action_summary"))) \
+                    and not _EXIT.search(_t(last_prev.get("action_summary"))):
+                mover = shared[0]
+        established = _established(beats, start, end, cfg.establish_window)
+        if mover:
+            from_loc = _t(beats[prev[0]].get("location"))
+            from_name = _t(_loc(bible, from_loc).get("name")) or from_loc
+            pair = (from_loc, loc_id)
+            direction = travel.get(pair) or ("right-to-left" if travel.get((loc_id, from_loc)) == "left-to-right"
+                                             else "left-to-right")
+            travel[pair] = direction
+            enter_side = "left" if direction == "left-to-right" else "right"
+            add("movement", start, first,
+                f"{cast.name(mover)} is at {from_name} in one shot and at {loc_name} in the next with no "
+                f"movement between; travel kept {direction}",
+                framing="Wide Shot",
+                action=(f"{cast.name(mover)} {'gets into' if _VEHICLE.search(loc_name) else 'walks into'} "
+                        f"{loc_name} from screen-{enter_side}, moving {direction.replace('-', ' ')}, seen full "
+                        f"figure from a distance."),
+                characters=[mover], lead_face=False, generability=("GREEN", "walk in a wide, no prop handling"))
+            continue  # the movement wide also establishes the place
+        if start in need_est and not established:
+            why = need_est[start]
+            time_cue = _time_cue(first)
+            cls = "time" if time_cue else "establish"
+            look = _first_sentence(loc.get("look_verbatim")) or loc_name
+            light = _t(loc.get("lighting_mood"))
+            when = f", {time_cue.group(0).lower()}" if time_cue else ""
+            add(cls, start, first, f"{loc_name}: {why}; the scene opens on a single with no geography",
+                framing="Wide Establishing Shot",
+                action=(f"Establishing view of {loc_name}{when}: {look}"
+                        f"{'; ' + light if light else ''}. No lead character in frame."),
+                characters=[], lead_face=False, generability=("GREEN", "empty set, no people, no prop handling"))
+
+        # arrivals: a character joins mid-run without being shown arriving
+        recent = set()
+        here = (loc_id, _t(first.get("chapter_id")))
+        for r in runs[:k]:   # anyone already seen at this place in this chapter is not arriving
+            if (_t(beats[r[0]].get("location")), _t(beats[r[0]].get("chapter_id"))) == here:
+                for j in range(*r):
+                    recent.update(beats[j].get("characters_present") or [])
+                    recent.update(cid for _, cid in cast.mentioned(_text(beats[j])))
+        for r in runs[max(0, k - 2):k]:
+            for j in range(*r):
+                recent.update(beats[j].get("characters_present") or [])
+        present_so_far = set(first.get("characters_present") or [])
+        present_so_far.update(cid for _, cid in cast.mentioned(_text(first)))
+        for i in range(start + 1, end):
+            b = beats[i]
+            for cid in b.get("characters_present") or []:
+                if cid in present_so_far or cid in recent:
+                    continue
+                if _ARRIVE.search(_t(b.get("action_summary"))):
+                    continue   # the beat already shows the arrival
+                mode = str((b.get("contract") or {}).get("mode") or "").lower()
+                if re.search(r"phone|remote|voice|video|\bPA\b|called|off-screen", mode, re.I):
+                    continue   # heard from elsewhere, not walking in
+                add("arrival", i, b, f"{cast.name(cid)} appears mid-scene without being shown arriving",
+                    framing="Wide Shot",
+                    action=f"{cast.name(cid)} walks into {loc_name} and stops a few steps from the others.",
+                    characters=[cid], lead_face=False, generability=("GREEN", "walk in a wide"))
+            present_so_far.update(b.get("characters_present") or [])
+            present_so_far.update(cid for _, cid in cast.mentioned(_text(b)))
+
+        # listener during a long run of lines from one speaker
+        same, prev_spk = 0, None
+        for i in range(start, end):
+            b = beats[i]
+            if not _is_dialogue(b):
+                if prev_spk and _listener_shown(b, prev_spk, cast):
+                    same, prev_spk = 0, None
+                continue
+            spk = _t(b.get("speaker"))
+            same = same + 1 if spk == prev_spk else 1
+            prev_spk = spk
+            if same == cfg.monologue_run:
+                listener = _listener_of(b, cast)
+                if listener:
+                    spk_id = cast.resolve(spk)
+                    add("listener", i, b,
+                        f"{same} lines in a row from {cast.name(spk_id) if spk_id else spk}; the listener is "
+                        f"never seen taking them in",
+                        framing="Medium Shot",
+                        action=(f"{cast.name(listener)} listens to {cast.name(spk_id) if spk_id else 'the speaker'} "
+                                f"without speaking, eyes on the speaker, mouth closed, a small shift of weight."),
+                        characters=[listener], lead_face=True,
+                        generability=("GREEN", "silent listener, nothing held"))
+                    same, prev_spk = 0, None
+
+    _plan_chain_fills(beats, cast, cfg, drafter, rejected, add)
+    _plan_onlookers(beats, runs, bible, add)
+    _plan_prop_inserts(beats, bible, add)
+    return fills
+
+
+def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add) -> None:
+    for start, end in _runs_by_scene(beats):
+        for i in range(start, end):
+            b = beats[i]
+            text = _t(b.get("action_summary"))
+            window_before = [_t(beats[j].get("action_summary")) for j in range(max(start, i - 3), i)]
+            for verb, past, s0, s1 in _finished_actions(text):
+                if any(verb in _shown_actions(t) for t in window_before):
+                    continue
+                clause_end = re.search(r"[.;]", text[s1:])
+                rest = text[s1:s1 + clause_end.start()] if clause_end else text[s1:]
+                ments = [cid for pos, cid in cast.mentioned(text[:s0])]
+                actor = ments[-1] if ments else None
+                if not actor or not _DETERMINER_START.match(rest):
+                    rejected.append({"class": "chain_step", "anchor_beat_id": b.get("beat_id"),
+                                     "reason": f"'{past}': actor or object not found in the text"})
+                    continue
+                excerpt = text[s0:s1 + len(rest)].strip()
+                action = f"{cast.name(actor)} {_verb_present(verb)}{rest.rstrip(',')}."
+                add("chain_step", i, b,
+                    f"'{excerpt}' shows only the result; the action is shown first (cause -> action -> result)",
+                    framing="Medium Wide Shot", action=action, characters=[actor], lead_face=False,
+                    generability=("AMBER", "hand action on a prop; framed medium wide so hands stay small"),
+                    source_excerpt=excerpt, source_beat_id=b.get("beat_id"))
+            if _SETUP.search(text) and not _shown_actions(text):
+                later = [beats[j] for j in range(i + 1, min(end, i + 3))]
+                if any(_shown_actions(_t(x.get("action_summary"))) for x in later):
+                    continue
+                if not (cfg.use_drafter and drafter):
+                    rejected.append({"class": "chain_step", "anchor_beat_id": b.get("beat_id"),
+                                     "reason": "setup without action: no rule can name the missing step "
+                                               "(drafter off)"})
+                    continue
+                draft = drafter({"kind": "chain_gap", "setup_beat": b, "following": later,
+                                 "scene_beats": beats[start:end]})
+                ok, why = _check_draft(draft, beats)
+                if not ok:
+                    rejected.append({"class": "chain_step", "anchor_beat_id": b.get("beat_id"),
+                                     "reason": f"draft rejected: {why}"})
+                    continue
+                actor = cast.resolve(draft["action_summary"]) or (b.get("characters_present") or [None])[0]
+                add("chain_step", i + 1, b,
+                    f"setup without action: the missing step is shown (drafted, grounded in "
+                    f"{draft['source_beat_id']})",
+                    framing="Medium Wide Shot", action=draft["action_summary"].strip(),
+                    characters=[actor] if actor else [], lead_face=False,
+                    generability=("AMBER", "drafted chain step; review before stills"),
+                    source_excerpt=draft["source_excerpt"], source_beat_id=draft["source_beat_id"])
+
+
+def _check_draft(draft: Any, beats: List[Dict[str, Any]]) -> Tuple[bool, str]:
+    if not isinstance(draft, dict):
+        return False, "no draft"
+    for key in ("action_summary", "source_excerpt", "source_beat_id"):
+        if not _t(draft.get(key)):
+            return False, f"missing {key}"
+    if _t(draft.get("dialogue")) or _t(draft.get("narration")):
+        return False, "a gap-fill may not carry a line"
+    src = next((b for b in beats if b.get("beat_id") == draft["source_beat_id"]), None)
+    if not src:
+        return False, "source beat not found"
+    haystack = " ".join(_t(src.get(k)) for k in ("action_summary", "dialogue", "narration"))
+    if draft["source_excerpt"] not in haystack:
+        return False, "excerpt is not an exact substring of the source beat"
+    return True, ""
+
+
+def _plan_onlookers(beats, runs, bible, add) -> None:
+    for start, end in runs:
+        crowd_here = any(_CROWD.search(_text(beats[j])) for j in range(start, end))
+        if not crowd_here:
+            continue
+        for i in range(start, end):
+            b = beats[i]
+            text = _t(b.get("action_summary"))
+            if not (_SETUP.search(text) and re.search(r"\b(?:lung|shov|push|grab|slap|yell|shout|scream)\w*", text, re.I)):
+                continue
+            nxt = beats[i + 1:i + 3]
+            if any(size_class(x.get("framing")) in ("TWO", "WS", "EWS") and _CROWD.search(_text(x)) for x in nxt):
+                continue
+            m = _CROWD.search(" ".join(_text(beats[j]) for j in range(start, end)))
+            who = m.group(0) if m else "onlookers"
+            who = re.sub(r"^the ", "", who)
+            loc_name = _t(_loc(bible, _t(b.get("location"))).get("name")) or "the room"
+            add("onlooker", i + 1, b, "a physical confrontation in front of a crowd with no crowd reaction after it",
+                framing="Wide Group Shot",
+                action=f"Around {loc_name}, the {who} turn toward the commotion and fall silent; nobody moves.",
+                characters=[], lead_face=False, generability=("GREEN", "group reaction, no lead, nothing held"))
+
+
+def _plan_prop_inserts(beats, bible, add) -> None:
+    props = [p for p in bible.get("props_ledger") or [] if isinstance(p, dict) and p.get("id")]
+    for start, end in _runs(beats):
+        for i in range(start, end):
+            b = beats[i]
+            if not _is_dialogue(b):
+                continue
+            line = _t(b.get("dialogue")).lower()
+            for p in props:
+                words = [_t(p.get("name")).lower()] + [str(k).lower() for k in p.get("keywords") or []]
+                if not any(w and re.search(rf"\b{re.escape(w)}\b", line) for w in words):
+                    continue
+                near = range(max(start, i - 2), min(end, i + 3))
+                if any(_is_silent(beats[j]) and any(w and w in _t(beats[j].get("action_summary")).lower()
+                                                     for w in words) for j in near):
+                    continue
+                tracking = p.get("state_tracking") or {}
+                state = next((tracking[beats[j].get("beat_id")] for j in range(i, start - 1, -1)
+                              if beats[j].get("beat_id") in tracking), "")
+                if not state:
+                    continue  # no known resting place: an insert would invent one
+                add("prop_insert", i + 1, b, f"the line names the {p.get('name')} but it is never shown",
+                    framing="Insert Shot",
+                    action=f"Insert: {state}. Framed tight on the object; no hands, no face in frame.",
+                    characters=[], lead_face=False, generability=("GREEN", "object alone at rest"))
+
+
+def _merge(source: List[Dict[str, Any]], fills: List[_Fill], cfg: DirectorPassConfig) -> List[Dict[str, Any]]:
+    by_index: Dict[int, List[_Fill]] = {}
+    for f in fills:
+        by_index.setdefault(f.before_index, []).append(f)
+    rank = {c: i for i, c in enumerate(FILL_PRIORITY)}
+    order_in_slot = {"time": 0, "establish": 0, "movement": 1, "arrival": 2, "chain_step": 3,
+                     "listener": 4, "onlooker": 5, "prop_insert": 6}
+    out: List[Dict[str, Any]] = []
+    for i in range(len(source) + 1):
+        for f in sorted(by_index.get(i, []), key=lambda f: (order_in_slot[f.cls], rank[f.cls])):
+            out.append(f.beat)
+        if i < len(source):
+            out.append(source[i])
+    for n, b in enumerate(out, 1):
+        b["order"] = n
+    return out
+
+
+# --------------------------------------------------------------------------------------------- CLI
+
+def summary_lines(report: Dict[str, Any]) -> List[str]:
+    sb, sa = report["stats_before"], report["stats_after"]
+    by_class = Counter(a["class"] for a in report["added"])
+    fb = Counter(f["code"] for f in report["findings_before"])
+    fa = Counter(f["code"] for f in report["findings_after"])
+    lines = [
+        f"shots {sb['shots']} -> {sa['shots']} (added {len(report['added'])}, fill ratio {report['fill_ratio']})",
+        f"histogram before {sb['histogram']}",
+        f"histogram after  {sa['histogram']}",
+        f"cu_share {sb['cu_share']} -> {sa['cu_share']}; face_share {sb['face_share']} -> {sa['face_share']}; "
+        f"max CU run {sb['max_cu_run']} -> {sa['max_cu_run']}",
+        f"added by class {dict(by_class)}",
+        f"framing adjusted {sum(1 for a in report['adjusted'] if a['field'] == 'framing')}; "
+        f"lead_face_required=false marked {sum(1 for a in report['adjusted'] if a['field'] == 'lead_face_required')}",
+        f"findings before {dict(fb)}",
+        f"findings after  {dict(fa)}",
+    ]
+    return lines
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="T5 director pass (dry run): beats -> directed beats + report")
+    ap.add_argument("--beats", required=True, type=Path)
+    ap.add_argument("--bible", required=True, type=Path)
+    ap.add_argument("--out", required=True, type=Path, help="directed beats JSON (never the input file)")
+    ap.add_argument("--report", type=Path, help="full report JSON")
+    ap.add_argument("--max-fill-ratio", type=float, default=0.25)
+    ap.add_argument("--no-adjust", action="store_true")
+    ap.add_argument("--no-fill", action="store_true")
+    args = ap.parse_args(argv)
+    if args.out.resolve() == args.beats.resolve() or (args.report and args.report.resolve() == args.beats.resolve()):
+        print("ERROR: --out/--report must not overwrite --beats", file=sys.stderr)
+        return 2
+    raw = json.loads(args.beats.read_text(encoding="utf-8"))
+    beats = raw if isinstance(raw, list) else raw.get("beats", [])
+    bible = json.loads(args.bible.read_text(encoding="utf-8"))
+    cfg = DirectorPassConfig(max_fill_ratio=args.max_fill_ratio, adjust_framing=not args.no_adjust,
+                             fill_gaps=not args.no_fill)
+    report = run_director_pass(beats, bible, cfg)
+    out_beats = report.pop("beats")
+    args.out.write_text(json.dumps(out_beats if isinstance(raw, list) else {**raw, "beats": out_beats},
+                                   ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.report:
+        args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    for line in summary_lines(report):
+        print(line)
+    print(f"out {args.out}")
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
