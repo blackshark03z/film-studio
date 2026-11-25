@@ -176,6 +176,13 @@
   M5 narrow verb objects; finding 6 (speech clause drops real night/rain) accepted as fail-safe + GAPS.
   Stop rule: one more Codex review scoped to these; remaining Low/Medium -> GAPS. c4fd36cf (director_pass: fills keep
   anchor lighting; arrival "alone") reviewed Low, merges with the range. Merge waits for AP1 full-suite pass.
+- Final scoped Codex review on fd6d4749 (review_ap1_fix6c_out.md): 1 HIGH, 1 Medium. H1 cap, refund order, real
+  Windows LK_NBLCK (second holder refused, kill frees) and M4/M5 probes clean. HIGH: new lock overwrites a legacy
+  (rt <= -24, O_EXCL pid JSON, no OS lock) note -> requeue/approve run beside a live legacy autopilot. Fix sent to
+  AP1: read whole note from byte 0 on the locked fd, refuse legacy JSON with live pid or unparseable '{' (fail-closed).
+  Medium: "'The farmers' coats are soaked.'" (sentence-wide single quotes) still leaks wet; AP1 fixes if cheap, else
+  GAPS. No live legacy holder now (p10b ended). Coordinator reviews the guard itself (stop rule: no more Codex rounds),
+  then merges 715fdd09..tip; rt -25 rebuilds on the merged tip.
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
