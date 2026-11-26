@@ -484,9 +484,30 @@ def _peak_score(b: Dict[str, Any], is_last: bool) -> int:
     return score
 
 
-def _listener_of(b: Dict[str, Any], cast: _Cast) -> Optional[str]:
+def addressee_of(b: Dict[str, Any], bible: Dict[str, Any], speaker: Optional[str],
+                 scene_cast: Iterable[str] = ()) -> Tuple[Optional[str], Optional[str]]:
+    """(addressee, authored screen side) of a dialogue beat under `addressee_v1`: a character id, a token ("SELF",
+    "CROWD", "PHONE:<who>") or None. An authored addressee is never replaced by the default ("-> no one" stays None)."""
+    from . import addressee as _addr
+    text = _addressee(b)
+    if text is None:
+        target = _addr.resolve(speaker, b.get("characters_present") or [], list(scene_cast))[0]
+    elif _addr.is_token(text) and not text.startswith("OFFSCREEN:"):
+        target = text
+    else:
+        target = _addressee_id(b, _Cast(bible)) or (text if _addr.is_token(text) else None)
+    return (None if target == speaker else target), _addressee_side(b)
+
+
+def _listener_of(b: Dict[str, Any], cast: _Cast, tokens: bool = False) -> Optional[str]:
     """The character the line is spoken to: the resolved addressee id, kept even when it is off-frame (not in
-    characters_present); without an addressee, the only other person in frame."""
+    characters_present); without an addressee, the only other person in frame. `tokens` (`addressee_v1`): a line
+    authored to SELF / VO / CROWD / PHONE: has no listener to cut to."""
+    if tokens:
+        from . import addressee as _addr
+        text = _addressee(b)
+        if _addr.is_token(text) and not text.startswith("OFFSCREEN:"):
+            return None
     speaker = cast.resolve(_t(b.get("speaker")))
     addressee = _addressee_id(b, cast)
     if addressee and addressee != speaker:
@@ -555,7 +576,16 @@ def validate(beats: List[Dict[str, Any]], bible: Dict[str, Any],
     # silent fills (wides, listeners, inserts) do not break a cause -> action -> result window
     findings += _check_chains([b for b in beats if _fill_class(b) in ("", "chain_step")], cast)
     findings += _check_dialogue(beats, cast, cfg)
+    if ((bible.get("world_rules") or {}).get("addressee_v1")) is True:   # only JSON true; off = nothing imported
+        findings += _check_addressee(beats)
     return findings
+
+
+def _check_addressee(beats) -> List[Dict[str, Any]]:
+    """addressee_v1: a line with three or more people in frame and no authored addressee is never guessed."""
+    from . import addressee as _addr
+    return [_finding("ADDRESSEE_AMBIGUOUS", b, "dialogue with 3+ people in frame and no addressee: no gaze line")
+            for b in beats if _is_dialogue(b) and _addressee(b) is None and _addr.ambiguous_beats([b])]
 
 
 def _scenes(beats: List[Dict[str, Any]]) -> Dict[str, List[int]]:
@@ -1170,7 +1200,7 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
             same = same + 1 if spk == prev_spk else 1
             prev_spk = spk
             if same == cfg.monologue_run:
-                listener = _listener_of(b, cast)
+                listener = _listener_of(b, cast, tokens=((bible.get("world_rules") or {}).get("addressee_v1")) is True)
                 if listener and listener not in (b.get("characters_present") or []):
                     # an off-frame addressee is shot only when the scene has them physically there (a line to
                     # someone never in the scene - a phone call, a name in the air - gets no listener shot).

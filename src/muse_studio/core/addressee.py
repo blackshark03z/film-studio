@@ -15,6 +15,7 @@ Rules (WP-C):
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 FLAG = "addressee_v1"
@@ -60,6 +61,39 @@ def _opposite(side: Optional[str]) -> Optional[str]:
     return {"screen-left": "screen-right", "screen-right": "screen-left"}.get(side or "")
 
 
+_SIDE = re.compile(r"\b(?:screen|frame)[- ](left|right)\b", re.I)
+
+
+def _sides(text: Any) -> List[str]:
+    """The screen sides a text names, without repeats ("screen-left" / "screen-right")."""
+    return list(dict.fromkeys(f"screen-{m.lower()}" for m in _SIDE.findall(text))) if isinstance(text, str) else []
+
+
+def eyelines(speaker: str, addressee: Optional[str], authored_side: Optional[str] = None,
+             marks: Optional[Mapping[str, Any]] = None, speaker_gaze: str = "",
+             listener_gaze: str = "") -> Tuple[Optional[str], Optional[str]]:
+    """(side the speaker looks to, side the listener looks back to), each "screen-left" / "screen-right" or None.
+
+    A side is repeated or dropped, never invented against the axis rules: authored listener side, else the blocking marks
+    (speaker and addressee on different sides), else the one side the speaker's gaze names. A side the speaker's gaze
+    contradicts is dropped for both; a listener gaze that contradicts the pair drops the listener's half."""
+    look = f"screen-{str(authored_side).lower()}" if str(authored_side).lower() in ("left", "right") else None
+    if not look and isinstance(marks, Mapping):
+        mine, theirs_mark = marks.get(speaker), marks.get(addressee or "")
+        a = mine.get("side") if isinstance(mine, Mapping) else None
+        b = theirs_mark.get("side") if isinstance(theirs_mark, Mapping) else None
+        if a != b and a in ("left", "right") and b in ("left", "right"):
+            look = f"screen-{b}"
+    own = _sides(speaker_gaze)
+    if not look and len(own) == 1:
+        look = own[0]
+    if not look or (own and look not in own):
+        return None, None
+    back = _opposite(look)
+    theirs = _sides(listener_gaze)
+    return look, (None if theirs and back not in theirs else back)
+
+
 def _label(value: Optional[str], names: Mapping[str, str]) -> str:
     if not value:
         return "no one"
@@ -74,24 +108,27 @@ def _label(value: Optional[str], names: Mapping[str, str]) -> str:
 def gaze_line(speaker: str, addressee: Optional[str], speaker_side: Optional[str],
               names: Mapping[str, str]) -> Optional[str]:
     """The speaker's line for the prompt: "Andre speaks to Bryce, screen-left." (SELF: "speaks aloud to no one in
-    particular", as AFP). None when there is no addressee."""
-    if not addressee or not speaker:
+    particular", as AFP). None when there is no addressee, and for VO (nobody in the picture is spoken to)."""
+    if not addressee or not speaker or addressee == "VO":
         return None
     who = names.get(speaker, speaker)
     if addressee == "SELF":
         return f"{who} speaks aloud to no one in particular."
+    if addressee == "CROWD":
+        return f"{who} speaks to the crowd."
+    if addressee.startswith("PHONE:"):
+        return f"{who} speaks to {_label(addressee, names)} on the phone."
     side = f", {speaker_side}" if speaker_side in ("screen-left", "screen-right") else ""
     return f"{who} speaks to {_label(addressee, names)}{side}."
 
 
-def reverse_gaze_line(speaker: str, addressee: Optional[str], speaker_side: Optional[str],
+def reverse_gaze_line(speaker: str, addressee: Optional[str], listener_side: Optional[str],
                       names: Mapping[str, str]) -> Optional[str]:
     """The listener's pair of `gaze_line`: "Bryce looks at Andre, screen-right." Only for a bible character (a token has no
-    face to place); the listener stands on the other side of the axis."""
+    face to place). `listener_side` is where the listener looks (the second value of `eyelines`)."""
     if not addressee or addressee not in names or not speaker:
         return None
-    side = _opposite(speaker_side)
-    tail = f", {side}" if side else ""
+    tail = f", {listener_side}" if listener_side in ("screen-left", "screen-right") else ""
     return f"{names[addressee]} looks at {names.get(speaker, speaker)}{tail}."
 
 

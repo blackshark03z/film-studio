@@ -29,9 +29,9 @@ def test_three_people_without_an_addressee_is_ambiguous_not_guessed():
 
 def test_gaze_line_and_its_reverse_name_each_other_on_opposite_sides():
     assert ad.gaze_line("CHAR_ANDRE", "CHAR_BRYCE", "screen-left", NAMES) == "Andre speaks to Bryce, screen-left."
-    assert ad.reverse_gaze_line("CHAR_ANDRE", "CHAR_BRYCE", "screen-left", NAMES) == "Bryce looks at Andre, screen-right."
+    assert ad.reverse_gaze_line("CHAR_ANDRE", "CHAR_BRYCE", "screen-right", NAMES) == "Bryce looks at Andre, screen-right."
     assert ad.gaze_line("CHAR_ANDRE", "SELF", "screen-left", NAMES) == "Andre speaks aloud to no one in particular."
-    assert ad.gaze_line("CHAR_ANDRE", "PHONE:CHAR_MAE", None, NAMES) == "Andre speaks to Mae."
+    assert ad.gaze_line("CHAR_ANDRE", "PHONE:CHAR_MAE", None, NAMES) == "Andre speaks to Mae on the phone."
     assert ad.gaze_line("CHAR_ANDRE", None, "screen-left", NAMES) is None
     assert ad.reverse_gaze_line("CHAR_ANDRE", "CROWD", "screen-left", NAMES) is None   # a token has no face to place
 

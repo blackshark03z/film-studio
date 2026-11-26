@@ -560,6 +560,47 @@ class ScreenplayCompiler:
             clause = f"{clause} The line is spoken by {pname} off screen: the voice is heard from outside the frame."
         return clause
 
+    @classmethod
+    def addressee_plan(
+        cls, bible: Mapping[str, Any], beat: Mapping[str, Any], primary_cid: Optional[str],
+        char_map: Mapping[str, Mapping[str, Any]], *, blk: Optional[Mapping[str, Any]], scene_cast: Sequence[str],
+        chars_present: Sequence[str], is_multi: bool, speaker_gaze: str,
+    ) -> Dict[str, str]:
+        """``addressee_v1``: the gaze texts of one dialogue shot. ``line`` leads the spoken line, ``reverse`` joins the
+        in-frame block, ``eyeline`` is the wording of a still that draws both. Empty without an addressee, or when the
+        beat's speaker is not the character this shot is built on. Dialogue text and timing are never touched."""
+        speaker = str(beat.get("speaker") or "").strip().lower()
+        info = char_map.get(primary_cid or "") or {}
+        if not speaker or not primary_cid \
+                or (speaker not in str(info.get("name") or "").lower() and speaker not in primary_cid.lower()):
+            return {}
+        from muse_studio.core import addressee as _addr
+        from muse_studio.core import director_pass as _dpass
+
+        target, authored_side = _dpass.addressee_of(dict(beat), dict(bible), primary_cid, scene_cast)
+        if not target:
+            return {}
+        names = {cid: str(c.get("name") or "").strip() or cid for cid, c in char_map.items()}
+        look, back = _addr.eyelines(primary_cid, target, authored_side, (blk or {}).get("marks"), speaker_gaze,
+                                    str((char_map.get(target) or {}).get("axis_gaze") or ""))
+        in_frame = list(blk.get("in_frame") or []) if blk else list(chars_present if is_multi else [primary_cid])
+        speaker_in = primary_cid in in_frame
+        out: Dict[str, str] = {}
+        line = _addr.gaze_line(primary_cid, target, look if speaker_in else None, names)
+        if line:
+            out["line"] = line
+        reverse = _addr.reverse_gaze_line(primary_cid, target, back, names) if target in in_frame else None
+        if reverse:
+            out["reverse"] = reverse
+            group = bool(blk) and (
+                (blk.get("tier") == "wide" and len(set(in_frame)) >= 2)
+                or cls.inframe_group_keyframe(blk, primary_cid, is_multi, chars_present))
+            if group:
+                own = (f"{names[primary_cid]} looks at {names[target]}{f', {look}' if look else ''}. "
+                       if speaker_in else "")
+                out["eyeline"] = own + reverse
+        return out
+
     # Words that describe a face (or what sits on it) in a `look_verbatim` clause.
     _FACE_TRAIT_RX = re.compile(
         r"\b(face|faces|facial|eyes?|eyebrows?|brows?|eyelids?|lashes|gaze|hair|haired|stubble|beard|bearded|"
@@ -943,7 +984,8 @@ class ScreenplayCompiler:
         # treatment_v1 (default OFF): treatment.md restraint governs post motion, its curve picks the climax
         treatment = _causal.read_treatment(treatment_dir) if _causal.treatment_enabled(bible) else {}
         causal_warnings: List[str] = []
-        cast_cap = cls.routed_cast_cap(bible) if blk_states is not None else None
+        addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
+        cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
         # location_graph_v1 (default OFF): time_of_day per shot, the matching time-variant plate
 
@@ -1138,6 +1180,7 @@ class ScreenplayCompiler:
             char_desc_punct = char_desc if char_desc.endswith(".") else f"{char_desc}."
 
             dialogue_timing = None
+            gaze: Dict[str, str] = {}   # addressee_v1: gaze texts of a dialogue shot
             if dialogue:
                 shot_duration_s = 10.0
                 target_trim_s = None
@@ -1175,6 +1218,14 @@ class ScreenplayCompiler:
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
                     cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map, spoken=True,
                                                        action_text=f"{action_safe} {opening_state}")
+                if addressee_on:
+                    gaze = cls.addressee_plan(
+                        bible, b, primary_cid, char_map, blk=blk,
+                        scene_cast=(blk_states[idx - 1].get("present") or []) if blk_states is not None else [],
+                        chars_present=chars_present, is_multi=is_multi, speaker_gaze=locked_gaze)
+                    if gaze.get("reverse"):
+                        cast_clause = f"{cast_clause} {gaze['reverse']}".strip()
+                gaze_lead = f"{gaze['line']} " if gaze.get("line") else ""
                 # Ghép mô tả đa nhân vật nếu là Two-Shot/OTS
                 if is_multi:
                     other_cids = [c for c in chars_present if c != primary_cid]
@@ -1230,7 +1281,7 @@ class ScreenplayCompiler:
                     f"Setting ({loc_name}): {loc_desc}. {set_facts_str} "
                     f"{subject_block} {prop_notes} "
                     f"{pre_window}"
-                    f"[{speech_start:g}-{speech_end:g}s] {speech_lead} \"{dialogue}\"{off_line} "
+                    f"[{speech_start:g}-{speech_end:g}s] {gaze_lead}{speech_lead} \"{dialogue}\"{off_line} "
                     f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
                     f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                     f"No further words from anyone after the line. "
@@ -1245,7 +1296,7 @@ class ScreenplayCompiler:
                         "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
                         "Timeline": (
                             f"{pre_window}"
-                            f"[{speech_start:g}-{speech_end:g}s] {speech_lead} \"{dialogue}\"{off_line} "
+                            f"[{speech_start:g}-{speech_end:g}s] {gaze_lead}{speech_lead} \"{dialogue}\"{off_line} "
                             f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
                             f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                             f"No further words from anyone after the line."
@@ -1455,7 +1506,9 @@ class ScreenplayCompiler:
                           if lg_tod else None)
             if lg_variant:  # location_graph_v1: a still drawn on one time-variant plate never serves another (before ps_)
                 ctx_parts.append("tod_" + lg_variant)
-            if prop_state_carried:  # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it
+            if gaze.get("eyeline"):  # addressee_v1: a still drawn with other eyelines never serves this shot (before ps_)
+                ctx_parts.append("ey_" + hashlib.sha256(gaze["eyeline"].encode("utf-8")).hexdigest()[:8])
+            if prop_state_carried: # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it
                 ctx_parts.append("ps_" + hashlib.sha256(prop_state_carried.encode("utf-8")).hexdigest()[:8])
             ctx_suffix = ("__" + "__".join(ctx_parts)) if ctx_parts else ""
             kf_key = f"{loc_id}__{framing_slug}__{cast_slug}{ctx_suffix}__{prop_tag}"
@@ -1607,6 +1660,8 @@ class ScreenplayCompiler:
                 shots[-1]["key_prop_state_rekey"] = rekey
             if opening_state:
                 shots[-1]["opening_state"] = opening_state
+            if gaze.get("eyeline"):
+                shots[-1]["eyeline"] = gaze["eyeline"]
             if lg_tod:
                 shots[-1]["time_of_day"] = lg_tod
             if cs is not None:
