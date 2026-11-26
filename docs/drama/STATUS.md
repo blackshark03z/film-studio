@@ -313,6 +313,17 @@
   location-map, director-inventory) pairwise merge-tree CLEAN. Merge order after agy: location-map, director-inventory,
   B, D, M (+ location_graph inputs in inputs_sha256), A; then wire scene_axis_v1 into film_qc_engine.py:394 and start WP-L.
 
+- 2026-11-26 late, Codex account switched, gpt-6.2-astra reviews: WP-D MERGE (no High). WP-B fixed r1/r2 findings
+  (01d50a4c: beat_merge enabled only on JSON true, chunk_of guard so a scene joined across a chunk edge is never
+  beat-merged across it, time-cue opening refuses scene join, curly apostrophe names, remote mode from contract) ->
+  coordinator review OK, 183 passed rerun, merge-tree CLEAN vs main / location-map / M. WP-M 8993503e (atomic writes,
+  fills frozen without manifest, finish checks inputs hash, hash only mark sides) 93 passed, but astra r2 BLOCK: a fill
+  with a still/take can still be dropped when the manifest lacks it or all source beats are already frozen; stale error
+  report after resume. Sent back (freeze a fill by its own shot/beat id; refresh report on resume). WP-A r3: stale
+  keyframe reuse fixed with 'ig1' key tag + shared inframe_group_keyframe, dedupe in_frame, wording "people in this
+  shot"; commit pending. Follow-ups (not in WP-A): off-frame speaker / empty in_frame keeps legacy solo clause;
+  listener action that moves lips vs "mouth closed"; two-shot label with 3 in frame. No more Codex rounds on A/M.
+
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
