@@ -62,7 +62,7 @@ def test_bible_fields_the_pass_reads_make_it_stale(tmp_path):
             {"id": "PROP_PHONE", "name": "phone", "keywords": ["phone"], "state_tracking": {"B1": "raised"}}),
         "request_10s flag": lambda b: b["world_rules"].update(muse_request_10s=True),
         "blocking flag off": lambda b: b["world_rules"].update(blocking_v1=False),
-        "axis_gaze": lambda b: b["characters"][0].update(axis_gaze="looking screen-left"),
+        "axis_gaze (restage reads it too)": lambda b: b["characters"][0].update(axis_gaze="looking screen-left"),
         "set_facts": lambda b: b["locations"][0].update(set_facts=["The gravel drive is screen-left."]),
     }
     for name, edit in edits.items():
@@ -84,6 +84,7 @@ def test_unrelated_bible_field_stays_fresh_and_nothing_is_rewritten(tmp_path):
     other["locations"][0]["look_verbatim"] = "A dusty farmyard with a fence."   # same as before: no change
     other["world_rules"]["treatment_v1"] = True
     other["must_show"] = ["the fence"]
+    other["scene_blocking"]["SC1"]["notes"] = "Bryce stands by the gate."   # only present / marks are read
     assert dw.read_directed(P, beats, other)[1] == "fresh"
     assert dw.resolve(P, other, beats)[1] == {"state": "resumed"}
     assert (P / dw.DIRECTED_NAME).read_bytes() == before
@@ -96,7 +97,7 @@ def test_blocking_only_fields_are_ignored_while_blocking_is_off(tmp_path):
     dw.resolve(P, bible, beats)
     other = copy.deepcopy(bible)
     other["scene_blocking"] = {"SC1": {"marks": {"CHAR_BRYCE": {"side": "left"}}}}
-    other["characters"][0]["axis_gaze"] = "looking screen-left"
+    other["locations"][0]["set_facts"] = ["The gravel drive is screen-left."]
     assert dw.read_directed(P, beats, other)[1] == "fresh"
 
 

@@ -52,22 +52,25 @@ def _pick(items: Any, keys: Sequence[str]) -> List[Dict[str, Any]]:
 def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
     """Hash of the story-bible fields `run_director_pass` reads (a field it does not read never changes the hash).
 
-    Always read: character `id` / `name`; location `id` / `name` / `look_verbatim` / `lighting_mood`; `props_ledger`
-    `id` / `name` / `keywords` / `state_tracking`; `world_rules.muse_request_10s` (fill trims). Read only when
-    `world_rules.blocking_v1` is JSON true (the blocking marks): `scene_blocking`, character `axis_gaze`, location
-    `set_facts`. Per-beat `blocking` / `contract` live in the beats and are covered by `source_sha256`."""
+    Always read: character `id` / `name` / `axis_gaze` (the pass via blocking, preprod restage always); location `id` /
+    `name` / `look_verbatim` / `lighting_mood`; `props_ledger` `id` / `name` / `keywords` / `state_tracking`;
+    `world_rules.muse_request_10s` (fill trims). Read only when `world_rules.blocking_v1` is JSON true (the blocking
+    marks): `scene_blocking` (per scene `present` and `marks` only), location `set_facts`. Per-beat `blocking` /
+    `contract` live in the beats and are covered by `source_sha256`."""
     b = bible if isinstance(bible, Mapping) else {}
     rules = b.get("world_rules") if isinstance(b.get("world_rules"), Mapping) else {}
     blocking = rules.get("blocking_v1") is True
     proj: Dict[str, Any] = {
         "blocking_v1": blocking, "request_10s": bool(rules.get(ScreenplayCompiler.REQUEST_10S_KEY)),
-        "characters": _pick(b.get("characters"), ("id", "name") + (("axis_gaze",) if blocking else ())),
+        "characters": _pick(b.get("characters"), ("id", "name", "axis_gaze")),
         "locations": _pick(b.get("locations"), ("id", "name", "look_verbatim", "lighting_mood")
                            + (("set_facts",) if blocking else ())),
         "props_ledger": _pick(b.get("props_ledger"), ("id", "name", "keywords", "state_tracking")),
     }
     if blocking:
-        proj["scene_blocking"] = b.get("scene_blocking") if isinstance(b.get("scene_blocking"), Mapping) else {}
+        sb = b.get("scene_blocking") if isinstance(b.get("scene_blocking"), Mapping) else {}
+        proj["scene_blocking"] = {str(k): {f: v[f] for f in ("present", "marks") if f in v}
+                                  for k, v in sb.items() if isinstance(v, Mapping)}
     return hashlib.sha256(json.dumps(proj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
 
 
@@ -177,13 +180,15 @@ def _fills_of(beats: Sequence[Mapping[str, Any]]) -> List[str]:
 def write_directed(project_dir: Path, directed: Sequence[Mapping[str, Any]], pass_report: Mapping[str, Any]) -> None:
     """Write `beats.directed.json` and `director_pass_report.json` from the FINAL directed list."""
     project_dir = Path(project_dir)
+    # report first: a write cut between the two leaves a directed file that is stale by its own hash, never a fresh
+    # file next to a report of another input set
+    slim = {k: v for k, v in pass_report.items() if k != "beats"}
+    slim["beats_after"] = len(directed)
+    (project_dir / REPORT_NAME).write_text(json.dumps(slim, indent=2, ensure_ascii=False), encoding="utf-8")
     (project_dir / DIRECTED_NAME).write_text(json.dumps({
         "schema_version": SCHEMA_VERSION, "source_sha256": pass_report["source_sha256"],
         "inputs_sha256": pass_report.get("inputs_sha256"), "beats": list(directed)},
         indent=2, ensure_ascii=False), encoding="utf-8")
-    slim = {k: v for k, v in pass_report.items() if k != "beats"}
-    slim["beats_after"] = len(directed)
-    (project_dir / REPORT_NAME).write_text(json.dumps(slim, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def write_error(project_dir: Path, message: str, source_sha256: Optional[str] = None) -> None:
