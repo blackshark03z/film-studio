@@ -91,6 +91,8 @@ the markdown):
   JSON rule matches, any markdown line outside fenced code matching "locked-off", "static tripod/camera", "tripod shots only", "camera never moves", "no camera move(ment)"
   (unless followed by "without") or "never move the camera" sets every shot's `post_camera_motion` to `static`. An
   explicit beat `post_camera_motion` that is not static is overridden, with the warning `TREATMENT_POST_LOCKED`.
+  With `shot_grammar_v1` on, the same rule also applies to the post motion and forces the native `camera_motion` to
+  `static` (an authored one too, warning `TREATMENT_CAMERA_LOCKED`). `treatment_v1` alone leaves the native motion.
 - **Climax.** The JSON `climax_beats`, a scene with `function: CLIMAX` (`beats` / `chapters` / `beat_range`), or an
   `emotional_curve` row that mentions the climax. Otherwise, in the markdown, the lines with "climax" in a section
   whose heading has "curve". Beat ranges (`B419–B422`), beat ids and `CH` ids become windows, matched with the
