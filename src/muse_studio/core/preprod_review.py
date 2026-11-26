@@ -260,6 +260,8 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
             out.append(_finding("MUST_SHOW_UNSHOWN", "HARD", None,
                                 f"must_show '{item[:80]}' is not covered by any beat (best overlap {best:.0%})"))
 
+    out.extend(_payoff_findings(beats, bible, manifest))   # WP-J (default OFF; empty when off)
+
     if manifest:
         shot_by_beat: Dict[str, List[Dict[str, Any]]] = {}
         for s in manifest.get("shots") or []:
@@ -302,6 +304,48 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
                                     "(preprod finish)", s.get("shot_id")))
     # location_graph_v1 (default OFF; empty when off): unmapped trips, time of day without a plate variant
     out.extend(_finding(code, "WARN", bid, text, sid) for code, bid, text, sid in _lgraph.review(beats, bible, manifest))
+    return out
+
+
+PAYOFF_FLAG = "payoff_v1"
+
+
+def _payoff_findings(beats: List[Dict[str, Any]], bible: Dict[str, Any],
+                     manifest: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """WP-J (``world_rules.payoff_v1``: default OFF, only JSON ``true`` turns it on). A ``must_show`` row may name its
+    ``plant_beat``, its ``payoff_beat`` and optionally the ``carrier_shot`` that shows the plant. WARN when the plant is
+    not shown before the payoff: the plant beat is not in the package, does not come before the payoff beat, or the named
+    carrier shot is not in the manifest / sits at or after the payoff beat. A row missing ``plant_beat`` or
+    ``payoff_beat`` is not checked; so is a payoff beat that is not in the package (that is the row's own problem).
+    WARN only: it becomes HARD after one film proves the rule."""
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    if not (isinstance(rules, dict) and rules.get(PAYOFF_FLAG) is True):
+        return []
+    order = {b.get("beat_id"): i for i, b in enumerate(beats)}
+    shot_beat: Dict[str, Any] = {}
+    for s in (manifest or {}).get("shots") or []:
+        shot_beat[s.get("shot_id")] = P._source_beat_id(s)
+    out: List[Dict[str, Any]] = []
+    for item in bible.get("must_show") or []:
+        if not isinstance(item, dict):
+            continue
+        plant, payoff, carrier = item.get("plant_beat"), item.get("payoff_beat"), item.get("carrier_shot")
+        if not (isinstance(plant, str) and plant and isinstance(payoff, str) and payoff and payoff in order):
+            continue
+        what = str(item.get("what") or "")[:60]
+        why = ""
+        if plant not in order:
+            why = f"plant beat {plant} is not in the package"
+        elif order[plant] >= order[payoff]:
+            why = f"plant beat {plant} does not come before the payoff beat {payoff}"
+        elif isinstance(carrier, str) and carrier and manifest:
+            if carrier not in shot_beat:
+                why = f"carrier shot {carrier} is not in the manifest"
+            elif shot_beat[carrier] not in order or order[shot_beat[carrier]] >= order[payoff]:
+                why = f"carrier shot {carrier} does not show the plant before the payoff beat {payoff}"
+        if why:
+            out.append(_finding("PAYOFF_NO_PLANT", "WARN", payoff,
+                                f"must_show '{what}': payoff has no plant shown before it ({why})"))
     return out
 
 
