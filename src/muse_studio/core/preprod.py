@@ -38,6 +38,7 @@ try:
     from . import preprod_axis as axis_mod
     from . import kf_staging
     from . import beat_merge, director_wiring
+    from . import addressee as addr_mod, persona as persona_mod
     from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import dialogue_budget
@@ -49,6 +50,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod_axis as axis_mod
     from core import kf_staging
     from core import beat_merge, director_wiring
+    from core import addressee as addr_mod, persona as persona_mod
     from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 
 
@@ -330,8 +332,19 @@ def build_chunks(segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
 # ---------------------------------------------------------------------------------------------- task files
 
 
-def bible_schema() -> Dict[str, Any]:
+def bible_schema(persona: bool = False) -> Dict[str, Any]:
     s = {"type": "string", "minLength": 1}
+    schema = _bible_schema_base(s)
+    if persona:   # persona_v1: three optional short-text fields per character
+        schema["properties"]["characters"]["items"]["properties"].update({
+            "traits": {"type": "array", "items": s},
+            "emotion_line": s,
+            "reaction_rules": {"type": "array", "items": s},
+        })
+    return schema
+
+
+def _bible_schema_base(s: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "preprod bible answer",
@@ -373,8 +386,15 @@ def bible_schema() -> Dict[str, Any]:
     }
 
 
-def chunk_schema() -> Dict[str, Any]:
+def chunk_schema(addressee: bool = False) -> Dict[str, Any]:
     s = {"type": "string", "minLength": 1}
+    schema = _chunk_schema_base(s)
+    if addressee:   # addressee_v1: what the subject looks at (a CHAR id, a set object or LENS)
+        schema["properties"]["beats"]["items"]["properties"]["gaze_target"] = s
+    return schema
+
+
+def _chunk_schema_base(s: Dict[str, Any]) -> Dict[str, Any]:
     ids = {"type": "array", "items": {"type": "string", "pattern": "^L[0-9]{4}$"}}
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -486,8 +506,30 @@ Rules (read all before writing)
 """
 
 
+_PERSONA_RULES = """\
+- `persona_v1` (per character, short observable text, no backstory): `traits` 4-6 lines (temperament, physical habits);
+  `emotion_line` one `emotion: behaviour` entry per line ("anger: goes still, jaw tight, never shouts"); `reaction_rules`
+  2-3 lines (what the face and body do while another person speaks to them).
+"""
+
+_ADDRESSEE_RULES = """\
+15. `addressee_v1`: every dialogue beat names its `addressee` (a CHAR id, or SELF / VO / CROWD / OFFSCREEN:<who> /
+    PHONE:<who>) - never leave it out when three or more people are in frame. Optional `gaze_target`: what the speaker
+    looks at (a CHAR id, a set object, or LENS only for a deliberate look into the camera).
+"""
+
+
+def _project_flags(project_dir: Path) -> Dict[str, bool]:
+    """Task-text flags of an existing story_bible.json (a new project has none: off)."""
+    try:
+        old = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"persona": False, "addressee": False}
+    return {"persona": persona_mod.enabled(old), "addressee": addr_mod.enabled(old)}
+
+
 def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
-                      title: str, answer_path: Path, schema_path: Path) -> Path:
+                      title: str, answer_path: Path, schema_path: Path, persona: bool = False) -> Path:
     lines = [
         f"# Pre-production task: story bible for \"{title}\"",
         "",
@@ -495,7 +537,7 @@ def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List
         f"`{answer_path.as_posix()}` (UTF-8, nothing else in the file). It must match the JSON Schema",
         f"`{schema_path.as_posix()}`. Do not write any other file.",
         "",
-        _BIBLE_RULES,
+        _BIBLE_RULES + (_PERSONA_RULES if persona else ""),
         "Chapters",
         *[f"- {c['chapter_id']} [{_fmt_t(c['start_s'])}-{_fmt_t(c['end_s'])}] {c.get('title') or ''}" for c in chapters],
         "",
@@ -511,7 +553,8 @@ def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List
 
 
 def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[str, Any]],
-                      ordered_ids: List[str], bible_answer: Path, answer_path: Path, schema_path: Path) -> Path:
+                      ordered_ids: List[str], bible_answer: Path, answer_path: Path, schema_path: Path,
+                      addressee: bool = False) -> Path:
     first = ordered_ids.index(chunk["segment_ids"][0])
     last = ordered_ids.index(chunk["segment_ids"][-1])
     before = [seg_by_id[i] for i in ordered_ids[max(0, first - 5):first]]
@@ -519,6 +562,8 @@ def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Di
     rules = _CHUNK_RULES.format(
         framings=" | ".join(FRAMINGS), chunk=chunk["chunk_id"].upper(),
         dlg_words=dialogue_budget.max_words(), dlg_words_2=dialogue_budget.max_words(sentences=2))
+    if addressee:
+        rules += _ADDRESSEE_RULES
     lines = [
         f"# Pre-production task: beats for {chunk['chunk_id']} ({chunk['chapter_id']} \"{chunk['chapter_title']}\")",
         "",
@@ -553,10 +598,11 @@ def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], 
                  chunk_segments: int, title: str) -> Tuple[List[Dict[str, Any]], Path]:
     """Write schemas, segments.json, the bible task and one task per chunk for exactly these segments."""
     chunks = build_chunks(segments, chapters, target=chunk_segments)
+    flags = _project_flags(project_dir)
     schemas = pdir / "schemas"
     answers = pdir / "answers"
-    _write_json(schemas / "bible.schema.json", bible_schema())
-    _write_json(schemas / "chunk.schema.json", chunk_schema())
+    _write_json(schemas / "bible.schema.json", bible_schema(persona=flags["persona"]))
+    _write_json(schemas / "chunk.schema.json", chunk_schema(addressee=flags["addressee"]))
     _write_json(pdir / "segments.json", segments)
     answers.mkdir(parents=True, exist_ok=True)
     tasks = pdir / "tasks"
@@ -564,13 +610,14 @@ def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], 
         for old in list(tasks.glob("chunk_*_task.md")):
             old.unlink()
     bible_answer = answers / "bible.json"
-    bible_task = _write_bible_task(pdir, segments, chapters, title, bible_answer, schemas / "bible.schema.json")
+    bible_task = _write_bible_task(pdir, segments, chapters, title, bible_answer, schemas / "bible.schema.json",
+                                   persona=flags["persona"])
     seg_by_id = {s["id"]: s for s in segments}
     ordered = [s["id"] for s in segments]
     for ch in chunks:
         ans = answers / f"{ch['chunk_id']}.json"
         ch["task"] = str(_write_chunk_task(pdir, ch, seg_by_id, ordered, bible_answer, ans,
-                                           schemas / "chunk.schema.json"))
+                                           schemas / "chunk.schema.json", addressee=flags["addressee"]))
         ch["answer"] = str(ans)
     return chunks, bible_task
 
@@ -1028,6 +1075,10 @@ def validate_bible(ans: Any, chapters: List[Dict[str, Any]]) -> Tuple[List[str],
         gaze = str(c.get("axis_gaze") or "")
         if "screen-left" not in gaze and "screen-right" not in gaze:
             errors.append(f"bible: {cid} axis_gaze must name screen-left or screen-right")
+        if persona_mod.enabled(ans):
+            e, w = persona_mod.issues(c)
+            errors.extend(e)
+            warnings.extend(w)
     for loc in ans.get("locations") or []:
         lid = loc.get("id") if isinstance(loc, dict) else None
         if not isinstance(lid, str) or not re.fullmatch(r"LOC_[A-Z0-9_]+", lid):
@@ -1060,6 +1111,7 @@ def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[st
     errors: List[str] = []
     warnings: List[str] = []
     long_shots = bool(((bible or {}).get("world_rules") or {}).get("long_shots"))
+    addr_on = addr_mod.enabled(bible)
     cid = chunk["chunk_id"]
     if not isinstance(ans, dict):
         return [f"{cid}: answer is not a JSON object"], warnings
@@ -1124,6 +1176,10 @@ def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[st
                 warnings.append(f"{tag}: dialogue and narration in one beat")
         elif b.get("speaker"):
             warnings.append(f"{tag}: speaker set on a beat without dialogue (dropped)")
+        if addr_on:
+            e, w = addr_mod.chunk_issues(b, sorted(chars))
+            errors.extend(f"{tag}: {x}" for x in e)
+            warnings.extend(f"{tag}: {x}" for x in w)
         la = b.get("listener_anchor")
         if la is not None and la not in LISTENER_ANCHORS:
             errors.append(f"{tag}: listener_anchor {la!r} not in {LISTENER_ANCHORS}")
@@ -1217,6 +1273,7 @@ def _opposite(side: Optional[str]) -> Optional[str]:
 
 def build_story_bible(ans: Dict[str, Any], source_path: str) -> Dict[str, Any]:
     chars = []
+    persona_on = persona_mod.enabled(ans)
     for c in ans["characters"]:
         side = _side(c.get("axis_gaze")) or "screen-right"
         chars.append({
@@ -1230,6 +1287,7 @@ def build_story_bible(ans: Dict[str, Any], source_path: str) -> Dict[str, Any]:
             "anchor_image": f"{c['id']}.png",
             "axis_gaze": f"looking {side}",
             "wardrobe_by_chapter": {k: v for k, v in (c.get("wardrobe_by_chapter") or {}).items() if _nonempty_str(v)},
+            **(persona_mod.clean(c) if persona_on else {}),   # persona_v1 (default OFF): traits / emotion_line / reaction_rules
         })
     locs = []
     for loc in ans["locations"]:
@@ -1331,6 +1389,7 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
     bible["world_rules"][ScreenplayCompiler.DIRECTOR_PASS_KEY] = ScreenplayCompiler.director_pass_for_project(project_dir)
     beat_merge.carry_flag(project_dir, bible)
     char ={c["id"]: c for c in bible["characters"]}
+    addr_on = addr_mod.enabled(bible)
     stats: Dict[str, Any] = {"defaults": {}, "dialogue_splits": 0, "gaze_dropped": [], "staging_dropped": []}
 
     def bump(key: str) -> None:
@@ -1426,7 +1485,13 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
             others = [c for c in present if c != speaker_id]
             scene_others = [c for c in scene_cast.get(base["scene_id"], []) if c != speaker_id]
             addressee = b.get("addressee")
-            if not addressee:
+            if addr_on:   # addressee_v1: one other person -> that one; 3+ with none authored -> unresolved, not guessed
+                addressee, src = addr_mod.resolve(speaker_id, present, scene_cast.get(base["scene_id"], []), addressee)
+                if src == addr_mod.ONE_OTHER:
+                    bump("addressee")
+                elif src == addr_mod.AMBIGUOUS:
+                    stats.setdefault("addressee_ambiguous", []).append(f"{ch['chunk_id']}: {dlg_ids[0]}")
+            elif not addressee:
                 addressee = (others or scene_others or [None])[0]
                 if addressee:
                     bump("addressee")
@@ -1451,7 +1516,13 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
             if not gaze and axis:
                 gaze = f"looking {axis} toward {addr_name}" if addressee in char else f"looking {axis}"
                 bump("gaze")
-            base["addressee"] = addressee
+            if addressee or not addr_on:
+                base["addressee"] = addressee
+            if addr_on:   # what the subject looks at: authored, else the addressee when a bible character
+                target = b.get("gaze_target")
+                target = target.strip() if _nonempty_str(target) else (addressee if addressee in char else None)
+                if target:
+                    base["gaze_target"] = target
             base["listener_anchor"] = anchor
             if side:
                 base["listener_side"] = side
