@@ -392,6 +392,28 @@
     `S502` & `S613` verified), `deliver` exit 0 (`DELIVERY_KIT/{trailer_1080p.mp4,shorts_vertical_9x16.mp4,poster_1080p.png}`,
     trailer `-14.20 LUFS`, shorts `-14.22 LUFS`). Reports: `projects/farmer25_s2/{LANE_REVIEW.md,_review/MANUAL_INTERVENTIONS.md,_review/BENCHMARK.md}`.
   - **Owner acceptance: pending** (technical PASS + agent self-review only). `agy` work on `main` complete; ready for integration merge check.
+- 2026-11-27 04:10 coordinator — integration on main. C->R->I merged into integration 8baeda32; main (agy f6af0fb3)
+  merged into integration a9371ad7 (one conflict, muse_studio/cli.py _qc_audit: kept both face gate + reaction tail);
+  plan doc 663e8f28. Tests: `tools/run_all_tests.py --fast` GREEN; full `src/muse_studio/tests` 2511 passed (20 min);
+  full `tests/` (afp) still running at FF time (log D:/film-work/_logs/merge_afp.log; fix forward if red). Dry pass
+  unchanged after the merge: base 47 shots WARN 14, all-flags 48 shots WARN 19 HARD 0 (48 not 49: B612 addressee is
+  SELF, so no listener reaction - correct). main fast-forwarded to 663e8f28 and pushed (origin PRIVATE).
+- 2026-11-27 Owner: "người thoắt ẩn thoắt hiện" + "phân biệt rõ lỗi do model video hay do khâu sản xuất". Evidence
+  (prompt -> KF -> raw take -> master cut; sheets in D:/film-work/_review_s2pop/):
+  - L001 pop-in S507/S508/S521/S522/S524/S526: origin PIPELINE. Prompts say "The others ... stay off-frame"
+    (medium) or "Only this character in frame" (S521/S524 MCU); the KFs already lack the partner; video just continued
+    image 1; KF self-review passed empty marks. Fix: presence_edge_v1 (docs/muse/WP_PRESENCE_EDGE_PLAN.md) + MCU case.
+  - L002 S510 night ECU -> medium: origin MODEL + PIPELINE. KF correct (night ECU of hands); raw take starts on it and
+    the model pulls back to a medium by ~4.5 s despite locked-off (MODEL); AUTO_SETTLE_TRIM cut [0..4.5 s] = the part
+    matching the KF and kept the drifted tail, QC PASS, camera_drift_px 0.0 (PIPELINE). Fix: take drift gate.
+  - Rule from now (memory feedback-defect-origin-model-vs-pipeline): every ledger entry carries origin MODEL|PIPELINE.
+- 2026-11-27 Owner "triển khai toàn bộ đẩy nhanh công suất": sessions started (Sonnet high, own worktrees):
+  WP-P2 presence_edge_v1 local_111ce863 (branch from integration); WP-P3 take/KF drift gate local_56e844c1
+  (redirected from KF to take: TAKE_SIZE_DRIFT/TAKE_LIGHT_DRIFT, trim must not keep a drifted tail); farmer sample
+  real run farmer25_s3 local_82c5a346 (phase 1 prep now, KF/video only after P2 merges). agy brief (Owner relays):
+  side-session-notes/local_06ab40ac.../AGY_BRIEF_20261127.md (GAP_FILL_CLASSES for new fill classes, agentic_v2
+  failure, preprod finish on copies, 73f3b309 review, small Mediums), branch agy/followups-1127.
+  Next: merge P2 -> tell farmer session to draw; merge P3; agy branch review + merge.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
