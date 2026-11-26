@@ -99,7 +99,9 @@ Prefix every command with `python -m muse_studio.`. Full flag notes: `references
   every source chapter ≥ 45 s covered by beats, and (stories ≥ 10 min) planned duration ≥ 0.28 of the source. It
   does not prove each line is used once — check dialogue lines against the SRT yourself.
   Narration about faces, hands and props becomes performance, picture or sound, not voice-over (B14 lesson).
-- **2:** one beat = one principal action. Mark what the audience must see in `must_show`. Fill the interaction
+- **2:** one beat = one principal action. **Dependent actions** (B needs A's outcome: pick up → hand over, open →
+  step through, read → react) in one clip are AMBER at best: restage into one shot per action before stills.
+  Mark what the audience must see in `must_show`. Fill the interaction
   contract per dialogue beat (`references/interaction-contract.md`); missing fields go in the beat as notes until
   the backlog adds them.
 - **3a:** read `staging_review`: every `reaction` / `state_insert` / `source_action` has a purpose and an exact
@@ -113,11 +115,19 @@ Prefix every command with `python -m muse_studio.`. Full flag notes: `references
 - **3b:** `preflight` 0 HARD. DOP warnings (`DIALOGUE_OVER_CAPACITY` — estimated speech longer than the shot, split
   the line at a sentence boundary; missing wide/two-shot; CU runs; 30° jump cuts; D2 no shared shot; D6 `must_show`
   never shown) are director decisions — fix or justify each in the report.
-- **3.5:** watch the animatic for who-talks-to-whom and screen direction before any spend.
+- **3.5:** **no video send before an animatic/runtime review**: play the timed animatic with scratch sound and
+  check who-talks-to-whom, screen direction, total runtime against the target and every story fact (money,
+  deadlines, stakes) on a carrier the audience hears or reads: `python tools/story_fact_audit.py <P> --out F`
+  lists each narration/SRT fact with no dialogue, voice-over or on-screen-text carrier (`MISSING_CARRIER` by shot);
+  carry it, or waive it in the shot's `story_fact_waivers` with a reason.
 - **4:** send within the cap (lane mode: takes policy, no cap); one exploratory send for UNKNOWN; a repeated
   defect forces a changed approach (restage), not another identical send. Check returned duration and resolution against the request (the 59-word
   macro run returned 10.00 s at 1248×704 for a 5 s ask; the long-prompt run returned 5.00 s at 1280×720).
-- **5:** `PASS` + `quality_score` only rank takes. Review the whole clip, not the suggested trim window: the trim
+- **5:** **Creative review = playback with sound**, never stills or a strip alone: play the take with its audio,
+  then the cut with its adjacent shots in context (previous | take | next), and record the exact revision reviewed
+  (take id + file hash or master version). A verdict without those three is not a review. `qc_audit_report.json`
+  `metrics.speaker_lip` (WARNING by default) names a speaker mouth idle or another face's mouth moving during the
+  line; check those shots by ear and eye. `PASS` + `quality_score` only rank takes. Review the whole clip, not the suggested trim window: the trim
   can keep the defect (macro: trim 2.00–4.00 s kept the tilted key). Record Owner verdicts per take (lane mode:
   self-review verdicts in `LANE_REVIEW.md`).
   **Scene geography** (L73): lay the kept takes out in story order, one row per scene (contact sheet). Per row check:
@@ -162,6 +172,16 @@ closed" and splits the `keyframe_key`. Dialogue shots get `dialogue_timing` (~2.
 Beat `gaze` is performance direction for the prompt (where the eyes point: down, at the crowd, at a prop); the axis is
 locked by the character's `axis_gaze`. Preflight checks only the screen side (`screen-left` / `screen-right`), so a `gaze`
 that names no side never raises `AXIS_JUMP_180` / `SCENE_AXIS_VIOLATION`; one that names the other side is a real flip (HARD).
+
+Causal state (`world_rules.causal_state_v1: true`, default off; design `docs/muse/CAUSAL_STATE_DESIGN.md`): a
+`props_ledger` beat entry is the state at the END of the beat. The compiler carries `state_in` (= the previous shot's
+`state_out`) and `state_out` per shot. The keyframe gets only `state_in` (`kf_context`); the video prompt says what the
+action changes. Optional beat fields `state_in` / `state_out` (dict `PROP_*` / `CHAR_*` id → text) override the carried
+state (`STATE_IN_OVERRIDE` when they differ). A shot that changes a state, or whose action has a contact verb, needs an
+`opening_state`, otherwise the compile warns `CAUSAL_NO_OPENING_STATE`. Turning the flag on re-keys every still.
+Treatment (`world_rules.treatment_v1: true`, default off): `<P>/treatment.md` with a locked-off restraint rule makes
+every `post_camera_motion` static (`TREATMENT_POST_LOCKED` when a beat asks for a move), and its climax beats
+(`climax_beats`, a `CLIMAX` scene or the emotional-curve line) set `is_climax_closeup` instead of the line-length rule.
 
 ## Report format (to the Owner, in Vietnamese)
 

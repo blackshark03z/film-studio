@@ -259,6 +259,30 @@
   Causal state WP (#5 state_in, M4 post camera, #2 climax, M3 rating into manifest; owns screenplay_compiler).
 - 2026-11-26 Owner turn: all 4 WPs STARTED: Sound & Delivery local_564a2be6, Dialogue & review QC local_2549bfe8,
   Gates local_fe4569a9, Causal state local_5403bfe1 (own worktrees; cli.py shared: Sound=deliver, Gates=assemble).
+- 2026-11-26 Owner turn ("tiep tuc dieu phoi"): Blocking v2 WP STARTED local_a3828317 (own worktree; size-drift warn,
+  director_pass two-shot bridge, reverse plate, 3-char ref cap, KF side-crop calibration, retire_predated_stills tool;
+  stays off Causal/Sound/QC/Gates files). Farmer sample v2 (projects/farmer25_s2) given to the idle AP1 session
+  local_69e954fb (app cap = 5 working sessions): Phase A authoring + dry plan now (AP1 hand steps done up front);
+  Phase B real run only on coordinator "run" after the 5 WP branches merge; target fewer than AP1's 43 hand steps.
+- 2026-11-26: all 6 children hit the 5-hour limit; resumed all 6 on the next Owner turn (same briefs).
+- 2026-11-26 Owner: Codex CLI gpt-6.1-sol works alongside (own ChatGPT quota, not the Claude 5-hour limit).
+  Task `D:/film-work/_codex/task_s2_fixes.md` in worktree D:/film-work/_wt_codex_s2 (branch codex/s2-fixes, from
+  3164bc96, no commit by Codex): A `lane autopilot --pause` -> STOP_PAUSED at a safe point (replaces 7 AP1 hand kills),
+  B lane_plan plans turnarounds/plates only for cast/locations used (13 wasted AP1-s2 design sends), C framing gate
+  attributes "X seen from behind" to X. Coordinator reviews, commits on the branch, merges. farmer_s2 preprod defects
+  1-4 routed to the Gates WP.
+- 2026-11-26 merged to main: codex/s2-fixes (c99bcded -> merge 621dc86e; coordinator ran 219 tests on the branch,
+  all pass) and Gates WP claude/quizzical-cohen-ec545e (1a81b7ef -> merge f0a60338: stale audits refused, RED and
+  unrated shots never sent unless spec `allow_unrated`, KF_* stills wait for an open preprod review unless
+  `allow_open_review`, resumed waves re-checked, kept-runtime estimate; Codex r3 0 High). New spec keys
+  `allow_unrated` / `allow_open_review` default False: the farmer s2 run spec must have ratings + a closed review.
+  Disk: Owner OK'd deleting film07_first_shift + p1_farmer_demo offload (junctions removed): C: 25.9 GB, D: 7.6 GB.
+  Main tests after both merges: 296 passed (8 files). Causal + Sound resumed after the 5-hour limit; Blocking v2 + Dialogue wait on Codex.
+- 2026-11-26 merged Causal state WP claude/pensive-cray-14adff (1298c748 -> merge 24b52d49): causal_state_v1 (KF
+  drawn from state_in, video prompt carries the change) + treatment_v1 (treatment climax/locked-off rule), both default
+  OFF via bible world_rules; multi-action compile lint (warning only). Codex 3 rounds, 0 High. Main tests: 299 passed,
+  4 skipped (11 files: causal, compiler, golden film03, blocking v1/v2, keyframe, take_chaining, lane_design, framing).
+  Farmer s2 Phase A re-run on 9630067d: READY (47/47 rated, 0 RED, review closed, 67 design + 81 takes).
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).

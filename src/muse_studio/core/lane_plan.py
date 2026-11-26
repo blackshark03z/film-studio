@@ -21,6 +21,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
+from studio_face.characters import view_stem
+
 try:
     from .design_check import WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint, resolve_paths
     from . import framing_gate, kf_face_check, kf_staging
@@ -76,6 +78,38 @@ def _manifest_ids(project: Path) -> set:
     return {s.get("shot_id") for s in _load_manifest(project)["shots"] if isinstance(s, dict)}
 
 
+def _excerpt_bible(bible: Dict[str, Any], manifest: Dict[str, Any]) -> Dict[str, Any]:
+    shots = [s for s in manifest["shots"] if isinstance(s, dict)]
+    cast = {c.get("id") or c.get("character_id") if isinstance(c, dict) else c
+            for s in shots for key in ("cast", "characters_present") for c in s.get(key) or []}
+    locations = {s.get("location") or s.get("location_id") for s in shots}
+    return {**bible, "characters": [c for c in bible.get("characters", []) if c.get("id") in cast],
+            "locations": [loc for loc in bible.get("locations", []) if loc.get("id") in locations]}
+
+
+def _wanted_designs(project: Path, items: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    manifest = _load_manifest(project)
+    bible = _excerpt_bible(_read_json(project / BIBLE_NAME, "BIBLE_INVALID"), manifest)
+    anchors = {Path(c["anchor_image"]).stem for c in bible["characters"] if c.get("anchor_image")}
+    anchors |= {view_stem(stem, "front_neutral") for stem in anchors}
+    locations = {loc["id"] for loc in bible["locations"]}
+    first = {}
+    for shot in manifest["shots"]:
+        if isinstance(shot, dict) and shot.get("keyframe_key") and shot.get("shot_id"):
+            first.setdefault(shot["keyframe_key"], "KF_" + shot["shot_id"])
+    wanted = {}
+    for sid, item in items.items():
+        stem = Path(item["design_target"]).stem
+        if item["design_kind"] in ("anchor", "turnaround"):
+            keep = any(stem == a or stem.startswith(a + "__") for a in anchors)
+        else:
+            keep = (sid in first.values() or any(stem.startswith(loc + "__") for loc in locations)
+                    or stem.endswith("__sheet"))  # prop sheets have their own manifest-aware planner
+        if keep:
+            wanted[sid] = item
+    return wanted
+
+
 def _planned(project: Path, bible: Dict[str, Any], manifest: Dict[str, Any], group: str):
     """``(design_kind, KeyframeItem, target, design_id)`` of the planner's missing stills of one group."""
     dirs = KeyframeComposer.ensure_asset_dirs(project)
@@ -115,6 +149,7 @@ def _current_plan(project: Path, groups: Sequence[str] = GROUPS) -> Dict[str, Di
     if not isinstance(bible, dict):
         raise LanePlanError("BIBLE_INVALID", f"{project / BIBLE_NAME} is not an object")
     manifest = _load_manifest(project)
+    bible = _excerpt_bible(bible, manifest)
     manifest_ids = {s.get("shot_id") for s in manifest["shots"] if isinstance(s, dict)}
     this_run: Dict[str, Dict[str, Any]] = {}
     for group in groups:
@@ -159,7 +194,8 @@ def staging_gate(project: Path) -> List[Dict[str, Any]]:
 
 def plan(project: Path, groups: Sequence[str] = GROUPS, *, allow_staging: bool = False,
          allow_wave_conflict: bool = False) -> Dict[str, Any]:
-    """Record the planner's missing design stills of ``groups`` in ``design_stills.json``. Existing items are kept; an
+    """Record the planner's missing design stills of ``groups`` in ``design_stills.json``. Unused excerpt items are
+    dropped (their images stay on disk); existing items still used by the manifest are kept. An
     item the planner lists again is replaced by its current form (prompt or refs may have changed). Turnarounds are
     planned only for characters whose anchor file exists (the planner's own rule), so they come in a second wave.
 
@@ -180,6 +216,9 @@ def plan(project: Path, groups: Sequence[str] = GROUPS, *, allow_staging: bool =
         items = load_design_items(project)
     except (OSError, ValueError) as exc:
         raise LanePlanError("DESIGN_STILLS_INVALID", str(exc)) from None
+    wanted = _wanted_designs(project, items)
+    removed = set(items) - set(wanted)
+    items = wanted
     planned: List[str] = []
     for sid, item in current.items():
         old = items.get(sid)
@@ -193,7 +232,8 @@ def plan(project: Path, groups: Sequence[str] = GROUPS, *, allow_staging: bool =
     with film_ledger_lock(project):
         try:
             conflicts = outstanding_wave_conflicts(
-                project, {sid: resolve_paths(project, it) for sid, it in current.items()})
+                project, {**{sid: {} for sid in removed},
+                          **{sid: resolve_paths(project, it) for sid, it in current.items()}})
         except (OSError, ValueError) as exc:
             raise LanePlanError("DESIGN_STILLS_INVALID", str(exc)) from None
         if conflicts and not allow_wave_conflict:

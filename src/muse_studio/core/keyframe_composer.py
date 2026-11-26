@@ -567,6 +567,7 @@ class KeyframeComposer:
         char_map = {c["id"]: c for c in bible.get("characters", [])}
         loc_map = {loc["id"]: loc for loc in bible.get("locations", [])}
         blocking_on = ((bible.get("world_rules") or {}).get("blocking_v1")) is True
+        causal_on = ((bible.get("world_rules") or {}).get("causal_state_v1")) is True
         visual_style = bible.get("world_rules", {}).get(
             "visual_style",
             "cinematic photorealistic 35mm film, realistic lighting"
@@ -747,6 +748,13 @@ class KeyframeComposer:
                 char_look = f"{char_look.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(wardrobe)}"
 
             scene_context = f"Scene context: {shot.get('action_summary', '')}"
+            # causal_state_v1: the still is the frame before the action (state_in), never the action's result
+            causal_context = shot.get("kf_context") if causal_on and "kf_context" in shot else None
+            if causal_context is not None:
+                scene_context = causal_context
+                # an opening state that names the prop replaces its starting state; the insert must still name it
+                insert_context = " ".join(x for x in (causal_context, (
+                    f"Opening state: {shot.get('opening_state')}." if shot.get("opening_state") else "")) if x)
             if state_insert:
                 subject_desc = f"Macro detail of {stage['prop_description']}. Keep all people, hands and faces out of frame."
                 scene_context = f"Show the established state: {stage['state']}."
@@ -767,7 +775,7 @@ class KeyframeComposer:
                     )
                 else:
                     scene_context = (
-                        f"{shot.get('prop_continuity', '')} "
+                        f"{shot.get('prop_continuity', '') if causal_context is None else insert_context} "
                         "Opening frame, before any contact. The prop lies flat and fully visible on the tabletop. "
                         "The fingertips hover at least 5 cm above it. Show a clear, unbroken air gap between "
                         "every fingertip and the prop, visible from the side. The hand touches neither the prop nor the table."
