@@ -37,6 +37,7 @@ try:
     from .film_ledger_lock import film_ledger_lock
     from . import preprod_axis as axis_mod
     from . import kf_staging
+    from . import causal_state as _causal
     from . import beat_merge, director_wiring
     from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 except ImportError:  # pragma: no cover - legacy flat import path
@@ -48,6 +49,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core.film_ledger_lock import film_ledger_lock
     from core import preprod_axis as axis_mod
     from core import kf_staging
+    from core import causal_state as _causal
     from core import beat_merge, director_wiring
     from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 
@@ -1252,6 +1254,10 @@ def build_story_bible(ans: Dict[str, Any], source_path: str) -> Dict[str, Any]:
     world_rules = dict(wr)  # F14: every authored key (flags, content rules) survives; only these two get a default
     world_rules["visual_style"] = wr.get("visual_style") or "cinematic photorealistic 35mm film, natural film grain"
     world_rules["audio_policy"] = wr.get("audio_policy") or "native clip audio only; ambience and foley carry the room"
+    if _causal.prop_holder_enabled({"world_rules": world_rules}):  # prop_holder_v1: keep the authored holder windows
+        for prop, authored in zip(props, ans.get("props") or []):
+            if isinstance(authored.get("holder_tracking"), dict) and authored["holder_tracking"]:
+                prop["holder_tracking"] = dict(authored["holder_tracking"])
     return {
         "project_title": ans.get("project_title") or "AI Film Project",
         "source_srt_path": source_path,

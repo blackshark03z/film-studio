@@ -30,6 +30,7 @@ try:
     from .film_ledger_lock import film_ledger_lock
     from .preprod_axis import beat_axis_findings
     from . import kf_staging
+    from . import causal_state as _causal
     from . import location_graph as _lgraph
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
@@ -37,6 +38,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core.film_ledger_lock import film_ledger_lock
     from core.preprod_axis import beat_axis_findings
     from core import kf_staging
+    from core import causal_state as _causal
     from core import location_graph as _lgraph
     from core.screenplay_compiler import ScreenplayCompiler
 
@@ -245,6 +247,7 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
 
     # a prop that left the story (thrown, pulled off, taken) must not reappear without a new tracked state
     out.extend(_prop_after_removal(beats, bible))
+    out.extend(_prop_holder_findings(beats, bible))  # prop_holder_v1 (default OFF; empty when off)
 
     # must_show: each item needs one beat whose text covers at least half of its significant words
     for item in bible.get("must_show") or []:
@@ -412,6 +415,83 @@ def story_fact_findings(project_dir: Path) -> List[Dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001 - advisory lens: any failure is one WARN, never a failed review
         return [_finding("STORY_FACT_AUDIT_UNAVAILABLE", "WARN", None,
                          f"story-fact audit could not run ({type(exc).__name__}: {str(exc)[:120]})")]
+
+
+_SIZE_WORDS = re.compile(r"\b(?:tiny|small|little|large|big|huge|giant|long|short|tall|wide|narrow|thick|thin|slim|"
+                         r"heavy|pocket|palm|hand|fist|finger|thumb|arm|knee|waist|[a-z]+-sized|[a-z]+-sheet|"
+                         r"\d+\s*(?:mm|cm|m|inch(?:es)?|ft|feet|foot))\b|\b\d+-(?:inch|foot|metre|meter)\b", re.I)
+
+
+def _prop_holder_findings(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """prop_holder_v1: a prop changes holder only on a beat that shows it, and a prop that left the scene comes back
+    only with a carrier. WARN only; props without ``holder_tracking`` are not checked."""
+    if not _causal.prop_holder_enabled(bible):
+        return []
+    tracked = [p for p in bible.get("props_ledger") or []
+               if isinstance(p, dict) and p.get("id") and _causal.holder_windows(p)]
+    if not tracked:
+        return []
+    match = ScreenplayCompiler._match_window_key
+    states = _causal.resolve(bible, beats, match)
+    people = {str(c.get("id")): str(c.get("name") or c.get("id"))
+              for c in bible.get("characters") or [] if isinstance(c, dict)}
+    who = lambda h: "nobody" if h == _causal.NOBODY else people.get(h, h)
+    out: List[Dict[str, Any]] = []
+    for prop in tracked:
+        pid = str(prop["id"])
+        eid = _causal.holder_state_key(pid)
+        windows = _causal.holder_windows(prop)
+        kws = [k for k in prop.get("keywords") or [] if k]
+        word = str(kws[0] if kws else prop.get("name") or pid)
+        if not _SIZE_WORDS.search(str(prop.get("description") or "")):
+            out.append(_finding("PROP_NO_SIZE_WORD", "WARN", None,
+                                f"{pid} changes hands but its description has no size word (e.g. palm-sized, A4-sheet)"))
+        for holder in sorted(set(windows.values()) - set(people) - {_causal.NOBODY}):
+            out.append(_finding("PROP_HOLDER_UNKNOWN", "WARN", None,
+                                f"{pid} holder_tracking names '{holder}': use a character id or 'none'"))
+        track = {str(k): str(v) for k, v in (prop.get("state_tracking") or {}).items()}
+        last: Optional[str] = None  # the holder as last recorded
+        since = -1  # beat index of that record
+        removed: Optional[int] = None  # beat index where the prop left the scene with nobody
+        for i, (b, st) in enumerate(zip(beats, states)):
+            bid = b.get("beat_id")
+            key = str(b.get("prop_source_beat_id") or bid or "")
+            chapter = str(b.get("chapter_id") or "CH01")
+            own = _causal.window_values(windows, chapter, key, match)[0] is not None or any(
+                eid in (b.get(f) or {}) for f in ("state_in", "state_out") if isinstance(b.get(f), dict))
+            if any(w.get("entity") == eid and w.get("code") == _causal.STATE_CHAPTER_RESET for w in st["warnings"]):
+                last, since, removed = st["state_in"].get(eid), i - 1, None  # an authored chapter reset
+            if last is None and st["state_in"].get(eid):
+                last, since = _causal.holder_value(st["state_in"][eid]), i - 1  # known from a chapter window
+            new = _causal.holder_value(st["state_out"].get(eid))
+            carried = bool(own and new and new != _causal.NOBODY)
+            if own and new:
+                if last is not None and new != last and not _causal.shows_handover(b, prop, new):
+                    shown = next((beats[j].get("beat_id") for j in range(since + 1, i)
+                                  if _causal.shows_handover(beats[j], prop, new)), None)
+                    hint = ""
+                    if _causal.NOBODY not in (new, last):
+                        hint = (f"; if {who(new)}'s '{word}' is another object, give it a second prop id "
+                                f"(e.g. {pid}_2)")
+                    if shown is None:
+                        out.append(_finding("PROP_HOLDER_NO_HANDOVER", "WARN", bid,
+                                            f"{pid} goes from {who(last)} to {who(new)} and no beat shows it{hint}"))
+                    else:  # a beat window is the END state: the entry belongs on the beat that shows the hand-over
+                        out.append(_finding("PROP_HOLDER_ENTRY_LATE", "WARN", bid,
+                                            f"{pid} goes from {who(last)} to {who(new)} at {shown}: put the "
+                                            "holder_tracking entry on that beat"))
+                last, since = new, i
+                if new != _causal.NOBODY:
+                    removed = None
+            here = _causal.window_values(track, chapter, key, match)[0]
+            if here and not carried and (_REMOVED.search(here) or kf_staging.is_gone(here)):
+                removed, last, since = i, _causal.NOBODY, i
+            elif here and removed is not None and not carried:
+                out.append(_finding("PROP_RETURN_NO_CARRIER", "WARN", bid,
+                                    f"{pid} left the scene at {beats[removed].get('beat_id')} and is back with no "
+                                    "carrier: author holder_tracking and the beat that brings it"))
+                removed = None
+    return out
 
 
 def hard_open(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

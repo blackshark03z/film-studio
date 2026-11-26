@@ -27,6 +27,11 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+try:
+    from . import kf_staging
+except ImportError:  # pragma: no cover - legacy flat import path
+    from core import kf_staging
+
 CAUSAL_FLAG = "causal_state_v1"
 TREATMENT_FLAG = "treatment_v1"
 CHARACTER_FLAG = "character_state_v1"
@@ -83,6 +88,7 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
     cur: Dict[str, str] = {}
     reset_done: set = set()
     char_ledger = _char_ledger(bible) if character_state_enabled(bible) else []
+    holder_ledger = _holder_ledger(bible) if prop_holder_enabled(bible) else []
     out: List[Dict[str, Any]] = []
     for b in beats:
         key = str(b.get("prop_source_beat_id") or b.get("beat_id") or "")
@@ -118,6 +124,8 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
                 s_in[pid] = ch_val
         if char_ledger:  # character_state_v1: per-character attributes, carried like props
             _char_ledger_step(char_ledger, b, chapter, key, match_window, s_in, ledger_out, warnings, reset_done)
+        if holder_ledger:  # prop_holder_v1: who holds each tracked prop, carried like its state
+            _holder_ledger_step(holder_ledger, b, chapter, key, match_window, s_in, ledger_out, warnings, reset_done)
         for k, v in _authored(b, "state_in").items():
             if k in s_in and s_in[k] != v:
                 warnings.append({"code": STATE_IN_OVERRIDE, "entity": k, "carried": s_in[k], "authored": v})
@@ -127,6 +135,9 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
         s_out.update(_authored(b, "state_out"))
         changed = [k for k in s_out if k in s_in and s_in[k] != s_out[k]]
         out.append({"state_in": s_in, "state_out": s_out, "changed": changed, "warnings": warnings})
+        if prop_holder_enabled(bible) and any(k.endswith(_HOLDER_SUFFIX) for k in s_out):
+            # a still names a holder only when that character is in the beat
+            out[-1]["present"] = [str(x) for x in (b.get("characters_present") or [])]
         cur = s_out
     return out
 
@@ -175,6 +186,9 @@ def keyframe_state_text(state: Mapping[str, Any], relevant: Sequence[str], bible
     the jar" no longer drops "jar cracked"."""
     parts = []
     for eid in relevant:
+        if holder_key(eid, bible):  # prop_holder_v1: said with its prop, below
+            continue
+        parts.extend(_holder_keyframe(eid, state, bible, opening_state))
         val = (state.get("state_in") or {}).get(eid)
         if not val:
             continue
@@ -192,6 +206,9 @@ def keyframe_state_text(state: Mapping[str, Any], relevant: Sequence[str], bible
 
 def video_state_note(eid: str, state: Mapping[str, Any], bible: Mapping[str, Any], opening_state: str = "") -> str:
     """The video-prompt line for one relevant entity: the start, and the change to ``state_out`` if any."""
+    if holder_key(eid, bible):  # prop_holder_v1: said with its prop
+        return ""
+    held = _holder_video(eid, state, bible, opening_state)  # "" with the flag off
     if character_key(eid, bible):  # character_state_v1: "<character id>.<attribute>"
         return _char_video_note(eid, state, bible, opening_state)
     label = entity_label(eid, bible)
@@ -200,12 +217,14 @@ def video_state_note(eid: str, state: Mapping[str, Any], bible: Mapping[str, Any
     named = bool(opening_state) and mentions(opening_state, entity(eid, bible))
     start = "as in the opening frame" if named else (s_in or "")
     if s_in and s_out and s_in != s_out:
-        return f"Prop continuity ({label}): at the start of the shot {start}; the on-screen action changes it to: {s_out}."
+        return (f"Prop continuity ({label}): at the start of the shot {start}; the on-screen action changes it to: "
+                f"{s_out}.{held}")
     if s_in:
-        return f"Prop continuity ({label}): {start}." if not named else f"Prop continuity ({label}): stays as in the opening frame."
+        note = f"{start}." if not named else "stays as in the opening frame."
+        return f"Prop continuity ({label}): {note}{held}"
     if s_out:
-        return f"Prop continuity ({label}): by the end of the shot: {s_out}."
-    return f"Prop detail: {label}."
+        return f"Prop continuity ({label}): by the end of the shot: {s_out}.{held}"
+    return f"Prop detail: {label}.{held}"
 
 
 CAUSAL_NO_OPENING_STATE = "CAUSAL_NO_OPENING_STATE"
@@ -521,15 +540,7 @@ def _char_ledger_step(ledger: Sequence[Tuple[str, Mapping[str, Any], str, Dict[s
     present = {str(x) for x in (beat.get("characters_present") or [])}
     for cid, char, attr, windows in ledger:
         eid = f"{cid}.{attr}"
-        beat_val = ch_val = None
-        for win, val in windows.items():
-            bm, cm = match_window(str(win), chapter, key)
-            if bm and _SERIES_ID_RE.match(key) and str(win).strip().upper() != key.strip().upper():
-                bm = False  # "B5" is not the inserted beat "BA05": no state without its own source beat
-            if bm and beat_val is None:
-                beat_val = val
-            if cm and ch_val is None:
-                ch_val = val
+        beat_val, ch_val = window_values(windows, chapter, key, match_window)
         if beat_val:
             ledger_out[eid] = beat_val
             if eid not in s_in:
@@ -690,4 +701,179 @@ def state_changes(state: Mapping[str, Any]) -> bool:
     """True when the beat changes a state: a known ``state_in`` differs from ``state_out``, or a character attribute
     first appears as the result of this beat's action (the still must not show the action then)."""
     return bool(state.get("changed")) or any(
-        w.get("character") and w.get("code") == STATE_FIRST_AT_CHANGE for w in state.get("warnings") or [])
+        (w.get("character") or w.get("holder")) and w.get("code") == STATE_FIRST_AT_CHANGE
+        for w in state.get("warnings") or [])
+
+
+# ------------------------------------------------------------------------------------- prop holder (WP-S, flagged)
+# ``props_ledger[].holder_tracking`` = ``{window: character id | "none"}``, windows like ``state_tracking``. The holder is
+# carried as the state key ``<prop id>.holder`` and changes only through an authored entry.
+HOLDER_FLAG = "prop_holder_v1"
+NOBODY = "none"
+_HOLDER_SUFFIX = ".holder"
+_TAKE_GIVE_RE = re.compile(
+    r"\b(?:takes?|took|taking|grabs?|grabbed|grabbing|snatch\w*|picks?\b[^.;]{0,30}?\bup|picked\b[^.;]{0,30}?\bup|"
+    r"picking up|lifts?|lifted|catch(?:es|ing)?|caught|receiv\w*|accept\w*|seiz\w*|retriev\w*|pockets|pocketed|"
+    r"pulls? out|pulled out|draws? out|drew out|fetch\w*|collects?|collected|gathers? up|brings?|brought|steals?|stole|"
+    r"gives?|gave|giving|handed|handing|hands? (?:over|him|her|them|it|the|a|an|[A-Z]\w+)|passes|passed|passing|"
+    r"toss\w*|throws?|threw|offers?|offered|slides?|slid|delivers?|delivered|returns?|returned|presses\b[^.;]{0,30}?"
+    r"\binto)\b", re.IGNORECASE)
+_RELEASE_RE = re.compile(
+    r"\b(?:drops?|dropped|dropping|puts?\b[^.;]{0,30}?\bdown|sets?\b[^.;]{0,30}?\b(?:down|aside|on)|places?|placed|"
+    r"lays?|laid|leaves?|left (?:it|the|a|his|her)|releases?|released|lets? go|throws?|threw|thrown|toss\w*|hurls?|"
+    r"hurled|discards?|discarded|loses|lost|abandons?|abandoned|returns?|returned)\b", re.IGNORECASE)
+_LET_GO_RE = re.compile(r"\b(?:thrown|hurled|discarded|dropped)\b", re.IGNORECASE)
+_NOT_TRANSFER_RE = re.compile(
+    r"\b(?:takes?|took|taking|gives?|gave|throws?|threw)\s+(?:a|an|another|one)\s+(?:\w+\s+)?(?:step|breath|seat|look|"
+    r"glance|nod|smile|pause|moment)s?\b", re.IGNORECASE)
+
+
+def prop_holder_enabled(bible: Mapping[str, Any]) -> bool:
+    """``prop_holder_v1`` works on top of ``causal_state_v1``: both must be JSON true."""
+    return causal_enabled(bible) and _flag(bible, HOLDER_FLAG)
+
+
+def window_values(windows: Mapping[str, str], chapter: str, key: str,
+                  match_window: Callable[[str, Optional[str], Optional[str]], Tuple[bool, bool]]
+                  ) -> Tuple[Optional[str], Optional[str]]:
+    """``(value of this beat's own window, value of its chapter window)``. An inserted series beat ("BA05") takes only
+    the window written with its id: "B5" is another beat."""
+    beat_val = ch_val = None
+    for win, val in windows.items():
+        bm, cm = match_window(str(win), chapter, key)
+        if bm and _SERIES_ID_RE.match(key) and str(win).strip().upper() != key.strip().upper():
+            bm = False
+        if bm and beat_val is None:
+            beat_val = val
+        if cm and ch_val is None:
+            ch_val = val
+    return beat_val, ch_val
+
+
+def holder_windows(prop: Mapping[str, Any]) -> Dict[str, str]:
+    """``{window: holder}`` of one prop; the words for "no holder" are stored as ``NOBODY``."""
+    raw = prop.get("holder_tracking")
+    if not isinstance(raw, Mapping):
+        return {}
+    out: Dict[str, str] = {}
+    for win, val in raw.items():
+        text = holder_value(val) if isinstance(val, str) else ""
+        if text:
+            out[str(win)] = text
+    return out
+
+
+def holder_value(val: Any) -> str:
+    """A holder as stored: the character id, or ``NOBODY`` for the words that mean "no holder"."""
+    text = _norm(val) if val else ""
+    return NOBODY if text.lower() in (NOBODY, "nobody", "no one") else text
+
+
+def _holder_ledger(bible: Mapping[str, Any]) -> List[Tuple[str, Mapping[str, Any], Dict[str, str]]]:
+    return [(str(p["id"]), p, holder_windows(p)) for p in bible.get("props_ledger") or []
+            if isinstance(p, Mapping) and p.get("id") and holder_windows(p)]
+
+
+def holder_state_key(pid: str) -> str:
+    return f"{pid}{_HOLDER_SUFFIX}"
+
+
+def holder_key(eid: str, bible: Mapping[str, Any]) -> Optional[str]:
+    """The prop id when ``eid`` is that prop's holder key and the flag is on, else None."""
+    if not prop_holder_enabled(bible) or not str(eid).endswith(_HOLDER_SUFFIX):
+        return None
+    pid = str(eid)[:-len(_HOLDER_SUFFIX)]
+    known = any(isinstance(p, Mapping) and str(p.get("id")) == pid for p in bible.get("props_ledger") or [])
+    return pid if known else None
+
+
+def shows_handover(beat: Mapping[str, Any], prop: Mapping[str, Any], holder: str) -> bool:
+    """True when one sentence of the beat's action names the prop with a verb that moves it to ``holder`` (a character
+    who is in the beat), or that lets go of it (``holder`` = ``NOBODY``)."""
+    if holder != NOBODY and holder not in {str(c) for c in beat.get("characters_present") or []}:
+        return False
+    verbs = _RELEASE_RE if holder == NOBODY else _TAKE_GIVE_RE
+    text = _NOT_TRANSFER_RE.sub(" ", str(beat.get("action_summary") or ""))
+    return any(mentions(s, prop) and verbs.search(s) for s in re.split(r"[.;!?]+", text))
+
+
+def _holder_ledger_step(ledger: Sequence[Tuple[str, Mapping[str, Any], Dict[str, str]]], beat: Mapping[str, Any],
+                        chapter: str, key: str,
+                        match_window: Callable[[str, Optional[str], Optional[str]], Tuple[bool, bool]],
+                        s_in: Dict[str, str], ledger_out: Dict[str, str], warnings: List[Dict[str, Any]],
+                        reset_done: set) -> None:
+    """One beat of the holder ledger, same rules as the prop ledger in ``resolve``."""
+    action = str(beat.get("action_summary") or "")
+    for pid, prop, windows in ledger:
+        eid = holder_state_key(pid)
+        beat_val, ch_val = window_values(windows, chapter, key, match_window)
+        if beat_val:
+            ledger_out[eid] = beat_val
+            if eid not in s_in:
+                if shows_handover(beat, prop, beat_val):
+                    warnings.append({"code": STATE_FIRST_AT_CHANGE, "entity": eid, "holder": True, "message": (
+                        f"first holder '{beat_val}' is the result of this beat's action; the start is unknown, "
+                        "author beat state_in or an earlier holder_tracking entry")})
+                else:
+                    s_in[eid] = beat_val
+        elif ch_val and (eid, chapter) not in reset_done:
+            reset_done.add((eid, chapter))
+            if eid in s_in and s_in[eid] != ch_val:
+                warnings.append({"code": STATE_CHAPTER_RESET, "entity": eid, "carried": s_in[eid], "reset": ch_val})
+            s_in[eid] = ch_val
+        end_state = _authored(beat, "state_out").get(pid) or ledger_out.get(pid)
+        if not beat_val and eid in s_in and _let_go(end_state):
+            ledger_out[eid] = NOBODY  # the beat's own prop state says it was thrown / dropped / left the scene
+
+
+def _let_go(state: Any) -> bool:
+    """True when a prop state says nobody holds it any more."""
+    if not state:
+        return False
+    return kf_staging.is_gone(state) or any(
+        _LET_GO_RE.search(c) and not _HOLD_FAMILY_RE.search(c) and not re.search(r"\b(?:not|never)\b", c, re.IGNORECASE)
+        for c in re.split(r"[.;]", str(state)))
+
+
+def _holder_phrase(state: Mapping[str, Any], field: str, pid: str, bible: Mapping[str, Any]) -> str:
+    """"held by <Name>" / "held by nobody"; "" when unknown, when the holder is not in the beat (naming them would draw
+    them) or when the prop's own state says it left the scene."""
+    values = state.get(field) or {}
+    holder = holder_value(values.get(holder_state_key(pid)))
+    if not holder or kf_staging.is_gone(values.get(pid)):
+        return ""
+    if holder == NOBODY:
+        return "held by nobody"
+    if holder not in (state.get("present") or []):
+        return ""
+    return f"held by {_char_name(holder, bible)}"
+
+
+def _holder_keyframe(eid: str, state: Mapping[str, Any], bible: Mapping[str, Any], opening_state: str) -> List[str]:
+    if not prop_holder_enabled(bible):
+        return []
+    prop = entity(eid, bible)
+    phrase = _holder_phrase(state, "state_in", eid, bible)
+    if not phrase or mentions(opening_state, prop):  # the directed first frame wins on a prop it names
+        return []
+    return [f"{str(prop.get('name') or eid).strip()} {phrase}"]
+
+
+def _holder_video(eid: str, state: Mapping[str, Any], bible: Mapping[str, Any], opening_state: str) -> str:
+    if not prop_holder_enabled(bible):
+        return ""
+    prop = entity(eid, bible)
+    start = _holder_phrase(state, "state_in", eid, bible)
+    end = _holder_phrase(state, "state_out", eid, bible)
+    if start and mentions(opening_state, prop):
+        start_text = "as in the opening frame"
+    else:
+        start_text = start
+    name = str(prop.get("name") or eid).strip()
+    if start and end and start != end:
+        return f" Holder ({name}): at the start {start_text}; by the end {end}."
+    if start:
+        return f" Holder ({name}): {start_text}."
+    if end:
+        return f" Holder ({name}): by the end {end}."
+    return ""
