@@ -70,15 +70,19 @@ def _authored(beat: Mapping[str, Any], key: str) -> Dict[str, str]:
     return {str(k): _norm(v) for k, v in raw.items() if str(k).strip() and _norm(v)}
 
 
-GAP_FILL_CLASSES = ("establish", "time", "arrival")
+# Pre-anchor / transition director_pass fills happen BEFORE the anchor beat's moment (or in transit between places),
+# so they must not match the anchor beat's prop window; AT-anchor fills ("listener", "onlooker", "chain_step",
+# "prop_insert") happen during / immediately on the anchor moment and inherit its prop window.
+GAP_FILL_CLASSES = ("establish", "time", "arrival", "travel", "bridge", "movement")
 
 
 def effective_prop_beat_id(beat: Mapping[str, Any]) -> Optional[str]:
     """Beat id used for prop-window matching in both ``causal_state.resolve`` and ``ScreenplayCompiler._match_props``.
 
-    Explicit ``prop_source_beat_id`` always wins. Inserted ``director_pass`` gap-fills (``establish``/``time``/``arrival``)
-    carry the anchor beat number in ``beat_id`` (e.g. ``B610__dp_arrival1``), so returning ``None`` keeps them from
-    matching the anchor beat's prop window while preserving chapter-window resets and carried state."""
+    Explicit ``prop_source_beat_id`` always wins. Inserted pre-anchor / transition ``director_pass`` gap-fills
+    (``GAP_FILL_CLASSES``) carry the anchor beat number in ``beat_id`` (e.g. ``B610__dp_arrival1``), so returning
+    ``None`` keeps them from matching the anchor beat's prop window while preserving chapter-window resets and
+    carried state. AT-anchor fills (``listener``/``onlooker``/``chain_step``/``prop_insert``) inherit the anchor."""
     explicit = beat.get("prop_source_beat_id")
     if explicit:
         return str(explicit)
@@ -388,9 +392,13 @@ def _json_block(text: str) -> Dict[str, Any]:
     return {}
 
 
+def _seq(val: Any) -> List[Any]:
+    return list(val) if isinstance(val, (list, tuple)) else []
+
+
 def _rule_texts(data: Mapping[str, Any]) -> List[str]:
-    raw = list(data.get("restraint_rules") or []) + list(((data.get("grammar") or {}) if isinstance(
-        data.get("grammar"), Mapping) else {}).get("restraint_rules") or [])
+    g = data.get("grammar") if isinstance(data.get("grammar"), Mapping) else {}
+    raw = _seq(data.get("restraint_rules")) + _seq(g.get("restraint_rules"))
     return [str(r.get("rule") if isinstance(r, Mapping) else r) for r in raw if r]
 
 
@@ -402,19 +410,19 @@ def _ids_from(text: str) -> List[str]:
 
 
 def _climax_from_json(data: Mapping[str, Any]) -> List[str]:
-    ids: List[str] = [str(x) for x in data.get("climax_beats") or []]
+    ids: List[str] = [str(x) for x in _seq(data.get("climax_beats"))]
     scenes = data.get("scenes")
-    items = list(scenes.values()) if isinstance(scenes, Mapping) else list(scenes or [])
+    items = list(scenes.values()) if isinstance(scenes, Mapping) else _seq(scenes)
     for sc in items:
         if not isinstance(sc, Mapping) or "CLIMAX" not in str(sc.get("function") or "").upper():
             continue
         for k in ("beats", "chapters"):
-            ids += [str(x) for x in sc.get(k) or []]
+            ids += [str(x) for x in _seq(sc.get(k))]
         if sc.get("beat_range"):
             ids += _ids_from(str(sc["beat_range"]))
-    for row in data.get("emotional_curve") or []:
+    for row in _seq(data.get("emotional_curve")):
         if isinstance(row, Mapping) and re.search(r"\bclimax\b", json.dumps(row), re.IGNORECASE):
-            ids += [str(x) for x in row.get("beats") or []]
+            ids += [str(x) for x in _seq(row.get("beats"))]
             if row.get("chapter_id"):
                 ids.append(str(row["chapter_id"]))
     return ids
@@ -518,7 +526,7 @@ def read_grammar(project_dir: Optional[Path]) -> Dict[str, Any]:
              if isinstance(b, Mapping) and b.get("id")}
     scenes = data.get("scenes")
     items = [(str(k), v) for k, v in scenes.items()] if isinstance(scenes, Mapping) else [
-        (str(v.get("id") or v.get("scene_id") or ""), v) for v in (scenes or []) if isinstance(v, Mapping)]
+        (str(v.get("id") or v.get("scene_id") or ""), v) for v in _seq(scenes) if isinstance(v, Mapping)]
     scene_band = {k: bands[str(v["grammar_band"])] for k, v in items
                   if isinstance(v, Mapping) and str(v.get("grammar_band") or "") in bands and bands[str(v["grammar_band"])]}
     return {"locked_off": treat["locked_off"], "rules": rules, "scene_band": scene_band}
