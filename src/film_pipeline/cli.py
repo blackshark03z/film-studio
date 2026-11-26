@@ -487,6 +487,9 @@ def main(argv: list[str] | None = None) -> int:
     voi.add_argument("--language", default="auto")
     voi.add_argument("--fps", type=int, default=24)
     voi.add_argument("--llm", action="store_true", help="enable LLM Voice Director")
+    voi.add_argument("--llm-provider", default=None, help="LLM provider: gemini, openai, deepseek, openrouter, ollama")
+    voi.add_argument("--llm-model", default=None, help="override LLM model ID (e.g. gemini-4-neon, deepseek-flash)")
+    voi.add_argument("--voice-server", default=None, help="Voice Studio gateway URL (default: auto-detect :8890; pass 'off' for standalone)")
     voi.add_argument("--voice-engine", type=Path, default=None, help="Voice Studio dir (default: AFP_VOICE_STUDIO_DIR or D:\\Voice Studio)")
     pln = actions.add_parser("planning", help="budget, schedule, risk register and rights ledger")
     pln.add_argument("--film", required=True, type=Path)
@@ -1296,6 +1299,9 @@ def _run(args, rest, parser) -> int:
                     language=args.language,
                     fps=args.fps,
                     use_llm=args.llm,
+                    llm_provider=args.llm_provider,
+                    llm_model=args.llm_model,
+                    server_url=args.voice_server,
                     engine_dir=args.voice_engine,
                 )
             except ValueError as exc:

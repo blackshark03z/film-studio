@@ -44,6 +44,9 @@ def synthesize_film_voice(
     language: str = "auto",
     fps: int = 24,
     use_llm: bool = False,
+    llm_provider: str | None = None,
+    llm_model: str | None = None,
+    server_url: str | None = None,
     engine_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Delegate film voice synthesis to D:\\Voice Studio and return its JSON summary."""
@@ -86,7 +89,22 @@ def synthesize_film_voice(
     if ir_path is not None:
         cmd += ["--ir", str(Path(ir_path).resolve())]
     else:
-        src = Path(script_path).resolve() if script_path else (film_root / "script.fountain")
+        if script_path is not None:
+            src = Path(script_path).resolve()
+        elif is_drama:
+            src = film_root / "script.fountain"
+        else:
+            # Narration films may use narration.md/txt/srt or script.md/txt/fountain
+            narration_candidates = (
+                "narration.md",
+                "narration.txt",
+                "narration.srt",
+                "02_narration.md",
+                "script.md",
+                "script.txt",
+                "script.fountain",
+            )
+            src = next((film_root / name for name in narration_candidates if (film_root / name).is_file()), film_root / "narration.md")
         if not src.is_file():
             raise ValueError(f"Voice synthesis script not found: {src}")
         cmd += ["--script", str(src)]
@@ -129,6 +147,13 @@ def synthesize_film_voice(
         cmd += ["--voice", voice]
     if use_llm:
         cmd.append("--llm")
+    if llm_provider:
+        cmd += ["--llm-provider", llm_provider]
+    if llm_model:
+        cmd += ["--llm-model", llm_model]
+    srv = (server_url or os.environ.get("AFP_VOICE_STUDIO_SERVER_URL") or os.environ.get("VOICE_STUDIO_SERVER_URL") or "").strip()
+    if srv:
+        cmd += ["--use-server", srv]
 
     try:
         done = subprocess.run(
