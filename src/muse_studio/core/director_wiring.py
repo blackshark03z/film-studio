@@ -70,7 +70,8 @@ def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
     `name` / `look_verbatim` / `lighting_mood`; `props_ledger` `id` / `name` / `keywords` / `state_tracking`;
     `world_rules.muse_request_10s` (fill trims). Read only when `world_rules.blocking_v1` is JSON true:
     `scene_blocking` per scene `present` (who is in the scene at a beat) and the `side` of each authored mark (the
-    off-frame addressee's side). Not hashed: mark `depth` / `at` and location `set_facts` (they only shape the mark text
+    off-frame addressee's side). Read only when `world_rules.location_graph_v1` is JSON true: the whole
+    `location_graph` block (travel fills). Not hashed: mark `depth` / `at` and location `set_facts` (they only shape the mark text
     the pass never reads). Per-beat `blocking` / `contract` live in the beats and are covered by `source_sha256`."""
     b = bible if isinstance(bible, Mapping) else {}
     rules = b.get("world_rules") if isinstance(b.get("world_rules"), Mapping) else {}
@@ -91,6 +92,9 @@ def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
             scenes[str(k)] = {"present": [str(c) for c in present] if isinstance(present, (list, tuple)) else str(present),
                               "marks": _mark_sides(v.get("marks"))}
         proj["scene_blocking"] = scenes
+    if rules.get("location_graph_v1") is True:   # the travel fills read the whole map block (location_graph.load)
+        proj["location_graph_v1"] = True
+        proj["location_graph"] = b.get("location_graph")
     return hashlib.sha256(json.dumps(proj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
 
 

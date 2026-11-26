@@ -316,3 +316,13 @@ def test_fill_with_its_own_still_by_beat_id_is_frozen_whatever_the_manifest_cove
     shots = [{"shot_id": b["shot_id"], "beat_id": b["beat_id"]} for b in beats if b.get("shot_id")]
     (P / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
     assert fill["beat_id"] in dw.frozen_beat_ids(P, beats)
+
+
+def test_location_graph_is_hashed_only_when_its_flag_is_on():
+    base = {"world_rules": {}, "location_graph": {"edges": [{"from": "LOC_A", "to": "LOC_B"}]}}
+    other = {"world_rules": {}, "location_graph": {"edges": [{"from": "LOC_A", "to": "LOC_C"}]}}
+    assert dw.inputs_sha256(base) == dw.inputs_sha256(other)          # flag off: the map is never read
+    on = {**base, "world_rules": {"location_graph_v1": True}}
+    on2 = {**other, "world_rules": {"location_graph_v1": True}}
+    assert dw.inputs_sha256(on) != dw.inputs_sha256(on2)              # flag on: a map edit makes the file stale
+    assert dw.inputs_sha256(on) != dw.inputs_sha256(base)
