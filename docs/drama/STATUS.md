@@ -363,6 +363,14 @@
   20 director/compiler/continuity test files 705 passed. WP-F/G last High fixes not re-reviewed; follow-ups in
   WP_F_G_HANDOFF.md (21 CHAIN_ACTION_WITHOUT_SETUP outside G's two shapes, checker false positives). C->R->I resumed
   phase 2 (merge integration, WP-I). Next: merge C->R->I, then farmer dry pass with all flags.
+- 2026-11-27 Dry pass (no Muse) on integration 20af5256, copies of projects/farmer25_s2 in D:/film-work/_dry/
+  (s2_base = its flags, s2_all = +location_graph, scene_turn, chain_fill, character_state, prop_holder, payoff,
+  scene_axis, cut_review). preprod review --code-only + compile --director-pass: both rc=0, HARD 0. all: 49 shots
+  (+2 scene-turn listener reactions B508/B612), WARN 14->19 (LOCATION_GRAPH_MISSING 1 + LOCATION_TRAVEL_NO_EDGE 4:
+  s2 predates the location map), 35 shots gain character/prop state in kf_state_in, prompts unchanged, S611
+  GREEN->AMBER (MULTI_DEPENDENT_ACTION). No chain fill fired. Gap: `preprod finish` cannot re-run (no project has
+  preprod/manifest.json), so preprod-time WPs (B, location map, N/J at finish) are proven only by tests; the full
+  proof needs a fresh preprod prepare -> waves -> finish on the farmer sample script.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
