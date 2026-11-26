@@ -8,10 +8,10 @@ def _char(cid, gaze):
     return {"id": cid, "name": cid.title(), "axis_gaze": gaze}
 
 
-def _bible(a_gaze, b_gaze, scene_axis=None):
+def _bible(a_gaze, b_gaze, scene_axis=None, blocking=True):
     bible = {"characters": [_char("CHAR_ANDRE", a_gaze), _char("CHAR_BRYCE", b_gaze)]}
     if scene_axis is not None:
-        bible["world_rules"] = {"scene_axis_v1": scene_axis}
+        bible["world_rules"] = {"scene_axis_v1": scene_axis, "blocking_v1": blocking}
     return bible
 
 
@@ -44,9 +44,18 @@ def test_flag_on_uses_the_scene_marks():
     clean_wide = _bible(LEFT, RIGHT, scene_axis=True)
     out = _run(_shot(_marks("left", "left")), clean_wide)                 # same side in this scene: cannot face each other
     assert len(out) == 1 and out[0]["severity"] == "HARD" and out[0]["error"].startswith("PAIR_FACES_AWAY")
+    assert "both marked screen-left" in out[0]["error"] and "fix the marks in scene_blocking" in out[0]["error"]
 
 
 def test_flag_on_without_marks_falls_back_to_the_film_wide_axis():
     assert len(_run(_shot(), _bible(LEFT, LEFT, scene_axis=True))) == 1
     assert _run(_shot(), _bible(LEFT, RIGHT, scene_axis=True)) == []
     assert len(_run(_shot({"CHAR_ANDRE": {"side": "left"}}), _bible(LEFT, LEFT, scene_axis=True))) == 1   # one mark only
+
+
+def test_blocking_off_ignores_stale_manifest_marks():
+    stale = _shot(_marks("left", "right"))                       # saved while blocking_v1 was on
+    for off in (False, "true", None):
+        out = _run(stale, _bible(LEFT, LEFT, scene_axis=True, blocking=off))
+        assert len(out) == 1 and "fix axis_gaze in the bible" in out[0]["error"]
+    assert _run(_shot(_marks("left", "left")), _bible(LEFT, RIGHT, scene_axis=True, blocking=False)) == []

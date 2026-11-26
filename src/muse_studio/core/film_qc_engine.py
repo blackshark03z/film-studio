@@ -399,22 +399,32 @@ class FilmQCEngine:
         a, b = by_id.get(str(present[0])), by_id.get(str(present[1]))
         if a is None or b is None:
             return []
+        marks: Optional[Dict[str, Any]] = None
         if scene_axis_enabled(bible):  # world_rules.scene_axis_v1: the sides come from this shot's blocking marks
-            blk = shot.get("blocking") if isinstance(shot.get("blocking"), dict) else {}
-            left, right, away = scene_pair_faces_away(a, b, blk.get("marks") if isinstance(blk.get("marks"), dict) else None)
+            from muse_studio.core.blocking import enabled as blocking_enabled
+
+            blk = shot.get("blocking")
+            # blocking_v1 off: saved marks are stale and the keyframe composer ignores them, so does this check
+            if blocking_enabled(bible) and isinstance(blk, dict) and isinstance(blk.get("marks"), dict):
+                marks = blk["marks"]
+            left, right, away = scene_pair_faces_away(a, b, marks)
         else:
             left, right = pair_placement(a, b)
             away = pair_faces_away(left, right)
         if not away:
             return []
-        return [{
-            "shot_id": sid,
-            "severity": "HARD",
-            "error": (
+        if left is not a and left is not b:  # the marks decided (copies come back), so the marks are what to fix
+            error = (
+                f"PAIR_FACES_AWAY: {left.get('id')} and {right.get('id')} are both marked screen-"
+                f"{str(marks[str(a.get('id'))].get('side')).lower().replace('screen-', '')} in this scene's blocking, "
+                "so they cannot face each other; fix the marks in scene_blocking."
+            )
+        else:
+            error = (
                 f"PAIR_FACES_AWAY: {left.get('id')} (screen-left, {left.get('axis_gaze')}) and {right.get('id')} "
                 f"(screen-right, {right.get('axis_gaze')}) face away from each other; fix axis_gaze in the bible."
-            ),
-        }]
+            )
+        return [{"shot_id": sid, "severity": "HARD", "error": error}]
 
     # ----------------- 2. HẬU KIỂM KỸ THUẬT & QUANG HỌC (GATE 1-4) -----------------
     @staticmethod
