@@ -272,10 +272,25 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
         return old
 
     report["beats"] = [approved(b) if str(b.get("beat_id")) in kept_fill else b for b in report["beats"]]
+    moved = [fid for fid in kept_fill
+             if (old_side := _side_of_anchor(previous, fid)) and _side_of_anchor(report["beats"], fid) not in (None, old_side)]
+    if moved:   # the same id now names another editorial slot (e.g. a reaction moved before its own line)
+        raise DirectorPassError(
+            f"the rebuilt director pass moves approved fill(s) to the other side of their source beat: {moved}; "
+            f"restore the source beats or approve the change")
     report["source_sha256"] = beats_sha256(source_beats)
     report["inputs_sha256"] = inputs_sha256(bible)
     report["frozen_beat_ids"] = sorted(frozen)
     return report
+
+
+def _side_of_anchor(beats: Sequence[Mapping[str, Any]], fill_id: str) -> Optional[str]:
+    """`before` / `after`: where fill `fill_id` sits relative to its source beat (the id part before `__dp_`)."""
+    ids = [str(b.get("beat_id")) for b in beats]
+    anchor = fill_id.split("__dp_", 1)[0]
+    if fill_id not in ids or anchor == fill_id or anchor not in ids:
+        return None
+    return "before" if ids.index(fill_id) < ids.index(anchor) else "after"
 
 
 def _fills_of(beats: Sequence[Mapping[str, Any]]) -> List[str]:
