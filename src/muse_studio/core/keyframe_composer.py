@@ -681,6 +681,7 @@ class KeyframeComposer:
             primary_cid = shot.get("primary_character_id")
             primary_char = char_map.get(primary_cid, {})
             framing = shot.get("framing", "Medium Shot")
+            framing_p = ScreenplayCompiler.group_framing_label(framing, blk.get("in_frame") or []) if blk is not None else framing
             gaze = shot.get("gaze", "looking screen-right")
             chapter_id = str(shot.get("chapter_id") or "CH01")
             wardrobe = (shot.get("wardrobe_resolved") or shot.get("wardrobe_override") or "").strip()
@@ -691,6 +692,8 @@ class KeyframeComposer:
             stage = shot.get("staging") or {}
             state_insert = stage.get("kind") == "state_insert"
             source_action = stage.get("kind") == "source_action"
+            rest_insert = bool(blk is not None and shot.get("prop_at_rest") and is_prop_insert
+                               and not state_insert and not source_action)   # WP-O: no hand in this still
             # The compiler leaves primary_character_id empty when nobody is present in the beat.
             empty_scene = not chars_present and not primary_cid and not state_insert and not is_prop_insert
             blk_pair_sides: Optional[Tuple[str, str]] = None
@@ -720,23 +723,27 @@ class KeyframeComposer:
                     marks_ = blk.get("marks") or {}
                     placement = {cid: f"screen-{marks_[cid]['side']} {marks_[cid].get('depth', 'front')}" for cid in kept_ids
                                  if cid in marks_}
-                if is_prop_insert or state_insert:
+                if rest_insert:
+                    pack_ids = []
+                elif is_prop_insert or state_insert:
                     pack_ids = [primary_cid] if primary_cid else []
                 else:
                     pack_ids = kept_ids or ([primary_cid] if primary_cid and not empty_scene else [])
                 packed = ref_pack.select_refs(
                     bible, shot, anchors_dir, setups_dir, ok=cls._pack_ok, resolve=pack_resolve, match=pack_match,
                     placement=placement, char_ids=pack_ids, prop_insert=is_prop_insert and not state_insert,
-                    state_insert=state_insert, empty_scene=empty_scene,
+                    state_insert=state_insert or rest_insert, empty_scene=empty_scene,
                     **({"location_plate": blk_plate} if blk_plate is not None else {}),
                 )
                 refs = [r.path for r in packed]
-                if is_prop_insert and not state_insert and packed and packed[0].kind in ("character", "wardrobe"):
+                if is_prop_insert and not state_insert and not rest_insert and packed and packed[0].kind in ("character", "wardrobe"):
                     hand_appearance_ref = packed[0].path
-            elif is_prop_insert and not state_insert:
+            elif is_prop_insert and not state_insert and not rest_insert:
                 hand_appearance_ref = cls._resolve_character_ref(primary_char, "", anchors_dir)
                 if hand_appearance_ref:
                     refs.append(hand_appearance_ref)
+            elif rest_insert:
+                pass   # WP-O: a people-free insert at rest takes no character portrait
             else:
                 kept_ids, dropped_ids = still_kept, still_dropped
                 _note_dropped(shot, kf_key, kept_ids, dropped_ids, still_cap)
@@ -772,6 +779,12 @@ class KeyframeComposer:
             if state_insert:
                 subject_desc = f"Macro detail of {stage['prop_description']}. Keep all people, hands and faces out of frame."
                 scene_context = f"Show the established state: {stage['state']}."
+            elif rest_insert:   # WP-O (H21): a director insert at rest shows the prop alone, no hand, no sleeve
+                subject_desc = "Table-level macro of only the prop. No hands, no people, no faces in frame."
+                scene_context = (
+                    f"{(shot.get('prop_continuity', '') if causal_context is None else insert_context) or scene_context} "
+                    "The prop is fully visible and untouched; no hand touches it."
+                )
             elif is_prop_insert:
                 hand_reference_note = (
                     "Use Image 1 only to match the hand's skin tone and the sleeve. "
@@ -867,11 +880,11 @@ class KeyframeComposer:
             if shot.get("prop_state_carried"):  # D2: a prop already gone must not be drawn again
                 kf_cinema_notes.append(f"Continuity: {str(shot['prop_state_carried']).rstrip('.')}; do not draw it.")
             kf_cinema_str = " ".join(kf_cinema_notes)
-            anatomy_note = "" if (state_insert or empty_scene) else "Five distinct fingers on visible hands, no extra fingers. "
+            anatomy_note = "" if (state_insert or empty_scene or rest_insert) else "Five distinct fingers on visible hands, no extra fingers. "
 
             ref_label = ref_pack.label_sentence(packed) if pack_on else ""
             prompt = (
-                f"16:9 widescreen cinematic film still, {framing}, {visual_style}. {kf_cinema_str} {ref_label} "
+                f"16:9 widescreen cinematic film still, {framing_p}, {visual_style}. {kf_cinema_str} {ref_label} "
                 f"Setting: {loc_desc}. {set_str} "
                 f"{subject_desc} "
                 f"{scene_context} "
