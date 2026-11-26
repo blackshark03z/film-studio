@@ -54,3 +54,12 @@ def test_payoff_check_is_off_by_default_and_a_missing_field_means_no_check():
         bible["world_rules"] = {"payoff_v1": True}
         assert not _payoff(rv.code_checks(_beats_ps(), bible))
     assert "MUST_SHOW_UNSHOWN" not in _classes(rv.code_checks(_beats_ps(), _payoff_bible()))
+
+
+def test_a_carrier_shot_of_another_beat_does_not_show_the_plant():
+    bible = _payoff_bible(plant_beat="B01", payoff_beat="B03", carrier_shot="SH_2")
+    bible["world_rules"] = {"payoff_v1": True}
+    manifest = {"shots": [{"shot_id": "SH_1", "beat_id": "B01"}, {"shot_id": "SH_2", "beat_id": "B02"}]}
+    assert len(_payoff(rv.code_checks(_beats_ps(), bible, manifest))) == 1
+    manifest["shots"][1]["beat_id"] = "B01__b"      # a split shot of the plant beat counts
+    assert not _payoff(rv.code_checks(_beats_ps(), bible, manifest))

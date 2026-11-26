@@ -315,7 +315,7 @@ def _payoff_findings(beats: List[Dict[str, Any]], bible: Dict[str, Any],
     """WP-J (``world_rules.payoff_v1``: default OFF, only JSON ``true`` turns it on). A ``must_show`` row may name its
     ``plant_beat``, its ``payoff_beat`` and optionally the ``carrier_shot`` that shows the plant. WARN when the plant is
     not shown before the payoff: the plant beat is not in the package, does not come before the payoff beat, or the named
-    carrier shot is not in the manifest / sits at or after the payoff beat. A row missing ``plant_beat`` or
+    carrier shot is not in the manifest / is not a shot of the plant beat. A row missing ``plant_beat`` or
     ``payoff_beat`` is not checked; so is a payoff beat that is not in the package (that is the row's own problem).
     WARN only: it becomes HARD after one film proves the rule."""
     rules = bible.get("world_rules") if isinstance(bible, dict) else None
@@ -341,8 +341,8 @@ def _payoff_findings(beats: List[Dict[str, Any]], bible: Dict[str, Any],
         elif isinstance(carrier, str) and carrier and manifest:
             if carrier not in shot_beat:
                 why = f"carrier shot {carrier} is not in the manifest"
-            elif shot_beat[carrier] not in order or order[shot_beat[carrier]] >= order[payoff]:
-                why = f"carrier shot {carrier} does not show the plant before the payoff beat {payoff}"
+            elif shot_beat[carrier] != plant:
+                why = f"carrier shot {carrier} belongs to beat {shot_beat[carrier]}, not to the plant beat {plant}"
         if why:
             out.append(_finding("PAYOFF_NO_PLANT", "WARN", payoff,
                                 f"must_show '{what}': payoff has no plant shown before it ({why})"))
