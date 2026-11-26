@@ -2179,3 +2179,222 @@ def test_the_api_settle_not_sent_refuses_a_padded_key(tmp_path):
         out = broker_api.settle_not_sent(child, "test evidence", lease_key=lease, db=w.broker.db_path)
         assert not out["ok"] and "whitespace" in out["reason"], out
     assert w.child_row(0)["final"] == 0
+
+
+def test_d29f_string_failed_shots_validates_slots_and_archives_before_reconcile(tmp_path, monkeypatch):
+    # 1. Unknown, duplicate, non-str slot_id, or string+request_id duplicate failed_shots holds the whole job
+    bad_cases = [
+        ("unknown", ["UNKNOWN_SLOT"]),
+        ("dup_str", ["shot_01", "shot_01"]),
+        ("non_str_sid", [{"slot_id": 123}]),
+        ("dup_req", None),  # built dynamically with s0["request_id"]
+    ]
+    for label, bad_failed in bad_cases:
+        w = make_world(tmp_path / f"bad_{label}", n=1)
+        w.clean_run()
+        s0 = w.slot(0)
+        failed_list = [s0["slot_id"], {"request_id": s0["request_id"]}] if bad_failed is None else bad_failed
+        (w.batch_dir() / "batch_receipt.json").write_text(json.dumps({
+            "batch_id": w.job["job_dir"],
+            "shots": [{"slot_id": s0["slot_id"], "request_id": s0["request_id"], "status": "ok"}],
+            "failed_shots": failed_list,
+        }), encoding="utf-8")
+        intake(w)
+        assert states(w)["shot_01"] == ("AMBIGUOUS", "BATCH_RECEIPT_MALFORMED"), (label, states(w))
+        assert w.child_row(0)["final"] == 0 and take_files(w) == []
+
+    # 2. A BATCH_RECEIPT_MALFORMED hold cannot clear if the original batch_receipt.json disappears or is replaced
+    w2 = make_world(tmp_path / "reconcile_guard", n=1)
+    w2.clean_run()
+    br = w2.batch_dir() / "batch_receipt.json"
+    br.write_text("{not-json", encoding="utf-8")
+    intake(w2)
+    assert states(w2)["shot_01"] == ("AMBIGUOUS", "BATCH_RECEIPT_MALFORMED")
+    assert w2.child_row(0)["final"] == 0
+
+    # Replace live receipt with valid JSON -> refused (bytes changed since original hold)
+    s0 = w2.slot(0)
+    br.write_text(json.dumps({
+        "batch_id": w2.job["job_dir"],
+        "shots": [{"slot_id": s0["slot_id"], "request_id": s0["request_id"], "status": "ok"}],
+        "failed_shots": [],
+    }), encoding="utf-8")
+    r_rep = intake(w2, reconcile_request_held=True)
+    assert not r_rep["ok"] and r_rep["code"] == "RECONCILE_NOT_APPLICABLE", r_rep
+    assert states(w2)["shot_01"] == ("AMBIGUOUS", "BATCH_RECEIPT_MALFORMED")
+    assert w2.child_row(0)["final"] == 0
+
+    # Delete live receipt -> refused (live batch receipt missing)
+    br.unlink()
+    r_del = intake(w2, reconcile_request_held=True)
+    assert not r_del["ok"] and r_del["code"] == "RECONCILE_NOT_APPLICABLE", r_del
+    assert states(w2)["shot_01"] == ("AMBIGUOUS", "BATCH_RECEIPT_MALFORMED")
+    assert w2.child_row(0)["final"] == 0
+
+    # 3. End-to-end TOCTOU guard: a valid archived string failed_shots hold reconciles cleanly from staged copies
+    # even if live batch_receipt.json is overwritten right after stage(); mutating live BEFORE stage() refuses.
+    w3 = make_world(tmp_path / "reconcile_toctou", n=2)
+    assert w3.check(0)["go"] and w3.check(1)["go"]
+    a0 = w3.good_slot(0, "UNCONFIRMED")
+    s0, s1 = w3.slot(0), w3.slot(1)
+    w3.write_receipt(1, digest="", drop=("sha256",), status="failed")
+    w3.write_ledger([a0, w3.attempt(1, "UNCONFIRMED")])
+    w3.write_lane_result([w3.lane_child(0, "RESULT"), w3.lane_child(1, "FAILED_TERMINAL")], simulate=False)
+    br3 = w3.batch_dir() / "batch_receipt.json"
+    br3_bytes = json.dumps({
+        "batch_id": w3.job["job_dir"],
+        "shots": [{"slot_id": s0["slot_id"], "request_id": s0["request_id"], "status": "ok"}],
+        "failed_shots": [s1["slot_id"]],
+    }).encode("utf-8")
+    br3.write_bytes(br3_bytes)
+    # Hold under simulated older parser that rejected string failed_shots, archiving the exact bytes
+    real_norm = LI._normalize_batch_group
+    monkeypatch.setattr(LI, "_normalize_batch_group", lambda *a, **kw: None)
+    hold = intake(w3)
+    assert hold["state"] == "AMBIGUOUS" and all(r == "BATCH_RECEIPT_MALFORMED" for _s, r in states(w3).values())
+    monkeypatch.setattr(LI, "_normalize_batch_group", real_norm)
+
+    # Mutate live br3 AFTER stage() copies it: archive check + decide_child read staged copies in isolated staging dir!
+    real_stage = LI.stage
+    seen_stage_dirs: list[Path] = []
+    def stage_then_mutate_live(job_dir, ev, stage_roots):
+        seen_stage_dirs.extend(stage_roots)
+        shas = real_stage(job_dir, ev, stage_roots)
+        br3.write_text("{tampered-after-stage", encoding="utf-8")
+        return shas
+    monkeypatch.setattr(LI, "stage", stage_then_mutate_live)
+    rec = intake(w3, reconcile_request_held=True)
+    monkeypatch.setattr(LI, "stage", real_stage)
+    assert rec["ok"] and rec["state"] == "REGISTERED", rec
+    assert states(w3)[s0["slot_id"]][0] == "REGISTERED"
+    assert states(w3)[s1["slot_id"]][0] == "FAILED_TERMINAL"
+    assert w3.child_row(0)["final"] == 1 and w3.child_row(1)["final"] == 1
+    assert seen_stage_dirs and all(d.name.startswith(w3.job["job_dir"] + ".") and not d.exists() for d in seen_stage_dirs)
+
+    # 4. Malformed or unattributable batch receipt on a PREPARING child MUST hold, never settle NOT_SENT
+    for lbl, br_doc in (
+        ("dup_failed", {"shots": [], "failed_shots": ["shot_01", "shot_01"]}),
+        ("null_id_shot", {"shots": [{"slot_id": None, "request_id": None, "status": "ok", "output_file": "x.mp4"}]}),
+    ):
+        w4 = make_world(tmp_path / f"prep_{lbl}", n=1)
+        w4.write_ledger([])
+        (w4.batch_dir() / "batch_receipt.json").write_text(json.dumps({
+            "batch_id": w4.job["job_dir"], **br_doc,
+        }), encoding="utf-8")
+        out4 = intake(w4)
+        assert out4["state"] == "AMBIGUOUS", (lbl, out4)
+        assert states(w4)["shot_01"] == ("AMBIGUOUS", "CHILD_PREPARING_WITH_EVIDENCE"), (lbl, states(w4))
+        assert w4.child_row(0)["final"] == 0 and w4.child_row(0)["outcome"] != "NOT_SENT"
+
+    # 5. Per-slot receipt TOCTOU guard: fixing live slot receipt AFTER stage() cannot register from corrupt staged bytes
+    w5 = make_world(tmp_path / "slot_receipt_toctou", n=1)
+    w5.clean_run()
+    sr5 = w5.batch_dir() / "shot_01_receipt.json"
+    good_sr5 = sr5.read_bytes()
+    sr5.write_text("{corrupt-at-stage", encoding="utf-8")
+    def stage_then_fix_slot_receipt(job_dir, ev, stage_roots):
+        shas = real_stage(job_dir, ev, stage_roots)
+        sr5.write_bytes(good_sr5)
+        return shas
+    monkeypatch.setattr(LI, "stage", stage_then_fix_slot_receipt)
+    out5 = intake(w5)
+    monkeypatch.setattr(LI, "stage", real_stage)
+    assert out5["state"] == "AMBIGUOUS", out5
+    assert states(w5)["shot_01"] == ("AMBIGUOUS", "RECEIPT_MALFORMED"), states(w5)
+    assert w5.child_row(0)["final"] == 0 and take_files(w5) == []
+
+    # 6. Foreign-clip output_file TOCTOU: mutating output_file between discover() and stage() holds MAPPED_CLIP_DISAGREE
+    w6 = make_world(tmp_path / "foreign_toctou", n=1)
+    assert w6.check(0)["go"]
+    s6 = w6.slot(0)
+    fclip = w6.batch_dir() / "foreign_01.mp4"
+    fclip.write_bytes(b"foreign-clip-bytes" * 16)
+    fsha = LI.sha256_file(fclip)
+    frec = w6.batch_dir() / "foreign_01_receipt.json"
+    fdoc = {"batch_id": w6.job["job_dir"], "shot_id": s6["shot_id"], "slot_id": s6["slot_id"],
+            "request_id": s6["request_id"], "sha256": fsha, "output_file": "foreign_01.mp4", "status": "ok"}
+    frec.write_text(json.dumps(fdoc), encoding="utf-8")
+    w6.write_ledger([w6.attempt(0, "UNCONFIRMED")])
+    w6.write_lane_result([{**w6.lane_child(0, "RESULT"), "evidence": {"mapped_from": "foreign_01.mp4"}}], simulate=False)
+    def stage_after_mutating_output_file(job_dir, ev, stage_roots):
+        frec.write_text(json.dumps({**fdoc, "output_file": "different_02.mp4"}), encoding="utf-8")
+        return real_stage(job_dir, ev, stage_roots)
+    monkeypatch.setattr(LI, "stage", stage_after_mutating_output_file)
+    out6 = intake(w6)
+    monkeypatch.setattr(LI, "stage", real_stage)
+    assert out6["state"] == "AMBIGUOUS" and states(w6)["shot_01"] == ("AMBIGUOUS", "MAPPED_CLIP_DISAGREE"), states(w6)
+    assert take_files(w6) == []
+
+    # 6b. Batch receipt contradicting output_file OR reassigning A's mapped clip to B holds BATCH_RECEIPT_CONTRADICTS_SLOT_RECEIPT
+    for lbl6, mutate_fn in (
+        ("other_file", lambda d, s_other: [{**d, "output_file": "wrong.mp4"}]),
+        ("other_shot_id", lambda d, s_other: [{**d, "shot_id": s_other["shot_id"]}]),
+        ("reassigned", lambda d, s_other: [{**d, "slot_id": s_other["slot_id"], "request_id": s_other["request_id"]}]),
+        ("reassigned_case", lambda d, s_other: [{**d, "slot_id": s_other["slot_id"], "request_id": s_other["request_id"],
+                                                 "output_file": "FOREIGN_01.MP4"}]),
+    ):
+        w6b = make_world(tmp_path / f"foreign_batch_{lbl6}", n=2)
+        assert w6b.check(0)["go"] and w6b.check(1)["go"]
+        s6a, s6b = w6b.slot(0), w6b.slot(1)
+        fclip_b = w6b.batch_dir() / "foreign_01.mp4"
+        fclip_b.write_bytes(b"foreign-clip-bytes" * 16)
+        fsha_b = LI.sha256_file(fclip_b)
+        fdoc_b = {"batch_id": w6b.job["job_dir"], "shot_id": s6a["shot_id"], "slot_id": s6a["slot_id"],
+                  "request_id": s6a["request_id"], "sha256": fsha_b, "output_file": "foreign_01.mp4", "status": "ok"}
+        (w6b.batch_dir() / "foreign_01_receipt.json").write_text(json.dumps(fdoc_b), encoding="utf-8")
+        br6b = w6b.batch_dir() / "batch_receipt.json"
+        br6b.write_text(json.dumps({"batch_id": w6b.job["job_dir"], "shots": [fdoc_b]}), encoding="utf-8")
+        w6b.write_ledger([w6b.attempt(0, "UNCONFIRMED"), w6b.attempt(1, "UNCONFIRMED")])
+        w6b.write_lane_result([
+            {**w6b.lane_child(0, "RESULT"), "evidence": {"mapped_from": "foreign_01.mp4"}},
+            w6b.lane_child(1, "AMBIGUOUS"),
+        ], simulate=False)
+        def stage_after_mutating_batch(job_dir, ev, stage_roots, _br=br6b, _w=w6b, _d=fdoc_b, _s2=s6b, _fn=mutate_fn):
+            _br.write_text(json.dumps({"batch_id": _w.job["job_dir"], "shots": _fn(_d, _s2)}), encoding="utf-8")
+            return real_stage(job_dir, ev, stage_roots)
+        monkeypatch.setattr(LI, "stage", stage_after_mutating_batch)
+        out6b = intake(w6b)
+        monkeypatch.setattr(LI, "stage", real_stage)
+        assert out6b["state"] == "AMBIGUOUS" and states(w6b)["shot_01"] == ("AMBIGUOUS", "BATCH_RECEIPT_CONTRADICTS_SLOT_RECEIPT"), (lbl6, states(w6b))
+        assert take_files(w6b) == []
+
+    # 6c. Two per-slot receipts claiming the same foreign clip with different casing are rejected as unmapped
+    w6c = make_world(tmp_path / "foreign_case_dual_claimer", n=2)
+    assert w6c.check(0)["go"] and w6c.check(1)["go"]
+    s6c0, s6c1 = w6c.slot(0), w6c.slot(1)
+    fclip_c = w6c.batch_dir() / "foreign_01.mp4"
+    fclip_c.write_bytes(b"foreign-clip-bytes" * 16)
+    fsha_c = LI.sha256_file(fclip_c)
+    (w6c.batch_dir() / "foreign_01_receipt.json").write_text(json.dumps({
+        "batch_id": w6c.job["job_dir"], "shot_id": s6c0["shot_id"], "slot_id": s6c0["slot_id"],
+        "request_id": s6c0["request_id"], "sha256": fsha_c, "output_file": "foreign_01.mp4", "status": "ok",
+    }), encoding="utf-8")
+    (w6c.batch_dir() / "foreign_02_receipt.json").write_text(json.dumps({
+        "batch_id": w6c.job["job_dir"], "shot_id": s6c1["shot_id"], "slot_id": s6c1["slot_id"],
+        "request_id": s6c1["request_id"], "sha256": fsha_c, "output_file": "FOREIGN_01.MP4", "status": "ok",
+    }), encoding="utf-8")
+    w6c.write_ledger([w6c.attempt(0, "UNCONFIRMED"), w6c.attempt(1, "UNCONFIRMED")])
+    w6c.write_lane_result([
+        {**w6c.lane_child(0, "RESULT"), "evidence": {"mapped_from": "foreign_01.mp4"}},
+        w6c.lane_child(1, "AMBIGUOUS"),
+    ], simulate=False)
+    out6c = intake(w6c)
+    assert out6c["state"] == "AMBIGUOUS" and states(w6c)["shot_01"][0] == "AMBIGUOUS" and take_files(w6c) == []
+
+    # 7. OSError during decide_child or _commit cleans up per-invocation staging directories (no disk leak)
+    for label, target_attr in (("commit", "_commit"), ("decide", "decide_child")):
+        w7 = make_world(tmp_path / f"oserror_cleanup_{label}", n=1)
+        w7.clean_run()
+        seen7: list[Path] = []
+        def track_stage(job_dir, ev, stage_roots):
+            seen7.extend(stage_roots)
+            return real_stage(job_dir, ev, stage_roots)
+        real_target = getattr(LI, target_attr)
+        monkeypatch.setattr(LI, "stage", track_stage)
+        monkeypatch.setattr(LI, target_attr, lambda *a, **kw: (_ for _ in ()).throw(OSError("io fail")))
+        with pytest.raises(OSError, match="io fail"):
+            intake(w7)
+        monkeypatch.setattr(LI, target_attr, real_target)
+        monkeypatch.setattr(LI, "stage", real_stage)
+        assert seen7 and all(not d.exists() for d in seen7), (label, seen7)
+

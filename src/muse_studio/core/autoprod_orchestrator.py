@@ -104,14 +104,22 @@ STALE_DESIGN = "STALE_DESIGN"          # the audit's recorded fingerprint differ
 NO_FINGERPRINT = "NO_FINGERPRINT"      # the audit recorded no fingerprint for the shot (legacy / dropped): unproven
 
 
-def _cwd_view_counts(film: Path, shot: Dict[str, Any]) -> bool:
-    """A manifest's relative image path belongs to the film folder. Read from the caller's cwd it counts only when it
-    names a file inside that folder, or no file at all (an audit that never saw the image): a same-named file elsewhere
-    must not stand in for the film's image. Lexical comparison, so junctions inside the film folder are not followed."""
-    root = Path(os.path.abspath(film))
-    return all(Path(os.path.abspath(raw)).is_relative_to(root)
-               for raw in [shot.get("first_frame_path"), *(shot.get("extra_refs") or [])]
-               if isinstance(raw, str) and raw and not Path(raw).is_absolute() and Path(raw).is_file())
+def resolve_eval_shot(shot: Dict[str, Any], film: Path) -> Dict[str, Any]:
+    """Copy of ``shot`` whose relative image paths resolve strictly inside ``film`` independently per path."""
+    return resolve_paths(film, shot)
+
+
+def current_render_fingerprints(shot: Dict[str, Any], film: Optional[Path] = None,
+                                simulate: Optional[bool] = None) -> set[str]:
+    """All render fingerprints accepted as CURRENT for ``shot`` under ``film``.
+
+    Shared by ``qc-audit``, ``promote-take``, ``assemble`` and render-checkpoint resume so every gate agrees on the
+    canonical per-path resolved view (``resolve_eval_shot``): film-relative paths resolve against ``film`` regardless
+    of caller cwd, legacy cwd-relative paths resolve independently per path only when lexically inside ``film``, and
+    same-named decoy files outside ``film`` or missing-file downgrades are never accepted."""
+    canonical = shot if film is None else resolve_eval_shot(shot, film)
+    sims = (False, True) if simulate is None else (simulate,)
+    return {_render_fingerprint(canonical, s) for s in sims}
 
 
 def stale_audit_shots(audit: Dict[str, Any], shots: Dict[str, Any], simulate: Optional[bool] = False,
@@ -121,22 +129,14 @@ def stale_audit_shots(audit: Dict[str, Any], shots: Dict[str, Any], simulate: Op
     One definition shared by the render checkpoint and `assemble`. Every manifest shot has a computable fingerprint, so
     a verified clip is reusable only when its recorded fingerprint matches the current shot; a missing fingerprint
     (e.g. dropped by an older qc-audit) is stale too. `simulate=None` accepts either simulate flavour (assemble does
-    not know how the audit was produced). With `film`, relative image paths are read against that folder (lane batches
-    record film-resolved hashes whatever the caller's working directory is); the unresolved view is accepted only under
-    `_cwd_view_counts`. Returns {shot_id: STALE_DESIGN | NO_FINGERPRINT}."""
+    not know how the audit was produced). With `film`, each relative image path resolves against `film` (or, for legacy
+    paths, against cwd only when lexically inside `film`). Returns {shot_id: STALE_DESIGN | NO_FINGERPRINT}."""
     fingerprints = audit.get("render_fingerprints") or {}
     out: Dict[str, str] = {}
     for sid in sorted(set(fingerprints) | set(audit.get("passed_clips") or {})):
         if sid not in shots:
             continue
-        if film is None:
-            versions = [shots[sid]]
-        else:
-            versions = [resolve_paths(film, shots[sid])]
-            if _cwd_view_counts(film, shots[sid]):
-                versions.append(shots[sid])
-        current = {_render_fingerprint(v, s) for v in versions
-                   for s in ((False, True) if simulate is None else (simulate,))}
+        current = current_render_fingerprints(shots[sid], film=film, simulate=simulate)
         recorded = fingerprints.get(sid)
         if recorded not in current:
             out[sid] = NO_FINGERPRINT if not recorded else STALE_DESIGN
@@ -149,7 +149,7 @@ def _load_render_checkpoint(audit_path: Path, shots: Dict[str, Any], simulate: b
 
     previous = json.loads(audit_path.read_text(encoding="utf-8"))
     fingerprints = previous.get("render_fingerprints") or {}
-    stale = set(stale_audit_shots(previous, shots, simulate))
+    stale = set(stale_audit_shots(previous, shots, simulate, film=audit_path.parent))
     qc_recs = previous.get("per_shot_qc") or {}
     passed = {
         sid: path for sid, path in (previous.get("passed_clips") or {}).items()
@@ -700,23 +700,26 @@ class AutoprodOrchestrator:
                     self._save_state(project_dir, state)
                     break
 
-                shot_items = [
-                    ShotItem(
-                        shot_id=sid,
-                        prompt=shots_by_id[sid]["compiled_prompt"],
-                        first_frame_path=Path(shots_by_id[sid]["first_frame_path"]),
-                        duration_s=float(shots_by_id[sid].get("duration_s", 10.0)),
-                        dialogue=shots_by_id[sid].get("dialogue") or "",
-                        speaker=shots_by_id[sid].get("speaker") or "",
-                        audio_mode=shots_by_id[sid].get("audio_mode") or "NATIVE_DIALOGUE",
-                        extra_refs=[
-                            Path(r)
-                            for r in (shots_by_id[sid].get("extra_refs") or [])
-                            if r and Path(r).exists()
-                        ],
+                shot_items = []
+                for sid in remaining_ids:
+                    es = resolve_eval_shot(shots_by_id[sid], project_dir)
+                    ff = es.get("first_frame_path")
+                    shot_items.append(
+                        ShotItem(
+                            shot_id=sid,
+                            prompt=es["compiled_prompt"],
+                            first_frame_path=Path(ff) if ff else Path(""),
+                            duration_s=float(es.get("duration_s", 10.0)),
+                            dialogue=es.get("dialogue") or "",
+                            speaker=es.get("speaker") or "",
+                            audio_mode=es.get("audio_mode") or "NATIVE_DIALOGUE",
+                            extra_refs=[
+                                Path(r)
+                                for r in (es.get("extra_refs") or [])
+                                if r and Path(r).exists()
+                            ],
+                        )
                     )
-                    for sid in remaining_ids
-                ]
 
                 batch_specs = [
                     (f"AUTOPROD_{run_tag}_R{round_num:02d}_B{(i // 6) + 1:02d}", shot_items[i : i + 6])
@@ -768,16 +771,17 @@ class AutoprodOrchestrator:
                                 continue
 
                             cpath = Path(vinfo["path"])
+                            eval_shot = resolve_eval_shot(shots_by_id[sid], project_dir)
                             if simulate:
                                 dest = canonical_dir / f"{sid}.mp4"
                                 shutil.copyfile(cpath, dest)
                                 passed_clips[sid] = str(dest)
-                                render_fingerprints[sid] = _render_fingerprint(shots_by_id[sid], simulate)
+                                render_fingerprints[sid] = _render_fingerprint(eval_shot, simulate)
                                 continue
 
                             qc_res = self.qc_evaluator(
                                 cpath,
-                                shots_by_id[sid],
+                                eval_shot,
                                 min_duration_s=2.5 if item.duration_s <= 5.5 else 3.0,
                                 strip_output_path=strips_dir / f"{sid}_strip.jpg",
                             )
@@ -786,7 +790,7 @@ class AutoprodOrchestrator:
                                 dest = canonical_dir / f"{sid}.mp4"
                                 shutil.copyfile(cpath, dest)
                                 passed_clips[sid] = str(dest)
-                                render_fingerprints[sid] = _render_fingerprint(shots_by_id[sid], simulate)
+                                render_fingerprints[sid] = _render_fingerprint(eval_shot, simulate)
                             else:
                                 defs = list(qc_res.get("defects") or ["QC_REJECT"])
                                 round_defects[sid] = defs

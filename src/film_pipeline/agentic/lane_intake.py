@@ -54,6 +54,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import uuid
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -86,9 +87,11 @@ SPENT_INELIGIBLE_MARKS = ("DESIGN_CHANGED", "SHOT_REMOVED")
 # D29c: ``--reconcile-no-result`` closes a send that never returned a result. The Muse ``recover-result`` check that found
 # no result (``no_result_check.json``) must itself be at least this old after the batch's prompt_send.
 NO_RESULT_ABANDONED = "NO_RESULT_ABANDONED"
-# D29 / D29d: the reasons a job may be held for and still be re-opened by ``--reconcile-request-held``: the old D26 bug,
-# and a slot receipt that lacked slot_id (``_receipt_problem`` now attributes it by request_id + shot_id).
-REQUEST_HELD_REASONS = ("REQUEST_MODIFIED_OR_MISSING", "RECEIPT_IDENTITY_MISMATCH:slot_id", "RECEIPT_STATUS_UNKNOWN")
+# D29 / D29d / D29f: the reasons a job may be held for and still be re-opened by ``--reconcile-request-held``: the old
+# D26 bug, a slot receipt that lacked slot_id, an unknown ok-status alias, or a batch receipt whose failed_shots used
+# string slot IDs (parsed before D29f).
+REQUEST_HELD_REASONS = ("REQUEST_MODIFIED_OR_MISSING", "RECEIPT_IDENTITY_MISMATCH:slot_id",
+                        "RECEIPT_STATUS_UNKNOWN", "BATCH_RECEIPT_MALFORMED")
 # D29e: a sibling the normal intake already closed on its own failed receipt stays as it is (the reconcile re-decides it
 # as a failure and only proceeds when it still agrees; its row and broker child are not touched again)
 REQUEST_HELD_SETTLED_SIBLING = ("FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE")
@@ -290,6 +293,92 @@ _BATCH_GROUPS = ("shots", "failed_shots", "keyframes", "failed_keyframes")
 _FAILED_GROUPS = ("failed_shots", "failed_keyframes")
 
 
+def _slot_maps(request: dict[str, Any]) -> tuple[set[str], dict[str, str]]:
+    """``(valid_slot_ids, {request_id: slot_id})`` derived from the frozen request's slots."""
+    slots = request.get("slots") or []
+    valid_slots = {s["slot_id"] for s in slots if isinstance(s, dict) and isinstance(s.get("slot_id"), str)}
+    req_to_slot = {
+        s["request_id"]: s["slot_id"]
+        for s in slots
+        if isinstance(s, dict) and isinstance(s.get("slot_id"), str)
+        and isinstance(s.get("request_id"), str) and s["request_id"]
+    }
+    return valid_slots, req_to_slot
+
+
+def _normalize_batch_group(
+    group: str,
+    items: Any,
+    *,
+    valid_slots: set[str] | None = None,
+    req_to_slot: dict[str, str] | None = None,
+    seen_failed: set[str] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Normalize one ``batch_receipt.json`` group list; ``None`` means malformed.
+
+    ``shots`` / ``keyframes`` require dict entries. ``failed_shots`` / ``failed_keyframes`` accept either dicts or
+    exact non-empty stripped string slot IDs (which Muse's in-chat agent emits as ``"failed_shots": ["S508"]``,
+    normalized to ``{"slot_id": item}``). Every entry in a failed group must resolve to one canonical slot (by
+    ``slot_id`` and/or ``request_id``): non-string or blank/padded IDs, unknown ``slot_id`` / ``request_id``,
+    conflicting ``(slot_id, request_id)``, entries carrying neither identifier, or duplicate canonical failed slots
+    all fail closed as ``None`` (``BATCH_RECEIPT_MALFORMED``).
+    """
+    if not isinstance(items, list):
+        return None
+    out: list[dict[str, Any]] = []
+    is_failed = group in _FAILED_GROUPS
+    seen_sids = seen_failed if seen_failed is not None else set()
+    seen_reqs: set[str] = set()
+    for item in items:
+        if isinstance(item, dict):
+            if is_failed:
+                sid: str | None = None
+                if "slot_id" in item:
+                    raw_sid = item["slot_id"]
+                    if not (isinstance(raw_sid, str) and raw_sid and raw_sid == raw_sid.strip()):
+                        return None
+                    if valid_slots is not None and raw_sid not in valid_slots:
+                        return None
+                    sid = raw_sid
+                rid: str | None = None
+                rid_sid: str | None = None
+                if "request_id" in item:
+                    raw_rid = item["request_id"]
+                    if not (isinstance(raw_rid, str) and raw_rid and raw_rid == raw_rid.strip()):
+                        return None
+                    if req_to_slot is not None:
+                        rid_sid = req_to_slot.get(raw_rid)
+                        if rid_sid is None:
+                            return None
+                    rid = raw_rid
+                if sid is not None and rid_sid is not None and sid != rid_sid:
+                    return None
+                canonical = sid if sid is not None else rid_sid
+                if canonical is None:
+                    if rid is None or valid_slots is not None:
+                        return None
+                    if rid in seen_reqs:
+                        return None
+                    seen_reqs.add(rid)
+                else:
+                    if valid_slots is not None and canonical not in valid_slots:
+                        return None
+                    if canonical in seen_sids:
+                        return None
+                    seen_sids.add(canonical)
+            out.append(item)
+        elif is_failed and isinstance(item, str) and item and item == item.strip():
+            if valid_slots is not None and item not in valid_slots:
+                return None
+            if item in seen_sids:
+                return None
+            seen_sids.add(item)
+            out.append({"slot_id": item})
+        else:
+            return None
+    return out
+
+
 def _output_exts(request: dict[str, Any]) -> tuple[str, ...]:
     return _OUTPUT_EXTS.get(request.get("kind") or "video", _OUTPUT_EXTS["video"])
 
@@ -318,23 +407,28 @@ def _map_foreign_clips(ev: Evidence, request: dict[str, Any], foreign: list[tupl
         rec, _problem = _parse_receipt(path)
         if rec is not None:
             parsed.append((path, rec))
+    valid_slots, req_to_slot = _slot_maps(request)
     batch_items: list[dict[str, Any]] = []
     for path in ev.batch_receipts:
         rec, _problem = _parse_receipt(path)
         if rec is None:
             return set()   # an unreadable batch receipt proves nothing: map nothing
+        seen_failed: set[str] = set()
         for group in _BATCH_GROUPS:
-            items = rec.get(group, [])
-            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            items = _normalize_batch_group(
+                group, rec.get(group, []), valid_slots=valid_slots, req_to_slot=req_to_slot, seen_failed=seen_failed,
+            )
+            if items is None:
                 return set()
             batch_items += items
-    names = [p.name for p in clips]
+    names_low = [p.name.lower() for p in clips + [q for qs in ev.clips.values() for q in qs]]
     found: dict[str, list[tuple[Path, Path]]] = {}   # slot_id -> [(clip, receipt file)]
     for clip in clips:
-        if names.count(clip.name) != 1:
+        clip_low = clip.name.lower()
+        if names_low.count(clip_low) != 1:
             continue
-        claimers = [(p, r) for p, r in parsed if _claimed_name(r) == clip.name]
-        if len(claimers) != 1 or claimers[0][0] not in rec_files:
+        claimers = [(p, r) for p, r in parsed if _claimed_name(r).lower() == clip_low]
+        if len(claimers) != 1 or claimers[0][0] not in rec_files or _claimed_name(claimers[0][1]) != clip.name:
             continue
         rpath, rec = claimers[0]
         sid = rec.get("slot_id")
@@ -351,8 +445,9 @@ def _map_foreign_clips(ev: Evidence, request: dict[str, Any], foreign: list[tupl
         except OSError:
             continue
         if any(i.get("slot_id") not in (None, sid) or i.get("request_id") not in (None, slot["request_id"])
+               or i.get("shot_id") not in (None, slot["shot_id"])
                or i.get("sha256") not in (None, want)
-               for i in batch_items if _claimed_name(i) == clip.name):
+               for i in batch_items if _claimed_name(i).lower() == clip_low):
             continue
         found.setdefault(sid, []).append((clip, rpath))
     consumed: set[Path] = set()
@@ -597,25 +692,104 @@ def _status_class(rec: dict[str, Any]) -> str:
     return "unknown"
 
 
-def _batch_entries(ev: Evidence, slot: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
-    """The ``batch_receipt.json`` entries that name this slot (by slot_id or request_id). ``(entries, problem)``."""
+def _batch_entries(
+    ev: Evidence,
+    slot: dict[str, Any],
+    *,
+    valid_slots: set[str] | None = None,
+    req_to_slot: dict[str, str] | None = None,
+    job_dir: Path | None = None,
+    stage_afp: Path | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """The ``batch_receipt.json`` entries that name this slot (by slot_id or request_id). ``(entries, problem)``.
+
+    When ``stage_afp`` and ``job_dir`` are provided, reads the verified staged copies rather than the live job dir so
+    decisions cannot drift from the staged bytes (TOCTOU).
+    """
     out: list[dict[str, Any]] = []
     for path in ev.batch_receipts:
-        rec, problem = _parse_receipt(path)
+        read_path = (stage_afp / path.relative_to(job_dir)) if (stage_afp is not None and job_dir is not None) else path
+        rec, problem = _parse_receipt(read_path)
         if rec is None:
             return [], "BATCH_RECEIPT_MALFORMED"
         if rec.get("batch_id") not in (None, ev.batch_dir.name):
             return [], "BATCH_RECEIPT_MALFORMED"   # a batch receipt of another batch proves nothing for this one
+        seen_failed: set[str] = set()
         for group in _BATCH_GROUPS:
-            items = rec.get(group, [])
-            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            items = _normalize_batch_group(
+                group, rec.get(group, []), valid_slots=valid_slots, req_to_slot=req_to_slot, seen_failed=seen_failed,
+            )
+            if items is None:
                 return [], "BATCH_RECEIPT_MALFORMED"
+            mapped_name = (getattr(ev, "mapped", None) or {}).get(slot["slot_id"], "")
+            mapped_low = mapped_name.lower() if mapped_name else ""
             mine = [i for i in items
-                    if i.get("slot_id") == slot["slot_id"] or i.get("request_id") == slot["request_id"]]
+                    if i.get("slot_id") == slot["slot_id"] or i.get("request_id") == slot["request_id"]
+                    or (mapped_low and _claimed_name(i).lower() == mapped_low)]
             if any(i.get("batch_id") not in (None, ev.batch_dir.name) for i in mine):
                 return [], "BATCH_RECEIPT_MALFORMED"   # an entry of another batch contradicts this one
             out += [{**i, "__group": group, "__batch_id": i.get("batch_id") or rec.get("batch_id")} for i in mine]
     return out, ""
+
+
+def _malformed_batch_receipt_reconcile_problem(
+    afp_root: Path,
+    job_dir: Path,
+    job_dir_name: str,
+    request: dict[str, Any],
+    ev: Evidence,
+    *,
+    stage_afp: Path | None = None,
+    stage_shas: dict[str, str] | None = None,
+) -> str:
+    """D29f: when re-opening a ``BATCH_RECEIPT_MALFORMED`` hold via ``--reconcile-request-held``, prove the exact
+    archived batch receipt set from the original hold matches the staged copies (same relative paths and SHA-256) and
+    now parses cleanly against the frozen request's slot set. Missing, replaced, or newly added receipts fail closed."""
+    batch_id = str(request["batch_id"])
+    valid_slots, req_to_slot = _slot_maps(request)
+    batch_names = _BATCH_RECEIPT_NAMES.get(request.get("kind") or "video", _BATCH_RECEIPT_NAMES["video"])
+    arch_root = afp_root / "takes" / "jobs" / job_dir_name / "intake"
+    arch_batch = arch_root / "BATCHES_V2" / batch_id
+    if not arch_batch.is_dir() or arch_batch.is_symlink():
+        return "archived batch receipt dir is missing"
+    arch_map: dict[str, Path] = {}
+    for path in sorted(arch_batch.rglob("*")):
+        if path.is_symlink():
+            return f"archived receipt symlink ignored: {path.name}"
+        if not path.is_file() or "integrity_failed" in path.relative_to(arch_batch).parts[:-1]:
+            continue
+        if path.name in batch_names:
+            arch_map[path.relative_to(arch_root).as_posix()] = path
+    if not arch_map:
+        return "no archived batch receipt exists from the original hold"
+    if not ev.batch_receipts:
+        return "live batch receipt is missing (cannot clear BATCH_RECEIPT_MALFORMED without it)"
+    live_map = {p.relative_to(job_dir).as_posix(): p for p in ev.batch_receipts}
+    if set(live_map) != set(arch_map):
+        return "live batch receipt set differs from archived batch receipt set"
+    for rel, arch_p in sorted(arch_map.items()):
+        check_p = (stage_afp / rel) if stage_afp is not None else live_map[rel]
+        if check_p.is_symlink() or not check_p.is_file():
+            return f"staged batch receipt is missing: {rel}"
+        try:
+            check_sha = sha256_file(check_p)
+            arch_sha = sha256_file(arch_p)
+        except OSError as exc:
+            return f"batch receipt unreadable ({type(exc).__name__}): {rel}"
+        if stage_shas is not None and stage_shas.get(rel) != check_sha:
+            return f"staged batch receipt hash mismatch: {rel}"
+        if check_sha != arch_sha:
+            return f"batch receipt bytes changed since original hold: {rel}"
+        rec, problem = _parse_receipt(check_p)
+        if rec is None or rec.get("batch_id") not in (None, batch_id):
+            return f"archived batch receipt still malformed ({problem or 'batch_id'}): {rel}"
+        seen_failed: set[str] = set()
+        for group in _BATCH_GROUPS:
+            if _normalize_batch_group(
+                group, rec.get(group, []), valid_slots=valid_slots, req_to_slot=req_to_slot, seen_failed=seen_failed,
+            ) is None:
+                return f"archived batch receipt group {group!r} still malformed: {rel}"
+    return ""
 
 
 # ---- the decision -------------------------------------------------------------------------------------------------
@@ -1233,8 +1407,12 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
             return ambiguous("LANE_CUSTODY_INVALID")
     ev = ctx.evidence
     clips, receipts = ev.clips.get(sid, []), ev.slot_receipts.get(sid, [])
-    batch_entries, bproblem = _batch_entries(ev, slot)
-    has_files = bool(clips or receipts or batch_entries)
+    valid_slots, req_to_slot = _slot_maps(request)
+    batch_entries, bproblem = _batch_entries(
+        ev, slot, valid_slots=valid_slots, req_to_slot=req_to_slot,
+        job_dir=Path(ctx.job["job_dir_path"]), stage_afp=ctx.stage_afp,
+    )
+    has_files = bool(clips or receipts or batch_entries or bproblem)
     d.evidence["broker"] = {"phase": bro["phase"], "outcome": bro["outcome"], "final": bool(bro["final"])}
 
     attempt: dict[str, Any] | None = None
@@ -1356,9 +1534,9 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
             return not_sent()
         d.evidence["not_sent_unproven"] = why[:200]
     if bro["phase"] == "PREPARING" and not final and not ctx.reconcile_prepared:
-        if lane_entry is not None or has_files or attempt is not None:
-            return ambiguous("CHILD_PREPARING_WITH_EVIDENCE", lane=bool(lane_entry), files=has_files,
-                             attempt=attempt is not None)
+        if lane_entry is not None or has_files or ev.batch_receipts or attempt is not None:
+            return ambiguous("CHILD_PREPARING_WITH_EVIDENCE", lane=bool(lane_entry),
+                             files=bool(has_files or ev.batch_receipts), attempt=attempt is not None)
         if not ctx.settle_not_sent:
             return ambiguous("NO_ATTEMPT_NOT_SETTLED")
         d.pending_settle = (f"lane intake {batch_id}: no film-ledger attempt and no lane or receipt evidence for "
@@ -1427,9 +1605,22 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         return ambiguous(bproblem)
     if len(receipts) != 1:
         return ambiguous("RECEIPT_MISSING" if not receipts else "RECEIPT_DUPLICATE_SLOT")
-    rec, problem = _parse_receipt(receipts[0])
+    staged_receipt = ctx.stage_afp / receipts[0].relative_to(Path(ctx.job["job_dir_path"]))
+    rec, problem = _parse_receipt(staged_receipt)
     if rec is None:
         return ambiguous(problem)
+    if sid in ev.mapped:
+        if _claimed_name(rec) != ev.mapped[sid]:
+            return ambiguous("MAPPED_CLIP_DISAGREE", lane=str(ev.mapped[sid])[:80], files=_claimed_name(rec)[:80])
+        mapped_low = ev.mapped[sid].lower()
+        jdir = Path(ctx.job["job_dir_path"])
+        for other_sid, other_recs in ev.slot_receipts.items():
+            if other_sid == sid:
+                continue
+            for op in other_recs:
+                orec, _ = _parse_receipt(ctx.stage_afp / op.relative_to(jdir))
+                if orec is not None and _claimed_name(orec).lower() == mapped_low:
+                    return ambiguous("MAPPED_CLIP_DISAGREE", lane=str(ev.mapped[sid])[:80], files=other_sid[:80])
     problem = _receipt_problem(rec, slot, request, batch_entries)
     if problem:
         return ambiguous(problem)
@@ -1441,7 +1632,10 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         return ambiguous("RECEIPT_SHA_MISSING")
     for entry in batch_entries:   # the batch receipt may say more; it may never say something else
         if entry.get("slot_id") not in (None, sid) or entry.get("request_id") not in (None, slot["request_id"]) \
+                or entry.get("shot_id") not in (None, slot["shot_id"]) \
                 or (cls == "ok" and entry.get("sha256") not in (None, sha)) \
+                or (sid in ev.mapped and _claimed_name(entry) not in ("", ev.mapped[sid])) \
+                or (_claimed_name(rec) and _claimed_name(entry) not in ("", _claimed_name(rec))) \
                 or (entry["__group"] in _FAILED_GROUPS) != (cls == "failed") \
                 or (entry.get("status") is not None and _status_class(entry) != cls):
             return ambiguous("BATCH_RECEIPT_CONTRADICTS_SLOT_RECEIPT")
@@ -1829,104 +2023,111 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
                     "changed": False, "reason": "a no-result reconcile needs proof that nothing came back: " + why}
     t_stage = _clock()
     ev = discover(job_dir, request)
-    stage_muse = muse_film / ".staging" / job["job_dir"]
-    stage_afp = afp_root / ".staging" / job["job_dir"]
-    for root in (stage_muse, stage_afp):   # staging holds copies only; a left-over one is ours to rebuild
-        shutil.rmtree(root, ignore_errors=True)
+    stage_tag = f"{job['job_dir']}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    stage_muse = muse_film / ".staging" / stage_tag
+    stage_afp = afp_root / ".staging" / stage_tag
     try:
         shas = stage(job_dir, ev, (stage_muse, stage_afp))
     except OSError as exc:
+        for root in (stage_muse, stage_afp):
+            shutil.rmtree(root, ignore_errors=True)
         _intake_timing(muse_film, "intake_stage", t_stage, "FAILED", job=job["job_dir"])
         return {"ok": False, "code": "STAGING_FAILED", "reason": f"{type(exc).__name__}: {exc}"[:300],
                 "job_key": job["job_key"], "state": job["state"], "changed": False}
-    ledger_absent = False
     try:
-        ledger, ledger_problem = read_ledger(muse_film), ""
-    except LedgerAbsent as exc:
-        ledger, ledger_problem, ledger_absent = None, str(exc), True
-    except LedgerError as exc:
-        ledger, ledger_problem = None, str(exc)
-    broker = read_broker_children(broker_db, job["lease_key"], [s["child_key"] for s in request["slots"]])
-    job_marks, job_marks_problem = read_job_marks(job_dir)
-    results = [{"slot_id": s["slot_id"], "shot_id": s["shot_id"], "digest": s.get("input_digest")}
-               for s in request["slots"]
-               if isinstance(lane_children.get(s["slot_id"]), dict) and lane_children[s["slot_id"]].get("custody") == "RESULT"]
-    _intake_timing(muse_film, "intake_stage", t_stage, "OK", job=job["job_dir"], files=len(shas))
-    t_design = _clock()
-    design_marks, design_problem = (design_checker or run_design_check)(muse_film, results) if results else ({}, "")
-    _intake_timing(muse_film, "intake_design_check", t_design, "FAILED" if design_problem else "OK",
-                   job=job["job_dir"], results=len(results))
-    ctx = Context(request=request, job=job, lane=lane, lane_problem=lane_problem, lane_children=lane_children,
-                  evidence=ev, stage_afp=stage_afp, stage_shas=shas, ledger=ledger, ledger_problem=ledger_problem,
-                  broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent, ledger_absent=ledger_absent,
-                  job_marks=job_marks, job_marks_problem=job_marks_problem,
-                  design_marks=design_marks, design_problem=design_problem, reconcile_prepared=reconcile_prepared,
-                  reconcile_late=reconcile_late_result, reconcile_request_held=reconcile_request_held,
-                  reconcile_no_result=reconcile_no_result, no_result_evidence=no_result_ev, no_result_now=now,
-                  held_reasons=held_reasons)
-    slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
-    decisions = [decide_child(s, ctx) for s in slots]
-    settled: list[str] = []
-    if reconciling:
-        held = _reconcile_held(ctx, decisions)
-        refused = "a reconcile settles a job only when every child is an exact RESULT (a late reconcile also: or a receipt-proven failure) or every child is proven NOT_SENT; held: " + ", ".join(held)[:300] if held else ""
-        if not held:   # every child agrees: only now the broker settle of the proven-unsent children (audited, idempotent)
-            failed = []
-            for d in decisions:
-                if d.pending_settle:
-                    out = broker_api.settle_not_sent(d.slot["child_key"], d.pending_settle, lease_key=job["lease_key"],
-                                                     db=broker_db)
-                    if out.get("ok"):
-                        settled.append(d.slot["slot_id"])
-                    else:
-                        failed.append(f"{d.slot['slot_id']}:{out.get('code')}")
-            if failed:
-                refused = "the broker refused to settle NOT_SENT (the child may have moved on): " + ", ".join(failed)
-                if settled:   # a partial run: earlier settles are committed (fenced, final); a re-run is idempotent
-                    refused += (f"; ALREADY settled NOT_SENT in the broker: {', '.join(settled)} (the job is unchanged; "
-                                f"re-run the reconcile)")
-        if refused:   # all-or-nothing for the job: no file moves, no job write
-            for root in (stage_muse, stage_afp):
-                shutil.rmtree(root, ignore_errors=True)
-            return {"ok": False, "code": "RECONCILE_REFUSED", "job_key": job["job_key"], "state": job["state"],
-                    "changed": bool(settled), "settled_not_sent": settled, "reason": refused[:400]}
-    else:
-        settled, _held = _settle_pending(decisions, job["lease_key"], broker_db)
-    alarms: list[tuple[str, str]] = [("UNKNOWN_EVIDENCE", u) for u in ev.unknown] + \
-        [("EVIDENCE_PROBLEM", p) for p in ev.problems]
-    if lane is not None and "lease_token" in json.dumps(lane):
-        alarms.append(("TOKEN_FIELD_IN_LANE_RESULT", "lane_result.json carries a lease_token field"))
+        if reconcile_request_held and "BATCH_RECEIPT_MALFORMED" in held_reasons.values():
+            bwhy = _malformed_batch_receipt_reconcile_problem(
+                afp_root, job_dir, job["job_dir"], request, ev,
+                stage_afp=stage_afp, stage_shas=shas,
+            )
+            if bwhy:
+                return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "job_key": job["job_key"], "state": job["state"],
+                        "changed": False, "reason": "a request-held reconcile for BATCH_RECEIPT_MALFORMED refused: " + bwhy}
+        ledger_absent = False
+        try:
+            ledger, ledger_problem = read_ledger(muse_film), ""
+        except LedgerAbsent as exc:
+            ledger, ledger_problem, ledger_absent = None, str(exc), True
+        except LedgerError as exc:
+            ledger, ledger_problem = None, str(exc)
+        broker = read_broker_children(broker_db, job["lease_key"], [s["child_key"] for s in request["slots"]])
+        job_marks, job_marks_problem = read_job_marks(job_dir)
+        results = [{"slot_id": s["slot_id"], "shot_id": s["shot_id"], "digest": s.get("input_digest")}
+                   for s in request["slots"]
+                   if isinstance(lane_children.get(s["slot_id"]), dict) and lane_children[s["slot_id"]].get("custody") == "RESULT"]
+        _intake_timing(muse_film, "intake_stage", t_stage, "OK", job=job["job_dir"], files=len(shas))
+        t_design = _clock()
+        design_marks, design_problem = (design_checker or run_design_check)(muse_film, results) if results else ({}, "")
+        _intake_timing(muse_film, "intake_design_check", t_design, "FAILED" if design_problem else "OK",
+                       job=job["job_dir"], results=len(results))
+        ctx = Context(request=request, job=job, lane=lane, lane_problem=lane_problem, lane_children=lane_children,
+                      evidence=ev, stage_afp=stage_afp, stage_shas=shas, ledger=ledger, ledger_problem=ledger_problem,
+                      broker=broker, broker_db=broker_db, settle_not_sent=settle_unsent, ledger_absent=ledger_absent,
+                      job_marks=job_marks, job_marks_problem=job_marks_problem,
+                      design_marks=design_marks, design_problem=design_problem, reconcile_prepared=reconcile_prepared,
+                      reconcile_late=reconcile_late_result, reconcile_request_held=reconcile_request_held,
+                      reconcile_no_result=reconcile_no_result, no_result_evidence=no_result_ev, no_result_now=now,
+                      held_reasons=held_reasons)
+        slots = [{**s, "slot_id": s["slot_id"]} for s in request["slots"]]
+        decisions = [decide_child(s, ctx) for s in slots]
+        settled: list[str] = []
+        if reconciling:
+            held = _reconcile_held(ctx, decisions)
+            refused = "a reconcile settles a job only when every child is an exact RESULT (a late reconcile also: or a receipt-proven failure) or every child is proven NOT_SENT; held: " + ", ".join(held)[:300] if held else ""
+            if not held:   # every child agrees: only now the broker settle of the proven-unsent children (audited, idempotent)
+                failed = []
+                for d in decisions:
+                    if d.pending_settle:
+                        out = broker_api.settle_not_sent(d.slot["child_key"], d.pending_settle, lease_key=job["lease_key"],
+                                                         db=broker_db)
+                        if out.get("ok"):
+                            settled.append(d.slot["slot_id"])
+                        else:
+                            failed.append(f"{d.slot['slot_id']}:{out.get('code')}")
+                if failed:
+                    refused = "the broker refused to settle NOT_SENT (the child may have moved on): " + ", ".join(failed)
+                    if settled:   # a partial run: earlier settles are committed (fenced, final); a re-run is idempotent
+                        refused += (f"; ALREADY settled NOT_SENT in the broker: {', '.join(settled)} (the job is unchanged; "
+                                    f"re-run the reconcile)")
+            if refused:   # all-or-nothing for the job: no file moves, no job write
+                return {"ok": False, "code": "RECONCILE_REFUSED", "job_key": job["job_key"], "state": job["state"],
+                        "changed": bool(settled), "settled_not_sent": settled, "reason": refused[:400]}
+        else:
+            settled, _held = _settle_pending(decisions, job["lease_key"], broker_db)
+        alarms: list[tuple[str, str]] = [("UNKNOWN_EVIDENCE", u) for u in ev.unknown] + \
+            [("EVIDENCE_PROBLEM", p) for p in ev.problems]
+        if lane is not None and "lease_token" in json.dumps(lane):
+            alarms.append(("TOKEN_FIELD_IN_LANE_RESULT", "lane_result.json carries a lease_token field"))
 
-    # -- B: commit (film_lock -> film ledger lock; no broker call) --------------------------------------------------------
-    from film_pipeline.production.runtime import WriterBusy, film_lock
-    t_commit, commit_status = _clock(), "FAILED"
-    try:
-        with film_lock(afp_root, timeout_s=30.0):
-            with film_ledger_lock(muse_film):
-                _commit(job, request, ctx, decisions, ledger, alarms, store, lane, lane_exit_code, afp_root, muse_film,
-                        stage_muse, stage_afp, design_checker, reopen=reopen)
-        commit_status = "OK"
-    except ReconcileRefused as exc:
+        # -- B: commit (film_lock -> film ledger lock; no broker call) --------------------------------------------------------
+        from film_pipeline.production.runtime import WriterBusy, film_lock
+        t_commit, commit_status = _clock(), "FAILED"
+        try:
+            with film_lock(afp_root, timeout_s=30.0):
+                with film_ledger_lock(muse_film):
+                    _commit(job, request, ctx, decisions, ledger, alarms, store, lane, lane_exit_code, afp_root, muse_film,
+                            stage_muse, stage_afp, design_checker, reopen=reopen)
+            commit_status = "OK"
+        except ReconcileRefused as exc:
+            return {"ok": False, "code": "RECONCILE_REFUSED", "reason": _after_settle(str(exc), settled)[:400],
+                    "job_key": job["job_key"], "state": job["state"], "changed": bool(settled),
+                    "settled_not_sent": settled}
+        except WriterBusy as exc:
+            return {"ok": False, "code": "FILM_BUSY", "reason": _after_settle(str(exc), settled)[:400],
+                    "job_key": job["job_key"], "state": job["state"], "changed": bool(settled), "settled_not_sent": settled}
+        except TimeoutError as exc:
+            return {"ok": False, "code": "LEDGER_LOCK_BUSY", "reason": _after_settle(str(exc), settled)[:400],
+                    "job_key": job["job_key"], "state": job["state"], "changed": bool(settled), "settled_not_sent": settled}
+        finally:   # wall includes the film / ledger lock waits (WriterBusy / TimeoutError end here as FAILED)
+            _intake_timing(muse_film, "intake_commit", t_commit, commit_status, job=job["job_dir"])
+        # -- C: post-commit (no lock) -------------------------------------------------------------------------------------
+        fresh = store.find_job(job["job_key"]) or job
+        post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, lane, decisions,
+                            run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper,
+                            defer_muse_steps=defer_muse_steps)
+    finally:
         for root in (stage_muse, stage_afp):
             shutil.rmtree(root, ignore_errors=True)
-        return {"ok": False, "code": "RECONCILE_REFUSED", "reason": _after_settle(str(exc), settled)[:400],
-                "job_key": job["job_key"], "state": job["state"], "changed": bool(settled),
-                "settled_not_sent": settled}
-    except WriterBusy as exc:
-        return {"ok": False, "code": "FILM_BUSY", "reason": _after_settle(str(exc), settled)[:400],
-                "job_key": job["job_key"], "state": job["state"], "changed": bool(settled), "settled_not_sent": settled}
-    except TimeoutError as exc:
-        return {"ok": False, "code": "LEDGER_LOCK_BUSY", "reason": _after_settle(str(exc), settled)[:400],
-                "job_key": job["job_key"], "state": job["state"], "changed": bool(settled), "settled_not_sent": settled}
-    finally:   # wall includes the film / ledger lock waits (WriterBusy / TimeoutError end here as FAILED)
-        _intake_timing(muse_film, "intake_commit", t_commit, commit_status, job=job["job_dir"])
-    # -- C: post-commit (no lock) -------------------------------------------------------------------------------------
-    fresh = store.find_job(job["job_key"]) or job
-    post = _post_commit(fresh, store, broker_db, lane_exit_code, settle_broker, afp_root, lane, decisions,
-                        run_muse_steps=run_muse_steps, muse_runner=muse_runner, lane_stopper=lane_stopper,
-                        defer_muse_steps=defer_muse_steps)
-    for root in (stage_muse, stage_afp):
-        shutil.rmtree(root, ignore_errors=True)
     extra: dict[str, Any] = {}
     if request.get("kind") == "stills":
         t_kf = _clock()

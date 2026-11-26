@@ -61,7 +61,9 @@ DEFECT_MAP = {"FACE_IDENTITY_DRIFT": "IDENTITY_DRIFT", "CAMERA_DRIFT": "CAMERA_I
 MISSING_REASONS = ("MISSING", "MISSING_CLIP", "STALE_RENDER", "INTEGRITY_FAILED")
 REGISTERED = ("RESULT", "REGISTERED")
 RESTAGE_TEXT = "Keep the same framing and shot size; match each character's face to their reference portrait."
-REQUEST_HELD_REASONS = ("REQUEST_MODIFIED_OR_MISSING", "RECEIPT_IDENTITY_MISMATCH:slot_id", "RECEIPT_STATUS_UNKNOWN")
+REQUEST_HELD_REASONS = ("REQUEST_MODIFIED_OR_MISSING", "RECEIPT_IDENTITY_MISMATCH:slot_id",
+                        "RECEIPT_STATUS_UNKNOWN", "BATCH_RECEIPT_MALFORMED")
+REQUEST_HELD_SETTLED_SIBLING = ("FAILED_TERMINAL", "RECEIPT_EXPLICIT_FAILURE")
 NO_RESULT_MIN_AGE_S = 7200.0
 MEDIA_EXT = (".mp4", ".mov", ".png", ".jpg", ".jpeg", ".webp")
 _lstat = os.lstat   # indirection: tests simulate a junction by replacing it
@@ -1765,6 +1767,47 @@ class Ctx:
         except Exception:   # noqa: BLE001
             return []
 
+    def _request_held_eligible(self, jd: str) -> bool:
+        """True iff intake's ``--reconcile-request-held`` gate accepts ``jd``: at least one AMBIGUOUS child held for a
+        ``REQUEST_HELD_REASONS`` code (no take_id) and every other child either eligible or an already-settled
+        ``FAILED_TERMINAL / RECEIPT_EXPLICIT_FAILURE`` sibling."""
+        if self._job_children is not None:
+            rows = list(self._job_children(jd))
+            if not rows:
+                return False
+            if len(rows[0]) >= 3:
+                def _is_held(r: Sequence[Any]) -> bool:
+                    return str(r[0]) == "AMBIGUOUS" and str(r[1]) in REQUEST_HELD_REASONS and not r[2]
+
+                def _is_settled_fail(r: Sequence[Any]) -> bool:
+                    return (str(r[0]), str(r[1])) == REQUEST_HELD_SETTLED_SIBLING and not r[2]
+
+                return any(_is_held(r) for r in rows) and all(_is_held(r) or _is_settled_fail(r) for r in rows)
+            reasons = [str(r[1]) for r in rows]
+            return (any(r in REQUEST_HELD_REASONS for r in reasons)
+                    and all(r in REQUEST_HELD_REASONS or r == REQUEST_HELD_SETTLED_SIBLING[1] for r in reasons))
+        import sqlite3
+        try:
+            from film_pipeline.agentic import lane_jobs
+            con = sqlite3.connect(f"file:{Path(self.cfg['jobs_db'] or lane_jobs.default_jobs_db()).as_posix()}?mode=ro", uri=True)
+            try:
+                rows = con.execute(
+                    "SELECT c.state, c.reason, c.take_id FROM children c JOIN jobs j ON j.job_key = c.job_key WHERE j.job_dir = ?",
+                    (jd,)).fetchall()
+            finally:
+                con.close()
+        except Exception:   # noqa: BLE001
+            return False
+        if not rows:
+            return False
+        def _db_held(r: Sequence[Any]) -> bool:
+            return r[0] == "AMBIGUOUS" and r[1] in REQUEST_HELD_REASONS and not r[2]
+
+        def _db_settled_fail(r: Sequence[Any]) -> bool:
+            return (r[0], r[1]) == REQUEST_HELD_SETTLED_SIBLING and not r[2]
+
+        return any(_db_held(r) for r in rows) and all(_db_held(r) or _db_settled_fail(r) for r in rows)
+
     def reconcile_held(self) -> None:
         st, cfg = self.st, self.cfg
         by_job: Dict[str, List[str]] = {}
@@ -1781,12 +1824,11 @@ class Ctx:
                 return
             jobp = self.muse / "jobs" / jd
             rc1, _ = self._lane([self.py, "-m", "muse_studio.pool_runner", "recover-result", str(jobp), "--discover"])
-            reasons = self._children_reasons(jd)
             send = self._send_epoch(jobp)
             checked = (_read_json(jobp / "no_result_check.json", {}) or {}).get("checked_epoch")
             aged = bool(send is not None and isinstance(checked, (int, float)) and checked - send >= NO_RESULT_MIN_AGE_S)
             flag = ""
-            if reasons and all(r in REQUEST_HELD_REASONS for r in reasons):
+            if self._request_held_eligible(jd):
                 flag = "--reconcile-request-held"
             elif rc1 == 0:
                 flag = "--reconcile-late-result"

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
@@ -56,18 +57,64 @@ def render_fingerprint(shot: Mapping[str, Any], simulate: bool) -> str:
     return _sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
 
 
+def _in_film_existing(root: Path, candidate: Path) -> Optional[str]:
+    """Return lexical abspath of ``candidate`` iff it is an existing file inside ``root`` (checked both lexically
+    and after resolving symlinks/junctions so a junction inside ``root`` cannot escape to an external file)."""
+    c = Path(os.path.abspath(candidate))
+    if not (c.is_relative_to(root) and c.is_file()):
+        return None
+    try:
+        if not c.resolve().is_relative_to(root.resolve()):
+            return None
+    except OSError:
+        return None
+    return str(c)
+
+
+def resolve_in_film_path(film: Path, raw: Any) -> Any:
+    """Resolve one image path ``raw`` strictly inside ``film`` (CWD-independent for both film-relative paths and
+    legacy prefix-relative paths such as ``proj/assets/KF.png`` or ``projects/proj/assets/KF.png``).
+
+    Never resolves a relative path to an existing file outside ``film`` (neither ``../outside.png`` nor a same-named
+    file in caller cwd): an escaping relative path maps to ``None`` so ``render_fingerprint`` never hashes it.
+    """
+    if not (isinstance(raw, str) and raw):
+        return raw
+    p = Path(raw)
+    if p.is_absolute():
+        return raw
+    root = Path(os.path.abspath(film))
+    direct = _in_film_existing(root, root / p)
+    if direct is not None:
+        return direct
+    parts = p.parts
+    root_parts = root.parts
+    norm = (lambda t: tuple(s.lower() for s in t)) if os.name == "nt" else (lambda t: t)
+    for k in range(min(len(parts) - 1, len(root_parts)), 0, -1):
+        if norm(parts[:k]) == norm(root_parts[-k:]):
+            hit = _in_film_existing(root, root / Path(*parts[k:]))
+            if hit is not None:
+                return hit
+    candidate = Path(os.path.abspath(root / p))
+    if not candidate.is_relative_to(root):
+        return None
+    try:
+        if not candidate.resolve().is_relative_to(root.resolve()):
+            return None
+    except OSError:
+        return None
+    return str(candidate)
+
+
 def resolve_paths(film: Path, shot: Mapping[str, Any]) -> Dict[str, Any]:
-    """Shallow copy of a manifest/design shot whose non-empty relative image paths are resolved against ``film``."""
+    """Shallow copy of a manifest/design shot whose non-empty relative image paths are resolved strictly inside
+    ``film`` (independently per path, CWD-independent for legacy prefix-relative paths, blocking outside escapes)."""
     film = Path(film)
-
-    def resolve(raw: Any) -> Any:
-        return str(film / raw) if isinstance(raw, str) and raw and not Path(raw).is_absolute() else raw
-
     out = dict(shot)
     if "first_frame_path" in out:
-        out["first_frame_path"] = resolve(out["first_frame_path"])
+        out["first_frame_path"] = resolve_in_film_path(film, out["first_frame_path"])
     if isinstance(out.get("extra_refs"), list):
-        out["extra_refs"] = [resolve(r) for r in out["extra_refs"]]
+        out["extra_refs"] = [resolve_in_film_path(film, r) for r in out["extra_refs"]]
     return out
 
 
@@ -75,28 +122,17 @@ def load_shots(film: Path) -> Dict[str, Any]:
     """``{shot_id: shot}`` of the live film manifest. Raises ``OSError``/``ValueError``/``KeyError``/``TypeError`` when
     the manifest cannot be read: the caller decides what an unreadable design means.
 
-    The film manifest stores ``first_frame_path`` / ``extra_refs`` relative to the film dir; ``render_fingerprint`` hashes
-    a file only if the path resolves, and a bare relative path would resolve against the process cwd. So each shot is a
-    shallow copy whose non-empty relative image paths are resolved against ``film``. Absolute and empty/None values are
-    left as they are."""
+    Relative image paths resolve strictly inside ``film`` via ``resolve_paths`` so lane batches, job-dir freezing,
+    QC, promotion, and assemble share one canonical view regardless of caller cwd."""
     film = Path(film)
-
-    def resolve(raw: Any) -> Any:
-        return str(film / raw) if isinstance(raw, str) and raw and not Path(raw).is_absolute() else raw
-
     live = json.loads((film / MANIFEST_NAME).read_text(encoding="utf-8"))
     shots: Dict[str, Any] = {}
     for s in live["shots"]:
-        shot = dict(s)
-        if "first_frame_path" in shot:
-            shot["first_frame_path"] = resolve(shot["first_frame_path"])
-        if isinstance(shot.get("extra_refs"), list):
-            shot["extra_refs"] = [resolve(r) for r in shot["extra_refs"]]
-        shots[s["shot_id"]] = shot
+        shots[s["shot_id"]] = resolve_paths(film, s)
     # design stills (anchors / turnarounds / plates sent through the stills lane) are shots of the design too
     design = load_design_items(film)
     for item in design.values():
-        item["extra_refs"] = [resolve(r) for r in item["extra_refs"]]
+        item["extra_refs"] = [resolve_in_film_path(film, r) for r in item["extra_refs"]]
     merge_into(shots, design, str(film))
     return shots
 

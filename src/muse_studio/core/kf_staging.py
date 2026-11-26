@@ -345,16 +345,22 @@ class CarriedProps:
             if any(is_gone(w[2]) for w in wins):
                 self.props.append((str(p.get("id") or ""), str(p.get("name") or p.get("id") or ""), sorted(wins)))
 
-    def at(self, beat_id: Optional[str], chapter_id: Optional[str]) -> List[tuple]:
+    def at(self, beat_id: Optional[str], chapter_id: Optional[str], *, is_pre_anchor_fill: bool = False) -> List[tuple]:
         ns = _nums(beat_id or "")
         if not ns or not self.props:
             return []
         cur = ns[0]
         out = []
         for pid, name, wins in self.props:
-            if any(first <= cur <= last for first, last, _ in wins):
-                continue  # the beat has its own tracked state for this prop
-            before = [w for w in wins if w[1] < cur]
+            if is_pre_anchor_fill:
+                # Pre-anchor fill runs immediately before beat `cur`: any window starting before `cur`
+                # (including a range like B609-B611 already active across `cur`) has already taken effect;
+                # only a window starting at `cur` itself has not happened yet.
+                before = [w for w in wins if w[0] < cur]
+            else:
+                if any(first <= cur <= last for first, last, _ in wins):
+                    continue  # the beat has its own tracked state for this prop
+                before = [w for w in wins if w[1] < cur]
             if not before:
                 continue
             last = before[-1]

@@ -70,11 +70,30 @@ def _authored(beat: Mapping[str, Any], key: str) -> Dict[str, str]:
     return {str(k): _norm(v) for k, v in raw.items() if str(k).strip() and _norm(v)}
 
 
+GAP_FILL_CLASSES = ("establish", "time", "arrival")
+
+
+def effective_prop_beat_id(beat: Mapping[str, Any]) -> Optional[str]:
+    """Beat id used for prop-window matching in both ``causal_state.resolve`` and ``ScreenplayCompiler._match_props``.
+
+    Explicit ``prop_source_beat_id`` always wins. Inserted ``director_pass`` gap-fills (``establish``/``time``/``arrival``)
+    carry the anchor beat number in ``beat_id`` (e.g. ``B610__dp_arrival1``), so returning ``None`` keeps them from
+    matching the anchor beat's prop window while preserving chapter-window resets and carried state."""
+    explicit = beat.get("prop_source_beat_id")
+    if explicit:
+        return str(explicit)
+    dp = beat.get("director_pass")
+    if isinstance(dp, Mapping) and dp.get("inserted") is True and dp.get("class") in GAP_FILL_CLASSES:
+        return None
+    bid = beat.get("beat_id")
+    return str(bid) if bid else None
+
+
 def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
             match_window: Callable[[str, Optional[str], Optional[str]], Tuple[bool, bool]]) -> List[Dict[str, Any]]:
     """Per beat (same order as ``beats``): ``{"state_in", "state_out", "changed", "warnings"}``.
 
-    Rules, in order, per beat (key = ``prop_source_beat_id`` or ``beat_id``):
+    Rules, in order, per beat (key = ``effective_prop_beat_id(beat)``):
       1. ``state_in`` = ``state_out`` of the previous beat (film-wide).
       2. Ledger, per prop: a beat-window entry is the END state -> ``state_out``; if the prop had no known state yet,
          the entry also establishes ``state_in`` (nothing on screen caused it). A chapter-window entry, on the first
@@ -91,7 +110,7 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
     holder_ledger = _holder_ledger(bible) if prop_holder_enabled(bible) else []
     out: List[Dict[str, Any]] = []
     for b in beats:
-        key = str(b.get("prop_source_beat_id") or b.get("beat_id") or "")
+        key = effective_prop_beat_id(b)
         chapter = str(b.get("chapter_id") or "CH01")
         s_in = dict(cur)
         ledger_out: Dict[str, str] = {}

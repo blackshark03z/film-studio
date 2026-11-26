@@ -326,6 +326,72 @@
 - 2026-11-26 final: WP-M 97e42d76 (a fill with its own still/take is frozen by its own shot/beat id; stale error
   report rewritten on resume) reviewed OK, 142 passed rerun. WP-A 57d3f1e3 (r3 fixes committed) 66 passed rerun.
   All 6 branches pairwise merge-tree CLEAN and CLEAN vs main. Ready to merge in the order above once agy is done.
+- 2026-11-27 Owner "hoàn thiện nốt gap trong khi đợi agy": integration branch claude/pre-agy-integration (worktree
+  .claude/worktrees/pre-agy-integration) = main + location-map, director-inventory, B, D, M, A merged in order, plus
+  300cadbe (inputs_sha256 hashes location_graph block when location_graph_v1 on); 412 passed. After agy: merge it into
+  main instead of the 6 branches. Round 2 children (Sonnet high, branched from it): WP-O->K local_43c67b56 (compiler,
+  keyframe, blocking; + WP-A follow-ups), WP-N->J local_ed547c32 (preprod_review), WP-F->G local_d03f11a0
+  (director_pass). Blocked by agy hot files: WP-E, WP-S (causal_state), WP-L, WP-Q (film_qc_engine, master_assembler),
+  WP-I (causal_state reader), scene_axis_v1 wiring. Later: WP-C (after O and F/G), WP-R.
+- 2026-11-27 disk cleanup (Owner-approved): D: 5.18 -> ~30.7 GB free. Deleted render _build dirs (p1_rehearsal,
+  farmer25_sample; final mp4s kept), film-work tmp dirs, films/film05-08 media (tracked package files restored via
+  git archive), p1_farmer_v2, farmer_gpt1min, probe_3c(_d6), farmer25_ab, C:/Temp offload film06; recycle bin emptied.
+  Kept: farmer25*, film03/04, BLACK_PILOT, _wt_takejudge, round-1 worktrees.
+- WP-F->G first start failed on disk space; restarted as local_c735c1be (branch claude/wp-f-g-director-c2a4bf).
+- WP-N->J DONE on claude/wp-n-j-review-ff50d8 (f66f62d1, a3c540fd, 8160d323, 36006f8b): story-fact MISSING_CARRIER as
+  WARN rows in review_gate (status noted; audit crash = one WARN), payoff_v1 flag (default off) WARN PAYOFF_NO_PLANT.
+  Codex no High on both. Coordinator rerun: 36 passed (wp_j, wp_n, preprod_review); merge-tree CLEAN vs integration
+  and wp-o-k-compiler-8c0808. Not merged (waits for agy).
+- 2026-11-27 Owner "triển khai phần còn thiếu, đẩy nhanh": round 3 started WITHOUT waiting for agy (agy's dirty edits
+  on main are small: causal_state +23, screenplay_compiler +3; film_qc_engine/master_assembler clean). Hot-file
+  edits allowed on worktree branches only, rules in WP_COMMON_RULES "round 3". Streams (Sonnet high, from
+  claude/pre-agy-integration): POST L->Q + scene_axis wiring local_dbbd7393; CONTINUITY E->S local_12fa7097 (merges
+  wp-n-j before S); COMPILER C->R->I local_25ebc3ce (phase 1 schema now; phase 2 after coordinator merges O->K and
+  F->G into its branch; WP-I causal_state part after E->S). All 17 roadmap WPs now assigned (H, P cut).
+- 2026-11-27 Owner: "1 tuần vẫn chưa xong hệ thống". SPEED RULE to all streams (one astra round, fix High only, rest
+  -> follow-ups). Finish line: (1) 5 streams done, (2) each merged into claude/pre-agy-integration as it lands (not
+  main; agy not done), (3) farmer sample dry pass (preprod -> director -> compile, no Muse spend) with all new flags on
+  from the integration worktree = proof; real sample after main merge. Then stop extending; fix only from film defects.
+  WP-N/J merged into integration 6c05b443. 9 finished sessions archived (branches kept).
+- 2026-11-27 Reviews switched to gpt-6.1-sol xhigh (codex-review.sh default). Streams O->K (e39f1831), L->Q
+  (78ffea3d), E->S (50a5753f) merged into claude/pre-agy-integration (pairwise merge-tree clean). C->R->I told to start
+  phase 2 by merging the integration branch (WP-I causal part with E/S in); F->G merged into it once WP-G commits.
+  Follow-ups: WP-S + C->R->I phase-1 High fixes not re-reviewed; E/S 6 items in WP_E_S_HANDOFF.md; speed-test flake.
+  Integration tests (30 related files): 581 passed, 4 skipped. Main merge conflict expected on muse_studio/cli.py
+  (L->Q vs agy).
+- 2026-11-27 F->G (scene_turn_v1, chain_fill_v1; c09278a0, 0a23cadc, ce31e617) merged into integration 20af5256;
+  20 director/compiler/continuity test files 705 passed. WP-F/G last High fixes not re-reviewed; follow-ups in
+  WP_F_G_HANDOFF.md (21 CHAIN_ACTION_WITHOUT_SETUP outside G's two shapes, checker false positives). C->R->I resumed
+  phase 2 (merge integration, WP-I). Next: merge C->R->I, then farmer dry pass with all flags.
+- 2026-11-27 Dry pass (no Muse) on integration 20af5256, copies of projects/farmer25_s2 in D:/film-work/_dry/
+  (s2_base = its flags, s2_all = +location_graph, scene_turn, chain_fill, character_state, prop_holder, payoff,
+  scene_axis, cut_review). preprod review --code-only + compile --director-pass: both rc=0, HARD 0. all: 49 shots
+  (+2 scene-turn listener reactions B508/B612), WARN 14->19 (LOCATION_GRAPH_MISSING 1 + LOCATION_TRAVEL_NO_EDGE 4:
+  s2 predates the location map), 35 shots gain character/prop state in kf_state_in, prompts unchanged, S611
+  GREEN->AMBER (MULTI_DEPENDENT_ACTION). No chain fill fired. Gap: `preprod finish` cannot re-run (no project has
+  preprod/manifest.json), so preprod-time WPs (B, location map, N/J at finish) are proven only by tests; the full
+  proof needs a fresh preprod prepare -> waves -> finish on the farmer sample script.
+- 2026-11-27 sol xhigh re-review of unreviewed High fixes (D:/film-work/_codex/refix_sfg_out.md): WP-S FIXED,
+  WP-G 3/4 FIXED; WP-F resume (legacy listener id moved before its line) and WP-G interception landing insert NOT
+  FIXED -> fixed on integration 73f3b309 (direct() refuses a frozen fill that changes side of its source beat;
+  _AFTERMATH + intercept/seize/snag/trap/pluck/midair). 12 director test files 445 passed. C->R->I hit the 5-h limit,
+  resumed; told to re-merge integration before its final commit.
+- 2026-11-27 agy DONE — `farmer25_s2` Phase B shipped + Phase-B root-cause fixes landed on `main` (`f6af0fb3`):
+  - Codebase (`f6af0fb3`, 13 files): unified CWD-independent/junction-safe `design_check.resolve_in_film_path` across
+    `job_dir`, `autoprod_orchestrator`, `parallel_pool_engine`, `cli`; canonical failed-slot validation + archive-verified
+    staged `--reconcile-request-held` for `BATCH_RECEIPT_MALFORMED` (proven live reconciling `c4435e3cc474` on
+    `farmer25_s2`); pre-anchor `director_pass` gap-fill prop-window isolation (`causal_state`, `kf_staging`, compiler).
+    `gpt-6.2-astra` `VERDICT: PASS` (`01a2194d-5c3e-7840-a23f-c4b5cd277d87`, 0 P0/P1/P2); `tools/run_all_tests.py --fast`
+    `RESULT: GREEN` (`AFP 169/169`, `MUSE 167/167`, `canary: unchanged`).
+  - `farmer25_s2` ("The Quiet Ground", CH05+CH06, 47/47 shots): B1a 20/20 + B1a2 25/25 + B1b 47/47 KFs PASS (visual
+    self-review); B2 47/47 video PASS (45/47 auto-PASS + 2 verified face-gate FPs `S501`/`S609` approved; 12/12 dialogue
+    shots `>=2` passing takes, q=86.5–99.74); **10 manual interventions** vs AP1's 43 (-76.7%).
+  - B3 master & delivery kit: `MASTER_OUTPUT/final_master_1080p.mp4` (`213.98s`, `221,012,325` bytes, sha256
+    `b0644c74...`, `master_lock.json` sha256 `9b47543f...`), **`loudness_ok: true`** (`-14.3 LUFS / -2.2 dBTP`), **`stem_ok: true`** (`-169.88 dB` null
+    residual), `story_fact_audit.py --fail-on-missing-high` exit 0 (`0` money/deadline/stake missing; post-only cards
+    `S502` & `S613` verified), `deliver` exit 0 (`DELIVERY_KIT/{trailer_1080p.mp4,shorts_vertical_9x16.mp4,poster_1080p.png}`,
+    trailer `-14.20 LUFS`, shorts `-14.22 LUFS`). Reports: `projects/farmer25_s2/{LANE_REVIEW.md,_review/MANUAL_INTERVENTIONS.md,_review/BENCHMARK.md}`.
+  - **Owner acceptance: pending** (technical PASS + agent self-review only). `agy` work on `main` complete; ready for integration merge check.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),

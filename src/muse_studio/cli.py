@@ -61,11 +61,12 @@ try:
     )
     from .core.keyframe_composer import KeyframeComposer
     from .core import director_wiring, framing_gate, kf_face_check, kf_staging
-    from .core.design_check import WaveInFlightError
+    from .core.design_check import WaveInFlightError, resolve_paths
     from .core.lane_leases import LeaseRegistry
     from .core.master_assembler import MasterAssembler
     from .core.autoprod_orchestrator import (
-        NO_FINGERPRINT, SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic, stale_audit_shots,
+        NO_FINGERPRINT, SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic,
+        current_render_fingerprints, resolve_eval_shot, stale_audit_shots,
     )
     from .core.parallel_pool_engine import BATCH_FINGERPRINTS_FILE, ParallelPoolEngine
     from .core.screenplay_compiler import ScreenplayCompiler
@@ -88,11 +89,12 @@ except ImportError:
     )
     from core.keyframe_composer import KeyframeComposer
     from core import director_wiring, framing_gate, kf_face_check, kf_staging
-    from core.design_check import WaveInFlightError
+    from core.design_check import WaveInFlightError, resolve_paths
     from core.lane_leases import LeaseRegistry
     from core.master_assembler import MasterAssembler
     from core.autoprod_orchestrator import (
-        NO_FINGERPRINT, SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic, stale_audit_shots,
+        NO_FINGERPRINT, SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic,
+        current_render_fingerprints, resolve_eval_shot, stale_audit_shots,
     )
     from core.parallel_pool_engine import BATCH_FINGERPRINTS_FILE, ParallelPoolEngine
     from core.screenplay_compiler import ScreenplayCompiler
@@ -1345,8 +1347,9 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
         cands = [p for p in cand_map.get(sid, []) if p.exists()]
         if not cands:
             continue
-        render_fp = _render_fingerprint(shot, False)
-        current = {render_fp, _render_fingerprint(shot, True)}
+        resolved_shot = resolve_eval_shot(shot, pdir)
+        render_fp = _render_fingerprint(resolved_shot, False)
+        current = current_render_fingerprints(shot, film=pdir)
         infos = []
         for cp in cands:
             info = _candidate_info(sid, cp, prev_idx)
@@ -1372,8 +1375,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
         eligible = [cp for cp, i in infos if i["fingerprint_status"] == "current" or not known]
         if eligible:
             strip_p = (strips_dir / f"{sid}_strip.jpg") if args.strips else None
-            min_dur = FilmQCEngine.min_duration_for_shot(shot)
-            qc_shot = _with_face_gate(shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts)
+            min_dur = FilmQCEngine.min_duration_for_shot(resolved_shot)
+            qc_shot = _with_face_gate(resolved_shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts)
             if sid in turn_tails:   # part of the QC cache key, so switching the flag re-evaluates the take
                 qc_shot = {**qc_shot, "reaction_tail_s": FilmQCEngine.REACTION_TAIL_S}
             shots_with_cands.append((qc_shot, eligible, strip_p, min_dur, render_fp))
@@ -1733,7 +1736,7 @@ def _promote_take(args) -> int:
     if not passing:
         return _fail("TAKE_NOT_PASSING", f"Take {sel!r} of {sid} did not pass FilmQC: only passing takes are promoted "
                                          f"(a reviewer who watched it may use --allow-qc-reject --why ...)")
-    current = {_render_fingerprint(shot, False), _render_fingerprint(shot, True)}
+    current = current_render_fingerprints(shot, film=pdir)
     valid = [c for c in passing if c.get("fingerprint") in current]
     if not valid:
         if any(not c.get("fingerprint") for c in passing):
@@ -1917,17 +1920,19 @@ def cmd_package(args) -> int:
         sid = s["shot_id"]
         if not args.all and sid in done_ids:
             continue
-        ff = Path(s["first_frame_path"])
+        es = resolve_eval_shot(s, pdir)
+        ff_raw = es.get("first_frame_path")
+        ff = Path(ff_raw) if ff_raw else Path("")
         pending_items.append(
             ShotItem(
                 shot_id=sid,
-                prompt=s["compiled_prompt"],
+                prompt=es["compiled_prompt"],
                 first_frame_path=ff,
-                duration_s=float(s.get("duration_s", 10.0)),
-                dialogue=s.get("dialogue") or "",
-                speaker=s.get("speaker") or "",
-                audio_mode=s.get("audio_mode") or "NATIVE_DIALOGUE",
-                extra_refs=[Path(r) for r in (s.get("extra_refs") or []) if r and Path(r).exists()],
+                duration_s=float(es.get("duration_s", 10.0)),
+                dialogue=es.get("dialogue") or "",
+                speaker=es.get("speaker") or "",
+                audio_mode=es.get("audio_mode") or "NATIVE_DIALOGUE",
+                extra_refs=[Path(r) for r in (es.get("extra_refs") or []) if r and Path(r).exists()],
             )
         )
 
