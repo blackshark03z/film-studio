@@ -46,6 +46,8 @@ _CROSS_PACKAGE_TESTS = {
     "muse_studio/tests/test_round_a_lane_muse.py",
     "muse_studio/tests/test_round_b_contract_muse.py",
     "muse_studio/tests/test_round_b_halt_muse.py",
+    # 2026-11-27: the registry's max_cast_in_frame field reaches the compiler's injected capability_lookup
+    "muse_studio/tests/test_wp_o_prompt_consistency.py",
 }
 
 

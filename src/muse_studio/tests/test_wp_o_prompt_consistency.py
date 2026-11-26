@@ -108,8 +108,7 @@ def _route(monkeypatch, caps: Dict[Any, int]):
             raise KeyError(provider)
         return _Cap(caps[provider])
 
-    import film_pipeline.providers.capability as capability
-    monkeypatch.setattr(capability, "get_capability", fake)
+    monkeypatch.setattr(ScreenplayCompiler, "capability_lookup", staticmethod(fake))
     return seen
 
 
@@ -250,15 +249,20 @@ def test_the_real_registry_schema_carries_max_cast_in_frame(tmp_path, monkeypatc
     folder = tmp_path / "reg"
     folder.mkdir()
     (folder / "minimax.json").write_text(json.dumps(data), encoding="utf-8")
-    monkeypatch.setattr(capability, "REGISTRY_DIR", folder)
+    # cross-package contract (allow-listed in tests/test_m3_import_boundary.py): the host injects the AFP lookup
+    monkeypatch.setattr(ScreenplayCompiler, "capability_lookup", staticmethod(capability.get_capability))
+    shipped = capability.REGISTRY_DIR
+    capability.REGISTRY_DIR = folder
     capability.load_registry.cache_clear()
     try:
         bible = fx.bible(blocking=True, extra_rules={"video_provider": "minimax", "video_model": model})
         assert ScreenplayCompiler.routed_cast_cap(bible) == 2
     finally:
-        monkeypatch.undo()   # restore REGISTRY_DIR before anything reloads, so later tests see the shipped registry
+        capability.REGISTRY_DIR = shipped   # restore before anything reloads, so later tests see the shipped registry
         capability.load_registry.cache_clear()
     assert ScreenplayCompiler.routed_cast_cap(bible) is None   # the shipped registry sets no cap: no trim
+    monkeypatch.undo()
+    assert ScreenplayCompiler.routed_cast_cap(bible) is None   # nothing injected: no registry, no trim
 
 
 def test_a_cap_trimmed_actor_is_also_out_of_the_video_prompt(monkeypatch):

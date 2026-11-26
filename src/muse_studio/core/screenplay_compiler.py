@@ -14,7 +14,7 @@ import math
 import unicodedata
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from . import dialogue_budget as _budget
@@ -427,6 +427,10 @@ class ScreenplayCompiler:
     # WP-O (blocking_v1 only) ----------------------------------------------------------------------------------
     PROP_AT_REST_RE = re.compile(r"\bno hands?\b", re.I)
     _TWO_SHOT_RE = re.compile(r"\btwo[- ]shot\b", re.I)
+    # (provider, model) -> object with ``max_cast_in_frame``; raises KeyError when the route has no entry. Injected by
+    # the host (Muse never imports the AFP package in-process); None = no registry, so no cast-cap trim.
+    capability_lookup: Optional[Callable[[str, Optional[str]], Any]] = None
+
     _LIP_MOVE_RE = re.compile(
         r"\b(mouth(?:s|ed|ing)?|lips?|jaws?|whisper\w*|mutter\w*|murmur\w*|mouthing|speaks?|says?|shouts?|yells?)\b", re.I)
     # a mouth / lips held still, and a verb of hearing, do not move the lips
@@ -492,10 +496,11 @@ class ScreenplayCompiler:
         """The most people the routed (provider, model) draws well in one frame, from the capability registry
         (``ModelCapability.max_cast_in_frame``). None = the registry has no entry / no cap for the route (no trim)."""
         rules = bible.get("world_rules") or {}
+        lookup = cls.capability_lookup
+        if lookup is None:
+            return None
         try:
-            from film_pipeline.providers.capability import get_capability
-
-            cap = getattr(get_capability(str(rules.get("video_provider") or "muse"), rules.get("video_model") or None),
+            cap = getattr(lookup(str(rules.get("video_provider") or "muse"), rules.get("video_model") or None),
                           "max_cast_in_frame", None)
         except (ImportError, KeyError, ValueError):
             return None

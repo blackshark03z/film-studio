@@ -1,6 +1,6 @@
 """Addressee + gaze logic shared by the preprod merge, the director pass and the compiler (``addressee_v1``).
 
-Ported from AFP ``film_pipeline/production/interaction.py`` (addressees per line, SELF = talking to oneself, ADDRESSEE_ABSENT,
+Ported from the AFP route's ``production/interaction.py`` (addressees per line, SELF = talking to oneself, ADDRESSEE_ABSENT,
 the "X speaks to Y" placement sentence), rewritten stdlib-only on Muse beat dicts (character ids ``CHAR_*``).
 
 Flag: ``story_bible.world_rules.addressee_v1`` - default OFF, only JSON ``true`` turns it on. Flag off: callers keep their

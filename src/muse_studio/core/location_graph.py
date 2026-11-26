@@ -31,7 +31,7 @@ Rules (pure, deterministic):
 
 Provider-agnostic: stdlib only, no muse_studio imports, no file IO. Inputs are plain dicts (bible, beats, manifest);
 outputs are directions, fill specs, variant names and candidate paths. File existence is checked only through the
-caller's ``ok(path) -> bool`` callable, so the AFP/Flow route (``src/film_pipeline``) can reuse it as-is.
+caller's ``ok(path) -> bool`` callable, so the AFP/Flow route can reuse it as-is.
 """
 
 from __future__ import annotations
