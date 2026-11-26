@@ -21,12 +21,14 @@ try:
     from .staging import plan_staging
     from .film_ledger_lock import film_ledger_lock
     from . import kf_staging
+    from . import causal_state as _causal
     from .design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 except ImportError:
     from core import dialogue_budget as _budget
     from core.staging import plan_staging
     from core.film_ledger_lock import film_ledger_lock
     from core import kf_staging
+    from core import causal_state as _causal
     from core.design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 
 
@@ -597,6 +599,7 @@ class ScreenplayCompiler:
         combined_text: str,
         props_ledger: List[Dict[str, Any]],
         beat_id: Optional[str] = None,
+        matched_out: Optional[List[str]] = None,
     ) -> Tuple[str, str]:
         if not props_ledger:
             return "", "default"
@@ -650,6 +653,8 @@ class ScreenplayCompiler:
 
             if not (text_matched or beat_matched or ch_matched):
                 continue
+            if matched_out is not None and raw_id:
+                matched_out.append(raw_id)
 
             slug_src = re.sub(r"^prop_", "", (raw_id or raw_name).lower())
             slug = re.sub(r"[^a-z0-9]+", "_", slug_src).strip("_") or "default"
@@ -738,6 +743,7 @@ class ScreenplayCompiler:
         prompt_style: str = PROMPT_STYLE_DEFAULT,
         long_shots: Optional[bool] = None,
         request_10s: Optional[bool] = None,
+        treatment_dir: Optional[Path] = None,
     ) -> Dict[str, Any]:
         """
         Biên dịch toàn bộ beats + story_bible thành `shots_manifest`.
@@ -784,6 +790,11 @@ class ScreenplayCompiler:
         if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:  # blocking_v1 (default OFF): scene marks
             from muse_studio.core import blocking as _blocking
             blk_states = _blocking.resolve(bible, beats)
+        # causal_state_v1 (default OFF): state_in / state_out per shot, carried film-wide
+        cs_states = _causal.resolve(bible, beats, cls._match_window_key) if _causal.causal_enabled(bible) else None
+        # treatment_v1 (default OFF): treatment.md restraint governs post motion, its curve picks the climax
+        treatment = _causal.read_treatment(treatment_dir) if _causal.treatment_enabled(bible) else {}
+        causal_warnings: List[str] = []
 
         for idx, b in enumerate(beats, start=1):
             chapter_id = b.get("chapter_id") or "CH01"
@@ -852,11 +863,13 @@ class ScreenplayCompiler:
                     1,
                 )
             combined_beat_text = f"{action_safe} {dialogue or ''} {narration or ''}" + (f" {pre_text}" if pre_text else "")
+            cs_matched: List[str] = []
             prop_notes, prop_tag = cls._match_props(
                 chapter_id=chapter_id,
                 combined_text=combined_beat_text,
                 props_ledger=props_ledger,
                 beat_id=b.get("prop_source_beat_id") or beat_id,
+                matched_out=cs_matched,
             )
             if state_insert or source_action:
                 prop_tag = re.sub(r"[^a-z0-9]+", "_", stage["prop_id"].lower()).strip("_")
@@ -912,6 +925,24 @@ class ScreenplayCompiler:
             # Xác định nhu cầu giải phẫu tay
             opening_state = b.get("opening_state")
             opening_state = " ".join(opening_state.split()) if isinstance(opening_state, str) else ""
+            cs = cs_states[idx - 1] if cs_states is not None else None
+            kf_state_in = kf_context = ""
+            if cs is not None:  # causal_state_v1: the still gets state_in only, the video prompt the change
+                cs_relevant = list(dict.fromkeys(cs_matched + [
+                    str(k) for fld in ("state_in", "state_out") if isinstance(b.get(fld), dict) for k in b[fld]]))
+                if not stage:
+                    prop_notes = " ".join(
+                        _causal.video_state_note(eid, cs, bible, opening_state) for eid in cs_relevant)
+                if not (state_insert or source_action):
+                    kf_state_in = _causal.keyframe_state_text(cs, cs_relevant, bible, opening_state)
+                    kf_context, kf_warn = _causal.keyframe_context(
+                        kf_state_in, action_safe, opening_state, bool(cs["changed"]))
+                    if kf_warn:
+                        causal_warnings.append(f"{kf_warn} ({beat_id})")
+                for w in cs["warnings"]:
+                    causal_warnings.append(
+                        f"{w['code']} ({beat_id}): {w['entity']} " + (w.get("message") or (
+                            f"carried '{w['carried']}' -> '{w.get('authored') or w.get('reset')}'")))
             # The authored opening state is held in frame, so a visible hand in it needs the guard too;
             # a "hands hidden" opening must not demand both hands visible.
             opening_hands_hidden = bool(opening_state and cls.HANDS_HIDDEN_RE.search(opening_state))
@@ -1188,6 +1219,8 @@ class ScreenplayCompiler:
                 ctx_parts.append(os_tag + hashlib.sha256(opening_state.encode("utf-8")).hexdigest()[:8])
             if blk:  # blocking_v1: a still drawn under one blocking/plate never serves another (before ps_, kept last)
                 ctx_parts.append(_blocking.fingerprint(blk))
+            if cs is not None:  # causal_state_v1: the still is drawn from state_in, not the action (before ps_)
+                ctx_parts.append("cs_" + hashlib.sha256(f"{kf_context}|cs1".encode("utf-8")).hexdigest()[:8])
             if prop_state_carried:  # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it
                 ctx_parts.append("ps_" + hashlib.sha256(prop_state_carried.encode("utf-8")).hexdigest()[:8])
             ctx_suffix = ("__" + "__".join(ctx_parts)) if ctx_parts else ""
@@ -1241,6 +1274,9 @@ class ScreenplayCompiler:
             is_climax = (
                 "Close-up" in framing or "Extreme Close-up" in framing
             ) and bool(dialogue) and (len(dialogue) >= 40 or dialogue.rstrip().endswith("!"))
+            if treatment.get("climax"):  # treatment_v1: the climax is where the treatment's curve puts it
+                is_climax = _causal.in_windows(
+                    treatment["climax"], b.get("prop_source_beat_id") or beat_id, chapter_id, cls._match_window_key)
 
             post_cam_motion = cls._resolve_post_camera_motion(
                 beat=b,
@@ -1250,6 +1286,12 @@ class ScreenplayCompiler:
                 raw_cam_motion=raw_cam_motion,
                 shot_idx=idx,
             )
+            if treatment.get("locked_off"):  # treatment_v1: a locked-off restraint rule allows no post move either
+                if post_cam_motion != "static" and (b.get("post_camera_motion") or "").strip():
+                    causal_warnings.append(
+                        f"{_causal.TREATMENT_POST_LOCKED} ({beat_id}): beat post_camera_motion "
+                        f"'{post_cam_motion}' overridden to static by treatment rule '{treatment['locked_rule']}'")
+                post_cam_motion = "static"
 
             cam_base = f"Controlled {raw_cam_motion}" if allow_camera_motion else "Locked-off static tripod"
             angle_label = camera_angle or "eye-level"
@@ -1319,6 +1361,18 @@ class ScreenplayCompiler:
                 shots[-1]["key_prop_state_rekey"] = rekey
             if opening_state:
                 shots[-1]["opening_state"] = opening_state
+            if cs is not None:
+                shots[-1]["state_in"] = cs["state_in"]
+                shots[-1]["state_out"] = cs["state_out"]
+                shots[-1]["state_change"] = cs["changed"]
+                shots[-1]["kf_state_in"] = kf_state_in
+                shots[-1]["kf_context"] = kf_context
+            multi_action = _causal.multi_action_warning(b)  # compile lint, every compile (warning only)
+            if multi_action:
+                causal_warnings.append(multi_action)
+            gen = _causal.beat_generability(b, bool(multi_action))  # M3: the beat rating travels with the shot
+            if gen is not None:
+                shots[-1]["generability"] = gen
             if blk:
                 shots[-1]["blocking"] = blk
                 if blk["tier"] == "wide" and len(blk["in_frame"]) > len(chars_present):
@@ -1385,6 +1439,7 @@ class ScreenplayCompiler:
             if isinstance(b, dict) and b.get("shot_id") in by_shot and b.get("duration_s") == 10
             and b["shot_id"] in short_use_shot_ids and by_shot[b["shot_id"]].get("audio_mode") == "SILENT_ACTION"
         )
+        coverage_warnings.extend(causal_warnings)  # multi-action lint; causal_state_v1 / treatment_v1 notes
         manifest = {
             "project_title": bible.get("project_title", "AI Film Project"),
             "audio_mode": audio_mode,
@@ -1606,6 +1661,7 @@ class ScreenplayCompiler:
             prompt_style=prompt_style,
             long_shots=long_shots,
             request_10s=request_10s,
+            treatment_dir=project_dir,
         )
         if dp_on:
             director_wiring.copy_lead_face_flags(manifest["shots"], beats)
