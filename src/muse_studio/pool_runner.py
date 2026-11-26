@@ -382,8 +382,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if lane_flags:
         return _main_lane(args, lane_flags)
     engine = _build_engine(args)
-    if getattr(engine, "lane", None) is not None:
-        send_halt.set_lane_id(engine.lane.lane_id)
+    send_halt.set_lane_id(engine.lane.lane_id if getattr(engine, "lane", None) is not None else None)
     only = _parse_csv_set(args.accounts)
     excl = _parse_csv_set(args.exclude_accounts)
 

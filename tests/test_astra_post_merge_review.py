@@ -376,3 +376,122 @@ def test_extract_clip_face_boxes_does_not_clamp_to_half_master_duration(tmp_path
         DeliveryPackager.extract_clip_face_boxes(tmp_path / "master.mp4", sample_ts=81.0)
     assert seen_ss == ["81.00"]
 
+
+def test_m3_boundary_parity_between_autopilot_and_muse_helpers(tmp_path: Path):
+    from film_pipeline.agentic import lane_autopilot as AP
+    from film_pipeline.agentic import lane_jobs
+    from muse_studio.core import design_check, design_stills, job_dir, preprod_review, ref_pack as rp, take_chaining as tc
+
+    assert rp.MAX_STILL_REFS == job_dir.STILL_MAX_REFS == lane_jobs.STILL_MAX_REFS == 4
+
+    proj = tmp_path / "proj"
+    (proj / "assets" / "setups").mkdir(parents=True)
+    (proj / "assets" / "anchors").mkdir(parents=True)
+    (proj / "assets" / "setups" / "KF_S1.png").write_bytes(b"kf1-bytes")
+    (proj / "assets" / "anchors" / "CHAR_A.png").write_bytes(b"anchor-bytes")
+
+    (proj / "design_stills.json").write_text(json.dumps({
+        "version": 1,
+        "items": [{
+            "shot_id": "KF_S1",
+            "design_kind": "plate",
+            "kf_id": "KF_S1",
+            "compiled_prompt": "16:9 room scene",
+            "aspect_ratio": "16:9",
+            "extra_refs": ["assets/anchors/CHAR_A.png"],
+            "design_target": "assets/setups/KF_S1.png",
+        }],
+    }), encoding="utf-8")
+
+    shot = {
+        "shot_id": "S1",
+        "compiled_prompt": "16:9 video shot",
+        "duration_s": 10.0,
+        "audio_mode": "NATIVE_DIALOGUE",
+        "dialogue": "Hello there.",
+        "speaker": "CHAR_A",
+        "first_frame_path": "assets/setups/KF_S1.png",
+        "extra_refs": ["assets/anchors/CHAR_A.png"],
+        "order": 1,
+        "chain": {"decision": "NONE", "prev_shot_id": None},
+    }
+    shot2 = {
+        "shot_id": "S2",
+        "compiled_prompt": "16:9 follow shot",
+        "duration_s": 10.0,
+        "audio_mode": "SILENT_ACTION",
+        "dialogue": None,
+        "speaker": None,
+        "first_frame_path": "assets/setups/KF_S1.png",
+        "extra_refs": [],
+        "order": 2,
+        "chain": {"decision": "CHAIN", "prev_shot_id": "S1"},
+    }
+    (proj / "shots_manifest.json").write_text(json.dumps({"shots": [shot, shot2]}), encoding="utf-8")
+
+    assert AP._load_design_items(proj) == design_stills.load_design_items(proj)
+    assert AP._design_fingerprint(proj, "KF_S1") == design_check.render_fingerprint(
+        design_check.resolve_paths(proj, design_stills.load_design_items(proj)["KF_S1"]), False
+    )
+    assert AP._design_fingerprint(proj, "S1") == design_check.render_fingerprint(
+        design_check.resolve_paths(proj, shot), False
+    )
+    assert AP.take_chaining.chain_dependencies([shot2, shot]) == tc.chain_dependencies([shot2, shot])
+    assert AP.keyframes_block(proj) == preprod_review.keyframes_block(proj) == ""
+    (proj / "PREPROD_REVIEW.json").write_text(
+        json.dumps({"keyframes_blocked": True, "summary": {"hard_open": 2}}), encoding="utf-8"
+    )
+    assert AP.keyframes_block(proj) == preprod_review.keyframes_block(proj)
+
+
+def test_kf_check_reference_set_and_params(tmp_path: Path):
+    import cv2
+    import film_pipeline.drama.autoqc as autoqc
+    from film_pipeline.agentic import kf_check
+    from muse_studio.core.keyframe_composer import KeyframeComposer as KC
+    from muse_studio.tests import ref_pack_fixture as F
+
+    proj = F.make_project(tmp_path, rules={"ref_pack_v2": True})
+    for _ in range(4):
+        bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
+        manifest = json.loads((proj / "shots_manifest.json").read_text(encoding="utf-8"))
+        anchors, setups = proj / "assets" / "anchors", proj / "assets" / "setups"
+        ids = [i.kf_id for i in KC.plan_missing_character_turnarounds(bible, anchors, manifest=manifest)]
+        ids += [i.kf_id for i in KC.plan_missing_location_plates(bible, setups, manifest=manifest)]
+        if not ids:
+            break
+        for n, kf_id in enumerate(ids):
+            where = anchors if kf_id.startswith("CHAR_") else setups
+            F.png(where / f"{kf_id}.png", seed=100 + n)
+
+    assert "ref_set" not in kf_check.PARAMS
+    bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
+
+    class Box:
+        score = 1.0
+
+    def fake_detect(img, min_score=0.5):
+        return [Box()] if img is not None else []
+
+    real = (autoqc.detect_faces, autoqc.face_embedding)
+    autoqc.detect_faces = fake_detect
+    autoqc.face_embedding = lambda img, box: [1.0]
+    try:
+        reads = []
+        orig = cv2.imread
+        cv2.imread = lambda p, *a: (reads.append(Path(p).name), orig(p, *a))[1]
+        try:
+            kf_check.reference_embeddings(proj, bible["characters"][:1], ref_pack_v2=False)
+            off = list(reads)
+            reads.clear()
+            kf_check.reference_embeddings(proj, bible["characters"][:1], ref_pack_v2=True)
+            on = list(reads)
+        finally:
+            cv2.imread = orig
+    finally:
+        autoqc.detect_faces, autoqc.face_embedding = real
+    assert off == ["CHAR_ANDRE.png"]
+    assert on[0] == "CHAR_ANDRE__front_neutral.png" and "CHAR_ANDRE__profile.png" not in on
+
+
+

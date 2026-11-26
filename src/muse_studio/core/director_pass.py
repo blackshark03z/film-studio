@@ -16,8 +16,8 @@ touches files except through ``main`` (which refuses to write over its input). A
 callable (LLM, behind ``DirectorPassConfig.use_drafter``) may draft a missing chain step; every draft must
 quote an exact excerpt of an existing beat, or it is rejected.
 
-Vocabulary is shared with the existing grammar: shot sizes follow ``film_pipeline.narrative.director``
-(``ShotSize``) plus the coverage names of ``film_pipeline.drama.coverage`` (MASTER/TWO_SHOT/OTS/SINGLE/
+Vocabulary is shared with the existing grammar: shot sizes follow ``narrative.director``
+(``ShotSize``) plus the coverage names of ``drama.coverage`` (MASTER/TWO_SHOT/OTS/SINGLE/
 REACTION); inserted shots reuse the ``cutaway_type`` / ``shot_role`` values of ``core.staging``.
 """
 

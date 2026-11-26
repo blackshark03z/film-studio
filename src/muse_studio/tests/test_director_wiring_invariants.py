@@ -421,7 +421,7 @@ def test_finish_never_re_merges_a_merged_project_that_has_stills(tmp_path):
 def test_version_constants_and_what_enters_the_render_fingerprint():
     from muse_studio.core.design_check import render_fingerprint
     from muse_studio.core.film_qc_engine import QC_ENGINE_VERSION
-    assert QC_ENGINE_VERSION == "2026-11-25.8"
+    assert QC_ENGINE_VERSION == "2026-11-26.8"
     base = {"compiled_prompt": "p", "duration_s": 10.0, "audio_mode": "SILENT_ACTION", "dialogue": None, "speaker": None}
     extra = {**base, "pre_action_s": 3.5, "lead_face_required": False, "framing_gate": {"action": "x"},
              "director_pass": {"inserted": True}}

@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-26.7"
+QC_ENGINE_VERSION = "2026-11-26.8"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -2486,7 +2486,7 @@ class FilmQCEngine:
 
         # Gate 3E: wardrobe drift (torso colour under the tracked face changes inside the kept window). Colour is a coarse
         # signal, so a hit is a REVIEW warning for the agent's eyes (never a defect, never an automatic trim).
-        if shot_spec.get("face_gate") is not None and not defects:
+        if shot_spec.get("face_gate") is not None and face_gate_res.get("status") != "NOT_RUN" and not defects:
             try:
                 from studio_face import wardrobe as _wd
                 kf_img = None
