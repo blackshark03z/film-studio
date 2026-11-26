@@ -350,6 +350,8 @@ def story_fact_findings(project_dir: Path) -> List[Dict[str, Any]]:
             from core import story_fact_audit as _sfa
         res = _sfa.audit_project(Path(project_dir))
         facts = [f for f in (res.get("facts") or []) if isinstance(f, dict) and f.get("status") == "MISSING_CARRIER"]
+        partial = [f"{k}: {str(res[k])[:100]}" for k in ("srt_error", "lock_error") if res.get(k)]
+        unverified = " (unverified: " + "; ".join(partial) + ")" if res.get("lock_error") else ""
         out = []
         for f in facts:
             where = (f"shot {f['shot_id']}" if f.get("shot_id") else
@@ -357,11 +359,11 @@ def story_fact_findings(project_dir: Path) -> List[Dict[str, Any]]:
             out.append(_finding("MISSING_CARRIER", "WARN", None,
                                 f"{f.get('severity', 'MEDIUM')} {f.get('kind', 'FACT')} '{str(f.get('text', ''))[:80]}' "
                                 f"({where}) is stated in the source but no spoken line, voice-over or on-picture text "
-                                "carries it",
+                                f"carries it{unverified}",
                                 f.get("shot_id")))
-        if res.get("lock_error"):   # the master lock could not be read: card credit was withheld, so the rows may overcount
+        if partial:   # an input the audit could not read: say so once, so an empty list is not read as "all carried"
             out.append(_finding("STORY_FACT_AUDIT_PARTIAL", "WARN", None,
-                                f"story-fact audit ran without master cards: {str(res['lock_error'])[:120]}"))
+                                "story-fact audit ran on part of its inputs: " + "; ".join(partial)))
         return out
     except Exception as exc:  # noqa: BLE001 - advisory lens: any failure is one WARN, never a failed review
         return [_finding("STORY_FACT_AUDIT_UNAVAILABLE", "WARN", None,
