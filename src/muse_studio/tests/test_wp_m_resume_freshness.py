@@ -298,7 +298,21 @@ def test_restoring_the_old_bible_after_a_refused_rebuild_clears_the_error_report
     with pytest.raises(dw.DirectorPassError):
         dw.resolve(P, _gone(bible), beats)
     assert dw.preflight_items(P, bible)[0]                                   # failed report is a blocker ...
+    before = (P / dw.DIRECTED_NAME).read_bytes()
     out, info = dw.resolve(P, bible, beats)                                  # ... until the old bible compiles again
-    assert info["state"] != "resumed" and any(b["beat_id"] == fill["beat_id"] for b in out)
-    assert not [e for e in dw.preflight_items(P, bible)[0] if "DIRECTOR_PASS_FAILED" in e["error"]]
-    assert dw.resolve(P, bible, beats)[1] == {"state": "resumed"}
+    assert info == {"state": "resumed"} and any(b["beat_id"] == fill["beat_id"] for b in out)
+    assert (P / dw.DIRECTED_NAME).read_bytes() == before                     # the directed file is not touched
+    rep = json.loads((P / dw.REPORT_NAME).read_text(encoding="utf-8"))
+    assert "error" not in rep and rep["source_sha256"] == dw.beats_sha256(beats)
+    assert rep["inputs_sha256"] == dw.inputs_sha256(bible) and rep["beats_after"] == len(out)
+    assert dw.preflight_items(P, bible)[0] == []
+    assert not [p.name for p in P.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_fill_with_its_own_still_by_beat_id_is_frozen_whatever_the_manifest_covers(tmp_path):
+    P, beats, bible, fill = _with_approved_fill(tmp_path, manifest=False)
+    kf = P / "assets" / "keyframes"
+    (kf / "keyframes_index.json").write_text(json.dumps({fill["beat_id"]: "s.png"}), encoding="utf-8")   # key = beat id
+    shots = [{"shot_id": b["shot_id"], "beat_id": b["beat_id"]} for b in beats if b.get("shot_id")]
+    (P / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
+    assert fill["beat_id"] in dw.frozen_beat_ids(P, beats)

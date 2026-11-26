@@ -153,14 +153,18 @@ def frozen_beat_ids(project_dir: Path, beats: Sequence[Mapping[str, Any]] = ()) 
     out: Dict[str, str] = dict(framing_gate.frozen_beats(project_dir, beats))
     prev_fills = [b for b in previous_directed(project_dir) if (b.get("director_pass") or {}).get("inserted")]
     takes = _takes_shot_ids(project_dir)
-    # a fill's own still / take: matched by the fill's shot id even when the manifest does not list it
+    # a fill's own still / take, by its own shot id or beat id: frozen whatever the manifest covers and whatever reason
+    # a source beat already carries (invariant: a fill with a still or a take is never dropped by a rebuild)
     idx = framing_gate.keyframe_index(project_dir)
     for b in prev_fills:
-        sid = str(b.get("shot_id") or "")
-        if sid and sid in idx:
-            out.setdefault(str(b.get("beat_id")), f"fill still bound to {sid}")
-        elif sid and sid in takes:
-            out.setdefault(str(b.get("beat_id")), f"take recorded for {sid}")
+        bid = str(b.get("beat_id"))
+        for key in (str(b.get("shot_id") or ""), bid):
+            if key and key in idx:
+                out.setdefault(bid, f"fill still bound to {key}")
+                break
+            if key and key in takes:
+                out.setdefault(bid, f"take recorded for {key}")
+                break
     if takes:
         man = _read_json(project_dir / "shots_manifest.json")
         shots = man.get("shots") if isinstance(man, dict) else man
@@ -297,18 +301,30 @@ def report_matches(project_dir: Path, source_beats: Sequence[Mapping[str, Any]],
             and rep.get("inputs_sha256") == inputs_sha256(bible))
 
 
+def _restamp_report(project_dir: Path, directed: Sequence[Mapping[str, Any]],
+                    source_beats: Sequence[Mapping[str, Any]], bible: Optional[Mapping[str, Any]]) -> None:
+    """The directed file is fresh but its report is not (an error left by a refused rebuild of other inputs, or the
+    report of another input set): rewrite the report for THIS file, atomically, so a stale error stops blocking
+    preflight. Fields of a valid-looking old report (findings) are kept, the error and the hashes are replaced."""
+    old = _read_json(Path(project_dir) / REPORT_NAME)
+    slim = {k: v for k, v in old.items() if k != "error"} if isinstance(old, dict) else {}
+    slim.update({"schema_version": SCHEMA_VERSION, "source_sha256": beats_sha256(source_beats),
+                 "inputs_sha256": inputs_sha256(bible), "beats_after": len(directed)})
+    _atomic_write(Path(project_dir) / REPORT_NAME, json.dumps(slim, indent=2, ensure_ascii=False))
+
+
 def resolve(project_dir: Path, bible: Dict[str, Any], source_beats: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """The beat list a compile of `project_dir` uses when the director pass is on.
 
-    A fresh `beats.directed.json` wins untouched (resume). Otherwise the pass runs once on `source_beats` with the frozen
+    A fresh `beats.directed.json` wins untouched (resume; only a report that does not match it is rewritten). Otherwise the pass runs once on `source_beats` with the frozen
     beats protected (they keep the framing they were directed to) and the files are written; a rebuild that would drop an
     approved fill is an error."""
     project_dir = Path(project_dir)
     directed, state = read_directed(project_dir, source_beats, bible)
-    if directed is not None and report_matches(project_dir, source_beats, bible):
-        return directed, {"state": "resumed"}
     if directed is not None:
-        state = "report"   # fresh file beside a failed / foreign report (a refused rebuild of other inputs): rebuild
+        if not report_matches(project_dir, source_beats, bible):
+            _restamp_report(project_dir, directed, source_beats, bible)
+        return directed, {"state": "resumed"}
     frozen = frozen_beat_ids(project_dir, source_beats)
     try:
         report = direct(bible, source_beats, frozen, previous_for_rebuild(project_dir, source_beats, frozen))
