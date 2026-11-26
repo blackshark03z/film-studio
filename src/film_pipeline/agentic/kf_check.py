@@ -47,8 +47,9 @@ UNEXPECTED_MIN = 0.55    # an extra named as an unplanned character fails only t
 LEAD_ID_MIN = 0.50       # the lead's best face must reach this cosine to its references (off-identity keyframes: 0.28-0.35)
 
 PASS, FAIL, NOT_RUN = "PASS", "FAIL", "NOT_RUN"
-KF_CHECK_VERSION = "2026-11-26.3"   # in ``params``: bump on any judging change (2: by-design exemption, extras, per-shot lead;
-                                    # 3: identity PASS only when every expected face is named, missing speaker = NOT_RUN)
+KF_CHECK_VERSION = "2026-11-26.4"   # in ``params``: bump on any judging change (2: by-design exemption, extras, per-shot lead;
+                                    # 3: identity PASS only when every expected face is named, missing speaker = NOT_RUN;
+                                    # 4: axis_plan honours shot.blocking.marks before default axis_gaze)
 _SIDE_RE = re.compile(r"screen[^a-z]{0,3}(left|right)", re.I)
 
 KfChecker = Callable[[Path, "list[dict[str, Any]]"], "dict[str, Any]"]
@@ -68,6 +69,18 @@ def axis_plan(shot: dict[str, Any], chars_by_id: dict[str, dict[str, Any]]) -> d
     if not shot.get("is_multi_person") or len(cp) < 2:
         return None
     a, b = cp[:2]
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), dict) else None
+    marks = blk.get("marks") if isinstance(blk, dict) and isinstance(blk.get("marks"), dict) else None
+    if marks is not None:
+        ma = marks.get(a) if isinstance(marks.get(a), dict) else {}
+        mb = marks.get(b) if isinstance(marks.get(b), dict) else {}
+        msa, msb = ma.get("side"), mb.get("side")
+        if msa in ("left", "right") and msb in ("left", "right") and msa != msb:
+            return {a: msa, b: msb}
+        if msa in ("left", "right") and msb not in ("left", "right"):
+            return {a: msa, b: "right" if msa == "left" else "left"}
+        if msb in ("left", "right") and msa not in ("left", "right"):
+            return {b: msb, a: "right" if msb == "left" else "left"}
     sa, sb = side((chars_by_id.get(a) or {}).get("axis_gaze")), side((chars_by_id.get(b) or {}).get("axis_gaze"))
     a_left = sa == "right" or sb == "left"
     b_left = sa == "left" or sb == "right"

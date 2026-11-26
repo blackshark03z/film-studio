@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-26.2"
+QC_ENGINE_VERSION = "2026-11-26.3"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1284,31 +1284,66 @@ class FilmQCEngine:
         return re.sub(r"(.)\1+", r"\1", s)
     _NOT_NAMES = frozenset("i i'm i'll i've i'd ok okay god lord mr mrs ms dr".split())
 
+    _NEG_SKIP_WORDS = frozenset(
+        "a an the to be been being do does did have has had am is are was were will would shall should "
+        "can could may might must just really ever even still please so very".split()
+    )
+    _CLAUSE_SPLIT_RE = re.compile(r"[.!?;:]+|\b(?:but|and|or|while|whereas|yet|though|although|then)\b")
+
     @classmethod
-    def _negation_tokens(cls, text: str) -> List[str]:
+    def _expand_negation_text(cls, text: str) -> str:
         s = (text or "").lower().replace("’", "'")
         s = re.sub(r"\bcan't\b", "can not", s)
         s = re.sub(r"\bwon't\b", "will not", s)
         s = re.sub(r"\bshan't\b", "shall not", s)
         s = re.sub(r"\bain't\b", "am not", s)
         s = re.sub(r"n't\b", " not", s)
+        return s
+
+    @classmethod
+    def _negation_tokens(cls, text: str) -> List[str]:
+        s = cls._expand_negation_text(text)
         toks = [t for t in re.split(r"[^a-z]+", s) if t]
         out: List[str] = []
         for t in toks:
             out.extend(cls._NEG_CONTRACTIONS.get(t, t).split())
         return [t for t in out if t in cls.NEGATION_WORDS]
 
+    @classmethod
+    def _negation_targets(cls, text: str) -> List[str]:
+        """Per negation token, the sound-keyed content word it negates in the same clause (else preceding token)."""
+        s = cls._expand_negation_text(text)
+        targets: List[str] = []
+        skip = cls._NEG_SKIP_WORDS | cls.NEGATION_WORDS
+        for raw_cl in cls._CLAUSE_SPLIT_RE.split(s):
+            words: List[str] = []
+            for t in re.split(r"[^a-z]+", raw_cl):
+                if t:
+                    words.extend(cls._NEG_CONTRACTIONS.get(t, t).split())
+            for i, w in enumerate(words):
+                if w not in cls.NEGATION_WORDS:
+                    continue
+                nxt = next((words[j] for j in range(i + 1, len(words)) if words[j] not in skip), None)
+                if nxt is None:
+                    nxt = next((words[j] for j in range(i - 1, -1, -1) if words[j] not in cls.NEGATION_WORDS), w)
+                targets.append(cls._sound_key(nxt))
+        return targets
+
     _SCALE_WORDS = {"hundred": 100, "thousand": 1000, "million": 1_000_000, "billion": 1_000_000_000}
+    _TEENS_TENS_WORDS = frozenset(
+        "ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen "
+        "twenty thirty forty fifty sixty seventy eighty ninety".split()
+    )
 
     @classmethod
     def _digit_tokens(cls, text: str) -> List[str]:
-        """Digit-by-digit stream ("seven eight one" == "781"); scale words and decimal points ("1.5" == "one point five"
-        != "15") are kept, so "one hundred" (1 hundred), "one thousand" (1 thousand) and decimals stay distinct."""
+        """Digit-by-digit stream ("seven eight one" == "781"); scale/tens/teen words and decimal points ("1.5" ==
+        "one point five" != "15"; "twenty one" != "fifty one") stay distinct."""
         s = (text or "").lower()
         s = re.sub(r"(\d),(\d)", r"\1\2", s)
         s = re.sub(r"(\d)\.(\d)", r"\1 point \2", s)
         s = re.sub(r"\ba (hundred|thousand|million|billion)\b", r"one \1", s)
-        keep = set(cls._SCALE_WORDS) | {"point"}
+        keep = set(cls._SCALE_WORDS) | {"point"} | cls._TEENS_TENS_WORDS
         return [t for t in cls._to_digit_stream(s).split() if t.isdigit() or t in keep]
 
     @classmethod
@@ -1391,11 +1426,8 @@ class FilmQCEngine:
 
     @staticmethod
     def _values_equivalent(a: List[float], b: List[float]) -> bool:
-        """True when number sequences ``a`` and ``b`` match, allowing 4-digit years/numbers (e.g. 2024 <-> [20, 24],
-        2005 <-> [20, 0, 5], 1500 <-> [15, 0] disallowed unless hundred) spoken as pair of two-digit parts."""
-        from collections import Counter
-        if Counter(a) == Counter(b):
-            return True
+        """True when ordered number sequences ``a`` and ``b`` match, allowing 4-digit years/numbers (e.g. 2024 <->
+        [20, 24], 2005 <-> [20, 0, 5], 1500 <-> [15, 0] disallowed unless hundred) spoken as two-digit parts."""
 
         def _match_seq(xs: List[float], ys: List[float], ix: int = 0, iy: int = 0) -> bool:
             if ix == len(xs) and iy == len(ys):
@@ -1504,6 +1536,18 @@ class FilmQCEngine:
         r_n, h_n = len(ref_neg), len(hyp_neg)
         if not any(h_n == r_n * k for k in reps):     # "not" -> "not not" in a line said once flips the meaning
             reasons.append(f"NEGATION_MISMATCH: expected {r_n} negation(s) {ref_neg}, heard {h_n} {hyp_neg}")
+        elif r_n > 0:
+            ref_t = cls._negation_targets(expected)
+            hyp_t = cls._negation_targets(transcript)
+            target_ok = any(
+                len(hyp_t) == len(ref_t) * k
+                and all(cls._char_similarity(rt, ht) >= 0.65 for rt, ht in zip(ref_t * k, hyp_t))
+                for k in reps if h_n == r_n * k
+            )
+            if not target_ok:
+                reasons.append(
+                    f"NEGATION_MISMATCH: negation moved target (expected {ref_t}, heard {hyp_t})"
+                )
         ref_val, hyp_val = cls._number_values(expected), cls._number_values(transcript)
         if ref_val or hyp_val:
             ref_dig, hyp_dig = cls._digit_tokens(expected), cls._digit_tokens(transcript)

@@ -512,15 +512,46 @@ class DeliveryPackager:
         videos_mat: List[Dict[str, Any]] = []
         audios_mat: List[Dict[str, Any]] = []
         texts_mat: List[Dict[str, Any]] = []
+        transitions_mat: List[Dict[str, Any]] = []
         video_segs: List[Dict[str, Any]] = []
 
         cursor_us = 0
         has_separate_dlg = bool(dialogue_stem_path and Path(dialogue_stem_path).exists())
+        n_segs = len(clip_segments)
 
-        for seg in clip_segments:
+        for idx_seg, seg in enumerate(clip_segments):
             c_path = Path(seg["path"]).resolve()
             dur_s = max(0.1, float(seg.get("duration_s", 1.0)))
-            dur_us = int(round(dur_s * 1_000_000))
+            src_dur_us = int(round(dur_s * 1_000_000))
+            if "start_s" in seg and seg["start_s"] is not None:
+                start_us = max(cursor_us, int(round(float(seg["start_s"]) * 1_000_000)))
+            else:
+                start_us = cursor_us
+
+            ov_out_us = 0
+            if idx_seg + 1 < n_segs:
+                nxt = clip_segments[idx_seg + 1]
+                if "ov_out_s" in seg and seg["ov_out_s"]:
+                    ov_out_us = max(0, int(round(float(seg["ov_out_s"]) * 1_000_000)))
+                elif "start_s" in nxt and nxt["start_s"] is not None:
+                    nxt_start_us = int(round(float(nxt["start_s"]) * 1_000_000))
+                    if start_us < nxt_start_us < start_us + src_dur_us:
+                        ov_out_us = (start_us + src_dur_us) - nxt_start_us
+
+            tgt_dur_us = max(100_000, src_dur_us - ov_out_us)
+            extra_refs: List[str] = []
+            if ov_out_us > 0:
+                tr_id = _uid()
+                transitions_mat.append({
+                    "id": tr_id,
+                    "type": "transition",
+                    "name": "Mix",
+                    "effect_id": "27509193",
+                    "duration": ov_out_us,
+                    "is_overlap": True,
+                })
+                extra_refs.append(tr_id)
+
             mat_id = _uid()
             videos_mat.append({
                 "id": mat_id,
@@ -529,21 +560,21 @@ class DeliveryPackager:
                 "material_name": c_path.name,
                 "width": 1920,
                 "height": 1080,
-                "duration": dur_us,
+                "duration": src_dur_us,
                 "has_audio": True,
             })
             video_segs.append({
                 "id": _uid(),
                 "material_id": mat_id,
-                "source_timerange": {"start": 0, "duration": dur_us},
-                "target_timerange": {"start": cursor_us, "duration": dur_us},
+                "source_timerange": {"start": 0, "duration": tgt_dur_us},
+                "target_timerange": {"start": start_us, "duration": tgt_dur_us},
                 "speed": 1.0,
                 "volume": 0.0 if has_separate_dlg else 1.0,
                 "visible": True,
                 "render_index": 0,
-                "extra_material_refs": [],
+                "extra_material_refs": extra_refs,
             })
-            cursor_us += dur_us
+            cursor_us = start_us + tgt_dur_us
 
         total_us = max(cursor_us, 1_000_000)
         tracks: List[Dict[str, Any]] = [
@@ -640,7 +671,7 @@ class DeliveryPackager:
                 "speeds": [],
                 "canvases": [],
                 "effects": [],
-                "transitions": [],
+                "transitions": transitions_mat,
                 "animations": [],
                 "stickers": [],
                 "sound_channel_mappings": [],
@@ -1025,19 +1056,25 @@ class DeliveryPackager:
         shorts_mp4 = kit_dir / "shorts_vertical_9x16.mp4"
         poster_png = kit_dir / "poster_1080p.png"
 
-        pairs = list(zip(shots, normalized_clips)) if shots and len(shots) == len(normalized_clips) else [
-            ({"shot_id": f"SH_{i:02d}"}, p) for i, p in enumerate(normalized_clips)
-        ]
+        timeline = master_timeline or {}
+        use_master = bool(timeline) and output_mp4.exists()
+
+        if shots and len(shots) == len(normalized_clips):
+            pairs = list(zip(shots, normalized_clips))
+        elif shots and use_master and not normalized_clips:
+            pairs = [(s, output_mp4) for s in shots if str((s or {}).get("shot_id") or "") in timeline]
+        else:
+            pairs = [({"shot_id": f"SH_{i:02d}"}, p) for i, p in enumerate(normalized_clips)]
         if not pairs:
-            pairs = [({"shot_id": "MASTER"}, output_mp4)]
+            if use_master:
+                pairs = [({"shot_id": sid}, output_mp4) for sid in timeline]
+            else:
+                pairs = [({"shot_id": "MASTER"}, output_mp4)]
 
         # Prioritize climax shots + key narrative beats (up to 4 highlights)
         climax_pairs = [pr for pr in pairs if pr[0].get("is_climax_closeup")]
         other_pairs = [pr for pr in pairs if not pr[0].get("is_climax_closeup")]
         ordered_pairs = climax_pairs + other_pairs
-
-        timeline = master_timeline or {}
-        use_master = bool(timeline) and output_mp4.exists()
         conformed: List[str] = []
         fallback_clips: List[str] = []
 

@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from muse_studio.core.story_fact_audit import audit_project  # noqa: E402
+from muse_studio.core.story_fact_audit import audit_project, resolve_source_srt  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,7 +26,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="exit 1 when srt_error is set or any HIGH fact lacks a carrier/waiver")
     args = ap.parse_args(argv)
     out, proj = args.out.resolve(), args.project.resolve()
-    if out == proj or proj in out.parents or (args.srt and out == args.srt.resolve()):
+    discovered_srt, _ = resolve_source_srt(args.project, args.srt)
+    if (
+        out == proj
+        or proj in out.parents
+        or (args.srt and out == args.srt.resolve())
+        or (discovered_srt is not None and out == discovered_srt.resolve())
+    ):
         ap.error(f"--out {args.out} is inside the project or is the SRT: the audit never writes into the project")
     res = audit_project(args.project, args.srt)
     if res.get("srt_error"):

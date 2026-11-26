@@ -1,0 +1,248 @@
+"""Regression tests for all 16 post-implementation gpt-6.2-astra review findings (2026-11-26)."""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from types import SimpleNamespace
+
+from film_pipeline.agentic import kf_check as KC
+from film_pipeline.agentic.lane_autopilot import Ctx
+from muse_studio.cli import cmd_deliver
+from muse_studio.core import causal_state as CS
+from muse_studio.core import plate_gate as PG
+from muse_studio.core import story_fact_audit as SFA
+from muse_studio.core.delivery_packager import DeliveryPackager
+from muse_studio.core.film_qc_engine import FilmQCEngine
+from muse_studio.core.master_assembler import MasterAssembler
+from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+
+
+# 1. HIGH: kf_check.axis_plan honours shot.blocking.marks over default axis_gaze
+def test_kf_check_axis_plan_honours_blocking_marks_over_default_gaze():
+    chars = [
+        {"id": "CHAR_ANDRE", "name": "Andre", "axis_gaze": "looking screen-left"},    # default: right side
+        {"id": "CHAR_BRYCE", "name": "Bryce", "axis_gaze": "looking screen-right"},   # default: left side
+    ]
+    shot = {
+        "shot_id": "S_BRIDGE",
+        "is_multi_person": True,
+        "characters_present": ["CHAR_ANDRE", "CHAR_BRYCE"],
+        "blocking": {
+            "marks": {
+                "CHAR_ANDRE": {"side": "left", "depth": "mid"},
+                "CHAR_BRYCE": {"side": "right", "depth": "mid"},
+            }
+        },
+    }
+    faces = [
+        {"cx": 0.25, "hr": 0.25, "score": 0.9, "cos": {"CHAR_ANDRE": 0.8, "CHAR_BRYCE": 0.1}},
+        {"cx": 0.75, "hr": 0.25, "score": 0.9, "cos": {"CHAR_BRYCE": 0.8, "CHAR_ANDRE": 0.1}},
+    ]
+    res = KC.judge_kf(shot, chars, faces)
+    assert res["items"]["axis"]["status"] == KC.PASS, res
+    assert res["verdict"] == KC.PASS, res
+
+
+# 2 & 11. HIGH + MEDIUM: meaning_guard catches tens-word swaps, reordered numbers, and moved negation
+@pytest.mark.parametrize("expected, heard, reason", [
+    ("Pay twenty one dollars right now.", "Pay fifty one dollars right now.", "NUMBER_MISMATCH"),
+    ("Pay 20 today and 50 tomorrow.", "Pay 50 today and 20 tomorrow.", "NUMBER_MISMATCH"),
+    ("Do not open the box but do close the door.", "Do open the box but do not close the door.", "NEGATION_MISMATCH"),
+])
+def test_meaning_guard_tens_swap_reordered_numbers_and_moved_negation(expected, heard, reason):
+    res = FilmQCEngine.meaning_guard(expected, heard)
+    assert not res["passed"] and any(r.startswith(reason) for r in res["reasons"]), res
+
+
+# 3 & 12. HIGH + MEDIUM: story_fact_audit ignores unrendered text / sub-2.5s cards and prevents $50 -> $500 waiver leak
+def test_story_fact_audit_only_credits_rendered_cards_and_exact_waivers():
+    shots = [
+        {"shot_id": "S1", "narration": "Pay within 30 days.", "audio_mode": "SILENT_ACTION", "super_text": "30 days"},
+        {"shot_id": "S2", "narration": "Or lose the 80 acres.", "audio_mode": "SILENT_ACTION",
+         "scene_card_overlay": "80 ACRES", "target_trim_duration_s": 2.0},
+        {"shot_id": "S3", "narration": "We paid $50 and $500.", "audio_mode": "SILENT_ACTION",
+         "story_fact_waivers": {"$50": "petty cash"}},
+    ]
+    res = SFA.audit(shots)
+    by_text = {f["text"]: f["status"] for f in res["facts"]}
+    assert by_text["30 days"] == "MISSING_CARRIER"
+    assert by_text["80 acres"] == "MISSING_CARRIER"
+    assert by_text["$50"] == "WAIVED"
+    assert by_text["$500"] == "MISSING_CARRIER"
+
+
+# 4. HIGH: _null_residual_db rejects a truncated master (duration mismatch > tolerance)
+def test_null_residual_rejects_truncated_master(tmp_path: Path):
+    def _tone(path: Path, dur: float) -> Path:
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", f"sine=frequency=440:duration={dur}",
+             "-ar", "48000", "-ac", "2", str(path)],
+            check=True, capture_output=True,
+        )
+        return path
+
+    ref = _tone(tmp_path / "master_short.wav", 1.0)
+    dlg = _tone(tmp_path / "dlg_full.wav", 4.0)
+    me = tmp_path / "me_full.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=4.0", str(me)],
+        check=True, capture_output=True,
+    )
+    res_db = MasterAssembler._null_residual_db(ref, [dlg, me])
+    assert res_db is not None and res_db > -5.0, res_db
+
+
+# 5. HIGH: tools/story_fact_audit.py refuses --out pointing to bible's source_srt_path
+def test_story_fact_cli_refuses_overwriting_discovered_source_srt(tmp_path: Path):
+    ext_srt = tmp_path / "ext" / "English.srt"
+    ext_srt.parent.mkdir(parents=True)
+    ext_srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nKeep me safe.\n", encoding="utf-8")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "story_bible.json").write_text(json.dumps({"source_srt_path": str(ext_srt)}), encoding="utf-8")
+    (proj / "shots_manifest.json").write_text(json.dumps({"shots": []}), encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location(
+        "sfa_cli", Path(__file__).resolve().parents[1] / "tools" / "story_fact_audit.py"
+    )
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    with pytest.raises(SystemExit):
+        tool.main([str(proj), "--out", str(ext_srt)])
+    assert "Keep me safe." in ext_srt.read_text(encoding="utf-8")
+
+
+# 6. MEDIUM: CapCut draft preserves dissolve timing and emits transition materials without A/V drift
+def test_capcut_draft_preserves_dissolve_timing_and_transitions(tmp_path: Path):
+    c1 = tmp_path / "c1.mp4"
+    c2 = tmp_path / "c2.mp4"
+    for p in (c1, c2):
+        p.write_bytes(b"00")
+    draft = DeliveryPackager.export_capcut_draft_project(
+        output_mp4=tmp_path / "master.mp4",
+        clip_segments=[
+            {"path": c1, "start_s": 0.0, "duration_s": 3.0, "ov_in_s": 0.0, "ov_out_s": 0.4},
+            {"path": c2, "start_s": 2.6, "duration_s": 3.0, "ov_in_s": 0.4, "ov_out_s": 0.0},
+        ],
+    )
+    dc = json.loads((draft / "draft_content.json").read_text(encoding="utf-8"))
+    assert dc["duration"] == 5_600_000
+    assert len(dc["materials"]["transitions"]) == 1
+    assert dc["materials"]["transitions"][0]["duration"] == 400_000
+    segs = [t for t in dc["tracks"] if t["type"] == "video"][0]["segments"]
+    assert segs[0]["target_timerange"] == {"start": 0, "duration": 2_600_000}
+    assert segs[1]["target_timerange"] == {"start": 2_600_000, "duration": 3_000_000}
+
+
+# 7, 8, 9. MEDIUM: custom --output master lock + pruned clips deliver cleanly; blocked rebuild removes stale promos
+def test_custom_master_deliver_without_norm_clips_and_stale_promo_cleanup(tmp_path: Path):
+    def _clip(path: Path, rgb: tuple[int, int, int], dur: float) -> Path:
+        hex_c = f"0x{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c={hex_c}:s=640x360:r=24:d={dur}",
+             "-f", "lavfi", "-i", f"sine=frequency=330:duration={dur}",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path)],
+            check=True, capture_output=True,
+        )
+        return path
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    bible = {"film_title": "Quiet Ground", "world_rules": {"audio_policy": "no music"}}
+    manifest = {
+        "shots": [
+            {"shot_id": "S1", "transition_out": "dissolve", "audio_mode": "NATIVE_DIALOGUE"},
+            {"shot_id": "S2", "is_climax_closeup": True, "transition_in": "dissolve", "audio_mode": "NATIVE_DIALOGUE"},
+        ]
+    }
+    (proj / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    (proj / "shots_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    c1 = _clip(tmp_path / "S1.mp4", (40, 200, 40), 2.6)
+    c2 = _clip(tmp_path / "S2.mp4", (200, 40, 40), 2.6)
+
+    custom_out = tmp_path / "custom_dir" / "cut_v2.mp4"
+    rep = MasterAssembler.assemble_project(
+        manifest, {"S1": c1, "S2": c2}, custom_out, story_bible=bible,
+        with_titles=False, export_stems=True, build_promo_kit=True, enable_film_grain=False, dissolve_s=0.4,
+    )
+    assert rep["promo_kit"] is not None
+    # Prune normalized_clips so deliver must use master_timeline + custom_out's adjacent lock (#7 + #8)
+    for f in (custom_out.parent / f"_build_{custom_out.stem}" / "normalized_clips").glob("*.mp4"):
+        f.unlink()
+    rc = cmd_deliver(argparse.Namespace(project_dir=str(proj), master=str(custom_out)))
+    assert rc == 0
+    assert (custom_out.parent / "DELIVERY_KIT" / "trailer_1080p.mp4").is_file()
+
+    # Re-assemble with export_stems=False and build_promo_kit=True -> stem gate blocks promos & removes stale promos (#9)
+    rep2 = MasterAssembler.assemble_project(
+        manifest, {"S1": c1, "S2": c2}, custom_out, story_bible=bible,
+        with_titles=False, export_stems=False, build_promo_kit=True, enable_film_grain=False,
+    )
+    assert rep2["promo_kit"] is None
+    assert not (custom_out.parent / "DELIVERY_KIT" / "trailer_1080p.mp4").exists()
+
+
+# 10, 13, 15. MEDIUM + LOW: compiler preserves beat takes, speaker_id, enforce_speaker_lip_qc; clause-wise lock rule
+def test_compiler_preserves_takes_speaker_lip_fields_and_clause_lock_rule(tmp_path: Path):
+    assert CS._is_global_locked_rule("The camera never moves. Do not cut without a motivated reason.") is True
+    assert CS._is_global_locked_rule("no camera move without a motivating action (post camera motion stays off on locked-off shots)") is False
+
+    bible = {
+        "project_title": "p",
+        "film_title": "Quiet Ground",
+        "world_rules": {"audio_policy": "no music"},
+        "characters": [{"id": "CHAR_A", "name": "Andre", "anchor_image": "a.png", "look_verbatim": "A farmer."}],
+        "locations": [{"id": "LOC_Y", "name": "Yard", "look_verbatim": "A yard."}],
+    }
+    beats = [{
+        "beat_id": "B1", "chapter_id": "CH01", "location": "LOC_Y", "characters_present": ["CHAR_A"],
+        "speaker": "Andre", "speaker_id": "CHAR_A", "enforce_speaker_lip_qc": True,
+        "dialogue": "I'll take it.", "action_summary": "Andre speaks.",
+        "generability": {"level": "GREEN", "reason": "single speaker", "takes": 2},
+    }]
+    (tmp_path / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    (tmp_path / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    _, _, man = ScreenplayCompiler.compile_project_dir(tmp_path)
+    shot = man["shots"][0]
+    assert shot["generability"]["takes"] == 2
+    assert shot["speaker_id"] == "CHAR_A"
+    assert shot["enforce_speaker_lip_qc"] is True
+    dummy = SimpleNamespace(manifest_shot=lambda _sid: shot, video={"S1": {"rejected": []}})
+    assert Ctx._variant_ok(dummy, "S1") is True
+
+
+# 14 & 16. MEDIUM + LOW: retire_predated_stills respects flag_on=False; reverse_plate rejects corrupt PNG without master
+def test_retire_respects_flag_off_and_reverse_plate_checks_corrupt_image(tmp_path: Path):
+    # #16: corrupt reverse plate > 5 KB with no master plate
+    setups = tmp_path / "setups"
+    setups.mkdir()
+    bad_rev = setups / "LOC_BARN__reverse_plate.png"
+    bad_rev.write_bytes(b"not_a_png" * 1000)
+    res_rev = PG.reverse_plate(setups, "LOC_BARN")
+    assert res_rev["ok"] is False and res_rev["reason"] == "unreadable"
+
+    # #14: retire_predated_stills --apply must not unbind when blocking_v1 is False
+    proj = tmp_path / "proj_ret"
+    (proj / "assets" / "keyframes").mkdir(parents=True)
+    (proj / "story_bible.json").write_text(json.dumps({"world_rules": {"blocking_v1": False}}), encoding="utf-8")
+    (proj / "shots_manifest.json").write_text(json.dumps({
+        "shots": [{"shot_id": "S1", "beat_id": "B1", "keyframe_key": "K_NEW",
+                   "blocking": {"warnings": ["BLOCKING_STILL_PREDATES"]}}]
+    }), encoding="utf-8")
+    idx_p = proj / "assets" / "keyframes" / "keyframes_index.json"
+    idx_p.write_text(json.dumps({"S1": "old.png"}), encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location(
+        "retire_tool", Path(__file__).resolve().parents[1] / "tools" / "retire_predated_stills.py"
+    )
+    rtool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rtool)
+    assert rtool.main([str(proj), "--apply"]) == 0
+    assert json.loads(idx_p.read_text(encoding="utf-8")) == {"S1": "old.png"}

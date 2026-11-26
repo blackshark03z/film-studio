@@ -1359,10 +1359,10 @@ class ScreenplayCompiler:
             transition_out_raw = str(b.get("transition_out") or "").strip()
             if transition_out_raw:
                 shots[-1]["transition_out"] = transition_out_raw
-            for _tf in ("insert_text", "super_text", "title_card", "on_screen_text"):
-                _tv = str(b.get(_tf) or "").strip()
-                if _tv:
-                    shots[-1][_tf] = _tv
+            if isinstance(b.get("speaker_id"), str) and b["speaker_id"].strip():
+                shots[-1]["speaker_id"] = b["speaker_id"].strip()
+            if "enforce_speaker_lip_qc" in b and isinstance(b["enforce_speaker_lip_qc"], bool):
+                shots[-1]["enforce_speaker_lip_qc"] = b["enforce_speaker_lip_qc"]
             if isinstance(b.get("story_fact_waivers"), dict) and b["story_fact_waivers"]:
                 shots[-1]["story_fact_waivers"] = dict(b["story_fact_waivers"])
             if pre_s:

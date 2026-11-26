@@ -756,27 +756,39 @@ class MasterAssembler:
         return out_path
 
     # ------------------------------------------------------------------ stem null-sum check
-    @classmethod
-    def _astats_rms_db(cls, cmd_prefix: List[str], af: str) -> Optional[float]:
+    STEM_DURATION_TOLERANCE_SAMPLES = int(0.08 * 48000)  # 80 ms (~3.75 AAC frames at 48 kHz)
+
+    @staticmethod
+    def _astats_rms_and_samples(cmd_prefix: List[str], af: str) -> Tuple[Optional[float], Optional[int]]:
         res = subprocess.run(
             ["ffmpeg", "-hide_banner", "-nostats", *cmd_prefix, "-filter_complex", af, "-f", "null", "-"],
             capture_output=True, text=True,
         )
-        found = re.findall(r"RMS level dB:\s*(-?\d+(?:\.\d+)?|-?inf)", res.stderr or "")
-        if not found:
-            return None
-        last = found[-1]
-        return -200.0 if "inf" in last else float(last)
+        stderr = res.stderr or ""
+        found_rms = re.findall(r"RMS level dB:\s*(-?\d+(?:\.\d+)?|-?inf)", stderr)
+        found_smp = re.findall(r"Number of samples:\s*(\d+)", stderr)
+        rms = None if not found_rms else (-200.0 if "inf" in found_rms[-1] else float(found_rms[-1]))
+        samples = int(found_smp[-1]) if found_smp else None
+        return rms, samples
+
+    @classmethod
+    def _astats_rms_db(cls, cmd_prefix: List[str], af: str) -> Optional[float]:
+        rms, _ = cls._astats_rms_and_samples(cmd_prefix, af)
+        return rms
 
     @classmethod
     def _null_residual_db(
         cls, ref: Path, parts: Sequence[Path], ref_gain_db: float = 0.0
     ) -> Optional[float]:
         """RMS of ``ref * gain - sum(parts)`` relative to the RMS of ``ref * gain``, in dB (more negative = the
-        parts sum to the reference more exactly). ``-200`` means a perfect null; ``None`` when unmeasurable."""
+        parts sum to the reference more exactly). ``-200`` means a perfect null; ``None`` when unmeasurable.
+        Duration differences beyond ``STEM_DURATION_TOLERANCE_SAMPLES`` (codec frame padding) return ``0.0``."""
         fmt = "aformat=sample_rates=48000:channel_layouts=stereo"
         gain = f"volume={ref_gain_db:.3f}dB," if ref_gain_db else ""
-        ref_rms = cls._astats_rms_db(["-i", str(ref)], f"[0:a]{fmt},{gain}astats=measure_overall=RMS_level")
+        ref_rms, ref_samples = cls._astats_rms_and_samples(
+            ["-i", str(ref)],
+            f"[0:a]{fmt},{gain}astats=measure_perchannel=none:measure_overall=RMS_level+Number_of_samples",
+        )
         if ref_rms is None or ref_rms <= -90.0:
             return None
         pre: List[str] = ["-i", str(ref)]
@@ -785,11 +797,21 @@ class MasterAssembler:
         plist = "".join(f"[p{k}]" for k in range(len(parts)))
         fc = f"[0:a]{fmt},{gain.rstrip(',') or 'anull'}[ref];"
         fc += "".join(f"[{k + 1}:a]{fmt}[p{k}];" for k in range(len(parts)))
-        fc += f"{plist}amix=inputs={len(parts)}:duration=longest:normalize=0,volume=-1[neg];"
-        fc += "[ref][neg]amix=inputs=2:duration=shortest:normalize=0,astats=measure_overall=RMS_level"
-        res_rms = cls._astats_rms_db(pre, fc)
+        fc += (
+            f"{plist}amix=inputs={len(parts)}:duration=longest:normalize=0,volume=-1,asplit=2[neg_m][neg];"
+            "[neg_m]astats=measure_perchannel=none:measure_overall=Number_of_samples,anullsink;"
+            "[ref][neg]amix=inputs=2:duration=shortest:normalize=0,"
+            "astats=measure_perchannel=none:measure_overall=RMS_level"
+        )
+        res_rms, neg_samples = cls._astats_rms_and_samples(pre, fc)
         if res_rms is None:
             return None
+        if (
+            ref_samples is not None
+            and neg_samples is not None
+            and abs(ref_samples - neg_samples) > cls.STEM_DURATION_TOLERANCE_SAMPLES
+        ):
+            return 0.0
         return round(res_rms - ref_rms, 2)
 
     # ------------------------------------------------------------------ master lock
@@ -865,7 +887,17 @@ class MasterAssembler:
             if not isinstance(lock, dict) or not lock.get("master_mp4"):
                 lock, unreadable = None, True
         if explicit is not None:
-            return {"master": Path(explicit), "source": "explicit", "lock": lock if _lock_matches(lock, Path(explicit)) else None}
+            exp_path = Path(explicit)
+            adj_lock_path = exp_path.parent / cls.LOCK_NAME
+            exp_lock = lock
+            if adj_lock_path != lock_path and adj_lock_path.exists():
+                try:
+                    cand_lock = json.loads(adj_lock_path.read_text(encoding="utf-8"))
+                    if isinstance(cand_lock, dict) and cand_lock.get("master_mp4"):
+                        exp_lock = cand_lock
+                except Exception:
+                    pass
+            return {"master": exp_path, "source": "explicit", "lock": exp_lock if _lock_matches(exp_lock, exp_path) else None}
         if unreadable:
             raise ValueError(
                 f"{lock_path.name} is unreadable or names no master. Re-run assemble, or pass --master explicitly."
@@ -1544,6 +1576,8 @@ class MasterAssembler:
                 "path": norm_out,
                 "start_s": seg_start,
                 "duration_s": actual_seg_dur,
+                "ov_in_s": ov,
+                "ov_out_s": ov_out,
             })
             shot_timeline.append({
                 "shot_id": sid,
@@ -1956,8 +1990,16 @@ class MasterAssembler:
             )
             report["capcut_draft_dir"] = str(cc_dir)
 
+        def _clear_stale_promos() -> None:
+            kit_dir = output_mp4.parent / "DELIVERY_KIT"
+            for stale_name in ("trailer_1080p.mp4", "shorts_vertical_9x16.mp4", "poster_1080p.png"):
+                sp = kit_dir / stale_name
+                if sp.is_file():
+                    sp.unlink()
+
         blocked = cls.delivery_gate_failures(loudness_ok, stem_check.get("stem_ok")) if build_promo_kit else []
         if blocked:
+            _clear_stale_promos()
             report["promo_kit"] = None
             report["qc_warnings"].append(f"promo_kit_skipped:{' and '.join(blocked)} gate not passed")
             _log.warning("promo kit skipped: %s gate not passed (failed or not checked)", " and ".join(blocked))
@@ -1983,6 +2025,7 @@ class MasterAssembler:
                     true_peak_db=target_tp,
                 )
             except PromoGateError as exc:  # the master itself is fine: keep it and its lock
+                _clear_stale_promos()
                 report["promo_kit"] = None
                 report["qc_warnings"].append(f"promo_kit_failed:{exc}")
                 _log.warning("promo kit refused: %s", exc)

@@ -286,9 +286,15 @@ def beat_generability(beat: Mapping[str, Any], multi_action: bool) -> Optional[D
         return None
     reason = reason or str(beat.get("risk_note") or beat.get("generability_reason") or "").strip()
     out: Dict[str, Any] = {"level": level, "reason": reason, "source": "beat"}
+    raw_takes = raw.get("takes") if isinstance(raw, Mapping) else None
+    has_takes = isinstance(raw_takes, int) and not isinstance(raw_takes, bool) and raw_takes >= 1
+    if has_takes:
+        out["takes"] = int(raw_takes)
     if multi_action and level == "GREEN":
         out.update(level="AMBER", reason=(reason + "; " if reason else "") + "split or restage: "
                    + MULTI_DEPENDENT_ACTION, source="beat+compiler-lint")
+        if has_takes:
+            out["takes"] = max(int(raw_takes), 2)
     return out
 
 
@@ -305,7 +311,8 @@ _CONDITIONAL_LOCK_RE = re.compile(
 
 
 def _is_global_locked_rule(line: str) -> bool:
-    return bool(_LOCKED_RE.search(line)) and not bool(_CONDITIONAL_LOCK_RE.search(line))
+    clauses = re.split(r"[.!?;]+(?![^()]*\))", str(line or ""))
+    return any(bool(_LOCKED_RE.search(cl)) and not bool(_CONDITIONAL_LOCK_RE.search(cl)) for cl in clauses)
 _RANGE_RE = re.compile(r"\b(B[A-Z]?\d+)\s*(?:[-–—]|to)\s*(B[A-Z]?\d+)\b")
 _BEAT_RE = re.compile(r"\bB[A-Z]?\d+\b")
 _CH_RE = re.compile(r"\bCH\d+\b")

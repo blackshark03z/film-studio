@@ -24,11 +24,12 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
-STORY_FACT_AUDIT_VERSION = "2026-11-26.2"
+STORY_FACT_AUDIT_VERSION = "2026-11-26.3"
 
 SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
 VO_MODES = {"HYBRID_VO"}
-TEXT_FIELDS = ("scene_card_overlay", "insert_text", "super_text", "title_card", "on_screen_text")
+TEXT_FIELDS = ("scene_card_overlay",)  # only overlay actually burned into the master by MasterAssembler
+SCENE_CARD_MIN_CLIP_S = 2.5            # MasterAssembler.assemble_project skips scene_card_overlay below 2.5s
 
 _UNITS = {
     "dollar": "money", "dollars": "money", "buck": "money", "bucks": "money", "grand": "money",
@@ -200,8 +201,33 @@ def shot_carriers(shot: dict[str, Any]) -> list[tuple[str, str]]:
         out.append(("dialogue", str(shot["dialogue"])))
     if shot.get("voiceover_text") and mode in VO_MODES:
         out.append(("voiceover_text", str(shot["voiceover_text"])))
-    out += [(f, str(shot[f])) for f in TEXT_FIELDS if isinstance(shot.get(f), str) and shot[f].strip()]
+    raw_dur = shot.get("target_trim_duration_s") if shot.get("target_trim_duration_s") is not None else shot.get("duration_s")
+    card_visible = True
+    if raw_dur is not None:
+        try:
+            card_visible = float(raw_dur) >= SCENE_CARD_MIN_CLIP_S
+        except (TypeError, ValueError):
+            card_visible = True
+    if card_visible:
+        out += [(f, str(shot[f])) for f in TEXT_FIELDS if isinstance(shot.get(f), str) and shot[f].strip()]
     return out
+
+
+def _waiver_matches(fact: dict[str, Any], key: str) -> bool:
+    k_str = " ".join(str(key or "").split()).strip()
+    f_str = " ".join(str(fact.get("text") or "").split()).strip()
+    if not k_str or not f_str:
+        return False
+    if k_str.lower() == f_str.lower():
+        return True
+    if fact["kind"] in ("MONEY", "DEADLINE", "NUMBER"):
+        k_nums = numbers(k_str)
+        return (
+            len(k_nums) == 1
+            and abs(k_nums[0]["value"] - fact["value"]) < 1e-6
+            and (fact["unit"] is None or k_nums[0]["unit"] == fact["unit"])
+        )
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(k_str.lower())}(?![a-z0-9])", f_str.lower()))
 
 
 def _carries(fact: dict[str, Any], text: str) -> bool:
@@ -264,8 +290,7 @@ def audit(shots: list[dict[str, Any]], chars: list[dict[str, Any]] | None = None
                 continue
             seen.add(key)
             hits = [{"shot_id": c_sid, "field": field} for c_sid, field, t in carriers if _carries(f, t)]
-            waived = next((r for k, r in waivers.items() if k.lower() in f["text"].lower()
-                           or f["text"].lower() in k.lower()), None)
+            waived = next((r for k, r in waivers.items() if _waiver_matches(f, k)), None)
             status = "CARRIED" if hits else ("WAIVED" if waived else "MISSING_CARRIER")
             row = {"shot_id": sid, **({"srt_cue": shot["_cue"]} if "_cue" in shot else {}), **f, "status": status,
                    "severity": "HIGH" if f["kind"] in HIGH_KINDS else "MEDIUM", "carriers": hits[:5]}
@@ -282,6 +307,24 @@ def audit(shots: list[dict[str, Any]], chars: list[dict[str, Any]] | None = None
             "missing_by_shot": by_shot}
 
 
+def resolve_source_srt(project: Path, srt_path: Path | None = None) -> tuple[Path | None, bool]:
+    """Return ``(srt_path, use_span)`` without reading the SRT file."""
+    project = Path(project)
+    if srt_path is not None:
+        return Path(srt_path), False
+    bible_p = project / "story_bible.json"
+    try:
+        bible = json.loads(bible_p.read_text(encoding="utf-8")) if bible_p.is_file() else {}
+    except (OSError, ValueError):
+        bible = {}
+    raw_src = str(bible.get("source_srt_path") or "").strip() if isinstance(bible, dict) else ""
+    if raw_src:
+        return Path(raw_src), True
+    found = sorted((project / "final").glob("*.srt")) if (project / "final").is_dir() else []
+    non_adapted = [p for p in found if not p.name.endswith("_adapted.srt")]
+    return (non_adapted or found or [None])[0], False
+
+
 def audit_project(project: Path, srt_path: Path | None = None) -> dict[str, Any]:
     project = Path(project)
     manifest = json.loads((project / "shots_manifest.json").read_text(encoding="utf-8"))
@@ -292,16 +335,7 @@ def audit_project(project: Path, srt_path: Path | None = None) -> dict[str, Any]
     starts = [float(s["source_start_s"]) for s in shots if isinstance(s.get("source_start_s"), (int, float))]
     ends = [float(s["source_end_s"]) for s in shots if isinstance(s.get("source_end_s"), (int, float))]
     excerpt_span = (min(starts), max(ends)) if (starts and ends and max(ends) > min(starts)) else None
-    use_span = False
-    if srt_path is None:
-        raw_src = str(bible.get("source_srt_path") or "").strip() if isinstance(bible, dict) else ""
-        if raw_src:
-            srt_path = Path(raw_src)
-            use_span = True
-        else:
-            found = sorted((project / "final").glob("*.srt")) if (project / "final").is_dir() else []
-            non_adapted = [p for p in found if not p.name.endswith("_adapted.srt")]
-            srt_path = (non_adapted or found or [None])[0]
+    srt_path, use_span = resolve_source_srt(project, srt_path)
     cues, srt_error = None, None
     if srt_path:
         try:

@@ -252,6 +252,11 @@ def reverse_plate(setups_dir: Path, loc: str) -> dict[str, Any]:
     master = setups_dir / f"{loc}__master_plate.png"
     if not rev.is_file() or rev.stat().st_size < PLATE_MIN_BYTES:
         return {"path": None, "ok": False, "reason": "missing"}
+    try:
+        with Image.open(rev) as im:
+            im.load()
+    except Exception:  # noqa: BLE001 - a corrupt file must not stop planning
+        return {"path": None, "ok": False, "reason": "unreadable"}
     if master.is_file():
         try:
             res = mirror_check(master, rev)

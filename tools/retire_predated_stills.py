@@ -98,9 +98,13 @@ def main(argv: List[str] | None = None) -> int:
     a = ap.parse_args(argv)
     project = Path(a.project)
     rep = find_predated(project, a.manifest)
-    rep["applied"] = bool(a.apply)
-    if a.apply and rep["predated"]:
-        rep.update(retire(project, rep["predated"]))
+    if a.apply and not rep["flag_on"]:
+        rep["applied"] = False
+        rep["skipped_reason"] = "blocking_v1 is off in story_bible.json"
+    else:
+        rep["applied"] = bool(a.apply)
+        if a.apply and rep["predated"]:
+            rep.update(retire(project, rep["predated"]))
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0
 

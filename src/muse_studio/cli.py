@@ -2268,10 +2268,9 @@ def cmd_deliver(args) -> int:
             continue  # not in the locked master: nothing of it may enter a promo
         cand_norm = norm_dir / f"norm_{sid}.mp4"
         cand_ver = pdir / "verified_clips" / f"{sid}.mp4"
-        chosen = cand_norm if cand_norm.exists() else (cand_ver if cand_ver.exists() else None)
-        if chosen is not None:
-            usable_shots.append(s)
-            norm_clips.append(chosen)
+        chosen = cand_norm if cand_norm.exists() else (cand_ver if cand_ver.exists() else master_mp4)
+        usable_shots.append(s)
+        norm_clips.append(chosen)
 
     project_title = DeliveryPackager.resolve_film_title(
         bible, manifest, fallback=str((lock or {}).get("title") or pdir.name)
