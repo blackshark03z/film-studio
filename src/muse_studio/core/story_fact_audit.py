@@ -24,7 +24,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
-STORY_FACT_AUDIT_VERSION = "2026-11-26.4"
+STORY_FACT_AUDIT_VERSION = "2026-11-26.5"
 
 SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
 VO_MODES = {"HYBRID_VO"}
@@ -196,7 +196,7 @@ def extract_facts(text: str, *, on_screen_words: Iterable[str] = ()) -> list[dic
 def shot_carriers(
     shot: dict[str, Any],
     *,
-    rendered_card_shots: set[str] | None = None,
+    rendered_card_texts: dict[str, str] | None = None,
     trimmed_durations: dict[str, float] | None = None,
 ) -> list[tuple[str, str]]:
     """``[(field, text)]`` the audience hears or reads in this shot."""
@@ -207,24 +207,26 @@ def shot_carriers(
     if shot.get("voiceover_text") and mode in VO_MODES:
         out.append(("voiceover_text", str(shot["voiceover_text"])))
     sid = str(shot.get("shot_id") or "")
-    if rendered_card_shots is not None:
-        card_visible = sid in rendered_card_shots
-    else:
-        raw_dur = (
-            trimmed_durations[sid]
-            if (trimmed_durations and sid in trimmed_durations)
-            else (
-                shot.get("target_trim_duration_s")
-                if shot.get("target_trim_duration_s") is not None
-                else shot.get("duration_s")
-            )
+    if rendered_card_texts is not None:
+        locked_txt = rendered_card_texts.get(sid, "")
+        if locked_txt.strip():
+            out.append(("scene_card_overlay", locked_txt))
+        return out
+    raw_dur = (
+        trimmed_durations[sid]
+        if (trimmed_durations and sid in trimmed_durations)
+        else (
+            shot.get("target_trim_duration_s")
+            if shot.get("target_trim_duration_s") is not None
+            else shot.get("duration_s")
         )
-        card_visible = False
-        if raw_dur is not None and not isinstance(raw_dur, bool):
-            try:
-                card_visible = float(raw_dur) >= SCENE_CARD_MIN_CLIP_S
-            except (TypeError, ValueError):
-                card_visible = False
+    )
+    card_visible = False
+    if raw_dur is not None and not isinstance(raw_dur, bool):
+        try:
+            card_visible = float(raw_dur) >= SCENE_CARD_MIN_CLIP_S
+        except (TypeError, ValueError):
+            card_visible = False
     if card_visible:
         out += [(f, str(shot[f])) for f in TEXT_FIELDS if isinstance(shot.get(f), str) and shot[f].strip()]
     return out
@@ -295,14 +297,14 @@ def audit(
     chars: list[dict[str, Any]] | None = None,
     srt_cues: list[tuple[int, str]] | None = None,
     *,
-    rendered_card_shots: set[str] | None = None,
+    rendered_card_texts: dict[str, str] | None = None,
     trimmed_durations: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     chars = chars or []
     carriers = [
         (s.get("shot_id"), f, t)
         for s in shots
-        for f, t in shot_carriers(s, rendered_card_shots=rendered_card_shots, trimmed_durations=trimmed_durations)
+        for f, t in shot_carriers(s, rendered_card_texts=rendered_card_texts, trimmed_durations=trimmed_durations)
     ]
     facts: list[dict[str, Any]] = []
     sources = [(s.get("shot_id"), str(s.get("narration") or ""), s) for s in shots if s.get("narration")]
@@ -378,16 +380,16 @@ def audit_project(project: Path, srt_path: Path | None = None) -> dict[str, Any]
     ends = [float(s["source_end_s"]) for s in shots if isinstance(s.get("source_end_s"), (int, float))]
     excerpt_span = (min(starts), max(ends)) if (starts and ends and max(ends) > min(starts)) else None
     srt_path, use_span = resolve_source_srt(project, srt_path)
-    rendered_cards: set[str] | None = None
+    rendered_cards: dict[str, str] | None = None
     lock_p = project / "MASTER_OUTPUT" / "master_lock.json"
     if lock_p.is_file():
         try:
             lock_doc = json.loads(lock_p.read_text(encoding="utf-8"))
             if isinstance(lock_doc, dict) and isinstance(lock_doc.get("super_log"), list):
-                rendered_cards = {
-                    str(x.get("shot_id")) for x in lock_doc["super_log"]
-                    if isinstance(x, dict) and x.get("kind") == "card" and x.get("shot_id")
-                }
+                rendered_cards = {}
+                for x in lock_doc["super_log"]:
+                    if isinstance(x, dict) and x.get("kind") == "card" and x.get("shot_id") and isinstance(x.get("text"), str):
+                        rendered_cards[str(x["shot_id"])] = x["text"]
         except (OSError, ValueError):
             rendered_cards = None
     trimmed_durs: dict[str, float] = {}
@@ -396,7 +398,15 @@ def audit_project(project: Path, srt_path: Path | None = None) -> dict[str, Any]
         try:
             qc_doc = json.loads(qc_p.read_text(encoding="utf-8"))
             for sid, rec in ((qc_doc.get("per_shot_qc") if isinstance(qc_doc, dict) else None) or {}).items():
-                if isinstance(rec, dict) and isinstance(rec.get("recommended_trim"), (list, tuple)) and len(rec["recommended_trim"]) == 2:
+                if not isinstance(rec, dict):
+                    continue
+                tw = (rec.get("metrics") or {}).get("trim_window") if isinstance(rec.get("metrics"), dict) else None
+                if isinstance(tw, dict) and "trim_out_s" in tw:
+                    t0, t1 = float(tw.get("trim_in_s", 0.0)), float(tw["trim_out_s"])
+                    if t1 > t0 + 0.5:
+                        trimmed_durs[str(sid)] = t1 - t0
+                        continue
+                if isinstance(rec.get("recommended_trim"), (list, tuple)) and len(rec["recommended_trim"]) == 2:
                     t0, t1 = float(rec["recommended_trim"][0]), float(rec["recommended_trim"][1])
                     if t1 > t0:
                         trimmed_durs[str(sid)] = t1 - t0
@@ -410,7 +420,7 @@ def audit_project(project: Path, srt_path: Path | None = None) -> dict[str, Any]
             srt_error = f"{type(e).__name__}: {e}"[:200]
     else:
         srt_error = "FileNotFoundError: no source_srt_path in story_bible.json and no final/*.srt found"
-    res = audit(shots, chars, cues, rendered_card_shots=rendered_cards, trimmed_durations=trimmed_durs or None)
+    res = audit(shots, chars, cues, rendered_card_texts=rendered_cards, trimmed_durations=trimmed_durs or None)
     res["source_srt"] = str(srt_path) if srt_path else None
     if use_span and excerpt_span is not None:
         res["source_span_s"] = [round(excerpt_span[0], 3), round(excerpt_span[1], 3)]

@@ -66,6 +66,8 @@ def test_kf_check_axis_plan_honours_blocking_marks_over_default_gaze():
     ("Pay twenty one dollars right now.", "Pay fifty one dollars right now.", "NUMBER_MISMATCH"),
     ("Pay 20 today and 50 tomorrow.", "Pay 50 today and 20 tomorrow.", "NUMBER_MISMATCH"),
     ("Please pay 1 today and 11 tomorrow.", "Please pay 11 today and 1 tomorrow.", "NUMBER_MISMATCH"),
+    ("Read 1 before the bell and 11 after.", "Read one one before the bell and one after.", "NUMBER_MISMATCH"),
+    ("Pay 1 and 11.", "Pay one one and one.", "NUMBER_MISMATCH"),
     ("Do not open the box but do close the door.", "Do open the box but do not close the door.", "NEGATION_MISMATCH"),
     ("I will not pay him today, but I will pay her tomorrow.",
      "I will pay him today, but I will not pay her tomorrow.", "NEGATION_MISMATCH"),
@@ -98,6 +100,29 @@ def test_story_fact_audit_only_credits_rendered_cards_and_exact_waivers():
     assert by_text["14 days"] == "MISSING_CARRIER"
     assert by_text["$50"] == "WAIVED"
     assert by_text["$500"] == "MISSING_CARRIER"
+
+
+def test_story_fact_audit_honours_metrics_trim_window_and_locked_super_text(tmp_path: Path):
+    proj = tmp_path / "proj_lock"
+    (proj / "MASTER_OUTPUT").mkdir(parents=True)
+    (proj / "final").mkdir()
+    (proj / "final" / "src.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nPay in 30 days.\n", encoding="utf-8")
+    (proj / "shots_manifest.json").write_text(json.dumps({
+        "shots": [{"shot_id": "S1", "narration": "Pay in 30 days.", "audio_mode": "SILENT_ACTION",
+                   "scene_card_overlay": "30 DAYS", "target_trim_duration_s": 3.0}]
+    }), encoding="utf-8")
+    # 0.55s QC trim (< 0.6s assembler card floor) -> card not rendered -> MISSING_CARRIER
+    (proj / "qc_audit_report.json").write_text(json.dumps({
+        "per_shot_qc": {"S1": {"metrics": {"trim_window": {"trim_in_s": 0.0, "trim_out_s": 0.55}}}}
+    }), encoding="utf-8")
+    rep1 = SFA.audit_project(proj)
+    assert rep1["missing_high"] == 1
+    # Locked master rendered "3 DAYS", manifest later edited to "30 DAYS" -> audit uses locked "3 DAYS" -> 30 days missing
+    (proj / "MASTER_OUTPUT" / "master_lock.json").write_text(json.dumps({
+        "super_log": [{"shot_id": "S1", "kind": "card", "text": "3 DAYS", "t0_s": 0.25, "t1_s": 2.0}]
+    }), encoding="utf-8")
+    rep2 = SFA.audit_project(proj)
+    assert rep2["missing_high"] == 1
 
 
 # 4. HIGH: _null_residual_db rejects a truncated master (duration mismatch > tolerance)
@@ -275,3 +300,19 @@ def test_retire_respects_flag_off_and_reverse_plate_checks_corrupt_image(tmp_pat
     spec.loader.exec_module(rtool)
     assert rtool.main([str(proj), "--apply"]) == 0
     assert json.loads(idx_p.read_text(encoding="utf-8")) == {"S1": "old.png"}
+
+
+def test_extract_clip_face_boxes_does_not_clamp_to_half_master_duration(tmp_path: Path):
+    seen_ss: list[str] = []
+    real_run = subprocess.run
+
+    def spy(cmd, *a, **k):
+        if isinstance(cmd, list) and "-ss" in cmd:
+            seen_ss.append(cmd[cmd.index("-ss") + 1])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with patch.object(DeliveryPackager, "_probe_video_info", return_value=(100.0, 1920, 1080)), \
+         patch("subprocess.run", side_effect=spy):
+        DeliveryPackager.extract_clip_face_boxes(tmp_path / "master.mp4", sample_ts=81.0)
+    assert seen_ss == ["81.00"]
+

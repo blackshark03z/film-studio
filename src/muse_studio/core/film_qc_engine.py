@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-26.4"
+QC_ENGINE_VERSION = "2026-11-26.5"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1352,9 +1352,10 @@ class FilmQCEngine:
         return [t for t in cls._to_digit_stream(s).split() if t.isdigit() or t in keep]
 
     @classmethod
-    def _number_values(cls, text: str) -> List[float]:
-        """Numbers of ``text`` as values: "1,500" == "one thousand five hundred" == 1500; "1.5" == "one point five";
-        "seven eight" is two numbers (7, 8) while "twenty one" is 21."""
+    def _number_groups(cls, text: str) -> List[List[float]]:
+        """Contiguous number groups of ``text`` separated by non-number lexical words.
+        'Read 1 before the bell and 11 after' -> [[1.0], [11.0]]; 'Read one one ... and one' -> [[1.0, 1.0], [1.0]];
+        'Code 781 904' -> [[781.0, 904.0]]; 'a hundred and twenty' -> [[120.0]]."""
         small = {w: i for i, w in enumerate(
             "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
             "seventeen eighteen nineteen".split())}
@@ -1362,13 +1363,21 @@ class FilmQCEngine:
         tens = {w: 10 * (i + 2) for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split())}
         s = re.sub(r"(\d),(\d)", r"\1\2", (text or "").lower())
         s = re.sub(r"\ba (hundred|thousand|million|billion)\b", r"one \1", s)
-        out: List[float] = []
+        groups: List[List[float]] = []
+        cur_group: List[float] = []
         state = {"total": 0.0, "cur": 0.0, "last": None}   # last: small / tens / digit / scale / None
 
         def flush() -> None:
             if state["last"] is not None:
-                out.append(state["total"] + state["cur"])
+                cur_group.append(state["total"] + state["cur"])
             state.update(total=0.0, cur=0.0, last=None)
+
+        def close_group() -> None:
+            nonlocal cur_group
+            flush()
+            if cur_group:
+                groups.append(cur_group)
+                cur_group = []
 
         toks = re.findall(r"\d+(?:\.\d+)?|[a-z]+", s)
         i = 0
@@ -1376,10 +1385,10 @@ class FilmQCEngine:
             tok = toks[i]
             last = state["last"]
             if tok == "oh":
-                prev_num = last is not None
+                prev_num = last is not None or bool(cur_group)
                 next_num = i + 1 < len(toks) and (toks[i + 1][0].isdigit() or toks[i + 1] in small or toks[i + 1] in tens)
                 if not (prev_num and next_num):
-                    flush()
+                    close_group()
                     i += 1
                     continue
             if tok == "point" and last in ("small", "tens", "digit") and i + 1 < len(toks):
@@ -1396,7 +1405,7 @@ class FilmQCEngine:
                     j += 1
                 if frac_digits:
                     base = state["total"] + state["cur"]
-                    out.append(float(f"{int(round(base))}.{''.join(frac_digits)}"))
+                    cur_group.append(float(f"{int(round(base))}.{''.join(frac_digits)}"))
                     state.update(total=0.0, cur=0.0, last=None)
                     i = j
                     continue
@@ -1421,13 +1430,19 @@ class FilmQCEngine:
                     state["total"] += (state["cur"] or 1) * scale
                     state["cur"] = 0.0
                 state["last"] = "scale"
-            elif tok == "and" and last is not None:
+            elif tok == "and" and last == "scale":
                 pass
             else:
-                flush()
+                close_group()
             i += 1
-        flush()
-        return out
+        close_group()
+        return groups
+
+    @classmethod
+    def _number_values(cls, text: str) -> List[float]:
+        """Numbers of ``text`` as values: "1,500" == "one thousand five hundred" == 1500; "1.5" == "one point five";
+        "seven eight" is two numbers (7, 8) while "twenty one" is 21."""
+        return [v for grp in cls._number_groups(text) for v in grp]
 
     @staticmethod
     def _values_equivalent(a: List[float], b: List[float]) -> bool:
@@ -1564,9 +1579,20 @@ class FilmQCEngine:
                 reasons.append(
                     f"NEGATION_MISMATCH: negation moved target (expected {ref_t}, heard {hyp_t})"
                 )
-        ref_val, hyp_val = cls._number_values(expected), cls._number_values(transcript)
+        ref_grps, hyp_grps = cls._number_groups(expected), cls._number_groups(transcript)
+        ref_val = [v for g in ref_grps for v in g]
+        hyp_val = [v for g in hyp_grps for v in g]
         if ref_val or hyp_val:
-            same_values = any(cls._values_equivalent(ref_val * k, hyp_val) for k in reps)
+            def _groups_match(eg_list: List[List[float]], hg_list: List[List[float]]) -> bool:
+                return len(eg_list) == len(hg_list) and all(
+                    cls._values_equivalent(eg, hg) for eg, hg in zip(eg_list, hg_list)
+                )
+
+            same_values = any(
+                _groups_match(ref_grps * k, hyp_grps)
+                or (k > 1 and len(ref_grps) == 1 and _groups_match([ref_grps[0] * k], hyp_grps))
+                for k in reps
+            )
             if not same_values:
                 ref_s = " ".join(f"{v:g}" for v in ref_val) or "-"
                 hyp_s = " ".join(f"{v:g}" for v in hyp_val) or "-"

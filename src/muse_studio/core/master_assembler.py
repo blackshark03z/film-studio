@@ -1274,10 +1274,13 @@ class MasterAssembler:
 
             for kind, png, t0, t1 in (("tag", tag_png, tag_t0, tag_t1), ("card", card_png, card_t0, card_t1)):
                 if png is not None:
-                    super_log.append({
+                    entry: Dict[str, Any] = {
                         "shot_id": sid, "kind": kind, "t0_s": round(t0, 2), "t1_s": round(t1, 2),
                         "clip_dur_s": round(clip_dur, 3),
-                    })
+                    }
+                    if kind == "card":
+                        entry["text"] = str(s.get("scene_card_overlay") or "")
+                    super_log.append(entry)
 
             # Chuẩn bị luồng thoại sạch (Dialogue Isolation + Voice Timbre Consistency Lock)
             dlg_wav = audio_dir / f"dlg_{sid}.wav"
