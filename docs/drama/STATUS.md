@@ -414,6 +414,16 @@
   side-session-notes/local_06ab40ac.../AGY_BRIEF_20261127.md (GAP_FILL_CLASSES for new fill classes, agentic_v2
   failure, preprod finish on copies, 73f3b309 review, small Mediums), branch agy/followups-1127.
   Next: merge P2 -> tell farmer session to draw; merge P3; agy branch review + merge.
+- 2026-11-27 06:30 coordinator — main ba85ea0b pushed (PRIVATE). (1) afp suite on 663e8f28 was red (3): import
+  boundary fixed 46f7cc98 (compiler cast cap now uses injected `ScreenplayCompiler.capability_lookup`, default None =
+  no trim, output unchanged since the registry has no muse entry; docstrings reworded; registry contract test
+  allow-listed); film06 gate4 is a KNOWN_ENV_FAILURE (gitignored media). (2) agy/followups-1127 (4dc77cc8, sol
+  PASS r3, agy ran full muse 2528 + afp suites) merged 1d43282c: GAP_FILL_CLASSES + travel/bridge/movement,
+  at-anchor fills inherit; agentic_v2 test hermetic (removed from KNOWN_ENV_FAILURES); preprod finish on copies;
+  director_pass `plucking`; treatment `_seq`. Left (compiler, now free): wpc_r_i_p2 #1 #2 #5 #6 (#9 Low).
+  (3) WP-P2 presence_edge_v1 5eef7449 merged 8de0fb78 (+ boundary allow-list ba85ea0b). Tests on main: affected
+  files 176 + 104 + 92 passed; `run_all_tests.py --fast` GREEN. farmer-sample told to merge main, set
+  presence_edge_v1, re-compile, then draw KFs + send video. Open: P3 drift gate, D19 (D1-D9), compiler Mediums.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
