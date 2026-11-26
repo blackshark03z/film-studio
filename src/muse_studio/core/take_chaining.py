@@ -433,7 +433,8 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
             p["wid"] = wid
             ex_chars = cont.get("characters") if isinstance(cont.get("characters"), dict) else {}
             ex = ex_chars.get(cid) if isinstance(ex_chars.get(cid), dict) else {}
-            ledger_attrs = (_causal.character_attr_values(shot["state_in"], cid)
+            ledger_attrs = (_causal.character_attr_values(
+                {k: v for k, v in shot["state_in"].items() if _causal.character_key(k, bible)}, cid)
                             if shot_causal and character_ledger else {})  # character_state_v1: authored, carried
             opening = _txt(shot.get("opening_state"))
             for kind in ("wet", "dirty", "injury"):
@@ -441,8 +442,10 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
                 if present:
                     p[kind] = _as_text(val)
                 elif kind in ledger_attrs:  # the authored opening state wins on what it names for this character
-                    p[kind] = (derived.get(cid, {}).get(kind)
-                               if _causal.opening_names_attr(opening, cid, kind, bible) else ledger_attrs[kind])
+                    named = _causal.opening_attr_sentence(opening, cid, kind, bible)
+                    p[kind] = derived.get(cid, {}).get(kind) if named else ledger_attrs[kind]
+                    if named and kind == "injury" and not p[kind]:  # an injury word the take parser does not know
+                        p[kind] = named
                 elif kind in derived.get(cid, {}):
                     p[kind] = derived[cid][kind]
             present, val = _explicit(ex, "held_props")

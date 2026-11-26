@@ -467,15 +467,15 @@ _ATTR_RX = {
                          r"broken (?:nose|arm|leg|rib|ribs|hand|finger|jaw|wrist))\b", re.IGNORECASE),
     "wet": re.compile(r"\b(?:wet|soak\w*|drench\w*|damp|dripping|sodden|dry|dried)\b", re.IGNORECASE),
     "dirty": re.compile(r"\b(?:dirt\w*|mud\w*|dust\w*|soot\w*|grim\w*|stain\w*|filth\w*|clean\w*)\b", re.IGNORECASE),
-    "wardrobe": re.compile(r"\b(?:shirt|jacket|coat|dress\w*|suit|hat|wear\w*|uniform|torn|sleeves?|collar|trousers|pants|"
-                           r"boots|shoes|tie|apron|scarf|gloves?)\b", re.IGNORECASE),
+    "wardrobe": re.compile(r"\b(?:torn|tears?|rip(?:s|ped)?|unbutton\w*|button(?:s|ed)|stain\w*|rumpled|crumpled|creased|"
+                           r"frayed|undone|sleeves?|collar|shirtless|barefoot|half[- ]open|missing)\b", re.IGNORECASE),
 }
 # what an ACTION does to each attribute (the first ledger entry on such a beat is a result, not a start)
 _ATTR_CAUSE_RX = {
     "injury": re.compile(r"\b(?:hits?|punch\w*|slap\w*|strik\w*|struck|cuts?|slash\w*|stab\w*|falls?|fell|slips?|trips?|"
                          r"crash\w*|knock\w*|bleed\w*|wound\w*|shot|burns?|burned)\b", re.IGNORECASE),
     "wet": re.compile(r"\b(?:falls?|fell|div\w*|plung\w*|splash\w*|soak\w*|drench\w*|pour\w*|dous\w*|wad\w*|swim\w*|"
-                      r"jumps? into|rain\w*)\b", re.IGNORECASE),
+                      r"jumps? into|rain\w*|showers?|(?:gets?|got|getting) (?:\w+ )?wet)\b", re.IGNORECASE),
     "dirty": re.compile(r"\b(?:falls?|fell|slips?|rolls?|mud\w*|dirt\w*|dust\w*|crawl\w*|smear\w*|spill\w*)\b",
                         re.IGNORECASE),
     "wardrobe": re.compile(r"\b(?:chang\w*|puts? on|takes? off|remov\w*|rips?|ripped|tears?|tore|dons?|strips?|dress\w*|"
@@ -506,6 +506,7 @@ def is_cleared(value: Any) -> bool:
 def _char_ledger(bible: Mapping[str, Any]) -> List[Tuple[str, Mapping[str, Any], str, Dict[str, str]]]:
     """``[(character id, character, attribute, {window: text})]`` in bible order; unknown attributes are ignored."""
     out: List[Tuple[str, Mapping[str, Any], str, Dict[str, str]]] = []
+    prop_ids = {str(p.get("id")) for p in bible.get("props_ledger") or [] if isinstance(p, Mapping)}
     for c in bible.get("characters") or []:
         raw = c.get("character_state") if isinstance(c, Mapping) else None
         if not isinstance(raw, Mapping) or not c.get("id"):
@@ -518,7 +519,8 @@ def _char_ledger(bible: Mapping[str, Any]) -> List[Tuple[str, Mapping[str, Any],
                 attr, text = str(attr).strip().lower(), _norm(val)
                 if attr in CHAR_ATTRS and text:
                     per_attr.setdefault(attr, {})[str(win)] = CLEARED if _CLEAR_RE.match(text) else text
-        out.extend((str(c["id"]), c, attr, per_attr[attr]) for attr in CHAR_ATTRS if attr in per_attr)
+        out.extend((str(c["id"]), c, attr, per_attr[attr]) for attr in CHAR_ATTRS
+                   if attr in per_attr and f"{c['id']}.{attr}" not in prop_ids)
     return out
 
 
@@ -681,20 +683,27 @@ def _char_name_rx(char: Mapping[str, Any]) -> Optional["re.Pattern[str]"]:
 
 
 def opening_names_attr(opening: str, cid: str, attr: str, bible: Mapping[str, Any]) -> bool:
-    """True when the opening state speaks about this attribute of THIS character: an attribute word whose nearest name
-    before it in the sentence (else the first one after it) is the character, or a sentence that names nobody."""
+    """True when the opening state speaks about this attribute of THIS character."""
+    return bool(opening_attr_sentence(opening, cid, attr, bible))
+
+
+def opening_attr_sentence(opening: str, cid: str, attr: str, bible: Mapping[str, Any]) -> str:
+    """The opening-state sentence about this attribute of this character, else "". An attribute word belongs to the
+    name right after it ("a wet Bryce"), else the nearest name before it, else the first one after it; a sentence that
+    names nobody counts for everyone."""
     if not opening or attr not in _ATTR_RX:
-        return False
+        return ""
     patterns = [(str(c.get("id")), _char_name_rx(c)) for c in bible.get("characters") or [] if isinstance(c, Mapping)]
     for sentence in re.split(r"[.;!?]+", opening):
         for m in _ATTR_RX[attr].finditer(sentence):
             named = [(n.start(), who) for who, rx in patterns if rx for n in rx.finditer(sentence)]
             if not named:
-                return True
+                return sentence.strip()
+            attached = [x for x in named if x[0] >= m.end() and not sentence[m.end():x[0]].strip()]
             before = [x for x in named if x[0] < m.start()]
-            if (max(before) if before else min(named))[1] == cid:
-                return True
-    return False
+            if (attached[0] if attached else max(before) if before else min(named))[1] == cid:
+                return sentence.strip()
+    return ""
 
 
 def state_changes(state: Mapping[str, Any]) -> bool:

@@ -230,3 +230,21 @@ def test_take_chaining_opening_wins_and_wardrobe_condition_travels():
     assert "wardrobe condition left sleeve torn" in tc.continuity_sentence(state)
     off = tc.continuity_states(_bible(character=False), [], [shot])["S1"]
     assert "wardrobe_state" not in off["characters"]["CHAR_ANDRE"]
+
+
+def test_naming_the_outfit_keeps_its_condition_and_an_adjective_follows_its_name():
+    bible = _bible()
+    assert not cs.opening_names_attr("Andre wears his blue jacket.", "CHAR_ANDRE", "wardrobe", bible)
+    assert cs.opening_names_attr("Andre's sleeve is rolled up.", "CHAR_ANDRE", "wardrobe", bible)
+    opening = "Andre watches a wet Bryce cross the yard."
+    assert not cs.opening_names_attr(opening, "CHAR_ANDRE", "wet", bible)
+    assert cs.opening_names_attr(opening, "CHAR_BRYCE", "wet", bible)
+    assert cs.opening_attr_sentence("Andre has a sprained wrist.", "CHAR_ANDRE", "injury", bible)
+
+
+def test_a_prop_id_shaped_like_a_character_key_keeps_its_own_state():
+    bible = _bible(ledger={"B1": {"wet": "soaked"}})
+    bible["props_ledger"] = [{"id": "CHAR_ANDRE.wet", "name": "bucket", "state_tracking": {"B1": "full of nails"}}]
+    res = cs.resolve(bible, [{"beat_id": "B1", "chapter_id": "CH01", "characters_present": ["CHAR_ANDRE"],
+                              "action_summary": "Andre waits."}], ScreenplayCompiler._match_window_key)
+    assert res[0]["state_out"]["CHAR_ANDRE.wet"] == "full of nails"
