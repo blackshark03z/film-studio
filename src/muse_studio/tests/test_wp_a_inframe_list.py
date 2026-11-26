@@ -80,14 +80,40 @@ def test_wide_group_shot_names_every_non_primary_in_frame():
     assert SOLO not in s["compiled_prompt"] and "mouths closed" in s["compiled_prompt"]
 
 
-def test_cast_cap_and_shot_cast_fields_unchanged_by_the_clause():
-    on, off = _compile(True), _compile(False)
+def test_only_the_prompt_text_changes_not_cast_keys_dialogue_or_timing(monkeypatch):
+    on = _compile(True)
+    monkeypatch.setattr(ScreenplayCompiler, "_inframe_cast_clause", classmethod(lambda cls, clause, *a, **k: clause))
+    base = _compile(True)   # same flag-on compile with the helper switched off
     for bid in on:
-        assert on[bid]["primary_character_id"] == off[bid]["primary_character_id"]
-        assert on[bid]["duration_s"] == off[bid]["duration_s"]
-        assert on[bid]["dialogue"] == off[bid]["dialogue"]
-        assert on[bid]["is_multi_person"] == off[bid]["is_multi_person"]
-        assert len(on[bid]["characters_present"]) >= len(off[bid]["characters_present"])
+        assert {k: v for k, v in on[bid].items() if k != "compiled_prompt"} ==                {k: v for k, v in base[bid].items() if k != "compiled_prompt"}, bid
+    assert on["D2"]["compiled_prompt"] != base["D2"]["compiled_prompt"]
+
+
+def test_in_frame_not_the_beat_cast_is_the_source():
+    beats = BEATS[:1] + [_beat("W6", [B], "Wide Shot", action="Bryce turns to the gate.")]
+    s = _compile(True, beats)["W6"]
+    assert s["blocking"]["in_frame"][0] == B and set(s["blocking"]["in_frame"]) == {A, B, K}
+    p = s["compiled_prompt"]
+    assert "Andre (" in p and "Kid (" in p and SOLO not in p      # present in the scene, not in the beat's own cast
+
+
+def test_authored_silent_mouth_action_is_not_forbidden_for_the_listener():
+    beats = [_beat("M1", [A, B], "Medium Shot", A, "Go.", "Bryce silently mouths goodbye to Andre.")]
+    p = _compile(True, beats)["M1"]["compiled_prompt"]
+    assert "Bryce (" in p and "without speaking, no speech sound." in p and "no lip movement" not in p
+
+
+def test_clause_does_not_freeze_positions_and_has_no_duplicate_or_solo_for_zero_people():
+    p = _compile(True)["S4"]["compiled_prompt"]
+    assert "keeps the positions" not in p and "Show only the people named here" in p
+    from muse_studio.core.screenplay_compiler import ScreenplayCompiler as C
+    cm = {c["id"]: c for c in fx.bible()["characters"]}
+    dup = C._inframe_cast_clause(SOLO, {"in_frame": [A, B, B]}, A, cm)
+    assert dup.count("Bryce") == 1 and "listens, mouth closed" in dup
+    assert "Only this character" not in C._inframe_cast_clause(SOLO, {"in_frame": []}, A, cm)
+    assert C._inframe_cast_clause(SOLO, {"in_frame": [A]}, A, cm) == SOLO
+    sole = C._inframe_cast_clause(SOLO, {"in_frame": [A]}, B, cm)   # the primary is not the one in frame
+    assert SOLO not in sole and "Andre (" in sole
 
 
 def test_sixpart_style_carries_the_listener_clause_in_characters():

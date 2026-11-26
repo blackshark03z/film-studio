@@ -418,32 +418,36 @@ class ScreenplayCompiler:
     @classmethod
     def _inframe_cast_clause(
         cls, clause: str, blk: Mapping[str, Any], primary_cid: Optional[str], char_map: Mapping[str, Mapping[str, Any]],
+        mouth_action: bool = False,
     ) -> str:
         """blocking_v1 only: one in-frame list for the prompt. ``blk["in_frame"]`` decides who is in the picture:
-        the solo lock ("Only this character in frame") stays only when it holds exactly one person; with two or more
-        the lock is replaced and every in-frame character other than the primary one is named as listening, mouth
-        closed (the model animates every mouth otherwise). Fewer than two in frame: the clause is returned unchanged."""
+        the solo lock ("Only this character in frame") stays only when the list is exactly the primary character;
+        otherwise it is replaced, and every in-frame character other than the primary one is named as listening,
+        mouth closed (the model animates every mouth otherwise). ``mouth_action``: the beat authors a silent mouth
+        movement, so the clause forbids speech sound only."""
         from muse_studio.core.blocking import short_look
 
-        in_frame = [str(c) for c in blk.get("in_frame") or [] if c]
-        if len(in_frame) < 2:
+        in_frame = list(dict.fromkeys(str(c) for c in blk.get("in_frame") or [] if c))
+        others = [c for c in in_frame if c != primary_cid]
+        if not others and len(in_frame) == 1:
             return clause
         if clause == cls.SOLO_CAST_CLAUSE:
-            clause = "Everyone in frame keeps the positions shown in Image 1, same cast and wardrobe as the references."
+            clause = ("Show only the people named here, same cast and wardrobe as the references."
+                      if in_frame else "Show only what Image 1 shows; nobody else enters the frame.")
         elif len(in_frame) >= 3 and clause.startswith("Both characters "):
             clause = "All characters " + clause[len("Both characters "):]
+        if not others:
+            return clause
         labels: List[str] = []
-        for cid in in_frame:
-            if cid == primary_cid:
-                continue
+        for cid in others:
             info = char_map.get(cid) or {}
             name = str(info.get("name") or "").strip() or cid
             look = short_look(info) if info.get("look_verbatim") else ""
             labels.append(f"{name} ({look})" if look else name)
-        if not labels:
-            return clause
         who = labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
         verb, mouth = ("listens", "mouth") if len(labels) == 1 else ("listen", "mouths")
+        if mouth_action:
+            return f"{clause} {who} {verb} without speaking, no speech sound."
         return f"{clause} {who} {verb}, {mouth} closed, no lip movement."
 
     # Words that describe a face (or what sits on it) in a `look_verbatim` clause.
@@ -1035,7 +1039,7 @@ class ScreenplayCompiler:
                 if blk and blk["cast_clause"]:
                     cast_clause = blk["cast_clause"]
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
-                    cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map)
+                    cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map, mouth_action)
                 # Ghép mô tả đa nhân vật nếu là Two-Shot/OTS
                 if is_multi:
                     other_cids = [c for c in chars_present if c != primary_cid]
@@ -1140,7 +1144,7 @@ class ScreenplayCompiler:
                 if blk and blk["cast_clause"]:
                     cast_clause = blk["cast_clause"]
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
-                    cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map)
+                    cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map, mouth_action)
                 dur_int = int(shot_duration_s)
                 if allow_camera_motion:
                     cam_motion_clause = (
