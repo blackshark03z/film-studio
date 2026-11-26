@@ -494,4 +494,58 @@ def test_kf_check_reference_set_and_params(tmp_path: Path):
     assert on[0] == "CHAR_ANDRE__front_neutral.png" and "CHAR_ANDRE__profile.png" not in on
 
 
+def test_astra_delta_fixes_autopilot_bridge_and_falsy_face_gate(tmp_path: Path):
+    from contextlib import ExitStack
+    from film_pipeline.agentic import lane_autopilot as AP
+    from muse_studio.core import take_chaining as tc
+    from muse_studio.core.film_qc_engine import FilmQCEngine as QC
+
+    # 1 & 2. Unannotated shots parity with take_chaining.chain_dependencies (no subprocess needed)
+    unannotated = [
+        {"shot_id": "S1", "order": 1, "chapter_id": "CH01", "location": "L1", "characters_present": ["A"], "shot_role": "dialogue"},
+        {"shot_id": "S2", "order": 2, "chapter_id": "CH01", "location": "L1", "characters_present": ["A"], "shot_role": "dialogue"},
+        {"shot_id": "S3", "order": 3, "chapter_id": "CH01", "location": "L1", "characters_present": ["A"], "shot_role": "reaction_or_action"},
+        {"shot_id": "S4", "order": 4, "chapter_id": "CH01", "location": "L1", "characters_present": ["A"], "shot_role": "dialogue"},
+        {"shot_id": "S5", "order": 5, "chapter_id": "CH01", "location": "L1", "characters_present": ["A"], "shot_role": "dialogue",
+         "continuity": {"scene_key": ["CH01", "L1", None], "characters": {"A": {"wet": "soaked"}}}},
+    ]
+    assert AP.take_chaining.chain_dependencies(unannotated) == tc.chain_dependencies(unannotated)
+
+    # 3. refresh fails closed on rc != 0 (even with {"applied": []}) and on empty/malformed output on rc == 0
+    r_err = AP.take_chaining.refresh(tmp_path, cmd=lambda argv: (1, '{"applied": []}'))
+    assert "error" in r_err and r_err["error"].startswith("EXIT_1")
+    r_bad = AP.take_chaining.refresh(tmp_path, cmd=lambda argv: (0, "not-json"))
+    assert "error" in r_bad and r_bad["error"].startswith("MALFORMED_OUTPUT")
+    r_ok = AP.take_chaining.refresh(tmp_path, cmd=lambda argv: (0, '{"applied": ["S2"], "waiting": []}'))
+    assert r_ok == {"applied": ["S2"], "waiting": []}
+
+    # 4. unreadable existing ref fails closed to "" instead of silently omitting ref from digest
+    proj = tmp_path / "p"
+    (proj / "assets").mkdir(parents=True)
+    ref = proj / "assets" / "ref.png"
+    ref.write_bytes(b"img")
+    (proj / "shots_manifest.json").write_text(json.dumps({"shots": [{
+        "shot_id": "S1", "compiled_prompt": "p", "first_frame_path": "assets/ref.png", "extra_refs": [],
+    }]}), encoding="utf-8")
+    real_open = open
+    def fail_open(p, *a, **kw):
+        if Path(p) == ref:
+            raise PermissionError("locked")
+        return real_open(p, *a, **kw)
+    with patch("builtins.open", side_effect=fail_open):
+        assert AP._design_fingerprint(proj, "S1") == ""
+
+    # 5. face_gate=False does not crash Gate 3E wardrobe check
+    with ExitStack() as s:
+        for m in ("analyze_temporal_motion_and_freeze", "analyze_optical_flow",
+                  "analyze_actor_visual_consistency", "analyze_audio_signal_and_lipsync",
+                  "detect_stray_speech", "analyze_spatial_continuity", "detect_hard_cuts"):
+            s.enter_context(patch.object(QC, m, return_value={}))
+        s.enter_context(patch.object(QC, "probe_clip", return_value=({"duration": 8, "size_bytes": 200000, "width": 1920, "height": 1080}, None)))
+        s.enter_context(patch.object(QC, "verify_full_decode", return_value=(True, "")))
+        res = QC.evaluate_generated_clip(tmp_path / "dummy.mp4", {"face_gate": False})
+        assert res["verdict"] in ("PASS", "REJECT")
+
+
+
 

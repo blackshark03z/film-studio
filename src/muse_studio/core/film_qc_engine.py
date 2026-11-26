@@ -2486,7 +2486,7 @@ class FilmQCEngine:
 
         # Gate 3E: wardrobe drift (torso colour under the tracked face changes inside the kept window). Colour is a coarse
         # signal, so a hit is a REVIEW warning for the agent's eyes (never a defect, never an automatic trim).
-        if shot_spec.get("face_gate") is not None and face_gate_res.get("status") != "NOT_RUN" and not defects:
+        if face_gate_res is not None and face_gate_res.get("status") != "NOT_RUN" and not defects:
             try:
                 from studio_face import wardrobe as _wd
                 kf_img = None

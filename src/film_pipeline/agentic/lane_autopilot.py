@@ -167,7 +167,13 @@ def _render_fingerprint(film: Path, shot: Mapping[str, Any], simulate: bool = Fa
         if not raw:
             return None
         p = Path(raw) if Path(str(raw)).is_absolute() else (film / str(raw))
-        return (_sha256(p) or None) if p.is_file() else None
+        if not p.is_file():
+            return None
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
 
     payload: Dict[str, Any] = {
         name: shot.get(name) for name in ("compiled_prompt", "duration_s", "audio_mode", "dialogue", "speaker")
@@ -183,7 +189,7 @@ def _render_fingerprint(film: Path, shot: Mapping[str, Any], simulate: bool = Fa
 
 
 class _TakeChainingBridge:
-    """AFP-side boundary adapter for Muse take chaining (no in-process ``muse_studio`` import; subprocess CLI for refresh/plan)."""
+    """AFP-side boundary adapter for Muse take chaining (no in-process ``muse_studio`` import; subprocess CLI for refresh)."""
 
     @staticmethod
     def enabled(bible: Any) -> bool:
@@ -198,23 +204,67 @@ class _TakeChainingBridge:
             return val, pair[0]
         return [s for _, s in sorted(enumerate(shots), key=key)]
 
-    def chain_dependencies(self, shots: Sequence[Mapping[str, Any]], *, muse: Optional[Path] = None,
-                           cmd: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
-                           py: Optional[str] = None) -> Dict[str, Optional[str]]:
+    @staticmethod
+    def _scene_key(shot: Mapping[str, Any]) -> List[Any]:
+        cont = shot.get("continuity")
+        if isinstance(cont, dict) and cont.get("scene_key"):
+            return list(cont["scene_key"])
+        return [shot.get("chapter_id"), shot.get("location"), None]
+
+    @staticmethod
+    def _state_change(prev: Mapping[str, Any], nxt: Mapping[str, Any], shared: Sequence[str]) -> bool:
+        ps = prev.get("continuity") if isinstance(prev.get("continuity"), dict) else {}
+        ns = nxt.get("continuity") if isinstance(nxt.get("continuity"), dict) else {}
+        for cid in shared:
+            a = (ps.get("characters") or {}).get(cid) or {}
+            b = (ns.get("characters") or {}).get(cid) or {}
+            for field in ("wet", "dirty", "injury", "held_props"):
+                if (a.get(field) or None) != (b.get(field) or None):
+                    return True
+        return False
+
+    def _fallback_plan(self, ordered: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """Pure replica of ``muse_studio.core.take_chaining.chain_plan(shots)`` defaults (max_depth=2, pairs='filtered')."""
+        plan: Dict[str, Dict[str, Any]] = {}
+        prev: Optional[Mapping[str, Any]] = None
+        prev_depth = 1
+        for shot in ordered:
+            sid = str(shot.get("shot_id"))
+            if prev is None:
+                plan[sid] = {"prev_shot_id": None, "decision": "NONE"}
+                prev, prev_depth = shot, 1
+                continue
+            pid = str(prev.get("shot_id"))
+            mine = [str(c) for c in (shot.get("characters_present") or []) if c]
+            theirs = [str(c) for c in (prev.get("characters_present") or []) if c]
+            role, prev_role = shot.get("shot_role"), prev.get("shot_role")
+            chain = True
+            if self._scene_key(shot) != self._scene_key(prev):
+                chain = False
+            elif not mine or not set(mine) <= set(theirs) or prev.get("design_kind") or prev_depth >= 2:
+                chain = False
+            elif "establishing" in (role, prev_role) or (role == "dialogue" and prev_role == "dialogue"):
+                chain = False
+            elif prev_role != "reaction_or_action":
+                if not self._state_change(prev, shot, [c for c in mine if c in theirs]):
+                    chain = False
+            if not chain:
+                plan[sid] = {"prev_shot_id": pid, "decision": "NONE"}
+                prev_depth = 1
+            else:
+                prev_depth += 1
+                plan[sid] = {"prev_shot_id": pid, "decision": "CHAIN"}
+            prev = shot
+        return plan
+
+    def chain_dependencies(self, shots: Sequence[Mapping[str, Any]], **_kw: Any) -> Dict[str, Optional[str]]:
         ordered = self._order_sorted(shots)
-        fallback: Dict[str, Dict[str, Any]] = {}
-        if any(not isinstance(s.get("chain"), Mapping) for s in ordered) and muse is not None:
-            runner = cmd or _default_cmd
-            rc, out = runner([py or sys.executable, "-m", "muse_studio.core.take_chaining", "plan", str(muse), "--json"])
-            doc = _json_out(out) if rc == 0 else {}
-            for row in (doc.get("shots") or []) if isinstance(doc, Mapping) else []:
-                if isinstance(row, Mapping) and row.get("shot_id"):
-                    fallback[str(row["shot_id"])] = dict(row)
+        fallback = self._fallback_plan(ordered) if any(not isinstance(s.get("chain"), dict) for s in ordered) else {}
         deps: Dict[str, Optional[str]] = {}
         for shot in ordered:
             sid = str(shot.get("shot_id"))
-            block = shot.get("chain") if isinstance(shot.get("chain"), Mapping) else fallback.get(sid) or {}
-            deps[sid] = str(block["prev_shot_id"]) if block.get("decision") == "CHAIN" and block.get("prev_shot_id") else None
+            block = shot.get("chain") if isinstance(shot.get("chain"), dict) else fallback.get(sid) or {}
+            deps[sid] = block.get("prev_shot_id") if block.get("decision") == "CHAIN" else None
         return deps
 
     @staticmethod
@@ -223,11 +273,13 @@ class _TakeChainingBridge:
         runner = cmd or _default_cmd
         rc, out = runner([py or sys.executable, "-m", "muse_studio.core.take_chaining", "refresh", str(project_dir), "--json"])
         doc = _json_out(out)
-        if doc:
-            return doc
         if rc != 0:
+            if isinstance(doc, dict) and doc.get("error"):
+                return doc
             return {"error": f"EXIT_{rc}: {(out or '').strip()[:160]}"}
-        return {}
+        if not isinstance(doc, dict) or not doc:
+            return {"error": f"MALFORMED_OUTPUT: {(out or '').strip()[:160]}"}
+        return doc
 
 
 take_chaining = _TakeChainingBridge()
@@ -1198,7 +1250,7 @@ class Ctx:
         doc = _read_json(self.muse / "shots_manifest.json", {})
         shots = doc.get("shots") if isinstance(doc, dict) else doc
         shots = [x for x in (shots or []) if isinstance(x, dict) and x.get("shot_id")]
-        return take_chaining.chain_dependencies(shots, muse=self.muse, cmd=self.muse_cmd, py=self.py) if shots else {}
+        return take_chaining.chain_dependencies(shots) if shots else {}
 
     def _chain_wait(self, sid: str, deps: Mapping[str, Optional[str]]) -> str:
         """The predecessor a chained shot still waits for, or "" when it may go: predecessor PASS (its last frame becomes
