@@ -790,7 +790,7 @@ def test_variants_send_a_second_parallel_take_and_the_budget_counts_both(tmp_pat
     w2 = World(tmp_path / "b", stills=(), video=("V1",), needs={}, variants=True, max_sends=10)
     w2.manifest = None
     shots = json.loads((w2.muse / "shots_manifest.json").read_text(encoding="utf-8"))
-    shots["shots"][0]["generability"] = {"level": "RED", "reason": "x"}
+    shots["shots"][0]["generability"] = {"level": "AMBER", "reason": "x"}
     (w2.muse / "shots_manifest.json").write_text(json.dumps(shots), encoding="utf-8")
     out2, code2 = w2.go()
     vids = [x["wave"] for x in w2.sent if x["wave"]["kind"] == "video"]
