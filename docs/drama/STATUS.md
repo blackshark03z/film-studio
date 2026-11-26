@@ -371,6 +371,11 @@
   GREEN->AMBER (MULTI_DEPENDENT_ACTION). No chain fill fired. Gap: `preprod finish` cannot re-run (no project has
   preprod/manifest.json), so preprod-time WPs (B, location map, N/J at finish) are proven only by tests; the full
   proof needs a fresh preprod prepare -> waves -> finish on the farmer sample script.
+- 2026-11-27 sol xhigh re-review of unreviewed High fixes (D:/film-work/_codex/refix_sfg_out.md): WP-S FIXED,
+  WP-G 3/4 FIXED; WP-F resume (legacy listener id moved before its line) and WP-G interception landing insert NOT
+  FIXED -> fixed on integration 73f3b309 (direct() refuses a frozen fill that changes side of its source beat;
+  _AFTERMATH + intercept/seize/snag/trap/pluck/midair). 12 director test files 445 passed. C->R->I hit the 5-h limit,
+  resumed; told to re-merge integration before its final commit.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
