@@ -265,6 +265,12 @@
   local_69e954fb (app cap = 5 working sessions): Phase A authoring + dry plan now (AP1 hand steps done up front);
   Phase B real run only on coordinator "run" after the 5 WP branches merge; target fewer than AP1's 43 hand steps.
 - 2026-11-26: all 6 children hit the 5-hour limit; resumed all 6 on the next Owner turn (same briefs).
+- 2026-11-26 Owner: Codex CLI gpt-6.1-sol works alongside (own ChatGPT quota, not the Claude 5-hour limit).
+  Task `D:/film-work/_codex/task_s2_fixes.md` in worktree D:/film-work/_wt_codex_s2 (branch codex/s2-fixes, from
+  3164bc96, no commit by Codex): A `lane autopilot --pause` -> STOP_PAUSED at a safe point (replaces 7 AP1 hand kills),
+  B lane_plan plans turnarounds/plates only for cast/locations used (13 wasted AP1-s2 design sends), C framing gate
+  attributes "X seen from behind" to X. Coordinator reviews, commits on the branch, merges. farmer_s2 preprod defects
+  1-4 routed to the Gates WP.
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
