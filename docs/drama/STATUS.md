@@ -359,6 +359,10 @@
   Follow-ups: WP-S + C->R->I phase-1 High fixes not re-reviewed; E/S 6 items in WP_E_S_HANDOFF.md; speed-test flake.
   Integration tests (30 related files): 581 passed, 4 skipped. Main merge conflict expected on muse_studio/cli.py
   (L->Q vs agy).
+- 2026-11-27 F->G (scene_turn_v1, chain_fill_v1; c09278a0, 0a23cadc, ce31e617) merged into integration 20af5256;
+  20 director/compiler/continuity test files 705 passed. WP-F/G last High fixes not re-reviewed; follow-ups in
+  WP_F_G_HANDOFF.md (21 CHAIN_ACTION_WITHOUT_SETUP outside G's two shapes, checker false positives). C->R->I resumed
+  phase 2 (merge integration, WP-I). Next: merge C->R->I, then farmer dry pass with all flags.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
