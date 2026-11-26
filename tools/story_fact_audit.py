@@ -22,6 +22,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("project", type=Path)
     ap.add_argument("--srt", type=Path)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--fail-on-missing-high", action="store_true",
+                    help="exit 1 when srt_error is set or any HIGH fact lacks a carrier/waiver")
     args = ap.parse_args(argv)
     out, proj = args.out.resolve(), args.project.resolve()
     if out == proj or proj in out.parents or (args.srt and out == args.srt.resolve()):
@@ -36,6 +38,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"MISSING_CARRIER {where} {f['kind']}: {f['text']}")
     print(f"{res['missing_total']}/{res['facts_total']} facts without a carrier "
           f"({res['missing_high']} money/deadline/stake) -> {args.out}")
+    if args.fail_on_missing_high and (res.get("srt_error") or res["missing_high"] > 0):
+        return 1
     return 0
 
 

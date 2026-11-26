@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-26.1"
+QC_ENGINE_VERSION = "2026-11-26.2"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1302,18 +1302,23 @@ class FilmQCEngine:
 
     @classmethod
     def _digit_tokens(cls, text: str) -> List[str]:
-        """Digit-by-digit stream ("seven eight one" == "781"); scale words are kept, so "one hundred" (1 hundred)
-        and "one thousand" (1 thousand) stay different."""
-        s = re.sub(r"\ba (hundred|thousand|million|billion)\b", r"one \1", (text or "").lower())
-        return [t for t in cls._to_digit_stream(s).split() if t.isdigit() or t in cls._SCALE_WORDS]
+        """Digit-by-digit stream ("seven eight one" == "781"); scale words and decimal points ("1.5" == "one point five"
+        != "15") are kept, so "one hundred" (1 hundred), "one thousand" (1 thousand) and decimals stay distinct."""
+        s = (text or "").lower()
+        s = re.sub(r"(\d),(\d)", r"\1\2", s)
+        s = re.sub(r"(\d)\.(\d)", r"\1 point \2", s)
+        s = re.sub(r"\ba (hundred|thousand|million|billion)\b", r"one \1", s)
+        keep = set(cls._SCALE_WORDS) | {"point"}
+        return [t for t in cls._to_digit_stream(s).split() if t.isdigit() or t in keep]
 
     @classmethod
     def _number_values(cls, text: str) -> List[float]:
-        """Numbers of ``text`` as values: "1,500" == "one thousand five hundred" == 1500; "seven eight" is two
-        numbers (7, 8) while "twenty one" is 21."""
+        """Numbers of ``text`` as values: "1,500" == "one thousand five hundred" == 1500; "1.5" == "one point five";
+        "seven eight" is two numbers (7, 8) while "twenty one" is 21."""
         small = {w: i for i, w in enumerate(
             "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
             "seventeen eighteen nineteen".split())}
+        small["oh"] = 0
         tens = {w: 10 * (i + 2) for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split())}
         s = re.sub(r"(\d),(\d)", r"\1\2", (text or "").lower())
         s = re.sub(r"\ba (hundred|thousand|million|billion)\b", r"one \1", s)
@@ -1325,13 +1330,41 @@ class FilmQCEngine:
                 out.append(state["total"] + state["cur"])
             state.update(total=0.0, cur=0.0, last=None)
 
-        for tok in re.findall(r"\d+(?:\.\d+)?|[a-z]+", s):
+        toks = re.findall(r"\d+(?:\.\d+)?|[a-z]+", s)
+        i = 0
+        while i < len(toks):
+            tok = toks[i]
             last = state["last"]
+            if tok == "oh":
+                prev_num = last is not None
+                next_num = i + 1 < len(toks) and (toks[i + 1][0].isdigit() or toks[i + 1] in small or toks[i + 1] in tens)
+                if not (prev_num and next_num):
+                    flush()
+                    i += 1
+                    continue
+            if tok == "point" and last in ("small", "tens", "digit") and i + 1 < len(toks):
+                frac_digits: List[str] = []
+                j = i + 1
+                while j < len(toks):
+                    nt = toks[j]
+                    if nt.isdigit():
+                        frac_digits.append(nt)
+                    elif nt in small and small[nt] < 10:
+                        frac_digits.append(str(small[nt]))
+                    else:
+                        break
+                    j += 1
+                if frac_digits:
+                    base = state["total"] + state["cur"]
+                    out.append(float(f"{int(round(base))}.{''.join(frac_digits)}"))
+                    state.update(total=0.0, cur=0.0, last=None)
+                    i = j
+                    continue
             if tok[0].isdigit():            # "5 thousand" == "five thousand"
                 flush()
                 state.update(cur=float(tok), last="digit")
             elif tok in small:
-                if last in ("small", "digit") or (last == "tens" and small[tok] >= 10):
+                if last in ("small", "digit") or (last == "tens" and (small[tok] >= 10 or small[tok] == 0)):
                     flush()
                 state["cur"] += small[tok]
                 state["last"] = "small"
@@ -1349,19 +1382,84 @@ class FilmQCEngine:
                     state["cur"] = 0.0
                 state["last"] = "scale"
             elif tok == "and" and last is not None:
-                continue
+                pass
             else:
                 flush()
+            i += 1
         flush()
+        return out
+
+    @staticmethod
+    def _values_equivalent(a: List[float], b: List[float]) -> bool:
+        """True when number sequences ``a`` and ``b`` match, allowing 4-digit years/numbers (e.g. 2024 <-> [20, 24],
+        2005 <-> [20, 0, 5], 1500 <-> [15, 0] disallowed unless hundred) spoken as pair of two-digit parts."""
+        from collections import Counter
+        if Counter(a) == Counter(b):
+            return True
+
+        def _match_seq(xs: List[float], ys: List[float], ix: int = 0, iy: int = 0) -> bool:
+            if ix == len(xs) and iy == len(ys):
+                return True
+            if ix >= len(xs) or iy >= len(ys):
+                return False
+            x, y = xs[ix], ys[iy]
+            if abs(x - y) < 1e-6 and _match_seq(xs, ys, ix + 1, iy + 1):
+                return True
+            # x is 4-digit integer spoken as (hi, lo) or (hi, 0, lo) in ys
+            for one, seq, i1, i2, adv in ((x, ys, ix, iy, True), (y, xs, iy, ix, False)):
+                if one == int(one) and 1001 <= int(one) <= 9999 and int(one) % 100 != 0:
+                    hi, lo = int(one) // 100, int(one) % 100
+                    if lo >= 10 and i2 + 1 < len(seq) and seq[i2] == hi and seq[i2 + 1] == lo:
+                        if (_match_seq(xs, ys, ix + 1, iy + 2) if adv else _match_seq(xs, ys, ix + 2, iy + 1)):
+                            return True
+                    if 1 <= lo <= 9 and i2 + 2 < len(seq) and seq[i2] == hi and seq[i2 + 1] == 0 and seq[i2 + 2] == lo:
+                        if (_match_seq(xs, ys, ix + 1, iy + 3) if adv else _match_seq(xs, ys, ix + 3, iy + 1)):
+                            return True
+            return False
+
+        return _match_seq(a, b)
+
+    @classmethod
+    def _repeat_words(cls, text: str) -> List[str]:
+        """Tokens for whole-line repeat detection: numbers expanded to words, contractions preserved ("can't")."""
+        s = re.sub(r"(\d),(\d)", r"\1\2", (text or "").lower().replace("’", "'"))
+        out: List[str] = []
+        for t in re.findall(r"\d+(?:\.\d+)?|[a-z]+(?:'[a-z]+)*", s):
+            if t.isdigit() and len(t) <= 6:
+                out.extend(cls._int_to_words(int(t)).split())
+            else:
+                out.append(t)
         return out
 
     @classmethod
     def _repeat_count(cls, expected: str, transcript: str) -> int:
-        """How many times the whole line seems said: 1, or k >= 2 when the transcript is about k x the line long."""
-        n_ref, n_hyp = len(cls._short_tokens(expected)), len(cls._short_tokens(transcript))
+        """How many times the whole line was actually repeated back-to-back (k >= 2 only when k normalised chunks each
+        match the expected line and keep its negation count)."""
+        ref_toks = cls._repeat_words(expected)
+        hyp_toks = cls._repeat_words(transcript)
+        n_ref, n_hyp = len(ref_toks), len(hyp_toks)
         if not n_ref or n_hyp < 2 * n_ref * 0.85:
             return 1
-        return max(1, round(n_hyp / n_ref))
+        ref_s = " ".join(ref_toks)
+        ref_neg_n = len(cls._negation_tokens(expected))
+        k_cand = max(2, round(n_hyp / n_ref))
+        for k in (k_cand, k_cand - 1, k_cand + 1):
+            if k < 2 or not (0.85 * k * n_ref <= n_hyp <= 1.2 * k * n_ref):
+                continue
+            bounds = [round(idx * n_hyp / k) for idx in range(k + 1)]
+            ok_chunks = True
+            for j in range(k):
+                if bounds[j + 1] <= bounds[j]:
+                    ok_chunks = False
+                    break
+                chunk_s = " ".join(hyp_toks[bounds[j]:bounds[j + 1]])
+                if (cls._char_similarity(ref_s, chunk_s) < cls.SHORT_LINE_MIN_SIMILARITY
+                        or len(cls._negation_tokens(chunk_s)) != ref_neg_n):
+                    ok_chunks = False
+                    break
+            if ok_chunks:
+                return k
+        return 1
 
     # sentence-initial words that are not names even when a comma follows
     _VOCATIVE_NOT_NAMES = frozenset(
@@ -1408,10 +1506,15 @@ class FilmQCEngine:
             reasons.append(f"NEGATION_MISMATCH: expected {r_n} negation(s) {ref_neg}, heard {h_n} {hyp_neg}")
         ref_val, hyp_val = cls._number_values(expected), cls._number_values(transcript)
         if ref_val or hyp_val:
-            ref_c, hyp_c = Counter(ref_val), Counter(hyp_val)
             ref_dig, hyp_dig = cls._digit_tokens(expected), cls._digit_tokens(transcript)
-            same_values = any(hyp_c == Counter({v: c * k for v, c in ref_c.items()}) for k in reps)
-            same_digits = bool(ref_dig) and any(hyp_dig == ref_dig * k for k in reps)
+            same_values = any(cls._values_equivalent(ref_val * k, hyp_val) for k in reps)
+            has_decimal = ("point" in ref_dig) or ("point" in hyp_dig) or any(v != int(v) for v in ref_val + hyp_val)
+            same_digits = (
+                bool(ref_dig)
+                and ("point" in ref_dig) == ("point" in hyp_dig)
+                and (not has_decimal or same_values)
+                and any(hyp_dig == ref_dig * k for k in reps)
+            )
             if not (same_values or same_digits):
                 ref_s = " ".join(f"{v:g}" for v in ref_val) or "-"
                 hyp_s = " ".join(f"{v:g}" for v in hyp_val) or "-"

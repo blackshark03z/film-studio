@@ -112,14 +112,17 @@ def numbers(text: str) -> list[dict[str, Any]]:
                 k += 1
             while k > i and toks[k - 1].lower() in ("a", "and"):
                 k -= 1
-            value, j = _words_value([w.lower() for w in toks[i:k]]), k
-            if value == 1 and not (j < len(toks) and toks[j].lower() in _UNITS):
+            word_slice = [w.lower() for w in toks[i:k]]
+            value, j = _words_value(word_slice), k
+            if "grand" in word_slice:
+                money = True
+            if value == 1 and not money and not (j < len(toks) and toks[j].lower() in _UNITS):
                 value = None            # "the one who", "one of the students": a pronoun, not a fact
         if value is None:
             i += 1
             continue
         unit = "percent" if pct else ("money" if money else None)
-        while j < len(toks) and toks[j].lower() in _SCALES and toks[j].lower() not in _NUM_WORDS:
+        while j < len(toks) and toks[j].lower() in _SCALES:
             value *= _SCALES[toks[j].lower()]
             if toks[j].lower() == "grand":
                 unit = "money"
@@ -213,12 +216,25 @@ def _carries(fact: dict[str, Any], text: str) -> bool:
 
 
 # ------------------------------------------------------------------------------------------------ audit
-def _srt_cues(srt_path: Path) -> list[tuple[int, str]]:
+def _parse_srt_ts(ts: str) -> float | None:
+    m = re.match(r"^\s*(\d+):(\d{2}):(\d{2})[,.](\d{1,3})\s*$", ts or "")
+    if not m:
+        return None
+    h, mn, s, ms = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4).ljust(3, "0"))
+    return h * 3600.0 + mn * 60.0 + s + ms / 1000.0
+
+
+def _srt_cues(srt_path: Path, *, span_s: tuple[float, float] | None = None) -> list[tuple[int, str]]:
     blocks = re.split(r"\r?\n\s*\r?\n", Path(srt_path).read_text(encoding="utf-8-sig"))
     cues = []
     for b in blocks:
         lines = [ln.strip() for ln in b.strip().splitlines()]
         if len(lines) >= 3 and "-->" in lines[1]:
+            if span_s is not None:
+                parts = lines[1].split("-->", 1)
+                t0, t1 = _parse_srt_ts(parts[0]), _parse_srt_ts(parts[1])
+                if t0 is not None and t1 is not None and (t1 < span_s[0] - 0.5 or t0 > span_s[1] + 0.5):
+                    continue
             text = " ".join(lines[2:])
             text = re.sub(r"^[A-Z][\w .'\-]{0,40}:\s+", "", text)        # "Speaker Name: line"
             cues.append((int(lines[0]) if lines[0].isdigit() else len(cues) + 1, text))
@@ -271,18 +287,33 @@ def audit_project(project: Path, srt_path: Path | None = None) -> dict[str, Any]
     manifest = json.loads((project / "shots_manifest.json").read_text(encoding="utf-8"))
     shots = [s for s in (manifest.get("shots") if isinstance(manifest, dict) else manifest) or [] if isinstance(s, dict)]
     bible_p = project / "story_bible.json"
-    chars = json.loads(bible_p.read_text(encoding="utf-8")).get("characters") or [] if bible_p.is_file() else []
+    bible = json.loads(bible_p.read_text(encoding="utf-8")) if bible_p.is_file() else {}
+    chars = bible.get("characters") or [] if isinstance(bible, dict) else []
+    starts = [float(s["source_start_s"]) for s in shots if isinstance(s.get("source_start_s"), (int, float))]
+    ends = [float(s["source_end_s"]) for s in shots if isinstance(s.get("source_end_s"), (int, float))]
+    excerpt_span = (min(starts), max(ends)) if (starts and ends and max(ends) > min(starts)) else None
+    use_span = False
     if srt_path is None:
-        found = sorted((project / "final").glob("*.srt")) if (project / "final").is_dir() else []
-        srt_path = found[0] if found else None
+        raw_src = str(bible.get("source_srt_path") or "").strip() if isinstance(bible, dict) else ""
+        if raw_src:
+            srt_path = Path(raw_src)
+            use_span = True
+        else:
+            found = sorted((project / "final").glob("*.srt")) if (project / "final").is_dir() else []
+            non_adapted = [p for p in found if not p.name.endswith("_adapted.srt")]
+            srt_path = (non_adapted or found or [None])[0]
     cues, srt_error = None, None
     if srt_path:
         try:
-            cues = _srt_cues(srt_path)
+            cues = _srt_cues(srt_path, span_s=excerpt_span if use_span else None)
         except (OSError, UnicodeDecodeError, ValueError) as e:   # reported, the shot audit still runs
             srt_error = f"{type(e).__name__}: {e}"[:200]
+    else:
+        srt_error = "FileNotFoundError: no source_srt_path in story_bible.json and no final/*.srt found"
     res = audit(shots, chars, cues)
     res["source_srt"] = str(srt_path) if srt_path else None
+    if use_span and excerpt_span is not None:
+        res["source_span_s"] = [round(excerpt_span[0], 3), round(excerpt_span[1], 3)]
     if srt_error:
         res["srt_error"] = srt_error
     return res

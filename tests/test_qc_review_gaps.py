@@ -262,3 +262,39 @@ def test_story_fact_tool_refuses_out_inside_project(tmp_path):
     assert man.read_text(encoding="utf-8") == '{"shots": []}'
     out = tmp_path.parent / f"{tmp_path.name}_facts.json"
     assert tool.main([str(tmp_path), "--out", str(out)]) == 0 and out.is_file()
+    doc = __import__("json").loads(out.read_text(encoding="utf-8"))
+    assert "srt_error" in doc
+    assert tool.main([str(tmp_path), "--out", str(out), "--fail-on-missing-high"]) == 1
+
+
+@pytest.mark.parametrize("expected, heard, reason", [
+    ("Not now.", "Not not now now.", "NEGATION_MISMATCH"),
+    ("1500 dollars.", "1,500 dollars. 1,500 dollars.", None),
+    ("The rate is 1.5 percent.", "The rate is 15 percent.", "NUMBER_MISMATCH"),
+    ("The rate is 1.5 percent.", "The rate is one point five percent.", None),
+    ("It's 2024.", "It's twenty twenty four.", None),
+    ("Back in 2005.", "Back in twenty oh five.", None),
+])
+def test_meaning_guard_r2_medium_repros(expected, heard, reason):
+    res = FilmQCEngine.meaning_guard(expected, heard)
+    if reason is None:
+        assert res["passed"], res
+    else:
+        assert not res["passed"] and any(r.startswith(reason) for r in res["reasons"]), res
+
+
+def test_story_fact_word_grand_and_mixed_digit_scale(tmp_path):
+    r1 = SFA.audit([
+        {"shot_id": "S1", "narration": "They owe twenty four grand."},
+        {"shot_id": "S2", "dialogue": "We have 24000 days.", "audio_mode": "NATIVE_DIALOGUE"},
+    ])
+    money = [f for f in r1["facts"] if f["kind"] == "MONEY"]
+    assert len(money) == 1 and money[0]["value"] == 24000 and money[0]["status"] == "MISSING_CARRIER", r1["facts"]
+
+    r2 = SFA.audit([
+        {"shot_id": "S1", "narration": "They owe $24000."},
+        {"shot_id": "S2", "dialogue": "We owe 24 thousand dollars.", "audio_mode": "NATIVE_DIALOGUE"},
+    ])
+    m2 = [f for f in r2["facts"] if f["kind"] == "MONEY"]
+    assert len(m2) == 1 and m2[0]["status"] == "CARRIED", r2["facts"]
+
