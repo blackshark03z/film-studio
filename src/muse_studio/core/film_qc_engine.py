@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
@@ -2047,6 +2047,53 @@ class FilmQCEngine:
                         "second_start_s": toks[i + n][1], "covers_line": round(covers, 3)}
         return None
 
+    # ----------------- 3F. CUT REVIEW (world_rules.cut_review_v1): REACTION TAIL OF A TURN LINE -----------------
+    REACTION_TAIL_S = 2.0            # picture kept after the speech of a scene-turn line (other lines keep 0.60 s)
+
+    @classmethod
+    def turn_tail_shot_ids(cls, shots: List[Dict[str, Any]], project_dir: Path,
+                           bible: Optional[Dict[str, Any]]) -> Set[str]:
+        """Shots that get `reaction_tail_s`: the last spoken shot of every scene-turn beat; empty unless
+        `world_rules.cut_review_v1` is JSON true. A turn is authored on the beat in beats.json (`scene_turn`) or listed
+        in `scene_turns` of a director pass report that matches the current beats and bible."""
+        rules = (bible or {}).get("world_rules")
+        if not isinstance(rules, dict) or rules.get("cut_review_v1") is not True:
+            return set()
+        from muse_studio.core import director_wiring
+
+        def _load(name: str) -> Any:
+            try:
+                return json.loads((Path(project_dir) / name).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+
+        data = _load("beats.json")
+        beats = data.get("beats") if isinstance(data, dict) else data
+        if not isinstance(beats, list):
+            return set()
+        turns = {str(b.get("beat_id")) for b in beats if isinstance(b, dict) and b.get("beat_id")
+                 and str(b.get("scene_turn")).strip().lower() in ("true", "yes", "1")}
+        if director_wiring.report_matches(Path(project_dir), beats, bible):
+            rows = (_load(director_wiring.REPORT_NAME) or {}).get("scene_turns") or []
+            turns |= {str(r.get("beat_id")) for r in rows if isinstance(r, dict) and r.get("beat_id")}
+        last: Dict[str, str] = {}
+        for s in shots:
+            if str(s.get("beat_id")) in turns and cls.is_spoken_line(s.get("dialogue") or s.get("dialogue_text")):
+                last[str(s.get("beat_id"))] = s.get("shot_id")
+        return set(last.values())
+
+    @classmethod
+    def reaction_tail_out_s(cls, trim_out: float, *, speech_end_s: float, tail_s: float, duration: float,
+                            caps: Tuple[Optional[float], ...], cuts: List[Dict[str, Any]],
+                            pauses: List[Dict[str, Any]]) -> float:
+        """Trim-out of a turn line: `tail_s` after the speech, bounded by what the other gates left clean (`caps`, the
+        next hard cut, words after a pause that the ASR check dropped). Never shorter than ``trim_out``."""
+        limits = [float(duration), float(speech_end_s) + float(tail_s)]
+        limits += [float(c) for c in caps if c is not None]
+        limits += [float(c["t"]) - cls.HARD_CUT_MARGIN_S for c in cuts if float(c["t"]) > trim_out - 0.05]
+        limits += [float(p["end"]) - 0.15 for p in pauses if float(p["start"]) >= float(speech_end_s) - 0.05]
+        return max(trim_out, round(min(limits), 2))
+
     # ----------------- 4. TỔNG HỢP & PHÁN QUYẾT QC 5 CỔNG (VERDICT) -----------------
     @staticmethod
     def is_spoken_line(text: Optional[str]) -> bool:
@@ -2467,6 +2514,7 @@ class FilmQCEngine:
             "trimmed_duration_s": round(max(0.1, trim_out - trim_in), 2),
         }
 
+        face_gate_raw = face_gate_res   # the un-windowed result: the reaction tail re-judges a longer window from it
         if face_gate_res is not None:
             if face_gate_res.get("characters"):
                 # only the kept window [trim_in, trim_out) is judged: a drift that starts at/after trim_out is a trim hint,
@@ -2500,6 +2548,35 @@ class FilmQCEngine:
                     trim_out = min(trim_out, suggested)
                     metrics["trim_window"]["trim_out_s"] = round(trim_out, 2)
                     metrics["trim_window"]["trimmed_duration_s"] = round(max(0.1, trim_out - trim_in), 2)
+
+        # cut_review_v1 (C06): a turn line keeps the listener's reaction. Only a shot marked from
+        # `turn_tail_shot_ids` carries `reaction_tail_s`; the longer window never changes a verdict.
+        tail_s = shot_spec.get("reaction_tail_s")
+        if (tail_s and has_dialogue and speech_end_s is not None and staging_kind != "source_action" and not defects
+                and "hard_cuts_error" not in metrics):
+            out_s = cls.reaction_tail_out_s(
+                trim_out, speech_end_s=speech_end_s, tail_s=float(tail_s), duration=duration,
+                caps=(defensive_trim_out_s, repeat_cap_out_s, metrics.get("face_identity_suggested_trim_out_s")),
+                cuts=(metrics.get("hard_cuts") or {}).get("cuts") or [],
+                pauses=(metrics.get("dialogue_qc") or {}).get("pauses") or [])
+            if out_s > trim_out and (face_gate_raw or {}).get("characters"):
+                # same face verdict and no drift inside the longer window, else the shorter window stays
+                try:
+                    from studio_face import face_identity as _fid
+                    judged = _fid.rejudge(face_gate_raw, needed_s=out_s, from_s=float(trim_in))
+                    hint = judged.get("suggested_trim_out_s")
+                    if judged.get("status") != face_gate_res.get("status") or (hint is not None and float(hint) < out_s):
+                        out_s = trim_out
+                    else:
+                        face_gate_res = metrics["face_identity"] = judged
+                except Exception as fe:   # recorded, the judged window is kept
+                    metrics["reaction_tail_error"] = f"{type(fe).__name__}: {fe}"[:200]
+                    out_s = trim_out
+            if out_s > trim_out:
+                metrics["reaction_tail"] = {"base_trim_out_s": round(trim_out, 2), "trim_out_s": out_s}
+                trim_out = out_s
+                metrics["trim_window"]["trim_out_s"] = round(trim_out, 2)
+                metrics["trim_window"]["trimmed_duration_s"] = round(max(0.1, trim_out - trim_in), 2)
 
         # Gate 3E: wardrobe drift (torso colour under the tracked face changes inside the kept window). Colour is a coarse
         # signal, so a hit is a REVIEW warning for the agent's eyes (never a defect, never an automatic trim).

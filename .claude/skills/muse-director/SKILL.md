@@ -134,6 +134,9 @@ Prefix every command with `python -m muse_studio.`. Full flag notes: `references
   each speaker keeps one camera side and one background across their shots; everyone present in the scene is
   visible in each wide; a character changes place only through a shot that shows the move. A miss is RESTAGE at
   stage 3 (marks / a wide or two-shot for the move, `blocking.lint`), not another send of the same shot.
+  - [ ] C10: every pair of adjacent kept takes in the row shares the eyeline side and the background; a jump across
+    one cut is a miss even when each take passed alone.
+  - [ ] C11: each scene is reviewed as its row **before** the master is assembled, never take by take only.
 - **6–8:** check speaker voice, key words and numbers by ear (ASR WER can pass with a wrong flight number), loudness,
   subtitles on the speaking shot. Creative review with `film-creative-review` before the Owner sees the master.
 

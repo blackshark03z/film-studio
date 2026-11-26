@@ -1302,7 +1302,7 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
 def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
     stats = {} if stats is None else stats
     pdir = Path(args.project_dir)
-    manifest, _ = _load_manifest_and_bible(pdir)
+    manifest, bible = _load_manifest_and_bible(pdir)
     cand_map = _discover_all_clip_candidates(pdir, manifest, prefer_canonical=True)
 
     canonical_dir = pdir / "verified_clips"
@@ -1337,6 +1337,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
         psid: dict(prec["pin"]) for psid, prec in (prev_audit.get("per_shot_qc") or {}).items()
         if isinstance(prec, dict) and prec.get("selected_by") == "promote-take" and isinstance(prec.get("pin"), dict)}
     shots_with_cands: List[Tuple[Dict[str, Any], List[Path], Optional[Path], float, str]] = []
+    turn_tails = FilmQCEngine.turn_tail_shot_ids(shots, pdir, bible)   # cut_review_v1; empty when off
     for shot in shots:
         sid = shot["shot_id"]
         if scope is not None and sid not in scope:
@@ -1372,7 +1373,10 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
         if eligible:
             strip_p = (strips_dir / f"{sid}_strip.jpg") if args.strips else None
             min_dur = FilmQCEngine.min_duration_for_shot(shot)
-            shots_with_cands.append((_with_face_gate(shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts), eligible, strip_p, min_dur, render_fp))
+            qc_shot = _with_face_gate(shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts)
+            if sid in turn_tails:   # part of the QC cache key, so switching the flag re-evaluates the take
+                qc_shot = {**qc_shot, "reaction_tail_s": FilmQCEngine.REACTION_TAIL_S}
+            shots_with_cands.append((qc_shot, eligible, strip_p, min_dur, render_fp))
 
     # Incremental audit: a candidate's `evaluate_generated_clip` result is reused from the cache while its key (engine
     # version, clip SHA-256, shot record, render fingerprint, min duration) is unchanged, and byte-identical candidates
