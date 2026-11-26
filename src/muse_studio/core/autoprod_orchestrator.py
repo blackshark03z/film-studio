@@ -24,7 +24,7 @@ try:
     from .account_manager import AccountManager
     from .batch_packager import BatchPackager, ShotItem, compute_sha256
     from .data_dir import require_test_owned
-    from .design_check import render_fingerprint
+    from .design_check import render_fingerprint, resolve_paths
     from .film_ledger_lock import film_ledger_lock
     from .film_qc_engine import FilmQCEngine
     from .headless_muse_client import BlockedException, HeadlessMuseClient
@@ -39,7 +39,7 @@ except ImportError:
     from core.account_manager import AccountManager
     from core.batch_packager import BatchPackager, ShotItem, compute_sha256
     from core.data_dir import require_test_owned
-    from core.design_check import render_fingerprint
+    from core.design_check import render_fingerprint, resolve_paths
     from core.film_ledger_lock import film_ledger_lock
     from core.film_qc_engine import FilmQCEngine
     from core.headless_muse_client import BlockedException, HeadlessMuseClient
@@ -100,18 +100,56 @@ def _clip_currently_excluded(raw: Any, qc_rec: Any = None) -> bool:
     return BatchPackager.clip_currently_excluded(Path(raw), qc_rec)
 
 
+STALE_DESIGN = "STALE_DESIGN"          # the audit's recorded fingerprint differs from the shot's current design
+NO_FINGERPRINT = "NO_FINGERPRINT"      # the audit recorded no fingerprint for the shot (legacy / dropped): unproven
+
+
+def _cwd_view_counts(film: Path, shot: Dict[str, Any]) -> bool:
+    """A manifest's relative image path belongs to the film folder. Read from the caller's cwd it counts only when it
+    names a file inside that folder, or no file at all (an audit that never saw the image): a same-named file elsewhere
+    must not stand in for the film's image. Lexical comparison, so junctions inside the film folder are not followed."""
+    root = Path(os.path.abspath(film))
+    return all(Path(os.path.abspath(raw)).is_relative_to(root)
+               for raw in [shot.get("first_frame_path"), *(shot.get("extra_refs") or [])]
+               if isinstance(raw, str) and raw and not Path(raw).is_absolute() and Path(raw).is_file())
+
+
+def stale_audit_shots(audit: Dict[str, Any], shots: Dict[str, Any], simulate: Optional[bool] = False,
+                      film: Optional[Path] = None) -> Dict[str, str]:
+    """Shots whose verified clip in `audit` (a qc_audit_report) was NOT proven for the CURRENT manifest shot.
+
+    One definition shared by the render checkpoint and `assemble`. Every manifest shot has a computable fingerprint, so
+    a verified clip is reusable only when its recorded fingerprint matches the current shot; a missing fingerprint
+    (e.g. dropped by an older qc-audit) is stale too. `simulate=None` accepts either simulate flavour (assemble does
+    not know how the audit was produced). With `film`, relative image paths are read against that folder (lane batches
+    record film-resolved hashes whatever the caller's working directory is); the unresolved view is accepted only under
+    `_cwd_view_counts`. Returns {shot_id: STALE_DESIGN | NO_FINGERPRINT}."""
+    fingerprints = audit.get("render_fingerprints") or {}
+    out: Dict[str, str] = {}
+    for sid in sorted(set(fingerprints) | set(audit.get("passed_clips") or {})):
+        if sid not in shots:
+            continue
+        if film is None:
+            versions = [shots[sid]]
+        else:
+            versions = [resolve_paths(film, shots[sid])]
+            if _cwd_view_counts(film, shots[sid]):
+                versions.append(shots[sid])
+        current = {_render_fingerprint(v, s) for v in versions
+                   for s in ((False, True) if simulate is None else (simulate,))}
+        recorded = fingerprints.get(sid)
+        if recorded not in current:
+            out[sid] = NO_FINGERPRINT if not recorded else STALE_DESIGN
+    return out
+
+
 def _load_render_checkpoint(audit_path: Path, shots: Dict[str, Any], simulate: bool):
     if not audit_path.exists():
         return {}, {}, {}
 
     previous = json.loads(audit_path.read_text(encoding="utf-8"))
     fingerprints = previous.get("render_fingerprints") or {}
-    # Every manifest shot has a computable fingerprint, so a verified clip is reusable only when its recorded
-    # fingerprint matches the current shot. A missing fingerprint (e.g. dropped by an older qc-audit) is stale.
-    stale = {
-        sid for sid in set(fingerprints) | set(previous.get("passed_clips") or {})
-        if sid in shots and fingerprints.get(sid) != _render_fingerprint(shots[sid], simulate)
-    }
+    stale = set(stale_audit_shots(previous, shots, simulate))
     qc_recs = previous.get("per_shot_qc") or {}
     passed = {
         sid: path for sid, path in (previous.get("passed_clips") or {}).items()

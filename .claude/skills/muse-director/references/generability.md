@@ -23,6 +23,13 @@ not a waiver, and extra sends do not cure a structural difficulty.
 Also scan the opening state (the keyframe pose) and holds: a still hand resting on a prop the shot pins is already
 a RED constraint.
 
+Compile help (every compile, no flag): two or more dependent contact verbs in one `action_summary` (kick, shove,
+swat, grab, throw, …; agy B418 "swats the phone away and shoves the student back") give the coverage warning
+`MULTI_DEPENDENT_ACTION`: split into one shot per action, or restage so the effect follows a visible cause. A beat's
+`generability` (dict with `level` or a level string) is copied into the manifest shot as `generability`
+(`source: "beat"`); a GREEN beat that the lint flags becomes AMBER (`source: "beat+compiler-lint"`). The compiler
+never lowers a rating, and `preprod` rating overwrites it later.
+
 ## Send caps (caps, not permission to spend)
 
 | Level | Cap | Condition |

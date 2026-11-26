@@ -173,6 +173,16 @@ Beat `gaze` is performance direction for the prompt (where the eyes point: down,
 locked by the character's `axis_gaze`. Preflight checks only the screen side (`screen-left` / `screen-right`), so a `gaze`
 that names no side never raises `AXIS_JUMP_180` / `SCENE_AXIS_VIOLATION`; one that names the other side is a real flip (HARD).
 
+Causal state (`world_rules.causal_state_v1: true`, default off; design `docs/muse/CAUSAL_STATE_DESIGN.md`): a
+`props_ledger` beat entry is the state at the END of the beat. The compiler carries `state_in` (= the previous shot's
+`state_out`) and `state_out` per shot. The keyframe gets only `state_in` (`kf_context`); the video prompt says what the
+action changes. Optional beat fields `state_in` / `state_out` (dict `PROP_*` / `CHAR_*` id → text) override the carried
+state (`STATE_IN_OVERRIDE` when they differ). A shot that changes a state, or whose action has a contact verb, needs an
+`opening_state`, otherwise the compile warns `CAUSAL_NO_OPENING_STATE`. Turning the flag on re-keys every still.
+Treatment (`world_rules.treatment_v1: true`, default off): `<P>/treatment.md` with a locked-off restraint rule makes
+every `post_camera_motion` static (`TREATMENT_POST_LOCKED` when a beat asks for a move), and its climax beats
+(`climax_beats`, a `CLIMAX` scene or the emotional-curve line) set `is_climax_closeup` instead of the line-length rule.
+
 ## Report format (to the Owner, in Vietnamese)
 
 Stage reached · commands run (simulate or live) · PASS/FAIL counts with report paths · what needs Owner review

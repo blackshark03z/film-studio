@@ -5,8 +5,11 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from muse_studio.core import preprod as pp
 from muse_studio.core import preprod_review as rv
+from muse_studio.core.screenplay_compiler import ScreenplayCompiler
 from muse_studio.tests.test_preprod_fast import _bible, _good_beats, _write
 
 
@@ -256,3 +259,132 @@ def test_finish_report_records_args_for_review(tmp_path):
     P = _finished(tmp_path)
     rep = _load(P, "preprod_report.json")
     assert rep["finish_args"]["audio_mode"] in ("native_drama", "hybrid_narrated")
+
+
+# ------------------------------------------------------------------------------------------------ farmer s2 defects
+def _unrate(P):
+    man = _load(P, "shots_manifest.json")
+    for s in man["shots"]:
+        s.pop("generability", None)
+    man.pop("generability_summary", None)
+    (P / "shots_manifest.json").write_text(json.dumps(man), encoding="utf-8")
+    beats = _load(P, "beats.json")
+    for b in beats:
+        b.pop("generability", None)
+    (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    return man
+
+
+def test_unrated_manifest_is_reviewed_without_a_crash_and_blocks(tmp_path):
+    P = _finished(tmp_path)
+    man = _unrate(P)
+    code, rep = rv.review_gate(P, code_only=True)
+    assert code == rv.EXIT_REVIEW_OPEN and rep["keyframes_blocked"]
+    assert rep["summary"]["hard_by_class"]["RATING_MISSING"] == len(man["shots"])
+    assert rep["levels_final"]["UNRATED"] == len(man["shots"])
+    rv.review_prepare(P)   # the chapter view shows "?" for an unrated shot
+    view = next(rv.review_dir(P).glob("*_view.md")).read_text(encoding="utf-8")
+    assert ":?" in view
+
+
+def test_a_beat_rating_covers_a_shot_without_its_own():
+    beats = [_beat_mini("B01", generability="GREEN"), _beat_mini("B02", generability={"level": "RED"}),
+             _beat_mini("B03")]
+    shots = [{"shot_id": f"S{n}", "beat_id": f"B0{n}", "location": "LOC_1", "compiled_prompt": "a ring"}
+             for n in (1, 2, 3)]
+    found = rv.code_checks(beats, _bible_mini(), {"shots": shots})
+    assert [(f["class"], f["shot_id"]) for f in found if f["class"] in ("RED_SHOT_OPEN", "RATING_MISSING")] == [
+        ("RED_SHOT_OPEN", "S2"), ("RATING_MISSING", "S3")]
+
+
+def test_look_drift_is_a_warning_only_on_a_face_free_insert_that_keeps_the_rest_of_the_look():
+    look = "lean old farmer, grey hair, sun-browned skin, blue work shirt"
+    stripped = ScreenplayCompiler.strip_face_traits(look)
+    assert stripped != look and "blue work shirt" in stripped
+    bible = _bible_mini()
+    bible["characters"][0]["look_verbatim"] = look
+    insert = {"framing": "Macro Insert", "lead_face_required": False}
+    beats = [_beat_mini("B01", **insert), _beat_mini("B02"), _beat_mini("B03", **insert)]
+    prompts = {"B01": f"a ring. {stripped}.", "B02": f"a ring. {stripped}.", "B03": "a ring. two hands."}
+    shots = [{"shot_id": f"S_{bid}", "beat_id": bid, "location": "LOC_1", "primary_character_id": "CHAR_A",
+              "compiled_prompt": text, "generability": {"level": "GREEN"}} for bid, text in prompts.items()]
+    found = [f for f in rv.code_checks(beats, bible, {"shots": shots}) if f["class"] == "LOOK_TOKEN_DRIFT"]
+    assert [(f["beat_id"], f["severity"]) for f in found] == [("B01", "WARN"), ("B02", "HARD"), ("B03", "HARD")]
+
+
+def test_an_article_led_name_is_matched_as_a_phrase_not_by_the_article():
+    bible = _bible_mini()
+    bible["characters"] += [{"id": "CHAR_DOG", "name": "the farm dog"}, {"id": "CHAR_BOY", "name": "a stable boy"},
+                            {"id": "CHAR_AN", "name": "An Nguyen"}]
+    names = rv._first_names(bible)
+    assert names["CHAR_DOG"][0] == "farm dog" and names["CHAR_BOY"][0] == "stable boy"
+    assert "CHAR_AN" not in names   # a two-letter first name is skipped, as before; never the surname
+
+    def unlisted(text):
+        found = rv.code_checks([_beat_mini("B01", opening_state=text)], bible)
+        return [f["finding"] for f in found if f["class"] == "OPENING_STATE_UNLISTED_CHAR"]
+
+    assert unlisted("The ropes are slack; a towel lies on the floor.") == []
+    assert len(unlisted("The Farm Dog sleeps by the door.")) == 1
+
+
+def test_keyframes_block_follows_the_last_report(tmp_path):
+    assert rv.keyframes_block(tmp_path) == ""   # never reviewed
+    report = tmp_path / rv.REPORT_FILE
+    report.write_text(json.dumps({"keyframes_blocked": True, "summary": {"hard_open": 2}}), encoding="utf-8")
+    assert "2 open HARD" in rv.keyframes_block(tmp_path)
+    report.write_text(json.dumps({"keyframes_blocked": False}), encoding="utf-8")
+    assert rv.keyframes_block(tmp_path) == ""
+    for broken in ("{", "[]"):
+        report.write_text(broken, encoding="utf-8")
+        assert "cannot be read" in rv.keyframes_block(tmp_path)
+
+
+def test_a_warning_that_turns_hard_in_the_fix_round_stays_open(tmp_path, monkeypatch):
+    P = _finished(tmp_path)
+    severities = iter(["WARN", "HARD"])   # first pass, then after the fix round
+    monkeypatch.setattr(rv, "code_checks",
+                        lambda *a: [rv._finding("LOOK_TOKEN_DRIFT", next(severities), "B001", "drift", "S1")])
+    code, rep = rv.review_gate(P, code_only=True)
+    assert code == rv.EXIT_REVIEW_OPEN and rep["summary"]["hard_open"] == 1
+
+
+def test_a_code_only_rerun_cannot_close_an_open_lens_finding(tmp_path):
+    P = _finished(tmp_path)
+    rv.review_prepare(P)
+    first = _load(P, "beats.json")[0]
+    answer = {("story_flow", first["chapter_id"]): [
+        {"beat_id": first["beat_id"], "severity": "HARD", "class": "JUMP", "finding": "cannot follow", "patch": None}]}
+    _write_lens_answers(P, answer)
+    assert rv.review_gate(P)[0] == rv.EXIT_REVIEW_OPEN
+    for _ in range(2):
+        code, rep = rv.review_gate(P, code_only=True)
+        assert code == rv.EXIT_REVIEW_OPEN and rep["summary"]["hard_open"] == 1 and rv.keyframes_block(P)
+    state = _write_lens_answers(P)
+    next(Path(t["answer"]) for t in state["lens_tasks"]).unlink()   # an early stop, then code-only again
+    assert rv.review_gate(P)[0] == rv.EXIT_REVIEW_WAITING
+    assert rv.review_gate(P, code_only=True)[0] == rv.EXIT_REVIEW_OPEN
+    _write_lens_answers(P)   # the full review with the finding gone closes it
+    assert rv.review_gate(P)[0] == 0 and not rv.keyframes_block(P)
+    assert rv.review_gate(P, code_only=True)[0] == 0
+
+
+@pytest.mark.parametrize("broken", ["{", "[]", '{"findings": [1]}'])
+def test_a_code_only_rerun_cannot_lift_the_block_of_an_unreadable_report(tmp_path, broken):
+    P = _finished(tmp_path)
+    (P / rv.REPORT_FILE).write_text(broken, encoding="utf-8")
+    for _ in range(2):
+        code, rep = rv.review_gate(P, code_only=True)
+        assert code == rv.EXIT_REVIEW_OPEN and rv.keyframes_block(P)
+        assert [f["class"] for f in rv.hard_open(rep["findings"])] == ["PRIOR_REVIEW_UNREADABLE"]
+    rv.review_prepare(P)
+    _write_lens_answers(P)
+    assert rv.review_gate(P)[0] == 0 and not rv.keyframes_block(P)
+
+
+def test_a_rerun_that_stops_early_does_not_lift_an_earlier_block(tmp_path):
+    P = _finished(tmp_path)
+    _unrate(P)
+    assert rv.review_gate(P, code_only=True)[0] == rv.EXIT_REVIEW_OPEN
+    code, rep = rv.review_gate(P)   # full review: lens answers are missing
+    assert code == rv.EXIT_REVIEW_WAITING and rep["keyframes_blocked"] and rv.keyframes_block(P)

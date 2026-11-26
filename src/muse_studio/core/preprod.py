@@ -699,6 +699,81 @@ def shot_budget_line(b: Optional[Dict[str, Any]]) -> str:
             f"plan {b['shots_min']}-{b['shots_max']} shots{planned}{note}")
 
 
+# Runtime from KEPT windows (WHOLE_PIPELINE_REVIEW finding 7). The master holds what film_qc_engine keeps of each take,
+# not the clip. This mirrors its trim windows: a source action keeps the whole clip (a `short_use` one its authored hold);
+# a spoken shot keeps lead (0.25 s) + the line (words / SPEECH_WORDS_PER_S) + the hold after it (0.60 s), and with
+# `pre_action_s` the window opens at the clip start, so the speech start and the business before the line count too;
+# floored at 1.5 s and capped at the clip. Any other shot keeps its authored `target_trim_duration_s` (else 3.5 s for a
+# clip <= 5.5 s, 7.5 s for a longer one). Calibrated on two finished films (25 spoken shots: 121 s estimated vs 122 s kept).
+KEPT_LEAD_S = 0.25
+KEPT_HOLD_S = 0.60
+KEPT_MIN_S = 1.5
+KEPT_TOLERANCE = 0.10
+
+
+def kept_seconds(shot: Dict[str, Any]) -> float:
+    """Expected seconds one shot (a manifest shot or a beat) contributes to the master."""
+    try:
+        clip = float(shot.get("duration_s") or 10.0)
+    except (TypeError, ValueError):
+        clip = 10.0
+    try:
+        trim = float(shot.get("target_trim_duration_s") or 0)
+    except (TypeError, ValueError):
+        trim = 0.0
+    staging = shot.get("staging") or shot.get("staging_plan")   # compiled shot / beat
+    if isinstance(staging, dict) and staging.get("kind") == "source_action":
+        return round(trim if shot.get("short_use") and trim > 0 and clip > trim + 0.5 else clip, 2)
+    line = shot.get("dialogue")
+    if isinstance(line, str) and _words(line):
+        speech = _words(line) / dialogue_budget.SPEECH_WORDS_PER_S
+        pre = shot.get("pre_action_s")
+        lead = KEPT_LEAD_S
+        if isinstance(pre, (int, float)) and not isinstance(pre, bool) and pre > 0:
+            lead = dialogue_budget.SPEECH_START_S + pre
+        return round(min(clip, max(KEPT_MIN_S, lead + speech + KEPT_HOLD_S)), 2)
+    return round(min(clip, trim) if trim > 0 else min(clip, 3.5 if clip <= 5.5 else 7.5), 2)
+
+
+def kept_runtime_estimate(shots: List[Dict[str, Any]], target_s: Optional[float] = None,
+                          chapter_budgets: Optional[Dict[str, float]] = None,
+                          tolerance: float = KEPT_TOLERANCE) -> Dict[str, Any]:
+    """Read-only runtime plan of `shots` by expected kept seconds, per scene (chapter). With `target_s`, `warning` names
+    the miss when the estimate is off by more than `tolerance`; with `chapter_budgets` ({chapter_id: seconds}) every
+    scene row carries its budget and `delta_pct`. The clip-length plan (`clip_s`) is returned beside it for contrast."""
+    scenes: Dict[str, Dict[str, Any]] = {}
+    for sh in shots:
+        row = scenes.setdefault(str(sh.get("chapter_id") or "-"), {"scene": str(sh.get("chapter_id") or "-"),
+                                                                    "shots": 0, "kept_s": 0.0, "clip_s": 0.0})
+        row["shots"] += 1
+        row["kept_s"] += kept_seconds(sh)
+        try:
+            row["clip_s"] += float(sh.get("duration_s") or 10.0)
+        except (TypeError, ValueError):
+            row["clip_s"] += 10.0
+    rows = list(scenes.values())
+    for row in rows:
+        row["kept_s"], row["clip_s"] = round(row["kept_s"], 1), round(row["clip_s"], 1)
+        budget = (chapter_budgets or {}).get(row["scene"])
+        if budget:
+            row["budget_s"] = round(float(budget), 1)
+            row["delta_pct"] = round(100.0 * (row["kept_s"] - budget) / budget, 1)
+    kept = round(sum(r["kept_s"] for r in rows), 1)
+    out: Dict[str, Any] = {"estimate_s": kept, "clip_s": round(sum(r["clip_s"] for r in rows), 1), "shots": len(shots),
+                           "target_s": None, "delta_pct": None, "warning": "", "per_scene": rows}
+    if target_s and target_s > 0:
+        out["target_s"] = round(float(target_s), 1)
+        out["delta_pct"] = round(100.0 * (kept - target_s) / target_s, 1)
+        if abs(kept - target_s) > tolerance * target_s:
+            worst = sorted((r for r in rows if "delta_pct" in r), key=lambda r: -abs(r["delta_pct"]))[:3]
+            where = "; ".join(f"{r['scene']} {r['kept_s']:.0f}s vs {r['budget_s']:.0f}s ({r['delta_pct']:+.0f}%)"
+                              for r in worst)
+            out["warning"] = (f"RUNTIME_MISS: expected kept runtime {kept:.0f} s vs target {target_s:.0f} s "
+                              f"({out['delta_pct']:+.0f}%; clip length alone would say {out['clip_s']:.0f} s)"
+                              + (f"; largest scene gaps: {where}" if where else ""))
+    return out
+
+
 def seg_est_s(seg: Dict[str, Any]) -> float:
     """Screen-time estimate for one segment: speech capacity 2.4 words/s, at least 1.2 s per text segment."""
     if seg.get("kind") != "text":
@@ -1565,6 +1640,12 @@ def rate_shot(shot: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Any]:
     return {"level": level, "reasons": reasons, "takes": takes, "rated_by": "preprod-rules/1"}
 
 
+def rating_level(raw: Any) -> str:
+    """The level of a generability value (a bare string or {"level": ...}); "" when missing or not a known level."""
+    level = str((raw.get("level") if isinstance(raw, dict) else raw) or "").strip().upper()
+    return level if level in LEVEL_RANK else ""
+
+
 def rate_manifest(manifest: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return {s["shot_id"]: rate_shot(s, bible) for s in manifest.get("shots", [])}
 
@@ -1918,6 +1999,13 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         manifest_path.write_text(text, encoding="utf-8")
     _write_review_md(project_dir / "generability_review.md", manifest, ratings, {b["beat_id"]: b for b in work})
 
+    # Finding 7: plan the runtime from what the cut will KEEP of each shot (not the clip length); warn when it misses.
+    budgets = {c["chapter_id"]: c["budget_s"] for c in man.get("chapters") or [] if c.get("budget_s")}
+    target_s = float(man["target_minutes"]) * 60.0 if man.get("target_minutes") else None
+    report["runtime_plan"] = kept_runtime_estimate(manifest["shots"], target_s, budgets)
+    if report["runtime_plan"]["warning"]:
+        report.setdefault("warnings", []).append(report["runtime_plan"]["warning"])
+
     chars_in_beats = {c for b in beats for c in b.get("characters_present") or []}
     report.update({
         "counts": {
@@ -1962,7 +2050,8 @@ def _previously_merged(project_dir: Path) -> bool:
 def _count_levels(ratings: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
     out = {k: 0 for k in ("GREEN", "AMBER", "UNKNOWN", "RED")}
     for r in ratings.values():
-        out[r["level"]] += 1
+        level = rating_level(r) or "UNRATED"   # a shot with no rating is counted, never a crash
+        out[level] = out.get(level, 0) + 1
     return out
 
 

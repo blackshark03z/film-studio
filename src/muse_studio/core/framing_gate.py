@@ -125,6 +125,34 @@ def _display_name(lead: str, chars: Sequence[Mapping[str, Any]]) -> str:
     return lead.replace("CHAR_", "").replace("_", " ").title()
 
 
+def _lead_back(text: str, lead: str, present: Sequence[str], chars: Sequence[Mapping[str, Any]]) -> bool:
+    subjects = {str(c.get("id")): _names(str(c.get("id")), chars) for c in chars if c.get("id")}
+    subjects.setdefault(lead, _names(lead, chars))
+    for clause in re.split(r"[.;\n]|\b(?:while|but|and)\b", text, flags=re.I):
+        for back in _BACK_RE.finditer(clause):
+            named = [(m.start(), cid) for cid, names in subjects.items() for name in names
+                     for m in re.finditer(r"\b" + re.escape(name) + r"\b", clause[:back.start()], re.I)]
+            if named:
+                local = [n for n in named if n[0] > clause[:back.start()].rfind(",")]
+                named = local or named
+                # A possessive pronoun refers to the clause's subject, not the object it faces/watches.
+                subject = min(named)[1] if back.group(0).lower().startswith("with ") else max(named)[1]
+                if subject == lead:
+                    return True
+                continue
+            following = clause[back.end():].lstrip(" ,:")
+            named_after = [cid for cid, names in subjects.items() for name in names
+                           if re.match(re.escape(name) + r"\b", following, re.I)]
+            if named_after:
+                if lead in named_after:
+                    return True
+            elif list(present) == [lead] and not any(
+                    re.search(r"\b" + re.escape(name) + r"\b", text, re.I)
+                    for cid, names in subjects.items() if cid != lead for name in names):
+                return True
+    return False
+
+
 def _secondary_re(names: Sequence[str]) -> re.Pattern:
     n = "(?:" + "|".join(re.escape(x) for x in names) + ")"
     return re.compile(
@@ -255,7 +283,7 @@ def assess(item: Mapping[str, Any], lead: Optional[str], chars: Sequence[Mapping
         risk.append((C_WIDE, f"framing '{framing}' puts the lead's face under the gate's size threshold", {}))
     if not restaged:
         face_text = f"{opening} {action}"
-        if _BACK_RE.search(face_text):
+        if any(_lead_back(text, lead, present, chars) for text in (opening, action)):
             risk.append((C_BACK, "the lead's back is to the camera", {"camera_angle": _FRONT_34.format(name=name)}))
         if kf_staging.face_away_phrase(opening) or _HEAD_LOW_RE.search(face_text) or kf_staging.face_away_phrase(action):
             risk.append((C_FACE_DOWN, "the lead's head/eyes are down", {"camera_angle": _LOW_34.format(name=name)}))
