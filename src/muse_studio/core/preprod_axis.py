@@ -64,9 +64,53 @@ def pair_placement(a: Dict[str, Any], b: Dict[str, Any]) -> tuple:
     return a, b
 
 
+def _both_human(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    from studio_face.characters import character_kind
+    return character_kind(a) == "human" and character_kind(b) == "human"
+
+
 def pair_faces_away(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
-    """True when the screen-left character looks screen-left or the screen-right one looks screen-right."""
+    """True when the screen-left character looks screen-left or the screen-right one looks screen-right.
+
+    Only a human-human pair can face away: an animal or an extra has no eyeline to keep, so such a pair is never flagged."""
+    if not _both_human(left, right):
+        return False
     return side_of(left.get("axis_gaze")) == "screen-left" or side_of(right.get("axis_gaze")) == "screen-right"
+
+
+# ------------------------------------------------------------------------------------------------ per-scene axis
+SCENE_AXIS_FLAG = "scene_axis_v1"
+
+
+def scene_axis_enabled(bible: Any) -> bool:
+    """True only for the JSON boolean ``true`` at ``world_rules.scene_axis_v1`` (absent, "true" or 1 = OFF)."""
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    return isinstance(rules, dict) and rules.get(SCENE_AXIS_FLAG) is True
+
+
+def scene_char(char: Dict[str, Any], mark: Any) -> Dict[str, Any]:
+    """The character with its axis_gaze taken from a scene blocking mark ({"side": "left"|"right", ...}): a character
+    standing screen-right faces a partner by looking screen-left. A missing or invalid mark keeps the bible axis_gaze."""
+    side = str(mark.get("side") or "").lower().replace("screen-", "") if isinstance(mark, dict) else ""
+    if side not in ("left", "right"):
+        return char
+    out = dict(char)
+    out["axis_gaze"] = f"looking {opposite('screen-' + side)}"
+    return out
+
+
+def scene_pair_faces_away(a: Dict[str, Any], b: Dict[str, Any], marks: Optional[Dict[str, Any]] = None) -> tuple:
+    """(left, right, faces_away) for the pair in one scene. ``marks`` = the scene's blocking marks by character id
+    (`blocking.resolve(bible, beats)[i]["marks"]`). The side each one stands on comes from its mark instead of the
+    film-wide axis_gaze; two marks on the same side cannot face each other and so fail like two equal gazes. Unless BOTH
+    characters have a valid mark the film-wide axis_gaze is used for the pair (never one of each)."""
+    marks = marks or {}
+    ma, mb = marks.get(str(a.get("id"))), marks.get(str(b.get("id")))
+    a2, b2 = scene_char(a, ma), scene_char(b, mb)
+    if a2 is a or b2 is b:
+        a2, b2 = a, b
+    left, right = pair_placement(a2, b2)
+    return left, right, pair_faces_away(left, right)
 
 
 # ------------------------------------------------------------------------------------------------ the table

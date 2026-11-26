@@ -11,9 +11,28 @@ TITLE_WORDS = {"pastor", "judge", "mrs", "mr", "ms", "dr", "the", "farm"}
 ANIMAL_WORDS = {"dog", "puppy", "cat", "kitten", "horse", "cow", "pig", "goat", "sheep", "bird", "chicken", "animal"}
 
 
+KINDS = ("human", "animal", "extra")
+
+
+def explicit_kind(char: dict[str, Any]) -> str | None:
+    """The bible's own ``kind`` (human / animal / extra, case-insensitive), else None (absent or unknown value)."""
+    raw = char.get("kind") if isinstance(char, dict) else None
+    kind = raw.strip().lower() if isinstance(raw, str) else ""
+    return kind if kind in KINDS else None
+
+
 def is_animal(char: dict[str, Any]) -> bool:
+    """An explicit ``kind`` wins; without one the id / name words decide (the historical rule)."""
+    kind = explicit_kind(char)
+    if kind is not None:
+        return kind == "animal"
     words = set(re.findall(r"[a-z]+", f"{char.get('id', '')} {char.get('name', '')}".lower()))
     return bool(words & ANIMAL_WORDS)
+
+
+def character_kind(char: dict[str, Any]) -> str:
+    """``human`` / ``animal`` / ``extra``: the bible ``kind`` when set, else ``animal`` from ``is_animal``, else ``human``."""
+    return explicit_kind(char) or ("animal" if is_animal(char) else "human")
 
 
 def lead_character(shots: list[dict[str, Any]], chars: list[dict[str, Any]], *, manifest: Any = None,
