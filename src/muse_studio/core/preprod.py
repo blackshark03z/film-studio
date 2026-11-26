@@ -2260,8 +2260,9 @@ def stage_units(project_dir: Path, kind: str) -> List[Dict[str, Any]]:
     elif kind == "condense":
         for ch in man["chapters"]:
             cid = ch["chapter_id"]
-            units.append({"name": cid, "tasks": [{"task": str(pdir / "tasks" / f"condense_{cid}_task.md"),
-                                                  "answer": str(pdir / "answers" / f"condense_{cid}.json")}]})
+            units.append({"name": cid, "tasks": [{
+                "task": str(resolve_preprod_path(project_dir, pdir / "tasks" / f"condense_{cid}_task.md")),
+                "answer": str(resolve_preprod_path(project_dir, pdir / "answers" / f"condense_{cid}.json"))}]})
     elif kind == "review":
         st_path = pdir / "review" / "review_state.json"
         if not st_path.is_file():

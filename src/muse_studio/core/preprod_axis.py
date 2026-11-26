@@ -233,7 +233,7 @@ def rebase_task_text(project_dir: Path, text: str) -> str:
 
 def rebase_task_brief(project_dir: Path, task_path: Path) -> bool:
     """Rewrite any source-project ``.../preprod/...`` paths inside ``task_path`` in place. Returns True if changed."""
-    p = Path(task_path)
+    p = resolve_preprod_path(project_dir, task_path)
     if not p.is_file():
         return False
     old = p.read_text(encoding="utf-8")

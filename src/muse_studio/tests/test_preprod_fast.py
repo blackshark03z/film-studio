@@ -558,3 +558,23 @@ def test_preprod_finish_and_helpers_work_on_copied_project_without_touching_sour
         pp.resolve_preprod_path(linked, str(link_pdir / "answers" / "bible.json"))
     with pytest.raises(ValueError, match="escapes|outside"):
         pp.resolve_preprod_path(linked, "preprod/answers/bible.json")
+
+    # Condense-task junction (`copy/preprod/tasks -> src/preprod/tasks`, answers local) must also be refused before write.
+    src_cond = tmp_path / "src_cond"
+    pp.prepare(src_cond, _write(tmp_path, _long_srt()), target_minutes=3.0)
+    cond_task_src = src_cond / "preprod" / "tasks" / "condense_CH01_task.md"
+    cond_before = cond_task_src.read_text(encoding="utf-8")
+    linked_cond = tmp_path / "linked_cond"
+    (linked_cond / "preprod" / "answers").mkdir(parents=True)
+    shutil.copyfile(src_cond / "preprod" / "manifest.json", linked_cond / "preprod" / "manifest.json")
+    link_tasks = linked_cond / "preprod" / "tasks"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link_tasks), str(src_cond / "preprod" / "tasks")],
+                       check=True, capture_output=True)
+    else:
+        os.symlink(src_cond / "preprod" / "tasks", link_tasks)
+    with pytest.raises(ValueError, match="escapes|outside"):
+        ax.rebase_task_brief(linked_cond, link_tasks / "condense_CH01_task.md")
+    with pytest.raises(ValueError, match="escapes|outside"):
+        pp.plan_waves(linked_cond, "condense")
+    assert cond_task_src.read_text(encoding="utf-8") == cond_before
