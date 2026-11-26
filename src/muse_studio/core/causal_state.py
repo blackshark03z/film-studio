@@ -469,7 +469,7 @@ def _first_hit(text: str, table: Sequence[Tuple[str, "re.Pattern[str]"]]) -> Opt
 def _band_move(text: Any) -> Optional[str]:
     """The motion a grammar band's `movement` text asks for; None for static / "motivated only" / unclear."""
     s = str(text or "")
-    if not s or _STATIC_RX.search(s):
+    if not s or _STATIC_RX.search(s) or _NEGATED_RX.search(s):
         return None   # "slow push or locked" stays locked: the conservative reading
     return _first_hit(s, _MOVE_RX)
 
@@ -484,16 +484,18 @@ def read_grammar(project_dir: Optional[Path]) -> Dict[str, Any]:
         return {}
     data = _json_block(Path(treat["path"]).read_text(encoding="utf-8", errors="replace"))
     grammar = data.get("grammar") if isinstance(data.get("grammar"), Mapping) else {}
+    bands_raw = grammar.get("bands") if isinstance(grammar.get("bands"), list) else []
+    camera_raw = grammar.get("camera_rules") if isinstance(grammar.get("camera_rules"), list) else []
     rules: List[Dict[str, str]] = []
     texts = _rule_texts(data) + [str(r.get("rule") if isinstance(r, Mapping) else r)
-                                 for r in (grammar.get("camera_rules") or []) if r]
+                                 for r in camera_raw if r]
     for text in texts:
         # one rule line may hold a request and a prohibition ("Slow push on arrivals; never handheld."): judge per clause
         for clause in re.split(r"[.;!?]+\s+|[.;!?]+$|,\s*(?=(?:and|but|never|no|not|without)\b)", text, flags=re.I):
             on, move, angle = _first_hit(clause, _TRIGGERS), _first_hit(clause, _MOVE_RX), _first_hit(clause, _ANGLE_RX)
             if on and (move or angle) and not _NEGATED_RX.search(clause):
                 rules.append({k: v for k, v in (("on", on), ("move", move), ("angle", angle)) if v})
-    bands = {str(b["id"]): _band_move(b.get("movement")) for b in grammar.get("bands") or []
+    bands = {str(b["id"]): _band_move(b.get("movement")) for b in bands_raw
              if isinstance(b, Mapping) and b.get("id")}
     scenes = data.get("scenes")
     items = [(str(k), v) for k, v in scenes.items()] if isinstance(scenes, Mapping) else [

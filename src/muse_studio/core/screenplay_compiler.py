@@ -1223,7 +1223,7 @@ class ScreenplayCompiler:
                 else:
                     dialogue_timing = cls.estimate_dialogue_timing(dialogue, shot_duration_s)
                 speech_end = dialogue_timing["speech_window_s"][1]
-                if grammar_on and dialogue_timing["status"] == "FITS":
+                if grammar_on and dialogue_timing["status"] == "FITS" and b.get("target_trim_duration_s") is None:
                     # shot_grammar_v1 (WP-I): the used window follows the line, not a fixed 10 s: speech end + the tail,
                     # rounded up to 0.5 s. The clip is still requested at 10 s; a long line keeps the whole clip.
                     want = math.ceil((speech_end + cls.SPEECH_TAIL_S) * 2) / 2

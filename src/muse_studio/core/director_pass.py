@@ -385,6 +385,7 @@ class _Cast:
         self.by_id: Dict[str, Dict[str, Any]] = {}
         self.tokens: List[Tuple[str, str]] = []   # (lowercase phrase, id), longest first
         self.persona = ((bible.get("world_rules") or {}).get("persona_v1")) is True   # persona_v1: default OFF
+        self.addressee = ((bible.get("world_rules") or {}).get("addressee_v1")) is True   # addressee_v1: default OFF
         for c in bible.get("characters") or []:
             if not isinstance(c, dict) or not c.get("id"):
                 continue
@@ -1428,7 +1429,7 @@ def _plan_turn_reactions(beats, runs, turns, cast, blk_states, fills, add) -> No
         if not _is_dialogue(b) or _TURN_REMOTE.search(_contract_mode(b)):
             continue
         spk = _t(b.get("speaker"))
-        listener = _listener_of(b, cast)
+        listener = _listener_of(b, cast, tokens=cast.addressee)
         if not listener:
             continue
         present = b.get("characters_present") or []

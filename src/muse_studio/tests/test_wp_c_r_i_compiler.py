@@ -239,3 +239,15 @@ def test_short_line_gets_a_shorter_used_window_and_a_long_line_keeps_the_clip():
     assert ScreenplayCompiler.short_line_window_warning(plain)
     long_line = " ".join(["word"] * 17) + "."
     assert _shot(_bible(shot_grammar_v1=True), _line(dialogue=long_line))["target_trim_duration_s"] is None
+
+
+def test_review_fixes_negated_band_odd_treatment_authored_trim_and_scene_turn_tokens(tmp_path):
+    assert cs._band_move("never push in") is None and cs._band_move("do not pan") is None
+    odd = tmp_path / "odd"
+    odd.mkdir()
+    (odd / "treatment.md").write_text('```json\n{"grammar": {"bands": 7, "camera_rules": 3}}\n```\n', encoding="utf-8")
+    assert cs.read_grammar(odd)["rules"] == []
+    assert _shot(_bible(shot_grammar_v1=True), _wide(), treatment_dir=odd)["camera_motion"] == "static"
+    kept = _shot(_bible(shot_grammar_v1=True), _line(dialogue="It is mine.", duration_s=10, target_trim_duration_s=9))
+    assert kept["target_trim_duration_s"] is None   # an authored trim is never replaced by the computed one (dialogue ignores it today)
+    assert dp._Cast(_bible(addressee_v1=True)).addressee and not dp._Cast(_bible()).addressee
