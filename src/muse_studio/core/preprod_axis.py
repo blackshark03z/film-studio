@@ -194,7 +194,11 @@ def resolve_preprod_path(project_dir: Path, raw: Any) -> Path:
         pdir = root / "preprod"
         abs_p = Path(os.path.abspath(p))
         try:
-            if abs_p.is_relative_to(pdir) and abs_p.resolve().is_relative_to(pdir.resolve()):
+            real_root = root.resolve()
+            real_p = abs_p.resolve()
+            if (abs_p.is_relative_to(pdir)
+                    and real_p.is_relative_to(real_root)
+                    and real_p.is_relative_to(real_root / "preprod")):
                 return abs_p
         except OSError:
             pass
@@ -209,6 +213,35 @@ def resolve_preprod_path(project_dir: Path, raw: Any) -> Path:
                 raise ValueError(f"preprod path escapes project_dir: {raw!r}")
             return Path(resolved)
     raise ValueError(f"preprod path is outside project_dir and has no preprod/ segment: {raw!r}")
+
+
+_BACKTICK_PREPROD_RE = re.compile(r"`([^`\r\n]*?[\\/]preprod[\\/][^`\r\n]+)`", re.I)
+
+
+def rebase_task_text(project_dir: Path, text: str) -> str:
+    """Rewrite backticked ``.../preprod/...`` paths in a task brief to resolve strictly inside ``project_dir``."""
+    def _sub(m: "re.Match[str]") -> str:
+        raw = m.group(1)
+        try:
+            resolved = resolve_preprod_path(project_dir, raw)
+        except ValueError:
+            return m.group(0)
+        return f"`{resolved.as_posix()}`"
+
+    return _BACKTICK_PREPROD_RE.sub(_sub, text)
+
+
+def rebase_task_brief(project_dir: Path, task_path: Path) -> bool:
+    """Rewrite any source-project ``.../preprod/...`` paths inside ``task_path`` in place. Returns True if changed."""
+    p = Path(task_path)
+    if not p.is_file():
+        return False
+    old = p.read_text(encoding="utf-8")
+    new = rebase_task_text(project_dir, old)
+    if new != old:
+        p.write_text(new, encoding="utf-8")
+        return True
+    return False
 
 
 def _manifest(project_dir: Path) -> Dict[str, Any]:
@@ -251,7 +284,7 @@ def inject_axis(project_dir: Path) -> Dict[str, Any]:
         if not p.is_file():
             continue
         old = p.read_text(encoding="utf-8")
-        new = place_block(old, block)
+        new = rebase_task_text(project_dir, place_block(old, block))
         if _norm(new) != _norm(old):
             p.write_text(new, encoding="utf-8")
             changed += 1

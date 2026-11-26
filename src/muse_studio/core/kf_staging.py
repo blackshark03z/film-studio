@@ -318,6 +318,9 @@ def is_gone(state: Any) -> bool:
     return False
 
 
+_POST_ANCHOR_FILL_RE = re.compile(r"__dp_travel\d*$", re.I)
+
+
 def _nums(key: str) -> List[int]:
     return [int(x) for x in re.findall(r"\d+", str(key))]
 
@@ -353,10 +356,15 @@ class CarriedProps:
         out = []
         for pid, name, wins in self.props:
             if is_pre_anchor_fill:
-                # Pre-anchor fill runs immediately before beat `cur`: any window starting before `cur`
-                # (including a range like B609-B611 already active across `cur`) has already taken effect;
-                # only a window starting at `cur` itself has not happened yet.
-                before = [w for w in wins if w[0] < cur]
+                if _POST_ANCHOR_FILL_RE.search(str(beat_id or "")):
+                    # Departure / road travel fills (`location_graph.plan_trip` at="from") run AFTER beat `cur`,
+                    # so any window starting at or before `cur` (including a restoration at `cur`) is already in effect.
+                    before = [w for w in wins if w[0] <= cur]
+                else:
+                    # Pre-anchor fill runs immediately before beat `cur`: any window starting before `cur`
+                    # (including a range like B609-B611 already active across `cur`) has already taken effect;
+                    # only a window starting at `cur` itself has not happened yet.
+                    before = [w for w in wins if w[0] < cur]
             else:
                 if any(first <= cur <= last for first, last, _ in wins):
                     continue  # the beat has its own tracked state for this prop

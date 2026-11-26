@@ -212,6 +212,7 @@ def test_scene_incremental_conformer_cache_and_invalidation(tmp_path):
 
 def _build_approved_film03(tmp_path: Path) -> tuple[Path, int]:
     """Build a self-contained copy of film03 with genuine Gate 1-6 PASS evidence on disk."""
+    from film_pipeline.drama import disclosure as D
     from film_pipeline.production import deliver as DL
     from film_pipeline.production import gate_checks as GC
     from film_pipeline.production import lock as L
@@ -264,10 +265,14 @@ def _build_approved_film03(tmp_path: Path) -> tuple[Path, int]:
     (root / "06_post.json").write_text(
         json.dumps({"master_qc": {"locked_against": lock_rec["edl_sha256"]}}, indent=2), encoding="utf-8"
     )
+    cut_dir = root / "media" / "cut"
+    cut_dir.mkdir(parents=True, exist_ok=True)
+    mixed = cut_dir / "mixed.mp4"
+    shutil.copyfile(sample, mixed)
     qc_dir = root / "qc"
     qc_dir.mkdir(parents=True, exist_ok=True)
     mqc = MasterQc(
-        film_id=pkg.header.film_id, video="media/cut/mixed.mp4", sha256="0" * 64, spec=MasterSpec(),
+        film_id=pkg.header.film_id, video=str(mixed), sha256=DL.sha256_file(mixed), spec=MasterSpec(),
         checks=[GroupCheck(group="technical", result="PASS", level="CUT", evidence="qc/master_qc.json", reviewer="auto:master_qc")],
     )
     (qc_dir / "master_qc.json").write_text(mqc.model_dump_json(indent=2), encoding="utf-8")
@@ -276,14 +281,24 @@ def _build_approved_film03(tmp_path: Path) -> tuple[Path, int]:
     archive.mkdir(parents=True, exist_ok=True)
     (archive / "qc").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(qc_dir / "master_qc.json", archive / "qc" / "master_qc.json")
+    master_rel = f"masters/{pkg.header.film_id}_16x9.mp4"
+    disc = D.Disclosure(
+        film_id=pkg.header.film_id, title=pkg.header.title, created="2026-11-27",
+        generators=[D.GeneratorRecord(provider="flow", model="m", role="video+audio")],
+        visible_label=D.VisibleLabel(text="Generated with AI", start_s=0.0, duration_s=3.0,
+                                     watermark_text="AI-generated", watermark_always_on=True),
+    )
+    D.embed_metadata(mixed, archive / master_rel, disc)
+    D.write_disclosure(disc, archive / master_rel, archive / "disclosure_16x9.json")
     DL.copy_package(root, archive / "package")
     manifest = DL.ArchiveManifest(
         film_id=pkg.header.film_id, title=pkg.header.title, created="2026-11-27T00:00:00+00:00",
         release_ready=True, ai_label=pkg.header.disclosure.ai_label,
         picture_lock={"locked": True, "fresh": True, "lock_edl_sha256": lock_rec["edl_sha256"], "locked_by": "human:owner"},
-        masters={}, files=DL.inventory(archive), external_dependencies=[], findings=[],
+        masters={"master_16x9": master_rel}, files=DL.inventory(archive), external_dependencies=[], findings=[],
     )
     (archive / DL.MANIFEST).write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    assert DL.verify_archive(archive)["ok"] is True
     msha = DL.sha256_file(archive / DL.MANIFEST)
     (root / "07_delivery.json").write_text(json.dumps({
         "delivery": {

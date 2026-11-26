@@ -2306,6 +2306,9 @@ def plan_waves(project_dir: Path, kind: str = "chunks", wave_size: int = DEFAULT
         n += 1
         waves.append({"wave": f"W{n}", "units": [u["name"] for u in grp],
                       "tasks": [t for u in grp for t in u["tasks"]]})
+    for w in waves:
+        for t in w["tasks"]:
+            axis_mod.rebase_task_brief(project_dir, Path(t["task"]))
     cp_path = preprod_dir(project_dir) / "checkpoint.json"
     prev: Dict[str, Any] = {}
     if cp_path.is_file():
@@ -2347,7 +2350,8 @@ def run_with_callable(project_dir: Path, llm_callable: Callable[[str], Any], max
     if (only is None or "bible" in only) and not (wave_size and only is None and _answered_ok(
             project_dir, "bible", man["bible"]["answer"])):
         t = time.perf_counter()
-        prompt = resolve_preprod_path(project_dir, man["bible"]["task"]).read_text(encoding="utf-8")
+        prompt = axis_mod.rebase_task_text(
+            project_dir, resolve_preprod_path(project_dir, man["bible"]["task"]).read_text(encoding="utf-8"))
         _write_json(bible_answer, _parse_llm_output(llm_callable(prompt)))
         timings["bible"] = round(time.perf_counter() - t, 3)
     bible_text = bible_answer.read_text(encoding="utf-8")
@@ -2355,7 +2359,8 @@ def run_with_callable(project_dir: Path, llm_callable: Callable[[str], Any], max
 
     def one(ch: Dict[str, Any]) -> Tuple[str, float, Optional[str]]:
         t0 = time.perf_counter()
-        prompt = resolve_preprod_path(project_dir, ch["task"]).read_text(encoding="utf-8") + (
+        prompt = axis_mod.rebase_task_text(
+            project_dir, resolve_preprod_path(project_dir, ch["task"]).read_text(encoding="utf-8")) + (
             f"\n\nSTORY BIBLE ({bible_answer.as_posix()})\n```json\n{bible_text}\n```\n"
             "Reply with the JSON object only.\n")
         try:

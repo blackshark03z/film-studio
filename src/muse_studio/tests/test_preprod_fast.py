@@ -526,3 +526,35 @@ def test_preprod_finish_and_helpers_work_on_copied_project_without_touching_sour
         pp.resolve_preprod_path(copy_dir, "../outside.json")
     with pytest.raises(ValueError, match="escapes|outside"):
         pp.resolve_preprod_path(copy_dir, "D:/other/preprod/../../outside.json")
+
+    # Unanswered copy: plan_waves must rebase task brief contents so agents write into the copy, never the source.
+    src_unanswered = tmp_path / "src_unanswered"
+    pp.prepare(src_unanswered, _write(tmp_path))
+    copy_unanswered = tmp_path / "copy_unanswered"
+    shutil.copytree(src_unanswered, copy_unanswered)
+    assert src_unanswered.resolve().as_posix() in (copy_unanswered / "preprod" / "tasks" / "bible_task.md").read_text(encoding="utf-8")
+    cp_u = pp.plan_waves(copy_unanswered, "chunks", wave_size=2)
+    assert cp_u["next_wave"]["wave"] == "bible"
+    bible_brief = (copy_unanswered / "preprod" / "tasks" / "bible_task.md").read_text(encoding="utf-8")
+    assert src_unanswered.resolve().as_posix() not in bible_brief
+    assert (copy_unanswered / "preprod" / "answers" / "bible.json").resolve().as_posix() in bible_brief
+    for ch in json.loads((copy_unanswered / "preprod" / "manifest.json").read_text(encoding="utf-8"))["chunks"]:
+        ctext = (copy_unanswered / "preprod" / "tasks" / f"{ch['chunk_id']}_task.md").read_text(encoding="utf-8")
+        assert src_unanswered.resolve().as_posix() not in ctext
+        assert (copy_unanswered / "preprod" / "answers" / f"{ch['chunk_id']}.json").resolve().as_posix() in ctext
+
+    # Junction / symlink pointing copy/preprod -> src/preprod must be refused for BOTH absolute and relative paths.
+    import os
+    import subprocess
+    linked = tmp_path / "linked_proj"
+    linked.mkdir()
+    link_pdir = linked / "preprod"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link_pdir), str(src_unanswered / "preprod")],
+                       check=True, capture_output=True)
+    else:
+        os.symlink(src_unanswered / "preprod", link_pdir)
+    with pytest.raises(ValueError, match="escapes|outside"):
+        pp.resolve_preprod_path(linked, str(link_pdir / "answers" / "bible.json"))
+    with pytest.raises(ValueError, match="escapes|outside"):
+        pp.resolve_preprod_path(linked, "preprod/answers/bible.json")

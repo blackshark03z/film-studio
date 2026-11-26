@@ -420,6 +420,48 @@ def test_causal_resolve_and_compile_isolate_pre_anchor_fills_and_inherit_at_anch
         assert shot["state_out"]["PROP_BUCKET"].startswith("kicked over on its side"), cls
 
 
+def test_departure_travel_fill_preserves_anchor_restored_prop_state(tmp_path):
+    """Departure travel fills (`location_graph.plan_trip` at='from') sit AFTER their anchor beat: a prop gone at B1
+    and restored at B5 must stay restored on `B5__dp_travel1`, whereas pre-anchor `B5__dp_arrival1` still sees B1."""
+    bible = cf.bible(causal=True)
+    bible["props_ledger"][0]["state_tracking"] = {
+        "B1": "gone, removed from the scene",
+        "B5": "upright beside the fence post",
+    }
+    base_beats = cf.beats()[:6]
+    b5 = base_beats[4]
+
+    def _mk(cls):
+        return {
+            "beat_id": f"B5__dp_{cls}1", "shot_id": f"S5__dp_{cls}1",
+            "chapter_id": b5["chapter_id"], "scene_id": b5.get("scene_id", "SC01"),
+            "location": b5["location"], "characters_present": ["CHAR_ANDRE"],
+            "framing": "Wide Shot", "action_summary": f"Andre {cls} shot.",
+            "opening_state": "Andre stands near the fence, hands empty.",
+            "director_pass": {"inserted": True, "class": cls, "anchor_beat_id": "B5"},
+        }
+
+    seq = base_beats[:4] + [_mk("arrival"), b5, _mk("travel")] + base_beats[5:]
+    p = cf.make_project(tmp_path / "p_travel", causal=True, beats_doc=seq)
+    (p / "story_bible.json").write_text(json.dumps(bible, indent=2), encoding="utf-8")
+    by = _by_beat(_compile(p))
+    # Pre-anchor arrival (before B5): still carries B1's gone state
+    assert "no longer in the scene" in (by["B5__dp_arrival1"].get("prop_state_carried") or "")
+    # Post-anchor departure travel (after B5): preserves B5's restored state, never stale B1 gone
+    assert not (by["B5__dp_travel1"].get("prop_state_carried") or "")
+    assert by["B5__dp_travel1"]["state_in"]["PROP_BUCKET"] == "upright beside the fence post"
+    assert by["B5__dp_travel1"]["state_out"]["PROP_BUCKET"] == "upright beside the fence post"
+
+    # Mirror case: prop leaves the scene AT B5 -> arrival (before B5) does not carry gone, travel (after B5) does
+    bible2 = cf.bible(causal=True)
+    bible2["props_ledger"][0]["state_tracking"] = {"B1": "upright", "B5": "gone, removed from the scene"}
+    p2 = cf.make_project(tmp_path / "p_travel_gone", causal=True, beats_doc=seq)
+    (p2 / "story_bible.json").write_text(json.dumps(bible2, indent=2), encoding="utf-8")
+    by2 = _by_beat(_compile(p2))
+    assert not (by2["B5__dp_arrival1"].get("prop_state_carried") or "")
+    assert "no longer in the scene" in (by2["B5__dp_travel1"].get("prop_state_carried") or "")
+
+
 def test_odd_treatment_structures_never_crash_read_treatment_or_read_grammar(tmp_path):
     odd = tmp_path / "odd_treat"
     odd.mkdir()
