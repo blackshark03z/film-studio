@@ -185,8 +185,12 @@ def _load_manifest(film_project: Path) -> Dict[str, Any]:
 def _resolve(raw: Any, film_project: Path) -> Optional[Path]:
     if not isinstance(raw, str) or not raw.strip():
         return None
-    p = Path(raw)
-    return p if p.is_absolute() else film_project / p
+    try:
+        from .design_check import resolve_in_film_path
+    except ImportError:
+        from core.design_check import resolve_in_film_path
+    resolved = resolve_in_film_path(film_project, raw)
+    return Path(resolved) if isinstance(resolved, str) and resolved else None
 
 
 def _link_or_copy(src: Path, dst: Path) -> str:

@@ -864,11 +864,12 @@ class ScreenplayCompiler:
                 )
             combined_beat_text = f"{action_safe} {dialogue or ''} {narration or ''}" + (f" {pre_text}" if pre_text else "")
             cs_matched: List[str] = []
+            prop_beat_id = _causal.effective_prop_beat_id(b)
             prop_notes, prop_tag = cls._match_props(
                 chapter_id=chapter_id,
                 combined_text=combined_beat_text,
                 props_ledger=props_ledger,
-                beat_id=b.get("prop_source_beat_id") or beat_id,
+                beat_id=prop_beat_id,
                 matched_out=cs_matched,
             )
             if state_insert or source_action:
@@ -881,7 +882,12 @@ class ScreenplayCompiler:
             prop_state_carried = ""
             if not stage:
                 prop_state_carried = kf_staging.carried_state_text(
-                    carried_props.at(b.get("prop_source_beat_id") or beat_id, chapter_id))
+                    carried_props.at(
+                        b.get("prop_source_beat_id") or beat_id,
+                        chapter_id,
+                        is_pre_anchor_fill=(not prop_beat_id and not b.get("prop_source_beat_id")),
+                    )
+                )
             ambient = loc_info.get("ambient_sound") or cls.DEFAULT_AMBIENT_BY_LOC.get(
                 loc_id, "quiet realistic interior ambient tone"
             )

@@ -550,5 +550,136 @@ def test_astra_delta_fixes_autopilot_bridge_and_falsy_face_gate(tmp_path: Path):
         assert res["verdict"] in ("PASS", "REJECT")
 
 
+def test_phase_b_fixes_batch_receipt_string_failed_shots_and_reconcile(tmp_path: Path):
+    import sqlite3
+    from film_pipeline.agentic import lane_autopilot as AP, lane_intake as LI, lane_jobs as LJ
+
+    # 1. _normalize_batch_group: canonical slot resolution for failed_shots/failed_keyframes; fail closed on malformed
+    req_map = {"r508": "S508", "r509": "S509"}
+    assert LI._normalize_batch_group(
+        "failed_shots", ["S508", {"slot_id": "S509"}], valid_slots={"S508", "S509"}, req_to_slot=req_map,
+    ) == [{"slot_id": "S508"}, {"slot_id": "S509"}]
+    assert LI._normalize_batch_group(
+        "failed_shots", [{"request_id": "r508"}], valid_slots={"S508", "S509"}, req_to_slot=req_map,
+    ) == [{"request_id": "r508"}]
+    assert LI._normalize_batch_group("failed_keyframes", ["KF_S1"], valid_slots={"KF_S1"}) == [{"slot_id": "KF_S1"}]
+    for bad in (
+        ("shots", ["S508"]),
+        ("failed_shots", [""]),
+        ("failed_shots", [" S508 "]),
+        ("failed_shots", [123]),
+        ("failed_shots", ["UNKNOWN_SLOT"]),
+        ("failed_shots", ["S508", "S508"]),
+        ("failed_shots", ["S508", {"slot_id": "S508"}]),
+        ("failed_shots", [{"slot_id": 123}]),
+        ("failed_shots", [{"slot_id": None, "request_id": "r508"}]),
+        ("failed_shots", [{"slot_id": "S508", "request_id": None}]),
+        ("failed_shots", [{"slot_id": ""}]),
+        ("failed_shots", [{"slot_id": " S508 "}]),
+        ("failed_shots", [{}]),
+        ("failed_shots", [{"request_id": 123}]),
+        ("failed_shots", [{"request_id": "r_unknown"}]),
+        ("failed_shots", [{"slot_id": "S508", "request_id": "r509"}]),
+        ("failed_shots", ["S508", {"request_id": "r508"}]),
+        ("failed_shots", [{"request_id": "r508"}, "S508"]),
+    ):
+        assert LI._normalize_batch_group(
+            bad[0], bad[1], valid_slots={"S508", "S509"}, req_to_slot=req_map,
+        ) is None, f"expected malformed for {bad!r}"
+
+    # 2. _batch_entries holds unknown/duplicate/non-str failed_shots across ALL children and reads staged copies
+    bdir = tmp_path / "c4435e3cc474"
+    vc = bdir / "verified_clips"
+    vc.mkdir(parents=True)
+    br = vc / "batch_receipt.json"
+    br.write_text(json.dumps({
+        "batch_id": "c4435e3cc474",
+        "shots": [{"slot_id": "S509", "request_id": "r509", "shot_id": "S509", "sha256": "a" * 64}],
+        "failed_shots": ["S508"],
+    }), encoding="utf-8")
+    ev = SimpleNamespace(batch_dir=bdir, batch_receipts=[br])
+    e508, p508 = LI._batch_entries(ev, {"slot_id": "S508", "request_id": "r508"}, valid_slots={"S508", "S509"}, req_to_slot=req_map)
+    assert p508 == "" and len(e508) == 1 and e508[0]["__group"] == "failed_shots" and e508[0]["slot_id"] == "S508"
+    e509, p509 = LI._batch_entries(ev, {"slot_id": "S509", "request_id": "r509"}, valid_slots={"S508", "S509"}, req_to_slot=req_map)
+    assert p509 == "" and len(e509) == 1 and e509[0]["__group"] == "shots" and e509[0]["sha256"] == "a" * 64
+    _, p_unk = LI._batch_entries(ev, {"slot_id": "S509", "request_id": "r509"}, valid_slots={"S509"}, req_to_slot={"r509": "S509"})
+    assert p_unk == "BATCH_RECEIPT_MALFORMED"
+    # Cross-group duplicate across failed_shots + failed_keyframes fails closed
+    br.write_text(json.dumps({
+        "batch_id": "c4435e3cc474",
+        "shots": [{"slot_id": "S509", "request_id": "r509"}],
+        "failed_shots": ["S508"],
+        "failed_keyframes": [{"request_id": "r508"}],
+    }), encoding="utf-8")
+    _, p_xdup = LI._batch_entries(ev, {"slot_id": "S509", "request_id": "r509"}, valid_slots={"S508", "S509"}, req_to_slot=req_map)
+    assert p_xdup == "BATCH_RECEIPT_MALFORMED"
+    assert "BATCH_RECEIPT_MALFORMED" in LI.REQUEST_HELD_REASONS
+    assert "BATCH_RECEIPT_MALFORMED" in AP.REQUEST_HELD_REASONS
+
+    # 3. Finding #1: _malformed_batch_receipt_reconcile_problem checks staged copies against archive (no live TOCTOU)
+    afp_root = tmp_path / "film_pkg"
+    job_dir = tmp_path / "muse_proj" / "jobs" / "b1"
+    live_vc = job_dir / "BATCHES_V2" / "b1" / "verified_clips"
+    live_vc.mkdir(parents=True)
+    req = {"batch_id": "b1", "kind": "video", "slots": [
+        {"slot_id": "S508", "request_id": "r508"}, {"slot_id": "S509", "request_id": "r509"},
+    ]}
+    live_br = live_vc / "batch_receipt.json"
+    good_bytes = json.dumps({"batch_id": "b1", "shots": [{"slot_id": "S509"}], "failed_shots": ["S508"]}).encode("utf-8")
+    live_br.write_bytes(good_bytes)
+    arch_vc = afp_root / "takes" / "jobs" / "b1" / "intake" / "BATCHES_V2" / "b1" / "verified_clips"
+    arch_vc.mkdir(parents=True)
+    arch_br = arch_vc / "batch_receipt.json"
+    arch_br.write_bytes(good_bytes)
+    stage_afp = afp_root / ".staging" / "b1"
+    staged_br = stage_afp / "BATCHES_V2" / "b1" / "verified_clips" / "batch_receipt.json"
+    staged_br.parent.mkdir(parents=True)
+    staged_br.write_bytes(good_bytes)
+    rel_br = "BATCHES_V2/b1/verified_clips/batch_receipt.json"
+    ev_ok = SimpleNamespace(batch_dir=job_dir / "BATCHES_V2" / "b1", batch_receipts=[live_br])
+    # Even if live_br mutates after stage(), the staged copy matches archive and is the copy _batch_entries reads!
+    live_br.write_text("{corrupt-after-stage", encoding="utf-8")
+    assert LI._malformed_batch_receipt_reconcile_problem(
+        afp_root, job_dir, "b1", req, ev_ok, stage_afp=stage_afp, stage_shas={rel_br: LI.sha256_file(staged_br)},
+    ) == ""
+    entries_staged, prob_staged = LI._batch_entries(
+        ev_ok, {"slot_id": "S508", "request_id": "r508"},
+        valid_slots={"S508", "S509"}, req_to_slot=req_map, job_dir=job_dir, stage_afp=stage_afp,
+    )
+    assert prob_staged == "" and len(entries_staged) == 1 and entries_staged[0]["slot_id"] == "S508"
+    # Missing live receipt -> refused
+    ev_missing = SimpleNamespace(batch_dir=job_dir / "BATCHES_V2" / "b1", batch_receipts=[])
+    assert "missing" in LI._malformed_batch_receipt_reconcile_problem(afp_root, job_dir, "b1", req, ev_missing)
+    # Replaced staged receipt (bytes changed before stage) -> refused
+    staged_br.write_text(json.dumps({"batch_id": "b1", "shots": [{"slot_id": "S509"}], "failed_shots": []}), encoding="utf-8")
+    assert "changed" in LI._malformed_batch_receipt_reconcile_problem(
+        afp_root, job_dir, "b1", req, ev_ok, stage_afp=stage_afp, stage_shas={rel_br: LI.sha256_file(staged_br)},
+    )
+    # Missing archived receipt -> refused
+    arch_br.unlink()
+    assert "archived" in LI._malformed_batch_receipt_reconcile_problem(
+        afp_root, job_dir, "b1", req, ev_ok, stage_afp=stage_afp,
+    )
+
+    # 4. Finding #6: autopilot _request_held_eligible accepts mixed BATCH_RECEIPT_MALFORMED + settled FAILED_TERMINAL sibling
+    jdb = tmp_path / "jobs.sqlite3"
+    con = sqlite3.connect(str(jdb))
+    con.execute("CREATE TABLE jobs (job_key TEXT, job_dir TEXT)")
+    con.execute("CREATE TABLE children (job_key TEXT, state TEXT, reason TEXT, take_id TEXT)")
+    con.execute("INSERT INTO jobs VALUES ('k1', 'jd_mix')")
+    con.execute("INSERT INTO children VALUES ('k1', 'AMBIGUOUS', 'BATCH_RECEIPT_MALFORMED', '')")
+    con.execute("INSERT INTO children VALUES ('k1', 'FAILED_TERMINAL', 'RECEIPT_EXPLICIT_FAILURE', '')")
+    con.execute("INSERT INTO jobs VALUES ('k2', 'jd_bad')")
+    con.execute("INSERT INTO children VALUES ('k2', 'AMBIGUOUS', 'BATCH_RECEIPT_MALFORMED', '')")
+    con.execute("INSERT INTO children VALUES ('k2', 'AMBIGUOUS', 'LANE_CUSTODY_AMBIGUOUS', '')")
+    con.commit()
+    con.close()
+    dummy_ap = SimpleNamespace(_job_children=None, cfg={"jobs_db": str(jdb)})
+    assert AP.Ctx._request_held_eligible(dummy_ap, "jd_mix") is True
+    assert AP.Ctx._request_held_eligible(dummy_ap, "jd_bad") is False
+
+
+
+
 
 

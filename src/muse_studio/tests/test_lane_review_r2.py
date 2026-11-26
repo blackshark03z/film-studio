@@ -439,3 +439,198 @@ def test_simulate_never_selects_or_writes_real_accounts(tmp_path: Path, capsys):
     assert rc == 0, res
     assert all(a.startswith("sim_acc_") for a in res["capacity"]["active_account_ids"])
     assert (tmp_path / "accounts.json").read_bytes() == before, "a dry run wrote accounts.json"
+
+
+# ---- item 11: qc-audit, promote-take & render checkpoint agree on relative first_frame_path off cwd ----------------
+def test_qc_audit_and_promote_take_resolve_relative_first_frame_off_cwd(tmp_path: Path, monkeypatch, capsys):
+    from muse_studio.core.autoprod_orchestrator import _load_render_checkpoint, current_render_fingerprints
+    from muse_studio.core.design_check import render_fingerprint, resolve_paths
+    from muse_studio.core.film_qc_engine import FilmQCEngine
+
+    proj = _seed_manifest_project(tmp_path / "proj", num_shots=1)
+    (proj / "assets" / "setups").mkdir(parents=True, exist_ok=True)
+    kf = proj / "assets" / "setups" / "KF_SHOT_001_CH01.png"
+    kf_bytes = b"\x89PNG\r\n\x1a\nreal-project-kf-bytes"
+    kf.write_bytes(kf_bytes)
+
+    man_p = proj / "shots_manifest.json"
+    man = json.loads(man_p.read_text(encoding="utf-8"))
+    shot = man["shots"][0]
+    sid = shot["shot_id"]
+    shot["first_frame_path"] = "assets/setups/KF_SHOT_001_CH01.png"
+    man_p.write_text(json.dumps(man), encoding="utf-8")
+
+    real_fp = render_fingerprint(resolve_paths(proj, shot), False)
+    bdir = proj / "BATCHES_V2" / "b11111111111"
+    vc = bdir / "verified_clips"
+    vc.mkdir(parents=True)
+    clip = vc / f"{sid}.mp4"
+    clip.write_bytes(b"\x00" * (120 * 1024))
+    (bdir / "render_fingerprints.json").write_text(
+        json.dumps({"batch_id": "b11111111111", "shots": {sid: real_fp}}), encoding="utf-8"
+    )
+
+    # Plant a decoy same-named keyframe in other_cwd (outside proj): MUST be ignored by QC, promotion, and checkpoint!
+    other_cwd = tmp_path / "other_cwd"
+    decoy = other_cwd / "assets" / "setups" / "KF_SHOT_001_CH01.png"
+    decoy.parent.mkdir(parents=True)
+    decoy.write_bytes(b"\x89PNG\r\n\x1a\ndecoy-outside-film")
+    monkeypatch.chdir(other_cwd)
+
+    decoy_fp = render_fingerprint(shot, False)
+    assert decoy_fp != real_fp
+    assert decoy_fp not in current_render_fingerprints(shot, film=proj)
+
+    seen_refs: list[tuple[Path, bytes]] = []
+    def _eval(cp, **kw):
+        ff = Path(kw["shot_spec"]["first_frame_path"])
+        seen_refs.append((ff.resolve(), ff.read_bytes()))
+        return {"verdict": "PASS", "defects": [], "metrics": {"quality_score": 95.0}}
+
+    monkeypatch.setattr(FilmQCEngine, "evaluate_generated_clip", staticmethod(_eval))
+
+    rc = cli.main(["qc-audit", str(proj), "--no-ui-sync"])
+    capsys.readouterr()
+    assert rc == 0
+    assert seen_refs == [(kf.resolve(), kf_bytes)]
+    rep = json.loads((proj / "qc_audit_report.json").read_text(encoding="utf-8"))
+    assert sid in rep["passed_clips"]
+    assert rep["per_shot_qc"][sid]["verdict"] == "PASS"
+    assert rep["render_fingerprints"][sid] == real_fp
+
+    # Render checkpoint resume off-cwd agrees with QC (does not mark passed shot STALE_DESIGN)
+    passed_cp, _, _ = _load_render_checkpoint(proj / "qc_audit_report.json", {sid: shot}, simulate=False)
+    assert sid in passed_cp
+
+    rc2 = cli.main(["promote-take", str(proj), sid, str(clip)])
+    capsys.readouterr()
+    assert rc2 == 0
+
+    # Legacy cwd-relative path pointing INSIDE proj resolves cleanly from ANY cwd AND rejects "no-keyframe" downgrade
+    from muse_studio.core.autoprod_orchestrator import resolve_eval_shot
+    legacy_shot = {**shot, "first_frame_path": "proj/assets/setups/KF_SHOT_001_CH01.png"}
+    no_kf_fp = render_fingerprint({**shot, "first_frame_path": None}, False)
+    for workdir in (tmp_path, other_cwd):
+        monkeypatch.chdir(workdir)
+        ev_leg = resolve_eval_shot(legacy_shot, proj)
+        assert Path(ev_leg["first_frame_path"]).resolve() == kf.resolve()
+        assert real_fp in current_render_fingerprints(legacy_shot, film=proj)
+        assert no_kf_fp not in current_render_fingerprints(legacy_shot, film=proj)
+
+    # Finding #3: relative traversal "../outside.png" NEVER selects an existing file outside film
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"\x89PNG\r\n\x1a\noutside-film-escape")
+    esc_shot = {**shot, "first_frame_path": "../outside.png"}
+    monkeypatch.chdir(other_cwd)
+    assert resolve_eval_shot(esc_shot, proj)["first_frame_path"] is None
+    assert render_fingerprint({**shot, "first_frame_path": str(outside)}, False) not in current_render_fingerprints(esc_shot, film=proj)
+
+    # Finding #3: a same-named cwd decoy for an extra_ref does NOT disable legacy fallback for in-film first_frame_path
+    monkeypatch.chdir(tmp_path)
+    decoy_extra = tmp_path / "extra_decoy.png"
+    decoy_extra.write_bytes(b"\x89PNG\r\n\x1a\ndecoy-extra-outside-film")
+    decoy_combo = {**legacy_shot, "extra_refs": ["extra_decoy.png"]}
+    ev_combo = resolve_eval_shot(decoy_combo, proj)
+    assert Path(ev_combo["first_frame_path"]).resolve() == kf.resolve()
+    assert not Path(ev_combo["extra_refs"][0]).is_file()
+    assert render_fingerprint(ev_combo, False) in current_render_fingerprints(decoy_combo, film=proj)
+    assert render_fingerprint(decoy_combo, False) not in current_render_fingerprints(decoy_combo, film=proj)
+
+    # Finding #4 & #5: mixed film-relative first_frame_path + legacy in-film extra_ref resolves and freezes identically
+    from muse_studio.core import job_dir as jd_mod
+    extra_in_film = proj / "assets" / "setups" / "EXTRA_IN_FILM.png"
+    extra_in_film.write_bytes(b"\x89PNG\r\n\x1a\nreal-extra-in-film")
+    mixed_shot = {**shot, "first_frame_path": "assets/setups/KF_SHOT_001_CH01.png",
+                  "extra_refs": ["proj/assets/setups/EXTRA_IN_FILM.png"]}
+    monkeypatch.chdir(other_cwd)
+    ev_mixed = resolve_eval_shot(mixed_shot, proj)
+    assert Path(ev_mixed["first_frame_path"]).resolve() == kf.resolve()
+    assert Path(ev_mixed["extra_refs"][0]).resolve() == extra_in_film.resolve()
+    mixed_fp = render_fingerprint(ev_mixed, False)
+    assert mixed_fp in current_render_fingerprints(mixed_shot, film=proj)
+    assert render_fingerprint({**shot, "first_frame_path": str(kf), "extra_refs": []}, False) not in current_render_fingerprints(mixed_shot, film=proj)
+    assert render_fingerprint(mixed_shot, False) not in current_render_fingerprints(mixed_shot, film=proj)
+    # Pure CWD-independence: even when chdir into a film subfolder holding a same-named ref, fingerprint is invariant
+    sub_in_film = proj / "subfolder"
+    sub_in_film.mkdir()
+    (sub_in_film / "missing_ref.png").write_bytes(b"\x89PNG\r\n\x1a\nsubfolder-decoy")
+    sub_shot = {**shot, "first_frame_path": "assets/setups/KF_SHOT_001_CH01.png", "extra_refs": ["missing_ref.png"]}
+    monkeypatch.chdir(other_cwd)
+    fp_outside = current_render_fingerprints(sub_shot, film=proj)
+    monkeypatch.chdir(sub_in_film)
+    assert current_render_fingerprints(sub_shot, film=proj) == fp_outside
+    # job_dir._freeze_shot also preserves legacy prefix-relative extra_refs from any cwd
+    monkeypatch.chdir(other_cwd)
+    frozen_assets = jd_mod._Assets(tmp_path / "frozen_job")
+    frozen = jd_mod._freeze_shot(mixed_shot, "video", proj, frozen_assets)
+    assert len(frozen["extra_refs"]) == 1 and frozen["extra_refs"][0].endswith("EXTRA_IN_FILM.png")
+
+
+def test_director_pass_gap_fill_does_not_inherit_anchor_prop_window(tmp_path: Path):
+    from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+
+    bible = {
+        "film_id": "t_dp_prop",
+        "world_rules": {"causal_state_v1": True},
+        "characters": [
+            {"id": "CHAR_PASTOR", "name": "Pastor", "look_verbatim": "Older man in dark charcoal suit and tie",
+             "anchor_image": "assets/anchors/CHAR_PASTOR.png"},
+            {"id": "CHAR_ANDRE", "name": "Andre", "look_verbatim": "Broad man in grey t-shirt and jeans",
+             "anchor_image": "assets/anchors/CHAR_ANDRE.png"},
+        ],
+        "locations": [{"id": "LOC_BARN", "name": "Barn", "look_verbatim": "Old wooden barn at night with dirt floor"}],
+        "props_ledger": [
+            {
+                "id": "PROP_CASE", "name": "steel case", "keywords": ["case"],
+                "description": "Heavy steel case",
+                "state_tracking": {"B609": "closed and latched", "B610": "open on the floor"},
+            },
+            {
+                "id": "PROP_MUG", "name": "white mug", "keywords": ["mug"],
+                "description": "Ceramic mug",
+                "state_tracking": {"B609": "gone, cleared from the table", "B610": "placed back on the table"},
+            },
+            {
+                "id": "PROP_HAT", "name": "straw hat", "keywords": ["hat"],
+                "description": "Worn straw hat",
+                "state_tracking": {"B608": "gone, left outside", "B609-B611": "resting on the bench"},
+            },
+        ],
+    }
+    beats = [
+        {
+            "beat_id": "B609", "shot_id": "S609", "chapter_id": "CH06",
+            "location": "LOC_BARN", "characters_present": ["CHAR_ANDRE"],
+            "action_summary": "Andre sets the steel case down.",
+        },
+        {
+            "beat_id": "B610__dp_arrival1", "shot_id": "S610__dp_arrival1", "chapter_id": "CH06",
+            "location": "LOC_BARN", "characters_present": ["CHAR_PASTOR"],
+            "action_summary": "Pastor walks into the barn doorway alone and stops.",
+            "director_pass": {"inserted": True, "class": "arrival", "anchor_beat_id": "B610"},
+        },
+        {
+            "beat_id": "B610", "shot_id": "S610", "chapter_id": "CH06",
+            "location": "LOC_BARN", "characters_present": ["CHAR_PASTOR", "CHAR_ANDRE"],
+            "action_summary": "Andre opens the steel case while Pastor watches.",
+            "dialogue": "So, you've decided.", "speaker": "Pastor",
+        },
+    ]
+    (tmp_path / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    (tmp_path / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    _, _, man = ScreenplayCompiler.compile_project_dir(tmp_path)
+    by_sid = {s["shot_id"]: s for s in man["shots"]}
+    # Fill carries the prior state ("closed and latched") and never advances the anchor's transition early
+    assert by_sid["S610__dp_arrival1"]["state_in"].get("PROP_CASE") == "closed and latched"
+    assert by_sid["S610__dp_arrival1"]["state_out"].get("PROP_CASE") == "closed and latched"
+    assert "open on the floor" not in (by_sid["S610__dp_arrival1"].get("kf_state_in") or "").lower()
+    # Pre-anchor gap-fill preserves carried "gone" prop state from B609 even when the prop returns on B610,
+    # while NOT re-injecting an older B608 "gone" state when a B609-B611 active range already returned the prop
+    assert "white mug is no longer in the scene" in (by_sid["S610__dp_arrival1"].get("prop_state_carried") or "")
+    assert "straw hat" not in (by_sid["S610__dp_arrival1"].get("prop_state_carried") or "")
+    assert "white mug" not in (by_sid["S610"].get("prop_state_carried") or "")
+    # Transition happens on the anchor beat B610 itself: closed -> open
+    assert by_sid["S610"]["state_in"].get("PROP_CASE") == "closed and latched"
+    assert by_sid["S610"]["state_out"].get("PROP_CASE") == "open on the floor"
+
+

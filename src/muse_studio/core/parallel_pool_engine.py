@@ -28,7 +28,7 @@ try:
     from .account_manager import AccountManager
     from .autoprod_orchestrator import (
         BusyAccountDetector, SessionLock, _load_render_checkpoint, _render_fingerprint, _write_design_manifest,
-        _write_json_atomic,
+        _write_json_atomic, resolve_eval_shot,
     )
     from .film_ledger_lock import write_design_bytes
     from .batch_packager import (BatchPackager, HandoffTooLargeError, IntegrityUnpersistedError, KeyframeItem,
@@ -56,7 +56,7 @@ except ImportError:
     from core.account_manager import AccountManager
     from core.autoprod_orchestrator import (
         BusyAccountDetector, SessionLock, _load_render_checkpoint, _render_fingerprint, _write_design_manifest,
-        _write_json_atomic,
+        _write_json_atomic, resolve_eval_shot,
     )
     from core.film_ledger_lock import write_design_bytes
     from core.batch_packager import (BatchPackager, HandoffTooLargeError, IntegrityUnpersistedError, KeyframeItem,
@@ -1202,7 +1202,9 @@ class ParallelPoolEngine:
                     why = "SHOT_REMOVED"
                 elif e_sid in passed_clips:
                     why = "RECONCILED_PASSED"
-                elif entry.get("fingerprint") and entry["fingerprint"] != _render_fingerprint(e_shot, False):
+                elif entry.get("fingerprint") and entry["fingerprint"] != _render_fingerprint(
+                    resolve_eval_shot(e_shot, project_dir), False
+                ):
                     why = "STALE_DESIGN"
                 result_state = (
                     _batch_result_state(project_dir / "BATCHES_V2" / entry["batch_id"])
@@ -1378,17 +1380,19 @@ class ParallelPoolEngine:
 
                     # Đóng gói hàng đợi động (N x 6 khi hàng đợi lớn, hoặc tự cân bằng tải khi số shot ít ở vòng retry)
                     def _shot_item(sid: str) -> ShotItem:
+                        s = resolve_eval_shot(shots_by_id[sid], project_dir)
+                        ff = s.get("first_frame_path")
                         return ShotItem(
                             shot_id=sid,
-                            prompt=shots_by_id[sid]["compiled_prompt"],
-                            first_frame_path=Path(shots_by_id[sid]["first_frame_path"]),
-                            duration_s=float(shots_by_id[sid].get("duration_s", 10.0)),
-                            dialogue=shots_by_id[sid].get("dialogue") or "",
-                            speaker=shots_by_id[sid].get("speaker") or "",
-                            audio_mode=shots_by_id[sid].get("audio_mode") or "NATIVE_DIALOGUE",
+                            prompt=s["compiled_prompt"],
+                            first_frame_path=Path(ff) if ff else Path(""),
+                            duration_s=float(s.get("duration_s", 10.0)),
+                            dialogue=s.get("dialogue") or "",
+                            speaker=s.get("speaker") or "",
+                            audio_mode=s.get("audio_mode") or "NATIVE_DIALOGUE",
                             extra_refs=[
                                 Path(r)
-                                for r in (shots_by_id[sid].get("extra_refs") or [])
+                                for r in (s.get("extra_refs") or [])
                                 if r and Path(r).exists()
                             ],
                         )
@@ -1444,7 +1448,10 @@ class ParallelPoolEngine:
                                     bid = f"{prefix}{secrets.token_hex(2)}{tail}"
                             # Design fingerprint of every shot at send time: qc-audit only accepts takes whose
                             # fingerprint matches the current design.
-                            fps = {c.shot_id: _render_fingerprint(shots_by_id[c.shot_id], simulate) for c in chunk}
+                            fps = {
+                                c.shot_id: _render_fingerprint(resolve_eval_shot(shots_by_id[c.shot_id], project_dir), simulate)
+                                for c in chunk
+                            }
                             _write_json_atomic(
                                 out_dir / BATCH_FINGERPRINTS_FILE,
                                 {"batch_id": bid, "take": take_idx + 1, "simulate": simulate, "shots": fps},
@@ -1582,10 +1589,11 @@ class ParallelPoolEngine:
                                     elif canonical_strip.exists():
                                         canonical_strip.unlink()  # never leave another take's strip in place
 
+                                eval_shot = resolve_eval_shot(shots_by_id[sid], project_dir)
                                 qc_res = self.qc_evaluator(
                                     cpath,
-                                    shots_by_id[sid],
-                                    min_duration_s=FilmQCEngine.min_duration_for_shot(shots_by_id[sid]),
+                                    eval_shot,
+                                    min_duration_s=FilmQCEngine.min_duration_for_shot(eval_shot),
                                     strip_output_path=strip_path,
                                 )
                                 qc_res = {**qc_res, "take": take_idx + 1, "clip_path": str(cpath), "batch_id": bid}
@@ -1796,10 +1804,11 @@ class ParallelPoolEngine:
                     aspect_ratio=st["aspect_ratio"], request_id=s["request_id"], slot_id=s["slot_id"],
                     shot_id=s["shot_id"]))
                 continue
-            shot = shots_by_id[s["shot_id"]]
+            shot = resolve_eval_shot(shots_by_id[s["shot_id"]], film)
+            ff = shot.get("first_frame_path")
             items.append(ShotItem(
                 shot_id=s["shot_id"], prompt=shot["compiled_prompt"],
-                first_frame_path=Path(shot["first_frame_path"]),
+                first_frame_path=Path(ff) if ff else Path(""),
                 duration_s=float(shot.get("duration_s", 10.0)), dialogue=shot.get("dialogue") or "",
                 speaker=shot.get("speaker") or "", audio_mode=shot.get("audio_mode") or "NATIVE_DIALOGUE",
                 extra_refs=[Path(r) for r in (shot.get("extra_refs") or []) if r and Path(r).exists()],
@@ -1853,7 +1862,10 @@ class ParallelPoolEngine:
             ledger_path = job_dir / UNCONFIRMED_FILE
             now = time.time()
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
-            fps = {s["shot_id"]: _render_fingerprint(shots_by_id[s["shot_id"]], simulate) for s in slots}
+            fps = {
+                s["shot_id"]: _render_fingerprint(resolve_eval_shot(shots_by_id[s["shot_id"]], film), simulate)
+                for s in slots
+            }
             entries: List[Dict[str, Any]] = [
                 {"shot_id": s["shot_id"], "slot_id": s["slot_id"], "request_id": s["request_id"],
                  "child_key": s["child_key"], "batch_id": batch_id, "take": int(s["take_index"]),
