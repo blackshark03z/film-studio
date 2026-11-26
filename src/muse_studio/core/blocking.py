@@ -91,6 +91,10 @@ def landmark(loc: Optional[Mapping[str, Any]], side: str) -> Optional[str]:
     return None
 
 
+def opposite_side(side: str) -> str:
+    return "right" if side == "left" else "left"
+
+
 def _norm_mark(raw: Any) -> Optional[Dict[str, str]]:
     if not isinstance(raw, Mapping):
         return None
@@ -120,10 +124,23 @@ def default_side(char: Optional[Mapping[str, Any]], taken: Sequence[str]) -> str
     return "right" if list(taken).count("left") > list(taken).count("right") else "left"
 
 
-def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """Per beat (index-aligned): {"scene", "present", "marks", "moves", "derived"}.
+def _graph_side(graph: Any, a: str, b: str) -> Optional[str]:
+    """Screen side a trip a -> b leaves by ("right" for left-to-right travel), from the location graph; else None."""
+    direction = graph.direction(a, b) if graph is not None and a and b and a != b else None
+    return None if direction is None else ("right" if direction == "left-to-right" else "left")
 
-    ``marks`` are the marks at the START of the beat (the first frame); ``moves`` the marks the beat ends on."""
+
+def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph: Any = None) -> List[Dict[str, Any]]:
+    """Per beat (index-aligned): {"scene", "present", "marks", "moves", "derived"} plus, only when there is one,
+    ``exit_side`` / ``enter_side`` ({id: "left" | "right"}, WP-K).
+
+    ``marks`` are the marks at the START of the beat (the first frame); ``moves`` the marks the beat ends on.
+    ``exit_side``: a character in ``blocking.exits`` leaves by the side of the mark the beat ends on, or, when
+    ``graph`` (location_graph_v1) knows the way to the next beat's place, by the side that travel direction leaves.
+    ``enter_side``: the next time that character comes in at ANOTHER place they keep the travel direction across the
+    cut (exit screen-left -> enter screen-right; the graph direction when known); back at the same place they use the
+    side they left by, and only when the beat lists them in ``blocking.enters``. An ``enters`` id with no earlier exit
+    comes in from its own mark's side."""
     chars = {c.get("id"): c for c in bible.get("characters", []) or [] if isinstance(c, Mapping)}
     locs = {l.get("id"): l for l in bible.get("locations", []) or [] if isinstance(l, Mapping)}
     authored = bible.get("scene_blocking") if isinstance(bible.get("scene_blocking"), Mapping) else {}
@@ -135,7 +152,8 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) -> Lis
     derived: Dict[str, bool] = {}
     leaving: List[str] = []
     loc: Mapping[str, Any] = {}
-    for b, key in zip(beats, keys):
+    last_exit: Dict[str, tuple] = {}   # id -> (side, place) of the last exit, film-wide
+    for i, (b, key) in enumerate(zip(beats, keys)):
         if key != scene:
             scene, present, marks, derived, leaving = key, [], {}, {}, []
             loc = locs.get(_beat_loc(b)) or {}
@@ -154,9 +172,21 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) -> Lis
         leaving = []
         bk = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
         arrivals = [str(c) for c in (b.get("characters_present") or [])] + [str(c) for c in bk.get("enters") or []]
+        explicit = {str(c) for c in bk.get("enters") or []}
+        enter_side: Dict[str, str] = {}
         for cid in arrivals:
             if cid and cid not in present:
                 present.append(cid)
+                if cid in last_exit:
+                    side, there = last_exit.pop(cid)
+                    here = _beat_loc(b)
+                    if there and here and there != here:
+                        gs = _graph_side(graph, there, here)
+                        enter_side[cid] = (opposite_side(gs) if gs else opposite_side(side))
+                    elif cid in explicit:
+                        enter_side[cid] = side
+                elif cid in explicit:
+                    enter_side[cid] = ""   # filled from the mark below
         new = [c for c in present if c not in marks]
         for cid in [c for c in new if gaze_side(chars.get(c))] + [c for c in new if not gaze_side(chars.get(c))]:
             if cid not in marks:
@@ -173,12 +203,27 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) -> Lis
             nm = _norm_mark(m)
             if nm:
                 moves[str(cid)] = nm
-        out.append({"scene": key, "present": list(present), "marks": copy.deepcopy({c: marks[c] for c in present}),
-                    "moves": moves, "derived": {c: derived.get(c, True) for c in present}})
+        entry = {"scene": key, "present": list(present), "marks": copy.deepcopy({c: marks[c] for c in present}),
+                 "moves": moves, "derived": {c: derived.get(c, True) for c in present}}
+        enter_side = {c: (s or marks.get(c, {}).get("side", "")) for c, s in enter_side.items()}
+        enter_side = {c: s for c, s in enter_side.items() if s}
+        if enter_side:
+            entry["enter_side"] = enter_side
         for cid, nm in moves.items():
             marks[cid] = nm
             derived[cid] = False
         leaving = [str(c) for c in bk.get("exits") or []]
+        exit_side: Dict[str, str] = {}
+        nxt = _beat_loc(beats[i + 1]) if i + 1 < len(beats) else ""
+        for cid in leaving:
+            if cid in present:
+                side = _graph_side(graph, _beat_loc(b), nxt) or marks.get(cid, {}).get("side")
+                if side:
+                    exit_side[cid] = side
+                    last_exit[cid] = (side, _beat_loc(b))
+        if exit_side:
+            entry["exit_side"] = exit_side
+        out.append(entry)
     return out
 
 
@@ -344,6 +389,10 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
     }
     if fallback_plate:
         out["fallback_plate"] = fallback_plate
+    for k in ("exit_side", "enter_side"):   # WP-K: only the people in frame (none in an insert), only when the beat has one
+        sides = {c: s for c, s in (state.get(k) or {}).items() if c in in_frame and t != "insert"}
+        if sides:
+            out[k] = sides
     if intended_in_frame is not None:
         out["cast_cap"] = cast_cap
         out["cast_dropped"] = [c for c in intended_in_frame if c not in in_frame]

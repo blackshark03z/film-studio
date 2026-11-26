@@ -932,9 +932,10 @@ class ScreenplayCompiler:
         prev_location = None
         carried_props = kf_staging.CarriedProps(props_ledger, beats)  # D2: props that already left the scene
         blk_states = None
+        lg_graph = _lgraph.load(bible)   # location_graph_v1 (default OFF)
         if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:  # blocking_v1 (default OFF): scene marks
             from muse_studio.core import blocking as _blocking
-            blk_states = _blocking.resolve(bible, beats)
+            blk_states = _blocking.resolve(bible, beats, lg_graph)
         # causal_state_v1 (default OFF): state_in / state_out per shot, carried film-wide
         cs_states = _causal.resolve(bible, beats, cls._match_window_key) if _causal.causal_enabled(bible) else None
         # treatment_v1 (default OFF): treatment.md restraint governs post motion, its curve picks the climax
@@ -943,7 +944,6 @@ class ScreenplayCompiler:
         cast_cap = cls.routed_cast_cap(bible) if blk_states is not None else None
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
         # location_graph_v1 (default OFF): time_of_day per shot, the matching time-variant plate
-        lg_graph = _lgraph.load(bible)
 
         for idx, b in enumerate(beats, start=1):
             chapter_id = b.get("chapter_id") or "CH01"
@@ -1369,6 +1369,19 @@ class ScreenplayCompiler:
                         "Sound": f"{ambient}, no background music, no speech.",
                         "Restrictions": "No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens.",
                     }
+
+            if blk and (blk.get("exit_side") or blk.get("enter_side")):
+                # blocking_v1 (WP-K): who leaves / comes in, and by which screen side (travel kept across the cut)
+                walk = [f"{(char_map.get(c) or {}).get('name') or c} enters the frame from screen-{s}."
+                        for c, s in (blk.get("enter_side") or {}).items()]   # in before out, as the beat plays
+                walk += [f"{(char_map.get(c) or {}).get('name') or c} exits the frame toward screen-{s}."
+                         for c, s in (blk.get("exit_side") or {}).items()]
+                direction_text = "Screen direction: " + " ".join(walk)
+                at = prompt.rfind("No new lettering.")   # the template's own sentence, never inside the spoken line
+                if at >= 0:
+                    prompt = f"{prompt[:at]}{direction_text} {prompt[at:]}"
+                if sixpart:
+                    six["Characters"] = f"{six['Characters']} {direction_text}"
 
             # Làm sạch khoảng trắng thừa
             prompt = re.sub(r"\s+", " ", prompt)
