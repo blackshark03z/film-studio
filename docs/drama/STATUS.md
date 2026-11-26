@@ -303,6 +303,11 @@
   local_7d7afe8c. Sonnet high, own worktrees, no merge/push; shared rules side-session-notes/.../WP_COMMON_RULES.md
   (agy hot files forbidden). WP-L waits for agy (film_qc_engine.py). Next: review each branch, merge after agy is done.
 
+- 2026-11-26 WP results: WP-B claude/wp-b-preprod-fidelity-e2c94f (d546bd36) and WP-M
+  claude/wp-m-resume-freshness-a87105 (6971d949) reviewed by coordinator, tests rerun pass (71 / 81), merge-tree CLEAN
+  vs main + location-map, B+M CLEAN. Codex out of credits (no astra review). Merge note: extend inputs_sha256 with
+  location_graph inputs when merging M + location-map. WP-A finishing its test run; WP-D resumed after network error.
+
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
