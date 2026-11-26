@@ -159,6 +159,30 @@ def test_story_fact_audit_honours_metrics_trim_window_and_locked_super_text(tmp_
     }), encoding="utf-8")
     rep6 = SFA.audit_project(proj, master_path=older)
     assert rep6.get("lock_error") and rep6["missing_high"] == 1
+    # Strict schema fuzz on _resolve_lock_cards (blank text, missing kind, padded name, numeric sha256, float/null size)
+    import hashlib
+    delivered = proj / "exports" / "delivered.mp4"
+    delivered.write_bytes(b"mp4")
+    valid_row = {"kind": "card", "shot_id": "S1", "text": "30 DAYS"}
+    base_lock = {
+        "master_mp4": "delivered.mp4",
+        "size_bytes": 3,
+        "sha256": hashlib.sha256(b"mp4").hexdigest(),
+        "super_log": [valid_row],
+    }
+    (proj / "exports" / "master_lock.json").write_text(json.dumps(base_lock), encoding="utf-8")
+    assert SFA._resolve_lock_cards(proj, delivered) == ({"S1": "30 DAYS"}, None)
+    for bad_delta in (
+        {"super_log": [valid_row, {"kind": "card", "shot_id": "S2", "text": "   "}]},
+        {"super_log": [valid_row, {}]},
+        {"master_mp4": " delivered.mp4 "},
+        {"sha256": 12},
+        {"size_bytes": 3.9},
+        {"size_bytes": None},
+    ):
+        (proj / "exports" / "master_lock.json").write_text(json.dumps({**base_lock, **bad_delta}), encoding="utf-8")
+        cards_out, err_out = SFA._resolve_lock_cards(proj, delivered)
+        assert cards_out == {} and err_out, bad_delta
 
 
 # 4. HIGH: _null_residual_db rejects a truncated master (duration mismatch > tolerance)

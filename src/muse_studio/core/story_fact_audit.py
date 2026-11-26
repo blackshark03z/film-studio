@@ -24,7 +24,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
-STORY_FACT_AUDIT_VERSION = "2026-11-26.7"
+STORY_FACT_AUDIT_VERSION = "2026-11-26.8"
 
 SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
 VO_MODES = {"HYBRID_VO"}
@@ -401,32 +401,42 @@ def _resolve_lock_cards(project: Path, master_path: Path | None = None) -> tuple
     if not isinstance(lock_doc, dict) or not isinstance(lock_doc.get("super_log"), list):
         return {}, f"ValueError: {target_lock} has no valid super_log list"
     if mp is not None:
-        locked_name = str(lock_doc.get("master_mp4") or "").strip()
-        if not locked_name or locked_name != mp.name:
-            return {}, f"ValueError: {target_lock} locks {locked_name!r}, not {mp.name!r}"
+        raw_name = lock_doc.get("master_mp4")
+        if not isinstance(raw_name, str) or not raw_name or raw_name != mp.name:
+            return {}, f"ValueError: {target_lock} locks {raw_name!r}, not {mp.name!r}"
         try:
             st = mp.stat()
         except OSError as exc:
             return {}, f"{type(exc).__name__}: cannot stat {mp}: {exc}"[:200]
-        if "size_bytes" in lock_doc and int(lock_doc["size_bytes"]) != st.st_size:
-            return {}, f"ValueError: {mp.name} size differs from {target_lock}"
-        if isinstance(lock_doc.get("sha256"), str) and lock_doc["sha256"]:
-            import hashlib
-            h = hashlib.sha256()
+        sb = lock_doc.get("size_bytes")
+        if "size_bytes" not in lock_doc or not isinstance(sb, int) or isinstance(sb, bool) or sb != st.st_size:
+            return {}, f"ValueError: {mp.name} size_bytes invalid or differs from {target_lock}"
+        sh = lock_doc.get("sha256")
+        if not isinstance(sh, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sh):
+            return {}, f"ValueError: {target_lock} has invalid sha256 for {mp.name}"
+        import hashlib
+        h = hashlib.sha256()
+        try:
             with open(mp, "rb") as fh:
                 for blk in iter(lambda: fh.read(1 << 20), b""):
                     h.update(blk)
-            if h.hexdigest().lower() != lock_doc["sha256"].strip().lower():
-                return {}, f"ValueError: {mp.name} sha256 differs from {target_lock}"
+        except OSError as exc:
+            return {}, f"{type(exc).__name__}: cannot read {mp}: {exc}"[:200]
+        if h.hexdigest().lower() != sh.lower():
+            return {}, f"ValueError: {mp.name} sha256 differs from {target_lock}"
     cards: dict[str, str] = {}
     for x in lock_doc["super_log"]:
         if not isinstance(x, dict):
             return {}, f"ValueError: {target_lock} super_log contains a non-object entry"
-        if x.get("kind") == "card":
-            sid_val = x.get("shot_id")
-            if not isinstance(sid_val, str) or not sid_val.strip() or not isinstance(x.get("text"), str):
-                return {}, f"ValueError: {target_lock} has a malformed card entry in super_log"
-            cards[sid_val.strip()] = x["text"]
+        kind = x.get("kind")
+        sid_val = x.get("shot_id")
+        if kind not in ("tag", "card") or not isinstance(sid_val, str) or not sid_val.strip():
+            return {}, f"ValueError: {target_lock} has a malformed super_log entry"
+        if kind == "card":
+            txt_val = x.get("text")
+            if not isinstance(txt_val, str) or not txt_val.strip():
+                return {}, f"ValueError: {target_lock} has a blank or non-string card text in super_log"
+            cards[sid_val.strip()] = txt_val
     return cards, None
 
 
