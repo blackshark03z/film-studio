@@ -41,6 +41,7 @@ AP_KEYS = ("stills", "video", "needs", "wave_size", "max_attempts_per_shot", "ma
            "pull", "retry_variants", "allow_unrated", "allow_open_review")
 PLAN_OWN_KEYS = ("waves", "logs_dir", "resume", "qc_scope", "qc_async", "spec_prune")
 # what every autopilot round plan forces (R2: no in-runner resend, no canary split; every resend is an autopilot attempt)
+KF_DRIFT_CODES = ("KF_SIZE_DRIFT", "KF_LIGHT_DRIFT")   # kf_drift_gate_v1 reasons of a FAILed keyframe (kf_check.json)
 FORCED = {"kf_resend_max": 0, "outage_resend_max": 0, "qc_resend_max": 0, "outage_canary": False}
 RESTAGE_ACTIONS = ("restage_clean_character_still", "regenerate_start_still", "restage_start_still")
 DEFECT_MAP = {"FACE_IDENTITY_DRIFT": "IDENTITY_DRIFT", "CAMERA_DRIFT": "CAMERA_INSTABILITY",
@@ -874,7 +875,8 @@ class Ctx:
         it = self.st[kind][ident]
         if it["attempts"] >= self.max_attempts:
             self.set_status(kind, ident, "CAPPED",
-                            why if kind == "video" or why.startswith("TAKE_REJECTED") else "KF_CHECK_UNRESOLVED")
+                            why if kind == "video" or why.startswith(("TAKE_REJECTED",) + KF_DRIFT_CODES)
+                            else "KF_CHECK_UNRESOLVED")
         else:
             it["reason"] = str(why)[:200]
             if kind == "stills":
@@ -962,7 +964,19 @@ class Ctx:
                 notes = next((r.get("notes") for r in mine if r.get("notes")), None) or []
                 self.set_status("stills", i, "FLAGGED", f"KF_UNVERIFIED_BY_DESIGN:{notes[0] if notes else ''}"[:200])
             else:
-                self._retry_or_cap("stills", i, "KF_CHECK_UNRESOLVED")
+                self._retry_or_cap("stills", i, self._drift_redraw(i, mine) or "KF_CHECK_UNRESOLVED")
+
+    def _drift_redraw(self, ident: str, rows: Sequence[Mapping[str, Any]]) -> str:
+        """kf_drift_gate_v1: a keyframe that FAILED for size / light drift is redrawn through the same attempt-capped retry
+        as any failed keyframe, with the check's correction sentence on the next prompt. Returns the reason ("" = none:
+        no drift code, so a flag-OFF run is unchanged)."""
+        for r in reversed(list(rows)):
+            codes = [c for c in KF_DRIFT_CODES if c in (r.get("reasons") or [])]
+            if str(r.get("verdict") or "").upper() == "FAIL" and codes:
+                if r.get("correction"):
+                    self.stills[ident]["correction"] = str(r["correction"])
+                return f"{codes[0]}: keyframe drifted from the plan"
+        return ""
 
     def _promote(self, ident: str, krow: Mapping[str, Any]) -> None:
         it, path = self.stills[ident], str(krow.get("path") or "")
@@ -1889,6 +1903,9 @@ class Ctx:
                 self._promote(sid, passes[-1])
             elif known_unregistered:
                 self._retry_or_cap("stills", sid, "RECONCILED_NOT_REGISTERED")
+            elif drift := self._drift_redraw(sid, [r for r in res if (r.get("shot_id") or r.get("slot_id")) == sid]):
+                # kf_drift_gate_v1: the redraw the drift verdict asked for survives a crash between intake and here
+                self._retry_or_cap("stills", sid, drift)
             else:
                 self.set_status("stills", sid, "FLAGGED", "RECONCILED_NO_VERDICT")
             return

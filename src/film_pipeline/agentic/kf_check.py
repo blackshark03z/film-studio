@@ -35,6 +35,7 @@ from studio_face.characters import (  # noqa: F401 - re-exported
     ANIMAL_WORDS, REF_MIN_SCORE, TITLE_WORDS, human_counts, is_animal, lead_character, name_tokens as _name_tokens,
     ref_pack_enabled, ref_pack_gate_files, shot_lead,
 )
+from studio_face import kf_drift
 from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, unverified_by_design
 from studio_face.speaker_lip import shot_speaker
 
@@ -273,6 +274,8 @@ def correction_for(result: dict[str, Any], chars: list[dict[str, Any]]) -> str:
                 if left and right:
                     add(f"Strict placement: {_display_name(by_id, str(left))} stands on the left side of the frame "
                         f"and {_display_name(by_id, str(right))} on the right side of the frame.")
+    for text in kf_drift.correction_text(result):   # KF_SIZE_DRIFT / KF_LIGHT_DRIFT exist only under kf_drift_gate_v1
+        add(text)
     return "Correction: " + " ".join(parts) if parts else ""
 
 
@@ -363,6 +366,7 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
     chars = [c for c in chars if isinstance(c, dict) and c.get("id")]
     shots = {str(s["shot_id"]): s for s in shots_list if isinstance(s, dict) and s.get("shot_id")}
     pack_v2 = ref_pack_enabled(bible)
+    drift_on = kf_drift.enabled(bible)   # world_rules.kf_drift_gate_v1: size + light drift FAIL the keyframe (default OFF)
     refs = reference_embeddings(muse_film, chars, ref_pack_v2=True) if pack_v2 else reference_embeddings(muse_film, chars)
     if not refs:
         return _not_run(items, "NO_REFERENCES")
@@ -379,13 +383,20 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
         if faces is None:
             results.append({**row, "verdict": NOT_RUN, "reasons": [], "items": {}, "notes": ["IMAGE_UNREADABLE"]})
             continue
-        results.append({**row, **judge_kf(shot, chars, faces, lead=lead, lead_counts=counts)})
+        verdict = judge_kf(shot, chars, faces, lead=lead, lead_counts=counts)
+        if drift_on:
+            verdict = kf_drift.apply(shot, Path(it["path"]), _people(faces), verdict)
+        results.append({**row, **verdict})
     for r in results:
         if r["verdict"] == FAIL:
             r["correction"] = correction_for(r, chars)
     resend = sorted({str(r["shot_id"]) for r in results if r["verdict"] == FAIL})
     corrections = {str(r["shot_id"]): r["correction"] for r in results
                    if r["verdict"] == FAIL and r.get("correction") and str(r["shot_id"]) in resend}
-    return {"status": "RUN", "reason": "", "params": {**PARAMS, "ref_set": "v2"} if pack_v2 else PARAMS,
-            "results": results, "resend": resend,
-            "corrections": corrections, "lead": lead}
+    out_params = {**PARAMS, "ref_set": "v2"} if pack_v2 else PARAMS
+    out = {"status": "RUN", "reason": "", "params": {**out_params, **kf_drift.params()} if drift_on else out_params,
+           "results": results, "resend": resend,
+           "corrections": corrections, "lead": lead}
+    if drift_on:
+        out["drift_gate"] = kf_drift.summary(results)
+    return out
