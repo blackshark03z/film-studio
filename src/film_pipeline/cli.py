@@ -476,6 +476,18 @@ def main(argv: list[str] | None = None) -> int:
     ani.add_argument("--stills", type=Path, help="directory of approved start stills <gid>.png")
     ani.add_argument("--storyboard", type=Path, help="directory of plan storyboard frames <gid>.png")
     ani.add_argument("--audio", type=Path, help="directory of temp dialogue tracks <gid>.wav (silence if absent)")
+    voi = actions.add_parser("voice", help="synthesize dialogue/narration audio via external D:\\Voice Studio engine")
+    voi.add_argument("--film", required=True, type=Path)
+    voi.add_argument("--out", type=Path, help="output directory (default: <film>/audio/voice_studio)")
+    voi.add_argument("--script", type=Path, help="override script path (default: <film>/script.fountain for drama)")
+    voi.add_argument("--ir", type=Path, help="optional pre-directed/edited voice_script.json")
+    voi.add_argument("--cast", type=Path, help="optional cast.yaml for multi-speaker drama")
+    voi.add_argument("--provider", default=None, help="override provider: vieneu, kokoro, elevenlabs, edge")
+    voi.add_argument("--voice", default=None, help="logical voice id or provider:voice")
+    voi.add_argument("--language", default="auto")
+    voi.add_argument("--fps", type=int, default=24)
+    voi.add_argument("--llm", action="store_true", help="enable LLM Voice Director")
+    voi.add_argument("--voice-engine", type=Path, default=None, help="Voice Studio dir (default: AFP_VOICE_STUDIO_DIR or D:\\Voice Studio)")
     pln = actions.add_parser("planning", help="budget, schedule, risk register and rights ledger")
     pln.add_argument("--film", required=True, type=Path)
     tk = actions.add_parser("takes", help="take log: --register a rendered clip, or list the log")
@@ -1269,6 +1281,28 @@ def _run(args, rest, parser) -> int:
             _emit({k: report[k] for k in ("video", "subtitles", "planned_duration_s", "actual_duration_s", "ok",
                                           "findings")})
             return 0 if report["ok"] else 1
+        if args.action == "voice":
+            from film_pipeline.production.voice_engine import synthesize_film_voice
+            try:
+                report = synthesize_film_voice(
+                    pkg.root,
+                    profile=pkg.header.profile,
+                    out_dir=args.out,
+                    script_path=args.script,
+                    ir_path=args.ir,
+                    cast_path=args.cast,
+                    provider=args.provider,
+                    voice=args.voice,
+                    language=args.language,
+                    fps=args.fps,
+                    use_llm=args.llm,
+                    engine_dir=args.voice_engine,
+                )
+            except ValueError as exc:
+                _emit({"error": str(exc)})
+                return 1
+            _emit(report)
+            return 0 if report.get("ok") else 1
         if args.action == "motion":
             return _motion(args, pkg)
         if args.action == "takes":
