@@ -376,6 +376,22 @@
   FIXED -> fixed on integration 73f3b309 (direct() refuses a frozen fill that changes side of its source beat;
   _AFTERMATH + intercept/seize/snag/trap/pluck/midair). 12 director test files 445 passed. C->R->I hit the 5-h limit,
   resumed; told to re-merge integration before its final commit.
+- 2026-11-27 agy DONE — `farmer25_s2` Phase B shipped + Phase-B root-cause fixes landed on `main` (`f6af0fb3`):
+  - Codebase (`f6af0fb3`, 13 files): unified CWD-independent/junction-safe `design_check.resolve_in_film_path` across
+    `job_dir`, `autoprod_orchestrator`, `parallel_pool_engine`, `cli`; canonical failed-slot validation + archive-verified
+    staged `--reconcile-request-held` for `BATCH_RECEIPT_MALFORMED` (proven live reconciling `c4435e3cc474` on
+    `farmer25_s2`); pre-anchor `director_pass` gap-fill prop-window isolation (`causal_state`, `kf_staging`, compiler).
+    `gpt-6.2-astra` `VERDICT: PASS` (`01a2194d-5c3e-7840-a23f-c4b5cd277d87`, 0 P0/P1/P2); `tools/run_all_tests.py --fast`
+    `RESULT: GREEN` (`AFP 169/169`, `MUSE 167/167`, `canary: unchanged`).
+  - `farmer25_s2` ("The Quiet Ground", CH05+CH06, 47/47 shots): B1a 20/20 + B1a2 25/25 + B1b 47/47 KFs PASS (visual
+    self-review); B2 47/47 video PASS (45/47 auto-PASS + 2 verified face-gate FPs `S501`/`S609` approved; 12/12 dialogue
+    shots `>=2` passing takes, q=86.5–99.74); **10 manual interventions** vs AP1's 43 (-76.7%).
+  - B3 master & delivery kit: `MASTER_OUTPUT/final_master_1080p.mp4` (`213.98s`, `221,012,325` bytes, sha256
+    `b0644c74...`, `master_lock.json` sha256 `9b47543f...`), **`loudness_ok: true`** (`-14.3 LUFS / -2.2 dBTP`), **`stem_ok: true`** (`-169.88 dB` null
+    residual), `story_fact_audit.py --fail-on-missing-high` exit 0 (`0` money/deadline/stake missing; post-only cards
+    `S502` & `S613` verified), `deliver` exit 0 (`DELIVERY_KIT/{trailer_1080p.mp4,shorts_vertical_9x16.mp4,poster_1080p.png}`,
+    trailer `-14.20 LUFS`, shorts `-14.22 LUFS`). Reports: `projects/farmer25_s2/{LANE_REVIEW.md,_review/MANUAL_INTERVENTIONS.md,_review/BENCHMARK.md}`.
+  - **Owner acceptance: pending** (technical PASS + agent self-review only). `agy` work on `main` complete; ready for integration merge check.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
