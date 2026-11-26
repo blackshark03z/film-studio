@@ -469,3 +469,112 @@ def test_wp1_prepare_manifest_and_review_report_carry_the_shot_budget(tmp_path: 
     got = rv._shot_budget(P, {"shots": [{}] * 30})
     assert got["shots_planned"] == 30 and "run short" in got["note"]
     assert rv._shot_budget(tmp_path / "nowhere", {"shots": []}) is None
+
+
+def test_preprod_finish_and_helpers_work_on_copied_project_without_touching_source(tmp_path: Path):
+    import shutil
+    import pytest
+    from muse_studio.core import preprod_axis as ax
+
+    orig = tmp_path / "orig_proj"
+    man = pp.prepare(orig, _write(tmp_path))
+    segs = json.loads((orig / "preprod" / "segments.json").read_text(encoding="utf-8"))
+    _fake_answers(orig, segs, man, _good_beats(segs))
+    ax.inject_axis(orig)
+    assert pp.finish(orig)[0] == 0
+
+    # Copy the finished project to a new folder; manifest.json still stores orig's absolute paths.
+    copy_dir = tmp_path / "copied_proj"
+    shutil.copytree(orig, copy_dir)
+    copy_man = json.loads((copy_dir / "preprod" / "manifest.json").read_text(encoding="utf-8"))
+    assert str(orig.resolve()) in copy_man["bible"]["answer"]
+
+    # Mutate ONLY the copy's bible answer while orig still exists: finish must read copy_dir, never orig.
+    orig_bible_before = (orig / "story_bible.json").read_text(encoding="utf-8")
+    copy_bible_ans = copy_dir / "preprod" / "answers" / "bible.json"
+    bdoc = json.loads(copy_bible_ans.read_text(encoding="utf-8"))
+    bdoc["project_title"] = "Copied Farmer"
+    copy_bible_ans.write_text(json.dumps(bdoc), encoding="utf-8")
+
+    code, rep = pp.finish(copy_dir)
+    assert code == 0, rep.get("error") or rep.get("validation")
+    assert json.loads((copy_dir / "story_bible.json").read_text(encoding="utf-8"))["project_title"] == "Copied Farmer"
+    assert (orig / "story_bible.json").read_text(encoding="utf-8") == orig_bible_before
+
+    # Delete the source project completely: finish, status, validate, waves, and axis must still pass on the copy.
+    shutil.rmtree(orig)
+    assert pp.validate_answers(copy_dir)["rejected"] == {}
+    st = pp.status(copy_dir)
+    assert all(r["state"] == "answered" and str(copy_dir.resolve()) in r["answer_file"] for r in st["tasks"])
+    cp = pp.plan_waves(copy_dir, "chunks", wave_size=2)
+    assert cp["pending"] == []
+    assert ax.verify_briefs(copy_dir)["ok"]
+    code2, rep2 = pp.finish(copy_dir)
+    assert code2 == 0, rep2.get("error") or rep2.get("validation")
+    assert Path(rep2["outputs"]["manifest"]).parent == copy_dir.resolve()
+
+    # Relative paths in manifest.json also resolve inside copy_dir, while escaping paths are refused.
+    rel_man = json.loads((copy_dir / "preprod" / "manifest.json").read_text(encoding="utf-8"))
+    rel_man["bible"]["answer"] = "preprod/answers/bible.json"
+    rel_man["bible"]["task"] = "preprod/tasks/bible_task.md"
+    for ch in rel_man["chunks"]:
+        ch["answer"] = f"preprod/answers/{ch['chunk_id']}.json"
+        ch["task"] = f"preprod/tasks/{ch['chunk_id']}_task.md"
+    (copy_dir / "preprod" / "manifest.json").write_text(json.dumps(rel_man), encoding="utf-8")
+    assert pp.finish(copy_dir)[0] == 0
+    with pytest.raises(ValueError, match="escapes|outside"):
+        pp.resolve_preprod_path(copy_dir, "../outside.json")
+    with pytest.raises(ValueError, match="escapes|outside"):
+        pp.resolve_preprod_path(copy_dir, "D:/other/preprod/../../outside.json")
+
+    # Unanswered copy: plan_waves must rebase task brief contents so agents write into the copy, never the source.
+    src_unanswered = tmp_path / "src_unanswered"
+    pp.prepare(src_unanswered, _write(tmp_path))
+    copy_unanswered = tmp_path / "copy_unanswered"
+    shutil.copytree(src_unanswered, copy_unanswered)
+    assert src_unanswered.resolve().as_posix() in (copy_unanswered / "preprod" / "tasks" / "bible_task.md").read_text(encoding="utf-8")
+    cp_u = pp.plan_waves(copy_unanswered, "chunks", wave_size=2)
+    assert cp_u["next_wave"]["wave"] == "bible"
+    bible_brief = (copy_unanswered / "preprod" / "tasks" / "bible_task.md").read_text(encoding="utf-8")
+    assert src_unanswered.resolve().as_posix() not in bible_brief
+    assert (copy_unanswered / "preprod" / "answers" / "bible.json").resolve().as_posix() in bible_brief
+    for ch in json.loads((copy_unanswered / "preprod" / "manifest.json").read_text(encoding="utf-8"))["chunks"]:
+        ctext = (copy_unanswered / "preprod" / "tasks" / f"{ch['chunk_id']}_task.md").read_text(encoding="utf-8")
+        assert src_unanswered.resolve().as_posix() not in ctext
+        assert (copy_unanswered / "preprod" / "answers" / f"{ch['chunk_id']}.json").resolve().as_posix() in ctext
+
+    # Junction / symlink pointing copy/preprod -> src/preprod must be refused for BOTH absolute and relative paths.
+    import os
+    import subprocess
+    linked = tmp_path / "linked_proj"
+    linked.mkdir()
+    link_pdir = linked / "preprod"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link_pdir), str(src_unanswered / "preprod")],
+                       check=True, capture_output=True)
+    else:
+        os.symlink(src_unanswered / "preprod", link_pdir)
+    with pytest.raises(ValueError, match="escapes|outside"):
+        pp.resolve_preprod_path(linked, str(link_pdir / "answers" / "bible.json"))
+    with pytest.raises(ValueError, match="escapes|outside"):
+        pp.resolve_preprod_path(linked, "preprod/answers/bible.json")
+
+    # Condense-task junction (`copy/preprod/tasks -> src/preprod/tasks`, answers local) must also be refused before write.
+    src_cond = tmp_path / "src_cond"
+    pp.prepare(src_cond, _write(tmp_path, _long_srt()), target_minutes=3.0)
+    cond_task_src = src_cond / "preprod" / "tasks" / "condense_CH01_task.md"
+    cond_before = cond_task_src.read_text(encoding="utf-8")
+    linked_cond = tmp_path / "linked_cond"
+    (linked_cond / "preprod" / "answers").mkdir(parents=True)
+    shutil.copyfile(src_cond / "preprod" / "manifest.json", linked_cond / "preprod" / "manifest.json")
+    link_tasks = linked_cond / "preprod" / "tasks"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link_tasks), str(src_cond / "preprod" / "tasks")],
+                       check=True, capture_output=True)
+    else:
+        os.symlink(src_cond / "preprod" / "tasks", link_tasks)
+    with pytest.raises(ValueError, match="escapes|outside"):
+        ax.rebase_task_brief(linked_cond, link_tasks / "condense_CH01_task.md")
+    with pytest.raises(ValueError, match="escapes|outside"):
+        pp.plan_waves(linked_cond, "condense")
+    assert cond_task_src.read_text(encoding="utf-8") == cond_before

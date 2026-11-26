@@ -15,9 +15,15 @@ Pure functions over JSON dicts and task files; no provider, no network.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+try:
+    from . import design_check
+except ImportError:  # pragma: no cover - legacy flat import path
+    from core import design_check
 
 BEGIN = "<!-- AXIS:BEGIN -->"
 END = "<!-- AXIS:END -->"
@@ -164,6 +170,80 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+def resolve_preprod_path(project_dir: Path, raw: Any) -> Path:
+    """Resolve a preprod manifest task/answer path strictly inside ``project_dir``.
+
+    Handles relative paths (via ``design_check.resolve_in_film_path``) and legacy/copied manifests whose stored
+    absolute paths still point at a source project's ``preprod/...`` folder: any absolute path outside ``project_dir``
+    carrying a ``preprod`` segment is rebased onto ``project_dir / "preprod" / <tail>`` and validated inside
+    ``project_dir``, so a copied project never reads or mutates its source project.
+    """
+    root = Path(project_dir).resolve()
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("empty preprod path in manifest")
+    parts = [seg for seg in re.split(r"[\\/]+", text) if seg]
+    p = Path(text)
+    is_abs = p.is_absolute() or text.startswith(("/", "\\")) or bool(re.match(r"^[A-Za-z]:", text))
+    if not is_abs:
+        resolved = design_check.resolve_in_film_path(root, text)
+        if resolved is None:
+            raise ValueError(f"preprod path escapes project_dir: {raw!r}")
+        return Path(resolved)
+    if p.is_absolute():
+        pdir = root / "preprod"
+        abs_p = Path(os.path.abspath(p))
+        try:
+            real_root = root.resolve()
+            real_p = abs_p.resolve()
+            if (abs_p.is_relative_to(pdir)
+                    and real_p.is_relative_to(real_root)
+                    and real_p.is_relative_to(real_root / "preprod")):
+                return abs_p
+        except OSError:
+            pass
+    lower_parts = [seg.lower() for seg in parts]
+    if "preprod" in lower_parts:
+        idx = len(lower_parts) - 1 - lower_parts[::-1].index("preprod")
+        tail = parts[idx + 1:]
+        if tail:
+            rel = "/".join(("preprod", *tail))
+            resolved = design_check.resolve_in_film_path(root, rel)
+            if resolved is None:
+                raise ValueError(f"preprod path escapes project_dir: {raw!r}")
+            return Path(resolved)
+    raise ValueError(f"preprod path is outside project_dir and has no preprod/ segment: {raw!r}")
+
+
+_BACKTICK_PREPROD_RE = re.compile(r"`([^`\r\n]*?[\\/]preprod[\\/][^`\r\n]+)`", re.I)
+
+
+def rebase_task_text(project_dir: Path, text: str) -> str:
+    """Rewrite backticked ``.../preprod/...`` paths in a task brief to resolve strictly inside ``project_dir``."""
+    def _sub(m: "re.Match[str]") -> str:
+        raw = m.group(1)
+        try:
+            resolved = resolve_preprod_path(project_dir, raw)
+        except ValueError:
+            return m.group(0)
+        return f"`{resolved.as_posix()}`"
+
+    return _BACKTICK_PREPROD_RE.sub(_sub, text)
+
+
+def rebase_task_brief(project_dir: Path, task_path: Path) -> bool:
+    """Rewrite any source-project ``.../preprod/...`` paths inside ``task_path`` in place. Returns True if changed."""
+    p = resolve_preprod_path(project_dir, task_path)
+    if not p.is_file():
+        return False
+    old = p.read_text(encoding="utf-8")
+    new = rebase_task_text(project_dir, old)
+    if new != old:
+        p.write_text(new, encoding="utf-8")
+        return True
+    return False
+
+
 def _manifest(project_dir: Path) -> Dict[str, Any]:
     return _read_json(Path(project_dir) / "preprod" / "manifest.json")
 
@@ -172,7 +252,7 @@ def load_bible_answer(project_dir: Path) -> Optional[Dict[str, Any]]:
     """The bible answer (or None while it is missing, unreadable, or has no character with a valid axis_gaze)."""
     try:
         man = _manifest(project_dir)
-        bible = _read_json(Path(man["bible"]["answer"]))
+        bible = _read_json(resolve_preprod_path(project_dir, man["bible"]["answer"]))
     except (OSError, ValueError, KeyError):
         return None
     if not isinstance(bible, dict) or not axis_table(bible):
@@ -200,11 +280,11 @@ def inject_axis(project_dir: Path) -> Dict[str, Any]:
     changed = 0
     chunks = _manifest(project_dir)["chunks"]
     for c in chunks:
-        p = Path(c["task"])
+        p = resolve_preprod_path(project_dir, c["task"])
         if not p.is_file():
             continue
         old = p.read_text(encoding="utf-8")
-        new = place_block(old, block)
+        new = rebase_task_text(project_dir, place_block(old, block))
         if _norm(new) != _norm(old):
             p.write_text(new, encoding="utf-8")
             changed += 1
@@ -221,7 +301,7 @@ def verify_briefs(project_dir: Path) -> Dict[str, Any]:
     problems: List[Dict[str, str]] = []
     for c in _manifest(project_dir)["chunks"]:
         name = c["chunk_id"]
-        p = Path(c["task"])
+        p = resolve_preprod_path(project_dir, c["task"])
         if not p.is_file():
             problems.append({"task": name, "problem": "task file missing"})
             continue

@@ -352,3 +352,129 @@ def test_conditional_locked_off_restraint_preserves_motivated_moves(tmp_path):
     assert by_b["B5"]["is_climax_closeup"] is True
     assert any(s["post_camera_motion"] != "static" for s in manifest["shots"])
 
+
+# ------------------------------------------------------------------------------------ followups-1127: gap-fill isolation & odd treatment
+@pytest.mark.parametrize("cls,isolated", [
+    ("establish", True),
+    ("time", True),
+    ("arrival", True),
+    ("travel", True),
+    ("bridge", True),
+    ("movement", True),
+    ("listener", False),
+    ("onlooker", False),
+    ("chain_step", False),
+    ("prop_insert", False),
+])
+def test_effective_prop_beat_id_classifies_every_director_pass_fill_class(cls, isolated):
+    from muse_studio.core import director_pass as dp
+
+    at_anchor = {"listener", "onlooker", "chain_step", "prop_insert"}
+    assert set(cs.GAP_FILL_CLASSES) | at_anchor == set(dp.FILL_PRIORITY)
+    assert set(cs.GAP_FILL_CLASSES).isdisjoint(at_anchor)
+
+    beat = {"beat_id": f"B5__dp_{cls}1", "director_pass": {"inserted": True, "class": cls}}
+    expected = None if isolated else f"B5__dp_{cls}1"
+    assert cs.effective_prop_beat_id(beat) == expected
+    # explicit prop_source_beat_id always overrides, and non-inserted beats keep their beat_id
+    assert cs.effective_prop_beat_id({**beat, "prop_source_beat_id": "B5"}) == "B5"
+    assert cs.effective_prop_beat_id({"beat_id": f"B5__dp_{cls}1", "director_pass": {"inserted": False, "class": cls}}) == f"B5__dp_{cls}1"
+
+
+def test_causal_resolve_and_compile_isolate_pre_anchor_fills_and_inherit_at_anchor_fills(tmp_path):
+    bible = cf.bible(causal=True)
+    # PROP_BUCKET changes at B5 ("kicked over on its side, nails spilling"); before B5 it is "upright beside the fence post"
+    beats = cf.beats()[:6]
+    # Insert every new pre-anchor class right before B5 and AT-anchor classes anchored on B5
+    base_b5 = beats[4]
+
+    def _fill(cls, action):
+        return {
+            "beat_id": f"B5__dp_{cls}1",
+            "shot_id": f"S5__dp_{cls}1",
+            "chapter_id": base_b5["chapter_id"],
+            "scene_id": base_b5.get("scene_id", "SC01"),
+            "location": base_b5["location"],
+            "characters_present": ["CHAR_ANDRE"],
+            "framing": "Wide Shot",
+            "action_summary": action,
+            "opening_state": "Andre stands near the fence, hands empty.",
+            "director_pass": {"inserted": True, "class": cls, "anchor_beat_id": "B5"},
+        }
+
+    # Pre-anchor fills sit before B5: must carry pre-B5 state ("upright") and never trigger B5's "kicked over"
+    pre_fills = [_fill(cls, f"Andre {cls} move.") for cls in ("establish", "time", "arrival", "travel", "bridge", "movement")]
+    # AT-anchor fills sit after B5 (or on B5): inherit B5's prop window
+    at_fills = [_fill(cls, f"The bucket in {cls} shot.") for cls in ("listener", "onlooker", "chain_step", "prop_insert")]
+    seq = beats[:4] + pre_fills + [base_b5] + at_fills + beats[5:]
+    p = cf.make_project(tmp_path / "p_fills", causal=True, beats_doc=seq)
+    by = _by_beat(_compile(p))
+    for cls in ("establish", "time", "arrival", "travel", "bridge", "movement"):
+        shot = by[f"B5__dp_{cls}1"]
+        assert shot["state_in"]["PROP_BUCKET"] == "upright beside the fence post", cls
+        assert shot["state_out"]["PROP_BUCKET"] == "upright beside the fence post", cls
+    assert by["B5"]["state_in"]["PROP_BUCKET"] == "upright beside the fence post"
+    assert by["B5"]["state_out"]["PROP_BUCKET"].startswith("kicked over on its side")
+    for cls in ("listener", "onlooker", "chain_step", "prop_insert"):
+        shot = by[f"B5__dp_{cls}1"]
+        assert shot["state_out"]["PROP_BUCKET"].startswith("kicked over on its side"), cls
+
+
+def test_departure_travel_fill_preserves_anchor_restored_prop_state(tmp_path):
+    """Departure travel fills (`location_graph.plan_trip` at='from') sit AFTER their anchor beat: a prop gone at B1
+    and restored at B5 must stay restored on `B5__dp_travel1`, whereas pre-anchor `B5__dp_arrival1` still sees B1."""
+    bible = cf.bible(causal=True)
+    bible["props_ledger"][0]["state_tracking"] = {
+        "B1": "gone, removed from the scene",
+        "B5": "upright beside the fence post",
+    }
+    base_beats = cf.beats()[:6]
+    b5 = base_beats[4]
+
+    def _mk(cls):
+        return {
+            "beat_id": f"B5__dp_{cls}1", "shot_id": f"S5__dp_{cls}1",
+            "chapter_id": b5["chapter_id"], "scene_id": b5.get("scene_id", "SC01"),
+            "location": b5["location"], "characters_present": ["CHAR_ANDRE"],
+            "framing": "Wide Shot", "action_summary": f"Andre {cls} shot.",
+            "opening_state": "Andre stands near the fence, hands empty.",
+            "director_pass": {"inserted": True, "class": cls, "anchor_beat_id": "B5"},
+        }
+
+    seq = base_beats[:4] + [_mk("arrival"), b5, _mk("travel")] + base_beats[5:]
+    p = cf.make_project(tmp_path / "p_travel", causal=True, beats_doc=seq)
+    (p / "story_bible.json").write_text(json.dumps(bible, indent=2), encoding="utf-8")
+    by = _by_beat(_compile(p))
+    # Pre-anchor arrival (before B5): still carries B1's gone state
+    assert "no longer in the scene" in (by["B5__dp_arrival1"].get("prop_state_carried") or "")
+    # Post-anchor departure travel (after B5): preserves B5's restored state, never stale B1 gone
+    assert not (by["B5__dp_travel1"].get("prop_state_carried") or "")
+    assert by["B5__dp_travel1"]["state_in"]["PROP_BUCKET"] == "upright beside the fence post"
+    assert by["B5__dp_travel1"]["state_out"]["PROP_BUCKET"] == "upright beside the fence post"
+
+    # Mirror case: prop leaves the scene AT B5 -> arrival (before B5) does not carry gone, travel (after B5) does
+    bible2 = cf.bible(causal=True)
+    bible2["props_ledger"][0]["state_tracking"] = {"B1": "upright", "B5": "gone, removed from the scene"}
+    p2 = cf.make_project(tmp_path / "p_travel_gone", causal=True, beats_doc=seq)
+    (p2 / "story_bible.json").write_text(json.dumps(bible2, indent=2), encoding="utf-8")
+    by2 = _by_beat(_compile(p2))
+    assert not (by2["B5__dp_arrival1"].get("prop_state_carried") or "")
+    assert "no longer in the scene" in (by2["B5__dp_travel1"].get("prop_state_carried") or "")
+
+
+def test_odd_treatment_structures_never_crash_read_treatment_or_read_grammar(tmp_path):
+    odd = tmp_path / "odd_treat"
+    odd.mkdir()
+    for payload in (
+        {"scenes": 7, "restraint_rules": 5, "climax_beats": 3, "emotional_curve": 9},
+        {"scenes": [{"id": "SC01", "function": "CLIMAX", "beats": 7, "chapters": 2}],
+         "emotional_curve": [{"note": "climax", "beats": 4}],
+         "grammar": {"restraint_rules": 1, "bands": 7, "camera_rules": 3}},
+        {"scenes": "not-a-list", "restraint_rules": "static tripod", "climax_beats": "B5"},
+    ):
+        (odd / "treatment.md").write_text(f"```json\n{json.dumps(payload)}\n```\n", encoding="utf-8")
+        t = cs.read_treatment(odd)
+        g = cs.read_grammar(odd)
+        assert isinstance(t, dict) and isinstance(g, dict) and "scene_band" in g
+
+
