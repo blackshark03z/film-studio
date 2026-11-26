@@ -97,23 +97,69 @@ def test_in_frame_not_the_beat_cast_is_the_source():
     assert "Andre (" in p and "Kid (" in p and SOLO not in p      # present in the scene, not in the beat's own cast
 
 
-def test_authored_silent_mouth_action_is_not_forbidden_for_the_listener():
-    beats = [_beat("M1", [A, B], "Medium Shot", A, "Go.", "Bryce silently mouths goodbye to Andre.")]
+def test_authored_mouth_action_belongs_to_the_primary_listeners_stay_closed():
+    beats = [_beat("M1", [B, A, K], "Medium Two-Shot", A, "Go.", "Andre parts his lips.")]
     p = _compile(True, beats)["M1"]["compiled_prompt"]
-    assert "Bryce (" in p and "without speaking, no speech sound." in p and "no lip movement" not in p
+    assert "listen, mouths closed, no lip movement." in p and "without speaking" not in p
 
 
-def test_clause_does_not_freeze_positions_and_has_no_duplicate_or_solo_for_zero_people():
+def test_clause_does_not_freeze_positions_and_dedups_ids():
     p = _compile(True)["S4"]["compiled_prompt"]
     assert "keeps the positions" not in p and "Show only the people named here" in p
-    from muse_studio.core.screenplay_compiler import ScreenplayCompiler as C
     cm = {c["id"]: c for c in fx.bible()["characters"]}
-    dup = C._inframe_cast_clause(SOLO, {"in_frame": [A, B, B]}, A, cm)
+    dup = ScreenplayCompiler._inframe_cast_clause(SOLO, {"in_frame": [A, B, B]}, A, cm)
     assert dup.count("Bryce") == 1 and "listens, mouth closed" in dup
-    assert "Only this character" not in C._inframe_cast_clause(SOLO, {"in_frame": []}, A, cm)
-    assert C._inframe_cast_clause(SOLO, {"in_frame": [A]}, A, cm) == SOLO
-    sole = C._inframe_cast_clause(SOLO, {"in_frame": [A]}, B, cm)   # the primary is not the one in frame
-    assert SOLO not in sole and "Andre (" in sole
+    assert ScreenplayCompiler._inframe_cast_clause(SOLO, {"in_frame": [A]}, A, cm) == SOLO
+
+
+def test_primary_outside_in_frame_or_empty_in_frame_leaves_the_legacy_clause():
+    cm = {c["id"]: c for c in fx.bible()["characters"]}
+    for frame in ([], [B], [B, K]):
+        assert ScreenplayCompiler._inframe_cast_clause(SOLO, {"in_frame": frame}, A, cm) == SOLO
+    assert ScreenplayCompiler._inframe_cast_clause(SOLO, {"in_frame": [A, B]}, None, cm) == SOLO
+    # end to end: the speaker is not in the beat's cast / an insert has nobody in frame
+    beats = [_beat("X1", [B, K], "Medium Two-Shot", A, "Wait.", "They look at the gate."),
+             _beat("X2", [A], "Detail Insert", None, None, "The watch ticks.")]
+    on, off = _compile(True, beats), _compile(False, beats)
+    for bid in ("X1", "X2"):
+        assert on[bid]["blocking"]["in_frame"] != [A] or bid == "X1"
+        assert on[bid]["compiled_prompt"] == off[bid]["compiled_prompt"], bid   # nothing changes for these two
+
+
+def _kf_prompts(tmp_path, beats):
+    from muse_studio.core.keyframe_composer import KeyframeComposer
+    project = fx.make_project(tmp_path / "p", blocking=True)
+    bible = fx.bible(blocking=True)
+    manifest = ScreenplayCompiler.compile_shots(bible, copy.deepcopy(beats), strict_bible=False)
+    kfs = KeyframeComposer.plan_missing_scene_keyframes(bible, manifest, project)
+    return manifest, kfs
+
+
+def test_keyframe_draws_the_same_people_the_video_names(tmp_path):
+    manifest, kfs = _kf_prompts(tmp_path, [BEATS[1], BEATS[4]])
+    prompts = {k.prompt for k in kfs}
+    assert len(kfs) == 2
+    by_beat = {s["beat_id"]: s for s in manifest["shots"]}
+    assert "listens" in by_beat["D2"]["compiled_prompt"] and "listen," in by_beat["T5"]["compiled_prompt"]
+    joined = "\n".join(prompts)
+    assert "Single character matching the reference image exactly" not in joined    # D2: two in frame
+    assert "Two characters in frame facing each other" not in joined                # T5: three in frame
+    assert joined.count("Group shot, 2 people") == 1 and joined.count("Group shot, 3 people") == 1
+    assert "brown buzz cut" in joined   # the third in-frame person (the video names Kid) is drawn too
+
+
+def test_keyframe_keeps_legacy_subject_for_one_person_and_a_clean_pair(tmp_path):
+    clean_pair = _beat("P1", [A, B], "Two-Shot", A, "Hi.", "They face off.")
+    manifest, kfs = _kf_prompts(tmp_path, [BEATS[2], clean_pair])
+    joined = "\n".join(k.prompt for k in kfs)
+    assert "Single character matching the reference image exactly" in joined
+    assert "Two characters in frame facing each other" in joined and "Group shot" not in joined
+
+
+def test_keyframe_legacy_when_primary_not_in_frame(tmp_path):
+    beat = _beat("X1", [B, K], "Medium Two-Shot", A, "Wait.", "They look at the gate.")
+    _, kfs = _kf_prompts(tmp_path, [beat])
+    assert "Group shot" not in "\n".join(k.prompt for k in kfs)
 
 
 def test_sixpart_style_carries_the_listener_clause_in_characters():

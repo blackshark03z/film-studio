@@ -429,6 +429,18 @@ class KeyframeComposer:
         return out
 
     @staticmethod
+    def _inframe_group_needed(blk: Dict[str, Any], shot: Dict[str, Any], primary_cid: Optional[str],
+                              chars_present: List[str]) -> bool:
+        """blocking_v1, non-wide tiers: the video prompt names every ``in_frame`` person (WP-A), so the first frame
+        must draw them too. True when two or more are in frame, the primary character is one of them (the video leaves
+        its legacy clause otherwise) and the legacy single / pair subject would draw a different cast."""
+        in_frame = list(dict.fromkeys(str(c) for c in blk.get("in_frame") or [] if c))
+        if len(in_frame) < 2 or not primary_cid or primary_cid not in in_frame:
+            return False
+        pair_ok = bool(shot.get("is_multi_person")) and len(chars_present) >= 2 and len(in_frame) == 2             and set(in_frame) == set(chars_present[:2])
+        return not pair_ok
+
+    @staticmethod
     def _group_subject(blk: Dict[str, Any], char_map: Dict[str, Any], primary_cid: Optional[str], primary_look: str,
                        chapter_id: str, shot: Dict[str, Any], max_refs: int) -> str:
         """blocking_v1 wide shot: everyone present at their mark; the first ``max_refs`` match their identity refs,
@@ -780,7 +792,10 @@ class KeyframeComposer:
                         "The fingertips hover at least 5 cm above it. Show a clear, unbroken air gap between "
                         "every fingertip and the prop, visible from the side. The hand touches neither the prop nor the table."
                     )
-            elif blk is not None and blk.get("tier") == "wide" and len(blk.get("in_frame") or []) >= 2:
+            elif blk is not None and (
+                (blk.get("tier") == "wide" and len(blk.get("in_frame") or []) >= 2)
+                or cls._inframe_group_needed(blk, shot, primary_cid, chars_present)
+            ):
                 subject_desc = cls._group_subject(blk, char_map, primary_cid, char_look, chapter_id, shot,
                                                   still_cap)
             elif shot.get("is_multi_person") and len(chars_present) >= 2:
