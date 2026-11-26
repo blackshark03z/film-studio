@@ -391,14 +391,21 @@ class FilmQCEngine:
         if (not bible or not shot.get("is_multi_person") or len(present) < 2
                 or shot.get("cutaway_type") == "prop_insert" or stage.get("kind") == "state_insert"):
             return []
-        from muse_studio.core.preprod_axis import pair_faces_away, pair_placement
+        from muse_studio.core.preprod_axis import (
+            pair_faces_away, pair_placement, scene_axis_enabled, scene_pair_faces_away,
+        )
 
         by_id = {str(c.get("id")): c for c in bible.get("characters") or [] if isinstance(c, dict)}
         a, b = by_id.get(str(present[0])), by_id.get(str(present[1]))
         if a is None or b is None:
             return []
-        left, right = pair_placement(a, b)
-        if not pair_faces_away(left, right):
+        if scene_axis_enabled(bible):  # world_rules.scene_axis_v1: the sides come from this shot's blocking marks
+            blk = shot.get("blocking") if isinstance(shot.get("blocking"), dict) else {}
+            left, right, away = scene_pair_faces_away(a, b, blk.get("marks") if isinstance(blk.get("marks"), dict) else None)
+        else:
+            left, right = pair_placement(a, b)
+            away = pair_faces_away(left, right)
+        if not away:
             return []
         return [{
             "shot_id": sid,
