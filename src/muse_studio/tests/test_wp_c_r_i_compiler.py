@@ -104,3 +104,65 @@ def test_blocked_wide_carries_the_eyeline_into_the_still_and_its_key():
     drawn = KeyframeComposer._group_subject(*args, shot, 4)
     assert drawn.endswith(shot["eyeline"])
     assert KeyframeComposer._group_subject(*args, off["B7"], 4) + " " + shot["eyeline"] == drawn
+
+
+# ------------------------------------------------------------------------------------------------ WP-R persona
+PERSONA = {"traits": ["quiet, slow to anger", "stands with weight on the heels", "rubs one thumb on the knuckles",
+                      "never looks away first"],
+           "emotion_line": "anger: goes still, jaw tight, never shouts\nfear: breath held, eyes drop",
+           "reaction_rules": ["jaw tight, eyes steady on the speaker", "does not nod"]}
+
+
+def _persona_bible(on=True, **rules):
+    bible = fx.bible(extra_rules={**({"persona_v1": True} if on else {}), **rules})
+    next(c for c in bible["characters"] if c["id"] == A).update(copy.deepcopy(PERSONA))
+    return bible
+
+
+def _silent(**extra):
+    return {"beat_id": "B1", "chapter_id": "CH01", "location": "LOC_YARD", "scene_id": "S1", "characters_present": [A],
+            "framing": "Medium Shot", "action_summary": "Andre stares at the gate, anger rising.", **extra}
+
+
+def test_traits_and_the_emotion_cue_reach_a_silent_cast_beat_with_persona_on():
+    prompt = _shot(_persona_bible(), _silent())["compiled_prompt"]
+    assert "quiet, slow to anger; stands with weight on the heels; rubs one thumb on the knuckles; never looks away first." in prompt
+    assert "Performance: goes still, jaw tight, never shouts." in prompt
+
+
+def test_authored_performance_wins_and_no_match_adds_no_cue():
+    prompt = _shot(_persona_bible(), _silent(performance="Grips the rail with both hands."))["compiled_prompt"]
+    assert "Performance: Grips the rail with both hands." in prompt and "never shouts" not in prompt
+    calm = _shot(_persona_bible(), _silent(action_summary="Andre watches the gate."))["compiled_prompt"]
+    assert "Performance:" not in calm and "quiet, slow to anger" in calm      # the traits still ride on the character line
+
+
+def test_traits_reach_the_speaker_and_the_other_face_of_a_two_shot():
+    prompt = _shot(_persona_bible(), _line())["compiled_prompt"]
+    assert prompt.count("quiet, slow to anger") == 1     # Andre speaks; Bryce has no persona fields
+    bible = _persona_bible()
+    next(c for c in bible["characters"] if c["id"] == B).update({"traits": ["rocks on his feet"]})
+    assert "rocks on his feet." in _shot(bible, _line())["compiled_prompt"]
+
+
+def test_persona_off_is_byte_identical_even_with_the_fields_in_the_bible():
+    plain = _shot(fx.bible(), _silent())
+    assert _shot(_persona_bible(on=False), _silent())["compiled_prompt"] == plain["compiled_prompt"]
+    assert _shot(_persona_bible(on=False), _line())["compiled_prompt"] == _shot(fx.bible(), _line())["compiled_prompt"]
+    assert _shot(_persona_bible(persona_v1="true"), _silent())["compiled_prompt"] == plain["compiled_prompt"]
+
+
+def test_listener_fill_uses_the_reaction_rule_only_with_persona_on():
+    beat = _line()
+    stock = "Bryce listens to Andre without speaking, eyes on the speaker, mouth closed, a small shift of weight."
+    bible = _persona_bible()
+    next(c for c in bible["characters"] if c["id"] == B).update(
+        {"reaction_rules": ["jaw tight, eyes steady on the speaker"], "emotion_line": "fear: breath held, eyes drop"})
+    off = dict(bible, world_rules={k: v for k, v in bible["world_rules"].items() if k != "persona_v1"})
+    assert dp._listener_fill_args(beat, 0, B, A, "Andre", dp._Cast(off), None)["action"] == stock
+    on = dp._listener_fill_args(beat, 0, B, A, "Andre", dp._Cast(bible), None)["action"]
+    assert on == stock.replace("a small shift of weight", "jaw tight, eyes steady on the speaker")
+    tone = dp._listener_fill_args(dict(beat, subtext="fear he hides"), 0, B, A, "Andre", dp._Cast(bible), None)["action"]
+    assert tone.endswith("mouth closed, breath held, eyes drop.")
+    bible["characters"][1].pop("reaction_rules"); bible["characters"][1].pop("emotion_line", None)
+    assert dp._listener_fill_args(beat, 0, B, A, "Andre", dp._Cast(bible), None)["action"] == stock

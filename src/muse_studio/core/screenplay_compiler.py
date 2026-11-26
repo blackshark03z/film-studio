@@ -23,6 +23,7 @@ try:
     from . import kf_staging
     from . import causal_state as _causal
     from . import location_graph as _lgraph
+    from . import persona as _persona
     from .design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 except ImportError:
     from core import dialogue_budget as _budget
@@ -31,6 +32,7 @@ except ImportError:
     from core import kf_staging
     from core import causal_state as _causal
     from core import location_graph as _lgraph
+    from core import persona as _persona
     from core.design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 
 
@@ -985,6 +987,7 @@ class ScreenplayCompiler:
         treatment = _causal.read_treatment(treatment_dir) if _causal.treatment_enabled(bible) else {}
         causal_warnings: List[str] = []
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
+        persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
         cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
         # location_graph_v1 (default OFF): time_of_day per shot, the matching time-variant plate
@@ -1027,6 +1030,16 @@ class ScreenplayCompiler:
             if wardrobe:
                 sep = " " if char_desc.rstrip().endswith(".") else ". "
                 char_desc = f"{char_desc.rstrip()}{sep}{cls.wardrobe_sentence(wardrobe)}"
+            persona_cue = ""
+            if persona_on and primary_char and not face_free_insert:   # persona_v1 (WP-R): traits + a performance cue
+                traits = _persona.traits_text(primary_char)
+                if traits:
+                    sep = " " if char_desc.rstrip().endswith(".") else ". "
+                    char_desc = f"{char_desc.rstrip()}{sep}{traits}."
+                tone_text = f"{b.get('subtext') or ''} {b.get('acting_note') or ''} {b.get('tone') or ''} {b.get('action_summary') or ''}"
+                cue = str(b.get("performance") or "").strip() or _persona.emotion_behaviour(primary_char, tone_text)
+                if cue:   # authored `performance` always wins; the derived one only fills a beat that has none
+                    persona_cue = f" Performance: {cue.rstrip('.')}."
 
             voice_prof = primary_char.get("voice_profile", "calm, natural measured English voice")
             # Ưu tiên hướng nhìn DOP dàn dựng riêng theo cảnh (b["gaze"]), fallback về axis_gaze mặc định của nhân vật
@@ -1235,6 +1248,9 @@ class ScreenplayCompiler:
                     other_wardrobe = cls._resolve_chapter_wardrobe(other_info, chapter_id, beat_id) if other_info else None
                     if other_desc and other_wardrobe:
                         other_desc = f"{other_desc.rstrip('.')}. {cls.wardrobe_sentence(other_wardrobe)}"
+                    other_traits = _persona.traits_text(other_info) if persona_on else ""
+                    if other_desc and other_traits:   # persona_v1: the other face in frame carries its traits too
+                        other_desc = f"{other_desc.rstrip('.')}. {other_traits}"
                     subject_block = (
                         f"Primary speaker: {char_desc} ({locked_gaze}). "
                         + (f"Other character present across the axis: {other_desc}." if other_desc else "")
@@ -1423,7 +1439,7 @@ class ScreenplayCompiler:
                         f"[0.5-{dur_int - 0.5:.1f}s] {action_safe} {silence_clause} {hand_clause} "
                         f"[{dur_int - 0.5:.1f}-{dur_int}s] Posture settles naturally. No head nodding or shaking. "
                     )
-                    subject = f"Subject: {char_desc_punct} {prop_notes}"
+                    subject = f"Subject: {char_desc_punct}{persona_cue} {prop_notes}"
 
                 prompt = (
                     f"{opening}"

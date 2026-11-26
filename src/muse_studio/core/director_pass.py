@@ -384,6 +384,7 @@ class _Cast:
     def __init__(self, bible: Dict[str, Any]):
         self.by_id: Dict[str, Dict[str, Any]] = {}
         self.tokens: List[Tuple[str, str]] = []   # (lowercase phrase, id), longest first
+        self.persona = ((bible.get("world_rules") or {}).get("persona_v1")) is True   # persona_v1: default OFF
         for c in bible.get("characters") or []:
             if not isinstance(c, dict) or not c.get("id"):
                 continue
@@ -1401,9 +1402,14 @@ def _listener_fill_args(b, i: int, listener: str, spk_id: Optional[str], spk: st
         side = _addressee_side(b, marks, listener)
     where = (f" from screen-{side}, eyes toward screen-{'left' if side == 'right' else 'right'} "
              f"where the speaker stands" if side else ", eyes on the speaker")
+    rest = "a small shift of weight"
+    if cast.persona:   # persona_v1 (WP-R): the listener's own reaction rule replaces the stock behaviour
+        from . import persona as _persona
+        tone = " ".join(str(b.get(k) or "") for k in ("subtext", "acting_note", "tone", "action_summary"))
+        rest = _persona.reaction_rule(cast.by_id.get(listener), tone) or rest
     return dict(framing="Medium Shot",
                 action=(f"{cast.name(listener)} listens to {cast.name(spk_id) if spk_id else 'the speaker'} "
-                        f"without speaking{where}, mouth closed, a small shift of weight."),
+                        f"without speaking{where}, mouth closed, {rest}."),
                 characters=[listener], lead_face=True, generability=("GREEN", "silent listener, nothing held"))
 
 
