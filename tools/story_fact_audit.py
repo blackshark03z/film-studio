@@ -23,7 +23,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--srt", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
+    out, proj = args.out.resolve(), args.project.resolve()
+    if out == proj or proj in out.parents or (args.srt and out == args.srt.resolve()):
+        ap.error(f"--out {args.out} is inside the project or is the SRT: the audit never writes into the project")
     res = audit_project(args.project, args.srt)
+    if res.get("srt_error"):
+        print(f"WARNING srt not read: {res['srt_error']}")
     args.out.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
     for f in res["facts"]:
         if f["status"] == "MISSING_CARRIER":

@@ -183,3 +183,82 @@ def test_story_fact_srt_cue_without_narration_is_a_source(tmp_path):
     res = SFA.audit([{"shot_id": "S1", "dialogue": "Hello.", "audio_mode": "NATIVE_DIALOGUE"}], [], SFA._srt_cues(srt))
     miss = [f for f in res["facts"] if f["status"] == "MISSING_CARRIER"]
     assert miss and all(f["shot_id"] is None and f["srt_cue"] == 1 for f in miss)
+
+
+# ---------------------------------------------------------------------------------------------- Codex review 2026-11-26
+@pytest.mark.parametrize("expected, heard, reason", [
+    ("We need one hundred dollars by Friday.", "We need one thousand dollars by Friday.", "NUMBER_MISMATCH"),
+    ("We have seven days to pay the bank before the auction.",
+     "We have days to pay the bank before the auction.", "NUMBER_MISMATCH"),
+    ("I do not want to sell the farm today.", "I do not not want to sell the farm today.", "NEGATION_MISMATCH"),
+    ("Andre, we need to sell the tractor before tomorrow.",
+     "we need to sell the tractor before tomorrow.", "NAME_MISSING"),
+    ("The bill is 1500 dollars and the bank wants it now.",
+     "The bill is one thousand five hundred dollars and the bank wants it now.", None),
+    ("I won't sell this farm.", "I wont sell this farm.", None),
+    ("Listen, the bank called.", "Listen, the bank called.", None),
+    ("Well, I can't.", "Well, I can't. Well, I can't.", None),
+    ("Code 781 904.", "Code seven eight one nine oh four.", None),
+    ("Seven.", "Seven. Seven.", None),
+])
+def test_meaning_guard_codex_cases(expected, heard, reason):
+    res = FilmQCEngine.meaning_guard(expected, heard)
+    if reason is None:
+        assert res["passed"], res
+    else:
+        assert not res["passed"] and any(r.startswith(reason) for r in res["reasons"]), res
+
+
+def test_number_values_parse():
+    v = FilmQCEngine._number_values
+    assert v("one thousand five hundred") == [1500] and v("1,500") == [1500] and v("5 thousand") == [5000]
+    assert v("twenty one") == [21] and v("seven eight") == [7, 8] and v("a hundred and twenty") == [120]
+
+
+def test_gate_5d_records_not_run_without_face_gate(tmp_path):
+    from muse_studio.tests.test_v4_qc_engine import _make_panning_or_steady_clip
+    clip, _ = _make_panning_or_steady_clip(tmp_path / "c.mp4", duration_s=3.0)
+    res = FilmQCEngine.evaluate_generated_clip(
+        clip, {"id": "S1", "dialogue": "We have thirty days.", "enforce_speaker_lip_qc": True}, min_duration_s=2.0)
+    assert res["metrics"]["speaker_lip"] == {"status": "NOT_RUN", "reason": "NO_FACE_GATE_CONTEXT"}
+    assert any(w.startswith("SPEAKER_LIP_NOT_RUN") for w in res["warnings"])
+
+
+def test_story_fact_unit_must_match():
+    shots = [{"shot_id": "S1", "narration": "The debt is 30 dollars."},
+             {"shot_id": "S2", "dialogue": "I sold 30 cows.", "audio_mode": "NATIVE_DIALOGUE"}]
+    money = [f for f in SFA.audit(shots)["facts"] if f["kind"] == "MONEY"]
+    assert money and money[0]["status"] == "MISSING_CARRIER"
+
+
+def test_story_fact_srt_fact_kept_when_narration_paraphrases(tmp_path):
+    srt = tmp_path / "x.srt"
+    srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nThe bank gives them 30 days before the auction.\n",
+                   encoding="utf-8")
+    shots = [{"shot_id": "S1", "narration": "The bank gives them a deadline before the auction."}]
+    facts = SFA.audit(shots, [], SFA._srt_cues(srt))["facts"]
+    assert any(f["kind"] == "DEADLINE" and f["srt_cue"] == 1 for f in facts), facts
+    assert sum(f["kind"] == "STAKE" and f["stem"] == "auction" for f in facts) == 1      # deduped by fact
+
+
+def test_story_fact_missing_srt_is_reported_not_raised(tmp_path):
+    (tmp_path / "shots_manifest.json").write_text('{"shots": [{"shot_id": "S1", "narration": "They owe $5."}]}',
+                                                  encoding="utf-8")
+    res = SFA.audit_project(tmp_path, tmp_path / "nope.srt")
+    assert res["srt_error"].startswith("FileNotFoundError") and res["facts_total"] >= 1
+
+
+def test_story_fact_tool_refuses_out_inside_project(tmp_path):
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "sfa_tool", Path(__file__).resolve().parents[1] / "tools" / "story_fact_audit.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    man = tmp_path / "shots_manifest.json"
+    man.write_text('{"shots": []}', encoding="utf-8")
+    with pytest.raises(SystemExit):
+        tool.main([str(tmp_path), "--out", str(man)])
+    assert man.read_text(encoding="utf-8") == '{"shots": []}'
+    out = tmp_path.parent / f"{tmp_path.name}_facts.json"
+    assert tool.main([str(tmp_path), "--out", str(out)]) == 0 and out.is_file()

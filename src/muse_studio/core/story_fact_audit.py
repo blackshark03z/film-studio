@@ -5,8 +5,8 @@ farm goes to public auction" as ``narration`` only, compiled to ``SILENT_ACTION`
 film never says the deadline, the sum or the stake. Narration text and sidecar subtitles are not carriers: only what
 the audience hears or reads inside the picture counts.
 
-* Facts are extracted from each shot's source text (``narration``; the source SRT cues that no shot's narration covers
-  are audited too, with ``shot_id`` None): money, durations / deadlines, other numbers, stake words (auction, debt,
+* Facts are extracted from each shot's source text (``narration``) and from every source SRT cue; an SRT fact that a
+  shot's narration already states (same kind and value / stem / name) is not repeated, the others get ``shot_id`` None: money, durations / deadlines, other numbers, stake words (auction, debt,
   bet ...) and proper names of people or places who are not on screen in that shot.
 * Carriers are, per shot: spoken ``dialogue`` (spoken audio modes), ``voiceover_text`` when the shot is ``HYBRID_VO``
   (the only mode the master mixes a voice-over for), ``scene_card_overlay`` and any explicit on-picture text field
@@ -24,7 +24,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
-STORY_FACT_AUDIT_VERSION = "2026-11-26.1"
+STORY_FACT_AUDIT_VERSION = "2026-11-26.2"
 
 SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
 VO_MODES = {"HYBRID_VO"}
@@ -205,7 +205,7 @@ def _carries(fact: dict[str, Any], text: str) -> bool:
     kind = fact["kind"]
     if kind in ("MONEY", "DEADLINE", "NUMBER"):
         return any(abs(n["value"] - fact["value"]) < 1e-6
-                   and (fact["unit"] is None or n["unit"] is None or n["unit"] == fact["unit"])
+                   and (fact["unit"] is None or n["unit"] == fact["unit"])   # "30 dollars" is not "30 cows"
                    for n in numbers(text))
     if kind == "STAKE":
         return any(s["stem"] == fact["stem"] for s in stakes(text))
@@ -225,8 +225,10 @@ def _srt_cues(srt_path: Path) -> list[tuple[int, str]]:
     return cues
 
 
-def _content(text: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 3}
+def _fact_key(f: dict[str, Any]) -> tuple:
+    if f["kind"] in ("MONEY", "DEADLINE", "NUMBER"):
+        return (f["kind"], round(float(f["value"]), 6), f["unit"])
+    return (f["kind"], f.get("stem") or f.get("key"))
 
 
 def audit(shots: list[dict[str, Any]], chars: list[dict[str, Any]] | None = None,
@@ -235,15 +237,16 @@ def audit(shots: list[dict[str, Any]], chars: list[dict[str, Any]] | None = None
     carriers = [(s.get("shot_id"), f, t) for s in shots for f, t in shot_carriers(s)]
     facts: list[dict[str, Any]] = []
     sources = [(s.get("shot_id"), str(s.get("narration") or ""), s) for s in shots if s.get("narration")]
-    covered = [_content(t) for _sid, t, _s in sources]
-    for idx, text in srt_cues or []:
-        words = _content(text)
-        if words and not any(len(words & c) >= 0.6 * len(words) for c in covered):
-            sources.append((None, text, {"_cue": idx}))
+    sources += [(None, text, {"_cue": idx}) for idx, text in srt_cues or []]
+    seen: set[tuple] = set()     # SRT facts are deduped against narration facts by fact, not by cue word overlap
     for sid, text, shot in sources:
         waivers = shot.get("story_fact_waivers") if isinstance(shot.get("story_fact_waivers"), dict) else {}
         on_screen = _char_words(chars, shot.get("characters_present") or [])
         for f in extract_facts(text, on_screen_words=on_screen):
+            key = _fact_key(f)
+            if "_cue" in shot and key in seen:
+                continue
+            seen.add(key)
             hits = [{"shot_id": c_sid, "field": field} for c_sid, field, t in carriers if _carries(f, t)]
             waived = next((r for k, r in waivers.items() if k.lower() in f["text"].lower()
                            or f["text"].lower() in k.lower()), None)
@@ -272,6 +275,14 @@ def audit_project(project: Path, srt_path: Path | None = None) -> dict[str, Any]
     if srt_path is None:
         found = sorted((project / "final").glob("*.srt")) if (project / "final").is_dir() else []
         srt_path = found[0] if found else None
-    res = audit(shots, chars, _srt_cues(srt_path) if srt_path else None)
+    cues, srt_error = None, None
+    if srt_path:
+        try:
+            cues = _srt_cues(srt_path)
+        except (OSError, UnicodeDecodeError, ValueError) as e:   # reported, the shot audit still runs
+            srt_error = f"{type(e).__name__}: {e}"[:200]
+    res = audit(shots, chars, cues)
     res["source_srt"] = str(srt_path) if srt_path else None
+    if srt_error:
+        res["srt_error"] = srt_error
     return res
