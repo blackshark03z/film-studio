@@ -339,6 +339,35 @@ def _prop_after_removal(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> L
     return out
 
 
+def story_fact_findings(project_dir: Path) -> List[Dict[str, Any]]:
+    """WP-N: the story-fact carrier audit as WARN rows. A money / deadline / stake line the source states but no
+    dialogue, voice-over or on-picture text carries is reported, never blocking (the audit is advisory by design).
+    A crash or a missing input inside the audit becomes ONE WARN: the review must not fail because of it."""
+    try:
+        try:
+            from . import story_fact_audit as _sfa
+        except ImportError:  # pragma: no cover - legacy flat import path
+            from core import story_fact_audit as _sfa
+        res = _sfa.audit_project(Path(project_dir))
+        facts = [f for f in (res.get("facts") or []) if isinstance(f, dict) and f.get("status") == "MISSING_CARRIER"]
+        out = []
+        for f in facts:
+            where = (f"shot {f['shot_id']}" if f.get("shot_id") else
+                     f"source SRT cue {f['srt_cue']}" if f.get("srt_cue") is not None else "the source")
+            out.append(_finding("MISSING_CARRIER", "WARN", None,
+                                f"{f.get('severity', 'MEDIUM')} {f.get('kind', 'FACT')} '{str(f.get('text', ''))[:80]}' "
+                                f"({where}) is stated in the source but no spoken line, voice-over or on-picture text "
+                                "carries it",
+                                f.get("shot_id")))
+        if res.get("lock_error"):   # the master lock could not be read: card credit was withheld, so the rows may overcount
+            out.append(_finding("STORY_FACT_AUDIT_PARTIAL", "WARN", None,
+                                f"story-fact audit ran without master cards: {str(res['lock_error'])[:120]}"))
+        return out
+    except Exception as exc:  # noqa: BLE001 - advisory lens: any failure is one WARN, never a failed review
+        return [_finding("STORY_FACT_AUDIT_UNAVAILABLE", "WARN", None,
+                         f"story-fact audit could not run ({type(exc).__name__}: {str(exc)[:120]})")]
+
+
 def hard_open(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [f for f in findings if f.get("severity") == "HARD" and f.get("status", "open") == "open"]
 
@@ -647,6 +676,10 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             g["note"] = "introduced by the fix round"
             findings.append(g)
     findings.extend(lens_rows)
+    t = time.perf_counter()
+    for f in story_fact_findings(project_dir):   # WP-N: WARN only, run on the manifest as it is after the fix round
+        findings.append({**f, "status": "noted"})
+    phases["story_facts"] = round(time.perf_counter() - t, 3)
     opened = hard_open(findings)
     classes: Dict[str, int] = {}
     for f in findings:
