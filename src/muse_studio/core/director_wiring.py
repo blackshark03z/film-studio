@@ -71,7 +71,9 @@ def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
     `world_rules.muse_request_10s` (fill trims). Read only when `world_rules.blocking_v1` is JSON true:
     `scene_blocking` per scene `present` (who is in the scene at a beat) and the `side` of each authored mark (the
     off-frame addressee's side). Read only when `world_rules.location_graph_v1` is JSON true: the whole
-    `location_graph` block (travel fills). Read only when `world_rules.scene_turn_v1` is JSON true: the flag itself (no bible
+    `location_graph` block (travel fills). Read only when `world_rules.persona_v1` is JSON true: character `traits` /
+    `emotion_line` / `reaction_rules`; `world_rules.addressee_v1` is hashed as a flag only. Read only when
+    `world_rules.scene_turn_v1` is JSON true: the flag itself (no bible
     field: the turn is read from the beats). Read only when `world_rules.chain_fill_v1` is JSON true: the flag itself (the
     fills read `props_ledger`, already hashed above). Not hashed: mark `depth` / `at` and location `set_facts` (they only shape the mark text
     the pass never reads). Per-beat `blocking` / `contract` live in the beats and are covered by `source_sha256`."""
@@ -97,6 +99,11 @@ def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
     if rules.get("location_graph_v1") is True:   # the travel fills read the whole map block (location_graph.load)
         proj["location_graph_v1"] = True
         proj["location_graph"] = b.get("location_graph")
+    if rules.get("persona_v1") is True:   # reaction_rules / emotion_line / traits shape the listener fills and reactions
+        proj["persona_v1"] = True
+        proj["persona"] = _pick(b.get("characters"), ("id", "traits", "emotion_line", "reaction_rules"))
+    if rules.get("addressee_v1") is True:   # the pass warns ADDRESSEE_AMBIGUOUS only with the flag on
+        proj["addressee_v1"] = True
     if rules.get("scene_turn_v1") is True:   # the turn framing + reaction fill read no bible field, only the flag
         proj["scene_turn_v1"] = True
     if rules.get("chain_fill_v1") is True:   # the chain fills read the beats and `props_ledger`, both hashed already

@@ -461,7 +461,8 @@ class KeyframeComposer:
             parts.append(f"{look.rstrip('.')} ({c.get('axis_gaze', '')}), {where}, {ident}")
         opening = shot.get("opening_state")
         return (f"Group shot, {len(parts)} people, each on their own mark, nobody else in frame: "
-                + "; ".join(parts) + "." + (f" Opening state: {opening.rstrip('.')}." if opening else ""))
+                + "; ".join(parts) + "." + (f" Opening state: {opening.rstrip('.')}." if opening else "")
+                + (f" {shot['eyeline']}" if shot.get("eyeline") else ""))   # addressee_v1: who looks at whom
 
     @staticmethod
     def _blocking_plate(setups_dir: Path, loc_id: Optional[str], plate: Optional[str],

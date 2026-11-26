@@ -384,6 +384,8 @@ class _Cast:
     def __init__(self, bible: Dict[str, Any]):
         self.by_id: Dict[str, Dict[str, Any]] = {}
         self.tokens: List[Tuple[str, str]] = []   # (lowercase phrase, id), longest first
+        self.persona = ((bible.get("world_rules") or {}).get("persona_v1")) is True   # persona_v1: default OFF
+        self.addressee = ((bible.get("world_rules") or {}).get("addressee_v1")) is True   # addressee_v1: default OFF
         for c in bible.get("characters") or []:
             if not isinstance(c, dict) or not c.get("id"):
                 continue
@@ -646,9 +648,30 @@ def _peak_score(b: Dict[str, Any], is_last: bool) -> int:
     return score
 
 
-def _listener_of(b: Dict[str, Any], cast: _Cast) -> Optional[str]:
+def addressee_of(b: Dict[str, Any], bible: Dict[str, Any], speaker: Optional[str],
+                 scene_cast: Iterable[str] = ()) -> Tuple[Optional[str], Optional[str]]:
+    """(addressee, authored screen side) of a dialogue beat under `addressee_v1`: a character id, a token ("SELF",
+    "CROWD", "PHONE:<who>") or None. An authored addressee is never replaced by the default ("-> no one" stays None)."""
+    from . import addressee as _addr
+    text = _addressee(b)
+    if text is None:
+        target = _addr.resolve(speaker, b.get("characters_present") or [], list(scene_cast))[0]
+    elif _addr.is_token(text) and not text.startswith("OFFSCREEN:"):
+        target = text
+    else:
+        target = _addressee_id(b, _Cast(bible)) or (text if _addr.is_token(text) else None)
+    return (None if target == speaker else target), _addressee_side(b)
+
+
+def _listener_of(b: Dict[str, Any], cast: _Cast, tokens: bool = False) -> Optional[str]:
     """The character the line is spoken to: the resolved addressee id, kept even when it is off-frame (not in
-    characters_present); without an addressee, the only other person in frame."""
+    characters_present); without an addressee, the only other person in frame. `tokens` (`addressee_v1`): a line
+    authored to SELF / VO / CROWD / PHONE: has no listener to cut to."""
+    if tokens:
+        from . import addressee as _addr
+        text = _addressee(b)
+        if _addr.is_token(text) and not text.startswith("OFFSCREEN:"):
+            return None
     speaker = cast.resolve(_t(b.get("speaker")))
     addressee = _addressee_id(b, cast)
     if addressee and addressee != speaker:
@@ -742,7 +765,16 @@ def validate(beats: List[Dict[str, Any]], bible: Dict[str, Any],
     # silent fills (wides, listeners, inserts) do not break a cause -> action -> result window
     findings += _check_chains([b for b in beats if _fill_class(b) in ("", "chain_step")], cast)
     findings += _check_dialogue(beats, cast, cfg)
+    if ((bible.get("world_rules") or {}).get("addressee_v1")) is True:   # only JSON true; off = nothing imported
+        findings += _check_addressee(beats)
     return findings
+
+
+def _check_addressee(beats) -> List[Dict[str, Any]]:
+    """addressee_v1: a line with three or more people in frame and no authored addressee is never guessed."""
+    from . import addressee as _addr
+    return [_finding("ADDRESSEE_AMBIGUOUS", b, "dialogue with 3+ people in frame and no addressee: no gaze line")
+            for b in beats if _is_dialogue(b) and _addressee(b) is None and _addr.ambiguous_beats([b])]
 
 
 def _scenes(beats: List[Dict[str, Any]]) -> Dict[str, List[int]]:
@@ -1371,9 +1403,14 @@ def _listener_fill_args(b, i: int, listener: str, spk_id: Optional[str], spk: st
         side = _addressee_side(b, marks, listener)
     where = (f" from screen-{side}, eyes toward screen-{'left' if side == 'right' else 'right'} "
              f"where the speaker stands" if side else ", eyes on the speaker")
+    rest = "a small shift of weight"
+    if cast.persona:   # persona_v1 (WP-R): the listener's own reaction rule replaces the stock behaviour
+        from . import persona as _persona
+        tone = " ".join(str(b.get(k) or "") for k in ("subtext", "acting_note", "tone", "action_summary"))
+        rest = _persona.reaction_rule(cast.by_id.get(listener), tone) or rest
     return dict(framing="Medium Shot",
                 action=(f"{cast.name(listener)} listens to {cast.name(spk_id) if spk_id else 'the speaker'} "
-                        f"without speaking{where}, mouth closed, a small shift of weight."),
+                        f"without speaking{where}, mouth closed, {rest}."),
                 characters=[listener], lead_face=True, generability=("GREEN", "silent listener, nothing held"))
 
 
@@ -1392,7 +1429,7 @@ def _plan_turn_reactions(beats, runs, turns, cast, blk_states, fills, add) -> No
         if not _is_dialogue(b) or _TURN_REMOTE.search(_contract_mode(b)):
             continue
         spk = _t(b.get("speaker"))
-        listener = _listener_of(b, cast)
+        listener = _listener_of(b, cast, tokens=cast.addressee)
         if not listener:
             continue
         present = b.get("characters_present") or []
@@ -1558,7 +1595,7 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
             same = same + 1 if spk == prev_spk else 1
             prev_spk = spk
             if same == cfg.monologue_run:
-                listener = _listener_of(b, cast)
+                listener = _listener_of(b, cast, tokens=((bible.get("world_rules") or {}).get("addressee_v1")) is True)
                 if listener and listener not in (b.get("characters_present") or []):
                     # an off-frame addressee is shot only when the scene has them physically there (a line to
                     # someone never in the scene - a phone call, a name in the air - gets no listener shot).

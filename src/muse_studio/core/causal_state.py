@@ -440,6 +440,96 @@ def read_treatment(project_dir: Optional[Path]) -> Dict[str, Any]:
             "climax_source": source}
 
 
+# ------------------------------------------------------------------------------- shot grammar (WP-I, shot_grammar_v1)
+# The treatment's grammar table (`grammar.bands[].movement`, `scenes.<id>.grammar_band`) and its camera rules
+# ("slow push on arrivals") become a camera motion / angle per non-dialogue shot. Static on dialogue stays the default,
+# an authored beat value always wins and a global locked-off restraint rule wins over every motion.
+GRAMMAR_FLAG = "shot_grammar_v1"
+_MOVE_RX = (("slow push in", re.compile(r"\bpush(?:es|ing)?(?:[- ]?in)?\b|\bdolly(?:ing)?[- ]in\b", re.I)),
+            ("slow pull out", re.compile(r"\bpull(?:s|ing)?[- ]?(?:out|back)\b|\bdolly(?:ing)?[- ]out\b", re.I)),
+            ("slow pan", re.compile(r"\bpan(?:s|ning)?\b", re.I)),
+            ("slow tilt up", re.compile(r"\btilt(?:s|ing)?(?:[- ]?up)?\b", re.I)))
+_ANGLE_RX = (("low-angle", re.compile(r"\blow[- ]angle\b", re.I)), ("high-angle", re.compile(r"\bhigh[- ]angle\b", re.I)),
+             ("overhead", re.compile(r"\boverhead\b|\btop[- ]down\b", re.I)), ("eye-level", re.compile(r"\beye[- ]level\b", re.I)))
+_NEGATED_RX = re.compile(r"\b(?:never|no|not|don't|do not|without|avoid\w*|nothing)\b", re.I)
+_STATIC_RX = re.compile(r"\b(?:static|locked|lock-off|still|none)\b", re.I)
+_TRIGGERS = (("arrival", re.compile(r"\barriv\w*", re.I)), ("establishing", re.compile(r"\bestablish\w*", re.I)),
+             ("entrance", re.compile(r"\bentran\w*|\benter(?:s|ing)?\b", re.I)))
+_ARRIVAL_ACTION = re.compile(r"\b(?:arriv\w*|enters?|entering|walks? in|steps? in|pulls? up|approach\w*)\b", re.I)
+
+
+def grammar_enabled(bible: Mapping[str, Any]) -> bool:
+    return _flag(bible, GRAMMAR_FLAG)
+
+
+def _first_hit(text: str, table: Sequence[Tuple[str, "re.Pattern[str]"]]) -> Optional[str]:
+    return next((name for name, rx in table if rx.search(text)), None)
+
+
+def _band_move(text: Any) -> Optional[str]:
+    """The motion a grammar band's `movement` text asks for; None for static / "motivated only" / unclear."""
+    s = str(text or "")
+    if not s or _STATIC_RX.search(s) or _NEGATED_RX.search(s):
+        return None   # "slow push or locked" stays locked: the conservative reading
+    return _first_hit(s, _MOVE_RX)
+
+
+def read_grammar(project_dir: Optional[Path]) -> Dict[str, Any]:
+    """``{"locked_off", "rules", "bands", "scene_band"}`` from ``<project>/treatment.md``; empty dict without a treatment.
+
+    ``rules`` = camera rules that ask for something ("slow push on arrivals", "low angle on the establishing shot"):
+    ``{"on": arrival | establishing | entrance, "move": ..., "angle": ...}``. Prohibitions ("never handheld") are not rules."""
+    treat = read_treatment(project_dir)
+    if not treat:
+        return {}
+    data = _json_block(Path(treat["path"]).read_text(encoding="utf-8", errors="replace"))
+    grammar = data.get("grammar") if isinstance(data.get("grammar"), Mapping) else {}
+    bands_raw = grammar.get("bands") if isinstance(grammar.get("bands"), list) else []
+    camera_raw = grammar.get("camera_rules") if isinstance(grammar.get("camera_rules"), list) else []
+    rules: List[Dict[str, str]] = []
+    texts = _rule_texts(data) + [str(r.get("rule") if isinstance(r, Mapping) else r)
+                                 for r in camera_raw if r]
+    for text in texts:
+        # one rule line may hold a request and a prohibition ("Slow push on arrivals; never handheld."): judge per clause
+        for clause in re.split(r"[.;!?]+\s+|[.;!?]+$|,\s*(?=(?:and|but|never|no|not|without)\b)", text, flags=re.I):
+            on, move, angle = _first_hit(clause, _TRIGGERS), _first_hit(clause, _MOVE_RX), _first_hit(clause, _ANGLE_RX)
+            if on and (move or angle) and not _NEGATED_RX.search(clause):
+                rules.append({k: v for k, v in (("on", on), ("move", move), ("angle", angle)) if v})
+    bands = {str(b["id"]): _band_move(b.get("movement")) for b in bands_raw
+             if isinstance(b, Mapping) and b.get("id")}
+    scenes = data.get("scenes")
+    items = [(str(k), v) for k, v in scenes.items()] if isinstance(scenes, Mapping) else [
+        (str(v.get("id") or v.get("scene_id") or ""), v) for v in (scenes or []) if isinstance(v, Mapping)]
+    scene_band = {k: bands[str(v["grammar_band"])] for k, v in items
+                  if isinstance(v, Mapping) and str(v.get("grammar_band") or "") in bands and bands[str(v["grammar_band"])]}
+    return {"locked_off": treat["locked_off"], "rules": rules, "scene_band": scene_band}
+
+
+def shot_camera(grammar: Mapping[str, Any], beat: Mapping[str, Any], framing: str, eligible: bool = True,
+                new_scene: bool = False) -> Dict[str, str]:
+    """``{"motion", "angle"}`` the grammar asks for on this shot ({} when nothing). A dialogue beat, an insert / cutaway
+    (`eligible` False) and a locked-off treatment get no motion; the caller keeps any authored beat value."""
+    out: Dict[str, str] = {}
+    if not grammar or not eligible or beat.get("dialogue"):
+        return out
+    text = f"{beat.get('action_summary') or ''} {beat.get('shot_role') or ''}"
+    triggers = set()
+    if "wide" in str(framing or "").lower() or str(beat.get("shot_role") or "").strip().lower() == "establishing":
+        triggers.add("establishing")
+    if _ARRIVAL_ACTION.search(text) or (new_scene and "establishing" in triggers):   # the first wide of a place is its arrival
+        triggers.update(("arrival", "entrance"))
+    for rule in grammar.get("rules") or []:
+        if rule["on"] in triggers:
+            for key in ("move", "angle"):
+                if rule.get(key) and (key == "angle" or not grammar.get("locked_off")):
+                    out.setdefault("motion" if key == "move" else "angle", rule[key])
+    if "motion" not in out and not grammar.get("locked_off"):
+        move = (grammar.get("scene_band") or {}).get(str(beat.get("scene_id") or ""))
+        if move:
+            out["motion"] = move
+    return out
+
+
 def in_windows(windows: Sequence[str], beat_id: Optional[str], chapter_id: Optional[str],
                match_window: Callable[[str, Optional[str], Optional[str]], Tuple[bool, bool]]) -> bool:
     parent = str(beat_id).split("__")[0] if beat_id else beat_id  # director_pass / staging splits match the parent

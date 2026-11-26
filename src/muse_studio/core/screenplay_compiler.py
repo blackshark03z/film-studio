@@ -23,6 +23,7 @@ try:
     from . import kf_staging
     from . import causal_state as _causal
     from . import location_graph as _lgraph
+    from . import persona as _persona
     from .design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 except ImportError:
     from core import dialogue_budget as _budget
@@ -31,6 +32,7 @@ except ImportError:
     from core import kf_staging
     from core import causal_state as _causal
     from core import location_graph as _lgraph
+    from core import persona as _persona
     from core.design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 
 
@@ -153,6 +155,9 @@ class ScreenplayCompiler:
     # A line this short in a window this long invites padding or repeating ("The bet. The bet.", P1 S07).
     SHORT_LINE_MAX_WORDS = 3
     SHORT_LINE_WINDOW_S = 8.0
+    # shot_grammar_v1: used window of a dialogue shot that fits with room to spare (floor, and the longest line shortened)
+    DIALOGUE_FIT_MIN_S = 4.0
+    DIALOGUE_FIT_MAX_S = 8.0
 
     # Silent / action clip lengths. Muse renders every shot natively at 10 s (Owner 2026-11-25); a 5 s request is a
     # 10 s render cut down by the Muse agent, so every shot REQUESTS 10 s and we choose the used window by trim.
@@ -329,7 +334,7 @@ class ScreenplayCompiler:
             return None
         window = timing.get("speech_window_s") or [0.0, 0.0]
         speech_s = float(window[1]) - float(window[0])
-        shot_s = float(shot.get("duration_s") or 0.0)
+        shot_s = float(shot.get("target_trim_duration_s") or shot.get("duration_s") or 0.0)   # shot_grammar_v1 trims it
         if max(shot_s, speech_s) < cls.SHORT_LINE_WINDOW_S:
             return None
         return (
@@ -559,6 +564,47 @@ class ScreenplayCompiler:
             pname = str((char_map.get(primary_cid) or {}).get("name") or "").strip() or str(primary_cid)
             clause = f"{clause} The line is spoken by {pname} off screen: the voice is heard from outside the frame."
         return clause
+
+    @classmethod
+    def addressee_plan(
+        cls, bible: Mapping[str, Any], beat: Mapping[str, Any], primary_cid: Optional[str],
+        char_map: Mapping[str, Mapping[str, Any]], *, blk: Optional[Mapping[str, Any]], scene_cast: Sequence[str],
+        chars_present: Sequence[str], is_multi: bool, speaker_gaze: str,
+    ) -> Dict[str, str]:
+        """``addressee_v1``: the gaze texts of one dialogue shot. ``line`` leads the spoken line, ``reverse`` joins the
+        in-frame block, ``eyeline`` is the wording of a still that draws both. Empty without an addressee, or when the
+        beat's speaker is not the character this shot is built on. Dialogue text and timing are never touched."""
+        speaker = str(beat.get("speaker") or "").strip().lower()
+        info = char_map.get(primary_cid or "") or {}
+        if not speaker or not primary_cid \
+                or (speaker not in str(info.get("name") or "").lower() and speaker not in primary_cid.lower()):
+            return {}
+        from muse_studio.core import addressee as _addr
+        from muse_studio.core import director_pass as _dpass
+
+        target, authored_side = _dpass.addressee_of(dict(beat), dict(bible), primary_cid, scene_cast)
+        if not target:
+            return {}
+        names = {cid: str(c.get("name") or "").strip() or cid for cid, c in char_map.items()}
+        look, back = _addr.eyelines(primary_cid, target, authored_side, (blk or {}).get("marks"), speaker_gaze,
+                                    str((char_map.get(target) or {}).get("axis_gaze") or ""))
+        in_frame = list(blk.get("in_frame") or []) if blk else list(chars_present if is_multi else [primary_cid])
+        speaker_in = primary_cid in in_frame
+        out: Dict[str, str] = {}
+        line = _addr.gaze_line(primary_cid, target, look if speaker_in else None, names)
+        if line:
+            out["line"] = line
+        reverse = _addr.reverse_gaze_line(primary_cid, target, back, names) if target in in_frame else None
+        if reverse:
+            out["reverse"] = reverse
+            group = bool(blk) and (
+                (blk.get("tier") == "wide" and len(set(in_frame)) >= 2)
+                or cls.inframe_group_keyframe(blk, primary_cid, is_multi, chars_present))
+            if group:
+                own = (f"{names[primary_cid]} looks at {names[target]}{f', {look}' if look else ''}. "
+                       if speaker_in else "")
+                out["eyeline"] = own + reverse
+        return out
 
     # Words that describe a face (or what sits on it) in a `look_verbatim` clause.
     _FACE_TRAIT_RX = re.compile(
@@ -942,8 +988,13 @@ class ScreenplayCompiler:
         cs_states = _causal.resolve(bible, beats, cls._match_window_key) if _causal.causal_enabled(bible) else None
         # treatment_v1 (default OFF): treatment.md restraint governs post motion, its curve picks the climax
         treatment = _causal.read_treatment(treatment_dir) if _causal.treatment_enabled(bible) else {}
+        # shot_grammar_v1 (default OFF): the treatment's grammar table sets motion / angle and dialogue shot length
+        grammar = _causal.read_grammar(treatment_dir) if _causal.grammar_enabled(bible) else {}
+        grammar_on = _causal.grammar_enabled(bible)
         causal_warnings: List[str] = []
-        cast_cap = cls.routed_cast_cap(bible) if blk_states is not None else None
+        addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
+        persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
+        cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
         # location_graph_v1 (default OFF): time_of_day per shot, the matching time-variant plate
 
@@ -985,6 +1036,16 @@ class ScreenplayCompiler:
             if wardrobe:
                 sep = " " if char_desc.rstrip().endswith(".") else ". "
                 char_desc = f"{char_desc.rstrip()}{sep}{cls.wardrobe_sentence(wardrobe)}"
+            persona_cue = ""
+            if persona_on and primary_char and not face_free_insert:   # persona_v1 (WP-R): traits + a performance cue
+                traits = _persona.traits_text(primary_char)
+                if traits:
+                    sep = " " if char_desc.rstrip().endswith(".") else ". "
+                    char_desc = f"{char_desc.rstrip()}{sep}{traits}."
+                tone_text = f"{b.get('subtext') or ''} {b.get('acting_note') or ''} {b.get('tone') or ''} {b.get('action_summary') or ''}"
+                cue = str(b.get("performance") or "").strip() or _persona.emotion_behaviour(primary_char, tone_text)
+                if cue:   # authored `performance` always wins; the derived one only fills a beat that has none
+                    persona_cue = f" Performance: {cue.rstrip('.')}."
 
             voice_prof = primary_char.get("voice_profile", "calm, natural measured English voice")
             # Ưu tiên hướng nhìn DOP dàn dựng riêng theo cảnh (b["gaze"]), fallback về axis_gaze mặc định của nhân vật
@@ -1065,6 +1126,15 @@ class ScreenplayCompiler:
             if lg_graph is not None and not (b.get("lighting_mood") or "").strip():
                 lighting_mood = _lgraph.lighting_for(bible, b, lg_graph) or lighting_mood  # location_graph_v1
             raw_cam_motion = (b.get("camera_motion") or "static").strip()
+            if grammar:   # shot_grammar_v1 (WP-I): the treatment's grammar fills what the beat leaves open
+                cam_g = _causal.shot_camera(
+                    grammar, b, framing, new_scene=(chapter_id != prev_chapter) or (loc_id != prev_location),
+                    eligible=not (cutaway_type or state_insert or source_action or listener_reaction
+                                  or kf_staging.is_insert_item(b) or kf_staging.framing_tier(framing) == "close"
+                                  or str(b.get("shot_role") or "").strip().lower() in ("insert", "reaction", "cutaway")))
+                camera_angle = camera_angle or cam_g.get("angle")
+                if cam_g.get("motion") and raw_cam_motion.lower() in ("", "static", "locked", "locked-off", "none"):
+                    raw_cam_motion = cam_g["motion"]
             is_static_motion = raw_cam_motion.lower() in ("", "static", "locked", "locked-off", "none")
             force_native_cam = bool(b.get("force_native_camera_motion"))
             allow_camera_motion = (not is_static_motion) and ((not bool(dialogue)) or force_native_cam)
@@ -1138,6 +1208,7 @@ class ScreenplayCompiler:
             char_desc_punct = char_desc if char_desc.endswith(".") else f"{char_desc}."
 
             dialogue_timing = None
+            gaze: Dict[str, str] = {}   # addressee_v1: gaze texts of a dialogue shot
             if dialogue:
                 shot_duration_s = 10.0
                 target_trim_s = None
@@ -1152,6 +1223,12 @@ class ScreenplayCompiler:
                 else:
                     dialogue_timing = cls.estimate_dialogue_timing(dialogue, shot_duration_s)
                 speech_end = dialogue_timing["speech_window_s"][1]
+                if grammar_on and dialogue_timing["status"] == "FITS" and b.get("target_trim_duration_s") is None:
+                    # shot_grammar_v1 (WP-I): the used window follows the line, not a fixed 10 s: speech end + the tail,
+                    # rounded up to 0.5 s. The clip is still requested at 10 s; a long line keeps the whole clip.
+                    want = math.ceil((speech_end + cls.SPEECH_TAIL_S) * 2) / 2
+                    if want <= cls.DIALOGUE_FIT_MAX_S:
+                        target_trim_s = max(cls.DIALOGUE_FIT_MIN_S, want)
                 if pre_s:
                     pre_window = (
                         f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouth closed, natural breath, "
@@ -1175,6 +1252,14 @@ class ScreenplayCompiler:
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
                     cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map, spoken=True,
                                                        action_text=f"{action_safe} {opening_state}")
+                if addressee_on:
+                    gaze = cls.addressee_plan(
+                        bible, b, primary_cid, char_map, blk=blk,
+                        scene_cast=(blk_states[idx - 1].get("present") or []) if blk_states is not None else [],
+                        chars_present=chars_present, is_multi=is_multi, speaker_gaze=locked_gaze)
+                    if gaze.get("reverse"):
+                        cast_clause = f"{cast_clause} {gaze['reverse']}".strip()
+                gaze_lead = f"{gaze['line']} " if gaze.get("line") else ""
                 # Ghép mô tả đa nhân vật nếu là Two-Shot/OTS
                 if is_multi:
                     other_cids = [c for c in chars_present if c != primary_cid]
@@ -1184,6 +1269,9 @@ class ScreenplayCompiler:
                     other_wardrobe = cls._resolve_chapter_wardrobe(other_info, chapter_id, beat_id) if other_info else None
                     if other_desc and other_wardrobe:
                         other_desc = f"{other_desc.rstrip('.')}. {cls.wardrobe_sentence(other_wardrobe)}"
+                    other_traits = _persona.traits_text(other_info) if persona_on else ""
+                    if other_desc and other_traits:   # persona_v1: the other face in frame carries its traits too
+                        other_desc = f"{other_desc.rstrip('.')}. {other_traits}"
                     subject_block = (
                         f"Primary speaker: {char_desc} ({locked_gaze}). "
                         + (f"Other character present across the axis: {other_desc}." if other_desc else "")
@@ -1230,7 +1318,7 @@ class ScreenplayCompiler:
                     f"Setting ({loc_name}): {loc_desc}. {set_facts_str} "
                     f"{subject_block} {prop_notes} "
                     f"{pre_window}"
-                    f"[{speech_start:g}-{speech_end:g}s] {speech_lead} \"{dialogue}\"{off_line} "
+                    f"[{speech_start:g}-{speech_end:g}s] {gaze_lead}{speech_lead} \"{dialogue}\"{off_line} "
                     f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
                     f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                     f"No further words from anyone after the line. "
@@ -1245,7 +1333,7 @@ class ScreenplayCompiler:
                         "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
                         "Timeline": (
                             f"{pre_window}"
-                            f"[{speech_start:g}-{speech_end:g}s] {speech_lead} \"{dialogue}\"{off_line} "
+                            f"[{speech_start:g}-{speech_end:g}s] {gaze_lead}{speech_lead} \"{dialogue}\"{off_line} "
                             f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
                             f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                             f"No further words from anyone after the line."
@@ -1372,7 +1460,7 @@ class ScreenplayCompiler:
                         f"[0.5-{dur_int - 0.5:.1f}s] {action_safe} {silence_clause} {hand_clause} "
                         f"[{dur_int - 0.5:.1f}-{dur_int}s] Posture settles naturally. No head nodding or shaking. "
                     )
-                    subject = f"Subject: {char_desc_punct} {prop_notes}"
+                    subject = f"Subject: {char_desc_punct}{persona_cue} {prop_notes}"
 
                 prompt = (
                     f"{opening}"
@@ -1455,7 +1543,9 @@ class ScreenplayCompiler:
                           if lg_tod else None)
             if lg_variant:  # location_graph_v1: a still drawn on one time-variant plate never serves another (before ps_)
                 ctx_parts.append("tod_" + lg_variant)
-            if prop_state_carried:  # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it
+            if gaze.get("eyeline"):  # addressee_v1: a still drawn with other eyelines never serves this shot (before ps_)
+                ctx_parts.append("ey_" + hashlib.sha256(gaze["eyeline"].encode("utf-8")).hexdigest()[:8])
+            if prop_state_carried: # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it
                 ctx_parts.append("ps_" + hashlib.sha256(prop_state_carried.encode("utf-8")).hexdigest()[:8])
             ctx_suffix = ("__" + "__".join(ctx_parts)) if ctx_parts else ""
             kf_key = f"{loc_id}__{framing_slug}__{cast_slug}{ctx_suffix}__{prop_tag}"
@@ -1607,6 +1697,8 @@ class ScreenplayCompiler:
                 shots[-1]["key_prop_state_rekey"] = rekey
             if opening_state:
                 shots[-1]["opening_state"] = opening_state
+            if gaze.get("eyeline"):
+                shots[-1]["eyeline"] = gaze["eyeline"]
             if lg_tod:
                 shots[-1]["time_of_day"] = lg_tod
             if cs is not None:

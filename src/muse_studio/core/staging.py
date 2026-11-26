@@ -5,6 +5,11 @@ import json
 import re
 from typing import Any, Dict, List, Tuple
 
+try:
+    from . import persona as persona_mod
+except ImportError:  # pragma: no cover - legacy flat import path
+    from core import persona as persona_mod
+
 
 _OLD_PROP_ACTION = re.compile(
     r"(?:A hand moves into frame and gently rests on |"
@@ -166,6 +171,7 @@ def plan_staging(
     }
     budget = int(len(source) * min(0.20, max(0.0, max_extra_ratio)))
     characters = {c["id"]: c for c in bible.get("characters", [])}
+    persona_on = persona_mod.enabled(bible)   # persona_v1 (default OFF)
     props = {p["id"]: p for p in bible.get("props_ledger") or [] if isinstance(p, dict) and p.get("id")}
     default_location = next((loc["id"] for loc in bible.get("locations", [])), "LOC_DEFAULT")
     used_shots = {beat["shot_id"] for beat in source}
@@ -270,6 +276,11 @@ def plan_staging(
                     target_trim_duration_s=2.5,
                     action_summary=f"{listener} silently takes in the line with a restrained reaction.",
                 )
+                if persona_on and not plan.get("visible_behavior"):
+                    # persona_v1: the listener's own reaction rule replaces the stock line (authored behaviour wins below)
+                    line = persona_mod.reaction_text(characters[cid], listener, _text(beat.get("subtext")))
+                    if line:
+                        visual["action_summary"] = line
                 if plan.get("visible_behavior"):
                     # Authored behavior is a sequence; keep the whole take for the edit.
                     visual.update(action_summary=plan["visible_behavior"], target_trim_duration_s=5.0)
