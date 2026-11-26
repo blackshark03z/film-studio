@@ -196,3 +196,24 @@ def test_bridge_two_shot_honours_blocking_marks_in_subject_and_ref_pack(tmp_path
     assert "Image 1 is the screen-left character identity" in p, p
     assert "Image 2 is the screen-right character identity" in p, p
 
+
+def test_causal_state_and_blocking_coexist_in_keyframe_prompt(tmp_path):
+    project = fx.make_project(tmp_path / "p", blocking=True)
+    bible = json.loads((project / "story_bible.json").read_text(encoding="utf-8"))
+    bible["world_rules"]["causal_state_v1"] = True
+    bible["world_rules"]["ref_pack_v2"] = True
+    bible["props_ledger"] = [
+        {"id": "PROP_BUCKET", "name": "bucket of nails", "keywords": ["bucket"],
+         "state_tracking": {"B1": "standing upright beside the fence post", "B5": "kicked over on its side, nails spilled"}}
+    ]
+    (project / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    _, doc = fx.digest(project)
+    s5 = next(s for s in doc["manifest"]["shots"] if s["beat_id"] == "B5")
+    kf5 = next(k for k in doc["kf"] if k["id"] == s5["keyframe_key"])
+    # Causal state keeps "kicked over / nails spilled" out of B5's still and keeps "standing upright" in Starting state,
+    # while blocking v2 supplies the side-crop plate for Bryce (screen-left).
+    assert "Starting state (first frame, before the action)" in kf5["prompt"], kf5["prompt"]
+    assert "standing upright" in kf5["prompt"] and "nails spilled" not in kf5["prompt"], kf5["prompt"]
+    assert any(r.startswith("LOC_YARD__side_left_") for r in kf5["refs"]), kf5["refs"]
+
+

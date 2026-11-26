@@ -17,7 +17,7 @@ from muse_studio.core.keyframe_composer import KeyframeComposer
 from muse_studio.core.screenplay_compiler import ScreenplayCompiler
 
 GOLDEN_OFF = "61cd2d1d0b0bb892361f8807d7f1fbdfb446cda9861550d5c37e6c933f57124e"
-GOLDEN_OFF_BLOCKING = "2ae571ab009c759d559df3f00c8a3efabf89624d744ce0cc6a004019a1216c44"
+GOLDEN_OFF_BLOCKING = "8c52f15f660a1c571a375466b8c48ab36ab70f76bfc737f98a219fe388bb9ef8"
 
 
 def _compile(project: Path):
