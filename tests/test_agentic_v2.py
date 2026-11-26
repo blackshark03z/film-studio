@@ -210,7 +210,96 @@ def test_scene_incremental_conformer_cache_and_invalidation(tmp_path):
     assert sc1 in stale["ready_scenes"]
 
 
-def test_capability_router_and_film08_agentic_plan_readonly_cli():
+def _build_approved_film03(tmp_path: Path) -> tuple[Path, int]:
+    """Build a self-contained copy of film03 with genuine Gate 1-6 PASS evidence on disk."""
+    from film_pipeline.production import deliver as DL
+    from film_pipeline.production import gate_checks as GC
+    from film_pipeline.production import lock as L
+    from film_pipeline.production.edit import EditEvent, EditSection
+    from film_pipeline.production.master_qc import MasterQc, MasterSpec
+    from film_pipeline.production.qc_model import MIN_LEVEL, GroupCheck
+
+    root = _copy_film03(tmp_path)
+    # film03 predates the CROSS_CUT_DEPENDENCY rule on SC02_g2 ("drops" -> deterministic "places")
+    shots_p = root / "04_shots.json"
+    shots_p.write_text(
+        shots_p.read_text(encoding="utf-8").replace("drops it in the trash bin", "places it in the trash bin"),
+        encoding="utf-8",
+    )
+    pkg = load_package(root)
+    plan_dir = GC.plan_dir(root)
+    plan_package(pkg, plan_dir, approve_storyboard="Reviewer")
+
+    takes_dir = root / "media" / "takes"
+    takes_dir.mkdir(parents=True, exist_ok=True)
+    sample = tmp_path / "_sample.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=1",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:duration=1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(sample),
+    ], check=True)
+    sample_bytes = sample.read_bytes()
+    gens = pkg.typed["shots"].generations
+    events = []
+    for idx, decl in enumerate(gens):
+        gid = decl.generation_id
+        clip = takes_dir / f"{gid}_t1.mp4"
+        # Append a 16-byte valid MP4 'free' box so every generation has unique bytes without re-encoding.
+        clip.write_bytes(sample_bytes + b"\x00\x00\x00\x10free" + f"{idx:08d}".encode("ascii"))
+        prompt_file = plan_dir / "prompts" / f"{gid}.txt"
+        prompt_text = prompt_file.read_text(encoding="utf-8").strip()
+        entry, _ = T.register_take(
+            root, pkg.header.film_id, gid, clip,
+            prompt_text=prompt_text, route="flow", model="m", credits=6.0, shot_version=decl.version,
+        )
+        sheet = T.dailies_template(pkg, entry)
+        for c in sheet["qc"]["checks"]:
+            c.update(result="PASS", level=MIN_LEVEL[c["group"]], evidence="reviews/x.png", reviewer="human:owner")
+        T.ingest_review(root, pkg.header.film_id, sheet)
+        events.append(EditEvent(event_id=gid, take_id=entry.take_id, generation_id=gid))
+
+    (root / "05_edit.json").write_text(EditSection(events=events).model_dump_json(indent=2), encoding="utf-8")
+    lock_rec = L.lock_picture(load_package(root), "human:owner", "approved for test")
+    (root / "06_post.json").write_text(
+        json.dumps({"master_qc": {"locked_against": lock_rec["edl_sha256"]}}, indent=2), encoding="utf-8"
+    )
+    qc_dir = root / "qc"
+    qc_dir.mkdir(parents=True, exist_ok=True)
+    mqc = MasterQc(
+        film_id=pkg.header.film_id, video="media/cut/mixed.mp4", sha256="0" * 64, spec=MasterSpec(),
+        checks=[GroupCheck(group="technical", result="PASS", level="CUT", evidence="qc/master_qc.json", reviewer="auto:master_qc")],
+    )
+    (qc_dir / "master_qc.json").write_text(mqc.model_dump_json(indent=2), encoding="utf-8")
+
+    archive = root / "delivery"
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "qc").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(qc_dir / "master_qc.json", archive / "qc" / "master_qc.json")
+    DL.copy_package(root, archive / "package")
+    manifest = DL.ArchiveManifest(
+        film_id=pkg.header.film_id, title=pkg.header.title, created="2026-11-27T00:00:00+00:00",
+        release_ready=True, ai_label=pkg.header.disclosure.ai_label,
+        picture_lock={"locked": True, "fresh": True, "lock_edl_sha256": lock_rec["edl_sha256"], "locked_by": "human:owner"},
+        masters={}, files=DL.inventory(archive), external_dependencies=[], findings=[],
+    )
+    (archive / DL.MANIFEST).write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    msha = DL.sha256_file(archive / DL.MANIFEST)
+    (root / "07_delivery.json").write_text(json.dumps({
+        "delivery": {
+            "manifest": "delivery/MANIFEST.json",
+            "manifest_sha256": msha,
+            "release_ready": True,
+            "files": len(manifest.files),
+            "ai_label": pkg.header.disclosure.ai_label,
+            "locked_against": lock_rec["edl_sha256"],
+            "owner_acceptance": {"by": "Owner", "at": "2026-11-27T00:00:00+00:00", "manifest_sha256": msha},
+        }
+    }, indent=2), encoding="utf-8")
+    return root, len(gens)
+
+
+def test_capability_router_and_film08_agentic_plan_readonly_cli(tmp_path):
     cr = CapabilityRouter()
     probe = cr.route_shot(SimpleNamespace(generation_id="g1", visible=["A"]), blocking_probe=True)
     muse = cr.route_shot(SimpleNamespace(generation_id="g2", visible=[]), multi_location_cast_anchor=True, strict_face_lock_from_still=False)
@@ -220,6 +309,23 @@ def test_capability_router_and_film08_agentic_plan_readonly_cli():
     assert muse["lane"] == "muse_gateway"
     assert flow["lane"] == "flow_omni_flash" and flow["budget_blocked"] is False
     assert low["lane"] == "flow_omni_flash" and low["budget_blocked"] is True
+
+    # Hermetic end-to-end CLI proof of CP1/CP2/CP3 == APPROVED (independent of gitignored local media/)
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        approved_root, total_gens = _build_approved_film03(tmp_path)
+        cli_ok = subprocess.run(
+            [sys.executable, str(TOOL), "agentic-plan", "--film", str(approved_root)],
+            capture_output=True, text=True, cwd=ROOT,
+        )
+        assert cli_ok.returncode == 0, cli_ok.stderr
+        ok_data = json.loads(cli_ok.stdout)
+        assert ok_data["readonly"] is True
+        assert ok_data["waves"]["accepted_count"] == total_gens
+        assert ok_data["waves"]["remaining_count"] == 0
+        assert ok_data["waves"]["ready_frontier"] == []
+        assert ok_data["checkpoints"]["CP1_brief_cast_budget"]["status"] == "APPROVED"
+        assert ok_data["checkpoints"]["CP2_pilot_scene_reel"]["status"] == "APPROVED"
+        assert ok_data["checkpoints"]["CP3_master_acceptance"]["status"] == "APPROVED"
 
     if not FILM08.is_dir():
         return
@@ -233,8 +339,22 @@ def test_capability_router_and_film08_agentic_plan_readonly_cli():
     assert data["waves"]["accepted_count"] == 300
     assert data["waves"]["remaining_count"] == 0
     assert data["waves"]["ready_frontier"] == []
-    assert data["checkpoints"]["CP1_brief_cast_budget"]["status"] == "APPROVED"
-    # film08 Gate 6 was accepted by the Owner on 2026-11-19, so both checkpoints read APPROVED
-    assert data["checkpoints"]["CP2_pilot_scene_reel"]["status"] == "APPROVED"
-    assert data["checkpoints"]["CP3_master_acceptance"]["status"] == "APPROVED"
     assert data["incremental_conform"]["total_scenes"] == 12
+    assert data["gates"]["1"] == "PASS" and data["gates"]["2"] == "PASS"
+    # films/.gitignore ignores */media/ and */delivery/. On a checkout carrying local media/delivery,
+    # film08 Gates 1-6 PASS (Owner accepted 2026-11-19); on a clean git checkout without local media,
+    # honest gates BLOCK on missing media/plan/gate3.json and media/takes/*.mp4.
+    has_local_media = (
+        (FILM08 / "media" / "plan" / "gate3.json").is_file()
+        and (FILM08 / "media" / "takes").is_dir()
+        and (FILM08 / "media" / "deliveries").is_dir()
+    )
+    if has_local_media:
+        assert data["checkpoints"]["CP1_brief_cast_budget"]["status"] == "APPROVED"
+        assert data["checkpoints"]["CP2_pilot_scene_reel"]["status"] == "APPROVED"
+        assert data["checkpoints"]["CP3_master_acceptance"]["status"] == "APPROVED"
+    else:
+        assert data["gates"]["3"] == "BLOCK"
+        assert data["checkpoints"]["CP1_brief_cast_budget"]["status"] == "BLOCKED"
+        assert data["checkpoints"]["CP2_pilot_scene_reel"]["status"] == "READY_FOR_PILOT_REVIEW"
+        assert data["checkpoints"]["CP3_master_acceptance"]["status"] == "BLOCKED"

@@ -45,7 +45,6 @@ FAST_MUSE = [f"{MUSE_TESTS}/{name}" for name in (
 # AFP tests that fail on this workstation for environmental reasons (a missing local file, not a code defect).
 # Honoured ONLY with `--allow-known-env-failures`; by default every failure fails the run.
 KNOWN_ENV_FAILURES = frozenset({
-    "tests/test_agentic_v2.py::test_capability_router_and_film08_agentic_plan_readonly_cli",
     "tests/test_defect_custody.py::test_real_film06_07_08_reviews_still_load_and_gate4_is_unchanged",
 })
 
