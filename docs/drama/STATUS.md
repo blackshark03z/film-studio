@@ -323,6 +323,9 @@
   keyframe reuse fixed with 'ig1' key tag + shared inframe_group_keyframe, dedupe in_frame, wording "people in this
   shot"; commit pending. Follow-ups (not in WP-A): off-frame speaker / empty in_frame keeps legacy solo clause;
   listener action that moves lips vs "mouth closed"; two-shot label with 3 in frame. No more Codex rounds on A/M.
+- 2026-11-26 final: WP-M 97e42d76 (a fill with its own still/take is frozen by its own shot/beat id; stale error
+  report rewritten on resume) reviewed OK, 142 passed rerun. WP-A 57d3f1e3 (r3 fixes committed) 66 passed rerun.
+  All 6 branches pairwise merge-tree CLEAN and CLEAN vs main. Ready to merge in the order above once agy is done.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
