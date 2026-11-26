@@ -989,14 +989,14 @@ class ScreenplayCompiler:
                     str(k) for fld in ("state_in", "state_out") if isinstance(b.get(fld), dict) for k in b[fld]]))
                 char_state = _causal.character_state_enabled(bible)  # WP-E: character attributes + H12 merge
                 if char_state:
-                    cs_relevant += _causal.character_state_ids(cs, chars_present)
+                    cs_relevant = list(dict.fromkeys(cs_relevant + _causal.character_state_ids(cs, chars_present)))
                 if not stage:
                     prop_notes = " ".join(n for n in (
                         _causal.video_state_note(eid, cs, bible, opening_state) for eid in cs_relevant) if n)
                 if not (state_insert or source_action):
                     kf_state_in = _causal.keyframe_state_text(cs, cs_relevant, bible, opening_state, char_state)
                     kf_context, kf_warn = _causal.keyframe_context(
-                        kf_state_in, action_safe, opening_state, bool(cs["changed"]))
+                        kf_state_in, action_safe, opening_state, _causal.state_changes(cs))
                     if kf_warn:
                         causal_warnings.append(f"{kf_warn} ({beat_id})")
                 for w in cs["warnings"]:

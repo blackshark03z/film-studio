@@ -164,3 +164,69 @@ def test_compile_puts_the_character_state_in_the_still_and_the_video_note(tmp_pa
     assert f"Andre (injury): {INJURY}" in by["B4"]["kf_state_in"]
     assert "Andre (injury)" not in by["B2"]["kf_state_in"]  # Bryce and the kid are on screen, not Andre
     assert "Character continuity (Andre, injury)" in by["B4"]["compiled_prompt"]
+
+
+# ------------------------------------------------------------------------------------------- review round 1 fixes
+def test_a_plain_beat_window_never_reaches_an_inserted_series_beat():
+    beats = cf.beats()
+    beats[0]["beat_id"] = "BA05"
+    res = cs.resolve(_bible(ledger={"B5": {"injury": INJURY}}), beats, MATCH)
+    assert "CHAR_ANDRE.injury" not in res[0]["state_in"] and "CHAR_ANDRE.injury" not in res[0]["state_out"]
+
+
+def test_a_dotted_prop_id_stays_a_prop():
+    state = {"state_in": {"PROP_BUCKET.wet": "full"}, "state_out": {"PROP_BUCKET.wet": "full"}}
+    for bible in (cf.bible(causal=True), _bible()):
+        bible["props_ledger"][0]["id"] = "PROP_BUCKET.wet"
+        assert cs.video_state_note("PROP_BUCKET.wet", state, bible).startswith("Prop continuity")
+
+
+def test_a_first_character_state_caused_by_the_action_keeps_the_action_out_of_the_still():
+    beats = cf.beats()
+    beats[0]["action_summary"] = "Andre falls into the trough and comes up soaked."
+    state = cs.resolve(_bible(ledger={"B1": {"wet": "soaked"}}), beats, MATCH)[0]
+    state["changed"] = []
+    assert cs.state_changes(state)
+    assert not cs.state_changes({"changed": [], "warnings": [{"code": cs.STATE_FIRST_AT_CHANGE, "entity": "PROP_X"}]})
+
+
+def test_another_characters_description_does_not_hide_this_ones_state():
+    bible = _bible()
+    assert not cs.opening_names_attr("Bryce is wet beside Andre.", "CHAR_ANDRE", "wet", bible)
+    assert cs.opening_names_attr("Andre stands, dripping wet, facing Bryce.", "CHAR_ANDRE", "wet", bible)
+    assert cs.opening_names_attr("Soaking wet at the gate.", "CHAR_ANDRE", "wet", bible)
+    assert not cs.opening_names_attr("Andre adjusts his scarf by the broken fence.", "CHAR_ANDRE", "injury", bible)
+
+
+def test_partial_recovery_is_not_a_clear():
+    text = "no longer bleeding, still bruised"
+    res = cs.resolve(_bible(ledger={"B1": {"injury": text}}), cf.beats(), MATCH)
+    assert res[0]["state_in"]["CHAR_ANDRE.injury"] == text
+
+
+def test_described_states_are_not_actions():
+    for text in ("Andre stands beside the open gate and empty bucket.", "The gate stays closed beside the half-filled pail."):
+        assert cs.multi_action_warning({"beat_id": "X", "action_summary": text}, True) is None, text
+    assert cs.multi_action_warning({"beat_id": "X", "action_summary": "Andre sits, opens the box and spills it."}, True)
+
+
+def test_authored_state_in_for_a_character_is_not_written_twice(tmp_path):
+    p = _project(tmp_path, _bible())
+    beats = cf.beats()
+    beats[3]["state_in"] = {"CHAR_ANDRE.injury": "split lip"}
+    (p / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    shot = {s["beat_id"]: s for s in _compile(p)["shots"]}["B4"]
+    assert shot["kf_state_in"].count("Andre (injury)") == 1
+    assert shot["compiled_prompt"].count("Character continuity (Andre, injury)") == 1
+
+
+def test_take_chaining_opening_wins_and_wardrobe_condition_travels():
+    bible = _bible(ledger={"B1": {"wet": "soaked", "wardrobe": "left sleeve torn"}})
+    shot = {"shot_id": "S1", "order": 1, "beat_id": "B2", "chapter_id": "CH01", "location": "LOC_YARD",
+            "characters_present": ["CHAR_ANDRE"], "action_summary": "Andre stands.", "opening_state": "Andre is dry.",
+            "state_in": {"CHAR_ANDRE.wet": "soaked", "CHAR_ANDRE.wardrobe": "left sleeve torn"}}
+    state = tc.continuity_states(bible, [], [shot])["S1"]
+    assert state["characters"]["CHAR_ANDRE"]["wet"] is None
+    assert "wardrobe condition left sleeve torn" in tc.continuity_sentence(state)
+    off = tc.continuity_states(_bible(character=False), [], [shot])["S1"]
+    assert "wardrobe_state" not in off["characters"]["CHAR_ANDRE"]

@@ -192,7 +192,7 @@ def keyframe_state_text(state: Mapping[str, Any], relevant: Sequence[str], bible
 
 def video_state_note(eid: str, state: Mapping[str, Any], bible: Mapping[str, Any], opening_state: str = "") -> str:
     """The video-prompt line for one relevant entity: the start, and the change to ``state_out`` if any."""
-    if "." in eid:  # character_state_v1: "<character id>.<attribute>"
+    if character_key(eid, bible):  # character_state_v1: "<character id>.<attribute>"
         return _char_video_note(eid, state, bible, opening_state)
     label = entity_label(eid, bible)
     s_in = (state.get("state_in") or {}).get(eid)
@@ -439,11 +439,13 @@ def in_windows(windows: Sequence[str], beat_id: Optional[str], chapter_id: Optio
 # is stored as ``CLEARED``.
 CHAR_ATTRS = ("injury", "wet", "dirty", "wardrobe")
 CLEARED = "none"
-_CLEAR_RE = re.compile(r"^(?:none|nothing|clear(?:ed)?|healed|dry(?: again)?|dried|clean(?:ed(?: up)?)?|gone|no longer\b.*)$",
-                       re.IGNORECASE)
+_CLEAR_RE = re.compile(r"^(?:none|nothing|clear(?:ed)?|healed|dry(?: again)?|dried|clean(?:ed(?: up)?)?|gone|"
+                       r"no longer (?:injured|hurt|wounded|wet|dirty))$", re.IGNORECASE)
 _ATTR_RX = {
-    "injury": re.compile(r"\b(?:injur\w*|wound\w*|cut|gash\w*|bleed\w*|blood\w*|bruis\w*|black eye|limp\w*|swollen|scar\w*|"
-                         r"bandag\w*|broken|sprain\w*|hurt)\b", re.IGNORECASE),
+    "injury": re.compile(r"\b(?:injur\w*|wound\w*|gash\w*|bleed\w*|blood\w*|bruis\w*|black eye|limp(?:s|ing)?|swollen|"
+                         r"scar(?:s|red)?|bandag\w*|sprain\w*|hurt|(?:a|his|her|their|deep|small) cut|"
+                         r"cut (?:on|over|above|below|across)|(?:split|cut|bloody) lip|"
+                         r"broken (?:nose|arm|leg|rib|ribs|hand|finger|jaw|wrist))\b", re.IGNORECASE),
     "wet": re.compile(r"\b(?:wet|soak\w*|drench\w*|damp|dripping|sodden|dry|dried)\b", re.IGNORECASE),
     "dirty": re.compile(r"\b(?:dirt\w*|mud\w*|dust\w*|soot\w*|grim\w*|stain\w*|filth\w*|clean\w*)\b", re.IGNORECASE),
     "wardrobe": re.compile(r"\b(?:shirt|jacket|coat|dress\w*|suit|hat|wear\w*|uniform|torn|sleeves?|collar|trousers|pants|"
@@ -464,6 +466,13 @@ _HOLD_FAMILY_RE = re.compile(r"\b(?:held|hold\w*|grip\w*|carr\w*|clutch\w*|grasp
 # not a state change: "opens his eyes", "opens her mouth"
 _BODY_OPEN_RE = re.compile(r"\bopen(?:s|ed|ing)?\s+(?:his|her|their|my|your|its)\s+(?:eyes?|mouth|hands?|fists?|arms?)\b",
                            re.IGNORECASE)
+
+
+_SERIES_ID_RE = re.compile(r"^b[a-z][_\-]?\d+", re.IGNORECASE)  # an inserted beat ("BA05")
+_STOP_WORDS = frozenset("the and his her its their with from into over onto for off out but not are was has had one two "
+                        "still".split())
+_COPULAS = frozenset("is are was were stays stay remains remain stands stand sits sit lies lie half wide".split())
+_TITLES = frozenset("mrs miss sir the old young".split())
 
 
 def character_state_enabled(bible: Mapping[str, Any]) -> bool:
@@ -515,6 +524,8 @@ def _char_ledger_step(ledger: Sequence[Tuple[str, Mapping[str, Any], str, Dict[s
         beat_val = ch_val = None
         for win, val in windows.items():
             bm, cm = match_window(str(win), chapter, key)
+            if bm and _SERIES_ID_RE.match(key) and str(win).strip().upper() != key.strip().upper():
+                bm = False  # "B5" is not the inserted beat "BA05": no state without its own source beat
             if bm and beat_val is None:
                 beat_val = val
             if cm and ch_val is None:
@@ -523,7 +534,7 @@ def _char_ledger_step(ledger: Sequence[Tuple[str, Mapping[str, Any], str, Dict[s
             ledger_out[eid] = beat_val
             if eid not in s_in:
                 if (cid in present or mentions(action, char)) and _char_attr_changes(action, attr):
-                    warnings.append({"code": STATE_FIRST_AT_CHANGE, "entity": eid, "message": (
+                    warnings.append({"code": STATE_FIRST_AT_CHANGE, "entity": eid, "character": True, "message": (
                         f"first ledger state '{beat_val}' is the result of this beat's action; the start is "
                         "unknown, author beat state_in or an earlier ledger entry")})
                 else:
@@ -539,14 +550,14 @@ def character_state_ids(state: Mapping[str, Any], chars_present: Sequence[str]) 
     """The ``<character id>.<attribute>`` keys of ``state_in`` / ``state_out`` that belong to characters in the shot."""
     present = {str(c) for c in chars_present or []}
     keys = list(dict.fromkeys(list(state.get("state_in") or {}) + list(state.get("state_out") or {})))
-    return [k for k in keys if "." in k and k.split(".", 1)[0] in present and k.split(".", 1)[1] in CHAR_ATTRS]
+    return [k for k in keys if k.rpartition(".")[0] in present and k.rpartition(".")[2] in CHAR_ATTRS]
 
 
 def character_attr_values(values: Mapping[str, Any], cid: str) -> Dict[str, Optional[str]]:
     """``{attribute: text or None}`` of one character from a ``state_in`` / ``state_out`` dict (None = cleared)."""
     out: Dict[str, Optional[str]] = {}
     for k, v in (values or {}).items():
-        base, _, attr = str(k).partition(".")
+        base, _, attr = str(k).rpartition(".")
         if base == cid and attr in CHAR_ATTRS:
             out[attr] = None if is_cleared(v) else str(v)
     return out
@@ -561,12 +572,13 @@ def _name_tokens(bible: Mapping[str, Any]) -> set:
     for coll in ("characters", "props_ledger"):
         for e in bible.get(coll) or []:
             if isinstance(e, Mapping):
-                toks.update(t for t in re.findall(r"[a-z]+", str(e.get("name") or "").lower()) if len(t) >= 4)
+                toks.update(t[:4] for t in re.findall(r"[a-z]+", str(e.get("name") or "").lower()) if len(t) >= 3)
     return toks
 
 
 def _content_words(text: str, skip: set) -> set:
-    return {w[:4] for w in re.findall(r"[a-z]+", text.lower()) if len(w) >= 4 and w not in skip}
+    words = (w for w in re.findall(r"[a-z]+", text.lower()) if len(w) >= 3 and w not in _STOP_WORDS)
+    return {w[:4] for w in words} - skip
 
 
 def _clause_named(clause: str, opening: str, skip: set) -> bool:
@@ -579,11 +591,12 @@ def _clause_named(clause: str, opening: str, skip: set) -> bool:
 def _attribute_part(eid: str, val: str, bible: Mapping[str, Any], opening_state: str) -> str:
     """One entry of the keyframe's starting-state sentence, per attribute: a character attribute is dropped when the
     opening state names that attribute; a prop's state loses only the clauses the opening state names."""
-    if "." in eid:
-        cid, attr = eid.split(".", 1)
-        if is_cleared(val) or (opening_state and attr in _ATTR_RX and _ATTR_RX[attr].search(opening_state)):
+    key = character_key(eid, bible)
+    if key:
+        cid, attr = key
+        if is_cleared(val) or opening_names_attr(opening_state, cid, attr, bible):
             return ""
-        return f"{_char_name(cid, bible)} ({attr}): {val}"
+        return f"{_char_name(cid, bible)} ({_attr_label(attr)}): {val}"
     ent = entity(eid, bible)
     label = entity_label(eid, bible)
     if not opening_state or not mentions(opening_state, ent):
@@ -595,12 +608,12 @@ def _attribute_part(eid: str, val: str, bible: Mapping[str, Any], opening_state:
 
 def _char_video_note(eid: str, state: Mapping[str, Any], bible: Mapping[str, Any], opening_state: str = "") -> str:
     """The video-prompt line for one character attribute (``video_state_note`` for a ``<character id>.<attribute>``)."""
-    cid, attr = eid.split(".", 1)
-    label = f"{_char_name(cid, bible)}, {attr}"
+    cid, attr = eid.rsplit(".", 1)
+    label = f"{_char_name(cid, bible)}, {_attr_label(attr)}"
     raw_in = (state.get("state_in") or {}).get(eid)
     s_out = (state.get("state_out") or {}).get(eid)
     s_in = None if is_cleared(raw_in) else raw_in
-    named = bool(opening_state and attr in _ATTR_RX and _ATTR_RX[attr].search(opening_state))
+    named = opening_names_attr(opening_state, cid, attr, bible)
     start = "as in the opening frame" if named else (s_in or "")
     if s_out and s_out != raw_in:
         end = "it is gone" if is_cleared(s_out) else s_out
@@ -617,5 +630,64 @@ def _ordered_events(text: str) -> List[str]:
     """H11: contact verbs and ordered state changes ("opens", "drops", "spills", ...) of an action text, each occurrence
     once. ``multi_action_warning`` warns on two or more."""
     events = list(dependent_actions(text))
-    events += [m.group(0).lower() for m in _CHANGE_RE.finditer(_BODY_OPEN_RE.sub(" ", text or ""))]
+    clean = _BODY_OPEN_RE.sub(" ", text or "")
+    for m in _CHANGE_RE.finditer(clean):
+        word = m.group(0).lower()
+        if word in ("open", "empty"):  # the bare form reads as an adjective ("the open gate", "an empty bucket")
+            continue
+        prev = re.search(r"([a-z']+)[\s-]+$", clean[:m.start()].lower())
+        before = prev.group(1) if prev else ""
+        if before in _DETERMINERS or (before in _COPULAS and not word.endswith("ing")):
+            continue  # "the closed door", "the gate stays closed", "half-filled"
+        events.append(word)
     return events
+
+
+def character_key(eid: str, bible: Mapping[str, Any]) -> Optional[Tuple[str, str]]:
+    """``(character id, attribute)`` when ``eid`` is a character-ledger key and the flag is on, else None (a prop whose
+    id carries a dot stays a prop)."""
+    if not character_state_enabled(bible):
+        return None
+    cid, _, attr = str(eid).rpartition(".")
+    if attr not in CHAR_ATTRS:
+        return None
+    if any(isinstance(p, Mapping) and str(p.get("id")) == str(eid) for p in bible.get("props_ledger") or []):
+        return None
+    known = any(isinstance(c, Mapping) and str(c.get("id")) == cid for c in bible.get("characters") or [])
+    return (cid, attr) if known else None
+
+
+def _attr_label(attr: str) -> str:
+    """The outfit belongs to ``wardrobe_by_chapter``; the ledger's ``wardrobe`` is its condition (torn, unbuttoned)."""
+    return "wardrobe condition" if attr == "wardrobe" else attr
+
+
+def _char_name_rx(char: Mapping[str, Any]) -> Optional["re.Pattern[str]"]:
+    name = str(char.get("name") or "").strip()
+    parts = [name] + [w for w in re.findall(r"[A-Za-z']+", name) if len(w) >= 3 and w.lower() not in _TITLES]
+    parts = [re.escape(p) for p in dict.fromkeys(parts) if p]
+    return re.compile(rf"\b(?:{'|'.join(parts)})\b", re.IGNORECASE) if parts else None
+
+
+def opening_names_attr(opening: str, cid: str, attr: str, bible: Mapping[str, Any]) -> bool:
+    """True when the opening state speaks about this attribute of THIS character: an attribute word whose nearest name
+    before it in the sentence (else the first one after it) is the character, or a sentence that names nobody."""
+    if not opening or attr not in _ATTR_RX:
+        return False
+    patterns = [(str(c.get("id")), _char_name_rx(c)) for c in bible.get("characters") or [] if isinstance(c, Mapping)]
+    for sentence in re.split(r"[.;!?]+", opening):
+        for m in _ATTR_RX[attr].finditer(sentence):
+            named = [(n.start(), who) for who, rx in patterns if rx for n in rx.finditer(sentence)]
+            if not named:
+                return True
+            before = [x for x in named if x[0] < m.start()]
+            if (max(before) if before else min(named))[1] == cid:
+                return True
+    return False
+
+
+def state_changes(state: Mapping[str, Any]) -> bool:
+    """True when the beat changes a state: a known ``state_in`` differs from ``state_out``, or a character attribute
+    first appears as the result of this beat's action (the still must not show the action then)."""
+    return bool(state.get("changed")) or any(
+        w.get("character") and w.get("code") == STATE_FIRST_AT_CHANGE for w in state.get("warnings") or [])

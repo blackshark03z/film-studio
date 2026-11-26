@@ -435,12 +435,14 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
             ex = ex_chars.get(cid) if isinstance(ex_chars.get(cid), dict) else {}
             ledger_attrs = (_causal.character_attr_values(shot["state_in"], cid)
                             if shot_causal and character_ledger else {})  # character_state_v1: authored, carried
+            opening = _txt(shot.get("opening_state"))
             for kind in ("wet", "dirty", "injury"):
                 present, val = _explicit(ex, kind)
                 if present:
                     p[kind] = _as_text(val)
-                elif kind in ledger_attrs:
-                    p[kind] = ledger_attrs[kind]
+                elif kind in ledger_attrs:  # the authored opening state wins on what it names for this character
+                    p[kind] = (derived.get(cid, {}).get(kind)
+                               if _causal.opening_names_attr(opening, cid, kind, bible) else ledger_attrs[kind])
                 elif kind in derived.get(cid, {}):
                     p[kind] = derived[cid][kind]
             present, val = _explicit(ex, "held_props")
@@ -450,6 +452,8 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
                 "name": _txt(info.get("name")) or cid, "wardrobe_id": wid, "wardrobe": wtext or None,
                 "wet": p["wet"], "dirty": p["dirty"], "injury": p["injury"], "held_props": list(held.get(cid, [])),
             }
+            if ledger_attrs.get("wardrobe") and not _causal.opening_names_attr(opening, cid, "wardrobe", bible):
+                out_chars[cid]["wardrobe_state"] = ledger_attrs["wardrobe"]  # condition of the outfit above
             if isinstance(shot.get("blocking"), Mapping):  # blocking_v1 only: the mark this character holds
                 from muse_studio.core.blocking import positions
                 pos = positions(shot["blocking"]).get(cid)
@@ -489,6 +493,8 @@ def continuity_sentence(state: Mapping[str, Any]) -> str:
             parts.append(f"{label}: {clean(state.get(key))}")
     for cid, info in (state.get("characters") or {}).items():
         bits = [clean(info.get(k)) for k in ("injury", "wet", "dirty") if clean(info.get(k))]
+        if clean(info.get("wardrobe_state")):  # character_state_v1 only (absent otherwise)
+            bits.append("wardrobe condition " + clean(info.get("wardrobe_state")))
         items = [clean(h) for h in info.get("held_props") or [] if clean(h)]
         if items:
             bits.append("holding " + " and ".join(items))
@@ -541,7 +547,7 @@ def _state_of(shot: Mapping[str, Any], states: Optional[Mapping[str, Any]]) -> M
 def _state_change(prev_state: Mapping[str, Any], next_state: Mapping[str, Any], shared: List[str]) -> Optional[str]:
     for cid in shared:
         a, b = (prev_state.get("characters") or {}).get(cid) or {}, (next_state.get("characters") or {}).get(cid) or {}
-        for field in ("wet", "dirty", "injury", "held_props"):
+        for field in ("wet", "dirty", "injury", "held_props", "wardrobe_state"):
             if (a.get(field) or None) != (b.get(field) or None):
                 return f"state change: {cid} {field}"
     return None
