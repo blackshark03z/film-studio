@@ -293,6 +293,16 @@
 - Test env: C: has ~4.9 GB free, below the 5 GB LOW_DISK floor -> lane_runner tests fail falsely when TMP is on C:.
   Run pytest with TMP=TEMP=D:/film-work/_pytest_tmp.
 
+- 2026-11-26 directing inventory (Owner: full film process, pro practice, no over-engineering): branch
+  claude/director-inventory-339dca (649bb099; FILM_PROCESS_MAP, DIRECTOR_DECISION_INVENTORY, DRY_GAP_PASS_FARMER_FULL,
+  DIRECTING_GAP_ROADMAP; astra r1-r3 exit 0). 106 rows: 18 covered / 52 partial / 32 missing / 4 in flight; 0 new
+  modules; persona = 3 bible fields (traits, emotion line, reaction_rules). Location map branch
+  claude/location-map-v1-a57b1a (9556e60e, 188 tests pass, merge-tree vs main CLEAN). Both NOT merged: wait for agy.
+- 2026-11-26 Owner "Yes, start them": WP-A in-frame list local_ad5b18bb, WP-B preprod fidelity local_bc711a0f (also
+  owns the possessive name fix moved from WP-D), WP-D scene axis + kind local_ad60663b, WP-M resume freshness
+  local_7d7afe8c. Sonnet high, own worktrees, no merge/push; shared rules side-session-notes/.../WP_COMMON_RULES.md
+  (agy hot files forbidden). WP-L waits for agy (film_qc_engine.py). Next: review each branch, merge after agy is done.
+
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
