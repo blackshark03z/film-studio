@@ -24,10 +24,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
+    from . import causal_state as _causal
     from .design_check import MANIFEST_NAME, _sha256, outstanding_wave_conflicts, render_fingerprint, resolve_paths
     from .film_ledger_lock import film_ledger_lock
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
+    from core import causal_state as _causal
     from core.design_check import MANIFEST_NAME, _sha256, outstanding_wave_conflicts, render_fingerprint, resolve_paths
     from core.film_ledger_lock import film_ledger_lock
     from core.screenplay_compiler import ScreenplayCompiler
@@ -316,6 +318,7 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
     # wet/dirty/injury fact, a later ledger beat window) is the END state and reaches the next shot, not this one.
     _rules = bible.get("world_rules")
     causal = isinstance(_rules, dict) and _rules.get("causal_state_v1") is True
+    character_ledger = causal and _causal.character_state_enabled(bible)  # WP-E: per-character state keys in state_in
     scene_props: set = set()
 
     for shot in _order_sorted(list(shots)):
@@ -430,10 +433,19 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
             p["wid"] = wid
             ex_chars = cont.get("characters") if isinstance(cont.get("characters"), dict) else {}
             ex = ex_chars.get(cid) if isinstance(ex_chars.get(cid), dict) else {}
+            ledger_attrs = (_causal.character_attr_values(
+                {k: v for k, v in shot["state_in"].items() if _causal.character_key(k, bible)}, cid)
+                            if shot_causal and character_ledger else {})  # character_state_v1: authored, carried
+            opening = _txt(shot.get("opening_state"))
             for kind in ("wet", "dirty", "injury"):
                 present, val = _explicit(ex, kind)
                 if present:
                     p[kind] = _as_text(val)
+                elif kind in ledger_attrs:  # the authored opening state wins on what it names for this character
+                    named = _causal.opening_attr_sentence(opening, cid, kind, bible)
+                    p[kind] = derived.get(cid, {}).get(kind) if named else ledger_attrs[kind]
+                    if named and kind == "injury" and not p[kind]:  # an injury word the take parser does not know
+                        p[kind] = named
                 elif kind in derived.get(cid, {}):
                     p[kind] = derived[cid][kind]
             present, val = _explicit(ex, "held_props")
@@ -443,6 +455,8 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
                 "name": _txt(info.get("name")) or cid, "wardrobe_id": wid, "wardrobe": wtext or None,
                 "wet": p["wet"], "dirty": p["dirty"], "injury": p["injury"], "held_props": list(held.get(cid, [])),
             }
+            if ledger_attrs.get("wardrobe") and not _causal.opening_names_attr(opening, cid, "wardrobe", bible):
+                out_chars[cid]["wardrobe_state"] = ledger_attrs["wardrobe"]  # condition of the outfit above
             if isinstance(shot.get("blocking"), Mapping):  # blocking_v1 only: the mark this character holds
                 from muse_studio.core.blocking import positions
                 pos = positions(shot["blocking"]).get(cid)
@@ -482,6 +496,8 @@ def continuity_sentence(state: Mapping[str, Any]) -> str:
             parts.append(f"{label}: {clean(state.get(key))}")
     for cid, info in (state.get("characters") or {}).items():
         bits = [clean(info.get(k)) for k in ("injury", "wet", "dirty") if clean(info.get(k))]
+        if clean(info.get("wardrobe_state")):  # character_state_v1 only (absent otherwise)
+            bits.append("wardrobe condition " + clean(info.get("wardrobe_state")))
         items = [clean(h) for h in info.get("held_props") or [] if clean(h)]
         if items:
             bits.append("holding " + " and ".join(items))
@@ -534,7 +550,7 @@ def _state_of(shot: Mapping[str, Any], states: Optional[Mapping[str, Any]]) -> M
 def _state_change(prev_state: Mapping[str, Any], next_state: Mapping[str, Any], shared: List[str]) -> Optional[str]:
     for cid in shared:
         a, b = (prev_state.get("characters") or {}).get(cid) or {}, (next_state.get("characters") or {}).get(cid) or {}
-        for field in ("wet", "dirty", "injury", "held_props"):
+        for field in ("wet", "dirty", "injury", "held_props", "wardrobe_state"):
             if (a.get(field) or None) != (b.get(field) or None):
                 return f"state change: {cid} {field}"
     return None
