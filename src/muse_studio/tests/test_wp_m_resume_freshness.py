@@ -147,12 +147,12 @@ def test_preflight_reports_pending_when_the_bible_changed_after_the_pass(tmp_pat
 # ------------------------------------------------------------------------------------------------ Codex BLOCK fixes
 
 
-def _with_approved_fill(tmp_path, manifest):
+def _with_approved_fill(tmp_path, manifest, **rules):
     """A built project whose listener fill has an approved still; `manifest` False = no shots_manifest.json."""
     beats = _monologue(CONTRACT)
     for b in beats:   # Bryce is in the scene only through scene_blocking.present: removing it there drops the listener fill
         b["characters_present"] = [c for c in b.get("characters_present") or [] if c != "CHAR_BRYCE"]
-    bible = _bible_with_marks("right")
+    bible = _bible_with_marks("right", **rules)
     P = _project(tmp_path, bible, beats)
     first, _ = dw.resolve(P, bible, beats)
     fill = next(b for b in first if (b.get("director_pass") or {}).get("class") == "listener")
@@ -253,3 +253,52 @@ def test_finish_does_not_resume_over_a_report_of_other_inputs(tmp_path, monkeypa
     assert code == 0, rep.get("error")
     assert calls and rep["director_pass"].get("state") != "resumed"    # re-directed, not resumed over a foreign report
     assert json.loads(rep_path.read_text(encoding="utf-8"))["inputs_sha256"] == dw.inputs_sha256(bible)
+
+
+# ------------------------------------------------------------------------------------------------ Codex round 2
+
+
+def _gone(bible):
+    g = copy.deepcopy(bible)
+    g["scene_blocking"]["SC1"]["present"] = ["CHAR_ANDRE"]   # no listener in the scene: the fill would vanish
+    return g
+
+
+def test_fill_still_is_frozen_when_the_manifest_lists_only_source_shots(tmp_path):
+    P, beats, bible, fill = _with_approved_fill(tmp_path, manifest=False)
+    shots = [{"shot_id": b["shot_id"], "beat_id": b["beat_id"]} for b in beats if b.get("shot_id")]
+    assert shots and all(s["beat_id"] != fill["beat_id"] for s in shots)
+    (P / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
+    assert fill["beat_id"] in dw.frozen_beat_ids(P, beats)
+    with pytest.raises(dw.DirectorPassError, match="drops fill"):
+        dw.resolve(P, _gone(bible), beats)
+
+
+def test_fill_take_is_frozen_even_when_every_source_beat_has_a_still(tmp_path):
+    P, beats, bible, fill = _with_approved_fill(tmp_path, manifest=False)
+    kf = P / "assets" / "keyframes"
+    ids = {b["shot_id"]: "s.png" for b in beats if b.get("shot_id")}        # every source beat has a still ...
+    (kf / "keyframes_index.json").write_text(json.dumps(ids), encoding="utf-8")   # ... the fill has none, only a take
+    (P / "qc_audit_report.json").write_text(json.dumps({"passed_clips": {fill["shot_id"]: "t.mp4"}}), encoding="utf-8")
+    shots = [{"shot_id": b["shot_id"], "beat_id": b["beat_id"]} for b in beats if b.get("shot_id")]
+    (P / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
+    assert fill["beat_id"] in dw.frozen_beat_ids(P, beats)
+    with pytest.raises(dw.DirectorPassError, match="drops fill"):
+        dw.resolve(P, _gone(bible), beats)
+
+
+def test_unmappable_take_still_freezes_the_fills_next_to_source_stills(tmp_path):
+    P, beats, bible, fill = _with_approved_fill(tmp_path, manifest=False)
+    (P / "qc_audit_report.json").write_text(json.dumps({"passed_clips": {"S999": "t.mp4"}}), encoding="utf-8")
+    assert fill["beat_id"] in dw.frozen_beat_ids(P, beats)
+
+
+def test_restoring_the_old_bible_after_a_refused_rebuild_clears_the_error_report(tmp_path):
+    P, beats, bible, fill = _with_approved_fill(tmp_path, manifest=False, director_pass=True)
+    with pytest.raises(dw.DirectorPassError):
+        dw.resolve(P, _gone(bible), beats)
+    assert dw.preflight_items(P, bible)[0]                                   # failed report is a blocker ...
+    out, info = dw.resolve(P, bible, beats)                                  # ... until the old bible compiles again
+    assert info["state"] != "resumed" and any(b["beat_id"] == fill["beat_id"] for b in out)
+    assert not [e for e in dw.preflight_items(P, bible)[0] if "DIRECTOR_PASS_FAILED" in e["error"]]
+    assert dw.resolve(P, bible, beats)[1] == {"state": "resumed"}

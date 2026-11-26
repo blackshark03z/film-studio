@@ -151,7 +151,16 @@ def frozen_beat_ids(project_dir: Path, beats: Sequence[Mapping[str, Any]] = ()) 
     cannot be mapped to beats, the fills of the previous directed file are frozen too (a fill is a beat with a shot)."""
     project_dir = Path(project_dir)
     out: Dict[str, str] = dict(framing_gate.frozen_beats(project_dir, beats))
+    prev_fills = [b for b in previous_directed(project_dir) if (b.get("director_pass") or {}).get("inserted")]
     takes = _takes_shot_ids(project_dir)
+    # a fill's own still / take: matched by the fill's shot id even when the manifest does not list it
+    idx = framing_gate.keyframe_index(project_dir)
+    for b in prev_fills:
+        sid = str(b.get("shot_id") or "")
+        if sid and sid in idx:
+            out.setdefault(str(b.get("beat_id")), f"fill still bound to {sid}")
+        elif sid and sid in takes:
+            out.setdefault(str(b.get("beat_id")), f"take recorded for {sid}")
     if takes:
         man = _read_json(project_dir / "shots_manifest.json")
         shots = man.get("shots") if isinstance(man, dict) else man
@@ -159,7 +168,7 @@ def frozen_beat_ids(project_dir: Path, beats: Sequence[Mapping[str, Any]] = ()) 
         for s in shots or []:
             if isinstance(s, dict) and s.get("shot_id") and s.get("beat_id"):
                 by_shot[str(s["shot_id"])] = str(s["beat_id"])
-        for b in beats:
+        for b in list(beats) + prev_fills:
             if isinstance(b, Mapping) and b.get("shot_id") and b.get("beat_id"):
                 by_shot.setdefault(str(b["shot_id"]), str(b["beat_id"]))
         for sid in takes:
@@ -167,11 +176,13 @@ def frozen_beat_ids(project_dir: Path, beats: Sequence[Mapping[str, Any]] = ()) 
             if bid:
                 out.setdefault(bid, f"take recorded for {sid}")
             else:
+                why = f"take for {sid} cannot be mapped to a beat"
                 for b in beats:
                     if isinstance(b, Mapping) and b.get("beat_id"):
-                        out.setdefault(str(b["beat_id"]), f"take for {sid} cannot be mapped to a beat")
+                        bid = str(b["beat_id"])
+                        out[bid] = f"{out[bid]}; {why}" if bid in out else why   # keep the marker next to a still reason
     if _unmapped(out):
-        for bid in _fills_of(previous_directed(project_dir)):
+        for bid in _fills_of(prev_fills):
             out.setdefault(bid, "fill kept: stills / takes exist but cannot be mapped to beats")
     return out
 
@@ -194,14 +205,13 @@ def previous_directed(project_dir: Path) -> List[Dict[str, Any]]:
 def previous_for_rebuild(project_dir: Path, source_beats: Sequence[Mapping[str, Any]],
                          frozen: Mapping[str, str]) -> List[Dict[str, Any]]:
     """`previous_directed`, but a file that exists and cannot be read is an error when approved fills may be in it (a
-    frozen id outside the source beats, or stills / takes that cannot be mapped to beats): re-directing them from the
+    any frozen beat: stills / takes exist): re-directing them from the
     sources would change shots that already have a still. Delete the file only to accept that."""
     path = Path(project_dir) / DIRECTED_NAME
     if path.is_file():
         doc = _read_json(path)
         if not isinstance(doc, dict) or not isinstance(doc.get("beats"), list):
-            src_ids = {str(b.get("beat_id")) for b in source_beats if isinstance(b, Mapping)}
-            if _unmapped(frozen) or any(bid not in src_ids for bid in frozen):
+            if frozen:   # fills cannot be told apart from the sources without the file: be conservative
                 raise DirectorPassError(
                     f"{DIRECTED_NAME} is unreadable and approved stills / takes exist: its fills cannot be kept; "
                     f"restore the file (or delete it to accept re-directing the fills)")
@@ -278,6 +288,15 @@ def read_directed(project_dir: Path, source_beats: Sequence[Mapping[str, Any]],
     return [b for b in doc["beats"] if isinstance(b, dict)], "fresh"
 
 
+def report_matches(project_dir: Path, source_beats: Sequence[Mapping[str, Any]],
+                   bible: Optional[Mapping[str, Any]]) -> bool:
+    """The saved `director_pass_report.json` is the report of THIS directed file: no error, same source and inputs
+    hashes (the same rule `preprod.finish` applies before it resumes)."""
+    rep = _read_json(Path(project_dir) / REPORT_NAME)
+    return (isinstance(rep, dict) and not rep.get("error") and rep.get("source_sha256") == beats_sha256(source_beats)
+            and rep.get("inputs_sha256") == inputs_sha256(bible))
+
+
 def resolve(project_dir: Path, bible: Dict[str, Any], source_beats: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """The beat list a compile of `project_dir` uses when the director pass is on.
 
@@ -286,8 +305,10 @@ def resolve(project_dir: Path, bible: Dict[str, Any], source_beats: List[Dict[st
     approved fill is an error."""
     project_dir = Path(project_dir)
     directed, state = read_directed(project_dir, source_beats, bible)
-    if directed is not None:
+    if directed is not None and report_matches(project_dir, source_beats, bible):
         return directed, {"state": "resumed"}
+    if directed is not None:
+        state = "report"   # fresh file beside a failed / foreign report (a refused rebuild of other inputs): rebuild
     frozen = frozen_beat_ids(project_dir, source_beats)
     try:
         report = direct(bible, source_beats, frozen, previous_for_rebuild(project_dir, source_beats, frozen))
