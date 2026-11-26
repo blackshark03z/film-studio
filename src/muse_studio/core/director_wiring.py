@@ -252,8 +252,15 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
     # a frozen fill is the approved shot: keep the previous one verbatim, never the regenerated one (same id, new content)
     kept_fill = {str(b.get("beat_id")): b for b in previous
                  if (b.get("director_pass") or {}).get("inserted") and str(b.get("beat_id")) in frozen}
-    report["beats"] = [copy.deepcopy(kept_fill[str(b.get("beat_id"))]) if str(b.get("beat_id")) in kept_fill else b
-                       for b in report["beats"]]
+    new_fill_flag = ((bible or {}).get("world_rules") or {}).get("scene_turn_v1") is True
+
+    def approved(b: Dict[str, Any]) -> Dict[str, Any]:
+        old = copy.deepcopy(kept_fill[str(b.get("beat_id"))])
+        if new_fill_flag:   # a new fill may now sit before it: a stale `order` would repeat another beat's
+            old["order"] = b.get("order")
+        return old
+
+    report["beats"] = [approved(b) if str(b.get("beat_id")) in kept_fill else b for b in report["beats"]]
     report["source_sha256"] = beats_sha256(source_beats)
     report["inputs_sha256"] = inputs_sha256(bible)
     report["frozen_beat_ids"] = sorted(frozen)

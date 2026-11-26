@@ -498,9 +498,6 @@ def _listener_of(b: Dict[str, Any], cast: _Cast) -> Optional[str]:
 
 # --------------------------------------------------------------------------------------------- scene turn (WP-F)
 
-_TURN_MIN_PEAK = 2   # a default turn needs evidence: at least one peak cue, or a silent last beat
-
-
 def scene_turn_enabled(bible: Optional[Dict[str, Any]]) -> bool:
     """`world_rules.scene_turn_v1` is JSON true (any other value, or a missing key, is OFF)."""
     return (((bible or {}).get("world_rules") or {}).get("scene_turn_v1")) is True
@@ -512,21 +509,15 @@ def _authored_turn(b: Dict[str, Any]) -> bool:
 
 
 def scene_turns(beats: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    """scene key -> {"index", "beat_id", "source"}: the turn beat of each scene of two or more beats. The authored
-    `scene_turn: true` on a beat wins (the first one of the scene); otherwise the beat with the highest `_peak_score`
-    (earliest on a tie) when it reaches `_TURN_MIN_PEAK`. A scene with no evidence has no turn."""
+    """scene key -> {"index", "beat_id", "source"}: the turn beat of each scene. The authored `scene_turn: true` on a
+    beat wins (the first one of the scene); otherwise the beat with the highest `_peak_score` (earliest on a tie)."""
     out: Dict[str, Dict[str, Any]] = {}
     for scene, idx in _scenes(beats).items():
-        if len(idx) < 2:
-            continue
-        authored = next((i for i in idx if _authored_turn(beats[i])), None)
-        if authored is not None:
-            out[scene] = {"index": authored, "beat_id": beats[authored].get("beat_id"), "source": "authored"}
-            continue
-        score = {i: _peak_score(beats[i], i == idx[-1]) for i in idx}
-        best = max(idx, key=lambda i: (score[i], -i))
-        if score[best] >= _TURN_MIN_PEAK:
-            out[scene] = {"index": best, "beat_id": beats[best].get("beat_id"), "source": "peak"}
+        turn = next((i for i in idx if _authored_turn(beats[i])), None)
+        source = "authored"
+        if turn is None:
+            turn, source = max(idx, key=lambda i: (_peak_score(beats[i], i == idx[-1]), -i)), "peak"
+        out[scene] = {"index": turn, "beat_id": beats[turn].get("beat_id"), "source": source}
     return out
 
 
@@ -833,15 +824,15 @@ def run_director_pass(
         fills = _plan_fills(source, bible, cast, cfg, drafter, rejected)
     cap = max(1, int(len(source) * cfg.max_fill_ratio)) if cfg.max_fill_ratio > 0 else 0  # a tiny scene still gets its wide
     rank = {c: i for i, c in enumerate(FILL_PRIORITY)}
-    # an approved shot (its id has a still or a take) is never dropped by the cap: dropping it fails the rebuild
+    # an approved shot (its id has a still or a take) has first claim on the cap, so a new fill never pushes it out
     frozen_ids = cfg.frozen_beat_ids if turns is not None else frozenset()   # scene_turn_v1 only; off = HEAD order
     ordered = sorted(fills, key=lambda f: (0 if f.beat["beat_id"] in frozen_ids else 1, rank[f.cls],
                                            0 if f.turn else 1, f.before_index))
-    n_frozen = sum(1 for f in ordered if f.beat["beat_id"] in frozen_ids)
-    keep_n = max(cap, n_frozen)
-    kept, dropped = ordered[:keep_n], ordered[keep_n:]
+    kept, dropped = ordered[:cap], ordered[cap:]
     for f in dropped:
         rejected.append({"class": f.cls, "anchor_beat_id": f.anchor_beat_id, "reason": "fill cap reached"})
+    if turns is not None:
+        _keep_climax_whole(source, kept, {v["index"] for v in turns.values()}, cfg, adjusted)
 
     out = _merge(source, kept, cfg)
     added = [{
@@ -939,30 +930,75 @@ def _loosen(beats: List[Dict[str, Any]], i: int) -> Optional[str]:
     return next((f for f in options if f.lower() not in blocked), None)
 
 
+_TURN_SIZES = (("ECU", "Extreme Close-up"), ("CU", "Close-up"), ("MCU", "Medium Close-up"))   # closest first
 _TURN_BOOST = 1000   # scene_turn_v1: the turn beat outranks every other peak when the pass picks which close-up to keep
 
 
 def _tighten_turn(beats: List[Dict[str, Any]], idx: List[int], t: int, cfg: DirectorPassConfig,
                   rows: List[Dict[str, Any]]) -> None:
-    """scene_turn_v1: the turn beat takes the closest size the scene already uses (Close-up, else Medium Close-up).
-    The one place the pass tightens: only a Medium / Medium Close-up single, never a frozen / staged / cutaway beat,
-    never into a jump cut, never an over-the-shoulder anchor. Nothing closer than the scene's own closest is made."""
+    """scene_turn_v1: the turn beat takes the closest size the scene already uses on a person. The one place the pass
+    tightens: only a Medium / Medium Close-up / Close-up single, never a frozen / staged / cutaway beat or an
+    over-the-shoulder anchor. A neighbouring shot of the same person at that size gives it up to the turn; when it
+    cannot (approved / staged), or an untouchable close-up elsewhere already is the scene's climax, nothing moves."""
     b = beats[t]
-    if len(idx) < cfg.min_scene_beats_for_budget or not _can_touch(b, cfg):
+    if not _can_touch(b, cfg) or len(b.get("characters_present") or []) != 1:
         return
-    if size_class(b.get("framing")) not in ("MS", "MCU") or len(b.get("characters_present") or []) != 1:
+    if size_class(b.get("framing")) not in ("MS", "MCU", "CU") or _listener_anchor(b).get("mode") == "OTS_FOREGROUND":
         return
-    if _listener_anchor(b).get("mode") == "OTS_FOREGROUND":
+    people = [i for i in idx if i != t and beats[i].get("characters_present") and not beats[i].get("cutaway_type")]
+    sizes = {size_class(beats[i].get("framing")) for i in people}
+    found = next((row for row in _TURN_SIZES if row[0] in sizes), None)
+    if found is None or TIGHTNESS[found[0]] <= tightness(b.get("framing")):
         return
-    sizes = {size_class(beats[i].get("framing")) for i in idx if i != t}
-    target = "Close-up" if sizes & CLOSE else ("Medium Close-up" if "MCU" in sizes else None)
-    if target is None or tightness(target) <= tightness(b.get("framing")):
+    cls, target = found
+    n = idx.index(t)
+    near = set(idx[max(0, n - 1):n + 2])
+    if cls in CLOSE and any(i not in near and size_class(beats[i].get("framing")) in CLOSE
+                            and not _can_touch(beats[i], cfg) for i in people):
         return
-    if any(0 <= j < len(beats) and _scene_key(beats[j]) == _scene_key(b) and _same_setup(b, beats[j])
-           and _t(beats[j].get("framing")).lower() == target.lower() for j in (t - 1, t + 1)):
-        return   # would cut to the same framing of the same person
+    clash = [j for j in (t - 1, t + 1) if 0 <= j < len(beats) and _scene_key(beats[j]) == _scene_key(b)
+             and _same_setup(b, beats[j]) and size_class(beats[j].get("framing")) == cls]
+    before = b.get("framing")
+    b["framing"] = target   # the neighbours are loosened against the size the turn is about to take
+    looser = {j: _loosen(beats, j) if _can_touch(beats[j], cfg) else None for j in clash}
+    b["framing"] = before
+    if not all(looser.values()):
+        return   # would cut to the same size of the same person
+    for j, framing in looser.items():
+        _set_framing(beats[j], framing, "scene turn: the neighbouring shot of the same person gives its size to the turn",
+                     rows)
     if _set_framing(b, target, "scene turn: the closest size of the scene lands on the turn", rows, allow_tighten=True):
-        b["lens_mm"] = FRAMING_LENS.get(target, 85)
+        b["lens_mm"] = FRAMING_LENS.get(target, 100 if cls == "ECU" else 85)
+
+
+def _keep_climax_whole(beats: List[Dict[str, Any]], kept: List["_Fill"], turn_idx: set, cfg: DirectorPassConfig,
+                       rows: List[Dict[str, Any]]) -> None:
+    """scene_turn_v1: a fill that lands between two close-ups would make the climax two runs. The close-ups on the side
+    without the turn are loosened; when one of them is approved / staged, a listener fill takes the close size."""
+    def run_from(k: int, step: int, scene: str) -> List[int]:
+        out: List[int] = []
+        while 0 <= k < len(beats) and _scene_key(beats[k]) == scene and size_class(beats[k].get("framing")) in CLOSE:
+            out.append(k)
+            k += step
+        return out
+
+    for f in sorted(kept, key=lambda f: f.before_index):
+        j = f.before_index
+        if not 0 < j < len(beats) or _scene_key(beats[j - 1]) != _scene_key(beats[j]):
+            continue
+        left = run_from(j - 1, -1, _scene_key(beats[j]))
+        right = run_from(j, 1, _scene_key(beats[j]))
+        if not left or not right:
+            continue
+        lose = left if turn_idx.intersection(right) else right
+        if not turn_idx.intersection(lose) and all(_can_touch(beats[k], cfg) for k in lose):
+            for k in lose:
+                framing = _loosen(beats, k)
+                if framing:
+                    _set_framing(beats[k], framing, "one climax close-up run per scene: the run ends at the inserted shot",
+                                 rows)
+        elif f.cls == "listener":
+            f.beat["framing"], f.beat["lens_mm"] = "Close-up", 85
 
 
 def _rebalance(beats: List[Dict[str, Any]], cast: _Cast, cfg: DirectorPassConfig,
@@ -1011,8 +1047,11 @@ def _rebalance(beats: List[Dict[str, Any]], cast: _Cast, cfg: DirectorPassConfig
                     groups[-1].append(i)
                 else:
                     groups.append([i])
-            if len(groups) > 1:
-                climax = max(groups, key=lambda g: (max(score[i] for i in g), -g[0]))
+            if groups:
+                # an approved / staged close-up cannot be loosened, so its run has to be the one that stays
+                climax = max(groups, key=lambda g: (
+                    any(beats[i].get("beat_id") in cfg.frozen_beat_ids or bool(beats[i].get("staging")) for i in g),
+                    max(score[i] for i in g), -g[0]))
                 for g in (g for g in groups if g is not climax):
                     for i in g:
                         new_framing = _loosen(beats, i) if _can_touch(beats[i], cfg) else None
@@ -1020,6 +1059,16 @@ def _rebalance(beats: List[Dict[str, Any]], cast: _Cast, cfg: DirectorPassConfig
                             _set_framing(beats[i], new_framing,
                                          f"one climax close-up run per scene in {scene}: the other close-ups are loosened",
                                          rows)
+                keep_run = list(climax)
+                while len(keep_run) > cfg.cu_run_max:   # shorten at an end here: the run limiter would split the run
+                    ends = [i for i in (keep_run[0], keep_run[-1])
+                            if i not in turn_idx and _can_touch(beats[i], cfg) and _loosen(beats, i)]
+                    if not ends:
+                        break
+                    j = min(ends, key=lambda k: (score[k], k))
+                    _set_framing(beats[j], _loosen(beats, j),
+                                 f"climax close-up run over {cfg.cu_run_max} in {scene}", rows)
+                    keep_run.remove(j)
         # 3. face share: loosen the weakest MCUs
         if len(idx) >= cfg.min_scene_beats_for_budget:
             limit = int(len(idx) * cfg.face_share_max)
@@ -1027,6 +1076,8 @@ def _rebalance(beats: List[Dict[str, Any]], cast: _Cast, cfg: DirectorPassConfig
             for i in sorted(face, key=lambda i: (score[i], i)):
                 if len([j for j in idx if size_class(beats[j].get("framing")) in FACE]) <= limit:
                     break
+                if i in turn_idx:
+                    continue
                 if size_class(beats[i].get("framing")) == "MCU" and _can_touch(beats[i], cfg) and _loosen(beats, i):
                     _set_framing(beats[i], _loosen(beats, i),
                                  f"face share over {int(cfg.face_share_max * 100)}% in {scene}", rows)
@@ -1042,7 +1093,10 @@ def _rebalance(beats: List[Dict[str, Any]], cast: _Cast, cfg: DirectorPassConfig
                         run.append(i)
                         continue
                     if len(run) > limit:
-                        cand = [j for j in run[1:-1] or run if _can_touch(beats[j], cfg) and _loosen(beats, j)]
+                        free = [j for j in run if j not in turn_idx and _can_touch(beats[j], cfg) and _loosen(beats, j)]
+                        cand = [j for j in run[1:-1] or run if j in free]
+                        if not cand and turn_idx.intersection(run):
+                            cand = free   # only the turn sits inside the run: take an end
                         if cand:
                             j = min(cand, key=lambda k: (peak(k, False), k))
                             _set_framing(beats[j], _loosen(beats, j), f"{label} over {limit}", rows)
@@ -1072,9 +1126,10 @@ def _mark_lead_face(beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def _base_fill(anchor: Dict[str, Any], cls: str, n: int, cfg: DirectorPassConfig, *, framing: str,
                action: str, characters: List[str], reason: str, lead_face: bool,
-               generability: Tuple[str, str], location: Optional[str] = None) -> Dict[str, Any]:
-    bid = f"{anchor.get('beat_id') or 'B'}__dp_{cls}{n}"
-    sid = f"{anchor.get('shot_id') or bid}__dp_{cls}{n}"
+               generability: Tuple[str, str], location: Optional[str] = None,
+               series: Optional[str] = None) -> Dict[str, Any]:
+    bid = f"{anchor.get('beat_id') or 'B'}__dp_{series or cls}{n}"
+    sid = f"{anchor.get('shot_id') or bid}__dp_{series or cls}{n}"
     beat = {
         k: anchor[k] for k in ("chapter_id", "chapter_title", "scene_id", "location", "wardrobe_override")
         if k in anchor
@@ -1129,13 +1184,15 @@ def _first_sentence(text: str) -> str:
     return re.split(r"(?<=[.;:])\s", text, 1)[0].rstrip(".;:") if text else ""
 
 
-def _listener_in_scene(beats, blk_states, start: int, i: int, listener: str) -> bool:
+def _listener_in_scene(beats, blk_states, start: int, i: int, listener: str, scene: Optional[str] = None) -> bool:
     """The off-frame addressee of beat i is physically in the scene. Presence AT this beat: blocking presence (arrivals
-    and exits) when on, else everyone shown so far in the run (never a later arrival)."""
+    and exits) when on, else everyone shown so far in the run (never a later arrival); `scene` limits the run to the
+    beats of that scene."""
     if blk_states and i < len(blk_states):
         in_scene = set(blk_states[i].get("present") or [])
     else:
-        in_scene = {c for j in range(start, i + 1) for c in beats[j].get("characters_present") or []}
+        in_scene = {c for j in range(start, i + 1) if scene is None or _scene_key(beats[j]) == scene
+                    for c in beats[j].get("characters_present") or []}
     return listener in in_scene
 
 
@@ -1154,6 +1211,11 @@ def _listener_fill_args(b, i: int, listener: str, spk_id: Optional[str], spk: st
                 characters=[listener], lead_face=True, generability=("GREEN", "silent listener, nothing held"))
 
 
+# a line carried from elsewhere. Not "off-screen": that also names where an addressee in the room stands, and whether
+# the listener is in the scene is checked on its own.
+_TURN_REMOTE = re.compile(r"phone|remote|voice|video|\bPA\b|called", re.I)
+
+
 def _plan_turn_reactions(beats, runs, turns, cast, blk_states, fills, add) -> None:
     """scene_turn_v1: the turn line of a scene that is spoken TO someone gets that person's silent reaction right
     after it, unless the reaction is already on screen (the listener is in the two-shot / OTS, the next beat is the
@@ -1161,7 +1223,7 @@ def _plan_turn_reactions(beats, runs, turns, cast, blk_states, fills, add) -> No
     for scene, t in turns.items():
         i = t["index"]
         b = beats[i]
-        if not _is_dialogue(b) or _is_remote(b):
+        if not _is_dialogue(b) or _TURN_REMOTE.search(_contract_mode(b)):
             continue
         spk = _t(b.get("speaker"))
         listener = _listener_of(b, cast)
@@ -1171,18 +1233,18 @@ def _plan_turn_reactions(beats, runs, turns, cast, blk_states, fills, add) -> No
         if listener in present and size_class(b.get("framing")) in ("TWO", "OTS"):
             continue   # both faces are in the shot already
         start = next((s0 for s0, e0 in runs if s0 <= i < e0), i)
-        if listener not in present and not _listener_in_scene(beats, blk_states, start, i, listener):
+        if listener not in present and not _listener_in_scene(beats, blk_states, start, i, listener, scene):
             continue
         nxt = beats[i + 1] if i + 1 < len(beats) and _scene_key(beats[i + 1]) == scene else None
         if nxt is not None and not _is_dialogue(nxt) and list(nxt.get("characters_present") or []) == [listener]:
             continue   # the next shot is the listener alone
-        if any(f.cls == "listener" and (f.anchor_beat_id == b.get("beat_id") or f.before_index == i + 1)
-               and f.beat.get("characters_present") == [listener] for f in fills):
+        if any(f.cls == "listener" and f.before_index == i + 1 and f.beat.get("characters_present") == [listener]
+               for f in fills):   # a listener shot before the line is not the reaction to it
             continue
         spk_id = cast.resolve(spk)
         f = add("listener", i + 1, b,
                 f"scene turn ({t['source']}): {cast.name(spk_id) if spk_id else spk or 'the speaker'} speaks to "
-                f"{cast.name(listener)}; the reaction is shown",
+                f"{cast.name(listener)}; the reaction is shown", series="turn_listener",
                 **_listener_fill_args(b, i, listener, spk_id or None, spk, cast, blk_states))
         f.turn = True
         f.beat["director_pass"]["scene_turn"] = True
@@ -1201,11 +1263,12 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
         lgraph = _lg.load(bible)
 
     def add(cls, before, anchor, reason, **kw) -> _Fill:
-        counter[(anchor.get("beat_id"), cls)] += 1
+        series = kw.get("series") or cls   # ids are numbered per (anchor, series)
+        counter[(anchor.get("beat_id"), series)] += 1
         excerpt = kw.pop("source_excerpt", "")
         src = kw.pop("source_beat_id", "")
         f = _Fill(cls, before, anchor.get("beat_id"), reason,
-                  _base_fill(anchor, cls, counter[(anchor.get("beat_id"), cls)], cfg, reason=reason, **kw),
+                  _base_fill(anchor, cls, counter[(anchor.get("beat_id"), series)], cfg, reason=reason, **kw),
                   excerpt, src)
         if lgraph is not None and anchor.get("time_of_day"):  # location_graph_v1: a fill keeps its anchor's time
             f.beat.setdefault("time_of_day", anchor["time_of_day"])

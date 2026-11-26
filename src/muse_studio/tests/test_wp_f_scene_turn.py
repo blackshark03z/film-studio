@@ -2,6 +2,9 @@
 
 import copy
 import json
+import random
+
+import pytest
 
 from muse_studio.core import director_wiring as dw
 from muse_studio.core.director_pass import (
@@ -78,11 +81,12 @@ def test_authored_turn_wins_over_the_keyword_peak():
     assert (t2["beat_id"], t2["source"]) == ("B2", "peak")
 
 
-def test_a_scene_without_evidence_has_no_turn():
+def test_every_scene_has_a_turn_the_highest_peak_score_even_when_it_is_small():
     beats = [_beat(i, f"Anna reads page {i}.", speaker="Captain Anna Reyes",
                    line="This page is long and she reads it slowly aloud.") for i in range(1, 5)]
-    assert scene_turns(beats) == {}
-    assert scene_turns([_beat(1, "Anna freezes, tears well up.")]) == {}   # one beat is not a scene
+    assert scene_turns(beats)["SC01"]["beat_id"] == "B4"        # only the last-beat point
+    one = scene_turns([_beat(1, "Anna looks up.", scene_turn=True)])["SC01"]
+    assert (one["beat_id"], one["source"]) == ("B1", "authored")
 
 
 # ------------------------------------------------------------------------------------------------ flag off
@@ -144,19 +148,110 @@ def test_the_turn_is_not_tightened_when_frozen_staged_or_a_two_shot():
     assert on["B6"]["framing"] == "Medium Shot"
 
 
-def test_the_turn_is_not_tightened_into_a_jump_cut_or_a_scene_with_no_close_up():
+def test_the_turn_never_cuts_to_the_same_size_of_the_same_person():
+    for spelling in ("Close-up", "Close Up"):
+        beats = _scene(turn_at=6)
+        beats[4]["framing"] = beats[6]["framing"] = spelling   # neighbours of B6: same person, same angle
+        on = _by_id(run_director_pass(copy.deepcopy(beats), _bible(scene_turn_v1=True)))
+        assert size_class(on["B6"]["framing"]) == "CU", "the neighbours give the close-up to the turn"
+        assert size_class(on["B5"]["framing"]) != "CU" and size_class(on["B7"]["framing"]) != "CU"
+        cfg = DirectorPassConfig(frozen_beat_ids=frozenset({"B5"}))   # an approved neighbour cannot give it up
+        on = _by_id(run_director_pass(copy.deepcopy(beats), _bible(scene_turn_v1=True), cfg))
+        assert on["B6"]["framing"] == "Medium Shot" and on["B5"]["framing"] == spelling
+
+
+def test_an_approved_close_up_elsewhere_stays_the_only_climax():
+    cfg = DirectorPassConfig(frozen_beat_ids=frozenset({"B2"}))
+    on = _by_id(run_director_pass(_scene(turn_at=6), _bible(scene_turn_v1=True), cfg))
+    assert on["B6"]["framing"] == "Medium Shot" and on["B2"]["framing"] == "Close-up"
+
+
+def test_the_turn_takes_an_extreme_close_up_and_short_scenes_are_framed_too():
     beats = _scene(turn_at=6)
-    beats[4]["framing"], beats[6]["framing"] = "Close-up", "Close-up"   # neighbours of B6 are the same person, same angle
-    for b in beats:
-        b["camera_angle"] = "eye level"
-    beats[1]["framing"] = beats[3]["framing"] = "Medium Shot"
+    beats[1]["framing"] = "Extreme Close-up"
     on = _by_id(run_director_pass(beats, _bible(scene_turn_v1=True)))
-    assert on["B6"]["framing"] == "Medium Shot", "Close-up B5 / B7 on the same person: no equal-framing cut"
+    assert (size_class(on["B6"]["framing"]), on["B6"]["lens_mm"]) == ("ECU", 100)
+    short = _scene()[:3]
+    short[0]["framing"], short[1]["scene_turn"], short[1]["framing"] = "Close-up", True, "Medium Shot"
+    on = _by_id(run_director_pass(short, _bible(scene_turn_v1=True)))
+    assert size_class(on["B2"]["framing"]) == "CU" and size_class(on["B1"]["framing"]) != "CU"
+
+
+def test_a_long_close_up_run_is_trimmed_at_an_end_and_a_rerun_changes_nothing():
+    beats = [_beat(i, f"Anna reads page {i}.", framing="Close-up" if 4 <= i <= 6 else "Medium Wide Shot")
+             for i in range(1, 13)]
+    beats[4]["scene_turn"] = True
+    on = _bible(scene_turn_v1=True)
+    first = run_director_pass(beats, on)
+    src = [b for b in first["beats"] if not (b.get("director_pass") or {}).get("inserted")]
+    assert size_class(_by_id(first)["B5"]["framing"]) == "CU" and _cu_groups(src) == [2]
+    again = run_director_pass(copy.deepcopy(first["beats"]), on)
+    assert [b["framing"] for b in again["beats"]] == [b["framing"] for b in first["beats"]]
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_random_scenes_are_idempotent_and_keep_the_rules(seed):
+    rnd = random.Random(seed)
+    sizes = ["Wide Shot", "Medium Shot", "Medium Close-up", "Close-up", "Extreme Close-up", "Medium Two-Shot"]
+    on = _bible(scene_turn_v1=True)
+    for _ in range(60):
+        beats = []
+        for i in range(1, rnd.randint(2, 14)):
+            who = rnd.choice([("CHAR_ANNA",), ("CHAR_ANNA",), ("CHAR_IVAN",), ("CHAR_ANNA", "CHAR_IVAN")])
+            talk = ({"speaker": "Captain Anna Reyes", "line": "Resign.", "addressee": "CHAR_IVAN"}
+                    if rnd.random() < 0.3 else {})
+            beats.append(_beat(i, rnd.choice(["Anna reads.", "Anna freezes; tears well up.", "Ivan nods."]),
+                               framing=rnd.choice(sizes), chars=who, scene=rnd.choice(["SC01", "SC01", "SC02"]),
+                               **talk))
+        frozen = frozenset(b["beat_id"] for b in beats if rnd.random() < 0.15)
+        cfg = DirectorPassConfig(frozen_beat_ids=frozen, max_fill_ratio=rnd.choice([0.25, 1.0]))
+        first = run_director_pass(copy.deepcopy(beats), on, cfg)
+        again = run_director_pass(copy.deepcopy(first["beats"]), on, cfg)
+        key = lambda r: [(b["beat_id"], b["framing"]) for b in r["beats"]]
+        assert key(again) == key(first), (seed, beats, sorted(frozen))
+        turns = {t["beat_id"] for t in first["scene_turns"]}
+        before = {b["beat_id"]: b["framing"] for b in beats}
+        for b in first["beats"]:
+            bid = b["beat_id"]
+            if bid in frozen and bid in before:
+                assert b["framing"] == before[bid]
+            elif bid in before and bid not in turns:
+                assert tightness(b["framing"]) <= tightness(before[bid]), (seed, bid)
+
+
+def test_nothing_closer_than_the_scene_uses_is_invented():
     plain = _scene(turn_at=6)
     for b in plain:
         b["framing"] = "Medium Shot"
     on2 = _by_id(run_director_pass(plain, _bible(scene_turn_v1=True)))
     assert on2["B6"]["framing"] == "Medium Shot", "nothing closer than the scene's own closest is invented"
+
+
+def test_a_listener_shot_before_the_turn_line_does_not_replace_the_reaction():
+    beats = _talk()
+    for i in (3, 4):   # B4, B5: Anna talks; B6 is her third line in a row (monologue listener goes before it)
+        beats[i]["speaker"], beats[i]["dialogue"] = "Captain Anna Reyes", "I read all of it twice last night."
+        beats[i]["addressee"] = "CHAR_IVAN"
+    rep = run_director_pass(beats, _bible(scene_turn_v1=True), DirectorPassConfig(max_fill_ratio=1.0))
+    ids = [b["beat_id"] for b in rep["beats"]]
+    assert ids[ids.index("B6") - 1] == "B6__dp_listener1" and ids[ids.index("B6") + 1] == "B6__dp_turn_listener1"
+
+
+def test_a_listener_from_the_previous_scene_is_not_in_this_one():
+    beats = _talk()
+    for b in beats[2:]:
+        b["scene_id"] = "SC02"     # same place; Ivan is only seen in SC01
+    rep = run_director_pass(beats, _bible(scene_turn_v1=True))
+    assert not [a for a in rep["added"] if a["class"] == "listener" and a["anchor_beat_id"] not in ("B1", "B2")]
+
+
+def test_an_approved_fill_takes_its_rebuilt_position():
+    on = _bible(scene_turn_v1=True)
+    old = {"beat_id": "B6__dp_turn_listener1", "shot_id": "S6__dp_turn_listener1", "order": 2,
+           "characters_present": ["CHAR_IVAN"], "framing": "Medium Shot",
+           "director_pass": {"inserted": True, "class": "listener", "anchor_beat_id": "B6"}}
+    rep = dw.direct(on, _talk(), {"B6__dp_turn_listener1": "still"}, [old])
+    assert [b["order"] for b in rep["beats"]] == list(range(1, len(rep["beats"]) + 1))
 
 
 # ------------------------------------------------------------------------------------------------ reaction fill
@@ -219,13 +314,92 @@ def test_reaction_fill_is_stable_idempotent_and_never_renumbers_other_fills():
     assert {a["beat_id"] for a in first["added"]} <= ids
 
 
-def test_a_frozen_fill_is_never_dropped_by_the_fill_cap():
+def test_a_frozen_fill_has_first_claim_on_the_cap_and_the_cap_stays_hard():
+    on = _bible(scene_turn_v1=True)
+    beats = _talk()[:6]
+    beats[0]["framing"] = "Medium Shot"          # now an establishing fill competes for the single slot
+    free = run_director_pass(copy.deepcopy(beats), on)
+    assert [a["class"] for a in free["added"]] == ["establish"]
+    fid = "B6__dp_turn_listener1"
+    kept = run_director_pass(copy.deepcopy(beats), on, DirectorPassConfig(frozen_beat_ids=frozenset({fid})))
+    assert [a["beat_id"] for a in kept["added"]] == [fid]
+    none = run_director_pass(copy.deepcopy(beats), on,
+                             DirectorPassConfig(max_fill_ratio=0.0, frozen_beat_ids=frozenset({fid})))
+    assert none["added"] == []
+
+
+def test_a_rebuild_that_cannot_hold_the_approved_fills_under_the_cap_is_refused():
+    on = _bible(scene_turn_v1=True)
+    old = [{"beat_id": bid, "shot_id": bid, "characters_present": ["CHAR_IVAN"], "framing": "Medium Shot",
+            "director_pass": {"inserted": True, "class": "listener", "anchor_beat_id": "B6"}}
+           for bid in ("B6__dp_listener1", "B6__dp_turn_listener1")]
+    beats = _talk()[:7]
+    for i in (3, 4):
+        beats[i]["speaker"], beats[i]["dialogue"] = "Captain Anna Reyes", "I read all of it twice last night."
+        beats[i]["addressee"] = "CHAR_IVAN"
+    with pytest.raises(dw.DirectorPassError):      # two approved fills, room for one in seven beats
+        dw.direct(on, beats, {o["beat_id"]: "still" for o in old}, old)
+
+
+def test_an_approved_reaction_stays_after_its_line_when_a_monologue_listener_appears():
     on = _bible(scene_turn_v1=True)
     first = run_director_pass(_talk(), on)
-    fid = next(a["beat_id"] for a in first["added"] if a["class"] == "listener")
-    cfg = DirectorPassConfig(max_fill_ratio=0.0, frozen_beat_ids=frozenset({fid}))   # cap 0: the frozen fill stays
-    rep = run_director_pass(_talk(), on, cfg)
-    assert fid in {b["beat_id"] for b in rep["beats"]}
+    old = [b for b in first["beats"] if b["beat_id"] == "B6__dp_turn_listener1"]
+    assert old
+    beats = _talk() + [_beat(i, "Anna waits.") for i in range(9, 17)]   # room under the cap for both
+    for i in (3, 4):
+        beats[i]["speaker"], beats[i]["dialogue"] = "Captain Anna Reyes", "I read all of it twice last night."
+        beats[i]["addressee"] = "CHAR_IVAN"
+    rep = dw.direct(on, beats, {"B6__dp_turn_listener1": "still"}, old)
+    ids = [b["beat_id"] for b in rep["beats"]]
+    assert ids[ids.index("B6") + 1] == "B6__dp_turn_listener1" and ids[ids.index("B6") - 1] == "B6__dp_listener1"
+
+
+def test_an_approved_close_up_beats_an_editable_turn_for_the_climax():
+    beats = _scene(turn_at=6)
+    beats[3]["framing"] = "Medium Shot"
+    beats[5]["framing"] = "Close-up"
+    rep = run_director_pass(beats, _bible(scene_turn_v1=True), DirectorPassConfig(frozen_beat_ids=frozenset({"B2"})))
+    out = _by_id(rep)
+    assert size_class(out["B2"]["framing"]) == "CU" and size_class(out["B6"]["framing"]) not in CLOSE
+
+
+def test_the_neighbour_is_loosened_against_the_size_the_turn_will_have():
+    beats = _scene(turn_at=6)
+    for b in beats:
+        b["framing"] = "Medium Shot"
+    beats[3]["framing"], beats[4]["framing"] = "Medium Wide Shot", "Close-up"
+    out = _by_id(run_director_pass(beats, _bible(scene_turn_v1=True)))
+    assert [out[k]["framing"] for k in ("B4", "B5", "B6")] == ["Medium Wide Shot", "Medium Shot", "Close-up"]
+
+
+def _reply_after_the_turn():
+    beats = _talk(framing="Close-up")
+    beats[6] = _beat(7, "Ivan stares.", framing="Close-up", chars=("CHAR_IVAN",), speaker="Officer Ivan Petrov",
+                     line="No.", addressee="CHAR_ANNA")
+    beats[7]["characters_present"] = ["CHAR_ANNA"]
+    return beats
+
+
+def test_the_reaction_does_not_split_the_climax_in_two():
+    rep = run_director_pass(_reply_after_the_turn(), _bible(scene_turn_v1=True))
+    ids = [b["beat_id"] for b in rep["beats"]]
+    assert ids[ids.index("B6") + 1] == "B6__dp_turn_listener1" and _cu_groups(rep["beats"]) == [1]
+    again = run_director_pass(copy.deepcopy(rep["beats"]), _bible(scene_turn_v1=True))
+    assert [(b["beat_id"], b["framing"]) for b in again["beats"]] == [(b["beat_id"], b["framing"]) for b in rep["beats"]]
+
+
+def test_the_reaction_takes_the_close_size_when_the_next_close_up_is_approved():
+    cfg = DirectorPassConfig(frozen_beat_ids=frozenset({"B7"}))
+    rep = run_director_pass(_reply_after_the_turn(), _bible(scene_turn_v1=True), cfg)
+    assert _by_id(rep)["B6__dp_turn_listener1"]["framing"] == "Close-up" and _cu_groups(rep["beats"]) == [3]
+
+
+def test_an_addressee_standing_off_screen_in_the_room_still_reacts():
+    rep = run_director_pass(_talk(addressee="Ivan off-screen right"), _bible(scene_turn_v1=True))
+    assert [a["beat_id"] for a in rep["added"] if a["class"] == "listener"] == ["B6__dp_turn_listener1"]
+    phone = run_director_pass(_talk(addressee="Ivan on the phone"), _bible(scene_turn_v1=True))
+    assert not [a for a in phone["added"] if a["class"] == "listener"]
 
 
 # ------------------------------------------------------------------------------------------------ resume hash
