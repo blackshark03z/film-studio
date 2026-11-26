@@ -1956,10 +1956,11 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
     if dp_on:
         t = time.perf_counter()
         dp_frozen = director_wiring.frozen_beat_ids(project_dir, beats)
-        directed, dstate = director_wiring.read_directed(project_dir, beats)
+        directed, dstate = director_wiring.read_directed(project_dir, beats, bible)
         old = director_wiring._read_json(project_dir / director_wiring.REPORT_NAME)
         sha = director_wiring.beats_sha256(beats)
-        if directed is not None and isinstance(old, dict) and not old.get("error") and old.get("source_sha256") == sha:
+        if (directed is not None and isinstance(old, dict) and not old.get("error") and old.get("source_sha256") == sha
+                and old.get("inputs_sha256") == director_wiring.inputs_sha256(bible)):
             # a rerun on an unchanged source whose report is valid for the saved file: the directed list is
             # authoritative (frozen beats and fills come from it verbatim, nothing is re-directed); a changed restage
             # may still rewrite it below. A missing / failed / mismatched report is never resumed over (it would leave
@@ -1970,8 +1971,8 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
             report["director_pass"] = {"state": "resumed", "beats": len(work)}
         else:
             try:
-                pass_report = director_wiring.direct(bible, beats, dp_frozen,
-                                                     director_wiring.previous_directed(project_dir))
+                pass_report = director_wiring.direct(
+                    bible, beats, dp_frozen, director_wiring.previous_for_rebuild(project_dir, beats, dp_frozen))
             except director_wiring.DirectorPassError as exc:
                 report["error"] = str(exc)
                 report["director_pass"] = {"error": str(exc)}
