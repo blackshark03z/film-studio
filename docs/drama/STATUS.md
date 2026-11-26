@@ -257,6 +257,8 @@
   report BLOCKING_STILL_PREDATES).
   Next WPs proposed (cards, app refuses auto-start on event turns): Gates WP (M1, M3 send side, #7 runtime) and
   Causal state WP (#5 state_in, M4 post camera, #2 climax, M3 rating into manifest; owns screenplay_compiler).
+- 2026-11-26 Owner turn: all 4 WPs STARTED: Sound & Delivery local_564a2be6, Dialogue & review QC local_2549bfe8,
+  Gates local_fe4569a9, Causal state local_5403bfe1 (own worktrees; cli.py shared: Sound=deliver, Gates=assemble).
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
