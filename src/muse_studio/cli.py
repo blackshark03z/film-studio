@@ -2208,15 +2208,64 @@ def cmd_deliver(args) -> int:
     if audit_path.exists():
         qc_reports = json.loads(audit_path.read_text(encoding="utf-8")).get("per_shot_qc", {})
 
-    master_mp4 = Path(args.master) if args.master else (pdir / "MASTER_OUTPUT" / "final_master_1080p.mp4")
+    # The master is the one the last assemble/mix step LOCKED (MASTER_OUTPUT/master_lock.json), never a guessed
+    # file name; --master overrides; an ambiguous folder is refused instead of picking one.
+    try:
+        picked = MasterAssembler.resolve_locked_master(
+            pdir / "MASTER_OUTPUT", Path(args.master) if args.master else None
+        )
+    except ValueError as exc:
+        print(f"deliver: refused - {exc}")
+        return 2
+    master_mp4 = picked["master"]
+    lock = picked["lock"]
     if not master_mp4.exists():
         raise FileNotFoundError(f"Chưa tìm thấy Master MP4 tại {master_mp4}. Hãy chạy `assemble` trước.")
 
-    norm_dir = master_mp4.parent / f"_build_{master_mp4.stem}" / "normalized_clips"
+    # Promos are cut by time range from the locked master (final mix). Without a matching lock, or when the lock
+    # records a failed gate, nothing is delivered.
+    if not lock:
+        print(
+            f"deliver: refused - no master lock matches {master_mp4.name}, so the trailer/shorts cannot be cut "
+            "from the final mix. Re-run assemble."
+        )
+        return 2
+    blocked = MasterAssembler.delivery_gate_failures(lock.get("loudness_ok"), lock.get("stem_ok"))
+    if blocked:
+        print(
+            f"deliver: refused - the locked master did not pass the {' and '.join(blocked)} gate (failed or not "
+            f"checked; loudness {lock.get('loudness')}). Fix the mix and re-run assemble without --no-stems."
+        )
+        return 2
+    norm_dir = (
+        Path(lock["normalized_clips_dir"])
+        if lock.get("normalized_clips_dir")
+        else master_mp4.parent / f"_build_{master_mp4.stem}" / "normalized_clips"
+    )
+    # A stale timeline is refused, never bypassed.
+    try:
+        if abs(MasterAssembler._probe_duration(master_mp4) - float(lock["duration_s"])) > 0.2:
+            raise ValueError("master duration differs from the lock")
+        master_timeline = {
+            t["shot_id"]: {
+                "start_s": t["start_s"],
+                "duration_s": t["duration_s"],
+                "ov_in_s": float(t.get("ov_in_s") or 0.0),
+                "ov_out_s": float(t.get("ov_out_s") or 0.0),
+            }
+            for t in lock["shot_timeline"]
+        }
+        if not master_timeline:
+            raise ValueError("the lock has no shot timeline")
+    except Exception as exc:  # noqa: BLE001 - any doubt about the timeline refuses
+        print(f"deliver: refused - stale or incomplete master lock ({exc}). Re-run assemble.")
+        return 2
     usable_shots: List[Dict[str, Any]] = []
     norm_clips: List[Path] = []
     for s in manifest.get("shots", []):
         sid = s["shot_id"]
+        if sid not in master_timeline:
+            continue  # not in the locked master: nothing of it may enter a promo
         cand_norm = norm_dir / f"norm_{sid}.mp4"
         cand_ver = pdir / "verified_clips" / f"{sid}.mp4"
         chosen = cand_norm if cand_norm.exists() else (cand_ver if cand_ver.exists() else None)
@@ -2224,14 +2273,29 @@ def cmd_deliver(args) -> int:
             usable_shots.append(s)
             norm_clips.append(chosen)
 
-    project_title = (bible or {}).get("project_title") or manifest.get("project_title") or pdir.name
-    kit = DeliveryPackager.build_delivery_kit(
-        output_mp4=master_mp4,
-        normalized_clips=norm_clips,
-        shots=usable_shots,
-        project_title=str(project_title),
-        qc_reports=qc_reports,
+    project_title = DeliveryPackager.resolve_film_title(
+        bible, manifest, fallback=str((lock or {}).get("title") or pdir.name)
     )
+    def_lufs, def_tp = MasterAssembler.resolve_loudness_target(bible)
+    lt = (lock or {}).get("loudness_target") if isinstance((lock or {}).get("loudness_target"), dict) else {}
+    tgt_lufs = float(lt["integrated_lufs"]) if isinstance(lt.get("integrated_lufs"), (int, float)) else def_lufs
+    tgt_tp = float(lt["true_peak_dbfs"]) if isinstance(lt.get("true_peak_dbfs"), (int, float)) else def_tp
+    try:
+        kit = DeliveryPackager.build_delivery_kit(
+            output_mp4=master_mp4,
+            normalized_clips=norm_clips,
+            shots=usable_shots,
+            project_title=str(project_title),
+            qc_reports=qc_reports,
+            master_timeline=master_timeline,
+            target_lufs=tgt_lufs,
+            true_peak_db=tgt_tp,
+        )
+    except ValueError as exc:  # id-like title, or a promo that missed the loudness gate
+        print(f"deliver: refused - {exc}")
+        return 2
+    kit["master"] = str(master_mp4)
+    kit["master_source"] = picked["source"]
     print(json.dumps(kit, indent=2, ensure_ascii=False))
     return 0
 

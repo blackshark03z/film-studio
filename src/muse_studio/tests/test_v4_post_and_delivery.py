@@ -208,7 +208,7 @@ def test_location_ambience_archetypes_crossfade_and_asset_override(tmp_path: Pat
 
 def test_12_class_foley_detection_and_track_synthesis(tmp_path: Path):
     prompt_all_12 = (
-        "Officer walks toward gate door, rustles clipboard paper, sits on chair, "
+        "Officer walks in, opens the gate door, rustles clipboard paper, sits on chair, "
         "judge strikes gavel, taps smartphone, types on console keyboard, sets coffee cup, "
         "turns jacket coat, slides metal pin on counter, intercom beep sounds, snatches badge."
     )
