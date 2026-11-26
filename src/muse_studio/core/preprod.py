@@ -1918,7 +1918,7 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
     if dp_on:
         t = time.perf_counter()
         dp_frozen = director_wiring.frozen_beat_ids(project_dir, beats)
-        directed, dstate = director_wiring.read_directed(project_dir, beats)
+        directed, dstate = director_wiring.read_directed(project_dir, beats, bible)
         old = director_wiring._read_json(project_dir / director_wiring.REPORT_NAME)
         sha = director_wiring.beats_sha256(beats)
         if directed is not None and isinstance(old, dict) and not old.get("error") and old.get("source_sha256") == sha:

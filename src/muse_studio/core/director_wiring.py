@@ -3,9 +3,10 @@
 Gate: `world_rules.director_pass` (story bible) or an explicit override; a missing key is OFF, so a project without the
 key compiles exactly as before. Files written here:
 
-* `beats.directed.json`   {"schema_version", "source_sha256", "beats"}; `source_sha256` is the hash of the source beat list
-  (`beats.json`) the pass ran on. A file whose hash matches the source is authoritative (resume: no re-direct); a file
-  that no longer matches is stale and is rebuilt, never read.
+* `beats.directed.json`   {"schema_version", "source_sha256", "inputs_sha256", "beats"}; `source_sha256` is the hash of the
+  source beat list (`beats.json`) the pass ran on, `inputs_sha256` the hash of the bible / blocking fields the pass reads
+  (`inputs_sha256()`). A file whose two hashes match is authoritative (resume: no re-direct); a file that no longer
+  matches, or has no `inputs_sha256` (legacy), is stale and is rebuilt, never read.
 * `director_pass_report.json`  what the pass added / adjusted / found, or the error that stopped it.
 
 The pass never runs twice inside one preprod `finish`: `finish` builds the directed candidate once, restages it, and
@@ -42,6 +43,32 @@ def enabled(bible: Mapping[str, Any], override: Optional[bool] = None) -> bool:
 
 def beats_sha256(beats: Sequence[Mapping[str, Any]]) -> str:
     return hashlib.sha256(json.dumps(list(beats), sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _pick(items: Any, keys: Sequence[str]) -> List[Dict[str, Any]]:
+    return [{k: i[k] for k in keys if k in i} for i in (items if isinstance(items, list) else []) if isinstance(i, Mapping)]
+
+
+def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
+    """Hash of the story-bible fields `run_director_pass` reads (a field it does not read never changes the hash).
+
+    Always read: character `id` / `name`; location `id` / `name` / `look_verbatim` / `lighting_mood`; `props_ledger`
+    `id` / `name` / `keywords` / `state_tracking`; `world_rules.muse_request_10s` (fill trims). Read only when
+    `world_rules.blocking_v1` is JSON true (the blocking marks): `scene_blocking`, character `axis_gaze`, location
+    `set_facts`. Per-beat `blocking` / `contract` live in the beats and are covered by `source_sha256`."""
+    b = bible if isinstance(bible, Mapping) else {}
+    rules = b.get("world_rules") if isinstance(b.get("world_rules"), Mapping) else {}
+    blocking = rules.get("blocking_v1") is True
+    proj: Dict[str, Any] = {
+        "blocking_v1": blocking, "request_10s": bool(rules.get(ScreenplayCompiler.REQUEST_10S_KEY)),
+        "characters": _pick(b.get("characters"), ("id", "name") + (("axis_gaze",) if blocking else ())),
+        "locations": _pick(b.get("locations"), ("id", "name", "look_verbatim", "lighting_mood")
+                           + (("set_facts",) if blocking else ())),
+        "props_ledger": _pick(b.get("props_ledger"), ("id", "name", "keywords", "state_tracking")),
+    }
+    if blocking:
+        proj["scene_blocking"] = b.get("scene_blocking") if isinstance(b.get("scene_blocking"), Mapping) else {}
+    return hashlib.sha256(json.dumps(proj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
 
 
 def _read_json(path: Path) -> Any:
@@ -138,6 +165,7 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
     report["beats"] = [copy.deepcopy(kept_fill[str(b.get("beat_id"))]) if str(b.get("beat_id")) in kept_fill else b
                        for b in report["beats"]]
     report["source_sha256"] = beats_sha256(source_beats)
+    report["inputs_sha256"] = inputs_sha256(bible)
     report["frozen_beat_ids"] = sorted(frozen)
     return report
 
@@ -150,7 +178,8 @@ def write_directed(project_dir: Path, directed: Sequence[Mapping[str, Any]], pas
     """Write `beats.directed.json` and `director_pass_report.json` from the FINAL directed list."""
     project_dir = Path(project_dir)
     (project_dir / DIRECTED_NAME).write_text(json.dumps({
-        "schema_version": SCHEMA_VERSION, "source_sha256": pass_report["source_sha256"], "beats": list(directed)},
+        "schema_version": SCHEMA_VERSION, "source_sha256": pass_report["source_sha256"],
+        "inputs_sha256": pass_report.get("inputs_sha256"), "beats": list(directed)},
         indent=2, ensure_ascii=False), encoding="utf-8")
     slim = {k: v for k, v in pass_report.items() if k != "beats"}
     slim["beats_after"] = len(directed)
@@ -163,15 +192,17 @@ def write_error(project_dir: Path, message: str, source_sha256: Optional[str] = 
         indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def read_directed(project_dir: Path, source_beats: Sequence[Mapping[str, Any]]) -> Tuple[Optional[List[Dict[str, Any]]], str]:
-    """(beats, state): state is `fresh` (hash matches the source: authoritative), `stale`, `missing` or `unreadable`."""
+def read_directed(project_dir: Path, source_beats: Sequence[Mapping[str, Any]],
+                  bible: Optional[Mapping[str, Any]]) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+    """(beats, state): state is `fresh` (source beats AND the bible / blocking inputs match: authoritative), `stale`,
+    `missing` or `unreadable`. A file written before `inputs_sha256` existed is stale once, then rewritten."""
     path = Path(project_dir) / DIRECTED_NAME
     if not path.is_file():
         return None, "missing"
     doc = _read_json(path)
     if not isinstance(doc, dict) or not isinstance(doc.get("beats"), list):
         return None, "unreadable"
-    if doc.get("source_sha256") != beats_sha256(source_beats):
+    if doc.get("source_sha256") != beats_sha256(source_beats) or doc.get("inputs_sha256") != inputs_sha256(bible):
         return None, "stale"
     return [b for b in doc["beats"] if isinstance(b, dict)], "fresh"
 
@@ -183,7 +214,7 @@ def resolve(project_dir: Path, bible: Dict[str, Any], source_beats: List[Dict[st
     beats protected (they keep the framing they were directed to) and the files are written; a rebuild that would drop an
     approved fill is an error."""
     project_dir = Path(project_dir)
-    directed, state = read_directed(project_dir, source_beats)
+    directed, state = read_directed(project_dir, source_beats, bible)
     if directed is not None:
         return directed, {"state": "resumed"}
     frozen = frozen_beat_ids(project_dir, source_beats)
@@ -241,7 +272,7 @@ def preflight_items(project_dir: Path, bible: Optional[Mapping[str, Any]]) -> Tu
     src = _read_json(project_dir / "beats.json")
     src_beats = (src.get("beats") if isinstance(src, dict) else src) if src is not None else None
     if isinstance(src_beats, list):
-        _, state = read_directed(project_dir, src_beats)
+        _, state = read_directed(project_dir, src_beats, bible)
         if state != "fresh":
             err("DIRECTOR_PASS_PENDING", f"world_rules.director_pass is on but {DIRECTED_NAME} is {state} for beats.json "
                 f"(run compile)")
