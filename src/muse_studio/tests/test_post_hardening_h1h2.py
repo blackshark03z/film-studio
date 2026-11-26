@@ -142,7 +142,7 @@ def test_default_output_is_project_final_not_script_folder(tmp_path):
     proj, src = _srt_project(tmp_path)
     before = sorted(p.name for p in src.parent.iterdir())
     out = export_adapted_srt(proj)
-    assert out == proj / "final" / "proj_farmer_adapted.srt"
+    assert out == proj / "final" / "proj_farmer_preview_adapted.srt"
     assert out.is_file()
     assert sorted(p.name for p in src.parent.iterdir()) == before  # script folder untouched
     assert src.read_text(encoding="utf-8") == ORIGINAL_SRT
@@ -152,20 +152,22 @@ def test_out_dir_override_and_relative(tmp_path):
     proj, src = _srt_project(tmp_path)
     custom = tmp_path / "elsewhere"
     out, n = export_adapted_srt_with_count(proj, out_dir=custom)
-    assert out == custom / "proj_farmer_adapted.srt" and n == 1
+    assert out == custom / "proj_farmer_preview_adapted.srt" and n == 1
     rel = export_adapted_srt(proj, out_dir=Path("exports"), name="rel")
-    assert rel == proj / "exports" / "rel_adapted.srt"
+    assert rel == proj / "exports" / "rel_preview_adapted.srt"
     assert not (src.parent / "final").exists()
 
 
 @pytest.mark.parametrize(
     "name, expected",
     [
-        ("film", "film_adapted.srt"),
-        ("film.srt", "film_adapted.srt"),
-        ("film_adapted.srt", "film_adapted.srt"),
-        ("film_adapted", "film_adapted.srt"),
-        ("FILM_ADAPTED.SRT", "FILM_adapted.srt"),
+        ("film", "film_preview_adapted.srt"),
+        ("film.srt", "film_preview_adapted.srt"),
+        ("film_adapted.srt", "film_preview_adapted.srt"),
+        ("film_adapted", "film_preview_adapted.srt"),
+        ("film_preview_adapted.srt", "film_preview_adapted.srt"),
+        ("film_preview_adapted", "film_preview_adapted.srt"),
+        ("FILM_ADAPTED.SRT", "FILM_preview_adapted.srt"),
     ],
 )
 def test_name_suffix_never_doubled(tmp_path, name, expected):
@@ -175,7 +177,7 @@ def test_name_suffix_never_doubled(tmp_path, name, expected):
 
 def test_source_inside_out_dir_is_never_overwritten(tmp_path):
     proj, _ = _srt_project(tmp_path)
-    clash = proj / "final" / "proj_farmer_adapted.srt"
+    clash = proj / "final" / "proj_farmer_preview_adapted.srt"
     clash.parent.mkdir()
     clash.write_text(ORIGINAL_SRT, encoding="utf-8")
     with pytest.raises(ValueError, match="overwrite the source"):
@@ -188,6 +190,6 @@ def test_cli_out_dir_and_name(tmp_path, capsys):
     out_dir = tmp_path / "cli_out"
     rc = cli.main(["export-srt", str(proj), "--out-dir", str(out_dir), "--name", "x_adapted.srt"])
     assert rc == 0
-    assert (out_dir / "x_adapted.srt").is_file()
+    assert (out_dir / "x_preview_adapted.srt").is_file()
     assert capsys.readouterr().out.startswith("[+] Adapted SRT -> ")
     assert not (src.parent / "final").exists()
