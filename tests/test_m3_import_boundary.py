@@ -50,6 +50,9 @@ _CROSS_PACKAGE_TESTS = {
     "muse_studio/tests/test_wp_o_prompt_consistency.py",
     # 2026-11-27: presence_edge_v1 - the AFP kf_check / take_judge face gates accept the staged edge person
     "muse_studio/tests/test_presence_edge_v1.py",
+    # 2026-11-27: take_drift_gate_v1 - AFP kf_check drift codes, autoqc and lane_autopilot re-route contract
+    "muse_studio/tests/test_take_drift_gate_v1.py",
+    "muse_studio/tests/test_take_drift_take_v1.py",
 }
 
 
