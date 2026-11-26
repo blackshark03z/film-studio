@@ -447,7 +447,7 @@ class KeyframeComposer:
         from muse_studio.core.screenplay_compiler import ScreenplayCompiler
 
         parts = []
-        for i, cid in enumerate(blk.get("in_frame") or []):
+        for i, cid in enumerate(dict.fromkeys(blk.get("in_frame") or [])):
             c = char_map.get(cid, {})
             if cid == primary_cid and primary_look:
                 look = primary_look
@@ -794,7 +794,10 @@ class KeyframeComposer:
                         "The fingertips hover at least 5 cm above it. Show a clear, unbroken air gap between "
                         "every fingertip and the prop, visible from the side. The hand touches neither the prop nor the table."
                     )
-            elif blk is not None and blk.get("tier") == "wide" and len(blk.get("in_frame") or []) >= 2:
+            elif blk is not None and (
+                (blk.get("tier") == "wide" and len(blk.get("in_frame") or []) >= 2)
+                or ScreenplayCompiler.inframe_group_keyframe(blk, primary_cid, bool(shot.get("is_multi_person")), chars_present)
+            ):
                 subject_desc = cls._group_subject(blk, char_map, primary_cid, char_look, chapter_id, shot,
                                                   still_cap)
             elif shot.get("is_multi_person") and len(chars_present) >= 2:

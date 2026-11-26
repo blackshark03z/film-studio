@@ -14,7 +14,7 @@ import math
 import unicodedata
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from . import dialogue_budget as _budget
@@ -414,6 +414,57 @@ class ScreenplayCompiler:
         return len(chars_present) >= 2 and any(
             k in f_low for k in ("wide", "two", "over-the-shoulder", "ots", "group", "across", "standoff")
         )
+
+    SOLO_CAST_CLAUSE = "Only this character in frame, same cast and wardrobe as the reference."
+
+    @staticmethod
+    def inframe_group_keyframe(blk: Optional[Mapping[str, Any]], primary_cid: Optional[str], is_multi_person: bool,
+                               chars_present: Sequence[str]) -> bool:
+        """blocking_v1, non-wide tiers: True when the keyframe must draw every ``in_frame`` person as a group (the video
+        prompt names them all): two or more in frame, the primary one of them, and the legacy single / clean-pair
+        subject would draw a different cast. Shared by the keyframe subject and the keyframe key (so a still drawn
+        before this rule is never reused)."""
+        if not blk or blk.get("tier") == "wide":
+            return False
+        in_frame = list(dict.fromkeys(str(c) for c in blk.get("in_frame") or [] if c))
+        if len(in_frame) < 2 or not primary_cid or primary_cid not in in_frame:
+            return False
+        cast = [str(c) for c in chars_present or []]
+        pair_ok = bool(is_multi_person) and len(cast) >= 2 and len(in_frame) == 2 and set(in_frame) == set(cast[:2])
+        return not pair_ok
+
+    @classmethod
+    def _inframe_cast_clause(
+        cls, clause: str, blk: Mapping[str, Any], primary_cid: Optional[str], char_map: Mapping[str, Mapping[str, Any]],
+    ) -> str:
+        """blocking_v1 only: one in-frame list for the prompt. ``blk["in_frame"]`` decides who is in the picture:
+        the solo lock ("Only this character in frame") stays only when the list is exactly the primary character;
+        otherwise it is replaced, and every in-frame character other than the primary one is named as listening,
+        mouth closed (the model animates every mouth otherwise). The authored mouth action belongs to the primary
+        character, so listeners always keep their mouths closed. When the primary character is not in the list (the
+        list is empty, or excludes them) the clause is left exactly as before: the prompt's Subject and timeline are
+        still built on the primary character, and a clause that contradicts them is worse than the legacy one."""
+        from muse_studio.core.blocking import short_look
+
+        in_frame = list(dict.fromkeys(str(c) for c in blk.get("in_frame") or [] if c))
+        if not primary_cid or primary_cid not in in_frame:
+            return clause
+        others = [c for c in in_frame if c != primary_cid]
+        if not others:
+            return clause
+        if clause == cls.SOLO_CAST_CLAUSE:
+            clause = "Show only the people in this shot, same cast and wardrobe as the references."
+        elif len(in_frame) >= 3 and clause.startswith("Both characters "):
+            clause = "All characters " + clause[len("Both characters "):]
+        labels: List[str] = []
+        for cid in others:
+            info = char_map.get(cid) or {}
+            name = str(info.get("name") or "").strip() or cid
+            look = short_look(info) if info.get("look_verbatim") else ""
+            labels.append(f"{name} ({look})" if look else name)
+        who = labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
+        verb, mouth = ("listens", "mouth") if len(labels) == 1 else ("listen", "mouths")
+        return f"{clause} {who} {verb}, {mouth} closed, no lip movement."
 
     # Words that describe a face (or what sits on it) in a `look_verbatim` clause.
     _FACE_TRAIT_RX = re.compile(
@@ -1007,6 +1058,8 @@ class ScreenplayCompiler:
                 )
                 if blk and blk["cast_clause"]:
                     cast_clause = blk["cast_clause"]
+                if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
+                    cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map)
                 # Ghép mô tả đa nhân vật nếu là Two-Shot/OTS
                 if is_multi:
                     other_cids = [c for c in chars_present if c != primary_cid]
@@ -1110,6 +1163,8 @@ class ScreenplayCompiler:
                 )
                 if blk and blk["cast_clause"]:
                     cast_clause = blk["cast_clause"]
+                if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
+                    cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map)
                 dur_int = int(shot_duration_s)
                 if allow_camera_motion:
                     cam_motion_clause = (
@@ -1228,6 +1283,8 @@ class ScreenplayCompiler:
                 ctx_parts.append(os_tag + hashlib.sha256(opening_state.encode("utf-8")).hexdigest()[:8])
             if blk:  # blocking_v1: a still drawn under one blocking/plate never serves another (before ps_, kept last)
                 ctx_parts.append(_blocking.fingerprint(blk))
+                if cls.inframe_group_keyframe(blk, primary_cid, is_multi, chars_present):
+                    ctx_parts.append("ig1")   # WP-A: this still draws every in-frame person, not the legacy subject
             if cs is not None:  # causal_state_v1: the still is drawn from state_in, not the action (before ps_)
                 ctx_parts.append("cs_" + hashlib.sha256(f"{kf_context}|cs1".encode("utf-8")).hexdigest()[:8])
             lg_tod = _lgraph.beat_time_of_day(bible, b, lg_graph) if lg_graph is not None else None
