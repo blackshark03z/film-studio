@@ -333,6 +333,15 @@
   keyframe, blocking; + WP-A follow-ups), WP-N->J local_ed547c32 (preprod_review), WP-F->G local_d03f11a0
   (director_pass). Blocked by agy hot files: WP-E, WP-S (causal_state), WP-L, WP-Q (film_qc_engine, master_assembler),
   WP-I (causal_state reader), scene_axis_v1 wiring. Later: WP-C (after O and F/G), WP-R.
+- 2026-11-27 disk cleanup (Owner-approved): D: 5.18 -> ~30.7 GB free. Deleted render _build dirs (p1_rehearsal,
+  farmer25_sample; final mp4s kept), film-work tmp dirs, films/film05-08 media (tracked package files restored via
+  git archive), p1_farmer_v2, farmer_gpt1min, probe_3c(_d6), farmer25_ab, C:/Temp offload film06; recycle bin emptied.
+  Kept: farmer25*, film03/04, BLACK_PILOT, _wt_takejudge, round-1 worktrees.
+- WP-F->G first start failed on disk space; restarted as local_c735c1be (branch claude/wp-f-g-director-c2a4bf).
+- WP-N->J DONE on claude/wp-n-j-review-ff50d8 (f66f62d1, a3c540fd, 8160d323, 36006f8b): story-fact MISSING_CARRIER as
+  WARN rows in review_gate (status noted; audit crash = one WARN), payoff_v1 flag (default off) WARN PAYOFF_NO_PLANT.
+  Codex no High on both. Coordinator rerun: 36 passed (wp_j, wp_n, preprod_review); merge-tree CLEAN vs integration
+  and wp-o-k-compiler-8c0808. Not merged (waits for agy).
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
