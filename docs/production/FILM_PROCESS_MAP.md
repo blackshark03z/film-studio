@@ -229,23 +229,34 @@ Seedance later).
 **The provider-neutral shot package** (the only thing that crosses the boundary), one per shot:
 shot id and intent; duration; framing (size, lens, angle, movement); in-frame cast with blocking sides; first / last
 frame (path + sha) and references with roles (character, look, location plate, previous take); `audio_mode`
-(native dialogue / ambient / silent) and the dialogue line with speaker and addressee; continuity state in; the
-neutral prompt text. AFP already has the request half of this: `film_pipeline/providers/request.py`
+(native dialogue / ambient / silent / hybrid voice-over, the last with `voiceover_text`, as Muse `HYBRID_VO` is read by
+`master_assembler.py:1205`) and the dialogue lines — several per shot allowed, each with speaker and one or more
+addressees, as AFP `production/sections.py` already allows; continuity state in; the neutral prompt text. AFP already has the request half of this: `film_pipeline/providers/request.py`
 `GenerationRequest` (prompt + sha, duration, aspect, tier, `first_frame`/`last_frame`, `references[]` with roles,
 `audio_mode`).
 
 **The adapter** (thin, per provider): turns the neutral package into the provider's prompt dialect (tags, length,
 phrasing), submits, polls, downloads, and maps raw outcomes onto the five normalized results (NOT_SUBMITTED,
-REJECTED_POLICY, PROVIDER_FAILED, AMBIGUOUS, PASSED). The interface exists: `film_pipeline/providers/base.py`
+REJECTED_POLICY, PROVIDER_FAILED, AMBIGUOUS, PASSED); for a batch provider the mapping is per slot and keeps what
+recovery needs (account, chat URL, result zip). The interface exists: `film_pipeline/providers/base.py`
 `VideoProvider` (`capabilities`, `preflight`, `submit`, `poll`, `fetch_outputs`, `cancel`), with `FlowUiAdapter`,
-`OpenAIVideosAdapter` (Vilao) and `MiniMaxAdapter`. Muse's send path does not use it: `muse_studio/pool_runner` →
-`core/parallel_pool_engine.run_videos` → `core/headless_muse_client.HeadlessMuseClient.generate_videos_batch`
-(batches of up to 6 shots per account, not one job per shot).
+`OpenAIVideosAdapter` (Vilao) and `MiniMaxAdapter`. The signature is not uniform yet: `FlowUiAdapter.submit` also
+needs a keyword-only `prompt_file` (`flow_ui_adapter.py:144`), and AFP production builds the argv itself and calls
+`.send()` through a runner (`production/generate.py`), so a plain `submit(request)` call would fail on Flow today.
+Muse does not use the interface at all and has two send paths: the production lane path
+(`pool_runner.py:272` → `core/lane_producer.run_lane_videos` → `engine._lane_send_async`, `lane_producer.py:1434`,
+with broker lease guard, `PENDING_SEND` checkpoint and custody of held child takes) and the standalone path
+(`pool_runner.py:425` → `core/parallel_pool_engine.run_videos`). Both end in
+`core/headless_muse_client.HeadlessMuseClient.generate_videos_batch` (batches of up to 6 shots per account, not one
+job per shot); recovery is `recover_result_zip` (`headless_muse_client.py:1204`). AFP's `production/muse_gateway.py`
+already hands Muse a packet that embeds `GenerationRequest` and registers returned takes with `provider="muse"`.
 
 **The capability registry** is data (`film_pipeline/providers/registry/{flow,minimax,vilao}.json`, loaded by
 `providers/capability.py`; e.g. Flow Omni 1.2 Flash `duration_s` [3, 15], `max_refs` 0 on the start-frame route,
 `native_audio` true). There is no Muse entry yet; Muse limits live in code and memory notes (6 shots per batch,
-200 per day, no talking from a first-frame still, reference portrait keeps type not face). Pre-production reads the
+200 per day, reference portrait keeps type not face; "no talking from a first-frame still" is a quality note, not a
+hard limit — Muse compiles and sends `NATIVE_DIALOGUE` with a first frame today, `batch_packager.py:264`, `:305` — so
+it belongs in the registry as a generability warning, not a preflight block). Pre-production reads the
 registry to rate generability per (provider, model) — AFP already keys ratings that way
 (`drama/generability.rate_shot(decl, provider, model)`) — while the directing logic itself stays shared.
 

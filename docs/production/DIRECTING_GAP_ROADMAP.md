@@ -19,7 +19,7 @@ prompt text.
 | # | WP | rows | value | files | flag | depends on | home |
 |---|---|---|---|---|---|---|---|
 | 1 | WP-A one in-frame list | H09, H19 | P0, every two-person shot | `screenplay_compiler.py` | `blocking_v1` (existing) | — | shared data (`shared.blocking` in-frame list) + Muse prompt dialect |
-| 2 | WP-B preprod fidelity | F14, S02 | P0, every preprod-route film | `preprod.py` | none (bug fix) | — | Muse preprod today; shared once U2 lands |
+| 2 | WP-B preprod fidelity | F14, S02 | P0, every preprod-route film | `preprod.py` | none (bug fix) | — | Muse preprod today; shared story-bible builder once U8 lands |
 | 3 | WP-C addressee and gaze | S13, H06 | P1 (r2): preprod route already defaults `addressee`; authored route has none, ≥ 3 present is a guess | `director_pass.py`, `screenplay_compiler.py`, preprod chunk schema in `preprod.py` | `director_pass` (existing) + `addressee_v1` | WP-A (same compiler block), WP-B (same preprod file) | shared (port AFP `interaction.py` addressees) |
 | 4 | WP-D per-scene axis + character kind | S06, F15, H15 | P0, false and real HARD axis errors | `preprod_axis.py`, `src/studio_face/characters.py`, preprod review name match | `scene_axis_v1` | — | shared (port AFP `drama/axis.py` per-scene sides) |
 | 5 | WP-E character state + story day | Q08, Q02, H12 | P0 for H12; Q08/Q02 P1 (state carries, but never heals or dries by story time) | `causal_state.py`, `screenplay_compiler.py`, `take_chaining.py` | `causal_state_v1` + `character_state_v1` | location_graph_v1 (compiler), WP-A | shared `continuity` |
@@ -144,8 +144,9 @@ Safe to start now, in parallel: WP-A, WP-B, WP-D, WP-L, WP-M.
 
 ### WP-O prompt consistency (H21, H08, H26) — from astra r2
 - Scope: a director `prop_insert` at rest keeps "no hands" in both keyframe and video prompts (today the keyframe
-  says "before any contact" and the video lets a hand settle); a wide's in-frame list is capped (beat cast first,
-  then scene cast by depth, cap from the registry / cast cap) with a WARN when cast is dropped; on a silent unstaged
+  says "before any contact" and the video lets a hand settle); the shot package keeps the director's intended
+  in-frame cast (beat cast first, then scene cast by depth); the Muse dialect trims it to the cap of the routed
+  (provider, model) — from the capability registry, not a shared constant — with a WARN naming who was dropped; on a silent unstaged
   beat the subject is the actor named in `action_summary`, not the first of `characters_present`.
 - Invariants: dialogue shots unchanged; cast cap unchanged for non-wides.
 - Test: `prop_insert` fill → no hand words in either prompt; 4-person wide → capped list + WARN; reordered cast on a
@@ -190,27 +191,35 @@ move together. They can move into `src/film_studio/shared/` almost as they are. 
 | `director_blocking.py` `TravelPath`, `screen_direction` | Q04, S10, H07 | `blocking` / `world` |
 | `providers/base.py` `VideoProvider`, `providers/request.py` `GenerationRequest`, `providers/capability.py` + `registry/*.json`, `providers/route.py`, `drama/generability.rate_shot(decl, provider, model)` | H18, H22, H25 | the provider boundary itself (`shared.provider`) |
 
-**Where Muse's send path plugs into `VideoProvider`:** a `MuseAdapter` wraps
-`core/headless_muse_client.HeadlessMuseClient.generate_videos_batch` (called today from
-`core/parallel_pool_engine.run_videos`, `parallel_pool_engine.py:1737`). Muse is batch-shaped (up to 6 shots per
-account batch) while `VideoProvider.submit(request)` is per request, so the adapter queues requests and flushes
-batches; the account pool, lease, halt file and recovery (`recover_result_zip`) stay inside the adapter. A
-`registry/muse.json` entry carries the Muse limits now held in code and notes (clip lengths, batch size, daily cap,
-first-frame-still talking limit, reference behaviour). `pool_runner` keeps its CLI; it calls the shared pipeline
-for the shot packages and the adapter for the send.
+**Where Muse's send paths plug into `VideoProvider`:** Muse has two send paths and the adapter must cover both. The
+production lane path is `pool_runner.py:272` → `core/lane_producer.run_lane_videos` → `engine._lane_send_async`
+(`lane_producer.py:1434`); the standalone path is `pool_runner.py:425` → `core/parallel_pool_engine.run_videos`. Both
+end in `core/headless_muse_client.HeadlessMuseClient.generate_videos_batch`. A `MuseAdapter` wraps that call. Muse is
+batch-shaped (up to 6 shots per account batch) while `VideoProvider.submit` is per request, so the adapter takes the
+batch the lane broker already formed — it does not rebuild batches from shot contents — and keeps the account pool,
+lease, halt file and recovery (`recover_result_zip`, `headless_muse_client.py:1204`) inside. The interface itself is
+not uniform yet: `FlowUiAdapter.submit` needs a keyword-only `prompt_file` (`flow_ui_adapter.py:144`) and AFP
+production calls `.send()` through a runner, so U4 first settles one signature (prompt file and pre-submit checkpoint
+as part of the request or adapter contract) and keeps Flow green. A `registry/muse.json` entry carries the Muse limits
+now held in code and notes (clip lengths, batch size, daily cap, reference behaviour); "no talking from a first-frame
+still" goes in as a generability warning, not a hard limit (Muse sends `NATIVE_DIALOGUE` with a first frame today,
+`batch_packager.py:264`, `:305`). `pool_runner` keeps its CLI; it calls the shared pipeline for the shot packages and
+the adapter for the send.
 
 | WP | scope | files | depends on | parallel |
 |---|---|---|---|---|
-| U1 shared package skeleton | `src/film_studio/shared/` with the shot package model (extends `GenerationRequest` with intent, framing, in-frame cast, addressee, state in); import-boundary test (no `muse_studio` / `film_pipeline` imports) | new files only | — | yes |
+| U1 shared package skeleton | `src/film_studio/shared/` with its own base model (port the pydantic `ContractModel` base, or dataclasses) — `GenerationRequest` imports `film_pipeline.core.ContractModel` (`request.py:13`), so it is re-declared on the shared base, not extended; the shot package adds intent, framing, intended in-frame cast, several dialogue lines each with speaker + addressees, `audio_mode` incl. `HYBRID_VO` + `voiceover_text`, state in; import-boundary test (no `muse_studio` / `film_pipeline` imports) | new files only | — | yes |
 | U2 move Muse pure modules | `causal_state`, `preprod_axis`, `staging`, `story_fact_audit`, then `blocking`, `director_pass` into `shared`; Muse keeps thin re-export shims | Muse core + shims | U1; after location_graph_v1 merges (touches `director_pass`) | no (touches WP files: run between WPs) |
-| U3 capability registry for Muse | move `capability.py` + registry under `shared.provider`; add `muse.json`; Muse preprod generability reads it | new + `film_pipeline/providers` shim | U1 | yes |
-| U4 MuseAdapter | `VideoProvider` over `HeadlessMuseClient`, batch queue, result mapping onto the five normalized results | new adapter; `parallel_pool_engine.py` call site | U3 | yes (does not touch directing files) |
+| U3 capability registry for Muse | re-declare `ModelCapability` / `ProviderCapabilities` on the U1 base (`capability.py` imports both from `film_pipeline.core`, `:24`); extend the schema first — `adapter` is a `Literal` of three names (`:78`), extra fields are forbidden and `load_registry` validates every file, so a bad `muse.json` would also break Flow lookups — then add `muse.json`; test that every registry file loads; Muse preprod generability reads it | new + `film_pipeline/providers` shim | U1 | yes |
+| U4 MuseAdapter | one `VideoProvider` signature (Flow `prompt_file` / `.send()` runner aligned); `MuseAdapter` over `HeadlessMuseClient` for both the lane path (`_lane_send_async`) and `run_videos`; keeps the broker's exact batch membership (no two takes of one shot version per batch), the `PENDING_SEND` checkpoint before dispatch and the `BrokerLeaseGuard` final halt / lease check (`headless_muse_client.py:434`); results per slot, not per batch, with held children kept until intake settles them and a durable account / chat URL / result-zip mapping for `recover_result_zip`; the five normalized results are a view on top of that record | new adapter; `lane_producer.py` + `parallel_pool_engine.py` call sites; `providers/base.py`, `flow_ui_adapter.py` | U3 | yes (does not touch directing files) |
 | U5 port AFP directing models | treatment, camera, choreography, axis, interaction, traversal (table above) into `shared`; AFP imports them back | `film_pipeline` production/drama + shared | U1 | yes, one module per WP |
 | U6 AFP route on shared | AFP `plan` / `generate` read the shared shot package; Flow keeps `FlowUiAdapter` | `film_pipeline/production/{plan,generate}.py` | U2, U5 | after U2 |
-| U7 shared post | one edit / sound / master path (Muse `master_assembler` + `cinema_audio_engine` as base; AFP `production/edit.py` pacing ported) | post modules | U2 | yes |
+| U7 shared post | one edit / sound / master path (Muse `master_assembler` + `cinema_audio_engine` as base; AFP `production/edit.py` pacing ported) and AFP's cut-lock guarantees kept: take accepted, shot version, clip hash, blocking continuity findings (`edit.py:280-293`, `lock.py:108`), with a test that a superseded or changed clip blocks the master | post modules | U2; after WP-H, WP-L, WP-Q (same files) | no — sequential after H, L, Q |
+| U8 shared pre-production builders | one story-bible builder (keeps every authored `world_rules` key: F14), one shot compiler and one keyframe planner in `shared`, from Muse `preprod.build_story_bible` (`preprod.py:1218`), `screenplay_compiler` (`:734`) and `keyframe_composer` (`:552`); AFP `plan.py` character / plate / start-frame instructions (`:548`, `:583`) move onto them; golden: both routes produce the same shot packages from the same story | Muse core + `film_pipeline/production/plan.py` | U2, U5; after WP-B, WP-A, WP-O (same files) | no — one route at a time |
 
 Invariants for every U-WP: no behaviour change on either route (golden tests: Muse compile of farmer25 manifest
-identical; AFP film04 ledger pin from Phase A stays green); Flow stays usable; Muse remains first priority — a U-WP
+identical; AFP film04 ledger pin from Phase A stays green; U8 adds the cross-route golden: one story in, the same
+shot packages out on both routes); Flow stays usable; Muse remains first priority — a U-WP
 never blocks a Muse directing WP for more than its own merge.
 
 **`PROVIDER_INDEPENDENCE.md` (2026-11-09) — done vs open, checked on `324f8d44`:**
@@ -222,7 +231,8 @@ never blocks a Muse directing WP for more than its own merge.
 | 3 capability registry | done for flow / minimax / vilao (`registry/*.json`); **no Muse entry** |
 | 4 normalized results | done (registry `error_map`) |
 | 5 money ledger | done (`production/money.py`) |
-| 6 data model `provider`, `provider_job_id` | done on AFP `GenerationAttempt` (`film_pipeline/core.py:252`); Muse takes do not carry it |
+| 6 data model `provider`, `provider_job_id` | done on AFP `TakeEntry` (`production/takes.py:55-57`); `GenerationAttempt` carries `provider_id` (`core.py:251`); Muse-native takes do not carry it |
+| 6a AFP → Muse handoff | done: `production/muse_gateway.py` embeds `GenerationRequest` in the packet (`:37`) and ingest registers `TakeEntry(provider="muse", provider_job_id="", cost_unit="muse_requests")` (`:373`); no per-take Muse job id yet (U4 mapping) |
 | 7 generability per (provider, model) | done in AFP (`rate_shot`); Muse rates without a provider key |
 | 8 routing per film / shot | done in AFP (`route.py`) |
 | 9 prompt dialect layer | **open** |
@@ -230,3 +240,4 @@ never blocks a Muse directing WP for more than its own merge.
 | Phase B live probe (Vilao) | **blocked** (HTTP 401 buyer identity, Owner account step) |
 | resume a pending API job; gate3 preflight on the routed model | **open** |
 | Muse behind `VideoProvider` | **open** — not in the 2026-11-09 plan (Muse was not the provider then); U3 + U4 |
+| one `submit` signature for all adapters | **open** — Flow needs `prompt_file` and production uses `.send()`; U4 |
