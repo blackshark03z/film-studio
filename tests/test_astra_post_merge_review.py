@@ -516,6 +516,9 @@ def test_astra_delta_fixes_autopilot_bridge_and_falsy_face_gate(tmp_path: Path):
     assert "error" in r_err and r_err["error"].startswith("EXIT_1")
     r_bad = AP.take_chaining.refresh(tmp_path, cmd=lambda argv: (0, "not-json"))
     assert "error" in r_bad and r_bad["error"].startswith("MALFORMED_OUTPUT")
+    for payload in ('{"status": "ok"}', '{"applied": [], "waiting": 1}', '{"applied": [1], "waiting": []}'):
+        r_shape = AP.take_chaining.refresh(tmp_path, cmd=lambda argv, p=payload: (0, p))
+        assert "error" in r_shape and r_shape["error"].startswith("MALFORMED_OUTPUT")
     r_ok = AP.take_chaining.refresh(tmp_path, cmd=lambda argv: (0, '{"applied": ["S2"], "waiting": []}'))
     assert r_ok == {"applied": ["S2"], "waiting": []}
 

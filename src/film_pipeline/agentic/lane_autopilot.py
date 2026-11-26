@@ -277,7 +277,15 @@ class _TakeChainingBridge:
             if isinstance(doc, dict) and doc.get("error"):
                 return doc
             return {"error": f"EXIT_{rc}: {(out or '').strip()[:160]}"}
-        if not isinstance(doc, dict) or not doc:
+        if not isinstance(doc, dict) or (
+            not doc.get("error")
+            and not (
+                isinstance(doc.get("applied"), list)
+                and isinstance(doc.get("waiting"), list)
+                and all(isinstance(x, str) for x in doc["applied"])
+                and all(isinstance(x, str) for x in doc["waiting"])
+            )
+        ):
             return {"error": f"MALFORMED_OUTPUT: {(out or '').strip()[:160]}"}
         return doc
 
