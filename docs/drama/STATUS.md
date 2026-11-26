@@ -326,6 +326,13 @@
 - 2026-11-26 final: WP-M 97e42d76 (a fill with its own still/take is frozen by its own shot/beat id; stale error
   report rewritten on resume) reviewed OK, 142 passed rerun. WP-A 57d3f1e3 (r3 fixes committed) 66 passed rerun.
   All 6 branches pairwise merge-tree CLEAN and CLEAN vs main. Ready to merge in the order above once agy is done.
+- 2026-11-27 Owner "hoàn thiện nốt gap trong khi đợi agy": integration branch claude/pre-agy-integration (worktree
+  .claude/worktrees/pre-agy-integration) = main + location-map, director-inventory, B, D, M, A merged in order, plus
+  300cadbe (inputs_sha256 hashes location_graph block when location_graph_v1 on); 412 passed. After agy: merge it into
+  main instead of the 6 branches. Round 2 children (Sonnet high, branched from it): WP-O->K local_43c67b56 (compiler,
+  keyframe, blocking; + WP-A follow-ups), WP-N->J local_ed547c32 (preprod_review), WP-F->G local_d03f11a0
+  (director_pass). Blocked by agy hot files: WP-E, WP-S (causal_state), WP-L, WP-Q (film_qc_engine, master_assembler),
+  WP-I (causal_state reader), scene_axis_v1 wiring. Later: WP-C (after O and F/G), WP-R.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
