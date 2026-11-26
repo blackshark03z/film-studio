@@ -19,6 +19,7 @@ Outputs: ``PREPROD_REVIEW.json`` and ``PREPROD_REVIEW.md`` in the project folder
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -114,6 +115,11 @@ def _finding(code: str, severity: str, beat_id: Optional[str], text: str, shot_i
 def _beat_text(b: Dict[str, Any]) -> str:
     return " ".join(str(b.get(k) or "") for k in ("action_summary", "opening_state", "framing", "subtext",
                                                     "foreground_element", "gaze"))
+
+
+def _voice_text(b: Dict[str, Any]) -> str:
+    """What a beat says out loud (narration + dialogue): a carrier of a story fact, not a picture of it (D6)."""
+    return " ".join(str(b.get(k) or "") for k in ("narration", "dialogue"))
 
 
 def _first_names(bible: Dict[str, Any]) -> Dict[str, Tuple[str, int]]:
@@ -306,8 +312,17 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
             have = {_stem(t) for t in _tokens(_beat_text(b))}
             best = max(best, len(toks & have) / len(toks))
         if best < 0.5:
-            out.append(_finding("MUST_SHOW_UNSHOWN", "HARD", None,
-                                f"must_show '{item[:80]}' is not covered by any beat (best overlap {best:.0%})"))
+            # D6: a fact only the narration / dialogue carries is heard, not shown: WARN (the picture may still need it),
+            # never a pass; a fact neither the picture nor the voice carries stays HARD
+            heard = max((len(toks & {_stem(t) for t in _tokens(_voice_text(b))}) / len(toks) for b in beats),
+                        default=0.0)
+            if heard >= 0.5:
+                out.append(_finding("MUST_SHOW_VOICE_ONLY", "WARN", None,
+                                    f"must_show '{item[:80]}' is carried by narration/dialogue only (overlap "
+                                    f"{heard:.0%}), not by any picture field (best overlap {best:.0%})"))
+            else:
+                out.append(_finding("MUST_SHOW_UNSHOWN", "HARD", None,
+                                    f"must_show '{item[:80]}' is not covered by any beat (best overlap {best:.0%})"))
 
     out.extend(_payoff_findings(beats, bible, manifest))   # WP-J (default OFF; empty when off)
 
@@ -721,8 +736,37 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
     return {"ok": ok, "missing": missing, "rejected": rejected}
 
 
-def _apply_patches(beats: List[Dict[str, Any]], answers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Apply whitelisted patches from patching lenses; return every lens finding with its status."""
+APPLIED_FILE = "applied_patches.json"
+CHECKS_VERSION = "preprod-review/2"  # bump when the same input can be judged differently (2: MUST_SHOW_VOICE_ONLY)
+
+
+def _patch_value(key: str, value: Any) -> Any:
+    """A patch value as it is written into the beat."""
+    if key == "framing":
+        return P._FRAMING_BY_KEY[str(value).strip().lower()]
+    return list(value) if key == "characters_present" else str(value).strip()
+
+
+def _patch_key(lens: str, f: Dict[str, Any]) -> str:
+    patch = {k: _patch_value(k, v) for k, v in f["patch"].items()}
+    raw = json.dumps([lens, f.get("beat_id"), str(f.get("class")).strip().upper(), patch],
+                     sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_applied(project_dir: Path) -> set:
+    try:
+        return set(json.loads((review_dir(project_dir) / APPLIED_FILE).read_text(encoding="utf-8")).get("applied") or [])
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def _apply_patches(beats: List[Dict[str, Any]], answers: List[Dict[str, Any]],
+                   applied: Optional[set] = None) -> List[Dict[str, Any]]:
+    """Apply whitelisted patches from patching lenses; return every lens finding with its status. D8: a patch is applied
+    once. `applied` holds the keys of the patches an earlier review already applied: those are never written again (a
+    lead's later edit of the beat stays) and read as fixed; a patch the beat already matches is recorded as applied."""
+    applied = set() if applied is None else applied
     by_id = {b["beat_id"]: b for b in beats}
     out: List[Dict[str, Any]] = []
     for ans in answers:
@@ -736,13 +780,19 @@ def _apply_patches(beats: List[Dict[str, Any]], answers: List[Dict[str, Any]]) -
             if patch and lens in PATCHING_LENSES:
                 beat = by_id[f["beat_id"]]
                 changed = False
+                key = _patch_key(lens, f)
+                if key in applied:
+                    row.update(status="fixed", no_change=True, note="patch applied by an earlier review; edits since kept")
+                    out.append(row)
+                    continue
                 for k, v in patch.items():
-                    nv = P._FRAMING_BY_KEY[str(v).strip().lower()] if k == "framing" else (
-                        list(v) if k == "characters_present" else str(v).strip())
+                    nv = _patch_value(k, v)
                     if beat.get(k) != nv:
                         beat[k] = nv
                         changed = True
-                row["status"] = "fixed" if changed else "open"
+                row["status"] = "fixed"
+                row["no_change"] = not changed
+                applied.add(key)
             elif patch and lens not in PATCHING_LENSES:
                 row["status"] = "open"
                 row["note"] = "story_flow is report-only; patch ignored"
@@ -763,8 +813,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     beats = P._read_json(beats_path)
     bible = P._read_json(bible_path)
     manifest = P._read_json(project_dir / "shots_manifest.json")
-    report: Dict[str, Any] = {"schema_version": P.SCHEMA_VERSION, "project_dir": str(project_dir),
-                              "reviewed_at": P._now_iso(), "code_only": code_only}
+    report: Dict[str, Any] = {"schema_version": P.SCHEMA_VERSION, "checks_version": CHECKS_VERSION,
+                              "project_dir": str(project_dir), "reviewed_at": P._now_iso(), "code_only": code_only}
     phases: Dict[str, float] = {}
     report["phases_s"] = phases
     prior_block = bool(keyframes_block(project_dir))
@@ -794,7 +844,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             return save(EXIT_REVIEW_WAITING)
         if val["rejected"] or val["missing"]:
             return save(EXIT_REVIEW_REJECTED)
-        lens_rows = _apply_patches(beats, val["ok"])
+        applied = _load_applied(project_dir)
+        lens_rows = _apply_patches(beats, val["ok"], applied)
     else:
         lens_rows = carried
 
@@ -810,18 +861,25 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
                 b["characters_present"] = list(b["characters_present"]) + [cid]
                 auto.append({"beat_id": b["beat_id"], "fix": f"added {cid} to characters_present"})
 
-    changed = bool(auto) or any(r.get("status") == "fixed" for r in lens_rows)
+    pm = P._manifest_path(project_dir)
+    ours = (P._read_json(pm).get("written") or {}).get("beats.json") if pm.is_file() else None
+    lead_edited = bool(ours) and ours != P._sha256(beats_path)   # D8: the manifest may be older than the lead's edit
+    changed = bool(auto) or any(r.get("status") == "fixed" and not r.get("no_change") for r in lens_rows) or (
+        lead_edited and not code_only)
     final_manifest = manifest
     ratings = {s["shot_id"]: s.get("generability") or {} for s in manifest.get("shots") or []}
     restage_log: List[Dict[str, Any]] = []
     if changed:
         P._write_json(beats_path, beats)
+    if not code_only:   # recorded only once the patched beats are on disk: a failed save re-applies them
+        P._write_json(review_dir(project_dir) / APPLIED_FILE, {"applied": sorted(applied)})
+    if changed:
         t = time.perf_counter()
         _, _, final_manifest = ScreenplayCompiler.compile_project_dir(
             project_dir, story_bible_path=bible_path, beats_path=beats_path, audio_mode=audio_mode,
             strict_bible=True, cinematic_cutaways=cinematic_cutaways)
         ratings = P.rate_manifest(final_manifest, bible)
-        for _ in range(2):
+        for _ in range(0 if lead_edited else 2):   # a restage would rewrite beats the lead edited
             if not any(r["level"] == "RED" for r in ratings.values()):
                 break
             ch = P.restage_red(beats, final_manifest, ratings, bible, cinematic_cutaways)
@@ -839,8 +897,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         text = json.dumps(final_manifest, indent=2, ensure_ascii=False)
         with film_ledger_lock(project_dir):
             (project_dir / "shots_manifest.json").write_text(text, encoding="utf-8")
-        pm = P._manifest_path(project_dir)
-        if pm.is_file():
+        if pm.is_file() and not lead_edited:   # a lead's beats.json stays protected from the next finish
             man = P._read_json(pm)
             man.setdefault("written", {})["beats.json"] = P._sha256(beats_path)
             P._write_json(pm, man)

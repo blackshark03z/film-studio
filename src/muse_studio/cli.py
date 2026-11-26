@@ -582,6 +582,9 @@ def cmd_preprod(args) -> int:
                   f"then `preprod condense-apply`")
             if man.get("shot_budget"):
                 print(f"    {pp.shot_budget_line(man['shot_budget'])}")
+        if man.get("overlap_splits"):
+            print(f"    WARN OVERLAP_SPEAKER_SPLIT: {len(man['overlap_splits'])} overlapping cue(s) kept as a separate "
+                  f"speaker turn: {', '.join(man['overlap_splits'][:8])}")
         print(f"    bible task : {man['bible']['task']}")
         print(f"    chunk tasks: {pp.preprod_dir(project_dir) / 'tasks'} (answers -> {pp.preprod_dir(project_dir) / 'answers'})")
         return 0
@@ -651,7 +654,9 @@ def cmd_preprod(args) -> int:
     if args.preprod_cmd == "review":
         return _cmd_preprod_review(project_dir, args)
     code, rep = pp.finish(project_dir, audio_mode=args.audio_mode, cinematic_cutaways=args.cinematic_cutaways,
-                          force=args.force)
+                          force=args.force,
+                          flag_overrides={"muse_request_10s": getattr(args, "request_10s", None),
+                                          "director_pass": getattr(args, "director_pass", None)})
     val = rep.get("validation", {})
     if code in (2, 3):
         print(f"[!] preprod finish exit {code}: re-run only {', '.join(val.get('rerun', []))}")
@@ -2371,6 +2376,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre_fin.add_argument("--cinematic-cutaways", action="store_true")
     p_pre_fin.add_argument("--force", action="store_true",
                            help="Overwrite a beats.json / story_bible.json that preprod did not write")
+    p_pre_fin.add_argument("--request-10s", dest="request_10s", action=argparse.BooleanOptionalAction, default=None,
+                           help="Set world_rules.muse_request_10s in the written bible (default: seed bible / new project)")
+    p_pre_fin.add_argument("--director-pass", dest="director_pass", action=argparse.BooleanOptionalAction,
+                           default=None, help="Set world_rules.director_pass in the written bible (default: seed bible "
+                                              "/ new project)")
     p_pre_st = pre_sub.add_parser("status")
     p_pre_st.add_argument("project_dir")
     p_pre_wv = pre_sub.add_parser("waves", help="Resumable agent batching: bible, 1 probe, then waves; writes checkpoint.json")

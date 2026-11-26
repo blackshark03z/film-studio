@@ -2035,6 +2035,11 @@ class ScreenplayCompiler:
 
         json_out = project_dir / "shots_manifest.json"
         csv_out = project_dir / "shots_manifest.csv"
+        try:  # D1: keep the ratings `preprod finish` wrote (local import: preprod imports this module)
+            from . import preprod as _preprod
+        except ImportError:  # pragma: no cover - legacy flat import path
+            from core import preprod as _preprod
+        _preprod.keep_ratings(project_dir, manifest, bible)
         manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False)
         # the design write: under the film-ledger lock (lane contract §10 #6), innermost, only the write itself
         with film_ledger_lock(project_dir):
