@@ -30,6 +30,7 @@ try:
     from .film_ledger_lock import film_ledger_lock
     from .preprod_axis import beat_axis_findings
     from . import kf_staging
+    from . import causal_state as _causal
     from . import location_graph as _lgraph
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
@@ -37,6 +38,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core.film_ledger_lock import film_ledger_lock
     from core.preprod_axis import beat_axis_findings
     from core import kf_staging
+    from core import causal_state as _causal
     from core import location_graph as _lgraph
     from core.screenplay_compiler import ScreenplayCompiler
 
@@ -245,6 +247,7 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
 
     # a prop that left the story (thrown, pulled off, taken) must not reappear without a new tracked state
     out.extend(_prop_after_removal(beats, bible))
+    out.extend(_prop_holder_findings(beats, bible))  # prop_holder_v1 (default OFF; empty when off)
 
     # must_show: each item needs one beat whose text covers at least half of its significant words
     for item in bible.get("must_show") or []:
@@ -259,6 +262,8 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
         if best < 0.5:
             out.append(_finding("MUST_SHOW_UNSHOWN", "HARD", None,
                                 f"must_show '{item[:80]}' is not covered by any beat (best overlap {best:.0%})"))
+
+    out.extend(_payoff_findings(beats, bible, manifest))   # WP-J (default OFF; empty when off)
 
     if manifest:
         shot_by_beat: Dict[str, List[Dict[str, Any]]] = {}
@@ -305,9 +310,66 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
     return out
 
 
+PAYOFF_FLAG = "payoff_v1"
+
+
+def _payoff_findings(beats: List[Dict[str, Any]], bible: Dict[str, Any],
+                     manifest: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """WP-J (``world_rules.payoff_v1``: default OFF, only JSON ``true`` turns it on). A ``must_show`` row may name its
+    ``plant_beat``, its ``payoff_beat`` and optionally the ``carrier_shot`` that shows the plant. WARN when the plant is
+    not shown before the payoff: the plant beat is not in the package, does not come before the payoff beat, or the named
+    carrier shot is not in the manifest / is not a shot of the plant beat. A row missing ``plant_beat`` or
+    ``payoff_beat`` is not checked; so is a payoff beat that is not in the package (that is the row's own problem).
+    WARN only: it becomes HARD after one film proves the rule."""
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    if not (isinstance(rules, dict) and rules.get(PAYOFF_FLAG) is True):
+        return []
+    order = {b.get("beat_id"): i for i, b in enumerate(beats)}
+    shot_beat: Dict[str, Any] = {}
+    for s in (manifest or {}).get("shots") or []:
+        shot_beat[s.get("shot_id")] = P._source_beat_id(s)
+    out: List[Dict[str, Any]] = []
+    for item in bible.get("must_show") or []:
+        if not isinstance(item, dict):
+            continue
+        plant, payoff, carrier = item.get("plant_beat"), item.get("payoff_beat"), item.get("carrier_shot")
+        if not (isinstance(plant, str) and plant and isinstance(payoff, str) and payoff and payoff in order):
+            continue
+        what = str(item.get("what") or "")[:60]
+        why = ""
+        if plant not in order:
+            why = f"plant beat {plant} is not in the package"
+        elif order[plant] >= order[payoff]:
+            why = f"plant beat {plant} does not come before the payoff beat {payoff}"
+        elif isinstance(carrier, str) and carrier and manifest:
+            if carrier not in shot_beat:
+                why = f"carrier shot {carrier} is not in the manifest"
+            elif shot_beat[carrier] != plant:
+                why = f"carrier shot {carrier} belongs to beat {shot_beat[carrier]}, not to the plant beat {plant}"
+        if why:
+            out.append(_finding("PAYOFF_NO_PLANT", "WARN", payoff,
+                                f"must_show '{what}': payoff has no plant shown before it ({why})"))
+    return out
+
+
 _REMOVED = re.compile(r"\b(thrown|throws?|hurled|pulled off|pulls? off|taken|takes|removed|dropped|discarded|"
                       r"gone|off-?frame|out of frame|snatched|ripped)\b", re.I)
 _NEGATED = r"(?:no|without|not|bare|gone|missing|absent|empty|never)\W+(?:\w+\W+){0,2}"
+
+
+def _carrier_beat(beats: List[Dict[str, Any]], bible: Dict[str, Any], prop: Dict[str, Any],
+                  start: int) -> Optional[int]:
+    """prop_holder_v1: the first beat after ``start`` whose holder entry gives the prop to a character and whose action
+    shows it."""
+    if not _causal.prop_holder_enabled(bible):
+        return None
+    eid = _causal.holder_state_key(str(prop.get("id")))
+    states = _causal.resolve(bible, beats, ScreenplayCompiler._match_window_key)
+    for i in range(start + 1, len(beats)):
+        old, new = (_causal.holder_value(states[i][f].get(eid)) for f in ("state_in", "state_out"))
+        if new not in ("", old, _causal.NOBODY) and _causal.shows_handover(beats[i], prop, new):
+            return i
+    return None
 
 
 def _prop_after_removal(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -321,7 +383,10 @@ def _prop_after_removal(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> L
             continue
         start = min(removed_at)
         later_states = sorted(order[bid] for bid in track if bid in order and order[bid] > start)
+        back = _carrier_beat(beats, bible, prop, start)  # None with prop_holder_v1 off
         for i in range(start + 1, len(beats)):
+            if i == back:  # a character visibly brings it back
+                break
             if i in later_states:  # a newer tracked state re-introduces it on purpose
                 break
             b = beats[i]
@@ -336,6 +401,116 @@ def _prop_after_removal(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> L
                 else:
                     continue
                 break
+    return out
+
+
+def story_fact_findings(project_dir: Path) -> List[Dict[str, Any]]:
+    """WP-N: the story-fact carrier audit as WARN rows. A money / deadline / stake line the source states but no
+    dialogue, voice-over or on-picture text carries is reported, never blocking (the audit is advisory by design).
+    A crash or a missing input inside the audit becomes ONE WARN: the review must not fail because of it."""
+    try:
+        try:
+            from . import story_fact_audit as _sfa
+        except ImportError:  # pragma: no cover - legacy flat import path
+            from core import story_fact_audit as _sfa
+        res = _sfa.audit_project(Path(project_dir))
+        facts = [f for f in (res.get("facts") or []) if isinstance(f, dict) and f.get("status") == "MISSING_CARRIER"]
+        partial = [f"{k}: {str(res[k])[:100]}" for k in ("srt_error", "lock_error") if res.get(k)]
+        unverified = " (unverified: " + "; ".join(partial) + ")" if res.get("lock_error") else ""
+        out = []
+        for f in facts:
+            where = (f"shot {f['shot_id']}" if f.get("shot_id") else
+                     f"source SRT cue {f['srt_cue']}" if f.get("srt_cue") is not None else "the source")
+            out.append(_finding("MISSING_CARRIER", "WARN", None,
+                                f"{f.get('severity', 'MEDIUM')} {f.get('kind', 'FACT')} '{str(f.get('text', ''))[:80]}' "
+                                f"({where}) is stated in the source but no spoken line, voice-over or on-picture text "
+                                f"carries it{unverified}",
+                                f.get("shot_id")))
+        if partial:   # an input the audit could not read: say so once, so an empty list is not read as "all carried"
+            out.append(_finding("STORY_FACT_AUDIT_PARTIAL", "WARN", None,
+                                "story-fact audit ran on part of its inputs: " + "; ".join(partial)))
+        return out
+    except Exception as exc:  # noqa: BLE001 - advisory lens: any failure is one WARN, never a failed review
+        return [_finding("STORY_FACT_AUDIT_UNAVAILABLE", "WARN", None,
+                         f"story-fact audit could not run ({type(exc).__name__}: {str(exc)[:120]})")]
+
+
+_SIZE_WORDS = re.compile(r"\b(?:tiny|small|little|large|big|huge|giant|long|short|tall|wide|narrow|thick|thin|slim|"
+                         r"heavy|pocket|palm|hand|fist|finger|thumb|arm|knee|waist|[a-z]+-sized|[a-z]+-sheet|"
+                         r"\d+\s*(?:mm|cm|m|inch(?:es)?|ft|feet|foot))\b|\b\d+-(?:inch|foot|metre|meter)\b", re.I)
+
+
+def _prop_holder_findings(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """prop_holder_v1: a prop changes holder only on a beat that shows it, and a prop that left the scene comes back
+    only with a carrier. WARN only; props without ``holder_tracking`` are not checked."""
+    if not _causal.prop_holder_enabled(bible):
+        return []
+    authored = {str(k) for b in beats for f in ("state_in", "state_out") if isinstance(b.get(f), dict) for k in b[f]}
+    tracked = [p for p in bible.get("props_ledger") or [] if isinstance(p, dict) and p.get("id")
+               and (_causal.holder_windows(p) or _causal.holder_state_key(str(p["id"])) in authored)]
+    if not tracked:
+        return []
+    match = ScreenplayCompiler._match_window_key
+    states = _causal.resolve(bible, beats, match)
+    people = {str(c.get("id")): str(c.get("name") or c.get("id"))
+              for c in bible.get("characters") or [] if isinstance(c, dict)}
+    who = lambda h: "nobody" if h == _causal.NOBODY else people.get(h, h)
+    out: List[Dict[str, Any]] = []
+    for prop in tracked:
+        pid = str(prop["id"])
+        eid = _causal.holder_state_key(pid)
+        windows = _causal.holder_windows(prop)
+        kws = [k for k in prop.get("keywords") or [] if k]
+        word = str(kws[0] if kws else prop.get("name") or pid)
+        if not _SIZE_WORDS.search(str(prop.get("description") or "")):
+            out.append(_finding("PROP_NO_SIZE_WORD", "WARN", None,
+                                f"{pid} changes hands but its description has no size word (e.g. palm-sized, A4-sheet)"))
+        for holder in sorted(set(windows.values()) - set(people) - {_causal.NOBODY}):
+            out.append(_finding("PROP_HOLDER_UNKNOWN", "WARN", None,
+                                f"{pid} holder_tracking names '{holder}': use a character id or 'none'"))
+        track = {str(k): str(v) for k, v in (prop.get("state_tracking") or {}).items()}
+        last: Optional[str] = None  # the holder as last recorded
+        since = -1  # beat index of that record
+        removed: Optional[int] = None  # beat index where the prop left the scene with nobody
+        for i, (b, st) in enumerate(zip(beats, states)):
+            bid = b.get("beat_id")
+            key = str(b.get("prop_source_beat_id") or bid or "")
+            chapter = str(b.get("chapter_id") or "CH01")
+            own = _causal.window_values(windows, chapter, key, match)[0] is not None or any(
+                eid in (b.get(f) or {}) for f in ("state_in", "state_out") if isinstance(b.get(f), dict))
+            if any(w.get("entity") == eid and w.get("code") == _causal.STATE_CHAPTER_RESET for w in st["warnings"]):
+                own, removed = True, None  # an authored chapter reset: a holder change that still needs a beat
+            if last is None and st["state_in"].get(eid):
+                last, since = _causal.holder_value(st["state_in"][eid]), i - 1  # known from a chapter window
+            new = _causal.holder_value(st["state_out"].get(eid))
+            carried = bool(own and new and new != _causal.NOBODY)
+            if own and new:
+                if last is not None and new != last and not _causal.shows_handover(b, prop, new):
+                    shown = next((beats[j].get("beat_id") for j in range(since + 1, i)
+                                  if _causal.shows_handover(beats[j], prop, new)), None)
+                    hint = ""
+                    if _causal.NOBODY not in (new, last):
+                        hint = (f"; if {who(new)}'s '{word}' is another object, give it a second prop id "
+                                f"(e.g. {pid}_2)")
+                    if shown is None:
+                        out.append(_finding("PROP_HOLDER_NO_HANDOVER", "WARN", bid,
+                                            f"{pid} goes from {who(last)} to {who(new)} and no beat shows it{hint}"))
+                    else:  # a beat window is the END state: the entry belongs on the beat that shows the hand-over
+                        out.append(_finding("PROP_HOLDER_ENTRY_LATE", "WARN", bid,
+                                            f"{pid} goes from {who(last)} to {who(new)} at {shown}: put the "
+                                            "holder_tracking entry on that beat"))
+                last, since = new, i
+                if new != _causal.NOBODY:
+                    removed = None
+            beat_out = b.get("state_out") if isinstance(b.get("state_out"), dict) else {}
+            here = beat_out.get(pid) or _causal.window_values(track, chapter, key, match)[0]
+            if here and not carried and (_REMOVED.search(here) or kf_staging.is_gone(here)):
+                removed, last, since = i, _causal.NOBODY, i
+            elif here and removed is not None and not carried:
+                out.append(_finding("PROP_RETURN_NO_CARRIER", "WARN", bid,
+                                    f"{pid} left the scene at {beats[removed].get('beat_id')} and is back with no "
+                                    "carrier: author holder_tracking and the beat that brings it"))
+                removed = None
     return out
 
 
@@ -647,6 +822,10 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             g["note"] = "introduced by the fix round"
             findings.append(g)
     findings.extend(lens_rows)
+    t = time.perf_counter()
+    for f in story_fact_findings(project_dir):   # WP-N: WARN only, run on the manifest as it is after the fix round
+        findings.append({**f, "status": "noted"})
+    phases["story_facts"] = round(time.perf_counter() - t, 3)
     opened = hard_open(findings)
     classes: Dict[str, int] = {}
     for f in findings:

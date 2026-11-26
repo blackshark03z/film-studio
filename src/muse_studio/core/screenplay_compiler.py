@@ -416,6 +416,85 @@ class ScreenplayCompiler:
         )
 
     SOLO_CAST_CLAUSE = "Only this character in frame, same cast and wardrobe as the reference."
+    # blocking_v1 (WP-K): replaces a hold-your-position lock when someone in frame walks in or out
+    WALK_CAST_CLAUSE = "Anyone not named in the screen direction stays on their screen side."
+
+    # WP-O (blocking_v1 only) ----------------------------------------------------------------------------------
+    PROP_AT_REST_RE = re.compile(r"\bno hands?\b", re.I)
+    _TWO_SHOT_RE = re.compile(r"\btwo[- ]shot\b", re.I)
+    _LIP_MOVE_RE = re.compile(
+        r"\b(mouth(?:s|ed|ing)?|lips?|jaws?|whisper\w*|mutter\w*|murmur\w*|mouthing|speaks?|says?|shouts?|yells?)\b", re.I)
+    # a mouth / lips held still, and a verb of hearing, do not move the lips
+    _LIP_QUIET_RE = re.compile(
+        r"\b(?:mouths?|lips?|jaws?)\s+(?:stays?\s+|remains?\s+|is\s+|are\s+)?(?:closed|shut|sealed|pressed|clenched|tight)\b"
+        r"|\b(?:closed|shut|sealed)\s+(?:mouths?|lips?)\b", re.I)
+    _HEARS_RE = re.compile(r"^\W*(?:hears?|overhears?|listens?)\b", re.I)
+
+    @classmethod
+    def prop_insert_at_rest(cls, cutaway_type: Any, staged: Any, action: Any) -> bool:
+        """A director ``prop_insert`` (no staging plan) whose action says "no hands": the prop lies untouched. Both
+        prompts then keep the hand out, where the legacy wording hovers a fingertip and lets a hand settle (H21)."""
+        return cutaway_type == "prop_insert" and not staged and bool(cls.PROP_AT_REST_RE.search(str(action or "")))
+
+    @classmethod
+    def group_framing_label(cls, framing: str, in_frame: Sequence[str]) -> str:
+        """3+ people in frame: a "Two-Shot" label becomes the matching "Group Shot" label (prompt text only)."""
+        if len(set(in_frame or [])) >= 3 and cls._TWO_SHOT_RE.search(framing or ""):
+            return cls._TWO_SHOT_RE.sub(lambda m: "Group Shot" if m.group(0)[0].isupper() else "group shot", framing)
+        return framing
+
+    @staticmethod
+    def _name_spans(text: str, info: Mapping[str, Any], cid: str) -> List[Tuple[int, str]]:
+        """(start, matched word) of every mention of a character: full name, first name or id."""
+        names = {str(info.get("name") or "").strip(), str(info.get("name") or "").strip().split(" ")[0], cid}
+        out: List[Tuple[int, str]] = []
+        for n in sorted((n for n in names if len(n) >= 2), key=len, reverse=True):
+            out.extend((m.start(), m.group(0)) for m in re.finditer(rf"(?<!\w){re.escape(n)}(?!\w)", text, re.I))
+        return out
+
+    @classmethod
+    def action_subject(cls, text: str, chars_present: Sequence[str], char_map: Mapping[str, Mapping[str, Any]]) -> Optional[str]:
+        """H26: the cast member an action text names first (its grammatical subject), else None."""
+        best: Optional[Tuple[int, int, str]] = None   # (start, -matched length, id): earliest, then the longest name
+        for cid in dict.fromkeys(str(c) for c in chars_present or []):
+            if cid not in char_map:
+                continue
+            spans = cls._name_spans(text or "", char_map[cid], cid)
+            if spans:
+                start, word = min(spans, key=lambda sp: (sp[0], -len(sp[1])))
+                if best is None or (start, -len(word)) < best[:2]:
+                    best = (start, -len(word), cid)
+        return best[2] if best else None
+
+    @classmethod
+    def _lips_move(cls, text: str, cid: str, info: Mapping[str, Any], others: Mapping[str, Mapping[str, Any]]) -> bool:
+        """True when the action text gives this character's own lips / voice something to do: the words after their
+        name, up to the next sentence end or the next named character ("Bryce's lips part", "Kid whispers")."""
+        for sentence in re.split(r"[.;!?]", text or ""):
+            for start, word in cls._name_spans(sentence, info, cid):
+                tail = sentence[start + len(word):]
+                cut = min((o[0] for oc, oi in others.items() if oc != cid
+                           for o in cls._name_spans(tail, oi, oc)), default=len(tail))
+                own = tail[:cut]
+                if cls._HEARS_RE.match(own):
+                    continue
+                if cls._LIP_MOVE_RE.search(cls._LIP_QUIET_RE.sub(" ", own)):
+                    return True
+        return False
+
+    @classmethod
+    def routed_cast_cap(cls, bible: Mapping[str, Any]) -> Optional[int]:
+        """The most people the routed (provider, model) draws well in one frame, from the capability registry
+        (``ModelCapability.max_cast_in_frame``). None = the registry has no entry / no cap for the route (no trim)."""
+        rules = bible.get("world_rules") or {}
+        try:
+            from film_pipeline.providers.capability import get_capability
+
+            cap = getattr(get_capability(str(rules.get("video_provider") or "muse"), rules.get("video_model") or None),
+                          "max_cast_in_frame", None)
+        except (ImportError, KeyError, ValueError):
+            return None
+        return cap if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1 else None
 
     @staticmethod
     def inframe_group_keyframe(blk: Optional[Mapping[str, Any]], primary_cid: Optional[str], is_multi_person: bool,
@@ -436,35 +515,50 @@ class ScreenplayCompiler:
     @classmethod
     def _inframe_cast_clause(
         cls, clause: str, blk: Mapping[str, Any], primary_cid: Optional[str], char_map: Mapping[str, Mapping[str, Any]],
+        *, spoken: bool = False, action_text: str = "",
     ) -> str:
         """blocking_v1 only: one in-frame list for the prompt. ``blk["in_frame"]`` decides who is in the picture:
         the solo lock ("Only this character in frame") stays only when the list is exactly the primary character;
         otherwise it is replaced, and every in-frame character other than the primary one is named as listening,
         mouth closed (the model animates every mouth otherwise). The authored mouth action belongs to the primary
-        character, so listeners always keep their mouths closed. When the primary character is not in the list (the
-        list is empty, or excludes them) the clause is left exactly as before: the prompt's Subject and timeline are
-        still built on the primary character, and a clause that contradicts them is worse than the legacy one."""
+        character, so listeners keep their mouths closed, except a listener whose own action moves the lips ("Kid
+        whispers"): that person only loses the mouth-closed line. The solo lock is never emitted for a list that
+        is empty (an insert: no person clause) or that excludes the primary character (the speaker is off frame):
+        then the people in frame are named, mouths closed, and with ``spoken`` the line is heard from off screen."""
         from muse_studio.core.blocking import short_look
 
         in_frame = list(dict.fromkeys(str(c) for c in blk.get("in_frame") or [] if c))
-        if not primary_cid or primary_cid not in in_frame:
-            return clause
+        if not in_frame:
+            return "" if clause == cls.SOLO_CAST_CLAUSE else clause
+        primary_in = bool(primary_cid) and primary_cid in in_frame
         others = [c for c in in_frame if c != primary_cid]
-        if not others:
+        if primary_in and not others:
             return clause
         if clause == cls.SOLO_CAST_CLAUSE:
             clause = "Show only the people in this shot, same cast and wardrobe as the references."
         elif len(in_frame) >= 3 and clause.startswith("Both characters "):
             clause = "All characters " + clause[len("Both characters "):]
-        labels: List[str] = []
-        for cid in others:
-            info = char_map.get(cid) or {}
-            name = str(info.get("name") or "").strip() or cid
-            look = short_look(info) if info.get("look_verbatim") else ""
-            labels.append(f"{name} ({look})" if look else name)
-        who = labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
-        verb, mouth = ("listens", "mouth") if len(labels) == 1 else ("listen", "mouths")
-        return f"{clause} {who} {verb}, {mouth} closed, no lip movement."
+
+        def who(ids: Sequence[str]) -> str:
+            labels: List[str] = []
+            for cid in ids:
+                info = char_map.get(cid) or {}
+                name = str(info.get("name") or "").strip() or cid
+                look = short_look(info) if info.get("look_verbatim") else ""
+                labels.append(f"{name} ({look})" if look else name)
+            return labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
+
+        talkers = [c for c in others if cls._lips_move(action_text, c, char_map.get(c) or {}, char_map)]
+        quiet = [c for c in others if c not in talkers]
+        if quiet:
+            verb, mouth = ("listens", "mouth") if len(quiet) == 1 else ("listen", "mouths")
+            clause = f"{clause} {who(quiet)} {verb}, {mouth} closed, no lip movement."
+        if talkers:
+            clause = f"{clause} Also in frame: {who(talkers)}."
+        if spoken and not primary_in and primary_cid:
+            pname = str((char_map.get(primary_cid) or {}).get("name") or "").strip() or str(primary_cid)
+            clause = f"{clause} The line is spoken by {pname} off screen: the voice is heard from outside the frame."
+        return clause
 
     # Words that describe a face (or what sits on it) in a `look_verbatim` clause.
     _FACE_TRAIT_RX = re.compile(
@@ -840,16 +934,18 @@ class ScreenplayCompiler:
         prev_location = None
         carried_props = kf_staging.CarriedProps(props_ledger, beats)  # D2: props that already left the scene
         blk_states = None
+        lg_graph = _lgraph.load(bible)   # location_graph_v1 (default OFF)
         if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:  # blocking_v1 (default OFF): scene marks
             from muse_studio.core import blocking as _blocking
-            blk_states = _blocking.resolve(bible, beats)
+            blk_states = _blocking.resolve(bible, beats, lg_graph)
         # causal_state_v1 (default OFF): state_in / state_out per shot, carried film-wide
         cs_states = _causal.resolve(bible, beats, cls._match_window_key) if _causal.causal_enabled(bible) else None
         # treatment_v1 (default OFF): treatment.md restraint governs post motion, its curve picks the climax
         treatment = _causal.read_treatment(treatment_dir) if _causal.treatment_enabled(bible) else {}
         causal_warnings: List[str] = []
+        cast_cap = cls.routed_cast_cap(bible) if blk_states is not None else None
+        cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
         # location_graph_v1 (default OFF): time_of_day per shot, the matching time-variant plate
-        lg_graph = _lgraph.load(bible)
 
         for idx, b in enumerate(beats, start=1):
             chapter_id = b.get("chapter_id") or "CH01"
@@ -871,6 +967,11 @@ class ScreenplayCompiler:
             primary_char = char_map[stage["character_id"]] if stage.get("character_id") else cls._match_character(
                 speaker, chars_present, char_map
             )
+            if blk_states is not None and not stage and not speaker and not b.get("dialogue") and len(chars_present) >= 2:
+                # H26 (blocking_v1): a silent unstaged beat follows the actor its action names, not the first listed
+                subject_cid = cls.action_subject(b.get("action_summary") or "", chars_present, char_map)
+                if subject_cid:
+                    primary_char = char_map[subject_cid]
             primary_cid = primary_char.get("id") or (chars_present[0] if chars_present else "CHAR_DEFAULT")
             # A beat with nobody present is an empty setting: no cast, no character reference.
             empty_scene = not chars_present and not speaker and not stage.get("character_id") and not state_insert
@@ -907,10 +1008,17 @@ class ScreenplayCompiler:
             if blk_states is not None:  # blocking_v1: presence, marks, plate and plate-aware set facts of this shot
                 blk = _blocking.shot_blocking(
                     blk_states[idx - 1], b, framing=framing, chars_present=chars_present, primary_cid=primary_cid,
-                    char_map=char_map, loc=loc_info, empty=empty_scene,
+                    char_map=char_map, loc=loc_info, empty=empty_scene, cast_cap=cast_cap,
                     insert=bool(state_insert or source_action or is_prop_insert or face_free_insert
                                 or "insert" in framing.lower()))
                 set_facts_str = ("Set layout lock: " + "; ".join(blk["set_facts"]) + ".") if blk["set_facts"] else ""
+                if blk.get("cast_dropped"):  # the routed model's cast cap trimmed this wide: name who is out
+                    cap_dropped.append((shot_id, blk))
+                    chars_present = [c for c in chars_present if c not in blk["cast_dropped"]]
+                    is_multi = cls._is_multi_person_shot(framing, chars_present)
+            # blocking_v1 (WP-O): an at-rest director prop insert keeps the hand out; 3+ people turn "Two-Shot" to "Group Shot"
+            insert_at_rest = blk is not None and cls.prop_insert_at_rest(cutaway_type, stage, action_raw)
+            framing_p = cls.group_framing_label(framing, blk["in_frame"]) if blk is not None else framing
             if is_prop_insert and not stage:
                 action_safe = action_safe.replace(
                     "A hand moves into frame and gently rests on ",
@@ -948,7 +1056,8 @@ class ScreenplayCompiler:
             if state_insert:
                 dof_clause = "shallow macro depth of field with the stationary prop in focus"
             elif is_prop_insert:
-                dof_clause = "shallow macro depth of field with the prop and fingers in focus"
+                dof_clause = ("shallow macro depth of field with the prop in focus" if insert_at_rest
+                              else "shallow macro depth of field with the prop and fingers in focus")
             elif face_free_insert:
                 dof_clause = dof_clause.replace("isolating facial emotion", "isolating the detail in focus")
             camera_angle = (b.get("camera_angle") or "").strip() or None
@@ -987,13 +1096,16 @@ class ScreenplayCompiler:
             if cs is not None:  # causal_state_v1: the still gets state_in only, the video prompt the change
                 cs_relevant = list(dict.fromkeys(cs_matched + [
                     str(k) for fld in ("state_in", "state_out") if isinstance(b.get(fld), dict) for k in b[fld]]))
+                char_state = _causal.character_state_enabled(bible)  # WP-E: character attributes + H12 merge
+                if char_state:
+                    cs_relevant = list(dict.fromkeys(cs_relevant + _causal.character_state_ids(cs, chars_present)))
                 if not stage:
-                    prop_notes = " ".join(
-                        _causal.video_state_note(eid, cs, bible, opening_state) for eid in cs_relevant)
+                    prop_notes = " ".join(n for n in (
+                        _causal.video_state_note(eid, cs, bible, opening_state) for eid in cs_relevant) if n)
                 if not (state_insert or source_action):
-                    kf_state_in = _causal.keyframe_state_text(cs, cs_relevant, bible, opening_state)
+                    kf_state_in = _causal.keyframe_state_text(cs, cs_relevant, bible, opening_state, char_state)
                     kf_context, kf_warn = _causal.keyframe_context(
-                        kf_state_in, action_safe, opening_state, bool(cs["changed"]))
+                        kf_state_in, action_safe, opening_state, _causal.state_changes(cs))
                     if kf_warn:
                         causal_warnings.append(f"{kf_warn} ({beat_id})")
                 for w in cs["warnings"]:
@@ -1058,8 +1170,11 @@ class ScreenplayCompiler:
                 )
                 if blk and blk["cast_clause"]:
                     cast_clause = blk["cast_clause"]
+                elif blk and is_multi and (blk.get("exit_side") or blk.get("enter_side")):
+                    cast_clause = cls.WALK_CAST_CLAUSE
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
-                    cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map)
+                    cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map, spoken=True,
+                                                       action_text=f"{action_safe} {opening_state}")
                 # Ghép mô tả đa nhân vật nếu là Two-Shot/OTS
                 if is_multi:
                     other_cids = [c for c in chars_present if c != primary_cid]
@@ -1086,18 +1201,38 @@ class ScreenplayCompiler:
                     )
                 )
                 subtext_clause = f"; emotional subtext: {subtext_note}" if subtext_note else ""
+                speech_lead = f"Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim:"
+                tail_text = "Mouth closes cleanly and lingering gaze holds quiet emotional weight."
+                # blocking_v1 (WP-O): the speaker is not in the picture, so nothing asks for their lips or body
+                if blk and primary_cid and primary_cid not in (blk.get("in_frame") or []):
+                    pname = str((char_map.get(primary_cid) or {}).get("name") or "").strip() or str(primary_cid)
+                    pre_window = (
+                        f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouths closed, natural breath. "
+                        if pre_s else "[0-0.5s] Quiet moment before the line, mouths closed, natural breath. "
+                    )
+                    speech_lead = (f"In English ({voice_prof}{subtext_clause}), {pname}, off screen, says verbatim:")
+                    tail_text = "The voice stops cleanly and the moment holds quiet emotional weight."
+                    listener = ""
+                    if is_multi:
+                        oc = next((c for c in chars_present if c != primary_cid), None)
+                        if oc in (blk.get("in_frame") or []) and other_desc:
+                            listener = f"In frame: {other_desc.rstrip('.')}. "
+                    subject_block = f"{listener}{pname} speaks from off screen and is never shown."
+                    off_line = " No one in frame mouths the line."
+                else:
+                    off_line = ""
 
                 prompt = (
-                    f"Image 1 is the exact first frame of the shot, {framing}, {locked_gaze}. "
+                    f"Image 1 is the exact first frame of the shot, {framing_p}, {locked_gaze}. "
                     f"Start exactly from image 1. {dlg_cam_clause} "
                     f"Single continuous unedited take, zero scene cuts, zero camera angle changes. "
                     f"Visual style: {visual_style}. {cinema_extra_str} "
                     f"Setting ({loc_name}): {loc_desc}. {set_facts_str} "
                     f"{subject_block} {prop_notes} "
                     f"{pre_window}"
-                    f"[{speech_start:g}-{speech_end:g}s] Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim: \"{dialogue}\" "
+                    f"[{speech_start:g}-{speech_end:g}s] {speech_lead} \"{dialogue}\"{off_line} "
                     f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
-                    f"[{speech_end:g}-{shot_duration_s:g}s] Mouth closes cleanly and lingering gaze holds quiet emotional weight. "
+                    f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                     f"No further words from anyone after the line. "
                     f"Sound design: {ambient}, no background music. "
                     f"{cast_clause} "
@@ -1110,13 +1245,13 @@ class ScreenplayCompiler:
                         "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
                         "Timeline": (
                             f"{pre_window}"
-                            f"[{speech_start:g}-{speech_end:g}s] Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim: \"{dialogue}\" "
+                            f"[{speech_start:g}-{speech_end:g}s] {speech_lead} \"{dialogue}\"{off_line} "
                             f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
-                            f"[{speech_end:g}-{shot_duration_s:g}s] Mouth closes cleanly and lingering gaze holds quiet emotional weight. "
+                            f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                             f"No further words from anyone after the line."
                         ),
                         "Camera": (
-                            f"Image 1 is the exact first frame of the shot, {framing}, {locked_gaze}. "
+                            f"Image 1 is the exact first frame of the shot, {framing_p}, {locked_gaze}. "
                             f"Start exactly from image 1. {dlg_cam_clause} "
                             f"Single continuous unedited take, zero scene cuts, zero camera angle changes. {cinema_extra_str}"
                         ),
@@ -1163,8 +1298,11 @@ class ScreenplayCompiler:
                 )
                 if blk and blk["cast_clause"]:
                     cast_clause = blk["cast_clause"]
+                elif blk and is_multi and (blk.get("exit_side") or blk.get("enter_side")):
+                    cast_clause = cls.WALK_CAST_CLAUSE
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
-                    cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map)
+                    cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map,
+                                                       action_text=f"{action_safe} {opening_state}")
                 dur_int = int(shot_duration_s)
                 if allow_camera_motion:
                     cam_motion_clause = (
@@ -1179,12 +1317,12 @@ class ScreenplayCompiler:
                     )
 
                 if state_insert:
-                    opening = f"Image 1 is the exact first frame of the shot, {framing}, on the stationary prop. "
+                    opening = f"Image 1 is the exact first frame of the shot, {framing_p}, on the stationary prop. "
                     subject = prop_notes
                     timeline = "Hold on this state for the full take. Keep the prop in the same position and orientation. "
                     cast_clause = "Keep all people, hands and faces out of frame."
                 elif source_action:
-                    opening = f"Image 1 is the exact first frame of the shot, {framing}. "
+                    opening = f"Image 1 is the exact first frame of the shot, {framing_p}. "
                     subject = f"{prop_notes} Preserve the visible performer and wardrobe from Image 1."
                     timeline = (
                         f"Opening state: {stage['before_state']}. "
@@ -1193,8 +1331,16 @@ class ScreenplayCompiler:
                         "Any visible hand has five distinct fingers, no fused or extra digits. "
                     )
                     cast_clause = "Keep the prop and the acting hands in frame and all faces out of frame."
+                elif is_prop_insert and insert_at_rest:   # WP-O: the prop lies untouched, no hand enters (H21)
+                    opening = f"Image 1 is the exact first frame of the shot, {framing_p}, showing only the prop, no hands. "
+                    timeline = (
+                        f"[0-{dur_int}s] Hold on the prop at rest, exactly as in image 1. {action_safe} "
+                        "No hand, finger or person enters the frame and nothing touches the prop. "
+                    )
+                    subject = f"Subject: The prop alone, at rest and untouched. {prop_notes}"
+                    cast_clause = "Keep all people, hands and faces out of frame for the entire take."
                 elif is_prop_insert:
-                    opening = f"Image 1 is the exact first frame of the shot, {framing}, showing only the hand and prop. "
+                    opening = f"Image 1 is the exact first frame of the shot, {framing_p}, showing only the hand and prop. "
                     timeline = (
                         "[0-0.5s] Keep the hand hovering with a visible air gap above the prop, without touching it. "
                         f"[0.5-1.5s] {action_safe} "
@@ -1204,13 +1350,13 @@ class ScreenplayCompiler:
                     subject = f"Subject: The prop and one hand with the wardrobe sleeve matching Image 1. {prop_notes}"
                     cast_clause = "Keep all faces out of frame for the entire take."
                 elif empty_scene:
-                    opening = f"Image 1 is the exact first frame of the shot, {framing}. "
+                    opening = f"Image 1 is the exact first frame of the shot, {framing_p}. "
                     subject = f"Subject: the empty setting itself. {prop_notes}"
                     hold = f"Hold the exact opening state of image 1: {opening_state.rstrip('.')}. " if opening_state else ""
                     timeline = f"{hold}{action_safe} "
                     cast_clause = "Keep all people, figures and silhouettes out of frame for the entire take."
                 else:
-                    opening = f"Image 1 is the exact first frame of the shot, {framing}, {locked_gaze}. "
+                    opening = f"Image 1 is the exact first frame of the shot, {framing_p}, {locked_gaze}. "
                     silence_clause = (
                         "No words and no speech sound; any mouth movement stays silent."
                         if mouth_action
@@ -1253,6 +1399,19 @@ class ScreenplayCompiler:
                         "Restrictions": "No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens.",
                     }
 
+            if blk and (blk.get("exit_side") or blk.get("enter_side")):
+                # blocking_v1 (WP-K): who leaves / comes in, and by which screen side (travel kept across the cut)
+                walk = [f"{(char_map.get(c) or {}).get('name') or c} enters the frame from screen-{s}."
+                        for c, s in (blk.get("enter_side") or {}).items()]   # in before out, as the beat plays
+                walk += [f"{(char_map.get(c) or {}).get('name') or c} exits the frame toward screen-{s}."
+                         for c, s in (blk.get("exit_side") or {}).items()]
+                direction_text = "Screen direction: " + " ".join(walk)
+                at = prompt.rfind("No new lettering.")   # the template's own sentence, never inside the spoken line
+                if at >= 0:
+                    prompt = f"{prompt[:at]}{direction_text} {prompt[at:]}"
+                if sixpart:
+                    six["Characters"] = f"{six['Characters']} {direction_text}"
+
             # Làm sạch khoảng trắng thừa
             prompt = re.sub(r"\s+", " ", prompt)
             if sixpart:
@@ -1285,6 +1444,10 @@ class ScreenplayCompiler:
                 ctx_parts.append(_blocking.fingerprint(blk))
                 if cls.inframe_group_keyframe(blk, primary_cid, is_multi, chars_present):
                     ctx_parts.append("ig1")   # WP-A: this still draws every in-frame person, not the legacy subject
+                if insert_at_rest:
+                    ctx_parts.append("rest1")   # WP-O: the prop lies untouched, the still draws no hand
+                if framing_p != framing:
+                    ctx_parts.append("gl1")   # WP-O: 3+ people, "Two-Shot" is drawn as a group label
             if cs is not None:  # causal_state_v1: the still is drawn from state_in, not the action (before ps_)
                 ctx_parts.append("cs_" + hashlib.sha256(f"{kf_context}|cs1".encode("utf-8")).hexdigest()[:8])
             lg_tod = _lgraph.beat_time_of_day(bible, b, lg_graph) if lg_graph is not None else None
@@ -1452,7 +1615,7 @@ class ScreenplayCompiler:
                 shots[-1]["state_change"] = cs["changed"]
                 shots[-1]["kf_state_in"] = kf_state_in
                 shots[-1]["kf_context"] = kf_context
-            multi_action = _causal.multi_action_warning(b)  # compile lint, every compile (warning only)
+            multi_action = _causal.multi_action_warning(b, _causal.character_state_enabled(bible))  # lint, warning only
             if multi_action:
                 causal_warnings.append(multi_action)
             gen = _causal.beat_generability(b, bool(multi_action))  # M3: the beat rating travels with the shot
@@ -1460,8 +1623,12 @@ class ScreenplayCompiler:
                 shots[-1]["generability"] = gen
             if blk:
                 shots[-1]["blocking"] = blk
+                if insert_at_rest:
+                    shots[-1]["prop_at_rest"] = True   # WP-O: the still and the video both keep every hand out
                 if blk["tier"] == "wide" and len(blk["in_frame"]) > len(chars_present):
                     # canonical render cast: the KF identity gate allows exactly characters_present
+                    shots[-1]["characters_present"] = list(blk["in_frame"])
+                elif blk.get("cast_dropped"):   # WP-O: the cap dropped people, the render cast is who stays in frame
                     shots[-1]["characters_present"] = list(blk["in_frame"])
 
             prev_chapter = chapter_id
@@ -1487,6 +1654,11 @@ class ScreenplayCompiler:
                                            "or rebind it to " + str(s.get("keyframe_key")) + ".",
             }.get(w, w)
             for s in shots for w in (s.get("blocking") or {}).get("warnings") or [])
+        coverage_warnings.extend(  # WP-O: the routed model's cast cap dropped people from a wide (names the dropped)
+            f"CAST_CAP_TRIMMED ({sid}): the routed video model draws at most {b['cast_cap']} people in frame; dropped "
+            + ", ".join(str((char_map.get(c) or {}).get("name") or c) for c in b["cast_dropped"])
+            + " (they stay off frame on their marks)."
+            for sid, b in cap_dropped)
         coverage_warnings.extend(
             f"DIALOGUE_OVER_CAPACITY ({s['shot_id']}): ~{s['dialogue_timing']['est_speech_s']}s estimated speech "
             f"exceeds {s['dialogue_timing']['capacity_s']}s; split the line at a sentence boundary before render."

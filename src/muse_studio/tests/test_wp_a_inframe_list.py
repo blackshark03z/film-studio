@@ -112,18 +112,21 @@ def test_clause_does_not_freeze_positions_and_dedups_ids():
     assert ScreenplayCompiler._inframe_cast_clause(SOLO, {"in_frame": [A]}, A, cm) == SOLO
 
 
-def test_primary_outside_in_frame_or_empty_in_frame_leaves_the_legacy_clause():
+def test_primary_outside_in_frame_or_empty_in_frame_never_emits_the_solo_clause():
+    """WP-O (a) replaced the WP-A "leave the legacy clause" rule: the solo lock is never true for these lists."""
     cm = {c["id"]: c for c in fx.bible()["characters"]}
-    for frame in ([], [B], [B, K]):
-        assert ScreenplayCompiler._inframe_cast_clause(SOLO, {"in_frame": frame}, A, cm) == SOLO
-    assert ScreenplayCompiler._inframe_cast_clause(SOLO, {"in_frame": [A, B]}, None, cm) == SOLO
+    assert ScreenplayCompiler._inframe_cast_clause(SOLO, {"in_frame": []}, A, cm) == ""      # an insert: no person clause
+    for frame in ([B], [B, K]):
+        got = ScreenplayCompiler._inframe_cast_clause(SOLO, {"in_frame": frame}, A, cm)
+        assert SOLO not in got and "Bryce (" in got and "mouth" in got
+    got = ScreenplayCompiler._inframe_cast_clause(SOLO, {"in_frame": [A, B]}, None, cm)   # nobody speaks: both named
+    assert SOLO not in got and "Andre (" in got and "Bryce (" in got and "off screen" not in got
     # end to end: the speaker is not in the beat's cast / an insert has nobody in frame
     beats = [_beat("X1", [B, K], "Medium Two-Shot", A, "Wait.", "They look at the gate."),
              _beat("X2", [A], "Detail Insert", None, None, "The watch ticks.")]
     on, off = _compile(True, beats), _compile(False, beats)
-    for bid in ("X1", "X2"):
-        assert on[bid]["blocking"]["in_frame"] != [A] or bid == "X1"
-        assert on[bid]["compiled_prompt"] == off[bid]["compiled_prompt"], bid   # nothing changes for these two
+    assert SOLO not in on["X1"]["compiled_prompt"] and "off screen" in on["X1"]["compiled_prompt"]
+    assert on["X2"]["blocking"]["in_frame"] == [] and SOLO not in on["X2"]["compiled_prompt"]
 
 
 def _kf_prompts(tmp_path, beats):

@@ -85,6 +85,7 @@ class ModelCapability(ContractModel):
     aspects: list[str] = Field(default_factory=list)  # [] = not restricted
     frame_roles: list[FrameRole] = Field(default_factory=list)
     max_refs: int = Field(default=0, ge=0)
+    max_cast_in_frame: int | None = Field(default=None, gt=0)  # most people the model draws well in one frame; None = no cap
     mix_frames_and_refs: bool = True          # MiniMax: image-to-video roles and reference roles cannot be mixed
     native_audio: NativeAudio = "unknown"
     prompt_limit_chars: int | None = Field(default=None, gt=0)

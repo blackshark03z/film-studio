@@ -37,10 +37,12 @@ try:
     from .cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from .delivery_packager import DeliveryPackager, PromoGateError
     from . import exposure as exposure_mod
+    from .srt_export import publish_delivered_srt
 except ImportError:
     from core.cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from core.delivery_packager import DeliveryPackager, PromoGateError
     from core import exposure as exposure_mod
+    from core.srt_export import publish_delivered_srt
 
 
 _log = logging.getLogger(__name__)
@@ -2041,4 +2043,12 @@ class MasterAssembler:
                 loudness_target=loudness_target_dict, super_log=super_log,
             )
         )
+        # The delivered SRT follows this edited timeline; the compile-time one (source times) is only a preview.
+        try:
+            delivered_srt = publish_delivered_srt(output_mp4)
+            if delivered_srt:
+                report["delivered_srt"] = str(delivered_srt)
+        except (ValueError, OSError) as exc:
+            report["qc_warnings"].append(f"delivered_srt_not_written:{exc}")
+            _log.warning("delivered SRT not written: %s", exc)
         return report
