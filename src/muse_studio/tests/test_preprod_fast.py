@@ -469,3 +469,60 @@ def test_wp1_prepare_manifest_and_review_report_carry_the_shot_budget(tmp_path: 
     got = rv._shot_budget(P, {"shots": [{}] * 30})
     assert got["shots_planned"] == 30 and "run short" in got["note"]
     assert rv._shot_budget(tmp_path / "nowhere", {"shots": []}) is None
+
+
+def test_preprod_finish_and_helpers_work_on_copied_project_without_touching_source(tmp_path: Path):
+    import shutil
+    import pytest
+    from muse_studio.core import preprod_axis as ax
+
+    orig = tmp_path / "orig_proj"
+    man = pp.prepare(orig, _write(tmp_path))
+    segs = json.loads((orig / "preprod" / "segments.json").read_text(encoding="utf-8"))
+    _fake_answers(orig, segs, man, _good_beats(segs))
+    ax.inject_axis(orig)
+    assert pp.finish(orig)[0] == 0
+
+    # Copy the finished project to a new folder; manifest.json still stores orig's absolute paths.
+    copy_dir = tmp_path / "copied_proj"
+    shutil.copytree(orig, copy_dir)
+    copy_man = json.loads((copy_dir / "preprod" / "manifest.json").read_text(encoding="utf-8"))
+    assert str(orig.resolve()) in copy_man["bible"]["answer"]
+
+    # Mutate ONLY the copy's bible answer while orig still exists: finish must read copy_dir, never orig.
+    orig_bible_before = (orig / "story_bible.json").read_text(encoding="utf-8")
+    copy_bible_ans = copy_dir / "preprod" / "answers" / "bible.json"
+    bdoc = json.loads(copy_bible_ans.read_text(encoding="utf-8"))
+    bdoc["project_title"] = "Copied Farmer"
+    copy_bible_ans.write_text(json.dumps(bdoc), encoding="utf-8")
+
+    code, rep = pp.finish(copy_dir)
+    assert code == 0, rep.get("error") or rep.get("validation")
+    assert json.loads((copy_dir / "story_bible.json").read_text(encoding="utf-8"))["project_title"] == "Copied Farmer"
+    assert (orig / "story_bible.json").read_text(encoding="utf-8") == orig_bible_before
+
+    # Delete the source project completely: finish, status, validate, waves, and axis must still pass on the copy.
+    shutil.rmtree(orig)
+    assert pp.validate_answers(copy_dir)["rejected"] == {}
+    st = pp.status(copy_dir)
+    assert all(r["state"] == "answered" and str(copy_dir.resolve()) in r["answer_file"] for r in st["tasks"])
+    cp = pp.plan_waves(copy_dir, "chunks", wave_size=2)
+    assert cp["pending"] == []
+    assert ax.verify_briefs(copy_dir)["ok"]
+    code2, rep2 = pp.finish(copy_dir)
+    assert code2 == 0, rep2.get("error") or rep2.get("validation")
+    assert Path(rep2["outputs"]["manifest"]).parent == copy_dir.resolve()
+
+    # Relative paths in manifest.json also resolve inside copy_dir, while escaping paths are refused.
+    rel_man = json.loads((copy_dir / "preprod" / "manifest.json").read_text(encoding="utf-8"))
+    rel_man["bible"]["answer"] = "preprod/answers/bible.json"
+    rel_man["bible"]["task"] = "preprod/tasks/bible_task.md"
+    for ch in rel_man["chunks"]:
+        ch["answer"] = f"preprod/answers/{ch['chunk_id']}.json"
+        ch["task"] = f"preprod/tasks/{ch['chunk_id']}_task.md"
+    (copy_dir / "preprod" / "manifest.json").write_text(json.dumps(rel_man), encoding="utf-8")
+    assert pp.finish(copy_dir)[0] == 0
+    with pytest.raises(ValueError, match="escapes|outside"):
+        pp.resolve_preprod_path(copy_dir, "../outside.json")
+    with pytest.raises(ValueError, match="escapes|outside"):
+        pp.resolve_preprod_path(copy_dir, "D:/other/preprod/../../outside.json")

@@ -95,6 +95,9 @@ def preprod_dir(project_dir: Path) -> Path:
     return Path(project_dir) / "preprod"
 
 
+resolve_preprod_path = axis_mod.resolve_preprod_path
+
+
 def _manifest_path(project_dir: Path) -> Path:
     return preprod_dir(project_dir) / "manifest.json"
 
@@ -1218,7 +1221,7 @@ def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[st
 def _bible_answer(project_dir: Path, man: Dict[str, Any]) -> Tuple[Optional[Any], Optional[str]]:
     """The bible answer, with `addressee_v1` / `persona_v1` of the existing story_bible.json carried into its
     world_rules: the flags the task text was written with also drive validation and the rebuild."""
-    ans, err = _load_answer(Path(man["bible"]["answer"]))
+    ans, err = _load_answer(resolve_preprod_path(project_dir, man["bible"]["answer"]))
     flags = _project_flags(project_dir)
     carried = {mod.FLAG: True for key, mod in (("persona", persona_mod), ("addressee", addr_mod)) if flags[key]}
     if carried and isinstance(ans, dict) and isinstance(ans.get("world_rules"), dict):
@@ -1247,7 +1250,7 @@ def validate_answers(project_dir: Path) -> Dict[str, Any]:
         result["warnings"].extend(w)
     bible_ok = "bible" in result["ok"]
     for ch in man["chunks"]:
-        ans, err = _load_answer(Path(ch["answer"]))
+        ans, err = _load_answer(resolve_preprod_path(project_dir, ch["answer"]))
         if err == "missing":
             result["missing"].append(ch["chunk_id"])
             continue
@@ -1415,7 +1418,7 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
     src_name = Path(man["source_path"]).name
     raw: List[Dict[str, Any]] = []
     for ch in man["chunks"]:
-        ans, _ = _load_answer(Path(ch["answer"]))
+        ans, _ = _load_answer(resolve_preprod_path(project_dir, ch["answer"]))
         for b in ans["beats"]:
             b = dict(b)
             b["_chunk"] = ch
@@ -1965,7 +1968,8 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         return save(3)
 
     # agent phase: from the end of prepare to the newest answer file
-    answer_files = [Path(man["bible"]["answer"])] + [Path(c["answer"]) for c in man["chunks"]]
+    answer_files = [resolve_preprod_path(project_dir, man["bible"]["answer"])] + [
+        resolve_preprod_path(project_dir, c["answer"]) for c in man["chunks"]]
     mtimes = [p.stat().st_mtime for p in answer_files]
     bible_mtime = mtimes[0]
     phases["prepare"] = man.get("prepare_s")
@@ -2087,7 +2091,7 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         return m
 
     write_inputs()
-    bible_ans, _ = _load_answer(Path(man["bible"]["answer"]))
+    bible_ans, _ = _load_answer(resolve_preprod_path(project_dir, man["bible"]["answer"]))
     _write_treatment(project_dir / "treatment.md", bible_ans)
     t = time.perf_counter()
     try:
@@ -2198,14 +2202,16 @@ def status(project_dir: Path) -> Dict[str, Any]:
     man = _read_json(_manifest_path(project_dir))
     val_path = preprod_dir(project_dir) / "validation.json"
     val = _read_json(val_path) if val_path.is_file() else {}
-    tasks = [("bible", man["bible"]["task"], man["bible"]["answer"])] + [
-        (c["chunk_id"], c["task"], c["answer"]) for c in man["chunks"]]
+    tasks = [("bible", resolve_preprod_path(project_dir, man["bible"]["task"]),
+              resolve_preprod_path(project_dir, man["bible"]["answer"]))] + [
+        (c["chunk_id"], resolve_preprod_path(project_dir, c["task"]),
+         resolve_preprod_path(project_dir, c["answer"])) for c in man["chunks"]]
     rows = []
     for name, task, ans in tasks:
-        state = "answered" if Path(ans).is_file() else "pending"
+        state = "answered" if ans.is_file() else "pending"
         if name in (val.get("rejected") or {}):
-            state = "rejected" if Path(ans).is_file() else "pending"
-        rows.append({"task": name, "state": state, "task_file": task, "answer_file": ans,
+            state = "rejected" if ans.is_file() else "pending"
+        rows.append({"task": name, "state": state, "task_file": str(task), "answer_file": str(ans),
                      "errors": (val.get("rejected") or {}).get(name, [])[:5]})
     return {"project_dir": str(project_dir), "chunks": len(man["chunks"]),
             "segments": man["segments_total"], "words": man["words_total"], "tasks": rows}
@@ -2228,7 +2234,7 @@ def is_usage_limit_error(err: Any) -> bool:
 
 def _answered_ok(project_dir: Path, name: str, answer: str) -> bool:
     """A task counts as done when its answer file exists and the last validation did not reject it."""
-    if not Path(answer).is_file():
+    if not resolve_preprod_path(project_dir, answer).is_file():
         return False
     val_path = preprod_dir(project_dir) / "validation.json"
     if val_path.is_file():
@@ -2248,7 +2254,9 @@ def stage_units(project_dir: Path, kind: str) -> List[Dict[str, Any]]:
     units: List[Dict[str, Any]] = []
     if kind == "chunks":
         for c in man["chunks"]:
-            units.append({"name": c["chunk_id"], "tasks": [{"task": c["task"], "answer": c["answer"]}]})
+            units.append({"name": c["chunk_id"], "tasks": [{
+                "task": str(resolve_preprod_path(project_dir, c["task"])),
+                "answer": str(resolve_preprod_path(project_dir, c["answer"]))}]})
     elif kind == "condense":
         for ch in man["chapters"]:
             cid = ch["chapter_id"]
@@ -2260,7 +2268,9 @@ def stage_units(project_dir: Path, kind: str) -> List[Dict[str, Any]]:
             raise FileNotFoundError("no lens tasks yet: run `preprod review` first")
         by_ch: Dict[str, List[Dict[str, Any]]] = {}
         for t in _read_json(st_path)["lens_tasks"]:
-            by_ch.setdefault(t["chapter_id"], []).append({"task": t["task"], "answer": t["answer"]})
+            by_ch.setdefault(t["chapter_id"], []).append({
+                "task": str(resolve_preprod_path(project_dir, t["task"])),
+                "answer": str(resolve_preprod_path(project_dir, t["answer"]))})
         units = [{"name": ch, "tasks": ts} for ch, ts in by_ch.items()]
     else:
         raise ValueError(f"unknown stage kind: {kind}")
@@ -2284,7 +2294,8 @@ def plan_waves(project_dir: Path, kind: str = "chunks", wave_size: int = DEFAULT
     waves: List[Dict[str, Any]] = []
     if kind == "chunks" and not _answered_ok(project_dir, "bible", man["bible"]["answer"]):
         waves.append({"wave": "bible", "units": ["bible"],
-                      "tasks": [{"task": man["bible"]["task"], "answer": man["bible"]["answer"]}]})
+                      "tasks": [{"task": str(resolve_preprod_path(project_dir, man["bible"]["task"])),
+                                 "answer": str(resolve_preprod_path(project_dir, man["bible"]["answer"]))}]})
     queue = list(pending)
     if queue and len(queue) == len(units):  # nothing answered yet: one probe shows answer shape and cost first
         u = queue.pop(0)
@@ -2332,11 +2343,11 @@ def run_with_callable(project_dir: Path, llm_callable: Callable[[str], Any], max
     project_dir = Path(project_dir).resolve()
     man = _read_json(_manifest_path(project_dir))
     timings: Dict[str, float] = {}
-    bible_answer = Path(man["bible"]["answer"])
+    bible_answer = resolve_preprod_path(project_dir, man["bible"]["answer"])
     if (only is None or "bible" in only) and not (wave_size and only is None and _answered_ok(
             project_dir, "bible", man["bible"]["answer"])):
         t = time.perf_counter()
-        prompt = Path(man["bible"]["task"]).read_text(encoding="utf-8")
+        prompt = resolve_preprod_path(project_dir, man["bible"]["task"]).read_text(encoding="utf-8")
         _write_json(bible_answer, _parse_llm_output(llm_callable(prompt)))
         timings["bible"] = round(time.perf_counter() - t, 3)
     bible_text = bible_answer.read_text(encoding="utf-8")
@@ -2344,11 +2355,11 @@ def run_with_callable(project_dir: Path, llm_callable: Callable[[str], Any], max
 
     def one(ch: Dict[str, Any]) -> Tuple[str, float, Optional[str]]:
         t0 = time.perf_counter()
-        prompt = Path(ch["task"]).read_text(encoding="utf-8") + (
+        prompt = resolve_preprod_path(project_dir, ch["task"]).read_text(encoding="utf-8") + (
             f"\n\nSTORY BIBLE ({bible_answer.as_posix()})\n```json\n{bible_text}\n```\n"
             "Reply with the JSON object only.\n")
         try:
-            _write_json(Path(ch["answer"]), _parse_llm_output(llm_callable(prompt)))
+            _write_json(resolve_preprod_path(project_dir, ch["answer"]), _parse_llm_output(llm_callable(prompt)))
             return ch["chunk_id"], round(time.perf_counter() - t0, 3), None
         except Exception as exc:  # one failed chunk is re-run alone later
             return ch["chunk_id"], round(time.perf_counter() - t0, 3), str(exc)
