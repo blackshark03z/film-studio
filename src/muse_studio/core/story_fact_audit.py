@@ -24,7 +24,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
-STORY_FACT_AUDIT_VERSION = "2026-11-26.6"
+STORY_FACT_AUDIT_VERSION = "2026-11-26.7"
 
 SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
 VO_MODES = {"HYBRID_VO"}
@@ -376,20 +376,19 @@ def _resolve_lock_cards(project: Path, master_path: Path | None = None) -> tuple
     manifest cards are never falsely credited against an unverified master."""
     if master_path is not None:
         mp = Path(master_path)
+        if not mp.is_file():
+            return {}, f"FileNotFoundError: master {mp} not found"
         lock_p = mp.parent / "master_lock.json"
         if not lock_p.is_file():
             return {}, f"FileNotFoundError: no master_lock.json next to {mp}"
         locks = [lock_p]
     else:
-        default_lock = project / "MASTER_OUTPUT" / "master_lock.json"
+        mp = None
         found = sorted(p for p in project.rglob("master_lock.json") if p.is_file()) if project.is_dir() else []
         if not found:
             return None, None
         if len(found) == 1:
             locks = found
-        elif default_lock in found and len(found) > 1:
-            rels = [str(p.relative_to(project)) for p in found]
-            return {}, f"AmbiguousMasterLock: multiple master_lock.json files in project ({rels}); pass --master"
         else:
             rels = [str(p.relative_to(project)) for p in found]
             return {}, f"AmbiguousMasterLock: multiple master_lock.json files in project ({rels}); pass --master"
@@ -401,12 +400,33 @@ def _resolve_lock_cards(project: Path, master_path: Path | None = None) -> tuple
         return {}, f"{type(exc).__name__}: unreadable {target_lock}: {exc}"[:200]
     if not isinstance(lock_doc, dict) or not isinstance(lock_doc.get("super_log"), list):
         return {}, f"ValueError: {target_lock} has no valid super_log list"
+    if mp is not None:
+        locked_name = str(lock_doc.get("master_mp4") or "").strip()
+        if not locked_name or locked_name != mp.name:
+            return {}, f"ValueError: {target_lock} locks {locked_name!r}, not {mp.name!r}"
+        try:
+            st = mp.stat()
+        except OSError as exc:
+            return {}, f"{type(exc).__name__}: cannot stat {mp}: {exc}"[:200]
+        if "size_bytes" in lock_doc and int(lock_doc["size_bytes"]) != st.st_size:
+            return {}, f"ValueError: {mp.name} size differs from {target_lock}"
+        if isinstance(lock_doc.get("sha256"), str) and lock_doc["sha256"]:
+            import hashlib
+            h = hashlib.sha256()
+            with open(mp, "rb") as fh:
+                for blk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(blk)
+            if h.hexdigest().lower() != lock_doc["sha256"].strip().lower():
+                return {}, f"ValueError: {mp.name} sha256 differs from {target_lock}"
     cards: dict[str, str] = {}
     for x in lock_doc["super_log"]:
-        if isinstance(x, dict) and x.get("kind") == "card" and x.get("shot_id"):
-            if not isinstance(x.get("text"), str):
-                return {}, f"ValueError: {target_lock} card entry for {x.get('shot_id')} lacks rendered text"
-            cards[str(x["shot_id"])] = x["text"]
+        if not isinstance(x, dict):
+            return {}, f"ValueError: {target_lock} super_log contains a non-object entry"
+        if x.get("kind") == "card":
+            sid_val = x.get("shot_id")
+            if not isinstance(sid_val, str) or not sid_val.strip() or not isinstance(x.get("text"), str):
+                return {}, f"ValueError: {target_lock} has a malformed card entry in super_log"
+            cards[sid_val.strip()] = x["text"]
     return cards, None
 
 

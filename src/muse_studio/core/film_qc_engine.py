@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-26.6"
+QC_ENGINE_VERSION = "2026-11-26.7"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1567,14 +1567,15 @@ class FilmQCEngine:
         NAME_MISSING) means the line changed meaning, whatever its WER. "7" and "seven" are the same number."""
         if _allow_repeat:
             chunks = cls._repeat_chunks(expected, transcript)
-            if chunks is not None and all(
-                cls.meaning_guard(expected, ch, required_names=required_names, _allow_repeat=False)["passed"]
-                for ch in chunks
-            ):
-                return {"passed": True, "reasons": []}
+            if chunks is not None:
+                chunk_reasons = list(dict.fromkeys(
+                    r
+                    for ch in chunks
+                    for r in cls.meaning_guard(expected, ch, required_names=required_names, _allow_repeat=False)["reasons"]
+                ))
+                return {"passed": not chunk_reasons, "reasons": chunk_reasons}
         reasons: List[str] = []
-        # a multiple of the counts is accepted only when the transcript is about that many copies of the whole line
-        reps = {1, cls._repeat_count(expected, transcript)} if _allow_repeat else {1}
+        reps = {1}
         ref_neg, hyp_neg = cls._negation_tokens(expected), cls._negation_tokens(transcript)
         r_n, h_n = len(ref_neg), len(hyp_neg)
         if not any(h_n == r_n * k for k in reps):     # "not" -> "not not" in a line said once flips the meaning
