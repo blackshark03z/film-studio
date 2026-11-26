@@ -246,9 +246,11 @@ def _depth_rank(mark: Mapping[str, Any]) -> int:
 
 def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing: str, chars_present: Sequence[str],
                   primary_cid: Optional[str], char_map: Mapping[str, Mapping[str, Any]],
-                  loc: Optional[Mapping[str, Any]], insert: bool = False, empty: bool = False) -> Dict[str, Any]:
+                  loc: Optional[Mapping[str, Any]], insert: bool = False, empty: bool = False,
+                  cast_cap: Optional[int] = None) -> Dict[str, Any]:
     """The ``blocking`` block of one shot: tier, who is in frame, the location plate, the plate-aware set facts and
-    the cast clause (None = keep the legacy clause)."""
+    the cast clause (None = keep the legacy clause). ``cast_cap`` (WP-O) is the routed video model's in-frame cast
+    limit: a wide with more people keeps the first ``cast_cap`` (the primary always stays) and the rest go off frame."""
     t = "insert" if insert else tier(framing)
     present = [c for c in state.get("present", [])]
     marks = dict(state.get("marks", {}))
@@ -269,6 +271,13 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
     else:
         in_frame = [primary_cid] if primary_cid else list(chars_present[:1])
     subject_mark = marks.get(primary_cid or "") if primary_cid else None
+    intended_in_frame: Optional[List[str]] = None
+    if cast_cap and t == "wide" and len(in_frame) > cast_cap:
+        intended_in_frame = list(in_frame)
+        kept = in_frame[:cast_cap]
+        if primary_cid and primary_cid in in_frame and primary_cid not in kept:
+            kept = kept[:-1] + [primary_cid]   # the speaker / subject is never the one dropped
+        in_frame = kept
 
     if insert:
         plate = "detail"
@@ -335,6 +344,9 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
     }
     if fallback_plate:
         out["fallback_plate"] = fallback_plate
+    if intended_in_frame is not None:
+        out["cast_cap"] = cast_cap
+        out["cast_dropped"] = [c for c in intended_in_frame if c not in in_frame]
     return out
 
 

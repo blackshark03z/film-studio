@@ -17,7 +17,7 @@ from muse_studio.core.keyframe_composer import KeyframeComposer
 from muse_studio.core.screenplay_compiler import ScreenplayCompiler
 
 GOLDEN_OFF = "61cd2d1d0b0bb892361f8807d7f1fbdfb446cda9861550d5c37e6c933f57124e"
-GOLDEN_OFF_BLOCKING = "11b328549523ad3aae3ab5b149207ebc07dbef673e52f65df451323fdefeabef"  # re-taken after WP-A: blocking_v1 on adds the listener clause
+GOLDEN_OFF_BLOCKING = "0fd1805ed966a57f6fdb7deb02dae90d7d263b9dd74db5733a66c6a73c7a64cd"  # re-taken after WP-O: blocking_v1 on turns a 3-person "Two-Shot" into "Group Shot" (B2)
 
 
 def _compile(project: Path):
