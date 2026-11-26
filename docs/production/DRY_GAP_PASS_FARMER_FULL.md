@@ -24,6 +24,8 @@ Run from the worktree root with `PYTHONPATH=src PYTHONIOENCODING=utf-8`, `D=D:/f
 | 4 | `python -m muse_studio.cli preprod review $D --code-only` | 6 | HARD 37 (OPENING_STATE_UNLISTED_CHAR 25, PROP_AFTER_REMOVAL 10, MUST_SHOW_UNSHOWN 1, LOOK_TOKEN_DRIFT 1); WARN 60 (LEAD_FACE_UNVERIFIABLE 58, REVERSE_OTS_SWAP_RISK 2) |
 | 5 | `python -m muse_studio.cli preflight $D --no-srt-gate` | 1 | HARD 336 (MISSING_REF_FILE 309, MISSING_ANCHOR_FILE 13 — expected before stills; PAIR_FACES_AWAY 14 — real); warnings 29; kf_staging 19; framing_gate 63 (MARK 48, RESTAGE 14, LEAD_LOOK_HEAD_DOWN 1); director_pass warnings 38. `srt_gate: SKIPPED_BY_FLAG` |
 | 6 | `python -I D:/film-work/_dry_inventory/tools/dry_gap_scan.py $D "<farmer SRT>" $D/dry_gap_scan.json` | 0 | counts below |
+| 7 | `python -I D:/film-work/_dry_inventory/tools/pw_counts.py $D > D:/film-work/_dry_inventory/farmer_full/pw_counts.json` | 0 | persona / world counts, section "P / W counts" |
+| 8 | `PYTHONPATH=src python tools/story_fact_audit.py $D --out D:/film-work/_dry_inventory/story_fact_audit_farmer.json` | 0 | 117/198 facts without a carrier (37 money / deadline / stake) |
 
 Director pass report (`$D/director_pass_report.json`): 40 fills (establish 17, arrival 13, listener 5, time 3,
 onlooker 1, prop_insert 1, movement 0, chain_step 0 — 4 chain_step rejected because the drafter is off), fill ratio
@@ -74,6 +76,35 @@ warnings (SINGLES_RUN 11, MOVE_SHOT_MISSING 6, GROUP_SHOT_MISSING 1).
 
 Other counts from the scan: people per beat 0:44, 1:200, 2:102, 3:7; narration-only beats 161; flashback words 2
 (`is_flashback` 0); screens/text/documents 173 (noisy match); money 13.
+
+## P / W counts (persona and world entities)
+
+From commands 7 and 8. Regex counts (marked ~) over-match; they size the exposure, they are not defects. Inventory
+rows in the last column.
+
+| measure | farmer | row |
+|---|---|---|
+| characters / with any trait field (personality, traits, speech_style, mannerisms, want, need, arc, reaction_rules, relationships, backstory, expression) | 13 / **0** | P01, P02 |
+| characters with `voice_profile` / mean length | 13 / 6.3 words (one line) | F12, P06 |
+| characters with `wardrobe_by_chapter` | 4 of 13 | P08 → Q08 |
+| speaking characters (lines) | 11 (Bryce 38, Andre 28, Tamara 7, Deborah 6, Jaylen 5, Pastor 3, Gavin 3, Judge 3, Dale 2, Sarah 2, student 1) | P03 |
+| dialogue lines / with subtext / with a listener present (a reaction is needed) | 98 / 98 / 98 | P05, S12 |
+| speaking pairs (relationships exercised) | 25 | P07 → Q11 |
+| silent beats with cast / with an expression cue in action or opening state (~) | 193 / 88 → **105 without** | P04, H16 |
+| narration beats naming an emotion or trait (~) | 10 | P04 |
+| props / fields | 16 / id, name, description, keywords, state_tracking (no holder, size, sound) | W02 |
+| prop state changes (~, text differences) | 106 | W02 → Q09 |
+| locations / with `time_of_day_lock` / with `ambient_sound` | 13 / 0 / 13 | W01 |
+| off-screen or past-event narration beats (~) | 18 | W04 |
+| animal / vehicle beats (~) | 8 / 16 | W05 |
+| weather beats (~) | 14 | W06 → S05 |
+| crowd / extras beats (~) | 37 | W07 → S09 |
+| legal-procedure beats (~) | 33 | W08 |
+| document / money-number beats (~) | 26 / 23 | W09 |
+| story facts without a carrier (`story_fact_audit`) | 117 of 198 (37 money / deadline / stake; first: S103 NUMBER "800", S201 DEADLINE "Six weeks") | F10, W09 |
+
+Observed defects (lessons) behind the P1 entity rows: L23, L28, L29 (performance by default), L74 (wrong listener),
+L15, L44, L50, L75 (props). None of the culture / court, off-screen-event or crowd counts has a logged defect yet.
 
 ## What this pass does not prove
 

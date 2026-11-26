@@ -266,3 +266,43 @@ and the adapter. Today both stacks implement most shared stages twice — the in
 show where.
 The migration (Muse core as the base, AFP pieces ported, a `MuseAdapter` behind `VideoProvider`, `registry/muse.json`)
 is batch U of `DIRECTING_GAP_ROADMAP.md`.
+
+## 7. Entities across the levels: persona (P) and world (W)
+
+The five levels say *when* a decision is made. Two kinds of entity run through all of them: the people (persona) and
+the things and places (world). A crew keeps both in a few standard documents; each maps to one light home here.
+Rows and evidence: inventory sections P and W.
+
+### 7.1 Persona — the character bible a crew uses
+
+| crew practice / document | who keeps it | what it holds | Muse home (lightest) | inventory |
+|---|---|---|---|---|
+| character bible; actor prep (given circumstances, objective, obstacle) | writer, director, actor | 4–6 observable trait lines (temperament, physicality, gait, mannerisms, tells); want / need; arc | bible `traits` (new field) appended to the character line in frame; `arc` one line per lead (P2) | P01, P02 |
+| director's notes to actors (playable actions) | director | how emotion shows or is hidden ("anger: goes still, never shouts") | one bible line per character, fills the beat `performance` when the beat names only an emotion | P04 → H16 |
+| listening / reaction notes; editor's reaction cutting | actor, editor | 2–3 reaction rules per character | bible `reaction_rules` → default `visible_behavior` of reaction / listener shots | P05 → S12 |
+| voice bible / casting | casting, sound | one locked voice, reference take | `voice_profile` (already in every spoken-line instruction) + reference take id | P06 → F12 |
+| dialogue polish, dialect coach | writer, coach | vocabulary, register, what the character never says | review checklist line when a line is split or tightened (lines are source text) | P03 |
+| actor prep: relationships, status | director, actors | who is above / below whom, and when it shifts | one line per pair (P2) | P07 → Q11 |
+| costume / makeup continuity sheets | costume, makeup, script supervisor | age, injury, dirt, wet, wardrobe per story day | `wardrobe_by_chapter` + `character_state` carried like props | P08 → Q08, F11 |
+| script supervisor and director review | script supervisor | "would she do that?" | one line in the creative-review PERFORMANCE item | P09 |
+
+Deliberately left out: a psychology model, per-emotion matrices, generated backstory. A crew does not hand an actor a
+matrix; it hands a few observable notes, and the generator can only act on observable notes.
+
+### 7.2 World — breakdown sheet, prop list, location pack
+
+| crew practice / document | who keeps it | what it holds | Muse home (lightest) | inventory |
+|---|---|---|---|---|
+| location list, scout pack, floor plan | production designer, location manager | look, geography, time variants | bible `locations` + `location_graph_v1` (in flight) | W01 → F13, Q03–Q05 |
+| prop list, hero-prop photos | property master | owner / holder, size, look, state per scene | `props_ledger` + `holder` per state; size words in `description` | W02 → Q09 |
+| timeline, scene outline | script supervisor, writer | event order, cause → effect, story day | beats order, causal state, `chain_step` | W03 → Q14, Q02 |
+| backstory / reveal list | writer | off-screen events, who saw them, who knows | fact carrier audit + beat `reveals` | W04 → F10, Q10 |
+| breakdown sheet: animals, picture vehicles | 1st AD | kind, wrangler, continuity | character `kind`; props_ledger kind (P2) | W05 → F15, S22 |
+| breakdown sheet: weather / SFX | 1st AD | rain, wind, heat per scene | scene `weather` (P2) | W06 → S05 |
+| background breakdown, extras casting | 1st AD | count, look, activity, local norms | scene `extras` line (P2) | W07 → S09, S17 |
+| research pack; technical / legal advisor | production designer, advisor | place and era: signage, food, speech, court procedure | one `world_rules.setting` line in every plate / keyframe prompt + a review checklist line (P2, after F14) | W08 |
+| story points; graphics department hero documents | script supervisor, graphics | money, numbers, documents the audience must get | `story_fact_audit` carrier check; text by subtitle / insert | W09 → F10, H23 |
+
+Farmer counts behind these rows (dry pass, `DRY_GAP_PASS_FARMER_FULL.md` §P/W): 13 characters, 0 with any trait
+field; 105 of 193 silent cast beats with no expression cue; 16 props without holder or size; 117 of 198 story facts
+without a carrier; 33 legal-procedure, 37 crowd, 18 off-screen-event beats.
