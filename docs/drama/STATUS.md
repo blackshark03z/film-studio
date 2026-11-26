@@ -353,6 +353,12 @@
   main; agy not done), (3) farmer sample dry pass (preprod -> director -> compile, no Muse spend) with all new flags on
   from the integration worktree = proof; real sample after main merge. Then stop extending; fix only from film defects.
   WP-N/J merged into integration 6c05b443. 9 finished sessions archived (branches kept).
+- 2026-11-27 Reviews switched to gpt-6.1-sol xhigh (codex-review.sh default). Streams O->K (e39f1831), L->Q
+  (78ffea3d), E->S (50a5753f) merged into claude/pre-agy-integration (pairwise merge-tree clean). C->R->I told to start
+  phase 2 by merging the integration branch (WP-I causal part with E/S in); F->G merged into it once WP-G commits.
+  Follow-ups: WP-S + C->R->I phase-1 High fixes not re-reviewed; E/S 6 items in WP_E_S_HANDOFF.md; speed-test flake.
+  Integration tests (30 related files): 581 passed, 4 skipped. Main merge conflict expected on muse_studio/cli.py
+  (L->Q vs agy).
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
