@@ -134,7 +134,9 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
     notes: list[str] = []
     items: dict[str, dict[str, Any]] = {}
 
-    allowed = set(expected) | named_in_opening(shot, chars)
+    # presence_edge_v1: a present neighbour staged partly in frame at the edge is allowed (never expected / lead)
+    edge = {str(c) for c in ((shot.get("blocking") or {}).get("edge") or [])}
+    allowed = set(expected) | named_in_opening(shot, chars) | edge
     exempt = unverified_by_design(shot, chars)
 
     # COUNT: a listed or named character on two faces is a clone; an extra matched twice is background, noted only
@@ -192,7 +194,7 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
     if lead and lead in expected and lead in exempt:
         items["lead"] = {"status": UNVERIFIED_BY_DESIGN, "reasons": [], "lead": lead, "reason": exempt[lead]}
     elif lead and lead in expected:
-        others = {c for c in expected if c != lead}
+        others = {c for c in expected if c != lead} | (edge - {lead})  # an edge neighbour's face is never the lead
         cands = [f for f, (k, _) in zip(people, named) if k not in others and lead in (f.get("cos") or {})]
         if not cands:
             items["lead"] = {"status": NOT_RUN, "reasons": ["LEAD_NOT_VISIBLE" if people else "NO_FACES"], "lead": lead}

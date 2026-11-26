@@ -23,6 +23,8 @@ from muse_studio.core.director_pass import size_class
 from muse_studio.core.preprod_axis import opposite, side_of
 
 FLAG = "blocking_v1"
+EDGE_FLAG = "presence_edge_v1"   # needs blocking_v1: medium singles keep the same-band neighbour partly in frame
+EDGE_MAX = 2
 DEPTHS = ("front", "mid", "back")
 SINGLES_RUN_MAX = 4
 SOLO_CLAUSE = "Only this character in frame, same cast and wardrobe as the reference."
@@ -37,6 +39,12 @@ def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
     """True only for the JSON boolean ``true`` (absent, "true" or 1 = OFF)."""
     rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
     return isinstance(rules, Mapping) and rules.get(FLAG) is True
+
+
+def edge_enabled(bible: Optional[Mapping[str, Any]]) -> bool:
+    """presence_edge_v1: JSON ``true`` only, and only with blocking_v1 on (the flag is a no-op alone)."""
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
+    return enabled(bible) and isinstance(rules, Mapping) and rules.get(EDGE_FLAG) is True
 
 
 # ------------------------------------------------------------------------------------------------------ shot tier
@@ -298,13 +306,41 @@ def _depth_rank(mark: Mapping[str, Any]) -> int:
     return DEPTHS.index(mark.get("depth", "front")) if mark.get("depth") in DEPTHS else 0
 
 
+def edge_candidates(tier_: str, in_frame: Sequence[str], off: Sequence[str], marks: Mapping[str, Any],
+                    primary_cid: Optional[str], *, reverse: bool = False, insert: bool = False) -> List[str]:
+    """presence_edge_v1: who a medium single should keep partly in frame. The tier is medium, one person in frame (the
+    subject, with a mark) and the off-frame present character's mark is on the subject's depth band or nearer the
+    camera (a neighbour at that depth is inside the field of view; a deeper one stays behind the subject's plate). Max
+    ``EDGE_MAX``, nearest first, ties in scene order. A reverse-plate single is not staged (its marks do not map to the
+    screen). Shared by ``shot_blocking`` and the preprod ``PRESENCE_HIDDEN`` warning."""
+    if tier_ != "medium" or insert or reverse or len(in_frame) != 1 or not primary_cid or in_frame[0] != primary_cid:
+        return []
+    sm = marks.get(primary_cid)
+    if not isinstance(sm, Mapping) or sm.get("side") not in ("left", "right"):
+        return []
+    cands = [c for c in off if isinstance(marks.get(c), Mapping) and marks[c].get("side") in ("left", "right")
+             and _depth_rank(marks[c]) <= _depth_rank(sm)]
+    cands.sort(key=lambda c: (_depth_rank(marks[c]), list(off).index(c)))
+    return cands[:EDGE_MAX]
+
+
+def _edge_sentence(edge: Sequence[str], edge_side: Mapping[str, str], subject: str,
+                   char_map: Mapping[str, Mapping[str, Any]], walkers: bool = False) -> str:
+    parts = [f"{short_look(char_map.get(c))} stays partly in frame at the screen-{edge_side[c]} edge on their mark "
+             f"(shoulder, arm and side of the head, soft focus, turned toward {subject}), silent and still"
+             for c in edge]
+    return "; ".join(parts) + ("; nobody else walks into frame." if walkers else "; nobody walks into frame.")
+
+
 def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing: str, chars_present: Sequence[str],
                   primary_cid: Optional[str], char_map: Mapping[str, Mapping[str, Any]],
                   loc: Optional[Mapping[str, Any]], insert: bool = False, empty: bool = False,
-                  cast_cap: Optional[int] = None) -> Dict[str, Any]:
+                  cast_cap: Optional[int] = None, presence_edge: bool = False) -> Dict[str, Any]:
     """The ``blocking`` block of one shot: tier, who is in frame, the location plate, the plate-aware set facts and
     the cast clause (None = keep the legacy clause). ``cast_cap`` (WP-O) is the routed video model's in-frame cast
-    limit: a wide with more people keeps the first ``cast_cap`` (the primary always stays) and the rest go off frame."""
+    limit: a wide with more people keeps the first ``cast_cap`` (the primary always stays) and the rest go off frame.
+    ``presence_edge`` (presence_edge_v1): see ``edge_candidates``; those people leave ``off_frame`` and get ``edge`` /
+    ``edge_side`` / ``edge_clause`` keys and a cast clause that keeps them partly in frame at their side."""
     t = "insert" if insert else tier(framing)
     present = [c for c in state.get("present", [])]
     marks = dict(state.get("marks", {}))
@@ -357,6 +393,15 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
             # a reverse wide / two-shot would flip every mark: not drawn, the master stays
             warnings.append("BLOCKING_REVERSE_UNSUPPORTED")
     off = [c for c in present if c not in in_frame]
+    edge: List[str] = []
+    edge_side: Dict[str, str] = {}
+    edge_clause: Optional[str] = None
+    if presence_edge:
+        edge = edge_candidates(t, in_frame, off, marks, primary_cid,
+                               reverse=(plate == "reverse" or str(beat.get("camera_side") or "").lower() == "reverse"),
+                               insert=insert)
+        edge_side = {c: str(marks[c]["side"]) for c in edge}
+        off = [c for c in off if c not in edge]
     cast_clause: Optional[str] = None
     moves = dict(state.get("moves") or {})
     walkers = {c for k in ("exit_side", "enter_side") for c in (state.get(k) or {}) if c in in_frame}   # WP-K
@@ -375,18 +420,28 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
         else:
             cast_clause = ("Blocking for the whole take: " + "; ".join(parts) + ". Every one of them stays on their "
                            "mark and in frame; nobody else enters.")
-    elif t in ("medium", "two") and off and in_frame:
+    elif t in ("medium", "two") and (off or edge) and in_frame:
         # in frame: no screen side (a side plate re-centres the frame); off frame: the side they are off to
         here = "; ".join(
             f"{short_look(char_map.get(c))} " + (
                 (f"moves to {moves[c]['at']}" if moves[c].get("at") else "moves to their new mark") if c in moves
                 else "stays on their mark" + (f" by {marks[c]['at']}" if marks.get(c, {}).get("at") else ""))
             for c in in_frame if c not in walkers)
-        away = "; ".join(f"{short_look(char_map.get(c))} {position_text(marks[c])}" for c in off if c in marks)
         lead = f"{here}. " if here else ""
-        nobody = "nobody else" if walkers else "nobody"
-        cast_clause = (f"Blocking: {lead}The others in the scene stay off-frame on their marks ({away}); {nobody} "
-                       "walks into frame.")
+        if edge:   # presence_edge_v1: the same-band neighbour stays partly in frame, the rest are off frame
+            subject = str((char_map.get(primary_cid or "") or {}).get("name") or "").strip() or short_look(
+                char_map.get(primary_cid or ""))
+            edge_clause = _edge_sentence(edge, edge_side, subject, char_map, bool(walkers))
+            rest = [c for c in off if c not in edge and c in marks]
+            tail = (" The others in the scene stay off-frame on their marks ("
+                    + "; ".join(f"{short_look(char_map.get(c))} {position_text(marks[c])}" for c in rest) + ")."
+                    ) if rest else ""
+            cast_clause = f"Blocking: {lead}{edge_clause}{tail}"
+        else:
+            away = "; ".join(f"{short_look(char_map.get(c))} {position_text(marks[c])}" for c in off if c in marks)
+            nobody = "nobody else" if walkers else "nobody"
+            cast_clause = (f"Blocking: {lead}The others in the scene stay off-frame on their marks ({away}); "
+                           f"{nobody} walks into frame.")
     # tight / ots / insert / nobody else present: the legacy clause stands (solo lock only where it is true)
 
     out = {
@@ -405,6 +460,10 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
     }
     if fallback_plate:
         out["fallback_plate"] = fallback_plate
+    if edge:   # presence_edge_v1: only when someone is staged at the edge (flag off / nobody: no keys at all)
+        out["edge"] = edge
+        out["edge_side"] = edge_side
+        out["edge_clause"] = edge_clause
     for k in ("exit_side", "enter_side"):   # WP-K: only the people in frame (none in an insert), only when the beat has one
         sides = {c: s for c, s in (state.get(k) or {}).items() if c in in_frame and t != "insert"}
         if sides:
@@ -418,6 +477,8 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
 def fingerprint(block: Mapping[str, Any]) -> str:
     """kf_key part: a still drawn under one blocking never serves another."""
     core = {k: block.get(k) for k in ("tier", "in_frame", "marks", "plate")}
+    if block.get("edge"):   # presence_edge_v1: a still drawn with an edge partner never serves a shot without one
+        core["edge"] = [block["edge"], block.get("edge_side")]
     return "bk_" + hashlib.sha256(json.dumps(core, sort_keys=True).encode("utf-8")).hexdigest()[:8]
 
 

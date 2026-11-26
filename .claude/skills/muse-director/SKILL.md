@@ -137,6 +137,10 @@ Prefix every command with `python -m muse_studio.`. Full flag notes: `references
   - [ ] C10: every pair of adjacent kept takes in the row shares the eyeline side and the background; a jump across
     one cut is a miss even when each take passed alone.
   - [ ] C11: each scene is reviewed as its row **before** the master is assembled, never take by take only.
+  - [ ] C12 (presence_edge_v1): a present character's visible mark is never empty. In a medium single, a same-band
+    neighbour is partly in frame at the screen edge (shoulder, arm, side of the head) or the shot is an MCU; an
+    empty chair or gap where a present person should stand is a miss. `preprod review` WARN `PRESENCE_HIDDEN`
+    says turn `world_rules.presence_edge_v1: true` on (needs `blocking_v1`).
 - **6–8:** check speaker voice, key words and numbers by ear (ASR WER can pass with a wrong flight number), loudness,
   subtitles on the speaking shot. Creative review with `film-creative-review` before the Owner sees the master.
 

@@ -176,6 +176,52 @@ def _is_intercut(b: Dict[str, Any]) -> bool:
     return bool(_REMOTE_MODE.search(_remote_mode(b)) or _INTERCUT_CUT.search(str(b.get("transition_in") or "")))
 
 
+def _presence_hidden_findings(bible: Dict[str, Any], manifest: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """blocking_v1 presence advice (WARN only).
+
+    * ``PRESENCE_HIDDEN`` (presence_edge_v1 off): a medium single whose same-depth-band (or nearer) neighbour is staged
+      off-frame makes the model draw an empty mark ("people pop in and out").
+    * ``PRESENCE_CUT_HIDDEN``: a medium / tight single (MCU included) whose present neighbour is off-frame although the
+      adjacent shot of the scene shows both people together: the cut makes the partner pop in and out. Marks cannot
+      tell (a derived ``back`` mark hides a person who stands right beside the subject), so the cut is the evidence;
+      the fix is a two-shot / edge restage, not a prompt retry."""
+    try:
+        from muse_studio.core import blocking as _blk
+    except ImportError:  # pragma: no cover - legacy flat import path
+        from core import blocking as _blk
+    if not manifest or not _blk.enabled(bible):
+        return []
+    edge_on = _blk.edge_enabled(bible)
+    shots = [s for s in manifest.get("shots") or [] if isinstance(s.get("blocking"), dict)]
+    out: List[Dict[str, Any]] = []
+    for i, s in enumerate(shots):
+        blk = s["blocking"]
+        in_frame, off = list(blk.get("in_frame") or []), list(blk.get("off_frame") or [])
+        hidden = [] if edge_on else _blk.edge_candidates(
+            str(blk.get("tier") or ""), in_frame, off, blk.get("marks") or {},
+            s.get("primary_character_id"), reverse=blk.get("plate") == "reverse")
+        if hidden:
+            out.append(_finding(
+                "PRESENCE_HIDDEN", "WARN", s.get("beat_id"),
+                f"medium single keeps {', '.join(hidden)} off-frame on the same depth band: the model may draw an "
+                "empty mark. Set world_rules.presence_edge_v1: true (partner partly in frame at the edge) or "
+                "restage the shot as MCU", s.get("shot_id")))
+            continue
+        if len(in_frame) != 1 or blk.get("tier") not in ("medium", "tight") or not off:
+            continue
+        together = sorted({o for k in (i - 2, i - 1, i + 1, i + 2) if 0 <= k < len(shots)
+                           and shots[k]["blocking"].get("scene") == blk.get("scene")
+                           for o in off if in_frame[0] in (shots[k]["blocking"].get("in_frame") or [])
+                           and o in (shots[k]["blocking"].get("in_frame") or [])})
+        if together:
+            out.append(_finding(
+                "PRESENCE_CUT_HIDDEN", "WARN", s.get("beat_id"),
+                f"{', '.join(together)} is off-frame here but stands in frame with {in_frame[0]} in a shot within 2 cuts: "
+                "the cut makes the partner pop in and out. Restage as a two-shot, or give this shot an edge presence "
+                "(mark the neighbour on the subject's depth band)", s.get("shot_id")))
+    return out
+
+
 def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
                 manifest: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """Deterministic review of the compiled package. HARD = blocks keyframes; WARN = reported."""
@@ -307,6 +353,7 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
                                     "(preprod finish)", s.get("shot_id")))
     # location_graph_v1 (default OFF; empty when off): unmapped trips, time of day without a plate variant
     out.extend(_finding(code, "WARN", bid, text, sid) for code, bid, text, sid in _lgraph.review(beats, bible, manifest))
+    out.extend(_presence_hidden_findings(bible, manifest))   # blocking_v1 on + presence_edge_v1 off only
     return out
 
 
