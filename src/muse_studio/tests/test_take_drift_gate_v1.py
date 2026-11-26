@@ -1,4 +1,4 @@
-"""``world_rules.kf_drift_gate_v1``: a keyframe drawn two framing rungs off the plan (KF_SIZE_DRIFT) or in the wrong time of
+"""``world_rules.take_drift_gate_v1``: a keyframe drawn two framing rungs off the plan (KF_SIZE_DRIFT) or in the wrong time of
 day (KF_LIGHT_DRIFT) FAILs the keyframe check and goes through the existing attempt-capped redraw. Tmp dirs, synthetic
 frames and fakes only: no models, no network, no real film."""
 from __future__ import annotations
@@ -59,7 +59,7 @@ def _project(root: Path, shots: list[dict], flag) -> Path:
     (root / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
     bible: dict = {"characters": CHARS}
     if flag is not None:
-        bible["world_rules"] = {"kf_drift_gate_v1": flag}
+        bible["world_rules"] = {"take_drift_gate_v1": flag}
     (root / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
     return root
 
@@ -132,7 +132,7 @@ def test_size_one_rung_and_matching_frames_do_not_trip(tmp_path, monkeypatch, fa
     out = _check(tmp_path, monkeypatch, shots, {s["shot_id"]: "day" for s in shots}, faces, True)
     assert [r["verdict"] for r in out["results"]] == ["PASS", "PASS", "PASS"] and out["resend"] == []
     assert out["results"][2]["items"]["size_drift"]["status"] == "PASS"
-    assert out["drift_gate"] == {"flag": KD.FLAG, "version": KD.VERSION, "size_drift": [], "light_drift": []}
+    assert out["drift_gate"] == {"flag": KD.FLAG, "version": KD.VERSION, "size_drift": [], "light_drift": [], "origins": KD.summary([])["origins"]}
 
 
 def test_size_detail_shot_with_a_person_in_it_trips_only_when_wider(tmp_path, monkeypatch, fake_models):
@@ -284,3 +284,40 @@ def test_a_drift_redraw_survives_a_crash_between_intake_and_the_wave_result(tmp_
     st = w.state()["stills"]["S1"]
     assert st["attempts"] == 2                                               # the held take + exactly one redraw
     assert len([x for x in w.sent if x["wave"]["kind"] == "stills"]) == 2    # not lost, not doubled
+
+
+# ---- review fixes (Codex review of the keyframe stage) -----------------------------------------------------------------
+def test_an_odd_framing_gate_classes_value_does_not_raise():
+    for bad in (True, 3, "INSERT_OR_BODY_PART", None):
+        assert KD.is_detail_shot({"framing": "Close-up", "framing_gate": {"classes": bad}}) in (False, True)
+    assert KD.size_item({"framing": "Close-up", "framing_gate": {"classes": True}}, [_face(0.33)])["status"] == "PASS"
+
+
+def test_a_shot_level_time_of_day_is_read_like_the_continuity_one(tmp_path):
+    day = _frame(tmp_path / "d.png", "day")
+    shot = {"shot_id": "S1", "time_of_day": "night", "lighting_mood": "warm tungsten practicals"}
+    assert KD.planned_tod(shot) == "night"
+    item = KD.light_item(shot, day)
+    assert item["status"] == "FAIL" and item["origin"] == "MODEL" and item["drawn"] == "day"
+
+
+def test_the_correction_names_the_planned_framing_and_the_drawn_direction():
+    wide = KD.size_item({"framing": "Extreme Close-up"}, [_face(0.15)])        # an ECU drawn as a medium = wider
+    assert wide["direction"] == "wider" and wide["origin"] == "MODEL"
+    text = " ".join(KD.correction_text({"items": {"size_drift": wide}}))
+    assert "not a wider shot" in text and "Extreme Close-up" in text
+    tight = KD.size_item({"framing": "Wide Shot"}, [_face(0.50)])
+    assert "not a tighter shot" in " ".join(KD.correction_text({"items": {"size_drift": tight}}))
+
+
+def test_a_macro_framing_is_a_detail_shot_and_a_face_in_it_trips():
+    shot = {"framing": "Macro of the hands", "shot_id": "S1"}
+    assert KD.is_detail_shot(shot)
+    item = KD.size_item(shot, [_face(0.15)])
+    assert item and item["status"] == "FAIL" and item["origin"] == "MODEL"
+
+
+def test_the_flag_is_take_drift_gate_v1_and_the_summary_carries_the_origins():
+    assert KD.FLAG == "take_drift_gate_v1"
+    assert KD.enabled({"world_rules": {"take_drift_gate_v1": True}}) and not KD.enabled({"world_rules": {"kf_drift_gate_v1": True}})
+    assert KD.summary([])["origins"] == {"KF_SIZE_DRIFT": "MODEL", "KF_LIGHT_DRIFT": "MODEL"}

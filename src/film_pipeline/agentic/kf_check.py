@@ -274,7 +274,7 @@ def correction_for(result: dict[str, Any], chars: list[dict[str, Any]]) -> str:
                 if left and right:
                     add(f"Strict placement: {_display_name(by_id, str(left))} stands on the left side of the frame "
                         f"and {_display_name(by_id, str(right))} on the right side of the frame.")
-    for text in kf_drift.correction_text(result):   # KF_SIZE_DRIFT / KF_LIGHT_DRIFT exist only under kf_drift_gate_v1
+    for text in kf_drift.correction_text(result):   # KF_SIZE_DRIFT / KF_LIGHT_DRIFT exist only under take_drift_gate_v1
         add(text)
     return "Correction: " + " ".join(parts) if parts else ""
 
@@ -366,7 +366,7 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
     chars = [c for c in chars if isinstance(c, dict) and c.get("id")]
     shots = {str(s["shot_id"]): s for s in shots_list if isinstance(s, dict) and s.get("shot_id")}
     pack_v2 = ref_pack_enabled(bible)
-    drift_on = kf_drift.enabled(bible)   # world_rules.kf_drift_gate_v1: size + light drift FAIL the keyframe (default OFF)
+    drift_on = kf_drift.enabled(bible)   # world_rules.take_drift_gate_v1: size + light drift FAIL the keyframe (default OFF)
     refs = reference_embeddings(muse_film, chars, ref_pack_v2=True) if pack_v2 else reference_embeddings(muse_film, chars)
     if not refs:
         return _not_run(items, "NO_REFERENCES")

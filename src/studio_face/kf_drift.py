@@ -1,4 +1,4 @@
-"""Keyframe drift gate (``world_rules.kf_drift_gate_v1``, JSON ``true`` only, default OFF).
+"""Keyframe drift gate (``world_rules.take_drift_gate_v1``, JSON ``true`` only, default OFF).
 
 farmer25_s2 S510: a planned night extreme close-up of hands was drawn as a daytime medium and the self-review
 approved it. The keyframe check (``film_pipeline.agentic.kf_check``) now also judges two cheap, model-free facts of
@@ -7,7 +7,7 @@ path (``resend`` / autopilot ``_retry_or_cap``, same attempt cap) already handle
 
 * ``KF_SIZE_DRIFT``  - the largest clear face is ``KF_SIZE_DRIFT_STEPS`` (2) or more rungs of the EWS..ECU ladder away
   from the planned framing. Same ladder, centres and log interpolation as ``muse_studio.core.blocking.size_drift``
-  (copied here because this neutral package may not import ``muse_studio``; ``test_kf_drift_gate_v1`` pins the parity).
+  (copied here because this neutral package may not import ``muse_studio``; ``test_take_drift_gate_v1`` pins the parity).
   A shot planned as an insert / hands-only frame has no face to size: a clear face (>= ``INSERT_FACE_MIN_HR`` of the
   frame height) in it is the drift (a person framed at medium instead of the detail).
 * ``KF_LIGHT_DRIFT`` - the shot plans night (or day) and the frame is clearly daylit (or clearly dark). Features are the
@@ -29,11 +29,14 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-FLAG = "kf_drift_gate_v1"
-VERSION = "kf_drift_gate/1"
+FLAG = "take_drift_gate_v1"   # one flag for the keyframe check (this module) and the take check (take_drift)
+VERSION = "take_drift_gate/1"
 SIZE_CODE = "KF_SIZE_DRIFT"
 LIGHT_CODE = "KF_LIGHT_DRIFT"
 CODES = (SIZE_CODE, LIGHT_CODE)
+ORIGIN_MODEL = "MODEL"         # the generator broke the instruction
+ORIGIN_PIPELINE = "PIPELINE"   # our prompt / gate / trim caused or passed it
+ORIGINS = {SIZE_CODE: ORIGIN_MODEL, LIGHT_CODE: ORIGIN_MODEL}   # a keyframe off the plan is the still model's miss
 
 # ---- size -------------------------------------------------------------------------------------------------------------
 SIZE_LADDER = ("EWS", "WS", "MWS", "MS", "MCU", "CU", "ECU")
@@ -60,7 +63,7 @@ _SCENE_RE = re.compile(r"_(NIGHT|MIDNIGHT|MORNING|DAY|NOON|AFTERNOON)(?:_|$)")
 
 
 def enabled(bible: Any) -> bool:
-    """True only for the JSON boolean ``true`` at ``world_rules.kf_drift_gate_v1``."""
+    """True only for the JSON boolean ``true`` at ``world_rules.take_drift_gate_v1``."""
     rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
     return isinstance(rules, Mapping) and rules.get(FLAG) is True
 
@@ -133,7 +136,8 @@ def is_detail_shot(shot: Mapping[str, Any]) -> bool:
     stg = shot.get("staging") if isinstance(shot.get("staging"), Mapping) else {}
     return (str(shot.get("shot_role") or "").lower() == "insert" or "insert" in str(shot.get("framing") or "").lower()
             or shot.get("cutaway_type") == "prop_insert" or stg.get("kind") == "state_insert"
-            or blk.get("tier") == "insert" or "INSERT_OR_BODY_PART" in (gate.get("classes") or []))
+            or "macro" in str(shot.get("framing") or "").lower() or blk.get("tier") == "insert"
+            or "INSERT_OR_BODY_PART" in (c if isinstance(c := gate.get("classes"), (list, tuple, set)) else ()))
 
 
 def size_item(shot: Mapping[str, Any], people: Sequence[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -155,7 +159,7 @@ def size_item(shot: Mapping[str, Any], people: Sequence[Mapping[str, Any]]) -> O
     row = {"planned": str(framing or ""), "planned_class": size_class(framing), "measured_class": rung,
            "face_hr": round(hr, 3), "steps": round(d, 2), "direction": "tighter" if d > 0 else "wider"}
     if (d <= -KF_SIZE_DRIFT_STEPS) if detail else (abs(d) >= KF_SIZE_DRIFT_STEPS):
-        return {"status": "FAIL", "reasons": [SIZE_CODE], **row}
+        return {"status": "FAIL", "reasons": [SIZE_CODE], "origin": ORIGINS[SIZE_CODE], **row}
     return {"status": "PASS", "reasons": [], **row}
 
 
@@ -164,7 +168,7 @@ def planned_tod(shot: Mapping[str, Any]) -> Optional[str]:
     """``"night"`` / ``"day"`` the shot plans, else None (dusk, evening, dawn, unknown or contradictory = not judged).
     Order: ``continuity.time_of_day`` (the take-chaining scene fact), ``lighting_mood`` words, the blocking scene id."""
     cont = shot.get("continuity") if isinstance(shot.get("continuity"), Mapping) else {}
-    tod = str(cont.get("time_of_day") or "").strip().lower()
+    tod = str(cont.get("time_of_day") or shot.get("time_of_day") or "").strip().lower()
     if tod in _NIGHT_TOD:
         return "night"
     if tod in _DAY_TOD:
@@ -221,7 +225,7 @@ def light_item(shot: Mapping[str, Any], image: Path) -> Optional[Dict[str, Any]]
     v = light_verdict(planned, st)
     row = {"planned": planned, **st}
     if v in ("daylit", "dark"):
-        return {"status": "FAIL", "reasons": [LIGHT_CODE], "drawn": "day" if v == "daylit" else "night", **row}
+        return {"status": "FAIL", "reasons": [LIGHT_CODE], "origin": ORIGINS[LIGHT_CODE], "drawn": "day" if v == "daylit" else "night", **row}
     return {"status": "PASS", "reasons": [], **row}
 
 
@@ -254,7 +258,7 @@ def correction_text(result: Mapping[str, Any]) -> List[str]:
     if SIZE_CODE in (size.get("reasons") or []):
         planned = size.get("planned") or "the planned framing"
         parts.append(f"Frame exactly as planned: {planned}. The subject must fill the frame the way a {planned} does, "
-                     f"not a {'tighter' if size.get('direction') == 'wider' else 'wider'} shot.")
+                     f"not a {size.get('direction') or 'different'} shot.")
     light = items.get("light") or {}
     if LIGHT_CODE in (light.get("reasons") or []):
         if light.get("planned") == "night":
@@ -270,4 +274,4 @@ def summary(results: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     """The ``drift_gate`` block of ``kf_check.json``: which shots tripped which code."""
     size = sorted({str(r.get("shot_id")) for r in results if SIZE_CODE in (r.get("reasons") or [])})
     light = sorted({str(r.get("shot_id")) for r in results if LIGHT_CODE in (r.get("reasons") or [])})
-    return {"flag": FLAG, "version": VERSION, "size_drift": size, "light_drift": light}
+    return {"flag": FLAG, "version": VERSION, "size_drift": size, "light_drift": light, "origins": dict(ORIGINS)}

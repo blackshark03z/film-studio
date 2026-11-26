@@ -1274,6 +1274,13 @@ def _face_gate_inputs(pdir: Path) -> Tuple[Optional[str], List[Dict[str, Any]], 
     return lead, chars, None
 
 
+def _take_drift_key(bible: Any) -> Optional[str]:
+    """The per-shot spec value of ``take_drift_gate`` (the analysis version, so it is part of the QC cache key) when
+    ``world_rules.take_drift_gate_v1`` is JSON ``true``, else None (flag OFF: the shot record is left untouched)."""
+    from studio_face import kf_drift, take_drift
+    return take_drift.ANALYSIS_VERSION if kf_drift.enabled(bible) else None
+
+
 def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]], lead: Optional[str],
                     setup_error: Optional[str] = None,
                     lead_counts: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
@@ -1379,6 +1386,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
             qc_shot = _with_face_gate(resolved_shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts)
             if sid in turn_tails:   # part of the QC cache key, so switching the flag re-evaluates the take
                 qc_shot = {**qc_shot, "reaction_tail_s": FilmQCEngine.REACTION_TAIL_S}
+            if (drift_key := _take_drift_key(bible)):   # take_drift_gate_v1: kept window vs keyframe / plan (default OFF)
+                qc_shot = {**qc_shot, "take_drift_gate": drift_key}
             shots_with_cands.append((qc_shot, eligible, strip_p, min_dur, render_fp))
 
     # Incremental audit: a candidate's `evaluate_generated_clip` result is reused from the cache while its key (engine
