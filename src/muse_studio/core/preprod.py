@@ -151,17 +151,43 @@ def _cue_lines_dedup(cues: List[Any]) -> List[Tuple[Any, str]]:
     return out
 
 
+OVERLAP_SPLIT_MIN_S = 0.5  # a cue that starts this long before the previous one ends is on screen with it
+_DANGLING_WORDS = frozenset("a an the to of in on at for with from and or but that his her their my your our".split())
+
+
+def _overlap_starts_new_speaker(prev_text: str, next_text: str, overlap_s: float) -> bool:
+    """True when a cue overlapping the previous one in time reads as another voice, not a rolling continuation.
+
+    A rolling caption continues the previous cue (lower-case start, a proper noun, or the previous cue already
+    ended a sentence). A cue that opens with a sentence-starter word ("I'll", "He", "The") while the overlapped cue
+    stops mid-sentence is a second line spoken at the same time, so the two must not be merged into one sentence.
+    """
+    if overlap_s < OVERLAP_SPLIT_MIN_S:
+        return False
+    prev_words = (prev_text or "").split()
+    next_words = [t for t in _TOKEN_RE.findall(next_text or "") if t != ">>" and not _TAG_RE.fullmatch(t)]
+    if not prev_words or not next_words:
+        return False
+    if _is_sentence_end(prev_words[-1]) or prev_words[-1].lower() in _DANGLING_WORDS:
+        return False
+    first = next_words[0].lstrip("\"'\u201c\u2018(").replace("\u2019", "'")
+    return first in _NAME_STOP and first not in ("Mr.", "Mrs.", "Ms.", "Dr.")
+
+
 def segment_srt(srt_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Split an SRT into sentence segments; `>>` starts a new speaker turn, `[tag]` becomes a sound segment.
 
     Returns (segments, dropped_cta_texts). Times are interpolated per word inside each cue; an overlapping
-    YouTube cue ends where the next cue starts.
+    YouTube cue ends where the next cue starts. A cue that overlaps an unfinished previous cue and starts a new
+    sentence is a second speaker: it starts its own turn and the segment carries `overlap_split` (D7).
     """
     cues = parse_srt(Path(srt_path))
     entries = _cue_lines_dedup(cues)
     words: List[Dict[str, Any]] = []  # {"w", "t0", "t1", "cue", "turn"} or {"tag", ...}
     for i, (cue, text) in enumerate(entries):
         start, end = float(cue.start_s), float(cue.end_s)
+        overlap_split = bool(i and _overlap_starts_new_speaker(
+            entries[i - 1][1], text, float(entries[i - 1][0].end_s) - start))
         if i + 1 < len(entries):
             nxt = float(entries[i + 1][0].start_s)
             if start < nxt < end:
@@ -171,6 +197,7 @@ def segment_srt(srt_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
         step = (end - start) / max(1, len(spoken))
         k = 0
         turn = False
+        first_spoken = True
         for tok in tokens:
             if tok == ">>":
                 turn = True
@@ -179,7 +206,12 @@ def segment_srt(srt_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
             if _TAG_RE.fullmatch(tok):
                 words.append({"tag": tok.strip("[]").strip(), "t0": round(t0, 2), "t1": round(t0, 2), "cue": cue.index})
                 continue
-            words.append({"w": tok, "t0": round(t0, 2), "t1": round(t0 + step, 2), "cue": cue.index, "turn": turn})
+            word = {"w": tok, "t0": round(t0, 2), "t1": round(t0 + step, 2), "cue": cue.index, "turn": turn}
+            if overlap_split and first_spoken:
+                word["turn"] = True
+                word["overlap"] = True
+            first_spoken = False
+            words.append(word)
             turn = False
             k += 1
 
@@ -191,14 +223,17 @@ def segment_srt(srt_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
         nonlocal buf, pending_turn
         if not buf:
             return
-        segments.append({
+        seg = {
             "kind": "text",
             "text": " ".join(w["w"] for w in buf),
             "start_s": buf[0]["t0"],
             "end_s": buf[-1]["t1"],
             "turn_start": pending_turn,
             "cues": sorted({w["cue"] for w in buf}),
-        })
+        }
+        if buf[0].get("overlap"):
+            seg["overlap_split"] = True
+        segments.append(seg)
         buf = []
         pending_turn = False
 
@@ -464,6 +499,9 @@ Rules
 - Props: only story-critical objects that recur or must be seen. `keywords`: lowercase words exactly as they
   appear in the source text. No state here; the chunk passes track states.
 - `must_show`: 3-10 items the audience must see (plants and payoffs), each `{"what": ..., "chapter_id": ...}`.
+  Word each as the picture: the visible thing and its action or state (what a beat's `action_summary` /
+  `opening_state` will show). A fact that is only told by narration or dialogue is not shown by that text: write
+  what the camera sees of it (the notice on the bench, the phone screen), not the sentence that says it.
 - `treatment`: theme (one line), value_at_stake, emotional_curve `[{"chapter_id", "note"}]`, motifs
   `[{"motif", "plant", "payoff"}]`, restraint_rules (list of short rules).
 - `world_rules`: visual_style (one line, photoreal film look), audio_policy (native clip audio; what carries
@@ -490,7 +528,12 @@ Rules (read all before writing)
    released to fall, a door/drawer stopping part way, a body squeezing through a gap. Prefer faces, looks,
    small gestures with empty hands, one body movement.
 7. `opening_state`: the first frame: who stands where (screen-left/right), posture, where the eyes look,
-   hands empty and away from props, mouth closed.
+   hands empty and away from props, mouth closed. Name only characters listed in `characters_present`: a listener who
+   is off frame is written as "the listener" (or "someone off-screen"), never by name, in `opening_state` and
+   `action_summary`. Every side you write (`opening_state`, `action_summary`, `gaze`) keeps the bible `axis_gaze` and
+   the AXIS block below: a character whose `axis_gaze` is looking screen-left looks and faces screen-left in every
+   beat, also in the reverse shot. A bible `must_show` of this chapter is shown by the beat that carries it: reuse its
+   key nouns and verbs in that beat's `action_summary` or `opening_state` (narration and dialogue do not count).
 8. Interaction contract on every dialogue beat: `addressee` (a CHAR id, or "CROWD", "OFFSCREEN:<who>",
    "PHONE:<who>", "VO", "SELF"); `listener_anchor` VISIBLE (listener in frame) | OTS_FOREGROUND (listener's
    shoulder in the foreground) | OFF_FRAME (listener just outside the frame) | NONE; `listener_side`
@@ -528,6 +571,23 @@ def _project_flags(project_dir: Path) -> Dict[str, bool]:
     except (OSError, ValueError):
         return {"persona": False, "addressee": False}
     return {"persona": persona_mod.enabled(old), "addressee": addr_mod.enabled(old)}
+
+
+_SEED_CONTENT_KEYS = ("characters", "locations", "props_ledger", "must_show", "chapters", "treatment")
+
+
+def _seed_world_rules(project_dir: Path) -> Optional[Dict[str, Any]]:
+    """world_rules of a flags-only seed story_bible.json (a new project's flags, D2/D3), else None. A bible that holds
+    any story content (characters, locations, props, must_show, ...) is an authored one, never a seed."""
+    try:
+        old = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(old, dict) or not isinstance(old.get("world_rules"), dict):
+        return None
+    if any(old.get(k) for k in _SEED_CONTENT_KEYS):
+        return None
+    return dict(old["world_rules"])
 
 
 def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
@@ -685,6 +745,7 @@ def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] 
         "segments_text": sum(1 for s in segments if s["kind"] == "text"),
         "words_total": sum(_words(s["text"]) for s in segments if s["kind"] == "text"),
         "dropped_cta": dropped,
+        "overlap_splits": [s["id"] for s in segments if s.get("overlap_split")],
         "bible": {"task": str(bible_task), "answer": str(bible_answer)},
         "condensed": False,
         "chunks": chunks,
@@ -1396,15 +1457,32 @@ def _scene_continues(prev: Dict[str, Any], cur: Dict[str, Any], seg_by_id: Dict[
     return not any(_opens_with_time_cue(t) for t in [cur.get("action_summary"), cur.get("opening_state"), *narration])
 
 
-def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[str, Any]]
+def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[str, Any]],
+                  flag_overrides: Optional[Dict[str, Optional[bool]]] = None
                   ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
-    """Answers -> (story_bible, beats, merge_stats). Pure function of the answer files."""
+    """Answers -> (story_bible, beats, merge_stats). Pure function of the answer files (and a flags-only seed bible).
+    `flag_overrides`: world_rules keys set from the CLI (None = not given)."""
     seg_by_id = {s["id"]: s for s in segments}
     bible_ans, _ = _bible_answer(project_dir, man)
     bible = build_story_bible(bible_ans, man["source_path"])
     bible["world_rules"][ScreenplayCompiler.REQUEST_10S_KEY] = ScreenplayCompiler.request_10s_for_project(project_dir)
     bible["world_rules"][ScreenplayCompiler.DIRECTOR_PASS_KEY] = ScreenplayCompiler.director_pass_for_project(project_dir)
     beat_merge.carry_flag(project_dir, bible)
+    seed_rules = _seed_world_rules(project_dir)
+    if seed_rules is not None:  # D2: every flag of a flags-only seed wins; remembered for the next finish
+        for k in (ScreenplayCompiler.REQUEST_10S_KEY, ScreenplayCompiler.DIRECTOR_PASS_KEY):
+            if k in seed_rules:
+                seed_rules[k] = bool(seed_rules[k])
+        man["seed_world_rules"] = seed_rules
+        bible["world_rules"].update(seed_rules)
+    elif man.get("seed_world_rules"):  # a re-finish: the seed's keys stay as the current bible has them
+        current = dict(man["seed_world_rules"])
+        if (Path(project_dir) / "story_bible.json").is_file():
+            current = _read_json(Path(project_dir) / "story_bible.json").get("world_rules") or {}
+        bible["world_rules"].update({k: current[k] for k in man["seed_world_rules"] if k in current})
+    for k, v in (flag_overrides or {}).items():
+        if v is not None:
+            bible["world_rules"][k] = bool(v)
     char ={c["id"]: c for c in bible["characters"]}
     addr_on = addr_mod.enabled(bible)
     stats: Dict[str, Any] = {"defaults": {}, "dialogue_splits": 0, "gaze_dropped": [], "staging_dropped": []}
@@ -1767,7 +1845,7 @@ def rate_shot(shot: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Any]:
     takes = TAKES_BY_LEVEL[level]
     if shot.get("dialogue") and level != "RED":
         takes = max(2, takes)
-    return {"level": level, "reasons": reasons, "takes": takes, "rated_by": "preprod-rules/1"}
+    return {"level": level, "reasons": reasons, "takes": takes, "rated_by": RULES_RATER}
 
 
 def rating_level(raw: Any) -> str:
@@ -1778,6 +1856,46 @@ def rating_level(raw: Any) -> str:
 
 def rate_manifest(manifest: Dict[str, Any], bible: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return {s["shot_id"]: rate_shot(s, bible) for s in manifest.get("shots", [])}
+
+
+RULES_RATER = "preprod-rules/1"
+_RATED_FIELDS = ("action_summary", "opening_state", "framing", "staging", "characters_present", "dialogue")
+
+
+def keep_ratings(project_dir: Path, manifest: Dict[str, Any], bible: Dict[str, Any]) -> bool:
+    """D1: a plain re-compile must not drop the generability ratings `preprod finish` wrote (every shot then reads
+    RATING_MISSING). When the manifest about to be replaced was rated by the preprod rules, each shot of the new one is
+    rated again by the same rules, never below the rating its beat carries. A rating someone else set is kept only while
+    the fields it rated are unchanged. A never-rated project is left exactly as compiled. True = ratings written."""
+    try:
+        old = json.loads((Path(project_dir) / "shots_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    old_shots = {s.get("shot_id"): s for s in (old.get("shots") or []) if isinstance(s, dict)}
+
+    def by_rules(r: Any) -> bool:
+        return isinstance(r, dict) and r.get("rated_by") == RULES_RATER and bool(rating_level(r))
+
+    if not any(by_rules(s.get("generability")) for s in old_shots.values()):
+        return False
+    ratings: Dict[str, Dict[str, Any]] = {}
+    for s in manifest.get("shots") or []:
+        before = old_shots.get(s["shot_id"]) or {}
+        prev, beat = before.get("generability"), s.get("generability")
+        foreign = (isinstance(prev, dict) and bool(rating_level(prev)) and not by_rules(prev)
+                   and not str(prev.get("source") or "").startswith("beat"))
+        if foreign and all(before.get(k) == s.get(k) for k in _RATED_FIELDS):
+            r = prev
+        else:
+            r = rate_shot(s, bible)
+            level = rating_level(beat)
+            if level and LEVEL_RANK[level] > LEVEL_RANK[r["level"]]:
+                why = {"level": level, "phase": "beat", "family": "rating carried by the beat",
+                       "evidence": str(beat.get("reason") or "")[:160]}
+                r = {**r, "level": level, "takes": TAKES_BY_LEVEL[level], "reasons": [*r["reasons"], why]}
+        ratings[s["shot_id"]] = s["generability"] = r
+    manifest["generability_summary"] = _count_levels(ratings)
+    return True
 
 
 def _source_beat_id(shot: Dict[str, Any]) -> str:
@@ -1884,6 +2002,8 @@ def _guard_overwrite(project_dir: Path, name: str, man: Dict[str, Any], force: b
     path = project_dir / name
     if not path.is_file() or force:
         return
+    if name == "story_bible.json" and _seed_world_rules(project_dir) is not None:
+        return   # D3: a flags-only seed holds nothing authored to lose
     written = (man.get("written") or {}).get(name)
     if written and written == _sha256(path):
         return
@@ -1907,10 +2027,28 @@ def _write_review_md(path: Path, manifest: Dict[str, Any], ratings: Dict[str, Di
     path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
+_SCORE_WORD_RE = re.compile(r"\b(?:score|music|soundtrack|underscore)\b", re.I)
+
+
+def score_line(audio_policy: Any) -> str:
+    """Treatment 'Score' line derived from `world_rules.audio_policy` (D9): native-audio only means no score."""
+    pol = str(audio_policy or "").strip()
+    if not pol:
+        return ""
+    from .master_assembler import MasterAssembler  # the wording the mix itself reads as "no music"
+    if MasterAssembler._NO_MUSIC_RE.search(pol) or (re.search(r"\bnative\b", pol, re.I) and not _SCORE_WORD_RE.search(pol)):
+        return "Score: none. Native clip audio only (audio_policy); ambience and foley carry the room."
+    return f"Score: as the audio policy states: {pol}"
+
+
 def _write_treatment(path: Path, bible_ans: Dict[str, Any]) -> None:
     t = bible_ans.get("treatment") or {}
     if not t:
         return
+    sound = score_line((bible_ans.get("world_rules") or {}).get("audio_policy"))
+    if sound.startswith("Score: none") and t.get("restraint_rules"):
+        # a rule that talks about a score contradicts a native-audio-only policy: keep the policy, drop the rule
+        t = {**t, "restraint_rules": [r for r in t["restraint_rules"] if not _SCORE_WORD_RE.search(str(r))]}
     lines = [f"# Treatment — {bible_ans.get('project_title', '')}", "",
              f"**Theme:** {t.get('theme', '')}", "", f"**Value at stake:** {t.get('value_at_stake', '')}", ""]
     if t.get("emotional_curve"):
@@ -1921,6 +2059,10 @@ def _write_treatment(path: Path, bible_ans: Dict[str, Any]) -> None:
                                  if isinstance(x, dict) else f"- {x}" for x in t["motifs"]], ""]
     if t.get("restraint_rules"):
         lines += ["## Restraint rules", *[f"- {x}" for x in t["restraint_rules"]], ""]
+    if sound:
+        lines += ["## Sound", f"- {sound}", ""]
+    if t.get("climax_beats"):
+        lines += ["## Climax beats", f"- {', '.join(str(x) for x in t['climax_beats'])}", ""]
     lines += ["```json", json.dumps(t, indent=2, ensure_ascii=False), "```"]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1935,7 +2077,8 @@ def _warning_codes(warnings: List[str]) -> Dict[str, int]:
 
 
 def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutaways: bool = False,
-           force: bool = False, max_restage_rounds: int = 2) -> Tuple[int, Dict[str, Any]]:
+           force: bool = False, max_restage_rounds: int = 2,
+           flag_overrides: Optional[Dict[str, Optional[bool]]] = None) -> Tuple[int, Dict[str, Any]]:
     """Machine step 2. Returns (exit_code, report). Exit: 0 ok, 2 missing answers, 3 rejected answers,
     4 coverage hole, 5 compile/bible error."""
     t_all = time.perf_counter()
@@ -1974,7 +2117,7 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
     phases["agents_total_est"] = round(max(0.0, max(mtimes) - man["prepared_epoch"]), 1)
 
     t = time.perf_counter()
-    bible, beats, mstats = merge_answers(project_dir, man, segments)
+    bible, beats, mstats = merge_answers(project_dir, man, segments, flag_overrides)
     phases["merge"] = round(time.perf_counter() - t, 3)
     report["merge"] = mstats
 
@@ -2087,8 +2230,9 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         return m
 
     write_inputs()
+    (preprod_dir(project_dir) / "review" / "applied_patches.json").unlink(missing_ok=True)  # D8: beats are fresh again
     bible_ans, _ = _load_answer(Path(man["bible"]["answer"]))
-    _write_treatment(project_dir / "treatment.md", bible_ans)
+    _write_treatment(project_dir / "treatment.md", {**bible_ans, "world_rules": bible["world_rules"]})
     t = time.perf_counter()
     try:
         manifest = compile_once()
