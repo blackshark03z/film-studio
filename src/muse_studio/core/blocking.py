@@ -153,6 +153,12 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
     leaving: List[str] = []
     loc: Mapping[str, Any] = {}
     last_exit: Dict[str, tuple] = {}   # id -> (side, place) of the last exit, film-wide
+    casts: List[List[str]] = []   # who each beat brings on: its own cast, enters, and at a scene opening the authored cast
+    for i, (b, key) in enumerate(zip(beats, keys)):
+        bk = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
+        sb = authored.get(key) if (i == 0 or key != keys[i - 1]) else None
+        opening = (sb.get("present") or []) if isinstance(sb, Mapping) else []
+        casts.append([str(c) for c in [*opening, *(b.get("characters_present") or []), *(bk.get("enters") or [])]])
     for i, (b, key) in enumerate(zip(beats, keys)):
         if key != scene:
             scene, present, marks, derived, leaving = key, [], {}, {}, []
@@ -171,22 +177,24 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
                 present.remove(cid)
         leaving = []
         bk = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
-        arrivals = [str(c) for c in (b.get("characters_present") or [])] + [str(c) for c in bk.get("enters") or []]
         explicit = {str(c) for c in bk.get("enters") or []}
         enter_side: Dict[str, str] = {}
-        for cid in arrivals:
-            if cid and cid not in present:
+        for cid in casts[i]:
+            if not cid:
+                continue
+            fresh = cid not in present
+            if fresh:
                 present.append(cid)
-                if cid in last_exit:
-                    side, there = last_exit.pop(cid)
-                    here = _beat_loc(b)
-                    if there and here and there != here:
-                        gs = _graph_side(graph, there, here)
-                        enter_side[cid] = (opposite_side(gs) if gs else opposite_side(side))
-                    elif cid in explicit:
-                        enter_side[cid] = side
+            if cid in last_exit:   # the first appearance after an exit uses it up, however the person is listed
+                side, there = last_exit.pop(cid)
+                here = _beat_loc(b)
+                if there and here and there != here:
+                    gs = _graph_side(graph, there, here)
+                    enter_side[cid] = (opposite_side(gs) if gs else opposite_side(side))
                 elif cid in explicit:
-                    enter_side[cid] = ""   # filled from the mark below
+                    enter_side[cid] = side
+            elif fresh and cid in explicit:
+                enter_side[cid] = ""   # filled from the mark below
         new = [c for c in present if c not in marks]
         for cid in [c for c in new if gaze_side(chars.get(c))] + [c for c in new if not gaze_side(chars.get(c))]:
             if cid not in marks:
@@ -214,9 +222,10 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
             derived[cid] = False
         leaving = [str(c) for c in bk.get("exits") or []]
         exit_side: Dict[str, str] = {}
-        nxt = _beat_loc(beats[i + 1]) if i + 1 < len(beats) else ""
         for cid in leaving:
             if cid in present:
+                # where this person is seen next (not where the film cuts to next)
+                nxt = next((_beat_loc(beats[j]) for j in range(i + 1, len(beats)) if cid in casts[j]), "")
                 side = _graph_side(graph, _beat_loc(b), nxt) or marks.get(cid, {}).get("side")
                 if side:
                     exit_side[cid] = side
@@ -350,12 +359,17 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
     off = [c for c in present if c not in in_frame]
     cast_clause: Optional[str] = None
     moves = dict(state.get("moves") or {})
+    walkers = {c for k in ("exit_side", "enter_side") for c in (state.get(k) or {}) if c in in_frame}   # WP-K
     if t == "wide" and len(in_frame) >= 2:
         parts = [f"{short_look(char_map.get(c))} " + (
                      f"starts {position_text(marks[c])} and moves to end {position_text(moves[c])}" if c in moves
                      else position_text(marks[c]))
                  for c in in_frame if c in marks]
-        if any(c in moves for c in in_frame):   # a movement beat: only the movers leave their mark
+        if walkers:   # someone walks in or out: the lock covers only the others
+            lock = ("Everyone else stays on their mark and in frame; nobody else enters."
+                    if any(c not in walkers and c not in moves for c in in_frame) else "Nobody else enters.")
+            cast_clause = "Blocking: " + "; ".join(parts) + f". {lock}"
+        elif any(c in moves for c in in_frame):   # a movement beat: only the movers leave their mark
             cast_clause = ("Blocking: " + "; ".join(parts) + ". Everyone else stays on their mark; all of them stay "
                            "in frame; nobody else enters.")
         else:
@@ -367,9 +381,11 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
             f"{short_look(char_map.get(c))} " + (
                 (f"moves to {moves[c]['at']}" if moves[c].get("at") else "moves to their new mark") if c in moves
                 else "stays on their mark" + (f" by {marks[c]['at']}" if marks.get(c, {}).get("at") else ""))
-            for c in in_frame)
+            for c in in_frame if c not in walkers)
         away = "; ".join(f"{short_look(char_map.get(c))} {position_text(marks[c])}" for c in off if c in marks)
-        cast_clause = (f"Blocking: {here}. The others in the scene stay off-frame on their marks ({away}); nobody "
+        lead = f"{here}. " if here else ""
+        nobody = "nobody else" if walkers else "nobody"
+        cast_clause = (f"Blocking: {lead}The others in the scene stay off-frame on their marks ({away}); {nobody} "
                        "walks into frame.")
     # tight / ots / insert / nobody else present: the legacy clause stands (solo lock only where it is true)
 

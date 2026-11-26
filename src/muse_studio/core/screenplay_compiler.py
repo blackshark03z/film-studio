@@ -416,6 +416,8 @@ class ScreenplayCompiler:
         )
 
     SOLO_CAST_CLAUSE = "Only this character in frame, same cast and wardrobe as the reference."
+    # blocking_v1 (WP-K): replaces a hold-your-position lock when someone in frame walks in or out
+    WALK_CAST_CLAUSE = "Anyone not named in the screen direction stays on their screen side."
 
     # WP-O (blocking_v1 only) ----------------------------------------------------------------------------------
     PROP_AT_REST_RE = re.compile(r"\bno hands?\b", re.I)
@@ -1165,6 +1167,8 @@ class ScreenplayCompiler:
                 )
                 if blk and blk["cast_clause"]:
                     cast_clause = blk["cast_clause"]
+                elif blk and is_multi and (blk.get("exit_side") or blk.get("enter_side")):
+                    cast_clause = cls.WALK_CAST_CLAUSE
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
                     cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map, spoken=True,
                                                        action_text=f"{action_safe} {opening_state}")
@@ -1194,6 +1198,26 @@ class ScreenplayCompiler:
                     )
                 )
                 subtext_clause = f"; emotional subtext: {subtext_note}" if subtext_note else ""
+                speech_lead = f"Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim:"
+                tail_text = "Mouth closes cleanly and lingering gaze holds quiet emotional weight."
+                # blocking_v1 (WP-O): the speaker is not in the picture, so nothing asks for their lips or body
+                if blk and primary_cid and primary_cid not in (blk.get("in_frame") or []):
+                    pname = str((char_map.get(primary_cid) or {}).get("name") or "").strip() or str(primary_cid)
+                    pre_window = (
+                        f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouths closed, natural breath. "
+                        if pre_s else "[0-0.5s] Quiet moment before the line, mouths closed, natural breath. "
+                    )
+                    speech_lead = (f"In English ({voice_prof}{subtext_clause}), {pname}, off screen, says verbatim:")
+                    tail_text = "The voice stops cleanly and the moment holds quiet emotional weight."
+                    listener = ""
+                    if is_multi:
+                        oc = next((c for c in chars_present if c != primary_cid), None)
+                        if oc in (blk.get("in_frame") or []) and other_desc:
+                            listener = f"In frame: {other_desc.rstrip('.')}. "
+                    subject_block = f"{listener}{pname} speaks from off screen and is never shown."
+                    off_line = " No one in frame mouths the line."
+                else:
+                    off_line = ""
 
                 prompt = (
                     f"Image 1 is the exact first frame of the shot, {framing_p}, {locked_gaze}. "
@@ -1203,9 +1227,9 @@ class ScreenplayCompiler:
                     f"Setting ({loc_name}): {loc_desc}. {set_facts_str} "
                     f"{subject_block} {prop_notes} "
                     f"{pre_window}"
-                    f"[{speech_start:g}-{speech_end:g}s] Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim: \"{dialogue}\" "
+                    f"[{speech_start:g}-{speech_end:g}s] {speech_lead} \"{dialogue}\"{off_line} "
                     f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
-                    f"[{speech_end:g}-{shot_duration_s:g}s] Mouth closes cleanly and lingering gaze holds quiet emotional weight. "
+                    f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                     f"No further words from anyone after the line. "
                     f"Sound design: {ambient}, no background music. "
                     f"{cast_clause} "
@@ -1218,9 +1242,9 @@ class ScreenplayCompiler:
                         "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
                         "Timeline": (
                             f"{pre_window}"
-                            f"[{speech_start:g}-{speech_end:g}s] Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim: \"{dialogue}\" "
+                            f"[{speech_start:g}-{speech_end:g}s] {speech_lead} \"{dialogue}\"{off_line} "
                             f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
-                            f"[{speech_end:g}-{shot_duration_s:g}s] Mouth closes cleanly and lingering gaze holds quiet emotional weight. "
+                            f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                             f"No further words from anyone after the line."
                         ),
                         "Camera": (
@@ -1271,6 +1295,8 @@ class ScreenplayCompiler:
                 )
                 if blk and blk["cast_clause"]:
                     cast_clause = blk["cast_clause"]
+                elif blk and is_multi and (blk.get("exit_side") or blk.get("enter_side")):
+                    cast_clause = cls.WALK_CAST_CLAUSE
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
                     cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map,
                                                        action_text=f"{action_safe} {opening_state}")

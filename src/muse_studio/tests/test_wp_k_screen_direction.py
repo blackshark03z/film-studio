@@ -99,3 +99,46 @@ def test_beats_without_exits_or_entrances_are_unchanged():
     shots = _compile(base)
     assert all("exit_side" not in s["blocking"] and "enter_side" not in s["blocking"] for s in shots.values())
     assert all("Screen direction" not in s["compiled_prompt"] for s in shots.values())
+
+
+def test_an_intervening_scene_does_not_set_the_exit_direction():
+    bible = fx.bible(blocking=True, extra_rules={"location_graph_v1": True})
+    bible["location_graph"] = {"locations": {"LOC_YARD": {"world_pos": [0, 0]}, "LOC_WEST": {"world_pos": [-5, 0]},
+                                             "LOC_GYM": {"world_pos": [5, 0]}},
+                               "edges": [{"from": "LOC_YARD", "to": "LOC_GYM", "mode": "walk"}]}
+    from muse_studio.core import location_graph as lg
+    beats = [_beat("I1", "LOC_YARD", [B], exits=[B]), _beat("I2", "LOC_WEST", [A]), _beat("I3", "LOC_GYM", [B])]
+    st = blocking.resolve(bible, beats, lg.load(bible))
+    assert st[0]["exit_side"] == {B: "right"} and st[2]["enter_side"] == {B: "left"}
+
+
+def test_a_scene_authored_presence_consumes_the_exit():
+    for first_cast in ([B], [A]):   # listed on the beat, or only authored as present in the scene
+        bible = fx.bible(blocking=True)
+        bible["scene_blocking"] = {"P2": {"present": [B]}}
+        beats = [_beat("P1", "LOC_YARD", [B], exits=[B]), _beat("P2", "LOC_GYM", first_cast),
+                 _beat("P3", "LOC_BARN", [B])]
+        st = blocking.resolve(bible, beats)
+        assert st[1]["enter_side"] == {B: "right"}
+        assert "enter_side" not in st[2]
+
+
+def test_the_wide_lock_covers_only_the_people_who_do_not_walk():
+    shots = _compile([_beat("W1", "LOC_YARD", [A, B], "Bryce leaves.", "Wide Shot", exits=[B])])
+    p = shots["W1"]["compiled_prompt"]
+    assert "Every one of them stays" not in p
+    assert "Everyone else stays on their mark and in frame; nobody else enters." in p
+    assert "Bryce exits the frame toward screen-" in p
+    both = _compile([_beat("W2", "LOC_YARD", [A, B], "They leave.", "Wide Shot", exits=[A, B])])["W2"]
+    assert "stays on their mark" not in both["compiled_prompt"] and "Nobody else enters." in both["compiled_prompt"]
+
+
+def test_two_and_medium_locks_do_not_hold_a_walker():
+    two = _compile([_beat("T1", "LOC_YARD", [A, B], "Bryce leaves.", "Medium Two-Shot", exits=[B])])["T1"]
+    assert "Keep exact spatial positions" not in two["compiled_prompt"]
+    assert "Anyone not named in the screen direction stays on their screen side." in two["compiled_prompt"]
+    med = _compile([_beat("M1", "LOC_YARD", [A, B], "They wait.", "Wide Shot"),
+                    _beat("M2", "LOC_YARD", [B], "Bryce leaves.", exits=[B])])["M2"]
+    assert med["blocking"]["off_frame"] == [A]
+    clause = med["blocking"]["cast_clause"]
+    assert "stays on their mark" not in clause and "nobody else walks into frame." in clause

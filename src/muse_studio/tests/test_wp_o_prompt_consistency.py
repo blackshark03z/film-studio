@@ -288,3 +288,18 @@ def test_at_rest_still_keeps_the_authored_prop_and_takes_no_portrait(tmp_path):
                    cutaway_type="prop_insert")]
     kf = _kf(tmp_path, beats)["P9"]
     assert "hangs on its hook" in kf and "No hands" in kf
+
+
+def test_off_frame_speaker_gets_no_lip_sync_lines():
+    beats = [_beat("X1", [B, K], "Medium Two-Shot", A, "Wait.", "They look at the gate.")]
+    for style in ("default", "sixpart"):
+        bible = fx.bible(blocking=True)
+        s = ScreenplayCompiler.compile_shots(bible, copy.deepcopy(beats), strict_bible=False,
+                                             prompt_style=style)["shots"][0]
+        p = s["compiled_prompt"]
+        for bad in ("clear view of lips", "Speaking directly", "the character says", "Mouth closes cleanly",
+                    "Primary speaker", "Subject: "):
+            assert bad not in p, (style, bad)
+        assert 'Andre, off screen, says verbatim: "Wait."' in p
+        assert "Andre speaks from off screen and is never shown." in p
+        assert "No one in frame mouths the line." in p
