@@ -24,7 +24,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
-STORY_FACT_AUDIT_VERSION = "2026-11-26.5"
+STORY_FACT_AUDIT_VERSION = "2026-11-26.6"
 
 SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
 VO_MODES = {"HYBRID_VO"}
@@ -369,7 +369,48 @@ def protected_srt_paths(project: Path, srt_path: Path | None = None) -> list[Pat
     return found
 
 
-def audit_project(project: Path, srt_path: Path | None = None) -> dict[str, Any]:
+def _resolve_lock_cards(project: Path, master_path: Path | None = None) -> tuple[dict[str, str] | None, str | None]:
+    """Return ``(rendered_cards_or_None, lock_error_or_None)``.
+    When no master lock exists in the project and ``master_path`` is None, returns ``(None, None)`` (pre-assembly).
+    When a lock exists (or ``master_path`` was supplied) and is unreadable/invalid/ambiguous, returns ``({}, err)`` so
+    manifest cards are never falsely credited against an unverified master."""
+    if master_path is not None:
+        mp = Path(master_path)
+        lock_p = mp.parent / "master_lock.json"
+        if not lock_p.is_file():
+            return {}, f"FileNotFoundError: no master_lock.json next to {mp}"
+        locks = [lock_p]
+    else:
+        default_lock = project / "MASTER_OUTPUT" / "master_lock.json"
+        found = sorted(p for p in project.rglob("master_lock.json") if p.is_file()) if project.is_dir() else []
+        if not found:
+            return None, None
+        if len(found) == 1:
+            locks = found
+        elif default_lock in found and len(found) > 1:
+            rels = [str(p.relative_to(project)) for p in found]
+            return {}, f"AmbiguousMasterLock: multiple master_lock.json files in project ({rels}); pass --master"
+        else:
+            rels = [str(p.relative_to(project)) for p in found]
+            return {}, f"AmbiguousMasterLock: multiple master_lock.json files in project ({rels}); pass --master"
+
+    target_lock = locks[0]
+    try:
+        lock_doc = json.loads(target_lock.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {}, f"{type(exc).__name__}: unreadable {target_lock}: {exc}"[:200]
+    if not isinstance(lock_doc, dict) or not isinstance(lock_doc.get("super_log"), list):
+        return {}, f"ValueError: {target_lock} has no valid super_log list"
+    cards: dict[str, str] = {}
+    for x in lock_doc["super_log"]:
+        if isinstance(x, dict) and x.get("kind") == "card" and x.get("shot_id"):
+            if not isinstance(x.get("text"), str):
+                return {}, f"ValueError: {target_lock} card entry for {x.get('shot_id')} lacks rendered text"
+            cards[str(x["shot_id"])] = x["text"]
+    return cards, None
+
+
+def audit_project(project: Path, srt_path: Path | None = None, master_path: Path | None = None) -> dict[str, Any]:
     project = Path(project)
     manifest = json.loads((project / "shots_manifest.json").read_text(encoding="utf-8"))
     shots = [s for s in (manifest.get("shots") if isinstance(manifest, dict) else manifest) or [] if isinstance(s, dict)]
@@ -380,18 +421,7 @@ def audit_project(project: Path, srt_path: Path | None = None) -> dict[str, Any]
     ends = [float(s["source_end_s"]) for s in shots if isinstance(s.get("source_end_s"), (int, float))]
     excerpt_span = (min(starts), max(ends)) if (starts and ends and max(ends) > min(starts)) else None
     srt_path, use_span = resolve_source_srt(project, srt_path)
-    rendered_cards: dict[str, str] | None = None
-    lock_p = project / "MASTER_OUTPUT" / "master_lock.json"
-    if lock_p.is_file():
-        try:
-            lock_doc = json.loads(lock_p.read_text(encoding="utf-8"))
-            if isinstance(lock_doc, dict) and isinstance(lock_doc.get("super_log"), list):
-                rendered_cards = {}
-                for x in lock_doc["super_log"]:
-                    if isinstance(x, dict) and x.get("kind") == "card" and x.get("shot_id") and isinstance(x.get("text"), str):
-                        rendered_cards[str(x["shot_id"])] = x["text"]
-        except (OSError, ValueError):
-            rendered_cards = None
+    rendered_cards, lock_error = _resolve_lock_cards(project, master_path)
     trimmed_durs: dict[str, float] = {}
     qc_p = project / "qc_audit_report.json"
     if qc_p.is_file():
@@ -426,4 +456,6 @@ def audit_project(project: Path, srt_path: Path | None = None) -> dict[str, Any]
         res["source_span_s"] = [round(excerpt_span[0], 3), round(excerpt_span[1], 3)]
     if srt_error:
         res["srt_error"] = srt_error
+    if lock_error:
+        res["lock_error"] = lock_error
     return res

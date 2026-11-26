@@ -73,6 +73,9 @@ def test_kf_check_axis_plan_honours_blocking_marks_over_default_gaze():
      "I will pay him today, but I will not pay her tomorrow.", "NEGATION_MISMATCH"),
     ("No, I will go.", "No. I will go.", None),
     ("Not 20, but 50.", "Not twenty, but fifty.", None),
+    ("Two for one.", "Two for one. Two for one.", None),
+    ("One out of ten.", "One out of ten. One out of ten.", None),
+    ("Two for one.", "Two for one. Three for one.", "NUMBER_MISMATCH"),
 ])
 def test_meaning_guard_tens_swap_reordered_numbers_and_moved_negation(expected, heard, reason):
     res = FilmQCEngine.meaning_guard(expected, heard)
@@ -123,6 +126,18 @@ def test_story_fact_audit_honours_metrics_trim_window_and_locked_super_text(tmp_
     }), encoding="utf-8")
     rep2 = SFA.audit_project(proj)
     assert rep2["missing_high"] == 1
+    # Malformed lock at MASTER_OUTPUT -> lock_error set and card NOT credited
+    (proj / "MASTER_OUTPUT" / "master_lock.json").write_text("{bad json", encoding="utf-8")
+    rep3 = SFA.audit_project(proj)
+    assert rep3.get("lock_error") and rep3["missing_high"] == 1
+    # Custom exports/master_lock.json (MASTER_OUTPUT removed) -> discovered and enforced
+    (proj / "MASTER_OUTPUT" / "master_lock.json").unlink()
+    (proj / "exports").mkdir()
+    (proj / "exports" / "master_lock.json").write_text(json.dumps({
+        "super_log": [{"shot_id": "S1", "kind": "card", "text": "3 DAYS", "t0_s": 0.25, "t1_s": 2.0}]
+    }), encoding="utf-8")
+    rep4 = SFA.audit_project(proj)
+    assert rep4["missing_high"] == 1
 
 
 # 4. HIGH: _null_residual_db rejects a truncated master (duration mismatch > tolerance)

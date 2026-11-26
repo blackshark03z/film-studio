@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-26.5"
+QC_ENGINE_VERSION = "2026-11-26.6"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1491,14 +1491,14 @@ class FilmQCEngine:
         return out
 
     @classmethod
-    def _repeat_count(cls, expected: str, transcript: str) -> int:
-        """How many times the whole line was actually repeated back-to-back (k >= 2 only when k normalised chunks each
-        match the expected line and keep its negation count)."""
+    def _repeat_chunks(cls, expected: str, transcript: str) -> Optional[List[str]]:
+        """When ``transcript`` consists of ``k >= 2`` back-to-back near-copies of ``expected``, return the ``k``
+        normalised chunk strings; else ``None``."""
         ref_toks = cls._repeat_words(expected)
         hyp_toks = cls._repeat_words(transcript)
         n_ref, n_hyp = len(ref_toks), len(hyp_toks)
         if not n_ref or n_hyp < 2 * n_ref * 0.85:
-            return 1
+            return None
         ref_s = " ".join(ref_toks)
         ref_neg_n = len(cls._negation_tokens(expected))
         k_cand = max(2, round(n_hyp / n_ref))
@@ -1506,6 +1506,7 @@ class FilmQCEngine:
             if k < 2 or not (0.85 * k * n_ref <= n_hyp <= 1.2 * k * n_ref):
                 continue
             bounds = [round(idx * n_hyp / k) for idx in range(k + 1)]
+            chunks: List[str] = []
             ok_chunks = True
             for j in range(k):
                 if bounds[j + 1] <= bounds[j]:
@@ -1516,9 +1517,17 @@ class FilmQCEngine:
                         or len(cls._negation_tokens(chunk_s)) != ref_neg_n):
                     ok_chunks = False
                     break
+                chunks.append(chunk_s)
             if ok_chunks:
-                return k
-        return 1
+                return chunks
+        return None
+
+    @classmethod
+    def _repeat_count(cls, expected: str, transcript: str) -> int:
+        """How many times the whole line was actually repeated back-to-back (k >= 2 only when k normalised chunks each
+        match the expected line and keep its negation count)."""
+        chunks = cls._repeat_chunks(expected, transcript)
+        return len(chunks) if chunks is not None else 1
 
     # sentence-initial words that are not names even when a comma follows
     _VOCATIVE_NOT_NAMES = frozenset(
@@ -1551,14 +1560,21 @@ class FilmQCEngine:
 
     @classmethod
     def meaning_guard(cls, expected: str, transcript: str,
-                      required_names: Optional[List[str]] = None) -> Dict[str, Any]:
+                      required_names: Optional[List[str]] = None,
+                      *, _allow_repeat: bool = True) -> Dict[str, Any]:
         """Required-token check run before fuzzy matching: negation polarity, numbers and names of ``expected``
         must survive in ``transcript``. ``passed`` False with ``reasons`` (NEGATION_MISMATCH, NUMBER_MISMATCH,
         NAME_MISSING) means the line changed meaning, whatever its WER. "7" and "seven" are the same number."""
-        from collections import Counter
+        if _allow_repeat:
+            chunks = cls._repeat_chunks(expected, transcript)
+            if chunks is not None and all(
+                cls.meaning_guard(expected, ch, required_names=required_names, _allow_repeat=False)["passed"]
+                for ch in chunks
+            ):
+                return {"passed": True, "reasons": []}
         reasons: List[str] = []
         # a multiple of the counts is accepted only when the transcript is about that many copies of the whole line
-        reps = {1, cls._repeat_count(expected, transcript)}
+        reps = {1, cls._repeat_count(expected, transcript)} if _allow_repeat else {1}
         ref_neg, hyp_neg = cls._negation_tokens(expected), cls._negation_tokens(transcript)
         r_n, h_n = len(ref_neg), len(hyp_neg)
         if not any(h_n == r_n * k for k in reps):     # "not" -> "not not" in a line said once flips the meaning
