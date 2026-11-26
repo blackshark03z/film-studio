@@ -48,6 +48,8 @@ _CROSS_PACKAGE_TESTS = {
     "muse_studio/tests/test_round_b_halt_muse.py",
     # 2026-11-27: the registry's max_cast_in_frame field reaches the compiler's injected capability_lookup
     "muse_studio/tests/test_wp_o_prompt_consistency.py",
+    # 2026-11-27: presence_edge_v1 - the AFP kf_check / take_judge face gates accept the staged edge person
+    "muse_studio/tests/test_presence_edge_v1.py",
 }
 
 
