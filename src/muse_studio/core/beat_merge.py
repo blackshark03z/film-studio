@@ -71,11 +71,13 @@ def _nums(value: Any) -> List[int]:
 
 
 class _Ctx:
-    def __init__(self, bible: Dict[str, Any], frozen: Iterable[str], audio_mode: str, beats: List[Dict[str, Any]]):
+    def __init__(self, bible: Dict[str, Any], frozen: Iterable[str], audio_mode: str, beats: List[Dict[str, Any]],
+                 chunk_of: Optional[Dict[str, str]] = None):
         rules = bible.get("world_rules") or {}
         self.long_shots = bool(rules.get("long_shots"))
         self.audio_mode = audio_mode
         self.frozen = set(frozen or ())
+        self.chunk_of = dict(chunk_of or {})   # beat_id -> pre-production chunk: a merged beat never spans two chunks
         self.chars = {c["id"]: c for c in bible.get("characters") or [] if isinstance(c, dict) and c.get("id")}
         self.ledger = [p for p in bible.get("props_ledger") or [] if isinstance(p, dict)]
         self.carried = kf_staging.CarriedProps(self.ledger, beats)
@@ -135,6 +137,8 @@ class _Ctx:
         for key in ("scene_id", "location", "chapter_id"):
             if not _t(first.get(key)) or _t(first.get(key)) != _t(other.get(key)):
                 return f"different_{key}"
+        if self.chunk_of.get(first.get("beat_id")) != self.chunk_of.get(other.get("beat_id")):
+            return "different_chunk"
         for key in ("wardrobe_override", "prop_states", "prop_source_beat_id"):
             if (first.get(key) or None) != (other.get(key) or None):
                 return f"different_{key}"
@@ -295,6 +299,7 @@ def merge_beats(
     frozen_beat_ids: Iterable[str] = (),
     audio_mode: str = "native_drama",
     force: bool = False,
+    chunk_of: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Return (beats, report). The input is never mutated; with the gate off the beats come back unchanged."""
     report: Dict[str, Any] = {
@@ -305,7 +310,7 @@ def merge_beats(
     }
     if not report["enabled"]:
         return deepcopy(beats), report
-    ctx = _Ctx(bible, frozen_beat_ids, audio_mode, beats)
+    ctx = _Ctx(bible, frozen_beat_ids, audio_mode, beats, chunk_of)
     refusals: Counter = Counter()
     out: List[Dict[str, Any]] = []
 

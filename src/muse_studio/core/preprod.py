@@ -1905,7 +1905,11 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
                 report["beat_merge"] = {"state": "resumed", "beats_after": len(beats),
                                         **{k: merge_rep[k] for k in ("beats_before", "merges_by_type", "refusals")}}
             else:
-                beats, merge_rep = beat_merge.merge_beats(beats, bible, frozen_beat_ids=frozen, audio_mode=audio_mode)
+                # a scene may now span chunks (S02) but a merged beat must not: the beat keeps its chunk
+                chunk_of = {sid: c["chunk_id"] for c in man["chunks"] for sid in c["segment_ids"]}
+                beat_chunk = {b["beat_id"]: chunk_of.get((b.get("segment_ids") or [None])[0]) for b in beats}
+                beats, merge_rep = beat_merge.merge_beats(beats, bible, frozen_beat_ids=frozen, audio_mode=audio_mode,
+                                                          chunk_of=beat_chunk)
                 beat_merge.write_report(project_dir, merge_rep)
         except Exception as exc:  # noqa: BLE001
             report["error"] = f"beat merge failed: {exc}"

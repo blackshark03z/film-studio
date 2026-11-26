@@ -182,3 +182,15 @@ def test_beat_merge_needs_the_json_true_not_a_string():
     assert bm.enabled(on) is True
     for bad in ("false", "true", 1, "0"):
         assert bm.enabled({"world_rules": {bm.KEY: bad, ScreenplayCompiler.REQUEST_10S_KEY: True}}) is False
+
+
+def test_a_scene_joined_across_a_chunk_edge_is_not_beat_merged_across_it():
+    from muse_studio.core import beat_merge as bm
+    from muse_studio.tests.test_beat_merge import _b, _bible as _merge_bible
+    beats = [_b(1), _b(2, "Anna sets the cup down."), _b(3, "Anna leans on the desk.")]   # one scene id
+    _, together = bm.merge_beats(beats, _merge_bible())
+    assert together["beats_after"] < 3      # without a chunk edge the silent chain merges
+    chunk_of = {"B001": "chunk_01", "B002": "chunk_01", "B003": "chunk_02"}
+    out, rep = bm.merge_beats(beats, _merge_bible(), chunk_of=chunk_of)
+    assert all(len({chunk_of[i] for i in b.get("merged_from") or [b["beat_id"]]}) == 1 for b in out)
+    assert [b["beat_id"] for b in out][-1] == "B003" and rep["refusals"].get("different_chunk") == 1
