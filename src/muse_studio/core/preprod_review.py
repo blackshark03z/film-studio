@@ -260,6 +260,8 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
             out.append(_finding("MUST_SHOW_UNSHOWN", "HARD", None,
                                 f"must_show '{item[:80]}' is not covered by any beat (best overlap {best:.0%})"))
 
+    out.extend(_payoff_findings(beats, bible, manifest))   # WP-J (default OFF; empty when off)
+
     if manifest:
         shot_by_beat: Dict[str, List[Dict[str, Any]]] = {}
         for s in manifest.get("shots") or []:
@@ -305,6 +307,48 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
     return out
 
 
+PAYOFF_FLAG = "payoff_v1"
+
+
+def _payoff_findings(beats: List[Dict[str, Any]], bible: Dict[str, Any],
+                     manifest: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """WP-J (``world_rules.payoff_v1``: default OFF, only JSON ``true`` turns it on). A ``must_show`` row may name its
+    ``plant_beat``, its ``payoff_beat`` and optionally the ``carrier_shot`` that shows the plant. WARN when the plant is
+    not shown before the payoff: the plant beat is not in the package, does not come before the payoff beat, or the named
+    carrier shot is not in the manifest / is not a shot of the plant beat. A row missing ``plant_beat`` or
+    ``payoff_beat`` is not checked; so is a payoff beat that is not in the package (that is the row's own problem).
+    WARN only: it becomes HARD after one film proves the rule."""
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    if not (isinstance(rules, dict) and rules.get(PAYOFF_FLAG) is True):
+        return []
+    order = {b.get("beat_id"): i for i, b in enumerate(beats)}
+    shot_beat: Dict[str, Any] = {}
+    for s in (manifest or {}).get("shots") or []:
+        shot_beat[s.get("shot_id")] = P._source_beat_id(s)
+    out: List[Dict[str, Any]] = []
+    for item in bible.get("must_show") or []:
+        if not isinstance(item, dict):
+            continue
+        plant, payoff, carrier = item.get("plant_beat"), item.get("payoff_beat"), item.get("carrier_shot")
+        if not (isinstance(plant, str) and plant and isinstance(payoff, str) and payoff and payoff in order):
+            continue
+        what = str(item.get("what") or "")[:60]
+        why = ""
+        if plant not in order:
+            why = f"plant beat {plant} is not in the package"
+        elif order[plant] >= order[payoff]:
+            why = f"plant beat {plant} does not come before the payoff beat {payoff}"
+        elif isinstance(carrier, str) and carrier and manifest:
+            if carrier not in shot_beat:
+                why = f"carrier shot {carrier} is not in the manifest"
+            elif shot_beat[carrier] != plant:
+                why = f"carrier shot {carrier} belongs to beat {shot_beat[carrier]}, not to the plant beat {plant}"
+        if why:
+            out.append(_finding("PAYOFF_NO_PLANT", "WARN", payoff,
+                                f"must_show '{what}': payoff has no plant shown before it ({why})"))
+    return out
+
+
 _REMOVED = re.compile(r"\b(thrown|throws?|hurled|pulled off|pulls? off|taken|takes|removed|dropped|discarded|"
                       r"gone|off-?frame|out of frame|snatched|ripped)\b", re.I)
 _NEGATED = r"(?:no|without|not|bare|gone|missing|absent|empty|never)\W+(?:\w+\W+){0,2}"
@@ -337,6 +381,37 @@ def _prop_after_removal(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> L
                     continue
                 break
     return out
+
+
+def story_fact_findings(project_dir: Path) -> List[Dict[str, Any]]:
+    """WP-N: the story-fact carrier audit as WARN rows. A money / deadline / stake line the source states but no
+    dialogue, voice-over or on-picture text carries is reported, never blocking (the audit is advisory by design).
+    A crash or a missing input inside the audit becomes ONE WARN: the review must not fail because of it."""
+    try:
+        try:
+            from . import story_fact_audit as _sfa
+        except ImportError:  # pragma: no cover - legacy flat import path
+            from core import story_fact_audit as _sfa
+        res = _sfa.audit_project(Path(project_dir))
+        facts = [f for f in (res.get("facts") or []) if isinstance(f, dict) and f.get("status") == "MISSING_CARRIER"]
+        partial = [f"{k}: {str(res[k])[:100]}" for k in ("srt_error", "lock_error") if res.get(k)]
+        unverified = " (unverified: " + "; ".join(partial) + ")" if res.get("lock_error") else ""
+        out = []
+        for f in facts:
+            where = (f"shot {f['shot_id']}" if f.get("shot_id") else
+                     f"source SRT cue {f['srt_cue']}" if f.get("srt_cue") is not None else "the source")
+            out.append(_finding("MISSING_CARRIER", "WARN", None,
+                                f"{f.get('severity', 'MEDIUM')} {f.get('kind', 'FACT')} '{str(f.get('text', ''))[:80]}' "
+                                f"({where}) is stated in the source but no spoken line, voice-over or on-picture text "
+                                f"carries it{unverified}",
+                                f.get("shot_id")))
+        if partial:   # an input the audit could not read: say so once, so an empty list is not read as "all carried"
+            out.append(_finding("STORY_FACT_AUDIT_PARTIAL", "WARN", None,
+                                "story-fact audit ran on part of its inputs: " + "; ".join(partial)))
+        return out
+    except Exception as exc:  # noqa: BLE001 - advisory lens: any failure is one WARN, never a failed review
+        return [_finding("STORY_FACT_AUDIT_UNAVAILABLE", "WARN", None,
+                         f"story-fact audit could not run ({type(exc).__name__}: {str(exc)[:120]})")]
 
 
 def hard_open(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -647,6 +722,10 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             g["note"] = "introduced by the fix round"
             findings.append(g)
     findings.extend(lens_rows)
+    t = time.perf_counter()
+    for f in story_fact_findings(project_dir):   # WP-N: WARN only, run on the manifest as it is after the fix round
+        findings.append({**f, "status": "noted"})
+    phases["story_facts"] = round(time.perf_counter() - t, 3)
     opened = hard_open(findings)
     classes: Dict[str, int] = {}
     for f in findings:
