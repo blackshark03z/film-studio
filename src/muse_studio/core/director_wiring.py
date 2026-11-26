@@ -71,7 +71,9 @@ def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
     `world_rules.muse_request_10s` (fill trims). Read only when `world_rules.blocking_v1` is JSON true:
     `scene_blocking` per scene `present` (who is in the scene at a beat) and the `side` of each authored mark (the
     off-frame addressee's side). Read only when `world_rules.location_graph_v1` is JSON true: the whole
-    `location_graph` block (travel fills). Not hashed: mark `depth` / `at` and location `set_facts` (they only shape the mark text
+    `location_graph` block (travel fills). Read only when `world_rules.scene_turn_v1` is JSON true: the flag itself (no bible
+    field: the turn is read from the beats). Read only when `world_rules.chain_fill_v1` is JSON true: the flag itself (the
+    fills read `props_ledger`, already hashed above). Not hashed: mark `depth` / `at` and location `set_facts` (they only shape the mark text
     the pass never reads). Per-beat `blocking` / `contract` live in the beats and are covered by `source_sha256`."""
     b = bible if isinstance(bible, Mapping) else {}
     rules = b.get("world_rules") if isinstance(b.get("world_rules"), Mapping) else {}
@@ -95,6 +97,10 @@ def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
     if rules.get("location_graph_v1") is True:   # the travel fills read the whole map block (location_graph.load)
         proj["location_graph_v1"] = True
         proj["location_graph"] = b.get("location_graph")
+    if rules.get("scene_turn_v1") is True:   # the turn framing + reaction fill read no bible field, only the flag
+        proj["scene_turn_v1"] = True
+    if rules.get("chain_fill_v1") is True:   # the chain fills read the beats and `props_ledger`, both hashed already
+        proj["chain_fill_v1"] = True
     return hashlib.sha256(json.dumps(proj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
 
 
@@ -249,8 +255,16 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
     # a frozen fill is the approved shot: keep the previous one verbatim, never the regenerated one (same id, new content)
     kept_fill = {str(b.get("beat_id")): b for b in previous
                  if (b.get("director_pass") or {}).get("inserted") and str(b.get("beat_id")) in frozen}
-    report["beats"] = [copy.deepcopy(kept_fill[str(b.get("beat_id"))]) if str(b.get("beat_id")) in kept_fill else b
-                       for b in report["beats"]]
+    rules = (bible or {}).get("world_rules") or {}
+    new_fill_flag = rules.get("scene_turn_v1") is True or rules.get("chain_fill_v1") is True
+
+    def approved(b: Dict[str, Any]) -> Dict[str, Any]:
+        old = copy.deepcopy(kept_fill[str(b.get("beat_id"))])
+        if new_fill_flag:   # a new fill may now sit before it: a stale `order` would repeat another beat's
+            old["order"] = b.get("order")
+        return old
+
+    report["beats"] = [approved(b) if str(b.get("beat_id")) in kept_fill else b for b in report["beats"]]
     report["source_sha256"] = beats_sha256(source_beats)
     report["inputs_sha256"] = inputs_sha256(bible)
     report["frozen_beat_ids"] = sorted(frozen)
