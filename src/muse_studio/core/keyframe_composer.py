@@ -22,6 +22,7 @@ _DIM_LIGHT_RE = re.compile(
 try:
     from . import exposure as exposure_mod
     from . import ref_pack
+    from . import location_graph as _lgraph
     from .batch_packager import BatchPackager, KeyframeItem
     from .staging import require_current_staging
     from .film_ledger_lock import write_design_bytes
@@ -35,6 +36,7 @@ try:
 except ImportError:
     from core import exposure as exposure_mod
     from core import ref_pack
+    from core import location_graph as _lgraph
     from core.batch_packager import BatchPackager, KeyframeItem
     from core.staging import require_current_staging
     from core.film_ledger_lock import write_design_bytes
@@ -363,6 +365,8 @@ class KeyframeComposer:
             loc_desc = loc.get("look_verbatim") or loc_name
             set_facts = loc.get("set_facts") or []
             set_str = ("Set layout lock: " + "; ".join(set_facts) + ".") if set_facts else ""
+            if _lgraph.enabled(bible):  # location_graph_v1: what the set opens onto and its neighbours
+                set_str = " ".join([set_str] + [f + "." for f in _lgraph.spatial_facts(bible, loc_id)]).strip()
             lighting = (loc.get("lighting_mood") or "").strip()
             lighting_str = f"Lighting: {lighting.rstrip('.')}." if lighting else ""
 
@@ -391,6 +395,12 @@ class KeyframeComposer:
             for kf_id, target, refs, prompt in extra:
                 if cls._pack_ok(target) or any(i.kf_id == kf_id for i in items):
                     continue
+                items.append(KeyframeItem(
+                    kf_id=kf_id, prompt=prompt, reference_images=list(refs), aspect_ratio="16:9", output_format="png",
+                ))
+        # location_graph_v1 (default OFF): one plate per (location, time variant) the manifest uses, from the master
+        for kf_id, target, refs, prompt in _lgraph.variant_plate_slots(bible, setups_dir, manifest, ok=cls._pack_ok):
+            if not any(i.kf_id == kf_id for i in items):
                 items.append(KeyframeItem(
                     kf_id=kf_id, prompt=prompt, reference_images=list(refs), aspect_ratio="16:9", output_format="png",
                 ))
@@ -610,6 +620,9 @@ class KeyframeComposer:
             if blk is not None:
                 set_str = ("Layout: " + "; ".join(blk.get("set_facts") or []) + ".") if blk.get("set_facts") else ""
                 blk_plate = cls._blocking_plate(setups_dir, loc_id, blk.get("plate"))
+            tod_plate = _lgraph.plate_for(bible, shot, setups_dir, cls._pack_ok) if loc_id else None
+            if tod_plate is not None and blk_plate is not None:
+                blk_plate = tod_plate  # location_graph_v1: the drawn time-of-day plate beats a day blocking plate
 
             chars_present = shot.get("characters_present") or []
             primary_cid = shot.get("primary_character_id")
@@ -674,7 +687,8 @@ class KeyframeComposer:
                         refs.append(cp)
 
             if loc_id and not pack_on:
-                plate_path = blk_plate or (setups_dir / f"{loc_id}__master_plate.png")
+                plate_path = tod_plate or blk_plate or (
+                    setups_dir / f"{loc_id}__master_plate.png")  # location_graph_v1: the time-variant plate first
                 if plate_path.exists() and plate_path.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
                     if plate_path not in refs:
                         refs.append(plate_path)

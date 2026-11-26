@@ -17,6 +17,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
+from . import location_graph as _lgraph
 from studio_face.characters import (  # neutral module shared with the face gates: one definition of flag + gate files
     GATE_LEGACY_KEYS, GATE_VIEW_KEYS, REF_PACK_FLAG, REF_PACK_GATE_SUFFIX, ref_pack_enabled, ref_pack_gate_files, view_stem,
 )
@@ -560,6 +561,7 @@ def select_refs(
         return _face_of(shot, ids, cid, chars_by_id)
 
     picked: List[Ref] = []
+    tod = _lgraph.plate_variant(bible, shot)  # location_graph_v1 (default OFF): the time-variant plate, else master
 
     def add(ref: Optional[Ref]) -> None:
         if ref is not None and all(r.path != ref.path for r in picked):
@@ -601,7 +603,7 @@ def select_refs(
         elif loc_id:
             f_loc = face_of(ids[0]) if ids else None
             add(_location_ref(setups_dir, loc_id, choose_location_angle(
-                shot, insert=False, empty_scene=empty_scene, n_chars=len(ids), face=f_loc), ok))
+                shot, insert=False, empty_scene=empty_scene, n_chars=len(ids), face=f_loc), ok, tod))
         for e in extras:
             add(e)
 
@@ -612,10 +614,10 @@ def select_refs(
             for p in props:
                 add(p)
             if loc_id:
-                add(_location_ref(setups_dir, loc_id, "detail", ok))
+                add(_location_ref(setups_dir, loc_id, "detail", ok, tod))
         else:
             if loc_id:
-                add(_location_ref(setups_dir, loc_id, "detail", ok))
+                add(_location_ref(setups_dir, loc_id, "detail", ok, tod))
             for p in props:
                 add(p)
     else:
@@ -624,11 +626,12 @@ def select_refs(
     return picked[: max(0, int(limit))]
 
 
-def _location_ref(setups_dir: Path, loc_id: str, angle: str, ok: Ok) -> Optional[Ref]:
-    for a in ([angle, "master"] if angle != "master" else ["master"]):
+def _location_ref(setups_dir: Path, loc_id: str, angle: str, ok: Ok, variant: Optional[str] = None) -> Optional[Ref]:
+    # variant (location_graph_v1): the time-of-day plate wins over a day angle plate; the master is the last fallback
+    for a in ([variant] if variant else []) + ([angle] if angle != "master" else []) + ["master"]:
         p = setups_dir / f"{loc_id}__{a}_plate.png"
         if ok(p):
-            return Ref(p, "location", f"the set ({a} angle)")
+            return Ref(p, "location", f"the set ({a.replace('_', ' ')} light)" if a == variant else f"the set ({a} angle)")
     return None
 
 

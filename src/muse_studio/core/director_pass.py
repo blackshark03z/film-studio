@@ -187,7 +187,9 @@ class DirectorPassConfig:
         return cls(**kw)
 
 
-FILL_PRIORITY = ("time", "establish", "chain_step", "movement", "arrival", "listener", "onlooker", "prop_insert")
+# "travel" (the leave / road shots of a mapped trip) only exists with location_graph_v1 on
+FILL_PRIORITY = ("time", "establish", "chain_step", "movement", "travel", "arrival", "listener", "onlooker",
+                 "prop_insert")
 
 
 @dataclass
@@ -1028,6 +1030,10 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
     if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:   # only JSON true; off = nothing imported
         from . import blocking as _blocking
         blk_states = _blocking.resolve(bible, beats)
+    lgraph = None
+    if ((bible.get("world_rules") or {}).get("location_graph_v1")) is True:   # only JSON true; off = nothing imported
+        from . import location_graph as _lg
+        lgraph = _lg.load(bible)
 
     def add(cls, before, anchor, reason, **kw) -> _Fill:
         counter[(anchor.get("beat_id"), cls)] += 1
@@ -1036,6 +1042,8 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
         f = _Fill(cls, before, anchor.get("beat_id"), reason,
                   _base_fill(anchor, cls, counter[(anchor.get("beat_id"), cls)], cfg, reason=reason, **kw),
                   excerpt, src)
+        if lgraph is not None and anchor.get("time_of_day"):  # location_graph_v1: a fill keeps its anchor's time
+            f.beat.setdefault("time_of_day", anchor["time_of_day"])
         fills.append(f)
         return f
 
@@ -1051,7 +1059,28 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
         # movement between places: a character leaves the previous run and opens this one
         prev = runs[k - 1] if k else None
         mover = None
-        if prev and _t(beats[prev[0]].get("chapter_id")) == _t(first.get("chapter_id")) \
+        trip = None
+        if prev and lgraph is not None:   # location_graph_v1: a mapped trip, any chapter: leave / road / arrive
+            last_prev = beats[prev[1] - 1]
+            pair = (_t(last_prev.get("location")), loc_id)
+            trip = _lg.plan_trip(lgraph, bible, cast.name, last_prev, first, time_cue=bool(_time_cue(first)),
+                                 shown_exit=bool(_EXIT.search(_t(last_prev.get("action_summary")))),
+                                 shown_arrive=bool(_ARRIVE.search(_t(first.get("action_summary")))),
+                                 fallback_direction=travel.get(pair) or (
+                                     "right-to-left" if travel.get(pair[::-1]) == "left-to-right" else "left-to-right"))
+            if trip and trip.get("direction"):
+                travel[pair] = trip["direction"]
+            for spec in (trip or {}).get("fills") or []:
+                spec = dict(spec)
+                cls_, at, why = spec.pop("cls"), spec.pop("at"), spec.pop("reason")
+                anchor = last_prev if at == "from" else first
+                f = add(cls_, start, anchor, why, **spec)
+                if spec.get("location") and spec["location"] != _t(anchor.get("location")) and anchor.get("scene_id"):
+                    # the road is its own scene: one scene never changes place (preprod LOCATION_JUMP)
+                    f.beat["scene_id"] = f"{_t(anchor.get('scene_id'))}__{spec['location']}"
+            if trip and trip["establishes"]:
+                continue  # the arrive wide also establishes the place
+        if trip is None and prev and _t(beats[prev[0]].get("chapter_id")) == _t(first.get("chapter_id")) \
                 and not _time_cue(first):
             last_prev = beats[prev[1] - 1]
             shared = [c for c in first.get("characters_present") or [] if c in (last_prev.get("characters_present") or [])]
@@ -1066,8 +1095,8 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
             from_loc = _t(beats[prev[0]].get("location"))
             from_name = _t(_loc(bible, from_loc).get("name")) or from_loc
             pair = (from_loc, loc_id)
-            direction = travel.get(pair) or ("right-to-left" if travel.get((loc_id, from_loc)) == "left-to-right"
-                                             else "left-to-right")
+            direction = (lgraph.direction(from_loc, loc_id) if lgraph is not None else None) or travel.get(pair) or (
+                "right-to-left" if travel.get((loc_id, from_loc)) == "left-to-right" else "left-to-right")
             travel[pair] = direction
             enter_side = "left" if direction == "left-to-right" else "right"
             add("movement", start, first,
@@ -1292,7 +1321,7 @@ def _merge(source: List[Dict[str, Any]], fills: List[_Fill], cfg: DirectorPassCo
     for f in fills:
         by_index.setdefault(f.before_index, []).append(f)
     rank = {c: i for i, c in enumerate(FILL_PRIORITY)}
-    order_in_slot = {"time": 0, "establish": 0, "movement": 1, "arrival": 2, "chain_step": 3,
+    order_in_slot = {"travel": -1, "time": 0, "establish": 0, "movement": 1, "arrival": 2, "chain_step": 3,
                      "listener": 4, "onlooker": 5, "prop_insert": 6}
     out: List[Dict[str, Any]] = []
     for i in range(len(source) + 1):

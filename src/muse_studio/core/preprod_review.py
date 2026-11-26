@@ -30,12 +30,14 @@ try:
     from .film_ledger_lock import film_ledger_lock
     from .preprod_axis import beat_axis_findings
     from . import kf_staging
+    from . import location_graph as _lgraph
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core.film_ledger_lock import film_ledger_lock
     from core.preprod_axis import beat_axis_findings
     from core import kf_staging
+    from core import location_graph as _lgraph
     from core.screenplay_compiler import ScreenplayCompiler
 
 LENSES = ("continuity", "story_flow", "generability")
@@ -254,6 +256,8 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
                 out.append(_finding("RATING_MISSING", "HARD", s.get("beat_id"),
                                     "shot has no generability rating: nothing is sent until it is rated "
                                     "(preprod finish)", s.get("shot_id")))
+    # location_graph_v1 (default OFF; empty when off): unmapped trips, time of day without a plate variant
+    out.extend(_finding(code, "WARN", bid, text, sid) for code, bid, text, sid in _lgraph.review(beats, bible, manifest))
     return out
 
 
