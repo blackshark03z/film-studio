@@ -355,6 +355,22 @@ def test_an_approved_reaction_stays_after_its_line_when_a_monologue_listener_app
     assert ids[ids.index("B6") + 1] == "B6__dp_turn_listener1" and ids[ids.index("B6") - 1] == "B6__dp_listener1"
 
 
+
+def test_an_approved_legacy_reaction_id_that_would_move_before_its_line_is_refused():
+    # fills approved before the turn_listener ids existed: `B6__dp_listener1` was the post-line reaction
+    on = _bible(scene_turn_v1=True)
+    first = run_director_pass(_talk(), on)
+    [old] = [copy.deepcopy(b) for b in first["beats"] if b["beat_id"] == "B6__dp_turn_listener1"]
+    old["beat_id"], old["shot_id"] = "B6__dp_listener1", "S6__dp_listener1"
+    beats = _talk() + [_beat(i, "Anna waits.") for i in range(9, 17)]
+    for i in (3, 4):
+        beats[i]["speaker"], beats[i]["dialogue"] = "Captain Anna Reyes", "I read all of it twice last night."
+        beats[i]["addressee"] = "CHAR_IVAN"
+    ids = [b["beat_id"] for b in run_director_pass(copy.deepcopy(beats), on)["beats"]]
+    assert ids.index("B6__dp_listener1") < ids.index("B6")   # the rebuild now uses the id before the line
+    with pytest.raises(dw.DirectorPassError, match="other side"):
+        dw.direct(on, beats, {"B6__dp_listener1": "still"}, [b for b in first["beats"] if b["beat_id"] != "B6__dp_turn_listener1"] + [old])
+
 def test_an_approved_close_up_beats_an_editable_turn_for_the_climax():
     beats = _scene(turn_at=6)
     beats[3]["framing"] = "Medium Shot"
