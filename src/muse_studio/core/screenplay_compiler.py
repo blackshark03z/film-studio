@@ -987,11 +987,14 @@ class ScreenplayCompiler:
             if cs is not None:  # causal_state_v1: the still gets state_in only, the video prompt the change
                 cs_relevant = list(dict.fromkeys(cs_matched + [
                     str(k) for fld in ("state_in", "state_out") if isinstance(b.get(fld), dict) for k in b[fld]]))
+                char_state = _causal.character_state_enabled(bible)  # WP-E: character attributes + H12 merge
+                if char_state:
+                    cs_relevant += _causal.character_state_ids(cs, chars_present)
                 if not stage:
-                    prop_notes = " ".join(
-                        _causal.video_state_note(eid, cs, bible, opening_state) for eid in cs_relevant)
+                    prop_notes = " ".join(n for n in (
+                        _causal.video_state_note(eid, cs, bible, opening_state) for eid in cs_relevant) if n)
                 if not (state_insert or source_action):
-                    kf_state_in = _causal.keyframe_state_text(cs, cs_relevant, bible, opening_state)
+                    kf_state_in = _causal.keyframe_state_text(cs, cs_relevant, bible, opening_state, char_state)
                     kf_context, kf_warn = _causal.keyframe_context(
                         kf_state_in, action_safe, opening_state, bool(cs["changed"]))
                     if kf_warn:
@@ -1452,7 +1455,7 @@ class ScreenplayCompiler:
                 shots[-1]["state_change"] = cs["changed"]
                 shots[-1]["kf_state_in"] = kf_state_in
                 shots[-1]["kf_context"] = kf_context
-            multi_action = _causal.multi_action_warning(b)  # compile lint, every compile (warning only)
+            multi_action = _causal.multi_action_warning(b, _causal.character_state_enabled(bible))  # lint, warning only
             if multi_action:
                 causal_warnings.append(multi_action)
             gen = _causal.beat_generability(b, bool(multi_action))  # M3: the beat rating travels with the shot

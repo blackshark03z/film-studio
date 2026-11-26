@@ -24,10 +24,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
+    from . import causal_state as _causal
     from .design_check import MANIFEST_NAME, _sha256, outstanding_wave_conflicts, render_fingerprint, resolve_paths
     from .film_ledger_lock import film_ledger_lock
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
+    from core import causal_state as _causal
     from core.design_check import MANIFEST_NAME, _sha256, outstanding_wave_conflicts, render_fingerprint, resolve_paths
     from core.film_ledger_lock import film_ledger_lock
     from core.screenplay_compiler import ScreenplayCompiler
@@ -316,6 +318,7 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
     # wet/dirty/injury fact, a later ledger beat window) is the END state and reaches the next shot, not this one.
     _rules = bible.get("world_rules")
     causal = isinstance(_rules, dict) and _rules.get("causal_state_v1") is True
+    character_ledger = causal and _causal.character_state_enabled(bible)  # WP-E: per-character state keys in state_in
     scene_props: set = set()
 
     for shot in _order_sorted(list(shots)):
@@ -430,10 +433,14 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
             p["wid"] = wid
             ex_chars = cont.get("characters") if isinstance(cont.get("characters"), dict) else {}
             ex = ex_chars.get(cid) if isinstance(ex_chars.get(cid), dict) else {}
+            ledger_attrs = (_causal.character_attr_values(shot["state_in"], cid)
+                            if shot_causal and character_ledger else {})  # character_state_v1: authored, carried
             for kind in ("wet", "dirty", "injury"):
                 present, val = _explicit(ex, kind)
                 if present:
                     p[kind] = _as_text(val)
+                elif kind in ledger_attrs:
+                    p[kind] = ledger_attrs[kind]
                 elif kind in derived.get(cid, {}):
                     p[kind] = derived[cid][kind]
             present, val = _explicit(ex, "held_props")
