@@ -8,7 +8,10 @@ a bad keyframe is found and resent inside the same wave instead of after a video
   wrong on 98 of 312 good farmer25 keyframes.
 * IDENTITY - every face is named by its SFace match against the character's reference portraits (anchor + turnarounds):
   top-1 at or above ``ID_MIN`` and ``ID_MARGIN`` above the runner-up, else unknown. A face named, with cosine at or
-  above ``UNEXPECTED_MIN``, as a character neither in ``characters_present`` nor named in ``opening_state`` fails.
+  above ``UNEXPECTED_MIN``, as a character neither in ``characters_present`` nor named in ``opening_state`` fails. PASS
+  needs every expected (non-exempt) human named; some named, some not = NOT_RUN ``IDENTITY_PARTIAL`` (missing listed).
+* SPEAKER - a dialogue shot's on-screen speaker (``speaker_lip.shot_speaker``) must be named on a face; not named =
+  NOT_RUN ``SPEAKER_NOT_SEEN`` and the keyframe verdict is NOT_RUN (agent review), never covered by another PASS.
 * LEAD - the lead character (an explicit ``lead``, else the most frequent human in the manifest) must look like its
   anchor at cosine ``LEAD_ID_MIN`` (stricter than ``ID_MIN``: off-identity farmer25 keyframes scored 0.28-0.35 and passed).
   Judged on the faces not named as another expected character; no such face is NOT_RUN. Needs ``lead=`` in ``judge_kf``.
@@ -33,6 +36,7 @@ from studio_face.characters import (  # noqa: F401 - re-exported
     ref_pack_enabled, ref_pack_gate_files, shot_lead,
 )
 from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, unverified_by_design
+from studio_face.speaker_lip import shot_speaker
 
 FACE_MIN_SCORE = 0.7     # YuNet score of a face that counts
 SIZE_FLOOR = 0.05        # autoqc.people_faces: a face shorter than max(0.05, 0.4 x largest) is background
@@ -43,7 +47,8 @@ UNEXPECTED_MIN = 0.55    # an extra named as an unplanned character fails only t
 LEAD_ID_MIN = 0.50       # the lead's best face must reach this cosine to its references (off-identity keyframes: 0.28-0.35)
 
 PASS, FAIL, NOT_RUN = "PASS", "FAIL", "NOT_RUN"
-KF_CHECK_VERSION = "2026-11-25.2"   # in ``params``: bump on any judging change (2: by-design exemption, extras, per-shot lead)
+KF_CHECK_VERSION = "2026-11-26.3"   # in ``params``: bump on any judging change (2: by-design exemption, extras, per-shot lead;
+                                    # 3: identity PASS only when every expected face is named, missing speaker = NOT_RUN)
 _SIDE_RE = re.compile(r"screen[^a-z]{0,3}(left|right)", re.I)
 
 KfChecker = Callable[[Path, "list[dict[str, Any]]"], "dict[str, Any]"]
@@ -133,19 +138,38 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
     else:
         items["count"] = {"status": NOT_RUN, "reasons": ["NO_FACES"], "detail": count_detail}
 
-    # IDENTITY
+    # IDENTITY: PASS only when every expected (non-exempt) human is named; one named face out of two is
+    # IDENTITY_PARTIAL (NOT_RUN for the item, ``confirmed`` / ``missing`` listed), not a PASS for the whole cast.
     wrong = sorted({k for k, top in named if k and k not in allowed and top >= UNEXPECTED_MIN})
     seen_expected = [c for c in expected if c in known]
+    missing = [c for c in expected if c not in known and c not in exempt]
     if wrong:
         items["identity"] = {"status": FAIL, "reasons": ["IDENTITY_UNEXPECTED:" + ",".join(wrong)]}
+    elif seen_expected and not missing:
+        items["identity"] = {"status": PASS, "reasons": [], "confirmed": seen_expected}
     elif seen_expected:
-        items["identity"] = {"status": PASS, "reasons": []}
+        items["identity"] = {"status": NOT_RUN, "reasons": ["IDENTITY_PARTIAL:" + ",".join(missing)],
+                             "confirmed": seen_expected, "missing": missing}
     else:
         items["identity"] = {"status": NOT_RUN, "reasons": ["NO_HUMANS_EXPECTED" if not expected else "NO_FACES"
                                                            if not people else "IDENTITY_UNCONFIRMED"]}
-    missing = [c for c in expected if c not in known and c not in exempt]
     if missing and (seen_expected or wrong or people):
         notes.append("IDENTITY_UNCONFIRMED:" + ",".join(missing))
+    # SPEAKER: a dialogue keyframe must show the on-screen speaker's face (the take's lip check and the viewer both need
+    # it). Not named -> NOT_RUN for the item AND for the keyframe verdict (lane: FLAGGED for agent review, no resend):
+    # the face may be there in profile below ID_MIN, so it is never a FAIL.
+    if shot.get("dialogue"):
+        speaker, how = shot_speaker(shot, chars)
+        if speaker is None:
+            items["speaker"] = {"status": NOT_RUN, "reasons": [how]}
+        elif speaker in exempt:
+            items["speaker"] = {"status": UNVERIFIED_BY_DESIGN, "reasons": [], "speaker": speaker,
+                                "reason": exempt[speaker]}
+        elif speaker in known:
+            items["speaker"] = {"status": PASS, "reasons": [], "speaker": speaker}
+        else:
+            items["speaker"] = {"status": NOT_RUN, "reasons": [f"SPEAKER_NOT_SEEN:{speaker}"], "speaker": speaker,
+                                "blocking": True}
     for c in expected:
         if c in exempt and c not in known:
             notes.append(f"UNVERIFIED_BY_DESIGN:{c}")
@@ -190,9 +214,11 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
             items["axis"] = {"status": NOT_RUN, "reasons": ["AXIS_UNIDENTIFIED"], "plan": plan}
 
     statuses = [i["status"] for i in items.values()]
-    # an exempted lead face is never covered by another item's PASS: the shot says UNVERIFIED_BY_DESIGN
+    # an exempted lead face is never covered by another item's PASS: the shot says UNVERIFIED_BY_DESIGN; a speaker
+    # face not seen is never covered either: NOT_RUN
+    blocked = any(i.get("blocking") for i in items.values())
     verdict = (FAIL if FAIL in statuses else UNVERIFIED_BY_DESIGN if UNVERIFIED_BY_DESIGN in statuses
-               else PASS if PASS in statuses else NOT_RUN)
+               else NOT_RUN if blocked else PASS if PASS in statuses else NOT_RUN)
     reasons = [r for i in items.values() if i["status"] == FAIL for r in i["reasons"]]
     return {"verdict": verdict, "reasons": reasons, "items": items, "notes": notes,
             "faces": [{"cx": round(float(f["cx"]), 3), "hr": round(float(f["hr"]), 3),

@@ -1262,9 +1262,120 @@ class FilmQCEngine:
             prev = cur
         return 1.0 - prev[-1] / max(len(a), len(b))
 
+    # ---- meaning guard (2026-11-26 review M2): fuzzy WER / character similarity let "I can" -> "I can't" pass at 0.833.
+    # Negation, numbers and names are checked as required tokens BEFORE any fuzzy score is trusted.
+    NEGATION_WORDS = frozenset("not no never nothing nobody none nowhere neither nor noone".split())
+    # apostrophe-less contractions (ASR or authoring may drop the apostrophe); "wont" is left out: it is a word
+    _NEG_CONTRACTIONS = {
+        "cant": "can not", "cannot": "can not", "dont": "do not", "doesnt": "does not", "didnt": "did not",
+        "isnt": "is not", "arent": "are not", "wasnt": "was not", "werent": "were not", "couldnt": "could not",
+        "wouldnt": "would not", "shouldnt": "should not", "hasnt": "has not", "havent": "have not",
+        "hadnt": "had not", "aint": "am not", "mustnt": "must not", "neednt": "need not", "shant": "shall not",
+    }
+    NUMBER_WORDS = frozenset(
+        "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+        "seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand million "
+        "billion".split()
+    )
+    # ASR spells names loosely; compared on a sound key ("Bryce"/"Brice" 1.0, "Holden"/"Holton" 0.83, "Andre"/"Andrea"
+    # 0.83) while "Andre" vs the "are" of a line that dropped the name stays 0.6
+    NAME_MIN_SIMILARITY = 0.7
+
+    @staticmethod
+    def _sound_key(word: str) -> str:
+        s = (word or "").lower().replace("ph", "f").replace("ck", "k")
+        s = s.translate(str.maketrans({"c": "k", "y": "i", "z": "s", "d": "t", "q": "k"}))
+        return re.sub(r"(.)\1+", r"\1", s)
+    _NOT_NAMES = frozenset("i i'm i'll i've i'd ok okay god lord mr mrs ms dr".split())
+
+    @classmethod
+    def _negation_tokens(cls, text: str) -> List[str]:
+        s = (text or "").lower().replace("’", "'")
+        s = re.sub(r"\bcan't\b", "can not", s)
+        s = re.sub(r"\bwon't\b", "will not", s)
+        s = re.sub(r"\bshan't\b", "shall not", s)
+        s = re.sub(r"\bain't\b", "am not", s)
+        s = re.sub(r"n't\b", " not", s)
+        toks = [t for t in re.split(r"[^a-z]+", s) if t]
+        out: List[str] = []
+        for t in toks:
+            out.extend(cls._NEG_CONTRACTIONS.get(t, t).split())
+        return [t for t in out if t in cls.NEGATION_WORDS]
+
+    @classmethod
+    def _number_tokens(cls, text: str) -> List[str]:
+        s = re.sub(r"\ba (hundred|thousand|million|billion)\b", r"one \1", (text or "").lower())
+        return [t for t in cls._normalize_asr_text(s).split() if t in cls.NUMBER_WORDS]
+
+    @classmethod
+    def _digit_tokens(cls, text: str) -> List[str]:
+        return [t for t in cls._to_digit_stream(text).split() if t.isdigit()]
+
+    @classmethod
+    def _name_tokens(cls, text: str) -> List[str]:
+        """Capitalised words that do not start a sentence (proper names), lower-cased."""
+        out: List[str] = []
+        sentence_start = True
+        for raw in re.findall(r"[A-Za-z][A-Za-z'’\-]*|[.!?]", text or ""):
+            if raw in ".!?":
+                sentence_start = True
+                continue
+            word = raw.strip("'’-")
+            if word and word[0].isupper() and not sentence_start and word.lower() not in cls._NOT_NAMES:
+                out.append(word.lower().replace("’", "'"))
+            sentence_start = False
+        return out
+
+    @staticmethod
+    def _repeat_multiple(ref: "Counter[str]", hyp: "Counter[str]") -> bool:
+        """True when ``hyp`` is ``ref`` exactly, or ``k`` x ``ref`` (the line said ``k`` times; repeats are judged
+        by REPEATED_LINE, not here)."""
+        if ref == hyp:
+            return True
+        if not ref or set(hyp) != set(ref):
+            return False
+        ks = {hyp[t] / ref[t] for t in ref}
+        return len(ks) == 1 and next(iter(ks)).is_integer() and next(iter(ks)) >= 2
+
+    @classmethod
+    def meaning_guard(cls, expected: str, transcript: str,
+                      required_names: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Required-token check run before fuzzy matching: negation polarity, numbers and names of ``expected``
+        must survive in ``transcript``. ``passed`` False with ``reasons`` (NEGATION_MISMATCH, NUMBER_MISMATCH,
+        NAME_MISSING) means the line changed meaning, whatever its WER. "7" and "seven" are the same number."""
+        from collections import Counter
+        reasons: List[str] = []
+        ref_neg, hyp_neg = cls._negation_tokens(expected), cls._negation_tokens(transcript)
+        r_n, h_n = len(ref_neg), len(hyp_neg)
+        # the same count, or the line said k times over (k x the count); anything else flips or adds a negation
+        if r_n != h_n and not (r_n > 0 and h_n > r_n and h_n % r_n == 0):
+            reasons.append(f"NEGATION_MISMATCH: expected {r_n} negation(s) {ref_neg}, heard {h_n} {hyp_neg}")
+        ref_num, hyp_num = Counter(cls._number_tokens(expected)), Counter(cls._number_tokens(transcript))
+        if ref_num or hyp_num:
+            ref_dig, hyp_dig = cls._digit_tokens(expected), cls._digit_tokens(transcript)
+            same_words = cls._repeat_multiple(ref_num, hyp_num) if ref_num else not hyp_num
+            same_digits = bool(ref_dig) and (hyp_dig == ref_dig or (
+                len(hyp_dig) % len(ref_dig) == 0 and hyp_dig == ref_dig * (len(hyp_dig) // len(ref_dig))))
+            if not (same_words or same_digits):
+                reasons.append(
+                    f"NUMBER_MISMATCH: expected {' '.join(ref_num.elements()) or '-'}, "
+                    f"heard {' '.join(hyp_num.elements()) or '-'}"
+                )
+        names = [n.lower() for n in (required_names or [])] or cls._name_tokens(expected)
+        if names:
+            hyp_toks = [cls._sound_key(t) for t in cls._short_tokens(transcript)]
+            cands = hyp_toks + ["".join(hyp_toks[i:i + 2]) for i in range(len(hyp_toks) - 1)]
+            for name in dict.fromkeys(names):
+                key = cls._sound_key(name.replace("'", "").replace("-", ""))
+                best = max((cls._char_similarity(key, c) for c in cands), default=0.0)
+                if best < cls.NAME_MIN_SIMILARITY:
+                    reasons.append(f"NAME_MISSING: {name!r} not heard (best similarity {best:.2f})")
+        return {"passed": not reasons, "reasons": reasons}
+
     @classmethod
     def short_line_compare(cls, expected: str, transcript: str) -> Optional[Dict[str, Any]]:
-        """Character-level check for expected lines of <=3 words; None for longer lines (those keep the WER)."""
+        """Character-level check for expected lines of <=3 words; None for longer lines (those keep the WER).
+        ``passed`` also needs the meaning guard (negation / number / name)."""
         exp = cls._short_tokens(expected)
         if not exp or len(exp) > cls.SHORT_LINE_MAX_WORDS:
             return None
@@ -1295,9 +1406,11 @@ class FilmQCEngine:
                 f"REPEATED_LINE: expected short line {expected.strip()!r} heard {hits} times in {transcript.strip()!r}; "
                 f"use a tight timing window (e.g. [1-2 s]) or a shorter shot."
             )
+        guard = cls.meaning_guard(expected, transcript)
         return {
             "similarity": round(sim, 3),
-            "passed": sim >= cls.SHORT_LINE_MIN_SIMILARITY,
+            "passed": sim >= cls.SHORT_LINE_MIN_SIMILARITY and guard["passed"],
+            "meaning_guard": guard,
             "repeat_count": hits,
             "repeated_line": repeated,
             "warnings": warnings,
@@ -1405,8 +1518,10 @@ class FilmQCEngine:
             if short is not None:
                 wer = round(1.0 - short["similarity"], 3)
                 line_ok = short["passed"]
+                guard = short["meaning_guard"]
             else:
-                line_ok = wer <= max_wer
+                guard = cls.meaning_guard(expected_dialogue, full_transcript)
+                line_ok = wer <= max_wer and guard["passed"]
 
             # Kiểm tra lỗi AI đọc thành tiếng chỉ dẫn sân khấu ("brief pause", "short pause", ...)
             stage_leak_phrases = ("brief pause", "short pause", "point three", "natural breath")
@@ -1428,6 +1543,7 @@ class FilmQCEngine:
             return {
                 **extra,
                 "passed": line_ok and (not spoken_stage_direction),
+                "meaning_guard": guard,
                 "spoken_stage_direction": spoken_stage_direction,
                 "transcript": full_transcript,
                 "expected": expected_dialogue,
@@ -1853,7 +1969,13 @@ class FilmQCEngine:
                 defects.append("DEFECT_SPOKEN_STAGE_DIRECTION: AI đọc thành tiếng chỉ dẫn sân khấu ('brief pause'/'short pause').")
             elif not asr_res.get("passed", False):
                 wer_val = asr_res.get("wer", 1.0)
-                if asr_res.get("mode") == "short_line":
+                guard = asr_res.get("meaning_guard") if isinstance(asr_res.get("meaning_guard"), dict) else {}
+                if guard.get("passed") is False:
+                    defects.append(
+                        "DEFECT_DIALOGUE_MISMATCH: meaning changed against the script ("
+                        + "; ".join(guard.get("reasons") or []) + f"), heard {str(asr_res.get('transcript') or '')[:80]!r}."
+                    )
+                elif asr_res.get("mode") == "short_line":
                     defects.append(
                         f"DEFECT_DIALOGUE_MISMATCH: Lời thoại ngắn không khớp kịch bản "
                         f"(similarity {asr_res.get('similarity', 0.0):.2f} < {cls.SHORT_LINE_MIN_SIMILARITY})."
@@ -1892,6 +2014,27 @@ class FilmQCEngine:
                         )
         except Exception as ale:
             metrics["audio_lipsync_error"] = str(ale)
+
+        # Gate 5D: per-speaker lip check (studio_face.speaker_lip). The whole-frame VENTRILOQUIST energy above cannot
+        # tell WHICH mouth moves; this names each face against its anchor and compares the speaker's mouth activity with
+        # the other faces over the ASR speech span. WARNING by default (calibrated on AP1: speakers and silent faces
+        # overlap); a defect only with ``enforce_speaker_lip_qc: true`` on the shot. NOT_RUN results are recorded.
+        if has_dialogue and isinstance(face_gate_ctx, dict):
+            try:
+                from studio_face import speaker_lip as _sl
+                sl_chars = shot_spec.get("characters")
+                if not (isinstance(sl_chars, list) and sl_chars and all(isinstance(c, dict) for c in sl_chars)):
+                    sl_chars = _sl.chars_from_ctx(shot_spec, face_gate_ctx)
+                sl_res = _sl.speaker_lip_check(clip_path, shot_spec, sl_chars, face_gate_ctx,
+                                               speech_start_s, speech_end_s)
+            except Exception as sle:   # recorded, never a silent PASS
+                sl_res = {"status": "NOT_RUN", "reason": f"CHECK_ERROR: {type(sle).__name__}: {sle}"[:200]}
+            metrics["speaker_lip"] = sl_res
+            sl_msg = _sl.warning_message(sl_res) if sl_res.get("status") not in ("NOT_RUN", "PASS") else None
+            if sl_msg:
+                warnings.append(sl_msg)
+                if shot_spec.get("enforce_speaker_lip_qc") is True:
+                    defects.append(f"DEFECT_{sl_msg}")
 
         # Gate 5C: stray speech on a shot without dialogue. Kept out of speech_start_s/speech_end_s on purpose: those
         # drive the dialogue trim, lip-sync window and defensive cut, which a silent shot must not get.

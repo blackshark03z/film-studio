@@ -1,0 +1,38 @@
+"""Story-fact carrier audit of a Muse project (read-only; see ``muse_studio.core.story_fact_audit``).
+
+    python tools/story_fact_audit.py projects/farmer25_ap1 [--srt final/x.srt] --out D:/film-work/facts.json
+
+Prints one line per MISSING_CARRIER fact (``shot kind: text``) and a summary; the full report goes to ``--out``.
+Exit 0 always (advisory).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from muse_studio.core.story_fact_audit import audit_project  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("project", type=Path)
+    ap.add_argument("--srt", type=Path)
+    ap.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args(argv)
+    res = audit_project(args.project, args.srt)
+    args.out.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+    for f in res["facts"]:
+        if f["status"] == "MISSING_CARRIER":
+            where = f["shot_id"] or f"srt cue {f.get('srt_cue')}"
+            print(f"MISSING_CARRIER {where} {f['kind']}: {f['text']}")
+    print(f"{res['missing_total']}/{res['facts_total']} facts without a carrier "
+          f"({res['missing_high']} money/deadline/stake) -> {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
