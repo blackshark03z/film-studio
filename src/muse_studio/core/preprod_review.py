@@ -357,6 +357,21 @@ _REMOVED = re.compile(r"\b(thrown|throws?|hurled|pulled off|pulls? off|taken|tak
 _NEGATED = r"(?:no|without|not|bare|gone|missing|absent|empty|never)\W+(?:\w+\W+){0,2}"
 
 
+def _carrier_beat(beats: List[Dict[str, Any]], bible: Dict[str, Any], prop: Dict[str, Any],
+                  start: int) -> Optional[int]:
+    """prop_holder_v1: the first beat after ``start`` whose holder entry gives the prop to a character and whose action
+    shows it."""
+    if not _causal.prop_holder_enabled(bible):
+        return None
+    eid = _causal.holder_state_key(str(prop.get("id")))
+    states = _causal.resolve(bible, beats, ScreenplayCompiler._match_window_key)
+    for i in range(start + 1, len(beats)):
+        old, new = (_causal.holder_value(states[i][f].get(eid)) for f in ("state_in", "state_out"))
+        if new not in ("", old, _causal.NOBODY) and _causal.shows_handover(beats[i], prop, new):
+            return i
+    return None
+
+
 def _prop_after_removal(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     order = {b["beat_id"]: i for i, b in enumerate(beats)}
@@ -368,7 +383,10 @@ def _prop_after_removal(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> L
             continue
         start = min(removed_at)
         later_states = sorted(order[bid] for bid in track if bid in order and order[bid] > start)
+        back = _carrier_beat(beats, bible, prop, start)  # None with prop_holder_v1 off
         for i in range(start + 1, len(beats)):
+            if i == back:  # a character visibly brings it back
+                break
             if i in later_states:  # a newer tracked state re-introduces it on purpose
                 break
             b = beats[i]
@@ -427,8 +445,9 @@ def _prop_holder_findings(beats: List[Dict[str, Any]], bible: Dict[str, Any]) ->
     only with a carrier. WARN only; props without ``holder_tracking`` are not checked."""
     if not _causal.prop_holder_enabled(bible):
         return []
-    tracked = [p for p in bible.get("props_ledger") or []
-               if isinstance(p, dict) and p.get("id") and _causal.holder_windows(p)]
+    authored = {str(k) for b in beats for f in ("state_in", "state_out") if isinstance(b.get(f), dict) for k in b[f]}
+    tracked = [p for p in bible.get("props_ledger") or [] if isinstance(p, dict) and p.get("id")
+               and (_causal.holder_windows(p) or _causal.holder_state_key(str(p["id"])) in authored)]
     if not tracked:
         return []
     match = ScreenplayCompiler._match_window_key
@@ -460,7 +479,7 @@ def _prop_holder_findings(beats: List[Dict[str, Any]], bible: Dict[str, Any]) ->
             own = _causal.window_values(windows, chapter, key, match)[0] is not None or any(
                 eid in (b.get(f) or {}) for f in ("state_in", "state_out") if isinstance(b.get(f), dict))
             if any(w.get("entity") == eid and w.get("code") == _causal.STATE_CHAPTER_RESET for w in st["warnings"]):
-                last, since, removed = st["state_in"].get(eid), i - 1, None  # an authored chapter reset
+                own, removed = True, None  # an authored chapter reset: a holder change that still needs a beat
             if last is None and st["state_in"].get(eid):
                 last, since = _causal.holder_value(st["state_in"][eid]), i - 1  # known from a chapter window
             new = _causal.holder_value(st["state_out"].get(eid))
@@ -483,7 +502,8 @@ def _prop_holder_findings(beats: List[Dict[str, Any]], bible: Dict[str, Any]) ->
                 last, since = new, i
                 if new != _causal.NOBODY:
                     removed = None
-            here = _causal.window_values(track, chapter, key, match)[0]
+            beat_out = b.get("state_out") if isinstance(b.get("state_out"), dict) else {}
+            here = beat_out.get(pid) or _causal.window_values(track, chapter, key, match)[0]
             if here and not carried and (_REMOVED.search(here) or kf_staging.is_gone(here)):
                 removed, last, since = i, _causal.NOBODY, i
             elif here and removed is not None and not carried:

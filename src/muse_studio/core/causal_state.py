@@ -780,7 +780,7 @@ def holder_value(val: Any) -> str:
 
 def _holder_ledger(bible: Mapping[str, Any]) -> List[Tuple[str, Mapping[str, Any], Dict[str, str]]]:
     return [(str(p["id"]), p, holder_windows(p)) for p in bible.get("props_ledger") or []
-            if isinstance(p, Mapping) and p.get("id") and holder_windows(p)]
+            if isinstance(p, Mapping) and p.get("id")]  # no windows: only a beat-authored holder is carried
 
 
 def holder_state_key(pid: str) -> str:
@@ -840,7 +840,7 @@ def _let_go(state: Any) -> bool:
     if not state:
         return False
     return kf_staging.is_gone(state) or any(
-        _LET_GO_RE.search(c) and not _HOLD_FAMILY_RE.search(c) and not re.search(r"\b(?:not|never)\b", c, re.IGNORECASE)
+        _LET_GO_RE.search(c) and not _HOLD_FAMILY_RE.search(c) and not re.search(r"\b(?:not|never|almost|nearly)\b", c, re.IGNORECASE)
         for c in re.split(r"[.;]", str(state)))
 
 

@@ -135,6 +135,35 @@ def test_an_authored_nobody_and_a_let_go_state_out_clear_the_holder():
     assert cs.keyframe_state_text(res, ["PROP_PAPER.holder", "PROP_PAPER"], untracked) == "folded paper held by nobody"
 
 
+def test_a_shown_carrier_ends_the_removal_block():
+    beats = _beats("Andre reads the paper.", "Andre waits.", "Andre throws the paper away.", "Andre waits.",
+                   "Andre picks up the paper from the mud.", "Andre waits.")
+    states = {"B3": "thrown away"}
+    moved = _bible({"B1": "CHAR_ANDRE", "B5": "CHAR_ANDRE"}, states)
+    assert pr._prop_after_removal(beats, moved) == []
+    off = _bible({"B1": "CHAR_ANDRE", "B5": "CHAR_ANDRE"}, states, holder=False)
+    assert _codes(pr._prop_after_removal(beats, off)) == ["PROP_AFTER_REMOVAL"]
+    beats[4]["action_summary"] = "Andre holds the paper."
+    assert _codes(pr._prop_after_removal(beats, moved)) == ["PROP_AFTER_REMOVAL"]
+
+
+def test_beat_authored_holders_chapter_resets_and_near_drops():
+    beats = _beats("Andre waits.", "Bryce waits.", "Bryce waits.")
+    beats[0]["state_in"] = {"PROP_PAPER.holder": "CHAR_ANDRE"}
+    beats[1]["state_out"] = {"PROP_PAPER.holder": "CHAR_BRYCE"}
+    beats[2]["state_out"] = {"PROP_PAPER": "thrown away"}
+    bible = _bible(None)
+    assert cs.resolve(bible, beats, MATCH)[2]["state_out"]["PROP_PAPER.holder"] == cs.NOBODY
+    assert "PROP_HOLDER_NO_HANDOVER" in _codes(pr._prop_holder_findings(beats, bible))
+    chapters = _beats("Andre reads the paper.", "Bryce reads the paper.")
+    chapters[1]["chapter_id"] = "CH02"
+    found = pr._prop_holder_findings(chapters, _bible({"CH01": "CHAR_ANDRE", "CH02": "CHAR_BRYCE"}))
+    assert _codes(found) == ["PROP_HOLDER_NO_HANDOVER"]
+    near = _beats("Andre waits.", "Andre waits.")
+    res = cs.resolve(_bible({"B1": "CHAR_ANDRE"}, {"B2": "almost dropped"}), near, MATCH)
+    assert res[1]["state_out"]["PROP_PAPER.holder"] == "CHAR_ANDRE"
+
+
 @pytest.mark.parametrize("on", [True, False])
 def test_preprod_keeps_authored_holder_windows_only_with_the_flag(on):
     from core import preprod as P
