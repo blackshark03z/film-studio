@@ -2578,6 +2578,29 @@ class FilmQCEngine:
                 metrics["trim_window"]["trim_out_s"] = round(trim_out, 2)
                 metrics["trim_window"]["trimmed_duration_s"] = round(max(0.1, trim_out - trim_in), 2)
 
+        # Gate 3F: take drift (world_rules.take_drift_gate_v1, per-shot key `take_drift_gate`; absent = OFF, nothing runs).
+        # The KEPT window (after trim / reaction tail) is judged against the keyframe / plan: size by chained ORB zoom since
+        # the first frame, light by luma vs the planned time of day and the keyframe. A trip is a REJECT with origin MODEL;
+        # a trim that dropped a head and kept the drifted tail is recorded as origin PIPELINE (S510: trim [0..4.5] kept a
+        # drifted tail and QC passed it). Not-judged / unreadable is recorded, never a silent PASS.
+        if shot_spec.get("take_drift_gate"):
+            try:
+                from studio_face import kf_drift as _kd, take_drift as _td
+                kf_raw = shot_spec.get("first_frame_path")
+                kf_stats = _kd.frame_stats(Path(str(kf_raw))) if kf_raw and Path(str(kf_raw)).is_file() else None
+                tres = _td.judge(shot_spec, _td.analyse_clip(clip_path), (float(trim_in), float(trim_out)), kf_stats)
+                metrics["take_drift"] = tres
+                for line in _td.defect_text(tres):
+                    defects.append(f"DEFECT_{line}")
+                warnings.extend(_td.pipeline_text(tres))
+                if tres["status"] == "NOT_JUDGED":
+                    warnings.append("TAKE_DRIFT_UNCHECKED: clip unreadable or no plan to compare with")
+                elif tres.get("size_not_judged") == _td.LOST_REASON:   # a PASS on light alone must not hide it
+                    warnings.append(f"TAKE_DRIFT_UNCHECKED: size not judged, {_td.LOST_REASON}")
+            except Exception as te:   # recorded, never silent
+                metrics["take_drift"] = {"status": "NOT_RUN", "reason": f"{type(te).__name__}: {te}"[:200]}
+                warnings.append(f"TAKE_DRIFT_UNCHECKED: {metrics['take_drift']['reason']}")
+
         # Gate 3E: wardrobe drift (torso colour under the tracked face changes inside the kept window). Colour is a coarse
         # signal, so a hit is a REVIEW warning for the agent's eyes (never a defect, never an automatic trim).
         if face_gate_res is not None and face_gate_res.get("status") != "NOT_RUN" and not defects:
