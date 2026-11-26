@@ -308,6 +308,11 @@
   vs main + location-map, B+M CLEAN. Codex out of credits (no astra review). Merge note: extend inputs_sha256 with
   location_graph inputs when merging M + location-map. WP-A finishing its test run; WP-D resumed after network error.
 
+- 2026-11-26 WP-A claude/wp-a-inframe-list-ae968f (a5b098a7, 218 passed / 4 skipped rerun) and WP-D
+  claude/wp-d-scene-axis-e249be (de6254c0, 68 passed rerun) reviewed OK. All 6 pending branches (A, B, D, M,
+  location-map, director-inventory) pairwise merge-tree CLEAN. Merge order after agy: location-map, director-inventory,
+  B, D, M (+ location_graph inputs in inputs_sha256), A; then wire scene_axis_v1 into film_qc_engine.py:394 and start WP-L.
+
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
