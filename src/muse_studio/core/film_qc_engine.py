@@ -2090,7 +2090,7 @@ class FilmQCEngine:
         next hard cut, words after a pause that the ASR check dropped). Never shorter than ``trim_out``."""
         limits = [float(duration), float(speech_end_s) + float(tail_s)]
         limits += [float(c) for c in caps if c is not None]
-        limits += [float(c["t"]) - cls.HARD_CUT_MARGIN_S for c in cuts if float(c["t"]) > trim_out - 0.05]
+        limits += [float(c["t"]) - cls.HARD_CUT_MARGIN_S for c in cuts if float(c["t"]) >= trim_out - 0.05]
         limits += [float(p["end"]) - 0.15 for p in pauses if float(p["start"]) >= float(speech_end_s) - 0.05]
         return max(trim_out, round(min(limits), 2))
 

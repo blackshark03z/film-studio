@@ -106,6 +106,7 @@ def test_limits():
     assert out(caps=(4.2,)) == 4.6                                   # never shorter than the base window
     assert out(cuts=[{"t": 1.0}]) == 6.0                             # a cut before the window does not matter
     assert out(cuts=[{"t": 4.6}]) == 4.6                             # a cut right at the base end: no extension
+    assert out(cuts=[{"t": 4.6 - 0.05}]) == 4.6                      # the boundary the cut-in-window gate skips
     assert out(pauses=[{"start": 2.5, "end": 3.8}]) == 6.0           # a pause inside the line does not matter
     assert out(trim_out=6.5) == 6.5
 
