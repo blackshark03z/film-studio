@@ -6,7 +6,8 @@ key compiles exactly as before. Files written here:
 * `beats.directed.json`   {"schema_version", "source_sha256", "inputs_sha256", "beats"}; `source_sha256` is the hash of the
   source beat list (`beats.json`) the pass ran on, `inputs_sha256` the hash of the bible / blocking fields the pass reads
   (`inputs_sha256()`). A file whose two hashes match is authoritative (resume: no re-direct); a file that no longer
-  matches, or has no `inputs_sha256` (legacy), is stale and is rebuilt, never read.
+  matches, or has no `inputs_sha256` (legacy), is stale and is rebuilt, never read. Both files are written atomically
+  (temp file in the same folder, then `os.replace`): an interrupted write leaves the old file, never a broken one.
 * `director_pass_report.json`  what the pass added / adjusted / found, or the error that stopped it.
 
 The pass never runs twice inside one preprod `finish`: `finish` builds the directed candidate once, restages it, and
@@ -18,6 +19,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -49,29 +51,65 @@ def _pick(items: Any, keys: Sequence[str]) -> List[Dict[str, Any]]:
     return [{k: i[k] for k in keys if k in i} for i in (items if isinstance(items, list) else []) if isinstance(i, Mapping)]
 
 
+def _mark_sides(marks: Any) -> Dict[str, str]:
+    """`{character id: "left" | "right"}` of authored marks, normalised the way `blocking.resolve` does (a mark without a
+    valid side is dropped). The pass reads only the side of a mark (never depth / at)."""
+    from . import blocking
+    out: Dict[str, str] = {}
+    for cid, m in (marks.items() if isinstance(marks, Mapping) else []):
+        nm = blocking._norm_mark(m)
+        if nm:
+            out[str(cid)] = nm["side"]
+    return out
+
+
 def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
     """Hash of the story-bible fields `run_director_pass` reads (a field it does not read never changes the hash).
 
     Always read: character `id` / `name` / `axis_gaze` (the pass via blocking, preprod restage always); location `id` /
     `name` / `look_verbatim` / `lighting_mood`; `props_ledger` `id` / `name` / `keywords` / `state_tracking`;
-    `world_rules.muse_request_10s` (fill trims). Read only when `world_rules.blocking_v1` is JSON true (the blocking
-    marks): `scene_blocking` (per scene `present` and `marks` only), location `set_facts`. Per-beat `blocking` /
-    `contract` live in the beats and are covered by `source_sha256`."""
+    `world_rules.muse_request_10s` (fill trims). Read only when `world_rules.blocking_v1` is JSON true:
+    `scene_blocking` per scene `present` (who is in the scene at a beat) and the `side` of each authored mark (the
+    off-frame addressee's side). Not hashed: mark `depth` / `at` and location `set_facts` (they only shape the mark text
+    the pass never reads). Per-beat `blocking` / `contract` live in the beats and are covered by `source_sha256`."""
     b = bible if isinstance(bible, Mapping) else {}
     rules = b.get("world_rules") if isinstance(b.get("world_rules"), Mapping) else {}
     blocking = rules.get("blocking_v1") is True
     proj: Dict[str, Any] = {
         "blocking_v1": blocking, "request_10s": bool(rules.get(ScreenplayCompiler.REQUEST_10S_KEY)),
         "characters": _pick(b.get("characters"), ("id", "name", "axis_gaze")),
-        "locations": _pick(b.get("locations"), ("id", "name", "look_verbatim", "lighting_mood")
-                           + (("set_facts",) if blocking else ())),
+        "locations": _pick(b.get("locations"), ("id", "name", "look_verbatim", "lighting_mood")),
         "props_ledger": _pick(b.get("props_ledger"), ("id", "name", "keywords", "state_tracking")),
     }
     if blocking:
         sb = b.get("scene_blocking") if isinstance(b.get("scene_blocking"), Mapping) else {}
-        proj["scene_blocking"] = {str(k): {f: v[f] for f in ("present", "marks") if f in v}
-                                  for k, v in sb.items() if isinstance(v, Mapping)}
+        scenes: Dict[str, Any] = {}
+        for k, v in sb.items():
+            if not isinstance(v, Mapping):
+                continue
+            present = v.get("present") or []
+            scenes[str(k)] = {"present": [str(c) for c in present] if isinstance(present, (list, tuple)) else str(present),
+                              "marks": _mark_sides(v.get("marks"))}
+        proj["scene_blocking"] = scenes
     return hashlib.sha256(json.dumps(proj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Write `text` to `path` through a temp file in the same folder + `os.replace`: a cut write leaves the old file."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _read_json(path: Path) -> Any:
@@ -97,33 +135,44 @@ def _takes_shot_ids(project_dir: Path) -> List[str]:
     return sorted(ids)
 
 
+_NO_MANIFEST = "no shots_manifest.json maps them to beats"
+
+
+def _unmapped(frozen: Mapping[str, str]) -> bool:
+    """True when `frozen` was built without knowing which beats the stills / takes belong to (every beat is frozen)."""
+    return any(_NO_MANIFEST in why or "cannot be mapped" in why for why in frozen.values())
+
+
 def frozen_beat_ids(project_dir: Path, beats: Sequence[Mapping[str, Any]] = ()) -> Dict[str, str]:
     """`{beat_id: why}` of beats that already have an approved still or a take: the pass never re-frames them and the
     merge never folds them. (a) stills: `framing_gate.frozen_beats` (keyframes_index.json mapped through the manifest,
     every beat when stills exist but no manifest maps them); (b) takes recorded in `qc_audit_report.json`, mapped to
-    beats through the manifest or the beats' own `shot_id`, every beat when a take cannot be mapped."""
+    beats through the manifest or the beats' own `shot_id`, every beat when a take cannot be mapped. When stills / takes
+    cannot be mapped to beats, the fills of the previous directed file are frozen too (a fill is a beat with a shot)."""
     project_dir = Path(project_dir)
     out: Dict[str, str] = dict(framing_gate.frozen_beats(project_dir, beats))
     takes = _takes_shot_ids(project_dir)
-    if not takes:
-        return out
-    man = _read_json(project_dir / "shots_manifest.json")
-    shots = man.get("shots") if isinstance(man, dict) else man
-    by_shot: Dict[str, str] = {}
-    for s in shots or []:
-        if isinstance(s, dict) and s.get("shot_id") and s.get("beat_id"):
-            by_shot[str(s["shot_id"])] = str(s["beat_id"])
-    for b in beats:
-        if isinstance(b, Mapping) and b.get("shot_id") and b.get("beat_id"):
-            by_shot.setdefault(str(b["shot_id"]), str(b["beat_id"]))
-    for sid in takes:
-        bid = by_shot.get(sid)
-        if bid:
-            out.setdefault(bid, f"take recorded for {sid}")
-        else:
-            for b in beats:
-                if isinstance(b, Mapping) and b.get("beat_id"):
-                    out.setdefault(str(b["beat_id"]), f"take for {sid} cannot be mapped to a beat")
+    if takes:
+        man = _read_json(project_dir / "shots_manifest.json")
+        shots = man.get("shots") if isinstance(man, dict) else man
+        by_shot: Dict[str, str] = {}
+        for s in shots or []:
+            if isinstance(s, dict) and s.get("shot_id") and s.get("beat_id"):
+                by_shot[str(s["shot_id"])] = str(s["beat_id"])
+        for b in beats:
+            if isinstance(b, Mapping) and b.get("shot_id") and b.get("beat_id"):
+                by_shot.setdefault(str(b["shot_id"]), str(b["beat_id"]))
+        for sid in takes:
+            bid = by_shot.get(sid)
+            if bid:
+                out.setdefault(bid, f"take recorded for {sid}")
+            else:
+                for b in beats:
+                    if isinstance(b, Mapping) and b.get("beat_id"):
+                        out.setdefault(str(b["beat_id"]), f"take for {sid} cannot be mapped to a beat")
+    if _unmapped(out):
+        for bid in _fills_of(previous_directed(project_dir)):
+            out.setdefault(bid, "fill kept: stills / takes exist but cannot be mapped to beats")
     return out
 
 
@@ -140,6 +189,23 @@ def previous_directed(project_dir: Path) -> List[Dict[str, Any]]:
     """The beats of an existing `beats.directed.json` (any freshness), [] when there is none."""
     doc = _read_json(Path(project_dir) / DIRECTED_NAME)
     return [b for b in (doc.get("beats") if isinstance(doc, dict) else None) or [] if isinstance(b, dict)]
+
+
+def previous_for_rebuild(project_dir: Path, source_beats: Sequence[Mapping[str, Any]],
+                         frozen: Mapping[str, str]) -> List[Dict[str, Any]]:
+    """`previous_directed`, but a file that exists and cannot be read is an error when approved fills may be in it (a
+    frozen id outside the source beats, or stills / takes that cannot be mapped to beats): re-directing them from the
+    sources would change shots that already have a still. Delete the file only to accept that."""
+    path = Path(project_dir) / DIRECTED_NAME
+    if path.is_file():
+        doc = _read_json(path)
+        if not isinstance(doc, dict) or not isinstance(doc.get("beats"), list):
+            src_ids = {str(b.get("beat_id")) for b in source_beats if isinstance(b, Mapping)}
+            if _unmapped(frozen) or any(bid not in src_ids for bid in frozen):
+                raise DirectorPassError(
+                    f"{DIRECTED_NAME} is unreadable and approved stills / takes exist: its fills cannot be kept; "
+                    f"restore the file (or delete it to accept re-directing the fills)")
+    return previous_directed(project_dir)
 
 
 def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Mapping[str, str],
@@ -184,17 +250,17 @@ def write_directed(project_dir: Path, directed: Sequence[Mapping[str, Any]], pas
     # file next to a report of another input set
     slim = {k: v for k, v in pass_report.items() if k != "beats"}
     slim["beats_after"] = len(directed)
-    (project_dir / REPORT_NAME).write_text(json.dumps(slim, indent=2, ensure_ascii=False), encoding="utf-8")
-    (project_dir / DIRECTED_NAME).write_text(json.dumps({
+    _atomic_write(project_dir / REPORT_NAME, json.dumps(slim, indent=2, ensure_ascii=False))
+    _atomic_write(project_dir / DIRECTED_NAME, json.dumps({
         "schema_version": SCHEMA_VERSION, "source_sha256": pass_report["source_sha256"],
         "inputs_sha256": pass_report.get("inputs_sha256"), "beats": list(directed)},
-        indent=2, ensure_ascii=False), encoding="utf-8")
+        indent=2, ensure_ascii=False))
 
 
 def write_error(project_dir: Path, message: str, source_sha256: Optional[str] = None) -> None:
-    (Path(project_dir) / REPORT_NAME).write_text(json.dumps(
+    _atomic_write(Path(project_dir) / REPORT_NAME, json.dumps(
         {"schema_version": SCHEMA_VERSION, "error": message, "source_sha256": source_sha256},
-        indent=2, ensure_ascii=False), encoding="utf-8")
+        indent=2, ensure_ascii=False))
 
 
 def read_directed(project_dir: Path, source_beats: Sequence[Mapping[str, Any]],
@@ -224,7 +290,7 @@ def resolve(project_dir: Path, bible: Dict[str, Any], source_beats: List[Dict[st
         return directed, {"state": "resumed"}
     frozen = frozen_beat_ids(project_dir, source_beats)
     try:
-        report = direct(bible, source_beats, frozen, previous_directed(project_dir))
+        report = direct(bible, source_beats, frozen, previous_for_rebuild(project_dir, source_beats, frozen))
     except DirectorPassError as exc:
         write_error(project_dir, str(exc), beats_sha256(source_beats))
         raise
