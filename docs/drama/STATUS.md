@@ -264,6 +264,7 @@
   stays off Causal/Sound/QC/Gates files). Farmer sample v2 (projects/farmer25_s2) given to the idle AP1 session
   local_69e954fb (app cap = 5 working sessions): Phase A authoring + dry plan now (AP1 hand steps done up front);
   Phase B real run only on coordinator "run" after the 5 WP branches merge; target fewer than AP1's 43 hand steps.
+- 2026-11-26: all 6 children hit the 5-hour limit; resumed all 6 on the next Owner turn (same briefs).
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
