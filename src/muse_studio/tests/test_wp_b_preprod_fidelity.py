@@ -31,7 +31,7 @@ def test_the_two_world_rules_defaults_still_apply_and_the_answer_is_not_mutated(
 
 # ------------------------------------------------------------------------------------------------ S02
 def _two_chunk_project(tmp_path, second_loc="LOC_RING", second_first_action=None, second_chapter=None,
-                       second_transition=None):
+                       second_transition=None, second_opening=None, second_narration=None):
     """Two consecutive chunks that split the narration segments; every beat is a narration beat of scene 'S1'
     (the local id both chunk answers use)."""
     P, man, segs = _prepared(tmp_path)
@@ -58,6 +58,10 @@ def _two_chunk_project(tmp_path, second_loc="LOC_RING", second_first_action=None
                     kw["action_summary"] = second_first_action
                 if second_transition:
                     kw["transition_in"] = second_transition
+                if second_opening:
+                    kw["opening_state"] = second_opening
+                if second_narration:
+                    next(x for x in segs if x["id"] == sid)["text"] = second_narration
             beats.append(_beat("narration", [sid], **kw))
         (P / "preprod" / "answers" / f"chunk_{n:02d}.json").write_text(
             json.dumps({"chunk_id": ch["chunk_id"], "beats": beats}), encoding="utf-8")
@@ -84,6 +88,8 @@ def test_a_new_location_a_time_cue_or_a_new_chapter_still_opens_a_new_scene(tmp_
         "time cue": dict(second_first_action="Three hours later, Andre waits in the ring."),
         "fade": dict(second_transition="fade_in"),
         "chapter": dict(second_chapter="CH02"),
+        "time cue only in opening_state": dict(second_opening="Three hours later, Andre waits in the ring, hands empty."),
+        "time cue only in the source narration": dict(second_narration="The next morning, the ring was empty."),
     }
     for name, kw in cases.items():
         sub = tmp_path / name.replace(" ", "_")
@@ -145,3 +151,34 @@ def test_real_unlisted_characters_still_fail_hard():
     assert _unlisted("Bryce's hands rest on the ropes.", ["CHAR_A"]) == ["Bryce/CHAR_B"]
     assert _unlisted("Bryce's student and Bryce wait.", ["CHAR_A"]) == ["Bryce's student/CHAR_STUDENT", "Bryce/CHAR_B"]
     assert _unlisted("Andre and Bryce's student stand.", ["CHAR_A", "CHAR_B"]) == ["Bryce's student/CHAR_STUDENT"]
+
+
+def test_a_remote_word_outside_the_mode_segment_does_not_hide_a_location_jump():
+    # PHONE is only a prop here: the mode segment says listener VISIBLE
+    props = dict(location="LOC_2", dialogue="Hi.", speaker="Bryce Holden", addressee="CHAR_A",
+                 contract="Bryce Holden -> Andre Quinn; listener VISIBLE; gaze looking screen-left; "
+                          "props PROP_KEYS: held; PROP_PHONE: on the table")
+    assert len(_jump([_beat_mini("B01"), _beat_mini("B02", **props)])) == 1
+    # a character called "Pa" is not a public-address line, a dict contract is read by its mode
+    pa = dict(location="LOC_2", dialogue="Hi.", addressee="Pa", contract="Bryce Holden -> Pa; face to face; listener VISIBLE")
+    assert len(_jump([_beat_mini("B01"), _beat_mini("B02", **pa)])) == 1
+    remote = dict(location="LOC_2", dialogue="Hi.", contract={"mode": "phone call", "listener": "NONE"})
+    assert _jump([_beat_mini("B01"), _beat_mini("B02", **remote), _beat_mini("B03")]) == []
+
+
+def test_a_curly_apostrophe_is_the_same_possessive_name():
+    assert _unlisted("Bryce\u2019s student stands at the ropes.", ["CHAR_B"]) == ["Bryce's student/CHAR_STUDENT"]
+    assert _unlisted("Bryce\u2019s student stands at the ropes.", ["CHAR_STUDENT"]) == []
+    curly = _bible_possessive()
+    curly["characters"][-1]["name"] = "Bryce\u2019s student"
+    assert _unlisted("Bryce's student stands.", ["CHAR_B"], curly) == ["Bryce's student/CHAR_STUDENT"]
+
+
+# ------------------------------------------------------------------------------------------------ beat_merge flag
+def test_beat_merge_needs_the_json_true_not_a_string():
+    from muse_studio.core import beat_merge as bm
+    from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+    on = {"world_rules": {bm.KEY: True, ScreenplayCompiler.REQUEST_10S_KEY: True}}
+    assert bm.enabled(on) is True
+    for bad in ("false", "true", 1, "0"):
+        assert bm.enabled({"world_rules": {bm.KEY: bad, ScreenplayCompiler.REQUEST_10S_KEY: True}}) is False

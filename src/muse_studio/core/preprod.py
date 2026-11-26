@@ -38,7 +38,7 @@ try:
     from . import preprod_axis as axis_mod
     from . import kf_staging
     from . import beat_merge, director_wiring
-    from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _time_cue
+    from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import dialogue_budget
     from core.srt_diarizer import parse_srt
@@ -49,7 +49,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod_axis as axis_mod
     from core import kf_staging
     from core import beat_merge, director_wiring
-    from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _time_cue
+    from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 
 
 SCHEMA_VERSION = "preprod/1"
@@ -1301,16 +1301,24 @@ def _dialogue_groups(texts: List[str]) -> List[str]:
     return groups
 
 
-def _scene_continues(prev: Dict[str, Any], cur: Dict[str, Any]) -> bool:
+def _opens_with_time_cue(text: Any) -> bool:
+    """A time jump opens the text ("Three hours later, ..."): the rule director_pass applies to action_summary."""
+    m = _TIME_CUE.search(text) if isinstance(text, str) else None
+    return bool(m and m.start() <= 24)
+
+
+def _scene_continues(prev: Dict[str, Any], cur: Dict[str, Any], seg_by_id: Dict[str, Dict[str, Any]]) -> bool:
     """True when ``cur`` (first beat of a new chunk) carries on the scene of ``prev`` (last beat of the chunk before):
-    same chapter and location, same flashback state, no time cue and no fade / dissolve opening it."""
+    same chapter and location, same flashback state, no fade / dissolve opening it and no time cue in what it shows
+    (action_summary, opening_state) or in the source narration it carries."""
     if prev["_chunk"]["chapter_id"] != cur["_chunk"]["chapter_id"] or prev.get("location") != cur.get("location"):
         return False
     if bool(prev.get("is_flashback")) != bool(cur.get("is_flashback")):
         return False
-    if _time_cue(cur) or re.search(r"fade|dissolve|time|later", str(cur.get("transition_in") or ""), re.I):
+    if re.search(r"fade|dissolve|time|later", str(cur.get("transition_in") or ""), re.I):
         return False
-    return True
+    narration = [seg_by_id[i]["text"] for i in cur.get("narration") or [] if i in seg_by_id]
+    return not any(_opens_with_time_cue(t) for t in [cur.get("action_summary"), cur.get("opening_state"), *narration])
 
 
 def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[str, Any]]
@@ -1345,7 +1353,7 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
         local = (b["_chunk"]["chunk_id"], b.get("scene_id"))
         if local not in scene_of:
             joins = (prev_b is not None and prev_b["_chunk"]["chunk_id"] != local[0]
-                     and _scene_continues(prev_b, b))
+                     and _scene_continues(prev_b, b, seg_by_id))
             scene_of[local] = (scene_of[(prev_b["_chunk"]["chunk_id"], prev_b.get("scene_id"))] if joins
                                else f"{local[0]}::{local[1]}")
         b["_scene"] = scene_of[local]

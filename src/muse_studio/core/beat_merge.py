@@ -46,9 +46,9 @@ _PROTECTED_ROLES = ("insert", "reaction", "cutaway", "peak", "climax")
 
 
 def enabled(bible: Dict[str, Any]) -> bool:
-    """`beat_merge_v2` is on and the project requests 10 s clips (a missing key is OFF)."""
+    """`beat_merge_v2` is the JSON true (never a string such as "false") and the project requests 10 s clips (a missing key is OFF)."""
     rules = (bible or {}).get("world_rules") or {}
-    return bool(rules.get(KEY)) and bool(rules.get(ScreenplayCompiler.REQUEST_10S_KEY))
+    return rules.get(KEY) is True and bool(rules.get(ScreenplayCompiler.REQUEST_10S_KEY))
 
 
 def carry_flag(project_dir: Path, bible: Dict[str, Any]) -> None:

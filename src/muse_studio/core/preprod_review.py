@@ -29,14 +29,12 @@ try:
     from . import preprod as P
     from .film_ledger_lock import film_ledger_lock
     from .preprod_axis import beat_axis_findings
-    from .director_pass import _contract_mode
     from . import kf_staging
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core.film_ledger_lock import film_ledger_lock
     from core.preprod_axis import beat_axis_findings
-    from core.director_pass import _contract_mode
     from core import kf_staging
     from core.screenplay_compiler import ScreenplayCompiler
 
@@ -127,15 +125,16 @@ def _first_names(bible: Dict[str, Any]) -> Dict[str, Tuple[str, int]]:
         possessive = len(words) > 1 and re.fullmatch(r"[^\W\d_]+['’]s", words[0], re.I) is not None
         name = " ".join(words[1:]) if article else (" ".join(words) if possessive else "".join(words[:1]))
         if len(name) >= 3:
-            out[c["id"]] = (name, re.I if article or possessive else 0)
+            out[c["id"]] = (name.replace("’", "'"), re.I if article or possessive else 0)
     return out
 
 
 def _unlisted_in(text: str, present: List[str], firsts: Dict[str, Tuple[str, int]]) -> List[Tuple[str, str]]:
     """[(character id, name)] named in ``text`` who are not in ``present``. A name that only occurs inside a longer
     name of another character ("Bryce" in "Bryce's student") is that other character's mention, not theirs."""
+    text = text.replace("’", "'")   # a curly apostrophe is the same name (same length: offsets hold)
     hits = [(cid, name, m.start(), m.end()) for cid, (name, flags) in firsts.items()
-            for m in re.finditer(rf"(?<![\w'’-]){re.escape(name)}(?![\w-])", text, flags)]
+            for m in re.finditer(rf"(?<![\w'-]){re.escape(name)}(?![\w-])", text, flags)]
     found: List[Tuple[str, str]] = []
     for cid, name, a, z in hits:
         if cid in present or any(o != cid and oa <= a and z <= oz and (oz - oa) > (z - a)
@@ -147,15 +146,30 @@ def _unlisted_in(text: str, present: List[str], firsts: Dict[str, Tuple[str, int
 
 
 # ------------------------------------------------------------------------------------------------ code checks
-_REMOTE_MODE = re.compile(r"phone|remote|voice|video|\bPA\b|called|off-screen", re.I)  # as director_pass reads a contract
+# a remote line as director_pass reads a contract; "PA" (public address) only as the capital word, never a name "Pa"
+_REMOTE_MODE = re.compile(r"(?i:phone|remote|voice|video|called|off-screen)|\bPA\b")
 _INTERCUT_CUT = re.compile(r"intercut|parallel|cross-?cut", re.I)
 
 
+def _remote_mode(b: Dict[str, Any]) -> str:
+    """How the line reaches the listener: a dict contract's ``mode``; a string contract's mode segment (the one after
+    "Speaker -> Listener;", never a listener / gaze / props segment); and the addressee ("PHONE:<who>")."""
+    contract = b.get("contract")
+    parts = [str(b.get("addressee") or "")]
+    if isinstance(contract, dict):
+        parts.append(str(contract.get("mode") or ""))
+    elif isinstance(contract, str):
+        segs = contract.split(";")
+        if len(segs) > 1 and not re.match(r"\s*(?:listener|gaze|props)\b", segs[1], re.I):
+            parts.append(segs[1])
+    return " ".join(parts)
+
+
 def _is_intercut(b: Dict[str, Any]) -> bool:
-    """A beat marked as one end of an intercut: its line reaches the listener by phone / video / voice (the contract
-    mode ``director_pass`` reads), or its transition says intercut / parallel. director_pass keeps such a location
-    change inside one scene id, so the review does not call it a jump."""
-    return bool(_REMOTE_MODE.search(_contract_mode(b)) or _INTERCUT_CUT.search(str(b.get("transition_in") or "")))
+    """A beat marked as one end of an intercut: its line reaches the listener by phone / video / voice, or its
+    transition says intercut / parallel. director_pass keeps such a location change inside one scene id, so the review
+    does not call it a jump."""
+    return bool(_REMOTE_MODE.search(_remote_mode(b)) or _INTERCUT_CUT.search(str(b.get("transition_in") or "")))
 
 
 def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
