@@ -803,6 +803,17 @@ def test_variants_send_a_second_parallel_take_and_the_budget_counts_both(tmp_pat
     vids3 = [x["wave"] for x in w3.sent if x["wave"]["kind"] == "video"]
     assert len(vids3) == 1 and "--parallel-take" not in vids3[0]["spec_args"]   # falls back to plain
 
+    # GREEN shot with explicit takes>=2 (e.g. GREEN dialogue shot per OWNER_POLICY) also gets a parallel variant
+    w4 = World(tmp_path / "d", stills=(), video=("V1",), needs={}, variants=True, max_sends=10)
+    w4.manifest = None
+    shots4 = json.loads((w4.muse / "shots_manifest.json").read_text(encoding="utf-8"))
+    shots4["shots"][0]["generability"] = {"level": "GREEN", "reason": "one speaker", "takes": 2}
+    (w4.muse / "shots_manifest.json").write_text(json.dumps(shots4), encoding="utf-8")
+    out4, _ = w4.go()
+    vids4 = [x["wave"] for x in w4.sent if x["wave"]["kind"] == "video"]
+    assert len(vids4) == 2 and all("--parallel-take" in v["spec_args"] for v in vids4)
+    assert out4["sends"] == 2
+
 
 # 24: cleanup
 def test_cleanup_skips_a_junction_and_deletes_a_handoff_zip(tmp_path, monkeypatch):

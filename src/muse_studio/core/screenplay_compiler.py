@@ -1353,6 +1353,9 @@ class ScreenplayCompiler:
                 shots[-1]["staging"] = stage
             if dialogue_timing:
                 shots[-1]["dialogue_timing"] = dialogue_timing
+            transition_out_raw = str(b.get("transition_out") or "").strip()
+            if transition_out_raw:
+                shots[-1]["transition_out"] = transition_out_raw
             if pre_s:
                 shots[-1]["pre_action_s"] = pre_s
             if prop_state_carried:

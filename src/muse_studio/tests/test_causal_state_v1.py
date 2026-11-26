@@ -330,3 +330,25 @@ def test_take_chaining_defers_the_next_window_of_a_prop_first_seen_in_its_changi
     assert "bucket of nails" in on["S2"]["characters"]["CHAR_ANDRE"]["held_props"]
     assert "bucket of nails" not in on["S2"]["characters"][bryce]["held_props"]
     assert "bucket of nails" in on["S3"]["characters"][bryce]["held_props"]
+
+
+def test_conditional_locked_off_restraint_preserves_motivated_moves(tmp_path):
+    p = cf.make_project(tmp_path / "p", causal=True, treatment=True)
+    (p / "treatment.md").write_text(
+        "# Treatment\n```json\n"
+        + json.dumps({
+            "climax_beats": ["B5"],
+            "restraint_rules": [
+                "no camera move without a motivating action (post camera motion stays off on locked-off shots)"
+            ],
+        })
+        + "\n```\n",
+        encoding="utf-8",
+    )
+    t = cs.read_treatment(p)
+    assert t["locked_off"] is False and t["climax"] == ["B5"], t
+    manifest = _compile(p)
+    by_b = _by_beat(manifest)
+    assert by_b["B5"]["is_climax_closeup"] is True
+    assert any(s["post_camera_motion"] != "static" for s in manifest["shots"])
+

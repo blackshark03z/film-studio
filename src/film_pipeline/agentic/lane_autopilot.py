@@ -1176,7 +1176,10 @@ class Ctx:
     def _variant_ok(self, sid: str) -> bool:
         gen = self.manifest_shot(sid).get("generability")
         level = str((gen.get("level") if isinstance(gen, Mapping) else gen) or "").upper()
-        return level in ("RED", "AMBER") or bool(self.video[sid]["rejected"])
+        req_takes = 1
+        if isinstance(gen, Mapping) and isinstance(gen.get("takes"), int) and not isinstance(gen.get("takes"), bool):
+            req_takes = gen["takes"]
+        return level in ("RED", "AMBER") or req_takes >= 2 or bool(self.video[sid]["rejected"])
 
     def _variants_today(self, attempts: Sequence[Mapping[str, Any]]) -> int:
         today = datetime.fromtimestamp(self.now(), tz=timezone.utc).strftime("%Y-%m-%d")

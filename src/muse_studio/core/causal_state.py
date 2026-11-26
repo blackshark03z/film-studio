@@ -298,6 +298,14 @@ _LOCKED_RE = re.compile(
     r"no camera (?:move|movement)s?\b(?!\s+without)|never move the camera",
     re.IGNORECASE,
 )
+_CONDITIONAL_LOCK_RE = re.compile(
+    r"\b(?:without\s+(?:a\s+)?motivat\w*|unless\s+motivat\w*|(?:on|for|in)\s+locked[- ]?off\s+shots?)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_global_locked_rule(line: str) -> bool:
+    return bool(_LOCKED_RE.search(line)) and not bool(_CONDITIONAL_LOCK_RE.search(line))
 _RANGE_RE = re.compile(r"\b(B[A-Z]?\d+)\s*(?:[-–—]|to)\s*(B[A-Z]?\d+)\b")
 _BEAT_RE = re.compile(r"\bB[A-Z]?\d+\b")
 _CH_RE = re.compile(r"\bCH\d+\b")
@@ -372,10 +380,10 @@ def read_treatment(project_dir: Optional[Path]) -> Dict[str, Any]:
     text = path.read_text(encoding="utf-8", errors="replace")
     data = _json_block(text)
     rules = _rule_texts(data)
-    locked = next((r for r in rules if _LOCKED_RE.search(r)), None)
+    locked = next((r for r in rules if _is_global_locked_rule(r)), None)
     if locked is None:  # prose rule outside the JSON block (fenced code removed)
         prose = re.sub(r"```.*?```", "", text, flags=re.S)
-        locked = next((ln.strip() for ln in prose.splitlines() if _LOCKED_RE.search(ln)), None)
+        locked = next((ln.strip() for ln in prose.splitlines() if _is_global_locked_rule(ln)), None)
     climax = _climax_from_json(data)
     source = "json" if climax else ""
     if not climax:
