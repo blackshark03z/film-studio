@@ -342,6 +342,12 @@
   WARN rows in review_gate (status noted; audit crash = one WARN), payoff_v1 flag (default off) WARN PAYOFF_NO_PLANT.
   Codex no High on both. Coordinator rerun: 36 passed (wp_j, wp_n, preprod_review); merge-tree CLEAN vs integration
   and wp-o-k-compiler-8c0808. Not merged (waits for agy).
+- 2026-11-27 Owner "triển khai phần còn thiếu, đẩy nhanh": round 3 started WITHOUT waiting for agy (agy's dirty edits
+  on main are small: causal_state +23, screenplay_compiler +3; film_qc_engine/master_assembler clean). Hot-file
+  edits allowed on worktree branches only, rules in WP_COMMON_RULES "round 3". Streams (Sonnet high, from
+  claude/pre-agy-integration): POST L->Q + scene_axis wiring local_dbbd7393; CONTINUITY E->S local_12fa7097 (merges
+  wp-n-j before S); COMPILER C->R->I local_25ebc3ce (phase 1 schema now; phase 2 after coordinator merges O->K and
+  F->G into its branch; WP-I causal_state part after E->S). All 17 roadmap WPs now assigned (H, P cut).
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
