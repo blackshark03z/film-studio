@@ -242,7 +242,6 @@ def test_two_people_keep_the_two_shot_label():
 # ------------------------------------------------------------------- Codex round 1 (registry field + small fixes)
 def test_the_real_registry_schema_carries_max_cast_in_frame(tmp_path, monkeypatch):
     import json
-    import shutil
     import film_pipeline.providers.capability as capability
     src = capability.REGISTRY_DIR / "minimax.json"
     data = json.loads(src.read_text(encoding="utf-8"))
@@ -257,8 +256,8 @@ def test_the_real_registry_schema_carries_max_cast_in_frame(tmp_path, monkeypatc
         bible = fx.bible(blocking=True, extra_rules={"video_provider": "minimax", "video_model": model})
         assert ScreenplayCompiler.routed_cast_cap(bible) == 2
     finally:
+        monkeypatch.undo()   # restore REGISTRY_DIR before anything reloads, so later tests see the shipped registry
         capability.load_registry.cache_clear()
-    shutil.rmtree(folder)
     assert ScreenplayCompiler.routed_cast_cap(bible) is None   # the shipped registry sets no cap: no trim
 
 
