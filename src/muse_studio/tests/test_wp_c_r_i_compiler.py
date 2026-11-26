@@ -166,3 +166,76 @@ def test_listener_fill_uses_the_reaction_rule_only_with_persona_on():
     assert tone.endswith("mouth closed, breath held, eyes drop.")
     bible["characters"][1].pop("reaction_rules"); bible["characters"][1].pop("emotion_line", None)
     assert dp._listener_fill_args(beat, 0, B, A, "Andre", dp._Cast(bible), None)["action"] == stock
+
+
+# ------------------------------------------------------------------------------------------------ WP-I shot grammar
+import json  # noqa: E402
+
+from muse_studio.core import causal_state as cs  # noqa: E402
+
+
+def _treatment(tmp_path, rules=(), bands=None, scenes=None):
+    grammar = {"restraint_rules": [{"rule": r, "why": "test"} for r in rules]}
+    if bands:
+        grammar["bands"] = bands
+    data = {"treatment_version": 1, "grammar": grammar, **({"scenes": scenes} if scenes else {})}
+    (tmp_path / "treatment.md").write_text("# Treatment\n\n```json\n" + json.dumps(data) + "\n```\n", encoding="utf-8")
+    return tmp_path
+
+
+def _wide(**extra):
+    return {"beat_id": "B1", "chapter_id": "CH01", "location": "LOC_YARD", "scene_id": "S1", "characters_present": [A],
+            "framing": "Wide Shot", "action_summary": "Andre arrives at the farm gate.", **extra}
+
+
+def test_establishing_shot_gets_the_slow_push_from_a_treatment_rule(tmp_path):
+    proj = _treatment(tmp_path, ["Slow push on arrivals; never handheld."])
+    off = _shot(_bible(), _wide(), treatment_dir=proj)
+    on = _shot(_bible(shot_grammar_v1=True), _wide(), treatment_dir=proj)
+    assert off["camera_motion"] == "static"
+    assert on["camera_motion"] == "slow push in" and "slow push in" in on["compiled_prompt"]
+    # authored values win; a close-up insert and a dialogue shot stay as they were
+    assert _shot(_bible(shot_grammar_v1=True), _wide(camera_motion="slow pan"), treatment_dir=proj)["camera_motion"] == "slow pan"
+    assert _shot(_bible(shot_grammar_v1=True), _wide(framing="Close-up"), treatment_dir=proj)["camera_motion"] == "static"
+    line = _shot(_bible(shot_grammar_v1=True), _line(framing="Wide Shot"), treatment_dir=proj)
+    assert line["camera_motion"] == "static"
+
+
+def test_grammar_flag_off_or_not_true_is_byte_identical(tmp_path):
+    proj = _treatment(tmp_path, ["Slow push on arrivals."], bands=[{"id": "b2", "movement": "slow push"}],
+                      scenes={"S1": {"grammar_band": "b2"}})
+    plain = _shot(_bible(), _wide(), treatment_dir=proj)
+    assert _shot(_bible(shot_grammar_v1="true"), _wide(), treatment_dir=proj) == plain
+    assert _shot(_bible(), _line(), treatment_dir=proj) == _shot(_bible(), _line())
+
+
+def test_locked_off_restraint_beats_every_grammar_motion(tmp_path):
+    proj = _treatment(tmp_path, ["Camera is locked off throughout.", "Low angle on arrivals."])
+    shot = _shot(_bible(shot_grammar_v1=True), _wide(), treatment_dir=proj)
+    assert shot["camera_motion"] == "static" and shot["camera_angle"] == "low-angle"
+
+
+def test_negated_rules_are_not_read_as_requests(tmp_path):
+    proj = _treatment(tmp_path, ["Never push in on arrivals.", "No handheld on arrivals."])
+    assert cs.read_grammar(proj)["rules"] == []
+    assert _shot(_bible(shot_grammar_v1=True), _wide(), treatment_dir=proj)["camera_motion"] == "static"
+
+
+def test_scene_band_movement_applies_to_silent_shots_not_to_a_static_band(tmp_path):
+    bands = [{"id": "high", "movement": "slow push in"}, {"id": "low", "movement": "static or locked"}]
+    proj = _treatment(tmp_path, bands=bands, scenes={"S1": {"grammar_band": "high"}, "S2": {"grammar_band": "low"}})
+    beat = _silent(scene_id="S1")
+    assert _shot(_bible(shot_grammar_v1=True), beat, treatment_dir=proj)["camera_motion"] == "slow push in"
+    assert _shot(_bible(shot_grammar_v1=True), _silent(scene_id="S2"), treatment_dir=proj)["camera_motion"] == "static"
+
+
+def test_short_line_gets_a_shorter_used_window_and_a_long_line_keeps_the_clip():
+    short = _shot(_bible(shot_grammar_v1=True), _line(dialogue="It is mine."))
+    plain = _shot(_bible(), _line(dialogue="It is mine."))
+    assert plain["target_trim_duration_s"] is None and plain["duration_s"] == 10.0
+    assert short["duration_s"] == 10.0 and 4.0 <= short["target_trim_duration_s"] <= 5.5
+    assert short["dialogue_timing"] == plain["dialogue_timing"]
+    assert ScreenplayCompiler.short_line_window_warning(short) is None
+    assert ScreenplayCompiler.short_line_window_warning(plain)
+    long_line = " ".join(["word"] * 17) + "."
+    assert _shot(_bible(shot_grammar_v1=True), _line(dialogue=long_line))["target_trim_duration_s"] is None

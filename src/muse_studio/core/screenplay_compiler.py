@@ -155,6 +155,9 @@ class ScreenplayCompiler:
     # A line this short in a window this long invites padding or repeating ("The bet. The bet.", P1 S07).
     SHORT_LINE_MAX_WORDS = 3
     SHORT_LINE_WINDOW_S = 8.0
+    # shot_grammar_v1: used window of a dialogue shot that fits with room to spare (floor, and the longest line shortened)
+    DIALOGUE_FIT_MIN_S = 4.0
+    DIALOGUE_FIT_MAX_S = 8.0
 
     # Silent / action clip lengths. Muse renders every shot natively at 10 s (Owner 2026-11-25); a 5 s request is a
     # 10 s render cut down by the Muse agent, so every shot REQUESTS 10 s and we choose the used window by trim.
@@ -331,7 +334,7 @@ class ScreenplayCompiler:
             return None
         window = timing.get("speech_window_s") or [0.0, 0.0]
         speech_s = float(window[1]) - float(window[0])
-        shot_s = float(shot.get("duration_s") or 0.0)
+        shot_s = float(shot.get("target_trim_duration_s") or shot.get("duration_s") or 0.0)   # shot_grammar_v1 trims it
         if max(shot_s, speech_s) < cls.SHORT_LINE_WINDOW_S:
             return None
         return (
@@ -985,6 +988,9 @@ class ScreenplayCompiler:
         cs_states = _causal.resolve(bible, beats, cls._match_window_key) if _causal.causal_enabled(bible) else None
         # treatment_v1 (default OFF): treatment.md restraint governs post motion, its curve picks the climax
         treatment = _causal.read_treatment(treatment_dir) if _causal.treatment_enabled(bible) else {}
+        # shot_grammar_v1 (default OFF): the treatment's grammar table sets motion / angle and dialogue shot length
+        grammar = _causal.read_grammar(treatment_dir) if _causal.grammar_enabled(bible) else {}
+        grammar_on = _causal.grammar_enabled(bible)
         causal_warnings: List[str] = []
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
@@ -1120,6 +1126,15 @@ class ScreenplayCompiler:
             if lg_graph is not None and not (b.get("lighting_mood") or "").strip():
                 lighting_mood = _lgraph.lighting_for(bible, b, lg_graph) or lighting_mood  # location_graph_v1
             raw_cam_motion = (b.get("camera_motion") or "static").strip()
+            if grammar:   # shot_grammar_v1 (WP-I): the treatment's grammar fills what the beat leaves open
+                cam_g = _causal.shot_camera(
+                    grammar, b, framing, new_scene=(chapter_id != prev_chapter) or (loc_id != prev_location),
+                    eligible=not (cutaway_type or state_insert or source_action or listener_reaction
+                                  or kf_staging.is_insert_item(b) or kf_staging.framing_tier(framing) == "close"
+                                  or str(b.get("shot_role") or "").strip().lower() in ("insert", "reaction", "cutaway")))
+                camera_angle = camera_angle or cam_g.get("angle")
+                if cam_g.get("motion") and raw_cam_motion.lower() in ("", "static", "locked", "locked-off", "none"):
+                    raw_cam_motion = cam_g["motion"]
             is_static_motion = raw_cam_motion.lower() in ("", "static", "locked", "locked-off", "none")
             force_native_cam = bool(b.get("force_native_camera_motion"))
             allow_camera_motion = (not is_static_motion) and ((not bool(dialogue)) or force_native_cam)
@@ -1208,6 +1223,12 @@ class ScreenplayCompiler:
                 else:
                     dialogue_timing = cls.estimate_dialogue_timing(dialogue, shot_duration_s)
                 speech_end = dialogue_timing["speech_window_s"][1]
+                if grammar_on and dialogue_timing["status"] == "FITS":
+                    # shot_grammar_v1 (WP-I): the used window follows the line, not a fixed 10 s: speech end + the tail,
+                    # rounded up to 0.5 s. The clip is still requested at 10 s; a long line keeps the whole clip.
+                    want = math.ceil((speech_end + cls.SPEECH_TAIL_S) * 2) / 2
+                    if want <= cls.DIALOGUE_FIT_MAX_S:
+                        target_trim_s = max(cls.DIALOGUE_FIT_MIN_S, want)
                 if pre_s:
                     pre_window = (
                         f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouth closed, natural breath, "
