@@ -120,6 +120,42 @@ _SETUP = re.compile(r"\b(?:lung\w*|reach\w* (?:out|for|toward|towards)|reaching|
 _RESULT = re.compile(r"\b(?:on the (?:floor|carpet|ground|counter|table|desk)|hits the|lands?|falls?|lies|lying|"
                      r"red line|mark on|bruise|broken|snapped|torn|spilled|scattered|now holds|empty)\b", re.I)
 _RESULT_ONLY = re.compile(r"\b(?:has|have|had) (?:just |already )?(\w+)\b|\balready (\w+ed)\b", re.I)
+# chain_fill_v1: the object of a release / reach, read from the beat text and matched against the props ledger.
+# Precision first: only a plainly stated action gets a fill; anything hedged, aimed at someone, picked up again or
+# (for a reach) not confirmed by the ledger stays a finding.
+_HEDGED = re.compile(
+    r"[\"“”]|n't\b|\b(?:not|never|no|without|if|unless|until|before|after|when|whether|though|or|instead|almost|nearly|"
+    r"barely|about|going|ready|can|could|will|would|may|might|must|should|lets?|lest|has|have|had|said|told|tries|"
+    r"tried|means?|meant|mimes?|mimed|miming|(?:threaten|pretend|want|imagin|dream|remember|pictur|say|ask|tell|stop|"
+    r"refus|fear|expect|wish|plan|decid|fake|feint|motion|gestur|prepar|begin|start|seem|appear|try|photo|video|"
+    r"flashback|recall|describ|story|fantas)\w*|in (?:his|her|their|my|\w+'s) (?:mind|head|memory)|"
+    r"how|each|every|whenever|always|usually|often|sometimes|who|which|that)\b", re.I)
+# what may follow a released object in its sentence: only a direction that leaves it lying about (not "to Ivan",
+# "into her bag", "on the hook", and no further clause that could qualify the action)
+_OPEN_TAIL = re.compile(r"(?:\s+(?:down|away|aside|hard|on purpose|(?:toward|towards|at|across|off|from) the \w+|"
+                        r"to the (?:floor|ground)))*\s*", re.I)
+# words that show (or may show) what became of a released object
+_AFTERMATH = re.compile(
+    r"\b(?:it|them|catch\w*|caught|pick\w*|retriev\w*|recover\w*|grab\w*|snatch\w*|(?:takes?|taking|took)\s+(?:the|his|her|their)|taken|pocket\w*|"
+    r"hands (?:it|the)|hold\w*|held|sav(?:e|es|ed|ing)|scoop\w*|gather\w*|finds?|found|bounc\w*|"
+    r"miss(?:es|ed|ing)?|instead)\b", re.I)
+# the take of a reached prop shown or handed over on screen
+_OTHER_TAKE = re.compile(r"\b(?:pick\w*|takes?|taking|took|lifts? (?:it|the)|catch\w*|caught|hands|handed|gives?|gave|"
+                         r"passes|passed|offers?|slides|pushes)\b", re.I)
+_PARTICLE = r"(?:(?:down|over|away|aside|off|out|up)\s+)?"
+_OBJECT_DET = r"(?:the|a|an|her|his|their|its|my|this|that|\w+'s)"
+_OBJECT_END = (r"(?=\s*(?:[.,;:!?]|$)|\s+(?:and|but|on|from|in|into|inside|off|onto|to|toward|towards|across|down|away|"
+               r"aside|over|with|as|while|then|that|without|before|after|at|beside|near)\b)")
+_HANDLING = re.compile(r"\b(?:%s|lift|hold|pick|grip|catch|seize)(?:s|es|ing)?\b(?=\s+%s%s\s)"
+                       % ("|".join(_ACTION_VERBS), _PARTICLE, _OBJECT_DET), re.I)
+# between the handled object and "it" only "off Ivan's shoulder", "with one hand", "and" may stand (no other object)
+_CARRIED_OVER = re.compile(r"(?:\s+(?:off|from|out of|with|in|on|of|up)\s+(?:the|a|an|her|his|their|its|one|both|\w+'s)"
+                           r"(?:\s+(?!and\b|then\b)\w+){1,2}?)*\s*,?(?:\s*\b(?:and|then)\b)*\s*", re.I)
+_REACH_FOR = re.compile(r"\breaches\b(?:\s+out)?\s+(?:for|toward|towards)\b", re.I)
+_PLACE_STATE = re.compile(r"(?:in|on|under|beside|near|at|by|behind|against|across|into)\b", re.I)
+_IN_MOTION = re.compile(r"\b(?:\w*air\w*|mid[- ]?\w+|flight|fly\w*|flies|fall\w*|tumbl\w*|sail\w*|spin\w*|roll\w*|"
+                        r"slid\w*|mov\w*|motion|transit|way|toward\w*|heading)\b", re.I)
+_IN_SOMEONES_HAND = re.compile(r"\b(?:held|holds?|holding|gripped|worn|wears|carried)\b|'s\b", re.I)
 _BUSINESS = re.compile(
     r"\b(?:walk\w*|turn\w*|lean\w*|hold\w*|holding|step\w*|look\w*|glanc\w*|lift\w*|lower\w*|set\w*|pick\w*|"
     r"point\w*|fold\w*|sit\w*|sits|stand\w*|work\w*|typ\w*|pour\w*|adjust\w*|straighten\w*|jab\w*|scan\w*|"
@@ -203,6 +239,7 @@ class _Fill:
     source_excerpt: str = ""
     source_beat_id: str = ""
     turn: bool = False           # scene_turn_v1: the reaction to the scene's turn line (planned last, placed first in its slot)
+    trailing: bool = False       # chain_fill_v1: completes the beat before it (placed ahead of everything in its slot)
 
 
 # --------------------------------------------------------------------------------------------- helpers
@@ -472,6 +509,130 @@ def _finished_actions(text: str) -> List[Tuple[str, str, int, int]]:
     return out
 
 
+def chain_fill_enabled(bible: Dict[str, Any]) -> bool:
+    return ((bible or {}).get("world_rules") or {}).get("chain_fill_v1") is True   # only JSON true
+
+
+def _ledger(bible: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [p for p in bible.get("props_ledger") or [] if isinstance(p, dict) and p.get("id") and _t(p.get("name"))]
+
+
+def _prop_words(p: Dict[str, Any]) -> List[str]:
+    return [w for w in [_t(p.get("name")).lower()] + [str(k).strip().lower() for k in p.get("keywords") or []] if w]
+
+
+def _the(name: str) -> str:
+    return name if re.match(rf"{_OBJECT_DET}\s", name, re.I) else f"the {name}"
+
+
+def _head_noun(name: str) -> str:
+    """"mug" for "coffee mug", "bag" for "bag of money"."""
+    return (re.split(r"\s+(?:of|with|for)\s+|\s*\(", name.lower())[0].split() or [""])[-1]
+
+
+def _slug(ident: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", re.sub(r"^(?:prop|char)_", "", str(ident).lower()))
+
+
+def _object_prop(rest: str, props: List[Dict[str, Any]]) -> Optional[Tuple[Dict[str, Any], int]]:
+    """(prop, end offset) when the object phrase that opens `rest` is a ledger prop. The phrase ends in the prop's head
+    noun ("the coffee" is not the coffee mug), only the prop's own words stand before it, and nothing follows it
+    inside the phrase ("the phone cord" is not the phone)."""
+    hits: Dict[str, Tuple[Dict[str, Any], int]] = {}
+    for p in props:
+        words = _prop_words(p)
+        own = "|".join(sorted({re.escape(t) for w in words for t in w.split()}, key=len, reverse=True))
+        head = _head_noun(_t(p.get("name")))
+        for w in words:
+            if w.split()[-1] != head:
+                continue
+            m = re.match(rf"\s+{_PARTICLE}{_OBJECT_DET}\s+(?:(?:{own})\s+){{0,2}}?{re.escape(w)}{_OBJECT_END}", rest, re.I)
+            if m and m.end() > hits.get(str(p["id"]), (p, 0))[1]:
+                hits[str(p["id"])] = (p, m.end())
+    longest = max((end for _, end in hits.values()), default=0)
+    best = [h for h in hits.values() if h[1] == longest]
+    return best[0] if len(best) == 1 else None   # "her mug" with two mugs in the ledger names neither
+
+
+def _plainly_done(before: str, cast: "_Cast") -> bool:
+    """`before` is the sentence up to a verb: nothing in it hedges the action, and a person (or "and", "then", a comma)
+    stands right before the verb."""
+    if _HEDGED.search(before):
+        return False
+    lead = re.sub(r"(?:\s+\w+ly)+$", "", before.rstrip())
+    if re.search(r"(?:,|\b(?:and|then|he|she|they))$", lead, re.I):
+        return True
+    mention = cast.last_mention(lead)
+    return bool(mention) and mention[0] == len(lead)
+
+
+def _released_prop(text: str, verb: str, props: List[Dict[str, Any]],
+                   cast: "_Cast") -> Optional[Tuple[Dict[str, Any], str]]:
+    """(prop, exact excerpt) of a plainly stated release of a ledger prop: its direct object, or "it" / "them" standing
+    for the object of the last handling verb earlier in the sentence. A release aimed at a person or into something
+    does not count."""
+    for m in re.finditer(rf"\b{_verb_present(verb)}\b", text, re.I):
+        before = text[:m.start()]
+        sentence_start = max(before.rfind(c) for c in ".;!?") + 1
+        sentence = text[sentence_start:m.start()]
+        if not _plainly_done(sentence, cast):
+            continue
+        rest = text[m.end():]
+        if re.match(r"\s+(?:off|out|up)\b" if verb == "knock" else r"\s+(?:over|off|out|up)\b", rest, re.I):
+            continue
+        hit = _object_prop(rest, props)
+        if hit:
+            prop, start, stop = hit[0], m.start(), m.end() + hit[1]
+        else:
+            pronoun = re.match(rf"\s+{_PARTICLE}(?:it|them)\b", rest, re.I)
+            handled = list(_HANDLING.finditer(sentence))
+            if not (pronoun and handled):
+                continue
+            hit = _object_prop(sentence[handled[-1].end():], props)
+            if not hit or not _CARRIED_OVER.fullmatch(sentence[handled[-1].end() + hit[1]:]):
+                continue
+            prop, start, stop = hit[0], sentence_start + handled[-1].start(), m.end() + pronoun.end()
+        tail = re.split(r"[.;!?]", text[stop:])[0]
+        if not _OPEN_TAIL.fullmatch(tail):
+            continue
+        if verb == "knock" and not re.search(r"\b(?:over|off|from|out of|down)\b", re.split(r"[.;!?]", rest)[0], re.I):
+            continue   # "knocks the mug twice" moves nothing
+        return prop, text[start:stop].strip()
+    return None
+
+
+def _reached_prop(beats, i: int, start: int, end: int, props: List[Dict[str, Any]],
+                  cast: "_Cast") -> Optional[Tuple[str, Dict[str, Any], str]]:
+    """(actor id, prop, exact excerpt) when beat i ends on "<Name> reaches for the <prop>", the props ledger puts the
+    prop in that person's hand in one of the next two shots, and no shot shows how it got there."""
+    text = _t(beats[i].get("action_summary"))
+    for m in _REACH_FOR.finditer(text):
+        hit = _object_prop(text[m.end():], props)
+        if not hit or not re.fullmatch(r"\s*[.!]?\s*", text[m.end() + hit[1]:]):
+            continue   # "... but misses": the beat says what happened to the reach
+        before = re.split(r"[.;!?]", text[:m.start()])[-1]
+        subject = re.sub(r"\s+(?:slowly|quickly|quietly|suddenly|then)$", "", before.strip(), flags=re.I).lower()
+        actor = next((cid for phrase, cid in cast.tokens if phrase == subject), None)
+        if not actor:
+            continue
+        names = "|".join(sorted((re.escape(p) for p, c in cast.tokens if c == actor), key=len, reverse=True))
+        held = re.compile(rf"\bin\s+(?:{names})'s\s+(?:\w+\s+)?(?:hands?|grip|fist|fingers|palms?)\b|"
+                          rf"\b(?:held|gripped|carried)\s+(?:by|in)\s+(?:{names})\b(?!')", re.I)
+        tracking = hit[0].get("state_tracking") or {}
+        state_of = lambda j: _t(tracking.get(beats[j].get("beat_id")))
+        if any(held.search(state_of(j)) for j in range(max(start, i - 1), i + 1)):
+            continue   # already in hand: nothing is missing
+        for j in range(i + 1, min(end, i + 3)):
+            if _OTHER_TAKE.search(_t(beats[j].get("action_summary"))):
+                break
+            state = state_of(j)
+            if state:
+                if held.search(state) and not re.search(r"\b(?:not|no longer|never)\b", state, re.I):
+                    return actor, hit[0], text[m.start():m.end() + hit[1]].strip()
+                break
+    return None
+
+
 def _peak_score(b: Dict[str, Any], is_last: bool) -> int:
     text = f"{_t(b.get('action_summary'))} {_t(b.get('subtext'))}"
     score = 2 * len(_PEAK.findall(text))
@@ -729,15 +890,19 @@ def _check_chains(beats, cast) -> List[Dict[str, Any]]:
                     if not _SETUP.search(text) and not any(_SETUP.search(t) for t in prev):
                         rows.append(_finding("CHAIN_ACTION_WITHOUT_SETUP", b,
                                              f"'{verb}' with no approach/reach shown before it", verb=verb))
-                if verb in _RELEASE_VERBS:
-                    later_text = " ".join(_t(beats[j].get("action_summary")) for j in range(i, min(end, i + 4)))
-                    after_verb = text.lower().split(verb, 1)[-1]
-                    obj = re.search(r"\bthe ([a-z]+(?: [a-z]+)?)", after_verb)
-                    obj_seen = bool(obj) and later_text.lower().count(obj.group(1)) > 1
-                    if not _RESULT.search(later_text) and not obj_seen:
-                        rows.append(_finding("CHAIN_ACTION_WITHOUT_RESULT", b,
-                                             f"'{verb}' with no visible result in the next shots", verb=verb))
+                if verb in _RELEASE_VERBS and _result_missing(beats, i, end, verb):
+                    rows.append(_finding("CHAIN_ACTION_WITHOUT_RESULT", b,
+                                         f"'{verb}' with no visible result in the next shots", verb=verb))
     return rows
+
+
+def _result_missing(beats, i: int, end: int, verb: str) -> bool:
+    """Beat i releases something and neither it nor the next shots show what became of it."""
+    later_text = " ".join(_t(beats[j].get("action_summary")) for j in range(i, min(end, i + 4)))
+    after_verb = _t(beats[i].get("action_summary")).lower().split(verb, 1)[-1]
+    obj = re.search(r"\bthe ([a-z]+(?: [a-z]+)?)", after_verb)
+    obj_seen = bool(obj) and later_text.lower().count(obj.group(1)) > 1
+    return not _RESULT.search(later_text) and not obj_seen
 
 
 def _runs_by_scene(beats) -> List[Tuple[int, int]]:
@@ -825,7 +990,8 @@ def run_director_pass(
     cap = max(1, int(len(source) * cfg.max_fill_ratio)) if cfg.max_fill_ratio > 0 else 0  # a tiny scene still gets its wide
     rank = {c: i for i, c in enumerate(FILL_PRIORITY)}
     # an approved shot (its id has a still or a take) has first claim on the cap, so a new fill never pushes it out
-    frozen_ids = cfg.frozen_beat_ids if turns is not None else frozenset()   # scene_turn_v1 only; off = HEAD order
+    new_fills = turns is not None or chain_fill_enabled(bible)   # scene_turn_v1 / chain_fill_v1; off = HEAD order
+    frozen_ids = cfg.frozen_beat_ids if new_fills else frozenset()
     ordered = sorted(fills, key=lambda f: (0 if f.beat["beat_id"] in frozen_ids else 1, rank[f.cls],
                                            0 if f.turn else 1, f.before_index))
     kept, dropped = ordered[:cap], ordered[cap:]
@@ -1407,15 +1573,18 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
 
     if blk_states:
         _plan_bridges(beats, runs, blk_states, bible, cast, add)
-    _plan_chain_fills(beats, cast, cfg, drafter, rejected, add)
+    chain_props = _ledger(bible) if chain_fill_enabled(bible) else None   # None = off
+    _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, chain_props)
     _plan_onlookers(beats, runs, bible, add)
     _plan_prop_inserts(beats, bible, add)
+    if chain_props:   # after the older planners: a result insert never renumbers the id of another fill
+        _plan_result_fills(beats, chain_props, cast, cfg, fills, add)
     if scene_turn_enabled(bible):   # last: a turn reaction never renumbers the id of another fill
         _plan_turn_reactions(beats, runs, scene_turns(beats), cast, blk_states, fills, add)
     return fills
 
 
-def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add) -> None:
+def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, props=None) -> None:
     for start, end in _runs_by_scene(beats):
         for i in range(start, end):
             b = beats[i]
@@ -1443,6 +1612,19 @@ def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add) -> None:
                 later = [beats[j] for j in range(i + 1, min(end, i + 3))]
                 if any(_shown_actions(_t(x.get("action_summary"))) for x in later):
                     continue
+                reached = _reached_prop(beats, i, start, end, props, cast) if props else None   # chain_fill_v1
+                if reached:
+                    actor, prop, excerpt = reached
+                    f = add("chain_step", i + 1, b,
+                            f"'{excerpt}' is never completed on screen; the action is shown",
+                            series=f"reach_{_slug(actor)}_{_slug(prop.get('id'))}_",   # id follows the content
+                            framing="Medium Wide Shot",
+                            action=f"{cast.name(actor)} takes hold of {_the(_t(prop.get('name')))}.",
+                            characters=[actor], lead_face=False,
+                            generability=("AMBER", "hand action on a prop; framed medium wide so hands stay small"),
+                            source_excerpt=excerpt, source_beat_id=b.get("beat_id"))
+                    f.trailing = True
+                    continue
                 if not (cfg.use_drafter and drafter):
                     rejected.append({"class": "chain_step", "anchor_beat_id": b.get("beat_id"),
                                      "reason": "setup without action: no rule can name the missing step "
@@ -1463,6 +1645,58 @@ def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add) -> None:
                     characters=[actor] if actor else [], lead_face=False,
                     generability=("AMBER", "drafted chain step; review before stills"),
                     source_excerpt=draft["source_excerpt"], source_beat_id=draft["source_beat_id"])
+
+
+def _plan_result_fills(beats, props, cast, cfg, fills, add) -> None:
+    """chain_fill_v1: a ledger prop is thrown / dropped / broken and neither the next shots nor the rest of the beat
+    show what became of it: one insert of the object directly after the action. A landing needs the props ledger to
+    name the resting place right after the action; a smashed or broken object needs no place."""
+    for start, end in _runs_by_scene(beats):
+        for i in range(start, end):
+            b = beats[i]
+            text = _t(b.get("action_summary"))
+            later = [_t(beats[j].get("action_summary")) for j in range(i + 1, min(end, i + 4))]
+            if any(f.cls == "prop_insert" and f.before_index == i + 1 for f in fills):
+                continue   # one object insert per cut
+            for verb in _shown_actions(text):
+                # a spill leaves the liquid, not the ledger object, so it gets no insert
+                released = (_released_prop(text, verb, props, cast)
+                            if verb in _RELEASE_VERBS - {"spill"} and _result_missing(beats, i, end, verb) else None)
+                if not released:
+                    continue
+                prop, excerpt = released
+                rest = text.split(excerpt, 1)[-1]
+                if _HEDGED.search(rest):
+                    continue   # the rest of the beat qualifies it
+                after = " ".join([rest] + later).lower()
+                if _AFTERMATH.search(after) or any(re.search(rf"\b{re.escape(w)}\b", after) for w in _prop_words(prop)):
+                    continue   # seen or handled again: the result may be on screen, or differ
+                name = _the(_t(prop.get("name")))
+                head = _head_noun(_t(prop.get("name")))
+                plural = head.endswith("s") and not head.endswith("ss")
+                # only the state right after the action: a later one may follow from events in between
+                tracking = prop.get("state_tracking") or {}
+                state = _t(tracking.get(beats[i + 1].get("beat_id"))) if i + 1 < end else ""
+                state = re.sub(r"^gone\b[,;]?\s*", "", state, flags=re.I)
+                if _IN_SOMEONES_HAND.search(state):
+                    continue   # the ledger says someone has it right after: no object left lying
+                if verb in ("smash", "break"):
+                    result = f"{name} {'lie' if plural else 'lies'} broken"
+                elif _PLACE_STATE.match(state) and not _IN_MOTION.search(state):
+                    result = f"{name} {'land' if plural else 'lands'}, {state.rstrip('.')}"
+                else:
+                    continue   # no resting place in the ledger: it may have been caught or still be moving
+                f = add("chain_step", i + 1, b, f"'{excerpt}' has no visible result; the object is shown",
+                        series=f"result_{verb}_{_slug(prop.get('id'))}_",   # id follows the content
+                        framing="Insert Shot",
+                        action=f"Insert: {result}. Framed tight on the object; no hands, no face in frame.",
+                        characters=[], lead_face=False, generability=("GREEN", "object alone at rest"),
+                        source_excerpt=excerpt, source_beat_id=b.get("beat_id"))
+                f.trailing = True
+                f.beat["shot_role"], f.beat["cutaway_type"] = "insert", "prop_insert"
+                if cfg.request_10s:
+                    f.beat.pop("duration_s", None)   # an insert is a short use by role (see _base_fill)
+                break
 
 
 def _check_draft(draft: Any, beats: List[Dict[str, Any]]) -> Tuple[bool, str]:
@@ -1601,7 +1835,8 @@ def _merge(source: List[Dict[str, Any]], fills: List[_Fill], cfg: DirectorPassCo
     out: List[Dict[str, Any]] = []
     for i in range(len(source) + 1):
         # a scene-turn reaction follows its line directly: before the next scene's establishing shot
-        for f in sorted(by_index.get(i, []), key=lambda f: (-2 if f.turn else order_in_slot[f.cls], rank[f.cls])):
+        for f in sorted(by_index.get(i, []), key=lambda f: (-3 if f.trailing else -2 if f.turn else order_in_slot[f.cls],
+                                                            rank[f.cls])):
             out.append(f.beat)
         if i < len(source):
             out.append(source[i])
