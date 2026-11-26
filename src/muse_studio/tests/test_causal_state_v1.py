@@ -17,7 +17,7 @@ from muse_studio.core.keyframe_composer import KeyframeComposer
 from muse_studio.core.screenplay_compiler import ScreenplayCompiler
 
 GOLDEN_OFF = "61cd2d1d0b0bb892361f8807d7f1fbdfb446cda9861550d5c37e6c933f57124e"
-GOLDEN_OFF_BLOCKING = "2ae571ab009c759d559df3f00c8a3efabf89624d744ce0cc6a004019a1216c44"
+GOLDEN_OFF_BLOCKING = "8c52f15f660a1c571a375466b8c48ab36ab70f76bfc737f98a219fe388bb9ef8"
 
 
 def _compile(project: Path):
@@ -330,3 +330,25 @@ def test_take_chaining_defers_the_next_window_of_a_prop_first_seen_in_its_changi
     assert "bucket of nails" in on["S2"]["characters"]["CHAR_ANDRE"]["held_props"]
     assert "bucket of nails" not in on["S2"]["characters"][bryce]["held_props"]
     assert "bucket of nails" in on["S3"]["characters"][bryce]["held_props"]
+
+
+def test_conditional_locked_off_restraint_preserves_motivated_moves(tmp_path):
+    p = cf.make_project(tmp_path / "p", causal=True, treatment=True)
+    (p / "treatment.md").write_text(
+        "# Treatment\n```json\n"
+        + json.dumps({
+            "climax_beats": ["B5"],
+            "restraint_rules": [
+                "no camera move without a motivating action (post camera motion stays off on locked-off shots)"
+            ],
+        })
+        + "\n```\n",
+        encoding="utf-8",
+    )
+    t = cs.read_treatment(p)
+    assert t["locked_off"] is False and t["climax"] == ["B5"], t
+    manifest = _compile(p)
+    by_b = _by_beat(manifest)
+    assert by_b["B5"]["is_climax_closeup"] is True
+    assert any(s["post_camera_motion"] != "static" for s in manifest["shots"])
+

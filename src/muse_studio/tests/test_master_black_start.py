@@ -1,7 +1,7 @@
 """Regression (P1 S15-S23): every flashback shot used to fade in on its own and open on 2 black frames.
 
-Fade-in is now only for the shot that enters a flashback (or asks for fade_in/dissolve), and a post-normalise
-blackdetect guard flags any normalised clip that opens on black when no fade-in was requested and the source is not black.
+Fade-in is now only for the shot that enters a flashback (or asks for a fade; a dissolve between two shots is a
+cross-dissolve), and a post-normalise blackdetect guard flags any normalised clip that opens on black when no fade-in was requested and the source is not black.
 """
 import shutil
 import subprocess
@@ -31,10 +31,15 @@ def test_flashback_run_fades_in_only_on_its_first_shot():
 
 
 def test_explicit_transition_still_fades_in():
-    assert MasterAssembler._wants_fade_in(_shot(transition_in="dissolve"), _shot()) is True
     assert MasterAssembler._wants_fade_in(_shot(transition_in="fade_in"), None) is True
+    assert MasterAssembler._wants_fade_in(_shot(transition_in="fade"), _shot()) is True
+    assert MasterAssembler._wants_fade_in(_shot(transition_in="dissolve"), None) is True  # nothing to blend with
+
+
+def test_dissolve_between_two_shots_is_a_cross_dissolve_not_a_fade_from_black():
+    assert MasterAssembler._wants_fade_in(_shot(transition_in="dissolve"), _shot()) is False
     assert MasterAssembler._wants_fade_in(_shot(transition_in="dissolve", is_flashback=True),
-                                          _shot(is_flashback=True)) is True
+                                          _shot(is_flashback=True)) is False
 
 
 def test_plain_cut_does_not_fade_in():

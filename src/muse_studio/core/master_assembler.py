@@ -12,7 +12,9 @@ Master Film Assembler & Cinema v4 Post-Production Engine (Khâu 6 -> Khâu 7)
 - Toàn bộ PNG overlay và file âm thanh truyền qua `-i` (không nhúng đường dẫn Windows vào filter).
 """
 
+import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -21,7 +23,7 @@ import tempfile
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 try:
     import cv2
@@ -33,12 +35,38 @@ from PIL import Image, ImageDraw, ImageFont, ImageStat
 
 try:
     from .cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
-    from .delivery_packager import DeliveryPackager
+    from .delivery_packager import DeliveryPackager, PromoGateError
     from . import exposure as exposure_mod
 except ImportError:
     from core.cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
-    from core.delivery_packager import DeliveryPackager
+    from core.delivery_packager import DeliveryPackager, PromoGateError
     from core import exposure as exposure_mod
+
+
+_log = logging.getLogger(__name__)
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _lock_matches(lock: Optional[Dict[str, Any]], master: Path) -> bool:
+    """True when ``master`` is the very file (name, size and content hash) the lock recorded."""
+    if not lock:
+        return False
+    try:
+        master = Path(master)
+        if not (master.is_file() and master.name == lock.get("master_mp4")):
+            return False
+        if master.stat().st_size != int(lock.get("size_bytes", -1)):
+            return False
+        return _file_sha256(master) == lock.get("sha256")
+    except Exception:
+        return False
 
 
 class MasterAssembler:
@@ -75,14 +103,50 @@ class MasterAssembler:
         out = subprocess.check_output(cmd, text=True).strip()
         return float(out) if out else 0.0
 
-    @staticmethod
-    def _wants_fade_in(shot: Dict[str, Any], prev_shot: Optional[Dict[str, Any]]) -> bool:
-        """Fade in only where the cut really enters something new.
+    FADE_WORDS = frozenset({
+        "fade", "fade_in", "fadein", "fade_from_black", "fade_to_black", "fade_out", "fadeout",
+        "fade_through_black", "dip_to_black",
+    })
+    DISSOLVE_WORDS = frozenset({"dissolve", "cross_dissolve", "crossdissolve", "crossfade", "cross_fade", "xfade"})
+    # Default length of a real cross-dissolve; clamped to 40% of the shorter neighbouring clip.
+    DISSOLVE_S = 0.5
+
+    @classmethod
+    def transition_kind(cls, raw: Any) -> str:
+        """Maps a manifest ``transition_in`` / ``transition_out`` value to ``cut`` | ``fade`` | ``dissolve``.
+
+        ``fade`` (and ``fade_in`` / ``fade_out`` / dip to black) goes through black; ``dissolve`` is a real
+        cross-dissolve between the two adjacent clips; anything else is a hard cut.
+        """
+        key = re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
+        if key in cls.DISSOLVE_WORDS:
+            return "dissolve"
+        if key in cls.FADE_WORDS:
+            return "fade"
+        return "cut"
+
+    @classmethod
+    def _is_dissolve_boundary(cls, prev_shot: Optional[Dict[str, Any]], shot: Optional[Dict[str, Any]]) -> bool:
+        """True when the cut between two adjacent shots is a cross-dissolve (asked for by either side)."""
+        if prev_shot is None or shot is None:
+            return False
+        return (
+            cls.transition_kind(shot.get("transition_in")) == "dissolve"
+            or cls.transition_kind(prev_shot.get("transition_out")) == "dissolve"
+        )
+
+    @classmethod
+    def _wants_fade_in(cls, shot: Dict[str, Any], prev_shot: Optional[Dict[str, Any]]) -> bool:
+        """Fade in (from black) only where the cut really enters something new.
 
         A flashback fades in once, on the shot that enters it; the following flashback shots are hard cuts inside
         the same sequence (before this, every flashback shot opened on 2 black frames: P1 S15-S23).
+        ``transition_in: fade`` (not only ``fade_in``) fades in. A ``dissolve`` between two shots is a real
+        cross-dissolve, not a fade from black; a dissolve on the first shot has nothing to blend with and fades in.
         """
-        if shot.get("transition_in") in ("fade_in", "dissolve"):
+        if cls._is_dissolve_boundary(prev_shot, shot):
+            return False
+        if cls.transition_kind(shot.get("transition_in")) in ("fade", "dissolve"):
             return True
         if shot.get("is_flashback"):
             return prev_shot is None or not bool(prev_shot.get("is_flashback"))
@@ -311,11 +375,19 @@ class MasterAssembler:
         if enable_film_grain:
             parts.append("noise=c0s=3:c0f=t+u")
         parts.append("fps=24")
-        if add_fade_in:
-            parts.append("fade=t=in:st=0:d=0.45")
-        if add_fade_out and clip_dur >= 1.2:
-            fo_st = max(0.1, clip_dur - 0.38)
-            parts.append(f"fade=t=out:st={fo_st:.2f}:d=0.35")
+        if add_fade_in and add_fade_out and clip_dur > 0.08:
+            fi_d = min(0.45, max(0.04, clip_dur * 0.42))
+            fo_d = min(0.35, max(0.04, clip_dur * 0.42))
+            fo_st = max(fi_d, clip_dur - fo_d - 0.02)
+            parts.append(f"fade=t=in:st=0:d={fi_d:.2f}")
+            parts.append(f"fade=t=out:st={fo_st:.2f}:d={fo_d:.2f}")
+        elif add_fade_in and clip_dur > 0.04:
+            fi_d = min(0.45, max(0.04, clip_dur * 0.45))
+            parts.append(f"fade=t=in:st=0:d={fi_d:.2f}")
+        elif add_fade_out and clip_dur > 0.04:
+            fo_d = min(0.35, max(0.04, clip_dur * 0.45))
+            fo_st = max(0.02, clip_dur - fo_d - 0.02)
+            parts.append(f"fade=t=out:st={fo_st:.2f}:d={fo_d:.2f}")
         return ",".join(parts)
 
     @staticmethod
@@ -475,7 +547,7 @@ class MasterAssembler:
     def synthesize_room_tone_wav(cls, duration_s: float, output_path: Path, sr: int = 48000) -> Path:
         """Tạo dải Room Tone liên tục (cabin/terminal hum êm ái, không gắt) chạy xuyên cảnh."""
         return CinemaAudioEngine.build_scene_ambience_track(
-            [(0.0, max(1.0, float(duration_s)), "LOC_CABIN")],
+            [(0.0, max(1.0, float(duration_s)), "LOC_UNKNOWN")],
             output_path=output_path,
             total_duration_s=duration_s,
             sr=sr,
@@ -602,6 +674,368 @@ class MasterAssembler:
                 return cand
         return None
 
+    # ------------------------------------------------------------------ dissolve runs
+    @classmethod
+    def _render_dissolve_runs(cls, items: List[Dict[str, Any]], run_dir: Path) -> List[Path]:
+        """Returns the clip list for the concat demuxer, with every run of dissolve-joined clips rendered as ONE
+        clip whose joins are real cross-dissolves (``xfade`` + ``acrossfade``).
+
+        ``items``: ``[{"path", "dur", "ov_in"}]``; ``ov_in`` > 0 means "dissolve with the previous item, overlapping
+        by that many seconds" (so the run lasts ``sum(dur) - sum(ov_in)``). Items without overlap pass through.
+        """
+        out: List[Path] = []
+        i = 0
+        n = len(items)
+        while i < n:
+            j = i + 1
+            while j < n and float(items[j].get("ov_in") or 0.0) > 0.0:
+                j += 1
+            run = items[i:j]
+            if len(run) == 1:
+                out.append(Path(run[0]["path"]))
+            else:
+                run_dir.mkdir(parents=True, exist_ok=True)
+                out.append(cls._render_dissolve_run(run, run_dir / f"dissolve_{i:03d}.mp4"))
+            i = j
+        return out
+
+    # Windows caps a command line at 32767 chars: a longer chain of dissolves is rendered in groups, then joined.
+    MAX_DISSOLVE_INPUTS = 24
+
+    @classmethod
+    def _render_dissolve_run(cls, run: List[Dict[str, Any]], out_path: Path) -> Path:
+        size = max(2, int(cls.MAX_DISSOLVE_INPUTS))
+        if len(run) > size:
+            groups: List[Dict[str, Any]] = []
+            for g, start in enumerate(range(0, len(run), size)):
+                part = run[start:start + size]
+                if len(part) == 1:
+                    groups.append(dict(part[0]))
+                    continue
+                path = cls._render_dissolve_run(
+                    part, out_path.with_name(f"{out_path.stem}_n{len(run)}_g{g:03d}.mp4")
+                )
+                dur = sum(float(p["dur"]) for p in part) - sum(float(p["ov_in"]) for p in part[1:])
+                groups.append({"path": path, "dur": dur, "ov_in": float(part[0].get("ov_in") or 0.0)})
+            return cls._render_dissolve_run(groups, out_path)
+        cmd: List[str] = ["ffmpeg", "-y"]
+        for it in run:
+            cmd += ["-i", str(it["path"])]
+        chains: List[str] = []
+        for k in range(len(run)):
+            chains.append(f"[{k}:v]fps=24,settb=1/24,setpts=PTS-STARTPTS,format=yuv420p[v{k}]")
+            chains.append(
+                f"[{k}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{k}]"
+            )
+        v_cur, a_cur = "v0", "a0"
+        length = float(run[0]["dur"])
+        for k in range(1, len(run)):
+            d = float(run[k]["ov_in"])
+            chains.append(
+                f"[{v_cur}][v{k}]xfade=transition=fade:duration={d:.3f}:offset={max(0.0, length - d):.3f}[vx{k}]"
+            )
+            chains.append(f"[{a_cur}][a{k}]acrossfade=d={d:.3f}:c1=tri:c2=tri[ax{k}]")
+            v_cur, a_cur = f"vx{k}", f"ax{k}"
+            length += float(run[k]["dur"]) - d
+        cmd += [
+            "-filter_complex", ";".join(chains),
+            "-map", f"[{v_cur}]", "-map", f"[{a_cur}]",
+            "-c:v", "libx264", "-profile:v", "high", "-preset", "medium", "-crf", "18",
+            "-threads", "2",
+            "-pix_fmt", "yuv420p", "-r", "24", "-video_track_timescale", "12288",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            str(out_path),
+        ]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        got = cls._probe_duration(out_path)
+        if abs(got - length) > 0.35:
+            raise RuntimeError(
+                f"dissolve run {out_path.name}: duration {got:.2f}s != expected {length:.2f}s "
+                f"(clips {[Path(it['path']).name for it in run]})"
+            )
+        return out_path
+
+    # ------------------------------------------------------------------ stem null-sum check
+    STEM_DURATION_TOLERANCE_SAMPLES = int(0.08 * 48000)  # 80 ms (~3.75 AAC frames at 48 kHz)
+
+    @staticmethod
+    def _astats_rms_and_samples(cmd_prefix: List[str], af: str) -> Tuple[Optional[float], Optional[int]]:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", *cmd_prefix, "-filter_complex", af, "-f", "null", "-"],
+            capture_output=True, text=True,
+        )
+        if res.returncode != 0:
+            return None, None
+        stderr = res.stderr or ""
+        found_rms = re.findall(r"RMS level dB:\s*(-?\d+(?:\.\d+)?|-?inf)", stderr)
+        found_smp = re.findall(r"Number of samples:\s*(\d+)", stderr)
+        rms = None if not found_rms else (-200.0 if "inf" in found_rms[-1] else float(found_rms[-1]))
+        samples = int(found_smp[-1]) if found_smp else None
+        return rms, samples
+
+    @classmethod
+    def _astats_rms_db(cls, cmd_prefix: List[str], af: str) -> Optional[float]:
+        rms, _ = cls._astats_rms_and_samples(cmd_prefix, af)
+        return rms
+
+    @classmethod
+    def _null_residual_db(
+        cls, ref: Path, parts: Sequence[Path], ref_gain_db: float = 0.0
+    ) -> Optional[float]:
+        """RMS of ``ref * gain - sum(parts)`` relative to the RMS of ``ref * gain``, in dB (more negative = the
+        parts sum to the reference more exactly). ``-200`` means a perfect null; ``None`` when unmeasurable.
+        Duration differences beyond ``STEM_DURATION_TOLERANCE_SAMPLES`` (codec frame padding) return ``0.0``."""
+        fmt = "aformat=sample_rates=48000:channel_layouts=stereo"
+        gain = f"volume={ref_gain_db:.3f}dB," if ref_gain_db else ""
+        ref_rms, ref_samples = cls._astats_rms_and_samples(
+            ["-i", str(ref)],
+            f"[0:a]{fmt},{gain}astats=measure_perchannel=none:measure_overall=RMS_level+Number_of_samples",
+        )
+        if ref_rms is None or ref_rms <= -90.0:
+            return None
+        pre: List[str] = ["-i", str(ref)]
+        for p in parts:
+            pre += ["-i", str(p)]
+        plist = "".join(f"[p{k}]" for k in range(len(parts)))
+        fc = f"[0:a]{fmt},{gain.rstrip(',') or 'anull'}[ref];"
+        fc += "".join(f"[{k + 1}:a]{fmt}[p{k}];" for k in range(len(parts)))
+        fc += (
+            f"{plist}amix=inputs={len(parts)}:duration=longest:normalize=0,volume=-1,asplit=2[neg_m][neg];"
+            "[neg_m]astats=measure_perchannel=none:measure_overall=Number_of_samples,anullsink;"
+            "[ref][neg]amix=inputs=2:duration=shortest:normalize=0,"
+            "astats=measure_perchannel=none:measure_overall=RMS_level"
+        )
+        res_rms, neg_samples = cls._astats_rms_and_samples(pre, fc)
+        if res_rms is None or ref_samples is None or neg_samples is None:
+            return None
+        if abs(ref_samples - neg_samples) > cls.STEM_DURATION_TOLERANCE_SAMPLES:
+            return 0.0
+        return round(res_rms - ref_rms, 2)
+
+    # ------------------------------------------------------------------ master lock
+    LOCK_NAME = "master_lock.json"
+
+    @classmethod
+    def write_master_lock(
+        cls,
+        master_mp4: Path,
+        shot_timeline: List[Dict[str, Any]],
+        duration_s: float,
+        build_dir: Path,
+        title: str = "",
+        music_policy: Optional[Dict[str, Any]] = None,
+        loudness_ok: Optional[bool] = None,
+        loudness: Optional[Dict[str, Any]] = None,
+        stem_ok: Optional[bool] = None,
+        loudness_target: Optional[Dict[str, float]] = None,
+        super_log: Optional[List[Dict[str, Any]]] = None,
+    ) -> Path:
+        """Records THE delivered master (and the shot timeline inside it) next to it.
+
+        ``deliver`` reads this instead of guessing a file name, so a master that was re-mixed or renamed is never
+        silently swapped for another one.
+        """
+        master_mp4 = Path(master_mp4)
+        lock_path = master_mp4.parent / cls.LOCK_NAME
+        st = master_mp4.stat()
+        lock_path.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "master_mp4": master_mp4.name,
+                    "master_abs": str(master_mp4.resolve()),
+                    "size_bytes": st.st_size,
+                    "sha256": _file_sha256(master_mp4),
+                    "loudness_ok": loudness_ok,
+                    "loudness": loudness or {},
+                    "loudness_target": loudness_target or {
+                        "integrated_lufs": cls.LOUDNESS_TARGET_LUFS,
+                        "true_peak_dbfs": cls.TRUE_PEAK_MAX_DBFS,
+                    },
+                    "stem_ok": stem_ok,
+                    "duration_s": round(float(duration_s), 3),
+                    "build_dir": str(Path(build_dir).resolve()),
+                    "normalized_clips_dir": str((Path(build_dir) / "normalized_clips").resolve()),
+                    "title": title,
+                    "music_policy": music_policy or {},
+                    "super_log": super_log or [],
+                    "shot_timeline": shot_timeline,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return lock_path
+
+    @classmethod
+    def resolve_locked_master(cls, master_dir: Path, explicit: Optional[Path] = None) -> Dict[str, Any]:
+        """Which master does ``deliver`` use? ``explicit`` > the lock > the only ``final_master_1080p*.mp4``.
+
+        Returns ``{"master": Path, "source": "explicit"|"lock"|"only_candidate", "lock": dict|None}``. Raises
+        ``ValueError`` (with a message that says what to do) when the lock is stale or the choice is ambiguous.
+        """
+        master_dir = Path(master_dir)
+        lock: Optional[Dict[str, Any]] = None
+        lock_path = master_dir / cls.LOCK_NAME
+        unreadable = False
+        if lock_path.exists():
+            try:
+                lock = json.loads(lock_path.read_text(encoding="utf-8"))
+            except Exception:
+                lock = None
+            if not isinstance(lock, dict) or not lock.get("master_mp4"):
+                lock, unreadable = None, True
+        if explicit is not None:
+            exp_path = Path(explicit)
+            adj_lock_path = exp_path.parent / cls.LOCK_NAME
+            exp_lock = lock
+            if adj_lock_path != lock_path and adj_lock_path.exists():
+                try:
+                    cand_lock = json.loads(adj_lock_path.read_text(encoding="utf-8"))
+                    if isinstance(cand_lock, dict) and cand_lock.get("master_mp4"):
+                        exp_lock = cand_lock
+                except Exception:
+                    pass
+            return {"master": exp_path, "source": "explicit", "lock": exp_lock if _lock_matches(exp_lock, exp_path) else None}
+        if unreadable:
+            raise ValueError(
+                f"{lock_path.name} is unreadable or names no master. Re-run assemble, or pass --master explicitly."
+            )
+        if lock:
+            cand = master_dir / str(lock.get("master_mp4") or "")
+            if not cand.exists():
+                raise ValueError(
+                    f"{lock_path.name} points at {cand.name}, which no longer exists. Re-run assemble, or pass --master."
+                )
+            if not _lock_matches(lock, cand):
+                raise ValueError(
+                    f"{cand.name} changed after it was locked (size or content differs from {lock_path.name}). "
+                    "Re-run assemble to lock the current master, or pass --master explicitly."
+                )
+            return {"master": cand, "source": "lock", "lock": lock}
+        cands = sorted(p for p in master_dir.glob("final_master_1080p*.mp4") if p.is_file())
+        if len(cands) == 1:
+            return {"master": cands[0], "source": "only_candidate", "lock": None}
+        if not cands:
+            raise ValueError(f"no master found in {master_dir} (no {cls.LOCK_NAME}, no final_master_1080p*.mp4).")
+        raise ValueError(
+            f"ambiguous master in {master_dir}: {[c.name for c in cands]} and no {cls.LOCK_NAME}. "
+            "Pass --master <file> for the one you locked, or re-run assemble."
+        )
+
+    # Delivered-master loudness gate (project spec: -16 LUFS, true peak <= -1.5 dBTP on the ENCODED master).
+    # The mix bus is limited a little lower because the AAC encode overshoots its input peaks.
+    BUS_TRUE_PEAK_DBFS = -2.0
+    LOUDNESS_TARGET_LUFS = -16.0
+    LOUDNESS_TOLERANCE_LU = 1.5
+    TRUE_PEAK_MAX_DBFS = -1.5
+
+    @classmethod
+    def resolve_loudness_target(cls, story_bible: Optional[Dict[str, Any]] = None) -> Tuple[float, float]:
+        """Per-film ``(target_lufs, true_peak_max_dbfs)`` from ``story_bible.world_rules.audio_plan.loudness`` (or
+        ``world_rules.loudness``); defaults to ``(-16.0, -1.5)`` when unset."""
+        wr = (story_bible or {}).get("world_rules") if isinstance((story_bible or {}).get("world_rules"), dict) else {}
+        ap = wr.get("audio_plan") if isinstance(wr.get("audio_plan"), dict) else {}
+        ld = ap.get("loudness") if isinstance(ap.get("loudness"), dict) else (
+            wr.get("loudness") if isinstance(wr.get("loudness"), dict) else {}
+        )
+        raw_i = ld.get("integrated_lufs")
+        raw_tp = ld.get("true_peak_dbtp", ld.get("true_peak_dbfs"))
+        target_i = float(raw_i) if isinstance(raw_i, (int, float)) and not isinstance(raw_i, bool) else cls.LOUDNESS_TARGET_LUFS
+        target_tp = float(raw_tp) if isinstance(raw_tp, (int, float)) and not isinstance(raw_tp, bool) else cls.TRUE_PEAK_MAX_DBFS
+        return target_i, target_tp
+
+    @classmethod
+    def loudness_verdict(
+        cls,
+        measured: Optional[Dict[str, Any]],
+        target_lufs: Optional[float] = None,
+        true_peak_max_dbfs: Optional[float] = None,
+    ) -> Optional[bool]:
+        """True / False for the encoded master's loudness and peak; ``None`` when it could not be measured."""
+        i = (measured or {}).get("integrated_lufs")
+        tp = (measured or {}).get("true_peak_dbfs")
+        if i is None or tp is None or float(i) <= -69.0:
+            return None
+        tgt_i = cls.LOUDNESS_TARGET_LUFS if target_lufs is None else float(target_lufs)
+        tgt_tp = cls.TRUE_PEAK_MAX_DBFS if true_peak_max_dbfs is None else float(true_peak_max_dbfs)
+        return bool(
+            abs(float(i) - tgt_i) <= cls.LOUDNESS_TOLERANCE_LU
+            and float(tp) <= tgt_tp
+        )
+
+    STEM_RESIDUAL_MAX_DB = -30.0
+    STEM_CHECKS = (
+        "stem_null_residual_db", "stem_wav_vs_mix_db", "stem_wav_vs_master_db", "stem_m4a_vs_master_db",
+    )
+
+    @classmethod
+    def stem_verdict(cls, check: Dict[str, Any]) -> bool:
+        """True only when every stem null-sum (lossless and delivered) was measured and is low enough."""
+        return all(check.get(k) is not None and check[k] <= cls.STEM_RESIDUAL_MAX_DB for k in cls.STEM_CHECKS)
+
+    @staticmethod
+    def delivery_gate_failures(loudness_ok: Optional[bool], stem_ok: Optional[bool]) -> List[str]:
+        """The gates that block trailer/shorts. Only an explicit True passes: a gate that did not run is no pass."""
+        return [name for name, ok in (("loudness", loudness_ok), ("stem null-sum", stem_ok)) if ok is not True]
+
+    MUSIC_POLICIES = ("none", "score", "bgm_file")
+    # Conservative: only an explicit "no music" style statement turns the score off. "native audio only" alone does not.
+    _NO_MUSIC_RE = re.compile(
+        r"\b(?:no|without|zero|omit|omitted|skip|(?:never|do\s+not|don['\u2019]?t|must\s+not|avoid)"
+        r"(?:\s+(?:use|using|add|adding|include|including|play|playing|generate|generating))?)\s+"
+        r"(?:(?:a|an|any|all|or|and|added|extra|background|musical|non[- ]?diegetic|synthesi[sz]ed)\s+){0,3}"
+        r"(?:music|score|bgm|soundtrack)\b"
+        r"|\b(?:music|score|bgm|soundtrack)\s+(?:(?:is|are)\s+)?(?:(?:strictly|completely)\s+)?"
+        r"(?:forbidden|prohibited|banned|disallowed|disabled|not\s+(?:allowed|permitted|used|wanted))\b"
+        r"|\b(?:music|score|bgm|soundtrack)\s*[:=\-]\s*(?:none|off|no)\b"
+        r"|\bmusic[- ]?free\b|\bnon[- ]?musical\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def resolve_music_policy(
+        cls,
+        story_bible: Optional[Dict[str, Any]],
+        shots_manifest: Optional[Dict[str, Any]] = None,
+        bgm_path: Optional[Path] = None,
+        explicit: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Decides whether the mix carries a score. Returns ``{"policy": none|score|bgm_file, "source": str}``.
+
+        Order: explicit argument > ``music_policy`` field (bible top level / ``world_rules`` / manifest) >
+        conservative wording in ``audio_policy`` ("no music", "music: none") > a given ``bgm_path`` > default
+        ``score`` (the synthesized dynamic score, the legacy behaviour for films that never said anything).
+        """
+        bible = story_bible or {}
+        wr = bible.get("world_rules") if isinstance(bible.get("world_rules"), dict) else {}
+        man = shots_manifest or {}
+        raw_sources: List[Tuple[str, Any]] = [
+            ("argument", explicit),
+            ("bible.music_policy", bible.get("music_policy")),
+            ("world_rules.music_policy", wr.get("music_policy")),
+            ("manifest.music_policy", man.get("music_policy")),
+        ]
+        for src, raw in raw_sources:
+            val = re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
+            if val in ("off", "no", "silent", "silence"):
+                val = "none"
+            if val in cls.MUSIC_POLICIES:
+                if val == "bgm_file" and not (bgm_path and Path(bgm_path).exists()):
+                    _log.warning("music_policy=bgm_file (%s) but no bgm file given/found: no music in the mix", src)
+                    return {"policy": "none", "source": f"{src}:bgm_file_missing"}
+                return {"policy": val, "source": src}
+        for src, raw in (
+            ("world_rules.audio_policy", wr.get("audio_policy")),
+            ("bible.audio_policy", bible.get("audio_policy")),
+        ):
+            if raw and cls._NO_MUSIC_RE.search(str(raw)):
+                return {"policy": "none", "source": src}
+        if bgm_path and Path(bgm_path).exists():
+            return {"policy": "bgm_file", "source": "bgm_path"}
+        return {"policy": "score", "source": "default"}
+
     @classmethod
     def assemble_project(
         cls,
@@ -621,6 +1055,9 @@ class MasterAssembler:
         with_titles: bool = False,
         export_stems: bool = True,
         build_promo_kit: bool = False,
+        music_policy: Optional[str] = None,
+        include_narration_in_srt: Optional[bool] = None,
+        dissolve_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Hậu kỳ & xuất bản Master 1920x1080 @ 24fps hoàn chỉnh:
@@ -649,11 +1086,23 @@ class MasterAssembler:
                 if lc.get("id"):
                     loc_name_map[lc["id"]] = str(lc.get("name") or lc["id"])
 
-        project_title = (
-            (story_bible or {}).get("project_title")
-            or shots_manifest.get("project_title")
-            or output_mp4.stem
+        project_title = DeliveryPackager.resolve_film_title(
+            story_bible, shots_manifest, fallback=output_mp4.stem
         )
+        qc_warnings: List[str] = []
+        if DeliveryPackager.is_id_like_title(project_title):
+            if with_titles or build_promo_kit:
+                # Fail BEFORE any encode: a title card / poster must never show a project id.
+                DeliveryPackager.assert_presentable_title(project_title, "assemble_project")
+            qc_warnings.append(f"title_looks_like_id:{project_title}")
+            _log.warning("film title %r looks like a project id; add story_bible.film_title before titles/promo", project_title)
+        music_info = cls.resolve_music_policy(story_bible, shots_manifest, bgm_path, music_policy)
+        _log.info("music policy: %s (source=%s)", music_info["policy"], music_info["source"])
+        wr_cfg = (story_bible or {}).get("world_rules")
+        wr_cfg = wr_cfg if isinstance(wr_cfg, dict) else {}
+        if include_narration_in_srt is None:
+            include_narration_in_srt = bool(wr_cfg.get("srt_include_narration"))
+        dissolve_len = cls.DISSOLVE_S if dissolve_s is None else max(0.0, float(dissolve_s))
         project_subtitle = str((story_bible or {}).get("subtitle") or "")
 
         shots = shots_manifest.get("shots", [])
@@ -718,6 +1167,7 @@ class MasterAssembler:
 
         # 2. Chuẩn hóa từng shot (DI Color + Grain + 1080p24 + Face-Aware Tag + Dialogue Cleanup + Timbre Lock)
         tagged_characters: Set[str] = set()
+        super_log: List[Dict[str, Any]] = []  # every title super burnt into a shot, with its window
         normalized_files: List[Path] = []
         srt_shot_specs: List[Dict[str, Any]] = []
         sfx_events: List[Tuple[float, str]] = []
@@ -728,7 +1178,7 @@ class MasterAssembler:
         voice_profiles_by_char: Dict[str, np.ndarray] = {}
 
         if with_titles and timeline_cursor_s > 0.0:
-            first_loc = str(usable_shots[0].get("location") or "LOC_CABIN")
+            first_loc = str(usable_shots[0].get("location") or "LOC_UNKNOWN")
             first_mood = CinemaAudioEngine.infer_segment_mood(usable_shots[0])
             ambience_segments.append((0.0, timeline_cursor_s, first_loc))
             score_segments.append((0.0, timeline_cursor_s, first_mood))
@@ -767,13 +1217,15 @@ class MasterAssembler:
             prev_shot = usable_shots[shot_idx - 1] if shot_idx > 0 else None
             next_shot = usable_shots[shot_idx + 1] if (shot_idx + 1 < len(usable_shots)) else None
             add_fade_in = cls._wants_fade_in(s, prev_shot)
-            add_fade_out = bool(
-                s.get("transition_out") in ("fade_out", "dissolve")
+            out_kind = cls.transition_kind(s.get("transition_out"))
+            add_fade_out = (not cls._is_dissolve_boundary(s, next_shot)) and bool(
+                out_kind == "fade"
+                or (out_kind == "dissolve" and next_shot is None)
                 or (
                     next_shot is not None
                     and (
                         bool(next_shot.get("is_flashback")) != bool(s.get("is_flashback"))
-                        or next_shot.get("transition_in") in ("fade_in", "dissolve")
+                        or cls.transition_kind(next_shot.get("transition_in")) == "fade"
                     )
                 )
             )
@@ -790,9 +1242,22 @@ class MasterAssembler:
             base_vf = cls._build_virtual_camera_vf(s, clip_dur=clip_dur, di_tail_vf=di_tail_vf)
 
             # Kiểm tra Tag nhân vật lần đầu tiên trong toàn bộ bộ phim (Face-Aware X placement)
+            # Supers never outlast their host shot: the window is clamped to the clip (minus a small tail), and to
+            # the optional per-shot ``tag_end_s`` / ``subject_visible_until_s`` (the subject leaves the frame).
+            tag_t0 = 0.35
+            tag_t1 = min(3.35, clip_dur - 0.15)
+            subj_until = s.get("tag_end_s", s.get("subject_visible_until_s"))
+            if subj_until is not None:
+                try:
+                    tag_t1 = min(tag_t1, float(subj_until))
+                except (TypeError, ValueError):
+                    pass
             tag_png: Optional[Path] = None
             primary_cid = s.get("primary_character_id")
-            if primary_cid and primary_cid not in tagged_characters and clip_dur >= 3.2 and char_map.get(primary_cid):
+            if (
+                primary_cid and primary_cid not in tagged_characters and clip_dur >= 3.2
+                and (tag_t1 - tag_t0) >= 1.5 and char_map.get(primary_cid)
+            ):
                 c_info = char_map[primary_cid]
                 c_name = c_info.get("name", primary_cid)
                 c_role = c_info.get("role", "").split(",")[0].strip() or "Cast"
@@ -800,10 +1265,22 @@ class MasterAssembler:
                 cls.create_character_tag_png(c_name, c_role, tag_png)
                 tagged_characters.add(primary_cid)
 
+            card_t0 = min(0.25, max(0.05, clip_dur * 0.15))
+            card_t1 = min(2.85, clip_dur - 0.15)
             card_png: Optional[Path] = None
-            if s.get("scene_card_overlay") and clip_dur >= 2.5:
+            if s.get("scene_card_overlay") and clip_dur >= 0.6 and (card_t1 - card_t0) >= 0.25:
                 card_png = tags_dir / f"card_{sid}.png"
                 cls.create_scene_card_png(s["scene_card_overlay"], card_png)
+
+            for kind, png, t0, t1 in (("tag", tag_png, tag_t0, tag_t1), ("card", card_png, card_t0, card_t1)):
+                if png is not None:
+                    entry: Dict[str, Any] = {
+                        "shot_id": sid, "kind": kind, "t0_s": round(t0, 2), "t1_s": round(t1, 2),
+                        "clip_dur_s": round(clip_dur, 3),
+                    }
+                    if kind == "card":
+                        entry["text"] = str(s.get("scene_card_overlay") or "")
+                    super_log.append(entry)
 
             # Chuẩn bị luồng thoại sạch (Dialogue Isolation + Voice Timbre Consistency Lock)
             dlg_wav = audio_dir / f"dlg_{sid}.wav"
@@ -925,9 +1402,12 @@ class MasterAssembler:
                     )
                 tag_y = 210
                 filter_chains.append(
-                    f"[{t_idx}:v]format=rgba,fade=in:st=0.35:d=0.3:alpha=1,fade=out:st=3.05:d=0.3:alpha=1[tagv]"
+                    f"[{t_idx}:v]format=rgba,fade=in:st={tag_t0:.2f}:d=0.3:alpha=1,"
+                    f"fade=out:st={tag_t1 - 0.3:.2f}:d=0.3:alpha=1[tagv]"
                 )
-                filter_chains.append(f"{v_cur}[tagv]overlay={tag_x}:{tag_y}:enable='between(t,0.35,3.35)'[vtag]")
+                filter_chains.append(
+                    f"{v_cur}[tagv]overlay={tag_x}:{tag_y}:enable='between(t,{tag_t0:.2f},{tag_t1:.2f})'[vtag]"
+                )
                 v_cur = "[vtag]"
 
             if card_png is not None:
@@ -935,9 +1415,12 @@ class MasterAssembler:
                 c_idx = extra_inputs
                 cmd_norm.extend(["-loop", "1", "-t", f"{clip_dur:.3f}", "-i", str(card_png)])
                 filter_chains.append(
-                    f"[{c_idx}:v]format=rgba,fade=in:st=0.25:d=0.25:alpha=1,fade=out:st=2.55:d=0.3:alpha=1[cardv]"
+                    f"[{c_idx}:v]format=rgba,fade=in:st={card_t0:.2f}:d=0.25:alpha=1,"
+                    f"fade=out:st={card_t1 - 0.3:.2f}:d=0.3:alpha=1[cardv]"
                 )
-                filter_chains.append(f"{v_cur}[cardv]overlay=90:920:enable='between(t,0.25,2.85)'[vcard]")
+                filter_chains.append(
+                    f"{v_cur}[cardv]overlay=90:920:enable='between(t,{card_t0:.2f},{card_t1:.2f})'[vcard]"
+                )
                 v_cur = "[vcard]"
 
             filter_chains.append(
@@ -1057,8 +1540,26 @@ class MasterAssembler:
                 + ", ".join(black_starts)
             )
 
-        # Phase C: Cộng dồn timeline tuần tự theo đúng thứ tự shot
-        for job, actual_seg_dur in zip(norm_jobs, norm_durs):
+        # Phase C: timeline in shot order. A dissolve boundary overlaps the two clips by ``ov`` seconds, so the
+        # next shot starts at ``cursor - ov`` and every audio/subtitle/chapter anchor below uses that start.
+        n_jobs = len(norm_jobs)
+        ov_in: List[float] = [0.0] * n_jobs
+        for i in range(1, n_jobs):
+            if cls._is_dissolve_boundary(norm_jobs[i - 1]["shot"], norm_jobs[i]["shot"]):
+                d = min(dissolve_len, 0.4 * min(norm_durs[i - 1], norm_durs[i]))
+                if d >= 0.1:
+                    ov_in[i] = round(d, 3)
+        dissolve_boundaries = [
+            {"from": norm_jobs[i - 1]["shot_id"], "to": norm_jobs[i]["shot_id"], "overlap_s": ov_in[i]}
+            for i in range(1, n_jobs) if ov_in[i] > 0.0
+        ]
+        timeline_items: List[Dict[str, Any]] = [
+            {"path": p, "dur": cls._probe_duration(p), "ov_in": 0.0} for p in concat_files
+        ]
+        shot_timeline: List[Dict[str, Any]] = []
+        foley_log: Dict[str, List[str]] = {}
+
+        for idx_job, (job, actual_seg_dur) in enumerate(zip(norm_jobs, norm_durs)):
             s = job["shot"]
             sid = job["shot_id"]
             trim_in = job["trim_in"]
@@ -1068,31 +1569,53 @@ class MasterAssembler:
             norm_out = job["norm_out"]
             qc_m = job["qc_m"]
 
+            ov = ov_in[idx_job]
+            ov_out = ov_in[idx_job + 1] if idx_job + 1 < n_jobs else 0.0
+            seg_start = timeline_cursor_s - ov
+
             normalized_files.append(norm_out)
-            concat_files.append(norm_out)
+            timeline_items.append({"path": norm_out, "dur": actual_seg_dur, "ov_in": ov})
             capcut_clip_segments.append({
                 "path": norm_out,
-                "start_s": timeline_cursor_s,
+                "start_s": seg_start,
                 "duration_s": actual_seg_dur,
+                "ov_in_s": ov,
+                "ov_out_s": ov_out,
+            })
+            shot_timeline.append({
+                "shot_id": sid,
+                "start_s": round(seg_start, 3),
+                "duration_s": round(actual_seg_dur, 3),
+                "ov_in_s": round(ov, 3),
+                "ov_out_s": round(ov_out, 3),
+                "norm_clip": str(norm_out),
             })
 
-            dialogue_seg_specs.append({
+            spec: Dict[str, Any] = {
                 "wav_path": dlg_wav,
-                "start_s": timeline_cursor_s,
+                "start_s": seg_start,
                 "duration_s": actual_seg_dur,
                 "pre_lap_wav": pre_lap_wav,
                 "post_lap_wav": post_lap_wav,
-            })
+            }
+            if ov > 0.0:
+                spec["edge_in_s"] = ov
+            if ov_out > 0.0:
+                spec["edge_out_s"] = ov_out
+            dialogue_seg_specs.append(spec)
 
-            loc_id = str(s.get("location") or "LOC_CABIN")
-            ambience_segments.append((timeline_cursor_s, actual_seg_dur, loc_id))
-            score_segments.append((timeline_cursor_s, actual_seg_dur, CinemaAudioEngine.infer_segment_mood(s)))
+            loc_id = str(s.get("location") or "LOC_UNKNOWN")
+            ambience_segments.append((seg_start, actual_seg_dur, loc_id))
+            score_segments.append((seg_start, actual_seg_dur, CinemaAudioEngine.infer_segment_mood(s)))
 
-            # 12-Class Foley Detection
+            # Foley: only ACTION events of the shot's own action text; logged per shot.
+            action_text = str(s.get("action_summary") or "")
+            fired = CinemaAudioEngine.foley_kinds_for_text(action_text)
+            foley_log[sid] = fired
             sfx_events.extend(
                 CinemaAudioEngine.detect_foley_events(
-                    str(s.get("action_summary") or ""),
-                    start_s=timeline_cursor_s,
+                    action_text,
+                    start_s=seg_start,
                     duration_s=actual_seg_dur,
                 )
             )
@@ -1101,31 +1624,36 @@ class MasterAssembler:
             ch_id = str(s.get("chapter_id") or "CH01")
             loc_label = loc_name_map.get(loc_id, loc_id)
             if not chapter_spans or chapter_spans[-1]["chapter_id"] != ch_id:
-                ch_start = 0.0 if not chapter_spans else timeline_cursor_s
+                ch_start = 0.0 if not chapter_spans else seg_start
                 chapter_spans.append({
                     "chapter_id": ch_id,
                     "start_s": ch_start,
-                    "end_s": timeline_cursor_s + actual_seg_dur,
+                    "end_s": seg_start + actual_seg_dur,
                     "title": f"{ch_id}: {loc_label}",
                 })
             else:
-                chapter_spans[-1]["end_s"] = timeline_cursor_s + actual_seg_dur
+                chapter_spans[-1]["end_s"] = seg_start + actual_seg_dur
 
-            # Thông tin phụ đề SRT chuẩn Netflix khớp từng từ
-            sub_text = s.get("dialogue") or s.get("narration")
+            # Subtitles: spoken dialogue only. Narration becomes cues only on request, and that includes HYBRID_VO's
+            # voice-over line (the compiler fills voiceover_text from the beat's narration).
+            sub_text = s.get("dialogue")
+            if not sub_text and include_narration_in_srt:
+                sub_text = s.get("narration")
+                if not sub_text and s.get("audio_mode") == "HYBRID_VO":
+                    sub_text = s.get("voiceover_text")
             if sub_text:
                 qc_words = (qc_m.get("dialogue_qc") or {}).get("words") or []
                 srt_shot_specs.append({
                     "shot_id": sid,
                     "speaker": s.get("speaker"),
                     "text": sub_text,
-                    "timeline_start_s": timeline_cursor_s,
+                    "timeline_start_s": seg_start,
                     "seg_dur_s": actual_seg_dur,
                     "trim_in_s": trim_in,
                     "words": qc_words,
                 })
 
-            timeline_cursor_s += actual_seg_dur
+            timeline_cursor_s = seg_start + actual_seg_dur
 
         if with_titles:
             credits_mp4 = norm_dir / "99_end_credits.mp4"
@@ -1137,7 +1665,7 @@ class MasterAssembler:
                 duration_s=3.0,
             )
             cred_dur = cls._probe_duration(credits_mp4)
-            concat_files.append(credits_mp4)
+            timeline_items.append({"path": credits_mp4, "dur": cred_dur, "ov_in": 0.0})
             capcut_clip_segments.append({
                 "path": credits_mp4,
                 "start_s": timeline_cursor_s,
@@ -1150,7 +1678,8 @@ class MasterAssembler:
                 chapter_spans[-1]["end_s"] = timeline_cursor_s + cred_dur
             timeline_cursor_s += cred_dur
 
-        # 3. Nối toàn bộ các clip đã chuẩn hóa (+ Slates nếu có)
+        # 3. Nối toàn bộ các clip đã chuẩn hóa (+ Slates nếu có); dissolve runs are rendered as real cross-dissolves.
+        concat_files = cls._render_dissolve_runs(timeline_items, norm_dir / "_dissolve")
         concat_txt = work_dir / "concat_list.txt"
         concat_txt.write_text(
             "\n".join(f"file '{str(p.resolve()).replace(chr(92), '/')}'" for p in concat_files),
@@ -1168,8 +1697,11 @@ class MasterAssembler:
         )
 
         total_dur = max(1.0, cls._probe_duration(concat_mp4))
+        expected_dur = max(1.0, sum(it["dur"] - it["ov_in"] for it in timeline_items))
+        if abs(total_dur - expected_dur) > 0.5:
+            qc_warnings.append(f"timeline_duration_mismatch:concat={total_dur:.2f}s expected={expected_dur:.2f}s")
 
-        # 4. Chuẩn bị 4-Stem Audio (J/L-Cut Dialogue + Scene Ambience + 12-Class Foley + Dynamic Score)
+        # 4. Chuẩn bị 4-Stem Audio (J/L-Cut Dialogue + Scene Ambience + 12-Class Foley + optional Score)
         dialogue_wav = audio_dir / "dialogue_stem.wav"
         CinemaAudioEngine.build_dialogue_stem_with_jl_cuts(
             dialogue_seg_specs,
@@ -1197,9 +1729,13 @@ class MasterAssembler:
             assets_audio_dir=assets_audio_dir,
         )
 
-        if bgm_path and Path(bgm_path).exists():
+        # Music policy: "none" builds no score track at all (and no sidechain); "bgm_file" uses the given file;
+        # "score" synthesizes the dynamic score.
+        music_mode = music_info["policy"]
+        bgm_wav: Optional[Path] = None
+        if music_mode == "bgm_file" and bgm_path and Path(bgm_path).exists():
             bgm_wav = Path(bgm_path)
-        else:
+        elif music_mode == "score":
             bgm_wav = audio_dir / "dynamic_score.wav"
             CinemaAudioEngine.build_dynamic_score_track(
                 score_segments,
@@ -1207,43 +1743,116 @@ class MasterAssembler:
                 total_duration_s=total_dur + 0.5,
                 assets_audio_dir=assets_audio_dir,
             )
+        else:
+            music_mode = "none"
+            stale_score = audio_dir / "dynamic_score.wav"
+            if stale_score.exists():
+                stale_score.unlink()  # a score left by an earlier run must not be picked up by the delivery
+        music_info = {**music_info, "policy": music_mode, "track": str(bgm_wav) if bgm_wav else None}
+        _log.info("music: %s -> %s", music_mode, bgm_wav or "no score track")
 
-        mixed_mp4 = work_dir / "mixed_pre_loudnorm.mp4"
-        # Mọi audio stem truyền qua -i: 0=concat_video, 1=dialogue_stem, 2=ambience, 3=foley, 4=score
-        mix_fc = (
-            "[1:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[dlg_main][dlg_sc];"
-            "[2:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.28[room];"
-            "[3:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.65[foley];"
-            "[4:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.35[bgm_raw];"
-            "[bgm_raw][dlg_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[bgm_ducked];"
-            f"[dlg_main][room][foley][bgm_ducked]amix=inputs=4:duration=first:normalize=0,atrim=0:{total_dur:.3f}[a_mixed]"
-        )
+        # 4b. One bus graph feeds the master AND the stems: dialogue bus, M&E bus (room + foley + ducked score),
+        # mix = dialogue + M&E. Same gains, same ducking; written as float WAV so dialogue + M&E null-sums to the mix.
+        bus_dir = audio_dir / "buses"
+        bus_dir.mkdir(parents=True, exist_ok=True)
+        dlg_bus = bus_dir / "dialogue_bus.wav"
+        me_bus = bus_dir / "me_bus.wav"
+        mix_bus = bus_dir / "mix_bus.wav"
+        pad = f"apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f}"
+        fmt = "aformat=sample_rates=48000:channel_layouts=stereo"
+        bus_inputs: List[str] = [
+            "-i", str(dialogue_wav),
+            "-stream_loop", "-1", "-i", str(room_wav),
+            "-i", str(foley_wav),
+        ]
+        if bgm_wav is not None:
+            bus_inputs += ["-stream_loop", "-1", "-i", str(bgm_wav)]
+            bus_fc = (
+                f"[0:a]{fmt},{pad},asplit=3[dlg_mix][dlg_out][dlg_sc];"
+                f"[1:a]{fmt},{pad},volume=0.28[room];"
+                f"[2:a]{fmt},{pad},volume=0.65[foley];"
+                f"[3:a]{fmt},{pad},volume=0.35[bgm_raw];"
+                "[bgm_raw][dlg_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[bgm_ducked];"
+                "[room][foley][bgm_ducked]amix=inputs=3:duration=longest:normalize=0,asplit=2[me_mix][me_out];"
+            )
+        else:
+            bus_fc = (
+                f"[0:a]{fmt},{pad},asplit=2[dlg_mix][dlg_out];"
+                f"[1:a]{fmt},{pad},volume=0.28[room];"
+                f"[2:a]{fmt},{pad},volume=0.65[foley];"
+                "[room][foley]amix=inputs=2:duration=longest:normalize=0,asplit=2[me_mix][me_out];"
+            )
+        bus_fc += "[dlg_mix][me_mix]amix=inputs=2:duration=longest:normalize=0[mix_out]"
         subprocess.run(
             [
-                "ffmpeg", "-y",
-                "-i", str(concat_mp4),
-                "-i", str(dialogue_wav),
-                "-stream_loop", "-1", "-i", str(room_wav),
-                "-i", str(foley_wav),
-                "-stream_loop", "-1", "-i", str(bgm_wav),
-                "-filter_complex", mix_fc,
-                "-map", "0:v",
-                "-map", "[a_mixed]",
-                "-c:v", "copy",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                "-shortest",
-                str(mixed_mp4),
+                "ffmpeg", "-y", *bus_inputs,
+                "-filter_complex", bus_fc,
+                "-map", "[dlg_out]", "-t", f"{total_dur:.3f}", "-c:a", "pcm_f32le", str(dlg_bus),
+                "-map", "[me_out]", "-t", f"{total_dur:.3f}", "-c:a", "pcm_f32le", str(me_bus),
+                "-map", "[mix_out]", "-t", f"{total_dur:.3f}", "-c:a", "pcm_f32le", str(mix_bus),
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=True,
         )
 
-        # 5. Chuẩn hóa âm lượng EBU R128 2-pass -> Master MP4
-        ln_meta = cls._loudnorm_two_pass(mixed_mp4, output_mp4, has_video=True)
+        # 5. EBU R128 target with ONE constant gain measured on the mix bus; the same gain goes on both stems.
+        # ONE gain curve (constant gain; plus a peak-limiter envelope only when the peaks demand it), put on the mix
+        # here and on both stems below, so the stems keep summing to the delivered mix.
+        mix_final = bus_dir / "mix_final.wav"
+
+        def _apply_curve(bus: Path, dst: Path) -> Path:
+            pcm = DeliveryPackager.read_pcm_stereo(bus)
+            if loud is None:
+                return DeliveryPackager.write_pcm_stereo(dst, pcm)
+            curve = loud["curve"]
+            if len(pcm) < len(curve):
+                pcm = np.pad(pcm, ((0, len(curve) - len(pcm)), (0, 0)))
+            return DeliveryPackager.write_pcm_stereo(dst, pcm[: len(curve)] * curve[:, None].astype(np.float32))
+
+        target_lufs, target_tp = cls.resolve_loudness_target(story_bible)
+        bus_ceiling = min(cls.BUS_TRUE_PEAK_DBFS, target_tp - 0.5)
+        for _attempt in range(3):
+            loud = DeliveryPackager.loudness_gain_curve(
+                mix_bus, bus_dir / "loudness_probe.wav", target_lufs, bus_ceiling
+            )
+            _apply_curve(mix_bus, mix_final)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-i", str(concat_mp4),
+                    "-i", str(mix_final),
+                    "-map", "0:v", "-map", "1:a",
+                    "-c:v", "copy",
+                    # 384k: max stereo AAC-LC bitrate so codec noise stays well below the -30 dB stem null gate even at -14 LUFS
+                    "-t", f"{total_dur:.3f}",
+                    "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-ac", "2",
+                    "-shortest", "-movflags", "+faststart",
+                    str(output_mp4),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            peak = cls.measure_ebur128(output_mp4).get("true_peak_dbfs")
+            if loud is None or peak is None or peak <= target_tp:
+                break
+            bus_ceiling -= (peak - target_tp) + 0.3  # the encode overshot: limit lower, re-encode
+        ln_meta: Dict[str, Any] = (
+            {k: v for k, v in loud.items() if k != "curve"} if loud else {"mode": "none", "gain_db": 0.0}
+        )
+        if loud is None:
+            qc_warnings.append("loudness_unmeasurable:mix_is_silent_or_unreadable")
+        else:
+            if loud["shortfall_lu"] > 1.0:
+                qc_warnings.append(f"loudness_peak_limited:short_of_target_by_{loud['shortfall_lu']}LU")
+            if loud["max_reduction_db"] > 6.0:
+                qc_warnings.append(f"limiter_reduction_high:{loud['max_reduction_db']}dB")
 
         # 6. Xuất phụ đề Netflix-Spec .srt rời + .i18n_template.json + nhúng Chapters FFMETADATA1
-        srt_entries, i18n_cues = DeliveryPackager.build_srt_entries(srt_shot_specs)
+        srt_entries, i18n_cues = DeliveryPackager.build_srt_entries(
+            srt_shot_specs, include_narration=include_narration_in_srt
+        )
         srt_out = output_mp4.with_suffix(".srt")
         srt_out.write_text("\n".join(srt_entries), encoding="utf-8")
 
@@ -1256,51 +1865,61 @@ class MasterAssembler:
             project_title=str(project_title),
         )
 
-        # 7. Xuất M&E Stem & Dialogue Stem rời (khi export_stems=True)
+        # 7. Stems from the SAME buses and the SAME gain as the master (dialogue + M&E null-sums to the mix).
+        # The dialogue bus is the production (native clip) sound; it is not separated from any music/room the
+        # generator baked into the take, so "dialogue" means "native clip audio" (open item).
         dialogue_stem_m4a: Optional[Path] = None
         me_stem_m4a: Optional[Path] = None
+        dialogue_stem_wav: Optional[Path] = None
+        me_stem_wav: Optional[Path] = None
+        stem_check: Dict[str, Any] = {}
         if export_stems:
-            dialogue_stem_m4a = output_mp4.with_name(f"{output_mp4.stem}.dialogue_stem.m4a")
-            subprocess.run(
-                [
-                    "ffmpeg", "-y",
-                    "-i", str(dialogue_wav),
-                    "-t", f"{total_dur:.3f}",
-                    "-vn", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                    "-movflags", "+faststart",
-                    str(dialogue_stem_m4a),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
+            def _write_stem(bus: Path, label: str) -> Tuple[Path, Path]:
+                wav = output_mp4.with_name(f"{output_mp4.stem}.{label}.wav")
+                m4a = output_mp4.with_name(f"{output_mp4.stem}.{label}.m4a")
+                gained = _apply_curve(bus, bus_dir / f"{label}_final.wav")
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(gained), "-t", f"{total_dur:.3f}",
+                     "-vn", "-c:a", "pcm_s24le", str(wav)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                )
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(gained), "-t", f"{total_dur:.3f}",
+                     "-vn", "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-ac", "2",
+                     "-movflags", "+faststart", str(m4a)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                )
+                gained.unlink(missing_ok=True)
+                return wav, m4a
 
-            me_pre = work_dir / "me_pre_loudnorm.m4a"
-            me_fc = (
-                "[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.32[room];"
-                "[1:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.70[foley];"
-                "[2:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=0.40[bgm];"
-                f"[room][foley][bgm]amix=inputs=3:duration=longest:normalize=0,atrim=0:{total_dur:.3f}[me_out]"
-            )
-            subprocess.run(
-                [
-                    "ffmpeg", "-y",
-                    "-stream_loop", "-1", "-t", f"{total_dur:.3f}", "-i", str(room_wav),
-                    "-t", f"{total_dur:.3f}", "-i", str(foley_wav),
-                    "-stream_loop", "-1", "-t", f"{total_dur:.3f}", "-i", str(bgm_wav),
-                    "-filter_complex", me_fc,
-                    "-map", "[me_out]",
-                    "-vn", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                    str(me_pre),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-            me_stem_m4a = output_mp4.with_name(f"{output_mp4.stem}.me_stem.m4a")
-            cls._loudnorm_two_pass(me_pre, me_stem_m4a, has_video=False)
+            dialogue_stem_wav, dialogue_stem_m4a = _write_stem(dlg_bus, "dialogue_stem")
+            me_stem_wav, me_stem_m4a = _write_stem(me_bus, "me_stem")
+            stem_check = {
+                # float buses: exact sum (the stems' own contract)
+                "stem_null_residual_db": cls._null_residual_db(mix_bus, [dlg_bus, me_bus]),
+                # deliverable lossless stems vs the lossless final mix (same gain curve as the master)
+                "stem_wav_vs_mix_db": cls._null_residual_db(mix_final, [dialogue_stem_wav, me_stem_wav]),
+            }
+            # against the delivered (AAC) master: what the viewer actually hears
+            stem_check["stem_wav_vs_master_db"] = cls._null_residual_db(output_mp4, [dialogue_stem_wav, me_stem_wav])
+            stem_check["stem_m4a_vs_master_db"] = cls._null_residual_db(output_mp4, [dialogue_stem_m4a, me_stem_m4a])
+            stem_check["stem_ok"] = cls.stem_verdict(stem_check)
+            if not stem_check["stem_ok"]:
+                qc_warnings.append(
+                    f"stems_do_not_null_sum:bus={stem_check['stem_null_residual_db']}dB "
+                    f"wav={stem_check['stem_wav_vs_mix_db']}dB master={stem_check['stem_wav_vs_master_db']}dB "
+                    f"m4a={stem_check['stem_m4a_vs_master_db']}dB (deliver refuses this locked master)"
+                )
 
+        loudness_target_dict = {"integrated_lufs": target_lufs, "true_peak_dbfs": target_tp}
         loudness = cls.measure_ebur128(output_mp4)
+        loudness_ok = cls.loudness_verdict(loudness, target_lufs=target_lufs, true_peak_max_dbfs=target_tp)
+        if loudness_ok is False:
+            qc_warnings.append(
+                f"loudness_gate_failed:I={loudness.get('integrated_lufs')}LUFS "
+                f"TP={loudness.get('true_peak_dbfs')}dBFS target={target_lufs}/{target_tp} "
+                f"(deliver refuses this locked master)"
+            )
         master_dur = cls._probe_duration(output_mp4)
 
         report: Dict[str, Any] = {
@@ -1315,7 +1934,15 @@ class MasterAssembler:
             "size_bytes": output_mp4.stat().st_size,
             "loudnorm": ln_meta,
             "ebur128": loudness,
+            "loudness_target": loudness_target_dict,
+            "loudness_ok": loudness_ok,
             "capcut_draft_requested": capcut_draft,
+            "film_title": str(project_title),
+            "music_policy": music_info,
+            "foley_log": foley_log,
+            "super_log": super_log,
+            "dissolve_boundaries": dissolve_boundaries,
+            "shot_timeline": shot_timeline,
         }
         exposure = exposure_mod.exposure_report(
             {job["shot_id"]: y for job, y in zip(norm_jobs, clip_means)},
@@ -1325,11 +1952,14 @@ class MasterAssembler:
         exposure["relifted"] = exposure_retried
         exposure["relift_skipped"] = relift_skipped
         report["exposure"] = exposure
-        report["qc_warnings"] = list(exposure["warnings"])
+        report["qc_warnings"] = list(exposure["warnings"]) + qc_warnings
 
         if export_stems and me_stem_m4a and dialogue_stem_m4a:
             report["me_stem"] = str(me_stem_m4a)
             report["dialogue_stem"] = str(dialogue_stem_m4a)
+            report["me_stem_wav"] = str(me_stem_wav)
+            report["dialogue_stem_wav"] = str(dialogue_stem_wav)
+            report.update(stem_check)
 
         if capcut_draft:
             draft_meta = output_mp4.with_suffix(".capcut_manifest.json")
@@ -1344,7 +1974,7 @@ class MasterAssembler:
                             "me_stem": str(me_stem_m4a) if me_stem_m4a else None,
                             "room_tone": str(room_wav),
                             "foley": str(foley_wav),
-                            "bgm": str(bgm_wav),
+                            "bgm": str(bgm_wav) if bgm_wav else None,
                         },
                     },
                     indent=2,
@@ -1358,18 +1988,57 @@ class MasterAssembler:
                 output_mp4=output_mp4,
                 clip_segments=capcut_clip_segments,
                 dialogue_stem_path=dialogue_stem_m4a or dialogue_wav,
-                me_stem_path=me_stem_m4a or bgm_wav,
+                me_stem_path=me_stem_m4a or room_wav,
                 subtitle_cues=i18n_cues,
             )
             report["capcut_draft_dir"] = str(cc_dir)
 
-        if build_promo_kit:
-            report["promo_kit"] = DeliveryPackager.build_delivery_kit(
-                output_mp4=output_mp4,
-                normalized_clips=normalized_files,
-                shots=usable_shots,
-                project_title=str(project_title),
-                qc_reports=qc_reports,
-            )
+        def _clear_stale_promos() -> None:
+            kit_dir = output_mp4.parent / "DELIVERY_KIT"
+            for stale_name in ("trailer_1080p.mp4", "shorts_vertical_9x16.mp4", "poster_1080p.png"):
+                sp = kit_dir / stale_name
+                if sp.is_file():
+                    sp.unlink()
 
+        blocked = cls.delivery_gate_failures(loudness_ok, stem_check.get("stem_ok")) if build_promo_kit else []
+        if blocked:
+            _clear_stale_promos()
+            report["promo_kit"] = None
+            report["qc_warnings"].append(f"promo_kit_skipped:{' and '.join(blocked)} gate not passed")
+            _log.warning("promo kit skipped: %s gate not passed (failed or not checked)", " and ".join(blocked))
+        elif build_promo_kit:
+            # Promos are conformed by time range on THIS locked master, so they carry the final mix.
+            try:
+                report["promo_kit"] = DeliveryPackager.build_delivery_kit(
+                    output_mp4=output_mp4,
+                    normalized_clips=normalized_files,
+                    shots=usable_shots,
+                    project_title=str(project_title),
+                    qc_reports=qc_reports,
+                    master_timeline={
+                        t["shot_id"]: {
+                            "start_s": t["start_s"],
+                            "duration_s": t["duration_s"],
+                            "ov_in_s": t.get("ov_in_s", 0.0),
+                            "ov_out_s": t.get("ov_out_s", 0.0),
+                        }
+                        for t in shot_timeline
+                    },
+                    target_lufs=target_lufs,
+                    true_peak_db=target_tp,
+                )
+            except (PromoGateError, subprocess.CalledProcessError, OSError) as exc:
+                _clear_stale_promos()
+                report["promo_kit"] = None
+                report["qc_warnings"].append(f"promo_kit_failed:{exc}")
+                _log.warning("promo kit refused: %s", exc)
+
+        # Lock last: the master (chapters embedded, stems measured) is final now; deliver reads this file.
+        report["master_lock"] = str(
+            cls.write_master_lock(
+                output_mp4, shot_timeline, master_dur, work_dir, title=str(project_title), music_policy=music_info,
+                stem_ok=stem_check.get("stem_ok"), loudness_ok=loudness_ok, loudness=loudness,
+                loudness_target=loudness_target_dict, super_log=super_log,
+            )
+        )
         return report

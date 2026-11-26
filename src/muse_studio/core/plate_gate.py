@@ -119,13 +119,50 @@ def mirror_check(master: Any, reverse: Any) -> dict[str, Any]:
             "reason": "mirror_of_master" if mirror else ""}
 
 
-def kf_plate_check(kf: Any, own_plate: Any, other_plate: Any, *, margin: float = KF_MARGIN) -> dict[str, Any]:
-    """Advisory: ``match`` / ``mismatch`` / ``unsure`` for a keyframe vs its plate."""
+# v2 size-aware calibration (tools/calibrate_plate_gates.py, blocking_calib_r3): on singles the person fills the frame
+# and the plate is mostly hidden or out of focus, so the whole-frame similarity loses its signal. Medium sizes (MS, OTS,
+# two-shots; also the side-crop singles drawn at medium) need a wider margin: the 2 farmer25 MS false mismatches sit at
+# -0.062/-0.094, the agy MS true mismatches at -0.129..-0.17. Close sizes (MCU and tighter, inserts) cannot be told
+# apart at any margin (false mismatches reach -0.50, true ones start at -0.12), so the check abstains there.
+KF_MARGIN_MEDIUM = 0.11
+KF_MEDIUM_FROM_STEP = 2.5   # blocking.SIZE_LADDER step: MS=3, two-shot=3, OTS=3.5
+KF_TIGHT_FROM_STEP = 4.0    # MCU and tighter
+
+
+def kf_size_class(framing: str | None) -> str:
+    """"wide" / "medium" / "tight" for the KF check; unknown framing (None/"") = "wide" (the v1 margin)."""
+    if not framing:
+        return "wide"
+    if "insert" in str(framing).lower():
+        return "tight"
+    from muse_studio.core.blocking import planned_step
+
+    step = planned_step(framing)
+    if step is None:
+        return "wide"
+    if step >= KF_TIGHT_FROM_STEP:
+        return "tight"
+    return "medium" if step >= KF_MEDIUM_FROM_STEP else "wide"
+
+
+def kf_plate_check(kf: Any, own_plate: Any, other_plate: Any, *, margin: float | None = None,
+                   framing: str | None = None) -> dict[str, Any]:
+    """Advisory: ``match`` / ``mismatch`` / ``unsure`` for a keyframe vs its plate. ``framing`` (the shot's) picks the
+    calibrated margin; without it (and without ``margin``) the v1 margin applies unchanged. A close single is
+    ``unsure`` with ``reason: "close_frame"`` (no reliable signal)."""
     own = similarity(kf, own_plate)
     other = similarity(kf, other_plate)
     d = own - other
+    size = kf_size_class(framing)
+    out = {"own": round(own, 3), "other": round(other, 3), "delta": round(d, 3)}
+    if framing is not None:
+        out["size"] = size
+    if margin is None and size == "tight":
+        return {"verdict": "unsure", **out, "reason": "close_frame"}
+    if margin is None:
+        margin = KF_MARGIN_MEDIUM if size == "medium" else KF_MARGIN
     verdict = "unsure" if abs(d) < margin else ("match" if d > 0 else "mismatch")
-    return {"verdict": verdict, "own": round(own, 3), "other": round(other, 3), "delta": round(d, 3)}
+    return {"verdict": verdict, **out}
 
 
 SIDE_FRAC = 0.6
@@ -202,6 +239,143 @@ def ensure_side_plate(setups_dir: Path, loc: str, side: str) -> Path | None:
     return p
 
 
+PLATE_MIN_BYTES = 5 * 1024   # BatchPackager.MIN_IMAGE_BYTES: below this a plate file is a stub, not an image
+REVERSE_PLATE_MISSING = "BLOCKING_REVERSE_PLATE_MISSING"
+
+
+def reverse_plate(setups_dir: Path, loc: str) -> dict[str, Any]:
+    """The location's reverse-angle plate (``<LOC>__reverse_plate.png``, the set seen from 180 degrees, where the
+    master camera stood) if it is usable: present, a real image, and not a mirror of the master.
+    ``reason``: "" (ok) / "missing" / "unreadable" / "mirror_of_master"."""
+    setups_dir = Path(setups_dir)
+    rev = setups_dir / f"{loc}__reverse_plate.png"
+    master = setups_dir / f"{loc}__master_plate.png"
+    if not rev.is_file() or rev.stat().st_size < PLATE_MIN_BYTES:
+        return {"path": None, "ok": False, "reason": "missing"}
+    try:
+        with Image.open(rev) as im:
+            im.load()
+    except Exception:  # noqa: BLE001 - a corrupt file must not stop planning
+        return {"path": None, "ok": False, "reason": "unreadable"}
+    if master.is_file():
+        try:
+            res = mirror_check(master, rev)
+        except Exception:  # noqa: BLE001 - a bad file must not stop planning
+            return {"path": None, "ok": False, "reason": "unreadable"}
+        if not res["ok"]:
+            return {"path": None, "ok": False, "reason": res["reason"], "flip": res["flip"], "same": res["same"]}
+    return {"path": rev, "ok": True, "reason": ""}
+
+
+def blocking_plate(setups_dir: Path, loc: str | None, plate: str | None, *, fallback: str | None = None
+                   ) -> tuple[Path | None, dict[str, Any] | None]:
+    """(plate file, warning) for a shot's ``blocking.plate``: side_left/side_right = the write-once side crop,
+    detail = the detail plate, reverse = the reverse plate when usable, else master. A reverse plate that is missing or
+    fails the mirror gate gives ``BLOCKING_REVERSE_PLATE_MISSING`` and the ``fallback`` plate (the subject's side crop)
+    so the still is still drawn; never a model call."""
+    if not loc:
+        return None, None
+    setups_dir = Path(setups_dir)
+    warning = None
+    if plate == "reverse":
+        rev = reverse_plate(setups_dir, loc)
+        if rev["ok"]:
+            return rev["path"], None
+        warning = {"code": REVERSE_PLATE_MISSING, "location": loc, "reason": rev["reason"],
+                   "fallback": fallback or "master"}
+        plate = fallback if fallback != "reverse" else None
+    if plate in ("side_left", "side_right"):
+        got = ensure_side_plate(setups_dir, loc, plate.split("_", 1)[1])
+        if got is not None:
+            return got, warning
+    if plate == "detail":
+        det = setups_dir / f"{loc}__detail_plate.png"
+        if det.is_file():
+            return det, warning
+    master = setups_dir / f"{loc}__master_plate.png"
+    return (master if master.is_file() else None), warning
+
+
+def reverse_plate_warnings(manifest: dict[str, Any], setups_dir: Path) -> list[dict[str, Any]]:
+    """``BLOCKING_REVERSE_PLATE_MISSING`` per shot whose blocking asks for a reverse plate the location lacks (or whose
+    reverse plate is a mirror of the master). Read-only: never draws, crops or deletes."""
+    out: list[dict[str, Any]] = []
+    status: dict[str, dict[str, Any]] = {}
+    for shot in manifest.get("shots") or []:
+        blk = shot.get("blocking") if isinstance(shot.get("blocking"), dict) else None
+        loc = shot.get("location")
+        if not blk or blk.get("plate") != "reverse" or not loc:
+            continue
+        if loc not in status:
+            status[loc] = reverse_plate(Path(setups_dir), loc)
+        if not status[loc]["ok"]:
+            out.append({"code": REVERSE_PLATE_MISSING, "shot_id": shot.get("shot_id"), "location": loc,
+                        "reason": status[loc]["reason"], "fallback": blk.get("fallback_plate") or "master"})
+    return out
+
+
+REVERSE_STILL_STALE = "BLOCKING_REVERSE_STILL_STALE"
+REVERSE_FALLBACK_RECORD = "reverse_fallback_stills.json"
+
+
+def _read_record(kf_dir: Path) -> dict[str, Any]:
+    try:
+        doc = json.loads((Path(kf_dir) / REVERSE_FALLBACK_RECORD).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def note_reverse_fallback(kf_dir: Path, kf_key: str, shot_id: Any, warning: dict[str, Any] | None, *,
+                          bound_by_shot_id: bool = False) -> None:
+    """Provenance of reverse stills. The ``keyframe_key`` of a reverse single is the same whether its still is drawn
+    on the reverse plate or on the fallback side crop, so a fallback still would later pass as a reverse one. Planning
+    on the fallback records the key (``key_still: "fallback"``). Planning on the real reverse plate clears it, unless
+    the shot still binds an older still by shot id (that binding wins in the compiler): then the entry stays with
+    ``key_still: "reverse"`` (the key's own still is the reverse one) until the binding is gone. Written on change."""
+    rec = _read_record(kf_dir)
+    if warning is not None:
+        entry = {"shot_id": shot_id, "fallback": warning.get("fallback"), "reason": warning.get("reason"),
+                 "key_still": "fallback"}
+    elif kf_key in rec and bound_by_shot_id:
+        entry = {**rec[kf_key], "key_still": "reverse"} if isinstance(rec[kf_key], dict) else None
+    else:
+        entry = None
+    if entry is not None:
+        if rec.get(kf_key) == entry:
+            return
+        rec[kf_key] = entry
+    elif kf_key in rec:
+        del rec[kf_key]
+    else:
+        return
+    path = Path(kf_dir) / REVERSE_FALLBACK_RECORD
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def reverse_still_stale(kf_dir: Path, setups_dir: Path, shot: dict[str, Any], still: str, *,
+                        bound_by: str = "key") -> dict[str, Any] | None:
+    """``BLOCKING_REVERSE_STILL_STALE`` when a reverse single's existing still was drawn on the fallback plate (see
+    ``note_reverse_fallback``) and the location now has a usable reverse plate: the still is kept (never overwritten
+    or deleted) but no longer matches the shot; move it aside / unbind it and replan. ``bound_by``: "key" = the
+    ``keyframe_key`` still (stale only while ``key_still`` is "fallback"), "shot_id" = an older still bound by shot
+    id (stale while any fallback entry exists). Read-only."""
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), dict) else None
+    kf_key, loc = shot.get("keyframe_key"), shot.get("location")
+    if not blk or blk.get("plate") != "reverse" or not kf_key or not loc:
+        return None
+    entry = _read_record(kf_dir).get(kf_key)
+    if not isinstance(entry, dict) or (bound_by == "key" and entry.get("key_still", "fallback") != "fallback"):
+        return None
+    if not reverse_plate(Path(setups_dir), loc)["ok"]:
+        return None
+    return {"code": REVERSE_STILL_STALE, "shot_id": shot.get("shot_id"), "kf_id": kf_key, "location": loc,
+            "still": still, "bound_by": bound_by, "drawn_on": entry.get("fallback")}
+
+
 def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Plate gates (read-only unless 'side').")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -212,15 +386,22 @@ def _main(argv: list[str] | None = None) -> int:
     k.add_argument("kf")
     k.add_argument("own")
     k.add_argument("other")
+    k.add_argument("--framing", default=None, help="the shot's framing: picks the size-calibrated margin")
     s = sub.add_parser("side")
     s.add_argument("master")
     s.add_argument("side", choices=["left", "right"])
     s.add_argument("out")
+    r = sub.add_parser("reverse", help="is the location's reverse plate usable? (read-only)")
+    r.add_argument("setups_dir")
+    r.add_argument("loc")
     a = ap.parse_args(argv)
-    if a.cmd == "mirror":
+    if a.cmd == "reverse":
+        res = reverse_plate(Path(a.setups_dir), a.loc)
+        print(json.dumps({**res, "path": str(res["path"]) if res["path"] else None}))
+    elif a.cmd == "mirror":
         print(json.dumps(mirror_check(a.master, a.reverse)))
     elif a.cmd == "kf":
-        print(json.dumps(kf_plate_check(a.kf, a.own, a.other)))
+        print(json.dumps(kf_plate_check(a.kf, a.own, a.other, framing=a.framing)))
     else:
         print(make_side_plate(a.master, a.side, a.out))
     return 0

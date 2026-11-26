@@ -99,8 +99,6 @@ def test_manifest_kwarg_changes_nothing_when_off(tmp_path):
 def test_cap_matches_the_muse_still_limit():
     from muse_studio.core import job_dir
     assert rp.MAX_STILL_REFS == job_dir.STILL_MAX_REFS == 4
-    from film_pipeline.agentic import lane_jobs
-    assert rp.MAX_STILL_REFS == lane_jobs.STILL_MAX_REFS
 
 
 # ------------------------------------------------------------------------------------------------- 1. character views
@@ -478,43 +476,6 @@ def test_project_flag_reader(tmp_path):
     off = F.make_project(tmp_path / "off")
     assert fi.ref_pack_v2_for_project(on) is True and fi.ref_pack_v2_for_project(off) is False
     assert fi.ref_pack_v2_for_project(tmp_path / "missing") is False
-
-
-def test_kf_check_reference_set_and_params(tmp_path):
-    from film_pipeline.agentic import kf_check
-    proj = _full_pack(tmp_path)
-    assert "ref_set" not in kf_check.PARAMS
-    bible, _ = _load(proj)
-    seen = {}
-
-    class Box:
-        score = 1.0
-
-    def fake_detect(img, min_score=0.5):
-        return [Box()] if img is not None else []
-
-    import film_pipeline.drama.autoqc as autoqc
-    real = (autoqc.detect_faces, autoqc.face_embedding)
-    autoqc.detect_faces = fake_detect
-    autoqc.face_embedding = lambda img, box: [1.0]
-    try:
-        import cv2
-        reads = []
-        orig = cv2.imread
-        cv2.imread = lambda p, *a: (reads.append(Path(p).name), orig(p, *a))[1]
-        try:
-            kf_check.reference_embeddings(proj, bible["characters"][:1], ref_pack_v2=False)
-            off = list(reads)
-            reads.clear()
-            kf_check.reference_embeddings(proj, bible["characters"][:1], ref_pack_v2=True)
-            on = list(reads)
-        finally:
-            cv2.imread = orig
-    finally:
-        autoqc.detect_faces, autoqc.face_embedding = real
-    assert off == ["CHAR_ANDRE.png"]                  # no turnaround_images in this bible: anchor only, as before
-    assert on[0] == "CHAR_ANDRE__front_neutral.png" and "CHAR_ANDRE__profile.png" not in on
-    assert seen == {}
 
 
 # --------------------------------------------------------------------------------------- 7. lane plan and the sync

@@ -175,3 +175,15 @@ Best-of-N in bulk, the VLM judge and a coverage-pattern generator are not prereq
    - The coins are shown as a static aftermath, with a legible interval before the counted stacks.
    - The line "Pour it out" is kept.
 3. **Approve the SC02 board and stills** once P16-07 produces them.
+
+## 11. Review rules from the 2026-11-26 pipeline review
+
+| Rule | Stage | Check |
+|---|---|---|
+| Creative review is playback **with sound**: the take, then the cut with its adjacent shots in context, on the exact revision (take id + file hash, or master version) | 11, 13 | a verdict that names no revision, or was made on stills/strips, is not a review |
+| Animatic/runtime review **before any video send** | 9 → 10 | timed animatic with scratch sound played; runtime against the target; who-talks-to-whom and screen direction read |
+| Every story fact (money, deadline, stake, count) has a carrier the audience hears or reads | 2, 9 | `tools/story_fact_audit.py <project> --out F`: `MISSING_CARRIER` by shot (advisory; waive per shot in `story_fact_waivers` with a reason). AP1: S502 "30 days", "$24,800", "auction" had none |
+| Several **dependent** actions in one clip (the second needs the first one's outcome) = AMBER | 7 | restage into one shot per action before stills |
+| The line keeps its meaning | 11 | dialogue QC `meaning_guard`: a flipped negation, a changed number or a missing name is `DEFECT_DIALOGUE_MISMATCH` whatever the WER |
+| The speaker's mouth moves, not someone else's | 11 | `metrics.speaker_lip` (`studio_face/speaker_lip.py`): `SPEAKER_MOUTH_IDLE` / `WRONG_MOUTH_MOVING`, WARNING unless the shot sets `enforce_speaker_lip_qc: true` (AP1 calibration in the module header). Keyframe intake: identity PASS needs every expected face; a dialogue keyframe without the speaker's face is NOT_RUN (`kf_check` v3) |
+| A judge never scores what it cannot see | 11 | `take_judge` v3: no previous take → CONTINUITY `null`, `not_assessed`, excluded from the mean and the ACCEPT rule |

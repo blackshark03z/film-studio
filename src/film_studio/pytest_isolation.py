@@ -181,8 +181,11 @@ def pytest_configure(config):
 def _reset_halt_memory() -> None:
     for name in ("core.send_halt", "muse_studio.core.send_halt"):
         mod = sys.modules.get(name)
-        if mod is not None and hasattr(mod, "_reset_memory"):
-            mod._reset_memory()
+        if mod is not None:
+            if hasattr(mod, "_reset_memory"):
+                mod._reset_memory()
+            if hasattr(mod, "set_lane_id"):
+                mod.set_lane_id(None)
 
 
 @pytest.fixture(autouse=True)

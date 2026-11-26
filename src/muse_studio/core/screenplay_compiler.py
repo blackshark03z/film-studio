@@ -970,7 +970,8 @@ class ScreenplayCompiler:
 
             # Xác định khung thời lượng & chế độ âm lời
             is_new_scene = (chapter_id != prev_chapter) or (loc_id != prev_location)
-            scene_card_overlay = None
+            authored_scene_card = str(b.get("scene_card_overlay") or "").strip()
+            scene_card_overlay = authored_scene_card or None
             char_desc_punct = char_desc if char_desc.endswith(".") else f"{char_desc}."
 
             dialogue_timing = None
@@ -1097,7 +1098,9 @@ class ScreenplayCompiler:
                         target_trim_s = cls.SHORT_USE_CLIP_S if request_10s else shot_duration_s
                     shot_audio_mode = "SILENT_ACTION"
                     voiceover_text = None
-                    if is_new_scene:
+                    if authored_scene_card:
+                        scene_card_overlay = authored_scene_card
+                    elif is_new_scene:
                         scene_card_overlay = f"{loc_name.upper()}"
 
                 cast_clause = (
@@ -1367,6 +1370,15 @@ class ScreenplayCompiler:
                 shots[-1]["staging"] = stage
             if dialogue_timing:
                 shots[-1]["dialogue_timing"] = dialogue_timing
+            transition_out_raw = str(b.get("transition_out") or "").strip()
+            if transition_out_raw:
+                shots[-1]["transition_out"] = transition_out_raw
+            if isinstance(b.get("speaker_id"), str) and b["speaker_id"].strip():
+                shots[-1]["speaker_id"] = b["speaker_id"].strip()
+            if "enforce_speaker_lip_qc" in b and isinstance(b["enforce_speaker_lip_qc"], bool):
+                shots[-1]["enforce_speaker_lip_qc"] = b["enforce_speaker_lip_qc"]
+            if isinstance(b.get("story_fact_waivers"), dict) and b["story_fact_waivers"]:
+                shots[-1]["story_fact_waivers"] = dict(b["story_fact_waivers"])
             if pre_s:
                 shots[-1]["pre_action_s"] = pre_s
             if prop_state_carried:

@@ -17,19 +17,18 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import zipfile
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from film_pipeline.agentic import lane_ledger
 from film_pipeline.agentic import lane_runner as LR
 from film_pipeline.agentic.causal_repair import CausalRepairRouter
-from muse_studio.core import take_chaining
-from muse_studio.core.lane_producer import SLOTS_MAX
-from muse_studio.core.preprod_review import keyframes_block
+from film_pipeline.agentic.lane_jobs import MAX_SLOTS as SLOTS_MAX
 
 SCHEMA = 2
 STATE_REV = 2   # 2: video items carry done_no_ev (F2); an older state with processed rows is not resumed
@@ -93,6 +92,205 @@ def _sha256(path: Path) -> str:
         return h.hexdigest()
     except OSError:
         return ""
+
+
+_PREPROD_REPORT_FILE = "PREPROD_REVIEW.json"
+_DESIGN_STILLS_NAME = "design_stills.json"
+_DESIGN_KINDS = ("anchor", "turnaround", "plate")
+_DESIGN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
+_DESIGN_TARGET_ROOTS = (("assets", "anchors"), ("assets", "setups"))
+_DESIGN_ITEM_KEYS = {"shot_id", "design_kind", "kf_id", "compiled_prompt", "aspect_ratio", "extra_refs", "design_target"}
+
+
+def keyframes_block(project_dir: Path) -> str:
+    """Why scene keyframes may not be sent now ("" = they may): mirrors muse_studio.core.preprod_review.keyframes_block
+    without importing muse_studio across the M3 package boundary."""
+    path = Path(project_dir) / _PREPROD_REPORT_FILE
+    if not path.is_file():
+        return ""
+    try:
+        rep = json.loads(path.read_text(encoding="utf-8"))
+        if not rep.get("keyframes_blocked"):
+            return ""
+        n = (rep.get("summary") or {}).get("hard_open")
+    except (OSError, ValueError, AttributeError) as exc:
+        return f"{_PREPROD_REPORT_FILE} cannot be read ({type(exc).__name__})"
+    return f"{_PREPROD_REPORT_FILE} has {'unresolved' if n is None else n} open HARD finding(s)"
+
+
+def _safe_design_rel(raw: Any, what: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{what} must be a non-empty relative path")
+    pure = PurePosixPath(raw.replace("\\", "/"))
+    if pure.is_absolute() or re.match(r"^[A-Za-z]:", raw) or ".." in pure.parts:
+        raise ValueError(f"{what} must stay inside the film dir: {raw!r}")
+    return pure.as_posix()
+
+
+def _load_design_items(film: Path) -> Dict[str, Dict[str, Any]]:
+    """Pure stdlib reader for ``<film>/design_stills.json`` (matches ``muse_studio.core.design_stills.load_design_items``)."""
+    path = Path(film) / _DESIGN_STILLS_NAME
+    if not path.is_file():
+        return {}
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("items"), list):
+        raise ValueError(f"{path}: expected {{version: 1, items: [...]}}")
+    items: Dict[str, Dict[str, Any]] = {}
+    for raw in doc["items"]:
+        if not isinstance(raw, dict) or set(raw) != _DESIGN_ITEM_KEYS:
+            raise ValueError(f"a design still item has exactly the keys {sorted(_DESIGN_ITEM_KEYS)}")
+        sid = raw["shot_id"]
+        if not isinstance(sid, str) or not _DESIGN_NAME_RE.match(sid):
+            raise ValueError(f"design still shot_id invalid: {sid!r}")
+        if raw["design_kind"] not in _DESIGN_KINDS:
+            raise ValueError(f"{sid}: design_kind must be one of {_DESIGN_KINDS}")
+        if not isinstance(raw["compiled_prompt"], str) or not raw["compiled_prompt"].strip():
+            raise ValueError(f"{sid}: compiled_prompt is empty")
+        if not isinstance(raw["extra_refs"], list):
+            raise ValueError(f"{sid}: extra_refs must be a list")
+        refs = [_safe_design_rel(r, f"{sid}.extra_refs") for r in raw["extra_refs"]]
+        target = _safe_design_rel(raw["design_target"], f"{sid}.design_target")
+        parts = PurePosixPath(target).parts
+        if len(parts) != 3 or tuple(parts[:2]) not in _DESIGN_TARGET_ROOTS or not target.lower().endswith(".png"):
+            raise ValueError(f"{sid}: design_target must be assets/anchors/<name>.png or assets/setups/<name>.png")
+        if sid in items:
+            raise ValueError(f"{path}: duplicate design still {sid}")
+        items[sid] = {**raw, "extra_refs": refs, "design_target": target}
+    return items
+
+
+def _render_fingerprint(film: Path, shot: Mapping[str, Any], simulate: bool = False) -> str:
+    """Pure stdlib shot/design digest matching ``muse_studio.core.design_check.render_fingerprint(resolve_paths(...))``."""
+    film = Path(film)
+
+    def resolve_hash(raw: Any) -> Optional[str]:
+        if not raw:
+            return None
+        p = Path(raw) if Path(str(raw)).is_absolute() else (film / str(raw))
+        if not p.is_file():
+            return None
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    payload: Dict[str, Any] = {
+        name: shot.get(name) for name in ("compiled_prompt", "duration_s", "audio_mode", "dialogue", "speaker")
+    }
+    payload.update(
+        first_frame=resolve_hash(shot.get("first_frame_path")),
+        extra_refs=[d for raw in (shot.get("extra_refs") or []) if (d := resolve_hash(raw))],
+        simulate=simulate,
+    )
+    if shot.get("design_kind"):
+        payload["aspect_ratio"] = shot.get("aspect_ratio")
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+class _TakeChainingBridge:
+    """AFP-side boundary adapter for Muse take chaining (no in-process ``muse_studio`` import; subprocess CLI for refresh)."""
+
+    @staticmethod
+    def enabled(bible: Any) -> bool:
+        rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+        return bool(rules.get("take_chaining_v1")) if isinstance(rules, Mapping) else False
+
+    @staticmethod
+    def _order_sorted(shots: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+        def key(pair: Tuple[int, Mapping[str, Any]]) -> Tuple[float, int]:
+            order = pair[1].get("order")
+            val = float(order) if isinstance(order, (int, float)) and not isinstance(order, bool) else float(pair[0])
+            return val, pair[0]
+        return [s for _, s in sorted(enumerate(shots), key=key)]
+
+    @staticmethod
+    def _scene_key(shot: Mapping[str, Any]) -> List[Any]:
+        cont = shot.get("continuity")
+        if isinstance(cont, dict) and cont.get("scene_key"):
+            return list(cont["scene_key"])
+        return [shot.get("chapter_id"), shot.get("location"), None]
+
+    @staticmethod
+    def _state_change(prev: Mapping[str, Any], nxt: Mapping[str, Any], shared: Sequence[str]) -> bool:
+        ps = prev.get("continuity") if isinstance(prev.get("continuity"), dict) else {}
+        ns = nxt.get("continuity") if isinstance(nxt.get("continuity"), dict) else {}
+        for cid in shared:
+            a = (ps.get("characters") or {}).get(cid) or {}
+            b = (ns.get("characters") or {}).get(cid) or {}
+            for field in ("wet", "dirty", "injury", "held_props"):
+                if (a.get(field) or None) != (b.get(field) or None):
+                    return True
+        return False
+
+    def _fallback_plan(self, ordered: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """Pure replica of ``muse_studio.core.take_chaining.chain_plan(shots)`` defaults (max_depth=2, pairs='filtered')."""
+        plan: Dict[str, Dict[str, Any]] = {}
+        prev: Optional[Mapping[str, Any]] = None
+        prev_depth = 1
+        for shot in ordered:
+            sid = str(shot.get("shot_id"))
+            if prev is None:
+                plan[sid] = {"prev_shot_id": None, "decision": "NONE"}
+                prev, prev_depth = shot, 1
+                continue
+            pid = str(prev.get("shot_id"))
+            mine = [str(c) for c in (shot.get("characters_present") or []) if c]
+            theirs = [str(c) for c in (prev.get("characters_present") or []) if c]
+            role, prev_role = shot.get("shot_role"), prev.get("shot_role")
+            chain = True
+            if self._scene_key(shot) != self._scene_key(prev):
+                chain = False
+            elif not mine or not set(mine) <= set(theirs) or prev.get("design_kind") or prev_depth >= 2:
+                chain = False
+            elif "establishing" in (role, prev_role) or (role == "dialogue" and prev_role == "dialogue"):
+                chain = False
+            elif prev_role != "reaction_or_action":
+                if not self._state_change(prev, shot, [c for c in mine if c in theirs]):
+                    chain = False
+            if not chain:
+                plan[sid] = {"prev_shot_id": pid, "decision": "NONE"}
+                prev_depth = 1
+            else:
+                prev_depth += 1
+                plan[sid] = {"prev_shot_id": pid, "decision": "CHAIN"}
+            prev = shot
+        return plan
+
+    def chain_dependencies(self, shots: Sequence[Mapping[str, Any]], **_kw: Any) -> Dict[str, Optional[str]]:
+        ordered = self._order_sorted(shots)
+        fallback = self._fallback_plan(ordered) if any(not isinstance(s.get("chain"), dict) for s in ordered) else {}
+        deps: Dict[str, Optional[str]] = {}
+        for shot in ordered:
+            sid = str(shot.get("shot_id"))
+            block = shot.get("chain") if isinstance(shot.get("chain"), dict) else fallback.get(sid) or {}
+            deps[sid] = block.get("prev_shot_id") if block.get("decision") == "CHAIN" else None
+        return deps
+
+    @staticmethod
+    def refresh(project_dir: Any, *, cmd: Optional[Callable[[List[str]], Tuple[int, str]]] = None,
+                py: Optional[str] = None, **_kw: Any) -> Dict[str, Any]:
+        runner = cmd or _default_cmd
+        rc, out = runner([py or sys.executable, "-m", "muse_studio.core.take_chaining", "refresh", str(project_dir), "--json"])
+        doc = _json_out(out)
+        if rc != 0:
+            if isinstance(doc, dict) and doc.get("error"):
+                return doc
+            return {"error": f"EXIT_{rc}: {(out or '').strip()[:160]}"}
+        if not isinstance(doc, dict) or (
+            not doc.get("error")
+            and not (
+                isinstance(doc.get("applied"), list)
+                and isinstance(doc.get("waiting"), list)
+                and all(isinstance(x, str) for x in doc["applied"])
+                and all(isinstance(x, str) for x in doc["waiting"])
+            )
+        ):
+            return {"error": f"MALFORMED_OUTPUT: {(out or '').strip()[:160]}"}
+        return doc
+
+
+take_chaining = _TakeChainingBridge()
 
 
 def _json_out(text: str) -> Dict[str, Any]:
@@ -551,8 +749,7 @@ class Ctx:
 
     def design_target(self, ident: str) -> Optional[Path]:
         try:
-            from muse_studio.core.design_stills import load_design_items
-            item = load_design_items(self.muse).get(ident)
+            item = _load_design_items(self.muse).get(ident)
         except Exception:   # noqa: BLE001 - a malformed design file means "no known target", never a crash
             return None
         return self.muse / item["design_target"] if item else None
@@ -1019,8 +1216,7 @@ class Ctx:
         ``<ANCHOR>``; an ``extra_refs`` path that is another still's design target needs that still. Ids outside this
         run are ignored (their image is already on disk). Edges on a cycle are dropped (never a deadlock)."""
         try:
-            from muse_studio.core.design_stills import load_design_items
-            items = load_design_items(self.muse)
+            items = _load_design_items(self.muse)
         except Exception:   # noqa: BLE001 - no design file / unreadable: no ordering (today's behaviour)
             return {}
         mine = set(self.stills)
@@ -1081,7 +1277,7 @@ class Ctx:
         res: Dict[str, Any] = {}
         for _ in range(2):   # MANIFEST_CHANGED = another writer between read and lock: one more try
             try:
-                res = take_chaining.refresh(self.muse) or {}
+                res = take_chaining.refresh(self.muse, cmd=self.muse_cmd, py=self.py) or {}
             except Exception as exc:   # noqa: BLE001
                 res = {"error": f"{type(exc).__name__}: {exc}"[:200]}
             if not res.get("error"):
@@ -1150,8 +1346,7 @@ class Ctx:
         if not ids:
             return
         try:
-            from muse_studio.core.design_stills import load_design_items
-            design = load_design_items(self.muse)
+            design = _load_design_items(self.muse)
         except Exception as exc:   # noqa: BLE001 - the spec reports the unreadable design file itself
             self._jsonl("replan.jsonl", {"at": self.iso(), "ids": list(ids), "error": f"{type(exc).__name__}: {exc}"[:300]})
             return
@@ -1176,7 +1371,10 @@ class Ctx:
     def _variant_ok(self, sid: str) -> bool:
         gen = self.manifest_shot(sid).get("generability")
         level = str((gen.get("level") if isinstance(gen, Mapping) else gen) or "").upper()
-        return level in ("RED", "AMBER") or bool(self.video[sid]["rejected"])
+        req_takes = 1
+        if isinstance(gen, Mapping) and isinstance(gen.get("takes"), int) and not isinstance(gen.get("takes"), bool):
+            req_takes = gen["takes"]
+        return level in ("RED", "AMBER") or req_takes >= 2 or bool(self.video[sid]["rejected"])
 
     def _variants_today(self, attempts: Sequence[Mapping[str, Any]]) -> int:
         today = datetime.fromtimestamp(self.now(), tz=timezone.utc).strftime("%Y-%m-%d")
@@ -2304,14 +2502,12 @@ def _design_changed(it: Mapping[str, Any], muse: Path, ident: str) -> bool:
 def _design_fingerprint(muse: Path, ident: str) -> str:
     """The render fingerprint ``ident`` (manifest shot or design still) would be sent with now; "" when unknown."""
     try:
-        from muse_studio.core import design_check
-        from muse_studio.core.design_stills import load_design_items
-        shot = load_design_items(muse).get(ident)
+        shot = _load_design_items(Path(muse)).get(ident)
         if shot is None:
             doc = _read_json(Path(muse) / "shots_manifest.json", {})
             shots = doc.get("shots") if isinstance(doc, dict) else doc
             shot = next((s for s in shots or [] if isinstance(s, dict) and str(s.get("shot_id")) == ident), None)
-        return design_check.render_fingerprint(design_check.resolve_paths(Path(muse), shot), False) if shot else ""
+        return _render_fingerprint(Path(muse), shot, False) if shot else ""
     except Exception:   # noqa: BLE001 - unknown design = unchanged: requeue keeps the attempts (fails closed)
         return ""
 

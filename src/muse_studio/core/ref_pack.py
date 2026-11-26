@@ -349,6 +349,40 @@ def _blocking_on(bible: Dict[str, Any]) -> bool:
     return ((bible.get("world_rules") or {}).get("blocking_v1")) is True
 
 
+# Characters with an identity ref in one still. 2 is the legacy cap (keyframe_composer.MAX_STILL_CHARACTERS); blocking
+# v2 raises it to 3 for a group (wide tier) shot with 3+ people in frame, when the route takes 3 character refs plus the
+# location plate (Muse still route: MAX_STILL_REFS = 4).
+LEGACY_STILL_CHARACTERS = 2
+GROUP_STILL_CHARACTERS = 3
+
+
+def still_character_cap(bible: Dict[str, Any], shot: Dict[str, Any], *, route_limit: int = MAX_STILL_REFS) -> int:
+    """How many characters of ``shot`` get identity refs in its still. 3 only with blocking_v1 on, a wide-tier
+    blocking block with 3+ in frame, and a route that fits 3 character refs + 1 plate; else 2."""
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), dict) else None
+    if (_blocking_on(bible) and blk is not None and blk.get("tier") == "wide"
+            and len(blk.get("in_frame") or []) >= GROUP_STILL_CHARACTERS
+            and int(route_limit) >= GROUP_STILL_CHARACTERS + 1):
+        return GROUP_STILL_CHARACTERS
+    return LEGACY_STILL_CHARACTERS
+
+
+def still_ref_ids(bible: Dict[str, Any], shot: Dict[str, Any], chars_present: Sequence[str], *,
+                  route_limit: int = MAX_STILL_REFS) -> Tuple[List[str], List[str], int]:
+    """(kept, dropped, cap): the character ids a still draws from refs. Flag off / no blocking block: the beat cast
+    cut at 2 (``keyframe_composer.dropped_still_characters``, unchanged). blocking_v1 wide tier: the people in frame
+    in ``in_frame`` order (beat cast first) cut at the cap, so the refs are the ones the group prompt says "match their
+    identity reference". ``dropped`` lists only beat-cast ids left out (the REF_CHARACTER_DROPPED contract)."""
+    cast = [str(c) for c in chars_present or []]
+    cap = still_character_cap(bible, shot, route_limit=route_limit)
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), dict) else None
+    if not (_blocking_on(bible) and blk is not None and blk.get("tier") == "wide"):
+        return cast[:LEGACY_STILL_CHARACTERS], cast[LEGACY_STILL_CHARACTERS:], LEGACY_STILL_CHARACTERS
+    cand = cast + [str(c) for c in blk.get("in_frame") or [] if str(c) not in cast]
+    kept = cand[:cap]
+    return kept, [c for c in cast if c not in kept], cap
+
+
 def location_tiers(bible: Dict[str, Any], manifest: Optional[Dict[str, Any]],
                    match: Optional[Callable] = None) -> Dict[str, Dict[str, Any]]:
     """{loc id: {"shots", "angles", "why"}} for the angles drawn beyond the master plate.

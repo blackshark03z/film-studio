@@ -405,7 +405,11 @@ class KeyframeComposer:
                     kf_id=kf_id, prompt=prompt, reference_images=list(refs), aspect_ratio="16:9", output_format="png",
                 ))
         if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:
-            cls.last_plate_warnings = cls._mirror_warnings(bible, setups_dir)
+            from muse_studio.core.plate_gate import reverse_plate_warnings
+
+            # v2: reverse singles whose location has no usable reverse plate (drawn on the side crop meanwhile)
+            cls.last_plate_warnings = (cls._mirror_warnings(bible, setups_dir)
+                                       + reverse_plate_warnings(manifest or {}, setups_dir))
         return items
 
     last_plate_warnings: List[Dict[str, Any]] = []
@@ -460,22 +464,35 @@ class KeyframeComposer:
                 + "; ".join(parts) + "." + (f" Opening state: {opening.rstrip('.')}." if opening else ""))
 
     @staticmethod
-    def _blocking_plate(setups_dir: Path, loc_id: Optional[str], plate: Optional[str]) -> Optional[Path]:
-        """blocking_v1: the location plate file for ``shot.blocking.plate`` (side crops made on demand), else master."""
-        if not loc_id:
-            return None
-        if plate in ("side_left", "side_right"):
-            from muse_studio.core.plate_gate import ensure_side_plate
+    def _blocking_plate(setups_dir: Path, loc_id: Optional[str], plate: Optional[str],
+                        fallback: Optional[str] = None,
+                        warnings: Optional[List[Dict[str, Any]]] = None) -> Optional[Path]:
+        """blocking_v1: the location plate file for ``shot.blocking.plate`` (side crops made on demand), else master.
+        v2: "reverse" = the reverse plate; missing / mirrored -> ``fallback`` + a warning appended to ``warnings``."""
+        from muse_studio.core.plate_gate import blocking_plate
 
-            got = ensure_side_plate(Path(setups_dir), loc_id, plate.split("_", 1)[1])
-            if got is not None:
-                return got
-        if plate == "detail":
-            det = Path(setups_dir) / f"{loc_id}__detail_plate.png"
-            if det.is_file():
-                return det
-        master = Path(setups_dir) / f"{loc_id}__master_plate.png"
-        return master if master.is_file() else None
+        got, warning = blocking_plate(Path(setups_dir), loc_id, plate, fallback=fallback)
+        if warning is not None and warnings is not None:
+            warnings.append(warning)
+        return got
+
+    @staticmethod
+    def _note_stale_reverse(kf_dir: Path, setups_dir: Path, shot: Dict[str, Any], key_still: Optional[str],
+                            index: Dict[str, str], plan_warnings: List[Dict[str, Any]]) -> None:
+        """blocking v2: an existing still of a reverse single drawn on the fallback plate while the reverse plate now
+        exists -> BLOCKING_REVERSE_STILL_STALE (the still is kept, not overwritten). Checks the keyframe_key still and
+        an older still bound by shot id (that binding wins in the compiler)."""
+        from muse_studio.core.plate_gate import reverse_still_stale
+
+        cands = [(key_still, "key")] if key_still else []
+        bound = index.get(shot.get("shot_id") or "")
+        if bound and bound != key_still:
+            cands.append((bound, "shot_id"))
+        for still, by in cands:
+            w = reverse_still_stale(kf_dir, setups_dir, shot, still, bound_by=by)
+            if w is not None:
+                plan_warnings.append(w)
+                logger.warning("%s %s", w["code"], json.dumps(w, ensure_ascii=False))
 
     # framing -> view keys, closest first. Legacy keys first (byte-identical for a legacy-only project), then the
     # ref_pack v2 names. "profile" is a v2 view too (before S2b nothing generated it).
@@ -581,7 +598,8 @@ class KeyframeComposer:
         pack_on = ref_pack.enabled(bible)
         pack_resolve, pack_match = cls._pack_callables() if pack_on else (None, None)
 
-        def _note_dropped(shot: Dict[str, Any], kf_key: str, kept_ids: List[str], dropped_ids: List[str]) -> None:
+        def _note_dropped(shot: Dict[str, Any], kf_key: str, kept_ids: List[str], dropped_ids: List[str],
+                          limit: int = MAX_STILL_CHARACTERS) -> None:
             if not dropped_ids:
                 return
             warning = {
@@ -590,10 +608,16 @@ class KeyframeComposer:
                 "kf_id": kf_key,
                 "kept": kept_ids,
                 "dropped": dropped_ids,
-                "limit": MAX_STILL_CHARACTERS,
+                "limit": limit,
             }
             plan_warnings.append(warning)
             logger.warning("%s %s", REF_CHARACTER_DROPPED, json.dumps(warning, ensure_ascii=False))
+
+        bound_keys = {
+            s.get("keyframe_key")
+            for s in manifest.get("shots", [])
+            if s.get("keyframe_key") and existing_index.get(s.get("shot_id") or "")
+        }
 
         for shot in manifest.get("shots", []):
             kf_key = shot.get("keyframe_key")
@@ -602,11 +626,19 @@ class KeyframeComposer:
             target_file = kf_dir / f"{kf_key}.png"
             if target_file.exists() and target_file.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
                 existing_index[kf_key] = str(target_file)
+                if blocking_on:
+                    cls._note_stale_reverse(kf_dir, setups_dir, shot, str(target_file), existing_index,
+                                            plan_warnings)
                 continue
             mapped = existing_index.get(kf_key)
             if mapped and Path(mapped).exists() and Path(mapped).stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
+                if blocking_on:
+                    cls._note_stale_reverse(kf_dir, setups_dir, shot, str(mapped), existing_index,
+                                            plan_warnings)
                 continue
             if kf_key in planned:
+                if blocking_on and existing_index.get(shot.get("shot_id") or ""):
+                    cls._note_stale_reverse(kf_dir, setups_dir, shot, None, existing_index, plan_warnings)
                 continue
 
             loc_id = shot.get("location")
@@ -619,12 +651,33 @@ class KeyframeComposer:
             blk_plate = None
             if blk is not None:
                 set_str = ("Layout: " + "; ".join(blk.get("set_facts") or []) + ".") if blk.get("set_facts") else ""
-                blk_plate = cls._blocking_plate(setups_dir, loc_id, blk.get("plate"))
+                rev_w: List[Dict[str, Any]] = []
+                blk_plate = cls._blocking_plate(setups_dir, loc_id, blk.get("plate"), blk.get("fallback_plate"), rev_w)
+                for w_ in rev_w:  # blocking v2: no usable reverse plate -> the still is drawn on the fallback plate
+                    from muse_studio.core.blocking import facts_for_plate
+
+                    fb_facts = facts_for_plate(loc_info, w_["fallback"])
+                    set_str = ("Layout: " + "; ".join(fb_facts) + ".") if fb_facts else ""
+                    w_.update(shot_id=shot.get("shot_id"), kf_id=kf_key)
+                    plan_warnings.append(w_)
+                    logger.warning("%s %s", w_["code"], json.dumps(w_, ensure_ascii=False))
+                if blk.get("plate") == "reverse":  # provenance: the key does not say which plate the still used
+                    from muse_studio.core.plate_gate import note_reverse_fallback
+
+                    shot_bound = bool(existing_index.get(shot.get("shot_id") or ""))
+                    note_reverse_fallback(kf_dir, kf_key, shot.get("shot_id"), rev_w[0] if rev_w else None,
+                                          bound_by_shot_id=(kf_key in bound_keys))
+                    if shot_bound and not rev_w:   # the old still still wins by shot id: say so
+                        cls._note_stale_reverse(kf_dir, setups_dir, shot, None, existing_index, plan_warnings)
             tod_plate = _lgraph.plate_for(bible, shot, setups_dir, cls._pack_ok) if loc_id else None
             if tod_plate is not None and blk_plate is not None:
                 blk_plate = tod_plate  # location_graph_v1: the drawn time-of-day plate beats a day blocking plate
 
             chars_present = shot.get("characters_present") or []
+            if blk is not None:  # blocking v2: a wide group shot with 3+ in frame gets 3 identity refs
+                still_kept, still_dropped, still_cap = ref_pack.still_ref_ids(bible, shot, chars_present)
+            else:
+                (still_kept, still_dropped), still_cap = dropped_still_characters(chars_present), MAX_STILL_CHARACTERS
             primary_cid = shot.get("primary_character_id")
             primary_char = char_map.get(primary_cid, {})
             framing = shot.get("framing", "Medium Shot")
@@ -640,18 +693,29 @@ class KeyframeComposer:
             source_action = stage.get("kind") == "source_action"
             # The compiler leaves primary_character_id empty when nobody is present in the beat.
             empty_scene = not chars_present and not primary_cid and not state_insert and not is_prop_insert
+            blk_pair_sides: Optional[Tuple[str, str]] = None
+            if blk is not None and len(chars_present) >= 2:
+                m_ = blk.get("marks") or {}
+                c0, c1 = chars_present[0], chars_present[1]
+                s0, s1 = (m_.get(c0) or {}).get("side"), (m_.get(c1) or {}).get("side")
+                if {s0, s1} == {"left", "right"}:
+                    blk_pair_sides = (c0, c1) if s0 == "left" else (c1, c0)
+
             hand_appearance_ref = None
             refs: List[Path] = []
             packed: List[ref_pack.Ref] = []
             if pack_on:
-                kept_ids, dropped_ids = dropped_still_characters(chars_present)
+                kept_ids, dropped_ids = still_kept, still_dropped
                 if not (is_prop_insert or state_insert):
-                    _note_dropped(shot, kf_key, kept_ids, dropped_ids)
+                    _note_dropped(shot, kf_key, kept_ids, dropped_ids, still_cap)
                 placement: Dict[str, str] = {}
-                if len(kept_ids) >= 2:
-                    pair_ = [(cid, char_map.get(cid, {})) for cid in kept_ids]
-                    left_, right_ = pair_ if pair_placement(pair_[0][1], pair_[1][1])[0] is pair_[0][1] else pair_[::-1]
-                    placement = {left_[0]: "screen-left", right_[0]: "screen-right"}
+                if len(kept_ids) == 2:  # 3 kept only in a blocking wide: its marks set the sides below
+                    if blk_pair_sides is not None and set(kept_ids) == set(blk_pair_sides):
+                        placement = {blk_pair_sides[0]: "screen-left", blk_pair_sides[1]: "screen-right"}
+                    else:
+                        pair_ = [(cid, char_map.get(cid, {})) for cid in kept_ids]
+                        left_, right_ = pair_ if pair_placement(pair_[0][1], pair_[1][1])[0] is pair_[0][1] else pair_[::-1]
+                        placement = {left_[0]: "screen-left", right_[0]: "screen-right"}
                 if blk is not None and blk.get("tier") == "wide":  # blocking_v1: the marks decide the sides
                     marks_ = blk.get("marks") or {}
                     placement = {cid: f"screen-{marks_[cid]['side']} {marks_[cid].get('depth', 'front')}" for cid in kept_ids
@@ -674,8 +738,8 @@ class KeyframeComposer:
                 if hand_appearance_ref:
                     refs.append(hand_appearance_ref)
             else:
-                kept_ids, dropped_ids = dropped_still_characters(chars_present)
-                _note_dropped(shot, kf_key, kept_ids, dropped_ids)
+                kept_ids, dropped_ids = still_kept, still_dropped
+                _note_dropped(shot, kf_key, kept_ids, dropped_ids, still_cap)
                 for cid in kept_ids:
                     c_info = char_map.get(cid)
                     cp = cls._resolve_character_ref(c_info, framing, anchors_dir)
@@ -732,7 +796,7 @@ class KeyframeComposer:
                     )
             elif blk is not None and blk.get("tier") == "wide" and len(blk.get("in_frame") or []) >= 2:
                 subject_desc = cls._group_subject(blk, char_map, primary_cid, char_look, chapter_id, shot,
-                                                  MAX_STILL_CHARACTERS)
+                                                  still_cap)
             elif shot.get("is_multi_person") and len(chars_present) >= 2:
                 def _look_with_wardrobe(cid: str, c: Dict[str, Any]) -> str:
                     # Each character keeps its own chapter wardrobe, not only the primary one (barefoot, towel...).
@@ -742,18 +806,25 @@ class KeyframeComposer:
                     w = ScreenplayCompiler._resolve_chapter_wardrobe(c, chapter_id, shot.get("beat_id")) or ""
                     return f"{look.rstrip('.')}. {ScreenplayCompiler.wardrobe_sentence(w)}" if w else look
 
-                # Each one stands on the side its axis_gaze implies (eyes point screen-left -> stands screen-right),
-                # so the pair faces each other whatever the order of characters_present (L58).
-                pair = [(cid, char_map.get(cid, {})) for cid in chars_present[:MAX_STILL_CHARACTERS]]
-                (left_id, left), (right_id, right) = (
-                    pair if pair_placement(pair[0][1], pair[1][1])[0] is pair[0][1] else pair[::-1]
-                )
+                if blk_pair_sides is not None:
+                    left_id, right_id = blk_pair_sides
+                    left, right = char_map.get(left_id, {}), char_map.get(right_id, {})
+                    left_gaze, right_gaze = "looking screen-right", "looking screen-left"
+                else:
+                    # Each one stands on the side its axis_gaze implies (eyes point screen-left -> stands screen-right),
+                    # so the pair faces each other whatever the order of characters_present (L58).
+                    pair = [(cid, char_map.get(cid, {})) for cid in chars_present[:MAX_STILL_CHARACTERS]]
+                    (left_id, left), (right_id, right) = (
+                        pair if pair_placement(pair[0][1], pair[1][1])[0] is pair[0][1] else pair[::-1]
+                    )
+                    left_gaze = left.get("axis_gaze", "looking screen-right")
+                    right_gaze = right.get("axis_gaze", "looking screen-left")
                 left_look = _look_with_wardrobe(left_id, left)
                 right_look = _look_with_wardrobe(right_id, right)
                 subject_desc = (
                     f"Two characters in frame facing each other across the space: "
-                    f"Screen-left: {left_look} ({left.get('axis_gaze', 'looking screen-right')}). "
-                    f"Screen-right: {right_look} ({right.get('axis_gaze', 'looking screen-left')})."
+                    f"Screen-left: {left_look} ({left_gaze}). "
+                    f"Screen-right: {right_look} ({right_gaze})."
                 )
                 # The video prompt holds the authored opening state, so the first frame must show it too.
                 opening = shot.get("opening_state")

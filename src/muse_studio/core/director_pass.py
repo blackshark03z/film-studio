@@ -16,8 +16,8 @@ touches files except through ``main`` (which refuses to write over its input). A
 callable (LLM, behind ``DirectorPassConfig.use_drafter``) may draft a missing chain step; every draft must
 quote an exact excerpt of an existing beat, or it is rejected.
 
-Vocabulary is shared with the existing grammar: shot sizes follow ``film_pipeline.narrative.director``
-(``ShotSize``) plus the coverage names of ``film_pipeline.drama.coverage`` (MASTER/TWO_SHOT/OTS/SINGLE/
+Vocabulary is shared with the existing grammar: shot sizes follow ``narrative.director``
+(``ShotSize``) plus the coverage names of ``drama.coverage`` (MASTER/TWO_SHOT/OTS/SINGLE/
 REACTION); inserted shots reuse the ``cutaway_type`` / ``shot_role`` values of ``core.staging``.
 """
 
@@ -187,8 +187,9 @@ class DirectorPassConfig:
         return cls(**kw)
 
 
+# "bridge" is planned only with world_rules.blocking_v1 on (two-shot bridge between crossing singles)
 # "travel" (the leave / road shots of a mapped trip) only exists with location_graph_v1 on
-FILL_PRIORITY = ("time", "establish", "chain_step", "movement", "travel", "arrival", "listener", "onlooker",
+FILL_PRIORITY = ("time", "establish", "chain_step", "movement", "travel", "arrival", "bridge", "listener", "onlooker",
                  "prop_insert")
 
 
@@ -332,6 +333,11 @@ def _contract_mode(b: Dict[str, Any]) -> str:
         parts += [p for p in contract.split(";")[1:]
                   if not re.match(r"\s*(?:listener|gaze|props)\b", p, re.I)]
     return " ".join(parts).lower()
+
+
+def _is_remote(b: Dict[str, Any]) -> bool:
+    """The line reaches the listener from elsewhere (same test as the arrival fill): nobody to share a frame with."""
+    return bool(re.search(r"phone|remote|voice|video|\bPA\b|called|off-screen", _contract_mode(b), re.I))
 
 
 class _Cast:
@@ -1193,6 +1199,8 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
                         generability=("GREEN", "silent listener, nothing held"))
                     same, prev_spk = 0, None
 
+    if blk_states:
+        _plan_bridges(beats, runs, blk_states, bible, cast, add)
     _plan_chain_fills(beats, cast, cfg, drafter, rejected, add)
     _plan_onlookers(beats, runs, bible, add)
     _plan_prop_inserts(beats, bible, add)
@@ -1266,6 +1274,64 @@ def _check_draft(draft: Any, beats: List[Dict[str, Any]]) -> Tuple[bool, str]:
     return True, ""
 
 
+_SINGLE_TIERS = ("tight", "medium", "ots")
+
+
+def _single_subject(b: Dict[str, Any], cast: _Cast) -> Optional[str]:
+    """The one character a dialogue single frames (None = not a single)."""
+    from . import blocking as _blocking
+
+    present = [str(c) for c in b.get("characters_present") or []]
+    if len(present) > 1 or _blocking.tier(b.get("framing")) not in _SINGLE_TIERS:
+        return None
+    return present[0] if present else cast.resolve(_t(b.get("speaker")))
+
+
+def _plan_bridges(beats, runs, blk_states, bible, cast, add) -> None:
+    """blocking_v1 only: two consecutive dialogue singles of different speakers on opposite sides of the line, with
+    no shot earlier in the run that shows both of them together (a wide shows everyone present; a two-shot / OTS
+    its own cast), get one bridge two-shot at the cut between them - the geography the cut across the line needs.
+    At most one bridge per run (the first pair that lacks one); the fill cap still applies."""
+    from . import blocking as _blocking
+
+    for start, end in runs:
+        for i in range(start, end - 1):
+            a, b = beats[i], beats[i + 1]
+            if not (_is_dialogue(a) and _is_dialogue(b)) or _is_remote(a) or _is_remote(b):
+                continue   # a phone / video / off-screen line has no partner to stand beside
+            ca, cb = _single_subject(a, cast), _single_subject(b, cast)
+            if not ca or not cb or ca == cb:
+                continue
+            # both sides at the cut (the state the bridge is inserted into), not where speaker A started beat i
+            marks = blk_states[i + 1].get("marks") or {}
+            sa = (marks.get(ca) or {}).get("side")
+            sb = (marks.get(cb) or {}).get("side")
+            if not sa or not sb or sa == sb:
+                continue
+            if not {ca, cb} <= set(blk_states[i + 1].get("present") or []):
+                continue   # not in the scene together at the cut (one left): nothing to bridge
+
+            def shows_both(j: int) -> bool:
+                t = _blocking.tier(beats[j].get("framing"))
+                if t == "wide":
+                    return {ca, cb} <= set(blk_states[j].get("present") or [])
+                return t in ("two", "ots") and {ca, cb} <= set(beats[j].get("characters_present") or [])
+
+            if any(shows_both(j) for j in range(start, i + 1)):
+                continue   # this pair already has its geography; a later pair may not
+            left, right = (ca, cb) if sa == "left" else (cb, ca)
+            # at the cut itself: after any arrival fill of the second speaker (same slot, arrival ranks first)
+            add("bridge", i + 1, b,
+                f"dialogue cuts from {cast.name(ca)} (screen-{sa}) to {cast.name(cb)} (screen-{sb}) across the line "
+                f"with no two-shot of them together in the scene",
+                framing="Medium Two-Shot",
+                action=(f"{cast.name(left)} on screen-left and {cast.name(right)} on screen-right face each other "
+                        f"mid-conversation, neither speaking, both in frame."),
+                characters=[left, right], lead_face=False,
+                generability=("GREEN", "two people facing each other, nothing held"))
+            break
+
+
 def _plan_onlookers(beats, runs, bible, add) -> None:
     for start, end in runs:
         crowd_here = any(_CROWD.search(_text(beats[j])) for j in range(start, end))
@@ -1321,7 +1387,8 @@ def _merge(source: List[Dict[str, Any]], fills: List[_Fill], cfg: DirectorPassCo
     for f in fills:
         by_index.setdefault(f.before_index, []).append(f)
     rank = {c: i for i, c in enumerate(FILL_PRIORITY)}
-    order_in_slot = {"travel": -1, "time": 0, "establish": 0, "movement": 1, "arrival": 2, "chain_step": 3,
+    order_in_slot = {"travel": -1, "time": 0, "establish": 0, "movement": 1, "arrival": 2, "bridge": 2,
+                     "chain_step": 3,
                      "listener": 4, "onlooker": 5, "prop_insert": 6}
     out: List[Dict[str, Any]] = []
     for i in range(len(source) + 1):

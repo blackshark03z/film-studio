@@ -286,6 +286,10 @@ def beat_generability(beat: Mapping[str, Any], multi_action: bool) -> Optional[D
         return None
     reason = reason or str(beat.get("risk_note") or beat.get("generability_reason") or "").strip()
     out: Dict[str, Any] = {"level": level, "reason": reason, "source": "beat"}
+    raw_takes = raw.get("takes") if isinstance(raw, Mapping) else None
+    has_takes = isinstance(raw_takes, int) and not isinstance(raw_takes, bool) and raw_takes >= 1
+    if has_takes:
+        out["takes"] = int(raw_takes)
     if multi_action and level == "GREEN":
         out.update(level="AMBER", reason=(reason + "; " if reason else "") + "split or restage: "
                    + MULTI_DEPENDENT_ACTION, source="beat+compiler-lint")
@@ -298,6 +302,15 @@ _LOCKED_RE = re.compile(
     r"no camera (?:move|movement)s?\b(?!\s+without)|never move the camera",
     re.IGNORECASE,
 )
+_CONDITIONAL_LOCK_RE = re.compile(
+    r"\b(?:without\s+(?:a\s+)?motivat\w*|unless\s+motivat\w*|(?:on|for|in)\s+locked[- ]?off\s+shots?)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_global_locked_rule(line: str) -> bool:
+    clauses = re.split(r"(?:[.!?;]+|,\s*(?:and|but|or|while|yet)\b)(?![^()]*\))", str(line or ""), flags=re.IGNORECASE)
+    return any(bool(_LOCKED_RE.search(cl)) and not bool(_CONDITIONAL_LOCK_RE.search(cl)) for cl in clauses)
 _RANGE_RE = re.compile(r"\b(B[A-Z]?\d+)\s*(?:[-–—]|to)\s*(B[A-Z]?\d+)\b")
 _BEAT_RE = re.compile(r"\bB[A-Z]?\d+\b")
 _CH_RE = re.compile(r"\bCH\d+\b")
@@ -372,10 +385,10 @@ def read_treatment(project_dir: Optional[Path]) -> Dict[str, Any]:
     text = path.read_text(encoding="utf-8", errors="replace")
     data = _json_block(text)
     rules = _rule_texts(data)
-    locked = next((r for r in rules if _LOCKED_RE.search(r)), None)
+    locked = next((r for r in rules if _is_global_locked_rule(r)), None)
     if locked is None:  # prose rule outside the JSON block (fenced code removed)
         prose = re.sub(r"```.*?```", "", text, flags=re.S)
-        locked = next((ln.strip() for ln in prose.splitlines() if _LOCKED_RE.search(ln)), None)
+        locked = next((ln.strip() for ln in prose.splitlines() if _is_global_locked_rule(ln)), None)
     climax = _climax_from_json(data)
     source = "json" if climax else ""
     if not climax:

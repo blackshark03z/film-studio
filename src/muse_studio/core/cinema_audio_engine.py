@@ -238,19 +238,71 @@ class CinemaAudioEngine:
 
     VoiceTimbreMatcher = VoiceTimbreMatcher
 
+    # Foley fires only on an ACTION event in the shot's own action text: an action verb (optionally
+    # bound to its object within one clause). Nouns alone ("chair", "court", "badge") and static /
+    # state verbs ("stands", "is seated", "holds", "waits") never fire.
+    _FV = r"[^.;!?]{0,28}"  # verb..object gap, stays inside one clause
     FOLEY_RULES: List[Tuple[str, Tuple[str, ...]]] = [
-        ("badge_snatch", ("snatch", "rip", "yank", "badge")),
-        ("intercom_beep", ("intercom", "pa ")),
-        ("metal_clink", ("pin", "ring", "coin", "toss", "drop", "slide", "clink", "counter")),
-        ("footsteps", ("walk", "step", "pace", "enter")),
-        ("door_latch", ("door", "gate")),
-        ("paper_rustle", ("paper", "file", "document", "form", "clipboard")),
-        ("chair_shift", ("sit", "stand", "seat", "chair")),
-        ("gavel_strike", ("gavel", "sentence", "court")),
-        ("phone_tap", ("phone", "smartphone")),
-        ("keyboard_type", ("keyboard", "console", "type")),
-        ("cup_set", ("cup", "glass", "coffee")),
-        ("cloth_movement", ("jacket", "coat", "turn")),
+        ("badge_snatch", (
+            r"\b(?:snatch|yank|rip|grab|tear|tore|slam|flash)\w*\b" + _FV + r"\b(?:badge|tag|id card)\b",
+            r"\b(?:badge|tag)\b" + _FV + r"\b(?:snatch|yank|rip|slam)\w*",
+        )),
+        ("intercom_beep", (
+            r"\b(?:intercom|pa)\b" + _FV + r"\b(?:beep|buzz|chime|crackl|ring|sound|announce|click)\w*",
+            r"\b(?:beep|buzz|chime|crackl)\w*\b" + _FV + r"\b(?:intercom|pa)\b",
+        )),
+        ("metal_clink", (
+            r"\b(?:clink|clank|jingl|toss|drop|slide|slid|slip|place|set|lay|lays|put)\w*\b" + _FV
+            + r"\b(?:pin|ring|coin|coins|key|keys|metal|buckle)\b",
+            r"\b(?:pin|ring|coin|coins|key|keys|metal|buckle)\b" + _FV
+            + r"\b(?:clink|clank|drop|slide|slid|toss|land|hit|strike|rattle|fall)\w*",
+            r"\b(?:clink|clank|jingl)\w*",
+        )),
+        ("footsteps", (
+            r"\b(?:walk|step|pace|stride|march|stomp|tread|trudge|shuffl|stagger|enter|approach|hurr|rush|jog)\w*\b",
+            r"\bruns?\s+(?:to|toward|towards|across|into|up|down|past)\b",
+        )),
+        ("door_latch", (
+            r"\b(?:open|close|shut|slam|push|pull|unlock|lock|latch|knock|bang|kick)\w*\b" + _FV
+            + r"\b(?:door|doors|gate|gates|latch|hatch)\b",
+            r"\b(?:door|doors|gate|gates|latch|hatch)\b" + _FV
+            + r"\b(?:open|clos|shut|slam|swing|swung|creak|click|bang)\w*",
+        )),
+        ("paper_rustle", (
+            r"\b(?:rustl|flip|shuffl|turn|leaf|slide|slid|drop|hand|pick|sign|stack|fold|unfold|crumpl|tear|tore|thumb)\w*\b"
+            + _FV + r"\b(?:paper|papers|file|files|document|documents|form|forms|clipboard|page|pages|letter|envelope)\b",
+            r"\b(?:paper|papers|page|pages|clipboard)\b" + _FV + r"\b(?:rustl|flutter|crinkl|crumpl)\w*",
+        )),
+        ("chair_shift", (
+            r"\b(?:sit|sits|sat)\s+(?:down|back|heavily)\b",
+            r"\b(?:sit|sits|sat)\s+(?:on|in|into)\b" + _FV + r"\b(?:chair|armchair|seat|stool)\b",
+            r"\b(?:stand|stands|rise|rises|rose)\s+up\b",
+            r"\bgets?\s+up\b",
+            r"\bpush(?:es)?\s+back\b",
+            r"\bchair\b" + _FV + r"\b(?:scrape|scrapes|creak|creaks|shift|shifts|slide|slides|drag|drags)\b",
+            r"\bslump(?:s|ed)?\s+(?:into|in|onto)\b",
+        )),
+        ("gavel_strike", (
+            r"\b(?:strik|bang|pound|rap|slam|hammer|bring|brings|swing)\w*\b" + _FV + r"\bgavel\b",
+            r"\bgavel\b" + _FV + r"\b(?:strik|bang|fall|falls|rap|slam|come|comes)\w*",
+        )),
+        ("phone_tap", (
+            r"\b(?:tap|swipe|thumb|dial|press|text|scroll|poke)\w*\b" + _FV + r"\b(?:phone|smartphone|mobile|screen)\b",
+            r"\b(?:phone|smartphone)\b" + _FV + r"\b(?:buzz|vibrat|ring)\w*",
+        )),
+        ("keyboard_type", (
+            r"\b(?:type|types|typing|typed|tap|taps|tapping|press|presses|hammer|hammers)\b" + _FV
+            + r"\b(?:keyboard|keys|console|laptop|terminal|typewriter)\b",
+            r"\b(?:types|typing)\b",
+        )),
+        ("cup_set", (
+            r"\b(?:set|sets|put|puts|place|places|pour|pours|poured|lower|lowers|sip|sips|drink|drinks|clink|clinks)\b"
+            + _FV + r"\b(?:cup|cups|mug|glass|glasses|coffee|bottle|tea|bowl)\b",
+        )),
+        ("cloth_movement", (
+            r"\b(?:turn|shrug|adjust|pull|slip|put|remove|straighten|doff|shake|brush|wrap|flap|button|zip)\w*\b" + _FV
+            + r"\b(?:jacket|coat|sleeve|sleeves|cloth|shirt|hat|cap|apron|scarf|vest|dress|skirt|hood|cloak)\b",
+        )),
     ]
 
     VALID_SCORE_MOODS = {
@@ -302,24 +354,37 @@ class CinemaAudioEngine:
                 return cand
         return None
 
-    @staticmethod
-    def _classify_location_archetype(loc_id: str) -> str:
+    _ARCHETYPE_KEYWORDS: List[Tuple[str, Tuple[str, ...]]] = [
+        ("cockpit", ("cockpit", "flight_deck", "flightdeck")),
+        ("cabin", ("jetbridge", "cabin", "galley", "aisle", "aircraft")),
+        ("concourse", ("concourse", "terminal", "lobby", "baggage")),
+        ("precinct", ("precinct", "office", "station", "conference", "boardroom", "hq")),
+        ("courtroom", ("court", "courtroom", "courthouse", "hearing", "chamber")),
+        ("exterior", ("ext", "exterior", "tarmac", "runway", "street", "outside", "curb",
+                      "yard", "field", "fields", "paddy", "road", "forest", "garden", "porch")),
+        ("home", ("home", "house", "living", "kitchen", "bedroom", "apartment")),
+    ]
+
+    @classmethod
+    def _classify_location_archetype(cls, loc_id: str) -> str:
+        """Maps a location id to an ambience archetype by WHOLE TOKENS (not substrings).
+
+        Unknown locations return the neutral ``room_tone`` bed -- never a wrong named bed
+        (the old fallback was "cabin", which put aircraft air-handling under a farm or an academy).
+        """
         s = (loc_id or "").lower()
-        if any(k in s for k in ("cockpit", "flight_deck", "flightdeck")):
-            return "cockpit"
-        if any(k in s for k in ("jetbridge", "cabin", "galley", "aisle", "aircraft")):
-            return "cabin"
-        if any(k in s for k in ("concourse", "terminal", "lobby", "gate", "baggage")):
-            return "concourse"
-        if any(k in s for k in ("precinct", "office", "station", "conference", "boardroom", "hq")):
-            return "precinct"
-        if any(k in s for k in ("court", "hearing", "chamber")):
-            return "courtroom"
-        if any(k in s for k in ("ext", "exterior", "tarmac", "runway", "street", "outside", "curb")):
-            return "exterior"
-        if any(k in s for k in ("home", "house", "living", "kitchen", "bedroom", "apartment")):
-            return "home"
-        return "cabin"
+        tokens = [t for t in re.split(r"[^a-z0-9]+", s) if t]
+        joined = "_".join(tokens)
+        for archetype, keys in cls._ARCHETYPE_KEYWORDS:
+            for key in keys:
+                if "_" in key:
+                    if key in joined:
+                        return archetype
+                    continue
+                for tok in tokens:
+                    if tok == key or tok == key + "s" or tok == key + "es":
+                        return archetype
+        return "room_tone"
 
     @classmethod
     def _synthesize_ambience_segment(cls, archetype: str, n_samples: int, sr: int = 48000, seed: int = 42) -> np.ndarray:
@@ -366,11 +431,16 @@ class CinemaAudioEngine:
             l = signal.sosfilt(sos_wind, w_l) * swell
             r = signal.sosfilt(sos_wind, w_r) * swell
             target_amp = 0.12
-        else:  # home
+        elif archetype == "home":
             sos_home = signal.butter(3, [80.0, 340.0], btype="band", fs=sr, output="sos")
             l = signal.sosfilt(sos_home, w_l)
             r = signal.sosfilt(sos_home, w_r)
             target_amp = 0.08
+        else:  # room_tone: neutral, unnamed low-level bed for unknown locations
+            sos_rt = signal.butter(2, [70.0, 900.0], btype="band", fs=sr, output="sos")
+            l = signal.sosfilt(sos_rt, w_l)
+            r = signal.sosfilt(sos_rt, w_r)
+            target_amp = 0.05
 
         stereo = np.stack([l, r], axis=1).astype(np.float32)
         mx = float(np.max(np.abs(stereo))) or 1.0
@@ -392,7 +462,7 @@ class CinemaAudioEngine:
         """
         if not segments:
             dur = total_duration_s or 1.0
-            bed = cls._synthesize_ambience_segment("cabin", max(sr, int(math.ceil(dur * sr))), sr=sr)
+            bed = cls._synthesize_ambience_segment("room_tone", max(sr, int(math.ceil(dur * sr))), sr=sr)
             return _write_stereo_wav_48k(output_path, bed[:, 0], bed[:, 1], sr=sr)
 
         # Merge contiguous segments with identical loc_id
@@ -400,7 +470,7 @@ class CinemaAudioEngine:
         for st_s, dur_s, loc_id in segments:
             st_f = max(0.0, float(st_s))
             en_f = st_f + max(0.1, float(dur_s))
-            loc_str = str(loc_id or "LOC_CABIN")
+            loc_str = str(loc_id or "LOC_UNKNOWN")
             if merged and merged[-1][2] == loc_str and abs(st_f - merged[-1][1]) < 0.25:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], en_f), loc_str)
             else:
@@ -448,6 +518,62 @@ class CinemaAudioEngine:
 
         return _write_stereo_wav_48k(output_path, master[:, 0], master[:, 1], sr=sr)
 
+    # Foley is for things that HAPPEN: negated actions and described states are cut out before matching.
+    _NEGATED_RE = re.compile(
+        r"(?:\b(?:not|never|cannot|without|nobody|no\s+one|neither|nor|refus(?:es|ed|ing)?\s+to|"
+        r"fail(?:s|ed|ing)?\s+to|instead\s+of)\b|\b\w+n['\u2019]t\b)"
+        r"(?:(?!\bbut\b)[^.;!?,])*",
+        re.IGNORECASE,
+    )
+    _STATE_WORDS = r"(?:(?:half|wide)[- ])?(?:open|closed|shut|locked|unlocked|latched|ajar)"
+    _STATE_RE = re.compile(
+        r"\b(?:is|are|was|were|be|been|being|remains?|remained|stays?|stayed|stands?|stood|sits?|sat|lies|lay|"
+        r"left|keeps?|kept|hangs?|hung|held|propped)\s+(?:(?:still|already|firmly|now|\w+ly)\s+)?"
+        + _STATE_WORDS + r"\b",
+        re.IGNORECASE,
+    )
+    # "holds the door open", "keeps the gate closed", "with the hatch shut": a state, nothing moves or latches.
+    _HELD_STATE_RE = re.compile(
+        r"\b(?:holds?|held|holding|keeps?|kept|keeping|leaves?|left|leaving|props?|propped|propping|with)\s+"
+        r"(?:(?:the|a|an|his|her|their|its|this|that)\s+)?(?:[\w-]+\s+){0,2}?(?:door|gate|hatch)(?:es|s)?\s+"
+        r"(?:(?:still|already|firmly|\w+ly)\s+)?" + _STATE_WORDS + r"\b",
+        re.IGNORECASE,
+    )
+    _STATE_ADJ_RE = re.compile(
+        r"\b(a|an|the|his|her|their|its|this|that)\s+" + _STATE_WORDS + r"\s+(?=(?:\w+\s+)?(?:door|gate|hatch)s?\b)",
+        re.IGNORECASE,
+    )
+
+    # Nouns and scenery that merely look like movement: "porch steps", "rows of soybeans run to the horizon".
+    _STAIR_NOUN_RE = re.compile(
+        r"\b(the|porch|front|back|top|bottom|lower|upper|wooden|stone|concrete|brick|stair|courthouse)(\s+)steps?\b",
+        re.IGNORECASE,
+    )
+    _SCENERY_RUNS_RE = re.compile(
+        r"\b((?:rows?|road|path|track|fence|lines?|wire|pipes?|cable|wall|river|creek|stream|ditch|furrows?|"
+        r"driveway|highway|rail|porch|crack|scar|seam)\b[^.;!?,]{0,60}?)\bruns?\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _action_only_text(cls, text: str) -> str:
+        text = cls._STAIR_NOUN_RE.sub(r"\1\2stairs", text)
+        text = cls._SCENERY_RUNS_RE.sub(r"\1extends", text)
+        text = cls._HELD_STATE_RE.sub(".", text)
+        text = cls._STATE_ADJ_RE.sub(r"\1 ", text)
+        text = cls._STATE_RE.sub(".", text)
+        return cls._NEGATED_RE.sub(" ", text)
+
+    @classmethod
+    def foley_kinds_for_text(cls, text: str) -> List[str]:
+        """Foley classes fired by ACTION events in ``text`` (a shot's own action), in rule order."""
+        low = f" {cls._action_only_text(text or '').lower()} "
+        kinds: List[str] = []
+        for kind, patterns in cls.FOLEY_RULES:
+            if any(re.search(p, low) for p in patterns):
+                kinds.append(kind)
+        return kinds
+
     @classmethod
     def detect_foley_events(
         cls,
@@ -468,14 +594,7 @@ class CinemaAudioEngine:
                 all_events.extend(cls.detect_foley_events(act, start_s=st, duration_s=dur))
             return all_events
 
-        act_low = f" {(action_or_shots or '').lower()} "
-        matched_kinds: List[str] = []
-        for kind, keywords in cls.FOLEY_RULES:
-            if kind == "intercom_beep":
-                if "intercom" in act_low or re.search(r"\bpa\b", act_low):
-                    matched_kinds.append(kind)
-            elif any(kw in act_low for kw in keywords):
-                matched_kinds.append(kind)
+        matched_kinds = cls.foley_kinds_for_text(action_or_shots)
 
         if not matched_kinds:
             return []
@@ -876,7 +995,8 @@ class CinemaAudioEngine:
         (zero cumulative drift), with J-cut pre-lap and L-cut tail cosine cross-blends.
         Each item in dialogue_segments:
           {"wav_path": Path, "start_s": float, "duration_s": float,
-           "pre_lap_wav": Optional[Path], "post_lap_wav": Optional[Path]}
+           "pre_lap_wav": Optional[Path], "post_lap_wav": Optional[Path],
+           "edge_in_s": Optional[float], "edge_out_s": Optional[float]}
         """
         total_n = max(sr, int(round(float(total_duration_s) * sr)))
         stem = np.zeros((total_n, 2), dtype=np.float32)
@@ -895,16 +1015,30 @@ class CinemaAudioEngine:
 
             chunk = buf[:target_len].copy()
             # Smooth micro cosine edges so cuts never click; overlap J/L extensions when available
-            edge_n = min(target_len // 4, int(round((0.08 if enable_j_l_cuts else 0.03) * sr)))
-            if edge_n > 2:
-                u = np.linspace(0.0, 1.0, edge_n, dtype=np.float32)[:, None]
-                chunk[:edge_n] *= 0.5 * (1.0 - np.cos(np.pi * u))
-                chunk[-edge_n:] *= 0.5 * (1.0 + np.cos(np.pi * u))
+            # edge_in_s / edge_out_s (set by the assembler at a real cross-dissolve) replace the micro edge
+            # fade with the dissolve-length curve; J/L laps are suppressed on that side (the picture is blending).
+            default_edge = int(round((0.08 if enable_j_l_cuts else 0.03) * sr))
+            edge_in_s = seg.get("edge_in_s")
+            edge_out_s = seg.get("edge_out_s")
+            in_n = (
+                min(target_len // 2, int(round(float(edge_in_s) * sr)))
+                if edge_in_s is not None else min(target_len // 4, default_edge)
+            )
+            out_n = (
+                min(target_len // 2, int(round(float(edge_out_s) * sr)))
+                if edge_out_s is not None else min(target_len // 4, default_edge)
+            )
+            if in_n > 2:
+                u = np.linspace(0.0, 1.0, in_n, dtype=np.float32)[:, None]
+                chunk[:in_n] *= 0.5 * (1.0 - np.cos(np.pi * u))
+            if out_n > 2:
+                u = np.linspace(0.0, 1.0, out_n, dtype=np.float32)[:, None]
+                chunk[-out_n:] *= 0.5 * (1.0 + np.cos(np.pi * u))
 
             stem[i0 : i0 + target_len] += chunk
 
             if enable_j_l_cuts:
-                pre_p = seg.get("pre_lap_wav")
+                pre_p = seg.get("pre_lap_wav") if edge_in_s is None else None
                 if pre_p and Path(pre_p).exists():
                     pre_buf = _load_audio_48k_stereo(Path(pre_p), sr=sr)
                     pre_len = min(len(pre_buf), i0, int(0.26 * sr))
@@ -912,7 +1046,7 @@ class CinemaAudioEngine:
                         u = np.linspace(0.0, 1.0, pre_len, dtype=np.float32)[:, None]
                         stem[i0 - pre_len : i0] += pre_buf[-pre_len:] * (0.45 * (0.5 * (1.0 - np.cos(np.pi * u))))
 
-                post_p = seg.get("post_lap_wav")
+                post_p = seg.get("post_lap_wav") if edge_out_s is None else None
                 if post_p and Path(post_p).exists():
                     post_buf = _load_audio_48k_stereo(Path(post_p), sr=sr)
                     end_i = i0 + target_len

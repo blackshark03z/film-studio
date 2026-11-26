@@ -9,6 +9,7 @@ Cinema Delivery Packager (v4 Post-Production):
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,10 +21,66 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+from scipy.ndimage import minimum_filter1d, uniform_filter1d
+
+
+class PromoGateError(ValueError):
+    """A rendered promo missed the loudness / true-peak gate."""
 
 
 class DeliveryPackager:
     """Renders broadcast slates, Netflix-spec subtitles, chapters, CapCut drafts, and promo kits."""
+
+    # ----------------- 0. FILM TITLE -----------------
+    @staticmethod
+    def is_id_like_title(title: Any) -> bool:
+        """True when ``title`` looks like a project id, not a title.
+
+        Ids: ``FARMER_AGY_3MIN``, ``farmer25_ap1``, ``farm01``, ``FARM01``, ``FARMER-AGY-3MIN``, ``the-farmer-cut``.
+        Titles such as ``Se7en``, ``M3GAN``, ``Catch-22``, ``Spider-Man``, ``Jack-in-the-Box`` or ``1917`` pass.
+        """
+        t = str(title or "").strip()
+        if not t or re.search(r"\s", t):
+            return False
+        if "_" in t or re.fullmatch(r"[a-z]+\d+[a-z0-9]*|[A-Z]+\d{2,}[A-Z0-9]*", t):
+            return True
+        parts = [p for p in re.split(r"[-.]+", t) if p]
+        if len(parts) < 2 or not re.search(r"[A-Za-z]", t):
+            return False
+        if any(re.search(r"[A-Za-z]\d{2,}|\d[A-Za-z]{2,}", p) for p in parts):
+            return True  # a segment that mixes a word and a number: farmer25-ap1, AGY-3MIN
+        if len(parts) >= 3:
+            return bool(re.search(r"\d", t)) or t == t.lower() or t == t.upper()
+        return False
+
+    @staticmethod
+    def resolve_film_title(
+        story_bible: Optional[Dict[str, Any]],
+        shots_manifest: Optional[Dict[str, Any]] = None,
+        fallback: str = "",
+    ) -> str:
+        """The film title shown on slates/poster: story_bible film title when present, else the project title."""
+        bible = story_bible or {}
+        rules = bible.get("world_rules") if isinstance(bible.get("world_rules"), dict) else {}
+        for src in (bible, rules):
+            for key in ("film_title", "release_title", "title"):
+                v = str(src.get(key) or "").strip()
+                if v:
+                    return v
+        for src in (bible, shots_manifest or {}):
+            v = str(src.get("project_title") or "").strip()
+            if v:
+                return v
+        return str(fallback or "").strip()
+
+    @classmethod
+    def assert_presentable_title(cls, title: Any, where: str) -> None:
+        """Refuse to print an id-like title on a slate/poster (set story_bible.film_title)."""
+        if cls.is_id_like_title(title):
+            raise ValueError(
+                f"{where}: title {str(title)!r} looks like a project id, not a film title. "
+                "Set story_bible.film_title (or world_rules.film_title) to the title that should be printed."
+            )
 
     @staticmethod
     def format_srt_time(seconds: float) -> str:
@@ -88,6 +145,7 @@ class DeliveryPackager:
         Generates a 1920x1080 @ 24fps yuv420p MP4 slate clip with 48kHz stereo silence
         and smooth video fade-in / fade-out.
         """
+        cls.assert_presentable_title(title, f"render_slate_clip({kind})")
         output_mp4 = Path(output_mp4)
         output_mp4.parent.mkdir(parents=True, exist_ok=True)
         dur = float(duration_s) if duration_s is not None else (2.5 if kind == "opening" else 3.0)
@@ -194,10 +252,13 @@ class DeliveryPackager:
         timeline_shots: Sequence[Dict[str, Any]],
         max_line_chars: int = 42,
         max_lines: int = 2,
+        include_narration: bool = False,
     ) -> Tuple[List[str], List[Dict[str, Any]]]:
         """
         Builds Netflix-spec SRT blocks (`<= 42` chars/line, max 2 lines) accounting for `trim_in_s`
         and Whisper word timestamps when available.
+        Cues are DIALOGUE (``text`` / ``dialogue``) only: a shot that only carries ``narration`` is not spoken on
+        screen, so it gets no cue unless ``include_narration=True``.
         Returns `(srt_blocks, i18n_cues)`.
         """
         srt_blocks: List[str] = []
@@ -205,7 +266,9 @@ class DeliveryPackager:
         cue_idx = 1
 
         for item in timeline_shots:
-            raw_text = str(item.get("text") or item.get("dialogue") or item.get("narration") or "").strip()
+            raw_text = str(
+                item.get("text") or item.get("dialogue") or (item.get("narration") if include_narration else "") or ""
+            ).strip()
             if not raw_text:
                 continue
 
@@ -449,15 +512,46 @@ class DeliveryPackager:
         videos_mat: List[Dict[str, Any]] = []
         audios_mat: List[Dict[str, Any]] = []
         texts_mat: List[Dict[str, Any]] = []
+        transitions_mat: List[Dict[str, Any]] = []
         video_segs: List[Dict[str, Any]] = []
 
         cursor_us = 0
         has_separate_dlg = bool(dialogue_stem_path and Path(dialogue_stem_path).exists())
+        n_segs = len(clip_segments)
 
-        for seg in clip_segments:
+        for idx_seg, seg in enumerate(clip_segments):
             c_path = Path(seg["path"]).resolve()
             dur_s = max(0.1, float(seg.get("duration_s", 1.0)))
-            dur_us = int(round(dur_s * 1_000_000))
+            src_dur_us = int(round(dur_s * 1_000_000))
+            if "start_s" in seg and seg["start_s"] is not None:
+                start_us = max(cursor_us, int(round(float(seg["start_s"]) * 1_000_000)))
+            else:
+                start_us = cursor_us
+
+            ov_out_us = 0
+            if idx_seg + 1 < n_segs:
+                nxt = clip_segments[idx_seg + 1]
+                if "ov_out_s" in seg and seg["ov_out_s"]:
+                    ov_out_us = max(0, int(round(float(seg["ov_out_s"]) * 1_000_000)))
+                elif "start_s" in nxt and nxt["start_s"] is not None:
+                    nxt_start_us = int(round(float(nxt["start_s"]) * 1_000_000))
+                    if start_us < nxt_start_us < start_us + src_dur_us:
+                        ov_out_us = (start_us + src_dur_us) - nxt_start_us
+
+            tgt_dur_us = max(100_000, src_dur_us - ov_out_us)
+            extra_refs: List[str] = []
+            if ov_out_us > 0:
+                tr_id = _uid()
+                transitions_mat.append({
+                    "id": tr_id,
+                    "type": "transition",
+                    "name": "Mix",
+                    "effect_id": "27509193",
+                    "duration": ov_out_us,
+                    "is_overlap": True,
+                })
+                extra_refs.append(tr_id)
+
             mat_id = _uid()
             videos_mat.append({
                 "id": mat_id,
@@ -466,21 +560,21 @@ class DeliveryPackager:
                 "material_name": c_path.name,
                 "width": 1920,
                 "height": 1080,
-                "duration": dur_us,
+                "duration": src_dur_us,
                 "has_audio": True,
             })
             video_segs.append({
                 "id": _uid(),
                 "material_id": mat_id,
-                "source_timerange": {"start": 0, "duration": dur_us},
-                "target_timerange": {"start": cursor_us, "duration": dur_us},
+                "source_timerange": {"start": 0, "duration": tgt_dur_us},
+                "target_timerange": {"start": start_us, "duration": tgt_dur_us},
                 "speed": 1.0,
                 "volume": 0.0 if has_separate_dlg else 1.0,
                 "visible": True,
                 "render_index": 0,
-                "extra_material_refs": [],
+                "extra_material_refs": extra_refs,
             })
-            cursor_us += dur_us
+            cursor_us = start_us + tgt_dur_us
 
         total_us = max(cursor_us, 1_000_000)
         tracks: List[Dict[str, Any]] = [
@@ -577,7 +671,7 @@ class DeliveryPackager:
                 "speeds": [],
                 "canvases": [],
                 "effects": [],
-                "transitions": [],
+                "transitions": transitions_mat,
                 "animations": [],
                 "stickers": [],
                 "sound_channel_mappings": [],
@@ -672,7 +766,7 @@ class DeliveryPackager:
     @classmethod
     def extract_clip_face_boxes(cls, clip_path: Path, sample_ts: float = 0.6) -> Tuple[List[List[int]], int]:
         dur, w, _ = cls._probe_video_info(clip_path)
-        ts = min(max(0.1, sample_ts), max(0.1, dur * 0.5))
+        ts = min(max(0.05, sample_ts), max(0.05, dur - 0.05))
         with tempfile.TemporaryDirectory() as td:
             fp = Path(td) / "f.png"
             subprocess.run(
@@ -737,6 +831,198 @@ class DeliveryPackager:
 
         return 1220 if "screen-right" in (default_gaze or "").lower() else 180
 
+    @staticmethod
+    def measure_constant_gain(
+        media: Path, target_lufs: float = -16.0, true_peak_db: float = -1.5
+    ) -> Optional[Dict[str, float]]:
+        """loudnorm pass-1 on ``media``: the ONE constant gain (dB) that reaches ``target_lufs`` without the
+        true peak passing ``true_peak_db``. ``None`` when the audio is silent / unmeasurable.
+
+        ``peak_limited`` is True when the peak ceiling, not the loudness target, set the gain (the result then
+        sits below ``target_lufs`` by ``shortfall_lu``).
+        """
+        p1 = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(media), "-af",
+             f"loudnorm=I={target_lufs}:TP={true_peak_db}:LRA=11:print_format=json", "-f", "null", "-"],
+            capture_output=True, text=True,
+        )
+        found = re.findall(r'\{[^{}]*"input_i"[^{}]*\}', p1.stderr or "", re.DOTALL)
+        if not found:
+            return None
+        try:
+            st = json.loads(found[-1])
+            in_i = float(st["input_i"])
+            in_tp = float(st["input_tp"])
+        except Exception:
+            return None
+        if not np.isfinite(in_i) or not np.isfinite(in_tp):
+            return None
+        g_lufs = float(target_lufs) - in_i
+        g_peak = float(true_peak_db) - in_tp
+        gain = min(g_lufs, g_peak)
+        return {
+            "input_i": in_i, "input_tp": in_tp, "gain_db": round(gain, 3),
+            "peak_limited": bool(g_peak < g_lufs), "shortfall_lu": round(max(0.0, g_lufs - gain), 3),
+        }
+
+    # Most gain reduction the peak limiter may apply to reach the loudness target; beyond this the result stays
+    # quieter (reported as a shortfall) instead of being crushed.
+    MAX_LIMITER_REDUCTION_DB = 12.0
+
+    @staticmethod
+    def read_pcm_stereo(media: Path, sr: int = 48000) -> np.ndarray:
+        """Decodes ``media``'s audio to float32 stereo ``(N, 2)``."""
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", str(media), "-vn", "-ac", "2", "-ar", str(sr), "-f", "f32le", "-"],
+            capture_output=True, check=True,
+        ).stdout
+        return np.frombuffer(raw, dtype=np.float32).reshape(-1, 2)
+
+    @staticmethod
+    def write_pcm_stereo(path: Path, pcm: np.ndarray, sr: int = 48000) -> Path:
+        """Writes float32 stereo ``(N, 2)`` as a float WAV."""
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", "-",
+             "-c:a", "pcm_f32le", str(path)],
+            input=np.ascontiguousarray(pcm, dtype=np.float32).tobytes(), check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return Path(path)
+
+    @staticmethod
+    def limiter_envelope(
+        pcm: np.ndarray, gain_db: float, ceiling_db: float, sr: int = 48000, half_window_s: float = 0.03
+    ) -> np.ndarray:
+        """Gain-reduction envelope (``<= 1``) that keeps ``pcm * gain`` under ``ceiling_db`` sample peak.
+
+        Look-ahead minimum filter followed by a moving average of the same half-width: the ramps are smooth and the
+        envelope is never above what any sample needs.
+        """
+        ceiling = 10.0 ** (ceiling_db / 20.0)
+        peak = np.max(np.abs(pcm), axis=1).astype(np.float64) * (10.0 ** (gain_db / 20.0))
+        need = np.minimum(1.0, ceiling / np.maximum(peak, 1e-12))
+        size = 2 * max(1, int(round(half_window_s * sr))) + 1
+        held = minimum_filter1d(need, size=size, mode="nearest")
+        return np.minimum(uniform_filter1d(held, size=size, mode="nearest"), 1.0)
+
+    @classmethod
+    def loudness_gain_curve(
+        cls, media: Path, work_wav: Path, target_lufs: float = -16.0, true_peak_db: float = -1.5
+    ) -> Optional[Dict[str, Any]]:
+        """The per-sample gain that brings ``media`` to ``target_lufs`` with true peak ``<= true_peak_db``.
+
+        One constant gain when the peaks allow it; otherwise the same gain plus a peak-limiter envelope. The curve is
+        returned (not just applied) so that the SAME curve can be put on the dialogue and M&E stems, which then still
+        sum to the mix. ``None`` when the audio is silent / unmeasurable. ``work_wav`` is scratch (removed).
+        """
+        first = cls.measure_constant_gain(media, target_lufs, true_peak_db)
+        if first is None:
+            return None
+        pcm = cls.read_pcm_stereo(media)
+        gain = float(target_lufs) - first["input_i"]
+        max_gain = float(true_peak_db) - first["input_tp"] + cls.MAX_LIMITER_REDUCTION_DB
+        gain = min(gain, max_gain)
+        ceiling = float(true_peak_db) - 0.3
+        needs_limit = first["input_tp"] + gain > float(true_peak_db)
+        curve: np.ndarray = np.empty(0)
+        out: Optional[Dict[str, float]] = None
+        max_red = 0.0
+        try:
+            for _ in range(6):
+                lin = 10.0 ** (gain / 20.0)
+                if needs_limit:
+                    env = cls.limiter_envelope(pcm, gain, ceiling)
+                    max_red = float(-20.0 * np.log10(max(float(env.min()), 1e-9))) if env.size else 0.0
+                    curve = env * lin
+                else:
+                    curve = np.full(len(pcm), lin)
+                cls.write_pcm_stereo(work_wav, pcm * curve[:, None].astype(np.float32))
+                out = cls.measure_constant_gain(work_wav, target_lufs, true_peak_db)
+                if out is None:
+                    break
+                error = float(target_lufs) - out["input_i"]
+                over = out["input_tp"] - float(true_peak_db)
+                next_gain = min(gain + error, max_gain)
+                if over <= 0.0 and (abs(error) <= 0.3 or abs(next_gain - gain) < 0.05):
+                    break
+                if over > 0.0:
+                    ceiling -= over + 0.1
+                    needs_limit = True
+                gain = next_gain
+                needs_limit = needs_limit or first["input_tp"] + gain > float(true_peak_db)
+        finally:
+            Path(work_wav).unlink(missing_ok=True)
+        if out is None:
+            return None
+        return {
+            "curve": curve,
+            "mode": "gain+limiter" if needs_limit else "constant-gain",
+            "gain_db": round(gain, 3),
+            "max_reduction_db": round(max_red, 2),
+            "output_i": out["input_i"],
+            "output_tp": out["input_tp"],
+            "shortfall_lu": round(max(0.0, float(target_lufs) - out["input_i"]), 2),
+            "measured_pass1": first,
+        }
+
+    @classmethod
+    def loudnorm_audio_inplace(
+        cls, media: Path, target_lufs: float = -16.0, true_peak_db: float = -1.5
+    ) -> Optional[float]:
+        """Brings ``media``'s audio to ``target_lufs`` (see ``loudness_gain_curve``), video untouched.
+
+        Returns the gain applied in dB, or None when the audio is silent / could not be measured (file unchanged).
+        """
+        media = Path(media)
+        tmp_wav = media.with_name(media.stem + ".ln_tmp.wav")
+        tmp_out = media.with_name(media.stem + ".ln_tmp" + media.suffix)
+        # 0.5 dB under the ceiling: the AAC re-encode overshoots its input peaks.
+        ceiling = true_peak_db - 0.5
+        pcm: Optional[np.ndarray] = None
+        res: Optional[Dict[str, Any]] = None
+        try:
+            for _ in range(3):
+                res = cls.loudness_gain_curve(media, tmp_wav, target_lufs, ceiling)
+                if res is None:
+                    return None
+                if pcm is None:
+                    pcm = cls.read_pcm_stereo(media)
+                cls.write_pcm_stereo(tmp_wav, pcm * res["curve"][:, None].astype(np.float32))
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(media), "-i", str(tmp_wav), "-map", "0:v:0?", "-map", "1:a:0",
+                     "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                     "-movflags", "+faststart", str(tmp_out)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                )
+                encoded = cls.measure_constant_gain(tmp_out, target_lufs, true_peak_db)
+                if encoded is None or encoded["input_tp"] <= true_peak_db:
+                    break
+                ceiling -= (encoded["input_tp"] - true_peak_db) + 0.3  # lower, re-encode from the original
+            os.replace(tmp_out, media)  # ``media`` stays untouched until here, so every attempt starts from it
+        finally:
+            tmp_wav.unlink(missing_ok=True)
+            tmp_out.unlink(missing_ok=True)
+        return res["gain_db"]
+
+    PROMO_LOUDNESS_TOLERANCE_LU = 1.5
+
+    @classmethod
+    def check_promo_loudness(
+        cls, media: Path, target_lufs: float = -16.0, true_peak_db: float = -1.5
+    ) -> Tuple[bool, Dict[str, Optional[float]]]:
+        """Gate on the ENCODED promo: loudness within tolerance of the target and true peak under the ceiling.
+
+        A silent or unmeasurable file does not pass.
+        """
+        measured = cls.measure_constant_gain(Path(media), target_lufs, true_peak_db)
+        if measured is None or measured["input_i"] <= -69.0:
+            return False, {"integrated_lufs": None, "true_peak_dbfs": None}
+        ok = (
+            abs(measured["input_i"] - float(target_lufs)) <= cls.PROMO_LOUDNESS_TOLERANCE_LU
+            and measured["input_tp"] <= float(true_peak_db)
+        )
+        return ok, {"integrated_lufs": measured["input_i"], "true_peak_dbfs": measured["input_tp"]}
+
     @classmethod
     def build_delivery_kit(
         cls,
@@ -745,13 +1031,23 @@ class DeliveryPackager:
         shots: Sequence[Dict[str, Any]],
         project_title: str = "MUSE FEATURE FILM",
         qc_reports: Optional[Dict[str, Dict[str, Any]]] = None,
-    ) -> Dict[str, str]:
+        master_timeline: Optional[Dict[str, Dict[str, float]]] = None,
+        target_lufs: float = -16.0,
+        true_peak_db: float = -1.5,
+    ) -> Dict[str, Any]:
         """
         Generates `<output_mp4.parent>/DELIVERY_KIT/` containing:
           1. `trailer_1080p.mp4` (Opening Title + top climax/key clips trimmed <= 2.5s)
           2. `shorts_vertical_9x16.mp4` (`1080x1920` vertical smart-cropped around actor face X-center)
           3. `poster_1080p.png` (`1920x1080` hero frame with vignette, letterbox bars & bold title)
+
+        ``output_mp4`` is the LOCKED master. With ``master_timeline`` (``{shot_id: {"start_s", "duration_s"}}``) the
+        trailer and shorts are cut by time range from that master, so they carry the final mix (not the raw clip
+        audio, which has no ambience/foley/M&E balance); each promo is then brought to ``target_lufs`` with true peak
+        under ``true_peak_db`` (constant gain, plus a peak limiter only when the peaks demand it). Shots missing from the timeline fall back to their
+        normalized clip, reported in ``audio_source``.
         """
+        cls.assert_presentable_title(project_title, "build_delivery_kit")
         output_mp4 = Path(output_mp4)
         kit_dir = output_mp4.parent / "DELIVERY_KIT"
         kit_dir.mkdir(parents=True, exist_ok=True)
@@ -760,16 +1056,64 @@ class DeliveryPackager:
         shorts_mp4 = kit_dir / "shorts_vertical_9x16.mp4"
         poster_png = kit_dir / "poster_1080p.png"
 
-        pairs = list(zip(shots, normalized_clips)) if shots and len(shots) == len(normalized_clips) else [
-            ({"shot_id": f"SH_{i:02d}"}, p) for i, p in enumerate(normalized_clips)
-        ]
+        timeline = master_timeline or {}
+        use_master = bool(timeline) and output_mp4.exists()
+
+        if shots and len(shots) == len(normalized_clips):
+            pairs = list(zip(shots, normalized_clips))
+        elif shots and use_master and not normalized_clips:
+            pairs = [(s, output_mp4) for s in shots if str((s or {}).get("shot_id") or "") in timeline]
+        else:
+            pairs = [({"shot_id": f"SH_{i:02d}"}, p) for i, p in enumerate(normalized_clips)]
         if not pairs:
-            pairs = [({"shot_id": "MASTER"}, output_mp4)]
+            if use_master:
+                pairs = [({"shot_id": sid}, output_mp4) for sid in timeline]
+            else:
+                pairs = [({"shot_id": "MASTER"}, output_mp4)]
 
         # Prioritize climax shots + key narrative beats (up to 4 highlights)
         climax_pairs = [pr for pr in pairs if pr[0].get("is_climax_closeup")]
         other_pairs = [pr for pr in pairs if not pr[0].get("is_climax_closeup")]
-        selected = (climax_pairs + other_pairs)[:4]
+        ordered_pairs = climax_pairs + other_pairs
+        conformed: List[str] = []
+        fallback_clips: List[str] = []
+
+        MIN_PROMO_SEG_S = 0.25
+
+        def _clean_master_range(sid_key: str, clip_dur_s: float) -> Optional[Tuple[float, float]]:
+            tl_e = timeline.get(sid_key)
+            if tl_e is None:
+                return None
+            raw_tl = tl_e.get("duration_s")
+            if raw_tl is None:
+                raise PromoGateError(f"invalid master_timeline duration for {sid_key}: None")
+            tl_dur_f = float(raw_tl)
+            if tl_dur_f <= 0.0:
+                return (0.0, 0.0)
+            ov_i = max(0.0, float(tl_e.get("ov_in_s") or 0.0))
+            ov_o = max(0.0, float(tl_e.get("ov_out_s") or 0.0))
+            c_start = float(tl_e["start_s"]) + ov_i
+            c_len = min(clip_dur_s, tl_dur_f) - ov_i - ov_o
+            return (c_start, c_len)
+
+        selected: List[Tuple[Dict[str, Any], Path, float, int, Optional[Tuple[float, float]]]] = []
+        for s_meta, c_path_raw in ordered_pairs:
+            c_p = Path(c_path_raw)
+            c_dur, c_w, _ = cls._probe_video_info(c_p)
+            sid_tl = str((s_meta or {}).get("shot_id") or "")
+            clean_rng: Optional[Tuple[float, float]] = None
+            if use_master and sid_tl in timeline:
+                clean_rng = _clean_master_range(sid_tl, c_dur)
+                if clean_rng is not None and clean_rng[1] < MIN_PROMO_SEG_S:
+                    continue  # dissolved/short shot has no clean non-overlapping frames: try next highlight
+            elif c_dur < MIN_PROMO_SEG_S:
+                continue
+            selected.append((s_meta, c_p, c_dur, c_w, clean_rng))
+            if len(selected) >= 4:
+                break
+
+        if not selected:
+            raise PromoGateError("promo conform failed: no highlight shot has >=0.25s of clean frames")
 
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -784,19 +1128,37 @@ class DeliveryPackager:
             tr_parts: List[Path] = [t_open]
             v_parts: List[Path] = []
 
-            for idx, (s_meta, c_path) in enumerate(selected):
-                c_path = Path(c_path)
-                c_dur, c_w, _ = cls._probe_video_info(c_path)
-                seg_len = min(2.2, max(0.8, c_dur))
-                st_off = max(0.0, (c_dur - seg_len) * 0.5)
-                fo_st = max(0.05, seg_len - 0.18)
+            for idx, (s_meta, c_path, c_dur, c_w, clean_rng) in enumerate(selected):
+                sid_tl = str((s_meta or {}).get("shot_id") or "")
+                if clean_rng is not None:
+                    clean_start, clean_dur = clean_rng
+                    seg_len = min(2.2, clean_dur)
+                    st_off = max(0.0, (clean_dur - seg_len) * 0.5)
+                    src_path = output_mp4
+                    src_ss = clean_start + st_off
+                    conformed.append(sid_tl)
+                else:
+                    seg_len = min(2.2, c_dur)
+                    st_off = max(0.0, (c_dur - seg_len) * 0.5)
+                    src_path = c_path
+                    src_ss = st_off
+                    fallback_clips.append(sid_tl)
+
+                v_fi = min(0.15, seg_len * 0.25)
+                v_fo = min(0.18, seg_len * 0.25)
+                v_fo_st = max(v_fi, seg_len - v_fo)
+                a_fi = min(0.05, seg_len * 0.20)
+                a_fo = min(0.10, seg_len * 0.25)
+                a_fo_st = max(a_fi, seg_len - a_fo)
+                a_fo_v = min(0.08, seg_len * 0.25)
+                a_fo_v_st = max(a_fi, seg_len - a_fo_v)
 
                 tr_seg = tmp / f"tr_{idx:02d}.mp4"
                 subprocess.run(
                     [
-                        "ffmpeg", "-y", "-ss", f"{st_off:.3f}", "-t", f"{seg_len:.3f}", "-i", str(c_path),
-                        "-vf", f"scale=1920:1080:flags=lanczos,fps=24,format=yuv420p,fade=t=in:st=0:d=0.15,fade=t=out:st={fo_st:.3f}:d=0.18",
-                        "-af", f"aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d=0.05,afade=t=out:st={fo_st:.3f}:d=0.10",
+                        "ffmpeg", "-y", "-ss", f"{src_ss:.3f}", "-t", f"{seg_len:.3f}", "-i", str(src_path),
+                        "-vf", f"scale=1920:1080:flags=lanczos,fps=24,format=yuv420p,fade=t=in:st=0:d={v_fi:.3f},fade=t=out:st={v_fo_st:.3f}:d={v_fo:.3f}",
+                        "-af", f"aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d={a_fi:.3f},afade=t=out:st={a_fo_st:.3f}:d={a_fo:.3f}",
                         "-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19",
                         "-pix_fmt", "yuv420p", "-r", "24", "-video_track_timescale", "12288",
                         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
@@ -819,7 +1181,9 @@ class DeliveryPackager:
                 )
                 ref_w = c_w
                 if not fb:
-                    fb, ref_w = cls.extract_clip_face_boxes(c_path)
+                    face_src = src_path if clean_rng is not None else c_path
+                    face_ts = (src_ss + min(0.6, seg_len * 0.5)) if clean_rng is not None else 0.6
+                    fb, ref_w = cls.extract_clip_face_boxes(face_src, sample_ts=face_ts)
                 parsed_faces = cls._parse_normalized_centers_and_areas(fb or [], ref_width=ref_w)
                 if parsed_faces:
                     total_a = sum(a for _, a in parsed_faces) or 1.0
@@ -836,9 +1200,9 @@ class DeliveryPackager:
                 v_seg = tmp / f"vert_{idx:02d}.mp4"
                 subprocess.run(
                     [
-                        "ffmpeg", "-y", "-ss", f"{st_off:.3f}", "-t", f"{seg_len:.3f}", "-i", str(c_path),
+                        "ffmpeg", "-y", "-ss", f"{src_ss:.3f}", "-t", f"{seg_len:.3f}", "-i", str(src_path),
                         "-vf", f"scale={scaled_w}:1920:flags=lanczos,crop=1080:1920:{crop_x}:0,fps=24,format=yuv420p",
-                        "-af", f"aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d=0.05,afade=t=out:st={fo_st:.3f}:d=0.08",
+                        "-af", f"aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d={a_fi:.3f},afade=t=out:st={a_fo_v_st:.3f}:d={a_fo_v:.3f}",
                         "-c:v", "libx264", "-profile:v", "high", "-preset", "fast", "-crf", "19",
                         "-pix_fmt", "yuv420p", "-r", "24", "-video_track_timescale", "12288",
                         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
@@ -850,81 +1214,125 @@ class DeliveryPackager:
                 )
                 v_parts.append(v_seg)
 
-            tr_list = tmp / "tr_concat.txt"
-            tr_list.write_text(
-                "\n".join(f"file '{str(p.resolve()).replace(chr(92), '/')}'" for p in tr_parts),
-                encoding="utf-8",
-            )
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(tr_list),
-                    "-c", "copy", "-movflags", "+faststart", str(trailer_mp4),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
+            pid = os.getpid()
+            trailer_tmp = kit_dir / f".trailer_1080p.{pid}.tmp.mp4"
+            shorts_tmp = kit_dir / f".shorts_vertical_9x16.{pid}.tmp.mp4"
+            poster_tmp = kit_dir / f".poster_1080p.{pid}.tmp.png"
+            try:
+                tr_list = tmp / "tr_concat.txt"
+                tr_list.write_text(
+                    "\n".join(f"file '{str(p.resolve()).replace(chr(92), '/')}'" for p in tr_parts),
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(tr_list),
+                        "-c", "copy", "-movflags", "+faststart", str(trailer_tmp),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                )
 
-            v_list = tmp / "v_concat.txt"
-            v_list.write_text(
-                "\n".join(f"file '{str(p.resolve()).replace(chr(92), '/')}'" for p in v_parts),
-                encoding="utf-8",
-            )
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(v_list),
-                    "-c", "copy", "-movflags", "+faststart", str(shorts_mp4),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
+                v_list = tmp / "v_concat.txt"
+                v_list.write_text(
+                    "\n".join(f"file '{str(p.resolve()).replace(chr(92), '/')}'" for p in v_parts),
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(v_list),
+                        "-c", "copy", "-movflags", "+faststart", str(shorts_tmp),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                )
 
-            # 3. Hero Poster 1920x1080 PNG
-            hero_clip = Path(selected[0][1])
-            h_dur, _, _ = cls._probe_video_info(hero_clip)
-            hero_raw = tmp / "hero_raw.png"
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-ss", f"{max(0.2, h_dur * 0.5):.2f}",
-                    "-i", str(hero_clip), "-vframes", "1", str(hero_raw),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-            with Image.open(hero_raw) as im:
-                base_rgb = im.convert("RGB").resize((1920, 1080), Image.Resampling.LANCZOS)
+                trailer_gain = cls.loudnorm_audio_inplace(trailer_tmp, target_lufs, true_peak_db)
+                shorts_gain = cls.loudnorm_audio_inplace(shorts_tmp, target_lufs, true_peak_db)
+                promo_loudness: Dict[str, Dict[str, Optional[float]]] = {}
+                failed: List[str] = []
+                for label, promo in (("trailer", trailer_tmp), ("shorts", shorts_tmp)):
+                    ok, promo_loudness[label] = cls.check_promo_loudness(promo, target_lufs, true_peak_db)
+                    if not ok:
+                        failed.append(f"{label} {promo_loudness[label]}")
+                if failed:
+                    # Nothing that misses the gate is ever published into kit_dir.
+                    trailer_mp4.unlink(missing_ok=True)
+                    shorts_mp4.unlink(missing_ok=True)
+                    poster_png.unlink(missing_ok=True)
+                    raise PromoGateError(
+                        f"promo loudness gate failed (target {target_lufs} LUFS +/-{cls.PROMO_LOUDNESS_TOLERANCE_LU}, "
+                        f"true peak <= {true_peak_db}): {'; '.join(failed)}"
+                    )
 
-            arr = np.asarray(base_rgb, dtype=np.float32)
-            yy = np.linspace(-1.0, 1.0, 1080, dtype=np.float32)[:, None]
-            xx = np.linspace(-1.0, 1.0, 1920, dtype=np.float32)[None, :]
-            rad2 = xx * xx + yy * yy
-            vignette = np.clip(1.0 - 0.38 * rad2, 0.35, 1.0)
-            # Darken lower quarter softly for title legibility
-            bottom_grad = np.clip(1.0 - 0.55 * np.maximum(0.0, (yy - 0.35) / 0.65), 0.35, 1.0)
-            graded = np.clip(arr * (vignette * bottom_grad)[:, :, None], 0.0, 255.0).astype(np.uint8)
+                # 3. Hero Poster 1920x1080 PNG (use clean highlight range when conformed from master)
+                hero_clip = Path(selected[0][1])
+                hero_clean = selected[0][4]
+                if hero_clean is not None:
+                    hero_src = output_mp4
+                    hero_ss = hero_clean[0] + hero_clean[1] * 0.5
+                else:
+                    hero_src = hero_clip
+                    h_dur, _, _ = cls._probe_video_info(hero_clip)
+                    hero_ss = max(0.2, h_dur * 0.5)
+                hero_raw = tmp / "hero_raw.png"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-ss", f"{hero_ss:.2f}",
+                        "-i", str(hero_src), "-vframes", "1", str(hero_raw),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                )
+                with Image.open(hero_raw) as im:
+                    base_rgb = im.convert("RGB").resize((1920, 1080), Image.Resampling.LANCZOS)
 
-            poster = Image.fromarray(graded, mode="RGB")
-            draw = ImageDraw.Draw(poster)
-            # Cinematic 2.39:1 letterbox bars
-            bar_h = 88
-            draw.rectangle([0, 0, 1920, bar_h], fill=(8, 10, 15))
-            draw.rectangle([0, 1080 - bar_h, 1920, 1080], fill=(8, 10, 15))
+                arr = np.asarray(base_rgb, dtype=np.float32)
+                yy = np.linspace(-1.0, 1.0, 1080, dtype=np.float32)[:, None]
+                xx = np.linspace(-1.0, 1.0, 1920, dtype=np.float32)[None, :]
+                rad2 = xx * xx + yy * yy
+                vignette = np.clip(1.0 - 0.38 * rad2, 0.35, 1.0)
+                # Darken lower quarter softly for title legibility
+                bottom_grad = np.clip(1.0 - 0.55 * np.maximum(0.0, (yy - 0.35) / 0.65), 0.35, 1.0)
+                graded = np.clip(arr * (vignette * bottom_grad)[:, :, None], 0.0, 255.0).astype(np.uint8)
 
-            f_poster = cls._load_font(74, bold=True)
-            p_title = (project_title or "MUSE FEATURE FILM").upper()
-            tb = draw.textbbox((0, 0), p_title, font=f_poster)
-            tw, th = tb[2] - tb[0], tb[3] - tb[1]
-            tx = (1920 - tw) // 2
-            ty = 1080 - bar_h - th - 48
-            draw.text((tx + 3, ty + 3), p_title, font=f_poster, fill=(0, 0, 0))
-            draw.text((tx, ty), p_title, font=f_poster, fill=(248, 250, 252))
-            poster.save(poster_png, format="PNG")
+                poster = Image.fromarray(graded, mode="RGB")
+                draw = ImageDraw.Draw(poster)
+                # Cinematic 2.39:1 letterbox bars
+                bar_h = 88
+                draw.rectangle([0, 0, 1920, bar_h], fill=(8, 10, 15))
+                draw.rectangle([0, 1080 - bar_h, 1920, 1080], fill=(8, 10, 15))
+
+                f_poster = cls._load_font(74, bold=True)
+                p_title = (project_title or "MUSE FEATURE FILM").upper()
+                tb = draw.textbbox((0, 0), p_title, font=f_poster)
+                tw, th = tb[2] - tb[0], tb[3] - tb[1]
+                tx = (1920 - tw) // 2
+                ty = 1080 - bar_h - th - 48
+                draw.text((tx + 3, ty + 3), p_title, font=f_poster, fill=(0, 0, 0))
+                draw.text((tx, ty), p_title, font=f_poster, fill=(248, 250, 252))
+                poster.save(poster_tmp, format="PNG")
+                os.replace(trailer_tmp, trailer_mp4)
+                os.replace(shorts_tmp, shorts_mp4)
+                os.replace(poster_tmp, poster_png)
+            finally:
+                for leftover in (trailer_tmp, shorts_tmp, poster_tmp):
+                    leftover.unlink(missing_ok=True)
 
         return {
             "kit_dir": str(kit_dir),
             "trailer_mp4": str(trailer_mp4),
             "shorts_mp4": str(shorts_mp4),
             "poster_png": str(poster_png),
+            "audio_source": "locked_master" if (conformed and not fallback_clips) else (
+                "mixed_master_and_clips" if conformed else "normalized_clips"
+            ),
+            "conformed_shots": conformed,
+            "clip_fallback_shots": fallback_clips,
+            "trailer_gain_db": trailer_gain,
+            "shorts_gain_db": shorts_gain,
+            "promo_loudness": promo_loudness,
         }
