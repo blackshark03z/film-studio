@@ -138,7 +138,7 @@ _OPEN_TAIL = re.compile(r"(?:\s+(?:down|away|aside|hard|on purpose|(?:toward|tow
 _AFTERMATH = re.compile(
     r"\b(?:it|them|catch\w*|caught|pick\w*|retriev\w*|recover\w*|grab\w*|snatch\w*|(?:takes?|taking|took)\s+(?:the|his|her|their)|taken|pocket\w*|"
     r"hands (?:it|the)|hold\w*|held|sav(?:e|es|ed|ing)|scoop\w*|gather\w*|finds?|found|bounc\w*|"
-    r"miss(?:es|ed|ing)?|instead|intercept\w*|seiz\w*|snag\w*|trap\w*|plucks?|plucked|mid[- ]?air)\b", re.I)
+    r"miss(?:es|ed|ing)?|instead|intercept\w*|seiz\w*|snag\w*|trap\w*|pluck(?:s|ed|ing)?|mid[- ]?air)\b", re.I)
 # the take of a reached prop shown or handed over on screen
 _OTHER_TAKE = re.compile(r"\b(?:pick\w*|takes?|taking|took|lifts? (?:it|the)|catch\w*|caught|hands|handed|gives?|gave|"
                          r"passes|passed|offers?|slides|pushes)\b", re.I)

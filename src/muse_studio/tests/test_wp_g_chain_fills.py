@@ -170,11 +170,15 @@ def test_only_the_state_right_after_the_action_is_quoted(state, expected):
     assert (not got) if expected is None else got[0]["action_summary"].startswith(expected)
 
 
+@pytest.mark.parametrize("interception", [
+    "Ivan intercepts the handset midair.",
+    "Ivan lunges, plucking the handset from the air.",
+])
 @pytest.mark.parametrize("state", [{}, {"B2": "in Ivan's hand"}, {"B2": "on the floor"}])
-def test_an_interception_never_gets_a_landing_insert(state):
+def test_an_interception_never_gets_a_landing_insert(state, interception):
     props = copy.deepcopy(PROPS)
     props[1]["state_tracking"] = state
-    beats = _beats("Anna drops the phone.", "Ivan intercepts the handset midair.", "Ivan sits.")
+    beats = _beats("Anna drops the phone.", interception, "Ivan sits.")
     assert _chain(run_director_pass(beats, _bible(props=props))) == []
 
 
