@@ -16,12 +16,19 @@ not a waiver, and extra sends do not cure a structural difficulty.
 | Level | Muse meaning | Typical actions |
 |---|---|---|
 | GREEN | Supported action family with matching conditions and evidence | faces, looks, glances, a line of dialogue to a visible or anchored partner, small head/hand gestures with nothing held, holds, light change; `state_insert` of a prop with no hands (needs `--cinematic-cutaways`) |
-| AMBER | Understood variability; may need a second send | walking in/out, sitting/standing with nothing pinned nearby, placing a large object, a door that only opens, two people with a body action, turning the whole body toward an on-screen partner (B14 01A), dialogue with numbers or names that must be heard exactly, crowds whose poses must match across takes, a dropped prop's resting place on the floor matching in the next shot (B14 final wide: clipboard at the frame's bottom edge, hard to read) |
+| AMBER | Understood variability; may need a second send | several dependent actions in one clip (the second needs the first one's outcome: take → hand over, open → walk through) — restage into one shot per action; walking in/out, sitting/standing with nothing pinned nearby, placing a large object, a door that only opens, two people with a body action, turning the whole body toward an on-screen partner (B14 01A), dialogue with numbers or names that must be heard exactly, crowds whose poses must match across takes, a dropped prop's resting place on the floor matching in the next shot (B14 final wide: clipboard at the frame's bottom edge, hard to read) |
 | RED | Evidenced hard constraint or coupled interaction | hands on small objects (keys, coins, glasses, tickets, pens), a body moving near a pinned prop, a held object released to fall, a mechanism stopping part way (drawer, shutter, window), pouring, counting, text that must read, a body entering a fixed gap |
 | UNKNOWN | No rule above matches, or no Muse evidence yet | any new action family — say so instead of guessing GREEN. No Muse evidence yet: turning toward an **off-screen** person or a crowd (gaze/body to a point past the lens) |
 
 Also scan the opening state (the keyframe pose) and holds: a still hand resting on a prop the shot pins is already
 a RED constraint.
+
+Compile help (every compile, no flag): two or more dependent contact verbs in one `action_summary` (kick, shove,
+swat, grab, throw, …; agy B418 "swats the phone away and shoves the student back") give the coverage warning
+`MULTI_DEPENDENT_ACTION`: split into one shot per action, or restage so the effect follows a visible cause. A beat's
+`generability` (dict with `level` or a level string) is copied into the manifest shot as `generability`
+(`source: "beat"`); a GREEN beat that the lint flags becomes AMBER (`source: "beat+compiler-lint"`). The compiler
+never lowers a rating, and `preprod` rating overwrites it later.
 
 ## Send caps (caps, not permission to spend)
 

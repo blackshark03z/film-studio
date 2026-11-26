@@ -181,15 +181,22 @@ def test_lint_is_quiet_on_the_fixture_and_flags_gaps():
     assert {"GROUP_SHOT_MISSING", "MOVE_SHOT_MISSING", "SINGLES_RUN"} <= codes
 
 
-def test_reverse_is_not_drawn_in_v1(tmp_path):
+def test_reverse_single_uses_the_reverse_plate_and_reverse_wide_is_unsupported(tmp_path):
+    # v2: a reverse tight/medium/ots single is drawn on the reverse plate (side crop kept as the fallback);
+    # a reverse wide or two-shot is still not drawn (master + BLOCKING_REVERSE_UNSUPPORTED)
     project = fx.make_project(tmp_path / "p", blocking=True)
     beats = json.loads((project / "beats.json").read_text(encoding="utf-8"))
+    beats[0]["camera_side"] = "reverse"
     beats[3]["camera_side"] = "reverse"
     (project / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
     _, _, manifest = ScreenplayCompiler.compile_project_dir(project)
-    shot = next(s for s in manifest["shots"] if s["beat_id"] == "B4")
-    assert shot["blocking"]["plate"] == "side_right"
-    assert "BLOCKING_REVERSE_UNSUPPORTED" in shot["blocking"]["warnings"]
+    shots = {s["beat_id"]: s for s in manifest["shots"]}
+    b4 = shots["B4"]["blocking"]
+    assert (b4["plate"], b4["fallback_plate"]) == ("reverse", "side_right")
+    assert "BLOCKING_REVERSE_UNSUPPORTED" not in b4["warnings"]
+    b1 = shots["B1"]["blocking"]
+    assert b1["plate"] == "master" and "fallback_plate" not in b1
+    assert "BLOCKING_REVERSE_UNSUPPORTED" in b1["warnings"]
     assert any(w.startswith("BLOCKING_REVERSE_UNSUPPORTED") for w in manifest.get("coverage_warnings") or [])
 
 

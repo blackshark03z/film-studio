@@ -26,7 +26,7 @@ def no_real_codex(monkeypatch):
 @pytest.fixture
 def review():
     return {
-        "take_judge_version": 2,
+        "take_judge_version": tj.TAKE_JUDGE_VERSION,
         "scores": dict.fromkeys(tj.CRITERIA, 4),
         "notes": dict.fromkeys(tj.CRITERIA, "Frame 3: the listener turns toward the speaker."),
         "structural_reasons": {"INTENT": "", "ADDRESS": ""},
@@ -45,7 +45,6 @@ def reply(review):
     ("ADDRESS", 2, "", "RECOMMEND_RESEND", "OTHER_RUBRIC_SHORTFALL"),
     ("SLOP", 2, "", "RECOMMEND_RESEND", "SLOP_OR_PERFORMANCE_LE_2"),
     ("PERFORMANCE", 1, "", "RECOMMEND_RESEND", "SLOP_OR_PERFORMANCE_LE_2"),
-    ("CONTINUITY", 2, "", "RECOMMEND_RESEND", "OTHER_RUBRIC_SHORTFALL"),
     ("COMPOSITION", 2, "", "RECOMMEND_RESEND", "OTHER_RUBRIC_SHORTFALL"),
 ])
 def test_verdict_rules(review, item, score, structural, expected, rule):
@@ -56,7 +55,7 @@ def test_verdict_rules(review, item, score, structural, expected, rule):
     assert result["overall"] == expected
     assert result["rule"].startswith(rule)
     assert result["advisory"] is True
-    assert result["take_judge_version"] == 2
+    assert result["take_judge_version"] == tj.TAKE_JUDGE_VERSION
 
 
 def test_structural_rule_has_priority_over_render_defects(review):
@@ -102,10 +101,44 @@ def test_continuity_requires_previous_and_current_evidence(review):
     assert tj.parse_reply(reply(review), has_previous=True)["overall"] == "RECOMMEND_ACCEPT"
 
 
+def test_continuity_without_previous_is_not_assessed(review):
+    """Finding 12: no previous take must never yield a continuity pass score."""
+    for value in (5, None, 1):
+        review["scores"]["CONTINUITY"] = value
+        review["notes"]["CONTINUITY"] = "anything"
+        result = tj.parse_reply(reply(review))
+        assert result["scores"]["CONTINUITY"] is None
+        assert result["not_assessed"] == ["CONTINUITY"]
+        assert "CONTINUITY" not in result["assessed"]
+        assert result["notes"]["CONTINUITY"] == tj.NOT_ASSESSED_NOTE
+        assert result["mean_assessed"] == 4.0
+        assert result["overall"] == "RECOMMEND_ACCEPT"
+        assert "NOT_ASSESSED: CONTINUITY" in result["rule"]
+
+
+def test_continuity_with_previous_is_scored_and_counted(review):
+    review["notes"]["CONTINUITY"] = "Frame 0 and Frame 1: the jacket changes colour."
+    review["scores"]["CONTINUITY"] = 2
+    result = tj.parse_reply(reply(review), has_previous=True)
+    assert result["overall"] == "RECOMMEND_RESEND"
+    assert result["rule"].startswith("OTHER_RUBRIC_SHORTFALL: CONTINUITY")
+    assert result["not_assessed"] == []
+    assert result["mean_assessed"] == round((4 * 5 + 2) / 6, 3)
+    review["scores"]["CONTINUITY"] = None
+    assert tj.parse_reply(reply(review), has_previous=True)["overall"] == "NOT_RUN"
+
+
+def test_prompt_without_previous_asks_for_null_continuity():
+    prompt = tj.build_prompt({"shot_id": "S1"}, has_previous=False)
+    assert "neutral score" not in prompt and "CONTINUITY=5" not in prompt
+    assert '"CONTINUITY": null' in prompt and tj.NOT_ASSESSED_NOTE in prompt
+
+
 def test_ambiguous_or_duplicate_json_is_not_run(review):
     good = reply(review)
     assert tj.parse_reply(good + "\n" + good)["overall"] == "NOT_RUN"
-    duplicate = good.replace('"take_judge_version": 2', '"take_judge_version": 2, "take_judge_version": 2')
+    version = f'"take_judge_version": {tj.TAKE_JUDGE_VERSION}'
+    duplicate = good.replace(version, version + ", " + version)
     assert tj.parse_reply(duplicate)["overall"] == "NOT_RUN"
     review["structural_reasons"]["INTENT"] = "Contradicts score 4."
     assert tj.parse_reply(reply(review))["overall"] == "NOT_RUN"
@@ -310,7 +343,7 @@ def test_cli_not_run_and_input_overwrite_guard(tmp_path, monkeypatch, capsys):
 
 def test_v2_prompt_carries_calibration_rules():
     prompt = tj.build_prompt({"shot_id": "S1", "listener": "OFFSCREEN_ANCHORED"}, has_previous=True)
-    assert '"take_judge_version": 2' in prompt
+    assert f'"take_judge_version": {tj.TAKE_JUDGE_VERSION}' in prompt
     for rule in ("OFFSCREEN", "Wider than spec", "burned into the frame", "separate face", "left/right swap",
                  "theatrical"):
         assert rule in prompt

@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-25.8"
+QC_ENGINE_VERSION = "2026-11-26.2"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1262,9 +1262,278 @@ class FilmQCEngine:
             prev = cur
         return 1.0 - prev[-1] / max(len(a), len(b))
 
+    # ---- meaning guard (2026-11-26 review M2): fuzzy WER / character similarity let "I can" -> "I can't" pass at 0.833.
+    # Negation, numbers and names are checked as required tokens BEFORE any fuzzy score is trusted.
+    NEGATION_WORDS = frozenset("not no never nothing nobody none nowhere neither nor noone".split())
+    # apostrophe-less contractions (ASR or authoring may drop the apostrophe); "wont" (a rare noun) reads as "won't"
+    _NEG_CONTRACTIONS = {
+        "cant": "can not", "cannot": "can not", "dont": "do not", "doesnt": "does not", "didnt": "did not",
+        "isnt": "is not", "arent": "are not", "wasnt": "was not", "werent": "were not", "couldnt": "could not",
+        "wouldnt": "would not", "shouldnt": "should not", "hasnt": "has not", "havent": "have not",
+        "hadnt": "had not", "aint": "am not", "mustnt": "must not", "neednt": "need not", "shant": "shall not",
+        "wont": "will not",
+    }
+    # ASR spells names loosely; compared on a sound key ("Bryce"/"Brice" 1.0, "Holden"/"Holton" 0.83, "Andre"/"Andrea"
+    # 0.83) while "Andre" vs the "are" of a line that dropped the name stays 0.6
+    NAME_MIN_SIMILARITY = 0.7
+
+    @staticmethod
+    def _sound_key(word: str) -> str:
+        s = (word or "").lower().replace("ph", "f").replace("ck", "k")
+        s = s.translate(str.maketrans({"c": "k", "y": "i", "z": "s", "d": "t", "q": "k"}))
+        return re.sub(r"(.)\1+", r"\1", s)
+    _NOT_NAMES = frozenset("i i'm i'll i've i'd ok okay god lord mr mrs ms dr".split())
+
+    @classmethod
+    def _negation_tokens(cls, text: str) -> List[str]:
+        s = (text or "").lower().replace("’", "'")
+        s = re.sub(r"\bcan't\b", "can not", s)
+        s = re.sub(r"\bwon't\b", "will not", s)
+        s = re.sub(r"\bshan't\b", "shall not", s)
+        s = re.sub(r"\bain't\b", "am not", s)
+        s = re.sub(r"n't\b", " not", s)
+        toks = [t for t in re.split(r"[^a-z]+", s) if t]
+        out: List[str] = []
+        for t in toks:
+            out.extend(cls._NEG_CONTRACTIONS.get(t, t).split())
+        return [t for t in out if t in cls.NEGATION_WORDS]
+
+    _SCALE_WORDS = {"hundred": 100, "thousand": 1000, "million": 1_000_000, "billion": 1_000_000_000}
+
+    @classmethod
+    def _digit_tokens(cls, text: str) -> List[str]:
+        """Digit-by-digit stream ("seven eight one" == "781"); scale words and decimal points ("1.5" == "one point five"
+        != "15") are kept, so "one hundred" (1 hundred), "one thousand" (1 thousand) and decimals stay distinct."""
+        s = (text or "").lower()
+        s = re.sub(r"(\d),(\d)", r"\1\2", s)
+        s = re.sub(r"(\d)\.(\d)", r"\1 point \2", s)
+        s = re.sub(r"\ba (hundred|thousand|million|billion)\b", r"one \1", s)
+        keep = set(cls._SCALE_WORDS) | {"point"}
+        return [t for t in cls._to_digit_stream(s).split() if t.isdigit() or t in keep]
+
+    @classmethod
+    def _number_values(cls, text: str) -> List[float]:
+        """Numbers of ``text`` as values: "1,500" == "one thousand five hundred" == 1500; "1.5" == "one point five";
+        "seven eight" is two numbers (7, 8) while "twenty one" is 21."""
+        small = {w: i for i, w in enumerate(
+            "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+            "seventeen eighteen nineteen".split())}
+        small["oh"] = 0
+        tens = {w: 10 * (i + 2) for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split())}
+        s = re.sub(r"(\d),(\d)", r"\1\2", (text or "").lower())
+        s = re.sub(r"\ba (hundred|thousand|million|billion)\b", r"one \1", s)
+        out: List[float] = []
+        state = {"total": 0.0, "cur": 0.0, "last": None}   # last: small / tens / digit / scale / None
+
+        def flush() -> None:
+            if state["last"] is not None:
+                out.append(state["total"] + state["cur"])
+            state.update(total=0.0, cur=0.0, last=None)
+
+        toks = re.findall(r"\d+(?:\.\d+)?|[a-z]+", s)
+        i = 0
+        while i < len(toks):
+            tok = toks[i]
+            last = state["last"]
+            if tok == "oh":
+                prev_num = last is not None
+                next_num = i + 1 < len(toks) and (toks[i + 1][0].isdigit() or toks[i + 1] in small or toks[i + 1] in tens)
+                if not (prev_num and next_num):
+                    flush()
+                    i += 1
+                    continue
+            if tok == "point" and last in ("small", "tens", "digit") and i + 1 < len(toks):
+                frac_digits: List[str] = []
+                j = i + 1
+                while j < len(toks):
+                    nt = toks[j]
+                    if nt.isdigit():
+                        frac_digits.append(nt)
+                    elif nt in small and small[nt] < 10:
+                        frac_digits.append(str(small[nt]))
+                    else:
+                        break
+                    j += 1
+                if frac_digits:
+                    base = state["total"] + state["cur"]
+                    out.append(float(f"{int(round(base))}.{''.join(frac_digits)}"))
+                    state.update(total=0.0, cur=0.0, last=None)
+                    i = j
+                    continue
+            if tok[0].isdigit():            # "5 thousand" == "five thousand"
+                flush()
+                state.update(cur=float(tok), last="digit")
+            elif tok in small:
+                if last in ("small", "digit") or (last == "tens" and (small[tok] >= 10 or small[tok] == 0)):
+                    flush()
+                state["cur"] += small[tok]
+                state["last"] = "small"
+            elif tok in tens:
+                if last in ("small", "tens", "digit"):
+                    flush()
+                state["cur"] += tens[tok]
+                state["last"] = "tens"
+            elif tok in cls._SCALE_WORDS and last is not None:
+                scale = cls._SCALE_WORDS[tok]
+                if scale == 100:
+                    state["cur"] = (state["cur"] or 1) * 100
+                else:
+                    state["total"] += (state["cur"] or 1) * scale
+                    state["cur"] = 0.0
+                state["last"] = "scale"
+            elif tok == "and" and last is not None:
+                pass
+            else:
+                flush()
+            i += 1
+        flush()
+        return out
+
+    @staticmethod
+    def _values_equivalent(a: List[float], b: List[float]) -> bool:
+        """True when number sequences ``a`` and ``b`` match, allowing 4-digit years/numbers (e.g. 2024 <-> [20, 24],
+        2005 <-> [20, 0, 5], 1500 <-> [15, 0] disallowed unless hundred) spoken as pair of two-digit parts."""
+        from collections import Counter
+        if Counter(a) == Counter(b):
+            return True
+
+        def _match_seq(xs: List[float], ys: List[float], ix: int = 0, iy: int = 0) -> bool:
+            if ix == len(xs) and iy == len(ys):
+                return True
+            if ix >= len(xs) or iy >= len(ys):
+                return False
+            x, y = xs[ix], ys[iy]
+            if abs(x - y) < 1e-6 and _match_seq(xs, ys, ix + 1, iy + 1):
+                return True
+            # x is 4-digit integer spoken as (hi, lo) or (hi, 0, lo) in ys
+            for one, seq, i1, i2, adv in ((x, ys, ix, iy, True), (y, xs, iy, ix, False)):
+                if one == int(one) and 1001 <= int(one) <= 9999 and int(one) % 100 != 0:
+                    hi, lo = int(one) // 100, int(one) % 100
+                    if lo >= 10 and i2 + 1 < len(seq) and seq[i2] == hi and seq[i2 + 1] == lo:
+                        if (_match_seq(xs, ys, ix + 1, iy + 2) if adv else _match_seq(xs, ys, ix + 2, iy + 1)):
+                            return True
+                    if 1 <= lo <= 9 and i2 + 2 < len(seq) and seq[i2] == hi and seq[i2 + 1] == 0 and seq[i2 + 2] == lo:
+                        if (_match_seq(xs, ys, ix + 1, iy + 3) if adv else _match_seq(xs, ys, ix + 3, iy + 1)):
+                            return True
+            return False
+
+        return _match_seq(a, b)
+
+    @classmethod
+    def _repeat_words(cls, text: str) -> List[str]:
+        """Tokens for whole-line repeat detection: numbers expanded to words, contractions preserved ("can't")."""
+        s = re.sub(r"(\d),(\d)", r"\1\2", (text or "").lower().replace("’", "'"))
+        out: List[str] = []
+        for t in re.findall(r"\d+(?:\.\d+)?|[a-z]+(?:'[a-z]+)*", s):
+            if t.isdigit() and len(t) <= 6:
+                out.extend(cls._int_to_words(int(t)).split())
+            else:
+                out.append(t)
+        return out
+
+    @classmethod
+    def _repeat_count(cls, expected: str, transcript: str) -> int:
+        """How many times the whole line was actually repeated back-to-back (k >= 2 only when k normalised chunks each
+        match the expected line and keep its negation count)."""
+        ref_toks = cls._repeat_words(expected)
+        hyp_toks = cls._repeat_words(transcript)
+        n_ref, n_hyp = len(ref_toks), len(hyp_toks)
+        if not n_ref or n_hyp < 2 * n_ref * 0.85:
+            return 1
+        ref_s = " ".join(ref_toks)
+        ref_neg_n = len(cls._negation_tokens(expected))
+        k_cand = max(2, round(n_hyp / n_ref))
+        for k in (k_cand, k_cand - 1, k_cand + 1):
+            if k < 2 or not (0.85 * k * n_ref <= n_hyp <= 1.2 * k * n_ref):
+                continue
+            bounds = [round(idx * n_hyp / k) for idx in range(k + 1)]
+            ok_chunks = True
+            for j in range(k):
+                if bounds[j + 1] <= bounds[j]:
+                    ok_chunks = False
+                    break
+                chunk_s = " ".join(hyp_toks[bounds[j]:bounds[j + 1]])
+                if (cls._char_similarity(ref_s, chunk_s) < cls.SHORT_LINE_MIN_SIMILARITY
+                        or len(cls._negation_tokens(chunk_s)) != ref_neg_n):
+                    ok_chunks = False
+                    break
+            if ok_chunks:
+                return k
+        return 1
+
+    # sentence-initial words that are not names even when a comma follows
+    _VOCATIVE_NOT_NAMES = frozenset(
+        "well yes yeah yep no nope okay ok oh ah hey look listen now so please sorry thanks thank right fine wait "
+        "come go see honey baby darling sweetheart son dad mom mama papa sir ma'am folks guys everyone man boy girl "
+        "friends brother sister kids still and but then here there first second finally again besides anyway "
+        "meanwhile also however alright good great amen lord god".split())
+
+    @classmethod
+    def _name_tokens(cls, text: str) -> List[str]:
+        """Proper names, lower-cased: capitalised words that do not start a sentence, plus a sentence-initial
+        capitalised word used as a vocative ("Andre, we need ..."; not "Well," / "Listen,")."""
+        out: List[str] = []
+        sentence_start = True
+        toks = re.findall(r"[A-Za-z][A-Za-z'’\-]*|[.!?,]", text or "")
+        for i, raw in enumerate(toks):
+            if raw in ".!?":
+                sentence_start = True
+                continue
+            if raw == ",":
+                continue
+            word = raw.strip("'’-")
+            low = word.lower().replace("’", "'")
+            vocative = (sentence_start and i + 1 < len(toks) and toks[i + 1] == ","
+                        and low not in cls._VOCATIVE_NOT_NAMES)
+            if word and word[0].isupper() and (not sentence_start or vocative) and low not in cls._NOT_NAMES:
+                out.append(low)
+            sentence_start = False
+        return out
+
+    @classmethod
+    def meaning_guard(cls, expected: str, transcript: str,
+                      required_names: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Required-token check run before fuzzy matching: negation polarity, numbers and names of ``expected``
+        must survive in ``transcript``. ``passed`` False with ``reasons`` (NEGATION_MISMATCH, NUMBER_MISMATCH,
+        NAME_MISSING) means the line changed meaning, whatever its WER. "7" and "seven" are the same number."""
+        from collections import Counter
+        reasons: List[str] = []
+        # a multiple of the counts is accepted only when the transcript is about that many copies of the whole line
+        reps = {1, cls._repeat_count(expected, transcript)}
+        ref_neg, hyp_neg = cls._negation_tokens(expected), cls._negation_tokens(transcript)
+        r_n, h_n = len(ref_neg), len(hyp_neg)
+        if not any(h_n == r_n * k for k in reps):     # "not" -> "not not" in a line said once flips the meaning
+            reasons.append(f"NEGATION_MISMATCH: expected {r_n} negation(s) {ref_neg}, heard {h_n} {hyp_neg}")
+        ref_val, hyp_val = cls._number_values(expected), cls._number_values(transcript)
+        if ref_val or hyp_val:
+            ref_dig, hyp_dig = cls._digit_tokens(expected), cls._digit_tokens(transcript)
+            same_values = any(cls._values_equivalent(ref_val * k, hyp_val) for k in reps)
+            has_decimal = ("point" in ref_dig) or ("point" in hyp_dig) or any(v != int(v) for v in ref_val + hyp_val)
+            same_digits = (
+                bool(ref_dig)
+                and ("point" in ref_dig) == ("point" in hyp_dig)
+                and (not has_decimal or same_values)
+                and any(hyp_dig == ref_dig * k for k in reps)
+            )
+            if not (same_values or same_digits):
+                ref_s = " ".join(f"{v:g}" for v in ref_val) or "-"
+                hyp_s = " ".join(f"{v:g}" for v in hyp_val) or "-"
+                reasons.append(f"NUMBER_MISMATCH: expected {ref_s}, heard {hyp_s}")
+        names = [n.lower() for n in (required_names or [])] or cls._name_tokens(expected)
+        if names:
+            hyp_toks = [cls._sound_key(t) for t in cls._short_tokens(transcript)]
+            cands = hyp_toks + ["".join(hyp_toks[i:i + 2]) for i in range(len(hyp_toks) - 1)]
+            for name in dict.fromkeys(names):
+                key = cls._sound_key(name.replace("'", "").replace("-", ""))
+                best = max((cls._char_similarity(key, c) for c in cands), default=0.0)
+                if best < cls.NAME_MIN_SIMILARITY:
+                    reasons.append(f"NAME_MISSING: {name!r} not heard (best similarity {best:.2f})")
+        return {"passed": not reasons, "reasons": reasons}
+
     @classmethod
     def short_line_compare(cls, expected: str, transcript: str) -> Optional[Dict[str, Any]]:
-        """Character-level check for expected lines of <=3 words; None for longer lines (those keep the WER)."""
+        """Character-level check for expected lines of <=3 words; None for longer lines (those keep the WER).
+        ``passed`` also needs the meaning guard (negation / number / name)."""
         exp = cls._short_tokens(expected)
         if not exp or len(exp) > cls.SHORT_LINE_MAX_WORDS:
             return None
@@ -1295,9 +1564,11 @@ class FilmQCEngine:
                 f"REPEATED_LINE: expected short line {expected.strip()!r} heard {hits} times in {transcript.strip()!r}; "
                 f"use a tight timing window (e.g. [1-2 s]) or a shorter shot."
             )
+        guard = cls.meaning_guard(expected, transcript)
         return {
             "similarity": round(sim, 3),
-            "passed": sim >= cls.SHORT_LINE_MIN_SIMILARITY,
+            "passed": sim >= cls.SHORT_LINE_MIN_SIMILARITY and guard["passed"],
+            "meaning_guard": guard,
             "repeat_count": hits,
             "repeated_line": repeated,
             "warnings": warnings,
@@ -1405,8 +1676,10 @@ class FilmQCEngine:
             if short is not None:
                 wer = round(1.0 - short["similarity"], 3)
                 line_ok = short["passed"]
+                guard = short["meaning_guard"]
             else:
-                line_ok = wer <= max_wer
+                guard = cls.meaning_guard(expected_dialogue, full_transcript)
+                line_ok = wer <= max_wer and guard["passed"]
 
             # Kiểm tra lỗi AI đọc thành tiếng chỉ dẫn sân khấu ("brief pause", "short pause", ...)
             stage_leak_phrases = ("brief pause", "short pause", "point three", "natural breath")
@@ -1428,6 +1701,7 @@ class FilmQCEngine:
             return {
                 **extra,
                 "passed": line_ok and (not spoken_stage_direction),
+                "meaning_guard": guard,
                 "spoken_stage_direction": spoken_stage_direction,
                 "transcript": full_transcript,
                 "expected": expected_dialogue,
@@ -1853,7 +2127,13 @@ class FilmQCEngine:
                 defects.append("DEFECT_SPOKEN_STAGE_DIRECTION: AI đọc thành tiếng chỉ dẫn sân khấu ('brief pause'/'short pause').")
             elif not asr_res.get("passed", False):
                 wer_val = asr_res.get("wer", 1.0)
-                if asr_res.get("mode") == "short_line":
+                guard = asr_res.get("meaning_guard") if isinstance(asr_res.get("meaning_guard"), dict) else {}
+                if guard.get("passed") is False:
+                    defects.append(
+                        "DEFECT_DIALOGUE_MISMATCH: meaning changed against the script ("
+                        + "; ".join(guard.get("reasons") or []) + f"), heard {str(asr_res.get('transcript') or '')[:80]!r}."
+                    )
+                elif asr_res.get("mode") == "short_line":
                     defects.append(
                         f"DEFECT_DIALOGUE_MISMATCH: Lời thoại ngắn không khớp kịch bản "
                         f"(similarity {asr_res.get('similarity', 0.0):.2f} < {cls.SHORT_LINE_MIN_SIMILARITY})."
@@ -1892,6 +2172,33 @@ class FilmQCEngine:
                         )
         except Exception as ale:
             metrics["audio_lipsync_error"] = str(ale)
+
+        # Gate 5D: per-speaker lip check (studio_face.speaker_lip). The whole-frame VENTRILOQUIST energy above cannot
+        # tell WHICH mouth moves; this names each face against its anchor and compares the speaker's mouth activity with
+        # the other faces over the ASR speech span. WARNING by default (calibrated on AP1: speakers and silent faces
+        # overlap); a defect only with ``enforce_speaker_lip_qc: true`` on the shot. NOT_RUN results are recorded.
+        if has_dialogue and not isinstance(face_gate_ctx, dict):
+            metrics["speaker_lip"] = {"status": "NOT_RUN", "reason": "NO_FACE_GATE_CONTEXT"}
+            if shot_spec.get("enforce_speaker_lip_qc") is True:
+                warnings.append("SPEAKER_LIP_NOT_RUN: enforce_speaker_lip_qc is set but the shot has no face_gate context")
+        elif has_dialogue:
+            try:
+                from studio_face import speaker_lip as _sl
+                sl_chars = shot_spec.get("characters")
+                if not (isinstance(sl_chars, list) and sl_chars and all(isinstance(c, dict) for c in sl_chars)):
+                    sl_chars = _sl.chars_from_ctx(shot_spec, face_gate_ctx)
+                sl_res = _sl.speaker_lip_check(clip_path, shot_spec, sl_chars, face_gate_ctx,
+                                               speech_start_s, speech_end_s)
+            except Exception as sle:   # recorded, never a silent PASS
+                sl_res = {"status": "NOT_RUN", "reason": f"CHECK_ERROR: {type(sle).__name__}: {sle}"[:200]}
+            metrics["speaker_lip"] = sl_res
+            sl_msg = _sl.warning_message(sl_res) if sl_res.get("status") not in ("NOT_RUN", "PASS") else None
+            if sl_res.get("status") == "NOT_RUN" and shot_spec.get("enforce_speaker_lip_qc") is True:
+                warnings.append(f"SPEAKER_LIP_NOT_RUN: {sl_res.get('reason')}"[:200])
+            if sl_msg:
+                warnings.append(sl_msg)
+                if shot_spec.get("enforce_speaker_lip_qc") is True:
+                    defects.append(f"DEFECT_{sl_msg}")
 
         # Gate 5C: stray speech on a shot without dialogue. Kept out of speech_start_s/speech_end_s on purpose: those
         # drive the dialogue trim, lip-sync window and defensive cut, which a silent shot must not get.

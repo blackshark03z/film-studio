@@ -1,0 +1,319 @@
+"""Story-fact carrier audit (2026-11-26 pipeline review finding 1).
+
+An adaptation can drop the facts the story runs on: AP1 shot S502 has the source line "30 days, pay $24,800 or the
+farm goes to public auction" as ``narration`` only, compiled to ``SILENT_ACTION`` with no voice-over and no card, so the
+film never says the deadline, the sum or the stake. Narration text and sidecar subtitles are not carriers: only what
+the audience hears or reads inside the picture counts.
+
+* Facts are extracted from each shot's source text (``narration``) and from every source SRT cue; an SRT fact that a
+  shot's narration already states (same kind and value / stem / name) is not repeated, the others get ``shot_id`` None: money, durations / deadlines, other numbers, stake words (auction, debt,
+  bet ...) and proper names of people or places who are not on screen in that shot.
+* Carriers are, per shot: spoken ``dialogue`` (spoken audio modes), ``voiceover_text`` when the shot is ``HYBRID_VO``
+  (the only mode the master mixes a voice-over for), ``scene_card_overlay`` and any explicit on-picture text field
+  (``insert_text``, ``super_text``, ``title_card``, ``on_screen_text``).
+* A fact is CARRIED when any carrier of the film states it (same value and unit for numbers, same stem for stake
+  words, same name word for names) and the report names the carrier shot; otherwise MISSING_CARRIER. A shot can waive
+  a fact on purpose with ``story_fact_waivers: {"<fact text>": "<reason>"}`` (WAIVED, reason kept).
+
+Read-only and advisory: it reports, it never blocks or edits a manifest.
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, Iterable
+
+STORY_FACT_AUDIT_VERSION = "2026-11-26.2"
+
+SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
+VO_MODES = {"HYBRID_VO"}
+TEXT_FIELDS = ("scene_card_overlay", "insert_text", "super_text", "title_card", "on_screen_text")
+
+_UNITS = {
+    "dollar": "money", "dollars": "money", "buck": "money", "bucks": "money", "grand": "money",
+    "day": "day", "days": "day", "week": "week", "weeks": "week", "month": "month", "months": "month",
+    "year": "year", "years": "year", "hour": "hour", "hours": "hour", "minute": "minute", "minutes": "minute",
+    "mile": "mile", "miles": "mile", "acre": "acre", "acres": "acre", "generation": "generation",
+    "generations": "generation", "percent": "percent", "%": "percent",
+}
+_TIME_UNITS = {"day", "week", "month", "year", "hour", "minute"}
+_SMALL = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+    "seventeen eighteen nineteen".split())}
+_TENS = {w: 10 * (i + 2) for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split())}
+_SCALES = {"hundred": 100, "thousand": 1000, "grand": 1000, "k": 1000, "million": 1_000_000}
+_NUM_WORDS = set(_SMALL) | set(_TENS) | {"hundred", "thousand", "million"}
+
+# stake words: prefix stems; a fact is carried when a carrier word starts with the same stem
+STAKE_STEMS = ("auction", "foreclos", "evict", "deadline", "notice", "debt", "owe", "mortgage", "loan", "lien",
+               "bankrupt", "repossess", "bet", "wager", "prize", "lawsuit", "court", "verdict", "ransom", "sue")
+_STAKE_EXACT = {"bet", "bets", "owe", "owes", "owed", "sue", "sued", "court"}   # short stems: whole-word only
+_SHORT_STEMS = ("bet", "owe", "sue", "court")
+_NOTICE_KINDS = {"final", "last", "eviction", "foreclosure", "legal", "official", "tax", "county", "bank", "court"}
+HIGH_KINDS = ("MONEY", "DEADLINE", "STAKE")
+
+_NOT_NAMES = {"i", "i'm", "i'll", "i've", "i'd", "ok", "okay", "god", "lord", "mr", "mrs", "ms", "dr", "uncle", "aunt",
+              "mom", "dad", "mama", "papa", "sir", "ma'am", "pastor", "judge", "coach", "officer", "the", "a", "an",
+              "and", "but", "or", "so", "then", "he", "she", "it", "we", "they", "you", "his", "her", "their", "our",
+              "my", "your", "this", "that", "every", "one", "no", "yes", "fight", "night", "meanwhile", "dog", "open",
+              "well", "but", "if", "what", "when", "where", "why", "how", "still", "something", "three"}
+
+
+# ------------------------------------------------------------------------------------------------ extraction
+def _words_value(words: list[str]) -> float | None:
+    total, cur, seen = 0.0, 0.0, False
+    for w in words:
+        if w in ("a", "and"):
+            continue
+        if w in _SMALL:
+            cur += _SMALL[w]
+        elif w in _TENS:
+            cur += _TENS[w]
+        elif w in _SCALES:
+            cur = (cur or 1) * _SCALES[w]
+            if _SCALES[w] >= 1000:
+                total, cur = total + cur, 0.0
+        else:
+            return None
+        seen = True
+    return total + cur if seen else None
+
+
+_TOKEN = re.compile(r"\$?\d[\d,]*(?:\.\d+)?%?|[A-Za-z][A-Za-z'\-]*|[.!?;:]")
+
+
+def _tokens(text: str) -> list[str]:
+    out: list[str] = []
+    for t in _TOKEN.findall(text or ""):
+        out.extend(p for p in t.split("-") if p) if "-" in t and not t[0].isdigit() else out.append(t)
+    return out
+
+
+def numbers(text: str) -> list[dict[str, Any]]:
+    """Number facts of ``text``: ``{"text", "value", "unit"}``; unit is ``money``, a time / measure unit or None."""
+    toks = _tokens(text)
+    out: list[dict[str, Any]] = []
+    i = 0
+    while i < len(toks):
+        t, low = toks[i], toks[i].lower()
+        value, j, money, pct = None, i, False, False
+        if t[0] == "$" or t[0].isdigit():
+            raw = t.lstrip("$")
+            pct = raw.endswith("%")
+            try:
+                value = float(raw.rstrip("%").replace(",", ""))
+            except ValueError:
+                value = None
+            money, j = t.startswith("$"), i + 1
+        elif low in _NUM_WORDS or (low == "a" and i + 1 < len(toks) and toks[i + 1].lower() in _SCALES):
+            k = i
+            while k < len(toks) and (toks[k].lower() in _NUM_WORDS | {"a", "and"} | set(_SCALES)):
+                k += 1
+            while k > i and toks[k - 1].lower() in ("a", "and"):
+                k -= 1
+            word_slice = [w.lower() for w in toks[i:k]]
+            value, j = _words_value(word_slice), k
+            if "grand" in word_slice:
+                money = True
+            if value == 1 and not money and not (j < len(toks) and toks[j].lower() in _UNITS):
+                value = None            # "the one who", "one of the students": a pronoun, not a fact
+        if value is None:
+            i += 1
+            continue
+        unit = "percent" if pct else ("money" if money else None)
+        while j < len(toks) and toks[j].lower() in _SCALES:
+            value *= _SCALES[toks[j].lower()]
+            if toks[j].lower() == "grand":
+                unit = "money"
+            j += 1
+        if j < len(toks) and toks[j].lower() in _UNITS:
+            unit = unit or _UNITS[toks[j].lower()]
+            j += 1
+        out.append({"text": " ".join(toks[i:j]), "value": value, "unit": unit})
+        i = j
+    return out
+
+
+def stakes(text: str) -> list[dict[str, Any]]:
+    out, seen = [], set()
+    words = re.findall(r"[a-z]+", (text or "").lower())
+    for i, w in enumerate(words):
+        for stem in STAKE_STEMS:
+            hit = (w in _STAKE_EXACT and w.startswith(stem)) if stem in _SHORT_STEMS else w.startswith(stem)
+            if stem == "notice" and hit:     # "didn't notice" is a verb: only a notice that is served counts
+                hit = i > 0 and words[i - 1] in _NOTICE_KINDS
+            if hit and stem not in seen:
+                seen.add(stem)
+                out.append({"text": w, "stem": stem})
+    return out
+
+
+def names(text: str, skip: Iterable[str] = ()) -> list[dict[str, Any]]:
+    """Proper-name phrases: runs of capitalised words that are not sentence-initial (a sentence-initial word counts
+    when it continues into another capitalised word). ``skip``: lower-case name words of characters on screen."""
+    skip = {s.lower() for s in skip}
+    toks = _tokens(text)
+    out, i = [], 0
+    while i < len(toks):
+        initial = i == 0 or toks[i - 1] in ".!?;:"
+        if toks[i][0].isupper() and toks[i].lower().strip("'s") not in _NOT_NAMES:
+            k = i
+            while k < len(toks) and toks[k][0].isupper() and toks[k] not in ".!?;:":
+                k += 1
+            run = [w[:-2] if w.endswith("'s") else w for w in toks[i:k]]
+            run = [w for w in run if w.lower() not in _NOT_NAMES]
+            if run and (not initial or k - i > 1) and not any(w.lower() in skip for w in run):
+                out.append({"text": " ".join(run), "key": run[0].lower()})
+            i = max(k, i + 1)
+        else:
+            i += 1
+    return out
+
+
+def _char_words(chars: list[dict[str, Any]], ids: Iterable[str]) -> set[str]:
+    by = {str(c.get("id")): c for c in chars if isinstance(c, dict)}
+    words: set[str] = set()
+    for cid in ids:
+        c = by.get(str(cid)) or {}
+        words |= set(re.findall(r"[a-z]+", str(c.get("name") or "").lower()))
+        words |= set(re.findall(r"[a-z]+", " ".join(str(a) for a in c.get("aliases") or []).lower()))
+    return words - _NOT_NAMES
+
+
+def extract_facts(text: str, *, on_screen_words: Iterable[str] = ()) -> list[dict[str, Any]]:
+    facts = []
+    for n in numbers(text):
+        kind = "MONEY" if n["unit"] == "money" else ("DEADLINE" if n["unit"] in _TIME_UNITS else "NUMBER")
+        facts.append({"kind": kind, **n})
+    facts += [{"kind": "STAKE", **s} for s in stakes(text)]
+    facts += [{"kind": "NAME", **n} for n in names(text, on_screen_words)]
+    return facts
+
+
+# ------------------------------------------------------------------------------------------------ carriers
+def shot_carriers(shot: dict[str, Any]) -> list[tuple[str, str]]:
+    """``[(field, text)]`` the audience hears or reads in this shot."""
+    mode = str(shot.get("audio_mode") or "").upper()
+    out = []
+    if shot.get("dialogue") and mode in SPOKEN_MODES:
+        out.append(("dialogue", str(shot["dialogue"])))
+    if shot.get("voiceover_text") and mode in VO_MODES:
+        out.append(("voiceover_text", str(shot["voiceover_text"])))
+    out += [(f, str(shot[f])) for f in TEXT_FIELDS if isinstance(shot.get(f), str) and shot[f].strip()]
+    return out
+
+
+def _carries(fact: dict[str, Any], text: str) -> bool:
+    kind = fact["kind"]
+    if kind in ("MONEY", "DEADLINE", "NUMBER"):
+        return any(abs(n["value"] - fact["value"]) < 1e-6
+                   and (fact["unit"] is None or n["unit"] == fact["unit"])   # "30 dollars" is not "30 cows"
+                   for n in numbers(text))
+    if kind == "STAKE":
+        return any(s["stem"] == fact["stem"] for s in stakes(text))
+    return fact["key"] in re.findall(r"[a-z]+", text.lower())
+
+
+# ------------------------------------------------------------------------------------------------ audit
+def _parse_srt_ts(ts: str) -> float | None:
+    m = re.match(r"^\s*(\d+):(\d{2}):(\d{2})[,.](\d{1,3})\s*$", ts or "")
+    if not m:
+        return None
+    h, mn, s, ms = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4).ljust(3, "0"))
+    return h * 3600.0 + mn * 60.0 + s + ms / 1000.0
+
+
+def _srt_cues(srt_path: Path, *, span_s: tuple[float, float] | None = None) -> list[tuple[int, str]]:
+    blocks = re.split(r"\r?\n\s*\r?\n", Path(srt_path).read_text(encoding="utf-8-sig"))
+    cues = []
+    for b in blocks:
+        lines = [ln.strip() for ln in b.strip().splitlines()]
+        if len(lines) >= 3 and "-->" in lines[1]:
+            if span_s is not None:
+                parts = lines[1].split("-->", 1)
+                t0, t1 = _parse_srt_ts(parts[0]), _parse_srt_ts(parts[1])
+                if t0 is not None and t1 is not None and (t1 < span_s[0] - 0.5 or t0 > span_s[1] + 0.5):
+                    continue
+            text = " ".join(lines[2:])
+            text = re.sub(r"^[A-Z][\w .'\-]{0,40}:\s+", "", text)        # "Speaker Name: line"
+            cues.append((int(lines[0]) if lines[0].isdigit() else len(cues) + 1, text))
+    return cues
+
+
+def _fact_key(f: dict[str, Any]) -> tuple:
+    if f["kind"] in ("MONEY", "DEADLINE", "NUMBER"):
+        return (f["kind"], round(float(f["value"]), 6), f["unit"])
+    return (f["kind"], f.get("stem") or f.get("key"))
+
+
+def audit(shots: list[dict[str, Any]], chars: list[dict[str, Any]] | None = None,
+          srt_cues: list[tuple[int, str]] | None = None) -> dict[str, Any]:
+    chars = chars or []
+    carriers = [(s.get("shot_id"), f, t) for s in shots for f, t in shot_carriers(s)]
+    facts: list[dict[str, Any]] = []
+    sources = [(s.get("shot_id"), str(s.get("narration") or ""), s) for s in shots if s.get("narration")]
+    sources += [(None, text, {"_cue": idx}) for idx, text in srt_cues or []]
+    seen: set[tuple] = set()     # SRT facts are deduped against narration facts by fact, not by cue word overlap
+    for sid, text, shot in sources:
+        waivers = shot.get("story_fact_waivers") if isinstance(shot.get("story_fact_waivers"), dict) else {}
+        on_screen = _char_words(chars, shot.get("characters_present") or [])
+        for f in extract_facts(text, on_screen_words=on_screen):
+            key = _fact_key(f)
+            if "_cue" in shot and key in seen:
+                continue
+            seen.add(key)
+            hits = [{"shot_id": c_sid, "field": field} for c_sid, field, t in carriers if _carries(f, t)]
+            waived = next((r for k, r in waivers.items() if k.lower() in f["text"].lower()
+                           or f["text"].lower() in k.lower()), None)
+            status = "CARRIED" if hits else ("WAIVED" if waived else "MISSING_CARRIER")
+            row = {"shot_id": sid, **({"srt_cue": shot["_cue"]} if "_cue" in shot else {}), **f, "status": status,
+                   "severity": "HIGH" if f["kind"] in HIGH_KINDS else "MEDIUM", "carriers": hits[:5]}
+            if status == "WAIVED":
+                row["waiver"] = waived
+            facts.append(row)
+    missing = [f for f in facts if f["status"] == "MISSING_CARRIER"]
+    by_shot: dict[str, list[str]] = {}
+    for f in missing:
+        by_shot.setdefault(str(f["shot_id"]), []).append(f"{f['kind']}:{f['text']}")
+    return {"version": STORY_FACT_AUDIT_VERSION, "advisory": True, "facts": facts, "facts_total": len(facts),
+            "missing_total": len(missing),
+            "missing_high": sum(f["severity"] == "HIGH" for f in missing),
+            "missing_by_shot": by_shot}
+
+
+def audit_project(project: Path, srt_path: Path | None = None) -> dict[str, Any]:
+    project = Path(project)
+    manifest = json.loads((project / "shots_manifest.json").read_text(encoding="utf-8"))
+    shots = [s for s in (manifest.get("shots") if isinstance(manifest, dict) else manifest) or [] if isinstance(s, dict)]
+    bible_p = project / "story_bible.json"
+    bible = json.loads(bible_p.read_text(encoding="utf-8")) if bible_p.is_file() else {}
+    chars = bible.get("characters") or [] if isinstance(bible, dict) else []
+    starts = [float(s["source_start_s"]) for s in shots if isinstance(s.get("source_start_s"), (int, float))]
+    ends = [float(s["source_end_s"]) for s in shots if isinstance(s.get("source_end_s"), (int, float))]
+    excerpt_span = (min(starts), max(ends)) if (starts and ends and max(ends) > min(starts)) else None
+    use_span = False
+    if srt_path is None:
+        raw_src = str(bible.get("source_srt_path") or "").strip() if isinstance(bible, dict) else ""
+        if raw_src:
+            srt_path = Path(raw_src)
+            use_span = True
+        else:
+            found = sorted((project / "final").glob("*.srt")) if (project / "final").is_dir() else []
+            non_adapted = [p for p in found if not p.name.endswith("_adapted.srt")]
+            srt_path = (non_adapted or found or [None])[0]
+    cues, srt_error = None, None
+    if srt_path:
+        try:
+            cues = _srt_cues(srt_path, span_s=excerpt_span if use_span else None)
+        except (OSError, UnicodeDecodeError, ValueError) as e:   # reported, the shot audit still runs
+            srt_error = f"{type(e).__name__}: {e}"[:200]
+    else:
+        srt_error = "FileNotFoundError: no source_srt_path in story_bible.json and no final/*.srt found"
+    res = audit(shots, chars, cues)
+    res["source_srt"] = str(srt_path) if srt_path else None
+    if use_span and excerpt_span is not None:
+        res["source_span_s"] = [round(excerpt_span[0], 3), round(excerpt_span[1], 3)]
+    if srt_error:
+        res["srt_error"] = srt_error
+    return res

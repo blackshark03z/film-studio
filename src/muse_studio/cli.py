@@ -64,7 +64,9 @@ try:
     from .core.design_check import WaveInFlightError
     from .core.lane_leases import LeaseRegistry
     from .core.master_assembler import MasterAssembler
-    from .core.autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic
+    from .core.autoprod_orchestrator import (
+        NO_FINGERPRINT, SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic, stale_audit_shots,
+    )
     from .core.parallel_pool_engine import BATCH_FINGERPRINTS_FILE, ParallelPoolEngine
     from .core.screenplay_compiler import ScreenplayCompiler
     from .core.srt_normalizer import SRTNormalizer
@@ -89,7 +91,9 @@ except ImportError:
     from core.design_check import WaveInFlightError
     from core.lane_leases import LeaseRegistry
     from core.master_assembler import MasterAssembler
-    from core.autoprod_orchestrator import SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic
+    from core.autoprod_orchestrator import (
+        NO_FINGERPRINT, SessionConflictError, SessionLock, _render_fingerprint, _write_json_atomic, stale_audit_shots,
+    )
     from core.parallel_pool_engine import BATCH_FINGERPRINTS_FILE, ParallelPoolEngine
     from core.screenplay_compiler import ScreenplayCompiler
     from core.srt_normalizer import SRTNormalizer
@@ -2011,6 +2015,38 @@ def _assemble(args) -> int:
             if Path(p).exists() and not _clip_integrity_bad(Path(p), (audit.get("per_shot_qc") or {}).get(sid)):
                 clip_map[sid] = Path(p)
         qc_reports = audit.get("per_shot_qc", {})
+        # M1: the audit must have been proven against the CURRENT design. A clip whose recorded render fingerprint no
+        # longer matches its manifest shot (dialogue / KF / prompt / duration changed after the audit) is refused here,
+        # before any render. A shot with no recorded fingerprint (legacy audit) needs --allow-unproven-audit.
+        manifest_shots = {str(s.get("shot_id")): s for s in manifest.get("shots", []) if isinstance(s, dict)}
+        stale = {sid: why for sid, why in stale_audit_shots(audit, manifest_shots, None, film=pdir).items()
+                 if sid in clip_map}
+        # A take the audit itself saw without any render sidecar (per-shot record has a "fingerprint" key that is empty:
+        # hand-placed) cannot be proven against any design; it assembles as before, with a note. Only a recorded
+        # mismatch, or an audit that says nothing about the shot's provenance, is refused.
+        hand_placed = sorted(sid for sid, why in stale.items() if why == NO_FINGERPRINT
+                             and "fingerprint" in (qc_reports.get(sid) or {}) and not qc_reports[sid]["fingerprint"])
+        if hand_placed:
+            print(f"[!] audit recorded no render provenance for {', '.join(hand_placed)} (hand-placed take); "
+                  "assembling unverified against the current design", file=sys.stderr)
+            stale = {sid: why for sid, why in stale.items() if sid not in hand_placed}
+        if bool(getattr(args, "allow_unproven_audit", False)):
+            unproven = sorted(sid for sid, why in stale.items() if why == NO_FINGERPRINT)
+            if unproven:
+                print(f"[!] --allow-unproven-audit: no render fingerprint recorded for {', '.join(unproven)}; "
+                      "assembling their clips unverified against the current design", file=sys.stderr)
+            stale = {sid: why for sid, why in stale.items() if why != NO_FINGERPRINT}
+        if stale:
+            print(json.dumps({
+                "success": False,
+                "error": "QC_AUDIT_STALE",
+                "stale_shots": stale,
+                "message": f"{audit_path} was not produced for the current design of {', '.join(sorted(stale))} "
+                           "(dialogue, keyframe, prompt or duration changed after the audit, or the audit recorded "
+                           "no render fingerprint). Re-render if needed and rerun `qc-audit`; nothing was assembled."
+                           " Legacy audits without fingerprints only: --allow-unproven-audit.",
+            }, indent=2, ensure_ascii=False))
+            return 1
         if not clip_map:
             # An audit exists and nothing passed it: never fall back to raw (unverified) BATCHES clips.
             print(json.dumps({
@@ -2453,6 +2489,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--no-grain", action="store_true", help="Tắt lớp hạt phim 35mm")
     p_asm.add_argument("--no-timbre-lock", action="store_true", help="Tắt khóa màu giọng nhân vật FIR")
     p_asm.add_argument("--no-jl-cuts", action="store_true", help="Tắt gối thoại J/L-Cut")
+    p_asm.add_argument("--allow-unproven-audit", action="store_true",
+                       help="Legacy audits only: also assemble shots whose audit recorded no render fingerprint "
+                            "(a fingerprint that MISMATCHES the current design is always refused)")
     p_asm.add_argument("--allow-missing", action="store_true",
                        help="Assemble even if some manifest shots have no usable clip (default: fail and list them)")
     p_asm.set_defaults(func=cmd_assemble)

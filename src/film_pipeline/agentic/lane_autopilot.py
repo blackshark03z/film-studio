@@ -29,6 +29,7 @@ from film_pipeline.agentic import lane_runner as LR
 from film_pipeline.agentic.causal_repair import CausalRepairRouter
 from muse_studio.core import take_chaining
 from muse_studio.core.lane_producer import SLOTS_MAX
+from muse_studio.core.preprod_review import keyframes_block
 
 SCHEMA = 2
 STATE_REV = 2   # 2: video items carry done_no_ev (F2); an older state with processed rows is not resumed
@@ -38,7 +39,7 @@ AP_KEYS = ("stills", "video", "needs", "wave_size", "max_attempts_per_shot", "ma
            "stills_spec_args", "video_spec_args", "run_id", "streaming", "variants", "variant_daily_cap", "breaker_n",
            "probe_interval_s", "probe_interval_max_s", "max_probes", "quota_probe_s", "max_quota_wait_s", "cleanup",
            "disk_margin_gb", "max_disk_wait_s", "reconcile_settle_s", "held_max_wait_s", "jobs_db", "broker_db",
-           "pull", "retry_variants")
+           "pull", "retry_variants", "allow_unrated", "allow_open_review")
 PLAN_OWN_KEYS = ("waves", "logs_dir", "resume", "qc_scope", "qc_async", "spec_prune")
 # what every autopilot round plan forces (R2: no in-runner resend, no canary split; every resend is an autopilot attempt)
 FORCED = {"kf_resend_max": 0, "outage_resend_max": 0, "qc_resend_max": 0, "outage_canary": False}
@@ -248,7 +249,9 @@ def _parse_spec(raw: Any) -> Tuple[Dict[str, Any], str]:
         cfg["held_max_wait_s"] = num("held_max_wait_s", 9000, 0)
         cfg["stills_spec_args"], cfg["video_spec_args"] = args("stills_spec_args"), args("video_spec_args")
         for key, dflt in (("streaming", False), ("variants", False), ("cleanup", False),
-                          ("pull", True), ("retry_variants", True)):   # THROUGHPUT_WP1 item 5: pull / retry_variants
+                          ("pull", True), ("retry_variants", True),   # THROUGHPUT_WP1 item 5: pull / retry_variants
+                          ("allow_unrated", False),    # GATE_WP: send shots with no generability rating (logged)
+                          ("allow_open_review", False)):   # GATE_WP: send keyframes past an open preprod review
             v = raw.get(key, dflt)
             if not isinstance(v, bool):
                 raise ValueError(f"{key} must be true or false")
@@ -300,6 +303,30 @@ def _accepts(fn: Any, name: str) -> bool:
         return False
     return name in ps or any(q.kind == q.VAR_KEYWORD for q in ps.values())
 
+RATING_LEVELS = ("GREEN", "AMBER", "UNKNOWN", "RED")
+MANIFEST_FILE = "shots_manifest.json"
+BEATS_FILES = ("beats.directed.json", "beats.json")   # current rating first: the directed beats win over the raw beats
+
+
+def _rating_level(raw: Any) -> str:
+    """Level of a generability value (a bare string or {"level": ...}); "" when absent or not a known level."""
+    level = str((raw.get("level") if isinstance(raw, Mapping) else raw) or "").strip().upper()
+    return level if level in RATING_LEVELS else ""
+
+
+def _beat_rows(path: Path, key: str = "beats") -> Dict[str, Dict[str, Any]]:
+    """{beat_id or shot_id: row} of a beats / manifest file (a list, or {key: [...]}); {} when absent or unreadable."""
+    doc = _read_json(path, None)
+    rows = doc.get(key) if isinstance(doc, dict) else doc
+    out: Dict[str, Dict[str, Any]] = {}
+    for b in rows if isinstance(rows, list) else []:
+        if isinstance(b, dict):
+            for key in (b.get("beat_id"), b.get("shot_id")):
+                if key:
+                    out.setdefault(str(key), b)
+    return out
+
+
 class Ctx:
     """State + spec + paths + injected callables of one autopilot run (also the home of ``_process_wave``)."""
 
@@ -325,6 +352,8 @@ class Ctx:
         self.router = CausalRepairRouter(max_attempts=self.max_attempts)
         self.floor = float(os.environ.get("AFP_MIN_FREE_GB") or 5.0)
         self._manifest: Optional[Dict[str, Any]] = None
+        self._beats: Dict[str, Tuple[Optional[int], Dict[str, Dict[str, Any]]]] = {}   # file -> (mtime_ns, rows)
+        self._override_logged: Set[str] = set()
         self._defer = 0   # F1: >0 while on_row builds one atomic state commit
         # THROUGHPUT_WP1 item 5: pull mode (streaming + cfg pull + a round runner that takes ``pull``): a finished wave
         # is only processed; the runner asks for follow-ups when an account is idle and they are packed over the free
@@ -395,6 +424,130 @@ class Ctx:
             shots = doc.get("shots") if isinstance(doc, dict) else doc
             self._manifest = {str(s.get("shot_id")): s for s in (shots or []) if isinstance(s, dict)}
         return self._manifest.get(sid) or {}
+
+    def _beat_file(self, name: str) -> Dict[str, Dict[str, Any]]:
+        """Rows of a muse-film file by beat/shot id, re-read when it changes. Not `manifest_shot`'s cache: that one is
+        taken once and a rating read must not freeze the manifest before the first-frame binding check."""
+        path = self.muse / name
+        try:
+            stamp: Optional[int] = path.stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        cached = self._beats.get(name)
+        if cached is None or cached[0] != stamp:
+            rows = _beat_rows(path, "shots" if name == MANIFEST_FILE else "beats") if stamp is not None else {}
+            cached = (stamp, rows)
+            self._beats[name] = cached
+        return cached[1]
+
+    def rating(self, sid: str) -> Tuple[str, str]:
+        """(level, source) of the CURRENT generability rating of a video shot, read where it is authored (the directed
+        beats, then the raw beats, by the shot's beat id) so it works before the compiler copies it into the manifest;
+        the manifest's own ``generability`` is the last resort. ("", "") = never rated."""
+        shot = self._beat_file(MANIFEST_FILE).get(sid) or {}
+        keys = [k for k in (str(shot.get("beat_id") or ""), sid) if k]
+        for name in BEATS_FILES:
+            rows = self._beat_file(name)
+            for key in keys:
+                level = _rating_level((rows.get(key) or {}).get("generability"))
+                if level:
+                    return level, f"{name}:{key}"
+        level = _rating_level(shot.get("generability"))
+        return (level, MANIFEST_FILE) if level else ("", "")
+
+    def _rating_block(self, sid: str) -> str:
+        """Why `sid` may not be sent now ("" = it may). RED is never sent (OWNER_POLICY: restaged); a missing rating is
+        not sent unless the run spec says ``allow_unrated``. Read only."""
+        level, source = self.rating(sid)
+        if level == "RED":
+            return f"RESTAGE_REQUIRED:{source}"
+        return "" if level or self.cfg.get("allow_unrated") else "NEEDS_RATING"
+
+    def _rating_gate(self, sid: str) -> bool:
+        """True when `sid` may be sent. A blocked shot is FLAGGED with a stated reason; an unrated shot let through by
+        ``allow_unrated`` is logged once."""
+        why = self._rating_block(sid)
+        if why:
+            self.set_status("video", sid, "FLAGGED", why)
+            return False
+        if not self.rating(sid)[0] and sid not in self._override_logged:
+            self._override_logged.add(sid)
+            self.attention("RATING_OVERRIDE", [sid], "sent with no generability rating (spec allow_unrated)")
+            self._jsonl("rating_override.jsonl", {"at": self.iso(), "run": self.run_id, "shot": sid})
+        return True
+
+    def _review_block(self, ident: str) -> str:
+        """Why the still `ident` may not be sent now ("" = it may). A scene keyframe (``KF_*``) waits for the preprod
+        review: while its last report says ``keyframes_blocked`` it is not sent unless the run spec says
+        ``allow_open_review``. Anchors, turnarounds and plates are not gated. Read only."""
+        if not ident.startswith("KF_") or self.cfg.get("allow_open_review"):
+            return ""
+        why = keyframes_block(self.muse)
+        return f"PREPROD_REVIEW_OPEN: {why}"[:200] if why else ""
+
+    def _review_gate(self, ident: str) -> bool:
+        """True when the still `ident` may be sent. A blocked keyframe is FLAGGED with a stated reason; one let through
+        by ``allow_open_review`` is logged once."""
+        why = self._review_block(ident)
+        if why:
+            self.set_status("stills", ident, "FLAGGED", why)
+            return False
+        if ident.startswith("KF_") and ident not in self._override_logged:
+            open_why = keyframes_block(self.muse)
+            if open_why:
+                self._override_logged.add(ident)
+                self.attention("REVIEW_OVERRIDE", [ident],
+                               f"sent past the preprod review (spec allow_open_review): {open_why}")
+                self._jsonl("review_override.jsonl",
+                            {"at": self.iso(), "run": self.run_id, "still": ident, "why": open_why})
+        return True
+
+    def _resume_recheck(self, cur: Dict[str, Any], rdir: Path) -> bool:
+        """GATE_WP: a resumed round was planned before the crash, so every wave the runner could still send passes its
+        send gate again right before it runs (video: the rating; keyframes: the preprod review). A blocked wave with no
+        trace of ever having started is withdrawn and settled as NOT_RUN (its attempt comes back; the next pick flags
+        the blocked item and repicks its wave mates). If a blocked wave may have started, the run stops: nothing is
+        dispatched and custody stays as found (False)."""
+        st = self.st
+        state: Optional[Dict[str, Any]] = None
+        withdraw: Dict[str, Tuple[str, List[str]]] = {}   # wave id -> (gate that blocks it, blocked ids)
+        unclear: Dict[str, Tuple[str, List[str]]] = {}
+        for w in list(cur["initial"]) + list(st["fed_waves"]):
+            video = w["kind"] == "video"
+            check, gate = ((self._rating_block, self._rating_gate) if video
+                           else (self._review_block, self._review_gate))
+            blocked = [i for i in w["ids"] if check(i)]
+            if not blocked:
+                for ident in w["ids"]:
+                    gate(ident)   # passes: only logs an override of this resumed send
+                continue
+            if state is None:
+                state = _read_json(rdir / "runner_state.json", {}) or {}
+            wid = w["wave_id"]
+            row = (state.get("waves") or {}).get(wid) or {}
+            planned = LR.load_plan({**self.base, "waves": [w], "logs_dir": str(rdir)})["waves"][0]
+            if _never_rerun(row, (state.get("fingerprints") or {}).get(wid), planned):
+                continue
+            started = wid in st["processed"] or _wave_started(rdir, wid, row)
+            (unclear if started else withdraw)[wid] = ("RATING" if video else "REVIEW", blocked)
+        if unclear:
+            ids = sorted({i for _, v in unclear.values() for i in v})
+            rating = any(k == "RATING" for k, _ in unclear.values())
+            what = "is now RED or unrated" if rating else "waits for the preprod review"
+            fix = ("Fix the rating (restage, or allow_unrated if unrated)" if rating
+                   else "Close the preprod review (or allow_open_review)")
+            self.stop("STOP_RATING_RESUME" if rating else "STOP_REVIEW_RESUME",
+                      f"{','.join(ids)} {what} but wave(s) {','.join(unclear)} may already have started; "
+                      f"nothing dispatched. {fix}, then rerun", ids)
+            return False
+        for wid, (kind, ids) in withdraw.items():   # the removal and the settlement are committed by the same save
+            cur["initial"] = [x for x in cur["initial"] if x["wave_id"] != wid]
+            st["fed_waves"] = [x for x in st["fed_waves"] if x["wave_id"] != wid]
+            self.attention(f"{kind}_WITHDRAWN", ids, f"wave {wid} not sent: its send gate changed after it was planned")
+            self.process_wave(wid, {"state": "NOT_RUN", "reason": f"{kind}_BLOCKED"}, False)
+        if withdraw:
+            self._write_plan(cur)
+        return True
 
     def design_target(self, ident: str) -> Optional[Path]:
         try:
@@ -826,6 +979,7 @@ class Ctx:
             if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts:
                 self.set_status("stills", i, "CAPPED", "KF_CHECK_UNRESOLVED")
         s = [i for i, it in self.stills.items() if it["status"] == "PENDING" and not it["pending"] and i not in held]
+        s = [i for i in s if self._review_gate(i)]   # GATE_WP: scene keyframes wait for the preprod review
         sdeps = self._still_deps()   # item 5d: a view waits for its character's anchor / its ref still to PASS
         if sdeps:
             ready = []
@@ -843,6 +997,8 @@ class Ctx:
                 continue
             if it.get("done_no_ev"):
                 self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
+                continue
+            if not self._rating_gate(sid):   # GATE_WP (M3): RED / unrated never reaches a send
                 continue
             need = self.cfg["needs"].get(sid, [])
             bad = [n for n in need if self.stills[n]["status"] in ("FLAGGED", "CAPPED")]
@@ -1020,7 +1176,10 @@ class Ctx:
     def _variant_ok(self, sid: str) -> bool:
         gen = self.manifest_shot(sid).get("generability")
         level = str((gen.get("level") if isinstance(gen, Mapping) else gen) or "").upper()
-        return level in ("RED", "AMBER") or bool(self.video[sid]["rejected"])
+        req_takes = 1
+        if isinstance(gen, Mapping) and isinstance(gen.get("takes"), int) and not isinstance(gen.get("takes"), bool):
+            req_takes = gen["takes"]
+        return level in ("RED", "AMBER") or req_takes >= 2 or bool(self.video[sid]["rejected"])
 
     def _variants_today(self, attempts: Sequence[Mapping[str, Any]]) -> int:
         today = datetime.fromtimestamp(self.now(), tz=timezone.utc).strftime("%Y-%m-%d")
@@ -1654,6 +1813,12 @@ class Ctx:
                 row = (rs.get("waves") or {}).get(w)
                 if row and row.get("state") in ("DONE", "FAILED") and w not in st["processed"]:
                     self.on_row(w, row)
+        if not self._resume_recheck(cur, plan_path.parent):
+            return
+        if not (cur["initial"] or st["fed_waves"]):   # every wave was withdrawn (an empty plan is not runnable)
+            self.after_round(cur, {"waves": {}}, 0)
+            return
+        if self.cfg["streaming"]:
             out = (self.run_round(plan_path, feed=self.feed, pull=self.on_pull) if self.pull_mode
                    else self.run_round(plan_path, feed=self.feed))
         else:
@@ -1712,8 +1877,21 @@ class Ctx:
         A round in flight at resume was started by the earlier run and is not counted again."""
         return self.st["round"] - int(getattr(self, "_round_start", 0))   # not run(): every round counts (as before)
 
+    def pause_if_safe(self) -> bool:
+        path = self.D / "autopilot_pause.json"
+        request = _read_json(path)
+        if not isinstance(request, dict) or self.st["current"] or self.st["held"] or self._inflight():
+            return False
+        if any(not self.custody_clear(jd, info)[0] for jd, info in self.st["jobs"].items()):
+            return False
+        self.stop("STOP_PAUSED", f"pause requested: {request.get('why') or 'operator request'}")
+        path.unlink(missing_ok=True)
+        return True
+
     def run(self) -> None:
         st, cfg = self.st, self.cfg
+        if st["stop"] == "STOP_PAUSED":
+            st["stop_reason"] = ""
         st["stop"] = ""
         self._round_start = st["round"] + (1 if st["current"] else 0)
         why = _runtime_mismatch(self.py)
@@ -1727,6 +1905,8 @@ class Ctx:
                 if st["stop"]:
                     return
                 continue
+            if self.pause_if_safe():
+                return
             if not bind_checked:
                 # after any in-flight round of a resume is re-intaken, before the first new wave is planned
                 bind_checked = True
@@ -1740,6 +1920,8 @@ class Ctx:
             self._reeval_restage()
             self.reconcile_held()
             if st["stop"]:
+                return
+            if self.pause_if_safe():
                 return
             gate = self._disk_gate()
             if gate == "stop":
@@ -1849,14 +2031,21 @@ def _lock_info(lock: Path) -> Dict[str, Any]:
         return {}
 
 
-def _take_lock(lock: Path, body: Mapping[str, Any]) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
+def _take_lock(lock: Path, body: Mapping[str, Any], *, probe: bool = False
+               ) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
     """Take the OS lock on ``autopilot.lock`` for the autopilot and for a stopped-run editor alike: (fd, None) when
     taken, else (None, AUTOPILOT_RUNNING refusal). The fd is held for the writer's whole life and released by
     ``_drop_lock``; the OS frees it when the process dies, so no stale lock exists and the file is never deleted
     (Codex AP1 fixes-6 H2: the pid/age/snapshot judgement had a check-then-unlink race). Windows: ``msvcrt.locking``
     on byte 0; posix: ``flock``. The pid/run note written after byte 0 is information only."""
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)   # no CRLF on nt
+    if not probe:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(lock), os.O_RDWR | (0 if probe else os.O_CREAT) | getattr(os, "O_BINARY", 0), 0o644)
+    except FileNotFoundError:
+        if probe:
+            return None, None
+        raise
     try:
         if os.name == "nt":
             import msvcrt
@@ -1875,6 +2064,8 @@ def _take_lock(lock: Path, body: Mapping[str, Any]) -> Tuple[Optional[int], Opti
         _unlock(fd)
         os.close(fd)
         return None, legacy
+    if probe:
+        return fd, None
     try:   # the note is information only: a failed write leaves the lock held and valid
         data = b"\n" + json.dumps(dict(body)).encode("utf-8")
         os.lseek(fd, 0, os.SEEK_SET)
@@ -1949,6 +2140,31 @@ def _drop_lock(fd: Optional[int]) -> None:
         os.close(fd)
 
 
+def request_pause(spec_path: Any, why: str = "", *, clock: Callable[[], float] = time.time
+                  ) -> Tuple[Dict[str, Any], int]:
+    """Request a stop between rounds; probing an idle run never creates or updates files."""
+    try:
+        raw = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+        cfg, error = _parse_spec(raw)
+        if error:
+            return {"ok": False, "code": "USAGE", "reason": error}, 2
+        root = Path(raw["film_root"]) / "_autopilot"
+        fd, running = _take_lock(root / "autopilot.lock", {}, probe=True)
+        if fd is not None:
+            try:
+                _unlock(fd)
+            finally:
+                os.close(fd)
+        rid = (running or {}).get("run_id")
+        if not rid or (cfg["run_id"] and cfg["run_id"] != rid):
+            return {"ok": True, "code": "NOT_RUNNING"}, 0
+        path = root / rid / "autopilot_pause.json"
+        _write_json(path, {"time": float(clock()), "why": str(why)})
+        return {"ok": True, "code": "PAUSE_REQUESTED", "run_id": rid, "pause_path": str(path)}, 0
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return {"ok": False, "code": "USAGE", "reason": f"{type(exc).__name__}: {exc}"}, 2
+
+
 def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[..., Any], *,
                   pid_alive: Optional[Callable[[int], bool]], clock: Callable[[], float]) -> Tuple[Dict[str, Any], int]:
     """Run ``edit(st, raw, cfg, D, wanted)`` on the state of a stopped run under the autopilot lock (requeue / approve).
@@ -2019,6 +2235,28 @@ def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool]) -> bool:
             continue
         owner = doc.get("owner_pid")
         if not isinstance(owner, int) or isinstance(owner, bool) or alive(owner):
+            return True
+    return False
+
+
+def _never_rerun(row: Mapping[str, Any], fingerprint: Any, planned: Any) -> bool:
+    """The runner restores this planned wave from the previous run's row instead of sending it (``LaneRunner._resume``)."""
+    if not fingerprint or fingerprint != LR.wave_fingerprint(planned):
+        return False
+    return row.get("state") in ("DONE", "QC_PENDING") or (row.get("state") == "FAILED" and row.get("qc_unverified") is True)
+
+
+def _wave_started(rdir: Path, wid: str, row: Mapping[str, Any]) -> bool:
+    """Anything in the round dir that says the runner may have started ``wid``: a row past pending, an attempt or a job,
+    a step file, or a custody journal that names it (or cannot be read: fail closed)."""
+    if row.get("state") not in (None, "", "PENDING", "NOT_RUN", "SKIPPED") or row.get("job_dir") or row.get("attempts"):
+        return True
+    if any(rdir.glob(f"{wid}-*")):
+        return True
+    for f in rdir.glob(LR.CUSTODY_GLOB):
+        doc = _read_json(f, None)
+        entries = doc.get("entries") if isinstance(doc, dict) else None
+        if not isinstance(entries, list) or any(not isinstance(e, dict) or e.get("wave_id") == wid for e in entries):
             return True
     return False
 
@@ -2273,19 +2511,20 @@ def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dic
     root = film_root / "_autopilot"
     lock = root / "autopilot.lock"
     root.mkdir(parents=True, exist_ok=True)
+    started_at = float(clock())
     lock_fd, refused = _take_lock(lock, {"pid": os.getpid(), "run_id": rid,
                                                  "started_at": datetime.now(timezone.utc).isoformat()})
     if refused is not None:
         return refused, 3
     try:
         return _run(cfg, base, raw, rid, root / rid, run_round, muse_cmd or _default_cmd, lane_cmd or _default_cmd,
-                    sleep, clock, free_bytes, custody_check, probe_age, reprobe, job_children)
+                    sleep, clock, free_bytes, custody_check, probe_age, reprobe, job_children, started_at)
     finally:
         _drop_lock(lock_fd)
 
 
 def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, free_bytes, custody_check, probe_age,
-         reprobe, job_children) -> Tuple[Dict[str, Any], int]:
+         reprobe, job_children, started_at) -> Tuple[Dict[str, Any], int]:
     D = Path(D)
     D.mkdir(parents=True, exist_ok=True)
     st = _read_json(D / "autopilot_state.json", None)
@@ -2324,6 +2563,11 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
               job_children=job_children,
               free_check=None if os.environ.get("AFP_AUTOPILOT_NO_PROBE_CHECK") else _default_free_check(cfg["broker_db"]))
     ctx.save()
+    pause_path = D / "autopilot_pause.json"
+    request = _read_json(pause_path)
+    if isinstance(request, dict) and float(request.get("time", 0)) < started_at:
+        pause_path.unlink(missing_ok=True)
+        ctx.attention("STALE_PAUSE_CLEARED", [], f"pause request predates this start: {request.get('why') or ''}")
     if predates:   # F2a: never resume it (a refunded DONE wave could be resent); a person decides
         ctx.stop("STATE_PREDATES_F2", "autopilot_state.json was written before the done_no_ev marker; "
                  "check every processed video wave for a DONE row without job evidence, then move the state aside")

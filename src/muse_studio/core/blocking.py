@@ -282,9 +282,17 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
         plate = "master"
 
     warnings: List[str] = []
+    fallback_plate: Optional[str] = None
     if str(beat.get("camera_side") or "").lower() == "reverse":
-        # v1 does not cross the line: the axis gates lock gaze to the bible (preprod_axis / film_qc_engine)
-        warnings.append("BLOCKING_REVERSE_UNSUPPORTED")
+        if plate.startswith("side_") and t in ("tight", "medium", "ots"):
+            # v2: a reverse single draws on the location's reverse plate (the set behind the master camera) so its
+            # background is the other half of the room. Screen direction does not change: the subject keeps the bible
+            # gaze (axis gates unchanged), only the background turns. A missing / mirrored reverse plate falls back
+            # to this side crop at keyframe time (plate_gate.blocking_plate, BLOCKING_REVERSE_PLATE_MISSING).
+            plate, fallback_plate = "reverse", plate
+        else:
+            # a reverse wide / two-shot would flip every mark: not drawn, the master stays
+            warnings.append("BLOCKING_REVERSE_UNSUPPORTED")
     off = [c for c in present if c not in in_frame]
     cast_clause: Optional[str] = None
     moves = dict(state.get("moves") or {})
@@ -311,7 +319,7 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
                        "walks into frame.")
     # tight / ots / insert / nobody else present: the legacy clause stands (solo lock only where it is true)
 
-    return {
+    out = {
         "version": 1,
         "scene": state.get("scene"),
         "tier": t,
@@ -325,12 +333,113 @@ def shot_blocking(state: Mapping[str, Any], beat: Mapping[str, Any], *, framing:
         "cast_clause": cast_clause,
         "warnings": warnings,
     }
+    if fallback_plate:
+        out["fallback_plate"] = fallback_plate
+    return out
 
 
 def fingerprint(block: Mapping[str, Any]) -> str:
     """kf_key part: a still drawn under one blocking never serves another."""
     core = {k: block.get(k) for k in ("tier", "in_frame", "marks", "plate")}
     return "bk_" + hashlib.sha256(json.dumps(core, sort_keys=True).encode("utf-8")).hexdigest()[:8]
+
+
+# ------------------------------------------------------------------------------------------- rendered size drift
+# Size ladder EWS..ECU and the face-height share (largest face box height / frame height) a rendered still shows at
+# each rung. Calibrated on farmer25 + farmer25_ap1 kf_check.json (102 KFs with faces): medians WS .091, TWO .148,
+# MS .175, OTS .204, MCU .211, CU .404, ECU .43. One step = one rung, read on a log scale between the centres.
+SIZE_LADDER = ("EWS", "WS", "MWS", "MS", "MCU", "CU", "ECU")
+SIZE_HR_CENTRES = (0.03, 0.06, 0.095, 0.15, 0.22, 0.33, 0.50)
+SIZE_DRIFT_STEPS = 1.0
+_BARE_STEP = {"TWO": 3.0, "OTS": 3.5}   # a bare / medium two-shot frames at MS; an OTS sits between MS and MCU
+
+
+def planned_step(framing: Any) -> Optional[float]:
+    """Ladder rung of a planned framing (two-shot / OTS read through their size qualifier); None = not judged
+    (insert, unknown)."""
+    sc = size_class(framing)
+    if sc in SIZE_LADDER:
+        return float(SIZE_LADDER.index(sc))
+    if sc not in _BARE_STEP:
+        return None
+    q = re.sub(r"over[\s-]the[\s-]shoulder|\bots\b|two[\s-]shot|\bgroup\b", " ", str(framing or "").lower())
+    qs = size_class(q)
+    if qs == "CU" and not re.search(r"close[\s-]?up|\bcu\b", q):
+        qs = "MCU"   # a bare "close" two-shot: faces at MCU size
+    return float(SIZE_LADDER.index(qs)) if qs in SIZE_LADDER and qs != "MS" else _BARE_STEP[sc]
+
+
+def measured_step(hr: float) -> float:
+    """Continuous ladder position of a face-height share (log interpolation, extrapolated past both ends)."""
+    import math
+
+    lc = [math.log(c) for c in SIZE_HR_CENTRES]
+    x = math.log(max(float(hr), 1e-3))
+    if x <= lc[1]:
+        return (x - lc[0]) / (lc[1] - lc[0])
+    for i in range(1, len(lc) - 1):
+        if x <= lc[i + 1]:
+            return i + (x - lc[i]) / (lc[i + 1] - lc[i])
+    n = len(lc) - 1
+    return n + (x - lc[n]) / (lc[n] - lc[n - 1])
+
+
+def size_drift(framing: Any, faces: Sequence[Mapping[str, Any]], *, steps: float = SIZE_DRIFT_STEPS
+               ) -> Optional[Dict[str, Any]]:
+    """``BLOCKING_SIZE_DRIFT`` row when the rendered framing (largest detected face) is ``steps`` or more rungs away
+    from the planned size, else None. No faces, an insert or an unknown framing is not judged. Warn only."""
+    p = planned_step(framing)
+    hrs = [float(f["hr"]) for f in faces or [] if isinstance(f, Mapping) and f.get("hr")]
+    if p is None or not hrs:
+        return None
+    hr = max(hrs)
+    m = measured_step(hr)
+    d = m - p
+    if abs(d) < steps:
+        return None
+    rung = SIZE_LADDER[min(len(SIZE_LADDER) - 1, max(0, int(round(m))))]
+    return {"code": "BLOCKING_SIZE_DRIFT", "planned": str(framing or ""), "planned_class": size_class(framing),
+            "measured_class": rung, "face_hr": round(hr, 3), "steps": round(d, 2),
+            "direction": "tighter" if d > 0 else "wider"}
+
+
+def _manifest_shots(project: Path) -> Dict[str, Dict[str, Any]]:
+    p = project / "shots_manifest.json"
+    if not p.is_file():
+        return {}
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    shots = raw.get("shots", []) if isinstance(raw, Mapping) else raw
+    return {str(s.get("shot_id")): s for s in shots or [] if isinstance(s, Mapping) and s.get("shot_id")}
+
+
+def drift_report(project: Path, film: Path, *, bible: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Rendered-vs-planned size of every keyframe kf_check measured (``<film>/takes/jobs/*/kf_check.json``, latest
+    check per shot). Flag OFF = no rows. Read-only."""
+    if bible is None:
+        bp = project / "story_bible.json"
+        bible = json.loads(bp.read_text(encoding="utf-8")) if bp.is_file() else {}
+    if not enabled(bible):
+        return {"flag": FLAG, "enabled": False, "checked": 0, "warnings": []}
+    shots = _manifest_shots(project)
+    latest: Dict[str, tuple] = {}
+    for f in sorted((film / "takes" / "jobs").glob("*/kf_check.json")):
+        try:
+            doc = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        at = str(doc.get("checked_at") or "")
+        for r in doc.get("results") or []:
+            sid = str(r.get("shot_id") or "")
+            sid = sid[3:] if sid.startswith("KF_") and sid[3:] in shots else sid
+            if sid in shots and (sid not in latest or at >= latest[sid][0]):
+                latest[sid] = (at, r)
+    rows = []
+    for sid in sorted(latest):
+        r = latest[sid][1]
+        w = size_drift(shots[sid].get("framing"), r.get("faces") or [])
+        if w:
+            rows.append({"shot_id": sid, "path": r.get("path"), **w})
+    return {"flag": FLAG, "enabled": True, "checked": len(latest), "warnings": rows}
 
 
 def positions(block: Mapping[str, Any]) -> Dict[str, str]:
@@ -392,12 +501,19 @@ def report(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) -> Dict
 
 
 def _main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="blocking_v1 report / lint (read-only)")
-    ap.add_argument("cmd", choices=["lint", "report"])
+    ap = argparse.ArgumentParser(description="blocking_v1 report / lint / drift (read-only)")
+    ap.add_argument("cmd", choices=["lint", "report", "drift"])
     ap.add_argument("project")
     ap.add_argument("--beats", default=None, help="beats file (default beats.directed.json if present, else beats.json)")
+    ap.add_argument("--film", default=None, help="drift: film folder holding takes/jobs/*/kf_check.json")
     a = ap.parse_args(argv)
     proj = Path(a.project)
+    if a.cmd == "drift":
+        if not a.film:
+            ap.error("drift needs --film")
+        json.dump(drift_report(proj, Path(a.film)), sys.stdout, indent=1, ensure_ascii=False)
+        print()
+        return 0
     bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
     bp = Path(a.beats) if a.beats else (proj / "beats.json")
     raw = json.loads(bp.read_text(encoding="utf-8"))

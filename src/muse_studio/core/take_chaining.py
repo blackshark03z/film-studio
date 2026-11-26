@@ -312,8 +312,14 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
     scene_no = 0
     persist: Dict[str, Dict[str, Any]] = {}
     held: Dict[str, List[str]] = {}
+    # causal_state_v1 (default OFF): a shot starts in its state_in; what its own action causes (an action-derived
+    # wet/dirty/injury fact, a later ledger beat window) is the END state and reaches the next shot, not this one.
+    _rules = bible.get("world_rules")
+    causal = isinstance(_rules, dict) and _rules.get("causal_state_v1") is True
+    scene_props: set = set()
 
     for shot in _order_sorted(list(shots)):
+        shot_causal = causal and isinstance(shot.get("state_in"), dict)
         sid = str(shot.get("shot_id"))
         chapter_id = str(shot.get("chapter_id") or "")
         location = str(shot.get("location") or "")
@@ -336,6 +342,7 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
         if new_scene:
             scene_no += 1
             held = {}
+            scene_props = set()
         inherit = None if (new_scene or prev_state is None) else prev_state
 
         loc = locs.get(location) or {}
@@ -363,21 +370,28 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
         # --- per-character facts
         in_shot = _characters(shot)
         derived: Dict[str, Dict[str, str]] = {}
+        deferred: Dict[str, Dict[str, str]] = {}  # causal: facts the shot's action causes (end state)
         # quoted speech is a line, never a fact, wherever the clause split puts it (`Andre whispers, "I am soaked."`)
-        text = _unspoken(f"{_txt(shot.get('opening_state'))}. {_txt(shot.get('action_summary'))}")
-        for clause in _CLAUSE_SPLIT.split(text):
-            if not clause.strip() or _SPEECH_RX.search(clause):
-                continue
-            for kind, rx in _FACT_RX.items():
-                m = next((x for x in rx.finditer(clause) if kind == "dirty" or not _tear_next_to(clause, x)), None)
-                if not m:
+        sources = ([(_txt(shot.get("opening_state")), derived), (_txt(shot.get("action_summary")), deferred)]
+                   if shot_causal else
+                   [(f"{_txt(shot.get('opening_state'))}. {_txt(shot.get('action_summary'))}", derived)])
+        for src_text, sink in sources:
+            for clause in _CLAUSE_SPLIT.split(_unspoken(src_text)):
+                if not clause.strip() or _SPEECH_RX.search(clause):
                     continue
-                who = _bearer(clause, m.start(), name_res, in_shot)
-                if who and kind not in derived.setdefault(who, {}):
-                    derived[who][kind] = _trim_clause(clause, m)
+                for kind, rx in _FACT_RX.items():
+                    m = next((x for x in rx.finditer(clause) if kind == "dirty" or not _tear_next_to(clause, x)), None)
+                    if not m:
+                        continue
+                    who = _bearer(clause, m.start(), name_res, in_shot)
+                    # causal: the action's fact is the end state, so an opening fact of the same kind does not block it
+                    if who and kind not in sink.setdefault(who, {}) and (
+                            sink is deferred or kind not in derived.get(who, {})):
+                        sink[who][kind] = _trim_clause(clause, m)
 
         # --- held props (ledger windows: a beat window may change them, a chapter window only on a scene's first shot)
         beat_ref = _txt(beat.get("prop_source_beat_id")) or (str(shot["beat_id"]) if shot.get("beat_id") else None)
+        later_holds: List[Tuple[str, Optional[str]]] = []  # causal: ledger beat windows = end of this shot
         for prop in props:
             text, kind = _prop_state(prop, chapter_id, beat_ref)
             if kind is None or (kind == "chapter" and not new_scene):
@@ -385,10 +399,18 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
             pname = _txt(prop.get("name")) or _txt(prop.get("id"))
             if not pname:
                 continue
+            who = _holder(text or "", chars, name_res)
+            # causal: a beat window is the end state, except the first sighting of a prop whose start the resolver
+            # knows (it is in state_in); a prop absent from state_in starts unknown, so its window waits too
+            if shot_causal and kind == "beat" and (
+                    pname in scene_props or _txt(prop.get("id")) not in shot["state_in"]):
+                later_holds.append((pname, who))
+                scene_props.add(pname)  # tracked from here on: its later windows are end states too
+                continue
+            scene_props.add(pname)
             for lst in held.values():
                 while pname in lst:
                     lst.remove(pname)
-            who = _holder(text or "", chars, name_res)
             if who:
                 held.setdefault(who, []).append(pname)
 
@@ -426,6 +448,19 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
                 pos = positions(shot["blocking"]).get(cid)
                 if pos:
                     out_chars[cid]["position"] = pos
+
+        if shot_causal:  # the end state of this shot is the start of the next one
+            for cid, facts in deferred.items():
+                p = persist.get(cid)
+                if p is not None:
+                    for kind, val in facts.items():
+                        p[kind] = val
+            for pname, who in later_holds:
+                for lst in held.values():
+                    while pname in lst:
+                        lst.remove(pname)
+                if who:
+                    held.setdefault(who, []).append(pname)
 
         state = {
             "version": VERSION, "derivation": DERIVATION, "scene_key": [chapter_id, location, scene_no],
