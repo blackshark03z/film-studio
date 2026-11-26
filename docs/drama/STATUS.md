@@ -259,6 +259,11 @@
   Causal state WP (#5 state_in, M4 post camera, #2 climax, M3 rating into manifest; owns screenplay_compiler).
 - 2026-11-26 Owner turn: all 4 WPs STARTED: Sound & Delivery local_564a2be6, Dialogue & review QC local_2549bfe8,
   Gates local_fe4569a9, Causal state local_5403bfe1 (own worktrees; cli.py shared: Sound=deliver, Gates=assemble).
+- 2026-11-26 Owner turn ("tiep tuc dieu phoi"): Blocking v2 WP STARTED local_a3828317 (own worktree; size-drift warn,
+  director_pass two-shot bridge, reverse plate, 3-char ref cap, KF side-crop calibration, retire_predated_stills tool;
+  stays off Causal/Sound/QC/Gates files). Farmer sample v2 (projects/farmer25_s2) given to the idle AP1 session
+  local_69e954fb (app cap = 5 working sessions): Phase A authoring + dry plan now (AP1 hand steps done up front);
+  Phase B real run only on coordinator "run" after the 5 WP branches merge; target fewer than AP1's 43 hand steps.
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
