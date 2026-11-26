@@ -1712,8 +1712,21 @@ class Ctx:
         A round in flight at resume was started by the earlier run and is not counted again."""
         return self.st["round"] - int(getattr(self, "_round_start", 0))   # not run(): every round counts (as before)
 
+    def pause_if_safe(self) -> bool:
+        path = self.D / "autopilot_pause.json"
+        request = _read_json(path)
+        if not isinstance(request, dict) or self.st["current"] or self.st["held"] or self._inflight():
+            return False
+        if any(not self.custody_clear(jd, info)[0] for jd, info in self.st["jobs"].items()):
+            return False
+        self.stop("STOP_PAUSED", f"pause requested: {request.get('why') or 'operator request'}")
+        path.unlink(missing_ok=True)
+        return True
+
     def run(self) -> None:
         st, cfg = self.st, self.cfg
+        if st["stop"] == "STOP_PAUSED":
+            st["stop_reason"] = ""
         st["stop"] = ""
         self._round_start = st["round"] + (1 if st["current"] else 0)
         why = _runtime_mismatch(self.py)
@@ -1727,6 +1740,8 @@ class Ctx:
                 if st["stop"]:
                     return
                 continue
+            if self.pause_if_safe():
+                return
             if not bind_checked:
                 # after any in-flight round of a resume is re-intaken, before the first new wave is planned
                 bind_checked = True
@@ -1740,6 +1755,8 @@ class Ctx:
             self._reeval_restage()
             self.reconcile_held()
             if st["stop"]:
+                return
+            if self.pause_if_safe():
                 return
             gate = self._disk_gate()
             if gate == "stop":
@@ -1849,14 +1866,21 @@ def _lock_info(lock: Path) -> Dict[str, Any]:
         return {}
 
 
-def _take_lock(lock: Path, body: Mapping[str, Any]) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
+def _take_lock(lock: Path, body: Mapping[str, Any], *, probe: bool = False
+               ) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
     """Take the OS lock on ``autopilot.lock`` for the autopilot and for a stopped-run editor alike: (fd, None) when
     taken, else (None, AUTOPILOT_RUNNING refusal). The fd is held for the writer's whole life and released by
     ``_drop_lock``; the OS frees it when the process dies, so no stale lock exists and the file is never deleted
     (Codex AP1 fixes-6 H2: the pid/age/snapshot judgement had a check-then-unlink race). Windows: ``msvcrt.locking``
     on byte 0; posix: ``flock``. The pid/run note written after byte 0 is information only."""
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)   # no CRLF on nt
+    if not probe:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(lock), os.O_RDWR | (0 if probe else os.O_CREAT) | getattr(os, "O_BINARY", 0), 0o644)
+    except FileNotFoundError:
+        if probe:
+            return None, None
+        raise
     try:
         if os.name == "nt":
             import msvcrt
@@ -1875,6 +1899,8 @@ def _take_lock(lock: Path, body: Mapping[str, Any]) -> Tuple[Optional[int], Opti
         _unlock(fd)
         os.close(fd)
         return None, legacy
+    if probe:
+        return fd, None
     try:   # the note is information only: a failed write leaves the lock held and valid
         data = b"\n" + json.dumps(dict(body)).encode("utf-8")
         os.lseek(fd, 0, os.SEEK_SET)
@@ -1947,6 +1973,31 @@ def _drop_lock(fd: Optional[int]) -> None:
         _unlock(fd)
     finally:
         os.close(fd)
+
+
+def request_pause(spec_path: Any, why: str = "", *, clock: Callable[[], float] = time.time
+                  ) -> Tuple[Dict[str, Any], int]:
+    """Request a stop between rounds; probing an idle run never creates or updates files."""
+    try:
+        raw = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+        cfg, error = _parse_spec(raw)
+        if error:
+            return {"ok": False, "code": "USAGE", "reason": error}, 2
+        root = Path(raw["film_root"]) / "_autopilot"
+        fd, running = _take_lock(root / "autopilot.lock", {}, probe=True)
+        if fd is not None:
+            try:
+                _unlock(fd)
+            finally:
+                os.close(fd)
+        rid = (running or {}).get("run_id")
+        if not rid or (cfg["run_id"] and cfg["run_id"] != rid):
+            return {"ok": True, "code": "NOT_RUNNING"}, 0
+        path = root / rid / "autopilot_pause.json"
+        _write_json(path, {"time": float(clock()), "why": str(why)})
+        return {"ok": True, "code": "PAUSE_REQUESTED", "run_id": rid, "pause_path": str(path)}, 0
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return {"ok": False, "code": "USAGE", "reason": f"{type(exc).__name__}: {exc}"}, 2
 
 
 def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[..., Any], *,
@@ -2273,19 +2324,20 @@ def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dic
     root = film_root / "_autopilot"
     lock = root / "autopilot.lock"
     root.mkdir(parents=True, exist_ok=True)
+    started_at = float(clock())
     lock_fd, refused = _take_lock(lock, {"pid": os.getpid(), "run_id": rid,
                                                  "started_at": datetime.now(timezone.utc).isoformat()})
     if refused is not None:
         return refused, 3
     try:
         return _run(cfg, base, raw, rid, root / rid, run_round, muse_cmd or _default_cmd, lane_cmd or _default_cmd,
-                    sleep, clock, free_bytes, custody_check, probe_age, reprobe, job_children)
+                    sleep, clock, free_bytes, custody_check, probe_age, reprobe, job_children, started_at)
     finally:
         _drop_lock(lock_fd)
 
 
 def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, free_bytes, custody_check, probe_age,
-         reprobe, job_children) -> Tuple[Dict[str, Any], int]:
+         reprobe, job_children, started_at) -> Tuple[Dict[str, Any], int]:
     D = Path(D)
     D.mkdir(parents=True, exist_ok=True)
     st = _read_json(D / "autopilot_state.json", None)
@@ -2324,6 +2376,11 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
               job_children=job_children,
               free_check=None if os.environ.get("AFP_AUTOPILOT_NO_PROBE_CHECK") else _default_free_check(cfg["broker_db"]))
     ctx.save()
+    pause_path = D / "autopilot_pause.json"
+    request = _read_json(pause_path)
+    if isinstance(request, dict) and float(request.get("time", 0)) < started_at:
+        pause_path.unlink(missing_ok=True)
+        ctx.attention("STALE_PAUSE_CLEARED", [], f"pause request predates this start: {request.get('why') or ''}")
     if predates:   # F2a: never resume it (a refunded DONE wave could be resent); a person decides
         ctx.stop("STATE_PREDATES_F2", "autopilot_state.json was written before the done_no_ev marker; "
                  "check every processed video wave for a DONE row without job evidence, then move the state aside")

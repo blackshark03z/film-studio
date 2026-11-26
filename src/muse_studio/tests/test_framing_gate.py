@@ -91,6 +91,28 @@ def test_lead_is_the_bible_role_lead():
     assert fg._lead_of(BEATS, BIBLE)[0] == LEAD
 
 
+@pytest.mark.parametrize("text,present,blocked", [
+    ("Andre faces the lens; Jaylen seen from behind.", (LEAD, "CHAR_JAYLEN"), False),
+    ("Andre watches Jaylen seen from behind.", (LEAD, "CHAR_JAYLEN"), False),
+    ("Jaylen seen from behind while Andre faces the lens.", (LEAD, "CHAR_JAYLEN"), False),
+    ("Jaylen faces Andre, with his back to the camera.", (LEAD, "CHAR_JAYLEN"), False),
+    ("Andre faces the lens, Jaylen stands with his back to the camera.", (LEAD, "CHAR_JAYLEN"), False),
+    ("Jaylen faces the lens; Andre seen from behind.", (LEAD, "CHAR_JAYLEN"), True),
+    ("Andre, with his back to the camera, watches Jaylen.", (LEAD, "CHAR_JAYLEN"), True),
+    ("Seen from behind, Andre faces the fence while Jaylen faces the lens.", (LEAD, "CHAR_JAYLEN"), True),
+    ("Andre stands with his back to the camera.", (LEAD,), True),
+    ("Seen from behind, standing by the fence.", (LEAD,), True),
+    ("Seen from behind, standing by the fence.", (LEAD, "CHAR_JAYLEN"), False),
+])
+def test_back_to_camera_is_attributed_to_its_subject(text, present, blocked):
+    bible = {**BIBLE, "characters": [*BIBLE["characters"], {"id": "CHAR_JAYLEN", "name": "Jaylen"}]}
+    beat = _beat("BACK", present=present, opening_state=text, lead_face_required=True)
+    a = fg.assess(beat, LEAD, bible["characters"])
+    assert (fg.C_BACK in a["classes"]) is blocked, a
+    findings, _ = fg.check([beat], bible, strict=True)
+    assert any(f["severity"] == "HARD" and fg.C_BACK in f["classes"] for f in findings) is blocked
+
+
 def test_restage_is_camera_only_and_never_changes_the_shot_size():
     b09 = _a("B09")["patch"]
     assert set(b09) == {"camera_angle"} and fg.FACE_READABLE in b09["camera_angle"] and "Andre" in b09["camera_angle"]
