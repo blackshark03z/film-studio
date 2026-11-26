@@ -348,4 +348,5 @@ def test_v50_turnarounds_and_cinematic_cutaways(tmp_path, monkeypatch):
     assert staged["total_beats"] == 12
     assert ScriptIngestor.inject_cinematic_cutaways(bible, staged["beats"]) == staged["beats"]
     assert autoprod.main(autoprod_args) == 0
-    assert json.loads((resumed_project / "shots_manifest.json").read_text(encoding="utf-8"))["total_shots"] == 12
+    directed = json.loads((resumed_project / "beats.directed.json").read_text(encoding="utf-8"))["beats"]
+    assert json.loads((resumed_project / "shots_manifest.json").read_text(encoding="utf-8"))["total_shots"] == len(directed) == 13

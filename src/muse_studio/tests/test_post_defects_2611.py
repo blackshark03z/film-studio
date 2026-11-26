@@ -757,3 +757,60 @@ def test_loudness_target_override_end_to_end_with_deliver(tmp_path: Path):
     tr_lufs = MasterAssembler.measure_ebur128(out.parent / "DELIVERY_KIT" / "trailer_1080p.mp4")
     assert abs(tr_lufs["integrated_lufs"] + 14.0) <= 1.5 and tr_lufs["true_peak_dbfs"] <= -1.0, tr_lufs
 
+
+def test_compiled_beat_transition_out_fade_renders_on_short_shot(tmp_path: Path):
+    from muse_studio.core import story_fact_audit
+    from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+
+    bible = {
+        "project_title": "short_fade_compile",
+        "film_title": FILM_TITLE,
+        "world_rules": {"audio_policy": "no music"},
+        "characters": [{
+            "id": "CHAR_A", "name": "Andre", "role": "Lead", "axis_gaze": "looking screen-left",
+            "anchor_image": "CHAR_A.png",
+            "look_verbatim": "A 42-year-old farmer in a faded flannel shirt and jeans.",
+        }],
+        "locations": [{
+            "id": "LOC_YARD", "name": "Farm Yard",
+            "look_verbatim": "Gravel farmyard before a weathered porch at dusk.",
+        }],
+    }
+    beats = [
+        {
+            "beat_id": "B01",
+            "chapter_id": "CH01",
+            "location": "LOC_YARD",
+            "characters_present": ["CHAR_A"],
+            "action_summary": "Andre stands still in the yard.",
+            "opening_state": "Medium shot of Andre standing still in the yard.",
+            "framing": "Medium shot",
+            "narration": "30 days, pay $24,800 or public auction after 9 years.",
+            "scene_card_overlay": "FINAL NOTICE — $24,800 DUE IN 30 DAYS OR PUBLIC AUCTION",
+            "story_fact_waivers": {"9 years": "incidental backstory age"},
+            "transition_in": "fade",
+            "transition_out": "fade",
+        }
+    ]
+    (tmp_path / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    (tmp_path / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    _, _, manifest = ScreenplayCompiler.compile_project_dir(tmp_path)
+    shot = manifest["shots"][0]
+    assert shot.get("transition_out") == "fade"
+    assert shot.get("scene_card_overlay") == "FINAL NOTICE — $24,800 DUE IN 30 DAYS OR PUBLIC AUCTION"
+    assert shot.get("story_fact_waivers") == {"9 years": "incidental backstory age"}
+    audit_rep = story_fact_audit.audit(manifest["shots"], bible["characters"])
+    assert audit_rep["missing_high"] == 0, audit_rep
+
+    clip = _solid_clip(tmp_path / f"{shot['shot_id']}.mp4", (200, 200, 200), duration_s=0.75)
+    out = tmp_path / "MASTER_OUTPUT" / "final_master_1080p.mp4"
+    rep = MasterAssembler.assemble_project(
+        manifest, {shot["shot_id"]: clip}, out, story_bible=bible,
+        with_titles=False, export_stems=False, build_promo_kit=False, enable_film_grain=False,
+    )
+    assert rep["shot_timeline"][0]["shot_id"] == shot["shot_id"]
+    mid = _luma(_frame_rgb(out, 0.37))
+    tail = _luma(_frame_rgb(out, 0.69))
+    assert mid > 80 and tail < 35 and mid - tail > 50, (mid, tail)
+
+
