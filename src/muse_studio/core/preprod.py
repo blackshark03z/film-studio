@@ -38,7 +38,7 @@ try:
     from . import preprod_axis as axis_mod
     from . import kf_staging
     from . import beat_merge, director_wiring
-    from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness
+    from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import dialogue_budget
     from core.srt_diarizer import parse_srt
@@ -49,7 +49,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod_axis as axis_mod
     from core import kf_staging
     from core import beat_merge, director_wiring
-    from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness
+    from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 
 
 SCHEMA_VERSION = "preprod/1"
@@ -1248,14 +1248,14 @@ def build_story_bible(ans: Dict[str, Any], source_path: str) -> Dict[str, Any]:
             must.append(m.strip())
         elif isinstance(m, dict) and _nonempty_str(m.get("what")):
             must.append({k: m[k] for k in ("what", "chapter_id") if _nonempty_str(m.get(k))})
-    wr = ans.get("world_rules") or {}
+    wr = ans.get("world_rules") if isinstance(ans.get("world_rules"), dict) else {}
+    world_rules = dict(wr)  # F14: every authored key (flags, content rules) survives; only these two get a default
+    world_rules["visual_style"] = wr.get("visual_style") or "cinematic photorealistic 35mm film, natural film grain"
+    world_rules["audio_policy"] = wr.get("audio_policy") or "native clip audio only; ambience and foley carry the room"
     return {
         "project_title": ans.get("project_title") or "AI Film Project",
         "source_srt_path": source_path,
-        "world_rules": {
-            "visual_style": wr.get("visual_style") or "cinematic photorealistic 35mm film, natural film grain",
-            "audio_policy": wr.get("audio_policy") or "native clip audio only; ambience and foley carry the room",
-        },
+        "world_rules": world_rules,
         "characters": chars,
         "locations": locs,
         "props_ledger": props,
@@ -1301,6 +1301,26 @@ def _dialogue_groups(texts: List[str]) -> List[str]:
     return groups
 
 
+def _opens_with_time_cue(text: Any) -> bool:
+    """A time jump opens the text ("Three hours later, ..."): the rule director_pass applies to action_summary."""
+    m = _TIME_CUE.search(text) if isinstance(text, str) else None
+    return bool(m and m.start() <= 24)
+
+
+def _scene_continues(prev: Dict[str, Any], cur: Dict[str, Any], seg_by_id: Dict[str, Dict[str, Any]]) -> bool:
+    """True when ``cur`` (first beat of a new chunk) carries on the scene of ``prev`` (last beat of the chunk before):
+    same chapter and location, same flashback state, no fade / dissolve opening it and no time cue in what it shows
+    (action_summary, opening_state) or in the source narration it carries."""
+    if prev["_chunk"]["chapter_id"] != cur["_chunk"]["chapter_id"] or prev.get("location") != cur.get("location"):
+        return False
+    if bool(prev.get("is_flashback")) != bool(cur.get("is_flashback")):
+        return False
+    if re.search(r"fade|dissolve|time|later", str(cur.get("transition_in") or ""), re.I):
+        return False
+    narration = [seg_by_id[i]["text"] for i in cur.get("narration") or [] if i in seg_by_id]
+    return not any(_opens_with_time_cue(t) for t in [cur.get("action_summary"), cur.get("opening_state"), *narration])
+
+
 def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[str, Any]]
                   ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
     """Answers -> (story_bible, beats, merge_stats). Pure function of the answer files."""
@@ -1325,10 +1345,24 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
             b["_chunk"] = ch
             raw.append(b)
 
+    # S02: one scene id per scene. An answer's scene_id is local to its chunk; a scene cut at a chunk edge (same chapter
+    # and location, no time cue, no flashback change) keeps the id of the previous chunk's last scene.
+    scene_of: Dict[Tuple[str, Any], str] = {}
+    prev_b: Optional[Dict[str, Any]] = None
+    for b in raw:
+        local = (b["_chunk"]["chunk_id"], b.get("scene_id"))
+        if local not in scene_of:
+            joins = (prev_b is not None and prev_b["_chunk"]["chunk_id"] != local[0]
+                     and _scene_continues(prev_b, b, seg_by_id))
+            scene_of[local] = (scene_of[(prev_b["_chunk"]["chunk_id"], prev_b.get("scene_id"))] if joins
+                               else f"{local[0]}::{local[1]}")
+        b["_scene"] = scene_of[local]
+        prev_b = b
+
     # scene membership, so a listener outside the frame can still be named
     scene_cast: Dict[str, List[str]] = {}
     for b in raw:
-        key = f"{b['_chunk']['chunk_id']}::{b.get('scene_id')}"
+        key = b["_scene"]
         for c in b.get("characters_present") or []:
             scene_cast.setdefault(key, [])
             if c not in scene_cast[key]:
@@ -1347,7 +1381,7 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
             "chapter_id": ch["chapter_id"],
             "chapter_title": ch["chapter_title"],
             "location": b["location"],
-            "scene_id": f"{ch['chunk_id']}::{b.get('scene_id')}",
+            "scene_id": b["_scene"],
             "characters_present": present,
             "framing": _FRAMING_BY_KEY[str(b["framing"]).strip().lower()],
             "action_summary": b["action_summary"].strip(),
@@ -1871,7 +1905,11 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
                 report["beat_merge"] = {"state": "resumed", "beats_after": len(beats),
                                         **{k: merge_rep[k] for k in ("beats_before", "merges_by_type", "refusals")}}
             else:
-                beats, merge_rep = beat_merge.merge_beats(beats, bible, frozen_beat_ids=frozen, audio_mode=audio_mode)
+                # a scene may now span chunks (S02) but a merged beat must not: the beat keeps its chunk
+                chunk_of = {sid: c["chunk_id"] for c in man["chunks"] for sid in c["segment_ids"]}
+                beat_chunk = {b["beat_id"]: chunk_of.get((b.get("segment_ids") or [None])[0]) for b in beats}
+                beats, merge_rep = beat_merge.merge_beats(beats, bible, frozen_beat_ids=frozen, audio_mode=audio_mode,
+                                                          chunk_of=beat_chunk)
                 beat_merge.write_report(project_dir, merge_rep)
         except Exception as exc:  # noqa: BLE001
             report["error"] = f"beat merge failed: {exc}"
