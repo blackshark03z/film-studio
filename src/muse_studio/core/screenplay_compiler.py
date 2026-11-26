@@ -22,6 +22,7 @@ try:
     from .film_ledger_lock import film_ledger_lock
     from . import kf_staging
     from . import causal_state as _causal
+    from . import location_graph as _lgraph
     from .design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 except ImportError:
     from core import dialogue_budget as _budget
@@ -29,6 +30,7 @@ except ImportError:
     from core.film_ledger_lock import film_ledger_lock
     from core import kf_staging
     from core import causal_state as _causal
+    from core import location_graph as _lgraph
     from core.design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 
 
@@ -795,6 +797,8 @@ class ScreenplayCompiler:
         # treatment_v1 (default OFF): treatment.md restraint governs post motion, its curve picks the climax
         treatment = _causal.read_treatment(treatment_dir) if _causal.treatment_enabled(bible) else {}
         causal_warnings: List[str] = []
+        # location_graph_v1 (default OFF): time_of_day per shot, the matching time-variant plate
+        lg_graph = _lgraph.load(bible)
 
         for idx, b in enumerate(beats, start=1):
             chapter_id = b.get("chapter_id") or "CH01"
@@ -898,6 +902,8 @@ class ScreenplayCompiler:
                 dof_clause = dof_clause.replace("isolating facial emotion", "isolating the detail in focus")
             camera_angle = (b.get("camera_angle") or "").strip() or None
             lighting_mood = (b.get("lighting_mood") or loc_info.get("lighting_mood") or "").strip() or None
+            if lg_graph is not None and not (b.get("lighting_mood") or "").strip():
+                lighting_mood = _lgraph.lighting_for(bible, b, lg_graph) or lighting_mood  # location_graph_v1
             raw_cam_motion = (b.get("camera_motion") or "static").strip()
             is_static_motion = raw_cam_motion.lower() in ("", "static", "locked", "locked-off", "none")
             force_native_cam = bool(b.get("force_native_camera_motion"))
@@ -1224,6 +1230,11 @@ class ScreenplayCompiler:
                 ctx_parts.append(_blocking.fingerprint(blk))
             if cs is not None:  # causal_state_v1: the still is drawn from state_in, not the action (before ps_)
                 ctx_parts.append("cs_" + hashlib.sha256(f"{kf_context}|cs1".encode("utf-8")).hexdigest()[:8])
+            lg_tod = _lgraph.beat_time_of_day(bible, b, lg_graph) if lg_graph is not None else None
+            lg_variant = (_lgraph.plate_variant(bible, {"location": loc_id, "time_of_day": lg_tod}, lg_graph)
+                          if lg_tod else None)
+            if lg_variant:  # location_graph_v1: a still drawn on one time-variant plate never serves another (before ps_)
+                ctx_parts.append("tod_" + lg_variant)
             if prop_state_carried:  # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it
                 ctx_parts.append("ps_" + hashlib.sha256(prop_state_carried.encode("utf-8")).hexdigest()[:8])
             ctx_suffix = ("__" + "__".join(ctx_parts)) if ctx_parts else ""
@@ -1267,6 +1278,9 @@ class ScreenplayCompiler:
                         extra_refs.append(str(sec_p))
             if anchors_dir:
                 plate_cand = anchors_dir.parent / "setups" / f"{loc_id}__master_plate.png"
+                if lg_variant:  # location_graph_v1: the time-variant plate when drawn, else the master
+                    lg_plate = _lgraph.variant_plate_path(anchors_dir.parent / "setups", loc_id, lg_variant)
+                    plate_cand = lg_plate if lg_plate.exists() else plate_cand
                 if plate_cand.exists() and str(plate_cand) != str(resolved_first_frame):
                     extra_refs.append(str(plate_cand))
             if resolved_first_frame:
@@ -1373,6 +1387,8 @@ class ScreenplayCompiler:
                 shots[-1]["key_prop_state_rekey"] = rekey
             if opening_state:
                 shots[-1]["opening_state"] = opening_state
+            if lg_tod:
+                shots[-1]["time_of_day"] = lg_tod
             if cs is not None:
                 shots[-1]["state_in"] = cs["state_in"]
                 shots[-1]["state_out"] = cs["state_out"]
