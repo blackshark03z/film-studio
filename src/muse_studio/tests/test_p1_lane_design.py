@@ -47,6 +47,7 @@ def _make_project(root: Path, extra_shot_ids=()) -> Path:
     }
     _write(proj / "story_bible.json", json.dumps(bible, indent=2).encode("utf-8"))
     shots = [{"shot_id": sid, "compiled_prompt": f"prompt {sid}", "duration_s": 6.0, "audio_mode": "NATIVE_DIALOGUE",
+              "characters_present": ["ANDRE"], "location": "LOC_FARM",
               "dialogue": "", "speaker": "", "first_frame_path": f"assets/keyframes/{sid}.png", "extra_refs": []}
              for sid in ("S001", *extra_shot_ids)]
     _write(proj / "assets" / "keyframes" / "S001.png", b"\x89PNG-frame-1")
@@ -131,6 +132,69 @@ def test_turnarounds_come_after_the_anchor(proj):
         assert items[sid]["extra_refs"] == ["assets/anchors/CHAR_ANDRE.png"]
         assert items[sid]["design_target"] == f"assets/anchors/{sid}.png"
     assert out["items_total"] == 2 + len(out["planned"])   # the anchor item is kept
+
+
+def test_plan_limits_designs_to_excerpt_and_prunes_unused_items(proj):
+    bp, mp = proj / "story_bible.json", proj / "shots_manifest.json"
+    bible = json.loads(bp.read_text(encoding="utf-8"))
+    bible["characters"] += [{"id": cid, "name": cid.title(), "anchor_image": f"CHAR_{cid}.png"}
+                             for cid in ("BRYCE", "UNUSED")]
+    bible["locations"].append({"id": "LOC_UNUSED", "name": "Unused room"})
+    bp.write_text(json.dumps(bible), encoding="utf-8")
+    manifest = json.loads(mp.read_text(encoding="utf-8"))
+    shot = manifest["shots"][0]
+    shot.update(cast=["ANDRE", "UNUSED"], characters_present=["BRYCE"], location="LOC_UNUSED")
+    mp.write_text(json.dumps(manifest), encoding="utf-8")
+    lp.plan(proj, ["anchors", "plates"])
+    _image(proj / "assets/anchors/CHAR_UNUSED.png")
+    lp.plan(proj, ["turnarounds"])
+    assert any(s.startswith("CHAR_UNUSED__") for s in load_design_items(proj))
+    shot.update(cast=["ANDRE"], location="LOC_FARM")
+    mp.write_text(json.dumps(manifest), encoding="utf-8")
+    out = lp.plan(proj, ["anchors", "plates", "turnarounds"])
+    assert set(load_design_items(proj)) == {"CHAR_ANDRE", "CHAR_BRYCE", "LOC_FARM__master_plate"}
+    assert out["items_total"] == 3
+    assert (proj / "assets/anchors/CHAR_UNUSED.png").exists()
+    _image(proj / "assets/anchors/CHAR_ANDRE.png")
+    out = lp.plan(proj, ["turnarounds"])
+    assert out["planned"] and all(s.startswith("CHAR_ANDRE__") for s in out["planned"])
+    assert out["items_total"] == 3 + len(out["planned"])
+
+
+def test_plan_with_empty_manifest_does_not_plan_bible_designs(proj):
+    lp.plan(proj)
+    (proj / "shots_manifest.json").write_text(json.dumps({"shots": []}), encoding="utf-8")
+    assert lp.plan(proj)["items_total"] == 0
+
+
+def test_pruning_an_outstanding_design_preserves_the_wave_guard(proj):
+    lp.plan(proj)
+    sid = "CHAR_ANDRE"
+    fingerprint = render_fingerprint(load_shots(proj)[sid], False)
+    ledger = proj / "jobs/job1/unconfirmed_submissions.json"
+    _write(ledger, json.dumps({"entries": [{"status": "UNCONFIRMED", "slot_id": sid,
+                                            "shot_id": sid, "fingerprint": fingerprint}]}).encode("utf-8"))
+    (proj / "shots_manifest.json").write_text(json.dumps({"shots": []}), encoding="utf-8")
+    before = (proj / DESIGN_STILLS_NAME).read_bytes()
+    assert _code(lp.plan, proj) == "WAVE_IN_FLIGHT"
+    assert (proj / DESIGN_STILLS_NAME).read_bytes() == before
+
+
+def test_pruning_keeps_completed_turnarounds_with_shortened_v2_names(proj):
+    from studio_face.characters import view_stem
+
+    bp = proj / "story_bible.json"
+    bible = json.loads(bp.read_text(encoding="utf-8"))
+    stem = "CHAR_ANDRE_" + "LONG_NAME_" * 6
+    bible["characters"][0]["anchor_image"] = stem + ".png"
+    bp.write_text(json.dumps(bible), encoding="utf-8")
+    sid = view_stem(stem, "front_neutral") + "__front_neutral"
+    item = {"shot_id": sid, "design_kind": "turnaround", "kf_id": sid, "compiled_prompt": "p",
+            "aspect_ratio": "16:9", "extra_refs": [], "design_target": f"assets/anchors/{sid}.png"}
+    _write(proj / DESIGN_STILLS_NAME, json.dumps({"version": 1, "items": [item]}).encode("utf-8"))
+    _image(proj / item["design_target"])
+    assert lp.plan(proj, ["plates"])["items_total"] == 2
+    assert sid in load_design_items(proj)
 
 
 def test_plan_refuses_a_design_id_that_is_a_manifest_shot(tmp_path):
@@ -397,7 +461,7 @@ def test_promote_refuses_a_target_behind_a_junction(tmp_path, proj):
 def test_plan_refuses_two_design_stills_with_one_id(tmp_path):
     proj = _make_project(tmp_path)
     bible = json.loads((proj / "story_bible.json").read_text(encoding="utf-8"))
-    bible["characters"].append({"name": "Odd", "anchor_image": "LOC_FARM__master_plate.png", "look_verbatim": "x"})
+    bible["characters"][0]["anchor_image"] = "LOC_FARM__master_plate.png"
     (proj / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
     assert _code(lp.plan, proj) == "DESIGN_ID_CONFLICT"
     assert not (proj / DESIGN_STILLS_NAME).exists()

@@ -477,6 +477,102 @@ def test_cli_autopilot_without_spec_is_usage(capsys):
     assert '"USAGE"' in capsys.readouterr().out
 
 
+def test_pause_mid_round_finishes_then_resumes_with_a_new_round_budget(tmp_path):
+    w = World(tmp_path, streaming=False, max_rounds=1)
+    original = w.run_round
+
+    def pause_during_round(path, feed=None):
+        out, rc = AP.request_pause(w.spec_path, "restage beats", clock=w.clock)
+        assert rc == 0 and out["code"] == "PAUSE_REQUESTED"
+        assert w.state()["current"] is not None and not w.state()["stop"]
+        result = original(path, feed=feed)
+        assert w.state()["current"] is not None  # intake/after_round still has to finish
+        return result
+
+    out, rc = w.go(run_round=pause_during_round)
+    assert rc == 1 and out["code"] == "STOP_PAUSED" and "restage beats" in out["stop_reason"]
+    assert w.state()["current"] is None and w.state()["round"] == 1
+    assert w.state()["stills"]["S1"]["status"] == "PASS"
+    assert not (Path(out["state_path"]).parent / "autopilot_pause.json").exists()
+    assert len(w.rounds) == 1
+    out, rc = w.go()
+    assert rc == 0 and out["code"] == "DONE" and out["rounds"] == 2
+    assert not out["stop_reason"]
+    assert len(w.rounds) == 2 and w.sent[-1]["wave"]["ids"] == ["V1"]
+
+
+def test_pause_between_rounds_uses_no_round(tmp_path, monkeypatch):
+    w = World(tmp_path, video=(), max_rounds=1)
+    original = AP.Ctx.run
+
+    def request_at_entry(ctx):
+        AP._write_json(ctx.D / "autopilot_pause.json", {"time": w.clock(), "why": "re-plan"})
+        original(ctx)
+
+    with monkeypatch.context() as m:
+        m.setattr(AP.Ctx, "run", request_at_entry)
+        out, rc = w.go()
+    assert rc == 1 and out["code"] == "STOP_PAUSED"
+    assert out["rounds"] == 0 and not w.sent and w.state()["current"] is None
+    assert w.go()[0]["code"] == "DONE"
+
+
+@pytest.mark.parametrize("held,custody,pending", [(True, True, False), (False, False, False), (False, True, True)])
+def test_pause_waits_for_held_custody_and_pending(tmp_path, monkeypatch, held, custody, pending):
+    w = World(tmp_path, video=())
+    original = AP.Ctx.run
+
+    def check_safe_point(ctx):
+        path = ctx.D / "autopilot_pause.json"
+        AP._write_json(path, {"time": w.clock(), "why": "wait"})
+        ctx.st["held"] = {"j|S1": {}} if held else {}
+        ctx.st["jobs"] = {"j": {}}
+        ctx.st["stills"]["S1"]["pending"] = ["w"] if pending else []
+        w.custody = lambda jd, info: (custody, "")
+        assert not ctx.pause_if_safe() and path.exists() and not ctx.st["stop"]
+        ctx.st["held"], ctx.st["jobs"] = {}, {}
+        ctx.st["stills"]["S1"]["pending"] = []
+        original(ctx)
+
+    monkeypatch.setattr(AP.Ctx, "run", check_safe_point)
+    assert w.go()[0]["code"] == "STOP_PAUSED" and not w.sent
+
+
+@pytest.mark.parametrize("age,code", [(10, "DONE"), (0, "STOP_PAUSED")])
+def test_start_clears_only_stale_pause_requests(tmp_path, age, code):
+    w = World(tmp_path, video=())
+    path = w.film / "_autopilot" / "r1" / "autopilot_pause.json"
+    AP._write_json(path, {"time": w.clock() - age, "why": "old plan"})
+    out, _ = w.go()
+    assert out["code"] == code and not path.exists()
+    assert ("STALE_PAUSE_CLEARED" in w.attention()) == bool(age)
+
+
+@pytest.mark.parametrize("existing_lock", [False, True])
+def test_cli_pause_not_running_writes_nothing(tmp_path, capsys, existing_lock):
+    w = World(tmp_path)
+    w.spec_path.write_text(json.dumps(w.spec), encoding="utf-8")
+    lock = w.film / "_autopilot" / "autopilot.lock"
+    if existing_lock:
+        lock.parent.mkdir()
+        lock.write_bytes(b'\n{"run_id": "old"}')
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    assert CLI.main(["lane", "autopilot", "--spec", str(w.spec_path), "--pause", "--why", "re-plan"]) == 0
+    assert json.loads(capsys.readouterr().out)["code"] == "NOT_RUNNING"
+    assert before == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+
+def test_cli_pause_running_returns_json_without_starting_a_round(tmp_path, monkeypatch, capsys):
+    w = World(tmp_path)
+    w.spec_path.write_text(json.dumps(w.spec), encoding="utf-8")
+    monkeypatch.setattr(AP, "_take_lock", lambda *a, **kw: (None, {"code": "AUTOPILOT_RUNNING", "run_id": "r1"}))
+    assert CLI.main(["lane", "autopilot", "--spec", str(w.spec_path), "--pause", "--why", "restage"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["code"] == "PAUSE_REQUESTED" and not w.sent
+    request = json.loads(Path(out["pause_path"]).read_text(encoding="utf-8"))
+    assert request["time"] > 0 and request["why"] == "restage"
+
+
 # 16: breaker
 def test_a_dead_wave_streak_opens_the_breaker_and_probes_one_id_then_stops_as_outage(tmp_path):
     w = World(tmp_path, stills=(), video=("V1", "V2", "V3"), needs={}, wave_size=1, breaker_n=2, max_probes=2,
@@ -598,7 +694,8 @@ def test_run_plan_without_a_feed_is_the_same_as_before(tmp_path):
         (tmp_path / tag).mkdir()
         p = make_plan(tmp_path / tag, [wave("w1"), wave("w2", after=["w1"])], accounts=("A",))
         fake = Fake()
-        s = LR.LaneRunner(p, runner=fake, sleep=lambda s: None, base_env={}, **kw).run()
+        s = LR.LaneRunner(p, runner=fake, sleep=lambda s: None, base_env={"AFP_MIN_FREE_GB": "0"}, **kw).run()
+        assert all(v["state"] == "DONE" for v in s["waves"].values())
         return {k: v["state"] for k, v in s["waves"].items()}, s["stop_reason"], [c["argv"][2:4] for c in fake.calls]
     assert go("a") == go("b", feed=None)
 

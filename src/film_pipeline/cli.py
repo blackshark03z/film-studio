@@ -300,6 +300,8 @@ def _lane(args: argparse.Namespace) -> int:
         from film_pipeline.agentic import lane_autopilot as AP
         if not args.spec:
             out, code = {"ok": False, "code": "USAGE", "reason": "autopilot needs --spec"}, 2
+        elif args.pause:
+            out, code = AP.request_pause(args.spec, args.why)
         elif args.requeue:
             out, code = AP.requeue(args.spec, args.requeue.split(","), args.requeue_reason)
         elif args.approve:
@@ -825,6 +827,9 @@ def main(argv: list[str] | None = None) -> int:
                     "done, 1 incomplete, 2 bad plan, 4 halted.\n"
                     "autopilot --spec FILE: drive one film to PASS in bounded rounds of `run` (stills, then video, "
                     "routing defects, reconciling held takes); exit 0 DONE, 1 stopped, 2 usage, 3 already running. "
+                    "--pause [--why TEXT] requests STOP_PAUSED at the next idle, custody-clear boundary (exit 0 JSON); "
+                    "NOT_RUNNING writes nothing. Normal restart resumes; stale pause requests older than its start "
+                    "are cleared and logged. "
                     "autopilot --spec FILE --requeue ID[,ID]: put stills/shots of a stopped run back to PENDING after an "
                     "upstream fix (exit 3 while running, with a round in flight or for a held slot). "
                     "autopilot --spec FILE --approve ID=PATH [--approve ...] --why TEXT: agent review PASS of flagged "
@@ -841,7 +846,9 @@ def main(argv: list[str] | None = None) -> int:
     ln.add_argument("--requeue-reason", default="", help="autopilot --requeue: reason recorded on each item")
     ln.add_argument("--approve", action="append", default=[], help="autopilot: ID=PATH of a flagged still (take png) "
                     "or shot (clip) the agent review passed; repeatable; refused while the autopilot runs")
-    ln.add_argument("--why", default="", help="autopilot --approve: the review evidence (required)")
+    ln.add_argument("--pause", action="store_true", help="autopilot: request a safe pause without killing the process; "
+                    "NOT_RUNNING writes nothing; restart clears and logs requests older than its start")
+    ln.add_argument("--why", default="", help="autopilot --approve: review evidence (required); --pause: optional reason")
     ln.add_argument("--plan", type=Path, help="run: the wave plan (JSON): accounts pull waves from one shared queue")
     ln.add_argument("--job", default="", help="intake/status: the job_key or the 12-hex job_dir")
     ln.add_argument("--jobs-db", type=Path, help="job database (default: <state dir>/studio_jobs.sqlite3)")
