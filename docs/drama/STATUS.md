@@ -348,6 +348,11 @@
   claude/pre-agy-integration): POST L->Q + scene_axis wiring local_dbbd7393; CONTINUITY E->S local_12fa7097 (merges
   wp-n-j before S); COMPILER C->R->I local_25ebc3ce (phase 1 schema now; phase 2 after coordinator merges O->K and
   F->G into its branch; WP-I causal_state part after E->S). All 17 roadmap WPs now assigned (H, P cut).
+- 2026-11-27 Owner: "1 tuần vẫn chưa xong hệ thống". SPEED RULE to all streams (one astra round, fix High only, rest
+  -> follow-ups). Finish line: (1) 5 streams done, (2) each merged into claude/pre-agy-integration as it lands (not
+  main; agy not done), (3) farmer sample dry pass (preprod -> director -> compile, no Muse spend) with all new flags on
+  from the integration worktree = proof; real sample after main merge. Then stop extending; fix only from film defects.
+  WP-N/J merged into integration 6c05b443. 9 finished sessions archived (branches kept).
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
