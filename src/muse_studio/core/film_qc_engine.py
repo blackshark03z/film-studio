@@ -41,7 +41,7 @@ except ImportError:
 # so BUMP IT (any new string) whenever a change can alter what `evaluate_generated_clip` returns for the same clip and
 # shot: a threshold, a gate, a defect rule, the quality score, a metric, the ASR model or its normalisation. Pure
 # refactors, logging and selection-only changes (`choose_best_result`) need no bump.
-QC_ENGINE_VERSION = "2026-11-26.3"
+QC_ENGINE_VERSION = "2026-11-26.4"
 
 # --- Burned-in text (lesson L66): a take with a subtitle drawn into the picture is a QC_REJECT ---------------------
 # Native-audio dialogue takes sometimes burn the spoken line into the frame ("Msr. Quinna" typo, farmer25 S910). The
@@ -1288,16 +1288,18 @@ class FilmQCEngine:
         "a an the to be been being do does did have has had am is are was were will would shall should "
         "can could may might must just really ever even still please so very".split()
     )
-    _CLAUSE_SPLIT_RE = re.compile(r"[.!?;:]+|\b(?:but|and|or|while|whereas|yet|though|although|then)\b")
+    _LEXICAL_CLAUSE_SPLIT_RE = re.compile(r"[.!?;:]+|\b(?:but|and|or|while|whereas|yet|though|although|then)\b")
 
     @classmethod
     def _expand_negation_text(cls, text: str) -> str:
         s = (text or "").lower().replace("’", "'")
+        s = re.sub(r"(\d),(\d)", r"\1\2", s)
         s = re.sub(r"\bcan't\b", "can not", s)
         s = re.sub(r"\bwon't\b", "will not", s)
         s = re.sub(r"\bshan't\b", "shall not", s)
         s = re.sub(r"\bain't\b", "am not", s)
         s = re.sub(r"n't\b", " not", s)
+        s = re.sub(r"\b(\d{1,6})\b", lambda m: cls._int_to_words(int(m.group(1))), s)
         return s
 
     @classmethod
@@ -1310,23 +1312,26 @@ class FilmQCEngine:
         return [t for t in out if t in cls.NEGATION_WORDS]
 
     @classmethod
-    def _negation_targets(cls, text: str) -> List[str]:
-        """Per negation token, the sound-keyed content word it negates in the same clause (else preceding token)."""
+    def _negation_targets(cls, text: str) -> List[List[str]]:
+        """Per negation token, up to 2 sound-keyed content words it negates in the same clause
+        (coalescing bare 'No.' interjections so 'No, I will go.' == 'No. I will go.', and expanding digits)."""
         s = cls._expand_negation_text(text)
-        targets: List[str] = []
+        s = re.sub(r"(^|[.!?;:]\s*)no\s*[.!?;:]+(?=\s+[a-z])", r"\1no,", s)
+        s = re.sub(r"[^a-z.!?;:\s]+", " ", s)
+        targets: List[List[str]] = []
         skip = cls._NEG_SKIP_WORDS | cls.NEGATION_WORDS
-        for raw_cl in cls._CLAUSE_SPLIT_RE.split(s):
+        for raw_cl in cls._LEXICAL_CLAUSE_SPLIT_RE.split(s):
             words: List[str] = []
-            for t in re.split(r"[^a-z]+", raw_cl):
-                if t:
-                    words.extend(cls._NEG_CONTRACTIONS.get(t, t).split())
+            for t in raw_cl.split():
+                words.extend(cls._NEG_CONTRACTIONS.get(t, t).split())
             for i, w in enumerate(words):
                 if w not in cls.NEGATION_WORDS:
                     continue
-                nxt = next((words[j] for j in range(i + 1, len(words)) if words[j] not in skip), None)
-                if nxt is None:
-                    nxt = next((words[j] for j in range(i - 1, -1, -1) if words[j] not in cls.NEGATION_WORDS), w)
-                targets.append(cls._sound_key(nxt))
+                post = [cls._sound_key(words[j]) for j in range(i + 1, len(words)) if words[j] not in skip][:2]
+                if not post:
+                    prev = next((words[j] for j in range(i - 1, -1, -1) if words[j] not in cls.NEGATION_WORDS), w)
+                    post = [cls._sound_key(prev)]
+                targets.append(post)
         return targets
 
     _SCALE_WORDS = {"hundred": 100, "thousand": 1000, "million": 1_000_000, "billion": 1_000_000_000}
@@ -1437,6 +1442,13 @@ class FilmQCEngine:
             x, y = xs[ix], ys[iy]
             if abs(x - y) < 1e-6 and _match_seq(xs, ys, ix + 1, iy + 1):
                 return True
+            # x is a multi-digit integer spoken digit-by-digit (e.g. 781 <-> [7, 8, 1], 904 <-> [9, 0, 4])
+            for one, seq, i1, i2, adv in ((x, ys, ix, iy, True), (y, xs, iy, ix, False)):
+                if one == int(one) and int(one) >= 10:
+                    digs = [float(ch) for ch in str(int(one))]
+                    if i2 + len(digs) <= len(seq) and all(abs(seq[i2 + k] - digs[k]) < 1e-6 for k in range(len(digs))):
+                        if (_match_seq(xs, ys, ix + 1, iy + len(digs)) if adv else _match_seq(xs, ys, ix + len(digs), iy + 1)):
+                            return True
             # x is 4-digit integer spoken as (hi, lo) or (hi, 0, lo) in ys
             for one, seq, i1, i2, adv in ((x, ys, ix, iy, True), (y, xs, iy, ix, False)):
                 if one == int(one) and 1001 <= int(one) <= 9999 and int(one) % 100 != 0:
@@ -1541,7 +1553,11 @@ class FilmQCEngine:
             hyp_t = cls._negation_targets(transcript)
             target_ok = any(
                 len(hyp_t) == len(ref_t) * k
-                and all(cls._char_similarity(rt, ht) >= 0.65 for rt, ht in zip(ref_t * k, hyp_t))
+                and all(
+                    len(rt) == len(ht)
+                    and all(cls._char_similarity(rw, hw) >= 0.70 for rw, hw in zip(rt, ht))
+                    for rt, ht in zip(ref_t * k, hyp_t)
+                )
                 for k in reps if h_n == r_n * k
             )
             if not target_ok:
@@ -1550,16 +1566,8 @@ class FilmQCEngine:
                 )
         ref_val, hyp_val = cls._number_values(expected), cls._number_values(transcript)
         if ref_val or hyp_val:
-            ref_dig, hyp_dig = cls._digit_tokens(expected), cls._digit_tokens(transcript)
             same_values = any(cls._values_equivalent(ref_val * k, hyp_val) for k in reps)
-            has_decimal = ("point" in ref_dig) or ("point" in hyp_dig) or any(v != int(v) for v in ref_val + hyp_val)
-            same_digits = (
-                bool(ref_dig)
-                and ("point" in ref_dig) == ("point" in hyp_dig)
-                and (not has_decimal or same_values)
-                and any(hyp_dig == ref_dig * k for k in reps)
-            )
-            if not (same_values or same_digits):
+            if not same_values:
                 ref_s = " ".join(f"{v:g}" for v in ref_val) or "-"
                 hyp_s = " ".join(f"{v:g}" for v in hyp_val) or "-"
                 reasons.append(f"NUMBER_MISMATCH: expected {ref_s}, heard {hyp_s}")

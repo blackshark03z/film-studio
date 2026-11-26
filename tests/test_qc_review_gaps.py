@@ -172,7 +172,7 @@ def test_story_fact_audit_lists_s502_like_missing_facts():
 
 def test_story_fact_waiver_and_scene_card_carrier():
     shots = [{"shot_id": "S1", "narration": "They owe $24,800.", "story_fact_waivers": {"$24,800": "told in S9"}},
-             {"shot_id": "S2", "scene_card_overlay": "FORECLOSURE AUCTION - 30 DAYS"}]
+             {"shot_id": "S2", "scene_card_overlay": "FORECLOSURE AUCTION - 30 DAYS", "duration_s": 3.5}]
     facts = SFA.audit(shots)["facts"]
     assert {f["status"] for f in facts if f["kind"] == "MONEY"} == {"WAIVED"}
 

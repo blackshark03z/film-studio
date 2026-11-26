@@ -293,8 +293,6 @@ def beat_generability(beat: Mapping[str, Any], multi_action: bool) -> Optional[D
     if multi_action and level == "GREEN":
         out.update(level="AMBER", reason=(reason + "; " if reason else "") + "split or restage: "
                    + MULTI_DEPENDENT_ACTION, source="beat+compiler-lint")
-        if has_takes:
-            out["takes"] = max(int(raw_takes), 2)
     return out
 
 
@@ -311,7 +309,7 @@ _CONDITIONAL_LOCK_RE = re.compile(
 
 
 def _is_global_locked_rule(line: str) -> bool:
-    clauses = re.split(r"[.!?;]+(?![^()]*\))", str(line or ""))
+    clauses = re.split(r"(?:[.!?;]+|,\s*(?:and|but|or|while|yet)\b)(?![^()]*\))", str(line or ""), flags=re.IGNORECASE)
     return any(bool(_LOCKED_RE.search(cl)) and not bool(_CONDITIONAL_LOCK_RE.search(cl)) for cl in clauses)
 _RANGE_RE = re.compile(r"\b(B[A-Z]?\d+)\s*(?:[-–—]|to)\s*(B[A-Z]?\d+)\b")
 _BEAT_RE = re.compile(r"\bB[A-Z]?\d+\b")

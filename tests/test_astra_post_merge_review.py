@@ -48,25 +48,46 @@ def test_kf_check_axis_plan_honours_blocking_marks_over_default_gaze():
     res = KC.judge_kf(shot, chars, faces)
     assert res["items"]["axis"]["status"] == KC.PASS, res
     assert res["verdict"] == KC.PASS, res
+    # Same-side marks at two depths must return AXIS_NO_PLAN instead of falling back to axis_gaze
+    same_side = {
+        **shot,
+        "blocking": {"marks": {"CHAR_ANDRE": {"side": "left", "depth": "front"}, "CHAR_BRYCE": {"side": "left", "depth": "back"}}},
+    }
+    res_same = KC.judge_kf(same_side, chars, [
+        {"cx": 0.25, "hr": 0.28, "score": 0.9, "cos": {"CHAR_ANDRE": 0.8, "CHAR_BRYCE": 0.1}},
+        {"cx": 0.35, "hr": 0.18, "score": 0.9, "cos": {"CHAR_BRYCE": 0.8, "CHAR_ANDRE": 0.1}},
+    ])
+    assert res_same["items"]["axis"]["status"] == KC.NOT_RUN and res_same["verdict"] == KC.PASS
 
 
-# 2 & 11. HIGH + MEDIUM: meaning_guard catches tens-word swaps, reordered numbers, and moved negation
+# 2 & 11. HIGH + MEDIUM: meaning_guard catches tens-word swaps, 1<->11 swaps, reordered numbers, and moved negation
+# while keeping punctuation/number-spelling equivalences at WER 0
 @pytest.mark.parametrize("expected, heard, reason", [
     ("Pay twenty one dollars right now.", "Pay fifty one dollars right now.", "NUMBER_MISMATCH"),
     ("Pay 20 today and 50 tomorrow.", "Pay 50 today and 20 tomorrow.", "NUMBER_MISMATCH"),
+    ("Please pay 1 today and 11 tomorrow.", "Please pay 11 today and 1 tomorrow.", "NUMBER_MISMATCH"),
     ("Do not open the box but do close the door.", "Do open the box but do not close the door.", "NEGATION_MISMATCH"),
+    ("I will not pay him today, but I will pay her tomorrow.",
+     "I will pay him today, but I will not pay her tomorrow.", "NEGATION_MISMATCH"),
+    ("No, I will go.", "No. I will go.", None),
+    ("Not 20, but 50.", "Not twenty, but fifty.", None),
 ])
 def test_meaning_guard_tens_swap_reordered_numbers_and_moved_negation(expected, heard, reason):
     res = FilmQCEngine.meaning_guard(expected, heard)
-    assert not res["passed"] and any(r.startswith(reason) for r in res["reasons"]), res
+    if reason is None:
+        assert res["passed"], res
+    else:
+        assert not res["passed"] and any(r.startswith(reason) for r in res["reasons"]), res
 
 
-# 3 & 12. HIGH + MEDIUM: story_fact_audit ignores unrendered text / sub-2.5s cards and prevents $50 -> $500 waiver leak
+# 3 & 12. HIGH + MEDIUM: story_fact_audit ignores unrendered text / missing-duration cards and prevents $50 -> $500 leak
 def test_story_fact_audit_only_credits_rendered_cards_and_exact_waivers():
     shots = [
         {"shot_id": "S1", "narration": "Pay within 30 days.", "audio_mode": "SILENT_ACTION", "super_text": "30 days"},
         {"shot_id": "S2", "narration": "Or lose the 80 acres.", "audio_mode": "SILENT_ACTION",
-         "scene_card_overlay": "80 ACRES", "target_trim_duration_s": 2.0},
+         "scene_card_overlay": "80 ACRES"},  # missing duration -> not assumed rendered
+        {"shot_id": "S2B", "narration": "Within 14 days.", "audio_mode": "SILENT_ACTION",
+         "scene_card_overlay": "14 DAYS", "target_trim_duration_s": 0.4},
         {"shot_id": "S3", "narration": "We paid $50 and $500.", "audio_mode": "SILENT_ACTION",
          "story_fact_waivers": {"$50": "petty cash"}},
     ]
@@ -74,6 +95,7 @@ def test_story_fact_audit_only_credits_rendered_cards_and_exact_waivers():
     by_text = {f["text"]: f["status"] for f in res["facts"]}
     assert by_text["30 days"] == "MISSING_CARRIER"
     assert by_text["80 acres"] == "MISSING_CARRIER"
+    assert by_text["14 days"] == "MISSING_CARRIER"
     assert by_text["$50"] == "WAIVED"
     assert by_text["$500"] == "MISSING_CARRIER"
 
@@ -116,6 +138,11 @@ def test_story_fact_cli_refuses_overwriting_discovered_source_srt(tmp_path: Path
     spec.loader.exec_module(tool)
     with pytest.raises(SystemExit):
         tool.main([str(proj), "--out", str(ext_srt)])
+    # Also guard bible source_srt_path when an explicit --srt excerpt is supplied
+    excerpt = tmp_path / "ext" / "excerpt.srt"
+    excerpt.write_text("1\n00:00:01,000 --> 00:00:02,000\nExcerpt.\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        tool.main([str(proj), "--srt", str(excerpt), "--out", str(ext_srt)])
     assert "Keep me safe." in ext_srt.read_text(encoding="utf-8")
 
 
@@ -192,7 +219,9 @@ def test_custom_master_deliver_without_norm_clips_and_stale_promo_cleanup(tmp_pa
 # 10, 13, 15. MEDIUM + LOW: compiler preserves beat takes, speaker_id, enforce_speaker_lip_qc; clause-wise lock rule
 def test_compiler_preserves_takes_speaker_lip_fields_and_clause_lock_rule(tmp_path: Path):
     assert CS._is_global_locked_rule("The camera never moves. Do not cut without a motivated reason.") is True
+    assert CS._is_global_locked_rule("The camera never moves, and do not cut without a motivated reason.") is True
     assert CS._is_global_locked_rule("no camera move without a motivating action (post camera motion stays off on locked-off shots)") is False
+    assert CS.beat_generability({"generability": {"level": "GREEN", "takes": 1}}, multi_action=True)["takes"] == 1
 
     bible = {
         "project_title": "p",

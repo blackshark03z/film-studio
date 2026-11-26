@@ -1181,7 +1181,9 @@ class DeliveryPackager:
                 )
                 ref_w = c_w
                 if not fb:
-                    fb, ref_w = cls.extract_clip_face_boxes(c_path)
+                    face_src = src_path if clean_rng is not None else c_path
+                    face_ts = (src_ss + min(0.6, seg_len * 0.5)) if clean_rng is not None else 0.6
+                    fb, ref_w = cls.extract_clip_face_boxes(face_src, sample_ts=face_ts)
                 parsed_faces = cls._parse_normalized_centers_and_areas(fb or [], ref_width=ref_w)
                 if parsed_faces:
                     total_a = sum(a for _, a in parsed_faces) or 1.0
@@ -1212,6 +1214,10 @@ class DeliveryPackager:
                 )
                 v_parts.append(v_seg)
 
+            trailer_tmp = tmp / "trailer_1080p.mp4"
+            shorts_tmp = tmp / "shorts_vertical_9x16.mp4"
+            poster_tmp = tmp / "poster_1080p.png"
+
             tr_list = tmp / "tr_concat.txt"
             tr_list.write_text(
                 "\n".join(f"file '{str(p.resolve()).replace(chr(92), '/')}'" for p in tr_parts),
@@ -1220,7 +1226,7 @@ class DeliveryPackager:
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(tr_list),
-                    "-c", "copy", "-movflags", "+faststart", str(trailer_mp4),
+                    "-c", "copy", "-movflags", "+faststart", str(trailer_tmp),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1235,38 +1241,46 @@ class DeliveryPackager:
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(v_list),
-                    "-c", "copy", "-movflags", "+faststart", str(shorts_mp4),
+                    "-c", "copy", "-movflags", "+faststart", str(shorts_tmp),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=True,
             )
 
-            trailer_gain = cls.loudnorm_audio_inplace(trailer_mp4, target_lufs, true_peak_db)
-            shorts_gain = cls.loudnorm_audio_inplace(shorts_mp4, target_lufs, true_peak_db)
+            trailer_gain = cls.loudnorm_audio_inplace(trailer_tmp, target_lufs, true_peak_db)
+            shorts_gain = cls.loudnorm_audio_inplace(shorts_tmp, target_lufs, true_peak_db)
             promo_loudness: Dict[str, Dict[str, Optional[float]]] = {}
             failed: List[str] = []
-            for label, promo in (("trailer", trailer_mp4), ("shorts", shorts_mp4)):
+            for label, promo in (("trailer", trailer_tmp), ("shorts", shorts_tmp)):
                 ok, promo_loudness[label] = cls.check_promo_loudness(promo, target_lufs, true_peak_db)
                 if not ok:
                     failed.append(f"{label} {promo_loudness[label]}")
             if failed:
-                # Nothing that misses the gate stays in the kit where it could be published.
+                # Nothing that misses the gate is ever published into kit_dir.
                 trailer_mp4.unlink(missing_ok=True)
                 shorts_mp4.unlink(missing_ok=True)
+                poster_png.unlink(missing_ok=True)
                 raise PromoGateError(
                     f"promo loudness gate failed (target {target_lufs} LUFS +/-{cls.PROMO_LOUDNESS_TOLERANCE_LU}, "
                     f"true peak <= {true_peak_db}): {'; '.join(failed)}"
                 )
 
-            # 3. Hero Poster 1920x1080 PNG
+            # 3. Hero Poster 1920x1080 PNG (use clean highlight range when conformed from master)
             hero_clip = Path(selected[0][1])
-            h_dur, _, _ = cls._probe_video_info(hero_clip)
+            hero_clean = selected[0][4]
+            if hero_clean is not None:
+                hero_src = output_mp4
+                hero_ss = hero_clean[0] + hero_clean[1] * 0.5
+            else:
+                hero_src = hero_clip
+                h_dur, _, _ = cls._probe_video_info(hero_clip)
+                hero_ss = max(0.2, h_dur * 0.5)
             hero_raw = tmp / "hero_raw.png"
             subprocess.run(
                 [
-                    "ffmpeg", "-y", "-ss", f"{max(0.2, h_dur * 0.5):.2f}",
-                    "-i", str(hero_clip), "-vframes", "1", str(hero_raw),
+                    "ffmpeg", "-y", "-ss", f"{hero_ss:.2f}",
+                    "-i", str(hero_src), "-vframes", "1", str(hero_raw),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1299,7 +1313,10 @@ class DeliveryPackager:
             ty = 1080 - bar_h - th - 48
             draw.text((tx + 3, ty + 3), p_title, font=f_poster, fill=(0, 0, 0))
             draw.text((tx, ty), p_title, font=f_poster, fill=(248, 250, 252))
-            poster.save(poster_png, format="PNG")
+            poster.save(poster_tmp, format="PNG")
+            os.replace(trailer_tmp, trailer_mp4)
+            os.replace(shorts_tmp, shorts_mp4)
+            os.replace(poster_tmp, poster_png)
 
         return {
             "kit_dir": str(kit_dir),

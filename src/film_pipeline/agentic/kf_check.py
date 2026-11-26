@@ -75,8 +75,8 @@ def axis_plan(shot: dict[str, Any], chars_by_id: dict[str, dict[str, Any]]) -> d
         ma = marks.get(a) if isinstance(marks.get(a), dict) else {}
         mb = marks.get(b) if isinstance(marks.get(b), dict) else {}
         msa, msb = ma.get("side"), mb.get("side")
-        if msa in ("left", "right") and msb in ("left", "right") and msa != msb:
-            return {a: msa, b: msb}
+        if msa in ("left", "right") and msb in ("left", "right"):
+            return {a: msa, b: msb} if msa != msb else None
         if msa in ("left", "right") and msb not in ("left", "right"):
             return {a: msa, b: "right" if msa == "left" else "left"}
         if msb in ("left", "right") and msa not in ("left", "right"):

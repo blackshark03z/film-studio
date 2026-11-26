@@ -764,6 +764,8 @@ class MasterAssembler:
             ["ffmpeg", "-hide_banner", "-nostats", *cmd_prefix, "-filter_complex", af, "-f", "null", "-"],
             capture_output=True, text=True,
         )
+        if res.returncode != 0:
+            return None, None
         stderr = res.stderr or ""
         found_rms = re.findall(r"RMS level dB:\s*(-?\d+(?:\.\d+)?|-?inf)", stderr)
         found_smp = re.findall(r"Number of samples:\s*(\d+)", stderr)
@@ -804,13 +806,9 @@ class MasterAssembler:
             "astats=measure_perchannel=none:measure_overall=RMS_level"
         )
         res_rms, neg_samples = cls._astats_rms_and_samples(pre, fc)
-        if res_rms is None:
+        if res_rms is None or ref_samples is None or neg_samples is None:
             return None
-        if (
-            ref_samples is not None
-            and neg_samples is not None
-            and abs(ref_samples - neg_samples) > cls.STEM_DURATION_TOLERANCE_SAMPLES
-        ):
+        if abs(ref_samples - neg_samples) > cls.STEM_DURATION_TOLERANCE_SAMPLES:
             return 0.0
         return round(res_rms - ref_rms, 2)
 
@@ -830,6 +828,7 @@ class MasterAssembler:
         loudness: Optional[Dict[str, Any]] = None,
         stem_ok: Optional[bool] = None,
         loudness_target: Optional[Dict[str, float]] = None,
+        super_log: Optional[List[Dict[str, Any]]] = None,
     ) -> Path:
         """Records THE delivered master (and the shot timeline inside it) next to it.
 
@@ -859,6 +858,7 @@ class MasterAssembler:
                     "normalized_clips_dir": str((Path(build_dir) / "normalized_clips").resolve()),
                     "title": title,
                     "music_policy": music_policy or {},
+                    "super_log": super_log or [],
                     "shot_timeline": shot_timeline,
                 },
                 indent=2,
@@ -1265,10 +1265,10 @@ class MasterAssembler:
                 cls.create_character_tag_png(c_name, c_role, tag_png)
                 tagged_characters.add(primary_cid)
 
-            card_t0 = 0.25
+            card_t0 = min(0.25, max(0.05, clip_dur * 0.15))
             card_t1 = min(2.85, clip_dur - 0.15)
             card_png: Optional[Path] = None
-            if s.get("scene_card_overlay") and clip_dur >= 2.5 and (card_t1 - card_t0) >= 1.5:
+            if s.get("scene_card_overlay") and clip_dur >= 0.6 and (card_t1 - card_t0) >= 0.25:
                 card_png = tags_dir / f"card_{sid}.png"
                 cls.create_scene_card_png(s["scene_card_overlay"], card_png)
 
@@ -2024,7 +2024,7 @@ class MasterAssembler:
                     target_lufs=target_lufs,
                     true_peak_db=target_tp,
                 )
-            except PromoGateError as exc:  # the master itself is fine: keep it and its lock
+            except (PromoGateError, subprocess.CalledProcessError, OSError) as exc:
                 _clear_stale_promos()
                 report["promo_kit"] = None
                 report["qc_warnings"].append(f"promo_kit_failed:{exc}")
@@ -2035,7 +2035,7 @@ class MasterAssembler:
             cls.write_master_lock(
                 output_mp4, shot_timeline, master_dur, work_dir, title=str(project_title), music_policy=music_info,
                 stem_ok=stem_check.get("stem_ok"), loudness_ok=loudness_ok, loudness=loudness,
-                loudness_target=loudness_target_dict,
+                loudness_target=loudness_target_dict, super_log=super_log,
             )
         )
         return report
