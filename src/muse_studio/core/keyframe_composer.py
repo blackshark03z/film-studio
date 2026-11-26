@@ -578,6 +578,8 @@ class KeyframeComposer:
         char_map = {c["id"]: c for c in bible.get("characters", [])}
         loc_map = {loc["id"]: loc for loc in bible.get("locations", [])}
         blocking_on = ((bible.get("world_rules") or {}).get("blocking_v1")) is True
+        from muse_studio.core.blocking import edge_enabled as _edge_enabled
+        edge_on = blocking_on and _edge_enabled(bible)   # presence_edge_v1: the CURRENT flag, not a stale manifest key
         causal_on = ((bible.get("world_rules") or {}).get("causal_state_v1")) is True
         visual_style = bible.get("world_rules", {}).get(
             "visual_style",
@@ -705,6 +707,10 @@ class KeyframeComposer:
                 if {s0, s1} == {"left", "right"}:
                     blk_pair_sides = (c0, c1) if s0 == "left" else (c1, c0)
 
+            edge_side: Dict[str, str] = {}
+            if edge_on and blk is not None and blk.get("edge") and not (is_prop_insert or state_insert or empty_scene):
+                edge_side = {str(c): str((blk.get("edge_side") or {}).get(c) or "") for c in blk["edge"]}
+                edge_side = {c: sd for c, sd in edge_side.items() if sd in ("left", "right") and c in char_map}
             hand_appearance_ref = None
             refs: List[Path] = []
             packed: List[ref_pack.Ref] = []
@@ -735,6 +741,7 @@ class KeyframeComposer:
                     placement=placement, char_ids=pack_ids, prop_insert=is_prop_insert and not state_insert,
                     state_insert=state_insert or rest_insert, empty_scene=empty_scene,
                     **({"location_plate": blk_plate} if blk_plate is not None else {}),
+                    **({"edge": edge_side} if edge_side else {}),
                 )
                 refs = [r.path for r in packed]
                 if is_prop_insert and not state_insert and not rest_insert and packed and packed[0].kind in ("character", "wardrobe"):
@@ -756,6 +763,10 @@ class KeyframeComposer:
                 if not refs and not empty_scene:
                     cp = cls._resolve_character_ref(primary_char, framing, anchors_dir)
                     if cp:
+                        refs.append(cp)
+                for cid in (edge_side if refs else {}):   # presence_edge_v1: secondary, only after the subject's ref
+                    cp = cls._resolve_character_ref(char_map.get(cid), framing, anchors_dir)
+                    if cp and cp not in refs:
                         refs.append(cp)
 
             if loc_id and not pack_on:
@@ -860,9 +871,11 @@ class KeyframeComposer:
                     f"{gaze}, eyes open, mouth closed, natural expressive composure."
                 )
                 subject_desc = (
-                    f"Single character matching the reference image exactly: {char_look}. "
-                    f"Pose & gaze: {pose}"
+                    f"{'Main character' if edge_side else 'Single character'} matching the reference image exactly: "
+                    f"{char_look}. Pose & gaze: {pose}"
                 )
+                if edge_side and blk.get("edge_clause"):   # presence_edge_v1: the neighbour stays partly in frame
+                    subject_desc += f" {blk['edge_clause']}"
 
             kf_cinema_notes: List[str] = []
             if shot.get("lens_mm"):

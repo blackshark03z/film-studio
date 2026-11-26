@@ -13,6 +13,11 @@ Owner report 2026-11-27: "video output có lỗi người thoắt ẩn thoắt h
 - evidence: contact sheets D:/film-work/_review_s2pop/sheet1.jpg, sheet2.jpg (3 frames per shot from
   MASTER_OUTPUT/_build_final_master_1080p/normalized_clips).
 - defect class: presence-continuity (blocking).
+- origin: PIPELINE (not MODEL). Evidence chain prompt -> KF -> raw take -> master cut: the compiled prompts of S507 /
+  S508 / S522 / S526 literally say "The others in the scene stay off-frame" and S521 / S524 (MCU, tight tier) say
+  "Only this character in frame"; the KF stills already lack the partner (`D:/film-work/_review_s2pop/kf_sheet.jpg`).
+  The image model obeyed the prompt; the video model continued image 1. Our blocking design wrote the instruction and
+  KF review passed the empty marks.
 - occurrences: 2 films (agy 3-min farmer 2026-11-26 "teleport", fixed only for wide shots by blocking_v1; now
   farmer25_s2 medium singles). Second occurrence -> approach change, not a prompt retry.
 - stage that should have caught it: shot design (blocking) — `blocking.shot_blocking` medium tier always writes
@@ -46,6 +51,13 @@ Flag off: byte-identical compile (golden test like `test_blocking_flag_off_golde
 4. preprod_review: WARN `PRESENCE_HIDDEN` when blocking_v1 is on, presence_edge_v1 is off, and a medium single has
    an off-frame present character on the same depth band (tells the author to turn the flag on or restage to MCU).
 5. Docs: KF review checklist line (muse-director skill / BLOCKING_COVERAGE_DESIGN §edge).
+6. Tight singles (S521 / S524, MCU) — decision 2026-11-27: edge presence is NOT extended to the tight tier. Reasons:
+   the farmer25_s2 partner there (Andre, derived mark `back`) is deeper than the subject (Bryce, `mid`), so a
+   "same band" edge rule would not stage him anyway, and a partner in an MCU contradicts the tight contract ("only this
+   character in frame", never tighten framing). Instead `preprod_review` WARN `PRESENCE_CUT_HIDDEN`: a medium / tight
+   single with a present neighbour off-frame while a shot within 2 cuts of the same scene shows both together (the cut
+   is the evidence; marks cannot tell). On the dry pass it fires on S521, S522, S524, S525 (+S527, S611). The fix is a
+   restage (two-shot) by the author, not a prompt retry.
 
 ## Tests (new file `src/muse_studio/tests/test_presence_edge_v1.py`)
 - flag off: golden manifest + KF prompt sha unchanged; no `edge` key.

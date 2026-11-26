@@ -570,13 +570,16 @@ def select_refs(
     state_insert: bool = False,
     empty_scene: bool = False,
     location_plate: Optional[Path] = None,
+    edge: Optional[Dict[str, str]] = None,
 ) -> List[Ref]:
     """The refs for one still, <= ``limit``, deterministic.
 
     Priority: (1) per character the wardrobe variant if one exists for the shot's wardrobe, else the angle view;
     (2) the location angle; (3) the angle view of characters that used a variant; (4) held / tracked prop sheets.
     Prop insert: hand ref (variant, else front_neutral, else anchor), prop sheet, detail plate. State insert: detail plate,
-    prop sheets. ``placement`` = {char id: 'screen-left'|'screen-right'} for two-person shots (role labels only)."""
+    prop sheets. ``placement`` = {char id: 'screen-left'|'screen-right'} for two-person shots (role labels only).
+    ``edge`` (presence_edge_v1) = {char id: 'left'|'right'}: a person kept partly in frame at that screen edge gets one
+    identity ref right after the subject refs (never first, so never the lead face); they are not in ``char_ids``."""
     anchors_dir, setups_dir = Path(anchors_dir), Path(setups_dir)
     chars_by_id = {c.get("id"): c for c in bible.get("characters", []) or []}
     framing = shot.get("framing") or ""
@@ -631,6 +634,14 @@ def select_refs(
             add(var or angle)
             if var and angle is not None:
                 extras.append(angle)
+        for cid, eside in (edge or {}).items():   # presence_edge_v1: a secondary ref, after the subject
+            if cid in chars_by_id and cid not in ids and picked:   # never the lead ref: the subject's ref comes first
+                ev = variant_for(chars_by_id[cid])
+                got = None if ev is not None else _resolve_view(chars_by_id[cid], FRONT, anchors_dir, ok)
+                path = ev if ev is not None else (got[0] if got is not None else None)
+                if path is not None:
+                    add(Ref(path, "character", f"partner standing at the screen-{eside} edge (identity only, partly in "
+                                               "frame, soft focus)"))
         loc_id = shot.get("location")
         if loc_id and location_plate is not None:  # blocking_v1: the plate chosen from the subject's mark
             add(Ref(Path(location_plate), "location", "set as this camera sees it (background only)"))

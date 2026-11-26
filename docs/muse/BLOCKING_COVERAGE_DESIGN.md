@@ -310,12 +310,40 @@ the student as listener and B406 (Andre alone, line to Bryce) gave no listener.
   a dict contract `listener_anchor.side` wins over the blocking mark.
 - An unreadable reverse plate logs `REVERSE_PLATE_UNREADABLE` and planning continues.
 
+## 6.4 Edge presence (`presence_edge_v1`, WP-P2)
+
+Defect (farmer25_s2, 2026-11-27): in a medium single the tier-"medium" clause says "the others stay off-frame", but a
+neighbour on the same depth band is inside the field of view, so the model draws an empty mark and the person is back
+in the next cut ("thoắt ẩn thoắt hiện").
+
+- Flag `world_rules.presence_edge_v1` (JSON `true` only, needs `blocking_v1`, default OFF). Flag off = byte-identical
+  compile and kf_key.
+- Medium tier, exactly one person in frame (also director_pass listener fills): every off-frame present character with
+  a left/right mark on the subject's depth band or nearer becomes an **edge** presence (max 2, nearest first, ties in
+  scene order). Deeper characters stay off-frame. Tight, OTS, insert, wide, two and reverse-plate singles: unchanged.
+- Block keys (only when someone is staged): `edge: [cid]`, `edge_side: {cid: left|right}` (their mark side),
+  `edge_clause`. The cast clause becomes "Blocking: <subject> ... <look> stays partly in frame at the screen-<side>
+  edge on their mark (shoulder, arm and side of the head, soft focus, turned toward <subject>), silent and still;
+  nobody walks into frame." The fingerprint (kf_key) adds `edge` only when present.
+- KF and video prompts carry the clause. `ref_pack.select_refs` adds the edge person as one secondary ref after the
+  subject (never lead_face); `characters_present` stays the subject only (axis / pair / addressee gates unchanged).
+- Gates: `kf_check.judge_kf` allows the edge person (no IDENTITY_UNEXPECTED, never `expected`/lead);
+  `face_identity` only checks `characters_present` anchors, so an edge person is never identity-checked; the take
+  judge prompt says a partial edge person is not an extra (SLOP) when the spec has `blocking.edge`.
+- `preprod review` WARN `PRESENCE_HIDDEN` (blocking_v1 on, presence_edge_v1 off): medium single with a hidden
+  same-band neighbour. Fix: turn the flag on or restage as MCU.
+- `preprod review` WARN `PRESENCE_CUT_HIDDEN` (blocking_v1 on, any edge setting): a medium / tight single (MCU
+  included) with a present neighbour off-frame while a shot within 2 cuts of the scene shows both together. Edge is
+  not extended to the tight tier (it would break "only this character in frame"; derived marks often put the partner
+  deeper): restage as a two-shot.
+- KF review checklist: a present character's visible mark is never empty (SKILL stage 5, C12).
+
 ## 7. Invariants
 
 - No change to:
   - the lane custody code (broker, ledger, intake);
   - leases, caps or halt files;
-  - lane_autopilot, lane_runner or kf_check.
+  - lane_autopilot or lane_runner (kf_check only gained the presence_edge_v1 `allowed` rule, §6.4).
 - No Muse sends; no Gemini or agy calls.
 - Plate files are written only by `ensure_side_plate`, flag on, inside the project's `assets/setups`.
 

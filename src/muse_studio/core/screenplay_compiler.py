@@ -995,6 +995,7 @@ class ScreenplayCompiler:
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
         cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
+        edge_on = blk_states is not None and _blocking.edge_enabled(bible)   # presence_edge_v1 (default OFF)
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
         # location_graph_v1 (default OFF): time_of_day per shot, the matching time-variant plate
 
@@ -1070,7 +1071,7 @@ class ScreenplayCompiler:
                 blk = _blocking.shot_blocking(
                     blk_states[idx - 1], b, framing=framing, chars_present=chars_present, primary_cid=primary_cid,
                     char_map=char_map, loc=loc_info, empty=empty_scene, cast_cap=cast_cap,
-                    insert=bool(state_insert or source_action or is_prop_insert or face_free_insert
+                    presence_edge=edge_on, insert=bool(state_insert or source_action or is_prop_insert or face_free_insert
                                 or "insert" in framing.lower()))
                 set_facts_str = ("Set layout lock: " + "; ".join(blk["set_facts"]) + ".") if blk["set_facts"] else ""
                 if blk.get("cast_dropped"):  # the routed model's cast cap trimmed this wide: name who is out
