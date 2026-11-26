@@ -53,7 +53,7 @@ def test_format_srt_time():
 def test_manifest_happy_case(tmp_path):
     proj, src = _make_project(tmp_path, SHOTS)
     out = export_adapted_srt(proj)
-    assert out == proj / "final" / "proj_farmer_adapted.srt"
+    assert out == proj / "final" / "proj_farmer_preview_adapted.srt"       # source times: a preview
     raw = out.read_bytes()
     assert not raw.startswith(b"\xef\xbb\xbf") and b"\r" not in raw
     assert raw.decode("utf-8") == (
@@ -85,9 +85,13 @@ def test_master_preferred_when_present(tmp_path):
     master = "1\n00:00:00,500 --> 00:00:01,500\nCut line\n"
     proj, _ = _make_project(tmp_path, SHOTS, master=master)
     out = export_adapted_srt(proj)
+    assert out.name == "proj_farmer_adapted.srt"
     assert out.read_text(encoding="utf-8") == master
     forced = export_adapted_srt(proj, prefer="manifest", name="manifest_only")
+    assert forced.name == "manifest_only_preview_adapted.srt"
     assert "Lan: Xin chao" in forced.read_text(encoding="utf-8")
+    export_adapted_srt(proj, prefer="manifest")                        # a preview never replaces the delivered file
+    assert out.read_text(encoding="utf-8") == master
 
 
 def test_prefer_master_missing_raises(tmp_path):
@@ -103,10 +107,10 @@ def test_output_in_final_and_original_unchanged(tmp_path):
     before = src.read_bytes()
     out = export_adapted_srt(proj, name="custom")
     assert out.parent == proj / "final"
-    assert out.name == "custom_adapted.srt"
+    assert out.name == "custom_preview_adapted.srt"
     assert src.read_bytes() == before
     assert [p.name for p in src.parent.iterdir() if p.is_file()] == ["farmer.srt"]
-    assert [p.name for p in out.parent.iterdir()] == ["custom_adapted.srt"]
+    assert [p.name for p in out.parent.iterdir()] == ["custom_preview_adapted.srt"]
 
 
 def test_explicit_source_srt_and_relative_bible_path(tmp_path):
@@ -152,7 +156,7 @@ def test_source_inside_final_is_never_overwritten(tmp_path):
     proj, src = _make_project(tmp_path, SHOTS)
     final = proj / "final"
     final.mkdir()
-    clash = final / "proj_farmer_adapted.srt"
+    clash = final / "proj_farmer_preview_adapted.srt"
     clash.write_text(ORIGINAL_SRT, encoding="utf-8")
     with pytest.raises(ValueError, match="overwrite the source"):
         export_adapted_srt(proj, source_srt=clash)
@@ -168,7 +172,7 @@ def test_cli_export_srt_ok(tmp_path, capsys):
     out = capsys.readouterr().out
     assert out.startswith("[+] Adapted SRT -> ")
     assert out.strip().endswith("(3 cues)")
-    assert (proj / "final" / "proj_farmer_adapted.srt").is_file()
+    assert (proj / "final" / "proj_farmer_preview_adapted.srt").is_file()
     assert not (src.parent / "final").exists()
 
 
@@ -176,7 +180,7 @@ def test_cli_export_srt_options(tmp_path, capsys):
     proj, src = _make_project(tmp_path, SHOTS, bible=False)
     rc = cli.main(["export-srt", str(proj), "--source-srt", str(src), "--name", "n1", "--prefer", "manifest"])
     assert rc == 0
-    assert (proj / "final" / "n1_adapted.srt").is_file()
+    assert (proj / "final" / "n1_preview_adapted.srt").is_file()
 
 
 def test_cli_export_srt_errors_return_2(tmp_path, capsys):
@@ -205,7 +209,7 @@ def test_compile_exports_by_default_and_flag_disables(tmp_path, monkeypatch, cap
     # compile_project_dir is stubbed (a real compile is heavy); the manifest is already on disk.
     _fake_compile(monkeypatch)
     proj, src = _make_project(tmp_path, SHOTS)
-    final_srt = proj / "final" / "proj_farmer_adapted.srt"
+    final_srt = proj / "final" / "proj_farmer_preview_adapted.srt"
 
     assert cli.main(["compile", str(proj), "--no-export-srt"]) == 0
     assert not final_srt.exists()

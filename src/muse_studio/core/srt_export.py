@@ -1,7 +1,10 @@
 """Export the adapted SRT of a film into `<project_dir>/final/` (or an explicit `out_dir`).
 
-The original SRT (the script input folder) is only read, never written to. The adapted SRT is built either from the real cut
-(`MASTER_OUTPUT/final_master_1080p.srt`) or from the compiled `shots_manifest.json` (source timeline).
+The original SRT (the script input folder) is only read, never written to. There is one delivery path:
+- `<name>_adapted.srt` is the delivered file and comes only from the edited timeline
+  (`MASTER_OUTPUT/final_master_1080p.srt`);
+- `<name>_preview_adapted.srt` is built from the compiled `shots_manifest.json`, whose times are SOURCE times: a
+  preview for reading the adaptation before there is a cut, never a delivery file.
 """
 from __future__ import annotations
 
@@ -14,6 +17,8 @@ from typing import Any, List, Optional, Tuple
 MASTER_SRT_REL = Path("MASTER_OUTPUT") / "final_master_1080p.srt"
 PREFER_CHOICES = ("auto", "manifest", "master")
 FINAL_DIRNAME = "final"
+DELIVERED_SUFFIX = "_adapted.srt"            # edited timeline
+PREVIEW_SUFFIX = "_preview_adapted.srt"      # source timeline (ends in `_adapted.srt`: still not a source script)
 
 
 def format_srt_time(seconds: float) -> str:
@@ -135,14 +140,16 @@ def _atomic_write(out: Path, text: str) -> None:
 
 
 def _clean_stem(name: str) -> str:
-    """Strip a trailing `.srt` / `_adapted.srt` so the `_adapted.srt` suffix is never doubled."""
+    """Strip a trailing `.srt` / `_adapted.srt` / `_preview_adapted.srt` so an output suffix is never doubled."""
     stem = name.strip()
-    for suffix in ("_adapted.srt", ".srt"):
+    for suffix in (PREVIEW_SUFFIX, DELIVERED_SUFFIX, ".srt"):
         if stem.lower().endswith(suffix):
             stem = stem[: -len(suffix)]
             break
-    if stem.lower().endswith("_adapted"):
-        stem = stem[: -len("_adapted")]
+    for suffix in ("_preview_adapted", "_adapted"):
+        if stem.lower().endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
     return stem.strip()
 
 
@@ -170,15 +177,15 @@ def export_adapted_srt_with_count(
     stem = _clean_stem(name or project_dir.resolve().name)
     if not stem:
         raise ValueError("empty output name")
-    out = final_dir / f"{stem}_adapted.srt"
+    master_p = project_dir / MASTER_SRT_REL
+    manifest_p = project_dir / "shots_manifest.json"
+    use_master = prefer == "master" or (prefer == "auto" and master_p.is_file())
+    out = final_dir / f"{stem}{DELIVERED_SUFFIX if use_master else PREVIEW_SUFFIX}"
     if out.resolve() == src.resolve():
         raise ValueError(f"refusing to overwrite the source SRT: {src}")
     if out.resolve().parent != final_dir.resolve():
         raise ValueError(f"output must be directly inside {final_dir}, got {out}")
 
-    master_p = project_dir / MASTER_SRT_REL
-    manifest_p = project_dir / "shots_manifest.json"
-    use_master = prefer == "master" or (prefer == "auto" and master_p.is_file())
     if use_master:
         if not master_p.is_file():
             raise ValueError(f"master SRT not found: {master_p}")
@@ -200,6 +207,10 @@ def export_adapted_srt_with_count(
 
     final_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write(out, text)
+    legacy = final_dir / f"{stem}{DELIVERED_SUFFIX}"
+    if (not use_master and legacy.is_file() and legacy.resolve() != src
+            and legacy.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n") == text):
+        legacy.unlink()   # an older compile wrote these source times under the delivered name; the preview holds them
     return out, n_cues
 
 
@@ -211,7 +222,24 @@ def export_adapted_srt(
     prefer: str = "auto",
     out_dir: Optional[Path] = None,
 ) -> Path:
-    """Write `<out_dir or project_dir/final>/<name or project dir name>_adapted.srt` and return its path."""
+    """Write `<out_dir or project_dir/final>/<name or project dir name>_adapted.srt` (from the cut) or
+    `..._preview_adapted.srt` (from the manifest) and return its path."""
     return export_adapted_srt_with_count(
         project_dir, source_srt=source_srt, name=name, prefer=prefer, out_dir=out_dir
     )[0]
+
+
+def publish_delivered_srt(master_mp4: Path) -> Optional[Path]:
+    """Called after a cut: when `master_mp4` is the project's own master (`MASTER_OUTPUT/final_master_1080p.mp4`) and the
+    bible names a source SRT, write the delivered SRT from it. None for any other cut or a film without a source SRT."""
+    master_mp4 = Path(master_mp4)
+    project_dir = master_mp4.parent.parent
+    if master_mp4.with_suffix(".srt").resolve() != (project_dir / MASTER_SRT_REL).resolve():
+        return None
+    bible_p = project_dir / "story_bible.json"
+    if not bible_p.is_file():
+        return None
+    bible = _read_json(bible_p, "story_bible.json")
+    if not (isinstance(bible, dict) and bible.get("source_srt_path")):
+        return None
+    return export_adapted_srt(project_dir, prefer="master")
