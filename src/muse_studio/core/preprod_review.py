@@ -9,6 +9,12 @@ Three lenses per chapter -- continuity, story flow, generability -- over the com
   A HARD code check that still fails, or a HARD lens finding that got no applied patch, stays OPEN and blocks keyframes
   (exit 6).
 
+A code-only run carries the last report's open HARD lens findings: only a full review closes them.
+
+Enforcement: ``keyframes_block`` reads the report's ``keyframes_blocked``; the lane autopilot does not send a scene
+keyframe (``KF_*``) while it is set (override: run spec ``allow_open_review``, logged). Manual ``lane-design spec`` and
+a direct ``pool_runner keyframes`` do not check it.
+
 Outputs: ``PREPROD_REVIEW.json`` and ``PREPROD_REVIEW.md`` in the project folder.
 """
 from __future__ import annotations
@@ -40,6 +46,7 @@ MAX_CAST_IN_FRAME = 3
 EXIT_REVIEW_OPEN = 6
 EXIT_REVIEW_WAITING = 2
 EXIT_REVIEW_REJECTED = 3
+REPORT_FILE = "PREPROD_REVIEW.json"
 
 _STOP = frozenset("""the and with from that this into over onto then than they them their there while where when his her
 its out off for are was were has have had not but all any one two own per via near after before again just only very
@@ -51,6 +58,39 @@ _NIGHT = re.compile(r"\b(night|midnight|moonlit|moonlight|dusk|nighttime)\b", re
 # ------------------------------------------------------------------------------------------------ helpers
 def review_dir(project_dir: Path) -> Path:
     return P.preprod_dir(project_dir) / "review"
+
+
+def keyframes_block(project_dir: Path) -> str:
+    """Why scene keyframes may not be sent now ("" = they may): the last review report says ``keyframes_blocked``, or
+    the report cannot be read. No report (the review never ran) is not a block. Read only."""
+    path = Path(project_dir) / REPORT_FILE
+    if not path.is_file():
+        return ""
+    try:
+        rep = json.loads(path.read_text(encoding="utf-8"))
+        if not rep.get("keyframes_blocked"):
+            return ""
+        n = (rep.get("summary") or {}).get("hard_open")
+    except (OSError, ValueError, AttributeError) as exc:
+        return f"{REPORT_FILE} cannot be read ({type(exc).__name__})"
+    return f"{REPORT_FILE} has {'unresolved' if n is None else n} open HARD finding(s)"
+
+
+def _open_lens_findings(project_dir: Path) -> List[Dict[str, Any]]:
+    """HARD lens findings the last report left open. A code-only run reads no lens answers, so it cannot close them.
+    A report that exists but cannot be read counts as one open finding: what it held is unknown."""
+    path = Path(project_dir) / REPORT_FILE
+    if not path.is_file():
+        return []
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8")).get("findings") or []
+        return [{**f, "note": "from the last full review; only a full review can close it"}
+                for f in hard_open(rows) if f.get("source") != "code"]
+    except (OSError, ValueError, AttributeError, TypeError):
+        unknown = _finding("PRIOR_REVIEW_UNREADABLE", "HARD", None,
+                           f"the last {REPORT_FILE} could not be read, so its open lens findings are unknown; "
+                           "only a full review can close this", lens="report")
+        return [{**unknown, "status": "open"}]
 
 
 def _tokens(text: str) -> List[str]:
@@ -72,12 +112,18 @@ def _beat_text(b: Dict[str, Any]) -> str:
                                                     "foreground_element", "gaze"))
 
 
-def _first_names(bible: Dict[str, Any]) -> Dict[str, str]:
-    out: Dict[str, str] = {}
+def _first_names(bible: Dict[str, Any]) -> Dict[str, Tuple[str, int]]:
+    """{character id: (text that names them, regex flags)}. An ordinary name is its first word, matched as written. A
+    name led by an article ("the farm dog") is the whole phrase after the article, in any case; "a"/"an" counts as an
+    article only before a lower-case word, so a person called "An Nguyen" keeps their name."""
+    out: Dict[str, Tuple[str, int]] = {}
     for c in bible.get("characters") or []:
-        first = (c.get("name") or "").split()[0:1]
-        if first and len(first[0]) >= 3:
-            out[c["id"]] = first[0]
+        words = (c.get("name") or "").split()
+        article = len(words) > 1 and (words[0].lower() == "the"
+                                      or (words[0].lower() in ("a", "an") and words[1][:1].islower()))
+        name = " ".join(words[1:]) if article else "".join(words[:1])
+        if len(name) >= 3:
+            out[c["id"]] = (name, re.I if article else 0)
     return out
 
 
@@ -108,8 +154,8 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
             out.append(_finding("CAST_OVER_FRAME", "WARN", bid,
                                 f"{len(present)} characters in a non-wide frame ({b.get('framing')})"))
         opening = (b.get("opening_state") or "") + " " + (b.get("action_summary") or "")
-        for cid, first in firsts.items():
-            if cid not in present and re.search(rf"\b{re.escape(first)}\b", b.get("opening_state") or ""):
+        for cid, (first, flags) in firsts.items():
+            if cid not in present and re.search(rf"\b{re.escape(first)}\b", b.get("opening_state") or "", flags):
                 out.append(_finding("OPENING_STATE_UNLISTED_CHAR", "HARD", bid,
                                     f"opening_state names {first} ({cid}) who is not in characters_present"))
         for why in beat_axis_findings(b, bible):  # L48: the screen axis is the bible's, never the agent's
@@ -172,14 +218,22 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
         shot_by_beat: Dict[str, List[Dict[str, Any]]] = {}
         for s in manifest.get("shots") or []:
             shot_by_beat.setdefault(P._source_beat_id(s), []).append(s)
+        beat_by_id = {b.get("beat_id"): b for b in beats}
         for s in manifest.get("shots") or []:
             prompt = s.get("compiled_prompt") or ""
             # multi-person shots carry only the primary look in text; the others ride on anchor references
             for cid in [s.get("primary_character_id")] if s.get("primary_character_id") else []:
                 look = (chars.get(cid) or {}).get("look_verbatim") or ""
                 if look and look not in prompt:
-                    out.append(_finding("LOOK_TOKEN_DRIFT", "HARD", s.get("beat_id"),
-                                        f"look of {cid} is missing from the compiled prompt", s.get("shot_id")))
+                    # a face-free insert (hands, body part) leaves the face traits out by design; the rest of the look
+                    # (age, build, skin tone, clothing) must still be there
+                    beat = beat_by_id.get(s.get("beat_id")) or beat_by_id.get(P._source_beat_id(s)) or {}
+                    by_design = (ScreenplayCompiler._is_face_free_insert(beat)
+                                 and ScreenplayCompiler.strip_face_traits(look) in prompt)
+                    why = (f"face traits of {cid} are left out of this face-free insert" if by_design
+                           else f"look of {cid} is missing from the compiled prompt")
+                    out.append(_finding("LOOK_TOKEN_DRIFT", "WARN" if by_design else "HARD", s.get("beat_id"), why,
+                                        s.get("shot_id")))
             loc = locs.get(s.get("location")) or {}
             if loc.get("look_verbatim") and loc["look_verbatim"] not in prompt:
                 out.append(_finding("LOCATION_LOOK_DRIFT", "HARD", s.get("beat_id"),
@@ -190,10 +244,16 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
                     P._source_beat_id(s) == b.get("beat_id") for s in manifest.get("shots") or []):
                 out.append(_finding("BEAT_WITHOUT_SHOT", "HARD", b.get("beat_id"), "beat produced no shot"))
         for s in manifest.get("shots") or []:
-            g = (s.get("generability") or {}).get("level")
-            if g == "RED":
+            # the shot's own rating; without one, its beat's (the keys the send gate reads)
+            beat = beat_by_id.get(s.get("beat_id")) or beat_by_id.get(s.get("shot_id")) or {}
+            level = P.rating_level(s.get("generability")) or P.rating_level(beat.get("generability"))
+            if level == "RED":
                 out.append(_finding("RED_SHOT_OPEN", "HARD", s.get("beat_id"),
                                     "shot is still RED after restage", s.get("shot_id")))
+            elif not level:
+                out.append(_finding("RATING_MISSING", "HARD", s.get("beat_id"),
+                                    "shot has no generability rating: nothing is sent until it is rated "
+                                    "(preprod finish)", s.get("shot_id")))
     return out
 
 
@@ -274,7 +334,7 @@ def _chapter_view(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any]
     chars = {c["id"]: c for c in bible.get("characters") or []}
     shots_by_beat: Dict[str, List[str]] = {}
     for s in manifest.get("shots") or []:
-        lvl = (s.get("generability") or {}).get("level", "?")
+        lvl = P.rating_level(s.get("generability")) or "?"
         shots_by_beat.setdefault(P._source_beat_id(s), []).append(f"{s['shot_id']}:{lvl}")
     lines = [f"# Chapter {ch_id} review view", "",
              "Characters: " + "; ".join(f"{c['id']} = {c.get('name')}" for c in chars.values()),
@@ -437,11 +497,17 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
                               "reviewed_at": P._now_iso(), "code_only": code_only}
     phases: Dict[str, float] = {}
     report["phases_s"] = phases
+    prior_block = bool(keyframes_block(project_dir))
+    carried = _open_lens_findings(project_dir)
 
     def save(code: int) -> Tuple[int, Dict[str, Any]]:
         phases["review_total"] = round(time.perf_counter() - t_all, 3)
         report["exit_code"] = code
-        P._write_json(project_dir / "PREPROD_REVIEW.json", report)
+        if prior_block:   # a rerun that stops early (lens answers missing / rejected) does not lift an earlier block
+            report.setdefault("keyframes_blocked", True)
+        if carried:
+            report.setdefault("findings", carried)   # an early stop keeps the open lens findings on record
+        P._write_json(project_dir / REPORT_FILE, report)
         _write_md(project_dir / "PREPROD_REVIEW.md", report)
         return code, report
 
@@ -459,6 +525,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         if val["rejected"] or val["missing"]:
             return save(EXIT_REVIEW_REJECTED)
         lens_rows = _apply_patches(beats, val["ok"])
+    else:
+        lens_rows = carried
 
     # deterministic auto-fixes (one round): a speaker must be on screen
     auto: List[Dict[str, Any]] = []
@@ -511,18 +579,21 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     t = time.perf_counter()
     final = code_checks(beats, bible, final_manifest)
     phases["code_checks_2"] = round(time.perf_counter() - t, 3)
-    still = {(f["class"], f.get("beat_id"), f.get("shot_id")) for f in final}
+    def key_of(f: Dict[str, Any]) -> Tuple[Any, ...]:
+        # severity is part of the identity: a WARN that turns HARD in the fix round is a new open problem
+        return (f["class"], f["severity"], f.get("beat_id"), f.get("shot_id"))
+
+    still = {key_of(f) for f in final}
     findings: List[Dict[str, Any]] = []
     for f in first:
         f = dict(f)
-        key = (f["class"], f.get("beat_id"), f.get("shot_id"))
-        f["status"] = "open" if key in still else "fixed"
+        f["status"] = "open" if key_of(f) in still else "fixed"
         if f["severity"] == "WARN" and f["status"] == "open":
             f["status"] = "noted"
         findings.append(f)
-    first_keys = {(f["class"], f.get("beat_id"), f.get("shot_id")) for f in first}
+    first_keys = {key_of(f) for f in first}
     for f in final:  # problems the fix round introduced
-        if (f["class"], f.get("beat_id"), f.get("shot_id")) not in first_keys:
+        if key_of(f) not in first_keys:
             g = dict(f)
             g["status"] = "open" if g["severity"] == "HARD" else "noted"
             g["note"] = "introduced by the fix round"
