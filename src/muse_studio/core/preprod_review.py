@@ -29,12 +29,14 @@ try:
     from . import preprod as P
     from .film_ledger_lock import film_ledger_lock
     from .preprod_axis import beat_axis_findings
+    from .director_pass import _contract_mode
     from . import kf_staging
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core.film_ledger_lock import film_ledger_lock
     from core.preprod_axis import beat_axis_findings
+    from core.director_pass import _contract_mode
     from core import kf_staging
     from core.screenplay_compiler import ScreenplayCompiler
 
@@ -115,19 +117,47 @@ def _beat_text(b: Dict[str, Any]) -> str:
 def _first_names(bible: Dict[str, Any]) -> Dict[str, Tuple[str, int]]:
     """{character id: (text that names them, regex flags)}. An ordinary name is its first word, matched as written. A
     name led by an article ("the farm dog") is the whole phrase after the article, in any case; "a"/"an" counts as an
-    article only before a lower-case word, so a person called "An Nguyen" keeps their name."""
+    article only before a lower-case word, so a person called "An Nguyen" keeps their name. A name led by a
+    possessive ("Bryce's student") is the whole phrase, in any case: its first word names someone else."""
     out: Dict[str, Tuple[str, int]] = {}
     for c in bible.get("characters") or []:
         words = (c.get("name") or "").split()
         article = len(words) > 1 and (words[0].lower() == "the"
                                       or (words[0].lower() in ("a", "an") and words[1][:1].islower()))
-        name = " ".join(words[1:]) if article else "".join(words[:1])
+        possessive = len(words) > 1 and re.fullmatch(r"[^\W\d_]+['’]s", words[0], re.I) is not None
+        name = " ".join(words[1:]) if article else (" ".join(words) if possessive else "".join(words[:1]))
         if len(name) >= 3:
-            out[c["id"]] = (name, re.I if article else 0)
+            out[c["id"]] = (name, re.I if article or possessive else 0)
     return out
 
 
+def _unlisted_in(text: str, present: List[str], firsts: Dict[str, Tuple[str, int]]) -> List[Tuple[str, str]]:
+    """[(character id, name)] named in ``text`` who are not in ``present``. A name that only occurs inside a longer
+    name of another character ("Bryce" in "Bryce's student") is that other character's mention, not theirs."""
+    hits = [(cid, name, m.start(), m.end()) for cid, (name, flags) in firsts.items()
+            for m in re.finditer(rf"(?<![\w'’-]){re.escape(name)}(?![\w-])", text, flags)]
+    found: List[Tuple[str, str]] = []
+    for cid, name, a, z in hits:
+        if cid in present or any(o != cid and oa <= a and z <= oz and (oz - oa) > (z - a)
+                                 for o, _, oa, oz in hits):
+            continue
+        if (cid, name) not in found:
+            found.append((cid, name))
+    return found
+
+
 # ------------------------------------------------------------------------------------------------ code checks
+_REMOTE_MODE = re.compile(r"phone|remote|voice|video|\bPA\b|called|off-screen", re.I)  # as director_pass reads a contract
+_INTERCUT_CUT = re.compile(r"intercut|parallel|cross-?cut", re.I)
+
+
+def _is_intercut(b: Dict[str, Any]) -> bool:
+    """A beat marked as one end of an intercut: its line reaches the listener by phone / video / voice (the contract
+    mode ``director_pass`` reads), or its transition says intercut / parallel. director_pass keeps such a location
+    change inside one scene id, so the review does not call it a jump."""
+    return bool(_REMOTE_MODE.search(_contract_mode(b)) or _INTERCUT_CUT.search(str(b.get("transition_in") or "")))
+
+
 def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
                 manifest: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """Deterministic review of the compiled package. HARD = blocks keyframes; WARN = reported."""
@@ -154,17 +184,17 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
             out.append(_finding("CAST_OVER_FRAME", "WARN", bid,
                                 f"{len(present)} characters in a non-wide frame ({b.get('framing')})"))
         opening = (b.get("opening_state") or "") + " " + (b.get("action_summary") or "")
-        for cid, (first, flags) in firsts.items():
-            if cid not in present and re.search(rf"\b{re.escape(first)}\b", b.get("opening_state") or "", flags):
-                out.append(_finding("OPENING_STATE_UNLISTED_CHAR", "HARD", bid,
-                                    f"opening_state names {first} ({cid}) who is not in characters_present"))
+        for cid, first in _unlisted_in(b.get("opening_state") or "", present, firsts):
+            out.append(_finding("OPENING_STATE_UNLISTED_CHAR", "HARD", bid,
+                                f"opening_state names {first} ({cid}) who is not in characters_present"))
         for why in beat_axis_findings(b, bible):  # L48: the screen axis is the bible's, never the agent's
             out.append(_finding("AXIS_MISMATCH", "HARD", bid, why))
         if b.get("location") not in locs:
             out.append(_finding("LOCATION_UNKNOWN", "HARD", bid, f"location {b.get('location')} is not in the bible"))
         if prev is not None:
             same_scene = prev.get("scene_id") == b.get("scene_id") and b.get("scene_id")
-            if same_scene and prev.get("location") != b.get("location"):
+            if same_scene and prev.get("location") != b.get("location") and not (
+                    _is_intercut(prev) or _is_intercut(b)):
                 out.append(_finding("LOCATION_JUMP", "HARD", bid,
                                     f"scene {b.get('scene_id')} changes location {prev.get('location')} -> "
                                     f"{b.get('location')} without a new scene"))
