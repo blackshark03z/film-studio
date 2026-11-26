@@ -42,7 +42,7 @@ def resolve(speaker: Optional[str], present: Sequence[str], scene_cast: Sequence
             authored: Optional[str] = None) -> Tuple[Optional[str], str]:
     """(addressee, source). `source` is one of AUTHORED / ONE_OTHER / AMBIGUOUS / NONE; an ambiguous or missing addressee is None.
 
-    `present` = characters in frame, `scene_cast` = everyone in the scene (an off-frame listener can still be named)."""
+    `present` = characters in frame, `scene_cast` = who else may be named off-frame (preprod: seen earlier in the scene)."""
     if isinstance(authored, str) and authored.strip():
         return authored.strip(), AUTHORED
     in_frame = [c for c in dict.fromkeys(present) if c != speaker]
@@ -112,7 +112,8 @@ def chunk_issues(beat: Mapping[str, Any], char_ids: Sequence[str]) -> Tuple[List
     errors: List[str] = []
     warnings: List[str] = []
     speaker = beat.get("speaker")
-    present = [c for c in beat.get("characters_present") or [] if isinstance(c, str)]
+    cast = beat.get("characters_present")
+    present = [c for c in cast if isinstance(c, str)] if isinstance(cast, list) else []
     addr = beat.get("addressee")
     if addr is not None and not valid_value(addr, char_ids):
         errors.append(f"addressee {addr!r} is not a bible CHAR id, SELF, VO, CROWD, OFFSCREEN:<who> or PHONE:<who>")

@@ -1213,6 +1213,17 @@ def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[st
     return errors, warnings
 
 
+def _bible_answer(project_dir: Path, man: Dict[str, Any]) -> Tuple[Optional[Any], Optional[str]]:
+    """The bible answer, with `addressee_v1` / `persona_v1` of the existing story_bible.json carried into its
+    world_rules: the flags the task text was written with also drive validation and the rebuild."""
+    ans, err = _load_answer(Path(man["bible"]["answer"]))
+    flags = _project_flags(project_dir)
+    carried = {mod.FLAG: True for key, mod in (("persona", persona_mod), ("addressee", addr_mod)) if flags[key]}
+    if carried and isinstance(ans, dict) and isinstance(ans.get("world_rules"), dict):
+        ans = {**ans, "world_rules": {**ans["world_rules"], **carried}}
+    return ans, err
+
+
 def validate_answers(project_dir: Path) -> Dict[str, Any]:
     """Validate bible + every chunk answer. Writes `<P>/preprod/validation.json`."""
     project_dir = Path(project_dir).resolve()
@@ -1220,7 +1231,7 @@ def validate_answers(project_dir: Path) -> Dict[str, Any]:
     segments = _read_json(preprod_dir(project_dir) / "segments.json")
     seg_by_id = {s["id"]: s for s in segments}
     result: Dict[str, Any] = {"checked_at": _now_iso(), "missing": [], "rejected": {}, "warnings": [], "ok": []}
-    bible, err = _load_answer(Path(man["bible"]["answer"]))
+    bible, err = _bible_answer(project_dir, man)
     if err == "missing":
         result["missing"].append("bible")
     elif err:
@@ -1383,7 +1394,7 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
                   ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
     """Answers -> (story_bible, beats, merge_stats). Pure function of the answer files."""
     seg_by_id = {s["id"]: s for s in segments}
-    bible_ans, _ = _load_answer(Path(man["bible"]["answer"]))
+    bible_ans, _ = _bible_answer(project_dir, man)
     bible = build_story_bible(bible_ans, man["source_path"])
     bible["world_rules"][ScreenplayCompiler.REQUEST_10S_KEY] = ScreenplayCompiler.request_10s_for_project(project_dir)
     bible["world_rules"][ScreenplayCompiler.DIRECTOR_PASS_KEY] = ScreenplayCompiler.director_pass_for_project(project_dir)
@@ -1428,6 +1439,7 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
                 scene_cast[key].append(c)
 
     beats: List[Dict[str, Any]] = []
+    seen_cast: Dict[str, List[str]] = {}   # addressee_v1: a later arrival is never the listener of an earlier line
     for b in raw:
         ch = b["_chunk"]
         dlg_ids = list(b.get("dialogue") or [])
@@ -1436,6 +1448,8 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
         all_ids = sorted(dlg_ids + nar_ids + snd_ids)
         present = list(b.get("characters_present") or [])
         speaker_id = b.get("speaker") if dlg_ids else None
+        earlier = list(seen_cast.get(b["_scene"], []))
+        seen_cast.setdefault(b["_scene"], []).extend(present)
         base: Dict[str, Any] = {
             "chapter_id": ch["chapter_id"],
             "chapter_title": ch["chapter_title"],
@@ -1461,6 +1475,8 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
         for k in ("camera_angle", "subtext", "transition_in"):
             if _nonempty_str(b.get(k)):
                 base[k] = b[k].strip()
+        if persona_mod.enabled(bible) and _nonempty_str(b.get("performance")):
+            base["performance"] = b["performance"].strip()
         if b.get("is_flashback"):
             base["is_flashback"] = True
         if isinstance(b.get("target_trim_duration_s"), (int, float)) and b["target_trim_duration_s"] > 0:
@@ -1486,7 +1502,7 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
             scene_others = [c for c in scene_cast.get(base["scene_id"], []) if c != speaker_id]
             addressee = b.get("addressee")
             if addr_on:   # addressee_v1: one other person -> that one; 3+ with none authored -> unresolved, not guessed
-                addressee, src = addr_mod.resolve(speaker_id, present, scene_cast.get(base["scene_id"], []), addressee)
+                addressee, src = addr_mod.resolve(speaker_id, present, earlier, addressee)
                 if src == addr_mod.ONE_OTHER:
                     bump("addressee")
                 elif src == addr_mod.AMBIGUOUS:
@@ -1527,8 +1543,11 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
             if side:
                 base["listener_side"] = side
             props_note = "; ".join(f"{k}: {v}" for k, v in (b.get("prop_states") or {}).items())
+            who = char[speaker_id]["name"]
+            if addressee or not addr_on:   # addressee_v1 unresolved: no arrow, so no reader takes "no one" as a name
+                who += f" -> {addr_name}"
             base["contract"] = (
-                f"{char[speaker_id]['name']} -> {addr_name}; listener {anchor}{' ' + side if side else ''}; "
+                f"{who}; listener {anchor}{' ' + side if side else ''}; "
                 f"gaze {gaze or 'axis'}" + (f"; props {props_note}" if props_note else ""))
         if gaze:
             base["gaze"] = gaze

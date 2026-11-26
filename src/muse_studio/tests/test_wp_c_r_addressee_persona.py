@@ -276,3 +276,41 @@ def test_inputs_hash_ignores_the_new_fields_unless_their_flag_is_on():
     c = _bible()
     c["world_rules"]["addressee_v1"] = True
     assert dw.inputs_sha256(c) != base
+
+
+# ------------------------------------------------------------------------------------------------ review fixes
+def test_flags_set_only_in_story_bible_json_survive_validation_and_rebuild(tmp_path):
+    _write_flag(tmp_path / "proj", addressee_v1=True, persona_v1=True)
+    answer = _three_bible()                                    # the answer itself carries no flag
+    answer["characters"][0].update(copy.deepcopy(PERSONA))
+    kw = {"characters_present": ["CHAR_ANDRE", "CHAR_BRYCE", "CHAR_MAE"], "performance": "Andre smiles."}
+    bible, beats, stats = _merge(tmp_path, answer, kw)
+    assert bible["world_rules"]["addressee_v1"] is True and bible["world_rules"]["persona_v1"] is True
+    assert bible["characters"][0]["traits"] == PERSONA["traits"]
+    a = _andre(beats)
+    assert "addressee" not in a and len(stats["addressee_ambiguous"]) == 1
+    assert a["performance"] == "Andre smiles."
+    assert "->" not in a["contract"] and "no one" not in a["contract"]
+    result = pp.validate_answers(tmp_path / "proj")
+    assert any("ADDRESSEE_AMBIGUOUS" in w for w in result["warnings"])
+
+
+def test_flag_off_merge_ignores_performance_and_keeps_the_contract_arrow(tmp_path):
+    _, beats, _ = _merge(tmp_path, _three_bible(), {"performance": "Andre smiles."})
+    a = _andre(beats)
+    assert "performance" not in a and a["contract"].startswith("Andre Quinn -> ")
+
+
+def test_a_later_arrival_is_not_the_listener_of_an_earlier_solo_line(tmp_path):
+    _, beats, _ = _merge(tmp_path, _three_bible(addressee_v1=True), {"characters_present": ["CHAR_ANDRE"]})
+    first = _andre(beats)
+    earlier = beats[:beats.index(first)]
+    seen = {c for b in earlier if b["scene_id"] == first["scene_id"] for c in b["characters_present"]} - {"CHAR_ANDRE"}
+    assert first.get("addressee") == (next(iter(seen)) if len(seen) == 1 else None)
+
+
+def test_malformed_cast_is_rejected_without_a_crash(tmp_path):
+    chunk, seg_by_id = _chunk_and_segs(tmp_path)
+    ans = _dlg_answer(chunk, seg_by_id)
+    next(b for b in ans["beats"] if b.get("speaker"))["characters_present"] = 1
+    assert pp.validate_chunk(ans, chunk, seg_by_id, _three_bible(addressee_v1=True))[0]
