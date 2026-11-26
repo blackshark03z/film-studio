@@ -14,7 +14,7 @@ import math
 import unicodedata
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from . import dialogue_budget as _budget
@@ -415,6 +415,22 @@ class ScreenplayCompiler:
 
     SOLO_CAST_CLAUSE = "Only this character in frame, same cast and wardrobe as the reference."
 
+    @staticmethod
+    def inframe_group_keyframe(blk: Optional[Mapping[str, Any]], primary_cid: Optional[str], is_multi_person: bool,
+                               chars_present: Sequence[str]) -> bool:
+        """blocking_v1, non-wide tiers: True when the keyframe must draw every ``in_frame`` person as a group (the video
+        prompt names them all): two or more in frame, the primary one of them, and the legacy single / clean-pair
+        subject would draw a different cast. Shared by the keyframe subject and the keyframe key (so a still drawn
+        before this rule is never reused)."""
+        if not blk or blk.get("tier") == "wide":
+            return False
+        in_frame = list(dict.fromkeys(str(c) for c in blk.get("in_frame") or [] if c))
+        if len(in_frame) < 2 or not primary_cid or primary_cid not in in_frame:
+            return False
+        cast = [str(c) for c in chars_present or []]
+        pair_ok = bool(is_multi_person) and len(cast) >= 2 and len(in_frame) == 2 and set(in_frame) == set(cast[:2])
+        return not pair_ok
+
     @classmethod
     def _inframe_cast_clause(
         cls, clause: str, blk: Mapping[str, Any], primary_cid: Optional[str], char_map: Mapping[str, Mapping[str, Any]],
@@ -435,7 +451,7 @@ class ScreenplayCompiler:
         if not others:
             return clause
         if clause == cls.SOLO_CAST_CLAUSE:
-            clause = "Show only the people named here, same cast and wardrobe as the references."
+            clause = "Show only the people in this shot, same cast and wardrobe as the references."
         elif len(in_frame) >= 3 and clause.startswith("Both characters "):
             clause = "All characters " + clause[len("Both characters "):]
         labels: List[str] = []
@@ -1261,6 +1277,8 @@ class ScreenplayCompiler:
                 ctx_parts.append(os_tag + hashlib.sha256(opening_state.encode("utf-8")).hexdigest()[:8])
             if blk:  # blocking_v1: a still drawn under one blocking/plate never serves another (before ps_, kept last)
                 ctx_parts.append(_blocking.fingerprint(blk))
+                if cls.inframe_group_keyframe(blk, primary_cid, is_multi, chars_present):
+                    ctx_parts.append("ig1")   # WP-A: this still draws every in-frame person, not the legacy subject
             if cs is not None:  # causal_state_v1: the still is drawn from state_in, not the action (before ps_)
                 ctx_parts.append("cs_" + hashlib.sha256(f"{kf_context}|cs1".encode("utf-8")).hexdigest()[:8])
             if prop_state_carried:  # D2: a prop gone since an earlier beat must not reuse a keyframe drawn with it

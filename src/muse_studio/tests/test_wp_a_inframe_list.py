@@ -105,7 +105,7 @@ def test_authored_mouth_action_belongs_to_the_primary_listeners_stay_closed():
 
 def test_clause_does_not_freeze_positions_and_dedups_ids():
     p = _compile(True)["S4"]["compiled_prompt"]
-    assert "keeps the positions" not in p and "Show only the people named here" in p
+    assert "keeps the positions" not in p and "Show only the people in this shot" in p
     cm = {c["id"]: c for c in fx.bible()["characters"]}
     dup = ScreenplayCompiler._inframe_cast_clause(SOLO, {"in_frame": [A, B, B]}, A, cm)
     assert dup.count("Bryce") == 1 and "listens, mouth closed" in dup
@@ -154,6 +154,23 @@ def test_keyframe_keeps_legacy_subject_for_one_person_and_a_clean_pair(tmp_path)
     joined = "\n".join(k.prompt for k in kfs)
     assert "Single character matching the reference image exactly" in joined
     assert "Two characters in frame facing each other" in joined and "Group shot" not in joined
+
+
+def test_keyframe_key_changes_only_where_the_keyframe_subject_changes():
+    on = _compile(True)
+    assert "ig1" in on["D2"]["keyframe_key"].split("__")
+    assert "ig1" in on["T5"]["keyframe_key"].split("__")
+    for bid in ("D3", "W1"):                       # one person / wide group: subject unchanged, key unchanged
+        assert "ig1" not in on[bid]["keyframe_key"].split("__")
+    off = _compile(False)
+    assert all("ig1" not in s["keyframe_key"].split("__") for s in off.values())
+
+
+def test_group_subject_names_a_duplicate_id_once(tmp_path):
+    beat = _beat("DUP", [A, B, B], "Medium Shot", A, "Hi.", "He nods.")
+    _, kfs = _kf_prompts(tmp_path, [beat])
+    joined = "\n".join(k.prompt for k in kfs)
+    assert "Group shot, 2 people" in joined
 
 
 def test_keyframe_legacy_when_primary_not_in_frame(tmp_path):
