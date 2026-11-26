@@ -278,6 +278,11 @@
   `allow_unrated` / `allow_open_review` default False: the farmer s2 run spec must have ratings + a closed review.
   Disk: Owner OK'd deleting film07_first_shift + p1_farmer_demo offload (junctions removed): C: 25.9 GB, D: 7.6 GB.
   Main tests after both merges: 296 passed (8 files). Causal + Sound resumed after the 5-hour limit; Blocking v2 + Dialogue wait on Codex.
+- 2026-11-26 merged Causal state WP claude/pensive-cray-14adff (1298c748 -> merge 24b52d49): causal_state_v1 (KF
+  drawn from state_in, video prompt carries the change) + treatment_v1 (treatment climax/locked-off rule), both default
+  OFF via bible world_rules; multi-action compile lint (warning only). Codex 3 rounds, 0 High. Main tests: 299 passed,
+  4 skipped (11 files: causal, compiler, golden film03, blocking v1/v2, keyframe, take_chaining, lane_design, framing).
+  Farmer s2 Phase A re-run on 9630067d: READY (47/47 rated, 0 RED, review closed, 67 design + 81 takes).
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
