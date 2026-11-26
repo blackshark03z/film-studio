@@ -271,6 +271,13 @@
   B lane_plan plans turnarounds/plates only for cast/locations used (13 wasted AP1-s2 design sends), C framing gate
   attributes "X seen from behind" to X. Coordinator reviews, commits on the branch, merges. farmer_s2 preprod defects
   1-4 routed to the Gates WP.
+- 2026-11-26 merged to main: codex/s2-fixes (c99bcded -> merge 621dc86e; coordinator ran 219 tests on the branch,
+  all pass) and Gates WP claude/quizzical-cohen-ec545e (1a81b7ef -> merge f0a60338: stale audits refused, RED and
+  unrated shots never sent unless spec `allow_unrated`, KF_* stills wait for an open preprod review unless
+  `allow_open_review`, resumed waves re-checked, kept-runtime estimate; Codex r3 0 High). New spec keys
+  `allow_unrated` / `allow_open_review` default False: the farmer s2 run spec must have ratings + a closed review.
+  Disk: Owner OK'd deleting film07_first_shift + p1_farmer_demo offload (junctions removed): C: 25.9 GB, D: 7.6 GB.
+  Main tests after both merges: 296 passed (8 files). Causal + Sound resumed after the 5-hour limit; Blocking v2 + Dialogue wait on Codex.
 - AP1 wall time 12:48-16:02Z (194 min, 90 Muse jobs, 47 shots / 470 s): 110 min in autopilot runs (Muse job live
   87 min; render wait avg 74 s still / 111 s video); 84 min between runs = agent review, restage, code fix,
   runtime builds and state surgery (35 manual steps). Last 4 rounds were one shot (S603).
