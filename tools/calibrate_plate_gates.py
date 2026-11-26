@@ -108,7 +108,7 @@ def kf_cal() -> dict:
     rows = []
     s = AGY + "/assets/setups"
     am = json.loads(Path(AGY + "/shots_manifest.json").read_text(encoding="utf-8"))
-    shot_framing = {x.get("beat_id"): x.get("framing", "") for x in (am["shots"] if isinstance(am, dict) else am)}
+    shot_framing = {x.get("shot_id"): x.get("framing", "") for x in (am["shots"] if isinstance(am, dict) else am)}
     m = s + "/LOC_FARMYARD__master_plate.png"
     r = s + "/LOC_FARMYARD__reverse_plate.png"
     for kf in sorted(glob.glob(s + "/KF_S4*.png")):
@@ -117,8 +117,9 @@ def kf_cal() -> dict:
             continue
         given_rev = sid in AGY_REV_KFS
         own, other = (r, m) if given_rev else (m, r)
-        res = pg.kf_plate_check(kf, own, other)
-        rows.append({"kf": Path(kf).stem, "given": "reverse" if given_rev else "master", "framing": shot_framing.get(sid, ""),
+        fr = shot_framing.get(sid, "")
+        res = pg.kf_plate_check(kf, own, other, framing=fr)
+        rows.append({"kf": Path(kf).stem, "given": "reverse" if given_rev else "master", "framing": fr,
                      "truth": "mismatch" if given_rev else "match", **res})
     # farmer25: own = location master, other = hflip(master)
     f25 = Path("D:/FilmStudio/projects/farmer25")
@@ -134,7 +135,7 @@ def kf_cal() -> dict:
             continue
         seen.add(str(kfp))
         flipped = Image.open(mp).transpose(Image.FLIP_LEFT_RIGHT)
-        res = pg.kf_plate_check(str(kfp), str(mp), flipped)
+        res = pg.kf_plate_check(str(kfp), str(mp), flipped, framing=sh.get("framing", ""))
         rows.append({"kf": f"f25:{kfp.stem}", "given": "master", "truth": "match",
                      "framing": sh.get("framing", ""), **res})
     def stats(sub):
@@ -148,7 +149,7 @@ def kf_cal() -> dict:
                 "abstain": len(sub) - len(decided), "accuracy_decided": round(correct / max(1, len(decided)), 3)}
     agy = [x for x in rows if not x["kf"].startswith("f25:")]
     f = [x for x in rows if x["kf"].startswith("f25:")]
-    return {"KF_MARGIN": pg.KF_MARGIN, "agy": stats(agy), "farmer25": stats(f), "all": stats(rows),
+    return {"KF_MARGIN": pg.KF_MARGIN, "KF_MARGIN_MEDIUM": pg.KF_MARGIN_MEDIUM, "agy": stats(agy), "farmer25": stats(f), "all": stats(rows),
             "agy_rows": agy, "f25_rows": f}
 
 
@@ -156,9 +157,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--kf-only", action="store_true", help="skip the mirror calibration")
     a = ap.parse_args()
     rng = random.Random(a.seed)
-    mc = mirror_cal(rng)
+    mc = {} if a.kf_only else mirror_cal(rng)
     kc = kf_cal()
     full = {"mirror": mc, "kf": kc}
     Path(a.out).write_text(json.dumps(full, indent=1, default=str), encoding="utf-8")
