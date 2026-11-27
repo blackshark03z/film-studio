@@ -24,6 +24,7 @@ try:
     from . import causal_state as _causal
     from . import location_graph as _lgraph
     from . import persona as _persona
+    from . import ambience_lint as _ambience
     from . import keyframe_bindings as _kfb
     from .design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 except ImportError:
@@ -34,6 +35,7 @@ except ImportError:
     from core import causal_state as _causal
     from core import location_graph as _lgraph
     from core import persona as _persona
+    from core import ambience_lint as _ambience
     from core import keyframe_bindings as _kfb
     from core.design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 
@@ -1046,6 +1048,7 @@ class ScreenplayCompiler:
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
         silent_mouth_on = (bible.get("world_rules") or {}).get("silent_mouth_v1") is True   # default OFF
         wording_on = (bible.get("world_rules") or {}).get("wording_lint_v1") is True   # default OFF
+        ambience_on = _ambience.enabled(bible)   # ambience_lint_v1 (default OFF)
         cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
         edge_on = blk_states is not None and _blocking.edge_enabled(bible)   # presence_edge_v1 (default OFF)
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
@@ -1370,7 +1373,8 @@ class ScreenplayCompiler:
                 speech_lead = f"Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim:"
                 tail_text = "Mouth closes cleanly and lingering gaze holds quiet emotional weight."
                 # blocking_v1 (WP-O): the speaker is not in the picture, so nothing asks for their lips or body
-                if blk and primary_cid and primary_cid not in (blk.get("in_frame") or []):
+                speaker_off = bool(blk and primary_cid and primary_cid not in (blk.get("in_frame") or []))
+                if speaker_off:
                     pname = str((char_map.get(primary_cid) or {}).get("name") or "").strip() or str(primary_cid)
                     pre_window = (
                         f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouths closed, natural breath. "
@@ -1388,6 +1392,18 @@ class ScreenplayCompiler:
                 else:
                     off_line = ""
 
+                sound_line = f"{ambient}, no background music."
+                if ambience_on:   # ambience_lint_v1: the line is the only voice; the beat's tag sets its perspective
+                    from muse_studio.core import director_pass as _dpass
+
+                    cleaned, dropped = _ambience.lint(ambient)
+                    if dropped:
+                        causal_warnings.append(
+                            f"AMBIENCE_VOCAL_REMOVED ({beat_id}): left out of the dialogue shot's ambience: "
+                            + "; ".join(f"'{d}'" for d in dropped))
+                    note = _ambience.perspective(_dpass._addressee(b), speaker_off)
+                    sound_line = f"{cleaned}, no background music." + (f" {note}" if note else "")
+
                 prompt = (
                     f"Image 1 is the exact first frame of the shot, {framing_p}, {locked_gaze}. "
                     f"Start exactly from image 1. {dlg_cam_clause} "
@@ -1400,7 +1416,7 @@ class ScreenplayCompiler:
                     f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
                     f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                     f"No further words from anyone after the line. "
-                    f"Sound design: {ambient}, no background music. "
+                    f"Sound design: {sound_line} "
                     f"{cast_clause} "
                     f"No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens."
                 ).strip()
@@ -1421,7 +1437,7 @@ class ScreenplayCompiler:
                             f"Start exactly from image 1. {dlg_cam_clause} "
                             f"Single continuous unedited take, zero scene cuts, zero camera angle changes. {cinema_extra_str}"
                         ),
-                        "Sound": f"{ambient}, no background music.",
+                        "Sound": sound_line,
                         "Restrictions": "No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens.",
                     }
             else:
