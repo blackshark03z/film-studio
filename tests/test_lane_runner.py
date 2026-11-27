@@ -2921,6 +2921,28 @@ def test_speed_t_settled_fact_survives_a_second_restart(tmp_path):
         [("job-live", ["s1"], False), ("job-reg", ["s2"], True)]
 
 
+def test_speed_t_settled_fact_survives_a_state_save_during_start_up_intake(tmp_path):
+    """Recovery r2 H2: on the second restart another job's intake queues its qc-audit (post.qc DEFERRED), which saves the
+    state before the previous facts are restored; the save keeps them, so s2 stays under job-reg (no refund)."""
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1", "s2"])], accounts=("A", "B"), intake_retries=0)
+    seed_journal(Path(plan["logs_dir"]), *_live_and_reg())
+    fake = Fake()
+    fake.intake_override = _reg_intake
+    run(plan, fake)
+    seed_journal(Path(plan["logs_dir"]), entry("x", lease_key="L-a-other", jd="job-other", ids=["s9"]))
+    fake2 = Fake()
+    fake2.intake_override = lambda w, n: ({"ok": True, "code": "OK", "state": "SETTLED",
+                                           "children": [{"slot_id": "s9", "state": "REGISTERED"}],
+                                           "post": {"qc": "DEFERRED", "broker_settled": True}}
+                                          if w == "other" else None)
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1", "s2"])], accounts=("A", "B"), intake_retries=0)   # restart
+    row = run(plan, fake2)["waves"]["w1"]
+    assert "job-other" in intake_jobs(fake2) and fake2.of("acquire") == []
+    assert row["custody_unsent"] == []
+    assert [(j["job_dir"], j["ids"], j.get("settled", False)) for j in row["custody_jobs"]] == \
+        [("job-live", ["s1"], False), ("job-reg", ["s2"], True)]
+
+
 def test_speed_t_settled_fact_ends_with_its_held_sibling(tmp_path):
     plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1", "s2"])], accounts=("A", "B"), intake_retries=0)
     seed_journal(Path(plan["logs_dir"]), *_live_and_reg())

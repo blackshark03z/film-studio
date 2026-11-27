@@ -599,6 +599,9 @@ class LaneRunner:
         # speed-t custody table (see _custody_job): jobs a live or unresolved producer may still send for, and jobs the
         # start-up intake settled. Keyed by the shot ids the job itself recorded, never by the current plan.
         self._custody_jobs: List[Dict[str, Any]] = []
+        # recovery r2 H2: the previous run's settled facts, read before any start-up intake can save the state; kept in
+        # every save until they are restored (or dropped) after the intake loop, so a save in between cannot lose them
+        self._prior_settled: List[Any] = []
         # WP-S1 part 3: feed(wave, state, detail) -> (new waves, stop reason) is called OUTSIDE the lock, after a wave was
         # saved DONE/FAILED. Not a plan key; None (the default) is today's behaviour on every path.
         self.feed = feed
@@ -1072,6 +1075,9 @@ class LaneRunner:
         self.resumed = report
         prior = self._read_prior_state() if self.plan["resume"] else {}
         # T4: qc-audits the previous run left queued stay owed (the job DB keeps the truth; this is only the pointer)
+        if self.speed_t:
+            got = self._read_prior_state().get("custody_settled")
+            self._prior_settled = list(got) if isinstance(got, list) else []
         carried = self._read_prior_state().get("qc_deferred")
         for jd in carried if isinstance(carried, list) else []:
             if isinstance(jd, str) and jd:
@@ -1177,7 +1183,8 @@ class LaneRunner:
                 self._hold_account(acct, f"startup custody: {jd} not settled ({lk})")
                 self._custody_jobs.append(self._custody_job(e, lk, jd, "startup intake not proven settled", res=res))
         if self.speed_t:   # recovery r1 H1: settled facts of an earlier start-up whose held sibling is still held
-            self._restore_settled_facts(self._read_prior_state().get("custody_settled"))
+            self._restore_settled_facts(self._prior_settled)
+            self._prior_settled = []
         if self.plan["resume"]:
             done_before = {wid: wv for wid, wv in (prior.get("waves") or {}).items() if isinstance(wv, Mapping)}
             for wid, w in self.waves.items():
@@ -1290,11 +1297,15 @@ class LaneRunner:
         would call their shots unsent and refund them."""
         jobs = list(self._custody_jobs)
         held = sorted({str(j["lease_key"]) for j in jobs if not j["settled"]})
-        if not held:
-            return []
-        return [{**{k: v for k, v in j.items() if k not in ("ids", "dropped", "while")},
-                 "ids": None if j["ids"] is None else sorted(j["ids"]), "dropped": sorted(j["dropped"]), "while": held}
-                for j in jobs if j["settled"]]
+        out: List[Dict[str, Any]] = [] if not held else [
+            {**{k: v for k, v in j.items() if k not in ("ids", "dropped", "while")},
+             "ids": None if j["ids"] is None else sorted(j["ids"]), "dropped": sorted(j["dropped"]), "while": held}
+            for j in jobs if j["settled"]]
+        # recovery r2 H2: start-up has not decided the previous run's facts yet (a save from a start-up intake): keep them
+        seen = {(str(f.get("lease_key") or ""), str(f.get("job_dir") or "")) for f in out}
+        out += [dict(f) for f in list(self._prior_settled) if isinstance(f, Mapping)
+                and (str(f.get("lease_key") or ""), str(f.get("job_dir") or "")) not in seen]
+        return out
 
     def _restore_settled_facts(self, facts: Any) -> None:
         """Take back the previous run's settled facts while one of the jobs they stood beside is still held (a released
