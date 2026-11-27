@@ -922,7 +922,7 @@ def _beat_line(b: Mapping[str, Any], shots: Mapping[str, List[str]]) -> str:
     return (f"- {b['beat_id']} ({b.get('shot_id')}) [{b.get('chapter_id')} {b.get('scene_id', '')}] {b.get('location')} "
             f"present={b.get('characters_present')} framing={b.get('framing')} gaze={b.get('gaze', '-')} "
             f"segments={b.get('segment_ids')}\n"
-            f"    action: {b.get('action_summary')}\n    opening: {b.get('opening_state')}\n"
+            f"    action_summary: {b.get('action_summary')}\n    opening_state: {b.get('opening_state')}\n"
             f"    {who}: {spoken}"
             + (f"\n    sound: {b.get('sound_cues')}" if b.get("sound_cues") else "")
             + (f"\n    {' '.join(extra)}" if extra else "")

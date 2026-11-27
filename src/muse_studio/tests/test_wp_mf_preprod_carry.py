@@ -380,3 +380,16 @@ def test_model_added_bridge_beat_with_its_shot_is_not_beat_without_shot():
     rows = [f for f in rv.code_checks(beats, {"characters": [], "locations": []}, man)
             if f["class"] == "BEAT_WITHOUT_SHOT"]
     assert [f["beat_id"] for f in rows] == ["B6"]
+
+
+def test_review_and_director_views_label_beat_fields_by_their_patch_names():
+    # A view that prints "opening:" makes lens models patch a field named "opening", which the gate rejects.
+    beat = {"beat_id": "B001", "shot_id": "S001", "chapter_id": "CH01", "location": "LOC_A",
+            "characters_present": ["CHAR_A"], "framing": "Medium Shot",
+            "action_summary": "He sits.", "opening_state": "He sits on the bench."}
+    view = rv._chapter_view("CH01", [beat], {"characters": [{"id": "CHAR_A", "name": "A"}]}, {"shots": []}, [])
+    line = pd._beat_line(beat, {})
+    for text in (view, line):
+        labels = set(re.findall(r"^\s+([a-z_]+): ", text, re.M)) - {"shots", "props", "sound", "VO", "silent"}
+        assert {"action_summary", "opening_state"} <= labels
+        assert labels <= set(rv.PATCH_FIELDS) | set(pd.BEAT_FIELDS), labels

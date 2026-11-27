@@ -896,7 +896,7 @@ def _chapter_view(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any]
         lines.append(
             f"- {b['beat_id']} [{b.get('scene_id', '')}] {b.get('location')} present={b.get('characters_present')} "
             f"framing={b.get('framing')} gaze={b.get('gaze', '-')}\n"
-            f"    action: {b.get('action_summary')}\n    opening: {b.get('opening_state')}\n"
+            f"    action_summary: {b.get('action_summary')}\n    opening_state: {b.get('opening_state')}\n"
             f"    {who}: {spoken[:160]}\n    shots: {', '.join(shots_by_beat.get(b['beat_id'], [])) or '-'}"
             + (f"\n    props: {b['prop_states']}" if b.get("prop_states") else ""))
     mine = [f for f in code_found if any(b["beat_id"] == f.get("beat_id") and b.get("chapter_id") == ch_id
