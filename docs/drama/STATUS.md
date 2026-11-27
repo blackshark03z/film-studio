@@ -36,6 +36,18 @@
   off-set (S023-S033); S037/S041/S042 keep the truck (state says "at the frame edge"). rt -40 = c1f99daf
   (tag studio-rt-20261127-40) -> s3-exec uses -40, sets the flag, re-designs + requeues S019/S023/S027/S031.
   Codex loop for still_scope closed (2 rounds: impl review + this fix; no r2 review per scope freeze).
+- 2026-11-27 ~19:35Z agy packs reviewed (Codex sol r1, reviews in D:/film-work/_agy/<pack>/REVIEW_r1.md):
+  - MERGED (pushed, main 6ba10189): Pack D test-reliability 7518dee6 (NO_HIGH); Pack B SDH dea9596f (flag sdh_v1
+    OFF, NO_HIGH; OPEN Mediums: bgm_file music stop/start false cues, ON PHONE label needs model_first_preprod_v1,
+    negated ambience still cued); Pack A OTIO 6ba10189 (flag otio_export_v1 OFF; coordinator fixed the High - export
+    error -> report.otio_error, no master abort - and muted A2/A3 stems; OPEN Mediums: dissolve rounding drift,
+    last clip padded past source). Tests on merged tree: 203+168+151 pass, 0 fail.
+  - NOT merged: Pack C bench-report, 5 High (--json can overwrite project files, stop_reason leaks account id,
+    lane_run wall dropped, 0 rows reports PASS, QC overlap double-counted) -> returned to agy, round 1 of 2.
+  - speed-t (NOW-6): Codex finish done, review still HIGH_FOUND (legacy recovery can resend a live producer's shot;
+    REGISTERED sibling refunded and re-picked). Committed on its branch f701a195, NOT merged. Structural; Owner
+    decides after s3 ships.
+  - s3: lane round 7 sending videos (wave ap7_video_7 at 19:29Z), 27 verified clips; S019/S023/S027 requeue next.
 - 2026-11-27 ~19:30Z Codex finish lanes merged to main (flags OFF; coordinator reran targeted tests on each merge):
   NEXT-13 4c1d9075 (86 pass), WP-MF2 845b2803 (452 pass), NEXT-10 3b178f90 (178 pass; Codex r2 High "web merge
   skips the verdict gate" fixed by coordinator in f84d4bb5 + test), NEXT-9 f18ca480 (495 + 86 pass).
