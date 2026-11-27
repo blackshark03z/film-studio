@@ -382,3 +382,14 @@ def test_engine_rejects_when_no_usable_pre_drift_window_exists(clip, monkeypatch
     assert res["verdict"] == "REJECT"
     assert any(d.startswith("DEFECT_TAKE_SIZE_DRIFT: origin=MODEL;") for d in res["defects"])
     assert not any(w.startswith("TAKE_DRIFT_TRIMMED") for w in res["warnings"])
+
+
+def test_engine_records_the_drift_cap_so_a_later_stage_cannot_stretch_into_the_drift(clip, monkeypatch):
+    samples = _samples([1.0] * 10 + [0.25] * 6)
+    monkeypatch.setattr(TD, "analyse_clip", lambda *a, **k: samples)
+    start = TD.drift_spans(_silent(), samples, None)[0]["from_s"]
+    res = FilmQCEngine.evaluate_generated_clip(clip, _silent(), min_duration_s=2.0)
+    cap = res["metrics"]["trim_window"]["drift_cap_s"]
+    assert cap == round(start - TD.STEP_S, 2) and res["metrics"]["trim_window"]["trim_out_s"] <= cap
+    off = {k: v for k, v in _silent().items() if k != "take_drift_gate"}      # flag off: no gate, no cap recorded
+    assert "drift_cap_s" not in FilmQCEngine.evaluate_generated_clip(clip, off, min_duration_s=2.0)["metrics"]["trim_window"]

@@ -2188,8 +2188,13 @@ class Ctx:
         report = _read_json(self.muse / "qc_audit_report.json", {}) or {}
         scoped = "audit_scope" in report
         regressed = [s for s in pass_shots if shot_verdict(report, s)[0] != "PASS"] if not scoped else []
-        st["final_audit"] = {"rc": rc, "scoped": scoped, "pass_count": len(pass_shots) - len(regressed),
+        # take_drift_gate_v1 group 15: a PASS the gate could not judge is not kept silently here either
+        unchecked = [s for s in pass_shots if s not in regressed and not scoped and take_drift_unchecked(report, s)]
+        st["final_audit"] = {"rc": rc, "scoped": scoped, "pass_count": len(pass_shots) - len(regressed) - len(unchecked),
                              "regressed": regressed}
+        for s in unchecked:
+            self.video[s].update(reason="TAKE_DRIFT_UNCHECKED", rejected=False)
+            self.set_status("video", s, "FLAGGED", "TAKE_DRIFT_UNCHECKED")
         again = False
         for s in regressed:
             it = self.video[s]
@@ -2197,7 +2202,11 @@ class Ctx:
                 self.set_status("video", s, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
             elif st["final_loops"] < 1 and self._rounds_used() < self.cfg["max_rounds"] and it["attempts"] < self.max_attempts:
                 it.update(status="PENDING", reason="FINAL_AUDIT_REJECT", rejected=True)
-                again = True
+                _status, reason, lines = shot_verdict(report, s)
+                drift = take_drift_codes(lines) if reason == "QC_REJECT" else []
+                if drift:   # the re-send carries the correction (or the shot is split / restaged), never an unchanged prompt
+                    self._route_take_drift(s, lines, drift)
+                again = again or it["status"] in ("PENDING", "RESTAGE_WAIT")
             else:
                 self.set_status("video", s, "FLAGGED", "FINAL_AUDIT_REJECT")
         if again:

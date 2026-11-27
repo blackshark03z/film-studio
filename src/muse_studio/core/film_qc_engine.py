@@ -2556,6 +2556,8 @@ class FilmQCEngine:
             "defensive_trim_out_s": defensive_trim_out_s,
             "trimmed_duration_s": round(max(0.1, trim_out - trim_in), 2),
         }
+        if drift_cap_s is not None:   # take_drift_gate_v1: a later stage must not stretch the window into the drift
+            metrics["trim_window"]["drift_cap_s"] = round(float(drift_cap_s), 2)
 
         face_gate_raw = face_gate_res   # the un-windowed result: the reaction tail re-judges a longer window from it
         if face_gate_res is not None:

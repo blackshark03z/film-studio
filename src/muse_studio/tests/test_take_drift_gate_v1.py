@@ -490,3 +490,49 @@ def test_unchecked_helper_reads_only_the_recorded_reason():
 def test_the_retake_sentence_is_never_empty():
     assert "lighting" in LA.retake_correction({}, ["TAKE_LIGHT_DRIFT"])
     assert "no zoom" in LA.retake_correction({}, ["TAKE_FRAMING_DRIFT"])
+
+
+# ---- the final audit: a drift found only there is re-sent with the correction; an unjudged PASS is flagged ---------------
+def _final_audit_regression(world: World, line: str) -> None:
+    calls = {"n": 0}
+
+    def hook(w):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            w.report["passed_clips"].pop("V1")
+            w.report["failed_or_missing"].append({"shot_id": "V1", "reason": "QC_REJECT", "defects": [line]})
+            (w.muse / "qc_audit_report.json").write_text(json.dumps(w.report), encoding="utf-8")
+    world.audit_hook = hook
+
+
+def test_a_drift_found_by_the_final_audit_is_resent_with_the_correction(tmp_path):
+    w = _drift_world(tmp_path, ["PASS", "PASS"])
+    _final_audit_regression(w, SIZE_LINE)
+    out, code = w.go()
+    first, second = _waves(w, "video")
+    assert _corrections(first) is None and "no zoom" in _corrections(second)["V1"]
+    assert (code, out["code"]) == (0, "DONE")
+    assert w.state()["video"]["V1"]["route"]["action"] == "resend_take"
+
+
+def test_a_plain_final_audit_regression_is_still_sent_again_unchanged(tmp_path):
+    w = World(tmp_path, max_attempts_per_shot=3)
+    _final_audit_regression(w, "DEFECT_HARD_CUT")
+    w.video_script["V1"] = ["PASS", "PASS"]
+    out, code = w.go()
+    assert [_corrections(x) for x in _waves(w, "video")] == [None, None] and out["code"] == "DONE"
+
+
+def test_the_final_audit_flags_a_pass_the_gate_could_not_judge(tmp_path):
+    w = World(tmp_path, max_attempts_per_shot=3)
+    w.video_script["V1"] = ["PASS"]
+
+    def hook(world):
+        world.report["per_shot_qc"]["V1"] = {"metrics": {"take_drift": {
+            "status": "NOT_RUN", "reason": "RuntimeError: boom", "unchecked": "RuntimeError: boom"}}}
+        (world.muse / "qc_audit_report.json").write_text(json.dumps(world.report), encoding="utf-8")
+    w.audit_hook = hook
+    out, code = w.go()
+    st = w.state()
+    assert (st["video"]["V1"]["status"], st["video"]["V1"]["reason"]) == ("FLAGGED", "TAKE_DRIFT_UNCHECKED")
+    assert code == 1 and st["final_audit"]["pass_count"] == 0 and len(_waves(w, "video")) == 1

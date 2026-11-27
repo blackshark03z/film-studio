@@ -1209,7 +1209,10 @@ class MasterAssembler:
                 if cls._generate_edge_tts(s["voiceover_text"], cand_vo):
                     vo_dur = cls._probe_duration(cand_vo)
                     vo_file = cand_vo
-                    clip_dur = min(raw_dur - trim_in, max(clip_dur, vo_dur + 0.4))
+                    ceiling = raw_dur - trim_in
+                    if tw.get("drift_cap_s") is not None:   # take_drift_gate_v1: never stretch into the drifted span
+                        ceiling = max(clip_dur, min(ceiling, float(tw["drift_cap_s"]) - trim_in))
+                    clip_dur = min(ceiling, max(clip_dur, vo_dur + 0.4))
 
             # DI Color Match + Mood Grade + 35mm Grain + Smooth Transition Fade-in/out + Virtual Camera Rig
             sc_key = exposure_mod.scene_color_key(s)
