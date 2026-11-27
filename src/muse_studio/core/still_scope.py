@@ -28,12 +28,20 @@ def layout(text: str, bible: Mapping[str, Any]) -> str:
         names.append(char.get("name") or "")
         aliases = char.get("aliases") or []
         names.extend([aliases] if isinstance(aliases, str) else aliases)
-    blocked = words(names) - words(loc.get("name") or "" for loc in bible.get("locations") or [])
+    blocked = words(names)
     if not text or not blocked:
         return text
-    pattern = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in sorted(blocked)) + r")\b", re.I)
-    clauses = text[len("Layout: "):-1].split(";")
-    kept = [clause for clause in clauses if not pattern.search(clause)]
+    # A name word shared with a location ("Holden" in "Holden Combat Academy", "Quinn" in "Quinn barn") is the place
+    # only when the clause also has one of that location's other words ("academy", "barn"); a bare "Holden" is a person.
+    places = [words([str(loc.get("name") or "")]) for loc in bible.get("locations") or []]
+
+    def names_person(clause: str) -> bool:
+        said = {w.lower() for w in re.findall(r"[^\W\d_]+", clause)}
+        place_words = set().union(*[p & blocked for p in places if said & (p - blocked)])
+        return any(w in blocked and w not in place_words for w in said)
+
+    clauses = text.removeprefix("Layout: ").removesuffix(".").split(";")
+    kept = [clause for clause in clauses if not names_person(clause)]
     return "Layout: " + ";".join(kept).strip() + "." if any(c.strip() for c in kept) else ""
 
 
@@ -67,6 +75,22 @@ def _segments(context: str, bible: Mapping[str, Any]):
 _OFF_SET_RE = re.compile(
     r"\b(?:outside|driving|drives|leaving|leaves|left behind|arriving|arrives|parked|away|elsewhere|off[- ]?screen|"
     r"out of (?:frame|shot|sight)|at home)\b", re.I)
+# Words that put the prop in the picture even when an off-set word is present.
+_IN_FRAME_RE = re.compile(
+    r"\b(?:visible|in (?:frame|shot|view)|on[- ]screen|screen[- ](?:left|right|centre|center)|"
+    r"frame[- ](?:left|right|edge)|foreground|background)\b", re.I)
+
+
+def _char_names(char: Mapping[str, Any]) -> list:
+    aliases = char.get("aliases") or []
+    names = [char.get("name") or "", *([aliases] if isinstance(aliases, str) else aliases)]
+    return [n for n in names + [w for n in names for w in re.findall(r"[^\W\d_]+", n) if len(w) >= 3] if n]
+
+
+def _beside(text: str, char: Mapping[str, Any]) -> bool:
+    """"parked beside Andre": placed next to a character (only counts when that character is present)."""
+    return any(re.search(rf"\b(?:beside|next to|in front of|behind) {re.escape(n)}\b", text, re.I)
+               for n in _char_names(char))
 
 
 def _holders(state: str, char: Mapping[str, Any]) -> bool:
@@ -107,7 +131,7 @@ def prop_in_scope(bible: Mapping[str, Any], shot: Mapping[str, Any], prop: Mappi
     present = shot.get("characters_present") or []
     if cs.prop_holder_enabled(bible):
         holder = cs.holder_value((shot.get("state_in") or {}).get(cs.holder_state_key(pid)))
-        if holder:
+        if holder and holder != cs.NOBODY:  # "none" = nobody holds it; its place is decided by the state below
             return holder in present
     for eid, segment in _segments(str(shot.get("kf_context") or ""), bible)[1]:
         if eid == pid:
@@ -119,7 +143,10 @@ def prop_in_scope(bible: Mapping[str, Any], shot: Mapping[str, Any], prop: Mappi
         return True
     if any(_holders(state, c) for c in chars if c.get("id") not in present):
         return False
-    return not _OFF_SET_RE.search(state)
+    if not _OFF_SET_RE.search(state):
+        return True
+    # "parked beside Andre at screen-left, fully visible": an off-set word next to an in-frame cue stays in.
+    return bool(_IN_FRAME_RE.search(state)) or any(_beside(state, c) for c in chars if c.get("id") in present)
 
 
 def context(text: str, bible: Mapping[str, Any], shot: Mapping[str, Any]) -> str:
