@@ -54,6 +54,7 @@ try:
     from .core import send_halt
     from .core import scene_row_review as _scene_review
     from .core import take_review as _take_review
+    from .core import take_verdict as _take_verdict
     from .core import stage_timings
     from .core.headless_muse_client import (
         GenerationFailedException,
@@ -84,6 +85,7 @@ except ImportError:
     from core import send_halt
     from core import scene_row_review as _scene_review
     from core import take_review as _take_review
+    from core import take_verdict as _take_verdict
     from core import stage_timings
     from core.headless_muse_client import (
         GenerationFailedException,
@@ -2146,6 +2148,36 @@ def cmd_take_review(args) -> int:
     return 0
 
 
+def cmd_take_verdict(args) -> int:
+    """take_verdict_v1: list the verdict status of every kept take, or record one verdict file."""
+    pdir = Path(args.project_dir)
+    manifest, _bible = _load_manifest_and_bible(pdir)
+    try:
+        clips, reports = _kept_takes(pdir, manifest)
+    except ValueError as exc:
+        print(json.dumps({"success": False, "error": "TAKE_VERDICT_INVALID", "message": str(exc)}, ensure_ascii=False))
+        return 2
+    if args.action == "check":
+        statuses = _take_verdict.check(pdir, manifest, clips, reports)
+        print(json.dumps({"verdict_dir": str(pdir / _take_verdict.VERDICT_DIR), "shots": statuses},
+                         indent=2, ensure_ascii=False))
+        return 1 if _take_verdict.blocking(statuses) else 0
+    try:
+        own = [_take_verdict.parse_evidence(x) for x in (args.evidence or [])]
+        kept = None
+        if args.kept_start is not None or args.kept_end is not None:
+            kept = (float(args.kept_start if args.kept_start is not None else 0.0),
+                    float(args.kept_end if args.kept_end is not None else float("nan")))
+        rec = _take_verdict.record(pdir, manifest, clips, reports, args.shot or "", args.verdict or "",
+                                   args.reviewer or "", own, kept, self_review=bool(args.self_review))
+    except ValueError as exc:
+        print(json.dumps({"success": False, "error": "TAKE_VERDICT_INVALID", "message": str(exc)}, ensure_ascii=False))
+        return 2
+    print(json.dumps({"success": True, "shot": args.shot, "verdict": rec["verdict"],
+                      "evidence_items": len(rec["evidence"])}, ensure_ascii=False))
+    return 0
+
+
 def _assemble(args) -> int:
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
@@ -2260,6 +2292,24 @@ def _assemble(args) -> int:
             }, indent=2, ensure_ascii=False))
             return 1
         qc_reports = _take_review.capped_reports(qc_reports, clip_map)
+
+    if _take_verdict.enabled(bible):
+        # take_verdict_v1: every kept take needs a recorded, evidence-backed verdict for THIS clip; FAIL, a stale hash and
+        # a FLAGGED take without a kept span hold the master.
+        statuses = _take_verdict.check(pdir, manifest, clip_map, qc_reports)
+        held = _take_verdict.blocking(statuses)
+        if held:
+            print(json.dumps({
+                "success": False,
+                "error": "TAKE_VERDICT_MISSING",
+                "shots": {sid: statuses[sid] for sid in held},
+                "verdict_dir": str(pdir / _take_verdict.VERDICT_DIR),
+                "message": f"{len(held)} kept take(s) have no valid verdict ({', '.join(held)}). Watch each take, then "
+                           "record PASS / FLAGGED (with --kept-start/--kept-end) / FAIL with `take-verdict <project> "
+                           "record`; FAIL is retaken, not assembled. Nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
+        qc_reports = _take_verdict.capped_reports(qc_reports, _take_verdict.kept_flagged(pdir, statuses))
 
     shot_ids = [str(s["shot_id"]) for s in manifest.get("shots", [])]
     missing_shots = [sid for sid in shot_ids if sid not in clip_map]
@@ -2819,6 +2869,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--reviewer", default=None, help="record: agent:<name> | human:<id> (one token)")
     p_tr.add_argument("--self-review", action="store_true", help="record: the reviewer made the material (self_review=yes)")
     p_tr.set_defaults(func=cmd_take_review)
+
+    p_tv = sub.add_parser("take-verdict", help="Evidence-backed verdict file per kept take (master gate, take_verdict_v1)")
+    p_tv.add_argument("project_dir")
+    p_tv.add_argument("action", choices=["check", "record"])
+    p_tv.add_argument("--shot", default=None, help="record: the shot id")
+    p_tv.add_argument("--verdict", default=None, help="record: PASS | FLAGGED | FAIL")
+    p_tv.add_argument("--reviewer", default=None, help="record: agent:<name> | human:<id> (one token)")
+    p_tv.add_argument("--evidence", action="append", default=None,
+                      help="record: reviewer evidence START-END|check|value|result (repeatable); QC evidence is added automatically")
+    p_tv.add_argument("--kept-start", type=float, default=None, help="record FLAGGED: start (s) of the span that is kept")
+    p_tv.add_argument("--kept-end", type=float, default=None, help="record FLAGGED: end (s) of the span that is kept")
+    p_tv.add_argument("--self-review", action="store_true", help="record: the reviewer made the material (self_review=yes)")
+    p_tv.set_defaults(func=cmd_take_verdict)
 
     p_del = sub.add_parser("deliver")
     p_del.add_argument("project_dir")

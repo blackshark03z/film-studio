@@ -1,0 +1,343 @@
+"""Take verdict file (``world_rules.take_verdict_v1``; final craft plan NEXT item 10).
+
+Every kept take reaches the master with a recorded, evidence-backed verdict. One JSON file per take,
+``take_verdicts/<shot>.json`` in the project::
+
+    {"version": 1, "shot_id", "take_id" (clip file name), "media_sha256", "cut_span": {"start_s", "end_s"},
+     "verdict": "PASS" | "FLAGGED" | "FAIL",
+     "evidence": [{"start_s", "end_s", "check", "value", "source", "result": "ok" | "flag" | "fail"}, ...],
+     "kept_span": {"start_s", "end_s"} (FLAGGED only), "reviewer", "reviewed_at", "self_review"}
+
+The evidence is measured by the local QC that already ran (``film_qc_engine``: flicker, Faster-Whisper words vs the script
+line, take drift) and read from the per-shot QC record; the reviewer may add items of source ``reviewer``. Nothing here
+calls a model or the network.
+
+``assemble`` refuses (flag ON) a take with no verdict (MISSING), with a verdict for another clip or another cut span
+(STALE), with a malformed file or evidence (INVALID), with FAIL, or FLAGGED without a kept span that covers the span the
+master cuts (FLAGGED_NO_SPAN). A kept FLAGGED take is capped so the master never stretches it past that span.
+
+Flag OFF (default): nothing here runs and the assemble path is unchanged.
+"""
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+
+from . import take_review as _tr
+
+FLAG = "take_verdict_v1"
+VERDICT_DIR = "take_verdicts"
+VERSION = 1
+VERDICTS = ("PASS", "FLAGGED", "FAIL")
+RESULTS = ("ok", "flag", "fail")
+SPAN_TOL_S = _tr.SPAN_TOL_S
+OK_STATUSES = ("PASS", "FLAGGED_KEPT")
+FLICKER_LIMIT = 60.0   # the engine's Gate 2/3 rule: max_luma_jump > 60 is a flicker / jump cut
+_RANK = {"ok": 0, "flag": 1, "fail": 2, "PASS": 0, "FLAGGED": 1, "FAIL": 2}
+_SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def enabled(bible: Any) -> bool:
+    """True only for the JSON boolean ``true`` at ``world_rules.take_verdict_v1``."""
+    rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get(FLAG) is True
+
+
+def _map(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _num(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def verdict_path(project: Path, shot: str) -> Path:
+    return Path(project) / VERDICT_DIR / f"{_SAFE.sub('_', str(shot)) or '_'}.json"
+
+
+def cut_span(record: Optional[Mapping[str, Any]]) -> Tuple[float, Optional[float]]:
+    """``(start, end)`` the master cuts from the clip (the record's trim window); ``end`` None = not recorded."""
+    return _tr.kept_span(record)
+
+
+def _sha(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+# ---- evidence measured by the QC that already ran ------------------------------------------------------------------
+def evidence_from_qc(record: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Timecoded evidence items of one take, read from its QC record (no model is run). Whole-clip measures carry the
+    span the master cuts; speech carries the recognised first-to-last word; a drift span carries its own onset to end.
+    Empty without a record."""
+    rec = _map(record)
+    metrics = _map(rec.get("metrics"))
+    if not metrics and not rec:
+        return []
+    start, end = cut_span(rec)
+    lo, hi = start, (end if end is not None else start)
+    items: List[Dict[str, Any]] = []
+
+    def add(s: float, e: float, check: str, value: Any, source: str, result: str) -> None:
+        items.append({"start_s": round(s, 3), "end_s": round(max(s, e), 3), "check": check, "value": value,
+                      "source": source, "result": result})
+
+    if isinstance(rec.get("verdict"), str):
+        add(lo, hi, "qc_verdict", {"verdict": rec["verdict"], "defects": rec.get("defects_count")},
+            "film_qc_engine", "ok" if rec["verdict"] == "PASS" else "fail")
+    motion = _map(metrics.get("motion"))
+    if motion:
+        jump = _num(motion.get("max_luma_jump"))
+        spike = _num(motion.get("hand_spike_time_s"))
+        flick = bool(motion.get("has_flicker"))
+        s, e = (spike, spike) if (flick and spike is not None) else (lo, hi)
+        add(s, e, "flicker", {"max_luma_jump": jump, "limit": FLICKER_LIMIT, "has_flicker": flick},
+            "film_qc_engine.motion", "fail" if flick else "ok")
+    dialogue = _map(metrics.get("dialogue_qc"))
+    if dialogue:
+        ss, se = _num(dialogue.get("speech_start_s")), _num(dialogue.get("speech_end_s"))
+        s, e = (ss, se) if ss is not None and se is not None and se >= ss else (lo, hi)
+        passed = dialogue.get("passed") is True
+        value = {"stt_words": str(dialogue.get("transcript") or "")[:300],
+                 "script_line": str(dialogue.get("expected") or "")[:300], "wer": _num(dialogue.get("wer")),
+                 "long_pause": bool(dialogue.get("has_long_pause"))}
+        add(s, e, "dialogue_stt_vs_script", value, "faster_whisper",
+            "fail" if not passed else ("flag" if value["long_pause"] else "ok"))
+    drift = metrics.get("take_drift")
+    if isinstance(drift, Mapping):
+        status = str(drift.get("status") or "")
+        why = str(drift.get("unchecked") or "")
+        spans = [x for x in drift.get("spans") or [] if isinstance(x, Mapping)]
+        for sp in spans:
+            f, t = _num(sp.get("from_s")), _num(sp.get("to_s"))
+            if f is None or t is None:
+                continue
+            inside = end is None or f < end - SPAN_TOL_S    # a span the cut already drops is no defect of the kept take
+            add(f, t, str(sp.get("code") or "take_drift"),
+                {k: sp.get(k) for k in ("planned", "steps", "direction", "drawn", "p50", "kf_p50") if k in sp},
+                "take_drift", "fail" if inside else "ok")
+        if why or status not in ("PASS", "FAIL"):
+            add(lo, hi, "take_drift", {"status": status or "NOT_RUN", "unchecked": why}, "take_drift", "flag")
+        elif not spans:
+            add(lo, hi, "take_drift", {"status": status}, "take_drift", "ok" if status == "PASS" else "fail")
+    return items
+
+
+def measured_result(items: Iterable[Mapping[str, Any]]) -> str:
+    """The worst ``result`` among the measured (non-reviewer) items: ok | flag | fail."""
+    worst = "ok"
+    for it in items:
+        if it.get("source") != "reviewer" and _RANK.get(str(it.get("result")), 0) > _RANK[worst]:
+            worst = str(it["result"])
+    return worst
+
+
+def _item_problem(item: Any) -> str:
+    if not isinstance(item, Mapping):
+        return "an evidence item is not an object"
+    s, e = _num(item.get("start_s")), _num(item.get("end_s"))
+    if s is None or e is None or s < 0 or e < s:
+        return "an evidence item needs a timecode: 0 <= start_s <= end_s"
+    if not str(item.get("check") or "").strip() or not str(item.get("source") or "").strip():
+        return "an evidence item needs a check name and a source"
+    if item.get("value") in (None, "", [], {}):
+        return "an evidence item needs a measured value"
+    if item.get("result") not in RESULTS:
+        return f"an evidence item result must be one of {'/'.join(RESULTS)}"
+    return ""
+
+
+def _span(value: Any) -> Optional[Tuple[float, float]]:
+    s, e = _num(_map(value).get("start_s")), _num(_map(value).get("end_s"))
+    return (s, e) if s is not None and e is not None and 0 <= s < e else None
+
+
+def facts_of(clips: Mapping[str, Path], reports: Optional[Mapping[str, Any]], sid: str) -> Dict[str, Any]:
+    """What a verdict binds to NOW: clip name + sha256 (None = unreadable) + the span the master cuts."""
+    start, end = cut_span((reports or {}).get(sid))
+    try:
+        sha: Optional[str] = _sha(Path(clips[sid]))
+    except OSError:
+        sha = None
+    return {"take_id": Path(clips[sid]).name, "media_sha256": sha,
+            "cut_span": {"start_s": start, "end_s": end}}
+
+
+# ---- reading and checking ------------------------------------------------------------------------------------------
+def _read(path: Path) -> Optional[Dict[str, Any]]:
+    """The verdict object; {} without a file; None when the file exists and cannot be used (never overwritten)."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _judge(rec: Mapping[str, Any], facts: Mapping[str, Any]) -> Tuple[str, str]:
+    """(status, why) of one stored verdict against the clip and cut span that exist now."""
+    if facts["media_sha256"] is None:
+        return "INVALID", "the kept clip cannot be read"
+    verdict = rec.get("verdict")
+    if verdict not in VERDICTS:
+        return "INVALID", f"verdict {verdict!r} is not one of {'/'.join(VERDICTS)}"
+    if not str(rec.get("reviewer") or "").strip() or len(str(rec.get("reviewer")).split()) != 1:
+        return "INVALID", "a verdict needs a reviewer (one token: agent:<name> or human:<id>)"
+    evidence = rec.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        return "INVALID", "a verdict needs timecoded evidence"
+    for item in evidence:
+        problem = _item_problem(item)
+        if problem:
+            return "INVALID", problem
+    if rec.get("media_sha256") != facts["media_sha256"]:
+        return "STALE", "the verdict is for another clip (media hash differs): review the current take"
+    if _map(rec.get("cut_span")) != facts["cut_span"]:
+        return "STALE", "the span the master cuts changed after the review"
+    if verdict == "FAIL":
+        return "FAIL", "recorded FAIL: retake the shot"
+    if verdict == "PASS":
+        return "PASS", ""
+    kept = _span(rec.get("kept_span"))
+    cut = facts["cut_span"]
+    if kept is None:
+        return "FLAGGED_NO_SPAN", "a FLAGGED take needs a recorded kept span (start_s < end_s)"
+    if cut["end_s"] is None:
+        return "FLAGGED_NO_SPAN", "the QC record has no trim window, so a kept span cannot be bound to the cut"
+    if kept[0] - SPAN_TOL_S > cut["start_s"] or cut["end_s"] > kept[1] + SPAN_TOL_S:
+        return "FLAGGED_NO_SPAN", "the master cuts outside the recorded kept span"
+    return "FLAGGED_KEPT", f"kept {kept[0]:.2f}-{kept[1]:.2f}s"
+
+
+def check(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
+          reports: Optional[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """{shot: {take_id, status, why, ...}} for every kept take, in manifest order (nothing is written)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for shot in manifest.get("shots", []):
+        sid = str(shot.get("shot_id"))
+        if sid not in clips:
+            continue
+        facts = facts_of(clips, reports, sid)
+        path = verdict_path(project, sid)
+        rec = _read(path)
+        if rec is None:
+            status, why = "INVALID", f"{path.name} cannot be read: fix or delete it"
+        elif not rec:
+            status, why = "MISSING", "no verdict recorded"
+        else:
+            status, why = _judge(rec, facts)
+        out[sid] = {"take_id": facts["take_id"], "verdict_file": str(path), "status": status, "why": why}
+    return out
+
+
+def blocking(statuses: Mapping[str, Mapping[str, Any]]) -> List[str]:
+    return [sid for sid, row in statuses.items() if row.get("status") not in OK_STATUSES]
+
+
+def kept_flagged(project: Path, statuses: Mapping[str, Mapping[str, Any]]) -> Dict[str, Tuple[float, float]]:
+    """Shot -> recorded kept span of every FLAGGED_KEPT take."""
+    out: Dict[str, Tuple[float, float]] = {}
+    for sid, row in statuses.items():
+        if row.get("status") == "FLAGGED_KEPT":
+            span = _span(_map(_read(verdict_path(project, sid))).get("kept_span"))
+            if span:
+                out[sid] = span
+    return out
+
+
+def capped_reports(reports: Optional[Mapping[str, Any]], kept: Mapping[str, Tuple[float, float]]) -> Dict[str, Any]:
+    """The QC records handed to the master: a FLAGGED take is never stretched (voice-over) past its recorded kept span.
+    An earlier, tighter cap stays. The input is not changed."""
+    out: Dict[str, Any] = dict(reports or {})
+    for sid, (_lo, hi) in kept.items():
+        rec = out.get(sid)
+        metrics = dict(_map(_map(rec).get("metrics")))
+        window = dict(_map(metrics.get("trim_window")))
+        old = _num(window.get("drift_cap_s"))
+        window["drift_cap_s"] = hi if old is None else min(old, hi)
+        out[sid] = {**_map(rec), "metrics": {**metrics, "trim_window": window}}
+    return out
+
+
+# ---- recording -----------------------------------------------------------------------------------------------------
+def _write(path: Path, data: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def parse_evidence(text: str) -> Dict[str, Any]:
+    """``START-END|check|value|result`` (reviewer evidence, e.g. ``1.2-3.4|lip_sync|mouth matches the line|ok``)."""
+    parts = [p.strip() for p in str(text).split("|")]
+    if len(parts) != 4:
+        raise ValueError(f"evidence {text!r} is not START-END|check|value|result")
+    try:
+        a, b = parts[0].split("-", 1)
+        start, end = float(a), float(b)
+    except ValueError as exc:
+        raise ValueError(f"evidence {text!r}: START-END must be two numbers (seconds)") from exc
+    return {"start_s": start, "end_s": end, "check": parts[1], "value": parts[2], "source": "reviewer",
+            "result": parts[3]}
+
+
+def record(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
+           reports: Optional[Mapping[str, Any]], shot: str, verdict: str, reviewer: str,
+           reviewer_evidence: Iterable[Mapping[str, Any]] = (), kept_span: Optional[Tuple[float, float]] = None,
+           self_review: bool = False) -> Dict[str, Any]:
+    """Write one take's verdict file, bound to the clip and cut span that exist NOW, with the QC evidence measured from
+    its record plus the reviewer's own items. ValueError (nothing written) for an unknown shot / verdict, a reviewer that
+    is not one token, a verdict milder than the measured evidence (``fail`` can never be recorded milder than FAIL; ``flag``
+    needs a reviewer evidence item that resolves it), FLAGGED without a usable kept span, no evidence, an unreadable
+    clip, or an existing verdict file that cannot be read."""
+    verdict = str(verdict or "").upper()
+    if verdict not in VERDICTS:
+        raise ValueError(f"verdict must be one of {'/'.join(VERDICTS)}, got {verdict!r}")
+    reviewer = str(reviewer or "").strip()
+    if not reviewer or len(reviewer.split()) != 1:
+        raise ValueError("reviewer is one token: agent:<name> or human:<id>")
+    if shot not in clips or shot not in {str(s.get("shot_id")) for s in manifest.get("shots", [])}:
+        raise ValueError(f"{shot!r} is not a kept take of this film")
+    facts = facts_of(clips, reports, shot)
+    if facts["media_sha256"] is None:
+        raise ValueError(f"the kept clip of {shot} cannot be read")
+    path = verdict_path(project, shot)
+    if _read(path) is None:
+        raise ValueError(f"{path} cannot be read: fix or delete it")
+    own = [dict(x) for x in reviewer_evidence]
+    evidence = evidence_from_qc((reports or {}).get(shot)) + own
+    if not evidence:
+        raise ValueError("no evidence: the shot has no QC record; add reviewer evidence START-END|check|value|result")
+    for item in evidence:
+        problem = _item_problem(item)
+        if problem:
+            raise ValueError(problem)
+    measured = measured_result(evidence)
+    if measured == "fail" and verdict != "FAIL":
+        raise ValueError("the QC measured a failing check: the verdict can only be FAIL (retake the shot)")
+    if measured == "flag" and verdict == "PASS" and not any(x.get("result") == "ok" for x in own):
+        raise ValueError("the QC flagged this take: record FLAGGED with a kept span, or PASS with a reviewer evidence "
+                         "item (result ok) that clears each flag")
+    span: Optional[Dict[str, float]] = None
+    if verdict == "FLAGGED":
+        if kept_span is None or _span({"start_s": kept_span[0], "end_s": kept_span[1]}) is None:
+            raise ValueError("FLAGGED needs a kept span: start_s < end_s")
+        span = {"start_s": float(kept_span[0]), "end_s": float(kept_span[1])}
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rec: Dict[str, Any] = {"version": VERSION, "shot_id": shot, **facts, "verdict": verdict, "evidence": evidence,
+                           "reviewer": reviewer, "reviewed_at": stamp, "self_review": bool(self_review)}
+    if span:
+        rec["kept_span"] = span
+    _write(path, rec)
+    return rec
