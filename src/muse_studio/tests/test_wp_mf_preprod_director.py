@@ -435,3 +435,52 @@ def test_auto_wait_lists_tasks_for_subagents(tmp_path):
     assert code == pd.EXIT_WAIT and info["tasks"]
     lines = pd.wait_lines(info)
     assert lines[0].startswith("preprod auto: WAIT") and "Read the task file" in lines[2]
+
+
+# farmer25_s3 2026-11-27: restage split lines into narration + dialogue out of source order, and apply_ops failed
+# its coverage guard even for an empty patch ("missing [] text ['L0010','L0013','L0023']")
+_SPLIT_SEGS = [
+    {"id": "L1", "text": 'Then, "Your daddy kept this land with his back.'},
+    {"id": "L2", "text": '"I know what I made you promise," she said, "and I know why.'},
+]
+
+
+def _split_beats():
+    return [
+        {"beat_id": "B1", "segment_ids": ["L1"], "speaker": "CHAR_D", "narration": "Then,",
+         "dialogue": '"Your daddy kept this land with his back."'},
+        {"beat_id": "B2", "segment_ids": ["L2"], "speaker": "CHAR_D", "narration": "she said,",
+         "dialogue": '"I know what I made you promise," "and I know why.'},
+    ]
+
+
+def test_coverage_accepts_a_restaged_line_split_out_of_source_order_and_still_catches_a_dropped_word():
+    beats = _split_beats()
+    assert pp.coverage_check(_SPLIT_SEGS, beats)["passed"] is True
+    beats[0]["dialogue"] = '"Your daddy kept this land with his."'
+    cov = pp.coverage_check(_SPLIT_SEGS, beats)
+    assert cov["passed"] is False and cov["text_missing_ids"] == ["L1"]
+
+
+def test_source_guard_blocks_only_what_the_patch_introduces():
+    before = _split_beats()
+    before[1]["dialogue"] = '"I know what I made you," "and I know why.'   # pre-existing drop: L2 already fails
+    before.append({"beat_id": "B3", "narration": "promise"})                # (word kept elsewhere: bag unchanged)
+    assert pp.coverage_check(_SPLIT_SEGS, before)["text_missing_ids"] == ["L2"]
+    assert pd.source_guard(before, copy.deepcopy(before), _SPLIT_SEGS) == []         # empty patch passes
+    after = copy.deepcopy(before)
+    after[0]["dialogue"] = '"Your daddy kept this land with his."'                  # the patch drops "back"
+    errs = pd.source_guard(before, after, _SPLIT_SEGS)
+    assert any("lost ['back']" in e for e in errs) and any("text ['L1']" in e for e in errs)
+    assert not any("L2" in e for e in errs)
+
+
+def test_coverage_fallback_still_fails_words_swapped_between_lines():
+    """Codex r4: a multiset-only fallback passed "He kept the farm. She sold the house." for the source lines
+    "He sold the farm." / "She kept the house."; each field must keep the source word order."""
+    segs = [{"id": "L1", "text": "He sold the farm."}, {"id": "L2", "text": "She kept the house."}]
+    beat = {"beat_id": "B1", "segment_ids": ["L1", "L2"], "narration": "He kept the farm. She sold the house."}
+    assert pp.coverage_check(segs, [beat])["text_missing_ids"] == ["L1", "L2"]
+    beat["narration"] = "She kept the house."
+    beat["dialogue"] = '"He sold the farm."'
+    assert pp.coverage_check(segs, [beat])["passed"] is True      # two fields, each in source order

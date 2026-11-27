@@ -226,9 +226,14 @@ def source_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[st
         errs.append("dialogue order or speaker of a line changed")
     if _seg_order(before) != _seg_order(after):
         errs.append("segment order changed")
+    # coverage blocks only what the patch introduced: a segment the pre-patch state already failed is not the patch's
+    # doing (the bag / dialogue / order checks above still hold every word)
+    cov0 = P.coverage_check(list(segments), list(before))
     cov = P.coverage_check(list(segments), list(after))
-    if not cov["passed"]:
-        errs.append(f"coverage check failed: missing {cov['missing_ids'][:5]} text {cov['text_missing_ids'][:5]}")
+    new_missing = [i for i in cov["missing_ids"] if i not in cov0["missing_ids"]]
+    new_text = [i for i in cov["text_missing_ids"] if i not in cov0["text_missing_ids"]]
+    if new_missing or new_text:
+        errs.append(f"coverage check failed: missing {new_missing[:5]} text {new_text[:5]}")
     return errs
 
 
