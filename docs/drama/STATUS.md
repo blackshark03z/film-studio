@@ -48,6 +48,15 @@
   (3) face check is not profile-aware: large profile faces score cos .27-.44 (< 0.45) and design_exempt has no
   "profile"; S020/S048 restaged by camera only (one attempt), else MISSING_COVERAGE for the Owner's review.
   Codex queue: craft-s2 implement (running) -> review -> preprod-guard r2 -> speed-t r2-H1.
+- 2026-11-27 21:40Z speed-t r2-H1 Codex attempt NOT merged (last allowed round): its finish (459 lane tests pass,
+  uncommitted in D:/film-work/_wt_codex_speedt-h1, branch codex/speedt-h1) closes r2-H1 but the review found 2 new
+  High (lane_runner.py:1180 recovery save writes fresh PENDING waves before restoring DONE ones -> a crash there
+  re-opens completed shots; :1378 settled-only reconcile keeps only the NOT_SENT sibling -> autopilot retries over a
+  REGISTERED take). r2-H1 stays OPEN, speed_t_v1 stays OFF; worktree kept for a post-s3 Opus WP (review out:
+  D:/film-work/_codex/speedt_h1/speedt-h1_review_out.md).
+  craft-s2: coordinator fixed Codex r1 High (take_drift craft results held at assemble: WARN status + new version
+  -> verdict stays PASS with advisory `warnings`; hold_reason accepts CRAFT_VERSION) and Medium (director patch
+  whitelist gains scene_turn/performance/emotion only with craft_s2_v1). 463 related tests pass; Codex r2 running.
 - 2026-11-27 ~20:37Z Codex Mediums queue merged to main 17648bce (flags OFF; 763 pass / 1 skip on the merged
   tree): next13 cf02977e, wp-mf2 f232a3bf, next10 8faa1e43, next9 9923c348. Codex review r1 caught 2 regressions
   in the fixes; coordinator fixed both with tests that fail on the Codex version: wp-mf2 speaker merge with
