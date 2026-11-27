@@ -29,7 +29,7 @@ from typing import Any, Callable
 from studio_face.characters import (
     REF_MIN_SCORE, REF_PACK_GATE_SUFFIX, is_cast, lead_character, ref_pack_enabled, ref_pack_gate_files, shot_lead, view_stem,
 )
-from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, UNVERIFIED_PROFILE, unverified_by_design
+from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, UNVERIFIED_PROFILE, gap_g4_enabled, unverified_by_design
 
 FACE_ID_MIN = 0.45        # similarity under this = not the character (same person ~0.70, different people ~0.40)
 DRIFT_RUN_S = 1.0         # ... for at least this long after the face matched once
@@ -661,6 +661,23 @@ def ref_pack_v2_for_project(muse_film: Path) -> bool:
     path = Path(muse_film) / "story_bible.json"
     try:
         return _ref_pack_flag(str(path), path.stat().st_mtime_ns)
+    except OSError:
+        return False
+
+
+@lru_cache(maxsize=16)
+def _gap_g4_flag(bible_path: str, mtime_ns: int) -> bool:
+    try:
+        return gap_g4_enabled(json.loads(Path(bible_path).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return False
+
+
+def gap_g4_for_project(muse_film: Path) -> bool:
+    """``world_rules.gap_g4_v1`` of the project's story bible (False when absent or unreadable); cached by mtime."""
+    path = Path(muse_film) / "story_bible.json"
+    try:
+        return _gap_g4_flag(str(path), path.stat().st_mtime_ns)
     except OSError:
         return False
 

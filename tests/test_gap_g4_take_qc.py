@@ -281,3 +281,28 @@ def test_partial_absolute_measurements_cannot_pass_silently():
     ss = samples()
     del ss[0]["absolute_hr"]
     assert td.unchecked_reason(td.judge({"framing": "Medium Shot", **ON}, ss, None, None))
+
+
+# --- wiring: CLI keys and project flag reader (coordinator follow-up to the Codex core) ---
+
+def test_wiring_take_drift_key_carries_g4_version_only_when_flag_on():
+    from muse_studio import cli
+    gate = {"take_drift_gate_v1": True}
+    assert cli._take_drift_key({"world_rules": dict(gate)}) == td.ANALYSIS_VERSION
+    assert cli._take_drift_key({"world_rules": {**gate, "craft_s2_v1": True}}) == td.CRAFT_VERSION
+    assert cli._take_drift_key({"world_rules": {**gate, "gap_g4_v1": True}}) == td.G4_VERSION
+    assert cli._take_drift_key({"world_rules": {**gate, "gap_g4_v1": True, "craft_s2_v1": True}}) == td.G4_CRAFT_VERSION
+    assert cli._take_drift_key({"world_rules": {**gate, "gap_g4_v1": "true"}}) == td.ANALYSIS_VERSION
+    assert cli._take_drift_key({"world_rules": {"gap_g4_v1": True}}) is None
+    assert td.absolute_enabled({"take_drift_gate": td.G4_VERSION})
+    assert not td.absolute_enabled({"take_drift_gate": td.ANALYSIS_VERSION})
+
+
+def test_wiring_project_flag_reader(tmp_path):
+    assert fi.gap_g4_for_project(tmp_path) is False
+    (tmp_path / "story_bible.json").write_text(json.dumps({"world_rules": {"gap_g4_v1": True}}), encoding="utf-8")
+    assert fi.gap_g4_for_project(tmp_path) is True
+    bad = tmp_path / "bad"   # own folder: the reader caches by (path, mtime_ns)
+    bad.mkdir()
+    (bad / "story_bible.json").write_text("{not json", encoding="utf-8")
+    assert fi.gap_g4_for_project(bad) is False
