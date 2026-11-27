@@ -45,6 +45,8 @@
   keep the face requirement and the strict face gate blocks them; derive it from framing + who faces camera.
   (2) the autopilot restaged an approved still after video drift (S004: the new take showed a book, not the
   notice) -> never replace an approved still without a fresh review verdict.
+  (3) face check is not profile-aware: large profile faces score cos .27-.44 (< 0.45) and design_exempt has no
+  "profile"; S020/S048 restaged by camera only (one attempt), else MISSING_COVERAGE for the Owner's review.
   Codex queue: craft-s2 implement (running) -> review -> preprod-guard r2 -> speed-t r2-H1.
 - 2026-11-27 ~20:37Z Codex Mediums queue merged to main 17648bce (flags OFF; 763 pass / 1 skip on the merged
   tree): next13 cf02977e, wp-mf2 f232a3bf, next10 8faa1e43, next9 9923c348. Codex review r1 caught 2 regressions
