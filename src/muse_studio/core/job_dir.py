@@ -89,6 +89,14 @@ def _find_secret_key(node: Any, trail: str = "") -> Optional[str]:
     return None
 
 
+def video_prompt(compiled: str, suffix: Any = "") -> str:
+    """The prompt a video slot is sent with: the shot's compiled prompt, plus the slot's ``prompt_suffix`` (the
+    correction of a retried take) when it has one. ``lane-design spec`` freezes the take's provenance through this same
+    function, so the frozen ``prompt.txt`` and the sent prompt cannot differ. Without a suffix: the prompt unchanged."""
+    extra = suffix.strip() if isinstance(suffix, str) else ""
+    return compiled.rstrip() + " " + extra if extra else compiled
+
+
 def _parse_request(raw: bytes) -> Dict[str, Any]:
     try:
         req = json.loads(raw.decode("utf-8"))

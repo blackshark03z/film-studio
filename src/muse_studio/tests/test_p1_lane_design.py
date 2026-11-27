@@ -606,8 +606,20 @@ def test_spec_stills_corrections_extend_the_prompt_but_not_the_digest(proj):
 
 def test_spec_corrections_refusals(proj):
     lp.plan(proj)
-    assert _code(_spec, proj, "video", ["S001"], corrections={"S001": "x"}) == "USAGE"
+    assert _code(_spec, proj, "video", ["S001"], corrections={"S002": "x"}) == "USAGE"
     assert _code(_spec, proj, "stills", ["CHAR_ANDRE"], corrections={"LOC_FARM__master_plate": "x"}) == "USAGE"
+
+
+def test_spec_video_corrections_reach_the_prompt_but_not_the_digest(proj):
+    """A retried take is never sent with an unchanged prompt: the slot carries the sentence the lane appends."""
+    plain = _spec(proj, "video", ["S001"])
+    text = "Hold the camera still for the whole take: no zoom, no push-in."
+    fixed = _spec(proj, "video", ["S001"], corrections={"S001": "  " + text + "  "})
+    (a,), (b,) = plain["spec"]["slots"], fixed["spec"]["slots"]
+    assert b["prompt_suffix"] == text and "prompt_suffix" not in a
+    assert b["prompt_text"] == a["prompt_text"].rstrip() + " " + text
+    assert {k: v for k, v in b.items() if k not in ("prompt_text", "prompt_suffix")} ==         {k: v for k, v in a.items() if k != "prompt_text"}
+    assert fixed["broker_children"] == plain["broker_children"]
 
 
 def test_cli_lane_design_spec_corrections(tmp_path, proj):

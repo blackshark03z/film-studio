@@ -2553,7 +2553,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="spec: this wave is one of several takes of the same shot version made in one round on "
                            "different accounts (each its own --take-index); without it a second send of a shot version "
                            "is refused while the first is unresolved")
-    p_ld.add_argument("--corrections", help="spec (stills): JSON object {id: sentence} appended to that id's prompt")
+    p_ld.add_argument("--corrections", help="spec: JSON object {id: sentence} appended to that id's prompt (a retry's correction)")
     p_ld.add_argument("--out", help="spec: write the prepare spec JSON here")
     p_ld.add_argument("--allow-staging", action="store_true",
                       help="plan: plan scene keyframes despite HARD kf_staging findings (recorded in the result)")

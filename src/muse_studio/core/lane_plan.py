@@ -28,6 +28,7 @@ try:
     from . import framing_gate, kf_face_check, kf_staging
     from .design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from .film_ledger_lock import film_ledger_lock
+    from .job_dir import video_prompt
     from .keyframe_composer import KeyframeComposer
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.design_check import (WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint,
@@ -35,6 +36,7 @@ except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core import framing_gate, kf_face_check, kf_staging
     from core.design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from core.film_ledger_lock import film_ledger_lock
+    from core.job_dir import video_prompt
     from core.keyframe_composer import KeyframeComposer
 
 BIBLE_NAME = "story_bible.json"
@@ -270,8 +272,9 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
     """The ``afp-film lane prepare`` spec for ``ids`` plus the broker ``--child`` arguments. Stills: design still ids
     (``design_stills.json``); video: manifest shot ids with an existing first frame. A missing reference image is
     refused here, because the fingerprint silently drops it and the take would be made without it. ``corrections``
-    (stills only, ``{id: sentence}``) is appended to that id's prompt text; the input digest stays the design
-    fingerprint. ``parallel`` (D25, opt-in) marks this wave as one of several takes of the same shot version made in
+    (``{id: sentence}``) is appended to that id's prompt text; the input digest stays the design fingerprint. A video
+    slot also carries the sentence as ``prompt_suffix``: the video lane builds the prompt it sends from the job dir
+    manifest, so without that key the correction would only be recorded, never sent. ``parallel`` (D25, opt-in) marks this wave as one of several takes of the same shot version made in
     one round on different accounts: its child key ends with ``PARALLEL_TAKE_SUFFIX`` and its broker shot key carries the
     take (``<shot>:v<N>#t<take>``), so a sibling parallel take (different ``take_index``) is not refused as an unresolved
     send of the same shot version. Without it nothing changes.
@@ -293,8 +296,6 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
     if len(ids) > limit:
         raise LanePlanError("USAGE", f"a {kind} batch holds at most {limit} slots")
     corrections = dict(corrections or {})
-    if corrections and kind != "stills":
-        raise LanePlanError("USAGE", "corrections apply to stills only")
     if any(k not in ids for k in corrections) or any(not isinstance(v, str) for v in corrections.values()):
         raise LanePlanError("USAGE", "corrections must be {id: text} for listed ids")
     try:
@@ -336,10 +337,12 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
         prompt = shot.get("compiled_prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise LanePlanError("PROMPT_MISSING", f"{sid} has no compiled_prompt")
+        correction = corrections.get(sid, "").strip()
+        if correction and kind == "video":   # the lane sends the manifest prompt: the request must carry the sentence
+            slot["prompt_suffix"] = correction
         slots.append({"slot_id": sid, "child_key": child_key, "shot_id": sid, "shot_version": shot_version,
                       "take_index": take_index, "input_digest": render_fingerprint(shot, False),
-                      "prompt_text": prompt.rstrip() + " " + corrections[sid].strip()
-                      if corrections.get(sid, "").strip() else prompt, **slot})
+                      "prompt_text": video_prompt(prompt, correction), **slot})
         children.append(f"{child_key}={MUSE_REQUESTS_PER_SLOT}@{sid}:v{shot_version}"
                         + (f"#t{take_index}" if parallel else ""))
     out = {"film_root": str(Path(film_root).resolve()), "muse_film": str(project), "wave_id": wave_id, "kind": kind,
