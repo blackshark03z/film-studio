@@ -353,6 +353,27 @@ in the next cut ("thoắt ẩn thoắt hiện").
 - Not done: a reverse wide / two-shot is still `BLOCKING_REVERSE_UNSUPPORTED` (warning only; the master plate is drawn).
 - Offline check on the farmer scratch compile (355 beats): 20 beats whose first pair shares a side -> 2 (the odd cycle).
 
+## 6.6 Widen a close single that hides a shown partner (`presence_widen_v1`, S1 group 6)
+
+- Cause: `presence_edge_v1` stages the medium single only. A Medium Close-up single keeps a present person off-frame
+  while a shot within two cuts shows the two together, so the cut pops the partner in and out (L001; preprod WARN
+  `PRESENCE_CUT_HIDDEN`, farmer 59, s3 6).
+- Flag `world_rules.presence_widen_v1` (JSON `true` only, needs `blocking_v1`, default OFF). Flag off = identical report.
+- `director_pass._widen_hidden` runs after the fills are merged. A **Medium Close-up** single with a present partner
+  (`blocking.resolve` presence at that beat) whom a beat within two cuts of the same scene shows with the subject (a
+  wide shows everyone present; a two-shot / multi-person beat its own cast) becomes a `Medium Two-Shot` with
+  `characters_present = [subject, partner]` (looser, so the never-tighten rule holds; rows in `adjusted`).
+- Left alone: a line of dialogue (a lip-sync close stays a close; shot / reverse-shot keeps the partner off-frame by
+  design), a Close-up / Extreme Close-up, the scene's turn, a frozen / staged / cutaway / reverse / moving beat, a pair
+  that already has a two-shot right beside it (a second one is a jump cut), and a pair the marks or gazes would put back
+  to back (`PAIR_FACES_AWAY`; a `rejected` row `presence_widen` says so).
+- Farmer dry compile (355 beats, all new flags): 8 beats widened, PRESENCE_CUT_HIDDEN 59 -> 46, review HARD 24 -> 24 (same
+  classes), PAIR_FACES_AWAY in preflight 12 -> 1 (with `pair_side_v1`). Still WARN: the dialogue / CU / ECU singles above.
+- `setup_fill_v1` (S1 group 7, needs `chain_fill_v1`): `director_pass._plan_setup_fills` writes one Medium Wide approach
+  shot before a person-to-person contact verb (grab / rip / slap / push / kick ...) that shows no approach, from the
+  beat's own actor and target ("A closes the distance to B, one hand drawing back."). Farmer: CHAIN_ACTION_WITHOUT_SETUP
+  21 -> 16 (5 fills); the rest are object / noun uses of the verb (detector false positives, not written).
+
 ## 7. Invariants
 
 - No change to:

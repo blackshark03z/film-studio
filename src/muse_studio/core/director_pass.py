@@ -520,6 +520,13 @@ def setup_fill_enabled(bible: Dict[str, Any]) -> bool:
     return chain_fill_enabled(bible) and ((bible or {}).get("world_rules") or {}).get("setup_fill_v1") is True
 
 
+def presence_widen_enabled(bible: Dict[str, Any]) -> bool:
+    """presence_widen_v1: a Medium Close-up single that hides a present partner the neighbouring cuts show is widened to
+    a two-shot. Needs blocking_v1 (the presence comes from its scene state); only JSON true."""
+    rules = (bible or {}).get("world_rules") or {}
+    return rules.get("blocking_v1") is True and rules.get("presence_widen_v1") is True
+
+
 def _ledger(bible: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [p for p in bible.get("props_ledger") or [] if isinstance(p, dict) and p.get("id") and _t(p.get("name"))]
 
@@ -1038,6 +1045,8 @@ def run_director_pass(
         _keep_climax_whole(source, kept, {v["index"] for v in turns.values()}, cfg, adjusted)
 
     out = _merge(source, kept, cfg)
+    if presence_widen_enabled(bible):   # presence_widen_v1 (needs blocking_v1); off = nothing runs
+        adjusted += _widen_hidden(out, bible, cfg, rejected, {v["beat_id"] for v in (turns or {}).values()})
     added = [{
         "beat_id": f.beat["beat_id"], "class": f.cls, "anchor_beat_id": f.anchor_beat_id,
         "framing": f.beat["framing"], "action_summary": f.beat["action_summary"], "reason": f.reason,
@@ -1131,6 +1140,72 @@ def _loosen(beats: List[Dict[str, Any]], i: int) -> Optional[str]:
     blocked = {_t(beats[j].get("framing")).lower() for j in (i - 1, i + 1)
                if 0 <= j < len(beats) and _same_setup(b, beats[j])}
     return next((f for f in options if f.lower() not in blocked), None)
+
+
+def _widen_hidden(beats: List[Dict[str, Any]], bible: Dict[str, Any], cfg: DirectorPassConfig,
+                  rejected: List[Dict[str, Any]], turn_ids: set) -> List[Dict[str, Any]]:
+    """presence_widen_v1 (L001 / S08): a Medium Close-up single keeps a person who is in the scene off-frame, while a
+    shot within two cuts shows the two together - the cut makes the partner pop in and out (preprod WARN
+    PRESENCE_CUT_HIDDEN). The beat becomes a Medium Two-Shot of the subject and that partner (subject first), the
+    looser size the Owner rule allows. Left alone: a line of dialogue (a lip-sync close stays a close), the scene's turn,
+    a Close-up / Extreme Close-up (deliberate), frozen / staged / cutaway / reverse / moving beats, a partner already in
+    a two-shot beside it (it would repeat), and a pair the blocking marks put on one side (PAIR_FACES_AWAY)."""
+    from . import blocking as _blocking
+    from . import preprod_axis as _axis
+
+    states = _blocking.resolve(bible, beats)
+    chars = {str(c.get("id")): c for c in bible.get("characters") or [] if isinstance(c, dict) and c.get("id")}
+    rows: List[Dict[str, Any]] = []
+
+    def shows(k: int, a: str, o: str) -> bool:
+        tier = _blocking.tier(beats[k].get("framing"))
+        cp = [str(c) for c in beats[k].get("characters_present") or []]
+        if tier == "wide":
+            return {a, o} <= set(states[k].get("present") or [])
+        return (tier == "two" or len(cp) >= 2) and {a, o} <= set(cp)
+
+    for i, b in enumerate(beats):
+        cp = [str(c) for c in b.get("characters_present") or []]
+        bk = b.get("blocking") if isinstance(b.get("blocking"), dict) else {}
+        if (_fill_class(b) or size_class(b.get("framing")) != "MCU" or len(cp) != 1 or _is_dialogue(b)
+                or not _can_touch(b, cfg) or b.get("beat_id") in turn_ids
+                or _t(b.get("camera_side")).lower() == "reverse" or bk.get("moves") or bk.get("enters")
+                or bk.get("exits")):
+            continue
+        subject = cp[0]
+        hidden = [c for c in states[i].get("present") or [] if c != subject]
+        if not hidden:
+            continue
+        partner = next((o for k in (i - 1, i + 1, i - 2, i + 2)
+                        if 0 <= k < len(beats) and states[k].get("scene") == states[i].get("scene")
+                        for o in hidden if shows(k, subject, o)), None)
+        if not partner:
+            continue
+        pair = {subject, partner}
+        if any(0 <= j < len(beats) and size_class(beats[j].get("framing")) == "TWO"
+               and pair <= set(beats[j].get("characters_present") or []) for j in (i - 1, i + 1)):
+            continue   # a two-shot of the pair right beside it: a second one would be a jump cut
+        a, o = chars.get(subject), chars.get(partner)
+        if a is not None and o is not None:
+            if _axis.scene_axis_enabled(bible):
+                away = _axis.scene_pair_faces_away(a, o, states[i].get("marks"))[2]
+            else:
+                away = _axis.pair_faces_away(*_axis.pair_placement(a, o))
+            if away:
+                rejected.append({"class": "presence_widen", "anchor_beat_id": b.get("beat_id"),
+                                 "reason": f"{partner} would stand on the same side as {subject}: no two-shot written"})
+                continue
+        before = list(b.get("characters_present") or [])
+        if not _set_framing(b, "Medium Two-Shot", f"{partner} stands in the scene and shows with {subject} in a shot "
+                            "within 2 cuts: widened so the partner does not pop in and out", rows):
+            continue
+        b["characters_present"] = [subject, partner]
+        b["director_pass"]["adjusted"].append({"field": "characters_present", "before": before,
+                                               "after": list(b["characters_present"]),
+                                               "reason": "presence_widen_v1: the partner joins the two-shot"})
+        rows.append({"beat_id": b.get("beat_id"), "field": "characters_present", "before": before,
+                     "after": list(b["characters_present"]), "reason": "presence_widen_v1: the partner joins the two-shot"})
+    return rows
 
 
 _TURN_SIZES = (("ECU", "Extreme Close-up"), ("CU", "Close-up"), ("MCU", "Medium Close-up"))   # closest first
