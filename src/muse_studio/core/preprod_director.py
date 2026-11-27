@@ -176,6 +176,13 @@ def _segments(project_dir: Path) -> List[Dict[str, Any]]:
     return P._read_json(P.preprod_dir(Path(project_dir)) / "segments.json")
 
 
+def _fact_source(project_dir: Path) -> List[Dict[str, Any]]:
+    """Every source segment, the ones condense dropped too (``segments_full.json``): a caption may restore a fact a
+    dropped line states (CONDENSE_DROPPED_FACT); the source guard on dialogue / narration still uses the kept ones."""
+    full = P.preprod_dir(Path(project_dir)) / "segments_full.json"
+    return P._read_json(full) if full.is_file() else _segments(project_dir)
+
+
 def _text_tokens(b: Mapping[str, Any]) -> List[str]:
     return P._norm_tokens(" ".join([str(b.get("dialogue") or ""), str(b.get("narration") or ""),
                                     " ".join(str(x) for x in b.get("sound_cues") or [])]))
@@ -671,7 +678,8 @@ def _resync_ledger(bible: Dict[str, Any], before: Sequence[Mapping[str, Any]],
 
 
 def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[Any],
-              segments: Sequence[Mapping[str, Any]], open_keys: Optional[Mapping[str, str]] = None
+              segments: Sequence[Mapping[str, Any]], open_keys: Optional[Mapping[str, str]] = None,
+              fact_source: Optional[Sequence[Mapping[str, Any]]] = None
               ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any], List[str]]:
     """Apply one patch's ops to copies. Returns (bible, beats, record, errors); errors empty = accepted.
     `open_keys` ({key: severity}) is given at answer time to check waivers; replay passes None (recorded waivers)."""
@@ -737,7 +745,7 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
     if not errs:
         errs.extend(source_guard(beats, nbeats, segments))
         errs.extend(_whitelist_guard(beats, nbeats))
-        errs.extend(_caption_guard(beats, nbeats, segments))
+        errs.extend(_caption_guard(beats, nbeats, fact_source if fact_source is not None else segments))
     if errs:
         return bible, beats, rec, errs
     _resync_ledger(nb, beats, nbeats)
@@ -765,7 +773,8 @@ def finish_hook(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str, 
         if err:
             info["error"] = f"{path.name}: {err}"
             return bible, beats, info
-        bible, beats, rec, errs = apply_ops(bible, beats, data["ops"], segments)
+        bible, beats, rec, errs = apply_ops(bible, beats, data["ops"], segments,
+                                            fact_source=_fact_source(project_dir))
         if errs:
             info["error"] = (f"{path.name} no longer applies to the answers ({errs[0]}); re-run `preprod auto` "
                              "after moving the patch files aside")
@@ -864,7 +873,9 @@ in one patch, and fix cross-chunk continuity the chunk agents could not see:
   (`insert_text`, `super_text`, `title_card`, `on_screen_text` are never rendered; a voice-over exists only in a
   hybrid_narrated film); a card that differs from the previous shot's card also starts a new continuity scene. The
   master shows a card for at most 2.6 s and it must be readable at 25 characters a second (CAPTION_UNREADABLE):
-  keep it short and on a shot of 3 s or more.
+  keep it short and on a shot of 3 s or more. CONDENSE_DROPPED_FACT: condense dropped the only source line that states
+  a HIGH fact; restore it with `scene_card_overlay` on the named beat (or a nearby one) in that line's own words.
+  A waiver cannot clear it: dropping a story fact changes the story.
 
 ## Hard rules
 - Never change source words: dialogue, narration and sound text, the speaker and the segment ids are not patch fields.
@@ -973,7 +984,7 @@ def validate_director_answer(project_dir: Path, rnd: int, findings: Sequence[Map
     beats = P._read_json(project_dir / "beats.json")
     bible = P._read_json(project_dir / "story_bible.json")
     _, _, _, errs = apply_ops(bible, beats, data["ops"], _segments(project_dir),
-                              open_keys={f["key"]: f["s"] for f in findings})
+                              open_keys={f["key"]: f["s"] for f in findings}, fact_source=_fact_source(project_dir))
     return errs
 
 

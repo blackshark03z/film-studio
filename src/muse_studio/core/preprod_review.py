@@ -656,7 +656,15 @@ def story_fact_findings(project_dir: Path, blocking: bool = False) -> List[Dict[
                             f"({float(dur):.1f} s) shows a card for {_sfa.card_window_s(dur):.1f} s: shorten it "
                             f"or put it on a longer shot", str(s.get("shot_id"))))
         hard_by_shot: Dict[str, List[Dict[str, Any]]] = {}
+        dropped_by_shot: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
         for f in facts:
+            if blocking and f.get("severity") == "HIGH" and not f.get("shot_id") and f.get("srt_cue") is not None:
+                # a HIGH fact only a cue of a line condense dropped states: PIPELINE loss of a story fact, the model
+                # restores it on screen in the source's words (the caption guard reads segments_full.json)
+                hit = _condense_dropped(Path(project_dir), f, man, shot_beat, _sfa)
+                if hit:
+                    dropped_by_shot.setdefault(hit[1], []).append((f, hit[0]))
+                    continue
             # only a fact on a compiled shot (its beat is patchable); a cue whose segment the condense step dropped
             # stays WARN: segment use is source, the model cannot caption a fact the film no longer states
             hard = blocking and f.get("severity") == "HIGH" and bool(shot_beat.get(str(f.get("shot_id"))))
@@ -670,6 +678,14 @@ def story_fact_findings(project_dir: Path, blocking: bool = False) -> List[Dict[
                                 f"({where}) is stated in the source but no spoken line, voice-over or on-picture text "
                                 f"carries it{unverified}",
                                 f.get("shot_id")))
+        for sid, rows in dropped_by_shot.items():
+            listed = "; ".join(f"{f.get('kind', 'FACT')} '{str(f.get('text', ''))[:60]}' (source line {seg.get('id')}: "
+                               f"\"{str(seg.get('text') or '')[:100]}\")" for f, seg in rows)
+            out.append(_finding("CONDENSE_DROPPED_FACT", "HARD", shot_beat[sid],
+                                f"HIGH {listed} dropped by condense and no kept line carries "
+                                f"{'it' if len(rows) == 1 else 'them'}: restore it on screen in the source's own "
+                                f"words (scene_card_overlay on this beat or a nearby one; dialogue and narration stay "
+                                f"unchanged){unverified}", sid))
         for sid, rows in hard_by_shot.items():
             listed = ", ".join(f"{f.get('kind', 'FACT')} '{str(f.get('text', ''))[:80]}'" for f in rows)
             out.append(_finding("MISSING_CARRIER", "HARD", shot_beat[sid],
@@ -683,6 +699,31 @@ def story_fact_findings(project_dir: Path, blocking: bool = False) -> List[Dict[
     except Exception as exc:  # noqa: BLE001 - advisory lens: any failure is one WARN, never a failed review
         return [_finding("STORY_FACT_AUDIT_UNAVAILABLE", "WARN", None,
                          f"story-fact audit could not run ({type(exc).__name__}: {str(exc)[:120]})")]
+
+
+def _condense_dropped(project_dir: Path, fact: Dict[str, Any], man: Dict[str, Any], shot_beat: Dict[str, str],
+                      sfa: Any) -> Optional[Tuple[Dict[str, Any], str]]:
+    """``(dropped segment, anchor shot id)`` when ``fact`` (an SRT cue fact) is stated by a segment condense dropped:
+    the anchor is the first patchable shot at or after that line in source time, else the last one before it."""
+    pdir = P.preprod_dir(project_dir)
+    if not (pdir / "segments_full.json").is_file() or not (pdir / "segments.json").is_file():
+        return None
+    full = P._read_json(pdir / "segments_full.json")
+    full = full if isinstance(full, list) else []
+    kept = {str(sg.get("id")) for sg in P._read_json(pdir / "segments.json") or [] if isinstance(sg, dict)}
+    seg = next((sg for sg in full if isinstance(sg, dict) and str(sg.get("id")) not in kept
+                and fact.get("srt_cue") in (sg.get("cues") or []) and sfa._carries(fact, str(sg.get("text") or ""))),
+               None)
+    if seg is None:
+        return None
+    t = float(seg.get("start_s") or 0.0)
+    timed = [(float(s["source_start_s"]), str(s.get("shot_id"))) for s in man.get("shots") or []
+             if isinstance(s, dict) and isinstance(s.get("source_start_s"), (int, float))
+             and shot_beat.get(str(s.get("shot_id")))]
+    after = [x for x in timed if x[0] >= t]
+    before = [x for x in timed if x[0] < t]
+    anchor = min(after) if after else (max(before) if before else None)
+    return (seg, anchor[1]) if anchor else None
 
 
 _SIZE_WORDS = re.compile(r"\b(?:tiny|small|little|large|big|huge|giant|long|short|tall|wide|narrow|thick|thin|slim|"

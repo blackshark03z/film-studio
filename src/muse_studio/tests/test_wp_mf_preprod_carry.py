@@ -289,11 +289,43 @@ def _gate_with(tmp_path, monkeypatch, facts, super_log=()):
     return cli._master_story_fact_gate(tmp_path, {"world_rules": {pd.FLAG: True}}, out)
 
 
-def test_master_gate_lists_condensed_out_cue_without_failing(tmp_path, monkeypatch):
+def test_master_gate_fails_a_condensed_out_fact(tmp_path, monkeypatch):
+    """Preprod raises it HARD (CONDENSE_DROPPED_FACT) and the model can restore it, so the master fails without it."""
     gate = _gate_with(tmp_path, monkeypatch, [{"shot_id": None, "srt_cue": 3, "kind": "DEADLINE", "text": "2 weeks",
                                               "severity": "HIGH", "status": "MISSING_CARRIER"}])
-    assert gate["ok"] is True and gate["missing_high"] == 0
+    assert gate["ok"] is False and gate["missing_high"] == 1
     assert gate["source_only"] == [{"kind": "DEADLINE", "text": "2 weeks", "srt_cue": 3}]
+
+
+def _dropped_project(tmp_path):
+    pdir = tmp_path / "preprod"
+    pdir.mkdir()
+    full = [{"id": "L1", "kind": "text", "text": "His wrist was bruised for 2 weeks.", "cues": [3], "start_s": 5.0,
+             "chapter_id": "CH01"},
+            {"id": "L2", "kind": "text", "text": "The county sent its final notice.", "cues": [4], "start_s": 10.0,
+             "chapter_id": "CH01"}]
+    (pdir / "segments_full.json").write_text(json.dumps(full), encoding="utf-8")
+    (pdir / "segments.json").write_text(json.dumps(full[1:]), encoding="utf-8")
+    shots = [{"shot_id": "S1", "beat_id": "B1", "source_start_s": 10.0}]
+    (tmp_path / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
+    (tmp_path / "beats.json").write_text(json.dumps([{"beat_id": "B1"}]), encoding="utf-8")
+    return full
+
+
+def test_condense_dropped_high_fact_is_hard_on_the_next_kept_beat(tmp_path, monkeypatch):
+    full = _dropped_project(tmp_path)
+    fact = dict(sfa.extract_facts("2 weeks")[0], shot_id=None, srt_cue=3, severity="HIGH", status="MISSING_CARRIER")
+    monkeypatch.setattr(sfa, "audit_project", lambda project_dir, *a, **kw: {"facts": [fact]})
+    rows = rv.story_fact_findings(tmp_path, blocking=True)
+    assert [(r["class"], r["severity"], r["beat_id"], r["shot_id"]) for r in rows] == [
+        ("CONDENSE_DROPPED_FACT", "HARD", "B1", "S1")]
+    assert "L1" in rows[0]["finding"] and "2 weeks" in rows[0]["finding"]
+    assert [r["severity"] for r in rv.story_fact_findings(tmp_path, blocking=False)] == ["WARN"]
+    # the caption guard accepts the dropped line's words, still rejects an invented one
+    before = [{"beat_id": "B1"}]
+    assert pd._caption_guard(before, [{"beat_id": "B1", "scene_card_overlay": "Bruised for 2 weeks"}], full) == []
+    assert pd._caption_guard(before, [{"beat_id": "B1", "scene_card_overlay": "Bruised for 3 weeks"}], full)
+    assert pd._fact_source(tmp_path) == full
 
 
 def test_master_gate_fails_a_card_too_short_to_read(tmp_path, monkeypatch):

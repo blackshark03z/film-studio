@@ -113,10 +113,14 @@ prop holder, payoff, addressee, ...) into `world_rules`; an explicit `false` sta
   (3 rejects -> stop). Every segment stays used exactly once; unchanged beats keep their ids.
 - Story facts (item 2): with the flag a money / deadline / stake fact that no spoken line, voice-over or on-picture text
   carries (typically the narration of a SILENT_ACTION shot) is HARD `MISSING_CARRIER` on its beat. The model fixes it
-  with `set` `scene_card_overlay` (one line, at most 90 characters, only facts the source states; an invented number
-  is rejected) and may add a silent `insert_bridge` close-up of the document. `assemble` then runs the story-fact
-  audit on the master (cards credited from its `master_lock.json`): a HIGH fact without a carrier, an unread SRT or an
-  unverified lock fails the master (exit 1, `STORY_FACT_MISSING`, report `MASTER_OUTPUT/story_fact_audit.json`).
+  with `set` `scene_card_overlay` (one line, at most 64 characters, only facts the source states; an invented number
+  is rejected) and may add a silent `insert_bridge` close-up of the document. A card the master cannot show long
+  enough to read (25 chars/s, window at most 2.6 s) is HARD `CAPTION_UNREADABLE`. A HIGH fact stated only by a line
+  condense dropped is HARD `CONDENSE_DROPPED_FACT` on the next kept beat (a pipeline loss, never waived): the model
+  restores it in that line's words (the caption guard reads `segments_full.json`). `assemble` then runs the story-fact
+  audit on the master (cards credited from its `master_lock.json`, carriers only from shots in its timeline): a HIGH
+  fact without a carrier (condensed-out ones included), a card too short to read, an unread SRT or an unverified lock
+  fails the master (exit 1, `STORY_FACT_MISSING`, report `MASTER_OUTPUT/story_fact_audit.json`).
 - Carried into each compiled shot (flag on only; director_pass inserts excluded): `must_show` [{index, what, roles:
   plant/payoff/carrier}], `enters` / `exits` from the beat blocking, `prop_holder` {prop: {in, out}} (prop_holder_v1),
   `addressee` and `listener_anchor` {mode, side, character}.
