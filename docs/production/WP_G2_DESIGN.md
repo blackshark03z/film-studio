@@ -113,15 +113,18 @@ Files owned: `blocking.py`, `director_pass.py`. New tests: `src/muse_studio/test
   derived, loc) is saved per strand while the base scene stays the same, so A,B,A restores A.
 - Q06 fills: `director_pass._inherit_strand` copies an authored `strand` from the anchor to every inserted shot at the same
   place (fills and line-split parts), flag on only.
-- Q06 consumers outside my files (not changed): `preprod_director._op_scene_blocking` still accepts only `scene_keys`, so an
-  authored `scene_blocking` for `SC@strand` cannot be patched in by the director model; `scene_row_review` rows follow
-  `blocking.scene`, so with the flag on an A,B,A intercut becomes separate rows per strand run.
+- Q06 consumer not changed (owned by G1): `preprod_director._op_scene_blocking` still accepts only `scene_keys`, so an
+  authored `scene_blocking` for `SC@strand` cannot be patched in by the director model.
+- Wired (coordinator follow-up): `scene_row_review.scene_key(shot, bible)` drops `@strand` under the flag, so an A,B,A,B
+  intercut stays ONE review row (decision: the cuts between strands are what an intercut review judges).
+- Wired (coordinator follow-up): `FilmQCEngine.validate_manifest_preflight` holds the first-seen 180-degree lock per
+  `shot.blocking.scene` under the flag (chapter when the shot has none). A bible `axis_gaze` still locks the side film-wide.
+  The adjacent-pair `AXIS_JUMP_180` check (same chapter + location + character) is unchanged.
 - C08: exemption keys are `size_exception` (true or non-empty string) and `director_pass.scene_turn`; inserted fills and
   `cutaway_type` beats are not part of the sequence. `validate` adds `SIZE_REVERSAL` (WARN) only under the flag.
 - lead_face: the OTS rule uses its own regex on `framing / camera_angle / action_summary` (not `_secondary_re`, which also
   matches soft-focus text). `_names`, `_lead_back`, `_SIDE_ON_RE`, `_other_names` come from `framing_gate` by lazy import.
-- Hooks for the coordinator (none wired by me): `blocking.group_fill_findings(bible, beats)`,
-  `blocking.size_progression_findings(bible, beats)` (preprod_review); `blocking.resolve(bible, beats)[i]["scene"]` is the
-  strand-scoped key the film QC axis check should group by.
+- Hooks the coordinator wires at merge: `blocking.group_fill_findings(bible, beats)`,
+  `blocking.size_progression_findings(bible, beats)` (preprod_review).
 - Tests: `src/muse_studio/tests/test_gap_g2_v1.py`; `GOLDEN_OFF` = sha256 of the OFF snapshot, identical when run on
   `git archive 7e5bfa18` (base) and on this branch. On the base tree the flag-on tests fail (checked).

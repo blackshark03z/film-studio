@@ -344,7 +344,11 @@ class FilmQCEngine:
 
         The axis is the character's locked screen side: the bible's `axis_gaze` when `bible` is given, else the first
         side the character shows in the chapter. Per-beat `gaze` wording that names no side never raises an axis error.
+        gap_g2_v1: that first-seen lock is held per scene strand (`shot.blocking.scene`) when the shot carries one.
         """
+        from .blocking import gap_g2_enabled
+
+        by_strand = gap_g2_enabled(bible)
         findings: List[Dict[str, Any]] = []
         shots = manifest.get("shots", [])
         prev_shot = None
@@ -361,6 +365,9 @@ class FilmQCEngine:
                 findings.append({"shot_id": sid, "severity": "HARD", "error": e})
 
             ch = shot.get("chapter_id") or "CH01"
+            blk = shot.get("blocking")
+            if by_strand and isinstance(blk, dict) and blk.get("scene"):
+                ch = str(blk["scene"])   # the strand key SC / SC@strand: intercut strands do not share an axis
             cid = shot.get("primary_character_id")
             side = shot_screen_side(shot)
             if cid and side:

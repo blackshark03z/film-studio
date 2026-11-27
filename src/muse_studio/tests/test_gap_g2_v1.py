@@ -9,7 +9,8 @@ import json
 
 import pytest
 
-from muse_studio.core import blocking as blk, director_pass as dp
+from muse_studio.core import blocking as blk, director_pass as dp, scene_row_review as SR
+from muse_studio.core.film_qc_engine import FilmQCEngine
 
 ANA, BOB, CAL = "CHAR_ANA", "CHAR_BOB", "CHAR_CAL"
 CHARS = [{"id": ANA, "name": "Ana"}, {"id": BOB, "name": "Bob"}, {"id": CAL, "name": "Cal"}]
@@ -393,3 +394,66 @@ def test_flag_off_is_byte_identical_to_base():
 
 def test_flag_on_really_differs_on_the_same_fixture():
     assert _snapshot(True) != _snapshot(None)
+
+
+# ------------------------------------------------------------------------------------- film QC axis lock per strand
+def axis_shot(n, scene, side, location):
+    shot = {"shot_id": f"S{n}", "order": n, "chapter_id": "CH1", "location": location, "primary_character_id": ANA,
+            "gaze": f"looking screen-{side}"}
+    if scene:
+        shot["blocking"] = {"scene": scene}
+    return shot
+
+
+def axis_errors(shots, on):
+    _, findings = FilmQCEngine.validate_manifest_preflight({"shots": shots}, bible=bible(on=on))
+    return [(f["shot_id"], f["error"]) for f in findings if "SCENE_AXIS_VIOLATION" in f["error"]]
+
+
+def test_film_qc_axis_lock_is_per_strand():
+    shots = [axis_shot(1, "SC1", "left", "L1"), axis_shot(2, "SC1@L2", "right", "L2"),
+             axis_shot(3, "SC1", "left", "L1"), axis_shot(4, "SC1@L2", "right", "L2")]
+    assert axis_errors(shots, on=True) == []
+    off = axis_errors(shots, on=None)   # flag off: one lock per chapter, as before
+    assert [sid for sid, _ in off] == ["S2", "S4"] and all("trong CH1 " in e for _, e in off)
+
+
+def test_film_qc_axis_still_catches_a_flip_inside_one_strand():
+    shots = [axis_shot(1, "SC1@L2", "left", "L2"), axis_shot(2, "SC1", "right", "L1"),
+             axis_shot(3, "SC1@L2", "right", "L2")]
+    errors = axis_errors(shots, on=True)
+    assert [sid for sid, _ in errors] == ["S3"] and "trong SC1@L2 " in errors[0][1]
+
+
+def test_film_qc_axis_falls_back_to_the_chapter_without_a_blocking_scene():
+    shots = [axis_shot(1, None, "left", "L1"), axis_shot(2, None, "right", "L2")]
+    assert [sid for sid, _ in axis_errors(shots, on=True)] == ["S2"]
+
+
+# -------------------------------------------------------------------------------- scene review: an intercut is one row
+def intercut_shots(doc):
+    beats = intercut()[:4]
+    shots = [{"shot_id": b["shot_id"], "order": i + 1, "location": b["location"], "blocking": {"scene": st["scene"]}}
+             for i, (b, st) in enumerate(zip(beats, blk.resolve(doc, beats)))]
+    if doc["world_rules"].get("scene_boundary_v1"):   # the compiler writes the shot scene_id under that flag only
+        for shot, b in zip(shots, beats):
+            shot["scene_id"] = b["scene_id"]
+    assert [s["blocking"]["scene"] for s in shots] == ["SC1", "SC1@L2", "SC1", "SC1@L2"]
+    return shots
+
+
+@pytest.mark.parametrize("boundary", [False, True])
+def test_intercut_is_one_review_row(tmp_path, boundary):
+    doc = bible(scene_boundary_v1=boundary)
+    manifest = {"shots": intercut_shots(doc)}
+    rows = SR.scene_rows(manifest, doc)
+    assert [(key, [s["shot_id"] for s in shots]) for key, shots in rows] == [("SC1", ["S1", "S2", "S3", "S4"])]
+    data = SR.build(tmp_path, manifest, sheets=False, clips={}, bible=doc)
+    assert list(data["scenes"]) == ["SC1"] and len(data["scenes"]["SC1"]["pairs"]) == 3
+    assert list(SR.check(tmp_path, manifest, clips={}, bible=doc)) == ["SC1"]
+
+
+def test_review_rows_unchanged_with_the_flag_off():
+    manifest = {"shots": intercut_shots(bible())}
+    rows = SR.scene_rows(manifest, bible(on=None))
+    assert [key for key, _ in rows] == ["SC1", "SC1@L2", "SC1#2", "SC1@L2#2"]
