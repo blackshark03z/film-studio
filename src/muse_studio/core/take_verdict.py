@@ -14,7 +14,7 @@ calls a model or the network.
 
 ``assemble`` refuses (flag ON) a take with no verdict (MISSING), with a verdict for another clip or another cut span
 (STALE), with a malformed file or evidence (INVALID), with FAIL, or FLAGGED without a kept span that covers the span the
-master cuts (FLAGGED_NO_SPAN). A kept FLAGGED take is capped so the master never stretches it past that span.
+master cuts (FLAGGED_NO_SPAN). Every judged cut is capped so the master never stretches it past its reviewed span.
 
 Flag OFF (default): nothing here runs and the assemble path is unchanged.
 """
@@ -178,15 +178,24 @@ def measured_result(items: Iterable[Mapping[str, Any]]) -> str:
     return worst
 
 
-def floor_problem(verdict: str, measured: str, own: Iterable[Mapping[str, Any]]) -> str:
+def floor_problem(verdict: str, items: Iterable[Mapping[str, Any]], own: Iterable[Mapping[str, Any]]) -> str:
     """Why ``verdict`` is milder than what the QC measured ("" when it is not): a failing check can only be FAIL; a
-    flagged one needs FLAGGED or a reviewer item (result ok) that clears it."""
+    flagged one needs FLAGGED or a reviewer item (result ok) matching its check and covering its timecode."""
+    items = list(items)
+    measured = measured_result(items)
     own = list(own)
     if (measured == "fail" or any(x.get("result") == "fail" for x in own)) and verdict != "FAIL":
         return "the QC measured a failing check: the verdict can only be FAIL (retake the shot)"
     if verdict == "PASS" and any(x.get("result") == "flag" for x in own):
         return "the reviewer flagged this take: record FLAGGED with a kept span"
-    if measured == "flag" and verdict == "PASS" and not any(x.get("result") == "ok" for x in own):
+    if verdict == "PASS" and any(
+        flag.get("source") != "reviewer" and flag.get("result") == "flag" and not any(
+            x.get("result") == "ok" and x.get("check") == flag["check"]
+            and x["start_s"] <= flag["start_s"] + SPAN_TOL_S
+            and x["end_s"] >= flag["end_s"] - SPAN_TOL_S
+            for x in own)
+        for flag in items
+    ):
         return ("the QC flagged this take: record FLAGGED with a kept span, or PASS with a reviewer evidence item "
                 "(result ok) that clears each flag")
     return ""
@@ -275,7 +284,7 @@ def _judge(rec: Mapping[str, Any], facts: Mapping[str, Any], qc: Optional[Mappin
     # a hand-edited file cannot soften what the current QC record measured
     own = [x for x in evidence if x.get("source") == "reviewer"]
     for items in (evidence, evidence_from_qc(qc)):
-        problem = floor_problem(verdict, measured_result(items), own)
+        problem = floor_problem(verdict, items, own)
         if problem:
             return "INVALID", problem
     if verdict == "PASS":
@@ -333,11 +342,17 @@ def kept_flagged(statuses: Mapping[str, Mapping[str, Any]]) -> Dict[str, Tuple[f
 
 
 def capped_reports(reports: Optional[Mapping[str, Any]], kept: Mapping[str, Tuple[float, float]]) -> Dict[str, Any]:
-    """The QC records handed to the master: a FLAGGED take is never stretched (voice-over) past its recorded kept span.
+    """After the verdict gate, cap every judged cut, including PASS, and any FLAGGED kept span.
     An earlier, tighter cap stays. The input is not changed."""
     out: Dict[str, Any] = dict(reports or {})
-    for sid, (_lo, hi) in kept.items():
+    for sid in out.keys() | kept.keys():
         rec = out.get(sid)
+        _, end = cut_span(rec)
+        hi = kept[sid][1] if sid in kept else end
+        if hi is None:
+            continue
+        if end is not None:
+            hi = min(hi, end)
         metrics = dict(_map(_map(rec).get("metrics")))
         window = dict(_map(metrics.get("trim_window")))
         old = _num(window.get("drift_cap_s"))
@@ -446,7 +461,7 @@ def record(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path]
         problem = _item_problem(item)
         if problem:
             raise ValueError(problem)
-    problem = floor_problem(verdict, measured_result(evidence), own)
+    problem = floor_problem(verdict, evidence, own)
     if problem:
         raise ValueError(problem)
     span: Optional[Dict[str, float]] = None
