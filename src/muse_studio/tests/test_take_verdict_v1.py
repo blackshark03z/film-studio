@@ -167,7 +167,8 @@ def test_flagged_take_is_capped_to_its_kept_span_for_the_master(tmp_path):
     statuses = TV.check(proj, MANIFEST, clips, reports)
     out = TV.capped_reports(reports, TV.kept_flagged(statuses))
     assert out["S1"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
-    assert "drift_cap_s" not in out["S2"]["metrics"]["trim_window"] and "drift_cap_s" not in reports["S1"]["metrics"]["trim_window"]
+    assert out["S2"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
+    assert "drift_cap_s" not in reports["S1"]["metrics"]["trim_window"]
 
 
 def test_malformed_or_unreadable_verdict_file_holds_and_is_never_overwritten(tmp_path):
@@ -269,9 +270,39 @@ def test_a_measured_flag_needs_a_reviewer_item_to_pass(tmp_path):
     proj, clips, reports = _world(tmp_path, reports={"S1": flagged, "S2": _qc()})
     with pytest.raises(ValueError, match="flagged"):
         _rec(proj, clips, reports)
-    own = TV.parse_evidence("0.0-4.0|size_by_eye|framing stays a medium close-up|ok")
+    own = TV.parse_evidence("0.0-4.0|take_drift|framing stays a medium close-up|ok")
     rec = _rec(proj, clips, reports, reviewer_evidence=[own])
     assert rec["evidence"][-1]["source"] == "reviewer" and _status(proj, clips, reports) == "PASS"
+
+
+@pytest.mark.parametrize("review,clears", [
+    (["100-101|unrelated|different event|ok"], False),
+    (["0-4|unrelated|same time but different check|ok"], False),
+    (["100-101|dialogue_stt_vs_script|different time|ok", "0-4|take_drift|checked|ok"], False),
+    (["0.5-2|dialogue_stt_vs_script|partial speech|ok", "0-4|take_drift|checked|ok"], False),
+    (["0-4|dialogue_stt_vs_script|checked|ok"], False),
+    (["0-4|dialogue_stt_vs_script|checked|ok", "0-4|take_drift|checked|ok"], True),
+])
+def test_pass_requires_matching_review_for_every_flag_and_its_timecode(tmp_path, review, clears):
+    qc = _qc(take_drift={"status": "PASS", "unchecked": "reference lost"})
+    qc["metrics"]["dialogue_qc"]["has_long_pause"] = True
+    proj, clips, reports = _world(tmp_path, reports={"S1": qc, "S2": _qc()})
+    own = [TV.parse_evidence(text) for text in review]
+    if clears:
+        _rec(proj, clips, reports, reviewer_evidence=own)
+        assert _status(proj, clips, reports) == "PASS"
+    else:
+        with pytest.raises(ValueError, match="flagged"):
+            _rec(proj, clips, reports, reviewer_evidence=own)
+        assert not TV.verdict_path(proj, "S1").exists()
+        # Read-time validation must reject the same bypass in a hand-edited file.
+        _rec(proj, clips, reports, verdict="FLAGGED", kept_span=(0.0, 4.0))
+        path = TV.verdict_path(proj, "S1")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**data, "verdict": "PASS", "evidence": data["evidence"] + own}), encoding="utf-8")
+        assert _status(proj, clips, reports) == "INVALID"
+        # Stored flags still count when a later QC run is clean.
+        assert _status(proj, clips, {"S1": _qc(), "S2": _qc()}) == "INVALID"
 
 
 def test_reviewer_evidence_parsing():
@@ -339,7 +370,45 @@ def test_assemble_caps_a_flagged_take_at_its_kept_span(tmp_path, monkeypatch):
     assert CLI._assemble(_Args(proj)) == 0
     sent = calls[0]["qc_reports"]
     assert sent["S1"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
-    assert "drift_cap_s" not in sent["S2"]["metrics"]["trim_window"]
+    assert sent["S2"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
+
+
+@pytest.mark.parametrize("start,old_cap", [(0.0, None), (1.0, 5.5)])
+def test_pass_hybrid_vo_cannot_extend_beyond_the_judged_cut(tmp_path, monkeypatch, start, old_cap):
+    from muse_studio.core.master_assembler import MasterAssembler
+
+    qc = _qc(trim=(start, 4.0))
+    if old_cap is not None:
+        qc["metrics"]["trim_window"]["drift_cap_s"] = old_cap
+    proj, clips, reports = _world(tmp_path, reports={"S1": qc, "S2": _qc()})
+    manifest = {"shots": [{"shot_id": "S1", "audio_mode": "HYBRID_VO", "voiceover_text": "A longer voice over."}]}
+    (proj / "shots_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _rec(proj, clips, reports)
+    assemble = MasterAssembler.assemble_project
+    calls = _stub_assembler(monkeypatch)
+    assert CLI._assemble(_Args(proj)) == 0
+    sent = calls[0]["qc_reports"]
+
+    # Run the real duration-selection path, stopping before encoding or audio processing.
+    monkeypatch.setattr(MasterAssembler, "_probe_duration", staticmethod(lambda p: 6.0 if p.suffix == ".mp3" else 8.0))
+    monkeypatch.setattr(MasterAssembler, "_generate_edge_tts", staticmethod(lambda *a: True))
+    monkeypatch.setattr(MasterAssembler, "_measure_clip_color_stats", staticmethod(lambda p: (100.0,) * 4))
+    durations = []
+
+    class DurationSelected(Exception):
+        pass
+
+    def stop_before_encode(*args, **kwargs):
+        durations.append(kwargs["clip_dur"])
+        raise DurationSelected
+
+    monkeypatch.setattr(MasterAssembler, "_build_di_grade_vf", staticmethod(stop_before_encode))
+    with pytest.raises(DurationSelected):
+        assemble(manifest, {"S1": clips["S1"]}, proj / "master.mp4", qc_reports=sent,
+                 story_bible={"film_title": "Reviewed Take"}, music_policy="none")
+    assert durations == [4.0 - start]  # raw clip 8 s, VO 6 s: no unreviewed tail may enter the master
+    assert sent["S1"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
+    assert reports["S1"]["metrics"]["trim_window"].get("drift_cap_s") == old_cap
 
 
 def test_flag_off_assemble_is_unchanged_and_never_looks_at_verdicts(tmp_path, monkeypatch):
