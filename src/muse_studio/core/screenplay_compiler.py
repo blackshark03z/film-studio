@@ -307,6 +307,80 @@ class ScreenplayCompiler:
             trim = trim_raw if ok else cls.LONG_SILENT_TRIM_S
         return duration, trim, duration <= 5.0
 
+    # ------------------------------------------------------------------ gap_g3_v1 (F03 chapter charge)
+    CHARGE_HIGH_TRIM_S = 6.5   # a high-charge chapter holds a default long silent shot no longer than this
+    CHARGE_LOW_TRIM_S = 8.5    # a low-charge chapter lets it breathe at least this long
+
+    @staticmethod
+    def charge_default_framing(g3_charge: Mapping[str, Any], chapter_id: Any) -> Optional[str]:
+        """Default size of a beat with NO authored framing, by its chapter's charge (None = keep the default)."""
+        band = _causal.charge_band((g3_charge.get("charge") or {}).get(str(chapter_id)))
+        return {"high": "Medium Close-up", "low": "Medium Wide Shot"}.get(band)
+
+    @classmethod
+    def charge_trim(cls, trim: float, duration: float, g3_charge: Mapping[str, Any], chapter_id: Any,
+                    beat: Mapping[str, Any]) -> float:
+        """Long-use silent trim moved by the chapter's charge. An authored `target_trim_duration_s` always wins."""
+        if beat.get("target_trim_duration_s") is not None:
+            return trim
+        band = _causal.charge_band((g3_charge.get("charge") or {}).get(str(chapter_id)))
+        if band == "high":
+            return min(trim, cls.CHARGE_HIGH_TRIM_S)
+        if band == "low":
+            return max(trim, min(cls.CHARGE_LOW_TRIM_S, duration - cls.BEAT_TRIM_TAIL_S))
+        return trim
+
+    @classmethod
+    def charge_size_warnings(cls, g3_charge: Mapping[str, Any], shots: List[Dict[str, Any]]) -> List[str]:
+        """WARN (never blocks): a high-charge chapter with no close / medium-close shot, a low-charge chapter that
+        opens on an Extreme Close-up. One line per chapter."""
+        out: List[str] = []
+        for chapter_id, charge in sorted((g3_charge.get("charge") or {}).items()):
+            rows = [s for s in shots if s.get("chapter_id") == chapter_id]
+            if not rows:
+                continue
+            band = _causal.charge_band(charge)
+            if band == "high" and not any(kf_staging.framing_tier(s.get("framing")) in ("close", "mcu") for s in rows):
+                out.append(f"CHARGE_SIZE_MISMATCH ({chapter_id}): high-charge chapter ({charge:g}) has no close or "
+                           "medium close-up shot")
+            elif band == "low" and "extreme close" in str(rows[0].get("framing") or "").lower():
+                out.append(f"CHARGE_SIZE_MISMATCH ({chapter_id}): low-charge chapter ({charge:g}) opens on an "
+                           f"Extreme Close-up ({rows[0].get('shot_id')})")
+        return out
+
+    # ------------------------------------------------------------------ gap_g3_v1 (F12 voice pin: provider limit)
+    @staticmethod
+    def voice_pin_warnings(beats: List[Dict[str, Any]], characters: List[Dict[str, Any]]) -> List[str]:
+        """Muse takes no audio / voice reference (request.json `references` are images only), so a character's voice is
+        pinned by its `voice_profile` text alone. WARN once per speaking character; never clones a voice."""
+        by_id = {str(c.get("id")): c for c in characters if isinstance(c, dict) and c.get("id")}
+        by_name = {str(c.get("name") or "").strip().lower(): cid for cid, c in by_id.items() if c.get("name")}
+        speakers: List[str] = []
+        for b in beats:
+            if not (isinstance(b, dict) and b.get("dialogue") and b.get("speaker")):
+                continue
+            sp = str(b["speaker"]).strip()
+            cid = sp if sp in by_id else by_name.get(sp.lower())
+            if cid and cid not in speakers:
+                speakers.append(cid)
+        out: List[str] = []
+        seen: Dict[str, str] = {}
+        for cid in speakers:
+            prof = str(by_id[cid].get("voice_profile") or "").strip()
+            out.append(f"VOICE_PIN_UNSUPPORTED ({cid}): Muse takes no audio reference; the voice is pinned by "
+                       "voice_profile text only")
+            if not prof:
+                out.append(f"VOICE_PROFILE_MISSING ({cid}): speaks but has no voice_profile; the generic default voice "
+                           "is used")
+                continue
+            key = re.sub(r"\s+", " ", prof.lower())
+            if key in seen:
+                out.append(f"VOICE_PROFILE_SHARED ({seen[key]},{cid}): identical voice_profile; the two voices will "
+                           "drift together")
+            else:
+                seen[key] = cid
+        return out
+
     @classmethod
     def _silent_clip_plan(cls, beat: Dict[str, Any], long_shots: bool, short_only: bool,
                           request_10s: bool = False) -> Tuple[float, float, bool]:
@@ -681,6 +755,31 @@ class ScreenplayCompiler:
             return True
         f_low = str(beat.get("framing") or "").lower()
         return any(k in f_low for k in ("insert", "macro"))
+
+    _G3_BODY_RX = re.compile(r"\b(?:hands?|fingers?|palms?|knuckles?|wrists?|forearms?|feet|foot|boots?|shoes?)\b", re.I)
+    _G3_FACE_RX = re.compile(r"\b(?:face|faces|facial|eyes?|expression|lips|mouth|smile|tears?|gaze|stares?|looks? at)\b", re.I)
+    _G3_BY_DESIGN_CLASSES = ("PROFILE_SIDE_ON", "BACK_TO_CAMERA", "SILHOUETTE", "LEAD_SECONDARY", "HEAD_DOWN")
+
+    @classmethod
+    def _is_face_free_insert_v2(cls, beat: Mapping[str, Any]) -> bool:
+        """gap_g3_v1: `_is_face_free_insert`, plus a `lead_face_required: false` close detail on hands / feet / an object
+        whose framing and action name no face (an insert that carries no "insert" word and no gate class)."""
+        if cls._is_face_free_insert(beat):
+            return True
+        if beat.get("lead_face_required") is not False:
+            return False
+        gate = beat.get("framing_gate") if isinstance(beat.get("framing_gate"), Mapping) else {}
+        if any(c in cls._G3_BY_DESIGN_CLASSES for c in (gate.get("classes") or [])):
+            return False
+        framing = str(beat.get("framing") or "")
+        action = str(beat.get("action_summary") or "")
+        role = str(beat.get("shot_role") or "").strip().lower()
+        if cls._G3_FACE_RX.search(f"{framing} {action}"):
+            return False
+        if role in ("insert", "cutaway"):
+            return True
+        return (kf_staging.framing_tier(framing) == "close" or "detail" in framing.lower()) and bool(
+            cls._G3_BODY_RX.search(f"{framing} {action}"))
 
     @classmethod
     def strip_face_traits(cls, look: str) -> str:
@@ -1066,6 +1165,8 @@ class ScreenplayCompiler:
                        _causal.read_treatment(treatment_dir, scope_on) if grammar.get("locked_off") else {}
                        ).get("locked_rule")
         causal_warnings: List[str] = []
+        g3_on = _causal.gap_g3_enabled(bible)   # gap_g3_v1 (default OFF): chapter charge, voice pin warnings, face-free insert text
+        g3_charge = _causal.read_charge(treatment_dir) if g3_on else {}
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
         scene_boundary_on = (bible.get("world_rules") or {}).get("scene_boundary_v1") is True   # default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
@@ -1118,7 +1219,7 @@ class ScreenplayCompiler:
             if state_insert or empty_scene:
                 primary_char, primary_cid = {}, None
             char_desc = primary_char.get("look_verbatim", "a realistic adult character")
-            face_free_insert = cls._is_face_free_insert(b)
+            face_free_insert = cls._is_face_free_insert_v2(b) if g3_on else cls._is_face_free_insert(b)
             if face_free_insert:
                 char_desc = cls.strip_face_traits(char_desc)
             wardrobe = (b.get("wardrobe_override") or "").strip() or cls._resolve_chapter_wardrobe(primary_char, chapter_id, beat_id)
@@ -1145,6 +1246,8 @@ class ScreenplayCompiler:
             locked_gaze = b.get("gaze") or primary_char.get("axis_gaze") or "looking screen-right"
 
             framing = b.get("framing") or "Medium Shot"
+            if g3_on and not b.get("framing"):   # gap_g3_v1 (F03): an unframed beat takes its chapter's charge
+                framing = cls.charge_default_framing(g3_charge, chapter_id) or framing
             is_multi = cls._is_multi_person_shot(framing, chars_present)
             dialogue = b.get("dialogue")
             narration = b.get("narration")
@@ -1508,6 +1611,8 @@ class ScreenplayCompiler:
                             or kf_staging.framing_tier(b.get("framing")) == "close"
                         ),
                     )
+                    if g3_on and not short_use:   # gap_g3_v1 (F03): the chapter's charge sets the default hold
+                        target_trim_s = cls.charge_trim(target_trim_s, shot_duration_s, g3_charge, chapter_id, b)
                     if short_use:
                         short_use_shot_ids.add(shot_id)
                     if source_action:
@@ -1604,6 +1709,11 @@ class ScreenplayCompiler:
                         if opening_state
                         else "Hold exact opening posture and gaze, lips completely closed."
                     )
+                    if g3_on and face_free_insert:   # gap_g3_v1: nothing here asks the camera to find a face
+                        opening = f"Image 1 is the exact first frame of the shot, {framing_p}. "
+                        silence_clause = "No speech sound."
+                        if not opening_state:
+                            hold_clause = "Hold the exact opening framing; nothing in frame moves except the action."
                     timeline = (
                         f"[0-0.5s] {hold_clause} "
                         f"[0.5-{dur_int - 0.5:.1f}s] {action_safe} {silence_clause} {hand_clause} "
@@ -1771,6 +1881,8 @@ class ScreenplayCompiler:
                 is_climax = (not craft_s2 or framing in ("Close-up", "Extreme Close-up")) and _causal.in_windows(
                     treatment["climax"], b.get("prop_source_beat_id") or beat_id, chapter_id, cls._match_window_key)
 
+            if g3_on and not treatment.get("climax") and g3_charge.get("peak"):   # gap_g3_v1 (F03): the curve's peak
+                is_climax = framing in ("Close-up", "Extreme Close-up") and chapter_id in g3_charge["peak"]
             post_cam_motion = cls._resolve_post_camera_motion(
                 beat=b,
                 framing=framing,
@@ -1970,6 +2082,9 @@ class ScreenplayCompiler:
             and b["shot_id"] in short_use_shot_ids and by_shot[b["shot_id"]].get("audio_mode") == "SILENT_ACTION"
         )
         coverage_warnings.extend(causal_warnings)  # multi-action lint; causal_state_v1 / treatment_v1 notes
+        if g3_on:   # gap_g3_v1: charge vs size, voice pin limits (warnings only)
+            coverage_warnings.extend(cls.charge_size_warnings(g3_charge, shots))
+            coverage_warnings.extend(cls.voice_pin_warnings(beats, bible.get("characters") or []))
         if craft_s2:
             runs, previous = {}, {}
             for beat, shot in zip(beats, shots):

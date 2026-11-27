@@ -479,14 +479,61 @@ def prop_state_in_shot(prop: Dict[str, Any], shot: Dict[str, Any], match: Callab
     return beat_state if beat_state is not None else chapter_state
 
 
-def _prop_prompt(prop: Dict[str, Any]) -> str:
+def gap_g3_enabled(bible: Optional[Dict[str, Any]]) -> bool:
+    """gap_g3_v1 (default OFF): prop sheets are object-only on a neutral ground (N13)."""
+    rules = (bible or {}).get("world_rules") if isinstance(bible, dict) else None
+    return isinstance(rules, dict) and rules.get("gap_g3_v1") is True
+
+
+_SETTING_RX = re.compile(
+    r"\b(?:kitchen|counter|countertop|table|desk|shelf|shelves|room|floor|wall|bed|sofa|couch|cabinet|drawer|garage|"
+    r"workshop|window|windowsill|mantel|interior|outdoors?|street|yard|garden|background|scene|setting)\b", re.I)
+_PLACED_RX = re.compile(r"\s+\b(?:on|in|inside|beside|near|against|behind|atop|under|resting on|sitting on|lying on)\b\s+"
+                        r"(?:the|a|an|his|her|their)\b.*$", re.I)
+
+
+def object_only_desc(desc: str) -> str:
+    """`desc` without the clauses that place the object in a setting ("on the kitchen counter"): the object's own look
+    (material, colour, wear, parts) stays."""
+    kept: List[str] = []
+    for clause in re.split(r"[,;]", desc or ""):
+        clause = clause.strip()
+        m = _PLACED_RX.search(clause)
+        if m and _SETTING_RX.search(m.group(0)):
+            clause = clause[:m.start()].strip()
+        if clause and not _SETTING_RX.search(clause):
+            kept.append(clause)
+    return ", ".join(kept)
+
+
+def prop_ground_check(path: Path) -> Tuple[bool, Dict[str, Any]]:
+    """gap_g3_v1 reference-content check: the outer ring of a prop sheet must be a plain mid-grey ground (a room, a table
+    or a window at the edge fails). Returns (ok, metrics)."""
+    from PIL import Image, ImageStat
+    with Image.open(path) as im:
+        g = im.convert("L")
+    w, h = g.size
+    bx, by = max(1, int(w * 0.06)), max(1, int(h * 0.06))
+    ring = [g.crop((0, 0, w, by)), g.crop((0, h - by, w, h)), g.crop((0, by, bx, h - by)), g.crop((w - bx, by, w, h - by))]
+    stats = [ImageStat.Stat(r) for r in ring]
+    mean = sum(s.mean[0] * r.size[0] * r.size[1] for s, r in zip(stats, ring)) / sum(r.size[0] * r.size[1] for r in ring)
+    worst = max(s.stddev[0] for s in stats)
+    metrics = {"ring_mean": round(mean, 1), "ring_std": round(worst, 1)}
+    return bool(80 <= mean <= 180 and worst <= 14.0), metrics
+
+
+def _prop_prompt(prop: Dict[str, Any], strict: bool = False) -> str:
     name = str(prop.get("name") or prop.get("id") or "prop").strip()
     desc = str(prop.get("description") or "").strip().rstrip(".")
+    if strict:   # gap_g3_v1 (N13): object only, no placement clause, explicit "no setting"
+        desc = object_only_desc(desc).rstrip(".")
     return re.sub(r"\s+", " ", (
         f"16:9 prop reference sheet on a plain mid-grey seamless backdrop, soft even light. The object: {name}"
         f"{' - ' + desc if desc else ''}. Show the same single object three times, side by side: front view, side view "
         "and a close detail of its surface and material. No hands, no people, no other objects. "
-        "No text, no labels, no watermarks, no logos.")).strip()
+        + ("Nothing but the object: no room, interior, table, shelf, surface, scenery or setting, only a soft contact "
+           "shadow. " if strict else "")
+        + "No text, no labels, no watermarks, no logos.")).strip()
 
 
 def prop_slots(bible: Dict[str, Any], setups_dir: Path, manifest: Optional[Dict[str, Any]] = None,
@@ -502,7 +549,7 @@ def prop_slots(bible: Dict[str, Any], setups_dir: Path, manifest: Optional[Dict[
         ):
             continue
         target = setups_dir / f"{pid}__sheet.png"
-        yield target.stem, target, [], _prop_prompt(prop)
+        yield target.stem, target, [], _prop_prompt(prop, strict=gap_g3_enabled(bible))
 
 
 # ------------------------------------------------------------------------------------------ 5 per-still ref selection
