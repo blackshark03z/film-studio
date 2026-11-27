@@ -156,7 +156,9 @@ Tests: `src/muse_studio/tests/test_gap_g3_v1.py` (16 tests; one file instead of 
 - **insert-face.** `_is_face_free_insert_v2` (flag only) + gaze/lips scrub in the generic silent-beat branch: no
   `locked_gaze`, silence clause "No speech sound.", hold clause names the framing instead of "posture and gaze".
 - **F12.** `voice_pin_warnings` -> `VOICE_PIN_UNSUPPORTED`, `VOICE_PROFILE_MISSING`, `VOICE_PROFILE_SHARED`;
-  `boundary/muse.json` gets `audio_reference: false`; a test guards that `ShotItem` has no voice/audio-reference field.
+  a test guards that `ShotItem` has no voice/audio-reference field. The planned `audio_reference` row in
+  `boundary/muse.json` was dropped: the boundary schema forbids unknown fields and every code-status field needs a pin
+  (both outside this WP). The provider limit is recorded here only.
 
 ## Not closed (final)
 - F12: Muse takes no voice sample; WARN + doc only. No voice is cloned.

@@ -2,7 +2,6 @@
 gaze/lips (insert-face), voice pin limits (F12). Flag OFF = byte-identical output."""
 import dataclasses
 import json
-from pathlib import Path
 
 from PIL import Image
 
@@ -217,6 +216,3 @@ def test_muse_has_no_audio_reference_channel():
     an audio reference: revisit docs/production/WP_G3_DESIGN.md (F12)."""
     names = {f.name for f in dataclasses.fields(ShotItem)}
     assert not [n for n in names if "voice" in n or "audio_ref" in n or n.endswith("_audio_path")], names
-    data = json.loads(Path(__file__).parents[2].joinpath(
-        "film_pipeline/providers/registry/boundary/muse.json").read_text(encoding="utf-8"))
-    assert data["fields"]["audio_reference"]["value"] is False

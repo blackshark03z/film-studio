@@ -47,11 +47,6 @@
       "source": "src/muse_studio/core/batch_packager.py:189 ShotItem.audio_mode = NATIVE_DIALOGUE (Muse voices the line in the clip)",
       "status": "code"
     },
-    "audio_reference": {
-      "value": false,
-      "source": "src/muse_studio/core/batch_packager.py:274-319 (request.json references are images only: ref_NN png/jpg, no audio file or voice id); src/muse_studio/core/muse_rpc.py and headless_muse_client.py (browser chat attachment of one zip, no voice parameter). A character's voice is pinned by voice_profile text only; gap_g3_v1 emits VOICE_PIN_UNSUPPORTED. Voice cloning is Owner-reserved.",
-      "status": "code"
-    },
     "talking_from_still": {
       "value": "poor",
       "source": "docs/production/FILM_PROCESS_MAP.md:257 ('no talking from a first-frame still' is a quality note, not a hard limit; Muse still sends NATIVE_DIALOGUE with a first frame)",
