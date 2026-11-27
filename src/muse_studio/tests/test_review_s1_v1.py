@@ -230,6 +230,10 @@ def test_a_clashing_patch_stays_open_until_the_beat_or_a_waiver_closes_it(tmp_pa
     beats = _load(P, "beats.json")
     beats[0]["opening_state"] = two   # the lead edits the beat to what the refused patch asked for
     (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    code, rep = rv.review_gate(P)   # the field now holds the second patch: the first fix is gone from the beat
+    assert code == rv.EXIT_REVIEW_OPEN and [f["status"] for f in _lens_rows(rep)] == ["open", "fixed"]
+    assert "no longer carries" in _lens_rows(rep)[0]["note"]
+    _waive(P, {"key": _lens_rows(rep)[0]["key"], "reason": "the second patch is the one the lead wants"})
     code, rep = rv.review_gate(P)
     assert code == 0 and _load(P, "beats.json")[0]["opening_state"] == two
 
@@ -295,3 +299,93 @@ def test_presence_cut_hidden_blocks_the_review_with_the_edge_on(tmp_path):
     code, rep = rv.review_gate(P, code_only=True)
     assert code == rv.EXIT_REVIEW_OPEN and rep["summary"]["hard_by_class"]["PRESENCE_CUT_HIDDEN"] == 1
     assert rep["checks_version"] == "preprod-review/4"
+
+
+# ------------------------------------------------------------------------------------------------ Codex round
+def test_a_patch_an_earlier_review_applied_counts_only_while_the_beat_carries_it(tmp_path, monkeypatch):
+    P = _project(tmp_path)
+    mine = "Andre stands in noon light."
+    _answer(P, _row(P, patch={"opening_state": mine}))
+    assert rv.review_gate(P)[0] == 0
+    beats = _load(P, "beats.json")
+    beats[0]["opening_state"] = "restaged elsewhere"   # a later restage or edit moved the field away from the fix
+    (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    for code_only in (True, False, True):
+        code, rep = rv.review_gate(P, code_only=code_only)
+        row = _lens_rows(rep)[0]
+        assert code == rv.EXIT_REVIEW_OPEN and row["status"] == "open"
+        assert "no longer carries" in row["note"] or "last full review" in row["note"]
+    assert _load(P, "beats.json")[0]["opening_state"] == "restaged elsewhere"
+    beats[0]["opening_state"] = mine   # the lead puts it back
+    (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    assert rv.review_gate(P)[0] == 0
+
+
+def test_a_restage_in_a_later_review_reopens_an_earlier_fix(tmp_path, monkeypatch):
+    P = _project(tmp_path)
+    _answer(P, _row(P, patch={"opening_state": "Andre stands in noon light."}))
+    assert rv.review_gate(P)[0] == 0
+    _answer(P, _row(P, patch={"opening_state": "Andre stands in noon light."}),
+            _row(P, "PROP_CUSTODY", {"action_summary": "Andre holds the rope."}, beat=1))
+    rate, calls = rv.P.rate_manifest, []
+
+    def red_once(manifest, bible):
+        ratings = rate(manifest, bible)
+        if not calls:
+            next(iter(ratings.values()))["level"] = "RED"
+        calls.append(1)
+        return ratings
+
+    def restage(beats, *_a, **_k):
+        beats[0]["opening_state"] = "restaged"
+        return [{"beat_id": beats[0]["beat_id"], "choice": "frame-out"}]
+
+    monkeypatch.setattr(rv.P, "rate_manifest", red_once)
+    monkeypatch.setattr(rv.P, "restage_red", restage)
+    code, rep = rv.review_gate(P)
+    assert code == rv.EXIT_REVIEW_OPEN
+    assert [(f["class"], f["status"]) for f in _lens_rows(rep)] == [("TIME_OF_DAY_CONTRADICTION", "open"),
+                                                                     ("PROP_CUSTODY", "fixed")]
+    assert rv.review_gate(P, code_only=True)[0] == rv.EXIT_REVIEW_OPEN
+
+
+def test_a_waived_finding_survives_a_code_only_run_after_its_answer_is_gone(tmp_path):
+    P = _project(tmp_path)
+    state = _answer(P, _row(P, "PROP_CUSTODY"))
+    key = _lens_rows(rv.review_gate(P)[1])[0]["key"]
+    _waive(P, {"key": key, "reason": "covered by the cut"})
+    assert rv.review_gate(P)[0] == 0
+    for t in state["lens_tasks"]:
+        Path(t["answer"]).unlink()
+    code, rep = rv.review_gate(P, code_only=True)
+    assert code == 0 and [f["status"] for f in _lens_rows(rep)] == ["waived"]
+    _waive(P)   # the lead takes the waiver back: the finding must come back with it
+    assert rv.review_gate(P, code_only=True)[0] == rv.EXIT_REVIEW_OPEN and rv.keyframes_block(P)
+
+
+def test_an_early_stop_with_a_rejected_answer_or_a_code_hard_still_blocks(tmp_path):
+    P = _project(tmp_path)
+    state = _answer(P, _row(P, patch={"dialogue": "never"}))
+    code, rep = rv.review_gate(P)
+    assert code == rv.EXIT_REVIEW_REJECTED and rep["keyframes_blocked"] and rv.keyframes_block(P)
+    assert rep["summary"]["hard_open"] >= 1
+    (tmp_path / "b").mkdir()
+    P2 = _project(tmp_path / "b")
+    state = _answer(P2, _row(P2, "REPEATED_BEAT"))
+    next(Path(t["answer"]) for t in state["lens_tasks"] if t["lens"] == "generability").unlink()
+    code, rep = rv.review_gate(P2)
+    assert code == rv.EXIT_REVIEW_WAITING and rep["keyframes_blocked"] and rv.keyframes_block(P2)
+
+
+def test_a_cached_row_without_a_severity_reads_as_an_unreadable_report(tmp_path):
+    P = _project(tmp_path)
+    _answer(P, _row(P))
+    rv.review_gate(P)
+    rep = json.loads((P / "PREPROD_REVIEW.json").read_text(encoding="utf-8"))
+    for f in rep["findings"]:
+        if f["source"] in rv.LENSES:
+            del f["severity"]
+    (P / "PREPROD_REVIEW.json").write_text(json.dumps(rep), encoding="utf-8")
+    code, rep = rv.review_gate(P, code_only=True)
+    assert code == rv.EXIT_REVIEW_OPEN
+    assert "PRIOR_REVIEW_UNREADABLE" in {f["class"] for f in rv.hard_open(rep["findings"])}

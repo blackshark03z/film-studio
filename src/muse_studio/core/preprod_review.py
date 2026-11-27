@@ -58,6 +58,8 @@ _S1_WORD = re.compile(r"(?:TIME|DAY|NIGHT|DAYTIME|NIGHTTIME|DAYLIGHT|OPENING|ARR
                       r"EXIT\w*|CUSTODY|PROPS?|LOCK|LOCKED|UNESTABLISH\w*|UNPLANT\w*)")
 _CLASH_NOTE = ("patch refused: another finding or a restage set the same beat field to something else. Edit the beat "
                "and waive this finding, or re-answer the lens")
+_LOST_NOTE = ("the beat no longer carries the patch an earlier review applied (edited or restaged since). Edit the "
+              "beat back or waive this finding, or re-answer the lens")
 SEVERITIES = ("HARD", "WARN", "OK")
 MAX_CAST_IN_FRAME = 3
 EXIT_REVIEW_OPEN = 6
@@ -161,7 +163,9 @@ def _lens_rows_unapplied(answers: List[Dict[str, Any]], beats: List[Dict[str, An
             row = _lens_row(ans["lens"], f)
             if f.get("patch"):
                 key = _patch_key(ans["lens"], f)
-                if key in applied:
+                if key in applied and _lost_patch(row, by_id[f["beat_id"]]):
+                    row["note"] = _LOST_NOTE
+                elif key in applied:
                     row.update(status="fixed", no_change=True,
                                note="patch applied by an earlier review; edits since kept")
                 elif _patch_in_beat(row, by_id[f["beat_id"]]):
@@ -213,9 +217,10 @@ def _open_lens_findings(project_dir: Path, waivers: Optional[Dict[str, str]] = N
                     f.pop("waiver_reason", None)
                     f["status"] = "open"
                     _s1_judge(f, waivers)
-        return [{**f, "note": "from the last full review; only a full review can close it"}
-                for f in hard_open(rows) if f.get("source") != "code"]
-    except (OSError, ValueError, AttributeError, TypeError):
+        keep = [f for f in rows if f.get("source") != "code" and f.get("severity") == "HARD"
+                and f.get("status") in (("open", "waived") if waivers is not None else ("open",))]
+        return [{**f, "note": "from the last full review; only a full review can close it"} for f in keep]
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
         unknown = _finding("PRIOR_REVIEW_UNREADABLE", "HARD", None,
                            f"the last {REPORT_FILE} could not be read, so its open lens findings are unknown; "
                            "only a full review can close this", lens="report")
@@ -969,7 +974,11 @@ def _apply_patches(beats: List[Dict[str, Any]], answers: List[Dict[str, Any]], a
             changed = False
             key = _patch_key(lens, f)
             if key in applied:
-                row.update(status="fixed", no_change=True, note="patch applied by an earlier review; edits since kept")
+                if s1 and _lost_patch(row, beat):
+                    row["note"] = _LOST_NOTE   # stays open: only the beat, a waiver or a new answer closes it
+                else:
+                    row.update(status="fixed", no_change=True,
+                               note="patch applied by an earlier review; edits since kept")
                 out.append(row)
                 continue
             for k, v in patch.items():
@@ -991,6 +1000,11 @@ def _apply_patches(beats: List[Dict[str, Any]], answers: List[Dict[str, Any]], a
 
 def _patch_in_beat(row: Dict[str, Any], beat: Dict[str, Any]) -> bool:
     return all(beat.get(k) == _patch_value(k, v) for k, v in row["patch"].items())
+
+
+def _lost_patch(row: Dict[str, Any], beat: Dict[str, Any]) -> bool:
+    """S1_FLAG: a blocking finding an earlier review patched counts as fixed only while the beat still carries it."""
+    return is_s1_class(row["class"]) and not _patch_in_beat(row, beat)
 
 
 def _reopen_restaged(rows: List[Dict[str, Any]], by_id: Dict[str, Dict[str, Any]], applied: set) -> bool:
@@ -1086,8 +1100,12 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         if s1 and (val["missing"] or val["rejected"]):   # the answers that did arrive already block
             carried = _merge_lens_rows(
                 carried, _lens_rows_unapplied(val["ok"], beats, _load_applied(project_dir), waivers))
-            if hard_open(carried):
-                report["keyframes_blocked"] = True
+            carried += [{**f, "status": "open"} for f in first if f["severity"] == "HARD"]   # not re-checked yet
+            if val["rejected"]:
+                carried.append({**_finding("LENS_ANSWER_UNREADABLE", "HARD", None,
+                                           f"lens answers rejected: {', '.join(sorted(val['rejected'])[:6])}",
+                                           lens="report"), "status": "open"})
+            report["keyframes_blocked"] = True   # an incomplete review never lets keyframes start
             report["summary"] = _summary(carried, s1)   # without it the report would read as HARD 0
         if val["missing"] and not val["rejected"]:
             return save(EXIT_REVIEW_WAITING)
@@ -1130,8 +1148,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             project_dir, story_bible_path=bible_path, beats_path=beats_path, audio_mode=audio_mode,
             strict_bible=True, cinematic_cutaways=cinematic_cutaways)
         ratings = P.rate_manifest(final_manifest, bible)
-        held = [r for r in lens_rows if s1 and r.get("status") == "fixed" and r.get("patch") and not r.get("note")
-                and _patch_in_beat(r, by_id[r["beat_id"]])]   # a row with a note was applied by an earlier review
+        held = [r for r in lens_rows if s1 and r.get("status") == "fixed" and r.get("patch")
+                and _patch_in_beat(r, by_id[r["beat_id"]])]
         for _ in range(0 if lead_edited else 2):   # a restage would rewrite beats the lead edited
             if not any(r["level"] == "RED" for r in ratings.values()):
                 break
