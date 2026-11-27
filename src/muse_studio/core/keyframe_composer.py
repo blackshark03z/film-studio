@@ -528,9 +528,11 @@ class KeyframeComposer:
         return stamped
 
     @classmethod
-    def _find_view_file(cls, char_info: Dict[str, Any], key: str, anchors_dir: Path) -> Optional[Path]:
+    def _find_view_file(cls, char_info: Dict[str, Any], key: str, anchors_dir: Path,
+                        view_gate: bool = False) -> Optional[Path]:
         """One view file of a character: the bible's configured name, then the ref_pack naming convention, then the
-        codex_stills folder. ``None`` when none of them exists."""
+        codex_stills folder. ``None`` when none of them exists. ``view_gate`` (view_gate_v1): a codex_stills view is
+        used only when it is approved, checked and unchanged (``studio_face.view_gate``)."""
         turnaround = char_info.get("turnaround_images")
         if isinstance(turnaround, dict) and turnaround.get(key):
             tp = cls._anchor_path(turnaround[key], anchors_dir)
@@ -547,6 +549,10 @@ class KeyframeComposer:
         if cid:
             tp = Path(anchors_dir) / "views" / f"{cid}__{cls._CODEX_VIEW_NAMES.get(key, key)}.png"
             if tp.is_file():
+                if view_gate:
+                    from studio_face import view_gate as _view_gate
+                    if not _view_gate.is_ref_ok(tp):
+                        return None
                 return tp
         return None
 
@@ -554,7 +560,8 @@ class KeyframeComposer:
     def _resolve_character_ref(
         char_info: Optional[Dict[str, Any]],
         framing: str,
-        anchors_dir: Path
+        anchors_dir: Path,
+        view_gate: bool = False,
     ) -> Optional[Path]:
         if not char_info:
             return None
@@ -570,7 +577,7 @@ class KeyframeComposer:
             group = "three_quarter"
         if group:
             for key in KeyframeComposer._VIEW_PREFS[group]:
-                tp = KeyframeComposer._find_view_file(char_info, key, anchors_dir)
+                tp = KeyframeComposer._find_view_file(char_info, key, anchors_dir, view_gate)
                 if tp is not None:
                     return tp
 
@@ -607,6 +614,7 @@ class KeyframeComposer:
         causal_on = ((bible.get("world_rules") or {}).get("causal_state_v1")) is True
         insert_on = ((bible.get("world_rules") or {}).get("insert_still_v1")) is True   # default OFF: authored inserts keep the old path
         blank_sign_on = ((bible.get("world_rules") or {}).get("blank_sign_v1")) is True  # default OFF: no blank-sign clause
+        view_gate_on = ((bible.get("world_rules") or {}).get("view_gate_v1")) is True  # default OFF: any codex view is a ref
         visual_style = bible.get("world_rules", {}).get(
             "visual_style",
             "cinematic photorealistic 35mm film, realistic lighting"
@@ -787,11 +795,11 @@ class KeyframeComposer:
                     hand_appearance_ref = packed[0].path
             elif authored_insert:   # insert_still_v1 without ref_pack: the hand ref only when a hand is shown
                 if insert_hand:
-                    hand_appearance_ref = cls._resolve_character_ref(primary_char, "", anchors_dir)
+                    hand_appearance_ref = cls._resolve_character_ref(primary_char, "", anchors_dir, view_gate_on)
                     if hand_appearance_ref:
                         refs.append(hand_appearance_ref)
             elif is_prop_insert and not state_insert and not rest_insert:
-                hand_appearance_ref = cls._resolve_character_ref(primary_char, "", anchors_dir)
+                hand_appearance_ref = cls._resolve_character_ref(primary_char, "", anchors_dir, view_gate_on)
                 if hand_appearance_ref:
                     refs.append(hand_appearance_ref)
             elif rest_insert:
@@ -801,15 +809,15 @@ class KeyframeComposer:
                 _note_dropped(shot, kf_key, kept_ids, dropped_ids, still_cap)
                 for cid in kept_ids:
                     c_info = char_map.get(cid)
-                    cp = cls._resolve_character_ref(c_info, framing, anchors_dir)
+                    cp = cls._resolve_character_ref(c_info, framing, anchors_dir, view_gate_on)
                     if cp and cp not in refs:
                         refs.append(cp)
                 if not refs and not empty_scene:
-                    cp = cls._resolve_character_ref(primary_char, framing, anchors_dir)
+                    cp = cls._resolve_character_ref(primary_char, framing, anchors_dir, view_gate_on)
                     if cp:
                         refs.append(cp)
                 for cid in (edge_side if refs else {}):   # presence_edge_v1: secondary, only after the subject's ref
-                    cp = cls._resolve_character_ref(char_map.get(cid), framing, anchors_dir)
+                    cp = cls._resolve_character_ref(char_map.get(cid), framing, anchors_dir, view_gate_on)
                     if cp and cp not in refs:
                         refs.append(cp)
 
