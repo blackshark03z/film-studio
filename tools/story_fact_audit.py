@@ -3,7 +3,8 @@
     python tools/story_fact_audit.py projects/farmer25_ap1 [--srt final/x.srt] --out D:/film-work/facts.json
 
 Prints one line per MISSING_CARRIER fact (``shot kind: text``) and a summary; the full report goes to ``--out``.
-Exit 0 always (advisory).
+Exit 0 (advisory); with ``--fail-on-missing-high`` exit 1 when a HIGH fact (money / deadline / stake) has no carrier
+or the SRT / master lock could not be read.
 """
 from __future__ import annotations
 

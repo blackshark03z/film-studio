@@ -15,6 +15,7 @@ Prefix: `python -m muse_studio.cli preprod ...` (UTF-8 output).
 | 4 | Beats | `preprod axis <P>` (also run by `waves` and `run_with_callable`) copies the bible's screen axis into every chunk brief; then one subagent per `tasks/chunk_NN_task.md`, **in waves** (see Batching), they read the bible answer | `preprod/answers/chunk_NN.json` |
 | 5 | Finish | `preprod finish <P> [--audio-mode ...] [--cinematic-cutaways] [--force]` | validate, merge with contract defaults, coverage, compile, rate, auto-restage RED, recompile -> `beats.json`, `story_bible.json`, `shots_manifest.json`, `generability_review.md`, `preprod_report.json` |
 | 6 | Review gate | `preprod review <P>` (exit 2: writes `preprod/review/review_<lens>_<CH>_task.md`) -> one subagent per task, in waves (`preprod waves <P> --stage review`) -> `preprod review <P>` again | `PREPROD_REVIEW.json`, `PREPROD_REVIEW.md`; exit 0 = keyframes may start |
+| 7 | Director loop (only with `model_first_preprod_v1`) | `preprod auto <P>` drives steps 1-6 and the loop; answer each task it prints, re-run until it exits 0/7/8 (see Model-first preprod) | `preprod/answers/director_patch_rNN.json`, `preprod/director/MODEL_FIRST_REPORT.json` |
 
 Subagent prompt: "Read the task file <abs path to the *_task.md> and do exactly what it says. Write only the answer
 JSON file it names." Use the exact task file name; a subagent given a bare chunk name has written to the wrong file.
@@ -87,6 +88,47 @@ Deterministic checks run first (free); lens agents add what a rule cannot see.
   `DAY_NIGHT_CONTRADICTION`, `DUPLICATE_ACTION`, `PROP_NO_CUSTODY`. Each HARD class is a lessons row (L50-L54).
 - A green gate means the declared rules hold and the lens agents found nothing, not that the film is good. The Owner or
   `film-creative-review` still judges stills and takes.
+
+## Model-first preprod (`model_first_preprod_v1`, default OFF)
+
+Owner 2026-11-27: preprod ends with zero open findings and no hand edits; code only measures and hands every failure
+to the model. Turn it on with `world_rules.model_first_preprod_v1: true` in the bible answer (a re-finish keeps it).
+With the flag `finish` also writes the directing flags (blocking, presence, causal/character state, location graph,
+prop holder, payoff, addressee, ...) into `world_rules`; an explicit `false` stays.
+
+- `preprod auto <P> [--srt F] [--wave-size 4] [--no-director] [--force]` = prepare -> bible/chunk waves -> finish ->
+  review -> director loop -> report. Exit 2 = WAIT: it prints the task files to answer (same subagent prompt as above);
+  answer them, run it again. It resumes from `preprod/director/auto_state.json`. It refuses when takes exist unless
+  `--force`.
+- Director round N: `preprod/director/director_task_rNN.md` lists ALL open findings (code + every lens, every severity,
+  key `source|class|beat|shot`) over the whole film. **Run it on one subagent with model opus**; it writes
+  `preprod/answers/director_patch_rNN.json`: one patch for all findings plus cross-chunk continuity (presence in/out,
+  prop custody and places, time of day, travel, unplanted elements, duplicate beats, must_show, addressee).
+- Patch ops: `set` (whitelisted beat fields only), `merge`, `split`, `insert_bridge` (silent beat), `location_graph`
+  (edges for every location change, `time_variants` for every time of day), `character_state`, `must_show`
+  (plant/payoff/carrier_shot), `prop` (`locations` and/or `holder_tracking` {beat or chapter id: character id or
+  "none"} of a props_ledger entry), `scene_blocking` (present + marks per scene),
+  `owner_question` (anything that would change the source words or meaning), `waive` (S2/S3 only, with a reason).
+  Source text (dialogue, narration, segment use) is never patchable: such a patch is rejected and the task re-issued
+  (3 rejects -> stop). Every segment stays used exactly once; unchanged beats keep their ids.
+- Story facts (item 2): with the flag a money / deadline / stake fact that no spoken line, voice-over or on-picture text
+  carries (typically the narration of a SILENT_ACTION shot) is HARD `MISSING_CARRIER` on its beat. The model fixes it
+  with `set` `scene_card_overlay` (one line, at most 64 characters, only facts the source states; an invented number
+  is rejected) and may add a silent `insert_bridge` close-up of the document. A card the master cannot show long
+  enough to read (25 chars/s, window at most 2.6 s) is HARD `CAPTION_UNREADABLE`. A HIGH fact stated only by a line
+  condense dropped is HARD `CONDENSE_DROPPED_FACT` on the next kept beat (a pipeline loss, never waived): the model
+  restores it in that line's words (the caption guard reads `segments_full.json`). `assemble` then runs the story-fact
+  audit on the master (cards credited from its `master_lock.json`, carriers only from shots in its timeline): a HIGH
+  fact without a carrier (condensed-out ones included), a card too short to read, an unread SRT or an unverified lock
+  fails the master (exit 1, `STORY_FACT_MISSING`, report `MASTER_OUTPUT/story_fact_audit.json`).
+- Carried into each compiled shot (flag on only; director_pass inserts excluded): `must_show` [{index, what, roles:
+  plant/payoff/carrier}], `enters` / `exits` from the beat blocking, `prop_holder` {prop: {in, out}} (prop_holder_v1),
+  `addressee` and `listener_anchor` {mode, side, character}.
+- Patches are replayed by every `finish` in order (`lens_patch_r00`, `director_patch_r01`, `lens_patch_r01`, ...); one
+  that no longer applies stops `finish` with exit 5 naming the file.
+- Loop: at most 3 rounds; a round with the same open findings stops early. Exit 0 PASS (none open), 7 WARN (S2/S3 open
+  or waived), 8 BLOCKED (S1 open), 3 answer rejected, 5 error. The one-line summary names the verdict, open S1/S2/S3,
+  waivers and owner questions; `MODEL_FIRST_REPORT.json` keeps the per-round counts. Never report a BLOCKED film as done.
 
 ## Rules
 

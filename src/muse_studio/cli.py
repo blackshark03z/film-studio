@@ -607,6 +607,20 @@ def cmd_preprod(args) -> int:
     except ImportError:  # pragma: no cover
         from core import preprod as pp
     project_dir = Path(args.project_dir).resolve()
+    if args.preprod_cmd == "auto":
+        try:
+            from .core import preprod_director as pdir
+        except ImportError:  # pragma: no cover
+            from core import preprod_director as pdir
+        code, info = pdir.auto_step(project_dir, srt=Path(args.srt) if args.srt else None, force=args.force,
+                                    audio_mode=args.audio_mode, cinematic_cutaways=args.cinematic_cutaways,
+                                    wave_size=args.wave_size, director=args.director)
+        if code == pdir.EXIT_WAIT:
+            for line in pdir.wait_lines(info):
+                print(line)
+        else:
+            print(info["summary"])
+        return code
     if args.preprod_cmd == "prepare":
         project_dir.mkdir(parents=True, exist_ok=True)
         man = pp.prepare(project_dir, Path(args.srt).resolve(),
@@ -2289,9 +2303,84 @@ def _assemble(args) -> int:
         res["missing_shots"] = missing_shots
         if cut_ids:
             res["scene_review_cut_shots"] = sorted(cut_ids)
+    gate_fail = False
+    if isinstance(res, dict) and res.get("success", True) is not False:
+        gate = _master_story_fact_gate(pdir, bible, out_mp4)
+        if gate is not None:
+            res["story_fact_audit"] = gate
+            if not gate["ok"]:
+                gate_fail = True
+                res["success"] = False
+                res["error"] = "STORY_FACT_MISSING"
     sync_project_to_web_ui(pdir)
     print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0
+    return 1 if gate_fail else 0
+
+
+def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[Dict[str, Any]]:
+    """WP-MF item 2: with ``model_first_preprod_v1`` the master runs ``story_fact_audit --fail-on-missing-high`` on the
+    assembled MP4 (cards credited from its master_lock.json, carriers only from shots in its shot_timeline). None with
+    the flag off (no change); ``ok`` False on any HIGH fact of a compiled shot without a carrier, a HIGH fact carried
+    only by a card shown too briefly to read, an unread SRT or an unverified master lock. The full report is written
+    next to the master as ``story_fact_audit.json``."""
+    rules = (bible or {}).get("world_rules") if isinstance(bible, dict) else None
+    if not (isinstance(rules, dict) and rules.get("model_first_preprod_v1") is True):
+        return None
+    from .core.story_fact_audit import audit_project
+    try:
+        rep = audit_project(pdir, master_path=Path(out_mp4))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        rep = {"missing_high": 0, "audit_error": f"{type(exc).__name__}: {exc}"[:200]}
+    report_path = Path(out_mp4).parent / "story_fact_audit.json"
+    try:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        report_path = None
+    from .core.story_fact_audit import card_read_s
+    high = [f for f in rep.get("facts") or [] if isinstance(f, dict) and f.get("severity") == "HIGH"]
+    # a fact only an SRT cue states (shot_id None) fails the master when its line is one condense dropped: preprod
+    # raised it HARD (CONDENSE_DROPPED_FACT) and the model restores it on screen. Any other cue-only fact (a number a
+    # cue break splits, "$24" / "thousand") is listed, not failed: no patch could clear it
+    from .core.preprod_review import dropped_segment
+    unplaced = [f for f in high if f.get("status") == "MISSING_CARRIER" and not f.get("shot_id")]
+    dropped = [f for f in unplaced if dropped_segment(pdir, f) is not None]
+    missing = [f for f in high if f.get("status") == "MISSING_CARRIER" and f.get("shot_id")] + dropped
+    source_only = [f for f in unplaced if f not in dropped]
+    # a fact carried only by burned-in cards must stay up long enough to read (lock super_log t0 / t1)
+    cards: Dict[str, Dict[str, Any]] = {}
+    try:
+        lock = json.loads((Path(out_mp4).parent / "master_lock.json").read_text(encoding="utf-8"))
+        cards = {str(x.get("shot_id")): x for x in lock.get("super_log") or []
+                 if isinstance(x, dict) and x.get("kind") == "card"}
+    except (OSError, ValueError, AttributeError):
+        cards = {}
+    unreadable = []
+    for f in high:
+        hits = f.get("carriers") or [] if f.get("status") == "CARRIED" else []
+        if not hits or any(h.get("field") != "scene_card_overlay" for h in hits):
+            continue
+        def _shown(h: Dict[str, Any]) -> float:
+            c = cards.get(str(h.get("shot_id"))) or {}
+            try:
+                return float(c.get("t1_s")) - float(c.get("t0_s"))
+            except (TypeError, ValueError):
+                return 0.0
+        best = max(hits, key=_shown)
+        c = cards.get(str(best.get("shot_id"))) or {}
+        need = card_read_s(str(c.get("text") or ""))
+        if _shown(best) < need:
+            unreadable.append({"kind": f.get("kind"), "text": f.get("text"), "shot_id": best.get("shot_id"),
+                               "shown_s": round(_shown(best), 2), "needs_s": round(need, 2)})
+    errors = {k: rep[k] for k in ("srt_error", "lock_error", "audit_error") if rep.get(k)}
+    ok = not errors and not missing and not unreadable
+    return {"ok": ok, "missing_high": len(missing), **errors,
+            "missing": [{k: f.get(k) for k in ("kind", "text", "shot_id") if f.get(k) is not None}
+                        for f in missing][:20],
+            **({"unreadable": unreadable[:20]} if unreadable else {}),
+            **({"source_only": [{"kind": f.get("kind"), "text": f.get("text"), "srt_cue": f.get("srt_cue")}
+                                for f in source_only][:20]} if source_only else {}),
+            "report": str(report_path) if report_path else None}
 
 
 def cmd_job_dir(args) -> int:
@@ -2565,7 +2654,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre_rv.add_argument("--cinematic-cutaways", action="store_true")
     p_pre_rv.add_argument("--prepare", action="store_true", help="Rewrite the lens tasks (after a new finish)")
     p_pre_rv.add_argument("--code-only", action="store_true", help="Deterministic checks only, no lens answers")
-    for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st, p_pre_wv, p_pre_ax, p_pre_rv):
+    p_pre_auto = pre_sub.add_parser(
+        "auto", help="Model-first preprod (WP-MF): prepare -> waves -> finish -> review -> director rounds -> verdict; "
+                     "exit 2 = answer the printed tasks and re-run, 0 PASS, 7 WARN, 8 BLOCKED")
+    p_pre_auto.add_argument("project_dir")
+    p_pre_auto.add_argument("--srt", default=None, help="Source .srt / script (only when the project is not prepared)")
+    p_pre_auto.add_argument("--force", action="store_true",
+                            help="Run even when takes exist / beats.json was edited outside preprod")
+    p_pre_auto.add_argument("--audio-mode", default="native_drama", choices=["native_drama", "hybrid_narrated"])
+    p_pre_auto.add_argument("--cinematic-cutaways", action="store_true")
+    p_pre_auto.add_argument("--wave-size", type=int, default=4)
+    p_pre_auto.add_argument("--director", dest="director", action=argparse.BooleanOptionalAction, default=True,
+                            help="Set world_rules.model_first_preprod_v1 and run the director loop (default on); "
+                                 "--no-director stops after the first review")
+    for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st, p_pre_wv, p_pre_ax, p_pre_rv, p_pre_auto):
         _p.set_defaults(func=cmd_preprod)
 
     p_norm = sub.add_parser("normalize-srt")

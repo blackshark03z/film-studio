@@ -9,8 +9,8 @@ the audience hears or reads inside the picture counts.
   shot's narration already states (same kind and value / stem / name) is not repeated, the others get ``shot_id`` None: money, durations / deadlines, other numbers, stake words (auction, debt,
   bet ...) and proper names of people or places who are not on screen in that shot.
 * Carriers are, per shot: spoken ``dialogue`` (spoken audio modes), ``voiceover_text`` when the shot is ``HYBRID_VO``
-  (the only mode the master mixes a voice-over for), ``scene_card_overlay`` and any explicit on-picture text field
-  (``insert_text``, ``super_text``, ``title_card``, ``on_screen_text``).
+  (the only mode the master mixes a voice-over for) and ``scene_card_overlay`` (the only on-picture text the master
+  burns in; ``insert_text`` / ``super_text`` / ``title_card`` / ``on_screen_text`` are neither rendered nor counted).
 * A fact is CARRIED when any carrier of the film states it (same value and unit for numbers, same stem for stake
   words, same name word for names) and the report names the carrier shot; otherwise MISSING_CARRIER. A shot can waive
   a fact on purpose with ``story_fact_waivers: {"<fact text>": "<reason>"}`` (WAIVED, reason kept).
@@ -30,6 +30,19 @@ SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
 VO_MODES = {"HYBRID_VO"}
 TEXT_FIELDS = ("scene_card_overlay",)  # only overlay actually burned into the master by MasterAssembler
 SCENE_CARD_MIN_CLIP_S = 0.6            # MasterAssembler scales scene_card_overlay down to 0.6s clips
+CARD_READ_CPS = 25.0                   # a fact card must stay up for len(text) / 25 s (fast reading) ...
+CARD_READ_MIN_S = 1.0                  # ... and never less than 1 s
+
+
+def card_read_s(text: str) -> float:
+    """Seconds a burned-in card needs to be read."""
+    return max(CARD_READ_MIN_S, len(" ".join(str(text or "").split())) / CARD_READ_CPS)
+
+
+def card_window_s(clip_dur: float) -> float:
+    """Seconds MasterAssembler shows a scene_card_overlay on a clip of ``clip_dur`` s (same t0 / t1 rule)."""
+    d = float(clip_dur)
+    return max(0.0, min(2.85, d - 0.15) - min(0.25, max(0.05, d * 0.15)))
 
 _UNITS = {
     "dollar": "money", "dollars": "money", "buck": "money", "bucks": "money", "grand": "money",
@@ -198,8 +211,12 @@ def shot_carriers(
     *,
     rendered_card_texts: dict[str, str] | None = None,
     trimmed_durations: dict[str, float] | None = None,
+    rendered_shot_ids: set[str] | None = None,
 ) -> list[tuple[str, str]]:
-    """``[(field, text)]`` the audience hears or reads in this shot."""
+    """``[(field, text)]`` the audience hears or reads in this shot. ``rendered_shot_ids`` (the master lock's
+    shot_timeline): a shot that is not in the master carries nothing."""
+    if rendered_shot_ids is not None and str(shot.get("shot_id") or "") not in rendered_shot_ids:
+        return []
     mode = str(shot.get("audio_mode") or "").upper()
     out = []
     if shot.get("dialogue") and mode in SPOKEN_MODES:
@@ -299,12 +316,14 @@ def audit(
     *,
     rendered_card_texts: dict[str, str] | None = None,
     trimmed_durations: dict[str, float] | None = None,
+    rendered_shot_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     chars = chars or []
     carriers = [
         (s.get("shot_id"), f, t)
         for s in shots
-        for f, t in shot_carriers(s, rendered_card_texts=rendered_card_texts, trimmed_durations=trimmed_durations)
+        for f, t in shot_carriers(s, rendered_card_texts=rendered_card_texts, trimmed_durations=trimmed_durations,
+                                  rendered_shot_ids=rendered_shot_ids)
     ]
     facts: list[dict[str, Any]] = []
     sources = [(s.get("shot_id"), str(s.get("narration") or ""), s) for s in shots if s.get("narration")]
@@ -440,7 +459,21 @@ def _resolve_lock_cards(project: Path, master_path: Path | None = None) -> tuple
     return cards, None
 
 
-def audit_project(project: Path, srt_path: Path | None = None, master_path: Path | None = None) -> dict[str, Any]:
+def _lock_shot_ids(master_path: Path) -> set[str] | None:
+    """Shot ids in the verified master's ``shot_timeline`` (None for an older lock without one: no filter)."""
+    try:
+        doc = json.loads((Path(master_path).parent / "master_lock.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    tl = doc.get("shot_timeline") if isinstance(doc, dict) else None
+    if not isinstance(tl, list) or not tl:
+        return None
+    return {str(t["shot_id"]) for t in tl if isinstance(t, dict) and t.get("shot_id")}
+
+
+def audit_project(project: Path, srt_path: Path | None = None, master_path: Path | None = None, *,
+                  plan_only: bool = False) -> dict[str, Any]:
+    """``plan_only`` (preprod review): audit the compiled plan, never a master lock left by an earlier build."""
     project = Path(project)
     manifest = json.loads((project / "shots_manifest.json").read_text(encoding="utf-8"))
     shots = [s for s in (manifest.get("shots") if isinstance(manifest, dict) else manifest) or [] if isinstance(s, dict)]
@@ -449,9 +482,21 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
     chars = bible.get("characters") or [] if isinstance(bible, dict) else []
     starts = [float(s["source_start_s"]) for s in shots if isinstance(s.get("source_start_s"), (int, float))]
     ends = [float(s["source_end_s"]) for s in shots if isinstance(s.get("source_end_s"), (int, float))]
+    # the film's source lines before condense (preprod/segments_full.json) widen the span, so a line condense dropped
+    # before the first or after the last kept shot is still audited
+    seg_p = project / "preprod" / "segments_full.json"
+    if seg_p.is_file():
+        try:
+            segs = json.loads(seg_p.read_text(encoding="utf-8"))
+            for sg in segs if isinstance(segs, list) else []:
+                if isinstance(sg, dict) and isinstance(sg.get("start_s"), (int, float))                         and isinstance(sg.get("end_s"), (int, float)):
+                    starts.append(float(sg["start_s"]))
+                    ends.append(float(sg["end_s"]))
+        except (OSError, ValueError):
+            pass
     excerpt_span = (min(starts), max(ends)) if (starts and ends and max(ends) > min(starts)) else None
     srt_path, use_span = resolve_source_srt(project, srt_path)
-    rendered_cards, lock_error = _resolve_lock_cards(project, master_path)
+    rendered_cards, lock_error = (None, None) if plan_only else _resolve_lock_cards(project, master_path)
     trimmed_durs: dict[str, float] = {}
     qc_p = project / "qc_audit_report.json"
     if qc_p.is_file():
@@ -480,7 +525,9 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
             srt_error = f"{type(e).__name__}: {e}"[:200]
     else:
         srt_error = "FileNotFoundError: no source_srt_path in story_bible.json and no final/*.srt found"
-    res = audit(shots, chars, cues, rendered_card_texts=rendered_cards, trimmed_durations=trimmed_durs or None)
+    rendered_ids = _lock_shot_ids(Path(master_path)) if (master_path is not None and not lock_error) else None
+    res = audit(shots, chars, cues, rendered_card_texts=rendered_cards, trimmed_durations=trimmed_durs or None,
+                rendered_shot_ids=rendered_ids)
     res["source_srt"] = str(srt_path) if srt_path else None
     if use_span and excerpt_span is not None:
         res["source_span_s"] = [round(excerpt_span[0], 3), round(excerpt_span[1], 3)]

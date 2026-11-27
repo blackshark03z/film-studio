@@ -64,12 +64,12 @@ def test_a_missing_input_is_one_warn(tmp_path):
 
 def test_an_unreadable_input_is_named_once_so_an_empty_list_is_not_read_as_all_carried(tmp_path, monkeypatch):
     from muse_studio.core import story_fact_audit as sfa
-    monkeypatch.setattr(sfa, "audit_project", lambda p: {
+    monkeypatch.setattr(sfa, "audit_project", lambda p, **kw: {
         "facts": [{"kind": "MONEY", "text": "$5", "status": "MISSING_CARRIER", "severity": "HIGH", "shot_id": "S1"}],
         "srt_error": "FileNotFoundError: nope", "lock_error": "ValueError: bad lock"})
     rows = rv.story_fact_findings(tmp_path)
     assert sorted(f["class"] for f in rows) == ["MISSING_CARRIER", "STORY_FACT_AUDIT_PARTIAL"]
     assert all(f["severity"] == "WARN" for f in rows)
     assert "unverified" in next(f for f in rows if f["class"] == "MISSING_CARRIER")["finding"]
-    monkeypatch.setattr(sfa, "audit_project", lambda p: {"facts": [], "srt_error": "FileNotFoundError: nope"})
+    monkeypatch.setattr(sfa, "audit_project", lambda p, **kw: {"facts": [], "srt_error": "FileNotFoundError: nope"})
     assert [f["class"] for f in rv.story_fact_findings(tmp_path)] == ["STORY_FACT_AUDIT_PARTIAL"]

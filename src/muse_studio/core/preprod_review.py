@@ -499,8 +499,10 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
                 out.append(_finding("LOCATION_LOOK_DRIFT", "HARD", s.get("beat_id"),
                                     f"look of {s.get('location')} is missing from the compiled prompt",
                                     s.get("shot_id")))
+        # a model-added beat (B5__mf_bridge1) keeps its own id on its shot; _source_beat_id strips the suffix
+        own_beat = {str(s.get("beat_id")) for s in manifest.get("shots") or [] if s.get("beat_id")}
         for b in beats:
-            if b.get("beat_id") not in shot_by_beat and not any(
+            if b.get("beat_id") not in shot_by_beat and str(b.get("beat_id")) not in own_beat and not any(
                     P._source_beat_id(s) == b.get("beat_id") for s in manifest.get("shots") or []):
                 out.append(_finding("BEAT_WITHOUT_SHOT", "HARD", b.get("beat_id"), "beat produced no shot"))
         for s in manifest.get("shots") or []:
@@ -614,21 +616,65 @@ def _prop_after_removal(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> L
     return out
 
 
-def story_fact_findings(project_dir: Path) -> List[Dict[str, Any]]:
+MODEL_FIRST_FLAG = "model_first_preprod_v1"   # core.preprod_director.FLAG (that module imports this one)
+
+
+def story_fact_findings(project_dir: Path, blocking: bool = False) -> List[Dict[str, Any]]:
     """WP-N: the story-fact carrier audit as WARN rows. A money / deadline / stake line the source states but no
     dialogue, voice-over or on-picture text carries is reported, never blocking (the audit is advisory by design).
-    A crash or a missing input inside the audit becomes ONE WARN: the review must not fail because of it."""
+    A crash or a missing input inside the audit becomes ONE WARN: the review must not fail because of it.
+    ``blocking`` (model_first_preprod_v1): a HIGH fact (money / deadline / stake) is HARD on the beat of its shot, so
+    the preprod model must make it readable (caption, insert, voice-over) before any still."""
     try:
         try:
             from . import story_fact_audit as _sfa
         except ImportError:  # pragma: no cover - legacy flat import path
             from core import story_fact_audit as _sfa
-        res = _sfa.audit_project(Path(project_dir))
+        res = _sfa.audit_project(Path(project_dir), plan_only=True)
         facts = [f for f in (res.get("facts") or []) if isinstance(f, dict) and f.get("status") == "MISSING_CARRIER"]
         partial = [f"{k}: {str(res[k])[:100]}" for k in ("srt_error", "lock_error") if res.get(k)]
         unverified = " (unverified: " + "; ".join(partial) + ")" if res.get("lock_error") else ""
         out = []
+        shot_beat: Dict[str, str] = {}
+        if blocking:
+            man = P._read_json(Path(project_dir) / "shots_manifest.json")
+            beats = P._read_json(Path(project_dir) / "beats.json")
+            beats = beats.get("beats") if isinstance(beats, dict) else beats
+            bmap = {str(b.get("beat_id")): b for b in beats or [] if isinstance(b, dict) and b.get("beat_id")}
+            for s in man.get("shots") or []:
+                if not isinstance(s, dict):
+                    continue
+                # the shot's own beat when beats.json has it (a model split B1__mf_split1), else its source beat
+                # (director_pass inserts B1__dp_establish1); a beat beats.json lacks is not patchable: WARN
+                bid = str(s.get("beat_id") or "")
+                bid = bid if bid in bmap else str(P._source_beat_id(s) or "")
+                if bid in bmap:
+                    shot_beat[str(s.get("shot_id"))] = bid
+                    card = " ".join(str(bmap[bid].get("scene_card_overlay") or "").split())
+                    dur = s.get("target_trim_duration_s") if s.get("target_trim_duration_s") is not None                         else s.get("duration_s")
+                    if card and " ".join(str(s.get("scene_card_overlay") or "").split()) == card                             and isinstance(dur, (int, float)) and not isinstance(dur, bool)                             and _sfa.card_window_s(dur) < _sfa.card_read_s(card):
+                        out.append(_finding(
+                            "CAPTION_UNREADABLE", "HARD", bid,
+                            f"scene_card_overlay '{card[:80]}' ({len(card)} chars) needs "
+                            f"{_sfa.card_read_s(card):.1f} s to read but shot {s.get('shot_id')} "
+                            f"({float(dur):.1f} s) shows a card for {_sfa.card_window_s(dur):.1f} s: shorten it "
+                            f"or put it on a longer shot", str(s.get("shot_id"))))
+        hard_by_shot: Dict[str, List[Dict[str, Any]]] = {}
+        dropped_by_shot: Dict[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]] = {}
         for f in facts:
+            if blocking and f.get("severity") == "HIGH" and not f.get("shot_id") and f.get("srt_cue") is not None:
+                # a HIGH fact only a cue of a line condense dropped states: PIPELINE loss of a story fact, the model
+                # restores it on screen in the source's words (the caption guard reads segments_full.json)
+                hit = _condense_dropped(Path(project_dir), f, man, shot_beat, _sfa)
+                if hit:
+                    dropped_by_shot.setdefault(hit[1], []).append((f, hit[0]))
+                    continue
+            # only a fact on a compiled shot (its beat is patchable); a cue whose segment the condense step dropped
+            # stays WARN: segment use is source, the model cannot caption a fact the film no longer states
+            hard = blocking and f.get("severity") == "HIGH" and bool(shot_beat.get(str(f.get("shot_id"))))
+            if hard:   # one finding per shot (key source|class|beat|shot), every fact listed so none is hidden
+                hard_by_shot.setdefault(str(f["shot_id"]), []).append(f)
+                continue
             where = (f"shot {f['shot_id']}" if f.get("shot_id") else
                      f"source SRT cue {f['srt_cue']}" if f.get("srt_cue") is not None else "the source")
             out.append(_finding("MISSING_CARRIER", "WARN", None,
@@ -636,6 +682,20 @@ def story_fact_findings(project_dir: Path) -> List[Dict[str, Any]]:
                                 f"({where}) is stated in the source but no spoken line, voice-over or on-picture text "
                                 f"carries it{unverified}",
                                 f.get("shot_id")))
+        for sid, rows in dropped_by_shot.items():
+            listed = "; ".join(f"{f.get('kind', 'FACT')} '{str(f.get('text', ''))[:60]}' (source line {seg.get('id')}: "
+                               f"\"{str(seg.get('text') or '')[:100]}\")" for f, seg in rows)
+            out.append(_finding("CONDENSE_DROPPED_FACT", "HARD", shot_beat[sid],
+                                f"HIGH {listed} dropped by condense and no kept line carries "
+                                f"{'it' if len(rows) == 1 else 'them'}: restore it on screen in the source's own "
+                                f"words (scene_card_overlay on this beat or a nearby one; dialogue and narration stay "
+                                f"unchanged){unverified}", sid))
+        for sid, rows in hard_by_shot.items():
+            listed = ", ".join(f"{f.get('kind', 'FACT')} '{str(f.get('text', ''))[:80]}'" for f in rows)
+            out.append(_finding("MISSING_CARRIER", "HARD", shot_beat[sid],
+                                f"HIGH {listed} (shot {sid}) stated in the source but no spoken line, voice-over or "
+                                f"on-picture text carries {'it' if len(rows) == 1 else 'them'}: make every one "
+                                f"readable on screen{unverified}", sid))
         if partial:   # an input the audit could not read: say so once, so an empty list is not read as "all carried"
             out.append(_finding("STORY_FACT_AUDIT_PARTIAL", "WARN", None,
                                 "story-fact audit ran on part of its inputs: " + "; ".join(partial)))
@@ -643,6 +703,40 @@ def story_fact_findings(project_dir: Path) -> List[Dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001 - advisory lens: any failure is one WARN, never a failed review
         return [_finding("STORY_FACT_AUDIT_UNAVAILABLE", "WARN", None,
                          f"story-fact audit could not run ({type(exc).__name__}: {str(exc)[:120]})")]
+
+
+def dropped_segment(project_dir: Path, fact: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The source line condense dropped (in segments_full.json, not in segments.json) whose cues include the SRT cue
+    fact ``fact`` and whose text states it; None otherwise (also for a project without segments_full.json)."""
+    try:
+        from . import story_fact_audit as sfa
+    except ImportError:  # pragma: no cover - legacy flat import path
+        from core import story_fact_audit as sfa
+    pdir = P.preprod_dir(project_dir)
+    if fact.get("srt_cue") is None or not (pdir / "segments_full.json").is_file()             or not (pdir / "segments.json").is_file():
+        return None
+    full = P._read_json(pdir / "segments_full.json")
+    kept = {str(sg.get("id")) for sg in P._read_json(pdir / "segments.json") or [] if isinstance(sg, dict)}
+    return next((sg for sg in (full if isinstance(full, list) else []) if isinstance(sg, dict)
+                 and str(sg.get("id")) not in kept and fact.get("srt_cue") in (sg.get("cues") or [])
+                 and sfa._carries(fact, str(sg.get("text") or ""))), None)
+
+
+def _condense_dropped(project_dir: Path, fact: Dict[str, Any], man: Dict[str, Any], shot_beat: Dict[str, str],
+                      sfa: Any) -> Optional[Tuple[Dict[str, Any], str]]:
+    """``(dropped segment, anchor shot id)`` when ``fact`` (an SRT cue fact) is stated by a segment condense dropped:
+    the anchor is the first patchable shot at or after that line in source time, else the last one before it."""
+    seg = dropped_segment(project_dir, fact)
+    if seg is None:
+        return None
+    t = float(seg.get("start_s") or 0.0)
+    timed = [(float(s["source_start_s"]), str(s.get("shot_id"))) for s in man.get("shots") or []
+             if isinstance(s, dict) and isinstance(s.get("source_start_s"), (int, float))
+             and shot_beat.get(str(s.get("shot_id")))]
+    after = [x for x in timed if x[0] >= t]
+    before = [x for x in timed if x[0] < t]
+    anchor = min(after) if after else (max(before) if before else None)
+    return (seg, anchor[1]) if anchor else None
 
 
 _SIZE_WORDS = re.compile(r"\b(?:tiny|small|little|large|big|huge|giant|long|short|tall|wide|narrow|thick|thin|slim|"
@@ -804,7 +898,7 @@ def _chapter_view(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any]
         lines.append(
             f"- {b['beat_id']} [{b.get('scene_id', '')}] {b.get('location')} present={b.get('characters_present')} "
             f"framing={b.get('framing')} gaze={b.get('gaze', '-')}\n"
-            f"    action: {b.get('action_summary')}\n    opening: {b.get('opening_state')}\n"
+            f"    action_summary: {b.get('action_summary')}\n    opening_state: {b.get('opening_state')}\n"
             f"    {who}: {spoken[:160]}\n    shots: {', '.join(shots_by_beat.get(b['beat_id'], [])) or '-'}"
             + (f"\n    props: {b['prop_states']}" if b.get("prop_states") else ""))
     mine = [f for f in code_found if any(b["beat_id"] == f.get("beat_id") and b.get("chapter_id") == ch_id
@@ -1440,8 +1534,9 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             findings.append(g)
     findings.extend(lens_rows)
     t = time.perf_counter()
-    for f in story_fact_findings(project_dir):   # WP-N: WARN only, run on the manifest as it is after the fix round
-        findings.append({**f, "status": "noted"})
+    mf_on = (bible.get("world_rules") or {}).get(MODEL_FIRST_FLAG) is True
+    for f in story_fact_findings(project_dir, blocking=mf_on):   # WP-N: on the manifest as it is after the fix round
+        findings.append({**f, "status": "open" if f["severity"] == "HARD" else "noted"})
     phases["story_facts"] = round(time.perf_counter() - t, 3)
     opened = hard_open(findings)
     report.update({

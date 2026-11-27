@@ -1,0 +1,1237 @@
+"""Model-first pre-production (WP-MF, ``world_rules.model_first_preprod_v1``; default OFF, only JSON ``true``).
+
+Owner 2026-11-27: pre-production ends with ZERO open findings and no hand edits. Code only measures; every finding (code
+checks and all three review lenses, every severity) goes back to a model. This module is the whole-film "preprod
+director": one task per round that sees beats.json, the story bible, the source segments and ALL open findings, and
+answers ONE patch file that fixes them together with cross-chunk continuity (presence in/out, prop custody, time of day,
+travel between locations, unplanted elements, duplicate beats, must_show coverage, the addressee of every line).
+
+Answers are the only state. A director patch is an answer file ``preprod/answers/director_patch_rNN.json``; the lens
+patches a review applied are harvested into ``preprod/answers/lens_patch_rNN.json``. ``finish`` rebuilds beats from the
+chunk answers, so ``finish_hook`` replays every accepted patch (lens r00, director r01, lens r01, director r02, ...)
+after the merge and before the coverage check; the replay re-runs the same validation, so a patch that no longer fits
+the answers stops ``finish`` (exit 5) instead of being dropped.
+
+Patch ops (beat ids are the ids of beats.json as the task showed them):
+- ``set`` {beat_id, fields}: only the whitelisted beat fields (``BEAT_FIELDS``).
+- ``merge`` {beat_ids, fields?}: adjacent beats of one chapter with at most one speaker -> one beat ``<first>__mf_merge``;
+  segment ids kept (union, order kept), texts joined verbatim.
+- ``split`` {beat_id, parts: [{segment_ids, fields?}]}: one beat -> ``<beat>__mf_split<n>``; the parts partition the
+  beat's segment ids in source order and each part's text is rebuilt verbatim from its segments.
+- ``insert_bridge`` {after, fields}: a silent picture-only beat ``<after>__mf_bridge<n>`` for an entry, exit or travel.
+- ``location_graph`` {location_graph}: the bible's location graph (locations, time_variants, edges), validated.
+- ``character_state`` {character_id, window, attrs}: one window of ``characters[].character_state``.
+- ``must_show`` {index, plant_beat?, payoff_beat?, carrier_shot?}: plant/payoff of one must_show row.
+- ``prop`` {prop_id, locations?, holder_tracking?}: the bible locations a props_ledger entry belongs to (the compiler
+  keeps its state and description out of shots elsewhere; S1 group 5) and who holds it from which beat / chapter on.
+- ``scene_blocking`` {scene_id, present, marks?}: who is in a scene when it opens and where they stand (blocking_v1).
+- ``owner_question`` {question, beat_id?}: a fix that would change source words or story meaning is asked, not made.
+- ``waive`` {finding, reason}: a finding the director judges a false positive; never an S1, and a waived film reports
+  WARN, never PASS.
+
+Invariants (every patch, at answer time and at replay): source text verbatim (dialogue / narration / sound words, the
+per-speaker dialogue order and the segment order are unchanged); every segment used (``coverage_check``); a beat field
+outside the whitelist never changes; unchanged beats keep their beat and shot ids.
+
+``auto_step`` / ``auto_run`` drive ``preprod auto``: prepare -> chunk waves -> finish -> review -> director rounds
+(<= ``MAX_ROUNDS``) -> verdict PASS (0 open) / WARN (only S2/S3 open or waived, after the rounds or no progress) /
+BLOCKED (S1 open). Every stop prints one summary line; nothing is silent.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from . import preprod as P
+    from . import preprod_review as R
+    from . import location_graph as _lgraph
+    from . import director_wiring as _dw
+    from . import blocking as _blocking
+    from . import story_fact_audit as _sfa
+except ImportError:  # pragma: no cover - legacy flat import path
+    from core import preprod as P
+    from core import preprod_review as R
+    from core import location_graph as _lgraph
+    from core import director_wiring as _dw
+    from core import blocking as _blocking
+    from core import story_fact_audit as _sfa
+
+FLAG = "model_first_preprod_v1"
+# Directing flags `finish` writes into world_rules when FLAG is on (the set farmer25_s3 ran with, minus the provider
+# choice muse_request_10s). Only an absent key is written: an explicit false stays false.
+DIRECTING_FLAGS = (
+    "director_pass", "take_chaining_v1", "ref_pack_v2", "blocking_v1", "presence_edge_v1", "causal_state_v1",
+    "character_state_v1", "treatment_v1", "location_graph_v1", "scene_turn_v1", "chain_fill_v1", "prop_holder_v1",
+    "payoff_v1", "scene_axis_v1", "cut_review_v1", "addressee_v1", "persona_v1", "shot_grammar_v1",
+    "take_drift_gate_v1", "review_s1_v1")
+MAX_ROUNDS = 3
+MAX_REJECTS = 3
+SCHEMA = "preprod-director/1"
+
+EXIT_PASS, EXIT_WAIT, EXIT_REJECTED, EXIT_ERROR, EXIT_WARN, EXIT_BLOCKED = 0, 2, 3, 5, 7, 8
+
+# beat fields a patch may set (everything else - dialogue, narration, sound_cues, speaker, segment_ids, source_*, ids,
+# chapter - is never written by a patch)
+BEAT_FIELDS = ("opening_state", "action_summary", "framing", "gaze", "gaze_target", "listener_anchor", "listener_side",
+               "addressee", "characters_present", "prop_states", "camera_angle", "subtext", "foreground_element",
+               "location", "blocking", "time_of_day", "scene_card_overlay")
+CAPTION_MAX = 64  # scene_card_overlay: one line the master burns in for <= 2.6 s; 64 chars read in it at 25 cps
+TEXT_FIELDS = ("dialogue", "narration", "sound_cues")
+CHAR_ATTRS = ("injury", "wet", "dirty", "wardrobe")
+OPS = ("set", "merge", "split", "insert_bridge", "location_graph", "character_state", "must_show", "prop",
+       "scene_blocking", "owner_question", "waive")
+# derived on the fly / dropped when a beat changes shape; never compared by the whitelist check
+_DERIVED = ("contract", "staging", "restage_from", "lead_face_required", "framing_gate", "generability")
+_SEVERITY = {"HARD": "S1", "WARN": "S2", "OK": "S3"}
+_ID_RE = re.compile(r"^(?P<base>.+?)(?:__mf_(?:merge|split\d+|bridge\d+))*$")
+
+
+class PatchError(ValueError):
+    """A patch op that cannot be applied (answer time: rejected; replay: finish stops)."""
+
+
+# ------------------------------------------------------------------------------------------------------ flags
+def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get(FLAG) is True
+
+
+def write_directing_flags(bible: Dict[str, Any]) -> List[str]:
+    """S1 group 4: the gates that read authored data are on for a model-first film. Returns the keys written."""
+    rules = bible.setdefault("world_rules", {})
+    added = [k for k in DIRECTING_FLAGS if k not in rules]
+    for k in added:
+        rules[k] = True
+    return added
+
+
+def carry_flag(project_dir: Path, bible: Dict[str, Any]) -> None:
+    """A re-finish keeps `model_first_preprod_v1: true` of the written story_bible.json (as beat_merge.carry_flag): the
+    film's accepted patches stay applied. A missing key stays missing (flag-off films are untouched)."""
+    try:
+        old = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(old, dict) and (old.get("world_rules") or {}).get(FLAG) is True:
+        bible.setdefault("world_rules", {})[FLAG] = True
+
+
+# ------------------------------------------------------------------------------------------------------ paths
+def director_dir(project_dir: Path) -> Path:
+    return P.preprod_dir(Path(project_dir)) / "director"
+
+
+def answers_dir(project_dir: Path) -> Path:
+    return P.preprod_dir(Path(project_dir)) / "answers"
+
+
+def director_answer(project_dir: Path, rnd: int) -> Path:
+    return answers_dir(project_dir) / f"director_patch_r{rnd:02d}.json"
+
+
+def lens_patch_path(project_dir: Path, rnd: int) -> Path:
+    return answers_dir(project_dir) / f"lens_patch_r{rnd:02d}.json"
+
+
+def director_task(project_dir: Path, rnd: int) -> Path:
+    return director_dir(project_dir) / f"director_task_r{rnd:02d}.md"
+
+
+_PATCH_RE = re.compile(r"^(director|lens)_patch_r(\d\d)\.json$")
+
+
+def patch_files(project_dir: Path) -> List[Path]:
+    """Accepted patch files in replay order: lens rNN after director rNN, before director rNN+1. A director answer of a
+    round `preprod auto` has not accepted yet (auto_state round) is not a patch: it is validated first."""
+    adir = answers_dir(project_dir)
+    if not adir.is_dir():
+        return []
+    accepted = None
+    sp = director_dir(project_dir) / "auto_state.json"
+    if sp.is_file():
+        try:
+            accepted = int(P._read_json(sp).get("round") or 0)
+        except (ValueError, TypeError, AttributeError):
+            accepted = 0
+    out: List[Tuple[int, Path]] = []
+    for p in adir.iterdir():
+        m = _PATCH_RE.match(p.name)
+        if m:
+            n = int(m.group(2))
+            if m.group(1) == "director" and accepted is not None and n > accepted:
+                continue
+            out.append((2 * n + (1 if m.group(1) == "lens" else 0), p))
+    return [p for _, p in sorted(out)]
+
+
+# ------------------------------------------------------------------------------------------------------ helpers
+def _segments(project_dir: Path) -> List[Dict[str, Any]]:
+    return P._read_json(P.preprod_dir(Path(project_dir)) / "segments.json")
+
+
+def _fact_source(project_dir: Path) -> List[Dict[str, Any]]:
+    """Every source segment, the ones condense dropped too (``segments_full.json``): a caption may restore a fact a
+    dropped line states (CONDENSE_DROPPED_FACT); the source guard on dialogue / narration still uses the kept ones."""
+    full = P.preprod_dir(Path(project_dir)) / "segments_full.json"
+    return P._read_json(full) if full.is_file() else _segments(project_dir)
+
+
+def _text_tokens(b: Mapping[str, Any]) -> List[str]:
+    return P._norm_tokens(" ".join([str(b.get("dialogue") or ""), str(b.get("narration") or ""),
+                                    " ".join(str(x) for x in b.get("sound_cues") or [])]))
+
+
+def _seg_order(beats: Sequence[Mapping[str, Any]]) -> List[str]:
+    seen: List[str] = []
+    for b in beats:
+        for sid in b.get("segment_ids") or []:
+            if sid not in seen:
+                seen.append(sid)
+    return seen
+
+
+def source_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]],
+                 segments: Sequence[Mapping[str, Any]]) -> List[str]:
+    """Source words never change: same word multiset, same per-speaker dialogue sequence, same segment order, coverage
+    passes. Returns the problems (empty = the patch kept the source verbatim)."""
+    errs: List[str] = []
+
+    def bag(beats: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        for b in beats:
+            for t in _text_tokens(b):
+                out[t] = out.get(t, 0) + 1
+        return out
+
+    def spoken(beats: Sequence[Mapping[str, Any]]) -> Dict[str, List[str]]:
+        out: Dict[str, List[str]] = {}
+        for b in beats:
+            if b.get("dialogue"):
+                out.setdefault(str(b.get("speaker") or ""), []).extend(P._norm_tokens(str(b["dialogue"])))
+        return out
+
+    b0, b1 = bag(before), bag(after)
+    if b0 != b1:
+        added = sorted(k for k in b1 if b1[k] > b0.get(k, 0))[:6]
+        lost = sorted(k for k in b0 if b0[k] > b1.get(k, 0))[:6]
+        errs.append(f"source text changed (words added {added}, lost {lost})")
+    if spoken(before) != spoken(after):
+        errs.append("dialogue order or speaker of a line changed")
+    if _seg_order(before) != _seg_order(after):
+        errs.append("segment order changed")
+    cov = P.coverage_check(list(segments), list(after))
+    if not cov["passed"]:
+        errs.append(f"coverage check failed: missing {cov['missing_ids'][:5]} text {cov['text_missing_ids'][:5]}")
+    return errs
+
+
+def _sigs(found: Sequence[Mapping[str, Any]]) -> List[str]:
+    return sorted(f"{f.get('key')}" + chr(9) + str(f.get("finding") or "") for f in found)
+
+
+def _caption_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]],
+                   segments: Sequence[Mapping[str, Any]]) -> List[str]:
+    """A caption (scene_card_overlay) only restates the source: every money / deadline / number / stake / name fact in
+    a new or changed caption must be stated by some source segment of the film."""
+    old = {b.get("beat_id"): str(b.get("scene_card_overlay") or "") for b in before}
+    source = [str(s.get("text") or "") for s in segments]
+    # a shot's narration joins its text segments around sound tags ("$24 [sighs] thousand"): accept a fact the
+    # joined text states, per chapter in source order
+    by_ch: Dict[str, List[str]] = {}
+    for sg in segments:
+        if str(sg.get("kind") or "text") == "text" and sg.get("text"):
+            by_ch.setdefault(str(sg.get("chapter_id") or ""), []).append(str(sg["text"]))
+    source += [" ".join(v) for v in by_ch.values()]
+    errs: List[str] = []
+    for b in after:
+        cap = str(b.get("scene_card_overlay") or "")
+        if not cap or old.get(b.get("beat_id")) == cap:
+            continue
+        for f in _sfa.extract_facts(cap):
+            if not any(_sfa._carries(f, t) for t in source):
+                errs.append(f"{b.get('beat_id')}: caption fact {f['kind']} '{f['text']}' is not in the source text")
+    return errs
+
+
+def _whitelist_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]]) -> List[str]:
+    """A beat id present before and after keeps every field outside the whitelist."""
+    old = {b["beat_id"]: b for b in before}
+    errs: List[str] = []
+    for b in after:
+        o = old.get(b["beat_id"])
+        if o is None:
+            continue
+        keys = (set(o) | set(b)) - set(BEAT_FIELDS) - set(_DERIVED)
+        bad = sorted(k for k in keys if o.get(k) != b.get(k))
+        if bad:
+            errs.append(f"{b['beat_id']}: fields outside the whitelist changed: {bad}")
+    return errs
+
+
+def _char_map(bible: Mapping[str, Any]) -> Dict[str, Mapping[str, Any]]:
+    return {str(c["id"]): c for c in bible.get("characters") or [] if isinstance(c, Mapping) and c.get("id")}
+
+
+def _loc_ids(bible: Mapping[str, Any]) -> set:
+    return {str(l["id"]) for l in bible.get("locations") or [] if isinstance(l, Mapping) and l.get("id")}
+
+
+def _prop_ids(bible: Mapping[str, Any]) -> set:
+    return {str(p["id"]) for p in bible.get("props_ledger") or [] if isinstance(p, Mapping) and p.get("id")}
+
+
+def _nonempty(v: Any) -> bool:
+    return isinstance(v, str) and bool(v.strip())
+
+
+def _field_value(key: str, value: Any, bible: Mapping[str, Any]) -> Any:
+    """Validate and normalise one whitelisted beat field; raises PatchError."""
+    chars = _char_map(bible)
+    if key == "framing":
+        k = str(value).strip().lower()
+        if k not in P._FRAMING_BY_KEY:
+            raise PatchError(f"framing {value!r} is not one of the listed framings")
+        return P._FRAMING_BY_KEY[k]
+    if key == "characters_present":
+        if not isinstance(value, list) or not all(isinstance(x, str) and x in chars for x in value):
+            raise PatchError("characters_present must be a list of bible character ids")
+        return list(dict.fromkeys(value))
+    if key == "addressee":
+        if value is None:
+            return None
+        if not (isinstance(value, str) and value in chars):
+            raise PatchError("addressee must be a bible character id or null")
+        return value
+    if key == "listener_anchor":
+        if value not in P.LISTENER_ANCHORS:
+            raise PatchError(f"listener_anchor must be one of {P.LISTENER_ANCHORS}")
+        return value
+    if key == "listener_side":
+        if value not in P.SIDES:
+            raise PatchError(f"listener_side must be one of {P.SIDES}")
+        return value
+    if key == "location":
+        if value not in _loc_ids(bible):
+            raise PatchError(f"location {value!r} is not a bible location id")
+        return value
+    if key == "prop_states":
+        props = _prop_ids(bible)
+        if not isinstance(value, dict) or not all(k in props and _nonempty(v) for k, v in value.items()):
+            raise PatchError("prop_states must map props_ledger ids to non-empty state text")
+        return {k: v.strip() for k, v in value.items()}
+    if key == "blocking":
+        if not isinstance(value, dict) or set(value) - {"enters", "exits", "moves"}:
+            raise PatchError("blocking must be an object with only enters / exits / moves")
+        out: Dict[str, Any] = {}
+        for k in ("enters", "exits"):
+            if k in value:
+                ids = value[k]
+                if not isinstance(ids, list) or not all(isinstance(x, str) and x in chars for x in ids):
+                    raise PatchError(f"blocking.{k} must be a list of bible character ids")
+                out[k] = list(dict.fromkeys(ids))
+        if "moves" in value:
+            mv = value["moves"]
+            if not isinstance(mv, dict) or not all(c in chars and isinstance(m, (dict, str)) for c, m in mv.items()):
+                raise PatchError("blocking.moves must map character ids to a mark")
+            out["moves"] = copy.deepcopy(mv)
+        return out
+    if key == "scene_card_overlay":
+        text = " ".join(value.split()) if isinstance(value, str) else ""   # whitespace and line breaks -> one line
+        if not text or len(text) > CAPTION_MAX:
+            raise PatchError(f"scene_card_overlay must be one line of at most {CAPTION_MAX} characters")
+        return text
+    if key in BEAT_FIELDS:
+        if not _nonempty(value):
+            raise PatchError(f"{key} must be a non-empty string")
+        return value.strip()
+    raise PatchError(f"field {key} is not allowed in a patch (allowed: {', '.join(BEAT_FIELDS)})")
+
+
+def _contract(b: Dict[str, Any], bible: Mapping[str, Any]) -> None:
+    """Rebuild the derived interaction contract of a dialogue beat (the format merge_answers writes)."""
+    if not b.get("dialogue") or "contract" not in b:
+        return
+    chars = _char_map(bible)
+    addressee = b.get("addressee")
+    addr_name = chars[addressee].get("name") if addressee in chars else (addressee or "no one")
+    who = str(b.get("speaker") or "")
+    if addressee or "addressee" in b:
+        who += f" -> {addr_name}"
+    side = b.get("listener_side")
+    props = "; ".join(f"{k}: {v}" for k, v in (b.get("prop_states") or {}).items())
+    b["contract"] = (f"{who}; listener {b.get('listener_anchor', 'NONE')}{' ' + side if side else ''}; "
+                     f"gaze {b.get('gaze') or 'axis'}" + (f"; props {props}" if props else ""))
+
+
+def _set_fields(b: Dict[str, Any], fields: Any, bible: Mapping[str, Any]) -> None:
+    if fields is None:
+        return
+    if not isinstance(fields, dict):
+        raise PatchError("fields must be an object")
+    for k, v in fields.items():
+        nv = _field_value(k, v, bible)
+        if k == "addressee" and nv is None:
+            b.pop("addressee", None)
+        else:
+            b[k] = nv
+    if b.get("addressee") and b["addressee"] not in (b.get("characters_present") or []) \
+            and b.get("listener_anchor") == "VISIBLE":
+        raise PatchError(f"{b['beat_id']}: listener_anchor VISIBLE but the addressee is not in characters_present")
+    if b.get("dialogue") and b.get("speaker"):
+        sid = next((cid for cid, c in _char_map(bible).items() if c.get("name") == b["speaker"]), None)
+        if sid and sid not in (b.get("characters_present") or []) and b.get("speaker_on_screen", True):
+            # an off-screen speaker must be authored as such by the chunk; a patch never hides a speaker
+            if sid in (b.get("_before_present") or []):
+                raise PatchError(f"{b['beat_id']}: the speaker cannot be removed from characters_present")
+    _contract(b, bible)
+
+
+def _new_id(base: str, tag: str, taken: set) -> str:
+    if tag in ("bridge", "split"):
+        n = 1
+        while f"{base}__mf_{tag}{n}" in taken:
+            n += 1
+        return f"{base}__mf_{tag}{n}"
+    cand = f"{base}__mf_{tag}"
+    n = 2
+    while cand in taken:
+        cand = f"{base}__mf_{tag}{n}"
+        n += 1
+    return cand
+
+
+def _index(beats: List[Dict[str, Any]], beat_id: Any) -> int:
+    for i, b in enumerate(beats):
+        if b["beat_id"] == beat_id:
+            return i
+    raise PatchError(f"beat {beat_id} does not exist")
+
+
+def _role_of(seg: Mapping[str, Any], b: Mapping[str, Any]) -> str:
+    toks = " ".join(P._norm_tokens(str(seg["text"]).strip("[]")))
+    roles = [r for r, text in (("dialogue", b.get("dialogue")), ("narration", b.get("narration")),
+                               ("sound", " ".join(b.get("sound_cues") or [])))
+             if text and toks and toks in " ".join(P._norm_tokens(str(text)))]
+    if len(roles) != 1:
+        raise PatchError(f"{b['beat_id']}: segment {seg['id']} cannot be placed in one text role ({roles or 'none'})")
+    return roles[0]
+
+
+def _strip_shape(b: Dict[str, Any]) -> None:
+    for k in ("staging", "restage_from", "lead_face_required", "framing_gate", "director_pass"):
+        b.pop(k, None)
+
+
+def _op_merge(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mapping[str, Any]) -> None:
+    ids = op.get("beat_ids")
+    if not isinstance(ids, list) or len(ids) < 2:
+        raise PatchError("merge needs beat_ids: a list of two or more adjacent beats")
+    idx = [_index(beats, i) for i in ids]
+    if idx != list(range(idx[0], idx[0] + len(idx))):
+        raise PatchError(f"merge beats {ids} are not adjacent in film order")
+    group = [beats[i] for i in idx]
+    if len({b.get("chapter_id") for b in group}) != 1:
+        raise PatchError(f"merge beats {ids} span chapters")
+    speakers = {b.get("speaker") for b in group if b.get("dialogue")}
+    if len(speakers) > 1:
+        raise PatchError(f"merge beats {ids} have more than one speaker")
+    first = group[0]
+    m = copy.deepcopy(next((b for b in group if b.get("dialogue")), first))
+    for k in ("beat_id", "shot_id", "chapter_id", "chapter_title", "scene_id", "location", "framing",
+              "action_summary", "opening_state"):
+        if k in first:
+            m[k] = copy.deepcopy(first[k])
+    _strip_shape(m)
+    segs: List[str] = []
+    for b in group:
+        segs.extend(s for s in b.get("segment_ids") or [] if s not in segs)
+    m["segment_ids"] = segs
+    for k, joiner in (("dialogue", " "), ("narration", " ")):
+        parts = [str(b[k]) for b in group if b.get(k)]
+        if parts:
+            m[k] = joiner.join(parts)
+        else:
+            m.pop(k, None)
+    cues = [c for b in group for c in b.get("sound_cues") or []]
+    if cues:
+        m["sound_cues"] = cues
+    else:
+        m.pop("sound_cues", None)
+    m["characters_present"] = list(dict.fromkeys(c for b in group for c in b.get("characters_present") or []))
+    props: Dict[str, Any] = {}
+    for b in group:
+        props.update(b.get("prop_states") or {})
+    if props:
+        m["prop_states"] = props
+    m["source_start_s"] = min(b.get("source_start_s", 0.0) for b in group)
+    m["source_end_s"] = max(b.get("source_end_s", 0.0) for b in group)
+    m["mf_merged_from"] = [b["beat_id"] for b in group]
+    taken = {b["beat_id"] for b in beats}
+    m["beat_id"] = _new_id(first["beat_id"], "merge", taken)
+    m["shot_id"] = _new_id(str(first.get("shot_id") or first["beat_id"]), "merge", {b.get("shot_id") for b in beats})
+    _set_fields(m, op.get("fields"), bible)
+    beats[idx[0]:idx[-1] + 1] = [m]
+
+
+def _op_split(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mapping[str, Any],
+              segments: Sequence[Mapping[str, Any]]) -> None:
+    i = _index(beats, op.get("beat_id"))
+    b = beats[i]
+    parts = op.get("parts")
+    if not isinstance(parts, list) or len(parts) < 2:
+        raise PatchError("split needs parts: two or more {segment_ids, fields}")
+    own = list(b.get("segment_ids") or [])
+    shared = [x["beat_id"] for x in beats if x is not b and set(x.get("segment_ids") or []) & set(own)]
+    if shared:
+        raise PatchError(f"{b['beat_id']} shares segments with {shared}: merge them first, then split")
+    flat = [s for p in parts if isinstance(p, dict) for s in (p.get("segment_ids") or [])]
+    if any(not isinstance(p, dict) or not p.get("segment_ids") for p in parts) or flat != own:
+        raise PatchError(f"split parts must partition {b['beat_id']}'s segment ids {own} in order, none empty")
+    seg_by_id = {s["id"]: s for s in segments}
+    taken = {x["beat_id"] for x in beats}
+    taken_shots = {x.get("shot_id") for x in beats}
+    out: List[Dict[str, Any]] = []
+    for n, p in enumerate(parts, start=1):
+        nb = copy.deepcopy(b)
+        _strip_shape(nb)
+        for k in TEXT_FIELDS:
+            nb.pop(k, None)
+        dlg: List[str] = []
+        nar: List[str] = []
+        snd: List[str] = []
+        for sid in p["segment_ids"]:
+            seg = seg_by_id.get(sid)
+            if seg is None:
+                raise PatchError(f"segment {sid} is not in segments.json")
+            role = _role_of(seg, b)
+            (dlg if role == "dialogue" else nar if role == "narration" else snd).append(
+                str(seg["text"]).strip("[]") if role == "sound" else str(seg["text"]))
+        if dlg:
+            nb["dialogue"] = " ".join(dlg)
+        else:
+            for k in ("speaker", "addressee", "contract", "listener_anchor", "listener_side", "gaze_target",
+                      "foreground_element"):
+                nb.pop(k, None)
+        if nar:
+            nb["narration"] = " ".join(nar)
+        if snd:
+            nb["sound_cues"] = snd
+        nb["segment_ids"] = list(p["segment_ids"])
+        segs = [seg_by_id[s] for s in p["segment_ids"]]
+        nb["source_start_s"] = round(min(s["start_s"] for s in segs), 2)
+        nb["source_end_s"] = round(max(s["end_s"] for s in segs), 2)
+        nb["mf_split_from"] = b["beat_id"]
+        nb["beat_id"] = _new_id(b["beat_id"], "split", taken)
+        nb["shot_id"] = _new_id(str(b.get("shot_id") or b["beat_id"]), "split", taken_shots)
+        taken.add(nb["beat_id"])
+        taken_shots.add(nb["shot_id"])
+        _set_fields(nb, p.get("fields"), bible)
+        out.append(nb)
+    beats[i:i + 1] = out
+
+
+def _op_bridge(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mapping[str, Any]) -> None:
+    i = _index(beats, op.get("after"))
+    a = beats[i]
+    fields = op.get("fields")
+    if not isinstance(fields, dict) or not all(_nonempty(fields.get(k)) for k in ("action_summary", "opening_state")):
+        raise PatchError("insert_bridge needs fields with action_summary and opening_state")
+    if "characters_present" not in fields:
+        raise PatchError("insert_bridge needs fields.characters_present (who is in the bridge shot)")
+    nxt = beats[i + 1] if i + 1 < len(beats) else None
+    nb: Dict[str, Any] = {k: copy.deepcopy(a[k]) for k in ("chapter_id", "chapter_title", "location", "scene_id",
+                                                           "framing") if k in a}
+    nb["characters_present"] = []
+    nb["segment_ids"] = []
+    end = a.get("source_end_s", 0.0)
+    nb["source_start_s"] = end
+    nb["source_end_s"] = max(end, (nxt or {}).get("source_start_s", end))
+    nb["source_reference"] = "model-first bridge (silent beat, picture only)"
+    nb["mf_bridge"] = str(op.get("why") or "entry / exit / travel bridge").strip()
+    taken = {b["beat_id"] for b in beats}
+    nb["beat_id"] = _new_id(a["beat_id"], "bridge", taken)
+    nb["shot_id"] = _new_id(str(a.get("shot_id") or a["beat_id"]), "bridge", {b.get("shot_id") for b in beats})
+    scene = fields.get("scene_id")
+    rest = {k: v for k, v in fields.items() if k != "scene_id"}
+    if scene is not None:
+        if scene not in {b.get("scene_id") for b in beats}:
+            raise PatchError(f"bridge scene_id {scene!r} is not an existing scene")
+        nb["scene_id"] = scene
+    _set_fields(nb, rest, bible)
+    nb = {"beat_id": nb.pop("beat_id"), "shot_id": nb.pop("shot_id"), **nb}
+    beats.insert(i + 1, nb)
+
+
+def _op_location_graph(bible: Dict[str, Any], op: Mapping[str, Any]) -> None:
+    block = op.get("location_graph")
+    if not isinstance(block, dict):
+        raise PatchError("location_graph op needs a location_graph object {locations, edges}")
+    probe = {**bible, "location_graph": block}
+    g = _lgraph.parse(probe)
+    if g.warnings:
+        raise PatchError("location_graph invalid: " + "; ".join(g.warnings[:4]))
+    bible["location_graph"] = copy.deepcopy(block)
+
+
+def _op_character_state(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapping[str, Any]) -> None:
+    cid, win, attrs = op.get("character_id"), op.get("window"), op.get("attrs")
+    char = _char_map(bible).get(str(cid))
+    if char is None:
+        raise PatchError(f"character_state: {cid!r} is not a bible character id")
+    windows = {b["beat_id"] for b in beats} | {b.get("chapter_id") for b in beats}
+    if win not in windows:
+        raise PatchError(f"character_state window {win!r} is not a beat id or chapter id")
+    if not isinstance(attrs, dict) or not attrs or not all(k in CHAR_ATTRS and _nonempty(v) for k, v in attrs.items()):
+        raise PatchError(f"character_state attrs must map {CHAR_ATTRS} to non-empty text")
+    for c in bible["characters"]:
+        if c.get("id") == cid:
+            cs = c.setdefault("character_state", {})
+            cs.setdefault(win, {}).update({k: v.strip() for k, v in attrs.items()})
+
+
+def _op_must_show(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapping[str, Any]) -> None:
+    rows = bible.get("must_show") or []
+    idx = op.get("index")
+    if not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < len(rows):
+        raise PatchError(f"must_show index {idx!r} is out of range (0..{len(rows) - 1})")
+    ids = {b["beat_id"] for b in beats}
+    row = rows[idx] if isinstance(rows[idx], dict) else {"what": str(rows[idx])}
+    for k in ("plant_beat", "payoff_beat"):
+        if k in op:
+            if op[k] not in ids:
+                raise PatchError(f"must_show {k} {op[k]!r} is not a beat id")
+            row[k] = op[k]
+    if "carrier_shot" in op:
+        if op["carrier_shot"] not in {b.get("shot_id") for b in beats}:
+            raise PatchError(f"must_show carrier_shot {op['carrier_shot']!r} is not a shot id of beats.json")
+        row["carrier_shot"] = op["carrier_shot"]
+    rows[idx] = row
+    bible["must_show"] = rows
+
+
+def _op_prop(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapping[str, Any]) -> None:
+    """``locations`` (bible location ids) and/or ``holder_tracking`` ({beat or chapter id: character id | "none"})
+    of one props_ledger entry; prop_holder_v1 carries the holder into every shot."""
+    pid, locs, holders = op.get("prop_id"), op.get("locations"), op.get("holder_tracking")
+    if pid not in _prop_ids(bible):
+        raise PatchError(f"prop {pid!r} is not a props_ledger id")
+    if locs is None and holders is None:
+        raise PatchError("prop needs locations and/or holder_tracking")
+    if locs is not None and (not isinstance(locs, list) or not locs
+                             or not all(isinstance(x, str) and x in _loc_ids(bible) for x in locs)):
+        raise PatchError("prop locations must be a non-empty list of bible location ids")
+    if holders is not None:
+        windows = {b["beat_id"] for b in beats} | {b.get("chapter_id") for b in beats}
+        chars = _char_map(bible)
+        if not isinstance(holders, dict) or not holders or not all(
+                w in windows and isinstance(h, str) and (h in chars or h.strip().lower() in ("none", "nobody"))
+                for w, h in holders.items()):
+            raise PatchError("prop holder_tracking must map beat / chapter ids to a character id or \"none\"")
+    for p in bible["props_ledger"]:
+        if p.get("id") == pid:
+            if locs is not None:
+                p["locations"] = list(dict.fromkeys(locs))
+            if holders is not None:
+                ht = dict(p["holder_tracking"]) if isinstance(p.get("holder_tracking"), dict) else {}
+                ht.update({str(w): ("none" if h.strip().lower() in ("none", "nobody") else h)
+                           for w, h in holders.items()})
+                p["holder_tracking"] = ht
+
+
+def _op_scene_blocking(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapping[str, Any]) -> None:
+    key, present, marks = op.get("scene_id"), op.get("present"), op.get("marks") or {}
+    if key not in set(_blocking.scene_keys(beats)):
+        raise PatchError(f"scene_blocking scene_id {key!r} is not a scene of beats.json")
+    chars = _char_map(bible)
+    if not isinstance(present, list) or not all(isinstance(c, str) and c in chars for c in present):
+        raise PatchError("scene_blocking present must be a list of bible character ids")
+    if not isinstance(marks, dict) or not all(c in chars and _blocking._norm_mark(m) for c, m in marks.items()):
+        raise PatchError("scene_blocking marks must map character ids to {side: left|right, depth?, at?}")
+    sb = bible.get("scene_blocking") if isinstance(bible.get("scene_blocking"), dict) else {}
+    norm = {c: _blocking._norm_mark(m) for c, m in marks.items()}
+    sb[key] = {"present": list(dict.fromkeys(present)), **({"marks": norm} if norm else {})}
+    bible["scene_blocking"] = sb
+
+
+def _resync_ledger(bible: Dict[str, Any], before: Sequence[Mapping[str, Any]],
+                   after: Sequence[Mapping[str, Any]]) -> None:
+    """props_ledger.state_tracking beat windows follow the patched beats (chapter windows are left alone)."""
+    old_ids = {b["beat_id"] for b in before}
+    for p in bible.get("props_ledger") or []:
+        st = p.get("state_tracking")
+        if not isinstance(st, dict):
+            continue
+        for k in [k for k in st if k in old_ids]:
+            del st[k]
+    ledger = {p.get("id"): p for p in bible.get("props_ledger") or [] if isinstance(p, dict)}
+    for b in after:
+        for pid, state in (b.get("prop_states") or {}).items():
+            if pid in ledger:
+                ledger[pid].setdefault("state_tracking", {})[b["beat_id"]] = state
+
+
+def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[Any],
+              segments: Sequence[Mapping[str, Any]], open_keys: Optional[Mapping[str, str]] = None,
+              fact_source: Optional[Sequence[Mapping[str, Any]]] = None
+              ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any], List[str]]:
+    """Apply one patch's ops to copies. Returns (bible, beats, record, errors); errors empty = accepted.
+    `open_keys` ({key: severity}) is given at answer time to check waivers; replay passes None (recorded waivers)."""
+    nb, nbeats = copy.deepcopy(bible), copy.deepcopy(beats)
+    for b in nbeats:
+        b["_before_present"] = list(b.get("characters_present") or [])
+    rec: Dict[str, Any] = {"applied": 0, "questions": [], "waived": []}
+    errs: List[str] = []
+    if not isinstance(ops, list):
+        return bible, beats, rec, ["ops must be a list"]
+    for n, op in enumerate(ops):
+        tag = f"ops[{n}]"
+        if not isinstance(op, dict) or op.get("op") not in OPS:
+            errs.append(f"{tag}: op must be one of {OPS}")
+            continue
+        kind = op["op"]
+        try:
+            if kind == "set":
+                b = nbeats[_index(nbeats, op.get("beat_id"))]
+                if not isinstance(op.get("fields"), dict) or not op["fields"]:
+                    raise PatchError("set needs a non-empty fields object")
+                if any(k in TEXT_FIELDS for k in op["fields"]):
+                    raise PatchError("dialogue / narration / sound text is source text and is never patched; "
+                                     "use owner_question")
+                _set_fields(b, op["fields"], nb)
+            elif kind == "merge":
+                _op_merge(nbeats, op, nb)
+            elif kind == "split":
+                _op_split(nbeats, op, nb, segments)
+            elif kind == "insert_bridge":
+                _op_bridge(nbeats, op, nb)
+            elif kind == "location_graph":
+                _op_location_graph(nb, op)
+            elif kind == "character_state":
+                _op_character_state(nb, nbeats, op)
+            elif kind == "must_show":
+                _op_must_show(nb, nbeats, op)
+            elif kind == "prop":
+                _op_prop(nb, nbeats, op)
+            elif kind == "scene_blocking":
+                _op_scene_blocking(nb, nbeats, op)
+            elif kind == "owner_question":
+                if not _nonempty(op.get("question")):
+                    raise PatchError("owner_question needs a question")
+                rec["questions"].append({"beat_id": op.get("beat_id"), "question": op["question"].strip()})
+                rec["applied"] -= 1
+            elif kind == "waive":
+                key, why = op.get("finding"), op.get("reason")
+                if not _nonempty(key) or not _nonempty(why):
+                    raise PatchError("waive needs finding (the key from the task) and reason")
+                if open_keys is not None:
+                    if key not in open_keys:
+                        raise PatchError(f"waive: {key!r} is not an open finding key of this round")
+                    if open_keys[key] == "S1":
+                        raise PatchError(f"waive: {key} is S1 and must be fixed, not waived")
+                rec["waived"].append({"finding": key, "reason": why.strip()})
+                rec["applied"] -= 1
+            rec["applied"] += 1
+        except PatchError as exc:
+            errs.append(f"{tag} ({kind}): {exc}")
+    for b in nbeats:
+        b.pop("_before_present", None)
+    if not errs:
+        errs.extend(source_guard(beats, nbeats, segments))
+        errs.extend(_whitelist_guard(beats, nbeats))
+        errs.extend(_caption_guard(beats, nbeats, fact_source if fact_source is not None else segments))
+    if errs:
+        return bible, beats, rec, errs
+    _resync_ledger(nb, beats, nbeats)
+    return nb, nbeats, rec, []
+
+
+def load_patch(path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    data, err = P._load_answer(path)
+    if err:
+        return None, err
+    if not isinstance(data, dict) or not isinstance(data.get("ops"), list):
+        return None, "patch must be an object with an ops list"
+    return data, None
+
+
+# ------------------------------------------------------------------------------------------------------ finish hook
+def finish_hook(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str, Any]],
+                segments: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
+    """Called by `finish` after merge (and beat_merge), before the coverage check, only when FLAG is on: write the
+    directing flags, then replay every accepted patch. A patch that no longer applies sets info["error"]."""
+    info: Dict[str, Any] = {"flags_written": write_directing_flags(bible), "patches": [], "questions": [],
+                            "waived": []}
+    for path in patch_files(project_dir):
+        data, err = load_patch(path)
+        if err:
+            info["error"] = f"{path.name}: {err}"
+            return bible, beats, info
+        bible, beats, rec, errs = apply_ops(bible, beats, data["ops"], segments,
+                                            fact_source=_fact_source(project_dir))
+        if errs:
+            info["error"] = (f"{path.name} no longer applies to the answers ({errs[0]}); re-run `preprod auto` "
+                             "after moving the patch files aside")
+            return bible, beats, info
+        info["patches"].append({"file": path.name, "ops": rec["applied"]})
+        info["questions"].extend(rec["questions"])
+        info["waived"].extend(rec["waived"])
+    return bible, beats, info
+
+
+# ------------------------------------------------------------------------------------------------------ findings
+def severity_of(f: Mapping[str, Any]) -> str:
+    s = str(f.get("s_level") or f.get("s_severity") or "").upper()
+    return s if s in ("S1", "S2", "S3") else _SEVERITY.get(str(f.get("severity") or "").upper(), "S2")
+
+
+def finding_key(f: Mapping[str, Any]) -> str:
+    return "|".join(str(f.get(k) or "-") for k in ("source", "class", "beat_id", "shot_id"))
+
+
+def open_findings(project_dir: Path) -> List[Dict[str, Any]]:
+    """Open findings of the last review (status open or noted: every severity counts)."""
+    rep = P._read_json(Path(project_dir) / R.REPORT_FILE) if (Path(project_dir) / R.REPORT_FILE).is_file() else {}
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    for f in rep.get("findings") or []:
+        if f.get("status", "open") in ("open", "noted"):
+            g = {**f, "key": finding_key(f), "s": severity_of(f)}
+            if g["key"] not in seen:
+                seen.add(g["key"])
+                out.append(g)
+    return out
+
+
+def recorded_waivers(project_dir: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for path in patch_files(project_dir):
+        data, err = load_patch(path)
+        for op in (data or {}).get("ops") or []:
+            if isinstance(op, dict) and op.get("op") == "waive" and _nonempty(op.get("finding")):
+                out[op["finding"]] = str(op.get("reason") or "")
+    return out
+
+
+def recorded_questions(project_dir: Path) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for path in patch_files(project_dir):
+        data, _ = load_patch(path)
+        out.extend({"file": path.name, "beat_id": op.get("beat_id"), "question": op.get("question")}
+                   for op in (data or {}).get("ops") or []
+                   if isinstance(op, dict) and op.get("op") == "owner_question")
+    return out
+
+
+def harvest_lens_patches(project_dir: Path, rnd: int) -> int:
+    """Lens patches the review applied (status fixed, a real change) -> lens_patch_rNN.json, so finish replays them."""
+    rep = P._read_json(Path(project_dir) / R.REPORT_FILE)
+    ops = [{"op": "set", "beat_id": f["beat_id"], "fields": f["patch"],
+            "why": f"{f.get('source')} {f.get('class')}"}
+           for f in rep.get("findings") or []
+           if f.get("source") in R.LENSES and f.get("status") == "fixed" and not f.get("no_change")
+           and isinstance(f.get("patch"), dict) and f["patch"]]
+    path = lens_patch_path(project_dir, rnd)
+    if ops:
+        P._write_json(path, {"round": rnd, "source": "lens", "ops": ops})
+    elif path.is_file():
+        path.unlink()
+    return len(ops)
+
+
+# ------------------------------------------------------------------------------------------------------ director task
+_RULES = """\
+## What you do
+You are the film's pre-production director (use the strongest model available: opus). Fix EVERY open finding above
+in one patch, and fix cross-chunk continuity the chunk agents could not see:
+- presence: nobody appears or vanishes without an entry/exit - author `blocking.enters` / `blocking.exits`, or add a
+  silent `insert_bridge` beat showing the entry, exit or travel;
+- prop custody and state: who holds what, in what state (`prop_states`, `action_summary`, `opening_state`), and
+  where each prop lives: op `prop` with its `locations` (a prop with locations never leaks into shots elsewhere)
+  and who holds it: `holder_tracking` {{beat or chapter id: character id or "none"}} at every hand-over;
+- who is in each scene when it opens and where they stand: op `scene_blocking` (scene_id = the beat's `scene_id`,
+  else the first beat_id of its run of beats in one chapter and location; present; marks side/depth);
+- time of day and location travel: `time_of_day` per beat, a `location_graph` edge for EVERY pair of consecutive
+  locations a character moves between (mode, typical_minutes), and `time_variants` for every time of day a location
+  is shown in; every entry and exit of a character is `blocking.enters` / `blocking.exits` on the beat it happens in;
+- character state: injuries, wet / dirty clothes, wardrobe changes as `character_state` windows;
+- unplanted elements (an animal, a vehicle, a prop that appears from nowhere): plant it earlier or frame it out;
+- duplicate beats: `merge` them; one beat that carries two actions: `split` it by its segments;
+- must_show: every row is shown on screen, with `plant_beat` before `payoff_beat` (op `must_show`);
+- the addressee of every line: `addressee`, `listener_anchor`, `listener_side`, `gaze`, `gaze_target`;
+- story facts (MISSING_CARRIER: money, deadline, stake, names) said only in the narration of a silent shot must be
+  readable on screen: set `scene_card_overlay` on that beat (one line, at most {caption_max} characters, the facts in
+  the source's own words, e.g. "$24,800 IN 30 DAYS - OR PUBLIC AUCTION"); add a silent `insert_bridge` close-up of
+  the document or object that states it when the beat has no picture of it. A caption may only restate facts the
+  source states. `scene_card_overlay` is the only on-picture text the master burns in and the audit counts
+  (`insert_text`, `super_text`, `title_card`, `on_screen_text` are never rendered; a voice-over exists only in a
+  hybrid_narrated film); a card that differs from the previous shot's card also starts a new continuity scene. The
+  master shows a card for at most 2.6 s and it must be readable at 25 characters a second (CAPTION_UNREADABLE):
+  keep it short and on a shot of 3 s or more. CONDENSE_DROPPED_FACT: condense dropped the only source line that states
+  a HIGH fact; restore it with `scene_card_overlay` on the named beat (or a nearby one) in that line's own words.
+  A waiver cannot clear it: dropping a story fact changes the story.
+
+## Hard rules
+- Never change source words: dialogue, narration and sound text, the speaker and the segment ids are not patch fields.
+  A fix that needs different words or a different story meaning is an `owner_question` op, not a rewrite.
+- Beat fields you may set: {fields}. framing must be one of: {framings}.
+  characters_present / addressee / blocking ids are character ids; location is a location id; prop_states keys are
+  props_ledger ids.
+- `merge` only adjacent beats of one chapter with at most one speaker; `split` parts must partition the beat's
+  segment ids in order. New beats get new ids automatically; unchanged beats keep theirs.
+- `waive` only a finding you are sure is a false positive, with the reason; S1 findings cannot be waived. A waived film
+  is reported WARN, never PASS.
+- Beat ids in your ops are the ids listed above, applied in order (after a merge, use the new id `<first>__mf_merge`).
+
+## Answer
+Write ONLY this JSON file: {answer}
+{{"round": {rnd}, "ops": [
+  {{"op": "set", "beat_id": "B012", "fields": {{"opening_state": "...", "blocking": {{"exits": ["CHAR_A"]}}}},
+   "fixes": ["code|PRESENCE_POP_IN|B012|-"]}},
+  {{"op": "merge", "beat_ids": ["B020", "B021"], "fields": {{"action_summary": "..."}}}},
+  {{"op": "split", "beat_id": "B030", "parts": [{{"segment_ids": ["L0040"], "fields": {{}}}},
+                                             {{"segment_ids": ["L0041"], "fields": {{"framing": "Close-up"}}}}]}},
+  {{"op": "insert_bridge", "after": "B045", "fields": {{"action_summary": "...", "opening_state": "...",
+     "characters_present": ["CHAR_A"], "location": "LOC_X", "framing": "Wide Shot"}}, "why": "CHAR_A walks to LOC_X"}},
+  {{"op": "location_graph", "location_graph": {{"locations": {{"LOC_X": {{"adjacent": ["LOC_Y"],
+     "time_variants": {{"night": "moonlight, porch bulb"}}}}}}, "edges": [{{"from": "LOC_X", "to": "LOC_Y",
+     "mode": "walk", "typical_minutes": 5}}]}}}},
+  {{"op": "character_state", "character_id": "CHAR_A", "window": "B033", "attrs": {{"dirty": "mud on both knees"}}}},
+  {{"op": "must_show", "index": 0, "plant_beat": "B010", "payoff_beat": "B050"}},
+  {{"op": "prop", "prop_id": "PROP_MUG", "locations": ["LOC_KITCHEN"], "holder_tracking": {{"B012": "CHAR_A",
+     "B020": "none"}}}},
+  {{"op": "scene_blocking", "scene_id": "B010", "present": ["CHAR_A"],
+   "marks": {{"CHAR_A": {{"side": "left", "depth": "front"}}}}}},
+  {{"op": "owner_question", "beat_id": "B044", "question": "..."}},
+  {{"op": "waive", "finding": "lens|TONE|B002|-", "reason": "..."}}]}}
+"""
+
+
+def _beat_line(b: Mapping[str, Any], shots: Mapping[str, List[str]]) -> str:
+    spoken = b.get("dialogue") or b.get("narration") or ""
+    who = (f"{b.get('speaker')} -> {b.get('addressee')} (listener {b.get('listener_anchor', '-')} "
+           f"{b.get('listener_side', '')})" if b.get("dialogue") else ("VO" if spoken else "silent"))
+    extra = [f"{k}={json.dumps(b[k], ensure_ascii=False)}" for k in ("time_of_day", "blocking", "prop_states",
+                                                                       "gaze_target", "camera_angle") if b.get(k)]
+    return (f"- {b['beat_id']} ({b.get('shot_id')}) [{b.get('chapter_id')} {b.get('scene_id', '')}] {b.get('location')} "
+            f"present={b.get('characters_present')} framing={b.get('framing')} gaze={b.get('gaze', '-')} "
+            f"segments={b.get('segment_ids')}\n"
+            f"    action_summary: {b.get('action_summary')}\n    opening_state: {b.get('opening_state')}\n"
+            f"    {who}: {spoken}"
+            + (f"\n    sound: {b.get('sound_cues')}" if b.get("sound_cues") else "")
+            + (f"\n    {' '.join(extra)}" if extra else "")
+            + f"\n    shots: {', '.join(shots.get(b['beat_id'], [])) or '-'}")
+
+
+def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[str, Any]],
+                        rejected: Sequence[str] = ()) -> Path:
+    project_dir = Path(project_dir)
+    beats = P._read_json(project_dir / "beats.json")
+    bible = P._read_json(project_dir / "story_bible.json")
+    manifest = P._read_json(project_dir / "shots_manifest.json") if (project_dir / "shots_manifest.json").is_file() else {}
+    shots: Dict[str, List[str]] = {}
+    for s in manifest.get("shots") or []:
+        shots.setdefault(P._source_beat_id(s), []).append(f"{s['shot_id']}:{P.rating_level(s.get('generability')) or '?'}")
+    segs = _segments(project_dir)
+    chars = _char_map(bible)
+    lines = [f"# Pre-production director, round {rnd} of {MAX_ROUNDS}", "",
+             f"Project: {project_dir}", "",
+             "## Story bible (ids)", "",
+             "Characters: " + "; ".join(f"{cid} = {c.get('name')}"
+                                        + (f" character_state={json.dumps(c['character_state'], ensure_ascii=False)}"
+                                           if c.get("character_state") else "") for cid, c in chars.items()),
+             "Locations: " + "; ".join(f"{l.get('id')} = {l.get('name')}" for l in bible.get("locations") or []),
+             "Props: " + "; ".join(f"{p.get('id')} ({p.get('name')}) locations={p.get('locations') or '-'} "
+                                   f"state_tracking={json.dumps(p.get('state_tracking') or {}, ensure_ascii=False)}"
+                                   for p in bible.get("props_ledger") or []),
+             "must_show: " + " | ".join(f"[{i}] {json.dumps(m, ensure_ascii=False)}"
+                                        for i, m in enumerate(bible.get("must_show") or [])),
+             "location_graph: " + json.dumps(bible.get("location_graph") or None, ensure_ascii=False),
+             "scene_blocking: " + json.dumps(bible.get("scene_blocking") or None, ensure_ascii=False),
+             "", "## Source segments (verbatim; never change)", ""]
+    lines += [f"- {s['id']} [{s.get('chapter_id', '')}] {s['text']}" for s in segs]
+    lines += ["", "## Beats (film order)", ""]
+    lines += [_beat_line(b, shots) for b in beats]
+    lines += ["", f"## Open findings ({len(findings)}) - key | severity | finding", ""]
+    lines += [f"- `{f['key']}` | {f['s']} ({f.get('severity')}) | {f.get('finding')}"
+              + (f" | lens patch proposal: {json.dumps(f['patch'], ensure_ascii=False)}" if f.get("patch") else "")
+              for f in findings] or ["- none"]
+    if rejected:
+        lines += ["", "## Your previous answer was REJECTED - fix these and answer again", ""]
+        lines += [f"- {r}" for r in rejected]
+    lines += ["", _RULES.format(fields=", ".join(BEAT_FIELDS), caption_max=CAPTION_MAX, framings=", ".join(P.FRAMINGS),
+                                answer=director_answer(project_dir, rnd), rnd=rnd)]
+    path = director_task(project_dir, rnd)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def validate_director_answer(project_dir: Path, rnd: int, findings: Sequence[Mapping[str, Any]]) -> List[str]:
+    """Errors of the round's director answer against the current beats.json / story_bible.json (empty = accepted)."""
+    project_dir = Path(project_dir)
+    data, err = load_patch(director_answer(project_dir, rnd))
+    if err:
+        return [err]
+    if data.get("round") != rnd:
+        return [f"round must be {rnd}"]
+    beats = P._read_json(project_dir / "beats.json")
+    bible = P._read_json(project_dir / "story_bible.json")
+    _, _, _, errs = apply_ops(bible, beats, data["ops"], _segments(project_dir),
+                              open_keys={f["key"]: f["s"] for f in findings}, fact_source=_fact_source(project_dir))
+    return errs
+
+
+# ------------------------------------------------------------------------------------------------------ auto loop
+def _state_path(project_dir: Path) -> Path:
+    return director_dir(project_dir) / "auto_state.json"
+
+
+def _load_state(project_dir: Path) -> Dict[str, Any]:
+    p = _state_path(project_dir)
+    if p.is_file():
+        try:
+            return P._read_json(p)
+        except ValueError:
+            pass
+    return {"schema": SCHEMA, "round": 0, "reviews": [], "rejects": {}, "finish_fp": None, "review_for": None,
+            "reviewed_for": None}
+
+
+def _save_state(project_dir: Path, st: Dict[str, Any]) -> None:
+    director_dir(project_dir).mkdir(parents=True, exist_ok=True)
+    P._write_json(_state_path(project_dir), st)
+
+
+def _fingerprint(project_dir: Path, extra: Mapping[str, Any]) -> str:
+    man = P._read_json(P._manifest_path(project_dir))
+    h = hashlib.sha256(json.dumps(extra, sort_keys=True).encode())
+    files = [P.resolve_preprod_path(project_dir, man["bible"]["answer"])] + [
+        P.resolve_preprod_path(project_dir, c["answer"]) for c in man["chunks"]] + patch_files(project_dir)
+    for f in files:
+        h.update(f.name.encode())
+        h.update(f.read_bytes() if f.is_file() else b"-")
+    return h.hexdigest()
+
+
+def _archive_review(project_dir: Path, rnd: int) -> None:
+    """Move the previous round's lens answers aside (the beats changed, so the lenses look again)."""
+    dest = director_dir(project_dir) / "rounds" / f"r{rnd:02d}"
+    moved = False
+    for p in sorted(answers_dir(project_dir).glob("review_*.json")):
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(p), str(dest / p.name))
+        moved = True
+    rep = Path(project_dir) / R.REPORT_FILE
+    if rep.is_file():
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(rep, dest / R.REPORT_FILE)
+    st = R.review_dir(project_dir) / "review_state.json"
+    if moved or st.is_file():
+        st.unlink(missing_ok=True)
+
+
+def _counts(findings: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    by: Dict[str, int] = {"S1": 0, "S2": 0, "S3": 0}
+    src: Dict[str, int] = {}
+    for f in findings:
+        by[f["s"]] = by.get(f["s"], 0) + 1
+        k = "code" if f.get("source") == "code" else "lens"
+        src[k] = src.get(k, 0) + 1
+    return {**by, **{f"from_{k}": v for k, v in src.items()}, "total": len(findings)}
+
+
+def _wait(info: Dict[str, Any], stage: str, tasks: Sequence[Mapping[str, Any]], note: str = "") -> Tuple[int, Dict]:
+    info.update(code=EXIT_WAIT, stage=stage, tasks=list(tasks), note=note)
+    return EXIT_WAIT, info
+
+
+def _verdict(project_dir: Path, st: Dict[str, Any], findings: Sequence[Mapping[str, Any]], why: str
+             ) -> Tuple[int, Dict[str, Any]]:
+    waived = recorded_waivers(project_dir)
+    still = [f for f in findings if f["key"] not in waived]
+    s1 = [f for f in still if f["s"] == "S1"]
+    if s1:
+        verdict, code = "BLOCKED", EXIT_BLOCKED
+    elif still or waived:
+        verdict, code = "WARN", EXIT_WARN
+    else:
+        verdict, code = "PASS", EXIT_PASS
+    rep = {"schema": SCHEMA, "verdict": verdict, "reason": why, "rounds": st["round"], "reviews": st["reviews"],
+           "open": [{k: f.get(k) for k in ("key", "s", "severity", "source", "class", "beat_id", "shot_id", "finding")}
+                    for f in still],
+           "waived": [{"finding": k, "reason": v} for k, v in waived.items()],
+           "owner_questions": recorded_questions(project_dir)}
+    path = director_dir(project_dir) / "MODEL_FIRST_REPORT.json"
+    P._write_json(path, rep)
+    st["verdict"] = verdict
+    _save_state(project_dir, st)
+    per = ", ".join(f"r{r['round']} {r['counts']['total']}" for r in st["reviews"])
+    c = _counts(still)
+    line = (f"preprod auto: {verdict} after {st['round']} director round(s) ({why}); open S1 {c['S1']} S2 {c['S2']} "
+            f"S3 {c['S3']}, waived {len(waived)}, owner questions {len(rep['owner_questions'])}; per review [{per}]; "
+            f"report {path}")
+    return code, {"code": code, "verdict": verdict, "summary": line, "report": str(path), "open": rep["open"]}
+
+
+def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False, audio_mode: str = "native_drama",
+              cinematic_cutaways: bool = False, wave_size: int = P.DEFAULT_WAVE_SIZE, director: bool = True,
+              max_rounds: int = MAX_ROUNDS) -> Tuple[int, Dict[str, Any]]:
+    """One resumable pass of `preprod auto`. Returns (exit, info): 2 WAIT (info["tasks"] to answer, then call again),
+    0 PASS / 7 WARN / 8 BLOCKED (info["summary"]), 3/4/5 errors (info["summary"])."""
+    project_dir = Path(project_dir).resolve()
+    info: Dict[str, Any] = {}
+
+    def fail(code: int, msg: str) -> Tuple[int, Dict[str, Any]]:
+        info.update(code=code, summary=f"preprod auto: STOPPED exit {code}: {msg}")
+        return code, info
+
+    if not P._manifest_path(project_dir).is_file():
+        if srt is None:
+            return fail(EXIT_ERROR, "not prepared: give --srt <source> (or run `preprod prepare`)")
+        project_dir.mkdir(parents=True, exist_ok=True)
+        P.prepare(project_dir, Path(srt).resolve())
+    if not force and _dw._takes_shot_ids(project_dir):
+        return fail(EXIT_ERROR, "takes exist for this project; pre-production would re-cut them (use --force)")
+    cp = P.plan_waves(project_dir, "chunks", wave_size)
+    if cp["next_wave"]:
+        if cp["next_wave"]["wave"] != "bible":
+            bad = P.axis_mod.verify_briefs(project_dir)
+            if not bad["ok"]:
+                return fail(EXIT_ERROR, f"chunk briefs lack the bible screen axis ({bad['problems'][0]['problem']})")
+        return _wait(info, f"chunks:{cp['next_wave']['wave']}", cp["next_wave"]["tasks"])
+    st = _load_state(project_dir)
+    if st.get("verdict"):
+        st["verdict"] = None   # a re-run after a verdict re-checks from the files (answers may have changed)
+    flags = {FLAG: True} if director else None
+    for _ in range(4 * (max_rounds + 2)):   # finish -> review -> director per round; a hard bound, never an endless loop
+        fp = _fingerprint(project_dir, {"audio": audio_mode, "cut": cinematic_cutaways, "director": director})
+        if fp != st.get("finish_fp") or not (project_dir / "beats.json").is_file():
+            code, rep = P.finish(project_dir, audio_mode=audio_mode, cinematic_cutaways=cinematic_cutaways,
+                                 force=force, flag_overrides=flags)
+            if code == 2:
+                return _wait(info, "finish", [], "chunk answers missing: re-run `preprod waves`")
+            if code:
+                return fail(code, f"finish: {rep.get('error') or rep.get('validation', {}).get('rejected') or rep.get('coverage')}")
+            st["finish_fp"] = fp
+            st["review_for"] = P._sha256(project_dir / "beats.json")
+            st["reviewed_for"] = None
+            _archive_review(project_dir, st["round"])
+            _save_state(project_dir, st)
+        if st.get("reviewed_for") != st["review_for"]:
+            if not (R.review_dir(project_dir) / "review_state.json").is_file():
+                R.review_prepare(project_dir)
+            cpr = P.plan_waves(project_dir, "review", wave_size)
+            if cpr["next_wave"]:
+                return _wait(info, f"review r{st['round']:02d}", cpr["next_wave"]["tasks"])
+            code, rep = R.review_gate(project_dir, audio_mode=audio_mode, cinematic_cutaways=cinematic_cutaways)
+            if code == R.EXIT_REVIEW_REJECTED:
+                rej = (rep.get("lens_answers") or {}).get("rejected") or {}
+                tasks = []
+                for t in P._read_json(R.review_dir(project_dir) / "review_state.json")["lens_tasks"]:
+                    if Path(t["answer"]).name in rej:
+                        n = st["rejects"].get(Path(t["answer"]).name, 0) + 1
+                        st["rejects"][Path(t["answer"]).name] = n
+                        if n > MAX_REJECTS:
+                            _save_state(project_dir, st)
+                            return fail(EXIT_REJECTED, f"lens answer {Path(t['answer']).name} rejected {n} times: "
+                                                       f"{rej[Path(t['answer']).name][:2]}")
+                        Path(t["answer"]).replace(Path(t["answer"]).with_suffix(f".rejected{n}.json"))
+                        with open(t["task"], "a", encoding="utf-8") as fh:
+                            fh.write("\n## Previous answer REJECTED\n" + "\n".join(f"- {e}" for e in rej[Path(t['answer']).name]) + "\n")
+                        tasks.append({"task": t["task"], "answer": t["answer"]})
+                _save_state(project_dir, st)
+                return _wait(info, f"review r{st['round']:02d} (rejected answers)", tasks)
+            if code == R.EXIT_REVIEW_WAITING:  # stale or missing lens answers (D30): the gate rewrote the tasks
+                cpr = P.plan_waves(project_dir, "review", wave_size)
+                if cpr["next_wave"]:
+                    _save_state(project_dir, st)
+                    return _wait(info, f"review r{st['round']:02d}", cpr["next_wave"]["tasks"])
+            if code not in (0, R.EXIT_REVIEW_OPEN):
+                return _wait(info, f"review r{st['round']:02d}", [], f"review exit {code}")
+            harvest_lens_patches(project_dir, st["round"])
+            # the harvested lens patch is already in beats.json: it does not call for another finish
+            st["finish_fp"] = _fingerprint(project_dir, {"audio": audio_mode, "cut": cinematic_cutaways,
+                                                         "director": director})
+            st["reviewed_for"] = st["review_for"]
+            found = open_findings(project_dir)
+            st["reviews"] = [r for r in st["reviews"] if r["round"] != st["round"]] + [
+                {"round": st["round"], "counts": _counts(found), "keys": sorted(f["key"] for f in found),
+                 "sigs": _sigs(found)}]
+            _save_state(project_dir, st)
+        found = open_findings(project_dir)
+        waived = recorded_waivers(project_dir)
+        live = [f for f in found if f["key"] not in waived]
+        if not live:
+            return _verdict(project_dir, st, found, "no open findings")
+        if not director or not enabled(P._read_json(project_dir / "story_bible.json")):
+            return _verdict(project_dir, st, found, f"{FLAG} off: no director loop")
+        if st["round"] >= max_rounds:
+            return _verdict(project_dir, st, found, f"{max_rounds} director rounds done")
+        prev = [r for r in st["reviews"] if r["round"] == st["round"] - 1]
+        # same keys AND same text: a grouped finding whose fact list shrank is progress (one key, fewer facts)
+        if prev and prev[0].get("sigs", prev[0]["keys"]) == (_sigs(found) if "sigs" in prev[0]
+                                                            else sorted(f["key"] for f in found)):
+            return _verdict(project_dir, st, found, f"no progress in round {st['round']} (same open findings)")
+        rnd = st["round"] + 1
+        ans = director_answer(project_dir, rnd)
+        task = director_task(project_dir, rnd)
+        if not task.is_file():
+            write_director_task(project_dir, rnd, live)
+        if not ans.is_file():
+            return _wait(info, f"director r{rnd:02d}", [{"task": str(task), "answer": str(ans), "model": "opus"}])
+        errs = validate_director_answer(project_dir, rnd, live)
+        if errs:
+            n = st["rejects"].get(ans.name, 0) + 1
+            st["rejects"][ans.name] = n
+            ans.replace(ans.with_suffix(f".rejected{n}.json"))
+            _save_state(project_dir, st)
+            if n >= MAX_REJECTS:
+                return _verdict(project_dir, st, found, f"director answer r{rnd:02d} rejected {n} times: {errs[0]}")
+            write_director_task(project_dir, rnd, live, rejected=errs[:12])
+            return _wait(info, f"director r{rnd:02d} (rejected: {errs[0]})",
+                         [{"task": str(task), "answer": str(ans), "model": "opus"}])
+        st["round"] = rnd
+        _save_state(project_dir, st)
+    return fail(EXIT_ERROR, "auto loop did not settle (bound reached)")
+
+
+def auto_run(project_dir: Path, llm_callable: Callable[[str], Any], max_calls: int = 40, **kw: Any
+             ) -> Tuple[int, Dict[str, Any]]:
+    """Drive `auto_step` with any `llm_callable(prompt) -> dict | JSON str` (tests, API runners): every WAIT task is
+    answered by the callable (task text as the prompt) and the step runs again."""
+    calls = 0
+    while True:
+        code, info = auto_step(project_dir, **kw)
+        if code != EXIT_WAIT:
+            return code, info
+        tasks = info.get("tasks") or []
+        if not tasks or calls >= max_calls:
+            return code, info
+        bible_answer = P.resolve_preprod_path(project_dir, P._read_json(P._manifest_path(project_dir))["bible"]["answer"])
+        for t in tasks:
+            prompt = Path(t["task"]).read_text(encoding="utf-8")
+            if str(info.get("stage", "")).startswith("chunks") and Path(t["answer"]) != Path(bible_answer) \
+                    and Path(bible_answer).is_file():
+                prompt += (f"\n\nSTORY BIBLE ({Path(bible_answer).as_posix()})\n```json\n"
+                           f"{Path(bible_answer).read_text(encoding='utf-8')}\n```\n")
+            P._write_json(Path(t["answer"]), P._parse_llm_output(llm_callable(prompt)))
+            calls += 1
+
+
+def wait_lines(info: Mapping[str, Any]) -> List[str]:
+    """CLI text for a WAIT: one subagent per task, each writes only its answer file, then re-run."""
+    out = [f"preprod auto: WAIT at {info.get('stage')}" + (f" ({info['note']})" if info.get("note") else "")]
+    for t in info.get("tasks") or []:
+        model = f" [model {t['model']}]" if t.get("model") else ""
+        out.append(f"    task{model}: {t['task']}")
+        out.append(f"      subagent prompt: Read the task file {t['task']} and do exactly what it says. "
+                   f"Write only the answer JSON file it names ({t['answer']}).")
+    out.append("    then re-run `preprod auto`")
+    return out
