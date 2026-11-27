@@ -183,12 +183,26 @@ def test_diagnose_ignores_detector_signals_without_a_reviewed_defect(tmp_path):
 
 
 def test_real_film06_07_08_reviews_still_load_and_gate4_is_unchanged():
-    reviews = [p for f in ("film06_six_am", "film07_first_shift", "film08_chain_of_custody")
-               for p in (ROOT / "films" / f / "takes" / "reviews").glob("*.qc.json")]
+    import os
+
+    films = ("film06_six_am", "film07_first_shift", "film08_chain_of_custody")
+    reviews = [p for f in films for p in (ROOT / "films" / f / "takes" / "reviews").glob("*.qc.json")]
     assert reviews
     for p in reviews:
         raw = json.loads(p.read_text(encoding="utf-8"))
         raw.pop("output_sha256", None)
         assert TakeQc.model_validate(raw).defects == []
-    for f in ("film06_six_am", "film07_first_shift", "film08_chain_of_custody"):
-        assert evaluate_gate(load_package(ROOT / "films" / f), "4").status == "PASS", f
+    pkgs = [(f, load_package(ROOT / "films" / f)) for f in films]
+    if os.environ.get("FILM_STRICT_LOCAL_EVIDENCE") != "1":
+        missing: list[str] = []
+        for f, pkg in pkgs:
+            log = T.load_log(pkg.root, pkg.header.film_id)
+            for entry in log.takes:
+                if entry.status == "ACCEPTED" and not (pkg.root / "media" / "takes" / entry.output_file).is_file():
+                    missing.append(f"{f}/media/takes/{entry.output_file}")
+                    break
+        if missing:
+            pytest.skip("LOCAL_INPUT_MISSING: git-ignored accepted take media absent "
+                        f"({', '.join(missing)}; see films/.gitignore)")
+    for f, pkg in pkgs:
+        assert evaluate_gate(pkg, "4").status == "PASS", f

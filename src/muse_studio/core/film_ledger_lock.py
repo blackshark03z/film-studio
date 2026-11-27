@@ -11,9 +11,10 @@ Rules for callers (contract §11):
   * take it LAST: never take ``.autoprod.lock``, a ``BatchLock`` or AFP's ``film_lock`` while holding it;
   * it is not re-entrant (a second handle on the same byte blocks), so never nest it.
 
-This module must not import the AFP package: it mirrors the AFP primitive byte for byte instead (``a+b`` open mode,
-``b"0"`` written when the file is empty, one byte at offset 0, ``msvcrt.locking`` on Windows / ``flock`` elsewhere,
-20 ms poll, ``TimeoutError`` after ``timeout_s``). ``test_film_ledger_lock_interop`` proves both take the same lock.
+This module must not import the AFP package: it mirrors the AFP primitive byte for byte instead (unbuffered ``os.open``,
+one byte locked at offset 0 first, ``b"0"`` written under the lock when the file is empty, ``msvcrt.locking`` on Windows /
+``flock`` elsewhere, 20 ms poll, ``TimeoutError`` after ``timeout_s``). ``test_film_ledger_lock_interop`` proves both take
+the same lock.
 """
 from __future__ import annotations
 
@@ -33,35 +34,41 @@ def film_ledger_lock(film_dir: Path | str, timeout_s: float = LOCK_TIMEOUT_S) ->
     swallowed: a design write that cannot get the lock must fail, not write unlocked). The film directory is never
     created here; a missing one is an OSError."""
     lock = Path(film_dir) / LOCK_NAME
-    with lock.open("a+b") as handle:
-        if lock.stat().st_size == 0:
-            handle.write(b"0")
-            handle.flush()
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
+    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o666)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    locked = False
+    try:
         while True:
-            handle.seek(0)
             try:
                 if os.name == "nt":
                     import msvcrt
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"film ledger lock {lock} busy for {timeout_s:g}s") from exc
                 time.sleep(0.02)
+        if os.fstat(fd).st_size == 0:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"0")
+        yield
+    finally:
         try:
-            yield
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            os.close(fd)
 
 
 def write_design_bytes(film_dir: Path | str, dest: Path | str, data: bytes, timeout_s: float = LOCK_TIMEOUT_S) -> None:

@@ -13,11 +13,29 @@ if (ROOT / "src").is_dir() and str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 DEFAULT_FILMS_DIR = (ROOT / "films") if (ROOT / "films").is_dir() else (Path.cwd() / "films")
 
-from film_pipeline.production.gates import evaluate_gates, summary  # noqa: E402
-from film_pipeline.production.plan import plan_package  # noqa: E402
-from film_pipeline.production.package import (  # noqa: E402
-    SCRIPT_FILE, STAGE_FILES, FilmHeader, PackageError, load_package, save_header,
-)
+from typing import TYPE_CHECKING, Any  # noqa: E402
+
+if TYPE_CHECKING:
+    from film_pipeline.production.gates import evaluate_gates, summary
+    from film_pipeline.production.package import (
+        SCRIPT_FILE, STAGE_FILES, FilmHeader, PackageError, load_package, save_header,
+    )
+    from film_pipeline.production.plan import plan_package
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("evaluate_gates", "summary"):
+        from film_pipeline.production import gates as _gates
+        value = getattr(_gates, name)
+    elif name == "plan_package":
+        from film_pipeline.production.plan import plan_package as value
+    elif name in ("SCRIPT_FILE", "STAGE_FILES", "FilmHeader", "PackageError", "load_package", "save_header"):
+        from film_pipeline.production import package as _pkg
+        value = getattr(_pkg, name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
 
 
 GENERATORS_FILE_HELP = ("JSON list of {role: video+audio|image|voice|music, name, model, settings}: what each generator made "
@@ -49,6 +67,7 @@ def _generators(args):
 
 
 def scaffold(film_id: str, profile: str, root: Path, title: str | None, *, portrait_9x16: bool = False) -> Path:
+    from film_pipeline.production.package import SCRIPT_FILE, STAGE_FILES, FilmHeader, PackageError, save_header
     target = root / film_id
     if target.exists() and any(target.iterdir()):
         raise PackageError(f"{target} is not empty; refusing to overwrite")
@@ -86,6 +105,7 @@ def _narration(args, rest: list[str], parser) -> int:
         return 0
     if not args.film:
         parser.error("narration status needs --film")
+    from film_pipeline.production.package import PackageError, load_package
     pkg = load_package(args.film)
     if pkg.header.profile != "narration":
         raise PackageError(f"{args.film} is a {pkg.header.profile} package, not narration")
@@ -255,6 +275,7 @@ def lane_onboard(muse_film: str | Path, *, cap: str | None, film_id: str | None 
                 return no("USAGE", "--cap must be a number >= 0 or 'unlimited'")
     target = Path(root) / fid
     created = not (target / "film.json").is_file()
+    from film_pipeline.production.package import STAGE_FILES, FilmHeader, PackageError, save_header
     try:
         if created:
             if target.exists() and any(target.iterdir()):
@@ -283,11 +304,11 @@ def lane_onboard(muse_film: str | Path, *, cap: str | None, film_id: str | None 
 
 def _lane(args: argparse.Namespace) -> int:
     """``afp-film lane``: S2-lite jobs and intake, synchronous. Exit 0 ok, 1 needs attention, 2 usage, 3 refused/error."""
+    if args.verb == "record-attempt":   # the lane's locked check-and-record: no job store, no token, no broker call
+        return _lane_record_attempt(args)
     import sqlite3
     from film_pipeline.agentic import lane_intake as LI
     from film_pipeline.agentic import lane_jobs as LJ
-    if args.verb == "record-attempt":   # the lane's locked check-and-record: no job store, no token, no broker call
-        return _lane_record_attempt(args)
     if args.verb == "run":   # multi-account wave runner (agentic/lane_runner.py); no job store of its own
         from film_pipeline.agentic import lane_runner as LR
         if not args.plan:
@@ -1021,6 +1042,7 @@ def _run(args, rest, parser) -> int:
             _emit({"error": "status needs --film DIR, --all FILMS_DIR or --package DIR"})
             return 2
         if args.action == "ledger":
+            from film_pipeline.production.package import load_package
             from film_pipeline.production import report as rp_mod
             root = args.film
             film_id = load_package(root).header.film_id
@@ -1221,6 +1243,7 @@ def _run(args, rest, parser) -> int:
                 out = {k: v for k, v in out.items() if k != "lease_token"}
                 _emit({"ok": True, "lease": out, **pool.snapshot()})
                 return 0
+        from film_pipeline.production.package import load_package
         pkg = load_package(args.film)
         if args.action == "finish":
             from film_pipeline.production.finish import finish
@@ -1893,6 +1916,7 @@ def _run(args, rest, parser) -> int:
             _emit(report)
             return 0 if report["ok"] else 1
         if args.action == "plan":
+            from film_pipeline.production.plan import plan_package
             result = plan_package(pkg, args.out, takes_dir=args.takes, storyboard=not args.no_storyboard,
                                   approve_storyboard=args.approve_storyboard)
             record = result.record
@@ -1926,6 +1950,7 @@ def _run(args, rest, parser) -> int:
                    "adjustments": [a.model_dump(mode="json") for a in adj_log.adjustments],
                    "checkpoints": [c.model_dump(mode="json") for c in adj_log.checkpoints]})
             return 0
+        from film_pipeline.production.gates import evaluate_gates, summary
         results = evaluate_gates(pkg)
         report = summary(results)
         if args.action == "validate":
@@ -1961,9 +1986,12 @@ def _run(args, rest, parser) -> int:
             "gates": {r.gate: r.status for r in results},
         })
         return 0
-    except PackageError as exc:
-        _emit({"error": str(exc)})
-        return 2
+    except Exception as exc:
+        pkg_mod = sys.modules.get("film_pipeline.production.package")
+        if pkg_mod is not None and isinstance(exc, pkg_mod.PackageError):
+            _emit({"error": str(exc)})
+            return 2
+        raise
 
 
 if __name__ == "__main__":

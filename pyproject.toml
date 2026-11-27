@@ -53,4 +53,5 @@ pythonpath = ["src"]
 addopts = "-p film_studio.pytest_isolation"
 markers = [
     "timing: wall-clock assertions that flake on a loaded machine; `studio test --fast` deselects them, the full run keeps them",
+    "slow: multi-subprocess or full-render integration tests (>5s); deselect with `-m 'not slow'` for fast inner-loop checks",
 ]
