@@ -2234,3 +2234,94 @@ def test_speed_t_run_plan_does_not_call_a_plan_skipped_full_audit_owed(tmp_path)
     (tmp_path / "plan.json").write_text(json.dumps(raw), encoding="utf-8")
     out, code = LR.run_plan(tmp_path / "plan.json", runner=Fake())
     assert (code, out["code"], out["ok"]) == (0, "OK", True)
+
+
+# ---- D27: a child that could not even start (0xC0000142) is transient, never a SPEC_FAILED --------------------------
+def test_d27_is_spawn_failure_classifies_init_codes_signed_or_not():
+    assert LR.is_spawn_failure(0xC0000142) and LR.is_spawn_failure(3221225794)
+    assert LR.is_spawn_failure(0xC0000142 - 2 ** 32) and LR.is_spawn_failure(LR.EXIT_SPAWN_FAILED)
+    assert LR.is_spawn_failure(0xC0000017) and LR.is_spawn_failure(0xC000012D)
+    assert not any(LR.is_spawn_failure(rc) for rc in (0, 1, 2, 3, 4, 8, 124, 0xC0000005))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="exit code 0xC0000142 only survives as such on Windows")
+def test_d27_default_runner_respawns_a_command_that_died_in_loader_init(tmp_path, monkeypatch):
+    import sys
+    monkeypatch.setattr(LR, "SPAWN_BACKOFF_S", 0.01)
+    monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
+    marker = tmp_path / "ran_once"
+    code = ("import os, sys\nm = sys.argv[1]\nif not os.path.exists(m):\n    open(m, 'w').close()\n"
+            "    import ctypes\n    ctypes.windll.kernel32.ExitProcess(0xC0000142)\nprint('ok')")
+    rc, out = LR.default_runner([sys.executable, "-c", code, str(marker)], None, dict(os.environ), None, None)
+    assert rc == 0 and out.strip() == "ok"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="exit code 0xC0000142 only survives as such on Windows")
+def test_d27_default_runner_gives_up_after_its_retries_and_reports_the_init_code(monkeypatch):
+    import sys
+    monkeypatch.setattr(LR, "SPAWN_BACKOFF_S", 0.01)
+    monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
+    monkeypatch.setattr(LR, "SPAWN_RETRIES", 2)
+    rc, _ = LR.default_runner([sys.executable, "-c", "import ctypes; ctypes.windll.kernel32.ExitProcess(0xC0000142)"], None, dict(os.environ),
+                              None, None)
+    assert rc == 0xC0000142
+
+
+def test_d27_default_runner_popen_oserror_is_retried_then_reported_as_spawn_failure(monkeypatch):
+    calls: List[int] = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise OSError(1455, "paging file too small")
+
+    monkeypatch.setattr(LR.subprocess, "Popen", boom)
+    monkeypatch.setattr(LR, "SPAWN_BACKOFF_S", 0.0)
+    monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
+    assert LR.default_runner(["x"], None, {}, None, None) == (LR.EXIT_SPAWN_FAILED, "")
+    assert len(calls) == LR.SPAWN_RETRIES + 1
+
+
+class _SpecSpawnFake(Fake):
+    """Fake whose first ``n_fail`` spec processes die with 0xC0000142 before running anything."""
+
+    def __init__(self, n_fail: int) -> None:
+        super().__init__()
+        self.n_fail = n_fail
+
+    def __call__(self, argv, cwd, env, stdin_text, err_path):
+        a = list(argv)
+        if a[2] == "muse_studio.cli" and a[3] == "lane-design":
+            with self.lock:
+                self.calls.append({"mod": a[2], "verb": "", "sub": "spec", "argv": a, "stdin": stdin_text,
+                                   "env": dict(env)})
+                if self.n_fail > 0:
+                    self.n_fail -= 1
+                    return 0xC0000142, ""
+            return 0, json.dumps({"ok": True, "broker_children": ["K1", "K2"], "code": "OK"})
+        return super().__call__(argv, cwd, env, stdin_text, err_path)
+
+
+def test_d27_spec_spawn_failure_requeues_without_spending_an_attempt(tmp_path):
+    fake = _SpecSpawnFake(n_fail=3)
+    sleeps: List[float] = []
+    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",), max_account_waits=10,
+                        max_wave_attempts=1), fake, sleeps)
+    assert out["counts"]["DONE"] == 2 and out["counts"]["FAILED"] == 0
+    assert not any("SPEC_FAILED" in str(w.get("reason", "")) for w in out["waves"].values())
+    assert sleeps                      # the worker backed off instead of hammering the spawn
+    assert fake.n_fail == 0
+
+
+def test_d27_spec_that_never_starts_leaves_the_wave_not_run_not_spec_failed(tmp_path):
+    fake = _SpecSpawnFake(n_fail=10 ** 6)
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), max_account_waits=3), fake)
+    st = out["waves"]["w1"]
+    assert st["state"] == "NOT_RUN" and "SPEC_FAILED" not in str(st)
+    assert fake.of("acquire") == [] and fake.of("pool_runner") == []     # nothing was leased or sent
+
+
+def test_d27_a_real_spec_refusal_is_still_spec_failed(tmp_path):
+    fake = Fake()
+    fake.spec_ok = False
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    assert out["waves"]["w1"]["state"] == "FAILED" and "SPEC_FAILED" in str(out["waves"]["w1"])

@@ -321,6 +321,23 @@ def _check_acyclic(waves: List[Wave]) -> None:
         visit(n, [])
 
 
+# D27: a child that never got to run its first line because Windows could not start it (desktop heap / process count /
+# memory exhausted while many children start at once). Nothing of ours ran, so it is transient: never a verdict on the
+# wave. 0xC0000142 STATUS_DLL_INIT_FAILED, 0xC0000017 STATUS_NO_MEMORY, 0xC000012D STATUS_COMMITMENT_LIMIT.
+EXIT_SPAWN_FAILED = 125   # default_runner could not even create the process (OSError from Popen) after its retries
+SPAWN_INIT_FAILURE_RCS = frozenset({0xC0000142, 0xC0000017, 0xC000012D})
+SPAWN_RETRIES = 3         # default_runner re-spawns a command that died in loader init, 2 s, 4 s, 8 s apart
+SPAWN_BACKOFF_S = 2.0
+SPAWN_GAP_S = 0.15        # minimum spacing between two process creations in this runner (caps a spawn burst)
+SPAWN_INIT_MAX_RUN_S = 10.0   # a command that ran longer than this did run: its exit code is its own
+_SPAWN_LOCK = threading.Lock()
+
+
+def is_spawn_failure(rc: int) -> bool:
+    """True for an exit code that means "the process could not be started", not "the command failed"."""
+    return rc == EXIT_SPAWN_FAILED or (rc & 0xFFFFFFFF) in SPAWN_INIT_FAILURE_RCS
+
+
 EXIT_PRODUCER_TIMEOUT = 124   # default_runner killed a command that outlived its ``timeout_s`` (plan producer_timeout_s)
 
 
@@ -345,25 +362,41 @@ def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, st
     err = open(err_path, "wb") if err_path else subprocess.DEVNULL
     timed_out = False
     try:
-        p = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=err)
-        if on_start is not None:
+        for attempt in range(SPAWN_RETRIES + 1):
+            timed_out = False
+            t_run = time.monotonic()
             try:
-                on_start(p.pid)
-            except Exception:   # a journal problem must not orphan the process we just started
-                pass
-        try:
-            stdout, _ = p.communicate((stdin_text or "").encode("utf-8"), timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_tree(p.pid)
-            p.kill()
+                with _SPAWN_LOCK:   # one process creation at a time, spaced: a burst of spawns exhausts desktop heap
+                    p = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=err)
+                    time.sleep(SPAWN_GAP_S)
+            except OSError:   # could not create the process at all (resources): nothing ran
+                if attempt < SPAWN_RETRIES:
+                    time.sleep(SPAWN_BACKOFF_S * (2 ** attempt))
+                    continue
+                return EXIT_SPAWN_FAILED, ""
+            if on_start is not None:
+                try:
+                    on_start(p.pid)
+                except Exception:   # a journal problem must not orphan the process we just started
+                    pass
             try:
-                stdout, _ = p.communicate(timeout=30)
-            except Exception:   # noqa: BLE001 - a pipe held open by a grandchild must not hang the runner either
-                stdout = b""
-            if err_path:
-                err.write(b"\n[lane_runner] killed by producer_timeout_s after %d s\n" % int(timeout_s or 0))
+                stdout, _ = p.communicate((stdin_text or "").encode("utf-8"), timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_tree(p.pid)
+                p.kill()
+                try:
+                    stdout, _ = p.communicate(timeout=30)
+                except Exception:   # noqa: BLE001 - a pipe held open by a grandchild must not hang the runner either
+                    stdout = b""
+                if err_path:
+                    err.write(b"\n[lane_runner] killed by producer_timeout_s after %d s\n" % int(timeout_s or 0))
+            if (not timed_out and is_spawn_failure(p.returncode) and attempt < SPAWN_RETRIES
+                    and time.monotonic() - t_run < SPAWN_INIT_MAX_RUN_S and not stdout):
+                time.sleep(SPAWN_BACKOFF_S * (2 ** attempt))   # loader init failed before main(): safe to run again
+                continue
+            break
     finally:
         if err_path:
             err.close()
@@ -1392,6 +1425,7 @@ class LaneRunner:
 
         spec_paths: List[Path] = []   # the last spec run is the one prepared
         rc, spec_out, children, why = spec(w.ids, "")
+        spawn_hit = is_spawn_failure(rc)
         if (rc != 0 or not spec_out.get("ok") or not children) and p["spec_prune"]:
             # THROUGHPUT_WP1 item 5b: one shot's refusal (e.g. KF_LEAD_FACE_WEAK: S402: ...) failed the whole wave with
             # 0 children. Still before any journal entry or lease: run the spec once more without the named ids. The
@@ -1400,6 +1434,7 @@ class LaneRunner:
             keep = [i for i in w.ids if i not in named]
             if named and keep:
                 rc2, spec_out, children, why2 = spec(keep, "-p")
+                spawn_hit = spawn_hit or is_spawn_failure(rc2)
                 if rc2 != 0 or not spec_out.get("ok") or not children:
                     why = f"{why} | {why2}"[:420]
                 else:
@@ -1407,6 +1442,17 @@ class LaneRunner:
                     w.detail.update(spec_dropped=[i for i in w.ids if i in named], spec_dropped_reason=why)
                     self._timing("lane_spec_prune", self.clock(), self.clock(), "PRUNED", wave_id=w.wave_id,
                                  account=acct, kind=w.kind, dropped=sorted(named), n=len(keep))
+        if spawn_hit and (rc != 0 or not spec_out.get("ok") or not children):
+            # D27: the spec process could not even start (0xC0000142 / no memory): that says nothing about the wave. No
+            # lease and no journal entry exist yet, so the wave goes back, its attempt is not spent, and the worker waits
+            # a little (bounded by max_account_waits) instead of marking the still SPEC_FAILED.
+            w.attempts -= 1
+            n = int(w.detail.get("spawn_retries", 0)) + 1
+            w.detail["spawn_retries"] = n
+            self._requeue(w)
+            self._timing("lane_spec_spawn_retry", self.clock(), self.clock(), "TRANSIENT", wave_id=w.wave_id,
+                         account=acct, kind=w.kind, n=n)
+            return f"wait:{min(60, 5 * n)}"
         if rc != 0 or not spec_out.get("ok") or not children:
             self._finish(w, "FAILED", reason=why)
             return "done"
