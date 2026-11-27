@@ -2170,7 +2170,7 @@ def cmd_take_verdict(args) -> int:
                     float(args.kept_end if args.kept_end is not None else float("nan")))
         rec = _take_verdict.record(pdir, manifest, clips, reports, args.shot or "", args.verdict or "",
                                    args.reviewer or "", own, kept, self_review=bool(args.self_review))
-    except ValueError as exc:
+    except (ValueError, TypeError, OverflowError) as exc:
         print(json.dumps({"success": False, "error": "TAKE_VERDICT_INVALID", "message": str(exc)}, ensure_ascii=False))
         return 2
     print(json.dumps({"success": True, "shot": args.shot, "verdict": rec["verdict"],
@@ -2309,7 +2309,7 @@ def _assemble(args) -> int:
                            "record`; FAIL is retaken, not assembled. Nothing was assembled.",
             }, indent=2, ensure_ascii=False))
             return 1
-        qc_reports = _take_verdict.capped_reports(qc_reports, _take_verdict.kept_flagged(pdir, statuses))
+        qc_reports = _take_verdict.capped_reports(qc_reports, _take_verdict.kept_flagged(statuses))
 
     shot_ids = [str(s["shot_id"]) for s in manifest.get("shots", [])]
     missing_shots = [sid for sid in shot_ids if sid not in clip_map]

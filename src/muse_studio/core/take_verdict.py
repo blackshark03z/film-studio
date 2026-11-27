@@ -38,6 +38,7 @@ RESULTS = ("ok", "flag", "fail")
 SPAN_TOL_S = _tr.SPAN_TOL_S
 OK_STATUSES = ("PASS", "FLAGGED_KEPT")
 FLICKER_LIMIT = 60.0   # the engine's Gate 2/3 rule: max_luma_jump > 60 is a flicker / jump cut
+SOURCES = ("film_qc_engine", "film_qc_engine.motion", "faster_whisper", "take_drift", "reviewer")   # local only
 _RANK = {"ok": 0, "flag": 1, "fail": 2, "PASS": 0, "FLAGGED": 1, "FAIL": 2}
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 
@@ -53,9 +54,12 @@ def _map(value: Any) -> Mapping[str, Any]:
 
 
 def _num(value: Any) -> Optional[float]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:   # a JSON integer too large for a float
+        return None
 
 
 def verdict_path(project: Path, shot: str) -> Path:
@@ -98,10 +102,9 @@ def evidence_from_qc(record: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]
     motion = _map(metrics.get("motion"))
     if motion:
         jump = _num(motion.get("max_luma_jump"))
-        spike = _num(motion.get("hand_spike_time_s"))
         flick = bool(motion.get("has_flicker"))
-        s, e = (spike, spike) if (flick and spike is not None) else (lo, hi)
-        add(s, e, "flicker", {"max_luma_jump": jump, "limit": FLICKER_LIMIT, "has_flicker": flick},
+        # the engine records no time for a luminance jump (hand_spike_time_s is a different event): the cut span
+        add(lo, hi, "flicker", {"max_luma_jump": jump, "limit": FLICKER_LIMIT, "has_flicker": flick},
             "film_qc_engine.motion", "fail" if flick else "ok")
     dialogue = _map(metrics.get("dialogue_qc"))
     if dialogue:
@@ -117,7 +120,8 @@ def evidence_from_qc(record: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]
     if isinstance(drift, Mapping):
         status = str(drift.get("status") or "")
         why = str(drift.get("unchecked") or "")
-        spans = [x for x in drift.get("spans") or [] if isinstance(x, Mapping)]
+        raw_spans = drift.get("spans")
+        spans = [x for x in raw_spans if isinstance(x, Mapping)] if isinstance(raw_spans, list) else []
         for sp in spans:
             f, t = _num(sp.get("from_s")), _num(sp.get("to_s"))
             if f is None or t is None:
@@ -159,10 +163,18 @@ def _item_problem(item: Any) -> str:
     s, e = _num(item.get("start_s")), _num(item.get("end_s"))
     if s is None or e is None or s < 0 or e < s:
         return "an evidence item needs a timecode: 0 <= start_s <= end_s"
-    if not str(item.get("check") or "").strip() or not str(item.get("source") or "").strip():
-        return "an evidence item needs a check name and a source"
-    if item.get("value") in (None, "", [], {}):
+    check, source = item.get("check"), item.get("source")
+    if not isinstance(check, str) or not check.strip():
+        return "an evidence item needs a check name"
+    if source not in SOURCES:
+        return f"an evidence item source must be local QC or the reviewer: {', '.join(SOURCES)}"
+    value = item.get("value")
+    if value in (None, "", [], {}):
         return "an evidence item needs a measured value"
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError):
+        return "an evidence item value must be finite JSON"
     if item.get("result") not in RESULTS:
         return f"an evidence item result must be one of {'/'.join(RESULTS)}"
     return ""
@@ -254,6 +266,9 @@ def check(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
         else:
             status, why = _judge(rec, facts, (reports or {}).get(sid))
         out[sid] = {"take_id": facts["take_id"], "verdict_file": str(path), "status": status, "why": why}
+        if status == "FLAGGED_KEPT":   # carried in the status so the master cap never rereads the file
+            span = _span(rec.get("kept_span"))
+            out[sid]["kept_span"] = list(span) if span else None
     return out
 
 
@@ -261,14 +276,13 @@ def blocking(statuses: Mapping[str, Mapping[str, Any]]) -> List[str]:
     return [sid for sid, row in statuses.items() if row.get("status") not in OK_STATUSES]
 
 
-def kept_flagged(project: Path, statuses: Mapping[str, Mapping[str, Any]]) -> Dict[str, Tuple[float, float]]:
-    """Shot -> recorded kept span of every FLAGGED_KEPT take."""
+def kept_flagged(statuses: Mapping[str, Mapping[str, Any]]) -> Dict[str, Tuple[float, float]]:
+    """Shot -> recorded kept span of every FLAGGED_KEPT take, from the statuses that were just checked."""
     out: Dict[str, Tuple[float, float]] = {}
     for sid, row in statuses.items():
-        if row.get("status") == "FLAGGED_KEPT":
-            span = _span(_map(_read(verdict_path(project, sid))).get("kept_span"))
-            if span:
-                out[sid] = span
+        span = row.get("kept_span")
+        if row.get("status") == "FLAGGED_KEPT" and isinstance(span, list) and len(span) == 2:
+            out[sid] = (float(span[0]), float(span[1]))
     return out
 
 

@@ -163,7 +163,7 @@ def test_flagged_take_is_capped_to_its_kept_span_for_the_master(tmp_path):
                                                      "S2": _qc()})
     _rec(proj, clips, reports, verdict="FLAGGED", kept_span=(0.0, 4.0))
     statuses = TV.check(proj, MANIFEST, clips, reports)
-    out = TV.capped_reports(reports, TV.kept_flagged(proj, statuses))
+    out = TV.capped_reports(reports, TV.kept_flagged(statuses))
     assert out["S1"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
     assert "drift_cap_s" not in out["S2"]["metrics"]["trim_window"] and "drift_cap_s" not in reports["S1"]["metrics"]["trim_window"]
 
@@ -197,6 +197,37 @@ def test_a_hand_edited_verdict_cannot_soften_what_the_qc_measured(tmp_path):
     assert st["status"] == "INVALID" and "failing" in st["why"]
     path.write_text(json.dumps({**data, "verdict": "FLAGGED", "kept_span": {"start_s": 0.0, "end_s": 4.0}}), encoding="utf-8")
     assert _status(proj, clips, reports) == "INVALID"
+
+
+def test_odd_evidence_and_odd_qc_records_hold_or_refuse_without_crashing(tmp_path):
+    proj, clips, reports = _world(tmp_path)
+    _rec(proj, clips, reports)
+    path = TV.verdict_path(proj, "S1")
+    good = json.loads(path.read_text(encoding="utf-8"))
+    ev0 = good["evidence"][0]
+    for bad in ({**ev0, "check": True}, {**ev0, "source": ["Gemini"]}, {**ev0, "source": "gemini"},
+                {**ev0, "value": float("nan")}, {**ev0, "start_s": 10 ** 400}):
+        path.write_text(json.dumps({**good, "evidence": [bad]}), encoding="utf-8")
+        assert _status(proj, clips, reports) == "INVALID", bad
+    weird = _qc(take_drift={"status": "PASS", "spans": 1})
+    assert TV.measured_result(TV.evidence_from_qc(weird)) == "ok"
+    assert [x["check"] for x in TV.evidence_from_qc(_qc(motion={"has_flicker": True, "hand_spike_time_s": 6.0}))
+            if x["check"] == "flicker"] == ["flicker"]
+
+
+def test_flicker_is_timecoded_with_the_cut_span_not_an_unrelated_spike():
+    item = [x for x in TV.evidence_from_qc(_qc(motion={"has_flicker": True, "max_luma_jump": 80.0,
+                                                       "hand_spike_time_s": 6.0})) if x["check"] == "flicker"][0]
+    assert (item["start_s"], item["end_s"], item["result"]) == (0.0, 4.0, "fail")
+
+
+def test_the_flagged_cap_survives_the_verdict_file_going_unreadable_after_the_check(tmp_path):
+    proj, clips, reports = _world(tmp_path, reports={"S1": _qc(take_drift={"status": "PASS", "unchecked": "lost"}),
+                                                     "S2": _qc()})
+    _rec(proj, clips, reports, verdict="FLAGGED", kept_span=(0.0, 4.0))
+    statuses = TV.check(proj, MANIFEST, clips, reports)
+    TV.verdict_path(proj, "S1").write_text("{trunc", encoding="utf-8")
+    assert TV.kept_flagged(statuses) == {"S1": (0.0, 4.0)}
 
 
 def test_unreadable_clip_is_invalid_not_a_crash(tmp_path, monkeypatch):
