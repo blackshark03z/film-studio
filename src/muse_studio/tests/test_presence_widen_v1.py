@@ -96,6 +96,12 @@ def test_staged_reverse_cutaway_and_moving_beats_are_left(kw):
     assert _widened(rep) == []
 
 
+def test_no_adjust_keeps_the_framing():
+    cfg = DirectorPassConfig(adjust_framing=False)
+    rep = run_director_pass(_scene(), _bible(presence_widen_v1=True), cfg)
+    assert _widened(rep) == [] and _beat_out(rep, "B2")["framing"] == "Medium Close-up"
+
+
 def test_a_frozen_beat_is_left():
     cfg = DirectorPassConfig(frozen_beat_ids=frozenset({"B2"}))
     rep = run_director_pass(_scene(), _bible(presence_widen_v1=True), cfg)

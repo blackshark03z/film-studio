@@ -1045,7 +1045,7 @@ def run_director_pass(
         _keep_climax_whole(source, kept, {v["index"] for v in turns.values()}, cfg, adjusted)
 
     out = _merge(source, kept, cfg)
-    if presence_widen_enabled(bible):   # presence_widen_v1 (needs blocking_v1); off = nothing runs
+    if cfg.adjust_framing and presence_widen_enabled(bible):   # presence_widen_v1 (needs blocking_v1); --no-adjust keeps framing
         adjusted += _widen_hidden(out, bible, cfg, rejected, {v["beat_id"] for v in (turns or {}).values()})
     added = [{
         "beat_id": f.beat["beat_id"], "class": f.cls, "anchor_beat_id": f.anchor_beat_id,
