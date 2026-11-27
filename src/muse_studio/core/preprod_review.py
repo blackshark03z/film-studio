@@ -4,7 +4,9 @@ Three lenses per chapter -- continuity, story flow, generability -- over the com
 
 * Deterministic code checks run first (free, instant). They are the HARD gate for what a rule can decide.
 * LLM lenses (Claude Code subagents, one per lens per chapter, in parallel) catch what a rule cannot. They answer with
-  findings plus an optional whitelisted patch to one beat. Story flow is report-only.
+  findings plus an optional whitelisted patch to one beat. Story flow is report-only unless world_rules.review_s1_v1
+  is on: then it may patch too, and any lens finding of a ship-blocking class is HARD until an applied patch or a lead
+  waiver with a reason (preprod/review/waivers.json) closes it.
 * One fix round: patches are applied to ``beats.json``, the project is recompiled, re-rated and RED shots are restaged.
   A HARD code check that still fails, or a HARD lens finding that got no applied patch, stays OPEN and blocks keyframes
   (exit 6).
@@ -28,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from . import preprod as P
+    from . import addressee as _addr
     from .film_ledger_lock import film_ledger_lock
     from .preprod_axis import beat_axis_findings
     from . import kf_staging
@@ -36,6 +39,7 @@ try:
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
+    from core import addressee as _addr
     from core.film_ledger_lock import film_ledger_lock
     from core.preprod_axis import beat_axis_findings
     from core import kf_staging
@@ -45,7 +49,17 @@ except ImportError:  # pragma: no cover - legacy flat import path
 
 LENSES = ("continuity", "story_flow", "generability")
 PATCH_FIELDS = ("opening_state", "action_summary", "framing", "gaze", "camera_angle", "subtext", "characters_present")
-PATCHING_LENSES = ("continuity", "generability")  # story_flow is report-only
+PATCHING_LENSES = ("continuity", "generability")  # story_flow is report-only unless S1_FLAG is on
+# world_rules.review_s1_v1 (default OFF, only JSON true): see the module docstring
+S1_FLAG = "review_s1_v1"
+WAIVERS_FILE = "waivers.json"  # preprod/review/: {"waivers": [{"key": <finding key>, "reason": "why it ships"}]}
+# one class word is enough: time of day, opening state, arrival / exit, prop custody / state, unestablished element
+_S1_WORD = re.compile(r"(?:TIME|DAY|NIGHT|DAYTIME|NIGHTTIME|DAYLIGHT|OPENING|ARRIV\w*|APPEAR\w*|DISAPPEAR\w*|VANISH\w*|"
+                      r"EXIT\w*|CUSTODY|PROPS?|LOCK|LOCKED|UNESTABLISH\w*|UNPLANT\w*)")
+_CLASH_NOTE = ("patch refused: another finding or a restage set the same beat field to something else. Edit the beat "
+               "and waive this finding, or re-answer the lens")
+_LOST_NOTE = ("the beat no longer carries the patch an earlier review applied (edited or restaged since). Edit the "
+              "beat back or waive this finding, or re-answer the lens")
 SEVERITIES = ("HARD", "WARN", "OK")
 MAX_CAST_IN_FRAME = 3
 EXIT_REVIEW_OPEN = 6
@@ -76,12 +90,121 @@ def keyframes_block(project_dir: Path) -> str:
         if not rep.get("keyframes_blocked"):
             return ""
         n = (rep.get("summary") or {}).get("hard_open")
+        if rep.get("lens_pending") and not n:
+            return f"{REPORT_FILE}: lens review pending (beats or bible changed since the lens answers were asked)"
     except (OSError, ValueError, AttributeError) as exc:
         return f"{REPORT_FILE} cannot be read ({type(exc).__name__})"
     return f"{REPORT_FILE} has {'unresolved' if n is None else n} open HARD finding(s)"
 
 
-def _open_lens_findings(project_dir: Path) -> List[Dict[str, Any]]:
+def s1_enabled(bible: Any) -> bool:
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    return isinstance(rules, dict) and rules.get(S1_FLAG) is True
+
+
+def is_s1_class(name: str) -> bool:
+    """True when a lens finding class names a ship-blocking defect (the lenses coin their own class names)."""
+    words = re.findall(r"[A-Z0-9]+", str(name).upper())
+    if any(_S1_WORD.fullmatch(w) for w in words) or "_MUST_SHOW_" in f"_{'_'.join(words)}_":
+        return True
+    return "STATE" in words and any(w.startswith(("MISMATCH", "JUMP")) for w in words)
+
+
+def _lens_key(row: Dict[str, Any]) -> str:
+    """What a waiver names: this lens, beat, class and wording. A re-worded finding needs a new waiver."""
+    raw = json.dumps([row.get("source"), row.get("beat_id"), row.get("class"), row.get("finding")], ensure_ascii=False)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_waivers(project_dir: Path) -> Tuple[Dict[str, str], str]:
+    """({finding key: reason}, problem). A waiver without a reason waives nothing; nor does an unreadable file."""
+    path = review_dir(project_dir) / WAIVERS_FILE
+    if not path.is_file():
+        return {}, ""
+    try:
+        rows = list(json.loads(path.read_text(encoding="utf-8-sig"))["waivers"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {}, f"{WAIVERS_FILE} cannot be read ({type(exc).__name__}): nothing is waived"
+    usable = [w for w in rows if isinstance(w, dict) and w.get("key") and isinstance(w.get("reason"), str)
+              and w["reason"].strip()]
+    bad = len(rows) - len(usable)
+    problem = f"{bad} waiver(s) without a key or a reason waive nothing" if bad else ""
+    return {str(w["key"]): w["reason"].strip() for w in usable}, problem
+
+
+def _s1_judge(row: Dict[str, Any], waivers: Dict[str, str]) -> bool:
+    """Make a lens row of an S1 class HARD and apply the lead's waiver. True when it is waived."""
+    if not is_s1_class(row["class"]):
+        return False
+    row["key"] = _lens_key(row)
+    if row["severity"] != "HARD":
+        row.update(severity="HARD", lens_severity=row["severity"])
+        if row.get("status") == "noted":
+            row["status"] = "open"
+    reason = waivers.get(row["key"])
+    if reason and row.get("status", "open") != "fixed":
+        row.update(status="waived", waiver_reason=reason)
+        return True
+    return False
+
+
+def _lens_row(lens: str, f: Dict[str, Any]) -> Dict[str, Any]:
+    row = _finding(str(f["class"]).strip().upper(), f["severity"], f["beat_id"], str(f["finding"]).strip(), lens=lens)
+    row.update(patch=f.get("patch"), status="open")
+    return row
+
+
+def _lens_rows_unapplied(answers: List[Dict[str, Any]], beats: List[Dict[str, Any]], applied: set,
+                         waivers: Dict[str, str]) -> List[Dict[str, Any]]:
+    """S1 rows for a run that writes no beat (code-only, or an early stop): a patch counts only once it was applied,
+    or when the beat already carries it."""
+    by_id = {b["beat_id"]: b for b in beats}
+    out: List[Dict[str, Any]] = []
+    for ans in answers:
+        for f in ans.get("findings") or []:
+            row = _lens_row(ans["lens"], f)
+            if f.get("patch"):
+                key = _patch_key(ans["lens"], f)
+                if key in applied and _lost_patch(row, by_id[f["beat_id"]]):
+                    row["note"] = _LOST_NOTE
+                elif key in applied:
+                    row.update(status="fixed", no_change=True,
+                               note="patch applied by an earlier review; edits since kept")
+                elif _patch_in_beat(row, by_id[f["beat_id"]]):
+                    row.update(status="fixed", no_change=True, note="the beat already carries this patch")
+                else:
+                    row["note"] = (_CLASH_NOTE if "refused:" + key in applied
+                                   else "patch not applied yet: run the full review")
+            if not _s1_judge(row, waivers) and row["severity"] == "WARN" and row["status"] == "open":
+                row["status"] = "noted"
+            out.append(row)
+    return out
+
+
+def _merge_lens_rows(first: List[Dict[str, Any]], more: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen = {_lens_key(r) for r in first}
+    return first + [r for r in more if _lens_key(r) not in seen]
+
+
+def _s1_rows_on_disk(project_dir: Path, beats: List[Dict[str, Any]], bible: Dict[str, Any],
+                     waivers: Dict[str, str]) -> List[Dict[str, Any]]:
+    """The lens answers on disk, judged without writing anything. A rejected answer is one open HARD row."""
+    if not (review_dir(project_dir) / "review_state.json").is_file():
+        return []
+    try:
+        val = validate_review_answers(project_dir, beats, bible)
+        rejected = sorted(val["rejected"])
+        rows = _lens_rows_unapplied(val["ok"], beats, _load_applied(project_dir), waivers)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        rejected, rows = [f"review_state.json ({type(exc).__name__})"], []
+    if rejected:
+        bad = _finding("LENS_ANSWER_UNREADABLE", "HARD", None,
+                       f"lens answers cannot be judged: {', '.join(rejected[:6])}", lens="report")
+        rows.append({**bad, "status": "open"})
+    return rows
+
+
+def _open_lens_findings(project_dir: Path, waivers: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """HARD lens findings the last report left open. A code-only run reads no lens answers, so it cannot close them.
     A report that exists but cannot be read counts as one open finding: what it held is unknown."""
     path = Path(project_dir) / REPORT_FILE
@@ -89,9 +212,17 @@ def _open_lens_findings(project_dir: Path) -> List[Dict[str, Any]]:
         return []
     try:
         rows = json.loads(path.read_text(encoding="utf-8")).get("findings") or []
-        return [{**f, "note": "from the last full review; only a full review can close it"}
-                for f in hard_open(rows) if f.get("source") != "code"]
-    except (OSError, ValueError, AttributeError, TypeError):
+        if waivers is not None:   # S1_FLAG on
+            rows = [dict(f) for f in rows]
+            for f in rows:
+                if f.get("source") in LENSES and f.get("status") != "fixed" and is_s1_class(f.get("class")):
+                    f.pop("waiver_reason", None)
+                    f["status"] = "open"
+                    _s1_judge(f, waivers)
+        keep = [f for f in rows if f.get("source") != "code" and f.get("severity") == "HARD"
+                and f.get("status") in (("open", "waived") if waivers is not None else ("open",))]
+        return [{**f, "note": "from the last full review; only a full review can close it"} for f in keep]
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
         unknown = _finding("PRIOR_REVIEW_UNREADABLE", "HARD", None,
                            f"the last {REPORT_FILE} could not be read, so its open lens findings are unknown; "
                            "only a full review can close this", lens="report")
@@ -183,7 +314,7 @@ def _is_intercut(b: Dict[str, Any]) -> bool:
 
 
 def _presence_hidden_findings(bible: Dict[str, Any], manifest: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """blocking_v1 presence advice (WARN only).
+    """blocking_v1 presence findings (WARN; PRESENCE_CUT_HIDDEN is HARD with presence_edge_v1 on).
 
     * ``PRESENCE_HIDDEN`` (presence_edge_v1 off): a medium single whose same-depth-band (or nearer) neighbour is staged
       off-frame makes the model draw an empty mark ("people pop in and out").
@@ -221,7 +352,7 @@ def _presence_hidden_findings(bible: Dict[str, Any], manifest: Optional[Dict[str
                            and o in (shots[k]["blocking"].get("in_frame") or [])})
         if together:
             out.append(_finding(
-                "PRESENCE_CUT_HIDDEN", "WARN", s.get("beat_id"),
+                "PRESENCE_CUT_HIDDEN", "HARD" if edge_on else "WARN", s.get("beat_id"),
                 f"{', '.join(together)} is off-frame here but stands in frame with {in_frame[0]} in a shot within 2 cuts: "
                 "the cut makes the partner pop in and out. Restage as a two-shot, or give this shot an edge presence "
                 "(mark the neighbour on the subject's depth band)", s.get("shot_id")))
@@ -263,7 +394,8 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
         if b.get("dialogue") and spk and not spk_id:
             out.append(_finding("SPEAKER_UNKNOWN", "HARD", bid, f"speaker '{spk}' matches no bible character"))
         if b.get("dialogue") and len(present) >= 2 and not b.get("addressee")                 and not b.get("contract"):
-            out.append(_finding("ADDRESSEE_MISSING", "WARN", bid, "dialogue beat with 2+ present and no addressee"))
+            out.append(_finding("ADDRESSEE_MISSING", "HARD" if _addr.enabled(bible) else "WARN", bid,
+                                "dialogue beat with 2+ present and no addressee"))
         if len(present) > MAX_CAST_IN_FRAME and "wide" not in str(b.get("framing", "")).lower():
             out.append(_finding("CAST_OVER_FRAME", "WARN", bid,
                                 f"{len(present)} characters in a non-wide frame ({b.get('framing')})"))
@@ -595,6 +727,14 @@ def hard_open(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 # ------------------------------------------------------------------------------------------------ tasks
+_STORY_FLOW_REPORT_ONLY = "REPORT ONLY - set patch to null on every finding."
+_STORY_FLOW_PATCHES = ("Propose a patch (opening_state, action_summary, framing, characters_present, ...) whenever an "
+                       "edit of that one beat fixes the finding without changing the story. Never dialogue or narration.")
+_S1_RULE = """\
+- Blocking classes: a finding about time of day, opening state vs action, an unexplained arrival / appearance / exit, a
+  missed must_show, prop custody / state / a locked thing, or an unestablished / unplanted element blocks the film even
+  as WARN until a patch fixes it. Name its class with those words and give the patch whenever a beat edit fixes it.
+"""
 _LENS_FOCUS = {
     "continuity": (
         "Check CONTINUITY across the beats: who is on screen vs who speaks or is addressed; props in the right "
@@ -604,7 +744,7 @@ _LENS_FOCUS = {
     "story_flow": (
         "Check STORY FLOW: does each beat follow from the previous one; is the order of events the source's order; "
         "any beat that repeats another or adds nothing; any jump the audience cannot follow; does the chapter "
-        "open and close on something. REPORT ONLY - set patch to null on every finding."),
+        "open and close on something. " + _STORY_FLOW_REPORT_ONLY),
     "generability": (
         "Check GENERABILITY for an image-to-video model with 5-10 s shots: more than 3 characters in frame; fast or "
         "multi-step motion; hands on small props in close-up; two people touching; text or numbers on screen; "
@@ -628,6 +768,20 @@ Rules:
 """
 
 
+def _must_show_lines(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[str]:
+    """D32: the chapter's own must_show items, each with where it is covered film-wide; items of other chapters are
+    listed apart so the lens does not call them missing from this view."""
+    mine: List[str] = []
+    other: List[str] = []
+    for c in _must_show_cover(beats, bible):
+        (other if c["chapter_id"] not in (None, ch_id) else mine).append(f"{c['what']} [{_cover_note(c)}]")
+    lines = ["must_show (coverage is judged film-wide; report only an item marked NOT covered): " + " | ".join(mine)]
+    if other:
+        lines.append("must_show of other chapters (checked in their own view, never missing from this one): "
+                     + " | ".join(other))
+    return lines
+
+
 def _chapter_view(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Dict[str, Any],
                   code_found: List[Dict[str, Any]]) -> str:
     chars = {c["id"]: c for c in bible.get("characters") or []}
@@ -639,7 +793,7 @@ def _chapter_view(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any]
              "Characters: " + "; ".join(f"{c['id']} = {c.get('name')}" for c in chars.values()),
              "Locations: " + "; ".join(f"{l['id']} = {l.get('name')}" for l in bible.get("locations") or []),
              "Props: " + "; ".join(f"{p['id']} ({p.get('name')})" for p in bible.get("props_ledger") or []),
-             "must_show: " + " | ".join((m.get("what", "") if isinstance(m, dict) else str(m)) for m in bible.get("must_show") or []), "", "## Beats", ""]
+             *_must_show_lines(ch_id, beats, bible), "", "## Beats", ""]
     for b in beats:
         if b.get("chapter_id") != ch_id:
             continue
@@ -659,6 +813,70 @@ def _chapter_view(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any]
     return "\n".join(lines) + "\n"
 
 
+STALE_DIR = "stale"   # preprod/answers/stale/: lens answers set aside because the beats or the bible moved on
+
+
+def _digest(blob: Any) -> str:
+    return hashlib.sha1(json.dumps(blob, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def _chapter_keys(beats: List[Dict[str, Any]]) -> Dict[str, str]:
+    """D30: a hash per chapter of the beats a lens view and its answers were computed from."""
+    rows: Dict[str, List[Dict[str, Any]]] = {}
+    for b in beats:
+        rows.setdefault(str(b.get("chapter_id")), []).append(b)
+    return {ch: _digest(r) for ch, r in rows.items()}
+
+
+def _bible_key(bible: Dict[str, Any]) -> str:
+    """Only what a chapter view shows (plus the look and set facts the lenses judge against); a keyframe run that
+    rewrites turnaround image paths in the bible must not invalidate every answer."""
+    def pick(rows: Any, keys: Sequence[str]) -> List[Dict[str, Any]]:
+        return [{k: r.get(k) for k in keys} for r in rows or [] if isinstance(r, dict)]
+    return _digest({"characters": pick(bible.get("characters"), ("id", "name", "axis_gaze", "look_verbatim")),
+                    "locations": pick(bible.get("locations"), ("id", "name", "look_verbatim", "set_facts")),
+                    "props_ledger": bible.get("props_ledger") or [], "must_show": bible.get("must_show") or []})
+
+
+def _stale_chapters(state: Any, beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[str]:
+    """Chapters whose beats (or the bible) differ from what the cached view and answers were computed from.
+    A state written before D30 carries no hashes: nothing proves it stale, so it is left alone (re-run
+    `preprod review --prepare` and move its answers aside once to adopt hashes)."""
+    old = state.get("chapter_hashes") if isinstance(state, dict) else None
+    if not isinstance(old, dict):
+        return []
+    now = _chapter_keys(beats)
+    moved = state.get("bible_hash") != _bible_key(bible)
+    return [ch for ch in now if moved or old.get(ch) != now[ch]] + [ch for ch in old if ch not in now]
+
+
+def _set_aside_answers(project_dir: Path, chapters: Sequence[str], tag: str) -> List[str]:
+    adir = P.preprod_dir(project_dir) / "answers"
+    moved: List[str] = []
+    for ch in chapters:
+        for lens in LENSES:
+            src = adir / f"review_{lens}_{ch}.json"
+            if src.is_file():
+                (adir / STALE_DIR).mkdir(parents=True, exist_ok=True)
+                src.replace(adir / STALE_DIR / f"{src.stem}.{tag}.json")
+                moved.append(src.name)
+    return moved
+
+
+def _refresh_state_hashes(project_dir: Path, bible: Dict[str, Any]) -> None:
+    """The gate's own writes (applied patches, auto-fixes, restage) are what its answers asked for: re-key the state
+    to them, so only an edit made outside the gate makes the cached answers stale."""
+    path = review_dir(project_dir) / "review_state.json"
+    try:
+        state = P._read_json(path)
+        if isinstance(state, dict) and isinstance(state.get("chapter_hashes"), dict):
+            state["chapter_hashes"] = _chapter_keys(P._read_json(project_dir / "beats.json"))
+            state["bible_hash"] = _bible_key(bible)
+            P._write_json(path, state)
+    except (OSError, ValueError):
+        pass
+
+
 def review_prepare(project_dir: Path) -> Dict[str, Any]:
     """Write chapter views and lens tasks. Returns the plan (answer files per lens and chapter)."""
     project_dir = Path(project_dir).resolve()
@@ -666,10 +884,17 @@ def review_prepare(project_dir: Path) -> Dict[str, Any]:
     bible = P._read_json(project_dir / "story_bible.json")
     manifest = P._read_json(project_dir / "shots_manifest.json")
     found = code_checks(beats, bible, manifest, _unsure_segments(project_dir))
+    s1 = s1_enabled(bible)
     rdir = review_dir(project_dir)
     adir = P.preprod_dir(project_dir) / "answers"
     adir.mkdir(parents=True, exist_ok=True)
     rdir.mkdir(parents=True, exist_ok=True)
+    try:   # D30: answers asked about beats or a bible that have since changed are never replayed
+        old_state = P._read_json(rdir / "review_state.json") if (rdir / "review_state.json").is_file() else None
+    except (OSError, ValueError):
+        old_state = None
+    stale = _stale_chapters(old_state, beats, bible)
+    moved = _set_aside_answers(project_dir, stale, _digest(old_state.get("chapter_hashes"))[:8]) if stale else []
     chapters: List[str] = []
     for b in beats:
         if b.get("chapter_id") not in chapters:
@@ -681,27 +906,149 @@ def review_prepare(project_dir: Path) -> Dict[str, Any]:
         for lens in LENSES:
             ans = adir / f"review_{lens}_{ch}.json"
             task = rdir / f"review_{lens}_{ch}_task.md"
+            focus = _LENS_FOCUS[lens]
+            if s1:
+                focus = focus.replace(_STORY_FLOW_REPORT_ONLY, _STORY_FLOW_PATCHES)
             body = (
                 f"# Pre-production review: {lens} lens, chapter {ch}\n\n"
-                f"Read the chapter view: {view}\n\n{_LENS_FOCUS[lens]}\n\n"
+                f"Read the chapter view: {view}\n\n{focus}\n\n"
                 + _REVIEW_RULES.format(fields=", ".join(PATCH_FIELDS), framings=", ".join(P.FRAMINGS),
                                        lens=lens, ch=ch)
+                + (_S1_RULE if s1 else "")
                 + f"\nAnswer file (write only this): {ans}\n")
             task.write_text(body, encoding="utf-8")
             plan.append({"lens": lens, "chapter_id": ch, "task": str(task), "answer": str(ans),
                          "exists": ans.is_file()})
     state = {"schema_version": P.SCHEMA_VERSION, "prepared_epoch": time.time(), "chapters": chapters,
-             "lens_tasks": plan, "code_findings": len(found)}
+             "lens_tasks": plan, "code_findings": len(found),
+             "chapter_hashes": _chapter_keys(beats), "bible_hash": _bible_key(bible)}
     P._write_json(rdir / "review_state.json", state)
-    return {"plan": plan, "chapters": chapters, "code_findings": found}
+    return {"plan": plan, "chapters": chapters, "code_findings": found, "stale": stale, "moved": moved}
 
 
 # ------------------------------------------------------------------------------------------------ answers
+def _must_show_cover(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """D32: where each must_show item is covered, counted film-wide (never per chapter view): every beat whose picture
+    text covers at least half of the item's words (the MUST_SHOW_UNSHOWN rule), best first, with the beat's chapter and
+    its source segment ids."""
+    have = [(b, {_stem(t) for t in _tokens(_beat_text(b))}) for b in beats]
+    out: List[Dict[str, Any]] = []
+    for item in bible.get("must_show") or []:
+        what = item.get("what", "") if isinstance(item, dict) else str(item)
+        toks = {_stem(t) for t in _tokens(what)}
+        covers: List[Tuple[str, Any, List[str], float]] = []
+        for b, h in have:
+            r = len(toks & h) / len(toks) if toks else 0.0
+            if r >= 0.5:
+                covers.append((str(b.get("beat_id")), b.get("chapter_id"), [str(s) for s in b.get("segment_ids") or []], r))
+        covers.sort(key=lambda c: -c[3])
+        out.append({"what": what, "toks": toks, "covers": covers,
+                    "chapter_id": item.get("chapter_id") if isinstance(item, dict) else None})
+    return out
+
+
+def _cover_note(c: Dict[str, Any]) -> str:
+    if not c["covers"]:
+        return "NOT covered by any beat"
+    bid, ch, segs, _ = c["covers"][0]
+    return f"covered by {bid} ({ch}, segments {', '.join(segs) or '-'})"
+
+
+def _covered_elsewhere(f: Dict[str, Any], chapter_of: Dict[str, Any], cover: List[Dict[str, Any]]) -> Optional[str]:
+    """D32: a lens finding that a must_show is missing from a beat of chapter X, when the item is covered by a beat of
+    another chapter (or belongs to another chapter): the lens saw one chapter view, the coverage is film-wide. Returns
+    the reason, or None when the finding stands."""
+    if not re.search(r"MUST[\W_]*SHOW", str(f.get("class")).upper()):
+        return None
+    ftoks = {_stem(t) for t in _tokens(str(f.get("finding")))}
+    best, item = 0.0, None
+    for c in cover:
+        r = len(c["toks"] & ftoks) / len(c["toks"]) if c["toks"] else 0.0
+        if r > best:
+            best, item = r, c
+    if item is None or best < 0.5 or not item["covers"]:
+        return None
+    mine = chapter_of.get(f.get("beat_id"))
+    elsewhere = [c for c in item["covers"] if c[1] != mine]
+    if item["chapter_id"] not in (None, mine) or len(elsewhere) == len(item["covers"]):
+        pick = (elsewhere or item["covers"])[0]
+        return f"must_show '{item['what'][:80]}' is {_cover_note({**item, 'covers': [pick]})} film-wide"
+    return None
+
+
+def _hard_on_beat(window: List[Dict[str, Any]], bible: Dict[str, Any], bid: str) -> List[Tuple[str, str]]:
+    return [(f["class"], str(f["finding"])) for f in code_checks(window, bible, None)
+            if f["severity"] == "HARD" and f.get("beat_id") == bid]
+
+
+_PATCH_REJECTED = "patch rejected"
+_FEEDBACK_MARK = "## Gate feedback: patches rejected (answer this file again)"
+
+
+def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any]], idx: Dict[str, int],
+                      work: Dict[str, Dict[str, Any]], bible: Dict[str, Any], applied: set, patching: Sequence[str],
+                      waivers: Optional[Dict[str, str]]) -> List[str]:
+    """D31: run the deterministic beat checks (axis, opening_state cast, location, staging ...) on the beat as the patch
+    would leave it, before the patch is ever applied. A patch that adds a HARD finding the beat did not have is
+    rejected; `work` carries the patches accepted so far, so two patches on one beat are judged together."""
+    out: List[str] = []
+    if lens not in patching:
+        return out
+    for i, f in enumerate(data.get("findings") or []):
+        if not f.get("patch"):
+            continue
+        if waivers is not None and _s1_judge(_lens_row(lens, f), waivers):
+            continue   # a waived finding's patch is never applied
+        if _patch_key(lens, f) in applied:
+            continue   # applied by an earlier review: the gate never writes it again
+        bid = f["beat_id"]
+        j = idx[bid]
+        cur = work.get(bid, beats[j])
+        values = {k: _patch_value(k, v) for k, v in f["patch"].items()}
+        if all(cur.get(k) == v for k, v in values.items()):
+            continue
+        lo = max(0, j - 1)
+        around = [work.get(beats[k]["beat_id"], beats[k]) for k in range(lo, min(len(beats), j + 2))]
+        new = {**cur, **values}
+        after = around[:j - lo] + [new] + around[j - lo + 1:]
+        known = set(_hard_on_beat(around, bible, bid))
+        added = [x for x in _hard_on_beat(after, bible, bid) if x not in known]
+        if added:
+            out.append(f"findings[{i}]: {_PATCH_REJECTED}: it would add HARD {added[0][0]} on {bid} "
+                       f"({added[0][1][:140]}). Give a patch that keeps the bible (axis_gaze, characters_present, "
+                       "location), or patch null")
+        else:
+            work[bid] = new
+    return out
+
+
+def _task_feedback(task: Any, lines: List[str]) -> None:
+    """D31: the rejection goes back to the model as lines at the end of the lens task; a clean answer removes them."""
+    if not task:
+        return
+    path = Path(task)
+    try:
+        text = path.read_text(encoding="utf-8")
+        head = text.split(_FEEDBACK_MARK)[0].rstrip("\n") + "\n"
+        new = head + (f"\n{_FEEDBACK_MARK}\n" + "\n".join(f"- {x}" for x in lines) + "\n" if lines else "")
+        if new != text:
+            path.write_text(new, encoding="utf-8")
+    except OSError:
+        pass
+
+
 def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bible: Dict[str, Any]
                             ) -> Dict[str, Any]:
     state = P._read_json(review_dir(project_dir) / "review_state.json")
     beat_ids = {b["beat_id"]: b.get("chapter_id") for b in beats}
     char_ids = {c["id"] for c in bible.get("characters") or []}
+    cover = _must_show_cover(beats, bible) if bible.get("must_show") else []   # D32
+    idx = {b["beat_id"]: i for i, b in enumerate(beats)}   # D31
+    work: Dict[str, Dict[str, Any]] = {}
+    s1 = s1_enabled(bible)
+    patching = LENSES if s1 else PATCHING_LENSES
+    waivers = _load_waivers(project_dir)[0] if s1 else None
+    applied = _load_applied(project_dir)
     missing: List[str] = []
     rejected: Dict[str, List[str]] = {}
     ok: List[Dict[str, Any]] = []
@@ -743,6 +1090,14 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
                             errs.append(f"{tag}: framing must be one of the listed framings")
                         elif k not in ("characters_present", "framing") and not (isinstance(v, str) and v.strip()):
                             errs.append(f"{tag}: patch {k} must be a non-empty string")
+        if not errs:
+            for f in data.get("findings") or []:   # D32: a must_show met in another chapter is not missing
+                why = _covered_elsewhere(f, beat_ids, cover) if cover else None
+                if why:
+                    f.update({"class": "COVERAGE_ELSEWHERE", "severity": "WARN", "patch": None,
+                              "finding": f"{why} (the lens saw one chapter): {str(f['finding']).strip()[:160]}"})
+            errs.extend(_patch_rejections(data, t["lens"], beats, idx, work, bible, applied, patching, waivers))
+        _task_feedback(t.get("task"), [e for e in errs if _PATCH_REJECTED in e])
         if errs:
             rejected[path.name] = errs[:6]
         else:
@@ -752,6 +1107,8 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
 
 APPLIED_FILE = "applied_patches.json"
 CHECKS_VERSION = "preprod-review/3"  # bump when the same input can be judged differently (3: OVERLAP_SPEAKER_UNSURE)
+# 4: films with review_s1_v1, addressee_v1 or presence_edge_v1 (their S1 classes are HARD); other films stay on 3
+CHECKS_VERSION_S1 = "preprod-review/4"
 
 
 def _patch_value(key: str, value: Any) -> Any:
@@ -775,48 +1132,139 @@ def _load_applied(project_dir: Path) -> set:
         return set()
 
 
-def _apply_patches(beats: List[Dict[str, Any]], answers: List[Dict[str, Any]],
-                   applied: Optional[set] = None) -> List[Dict[str, Any]]:
+def _s1_patch_clashes(beat: Dict[str, Any], lens: str, f: Dict[str, Any], applied: set,
+                      written: Dict[Tuple[str, str], Any]) -> bool:
+    """S1_FLAG: True when this patch would replace the value another finding of this run set (both would read fixed).
+    A refused patch is remembered in `applied` and never written later: only a beat that matches it, a waiver or a new
+    answer closes its finding. A patch an earlier review applied claims nothing: a later answer may move on from it."""
+    key = _patch_key(lens, f)
+    values = {(f["beat_id"], k): _patch_value(k, v) for k, v in f["patch"].items()}
+    if all(beat.get(k) == v for (_, k), v in values.items()):
+        written.update(values)
+        return False
+    if key in applied:
+        return False
+    if "refused:" + key not in applied and all(written.get(k, v) == v for k, v in values.items()):
+        written.update(values)
+        return False
+    applied.add("refused:" + key)
+    return True
+
+
+def _apply_patches(beats: List[Dict[str, Any]], answers: List[Dict[str, Any]], applied: Optional[set] = None,
+                   waivers: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """Apply whitelisted patches from patching lenses; return every lens finding with its status. D8: a patch is applied
     once. `applied` holds the keys of the patches an earlier review already applied: those are never written again (a
-    lead's later edit of the beat stays) and read as fixed; a patch the beat already matches is recorded as applied."""
+    lead's later edit of the beat stays) and read as fixed; a patch the beat already matches is recorded as applied.
+
+    `waivers` given = S1_FLAG on: every lens may patch, S1 classes are HARD and patch first, a waived finding's patch is
+    not applied, and a patch that clashes with another one stays open."""
+    s1 = waivers is not None
+    patching = LENSES if s1 else PATCHING_LENSES
+    written: Dict[Tuple[str, str], Any] = {}
     applied = set() if applied is None else applied
     by_id = {b["beat_id"]: b for b in beats}
     out: List[Dict[str, Any]] = []
-    for ans in answers:
-        lens = ans["lens"]
-        for f in ans.get("findings") or []:
-            row = _finding(str(f["class"]).strip().upper(), f["severity"], f["beat_id"], str(f["finding"]).strip(),
-                           lens=lens)
-            row["patch"] = f.get("patch")
+    todo = [(ans["lens"], f) for ans in answers for f in ans.get("findings") or []]
+    if s1:   # stable: a blocking finding gets its patch before an advisory one
+        todo.sort(key=lambda t: not is_s1_class(t[1]["class"]))
+    for lens, f in todo:
+        row = _lens_row(lens, f)
+        patch = f.get("patch")
+        if s1:
+            if _s1_judge(row, waivers):
+                out.append(row)
+                continue
+            if patch and _s1_patch_clashes(by_id[f["beat_id"]], lens, f, applied, written):
+                row["note"] = _CLASH_NOTE
+                if row["severity"] == "WARN":
+                    row["status"] = "noted"
+                out.append(row)
+                continue
+        if patch and lens in patching:
+            beat = by_id[f["beat_id"]]
+            changed = False
+            key = _patch_key(lens, f)
+            if key in applied:
+                if s1 and _lost_patch(row, beat):
+                    row["note"] = _LOST_NOTE   # stays open: only the beat, a waiver or a new answer closes it
+                else:
+                    row.update(status="fixed", no_change=True,
+                               note="patch applied by an earlier review; edits since kept")
+                out.append(row)
+                continue
+            for k, v in patch.items():
+                nv = _patch_value(k, v)
+                if beat.get(k) != nv:
+                    beat[k] = nv
+                    changed = True
+            row["status"] = "fixed"
+            row["no_change"] = not changed
+            applied.add(key)
+        elif patch:
             row["status"] = "open"
-            patch = f.get("patch")
-            if patch and lens in PATCHING_LENSES:
-                beat = by_id[f["beat_id"]]
-                changed = False
-                key = _patch_key(lens, f)
-                if key in applied:
-                    row.update(status="fixed", no_change=True, note="patch applied by an earlier review; edits since kept")
-                    out.append(row)
-                    continue
-                for k, v in patch.items():
-                    nv = _patch_value(k, v)
-                    if beat.get(k) != nv:
-                        beat[k] = nv
-                        changed = True
-                row["status"] = "fixed"
-                row["no_change"] = not changed
-                applied.add(key)
-            elif patch and lens not in PATCHING_LENSES:
-                row["status"] = "open"
-                row["note"] = "story_flow is report-only; patch ignored"
-            if row["severity"] == "WARN" and row["status"] == "open":
-                row["status"] = "noted"
-            out.append(row)
+            row["note"] = "story_flow is report-only; patch ignored"
+        if row["severity"] == "WARN" and row["status"] == "open":
+            row["status"] = "noted"
+        out.append(row)
     return out
 
 
+def _patch_in_beat(row: Dict[str, Any], beat: Dict[str, Any]) -> bool:
+    return all(beat.get(k) == _patch_value(k, v) for k, v in row["patch"].items())
+
+
+def _lost_patch(row: Dict[str, Any], beat: Dict[str, Any]) -> bool:
+    """S1_FLAG: a blocking finding an earlier review patched counts as fixed only while the beat still carries it."""
+    return is_s1_class(row["class"]) and not _patch_in_beat(row, beat)
+
+
+def _reopen_restaged(rows: List[Dict[str, Any]], by_id: Dict[str, Dict[str, Any]], applied: set) -> bool:
+    """S1_FLAG: `rows` had their patch in the beat before the restage. One the restage rewrote is not fixed."""
+    lost = [r for r in rows if not _patch_in_beat(r, by_id[r["beat_id"]])]
+    for r in lost:
+        key = _patch_key(r["source"], r)
+        applied.discard(key)
+        applied.add("refused:" + key)
+        r.pop("no_change", None)
+        r.update(status="open" if r["severity"] == "HARD" else "noted", note=_CLASH_NOTE)
+    return bool(lost)
+
+
 # ------------------------------------------------------------------------------------------------ gate
+def _checks_version(bible: Dict[str, Any]) -> str:
+    try:
+        from muse_studio.core import blocking as _blk
+    except ImportError:  # pragma: no cover - legacy flat import path
+        from core import blocking as _blk
+    changed = s1_enabled(bible) or _addr.enabled(bible) or _blk.edge_enabled(bible)
+    return CHECKS_VERSION_S1 if changed else CHECKS_VERSION
+
+
+def _summary(findings: List[Dict[str, Any]], s1: bool) -> Dict[str, Any]:
+    classes: Dict[str, int] = {}
+    for f in findings:
+        if f["severity"] == "HARD":
+            classes[f["class"]] = classes.get(f["class"], 0) + 1
+    return {"total": len(findings),
+            "hard": sum(1 for f in findings if f["severity"] == "HARD"),
+            "hard_open": len(hard_open(findings)),
+            "hard_fixed": sum(1 for f in findings if f["severity"] == "HARD" and f.get("status") == "fixed"),
+            "warn": sum(1 for f in findings if f["severity"] == "WARN"),
+            "hard_by_class": classes,
+            **(_lens_summary(findings) if s1 else {})}
+
+
+def _lens_summary(findings: List[Dict[str, Any]]) -> Dict[str, Any]:
+    lens: Dict[str, Dict[str, int]] = {}
+    for f in findings:
+        if f.get("source") in LENSES:
+            row = lens.setdefault(f["source"], {"HARD": 0, "WARN": 0, "hard_open": 0})
+            row[f["severity"]] = row.get(f["severity"], 0) + 1
+            row["hard_open"] += len(hard_open([f]))
+    return {"lens": lens, "hard_waived": sum(1 for f in findings if f.get("status") == "waived")}
+
+
 def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutaways: bool = False,
                 code_only: bool = False) -> Tuple[int, Dict[str, Any]]:
     """Run the gate. Exit: 0 clear, 2 lens answers missing, 3 rejected, 6 HARD findings still open."""
@@ -832,13 +1280,37 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     phases: Dict[str, float] = {}
     report["phases_s"] = phases
     prior_block = bool(keyframes_block(project_dir))
-    carried = _open_lens_findings(project_dir)
+    s1 = s1_enabled(bible)
+    waivers: Optional[Dict[str, str]] = None
+    if s1:
+        waivers, problem = _load_waivers(project_dir)
+        if problem:
+            report["waivers_problem"] = problem
+    report["checks_version"] = _checks_version(bible)
+    carried = _open_lens_findings(project_dir, waivers)
+    state_path = review_dir(project_dir) / "review_state.json"
+    try:   # D30: the views and answers on disk belong to the beats they were computed from
+        stale_now = _stale_chapters(P._read_json(state_path), beats, bible) if state_path.is_file() else []
+    except (OSError, ValueError):
+        stale_now = []
+    try:
+        prior_pending = bool(P._read_json(project_dir / REPORT_FILE).get("lens_pending"))
+    except (OSError, ValueError, AttributeError):
+        prior_pending = False
+    if stale_now:
+        prep = review_prepare(project_dir)   # fresh views and tasks; the stale answers are set aside
+        report["stale_lens"] = {"chapters": prep["stale"], "set_aside": prep["moved"]}
+        report["lens_pending"] = prior_pending = True   # a changed chapter has no lens verdict until it is re-asked
+        chapter_of = {b["beat_id"]: str(b.get("chapter_id")) for b in beats}
+        carried = [f for f in carried if chapter_of.get(f.get("beat_id")) not in set(prep["stale"])]   # no cached verdict
 
     def save(code: int) -> Tuple[int, Dict[str, Any]]:
         phases["review_total"] = round(time.perf_counter() - t_all, 3)
         report["exit_code"] = code
         if prior_block:   # a rerun that stops early (lens answers missing / rejected) does not lift an earlier block
             report.setdefault("keyframes_blocked", True)
+        if prior_pending and code in (EXIT_REVIEW_WAITING, EXIT_REVIEW_REJECTED):
+            report["lens_pending"] = True
         if carried:
             report.setdefault("findings", carried)   # an early stop keeps the open lens findings on record
         P._write_json(project_dir / REPORT_FILE, report)
@@ -854,14 +1326,26 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             review_prepare(project_dir)
         val = validate_review_answers(project_dir, beats, bible)
         report["lens_answers"] = {"ok": len(val["ok"]), "missing": val["missing"], "rejected": val["rejected"]}
+        if s1 and (val["missing"] or val["rejected"]):   # the answers that did arrive already block
+            carried = _merge_lens_rows(
+                carried, _lens_rows_unapplied(val["ok"], beats, _load_applied(project_dir), waivers))
+            carried += [{**f, "status": "open"} for f in first if f["severity"] == "HARD"]   # not re-checked yet
+            if val["rejected"]:
+                carried.append({**_finding("LENS_ANSWER_UNREADABLE", "HARD", None,
+                                           f"lens answers rejected: {', '.join(sorted(val['rejected'])[:6])}",
+                                           lens="report"), "status": "open"})
+            report["keyframes_blocked"] = True   # an incomplete review never lets keyframes start
+            report["summary"] = _summary(carried, s1)   # without it the report would read as HARD 0
         if val["missing"] and not val["rejected"]:
             return save(EXIT_REVIEW_WAITING)
         if val["rejected"] or val["missing"]:
             return save(EXIT_REVIEW_REJECTED)
         applied = _load_applied(project_dir)
-        lens_rows = _apply_patches(beats, val["ok"], applied)
+        lens_rows = _apply_patches(beats, val["ok"], applied, waivers)
     else:
         lens_rows = carried
+        if s1:   # a code-only run must not report HARD 0 over lens answers that are on disk
+            lens_rows = _merge_lens_rows(carried, _s1_rows_on_disk(project_dir, beats, bible, waivers))
 
     # deterministic auto-fixes (one round): a speaker must be on screen
     auto: List[Dict[str, Any]] = []
@@ -893,6 +1377,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             project_dir, story_bible_path=bible_path, beats_path=beats_path, audio_mode=audio_mode,
             strict_bible=True, cinematic_cutaways=cinematic_cutaways)
         ratings = P.rate_manifest(final_manifest, bible)
+        held = [r for r in lens_rows if s1 and r.get("status") == "fixed" and r.get("patch")
+                and _patch_in_beat(r, by_id[r["beat_id"]])]
         for _ in range(0 if lead_edited else 2):   # a restage would rewrite beats the lead edited
             if not any(r["level"] == "RED" for r in ratings.values()):
                 break
@@ -905,6 +1391,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
                 project_dir, story_bible_path=bible_path, beats_path=beats_path, audio_mode=audio_mode,
                 strict_bible=True, cinematic_cutaways=cinematic_cutaways)
             ratings = P.rate_manifest(final_manifest, bible)
+        if held and _reopen_restaged(held, by_id, applied):
+            P._write_json(review_dir(project_dir) / APPLIED_FILE, {"applied": sorted(applied)})
         for s in final_manifest["shots"]:
             s["generability"] = ratings[s["shot_id"]]
         final_manifest["generability_summary"] = P._count_levels(ratings)
@@ -915,6 +1403,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             man = P._read_json(pm)
             man.setdefault("written", {})["beats.json"] = P._sha256(beats_path)
             P._write_json(pm, man)
+        _refresh_state_hashes(project_dir, bible)
         phases["fix_round"] = round(time.perf_counter() - t, 3)
 
     t = time.perf_counter()
@@ -945,24 +1434,17 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         findings.append({**f, "status": "noted"})
     phases["story_facts"] = round(time.perf_counter() - t, 3)
     opened = hard_open(findings)
-    classes: Dict[str, int] = {}
-    for f in findings:
-        if f["severity"] == "HARD":
-            classes[f["class"]] = classes.get(f["class"], 0) + 1
     report.update({
         "findings": findings,
-        "summary": {"total": len(findings),
-                    "hard": sum(1 for f in findings if f["severity"] == "HARD"),
-                    "hard_open": len(opened),
-                    "hard_fixed": sum(1 for f in findings if f["severity"] == "HARD" and f.get("status") == "fixed"),
-                    "warn": sum(1 for f in findings if f["severity"] == "WARN"),
-                    "hard_by_class": classes},
+        "summary": _summary(findings, s1),
         "shot_budget": _shot_budget(project_dir, final_manifest),
         "auto_fixes": auto, "restaged": restage_log,
         "levels_final": P._count_levels(ratings) if ratings else {},
-        "keyframes_blocked": bool(opened),
+        "keyframes_blocked": bool(opened) or (code_only and prior_pending),
     })
-    return save(EXIT_REVIEW_OPEN if opened else 0)
+    if code_only and prior_pending:   # a code-only run never answers the lens question the stale chapters left open
+        report["lens_pending"] = True
+    return save(EXIT_REVIEW_OPEN if opened else EXIT_REVIEW_WAITING if code_only and prior_pending else 0)
 
 
 def _shot_budget(project_dir: Path, manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -982,8 +1464,17 @@ def _write_md(path: Path, report: Dict[str, Any]) -> None:
              f"- exit: {report.get('exit_code')}  keyframes blocked: {report.get('keyframes_blocked', 'n/a')}",
              f"- HARD {s.get('hard', 0)} (open {s.get('hard_open', 0)}, fixed {s.get('hard_fixed', 0)}); "
              f"WARN {s.get('warn', 0)}"]
+    for name, n in sorted((s.get("lens") or {}).items()):
+        lines.append(f"- lens {name}: HARD {n['HARD']} (open {n['hard_open']}), WARN {n['WARN']}")
+    if report.get("waivers_problem"):
+        lines.append(f"- {report['waivers_problem']}")
     if report.get("shot_budget"):
         lines.append(f"- {P.shot_budget_line(report['shot_budget'])}")
+    if report.get("stale_lens"):
+        sl = report["stale_lens"]
+        lines.append(f"- stale lens answers set aside (beats or bible changed since they were asked) for chapters "
+                     f"{', '.join(sl['chapters'])}: {len(sl['set_aside'])} file(s) moved to preprod/answers/{STALE_DIR}; "
+                     "the lens tasks were rewritten, re-run them")
     if report.get("lens_answers"):
         la = report["lens_answers"]
         lines.append(f"- lens answers ok {la['ok']}, missing {len(la['missing'])}, rejected {len(la['rejected'])}")
@@ -996,6 +1487,8 @@ def _write_md(path: Path, report: Dict[str, Any]) -> None:
         if rows:
             lines += ["", f"## {sev}", ""]
             for f in rows:
+                extra = f" (waived: {f['waiver_reason']})" if f.get("waiver_reason") else (
+                    f" (waiver key {f['key']})" if f.get("key") and f.get("status") == "open" else "")
                 lines.append(f"- {f.get('beat_id') or '-'} {f['class']} [{f['source']}/{f.get('status')}]: "
-                             f"{f['finding']}")
+                             f"{f['finding']}{extra}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
