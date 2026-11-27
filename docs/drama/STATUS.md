@@ -36,7 +36,7 @@
   off-set (S023-S033); S037/S041/S042 keep the truck (state says "at the frame edge"). rt -40 = c1f99daf
   (tag studio-rt-20261127-40) -> s3-exec uses -40, sets the flag, re-designs + requeues S019/S023/S027/S031.
   Codex loop for still_scope closed (2 rounds: impl review + this fix; no r2 review per scope freeze).
-- 2026-11-28 ~21:15Z Codex Mediums queue merged to main 17648bce (flags OFF; 763 pass / 1 skip on the merged
+- 2026-11-27 ~20:37Z Codex Mediums queue merged to main 17648bce (flags OFF; 763 pass / 1 skip on the merged
   tree): next13 cf02977e, wp-mf2 f232a3bf, next10 8faa1e43, next9 9923c348. Codex review r1 caught 2 regressions
   in the fixes; coordinator fixed both with tests that fail on the Codex version: wp-mf2 speaker merge with
   same-start cues (`<=`), next9 cutaway without authored_scene_id overriding the reused scene's blocking (first
