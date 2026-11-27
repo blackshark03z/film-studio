@@ -469,3 +469,65 @@ def test_r1_medium_3_negated_sounds_produce_no_cue():
     )
     assert blocks == []
 
+
+def test_codex_r1_medium_1_on_phone_kept_when_ambience_lint_on_and_blocking_off():
+    bible = {
+        "project_title": "Ambience Lint + Phone",
+        "world_rules": {
+            "sdh_v1": True,
+            "model_first_preprod_v1": True,
+            "ambience_lint_v1": True,
+        },
+        "characters": [
+            {"id": "A", "name": "Anna", "look_verbatim": "adult woman in grey coat", "anchor_image": "a.png"},
+            {"id": "B", "name": "Bo", "look_verbatim": "adult man in flannel shirt", "anchor_image": "b.png"},
+        ],
+        "locations": [
+            {"id": "L1", "name": "Kitchen", "look_verbatim": "quiet farmhouse kitchen"},
+        ],
+    }
+    beats = [
+        {
+            "beat_id": "B1",
+            "chapter_id": "CH01",
+            "location": "L1",
+            "characters_present": ["A", "B"],
+            "speaker": "Anna",
+            "dialogue": "Hello?",
+            "on_camera_listener": "B",
+            "addressee": "PHONE:B",
+        }
+    ]
+    man = ScreenplayCompiler.compile_shots(bible, beats)
+    char_map = {c["id"]: c for c in bible["characters"]}
+    assert sdh_subtitles.resolve_speaker_label(man["shots"][0], char_map=char_map) == "[ANNA, ON PHONE]"
+
+
+def test_codex_r1_medium_2_before_clause_preserves_positive_door_slam_foley():
+    shots = [
+        {
+            "shot_id": "SH01",
+            "speaker": None,
+            "text": "",
+            "action_summary": "Anna walks to the door before slamming it.",
+            "timeline_start_s": 0.0,
+            "seg_dur_s": 4.5,
+        }
+    ]
+    blocks = DeliveryPackager.build_sdh_entries(
+        shots,
+        sound_cues=[(1.717, "footsteps"), (3.233, "door_latch")],
+        music_mode="none",
+        total_duration_s=4.5,
+    )
+    cues = _parse_srt("\n".join(blocks))
+    bodies = [" ".join(lines) for _, _, _, lines in cues]
+    assert "[footsteps]" in bodies
+    assert "[door slams]" in bodies
+
+
+def test_codex_r1_medium_3_comma_list_negation_does_not_swallow_later_positive_clause():
+    amb = "No human voices, steady rain patters on the roof, and a distant siren or alarm blares."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[rain]"
+
+

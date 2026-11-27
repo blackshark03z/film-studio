@@ -20,24 +20,29 @@ MIN_GAP_S = 0.085  # > 2 frames at 24 fps (83.33 ms) even after 1 ms SRT roundin
 MIN_NON_DIALOGUE_GAP_S = 0.50
 DEFAULT_NON_DIALOGUE_DUR_S = 1.20
 
-_CLAUSE_SPLIT_RE = re.compile(
+_STRONG_CLAUSE_SPLIT_RE = re.compile(
     r"(?:[.;!?]+"
-    r"|\b(?:but|yet|however|though|although|except(?:\s+for)?|save\s+for|apart\s+from|other\s+than|"
-    r"while|when|as|before|after|until)\b"
+    r"|\b(?:but|yet|however|though|although|except(?:\s+for)?|save\s+for|apart\s+from|other\s+than)\b"
     r"|,\s*(?=(?:only|just)\b))",
     re.IGNORECASE,
 )
+_SUBORDINATE_BOUNDARY = r"\b(?:while|when|as|before|after|until)\b"
 _NEGATOR_HEAD = (
     r"\b(?:no|not|never|neither|without|none\s+of|lack\s+of|absence\s+of|"
     r"free\s+(?:of|from)|devoid\s+of|"
     r"(?:is|are|was|were|do|does|did|has|have|had)n['\u2019]t)\b"
 )
+_NEGATOR_CHECK_RE = re.compile(_NEGATOR_HEAD, re.IGNORECASE)
+_SHORT_LIST_ITEM = r"(?!\s*and\b)\s*[\w-]+(?:\s+[\w-]+){0,2}"
 _NEGATED_COMMA_LIST_RE = re.compile(
-    rf"{_NEGATOR_HEAD}(?:[^,]+,\s*)+[^,]*?\b(?:or|nor|and\s+no)\b[^,]*",
+    rf"{_NEGATOR_HEAD}(?:(?![.;!?,]|{_SUBORDINATE_BOUNDARY}).)+?"
+    rf"(?:,{_SHORT_LIST_ITEM})*"
+    rf",\s*(?:(?:or|nor|and\s+no)\b|(?!and\b)[A-Za-z-]+\s+(?:or|nor)\b)"
+    rf"(?:(?![.;!?,]|{_SUBORDINATE_BOUNDARY}).)*",
     re.IGNORECASE,
 )
 _NEGATED_PHRASE_RE = re.compile(
-    rf"{_NEGATOR_HEAD}[^,]*",
+    rf"{_NEGATOR_HEAD}(?:(?![.;!?,]|{_SUBORDINATE_BOUNDARY}).)*",
     re.IGNORECASE,
 )
 _STOPPED_SOUND_RE = re.compile(
@@ -56,10 +61,6 @@ _PHONE_TEXT_RE = re.compile(
 )
 _PROMPT_PHONE_HEARD_RE = re.compile(
     r"comes through a phone speaker|\bspeaks to [^.]+ on the phone\.",
-    re.IGNORECASE,
-)
-_PROMPT_ROOM_OFFSCREEN_RE = re.compile(
-    r"with the natural reflections of the space",
     re.IGNORECASE,
 )
 
@@ -155,8 +156,10 @@ def _strip_negated_sound_text(text: str) -> str:
     raw = str(text or "")
     if not raw.strip():
         return ""
+    if not (_NEGATOR_CHECK_RE.search(raw) or _STOPPED_SOUND_RE.search(raw)):
+        return raw
     kept_clauses: List[str] = []
-    for seg in _CLAUSE_SPLIT_RE.split(raw):
+    for seg in _STRONG_CLAUSE_SPLIT_RE.split(raw):
         if not seg or not seg.strip():
             continue
         cleaned = _NEGATED_COMMA_LIST_RE.sub(" ", seg)
@@ -165,7 +168,7 @@ def _strip_negated_sound_text(text: str) -> str:
         cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,")
         if cleaned:
             kept_clauses.append(cleaned)
-    return "; ".join(kept_clauses)
+    return " ".join(kept_clauses)
 
 
 def _extract_authored_addressee(item: Mapping[str, Any]) -> str:
@@ -307,17 +310,14 @@ def resolve_speaker_label(
                 explicitly_framed = True
 
     cp_full = str(item.get("compiled_prompt") or "")
-    if _PROMPT_ROOM_OFFSCREEN_RE.search(cp_full) and not explicit_phone:
-        route_is_phone = False
-    else:
-        route_is_phone = bool(
-            addr_up == "PHONE"
-            or addr_up.startswith("PHONE:")
-            or _PHONE_TEXT_RE.search(addressee)
-            or item.get("phone_route") is True
-            or _contract_phone_mode(item)
-            or _PROMPT_PHONE_HEARD_RE.search(cp_full)
-        )
+    route_is_phone = bool(
+        addr_up == "PHONE"
+        or addr_up.startswith("PHONE:")
+        or _PHONE_TEXT_RE.search(addressee)
+        or item.get("phone_route") is True
+        or _contract_phone_mode(item)
+        or _PROMPT_PHONE_HEARD_RE.search(cp_full)
+    )
 
     phone_heard = (explicit_phone and not explicitly_framed) or (unframed and route_is_phone)
     up_name = re.sub(r"\s+", " ", speaker).upper()
