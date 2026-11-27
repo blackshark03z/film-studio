@@ -1,4 +1,19 @@
-# 2026-11-28 ~07:20 local (latest) — GAP CLOSE: all 7 WPs coded, merge tree D:/film-work/_wt_coord_s2
+# 2026-11-27 ~23:56Z (latest, s3-exec) — farmer25_s3: takes reviewed, assemble waits on 3 cut decisions
+- State: QC 66/69 PASS on rt -40; missing = S022__dp_travel1, S022b__dp_movement1 (director cut), S027 (face gate,
+  0 attempts). 67 stills stamped (keyframe_bindings). `scene_row_review_v1` on; scene verdicts PASS 6/8, pending
+  chunk_01 S2 and S5. Story-fact preview: 22 facts, 0 without a carrier. No master yet; nothing accepted by Owner.
+- Fixed without new sends (promote-take, signed): S002, S043, S045, S046, S003 arrival trims; S006 arrival and S012
+  take swaps; S014 listener salvaged by trim. Residual: soft partial head at S012 left edge.
+- Pending coordinator: (1) S011__dp_arrival1 cut (rec. yes); (2) S027 lead_face_required=false (rec.) or cut;
+  (3) S029 posture jump, cut (rec.) or keep.
+- Known defects for the Owner list: identity gate S009/S015/S022/S044/S052 (+S050, S028; sheet
+  films/farmer25_s3/master_review/identity_known_defects_sheet.jpg), S054 shows Moore, S039 patch emblem.
+- Defects logged: lessons.md L82-L91 (OPEN).
+- Next: record scene S2/S5 verdicts -> `cli assemble --allow-missing` -> mastercheck ->
+  `tools/story_fact_audit.py <P> --master <M> --fail-on-missing-high --out <F>` -> audio check -> stop at master.
+  Notes: side-session-notes .../farmer_s3_phase2.md.
+
+# 2026-11-28 ~07:20 local — GAP CLOSE: all 7 WPs coded, merge tree D:/film-work/_wt_coord_s2
 - Plan: docs/production/GAP_CLOSE_PLAN_20261128.md (Owner: close every gap before real production; s3 = bench bed).
 - Merge tree _wt_coord_s2 (detached, not on main yet) = 7e5bfa18 + agy otio-fix-r2 992a2988 + bench r1 95b4ffd7 +
   bench r2-High fix d13b0ed7 (claude/bench-r2-highs: job-dir timings, ledger QC retry = rework, delivery gate) +
