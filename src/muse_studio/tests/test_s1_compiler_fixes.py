@@ -10,12 +10,13 @@ SILENT_MOUTH = "any mouth movement stays silent"
 LIPS_CLOSED = "Lips remain completely closed"
 
 
-def _silent_prompt(action, opening_state=None):
+def _silent_prompt(action, opening_state=None, flag=True):
     beat = {"beat_id": "B1", "chapter_id": "CH01", "location": "LOC_YARD", "scene_id": "S1",
             "characters_present": ["CHAR_ANDRE"], "framing": "Medium Shot", "action_summary": action}
     if opening_state:
         beat["opening_state"] = opening_state
-    shots = ScreenplayCompiler.compile_shots(fx.bible(), copy.deepcopy([beat]), strict_bible=False)["shots"]
+    bible = fx.bible(extra_rules={"silent_mouth_v1": True}) if flag else fx.bible()
+    shots = ScreenplayCompiler.compile_shots(bible, copy.deepcopy([beat]), strict_bible=False)["shots"]
     return shots[0]["compiled_prompt"]
 
 
@@ -40,6 +41,11 @@ def test_a_held_or_negated_mouth_keeps_the_strict_lip_lock(action):
 ])
 def test_authored_mouth_movement_still_gets_the_silent_mouth_clause(action, opening):
     prompt = _silent_prompt(action, opening)
+    assert SILENT_MOUTH in prompt and LIPS_CLOSED not in prompt
+
+
+def test_flag_off_a_held_mouth_still_gets_the_legacy_silent_mouth_clause():
+    prompt = _silent_prompt("Andre stares at the horizon, lips pressed together.", flag=False)
     assert SILENT_MOUTH in prompt and LIPS_CLOSED not in prompt
 
 
@@ -113,3 +119,32 @@ def test_stamp_current_adopts_the_compiled_key(tmp_path):
     assert kfb.status(kfb.load(project)[sid], still, key) == "current"
     assert kfb.status(kfb.load(project)[sid], still, key + "x") == "stale"
     assert kfb.status(None, still, key) == "unknown"
+
+
+# ---------------------------------------------------------------------------------- group 5: prop location (Q09, N9, L32)
+def _mug(**extra):
+    return {"id": "PROP_MUG", "name": "Chipped mug", "description": "a chipped white kitchen mug",
+            "keywords": ["mug"], "state_tracking": {"CH01": "steaming on the kitchen table"}, **extra}
+
+
+def _prop_notes(prop, location):
+    beat = {"beat_id": "B1", "chapter_id": "CH01", "location": location, "scene_id": "S1",
+            "characters_present": ["CHAR_ANDRE"], "framing": "Medium Shot",
+            "action_summary": "Andre walks to the fence and looks out."}
+    bible = fx.bible()
+    bible["props_ledger"] = [prop]
+    shot = ScreenplayCompiler.compile_shots(bible, [beat], strict_bible=False)["shots"][0]
+    return shot["compiled_prompt"]
+
+
+def test_prop_without_locations_follows_its_chapter_window_everywhere_as_before():
+    assert "steaming on the kitchen table" in _prop_notes(_mug(), "LOC_YARD")
+
+
+def test_prop_limited_to_its_locations_does_not_leak_into_another_location():
+    assert "steaming on the kitchen table" not in _prop_notes(_mug(locations=["LOC_KITCHEN"]), "LOC_YARD")
+    assert "chipped white kitchen mug" not in _prop_notes(_mug(locations=["LOC_KITCHEN"]), "LOC_YARD")
+
+
+def test_prop_limited_to_its_locations_still_applies_in_them():
+    assert "steaming on the kitchen table" in _prop_notes(_mug(locations=["LOC_KITCHEN", "LOC_YARD"]), "LOC_YARD")

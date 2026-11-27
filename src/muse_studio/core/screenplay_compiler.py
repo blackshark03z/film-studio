@@ -799,6 +799,15 @@ class ScreenplayCompiler:
                 return str(val).strip()
         return None
 
+    @staticmethod
+    def _prop_elsewhere(prop: Mapping[str, Any], location_id: str) -> bool:
+        """True when the prop names its locations (``locations``: list of location ids) and this shot is not in one.
+        A prop without the key is placeless (legacy behaviour: it follows the text and the windows everywhere)."""
+        locs = prop.get("locations")
+        if not isinstance(locs, (list, tuple)) or not locs:
+            return False
+        return str(location_id) not in {str(x) for x in locs}
+
     @classmethod
     def _match_props(
         cls,
@@ -807,6 +816,7 @@ class ScreenplayCompiler:
         props_ledger: List[Dict[str, Any]],
         beat_id: Optional[str] = None,
         matched_out: Optional[List[str]] = None,
+        location_id: Optional[str] = None,
     ) -> Tuple[str, str]:
         if not props_ledger:
             return "", "default"
@@ -819,6 +829,8 @@ class ScreenplayCompiler:
         for prop in props_ledger:
             raw_id = str(prop.get("id") or "")
             raw_name = str(prop.get("name") or "")
+            if location_id and cls._prop_elsewhere(prop, location_id):
+                continue   # the prop lives in other places only: its state and description must not enter this shot
             desc = str(prop.get("description") or raw_name or raw_id).strip()
 
             explicit_kws = [str(k).strip().lower() for k in (prop.get("keywords") or []) if str(k).strip()]
@@ -1012,6 +1024,7 @@ class ScreenplayCompiler:
         causal_warnings: List[str] = []
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
+        silent_mouth_on = (bible.get("world_rules") or {}).get("silent_mouth_v1") is True   # default OFF
         cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
         edge_on = blk_states is not None and _blocking.edge_enabled(bible)   # presence_edge_v1 (default OFF)
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
@@ -1116,6 +1129,7 @@ class ScreenplayCompiler:
                 props_ledger=props_ledger,
                 beat_id=prop_beat_id,
                 matched_out=cs_matched,
+                location_id=loc_id,
             )
             if state_insert or source_action:
                 prop_tag = re.sub(r"[^a-z0-9]+", "_", stage["prop_id"].lower()).strip("_")
@@ -1234,9 +1248,10 @@ class ScreenplayCompiler:
                 hand_clause = "Keep hands out of frame for this reaction."
             # Authored mouth movement ("mouths", "jaw drops") or an open-mouth opening must not be forbidden;
             # appearance words such as "jawline" or "mouthwash" do not count.
-            mouth_action = bool(re.search(
-                r"\b(mouth(?:s|ed|ing)?|lips?|jaws?)\b",
-                cls._MOUTH_NEGATED_RE.sub(" ", f"{action_safe} {opening_state}"), flags=re.I))
+            mouth_text = f"{action_safe} {opening_state}"
+            if silent_mouth_on:   # silent_mouth_v1: a held / negated mouth is not authored lip movement
+                mouth_text = cls._MOUTH_NEGATED_RE.sub(" ", mouth_text)
+            mouth_action = bool(re.search(r"\b(mouth(?:s|ed|ing)?|lips?|jaws?)\b", mouth_text, flags=re.I))
 
             # Xác định khung thời lượng & chế độ âm lời
             is_new_scene = (chapter_id != prev_chapter) or (loc_id != prev_location)
