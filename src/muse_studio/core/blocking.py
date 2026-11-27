@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from muse_studio.core.director_pass import size_class
 from muse_studio.core.preprod_axis import both_human, opposite, scene_axis_enabled, side_of
+from studio_face import scene_boundary as _sb
 
 FLAG = "blocking_v1"
 PAIR_FLAG = "pair_side_v1"   # needs blocking_v1 + scene_axis_v1: a derived mark never puts a talking pair on one side
@@ -77,9 +78,15 @@ def _beat_loc(b: Mapping[str, Any]) -> str:
     return str(b.get("location") or b.get("location_id") or "")
 
 
-def scene_keys(beats: Sequence[Mapping[str, Any]]) -> List[str]:
+def scene_keys(beats: Sequence[Mapping[str, Any]], bible: Optional[Mapping[str, Any]] = None) -> List[str]:
     """One scene key per beat: an authored ``scene_id``, else the first beat_id of the run of beats with the same
-    (chapter, location)."""
+    (chapter, location).
+
+    scene_boundary_v1 (``bible`` given and the flag on): the shared boundary decides (``studio_face.scene_boundary``): a
+    time jump, a scene-card overlay or a real transition also starts a scene, so a return to a place after a time jump
+    is a new scene with fresh presence and marks."""
+    if _sb.enabled(bible):
+        return _sb.scene_ids(beats)
     keys: List[str] = []
     prev: Optional[tuple] = None
     cur = ""
@@ -180,7 +187,12 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
     chars = {c.get("id"): c for c in bible.get("characters", []) or [] if isinstance(c, Mapping)}
     locs = {l.get("id"): l for l in bible.get("locations", []) or [] if isinstance(l, Mapping)}
     authored = bible.get("scene_blocking") if isinstance(bible.get("scene_blocking"), Mapping) else {}
-    keys = scene_keys(beats)
+    keys = scene_keys(beats, bible)
+    sb_on = _sb.enabled(bible)
+
+    def _authored_scene(key: str) -> Any:   # a later scene that reuses an authored id is "<id>~2": same authored opening
+        got = authored.get(key)
+        return got if got is not None or not sb_on else authored.get(key.split(_sb.SEP)[0])
     pairs = _scene_pairs(chars, beats, keys) if pair_side_enabled(bible) else {}   # {} = off
     out: List[Dict[str, Any]] = []
     scene = None
@@ -193,14 +205,14 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
     casts: List[List[str]] = []   # who each beat brings on: its own cast, enters, and at a scene opening the authored cast
     for i, (b, key) in enumerate(zip(beats, keys)):
         bk = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
-        sb = authored.get(key) if (i == 0 or key != keys[i - 1]) else None
+        sb = _authored_scene(key) if (i == 0 or key != keys[i - 1]) else None
         opening = (sb.get("present") or []) if isinstance(sb, Mapping) else []
         casts.append([str(c) for c in [*opening, *(b.get("characters_present") or []), *(bk.get("enters") or [])]])
     for i, (b, key) in enumerate(zip(beats, keys)):
         if key != scene:
             scene, present, marks, derived, leaving = key, [], {}, {}, []
             loc = locs.get(_beat_loc(b)) or {}
-            sb = authored.get(key) if isinstance(authored.get(key), Mapping) else {}
+            sb = _authored_scene(key) if isinstance(_authored_scene(key), Mapping) else {}
             for cid in sb.get("present") or []:
                 if cid not in present:
                     present.append(str(cid))

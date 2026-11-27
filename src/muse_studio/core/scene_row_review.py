@@ -23,6 +23,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from studio_face import scene_boundary as _sb
+
 FLAG = "scene_row_review_v1"
 VERDICT_FILE = "SCENE_REVIEW.json"
 SHEET_DIR = "SCENE_REVIEW"
@@ -47,11 +49,18 @@ def scene_key(shot: Mapping[str, Any]) -> str:
     return str(blk.get("scene") or shot.get("scene_id") or shot.get("location") or shot.get("chapter_id") or "SCENE")
 
 
-def scene_rows(manifest: Mapping[str, Any]) -> List[Tuple[str, List[Dict[str, Any]]]]:
+def scene_rows(manifest: Mapping[str, Any], bible: Any = None) -> List[Tuple[str, List[Dict[str, Any]]]]:
     """[(scene key, shots in story order)]: consecutive shots of one scene key form a row; a scene that comes back later
-    is a new row (``<key>#2``) so a return is reviewed as its own run of cuts."""
+    is a new row (``<key>#2``) so a return is reviewed as its own run of cuts.
+
+    scene_boundary_v1 (``bible`` given and the flag on): the rows are the shared scene boundary's scenes, so a return to
+    a place after a time jump, a scene-card overlay or an authored ``scene_id`` change is its own row, labelled by the
+    helper's scene id (unique per scene)."""
     shots = [s for s in (manifest.get("shots") or []) if isinstance(s, dict) and s.get("shot_id")]
     shots.sort(key=lambda s: (s.get("order") if isinstance(s.get("order"), (int, float)) else 1e9))
+    if _sb.enabled(bible):
+        ids = _sb.scene_ids(shots)
+        return [(ids[a], shots[a:b]) for a, b in _sb.runs(shots)]
     rows: List[Tuple[str, List[Dict[str, Any]]]] = []
     seen: Dict[str, int] = {}
     prev = None
@@ -119,9 +128,9 @@ def _hashes(ids: Iterable[str], clips: Mapping[str, Path]) -> Tuple[Dict[str, st
     return shas, bad
 
 
-def cut_shot_ids(manifest: Mapping[str, Any], statuses: Mapping[str, Mapping[str, str]]) -> List[str]:
+def cut_shot_ids(manifest: Mapping[str, Any], statuses: Mapping[str, Mapping[str, str]], bible: Any = None) -> List[str]:
     """The shots of every scene row recorded CUT: the verdict means the scene is not in the master."""
-    return [str(s["shot_id"]) for key, shots in scene_rows(manifest) if statuses.get(key, {}).get("status") == "CUT"
+    return [str(s["shot_id"]) for key, shots in scene_rows(manifest, bible) if statuses.get(key, {}).get("status") == "CUT"
             for s in shots]
 
 
@@ -205,7 +214,7 @@ def _write(path: Path, data: Mapping[str, Any]) -> None:
 
 
 def build(project: Path, manifest: Mapping[str, Any], sheets: bool = True,
-          clips: Optional[Mapping[str, Path]] = None) -> Dict[str, Any]:
+          clips: Optional[Mapping[str, Path]] = None, bible: Any = None) -> Dict[str, Any]:
     """(Re)build the facts of every scene row. A recorded verdict is kept as long as the kept clips are the ones it
     reviewed; when a clip changed the verdict is cleared to ``stale_verdict`` (the old one is kept for the record).
     Returns the file content. Sheets are drawn for every row (``sheets=False`` for facts only). ``clips`` = the kept
@@ -215,7 +224,7 @@ def build(project: Path, manifest: Mapping[str, Any], sheets: bool = True,
     old = _read(path).get("scenes") or {}
     clips = kept_clips(project) if clips is None else clips
     scenes: Dict[str, Any] = {}
-    for key, shots in scene_rows(manifest):
+    for key, shots in scene_rows(manifest, bible):
         ids = [str(s["shot_id"]) for s in shots]
         shas, bad = _hashes(ids, clips)
         rec: Dict[str, Any] = {"shots": ids, "clip_sha256": shas, "missing_clips": bad,
@@ -238,7 +247,7 @@ def build(project: Path, manifest: Mapping[str, Any], sheets: bool = True,
 
 
 def record(project: Path, manifest: Mapping[str, Any], scene: str, verdict: str, evidence: str, reviewer: str,
-           self_review: bool = False, clips: Optional[Mapping[str, Path]] = None) -> Dict[str, Any]:
+           self_review: bool = False, clips: Optional[Mapping[str, Path]] = None, bible: Any = None) -> Dict[str, Any]:
     """Write one scene's verdict into ``SCENE_REVIEW.json`` (facts rebuilt first, so the verdict is bound to the clips
     that exist NOW). ValueError for an unknown scene / verdict, empty evidence, or a reviewer that is not one token."""
     verdict = str(verdict or "").upper()
@@ -248,7 +257,7 @@ def record(project: Path, manifest: Mapping[str, Any], scene: str, verdict: str,
         raise ValueError("evidence is required (sheet file + cell, or clip + timecode)")
     if not str(reviewer or "").strip() or len(str(reviewer).split()) != 1:
         raise ValueError("reviewer is one token: agent:<name> or human:<id>")
-    data = build(project, manifest, sheets=False, clips=clips)
+    data = build(project, manifest, sheets=False, clips=clips, bible=bible)
     rec = data["scenes"].get(scene)
     if rec is None:
         raise ValueError(f"unknown scene {scene!r}; scenes: {', '.join(data['scenes'])}")
@@ -269,13 +278,13 @@ def _safe(key: str) -> str:
 
 
 def check(project: Path, manifest: Mapping[str, Any],
-          clips: Optional[Mapping[str, Path]] = None) -> Dict[str, Dict[str, str]]:
+          clips: Optional[Mapping[str, Path]] = None, bible: Any = None) -> Dict[str, Dict[str, str]]:
     """{scene: {"status", "why"}} against the CURRENT manifest rows and kept clips (nothing is written)."""
     project = Path(project)
     recorded = _read(project / VERDICT_FILE).get("scenes") or {}
     clips = kept_clips(project) if clips is None else clips
     out: Dict[str, Dict[str, str]] = {}
-    for key, shots in scene_rows(manifest):
+    for key, shots in scene_rows(manifest, bible):
         ids = [str(s["shot_id"]) for s in shots]
         shas, bad = _hashes(ids, clips)
         unreadable = [i for i in bad if i in clips]

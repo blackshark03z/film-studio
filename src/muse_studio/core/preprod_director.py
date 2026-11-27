@@ -652,7 +652,7 @@ def _op_prop(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapp
 
 def _op_scene_blocking(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapping[str, Any]) -> None:
     key, present, marks = op.get("scene_id"), op.get("present"), op.get("marks") or {}
-    if key not in set(_blocking.scene_keys(beats)):
+    if key not in set(_blocking.scene_keys(beats, bible)):
         raise PatchError(f"scene_blocking scene_id {key!r} is not a scene of beats.json")
     chars = _char_map(bible)
     if not isinstance(present, list) or not all(isinstance(c, str) and c in chars for c in present):
