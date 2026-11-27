@@ -7,6 +7,161 @@ Measured here: `405e2642`. `main` moved to `53a0c373` during the session (compil
 repeated on an export of it: 355/355 compiled shots identical, same finding counts. **All `file:line` references are to
 `405e2642`** (compiler lines shift by about +14 on `53a0c373`).
 
+## 0. Open items by severity
+
+Scale (Owner, 11-27): **S1** blocks ship (seen at once or story misread; or a pipeline fault that disables a fix or lets
+an S1 defect through a gate). **S2** looks unprofessional, story still reads. **T** speed / tooling, ranked by wall
+minutes per film minute. **S3** minor or rare. Order below: S1, S2, T, S3.
+
+Grading rules used: effect on screen with today's gates; an item an existing gate reliably blocks is T (S06 is kept in
+S1 because axis jumps are a named S1 example); an inert inventory row is graded by its own visible effect, with the
+authoring gap itself as one S1 group. Covers all 75 open effective rows (S1 20, S2 24, T 1, S3 30), every line of
+`D:/film-work/_codex/GAPS_FOUND.md` (105 lines at classification time), N1-N15 and the risks in
+`docs/muse/WP_TAKE_DRIFT_GATE.md`. L-nn = log line; s3 = `projects/farmer25_s3`; DG = drift-gate doc.
+
+### S1 (blocks ship): 15 open fix groups in suggested fix order (group 16 was fixed during the session)
+
+| # | ids | origin | evidence | lightest fix |
+|---|---|---|---|---|
+| 1 | H19, N6, L39 | PIPELINE | "any mouth movement stays silent" on 120/212 farmer and 36/39 s3 silent-branch shots; AP1 S514 spoke an invented line; screenplay_compiler.py:1213,1461 | `mouth_action` ignores closed / set / negated mouth phrases; silent prompts keep "lips closed" |
+| 2 | L71 | PIPELINE | shot_id still binding beats the blocking key, warning only (compiler:1577-1582). s3: BLOCKING_STILL_PREDATES on 59/59 shots because the index is keyed by shot id only, so the warning cannot tell stale from fresh; 27 shots on AP1 | store the blocking key with each binding; on mismatch do not bind (redraw) |
+| 3 | H21, N7, L52, L54, L58 | PIPELINE | s3 D22: KF_S002 insert drawn as the wide and passed the still check; keyframe_composer.py:694 | authored inserts use the insert still path (no layout), strip face/gaze/head cues; KF check compares subject size |
+| 4 | N1, N2, Q03, S04, H13, Q04, Q08, S10, H07 | PIPELINE | no preprod stage writes the data these gates read: LOCATION_TRAVEL_NO_EDGE farmer 10 / s3 2, no `character_state`, no `blocking.exits` on s3; s3 18 AI-lens findings stay WARN with no patch path (B011 day/night, B021 pop-in, B046 dog, B037/B041 prop custody, B052 exit); directing flags default OFF | preprod answers author location_graph + time_variants + edges, character_state, exits, must_show plant/payoff; `finish` writes the directing flags by default (fits queued WP-MF) |
+| 5 | Q09, N9, L32 | PIPELINE | 0/8 s3 props have a holder; PROP_AFTER_REMOVAL 10 on farmer mixes same-word objects; AP1 S522 carried the kitchen-mug clause into the academy (`_match_props`, compiler:794-871, has no location filter; today's farmer/s3 ledgers have beat keys only, so 0 chapter-wide hits) | `holder` per state; filter state/description by location; split prop instances |
+| 6 | S08, N3 (L001) | PIPELINE | present character hidden on tight cuts: PRESENCE_CUT_HIDDEN farmer 59, s3 6 (medium tier already fixed) | director_pass widens the tight beat / restage on that warning |
+| 7 | Q14 | PIPELINE | CHAIN_ACTION_WITHOUT_SETUP farmer 21 (s3 6), no fill path; director_pass.py:1624-1688 | deterministic setup fill from the previous end state |
+| 8 | S06, L73 | PIPELINE | farmer 12 HARD PAIR_FACES_AWAY, all from derived blocking marks (preprod_axis.py:91-121); reverse side is warning-only (blocking.py:394) | when a pair's marks land on one side, assign the opposite side before preflight |
+| 9 | H08, N11, L74 | PIPELINE | cast cap never gets a capability lookup (compiler:430-432,494-506; providers/capability.py:88); identity refs capped 2 (3 on blocking wide tier): AP1 S415/S421 drew people from text only (ref_pack.py:352-375, keyframe_composer.py:56) | add `max_cast_in_frame`, pass `capability_lookup`; split wides above the ref cap |
+| 10 | H23, F17, L65 | MODEL render + PIPELINE (no check) | AP1 S501 gibberish academy sign on screen 6 s, no still check | blank/off-frame sign clause (or readable insert) + legibility item in kf_check |
+| 11 | F06, H04, N10 | PIPELINE | a per-section treatment line, or "not a static camera film", locks the whole film static (causal_state.py:365-378,446-467); farmer scratch 353/353 static; wider since 53a0c373 (also beats authored motion under shot_grammar_v1) | handle section scope and negation in the prose lock fallback |
+| 12 | L22, L29 | PIPELINE | unapproved character views used as refs (keyframe_composer.py:509 `_find_view_file`); no gate judges a view (kf_check.py:337) | require approved provenance; identity check against the anchor before use |
+| 13 | L43 | MODEL render + PIPELINE (no lint) | AP1 S518, S511-S514 blood-like blotches from "red eyes" wording | compile lint rewrites to "eyes glistening with tears, skin clean and unmarked" |
+| 14 | C10, C11 | PIPELINE | only a checklist line in muse-director; no scene-row sheet, no gate, so cross-take jumps pass | script writes the scene-row contact sheet; master step requires a recorded verdict |
+| 15 | N4, N5, L82, L84-85, drift-gate risks | N4 MODEL, rest PIPELINE | AP1 S510 / s2 calibration (47 takes, S520 not judged); L82, L84-85; WP_TAKE_DRIFT_GATE.md:3,19-23,29. IN FLIGHT `claude/wp-take-drift-repair-loop` (uncommitted): correction_text not appended; AUTO_SETTLE_TRIM keeps the drifted span. Also check the branch covers: not-judged take passes with a warning only (WP_TAKE_DRIFT_GATE.md:19-23, S520 1/47); flag default OFF (:3) | merge branch; not-judged -> FLAG for review; flag on by default for new projects |
+| 16 | L90-91, L94-95 (D2, D7) | PIPELINE | FIXED during this session: 57c7c553, merged on main as 50a495dd (merge not re-measured here) | none; residual is L100-105 |
+
+### S2 (unprofessional, story still reads)
+
+| ids | origin | evidence | lightest fix |
+|---|---|---|---|
+| F02 (P1) | PIPELINE | `scene_turn_v1` gives the turn the close size and keeps the climax one run (`director_pass.py:1097-1180`); CU 41→11, `is_climax_closeup` 39→31; no push/silence reservation, no preprod WARN | (c) preprod WARN when the climax window flags more than one close run; count `is_climax_closeup` only on close sizes |
+| F03 (P1) | PIPELINE | `emotional_curve` read only to find climax ids (`causal_state.py:423`); no per-scene charge drives size/rhythm; turn is the derived peak | (a) per-chapter charge from `emotional_curve` as director_pass size bias |
+| F04 (P1) | PIPELINE | `payoff_v1` WARN on `plant_beat`/`payoff_beat`/`carrier_shot` (`preprod_review.py:375-400`, test_wp_j); preprod writes `must_show` as {what, chapter_id} only (`preprod.py:501-509`) | A1: map treatment `motifs[plant,payoff]` onto `must_show.plant_beat/payoff_beat`; WARN unmapped |
+| Q05 (P1) | PIPELINE | `adjacent`/`visible_from` → plate prompt sentences (`location_graph.py:362-367`); no graph authored | A1: `adjacent` / `visible_from` in the same step |
+| Q06 (P1) | PIPELINE | LOCATION_JUMP conflict fixed (`preprod_review.py:158-182`, regex intercut); no `strand` field (0 hits) | (a) beat `strand`; one axis per strand |
+| Q12 (P1) | PIPELINE | `emotion_in`/`emotion_out` 0 hits | (a) scene `emotion_in/out` per lead, reused by the persona cue |
+| Q13 (P1) | PIPELINE | `payoff_v1` WARN (`preprod_review.py:375-400`); unauthored, so only MUST_SHOW_UNSHOWN word overlap runs (1→1) | A1: same as F04, plus `carrier_shot` at compile |
+| S01 (P1) | PIPELINE | `scene_turn` beat field, default `_peak_score` (`director_pass.py:685-696`, test_wp_f); farmer 13/13 and farmer25_s3 8/8 turns are the derived peak (nobody authors it) | A1: chunk schema asks one `scene_turn: true` per scene |
+| S11 (P1) | PIPELINE | turn boost affects close-up choice only; DIALOGUE_NO_MASTER 2, TALKING_HEAD 1, SINGLES_RUN 11, GROUP_SHOT_MISSING 1 unchanged | (c) fill a master/group shot where DIALOGUE_NO_MASTER / GROUP_SHOT_MISSING fire |
+| S12 (P1) | PIPELINE | listener fill uses persona reaction rules (`director_pass.py:1410`, `staging.py:279-283`); no decision on words over the listener's face | (a) L-cut: the end of a long line plays over the listener fill |
+| S14 (P1) | PIPELINE | unchanged bed per location (`cinema_audio_engine.py:450`); no vocal-word lint; AP1 S522/S523 voiced ambience words; L31 AP1 S522/S523 spoke ambience words (QC catches it as DIALOGUE_MISMATCH) | (c) lint vocal words in the ambience of dialogue shots |
+| H16 (P1) | PIPELINE | persona emotion cue only (`persona.py:84`); preprod writes no `performance` (0/55 beats; cue on 2/59 shots) | A1: chunk schema asks one observable `performance` |
+| H18 (P1) | PIPELINE | `dialogue_route` 0 hits | (a) compile sets `dialogue_route` from the addressee plan |
+| H22 (P1) | PIPELINE | dialogue trim follows the line (`screenplay_compiler.py:1236-1242`): SHORT_LINE_LONG_WINDOW 12→0; silent shots still fixed buckets | (a) silent-shot trim from the number of chain steps |
+| H24 (P1) | PIPELINE | light text follows time variant (`location_graph.py:332`); inert without a graph; no practicals | with Q03 |
+| P04 (P1) | PIPELINE | `emotion_line` fills only when a mapped emotion word appears (`screenplay_compiler.py:1052`); 2/59 shots | A1: beat `emotion` field so the cue does not depend on word matching |
+| W02 (P1) | PIPELINE | prop `holder` schema gate exists; farmer25_s3 0/8 holder, no size field | A1: `holder` + size words (with Q09) |
+| F12 (P2) | PIPELINE | unchanged: bible `voice_profile` into prompt; no voice lock before generation (`voice_ref` 0 hits) | one locked voice reference line per character, injected into every dialogue prompt |
+| S05 (P2) | PIPELINE | unchanged: weather only in continuity (`take_chaining.py:364-371`); farmer25_s3 36/59 shots | weather inside the time-variant clause (with Q03) |
+| S21 (P2) | PIPELINE | unchanged: generability rating only | restage fights to one action per shot |
+| S22 (P2) | PIPELINE | unchanged: no `vehicle_id` | vehicles / animals as ledger entries with state |
+| C02 (P2) | PIPELINE | unchanged label-equality check (`screenplay_compiler.py:1884`, `director_pass.py:819-825`); farmer25_s3 JUMP_CUT 2 | director_pass changes size when the same subject cuts under 30 degrees |
+| C08 (P2) | PIPELINE | unchanged: size drift WARN (`blocking.py:491,525`) | rule on the size sequence per scene |
+| C16 (P2) | PIPELINE | super on the first eligible shot, no kind/face-free filter (`master_assembler.py:1250-1268`); AP1 S608; L64 AP1 S608 super ~3 s over an empty yard | skip name supers on non-human and face-free shots |
+| L17 | MODEL | 3C probe: a 30-word line triggers a hard reframe mid-clip (QC catches HARD_CUT) | split lines at a sentence boundary before send |
+| L70 | PIPELINE | agy S415 rendered tighter than S417; rendered size never compared with planned (BLOCKING_COVERAGE_DESIGN.md §6.1) | WARN framing classifier on the take |
+| L72 | PIPELINE | director_pass two-shot bridge not built (BLOCKING_COVERAGE_DESIGN.md §6) | build the bridge beat before lane custody is created |
+| DG threshold (WP_TAKE_DRIFT_GATE.md) | PIPELINE | gate trips only at >= 2 rungs; s2 S601/S610 borderline | WARN band below the trip threshold |
+| N13 | PIPELINE | s3 D13 prop sheet drew a container; D20 identity anchors over gym/barn backgrounds (open) | plain-background and object-only clauses in reference prompts; reference check |
+
+### T (speed / tooling)
+
+Only the drift analysis has a measured per-clip cost. The other ranks are a judgement, not a measurement:
+2 = stalls or blocks a run, 3 = forces a resend or rework, 4 = wasted rounds, seconds or noise.
+
+| rank | ids | origin | wall min per film min | evidence | lightest fix |
+|---|---|---|---|---|---|
+| 1 | L83, DG cost | PIPELINE | up to 0.65 min per film minute per judged take (computed) | ~6.5 s per 10 s clip (L83); 4-4.5 s per clip (WP_TAKE_DRIFT_GATE.md:30) | analyse at 480x270 |
+| 2 | L9 | PIPELINE | not measured; unbounded stall | producer step has no timeout, holds the lease (lane_runner.py:297-310) | step timeout and lease release |
+| 2 | L55 | PIPELINE | not measured; one case held 2 h before 88632288 | residual: runner does not take over journals of other rounds | take over dead-owner journals |
+| 2 | L4, L5 | PIPELINE | not measured; stall / failed wave | resume loses resend waves; partly registered wave fails TAKE_IDENTITY_EXISTS (lane_runner.py:796-824) | persist dynamic waves; credit registered children |
+| 2 | L27, L28, L34, L37 | PIPELINE | not measured; hand steps | no tool binds keyframes_index before autopilot; mixed spec goes stale; no restage verb; 13 shots re-queued by hand | preprod writes the index; views first; restage verb; re-check PASS fingerprints at start |
+| 2 | H15, N8 | PIPELINE | not measured; blocks the run | 12 HARD false positives, off-frame eyeline targets (preprod_review.py:129-144) | skip names used only as eyeline / contact target |
+| 2 | L88-89 | PIPELINE | not measured; blocks the run | s3 stale chunk answers: 4-5 HARD, D5 unproven | regenerate the chunk answers |
+| 2 | L92-93, L98-99 (D8) | PIPELINE | not measured; hand step | lead edit skips RED restage, finish needs --force (preprod_review.py review_gate) | restage after lead edits |
+| 3 | L8 | PIPELINE | not measured; full video resend | risky lines have no planned L/J split | split rule in director_pass |
+| 3 | L78-81, DG redraw | PIPELINE | not measured; redraws a good keyframe | router sends drift to restage_start_still (WP_TAKE_DRIFT_GATE.md:28) | own defect class: re-send the take with the hold-camera correction |
+| 3 | L30 | PIPELINE | not measured; extra still send | residual after 3529102a: still request does not pin aspect | pin aspect in the request |
+| 3 | L59, N14 | MODEL | not measured; wasted attempt | KF_S505 returned 1920x1280; s3 D21 3:2 plate | centre crop to 16:9 at intake when the subject fits |
+| 3 | L47, L44 | PIPELINE | not measured; failed wave | restage / hand promote reuses a take number (KF_S603 t3) | advance take_index past every indexed take |
+| 3 | L48 | PIPELINE | not measured; shot capped | provider restart used the 3rd video attempt (S520) | do not count outages as quality attempts |
+| 3 | L57 | PIPELINE | not measured; accepted takes go stale | any prompt change stales accepted takes (S510/S604/S605) | freeze compiled_prompt for accepted takes |
+| 3 | L23, L33, L36, L49 | PIPELINE | not measured; false flags, hand promote | identity gate on non-lead / small / profile faces and face-free inserts (S510, S518, S520, S609) | mark unverifiable faces SKIPPED_BY_DESIGN |
+| 3 | L62 | PIPELINE | not measured; false HARD | 6 MISSING_ANCHOR_FILE for unused characters | check only characters a shot names |
+| 4 | L68, L69 | PIPELINE | not measured; 1 wasted round (L68) | requeue skips the stale check; max_rounds counted across resumes | requeue re-plans; count rounds per process |
+| 4 | L3 | PIPELINE | not measured | spec re-run on every BUSY retry (92 runs on one wave) | cache spec per wave fingerprint |
+| 4 | L10 | PIPELINE | not measured | blind upload sleep min(90, 3+4 s/MB) (headless_muse_client.py:48-55) | needs real-send proof of a ready signal |
+| 4 | L6, L7 | PIPELINE | not measured; manual repair | no prompt-rewrite executor; promote does not rebind first frame (lane_plan.py:353-381) | writer step with dialogue lock; rebind on promote |
+| 4 | L18 | PIPELINE | not measured | pointer: lane budget double count, stale-probe NO_ACCOUNT_LEASE (state not re-verified) | verify, then fix in the lane budget |
+| 4 | L19, L45 | PIPELINE | not measured | prepared job dir overwritten silently (screenplay_compiler.py:1543-1548); LOW_DISK fails tests | extend the wave guard; pin pytest basetemp |
+| 4 | L102-103, L104-105 | PIPELINE | not measured; small hand step | D7 split noise: 2 of 8 flags on the farmer SRT; no-capital tracks flag every overlap | accept; lead rejoins by speaker |
+
+### S3 (minor or rare)
+
+| ids | origin | evidence | lightest fix |
+|---|---|---|---|
+| F01 (P2) | PIPELINE | unchanged: theme/value_at_stake written (`preprod.py:421`), no consumer | treatment fields theme / value at stake; preprod review WARN when empty |
+| F05 (P2) | PIPELINE | unchanged: `colour_script` 0 hits | per-scene colour line from the treatment into plate and keyframe prompts |
+| F15 (P1) | PIPELINE | bible `kind` read by gates (`studio_face/characters.py:19-35`, `preprod_axis.py:74`, `framing_gate.py:183`); animal pairs gone (PAIR_FACES_AWAY 14→12); preprod never writes `kind` (word fallback only) | A1: bible schema asks `kind` (human/animal/extra) |
+| F16 (P2) | PIPELINE | `pov` 0 hits | scene `pov` field that biases coverage |
+| Q01 (P2) | PIPELINE | `sequence_id` 0 hits | `strand` / sequence id on beats (with Q06) |
+| Q02 (P2) | PIPELINE | `story_day` 0 hits | `story_day` per scene, in the same step as time_variants |
+| Q07 (P2) | PIPELINE | `montage` 0 hits | beat kind `montage` with its own duration rule |
+| Q10 (P2) | PIPELINE | `knows`/`reveals` 0 hits | per-scene `knows` ledger; WARN on reveal before plant |
+| Q11 (P2) | PIPELINE | `relationship` 0 hits in core | scene `status` pair feeding the persona cue |
+| S09 (P2) | PIPELINE | `extras`/`background_action` 0 hits; AP1 B520 crowd listed as a named character | `kind: extra` in the bible; identity gate skips it; background-extras clause |
+| S15 (P2) | PIPELINE | unchanged: `sound_cues` stop at preprod/beat_merge (0 hits in compiler and assembler) | `sound_cues` per beat into prompt and mix |
+| S16 (P2) | PIPELINE | unchanged: film-wide music policy (`music_in` 0 hits) | cue sheet from the treatment into assemble `--bgm` |
+| S17 (P2) | PIPELINE | unchanged: OTS foreground only (`kf_staging.py:88`, `keyframe_composer.py:885`) | one `background_action` per wide |
+| S18 (P2) | PIPELINE | unchanged: fade 22, fade_in 1 | `transition_in` per scene, read by the assembler |
+| S19 (P2) | PIPELINE | unchanged remote/phone contract | `channel: phone` on dialogue: framing rule and audio filter |
+| S20 (P2) | PIPELINE | no per-scene pacing target field | per-scene duration target with WARN |
+| H03 (P2) | PIPELINE | grammar camera rules add angle (`causal_state.py:470-570`); preprod authors none | preprod authors camera angle rules |
+| H05 (P1) | PIPELINE | no `intent` field on shots; staging purpose / fill reason only | (a) compile writes `intent` (source line / fill reason / turn); WARN empty |
+| H20 (P2) | PIPELINE | unchanged: OTS shoulder only | `foreground` field in the layout clause |
+| H27 (P2) | PIPELINE | no protected-action field (restage only) | `must_keep` flag on a beat, honoured by restage |
+| C04 (P2) | PIPELINE | unchanged: lead/post capped at 0.26 s (`cinema_audio_engine.py:1044,1053`) | J/L split from dialogue timing (edit side exists: master_assembler.py:620) |
+| C05 (P2) | PIPELINE | `match_cut`/`action_phase` 0 hits; the roadmap's replacement checklist line is absent | `match_action` field on the cut pair |
+| C13 (P2) | PIPELINE | `continuity_exception` 0 hits | `continuity_exception` waiver with a reason |
+| C14 (P2) | PIPELINE | no absence decision field | `must_show` accepts an absence |
+| C15 (P2) | PIPELINE | SDH / audio description 0 hits | caption track from the sound cues |
+| P02 (P2) | PIPELINE | `want_need`/`arc_change` 0 hits | bible want / need field feeding the persona cue |
+| P03 (P2) | PIPELINE | `speech_style` 0 hits | bible `speech_style`; lint condensed lines against it |
+| P09 (P2) | PIPELINE | no out-of-character check | out-of-character question in the AI review lens |
+| W04 (P2) | PIPELINE | unchanged: narration + story-fact audit | witness ledger derived from presence |
+| W08 (P2) | PIPELINE | no `world_rules.setting` consumer (0 hits) | era / place clause in location `look_verbatim` plus a review lens |
+| L2, L11, L20 | PIPELINE | video refs uncapped (job_dir.py:236-242); ref cap defined 3 times (job_dir.py:51); long view ids DESIGN_ID_INVALID (ref_pack.py) | one shared constant and length check; short-name map |
+| L13, L14, L15, L16 | PIPELINE | 3C probe: no T2V without first frame; no text-only ask; runtime venv lacks vosk (L16 is information only) | none until a shot needs it |
+| L21 | PIPELINE | qc-audit writes without film_ledger_lock (cli.py:1578) | take the lock on the QC side |
+| L24 | PIPELINE | design_exempt clause parsing, fails closed (design_exempt.py:62,90,105) | explicit per-shot `face_exempt` field |
+| L26 | PIPELINE | look text 'head kept low' blocked leads; fixed in the AP1 bible only | lint look_verbatim for pose words |
+| L42 | PIPELINE | crowd listed as a character compared against one face (B520) | identity gate only for named acting characters |
+| L60 | PIPELINE | autopilot ends 'max_rounds used' after a clean round | report DONE when nothing is left |
+| L63 | PIPELINE | assemble targets -16 LUFS (master_assembler.py:590,932), sample gate -14 +-1.5; AP1 -16.6 | loudness target flag plus true-peak limiter |
+| L66 | PIPELINE | acted night / rain dropped with a speaking clause (accepted fail-safe) | split the clause at the verb |
+| L75 | PIPELINE | KF-to-plate check uncalibrated, advisory only; 10 false flags on 276 keyframes | calibrate on side-crop keyframes |
+| L100-101 | PIPELINE | D7 residual: lower-case second cue and overlaps under 0.5 s still merge | extend the split heuristic when seen |
+| DG hard cut (WP_TAKE_DRIFT_GATE.md:27) | PIPELINE | a hard cut inside a take breaks the reference chain | HARD_CUT gate already covers the cut |
+| N12 | PIPELINE | close-up share fell 41 -> 11; effect on screen unknown | watch on the next cut |
+| N15 | PIPELINE | skill checklist id 'C12' collides with inventory C12 | rename the checklist id |
+
+### Log lines with nothing left open
+
+- Closed on main: L25 (964a3f24), L35 and L38 (78a73794), L40 (9f138774), L41 (89139fed), L46 (802586fb), L50 and
+  L51 (compiler fixes), L53 (902b7574), L56 (26b706f7), L67 (the named test passed on 405e2642, 1 passed in 25 s).
+- Information only: L61 (build folders deleted). Headers and pointers: L1, L12, L76-77, L86-87, L96-97.
+- Blank lines carry no item. L31 is under S14, L39 / L43 / L52 / L54 / L58 / L65 / L71 / L73 / L74 under S1, L64 under C16.
+
 ## 1. Answer
 
 **Not closed.**
@@ -252,10 +407,10 @@ in it. "Not re-verified" = the entry was mapped from the log, the code was not r
 | AP1 speech clause drops night/rain derivation | PIPELINE | accepted fail-safe | H13 / S05 |
 | AP1 wardrobe primary-only; solo clause with 2 people; tears → wet | PIPELINE | fixed (`screenplay_compiler.py:1280-1283`, H09, `9f138774`) | closed |
 | 11-26 blocking_v1: rendered vs planned size unchecked; old `shot_id` still wins over the blocking key; two-shot bridge not built; reverse side not drawn; identity refs capped at 2; still↔plate check uncalibrated | PIPELINE | open | H01 / S06 / S07 / H08 |
-| 11-26 QC: ~200 ms AV offset undetected, speaker-lip only WARNING, profile faces | PIPELINE (miss) | open | QC, not a directing row |
-| 11-26 `shows_handover` ignores direction (WP-S) | PIPELINE | open | Q09 |
+| 11-26 QC: ~200 ms AV offset undetected, speaker-lip only WARNING, profile faces | PIPELINE (miss) | open | QC, not a directing row; source: side note `qc_review_gaps_1126.md:27`, not a GAPS_FOUND line |
+| 11-26 `shows_handover` ignores direction (WP-S) | PIPELINE | open | Q09; source: side note `WP_E_S_HANDOFF.md:24`, not a GAPS_FOUND line |
 | 11-27 take drift: router class, correction text, analysis cost, trim choice | PIPELINE | open | N5 |
-| 11-27 D19 / D19b: stale chunk answers (D5 unproven), restage skipped after lead edits (D8), speaker-split residuals (D7) | PIPELINE | open (D2, D7 main cases closed) | outside directing / H15 |
+| 11-27 D19 / D19b: stale chunk answers (D5 unproven), restage skipped after lead edits (D8), speaker-split residuals (D7) | PIPELINE | open; D2 / D7 main cases fixed by 57c7c553, merged on main as 50a495dd during the session | outside directing / H15 |
 | lane and run operations (custody, take index, round caps, requeue, provider restarts, stale fingerprints, flaky test) | PIPELINE | various | outside directing |
 
 ### 7.3 `farmer25_s3` defect ledger
