@@ -509,6 +509,24 @@ class KeyframeComposer:
     # the view names tools/codex_stills.py writes (assets/anchors/views/<char id>__<name>.png)
     _CODEX_VIEW_NAMES = {"front_neutral": "front", "back_ots": "back"}
 
+    @staticmethod
+    def stamp_shot_bindings(project_dir: Path, manifest: Dict[str, Any], kf_id: str, dest: Path,
+                            kf_index: Dict[str, str]) -> List[str]:
+        """L71: after a still ``dest`` was drawn under ``kf_id`` and indexed, record that key for every shot id the index
+        binds to this still (the shot id is ``kf_id`` itself, or its index entry is ``dest``), so the compiler can tell
+        a current shot-id still from a stale one. Returns the stamped shot ids."""
+        from muse_studio.core import keyframe_bindings
+        stamped: List[str] = []
+        for shot in (manifest or {}).get("shots", []):
+            sid, key = shot.get("shot_id"), shot.get("keyframe_key")
+            if not sid or not key or key != kf_id:
+                continue
+            bound = kf_index.get(sid)
+            if sid == kf_id or (bound and Path(str(bound)) == Path(str(dest))):
+                keyframe_bindings.stamp(project_dir, sid, kf_id, str(bound or dest))
+                stamped.append(sid)
+        return stamped
+
     @classmethod
     def _find_view_file(cls, char_info: Dict[str, Any], key: str, anchors_dir: Path) -> Optional[Path]:
         """One view file of a character: the bible's configured name, then the ref_pack naming convention, then the
@@ -1200,6 +1218,7 @@ class KeyframeComposer:
                         dest_p = dirs["keyframes"] / f"{kf_id}.png"
                         write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                         kf_index[kf_id] = str(dest_p)
+                        cls.stamp_shot_bindings(project_dir, manifest, kf_id, dest_p, kf_index)
                         report["keyframes_generated"].append(str(dest_p))
                         for w in kfm.get("warnings", []):    # KF_EXPOSURE_LOW: a warning, the still is kept
                             report.setdefault("warnings", []).append({**w, "id": kf_id})
