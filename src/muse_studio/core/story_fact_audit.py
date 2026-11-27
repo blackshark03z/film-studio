@@ -24,7 +24,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable
 
-STORY_FACT_AUDIT_VERSION = "2026-11-26.8"
+STORY_FACT_AUDIT_VERSION = "2026-11-27.1"
 
 SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
 VO_MODES = {"HYBRID_VO"}
@@ -288,18 +288,26 @@ def _parse_srt_ts(ts: str) -> float | None:
 
 def _srt_cues(srt_path: Path, *, span_s: tuple[float, float] | None = None) -> list[tuple[int, str]]:
     blocks = re.split(r"\r?\n\s*\r?\n", Path(srt_path).read_text(encoding="utf-8-sig"))
-    cues = []
+    parsed: list[tuple[int, str, float | None, float | None]] = []
     for b in blocks:
         lines = [ln.strip() for ln in b.strip().splitlines()]
         if len(lines) >= 3 and "-->" in lines[1]:
-            if span_s is not None:
-                parts = lines[1].split("-->", 1)
-                t0, t1 = _parse_srt_ts(parts[0]), _parse_srt_ts(parts[1])
-                if t0 is not None and t1 is not None and (t1 < span_s[0] - 0.5 or t0 > span_s[1] + 0.5):
-                    continue
+            parts = lines[1].split("-->", 1)
             text = " ".join(lines[2:])
             text = re.sub(r"^[A-Z][\w .'\-]{0,40}:\s+", "", text)        # "Speaker Name: line"
-            cues.append((int(lines[0]) if lines[0].isdigit() else len(cues) + 1, text))
+            parsed.append((int(lines[0]) if lines[0].isdigit() else len(parsed) + 1, text,
+                           _parse_srt_ts(parts[0]), _parse_srt_ts(parts[1])))
+    cues = []
+    for i, (idx, text, t0, t1) in enumerate(parsed):
+        # a cue break inside a number ("She owed $24" / "thousand.") would yield a wrong fact ($24): carry the
+        # next cue's leading scale word back onto this cue so the fact reads as the line says it ($24 thousand)
+        nxt = parsed[i + 1][1].split() if i + 1 < len(parsed) else []
+        if nxt and re.search(r"\d\s*$", text) and re.sub(r"[^a-z]", "", nxt[0].lower()) in _SCALES:
+            text = f"{text} {re.sub(r'[^A-Za-z]', '', nxt[0])}"
+        if span_s is not None and t0 is not None and t1 is not None \
+                and (t1 < span_s[0] - 0.5 or t0 > span_s[1] + 0.5):
+            continue
+        cues.append((idx, text))
     return cues
 
 

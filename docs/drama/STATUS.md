@@ -1,3 +1,20 @@
+# 2026-11-27 evening — WP-MF item 2 (branch claude/wp-mf-preprod-687f3f, child of local_422d2b37)
+- Done: finish carries must_show plant/payoff/carrier, exits, prop holder and listener anchor; story facts said only in
+  silent-shot narration become CAPTION/MISSING findings the model fixes with scene_card_overlay (source words, <=64
+  chars); condense dropping a HIGH fact -> code|CONDENSE_DROPPED_FACT HARD (no waiver); master gate fails HIGH facts that
+  are missing or condensed out (split-cue source-only facts listed, not failed); plan audit ignores a stale master lock;
+  director bridge beat with its own shot is not BEAT_WITHOUT_SHOT; review/director views label fields opening_state /
+  action_summary (the old "opening:" label made lens answers patch "opening" and get rejected every retry).
+- Proof D:/film-work/_dry/s3_mf: open per review r0 50, r1 23, r2 14, r3 12 -> BLOCKED (exit 8), S1 9. "2 weeks"
+  restored by the director as a B001 card in source words; HIGH story facts missing 0.
+- Open (not this WP): director-added __mf_bridge shots stay RED (3 RED_SHOT_OPEN); prop custody across bridges;
+  condense merged Bryce's taunt and Andre's "I'll take it" into one segment L0043 (PIPELINE, condense speaker split) ->
+  owner question raised 3 times; auto does not re-review after a code change (fingerprint has no code version).
+- Codex sol r3 (532c065a^..HEAD): no High; 1 Medium fixed (a number split by a cue break, "$24" / "thousand.",
+  read as $24 so a dropped "$24 thousand" line passed the master; _srt_cues now carries the scale word back).
+- Tests: post_defects_2611, wp_mf carry/director, wp_n, preprod_review, preprod_fast, astra_post_merge_review,
+  provider_boundary_constants, qc_review_gaps -> 220 passed.
+
 # 2026-11-27 afternoon (latest) — final craft plan + S1 merges (coordinator local_422d2b37)
 - Owner asked: review agy craft study, max 2 rounds with gpt-6.2-astra, then close the plan. Done:
   docs/production/FINAL_CRAFT_PLAN_20261127.md (e7a6c3c0). Drama first; auto MP4 default (OTIO later); native audio

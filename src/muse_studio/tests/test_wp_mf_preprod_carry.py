@@ -393,3 +393,26 @@ def test_review_and_director_views_label_beat_fields_by_their_patch_names():
         labels = set(re.findall(r"^\s+([a-z_]+): ", text, re.M)) - {"shots", "props", "sound", "VO", "silent"}
         assert {"action_summary", "opening_state"} <= labels
         assert labels <= set(rv.PATCH_FIELDS) | set(pd.BEAT_FIELDS), labels
+
+
+def test_a_number_split_by_a_cue_break_reads_whole_and_a_dropped_line_still_fails(tmp_path):
+    """Codex r3: cues "The price is $24" / "thousand." gave the fact $24, so the dropped line "$24 thousand" did not
+    match it and the master passed with the price gone. The cue reader now carries the scale word back."""
+    srt = tmp_path / "source.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nThe price is $24\n\n"
+                   "2\n00:00:02,000 --> 00:00:04,000\nthousand.\n\n"
+                   "3\n00:00:05,000 --> 00:00:07,000\nHe walked home.\n", encoding="utf-8")
+    cues = sfa._srt_cues(srt)
+    assert cues[0] == (1, "The price is $24 thousand")
+    money = [f for f in sfa.extract_facts(cues[0][1]) if f["kind"] == "MONEY"]
+    assert [f["value"] for f in money] == [24000]
+    pdir = tmp_path / "preprod"
+    pdir.mkdir()
+    full = [{"id": "L1", "kind": "text", "text": "The price is $24 thousand.", "cues": [1, 2], "start_s": 0.0},
+            {"id": "L2", "kind": "text", "text": "He walked home.", "cues": [3], "start_s": 5.0}]
+    (pdir / "segments_full.json").write_text(json.dumps(full), encoding="utf-8")
+    (pdir / "segments.json").write_text(json.dumps(full[1:]), encoding="utf-8")
+    fact = dict(money[0], shot_id=None, srt_cue=1, severity="HIGH", status="MISSING_CARRIER")
+    assert rv.dropped_segment(tmp_path, fact)["id"] == "L1"
+    # a cue that does not end on a number keeps its text
+    assert sfa._srt_cues(srt, span_s=(5.0, 7.0)) == [(3, "He walked home.")]
