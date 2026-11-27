@@ -91,7 +91,7 @@ def test_prop_and_add_prop_ops_clear_the_findings(tmp_path):
     beats[1]["action_summary"] = "A dog trots past the truck."
     assert len(_rows(bible, beats)) == 2
     nb, nbeats, rec, errs = pd.apply_ops(bible, beats, [
-        {"op": "prop", "id": "PROP_TRUCK", "kind": "vehicle", "look": LOOK, "state": "parked"},
+        {"op": "prop", "prop_id": "PROP_TRUCK", "kind": "vehicle", "look": LOOK, "state": "parked"},
         {"op": "add_prop", "id": "PROP_DOG", "name": "farm dog", "kind": "animal", "look": "a lean brown dog, knee high",
          "state": "alert", "keywords": ["dog"]}], segs, open_keys={})
     assert errs == [] and rec["applied"] == 2
@@ -107,8 +107,9 @@ def test_bad_entity_ops_are_rejected(tmp_path):
     good = {"op": "add_prop", "id": "PROP_DOG", "name": "dog", "kind": "animal", "look": "brown", "state": "alert",
             "keywords": ["dog"]}
     bad = [{**good, "id": "dog"}, {**good, "id": "PROP_TOWEL"}, {**good, "kind": "object"}, {**good, "look": ""},
-           {**good, "keywords": []}, {"op": "prop", "id": "PROP_TOWEL", "kind": "beast"},
-           {"op": "prop", "id": "PROP_TOWEL", "look": " "}]
+           {**good, "keywords": []}, {"op": "prop", "prop_id": "PROP_TOWEL", "kind": "beast"},
+           {"op": "prop", "prop_id": "PROP_TOWEL", "look": " "}]
+    assert pd.apply_ops(bible, beats, [good], segs, open_keys={})[3] == []     # the base op itself is valid
     for op in bad:
         _, _, _, errs = pd.apply_ops(bible, beats, [op], segs, open_keys={})
         assert errs, op

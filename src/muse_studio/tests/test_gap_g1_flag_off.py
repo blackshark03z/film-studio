@@ -94,9 +94,9 @@ def test_g1_ops_are_unknown_and_a_replay_ignores_them_without_the_flag(tmp_path)
     kept = copy.deepcopy(bible)
     nb, _, _, errs = pd.apply_ops(bible, beats, ops, segs)     # replay of patches accepted while the flag was on
     assert errs == [] and nb == kept
-    _, _, _, errs = pd.apply_ops(bible, beats, [{"op": "prop", "id": "PROP_TOWEL", "kind": "vehicle"}], segs,
+    _, _, _, errs = pd.apply_ops(bible, beats, [{"op": "prop", "prop_id": "PROP_TOWEL", "kind": "vehicle"}], segs,
                                  open_keys={})
-    assert errs
+    assert errs and "prop needs locations and/or holder_tracking" in errs[0]
 
 
 def test_preprod_task_files_are_unchanged_by_a_false_flag(tmp_path):
@@ -105,12 +105,14 @@ def test_preprod_task_files_are_unchanged_by_a_false_flag(tmp_path):
         proj.mkdir(parents=True)
         (proj / "story_bible.json").write_text(json.dumps({"world_rules": rules}), encoding="utf-8")
         P, _, _ = _prepared(root)
-        return {n: (P / "preprod" / "tasks" / n).read_text(encoding="utf-8").replace(str(root), "<R>")
-                for n in ("bible_task.md",)}
+        text = (P / "preprod" / "tasks" / "bible_task.md").read_text(encoding="utf-8")
+        for spelled in (str(root.resolve()), root.resolve().as_posix(), str(root), root.as_posix()):
+            text = text.replace(spelled, "<R>")
+        return text
 
     off = files(tmp_path / "a", {"gap_g1_v1": False})
     plain = files(tmp_path / "b", {})
     on = files(tmp_path / "c", {"gap_g1_v1": True})
-    assert off == plain and "gap_g1_v1" not in plain["bible_task.md"]
-    assert "gap_g1_v1" in on["bible_task.md"]
+    assert off == plain and "gap_g1_v1" not in plain
+    assert "gap_g1_v1" in on
     assert pp.bible_schema() == pp.bible_schema(g1=False)
