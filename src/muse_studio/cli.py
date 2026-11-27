@@ -566,6 +566,20 @@ def cmd_preprod(args) -> int:
     except ImportError:  # pragma: no cover
         from core import preprod as pp
     project_dir = Path(args.project_dir).resolve()
+    if args.preprod_cmd == "auto":
+        try:
+            from .core import preprod_director as pdir
+        except ImportError:  # pragma: no cover
+            from core import preprod_director as pdir
+        code, info = pdir.auto_step(project_dir, srt=Path(args.srt) if args.srt else None, force=args.force,
+                                    audio_mode=args.audio_mode, cinematic_cutaways=args.cinematic_cutaways,
+                                    wave_size=args.wave_size, director=args.director)
+        if code == pdir.EXIT_WAIT:
+            for line in pdir.wait_lines(info):
+                print(line)
+        else:
+            print(info["summary"])
+        return code
     if args.preprod_cmd == "prepare":
         project_dir.mkdir(parents=True, exist_ok=True)
         man = pp.prepare(project_dir, Path(args.srt).resolve(),
@@ -2398,7 +2412,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre_rv.add_argument("--cinematic-cutaways", action="store_true")
     p_pre_rv.add_argument("--prepare", action="store_true", help="Rewrite the lens tasks (after a new finish)")
     p_pre_rv.add_argument("--code-only", action="store_true", help="Deterministic checks only, no lens answers")
-    for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st, p_pre_wv, p_pre_ax, p_pre_rv):
+    p_pre_auto = pre_sub.add_parser(
+        "auto", help="Model-first preprod (WP-MF): prepare -> waves -> finish -> review -> director rounds -> verdict; "
+                     "exit 2 = answer the printed tasks and re-run, 0 PASS, 7 WARN, 8 BLOCKED")
+    p_pre_auto.add_argument("project_dir")
+    p_pre_auto.add_argument("--srt", default=None, help="Source .srt / script (only when the project is not prepared)")
+    p_pre_auto.add_argument("--force", action="store_true",
+                            help="Run even when takes exist / beats.json was edited outside preprod")
+    p_pre_auto.add_argument("--audio-mode", default="native_drama", choices=["native_drama", "hybrid_narrated"])
+    p_pre_auto.add_argument("--cinematic-cutaways", action="store_true")
+    p_pre_auto.add_argument("--wave-size", type=int, default=4)
+    p_pre_auto.add_argument("--director", dest="director", action=argparse.BooleanOptionalAction, default=True,
+                            help="Set world_rules.model_first_preprod_v1 and run the director loop (default on); "
+                                 "--no-director stops after the first review")
+    for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st, p_pre_wv, p_pre_ax, p_pre_rv, p_pre_auto):
         _p.set_defaults(func=cmd_preprod)
 
     p_norm = sub.add_parser("normalize-srt")
