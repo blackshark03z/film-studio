@@ -30,6 +30,19 @@ SPOKEN_MODES = {"NATIVE_DIALOGUE", "DIALOGUE", "LIPSYNC", "HYBRID_VO"}
 VO_MODES = {"HYBRID_VO"}
 TEXT_FIELDS = ("scene_card_overlay",)  # only overlay actually burned into the master by MasterAssembler
 SCENE_CARD_MIN_CLIP_S = 0.6            # MasterAssembler scales scene_card_overlay down to 0.6s clips
+CARD_READ_CPS = 25.0                   # a fact card must stay up for len(text) / 25 s (fast reading) ...
+CARD_READ_MIN_S = 1.0                  # ... and never less than 1 s
+
+
+def card_read_s(text: str) -> float:
+    """Seconds a burned-in card needs to be read."""
+    return max(CARD_READ_MIN_S, len(" ".join(str(text or "").split())) / CARD_READ_CPS)
+
+
+def card_window_s(clip_dur: float) -> float:
+    """Seconds MasterAssembler shows a scene_card_overlay on a clip of ``clip_dur`` s (same t0 / t1 rule)."""
+    d = float(clip_dur)
+    return max(0.0, min(2.85, d - 0.15) - min(0.25, max(0.05, d * 0.15)))
 
 _UNITS = {
     "dollar": "money", "dollars": "money", "buck": "money", "bucks": "money", "grand": "money",
@@ -198,8 +211,12 @@ def shot_carriers(
     *,
     rendered_card_texts: dict[str, str] | None = None,
     trimmed_durations: dict[str, float] | None = None,
+    rendered_shot_ids: set[str] | None = None,
 ) -> list[tuple[str, str]]:
-    """``[(field, text)]`` the audience hears or reads in this shot."""
+    """``[(field, text)]`` the audience hears or reads in this shot. ``rendered_shot_ids`` (the master lock's
+    shot_timeline): a shot that is not in the master carries nothing."""
+    if rendered_shot_ids is not None and str(shot.get("shot_id") or "") not in rendered_shot_ids:
+        return []
     mode = str(shot.get("audio_mode") or "").upper()
     out = []
     if shot.get("dialogue") and mode in SPOKEN_MODES:
@@ -299,12 +316,14 @@ def audit(
     *,
     rendered_card_texts: dict[str, str] | None = None,
     trimmed_durations: dict[str, float] | None = None,
+    rendered_shot_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     chars = chars or []
     carriers = [
         (s.get("shot_id"), f, t)
         for s in shots
-        for f, t in shot_carriers(s, rendered_card_texts=rendered_card_texts, trimmed_durations=trimmed_durations)
+        for f, t in shot_carriers(s, rendered_card_texts=rendered_card_texts, trimmed_durations=trimmed_durations,
+                                  rendered_shot_ids=rendered_shot_ids)
     ]
     facts: list[dict[str, Any]] = []
     sources = [(s.get("shot_id"), str(s.get("narration") or ""), s) for s in shots if s.get("narration")]
@@ -440,6 +459,18 @@ def _resolve_lock_cards(project: Path, master_path: Path | None = None) -> tuple
     return cards, None
 
 
+def _lock_shot_ids(master_path: Path) -> set[str] | None:
+    """Shot ids in the verified master's ``shot_timeline`` (None for an older lock without one: no filter)."""
+    try:
+        doc = json.loads((Path(master_path).parent / "master_lock.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    tl = doc.get("shot_timeline") if isinstance(doc, dict) else None
+    if not isinstance(tl, list) or not tl:
+        return None
+    return {str(t["shot_id"]) for t in tl if isinstance(t, dict) and t.get("shot_id")}
+
+
 def audit_project(project: Path, srt_path: Path | None = None, master_path: Path | None = None) -> dict[str, Any]:
     project = Path(project)
     manifest = json.loads((project / "shots_manifest.json").read_text(encoding="utf-8"))
@@ -480,7 +511,9 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
             srt_error = f"{type(e).__name__}: {e}"[:200]
     else:
         srt_error = "FileNotFoundError: no source_srt_path in story_bible.json and no final/*.srt found"
-    res = audit(shots, chars, cues, rendered_card_texts=rendered_cards, trimmed_durations=trimmed_durs or None)
+    rendered_ids = _lock_shot_ids(Path(master_path)) if (master_path is not None and not lock_error) else None
+    res = audit(shots, chars, cues, rendered_card_texts=rendered_cards, trimmed_durations=trimmed_durs or None,
+                rendered_shot_ids=rendered_ids)
     res["source_srt"] = str(srt_path) if srt_path else None
     if use_span and excerpt_span is not None:
         res["source_span_s"] = [round(excerpt_span[0], 3), round(excerpt_span[1], 3)]

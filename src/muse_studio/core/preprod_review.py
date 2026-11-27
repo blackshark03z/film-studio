@@ -634,8 +634,27 @@ def story_fact_findings(project_dir: Path, blocking: bool = False) -> List[Dict[
         shot_beat: Dict[str, str] = {}
         if blocking:
             man = P._read_json(Path(project_dir) / "shots_manifest.json")
-            shot_beat = {str(s.get("shot_id")): P._source_beat_id(s) for s in (man.get("shots") or [])
-                         if isinstance(s, dict)}
+            beats = P._read_json(Path(project_dir) / "beats.json")
+            beats = beats.get("beats") if isinstance(beats, dict) else beats
+            bmap = {str(b.get("beat_id")): b for b in beats or [] if isinstance(b, dict) and b.get("beat_id")}
+            for s in man.get("shots") or []:
+                if not isinstance(s, dict):
+                    continue
+                # the shot's own beat when beats.json has it (a model split B1__mf_split1), else its source beat
+                # (director_pass inserts B1__dp_establish1); a beat beats.json lacks is not patchable: WARN
+                bid = str(s.get("beat_id") or "")
+                bid = bid if bid in bmap else str(P._source_beat_id(s) or "")
+                if bid in bmap:
+                    shot_beat[str(s.get("shot_id"))] = bid
+                    card = " ".join(str(bmap[bid].get("scene_card_overlay") or "").split())
+                    dur = s.get("target_trim_duration_s") if s.get("target_trim_duration_s") is not None                         else s.get("duration_s")
+                    if card and " ".join(str(s.get("scene_card_overlay") or "").split()) == card                             and isinstance(dur, (int, float)) and not isinstance(dur, bool)                             and _sfa.card_window_s(dur) < _sfa.card_read_s(card):
+                        out.append(_finding(
+                            "CAPTION_UNREADABLE", "HARD", bid,
+                            f"scene_card_overlay '{card[:80]}' ({len(card)} chars) needs "
+                            f"{_sfa.card_read_s(card):.1f} s to read but shot {s.get('shot_id')} "
+                            f"({float(dur):.1f} s) shows a card for {_sfa.card_window_s(dur):.1f} s: shorten it "
+                            f"or put it on a longer shot", str(s.get("shot_id"))))
         hard_by_shot: Dict[str, List[Dict[str, Any]]] = {}
         for f in facts:
             # only a fact on a compiled shot (its beat is patchable); a cue whose segment the condense step dropped

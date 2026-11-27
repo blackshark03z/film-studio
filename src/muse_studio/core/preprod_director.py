@@ -82,7 +82,7 @@ EXIT_PASS, EXIT_WAIT, EXIT_REJECTED, EXIT_ERROR, EXIT_WARN, EXIT_BLOCKED = 0, 2,
 BEAT_FIELDS = ("opening_state", "action_summary", "framing", "gaze", "gaze_target", "listener_anchor", "listener_side",
                "addressee", "characters_present", "prop_states", "camera_angle", "subtext", "foreground_element",
                "location", "blocking", "time_of_day", "scene_card_overlay")
-CAPTION_MAX = 90  # scene_card_overlay: one short on-picture line the master burns in
+CAPTION_MAX = 64  # scene_card_overlay: one line the master burns in for <= 2.6 s; 64 chars read in it at 25 cps
 TEXT_FIELDS = ("dialogue", "narration", "sound_cues")
 CHAR_ATTRS = ("injury", "wet", "dirty", "wardrobe")
 OPS = ("set", "merge", "split", "insert_bridge", "location_graph", "character_state", "must_show", "prop",
@@ -225,12 +225,23 @@ def source_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[st
     return errs
 
 
+def _sigs(found: Sequence[Mapping[str, Any]]) -> List[str]:
+    return sorted(f"{f.get('key')}" + chr(9) + str(f.get("finding") or "") for f in found)
+
+
 def _caption_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]],
                    segments: Sequence[Mapping[str, Any]]) -> List[str]:
     """A caption (scene_card_overlay) only restates the source: every money / deadline / number / stake / name fact in
     a new or changed caption must be stated by some source segment of the film."""
     old = {b.get("beat_id"): str(b.get("scene_card_overlay") or "") for b in before}
     source = [str(s.get("text") or "") for s in segments]
+    # a shot's narration joins its text segments around sound tags ("$24 [sighs] thousand"): accept a fact the
+    # joined text states, per chapter in source order
+    by_ch: Dict[str, List[str]] = {}
+    for sg in segments:
+        if str(sg.get("kind") or "text") == "text" and sg.get("text"):
+            by_ch.setdefault(str(sg.get("chapter_id") or ""), []).append(str(sg["text"]))
+    source += [" ".join(v) for v in by_ch.values()]
     errs: List[str] = []
     for b in after:
         cap = str(b.get("scene_card_overlay") or "")
@@ -851,7 +862,9 @@ in one patch, and fix cross-chunk continuity the chunk agents could not see:
   the document or object that states it when the beat has no picture of it. A caption may only restate facts the
   source states. `scene_card_overlay` is the only on-picture text the master burns in and the audit counts
   (`insert_text`, `super_text`, `title_card`, `on_screen_text` are never rendered; a voice-over exists only in a
-  hybrid_narrated film); a card that differs from the previous shot's card also starts a new continuity scene.
+  hybrid_narrated film); a card that differs from the previous shot's card also starts a new continuity scene. The
+  master shows a card for at most 2.6 s and it must be readable at 25 characters a second (CAPTION_UNREADABLE):
+  keep it short and on a shot of 3 s or more.
 
 ## Hard rules
 - Never change source words: dialogue, narration and sound text, the speaker and the segment ids are not patch fields.
@@ -1138,7 +1151,8 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
             st["reviewed_for"] = st["review_for"]
             found = open_findings(project_dir)
             st["reviews"] = [r for r in st["reviews"] if r["round"] != st["round"]] + [
-                {"round": st["round"], "counts": _counts(found), "keys": sorted(f["key"] for f in found)}]
+                {"round": st["round"], "counts": _counts(found), "keys": sorted(f["key"] for f in found),
+                 "sigs": _sigs(found)}]
             _save_state(project_dir, st)
         found = open_findings(project_dir)
         waived = recorded_waivers(project_dir)
@@ -1150,7 +1164,9 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         if st["round"] >= max_rounds:
             return _verdict(project_dir, st, found, f"{max_rounds} director rounds done")
         prev = [r for r in st["reviews"] if r["round"] == st["round"] - 1]
-        if prev and prev[0]["keys"] == sorted(f["key"] for f in found):
+        # same keys AND same text: a grouped finding whose fact list shrank is progress (one key, fewer facts)
+        if prev and prev[0].get("sigs", prev[0]["keys"]) == (_sigs(found) if "sigs" in prev[0]
+                                                            else sorted(f["key"] for f in found)):
             return _verdict(project_dir, st, found, f"no progress in round {st['round']} (same open findings)")
         rnd = st["round"] + 1
         ans = director_answer(project_dir, rnd)

@@ -209,6 +209,7 @@ def test_fact_without_a_compiled_shot_stays_warn(tmp_path, monkeypatch):
     """A HIGH fact only in a source cue the condense step dropped has no patchable beat: WARN, never a dead S1."""
     (tmp_path / "shots_manifest.json").write_text(json.dumps({"shots": [{"shot_id": "S002", "beat_id": "B002"}]}),
                                                   encoding="utf-8")
+    (tmp_path / "beats.json").write_text(json.dumps([{"beat_id": "B002"}]), encoding="utf-8")
     monkeypatch.setattr(sfa, "audit_project", lambda project_dir, *a, **kw: {"facts": [
         {"shot_id": None, "srt_cue": 3, "kind": "DEADLINE", "text": "2 weeks", "severity": "HIGH",
          "status": "MISSING_CARRIER"},
@@ -220,3 +221,89 @@ def test_fact_without_a_compiled_shot_stays_warn(tmp_path, monkeypatch):
         for k, t in (("MONEY", "$24,800"), ("DEADLINE", "30 days"), ("STAKE", "auction"))]})
     rows = rv.story_fact_findings(tmp_path, blocking=True)
     assert len(rows) == 1 and all(t in rows[0]["finding"] for t in ("$24,800", "30 days", "auction"))
+
+
+# ------------------------------------------------------------------------------------------------ Codex review fixes
+def test_hard_fact_names_the_beat_beats_json_has(tmp_path, monkeypatch):
+    """A model split keeps its own beat id; a director_pass insert maps to its source beat; an unknown beat is WARN."""
+    shots = [{"shot_id": "S1", "beat_id": "B1__mf_split1"}, {"shot_id": "S2", "beat_id": "B2__dp_establish1"},
+             {"shot_id": "S3", "beat_id": "B9"}]
+    (tmp_path / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
+    (tmp_path / "beats.json").write_text(json.dumps([{"beat_id": "B1__mf_split1"}, {"beat_id": "B2"}]),
+                                         encoding="utf-8")
+    monkeypatch.setattr(sfa, "audit_project", lambda project_dir, *a, **kw: {"facts": [
+        {"shot_id": sid, "kind": "MONEY", "text": "$500", "severity": "HIGH", "status": "MISSING_CARRIER"}
+        for sid in ("S1", "S2", "S3")]})
+    rows = rv.story_fact_findings(tmp_path, blocking=True)
+    assert sorted((r["severity"], r["beat_id"], r["shot_id"]) for r in rows) == [
+        ("HARD", "B1__mf_split1", "S1"), ("HARD", "B2", "S2"), ("WARN", None, "S3")]
+
+
+def test_card_too_long_for_its_shot_is_hard(tmp_path, monkeypatch):
+    card = "FINAL NOTICE: 30 DAYS. PAY $24,800 OR PUBLIC AUCTION."
+    shots = [{"shot_id": "S1", "beat_id": "B1", "scene_card_overlay": card, "target_trim_duration_s": 1.5},
+             {"shot_id": "S2", "beat_id": "B2", "scene_card_overlay": card, "target_trim_duration_s": 3.5},
+             {"shot_id": "S3", "beat_id": "B3", "scene_card_overlay": "PORCH", "target_trim_duration_s": 1.0}]
+    (tmp_path / "shots_manifest.json").write_text(json.dumps({"shots": shots}), encoding="utf-8")
+    (tmp_path / "beats.json").write_text(json.dumps([{"beat_id": "B1", "scene_card_overlay": card},
+                                                     {"beat_id": "B2", "scene_card_overlay": card},
+                                                     {"beat_id": "B3"}]), encoding="utf-8")
+    monkeypatch.setattr(sfa, "audit_project", lambda project_dir, *a, **kw: {"facts": []})
+    rows = rv.story_fact_findings(tmp_path, blocking=True)
+    assert [(r["class"], r["severity"], r["beat_id"]) for r in rows] == [("CAPTION_UNREADABLE", "HARD", "B1")]
+    assert rv.story_fact_findings(tmp_path, blocking=False) == []
+    assert sfa.card_window_s(3.5) >= sfa.card_read_s(card) > sfa.card_window_s(1.5)
+    assert sfa.card_read_s("x" * pd.CAPTION_MAX) <= sfa.card_window_s(3.0)
+
+
+def test_partial_fix_of_a_grouped_finding_is_progress():
+    a = [{"key": "code|MISSING_CARRIER|B2|S2", "finding": "HIGH MONEY '$24,800', DEADLINE '30 days' (shot S2)"}]
+    b = [{"key": "code|MISSING_CARRIER|B2|S2", "finding": "HIGH MONEY '$24,800' (shot S2)"}]
+    assert sorted(f["key"] for f in a) == sorted(f["key"] for f in b) and pd._sigs(a) != pd._sigs(b)
+
+
+def test_caption_guard_accepts_a_fact_split_by_a_sound_tag():
+    segs = [{"id": "L1", "kind": "text", "text": "She owed $24", "chapter_id": "CH01"},
+            {"id": "L2", "kind": "sound", "text": "[sighs]", "chapter_id": "CH01"},
+            {"id": "L3", "kind": "text", "text": "thousand.", "chapter_id": "CH01"}]
+    before = [{"beat_id": "B1"}]
+    assert pd._caption_guard(before, [{"beat_id": "B1", "scene_card_overlay": "$24 thousand owed"}], segs) == []
+    assert pd._caption_guard(before, [{"beat_id": "B1", "scene_card_overlay": "$25 thousand owed"}], segs)
+
+
+def test_audit_credits_only_shots_in_the_master():
+    shots = [{"shot_id": "S1", "narration": "She owed $500.", "audio_mode": "SILENT_ACTION"},
+             {"shot_id": "S2", "dialogue": "She owed $500.", "audio_mode": "NATIVE_DIALOGUE"}]
+    assert sfa.audit(shots)["missing_high"] == 0
+    res = sfa.audit(shots, rendered_shot_ids={"S1"})
+    assert res["missing_high"] >= 1 and any(f["kind"] == "MONEY" and f["status"] == "MISSING_CARRIER"
+                                            for f in res["facts"])
+
+
+def _gate_with(tmp_path, monkeypatch, facts, super_log=()):
+    out = tmp_path / "MASTER_OUTPUT" / "final_master_1080p.mp4"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    (out.parent / "master_lock.json").write_text(json.dumps({"super_log": list(super_log)}), encoding="utf-8")
+    monkeypatch.setattr(sfa, "audit_project", lambda project, srt_path=None, master_path=None: {
+        "missing_high": sum(f["status"] == "MISSING_CARRIER" for f in facts), "facts": facts})
+    return cli._master_story_fact_gate(tmp_path, {"world_rules": {pd.FLAG: True}}, out)
+
+
+def test_master_gate_lists_condensed_out_cue_without_failing(tmp_path, monkeypatch):
+    gate = _gate_with(tmp_path, monkeypatch, [{"shot_id": None, "srt_cue": 3, "kind": "DEADLINE", "text": "2 weeks",
+                                              "severity": "HIGH", "status": "MISSING_CARRIER"}])
+    assert gate["ok"] is True and gate["missing_high"] == 0
+    assert gate["source_only"] == [{"kind": "DEADLINE", "text": "2 weeks", "srt_cue": 3}]
+
+
+def test_master_gate_fails_a_card_too_short_to_read(tmp_path, monkeypatch):
+    card = "FINAL NOTICE: 30 DAYS. PAY $24,800 OR PUBLIC AUCTION."
+    fact = {"shot_id": "S2", "kind": "MONEY", "text": "$24,800", "severity": "HIGH", "status": "CARRIED",
+            "carriers": [{"shot_id": "S2", "field": "scene_card_overlay"}]}
+    short = [{"shot_id": "S2", "kind": "card", "t0_s": 0.09, "t1_s": 0.45, "text": card}]
+    gate = _gate_with(tmp_path, monkeypatch, [fact], short)
+    assert gate["ok"] is False and gate["unreadable"][0]["shot_id"] == "S2"
+    long = [{"shot_id": "S2", "kind": "card", "t0_s": 0.25, "t1_s": 2.85, "text": card}]
+    assert _gate_with(tmp_path, monkeypatch, [fact], long)["ok"] is True
+    spoken = dict(fact, carriers=[{"shot_id": "S2", "field": "scene_card_overlay"}, {"shot_id": "S5", "field": "dialogue"}])
+    assert _gate_with(tmp_path, monkeypatch, [spoken], short)["ok"] is True

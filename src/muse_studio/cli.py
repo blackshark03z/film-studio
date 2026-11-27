@@ -2155,9 +2155,10 @@ def _assemble(args) -> int:
 
 def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[Dict[str, Any]]:
     """WP-MF item 2: with ``model_first_preprod_v1`` the master runs ``story_fact_audit --fail-on-missing-high`` on the
-    assembled MP4 (cards credited from its master_lock.json). None with the flag off (no change); ``ok`` False on any
-    HIGH fact without a carrier, an unread SRT or an unverified master lock. The full report is written next to the
-    master as ``story_fact_audit.json``."""
+    assembled MP4 (cards credited from its master_lock.json, carriers only from shots in its shot_timeline). None with
+    the flag off (no change); ``ok`` False on any HIGH fact of a compiled shot without a carrier, a HIGH fact carried
+    only by a card shown too briefly to read, an unread SRT or an unverified master lock. The full report is written
+    next to the master as ``story_fact_audit.json``."""
     rules = (bible or {}).get("world_rules") if isinstance(bible, dict) else None
     if not (isinstance(rules, dict) and rules.get("model_first_preprod_v1") is True):
         return None
@@ -2172,13 +2173,45 @@ def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[D
         report_path.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
     except OSError:
         report_path = None
-    missing = [f for f in rep.get("facts") or [] if isinstance(f, dict) and f.get("severity") == "HIGH"
-               and f.get("status") == "MISSING_CARRIER"]
+    from .core.story_fact_audit import card_read_s
+    high = [f for f in rep.get("facts") or [] if isinstance(f, dict) and f.get("severity") == "HIGH"]
+    # a fact only an SRT cue states (shot_id None) is a line the condense step dropped: the film no longer says it and
+    # preprod cannot caption it (WARN there), so it is listed but does not fail the master
+    missing = [f for f in high if f.get("status") == "MISSING_CARRIER" and f.get("shot_id")]
+    source_only = [f for f in high if f.get("status") == "MISSING_CARRIER" and not f.get("shot_id")]
+    # a fact carried only by burned-in cards must stay up long enough to read (lock super_log t0 / t1)
+    cards: Dict[str, Dict[str, Any]] = {}
+    try:
+        lock = json.loads((Path(out_mp4).parent / "master_lock.json").read_text(encoding="utf-8"))
+        cards = {str(x.get("shot_id")): x for x in lock.get("super_log") or []
+                 if isinstance(x, dict) and x.get("kind") == "card"}
+    except (OSError, ValueError, AttributeError):
+        cards = {}
+    unreadable = []
+    for f in high:
+        hits = f.get("carriers") or [] if f.get("status") == "CARRIED" else []
+        if not hits or any(h.get("field") != "scene_card_overlay" for h in hits):
+            continue
+        def _shown(h: Dict[str, Any]) -> float:
+            c = cards.get(str(h.get("shot_id"))) or {}
+            try:
+                return float(c.get("t1_s")) - float(c.get("t0_s"))
+            except (TypeError, ValueError):
+                return 0.0
+        best = max(hits, key=_shown)
+        c = cards.get(str(best.get("shot_id"))) or {}
+        need = card_read_s(str(c.get("text") or ""))
+        if _shown(best) < need:
+            unreadable.append({"kind": f.get("kind"), "text": f.get("text"), "shot_id": best.get("shot_id"),
+                               "shown_s": round(_shown(best), 2), "needs_s": round(need, 2)})
     errors = {k: rep[k] for k in ("srt_error", "lock_error", "audit_error") if rep.get(k)}
-    ok = not errors and int(rep.get("missing_high") or 0) == 0
-    return {"ok": ok, "missing_high": int(rep.get("missing_high") or 0), **errors,
+    ok = not errors and not missing and not unreadable
+    return {"ok": ok, "missing_high": len(missing), **errors,
             "missing": [{k: f.get(k) for k in ("kind", "text", "shot_id") if f.get(k) is not None}
                         for f in missing][:20],
+            **({"unreadable": unreadable[:20]} if unreadable else {}),
+            **({"source_only": [{"kind": f.get("kind"), "text": f.get("text"), "srt_cue": f.get("srt_cue")}
+                                for f in source_only][:20]} if source_only else {}),
             "report": str(report_path) if report_path else None}
 
 
