@@ -1,6 +1,6 @@
 # WP G3 "compiler + refs" — design (flag `world_rules.gap_g3_v1`, default OFF)
 
-Status: DESIGN ONLY (2026-11-28). No code is changed until the coordinator sends `GO base=<sha>`.
+Status: IMPLEMENTED (2026-11-28) on branch `claude/gap-g3-compiler-6c82bc`; see "As built" below. Original design text kept.
 Owned files: `causal_state.py`, `screenplay_compiler.py`, `ref_pack.py`, `keyframe_composer.py`.
 Not touched: `preprod*.py`, `blocking.py`, `director_pass.py`, `studio_face/`, `lane_*.py`, `master_assembler.py`.
 
@@ -141,3 +141,28 @@ in the background.
 - F12 cannot pass a voice sample: Muse adapter has no audio-reference field (WARN + doc only).
 - F03 size bias in the compiler is limited to un-framed beats and a mismatch WARN: authored framing belongs to
   `director_pass.py` (G2). `chapter_charge` is exported for that file.
+
+## As built (differences from the design above)
+Tests: `src/muse_studio/tests/test_gap_g3_v1.py` (16 tests; one file instead of the three planned). Flag helper:
+`causal_state.gap_g3_enabled(bible)`; same helper in `ref_pack.gap_g3_enabled`.
+- **F03.** `causal_state.chapter_charge / charge_band / read_charge` (no change to `read_treatment`; the compiler calls
+  `read_charge(treatment_dir)` only under the flag, so the OFF path is untouched). Compiler: `charge_default_framing` (unframed
+  beats only: high -> Medium Close-up, low -> Medium Wide Shot), `charge_trim` (long use only: high caps the default trim at
+  6.5 s, low raises it to 8.5 s; an authored `target_trim_duration_s` wins), peak-chapter `is_climax` fallback when the
+  treatment has no climax, `charge_size_warnings` -> `CHARGE_SIZE_MISMATCH` in `coverage_warnings`.
+- **N13.** `ref_pack._prop_prompt(prop, strict)` + `object_only_desc`; character anchor setting is the plain grey backdrop
+  under the flag (`keyframe_composer.plan_missing_character_anchors`); `ref_pack.prop_ground_check` is wired at the
+  `keyframe_composer` setups intake (error `PROP_SHEET_BACKGROUND`).
+- **insert-face.** `_is_face_free_insert_v2` (flag only) + gaze/lips scrub in the generic silent-beat branch: no
+  `locked_gaze`, silence clause "No speech sound.", hold clause names the framing instead of "posture and gaze".
+- **F12.** `voice_pin_warnings` -> `VOICE_PIN_UNSUPPORTED`, `VOICE_PROFILE_MISSING`, `VOICE_PROFILE_SHARED`;
+  `boundary/muse.json` gets `audio_reference: false`; a test guards that `ShotItem` has no voice/audio-reference field.
+
+## Not closed (final)
+- F12: Muse takes no voice sample; WARN + doc only. No voice is cloned.
+- F03: size bias only for unframed beats plus a WARN; authored framing / cut rhythm belong to `director_pass.py` (G2), which
+  can read `chapter_charge` / `charge_band`.
+- N13: the prop-sheet ground check is wired at the `keyframe_composer` intake only; the `parallel_pool_engine.py` intake
+  (not an owned file) does not run it. Character anchors also lose an authored `anchor_setting` under the flag.
+- OFF byte-identity: every change is behind `g3_on` / `gap_g3_enabled`; verified by flag-absent vs flag-false equality and the
+  existing compiler/ref_pack/keyframe suites, not by a diff against a second checkout of main.
