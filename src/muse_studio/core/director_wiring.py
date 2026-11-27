@@ -23,8 +23,8 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from . import framing_gate
-from .director_pass import LINE_SPLIT_KEY, DirectorPassConfig, run_director_pass
+from . import a1_fields, framing_gate
+from .director_pass import LINE_SPLIT_KEY, DirectorPassConfig, run_director_pass, story_fields_enabled
 from .screenplay_compiler import ScreenplayCompiler
 
 DIRECTED_NAME = "beats.directed.json"
@@ -76,7 +76,8 @@ def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
     `world_rules.scene_turn_v1` is JSON true: the flag itself (no bible
     field: the turn is read from the beats). Read only when `world_rules.chain_fill_v1` is JSON true: the flag itself (the
     fills read `props_ledger`, already hashed above). Read only when `world_rules.line_split_v1` is JSON true: the flag
-    itself (the split reads the beats, the cast and the blocking presence, hashed already). Not hashed: mark `depth` / `at` and location `set_facts` (they only shape the mark text
+    itself (the split reads the beats, the cast and the blocking presence, hashed already). Read only when
+    `world_rules.a1_fields_v1` is JSON true: the flag itself (the story fields live in the beats). Not hashed: mark `depth` / `at` and location `set_facts` (they only shape the mark text
     the pass never reads). Per-beat `blocking` / `contract` live in the beats and are covered by `source_sha256`."""
     b = bible if isinstance(bible, Mapping) else {}
     rules = b.get("world_rules") if isinstance(b.get("world_rules"), Mapping) else {}
@@ -107,10 +108,14 @@ def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
         proj["addressee_v1"] = True
     if rules.get("scene_turn_v1") is True:   # the turn framing + reaction fill read no bible field, only the flag
         proj["scene_turn_v1"] = True
+    if rules.get("craft_s2_v1") is True:
+        proj["craft_s2_v1"] = True
     if rules.get("chain_fill_v1") is True:   # the chain fills read the beats and `props_ledger`, both hashed already
         proj["chain_fill_v1"] = True
     if rules.get("line_split_v1") is True:   # the long-line split
         proj["line_split_v1"] = True
+    if rules.get("a1_fields_v1") is True:   # inserted shots and the report carry the scene's story fields
+        proj["a1_fields_v1"] = True
     return hashlib.sha256(json.dumps(proj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
 
 
@@ -258,6 +263,9 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
     prev = {str(b.get("beat_id")): b for b in previous if not (b.get("director_pass") or {}).get("inserted")}
     inp = [prev[str(b.get("beat_id"))] if str(b.get("beat_id")) in frozen and str(b.get("beat_id")) in prev else b
            for b in source_beats]
+    story = story_fields_enabled(bible)
+    if story:   # a1_fields_v1: a frozen beat keeps its staging, never old story fields
+        inp = a1_fields.refresh_frozen(inp, source_beats)
     try:
         cfg = config_for(bible, list(frozen))
         cfg.take_beat_ids = frozenset(b for b, why in frozen.items() if _has_take(why))
@@ -283,7 +291,7 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
     kept_fill = {str(b.get("beat_id")): b for b in previous
                  if (b.get("director_pass") or {}).get("inserted") and str(b.get("beat_id")) in frozen}
     rules = (bible or {}).get("world_rules") or {}
-    new_fill_flag = any(rules.get(k) is True for k in ("scene_turn_v1", "chain_fill_v1", "line_split_v1"))
+    new_fill_flag = any(rules.get(k) is True for k in ("scene_turn_v1", "chain_fill_v1", "line_split_v1", "craft_s2_v1"))
     # a split fill carries words: the approved one must still be the same part of the line, or words repeat / go missing
     reworded = [fid for b in report["beats"] if (fid := str(b.get("beat_id"))) in kept_fill
                 and any(kept_fill[fid].get(k) != b.get(k) for k in ("dialogue", "speaker", "on_camera_listener"))
@@ -300,6 +308,8 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
         return old
 
     report["beats"] = [approved(b) if str(b.get("beat_id")) in kept_fill else b for b in report["beats"]]
+    if story:
+        a1_fields.inherit_fills(report["beats"])
     moved = [fid for fid in kept_fill
              if (old_side := _side_of_anchor(previous, fid)) and _side_of_anchor(report["beats"], fid) not in (None, old_side)]
     if moved:   # the same id now names another editorial slot (e.g. a reaction moved before its own line)
