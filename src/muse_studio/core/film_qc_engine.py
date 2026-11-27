@@ -2637,13 +2637,16 @@ class FilmQCEngine:
                 for line in _td.defect_text(tres):
                     defects.append(f"DEFECT_{line}")
                 warnings.extend(_td.pipeline_text(tres))
-                if tres["status"] == "NOT_JUDGED":
-                    warnings.append("TAKE_DRIFT_UNCHECKED: clip unreadable or no plan to compare with")
-                elif tres.get("size_not_judged") == _td.LOST_REASON:   # a PASS on light alone must not hide it
-                    warnings.append(f"TAKE_DRIFT_UNCHECKED: size not judged, {_td.LOST_REASON}")
+                # group 15: not judged (unreadable / reference lost under a PASS) is recorded as `unchecked`; the lane
+                # autopilot forces a review on it (FLAGGED TAKE_DRIFT_UNCHECKED), a PASS alone never keeps it
+                unchecked = _td.unchecked_reason(tres)
+                if unchecked:
+                    tres["unchecked"] = unchecked
+                    warnings.append(f"TAKE_DRIFT_UNCHECKED: {unchecked}")
             except Exception as te:   # recorded, never silent
-                metrics["take_drift"] = {"status": "NOT_RUN", "reason": f"{type(te).__name__}: {te}"[:200]}
-                warnings.append(f"TAKE_DRIFT_UNCHECKED: {metrics['take_drift']['reason']}")
+                reason = f"{type(te).__name__}: {te}"[:200]
+                metrics["take_drift"] = {"status": "NOT_RUN", "reason": reason, "unchecked": reason}
+                warnings.append(f"TAKE_DRIFT_UNCHECKED: {reason}")
 
         # Gate 3E: wardrobe drift (torso colour under the tracked face changes inside the kept window). Colour is a coarse
         # signal, so a hit is a REVIEW warning for the agent's eyes (never a defect, never an automatic trim).

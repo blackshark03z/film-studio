@@ -398,6 +398,15 @@ def take_drift_record(report: Any, sid: str) -> Dict[str, Any]:
     return dict(node) if isinstance(node, Mapping) else {}
 
 
+def take_drift_unchecked(report: Any, sid: str) -> str:
+    """Why the take-drift gate could not judge the PASSed take of ``sid`` ("" when it did, or when the gate is off).
+    A take that was not judged must not pass silently (WP_TAKE_DRIFT_GATE group 15): the caller flags it for review."""
+    rec = take_drift_record(report, sid)
+    if str(rec.get("status") or "") == "FAIL":
+        return ""
+    return str(rec.get("unchecked") or "")
+
+
 def retake_correction(record: Mapping[str, Any], codes: Sequence[str]) -> str:
     """What the re-sent take's prompt adds after a take drift: ``take_drift.correction_text`` of the audited take, plus
     the code's generic sentence for a tripped code the record does not describe. Never empty for non-empty ``codes``."""
@@ -1131,6 +1140,11 @@ class Ctx:
                      row: Mapping[str, Any]) -> None:
         it = self.video[sid]
         if status == "PASS":
+            if take_drift_unchecked(_read_json(self.muse / "qc_audit_report.json", {}), sid):
+                # take_drift_gate_v1 group 15: a take the gate could not judge is never kept silently: review forced
+                it.update(reason="TAKE_DRIFT_UNCHECKED", rejected=False)
+                self.set_status("video", sid, "FLAGGED", "TAKE_DRIFT_UNCHECKED")
+                return
             it.update(reason="", rejected=False)
             self.set_status("video", sid, "PASS", "")
             return

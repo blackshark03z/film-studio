@@ -259,6 +259,7 @@ def test_engine_flag_on_records_an_unreadable_clip_never_a_silent_pass(clip, mon
     monkeypatch.setattr(TD, "analyse_clip", lambda *a, **k: None)
     res = FilmQCEngine.evaluate_generated_clip(clip, _spec(take_drift_gate=TD.ANALYSIS_VERSION), min_duration_s=2.0)
     assert res["metrics"]["take_drift"]["status"] == "NOT_JUDGED"
+    assert res["metrics"]["take_drift"]["unchecked"] == TD.UNREADABLE_REASON   # group 15: the autopilot reads this
     assert any(w.startswith("TAKE_DRIFT_UNCHECKED") for w in res["warnings"])
 
     def boom(*a, **k):
@@ -267,6 +268,27 @@ def test_engine_flag_on_records_an_unreadable_clip_never_a_silent_pass(clip, mon
     monkeypatch.setattr(TD, "analyse_clip", boom)
     res = FilmQCEngine.evaluate_generated_clip(clip, _spec(take_drift_gate=TD.ANALYSIS_VERSION), min_duration_s=2.0)
     assert res["metrics"]["take_drift"]["status"] == "NOT_RUN"
+    assert "boom" in res["metrics"]["take_drift"]["unchecked"]
+    assert any(w.startswith("TAKE_DRIFT_UNCHECKED") for w in res["warnings"])
+
+
+def test_unchecked_reason_covers_every_way_a_take_is_not_judged():
+    assert TD.unchecked_reason({"status": "NOT_JUDGED"}) == TD.UNREADABLE_REASON
+    assert TD.unchecked_reason({"status": "NOT_RUN", "reason": "RuntimeError: x"}) == "RuntimeError: x"
+    assert TD.LOST_REASON in TD.unchecked_reason({"status": "PASS", "size_not_judged": TD.LOST_REASON})
+    # a verdict is not unchecked: a FAIL (even with the size lost), a plain PASS and the legitimate skips
+    assert TD.unchecked_reason({"status": "FAIL", "size_not_judged": TD.LOST_REASON}) == ""
+    assert TD.unchecked_reason({"status": "PASS"}) == ""
+    assert TD.unchecked_reason({"status": "PASS", "size_not_judged": "camera move planned"}) == ""
+
+
+def test_engine_flag_on_a_lost_reference_under_a_pass_is_recorded_unchecked(clip, monkeypatch):
+    samples = _samples([1.0] * 20, broken=[1])
+    monkeypatch.setattr(TD, "analyse_clip", lambda *a, **k: samples)
+    res = FilmQCEngine.evaluate_generated_clip(
+        clip, _spec(take_drift_gate=TD.ANALYSIS_VERSION), min_duration_s=2.0)
+    td = res["metrics"]["take_drift"]          # nothing else was judgeable here: NOT_JUDGED, still recorded as unchecked
+    assert td["status"] != "FAIL" and td["unchecked"]
     assert any(w.startswith("TAKE_DRIFT_UNCHECKED") for w in res["warnings"])
 
 

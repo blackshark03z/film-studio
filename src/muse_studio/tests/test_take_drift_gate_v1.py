@@ -448,6 +448,45 @@ def test_a_retry_without_take_drift_carries_no_corrections_file(tmp_path):
     assert "take_corrections" not in w.state()["video"]["V1"]
 
 
+def _unchecked_world(tmp_path, record) -> World:
+    w = World(tmp_path, max_attempts_per_shot=3)
+    w.report["per_shot_qc"]["V1"] = {"metrics": {"take_drift": record}}
+    w.video_script["V1"] = ["PASS"]
+    return w
+
+
+@pytest.mark.parametrize("record", [
+    {"status": "NOT_JUDGED", "unchecked": "clip unreadable or no plan to compare with"},
+    {"status": "NOT_RUN", "reason": "RuntimeError: boom", "unchecked": "RuntimeError: boom"},
+    {"status": "PASS", "size_not_judged": "x", "unchecked": "size not judged, reference lost"},
+])
+def test_a_take_the_gate_could_not_judge_is_flagged_never_passed(tmp_path, record):
+    w = _unchecked_world(tmp_path, record)
+    out, code = w.go()
+    st = w.state()["video"]["V1"]
+    assert (st["status"], st["reason"]) == ("FLAGGED", "TAKE_DRIFT_UNCHECKED") and code == 1
+    assert len(_waves(w, "video")) == 1                      # review, not a new send
+
+
+def test_a_judged_take_or_a_gate_that_is_off_still_passes(tmp_path):
+    for record in ({"status": "PASS", "reasons": [], "items": {"size": {"status": "PASS"}}}, None):
+        w = World(tmp_path / ("on" if record else "off"), max_attempts_per_shot=3)
+        if record:
+            w.report["per_shot_qc"]["V1"] = {"metrics": {"take_drift": record}}
+        w.video_script["V1"] = ["PASS"]
+        out, code = w.go()
+        assert (code, out["code"]) == (0, "DONE") and w.state()["video"]["V1"]["status"] == "PASS"
+
+
+def test_unchecked_helper_reads_only_the_recorded_reason():
+    rep = {"per_shot_qc": {"A": {"metrics": {"take_drift": {"status": "NOT_JUDGED", "unchecked": "why"}}},
+                           "B": {"metrics": {"take_drift": {"status": "FAIL", "unchecked": "ignored"}}},
+                           "C": {"metrics": {}}}}
+    assert LA.take_drift_unchecked(rep, "A") == "why"
+    assert LA.take_drift_unchecked(rep, "B") == "" and LA.take_drift_unchecked(rep, "C") == ""
+    assert LA.take_drift_unchecked({}, "A") == "" and LA.take_drift_unchecked(None, "A") == ""
+
+
 def test_the_retake_sentence_is_never_empty():
     assert "lighting" in LA.retake_correction({}, ["TAKE_LIGHT_DRIFT"])
     assert "no zoom" in LA.retake_correction({}, ["TAKE_FRAMING_DRIFT"])
