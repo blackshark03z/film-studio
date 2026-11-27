@@ -54,7 +54,7 @@
     },
     "max_cast_in_frame": {
       "value": null,
-      "source": "no measured value in the repo; ScreenplayCompiler.routed_cast_cap (src/muse_studio/core/screenplay_compiler.py:495) reads it only through the injected capability_lookup, default None",
+      "source": "no measured value in the repo; ScreenplayCompiler.routed_cast_cap (src/muse_studio/core/screenplay_compiler.py:504) reads it only through the injected capability_lookup, default None",
       "status": "unverified"
     },
     "ref_keeps_face": {
@@ -84,7 +84,7 @@
     },
     "prompt_dialect": {
       "value": "muse_screenplay",
-      "source": "src/muse_studio/core/screenplay_compiler.py:58 ScreenplayCompiler (screenplay-style keyframe + video prompts)",
+      "source": "src/muse_studio/core/screenplay_compiler.py:60 ScreenplayCompiler (screenplay-style keyframe + video prompts)",
       "status": "code"
     },
     "prompt_limit_chars": {
