@@ -14,6 +14,11 @@
   claude/next10-take-verdict-4a77a2 139b439c (Codex r1 fixed, r2 not run);
   claude/next13-post-craft-afe562 4e147669; claude/next9-scene-boundary-b41be1 b96a0d8f (WIP, Codex r1 cut off);
   claude/wp-mf2-preprod-defects-2dc54e 2aefc4c4 (WIP, flag mf_pipeline_v2, resume steps in WP_MF2.md).
+- 2026-11-27 ~18:00Z Owner: finish the system work in parallel. Claude 5-h window at 95%, so the 5 paused branches
+  go to Codex sol (own quota): D:/film-work/_codex/finish_1128/run.sh = worktree D:/film-work/_wt_codex_<wp> ->
+  Codex finish (fix confirmed High/Medium, code-only NOT-done items, targeted tests; no commit) -> independent
+  Codex read-only review. Progress: finish_1128/status.txt; reports <wp>_finish_out.md, <wp>_review_out.md.
+  Coordinator then reviews the diff, reruns tests, commits on the branch and merges (flags OFF; s3 on frozen rt).
 - agy packs D/A/B/C (docs/production/AGY_WORKPACKS_20261127.md) handed to the Owner to run in agy; reports land in
   D:/film-work/_agy/<pack>/REPORT.md, Claude + Codex review before merge.
 
