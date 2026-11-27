@@ -29,6 +29,13 @@
   D:/film-work/_codex/still_scope/prompt.md), coordinator reviews, merges, builds rt -39; s3 sets the flag and
   requeues the 4 shots (2 tries). S022__dp_travel1 + S022b__dp_movement1 cut (no VO, covered by S022/S022b).
   Lesson OPEN: the preprod stage should block set_facts that name characters (validator, after s3).
+- 2026-11-27 ~18:45Z still_scope_v1: impl 64f3350f merged d2305d12 (rt -39 built, NOT used). Codex review r1
+  HIGH_FOUND (holder "none" dropped an in-frame prop; "parked ... fully visible" dropped; "Holden" kept because it
+  also names Holden Combat Academy; layout() cut the last char) -> all fixed 57cf885e, merged c1f99daf, pushed;
+  34 still_scope tests + 222 in 8 related files pass. Real s3 manifest: truck/phone dropped only where the state is
+  off-set (S023-S033); S037/S041/S042 keep the truck (state says "at the frame edge"). rt -40 = c1f99daf
+  (tag studio-rt-20261127-40) -> s3-exec uses -40, sets the flag, re-designs + requeues S019/S023/S027/S031.
+  Codex loop for still_scope closed (2 rounds: impl review + this fix; no r2 review per scope freeze).
 
 # 2026-11-27 late night — parallel WPs for every open gap of the craft study (coordinator local_422d2b37)
 - main 4db19d82: source_guard fix (WP-MF) merged; s3 executor restarted in the main checkout = local_74a65fba
