@@ -77,6 +77,24 @@ rewritten (the spec command takes `--lease-key` and `--attempt`-derived keys), s
 
 Flag-off the argv of every step and the plan files are unchanged (tests below).
 
+Review fixes (commit 42235353): if the kill does not end the producer, `default_runner` raises (the lane keeps
+custody) instead of reporting exit 124; a `**kwargs` runner also gets `timeout_s`; a runner that cannot enforce the
+timeout writes a `lane_producer_timeout_unenforced` WARN row at run start.
+
+### D27 — spawn failures are transient (not behind a flag: a spawn that never ran has no provider effect)
+
+Evidence: s3 `01:01:05Z`, 16 `lane_spec` rows of 0.0 s failing at once (Windows `0xC0000142` STATUS_DLL_INIT_FAILED,
+desktop heap exhausted by many simultaneous child spawns) and the wave then counted as SPEC_FAILED.
+
+| Change | Where |
+|---|---|
+| Spawns are serialised with a gap (`_SPAWN_LOCK`, `SPAWN_GAP_S`) so only one child is initialising at a time | `lane_runner.py` `default_runner` |
+| `OSError` on Popen, and an init-failure exit code (`0xC0000142`, `0xC0000017`, `0xC000012D`, matched on `rc & 0xFFFFFFFF`) within `SPAWN_INIT_MAX_RUN_S` with empty stdout, are retried `SPAWN_RETRIES` times with backoff; final failure returns `EXIT_SPAWN_FAILED` (125) or the real code | `default_runner`, `is_spawn_failure` |
+| A spec step that failed only because of a spawn failure does not use an attempt, is re-queued with `wait:<s>` (bounded by `max_account_waits`) and ends `NOT_RUN`; never `SPEC_FAILED`. No lease or journal exists yet at that point | `LaneRunner._attempt` |
+
+Not covered: a spawn failure in `prepare` after the lease still marks `PREPARE_FAILED` (custody path, left as is), and
+the autopilot `STOP_CHAIN_REFRESH` rule should treat `0xC0000142` as transient (autopilot file, not this session's).
+
 ## Estimate
 
 | Change | When it applies | Estimated saving |
