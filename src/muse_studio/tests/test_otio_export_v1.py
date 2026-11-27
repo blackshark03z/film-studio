@@ -245,3 +245,89 @@ def test_otio_round_trip_with_opentimelineio_if_installed(tmp_path: Path):
     tl = otio.adapters.read_from_file(str(p))
     assert isinstance(tl, otio.schema.Timeline)
     assert len(tl.tracks) == 2
+
+
+def _track_frames(track: dict) -> float:
+    return sum(
+        c["source_range"]["duration"]["value"]
+        for c in track["children"]
+        if c["OTIO_SCHEMA"] in ("Clip.2", "Gap.1")
+    )
+
+
+def test_otio_20_clips_04s_dissolve_24fps_v1_equals_a1_and_no_source_overrun(tmp_path: Path):
+    """REVIEW_r1 Medium 1: 20 clips x 1.0s with 0.4s dissolve at 24fps -> 12.4s = 298 frames on both V1 and A1."""
+    master = tmp_path / "master.mp4"
+    master.write_bytes(b"stub")
+    items = []
+    for i in range(20):
+        p = tmp_path / f"norm_{i:02d}.mp4"
+        p.write_bytes(b"stub")
+        items.append({"path": p, "dur": 1.0, "ov_in": 0.4 if i > 0 else 0.0})
+
+    # True duration = 20 * 1.0 - 19 * 0.4 = 12.4 s -> round(12.4 * 24) = 298 frames.
+    doc = otio_export.build_otio_timeline(
+        output_mp4=master,
+        timeline_items=items,
+        master_dur_s=12.4,
+        fps=24.0,
+    )
+    tracks = {t["name"]: t for t in doc["tracks"]["children"]}
+    v1, a1 = tracks["V1"], tracks["A1"]
+    assert _track_frames(v1) == _track_frames(a1) == 298.0
+
+    v1_clips = [c for c in v1["children"] if c["OTIO_SCHEMA"] == "Clip.2"]
+    v1_gaps = [c for c in v1["children"] if c["OTIO_SCHEMA"] == "Gap.1"]
+    v1_trs = [c for c in v1["children"] if c["OTIO_SCHEMA"] == "Transition.1"]
+    assert len(v1_clips) == 20
+    assert len(v1_trs) == 19
+    assert len(v1_gaps) == 0
+
+    for idx, clip in enumerate(v1_clips):
+        avail = clip["media_references"]["DEFAULT_MEDIA"]["available_range"]["duration"]["value"]
+        st = clip["source_range"]["start_time"]["value"]
+        dur = clip["source_range"]["duration"]["value"]
+        assert avail == 24.0
+        assert st >= 0.0
+        assert st + dur <= avail
+        if idx > 0:
+            tr_in = v1_trs[idx - 1]["in_offset"]["value"]
+            assert st >= tr_in
+        if idx < 19:
+            tr_out = v1_trs[idx]["out_offset"]["value"]
+            assert st + dur + tr_out <= avail
+
+
+def test_otio_pads_with_gap_instead_of_extending_clip_past_source(tmp_path: Path):
+    """REVIEW_r1 Medium 2: when master_dur_s exceeds clip sources, pad V1 with Gap.1 rather than inflating Clip.2."""
+    norm_a = tmp_path / "norm_a.mp4"
+    norm_b = tmp_path / "norm_b.mp4"
+    master = tmp_path / "master.mp4"
+    for p in (norm_a, norm_b, master):
+        p.write_bytes(b"stub")
+
+    # Clips total 4.0s (96 frames), while encoded master is 4.125s (99 frames).
+    doc = otio_export.build_otio_timeline(
+        output_mp4=master,
+        timeline_items=[
+            {"path": norm_a, "dur": 2.0, "ov_in": 0.0},
+            {"path": norm_b, "dur": 2.0, "ov_in": 0.0},
+        ],
+        master_dur_s=4.125,
+        fps=24.0,
+    )
+    tracks = {t["name"]: t for t in doc["tracks"]["children"]}
+    v1, a1 = tracks["V1"], tracks["A1"]
+    assert _track_frames(v1) == _track_frames(a1) == 99.0
+
+    v1_clips = [c for c in v1["children"] if c["OTIO_SCHEMA"] == "Clip.2"]
+    v1_gaps = [c for c in v1["children"] if c["OTIO_SCHEMA"] == "Gap.1"]
+    assert len(v1_clips) == 2
+    for clip in v1_clips:
+        avail = clip["media_references"]["DEFAULT_MEDIA"]["available_range"]["duration"]["value"]
+        st = clip["source_range"]["start_time"]["value"]
+        dur = clip["source_range"]["duration"]["value"]
+        assert avail == 48.0
+        assert st == 0.0 and dur == 48.0
+    assert len(v1_gaps) == 1
+    assert v1_gaps[0]["source_range"]["duration"]["value"] == 3.0
