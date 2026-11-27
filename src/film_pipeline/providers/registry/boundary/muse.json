@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "provider": "muse",
+  "route": "src/muse_studio",
+  "as_of": "2026-11-27",
+  "registry_entry": null,
+  "notes": [
+    "DATA ONLY. Not loaded by providers/capability.load_registry (it globs registry/*.json; this file is in registry/boundary/). ScreenplayCompiler.capability_lookup stays None, so compile output is unchanged.",
+    "Merging this into a registry/muse.json ModelCapability entry is proposal M1 in docs/production/PROVIDER_BOUNDARY.md (needs a 'muse_batch' adapter literal and the test_provider_routing key set updated)."
+  ],
+  "fields": {
+    "clip_seconds": {
+      "value": [
+        10,
+        10
+      ],
+      "source": "docs/drama/STATUS.md:506 (Owner-confirmed: Muse renders every shot natively at 10 s; always request 10 s, trim ourselves); src/muse_studio/core/batch_packager.py:184 ShotItem.duration_s = 10.0",
+      "status": "code"
+    },
+    "native_resolution": {
+      "value": "1280x720@24fps",
+      "source": "docs/drama/STATUS.md:506",
+      "status": "owner"
+    },
+    "max_still_refs": {
+      "value": 4,
+      "source": "src/muse_studio/core/job_dir.py:51 STILL_MAX_REFS = 4; same cap twice in src/film_pipeline/agentic/lane_jobs.py:49 (duplicate D-REFCAP)",
+      "status": "code"
+    },
+    "max_video_refs": {
+      "value": 3,
+      "source": "src/muse_studio/core/take_chaining.py:47 VIDEO_MAX_IMAGES = 4 (first frame + extra refs, so 3 extra refs); only the chain stage enforces it, src/muse_studio/core/batch_packager.py:190 ShotItem.extra_refs has no cap",
+      "status": "code"
+    },
+    "needs_first_frame": {
+      "value": true,
+      "source": "src/muse_studio/core/batch_packager.py:264-266 (a video shot without a first-frame file raises FileNotFoundError)",
+      "status": "code"
+    },
+    "supports_last_frame": {
+      "value": false,
+      "source": "src/muse_studio/core/batch_packager.py:313 request.json last_frame is always None; docs/drama/STATUS.md:508 (--last-frame-image is not in our schema)",
+      "status": "code"
+    },
+    "native_dialogue_audio": {
+      "value": true,
+      "source": "src/muse_studio/core/batch_packager.py:189 ShotItem.audio_mode = NATIVE_DIALOGUE (Muse voices the line in the clip)",
+      "status": "code"
+    },
+    "talking_from_still": {
+      "value": "poor",
+      "source": "docs/production/FILM_PROCESS_MAP.md:257 ('no talking from a first-frame still' is a quality note, not a hard limit; Muse still sends NATIVE_DIALOGUE with a first frame)",
+      "status": "doc"
+    },
+    "max_cast_in_frame": {
+      "value": null,
+      "source": "no measured value in the repo; ScreenplayCompiler.routed_cast_cap (src/muse_studio/core/screenplay_compiler.py:504) reads it only through the injected capability_lookup, default None",
+      "status": "unverified"
+    },
+    "ref_keeps_face": {
+      "value": false,
+      "source": "docs/production/FILM_PROCESS_MAP.md:257 (reference portrait keeps type, not face); docs/drama/STATUS_ARCHIVE_2026-11.md:94-95",
+      "status": "doc"
+    },
+    "chain_keeps_face": {
+      "value": true,
+      "source": "docs/drama/STATUS_ARCHIVE_2026-11.md:95 (Muse holds its own face across a chain)",
+      "status": "doc"
+    },
+    "video_batch_size": {
+      "value": 6,
+      "source": "src/muse_studio/core/batch_packager.py:230 BatchPackager.MAX_BATCH_SIZE = 6",
+      "status": "code"
+    },
+    "still_batch_size": {
+      "value": 4,
+      "source": "src/muse_studio/core/batch_packager.py:231 BatchPackager.MAX_KEYFRAME_BATCH_SIZE = 4",
+      "status": "code"
+    },
+    "daily_video_quota": {
+      "value": null,
+      "source": "docs/drama/STATUS.md:1167 (Owner 2026-11-24: the cap is Muse's own quota-out; the old 200/day broker cap is not a Muse limit); src/film_pipeline/agentic/broker.py:102 DEFAULT_DAILY_VIDEO_CAP = {}",
+      "status": "owner"
+    },
+    "prompt_dialect": {
+      "value": "muse_screenplay",
+      "source": "src/muse_studio/core/screenplay_compiler.py:60 ScreenplayCompiler (screenplay-style keyframe + video prompts)",
+      "status": "code"
+    },
+    "prompt_limit_chars": {
+      "value": null,
+      "source": "no Muse prompt length limit in code or docs",
+      "status": "unverified"
+    },
+    "moderation_rules": {
+      "value": [],
+      "source": "no Muse moderation word list in code or docs (the police/race word rule is a Flow note)",
+      "status": "unverified"
+    },
+    "send_transport": {
+      "value": "browser_cookie_batch_zip",
+      "source": "src/muse_studio/core/headless_muse_client.py:1578 generate_videos_batch (headless browser, cookies, one zip per batch); recovery :1204 recover_result_zip",
+      "status": "code"
+    },
+    "quota_lease_owner": {
+      "value": "film_pipeline.agentic.broker (lease_pool.sqlite3), reached through src/muse_studio/core/broker_bridge.py",
+      "source": "src/film_pipeline/agentic/broker.py:182 quota_out_backoff_s, :200 default_caps; src/muse_studio/core/broker_bridge.py",
+      "status": "code"
+    }
+  }
+}

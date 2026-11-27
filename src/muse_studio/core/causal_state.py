@@ -375,14 +375,15 @@ _CONDITIONAL_LOCK_RE = re.compile(
 
 # treatment_scope_v1 (default OFF): a lock that names a section, or is negated, is not a film-wide lock
 _SECTION_SCOPE_RE = re.compile(
-    r"^\s*(?:[-*>]\s*)?(?:(?:scene|sc|act|beat|chapter|ch|band|section|sequence)\s*[A-Za-z]?\d+|B[A-Z]?\d+|\d+\s*(?:[-\u2013]\s*\d+)?\s*:)"
-    r"|\b(?:in|for|during|within|inside|at)\s+(?:the\s+)?(?:\w+\s+){0,2}(?:scenes?|sequences?|acts?|beats?|chapters?|bands?|sections?|"
+    r"^\s*(?:[-*>]\s*)?(?:(?:scene|sc|act|beat|chapter|ch|band|section|sequence)\s*[A-Za-z]?\d+|B[A-Z]?\d+|\d+\s*[-\u2013]\s*\d+\s*:)"
+    r"|\b(?:in|for|during|within|inside|at)\s+(?:the\s+)?(?:(?!(?:every|each|all|any|whole|entire)\b)\w+\s+){0,2}"
+    r"(?:scenes?|sequences?|acts?|beats?|chapters?|bands?|sections?|"
     r"finale|climax|opening|prologue|epilogue|flashback|dream|montage)\b"
     r"|\b(?:scene|act|beat|chapter|band|section)s?\s+[A-Za-z]?\d+\b",
     re.IGNORECASE,
 )
 _NEGATED_LOCK_RE = re.compile(
-    r"\b(?:not|isn['\u2019]?t|is\s+no|aren['\u2019]?t|never\s+(?:a|an)|nothing\s+like)\s+(?:\w+\s+){0,2}"
+    r"\b(?:not|isn['\u2019]?t|is\s+no|aren['\u2019]?t|never(?:\s+(?:a|an|is|be|been))?|nothing\s+like)\s+(?:\w+\s+){0,2}"
     r"(?:locked[- ]?off|static)\b|\bno\s+(?:locked[- ]?off|static)\b|\bnon[- ]static\b",
     re.IGNORECASE,
 )

@@ -279,3 +279,73 @@ def test_other_colour_wording_is_not_touched():
     m = _eyes_manifest("Andre has green eyes and a red jacket; a red door behind him.")
     assert TEARS not in m["shots"][0]["compiled_prompt"]
     assert not any(w.startswith("WORDING_REWRITTEN") for w in m["coverage_warnings"])
+
+
+# ---------------------------------------------------------------------------------- Codex round 1 follow-ups
+@pytest.mark.parametrize("line", [
+    "Locked-off static camera in every scene.",
+    "1: Locked-off static tripod shots only.",
+    "Static camera in all scenes.",
+    "Each scene is shot locked off.",
+])
+def test_a_universal_or_numbered_lock_stays_global_when_scoped(tmp_path, line):
+    from muse_studio.core import causal_state as cs
+
+    (tmp_path / "treatment.md").write_text(f"# T\n\n## Restraint\n{line}\n", encoding="utf-8")
+    assert cs.read_treatment(tmp_path, scoped=True)["locked_off"] is True
+
+
+@pytest.mark.parametrize("line", ["The camera is never locked-off.", "The camera is never static.",
+                                  "The film is never a locked-off film."])
+def test_never_locked_off_does_not_lock_when_scoped(tmp_path, line):
+    from muse_studio.core import causal_state as cs
+
+    (tmp_path / "treatment.md").write_text(f"# T\n\n## Grammar\n{line}\n", encoding="utf-8")
+    assert cs.read_treatment(tmp_path, scoped=True)["locked_off"] is False
+
+
+@pytest.mark.parametrize("action", [
+    "Andre's lips still move as he reads the letter.",
+    "Andre never stops mouthing the words.",
+    "Andre does not stop mouthing the prayer.",
+])
+def test_affirmative_mouth_phrases_are_not_stripped(action):
+    prompt = _silent_prompt(action)
+    assert SILENT_MOUTH in prompt and LIPS_CLOSED not in prompt
+
+
+def test_a_stale_sidecar_is_honoured_with_blocking_off(tmp_path):
+    import json
+
+    from muse_studio.core import keyframe_bindings as kfb
+
+    project = fx.make_project(tmp_path / "p", blocking=False)
+    _, _, manifest = ScreenplayCompiler.compile_project_dir(project)
+    shot = next(s for s in manifest["shots"] if s["beat_id"] == "B3")
+    sid, key = shot["shot_id"], shot["keyframe_key"]
+    kf_dir = project / "assets" / "keyframes"
+    still = kf_dir / "old_still.png"
+    fx._noise_png(still, 9)
+    (kf_dir / "keyframes_index.json").write_text(json.dumps({sid: str(still)}), encoding="utf-8")
+    assert next(s for s in ScreenplayCompiler.compile_project_dir(project)[2]["shots"]
+                if s["shot_id"] == sid)["first_frame_path"] == str(still)   # unstamped: legacy
+    kfb.stamp(project, sid, key + "__older", str(still))
+    again = next(s for s in ScreenplayCompiler.compile_project_dir(project)[2]["shots"] if s["shot_id"] == sid)
+    assert again["first_frame_path"] != str(still)
+
+
+def test_prop_locations_also_gate_the_carried_gone_state():
+    mug = _mug(locations=["LOC_YARD"], state_tracking={"B1": "carried out of the scene"})
+
+    def carried(prop, loc):
+        beats = [{"beat_id": "B1", "chapter_id": "CH01", "location": "LOC_YARD", "scene_id": "S1",
+                  "characters_present": ["CHAR_ANDRE"], "framing": "Medium Shot", "action_summary": "Andre leaves."},
+                 {"beat_id": "B2", "chapter_id": "CH01", "location": loc, "scene_id": "S2",
+                  "characters_present": ["CHAR_ANDRE"], "framing": "Medium Shot", "action_summary": "Andre waits."}]
+        bible = fx.bible()
+        bible["props_ledger"] = [prop]
+        return ScreenplayCompiler.compile_shots(bible, beats, strict_bible=False)["shots"][1]
+
+    assert "prop_state_carried" in carried(_mug(state_tracking={"B1": "carried out of the scene"}), "LOC_GYM")
+    assert "prop_state_carried" not in carried(mug, "LOC_GYM")
+    assert "prop_state_carried" in carried(mug, "LOC_YARD")
