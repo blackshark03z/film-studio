@@ -18,30 +18,40 @@ def exempt(shot: Mapping[str, Any]) -> bool:
             or (shot.get("staging") or {}).get("kind") in ("state_insert", "source_action"))
 
 
-def layout(text: str, bible: Mapping[str, Any]) -> str:
-    """Remove named-person clauses from the final Layout line, preserving other clauses."""
-    def words(names):
-        return {w.lower() for name in names for w in re.findall(r"[^\W\d_]+", name) if len(w) >= 3}
+def name_words(names) -> set:
+    return {w.lower() for name in names for w in re.findall(r"[^\W\d_]+", name) if len(w) >= 3}
 
-    names = []
-    for char in bible.get("characters") or []:
-        names.append(char.get("name") or "")
-        aliases = char.get("aliases") or []
-        names.extend([aliases] if isinstance(aliases, str) else aliases)
-    blocked = words(names)
-    if not text or not blocked:
-        return text
+
+def full_names(char: Mapping[str, Any]) -> list:
+    """The character's name and aliases."""
+    aliases = char.get("aliases") or []
+    return [char.get("name") or "", *([aliases] if isinstance(aliases, str) else aliases)]
+
+
+def person_matcher(bible: Mapping[str, Any]):
+    """``clause -> the character-name words that name a person in it``; None when the bible names nobody."""
+    blocked = name_words([n for char in bible.get("characters") or [] for n in full_names(char)])
+    if not blocked:
+        return None
     # A name word shared with a location ("Holden" in "Holden Combat Academy", "Quinn" in "Quinn barn") is the place
     # only when the clause also has one of that location's other words ("academy", "barn"); a bare "Holden" is a person.
-    places = [words([str(loc.get("name") or "")]) for loc in bible.get("locations") or []]
+    places = [name_words([str(loc.get("name") or "")]) for loc in bible.get("locations") or []]
 
-    def names_person(clause: str) -> bool:
+    def named(clause: str) -> set:
         said = {w.lower() for w in re.findall(r"[^\W\d_]+", clause)}
         place_words = set().union(*[p & blocked for p in places if said & (p - blocked)])
-        return any(w in blocked and w not in place_words for w in said)
+        return (said & blocked) - place_words
 
+    return named
+
+
+def layout(text: str, bible: Mapping[str, Any]) -> str:
+    """Remove named-person clauses from the final Layout line, preserving other clauses."""
+    named = person_matcher(bible)
+    if not text or named is None:
+        return text
     clauses = text.removeprefix("Layout: ").removesuffix(".").split(";")
-    kept = [clause for clause in clauses if not names_person(clause)]
+    kept = [clause for clause in clauses if not named(clause)]
     return "Layout: " + ";".join(kept).strip() + "." if any(c.strip() for c in kept) else ""
 
 

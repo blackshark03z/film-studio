@@ -55,6 +55,7 @@ try:
     from . import director_wiring as _dw
     from . import blocking as _blocking
     from . import story_fact_audit as _sfa
+    from . import set_facts_guard as _sfguard
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core import preprod_review as R
@@ -62,6 +63,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import director_wiring as _dw
     from core import blocking as _blocking
     from core import story_fact_audit as _sfa
+    from core import set_facts_guard as _sfguard
 
 FLAG = "model_first_preprod_v1"
 # Directing flags `finish` writes into world_rules when FLAG is on (the set farmer25_s3 ran with, minus the provider
@@ -667,6 +669,26 @@ def _op_scene_blocking(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]]
     bible["scene_blocking"] = sb
 
 
+def _op_location_facts(bible: Dict[str, Any], op: Mapping[str, Any], answering: bool) -> None:
+    """Replace one location's ``set_facts`` / ``reverse_facts`` (set_facts_guard_v1). The no-character rule is checked
+    at answer time; a replayed patch is judged by the review gate."""
+    lid, field, facts = op.get("location_id"), op.get("field"), op.get("facts")
+    if not isinstance(lid, str) or lid not in _loc_ids(bible):
+        raise PatchError(f"location {lid!r} is not a bible location id")
+    if field not in _sfguard.FIELDS:
+        raise PatchError(f"location_facts field must be one of {_sfguard.FIELDS}")
+    if not isinstance(facts, list) or not all(_nonempty(f) for f in facts) or (field == "set_facts" and not facts):
+        raise PatchError("location_facts needs facts: a list of non-empty strings (set_facts: at least one)")
+    if answering:
+        for fact in facts:
+            who = _sfguard.named_in(fact, bible)
+            if who:
+                raise PatchError(f"location_facts still names {', '.join(who)}: {fact!r}")
+    for loc in bible["locations"]:
+        if loc.get("id") == lid:
+            loc[field] = [f.strip() for f in facts]
+
+
 def _resync_ledger(bible: Dict[str, Any], before: Sequence[Mapping[str, Any]],
                    after: Sequence[Mapping[str, Any]]) -> None:
     """props_ledger.state_tracking beat windows follow the patched beats (chapter windows are left alone)."""
@@ -697,10 +719,12 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
     errs: List[str] = []
     if not isinstance(ops, list):
         return bible, beats, rec, ["ops must be a list"]
+    # location_facts: offered with the guard on; a replayed (accepted) patch stays applied
+    allowed = OPS + ((_sfguard.OP,) if open_keys is None or _sfguard.enabled(bible) else ())
     for n, op in enumerate(ops):
         tag = f"ops[{n}]"
-        if not isinstance(op, dict) or op.get("op") not in OPS:
-            errs.append(f"{tag}: op must be one of {OPS}")
+        if not isinstance(op, dict) or op.get("op") not in allowed:
+            errs.append(f"{tag}: op must be one of {OPS if open_keys is None else allowed}")
             continue
         kind = op["op"]
         try:
@@ -728,6 +752,8 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
                 _op_prop(nb, nbeats, op)
             elif kind == "scene_blocking":
                 _op_scene_blocking(nb, nbeats, op)
+            elif kind == _sfguard.OP:
+                _op_location_facts(nb, op, open_keys is not None)
             elif kind == "owner_question":
                 if not _nonempty(op.get("question")):
                     raise PatchError("owner_question needs a question")
@@ -799,7 +825,8 @@ def severity_of(f: Mapping[str, Any]) -> str:
 
 
 def finding_key(f: Mapping[str, Any]) -> str:
-    return "|".join(str(f.get(k) or "-") for k in ("source", "class", "beat_id", "shot_id"))
+    key = "|".join(str(f.get(k) or "-") for k in ("source", "class", "beat_id", "shot_id"))
+    return f"{key}|{f['fact_ref']}" if f.get("fact_ref") else key  # several bible facts share the other four
 
 
 def open_findings(project_dir: Path) -> List[Dict[str, Any]]:
@@ -969,6 +996,8 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
     lines += [f"- `{f['key']}` | {f['s']} ({f.get('severity')}) | {f.get('finding')}"
               + (f" | lens patch proposal: {json.dumps(f['patch'], ensure_ascii=False)}" if f.get("patch") else "")
               for f in findings] or ["- none"]
+    if _sfguard.enabled(bible) and any(f.get("class") == _sfguard.CODE for f in findings):
+        lines += ["", *_sfguard.task_lines(bible)]
     if rejected:
         lines += ["", "## Your previous answer was REJECTED - fix these and answer again", ""]
         lines += [f"- {r}" for r in rejected]

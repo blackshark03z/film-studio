@@ -41,6 +41,7 @@ try:
     from . import causal_state as _causal
     from . import beat_merge, director_wiring, stale_lock
     from . import addressee as addr_mod, persona as persona_mod
+    from . import set_facts_guard
     from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import dialogue_budget
@@ -54,6 +55,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import causal_state as _causal
     from core import beat_merge, director_wiring, stale_lock
     from core import addressee as addr_mod, persona as persona_mod
+    from core import set_facts_guard
     from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 
 
@@ -617,8 +619,9 @@ def _project_flags(project_dir: Path) -> Dict[str, bool]:
     try:
         old = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"persona": False, "addressee": False}
-    return {"persona": persona_mod.enabled(old), "addressee": addr_mod.enabled(old)}
+        return {"persona": False, "addressee": False, "set_facts_guard": False}
+    return {"persona": persona_mod.enabled(old), "addressee": addr_mod.enabled(old),
+            "set_facts_guard": set_facts_guard.enabled(old)}
 
 
 _SEED_CONTENT_KEYS = ("characters", "locations", "props_ledger", "must_show", "chapters", "treatment")
@@ -639,7 +642,11 @@ def _seed_world_rules(project_dir: Path) -> Optional[Dict[str, Any]]:
 
 
 def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
-                      title: str, answer_path: Path, schema_path: Path, persona: bool = False) -> Path:
+                      title: str, answer_path: Path, schema_path: Path, persona: bool = False,
+                      set_guard: bool = False) -> Path:
+    rules = _BIBLE_RULES
+    if set_guard:
+        rules = rules.replace(set_facts_guard.RULE_OFF, set_facts_guard.RULE_ON)
     lines = [
         f"# Pre-production task: story bible for \"{title}\"",
         "",
@@ -647,7 +654,7 @@ def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List
         f"`{answer_path.as_posix()}` (UTF-8, nothing else in the file). It must match the JSON Schema",
         f"`{schema_path.as_posix()}`. Do not write any other file.",
         "",
-        _BIBLE_RULES + (_PERSONA_RULES if persona else ""),
+        rules + (_PERSONA_RULES if persona else ""),
         "Chapters",
         *[f"- {c['chapter_id']} [{_fmt_t(c['start_s'])}-{_fmt_t(c['end_s'])}] {c.get('title') or ''}" for c in chapters],
         "",
@@ -723,7 +730,7 @@ def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], 
             old.unlink()
     bible_answer = answers / "bible.json"
     bible_task = _write_bible_task(pdir, segments, chapters, title, bible_answer, schemas / "bible.schema.json",
-                                   persona=flags["persona"])
+                                   persona=flags["persona"], set_guard=flags["set_facts_guard"])
     seg_by_id = {s["id"]: s for s in segments}
     ordered = [s["id"] for s in segments]
     for ch in chunks:
