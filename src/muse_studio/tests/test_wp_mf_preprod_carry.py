@@ -215,3 +215,8 @@ def test_fact_without_a_compiled_shot_stays_warn(tmp_path, monkeypatch):
         {"shot_id": "S002", "kind": "MONEY", "text": "$24,800", "severity": "HIGH", "status": "MISSING_CARRIER"}]})
     rows = rv.story_fact_findings(tmp_path, blocking=True)
     assert [(r["severity"], r["beat_id"]) for r in rows] == [("WARN", None), ("HARD", "B002")]
+    monkeypatch.setattr(sfa, "audit_project", lambda project_dir, *a, **kw: {"facts": [
+        {"shot_id": "S002", "kind": k, "text": t, "severity": "HIGH", "status": "MISSING_CARRIER"}
+        for k, t in (("MONEY", "$24,800"), ("DEADLINE", "30 days"), ("STAKE", "auction"))]})
+    rows = rv.story_fact_findings(tmp_path, blocking=True)
+    assert len(rows) == 1 and all(t in rows[0]["finding"] for t in ("$24,800", "30 days", "auction"))

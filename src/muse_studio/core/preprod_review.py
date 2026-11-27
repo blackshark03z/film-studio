@@ -636,18 +636,27 @@ def story_fact_findings(project_dir: Path, blocking: bool = False) -> List[Dict[
             man = P._read_json(Path(project_dir) / "shots_manifest.json")
             shot_beat = {str(s.get("shot_id")): P._source_beat_id(s) for s in (man.get("shots") or [])
                          if isinstance(s, dict)}
+        hard_by_shot: Dict[str, List[Dict[str, Any]]] = {}
         for f in facts:
             # only a fact on a compiled shot (its beat is patchable); a cue whose segment the condense step dropped
             # stays WARN: segment use is source, the model cannot caption a fact the film no longer states
             hard = blocking and f.get("severity") == "HIGH" and bool(shot_beat.get(str(f.get("shot_id"))))
+            if hard:   # one finding per shot (key source|class|beat|shot), every fact listed so none is hidden
+                hard_by_shot.setdefault(str(f["shot_id"]), []).append(f)
+                continue
             where = (f"shot {f['shot_id']}" if f.get("shot_id") else
                      f"source SRT cue {f['srt_cue']}" if f.get("srt_cue") is not None else "the source")
-            out.append(_finding("MISSING_CARRIER", "HARD" if hard else "WARN",
-                                shot_beat[str(f.get("shot_id"))] if hard else None,
+            out.append(_finding("MISSING_CARRIER", "WARN", None,
                                 f"{f.get('severity', 'MEDIUM')} {f.get('kind', 'FACT')} '{str(f.get('text', ''))[:80]}' "
                                 f"({where}) is stated in the source but no spoken line, voice-over or on-picture text "
                                 f"carries it{unverified}",
                                 f.get("shot_id")))
+        for sid, rows in hard_by_shot.items():
+            listed = ", ".join(f"{f.get('kind', 'FACT')} '{str(f.get('text', ''))[:80]}'" for f in rows)
+            out.append(_finding("MISSING_CARRIER", "HARD", shot_beat[sid],
+                                f"HIGH {listed} (shot {sid}) stated in the source but no spoken line, voice-over or "
+                                f"on-picture text carries {'it' if len(rows) == 1 else 'them'}: make every one "
+                                f"readable on screen{unverified}", sid))
         if partial:   # an input the audit could not read: say so once, so an empty list is not read as "all carried"
             out.append(_finding("STORY_FACT_AUDIT_PARTIAL", "WARN", None,
                                 "story-fact audit ran on part of its inputs: " + "; ".join(partial)))
