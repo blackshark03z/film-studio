@@ -19,7 +19,8 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Se
 
 from . import location_graph as _lgraph
 from studio_face.characters import (  # neutral module shared with the face gates: one definition of flag + gate files
-    GATE_LEGACY_KEYS, GATE_VIEW_KEYS, REF_PACK_FLAG, REF_PACK_GATE_SUFFIX, ref_pack_enabled, ref_pack_gate_files, view_stem,
+    GATE_LEGACY_KEYS, GATE_VIEW_KEYS, REF_PACK_FLAG, REF_PACK_GATE_SUFFIX, identity_cast, ref_pack_enabled,
+    ref_pack_gate_files, view_stem,
 )
 
 FLAG = REF_PACK_FLAG
@@ -165,8 +166,8 @@ def tier_config(bible: Optional[Dict[str, Any]]) -> Dict[str, int]:
 
 def _shot_ids(shot: Dict[str, Any], chars_by_id: Dict[Any, Any], char_ids: Optional[Sequence[str]] = None) -> List[str]:
     """The characters that get a reference in one shot: up to two, the primary first."""
-    ids = list(char_ids) if char_ids is not None else shot_chars(shot)[:2]
-    ids = [c for c in ids if c in chars_by_id]
+    ids = list(char_ids) if char_ids is not None else identity_cast(shot_chars(shot), chars_by_id)[:2]
+    ids = identity_cast([c for c in ids if c in chars_by_id], chars_by_id)   # never a crowd beside a person
     primary = shot.get("primary_character_id")
     if primary in ids:
         ids.remove(primary)
@@ -373,14 +374,15 @@ def still_ref_ids(bible: Dict[str, Any], shot: Dict[str, Any], chars_present: Se
     cut at 2 (``keyframe_composer.dropped_still_characters``, unchanged). blocking_v1 wide tier: the people in frame
     in ``in_frame`` order (beat cast first) cut at the cap, so the refs are the ones the group prompt says "match their
     identity reference". ``dropped`` lists only beat-cast ids left out (the REF_CHARACTER_DROPPED contract)."""
-    cast = [str(c) for c in chars_present or []]
+    chars_by_id = {c.get("id"): c for c in bible.get("characters", []) or [] if isinstance(c, dict)}
+    cast = identity_cast([str(c) for c in chars_present or []], chars_by_id)
     cap = still_character_cap(bible, shot, route_limit=route_limit)
     blk = shot.get("blocking") if isinstance(shot.get("blocking"), dict) else None
     if not (_blocking_on(bible) and blk is not None and blk.get("tier") == "wide"):
         return cast[:LEGACY_STILL_CHARACTERS], cast[LEGACY_STILL_CHARACTERS:], LEGACY_STILL_CHARACTERS
-    cand = cast + [str(c) for c in blk.get("in_frame") or [] if str(c) not in cast]
+    cand = identity_cast(cast + [str(c) for c in blk.get("in_frame") or [] if str(c) not in cast], chars_by_id)
     kept = cand[:cap]
-    return kept, [c for c in cast if c not in kept], cap
+    return kept, [c for c in cast if c in cand and c not in kept], cap
 
 
 def location_tiers(bible: Dict[str, Any], manifest: Optional[Dict[str, Any]],

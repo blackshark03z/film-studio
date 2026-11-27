@@ -76,11 +76,22 @@ def shot_speaker(shot: dict[str, Any], chars: list[dict[str, Any]]) -> tuple[str
         cid, how = explicit, "speaker_id"
     elif isinstance(raw, str) and raw.strip():
         words = _name_words(raw)
+        cast = {k: c for k, c in humans.items() if not is_extra(c)}
         exact = [k for k, c in humans.items() if raw.strip() == k or _name_words(c.get("name") or "") == words]
-        partial = [k for k, c in humans.items() if words and set(words) <= set(_name_words(c.get("name") or ""))]
-        # the character's whole (short) name inside the speaker label: "Deborah Quinn" -> a character named "Deborah"
-        within = [k for k, c in humans.items() if _name_words(c.get("name") or "")
-                  and set(_name_words(c.get("name") or "")) <= set(words)]
+        if len(exact) > 1:
+            exact = [k for k in exact if k in cast]
+
+        def loose(pool: dict[str, Any]) -> tuple[list[str], list[str]]:
+            partial = [k for k, c in pool.items() if words and set(words) <= set(_name_words(c.get("name") or ""))]
+            # the character's whole (short) name inside the speaker label: "Deborah Quinn" -> a character "Deborah"
+            within = [k for k, c in pool.items() if _name_words(c.get("name") or "")
+                      and set(_name_words(c.get("name") or "")) <= set(words)]
+            return partial, within
+
+        # an extra never competes with the cast for a short label ("Andre" beside a crowd "Andre's supporters")
+        partial, within = loose(cast)
+        if not partial and not within:
+            partial, within = loose(humans)
         if len(exact) == 1:
             cid, how = exact[0], "speaker_name"
         elif len(partial) == 1:

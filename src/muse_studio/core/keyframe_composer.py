@@ -16,6 +16,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageStat
 
+from studio_face.characters import extras_last, identity_cast, is_extra   # neutral package (import boundary)
+
 # insert_still_v1: does an authored insert show a hand? ("no hand in frame yet" does not)
 _HAND_RE = re.compile(r"\b(?:hands?|fingers?|fingertips?|palms?|wrists?|sleeves?)\b", re.I)
 _NO_HAND_RE = re.compile(r"\b(?:no|without|not|nobody'?s)\s+(?:\w+\s+){0,2}?(?:hands?|fingers?|fingertips?|palms?)\b", re.I)
@@ -714,11 +716,12 @@ class KeyframeComposer:
             if tod_plate is not None and blk_plate is not None:
                 blk_plate = tod_plate  # location_graph_v1: the drawn time-of-day plate beats a day blocking plate
 
-            chars_present = shot.get("characters_present") or []
+            chars_present = extras_last(shot.get("characters_present"), char_map)
             if blk is not None:  # blocking v2: a wide group shot with 3+ in frame gets 3 identity refs
                 still_kept, still_dropped, still_cap = ref_pack.still_ref_ids(bible, shot, chars_present)
             else:
-                (still_kept, still_dropped), still_cap = dropped_still_characters(chars_present), MAX_STILL_CHARACTERS
+                (still_kept, still_dropped), still_cap = (
+                    dropped_still_characters(identity_cast(chars_present, char_map)), MAX_STILL_CHARACTERS)
             primary_cid = shot.get("primary_character_id")
             primary_char = char_map.get(primary_cid, {})
             framing = shot.get("framing", "Medium Shot")
@@ -755,7 +758,8 @@ class KeyframeComposer:
             edge_side: Dict[str, str] = {}
             if edge_on and blk is not None and blk.get("edge") and not (is_prop_insert or state_insert or empty_scene or authored_insert):
                 edge_side = {str(c): str((blk.get("edge_side") or {}).get(c) or "") for c in blk["edge"]}
-                edge_side = {c: sd for c, sd in edge_side.items() if sd in ("left", "right") and c in char_map}
+                edge_side = {c: sd for c, sd in edge_side.items()
+                             if sd in ("left", "right") and c in char_map and not is_extra(char_map[c])}
             hand_appearance_ref = None
             refs: List[Path] = []
             packed: List[ref_pack.Ref] = []

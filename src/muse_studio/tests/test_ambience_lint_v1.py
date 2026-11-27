@@ -88,7 +88,9 @@ def test_an_ordinary_line_gets_no_perspective_sentence(addressee):
 
 
 @pytest.mark.parametrize("addressee,off_screen,expected", [
-    ("PHONE:CHAR_A", True, ambience_lint.PHONE_HEARD),
+    ("PHONE:CHAR_A", True, ambience_lint.PHONE_HEARD),       # the voice comes out of the phone A holds in frame
+    ("PHONE:CHAR_OUT", True, ambience_lint.OFF_SCREEN),      # nobody in frame holds the phone
+    ("PHONE:the bank", True, ambience_lint.OFF_SCREEN),
     ("PHONE:CHAR_A", False, ambience_lint.PHONE_SPOKEN),
     ("CHAR_A", True, ambience_lint.OFF_SCREEN),
     ("OFFSCREEN:CHAR_A", True, ambience_lint.OFF_SCREEN),
@@ -96,7 +98,11 @@ def test_an_ordinary_line_gets_no_perspective_sentence(addressee):
     (None, False, ""),
 ])
 def test_perspective_table(addressee, off_screen, expected):
-    assert ambience_lint.perspective(addressee, off_screen) == expected
+    assert ambience_lint.perspective(addressee, off_screen, ["CHAR_A"]) == expected
+
+
+def test_the_off_screen_phone_voice_agrees_with_the_off_screen_clause():
+    assert "outside the frame" in ambience_lint.PHONE_HEARD and "phone speaker" in ambience_lint.PHONE_HEARD
 
 
 @pytest.mark.parametrize("addressee,sentence", [
@@ -115,7 +121,11 @@ def test_an_off_screen_speaker_sets_the_perspective(addressee, sentence, style):
 @pytest.mark.parametrize("item", [
     "a radio murmur", "murmur of students", "children laughing", "a distant PA voice", "dense crowd roar in a barn",
     "murmuring congregation", "gallery murmur", "a man counting reps", "someone calling out", "a TV in the next room",
-    "people chatting", "hushed voices",
+    "people chatting", "hushed voices", "babble of voices", "low hubbub of the market", "mumbling from the next table",
+    "jeers from the stands", "gym banter", "hawkers calling", "people arguing", "a muffled argument next door",
+    "a coach barking orders", "orders barked across the yard", "a podcast playing", "documentary narration",
+    "a post-match interview", "a man whispering from the trees", "people singing from the river boat",
+    "a man humming", "playground noise", "children's voices",
 ])
 def test_vocal_items_are_dropped(item):
     cleaned, dropped = ambience_lint.lint(f"chain creak, {item}, a fan")
@@ -129,6 +139,11 @@ def test_vocal_items_are_dropped(item):
     "leather thuds, chain creak, breath, crickets outside, a distant dog bark",
     "air conditioning hum with no voices or chatter",
     "fuel pump click, road traffic passing, a store door bell",
+    "pigs grunting, grunting hogs, a babbling brook",
+    "singing bowls, a singing saw, a barking dog",
+    "audience chairs creaking, children's footsteps, crowd shoes on bleachers, audience applause",
+    "radio crackle, a radio crackling",
+    "no human voices, no background chatter, without any audible conversation",
 ])
 def test_non_vocal_ambience_is_returned_unchanged(ambient):
     assert ambience_lint.lint(ambient) == (ambient, [])

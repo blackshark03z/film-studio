@@ -100,6 +100,32 @@ def test_a_crowd_voice_is_not_lip_checked(who):
     assert shot_speaker({**shot, "speaker": "Andre", "speaker_id": "CHAR_ANDRE"}, CHARS)[0] == "CHAR_ANDRE"
 
 
+@pytest.mark.parametrize("label,expected", [
+    ("Andre", ("CHAR_ANDRE", "speaker_name_partial")),
+    ("Andre Quinn", ("CHAR_ANDRE", "speaker_name")),
+    ("Andre's supporters", (None, "SPEAKER_EXTRA")),
+    ("supporters", (None, "SPEAKER_EXTRA")),
+])
+def test_an_extra_never_competes_with_a_person_for_a_short_label(label, expected):
+    crowd = {**CROWD, "name": "Andre's supporters"}
+    shot = {**B520, "dialogue": "Shame on you.", "speaker": label}
+    assert shot_speaker(shot, [ANDRE, BRYCE, crowd]) == expected
+
+
+def test_a_person_wins_an_exact_name_shared_with_an_extra():
+    twin = {**CROWD, "name": "Andre Quinn"}
+    assert shot_speaker({**B520, "speaker": "Andre Quinn"}, [twin, ANDRE])[0] == "CHAR_ANDRE"
+
+
+def test_ordering_helpers():
+    by_id = {c["id"]: c for c in CHARS}
+    ids = ["CHAR_NEIGHBORS", "CHAR_BRYCE", "CHAR_ANDRE"]
+    assert C.extras_last(ids, by_id) == ["CHAR_BRYCE", "CHAR_ANDRE", "CHAR_NEIGHBORS"]
+    assert C.identity_cast(ids, by_id) == ["CHAR_BRYCE", "CHAR_ANDRE"]
+    assert C.identity_cast(["CHAR_NEIGHBORS"], by_id) == ["CHAR_NEIGHBORS"]
+    assert C.extras_last(None, by_id) == [] and C.identity_cast([], by_id) == []
+
+
 def test_design_exempt_beside_extras():
     back = "stands with his back to camera"
     assert unverified_by_design({**B520, "opening_state": f"Andre {back}."}, CHARS).keys() == {"CHAR_ANDRE"}

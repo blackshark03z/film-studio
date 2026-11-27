@@ -48,6 +48,19 @@ def is_cast(char: dict[str, Any]) -> bool:
     return not is_animal(char) and not is_extra(char)
 
 
+def extras_last(ids: Any, chars_by_id: Any) -> list[Any]:
+    """``ids`` with the extras moved to the end (order otherwise kept): the first / second person is never the crowd
+    while someone else is listed."""
+    return sorted(ids or [], key=lambda cid: is_extra(chars_by_id.get(cid) or {}))
+
+
+def identity_cast(ids: Any, chars_by_id: Any) -> list[Any]:
+    """The ids that may take an identity reference: extras are left out whenever anyone else is listed (a shot of the
+    crowd alone still draws from the crowd's own reference)."""
+    listed = list(ids or [])
+    return [cid for cid in listed if not is_extra(chars_by_id.get(cid) or {})] or listed
+
+
 def lead_character(shots: list[dict[str, Any]], chars: list[dict[str, Any]], *, manifest: Any = None,
                    bible: Any = None) -> str | None:
     """The lead character id: an explicit ``lead`` (manifest, bible, or a character flagged ``is_lead`` / ``role`` lead or

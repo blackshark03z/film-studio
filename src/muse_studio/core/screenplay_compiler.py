@@ -16,6 +16,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from studio_face.characters import extras_last, is_extra   # neutral package (import boundary)
+
 try:
     from . import dialogue_budget as _budget
     from .staging import plan_staging
@@ -421,14 +423,14 @@ class ScreenplayCompiler:
     def _match_character(speaker_name: Optional[str], chars_present: List[str], char_map: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         if speaker_name:
             s_low = speaker_name.strip().lower()
-            for cid, c in char_map.items():
+            for cid, c in sorted(char_map.items(), key=lambda kv: is_extra(kv[1])):   # the cast before any crowd
                 if s_low in c.get("name", "").lower() or s_low in cid.lower():
                     return c
         if chars_present:
-            first_cid = chars_present[0]
+            first_cid = extras_last(chars_present, char_map)[0]
             if first_cid in char_map:
                 return char_map[first_cid]
-        return next(iter(char_map.values()), {})
+        return next(iter(sorted(char_map.values(), key=is_extra)), {})
 
     @staticmethod
     def _is_multi_person_shot(framing: str, chars_present: List[str]) -> bool:
@@ -1065,7 +1067,7 @@ class ScreenplayCompiler:
             set_facts = loc_info.get("set_facts", [])
             set_facts_str = ("Set layout lock: " + "; ".join(set_facts) + ".") if set_facts else ""
 
-            chars_present = b.get("characters_present") or []
+            chars_present = extras_last(b.get("characters_present"), char_map)
             speaker = b.get("speaker")
             stage = b.get("staging_plan") or {}
             state_insert = stage.get("kind") == "state_insert"
@@ -1401,7 +1403,7 @@ class ScreenplayCompiler:
                         causal_warnings.append(
                             f"AMBIENCE_VOCAL_REMOVED ({beat_id}): left out of the dialogue shot's ambience: "
                             + "; ".join(f"'{d}'" for d in dropped))
-                    note = _ambience.perspective(_dpass._addressee(b), speaker_off)
+                    note = _ambience.perspective(_dpass._addressee(b), speaker_off, (blk or {}).get("in_frame") or ())
                     sound_line = f"{cleaned}, no background music." + (f" {note}" if note else "")
 
                 prompt = (
@@ -1689,7 +1691,8 @@ class ScreenplayCompiler:
 
             # Thu thập ảnh tham chiếu phụ (nhân vật thứ 2 trong OTS/Two-Shot + Master Location Plate nếu có)
             extra_refs: List[str] = []
-            if anchors_dir and is_multi and other_cids_for_kf:
+            if (anchors_dir and is_multi and other_cids_for_kf
+                    and not is_extra(char_map.get(other_cids_for_kf[0]) or {})):
                 sec_anchor = (char_map.get(other_cids_for_kf[0]) or {}).get("anchor_image")
                 if sec_anchor:
                     sec_p = anchors_dir / Path(sec_anchor).name
