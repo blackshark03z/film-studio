@@ -27,8 +27,8 @@ Flag: `world_rules.take_drift_gate_v1` (JSON `true` only, default OFF, flag-off 
   `size_not_judged` + QC warning); planned camera move
   (`allow_camera_motion` / non-static `camera_motion`: size only, light is still judged); unknown framing; ambiguous time
   of day; no keyframe (light).
-* Group 15 - a take the gate could not judge must not pass silently: unreadable clip, gate error (`NOT_RUN`) and
-  "reference lost" with a size-only PASS are recorded as `metrics.take_drift.unchecked` (+ warning `TAKE_DRIFT_UNCHECKED`);
+* Group 15 - a take the gate could not judge must not pass silently: unreadable clip, gate error (`NOT_RUN`) and a PASS
+  whose size was not judged ("reference lost" or "too few kept samples") are recorded as `metrics.take_drift.unchecked` (+ warning `TAKE_DRIFT_UNCHECKED`);
   the autopilot turns such a PASS into FLAGGED `TAKE_DRIFT_UNCHECKED` (review forced, never kept silently).
   Planned camera move / unknown framing / ambiguous time of day are legitimate skips, not unchecked.
   The final audit applies the same rules: an unjudged PASS is FLAGGED `TAKE_DRIFT_UNCHECKED`, and a drift found only there
@@ -37,7 +37,31 @@ Flag: `world_rules.take_drift_gate_v1` (JSON `true` only, default OFF, flag-off 
   `master_assembler` caps the voice-over extension of the kept window at it, so the master never stretches into the drift
   (not covered by a test: the change sits inside `assemble_project`).
 
+## Take review before the master (flag ON)
+
+`assemble` holds the master (`TAKE_DRIFT_REVIEW_PENDING`, exit 1, nothing assembled, `--allow-missing` does not bypass)
+while a kept take has no real judgement of its kept span and no recorded PASS. A take is held when: it is `unchecked`;
+it has no take-drift record (run `qc-audit` with the flag on); its record comes from another analysis version; or its kept
+span (the trim the master cuts, pins included) is not inside the judged window. A take the gate judged and failed is not
+listed: the QC rejects it.
+
+```
+python -m muse_studio.cli take-review <P> check
+python -m muse_studio.cli take-review <P> record --shot S1 --verdict PASS --evidence "<clip + timecode>" --reviewer agent:<name> [--self-review]
+```
+
+* Verdicts live in `<P>/TAKE_DRIFT_REVIEW.json`: PASS settles the shot, RETAKE holds it. A verdict is bound to the clip's
+  sha256 and the kept span (STALE when either changes). A corrupt file holds the shots and is never overwritten.
+* A reviewed take is never stretched (voice-over) past its reviewed span: `assemble` caps `drift_cap_s` at `trim_out_s`.
+* The web UI merge (`app.py merge_videos`) reads no QC record, so with the flag on it answers 409 and points to
+  `cli assemble`. The `autoprod` master step is not reachable for real runs (`REFUSED_USE_POOL_RUNNER`) and `--simulate`
+  runs no QC, so no gate was added there.
+
 ## Known limits
+
+* Take review: a FAIL take promoted by hand (`--allow-qc-reject`) is not held (the reviewer already accepted it). A take
+  judged PASS whose reference is lost only after the trim end can still be stretched there by the voice-over.
+* `take-review check` lists the takes of CUT scenes too; `assemble` ignores those.
 
 * A hard cut or jump inside the take breaks the chain: size is not judged there (other checks must catch it).
 * The router's second action for the camera family (`restage_start_still`) redraws a keyframe that may be correct.

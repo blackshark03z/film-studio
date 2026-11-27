@@ -276,6 +276,7 @@ def test_unchecked_reason_covers_every_way_a_take_is_not_judged():
     assert TD.unchecked_reason({"status": "NOT_JUDGED"}) == TD.UNREADABLE_REASON
     assert TD.unchecked_reason({"status": "NOT_RUN", "reason": "RuntimeError: x"}) == "RuntimeError: x"
     assert TD.LOST_REASON in TD.unchecked_reason({"status": "PASS", "size_not_judged": TD.LOST_REASON})
+    assert TD.FEW_SAMPLES_REASON in TD.unchecked_reason({"status": "PASS", "size_not_judged": TD.FEW_SAMPLES_REASON})
     # a verdict is not unchecked: a FAIL (even with the size lost), a plain PASS and the legitimate skips
     assert TD.unchecked_reason({"status": "FAIL", "size_not_judged": TD.LOST_REASON}) == ""
     assert TD.unchecked_reason({"status": "PASS"}) == ""

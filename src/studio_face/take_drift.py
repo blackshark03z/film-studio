@@ -52,7 +52,7 @@ TRIM_CODE = "AUTO_SETTLE_TRIM_KEPT_DRIFT"
 ORIGIN_MODEL = kf_drift.ORIGIN_MODEL
 ORIGIN_PIPELINE = kf_drift.ORIGIN_PIPELINE
 ORIGINS = {SIZE_CODE: ORIGIN_MODEL, LIGHT_CODE: ORIGIN_MODEL, TRIM_CODE: ORIGIN_PIPELINE}
-ANALYSIS_VERSION = "2026-11-27.5"   # the per-shot ``take_drift_gate`` value = part of the QC cache key: bump on any judging change
+ANALYSIS_VERSION = "2026-11-27.6"   # the per-shot ``take_drift_gate`` value = part of the QC cache key: bump on any judging change
 
 STEP_S = 0.5               # sampling step
 FRAME_W, FRAME_H = 640, 360  # ORB runs on frames resized to this
@@ -217,6 +217,7 @@ def camera_move_planned(shot: Mapping[str, Any]) -> bool:
 
 
 LOST_REASON = "reference lost before or inside the kept window"
+FEW_SAMPLES_REASON = "too few kept samples"
 
 
 def _size(shot: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], window: Optional[Tuple[float, float]]
@@ -230,7 +231,7 @@ def _size(shot: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], window:
         return None, "camera move planned"
     window_samples = _window(samples, window)
     if len(window_samples) < MIN_KEPT_SAMPLES:
-        return None, "too few kept samples"
+        return None, FEW_SAMPLES_REASON
     kept = [s for s in window_samples if not s.get("lost")]
     if len(kept) < MIN_KEPT_SAMPLES:
         return None, LOST_REASON
@@ -385,7 +386,7 @@ UNREADABLE_REASON = "clip unreadable or no plan to compare with"
 
 def unchecked_reason(result: Mapping[str, Any]) -> str:
     """Why this take was NOT really judged ("" when it was): an unreadable clip, a gate that did not run, or a size that
-    could not be followed (reference lost) under a PASS. Such a take must never be kept silently (group 15): the QC
+    could not be judged (reference lost, or too few kept samples) under a PASS. Such a take must never be kept silently (group 15): the QC
     records it as ``metrics.take_drift.unchecked`` and the autopilot forces a review. A FAIL is a verdict, never unchecked;
     a planned camera move / unknown framing / ambiguous time of day are legitimate skips and are not listed here."""
     status = str(result.get("status") or "")
@@ -393,8 +394,8 @@ def unchecked_reason(result: Mapping[str, Any]) -> str:
         return str(result.get("reason") or "gate did not run")
     if status == "NOT_JUDGED":
         return UNREADABLE_REASON
-    if status == "PASS" and result.get("size_not_judged") == LOST_REASON:
-        return f"size not judged, {LOST_REASON}"
+    if status == "PASS" and result.get("size_not_judged") in (LOST_REASON, FEW_SAMPLES_REASON):
+        return f"size not judged, {result['size_not_judged']}"
     return ""
 
 

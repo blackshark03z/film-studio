@@ -42,6 +42,7 @@ try:
     from .core.video_processor import VideoProcessor
     from .core.queue_dispatcher import QueueDispatcher
     from .core.master_assembler import MasterAssembler
+    from .core import take_review
     from .core.local_api_guard import LocalApiGuard, local_hosts, local_origins
 except ImportError:
     from core.config import (
@@ -54,6 +55,7 @@ except ImportError:
     from core.video_processor import VideoProcessor
     from core.queue_dispatcher import QueueDispatcher
     from core.master_assembler import MasterAssembler
+    from core import take_review
     from core.local_api_guard import LocalApiGuard, local_hosts, local_origins
 
 app = FastAPI(title="Muse Video Studio", version="1.0.0")
@@ -505,6 +507,13 @@ async def merge_videos(project_id: str):
         manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
         sb_p = p_dir / "story_bible.json"
         bible = json.loads(sb_p.read_text(encoding="utf-8")) if sb_p.exists() else None
+        if take_review.enabled(bible):
+            # take_drift_gate_v1: this merge reads no QC record (no kept span, no take review), so it fails closed
+            raise HTTPException(
+                status_code=409,
+                detail="TAKE_DRIFT_REVIEW_PENDING: take_drift_gate_v1 is on; assemble with `cli assemble`, which "
+                       "applies the QC trim and the take review",
+            )
         clip_map = {
             s["id"]: Path(s["output_clip"])
             for s in shots
