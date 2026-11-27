@@ -58,7 +58,17 @@ _REWORK_WAVE_RE = re.compile(
     re.IGNORECASE,
 )
 _ALLOWED_SINK_KINDS = frozenset({"video", "stills", "videos", "keyframes"})
-_ALLOWED_COUNT_KEYS = ("done", "failed", "skipped", "not_run", "pending", "running")
+_ALLOWED_COUNT_KEYS = (
+    "DONE",
+    "FAILED",
+    "SKIPPED",
+    "NOT_RUN",
+    "PENDING",
+    "RUNNING",
+    "SUBMITTED",
+    "QC_PENDING",
+)
+_ALLOWED_COUNT_SET = frozenset(_ALLOWED_COUNT_KEYS)
 _ALLOWED_INTAKE_CODES = frozenset({
     "OK",
     "COMPLETE",
@@ -76,6 +86,8 @@ _ALLOWED_INTAKE_CODES = frozenset({
     "NO_ACCOUNT_LEASE",
     "BUDGET_EXCEEDED",
     "BUDGET_DAILY_EXCEEDED",
+    "KF_CHECK_FAIL",
+    "QC_UNVERIFIED",
 })
 
 
@@ -252,12 +264,20 @@ def sanitize_runner_states(logs: Optional[Path]) -> List[Dict[str, Any]]:
         idle_val = bench_stages._num(r.get("idle_s"))
         idle_pct_val = bench_stages._num(r.get("idle_pct"))
 
-        raw_counts = r.get("counts") if isinstance(r.get("counts"), Mapping) else {}
+        raw_counts = r.get("counts")
         clean_counts: Dict[str, int] = {}
-        for k in _ALLOWED_COUNT_KEYS:
-            n = bench_stages._num(raw_counts.get(k))
-            if n is not None:
-                clean_counts[k] = int(n)
+        if isinstance(raw_counts, Mapping):
+            by_upper: Dict[str, int] = {}
+            for raw_k, raw_v in raw_counts.items():
+                up_k = str(raw_k).strip().upper()
+                if up_k not in _ALLOWED_COUNT_SET:
+                    continue
+                n = bench_stages._num(raw_v)
+                if n is not None:
+                    by_upper[up_k] = by_upper.get(up_k, 0) + int(n)
+            for k in _ALLOWED_COUNT_KEYS:
+                if k in by_upper:
+                    clean_counts[k] = by_upper[k]
 
         raw_failed = r.get("waves_failed")
         waves_failed_count = len(raw_failed) if isinstance(raw_failed, list) else 0
@@ -529,8 +549,6 @@ def build_report(
         and str(r.get("stage") or "").strip().startswith("lane_")
         for r in rows
     )
-    has_lane_intake_parent = any(str(r.get("stage") or "").strip() == "lane_intake" for r in rows)
-    has_lane_producer_parent = any(str(r.get("stage") or "").strip() == "lane_producer" for r in rows)
 
     all_spans: List[Tuple[float, float]] = []
     first_pass_spans: List[Tuple[float, float]] = []
@@ -587,6 +605,25 @@ def build_report(
         ov = overlap_with_merged(sp, merged_rework_qc_parents)
         return (ov / dur) >= 0.5
 
+    # Pre-merge parent `lane_intake` and `lane_producer` intervals so only the truly nested portion of
+    # `intake_*` / `producer.*` substeps is excluded from `top_5_time_sinks`; standalone runs remain visible.
+    parent_intake_spans = merge_spans(
+        sp for r, _b, _s, sp, _ew in preliminary
+        if sp is not None and str(r.get("stage") or "").strip() == "lane_intake"
+    )
+    parent_producer_spans = merge_spans(
+        sp for r, _b, _s, sp, _ew in preliminary
+        if sp is not None and str(r.get("stage") or "").strip() == "lane_producer"
+    )
+    has_unanchored_intake_parent = any(
+        sp is None and ew > 0.0 and str(r.get("stage") or "").strip() == "lane_intake"
+        for r, _b, _s, sp, ew in preliminary
+    )
+    has_unanchored_producer_parent = any(
+        sp is None and ew > 0.0 and str(r.get("stage") or "").strip() == "lane_producer"
+        for r, _b, _s, sp, ew in preliminary
+    )
+
     atomic_lane_fp_spans: List[Tuple[float, float]] = []
     atomic_lane_rw_spans: List[Tuple[float, float]] = []
 
@@ -626,13 +663,34 @@ def build_report(
                 unanchored_rework_s += extra_w
                 stage_rw_unanchored[stage] += extra_w
 
-        is_nested = (
-            (stage.startswith("intake_") and has_lane_intake_parent)
-            or (stage.startswith("producer.") and has_lane_producer_parent)
-        )
-        if not is_nested:
-            kind = str(r.get("kind") or "").strip().lower()
-            sink_key = f"{stage}[{kind}]" if kind in _ALLOWED_SINK_KINDS and stage.startswith("lane_") else stage
+        kind = str(r.get("kind") or "").strip().lower()
+        sink_key = f"{stage}[{kind}]" if kind in _ALLOWED_SINK_KINDS and stage.startswith("lane_") else stage
+        parent_for_substep: Optional[List[Tuple[float, float]]] = None
+        has_unanchored_parent = False
+        if stage.startswith("intake_"):
+            parent_for_substep = parent_intake_spans
+            has_unanchored_parent = has_unanchored_intake_parent
+        elif stage.startswith("producer."):
+            parent_for_substep = parent_producer_spans
+            has_unanchored_parent = has_unanchored_producer_parent
+
+        if parent_for_substep is not None:
+            if span is not None:
+                uncovered_sub = subtract_spans([span], parent_for_substep)
+                uncovered_dur = sum(b - a for a, b in uncovered_sub)
+                if uncovered_dur > 1e-6:
+                    sink_counts[sink_key] += 1
+                    if bench_stages.is_failure(r):
+                        sink_failures[sink_key] += 1
+                    sink_sum[sink_key] += uncovered_dur
+                    sink_spans[sink_key].extend(uncovered_sub)
+            elif extra_w > 0.0 and not has_unanchored_parent:
+                sink_counts[sink_key] += 1
+                if bench_stages.is_failure(r):
+                    sink_failures[sink_key] += 1
+                sink_sum[sink_key] += extra_w
+                sink_unanchored[sink_key] += extra_w
+        else:
             sink_counts[sink_key] += 1
             if bench_stages.is_failure(r):
                 sink_failures[sink_key] += 1

@@ -317,7 +317,7 @@ def test_r1_high_b_runner_states_never_leak_sentinel_account_id(tmp_path: Path):
     assert run0["stop_kind"] == "HALTED"
     assert "stop_reason" not in run0
     assert run0["waves_failed_count"] == 1
-    assert run0["counts"] == {"done": 1, "failed": 1}
+    assert run0["counts"] == {"DONE": 1, "FAILED": 1}
     assert run0["intake_codes"] == ["OTHER", "PRODUCTION_HALT"]
 
 
@@ -396,6 +396,65 @@ def test_r1_high_e_parent_qc_spans_unioned_before_overlap(tmp_path: Path):
     assert rep["wall_s"]["first_pass"] == pytest.approx(10.0)
     assert rep["wall_s"]["rework_union"] == pytest.approx(3.0)
     assert rep["wall_s"]["total"] == pytest.approx(10.0)
+
+
+def test_codex_r1_high_1_runner_uppercase_counts_preserved(tmp_path: Path):
+    proj = tmp_path / "proj_counts"
+    proj.mkdir()
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    (proj / "timings.jsonl").write_text(
+        json.dumps({"schema": 1, "stage": "assemble", "status": "OK", "start": "2026-11-27T10:00:00Z", "end": "2026-11-27T10:01:00Z", "wall_s": 60.0}) + "\n",
+        encoding="utf-8",
+    )
+    logs_dir = tmp_path / "logs"
+    (logs_dir / "r1").mkdir(parents=True)
+    # Exact uppercase keys written by `LaneRunner.summary()` (`lane_runner.py:502-504`).
+    expected_counts = {
+        "DONE": 5,
+        "FAILED": 1,
+        "SKIPPED": 2,
+        "NOT_RUN": 1,
+        "PENDING": 0,
+        "RUNNING": 0,
+        "SUBMITTED": 1,
+        "QC_PENDING": 2,
+    }
+    (logs_dir / "r1" / "runner_state.json").write_text(
+        json.dumps({
+            "wall_s": 300.0,
+            "accounts": {"acct1": {"busy_s": 250.0, "idle_s": 50.0}},
+            "counts": {**expected_counts, "SECRET_FREE_KEY": 99},
+            "stop_reason": "",
+            "waves": {},
+        }),
+        encoding="utf-8",
+    )
+    rep = bench_report.build_report(proj, logs=logs_dir)
+    assert rep["runs"][0]["counts"] == expected_counts
+    assert rep["runs"][0]["stop_kind"] == "NONE"
+
+
+def test_codex_r1_high_2_standalone_intake_preserved_in_top_5_sinks(tmp_path: Path):
+    proj = tmp_path / "proj_standalone_intake"
+    proj.mkdir()
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    # Reproduction from codex_r1_out.md #2:
+    # `lane_intake=[0, 1]` wraps nested `intake_commit=[0, 1]`, followed by standalone `intake_stage=[60, 660]`.
+    rows = [
+        {"schema": 1, "stage": "lane_intake", "status": "OK", "start": "2026-11-27T10:00:00Z", "end": "2026-11-27T10:00:01Z", "wall_s": 1.0},
+        {"schema": 1, "stage": "intake_commit", "status": "OK", "start": "2026-11-27T10:00:00Z", "end": "2026-11-27T10:00:01Z", "wall_s": 1.0},
+        {"schema": 1, "stage": "intake_stage", "status": "OK", "start": "2026-11-27T10:01:00Z", "end": "2026-11-27T10:11:00Z", "wall_s": 600.0},
+    ]
+    (proj / "timings.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    rep = bench_report.build_report(proj)
+    assert rep["wall_s"]["total"] == pytest.approx(601.0)
+    sinks = {s["sink"]: s for s in rep["top_5_time_sinks"]}
+    # Nested `intake_commit` inside `lane_intake` is not double-counted, while standalone `intake_stage` is #1 sink!
+    assert "intake_commit" not in sinks
+    assert rep["top_5_time_sinks"][0]["sink"] == "intake_stage"
+    assert sinks["intake_stage"]["union_s"] == pytest.approx(600.0)
+    assert sinks["intake_stage"]["wall_share_pct"] == pytest.approx(99.8, abs=0.1)
 
 
 def test_r2_stage_names_naming_accounts_are_redacted(tmp_path: Path):
