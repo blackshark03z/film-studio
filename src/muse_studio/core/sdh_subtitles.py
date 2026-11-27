@@ -20,8 +20,46 @@ MIN_GAP_S = 0.085  # > 2 frames at 24 fps (83.33 ms) even after 1 ms SRT roundin
 MIN_NON_DIALOGUE_GAP_S = 0.50
 DEFAULT_NON_DIALOGUE_DUR_S = 1.20
 
-_NEGATED_SOUND_RE = re.compile(
-    r"\b(?:no|without)\s+(?:any\s+|audible\s+|background\s+|distant\s+)?[\w-]+(?:\s+(?:or|nor)\s+[\w-]+)*",
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:[.;!?]+"
+    r"|\b(?:but|yet|however|though|although|except(?:\s+for)?|save\s+for|apart\s+from|other\s+than|"
+    r"while|when|as|before|after|until)\b"
+    r"|,\s*(?=(?:only|just)\b))",
+    re.IGNORECASE,
+)
+_NEGATOR_HEAD = (
+    r"\b(?:no|not|never|neither|without|none\s+of|lack\s+of|absence\s+of|"
+    r"free\s+(?:of|from)|devoid\s+of|"
+    r"(?:is|are|was|were|do|does|did|has|have|had)n['\u2019]t)\b"
+)
+_NEGATED_COMMA_LIST_RE = re.compile(
+    rf"{_NEGATOR_HEAD}(?:[^,]+,\s*)+[^,]*?\b(?:or|nor|and\s+no)\b[^,]*",
+    re.IGNORECASE,
+)
+_NEGATED_PHRASE_RE = re.compile(
+    rf"{_NEGATOR_HEAD}[^,]*",
+    re.IGNORECASE,
+)
+_STOPPED_SOUND_RE = re.compile(
+    r"\b[\w-]+(?:\s+[\w-]+){0,2}\s+(?:has\s+|have\s+|had\s+)?"
+    r"(?:stopped|ceased|faded(?:\s+out|\s+away)?|died\s+down|ended)\b"
+    r"|\b[\w-]+-free\b",
+    re.IGNORECASE,
+)
+
+_CONTRACT_KV_RE = re.compile(r"(?:^|;)\s*(addressee|listener)\s*=\s*([^;]*)", re.IGNORECASE)
+_CONTRACT_ARROW_RE = re.compile(r"^\s*([^;=]*?)\s*->\s*([^;]*)")
+_PHONE_TEXT_RE = re.compile(
+    r"\b(?:on\s+the\s+phone|over\s+the\s+(?:phone|speakerphone|telephone)|"
+    r"through\s+the\s+(?:phone|speakerphone)|by\s+phone|phone\s+call|speakerphone)\b",
+    re.IGNORECASE,
+)
+_PROMPT_PHONE_HEARD_RE = re.compile(
+    r"comes through a phone speaker|\bspeaks to [^.]+ on the phone\.",
+    re.IGNORECASE,
+)
+_PROMPT_ROOM_OFFSCREEN_RE = re.compile(
+    r"with the natural reflections of the space",
     re.IGNORECASE,
 )
 
@@ -112,6 +150,75 @@ def _match_char_id(speaker_name: str, char_map: Optional[Mapping[str, Mapping[st
     return ""
 
 
+def _strip_negated_sound_text(text: str) -> str:
+    """Strip negated clauses and phrases (e.g. ``no sound of rain or thunder``) while keeping positive clauses."""
+    raw = str(text or "")
+    if not raw.strip():
+        return ""
+    kept_clauses: List[str] = []
+    for seg in _CLAUSE_SPLIT_RE.split(raw):
+        if not seg or not seg.strip():
+            continue
+        cleaned = _NEGATED_COMMA_LIST_RE.sub(" ", seg)
+        cleaned = _NEGATED_PHRASE_RE.sub(" ", cleaned)
+        cleaned = _STOPPED_SOUND_RE.sub(" ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,")
+        if cleaned:
+            kept_clauses.append(cleaned)
+    return "; ".join(kept_clauses)
+
+
+def _extract_authored_addressee(item: Mapping[str, Any]) -> str:
+    contract = item.get("contract")
+    if isinstance(contract, Mapping):
+        c_addr = contract.get("addressee")
+        if isinstance(c_addr, str) and c_addr.strip():
+            return c_addr.strip()
+    addr = item.get("addressee")
+    if isinstance(addr, str) and addr.strip():
+        return addr.strip()
+    if isinstance(contract, str) and contract.strip():
+        kv = {k.lower(): v.strip() for k, v in _CONTRACT_KV_RE.findall(contract) if v.strip()}
+        if kv.get("addressee"):
+            return kv["addressee"]
+        m = _CONTRACT_ARROW_RE.match(contract)
+        if m and m.group(2).strip():
+            return m.group(2).strip()
+    return ""
+
+
+def _contract_phone_mode(item: Mapping[str, Any]) -> bool:
+    contract = item.get("contract")
+    if isinstance(contract, Mapping):
+        return bool(re.search(r"\b(?:phone|speakerphone|telephone)\b", str(contract.get("mode") or ""), re.IGNORECASE))
+    if isinstance(contract, str) and contract.strip():
+        segs = [
+            seg for seg in contract.split(";")[1:]
+            if not re.match(r"\s*(?:listener|gaze|prop\w*)\b", seg, re.IGNORECASE)
+        ]
+        if segs:
+            return bool(re.search(r"\b(?:phone|speakerphone|telephone)\b", " ".join(segs), re.IGNORECASE))
+    return False
+
+
+def beat_phone_fields(beat: Mapping[str, Any]) -> Dict[str, Any]:
+    """Extract minimal phone-route metadata from an authored beat for ``ScreenplayCompiler.compile_shots`` when ``sdh_v1`` is ON."""
+    if not isinstance(beat, Mapping):
+        return {}
+    out: Dict[str, Any] = {}
+    addr = _extract_authored_addressee(beat)
+    addr_up = addr.upper()
+    addr_is_phone = bool(addr_up == "PHONE" or addr_up.startswith("PHONE:") or _PHONE_TEXT_RE.search(addr))
+    mode_is_phone = _contract_phone_mode(beat) or beat.get("on_phone") is True or beat.get("phone") is True
+    if addr_is_phone:
+        out["addressee"] = addr
+    if mode_is_phone and not addr_up.startswith("PHONE:"):
+        out["phone_route"] = True
+    if str(beat.get("speaker_tag") or "").strip().upper() == "ON PHONE":
+        out["speaker_tag"] = "ON PHONE"
+    return out
+
+
 def resolve_speaker_label(
     item: Mapping[str, Any],
     char_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
@@ -121,7 +228,7 @@ def resolve_speaker_label(
     if not speaker:
         return ""
 
-    addressee = str(item.get("addressee") or "").strip()
+    addressee = _extract_authored_addressee(item)
     addr_up = addressee.upper()
     explicit_phone = bool(
         item.get("on_phone") is True
@@ -130,6 +237,7 @@ def resolve_speaker_label(
         or str(item.get("speaker_tag") or "").strip().upper() == "ON PHONE"
     )
 
+    explicitly_framed = False
     # Explicit visibility flags take precedence over heuristic fields.
     if (
         item.get("speaker_offscreen") is True
@@ -145,6 +253,7 @@ def resolve_speaker_label(
         or item.get("is_framed_speaker") is True
     ):
         unframed = False
+        explicitly_framed = True
     else:
         unframed = False
         primary_cid = str(item.get("primary_character_id") or "").strip()
@@ -160,6 +269,14 @@ def resolve_speaker_label(
             unframed = True
         elif speaker_cid and primary_cid and speaker_cid != primary_cid:
             unframed = True
+        elif (
+            "characters_present" in item
+            and isinstance(item.get("characters_present"), Sequence)
+            and not isinstance(item.get("characters_present"), (str, bytes))
+            and len(item.get("characters_present")) == 0
+            and not primary_cid
+        ):
+            unframed = True
 
         blk = item.get("blocking")
         if not unframed and isinstance(blk, Mapping) and "in_frame" in blk:
@@ -167,6 +284,8 @@ def resolve_speaker_label(
             target_cid = speaker_cid or voice_cid or primary_cid
             if not in_frame or (target_cid and target_cid not in in_frame):
                 unframed = True
+            elif target_cid and target_cid in in_frame:
+                explicitly_framed = True
 
         role = str(item.get("shot_role") or "").strip().lower()
         cutaway = str(item.get("cutaway_type") or "").strip().lower()
@@ -184,8 +303,23 @@ def resolve_speaker_label(
             cp = str(item.get("compiled_prompt") or "")
             if ", off screen, says verbatim:" in cp or "speaks from off screen" in cp:
                 unframed = True
+            elif primary_cid and (not speaker_cid or speaker_cid == primary_cid):
+                explicitly_framed = True
 
-    phone_heard = explicit_phone or (unframed and addr_up.startswith("PHONE:"))
+    cp_full = str(item.get("compiled_prompt") or "")
+    if _PROMPT_ROOM_OFFSCREEN_RE.search(cp_full) and not explicit_phone:
+        route_is_phone = False
+    else:
+        route_is_phone = bool(
+            addr_up == "PHONE"
+            or addr_up.startswith("PHONE:")
+            or _PHONE_TEXT_RE.search(addressee)
+            or item.get("phone_route") is True
+            or _contract_phone_mode(item)
+            or _PROMPT_PHONE_HEARD_RE.search(cp_full)
+        )
+
+    phone_heard = (explicit_phone and not explicitly_framed) or (unframed and route_is_phone)
     up_name = re.sub(r"\s+", " ", speaker).upper()
     if phone_heard:
         return f"[{up_name}, ON PHONE]"
@@ -201,9 +335,11 @@ def format_foley_label(kind_or_label: str, action_text: str = "") -> str:
         return ""
     if raw.startswith("[") and raw.endswith("]"):
         inner = raw[1:-1].strip()
-        return f"[{inner}]" if inner else ""
+        if not inner or not _strip_negated_sound_text(inner):
+            return ""
+        return f"[{inner}]"
 
-    low_act = (action_text or "").lower()
+    low_act = _strip_negated_sound_text(action_text or "").lower()
     if raw == "door_latch":
         if re.search(r"\bslam\w*\b", low_act):
             return "[door slams]"
@@ -227,12 +363,14 @@ def format_foley_label(kind_or_label: str, action_text: str = "") -> str:
 
     if raw in _FOLEY_BASE_LABELS:
         return f"[{_FOLEY_BASE_LABELS[raw]}]"
+    if not _strip_negated_sound_text(raw):
+        return ""
     return f"[{raw}]"
 
 
 def extract_story_ambience_label(ambient_text: str) -> str:
     """Extract a concise bracketed environmental cue (e.g. ``[rain]``) from ``ambient_sound``, or ``""``."""
-    cleaned = _NEGATED_SOUND_RE.sub(" ", str(ambient_text or "")).strip()
+    cleaned = _strip_negated_sound_text(str(ambient_text or ""))
     if not cleaned:
         return ""
     for pat, label in _AMBIENCE_PATTERNS:
@@ -403,11 +541,12 @@ def _extract_music_candidates(
 ) -> List[Tuple[float, float, str]]:
     """Emit ``♪`` candidate windows ONLY where the score starts or stops."""
     mode = str(music_mode or "none").strip().lower()
-    if mode == "none":
+    if mode in ("", "none", "off"):
         return []
 
-    if mode == "bgm_file" and not score_segments:
-        if timeline_end_s <= MIN_NON_DIALOGUE_GAP_S:
+    if mode == "bgm_file":
+        # Continuous BGM file loops across the entire master regardless of per-shot mood / silence entries.
+        if timeline_end_s < MIN_NON_DIALOGUE_GAP_S:
             return []
         return [(0.0, min(timeline_end_s, 2.0), "♪ [music starts]")]
 
@@ -533,6 +672,14 @@ def build_sdh_entries(
         occupied.append((f_st, c_en))
         extra_cues.append((f_st, c_en, m_label))
 
+    def _is_negated_foley_kind(kind: str, act_raw: str) -> bool:
+        k = str(kind or "").strip()
+        if k not in _FOLEY_BASE_LABELS or not act_raw.strip():
+            return False
+        if k not in CinemaAudioEngine.foley_kinds_for_text(act_raw):
+            return False
+        return k not in CinemaAudioEngine.foley_kinds_for_text(_strip_negated_sound_text(act_raw))
+
     # 2. Point & span sound cues from explicit `sound_cues`, shot `sound_cues`, or shot foley.
     point_or_span_sounds: List[Tuple[float, Optional[float], str]] = []
     if sound_cues is not None:
@@ -540,26 +687,38 @@ def build_sdh_entries(
             if isinstance(ev, Mapping):
                 st = float(ev.get("start_s", ev.get("time_s", ev.get("t", 0.0))))
                 en_opt = float(ev["end_s"]) if "end_s" in ev and ev["end_s"] is not None else None
-                lbl = format_foley_label(str(ev.get("label") or ev.get("kind") or ev.get("text") or ""), _action_at(st))
+                raw_k = str(ev.get("label") or ev.get("kind") or ev.get("text") or "")
+                act_here = _action_at(st)
+                if _is_negated_foley_kind(raw_k, act_here):
+                    continue
+                lbl = format_foley_label(raw_k, act_here)
                 if lbl:
                     point_or_span_sounds.append((st, en_opt, lbl))
             elif isinstance(ev, (tuple, list)):
                 if len(ev) == 2:
                     t_ev = float(ev[0])
-                    lbl = format_foley_label(str(ev[1]), _action_at(t_ev))
+                    raw_k = str(ev[1])
+                    act_here = _action_at(t_ev)
+                    if _is_negated_foley_kind(raw_k, act_here):
+                        continue
+                    lbl = format_foley_label(raw_k, act_here)
                     if lbl:
                         point_or_span_sounds.append((t_ev, None, lbl))
                 elif len(ev) >= 3:
                     st, en = float(ev[0]), float(ev[1])
-                    lbl = format_foley_label(str(ev[2]), _action_at(st))
+                    raw_k = str(ev[2])
+                    act_here = _action_at(st)
+                    if _is_negated_foley_kind(raw_k, act_here):
+                        continue
+                    lbl = format_foley_label(raw_k, act_here)
                     if lbl:
                         point_or_span_sounds.append((st, en, lbl))
     elif detect_shot_foley:
         for st, en, sh in shot_windows:
-            act = str(sh.get("action_summary") or "")
-            if act:
-                for t_ev, kind in CinemaAudioEngine.detect_foley_events(act, start_s=st, duration_s=max(0.4, en - st)):
-                    lbl = format_foley_label(kind, act)
+            act_pos = _strip_negated_sound_text(str(sh.get("action_summary") or ""))
+            if act_pos:
+                for t_ev, kind in CinemaAudioEngine.detect_foley_events(act_pos, start_s=st, duration_s=max(0.4, en - st)):
+                    lbl = format_foley_label(kind, act_pos)
                     if lbl:
                         point_or_span_sounds.append((t_ev, None, lbl))
 
