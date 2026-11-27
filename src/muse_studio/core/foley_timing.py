@@ -108,19 +108,22 @@ def place_events(
     action_text: str, start_s: float, duration_s: float, onsets: Sequence[float]
 ) -> Optional[List[Tuple[float, str]]]:
     """Foley events on the action onsets; None when there is nothing to place (caller keeps the even spacing).
-    Kinds beyond the number of onsets keep the even-spacing slot they would have had."""
+    Kinds beyond the number of onsets keep their legacy slot; fall back if that would reverse the action order."""
     kinds = kinds_in_text_order(action_text)
     if not kinds or not onsets:
         return None
-    usable_span = max(0.3, float(duration_s) - 0.45)
-    step = usable_span / (len(kinds) + 1)
+    legacy_slots = {kind: t - float(start_s) for t, kind in CinemaAudioEngine.detect_foley_events(
+        action_text, start_s=start_s, duration_s=duration_s
+    )}
     events: List[Tuple[float, str]] = []
     for i, kind in enumerate(kinds, start=1):
         if i <= len(onsets):
             t_rel = float(onsets[i - 1])
         else:
-            t_rel = 0.20 + i * step
+            t_rel = legacy_slots[kind]
         events.append((round(float(start_s) + min(float(duration_s) - 0.15, t_rel), 3), kind))
+    if len(onsets) < len(kinds) and any(a[0] >= b[0] for a, b in zip(events, events[1:])):
+        return None
     return events
 
 

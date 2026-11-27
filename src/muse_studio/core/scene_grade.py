@@ -70,15 +70,18 @@ def scene_moods(
     """scene key -> the majority ``color_mood`` of its non-flashback shots (ties go to the earliest shot)."""
     votes: Dict[Any, Counter] = {}
     first_seen: Dict[Any, Dict[str, int]] = {}
+    representatives: Dict[Any, Dict[str, str]] = {}
     for i, s in enumerate(shots):
         if s.get("is_flashback"):
             continue
         k = key_fn(s)
         mood = str(s.get("color_mood") or default_mood or NEUTRAL)
-        votes.setdefault(k, Counter())[mood] += 1
-        first_seen.setdefault(k, {}).setdefault(mood, i)
+        family = look_name(mood) or NEUTRAL
+        votes.setdefault(k, Counter())[family] += 1
+        first_seen.setdefault(k, {}).setdefault(family, i)
+        representatives.setdefault(k, {}).setdefault(family, mood)
     return {
-        k: max(c, key=lambda m: (c[m], -first_seen[k][m])) for k, c in votes.items()
+        k: representatives[k][max(c, key=lambda m: (c[m], -first_seen[k][m]))] for k, c in votes.items()
     }
 
 

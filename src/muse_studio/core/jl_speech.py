@@ -50,7 +50,7 @@ def window_speech_edges(
     inside = [(max(a, lo), min(b, hi)) for a, b in _spans(words) if b > lo and a < hi]
     if not inside:
         return None
-    return round(inside[0][0] - lo, 3), round(inside[-1][1] - lo, 3)
+    return round(min(a for a, _b in inside) - lo, 3), round(max(b for _a, b in inside) - lo, 3)
 
 
 def lead_s(
@@ -62,7 +62,7 @@ def lead_s(
 ) -> float:
     """Seconds of this shot's pre-trim audio to lay under the previous shot (J cut)."""
     avail = max(0.0, float(trim_in))
-    before = [a for a, _b in _spans(words) if a < trim_in]
+    before = [a for a, b in _spans(words) if a < trim_in < b]
     want = (float(trim_in) - before[0] + SPEECH_PAD_S) if before else LEGACY_LAP_S
     lap = min(want, float(max_lead_s), avail)
     if prev_tail_free_s is not None:
@@ -80,8 +80,8 @@ def lag_s(
 ) -> float:
     """Seconds of this shot's post-trim audio to carry over the next shot (L cut)."""
     avail = max(0.0, float(raw_dur) - float(trim_end))
-    after = [b for _a, b in _spans(words) if b > trim_end]
-    want = (after[-1] - float(trim_end) + SPEECH_PAD_S) if after else LEGACY_LAP_S
+    after = [b for a, b in _spans(words) if a < trim_end < b]
+    want = (max(after) - float(trim_end) + SPEECH_PAD_S) if after else LEGACY_LAP_S
     lap = min(want, float(max_lag_s), avail)
     if next_head_free_s is not None:
         lap = min(lap, float(next_head_free_s) - NEIGHBOUR_GUARD_S)
@@ -91,17 +91,17 @@ def lag_s(
 def prev_tail_free_s(
     prev_words: Optional[Iterable[Mapping[str, Any]]], prev_trim_in: float, prev_window_s: float
 ) -> Optional[float]:
-    """Speech-free seconds at the end of the previous shot's kept window; None when it has no speech."""
+    """Speech-free seconds at the end of the previous shot, bounded by its kept window."""
     edges = window_speech_edges(prev_words, prev_trim_in, prev_window_s)
-    return None if edges is None else max(0.0, float(prev_window_s) - edges[1])
+    return float(prev_window_s) if edges is None else max(0.0, float(prev_window_s) - edges[1])
 
 
 def next_head_free_s(
     next_words: Optional[Iterable[Mapping[str, Any]]], next_trim_in: float, next_window_s: float
 ) -> Optional[float]:
-    """Speech-free seconds at the start of the next shot's kept window; None when it has no speech."""
+    """Speech-free seconds at the start of the next shot, bounded by its kept window."""
     edges = window_speech_edges(next_words, next_trim_in, next_window_s)
-    return None if edges is None else edges[0]
+    return float(next_window_s) if edges is None else edges[0]
 
 
 def laps_for_boundaries(jobs: List[Dict[str, Any]]) -> List[Dict[str, float]]:
@@ -118,4 +118,18 @@ def laps_for_boundaries(jobs: List[Dict[str, Any]]) -> List[Dict[str, float]]:
             "pre_lap_max_s": lead_s(j["words"], trim_in, prev_tail_free_s=ptf),
             "post_lap_max_s": lag_s(j["words"], trim_in + win, float(j["raw_dur"]), next_head_free_s=nhf),
         })
+    # Two neighbours may both extend speech into a short silent shot; leave clear air between them.
+    for i, j in enumerate(jobs):
+        if 0 < i < len(jobs) - 1:
+            incoming = out[i - 1]["post_lap_max_s"]
+            outgoing = out[i + 1]["pre_lap_max_s"]
+            room = max(0.0, float(j["clip_dur"]) - NEIGHBOUR_GUARD_S)
+            if incoming + outgoing > room:
+                scale = room / (incoming + outgoing)
+                for caps, key, lap in (
+                    (out[i - 1], "post_lap_max_s", incoming),
+                    (out[i + 1], "pre_lap_max_s", outgoing),
+                ):
+                    bounded = int(lap * scale * 1000) / 1000
+                    caps[key] = bounded if bounded >= MIN_LAP_S else 0.0
     return out

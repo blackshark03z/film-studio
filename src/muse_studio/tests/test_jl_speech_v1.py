@@ -72,6 +72,41 @@ def test_lag_is_bounded_by_the_next_shots_own_speech():
     assert jl.lag_s(tail, 2.2, 3.0, next_head_free_s=2.0) == pytest.approx(0.60)
 
 
+def test_laps_ignore_unrelated_words_outside_the_cut():
+    assert jl.lead_s(W((0.0, 0.1)), 1.0) == pytest.approx(0.26)
+    assert jl.lag_s(W((2.8, 2.9)), 2.2, 3.0) == pytest.approx(0.26)
+    assert jl.lead_s(W((0.0, 0.1), (0.8, 1.2)), 1.0) == pytest.approx(0.26)
+    assert jl.lag_s(W((2.0, 2.3), (2.8, 2.9)), 2.2, 3.0) == pytest.approx(0.16)
+
+
+def test_nested_word_intervals_do_not_hide_the_last_speech_edge():
+    words = W((0.1, 2.0), (0.5, 0.6))
+    assert jl.window_speech_edges(words, 0.0, 1.0) == (0.1, 1.0)
+    assert jl.prev_tail_free_s(words, 0.0, 1.0) == 0.0
+    assert jl.lag_s(W((2.0, 3.5), (2.9, 3.1)), 3.0, 4.0) == pytest.approx(0.56)
+
+
+def test_laps_cannot_reach_beyond_a_silent_neighbour():
+    silent = {"trim_in": 0.0, "clip_dur": 0.1, "raw_dur": 0.1, "words": []}
+    spoken = {"trim_in": 1.0, "clip_dur": 1.0, "raw_dur": 3.0, "words": W((0.5, 2.5))}
+    lead = jl.laps_for_boundaries([silent, spoken])[1]["pre_lap_max_s"]
+    lag = jl.laps_for_boundaries([spoken, silent])[0]["post_lap_max_s"]
+    assert lead == lag == pytest.approx(0.05)
+
+
+def test_two_neighbours_do_not_overlap_inside_a_short_silent_shot():
+    jobs = [
+        {"trim_in": 0.0, "clip_dur": 1.0, "raw_dur": 2.0, "words": W((0.5, 1.6))},
+        {"trim_in": 0.0, "clip_dur": 0.5, "raw_dur": 0.5, "words": []},
+        {"trim_in": 1.0, "clip_dur": 1.0, "raw_dur": 2.0, "words": W((0.4, 1.5))},
+    ]
+    laps = jl.laps_for_boundaries(jobs)
+    incoming = laps[0]["post_lap_max_s"]
+    outgoing = laps[2]["pre_lap_max_s"]
+    assert incoming > 0 and outgoing > 0
+    assert incoming + outgoing <= 0.5 - jl.NEIGHBOUR_GUARD_S
+
+
 def test_laps_for_boundaries_chain_neighbour_speech_into_both_sides():
     jobs = [
         # A: speech runs 0.3 s past its cut (window 1.0..2.2 of a 3.0 s raw clip) and ends 0.3 s after it

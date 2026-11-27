@@ -77,6 +77,21 @@ def test_place_events_never_runs_past_the_shot():
     assert all(5.0 <= t <= 5.0 + 1.0 - 0.15 + 1e-6 for t, _k in ev)
 
 
+def test_partial_onsets_fall_back_instead_of_reversing_action_order():
+    assert ft.place_events(ACTION, 0.0, 3.0, [2.4]) is None
+    with patch.object(ft, "motion_profile", return_value=profile([2.4])):
+        events, how = ft.events_for_shot(ACTION, 0.0, 3.0, Path("unused.mp4"), 0.0)
+    assert how == "even"
+    assert events == CinemaAudioEngine.detect_foley_events(ACTION, start_s=0.0, duration_s=3.0)
+
+
+def test_partial_onsets_keep_each_leftover_kinds_actual_legacy_slot():
+    action = "He slams the door shut, then walks away."
+    legacy = dict((kind, t) for t, kind in CinemaAudioEngine.detect_foley_events(action, duration_s=3.0))
+    events = ft.place_events(action, 0.0, 3.0, [0.5])
+    assert events == [(0.5, "door_latch"), (legacy["footsteps"], "footsteps")]
+
+
 # ---------- a real clip with real motion ----------
 
 def _motion_clip(path: Path, bumps=(1.2, 2.4), dur=3.0):

@@ -56,6 +56,15 @@ def test_scene_moods_vote_per_scene_and_skip_flashbacks():
     assert out[("C3", "L3")] == "warm"
 
 
+def test_scene_moods_count_look_families_instead_of_splitting_synonyms():
+    shots = [
+        {"color_mood": mood} for mood in
+        ("cold night", "steel blue", "icy winter", "warm golden hour", "warm golden hour")
+    ]
+    out = sg.scene_moods(shots, "cinematic_neutral", lambda s: "scene")
+    assert out["scene"] == "cold night"
+
+
 # ---------- flag off: the legacy string, character for character ----------
 
 def _vf(mood, **kw):
