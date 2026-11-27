@@ -2152,3 +2152,85 @@ def test_a_drain_intake_that_exits_non_zero_is_not_done_even_with_a_done_ui(tmp_
     fake.intake_override = lambda w, n: _intake("DEFERRED") if n == 1 else _intake("DONE", code="ATTENTION")
     out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
     assert "job-w1" in out["qc_drain_issues"] and out["qc_deferred"] == []
+
+
+# ---- speed-t: producer_timeout_s (hung producer) and qc_full_audit (end-of-run audit), both off by default -----------
+def test_speed_t_default_runner_kills_a_command_that_outlives_timeout_s(tmp_path):
+    import sys
+    import time
+    err = tmp_path / "hang.err"
+    t0 = time.time()
+    rc, out = LR.default_runner([sys.executable, "-c", "import time; time.sleep(60)"], None, dict(os.environ), None,
+                                err, timeout_s=1)
+    assert rc == LR.EXIT_PRODUCER_TIMEOUT and out == "" and time.time() - t0 < 30
+    assert "producer_timeout_s" in err.read_text(encoding="utf-8")
+    # a command that finishes in time is untouched
+    assert LR.default_runner([sys.executable, "-c", "print('x')"], None, dict(os.environ), None, None,
+                             timeout_s=30) == (0, "x\n" if os.linesep == "\n" else "x\r\n")
+
+
+def test_speed_t_new_plan_keys_default_off_and_are_validated(tmp_path):
+    p = make_plan(tmp_path, [wave("w1")])
+    assert p["producer_timeout_s"] == 0.0 and p["qc_full_audit"] is True
+    assert make_plan(tmp_path, [wave("w1")], producer_timeout_s=900)["producer_timeout_s"] == 900.0
+    for bad in ({"producer_timeout_s": -1}, {"producer_timeout_s": True}, {"producer_timeout_s": "9"},
+                {"qc_full_audit": "no"}):
+        with pytest.raises(LR.PlanError):
+            make_plan(tmp_path, [wave("w1")], **bad)
+
+
+class _TimeoutAwareFake(Fake):
+    """Fake that accepts ``timeout_s`` like ``default_runner`` and records what each command got."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.timeouts: List[Any] = []
+
+    def __call__(self, argv, cwd, env, stdin_text, err_path, on_start=None, timeout_s=None):
+        self.timeouts.append((list(argv)[2], timeout_s))
+        return super().__call__(argv, cwd, env, stdin_text, err_path)
+
+
+def test_speed_t_producer_timeout_is_passed_to_the_producer_only_when_set(tmp_path):
+    fake = _TimeoutAwareFake()
+    run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    assert fake.timeouts and all(t is None for _, t in fake.timeouts)            # flag off: nobody gets a timeout
+    fake = _TimeoutAwareFake()
+    run(make_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900), fake)
+    assert [(m, t) for m, t in fake.timeouts if t is not None] == [("muse_studio.pool_runner", 900.0)]
+    # a runner without a timeout_s parameter (the plain Fake) still works with the flag on: no kwarg is passed
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900), fake)
+    assert out["counts"]["DONE"] == 1
+
+
+def test_speed_t_timed_out_producer_goes_through_intake_with_its_exit_code(tmp_path):
+    fake = Fake()
+    fake.producer_rc = lambda acct, wave: LR.EXIT_PRODUCER_TIMEOUT
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), max_wave_attempts=1, producer_timeout_s=900), fake)
+    intake = fake.of("intake")
+    assert intake and fake._opt(intake[0]["argv"], "--lane-exit-code") == str(LR.EXIT_PRODUCER_TIMEOUT)
+    assert out["counts"]["DONE"] == 0   # a timed-out producer is a failed attempt, never a silent success
+
+
+def _qc_audit_calls(fake):
+    return [c for c in fake.calls if c["mod"] == "muse_studio.cli" and c["argv"][3] == "qc-audit"]
+
+
+def test_speed_t_qc_full_audit_flag_skips_only_the_end_of_run_audit(tmp_path):
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), qc_scope="wave"), fake)
+    assert len(_qc_audit_calls(fake)) == 1 and out["qc_full"]["status"] == "OK"        # default: today's audit
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), qc_scope="wave", qc_full_audit=False), fake)
+    assert _qc_audit_calls(fake) == [] and out["qc_full"] == {"status": LR.SKIPPED_PLAN}
+    assert out["counts"]["DONE"] == 1
+
+
+def test_speed_t_run_plan_does_not_call_a_plan_skipped_full_audit_owed(tmp_path):
+    raw = {"film_root": str(tmp_path / "film"), "muse_film": str(tmp_path / "muse"), "muse_tag": "tag", "python": "py",
+           "logs_dir": str(tmp_path / "logs"), "accounts": ["A"], "waves": [wave("w1")], "qc_scope": "wave",
+           "qc_full_audit": False, "backoff_s": 1, "max_wait_s": 5}
+    (tmp_path / "plan.json").write_text(json.dumps(raw), encoding="utf-8")
+    out, code = LR.run_plan(tmp_path / "plan.json", runner=Fake())
+    assert (code, out["code"], out["ok"]) == (0, "OK", True)

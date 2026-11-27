@@ -1,0 +1,117 @@
+# Wall time per film minute — farmer25_ap1 / farmer25_s2 / farmer25_s3 (speed-t, 2026-11-27)
+
+Read-only measurement from `projects/<run>/timings.jsonl` (all rows with start and end) plus
+`films/farmer25_s2/_autopilot/s2_b1a/**` (round runner_state, reconcile.jsonl). No send, no lane touched.
+Follows `LANE_WALL_BREAKDOWN.md` (farmer25 redo, before the autopilot); this one covers the autopilot runs.
+
+Method: **exclusive** attribution. Every second of the run window goes to exactly one bucket; when several stages
+overlap (parallel accounts) the highest-priority one wins:
+video producer > stills producer > assemble/preprod/runtime_build/agent_fix > QC/judge > KF check > other intake >
+lane overhead (spec, prepare, acquire, reprobe, release) > lane_wait > rest of a `lane_run` > **between rounds**
+(no timed stage at all: review, approval, code fixes, held-custody waits, outages). Buckets add up to the window.
+Window = first to last timed row. Film length: ap1 3.50 min, s2 3.57 min (213.98 s master); s3 has no master yet.
+
+## Table: wall minutes and wall minutes per film minute
+
+| Bucket | ap1 min | ap1 /film-min | s2 min | s2 /film-min | s3 (partial) min |
+|---|---:|---:|---:|---:|---:|
+| **Between rounds / idle (no timed stage)** | 138.8 | **39.7** | 290.6 | **81.4** | 29.4 |
+| Video wait (producer, kind=video) | 74.2 | 21.2 | 76.1 | 21.3 | 0 (not started) |
+| QC / judge (qc_audit, qc_async, qc_full, intake_qc) | 19.8 | 5.7 | 33.5 | 9.4 | 6.0 |
+| Stills / anchors (producer, kind=stills) | 17.6 | 5.0 | 25.8 | 7.2 | 26.5 |
+| Assemble | 24.3 | 6.9 | 13.1 | 3.7 | 0 |
+| agent_fix + runtime_build (logged) | 10.4 | 3.0 | 0 | 0 | 0 |
+| Lane overhead (spec/prepare/acquire/reprobe/release) | 5.2 | 1.5 | 5.5 | 1.5 | 10.6 |
+| Other intake (ui, stage, commit) | 2.1 | 0.6 | 0.5 | 0.1 | 1.0 |
+| KF check | 0.6 | 0.2 | 0.2 | 0.06 | 0.4 |
+| lane_wait (BUSY/WAIT/PARK) | in overhead | | in overhead | | 4.0 |
+| Preprod (logged rows) | 1.0 | 0.3 | outside window | | outside window |
+| **Window** | **294.4** | **84.1** | **445.4** | **124.8** | 78.0 |
+
+Notes. s3: window 11-26 23:33Z → 11-27 00:51Z, a partial run; its preprod (about 19 min, 20:57–21:16Z) and the wait
+for the presence_edge merge (to 23:26Z) are before the window. Redo loops are not a separate stage in the logs; they
+show up as extra stills/video waves and as the post-master gap (ap1 16:20–17:22Z, 61.8 min). The published
+baselines count differently (AP1 217 min = 62 wall min per film min without the hand gaps); this table keeps every
+minute of the window.
+
+## Top 5 sinks and the evidence
+
+1. **Nothing running between rounds: 47 % (ap1) and 65 % (s2) of the window.** Not in the lane runner: it is the
+   autopilot/agent/Owner side (review, code fixes, held-custody waits, outages).
+   - ap1 gaps over 5 min: 13:37–14:02 (24.5), 15:28–15:41 (12.8), 14:33–14:45 (12.2), 16:20–17:22 (61.8 post-master).
+   - s2 gaps over 5 min: eleven, up to 18:25–19:48 (82.6), 17:05–17:40 (34.9), 17:41–18:14 (32.8), 15:00–15:28 (27.2).
+   - s2 held job `c4435e3cc474`: `reconcile.jsonl` polled `recover-result --discover` every ~5 min from 15:00:56Z and
+     got NOT_APPLICABLE until STOP_HELD at 16:44:09Z ("still not clear after 9548 s"); round 5 then hit
+     AUTOPILOT_BREAKER_OPEN. Fixed upstream later (`--reconcile-request-held`, f6af0fb3). Outage ENTER at 14:04,
+     14:22, 14:32Z (and a roughly 4.5 h external Muse 503 outage in the published S2 benchmark).
+   - Owner of the fix: kf-drift-gate (autopilot), not speed-t.
+2. **Video wait: 21 wall min per film min in both runs (74–76 min), and the accounts are only about half busy.**
+   - s2 round 4 (`round_4/runner_state.json`): wall 4338 s, per account busy_s 1832–2211 and idle_s 910–1194; one
+     account (acc_af885766) retired at 876 s busy by CUSTODY_HELD. That is roughly 46 % busy, about 23 % idle, the rest
+     is the tail after the last wave (see 3).
+   - Failed producers are paid for in full: s2 had 22 non-OK producer rows = 5241 s (stills 836 s, video 649 s and
+     638 s `EXIT_1`, i.e. the whole wait and then nothing). A producer has no timeout (GAPS line 9), so a hang holds
+     the account lease until someone kills it.
+   - Median producer: video 121 s, stills 103 s; p90 video 323 s (ap1 `bench_stages_ap1.txt`).
+3. **QC/judge: 5.7 (ap1) and 9.4 (s2) wall min per film min.**
+   - One wave's qc-audit took 567 s (s2 `ap4_video_22`, 14:19–14:28Z, project lock queue) and one end-of-round full
+     audit took 1069 s (s2 round 4, 14:43–15:00Z) while **no account worked** (25 % of that round's 4338 s).
+   - The other `lane_qc_full` rows are 2–206 s (s2 total 1114 s, ap1 527 s). The autopilot already runs its own full
+     `qc-audit` at the end (`lane_autopilot.py final_audit`), so the per-round one is a duplicate.
+4. **Assemble: 6.9 (ap1) and 3.7 (s2) wall min per film min** (24.3 and 13.1 min; 739 s and 720 s rows for 3.5 film
+   min; loudness needed 3 passes). Not in the lane runner (assemble owner is not speed-t); listed for the coordinator.
+5. **Stills/anchors: 5.0–7.2 wall min per film min; 34 % of the s3 window.** Producer median 103 s, but intake of
+   stills carried the project-wide qc-audit (fixed by WP-S1 `qc_scope=wave`). s3 lane overhead is 13.6 % of its window
+   (spec 62 rows 374 s, acquire 45 rows 138 s, PARK 2 × 600 s on a quota-out account).
+
+Not a top-5 sink (checked): spec runs. ap1 172 rows 1199 s, s2 137 rows 1237 s, median 6 s, but they run on parallel
+accounts: exclusive wall is 5.2–5.5 min (1.5 per film min). Caching a spec on BUSY would need the lease key
+rewritten (the spec command takes `--lease-key` and `--attempt`-derived keys), so it is not a safe light fix.
+
+## What changed in the lane runner (all off by default)
+
+| Flag (plan key) | Default | Effect | File |
+|---|---|---|---|
+| `producer_timeout_s` | 0 (off) | a producer older than this is killed with its children and returns exit 124; intake then handles it like any failed producer (custody rules unchanged), the lease is released by the normal path | `lane_runner.py` `default_runner`, `LaneRunner._step` |
+| `qc_full_audit` | true | `false` skips the end-of-run project-wide `qc-audit` (qc_scope=wave); `qc_full.status` = `SKIPPED_PLAN`, not counted as "owed" | `lane_runner.py` `_qc_full_audit`, `run_plan` |
+
+Flag-off the argv of every step and the plan files are unchanged (tests below).
+
+## Estimate
+
+| Change | When it applies | Estimated saving |
+|---|---|---|
+| `qc_full_audit=false` | autopilot base plan sets it (final audit stays) | s2: 18.6 min of 445 (4 %) = 5.2 wall min per film min; ap1: 8.8 min of 294 (3 %) = 2.5; removes the worst single stall (1069 s) |
+| `producer_timeout_s` | base plan sets it, e.g. 1800 s | bounds a hung wave at the timeout instead of "until someone notices"; s2 had three producers of 638–836 s that failed anyway. Saving not claimed without a live hang |
+
+Together these are about 3–5 of the 85–125 wall min per film min. The big levers are items 1 and 2 (autopilot
+scheduling and keeping all accounts busy), which are outside this session's files.
+
+## Needs live proof (not done: no real send from this session)
+
+- `producer_timeout_s`: that Windows `taskkill /T` leaves no orphan headless browser and that intake with exit 124 on
+  a real half-sent batch keeps custody held (unit tests use a fake intake).
+- `qc_full_audit=false`: that the autopilot router does not read `qc_audit_report.json` shots only the full audit
+  refreshes. Run one real round with the flag and compare `autopilot_summary.jsonl` decisions.
+- Upload settle blind sleep `min(90, 3+4 s/MB)` in `headless_muse_client.py:48-55,833`: cannot be shortened without a
+  real send.
+
+## Follow-ups (other owners)
+
+- Autopilot: set `qc_full_audit=false` and `producer_timeout_s` in the base plan; start the next round's stills while
+  the last video wave of the previous round finishes (accounts idle about 23 % in s2 round 4).
+- Assemble: loudness in one pass (3 passes in ap1).
+- Open GAPS not addressed here: resume of dynamic waves, TAKE_IDENTITY_EXISTS on partial-wave resume, a provider
+  restart consuming an attempt (autopilot).
+- `tools/bench_outage.py` (uncommitted in the main checkout) fits the outage sink; `tools/bench_disk.py` measures
+  disk, not wall time. Neither is committed here (they live in the main checkout).
+
+## Reproduce
+
+```
+python tools/bench_stages.py projects/farmer25_s2        # per-stage table
+python tools/timings_report.py projects/farmer25_s2/timings.jsonl
+```
+```
+python tools/bench_wall_attr.py farmer25_s2 --projects D:/FilmStudio/projects   # the exclusive table above
+```

@@ -48,6 +48,7 @@ WAVE_FATAL_CODES = frozenset({"BATCH_INVALID", "NO_PRICE", "SHOT_VERSION_UNRESOL
 # with no sibling running it fails at once
 BUDGET_CAP_CODES = frozenset({"BUDGET_EXCEEDED", "BUDGET_DAILY_EXCEEDED"})
 NEW_KEY_CODES = frozenset({"LEASE_EXISTS", "LEASE_HELD"})
+SKIPPED_PLAN = "SKIPPED_PLAN"   # qc_full status: plan qc_full_audit=false, the caller owns the project-wide audit
 EXIT_HALTED = 4   # muse_studio.core.lane_producer.EXIT_HALTED
 EXIT_QUOTA_OUT = 8   # muse_studio.core.lane_producer.EXIT_QUOTA_OUT: Muse reported quota-out; intake parks the account
 TERMINAL = ("DONE", "FAILED", "SKIPPED", "NOT_RUN")
@@ -225,6 +226,12 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     spec_prune = raw.get("spec_prune", False)   # THROUGHPUT_WP1 item 5b: re-run a spec without the ids it names
     if not isinstance(spec_prune, bool):
         raise PlanError("spec_prune is true or false")
+    qc_full_audit = raw.get("qc_full_audit", True)   # False: skip the end-of-run project-wide qc-audit (qc_scope='wave')
+    if not isinstance(qc_full_audit, bool):
+        raise PlanError("qc_full_audit is true or false")
+    producer_timeout = raw.get("producer_timeout_s", 0)   # 0 = off: a producer is never killed (today's behaviour)
+    if isinstance(producer_timeout, bool) or not isinstance(producer_timeout, (int, float)) or producer_timeout < 0:
+        raise PlanError("producer_timeout_s is a number >= 0")
     canary_max_fail = raw.get("canary_max_fail", 10)
     if isinstance(canary_max_fail, bool) or not isinstance(canary_max_fail, int) or canary_max_fail < 1:
         raise PlanError("canary_max_fail is an integer >= 1")
@@ -261,7 +268,7 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "collect_deadline_s": float(raw.get("collect_deadline_s", 3600)),
         "collect_wait_s": float(raw.get("collect_wait_s", 45)),
         "kf_resend_max": kf_resend_max,
-        "qc_scope": qc_scope,
+        "qc_scope": qc_scope, "qc_full_audit": qc_full_audit, "producer_timeout_s": float(producer_timeout),
         "qc_async": qc_async, "qc_async_retries": qc_async_retries, "spec_prune": spec_prune,
         # Muse video outage: one 1-shot canary wave at a time while it lasts, resend the outage-failed shots
         "outage_canary": bool(raw.get("outage_canary", True)), "outage_resend_max": outage_resend_max,
@@ -314,11 +321,29 @@ def _check_acyclic(waves: List[Wave]) -> None:
         visit(n, [])
 
 
+EXIT_PRODUCER_TIMEOUT = 124   # default_runner killed a command that outlived its ``timeout_s`` (plan producer_timeout_s)
+
+
+def _kill_tree(pid: int) -> None:
+    """Kill ``pid`` and its children (a producer may start a headless browser). Best effort, never raises."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30, check=False)
+    except Exception:   # noqa: BLE001 - the caller still calls Popen.kill() on the root
+        pass
+
+
 def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, str], stdin_text: Optional[str],
-                   err_path: Optional[Path], on_start: Optional[Callable[[int], None]] = None) -> Tuple[int, str]:
+                   err_path: Optional[Path], on_start: Optional[Callable[[int], None]] = None,
+                   timeout_s: Optional[float] = None) -> Tuple[int, str]:
     """Run one command. ``on_start(pid)`` is called right after the process exists (D13: the runner journals the producer
-    pid, because on Windows the producer survives the runner's death)."""
+    pid, because on Windows the producer survives the runner's death). ``timeout_s`` (None = wait forever, today's
+    behaviour): a command still running after that many seconds is killed (with its children) and returns
+    :data:`EXIT_PRODUCER_TIMEOUT`, so the caller's own failed-command path (intake with that exit code, custody rules)
+    takes over instead of a hung process holding its lease for ever."""
     err = open(err_path, "wb") if err_path else subprocess.DEVNULL
+    timed_out = False
     try:
         p = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=err)
@@ -327,11 +352,22 @@ def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, st
                 on_start(p.pid)
             except Exception:   # a journal problem must not orphan the process we just started
                 pass
-        stdout, _ = p.communicate((stdin_text or "").encode("utf-8"))
+        try:
+            stdout, _ = p.communicate((stdin_text or "").encode("utf-8"), timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_tree(p.pid)
+            p.kill()
+            try:
+                stdout, _ = p.communicate(timeout=30)
+            except Exception:   # noqa: BLE001 - a pipe held open by a grandchild must not hang the runner either
+                stdout = b""
+            if err_path:
+                err.write(b"\n[lane_runner] killed by producer_timeout_s after %d s\n" % int(timeout_s or 0))
     finally:
         if err_path:
             err.close()
-    return p.returncode, stdout.decode("utf-8", errors="replace")
+    return (EXIT_PRODUCER_TIMEOUT if timed_out else p.returncode), stdout.decode("utf-8", errors="replace")
 
 
 def _iso(ts: float) -> str:
@@ -426,9 +462,12 @@ class LaneRunner:
         self._journal_lock = threading.Lock()
         self.run_cmd = runner
         try:   # a runner that takes ``on_start`` reports its process pid (journalled for the producer, D13)
-            self._runner_reports_pid = "on_start" in inspect.signature(runner).parameters
+            params = inspect.signature(runner).parameters
+            self._runner_reports_pid = "on_start" in params
+            self._runner_takes_timeout = "timeout_s" in params   # producer_timeout_s needs a runner that can enforce it
         except (TypeError, ValueError):
             self._runner_reports_pid = False
+            self._runner_takes_timeout = False
         self.clock = clock
         self.stop_event = threading.Event()
         self._sleep = sleep or self._idle_sleep
@@ -1086,6 +1125,9 @@ class LaneRunner:
         if "halt" in (self.stop_reason or "").lower():
             self._qc_full = {"status": "SKIPPED_HALTED"}
             return
+        if not self.plan.get("qc_full_audit", True):   # the caller runs the one project-wide audit itself (autopilot)
+            self._qc_full = {"status": SKIPPED_PLAN}
+            return
         t0 = self.clock()
         argv = self._cmd("muse_studio.cli", "qc-audit", self.plan["muse_film"], "--no-ui-sync", "--lock-wait-s", "90")
         try:
@@ -1102,6 +1144,8 @@ class LaneRunner:
               on_start: Optional[Callable[[int], None]] = None) -> Tuple[int, str]:
         t0 = self.clock()
         extra = {"on_start": on_start} if on_start is not None and self._runner_reports_pid else {}
+        if stage == "producer" and self.plan.get("producer_timeout_s", 0) > 0 and self._runner_takes_timeout:
+            extra["timeout_s"] = self.plan["producer_timeout_s"]   # off (no kwarg at all) unless the plan sets it
         rc, out = self.run_cmd(argv, self.plan["cwd"], env or self.env, stdin, self.logs / f"{stem}.{stage}.err",
                                **extra)
         for s in scrub:
@@ -2159,7 +2203,7 @@ def run_plan(plan_path: Path, *, runner: Runner = default_runner,
     owed = out.get("qc_deferred") or out.get("qc_drain_issues")
     if all_done and owed:   # every wave is DONE but a qc-audit / UI step is still owed: never a plain OK
         code = "QC_DEFERRED" if out.get("qc_deferred") else "MUSE_STEP_FAILED"
-    if "qc_full" in out and (out["qc_full"] or {}).get("status") != "OK":   # WP-S1: the end-of-run full audit is owed
+    if "qc_full" in out and (out["qc_full"] or {}).get("status") not in ("OK", SKIPPED_PLAN):   # WP-S1: the end-of-run full audit is owed
         owed = True
         if all_done and code == "OK":
             code = "QC_DEFERRED"
