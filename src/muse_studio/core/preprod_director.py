@@ -121,6 +121,8 @@ def carry_flag(project_dir: Path, bible: Dict[str, Any]) -> None:
         return
     if isinstance(old, dict) and (old.get("world_rules") or {}).get(FLAG) is True:
         bible.setdefault("world_rules", {})[FLAG] = True
+    if isinstance(old, dict) and (old.get("world_rules") or {}).get(P.MF2_KEY) is True:  # WP-MF2, same rule
+        bible.setdefault("world_rules", {})[P.MF2_KEY] = True
 
 
 # ------------------------------------------------------------------------------------------------------ paths
@@ -1014,8 +1016,45 @@ def _save_state(project_dir: Path, st: Dict[str, Any]) -> None:
     P._write_json(_state_path(project_dir), st)
 
 
+_CODE_VERSION: Optional[str] = None
+
+
+def code_version() -> str:
+    """WP-MF2: sha256 over the source of the pre-production runtime (muse_studio/core and studio_face, *.py sorted by
+    relative path). A code change makes `preprod auto` finish and review again: a PASS of the old code is not kept."""
+    global _CODE_VERSION
+    if _CODE_VERSION is None:
+        core = Path(__file__).resolve().parent
+        h = hashlib.sha256()
+        for root in (core, core.parent.parent / "studio_face"):
+            for f in sorted(root.rglob("*.py")) if root.is_dir() else []:
+                if "__pycache__" in f.parts:
+                    continue
+                h.update(f"{root.name}/{f.relative_to(root).as_posix()}".encode())
+                h.update(f.read_bytes())
+        _CODE_VERSION = h.hexdigest()
+    return _CODE_VERSION
+
+
+def _mf2_project(project_dir: Path) -> bool:
+    """MF2 is on for the project: the written story bible has it, or (before the first finish) the manifest seed."""
+    bible = Path(project_dir) / "story_bible.json"
+    if bible.is_file():
+        try:
+            return P.mf2_enabled(json.loads(bible.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return False
+    try:
+        seed = P._read_json(P._manifest_path(project_dir)).get("seed_world_rules") or {}
+    except (OSError, ValueError):
+        return False
+    return seed.get(P.MF2_KEY) is True
+
+
 def _fingerprint(project_dir: Path, extra: Mapping[str, Any]) -> str:
     man = P._read_json(P._manifest_path(project_dir))
+    if _mf2_project(project_dir):
+        extra = {**extra, "code": code_version()}
     h = hashlib.sha256(json.dumps(extra, sort_keys=True).encode())
     files = [P.resolve_preprod_path(project_dir, man["bible"]["answer"])] + [
         P.resolve_preprod_path(project_dir, c["answer"]) for c in man["chunks"]] + patch_files(project_dir)
@@ -1124,7 +1163,9 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                 return _wait(info, "finish", [], "chunk answers missing: re-run `preprod waves`")
             if code:
                 return fail(code, f"finish: {rep.get('error') or rep.get('validation', {}).get('rejected') or rep.get('coverage')}")
-            st["finish_fp"] = fp
+            # MF2: this finish may have just written the flag (and so the code version) into the bible
+            st["finish_fp"] = _fingerprint(project_dir, {"audio": audio_mode, "cut": cinematic_cutaways,
+                                                         "director": director}) if _mf2_project(project_dir) else fp
             st["review_for"] = P._sha256(project_dir / "beats.json")
             st["reviewed_for"] = None
             _archive_review(project_dir, st["round"])
@@ -1175,6 +1216,10 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         live = [f for f in found if f["key"] not in waived]
         if not live:
             return _verdict(project_dir, st, found, "no open findings")
+        if _mf2_project(project_dir) and any(f.get("class") == R.SEGMENT_SPEAKER_MERGE for f in live):
+            # no patch op splits a segment: a director round cannot close it, the source must be prepared again
+            return _verdict(project_dir, st, found, "segments merge two speaker turns (stale segmentation): re-run "
+                                                    "`preprod prepare` and the waves; no director op can split them")
         if not director or not enabled(P._read_json(project_dir / "story_bible.json")):
             return _verdict(project_dir, st, found, f"{FLAG} off: no director loop")
         if st["round"] >= max_rounds:

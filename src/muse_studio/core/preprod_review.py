@@ -510,8 +510,16 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
             beat = beat_by_id.get(s.get("beat_id")) or beat_by_id.get(s.get("shot_id")) or {}
             level = P.rating_level(s.get("generability")) or P.rating_level(beat.get("generability"))
             if level == "RED":
-                out.append(_finding("RED_SHOT_OPEN", "HARD", s.get("beat_id"),
-                                    "shot is still RED after restage", s.get("shot_id")))
+                text = "shot is still RED after restage"
+                if P.mf2_enabled(bible):  # MF2: name what keeps it RED, so a model round can change exactly that
+                    gen = s.get("generability") if isinstance(s.get("generability"), dict) else beat.get("generability")
+                    why = [f"{x.get('family')} ({x.get('phase')}: \"{x.get('evidence')}\")"
+                           for x in ((gen or {}).get("reasons") or []) if isinstance(x, dict) and x.get("level") == "RED"]
+                    if why:
+                        text += ("; RED because: " + "; ".join(why) + ". Rewrite that field of this beat without it "
+                                 "(set op) - e.g. the hands and the prop out of view, no readable text, no moving "
+                                 "small object")
+                out.append(_finding("RED_SHOT_OPEN", "HARD", s.get("beat_id"), text, s.get("shot_id")))
             elif not level:
                 out.append(_finding("RATING_MISSING", "HARD", s.get("beat_id"),
                                     "shot has no generability rating: nothing is sent until it is rated "
@@ -1344,6 +1352,40 @@ def _stale_rows(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str, 
     return [_finding(_stale.CODE, "HARD", r["beat_id"], _stale.message(r)) for r in _stale.locked(project_dir, bible, beats)]
 
 
+SEGMENT_SPEAKER_MERGE = "SEGMENT_SPEAKER_MERGE"
+
+
+def _segment_rows(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """WP-MF2 (world_rules.mf_pipeline_v2): one HARD finding (S1, never waivable) per project segment that merges two
+    speaker turns (P.speaker_turn_merges against the source re-segmented by the current code)."""
+    if not P.mf2_enabled(bible):
+        return []
+    pdir = P.preprod_dir(Path(project_dir))
+    try:
+        man = P._read_json(P._manifest_path(project_dir))
+        src = Path(str(man.get("source_path") or ""))
+        full = pdir / "segments_full.json"
+        project_segments = P._read_json(full if full.is_file() else pdir / "segments.json")
+    except (OSError, ValueError):
+        return [_finding("SEGMENT_SOURCE_UNREADABLE", "WARN", None,
+                         "the preprod manifest or segments cannot be read: speaker turns inside segments not checked")]
+    if src.suffix.lower() != ".srt":
+        return []
+    if not src.is_file():
+        return [_finding("SEGMENT_SOURCE_UNREADABLE", "WARN", None,
+                         f"source {src.name} not found: speaker turns inside segments not checked")]
+    fresh, _ = P.segment_srt(src)
+    beat_of = {sid: b.get("beat_id") for b in beats for sid in b.get("segment_ids") or []}
+    out = []
+    for m in P.speaker_turn_merges(project_segments, fresh):
+        out.append(_finding(SEGMENT_SPEAKER_MERGE, "HARD", beat_of.get(m["segment_id"]), (
+            f"segment {m['segment_id']} \"{m['text']}\" holds a second speaker turn \"{m['turn_text']}\" (cue "
+            f"{m['cue']}{', an overlapping caption' if m['overlap'] else ''}): the segments are stale (an older "
+            "segmenter merged them). Re-run `preprod prepare` (and condense / the waves); no beat patch can split a "
+            "segment")))
+    return out
+
+
 def _summary(findings: List[Dict[str, Any]], s1: bool) -> Dict[str, Any]:
     classes: Dict[str, int] = {}
     for f in findings:
@@ -1421,7 +1463,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         return code, report
 
     t = time.perf_counter()
-    first = code_checks(beats, bible, manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
+    first = (code_checks(beats, bible, manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
+             + _segment_rows(project_dir, bible, beats))
     phases["code_checks_1"] = round(time.perf_counter() - t, 3)
     lens_rows: List[Dict[str, Any]] = []
     if not code_only:
@@ -1511,7 +1554,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         phases["fix_round"] = round(time.perf_counter() - t, 3)
 
     t = time.perf_counter()
-    final = code_checks(beats, bible, final_manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
+    final = (code_checks(beats, bible, final_manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
+             + _segment_rows(project_dir, bible, beats))
     phases["code_checks_2"] = round(time.perf_counter() - t, 3)
     def key_of(f: Dict[str, Any]) -> Tuple[Any, ...]:
         # severity is part of the identity: a WARN that turns HARD in the fix round is a new open problem
