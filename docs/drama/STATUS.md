@@ -1,3 +1,21 @@
+# 2026-11-27 late night (latest) — parallel WPs for every open gap of the craft study (coordinator local_422d2b37)
+- main 4db19d82: source_guard fix (WP-MF) merged; s3 executor restarted in the main checkout = local_74a65fba
+  (Owner chose it; previous executor archived). It is in director rounds (r04), nothing sent to stills/video yet.
+- Archived (all merged, worktrees clean): compiler-mediums, presence-edge, provider-boundary, kf-drift-gate,
+  gap-remeasure, preprod-d19, farmer-sample, model-first-preprod.
+- Running (own worktrees, flags default OFF, rules in shared note WP_RULES_NIGHT_20261127.md):
+  wp-mf2 local_1ccb9680 (Opus): condense speaker split, RED __mf_bridge shots + prop custody, review fingerprint w/o code version.
+  scene-boundary local_10c3e9ef: NEXT-9 one scene_id boundary (flag scene_boundary_v1).
+  take-verdict local_abb88d7d: NEXT-10 timecoded take verdict enforced by assemble (take_verdict_v1).
+  post-craft local_460eb5ec: NEXT-13 J/L from speech (jl_speech_v1), foley on action (foley_on_action_v1),
+  scene grade with skin protection (scene_grade_v1).
+  speed-t local_dd08d9ce: NOW-6 Codex round 7 on a7b05324..a3bcc73f.
+- Craft-study gap status: NOW 1-5,7,8 merged; NOW-6 in review. Queued (file overlap / need s3 first):
+  NEXT-12 A1+ preprod fields after wp-mf2; Muse last-frame verify (take_chaining.py:55) after scene-boundary;
+  NEXT-11 benchmark after s3 ships. LATER list not started (OTIO, V2V/pose, previz, video-to-foley, inpainting, SDH,
+  C2PA, ADR pilot = Owner account/voice decision).
+- Usage: weekly 69 % at 2026-11-27 ~16:00Z (resets 2026-11-28 22:00Z); s3 has priority if the cap gets close.
+
 # 2026-11-27 night (latest) — NOW-1/2/7 on main 860b68d4, s3 executor running (coordinator local_422d2b37)
 - main 860b68d4 pushed: D33 stale-lock unlock (109730f2), take drift repair loop + lost-tracking FLAGGED gate + scene_row_review
   (b96e6023, NOW-7), WP-MF model-first preprod (4a5aaca9 + a2a40f33, NOW-2). Earlier today: NOW-3/4/5/8 + boundary fix 4d56b54a.
