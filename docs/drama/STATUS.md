@@ -36,6 +36,16 @@
   off-set (S023-S033); S037/S041/S042 keep the truck (state says "at the frame edge"). rt -40 = c1f99daf
   (tag studio-rt-20261127-40) -> s3-exec uses -40, sets the flag, re-designs + requeues S019/S023/S027/S031.
   Codex loop for still_scope closed (2 rounds: impl review + this fix; no r2 review per scope freeze).
+- 2026-11-27 ~21:15Z s3: round 7 ended, 45/69 clips verified (+2 cut); round 8 sending. One Muse account, quota out
+  until 07:29 local. Coordinator decisions (delegated): S007/S020/S047/S048/S051 lead_face_required=false as a
+  recorded decision, only where the still shows the lead from the back, in profile or as the OTS shoulder; re-key
+  if the lead is the facing character. S028/S052 (3x IDENTITY_DRIFT): one changed-approach attempt each (chain or
+  looser framing), else keep the best take as a known defect for the Owner's master review.
+  Post-s3 backlog (pipeline): (1) director `_mark_lead_face` skips dialogue beats, so OTS/profile dialogue shots
+  keep the face requirement and the strict face gate blocks them; derive it from framing + who faces camera.
+  (2) the autopilot restaged an approved still after video drift (S004: the new take showed a book, not the
+  notice) -> never replace an approved still without a fresh review verdict.
+  Codex queue: craft-s2 implement (running) -> review -> preprod-guard r2 -> speed-t r2-H1.
 - 2026-11-27 ~20:37Z Codex Mediums queue merged to main 17648bce (flags OFF; 763 pass / 1 skip on the merged
   tree): next13 cf02977e, wp-mf2 f232a3bf, next10 8faa1e43, next9 9923c348. Codex review r1 caught 2 regressions
   in the fixes; coordinator fixed both with tests that fail on the Codex version: wp-mf2 speaker merge with
