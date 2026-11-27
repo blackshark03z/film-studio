@@ -104,6 +104,27 @@ def _sha(path: Path) -> str:
     return h.hexdigest()
 
 
+def _hashes(ids: Iterable[str], clips: Mapping[str, Path]) -> Tuple[Dict[str, str], List[str]]:
+    """({shot: sha256}, [shots whose clip is missing or cannot be read]): a locked / vanished file is reported, never raised."""
+    shas: Dict[str, str] = {}
+    bad: List[str] = []
+    for sid in ids:
+        if sid not in clips:
+            bad.append(sid)
+            continue
+        try:
+            shas[sid] = _sha(Path(clips[sid]))
+        except OSError:
+            bad.append(sid)
+    return shas, bad
+
+
+def cut_shot_ids(manifest: Mapping[str, Any], statuses: Mapping[str, Mapping[str, str]]) -> List[str]:
+    """The shots of every scene row recorded CUT: the verdict means the scene is not in the master."""
+    return [str(s["shot_id"]) for key, shots in scene_rows(manifest) if statuses.get(key, {}).get("status") == "CUT"
+            for s in shots]
+
+
 def kept_clips(project: Path) -> Dict[str, Path]:
     """Shot id -> the kept take: ``qc_audit_report.json`` ``passed_clips`` that exist on disk ({} without an audit)."""
     try:
@@ -196,11 +217,11 @@ def build(project: Path, manifest: Mapping[str, Any], sheets: bool = True,
     scenes: Dict[str, Any] = {}
     for key, shots in scene_rows(manifest):
         ids = [str(s["shot_id"]) for s in shots]
-        shas = {sid: _sha(clips[sid]) for sid in ids if sid in clips}
-        rec: Dict[str, Any] = {"shots": ids, "clip_sha256": shas, "missing_clips": [i for i in ids if i not in clips],
+        shas, bad = _hashes(ids, clips)
+        rec: Dict[str, Any] = {"shots": ids, "clip_sha256": shas, "missing_clips": bad,
                                "pairs": [pair_facts(a, b) for a, b in zip(shots, shots[1:])]}
         if sheets:
-            sheet = build_sheet(shots, clips, project / SHEET_DIR / f"{_safe(key)}.jpg")
+            sheet = build_sheet(shots, {i: clips[i] for i in shas}, project / SHEET_DIR / f"{_safe(key)}.jpg")
             rec["sheet"] = str(Path(SHEET_DIR) / f"{_safe(key)}.jpg") if sheet else ""
         prev = old.get(key) if isinstance(old.get(key), dict) else {}
         if prev.get("verdict"):
@@ -256,6 +277,8 @@ def check(project: Path, manifest: Mapping[str, Any],
     out: Dict[str, Dict[str, str]] = {}
     for key, shots in scene_rows(manifest):
         ids = [str(s["shot_id"]) for s in shots]
+        shas, bad = _hashes(ids, clips)
+        unreadable = [i for i in bad if i in clips]
         rec = recorded.get(key) if isinstance(recorded.get(key), dict) else None
         if rec is None or not rec.get("verdict"):
             why = "stale verdict (a kept clip changed)" if rec and rec.get("stale_verdict") else "no verdict recorded"
@@ -266,7 +289,9 @@ def check(project: Path, manifest: Mapping[str, Any],
             out[key] = {"status": "INVALID", "why": f"verdict {rec.get('verdict')!r} is not one of {'/'.join(VERDICTS)}"}
         elif not str(rec.get("evidence") or "").strip() or not str(rec.get("reviewer") or "").strip():
             out[key] = {"status": "INVALID", "why": "a verdict needs evidence (file + cell or timecode) and a reviewer"}
-        elif rec.get("shots") != ids or rec.get("clip_sha256") != {i: _sha(clips[i]) for i in ids if i in clips}:
+        elif unreadable:
+            out[key] = {"status": "INVALID", "why": "a kept clip cannot be read: " + ", ".join(unreadable)}
+        elif rec.get("shots") != ids or rec.get("clip_sha256") != shas:
             out[key] = {"status": "STALE", "why": "the shots or a kept clip changed after the review"}
         else:
             out[key] = {"status": verdict, "why": str(rec.get("evidence"))[:120]}

@@ -2109,6 +2109,33 @@ def _assemble(args) -> int:
     else:
         clip_map = _discover_existing_clip_map(pdir, manifest)
 
+    cut_ids: Set[str] = set()
+    if _scene_review.enabled(bible):
+        # S1 group 14 (flag scene_row_review_v1): each scene row is reviewed as one row BEFORE the master (C10 / C11).
+        statuses = _scene_review.check(pdir, manifest, clip_map)
+        held = _scene_review.blocking(statuses)
+        if held:
+            _scene_review.build(pdir, manifest, clips=clip_map)   # sheets + facts for the reviewer; verdicts are kept
+            print(json.dumps({
+                "success": False,
+                "error": "SCENE_REVIEW_PENDING",
+                "scenes": held,
+                "verdict_file": str(pdir / _scene_review.VERDICT_FILE),
+                "message": f"{len(held)} scene row(s) have no settled review ({', '.join(held)}). Look at "
+                           f"{pdir / _scene_review.SHEET_DIR}/<scene>.jpg, then record PASS / RESTAGE / CUT with "
+                           "`scene-review record`; RESTAGE is fixed at stage 3, not by assembling. Nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
+        cut_ids = set(_scene_review.cut_shot_ids(manifest, statuses))   # a scene recorded CUT is not in the master
+        if cut_ids:
+            print(f"[!] scene review: CUT scene shots left out of the master: {', '.join(sorted(cut_ids))}", file=sys.stderr)
+            manifest = {**manifest, "shots": [x for x in manifest.get("shots", []) if str(x.get("shot_id")) not in cut_ids]}
+            clip_map = {k: v for k, v in clip_map.items() if k not in cut_ids}
+            if not manifest["shots"]:
+                print(json.dumps({"success": False, "error": "SCENE_REVIEW_ALL_CUT",
+                                  "message": "every scene row is recorded CUT: nothing is left to assemble."}, indent=2))
+                return 1
+
     shot_ids = [str(s["shot_id"]) for s in manifest.get("shots", [])]
     missing_shots = [sid for sid in shot_ids if sid not in clip_map]
     allow_missing = bool(getattr(args, "allow_missing", False))
@@ -2127,22 +2154,6 @@ def _assemble(args) -> int:
     if missing_shots:
         print(f"[!] --allow-missing: assembling {len(shot_ids) - len(missing_shots)}/{len(shot_ids)} shots; "
               f"missing: {', '.join(missing_shots)}", file=sys.stderr)
-
-    if _scene_review.enabled(bible):
-        # S1 group 14 (flag scene_row_review_v1): each scene row is reviewed as one row BEFORE the master (C10 / C11).
-        held = _scene_review.blocking(_scene_review.check(pdir, manifest, clip_map))
-        if held:
-            _scene_review.build(pdir, manifest, clips=clip_map)   # sheets + facts for the reviewer; verdicts are kept
-            print(json.dumps({
-                "success": False,
-                "error": "SCENE_REVIEW_PENDING",
-                "scenes": held,
-                "verdict_file": str(pdir / _scene_review.VERDICT_FILE),
-                "message": f"{len(held)} scene row(s) have no settled review ({', '.join(held)}). Look at "
-                           f"{pdir / _scene_review.SHEET_DIR}/<scene>.jpg, then record PASS / RESTAGE / CUT with "
-                           "`scene-review record`; RESTAGE is fixed at stage 3, not by assembling. Nothing was assembled.",
-            }, indent=2, ensure_ascii=False))
-            return 1
 
     out_mp4 = Path(args.output) if args.output else (pdir / "MASTER_OUTPUT" / "final_master_1080p.mp4")
     res = MasterAssembler.assemble_project(
@@ -2165,6 +2176,8 @@ def _assemble(args) -> int:
     if isinstance(res, dict):
         res["total_shots"] = len(shot_ids)
         res["missing_shots"] = missing_shots
+        if cut_ids:
+            res["scene_review_cut_shots"] = sorted(cut_ids)
     sync_project_to_web_ui(pdir)
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0

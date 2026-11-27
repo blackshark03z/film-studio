@@ -244,3 +244,44 @@ def test_scene_review_cli_build_check_record(tmp_path, monkeypatch, capsys):
         assert CLI.cmd_scene_review(_Args(proj, action="record", **ok)) == 0
     capsys.readouterr()
     assert CLI.cmd_scene_review(_Args(proj, action="check", **base)) == 0
+
+
+# ---- CUT leaves the scene out of the master; unreadable clips hold the scene --------------------------------------
+def _settle(proj, manifest, **verdicts):
+    for scene, v in verdicts.items():
+        SR.record(proj, manifest, scene.replace("_2", "#2"), v, f"{scene}.jpg cell 1: {v}", "agent:claude")
+
+
+def test_a_cut_scene_is_left_out_of_the_master(tmp_path, monkeypatch, capsys):
+    proj, manifest, calls = _gated_world(tmp_path, monkeypatch, flag=True)
+    _settle(proj, manifest, porch="PASS", barn="CUT", porch_2="PASS")
+    assert CLI._assemble(_Args(proj)) == 0 and len(calls) == 1
+    sent = calls[0]
+    assert [s["shot_id"] for s in sent["shots_manifest"]["shots"]] == ["S1", "S2", "S4"]
+    assert set(sent["clip_paths_by_shot"]) == {"S1", "S2", "S4"}
+    cap = capsys.readouterr()
+    assert "S3" in cap.err and json.loads(cap.out)["scene_review_cut_shots"] == ["S3"]
+
+
+def test_every_scene_cut_assembles_nothing(tmp_path, monkeypatch, capsys):
+    proj, manifest, calls = _gated_world(tmp_path, monkeypatch, flag=True)
+    _settle(proj, manifest, porch="CUT", barn="CUT", porch_2="CUT")
+    assert CLI._assemble(_Args(proj)) == 1 and calls == []
+    assert json.loads(capsys.readouterr().out)["error"] == "SCENE_REVIEW_ALL_CUT"
+
+
+def test_an_unreadable_kept_clip_is_invalid_not_a_crash(tmp_path, monkeypatch):
+    proj, manifest = _world(tmp_path, TWO_SCENES)
+    _settle(proj, manifest, porch="PASS", barn="PASS", porch_2="PASS")
+    assert set(_statuses(proj, manifest).values()) == {"PASS"}
+    real = SR._sha
+
+    def locked(path):
+        if Path(path).name == "S3.mp4":
+            raise PermissionError("locked")
+        return real(path)
+    monkeypatch.setattr(SR, "_sha", locked)
+    st = _statuses(proj, manifest)
+    assert st["barn"] == "INVALID" and st["porch"] == "PASS"
+    SR.build(proj, manifest)                                   # the sheet is still drawn, from the readable clips
+    assert (proj / SR.SHEET_DIR / "porch.jpg").is_file()

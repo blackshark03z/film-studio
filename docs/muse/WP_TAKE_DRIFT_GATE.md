@@ -31,6 +31,11 @@ Flag: `world_rules.take_drift_gate_v1` (JSON `true` only, default OFF, flag-off 
   "reference lost" with a size-only PASS are recorded as `metrics.take_drift.unchecked` (+ warning `TAKE_DRIFT_UNCHECKED`);
   the autopilot turns such a PASS into FLAGGED `TAKE_DRIFT_UNCHECKED` (review forced, never kept silently).
   Planned camera move / unknown framing / ambiguous time of day are legitimate skips, not unchecked.
+  The final audit applies the same rules: an unjudged PASS is FLAGGED `TAKE_DRIFT_UNCHECKED`, and a drift found only there
+  is re-sent through `_route_take_drift` (correction carried), never an unchanged prompt.
+* The trim record carries `metrics.trim_window.drift_cap_s` (first drift onset minus one step) when the gate found a span;
+  `master_assembler` caps the voice-over extension of the kept window at it, so the master never stretches into the drift
+  (not covered by a test: the change sits inside `assemble_project`).
 
 ## Known limits
 
@@ -92,6 +97,8 @@ background changes, someone present is gone from a wide). Code: `muse_studio/cor
   and INVALID (unknown word, no evidence, no reviewer) hold it. Exit 1 while any scene is held.
 * Flag ON: `assemble` refuses with `SCENE_REVIEW_PENDING` (and writes the sheets + facts) until every scene is settled. Flag
   OFF: `assemble` never touches this module (byte-identical).
+* CUT means the scene's shots are left out of the master (stderr note, `scene_review_cut_shots` in the result); every scene
+  CUT refuses with `SCENE_REVIEW_ALL_CUT`. A kept clip that cannot be read (locked / vanished) makes the scene INVALID, not a crash.
 * Limits: the sheet shows one frame per take, so a jump inside a take or a motion/lip defect needs the clip itself; the pair
   facts only know what the compiler recorded (`blocking` marks/plate), a shot without `blocking` gives `unknown`. The verdict
   is written by the reviewer: the tool never decides PASS.
