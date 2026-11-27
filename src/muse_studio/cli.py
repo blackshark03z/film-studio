@@ -583,8 +583,8 @@ def cmd_preprod(args) -> int:
             if man.get("shot_budget"):
                 print(f"    {pp.shot_budget_line(man['shot_budget'])}")
         if man.get("overlap_splits"):
-            print(f"    WARN OVERLAP_SPEAKER_SPLIT: {len(man['overlap_splits'])} overlapping cue(s) kept as a separate "
-                  f"speaker turn: {', '.join(man['overlap_splits'][:8])}")
+            print(f"    WARN OVERLAP_SPEAKER_SPLIT: {len(man['overlap_splits'])} overlapping cue(s) split off, speaker "
+                  f"unconfirmed (check who says each): {', '.join(man['overlap_splits'][:8])}")
         print(f"    bible task : {man['bible']['task']}")
         print(f"    chunk tasks: {pp.preprod_dir(project_dir) / 'tasks'} (answers -> {pp.preprod_dir(project_dir) / 'answers'})")
         return 0

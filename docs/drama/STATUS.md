@@ -426,6 +426,44 @@
   presence_edge_v1, re-compile, then draw KFs + send video. Open: P3 drift gate, D19 (D1-D9), compiler Mediums.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
+- 2026-11-27 08:00 coordinator — main 405e2642 pushed (PRIVATE): WP-P3 take_drift_gate_v1 merged 7960bc19 (+ boundary
+  allow-list 309ebd95); WP-D19 preprod friction fixes merged 405e2642 (conflict in preprod.py finish resolved: D8
+  unlink + treatment from bible answer). Running: compiler-mediums local_036e362f (wpc_r_i_p2 #1 #2 #5 #6 #9),
+  gap-remeasure local_cf29b670 (re-status 106 inventory rows -> docs/production/GAP_REMEASURE_20261127.md),
+  farmer-sample local_82c5a346 (phase 2 anchors lane s3_b1a). Owner "phân loại mức độ, ưu tiên lỗi nghiêm trọng":
+  scale S1 = viewer sees it / story misread / pipeline silently disables a fix or passes an S1 defect (blocks ship);
+  S2 = unprofessional but reads; S3 minor; T = speed/tooling (ranked by wall min per film min). gap-remeasure adds
+  the severity table to its doc. S1 fixes started now: preprod-d19 local_adcdc4d0 (D2 second prepare drops seed-only
+  flags; D7 speaker merge on unknown opener -> fail safe); kf-drift-gate local_56e844c1 (retry must carry
+  take_drift.correction_text; KF-ok drift -> re-send take not restage_start_still; AUTO_SETTLE_TRIM never keeps a
+  drifted span; S601/S610 borderline by evidence). farmer-sample asked to verify all s3 flags are really ON (D2 risk).
+  Full suites on 405e2642 running (logs D:/film-work/_logs/full_{muse,afp}_405e.log).
+- 2026-11-27 09:00 coordinator — main 53a0c373 pushed (compiler Mediums #1 #2 #5 #6 #9 merged, 40 affected tests
+  pass). farmer25_s3: 14/14 flags ON, no KF yet; preprod review said HARD 0 but 18 AI lens findings (story_flow:
+  day/night B011, pop-in B021, unplanted dog B046, must_show B020/B006, prop custody B037/B041, exit B052 ...) were
+  open as WARN with no patch path (PIPELINE). Owner decision "để model xử lý hết": WP-MF model-first preprod
+  (whole-film director model task, finish->review->director loop <= 3 rounds, zero open findings, no hand edits;
+  brief side-session-notes/local_06ab40ac.../WP_MODEL_FIRST_PREPROD.md) queued to preprod-d19 after its S1 batch;
+  farmer-sample prototypes it on s3 with one opus subagent before KFs. Full muse on 405e2642: 2626 passed, 1 timing
+  flake (test_v50_qc_engine_speed, deselected in --fast).
+- 2026-11-27 09:30 coordinator — Owner "đẩy nhanh, làm song song hết; xác định phần dùng chung và khả năng riêng
+  của flow/muse/provider sau này". File ownership (one writer per file):
+  side-session-notes/local_06ab40ac.../FILE_OWNERSHIP_20261127.md. New sessions: provider-boundary local_04757971
+  (Opus; docs/production/PROVIDER_BOUNDARY.md stage table shared/Muse/Flow/new-provider, capability fields, Muse
+  registry entry data-only, guard tests; code moves proposed only), model-first-preprod local_d7743191 (Opus; WP-MF
+  `preprod auto`, new preprod_director.py, hooks after preprod-d19 merges), speed-t local_dd08d9ce (Sonnet; wall-time
+  breakdown + top sinks in lane runner/jobs/headless client). gap-remeasure also fixes unowned S1 (owns compiler now).
+  Rule: a change to a module both routes use runs muse and afp suites separately.
+- 2026-11-27 10:00 coordinator — main 50a495dd pushed: D19b D2/D7 merged (130 preprod tests pass). Full suites on
+  405e2642: muse 2626 passed / 1 timing flake; afp 4425 passed / 1 KNOWN_ENV (film06 gate4). gap-remeasure S1 table
+  (16 groups) at side-session-notes/local_422d2b37.../gap_s1_table_1127.md, routed by file ownership (bottom of
+  FILE_OWNERSHIP_20261127.md): gap-remeasure 1 2 5 9 11 13 (compiler, ref_pack, causal_state); presence-edge 6 7 8
+  (director_pass, preprod_axis, blocking); compiler-mediums 3 10 12 (keyframe_composer, kf_check); model-first-preprod
+  4; kf-drift-gate 15 then 14. Coordinator id is local_422d2b37 (earlier briefs named the notes folder local_06ab40ac;
+  corrected in all sessions).
+- 2026-11-27 ~11:00 coordinator — all 9 children stopped on the 5-hour limit (reset 12:20); account switched (5 %
+  used), all 9 resumed with their S1 groups. main 62b1e1a0 pushed: GAP_REMEASURE_20261127.md (severity-graded gap
+  list) merged. No code branch ready yet; preprod-d19 lens-HARD is first in the merge queue (unblocks WP-MF hooks).
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
   size qualifier of TWO/OTS framings (CU/ECU/MCU/wide); used by _set_framing, beat_merge._widest, preprod restage

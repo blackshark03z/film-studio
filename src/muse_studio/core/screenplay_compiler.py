@@ -24,6 +24,7 @@ try:
     from . import causal_state as _causal
     from . import location_graph as _lgraph
     from . import persona as _persona
+    from . import keyframe_bindings as _kfb
     from .design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 except ImportError:
     from core import dialogue_budget as _budget
@@ -33,6 +34,7 @@ except ImportError:
     from core import causal_state as _causal
     from core import location_graph as _lgraph
     from core import persona as _persona
+    from core import keyframe_bindings as _kfb
     from core.design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 
 
@@ -438,6 +440,13 @@ class ScreenplayCompiler:
         r"\b(?:mouths?|lips?|jaws?)\s+(?:stays?\s+|remains?\s+|is\s+|are\s+)?(?:closed|shut|sealed|pressed|clenched|tight)\b"
         r"|\b(?:closed|shut|sealed)\s+(?:mouths?|lips?)\b", re.I)
     _HEARS_RE = re.compile(r"^\W*(?:hears?|overhears?|listens?)\b", re.I)
+    # silent-shot check: a negated or held-still mouth ("no mouth movement", "lips pressed together", "closed-mouth
+    # smile") is not authored lip movement, so it must not switch the lip lock to the weaker silent-mouth clause
+    _MOUTH_NEGATED_RE = re.compile(
+        r"\b(?:no|not|without|never|nor)\s+(?:\w+\s+){0,2}(?:mouth(?:s|ing)?|lips?|jaws?)\b"
+        r"|\b(?:mouths?|lips?|jaws?)\s+(?:stays?\s+|remains?\s+|is\s+|are\s+|kept\s+|held\s+)?"
+        r"(?:closed|shut|sealed|still|motionless|pressed|clenched|tight|together)\b"
+        r"|\b(?:closed|shut|sealed)[- ](?:mouths?|lips?)\b|\btight[- ]lipped\b", re.I)
 
     @classmethod
     def prop_insert_at_rest(cls, cutaway_type: Any, staged: Any, action: Any) -> bool:
@@ -790,6 +799,15 @@ class ScreenplayCompiler:
                 return str(val).strip()
         return None
 
+    @staticmethod
+    def _prop_elsewhere(prop: Mapping[str, Any], location_id: str) -> bool:
+        """True when the prop names its locations (``locations``: list of location ids) and this shot is not in one.
+        A prop without the key is placeless (legacy behaviour: it follows the text and the windows everywhere)."""
+        locs = prop.get("locations")
+        if not isinstance(locs, (list, tuple)) or not locs:
+            return False
+        return str(location_id) not in {str(x) for x in locs}
+
     @classmethod
     def _match_props(
         cls,
@@ -798,6 +816,7 @@ class ScreenplayCompiler:
         props_ledger: List[Dict[str, Any]],
         beat_id: Optional[str] = None,
         matched_out: Optional[List[str]] = None,
+        location_id: Optional[str] = None,
     ) -> Tuple[str, str]:
         if not props_ledger:
             return "", "default"
@@ -810,6 +829,8 @@ class ScreenplayCompiler:
         for prop in props_ledger:
             raw_id = str(prop.get("id") or "")
             raw_name = str(prop.get("name") or "")
+            if location_id and cls._prop_elsewhere(prop, location_id):
+                continue   # the prop lives in other places only: its state and description must not enter this shot
             desc = str(prop.get("description") or raw_name or raw_id).strip()
 
             explicit_kws = [str(k).strip().lower() for k in (prop.get("keywords") or []) if str(k).strip()]
@@ -942,6 +963,7 @@ class ScreenplayCompiler:
         long_shots: Optional[bool] = None,
         request_10s: Optional[bool] = None,
         treatment_dir: Optional[Path] = None,
+        keyframe_bindings: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
         """
         Biên dịch toàn bộ beats + story_bible thành `shots_manifest`.
@@ -992,13 +1014,19 @@ class ScreenplayCompiler:
         # causal_state_v1 (default OFF): state_in / state_out per shot, carried film-wide
         cs_states = _causal.resolve(bible, beats, cls._match_window_key) if _causal.causal_enabled(bible) else None
         # treatment_v1 (default OFF): treatment.md restraint governs post motion, its curve picks the climax
-        treatment = _causal.read_treatment(treatment_dir) if _causal.treatment_enabled(bible) else {}
+        scope_on = _causal.scope_enabled(bible)   # treatment_scope_v1 (default OFF)
+        treatment = _causal.read_treatment(treatment_dir, scope_on) if _causal.treatment_enabled(bible) else {}
         # shot_grammar_v1 (default OFF): the treatment's grammar table sets motion / angle and dialogue shot length
-        grammar = _causal.read_grammar(treatment_dir) if _causal.grammar_enabled(bible) else {}
+        grammar = _causal.read_grammar(treatment_dir, scope_on) if _causal.grammar_enabled(bible) else {}
         grammar_on = _causal.grammar_enabled(bible)
+        # the treatment's global locked-off restraint rule, when treatment_v1 or shot_grammar_v1 applies it
+        locked_rule = (treatment if treatment.get("locked_off") else
+                       _causal.read_treatment(treatment_dir, scope_on) if grammar.get("locked_off") else {}
+                       ).get("locked_rule")
         causal_warnings: List[str] = []
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
+        silent_mouth_on = (bible.get("world_rules") or {}).get("silent_mouth_v1") is True   # default OFF
         cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
         edge_on = blk_states is not None and _blocking.edge_enabled(bible)   # presence_edge_v1 (default OFF)
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
@@ -1049,8 +1077,10 @@ class ScreenplayCompiler:
                     sep = " " if char_desc.rstrip().endswith(".") else ". "
                     char_desc = f"{char_desc.rstrip()}{sep}{traits}."
                 tone_text = f"{b.get('subtext') or ''} {b.get('acting_note') or ''} {b.get('tone') or ''} {b.get('action_summary') or ''}"
-                cue = str(b.get("performance") or "").strip() or _persona.emotion_behaviour(primary_char, tone_text)
-                if cue:   # authored `performance` always wins; the derived one only fills a beat that has none
+                cue = str(b.get("performance") or "").strip()
+                if not cue and not str(stage.get("visible_behavior") or "").strip():
+                    cue = _persona.emotion_behaviour(primary_char, tone_text)
+                if cue:   # authored `performance` / `visible_behavior` win; the derived cue only fills a beat with neither
                     persona_cue = f" Performance: {cue.rstrip('.')}."
 
             voice_prof = primary_char.get("voice_profile", "calm, natural measured English voice")
@@ -1101,6 +1131,7 @@ class ScreenplayCompiler:
                 props_ledger=props_ledger,
                 beat_id=prop_beat_id,
                 matched_out=cs_matched,
+                location_id=loc_id,
             )
             if state_insert or source_action:
                 prop_tag = re.sub(r"[^a-z0-9]+", "_", stage["prop_id"].lower()).strip("_")
@@ -1145,8 +1176,17 @@ class ScreenplayCompiler:
                                   or kf_staging.is_insert_item(b) or kf_staging.framing_tier(framing) == "close"
                                   or str(b.get("shot_role") or "").strip().lower() in ("insert", "reaction", "cutaway")))
                 camera_angle = camera_angle or cam_g.get("angle")
-                if cam_g.get("motion") and raw_cam_motion.lower() in ("", "static", "locked", "locked-off", "none"):
+                authored_motion = str(b.get("camera_motion") or "").strip().lower()
+                # an authored value wins, "static" included; a director_pass fill's "static" is only its default
+                fill_default = authored_motion == "static" and bool((b.get("director_pass") or {}).get("inserted"))
+                if cam_g.get("motion") and (not authored_motion or fill_default):
                     raw_cam_motion = cam_g["motion"]
+            if grammar.get("locked_off") and raw_cam_motion.lower() not in ("", "static", "locked", "locked-off", "none"):
+                # shot_grammar_v1: the locked-off restraint rule wins over every motion, an authored one too
+                causal_warnings.append(
+                    f"TREATMENT_CAMERA_LOCKED ({beat_id}): beat camera_motion '{raw_cam_motion}' overridden to static "
+                    f"by treatment rule '{locked_rule}'")
+                raw_cam_motion = "static"
             is_static_motion = raw_cam_motion.lower() in ("", "static", "locked", "locked-off", "none")
             force_native_cam = bool(b.get("force_native_camera_motion"))
             allow_camera_motion = (not is_static_motion) and ((not bool(dialogue)) or force_native_cam)
@@ -1210,8 +1250,10 @@ class ScreenplayCompiler:
                 hand_clause = "Keep hands out of frame for this reaction."
             # Authored mouth movement ("mouths", "jaw drops") or an open-mouth opening must not be forbidden;
             # appearance words such as "jawline" or "mouthwash" do not count.
-            mouth_action = bool(re.search(r"\b(mouth(?:s|ed|ing)?|lips?|jaws?)\b",
-                                          f"{action_safe} {opening_state}", flags=re.I))
+            mouth_text = f"{action_safe} {opening_state}"
+            if silent_mouth_on:   # silent_mouth_v1: a held / negated mouth is not authored lip movement
+                mouth_text = cls._MOUTH_NEGATED_RE.sub(" ", mouth_text)
+            mouth_action = bool(re.search(r"\b(mouth(?:s|ed|ing)?|lips?|jaws?)\b", mouth_text, flags=re.I))
 
             # Xác định khung thời lượng & chế độ âm lời
             is_new_scene = (chapter_id != prev_chapter) or (loc_id != prev_location)
@@ -1285,11 +1327,11 @@ class ScreenplayCompiler:
                     if other_desc and other_traits:   # persona_v1: the other face in frame carries its traits too
                         other_desc = f"{other_desc.rstrip('.')}. {other_traits}"
                     subject_block = (
-                        f"Primary speaker: {char_desc} ({locked_gaze}). "
+                        f"Primary speaker: {char_desc} ({locked_gaze}).{persona_cue} "
                         + (f"Other character present across the axis: {other_desc}." if other_desc else "")
                     )
                 else:
-                    subject_block = f"Subject: {char_desc_punct}"
+                    subject_block = f"Subject: {char_desc_punct}{persona_cue}"
 
                 dlg_cam_clause = (
                     f"Controlled stabilized camera motion ({raw_cam_motion}) from fluid cinema dolly rig of exactly 10 seconds, "
@@ -1472,7 +1514,14 @@ class ScreenplayCompiler:
                         f"[0.5-{dur_int - 0.5:.1f}s] {action_safe} {silence_clause} {hand_clause} "
                         f"[{dur_int - 0.5:.1f}-{dur_int}s] Posture settles naturally. No head nodding or shaking. "
                     )
-                    subject = f"Subject: {char_desc_punct}{persona_cue} {prop_notes}"
+                    other_line = ""
+                    if persona_on and is_multi and not face_free_insert:   # persona_v1: the second face keeps its traits
+                        oid = next((c for c in chars_present if c != primary_cid
+                                    and (not blk or c in (blk.get("in_frame") or []))), None)
+                        extra = _persona.traits_text(char_map.get(oid))
+                        if extra:
+                            other_line = f" Also in frame, {char_map[oid].get('name') or oid}: {extra}."
+                    subject = f"Subject: {char_desc_punct}{persona_cue}{other_line} {prop_notes}"
 
                 prompt = (
                     f"{opening}"
@@ -1575,11 +1624,19 @@ class ScreenplayCompiler:
                 rekey = {"new_key": kf_key, "candidates": other_keys}  # resolved after the loop (needs every shot's key)
 
             anchor_file = primary_char.get("anchor_image", "")
-            if keyframes_map and shot_id in keyframes_map:
+            # keyframe_bindings (L71): the sidecar says under which key a shot-id still was drawn. A stale record means the
+            # still predates this shot's key: it is not bound (the key path redraws), and the warning stays.
+            shot_bind = _kfb.status((keyframe_bindings or {}).get(shot_id), (keyframes_map or {}).get(shot_id), kf_key) \
+                if (blk and keyframes_map and shot_id in keyframes_map) else "unknown"
+            if keyframes_map and shot_id in keyframes_map and shot_bind != "stale":
                 resolved_first_frame = keyframes_map[shot_id]
-                if blk and keyframes_map.get(kf_key) != resolved_first_frame:
+                if blk and shot_bind != "current" and keyframes_map.get(kf_key) != resolved_first_frame:
                     # the shot-id binding wins (lane contract) but may predate this blocking: say so, never silently
                     blk["warnings"].append("BLOCKING_STILL_PREDATES")
+            elif shot_bind == "stale" and kf_key not in keyframes_map and not is_prop_insert:
+                blk["warnings"].append("BLOCKING_STILL_PREDATES")   # unbound: redraw under this key
+                resolved_first_frame = (str(anchors_dir / Path(anchor_file).name) if anchors_dir and anchor_file
+                                        else anchor_file)
             elif keyframes_map and kf_key in keyframes_map:
                 resolved_first_frame = keyframes_map[kf_key]
             elif is_prop_insert:
@@ -1625,11 +1682,11 @@ class ScreenplayCompiler:
                 raw_cam_motion=raw_cam_motion,
                 shot_idx=idx,
             )
-            if treatment.get("locked_off"):  # treatment_v1: a locked-off restraint rule allows no post move either
+            if locked_rule:  # treatment_v1 / shot_grammar_v1: a locked-off restraint rule allows no post move either
                 if post_cam_motion != "static" and (b.get("post_camera_motion") or "").strip():
                     causal_warnings.append(
                         f"{_causal.TREATMENT_POST_LOCKED} ({beat_id}): beat post_camera_motion "
-                        f"'{post_cam_motion}' overridden to static by treatment rule '{treatment['locked_rule']}'")
+                        f"'{post_cam_motion}' overridden to static by treatment rule '{locked_rule}'")
                 post_cam_motion = "static"
 
             cam_base = f"Controlled {raw_cam_motion}" if allow_camera_motion else "Locked-off static tripod"
@@ -2023,6 +2080,7 @@ class ScreenplayCompiler:
             long_shots=long_shots,
             request_10s=request_10s,
             treatment_dir=project_dir,
+            keyframe_bindings=_kfb.load(project_dir) or None,
         )
         if dp_on:
             director_wiring.copy_lead_face_flags(manifest["shots"], beats)
