@@ -1839,6 +1839,7 @@ class ScreenplayCompiler:
             if transition_out_raw:
                 shots[-1]["transition_out"] = transition_out_raw
             if scene_boundary_on:   # scene_boundary_v1: what the shared scene boundary reads from the beat (default OFF)
+                shots[-1]["scene_transition_in"] = str(b.get("transition_in") or "cut")
                 _b_cont = b.get("continuity") if isinstance(b.get("continuity"), dict) else {}
                 if _b_cont.get("time_jump"):
                     shots[-1]["time_jump"] = True
@@ -1846,7 +1847,8 @@ class ScreenplayCompiler:
                     shots[-1]["scene_id"] = str(b["scene_id"]).strip()
                 _b_dp = b.get("director_pass") if isinstance(b.get("director_pass"), dict) else {}
                 if _b_dp.get("inserted"):
-                    shots[-1]["director_pass"] = {k: _b_dp[k] for k in ("inserted", "class") if k in _b_dp}
+                    shots[-1]["director_pass"] = {
+                        k: _b_dp[k] for k in ("inserted", "class", "anchor_beat_id") if k in _b_dp}
             if isinstance(b.get("speaker_id"), str) and b["speaker_id"].strip():
                 shots[-1]["speaker_id"] = b["speaker_id"].strip()
             if "enforce_speaker_lip_qc" in b and isinstance(b["enforce_speaker_lip_qc"], bool):

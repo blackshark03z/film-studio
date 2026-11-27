@@ -10,6 +10,7 @@ anything here except for the shared time-cue pattern (``TIME_CUE`` is the direct
 The rule, for item ``i`` against item ``i - 1`` (beats or shots, in story order):
 
 1. The first item starts a scene. Two items of one ``beat_id`` (several shots of a beat) are one scene.
+   A stamped opening wide and its anchor also stay together: the wide already opened that scene.
 2. A hard break always starts a scene, even inside one authored ``scene_id``: the item opens a new time (a time cue at
    the start of its ``action_summary``, our own time-wide fill, or ``continuity.time_jump``), the flashback flag flips,
    a non-empty ``scene_card_overlay`` differs from the previous item's, or ``transition_in`` is a real transition (not
@@ -20,6 +21,7 @@ The rule, for item ``i`` against item ``i - 1`` (beats or shots, in story order)
 
 ``scene_ids`` names each scene: its authored ``scene_id`` (a later scene that reuses an id gets ``<id>~2``, ``~3``),
 else the ``beat_id`` (shot: ``beat_id`` or ``shot_id``) of its first item, else ``#<position>``.
+Suffixes skip IDs already present in the input, so generated and authored scene IDs never collide.
 
 Neutral leaf module: no ``film_pipeline`` / ``muse_studio`` imports.
 """
@@ -91,10 +93,15 @@ def _beat_id(item: Mapping[str, Any]) -> str:
 
 
 def _transition(item: Mapping[str, Any], beat: Mapping[str, Any]) -> str:
-    tr = item.get("transition_in")
+    tr = item.get("scene_transition_in", item.get("transition_in"))
     if beat is not item and item.get("is_flashback") and not _t(beat.get("transition_in")):
         tr = "cut"   # a shot's compiler default (flashback dissolve) is not an authored time cut
     return _t(tr).lower()
+
+
+def _flashback(item: Mapping[str, Any]) -> bool:
+    # Match the compiler's authored chapter-title shorthand as well as the explicit flag.
+    return bool(item.get("is_flashback")) or "flashback" in str(item.get("chapter_title") or "").lower()
 
 
 def _time_jump(item: Mapping[str, Any], beat: Mapping[str, Any]) -> bool:
@@ -112,10 +119,15 @@ def opens_scene(items: Sequence[Mapping[str, Any]], i: int, beat_of: BeatOf = No
     cid, pid = _beat_id(cur), _beat_id(prev)
     if cid and cid == pid:
         return False   # several shots of one beat
+    dp = prev.get("director_pass")
+    if (isinstance(dp, Mapping) and dp.get("inserted") and dp.get("class") in ("time", "establish")
+            and cid and cid == _t(dp.get("anchor_beat_id"))
+            and _authored(cur, cb) == _authored(prev, pb) and _loc(cur) == _loc(prev)):
+        return False   # the stamped opening wide already opened its anchor's scene
     # --- hard breaks
     if opens_time(items, i) or _time_jump(cur, cb):
         return True
-    if bool(cur.get("is_flashback")) != bool(prev.get("is_flashback")):
+    if _flashback(cur) != _flashback(prev):
         return True
     overlay = _t(cur.get("scene_card_overlay") or cb.get("scene_card_overlay"))
     if overlay and overlay != _t(prev.get("scene_card_overlay") or pb.get("scene_card_overlay")):
@@ -145,14 +157,20 @@ def runs(items: Sequence[Mapping[str, Any]], beat_of: BeatOf = None) -> List[Tup
 def scene_ids(items: Sequence[Mapping[str, Any]], beat_of: BeatOf = None) -> List[str]:
     """One scene id per item (index-aligned), unique per scene, stable across stages."""
     ids: List[str] = []
-    used: Dict[str, int] = {}
-    for start, end in runs(items, beat_of):
+    segments = runs(items, beat_of)
+    raw_ids = []
+    for start, _ in segments:
         first = items[start]
-        raw = _authored(first, _beat(first, beat_of))
-        if raw:
-            used[raw] = used.get(raw, 0) + 1
-            sid = raw if used[raw] == 1 else f"{raw}{SEP}{used[raw]}"
-        else:
-            sid = _beat_id(first) or _t(first.get("shot_id")) or f"#{start + 1}"
+        raw_ids.append(_authored(first, _beat(first, beat_of)) or _beat_id(first)
+                       or _t(first.get("shot_id")) or f"#{start + 1}")
+    reserved = set(raw_ids)
+    used = set()
+    counters: Dict[str, int] = {}
+    for (start, end), raw in zip(segments, raw_ids):
+        sid = raw
+        while sid in used or (sid != raw and sid in reserved):
+            counters[raw] = counters.get(raw, 1) + 1
+            sid = f"{raw}{SEP}{counters[raw]}"
+        used.add(sid)
         ids.extend([sid] * (end - start))
     return ids

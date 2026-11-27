@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 
 import pytest
@@ -302,10 +303,10 @@ def test_compiler_carries_the_boundary_facts_onto_the_shot_only_when_the_flag_is
     assert on["B1"]["scene_id"] == "SC01" and "time_jump" not in on["B1"]
     assert on["B2"]["time_jump"] is True
     assert on["B3"]["director_pass"] == {"inserted": True, "class": "time"}
-    for k in ("scene_id", "time_jump", "director_pass"):
+    for k in ("scene_id", "time_jump", "director_pass", "scene_transition_in"):
         assert all(k not in s for s in off.values()), k
     # everything else is identical
-    strip = lambda s: {k: v for k, v in s.items() if k not in ("scene_id", "time_jump", "director_pass")}
+    strip = lambda s: {k: v for k, v in s.items() if k not in ("scene_id", "time_jump", "director_pass", "scene_transition_in")}
     assert [strip(s) for s in on.values()] == [strip(s) for s in off.values()]
 
 
@@ -319,3 +320,110 @@ def test_a_compiled_shot_list_splits_at_the_same_places_as_its_beats():
     assert on_shots == on_beats == [(0, 1), (1, 3), (3, 4)]
     # without the beat lookup, the shot-level facts alone give the same answer
     assert sb.runs(shots) == on_beats
+
+
+@pytest.mark.parametrize("jump", [{"continuity": {"time_jump": True}}, {"action_summary": JUMP}])
+@pytest.mark.parametrize("flashback", [False, True])
+def test_opening_fill_anchor_and_next_beat_agree_in_all_consumers(jump, flashback):
+    bible = _bible(blocking_v1=True)
+    beats = [_beat(i, scene="SC1", framing="Medium Close-up", is_flashback=flashback,
+                   **(jump if i == 3 else {})) for i in (1, 2, 3, 4)]
+    cfg = DP.DirectorPassConfig(adjust_framing=False, max_fill_ratio=1)
+    out = DP.run_director_pass(beats, bible, cfg)["beats"]
+    expected = [b["scene_id"] for b in out]
+    assert len(out) == 6  # both scenes get an opening wide
+    assert expected == ["SC1"] * 3 + ["SC1~2"] * 3
+    assert B.scene_keys(out, bible) == expected
+    again = DP.run_director_pass(out, bible, cfg)["beats"]
+    assert [(b["beat_id"], b["scene_id"]) for b in again] == [(b["beat_id"], b["scene_id"]) for b in out]
+    shots = _compile(bible, out)
+    assert sb.scene_ids(shots) == expected
+    rows = SR.scene_rows({"shots": shots}, bible)
+    assert [key for key, _ in rows] == ["SC1", "SC1~2"]
+    assert [len(row) for _, row in rows] == [3, 3]
+    states = tc.continuity_states(bible, out, shots)
+    assert [states[s["shot_id"]]["scene_key"][2] for s in shots] == [1, 1, 1, 2, 2, 2]
+
+
+def test_scene_ids_with_tildes_keep_distinct_rows_and_authored_blocking():
+    bible = _bible(blocking_v1=True)
+    bible["scene_blocking"] = {"SC~1": {"present": ["CHAR_ANNA", "CHAR_IVAN"]},
+                               "SC": {"present": ["CHAR_ANNA"]}}
+    beats = [_beat(1, scene="SC~1"), _beat(2, scene="SC~1", continuity={"time_jump": True})]
+    resolved = B.resolve(bible, beats)
+    assert resolved[1]["scene"] == "SC~1~2"
+    assert set(resolved[1]["present"]) == {"CHAR_ANNA", "CHAR_IVAN"}
+    beats = [_beat(1, scene="S"), _beat(2, scene="X"), _beat(3, scene="S"), _beat(4, scene="S~2")]
+    shots = _compile(bible, beats)
+    rows = SR.scene_rows({"shots": shots}, bible)
+    assert [key for key, _ in rows] == ["S", "X", "S~3", "S~2"]
+    assert SR.cut_shot_ids({"shots": shots}, {"S~2": {"status": "CUT"}}, bible) == [shots[3]["shot_id"]]
+
+
+def test_flashback_default_dissolves_keep_one_review_row_but_authored_dissolve_splits():
+    beats = [_beat(i, scene="S", is_flashback=True) for i in (1, 2, 3)]
+    shots = _compile(_bible(), beats)
+    assert all(s["transition_in"] == "dissolve" and s["scene_transition_in"] == "cut" for s in shots)
+    assert len(SR.scene_rows({"shots": shots}, _bible())) == 1
+    beats[2]["transition_in"] = "dissolve"
+    shots = _compile(_bible(), beats)
+    assert shots[2]["scene_transition_in"] == "dissolve"
+    assert [len(row) for _, row in SR.scene_rows({"shots": shots}, _bible())] == [2, 1]
+
+
+def test_director_jump_cut_check_and_adjustment_stop_at_scene_boundary():
+    beats = [_beat(1, scene="S", framing="Close-up"),
+             _beat(2, scene="S", framing="Close-up", continuity={"time_jump": True})]
+    assert not [f for f in DP.validate(beats, _bible()) if f["code"] == "JUMP_CUT"]
+    assert [f for f in DP.validate(beats, _bible(on=None)) if f["code"] == "JUMP_CUT"]
+    report = DP.run_director_pass(beats, _bible(), DP.DirectorPassConfig(fill_gaps=False))
+    assert [b["framing"] for b in report["beats"]] == ["Close-up", "Close-up"]
+
+
+def _legacy_stage_payloads(off=None):
+    bible = _bible(on=off, blocking_v1=True, take_chaining_v1=True)
+    beats = [_beat(1, scene="SC1", framing="Medium Close-up", chars=("CHAR_ANNA", "CHAR_IVAN")),
+             _beat(2, scene="SC1", framing="Medium Close-up"),
+             _beat(3, JUMP, scene="SC1", framing="Medium Close-up", continuity={"time_jump": True}),
+             _beat(4, scene="SC1", scene_card_overlay="NIGHT"),
+             _beat(5, scene="SC2", loc="LOC_HALL", is_flashback=True),
+             _beat(6, scene="SC1", is_flashback=True, transition_in="dissolve")]
+    cfg = DP.DirectorPassConfig(adjust_framing=False, max_fill_ratio=1)
+    shots = _compile(bible, beats)
+    return {
+        "director_run": DP.run_director_pass(beats, bible, cfg),
+        "director_validate": DP.validate(beats, bible, cfg),
+        "blocking_keys": B.scene_keys(beats, bible),
+        "blocking_resolve": B.resolve(bible, beats),
+        "compiler_shots": shots,
+        "take_chaining": tc.continuity_states(bible, beats, shots),
+        "scene_rows": SR.scene_rows({"shots": shots}, bible),
+    }
+
+
+# Serialized legacy stage outputs from pre-WP base 4db19d82a1554bf8dc5c5d22c424b522be0a4bc8.
+# Generated by loading that revision's unchanged core modules, not by accepting the candidate's output.
+LEGACY_STAGE_SHA256 = {
+    "director_run": "3256618b0f796d728925b386ed058c678d58fddeee37548fadc4ab7810755c48",
+    "director_validate": "2633cb2c5c19aee2b40dde6fb66b00aa7ab9c09b189b6f13634e3c6456c920f7",
+    "blocking_keys": "d2bec7168462ec78889a8e0d64bcc54818c802b6908f0fb84513fea5f88cbeef",
+    "blocking_resolve": "1d0d161752d85c6362b005f37c9a8880ade9391516d8c08ed761bfaa36e13af0",
+    "compiler_shots": "e1a4077286564568a0ee0a2d222da2128a6f92e9669a3406d6af7d344cd54896",
+    "take_chaining": "fc92de68b6cfbf343d7168e457ab4a8ae8f2a3d05bd27973a6c9c2466180ff25",
+    "scene_rows": "3870e3dee4a40c1f4428c0ff356d72315b9156af92e932e009b1ba873f75bab9",
+}
+
+
+@pytest.mark.parametrize("off", [None, False, "true", 1])
+@pytest.mark.parametrize("stage", LEGACY_STAGE_SHA256)
+def test_flag_off_stage_bytes_match_pre_wp_revision(stage, off):
+    data = json.dumps(_legacy_stage_payloads(off)[stage], sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":")).encode("utf-8")
+    assert hashlib.sha256(data).hexdigest() == LEGACY_STAGE_SHA256[stage]
+
+
+def test_chapter_title_flashback_splits_at_the_same_beat_before_and_after_compiling():
+    beats = [_beat(1, scene="S"), _beat(2, scene="S", chapter_title="FLASHBACK"),
+             _beat(3, scene="S", chapter_title="FLASHBACK")]
+    assert sb.runs(beats) == sb.runs(_compile(_bible(), beats)) == [(0, 1), (1, 3)]
+    assert _scene_ids_of(DP.run_director_pass(beats, _bible())) == ["S", "S~2", "S~2"]

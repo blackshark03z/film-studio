@@ -1165,7 +1165,8 @@ def _can_touch(b: Dict[str, Any], cfg: DirectorPassConfig) -> bool:
 def _same_setup(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     """Same place and the same single person: an equal framing between them is a jump cut."""
     ca, cb = a.get("characters_present") or [], b.get("characters_present") or []
-    return (_t(a.get("location")) == _t(b.get("location")) and len(ca) == 1 and ca == cb
+    return ((not _SB_ON.get() or _scene_key(a) == _scene_key(b))
+            and _t(a.get("location")) == _t(b.get("location")) and len(ca) == 1 and ca == cb
             and _t(a.get("camera_angle")).lower() == _t(b.get("camera_angle")).lower())
 
 
@@ -1451,6 +1452,8 @@ def _base_fill(anchor: Dict[str, Any], cls: str, n: int, cfg: DirectorPassConfig
         k: anchor[k] for k in ("chapter_id", "chapter_title", "scene_id", "location", "wardrobe_override")
         if k in anchor
     }
+    if _SB_ON.get() and "is_flashback" in anchor:
+        beat["is_flashback"] = anchor["is_flashback"]
     if location and location != anchor.get("location"):
         beat["location"] = location
     else:

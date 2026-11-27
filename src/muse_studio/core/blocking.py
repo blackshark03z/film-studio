@@ -192,7 +192,15 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
 
     def _authored_scene(key: str) -> Any:   # a later scene that reuses an authored id is "<id>~2": same authored opening
         got = authored.get(key)
-        return got if got is not None or not sb_on else authored.get(key.split(_sb.SEP)[0])
+        if got is not None or not sb_on:
+            return got
+        while _sb.SEP in key:
+            key, suffix = key.rsplit(_sb.SEP, 1)
+            if not suffix.isdigit():
+                break
+            if key in authored:
+                return authored[key]
+        return None
     pairs = _scene_pairs(chars, beats, keys) if pair_side_enabled(bible) else {}   # {} = off
     out: List[Dict[str, Any]] = []
     scene = None

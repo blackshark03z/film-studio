@@ -99,3 +99,37 @@ def test_the_helper_is_a_neutral_leaf():
     mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
     mods |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     assert not [m for m in mods if m.split(".")[0] in ("film_pipeline", "muse_studio", "afp")]
+
+
+def test_opening_wide_and_time_jump_anchor_are_one_scene():
+    items = [beat(1, scene_id="S"),
+             beat("2__dp_establish1", scene_id="S~2", director_pass={
+                 "inserted": True, "class": "establish", "anchor_beat_id": "B2"}),
+             beat(2, scene_id="S~2", continuity={"time_jump": True}), beat(3, scene_id="S~2")]
+    assert sb.runs(items) == [(0, 1), (1, 4)]
+    assert ids(items) == ["S", "S~2", "S~2", "S~2"]
+    items[1]["director_pass"]["anchor_beat_id"] = "OTHER"
+    assert sb.opens_scene(items, 2)  # an unrelated fill cannot hide a real jump
+
+
+def test_generated_ids_do_not_collide_with_authored_ids_or_fallback_ids():
+    items = [beat(1, scene_id="S"), beat(2, scene_id="X"), beat(3, scene_id="S"),
+             beat(4, scene_id="S~2"), beat(5, scene_id="B6"), beat(6)]
+    assert ids(items) == ["S", "X", "S~3", "S~2", "B6", "B6~2"]
+    for item, sid in zip(items, ids(items)):
+        item["scene_id"] = sid
+    assert ids(items) == ["S", "X", "S~3", "S~2", "B6", "B6~2"]
+
+
+def test_compiled_flashback_uses_authored_transition_in_without_beat_lookup():
+    items = [dict(beat(i), is_flashback=True, transition_in="dissolve", scene_transition_in="cut")
+             for i in (1, 2, 3)]
+    assert sb.runs(items) == [(0, 3)]
+    items[2]["scene_transition_in"] = "dissolve"
+    assert sb.runs(items) == [(0, 2), (2, 3)]
+
+
+def test_flashback_chapter_title_is_the_same_boundary_as_the_compiled_flag():
+    items = [beat(1, scene_id="S"), beat(2, scene_id="S", chapter_title="FLASHBACK"),
+             beat(3, scene_id="S", chapter_title="FLASHBACK")]
+    assert sb.runs(items) == [(0, 1), (1, 3)]
