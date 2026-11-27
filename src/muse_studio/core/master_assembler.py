@@ -1095,12 +1095,15 @@ class MasterAssembler:
 
         char_map: Dict[str, Dict[str, Any]] = {}
         loc_name_map: Dict[str, str] = {}
+        loc_ambience_map: Dict[str, str] = {}
         if story_bible:
             for c in story_bible.get("characters", []):
                 char_map[c["id"]] = c
             for lc in story_bible.get("locations", []):
                 if lc.get("id"):
                     loc_name_map[lc["id"]] = str(lc.get("name") or lc["id"])
+                    if lc.get("ambient_sound"):
+                        loc_ambience_map[lc["id"]] = str(lc["ambient_sound"])
 
         project_title = DeliveryPackager.resolve_film_title(
             story_bible, shots_manifest, fallback=output_mp4.stem
@@ -1194,6 +1197,7 @@ class MasterAssembler:
         super_log: List[Dict[str, Any]] = []  # every title super burnt into a shot, with its window
         normalized_files: List[Path] = []
         srt_shot_specs: List[Dict[str, Any]] = []
+        sdh_shot_specs: List[Dict[str, Any]] = []
         sfx_events: List[Tuple[float, str]] = []
         ambience_segments: List[Tuple[float, float, str]] = []
         score_segments: List[Tuple[float, float, str]] = []
@@ -1687,8 +1691,8 @@ class MasterAssembler:
                 sub_text = s.get("narration")
                 if not sub_text and s.get("audio_mode") == "HYBRID_VO":
                     sub_text = s.get("voiceover_text")
+            qc_words_all = (qc_m.get("dialogue_qc") or {}).get("words") or []
             if sub_text:
-                qc_words = (qc_m.get("dialogue_qc") or {}).get("words") or []
                 srt_shot_specs.append({
                     "shot_id": sid,
                     "speaker": s.get("speaker"),
@@ -1696,8 +1700,18 @@ class MasterAssembler:
                     "timeline_start_s": seg_start,
                     "seg_dur_s": actual_seg_dur,
                     "trim_in_s": trim_in,
-                    "words": qc_words,
+                    "words": qc_words_all,
                 })
+            sdh_shot_specs.append({
+                **s,
+                "shot_id": sid,
+                "speaker": s.get("speaker"),
+                "text": sub_text or "",
+                "timeline_start_s": seg_start,
+                "seg_dur_s": actual_seg_dur,
+                "trim_in_s": trim_in,
+                "words": qc_words_all if sub_text else [],
+            })
 
             timeline_cursor_s = seg_start + actual_seg_dur
 
@@ -1902,6 +1916,22 @@ class MasterAssembler:
         srt_out = output_mp4.with_suffix(".srt")
         srt_out.write_text("\n".join(srt_entries), encoding="utf-8")
 
+        sdh_out: Optional[Path] = None
+        if DeliveryPackager.sdh_enabled(story_bible):
+            sdh_entries = DeliveryPackager.build_sdh_entries(
+                sdh_shot_specs,
+                include_narration=include_narration_in_srt,
+                sound_cues=sfx_events,
+                ambience_segments=ambience_segments,
+                location_ambience=loc_ambience_map,
+                score_segments=score_segments,
+                music_mode=music_mode,
+                total_duration_s=total_dur,
+                char_map=char_map,
+            )
+            sdh_out = output_mp4.with_suffix(".sdh.srt")
+            sdh_out.write_text("\n".join(sdh_entries), encoding="utf-8")
+
         i18n_out = output_mp4.with_name(f"{output_mp4.stem}.i18n_template.json")
         DeliveryPackager.export_i18n_template(i18n_cues, i18n_out, project_title=str(project_title))
 
@@ -2001,6 +2031,8 @@ class MasterAssembler:
         exposure["relift_skipped"] = relift_skipped
         report["exposure"] = exposure
         report["qc_warnings"] = list(exposure["warnings"]) + qc_warnings
+        if sdh_out is not None:
+            report["sdh_srt"] = str(sdh_out)
 
         if export_stems and me_stem_m4a and dialogue_stem_m4a:
             report["me_stem"] = str(me_stem_m4a)

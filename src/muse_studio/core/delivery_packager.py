@@ -381,6 +381,37 @@ class DeliveryPackager:
         return srt_blocks, i18n_cues
 
     @staticmethod
+    def sdh_enabled(story_bible: Any) -> bool:
+        try:
+            from . import sdh_subtitles
+        except ImportError:
+            from core import sdh_subtitles
+        return sdh_subtitles.enabled(story_bible)
+
+    @classmethod
+    def build_sdh_entries(
+        cls,
+        timeline_shots: Sequence[Dict[str, Any]],
+        *,
+        max_line_chars: int = 42,
+        max_lines: int = 2,
+        include_narration: bool = False,
+        **kwargs: Any,
+    ) -> List[str]:
+        """Builds Netflix-spec SDH `.sdh.srt` blocks without changing `build_srt_entries` output."""
+        try:
+            from . import sdh_subtitles
+        except ImportError:
+            from core import sdh_subtitles
+        return sdh_subtitles.build_sdh_entries(
+            timeline_shots,
+            max_line_chars=max_line_chars,
+            max_lines=max_lines,
+            include_narration=include_narration,
+            **kwargs,
+        )
+
+    @staticmethod
     def export_i18n_template(
         cues: Sequence[Dict[str, Any]],
         output_json: Path,
