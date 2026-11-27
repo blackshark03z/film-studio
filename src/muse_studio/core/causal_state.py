@@ -522,6 +522,95 @@ def read_treatment(project_dir: Optional[Path], scoped: bool = False) -> Dict[st
             "climax_source": source}
 
 
+# ------------------------------------------------------------------------ chapter charge (gap_g3_v1, F03)
+# `emotional_curve` rows used to be read only to find "climax" ids. A per-chapter charge (0..1) now also comes from an
+# optional number on the row or from the words of its note; a chapter with no signal gets no charge (never guessed).
+GAP_G3_FLAG = "gap_g3_v1"
+_CHARGE_KEYS = ("charge", "intensity", "tension", "level")
+_CHARGE_WORDS = (
+    (1.0, re.compile(r"\b(?:peak|climax|climactic|breaking|devastat\w*|explo\w*|shatter\w*)\b", re.I)),
+    (0.8, re.compile(r"\b(?:confront\w*|rupture|fear|rage|dread|terror|panic|violent|violence)\b", re.I)),
+    (0.6, re.compile(r"\b(?:tense|tension|rising|uneasy|doubt\w*|anger|angry|suspense|anxious)\b", re.I)),
+    (0.2, re.compile(r"\b(?:calm|quiet|tender|settle\w*|release|relief|resolution|rest|peace\w*|gentle)\b", re.I)),
+)
+
+
+def gap_g3_enabled(bible: Mapping[str, Any]) -> bool:
+    return _flag(bible, GAP_G3_FLAG)
+
+
+def _charge_value(row: Mapping[str, Any]) -> Optional[float]:
+    for key in _CHARGE_KEYS:
+        v = row.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+            continue
+        v = float(v)
+        return min(1.0, v if v <= 1 else v / 10 if v <= 10 else v / 100 if v <= 100 else 1.0)
+    return None
+
+
+def _charge_of_text(text: str) -> Optional[float]:
+    for value, rx in _CHARGE_WORDS:
+        if rx.search(text or ""):
+            return value
+    return None
+
+
+def chapter_charge(data: Mapping[str, Any], text: str = "") -> Dict[str, float]:
+    """``{chapter_id: charge 0..1}`` from the treatment's ``emotional_curve`` rows (JSON block), else from the
+    'Emotional Curve' markdown section lines that name a ``CHn``. A chapter with no number and no matching word is absent."""
+    out: Dict[str, float] = {}
+    for row in _seq(data.get("emotional_curve")):
+        if not isinstance(row, Mapping) or not row.get("chapter_id"):
+            continue
+        v = _charge_value(row)
+        if v is None:
+            v = _charge_of_text(" ".join(str(row.get(k) or "") for k in ("note", "emotion", "label")))
+        if v is not None:
+            out[str(row["chapter_id"])] = v
+    if not out and text:
+        in_curve = False
+        for line in text.splitlines():
+            if line.lstrip().startswith("#"):
+                in_curve = bool(re.search(r"curve", line, re.I))
+                continue
+            if line.lstrip().startswith("```"):
+                in_curve = False
+            ids = _CH_RE.findall(line) if in_curve else []
+            v = _charge_of_text(line) if ids else None
+            if v is not None:
+                for cid in ids:
+                    out.setdefault(cid, v)
+    return out
+
+
+def charge_band(charge: Optional[float]) -> str:
+    """'high' (>= 0.7), 'low' (<= 0.3), 'mid', or '' when there is no charge."""
+    if charge is None:
+        return ""
+    return "high" if charge >= 0.7 else "low" if charge <= 0.3 else "mid"
+
+
+def read_charge(project_dir: Optional[Path]) -> Dict[str, Any]:
+    """``{"charge": {chapter: 0..1}, "peak": [chapter ids]}`` from ``<project>/treatment.md``; ``peak`` is set only when
+    the top charge is >= 0.8 and no row says "climax" (so the treatment's own climax always wins). Empty without a
+    treatment or a readable curve."""
+    if project_dir is None:
+        return {}
+    path = Path(project_dir) / "treatment.md"
+    if not path.is_file():
+        return {}
+    text = path.read_text(encoding="utf-8", errors="replace")
+    data = _json_block(text)
+    charge = chapter_charge(data, text)
+    if not charge:
+        return {}
+    top = max(charge.values())
+    peak = [c for c, v in charge.items() if v == top] if top >= 0.8 and not (
+        _climax_from_json(data) or _climax_from_markdown(text)) else []
+    return {"charge": charge, "peak": peak}
+
+
 # ------------------------------------------------------------------------------- shot grammar (WP-I, shot_grammar_v1)
 # The treatment's grammar table (`grammar.bands[].movement`, `scenes.<id>.grammar_band`) and its camera rules
 # ("slow push on arrivals") become a camera motion / angle per non-dialogue shot. Static on dialogue stays the default,

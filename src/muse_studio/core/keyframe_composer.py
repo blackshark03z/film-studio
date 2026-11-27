@@ -328,6 +328,8 @@ class KeyframeComposer:
 
             gaze = ch.get("axis_gaze", "looking screen-right")
             anchor_setting = ch.get("anchor_setting") or "neutral realistic interior background softly blurred"
+            if ref_pack.gap_g3_enabled(bible):   # gap_g3_v1 (N13): the anchor carries no room into every still
+                anchor_setting = "plain mid-grey seamless backdrop, no room, no furniture, no scenery"
             prompt = (
                 f"16:9 cinematic medium close-up portrait film still, {cls.WIDE_FRAME_CUE}, {visual_style}. "
                 f"Subject: {ch.get('look_verbatim', ch.get('name'))}. "
@@ -1200,6 +1202,10 @@ class KeyframeComposer:
                         for kf_id, kinfo in res.get("keyframes", {}).items():
                             src_p = Path(kinfo["path"])
                             ok, errs, _ = cls.verify_keyframe_image(src_p)
+                            if ok and kf_id.endswith("__sheet") and ref_pack.gap_g3_enabled(bible):   # gap_g3_v1 (N13)
+                                ok_g, g_metrics = ref_pack.prop_ground_check(src_p)
+                                if not ok_g:
+                                    ok, errs = False, [f"PROP_SHEET_BACKGROUND: the sheet edge is not a plain grey ground {g_metrics}"]
                             if ok:
                                 dest_p = dirs["setups"] / f"{kf_id}.png"
                                 write_design_bytes(project_dir, dest_p, src_p.read_bytes())
