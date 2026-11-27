@@ -29,6 +29,7 @@ from film_pipeline.agentic import lane_ledger
 from film_pipeline.agentic import lane_runner as LR
 from film_pipeline.agentic.causal_repair import CausalRepairRouter
 from film_pipeline.agentic.lane_jobs import MAX_SLOTS as SLOTS_MAX
+from studio_face import take_drift
 
 SCHEMA = 2
 STATE_REV = 2   # 2: video items carry done_no_ev (F2); an older state with processed rows is not resumed
@@ -43,6 +44,10 @@ PLAN_OWN_KEYS = ("waves", "logs_dir", "resume", "qc_scope", "qc_async", "spec_pr
 # what every autopilot round plan forces (R2: no in-runner resend, no canary split; every resend is an autopilot attempt)
 KF_DRIFT_CODES = ("KF_SIZE_DRIFT", "KF_LIGHT_DRIFT")   # take_drift_gate_v1 reasons of a FAILed keyframe (kf_check.json)
 FORCED = {"kf_resend_max": 0, "outage_resend_max": 0, "qc_resend_max": 0, "outage_canary": False}
+# take_drift_gate_v1: take-stage drift codes (emitted only with the flag ON) and the second-drift action
+TAKE_DRIFT_CODES = ("TAKE_SIZE_DRIFT", "TAKE_FRAMING_DRIFT", "TAKE_LIGHT_DRIFT")
+SPLIT_ACTION = "split_into_shorter_beat"
+KF_OFF_NOTE = "keyframe itself is off identity"   # face_identity.defect_message: the still, not the take, is wrong
 RESTAGE_ACTIONS = ("restage_clean_character_still", "regenerate_start_still", "restage_start_still")
 DEFECT_MAP = {"FACE_IDENTITY_DRIFT": "IDENTITY_DRIFT", "CAMERA_DRIFT": "CAMERA_INSTABILITY",
               "DIALOGUE_MISMATCH": "WRONG_SPEAKER_LIPSYNC", "SILENT_DIALOGUE_TRACK": "WRONG_SPEAKER_LIPSYNC",
@@ -56,6 +61,7 @@ DEFECT_MAP = {"FACE_IDENTITY_DRIFT": "IDENTITY_DRIFT", "CAMERA_DRIFT": "CAMERA_I
               # take_drift_gate_v1 (S510): the kept window zoomed away from the plan / changed light mid-take. A prompt-family
               # defect (hold the camera / light), same router, same attempt cap as the other camera defects
               "TAKE_SIZE_DRIFT": "CAMERA_INSTABILITY", "TAKE_LIGHT_DRIFT": "CAMERA_INSTABILITY",
+              "TAKE_FRAMING_DRIFT": "CAMERA_INSTABILITY",
               # AP1 S510: a nod/shake or pull-back the prompt did not ask for is unplanned motion (prompt family);
               # the rest of film_qc_engine's codes are render glitches a fresh send may clear
               "UNLICENSED_HEAD_MOTION": "CAMERA_INSTABILITY", "FLICKER_OR_JUMPCUT": "PROVIDER_ARTEFACT",
@@ -373,9 +379,32 @@ def _drift_in_take(lines: Sequence[str]) -> bool:
         return False
     for ln in hits:
         m = _DRIFT_FROM.search(ln)
-        if "keyframe itself is off identity" in ln or not m or float(m.group(1)) <= 0.0:
+        if KF_OFF_NOTE in ln or not m or float(m.group(1)) <= 0.0:
             return False
     return True
+
+
+def take_drift_codes(lines: Sequence[str]) -> List[str]:
+    """The take-drift codes of the defect lines (raw, before ``DEFECT_MAP``), de-duplicated in order."""
+    found = (m.group(1) for ln in lines for m in re.finditer(r"DEFECT_([A-Z0-9_]+)", str(ln)))
+    return [c for c in dict.fromkeys(found) if c in TAKE_DRIFT_CODES]
+
+
+def take_drift_record(report: Any, sid: str) -> Dict[str, Any]:
+    """``per_shot_qc[sid].metrics.take_drift`` of qc_audit_report.json ({} when absent)."""
+    node: Any = report
+    for key in ("per_shot_qc", sid, "metrics", "take_drift"):
+        node = node.get(key) if isinstance(node, Mapping) else None
+    return dict(node) if isinstance(node, Mapping) else {}
+
+
+def retake_correction(record: Mapping[str, Any], codes: Sequence[str]) -> str:
+    """What the re-sent take's prompt adds after a take drift: ``take_drift.correction_text`` of the audited take, plus
+    the code's generic sentence for a tripped code the record does not describe. Never empty for non-empty ``codes``."""
+    parts = take_drift.correction_text(record)
+    covered = set(record.get("reasons") or []) if parts else set()
+    parts += [take_drift.generic_correction(c) for c in codes if c not in covered]
+    return " ".join(dict.fromkeys(p for p in parts if p))
 
 
 def shot_verdict(report: Any, sid: str) -> Tuple[str, str, List[str]]:
@@ -1122,6 +1151,9 @@ class Ctx:
     def _route(self, sid: str, lines: List[str]) -> None:
         it = self.video[sid]
         codes = defect_codes(lines)
+        drift = take_drift_codes(lines)
+        if drift and self._route_take_drift(sid, lines, drift):
+            return
         if codes == ["IDENTITY_DRIFT"] and not it.get("drift_resent") and _drift_in_take(lines):
             # AP1 S605/S613: the face drifts only later in the take and the keyframe matches the anchor (the face gate
             # adds "keyframe itself is off identity" otherwise): the still is not the cause. Re-keying a good still
@@ -1158,6 +1190,47 @@ class Ctx:
     def _sharers(self, sid: str) -> List[str]:
         mine = set(self.cfg["needs"].get(sid, []))
         return [o for o in self.video if o != sid and mine & set(self.cfg["needs"].get(o, []))]
+
+    def _route_take_drift(self, sid: str, lines: List[str], drift: List[str]) -> bool:
+        """take_drift_gate_v1: a take that drifted from the plan (origin MODEL). Keyframe right -> 1st: re-send the take
+        with the correction sentence; 2nd (or no attempt left): shorten / split the beat, flagged for the agent (another
+        send would repeat a prompt that already failed). Keyframe wrong (the only case that touches the still) ->
+        restage. False = the take has another defect the router must decide; the correction is stored either way, so no
+        later send of this shot goes out without it."""
+        it = self.video[sid]
+        record = take_drift_record(_read_json(self.muse / "qc_audit_report.json", {}), sid)
+        # one sentence set per tripped code, the latest measurement wins: light then size keeps both holds
+        texts = dict(it.get("take_corrections") or {})
+        for code in drift:
+            one = {**record, "items": {k: v for k, v in (record.get("items") or {}).items()
+                                       if code in ((v or {}).get("reasons") or [])},
+                   "reasons": [code] if code in (record.get("reasons") or []) else []}
+            texts[code] = retake_correction(one, [code])
+        it["take_corrections"] = texts
+        other = [ln for ln in lines if not any(f"DEFECT_{c}" in str(ln) for c in TAKE_DRIFT_CODES)]
+        extra = defect_codes(other)
+        names = list(dict.fromkeys(drift + extra))
+        route = {"defect_codes": names, "origin": "MODEL"}
+        if any(KF_OFF_NOTE in str(ln) or "DEFECT_KF_" in str(ln) for ln in lines):
+            action = "restage_start_still"
+            it.update(last_defect=drift[0], rejected=True,
+                      route={**route, "action": action, "actions": [action], "origin": "PIPELINE"})
+            self._restage(sid, action)
+            return True
+        resendable = {"CAMERA_INSTABILITY", "PROVIDER_ARTEFACT"} | ({"IDENTITY_DRIFT"} if _drift_in_take(other) else set())
+        if not set(extra) <= resendable:
+            return False
+        if not it.get("take_drift_resent") and it["attempts"] < self.max_attempts:
+            it.update(last_defect=drift[0], rejected=True, take_drift_resent=True,
+                      route={**route, "action": "resend_take", "actions": ["resend_take"]})
+            it["reason"] = f"RETRY_TAKE:{drift[0]}"
+            return True
+        starts = [r.get("from_s") for r in record.get("spans") or [] if isinstance(r, Mapping)]
+        it.update(last_defect=drift[0], rejected=True,
+                  route={**route, "action": SPLIT_ACTION, "actions": [SPLIT_ACTION],
+                         **({"drift_from_s": min(starts)} if starts else {})})
+        self.set_status("video", sid, "FLAGGED", SPLIT_ACTION)
+        return True
 
     def _restage(self, sid: str, action: str) -> None:
         it, needs = self.video[sid], self.cfg["needs"].get(sid, [])
@@ -1505,6 +1578,12 @@ class Ctx:
                 sargs = list(cfg["video_spec_args"]) + ["--shot-version", str(ver), "--take-index", str(take)]
                 if var:
                     sargs.append("--parallel-take")
+                corr = {x: " ".join(dict.fromkeys(self.video[x]["take_corrections"].values()))
+                        for x in chunk if self.video[x].get("take_corrections")}
+                if corr:   # take_drift_gate_v1: a re-sent drifted take carries its correction (no file otherwise)
+                    cf = rdir / f"take_corrections_{wid}.json"
+                    _write_json(cf, corr)
+                    sargs += ["--corrections", str(cf)]
                 waves.append({"wave_id": wid, "kind": "video", "ids": list(chunk), "spec_args": sargs})
                 metas[wid] = {"kind": "video", "ids": list(chunk), "round": rnd, "take": take, "variant": var,
                               "shot_version": ver}
@@ -2610,6 +2689,9 @@ def requeue(spec_path: Any, ids: Sequence[str], reason: str = "", *, pid_alive: 
                 was = it["status"]
                 it.pop("drift_resent", None)
                 it.pop("defects_seen", None)
+                if changed[i]:   # a new design: the drift history and corrections (they name the old framing) are void
+                    it.pop("take_corrections", None)
+                    it.pop("take_drift_resent", None)
                 it.update(status="PENDING", reason=why, pending=[], attempts=attempts)
                 done.append({"id": i, "kind": "video", "was": was, "attempts": attempts, "design_changed": changed[i],
                              "fingerprint_recorded": bool(it.get("sent_fingerprint"))})
