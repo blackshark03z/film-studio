@@ -461,6 +461,9 @@
   (director_pass, preprod_axis, blocking); compiler-mediums 3 10 12 (keyframe_composer, kf_check); model-first-preprod
   4; kf-drift-gate 15 then 14. Coordinator id is local_422d2b37 (earlier briefs named the notes folder local_06ab40ac;
   corrected in all sessions).
+- 2026-11-27 ~11:00 coordinator — all 9 children stopped on the 5-hour limit (reset 12:20); account switched (5 %
+  used), all 9 resumed with their S1 groups. main 62b1e1a0 pushed: GAP_REMEASURE_20261127.md (severity-graded gap
+  list) merged. No code branch ready yet; preprod-d19 lens-HARD is first in the merge queue (unblocks WP-MF hooks).
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
   size qualifier of TWO/OTS framings (CU/ECU/MCU/wide); used by _set_framing, beat_merge._widest, preprod restage
