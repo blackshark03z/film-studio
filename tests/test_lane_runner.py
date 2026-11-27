@@ -2539,3 +2539,57 @@ def test_speed_t_held_row_names_a_job_even_when_prepare_gave_no_job_id(tmp_path)
     out = run(plan, NoJobId())
     w1 = out["waves"]["w1"]
     assert w1["custody_held"] is True and w1["broker_hold"] and w1["job_dir"]
+
+
+def test_speed_t_kill_tree_rescans_for_children_spawned_after_the_first_snapshot(monkeypatch):
+    class R:
+        returncode = 255
+    monkeypatch.setattr(LR.os, "name", "nt")
+    monkeypatch.setattr(LR.time, "sleep", lambda s: None)
+    monkeypatch.setattr(LR.subprocess, "run", lambda *a, **k: R())
+    links = iter([{20}])                                    # first snapshot (before the kill) sees only 20
+
+    def snap(pid):
+        if pid == 1 and not hasattr(snap, "seen"):
+            snap.seen = True
+            return next(links)
+        return {21} if pid in (1, 20) else set()            # afterwards 21 is still linked to its dead parent 20
+
+    monkeypatch.setattr(LR, "_descendants", snap)
+    monkeypatch.setattr(lane_mod, "_pid_alive", lambda pid: pid == 21)
+    ticks = iter(range(0, 1000))
+    monkeypatch.setattr(LR.time, "monotonic", lambda: next(ticks))
+    assert LR._kill_tree(1) is False                        # 21 outlived the launcher: not confirmed
+
+
+def test_speed_t_unpersistable_tree_unconfirmed_flag_stops_the_run(tmp_path, monkeypatch):
+    class TreeSurvives(PidFake):
+        def __call__(self, argv, cwd, env, stdin_text, err_path, on_start=None):
+            out = super().__call__(argv, cwd, env, stdin_text, err_path, on_start)
+            if argv[2] == "muse_studio.pool_runner" and argv[4].endswith("job-w1"):
+                monkeypatch.setattr(LR.LaneRunner, "_journal_write", lambda self: False)   # the flag cannot be written
+                raise LR.ProducerNotStopped("killed, taskkill failed")
+            return out
+
+    plan = make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",))
+    out = run(plan, TreeSurvives(Path(plan["logs_dir"]), DEAD_PID))
+    assert out["stop_reason"].startswith("CUSTODY_JOURNAL_UNWRITABLE") and out["waves"]["w1"]["custody_held"] is True
+    assert out["waves"]["w2"]["state"] != "DONE"            # no further sends after the flag was lost
+
+
+def test_speed_t_live_producer_without_a_job_id_is_still_a_named_broker_hold(tmp_path):
+    class NoJob(StuckProducer):
+        def __call__(self, argv, cwd, env, stdin_text, err_path, on_start=None):
+            if list(argv)[3:5] == ["lane", "prepare"]:
+                rc, out = Fake.__call__(self, argv, cwd, env, stdin_text, err_path)
+                doc = json.loads(out)
+                doc.pop("job_dir", None)
+                return rc, json.dumps(doc)
+            return super().__call__(argv, cwd, env, stdin_text, err_path, on_start)
+
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    fake = NoJob(Path(plan["logs_dir"]), LIVE_PID)
+    out = run(plan, fake)
+    w1 = out["waves"]["w1"]
+    assert w1["custody_held"] is True and w1["broker_hold"] and w1["job_dir"]
+    assert intake_jobs(fake) == [] and fake.of("release") == []   # the live producer was waited for, never intaken

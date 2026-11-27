@@ -409,11 +409,21 @@ def _kill_tree(pid: int) -> bool:
             if kids is None:
                 return False
             deadline = time.monotonic() + 5.0
-            while any(_pid_alive(k) for k in kids):
+            while True:
+                # Codex r3 H1: a child spawned after the first snapshot is still linked to its (dead) parent in a new
+                # one, so look again from the root and from every pid seen, not only at the first set
+                now: Optional[Set[int]] = set(kids)
+                for root in {int(pid), *kids}:
+                    more = _descendants(root)
+                    if more is None:
+                        return False
+                    now |= more
+                kids = now
+                if not any(_pid_alive(k) for k in kids):
+                    return True
                 if time.monotonic() >= deadline:
                     return False
                 time.sleep(0.2)
-            return True
     except Exception:   # noqa: BLE001
         return False
     return True
@@ -2006,13 +2016,16 @@ class LaneRunner:
         ppid = (self._journal.get(lease_key) or {}).get("producer_pid")
         unconfirmed = isinstance(exc, ProducerNotStopped)   # the kill itself says a descendant may still run
         live = isinstance(ppid, int) and not isinstance(ppid, bool) and ppid > 0
-        if unconfirmed or (jd and live and self._producer_survives(ppid)):
+        if unconfirmed or (live and self._producer_survives(ppid)):
             # same rule as startup recovery (D13): the producer is still sending/collecting, so intake now would settle
             # the job AMBIGUOUS before its result arrives. Custody stays held (journal entry kept), nothing is resent.
             # broker_hold: the autopilot's _detect_held reads it (not custody_held); without it a FAILED row with no QC
             # would be retried as MISSING with a new shot version while the first batch may still deliver (Codex H1)
-            if unconfirmed:   # Codex r2 H1: a restart must not intake on a dead root pid while a descendant may run
-                self._journal_put(lease_key, tree_unconfirmed=True)
+            if unconfirmed and not self._journal_put(lease_key, tree_unconfirmed=True):
+                # Codex r2 H1 / r3 H2: a restart must not intake on a dead root pid while a descendant may run; if the
+                # flag cannot be persisted nothing may continue to start sends
+                self._stop(f"CUSTODY_JOURNAL_UNWRITABLE: cannot persist tree_unconfirmed for {lease_key}; "
+                           f"its producer tree is not confirmed stopped")
             hold_jd = jd or Path(jd_path).name   # Codex r2 H2: the hold row always names a job (autopilot keys on it)
             extra = {**extra, "job_dir": hold_jd}
             self._finish(w, "FAILED", reason=why, producer_started=True, custody_held=True, intake_code=None,
