@@ -2453,14 +2453,89 @@ def test_speed_t_default_runner_raises_when_the_tree_kill_is_not_confirmed(monke
                           timeout_s=1)
 
 
-def test_speed_t_kill_tree_reports_taskkill_failure(monkeypatch):
+def test_speed_t_kill_tree_confirms_by_descendants_when_taskkill_returns_nonzero(monkeypatch):
     class R:
         def __init__(self, rc): self.returncode = rc
     monkeypatch.setattr(LR.os, "name", "nt")
+    monkeypatch.setattr(LR.time, "sleep", lambda s: None)
+    monkeypatch.setattr(LR, "_descendants", lambda pid: {7, 8})
     monkeypatch.setattr(LR.subprocess, "run", lambda *a, **k: R(0))
     assert LR._kill_tree(1) is True
-    monkeypatch.setattr(LR.subprocess, "run", lambda *a, **k: R(128))
+    # rc 255 happens when the launcher exits as its child dies: confirmed only if every descendant is gone
+    monkeypatch.setattr(LR.subprocess, "run", lambda *a, **k: R(255))
+    monkeypatch.setattr(lane_mod, "_pid_alive", lambda pid: False)
+    assert LR._kill_tree(1) is True
+    monkeypatch.setattr(lane_mod, "_pid_alive", lambda pid: pid == 8)
+    ticks = iter(range(0, 1000))
+    monkeypatch.setattr(LR.time, "monotonic", lambda: next(ticks))
     assert LR._kill_tree(1) is False
+    monkeypatch.setattr(LR, "_descendants", lambda pid: None)   # no snapshot: only rc 0 counts
+    assert LR._kill_tree(1) is False
+
     def boom(*a, **k): raise OSError("x")
     monkeypatch.setattr(LR.subprocess, "run", boom)
     assert LR._kill_tree(1) is False
+
+
+def test_speed_t_descendants_sees_a_real_child_process():
+    import subprocess as sp
+    import sys
+    import time
+    if os.name != "nt":
+        pytest.skip("Windows toolhelp snapshot")
+    p = sp.Popen([sys.executable, "-c", "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); time.sleep(30)"])
+    try:
+        deadline = time.time() + 15
+        kids: Any = set()
+        while time.time() < deadline and not kids:
+            time.sleep(0.3)
+            kids = LR._descendants(p.pid)
+        assert kids and p.pid not in kids
+        assert LR._kill_tree(p.pid) is True
+        assert not any(_REAL_PID_ALIVE(k) for k in kids)
+    finally:
+        p.kill()
+
+
+
+def test_speed_t_unconfirmed_kill_survives_a_restart_and_blocks_intake(tmp_path):
+    class TreeSurvives(PidFake):
+        def __call__(self, argv, cwd, env, stdin_text, err_path, on_start=None):
+            out = super().__call__(argv, cwd, env, stdin_text, err_path, on_start)
+            if argv[2] == "muse_studio.pool_runner" and argv[4].endswith("job-w1"):
+                raise LR.ProducerNotStopped("killed, taskkill failed")
+            return out
+
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    logs = Path(plan["logs_dir"])
+    run(plan, TreeSurvives(logs, DEAD_PID))
+    (e,) = journal_of(logs)
+    assert e["tree_unconfirmed"] is True
+    # next run: the journal is replayed by a new runner (the previous runner's pid is dead): no intake, still held
+    prev = LR.custody_file(logs, os.getpid())
+    seed_journal(logs, e)                                   # the entry as the dead runner left it
+    prev.unlink(missing_ok=True)
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w2")], accounts=("A", "B")), fake)
+    assert "job-w1" not in intake_jobs(fake) and fake.of("release") == []
+    (held,) = out["resumed"]["held"]
+    assert held["job"] == "job-w1" and "not confirmed" in held["why"]
+    assert out["accounts"]["A"]["retired_kind"] == "CUSTODY_HELD"
+
+
+def test_speed_t_held_row_names_a_job_even_when_prepare_gave_no_job_id(tmp_path):
+    class NoJobId(Fake):
+        def __call__(self, argv, cwd, env, stdin_text, err_path, on_start=None):
+            rc, out = super().__call__(argv, cwd, env, stdin_text, err_path)
+            if list(argv)[3:5] == ["lane", "prepare"]:
+                doc = json.loads(out)
+                doc.pop("job_dir", None)
+                out = json.dumps(doc)
+            if argv[2] == "muse_studio.pool_runner":
+                raise LR.ProducerNotStopped("killed, taskkill failed")
+            return rc, out
+
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    out = run(plan, NoJobId())
+    w1 = out["waves"]["w1"]
+    assert w1["custody_held"] is True and w1["broker_hold"] and w1["job_dir"]
