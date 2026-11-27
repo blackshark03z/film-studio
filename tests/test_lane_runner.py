@@ -2979,16 +2979,13 @@ def test_speed_t_settled_fact_survives_a_state_save_during_start_up_intake(tmp_p
         [("job-live", ["s1"], False), ("job-reg", ["s2"], True)]
 
 
-def test_speed_t_settled_fact_ends_with_its_held_sibling(tmp_path):
-    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1", "s2"])], accounts=("A", "B"), intake_retries=0)
-    seed_journal(Path(plan["logs_dir"]), *_live_and_reg())
-    fake = Fake()
-    fake.intake_override = _reg_intake
-    run(plan, fake)
+def test_speed_t_settled_fact_outlives_its_held_sibling(tmp_path):
+    """WP G5 (r2-H1): a fact is kept for the whole round, also once no held job stands beside it (an older,
+    ``while``-scoped fact included: fail closed)."""
     lr = LR.LaneRunner.__new__(LR.LaneRunner)
-    lr._custody_jobs = []   # no held job any more: the saved facts are not taken back
+    lr._custody_jobs = []   # no held job any more: the saved fact is still taken back
     lr._restore_settled_facts([{"job_dir": "job-reg", "lease_key": "L-reg", "ids": ["s2"], "while": ["L-live"]}])
-    assert lr._custody_jobs == []
+    assert [(j["job_dir"], j["ids"], j["settled"]) for j in lr._custody_jobs] == [("job-reg", {"s2"}, True)]
 
 
 @pytest.mark.parametrize("credit", ["fingerprint", "journal"])
@@ -3008,6 +3005,11 @@ def test_speed_t_resumed_done_wave_is_held_while_a_producer_may_send_its_shot(tm
                                               "children": [{"slot_id": "s1", "state": "REGISTERED"}]}
                                              if w == "reg" else None)
         done_jd = "job-reg"
+        # w1 was in flight when the runner died (its row is not DONE): only the journal job can credit it
+        sp = Path(plan["logs_dir"]) / "runner_state.json"
+        doc = json.loads(sp.read_text(encoding="utf-8"))
+        doc["waves"]["w1"] = {"state": "RUNNING", "account": "A", "attempts": 1}
+        sp.write_text(json.dumps(doc), encoding="utf-8")
     seed_journal(Path(plan["logs_dir"]), *ents)
     plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1"])], accounts=("A", "B"), resume=True, intake_retries=0)
     row = run(plan, fake)["waves"]["w1"]
