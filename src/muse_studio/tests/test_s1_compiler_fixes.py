@@ -208,3 +208,74 @@ def _motions(tmp_path, name, scope):
 def test_scoped_flag_keeps_authored_motion_where_the_legacy_lock_made_everything_static(tmp_path):
     assert _motions(tmp_path, "off", scope=False) == {"static"}
     assert _motions(tmp_path, "on", scope=True) != {"static"}
+
+
+# ---------------------------------------------------------------------------------- group 9: cast cap without a registry (H08, N11, L74)
+def _wide_blk(**rules):
+    beat = {"beat_id": "W1", "chapter_id": "CH01", "location": "LOC_YARD", "scene_id": "S1",
+            "characters_present": ["CHAR_ANDRE", "CHAR_BRYCE", "CHAR_DEB", "CHAR_KID"], "framing": "Wide Shot",
+            "action_summary": "They stand in the yard."}
+    bible = fx.bible(blocking=True, extra_rules=rules or None)
+    m = ScreenplayCompiler.compile_shots(bible, [copy.deepcopy(beat)], strict_bible=False)
+    return m["shots"][0]["blocking"], m
+
+
+def test_authored_cast_cap_trims_a_wide_without_any_capability_registry():
+    blk, m = _wide_blk(max_cast_in_frame=3)
+    assert len(blk["in_frame"]) == 3 and blk["cast_cap"] == 3 and len(blk["cast_dropped"]) == 1
+    assert any(w.startswith("CAST_CAP_TRIMMED (") for w in m["coverage_warnings"])
+
+
+def test_without_an_authored_cap_nothing_is_trimmed_as_before():
+    blk, m = _wide_blk()
+    assert len(blk["in_frame"]) == 4 and not blk.get("cast_dropped")
+    assert not any(w.startswith("CAST_CAP_TRIMMED (") for w in m["coverage_warnings"])
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, "3", None, 2.5])
+def test_a_malformed_authored_cap_is_ignored(bad):
+    assert ScreenplayCompiler.routed_cast_cap(fx.bible(blocking=True, extra_rules={"max_cast_in_frame": bad})) is None
+
+
+# ---------------------------------------------------------------------------------- group 13: wording lint (L43 AP1)
+TEARS = "eyes glistening with tears, skin clean and unmarked"
+
+
+def _eyes_manifest(action, opening=None, flag=True):
+    beat = {"beat_id": "B1", "chapter_id": "CH01", "location": "LOC_YARD", "scene_id": "S1",
+            "characters_present": ["CHAR_ANDRE"], "framing": "Medium Close-up", "action_summary": action}
+    if opening:
+        beat["opening_state"] = opening
+    bible = fx.bible(extra_rules={"wording_lint_v1": True}) if flag else fx.bible()
+    return ScreenplayCompiler.compile_shots(bible, [beat], strict_bible=False)
+
+
+@pytest.mark.parametrize("action", [
+    "Andre stares ahead, red eyes unblinking.",
+    "Andre looks up with bloodshot eyes.",
+    "His eyes are red as he turns away.",
+    "Andre, red-rimmed eyes lowered, says nothing.",
+])
+def test_blood_like_eye_wording_becomes_the_tears_phrase(action):
+    m = _eyes_manifest(action)
+    prompt = m["shots"][0]["compiled_prompt"]
+    assert TEARS in prompt
+    assert not any(w in prompt.lower() for w in ("red eyes", "bloodshot", "eyes are red", "red-rimmed"))
+    assert any(w.startswith("WORDING_REWRITTEN (B1)") for w in m["coverage_warnings"])
+
+
+def test_opening_state_wording_is_linted_too():
+    prompt = _eyes_manifest("Andre waits.", opening="red eyes, head bowed")["shots"][0]["compiled_prompt"]
+    assert TEARS in prompt and "red eyes" not in prompt
+
+
+def test_flag_off_the_wording_is_left_alone():
+    m = _eyes_manifest("Andre stares ahead, red eyes unblinking.", flag=False)
+    assert "red eyes" in m["shots"][0]["compiled_prompt"] and TEARS not in m["shots"][0]["compiled_prompt"]
+    assert not any(w.startswith("WORDING_REWRITTEN") for w in m["coverage_warnings"])
+
+
+def test_other_colour_wording_is_not_touched():
+    m = _eyes_manifest("Andre has green eyes and a red jacket; a red door behind him.")
+    assert TEARS not in m["shots"][0]["compiled_prompt"]
+    assert not any(w.startswith("WORDING_REWRITTEN") for w in m["coverage_warnings"])

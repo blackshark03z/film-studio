@@ -547,6 +547,9 @@ def _cmd_preprod_review(project_dir: Path, args) -> int:
     code, rep = rv.review_gate(project_dir, audio_mode=audio_mode, cinematic_cutaways=cutaways,
                                code_only=args.code_only)
     la = rep.get("lens_answers") or {}
+    if rep.get("stale_lens"):
+        print(f"[!] preprod review: beats or bible changed since the lens answers for {rep['stale_lens']['chapters']} "
+              "were asked; those answers were set aside and their tasks rewritten")
     if code in (2, 3):
         print(f"[!] preprod review exit {code}: missing {la.get('missing', [])[:10]} "
               f"rejected {list((la.get('rejected') or {}).items())[:3]}")
