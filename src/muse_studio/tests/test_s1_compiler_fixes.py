@@ -148,3 +148,63 @@ def test_prop_limited_to_its_locations_does_not_leak_into_another_location():
 
 def test_prop_limited_to_its_locations_still_applies_in_them():
     assert "steaming on the kitchen table" in _prop_notes(_mug(locations=["LOC_KITCHEN", "LOC_YARD"]), "LOC_YARD")
+
+
+# ---------------------------------------------------------------------------------- group 11: treatment lock scope (F06, H04, N10)
+@pytest.mark.parametrize("line", [
+    "0-1: wide / medium wide, locked off, long takes (farm, kitchen).",
+    "- Scene 3: static camera, the room holds still.",
+    "In the finale the camera is locked off.",
+    "This is not a static camera film.",
+    "The film is not locked-off; the camera moves with intent.",
+])
+def test_scoped_or_negated_lock_line_is_not_a_film_wide_lock(tmp_path, line):
+    from muse_studio.core import causal_state as cs
+
+    (tmp_path / "treatment.md").write_text(f"# T\n\n## Grammar\n{line}\n", encoding="utf-8")
+    assert cs.read_treatment(tmp_path, scoped=True)["locked_off"] is False
+    assert cs.read_grammar(tmp_path, scoped=True)["locked_off"] is False
+
+
+@pytest.mark.parametrize("line", [
+    "Locked-off static tripod shots only.",
+    "The camera never moves.",
+    "- Static camera throughout.",
+])
+def test_a_real_global_lock_still_locks_when_scoped(tmp_path, line):
+    from muse_studio.core import causal_state as cs
+
+    (tmp_path / "treatment.md").write_text(f"# T\n\n## Restraint\n{line}\n", encoding="utf-8")
+    assert cs.read_treatment(tmp_path, scoped=True)["locked_off"] is True
+
+
+def test_flag_off_the_legacy_prose_lock_is_unchanged(tmp_path):
+    from muse_studio.core import causal_state as cs
+
+    (tmp_path / "treatment.md").write_text("# T\n\n0-1: wide, locked off, long takes.\n", encoding="utf-8")
+    assert cs.read_treatment(tmp_path)["locked_off"] is True
+    assert cs.read_treatment(tmp_path, scoped=False)["locked_off"] is True
+
+
+def test_scope_flag_reads_world_rules():
+    from muse_studio.core import causal_state as cs
+
+    assert cs.scope_enabled(fx.bible()) is False
+    assert cs.scope_enabled(fx.bible(extra_rules={"treatment_scope_v1": True})) is True
+
+
+def _motions(tmp_path, name, scope):
+    import causal_fixture as cf
+
+    beats = cf.beats()
+    beats[0]["post_camera_motion"] = "push_in"
+    p = cf.make_project(tmp_path / name, treatment=True, beats_doc=beats, extra_rules={"treatment_scope_v1": True} if scope else None)
+    (p / "treatment.md").write_text("# Treatment\n\n0-1: wide, locked off, long takes.\nThis is not a static camera film.\n",
+                                    encoding="utf-8")
+    _, _, manifest = ScreenplayCompiler.compile_project_dir(p)
+    return {s["post_camera_motion"] for s in manifest["shots"]}
+
+
+def test_scoped_flag_keeps_authored_motion_where_the_legacy_lock_made_everything_static(tmp_path):
+    assert _motions(tmp_path, "off", scope=False) == {"static"}
+    assert _motions(tmp_path, "on", scope=True) != {"static"}

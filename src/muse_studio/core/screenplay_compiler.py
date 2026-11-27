@@ -1014,13 +1014,15 @@ class ScreenplayCompiler:
         # causal_state_v1 (default OFF): state_in / state_out per shot, carried film-wide
         cs_states = _causal.resolve(bible, beats, cls._match_window_key) if _causal.causal_enabled(bible) else None
         # treatment_v1 (default OFF): treatment.md restraint governs post motion, its curve picks the climax
-        treatment = _causal.read_treatment(treatment_dir) if _causal.treatment_enabled(bible) else {}
+        scope_on = _causal.scope_enabled(bible)   # treatment_scope_v1 (default OFF)
+        treatment = _causal.read_treatment(treatment_dir, scope_on) if _causal.treatment_enabled(bible) else {}
         # shot_grammar_v1 (default OFF): the treatment's grammar table sets motion / angle and dialogue shot length
-        grammar = _causal.read_grammar(treatment_dir) if _causal.grammar_enabled(bible) else {}
+        grammar = _causal.read_grammar(treatment_dir, scope_on) if _causal.grammar_enabled(bible) else {}
         grammar_on = _causal.grammar_enabled(bible)
         # the treatment's global locked-off restraint rule, when treatment_v1 or shot_grammar_v1 applies it
         locked_rule = (treatment if treatment.get("locked_off") else
-                       _causal.read_treatment(treatment_dir) if grammar.get("locked_off") else {}).get("locked_rule")
+                       _causal.read_treatment(treatment_dir, scope_on) if grammar.get("locked_off") else {}
+                       ).get("locked_rule")
         causal_warnings: List[str] = []
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF

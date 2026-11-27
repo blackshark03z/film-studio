@@ -373,9 +373,27 @@ _CONDITIONAL_LOCK_RE = re.compile(
 )
 
 
-def _is_global_locked_rule(line: str) -> bool:
+# treatment_scope_v1 (default OFF): a lock that names a section, or is negated, is not a film-wide lock
+_SECTION_SCOPE_RE = re.compile(
+    r"^\s*(?:[-*>]\s*)?(?:(?:scene|sc|act|beat|chapter|ch|band|section|sequence)\s*[A-Za-z]?\d+|B[A-Z]?\d+|\d+\s*(?:[-\u2013]\s*\d+)?\s*:)"
+    r"|\b(?:in|for|during|within|inside|at)\s+(?:the\s+)?(?:\w+\s+){0,2}(?:scenes?|sequences?|acts?|beats?|chapters?|bands?|sections?|"
+    r"finale|climax|opening|prologue|epilogue|flashback|dream|montage)\b"
+    r"|\b(?:scene|act|beat|chapter|band|section)s?\s+[A-Za-z]?\d+\b",
+    re.IGNORECASE,
+)
+_NEGATED_LOCK_RE = re.compile(
+    r"\b(?:not|isn['\u2019]?t|is\s+no|aren['\u2019]?t|never\s+(?:a|an)|nothing\s+like)\s+(?:\w+\s+){0,2}"
+    r"(?:locked[- ]?off|static)\b|\bno\s+(?:locked[- ]?off|static)\b|\bnon[- ]static\b",
+    re.IGNORECASE,
+)
+
+
+def _is_global_locked_rule(line: str, scoped: bool = False) -> bool:
     clauses = re.split(r"(?:[.!?;]+|,\s*(?:and|but|or|while|yet)\b)(?![^()]*\))", str(line or ""), flags=re.IGNORECASE)
-    return any(bool(_LOCKED_RE.search(cl)) and not bool(_CONDITIONAL_LOCK_RE.search(cl)) for cl in clauses)
+    if scoped and _SECTION_SCOPE_RE.search(str(line or "")):
+        return False   # the line is about one scene / band / section, not the film
+    return any(bool(_LOCKED_RE.search(cl)) and not bool(_CONDITIONAL_LOCK_RE.search(cl))
+               and not (scoped and _NEGATED_LOCK_RE.search(cl)) for cl in clauses)
 _RANGE_RE = re.compile(r"\b(B[A-Z]?\d+)\s*(?:[-–—]|to)\s*(B[A-Z]?\d+)\b")
 _BEAT_RE = re.compile(r"\bB[A-Z]?\d+\b")
 _CH_RE = re.compile(r"\bCH\d+\b")
@@ -443,7 +461,7 @@ def _climax_from_markdown(text: str) -> List[str]:
     return ids
 
 
-def read_treatment(project_dir: Optional[Path]) -> Dict[str, Any]:
+def read_treatment(project_dir: Optional[Path], scoped: bool = False) -> Dict[str, Any]:
     """``{"path", "locked_off", "locked_rule", "climax", "climax_source"}`` from ``<project>/treatment.md``; empty
     dict when there is no treatment."""
     if project_dir is None:
@@ -454,10 +472,10 @@ def read_treatment(project_dir: Optional[Path]) -> Dict[str, Any]:
     text = path.read_text(encoding="utf-8", errors="replace")
     data = _json_block(text)
     rules = _rule_texts(data)
-    locked = next((r for r in rules if _is_global_locked_rule(r)), None)
+    locked = next((r for r in rules if _is_global_locked_rule(r, scoped)), None)
     if locked is None:  # prose rule outside the JSON block (fenced code removed)
         prose = re.sub(r"```.*?```", "", text, flags=re.S)
-        locked = next((ln.strip() for ln in prose.splitlines() if _is_global_locked_rule(ln)), None)
+        locked = next((ln.strip() for ln in prose.splitlines() if _is_global_locked_rule(ln, scoped)), None)
     climax = _climax_from_json(data)
     source = "json" if climax else ""
     if not climax:
@@ -489,6 +507,11 @@ def grammar_enabled(bible: Mapping[str, Any]) -> bool:
     return _flag(bible, GRAMMAR_FLAG)
 
 
+def scope_enabled(bible: Mapping[str, Any]) -> bool:
+    """treatment_scope_v1: section-scoped and negated lock lines do not lock the whole film."""
+    return _flag(bible, "treatment_scope_v1")
+
+
 def _first_hit(text: str, table: Sequence[Tuple[str, "re.Pattern[str]"]]) -> Optional[str]:
     return next((name for name, rx in table if rx.search(text)), None)
 
@@ -501,12 +524,12 @@ def _band_move(text: Any) -> Optional[str]:
     return _first_hit(s, _MOVE_RX)
 
 
-def read_grammar(project_dir: Optional[Path]) -> Dict[str, Any]:
+def read_grammar(project_dir: Optional[Path], scoped: bool = False) -> Dict[str, Any]:
     """``{"locked_off", "rules", "bands", "scene_band"}`` from ``<project>/treatment.md``; empty dict without a treatment.
 
     ``rules`` = camera rules that ask for something ("slow push on arrivals", "low angle on the establishing shot"):
     ``{"on": arrival | establishing | entrance, "move": ..., "angle": ...}``. Prohibitions ("never handheld") are not rules."""
-    treat = read_treatment(project_dir)
+    treat = read_treatment(project_dir, scoped)
     if not treat:
         return {}
     data = _json_block(Path(treat["path"]).read_text(encoding="utf-8", errors="replace"))
