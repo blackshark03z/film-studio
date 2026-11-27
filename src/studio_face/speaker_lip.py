@@ -27,7 +27,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any, Callable
 
-from studio_face.characters import is_animal
+from studio_face.characters import is_animal, is_extra
 
 SPEAKER_LIP_VERSION = "2026-11-26.1"
 FPS = 12.0                 # samples per second inside the speech span
@@ -65,7 +65,8 @@ def shot_speaker(shot: dict[str, Any], chars: list[dict[str, Any]]) -> tuple[str
 
     Order: explicit ``speaker_id``; ``speaker`` equal to a character id or full name; ``speaker`` equal to one name word
     of exactly one human character; no ``speaker`` at all in a spoken-dialogue shot -> ``primary_character_id``.
-    A speaker who is not in ``characters_present`` is off-screen: ``(None, "SPEAKER_OFFSCREEN")``."""
+    A speaker who is not in ``characters_present`` is off-screen: ``(None, "SPEAKER_OFFSCREEN")``. A voice from an
+    extra (``kind: extra``, a crowd) is never checked against one face: ``(None, "SPEAKER_EXTRA")``."""
     humans = {str(c["id"]): c for c in chars if isinstance(c, dict) and c.get("id") and not is_animal(c)}
     present = [str(c) for c in shot.get("characters_present") or [] if isinstance(c, str)]
     cid, how = None, ""
@@ -75,11 +76,22 @@ def shot_speaker(shot: dict[str, Any], chars: list[dict[str, Any]]) -> tuple[str
         cid, how = explicit, "speaker_id"
     elif isinstance(raw, str) and raw.strip():
         words = _name_words(raw)
+        cast = {k: c for k, c in humans.items() if not is_extra(c)}
         exact = [k for k, c in humans.items() if raw.strip() == k or _name_words(c.get("name") or "") == words]
-        partial = [k for k, c in humans.items() if words and set(words) <= set(_name_words(c.get("name") or ""))]
-        # the character's whole (short) name inside the speaker label: "Deborah Quinn" -> a character named "Deborah"
-        within = [k for k, c in humans.items() if _name_words(c.get("name") or "")
-                  and set(_name_words(c.get("name") or "")) <= set(words)]
+        if len(exact) > 1:
+            exact = [k for k in exact if k in cast]
+
+        def loose(pool: dict[str, Any]) -> tuple[list[str], list[str]]:
+            partial = [k for k, c in pool.items() if words and set(words) <= set(_name_words(c.get("name") or ""))]
+            # the character's whole (short) name inside the speaker label: "Deborah Quinn" -> a character "Deborah"
+            within = [k for k, c in pool.items() if _name_words(c.get("name") or "")
+                      and set(_name_words(c.get("name") or "")) <= set(words)]
+            return partial, within
+
+        # an extra never competes with the cast for a short label ("Andre" beside a crowd "Andre's supporters")
+        partial, within = loose(cast)
+        if not partial and not within:
+            partial, within = loose(humans)
         if len(exact) == 1:
             cid, how = exact[0], "speaker_name"
         elif len(partial) == 1:
@@ -94,6 +106,8 @@ def shot_speaker(shot: dict[str, Any], chars: list[dict[str, Any]]) -> tuple[str
             cid, how = primary, "primary_character_id"
     if cid is None:
         return None, "NO_SPEAKER"
+    if is_extra(humans[cid]):
+        return None, "SPEAKER_EXTRA"
     if cid not in present:
         return None, "SPEAKER_OFFSCREEN"
     return cid, how

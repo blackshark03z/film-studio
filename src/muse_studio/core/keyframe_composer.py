@@ -16,6 +16,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageStat
 
+from studio_face.characters import extras_last, identity_cast, is_extra   # neutral package (import boundary)
+
 # insert_still_v1: does an authored insert show a hand? ("no hand in frame yet" does not)
 _HAND_RE = re.compile(r"\b(?:hands?|fingers?|fingertips?|palms?|wrists?|sleeves?)\b", re.I)
 _NO_HAND_RE = re.compile(r"\b(?:no|without|not|nobody'?s)\s+(?:\w+\s+){0,2}?(?:hands?|fingers?|fingertips?|palms?)\b", re.I)
@@ -451,8 +453,14 @@ class KeyframeComposer:
         from muse_studio.core.screenplay_compiler import ScreenplayCompiler
 
         parts = []
-        for i, cid in enumerate(dict.fromkeys(blk.get("in_frame") or [])):
+        in_frame = list(dict.fromkeys(blk.get("in_frame") or []))
+        people = any(not is_extra(char_map.get(c) or {}) for c in in_frame)
+        slot = 0   # identity slots go to people in order; a crowd beside them is drawn from its description
+        for cid in in_frame:
             c = char_map.get(cid, {})
+            crowd = people and is_extra(c)
+            i = max_refs if crowd else slot
+            slot += 0 if crowd else 1
             if cid == primary_cid and primary_look:
                 look = primary_look
             else:
@@ -714,11 +722,12 @@ class KeyframeComposer:
             if tod_plate is not None and blk_plate is not None:
                 blk_plate = tod_plate  # location_graph_v1: the drawn time-of-day plate beats a day blocking plate
 
-            chars_present = shot.get("characters_present") or []
+            chars_present = extras_last(shot.get("characters_present"), char_map)
             if blk is not None:  # blocking v2: a wide group shot with 3+ in frame gets 3 identity refs
                 still_kept, still_dropped, still_cap = ref_pack.still_ref_ids(bible, shot, chars_present)
             else:
-                (still_kept, still_dropped), still_cap = dropped_still_characters(chars_present), MAX_STILL_CHARACTERS
+                (still_kept, still_dropped), still_cap = (
+                    dropped_still_characters(identity_cast(chars_present, char_map)), MAX_STILL_CHARACTERS)
             primary_cid = shot.get("primary_character_id")
             primary_char = char_map.get(primary_cid, {})
             framing = shot.get("framing", "Medium Shot")
@@ -789,7 +798,8 @@ class KeyframeComposer:
                     prop_insert=(is_prop_insert and not state_insert) or insert_hand,
                     state_insert=state_insert or rest_insert or (authored_insert and not insert_hand), empty_scene=empty_scene,
                     **({"location_plate": blk_plate} if blk_plate is not None else {}),
-                    **({"edge": edge_side} if edge_side else {}),
+                    **({"edge": {c: sd for c, sd in edge_side.items() if not is_extra(char_map.get(c) or {})}}
+                       if edge_side else {}),   # a crowd keeps its edge clause but takes no reference slot
                 )
                 if authored_insert:   # no detail plate drawn: select_refs falls back to the master (the wide); never pass that
                     packed = [r for r in packed if r.kind != "location" or r.path.name.endswith("__detail_plate.png")]
@@ -821,6 +831,8 @@ class KeyframeComposer:
                     if cp:
                         refs.append(cp)
                 for cid in (edge_side if refs else {}):   # presence_edge_v1: secondary, only after the subject's ref
+                    if is_extra(char_map.get(cid) or {}):
+                        continue   # a crowd keeps its edge clause but never takes a person's reference slot
                     cp = cls._resolve_character_ref(char_map.get(cid), framing, anchors_dir, view_gate_on)
                     if cp and cp not in refs:
                         refs.append(cp)

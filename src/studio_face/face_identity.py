@@ -27,7 +27,7 @@ from statistics import median
 from typing import Any, Callable
 
 from studio_face.characters import (
-    REF_MIN_SCORE, REF_PACK_GATE_SUFFIX, is_animal, lead_character, ref_pack_enabled, ref_pack_gate_files, shot_lead,
+    REF_MIN_SCORE, REF_PACK_GATE_SUFFIX, is_cast, lead_character, ref_pack_enabled, ref_pack_gate_files, shot_lead,
 )
 from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, unverified_by_design
 
@@ -529,7 +529,7 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     if anchors_dir is not None:
         for cid in shot.get("characters_present") or []:
             c = by_id.get(cid)
-            if not c or is_animal(c) or cid in anchors:
+            if not c or not is_cast(c) or cid in anchors:
                 continue
             if ref_pack_v2:
                 files = ref_pack_gate_files(c, Path(anchors_dir))

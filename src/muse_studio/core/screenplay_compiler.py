@@ -16,6 +16,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from studio_face.characters import extras_last, is_extra   # neutral package (import boundary)
+
 try:
     from . import dialogue_budget as _budget
     from .staging import plan_staging
@@ -24,6 +26,7 @@ try:
     from . import causal_state as _causal
     from . import location_graph as _lgraph
     from . import persona as _persona
+    from . import ambience_lint as _ambience
     from . import keyframe_bindings as _kfb
     from .design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 except ImportError:
@@ -34,6 +37,7 @@ except ImportError:
     from core import causal_state as _causal
     from core import location_graph as _lgraph
     from core import persona as _persona
+    from core import ambience_lint as _ambience
     from core import keyframe_bindings as _kfb
     from core.design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 
@@ -419,14 +423,14 @@ class ScreenplayCompiler:
     def _match_character(speaker_name: Optional[str], chars_present: List[str], char_map: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         if speaker_name:
             s_low = speaker_name.strip().lower()
-            for cid, c in char_map.items():
+            for cid, c in sorted(char_map.items(), key=lambda kv: is_extra(kv[1])):   # the cast before any crowd
                 if s_low in c.get("name", "").lower() or s_low in cid.lower():
                     return c
         if chars_present:
-            first_cid = chars_present[0]
+            first_cid = extras_last(chars_present, char_map)[0]
             if first_cid in char_map:
                 return char_map[first_cid]
-        return next(iter(char_map.values()), {})
+        return next(iter(sorted(char_map.values(), key=is_extra)), {})
 
     @staticmethod
     def _is_multi_person_shot(framing: str, chars_present: List[str]) -> bool:
@@ -1047,6 +1051,7 @@ class ScreenplayCompiler:
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
         silent_mouth_on = (bible.get("world_rules") or {}).get("silent_mouth_v1") is True   # default OFF
         wording_on = (bible.get("world_rules") or {}).get("wording_lint_v1") is True   # default OFF
+        ambience_on = _ambience.enabled(bible)   # ambience_lint_v1 (default OFF)
         cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
         edge_on = blk_states is not None and _blocking.edge_enabled(bible)   # presence_edge_v1 (default OFF)
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
@@ -1063,7 +1068,7 @@ class ScreenplayCompiler:
             set_facts = loc_info.get("set_facts", [])
             set_facts_str = ("Set layout lock: " + "; ".join(set_facts) + ".") if set_facts else ""
 
-            chars_present = b.get("characters_present") or []
+            chars_present = extras_last(b.get("characters_present"), char_map)
             speaker = b.get("speaker")
             stage = b.get("staging_plan") or {}
             state_insert = stage.get("kind") == "state_insert"
@@ -1373,7 +1378,8 @@ class ScreenplayCompiler:
                 speech_lead = f"Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim:"
                 tail_text = "Mouth closes cleanly and lingering gaze holds quiet emotional weight."
                 # blocking_v1 (WP-O): the speaker is not in the picture, so nothing asks for their lips or body
-                if blk and primary_cid and primary_cid not in (blk.get("in_frame") or []):
+                speaker_off = bool(blk and primary_cid and primary_cid not in (blk.get("in_frame") or []))
+                if speaker_off:
                     pname = str((char_map.get(primary_cid) or {}).get("name") or "").strip() or str(primary_cid)
                     pre_window = (
                         f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouths closed, natural breath. "
@@ -1391,6 +1397,18 @@ class ScreenplayCompiler:
                 else:
                     off_line = ""
 
+                sound_line = f"{ambient}, no background music."
+                if ambience_on:   # ambience_lint_v1: the line is the only voice; the beat's tag sets its perspective
+                    from muse_studio.core import director_pass as _dpass
+
+                    cleaned, dropped = _ambience.lint(ambient)
+                    if dropped:
+                        causal_warnings.append(
+                            f"AMBIENCE_VOCAL_REMOVED ({beat_id}): left out of the dialogue shot's ambience: "
+                            + "; ".join(f"'{d}'" for d in dropped))
+                    note = _ambience.perspective(_dpass._addressee(b), speaker_off, (blk or {}).get("in_frame") or ())
+                    sound_line = f"{cleaned}, no background music." + (f" {note}" if note else "")
+
                 prompt = (
                     f"Image 1 is the exact first frame of the shot, {framing_p}, {locked_gaze}. "
                     f"Start exactly from image 1. {dlg_cam_clause} "
@@ -1403,7 +1421,7 @@ class ScreenplayCompiler:
                     f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
                     f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                     f"No further words from anyone after the line. "
-                    f"Sound design: {ambient}, no background music. "
+                    f"Sound design: {sound_line} "
                     f"{cast_clause} "
                     f"No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens."
                 ).strip()
@@ -1424,7 +1442,7 @@ class ScreenplayCompiler:
                             f"Start exactly from image 1. {dlg_cam_clause} "
                             f"Single continuous unedited take, zero scene cuts, zero camera angle changes. {cinema_extra_str}"
                         ),
-                        "Sound": f"{ambient}, no background music.",
+                        "Sound": sound_line,
                         "Restrictions": "No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens.",
                     }
             else:
@@ -1677,7 +1695,8 @@ class ScreenplayCompiler:
 
             # Thu thập ảnh tham chiếu phụ (nhân vật thứ 2 trong OTS/Two-Shot + Master Location Plate nếu có)
             extra_refs: List[str] = []
-            if anchors_dir and is_multi and other_cids_for_kf:
+            if (anchors_dir and is_multi and other_cids_for_kf
+                    and not is_extra(char_map.get(other_cids_for_kf[0]) or {})):
                 sec_anchor = (char_map.get(other_cids_for_kf[0]) or {}).get("anchor_image")
                 if sec_anchor:
                     sec_p = anchors_dir / Path(sec_anchor).name
