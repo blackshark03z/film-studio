@@ -27,6 +27,10 @@ FLAG = "blocking_v1"
 PAIR_FLAG = "pair_side_v1"   # needs blocking_v1 + scene_axis_v1: a derived mark never puts a talking pair on one side
 EDGE_FLAG = "presence_edge_v1"   # needs blocking_v1: medium singles keep the same-band neighbour partly in frame
 EDGE_MAX = 2
+GAP_G2_FLAG = "gap_g2_v1"   # strand-scoped scene state, group-shot finding, size progression rule
+STRAND_SEP = "@"
+GROUP_CAST_MAX = 4          # people a group fill keeps in frame (the video cast cap)
+REVERSAL_RUN = 2            # consecutive direction changes of >= 1 rung (4 shots: tight-wide-tight-wide) = a reversal run
 DEPTHS = ("front", "mid", "back")
 SINGLES_RUN_MAX = 4
 SOLO_CLAUSE = "Only this character in frame, same cast and wardrobe as the reference."
@@ -47,6 +51,13 @@ def edge_enabled(bible: Optional[Mapping[str, Any]]) -> bool:
     """presence_edge_v1: JSON ``true`` only, and only with blocking_v1 on (the flag is a no-op alone)."""
     rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
     return enabled(bible) and isinstance(rules, Mapping) and rules.get(EDGE_FLAG) is True
+
+
+def gap_g2_enabled(bible: Optional[Mapping[str, Any]]) -> bool:
+    """gap_g2_v1: JSON ``true`` only. Strand-scoped scene state (Q06), a group-shot fill finding (S11), the size
+    progression rule (C08). Independent of ``blocking_v1`` for the pure checks; ``resolve`` only runs under it."""
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get(GAP_G2_FLAG) is True
 
 
 def pair_side_enabled(bible: Optional[Mapping[str, Any]]) -> bool:
@@ -102,6 +113,39 @@ def scene_keys(beats: Sequence[Mapping[str, Any]], bible: Optional[Mapping[str, 
             prev = sig
         keys.append(cur)
     return keys
+
+
+def _strand_info(beats: Sequence[Mapping[str, Any]], bible: Optional[Mapping[str, Any]] = None
+                 ) -> "tuple[List[str], List[str]]":
+    """gap_g2_v1 (Q06): (state keys, strand names), index-aligned with ``beats``.
+
+    A strand is one thread of an intercut scene. A beat's strand is its authored ``strand`` text, else its location
+    when that differs from the scene's first beat, else the strand of the scene's first beat (the main strand, which
+    keeps the plain scene key; any other strand gets ``<scene>@<strand>``). A scene with a single strand returns the
+    plain keys and an empty strand name, so a film without an intercut is untouched."""
+    keys = scene_keys(beats, bible)
+    main: Dict[str, str] = {}
+    first_loc: Dict[str, str] = {}
+    seen: Dict[str, List[str]] = {}
+    names: List[str] = []
+    for b, k in zip(beats, keys):
+        loc, ex = _beat_loc(b), str(b.get("strand") or "").strip()
+        if k not in main:
+            first_loc[k], main[k] = loc, (ex or loc)
+            seen[k] = [main[k]]
+        name = ex or (loc if loc and loc != first_loc[k] else main[k])
+        if name not in seen[k]:
+            seen[k].append(name)
+        names.append(name)
+    if all(len(v) == 1 for v in seen.values()):
+        return keys, ["" for _ in keys]
+    out = [k if n == main[k] else f"{k}{STRAND_SEP}{n}" for k, n in zip(keys, names)]
+    return out, [n if len(seen[k]) > 1 else "" for k, n in zip(keys, names)]
+
+
+def strand_keys(beats: Sequence[Mapping[str, Any]], bible: Optional[Mapping[str, Any]] = None) -> List[str]:
+    """Per-beat scene + strand state key (see ``_strand_info``)."""
+    return _strand_info(beats, bible)[0]
 
 
 def landmark(loc: Optional[Mapping[str, Any]], side: str) -> Optional[str]:
@@ -187,7 +231,8 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
     chars = {c.get("id"): c for c in bible.get("characters", []) or [] if isinstance(c, Mapping)}
     locs = {l.get("id"): l for l in bible.get("locations", []) or [] if isinstance(l, Mapping)}
     authored = bible.get("scene_blocking") if isinstance(bible.get("scene_blocking"), Mapping) else {}
-    keys = scene_keys(beats, bible)
+    g2 = gap_g2_enabled(bible)
+    keys, strands = _strand_info(beats, bible) if g2 else (scene_keys(beats, bible), [])
     sb_on = _sb.enabled(bible)
     authored_keys: Dict[str, str] = {}
     if sb_on:   # a beat that records its source id wins; a later insert without one (a cutaway) never overrides it
@@ -199,7 +244,7 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
 
     def _authored_scene(key: str) -> Any:
         got = authored.get(key)
-        if got is not None or not sb_on:
+        if got is not None or not sb_on or (g2 and STRAND_SEP in key):   # a strand never borrows the main strand's cast
             return got
         return authored.get(authored_keys.get(key, ""))   # source identity, never a guessed numeric suffix
     pairs = _scene_pairs(chars, beats, keys) if pair_side_enabled(bible) else {}   # {} = off
@@ -217,19 +262,29 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
         sb = _authored_scene(key) if (i == 0 or key != keys[i - 1]) else None
         opening = (sb.get("present") or []) if isinstance(sb, Mapping) else []
         casts.append([str(c) for c in [*opening, *(b.get("characters_present") or []), *(bk.get("enters") or [])]])
+    saved: Dict[str, tuple] = {}   # gap_g2_v1: per-strand state of the scene being intercut (cleared on a new scene)
     for i, (b, key) in enumerate(zip(beats, keys)):
         if key != scene:
-            scene, present, marks, derived, leaving = key, [], {}, {}, []
-            loc = locs.get(_beat_loc(b)) or {}
-            sb = _authored_scene(key) if isinstance(_authored_scene(key), Mapping) else {}
-            for cid in sb.get("present") or []:
-                if cid not in present:
-                    present.append(str(cid))
-            for cid, m in (sb.get("marks") or {}).items():
-                nm = _norm_mark(m)
-                if nm:
-                    marks[str(cid)] = nm
-                    derived[str(cid)] = False
+            if g2 and scene is not None:
+                if scene.split(STRAND_SEP)[0] != key.split(STRAND_SEP)[0]:
+                    saved.clear()
+                else:
+                    saved[scene] = (present, marks, derived, leaving, loc)
+            if g2 and key in saved:   # back to a strand of the same scene: its own cast, marks and place come back
+                present, marks, derived, leaving, loc = saved.pop(key)
+                scene = key
+            else:
+                scene, present, marks, derived, leaving = key, [], {}, {}, []
+                loc = locs.get(_beat_loc(b)) or {}
+                sb = _authored_scene(key) if isinstance(_authored_scene(key), Mapping) else {}
+                for cid in sb.get("present") or []:
+                    if cid not in present:
+                        present.append(str(cid))
+                for cid, m in (sb.get("marks") or {}).items():
+                    nm = _norm_mark(m)
+                    if nm:
+                        marks[str(cid)] = nm
+                        derived[str(cid)] = False
         for cid in leaving:
             if cid in present:
                 present.remove(cid)
@@ -274,6 +329,8 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
                 moves[str(cid)] = nm
         entry = {"scene": key, "present": list(present), "marks": copy.deepcopy({c: marks[c] for c in present}),
                  "moves": moves, "derived": {c: derived.get(c, True) for c in present}}
+        if g2 and strands[i]:
+            entry["strand"] = strands[i]
         enter_side = {c: (s or marks.get(c, {}).get("side", "")) for c, s in enter_side.items()}
         enter_side = {c: s for c, s in enter_side.items() if s}
         if enter_side:
@@ -648,12 +705,16 @@ def lint(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], *, single
     by_scene: Dict[str, List[int]] = {}
     for i, st in enumerate(states):
         by_scene.setdefault(st["scene"], []).append(i)
+    g2 = gap_g2_enabled(bible)
     for scene, idxs in by_scene.items():
         third_at = next((i for i in idxs if len(states[i]["present"]) >= 3), None)
-        if third_at is not None and not any(tier(beats[i].get("framing")) == "wide" for i in idxs if i >= third_at):
-            warns.append({"code": "GROUP_SHOT_MISSING", "scene": scene, "beat_id": beats[third_at].get("beat_id"),
-                          "present": states[third_at]["present"],
-                          "why": "3+ people present and no wide shot after the third arrival"})
+        if third_at is not None and not any(_shows_group(beats[i], g2) for i in idxs if i >= third_at):
+            row = {"code": "GROUP_SHOT_MISSING", "scene": scene, "beat_id": beats[third_at].get("beat_id"),
+                   "present": states[third_at]["present"],
+                   "why": "3+ people present and no wide shot after the third arrival"}
+            if g2:
+                row["fill"] = {"class": "group", "after_beat_id": beats[third_at].get("beat_id")}
+            warns.append(row)
         for j, i in enumerate(idxs):
             b = beats[i]
             moving = bool(states[i]["moves"]) or bool(_MOVE_RE.search(str(b.get("action_summary") or "")))
@@ -677,7 +738,108 @@ def lint(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], *, single
         if len(run) > singles_max:
             warns.append({"code": "SINGLES_RUN", "scene": scene, "beats": run, "max": singles_max,
                           "why": f"{len(run)} singles in a row with no wide re-establish"})
+    if g2:
+        warns += size_progression(bible, beats)
     return warns
+
+
+def _shows_group(b: Mapping[str, Any], g2: bool) -> bool:
+    """A shot that shows the group: a wide; with gap_g2_v1 also a shot that carries 3+ people in frame."""
+    return tier(b.get("framing")) == "wide" or (g2 and len(b.get("characters_present") or []) >= 3)
+
+
+def group_gaps(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
+               states: Optional[Sequence[Mapping[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """gap_g2_v1 (S11): one row per scene + strand where 3+ people are present and no wide / group shot follows the
+    third arrival: ``{"scene", "index", "beat_id", "present"}`` (``index`` = the beat that brings the third person).
+    Empty with the flag off. ``states`` = ``resolve(...)`` of the same beats when the caller already has it."""
+    if not gap_g2_enabled(bible):
+        return []
+    states = states if states is not None else resolve(bible, beats)
+    by_scene: Dict[str, List[int]] = {}
+    for i, st in enumerate(states):
+        by_scene.setdefault(st["scene"], []).append(i)
+    rows = []
+    for scene, idxs in by_scene.items():
+        third_at = next((i for i in idxs if len(states[i]["present"]) >= 3), None)
+        if third_at is not None and not any(_shows_group(beats[i], True) for i in idxs if i >= third_at):
+            rows.append({"scene": scene, "index": third_at, "beat_id": beats[third_at].get("beat_id"),
+                         "present": list(states[third_at]["present"])})
+    return rows
+
+
+def group_fill_findings(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Preprod rows for the coordinator hook: GROUP_SHOT_MISSING with the group fill the director pass can insert.
+    Empty with the flag off."""
+    return [{"code": "GROUP_SHOT_MISSING", "scene": r["scene"], "beat_id": r["beat_id"], "present": r["present"],
+             "why": "3+ people present and no wide / group shot after the third arrival",
+             "fill": {"class": "group", "after_beat_id": r["beat_id"]}} for r in group_gaps(bible, beats)]
+
+
+# ------------------------------------------------------------------------------------ size progression (gap_g2_v1)
+def _size_exception(b: Mapping[str, Any]) -> bool:
+    """The author's explicit motive for a size reversal: ``size_exception`` true or a non-empty reason text."""
+    v = b.get("size_exception")
+    return v is True or (isinstance(v, str) and bool(v.strip()))
+
+
+def size_progression(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
+                     states: Optional[Sequence[Mapping[str, Any]]] = None) -> List[Dict[str, Any]]:
+    """gap_g2_v1 (C08): ``SIZE_REVERSAL`` rows. Per scene + strand, over the person shots in order (inserts, unknown
+    framings, fills and cutaways are skipped), a run of ``REVERSAL_RUN`` (2) or more consecutive direction changes of one
+    rung or more (tight-wide-tight-wide) is an unmotivated size reversal, unless a beat of the run carries the author's
+    ``size_exception`` (true or a reason text) or is the scene's turn (``director_pass.scene_turn``). Equal sizes
+    (dialogue shot / reverse shot) are no step. One row per run. Empty with the flag off. Warn only."""
+    if not gap_g2_enabled(bible):
+        return []
+    keys = [st["scene"] for st in states] if states is not None else strand_keys(beats, bible)
+    by_scene: Dict[str, List[int]] = {}
+    for i, k in enumerate(keys):
+        by_scene.setdefault(k, []).append(i)
+    rows: List[Dict[str, Any]] = []
+    for scene, idxs in by_scene.items():
+        seq: List[tuple] = []   # (beat index, rung)
+        for i in idxs:
+            b = beats[i]
+            if b.get("cutaway_type") or (b.get("director_pass") or {}).get("inserted"):
+                continue
+            p = planned_step(b.get("framing"))
+            if p is not None:
+                seq.append((i, p))
+        # direction of each step between consecutive person shots; an equal size is no step and no direction
+        steps: List[tuple] = []   # (seq position the step lands on, direction)
+        for n in range(1, len(seq)):
+            d = seq[n][1] - seq[n - 1][1]
+            if abs(d) >= 1.0:
+                steps.append((n, 1 if d > 0 else -1))
+        flips = [k for k in range(1, len(steps)) if steps[k][1] != steps[k - 1][1]]   # step k reverses step k-1
+        run: List[int] = []
+        for k in flips + [None]:
+            if k is not None and (not run or k - run[-1] == 1):
+                run.append(k)
+                continue
+            if len(run) >= REVERSAL_RUN:
+                rows.append(_reversal_row(scene, seq, beats, steps, run))
+            run = [k] if k is not None else []
+    return [r for r in rows if r]
+
+
+def _reversal_row(scene: str, seq: List[tuple], beats: Sequence[Mapping[str, Any]], steps: List[tuple],
+                  run: List[int]) -> Optional[Dict[str, Any]]:
+    first = steps[run[0] - 1][0] - 1   # the shot the step before the first reversal starts from
+    span = [seq[n][0] for n in range(first, steps[run[-1]][0] + 1)]
+    if any(_size_exception(beats[i]) or (beats[i].get("director_pass") or {}).get("scene_turn") for i in span):
+        return None
+    return {"code": "SIZE_REVERSAL", "scene": scene, "beat_id": beats[span[0]].get("beat_id"),
+            "beats": [beats[i].get("beat_id") for i in span],
+            "sizes": [str(beats[i].get("framing") or "") for i in span],
+            "why": f"{len(run)} size reversals in a row ({len(span)} shots) with no motive; set size_exception on a "
+                   f"beat to keep it"}
+
+
+def size_progression_findings(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """Preprod rows for the coordinator hook (same rows as ``size_progression``)."""
+    return size_progression(bible, beats)
 
 
 def report(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:

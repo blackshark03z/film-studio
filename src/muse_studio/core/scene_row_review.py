@@ -25,6 +25,8 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from studio_face import scene_boundary as _sb
 
+from .blocking import STRAND_SEP, gap_g2_enabled
+
 FLAG = "scene_row_review_v1"
 VERDICT_FILE = "SCENE_REVIEW.json"
 SHEET_DIR = "SCENE_REVIEW"
@@ -44,9 +46,14 @@ def enabled(bible: Any) -> bool:
 
 
 # ---- scenes and pair facts -------------------------------------------------------------------------------------------
-def scene_key(shot: Mapping[str, Any]) -> str:
+def scene_key(shot: Mapping[str, Any], bible: Any = None) -> str:
+    """gap_g2_v1 (``bible`` given and the flag on): ``blocking.scene`` may name a strand (``SC@strand``); the row is the
+    scene ``SC``, because the cuts between the strands of an intercut are what its review judges."""
     blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
-    return str(blk.get("scene") or shot.get("scene_id") or shot.get("location") or shot.get("chapter_id") or "SCENE")
+    scene = str(blk.get("scene") or "")
+    if scene and gap_g2_enabled(bible):
+        scene = scene.split(STRAND_SEP)[0]
+    return str(scene or shot.get("scene_id") or shot.get("location") or shot.get("chapter_id") or "SCENE")
 
 
 def scene_rows(manifest: Mapping[str, Any], bible: Any = None) -> List[Tuple[str, List[Dict[str, Any]]]]:
@@ -65,7 +72,7 @@ def scene_rows(manifest: Mapping[str, Any], bible: Any = None) -> List[Tuple[str
     seen: Dict[str, int] = {}
     prev = None
     for s in shots:
-        key = scene_key(s)
+        key = scene_key(s, bible)
         if key != prev:
             seen[key] = seen.get(key, 0) + 1
             rows.append((key if seen[key] == 1 else f"{key}#{seen[key]}", []))

@@ -227,6 +227,14 @@ FILL_PRIORITY = ("time", "establish", "chain_step", "movement", "travel", "arriv
                  "prop_insert")
 
 
+def _fill_rank() -> Dict[str, float]:
+    """Rank of each fill class. ``group`` (gap_g2_v1 only) sits between arrival and bridge; the OFF tuple is unchanged
+    and no OFF path creates a ``group`` fill."""
+    rank: Dict[str, float] = {c: i for i, c in enumerate(FILL_PRIORITY)}
+    rank["group"] = rank["arrival"] + 0.5
+    return rank
+
+
 @dataclass
 class _Fill:
     cls: str
@@ -534,6 +542,12 @@ def setup_fill_enabled(bible: Dict[str, Any]) -> bool:
     return chain_fill_enabled(bible) and ((bible or {}).get("world_rules") or {}).get("setup_fill_v1") is True
 
 
+def gap_g2_enabled(bible: Optional[Dict[str, Any]]) -> bool:
+    """gap_g2_v1 (WP G2): strand-scoped blocking, a group fill for 3+ people, the size-reversal finding and the
+    dialogue lead_face rule. Only JSON true; off = none of its branches runs."""
+    return ((bible or {}).get("world_rules") or {}).get("gap_g2_v1") is True
+
+
 def presence_widen_enabled(bible: Dict[str, Any]) -> bool:
     """presence_widen_v1: a Medium Close-up single that hides a present partner the neighbouring cuts show is widened to
     a two-shot. Needs blocking_v1 (the presence comes from its scene state); only JSON true."""
@@ -821,6 +835,11 @@ def validate(beats: List[Dict[str, Any]], bible: Dict[str, Any],
     findings += _check_dialogue(beats, cast, cfg)
     if ((bible.get("world_rules") or {}).get("addressee_v1")) is True:   # only JSON true; off = nothing imported
         findings += _check_addressee(beats)
+    if gap_g2_enabled(bible):   # gap_g2_v1 (C08): an unmotivated run of size reversals inside one scene + strand
+        from . import blocking as _blocking
+        for row in _blocking.size_progression(bible, beats):
+            first = next((b for b in beats if b.get("beat_id") == row["beat_id"]), None)
+            findings.append(_finding("SIZE_REVERSAL", first, row["why"], beats=row["beats"], sizes=row["sizes"]))
     return findings
 
 
@@ -1092,14 +1111,14 @@ def run_director_pass(
     if cfg.adjust_framing:
         adjusted += _rebalance(source, cast, cfg, turns)
     if cfg.mark_lead_face:
-        adjusted += _mark_lead_face(source)
+        adjusted += _mark_lead_face(source, bible, cast)
 
     fills: List[_Fill] = []
     rejected: List[Dict[str, Any]] = []
     if cfg.fill_gaps:
         fills = _plan_fills(source, bible, cast, cfg, drafter, rejected)
     cap = max(1, int(len(source) * cfg.max_fill_ratio)) if cfg.max_fill_ratio > 0 else 0  # a tiny scene still gets its wide
-    rank = {c: i for i, c in enumerate(FILL_PRIORITY)}
+    rank = _fill_rank()
     # an approved shot (its id has a still or a take) has first claim on the cap, so a new fill never pushes it out
     new_fills = turns is not None or chain_fill_enabled(bible)   # scene_turn_v1 / chain_fill_v1; off = HEAD order
     frozen_ids = cfg.frozen_beat_ids if new_fills else frozenset()
@@ -1112,6 +1131,8 @@ def run_director_pass(
         _keep_climax_whole(source, kept, {v["index"] for v in turns.values()}, cfg, adjusted)
 
     out = _merge(source, kept, cfg)
+    if gap_g2_enabled(bible):
+        _inherit_strand(out)   # before anything reads the blocking of the merged beats
     if cfg.adjust_framing and presence_widen_enabled(bible):   # presence_widen_v1 (needs blocking_v1); --no-adjust keeps framing
         adjusted += _widen_hidden(out, bible, cfg, rejected, {v["beat_id"] for v in (turns or {}).values()})
     added = [{
@@ -1121,6 +1142,8 @@ def run_director_pass(
     } for f in sorted(kept, key=lambda f: out.index(f.beat))]
     if line_split_enabled(bible) or split_before:   # after the fills: a spoken part is never dropped by the fill cap
         out = _split_long_lines(out, source, bible, cast, cfg, split_before, added, rejected)
+        if gap_g2_enabled(bible):
+            _inherit_strand(out)
     if story_fields_enabled(bible):   # a1_fields_v1: every inserted shot carries its anchor's day and value shift
         from . import a1_fields as _a1
         _a1.inherit_fills(out)
@@ -1459,11 +1482,48 @@ def _rebalance(beats: List[Dict[str, Any]], cast: _Cast, cfg: DirectorPassConfig
     return rows
 
 
-def _mark_lead_face(beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Wides / inserts / backs without a line: identity rides on costume + continuity, not the face."""
+def _dialogue_off_face(b: Dict[str, Any], bible: Dict[str, Any], cast: "_Cast") -> Optional[str]:
+    """gap_g2_v1: why a dialogue beat cannot show its speaker's face (so the strict face gate must not demand it), or
+    None. Evidence only, never a guess: the speaker's own shoulder in an OTS, the speaker seen from behind, or a
+    side-on camera on the speaker. Close framings (ECU / CU / MCU) are about the face and never qualify."""
+    from . import framing_gate as _fg   # private helpers of a module this one does not own; lazy, flag-on only
+
+    if size_class(b.get("framing")) in ("ECU", "CU", "MCU"):
+        return None
+    present = [str(c) for c in b.get("characters_present") or []]
+    speaker = cast.resolve(_t(b.get("speaker"))) or (present[0] if len(present) == 1 else None)
+    if not speaker or speaker not in present:
+        return None
+    chars = [c for c in bible.get("characters") or [] if isinstance(c, dict)]
+    names = _fg._names(speaker, chars)
+    name_re = "(?:" + "|".join(re.escape(n) for n in names) + ")"
+    frame_text = " ".join(_t(b.get(k)) for k in ("framing", "camera_angle", "action_summary"))
+    if size_class(b.get("framing")) == "OTS" and re.search(
+            r"\bover (?:the )?" + name_re + r"'s (?:left |right )?shoulder\b", frame_text, re.I):
+        return "OTS over the speaker's own shoulder"
+    if any(_fg._lead_back(t, speaker, present, chars) for t in (_t(b.get("opening_state")), _t(b.get("action_summary")))):
+        return "speaker seen from behind"
+    camera = _t(b.get("camera_angle"))
+    if _fg._SIDE_ON_RE.search(camera) and not any(n in camera.lower() for n in _fg._other_names(b, speaker, chars)):
+        return "side-on camera on the speaker"
+    return None
+
+
+def _mark_lead_face(beats: List[Dict[str, Any]], bible: Optional[Dict[str, Any]] = None,
+                    cast: Optional["_Cast"] = None) -> List[Dict[str, Any]]:
+    """Wides / inserts / backs without a line: identity rides on costume + continuity, not the face. With gap_g2_v1 a
+    dialogue beat whose framing cannot show the speaker's face is marked too (``_dialogue_off_face``)."""
     rows = []
+    g2 = bible is not None and cast is not None and gap_g2_enabled(bible)
     for b in beats:
-        if "lead_face_required" in b or _is_dialogue(b):
+        if "lead_face_required" in b:
+            continue
+        if _is_dialogue(b):
+            why = _dialogue_off_face(b, bible, cast) if g2 else None
+            if why:
+                b["lead_face_required"] = False
+                rows.append({"beat_id": b.get("beat_id"), "field": "lead_face_required", "before": None,
+                             "after": False, "reason": f"dialogue, {why}: the speaker's face is not shown"})
             continue
         size = size_class(b.get("framing"))
         back = re.search(r"\b(?:from behind|back to (?:the )?camera|walks? away|over (?:his|her|their) shoulder)\b",
@@ -1765,8 +1825,11 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
                         **_listener_fill_args(b, i, listener, spk_id or None, spk, cast, blk_states))
                     same, prev_spk = 0, None
 
+    groups: List[Tuple[int, set]] = []
+    if blk_states and gap_g2_enabled(bible):   # gap_g2_v1 (S11): a group shot for 3+ people; a bridge it covers is skipped
+        groups = _plan_groups(beats, blk_states, bible, cast, add)
     if blk_states:
-        _plan_bridges(beats, runs, blk_states, bible, cast, add)
+        _plan_bridges(beats, runs, blk_states, bible, cast, add, groups)
     chain_props = _ledger(bible) if chain_fill_enabled(bible) else None   # None = off
     _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, chain_props, story_fields_enabled(bible))
     _plan_onlookers(beats, runs, bible, add)
@@ -1994,7 +2057,7 @@ def _single_subject(b: Dict[str, Any], cast: _Cast) -> Optional[str]:
     return present[0] if present else cast.resolve(_t(b.get("speaker")))
 
 
-def _plan_bridges(beats, runs, blk_states, bible, cast, add) -> None:
+def _plan_bridges(beats, runs, blk_states, bible, cast, add, groups=()) -> None:
     """blocking_v1 only: two consecutive dialogue singles of different speakers on opposite sides of the line, with
     no shot earlier in the run that shows both of them together (a wide shows everyone present; a two-shot / OTS
     its own cast), get one bridge two-shot at the cut between them - the geography the cut across the line needs.
@@ -2026,6 +2089,8 @@ def _plan_bridges(beats, runs, blk_states, bible, cast, add) -> None:
 
             if any(shows_both(j) for j in range(start, i + 1)):
                 continue   # this pair already has its geography; a later pair may not
+            if any(start < bi <= i + 1 and {ca, cb} <= who for bi, who in groups):
+                continue   # a planned group shot (gap_g2_v1) at or before the cut shows both
             left, right = (ca, cb) if sa == "left" else (cb, ca)
             # at the cut itself: after any arrival fill of the second speaker (same slot, arrival ranks first)
             add("bridge", i + 1, b,
@@ -2037,6 +2102,29 @@ def _plan_bridges(beats, runs, blk_states, bible, cast, add) -> None:
                 characters=[left, right], lead_face=False,
                 generability=("GREEN", "two people facing each other, nothing held"))
             break
+
+
+def _plan_groups(beats, blk_states, bible, cast, add) -> List[Tuple[int, set]]:
+    """gap_g2_v1 (S11): one Wide Group Shot after the beat that brings the third person of a scene + strand, when no
+    wide / 3-person shot follows it. The cast is capped (the video cast cap); the rest stay off frame. Returns
+    [(before_index, cast set)] so the bridge planner does not repeat the geography."""
+    from . import blocking as _blocking
+
+    planned: List[Tuple[int, set]] = []
+    for row in _blocking.group_gaps(bible, beats, blk_states):
+        t = row["index"]
+        anchor, st = beats[t], blk_states[t]
+        who = [c for c in st["present"]][:_blocking.GROUP_CAST_MAX]
+        sides = {c: (st["marks"].get(c) or {}).get("side") for c in who}
+        parts = [f"{cast.name(c)} {'on screen-' + sides[c] if sides[c] else 'in frame'}" for c in who]
+        add("group", t + 1, anchor,
+                f"{len(st['present'])} people are in the scene and no wide shot shows them together",
+                framing="Wide Group Shot",
+                action=(f"The group together in one frame: {', '.join(parts)}. All in frame, nobody speaking."),
+                characters=who, lead_face=False,
+                generability=("GREEN", "everyone in frame, none speaking, nothing held"))
+        planned.append((t + 1, set(who)))
+    return planned
 
 
 def _plan_onlookers(beats, runs, bible, add) -> None:
@@ -2089,13 +2177,24 @@ def _plan_prop_inserts(beats, bible, add) -> None:
                     characters=[], lead_face=False, generability=("GREEN", "object alone at rest"))
 
 
+def _inherit_strand(beats: List[Dict[str, Any]]) -> None:
+    """gap_g2_v1: an inserted shot stays on its anchor's authored ``strand`` (same place only), so it never opens or
+    pollutes another strand of the scene."""
+    authored = {str(b.get("beat_id")): b for b in beats if not (b.get("director_pass") or {}).get("inserted")}
+    for b in beats:
+        mark = b.get("director_pass") or {}
+        a = authored.get(str(mark.get("anchor_beat_id"))) if mark.get("inserted") else None
+        if a is not None and "strand" in a and b.get("location") == a.get("location"):
+            b["strand"] = a["strand"]
+
+
 def _merge(source: List[Dict[str, Any]], fills: List[_Fill], cfg: DirectorPassConfig) -> List[Dict[str, Any]]:
     by_index: Dict[int, List[_Fill]] = {}
     for f in fills:
         by_index.setdefault(f.before_index, []).append(f)
-    rank = {c: i for i, c in enumerate(FILL_PRIORITY)}
+    rank = _fill_rank()
     order_in_slot = {"travel": -1, "time": 0, "establish": 0, "movement": 1, "arrival": 2, "bridge": 2,
-                     "chain_step": 3,
+                     "group": 2, "chain_step": 3,
                      "listener": 4, "onlooker": 5, "prop_insert": 6}
     out: List[Dict[str, Any]] = []
     for i in range(len(source) + 1):
