@@ -91,6 +91,27 @@ Deterministic checks run first (free); lens agents add what a rule cannot see.
 
 ## Model-first preprod (`model_first_preprod_v1`, default OFF)
 
+### WP-MF2 pre-production fixes (`mf_pipeline_v2`, default OFF)
+
+Opt in separately with `world_rules.mf_pipeline_v2: true` (JSON true only). A re-finish carries the flag.
+Missing/false preserves the legacy output and fingerprint; enabling model-first alone does not enable MF2.
+
+- Review re-segments the SRT and checks the selected project segments (including their original full-list rows).
+  A stale segment spanning two speaker turns is HARD/S1 `SEGMENT_SPEAKER_MERGE`, never waivable. Condensed-out
+  segments do not block. Unreadable/malformed source inputs are HARD `SEGMENT_SOURCE_UNREADABLE`.
+  Auto stops BLOCKED without director rounds for these findings: restore the source if necessary, re-run
+  `preprod prepare`, condense if used, and the bible/chunk waves. A beat patch cannot split a source segment.
+- RED `__mf_` beats restage themselves, preserving their parent. `__dp_*` restaging stays as before.
+  `RED_SHOT_OPEN` includes the RED families and evidence. Bridge prop windows match their own exact id or a
+  range extending beyond the parent; the parent's single-beat/end-of-range entry does not match the bridge.
+  Compilation, causal state, take chaining and reference-pack selection share this matcher.
+- Auto fingerprints include the pre-production code SHA plus source/segment inputs, so a code or source-check
+  input change invalidates cached finish/review. A code change re-runs all lenses; no code-only shortcut exists.
+
+Offline verification and remaining runtime limits: [WP-MF2 status](../../../../docs/muse/WP_MF2_STATUS.md).
+
+### Model-first director loop
+
 Owner 2026-11-27: preprod ends with zero open findings and no hand edits; code only measures and hands every failure
 to the model. Turn it on with `world_rules.model_first_preprod_v1: true` in the bible answer (a re-finish keeps it).
 With the flag `finish` also writes the directing flags (blocking, presence, causal/character state, location graph,

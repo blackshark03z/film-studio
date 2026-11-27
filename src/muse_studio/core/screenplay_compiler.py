@@ -858,6 +858,7 @@ class ScreenplayCompiler:
         beat_id: Optional[str] = None,
         matched_out: Optional[List[str]] = None,
         location_id: Optional[str] = None,
+        match: Optional[Callable[[str, Optional[str], Optional[str]], Tuple[bool, bool]]] = None,
     ) -> Tuple[str, str]:
         if not props_ledger:
             return "", "default"
@@ -903,7 +904,7 @@ class ScreenplayCompiler:
             beat_matched = False
             ch_matched = False
             for win_key, val in (prop.get("state_tracking") or {}).items():
-                bm, cm = cls._match_window_key(str(win_key), chapter_id=chapter_id, beat_id=beat_id)
+                bm, cm = (match or cls._match_window_key)(str(win_key), chapter_id, beat_id)
                 if bm and not beat_matched:
                     beat_matched = True
                     beat_state_note = str(val)
@@ -1188,6 +1189,7 @@ class ScreenplayCompiler:
                 beat_id=prop_beat_id,
                 matched_out=cs_matched,
                 location_id=loc_id,
+                match=_causal.window_matcher(bible, cls._match_window_key),
             )
             if state_insert or source_action:
                 prop_tag = re.sub(r"[^a-z0-9]+", "_", stage["prop_id"].lower()).strip("_")

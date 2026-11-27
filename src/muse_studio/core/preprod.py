@@ -27,7 +27,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 try:
     from . import dialogue_budget
@@ -326,6 +326,36 @@ def segment_source(path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
     if path.suffix.lower() == ".srt":
         return segment_srt(path)
     return segment_text_script(path)
+
+
+def speaker_turn_merges(project_segments: List[Dict[str, Any]], fresh_segments: List[Dict[str, Any]]
+                        ) -> List[Dict[str, Any]]:
+    """WP-MF2: project segments that hold a speaker turn after their first word. `fresh_segments` = the source
+    segmented by the current `segment_srt`; each of its turn starts (`>>`, or a D7 overlap split `>>?`) must open a
+    segment of the project. A project segment that has the turn's cue and the turn's words after other words merged two
+    turns into one line (farmer25_s3 L0043: Bryce's "Well, well, look who finally" + Andre's "I'll take it."). Pre-D7
+    segments are stale: only a new `preprod prepare` (and its waves) splits them; no beat patch can."""
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    rows = [s for s in project_segments if s.get("kind", "text") == "text"]
+    for f in fresh_segments:
+        if f.get("kind", "text") != "text" or not (f.get("turn_start") or f.get("overlap_split")) or not f.get("cues"):
+            continue
+        words = str(f.get("text") or "").strip()
+        for seg in rows:
+            if not words or seg.get("id") in seen or f["cues"][0] not in (seg.get("cues") or []):
+                continue
+            text = str(seg.get("text") or "")
+            pos = text.find(words)
+            # The old segment can end partway through the new turn, or repeat its opening words.
+            timed = all(isinstance(v, (int, float)) for v in (seg.get("start_s"), seg.get("end_s"), f.get("start_s")))
+            merged = (pos > 0 and bool(text[:pos].strip())) or (
+                timed and seg["start_s"] < f["start_s"] < seg["end_s"])
+            if merged:
+                out.append({"segment_id": seg.get("id"), "text": text, "turn_text": words, "cue": f["cues"][0],
+                            "overlap": bool(f.get("overlap_split"))})
+                seen.add(seg.get("id"))
+    return out
 
 
 # -------------------------------------------------------------------------------------------------- chunker
@@ -1990,6 +2020,26 @@ def _source_beat_id(shot: Dict[str, Any]) -> str:
     return st.get("source_beat_id") or str(shot.get("beat_id") or "").split("__")[0]
 
 
+# WP-MF2 (world_rules.mf_pipeline_v2; default OFF, only JSON true): fixes of the model-first loop - a director-added
+# `__mf_` beat is restaged as itself, prop windows of its parent do not leak into it, the review fingerprint carries the
+# code version, and one beat / segment never holds two speakers' turns.
+MF2_KEY = _causal.MF2_KEY
+
+
+def mf2_enabled(bible: Optional[Mapping[str, Any]]) -> bool:
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get(MF2_KEY) is True
+
+
+def _restage_beat_id(shot: Dict[str, Any], by_id: Mapping[str, Any], mf2: bool) -> str:
+    """The beat a RED shot is restaged on. A director-added `__mf_` beat (bridge / split / merge) is a real beat of
+    beats.json: with MF2 on it is restaged as itself, never through its parent (whose design it does not share)."""
+    own = str(shot.get("beat_id") or "")
+    if mf2 and "__mf_" in own and "__dp_" not in own and own in by_id and not (shot.get("staging") or {}).get("source_beat_id"):
+        return own
+    return _source_beat_id(shot)
+
+
 def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: Dict[str, Dict[str, Any]],
                 bible: Dict[str, Any], cinematic_cutaways: bool, allow_tighten: bool = True,
                 frozen: Any = ()) -> List[Dict[str, Any]]:
@@ -2006,11 +2056,12 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
     ledger = {p["id"]: p for p in bible.get("props_ledger", [])}
     log: List[Dict[str, Any]] = []
     done: set = set()
+    mf2 = mf2_enabled(bible)
     for shot in manifest.get("shots", []):
         r = ratings.get(shot["shot_id"]) or {}
         if r.get("level") != "RED":
             continue
-        bid = _source_beat_id(shot)
+        bid = _restage_beat_id(shot, by_id, mf2)
         b = by_id.get(bid)
         if not b or bid in done or bid in frozen:
             continue

@@ -93,6 +93,41 @@ def effective_prop_beat_id(beat: Mapping[str, Any]) -> Optional[str]:
     return str(bid) if bid else None
 
 
+# WP-MF2 (world_rules.mf_pipeline_v2, default OFF; the same key as preprod.MF2_KEY)
+MF2_KEY = "mf_pipeline_v2"
+MF_BRIDGE_TAG = "__mf_bridge"
+_BEAT_KEY_RE = re.compile(r"^(?:beat|b)[_\-\s]*\d+", re.IGNORECASE)
+
+
+def window_matcher(bible: Mapping[str, Any], match_window: Callable[[str, Optional[str], Optional[str]], Tuple[bool, bool]]
+                   ) -> Callable[[str, Optional[str], Optional[str]], Tuple[bool, bool]]:
+    """`match_window`, unchanged unless MF2 is on. With MF2 a director-added bridge beat (``B005__mf_bridge1``, placed
+    AFTER B005) is a beat of its own: only its exact id, or a beat range that runs past its parent (``B003-B010``,
+    not ``B003-B005``), is its beat window. Its parent's single-beat window (``B005``: the END state of B005) never
+    matches it, so the bridge carries B005's state_out instead of re-reading B005's window first. Chapter windows
+    are unchanged."""
+    rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+    if not (isinstance(rules, Mapping) and rules.get(MF2_KEY) is True):
+        return match_window
+
+    def match(win_key: str, chapter_id: Optional[str], beat_id: Optional[str]) -> Tuple[bool, bool]:
+        bid = str(beat_id or "").strip()
+        if MF_BRIDGE_TAG not in bid:
+            return match_window(win_key, chapter_id, beat_id)
+        wk = str(win_key or "").strip()
+        if wk.upper() == bid.upper():
+            return True, False
+        _, ch_hit = match_window(wk, chapter_id, None)
+        if "__" in wk or not _BEAT_KEY_RE.match(wk):
+            return False, ch_hit
+        nums = [int(x) for x in re.findall(r"\d+", wk)]
+        parent = re.search(r"\d+", bid)
+        if parent and len(nums) >= 2 and nums[0] <= int(parent.group(0)) < nums[-1]:
+            return True, False
+        return False, ch_hit
+    return match
+
+
 def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
             match_window: Callable[[str, Optional[str], Optional[str]], Tuple[bool, bool]]) -> List[Dict[str, Any]]:
     """Per beat (same order as ``beats``): ``{"state_in", "state_out", "changed", "warnings"}``.
@@ -107,6 +142,7 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
          wet/hurt/held states).
     ``changed`` = ids whose known ``state_in`` differs from ``state_out``.
     """
+    match_window = window_matcher(bible, match_window)
     ledger = [p for p in (bible.get("props_ledger") or []) if isinstance(p, Mapping) and p.get("id")]
     cur: Dict[str, str] = {}
     reset_done: set = set()
