@@ -115,6 +115,19 @@ class ScreenplayCompiler:
                 h.update(chunk)
         return h.hexdigest()
 
+    # wording_lint_v1 (default OFF): phrases the video model renders as blood-like blotches (AP1 S518, S511-S514)
+    TEARS_WORDING = "eyes glistening with tears, skin clean and unmarked"
+    _BLOOD_LOOK_RE = re.compile(
+        r"\b(?:(?:red|blood[- ]?red|bloodshot)(?:[- ](?:rimmed|veined|streaked))?\s+eyes"
+        r"|eyes\s+(?:(?:are|were|turn(?:s|ed)?|go(?:es)?|went)\s+)?(?:red|bloodshot|blood[- ]?red)(?:[- ](?:rimmed|veined))?)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def lint_wording(cls, text: str) -> str:
+        """Rewrites "red eyes" style wording to the tears phrase (wording_lint_v1)."""
+        return cls._BLOOD_LOOK_RE.sub(cls.TEARS_WORDING, text or "")
+
     @classmethod
     def sanitize_hand_action(cls, text: str) -> str:
         out = text or ""
@@ -503,8 +516,13 @@ class ScreenplayCompiler:
     @classmethod
     def routed_cast_cap(cls, bible: Mapping[str, Any]) -> Optional[int]:
         """The most people the routed (provider, model) draws well in one frame, from the capability registry
-        (``ModelCapability.max_cast_in_frame``). None = the registry has no entry / no cap for the route (no trim)."""
+        (``ModelCapability.max_cast_in_frame``). ``world_rules.max_cast_in_frame`` (int >= 1) is an explicit cap and wins
+        (the registry has no Muse entry; 3 = ``ref_pack.GROUP_STILL_CHARACTERS``, the people a still has identity refs
+        for). None = no cap (no trim)."""
         rules = bible.get("world_rules") or {}
+        authored = rules.get("max_cast_in_frame")   # explicit cap for a route the registry has no entry for (Muse)
+        if isinstance(authored, int) and not isinstance(authored, bool) and authored >= 1:
+            return authored
         lookup = cls.capability_lookup
         if lookup is None:
             return None
@@ -1027,6 +1045,7 @@ class ScreenplayCompiler:
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
         silent_mouth_on = (bible.get("world_rules") or {}).get("silent_mouth_v1") is True   # default OFF
+        wording_on = (bible.get("world_rules") or {}).get("wording_lint_v1") is True   # default OFF
         cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
         edge_on = blk_states is not None and _blocking.edge_enabled(bible)   # presence_edge_v1 (default OFF)
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
@@ -1094,6 +1113,9 @@ class ScreenplayCompiler:
             pre_s, pre_text = cls.pre_action_plan(b, request_10s)
             action_raw = b.get("action_summary") or "Character maintains composed presence in the scene."
             action_safe = action_raw if source_action else cls.sanitize_hand_action(action_raw)
+            if wording_on and cls._BLOOD_LOOK_RE.search(action_safe):
+                action_safe = cls.lint_wording(action_safe)
+                causal_warnings.append(f"WORDING_REWRITTEN ({beat_id}): blood-like eye wording became '{cls.TEARS_WORDING}'")
             subtext_note = (b.get("subtext") or b.get("acting_note") or "").strip()
             foreground_elem = (b.get("foreground_element") or "").strip()
             shot_role = (b.get("shot_role") or "").strip() or (
@@ -1213,6 +1235,8 @@ class ScreenplayCompiler:
             # Xác định nhu cầu giải phẫu tay
             opening_state = b.get("opening_state")
             opening_state = " ".join(opening_state.split()) if isinstance(opening_state, str) else ""
+            if wording_on:
+                opening_state = cls.lint_wording(opening_state)
             cs = cs_states[idx - 1] if cs_states is not None else None
             kf_state_in = kf_context = ""
             if cs is not None:  # causal_state_v1: the still gets state_in only, the video prompt the change
