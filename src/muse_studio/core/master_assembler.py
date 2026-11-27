@@ -1054,6 +1054,19 @@ class MasterAssembler:
             return {"policy": "bgm_file", "source": "bgm_path"}
         return {"policy": "score", "source": "default"}
 
+    @staticmethod
+    def character_tag_allowed(shot: Dict[str, Any], char: Dict[str, Any],
+                              bible: Optional[Dict[str, Any]] = None) -> bool:
+        """craft_s2_v1: reserve a first-appearance super for a visible named human's face."""
+        if ((bible or {}).get("world_rules") or {}).get("craft_s2_v1") is not True:
+            return True
+        from studio_face.characters import is_cast
+        from studio_face.kf_drift import is_detail_shot, size_class
+        cid = shot.get("primary_character_id")
+        visible = (shot.get("blocking") or {}).get("in_frame", shot.get("characters_present") or [])
+        return (is_cast(char) and cid in visible and shot.get("lead_face_required") is not False
+                and size_class(shot.get("framing")) != "INSERT" and not is_detail_shot(shot))
+
     @classmethod
     def assemble_project(
         cls,
@@ -1297,6 +1310,7 @@ class MasterAssembler:
             if (
                 primary_cid and primary_cid not in tagged_characters and clip_dur >= 3.2
                 and (tag_t1 - tag_t0) >= 1.5 and char_map.get(primary_cid)
+                and cls.character_tag_allowed(s, char_map[primary_cid], story_bible)
             ):
                 c_info = char_map[primary_cid]
                 c_name = c_info.get("name", primary_cid)

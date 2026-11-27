@@ -72,7 +72,7 @@ def hold_reason(record: Optional[Mapping[str, Any]]) -> str:
         return why
     if drift.get("status") not in ("PASS", "FAIL"):
         return f"take-drift status {drift.get('status')!r} is not a verdict: run qc-audit again"
-    if drift.get("version") != take_drift.ANALYSIS_VERSION:
+    if drift.get("version") not in (take_drift.ANALYSIS_VERSION, take_drift.CRAFT_VERSION):
         return (f"judged by take-drift version {drift.get('version')!r}, current is {take_drift.ANALYSIS_VERSION}: "
                 "run qc-audit again")
     start, end = kept_span(record)

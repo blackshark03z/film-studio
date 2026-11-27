@@ -53,6 +53,7 @@ ORIGIN_MODEL = kf_drift.ORIGIN_MODEL
 ORIGIN_PIPELINE = kf_drift.ORIGIN_PIPELINE
 ORIGINS = {SIZE_CODE: ORIGIN_MODEL, LIGHT_CODE: ORIGIN_MODEL, TRIM_CODE: ORIGIN_PIPELINE}
 ANALYSIS_VERSION = "2026-11-27.6"   # the per-shot ``take_drift_gate`` value = part of the QC cache key: bump on any judging change
+CRAFT_VERSION = ANALYSIS_VERSION + ":craft_s2_v1"  # injected from the current bible, never persisted by the compiler
 
 STEP_S = 0.5               # sampling step
 FRAME_W, FRAME_H = 640, 360  # ORB runs on frames resized to this
@@ -243,6 +244,8 @@ def _size(shot: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], window:
         return {"status": "FAIL", "reasons": [SIZE_CODE], "origin": ORIGINS[SIZE_CODE], **row}, None
     if len(kept) < len(window_samples):
         return None, LOST_REASON
+    if shot.get("take_drift_gate") == CRAFT_VERSION and abs(med) >= 1.0:
+        return {"status": "PASS", "reasons": [], "warnings": [SIZE_CODE], **row}, None   # advisory: the verdict stays PASS
     return {"status": "PASS", "reasons": [], **row}, None
 
 
@@ -347,9 +350,10 @@ def pre_drift_cap_s(spans: Sequence[Mapping[str, Any]]) -> Optional[float]:
 
 def judge(shot: Mapping[str, Any], samples: Optional[Sequence[Mapping[str, Any]]], window: Optional[Tuple[float, float]],
           kf_stats: Optional[Mapping[str, float]]) -> Dict[str, Any]:
-    """The take-drift verdict of one clip: ``status`` PASS / FAIL / NOT_JUDGED, ``reasons`` (TAKE_* codes), ``items``,
+    """The take-drift verdict of one clip: ``status`` PASS / FAIL / NOT_JUDGED (craft_s2_v1 advisories ride in ``warnings``), ``reasons`` (TAKE_* codes), ``items``,
     ``origin`` per code and ``pipeline`` (our own misses, e.g. the trim that kept the drifted tail)."""
-    base = {"version": ANALYSIS_VERSION, "window": list(window) if window else None}
+    version = CRAFT_VERSION if shot.get("take_drift_gate") == CRAFT_VERSION else ANALYSIS_VERSION
+    base = {"version": version, "window": list(window) if window else None}
     if not samples:
         return {**base, "status": "NOT_JUDGED", "reasons": [], "items": {}, "origin": {}, "pipeline": [], "spans": []}
     items: Dict[str, Any] = {}
@@ -375,8 +379,11 @@ def judge(shot: Mapping[str, Any], samples: Optional[Sequence[Mapping[str, Any]]
         pipeline.append({"code": TRIM_CODE, "origin": ORIGINS[TRIM_CODE], "trim_in_s": round(head, 2),
                          "detail": "the trim dropped the head and kept a tail that no longer matches the plan"})
     status = "FAIL" if reasons else ("PASS" if items else "NOT_JUDGED")
+    warns = [f"{code}: WARN kept framing {abs(item['steps']):.1f} rungs {item['direction']} of plan"
+             for item in items.values() for code in item.get("warnings", [])]
     skipped = size_skip_reason(shot, samples, window)
     return {**base, "status": status, "reasons": reasons, "items": items, "spans": spans,
+            **({"warnings": warns} if warns else {}),
             **({"size_not_judged": skipped} if skipped and SIZE_CODE not in reasons else {}),
             "origin": {c: ORIGINS[c] for c in reasons}, "pipeline": pipeline}
 
@@ -419,8 +426,9 @@ def defect_text(result: Mapping[str, Any]) -> List[str]:
 
 
 def pipeline_text(result: Mapping[str, Any]) -> List[str]:
-    """Our own misses (``result["pipeline"]``) as warning lines: ``<CODE> origin=PIPELINE: ...``."""
-    return [f"{p['code']} origin={p['origin']}: trim_in {p['trim_in_s']}s - {p['detail']}" for p in result.get("pipeline") or []]
+    """Pipeline misses plus optional craft_s2_v1 framing advisories, all surfaced as QC warnings."""
+    return [f"{p['code']} origin={p['origin']}: trim_in {p['trim_in_s']}s - {p['detail']}"
+            for p in result.get("pipeline") or []] + list(result.get("warnings") or [])
 
 
 def generic_correction(code: str) -> str:

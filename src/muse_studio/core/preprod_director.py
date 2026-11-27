@@ -82,6 +82,7 @@ EXIT_PASS, EXIT_WAIT, EXIT_REJECTED, EXIT_ERROR, EXIT_WARN, EXIT_BLOCKED = 0, 2,
 BEAT_FIELDS = ("opening_state", "action_summary", "framing", "gaze", "gaze_target", "listener_anchor", "listener_side",
                "addressee", "characters_present", "prop_states", "camera_angle", "subtext", "foreground_element",
                "location", "blocking", "time_of_day", "scene_card_overlay")
+CRAFT_FIELDS = ("scene_turn", "performance", "emotion")  # craft_s2_v1 only: the fix for SCENE_TURN_COUNT and friends
 CAPTION_MAX = 64  # scene_card_overlay: one line the master burns in for <= 2.6 s; 64 chars read in it at 25 cps
 TEXT_FIELDS = ("dialogue", "narration", "sound_cues")
 CHAR_ATTRS = ("injury", "wet", "dirty", "wardrobe")
@@ -267,7 +268,18 @@ def _caption_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[
     return errs
 
 
-def _whitelist_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]]) -> List[str]:
+def _craft_on(bible: Optional[Mapping[str, Any]]) -> bool:
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get("craft_s2_v1") is True
+
+
+def patch_fields(bible: Optional[Mapping[str, Any]]) -> Tuple[str, ...]:
+    """The beat fields a patch may set for this film (``CRAFT_FIELDS`` join only with craft_s2_v1 on)."""
+    return BEAT_FIELDS + CRAFT_FIELDS if _craft_on(bible) else BEAT_FIELDS
+
+
+def _whitelist_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]],
+                     bible: Optional[Mapping[str, Any]] = None) -> List[str]:
     """A beat id present before and after keeps every field outside the whitelist."""
     old = {b["beat_id"]: b for b in before}
     errs: List[str] = []
@@ -275,7 +287,7 @@ def _whitelist_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mappin
         o = old.get(b["beat_id"])
         if o is None:
             continue
-        keys = (set(o) | set(b)) - set(BEAT_FIELDS) - set(_DERIVED)
+        keys = (set(o) | set(b)) - set(patch_fields(bible)) - set(_DERIVED)
         bad = sorted(k for k in keys if o.get(k) != b.get(k))
         if bad:
             errs.append(f"{b['beat_id']}: fields outside the whitelist changed: {bad}")
@@ -354,11 +366,15 @@ def _field_value(key: str, value: Any, bible: Mapping[str, Any]) -> Any:
         if not text or len(text) > CAPTION_MAX:
             raise PatchError(f"scene_card_overlay must be one line of at most {CAPTION_MAX} characters")
         return text
-    if key in BEAT_FIELDS:
+    if key == "scene_turn" and _craft_on(bible):
+        if not isinstance(value, bool):
+            raise PatchError("scene_turn must be true or false")
+        return value
+    if key in BEAT_FIELDS or (key in CRAFT_FIELDS and _craft_on(bible)):
         if not _nonempty(value):
             raise PatchError(f"{key} must be a non-empty string")
         return value.strip()
-    raise PatchError(f"field {key} is not allowed in a patch (allowed: {', '.join(BEAT_FIELDS)})")
+    raise PatchError(f"field {key} is not allowed in a patch (allowed: {', '.join(patch_fields(bible))})")
 
 
 def _contract(b: Dict[str, Any], bible: Mapping[str, Any]) -> None:
@@ -627,10 +643,14 @@ def _op_prop(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapp
     """``locations`` (bible location ids) and/or ``holder_tracking`` ({beat or chapter id: character id | "none"})
     of one props_ledger entry; prop_holder_v1 carries the holder into every shot."""
     pid, locs, holders = op.get("prop_id"), op.get("locations"), op.get("holder_tracking")
+    craft_s2 = (bible.get("world_rules") or {}).get("craft_s2_v1") is True
+    desc = op.get("description") if craft_s2 else None
     if pid not in _prop_ids(bible):
         raise PatchError(f"prop {pid!r} is not a props_ledger id")
-    if locs is None and holders is None:
+    if locs is None and holders is None and desc is None:
         raise PatchError("prop needs locations and/or holder_tracking")
+    if craft_s2 and "description" in op and (not _nonempty(desc) or not R._SIZE_WORDS.search(desc)):
+        raise PatchError("prop description must be non-empty text with physical size (e.g. palm-sized or 20 cm)")
     if locs is not None and (not isinstance(locs, list) or not locs
                              or not all(isinstance(x, str) and x in _loc_ids(bible) for x in locs)):
         raise PatchError("prop locations must be a non-empty list of bible location ids")
@@ -643,6 +663,8 @@ def _op_prop(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapp
             raise PatchError("prop holder_tracking must map beat / chapter ids to a character id or \"none\"")
     for p in bible["props_ledger"]:
         if p.get("id") == pid:
+            if desc is not None:
+                p["description"] = desc.strip()
             if locs is not None:
                 p["locations"] = list(dict.fromkeys(locs))
             if holders is not None:
@@ -751,7 +773,7 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
         b.pop("_before_present", None)
     if not errs:
         errs.extend(source_guard(beats, nbeats, segments))
-        errs.extend(_whitelist_guard(beats, nbeats))
+        errs.extend(_whitelist_guard(beats, nbeats, bible))
         errs.extend(_caption_guard(beats, nbeats, fact_source if fact_source is not None else segments))
     if errs:
         return bible, beats, rec, errs
@@ -972,8 +994,11 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
     if rejected:
         lines += ["", "## Your previous answer was REJECTED - fix these and answer again", ""]
         lines += [f"- {r}" for r in rejected]
-    lines += ["", _RULES.format(fields=", ".join(BEAT_FIELDS), caption_max=CAPTION_MAX, framings=", ".join(P.FRAMINGS),
+    lines += ["", _RULES.format(fields=", ".join(patch_fields(bible)), caption_max=CAPTION_MAX, framings=", ".join(P.FRAMINGS),
                                 answer=director_answer(project_dir, rnd), rnd=rnd)]
+    if (bible.get("world_rules") or {}).get("craft_s2_v1") is True:
+        lines += ["", "craft_s2_v1: prop ops may set `description`; include a physical size word or dimension "
+                  "(palm-sized, A4-sheet, 20 cm). Correct scale in the description, preserving the prop's identity."]
     path = director_task(project_dir, rnd)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

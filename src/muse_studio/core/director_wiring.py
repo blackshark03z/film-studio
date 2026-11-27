@@ -107,6 +107,8 @@ def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
         proj["addressee_v1"] = True
     if rules.get("scene_turn_v1") is True:   # the turn framing + reaction fill read no bible field, only the flag
         proj["scene_turn_v1"] = True
+    if rules.get("craft_s2_v1") is True:
+        proj["craft_s2_v1"] = True
     if rules.get("chain_fill_v1") is True:   # the chain fills read the beats and `props_ledger`, both hashed already
         proj["chain_fill_v1"] = True
     if rules.get("line_split_v1") is True:   # the long-line split
@@ -283,7 +285,7 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
     kept_fill = {str(b.get("beat_id")): b for b in previous
                  if (b.get("director_pass") or {}).get("inserted") and str(b.get("beat_id")) in frozen}
     rules = (bible or {}).get("world_rules") or {}
-    new_fill_flag = any(rules.get(k) is True for k in ("scene_turn_v1", "chain_fill_v1", "line_split_v1"))
+    new_fill_flag = any(rules.get(k) is True for k in ("scene_turn_v1", "chain_fill_v1", "line_split_v1", "craft_s2_v1"))
     # a split fill carries words: the approved one must still be the same part of the line, or words repeat / go missing
     reworded = [fid for b in report["beats"] if (fid := str(b.get("beat_id"))) in kept_fill
                 and any(kept_fill[fid].get(k) != b.get(k) for k in ("dialogue", "speaker", "on_camera_listener"))

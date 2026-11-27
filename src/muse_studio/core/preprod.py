@@ -410,7 +410,7 @@ def build_chunks(segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
 # ---------------------------------------------------------------------------------------------- task files
 
 
-def bible_schema(persona: bool = False) -> Dict[str, Any]:
+def bible_schema(persona: bool = False, craft_s2: bool = False) -> Dict[str, Any]:
     s = {"type": "string", "minLength": 1}
     schema = _bible_schema_base(s)
     if persona:   # persona_v1: three optional short-text fields per character
@@ -419,6 +419,8 @@ def bible_schema(persona: bool = False) -> Dict[str, Any]:
             "emotion_line": s,
             "reaction_rules": {"type": "array", "items": s},
         })
+    elif craft_s2:
+        schema["properties"]["characters"]["items"]["properties"]["emotion_line"] = s
     return schema
 
 
@@ -464,11 +466,17 @@ def _bible_schema_base(s: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def chunk_schema(addressee: bool = False) -> Dict[str, Any]:
+def chunk_schema(addressee: bool = False, craft_s2: bool = False) -> Dict[str, Any]:
     s = {"type": "string", "minLength": 1}
     schema = _chunk_schema_base(s)
     if addressee:   # addressee_v1: what the subject looks at (a CHAR id, a set object or LENS)
         schema["properties"]["beats"]["items"]["properties"]["gaze_target"] = s
+    if craft_s2:
+        schema["properties"]["beats"]["items"]["properties"].update({
+            "scene_turn": {"type": "boolean"},
+            "performance": {**s, "description": "One observable face/body action for this beat."},
+            "emotion": {**s, "description": "Exact primary-character emotion_line key."},
+        })
     return schema
 
 
@@ -612,14 +620,25 @@ _ADDRESSEE_RULES = """\
     looks at (a CHAR id, a set object, or LENS only for a deliberate look into the camera).
 """
 
+_CRAFT_S2_RULES = """\
+- `craft_s2_v1`: author `scene_turn: true` on exactly ONE beat per scene (false on the others).
+  It is the irreversible change in the scene, not merely its loudest line. A scene continuing across chunks
+  still has only one turn; use context and mark it only in the chunk containing that change.
+- Author one short observable `performance` per beat: a concrete face/body action, not an emotion adjective.
+- Author `emotion` as an exact key from the primary character's `emotion_line` (e.g. anger), never infer it
+  from words in the dialogue. Use the speaker, otherwise the first character present; omit on empty-set inserts.
+"""
+
 
 def _project_flags(project_dir: Path) -> Dict[str, bool]:
     """Task-text flags of an existing story_bible.json (a new project has none: off)."""
     try:
         old = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"persona": False, "addressee": False}
-    return {"persona": persona_mod.enabled(old), "addressee": addr_mod.enabled(old)}
+        return {"persona": False, "addressee": False, "craft_s2": False}
+    rules = old.get("world_rules") if isinstance(old, dict) else None
+    return {"persona": persona_mod.enabled(old), "addressee": addr_mod.enabled(old),
+            "craft_s2": isinstance(rules, dict) and rules.get("craft_s2_v1") is True}
 
 
 _SEED_CONTENT_KEYS = ("characters", "locations", "props_ledger", "must_show", "chapters", "treatment")
@@ -640,7 +659,8 @@ def _seed_world_rules(project_dir: Path) -> Optional[Dict[str, Any]]:
 
 
 def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
-                      title: str, answer_path: Path, schema_path: Path, persona: bool = False) -> Path:
+                      title: str, answer_path: Path, schema_path: Path, persona: bool = False,
+                      craft_s2: bool = False) -> Path:
     lines = [
         f"# Pre-production task: story bible for \"{title}\"",
         "",
@@ -648,7 +668,11 @@ def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List
         f"`{answer_path.as_posix()}` (UTF-8, nothing else in the file). It must match the JSON Schema",
         f"`{schema_path.as_posix()}`. Do not write any other file.",
         "",
-        _BIBLE_RULES + (_PERSONA_RULES if persona else ""),
+        _BIBLE_RULES + (_PERSONA_RULES if persona else "")
+        + ("\n- For each character author `emotion_line`: one `emotion: observable behaviour` entry per line.\n"
+           if craft_s2 and not persona else "")
+        + ("\n- `craft_s2_v1`: every prop description includes physical scale (e.g. palm-sized or 20 cm).\n"
+           if craft_s2 else ""),
         "Chapters",
         *[f"- {c['chapter_id']} [{_fmt_t(c['start_s'])}-{_fmt_t(c['end_s'])}] {c.get('title') or ''}" for c in chapters],
         "",
@@ -666,7 +690,7 @@ def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List
 
 def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[str, Any]],
                       ordered_ids: List[str], bible_answer: Path, answer_path: Path, schema_path: Path,
-                      addressee: bool = False) -> Path:
+                      addressee: bool = False, craft_s2: bool = False) -> Path:
     first = ordered_ids.index(chunk["segment_ids"][0])
     last = ordered_ids.index(chunk["segment_ids"][-1])
     before = [seg_by_id[i] for i in ordered_ids[max(0, first - 5):first]]
@@ -676,6 +700,8 @@ def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Di
         dlg_words=dialogue_budget.max_words(), dlg_words_2=dialogue_budget.max_words(sentences=2))
     if addressee:
         rules += _ADDRESSEE_RULES
+    if craft_s2:
+        rules += _CRAFT_S2_RULES
     lines = [
         f"# Pre-production task: beats for {chunk['chunk_id']} ({chunk['chapter_id']} \"{chunk['chapter_title']}\")",
         "",
@@ -714,8 +740,8 @@ def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], 
     flags = _project_flags(project_dir)
     schemas = pdir / "schemas"
     answers = pdir / "answers"
-    _write_json(schemas / "bible.schema.json", bible_schema(persona=flags["persona"]))
-    _write_json(schemas / "chunk.schema.json", chunk_schema(addressee=flags["addressee"]))
+    _write_json(schemas / "bible.schema.json", bible_schema(persona=flags["persona"], craft_s2=flags["craft_s2"]))
+    _write_json(schemas / "chunk.schema.json", chunk_schema(addressee=flags["addressee"], craft_s2=flags["craft_s2"]))
     _write_json(pdir / "segments.json", segments)
     answers.mkdir(parents=True, exist_ok=True)
     tasks = pdir / "tasks"
@@ -724,13 +750,14 @@ def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], 
             old.unlink()
     bible_answer = answers / "bible.json"
     bible_task = _write_bible_task(pdir, segments, chapters, title, bible_answer, schemas / "bible.schema.json",
-                                   persona=flags["persona"])
+                                   persona=flags["persona"], craft_s2=flags["craft_s2"])
     seg_by_id = {s["id"]: s for s in segments}
     ordered = [s["id"] for s in segments]
     for ch in chunks:
         ans = answers / f"{ch['chunk_id']}.json"
         ch["task"] = str(_write_chunk_task(pdir, ch, seg_by_id, ordered, bible_answer, ans,
-                                           schemas / "chunk.schema.json", addressee=flags["addressee"]))
+                                           schemas / "chunk.schema.json", addressee=flags["addressee"],
+                                           craft_s2=flags["craft_s2"]))
         ch["answer"] = str(ans)
     return chunks, bible_task
 
@@ -1218,7 +1245,7 @@ def validate_bible(ans: Any, chapters: List[Dict[str, Any]]) -> Tuple[List[str],
         gaze = str(c.get("axis_gaze") or "")
         if "screen-left" not in gaze and "screen-right" not in gaze:
             errors.append(f"bible: {cid} axis_gaze must name screen-left or screen-right")
-        if persona_mod.enabled(ans):
+        if persona_mod.enabled(ans) or (ans.get("world_rules") or {}).get("craft_s2_v1") is True:
             e, w = persona_mod.issues(c)
             errors.extend(e)
             warnings.extend(w)
@@ -1275,6 +1302,18 @@ def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[st
         if not isinstance(b, dict):
             errors.append(f"{tag}: not an object")
             continue
+        if (bible.get("world_rules") or {}).get("craft_s2_v1") is True:
+            if "scene_turn" in b and not isinstance(b["scene_turn"], bool):
+                errors.append(f"{tag}: scene_turn must be boolean")
+            for field in ("performance", "emotion"):
+                if field in b and not _nonempty_str(b[field]):
+                    errors.append(f"{tag}: {field} must be non-empty text")
+                elif field not in b and (field == "performance" or b.get("characters_present")):
+                    warnings.append(f"{tag}: CRAFT_S2_MISSING_{field.upper()}")
+            primary = b.get("speaker") or next(iter(b.get("characters_present") or []), None)
+            char = next((c for c in bible.get("characters", []) if c.get("id") == primary), {})
+            if _nonempty_str(b.get("emotion")) and not persona_mod.emotion_behaviour(char, "", b["emotion"]):
+                warnings.append(f"{tag}: EMOTION_UNKNOWN: {b['emotion']!r} is not an emotion_line key for {primary}")
         for k in ("action_summary", "opening_state", "scene_id"):
             if not _nonempty_str(b.get(k)):
                 errors.append(f"{tag}: missing {k}")
@@ -1362,6 +1401,8 @@ def _bible_answer(project_dir: Path, man: Dict[str, Any]) -> Tuple[Optional[Any]
     ans, err = _load_answer(resolve_preprod_path(project_dir, man["bible"]["answer"]))
     flags = _project_flags(project_dir)
     carried = {mod.FLAG: True for key, mod in (("persona", persona_mod), ("addressee", addr_mod)) if flags[key]}
+    if flags["craft_s2"]:
+        carried["craft_s2_v1"] = True
     if carried and isinstance(ans, dict) and isinstance(ans.get("world_rules"), dict):
         ans = {**ans, "world_rules": {**ans["world_rules"], **carried}}
     return ans, err
@@ -1428,6 +1469,7 @@ def _opposite(side: Optional[str]) -> Optional[str]:
 def build_story_bible(ans: Dict[str, Any], source_path: str) -> Dict[str, Any]:
     chars = []
     persona_on = persona_mod.enabled(ans)
+    craft_s2 = (ans.get("world_rules") or {}).get("craft_s2_v1") is True
     for c in ans["characters"]:
         side = _side(c.get("axis_gaze")) or "screen-right"
         chars.append({
@@ -1442,6 +1484,8 @@ def build_story_bible(ans: Dict[str, Any], source_path: str) -> Dict[str, Any]:
             "axis_gaze": f"looking {side}",
             "wardrobe_by_chapter": {k: v for k, v in (c.get("wardrobe_by_chapter") or {}).items() if _nonempty_str(v)},
             **(persona_mod.clean(c) if persona_on else {}),   # persona_v1 (default OFF): traits / emotion_line / reaction_rules
+            **({k: v for k, v in persona_mod.clean(c).items() if k == "emotion_line"}
+               if craft_s2 and not persona_on else {}),
         })
     locs = []
     for loc in ans["locations"]:
@@ -1653,7 +1697,12 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
         for k in ("camera_angle", "subtext", "transition_in"):
             if _nonempty_str(b.get(k)):
                 base[k] = b[k].strip()
-        if persona_mod.enabled(bible) and _nonempty_str(b.get("performance")):
+        if (bible.get("world_rules") or {}).get("craft_s2_v1") is True:
+            for field in ("scene_turn", "emotion"):
+                if field in b:
+                    base[field] = b[field]
+        if (persona_mod.enabled(bible) or (bible.get("world_rules") or {}).get("craft_s2_v1") is True) \
+                and _nonempty_str(b.get("performance")):
             base["performance"] = b["performance"].strip()
         if b.get("is_flashback"):
             base["is_flashback"] = True
@@ -1738,6 +1787,8 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
                 beat = dict(base)
                 beat["dialogue"] = line
                 if n > 0:
+                    if (bible.get("world_rules") or {}).get("craft_s2_v1") is True and "scene_turn" in beat:
+                        beat["scene_turn"] = False   # splitting a line must not multiply its authored turn
                     addr = char.get(base.get("addressee") or "", {}).get("name") or "the listener"
                     beat["action_summary"] = (
                         f"{char[speaker_id]['name']} keeps speaking to {addr}, holding the look, hands still.")

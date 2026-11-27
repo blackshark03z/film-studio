@@ -448,6 +448,15 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
     # a prop that left the story (thrown, pulled off, taken) must not reappear without a new tracked state
     out.extend(_prop_after_removal(beats, bible))
     out.extend(_prop_holder_findings(beats, bible))  # prop_holder_v1 (default OFF; empty when off)
+    if (bible.get("world_rules") or {}).get("craft_s2_v1") is True:
+        from .director_pass import scene_turn_findings
+        out.extend(_finding(f["code"], f["severity"], f["beat_id"], f["detail"])
+                   for f in scene_turn_findings(beats))
+        for prop in bible.get("props_ledger") or []:
+            if not _SIZE_WORDS.search(str(prop.get("description") or "")) and not any(
+                    f.get("class") == "PROP_NO_SIZE_WORD" and str(prop.get("id")) in str(f) for f in out):
+                out.append(_finding("PROP_NO_SIZE_WORD", "WARN", None,
+                                    f"{prop.get('id')}: author physical size in the prop description"))
 
     # must_show: each item needs one beat whose text covers at least half of its significant words
     for item in bible.get("must_show") or []:
