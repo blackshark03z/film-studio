@@ -494,6 +494,20 @@ def classify_row(
     return "first_pass", "default_first_pass"
 
 
+_SENSITIVE_STAGE_RE = re.compile(r"(?i)account|acc_|@|e-?mail|cookie|profile|token|lease")
+REDACTED_STAGE = "note_redacted"
+
+
+def _redact_stage(r: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Free-text stage names reach the report verbatim; replace any that name accounts or identities."""
+    stage = str(r.get("stage") or "")
+    if not _SENSITIVE_STAGE_RE.search(stage):
+        return r
+    out = dict(r)
+    out["stage"] = REDACTED_STAGE
+    return out
+
+
 def build_report(
     project: Path,
     *,
@@ -505,7 +519,7 @@ def build_report(
     """Compute the read-only NEXT-11 benchmark report dictionary for ``project``."""
     project = Path(project)
     raw_rows = bench_stages.load_rows(project, since, until)
-    rows = _filter_rows_strict_window(raw_rows, since, until)
+    rows = [_redact_stage(r) for r in _filter_rows_strict_window(raw_rows, since, until)]
     lock_path = find_master_lock(project, explicit=master_lock)
     accepted_s, lock_meta = read_accepted_screen_seconds(lock_path)
     ledger_idx = _load_ledger_rework_index(project)

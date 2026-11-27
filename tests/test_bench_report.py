@@ -396,3 +396,25 @@ def test_r1_high_e_parent_qc_spans_unioned_before_overlap(tmp_path: Path):
     assert rep["wall_s"]["first_pass"] == pytest.approx(10.0)
     assert rep["wall_s"]["rework_union"] == pytest.approx(3.0)
     assert rep["wall_s"]["total"] == pytest.approx(10.0)
+
+
+def test_r2_stage_names_naming_accounts_are_redacted(tmp_path: Path):
+    sentinel = "REVIEW_ACCOUNT_SENTINEL_X99"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    rows = [
+        {"schema": 1, "stage": "note_account_D_released", "start": "2026-11-27T10:00:00Z",
+         "end": "2026-11-27T10:01:00Z", "wall_s": 60.0},
+        {"schema": 1, "stage": f"lane_acc_{sentinel}", "start": "2026-11-27T10:01:00Z",
+         "end": "2026-11-27T10:02:00Z", "wall_s": 60.0},
+        {"schema": 1, "stage": "lane_producer", "start": "2026-11-27T10:02:00Z",
+         "end": "2026-11-27T10:03:00Z", "wall_s": 60.0},
+    ]
+    (proj / "timings.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    rep = bench_report.build_report(proj)
+    blob = json.dumps(rep) + bench_report.format_report_text(rep)
+    assert sentinel not in blob
+    assert "account" not in blob.lower()
+    assert "note_redacted" in blob
+    assert "lane_producer" in blob
