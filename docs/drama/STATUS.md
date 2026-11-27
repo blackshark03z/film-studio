@@ -1,4 +1,16 @@
-# 2026-11-27 late night (latest) — parallel WPs for every open gap of the craft study (coordinator local_422d2b37)
+# 2026-11-27 ~16:15Z (latest) — SCOPE FREEZE: s3 ships first (Owner decision)
+- Why: since 2026-11-26 no s3 still/video exists; every review spawned new WPs, director rounds and Codex
+  loops had no cap, 6 parallel sessions drained the usage window (s3 stopped once on the 5-h limit).
+- Done = farmer25_s3 3-5 min master delivered to the Owner. Nothing else counts until then.
+- Caps: s3 director at most 1 more round, then only HARD findings block (rest -> lessons ledger OPEN);
+  max 2 attempts per still/take before restage or ledger note; every Codex loop max 2 rounds, leftover High
+  reported as open (flags stay OFF, so merge is safe).
+- Paused at their next commit (branches kept, merge after s3): speed-t (NOW-6), scene-boundary (NEXT-9),
+  take-verdict (NEXT-10), post-craft (NEXT-13). No new WP until s3 ships (NEXT-12, last-frame verify, NEXT-11 wait).
+- Kept: s3-exec local_74a65fba; wp-mf2 local_1ccb9680 only for the items s3 hits (L0043 speaker split,
+  __mf_bridge shots + prop custody).
+
+# 2026-11-27 late night — parallel WPs for every open gap of the craft study (coordinator local_422d2b37)
 - main 4db19d82: source_guard fix (WP-MF) merged; s3 executor restarted in the main checkout = local_74a65fba
   (Owner chose it; previous executor archived). It is in director rounds (r04), nothing sent to stills/video yet.
 - Archived (all merged, worktrees clean): compiler-mediums, presence-edge, provider-boundary, kf-drift-gate,
