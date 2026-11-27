@@ -74,3 +74,24 @@ Flag: `world_rules.take_drift_gate_v1` (JSON `true` only, default OFF, flag-off 
   every true positive is beyond 3 rungs. `KF_FRONT_WIDE_DRIFT_STEPS = 2.5`, `kf_drift` VERSION `take_drift_gate/2`. Every other
   case keeps the 2-rung trip.
 - origin: MODEL (the generator drew a medium for a planned wide); the stage that passed it was the keyframe QC (no size check).
+
+## Group 14 - scene-row review before the master (`world_rules.scene_row_review_v1`, default OFF)
+
+Checklist C10 / C11 of `muse-director`: a take can pass alone and still jump across a cut (speaker changes screen side, the
+background changes, someone present is gone from a wide). Code: `muse_studio/core/scene_row_review.py`, CLI
+`python -m muse_studio.cli scene-review <P> build|check|record`, gate in `cli._assemble`.
+
+* `build`: per scene row (consecutive shots of one `blocking.scene`; a scene that returns is its own row `<scene>#2`) ONE
+  contact sheet `<P>/SCENE_REVIEW/<scene>.jpg` (<= 1280 px wide, middle frame of each KEPT take, shot id, framing, who is on
+  which side; more than 6 shots wrap into more rows) and `<P>/SCENE_REVIEW.json`: shots, sha256 of every kept clip, missing
+  clips and the machine pre-check of each adjacent pair (background / eyeline side / cast changes: a hint, never a verdict).
+* `record --scene K --verdict PASS|RESTAGE|CUT --evidence "<sheet + cell or clip + timecode>" --reviewer agent:<name>|human:<id>
+  [--self-review]`: the recorded verdict, bound to the clips that exist now. RESTAGE is fixed at stage 3 (marks, a wide or
+  two-shot for the move), not by assembling.
+* `check`: PASS / CUT settle a scene; RESTAGE, PENDING (no verdict), STALE (a kept clip or the row changed after the review)
+  and INVALID (unknown word, no evidence, no reviewer) hold it. Exit 1 while any scene is held.
+* Flag ON: `assemble` refuses with `SCENE_REVIEW_PENDING` (and writes the sheets + facts) until every scene is settled. Flag
+  OFF: `assemble` never touches this module (byte-identical).
+* Limits: the sheet shows one frame per take, so a jump inside a take or a motion/lip defect needs the clip itself; the pair
+  facts only know what the compiler recorded (`blocking` marks/plate), a shot without `blocking` gives `unknown`. The verdict
+  is written by the reviewer: the tool never decides PASS.

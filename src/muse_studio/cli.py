@@ -52,6 +52,7 @@ try:
     from .core.delivery_packager import DeliveryPackager
     from .core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
     from .core import send_halt
+    from .core import scene_row_review as _scene_review
     from .core import stage_timings
     from .core.headless_muse_client import (
         GenerationFailedException,
@@ -80,6 +81,7 @@ except ImportError:
     from core.delivery_packager import DeliveryPackager
     from core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
     from core import send_halt
+    from core import scene_row_review as _scene_review
     from core import stage_timings
     from core.headless_muse_client import (
         GenerationFailedException,
@@ -2016,6 +2018,31 @@ def cmd_assemble(args) -> int:
         return code
 
 
+def cmd_scene_review(args) -> int:
+    """S1 group 14: build the per-scene contact sheets + facts, check the recorded verdicts, record one verdict."""
+    pdir = Path(args.project_dir)
+    manifest, _bible = _load_manifest_and_bible(pdir)
+    if args.action == "build":
+        data = _scene_review.build(pdir, manifest)
+        print(json.dumps({"verdict_file": str(pdir / _scene_review.VERDICT_FILE),
+                          "scenes": {k: {"shots": len(v["shots"]), "sheet": v.get("sheet", ""),
+                                         "missing_clips": v["missing_clips"]} for k, v in data["scenes"].items()}},
+                         indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "check":
+        statuses = _scene_review.check(pdir, manifest)
+        print(json.dumps(statuses, indent=2, ensure_ascii=False))
+        return 1 if _scene_review.blocking(statuses) else 0
+    try:
+        rec = _scene_review.record(pdir, manifest, args.scene or "", args.verdict or "", args.evidence or "",
+                                   args.reviewer or "", self_review=bool(args.self_review))
+    except ValueError as exc:
+        print(json.dumps({"success": False, "error": "SCENE_REVIEW_INVALID", "message": str(exc)}, ensure_ascii=False))
+        return 2
+    print(json.dumps({"success": True, "scene": args.scene, "verdict": rec["verdict"]}, ensure_ascii=False))
+    return 0
+
+
 def _assemble(args) -> int:
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
@@ -2100,6 +2127,22 @@ def _assemble(args) -> int:
     if missing_shots:
         print(f"[!] --allow-missing: assembling {len(shot_ids) - len(missing_shots)}/{len(shot_ids)} shots; "
               f"missing: {', '.join(missing_shots)}", file=sys.stderr)
+
+    if _scene_review.enabled(bible):
+        # S1 group 14 (flag scene_row_review_v1): each scene row is reviewed as one row BEFORE the master (C10 / C11).
+        held = _scene_review.blocking(_scene_review.check(pdir, manifest, clip_map))
+        if held:
+            _scene_review.build(pdir, manifest, clips=clip_map)   # sheets + facts for the reviewer; verdicts are kept
+            print(json.dumps({
+                "success": False,
+                "error": "SCENE_REVIEW_PENDING",
+                "scenes": held,
+                "verdict_file": str(pdir / _scene_review.VERDICT_FILE),
+                "message": f"{len(held)} scene row(s) have no settled review ({', '.join(held)}). Look at "
+                           f"{pdir / _scene_review.SHEET_DIR}/<scene>.jpg, then record PASS / RESTAGE / CUT with "
+                           "`scene-review record`; RESTAGE is fixed at stage 3, not by assembling. Nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
 
     out_mp4 = Path(args.output) if args.output else (pdir / "MASTER_OUTPUT" / "final_master_1080p.mp4")
     res = MasterAssembler.assemble_project(
@@ -2522,6 +2565,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--allow-missing", action="store_true",
                        help="Assemble even if some manifest shots have no usable clip (default: fail and list them)")
     p_asm.set_defaults(func=cmd_assemble)
+
+    p_sr = sub.add_parser("scene-review", help="Per-scene contact sheets + recorded verdicts (S1 group 14, master gate)")
+    p_sr.add_argument("project_dir")
+    p_sr.add_argument("action", choices=["build", "check", "record"])
+    p_sr.add_argument("--scene", default=None, help="record: the scene key from SCENE_REVIEW.json")
+    p_sr.add_argument("--verdict", default=None, help="record: PASS | RESTAGE | CUT")
+    p_sr.add_argument("--evidence", default=None, help="record: sheet file + cell, or clip + timecode")
+    p_sr.add_argument("--reviewer", default=None, help="record: agent:<name> | human:<id> (one token)")
+    p_sr.add_argument("--self-review", action="store_true", help="record: the reviewer made the material (self_review=yes)")
+    p_sr.set_defaults(func=cmd_scene_review)
 
     p_del = sub.add_parser("deliver")
     p_del.add_argument("project_dir")
