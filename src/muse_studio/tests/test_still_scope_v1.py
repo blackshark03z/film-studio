@@ -226,3 +226,53 @@ def test_owner_name_does_not_name_the_prop_but_head_noun_does():
     s022b = dict(s023, opening_state="Andre's old faded pickup at the screen-left edge of the lot")
     assert not still_scope.prop_in_scope(bible, s023, prop)
     assert still_scope.prop_in_scope(bible, s022b, prop)
+
+
+def test_nobody_holder_falls_through_to_the_state(tmp_path):
+    # Codex review r1 P1: holder "none" is truthy; a prop lying in frame lost its state and sheet
+    project, bible, manifest = fixture(tmp_path)
+    bible["world_rules"].update(still_scope_v1=True, prop_holder_v1=True)
+    shot = manifest["shots"][1]
+    manifest["shots"] = [shot]
+    shot["state_in"].update(PROP_PHONE="lying on the bench beside Andre, fully visible",
+                            **{"PROP_PHONE.holder": "none"})
+    text = cs.keyframe_state_text({"state_in": shot["state_in"], "present": shot["characters_present"]},
+                                  list(shot["state_in"]), bible)
+    shot["kf_context"] = cs.keyframe_context(text, "They talk.", "", False)[0]
+    item = plan(project, bible, manifest)[0]
+    assert "black phone: lying on the bench beside Andre, fully visible" in item.prompt
+    assert "PROP_PHONE__sheet.png" in [p.name for p in item.reference_images]
+    shot["state_in"]["PROP_PHONE"] = "left behind at home"
+    assert not still_scope.prop_in_scope(bible, shot, bible["props_ledger"][1])
+
+
+def test_off_set_word_with_in_frame_cue_is_kept(tmp_path):
+    # Codex review r1 P1: "parked" alone dropped a truck that the state places in frame
+    _, bible, manifest = fixture(tmp_path)
+    shot = manifest["shots"][0]
+    shot.pop("kf_context")
+    truck = bible["props_ledger"][0]
+    for state in ("parked beside Andre at screen-left, fully visible", "parked beside Andre",
+                  "parked in the background", "driving away, visible through the window"):
+        shot["state_in"]["PROP_TRUCK"] = state
+        assert still_scope.prop_in_scope(bible, shot, truck), state
+    for state in ("parked outside the gym", "parked beside Bryce", "Andre driving; leaving the yard"):
+        shot["state_in"]["PROP_TRUCK"] = state
+        assert not still_scope.prop_in_scope(bible, shot, truck), state
+
+
+def test_name_shared_with_location_is_still_a_person():
+    # Codex review r1 P2: "Holden" (Jaylen Holden) also names "Holden Combat Academy"
+    bible = {"characters": [{"id": "CHAR_J", "name": "Jaylen Holden"}, {"id": "CHAR_A", "name": "Andre Quinn"}],
+             "locations": [{"name": "Holden Combat Academy"}, {"name": "Quinn barn"}]}
+    assert still_scope.layout("Layout: Holden waits screen-right; a shed.", bible) == "Layout: a shed."
+    assert still_scope.layout("Layout: Holden Combat Academy sign; the academy doors; Quinn barn roof.", bible) == (
+        "Layout: Holden Combat Academy sign; the academy doors; Quinn barn roof.")
+    assert still_scope.layout("Layout: the Quinn barn door; Andre Quinn waits.", bible) == "Layout: the Quinn barn door."
+
+
+def test_layout_without_final_period_keeps_last_character():
+    # Codex review r1 minor: the slice always dropped the last character
+    bible = {"characters": [{"id": "CHAR_A", "name": "Andre Quinn"}], "locations": []}
+    assert still_scope.layout("Layout: a shed; Andre", bible) == "Layout: a shed."
+    assert still_scope.layout("Layout: a shed; a barn", bible) == "Layout: a shed; a barn."
