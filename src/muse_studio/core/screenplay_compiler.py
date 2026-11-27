@@ -1842,6 +1842,7 @@ class ScreenplayCompiler:
                 shots[-1]["transition_out"] = transition_out_raw
             if scene_boundary_on:   # scene_boundary_v1: what the shared scene boundary reads from the beat (default OFF)
                 shots[-1]["scene_transition_in"] = str(b.get("transition_in") or "cut")
+                shots[-1]["scene_card_overlay_authored"] = authored_scene_card or None
                 _b_cont = b.get("continuity") if isinstance(b.get("continuity"), dict) else {}
                 if _b_cont.get("time_jump"):
                     shots[-1]["time_jump"] = True

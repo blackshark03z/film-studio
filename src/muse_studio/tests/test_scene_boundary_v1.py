@@ -303,10 +303,12 @@ def test_compiler_carries_the_boundary_facts_onto_the_shot_only_when_the_flag_is
     assert on["B1"]["scene_id"] == "SC01" and "time_jump" not in on["B1"]
     assert on["B2"]["time_jump"] is True
     assert on["B3"]["director_pass"] == {"inserted": True, "class": "time"}
-    for k in ("scene_id", "time_jump", "director_pass", "scene_transition_in"):
+    assert all(s["scene_card_overlay_authored"] is None for s in on.values())
+    boundary_fields = ("scene_id", "time_jump", "director_pass", "scene_transition_in", "scene_card_overlay_authored")
+    for k in boundary_fields:
         assert all(k not in s for s in off.values()), k
     # everything else is identical
-    strip = lambda s: {k: v for k, v in s.items() if k not in ("scene_id", "time_jump", "director_pass", "scene_transition_in")}
+    strip = lambda s: {k: v for k, v in s.items() if k not in boundary_fields}
     assert [strip(s) for s in on.values()] == [strip(s) for s in off.values()]
 
 
@@ -427,3 +429,79 @@ def test_chapter_title_flashback_splits_at_the_same_beat_before_and_after_compil
              _beat(3, scene="S", chapter_title="FLASHBACK")]
     assert sb.runs(beats) == sb.runs(_compile(_bible(), beats)) == [(0, 1), (1, 3)]
     assert _scene_ids_of(DP.run_director_pass(beats, _bible())) == ["S", "S~2", "S~2"]
+
+
+def test_chain_step_before_time_jump_anchor_stays_in_its_scene_in_all_consumers():
+    bible = _bible(blocking_v1=True, take_chaining_v1=True)
+    beats = [_beat(1, scene="S"),
+             _beat(2, "Anna had dropped the book.", scene="S", continuity={"time_jump": True})]
+    cfg = DP.DirectorPassConfig(adjust_framing=False, max_fill_ratio=1)
+    out = DP.run_director_pass(beats, bible, cfg)["beats"]
+    anchor = next(i for i, b in enumerate(out) if b["beat_id"] == "B2")
+    assert out[anchor - 1]["director_pass"]["class"] == "chain_step"
+    expected = [b["scene_id"] for b in out]
+    assert expected[anchor - 1] == expected[anchor] == "S~2"
+    assert B.scene_keys(out, bible) == expected
+    resolved = B.resolve(bible, out)
+    assert resolved[anchor - 1]["marks"] == resolved[anchor]["marks"]
+    shots = _compile(bible, out)
+    assert sb.scene_ids(shots) == expected
+    assert [key for key, _ in SR.scene_rows({"shots": shots}, bible)] == ["S", "S~2"]
+    plan = tc.chain_plan(shots, tc.continuity_states(bible, out, shots))
+    assert plan[shots[anchor]["shot_id"]]["reason"] != "scene break"
+    assert plan[shots[anchor]["shot_id"]]["prev_shot_id"] == shots[anchor - 1]["shot_id"]
+
+
+def test_auto_location_cards_keep_intercuts_together_but_authored_cards_split():
+    bible = _bible(blocking_v1=True)
+    beats = [_beat(1, scene="S"), _beat(2, scene="S", loc="LOC_HALL", transition_in="intercut"),
+             _beat(3, scene="S", transition_in="intercut")]
+    assert B.scene_keys(beats, bible) == ["S"] * 3
+    shots = _compile(bible, beats)
+    assert [s["scene_card_overlay"] for s in shots] == ["OFFICE", "HALLWAY", "OFFICE"]
+    assert sb.scene_ids(shots) == ["S"] * 3
+    manifest = {"shots": shots}
+    assert [(key, len(row)) for key, row in SR.scene_rows(manifest, bible)] == [("S", 3)]
+    assert SR.cut_shot_ids(manifest, {"S": {"status": "CUT"}}, bible) == [s["shot_id"] for s in shots]
+    # Even a card with the same text as the auto location card remains an authored hard break.
+    beats[1]["scene_card_overlay"] = "HALLWAY"
+    shots = _compile(bible, beats)
+    assert sb.scene_ids(shots) == sb.scene_ids(beats) == ["S", "S~2", "S~2"]
+    by_beat = {b["beat_id"]: b for b in beats}
+    assert sb.scene_ids(shots, lambda s: by_beat[s["beat_id"]]) == ["S", "S~2", "S~2"]
+
+
+@pytest.mark.parametrize("directed", [False, True])
+def test_numeric_suffix_authored_scene_does_not_inherit_another_scenes_blocking(directed):
+    bible = _bible(blocking_v1=True)
+    bible["scene_blocking"] = {"S": {"present": ["CHAR_ANNA", "CHAR_IVAN"],
+                                      "marks": {"CHAR_ANNA": {"side": "left", "depth": "back"}}}}
+    beats = [_beat(1, scene="S"), _beat(2, scene="S~2"),
+             _beat(3, scene="S~2", continuity={"time_jump": True}),
+             _beat(4, scene="S", continuity={"time_jump": True})]
+    if directed:
+        beats = DP.run_director_pass(beats, bible, DP.DirectorPassConfig(fill_gaps=False))["beats"]
+    resolved = B.resolve(bible, beats)
+    assert set(resolved[0]["present"]) == set(resolved[3]["present"]) == {"CHAR_ANNA", "CHAR_IVAN"}
+    for state in resolved[1:3]:
+        assert state["present"] == ["CHAR_ANNA"]
+        assert state["marks"] == {"CHAR_ANNA": {"side": "right", "depth": "front"}}
+    assert resolved[0]["marks"]["CHAR_ANNA"] == resolved[3]["marks"]["CHAR_ANNA"] == {
+        "side": "left", "depth": "back"}
+
+
+def test_cutaway_without_authored_id_keeps_the_reused_scenes_blocking():
+    bible = _bible(blocking_v1=True)
+    bible["scene_blocking"] = {"S": {"present": ["CHAR_ANNA", "CHAR_IVAN"],
+                                      "marks": {"CHAR_ANNA": {"side": "left", "depth": "back"}}}}
+    beats = [_beat(1, scene="S"), _beat(2, scene="X", continuity={"time_jump": True}),
+             _beat(3, scene="S", continuity={"time_jump": True})]
+    beats = DP.run_director_pass(beats, bible, DP.DirectorPassConfig(fill_gaps=False))["beats"]
+    reused = beats[2]["scene_id"]
+    assert reused != "S" and beats[2]["authored_scene_id"] == "S"
+    cutaway = {k: v for k, v in beats[2].items() if k not in ("authored_scene_id", "continuity")}
+    cutaway["beat_id"] = "B099"   # a staging insert at the end of the scene carries only the stamped id
+    resolved = B.resolve(bible, beats + [cutaway])
+    for state in resolved[2:]:
+        assert set(state["present"]) == {"CHAR_ANNA", "CHAR_IVAN"}
+        assert state["marks"]["CHAR_ANNA"] == {"side": "left", "depth": "back"}

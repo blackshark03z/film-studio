@@ -10,10 +10,10 @@ anything here except for the shared time-cue pattern (``TIME_CUE`` is the direct
 The rule, for item ``i`` against item ``i - 1`` (beats or shots, in story order):
 
 1. The first item starts a scene. Two items of one ``beat_id`` (several shots of a beat) are one scene.
-   A stamped opening wide and its anchor also stay together: the wide already opened that scene.
+   A stamped opening time / establish / chain-step fill and its anchor also stay together.
 2. A hard break always starts a scene, even inside one authored ``scene_id``: the item opens a new time (a time cue at
    the start of its ``action_summary``, our own time-wide fill, or ``continuity.time_jump``), the flashback flag flips,
-   a non-empty ``scene_card_overlay`` differs from the previous item's, or ``transition_in`` is a real transition (not
+   a non-empty authored ``scene_card_overlay`` differs from the previous item's, or ``transition_in`` is a real transition (not
    a cut and not an intercut / parallel / cross-cut).
 3. Otherwise an authored ``scene_id`` decides: equal ids are one scene (an intercut location change stays inside it),
    different ids (or one authored and one not) are two.
@@ -110,6 +110,11 @@ def _time_jump(item: Mapping[str, Any], beat: Mapping[str, Any]) -> bool:
     return bool(cont.get("time_jump") or item.get("time_jump"))
 
 
+def _overlay(item: Mapping[str, Any], beat: Mapping[str, Any]) -> str:
+    # Compiled location labels are display-only; only an authored card opens a scene.
+    return _t(item.get("scene_card_overlay_authored", item.get("scene_card_overlay") or beat.get("scene_card_overlay")))
+
+
 def opens_scene(items: Sequence[Mapping[str, Any]], i: int, beat_of: BeatOf = None) -> bool:
     """True when ``items[i]`` starts a new scene (see the module docstring)."""
     if i <= 0:
@@ -120,17 +125,17 @@ def opens_scene(items: Sequence[Mapping[str, Any]], i: int, beat_of: BeatOf = No
     if cid and cid == pid:
         return False   # several shots of one beat
     dp = prev.get("director_pass")
-    if (isinstance(dp, Mapping) and dp.get("inserted") and dp.get("class") in ("time", "establish")
+    if (isinstance(dp, Mapping) and dp.get("inserted") and dp.get("class") in ("time", "establish", "chain_step")
             and cid and cid == _t(dp.get("anchor_beat_id"))
             and _authored(cur, cb) == _authored(prev, pb) and _loc(cur) == _loc(prev)):
-        return False   # the stamped opening wide already opened its anchor's scene
+        return False   # the stamped opening fill already opened its anchor's scene
     # --- hard breaks
     if opens_time(items, i) or _time_jump(cur, cb):
         return True
     if _flashback(cur) != _flashback(prev):
         return True
-    overlay = _t(cur.get("scene_card_overlay") or cb.get("scene_card_overlay"))
-    if overlay and overlay != _t(prev.get("scene_card_overlay") or pb.get("scene_card_overlay")):
+    overlay = _overlay(cur, cb)
+    if overlay and overlay != _overlay(prev, pb):
         return True
     tr = _transition(cur, cb)
     if tr not in ("", "cut") and not _INTERCUT.search(tr):
