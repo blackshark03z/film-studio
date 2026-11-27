@@ -67,26 +67,28 @@ def category(r):
         return (3, "runtime_build")
     if s == "agent_fix":
         return (3, "agent_fix_logged")
-    return None
+    return (10, "other_timed")
 
 
 def attribute(rows, since=None, until=None):
     iv = []
     for r in rows:
         c = category(r)
-        if not c:
-            continue
         a, b = ts(r["start"]), ts(r["end"])
         if b > a:
             iv.append((a, b, c))
-    t0 = since or min(a for a, _, _ in iv)
-    t1 = until or max(b for _, b, _ in iv)
+    if not iv and (since is None or until is None):
+        raise ValueError("no positive-duration timed rows; supply since and until")
+    t0 = since if since is not None else min(a for a, _, _ in iv)
+    t1 = until if until is not None else max(b for _, b, _ in iv)
+    if t1 <= t0:
+        raise ValueError("until must be later than since")
     pts = sorted({t0, t1, *[a for a, _, _ in iv if t0 < a < t1], *[b for _, b, _ in iv if t0 < b < t1]})
     out = Counter()
     gaps = []
     for x, y in zip(pts, pts[1:]):
         mid = (x + y) / 2
-        live = [c for a, b, c in iv if a <= mid < b]
+        live = [c for a, b, c in iv if c is not None and a <= mid < b]
         name = min(live)[1] if live else "between_rounds"
         out[name] += y - x
         if name == "between_rounds":

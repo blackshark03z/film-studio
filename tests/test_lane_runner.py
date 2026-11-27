@@ -2155,29 +2155,37 @@ def test_a_drain_intake_that_exits_non_zero_is_not_done_even_with_a_done_ui(tmp_
     assert "job-w1" in out["qc_drain_issues"] and out["qc_deferred"] == []
 
 
+def make_speed_plan(tmp, waves, **kw):
+    return make_plan(tmp, waves, world_rules={"speed_t_v1": True}, **kw)
+
+
+def speed_runner(*args, **kw):
+    return LR.default_runner(*args, speed_t_v1=True, **kw)
+
+
 # ---- speed-t: producer_timeout_s (hung producer) and qc_full_audit (end-of-run audit), both off by default -----------
 def test_speed_t_default_runner_kills_a_command_that_outlives_timeout_s(tmp_path):
     import sys
     import time
     err = tmp_path / "hang.err"
     t0 = time.time()
-    rc, out = LR.default_runner([sys.executable, "-c", "import time; time.sleep(60)"], None, dict(os.environ), None,
+    rc, out = speed_runner([sys.executable, "-c", "import time; time.sleep(60)"], None, {"SystemRoot": os.environ.get("SystemRoot", "")}, None,
                                 err, timeout_s=1)
     assert rc == LR.EXIT_PRODUCER_TIMEOUT and out == "" and time.time() - t0 < 30
     assert "producer_timeout_s" in err.read_text(encoding="utf-8")
     # a command that finishes in time is untouched
-    assert LR.default_runner([sys.executable, "-c", "print('x')"], None, dict(os.environ), None, None,
+    assert speed_runner([sys.executable, "-c", "print('x')"], None, {"SystemRoot": os.environ.get("SystemRoot", "")}, None, None,
                              timeout_s=30) == (0, "x\n" if os.linesep == "\n" else "x\r\n")
 
 
 def test_speed_t_new_plan_keys_default_off_and_are_validated(tmp_path):
-    p = make_plan(tmp_path, [wave("w1")])
+    p = make_speed_plan(tmp_path, [wave("w1")])
     assert p["producer_timeout_s"] == 0.0 and p["qc_full_audit"] is True
-    assert make_plan(tmp_path, [wave("w1")], producer_timeout_s=900)["producer_timeout_s"] == 900.0
+    assert make_speed_plan(tmp_path, [wave("w1")], producer_timeout_s=900)["producer_timeout_s"] == 900.0
     for bad in ({"producer_timeout_s": -1}, {"producer_timeout_s": True}, {"producer_timeout_s": "9"},
                 {"qc_full_audit": "no"}):
         with pytest.raises(LR.PlanError):
-            make_plan(tmp_path, [wave("w1")], **bad)
+            make_speed_plan(tmp_path, [wave("w1")], **bad)
 
 
 class _TimeoutAwareFake(Fake):
@@ -2194,21 +2202,21 @@ class _TimeoutAwareFake(Fake):
 
 def test_speed_t_producer_timeout_is_passed_to_the_producer_only_when_set(tmp_path):
     fake = _TimeoutAwareFake()
-    run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
     assert fake.timeouts and all(t is None for _, t in fake.timeouts)            # flag off: nobody gets a timeout
     fake = _TimeoutAwareFake()
-    run(make_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900), fake)
+    run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900), fake)
     assert [(m, t) for m, t in fake.timeouts if t is not None] == [("muse_studio.pool_runner", 900.0)]
     # a runner without a timeout_s parameter (the plain Fake) still works with the flag on: no kwarg is passed
     fake = Fake()
-    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900), fake)
+    out = run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900), fake)
     assert out["counts"]["DONE"] == 1
 
 
 def test_speed_t_timed_out_producer_goes_through_intake_with_its_exit_code(tmp_path):
     fake = Fake()
     fake.producer_rc = lambda acct, wave: LR.EXIT_PRODUCER_TIMEOUT
-    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), max_wave_attempts=1, producer_timeout_s=900), fake)
+    out = run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A",), max_wave_attempts=1, producer_timeout_s=900), fake)
     intake = fake.of("intake")
     assert intake and fake._opt(intake[0]["argv"], "--lane-exit-code") == str(LR.EXIT_PRODUCER_TIMEOUT)
     assert out["counts"]["DONE"] == 0   # a timed-out producer is a failed attempt, never a silent success
@@ -2220,10 +2228,10 @@ def _qc_audit_calls(fake):
 
 def test_speed_t_qc_full_audit_flag_skips_only_the_end_of_run_audit(tmp_path):
     fake = Fake()
-    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), qc_scope="wave"), fake)
+    out = run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A",), qc_scope="wave"), fake)
     assert len(_qc_audit_calls(fake)) == 1 and out["qc_full"]["status"] == "OK"        # default: today's audit
     fake = Fake()
-    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), qc_scope="wave", qc_full_audit=False), fake)
+    out = run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A",), qc_scope="wave", qc_full_audit=False), fake)
     assert _qc_audit_calls(fake) == [] and out["qc_full"] == {"status": LR.SKIPPED_PLAN}
     assert out["counts"]["DONE"] == 1
 
@@ -2231,7 +2239,7 @@ def test_speed_t_qc_full_audit_flag_skips_only_the_end_of_run_audit(tmp_path):
 def test_speed_t_run_plan_does_not_call_a_plan_skipped_full_audit_owed(tmp_path):
     raw = {"film_root": str(tmp_path / "film"), "muse_film": str(tmp_path / "muse"), "muse_tag": "tag", "python": "py",
            "logs_dir": str(tmp_path / "logs"), "accounts": ["A"], "waves": [wave("w1")], "qc_scope": "wave",
-           "qc_full_audit": False, "backoff_s": 1, "max_wait_s": 5}
+           "world_rules": {"speed_t_v1": True}, "qc_full_audit": False, "backoff_s": 1, "max_wait_s": 5}
     (tmp_path / "plan.json").write_text(json.dumps(raw), encoding="utf-8")
     out, code = LR.run_plan(tmp_path / "plan.json", runner=Fake())
     assert (code, out["code"], out["ok"]) == (0, "OK", True)
@@ -2241,7 +2249,7 @@ def test_speed_t_run_plan_does_not_call_a_plan_skipped_full_audit_owed(tmp_path)
 def test_d27_is_spawn_failure_classifies_init_codes_signed_or_not():
     assert LR.is_spawn_failure(0xC0000142) and LR.is_spawn_failure(3221225794)
     assert LR.is_spawn_failure(0xC0000142 - 2 ** 32) and LR.is_spawn_failure(LR.EXIT_SPAWN_FAILED)
-    assert LR.is_spawn_failure(0xC0000017) and LR.is_spawn_failure(0xC000012D)
+    assert not LR.is_spawn_failure(0xC0000017) and not LR.is_spawn_failure(0xC000012D)
     assert not any(LR.is_spawn_failure(rc) for rc in (0, 1, 2, 3, 4, 8, 124, 0xC0000005))
 
 
@@ -2253,7 +2261,7 @@ def test_d27_default_runner_respawns_a_command_that_died_in_loader_init(tmp_path
     marker = tmp_path / "ran_once"
     code = ("import os, sys\nm = sys.argv[1]\nif not os.path.exists(m):\n    open(m, 'w').close()\n"
             "    import ctypes\n    ctypes.windll.kernel32.ExitProcess(0xC0000142)\nprint('ok')")
-    rc, out = LR.default_runner([sys.executable, "-c", code, str(marker)], None, dict(os.environ), None, None)
+    rc, out = speed_runner([sys.executable, "-c", code, str(marker)], None, {"SystemRoot": os.environ.get("SystemRoot", "")}, None, None)
     assert rc == 0 and out.strip() == "ok"
 
 
@@ -2263,7 +2271,7 @@ def test_d27_default_runner_gives_up_after_its_retries_and_reports_the_init_code
     monkeypatch.setattr(LR, "SPAWN_BACKOFF_S", 0.01)
     monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
     monkeypatch.setattr(LR, "SPAWN_RETRIES", 2)
-    rc, _ = LR.default_runner([sys.executable, "-c", "import ctypes; ctypes.windll.kernel32.ExitProcess(0xC0000142)"], None, dict(os.environ),
+    rc, _ = speed_runner([sys.executable, "-c", "import ctypes; ctypes.windll.kernel32.ExitProcess(0xC0000142)"], None, {"SystemRoot": os.environ.get("SystemRoot", "")},
                               None, None)
     assert rc == 0xC0000142
 
@@ -2278,7 +2286,7 @@ def test_d27_default_runner_popen_oserror_is_retried_then_reported_as_spawn_fail
     monkeypatch.setattr(LR.subprocess, "Popen", boom)
     monkeypatch.setattr(LR, "SPAWN_BACKOFF_S", 0.0)
     monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
-    assert LR.default_runner(["x"], None, {}, None, None) == (LR.EXIT_SPAWN_FAILED, "")
+    assert speed_runner(["x"], None, {}, None, None) == (LR.EXIT_SPAWN_FAILED, "")
     assert len(calls) == LR.SPAWN_RETRIES + 1
 
 
@@ -2305,7 +2313,7 @@ class _SpecSpawnFake(Fake):
 def test_d27_spec_spawn_failure_requeues_without_spending_an_attempt(tmp_path):
     fake = _SpecSpawnFake(n_fail=3)
     sleeps: List[float] = []
-    out = run(make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",), max_account_waits=10,
+    out = run(make_speed_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",), max_account_waits=10,
                         max_wave_attempts=1), fake, sleeps)
     assert out["counts"]["DONE"] == 2 and out["counts"]["FAILED"] == 0
     assert not any("SPEC_FAILED" in str(w.get("reason", "")) for w in out["waves"].values())
@@ -2315,7 +2323,7 @@ def test_d27_spec_spawn_failure_requeues_without_spending_an_attempt(tmp_path):
 
 def test_d27_spec_that_never_starts_leaves_the_wave_not_run_not_spec_failed(tmp_path):
     fake = _SpecSpawnFake(n_fail=10 ** 6)
-    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",), max_account_waits=3), fake)
+    out = run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A",), max_account_waits=3), fake)
     st = out["waves"]["w1"]
     assert st["state"] == "NOT_RUN" and "SPEC_FAILED" not in str(st)
     assert fake.of("acquire") == [] and fake.of("pool_runner") == []     # nothing was leased or sent
@@ -2324,7 +2332,7 @@ def test_d27_spec_that_never_starts_leaves_the_wave_not_run_not_spec_failed(tmp_
 def test_d27_a_real_spec_refusal_is_still_spec_failed(tmp_path):
     fake = Fake()
     fake.spec_ok = False
-    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
+    out = run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
     assert out["waves"]["w1"]["state"] == "FAILED" and "SPEC_FAILED" in str(out["waves"]["w1"])
 
 
@@ -2345,10 +2353,11 @@ def test_speed_t_unkillable_producer_is_not_reported_as_stopped(monkeypatch):
             return None
 
     monkeypatch.setattr(LR.subprocess, "Popen", lambda *a, **k: Stuck())
+    monkeypatch.setattr(LR, "_WindowsProducerJob", lambda: None)
     monkeypatch.setattr(LR, "_kill_tree", lambda pid: None)
     monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
     with pytest.raises(RuntimeError, match="did not die"):
-        LR.default_runner(["x"], None, {}, None, None, timeout_s=1)
+        speed_runner(["x"], None, {}, None, None, timeout_s=1)
 
 
 def test_speed_t_kwargs_runner_gets_the_producer_timeout(tmp_path):
@@ -2359,13 +2368,13 @@ def test_speed_t_kwargs_runner_gets_the_producer_timeout(tmp_path):
         seen.append((list(argv)[2], kw.get("timeout_s")))
         return inner(argv, cwd, env, stdin_text, err_path)
 
-    run(make_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900), wrapped)
+    run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900), wrapped)
     assert [(m, t) for m, t in seen if t is not None] == [("muse_studio.pool_runner", 900.0)]
 
 
 def test_speed_t_unenforceable_timeout_is_reported(tmp_path):
     fake = Fake()   # positional runner: cannot take timeout_s
-    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900)
+    plan = make_speed_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900)
     run(plan, fake)
     rows = [json.loads(x) for x in (Path(plan["muse_film"]) / "timings.jsonl").read_text("utf-8").splitlines()]
     assert [r["status"] for r in rows if r["stage"] == "lane_producer_timeout_unenforced"] == ["WARN"]
@@ -2386,7 +2395,7 @@ def _producers_of(fake, wid: str) -> List[Any]:
 
 
 def test_speed_t_error_path_holds_custody_while_the_producer_lives(tmp_path):
-    plan = make_plan(tmp_path, [wave("w1"), wave("w2")])
+    plan = make_speed_plan(tmp_path, [wave("w1"), wave("w2")])
     logs = Path(plan["logs_dir"])
     fake, sleeps = StuckProducer(logs, LIVE_PID), []
     out = run(plan, fake, sleeps)
@@ -2403,7 +2412,7 @@ def test_speed_t_error_path_holds_custody_while_the_producer_lives(tmp_path):
 
 
 def test_speed_t_error_path_intakes_only_after_the_producer_exited(tmp_path, monkeypatch):
-    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    plan = make_speed_plan(tmp_path, [wave("w1")], accounts=("A",))
     fake, order = StuckProducer(Path(plan["logs_dir"]), LIVE_PID), []
     alive = iter([True, True, True])
 
@@ -2421,7 +2430,7 @@ def test_speed_t_error_path_intakes_only_after_the_producer_exited(tmp_path, mon
 
 
 def test_speed_t_held_producer_is_visible_to_the_autopilot_as_broker_hold(tmp_path):
-    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    plan = make_speed_plan(tmp_path, [wave("w1")], accounts=("A",))
     out = run(plan, StuckProducer(Path(plan["logs_dir"]), LIVE_PID))
     hold = out["waves"]["w1"]["broker_hold"]      # lane_autopilot._detect_held keys on this, not on custody_held
     assert hold and "may still be running" in hold[0]
@@ -2435,7 +2444,7 @@ def test_speed_t_unconfirmed_tree_kill_holds_custody_even_when_the_root_is_dead(
                 raise LR.ProducerNotStopped("killed, taskkill failed")
             return out
 
-    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    plan = make_speed_plan(tmp_path, [wave("w1")], accounts=("A",))
     logs = Path(plan["logs_dir"])
     fake = TreeSurvives(logs, DEAD_PID)            # the journalled root pid is dead
     out = run(plan, fake)
@@ -2446,10 +2455,11 @@ def test_speed_t_unconfirmed_tree_kill_holds_custody_even_when_the_root_is_dead(
 
 
 def test_speed_t_default_runner_raises_when_the_tree_kill_is_not_confirmed(monkeypatch):
+    monkeypatch.setattr(LR, "_WindowsProducerJob", lambda: None)
     monkeypatch.setattr(LR, "_kill_tree", lambda pid: False)
     monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
     with pytest.raises(LR.ProducerNotStopped, match="process tree"):
-        LR.default_runner([sys.executable, "-c", "import time; time.sleep(60)"], None, dict(os.environ), None, None,
+        speed_runner([sys.executable, "-c", "import time; time.sleep(60)"], None, {"SystemRoot": os.environ.get("SystemRoot", "")}, None, None,
                           timeout_s=1)
 
 
@@ -2460,10 +2470,10 @@ def test_speed_t_default_runner_pipe_error_never_reads_as_a_stopped_producer(mon
     monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
     argv = [sys.executable, "-c", "import time; time.sleep(2)"]
     with pytest.raises(LR.ProducerNotStopped, match="OSError"):
-        LR.default_runner(argv, None, dict(os.environ), None, None, on_start=lambda pid: None)
+        speed_runner(argv, None, {"SystemRoot": os.environ.get("SystemRoot", "")}, None, None, on_start=lambda pid: None)
     # Codex r5 M: any other command keeps its own error (no custody hold for a failed intake / acquire)
     with pytest.raises(OSError, match="pipe"):
-        LR.default_runner(argv, None, dict(os.environ), None, None)
+        speed_runner(argv, None, {"SystemRoot": os.environ.get("SystemRoot", "")}, None, None)
 
 
 def test_speed_t_kill_tree_confirms_only_on_taskkill_success(monkeypatch):
@@ -2489,7 +2499,7 @@ def test_speed_t_unconfirmed_kill_survives_a_restart_and_blocks_intake(tmp_path)
                 raise LR.ProducerNotStopped("killed, taskkill failed")
             return out
 
-    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    plan = make_speed_plan(tmp_path, [wave("w1")], accounts=("A",))
     logs = Path(plan["logs_dir"])
     run(plan, TreeSurvives(logs, DEAD_PID))
     (e,) = journal_of(logs)
@@ -2499,7 +2509,7 @@ def test_speed_t_unconfirmed_kill_survives_a_restart_and_blocks_intake(tmp_path)
     seed_journal(logs, e)                                   # the entry as the dead runner left it
     prev.unlink(missing_ok=True)
     fake = Fake()
-    out = run(make_plan(tmp_path, [wave("w2")], accounts=("A", "B")), fake)
+    out = run(make_speed_plan(tmp_path, [wave("w2")], accounts=("A", "B")), fake)
     assert "job-w1" not in intake_jobs(fake) and fake.of("release") == []
     (held,) = out["resumed"]["held"]
     assert held["job"] == "job-w1" and "not confirmed" in held["why"]
@@ -2507,7 +2517,7 @@ def test_speed_t_unconfirmed_kill_survives_a_restart_and_blocks_intake(tmp_path)
     # Codex r5 H: the same plan restarted: account B is free but must not send the held wave's shots again
     seed_journal(logs, e)
     fake = Fake()
-    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A", "B")), fake)
+    out = run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A", "B")), fake)
     assert fake.of("acquire") == [] and intake_jobs(fake) == []
     assert [c for c in fake.calls if c["mod"] == "muse_studio.pool_runner"] == []
     w1 = out["waves"]["w1"]
@@ -2516,7 +2526,7 @@ def test_speed_t_unconfirmed_kill_survives_a_restart_and_blocks_intake(tmp_path)
     for p in logs.glob(LR.CUSTODY_GLOB):
         p.unlink()
     w0 = wave("w0", ids=["s7"])
-    assert run(make_plan(tmp_path, [w0], accounts=("B",), resume=True), Fake())["waves"]["w0"]["state"] == "DONE"
+    assert run(make_speed_plan(tmp_path, [w0], accounts=("B",), resume=True), Fake())["waves"]["w0"]["state"] == "DONE"
     seed_journal(logs, e)
     saved: List[str] = []
     real_save = LR.LaneRunner._save_state
@@ -2528,14 +2538,14 @@ def test_speed_t_unconfirmed_kill_survives_a_restart_and_blocks_intake(tmp_path)
     fake = Fake()
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(LR.LaneRunner, "_save_state", spy)
-        out = run(make_plan(tmp_path, [w0, wave("w1")], accounts=("A", "B"), resume=True), fake)
+        out = run(make_speed_plan(tmp_path, [w0, wave("w1")], accounts=("A", "B"), resume=True), fake)
     assert saved and set(saved) == {"DONE"} and fake.of("acquire") == []
     assert out["waves"]["w1"]["custody_held"] is True
 
 
 @pytest.mark.parametrize("unconfirmed", [False, True])
 def test_speed_t_restart_with_a_live_producer_never_resends_its_wave(tmp_path, unconfirmed):
-    plan = make_plan(tmp_path, [wave("w1"), wave("w2", ids=["s9"])], accounts=("A", "B"))
+    plan = make_speed_plan(tmp_path, [wave("w1"), wave("w2", ids=["s9"])], accounts=("A", "B"))
     seed_journal(Path(plan["logs_dir"]), entry("w1", producer_pid=LIVE_PID, ids=["s1", "s2"],
                                                **({"tree_unconfirmed": True} if unconfirmed else {})))
     fake = Fake()
@@ -2549,7 +2559,7 @@ def test_speed_t_restart_with_a_live_producer_never_resends_its_wave(tmp_path, u
 @pytest.mark.parametrize("accounts", [("A",), ("A", "B")])
 def test_speed_t_every_wave_of_a_held_producer_keeps_its_held_row(tmp_path, accounts):
     """Codex r6 H: neither the retired account's sweep nor a held dependency may leave a held shot NOT_RUN/SKIPPED."""
-    plan = make_plan(tmp_path, [wave("w1", ids=["s1"]), wave("w2", ids=["s2"], after=["w1"])], accounts=accounts)
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1"]), wave("w2", ids=["s2"], after=["w1"])], accounts=accounts)
     seed_journal(Path(plan["logs_dir"]), entry("w1", producer_pid=LIVE_PID, ids=["s1", "s2"]))
     fake = Fake()
     out = run(plan, fake)
@@ -2561,7 +2571,7 @@ def test_speed_t_every_wave_of_a_held_producer_keeps_its_held_row(tmp_path, acco
 
 
 def test_speed_t_a_shot_the_spec_dropped_is_not_held_with_the_live_producer(tmp_path):
-    plan = make_plan(tmp_path, [wave("w1"), wave("w3", ids=["s2"])], accounts=("A", "B"))
+    plan = make_speed_plan(tmp_path, [wave("w1"), wave("w3", ids=["s2"])], accounts=("A", "B"))
     seed_journal(Path(plan["logs_dir"]), entry("w1", producer_pid=LIVE_PID, ids=["s1", "s2"], spec_dropped=["s2"],
                                                spec_dropped_reason="SPEC_FAILED: s2"))
     out = run(plan, Fake())
@@ -2582,7 +2592,7 @@ def test_speed_t_held_row_names_a_job_even_when_prepare_gave_no_job_id(tmp_path)
                 raise LR.ProducerNotStopped("killed, taskkill failed")
             return rc, out
 
-    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    plan = make_speed_plan(tmp_path, [wave("w1")], accounts=("A",))
     out = run(plan, NoJobId())
     w1 = out["waves"]["w1"]
     assert w1["custody_held"] is True and w1["broker_hold"] and w1["job_dir"]
@@ -2598,16 +2608,22 @@ def test_speed_t_unpersistable_tree_unconfirmed_flag_stops_the_run(tmp_path, mon
             return out
 
     real_write = LR.LaneRunner._journal_write
-    plan = make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",))
+    plan = make_speed_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",))
     logs = Path(plan["logs_dir"])
     out = run(plan, TreeSurvives(logs, DEAD_PID))
     assert out["stop_reason"].startswith("CUSTODY_JOURNAL_UNWRITABLE") and out["waves"]["w1"]["custody_held"] is True
     assert out["waves"]["w2"]["state"] != "DONE"            # no further sends after the flag was lost
-    # Codex r4 H2: the journal on disk lacks the flag, the fallback marker still holds the restart off intake
-    assert not any(e.get("tree_unconfirmed") for e in journal_of(logs))
+    # Uncertainty is persisted before sending; the fallback also protects older journals without that field.
+    assert all(e.get("tree_unconfirmed") for e in journal_of(logs))  # uncertainty was durable BEFORE the send
+    assert list(logs.glob("tree_unconfirmed-*.flag"))
+    for path in journal_files(logs):
+        doc = json.loads(path.read_text("utf-8"))
+        for e in doc["entries"]:
+            e.pop("tree_unconfirmed", None)
+        path.write_text(json.dumps(doc), "utf-8")
     monkeypatch.setattr(LR.LaneRunner, "_journal_write", real_write)
     fake = Fake()
-    out = run(make_plan(tmp_path, [wave("w3")], accounts=("A", "B")), fake)
+    out = run(make_speed_plan(tmp_path, [wave("w3")], accounts=("A", "B")), fake)
     assert "job-w1" not in intake_jobs(fake) and fake.of("release") == []
     (held,) = out["resumed"]["held"]
     assert held["job"] == "job-w1" and "not confirmed" in held["why"]
@@ -2623,9 +2639,198 @@ def test_speed_t_live_producer_without_a_job_id_is_still_a_named_broker_hold(tmp
                 return rc, json.dumps(doc)
             return super().__call__(argv, cwd, env, stdin_text, err_path, on_start)
 
-    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    plan = make_speed_plan(tmp_path, [wave("w1")], accounts=("A",))
     fake = NoJob(Path(plan["logs_dir"]), LIVE_PID)
     out = run(plan, fake)
     w1 = out["waves"]["w1"]
     assert w1["custody_held"] is True and w1["broker_hold"] and w1["job_dir"]
     assert intake_jobs(fake) == [] and fake.of("release") == []   # the live producer was waited for, never intaken
+
+
+@pytest.mark.parametrize("rules", [None, {"speed_t_v1": False}])
+def test_speed_t_flag_off_plan_summary_and_timings_are_byte_identical_to_main(tmp_path, monkeypatch, rules):
+    import dataclasses
+    import subprocess
+    import types
+    source = subprocess.check_output(["git", "show", "main:src/film_pipeline/agentic/lane_runner.py"], text=True,
+                                     encoding="utf-8")
+    legacy = types.ModuleType("_speed_t_main_reference")
+    monkeypatch.setitem(sys.modules, legacy.__name__, legacy)
+    exec(compile(source, "main:lane_runner.py", "exec"), legacy.__dict__)
+    monkeypatch.setattr(legacy, "_pid_alive", lambda pid: pid == LIVE_PID)
+    raw = {"film_root": str(tmp_path / "film"), "muse_film": str(tmp_path / "muse"), "muse_tag": "tag",
+           "python": "py", "logs_dir": str(tmp_path / "logs"), "accounts": ["A"], "waves": [wave("w1")],
+           "qc_scope": "wave", "producer_timeout_s": 1, "qc_full_audit": False}
+    if rules is not None:
+        raw["world_rules"] = rules
+    Path(raw["muse_film"]).mkdir()
+    encode = lambda obj: json.dumps(obj, sort_keys=True, default=lambda v: dataclasses.asdict(v)
+                                   if dataclasses.is_dataclass(v) else sorted(v)).encode()
+    assert encode(LR.load_plan(raw)) == encode(legacy.load_plan(raw))
+    receipts = []
+    for module in (legacy, LR):
+        fake = Fake()
+        out = module.LaneRunner(module.load_plan(raw), runner=fake, sleep=lambda s: None,
+                                clock=lambda: 1_800_000_000.0, base_env={}, disk_probe=lambda p: 100 * 1024**3).run()
+        timings = Path(raw["muse_film"]) / LR.TIMINGS_NAME
+        receipts.append((encode(out), timings.read_bytes(), encode(fake.calls)))
+        timings.unlink()
+    assert receipts[0] == receipts[1]
+
+
+def test_speed_t_flag_off_default_runner_preserves_legacy_call_and_spawn_error(monkeypatch):
+    class Child:
+        pid, returncode = 42, 7
+
+        def communicate(self, data):
+            assert data == b"input"
+            return b"output\xff", None
+
+    monkeypatch.setattr(LR.subprocess, "Popen", lambda *a, **k: Child())
+    monkeypatch.setattr(LR.time, "sleep", lambda s: pytest.fail("flag-off spawn must not sleep"))
+    seen = []
+    assert LR.default_runner(["x"], None, {}, "input", None, on_start=seen.append) == (7, "output\ufffd")
+    assert seen == [42]
+
+    def fail(*a, **kw):
+        raise OSError("cannot spawn")
+
+    monkeypatch.setattr(LR.subprocess, "Popen", fail)
+    with pytest.raises(OSError, match="cannot spawn"):
+        LR.default_runner(["x"], None, {}, None, None)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_speed_t_timeout_must_be_finite(tmp_path, bad):
+    with pytest.raises(LR.PlanError, match="finite"):
+        make_speed_plan(tmp_path, [wave("w1")], producer_timeout_s=bad)
+
+
+@pytest.mark.parametrize("rc", [0xC0000142, 0xC0000017, 0xC000012D])
+def test_speed_t_never_respawns_a_started_producer_even_without_stdout(monkeypatch, rc):
+    calls = []
+
+    class Child:
+        pid, returncode = 42, rc
+
+        def communicate(self, *a, **kw):
+            return b"", None
+
+    def spawn(*a, **kw):
+        calls.append(1)
+        return Child()
+
+    monkeypatch.setattr(LR.subprocess, "Popen", spawn)
+    monkeypatch.setattr(LR, "SPAWN_GAP_S", 0)
+    assert speed_runner(["x"], None, {}, None, None, on_start=lambda pid: None) == (rc, "")
+    assert len(calls) == 1
+
+
+def test_speed_t_legacy_journal_blocks_other_takes_and_fed_waves(tmp_path):
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1"]), wave("w2", ids=["s1"])])
+    seed_journal(Path(plan["logs_dir"]), entry("w1", producer_pid=LIVE_PID))  # old journal has no ids
+    fake = Fake()
+
+    def feed(w, state, detail):
+        return ([LR.Wave("dynamic", "video", ["s1"])] if w.wave_id == "w1" else []), ""
+
+    out = LR.LaneRunner(plan, runner=fake, sleep=lambda s: None, base_env={}, feed=feed).run()
+    assert fake.of("acquire") == [] and fake.of("pool_runner") == []
+    assert all(out["waves"][wid]["custody_held"] for wid in ("w1", "w2", "dynamic"))
+
+
+@pytest.mark.parametrize("kind", ["video", "stills"])
+def test_speed_t_multiple_held_jobs_keep_exact_shots_for_real_autopilot_reader(tmp_path, kind):
+    from film_pipeline.agentic import lane_autopilot as AP
+    plan = make_speed_plan(tmp_path, [wave("w1", kind, ids=["s1", "s2", "s3"])])
+    entries = [entry("w1", kind=kind, lease_key="first", jd="j-first", ids=["s1"], producer_pid=LIVE_PID),
+               entry("w1", kind=kind, lease_key="second", jd="j-second", ids=["s2"], producer_pid=LIVE_PID)]
+    seed_journal(Path(plan["logs_dir"]), *entries)
+    fake = Fake()
+    row = run(plan, fake)["waves"]["w1"]
+    assert fake.of("acquire") == [] and row["custody_unsent"] == ["s3"]
+    ctx = object.__new__(AP.Ctx)
+    ctx.st, ctx.cfg, ctx.clock = {"held": {}}, {"reconcile_settle_s": 10}, lambda: 100
+    assert ctx._detect_held("w1", row, {"ids": ["s1", "s2", "s3"], "kind": kind}) == {"s1", "s2"}
+    assert set(ctx.st["held"]) == {"j-first|s1", "j-second|s2"}
+
+
+@pytest.mark.parametrize("kind", ["video", "stills"])
+def test_speed_t_restart_rows_through_autopilot_never_resend_held_shots(tmp_path, monkeypatch, kind):
+    from test_s1_autopilot import World
+    monkeypatch.setenv("AFP_AUTOPILOT_NO_PROBE_CHECK", "1")
+    world = World(tmp_path, stills=("s1", "s2", "s3") if kind == "stills" else (),
+                  video=("s1", "s2", "s3") if kind == "video" else (), needs={}, streaming=False)
+    world.custody = lambda jd, info: (False, "still held")
+    original_round = world.run_round
+    started = []
+
+    def round_runner(path):
+        raw = json.loads(Path(path).read_text("utf-8"))
+        if started:
+            return original_round(path)
+        started.append(True)
+        assert len(raw["waves"]) == 1 and set(raw["waves"][0]["ids"]) == {"s1", "s2", "s3"}
+        raw["world_rules"] = {"speed_t_v1": True}
+        raw["accounts"] = ["A", "B"]
+        wid = raw["waves"][0]["wave_id"]
+        seed_journal(Path(raw["logs_dir"]),
+                     entry(wid, kind=kind, lease_key="first", jd="j-first", ids=["s1"], producer_pid=LIVE_PID),
+                     entry(wid, kind=kind, lease_key="second", jd="j-second", ids=["s2"], producer_pid=LIVE_PID))
+        fake = Fake()
+        out = run(LR.load_plan(raw), fake)
+        assert fake.of("pool_runner") == []
+        return out, 1
+
+    out, code = world.go(run_round=round_runner)
+    assert code == 1 and out["code"] == "STOP_HELD"
+    assert set(world.state()["held"]) == {"j-first|s1", "j-second|s2"}
+    assert all(set(x["wave"]["ids"]) <= {"s3"} for x in world.sent)
+    assert out["items"][kind]["s3"] == "PASS"   # an unsent wave mate is refunded, not stuck under either job
+
+
+@pytest.mark.parametrize("live_owner", [False, True])
+def test_speed_t_unsettled_intake_or_live_runner_blocks_same_shot(tmp_path, live_owner):
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1"]), wave("w2", ids=["s9"])], intake_retries=0)
+    old = seed_journal(Path(plan["logs_dir"]), entry("old", ids=["s1"]),
+                       pid=LIVE_PID if live_owner else DEAD_PID)
+    fake = Fake()
+    fake.intake_override = lambda w, n: {"ok": True, "code": "ATTENTION", "state": "AMBIGUOUS"} if w == "old" else None
+    out = run(plan, fake)
+    assert out["waves"]["w1"]["custody_held"] is True and out["waves"]["w2"]["state"] == "DONE"
+    assert len(fake.of("acquire")) == 1
+    if live_owner:
+        assert old.exists() and "job-old" not in intake_jobs(fake)
+
+
+def test_speed_t_restore_done_precedes_all_accounts_retired_sweep(tmp_path):
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1"])], accounts=("A",), resume=True)
+    assert run(plan, Fake())["waves"]["w1"]["state"] == "DONE"
+    seed_journal(Path(plan["logs_dir"]), entry("old", ids=["s9"], producer_pid=LIVE_PID))
+    fake = Fake()
+    assert run(make_speed_plan(tmp_path, [wave("w1", ids=["s1"])], accounts=("A",), resume=True), fake)["waves"]["w1"]["state"] == "DONE"
+    assert fake.of("acquire") == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job object")
+def test_speed_t_timeout_stops_orphaned_grandchild(tmp_path):
+    import time
+    marker = tmp_path / "escaped.txt"
+    child_code = "import pathlib,time;time.sleep(3);pathlib.Path(%r).write_text('escaped')" % str(marker)
+    parent_code = "import subprocess,sys;subprocess.Popen([sys.executable,'-c',%r])" % child_code
+    root_code = "import subprocess,sys,time;subprocess.run([sys.executable,'-c',%r]);time.sleep(60)" % parent_code
+    rc, _ = speed_runner([sys.executable, "-c", root_code], None, {"SystemRoot": os.environ.get("SystemRoot", "")},
+                         None, None, timeout_s=1)
+    assert rc == LR.EXIT_PRODUCER_TIMEOUT
+    time.sleep(3)
+    assert not marker.exists()   # the grandchild's parent exited before the timeout
+
+
+def test_speed_t_step_enforces_timeout_with_the_real_default_runner(tmp_path):
+    plan = make_speed_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=1)
+    runner = LR.LaneRunner(plan, base_env={"SystemRoot": os.environ.get("SystemRoot", "")})
+    runner.logs.mkdir(parents=True)
+    pids = []
+    rc, _ = runner._step("producer", [sys.executable, "-c", "import time;time.sleep(60)"], "test",
+                         runner.waves["w1"], "A", on_start=pids.append)
+    assert rc == LR.EXIT_PRODUCER_TIMEOUT and len(pids) == 1

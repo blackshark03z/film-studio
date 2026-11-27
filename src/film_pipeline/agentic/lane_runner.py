@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import shutil
@@ -227,12 +228,15 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     spec_prune = raw.get("spec_prune", False)   # THROUGHPUT_WP1 item 5b: re-run a spec without the ids it names
     if not isinstance(spec_prune, bool):
         raise PlanError("spec_prune is true or false")
-    qc_full_audit = raw.get("qc_full_audit", True)   # False: skip the end-of-run project-wide qc-audit (qc_scope='wave')
+    rules = raw.get("world_rules") or {}
+    speed_t = isinstance(rules, Mapping) and rules.get("speed_t_v1") is True
+    qc_full_audit = raw.get("qc_full_audit", True) if speed_t else True
     if not isinstance(qc_full_audit, bool):
         raise PlanError("qc_full_audit is true or false")
-    producer_timeout = raw.get("producer_timeout_s", 0)   # 0 = off: a producer is never killed (today's behaviour)
-    if isinstance(producer_timeout, bool) or not isinstance(producer_timeout, (int, float)) or producer_timeout < 0:
-        raise PlanError("producer_timeout_s is a number >= 0")
+    producer_timeout = raw.get("producer_timeout_s", 0) if speed_t else 0
+    if (isinstance(producer_timeout, bool) or not isinstance(producer_timeout, (int, float))
+            or not math.isfinite(producer_timeout) or producer_timeout < 0):
+        raise PlanError("producer_timeout_s is a finite number >= 0")
     canary_max_fail = raw.get("canary_max_fail", 10)
     if isinstance(canary_max_fail, bool) or not isinstance(canary_max_fail, int) or canary_max_fail < 1:
         raise PlanError("canary_max_fail is an integer >= 1")
@@ -269,7 +273,9 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "collect_deadline_s": float(raw.get("collect_deadline_s", 3600)),
         "collect_wait_s": float(raw.get("collect_wait_s", 45)),
         "kf_resend_max": kf_resend_max,
-        "qc_scope": qc_scope, "qc_full_audit": qc_full_audit, "producer_timeout_s": float(producer_timeout),
+        "qc_scope": qc_scope,
+        **({"world_rules": {"speed_t_v1": True}, "qc_full_audit": qc_full_audit,
+            "producer_timeout_s": float(producer_timeout)} if speed_t else {}),
         "qc_async": qc_async, "qc_async_retries": qc_async_retries, "spec_prune": spec_prune,
         # Muse video outage: one 1-shot canary wave at a time while it lasts, resend the outage-failed shots
         "outage_canary": bool(raw.get("outage_canary", True)), "outage_resend_max": outage_resend_max,
@@ -322,11 +328,9 @@ def _check_acyclic(waves: List[Wave]) -> None:
         visit(n, [])
 
 
-# D27: a child that never got to run its first line because Windows could not start it (desktop heap / process count /
-# memory exhausted while many children start at once). Nothing of ours ran, so it is transient: never a verdict on the
-# wave. 0xC0000142 STATUS_DLL_INIT_FAILED, 0xC0000017 STATUS_NO_MEMORY, 0xC000012D STATUS_COMMITMENT_LIMIT.
+# D27: only DLL initialization failure identifies loader startup failure. Memory/commit errors may occur after sends.
 EXIT_SPAWN_FAILED = 125   # default_runner could not even create the process (OSError from Popen) after its retries
-SPAWN_INIT_FAILURE_RCS = frozenset({0xC0000142, 0xC0000017, 0xC000012D})
+SPAWN_INIT_FAILURE_RCS = frozenset({0xC0000142})
 SPAWN_RETRIES = 3         # default_runner re-spawns a command that died in loader init, 2 s, 4 s, 8 s apart
 SPAWN_BACKOFF_S = 2.0
 SPAWN_GAP_S = 0.15        # minimum spacing between two process creations in this runner (caps a spawn burst)
@@ -349,13 +353,65 @@ class ProducerNotStopped(RuntimeError):
     be sending. The caller must keep custody (no intake, no release, no resend)."""
 
 
+class _WindowsProducerJob:
+    """Own descendants before the suspended producer runs, including orphaned grandchildren."""
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+        self.ctypes = ctypes
+        self.api = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.api.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        self.api.CreateJobObjectW.restype = wintypes.HANDLE
+        self.api.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        self.api.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        self.api.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                       wintypes.DWORD, ctypes.c_void_p]
+        self.api.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.handle = self.api.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def start(self, p: Any) -> None:
+        import ctypes
+        from ctypes import wintypes
+        if not self.api.AssignProcessToJobObject(self.handle, wintypes.HANDLE(int(p._handle))):
+            raise ctypes.WinError(ctypes.get_last_error())
+        resume = ctypes.WinDLL("ntdll").NtResumeProcess
+        resume.argtypes = [wintypes.HANDLE]
+        resume.restype = ctypes.c_long
+        if resume(wintypes.HANDLE(int(p._handle))) < 0:
+            raise OSError("could not resume suspended producer")
+
+    def stop(self) -> bool:
+        from ctypes import wintypes
+        ctypes = self.ctypes
+
+        class Accounting(ctypes.Structure):
+            _fields_ = [("times", ctypes.c_longlong * 4), ("faults", wintypes.DWORD),
+                        ("total", wintypes.DWORD), ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]
+
+        if not self.api.TerminateJobObject(self.handle, EXIT_PRODUCER_TIMEOUT):
+            return False
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            info = Accounting()
+            if not self.api.QueryInformationJobObject(self.handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+                return False
+            if info.active == 0:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def close(self) -> None:
+        self.api.CloseHandle(self.handle)
+
+
 def _kill_tree(pid: int) -> bool:
     """Kill ``pid`` and its children (a producer may start a headless browser). Never raises; the caller still calls
     Popen.kill() on the root. True only when ``taskkill /T /F`` itself reports success (rc 0). Fail closed: taskkill
-    also fails (rc 255) when the launcher exits as its child dies, so some real kills count as unconfirmed; the caller
-    then holds custody instead of running intake. Tracking descendants by pid snapshot was tried and dropped: it cannot
-    see grandchildren whose parent already exited (Codex r3/r4). Windows only: off Windows only the root is killed and
-    this reports True, so producer_timeout_s is not supported there (the project runs on Windows)."""
+    also fails (rc 255) when the launcher exits as its child dies, so some real kills count as unconfirmed. The Windows
+    timeout path uses a Job Object instead; this fallback never confirms a tree on an unsupported platform."""
     try:
         if os.name == "nt":
             r = subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], stdout=subprocess.DEVNULL,
@@ -363,29 +419,57 @@ def _kill_tree(pid: int) -> bool:
             return r.returncode == 0
     except Exception:   # noqa: BLE001
         return False
-    return True
+    return False
 
 
 def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, str], stdin_text: Optional[str],
                    err_path: Optional[Path], on_start: Optional[Callable[[int], None]] = None,
-                   timeout_s: Optional[float] = None) -> Tuple[int, str]:
+                   timeout_s: Optional[float] = None, speed_t_v1: bool = False) -> Tuple[int, str]:
     """Run one command. ``on_start(pid)`` is called right after the process exists (D13: the runner journals the producer
     pid, because on Windows the producer survives the runner's death). ``timeout_s`` (None = wait forever, today's
     behaviour): a command still running after that many seconds is killed (with its children) and returns
     :data:`EXIT_PRODUCER_TIMEOUT`, so the caller's own failed-command path (intake with that exit code, custody rules)
     takes over instead of a hung process holding its lease for ever."""
     err = open(err_path, "wb") if err_path else subprocess.DEVNULL
+    if not speed_t_v1:
+        try:
+            p = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=err)
+            if on_start is not None:
+                try:
+                    on_start(p.pid)
+                except Exception:
+                    pass
+            stdout, _ = p.communicate((stdin_text or "").encode("utf-8"))
+        finally:
+            if err_path:
+                err.close()
+        return p.returncode, stdout.decode("utf-8", errors="replace")
     timed_out = False
+    job = None
     try:
         for attempt in range(SPAWN_RETRIES + 1):
             timed_out = False
             t_run = time.monotonic()
             try:
+                if timeout_s is not None and os.name == "nt":
+                    job = _WindowsProducerJob()
                 with _SPAWN_LOCK:   # one process creation at a time, spaced: a burst of spawns exhausts desktop heap
                     p = subprocess.Popen(list(argv), cwd=cwd, env=dict(env), stdin=subprocess.PIPE,
-                                         stdout=subprocess.PIPE, stderr=err)
+                                         stdout=subprocess.PIPE, stderr=err,
+                                         **({"creationflags": 0x00000004} if job else {}))  # CREATE_SUSPENDED
+                    if job:
+                        try:
+                            job.start(p)
+                        except OSError:
+                            p.kill()   # still suspended: no provider code ran
+                            p.communicate(timeout=30)
+                            raise
                     time.sleep(SPAWN_GAP_S)
             except OSError:   # could not create the process at all (resources): nothing ran
+                if job:
+                    job.close()
+                    job = None
                 if attempt < SPAWN_RETRIES:
                     time.sleep(SPAWN_BACKOFF_S * (2 ** attempt))
                     continue
@@ -400,7 +484,7 @@ def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, st
                     stdout, _ = p.communicate((stdin_text or "").encode("utf-8"), timeout=timeout_s)
                 except subprocess.TimeoutExpired:
                     timed_out = True
-                    tree_ok = _kill_tree(p.pid)
+                    tree_ok = job.stop() if job else _kill_tree(p.pid)
                     p.kill()
                     try:
                         stdout, _ = p.communicate(timeout=30)
@@ -421,12 +505,17 @@ def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, st
                     raise
                 raise ProducerNotStopped(f"producer pid {p.pid}: {type(exc).__name__} while waiting for it; its "
                                          f"process tree is not confirmed stopped; custody held") from exc
-            if (not timed_out and is_spawn_failure(p.returncode) and attempt < SPAWN_RETRIES
+            if (on_start is None and not timed_out and is_spawn_failure(p.returncode) and attempt < SPAWN_RETRIES
                     and time.monotonic() - t_run < SPAWN_INIT_MAX_RUN_S and not stdout):
+                if job:
+                    job.close()
+                    job = None
                 time.sleep(SPAWN_BACKOFF_S * (2 ** attempt))   # loader init failed before main(): safe to run again
                 continue
             break
     finally:
+        if job:
+            job.close()
         if err_path:
             err.close()
     return (EXIT_PRODUCER_TIMEOUT if timed_out else p.returncode), stdout.decode("utf-8", errors="replace")
@@ -505,6 +594,9 @@ class LaneRunner:
                  feed: Optional[Callable[[Wave, str, Dict[str, Any]], Tuple[List[Wave], str]]] = None,
                  pull: Optional[Callable[[List[str]], Tuple[List[Wave], str]]] = None) -> None:
         self.plan = plan
+        self.speed_t = (plan.get("world_rules") or {}).get("speed_t_v1") is True
+        self._resuming = False
+        self._held_entries: List[Tuple[Mapping[str, Any], str, str, str]] = []
         # WP-S1 part 3: feed(wave, state, detail) -> (new waves, stop reason) is called OUTSIDE the lock, after a wave was
         # saved DONE/FAILED. Not a plan key; None (the default) is today's behaviour on every path.
         self.feed = feed
@@ -615,6 +707,17 @@ class LaneRunner:
 
     def _sweep(self) -> None:
         """Settle PENDING waves that can never run: a dependency that will not be DONE, or no live account."""
+        if self.speed_t and self._resuming:
+            return   # restore prior terminal evidence before retiring accounts sweeps the queue
+        if self.speed_t:
+            for w in self.waves.values():
+                row = self._held_row(w) if w.state == "PENDING" else None
+                if row:
+                    w.state = "FAILED"
+                    w.detail.update(row)
+                    if self.feed is not None and w.wave_id not in self._fed_seen:
+                        self._fed_seen.add(w.wave_id)
+                        self._feed_due.append(w.wave_id)
         changed = True
         while changed:
             changed = False
@@ -867,7 +970,8 @@ class LaneRunner:
         with self.cond:
             self.accounts[acct].retired = why[:200]
             self.accounts[acct].retired_kind = kind or retire_kind(why)
-            self._sweep()
+            if not (self.speed_t and self._resuming):
+                self._sweep()
             self.cond.notify_all()
 
     # ---- custody journal (D13) -----------------------------------------------------------------------------------
@@ -903,7 +1007,8 @@ class LaneRunner:
 
     def _journal_drop(self, lease_key: str) -> bool:
         try:   # settled or released: a stale marker must not hold a later lease with the same key
-            self._unconfirmed_marker(lease_key).unlink()
+            if self.speed_t:
+                self._unconfirmed_marker(lease_key).unlink()
         except OSError:
             pass
         with self._journal_lock:
@@ -959,6 +1064,8 @@ class LaneRunner:
         is left alone. With ``resume`` in the plan, planned waves the previous run finished (same fingerprint) are not
         run again."""
         report: Dict[str, Any] = {"intake": [], "held": [], "waves_skipped": []}
+        self._resuming = True
+        blocked: List[Tuple[Mapping[str, Any], str, str, str]] = []
         self.resumed = report
         prior = self._read_prior_state() if self.plan["resume"] else {}
         # T4: qc-audits the previous run left queued stay owed (the job DB keeps the truth; this is only the pointer)
@@ -992,6 +1099,9 @@ class LaneRunner:
                     report["held"].append({"lease_key": e["lease_key"], "account": e.get("account"),
                                            "why": f"runner pid {owner} is still running",
                                            "reconcile_with": "wait for that runner (or stop it) and rerun"})
+                    if self.speed_t:
+                        blocked.append((e, str(e["lease_key"]), str(e.get("jd") or ""),
+                                        f"runner pid {owner} still running"))
                 continue
             entries.extend(ents)
             if path != mine:
@@ -1013,7 +1123,6 @@ class LaneRunner:
                     path.unlink()
                 except OSError:
                     pass
-        blocked: List[Tuple[Mapping[str, Any], str, str, str]] = []
         for e in entries:
             lk, acct, jd = str(e["lease_key"]), str(e.get("account") or ""), str(e.get("jd") or "")
             w = Wave(str(e.get("wave_id") or "resume"), str(e.get("kind") or "video"), [])
@@ -1033,7 +1142,7 @@ class LaneRunner:
                 self._hold_account(acct, f"startup custody: producer pid {ppid} of {jd} still running ({lk})")
                 blocked.append((e, lk, jd, f"producer pid {ppid} still running"))
                 continue
-            if e.get("tree_unconfirmed") or self._unconfirmed_marker(lk).exists():
+            if self.speed_t and (e.get("tree_unconfirmed") or self._unconfirmed_marker(lk).exists()):
                 # the previous run could not confirm its producer's process tree stopped: a descendant may still be
                 # sending although the journalled root pid is gone. Held until someone checks and clears the entry.
                 report["held"].append({"lease_key": lk, "account": acct, "job": jd,
@@ -1061,6 +1170,7 @@ class LaneRunner:
                                        "why": ("; ".join(why) or f"intake {res.get('code') or 'gave no result'}")[:200],
                                        "reconcile_with": f"lane intake --job {jd} (idempotent; never resend)"})
                 self._hold_account(acct, f"startup custody: {jd} not settled ({lk})")
+                blocked.append((e, lk, jd, "startup intake not proven settled"))
         if self.plan["resume"]:
             done_before = {wid: wv for wid, wv in (prior.get("waves") or {}).items() if isinstance(wv, Mapping)}
             for wid, w in self.waves.items():
@@ -1086,7 +1196,10 @@ class LaneRunner:
                     prev = {k: v for k, v in done_before[wid].items() if k not in ("state", "account", "attempts")}
                     w.detail.update(prev, resumed=True)
                     report["waves_skipped"].append(wid)
-        self._block_held_waves(blocked)   # last: it saves the state, which must already hold the restored waves
+        self._resuming = False
+        if self.speed_t:
+            self._block_held_waves(blocked)
+            self._sweep()
         if entries:
             self._timing("lane_resume", self.t_start, self.clock(), "HELD" if report["held"] else "OK",
                          n=len(entries), held=len(report["held"]))
@@ -1096,24 +1209,44 @@ class LaneRunner:
         its shots again (another account would take it). Each is settled FAILED with the held row the autopilot reads
         (job_dir, broker_hold). Codex r6 H: a wave an earlier sweep (retired account, dependency) already set NOT_RUN or
         SKIPPED needs that row too. r6 M: ids the spec step dropped were never sent."""
-        hit: Dict[str, Tuple[Wave, Dict[str, Any]]] = {}
-        for e, lk, jd, why in blocked:
-            dropped = set(e.get("spec_dropped") or [])
-            ids = set(e.get("ids") or []) - dropped
-            for wid, w in self.waves.items():
-                same = bool(ids & set(w.ids)) if e.get("ids") else wid == e.get("wave_id")
-                if wid in hit or not same or w.kind != e.get("kind") or w.state not in ("PENDING", "NOT_RUN", "SKIPPED"):
-                    continue
-                row: Dict[str, Any] = dict(reason=f"CUSTODY_HELD: {why} ({jd})", resumed=True, producer_started=True,
-                                           custody_held=True, lease_key=lk, job_dir=jd, broker_hold=[f"{why} ({lk})"])
-                if dropped & set(w.ids):
-                    row.update(spec_dropped=[i for i in w.ids if i in dropped],
-                               spec_dropped_reason=str(e.get("spec_dropped_reason") or ""))
-                hit[wid] = (w, row)
-        for w, _ in hit.values():   # all settled before the first dependency sweep, which would skip a held dependant
+        self._held_entries = list(blocked)
+        hit = [(w, self._held_row(w)) for w in self.waves.values()
+               if w.state in ("PENDING", "NOT_RUN", "SKIPPED")]
+        hit = [(w, row) for w, row in hit if row]
+        for w, _ in hit:   # settle all before the first dependency sweep
             w.state = "FAILED"
-        for w, row in hit.values():
+        for w, row in hit:
             self._finish(w, "FAILED", **row)
+
+    def _held_row(self, w: Wave) -> Optional[Dict[str, Any]]:
+        jobs = []
+        dropped: Set[str] = set()
+        dropped_reason = ""
+        for e, lk, jd, why in self._held_entries:
+            if w.kind != e.get("kind"):
+                continue
+            origin = self.waves.get(str(e.get("wave_id") or ""))
+            # Older journals omitted ids. Infer from the named wave; if it disappeared, fail closed for this kind.
+            ids = set(e["ids"]) if "ids" in e else set(origin.ids if origin else w.ids)
+            excluded = set(e.get("spec_dropped") or [])
+            held = [i for i in w.ids if i in ids and i not in excluded]
+            if not held:
+                continue
+            jobs.append({"job_dir": jd, "ids": held, "lease_key": lk, "why": why})
+            dropped.update(excluded & set(w.ids))
+            dropped_reason = str(e.get("spec_dropped_reason") or dropped_reason)
+        if not jobs:
+            return None
+        held_ids = {i for j in jobs for i in j["ids"]}
+        dropped -= held_ids   # a sibling job may actually have sent an id another spec dropped
+        row = dict(reason=f"CUSTODY_HELD: {jobs[0]['why']} ({jobs[0]['job_dir']})", resumed=True,
+                   producer_started=True, custody_held=True, lease_key=jobs[0]["lease_key"],
+                   job_dir=jobs[0]["job_dir"], custody_jobs=jobs,
+                   broker_hold=[f"{j['why']} ({j['lease_key']}; {j['job_dir']})" for j in jobs],
+                   custody_unsent=[i for i in w.ids if i not in held_ids and i not in dropped])
+        if dropped:
+            row.update(spec_dropped=[i for i in w.ids if i in dropped], spec_dropped_reason=dropped_reason)
+        return row
 
     def _resume_qc_pending(self, w: Wave, prev_row: Mapping[str, Any], report: Dict[str, Any]) -> None:
         """qc_async (M4, I8): a wave the previous run left QC_PENDING had its custody settled and its journal entry
@@ -1253,6 +1386,8 @@ class LaneRunner:
               on_start: Optional[Callable[[int], None]] = None) -> Tuple[int, str]:
         t0 = self.clock()
         extra = {"on_start": on_start} if on_start is not None and self._runner_reports_pid else {}
+        if self.speed_t and self.run_cmd is default_runner:
+            extra["speed_t_v1"] = True
         if stage == "producer" and self.plan.get("producer_timeout_s", 0) > 0 and self._runner_takes_timeout:
             extra["timeout_s"] = self.plan["producer_timeout_s"]   # off (no kwarg at all) unless the plan sets it
         rc, out = self.run_cmd(argv, self.plan["cwd"], env or self.env, stdin, self.logs / f"{stem}.{stage}.err",
@@ -1518,7 +1653,7 @@ class LaneRunner:
                     w.detail.update(spec_dropped=[i for i in w.ids if i in named], spec_dropped_reason=why)
                     self._timing("lane_spec_prune", self.clock(), self.clock(), "PRUNED", wave_id=w.wave_id,
                                  account=acct, kind=w.kind, dropped=sorted(named), n=len(keep))
-        if spawn_hit and (rc != 0 or not spec_out.get("ok") or not children):
+        if self.speed_t and spawn_hit and (rc != 0 or not spec_out.get("ok") or not children):
             # D27: the spec process could not even start (0xC0000142 / no memory): that says nothing about the wave. No
             # lease and no journal entry exist yet, so the wave goes back, its attempt is not spent, and the worker waits
             # a little (bounded by max_account_waits) instead of marking the still SPEC_FAILED.
@@ -1542,7 +1677,8 @@ class LaneRunner:
         pruned = ({"spec_dropped": list(w.detail["spec_dropped"]),
                    "spec_dropped_reason": str(w.detail.get("spec_dropped_reason") or "")}
                   if w.detail.get("spec_dropped") else {})
-        if not self._journal_put(lease_key, account=acct, wave_id=w.wave_id, kind=w.kind, ids=list(w.ids), jd="",
+        if not self._journal_put(lease_key, account=acct, wave_id=w.wave_id, kind=w.kind,
+                                 **({"ids": list(w.ids)} if self.speed_t else {}), jd="",
                                  jd_path="", producer=False, rc=1, pid=os.getpid(), started_at=_iso(self.clock()),
                                  **pruned):
             # no durable record of the custody we are about to create: take no lease, send nothing
@@ -1595,7 +1731,8 @@ class LaneRunner:
         jd, jd_path = str(prep.get("job_dir") or ""), str(prep["job_dir_path"])
         cust.update(jd=jd, jd_path=jd_path)
         # the job dir and the "producer may send" mark go to disk in ONE write, before the producer starts
-        if not self._journal_put(lease_key, jd=jd, jd_path=jd_path, producer=True):
+        if not self._journal_put(lease_key, jd=jd, jd_path=jd_path, producer=True,
+                                 **({"tree_unconfirmed": True} if self.speed_t else {})):
             rrc, rout = self._step("release", self._cmd("film_pipeline.cli", "broker", "release", "--lease-key",
                                                         lease_key, "--token-stdin"), stem, w, acct, stdin=tok_line,
                                    scrub=[token])
@@ -1618,7 +1755,8 @@ class LaneRunner:
             on_start=lambda pid: self._journal_put(lease_key, producer_pid=int(pid)))
         token = tok_line = cust["token"] = ""  # noqa: F841 - drop the secret as soon as the producer is done
         cust["rc"] = rc_prod
-        self._journal_put(lease_key, rc=rc_prod, producer_pid=0)
+        self._journal_put(lease_key, rc=rc_prod, producer_pid=0,
+                          **({"tree_unconfirmed": False} if self.speed_t else {}))
         # THROUGHPUT_WP1 item 2: with qc_async the account's intake defers qc-audit / UI projection (the async-collect
         # path keeps today's intake)
         defer = p["qc_async"] and not p["async_collect"]
@@ -1999,7 +2137,7 @@ class LaneRunner:
         ppid = (self._journal.get(lease_key) or {}).get("producer_pid")
         unconfirmed = isinstance(exc, ProducerNotStopped)   # the kill itself says a descendant may still run
         live = isinstance(ppid, int) and not isinstance(ppid, bool) and ppid > 0
-        if unconfirmed or (live and self._producer_survives(ppid)):
+        if self.speed_t and (unconfirmed or (live and self._producer_survives(ppid))):
             # same rule as startup recovery (D13): the producer is still sending/collecting, so intake now would settle
             # the job AMBIGUOUS before its result arrives. Custody stays held (journal entry kept), nothing is resent.
             # broker_hold: the autopilot's _detect_held reads it (not custody_held); without it a FAILED row with no QC
@@ -2014,6 +2152,10 @@ class LaneRunner:
                 self._stop(f"CUSTODY_JOURNAL_UNWRITABLE: cannot persist tree_unconfirmed for {lease_key}; "
                            f"its producer tree is not confirmed stopped")
             hold_jd = jd or Path(jd_path).name   # Codex r2 H2: the hold row always names a job (autopilot keys on it)
+            held_entry = dict(self._journal.get(lease_key) or {}, wave_id=w.wave_id, kind=w.kind,
+                              ids=list(w.ids), **({"spec_dropped": w.detail["spec_dropped"]}
+                                                  if w.detail.get("spec_dropped") else {}))
+            self._held_entries.append((held_entry, lease_key, hold_jd, "producer may still be running"))
             extra = {**extra, "job_dir": hold_jd}
             self._finish(w, "FAILED", reason=why, producer_started=True, custody_held=True, intake_code=None,
                          broker_hold=[f"producer pid {ppid or 'unknown'} may still be running ({lease_key})"],
@@ -2309,6 +2451,7 @@ class LaneRunner:
         self.logs.mkdir(parents=True, exist_ok=True)
         self.t_start = self.clock()
         self._resume()
+        self._resuming = False
         if self.plan.get("producer_timeout_s", 0) > 0 and not self._runner_takes_timeout:   # Codex H2: say so, once
             self._timing("lane_producer_timeout_unenforced", self.clock(), self.clock(), "WARN")
         self._save_state()

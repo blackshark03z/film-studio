@@ -1,3 +1,73 @@
+# speed-t resume checklist (2026-11-28)
+
+- [x] Preserve main behaviour and serialized output with `world_rules.speed_t_v1` absent/false.
+- [x] Keep all held job/shot pointers; never resend uncertain provider work in the enabled lane.
+- [x] Run offline targeted regressions without changing thresholds or protected data; retain environment failures below.
+- [x] Leave all edits uncommitted; no main checkout writes, provider, account or production film access.
+
+The external handover is read-only; this section is the workspace-local continuation record.
+
+## Current implementation delta (2026-11-28; overrides historical implementation descriptions below)
+
+- Worker worktree `D:/film-work/_wt_codex_speed-t`, branch `claude/speed-t-5867d5`, unchanged tip
+  `a3bcc73f41b880fd29da431dad20ca9dcb748fce`. Owner supplied POLICY_REF
+  `45f71d6226c5ffc58b4e70f3bcea1bb0151b7003`; verified in Git, exact policy read, only the accepted Muse addition differs.
+- Every speed-t runner change now requires JSON `true` at plan `world_rules.speed_t_v1` (missing/false = OFF).
+  Existing `producer_timeout_s` and `qc_full_audit` controls are effective only inside that opt-in. The flag-off plan,
+  command transcript, summary and timing bytes are compared with `main` under a fixed offline clock.
+  Keep this opt-in enabled while recovering custody created by the enabled lane.
+- A Windows timeout starts its producer suspended, assigns it to a Job Object, then resumes it. Exit 124 requires
+  that job's active-process count to reach zero after termination; a synthetic orphan-grandchild regression exercises
+  this without a provider. Unsupported platform/tree-stop failures hold custody. Hard runner-crash survival remains
+  journal-based recovery; the job is not configured to kill descendants when its handle closes.
+- A started producer is never automatically restarted on an exit code. Only pre-start Popen failures can retry;
+  non-producer DLL initialization failures remain transient. Memory/commit-limit exits are not proof of no send.
+- Tree uncertainty is journalled BEFORE a send can start, then cleared on normal completion, closing the failed-write
+  restart gap. The fallback marker remains tested against an older journal without the uncertainty field.
+- Held entries are matched by kind and shot, including legacy missing-ids journals (infer from the original planned
+  wave; conservatively hold same-kind waves if it is absent). Holds cover live producers, live foreign runners,
+  unconfirmed trees and unsettled startup intake, and are checked again when fed/resend waves enter scheduling.
+- `custody_jobs` preserves EVERY held job and its exact ids; `custody_unsent` refunds uncovered wave mates. The minimal
+  autopilot reader change is required for that new row contract. Both stills and video restart-to-autopilot tests
+  retain all job pointers, block held shots and let unsent siblings progress. Other autopilot follow-ups stay outside
+  this WP. Terminal-wave restoration now precedes account-retirement/dependency sweeps.
+- Reject non-finite timeout values. Wall attribution retains unknown timed stages as `other_timed`, honours a zero
+  boundary and rejects invalid/undefined windows. Historical production measurements below were not regenerated.
+- Independent read-only reviewer: no confirmed High/Medium remains in the reviewed dirty code. No external review
+  CLI, provider, Gemini, agy or real film run was invoked. No Git history/index operation was performed.
+- Final selected suite: **562 passed, 5 failed**, 42.25 s, no failures ignored. Initial selection was 557 passed /
+  9 failed; moving LOCALAPPDATA to workspace scratch resolved four forbidden external-lock writes. The remaining
+  two `test_astra_post_merge_review` failures are FFmpeg execution `WinError 5`; the three
+  `test_take_drift_take_v1` engine failures follow synthetic clip creation failure and early `PROBE_FAILED`.
+  Direct offline diagnosis confirmed FFmpeg cannot execute and the synthetic clip is absent; these are unqualified
+  media checks, not PASS. No assertion, threshold, skip rule or production media code was changed to hide them.
+- Final WP-only rerun after the wall-attribution fix: **54 passed, 202 deselected**, 11.25 s. The 202 are the
+  intentional `-k` selection, not ignored failures. `git diff --check` passed. Free D: measured 11.63 GiB.
+- Review: two focused read-only passes in one reviewer thread; final verdict no confirmed High/Medium. Historical
+  coordinator rounds 1-7 are unchanged. This is worker technical evidence, not merged-candidate or production proof.
+
+Reproduction (PowerShell; Windows PYTHONPATH uses semicolons):
+
+```powershell
+$env:TMP="$PWD/.codex_tmp"; $env:TEMP="$PWD/.codex_tmp"
+$env:LOCALAPPDATA="$PWD/.codex_tmp/localappdata"
+$env:PYTHONPATH="$PWD/src;$PWD/tests;$PWD/src/muse_studio/tests"
+$env:PYTHONDONTWRITEBYTECODE='1'; $env:PYTHONIOENCODING='utf-8'
+$py = 'D:/FilmStudio/.venv/Scripts/python.exe'
+$files = @('tests/test_lane_runner.py', 'tests/test_speed_t_wall_attr.py',
+ 'tests/test_s1_autopilot.py', 'tests/test_s1_cap_failfast.py', 'tests/test_s1_qc_scope.py',
+ 'tests/test_s1_review_fixes.py', 'tests/test_wp1_qc_async.py', 'tests/test_wp1_scheduler.py',
+ 'tests/test_m3_import_boundary.py', 'tests/test_ap1_autopilot_fixes.py',
+ 'tests/test_astra_post_merge_review.py', 'tests/test_gate_rating_and_stale_audit.py',
+ 'tests/test_s1_chaining.py', 'src/muse_studio/tests/test_take_drift_take_v1.py')
+& $py -m pytest -q -p no:cacheprovider --tb=short @files
+& $py -m pytest -q -p no:cacheprovider --tb=short tests/test_speed_t_wall_attr.py tests/test_lane_runner.py -k 'speed_t or d27'
+```
+
+Not done: merged-candidate tests/merge (coordinator); real half-sent-batch custody and browser proof, real
+`qc_full_audit=false` routing and upload-settle tuning (provider/film evidence prohibited); production base-plan
+enablement, STOP_CHAIN_REFRESH and autopilot reconciliation pid/tree provenance (other-owner follow-ups).
+
 # Wall time per film minute — farmer25_ap1 / farmer25_s2 / farmer25_s3 (speed-t, 2026-11-27)
 
 Read-only measurement from `projects/<run>/timings.jsonl` (all rows with start and end) plus

@@ -886,6 +886,18 @@ class Ctx:
                 it["take_index"] += 1
 
     def _detect_held(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> Set[str]:
+        if row.get("custody_jobs"):
+            held = set()
+            now = self.now()
+            for job in row["custody_jobs"]:
+                ids = set(job["ids"]) & set(meta["ids"])
+                jd = str(job.get("job_dir") or "")
+                for sid in ids:
+                    self._hold(jd, sid, wid, meta["kind"], now)
+                if ids and not jd:
+                    self.stop("STOP_HELD", "held with no job dir known", sorted(ids))
+                held.update(ids)
+            return held
         children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
         amb = {str(c[0]) for c in children if c[1] == "AMBIGUOUS"}
         if not (row.get("broker_hold") or amb or row.get("intake_code") == "LANE_CUSTODY_AMBIGUOUS"):
@@ -930,14 +942,21 @@ class Ctx:
                 self.stills[i]["pending"].remove(wid)
         # item 5b: the runner re-ran the spec without the ids it refused; those were never sent (refund + FLAGGED as a
         # whole-wave refusal did), the rest of the wave ran
+        unsent = [i for i in all_ids if i in set(row.get("custody_unsent") or [])]
+        for i in unsent:
+            if self.stills[i]["status"] == "PENDING":
+                self._unsent("stills", i, {"state": "NOT_RUN", "reason": "sibling shot custody held"}, all_ids)
         dropped = [i for i in all_ids if i in set(row.get("spec_dropped") or [])]
         for i in dropped:
             if self.stills[i]["status"] == "PENDING":
                 self._unsent("stills", i, {"state": "FAILED", "reason": _spec_why(row)}, all_ids)
-        ids = [i for i in all_ids if i not in dropped]
+        ids = [i for i in all_ids if i not in dropped and i not in unsent]
         meta = {**meta, "ids": ids}
         if not jd:
+            held = self._detect_held(wid, row, meta) if row.get("custody_jobs") else set()
             for i in ids:
+                if i in held:
+                    continue
                 if row.get("state") == "DONE":   # F2: it ran; never refund or resend on missing evidence
                     if self.stills[i]["status"] == "PENDING":
                         self.set_status("stills", i, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
@@ -1038,6 +1057,14 @@ class Ctx:
     # -- video --
     def _proc_video(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
         all_ids, jd = list(meta["ids"]), str(row.get("job_dir") or "")
+        unsent = set(row.get("custody_unsent") or [])
+        for sid in all_ids:
+            if sid in unsent:
+                if wid in self.video[sid]["pending"]:
+                    self.video[sid]["pending"].remove(wid)
+                if self.video[sid]["status"] == "PENDING":
+                    self._unsent("video", sid, {"state": "NOT_RUN", "reason": "sibling shot custody held"}, all_ids)
+        all_ids = [i for i in all_ids if i not in unsent]
         children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
         reg = {str(c[0]) for c in children if c[1] in REGISTERED}
         dropped = {i for i in all_ids if i in set(row.get("spec_dropped") or [])}   # item 5b: never sent by this wave
