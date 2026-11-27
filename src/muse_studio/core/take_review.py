@@ -17,6 +17,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -42,7 +43,7 @@ def _map(value: Any) -> Mapping[str, Any]:
 
 
 def _num(value: Any) -> Optional[float]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return None
     return float(value)
 
@@ -166,14 +167,17 @@ def capped_reports(reports: Optional[Mapping[str, Any]], kept: Iterable[str]) ->
     out: Dict[str, Any] = dict(reports or {})
     for sid in kept:
         rec = out.get(sid)
-        end = kept_span(rec)[1]
-        if end is None or not isinstance(rec, Mapping):   # no end recorded: the reviewed span runs to the clip's end
+        if rec is None:
             continue
-        metrics = dict(_map(rec.get("metrics")))
+        # a reviewed take with an odd record reaches the master: hand it a well-formed one (the assembler reads
+        # metrics.trim_window as mappings)
+        metrics = dict(_map(_map(rec).get("metrics")))
         window = dict(_map(metrics.get("trim_window")))
-        old = _num(window.get("drift_cap_s"))
-        window["drift_cap_s"] = end if old is None else min(old, end)
-        out[sid] = {**rec, "metrics": {**metrics, "trim_window": window}}
+        end = kept_span(rec)[1]   # no end recorded: the reviewed span runs to the clip's end
+        if end is not None:
+            old = _num(window.get("drift_cap_s"))
+            window["drift_cap_s"] = end if old is None else min(old, end)
+        out[sid] = {**_map(rec), "metrics": {**metrics, "trim_window": window}}
     return out
 
 

@@ -55,6 +55,8 @@ def test_a_judged_pass_over_the_kept_span_needs_no_verdict():
     (_record(status="MAYBE"), "not a verdict"),
     (_record(window=[None, 4.0]), "kept span"),                                     # odd records hold, never crash
     (_record(window=["0", 4.0]), "kept span"),
+    (_record(window=[0.0, float("nan")]), "kept span"),                             # NaN is no span (json.loads accepts it)
+    (_record(window=[0.0, float("inf")]), "kept span"),
     ({"metrics": ["bad"]}, "no take-drift record"),
     ({"metrics": {"take_drift": ["bad"]}}, "no take-drift record"),
     ({"metrics": {"take_drift": {"status": "PASS", "version": TD.ANALYSIS_VERSION, "window": [0, 4]},
@@ -190,7 +192,8 @@ def test_the_master_cap_covers_every_kept_take_and_never_widens_an_earlier_one()
     assert out["S2"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
     assert out["S3"]["metrics"]["trim_window"]["drift_cap_s"] == 2.5       # an earlier, tighter cap stays
     assert out["S5"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
-    assert out["S4"] is None and out["S6"] == reports["S6"] and out["S7"] == "odd" and "S9" not in out
+    assert out["S4"] is None and "S9" not in out
+    assert out["S6"] == {"metrics": {"trim_window": {}}} and out["S7"] == {"metrics": {"trim_window": {}}}  # well-formed
     assert "drift_cap_s" not in reports["S2"]["metrics"]["trim_window"]    # the input is left alone
     assert TR.capped_reports(reports, ["S3"])["S2"] is reports["S2"]       # only the kept takes are touched
 
