@@ -38,12 +38,14 @@ try:
     from .delivery_packager import DeliveryPackager, PromoGateError
     from . import exposure as exposure_mod
     from . import jl_speech as jl_speech_mod
+    from . import foley_timing as foley_timing_mod
     from .srt_export import publish_delivered_srt
 except ImportError:
     from core.cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from core.delivery_packager import DeliveryPackager, PromoGateError
     from core import exposure as exposure_mod
     from core import jl_speech as jl_speech_mod
+    from core import foley_timing as foley_timing_mod
     from core.srt_export import publish_delivered_srt
 
 
@@ -1100,6 +1102,8 @@ class MasterAssembler:
         wr_cfg = (story_bible or {}).get("world_rules")
         wr_cfg = wr_cfg if isinstance(wr_cfg, dict) else {}
         jl_speech_on = jl_speech_mod.enabled(story_bible)   # jl_speech_v1: default OFF
+        foley_action_on = foley_timing_mod.enabled(story_bible)   # foley_on_action_v1: default OFF
+        foley_timing_log: Dict[str, str] = {}
         if include_narration_in_srt is None:
             include_narration_in_srt = bool(wr_cfg.get("srt_include_narration"))
         dissolve_len = cls.DISSOLVE_S if dissolve_s is None else max(0.0, float(dissolve_s))
@@ -1623,13 +1627,20 @@ class MasterAssembler:
             action_text = str(s.get("action_summary") or "")
             fired = CinemaAudioEngine.foley_kinds_for_text(action_text)
             foley_log[sid] = fired
-            sfx_events.extend(
-                CinemaAudioEngine.detect_foley_events(
-                    action_text,
-                    start_s=seg_start,
-                    duration_s=actual_seg_dur,
+            if foley_action_on and fired:
+                foley_events, foley_how = foley_timing_mod.events_for_shot(
+                    action_text, seg_start, actual_seg_dur, norm_jobs[idx_job]["raw_clip"], norm_jobs[idx_job]["trim_in"]
                 )
-            )
+                foley_timing_log[sid] = foley_how
+                sfx_events.extend(foley_events)
+            else:
+                sfx_events.extend(
+                    CinemaAudioEngine.detect_foley_events(
+                        action_text,
+                        start_s=seg_start,
+                        duration_s=actual_seg_dur,
+                    )
+                )
 
             # Chương (Chapters)
             ch_id = str(s.get("chapter_id") or "CH01")
@@ -1955,6 +1966,8 @@ class MasterAssembler:
             "dissolve_boundaries": dissolve_boundaries,
             "shot_timeline": shot_timeline,
         }
+        if foley_action_on:
+            report["foley_timing"] = foley_timing_log   # shot -> "motion" | "even"
         exposure = exposure_mod.exposure_report(
             {job["shot_id"]: y for job, y in zip(norm_jobs, clip_means)},
             {job["shot_id"]: d for job, d in zip(norm_jobs, norm_durs)},
