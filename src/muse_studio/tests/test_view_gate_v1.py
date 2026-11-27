@@ -153,3 +153,16 @@ def test_the_planner_honours_the_flag(tmp_path):
     off, on = refs(False), refs(True)
     assert any("__profile.png" in n for n in off)                  # flag OFF: the unapproved view is still a ref
     assert not any("__profile.png" in n for n in on)
+
+
+def test_a_codex_view_named_by_the_bible_is_gated_too(tmp_path):
+    """Codex review: turnaround_images pointing into anchors/views must not bypass the gate."""
+    anchors, char = _world(tmp_path)
+    view = _view(anchors, "profile", approval="pending agent creative review")
+    char["turnaround_images"] = {"profile": str(view)}                        # absolute path into the codex folder
+    assert KC._resolve_character_ref(char, "profile", anchors, True) == anchors / f"{CID}.png"
+    assert KC._resolve_character_ref(char, "profile", anchors, False) == view   # flag off: unchanged
+    char["turnaround_images"] = {"profile": f"views/{CID}__profile.png"}        # relative spelling
+    assert KC._resolve_character_ref(char, "profile", anchors, True) == anchors / f"{CID}.png"
+    assert vg.approve(anchors / "views", view.stem, "agent:tech-lead")[0]
+    assert KC._resolve_character_ref(char, "profile", anchors, True) == view

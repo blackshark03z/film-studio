@@ -533,26 +533,30 @@ class KeyframeComposer:
         """One view file of a character: the bible's configured name, then the ref_pack naming convention, then the
         codex_stills folder. ``None`` when none of them exists. ``view_gate`` (view_gate_v1): a codex_stills view is
         used only when it is approved, checked and unchanged (``studio_face.view_gate``)."""
+        views_dir = (Path(anchors_dir) / "views").resolve() if view_gate else None
+
+        def _gated(path: Path) -> bool:   # view_gate_v1: a file in the codex_stills folder, however named, must pass the gate
+            if views_dir is None or path.resolve().parent != views_dir:
+                return True
+            from studio_face import view_gate as _view_gate
+            return _view_gate.is_ref_ok(path)
+
         turnaround = char_info.get("turnaround_images")
         if isinstance(turnaround, dict) and turnaround.get(key):
             tp = cls._anchor_path(turnaround[key], anchors_dir)
-            if tp.is_file():
+            if tp.is_file() and _gated(tp):
                 return tp
         anchor_raw = char_info.get("anchor_image")
         if anchor_raw:
             anchor = cls._anchor_path(anchor_raw, anchors_dir)
             if anchor.is_file():
                 tp = ref_pack._view_target(anchors_dir, anchor, key)
-                if tp.is_file():
+                if tp.is_file() and _gated(tp):
                     return tp
         cid = str(char_info.get("id") or "")
         if cid:
             tp = Path(anchors_dir) / "views" / f"{cid}__{cls._CODEX_VIEW_NAMES.get(key, key)}.png"
-            if tp.is_file():
-                if view_gate:
-                    from studio_face import view_gate as _view_gate
-                    if not _view_gate.is_ref_ok(tp):
-                        return None
+            if tp.is_file() and _gated(tp):
                 return tp
         return None
 
