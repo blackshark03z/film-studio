@@ -37,6 +37,8 @@ try:
     from . import kf_staging
     from . import causal_state as _causal
     from . import location_graph as _lgraph
+    from . import set_facts_guard as _sfguard
+    from . import a1_fields as _a1
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
@@ -47,6 +49,8 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import kf_staging
     from core import causal_state as _causal
     from core import location_graph as _lgraph
+    from core import set_facts_guard as _sfguard
+    from core import a1_fields as _a1
     from core.screenplay_compiler import ScreenplayCompiler
 
 LENSES = ("continuity", "story_flow", "generability")
@@ -448,6 +452,15 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
     # a prop that left the story (thrown, pulled off, taken) must not reappear without a new tracked state
     out.extend(_prop_after_removal(beats, bible))
     out.extend(_prop_holder_findings(beats, bible))  # prop_holder_v1 (default OFF; empty when off)
+    if (bible.get("world_rules") or {}).get("craft_s2_v1") is True:
+        from .director_pass import scene_turn_findings
+        out.extend(_finding(f["code"], f["severity"], f["beat_id"], f["detail"])
+                   for f in scene_turn_findings(beats))
+        for prop in bible.get("props_ledger") or []:
+            if not _SIZE_WORDS.search(str(prop.get("description") or "")) and not any(
+                    f.get("class") == "PROP_NO_SIZE_WORD" and str(prop.get("id")) in str(f) for f in out):
+                out.append(_finding("PROP_NO_SIZE_WORD", "WARN", None,
+                                    f"{prop.get('id')}: author physical size in the prop description"))
 
     # must_show: each item needs one beat whose text covers at least half of its significant words
     for item in bible.get("must_show") or []:
@@ -1341,7 +1354,8 @@ def _checks_version(bible: Dict[str, Any]) -> str:
         from muse_studio.core import blocking as _blk
     except ImportError:  # pragma: no cover - legacy flat import path
         from core import blocking as _blk
-    changed = s1_enabled(bible) or _addr.enabled(bible) or _blk.edge_enabled(bible) or _stale.enabled(bible)
+    changed = (s1_enabled(bible) or _addr.enabled(bible) or _blk.edge_enabled(bible) or _stale.enabled(bible)
+               or _sfguard.enabled(bible) or _a1.enabled(bible))
     return CHECKS_VERSION_S1 if changed else CHECKS_VERSION
 
 
@@ -1350,6 +1364,23 @@ def _stale_rows(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str, 
     if not _stale.enabled(bible) or not _dw.enabled(bible):
         return []
     return [_finding(_stale.CODE, "HARD", r["beat_id"], _stale.message(r)) for r in _stale.locked(project_dir, bible, beats)]
+
+
+def _set_fact_rows(bible: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """world_rules.set_facts_guard_v1: one HARD finding per location fact that names a character (``fact_ref`` tells
+    the findings of one bible apart)."""
+    if not _sfguard.enabled(bible):
+        return []
+    return [{**_finding(_sfguard.CODE, "HARD", None, _sfguard.message(r)), "fact_ref": _sfguard.ref(r)}
+            for r in _sfguard.offending(bible)]
+
+
+def _story_rows(bible: Dict[str, Any], beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """world_rules.a1_fields_v1: HARD story-state findings (``fact_ref`` = the scene id, or character.fact)."""
+    if not _a1.enabled(bible):
+        return []
+    return [{**_finding(r["class"], "HARD", r["beat_id"], r["text"]), "fact_ref": r["ref"]}
+            for r in _a1.review_rows(beats)]
 
 
 SEGMENT_SPEAKER_MERGE = "SEGMENT_SPEAKER_MERGE"
@@ -1475,7 +1506,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
 
     t = time.perf_counter()
     first = (code_checks(beats, bible, manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
-             + _segment_rows(project_dir, bible, beats))
+             + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible) + _story_rows(bible, beats))
     phases["code_checks_1"] = round(time.perf_counter() - t, 3)
     lens_rows: List[Dict[str, Any]] = []
     if not code_only:
@@ -1566,11 +1597,11 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
 
     t = time.perf_counter()
     final = (code_checks(beats, bible, final_manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
-             + _segment_rows(project_dir, bible, beats))
+             + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible) + _story_rows(bible, beats))
     phases["code_checks_2"] = round(time.perf_counter() - t, 3)
     def key_of(f: Dict[str, Any]) -> Tuple[Any, ...]:
         # severity is part of the identity: a WARN that turns HARD in the fix round is a new open problem
-        return (f["class"], f["severity"], f.get("beat_id"), f.get("shot_id"))
+        return (f["class"], f["severity"], f.get("beat_id"), f.get("shot_id"), f.get("fact_ref"))
 
     still = {key_of(f) for f in final}
     findings: List[Dict[str, Any]] = []
