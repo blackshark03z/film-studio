@@ -2325,3 +2325,46 @@ def test_d27_a_real_spec_refusal_is_still_spec_failed(tmp_path):
     fake.spec_ok = False
     out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
     assert out["waves"]["w1"]["state"] == "FAILED" and "SPEC_FAILED" in str(out["waves"]["w1"])
+
+
+def test_speed_t_unkillable_producer_is_not_reported_as_stopped(monkeypatch):
+    import subprocess as sp
+
+    class Stuck:
+        pid = 4242
+        returncode = None
+
+        def communicate(self, *a, **k):
+            raise sp.TimeoutExpired("x", 1)
+
+        def kill(self):
+            pass
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(LR.subprocess, "Popen", lambda *a, **k: Stuck())
+    monkeypatch.setattr(LR, "_kill_tree", lambda pid: None)
+    monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
+    with pytest.raises(RuntimeError, match="did not die"):
+        LR.default_runner(["x"], None, {}, None, None, timeout_s=1)
+
+
+def test_speed_t_kwargs_runner_gets_the_producer_timeout(tmp_path):
+    seen: List[Any] = []
+    inner = Fake()
+
+    def wrapped(argv, cwd, env, stdin_text, err_path, **kw):
+        seen.append((list(argv)[2], kw.get("timeout_s")))
+        return inner(argv, cwd, env, stdin_text, err_path)
+
+    run(make_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900), wrapped)
+    assert [(m, t) for m, t in seen if t is not None] == [("muse_studio.pool_runner", 900.0)]
+
+
+def test_speed_t_unenforceable_timeout_is_reported(tmp_path):
+    fake = Fake()   # positional runner: cannot take timeout_s
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=900)
+    run(plan, fake)
+    rows = [json.loads(x) for x in (Path(plan["muse_film"]) / "timings.jsonl").read_text("utf-8").splitlines()]
+    assert [r["status"] for r in rows if r["stage"] == "lane_producer_timeout_unenforced"] == ["WARN"]

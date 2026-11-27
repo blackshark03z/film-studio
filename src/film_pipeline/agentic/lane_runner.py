@@ -390,6 +390,8 @@ def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, st
                     stdout, _ = p.communicate(timeout=30)
                 except Exception:   # noqa: BLE001 - a pipe held open by a grandchild must not hang the runner either
                     stdout = b""
+                if p.poll() is None:   # Codex H1: the root is still alive: do not report a stopped producer
+                    raise RuntimeError(f"producer pid {p.pid} did not die after producer_timeout_s kill; custody held")
                 if err_path:
                     err.write(b"\n[lane_runner] killed by producer_timeout_s after %d s\n" % int(timeout_s or 0))
             if (not timed_out and is_spawn_failure(p.returncode) and attempt < SPAWN_RETRIES
@@ -497,7 +499,8 @@ class LaneRunner:
         try:   # a runner that takes ``on_start`` reports its process pid (journalled for the producer, D13)
             params = inspect.signature(runner).parameters
             self._runner_reports_pid = "on_start" in params
-            self._runner_takes_timeout = "timeout_s" in params   # producer_timeout_s needs a runner that can enforce it
+            self._runner_takes_timeout = ("timeout_s" in params or any(
+                x.kind is inspect.Parameter.VAR_KEYWORD for x in params.values()))   # producer_timeout_s needs it
         except (TypeError, ValueError):
             self._runner_reports_pid = False
             self._runner_takes_timeout = False
@@ -2197,6 +2200,8 @@ class LaneRunner:
         self.logs.mkdir(parents=True, exist_ok=True)
         self.t_start = self.clock()
         self._resume()
+        if self.plan.get("producer_timeout_s", 0) > 0 and not self._runner_takes_timeout:   # Codex H2: say so, once
+            self._timing("lane_producer_timeout_unenforced", self.clock(), self.clock(), "WARN")
         self._save_state()
         qc_thread = None
         if self.plan["qc_async"] or self._qc_queue:   # Codex pre-1 M4: also when a QC_PENDING wave was restored
