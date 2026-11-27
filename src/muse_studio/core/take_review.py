@@ -66,10 +66,13 @@ def kept_span(record: Optional[Mapping[str, Any]]) -> Tuple[float, Optional[floa
     return start, end
 
 
-def hold_reason(record: Optional[Mapping[str, Any]]) -> str:
-    """Why this kept take needs a recorded verdict; "" when the take-drift gate really judged its kept span."""
+def hold_reason(record: Optional[Mapping[str, Any]], g4: bool = False) -> str:
+    """Why this kept take needs a recorded verdict; "" when the take-drift gate really judged its kept span.
+    ``g4`` (project ``gap_g4_v1`` ON): a record judged before G4 (no absolute-size / profile evidence) is not current."""
     from studio_face import take_drift
     face = _map(_map(_map(record).get("metrics")).get("face_identity"))
+    if g4 and face.get("characters") and face.get("gap_g4_v1") is not True:
+        return "face identity was judged before gap_g4_v1 (no profile/size evidence): run qc-audit again"
     if face.get("gap_g4_v1") is True and face.get("review_required") is True:
         return "; ".join(face.get("warnings") or ["UNVERIFIED_PROFILE: human identity review required"])
     drift = _map(_map(record).get("metrics")).get("take_drift")
@@ -80,6 +83,9 @@ def hold_reason(record: Optional[Mapping[str, Any]]) -> str:
         return why
     if drift.get("status") not in ("PASS", "FAIL"):
         return f"take-drift status {drift.get('status')!r} is not a verdict: run qc-audit again"
+    if g4 and drift.get("version") not in (take_drift.G4_VERSION, take_drift.G4_CRAFT_VERSION):
+        return (f"judged by take-drift version {drift.get('version')!r} before gap_g4_v1 (no absolute size check): "
+                "run qc-audit again")
     if drift.get("version") not in (take_drift.ANALYSIS_VERSION, take_drift.CRAFT_VERSION,
                                     take_drift.G4_VERSION, take_drift.G4_CRAFT_VERSION):
         return (f"judged by take-drift version {drift.get('version')!r}, current is {take_drift.ANALYSIS_VERSION}: "
@@ -101,8 +107,13 @@ def _sha(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _g4(project: Path) -> bool:
+    from studio_face.face_identity import gap_g4_for_project
+    return gap_g4_for_project(Path(project))
+
+
 def held_takes(manifest: Mapping[str, Any], clips: Mapping[str, Path],
-               reports: Optional[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
+               reports: Optional[Mapping[str, Any]], g4: bool = False) -> Dict[str, Dict[str, Any]]:
     """Shot id -> facts of every kept take that needs a verdict, in manifest order. ``clip_sha256`` None = unreadable."""
     out: Dict[str, Dict[str, Any]] = {}
     for shot in manifest.get("shots", []):
@@ -110,7 +121,7 @@ def held_takes(manifest: Mapping[str, Any], clips: Mapping[str, Path],
         if sid not in clips:
             continue
         record = (reports or {}).get(sid)
-        reason = hold_reason(record)
+        reason = hold_reason(record, g4=g4)
         if not reason:
             continue
         start, end = kept_span(record)
@@ -145,7 +156,7 @@ def check(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
     """{shot: facts + "status" + "why"} for every kept take that needs a verdict (nothing is written)."""
     recorded = _read(Path(project) / VERDICT_FILE)
     out: Dict[str, Dict[str, Any]] = {}
-    for sid, facts in held_takes(manifest, clips, reports).items():
+    for sid, facts in held_takes(manifest, clips, reports, g4=_g4(project)).items():
         rec = (recorded or {}).get(sid)
         rec = rec if isinstance(rec, dict) else {}
         verdict = str(rec.get("verdict") or "").upper()
@@ -206,7 +217,7 @@ def build(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
     if old is None:
         raise ValueError(f"{path} cannot be read: fix or delete it")
     shots: Dict[str, Any] = dict(old)
-    for sid, facts in held_takes(manifest, clips, reports).items():
+    for sid, facts in held_takes(manifest, clips, reports, g4=_g4(project)).items():
         prev = old.get(sid) if isinstance(old.get(sid), dict) else {}
         rec: Dict[str, Any] = {**facts, "verdict": "", "evidence": "", "reviewer": ""}
         if prev.get("verdict"):
@@ -242,7 +253,7 @@ def record(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path]
         raise ValueError("evidence is required (clip + timecode of what is seen in the kept span)")
     if not str(reviewer or "").strip() or len(str(reviewer).split()) != 1:
         raise ValueError("reviewer is one token: agent:<name> or human:<id>")
-    held = held_takes(manifest, clips, reports)
+    held = held_takes(manifest, clips, reports, g4=_g4(project))
     if shot not in held:
         raise ValueError(f"{shot!r} is not held for review; held: {', '.join(held) or 'none'}")
     if held[shot]["clip_sha256"] is None:

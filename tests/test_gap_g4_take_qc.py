@@ -293,7 +293,9 @@ def test_wiring_take_drift_key_carries_g4_version_only_when_flag_on():
     assert cli._take_drift_key({"world_rules": {**gate, "gap_g4_v1": True}}) == td.G4_VERSION
     assert cli._take_drift_key({"world_rules": {**gate, "gap_g4_v1": True, "craft_s2_v1": True}}) == td.G4_CRAFT_VERSION
     assert cli._take_drift_key({"world_rules": {**gate, "gap_g4_v1": "true"}}) == td.ANALYSIS_VERSION
-    assert cli._take_drift_key({"world_rules": {"gap_g4_v1": True}}) is None
+    assert cli._take_drift_key({"world_rules": {"gap_g4_v1": True}}) == td.G4_VERSION   # Codex r1 Medium 3
+    assert cli._take_drift_key({"world_rules": {"gap_g4_v1": True, "craft_s2_v1": True}}) == td.G4_CRAFT_VERSION
+    assert cli._take_drift_key({"world_rules": {}}) is None
     assert td.absolute_enabled({"take_drift_gate": td.G4_VERSION})
     assert not td.absolute_enabled({"take_drift_gate": td.ANALYSIS_VERSION})
 
@@ -306,3 +308,32 @@ def test_wiring_project_flag_reader(tmp_path):
     bad.mkdir()
     (bad / "story_bible.json").write_text("{not json", encoding="utf-8")
     assert fi.gap_g4_for_project(bad) is False
+
+
+# --- Codex review r1 fixes ---
+
+def test_r1_high1_interleaved_profile_scores_cannot_outvote_wrong_frontal_samples():
+    kw = track([.3, .35, .3, .35, .35, .35], profile_cos=.9)
+    kw["profiles"]["lead"][0] = [0., 0., .9]
+    kw["profiles"]["lead"][2] = [1., 0., .9]
+    r = fi.judge_take(**kw)
+    assert r["status"] == fi.REJECT
+
+
+def test_r1_high2_pre_g4_records_are_held_when_g4_is_on(tmp_path):
+    clip = tmp_path / "take.mp4"
+    clip.write_bytes(b"fixture")
+    old_face = {"status": "PASS", "characters": {"lead": {"status": "PASS"}}}
+    rec = {"metrics": {"face_identity": old_face, "trim_window": {"trim_in_s": 0., "trim_out_s": 3.},
+                       "take_drift": {"version": td.ANALYSIS_VERSION, "status": "PASS", "window": [0., 3.]}}}
+    assert tr.hold_reason(rec) == ""                       # flag OFF: unchanged
+    assert "gap_g4_v1" in tr.hold_reason(rec, g4=True)     # pre-G4 face record
+    g4_face = {**old_face, "gap_g4_v1": True}
+    rec2 = {"metrics": {**rec["metrics"], "face_identity": g4_face}}
+    assert "absolute size" in tr.hold_reason(rec2, g4=True)  # pre-G4 drift version
+    rec3 = {"metrics": {**rec2["metrics"], "take_drift": {**rec["metrics"]["take_drift"], "version": td.G4_VERSION}}}
+    assert tr.hold_reason(rec3, g4=True) == ""
+    manifest, clips, reports = {"shots": [{"shot_id": "S1"}]}, {"S1": clip}, {"S1": rec}
+    assert tr.check(tmp_path, manifest, clips, reports) == {}
+    (tmp_path / "story_bible.json").write_text(json.dumps({"world_rules": {"gap_g4_v1": True}}), encoding="utf-8")
+    assert tr.check(tmp_path, manifest, clips, reports)["S1"]["status"] == "PENDING"
