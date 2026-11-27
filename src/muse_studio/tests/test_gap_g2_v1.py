@@ -457,3 +457,23 @@ def test_review_rows_unchanged_with_the_flag_off():
     manifest = {"shots": intercut_shots(bible())}
     rows = SR.scene_rows(manifest, bible(on=None))
     assert [key for key, _ in rows] == ["SC1", "SC1@L2", "SC1#2", "SC1@L2#2"]
+
+
+# ------------------------------------------------------------------------- coordinator wiring (preprod hooks 1 and 3)
+def test_wiring_preprod_review_reports_group_and_size_rows_only_with_the_flag():
+    from muse_studio.core import preprod_review as PR
+    for beats, code in ((three_people(), "GROUP_SHOT_MISSING"),
+                        (sized("Close-up", "Wide Shot", "Close-up", "Wide Shot"), "SIZE_REVERSAL")):
+        on = [f for f in PR.code_checks(beats, bible()) if f["class"] == code]
+        assert len(on) == 1 and on[0]["severity"] == "WARN"
+        assert not [f for f in PR.code_checks(beats, bible(on=None)) if f["class"] == code]
+
+
+def test_wiring_director_scene_blocking_accepts_a_strand_key_only_with_the_flag():
+    from muse_studio.core import preprod_director as PD
+    beats = intercut()
+    strand = next(k for k in blk.strand_keys(beats, bible()) if "@" in k)
+    op = {"scene_id": strand, "present": [BOB], "marks": {}}
+    PD._op_scene_blocking(bible(), beats, op)
+    with pytest.raises(PD.PatchError):
+        PD._op_scene_blocking(bible(on=None), beats, op)

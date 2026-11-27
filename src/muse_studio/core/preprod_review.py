@@ -40,6 +40,7 @@ try:
     from . import set_facts_guard as _sfguard
     from . import a1_fields as _a1
     from . import gap_g1 as _g1
+    from . import blocking as _blk
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
@@ -53,6 +54,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import set_facts_guard as _sfguard
     from core import a1_fields as _a1
     from core import gap_g1 as _g1
+    from core import blocking as _blk
     from core.screenplay_compiler import ScreenplayCompiler
 
 LENSES = ("continuity", "story_flow", "generability")
@@ -542,6 +544,13 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
     # location_graph_v1 (default OFF; empty when off): unmapped trips, time of day without a plate variant
     out.extend(_finding(code, "WARN", bid, text, sid) for code, bid, text, sid in _lgraph.review(beats, bible, manifest))
     out.extend(_presence_hidden_findings(bible, manifest))   # blocking_v1 on + presence_edge_v1 off only
+    # gap_g2_v1 (default OFF; both lists are empty when off): 3+ present with no group shot, unmotivated size reversals
+    for f in _blk.group_fill_findings(bible, beats):
+        out.append(_finding(f["code"], "WARN", f.get("beat_id"),
+                            f"{f['why']} (scene {f['scene']}, present {', '.join(map(str, f['present']))})"))
+    for f in _blk.size_progression_findings(bible, beats):
+        out.append(_finding(f["code"], "WARN", f.get("beat_id"),
+                            f"{f['why']} (scene {f['scene']}: {' -> '.join(f['sizes'])})"))
     return out
 
 
