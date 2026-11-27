@@ -42,7 +42,7 @@ try:
     from .core.video_processor import VideoProcessor
     from .core.queue_dispatcher import QueueDispatcher
     from .core.master_assembler import MasterAssembler
-    from .core import take_review
+    from .core import take_review, take_verdict
     from .core.local_api_guard import LocalApiGuard, local_hosts, local_origins
 except ImportError:
     from core.config import (
@@ -55,7 +55,7 @@ except ImportError:
     from core.video_processor import VideoProcessor
     from core.queue_dispatcher import QueueDispatcher
     from core.master_assembler import MasterAssembler
-    from core import take_review
+    from core import take_review, take_verdict
     from core.local_api_guard import LocalApiGuard, local_hosts, local_origins
 
 app = FastAPI(title="Muse Video Studio", version="1.0.0")
@@ -518,6 +518,13 @@ async def merge_videos(project_id: str):
             status_code=409,
             detail="TAKE_DRIFT_REVIEW_PENDING: take_drift_gate_v1 is on; assemble with `cli assemble`, which "
                    "applies the QC trim and the take review",
+        )
+    if take_verdict.enabled(bible):
+        # take_verdict_v1: verdicts are checked only by `cli assemble`; this merge path reads none, so it fails closed
+        raise HTTPException(
+            status_code=409,
+            detail="TAKE_VERDICT_MISSING: take_verdict_v1 is on; assemble with `cli assemble`, which checks the "
+                   "recorded take verdicts",
         )
     if manifest_p.exists():
         manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
