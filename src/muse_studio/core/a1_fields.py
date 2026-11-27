@@ -358,7 +358,7 @@ def review_rows(beats: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
             if day_a != day_b:
                 return day_a < day_b
             if a["scene"] != b["scene"] and (a["flashback"] or b["flashback"]):
-                return False   # a flashback of the same day: no order is known
+                return a["kind"] == "reveals" and a["i"] < b["i"]   # no story order known: two reveals still clash
         return a["i"] < b["i"]
 
     events.sort(key=lambda e: e["i"])

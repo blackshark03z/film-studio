@@ -445,6 +445,14 @@ def test_a_frozen_beat_and_fill_take_new_story_fields_only_with_the_flag(flag, d
 
 
 # ------------------------------------------------------------------------------------------------ review round 1
+def test_two_flashbacks_of_one_day_cannot_both_reveal_the_same_fact():
+    reveal = {"reveals": [dict(KNOW)]}
+    two = [_s("B1", "S1", 5), _s("B2", "S2", 1, is_flashback=True, **reveal),
+           _s("B3", "S3", 1, is_flashback=True, **reveal)]
+    assert _classes(two) == [(a1.KNOWN_EARLY, "B3")]
+    assert _classes(two[:3:2] + [_s("B4", "S4", 5, knows=[dict(KNOW)])]) == []
+
+
 def test_a_scene_that_comes_back_on_an_earlier_day_is_reported():
     beats = [_s("B1", "S1", 1), _s("B2", "S2", 2), _s("B3", "S1", 1)]
     assert _classes(beats) == [(a1.DAY_ORDER, "B3")]

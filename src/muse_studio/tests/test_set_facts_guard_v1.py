@@ -154,11 +154,16 @@ def test_two_letter_names_are_caught_case_sensitively():
                            {"id": "CHAR_B", "name": "Bo Reed"}]
     bible["locations"].append({"id": "LOC_DINER", "name": "Bo Diner Counter"})
     assert [(r["index"], r["characters"]) for r in guard.offending(bible)] == [
-        (0, ["CHAR_L (Li)"]), (3, ["CHAR_D (Max)"])]
+        (0, ["CHAR_L (Li)"]), (3, ["CHAR_D (Max)"]), (5, ["CHAR_B (Bo Reed)"])]
     assert guard.named_in("Wu leans on the rail", bible) == ["CHAR_W (Dr. Wu)"]
     assert guard.named_in("Bo sits on a stool", bible) == ["CHAR_B (Bo Reed)"]
     _, errs = _apply(bible, _op(["Li by the door"]))
     assert errs and "still names CHAR_L" in errs[0]
+    # review round 2: a place word elsewhere in the clause does not hide the name; an article is not a name
+    assert guard.named_in("Bo stands at the diner door", bible) == ["CHAR_B (Bo Reed)"]
+    bible["characters"].append({"id": "CHAR_N", "name": "An Nguyen"})
+    assert guard.named_in("An iron gate stands screen-left", bible) == []
+    assert guard.named_in("Nguyen stands screen-left", bible) == ["CHAR_N (An Nguyen)"]
 
 
 def test_a_refinish_keeps_the_guard_of_the_current_bible(tmp_path):

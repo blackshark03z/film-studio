@@ -16,7 +16,8 @@ FIELDS = ("set_facts", "reverse_facts")
 # Words of a role name ("The Referee", "Man from the Bank") that name nobody on their own.
 _NOT_A_NAME = frozenset(("the", "and", "for", "from", "with"))
 # Title-case two-letter words of a longer name that are not the name ("Dr. Wu", "Girl In Red").
-_NOT_A_SHORT_NAME = frozenset(("Dr", "Mr", "Ms", "Jr", "Sr", "St", "Of", "In", "On", "At", "To", "By"))
+_NOT_A_SHORT_NAME = frozenset(("Dr", "Mr", "Ms", "Jr", "Sr", "St", "Of", "In", "On", "At", "To", "By", "An", "As",
+                               "If", "It", "No", "So", "We", "He", "Be", "Do", "Or", "Up", "Us", "My", "Is"))
 
 # The bible task's set_facts rule, flag off / flag on.
 RULE_OFF = "(who stands where, fixed objects)"
@@ -39,7 +40,7 @@ def _short_names(char: Mapping[str, Any]) -> set:
     for name in still_scope.full_names(char):
         words = _words(name)
         out.update(w for w in words
-                   if len(w) == 2 and (len(words) == 1 or (w.istitle() and w not in _NOT_A_SHORT_NAME)))
+                   if len(w) == 2 and w not in _NOT_A_SHORT_NAME and (len(words) == 1 or w.istitle()))
     return out
 
 
@@ -49,7 +50,6 @@ def named_in(fact: str, bible: Mapping[str, Any]) -> List[str]:
     chars = bible.get("characters") or []
     named = still_scope.person_matcher(bible)
     shorts = set().union(*[_short_names(c) for c in chars])
-    long_names = still_scope.name_words([n for c in chars for n in still_scope.full_names(c)])
     places = [str(loc.get("name") or "") for loc in bible.get("locations") or [] if isinstance(loc, Mapping)]
     said: set = set()
     said_short: set = set()
@@ -58,9 +58,10 @@ def named_in(fact: str, bible: Mapping[str, Any]) -> List[str]:
             said |= named(clause)
         words = set(_words(clause))
         hit = words & shorts
-        for place in places:   # a short word of a location name is the place when the clause names more of it
-            if (still_scope.name_words([place]) - long_names) & {w.lower() for w in words}:
-                hit -= set(_words(place))
+        for place in places:   # a short word is the place only inside the whole location name ("the Bo Diner counter")
+            pw = _words(place)
+            if pw and re.search(r"\b" + r"\W+".join(map(re.escape, pw)) + r"\b", clause, re.I):
+                hit -= set(pw)
         said_short |= hit
     said -= _NOT_A_NAME
     return [f"{c.get('id')} ({c.get('name')})" for c in chars
