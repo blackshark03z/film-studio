@@ -610,7 +610,8 @@ class ScreenplayCompiler:
         if not beat.get("dialogue") or not label or not isinstance(cid, str) or cid not in char_map:
             return None
         named = [k for k, c in char_map.items() if label in (str(c.get("name") or "").lower(), k.lower())] or [
-            k for k, c in char_map.items() if label in str(c.get("name") or "").lower() or label in k.lower()]
+            k for k, c in char_map.items()
+            if re.search(rf"\b{re.escape(label)}\b", f"{c.get('name') or ''} {k}".lower().replace("_", " "))]
         if cid in named:
             return None
         return char_map[cid], (char_map[named[0]] if named else {})

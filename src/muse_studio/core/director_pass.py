@@ -2110,8 +2110,9 @@ def _split_beat(anchor, i: int, n: int, part: str, listener: Optional[str], cast
         args = dict(framing="Medium Shot" if tightness(framing) > TIGHTNESS["MS"] else framing,
                     action=f"{cast.name(spk_id) if spk_id else speaker or 'The speaker'} keeps talking, same place "
                            f"and posture.",
-                    characters=list(anchor.get("characters_present") or []), lead_face=True,
-                    generability=("GREEN", "same set-up as the line it continues"))
+                    characters=[c for c in anchor.get("characters_present") or []
+                                if c not in [str(x) for x in (anchor.get("blocking") or {}).get("exits") or []]],
+                    lead_face=True, generability=("GREEN", "same set-up as the line it continues"))
     beat = _base_fill(anchor, "line_split", n, cfg, reason=reason, series="split", **args)
     for key in ("duration_s", "target_trim_duration_s"):   # the line sets the length, as on any dialogue shot
         beat.pop(key, None)

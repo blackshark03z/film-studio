@@ -315,3 +315,15 @@ def test_an_exact_name_wins_over_a_longer_name_that_contains_it():
     chars = {"CHAR_ANN": {"id": "CHAR_ANN", "name": "Ann"}, "CHAR_ANNA": {"id": "CHAR_ANNA", "name": "Anna"}}
     beat = {"speaker": "Ann", "dialogue": "Wait.", "on_camera_listener": "CHAR_ANNA"}
     assert ScreenplayCompiler.listener_shot_cast(beat, chars) == (chars["CHAR_ANNA"], chars["CHAR_ANN"])
+
+def test_a_short_speaker_name_matches_whole_words_only():
+    chars = {"CHAR_ANN_SMITH": {"id": "CHAR_ANN_SMITH", "name": "Ann Smith"},
+             "CHAR_ANNA_JONES": {"id": "CHAR_ANNA_JONES", "name": "Anna Jones"}}
+    beat = {"speaker": "Ann", "dialogue": "Wait.", "on_camera_listener": "CHAR_ANNA_JONES"}
+    assert ScreenplayCompiler.listener_shot_cast(beat, chars) == (chars["CHAR_ANNA_JONES"], chars["CHAR_ANN_SMITH"])
+
+
+def test_a_speaker_tail_without_a_listener_does_not_bring_back_who_left():
+    beats = _beats(LONG_SENTENCE, blocking={"exits": ["CHAR_IVAN"]})
+    tail = _by_id(_pass(beats, _bible(blocking_v1=True)))["B2__dp_split1"]
+    assert "on_camera_listener" not in tail and "CHAR_IVAN" not in tail["characters_present"]
