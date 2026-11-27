@@ -77,3 +77,29 @@ def test_the_second_anchor_is_the_second_person(tmp_path):
     shot = _compile(tmp_path, LISTED)
     assert shot["primary_character_id"] == "CHAR_ANDRE"
     assert "bryce.png" in _names(shot["extra_refs"]) and "crowd.png" not in _names(shot["extra_refs"])
+
+
+def test_a_wide_group_prompt_gives_identity_slots_to_people_only():
+    from muse_studio.core.keyframe_composer import KeyframeComposer
+    chars = {c["id"]: c for c in _bible()["characters"]}
+    blk = {"in_frame": ["CHAR_CROWD", "CHAR_ANDRE", "CHAR_BRYCE", "CHAR_DEB"], "marks": {}}
+    text = KeyframeComposer._group_subject(blk, chars, None, "", "CH01", {}, 3)
+    assert text.count("matches their identity reference") == 3 and text.count("drawn from this description only") == 1
+    plain = {**blk, "in_frame": ["CHAR_ANDRE", "CHAR_BRYCE", "CHAR_DEB", "CHAR_KID"]}
+    assert KeyframeComposer._group_subject(plain, chars, None, "", "CH01", {}, 3).count("matches their identity") == 3
+
+
+def test_a_crowd_at_the_edge_keeps_its_clause_but_takes_no_reference(tmp_path):
+    import json
+    import test_presence_edge_v1 as pe
+    from muse_studio.core.keyframe_composer import KeyframeComposer
+    root = pe._porch(tmp_path)
+    doc = json.loads((root / "story_bible.json").read_text(encoding="utf-8"))
+    for c in doc["characters"]:
+        if c["id"] == pe.B:
+            c["kind"] = "extra"
+    (root / "story_bible.json").write_text(json.dumps(doc), encoding="utf-8")
+    plans = pe._kf(root)
+    kf = next(k for kid, k in plans.items() if "__medium_shot__CHAR_ANDRE__" in kid)
+    assert "stays partly in frame at the screen-left edge" in kf.prompt     # frame and video prompt agree
+    assert "bryce.png" not in [Path(r).name for r in kf.reference_images]

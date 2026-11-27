@@ -453,8 +453,14 @@ class KeyframeComposer:
         from muse_studio.core.screenplay_compiler import ScreenplayCompiler
 
         parts = []
-        for i, cid in enumerate(dict.fromkeys(blk.get("in_frame") or [])):
+        in_frame = list(dict.fromkeys(blk.get("in_frame") or []))
+        people = any(not is_extra(char_map.get(c) or {}) for c in in_frame)
+        slot = 0   # identity slots go to people in order; a crowd beside them is drawn from its description
+        for cid in in_frame:
             c = char_map.get(cid, {})
+            crowd = people and is_extra(c)
+            i = max_refs if crowd else slot
+            slot += 0 if crowd else 1
             if cid == primary_cid and primary_look:
                 look = primary_look
             else:
@@ -758,8 +764,7 @@ class KeyframeComposer:
             edge_side: Dict[str, str] = {}
             if edge_on and blk is not None and blk.get("edge") and not (is_prop_insert or state_insert or empty_scene or authored_insert):
                 edge_side = {str(c): str((blk.get("edge_side") or {}).get(c) or "") for c in blk["edge"]}
-                edge_side = {c: sd for c, sd in edge_side.items()
-                             if sd in ("left", "right") and c in char_map and not is_extra(char_map[c])}
+                edge_side = {c: sd for c, sd in edge_side.items() if sd in ("left", "right") and c in char_map}
             hand_appearance_ref = None
             refs: List[Path] = []
             packed: List[ref_pack.Ref] = []
@@ -793,7 +798,8 @@ class KeyframeComposer:
                     prop_insert=(is_prop_insert and not state_insert) or insert_hand,
                     state_insert=state_insert or rest_insert or (authored_insert and not insert_hand), empty_scene=empty_scene,
                     **({"location_plate": blk_plate} if blk_plate is not None else {}),
-                    **({"edge": edge_side} if edge_side else {}),
+                    **({"edge": {c: sd for c, sd in edge_side.items() if not is_extra(char_map.get(c) or {})}}
+                       if edge_side else {}),   # a crowd keeps its edge clause but takes no reference slot
                 )
                 if authored_insert:   # no detail plate drawn: select_refs falls back to the master (the wide); never pass that
                     packed = [r for r in packed if r.kind != "location" or r.path.name.endswith("__detail_plate.png")]
@@ -825,6 +831,8 @@ class KeyframeComposer:
                     if cp:
                         refs.append(cp)
                 for cid in (edge_side if refs else {}):   # presence_edge_v1: secondary, only after the subject's ref
+                    if is_extra(char_map.get(cid) or {}):
+                        continue   # a crowd keeps its edge clause but never takes a person's reference slot
                     cp = cls._resolve_character_ref(char_map.get(cid), framing, anchors_dir, view_gate_on)
                     if cp and cp not in refs:
                         refs.append(cp)

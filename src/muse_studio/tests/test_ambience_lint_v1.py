@@ -152,3 +152,15 @@ def test_non_vocal_ambience_is_returned_unchanged(ambient):
 def test_nothing_left_falls_back_to_a_neutral_tone():
     assert ambience_lint.lint("crowd chanting")[0] == ambience_lint.NEUTRAL_AMBIENCE
     assert ambience_lint.lint("no voices, crowd noise")[0] == f"{ambience_lint.NEUTRAL_AMBIENCE}, no voices"
+
+
+@pytest.mark.parametrize("ambient", [
+    "murmur from the stream, crickets", "no intelligible speech", "without any additional voices",
+    "no discernible chatter, wind",
+])
+def test_round_two_non_vocal_and_negated_items_stay(ambient):
+    assert ambience_lint.lint(ambient) == (ambient, [])
+
+
+def test_a_named_person_still_voices_a_nature_phrase():
+    assert ambience_lint.lint("a man whispering from the trees, crickets") == ("crickets", ["a man whispering from the trees"])

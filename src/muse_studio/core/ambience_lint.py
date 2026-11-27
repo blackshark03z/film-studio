@@ -46,12 +46,14 @@ _NATURE = (r"(?:birds?|insects?|crickets?|cicadas?|frogs?|gulls?|wind|breeze|lea
 _FIGURE = (r"(?:sing(?:s|ing)?|chatter(?:s|ing)?|whisper(?:s|ing)?|murmur(?:s|ing)?|cry(?:ing)?|cries|"
            r"scream(?:s|ing)?|laugh(?:s|ing|ter)?|babbl(?:e|es|ing)|grunt(?:s|ing)?)")
 _NATURE_PHRASE = re.compile(
-    rf"\b{_NATURE}\s+{_FIGURE}\b|\b{_FIGURE}\s+(?:of\s+(?:(?:the|a)\s+)?)?{_NATURE}\b", re.IGNORECASE)
+    rf"\b{_NATURE}\s+{_FIGURE}\b|\b{_FIGURE}\s+(?:(?:of|from)\s+(?:(?:the|a)\s+)?)?{_NATURE}\b", re.IGNORECASE)
 # an item that names a person keeps its voice whatever else it names ("a man whispering from the trees")
 _PERSON = re.compile(
     r"\b(?:man|men|woman|women|boys?|girls?|people|person|someone|somebody|child|children|kids?|crowds?|workers?)\b",
     re.IGNORECASE)
-_MODIFIER = r"(?:(?:any|human|background|audible|distant|spoken|crowd|other|loud|nearby|off-screen)\s+)*"
+_MODIFIER = (r"(?:(?:any|human|background|audible|distant|spoken|crowd|other|loud|nearby|off-screen|intelligible|"
+             r"additional|discernible|discernable|clear|recognizable|identifiable|understandable|distinct|foreground|"
+             r"close|near|extra|more)\s+)*")
 _NEGATED = re.compile(
     rf"\b(?:no|without)\s+{_MODIFIER}[\w-]+(?:\s+(?:or|nor|and no)\s+{_MODIFIER}[\w-]+)*", re.IGNORECASE)
 _SPLIT = re.compile(r"\s*(?:[;,]|\.(?=\s))\s*")
