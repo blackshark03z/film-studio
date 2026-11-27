@@ -23,6 +23,7 @@ import json
 import re
 import shutil
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -1774,10 +1775,34 @@ def coverage_check(segments: List[Dict[str, Any]], beats: List[Dict[str, Any]]) 
         " ".join(_norm_tokens(" ".join([b.get("dialogue") or "", b.get("narration") or "",
                                         " ".join(b.get("sound_cues") or [])])))
         for b in beats)
+    seg_tokens = {s["id"]: _norm_tokens(s["text"].strip("[]")) for s in segments}
+    seg_pos = {s["id"]: i for i, s in enumerate(segments)}
+
+    def _in_order(part: List[str], whole: List[str]) -> bool:
+        it = iter(whole)
+        return all(t in it for t in part)
+
+    def _held_by_own_beats(sid: str) -> bool:
+        # a restaged beat may split one line into narration + dialogue in another order ('Then,' / '"Your daddy..."',
+        # '"I know..." she said, "and..."'): the line still counts when its beats hold every word of the segments they
+        # carry (multiset: a dropped word fails) and each field keeps the source word order (a word swapped between
+        # or inside the lines, "He kept the farm. She sold the house.", fails)
+        own = [b for b in beats if sid in (b.get("segment_ids") or [])]
+        if not own:
+            return False
+        ids = sorted(dict.fromkeys(x for b in own for x in b.get("segment_ids") or []),
+                     key=lambda x: seg_pos.get(x, len(seg_pos)))
+        source = [t for x in ids for t in seg_tokens.get(x, [])]
+        fields = [_norm_tokens(str(t)) for b in own
+                  for t in [b.get("dialogue"), b.get("narration"), *(b.get("sound_cues") or [])] if t]
+        if Counter(source) - Counter(t for f in fields for t in f):
+            return False
+        return all(_in_order(f, source) for f in fields)
+
     text_missing = []
     for s in segments:
-        toks = _norm_tokens(s["text"].strip("[]"))
-        if toks and " ".join(toks) not in corpus:
+        toks = seg_tokens[s["id"]]
+        if toks and " ".join(toks) not in corpus and not _held_by_own_beats(s["id"]):
             text_missing.append(s["id"])
     dialogue_segments = sum(1 for b in beats for _ in [0] if b.get("dialogue"))
     return {
