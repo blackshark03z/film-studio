@@ -1061,6 +1061,7 @@ class ParallelPoolEngine:
                                 dest_p = dirs["keyframes"] / f"{kf_id}.png"
                                 write_design_bytes(project_dir, dest_p, src_p.read_bytes())
                                 kf_index[kf_id] = str(dest_p)
+                                KeyframeComposer.stamp_shot_bindings(project_dir, manifest, kf_id, dest_p, kf_index)
                                 report["keyframes_generated"].append(str(dest_p))
                                 for w in kfm.get("warnings", []):    # KF_EXPOSURE_LOW: a warning, the still is kept
                                     report.setdefault("warnings", []).append({**w, "id": kf_id})
