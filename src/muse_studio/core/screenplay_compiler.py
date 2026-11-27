@@ -456,9 +456,10 @@ class ScreenplayCompiler:
     # silent-shot check: a negated or held-still mouth ("no mouth movement", "lips pressed together", "closed-mouth
     # smile") is not authored lip movement, so it must not switch the lip lock to the weaker silent-mouth clause
     _MOUTH_NEGATED_RE = re.compile(
-        r"\b(?:no|not|without|never|nor)\s+(?:\w+\s+){0,2}(?:mouth(?:s|ing)?|lips?|jaws?)\b"
+        r"\b(?:no|not|without|never|nor)\s+(?:(?!(?:stop|ceas|quit|fail)\w*)\w+\s+){0,2}(?:mouth(?:s|ing)?|lips?|jaws?)\b"
         r"|\b(?:mouths?|lips?|jaws?)\s+(?:stays?\s+|remains?\s+|is\s+|are\s+|kept\s+|held\s+)?"
-        r"(?:closed|shut|sealed|still|motionless|pressed|clenched|tight|together)\b"
+        r"(?:closed|shut|sealed|still(?!\s+(?:mov|trembl|quiver|shak|part|open|work|twitch|form|shap|mouth|whisper|speak|talk))"
+        r"|motionless|pressed|clenched|tight|together)\b"
         r"|\b(?:closed|shut|sealed)[- ](?:mouths?|lips?)\b|\btight[- ]lipped\b", re.I)
 
     @classmethod
@@ -1164,13 +1165,15 @@ class ScreenplayCompiler:
                 prop_notes, prop_tag = "", "default"
             prop_state_carried = ""
             if not stage:
-                prop_state_carried = kf_staging.carried_state_text(
-                    carried_props.at(
-                        b.get("prop_source_beat_id") or beat_id,
-                        chapter_id,
-                        is_pre_anchor_fill=(not prop_beat_id and not b.get("prop_source_beat_id")),
-                    )
+                carried_here = carried_props.at(
+                    b.get("prop_source_beat_id") or beat_id,
+                    chapter_id,
+                    is_pre_anchor_fill=(not prop_beat_id and not b.get("prop_source_beat_id")),
                 )
+                if loc_id and carried_here:   # prop `locations`: a prop that lives elsewhere is not carried out of this scene
+                    elsewhere = {str(p.get("id") or "") for p in props_ledger or [] if cls._prop_elsewhere(p, loc_id)}
+                    carried_here = [c for c in carried_here if c[0] not in elsewhere]
+                prop_state_carried = kf_staging.carried_state_text(carried_here)
             ambient = loc_info.get("ambient_sound") or cls.DEFAULT_AMBIENT_BY_LOC.get(
                 loc_id, "quiet realistic interior ambient tone"
             )
@@ -1651,14 +1654,15 @@ class ScreenplayCompiler:
             # keyframe_bindings (L71): the sidecar says under which key a shot-id still was drawn. A stale record means the
             # still predates this shot's key: it is not bound (the key path redraws), and the warning stays.
             shot_bind = _kfb.status((keyframe_bindings or {}).get(shot_id), (keyframes_map or {}).get(shot_id), kf_key) \
-                if (blk and keyframes_map and shot_id in keyframes_map) else "unknown"
+                if (keyframes_map and shot_id in keyframes_map) else "unknown"
             if keyframes_map and shot_id in keyframes_map and shot_bind != "stale":
                 resolved_first_frame = keyframes_map[shot_id]
                 if blk and shot_bind != "current" and keyframes_map.get(kf_key) != resolved_first_frame:
                     # the shot-id binding wins (lane contract) but may predate this blocking: say so, never silently
                     blk["warnings"].append("BLOCKING_STILL_PREDATES")
             elif shot_bind == "stale" and kf_key not in keyframes_map and not is_prop_insert:
-                blk["warnings"].append("BLOCKING_STILL_PREDATES")   # unbound: redraw under this key
+                if blk:
+                    blk["warnings"].append("BLOCKING_STILL_PREDATES")   # unbound: redraw under this key
                 resolved_first_frame = (str(anchors_dir / Path(anchor_file).name) if anchors_dir and anchor_file
                                         else anchor_file)
             elif keyframes_map and kf_key in keyframes_map:
