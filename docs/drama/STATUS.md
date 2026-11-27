@@ -21,6 +21,14 @@
   Coordinator then reviews the diff, reruns tests, commits on the branch and merges (flags OFF; s3 on frozen rt).
 - agy packs D/A/B/C (docs/production/AGY_WORKPACKS_20261127.md) handed to the Owner to run in agy; reports land in
   D:/film-work/_agy/<pack>/REPORT.md, Claude + Codex review before merge.
+- 2026-11-27 ~18:20Z s3 HARD defect (s3-exec report): still "Layout:" line copies location set_facts that place
+  named characters (strangers S019, duplicate Andre S023/S031, swapped Bryce/Andre S027) and still Starting-state +
+  prop sheet carry an off-frame prop (truck in the gym, S023/S027). Decision: s3 blocker, so fixed now in code
+  behind world_rules.still_scope_v1 (composer + ref_pack._prop_refs only, stills only, manifest unchanged); branch
+  claude/still-scope-v1, Codex implements in D:/film-work/_wt_codex_stillscope (brief
+  D:/film-work/_codex/still_scope/prompt.md), coordinator reviews, merges, builds rt -39; s3 sets the flag and
+  requeues the 4 shots (2 tries). S022__dp_travel1 + S022b__dp_movement1 cut (no VO, covered by S022/S022b).
+  Lesson OPEN: the preprod stage should block set_facts that name characters (validator, after s3).
 
 # 2026-11-27 late night — parallel WPs for every open gap of the craft study (coordinator local_422d2b37)
 - main 4db19d82: source_guard fix (WP-MF) merged; s3 executor restarted in the main checkout = local_74a65fba
