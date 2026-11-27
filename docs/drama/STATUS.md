@@ -36,6 +36,13 @@
   off-set (S023-S033); S037/S041/S042 keep the truck (state says "at the frame edge"). rt -40 = c1f99daf
   (tag studio-rt-20261127-40) -> s3-exec uses -40, sets the flag, re-designs + requeues S019/S023/S027/S031.
   Codex loop for still_scope closed (2 rounds: impl review + this fix; no r2 review per scope freeze).
+- 2026-11-27 ~20:30Z speed-t (NOW-6) MERGED to main 994aef55 with flag speed_t_v1 OFF (speed-t-fix session,
+  branch claude/speed-t-recovery-e758e0 @612f1a42): custody keyed by each job's own recorded shot ids, 2 original
+  High + 3 r1 High + r2-H2 closed with regression tests; 300 lane tests pass on the merged tree. OPEN High r2-H1:
+  a held job that settles on the next restart drops its facts and the old wave is resent -> do NOT turn speed_t_v1
+  on for a real run until a short Opus WP + 1 Codex round closes it (post-s3). Notes: SPEED_T_RECOVERY.md in the
+  coordinator's shared notes folder. preprod-guard: item 1 committed 5da23024 on its branch, item 2 (a1_fields_v1)
+  in its full test run.
 - 2026-11-27 ~19:35Z agy packs reviewed (Codex sol r1, reviews in D:/film-work/_agy/<pack>/REVIEW_r1.md):
   - MERGED (pushed, main 6ba10189): Pack D test-reliability 7518dee6 (NO_HIGH); Pack B SDH dea9596f (flag sdh_v1
     OFF, NO_HIGH; OPEN Mediums: bgm_file music stop/start false cues, ON PHONE label needs model_first_preprod_v1,
