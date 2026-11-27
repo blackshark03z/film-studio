@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import framing_gate
-from .director_pass import DirectorPassConfig, run_director_pass
+from .director_pass import LINE_SPLIT_KEY, DirectorPassConfig, run_director_pass
 from .screenplay_compiler import ScreenplayCompiler
 
 DIRECTED_NAME = "beats.directed.json"
@@ -198,7 +198,8 @@ def frozen_beat_ids(project_dir: Path, beats: Sequence[Mapping[str, Any]] = ()) 
         for sid in takes:
             bid = by_shot.get(sid)
             if bid:
-                out.setdefault(bid, f"take recorded for {sid}")
+                why = f"take recorded for {sid}"
+                out[bid] = f"{out[bid]}; {why}" if bid in out and not _has_take(out[bid]) else out.get(bid, why)
             else:
                 why = f"take for {sid} cannot be mapped to a beat"
                 for b in beats:
@@ -269,6 +270,15 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
         raise DirectorPassError(
             f"the rebuilt director pass drops fill(s) that already have a still or take: {lost}; "
             f"restore the source beats or approve the change")
+    # a beat with a take keeps the words it was shot with: a split head that comes back with other words (the budget
+    # changed) is an error, never a silent re-split
+    new_by_id = {str(b.get("beat_id")): b for b in report["beats"]}
+    resplit = sorted(bid for bid in cfg.take_beat_ids if (old := prev.get(bid)) and old.get(LINE_SPLIT_KEY)
+                     and new_by_id.get(bid, {}).get("dialogue") != old.get("dialogue"))
+    if resplit:
+        raise DirectorPassError(
+            f"the rebuilt director pass re-splits the line of beat(s) that already have a take: {resplit}; "
+            f"restore the source beats or approve the change")
     # a frozen fill is the approved shot: keep the previous one verbatim, never the regenerated one (same id, new content)
     kept_fill = {str(b.get("beat_id")): b for b in previous
                  if (b.get("director_pass") or {}).get("inserted") and str(b.get("beat_id")) in frozen}
@@ -276,7 +286,7 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
     new_fill_flag = any(rules.get(k) is True for k in ("scene_turn_v1", "chain_fill_v1", "line_split_v1"))
     # a split fill carries words: the approved one must still be the same part of the line, or words repeat / go missing
     reworded = [fid for b in report["beats"] if (fid := str(b.get("beat_id"))) in kept_fill
-                and kept_fill[fid].get("dialogue") != b.get("dialogue")
+                and any(kept_fill[fid].get(k) != b.get(k) for k in ("dialogue", "speaker", "on_camera_listener"))
                 and (kept_fill[fid].get("director_pass") or {}).get("class") == "line_split"]
     if reworded:
         raise DirectorPassError(

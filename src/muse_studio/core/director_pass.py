@@ -2088,6 +2088,8 @@ def _split_listener(b, i: int, source, runs, cast: _Cast, blk_states) -> Optiona
     listener = _listener_of(b, cast, tokens=cast.addressee)
     if not listener or listener not in cast.by_id or listener == cast.resolve(_t(b.get("speaker"))):
         return None
+    if listener in [str(c) for c in (b.get("blocking") or {}).get("exits") or []]:
+        return None   # leaves at the end of this beat: not there for the rest of the line
     if listener in (b.get("characters_present") or []):
         return listener
     start = next((s0 for s0, e0 in runs if s0 <= i < e0), i)
@@ -2113,7 +2115,8 @@ def _split_beat(anchor, i: int, n: int, part: str, listener: Optional[str], cast
     beat = _base_fill(anchor, "line_split", n, cfg, reason=reason, series="split", **args)
     for key in ("duration_s", "target_trim_duration_s"):   # the line sets the length, as on any dialogue shot
         beat.pop(key, None)
-    keys = ("subtext", "tone", "time_of_day", "is_flashback", "addressee", "addressee_side", "listener_side")
+    keys = ("subtext", "tone", "time_of_day", "is_flashback", "addressee", "addressee_side", "listener_side",
+            "prop_source_beat_id")
     if not listener:   # same set-up as the anchor: its contract and gaze still hold
         keys += ("contract", "listener_anchor", "gaze")
     beat.update({k: copy.deepcopy(anchor[k]) for k in keys if k in anchor})

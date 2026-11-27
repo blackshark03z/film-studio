@@ -96,7 +96,7 @@ class PromptRepairAgent:
                 prompt = prompt.replace(old_dlg, clean_dlg)
                 updated["dialogue"] = clean_dlg
             prompt = cls._clean_prompt_stage_leaks(prompt)
-            if "articulating every english word clearly" not in prompt.lower():
+            if "articulating every english word clearly" not in prompt.lower() and "voice_character_id" not in updated:
                 prompt = (
                     f"{prompt.rstrip()} Character speaks facing steady forward-diagonal axis, "
                     f"articulating every English word clearly and unhurriedly with crisp audible voice and visible lip synchronization."

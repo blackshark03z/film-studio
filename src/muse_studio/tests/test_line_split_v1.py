@@ -246,3 +246,72 @@ def test_listener_shot_cast_needs_a_known_listener_who_is_not_the_speaker():
     for bad in ({"speaker": "Ivan Petrov"}, {"speaker": None}, {"dialogue": None}, {"on_camera_listener": "CHAR_X"},
                 {"on_camera_listener": None}):
         assert ScreenplayCompiler.listener_shot_cast({**beat, **bad}, chars) is None
+
+def test_a_beat_with_a_still_and_a_take_keeps_the_take_marker(tmp_path):
+    P = tmp_path / "p"
+    (P / "assets" / "keyframes").mkdir(parents=True)
+    (P / "assets" / "keyframes" / "keyframes_index.json").write_text(json.dumps({"S2": "a.png"}), encoding="utf-8")
+    (P / "shots_manifest.json").write_text(json.dumps({"shots": [{"shot_id": "S2", "beat_id": "B2"}]}), encoding="utf-8")
+    (P / "qc_audit_report.json").write_text(json.dumps({"passed_clips": {"S2": "c.mp4"}}), encoding="utf-8")
+    frozen = director_wiring.frozen_beat_ids(P, _beats(LONG_SENTENCE))
+    assert director_wiring._has_take(frozen["B2"]) and "still bound" in frozen["B2"]
+    report = director_wiring.direct(_bible(), _beats(LONG_SENTENCE), frozen)
+    assert _by_id(report)["B2"]["dialogue"] == LONG_SENTENCE and "B2__dp_split1" not in _by_id(report)
+
+
+def test_a_take_keeps_its_split_head_when_the_budget_changes():
+    bible, beats = _bible(muse_request_10s=True), _beats(TWO_SENTENCES, pre_action="Anna shuts the safe.", pre_action_s=4.0)
+    first = director_wiring.direct(bible, copy.deepcopy(beats), {"B2": "still bound to S2"})
+    assert "B2__dp_split1" in _by_id(first)
+    frozen = {"B2": "take recorded for S2", "B2__dp_split1": "fill still bound to S2__dp_split1"}
+    again = director_wiring.direct(bible, copy.deepcopy(beats), frozen, first["beats"])
+    assert again["beats"] == first["beats"]
+    other = _bible(muse_request_10s=False)   # the same beat now has another room before its line
+    with pytest.raises(director_wiring.DirectorPassError, match="re-splits the line"):
+        director_wiring.direct(other, copy.deepcopy(beats), frozen, first["beats"])
+
+
+def test_an_approved_split_fill_is_not_rebound_to_another_speaker():
+    bible, beats = _bible(), _beats(LONG_SENTENCE)
+    first = director_wiring.direct(bible, copy.deepcopy(beats), {"B2": "still bound to S2"})
+    frozen = {"B2__dp_split1": "fill still bound to S2__dp_split1"}   # the head is still free to follow its source
+    changed = copy.deepcopy(beats)
+    changed[1].update(speaker="Ivan Petrov", addressee="CHAR_ANNA")
+    with pytest.raises(director_wiring.DirectorPassError, match="splits the line differently"):
+        director_wiring.direct(bible, changed, frozen, first["beats"])
+
+
+def test_the_split_tail_keeps_its_prop_source_and_no_listener_who_leaves():
+    beats = _beats(LONG_SENTENCE, prop_source_beat_id="B1")
+    assert _by_id(_pass(beats, _bible()))["B2__dp_split1"]["prop_source_beat_id"] == "B1"
+    beats = _beats(LONG_SENTENCE, blocking={"exits": ["CHAR_IVAN"]})
+    tail = _by_id(_pass(beats, _bible()))["B2__dp_split1"]
+    assert "on_camera_listener" not in tail and tail["framing"] == "Medium Shot"
+
+
+def test_the_listener_shot_names_the_voice_character_and_the_assembler_uses_it():
+    bible = _bible()
+    report = _pass(_beats(TWO_SENTENCES), bible)
+    _, shots = _compile(report["beats"], bible)
+    assert shots["B2__dp_split1"]["voice_character_id"] == "CHAR_ANNA" and "voice_character_id" not in shots["B2"]
+    assert shots["B2__dp_split1"]["primary_character_id"] == "CHAR_IVAN"
+    stranger = _beats(TWO_SENTENCES)
+    stranger[1]["speaker"] = "The Clerk"
+    rep = _pass(stranger, bible)
+    assert _compile(rep["beats"], bible)[1]["B2__dp_split1"]["voice_character_id"] == ""   # unknown voice: no timbre match
+
+
+def test_the_repair_agent_does_not_ask_the_listener_to_speak():
+    from muse_studio.core.prompt_repair_agent import PromptRepairAgent
+    bible = _bible()
+    _, shots = _compile(_pass(_beats(TWO_SENTENCES), bible)["beats"], bible)
+    fixed = PromptRepairAgent.repair_shot(shots["B2__dp_split1"], ["DEFECT_DIALOGUE_MISMATCH"])
+    assert "Character speaks" not in fixed["compiled_prompt"]
+    on_cam = PromptRepairAgent.repair_shot(shots["B2"], ["DEFECT_DIALOGUE_MISMATCH"])
+    assert "Character speaks" in on_cam["compiled_prompt"]
+
+
+def test_an_exact_name_wins_over_a_longer_name_that_contains_it():
+    chars = {"CHAR_ANN": {"id": "CHAR_ANN", "name": "Ann"}, "CHAR_ANNA": {"id": "CHAR_ANNA", "name": "Anna"}}
+    beat = {"speaker": "Ann", "dialogue": "Wait.", "on_camera_listener": "CHAR_ANNA"}
+    assert ScreenplayCompiler.listener_shot_cast(beat, chars) == (chars["CHAR_ANNA"], chars["CHAR_ANN"])

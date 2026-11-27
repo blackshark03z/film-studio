@@ -609,7 +609,8 @@ class ScreenplayCompiler:
         label = str(beat.get("speaker") or "").strip().lower()
         if not beat.get("dialogue") or not label or not isinstance(cid, str) or cid not in char_map:
             return None
-        named = [k for k, c in char_map.items() if label in str(c.get("name") or "").lower() or label in k.lower()]
+        named = [k for k, c in char_map.items() if label in (str(c.get("name") or "").lower(), k.lower())] or [
+            k for k, c in char_map.items() if label in str(c.get("name") or "").lower() or label in k.lower()]
         if cid in named:
             return None
         return char_map[cid], (char_map[named[0]] if named else {})
@@ -1760,6 +1761,7 @@ class ScreenplayCompiler:
                 "location_name": loc_name,
                 "characters_present": chars_present,
                 "primary_character_id": primary_cid,
+                **({"voice_character_id": voice_char.get("id") or ""} if listen_cast else {}),   # line_split_v1
                 "duration_s": shot_duration_s,
                 "target_trim_duration_s": target_trim_s,
                 "framing": framing,
