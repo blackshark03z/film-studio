@@ -85,6 +85,13 @@ The runner-error path (`_runner_error`) follows the startup-recovery rule (D13):
 alive it waits up to `PRODUCER_EXIT_WAIT_S` (20 s); still alive means no `lane intake`, no release, no resend, the
 journal entry stays for the next run's recovery and the account is retired as custody held.
 
+Exit 124 is reported only when `taskkill /T /F` returns 0 and the root is dead. A failed or doubtful kill, or any
+other error while waiting for the process, raises `ProducerNotStopped`: custody is held, the journal gets
+`tree_unconfirmed` (fallback: a `tree_unconfirmed-*.flag` file) and a restart does not intake until someone has checked
+the processes and cleared it. `taskkill` also returns 255 when the launcher exits as its child dies, so some clean
+kills are held too. Residual: `taskkill /T` cannot see a grandchild whose parent had already exited (a Windows Job
+Object would be needed).
+
 ### D27 — spawn failures are transient (not behind a flag: a spawn that never ran has no provider effect)
 
 Evidence: s3 `01:01:05Z`, 16 `lane_spec` rows of 0.0 s failing at once (Windows `0xC0000142` STATUS_DLL_INIT_FAILED,

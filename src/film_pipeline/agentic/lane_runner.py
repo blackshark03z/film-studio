@@ -18,6 +18,7 @@ every log this module writes. Sends happen only in the producer; this module nev
 """
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
@@ -348,82 +349,18 @@ class ProducerNotStopped(RuntimeError):
     be sending. The caller must keep custody (no intake, no release, no resend)."""
 
 
-def _descendants(pid: int) -> Optional[Set[int]]:
-    """Pids of every descendant of ``pid`` (Windows toolhelp snapshot); None when it cannot be taken."""
-    if os.name != "nt":
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class ENTRY(ctypes.Structure):
-            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
-                        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
-                        ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
-                        ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)   # type: ignore[attr-defined]
-        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(ENTRY)]
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        snap = k32.CreateToolhelp32Snapshot(0x2, 0)   # TH32CS_SNAPPROCESS
-        if snap in (None, wintypes.HANDLE(-1).value):
-            return None
-        parents: Dict[int, int] = {}
-        try:
-            e = ENTRY()
-            e.dwSize = ctypes.sizeof(ENTRY)
-            ok = k32.Process32FirstW(snap, ctypes.byref(e))
-            while ok:
-                parents[int(e.th32ProcessID)] = int(e.th32ParentProcessID)
-                ok = k32.Process32NextW(snap, ctypes.byref(e))
-        finally:
-            k32.CloseHandle(snap)
-        found: Set[int] = set()
-        todo = [int(pid)]
-        while todo:
-            cur = todo.pop()
-            for child, parent in parents.items():
-                if parent == cur and child not in found and child != int(pid):
-                    found.add(child)
-                    todo.append(child)
-        return found
-    except Exception:   # noqa: BLE001
-        return None
-
-
 def _kill_tree(pid: int) -> bool:
     """Kill ``pid`` and its children (a producer may start a headless browser). Never raises; the caller still calls
-    Popen.kill() on the root. True when the tree kill is confirmed: taskkill said so, or (taskkill also fails when the
-    launcher exits as its child dies, rc 255 "no running instance") every descendant seen before the kill is gone.
-    Windows only: off Windows only the root is killed and this reports True, so producer_timeout_s is not supported
-    there (the project runs on Windows)."""
+    Popen.kill() on the root. True only when ``taskkill /T /F`` itself reports success (rc 0). Fail closed: taskkill
+    also fails (rc 255) when the launcher exits as its child dies, so some real kills count as unconfirmed; the caller
+    then holds custody instead of running intake. Tracking descendants by pid snapshot was tried and dropped: it cannot
+    see grandchildren whose parent already exited (Codex r3/r4). Windows only: off Windows only the root is killed and
+    this reports True, so producer_timeout_s is not supported there (the project runs on Windows)."""
     try:
         if os.name == "nt":
-            kids = _descendants(pid)   # before the kill: afterwards the parent links are gone
             r = subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=30, check=False)
-            if r.returncode == 0:
-                return True
-            if kids is None:
-                return False
-            deadline = time.monotonic() + 5.0
-            while True:
-                # Codex r3 H1: a child spawned after the first snapshot is still linked to its (dead) parent in a new
-                # one, so look again from the root and from every pid seen, not only at the first set
-                now: Optional[Set[int]] = set(kids)
-                for root in {int(pid), *kids}:
-                    more = _descendants(root)
-                    if more is None:
-                        return False
-                    now |= more
-                kids = now
-                if not any(_pid_alive(k) for k in kids):
-                    return True
-                if time.monotonic() >= deadline:
-                    return False
-                time.sleep(0.2)
+            return r.returncode == 0
     except Exception:   # noqa: BLE001
         return False
     return True
@@ -459,23 +396,29 @@ def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, st
                 except Exception:   # a journal problem must not orphan the process we just started
                     pass
             try:
-                stdout, _ = p.communicate((stdin_text or "").encode("utf-8"), timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                tree_ok = _kill_tree(p.pid)
-                p.kill()
                 try:
-                    stdout, _ = p.communicate(timeout=30)
-                except Exception:   # noqa: BLE001 - a pipe held open by a grandchild must not hang the runner either
-                    stdout = b""
-                if p.poll() is None:   # Codex H1: the root is still alive: do not report a stopped producer
-                    raise ProducerNotStopped(f"producer pid {p.pid} did not die after producer_timeout_s kill; "
-                                             f"custody held")
-                if not tree_ok:   # Codex M2: the launcher died but its children may still be sending
-                    raise ProducerNotStopped(f"producer pid {p.pid} was killed but its process tree could not be "
-                                             f"confirmed stopped (taskkill failed); custody held")
-                if err_path:
-                    err.write(b"\n[lane_runner] killed by producer_timeout_s after %d s\n" % int(timeout_s or 0))
+                    stdout, _ = p.communicate((stdin_text or "").encode("utf-8"), timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    tree_ok = _kill_tree(p.pid)
+                    p.kill()
+                    try:
+                        stdout, _ = p.communicate(timeout=30)
+                    except Exception:   # noqa: BLE001 - a pipe held open by a grandchild must not hang the runner either
+                        stdout = b""
+                    if p.poll() is None:   # Codex H1: the root is still alive: do not report a stopped producer
+                        raise ProducerNotStopped(f"producer pid {p.pid} did not die after producer_timeout_s kill; "
+                                                 f"custody held")
+                    if not tree_ok:   # Codex M2: the launcher died but its children may still be sending
+                        raise ProducerNotStopped(f"producer pid {p.pid} was killed but its process tree could not be "
+                                                 f"confirmed stopped (taskkill failed); custody held")
+                    if err_path:
+                        err.write(b"\n[lane_runner] killed by producer_timeout_s after %d s\n" % int(timeout_s or 0))
+            except ProducerNotStopped:
+                raise
+            except Exception as exc:   # noqa: BLE001 - Codex r4 H3: waiting or killing failed, the producer may run on
+                raise ProducerNotStopped(f"producer pid {p.pid}: {type(exc).__name__} while waiting for it; its "
+                                         f"process tree is not confirmed stopped; custody held") from exc
             if (not timed_out and is_spawn_failure(p.returncode) and attempt < SPAWN_RETRIES
                     and time.monotonic() - t_run < SPAWN_INIT_MAX_RUN_S and not stdout):
                 time.sleep(SPAWN_BACKOFF_S * (2 ** attempt))   # loader init failed before main(): safe to run again
@@ -952,7 +895,15 @@ class LaneRunner:
             self._journal.setdefault(lease_key, {"lease_key": lease_key}).update(fields)
             return self._journal_write()
 
+    def _unconfirmed_marker(self, lease_key: str) -> Path:
+        """Fallback for a ``tree_unconfirmed`` flag the journal could not persist: an empty file a restart also reads."""
+        return self.logs / f"tree_unconfirmed-{hashlib.sha1(lease_key.encode('utf-8')).hexdigest()[:16]}.flag"
+
     def _journal_drop(self, lease_key: str) -> bool:
+        try:   # settled or released: a stale marker must not hold a later lease with the same key
+            self._unconfirmed_marker(lease_key).unlink()
+        except OSError:
+            pass
         with self._journal_lock:
             if self._journal.pop(lease_key, None) is None:
                 return True
@@ -1078,13 +1029,14 @@ class LaneRunner:
                                                          f"idempotent lane intake --job {jd} decides"})
                 self._hold_account(acct, f"startup custody: producer pid {ppid} of {jd} still running ({lk})")
                 continue
-            if e.get("tree_unconfirmed"):
+            if e.get("tree_unconfirmed") or self._unconfirmed_marker(lk).exists():
                 # the previous run could not confirm its producer's process tree stopped: a descendant may still be
                 # sending although the journalled root pid is gone. Held until someone checks and clears the entry.
                 report["held"].append({"lease_key": lk, "account": acct, "job": jd,
                                        "why": "producer process tree kill was not confirmed",
                                        "reconcile_with": f"verify no producer process for {jd} is running (stop it), then "
-                                                         f"lane intake --job {jd} (idempotent) and clear the journal entry"})
+                                                         f"lane intake --job {jd} (idempotent), clear the journal entry "
+                                                         f"and delete {self._unconfirmed_marker(lk).name} if present"})
                 self._hold_account(acct, f"startup custody: producer tree of {jd} not confirmed stopped ({lk})")
                 continue
             argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code",
@@ -2022,6 +1974,10 @@ class LaneRunner:
             # broker_hold: the autopilot's _detect_held reads it (not custody_held); without it a FAILED row with no QC
             # would be retried as MISSING with a new shot version while the first batch may still deliver (Codex H1)
             if unconfirmed and not self._journal_put(lease_key, tree_unconfirmed=True):
+                try:   # Codex r4 H2: the restart must still see the flag
+                    self._unconfirmed_marker(lease_key).touch()
+                except OSError:
+                    pass
                 # Codex r2 H1 / r3 H2: a restart must not intake on a dead root pid while a descendant may run; if the
                 # flag cannot be persisted nothing may continue to start sends
                 self._stop(f"CUSTODY_JOURNAL_UNWRITABLE: cannot persist tree_unconfirmed for {lease_key}; "

@@ -2453,49 +2453,28 @@ def test_speed_t_default_runner_raises_when_the_tree_kill_is_not_confirmed(monke
                           timeout_s=1)
 
 
-def test_speed_t_kill_tree_confirms_by_descendants_when_taskkill_returns_nonzero(monkeypatch):
+def test_speed_t_default_runner_pipe_error_never_reads_as_a_stopped_producer(monkeypatch):
+    """Codex r4 H3: communicate() failing for a reason other than the timeout must hold custody, not go to intake."""
+    def broken(self, *a, **k): raise OSError("pipe")
+    monkeypatch.setattr(LR.subprocess.Popen, "communicate", broken)
+    monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
+    with pytest.raises(LR.ProducerNotStopped, match="OSError"):
+        LR.default_runner([sys.executable, "-c", "import time; time.sleep(2)"], None, dict(os.environ), None, None)
+
+
+def test_speed_t_kill_tree_confirms_only_on_taskkill_success(monkeypatch):
     class R:
         def __init__(self, rc): self.returncode = rc
     monkeypatch.setattr(LR.os, "name", "nt")
-    monkeypatch.setattr(LR.time, "sleep", lambda s: None)
-    monkeypatch.setattr(LR, "_descendants", lambda pid: {7, 8})
     monkeypatch.setattr(LR.subprocess, "run", lambda *a, **k: R(0))
     assert LR._kill_tree(1) is True
-    # rc 255 happens when the launcher exits as its child dies: confirmed only if every descendant is gone
-    monkeypatch.setattr(LR.subprocess, "run", lambda *a, **k: R(255))
-    monkeypatch.setattr(lane_mod, "_pid_alive", lambda pid: False)
-    assert LR._kill_tree(1) is True
-    monkeypatch.setattr(lane_mod, "_pid_alive", lambda pid: pid == 8)
-    ticks = iter(range(0, 1000))
-    monkeypatch.setattr(LR.time, "monotonic", lambda: next(ticks))
-    assert LR._kill_tree(1) is False
-    monkeypatch.setattr(LR, "_descendants", lambda pid: None)   # no snapshot: only rc 0 counts
-    assert LR._kill_tree(1) is False
+    for rc in (255, 128, 1):        # 255 also happens when the launcher exits as its child dies: fail closed
+        monkeypatch.setattr(LR.subprocess, "run", lambda *a, rc=rc, **k: R(rc))
+        assert LR._kill_tree(1) is False
 
     def boom(*a, **k): raise OSError("x")
     monkeypatch.setattr(LR.subprocess, "run", boom)
     assert LR._kill_tree(1) is False
-
-
-def test_speed_t_descendants_sees_a_real_child_process():
-    import subprocess as sp
-    import sys
-    import time
-    if os.name != "nt":
-        pytest.skip("Windows toolhelp snapshot")
-    p = sp.Popen([sys.executable, "-c", "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); time.sleep(30)"])
-    try:
-        deadline = time.time() + 15
-        kids: Any = set()
-        while time.time() < deadline and not kids:
-            time.sleep(0.3)
-            kids = LR._descendants(p.pid)
-        assert kids and p.pid not in kids
-        assert LR._kill_tree(p.pid) is True
-        assert not any(_REAL_PID_ALIVE(k) for k in kids)
-    finally:
-        p.kill()
-
 
 
 def test_speed_t_unconfirmed_kill_survives_a_restart_and_blocks_intake(tmp_path):
@@ -2541,27 +2520,6 @@ def test_speed_t_held_row_names_a_job_even_when_prepare_gave_no_job_id(tmp_path)
     assert w1["custody_held"] is True and w1["broker_hold"] and w1["job_dir"]
 
 
-def test_speed_t_kill_tree_rescans_for_children_spawned_after_the_first_snapshot(monkeypatch):
-    class R:
-        returncode = 255
-    monkeypatch.setattr(LR.os, "name", "nt")
-    monkeypatch.setattr(LR.time, "sleep", lambda s: None)
-    monkeypatch.setattr(LR.subprocess, "run", lambda *a, **k: R())
-    links = iter([{20}])                                    # first snapshot (before the kill) sees only 20
-
-    def snap(pid):
-        if pid == 1 and not hasattr(snap, "seen"):
-            snap.seen = True
-            return next(links)
-        return {21} if pid in (1, 20) else set()            # afterwards 21 is still linked to its dead parent 20
-
-    monkeypatch.setattr(LR, "_descendants", snap)
-    monkeypatch.setattr(lane_mod, "_pid_alive", lambda pid: pid == 21)
-    ticks = iter(range(0, 1000))
-    monkeypatch.setattr(LR.time, "monotonic", lambda: next(ticks))
-    assert LR._kill_tree(1) is False                        # 21 outlived the launcher: not confirmed
-
-
 def test_speed_t_unpersistable_tree_unconfirmed_flag_stops_the_run(tmp_path, monkeypatch):
     class TreeSurvives(PidFake):
         def __call__(self, argv, cwd, env, stdin_text, err_path, on_start=None):
@@ -2571,10 +2529,20 @@ def test_speed_t_unpersistable_tree_unconfirmed_flag_stops_the_run(tmp_path, mon
                 raise LR.ProducerNotStopped("killed, taskkill failed")
             return out
 
+    real_write = LR.LaneRunner._journal_write
     plan = make_plan(tmp_path, [wave("w1"), wave("w2")], accounts=("A",))
-    out = run(plan, TreeSurvives(Path(plan["logs_dir"]), DEAD_PID))
+    logs = Path(plan["logs_dir"])
+    out = run(plan, TreeSurvives(logs, DEAD_PID))
     assert out["stop_reason"].startswith("CUSTODY_JOURNAL_UNWRITABLE") and out["waves"]["w1"]["custody_held"] is True
     assert out["waves"]["w2"]["state"] != "DONE"            # no further sends after the flag was lost
+    # Codex r4 H2: the journal on disk lacks the flag, the fallback marker still holds the restart off intake
+    assert not any(e.get("tree_unconfirmed") for e in journal_of(logs))
+    monkeypatch.setattr(LR.LaneRunner, "_journal_write", real_write)
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w3")], accounts=("A", "B")), fake)
+    assert "job-w1" not in intake_jobs(fake) and fake.of("release") == []
+    (held,) = out["resumed"]["held"]
+    assert held["job"] == "job-w1" and "not confirmed" in held["why"]
 
 
 def test_speed_t_live_producer_without_a_job_id_is_still_a_named_broker_hold(tmp_path):
