@@ -31,10 +31,15 @@ _VERDICT_KEYS = ("verdict", "evidence", "reviewer", "reviewed_at", "self_review"
 _BOUND_KEYS = ("clip_sha256", "trim_in_s", "trim_out_s")
 
 
+def _bound_keys(facts: Mapping[str, Any]) -> Tuple[str, ...]:
+    return _BOUND_KEYS + (("review_scope",) if facts.get("review_scope") else ())
+
+
 def enabled(bible: Any) -> bool:
     """True only for the JSON boolean ``true`` at ``world_rules.take_drift_gate_v1``."""
     rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
-    return isinstance(rules, Mapping) and rules.get(FLAG) is True
+    from studio_face.design_exempt import gap_g4_enabled
+    return (isinstance(rules, Mapping) and rules.get(FLAG) is True) or gap_g4_enabled(bible)
 
 
 def _map(value: Any) -> Mapping[str, Any]:
@@ -64,6 +69,9 @@ def kept_span(record: Optional[Mapping[str, Any]]) -> Tuple[float, Optional[floa
 def hold_reason(record: Optional[Mapping[str, Any]]) -> str:
     """Why this kept take needs a recorded verdict; "" when the take-drift gate really judged its kept span."""
     from studio_face import take_drift
+    face = _map(_map(_map(record).get("metrics")).get("face_identity"))
+    if face.get("gap_g4_v1") is True and face.get("review_required") is True:
+        return "; ".join(face.get("warnings") or ["UNVERIFIED_PROFILE: human identity review required"])
     drift = _map(_map(record).get("metrics")).get("take_drift")
     if not isinstance(drift, Mapping):
         return "no take-drift record: run qc-audit with the flag on"
@@ -72,7 +80,8 @@ def hold_reason(record: Optional[Mapping[str, Any]]) -> str:
         return why
     if drift.get("status") not in ("PASS", "FAIL"):
         return f"take-drift status {drift.get('status')!r} is not a verdict: run qc-audit again"
-    if drift.get("version") not in (take_drift.ANALYSIS_VERSION, take_drift.CRAFT_VERSION):
+    if drift.get("version") not in (take_drift.ANALYSIS_VERSION, take_drift.CRAFT_VERSION,
+                                    take_drift.G4_VERSION, take_drift.G4_CRAFT_VERSION):
         return (f"judged by take-drift version {drift.get('version')!r}, current is {take_drift.ANALYSIS_VERSION}: "
                 "run qc-audit again")
     start, end = kept_span(record)
@@ -111,6 +120,9 @@ def held_takes(manifest: Mapping[str, Any], clips: Mapping[str, Path],
             sha = None
         out[sid] = {"reason": reason, "clip": str(clips[sid]), "clip_sha256": sha, "trim_in_s": start,
                     "trim_out_s": end}
+        face = _map(_map(_map(record).get("metrics")).get("face_identity"))
+        if face.get("gap_g4_v1") is True and face.get("review_required") is True:
+            out[sid]["review_scope"] = "profile_identity"
     return out
 
 
@@ -148,8 +160,10 @@ def check(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
             status, why = "INVALID", f"verdict {rec.get('verdict')!r} is not one of {'/'.join(VERDICTS)}"
         elif not str(rec.get("evidence") or "").strip() or not str(rec.get("reviewer") or "").strip():
             status, why = "INVALID", "a verdict needs evidence (clip + timecode) and a reviewer"
-        elif any(rec.get(k) != facts[k] for k in _BOUND_KEYS):
+        elif any(rec.get(k) != facts[k] for k in _bound_keys(facts)):
             status, why = "STALE", "the clip or the kept span changed after the review"
+        elif facts.get("review_scope") and (not str(rec.get("reviewer")).startswith("human:") or rec.get("self_review")):
+            status, why = "INVALID", "profile identity requires a human reviewer"
         else:
             status, why = verdict, str(rec.get("evidence"))[:120]
         out[sid] = {**facts, "status": status, "why": why}
@@ -197,7 +211,7 @@ def build(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
         rec: Dict[str, Any] = {**facts, "verdict": "", "evidence": "", "reviewer": ""}
         if prev.get("verdict"):
             keep = {k: prev.get(k) for k in _VERDICT_KEYS}
-            if all(prev.get(k) == facts[k] for k in _BOUND_KEYS):
+            if all(prev.get(k) == facts[k] for k in _bound_keys(facts)):
                 rec.update(keep)
             else:
                 rec["stale_verdict"] = keep
@@ -233,6 +247,8 @@ def record(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path]
         raise ValueError(f"{shot!r} is not held for review; held: {', '.join(held) or 'none'}")
     if held[shot]["clip_sha256"] is None:
         raise ValueError(f"the kept clip of {shot} cannot be read")
+    if held[shot].get("review_scope") and (not str(reviewer).startswith("human:") or self_review):
+        raise ValueError("profile identity requires a human reviewer")
     data = build(project, manifest, clips, reports)
     rec = data["shots"][shot]
     rec.pop("stale_verdict", None)

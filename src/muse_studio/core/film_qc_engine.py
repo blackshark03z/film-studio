@@ -2534,7 +2534,7 @@ class FilmQCEngine:
                 from studio_face import kf_drift as _kd, take_drift as _td
                 kf_raw = shot_spec.get("first_frame_path")
                 drift_kf = _kd.frame_stats(Path(str(kf_raw))) if kf_raw and Path(str(kf_raw)).is_file() else None
-                drift_samples = _td.analyse_clip(clip_path)
+                drift_samples = _td.analyse_clip(clip_path, absolute=_td.absolute_enabled(shot_spec))
                 spans = _td.drift_spans(shot_spec, drift_samples, drift_kf)
                 drift_cap_s = _td.pre_drift_cap_s(spans)
                 if drift_cap_s is not None and staging_kind != "source_action" and trim_out > spans[0]["from_s"]:
@@ -2576,6 +2576,10 @@ class FilmQCEngine:
             if face_gate_res.get("status") == "UNVERIFIED_BY_DESIGN":
                 # opening_state puts the face back-to-camera / down / edge-cropped: not a PASS, not a REJECT, said out loud
                 warnings.append(f"FACE_UNVERIFIED_BY_DESIGN: {face_gate_res.get('reason') or 'no reason recorded'}")
+            if face_gate_res.get("status") == "UNVERIFIED_PROFILE":
+                # gap_g4_v1: a turned / small face with no matching profile reference: held for review, never a PASS
+                warnings.append("FACE_UNVERIFIED_PROFILE: " + "; ".join(face_gate_res.get("warnings") or
+                                                                       ["no matching profile reference"]))
             if face_gate_res.get("status") == "INCONCLUSIVE_SMALL_FACE":
                 # drift judged on small faces (wide shot / head down) with a keyframe that matches the anchor: not a PASS,
                 # not a REJECT -> the agent checks identity visually (review_flags in qc_audit_report.json)
@@ -2639,6 +2643,8 @@ class FilmQCEngine:
                 for line in _td.defect_text(tres):
                     defects.append(f"DEFECT_{line}")
                 warnings.extend(_td.pipeline_text(tres))
+                if tres.get("version") in (_td.G4_VERSION, _td.G4_CRAFT_VERSION):   # gap_g4_v1 only: OFF stays identical
+                    warnings.extend(f"TAKE_SIZE_WARN: {w}" for w in tres.get("warnings") or [])
                 # group 15: not judged (unreadable / reference lost under a PASS) is recorded as `unchecked`; the lane
                 # autopilot forces a review on it (FLAGGED TAKE_DRIFT_UNCHECKED), a PASS alone never keeps it
                 unchecked = _td.unchecked_reason(tres)

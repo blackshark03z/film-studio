@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from . import kf_drift
+from .design_exempt import gap_g4_enabled
 
 FLAG = kf_drift.FLAG
 SIZE_CODE = "TAKE_SIZE_DRIFT"
@@ -54,6 +55,8 @@ ORIGIN_PIPELINE = kf_drift.ORIGIN_PIPELINE
 ORIGINS = {SIZE_CODE: ORIGIN_MODEL, LIGHT_CODE: ORIGIN_MODEL, TRIM_CODE: ORIGIN_PIPELINE}
 ANALYSIS_VERSION = "2026-11-27.6"   # the per-shot ``take_drift_gate`` value = part of the QC cache key: bump on any judging change
 CRAFT_VERSION = ANALYSIS_VERSION + ":craft_s2_v1"  # injected from the current bible, never persisted by the compiler
+G4_VERSION = ANALYSIS_VERSION + ":gap_g4_v1"
+G4_CRAFT_VERSION = CRAFT_VERSION + ":gap_g4_v1"
 
 STEP_S = 0.5               # sampling step
 FRAME_W, FRAME_H = 640, 360  # ORB runs on frames resized to this
@@ -143,7 +146,7 @@ def chain_scales(frames: Frames, pair_fn: PairFn = orb_pair, feat_fn: Callable[[
     return out
 
 
-def read_frames(clip: Path, step_s: float = STEP_S) -> Iterable[Tuple[float, Any]]:
+def read_frames(clip: Path, step_s: float = STEP_S, *, times: Optional[Sequence[float]] = None) -> Iterable[Tuple[float, Any]]:
     """Frames of ``clip`` every ``step_s`` seconds from t=0 (cv2 seek); nothing when the file cannot be opened."""
     import cv2
     cap = cv2.VideoCapture(str(clip))
@@ -153,7 +156,12 @@ def read_frames(clip: Path, step_s: float = STEP_S) -> Iterable[Tuple[float, Any
         fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
         dur = (cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / fps
         t = 0.0
+        selected = iter(times) if times is not None else None
         while t < dur - 0.05:
+            if selected is not None:
+                t = next(selected, None)
+                if t is None:
+                    break
             cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
             ok, f = cap.read()
             if not ok:
@@ -164,10 +172,34 @@ def read_frames(clip: Path, step_s: float = STEP_S) -> Iterable[Tuple[float, Any
         cap.release()
 
 
-def analyse_clip(clip: Path, step_s: float = STEP_S) -> Optional[List[Dict[str, Any]]]:
+def absolute_enabled(shot: Mapping[str, Any]) -> bool:
+    return gap_g4_enabled(shot) or shot.get("take_drift_gate") in (G4_VERSION, G4_CRAFT_VERSION)
+
+
+def face_height(frame: Any) -> Optional[float]:
+    """Same largest clear face-height measure used by the still framing gate."""
+    from .backend import detect_faces
+    faces = detect_faces(frame)
+    return max((f.height_ratio for f in faces), default=None)
+
+
+def analyse_clip(clip: Path, step_s: float = STEP_S, *, absolute: bool = False,
+                 size_fn: Optional[Callable[[Any], Optional[float]]] = None) -> Optional[List[Dict[str, Any]]]:
     """The samples of a clip, or None when it cannot be read / cv2 is missing (= not judged, never a crash)."""
     try:
         samples = chain_scales(read_frames(Path(clip), step_s))
+        if absolute and samples:
+            selected = {samples[i]["t"]: samples[i] for i in sorted({0, len(samples) // 2, len(samples) - 1})}
+            for s in selected.values():
+                s["absolute_hr"] = None
+            for t, im in read_frames(Path(clip), step_s, times=list(selected)):
+                s = selected.get(round(float(t), 3))
+                if s is None:
+                    continue
+                try:
+                    s["absolute_hr"] = (size_fn or face_height)(im)
+                except Exception as exc:  # unavailable models / detector: evidence stays unchecked
+                    s["absolute_error"] = type(exc).__name__
     except Exception:  # noqa: BLE001 - codec / cv2 problems must not break QC
         return None
     return samples or None
@@ -244,7 +276,7 @@ def _size(shot: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], window:
         return {"status": "FAIL", "reasons": [SIZE_CODE], "origin": ORIGINS[SIZE_CODE], **row}, None
     if len(kept) < len(window_samples):
         return None, LOST_REASON
-    if shot.get("take_drift_gate") == CRAFT_VERSION and abs(med) >= 1.0:
+    if shot.get("take_drift_gate") in (CRAFT_VERSION, G4_CRAFT_VERSION) and abs(med) >= 1.0:
         return {"status": "PASS", "reasons": [], "warnings": [SIZE_CODE], **row}, None   # advisory: the verdict stays PASS
     return {"status": "PASS", "reasons": [], **row}, None
 
@@ -259,6 +291,30 @@ def size_skip_reason(shot: Mapping[str, Any], samples: Sequence[Mapping[str, Any
                      window: Optional[Tuple[float, float]]) -> Optional[str]:
     """Why the size of the kept window is not judged; None when it is."""
     return _size(shot, samples, window)[1]
+
+
+def absolute_size_item(shot: Mapping[str, Any], samples: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Frame one plus two spread samples catch a take that starts wrong and stays wrong."""
+    planned = planned_rung(shot)
+    indices = sorted({0, len(samples) // 2, len(samples) - 1}) if samples else []
+    # A planned move may change size later, but cannot excuse a wrong opening frame.
+    if camera_move_planned(shot):
+        indices = indices[:1]
+    picked = [samples[i] for i in indices if "absolute_hr" in samples[i]]
+    rows = [{"t": s["t"], "hr": s["absolute_hr"],
+             "steps": kf_drift.measured_step(s["absolute_hr"]) - planned}
+            for s in picked if planned is not None and s["absolute_hr"] is not None and s["absolute_hr"] > 0]
+    base = {"planned": str(shot.get("framing") or ""), "planned_step": planned, "samples": rows}
+    worst = max(rows, key=lambda r: abs(r["steps"]), default=None)
+    if worst is not None:
+        base.update(steps=round(worst["steps"], 2), direction="tighter" if worst["steps"] > 0 else "wider")
+        if abs(worst["steps"]) >= SIZE_STEPS:
+            return {**base, "status": "FAIL", "reasons": [SIZE_CODE], "origin": ORIGINS[SIZE_CODE]}
+    if planned is None or not picked or len(picked) != len(indices) or len(rows) != len(picked):
+        return {**base, "status": "NOT_JUDGED", "reasons": [],
+                "unchecked": "absolute framing: unknown plan or no subject measured on every sampled frame"}
+    return {**base, "status": "PASS", "reasons": [],
+            **({"warnings": [SIZE_CODE]} if abs(worst["steps"]) >= 1.0 else {})}
 
 
 def light_item(shot: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], window: Optional[Tuple[float, float]],
@@ -352,7 +408,8 @@ def judge(shot: Mapping[str, Any], samples: Optional[Sequence[Mapping[str, Any]]
           kf_stats: Optional[Mapping[str, float]]) -> Dict[str, Any]:
     """The take-drift verdict of one clip: ``status`` PASS / FAIL / NOT_JUDGED (craft_s2_v1 advisories ride in ``warnings``), ``reasons`` (TAKE_* codes), ``items``,
     ``origin`` per code and ``pipeline`` (our own misses, e.g. the trim that kept the drifted tail)."""
-    version = CRAFT_VERSION if shot.get("take_drift_gate") == CRAFT_VERSION else ANALYSIS_VERSION
+    version = (shot.get("take_drift_gate") if shot.get("take_drift_gate") in
+               (CRAFT_VERSION, G4_VERSION, G4_CRAFT_VERSION) else G4_VERSION if absolute_enabled(shot) else ANALYSIS_VERSION)
     base = {"version": version, "window": list(window) if window else None}
     if not samples:
         return {**base, "status": "NOT_JUDGED", "reasons": [], "items": {}, "origin": {}, "pipeline": [], "spans": []}
@@ -372,6 +429,9 @@ def judge(shot: Mapping[str, Any], samples: Optional[Sequence[Mapping[str, Any]]
         if item is None:
             continue
         items[key] = item
+        reasons += [r for r in item["reasons"] if r not in reasons]
+    if absolute_enabled(shot):
+        item = items["absolute_size"] = absolute_size_item(shot, samples)
         reasons += [r for r in item["reasons"] if r not in reasons]
     pipeline: List[Dict[str, Any]] = []
     head = float(window[0]) if window else 0.0
@@ -397,6 +457,9 @@ def unchecked_reason(result: Mapping[str, Any]) -> str:
     records it as ``metrics.take_drift.unchecked`` and the autopilot forces a review. A FAIL is a verdict, never unchecked;
     a planned camera move / unknown framing / ambiguous time of day are legitimate skips and are not listed here."""
     status = str(result.get("status") or "")
+    absolute = (result.get("items") or {}).get("absolute_size") or {}
+    if status != "FAIL" and absolute.get("unchecked"):
+        return str(absolute["unchecked"])
     if status == "NOT_RUN":
         return str(result.get("reason") or "gate did not run")
     if status == "NOT_JUDGED":
@@ -411,6 +474,11 @@ def defect_text(result: Mapping[str, Any]) -> List[str]:
     items = result.get("items") or {}
     out: List[str] = []
     size = items.get("size") or {}
+    absolute = items.get("absolute_size") or {}
+    if SIZE_CODE in (absolute.get("reasons") or []):
+        out.append(f"{SIZE_CODE}: origin={ORIGINS[SIZE_CODE]}; absolute framing {abs(absolute['steps']):.1f} rungs "
+                   f"{absolute['direction']} than the planned {absolute['planned']}")
+        size = {}
     if SIZE_CODE in (size.get("reasons") or []):
         what = (f"kept window reaches the span drifted from {size['span_from_s']}s," if size.get("span_only")
                 else "kept window is")

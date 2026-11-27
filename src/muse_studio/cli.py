@@ -1348,8 +1348,11 @@ def _take_drift_key(bible: Any) -> Optional[str]:
     from studio_face import kf_drift, take_drift
     if not kf_drift.enabled(bible):
         return None
-    return (take_drift.CRAFT_VERSION if (bible.get("world_rules") or {}).get("craft_s2_v1") is True
-            else take_drift.ANALYSIS_VERSION)
+    rules = bible.get("world_rules") or {}
+    craft = rules.get("craft_s2_v1") is True
+    if rules.get("gap_g4_v1") is True:   # G4 L70: absolute size rungs; the version string carries the flag to the engine
+        return take_drift.G4_CRAFT_VERSION if craft else take_drift.G4_VERSION
+    return take_drift.CRAFT_VERSION if craft else take_drift.ANALYSIS_VERSION
 
 
 def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]], lead: Optional[str],
@@ -1373,7 +1376,8 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
         flagged = framing_gate.shot_with_beat_flag(shot, pdir)
         ctx = face_identity.build_context(flagged, chars, face_identity.anchors_dir_for(shot, pdir), lead=lead,
                                          ref_pack_v2=face_identity.ref_pack_v2_for_project(pdir),
-                                         lead_counts=lead_counts)
+                                         lead_counts=lead_counts,
+                                         gap_g4_v1=face_identity.gap_g4_for_project(pdir))
     except Exception as exc:  # noqa: BLE001
         return not_run(f"FACE_GATE_CONTEXT_ERROR: {type(exc).__name__}: {exc}")
     return {**shot, "face_gate": ctx} if ctx.get("anchors") else shot
@@ -1693,7 +1697,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
     # Kept takes the agent should still look at: the engine trimmed them on its own (cut / repeated line) or saw a
     # clothing-colour change. Everything else that passed needs no frame review (SPEED_PLAN WS-A).
     _review_codes = ("WARDROBE_DRIFT_REVIEW", "HARD_CUT_TRIMMED", "REPEATED_LINE_TRIMMED",
-                     "FACE_IDENTITY_INCONCLUSIVE_SMALL_FACE", "FACE_UNVERIFIED_BY_DESIGN")
+                     "FACE_IDENTITY_INCONCLUSIVE_SMALL_FACE", "FACE_UNVERIFIED_BY_DESIGN",
+                     "FACE_UNVERIFIED_PROFILE", "TAKE_SIZE_WARN")   # last two: gap_g4_v1 only
     review_flags: dict[str, list[str]] = {}
     for _sid in passed_clips:
         _hits = [w.split(":", 1)[0] for w in ((per_shot.get(_sid) or {}).get("warnings") or [])

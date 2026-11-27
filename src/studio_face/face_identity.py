@@ -27,9 +27,9 @@ from statistics import median
 from typing import Any, Callable
 
 from studio_face.characters import (
-    REF_MIN_SCORE, REF_PACK_GATE_SUFFIX, is_cast, lead_character, ref_pack_enabled, ref_pack_gate_files, shot_lead,
+    REF_MIN_SCORE, REF_PACK_GATE_SUFFIX, is_cast, lead_character, ref_pack_enabled, ref_pack_gate_files, shot_lead, view_stem,
 )
-from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, unverified_by_design
+from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, UNVERIFIED_PROFILE, gap_g4_enabled, unverified_by_design
 
 FACE_ID_MIN = 0.45        # similarity under this = not the character (same person ~0.70, different people ~0.40)
 DRIFT_RUN_S = 1.0         # ... for at least this long after the face matched once
@@ -61,6 +61,9 @@ DEFECT_CODE = "FACE_IDENTITY_DRIFT"
 # .4: characters the shot's opening_state puts back-to-camera / face down / edge-cropped are UNVERIFIED_BY_DESIGN (never
 #     PASS, never REJECT); a shot led by a second character is judged on that character as its lead
 GATE_VERSION = "2026-11-25.4"
+PROFILE_YAW = 0.5  # yaw_ratio's existing landmark definition of a profile
+G4_SUFFIX = "+gap_g4_v1"
+PROFILE_VIEWS = ("profile", "profile_left", "profile_right", "three_quarter", "three_quarter_left", "three_quarter_right")
 
 PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
           "face_min_height": FACE_MIN_HEIGHT, "min_face_frames": MIN_FACE_FRAMES, "size_tie": SIZE_TIE,
@@ -217,7 +220,8 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
                lead: str | None = None, kf_cos: dict[str, float | None] | None = None,
                heights: dict[str, list[list[Any]]] | None = None,
                advisory: list[str] | tuple[str, ...] | None = None,
-               unverified: dict[str, str] | None = None) -> dict[str, Any]:
+               unverified: dict[str, str] | None = None, gap_g4_v1: bool = False,
+               profiles: dict[str, list[list[Any]]] | None = None) -> dict[str, Any]:
     """Verdict over every gated character. REJECT when any track REJECTs; PASS when at least one is judged and none
     REJECTs; NOT_RUN when no track could be judged. ``kf_cos``: similarity of the shot keyframe to the anchor
     (informational: a keyframe that is already off identity means the shot needs a new keyframe, not another take).
@@ -236,14 +240,21 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
                                  min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
                                  heights=(heights or {}).get(cid), kf_anchor_cos=(kf_cos or {}).get(cid))
            for cid, s in tracks.items()}
+    if gap_g4_v1 is True:
+        per = {cid: judge_profile_track(s, needed_s=needed_s, from_s=from_s,
+                                       min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
+                                       heights=(heights or {}).get(cid), kf_anchor_cos=(kf_cos or {}).get(cid),
+                                       profiles=(profiles or {}).get(cid, [])) for cid, s in tracks.items()}
     ubd = {str(c): str(why) for c, why in (unverified or {}).items() if str(c) in per}
+    if gap_g4_v1 is True:
+        ubd = {c: why for c, why in ubd.items() if per[c]["status"] != REJECT and not per[c].get("unverified_profile")}
     for cid, why in ubd.items():
         per[cid]["judged_status"], per[cid]["status"] = per[cid]["status"], UNVERIFIED_BY_DESIGN
         per[cid]["unverified_reason"] = why
     adv = sorted({str(c) for c in advisory or [] if str(c) not in ubd})
     for cid in adv:
         r = per.get(cid)
-        if r is None or r["status"] == PASS:
+        if r is None or r["status"] in (PASS, UNVERIFIED_PROFILE):
             continue
         run = _large_off_identity_run(r, from_s, needed_s)
         hr = _drift_face_hr(r, from_s, needed_s) if r["status"] == REJECT else None
@@ -261,10 +272,16 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
     inc = [c for c, r in per.items() if r["status"] == INCONCLUSIVE]
     ok = [c for c, r in per.items() if r["status"] == PASS]
     advised = [c for c, r in per.items() if r["status"] == ADVISORY]
-    status = (REJECT if bad else INCONCLUSIVE if inc else UNVERIFIED_BY_DESIGN if ubd else PASS if ok
+    profile_unverified = [c for c, r in per.items() if r.get("unverified_profile")]
+    status = (REJECT if bad else UNVERIFIED_PROFILE if profile_unverified else INCONCLUSIVE if inc else UNVERIFIED_BY_DESIGN if ubd else PASS if ok
               else NOT_APPLICABLE if advised else NOT_RUN)
     res: dict[str, Any] = {"status": status, "params": PARAMS, "lead": lead, "characters": per,
                            "reject_characters": bad}
+    if gap_g4_v1 is True:
+        res["gap_g4_v1"] = True
+        if profile_unverified:
+            res["warnings"] = [f"UNVERIFIED_PROFILE: {c}: profile/small face has no matching view reference" for c in profile_unverified]
+            res["review_required"] = True
     if ubd:
         res["unverified_by_design"] = ubd
         if status == UNVERIFIED_BY_DESIGN:   # the other characters' tracks stay in ``characters``
@@ -297,10 +314,52 @@ def rejudge(result: dict[str, Any], *, needed_s: float | None, from_s: float | N
     heights = {cid: r["heights"] for cid, r in chars.items() if r.get("heights")}
     out = judge_take(tracks, needed_s=needed_s, from_s=from_s, lead=result.get("lead"),
                      kf_cos=result.get("keyframe_anchor_cos"), heights=heights,
-                     advisory=result.get("advisory_characters"), unverified=result.get("unverified_by_design"))
+                     advisory=result.get("advisory_characters"), unverified=result.get("unverified_by_design"),
+                     gap_g4_v1=result.get("gap_g4_v1") is True,
+                     profiles={cid: r.get("profile_samples", []) for cid, r in chars.items()})
     out["from_s"] = None if from_s is None else round(float(from_s), 2)
     out["needed_s"] = None if needed_s is None else round(float(needed_s), 2)
     return out
+
+
+def judge_profile_track(samples: list[Sample], *, needed_s: float | None, from_s: float | None,
+                        min_sim: float, heights: list[list[Any]] | None, kf_anchor_cos: float | None,
+                        profiles: list[list[Any]]) -> dict[str, Any]:
+    """Route measured profile/small windows to view references without changing any similarity floor.
+
+    Keep the original observations so trimming/rejudge never converts an unverified profile into a frontal pass.
+    """
+    samples = _rounded(samples)
+    poses = {round(float(t), 3): (yaw, cos) for t, yaw, cos in profiles}
+    hs = {round(float(t), 3): h for t, h in heights or []}
+    win = [s for s in samples if (from_s is None or s[0] >= from_s - 1e-9)]
+    small = _small_face(heights, kf_anchor_cos, win, needed_s, min_sim) is not None
+    routed, unknown = [], []
+    for t, a, k in samples:
+        yaw, cos = poses.get(t, (None, None))
+        profile = yaw is not None and abs(float(yaw)) >= PROFILE_YAW
+        tiny = small and hs.get(t) is not None and float(hs[t]) < SMALL_FACE_HR
+        if a is not None and (profile or tiny):
+            if cos is None and (from_s is None or t >= from_s - 1e-9) and (needed_s is None or t < needed_s - 1e-9):
+                unknown.append(t)
+            a = None if cos is None else round(float(cos), SIM_DECIMALS)
+        routed.append((t, a, k))
+    # Judge only the kept span; discarded profile evidence must never settle the retained window.
+    used = [s for s in routed if needed_s is None or s[0] < needed_s - 1e-9]
+    r = judge_face_track(used, from_s=from_s, min_sim=min_sim)
+    # A sustained wrong frontal/view-matched face at the start also fails, even if later good frames dilute its median.
+    check = {"samples": routed, "heights": [[t, 1.0] for t, a, _ in routed if a is not None], "min_sim": min_sim}
+    run = _large_off_identity_run(check, from_s, needed_s)
+    if run is not None:
+        r.update(status=REJECT, reason="run_below_min", drift_start_s=run[0])
+    r.update(samples=[[t, a, k] for t, a, k in samples], judged_samples=r["samples"], profile_samples=profiles)
+    if heights:
+        r["heights"] = heights
+    if unknown:
+        r["unverified_profile"] = unknown
+        if r["status"] != REJECT:
+            r.update(status=UNVERIFIED_PROFILE, reason="NO_PROFILE_REFERENCE")
+    return r
 
 
 def defect_message(result: dict[str, Any]) -> str:
@@ -397,7 +456,8 @@ def _continues(prev: tuple[float, float, float] | None, face: dict[str, Any]) ->
     return dist if big > 0 and small >= CONT_H_RATIO * big and dist <= CONT_DIST * big else None
 
 
-def _assign(faces: list[dict[str, Any]], refs: dict[str, list[list[float]]]) -> dict[str, dict[str, Any]]:
+def _assign(faces: list[dict[str, Any]], refs: dict[str, list[list[float]]],
+            profile_refs: dict[str, list[list[float]]] | None = None) -> dict[str, dict[str, Any]]:
     """Name each (non-tiny) face by its best-matching character. Per character keep the best-matching face among the
     faces at least ``SIZE_TIE`` x as large as its largest one (a bystander of similar size must not be scored as the
     character when the character is also in frame)."""
@@ -405,13 +465,19 @@ def _assign(faces: list[dict[str, Any]], refs: dict[str, list[list[float]]]) -> 
     named: dict[str, list[dict[str, Any]]] = {}
     for f in cands:
         cos = {cid: max(cosine(f["emb"], r) for r in rs) for cid, rs in refs.items() if rs}
+        rank = cos
+        yaw = f.get("yaw")
+        if profile_refs is not None and ((yaw is not None and abs(float(yaw)) >= PROFILE_YAW)
+                                         or float(f["hr"]) < SMALL_FACE_HR):
+            rank = {cid: max(cosine(f["emb"], r) for r in (profile_refs.get(cid) or refs[cid])) for cid in cos}
         if cos:
-            cid = max(cos, key=lambda k: cos[k])
-            named.setdefault(cid, []).append({**f, "cos": cos[cid]})
+            cid = max(rank, key=lambda k: rank[k])
+            named.setdefault(cid, []).append({**f, "cos": cos[cid], "_rank": rank[cid]})
     got: dict[str, dict[str, Any]] = {}
     for cid, fs in named.items():
         biggest = max(float(f["hr"]) for f in fs)
-        got[cid] = max((f for f in fs if float(f["hr"]) >= SIZE_TIE * biggest), key=lambda f: f["cos"])
+        got[cid] = max((f for f in fs if float(f["hr"]) >= SIZE_TIE * biggest), key=lambda f: f["_rank"])
+        got[cid].pop("_rank")
     return got
 
 
@@ -445,7 +511,9 @@ def judge_keyframe_face(kf_faces: list[dict[str, Any]], refs: dict[str, list[lis
 def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[dict[str, Any]] | None = None, *,
                  step_s: float = STEP_S, frames_fn: Callable[..., list] | None = None,
                  faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None,
-                 heights_out: dict[str, list[list[Any]]] | None = None
+                 heights_out: dict[str, list[list[Any]]] | None = None,
+                 profile_refs: dict[str, list[list[float]]] | None = None,
+                 profiles_out: dict[str, list[list[Any]]] | None = None
                  ) -> tuple[dict[str, list[Sample]], dict[str, float | None]]:
     """Per character ``(t, cos to anchor, cos to keyframe)`` samples of ``clip`` and the keyframe-vs-anchor cosine.
 
@@ -453,7 +521,7 @@ def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[
     filled with ``[t, face height / frame height or None]`` per character (the small-face rule needs it)."""
     frames = (frames_fn or real_frames)(clip, step_s)
     detect = faces_fn or real_faces
-    kf_by = _assign(kf_faces, refs) if kf_faces else {}
+    kf_by = _assign(kf_faces, refs, profile_refs) if kf_faces else {}
     tracks: dict[str, list[Sample]] = {cid: [] for cid in refs}
     state: dict[str, dict[str, Any]] = {cid: {"box": None, "miss": 0} for cid in refs}
     for t, frame in frames:
@@ -480,7 +548,7 @@ def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[
                 and (state[cid]["box"] is None or state[cid]["miss"] > MAX_MISS)}
         rest = [f for i, f in enumerate(cands) if i not in claimed]
         if free and rest:
-            for cid, g in _assign(rest, free).items():
+            for cid, g in _assign(rest, free, profile_refs).items():
                 got[cid] = g
                 state[cid]["box"], state[cid]["miss"] = g.get("box"), 0
         for cid in tracks:
@@ -490,6 +558,11 @@ def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[
                                 None if (g is None or kf is None) else cosine(g["emb"], kf["emb"])))
             if heights_out is not None:
                 heights_out.setdefault(cid, []).append([float(t), None if g is None else float(g.get("hr", 1.0))])
+            if profiles_out is not None:
+                rs = (profile_refs or {}).get(cid) or []
+                cos = max((cosine(g["emb"], r) for r in rs), default=None) if g is not None else None
+                profiles_out.setdefault(cid, []).append([float(t), None if g is None else g.get("yaw"),
+                                                        None if cos is None else round(cos, SIM_DECIMALS)])
     return tracks, {cid: (kf_by[cid]["cos"] if cid in kf_by else None) for cid in refs}
 
 
@@ -516,7 +589,7 @@ def anchors_dir_for(shot: dict[str, Any], project_dir: Path | None = None) -> Pa
 
 def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir: Path | None, *,
                   lead: str | None = None, ref_pack_v2: bool = False,
-                  lead_counts: dict[str, int] | None = None) -> dict[str, Any]:
+                  lead_counts: dict[str, int] | None = None, gap_g4_v1: bool = False) -> dict[str, Any]:
     """The JSON ``face_gate`` block put into a shot record: the expected human characters that have anchor images
     (path + sha, so the QC cache key follows the anchors), the lead and the shot keyframe. Empty ``anchors`` when the
     shot has no gated character. ``ref_pack_v2`` (world_rules flag, default OFF) swaps in the v2 reference set and appends
@@ -546,6 +619,22 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
     lead = shot_lead(shot, chars, lead, lead_counts) if lead else None
     ctx: dict[str, Any] = {"anchors": anchors, "keyframe": kf, "lead": lead,
            "gate": GATE_VERSION + (REF_PACK_GATE_SUFFIX if ref_pack_v2 else "")}
+    if gap_g4_v1 is True:
+        ctx["gap_g4_v1"] = True
+        ctx["gate"] += G4_SUFFIX
+        ctx["profile_anchors"] = {}
+        if anchors_dir is not None:
+            for cid in anchors:
+                c = by_id[cid]
+                turns = c.get("turnaround_images") or {}
+                anchor = Path(c.get("anchor_image") or "anchor.png")
+                files = []
+                for key in PROFILE_VIEWS:
+                    name = turns.get(key) if isinstance(turns, dict) else None
+                    path = Path(anchors_dir) / (name or f"{view_stem(anchor.stem, key)}__{key}.png")
+                    if path.is_file() and path not in files:
+                        files.append(path)
+                ctx["profile_anchors"][cid] = [[str(f), _sha(f)] for f in files]
     exempt = {c: why for c, why in unverified_by_design(shot, chars).items() if c in anchors}
     if exempt:
         ctx["unverified_by_design"] = exempt
@@ -576,6 +665,23 @@ def ref_pack_v2_for_project(muse_film: Path) -> bool:
         return False
 
 
+@lru_cache(maxsize=16)
+def _gap_g4_flag(bible_path: str, mtime_ns: int) -> bool:
+    try:
+        return gap_g4_enabled(json.loads(Path(bible_path).read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return False
+
+
+def gap_g4_for_project(muse_film: Path) -> bool:
+    """``world_rules.gap_g4_v1`` of the project's story bible (False when absent or unreadable); cached by mtime."""
+    path = Path(muse_film) / "story_bible.json"
+    try:
+        return _gap_g4_flag(str(path), path.stat().st_mtime_ns)
+    except OSError:
+        return False
+
+
 def lead_for_project(muse_film: Path) -> tuple[str | None, list[dict[str, Any]], list[dict[str, Any]]]:
     """``(lead id, characters, shots)`` of a Muse project folder (story_bible.json + shots_manifest.json)."""
     def read(name: str) -> Any:
@@ -592,10 +698,11 @@ def lead_for_project(muse_film: Path) -> tuple[str | None, list[dict[str, Any]],
 
 def run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None = None,
              frames_fn: Callable[..., list] | None = None, faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None,
-             refs: dict[str, list[list[float]]] | None = None) -> dict[str, Any]:
+             refs: dict[str, list[list[float]]] | None = None,
+             profile_refs: dict[str, list[list[float]]] | None = None) -> dict[str, Any]:
     """``_run_gate``; a shot whose lead is marked ``lead_face_required: false`` (T2) always carries that in its record
     (``lead_face_required: false``, ``lead_gate: NOT_REQUIRED``), whatever the outcome."""
-    res = _run_gate(clip, ctx, needed_s=needed_s, frames_fn=frames_fn, faces_fn=faces_fn, refs=refs)
+    res = _run_gate(clip, ctx, needed_s=needed_s, frames_fn=frames_fn, faces_fn=faces_fn, refs=refs, profile_refs=profile_refs)
     if isinstance(ctx, dict) and ctx.get("lead_face_required") is False:
         res.setdefault("lead_face_required", False)
         res.setdefault("lead_gate", LEAD_NOT_REQUIRED)
@@ -604,7 +711,8 @@ def run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None =
 
 def _run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None = None,
               frames_fn: Callable[..., list] | None = None, faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None,
-              refs: dict[str, list[list[float]]] | None = None) -> dict[str, Any]:
+              refs: dict[str, list[list[float]]] | None = None,
+              profile_refs: dict[str, list[list[float]]] | None = None) -> dict[str, Any]:
     """The whole gate for one take. ``ctx``: ``build_context`` output (None = not configured -> NOT_RUN).
     ``refs`` (character -> anchor embeddings) skips loading the anchor images (tests, validation script)."""
     if not isinstance(ctx, dict):
@@ -634,9 +742,15 @@ def _run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None 
             img = cv2.imread(str(kf[0]))
             kf_faces = real_faces(img) if img is not None else None
         heights: dict[str, list[list[Any]]] = {}
-        tracks, kf_cos = analyse_clip(clip, refs, kf_faces, frames_fn=frames_fn, faces_fn=faces_fn, heights_out=heights)
+        profiles: dict[str, list[list[Any]]] = {}
+        g4 = ctx.get("gap_g4_v1") is True
+        if g4 and profile_refs is None:
+            profile_refs = reference_embeddings_from_paths({cid: [p for p, _ in lst]
+                                                           for cid, lst in (ctx.get("profile_anchors") or {}).items()})
+        kwargs = {"profile_refs": profile_refs, "profiles_out": profiles} if g4 else {}
+        tracks, kf_cos = analyse_clip(clip, refs, kf_faces, frames_fn=frames_fn, faces_fn=faces_fn, heights_out=heights, **kwargs)
     except Exception as exc:   # noqa: BLE001 - a broken gate is recorded, never a silent PASS
         return {"status": NOT_RUN, "reason": f"GATE_ERROR: {type(exc).__name__}: {exc}"[:200], "params": PARAMS}
     return judge_take(tracks, needed_s=needed_s, lead=ctx.get("lead"), kf_cos=kf_cos, heights=heights,
                       advisory=ctx.get("advisory"),   # T2: lead_face_required false (see build_context)
-                      unverified=ctx.get("unverified_by_design"))
+                      unverified=ctx.get("unverified_by_design"), gap_g4_v1=g4, profiles=profiles)
