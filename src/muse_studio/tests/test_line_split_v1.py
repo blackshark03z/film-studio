@@ -180,3 +180,69 @@ def test_wiring_splits_a_still_only_beat_and_refuses_to_reword_an_approved_part(
 def test_wiring_leaves_a_beat_with_a_take_whole():
     report = director_wiring.direct(_bible(), _beats(LONG_SENTENCE), {"B2": "take recorded for S2"})
     assert _by_id(report)["B2"]["dialogue"] == LONG_SENTENCE and "B2__dp_split1" not in _by_id(report)
+
+
+def _compile(beats, bible, **kw):
+    bible = copy.deepcopy(bible)
+    for c in bible["characters"]:
+        c["anchor_image"] = c["id"].lower() + ".png"
+    manifest = ScreenplayCompiler.compile_shots(bible, copy.deepcopy(beats), **kw)
+    return manifest, {s["beat_id"]: s for s in manifest["shots"]}
+
+
+@pytest.mark.parametrize("prompt_style", ["default", "sixpart"])
+@pytest.mark.parametrize("rules", [
+    {}, {"blocking_v1": True}, {"addressee_v1": True}, {"blocking_v1": True, "addressee_v1": True, "persona_v1": True},
+])
+def test_the_listener_is_drawn_while_the_speaker_voice_finishes_the_line_off_screen(rules, prompt_style):
+    bible = _bible(**rules)
+    report = _pass(_beats(TWO_SENTENCES, subtext="ashamed"), bible)
+    _, shots = _compile(report["beats"], bible, prompt_style=prompt_style)
+    head, tail = shots["B2"], shots["B2__dp_split1"]
+    assert head["primary_character_id"] == "CHAR_ANNA" and head["dialogue"] == FIRST_SENTENCE
+    assert "off screen" not in head["compiled_prompt"]
+    assert tail["primary_character_id"] == "CHAR_IVAN" and tail["speaker"] == "Anna Reyes"
+    assert tail["dialogue"] == SECOND_SENTENCE and tail["audio_mode"] == "NATIVE_DIALOGUE"
+    prompt = tail["compiled_prompt"]
+    assert "In English (low dry alto; emotional subtext: ashamed), Anna Reyes, off screen, says verbatim:" in prompt
+    assert SECOND_SENTENCE in prompt and "warm tenor" not in prompt and "the character says verbatim" not in prompt
+    assert "Subject: Ivan wears a gray jacket." in prompt and "Anna wears" not in prompt
+    assert "Anna Reyes speaks from off screen and is never shown." in prompt
+    assert "Ivan Petrov listens with lips resting closed." in prompt
+    assert "looking screen-left" in prompt and "looking screen-right" not in prompt.split("says verbatim")[0]
+    if rules.get("addressee_v1"):
+        assert "Anna Reyes speaks to Ivan Petrov." in prompt and "Ivan Petrov looks at Anna Reyes" in prompt
+
+
+@pytest.mark.parametrize("rules", [{}, {"blocking_v1": True, "addressee_v1": True, "persona_v1": True}])
+def test_flag_off_compile_is_byte_identical(rules, monkeypatch):
+    """The compiler change is reachable only through `on_camera_listener`, which only a split line writes."""
+    outputs = []
+    for flag in (None, False):
+        bible = _bible(flag, **rules)
+        report = _pass(_beats(TWO_SENTENCES, subtext="ashamed"), bible)
+        assert all(ScreenplayCompiler.listener_shot_cast(b, {c["id"]: c for c in bible["characters"]}) is None
+                   for b in report["beats"])
+        outputs.append(_compile(report["beats"], bible)[0]["shots"])
+    monkeypatch.setattr(ScreenplayCompiler, "listener_shot_cast", staticmethod(lambda beat, char_map: None))
+    bible = _bible(None, **rules)
+    outputs.append(_compile(_pass(_beats(TWO_SENTENCES, subtext="ashamed"), bible)["beats"], bible)[0]["shots"])
+    assert len({json.dumps(o, sort_keys=True) for o in outputs}) == 1
+
+
+def test_a_split_kept_for_its_take_still_compiles_on_the_listener_with_the_flag_off():
+    first = _pass(_beats(LONG_SENTENCE), _bible())
+    sources = [b for b in first["beats"] if not (b.get("director_pass") or {}).get("inserted")]
+    kept = _pass(sources, _bible(False), take_beat_ids=frozenset({"B2"}))
+    tail = _compile(kept["beats"], _bible(False))[1]["B2__dp_split1"]
+    assert tail["primary_character_id"] == "CHAR_IVAN" and "Anna Reyes, off screen" in tail["compiled_prompt"]
+
+
+def test_listener_shot_cast_needs_a_known_listener_who_is_not_the_speaker():
+    chars = {c["id"]: c for c in _bible()["characters"]}
+    beat = {"speaker": "Anna", "dialogue": "Wait.", "on_camera_listener": "CHAR_IVAN"}
+    assert ScreenplayCompiler.listener_shot_cast(beat, chars) == (chars["CHAR_IVAN"], chars["CHAR_ANNA"])
+    assert ScreenplayCompiler.listener_shot_cast({**beat, "speaker": "The Clerk"}, chars) == (chars["CHAR_IVAN"], {})
+    for bad in ({"speaker": "Ivan Petrov"}, {"speaker": None}, {"dialogue": None}, {"on_camera_listener": "CHAR_X"},
+                {"on_camera_listener": None}):
+        assert ScreenplayCompiler.listener_shot_cast({**beat, **bad}, chars) is None
