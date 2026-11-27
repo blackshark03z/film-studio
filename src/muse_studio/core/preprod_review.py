@@ -38,6 +38,7 @@ try:
     from . import causal_state as _causal
     from . import location_graph as _lgraph
     from . import set_facts_guard as _sfguard
+    from . import a1_fields as _a1
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
@@ -49,6 +50,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import causal_state as _causal
     from core import location_graph as _lgraph
     from core import set_facts_guard as _sfguard
+    from core import a1_fields as _a1
     from core.screenplay_compiler import ScreenplayCompiler
 
 LENSES = ("continuity", "story_flow", "generability")
@@ -1344,7 +1346,7 @@ def _checks_version(bible: Dict[str, Any]) -> str:
     except ImportError:  # pragma: no cover - legacy flat import path
         from core import blocking as _blk
     changed = (s1_enabled(bible) or _addr.enabled(bible) or _blk.edge_enabled(bible) or _stale.enabled(bible)
-               or _sfguard.enabled(bible))
+               or _sfguard.enabled(bible) or _a1.enabled(bible))
     return CHECKS_VERSION_S1 if changed else CHECKS_VERSION
 
 
@@ -1362,6 +1364,14 @@ def _set_fact_rows(bible: Dict[str, Any]) -> List[Dict[str, Any]]:
         return []
     return [{**_finding(_sfguard.CODE, "HARD", None, _sfguard.message(r)), "fact_ref": _sfguard.ref(r)}
             for r in _sfguard.offending(bible)]
+
+
+def _story_rows(bible: Dict[str, Any], beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """world_rules.a1_fields_v1: HARD story-state findings (``fact_ref`` = the scene id, or character.fact)."""
+    if not _a1.enabled(bible):
+        return []
+    return [{**_finding(r["class"], "HARD", r["beat_id"], r["text"]), "fact_ref": r["ref"]}
+            for r in _a1.review_rows(beats)]
 
 
 SEGMENT_SPEAKER_MERGE = "SEGMENT_SPEAKER_MERGE"
@@ -1487,7 +1497,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
 
     t = time.perf_counter()
     first = (code_checks(beats, bible, manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
-             + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible))
+             + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible) + _story_rows(bible, beats))
     phases["code_checks_1"] = round(time.perf_counter() - t, 3)
     lens_rows: List[Dict[str, Any]] = []
     if not code_only:
@@ -1578,7 +1588,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
 
     t = time.perf_counter()
     final = (code_checks(beats, bible, final_manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
-             + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible))
+             + _segment_rows(project_dir, bible, beats) + _set_fact_rows(bible) + _story_rows(bible, beats))
     phases["code_checks_2"] = round(time.perf_counter() - t, 3)
     def key_of(f: Dict[str, Any]) -> Tuple[Any, ...]:
         # severity is part of the identity: a WARN that turns HARD in the fix round is a new open problem

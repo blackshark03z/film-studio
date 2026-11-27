@@ -1035,6 +1035,11 @@ def _listener_shown(b: Dict[str, Any], speaker: str, cast: _Cast) -> bool:
 
 # --------------------------------------------------------------------------------------------- the pass
 
+def story_fields_enabled(bible: Optional[Dict[str, Any]]) -> bool:
+    """`world_rules.a1_fields_v1` is JSON true (any other value, or a missing key, is OFF)."""
+    return (((bible or {}).get("world_rules") or {}).get("a1_fields_v1")) is True
+
+
 def run_director_pass(
     beats: List[Dict[str, Any]],
     bible: Dict[str, Any],
@@ -1091,6 +1096,9 @@ def run_director_pass(
     } for f in sorted(kept, key=lambda f: out.index(f.beat))]
     if line_split_enabled(bible) or split_before:   # after the fills: a spoken part is never dropped by the fill cap
         out = _split_long_lines(out, source, bible, cast, cfg, split_before, added, rejected)
+    if story_fields_enabled(bible):   # a1_fields_v1: every inserted shot carries its anchor's day and value shift
+        from . import a1_fields as _a1
+        _a1.inherit_fills(out)
     findings_after = validate(out, bible, cfg)
     n_src = len(source) or 1
     if len(kept) > cap:
@@ -1109,6 +1117,8 @@ def run_director_pass(
     }
     if turns is not None:
         report["scene_turns"] = [{"scene": k, "beat_id": v["beat_id"], "source": v["source"]} for k, v in turns.items()]
+    if story_fields_enabled(bible):
+        report["value_shifts"] = _a1.scene_values(out)
     return report
 
 
@@ -1733,7 +1743,7 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
     if blk_states:
         _plan_bridges(beats, runs, blk_states, bible, cast, add)
     chain_props = _ledger(bible) if chain_fill_enabled(bible) else None   # None = off
-    _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, chain_props)
+    _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, chain_props, story_fields_enabled(bible))
     _plan_onlookers(beats, runs, bible, add)
     _plan_prop_inserts(beats, bible, add)
     if chain_props:   # after the older planners: a result insert never renumbers the id of another fill
@@ -1745,7 +1755,7 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
     return fills
 
 
-def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, props=None) -> None:
+def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, props=None, story=False) -> None:
     for start, end in _runs_by_scene(beats):
         for i in range(start, end):
             b = beats[i]
@@ -1791,8 +1801,10 @@ def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, props=None) -> N
                                      "reason": "setup without action: no rule can name the missing step "
                                                "(drafter off)"})
                     continue
-                draft = drafter({"kind": "chain_gap", "setup_beat": b, "following": later,
-                                 "scene_beats": beats[start:end]})
+                context = {"kind": "chain_gap", "setup_beat": b, "following": later, "scene_beats": beats[start:end]}
+                if story:   # a1_fields_v1: what the scene turns, so the drafted step serves it
+                    context["value_shift"] = b.get("value_shift")
+                draft = drafter(context)
                 ok, why = _check_draft(draft, beats)
                 if not ok:
                     rejected.append({"class": "chain_step", "anchor_beat_id": b.get("beat_id"),

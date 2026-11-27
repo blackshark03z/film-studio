@@ -41,7 +41,7 @@ try:
     from . import causal_state as _causal
     from . import beat_merge, director_wiring, stale_lock
     from . import addressee as addr_mod, persona as persona_mod
-    from . import set_facts_guard
+    from . import a1_fields, set_facts_guard
     from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import dialogue_budget
@@ -55,7 +55,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import causal_state as _causal
     from core import beat_merge, director_wiring, stale_lock
     from core import addressee as addr_mod, persona as persona_mod
-    from core import set_facts_guard
+    from core import a1_fields, set_facts_guard
     from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 
 
@@ -411,7 +411,7 @@ def build_chunks(segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
 # ---------------------------------------------------------------------------------------------- task files
 
 
-def bible_schema(persona: bool = False) -> Dict[str, Any]:
+def bible_schema(persona: bool = False, a1: bool = False) -> Dict[str, Any]:
     s = {"type": "string", "minLength": 1}
     schema = _bible_schema_base(s)
     if persona:   # persona_v1: three optional short-text fields per character
@@ -420,6 +420,8 @@ def bible_schema(persona: bool = False) -> Dict[str, Any]:
             "emotion_line": s,
             "reaction_rules": {"type": "array", "items": s},
         })
+    if a1:   # a1_fields_v1: the story's fact ledger and a day per chapter
+        a1_fields.add_bible_schema(schema)
     return schema
 
 
@@ -465,11 +467,13 @@ def _bible_schema_base(s: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def chunk_schema(addressee: bool = False) -> Dict[str, Any]:
+def chunk_schema(addressee: bool = False, a1: bool = False) -> Dict[str, Any]:
     s = {"type": "string", "minLength": 1}
     schema = _chunk_schema_base(s)
     if addressee:   # addressee_v1: what the subject looks at (a CHAR id, a set object or LENS)
         schema["properties"]["beats"]["items"]["properties"]["gaze_target"] = s
+    if a1:   # a1_fields_v1: per scene story_day / value_shift, per beat knows / reveals
+        a1_fields.add_chunk_schema(schema)
     return schema
 
 
@@ -619,9 +623,9 @@ def _project_flags(project_dir: Path) -> Dict[str, bool]:
     try:
         old = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"persona": False, "addressee": False, "set_facts_guard": False}
+        return {"persona": False, "addressee": False, "set_facts_guard": False, "a1": False}
     return {"persona": persona_mod.enabled(old), "addressee": addr_mod.enabled(old),
-            "set_facts_guard": set_facts_guard.enabled(old)}
+            "set_facts_guard": set_facts_guard.enabled(old), "a1": a1_fields.enabled(old)}
 
 
 _SEED_CONTENT_KEYS = ("characters", "locations", "props_ledger", "must_show", "chapters", "treatment")
@@ -643,7 +647,7 @@ def _seed_world_rules(project_dir: Path) -> Optional[Dict[str, Any]]:
 
 def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
                       title: str, answer_path: Path, schema_path: Path, persona: bool = False,
-                      set_guard: bool = False) -> Path:
+                      set_guard: bool = False, a1: bool = False) -> Path:
     rules = _BIBLE_RULES
     if set_guard:
         rules = rules.replace(set_facts_guard.RULE_OFF, set_facts_guard.RULE_ON)
@@ -654,7 +658,7 @@ def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List
         f"`{answer_path.as_posix()}` (UTF-8, nothing else in the file). It must match the JSON Schema",
         f"`{schema_path.as_posix()}`. Do not write any other file.",
         "",
-        rules + (_PERSONA_RULES if persona else ""),
+        rules + (_PERSONA_RULES if persona else "") + (a1_fields.BIBLE_RULES if a1 else ""),
         "Chapters",
         *[f"- {c['chapter_id']} [{_fmt_t(c['start_s'])}-{_fmt_t(c['end_s'])}] {c.get('title') or ''}" for c in chapters],
         "",
@@ -672,7 +676,7 @@ def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List
 
 def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[str, Any]],
                       ordered_ids: List[str], bible_answer: Path, answer_path: Path, schema_path: Path,
-                      addressee: bool = False) -> Path:
+                      addressee: bool = False, a1: bool = False) -> Path:
     first = ordered_ids.index(chunk["segment_ids"][0])
     last = ordered_ids.index(chunk["segment_ids"][-1])
     before = [seg_by_id[i] for i in ordered_ids[max(0, first - 5):first]]
@@ -682,12 +686,15 @@ def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Di
         dlg_words=dialogue_budget.max_words(), dlg_words_2=dialogue_budget.max_words(sentences=2))
     if addressee:
         rules += _ADDRESSEE_RULES
+    if a1:
+        rules += a1_fields.CHUNK_RULES
+    shape = ', "scenes": [...]' if a1 else ""
     lines = [
         f"# Pre-production task: beats for {chunk['chunk_id']} ({chunk['chapter_id']} \"{chunk['chapter_title']}\")",
         "",
         "You are the director's breakdown artist. First read the story bible JSON at",
         f"`{bible_answer.as_posix()}` (characters, axis_gaze, locations, props). Then write ONE JSON object",
-        f"`{{\"chunk_id\": \"{chunk['chunk_id']}\", \"beats\": [...]}}` to `{answer_path.as_posix()}`",
+        f"`{{\"chunk_id\": \"{chunk['chunk_id']}\", \"beats\": [...]{shape}}}` to `{answer_path.as_posix()}`",
         f"(UTF-8, nothing else in the file) matching the JSON Schema `{schema_path.as_posix()}`.",
         "Do not write any other file.",
         "",
@@ -720,8 +727,8 @@ def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], 
     flags = _project_flags(project_dir)
     schemas = pdir / "schemas"
     answers = pdir / "answers"
-    _write_json(schemas / "bible.schema.json", bible_schema(persona=flags["persona"]))
-    _write_json(schemas / "chunk.schema.json", chunk_schema(addressee=flags["addressee"]))
+    _write_json(schemas / "bible.schema.json", bible_schema(persona=flags["persona"], a1=flags["a1"]))
+    _write_json(schemas / "chunk.schema.json", chunk_schema(addressee=flags["addressee"], a1=flags["a1"]))
     _write_json(pdir / "segments.json", segments)
     answers.mkdir(parents=True, exist_ok=True)
     tasks = pdir / "tasks"
@@ -730,13 +737,14 @@ def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], 
             old.unlink()
     bible_answer = answers / "bible.json"
     bible_task = _write_bible_task(pdir, segments, chapters, title, bible_answer, schemas / "bible.schema.json",
-                                   persona=flags["persona"], set_guard=flags["set_facts_guard"])
+                                   persona=flags["persona"], set_guard=flags["set_facts_guard"], a1=flags["a1"])
     seg_by_id = {s["id"]: s for s in segments}
     ordered = [s["id"] for s in segments]
     for ch in chunks:
         ans = answers / f"{ch['chunk_id']}.json"
         ch["task"] = str(_write_chunk_task(pdir, ch, seg_by_id, ordered, bible_answer, ans,
-                                           schemas / "chunk.schema.json", addressee=flags["addressee"]))
+                                           schemas / "chunk.schema.json", addressee=flags["addressee"],
+                                           a1=flags["a1"]))
         ch["answer"] = str(ans)
     return chunks, bible_task
 
@@ -1251,6 +1259,8 @@ def validate_bible(ans: Any, chapters: List[Dict[str, Any]]) -> Tuple[List[str],
             errors.append(f"bible: {pid} needs keywords")
     if not ans.get("treatment"):
         warnings.append("bible: no treatment")
+    if a1_fields.enabled(ans):
+        errors.extend(a1_fields.bible_issues(ans))
     return errors, warnings
 
 
@@ -1359,15 +1369,18 @@ def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[st
     voiced = len(beats) - silent
     if silent > max(2, voiced // 3):
         warnings.append(f"{cid}: {silent} silent beats for {voiced} voiced")
+    if a1_fields.enabled(bible):
+        errors.extend(a1_fields.chunk_issues(ans, cid, bible))
     return errors, warnings
 
 
 def _bible_answer(project_dir: Path, man: Dict[str, Any]) -> Tuple[Optional[Any], Optional[str]]:
-    """The bible answer, with `addressee_v1` / `persona_v1` of the existing story_bible.json carried into its
-    world_rules: the flags the task text was written with also drive validation and the rebuild."""
+    """The bible answer, with `addressee_v1` / `persona_v1` / `a1_fields_v1` of the existing story_bible.json carried
+    into its world_rules: the flags the task text was written with also drive validation and the rebuild."""
     ans, err = _load_answer(resolve_preprod_path(project_dir, man["bible"]["answer"]))
     flags = _project_flags(project_dir)
-    carried = {mod.FLAG: True for key, mod in (("persona", persona_mod), ("addressee", addr_mod)) if flags[key]}
+    carried = {mod.FLAG: True for key, mod in (("persona", persona_mod), ("addressee", addr_mod), ("a1", a1_fields))
+               if flags[key]}
     if carried and isinstance(ans, dict) and isinstance(ans.get("world_rules"), dict):
         ans = {**ans, "world_rules": {**ans["world_rules"], **carried}}
     return ans, err
@@ -1585,6 +1598,9 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
         man["seed_world_rules"] = {k: rules[k] for k in man["seed_world_rules"] if k in rules}
     char ={c["id"]: c for c in bible["characters"]}
     addr_on = addr_mod.enabled(bible)
+    a1_on = a1_fields.enabled(bible)
+    if a1_on:
+        bible.update(a1_fields.bible_extra(bible_ans))
     stats: Dict[str, Any] = {"defaults": {}, "dialogue_splits": 0, "gaze_dropped": [], "staging_dropped": []}
 
     def bump(key: str) -> None:
@@ -1594,9 +1610,12 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
     raw: List[Dict[str, Any]] = []
     for ch in man["chunks"]:
         ans, _ = _load_answer(resolve_preprod_path(project_dir, ch["answer"]))
+        entries = a1_fields.scene_entries(ans) if a1_on else {}
         for b in ans["beats"]:
             b = dict(b)
             b["_chunk"] = ch
+            if a1_on:   # a1_fields_v1: this answer's `scenes` row of the beat's (chunk-local) scene_id
+                b["_story"] = entries.get(b.get("scene_id"))
             raw.append(b)
 
     # S02: one scene id per scene. An answer's scene_id is local to its chunk; a scene cut at a chunk edge (same chapter
@@ -1612,6 +1631,8 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
                                else f"{local[0]}::{local[1]}")
         b["_scene"] = scene_of[local]
         prev_b = b
+    if a1_on:
+        a1_fields.attach(raw)
 
     # scene membership, so a listener outside the frame can still be named
     scene_cast: Dict[str, List[str]] = {}
@@ -1663,6 +1684,8 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
             base["performance"] = b["performance"].strip()
         if b.get("is_flashback"):
             base["is_flashback"] = True
+        if a1_on:
+            base.update(b["_a1"])
         if isinstance(b.get("target_trim_duration_s"), (int, float)) and b["target_trim_duration_s"] > 0:
             base["target_trim_duration_s"] = float(b["target_trim_duration_s"])
         if isinstance(b.get("duration_s"), (int, float)) and not isinstance(b["duration_s"], bool) \
@@ -1750,6 +1773,8 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
                     beat.pop("narration", None)
                     beat.pop("sound_cues", None)
                     beat.pop("staging", None)
+                    if a1_on:
+                        a1_fields.strip_knowledge(beat)
                     beat["transition_in"] = "cut"
                 if n < len(lines) - 1:
                     beat.pop("narration", None) if n > 0 else None

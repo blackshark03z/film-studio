@@ -56,6 +56,7 @@ try:
     from . import blocking as _blocking
     from . import story_fact_audit as _sfa
     from . import set_facts_guard as _sfguard
+    from . import a1_fields as _a1
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core import preprod_review as R
@@ -64,6 +65,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import blocking as _blocking
     from core import story_fact_audit as _sfa
     from core import set_facts_guard as _sfguard
+    from core import a1_fields as _a1
 
 FLAG = "model_first_preprod_v1"
 # Directing flags `finish` writes into world_rules when FLAG is on (the set farmer25_s3 ran with, minus the provider
@@ -269,15 +271,16 @@ def _caption_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[
     return errs
 
 
-def _whitelist_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]]) -> List[str]:
-    """A beat id present before and after keeps every field outside the whitelist."""
+def _whitelist_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]],
+                     extra: Sequence[str] = ()) -> List[str]:
+    """A beat id present before and after keeps every field outside the whitelist (``extra``: fields another op owns)."""
     old = {b["beat_id"]: b for b in before}
     errs: List[str] = []
     for b in after:
         o = old.get(b["beat_id"])
         if o is None:
             continue
-        keys = (set(o) | set(b)) - set(BEAT_FIELDS) - set(_DERIVED)
+        keys = (set(o) | set(b)) - set(BEAT_FIELDS) - set(_DERIVED) - set(extra)
         bad = sorted(k for k in keys if o.get(k) != b.get(k))
         if bad:
             errs.append(f"{b['beat_id']}: fields outside the whitelist changed: {bad}")
@@ -482,6 +485,9 @@ def _op_merge(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mapping
     m["source_start_s"] = min(b.get("source_start_s", 0.0) for b in group)
     m["source_end_s"] = max(b.get("source_end_s", 0.0) for b in group)
     m["mf_merged_from"] = [b["beat_id"] for b in group]
+    if _a1.enabled(bible):
+        _a1.copy_scene(m, first)
+        _a1.union_knowledge(m, group)
     taken = {b["beat_id"] for b in beats}
     m["beat_id"] = _new_id(first["beat_id"], "merge", taken)
     m["shot_id"] = _new_id(str(first.get("shot_id") or first["beat_id"]), "merge", {b.get("shot_id") for b in beats})
@@ -537,6 +543,8 @@ def _op_split(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mapping
         nb["source_start_s"] = round(min(s["start_s"] for s in segs), 2)
         nb["source_end_s"] = round(max(s["end_s"] for s in segs), 2)
         nb["mf_split_from"] = b["beat_id"]
+        if _a1.enabled(bible) and n > 1:
+            _a1.strip_knowledge(nb)
         nb["beat_id"] = _new_id(b["beat_id"], "split", taken)
         nb["shot_id"] = _new_id(str(b.get("shot_id") or b["beat_id"]), "split", taken_shots)
         taken.add(nb["beat_id"])
@@ -573,6 +581,8 @@ def _op_bridge(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mappin
         if scene not in {b.get("scene_id") for b in beats}:
             raise PatchError(f"bridge scene_id {scene!r} is not an existing scene")
         nb["scene_id"] = scene
+    if _a1.enabled(bible):
+        _a1.copy_scene(nb, next((b for b in beats if nb.get("scene_id") and b.get("scene_id") == nb["scene_id"]), a))
     _set_fields(nb, rest, bible)
     nb = {"beat_id": nb.pop("beat_id"), "shot_id": nb.pop("shot_id"), **nb}
     beats.insert(i + 1, nb)
@@ -719,8 +729,8 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
     errs: List[str] = []
     if not isinstance(ops, list):
         return bible, beats, rec, ["ops must be a list"]
-    # location_facts: offered with the guard on; a replayed (accepted) patch stays applied
-    allowed = OPS + ((_sfguard.OP,) if open_keys is None or _sfguard.enabled(bible) else ())
+    # location_facts / story_fields: offered with their flag on; a replayed (accepted) patch is never refused here
+    allowed = OPS + tuple(m.OP for m in (_sfguard, _a1) if open_keys is None or m.enabled(bible))
     for n, op in enumerate(ops):
         tag = f"ops[{n}]"
         if not isinstance(op, dict) or op.get("op") not in allowed:
@@ -754,6 +764,10 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
                 _op_scene_blocking(nb, nbeats, op)
             elif kind == _sfguard.OP:
                 _op_location_facts(nb, op, open_keys is not None)
+            elif kind == _a1.OP:
+                problem = _a1.apply_op(nb, nbeats, op, open_keys is not None)
+                if problem:
+                    raise PatchError(problem)
             elif kind == "owner_question":
                 if not _nonempty(op.get("question")):
                     raise PatchError("owner_question needs a question")
@@ -777,7 +791,7 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
         b.pop("_before_present", None)
     if not errs:
         errs.extend(source_guard(beats, nbeats, segments))
-        errs.extend(_whitelist_guard(beats, nbeats))
+        errs.extend(_whitelist_guard(beats, nbeats, _a1.BEAT_KEYS if _a1.enabled(nb) else ()))
         errs.extend(_caption_guard(beats, nbeats, fact_source if fact_source is not None else segments))
     if errs:
         return bible, beats, rec, errs
@@ -998,6 +1012,8 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
               for f in findings] or ["- none"]
     if _sfguard.enabled(bible) and any(f.get("class") == _sfguard.CODE for f in findings):
         lines += ["", *_sfguard.task_lines(bible)]
+    if _a1.enabled(bible) and any(f.get("class") in _a1.CODES for f in findings):
+        lines += ["", *_a1.task_lines(bible, beats)]
     if rejected:
         lines += ["", "## Your previous answer was REJECTED - fix these and answer again", ""]
         lines += [f"- {r}" for r in rejected]
