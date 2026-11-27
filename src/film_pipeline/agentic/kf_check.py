@@ -35,7 +35,7 @@ from studio_face.characters import (  # noqa: F401 - re-exported
     ANIMAL_WORDS, REF_MIN_SCORE, TITLE_WORDS, human_counts, is_animal, lead_character, name_tokens as _name_tokens,
     ref_pack_enabled, ref_pack_gate_files, shot_lead,
 )
-from studio_face import kf_drift, kf_insert
+from studio_face import kf_drift, kf_insert, kf_text
 from studio_face.design_exempt import UNVERIFIED_BY_DESIGN, unverified_by_design
 from studio_face.speaker_lip import shot_speaker
 
@@ -372,6 +372,8 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
     pack_v2 = ref_pack_enabled(bible)
     drift_on = kf_drift.enabled(bible)   # world_rules.take_drift_gate_v1: size + light drift FAIL the keyframe (default OFF)
     insert_on = kf_insert.enabled(bible)  # world_rules.insert_still_v1: an insert drawn as the wide plate FAILs (default OFF)
+    text_on = kf_text.enabled(bible)      # world_rules.blank_sign_v1: advisory REVIEW item for lettering rows (default OFF)
+    locs = {str(l.get("id")): l for l in (bible.get("locations") or []) if isinstance(l, dict)} if text_on else {}
     refs = reference_embeddings(muse_film, chars, ref_pack_v2=True) if pack_v2 else reference_embeddings(muse_film, chars)
     if not refs:
         return _not_run(items, "NO_REFERENCES")
@@ -394,6 +396,10 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
         if insert_on:
             verdict = kf_insert.apply(shot, Path(it["path"]), kf_insert.plates_for(muse_film / "assets" / "setups",
                                                                                    shot.get("location")), verdict)
+        if text_on:
+            loc = locs.get(str(shot.get("location"))) or {}
+            verdict = kf_text.apply(shot, Path(it["path"]), verdict, kf_text.needs_clause(
+                shot, loc.get("look_verbatim"), "; ".join(str(f) for f in (loc.get("set_facts") or []))))
         results.append({**row, **verdict})
     for r in results:
         if r["verdict"] == FAIL:
@@ -404,9 +410,13 @@ def check_keyframes(muse_film: Path, items: list[dict[str, Any]]) -> dict[str, A
     out_params = {**PARAMS, "ref_set": "v2"} if pack_v2 else PARAMS
     if insert_on:
         out_params = {**out_params, **kf_insert.params()}
+    if text_on:
+        out_params = {**out_params, **kf_text.params()}
     out = {"status": "RUN", "reason": "", "params": {**out_params, **kf_drift.params()} if drift_on else out_params,
            "results": results, "resend": resend,
            "corrections": corrections, "lead": lead}
     if drift_on:
         out["drift_gate"] = kf_drift.summary(results)
+    if text_on:
+        out["blank_sign"] = kf_text.summary(results)
     return out

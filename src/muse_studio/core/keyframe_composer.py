@@ -584,9 +584,11 @@ class KeyframeComposer:
         blocking_on = ((bible.get("world_rules") or {}).get("blocking_v1")) is True
         from muse_studio.core.blocking import edge_enabled as _edge_enabled
         from muse_studio.core.kf_staging import is_insert_item as _is_insert_item
+        from studio_face import kf_text as _kf_text
         edge_on = blocking_on and _edge_enabled(bible)   # presence_edge_v1: the CURRENT flag, not a stale manifest key
         causal_on = ((bible.get("world_rules") or {}).get("causal_state_v1")) is True
         insert_on = ((bible.get("world_rules") or {}).get("insert_still_v1")) is True   # default OFF: authored inserts keep the old path
+        blank_sign_on = ((bible.get("world_rules") or {}).get("blank_sign_v1")) is True  # default OFF: no blank-sign clause
         visual_style = bible.get("world_rules", {}).get(
             "visual_style",
             "cinematic photorealistic 35mm film, realistic lighting"
@@ -946,13 +948,15 @@ class KeyframeComposer:
                 setting_clause = f"Surface, material and light only, never the wider set: {loc_desc}."
             else:
                 setting_clause = f"Setting: {loc_desc}."
+            # blank_sign_v1 (AP1 S501): a sign / screen / paper without a story text stays blank, never gibberish letters
+            blank_sign = (_kf_text.CLAUSE if blank_sign_on and _kf_text.needs_clause(shot, loc_desc, set_str) else "")
             prompt = (
                 f"16:9 widescreen cinematic film still, {framing_p}, {visual_style}. {kf_cinema_str} {ref_label} "
                 f"{setting_clause} {set_str} "
                 f"{subject_desc} "
                 f"{scene_context} "
                 f"{anatomy_note}Realistic lighting matching the environment. "
-                f"Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens."
+                f"Strictly NO text, NO subtitles, NO captions, NO watermarks, NO logos, nobody looks into the lens. {blank_sign}"
             )
             prompt = re.sub(r"\s+", " ", prompt).strip()
 
