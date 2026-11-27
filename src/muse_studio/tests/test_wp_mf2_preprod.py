@@ -93,6 +93,18 @@ def test_speaker_merge_does_not_depend_on_unique_or_complete_turn_text(text, tur
     assert pp.speaker_turn_merges(fresh, fresh) == []
 
 
+def test_legitimate_repeated_phrase_in_one_cue_does_not_block_review(tmp_path):
+    P, _, man = _finished(tmp_path)
+    src = Path(man["source_path"])
+    src.write_text("1\n00:00:00,000 --> 00:00:06,000\nI agree. Yes, I agree.\n", encoding="utf-8")
+    fresh, _ = pp.segment_srt(src)
+    assert [s["text"] for s in fresh] == ["I agree.", "Yes, I agree."]
+    for name in ("segments.json", "segments_full.json"):
+        pp._write_json(P / "preprod" / name, fresh)
+    assert pp.speaker_turn_merges(fresh, fresh) == []
+    assert rv._segment_rows(P, _mf2(), []) == []
+
+
 def test_condensed_out_stale_segment_does_not_block(tmp_path):
     P, segs, _ = _finished(tmp_path)
     merged_id = _stale_full(P, segs)
@@ -258,6 +270,32 @@ def test_bridge_prop_windows_agree_in_take_chaining_and_keyframe_refs(on):
     assert tc._stale_derivation(previous, state) is on
 
 
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize("carried,bridge_state,want_ref", [
+    ("on the table", None, True),
+    ("on the table", "gone", True),
+    ("gone", "on the table", False),
+])
+def test_bridge_prop_sheet_uses_inherited_start_state(tmp_path, on, carried, bridge_state, want_ref):
+    bible = _mf2(on)
+    bible["world_rules"].update(ref_pack_v2=True, causal_state_v1=True)
+    tracking = {"B005": carried}
+    if bridge_state is not None:
+        tracking["B005__mf_bridge1"] = bridge_state
+    prop = {"id": "PROP_MUG", "name": "mug", "keywords": ["mug"], "state_tracking": tracking}
+    bible["props_ledger"] = [prop]
+    beats = [{"beat_id": "B005", "chapter_id": "CH01"},
+             {"beat_id": "B005__mf_bridge1", "chapter_id": "CH01",
+              "action_summary": "The mug stays on the table."}]
+    state = cs.resolve(bible, beats, ScreenplayCompiler._match_window_key)[1]
+    assert state["state_in"] == {"PROP_MUG": carried}
+    sheet = tmp_path / "PROP_MUG__sheet.png"
+    sheet.write_bytes(b"prop sheet fixture")
+    _, match = KeyframeComposer._pack_callables(bible)
+    refs = ref_pack.select_refs(bible, {**beats[1], **state}, tmp_path, tmp_path, match=match)
+    assert [r.path for r in refs] == ([sheet] if want_ref else [])
+
+
 # ------------------------------------------------------------------------------------------------ item 3
 def test_fingerprint_carries_the_code_version_only_with_the_flag(tmp_path, monkeypatch):
     P, _, _ = _finished(tmp_path)
@@ -361,3 +399,12 @@ def test_flag_off_review_auto_and_fingerprint_match_legacy_bytes(tmp_path, monke
     assert {p: p.read_bytes() for p in paths} == before
     rv.review_gate(P, code_only=True)
     assert (P / rv.REPORT_FILE).read_bytes() == review
+
+
+def test_same_start_cues_merged_into_one_segment_still_block():
+    # Two cues that start together, merged into one old segment, are still a speaker merge.
+    old = [{"id": "SEG_001", "text": "Please wait I'll take it.", "start_s": 0.0, "end_s": 3.0, "cues": [1, 2]}]
+    fresh = [{"id": "SEG_001", "text": "Please wait", "start_s": 0.0, "end_s": 3.0, "cues": [1]},
+             {"id": "SEG_002", "text": "I'll take it.", "start_s": 0.0, "end_s": 3.0, "cues": [2],
+              "turn_start": True}]
+    assert [m["turn_text"] for m in pp.speaker_turn_merges(old, fresh)] == ["I'll take it."]

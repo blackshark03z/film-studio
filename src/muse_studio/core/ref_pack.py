@@ -693,6 +693,11 @@ def _prop_refs(bible: Dict[str, Any], shot: Dict[str, Any], setups_dir: Path, ok
         if not pid:
             continue
         state = prop_state_in_shot(prop, shot, match)
+        if ((bible.get("world_rules") or {}).get("mf_pipeline_v2") is True
+                and "__mf_bridge" in str(shot.get("beat_id") or "")
+                and isinstance(shot.get("state_in"), dict)):
+            # The bridge's still shows the carried start, not its ledger's end state.
+            state = shot["state_in"].get(prop.get("id"), state)
         if state is None or _GONE_RE.search(state):
             continue
         if (still_scope.enabled(bible) and not (insert or still_scope.exempt(shot))
