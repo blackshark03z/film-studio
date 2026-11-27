@@ -602,6 +602,24 @@ class ScreenplayCompiler:
             clause = f"{clause} The line is spoken by {pname} off screen: the voice is heard from outside the frame."
         return clause
 
+    @staticmethod
+    def listener_shot_cast(
+        beat: Mapping[str, Any], char_map: Mapping[str, Dict[str, Any]],
+    ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+        """``line_split_v1``: ``(listener, speaker)`` of a dialogue shot built on its on-camera listener
+        (``on_camera_listener``, written by the director pass); None for every other beat. The speaker keeps the voice
+        and is off screen; it is ``{}`` when the beat's speaker label names no bible character."""
+        cid = beat.get("on_camera_listener")
+        label = str(beat.get("speaker") or "").strip().lower()
+        if not beat.get("dialogue") or not label or not isinstance(cid, str) or cid not in char_map:
+            return None
+        named = [k for k, c in char_map.items() if label in (str(c.get("name") or "").lower(), k.lower())] or [
+            k for k, c in char_map.items()
+            if re.search(rf"\b{re.escape(label)}\b", f"{c.get('name') or ''} {k}".lower().replace("_", " "))]
+        if cid in named:
+            return None
+        return char_map[cid], (char_map[named[0]] if named else {})
+
     @classmethod
     def addressee_plan(
         cls, bible: Mapping[str, Any], beat: Mapping[str, Any], primary_cid: Optional[str],
@@ -1082,6 +1100,9 @@ class ScreenplayCompiler:
                 subject_cid = cls.action_subject(b.get("action_summary") or "", chars_present, char_map)
                 if subject_cid:
                     primary_char = char_map[subject_cid]
+            listen_cast = cls.listener_shot_cast(b, char_map)   # line_split_v1: the shot draws the listener
+            if listen_cast:
+                primary_char = listen_cast[0]
             primary_cid = primary_char.get("id") or (chars_present[0] if chars_present else "CHAR_DEFAULT")
             # A beat with nobody present is an empty setting: no cast, no character reference.
             empty_scene = not chars_present and not speaker and not stage.get("character_id") and not state_insert
@@ -1103,12 +1124,13 @@ class ScreenplayCompiler:
                     char_desc = f"{char_desc.rstrip()}{sep}{traits}."
                 tone_text = f"{b.get('subtext') or ''} {b.get('acting_note') or ''} {b.get('tone') or ''} {b.get('action_summary') or ''}"
                 cue = str(b.get("performance") or "").strip()
-                if not cue and not str(stage.get("visible_behavior") or "").strip():
+                if not cue and not listen_cast and not str(stage.get("visible_behavior") or "").strip():
                     cue = _persona.emotion_behaviour(primary_char, tone_text)
                 if cue:   # authored `performance` / `visible_behavior` win; the derived cue only fills a beat with neither
                     persona_cue = f" Performance: {cue.rstrip('.')}."
 
-            voice_prof = primary_char.get("voice_profile", "calm, natural measured English voice")
+            voice_char = listen_cast[1] if listen_cast else primary_char
+            voice_prof = voice_char.get("voice_profile", "calm, natural measured English voice")
             # Ưu tiên hướng nhìn DOP dàn dựng riêng theo cảnh (b["gaze"]), fallback về axis_gaze mặc định của nhân vật
             locked_gaze = b.get("gaze") or primary_char.get("axis_gaze") or "looking screen-right"
 
@@ -1340,9 +1362,12 @@ class ScreenplayCompiler:
                                                        action_text=f"{action_safe} {opening_state}")
                 if addressee_on:
                     gaze = cls.addressee_plan(
-                        bible, b, primary_cid, char_map, blk=blk,
+                        bible, b, voice_char.get("id") if listen_cast else primary_cid, char_map,
+                        blk=blk or ({"in_frame": [primary_cid]} if listen_cast else None),
                         scene_cast=(blk_states[idx - 1].get("present") or []) if blk_states is not None else [],
-                        chars_present=chars_present, is_multi=is_multi, speaker_gaze=locked_gaze)
+                        chars_present=chars_present, is_multi=is_multi,
+                        speaker_gaze=(voice_char.get("axis_gaze") or "looking screen-right") if listen_cast
+                        else locked_gaze)
                     if gaze.get("reverse"):
                         cast_clause = f"{cast_clause} {gaze['reverse']}".strip()
                 gaze_lead = f"{gaze['line']} " if gaze.get("line") else ""
@@ -1378,9 +1403,12 @@ class ScreenplayCompiler:
                 speech_lead = f"Speaking directly in English ({voice_prof}{subtext_clause}), the character says verbatim:"
                 tail_text = "Mouth closes cleanly and lingering gaze holds quiet emotional weight."
                 # blocking_v1 (WP-O): the speaker is not in the picture, so nothing asks for their lips or body
-                speaker_off = bool(blk and primary_cid and primary_cid not in (blk.get("in_frame") or []))
+                speaker_off = bool(listen_cast or (blk and primary_cid and primary_cid not in (blk.get("in_frame") or [])))
                 if speaker_off:
                     pname = str((char_map.get(primary_cid) or {}).get("name") or "").strip() or str(primary_cid)
+                    heard_by = pname
+                    if listen_cast:   # line_split_v1: the voice off screen is the speaker, not the character drawn
+                        pname = str(voice_char.get("name") or "").strip() or str(speaker)
                     pre_window = (
                         f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Mouths closed, natural breath. "
                         if pre_s else "[0-0.5s] Quiet moment before the line, mouths closed, natural breath. "
@@ -1394,6 +1422,9 @@ class ScreenplayCompiler:
                             listener = f"In frame: {other_desc.rstrip('.')}. "
                     subject_block = f"{listener}{pname} speaks from off screen and is never shown."
                     off_line = " No one in frame mouths the line."
+                    if listen_cast:
+                        subject_block = f"Subject: {char_desc_punct}{persona_cue} {subject_block}"
+                        off_line += f" {heard_by} listens with lips resting closed."
                 else:
                     off_line = ""
 
@@ -1750,6 +1781,7 @@ class ScreenplayCompiler:
                 "location_name": loc_name,
                 "characters_present": chars_present,
                 "primary_character_id": primary_cid,
+                **({"voice_character_id": voice_char.get("id") or ""} if listen_cast else {}),   # line_split_v1
                 "duration_s": shot_duration_s,
                 "target_trim_duration_s": target_trim_s,
                 "framing": framing,

@@ -214,6 +214,7 @@ class DirectorPassConfig:
     # opt-in project (`world_rules.muse_request_10s`): a fill requests the 10 s clip like every shot and keeps its
     # configured trim (no 4.5 clamp); the legacy 5 s fill is unchanged for every other project
     request_10s: bool = False
+    take_beat_ids: frozenset = frozenset()   # line_split_v1: beats with a recorded take (never newly split)
 
     @classmethod
     def for_request_10s(cls, **overrides: Any) -> "DirectorPassConfig":
@@ -525,6 +526,11 @@ def presence_widen_enabled(bible: Dict[str, Any]) -> bool:
     a two-shot. Needs blocking_v1 (the presence comes from its scene state); only JSON true."""
     rules = (bible or {}).get("world_rules") or {}
     return rules.get("blocking_v1") is True and rules.get("presence_widen_v1") is True
+
+
+def line_split_enabled(bible: Dict[str, Any]) -> bool:
+    """line_split_v1: a line too long for one clip is split and the rest plays over the listener. Only JSON true."""
+    return ((bible or {}).get("world_rules") or {}).get("line_split_v1") is True
 
 
 def _ledger(bible: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1017,6 +1023,7 @@ def run_director_pass(
     cfg = config or DirectorPassConfig()
     cast = _Cast(bible)
     source = [copy.deepcopy(b) for b in beats if not (b.get("director_pass") or {}).get("inserted")]
+    split_before = _restore_split_lines(source)   # line_split_v1: every planner sees the whole line
     findings_before = validate(source, bible, cfg)
     stats_before = stats(source)
 
@@ -1052,6 +1059,8 @@ def run_director_pass(
         "framing": f.beat["framing"], "action_summary": f.beat["action_summary"], "reason": f.reason,
         **({"source_excerpt": f.source_excerpt, "source_beat_id": f.source_beat_id} if f.source_excerpt else {}),
     } for f in sorted(kept, key=lambda f: out.index(f.beat))]
+    if line_split_enabled(bible) or split_before:   # after the fills: a spoken part is never dropped by the fill cap
+        out = _split_long_lines(out, source, bible, cast, cfg, split_before, added, rejected)
     findings_after = validate(out, bible, cfg)
     n_src = len(source) or 1
     if len(kept) > cap:
@@ -2029,6 +2038,143 @@ def _merge(source: List[Dict[str, Any]], fills: List[_Fill], cfg: DirectorPassCo
     for n, b in enumerate(out, 1):
         b["order"] = n
     return out
+
+
+# ----------------------------------------------------------------------------- long lines (line_split_v1)
+
+LINE_SPLIT_KEY = "line_split"   # on a split source beat: {"full_dialogue", "parts"}
+
+
+def _restore_split_lines(source: List[Dict[str, Any]]) -> frozenset:
+    """Give every split source beat (a frozen one comes back as it was directed) its whole line again; returns the ids
+    of those beats."""
+    done = set()
+    for b in source:
+        mark = b.pop(LINE_SPLIT_KEY, None)
+        if isinstance(mark, dict) and _t(mark.get("full_dialogue")):
+            b["dialogue"] = mark["full_dialogue"]
+            done.add(str(b.get("beat_id")))
+    return frozenset(done)
+
+
+def _line_parts(b: Dict[str, Any], cfg: DirectorPassConfig) -> Optional[List[str]]:
+    """None when the line fits its clip. Otherwise the parts: the first one fits what the clip has left after the beat's
+    `pre_action`, each later one a whole clip. [] when no split keeps every word and fits."""
+    from . import dialogue_budget   # local imports: both modules sit above this one
+    from .screenplay_compiler import ScreenplayCompiler
+    from .script_ingestor import ScriptIngestor
+    line = _t(b.get("dialogue"))
+    room = dialogue_budget.CLIP_S - ScreenplayCompiler.pre_action_plan(b, cfg.request_10s)[0]
+
+    def fits(text: str, clip_s: float) -> bool:
+        return ScreenplayCompiler.estimate_dialogue_timing(text, clip_s)["status"] == "FITS"
+
+    if not line or fits(line, room):
+        return None
+    cleaned = re.sub(r"\s+", " ", line).strip('"“”')
+    head = (ScriptIngestor._split_long_dialogue(cleaned, room) or [""])[0]
+    rest = cleaned[len(head):].strip()
+    parts = [head] + (ScriptIngestor._split_long_dialogue(rest) if rest else [])
+    whole = " ".join(parts).split() == cleaned.split()
+    ok = len(parts) > 1 and whole and fits(head, room) and all(fits(p, dialogue_budget.CLIP_S) for p in parts[1:])
+    return parts if ok else []
+
+
+def _split_listener(b, i: int, source, runs, cast: _Cast, blk_states) -> Optional[str]:
+    """The on-screen listener of a split line: its addressee, a character of the bible who is physically there. None for
+    a remote (phone / voice) line, a line to nobody and an addressee who is not in the scene."""
+    if _TURN_REMOTE.search(_contract_mode(b)):
+        return None
+    listener = _listener_of(b, cast, tokens=cast.addressee)
+    if not listener or listener not in cast.by_id or listener == cast.resolve(_t(b.get("speaker"))):
+        return None
+    if listener in [str(c) for c in (b.get("blocking") or {}).get("exits") or []]:
+        return None   # leaves at the end of this beat: not there for the rest of the line
+    if listener in (b.get("characters_present") or []):
+        return listener
+    start = next((s0 for s0, e0 in runs if s0 <= i < e0), i)
+    return listener if _listener_in_scene(source, blk_states, start, i, listener, _scene_key(b)) else None
+
+
+def _split_beat(anchor, i: int, n: int, part: str, listener: Optional[str], cast: _Cast, cfg: DirectorPassConfig,
+                blk_states) -> Dict[str, Any]:
+    """The shot that carries part `n + 1` of a split line: the listener on camera with the speaker's voice over them
+    (`on_camera_listener`), else the speaker going on, never tighter than before."""
+    speaker = _t(anchor.get("speaker"))
+    spk_id = cast.resolve(speaker)
+    reason = f"line too long for one clip: part {n + 1} of {speaker or 'the speaker'}'s line"
+    if listener:
+        args = _listener_fill_args(anchor, i, listener, spk_id, speaker, cast, blk_states)
+    else:
+        framing = anchor.get("framing") or "Medium Shot"
+        args = dict(framing="Medium Shot" if tightness(framing) > TIGHTNESS["MS"] else framing,
+                    action=f"{cast.name(spk_id) if spk_id else speaker or 'The speaker'} keeps talking, same place "
+                           f"and posture.",
+                    characters=[c for c in anchor.get("characters_present") or []
+                                if c not in [str(x) for x in (anchor.get("blocking") or {}).get("exits") or []]],
+                    lead_face=True, generability=("GREEN", "same set-up as the line it continues"))
+    beat = _base_fill(anchor, "line_split", n, cfg, reason=reason, series="split", **args)
+    for key in ("duration_s", "target_trim_duration_s"):   # the line sets the length, as on any dialogue shot
+        beat.pop(key, None)
+    keys = ("subtext", "tone", "time_of_day", "is_flashback", "addressee", "addressee_side", "listener_side",
+            "prop_source_beat_id")
+    if not listener:   # same set-up as the anchor: its contract and gaze still hold
+        keys += ("contract", "listener_anchor", "gaze")
+    beat.update({k: copy.deepcopy(anchor[k]) for k in keys if k in anchor})
+    beat.update({"speaker": anchor.get("speaker"), "dialogue": part,
+                 "source_end_s": anchor.get("source_end_s", anchor.get("source_start_s"))})
+    beat["director_pass"]["line_part"] = n + 1
+    if listener:
+        beat.pop("wardrobe_override", None)   # it dresses the speaker, not the listener
+        beat["on_camera_listener"] = listener
+        beat["addressee"] = listener
+    return beat
+
+
+def _split_long_lines(out, source, bible, cast: _Cast, cfg: DirectorPassConfig, split_before: frozenset,
+                      added: List[Dict[str, Any]], rejected: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Split every over-long line in place and put the shots of the later parts right after it. A beat with a take is
+    never newly split, and one that was already split stays split whatever the flag says now."""
+    blk_states: Optional[List[Dict[str, Any]]] = None
+    if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:   # only JSON true; off = nothing imported
+        from . import blocking as _blocking
+        blk_states = _blocking.resolve(bible, source)
+    runs = _runs(source)
+    index = {str(b.get("beat_id")): i for i, b in enumerate(source)}
+    on = line_split_enabled(bible)
+    result: List[Dict[str, Any]] = []
+    for b in out:
+        result.append(b)
+        bid = str(b.get("beat_id"))
+        if (b.get("director_pass") or {}).get("inserted") or not _is_dialogue(b):
+            continue
+        taken = bid in cfg.take_beat_ids
+        if not (bid in split_before if taken else on):
+            if not (taken and on and _line_parts(b, cfg) is not None):
+                continue
+            rejected.append({"class": "line_split", "anchor_beat_id": bid,
+                             "reason": "line too long, but the beat has a take: left whole"})
+            continue
+        parts = _line_parts(b, cfg)
+        if parts is None:
+            continue
+        if not parts:
+            rejected.append({"class": "line_split", "anchor_beat_id": bid,
+                             "reason": "line too long and no split keeps every word and fits"})
+            continue
+        i = index[bid]
+        listener = _split_listener(b, i, source, runs, cast, blk_states)
+        extra = [_split_beat(b, i, n, part, listener, cast, cfg, blk_states) for n, part in enumerate(parts[1:], 1)]
+        b[LINE_SPLIT_KEY] = {"full_dialogue": b["dialogue"], "parts": len(parts)}
+        b["dialogue"] = parts[0]
+        result.extend(extra)
+        added.extend({"beat_id": x["beat_id"], "class": "line_split", "anchor_beat_id": bid, "framing": x["framing"],
+                      "action_summary": x["action_summary"], "reason": x["director_pass"]["reason"]} for x in extra)
+    for n, b in enumerate(result, 1):
+        b["order"] = n
+    position = {str(b.get("beat_id")): n for n, b in enumerate(result)}
+    added.sort(key=lambda a: position[str(a["beat_id"])])
+    return result
 
 
 # --------------------------------------------------------------------------------------------- CLI

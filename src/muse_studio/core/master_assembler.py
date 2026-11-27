@@ -1343,17 +1343,19 @@ class MasterAssembler:
                         if cand_post.exists() and cand_post.stat().st_size > 200:
                             post_lap_wav = cand_post
 
-                if enable_voice_timbre_lock and primary_cid:
-                    if primary_cid not in voice_profiles_by_char:
+                # line_split_v1: a listener shot draws one character and carries another's voice (its own id, "" if unknown)
+                voice_cid = s["voice_character_id"] if "voice_character_id" in s else primary_cid
+                if enable_voice_timbre_lock and voice_cid:
+                    if voice_cid not in voice_profiles_by_char:
                         prof = VoiceTimbreMatcher.extract_voice_profile(dlg_wav)
                         if prof is not None:
-                            voice_profiles_by_char[primary_cid] = prof
+                            voice_profiles_by_char[voice_cid] = prof
                     else:
                         matched_wav = audio_dir / f"dlg_matched_{sid}.wav"
-                        sts_cmd = (char_map.get(primary_cid) or {}).get("voice_converter_cmd")
+                        sts_cmd = (char_map.get(voice_cid) or {}).get("voice_converter_cmd")
                         VoiceTimbreMatcher.apply_voice_timbre_match(
                             dlg_wav,
-                            voice_profiles_by_char[primary_cid],
+                            voice_profiles_by_char[voice_cid],
                             matched_wav,
                             strength=0.65,
                             voice_converter_cmd=sts_cmd,
