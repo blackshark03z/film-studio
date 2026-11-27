@@ -59,6 +59,12 @@ Deterministic checks run first (free); lens agents add what a rule cannot see.
 
 - Patch whitelist (continuity and generability lenses only): `opening_state`, `action_summary`, `framing`, `gaze`,
   `camera_angle`, `subtext`, `characters_present`. Never dialogue or narration. Story flow is report-only.
+  With `world_rules.review_s1_v1: true` (JSON true only) story flow may patch the same fields too, and a lens finding of
+  a ship-blocking class (time/day/night, opening/state mismatch, arrival/appear/exit, must_show, custody/prop/locked,
+  unestablished/unplanted; matched by word on the class name) is HARD: it blocks (exit 6) until its patch is applied or
+  the lead waives it in `preprod/review/waivers.json` `{"waivers":[{"key":"<key in PREPROD_REVIEW.md>","reason":"..."}]}`
+  (a waiver without a reason waives nothing; a re-worded finding needs a new key). Two patches on one beat field: the
+  blocking one wins, the other stays open. `summary.lens` counts HARD/WARN/open per lens. Checks version 4.
 - One fix round: patches applied to `beats.json` (its sha in `preprod/manifest.json` is refreshed, so `finish` still
   treats the file as its own), recompile, re-rate, restage RED. A HARD that is still failing, or a HARD lens finding with
   no applied patch, stays open (exit 6) and is written to `PREPROD_REVIEW.md`. Fix it upstream, then re-run the gate;
@@ -66,7 +72,8 @@ Deterministic checks run first (free); lens agents add what a rule cannot see.
 - HARD code classes: `SPEAKER_NOT_PRESENT` (auto-fixed once: speaker added to the cast), `SPEAKER_UNKNOWN`,
   `OPENING_STATE_UNLISTED_CHAR`, `LOCATION_UNKNOWN`, `LOCATION_JUMP`, `SOURCE_TIME_REGRESS`, `PROP_AFTER_REMOVAL`,
   `MUST_SHOW_UNSHOWN`, `LOOK_TOKEN_DRIFT` (primary character only), `LOCATION_LOOK_DRIFT`, `BEAT_WITHOUT_SHOT`,
-  `RED_SHOT_OPEN`, `AXIS_MISMATCH` (beat contradicts the bible screen axis, L48). WARN: `ADDRESSEE_MISSING` (skipped for hand-pack beats with a `contract`), `CAST_OVER_FRAME`,
+  `RED_SHOT_OPEN`, `AXIS_MISMATCH` (beat contradicts the bible screen axis, L48). `ADDRESSEE_MISSING` (HARD with `addressee_v1`, else WARN; skipped for hand-pack beats with a `contract`),
+  `PRESENCE_CUT_HIDDEN` (HARD with `presence_edge_v1`, else WARN; no waiver). WARN: `CAST_OVER_FRAME`,
   `DAY_NIGHT_CONTRADICTION`, `DUPLICATE_ACTION`, `PROP_NO_CUSTODY`. Each HARD class is a lessons row (L50-L54).
 - A green gate means the declared rules hold and the lens agents found nothing, not that the film is good. The Owner or
   `film-creative-review` still judges stills and takes.
