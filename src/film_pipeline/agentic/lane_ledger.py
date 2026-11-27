@@ -63,35 +63,41 @@ def film_ledger_lock(muse_film: Path | str, timeout_s: float = LOCK_TIMEOUT_S, *
     lock = Path(muse_film) / LOCK_NAME
     if create_dir:
         lock.parent.mkdir(parents=True, exist_ok=True)
-    with lock.open("a+b") as handle:
-        if lock.stat().st_size == 0:
-            handle.write(b"0")
-            handle.flush()
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
+    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o666)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    locked = False
+    try:
         while True:
-            handle.seek(0)
             try:
                 if os.name == "nt":
                     import msvcrt
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"film ledger lock {lock} busy for {timeout_s:g}s") from exc
                 time.sleep(0.02)
+        if os.fstat(fd).st_size == 0:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, b"0")
+        yield
+    finally:
         try:
-            yield
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            handle.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            os.close(fd)
 
 
 def _identity_problem(identity: Any) -> str:

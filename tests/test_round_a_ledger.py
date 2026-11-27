@@ -68,28 +68,44 @@ def run_record(args: list[str], stdin_text: str) -> tuple[int, dict[str, Any]]:
     return done.returncode, json.loads(done.stdout) if done.stdout.strip() else {}
 
 
-# A child that waits for a shared wall-clock instant, then records: both children hit the lock at the same moment.
+# A child that signals readiness after importing lane_ledger, waits for a shared barrier file, then records so both
+# children hit the lock at the exact same instant without a blind wall-clock sleep.
 _RACER = (
-    "import json, sys, time\n"
+    "import json, pathlib, sys, time\n"
     "from film_pipeline.agentic import lane_ledger as LL\n"
-    "payload, start_at = json.loads(sys.argv[1]), float(sys.argv[2])\n"
-    "while time.time() < start_at:\n"
+    "payload, ready, go = json.loads(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])\n"
+    "ready.write_text('1', encoding='utf-8')\n"
+    "deadline = time.monotonic() + 60.0\n"
+    "while not go.exists() and time.monotonic() < deadline:\n"
     "    time.sleep(0.001)\n"
     "print(json.dumps(LL.record_attempts(payload)))\n"
 )
 
 
 def race(payloads: list[dict[str, Any]], lead_s: float = 4.0) -> list[dict[str, Any]]:
-    start_at = time.time() + lead_s
-    procs = [subprocess.Popen([sys.executable, "-B", "-c", _RACER, json.dumps(p), repr(start_at)], env=ENV,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
-             for p in payloads]
-    out = []
-    for p in procs:
-        stdout, stderr = p.communicate(timeout=90)
-        assert p.returncode == 0, stderr[-400:]
-        out.append(json.loads(stdout.strip().splitlines()[-1]))
-    return out
+    import tempfile
+    del lead_s
+    parent = Path(payloads[0]["muse_film"]).parent
+    with tempfile.TemporaryDirectory(prefix="race_bar_", dir=str(parent)) as bar_dir:
+        bar = Path(bar_dir)
+        go = bar / "go"
+        readies = [bar / f"ready.{i}" for i in range(len(payloads))]
+        procs = [subprocess.Popen([sys.executable, "-B", "-c", _RACER, json.dumps(p), str(r), str(go)], env=ENV,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+                 for p, r in zip(payloads, readies)]
+        deadline = time.monotonic() + 60.0
+        while not all(r.exists() for r in readies):
+            for p in procs:
+                assert p.poll() is None, (p.stderr.read() if p.stderr else "")[-400:]
+            assert time.monotonic() < deadline, "racer child never reached barrier"
+            time.sleep(0.005)
+        go.write_text("1", encoding="utf-8")
+        out = []
+        for p in procs:
+            stdout, stderr = p.communicate(timeout=90)
+            assert p.returncode == 0, stderr[-400:]
+            out.append(json.loads(stdout.strip().splitlines()[-1]))
+        return out
 
 
 @pytest.fixture()
@@ -148,6 +164,30 @@ def test_a_ledger_concurrent_record_cli(muse: Path) -> None:
         answers.append(json.loads(stdout))
     assert sorted(codes) == [0, 3], (codes, answers)
     assert len(attempts(muse)) == 1
+
+
+def test_film_ledger_lock_concurrent_first_create_race(tmp_path: Path) -> None:
+    """Simultaneous acquisition on a fresh empty .film_ledger.lock never raises PermissionError or writes >1 byte."""
+    import concurrent.futures
+    import threading
+    from muse_studio.core import film_ledger_lock as MFL
+
+    for rnd in range(40):
+        film = tmp_path / f"first_create_{rnd}"
+        film.mkdir()
+        barrier = threading.Barrier(6)
+        locks = [LL.film_ledger_lock if i % 2 == 0 else MFL.film_ledger_lock for i in range(6)]
+
+        def acquire(lock_fn) -> None:
+            barrier.wait(timeout=10.0)
+            with lock_fn(film, 5.0):
+                pass
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [pool.submit(acquire, fn) for fn in locks]
+            for fut in futures:
+                fut.result()
+        assert (film / LL.LOCK_NAME).read_bytes() == b"0"
 
 
 @pytest.mark.parametrize("raw", [
