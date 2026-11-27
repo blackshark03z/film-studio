@@ -20,6 +20,14 @@ the KEYFRAME / plan instead of against itself:
   (``kf_drift.light_verdict``, same constants) AND at least ``LIGHT_MIN_SHIFT`` luma levels away from the keyframe, so a
   scene that is as bright as its own keyframe never trips on the plan alone.
 
+A **drifted span** (``drift_spans``) is marked by ``SPAN_SAMPLES`` or more consecutive drifted samples anywhere in the
+clip (size: ``SIZE_STEPS`` rungs off the plan on a tracked sample; light: wrong time of day and shifted from the
+keyframe). It starts at the drift's ONSET, not where it crosses that bar: the samples just before the run that are
+already ``ONSET_STEPS`` off the same way (light: shifted ``LIGHT_MIN_SHIFT`` the same way) belong to it, so a slow
+zoom-out cannot be cut half-way through. Only a marked run is walked back: the onset bar alone never marks anything.
+From its first sample on nothing is a usable take: a window that reaches it FAILS even when the window median is clean,
+and the QC engine's trim keeps only the part before it (``pre_drift_cap_s``) or leaves the take to be rejected.
+
 Origin (``ORIGIN_MODEL`` / ``ORIGIN_PIPELINE``): the drift itself is the generator breaking the instruction (MODEL). When
 the trim had dropped a head of at least ``TRIM_MIN_HEAD_S`` and QC would still have kept the drifted tail, the trim / pass
 is OUR miss: ``pipeline`` lists ``AUTO_SETTLE_TRIM_KEPT_DRIFT`` with origin PIPELINE (the verdict is REJECT either way: a
@@ -44,7 +52,7 @@ TRIM_CODE = "AUTO_SETTLE_TRIM_KEPT_DRIFT"
 ORIGIN_MODEL = kf_drift.ORIGIN_MODEL
 ORIGIN_PIPELINE = kf_drift.ORIGIN_PIPELINE
 ORIGINS = {SIZE_CODE: ORIGIN_MODEL, LIGHT_CODE: ORIGIN_MODEL, TRIM_CODE: ORIGIN_PIPELINE}
-ANALYSIS_VERSION = "2026-11-27.3"   # the per-shot ``take_drift_gate`` value = part of the QC cache key: bump on any judging change
+ANALYSIS_VERSION = "2026-11-27.4"   # the per-shot ``take_drift_gate`` value = part of the QC cache key: bump on any judging change
 
 STEP_S = 0.5               # sampling step
 FRAME_W, FRAME_H = 640, 360  # ORB runs on frames resized to this
@@ -52,6 +60,8 @@ ORB_FEATURES = 1500
 MIN_INLIERS = 15           # a pair with fewer RANSAC inliers has no scale (reference lost from there)
 SIZE_STEPS = 2.0           # |median rungs off the plan| at or above this trips (same bar as the keyframe gate)
 MIN_KEPT_SAMPLES = 3       # fewer kept samples: not judged
+SPAN_SAMPLES = 3           # this many consecutive drifted samples (1.0 s at STEP_S) mark a drifted span
+ONSET_STEPS = 1.0          # a marked size span reaches back over the samples already one whole rung off the same way
 LIGHT_MIN_SHIFT = 25.0     # kept p50 must also differ from the keyframe's p50 by at least this (0-255 luma)
 TRIM_MIN_HEAD_S = 0.5      # a trimmed head at least this long makes a kept drifted tail the trim's miss (PIPELINE)
 SCALE_CLAMP = (0.02, 50.0)
@@ -59,7 +69,7 @@ SCALE_CLAMP = (0.02, 50.0)
 PARAMS = {"step_s": STEP_S, "min_inliers": MIN_INLIERS, "size_steps": SIZE_STEPS,
           "light_min_shift": LIGHT_MIN_SHIFT, "trim_min_head_s": TRIM_MIN_HEAD_S,
           "night_plan_daylit_p50": kf_drift.NIGHT_PLAN_DAYLIT_P50, "day_plan_dark_p50": kf_drift.DAY_PLAN_DARK_P50,
-          "version": ANALYSIS_VERSION}
+          "span_samples": SPAN_SAMPLES, "onset_steps": ONSET_STEPS, "version": ANALYSIS_VERSION}
 
 Frames = Iterable[Tuple[float, Any]]   # (t seconds, BGR uint8 ndarray)
 PairFn = Callable[[Any, Any], Tuple[Optional[float], int]]
@@ -263,16 +273,97 @@ def light_item(shot: Mapping[str, Any], samples: Sequence[Mapping[str, Any]], wi
     return {"status": "PASS", "reasons": [], **row}
 
 
+def _runs(samples: Sequence[Mapping[str, Any]], drifted: Callable[[Mapping[str, Any]], bool]
+          ) -> List[List[Mapping[str, Any]]]:
+    out: List[List[Mapping[str, Any]]] = []
+    run: List[Mapping[str, Any]] = []
+    for s in list(samples) + [None]:
+        if s is not None and drifted(s):
+            run.append(s)
+            continue
+        if len(run) >= SPAN_SAMPLES:
+            out.append(run)
+        run = []
+    return out
+
+
+def _onset(samples: Sequence[Mapping[str, Any]], run: Sequence[Mapping[str, Any]],
+           under_way: Callable[[Mapping[str, Any]], bool]) -> float:
+    """Where the drift of a marked run starts: walk back over the samples right before it on which it is under way."""
+    i = next(k for k, s in enumerate(samples) if s is run[0])
+    while i > 0 and under_way(samples[i - 1]):
+        i -= 1
+    return samples[i]["t"]
+
+
+def drift_spans(shot: Mapping[str, Any], samples: Optional[Sequence[Mapping[str, Any]]],
+                kf_stats: Optional[Mapping[str, float]]) -> List[Dict[str, Any]]:
+    """The drifted spans of the WHOLE clip, earliest first: ``{"code", "from_s" (onset), "trip_s", "to_s", "samples",
+    ...measurement}``.
+    A lost sample is no size evidence; a planned camera move is not size-marked (the size is meant to change)."""
+    if not samples:
+        return []
+    spans: List[Dict[str, Any]] = []
+
+    def row(code: str, run: Sequence[Mapping[str, Any]], from_s: float, **extra: Any) -> Dict[str, Any]:
+        return {"code": code, "from_s": from_s, "trip_s": run[0]["t"], "to_s": run[-1]["t"], "samples": len(run), **extra}
+
+    planned = planned_rung(shot)
+    if planned is not None and not camera_move_planned(shot):
+        for run in _runs(samples, lambda s: not s.get("lost") and abs(steps_off_plan(planned, s["scale"])) >= SIZE_STEPS):
+            med = _median([steps_off_plan(planned, s["scale"]) for s in run])
+            sign = 1.0 if med > 0 else -1.0
+            start = _onset(samples, run, lambda s: not s.get("lost")
+                           and sign * steps_off_plan(planned, s["scale"]) >= ONSET_STEPS)
+            spans.append(row(SIZE_CODE, run, start, planned=str(shot.get("framing") or ""), steps=round(med, 2),
+                             scale_kept=round(_median([s["scale"] for s in run]), 3),
+                             direction="tighter" if med > 0 else "wider"))
+    tod = kf_drift.planned_tod(shot)
+    if tod is not None and kf_stats:
+        base = float(kf_stats["p50"])
+
+        def lit_wrong(s: Mapping[str, Any]) -> bool:
+            return (kf_drift.light_verdict(tod, {"p50": s["p50"], "dark": s["dark"]}) in ("daylit", "dark")
+                    and abs(s["p50"] - base) >= LIGHT_MIN_SHIFT)
+
+        for run in _runs(samples, lit_wrong):
+            p50 = round(_median([s["p50"] for s in run]), 1)
+            verdict = kf_drift.light_verdict(tod, {"p50": p50, "dark": _median([s["dark"] for s in run])})
+            sign = 1.0 if p50 > base else -1.0
+            start = _onset(samples, run, lambda s: sign * (s["p50"] - base) >= LIGHT_MIN_SHIFT)
+            spans.append(row(LIGHT_CODE, run, start, planned=tod, p50=p50, kf_p50=base,
+                             drawn="day" if verdict == "daylit" else "night"))
+    return sorted(spans, key=lambda s: s["from_s"])
+
+
+def pre_drift_cap_s(spans: Sequence[Mapping[str, Any]]) -> Optional[float]:
+    """Where a kept window must end to stay clear of every drifted span: one sampling step before the first onset (the
+    drift starts somewhere between the two samples). None without a span."""
+    if not spans:
+        return None
+    return round(max(0.0, min(float(s["from_s"]) for s in spans) - STEP_S), 3)
+
+
 def judge(shot: Mapping[str, Any], samples: Optional[Sequence[Mapping[str, Any]]], window: Optional[Tuple[float, float]],
           kf_stats: Optional[Mapping[str, float]]) -> Dict[str, Any]:
     """The take-drift verdict of one clip: ``status`` PASS / FAIL / NOT_JUDGED, ``reasons`` (TAKE_* codes), ``items``,
     ``origin`` per code and ``pipeline`` (our own misses, e.g. the trim that kept the drifted tail)."""
     base = {"version": ANALYSIS_VERSION, "window": list(window) if window else None}
     if not samples:
-        return {**base, "status": "NOT_JUDGED", "reasons": [], "items": {}, "origin": {}, "pipeline": []}
+        return {**base, "status": "NOT_JUDGED", "reasons": [], "items": {}, "origin": {}, "pipeline": [], "spans": []}
     items: Dict[str, Any] = {}
     reasons: List[str] = []
-    for key, item in (("size", size_item(shot, samples, window)), ("light", light_item(shot, samples, window, kf_stats))):
+    spans = drift_spans(shot, samples, kf_stats)
+    kept = _window(samples, window)
+    for key, code, item in (("size", SIZE_CODE, size_item(shot, samples, window)),
+                            ("light", LIGHT_CODE, light_item(shot, samples, window, kf_stats))):
+        # the window reaches a drifted span of this code (or runs on after it): FAIL whatever the window median says
+        span = next((s for s in spans if s["code"] == code and any(k["t"] >= s["from_s"] - 1e-6 for k in kept)), None)
+        if span is not None:
+            if item is None or item["status"] != "FAIL":
+                row = {k: v for k, v in span.items() if k not in ("code", "from_s", "trip_s", "to_s")}
+                item = {"status": "FAIL", "reasons": [code], "origin": ORIGINS[code], **row, "span_only": True}
+            item["span_from_s"] = span["from_s"]
         if item is None:
             continue
         items[key] = item
@@ -284,8 +375,8 @@ def judge(shot: Mapping[str, Any], samples: Optional[Sequence[Mapping[str, Any]]
                          "detail": "the trim dropped the head and kept a tail that no longer matches the plan"})
     status = "FAIL" if reasons else ("PASS" if items else "NOT_JUDGED")
     skipped = size_skip_reason(shot, samples, window)
-    return {**base, "status": status, "reasons": reasons, "items": items,
-            **({"size_not_judged": skipped} if skipped else {}),
+    return {**base, "status": status, "reasons": reasons, "items": items, "spans": spans,
+            **({"size_not_judged": skipped} if skipped and SIZE_CODE not in reasons else {}),
             "origin": {c: ORIGINS[c] for c in reasons}, "pipeline": pipeline}
 
 
@@ -295,11 +386,15 @@ def defect_text(result: Mapping[str, Any]) -> List[str]:
     out: List[str] = []
     size = items.get("size") or {}
     if SIZE_CODE in (size.get("reasons") or []):
-        out.append(f"{SIZE_CODE}: origin={ORIGINS[SIZE_CODE]}; kept window is {abs(size['steps']):.1f} rungs {size['direction']} "
+        what = (f"kept window reaches the span drifted from {size['span_from_s']}s," if size.get("span_only")
+                else "kept window is")
+        out.append(f"{SIZE_CODE}: origin={ORIGINS[SIZE_CODE]}; {what} {abs(size['steps']):.1f} rungs {size['direction']} "
                    f"than the planned {size['planned'] or 'framing'} (zoom x{size['scale_kept']} since the first frame)")
     light = items.get("light") or {}
     if LIGHT_CODE in (light.get("reasons") or []):
-        out.append(f"{LIGHT_CODE}: origin={ORIGINS[LIGHT_CODE]}; planned {light['planned']}, kept frames look {light['drawn']} "
+        what = (f"kept window reaches the span drifted from {light['span_from_s']}s, which looks" if light.get("span_only")
+                else "kept frames look")
+        out.append(f"{LIGHT_CODE}: origin={ORIGINS[LIGHT_CODE]}; planned {light['planned']}, {what} {light['drawn']} "
                    f"(p50 {light['p50']} vs keyframe {light['kf_p50']})")
     return out
 
@@ -307,6 +402,14 @@ def defect_text(result: Mapping[str, Any]) -> List[str]:
 def pipeline_text(result: Mapping[str, Any]) -> List[str]:
     """Our own misses (``result["pipeline"]``) as warning lines: ``<CODE> origin=PIPELINE: ...``."""
     return [f"{p['code']} origin={p['origin']}: trim_in {p['trim_in_s']}s - {p['detail']}" for p in result.get("pipeline") or []]
+
+
+def generic_correction(code: str) -> str:
+    """The correction of a tripped code without a measurement to name the planned framing / time of day."""
+    if code == LIGHT_CODE:
+        return "Keep the lighting exactly as in the first frame for the whole clip."
+    return ("Keep the camera locked on the framing of the first frame for the whole clip: no zoom, no pull-back or "
+            "push-in, the subject stays the same size in frame from the first to the last frame.")
 
 
 def correction_text(result: Mapping[str, Any]) -> List[str]:

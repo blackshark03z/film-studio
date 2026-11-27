@@ -10,6 +10,12 @@ path (``resend`` / autopilot ``_retry_or_cap``, same attempt cap) already handle
   (copied here because this neutral package may not import ``muse_studio``; ``test_take_drift_gate_v1`` pins the parity).
   A shot planned as an insert / hands-only frame has no face to size: a clear face (>= ``INSERT_FACE_MIN_HR`` of the
   frame height) in it is the drift (a person framed at medium instead of the detail).
+  One narrow exception, from evidence: face height measures how near a PERSON is, not how wide the FRAME is. In a planned
+  wide (``WS``) the face of a character the blocking puts at depth ``front`` may read up to a medium: it trips from
+  ``KF_FRONT_WIDE_DRIFT_STEPS`` (2.5) rungs tighter. farmer25_s2, the stills really used: S601 (whole shed in frame, Andre
+  in the doorway foreground, 2.33) was a false trip; S519 (planned wide of a pickup on the road, drawn inside the cab,
+  3.17, same ``front`` mark) is a real drift and still trips. The rejected first draw of S610__dp_arrival1 (2.07) is in
+  the same class. No other framing, no unidentified face and no wider-than-planned case changes; EWS has no sample.
 * ``KF_LIGHT_DRIFT`` - the shot plans night (or day) and the frame is clearly daylit (or clearly dark). Features are the
   median luma ``p50`` and the dark-pixel share of a 160 px thumbnail: no network, no model.
 
@@ -30,7 +36,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 FLAG = "take_drift_gate_v1"   # one flag for the keyframe check (this module) and the take check (take_drift)
-VERSION = "take_drift_gate/1"
+VERSION = "take_drift_gate/2"
 SIZE_CODE = "KF_SIZE_DRIFT"
 LIGHT_CODE = "KF_LIGHT_DRIFT"
 CODES = (SIZE_CODE, LIGHT_CODE)
@@ -43,6 +49,7 @@ SIZE_LADDER = ("EWS", "WS", "MWS", "MS", "MCU", "CU", "ECU")
 SIZE_HR_CENTRES = (0.03, 0.06, 0.095, 0.15, 0.22, 0.33, 0.50)   # = muse_studio.core.blocking.SIZE_HR_CENTRES
 KF_SIZE_DRIFT_STEPS = 2.0                                          # warn-only blocking uses 1.0; the gate needs 2 rungs
 INSERT_FACE_MIN_HR = 0.08                                          # a face this tall in a hands / detail frame is a person
+KF_FRONT_WIDE_DRIFT_STEPS = 2.5    # planned WS, a front-blocked character's face: a medium (rounds to MS) is the plan
 _BARE_STEP = {"TWO": 3.0, "OTS": 3.5}
 
 # ---- light ------------------------------------------------------------------------------------------------------------
@@ -71,6 +78,7 @@ def enabled(bible: Any) -> bool:
 def params() -> Dict[str, Any]:
     """What a verdict depends on (``params`` of ``kf_check.json`` when the flag is ON)."""
     return {"kf_drift_gate": VERSION, "size_steps": KF_SIZE_DRIFT_STEPS, "insert_face_min_hr": INSERT_FACE_MIN_HR,
+            "front_wide_steps": KF_FRONT_WIDE_DRIFT_STEPS,
             "night_plan_daylit_p50": NIGHT_PLAN_DAYLIT_P50, "night_plan_daylit_dark_max": NIGHT_PLAN_DAYLIT_DARK_MAX,
             "day_plan_dark_p50": DAY_PLAN_DARK_P50, "day_plan_dark_min": DAY_PLAN_DARK_MIN}
 
@@ -140,25 +148,45 @@ def is_detail_shot(shot: Mapping[str, Any]) -> bool:
             or "INSERT_OR_BODY_PART" in (c if isinstance(c := gate.get("classes"), (list, tuple, set)) else ()))
 
 
+def is_front_blocked(shot: Mapping[str, Any], character_id: Any) -> bool:
+    """True when ``blocking.marks[character_id].depth`` is ``front`` (an unidentified face never is)."""
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    marks = blk.get("marks") if isinstance(blk.get("marks"), Mapping) else {}
+    mark = marks.get(character_id) if isinstance(character_id, str) else None
+    return isinstance(mark, Mapping) and mark.get("depth") == "front"
+
+
 def size_item(shot: Mapping[str, Any], people: Sequence[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
     """The ``size_drift`` item for one keyframe, or None when it is not judged (no clear face in a framed shot, unknown
-    framing). ``people``: the clear faces (``kf_check._people``)."""
-    hrs = [float(f["hr"]) for f in people if isinstance(f, Mapping) and f.get("hr")]
+    framing). ``people``: the clear faces (``kf_check._people``), each with the identified character ``id`` when known."""
+    faces = [f for f in people if isinstance(f, Mapping) and f.get("hr")]
     framing = shot.get("framing")
     detail = is_detail_shot(shot)
     p = planned_step(framing)
     if detail:
         sc = size_class(framing)
         p = p if p is not None else (float(SIZE_LADDER.index("ECU")) if sc == "INSERT" else None)
-        hrs = [h for h in hrs if h >= INSERT_FACE_MIN_HR]
-    if p is None or not hrs:
+        faces = [f for f in faces if float(f["hr"]) >= INSERT_FACE_MIN_HR]
+    if p is None or not faces:
         return None
-    hr = max(hrs)
+    big = max(faces, key=lambda f: float(f["hr"]))
+    hr = float(big["hr"])
     d = measured_step(hr) - p
     rung = SIZE_LADDER[min(len(SIZE_LADDER) - 1, max(0, int(round(measured_step(hr)))))]
     row = {"planned": str(framing or ""), "planned_class": size_class(framing), "measured_class": rung,
            "face_hr": round(hr, 3), "steps": round(d, 2), "direction": "tighter" if d > 0 else "wider"}
-    if (d <= -KF_SIZE_DRIFT_STEPS) if detail else (abs(d) >= KF_SIZE_DRIFT_STEPS):
+    if detail:
+        failed = d <= -KF_SIZE_DRIFT_STEPS
+    else:
+        wide = p == float(SIZE_LADDER.index("WS"))
+        front = [wide and is_front_blocked(shot, f.get("id")) for f in faces]
+        if d > 0 and wide and is_front_blocked(shot, big.get("id")):
+            row["front_wide_steps"] = KF_FRONT_WIDE_DRIFT_STEPS
+        # tighter than planned: each face against its own limit, so a near front face never hides another one
+        failed = d <= -KF_SIZE_DRIFT_STEPS or any(
+            measured_step(float(f["hr"])) - p >= (KF_FRONT_WIDE_DRIFT_STEPS if fr else KF_SIZE_DRIFT_STEPS)
+            for f, fr in zip(faces, front))
+    if failed:
         return {"status": "FAIL", "reasons": [SIZE_CODE], "origin": ORIGINS[SIZE_CODE], **row}
     return {"status": "PASS", "reasons": [], **row}
 
@@ -237,6 +265,9 @@ def apply(shot: Mapping[str, Any], image: Path, people: Sequence[Mapping[str, An
     items = dict(result.get("items") or {})
     reasons = list(result.get("reasons") or [])
     failed = False
+    named = result.get("faces") or []   # the identity of each clear face, in the order of ``people`` (``judge_kf``)
+    if len(named) == len(people):
+        people = [{**f, "id": n.get("id")} for f, n in zip(people, named)]
     for key, item in (("size_drift", size_item(shot, people)), ("light", light_item(shot, image))):
         if item is None:
             continue
