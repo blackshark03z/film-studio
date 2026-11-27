@@ -120,7 +120,7 @@ def _director_fix(P, rnd, prompt):
 
 @pytest.fixture
 def no_fact_audit(monkeypatch):
-    monkeypatch.setattr(rv, "story_fact_findings", lambda project_dir: [])
+    monkeypatch.setattr(rv, "story_fact_findings", lambda project_dir, **kw: [])
 
 
 def _prepared(tmp_path):

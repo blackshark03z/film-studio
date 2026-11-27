@@ -1049,6 +1049,12 @@ class ScreenplayCompiler:
         cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
         edge_on = blk_states is not None and _blocking.edge_enabled(bible)   # presence_edge_v1 (default OFF)
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
+        carry_on = (bible.get("world_rules") or {}).get("model_first_preprod_v1") is True   # default OFF
+        if carry_on:
+            try:
+                from . import preprod_carry as _carry
+            except ImportError:  # pragma: no cover - legacy flat import path
+                from core import preprod_carry as _carry
         # location_graph_v1 (default OFF): time_of_day per shot, the matching time-variant plate
 
         for idx, b in enumerate(beats, start=1):
@@ -1815,6 +1821,8 @@ class ScreenplayCompiler:
                     shots[-1]["characters_present"] = list(blk["in_frame"])
                 elif blk.get("cast_dropped"):   # WP-O: the cap dropped people, the render cast is who stays in frame
                     shots[-1]["characters_present"] = list(blk["in_frame"])
+            if carry_on:  # WP-MF item 2 (model_first_preprod_v1): must_show roles, exits, prop holder, listener anchor
+                shots[-1].update(_carry.shot_fields(bible, b, str(beat_id or ""), shot_id, cs))
 
             prev_chapter = chapter_id
             prev_location = loc_id

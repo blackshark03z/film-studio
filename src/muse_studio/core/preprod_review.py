@@ -612,10 +612,15 @@ def _prop_after_removal(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> L
     return out
 
 
-def story_fact_findings(project_dir: Path) -> List[Dict[str, Any]]:
+MODEL_FIRST_FLAG = "model_first_preprod_v1"   # core.preprod_director.FLAG (that module imports this one)
+
+
+def story_fact_findings(project_dir: Path, blocking: bool = False) -> List[Dict[str, Any]]:
     """WP-N: the story-fact carrier audit as WARN rows. A money / deadline / stake line the source states but no
     dialogue, voice-over or on-picture text carries is reported, never blocking (the audit is advisory by design).
-    A crash or a missing input inside the audit becomes ONE WARN: the review must not fail because of it."""
+    A crash or a missing input inside the audit becomes ONE WARN: the review must not fail because of it.
+    ``blocking`` (model_first_preprod_v1): a HIGH fact (money / deadline / stake) is HARD on the beat of its shot, so
+    the preprod model must make it readable (caption, insert, voice-over) before any still."""
     try:
         try:
             from . import story_fact_audit as _sfa
@@ -626,10 +631,19 @@ def story_fact_findings(project_dir: Path) -> List[Dict[str, Any]]:
         partial = [f"{k}: {str(res[k])[:100]}" for k in ("srt_error", "lock_error") if res.get(k)]
         unverified = " (unverified: " + "; ".join(partial) + ")" if res.get("lock_error") else ""
         out = []
+        shot_beat: Dict[str, str] = {}
+        if blocking:
+            man = P._read_json(Path(project_dir) / "shots_manifest.json")
+            shot_beat = {str(s.get("shot_id")): P._source_beat_id(s) for s in (man.get("shots") or [])
+                         if isinstance(s, dict)}
         for f in facts:
+            # only a fact on a compiled shot (its beat is patchable); a cue whose segment the condense step dropped
+            # stays WARN: segment use is source, the model cannot caption a fact the film no longer states
+            hard = blocking and f.get("severity") == "HIGH" and bool(shot_beat.get(str(f.get("shot_id"))))
             where = (f"shot {f['shot_id']}" if f.get("shot_id") else
                      f"source SRT cue {f['srt_cue']}" if f.get("srt_cue") is not None else "the source")
-            out.append(_finding("MISSING_CARRIER", "WARN", None,
+            out.append(_finding("MISSING_CARRIER", "HARD" if hard else "WARN",
+                                shot_beat[str(f.get("shot_id"))] if hard else None,
                                 f"{f.get('severity', 'MEDIUM')} {f.get('kind', 'FACT')} '{str(f.get('text', ''))[:80]}' "
                                 f"({where}) is stated in the source but no spoken line, voice-over or on-picture text "
                                 f"carries it{unverified}",
@@ -1430,8 +1444,9 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             findings.append(g)
     findings.extend(lens_rows)
     t = time.perf_counter()
-    for f in story_fact_findings(project_dir):   # WP-N: WARN only, run on the manifest as it is after the fix round
-        findings.append({**f, "status": "noted"})
+    mf_on = (bible.get("world_rules") or {}).get(MODEL_FIRST_FLAG) is True
+    for f in story_fact_findings(project_dir, blocking=mf_on):   # WP-N: on the manifest as it is after the fix round
+        findings.append({**f, "status": "open" if f["severity"] == "HARD" else "noted"})
     phases["story_facts"] = round(time.perf_counter() - t, 3)
     opened = hard_open(findings)
     report.update({

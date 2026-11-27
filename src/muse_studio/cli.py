@@ -2139,9 +2139,47 @@ def _assemble(args) -> int:
     if isinstance(res, dict):
         res["total_shots"] = len(shot_ids)
         res["missing_shots"] = missing_shots
+    gate_fail = False
+    if isinstance(res, dict) and res.get("success", True) is not False:
+        gate = _master_story_fact_gate(pdir, bible, out_mp4)
+        if gate is not None:
+            res["story_fact_audit"] = gate
+            if not gate["ok"]:
+                gate_fail = True
+                res["success"] = False
+                res["error"] = "STORY_FACT_MISSING"
     sync_project_to_web_ui(pdir)
     print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0
+    return 1 if gate_fail else 0
+
+
+def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[Dict[str, Any]]:
+    """WP-MF item 2: with ``model_first_preprod_v1`` the master runs ``story_fact_audit --fail-on-missing-high`` on the
+    assembled MP4 (cards credited from its master_lock.json). None with the flag off (no change); ``ok`` False on any
+    HIGH fact without a carrier, an unread SRT or an unverified master lock. The full report is written next to the
+    master as ``story_fact_audit.json``."""
+    rules = (bible or {}).get("world_rules") if isinstance(bible, dict) else None
+    if not (isinstance(rules, dict) and rules.get("model_first_preprod_v1") is True):
+        return None
+    from .core.story_fact_audit import audit_project
+    try:
+        rep = audit_project(pdir, master_path=Path(out_mp4))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        rep = {"missing_high": 0, "audit_error": f"{type(exc).__name__}: {exc}"[:200]}
+    report_path = Path(out_mp4).parent / "story_fact_audit.json"
+    try:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(rep, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        report_path = None
+    missing = [f for f in rep.get("facts") or [] if isinstance(f, dict) and f.get("severity") == "HIGH"
+               and f.get("status") == "MISSING_CARRIER"]
+    errors = {k: rep[k] for k in ("srt_error", "lock_error", "audit_error") if rep.get(k)}
+    ok = not errors and int(rep.get("missing_high") or 0) == 0
+    return {"ok": ok, "missing_high": int(rep.get("missing_high") or 0), **errors,
+            "missing": [{k: f.get(k) for k in ("kind", "text", "shot_id") if f.get(k) is not None}
+                        for f in missing][:20],
+            "report": str(report_path) if report_path else None}
 
 
 def cmd_job_dir(args) -> int:

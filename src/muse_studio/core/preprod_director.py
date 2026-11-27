@@ -22,8 +22,8 @@ Patch ops (beat ids are the ids of beats.json as the task showed them):
 - ``location_graph`` {location_graph}: the bible's location graph (locations, time_variants, edges), validated.
 - ``character_state`` {character_id, window, attrs}: one window of ``characters[].character_state``.
 - ``must_show`` {index, plant_beat?, payoff_beat?, carrier_shot?}: plant/payoff of one must_show row.
-- ``prop`` {prop_id, locations}: the bible locations a props_ledger entry belongs to (the compiler keeps its state and
-  description out of shots elsewhere; S1 group 5).
+- ``prop`` {prop_id, locations?, holder_tracking?}: the bible locations a props_ledger entry belongs to (the compiler
+  keeps its state and description out of shots elsewhere; S1 group 5) and who holds it from which beat / chapter on.
 - ``scene_blocking`` {scene_id, present, marks?}: who is in a scene when it opens and where they stand (blocking_v1).
 - ``owner_question`` {question, beat_id?}: a fix that would change source words or story meaning is asked, not made.
 - ``waive`` {finding, reason}: a finding the director judges a false positive; never an S1, and a waived film reports
@@ -54,12 +54,14 @@ try:
     from . import location_graph as _lgraph
     from . import director_wiring as _dw
     from . import blocking as _blocking
+    from . import story_fact_audit as _sfa
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core import preprod_review as R
     from core import location_graph as _lgraph
     from core import director_wiring as _dw
     from core import blocking as _blocking
+    from core import story_fact_audit as _sfa
 
 FLAG = "model_first_preprod_v1"
 # Directing flags `finish` writes into world_rules when FLAG is on (the set farmer25_s3 ran with, minus the provider
@@ -79,7 +81,8 @@ EXIT_PASS, EXIT_WAIT, EXIT_REJECTED, EXIT_ERROR, EXIT_WARN, EXIT_BLOCKED = 0, 2,
 # chapter - is never written by a patch)
 BEAT_FIELDS = ("opening_state", "action_summary", "framing", "gaze", "gaze_target", "listener_anchor", "listener_side",
                "addressee", "characters_present", "prop_states", "camera_angle", "subtext", "foreground_element",
-               "location", "blocking", "time_of_day")
+               "location", "blocking", "time_of_day", "scene_card_overlay")
+CAPTION_MAX = 90  # scene_card_overlay: one short on-picture line the master burns in
 TEXT_FIELDS = ("dialogue", "narration", "sound_cues")
 CHAR_ATTRS = ("injury", "wet", "dirty", "wardrobe")
 OPS = ("set", "merge", "split", "insert_bridge", "location_graph", "character_state", "must_show", "prop",
@@ -222,6 +225,23 @@ def source_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[st
     return errs
 
 
+def _caption_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]],
+                   segments: Sequence[Mapping[str, Any]]) -> List[str]:
+    """A caption (scene_card_overlay) only restates the source: every money / deadline / number / stake / name fact in
+    a new or changed caption must be stated by some source segment of the film."""
+    old = {b.get("beat_id"): str(b.get("scene_card_overlay") or "") for b in before}
+    source = [str(s.get("text") or "") for s in segments]
+    errs: List[str] = []
+    for b in after:
+        cap = str(b.get("scene_card_overlay") or "")
+        if not cap or old.get(b.get("beat_id")) == cap:
+            continue
+        for f in _sfa.extract_facts(cap):
+            if not any(_sfa._carries(f, t) for t in source):
+                errs.append(f"{b.get('beat_id')}: caption fact {f['kind']} '{f['text']}' is not in the source text")
+    return errs
+
+
 def _whitelist_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]]) -> List[str]:
     """A beat id present before and after keeps every field outside the whitelist."""
     old = {b["beat_id"]: b for b in before}
@@ -304,6 +324,11 @@ def _field_value(key: str, value: Any, bible: Mapping[str, Any]) -> Any:
                 raise PatchError("blocking.moves must map character ids to a mark")
             out["moves"] = copy.deepcopy(mv)
         return out
+    if key == "scene_card_overlay":
+        text = " ".join(value.split()) if isinstance(value, str) else ""   # whitespace and line breaks -> one line
+        if not text or len(text) > CAPTION_MAX:
+            raise PatchError(f"scene_card_overlay must be one line of at most {CAPTION_MAX} characters")
+        return text
     if key in BEAT_FIELDS:
         if not _nonempty(value):
             raise PatchError(f"{key} must be a non-empty string")
@@ -573,15 +598,33 @@ def _op_must_show(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op:
     bible["must_show"] = rows
 
 
-def _op_prop(bible: Dict[str, Any], op: Mapping[str, Any]) -> None:
-    pid, locs = op.get("prop_id"), op.get("locations")
+def _op_prop(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapping[str, Any]) -> None:
+    """``locations`` (bible location ids) and/or ``holder_tracking`` ({beat or chapter id: character id | "none"})
+    of one props_ledger entry; prop_holder_v1 carries the holder into every shot."""
+    pid, locs, holders = op.get("prop_id"), op.get("locations"), op.get("holder_tracking")
     if pid not in _prop_ids(bible):
         raise PatchError(f"prop {pid!r} is not a props_ledger id")
-    if not isinstance(locs, list) or not locs or not all(isinstance(x, str) and x in _loc_ids(bible) for x in locs):
+    if locs is None and holders is None:
+        raise PatchError("prop needs locations and/or holder_tracking")
+    if locs is not None and (not isinstance(locs, list) or not locs
+                             or not all(isinstance(x, str) and x in _loc_ids(bible) for x in locs)):
         raise PatchError("prop locations must be a non-empty list of bible location ids")
+    if holders is not None:
+        windows = {b["beat_id"] for b in beats} | {b.get("chapter_id") for b in beats}
+        chars = _char_map(bible)
+        if not isinstance(holders, dict) or not holders or not all(
+                w in windows and isinstance(h, str) and (h in chars or h.strip().lower() in ("none", "nobody"))
+                for w, h in holders.items()):
+            raise PatchError("prop holder_tracking must map beat / chapter ids to a character id or \"none\"")
     for p in bible["props_ledger"]:
         if p.get("id") == pid:
-            p["locations"] = list(dict.fromkeys(locs))
+            if locs is not None:
+                p["locations"] = list(dict.fromkeys(locs))
+            if holders is not None:
+                ht = dict(p["holder_tracking"]) if isinstance(p.get("holder_tracking"), dict) else {}
+                ht.update({str(w): ("none" if h.strip().lower() in ("none", "nobody") else h)
+                           for w, h in holders.items()})
+                p["holder_tracking"] = ht
 
 
 def _op_scene_blocking(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapping[str, Any]) -> None:
@@ -656,7 +699,7 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
             elif kind == "must_show":
                 _op_must_show(nb, nbeats, op)
             elif kind == "prop":
-                _op_prop(nb, op)
+                _op_prop(nb, nbeats, op)
             elif kind == "scene_blocking":
                 _op_scene_blocking(nb, nbeats, op)
             elif kind == "owner_question":
@@ -683,6 +726,7 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
     if not errs:
         errs.extend(source_guard(beats, nbeats, segments))
         errs.extend(_whitelist_guard(beats, nbeats))
+        errs.extend(_caption_guard(beats, nbeats, segments))
     if errs:
         return bible, beats, rec, errs
     _resync_ledger(nb, beats, nbeats)
@@ -789,7 +833,8 @@ in one patch, and fix cross-chunk continuity the chunk agents could not see:
 - presence: nobody appears or vanishes without an entry/exit - author `blocking.enters` / `blocking.exits`, or add a
   silent `insert_bridge` beat showing the entry, exit or travel;
 - prop custody and state: who holds what, in what state (`prop_states`, `action_summary`, `opening_state`), and
-  where each prop lives: op `prop` with its `locations` (a prop with locations never leaks into shots elsewhere);
+  where each prop lives: op `prop` with its `locations` (a prop with locations never leaks into shots elsewhere)
+  and who holds it: `holder_tracking` {{beat or chapter id: character id or "none"}} at every hand-over;
 - who is in each scene when it opens and where they stand: op `scene_blocking` (scene_id = the beat's `scene_id`,
   else the first beat_id of its run of beats in one chapter and location; present; marks side/depth);
 - time of day and location travel: `time_of_day` per beat, a `location_graph` edge for EVERY pair of consecutive
@@ -799,7 +844,12 @@ in one patch, and fix cross-chunk continuity the chunk agents could not see:
 - unplanted elements (an animal, a vehicle, a prop that appears from nowhere): plant it earlier or frame it out;
 - duplicate beats: `merge` them; one beat that carries two actions: `split` it by its segments;
 - must_show: every row is shown on screen, with `plant_beat` before `payoff_beat` (op `must_show`);
-- the addressee of every line: `addressee`, `listener_anchor`, `listener_side`, `gaze`, `gaze_target`.
+- the addressee of every line: `addressee`, `listener_anchor`, `listener_side`, `gaze`, `gaze_target`;
+- story facts (MISSING_CARRIER: money, deadline, stake, names) said only in the narration of a silent shot must be
+  readable on screen: set `scene_card_overlay` on that beat (one line, at most {caption_max} characters, the facts in
+  the source's own words, e.g. "$24,800 IN 30 DAYS - OR PUBLIC AUCTION"); add a silent `insert_bridge` close-up of
+  the document or object that states it when the beat has no picture of it. A caption may only restate facts the
+  source states.
 
 ## Hard rules
 - Never change source words: dialogue, narration and sound text, the speaker and the segment ids are not patch fields.
@@ -828,7 +878,8 @@ Write ONLY this JSON file: {answer}
      "mode": "walk", "typical_minutes": 5}}]}}}},
   {{"op": "character_state", "character_id": "CHAR_A", "window": "B033", "attrs": {{"dirty": "mud on both knees"}}}},
   {{"op": "must_show", "index": 0, "plant_beat": "B010", "payoff_beat": "B050"}},
-  {{"op": "prop", "prop_id": "PROP_MUG", "locations": ["LOC_KITCHEN"]}},
+  {{"op": "prop", "prop_id": "PROP_MUG", "locations": ["LOC_KITCHEN"], "holder_tracking": {{"B012": "CHAR_A",
+     "B020": "none"}}}},
   {{"op": "scene_blocking", "scene_id": "B010", "present": ["CHAR_A"],
    "marks": {{"CHAR_A": {{"side": "left", "depth": "front"}}}}}},
   {{"op": "owner_question", "beat_id": "B044", "question": "..."}},
@@ -888,7 +939,7 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
     if rejected:
         lines += ["", "## Your previous answer was REJECTED - fix these and answer again", ""]
         lines += [f"- {r}" for r in rejected]
-    lines += ["", _RULES.format(fields=", ".join(BEAT_FIELDS), framings=", ".join(P.FRAMINGS),
+    lines += ["", _RULES.format(fields=", ".join(BEAT_FIELDS), caption_max=CAPTION_MAX, framings=", ".join(P.FRAMINGS),
                                 answer=director_answer(project_dir, rnd), rnd=rnd)]
     path = director_task(project_dir, rnd)
     path.parent.mkdir(parents=True, exist_ok=True)

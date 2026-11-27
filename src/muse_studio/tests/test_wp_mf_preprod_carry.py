@@ -1,0 +1,217 @@
+"""WP-MF item 2 (FINAL_CRAFT_PLAN 2026-11-27): preprod answers reach the compiled shot, and story facts said only in
+the narration of a silent shot become a HARD preprod finding the model fixes with an on-picture caption; the master
+runs the story-fact audit as a fail gate. Offline: tmp_path only, fake model callables, no provider."""
+
+import json
+import re
+from pathlib import Path
+
+from muse_studio import cli
+from muse_studio.core import preprod as pp
+from muse_studio.core import preprod_carry as carry
+from muse_studio.core import preprod_director as pd
+from muse_studio.core import preprod_review as rv
+from muse_studio.core import story_fact_audit as sfa
+from muse_studio.tests.test_preprod_fast import SRT, _bible, _good_beats, _write
+
+FACT_LINE = "The bank gave Andre 30 days to pay $24,800, or the farm would go to public auction."
+FACT_SRT = SRT + f"""
+6
+00:00:14,000 --> 00:00:19,000
+{FACT_LINE}
+"""
+CAPTION = "$24,800 IN 30 DAYS - OR PUBLIC AUCTION"
+CARRIED = ("must_show", "enters", "exits", "prop_holder", "addressee", "listener_anchor")
+
+
+def _load(P, name):
+    return json.loads((P / name).read_text(encoding="utf-8"))
+
+
+def _build(tmp_path, srt=SRT, flag=True):
+    P = tmp_path / "proj"
+    pp.prepare(P, _write(tmp_path, srt))
+    segs = _load(P, "preprod/segments.json")
+    man = _load(P, "preprod/manifest.json")
+    chunks = {c["chunk_id"]: c for c in man["chunks"]}
+    build = _good_beats(segs)
+
+    def call(prompt):
+        if "story bible for" in prompt:
+            return json.dumps(_bible())
+        m = re.search(r"beats for (chunk_\d+)", prompt)
+        assert m, prompt[:200]
+        return json.dumps({"chunk_id": m.group(1), "beats": build(chunks[m.group(1)])})
+
+    assert not pp.run_with_callable(P, call, max_workers=2)["errors"]
+    code, rep = pp.finish(P, flag_overrides={pd.FLAG: True} if flag else None)
+    assert code == 0, rep.get("error") or rep.get("validation")
+    return P
+
+
+def _patch(P, rnd, ops):
+    pd.director_answer(P, rnd).write_text(json.dumps({"round": rnd, "ops": ops}), encoding="utf-8")
+    code, rep = pp.finish(P)
+    assert code == 0, rep.get("error")
+    return rep
+
+
+def _shots_of(P, beat_id):
+    """The beat's own compiled shots (director_pass inserts like ``B001__dp_establish1`` are not compiled shots)."""
+    return [s for s in _load(P, "shots_manifest.json")["shots"] if s.get("beat_id") == beat_id]
+
+
+# ------------------------------------------------------------------------------------------------ carry
+def test_director_answer_reaches_the_compiled_shot(tmp_path):
+    P = _build(tmp_path)
+    beats = _load(P, "beats.json")
+    first, last = beats[0]["beat_id"], beats[-1]["beat_id"]
+    dlg = next(b for b in beats if b.get("dialogue") and b.get("speaker") == "Andre Quinn")
+    pid = _load(P, "story_bible.json")["props_ledger"][0]["id"]
+    _patch(P, 1, [
+        {"op": "must_show", "index": 0, "plant_beat": first, "payoff_beat": last},
+        {"op": "set", "beat_id": last, "fields": {"blocking": {"exits": ["CHAR_BRYCE"]}}},
+        {"op": "prop", "prop_id": pid, "holder_tracking": {first: "CHAR_ANDRE"}},
+    ])
+    bible = _load(P, "story_bible.json")
+    assert bible["must_show"][0]["plant_beat"] == first
+    assert next(p for p in bible["props_ledger"] if p["id"] == pid)["holder_tracking"] == {first: "CHAR_ANDRE"}
+
+    s_first, s_last = _shots_of(P, first)[0], _shots_of(P, last)[-1]
+    assert {"index": 0, "what": bible["must_show"][0]["what"], "roles": ["plant"]} in s_first["must_show"]
+    assert any(m["index"] == 0 and m["roles"] == ["payoff"] for m in s_last["must_show"])
+    assert s_last["exits"] == ["CHAR_BRYCE"]
+    assert s_first["prop_holder"][pid] == {"in": "CHAR_ANDRE", "out": "CHAR_ANDRE"}
+    s_dlg = _shots_of(P, dlg["beat_id"])[0]
+    assert s_dlg["addressee"] == "CHAR_BRYCE"
+    assert s_dlg["listener_anchor"]["mode"] == "VISIBLE"
+
+    # carrier_shot: the row names one shot id, that shot gets the carrier role
+    _patch(P, 2, [{"op": "must_show", "index": 0, "carrier_shot": s_last["shot_id"]}])
+    s_last = next(s for s in _load(P, "shots_manifest.json")["shots"] if s["shot_id"] == s_last["shot_id"])
+    assert any("carrier" in m["roles"] for m in s_last["must_show"])
+
+
+def test_flag_off_compiles_no_carried_keys(tmp_path):
+    P = _build(tmp_path, flag=False)
+    for s in _load(P, "shots_manifest.json")["shots"]:
+        assert not set(CARRIED) & set(s), s["shot_id"]
+
+
+def test_shot_fields_is_pure_data():
+    bible = {"world_rules": {pd.FLAG: True}, "must_show": [{"what": "x", "plant_beat": "B1", "carrier_shot": "S9"}]}
+    beat = {"blocking": {"enters": ["CHAR_A"], "exits": []}, "dialogue": ""}
+    assert carry.shot_fields(bible, beat, "B1", "S9") == {
+        "must_show": [{"index": 0, "what": "x", "roles": ["plant", "carrier"]}], "enters": ["CHAR_A"]}
+    assert carry.shot_fields(bible, {}, "B2", "S2") == {}
+    assert carry.enabled(bible) and not carry.enabled({"world_rules": {pd.FLAG: "true"}})
+
+
+# ------------------------------------------------------------------------------------------------ story facts
+def test_silent_narration_fact_is_hard_and_a_caption_fixes_it(tmp_path):
+    P = _build(tmp_path, FACT_SRT)
+    beat = next(b for b in _load(P, "beats.json") if "30 days" in json.dumps(b) or
+                any(s["text"] == FACT_LINE for s in _load(P, "preprod/segments.json")
+                    if s["id"] in (b.get("narration") or [])))
+    shot = _shots_of(P, beat["beat_id"])[0]
+    assert shot["audio_mode"] == "SILENT_ACTION" and not shot.get("voiceover_text")
+
+    rows = rv.story_fact_findings(P, blocking=True)
+    hard = [r for r in rows if r["severity"] == "HARD"]
+    assert hard and {r["class"] for r in hard} == {"MISSING_CARRIER"}
+    assert {r["beat_id"] for r in hard} == {beat["beat_id"]}
+    assert all(r["severity"] == "WARN" for r in rv.story_fact_findings(P))   # flag off: advisory, unchanged
+
+    _patch(P, 1, [{"op": "set", "beat_id": beat["beat_id"], "fields": {"scene_card_overlay": CAPTION}}])
+    shot = _shots_of(P, beat["beat_id"])[0]
+    assert shot["scene_card_overlay"] == CAPTION
+    assert not [r for r in rv.story_fact_findings(P, blocking=True) if r["severity"] == "HARD"]
+
+
+def test_review_gate_opens_the_fact_only_with_the_flag(tmp_path):
+    P = _build(tmp_path, FACT_SRT)
+    _, rep = rv.review_gate(P, code_only=True)
+    opened = [f for f in rep["findings"] if f["class"] == "MISSING_CARRIER" and f.get("status") == "open"]
+    assert opened and all(f["severity"] == "HARD" for f in opened)
+
+    (tmp_path / "off").mkdir()
+    P2 = _build(tmp_path / "off", FACT_SRT, flag=False)
+    _, rep2 = rv.review_gate(P2, code_only=True)
+    rows2 = [f for f in rep2["findings"] if f["class"] == "MISSING_CARRIER"]
+    assert rows2 and all(f.get("status") == "noted" and f["severity"] == "WARN" for f in rows2)
+
+
+def test_caption_guard_rejects_invented_facts_and_long_lines(tmp_path):
+    P = _build(tmp_path, FACT_SRT)
+    beats, bible, segs = (_load(P, "beats.json"), _load(P, "story_bible.json"),
+                          _load(P, "preprod/segments.json"))
+    bid = beats[-1]["beat_id"]
+    _, _, _, errs = pd.apply_ops(bible, beats, [
+        {"op": "set", "beat_id": bid, "fields": {"scene_card_overlay": "$99,000 DUE IN 7 DAYS"}}], segs)
+    assert errs and "not in the source text" in errs[0]
+    nb, nbeats, _, errs = pd.apply_ops(bible, beats, [
+        {"op": "set", "beat_id": bid, "fields": {"scene_card_overlay": "$24,800\n  in 30 days"}}], segs)
+    assert errs == [] and next(b for b in nbeats if b["beat_id"] == bid)["scene_card_overlay"] == "$24,800 in 30 days"
+    _, _, _, errs = pd.apply_ops(bible, beats, [
+        {"op": "set", "beat_id": bid, "fields": {"scene_card_overlay": "x" * (pd.CAPTION_MAX + 1)}}], segs)
+    assert errs
+
+
+def test_prop_holder_tracking_op_validates(tmp_path):
+    P = _build(tmp_path)
+    beats, bible, segs = (_load(P, "beats.json"), _load(P, "story_bible.json"),
+                          _load(P, "preprod/segments.json"))
+    pid = bible["props_ledger"][0]["id"]
+    for bad in ({"B999": "CHAR_ANDRE"}, {beats[0]["beat_id"]: "CHAR_NOPE"}, {}, ["CHAR_ANDRE"]):
+        _, _, _, errs = pd.apply_ops(bible, beats, [{"op": "prop", "prop_id": pid, "holder_tracking": bad}], segs)
+        assert errs, bad
+    _, _, _, errs = pd.apply_ops(bible, beats, [{"op": "prop", "prop_id": pid}], segs)
+    assert errs
+    nb, _, _, errs = pd.apply_ops(bible, beats, [
+        {"op": "prop", "prop_id": pid, "holder_tracking": {beats[0]["beat_id"]: "Nobody"}}], segs)
+    assert errs == [] and next(p for p in nb["props_ledger"] if p["id"] == pid)["holder_tracking"] == {
+        beats[0]["beat_id"]: "none"}
+
+
+# ------------------------------------------------------------------------------------------------ master gate
+def test_master_gate_fails_on_missing_high_and_unverified_lock(tmp_path, monkeypatch):
+    out = tmp_path / "MASTER_OUTPUT" / "final_master_1080p.mp4"
+    on = {"world_rules": {pd.FLAG: True}}
+    assert cli._master_story_fact_gate(tmp_path, {"world_rules": {}}, out) is None
+    assert cli._master_story_fact_gate(tmp_path, None, out) is None
+
+    seen = {}
+
+    def fake(project, srt_path=None, master_path=None):
+        seen["master"] = master_path
+        return rep
+    monkeypatch.setattr(sfa, "audit_project", fake)
+    rep = {"missing_high": 1, "facts": [{"shot_id": "S002", "kind": "MONEY", "text": "$24,800", "severity": "HIGH",
+                                         "status": "MISSING_CARRIER"}]}
+    gate = cli._master_story_fact_gate(tmp_path, on, out)
+    assert gate["ok"] is False and gate["missing"] == [{"kind": "MONEY", "text": "$24,800", "shot_id": "S002"}]
+    assert seen["master"] == out
+    assert json.loads((out.parent / "story_fact_audit.json").read_text(encoding="utf-8"))["missing_high"] == 1
+    rep = {"missing_high": 0, "facts": [], "lock_error": "FileNotFoundError: no master_lock.json"}
+    assert cli._master_story_fact_gate(tmp_path, on, out)["ok"] is False
+    rep = {"missing_high": 0, "facts": []}
+    assert cli._master_story_fact_gate(tmp_path, on, out) == {
+        "ok": True, "missing_high": 0, "missing": [], "report": str(out.parent / "story_fact_audit.json")}
+
+
+def test_master_gate_on_a_real_project_without_master_fails_closed(tmp_path):
+    P = _build(tmp_path, FACT_SRT)
+    gate = cli._master_story_fact_gate(P, _load(P, "story_bible.json"), P / "MASTER_OUTPUT" / "missing.mp4")
+    assert gate["ok"] is False and "lock_error" in gate
+
+
+def test_fact_without_a_compiled_shot_stays_warn(tmp_path, monkeypatch):
+    """A HIGH fact only in a source cue the condense step dropped has no patchable beat: WARN, never a dead S1."""
+    (tmp_path / "shots_manifest.json").write_text(json.dumps({"shots": [{"shot_id": "S002", "beat_id": "B002"}]}),
+                                                  encoding="utf-8")
+    monkeypatch.setattr(sfa, "audit_project", lambda project_dir, *a, **kw: {"facts": [
+        {"shot_id": None, "srt_cue": 3, "kind": "DEADLINE", "text": "2 weeks", "severity": "HIGH",
+         "status": "MISSING_CARRIER"},
+        {"shot_id": "S002", "kind": "MONEY", "text": "$24,800", "severity": "HIGH", "status": "MISSING_CARRIER"}]})
+    rows = rv.story_fact_findings(tmp_path, blocking=True)
+    assert [(r["severity"], r["beat_id"]) for r in rows] == [("WARN", None), ("HARD", "B002")]

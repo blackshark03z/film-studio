@@ -106,10 +106,20 @@ prop holder, payoff, addressee, ...) into `world_rules`; an explicit `false` sta
   prop custody and places, time of day, travel, unplanted elements, duplicate beats, must_show, addressee).
 - Patch ops: `set` (whitelisted beat fields only), `merge`, `split`, `insert_bridge` (silent beat), `location_graph`
   (edges for every location change, `time_variants` for every time of day), `character_state`, `must_show`
-  (plant/payoff), `prop` (`locations` of a props_ledger entry), `scene_blocking` (present + marks per scene),
+  (plant/payoff/carrier_shot), `prop` (`locations` and/or `holder_tracking` {beat or chapter id: character id or
+  "none"} of a props_ledger entry), `scene_blocking` (present + marks per scene),
   `owner_question` (anything that would change the source words or meaning), `waive` (S2/S3 only, with a reason).
   Source text (dialogue, narration, segment use) is never patchable: such a patch is rejected and the task re-issued
   (3 rejects -> stop). Every segment stays used exactly once; unchanged beats keep their ids.
+- Story facts (item 2): with the flag a money / deadline / stake fact that no spoken line, voice-over or on-picture text
+  carries (typically the narration of a SILENT_ACTION shot) is HARD `MISSING_CARRIER` on its beat. The model fixes it
+  with `set` `scene_card_overlay` (one line, at most 90 characters, only facts the source states; an invented number
+  is rejected) and may add a silent `insert_bridge` close-up of the document. `assemble` then runs the story-fact
+  audit on the master (cards credited from its `master_lock.json`): a HIGH fact without a carrier, an unread SRT or an
+  unverified lock fails the master (exit 1, `STORY_FACT_MISSING`, report `MASTER_OUTPUT/story_fact_audit.json`).
+- Carried into each compiled shot (flag on only; director_pass inserts excluded): `must_show` [{index, what, roles:
+  plant/payoff/carrier}], `enters` / `exits` from the beat blocking, `prop_holder` {prop: {in, out}} (prop_holder_v1),
+  `addressee` and `listener_anchor` {mode, side, character}.
 - Patches are replayed by every `finish` in order (`lens_patch_r00`, `director_patch_r01`, `lens_patch_r01`, ...); one
   that no longer applies stops `finish` with exit 5 naming the file.
 - Loop: at most 3 rounds; a round with the same open findings stops early. Exit 0 PASS (none open), 7 WARN (S2/S3 open
