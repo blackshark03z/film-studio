@@ -438,6 +438,14 @@
   take_drift.correction_text; KF-ok drift -> re-send take not restage_start_still; AUTO_SETTLE_TRIM never keeps a
   drifted span; S601/S610 borderline by evidence). farmer-sample asked to verify all s3 flags are really ON (D2 risk).
   Full suites on 405e2642 running (logs D:/film-work/_logs/full_{muse,afp}_405e.log).
+- 2026-11-27 09:00 coordinator — main 53a0c373 pushed (compiler Mediums #1 #2 #5 #6 #9 merged, 40 affected tests
+  pass). farmer25_s3: 14/14 flags ON, no KF yet; preprod review said HARD 0 but 18 AI lens findings (story_flow:
+  day/night B011, pop-in B021, unplanted dog B046, must_show B020/B006, prop custody B037/B041, exit B052 ...) were
+  open as WARN with no patch path (PIPELINE). Owner decision "để model xử lý hết": WP-MF model-first preprod
+  (whole-film director model task, finish->review->director loop <= 3 rounds, zero open findings, no hand edits;
+  brief side-session-notes/local_06ab40ac.../WP_MODEL_FIRST_PREPROD.md) queued to preprod-d19 after its S1 batch;
+  farmer-sample prototypes it on s3 with one opus subagent before KFs. Full muse on 405e2642: 2626 passed, 1 timing
+  flake (test_v50_qc_engine_speed, deselected in --fast).
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
   size qualifier of TWO/OTS framings (CU/ECU/MCU/wide); used by _set_framing, beat_merge._widest, preprod restage
