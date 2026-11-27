@@ -75,6 +75,11 @@ def _both_human(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return character_kind(a) == "human" and character_kind(b) == "human"
 
 
+def both_human(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Public name of ``_both_human`` (blocking_v1 pair_side_v1 uses the same human-human rule as the axis gate)."""
+    return _both_human(a, b)
+
+
 def pair_faces_away(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
     """True when the screen-left character looks screen-left or the screen-right one looks screen-right.
 

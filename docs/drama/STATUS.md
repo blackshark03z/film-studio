@@ -1,3 +1,22 @@
+# 2026-11-27 afternoon (latest) — final craft plan + S1 merges (coordinator local_422d2b37)
+- Owner asked: review agy craft study, max 2 rounds with gpt-6.2-astra, then close the plan. Done:
+  docs/production/FINAL_CRAFT_PLAN_20261127.md (e7a6c3c0). Drama first; auto MP4 default (OTIO later); native audio
+  default (ADR pilot later, provider account / voice clone = Owner). NOW items 1-8 gate s3 video.
+- Merged on main: a941e3d5 S1 groups 3/10/12 + stamp writers (1535 passed); 8b51ec22 preprod-d19 lens-HARD
+  review_s1_v1 + D30/D31/D32 (2701 passed). In temp worktree D:/film-work/_wt_coord_s1, testing: s1-compiler-fixes,
+  provider-boundary, S1 groups 6/7/8 (pair_side_v1, setup_fill_v1, presence_widen_v1).
+- NOW routing (SendMessage, report with command + output, no merge/push by children): 2 model-first-preprod
+  (local_d7743191), 3+4 gap-remeasure (local_cf29b670), 5 presence-edge (local_111ce863), 6 speed-t timeout error
+  path (local_dd08d9ce), 7 kf-drift-gate FLAGGED on lost tracking + merge-readiness of wp-take-drift-repair-loop
+  (local_56e844c1), 8 compiler-mediums loudness preset (local_036e362f).
+- Still to merge after children report: speed-t (needs NOW-6), wp-mf-preprod (with NOW-2), wp-take-drift-repair-loop
+  (S1 #14/#15; overlaps cli.py, lane_runner.py, parallel_pool_engine.py).
+- farmer25_s3 (local_82c5a346): HOLD. Recompile + report only; no KF redraw / stamp_current, no video until the
+  coordinator sends "stills go" after NOW code lands. Lane spec must be regenerated from the 63-shot manifest and the
+  bible must set insert_still_v1, blank_sign_v1, view_gate_v1. farmer is past 2 compacts: next Owner turn starts a
+  fresh Sonnet s3 executor.
+- 14:37 all children had hit the 5-h limit; usage reset (5h 2 %, weekly 15 %) and all were resumed.
+
 # 2026-11-25 evening (latest) — speed + gap WPs running in parallel (Owner: speed up, parallel, find/fix gaps + bottlenecks)
 - Bottlenecks (farmer25 redo): lane overhead (Muse renders ~1-1.5 h of 6.7 h; intake 10-30 min/wave), ~5 h agent idle
   between runs, video gate pass 23 %. Craft gaps R1-R4 in docs/muse/CRAFT_GAP_BACKLOG.md (6c627df1).

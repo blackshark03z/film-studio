@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "film-studio/provider-boundary-capability/v1",
+  "title": "Provider boundary capability (docs/production/PROVIDER_BOUNDARY.md section 3)",
+  "description": "What one video provider can and cannot do, as data, so shared-core stages (compile, staging, generability, QC) never hard-code a provider limit. DATA ONLY: nothing loads these files at runtime yet (load_registry globs registry/*.json, not this folder). Every field carries its value, a source note (file:line or doc:line in this repo) and a status.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "provider", "route", "as_of", "registry_entry", "fields"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "provider": {"type": "string", "minLength": 1},
+    "route": {"type": "string", "minLength": 1, "description": "the code route that sends to this provider, e.g. src/muse_studio"},
+    "as_of": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
+    "registry_entry": {
+      "type": ["string", "null"],
+      "description": "the (provider/model) key of the matching registry/*.json ModelCapability entry, or null when the provider has none yet"
+    },
+    "notes": {"type": "array", "items": {"type": "string"}},
+    "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clip_seconds", "native_resolution", "max_still_refs", "max_video_refs", "needs_first_frame",
+        "supports_last_frame", "native_dialogue_audio", "talking_from_still", "max_cast_in_frame", "ref_keeps_face",
+        "chain_keeps_face", "video_batch_size", "still_batch_size", "daily_video_quota", "prompt_dialect",
+        "prompt_limit_chars", "moderation_rules", "send_transport", "quota_lease_owner"
+      ],
+      "properties": {
+        "clip_seconds": {"$ref": "#/$defs/field", "description": "[min, max] seconds one request renders"},
+        "native_resolution": {"$ref": "#/$defs/field"},
+        "max_still_refs": {"$ref": "#/$defs/field", "description": "most reference images one still/keyframe request takes"},
+        "max_video_refs": {"$ref": "#/$defs/field", "description": "most extra reference images one video request takes (first frame not counted); null = no cap known"},
+        "needs_first_frame": {"$ref": "#/$defs/field"},
+        "supports_last_frame": {"$ref": "#/$defs/field"},
+        "native_dialogue_audio": {"$ref": "#/$defs/field"},
+        "talking_from_still": {"$ref": "#/$defs/field", "description": "ok | poor (quality warning, not a block) | blocked | unknown"},
+        "max_cast_in_frame": {"$ref": "#/$defs/field", "description": "mirrors ModelCapability.max_cast_in_frame; null = no cap known"},
+        "ref_keeps_face": {"$ref": "#/$defs/field", "description": "a portrait ref reproduces the face (true) or only the type (false)"},
+        "chain_keeps_face": {"$ref": "#/$defs/field", "description": "a take chained from the provider's own take keeps that face"},
+        "video_batch_size": {"$ref": "#/$defs/field"},
+        "still_batch_size": {"$ref": "#/$defs/field"},
+        "daily_video_quota": {"$ref": "#/$defs/field", "description": "null = no fixed cap; the provider's own quota-out decides"},
+        "prompt_dialect": {"$ref": "#/$defs/field"},
+        "prompt_limit_chars": {"$ref": "#/$defs/field"},
+        "moderation_rules": {"$ref": "#/$defs/field"},
+        "send_transport": {"$ref": "#/$defs/field"},
+        "quota_lease_owner": {"$ref": "#/$defs/field"}
+      }
+    }
+  },
+  "$defs": {
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "source", "status"],
+      "properties": {
+        "value": {},
+        "source": {"type": "string", "minLength": 3},
+        "status": {"enum": ["code", "doc", "owner", "unverified"],
+                   "description": "code = pinned to a constant (a guard test checks it); doc = a repo doc/STATUS entry; owner = an Owner decision recorded in the repo; unverified = nobody measured it"}
+      }
+    }
+  }
+}
