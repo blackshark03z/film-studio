@@ -267,12 +267,13 @@ def _trim_clause(clause: str, match: "re.Match[str]") -> str:
     return clause[start:start + _CLAUSE_MAX].strip(" .,")
 
 
-def _prop_state(prop: Mapping[str, Any], chapter_id: str, beat_id: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+def _prop_state(prop: Mapping[str, Any], chapter_id: str, beat_id: Optional[str],
+                match: Callable = ScreenplayCompiler._match_window_key) -> Tuple[Optional[str], Optional[str]]:
     """(text, kind) with the compiler's window rule (``_match_props``): first beat-matched value, else first chapter-matched."""
     beat_val = chap_val = None
     tracking = prop.get("state_tracking")
     for key, val in (tracking.items() if isinstance(tracking, dict) else ()):
-        beat_hit, chap_hit = ScreenplayCompiler._match_window_key(str(key), chapter_id=chapter_id, beat_id=beat_id)
+        beat_hit, chap_hit = match(str(key), chapter_id, beat_id)
         if beat_hit and beat_val is None:
             beat_val = str(val)
         if chap_hit and chap_val is None:
@@ -306,6 +307,7 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
     chars = {str(c["id"]): c for c in bible.get("characters") or [] if isinstance(c, dict) and c.get("id")}
     locs = {str(x["id"]): x for x in bible.get("locations") or [] if isinstance(x, dict) and x.get("id")}
     props = [p for p in bible.get("props_ledger") or [] if isinstance(p, dict)]
+    match_window = _causal.window_matcher(bible, ScreenplayCompiler._match_window_key)
     name_res = {cid: _name_rx(info, cid) for cid, info in chars.items()}
 
     states: Dict[str, Dict[str, Any]] = {}
@@ -319,6 +321,7 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
     _rules = bible.get("world_rules")
     causal = isinstance(_rules, dict) and _rules.get("causal_state_v1") is True
     character_ledger = causal and _causal.character_state_enabled(bible)  # WP-E: per-character state keys in state_in
+    derivation = DERIVATION + 1 if isinstance(_rules, dict) and _rules.get(_causal.MF2_KEY) is True else DERIVATION
     scene_props: set = set()
 
     for shot in _order_sorted(list(shots)):
@@ -396,7 +399,7 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
         beat_ref = _txt(beat.get("prop_source_beat_id")) or (str(shot["beat_id"]) if shot.get("beat_id") else None)
         later_holds: List[Tuple[str, Optional[str]]] = []  # causal: ledger beat windows = end of this shot
         for prop in props:
-            text, kind = _prop_state(prop, chapter_id, beat_ref)
+            text, kind = _prop_state(prop, chapter_id, beat_ref, match_window)
             if kind is None or (kind == "chapter" and not new_scene):
                 continue
             pname = _txt(prop.get("name")) or _txt(prop.get("id"))
@@ -477,7 +480,7 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
                     held.setdefault(who, []).append(pname)
 
         state = {
-            "version": VERSION, "derivation": DERIVATION, "scene_key": [chapter_id, location, scene_no],
+            "version": VERSION, "derivation": derivation, "scene_key": [chapter_id, location, scene_no],
             "time_of_day": tod, "light": light, "weather": weather, "characters": out_chars,
         }
         states[sid] = state
@@ -949,7 +952,7 @@ def _stale_derivation(previous: Mapping[str, Any], state: Mapping[str, Any]) -> 
         old_rev = int(cont.get("derivation") or 1)
     except (TypeError, ValueError):
         old_rev = 1
-    return old_rev < DERIVATION and _txt(cont.get("sentence")) != _txt(continuity_sentence(state))
+    return old_rev < state.get("derivation", DERIVATION) and _txt(cont.get("sentence")) != _txt(continuity_sentence(state))
 
 
 def _demote(shot: Dict[str, Any], chain: Dict[str, Any]) -> None:

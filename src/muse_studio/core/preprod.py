@@ -336,19 +336,25 @@ def speaker_turn_merges(project_segments: List[Dict[str, Any]], fresh_segments: 
     turns into one line (farmer25_s3 L0043: Bryce's "Well, well, look who finally" + Andre's "I'll take it."). Pre-D7
     segments are stale: only a new `preprod prepare` (and its waves) splits them; no beat patch can."""
     out: List[Dict[str, Any]] = []
+    seen: set = set()
     rows = [s for s in project_segments if s.get("kind", "text") == "text"]
     for f in fresh_segments:
         if f.get("kind", "text") != "text" or not (f.get("turn_start") or f.get("overlap_split")) or not f.get("cues"):
             continue
         words = str(f.get("text") or "").strip()
         for seg in rows:
-            if not words or f["cues"][0] not in (seg.get("cues") or []):
+            if not words or seg.get("id") in seen or f["cues"][0] not in (seg.get("cues") or []):
                 continue
             text = str(seg.get("text") or "")
             pos = text.find(words)
-            if pos > 0 and text[:pos].strip():
+            # The old segment can end partway through the new turn, or repeat its opening words.
+            timed = all(isinstance(v, (int, float)) for v in (seg.get("start_s"), seg.get("end_s"), f.get("start_s")))
+            merged = (pos > 0 and bool(text[:pos].strip())) or (
+                timed and seg["start_s"] < f["start_s"] < seg["end_s"])
+            if merged:
                 out.append({"segment_id": seg.get("id"), "text": text, "turn_text": words, "cue": f["cues"][0],
                             "overlap": bool(f.get("overlap_split"))})
+                seen.add(seg.get("id"))
     return out
 
 
@@ -2029,7 +2035,7 @@ def _restage_beat_id(shot: Dict[str, Any], by_id: Mapping[str, Any], mf2: bool) 
     """The beat a RED shot is restaged on. A director-added `__mf_` beat (bridge / split / merge) is a real beat of
     beats.json: with MF2 on it is restaged as itself, never through its parent (whose design it does not share)."""
     own = str(shot.get("beat_id") or "")
-    if mf2 and "__mf_" in own and own in by_id and not (shot.get("staging") or {}).get("source_beat_id"):
+    if mf2 and "__mf_" in own and "__dp_" not in own and own in by_id and not (shot.get("staging") or {}).get("source_beat_id"):
         return own
     return _source_beat_id(shot)
 

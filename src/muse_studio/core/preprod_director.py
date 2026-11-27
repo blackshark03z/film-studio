@@ -1061,6 +1061,15 @@ def _fingerprint(project_dir: Path, extra: Mapping[str, Any]) -> str:
     for f in files:
         h.update(f.name.encode())
         h.update(f.read_bytes() if f.is_file() else b"-")
+    if _mf2_project(project_dir):
+        # These are inputs to MF2's deterministic source check, even when beats/answers did not change.
+        for f in (P.preprod_dir(project_dir) / "segments.json", P.preprod_dir(project_dir) / "segments_full.json",
+                  Path(str(man.get("source_path") or ""))):
+            h.update(str(f).encode())
+            try:
+                h.update(f.read_bytes())
+            except OSError:
+                h.update(b"-")  # review emits the blocking unreadable-source finding
     return h.hexdigest()
 
 
@@ -1216,9 +1225,10 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         live = [f for f in found if f["key"] not in waived]
         if not live:
             return _verdict(project_dir, st, found, "no open findings")
-        if _mf2_project(project_dir) and any(f.get("class") == R.SEGMENT_SPEAKER_MERGE for f in live):
+        if _mf2_project(project_dir) and any(f.get("class") in (R.SEGMENT_SPEAKER_MERGE, "SEGMENT_SOURCE_UNREADABLE")
+                                           for f in live):
             # no patch op splits a segment: a director round cannot close it, the source must be prepared again
-            return _verdict(project_dir, st, found, "segments merge two speaker turns (stale segmentation): re-run "
+            return _verdict(project_dir, st, found, "stale segmentation or unreadable source: re-run "
                                                     "`preprod prepare` and the waves; no director op can split them")
         if not director or not enabled(P._read_json(project_dir / "story_bible.json")):
             return _verdict(project_dir, st, found, f"{FLAG} off: no director loop")

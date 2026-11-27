@@ -7,6 +7,7 @@
 Flag off: finish output byte-identical. Offline: tmp_path only, fake model callables, no provider, no browser."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +16,9 @@ from muse_studio.core import preprod as pp
 from muse_studio.core import preprod_director as pd
 from muse_studio.core import preprod_review as rv
 from muse_studio.core.screenplay_compiler import ScreenplayCompiler
+from muse_studio.core import take_chaining as tc
+from muse_studio.core import ref_pack
+from muse_studio.core.keyframe_composer import KeyframeComposer
 from muse_studio.tests.test_wp_mf_preprod_director import _finished, _load, _prepared, _fake_model, no_fact_audit  # noqa: F401
 
 # farmer25_s3 input/farmer_ch05_06.srt cues 70-71: Bryce's taunt is cut off by Andre's answer (overlapping cue)
@@ -77,6 +81,48 @@ def test_segment_speaker_merge_is_hard_s1_unwaivable_and_flag_gated(tmp_path):
     assert errs, "an S1 code finding must never be waivable"
 
 
+@pytest.mark.parametrize("text,turn", [("Hello Hello", "Hello"),
+                                      ("Hello Hello again and more words", "Hello again and more words than fit.")])
+def test_speaker_merge_does_not_depend_on_unique_or_complete_turn_text(text, turn):
+    stale = [{"id": "L1", "kind": "text", "text": text, "cues": [1, 2], "start_s": 0, "end_s": 3}]
+    fresh = [{"kind": "text", "text": "Hello", "turn_start": True, "cues": [1], "start_s": 0, "end_s": 1},
+             {"kind": "text", "text": turn, "turn_start": True,
+              "cues": [2], "start_s": 1, "end_s": 5}]
+    found = pp.speaker_turn_merges(stale, fresh)
+    assert len(found) == 1 and found[0]["cue"] == 2
+    assert pp.speaker_turn_merges(fresh, fresh) == []
+
+
+def test_condensed_out_stale_segment_does_not_block(tmp_path):
+    P, segs, _ = _finished(tmp_path)
+    merged_id = _stale_full(P, segs)
+    selected = [s for s in segs if s["id"] != merged_id]
+    pp._write_json(P / "preprod/segments.json", selected)
+    bible = _load(P, "story_bible.json")
+    bible["world_rules"][pp.MF2_KEY] = True
+    assert rv._segment_rows(P, bible, _load(P, "beats.json")) == []
+
+
+def test_unreadable_segment_source_blocks_without_crashing(tmp_path, monkeypatch):
+    P, _, _ = _finished(tmp_path)
+    bible = _load(P, "story_bible.json")
+    bible["world_rules"][pp.MF2_KEY] = True
+    monkeypatch.setattr(pp, "segment_srt", lambda src: (_ for _ in ()).throw(OSError("cannot read source")))
+    rows = rv._segment_rows(P, bible, _load(P, "beats.json"))
+    assert len(rows) == 1 and rows[0]["class"] == "SEGMENT_SOURCE_UNREADABLE"
+    assert rows[0]["severity"] == "HARD" and pd.severity_of(rows[0]) == "S1"
+
+
+@pytest.mark.parametrize("name", ["segments.json", "segments_full.json"])
+@pytest.mark.parametrize("bad", [[{}], {}, [None], [{"id": []}]])
+def test_invalid_segment_schema_blocks_instead_of_crashing(tmp_path, name, bad):
+    P, _, _ = _finished(tmp_path)
+    pp._write_json(P / "preprod" / name, bad)
+    rows = rv._segment_rows(P, _mf2(), _load(P, "beats.json"))
+    assert len(rows) == 1 and rows[0]["class"] == "SEGMENT_SOURCE_UNREADABLE"
+    assert rows[0]["severity"] == "HARD"
+
+
 def test_auto_stops_on_a_speaker_merge_instead_of_spending_director_rounds(tmp_path, no_fact_audit):
     P, segs, man = _prepared(tmp_path)
     _stale_full(P, segs)
@@ -136,6 +182,13 @@ def test_flag_off_keeps_the_old_parent_restage(tmp_path):
     assert pp.rating_level(shot["generability"]) == "RED"
 
 
+@pytest.mark.parametrize("source", [None, "B005__mf_bridge1"])
+def test_dp_insert_on_mf_bridge_keeps_legacy_restage_target(source):
+    bid = "B005__mf_bridge1__dp_listener1"
+    shot = {"beat_id": bid, "staging": {"source_beat_id": source} if source else {}}
+    assert pp._restage_beat_id(shot, {bid: {}}, True) == pp._source_beat_id(shot)
+
+
 def test_red_shot_open_names_the_red_reasons_only_with_the_flag():
     gen = {"level": "RED", "reasons": [
         {"level": "RED", "phase": "action", "family": "hands on small object", "evidence": "places the steaming mug"},
@@ -184,6 +237,27 @@ def test_bridge_beat_reads_only_its_own_window_and_carries_the_parent_state():
     assert st[1]["state_in"] == st[1]["state_out"] == {"PROP_MUG": "on the tray in Deborah's hands"}
 
 
+@pytest.mark.parametrize("on", [False, True])
+def test_bridge_prop_windows_agree_in_take_chaining_and_keyframe_refs(on):
+    bible = _mf2(on)
+    prop = {"id": "PROP_MUG", "name": "mug", "state_tracking": {
+        "B005": "in Deborah's hands", "B005__mf_bridge1": "in Andre's hands"}}
+    shot = {"beat_id": "B005__mf_bridge1", "chapter_id": "CH01"}
+    expected = "in Andre's hands" if on else "in Deborah's hands"
+    _, match = KeyframeComposer._pack_callables(bible)
+    assert ref_pack.prop_state_in_shot(prop, shot, match) == expected
+    bible.update(characters=[{"id": "C1", "name": "Deborah"}, {"id": "C2", "name": "Andre"}],
+                 props_ledger=[prop])
+    shot.update(shot_id="S1", order=1, location="LOC", characters_present=["C1", "C2"])
+    state = tc.continuity_states(bible, [], [shot])["S1"]
+    assert "mug" in state["characters"]["C2" if on else "C1"]["held_props"]
+    assert state["derivation"] == tc.DERIVATION + int(on)
+    bible["world_rules"][pp.MF2_KEY] = False
+    old = tc.continuity_states(bible, [], [shot])["S1"]
+    previous = {"continuity": {**old, "sentence": tc.continuity_sentence(old)}}
+    assert tc._stale_derivation(previous, state) is on
+
+
 # ------------------------------------------------------------------------------------------------ item 3
 def test_fingerprint_carries_the_code_version_only_with_the_flag(tmp_path, monkeypatch):
     P, _, _ = _finished(tmp_path)
@@ -199,6 +273,21 @@ def test_fingerprint_carries_the_code_version_only_with_the_flag(tmp_path, monke
     assert a != off and pd._fingerprint(P, extra) != a      # a code change -> finish + review again
     monkeypatch.setattr(pd, "_CODE_VERSION", None)
     assert len(pd.code_version()) == 64 and pd.code_version() == pd.code_version()
+
+
+def test_mf2_fingerprint_tracks_source_and_selected_segments(tmp_path):
+    P, _, man = _finished(tmp_path)
+    bible = _load(P, "story_bible.json")
+    extra = {"audio": "native_drama", "cut": False, "director": True}
+    for on in (False, True):
+        bible["world_rules"][pp.MF2_KEY] = on
+        pp._write_json(P / "story_bible.json", bible)
+        for path in (P / "preprod/segments.json", P / "preprod/segments_full.json",
+                     Path(man["source_path"])):
+            before = pd._fingerprint(P, extra)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write("\n")
+            assert (pd._fingerprint(P, extra) != before) is on
 
 
 def test_auto_reviews_again_after_a_code_change(tmp_path, monkeypatch, no_fact_audit):
@@ -223,16 +312,52 @@ def test_flag_off_finish_is_byte_identical_with_the_mf2_paths_disabled(tmp_path,
     P, _, _ = _finished(tmp_path)
     _bridge_finish(P, mf2=False)
     names = ("beats.json", "story_bible.json", "shots_manifest.json", "preprod_report.json")
+    monkeypatch.setattr(pp, "_now_iso", lambda: "2026-11-28T00:00:00Z")
+    monkeypatch.setattr(rv.time, "perf_counter", lambda: 1.0)
     pp.finish(P)
-    before = {n: json.loads((P / n).read_text(encoding="utf-8")) for n in names}
+    before = {n: (P / n).read_bytes() for n in names}
     # the new paths replaced by the old code: the flag-off output must not move
     monkeypatch.setattr(pp, "_restage_beat_id", lambda shot, by_id, mf2: pp._source_beat_id(shot))
     monkeypatch.setattr(cs, "window_matcher", lambda bible, match: match)
     monkeypatch.setattr(pp, "speaker_turn_merges", lambda *a: pytest.fail("speaker check ran with the flag off"))
     pp.finish(P)
-    after = {n: json.loads((P / n).read_text(encoding="utf-8")) for n in names}
-    for n in names[:3]:
-        assert after[n] == before[n], n
-    assert pp.MF2_KEY not in after["story_bible.json"]["world_rules"]
-    rev = rv.code_checks(after["beats.json"], after["story_bible.json"], after["shots_manifest.json"])
+    after = {n: (P / n).read_bytes() for n in names}
+    assert after == before
+    assert pp.MF2_KEY not in json.loads(after["story_bible.json"])["world_rules"]
+    rev = rv.code_checks(json.loads(after["beats.json"]), json.loads(after["story_bible.json"]),
+                         json.loads(after["shots_manifest.json"]))
     assert all(f["finding"] == "shot is still RED after restage" for f in rev if f["class"] == "RED_SHOT_OPEN")
+
+
+@pytest.mark.parametrize("flag", [None, False])
+def test_flag_off_review_auto_and_fingerprint_match_legacy_bytes(tmp_path, monkeypatch, no_fact_audit, flag):
+    import hashlib
+    P, segs, man = _prepared(tmp_path)
+    if flag is False:
+        pp._write_json(P / "story_bible.json", {"world_rules": {pp.MF2_KEY: False}})
+    monkeypatch.setattr(pp, "_now_iso", lambda: "2026-11-28T00:00:00Z")
+    monkeypatch.setattr(rv.time, "perf_counter", lambda: 1.0)
+    call = _fake_model(P, segs, man)
+    result = pd.auto_run(P, call)
+    paths = [P / rv.REPORT_FILE, P / "PREPROD_REVIEW.md", pd.director_dir(P) / "MODEL_FIRST_REPORT.json"]
+    before = {p: p.read_bytes() for p in paths}
+    extra = {"audio": "native_drama", "cut": False, "director": True}
+    legacy = hashlib.sha256(json.dumps(extra, sort_keys=True).encode())
+    files = [pp.resolve_preprod_path(P, man["bible"]["answer"])] + [
+        pp.resolve_preprod_path(P, c["answer"]) for c in man["chunks"]] + pd.patch_files(P)
+    for f in files:
+        legacy.update(f.name.encode())
+        legacy.update(f.read_bytes() if f.is_file() else b"-")
+    assert pd._fingerprint(P, extra) == legacy.hexdigest()
+    rv.review_gate(P, code_only=True)
+    review = (P / rv.REPORT_FILE).read_bytes()
+    # Restore the full review before checking the cached auto path.
+    rv.review_gate(P)
+    before = {p: p.read_bytes() for p in paths}
+    monkeypatch.setattr(pd, "_mf2_project", lambda p: False)
+    monkeypatch.setattr(rv, "_segment_rows", lambda *args: [])
+    monkeypatch.setattr(cs, "window_matcher", lambda bible, match: match)
+    assert pd.auto_run(P, call) == result
+    assert {p: p.read_bytes() for p in paths} == before
+    rv.review_gate(P, code_only=True)
+    assert (P / rv.REPORT_FILE).read_bytes() == review

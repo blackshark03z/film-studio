@@ -125,21 +125,23 @@ class KeyframeComposer:
     @classmethod
     def write_ref_pack_manifest(cls, project: Path, bible: Dict[str, Any], manifest: Dict[str, Any]) -> Optional[Path]:
         """ref_pack_manifest.json (tier + reason per character / location); nothing is written with the flag OFF."""
-        resolve, match = cls._pack_callables()
+        resolve, match = cls._pack_callables(bible)
         return ref_pack.write_manifest(project, bible, manifest, resolve=resolve, match=match)
 
     @staticmethod
-    def _pack_callables():
+    def _pack_callables(bible: Optional[Dict[str, Any]] = None):
         """The compiler's own wardrobe and state-window resolvers, handed to ref_pack (lazy: heavy import)."""
         from muse_studio.core.screenplay_compiler import ScreenplayCompiler
-        return ScreenplayCompiler._resolve_chapter_wardrobe, ScreenplayCompiler._match_window_key
+        from muse_studio.core import causal_state
+        return (ScreenplayCompiler._resolve_chapter_wardrobe,
+                causal_state.window_matcher(bible or {}, ScreenplayCompiler._match_window_key))
 
     @classmethod
     def plan_missing_character_turnarounds(
         cls, bible: Dict[str, Any], anchors_dir: Path, *, manifest: Optional[Dict[str, Any]] = None
     ) -> List[KeyframeItem]:
         if ref_pack.enabled(bible):
-            resolve, _ = cls._pack_callables()
+            resolve, _ = cls._pack_callables(bible)
             packed: Dict[str, KeyframeItem] = {}
             for _, _, refs, target, prompt in ref_pack.character_slots(
                 bible, Path(anchors_dir), manifest, ok=cls._pack_ok, resolve=resolve
@@ -395,7 +397,7 @@ class KeyframeComposer:
             )
         if ref_pack.enabled(bible):
             # v2: reverse/detail angles (need the master first) and key-prop sheets, in the same design group
-            _, match = cls._pack_callables()
+            _, match = cls._pack_callables(bible)
             extra = list(ref_pack.location_slots(bible, setups_dir, manifest, ok=cls._pack_ok, match=match))
             extra += list(ref_pack.prop_slots(bible, setups_dir, manifest, match))
             for kf_id, target, refs, prompt in extra:
@@ -645,7 +647,7 @@ class KeyframeComposer:
         plan_warnings: List[Dict[str, Any]] = []
         cls.last_plan_warnings = plan_warnings
         pack_on = ref_pack.enabled(bible)
-        pack_resolve, pack_match = cls._pack_callables() if pack_on else (None, None)
+        pack_resolve, pack_match = cls._pack_callables(bible) if pack_on else (None, None)
 
         def _note_dropped(shot: Dict[str, Any], kf_key: str, kept_ids: List[str], dropped_ids: List[str],
                           limit: int = MAX_STILL_CHARACTERS) -> None:

@@ -1363,18 +1363,29 @@ def _segment_rows(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str
     pdir = P.preprod_dir(Path(project_dir))
     try:
         man = P._read_json(P._manifest_path(project_dir))
-        src = Path(str(man.get("source_path") or ""))
+        if not isinstance(man, dict) or not isinstance(man.get("source_path"), str) or not man["source_path"].strip():
+            raise ValueError("source_path missing or invalid")
+        src = Path(man["source_path"])
         full = pdir / "segments_full.json"
-        project_segments = P._read_json(full if full.is_file() else pdir / "segments.json")
+        selected = P._read_json(pdir / "segments.json")
+        project_segments = P._read_json(full) if full.is_file() else selected
+        for rows in (selected, project_segments):
+            if not isinstance(rows, list) or any(
+                not isinstance(s, dict) or not isinstance(s.get("id"), str) or not s["id"]
+                or not isinstance(s.get("cues"), list) or not isinstance(s.get("text"), str) for s in rows
+            ):
+                raise ValueError("invalid segment rows")
+        selected_ids = {s["id"] for s in selected}
+        project_segments = [s for s in project_segments if s["id"] in selected_ids]
+        if src.suffix.lower() != ".srt":
+            return []
+        fresh, _ = P.segment_srt(src)
+        if not fresh:
+            raise ValueError("source has no usable segments")
     except (OSError, ValueError):
-        return [_finding("SEGMENT_SOURCE_UNREADABLE", "WARN", None,
-                         "the preprod manifest or segments cannot be read: speaker turns inside segments not checked")]
-    if src.suffix.lower() != ".srt":
-        return []
-    if not src.is_file():
-        return [_finding("SEGMENT_SOURCE_UNREADABLE", "WARN", None,
-                         f"source {src.name} not found: speaker turns inside segments not checked")]
-    fresh, _ = P.segment_srt(src)
+        return [_finding("SEGMENT_SOURCE_UNREADABLE", "HARD", None,
+                         "source, preprod manifest or segments cannot be read: restore them and re-run "
+                         "`preprod prepare`; speaker turns inside segments not checked")]
     beat_of = {sid: b.get("beat_id") for b in beats for sid in b.get("segment_ids") or []}
     out = []
     for m in P.speaker_turn_merges(project_segments, fresh):
