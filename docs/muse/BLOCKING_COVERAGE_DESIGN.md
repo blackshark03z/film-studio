@@ -338,6 +338,21 @@ in the next cut ("thoắt ẩn thoắt hiện").
   deeper): restage as a two-shot.
 - KF review checklist: a present character's visible mark is never empty (SKILL stage 5, C12).
 
+## 6.5 Talking pair on opposite sides (`pair_side_v1`, S1 group 8)
+
+- Cause: a derived mark comes from the bible `axis_gaze`. Two people whose gaze points the same way (Bryce and Student,
+  both "looking screen-right") both stand screen-left, and the per-scene axis gate fails the pair HARD
+  (`PAIR_FACES_AWAY`, farmer 12).
+- Flag `world_rules.pair_side_v1` (JSON `true` only, needs `blocking_v1` AND `scene_axis_v1`, default OFF). Flag off =
+  byte-identical marks.
+- `blocking.resolve` reads, per scene, the pair each multi-person beat names first (the pair the gate checks; human pairs
+  only). When it derives a mark whose side equals an already-marked partner's side and no partner stands on the other
+  side, it takes the opposite side. Authored marks and `moves` are never changed; a person paired with people on both
+  sides (an odd cycle, farmer scene 4 Bryce / Andre / Student) keeps the gaze side and the gate still reports it:
+  that needs an authored `moves`.
+- Not done: a reverse wide / two-shot is still `BLOCKING_REVERSE_UNSUPPORTED` (warning only; the master plate is drawn).
+- Offline check on the farmer scratch compile (355 beats): 20 beats whose first pair shares a side -> 2 (the odd cycle).
+
 ## 7. Invariants
 
 - No change to:

@@ -20,9 +20,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from muse_studio.core.director_pass import size_class
-from muse_studio.core.preprod_axis import opposite, side_of
+from muse_studio.core.preprod_axis import both_human, opposite, scene_axis_enabled, side_of
 
 FLAG = "blocking_v1"
+PAIR_FLAG = "pair_side_v1"   # needs blocking_v1 + scene_axis_v1: a derived mark never puts a talking pair on one side
 EDGE_FLAG = "presence_edge_v1"   # needs blocking_v1: medium singles keep the same-band neighbour partly in frame
 EDGE_MAX = 2
 DEPTHS = ("front", "mid", "back")
@@ -45,6 +46,14 @@ def edge_enabled(bible: Optional[Mapping[str, Any]]) -> bool:
     """presence_edge_v1: JSON ``true`` only, and only with blocking_v1 on (the flag is a no-op alone)."""
     rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
     return enabled(bible) and isinstance(rules, Mapping) and rules.get(EDGE_FLAG) is True
+
+
+def pair_side_enabled(bible: Optional[Mapping[str, Any]]) -> bool:
+    """pair_side_v1: JSON ``true`` only, and only with blocking_v1 AND scene_axis_v1 on (the sides only matter to the
+    per-scene axis gate; the flag is a no-op alone)."""
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
+    return (enabled(bible) and scene_axis_enabled(bible) and isinstance(rules, Mapping)
+            and rules.get(PAIR_FLAG) is True)
 
 
 # ------------------------------------------------------------------------------------------------------ shot tier
@@ -138,6 +147,25 @@ def _graph_side(graph: Any, a: str, b: str) -> Optional[str]:
     return None if direction is None else ("right" if direction == "left-to-right" else "left")
 
 
+def _scene_pairs(chars: Mapping[Any, Mapping[str, Any]], beats: Sequence[Mapping[str, Any]],
+                 keys: Sequence[str]) -> Dict[str, Dict[str, List[str]]]:
+    """pair_side_v1: {scene key: {character id: [partners]}} for the two people a multi-person beat names first (the pair
+    ``film_qc_engine._pair_facing_findings`` checks), human pairs only (an animal or an extra has no eyeline to keep)."""
+    out: Dict[str, Dict[str, List[str]]] = {}
+    for b, key in zip(beats, keys):
+        present = [str(c) for c in b.get("characters_present") or []]
+        if len(present) < 2 or present[0] == present[1]:
+            continue
+        a, c = chars.get(present[0]), chars.get(present[1])
+        if a is None or c is None or not both_human(a, c):
+            continue
+        edges = out.setdefault(key, {})
+        for x, y in ((present[0], present[1]), (present[1], present[0])):
+            if y not in edges.setdefault(x, []):
+                edges[x].append(y)
+    return out
+
+
 def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph: Any = None) -> List[Dict[str, Any]]:
     """Per beat (index-aligned): {"scene", "present", "marks", "moves", "derived"} plus, only when there is one,
     ``exit_side`` / ``enter_side`` ({id: "left" | "right"}, WP-K).
@@ -153,6 +181,7 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
     locs = {l.get("id"): l for l in bible.get("locations", []) or [] if isinstance(l, Mapping)}
     authored = bible.get("scene_blocking") if isinstance(bible.get("scene_blocking"), Mapping) else {}
     keys = scene_keys(beats)
+    pairs = _scene_pairs(chars, beats, keys) if pair_side_enabled(bible) else {}   # {} = off
     out: List[Dict[str, Any]] = []
     scene = None
     present: List[str] = []
@@ -207,6 +236,9 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
         for cid in [c for c in new if gaze_side(chars.get(c))] + [c for c in new if not gaze_side(chars.get(c))]:
             if cid not in marks:
                 side = default_side(chars.get(cid), [m["side"] for m in marks.values()])
+                partner_sides = [marks[p]["side"] for p in pairs.get(key, {}).get(cid, ()) if p in marks]
+                if side in partner_sides and opposite_side(side) not in partner_sides:
+                    side = opposite_side(side)   # a pair that talks cannot face each other from one side
                 used = sum(1 for m in marks.values() if m["side"] == side)
                 mark = {"side": side, "depth": DEPTHS[min(used, 2)]}
                 lm = landmark(loc, side)
