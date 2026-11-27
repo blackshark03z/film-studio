@@ -349,7 +349,8 @@ def speaker_turn_merges(project_segments: List[Dict[str, Any]], fresh_segments: 
             pos = text.find(words)
             # The old segment can end partway through the new turn, or repeat its opening words.
             timed = all(isinstance(v, (int, float)) for v in (seg.get("start_s"), seg.get("end_s"), f.get("start_s")))
-            merged = (pos > 0 and bool(text[:pos].strip())) or (
+            # A repeated phrase in a later sentence of the same cue is not this earlier turn.
+            merged = (pos > 0 and bool(text[:pos].strip()) and (not timed or seg["start_s"] <= f["start_s"])) or (
                 timed and seg["start_s"] < f["start_s"] < seg["end_s"])
             if merged:
                 out.append({"segment_id": seg.get("id"), "text": text, "turn_text": words, "cue": f["cues"][0],
