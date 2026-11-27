@@ -16,6 +16,10 @@ if str(ROOT) not in sys.path:
 from tools import bench_report  # noqa: E402
 
 
+# A master lock only counts as accepted when both delivery gates passed (same rule as cmd_deliver).
+_GATES_OK = {"loudness_ok": True, "stem_ok": True}
+
+
 def _tree_state(root: Path) -> dict[str, tuple[str, int]]:
     out: dict[str, tuple[str, int]] = {}
     for p in sorted(root.rglob("*")):
@@ -116,7 +120,7 @@ def test_bench_report_send_ledger_attribution_and_no_account_leak(tmp_path: Path
     proj = tmp_path / "ledger_proj"
     proj.mkdir()
     (proj / "master_lock.json").write_text(
-        json.dumps({"duration_s": 60.0, "master_mp4": "master.mp4"}),
+        json.dumps({"duration_s": 60.0, "master_mp4": "master.mp4", **_GATES_OK}),
         encoding="utf-8",
     )
     # Wave `ap1_vid_0` has take_index=2 in film_send_ledger.json (no _r1 suffix on wave_id, no take_index in timings.jsonl).
@@ -190,7 +194,7 @@ def test_bench_report_send_ledger_attribution_and_no_account_leak(tmp_path: Path
 def test_bench_report_nested_qc_audit_in_rework_wave_does_not_inflate_first_pass(tmp_path: Path):
     proj = tmp_path / "qc_nested_proj"
     proj.mkdir()
-    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **_GATES_OK}), encoding="utf-8")
     rows = [
         {"schema": 1, "stage": "lane_producer", "kind": "video", "wave_id": "w1", "status": "OK", "start": "2026-11-27T10:00:00Z", "end": "2026-11-27T10:05:00Z", "wall_s": 300.0},
         {"schema": 1, "stage": "lane_qc_async", "kind": "video", "wave_id": "w1_o1", "status": "OK", "start": "2026-11-27T10:05:00Z", "end": "2026-11-27T10:07:00Z", "wall_s": 120.0},
@@ -233,7 +237,7 @@ def test_r1_high_a_json_refuses_project_targets_and_input_files(tmp_path: Path):
     proj = tmp_path / "proj"
     (proj / "MASTER_OUTPUT").mkdir(parents=True)
     lock_file = proj / "MASTER_OUTPUT" / "master_lock.json"
-    lock_bytes = json.dumps({"duration_s": 60.0, "master_mp4": "m.mp4"}).encode("utf-8")
+    lock_bytes = json.dumps({"duration_s": 60.0, "master_mp4": "m.mp4", **_GATES_OK}).encode("utf-8")
     lock_file.write_bytes(lock_bytes)
     (proj / "timings.jsonl").write_text(
         json.dumps({"schema": 1, "stage": "assemble", "status": "OK", "start": "2026-11-27T10:00:00Z", "end": "2026-11-27T10:01:00Z", "wall_s": 60.0}) + "\n",
@@ -270,7 +274,7 @@ def test_r1_high_b_runner_states_never_leak_sentinel_account_id(tmp_path: Path):
     sentinel = "REVIEW_ACCOUNT_SENTINEL_X99"
     proj = tmp_path / "proj"
     proj.mkdir()
-    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **_GATES_OK}), encoding="utf-8")
     (proj / "timings.jsonl").write_text(
         json.dumps({
             "schema": 1,
@@ -324,7 +328,7 @@ def test_r1_high_b_runner_states_never_leak_sentinel_account_id(tmp_path: Path):
 def test_r1_high_c_lane_run_wrapper_kept_in_wall_time_union(tmp_path: Path):
     proj = tmp_path / "proj_lane_run"
     proj.mkdir()
-    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **_GATES_OK}), encoding="utf-8")
     # Reproduction from REVIEW_r1.md #3: lane_run=[0, 1200], two atomic spans [0, 60] and [1140, 1200], master 60s.
     rows = [
         {"schema": 1, "stage": "lane_run", "status": "OK", "start": "2026-11-27T10:00:00Z", "end": "2026-11-27T10:20:00Z", "wall_s": 1200.0},
@@ -350,7 +354,7 @@ def test_r1_high_c_lane_run_wrapper_kept_in_wall_time_union(tmp_path: Path):
 def test_r1_high_d_empty_timings_or_since_filtered_returns_no_data(tmp_path: Path):
     proj = tmp_path / "proj_nodata"
     proj.mkdir()
-    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 120.0}), encoding="utf-8")
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 120.0, **_GATES_OK}), encoding="utf-8")
     (proj / "timings.jsonl").write_text("", encoding="utf-8")
 
     rep_empty = bench_report.build_report(proj)
@@ -380,7 +384,7 @@ def test_r1_high_d_empty_timings_or_since_filtered_returns_no_data(tmp_path: Pat
 def test_r1_high_e_parent_qc_spans_unioned_before_overlap(tmp_path: Path):
     proj = tmp_path / "proj_qc_union"
     proj.mkdir()
-    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **_GATES_OK}), encoding="utf-8")
     # Reproduction from REVIEW_r1.md #5:
     # Both `lane_qc_async` and `intake_qc` (rework) cover [61, 64] (3s); `qc_audit` covers [60, 70] (10s).
     # True union overlap is 3s / 10s = 30% (< 50%), so `qc_audit` must stay first_pass (NOT summed to 60%).
@@ -401,7 +405,7 @@ def test_r1_high_e_parent_qc_spans_unioned_before_overlap(tmp_path: Path):
 def test_codex_r1_high_1_runner_uppercase_counts_preserved(tmp_path: Path):
     proj = tmp_path / "proj_counts"
     proj.mkdir()
-    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **_GATES_OK}), encoding="utf-8")
     (proj / "timings.jsonl").write_text(
         json.dumps({"schema": 1, "stage": "assemble", "status": "OK", "start": "2026-11-27T10:00:00Z", "end": "2026-11-27T10:01:00Z", "wall_s": 60.0}) + "\n",
         encoding="utf-8",
@@ -437,7 +441,7 @@ def test_codex_r1_high_1_runner_uppercase_counts_preserved(tmp_path: Path):
 def test_codex_r1_high_2_standalone_intake_preserved_in_top_5_sinks(tmp_path: Path):
     proj = tmp_path / "proj_standalone_intake"
     proj.mkdir()
-    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **_GATES_OK}), encoding="utf-8")
     # Reproduction from codex_r1_out.md #2:
     # `lane_intake=[0, 1]` wraps nested `intake_commit=[0, 1]`, followed by standalone `intake_stage=[60, 660]`.
     rows = [
@@ -461,7 +465,7 @@ def test_r2_stage_names_naming_accounts_are_redacted(tmp_path: Path):
     sentinel = "REVIEW_ACCOUNT_SENTINEL_X99"
     proj = tmp_path / "proj"
     proj.mkdir()
-    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **_GATES_OK}), encoding="utf-8")
     rows = [
         {"schema": 1, "stage": "note_account_D_released", "start": "2026-11-27T10:00:00Z",
          "end": "2026-11-27T10:01:00Z", "wall_s": 60.0},
@@ -477,3 +481,79 @@ def test_r2_stage_names_naming_accounts_are_redacted(tmp_path: Path):
     assert "account" not in blob.lower()
     assert "note_redacted" in blob
     assert "lane_producer" in blob
+
+
+def _row(stage: str, start: str, end: str, wall: float, **extra):
+    return {"schema": 1, "stage": stage, "status": "OK", "start": start, "end": end, "wall_s": wall, **extra}
+
+
+def _write_rows(path: Path, rows) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def test_r2h_high_1_job_subfolder_timings_are_loaded_and_deduped(tmp_path: Path):
+    proj = tmp_path / "proj_jobs"
+    proj.mkdir()
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **_GATES_OK}), encoding="utf-8")
+    _write_rows(proj / "timings.jsonl", [_row("assemble", "2026-11-27T10:20:00Z", "2026-11-27T10:21:00Z", 60.0)])
+    # The real producer writes keyframes/videos and producer.* rows into jobs/<job>/timings.jsonl.
+    _write_rows(proj / "jobs" / "j1" / "timings.jsonl", [
+        _row("videos", "2026-11-27T10:00:00Z", "2026-11-27T10:20:00Z", 1200.0),
+        _row("producer.render_wait", "2026-11-27T10:00:10Z", "2026-11-27T10:19:50Z", 1180.0),
+    ])
+    rep = bench_report.build_report(proj)
+    assert rep["wall_s"]["total"] == pytest.approx(1260.0)
+    assert rep["wall_min_per_film_min"]["total"] == pytest.approx(21.0)
+    assert rep["wall_min_per_film_min"]["meets_gate_15"] is False
+    assert rep["rows_total"] == 3
+    assert "producer.render_wait" in {s["sink"] for s in rep["top_5_time_sinks"]}
+
+    # A row present in both the root file and a job file is counted once.
+    _write_rows(proj / "timings.jsonl", [
+        _row("assemble", "2026-11-27T10:20:00Z", "2026-11-27T10:21:00Z", 60.0),
+        _row("videos", "2026-11-27T10:00:00Z", "2026-11-27T10:20:00Z", 1200.0),
+    ])
+    rep2 = bench_report.build_report(proj)
+    assert rep2["rows_total"] == 3
+    assert rep2["wall_s"]["total"] == pytest.approx(1260.0)
+    assert {s["stage"]: s["count"] for s in rep2["stage_shares"]}["videos"] == 1
+
+
+def test_r2h_high_2_ledger_take1_retry_after_failed_qc_is_rework(tmp_path: Path):
+    proj = tmp_path / "proj_qc_retry"
+    proj.mkdir()
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **_GATES_OK}), encoding="utf-8")
+    (proj / "film_send_ledger.json").write_text(json.dumps({"entries": [{
+        "take_identity": {"shot_id": "S01", "shot_version": 1, "take_index": 1},
+        "attempts": [{"wave_id": "w1", "batch_id": "cccc55556666", "shot_version": 1, "take_index": 1}],
+    }]}), encoding="utf-8")
+    first = _row("lane_qc_async", "2026-11-27T10:00:00Z", "2026-11-27T10:01:00Z", 60.0, wave_id="w1")
+    first["status"] = "EXIT_1"
+    second = _row("lane_qc_async", "2026-11-27T10:01:00Z", "2026-11-27T10:02:00Z", 60.0, wave_id="w1")
+    _write_rows(proj / "timings.jsonl", [first, second])
+    rep = bench_report.build_report(proj)
+    assert rep["wall_s"]["first_pass"] == pytest.approx(60.0)
+    assert rep["wall_s"]["rework_added"] == pytest.approx(60.0)
+    assert rep["wall_s"]["total"] == pytest.approx(120.0)
+    assert rep["classification_sources"]["retry_after_failure"] == 1
+
+
+def test_r2h_high_3_master_failing_delivery_gate_is_not_accepted(tmp_path: Path):
+    for name, lock in (
+        ("both_false", {"loudness_ok": False, "stem_ok": False}),
+        ("one_false", {"loudness_ok": True, "stem_ok": False}),
+        ("missing", {}),  # cmd_deliver: only an explicit True passes
+    ):
+        proj = tmp_path / name
+        proj.mkdir()
+        (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **lock}), encoding="utf-8")
+        _write_rows(proj / "timings.jsonl", [_row("assemble", "2026-11-27T10:00:00Z", "2026-11-27T10:01:00Z", 60.0)])
+        rep = bench_report.build_report(proj)
+        assert rep["status"] == "MASTER_NOT_DELIVERY_READY", name
+        assert rep["accepted_screen_s"] == 0
+        assert rep["wall_min_per_film_min"]["meets_gate_15"] is False
+        assert rep["wall_min_per_film_min"]["meets_target_10"] is False
+        assert rep["wall_min_per_film_min"]["total"] is None
+        assert "delivery" in rep["status_reason"]
+        assert "MASTER_NOT_DELIVERY_READY" in bench_report.format_report_text(rep)

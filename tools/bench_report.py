@@ -305,6 +305,54 @@ def sanitize_runner_states(logs: Optional[Path]) -> List[Dict[str, Any]]:
     return sanitized
 
 
+def _timing_files(project: Path) -> List[Path]:
+    """Root timings file (if any) followed by ``jobs/<job>/`` timings files in sorted path order.
+
+    The lane producer writes its ``keyframes`` / ``videos`` / ``producer.*`` rows into the job dir, not the film root.
+    """
+    files: List[Path] = []
+    try:
+        files.append(bench_stages._timings_file(project))
+    except SystemExit:
+        pass
+    jobs = Path(project) / "jobs"
+    if jobs.is_dir():
+        for jd in sorted(p for p in jobs.iterdir() if p.is_dir()):
+            try:
+                files.append(bench_stages._timings_file(jd))
+            except SystemExit:
+                continue
+    return files
+
+
+def _row_identity(r: Mapping[str, Any]) -> Tuple[Any, ...]:
+    st, en = r.get("start"), r.get("end")
+    if st is None and en is None:
+        return (r.get("stage"), None, None, r.get("wall_s"))
+    return (r.get("stage"), st, en)
+
+
+def load_timing_rows(project: Path, since: Optional[str], until: Optional[str]) -> List[dict]:
+    """Root ``timings.jsonl`` rows plus ``jobs/*/timings.jsonl`` rows; a job row identical to a root row counts once."""
+    project = Path(project)
+    files = _timing_files(project)
+    if not files:
+        bench_stages._timings_file(project)  # raises the standard "no timings" SystemExit
+    rows: List[dict] = []
+    seen_root: set = set()
+    for f in files:
+        is_root = f.parent == project
+        part = bench_stages.load_rows(f.parent, since, until)
+        for r in part:
+            ident = _row_identity(r)
+            if not is_root and ident in seen_root:
+                continue
+            rows.append(r)
+            if is_root:
+                seen_root.add(ident)
+    return rows
+
+
 def find_master_lock(project: Path, explicit: Optional[Path] = None) -> Path:
     """Locate ``master_lock.json`` read-only without writing anything under ``project``."""
     if explicit is not None:
@@ -486,12 +534,24 @@ def classify_row(
     if take_num == 1 and (shot_ver in (None, 1)):
         return "first_pass", "row.take_index"
 
+    # A runner retry of a failed stage keeps the same wave_id and writes no new ledger send, so the ledger still says
+    # "take 1". Track failures before the ledger lookup so such a retry is rework, not first pass.
+    fail_key = (stage, wave_id) if wave_id else (stage, "__singleton__")
+    was_failed = state["failed_keys"].get(fail_key, False)
+    if bench_stages.is_failure(dict(r)):
+        if wave_id or not stage.startswith(("lane_", "intake_", "qc_")):
+            state["failed_keys"][fail_key] = True
+
     by_batch = ledger_idx.get("by_batch") or {}
     by_wave = ledger_idx.get("by_wave") or {}
     batch_verdict = _match_batch_rework(batch_or_job, by_batch)
     if batch_verdict is not None:
+        if not batch_verdict and was_failed:
+            return "rework", "retry_after_failure"
         return ("rework" if batch_verdict else "first_pass"), "film_send_ledger.batch_id"
     if wave_id and wave_id in by_wave:
+        if not by_wave[wave_id] and was_failed:
+            return "rework", "retry_after_failure"
         return ("rework" if by_wave[wave_id] else "first_pass"), "film_send_ledger.wave_id"
 
     if wave_id and _REWORK_WAVE_RE.search(wave_id):
@@ -503,11 +563,6 @@ def classify_row(
         if cnt > 1:
             return "rework", f"repeat_{stage}"
 
-    fail_key = (stage, wave_id) if wave_id else (stage, "__singleton__")
-    was_failed = state["failed_keys"].get(fail_key, False)
-    if bench_stages.is_failure(dict(r)):
-        if wave_id or not stage.startswith(("lane_", "intake_", "qc_")):
-            state["failed_keys"][fail_key] = True
     if was_failed:
         return "rework", "retry_after_failure"
 
@@ -538,10 +593,20 @@ def build_report(
 ) -> Dict[str, Any]:
     """Compute the read-only NEXT-11 benchmark report dictionary for ``project``."""
     project = Path(project)
-    raw_rows = bench_stages.load_rows(project, since, until)
+    raw_rows = load_timing_rows(project, since, until)
     rows = [_redact_stage(r) for r in _filter_rows_strict_window(raw_rows, since, until)]
     lock_path = find_master_lock(project, explicit=master_lock)
     accepted_s, lock_meta = read_accepted_screen_seconds(lock_path)
+    # Same rule as `cmd_deliver`: only an explicit True passes each gate; a failed or missing gate is not delivery-ready.
+    # Mirrors `MasterAssembler.delivery_gate_failures` (not imported: this tool runs without `src` on the path).
+    gate_failures = [
+        name
+        for name, ok in (("loudness", lock_meta.get("loudness_ok")), ("stem null-sum", lock_meta.get("stem_ok")))
+        if ok is not True
+    ]
+    delivery_ready = not gate_failures
+    if not delivery_ready:
+        accepted_s = 0.0
     ledger_idx = _load_ledger_rework_index(project)
 
     has_atomic_lane_rows = any(
@@ -756,9 +821,17 @@ def build_report(
 
     accepted_film_min = accepted_s / 60.0
     no_data = bool(len(rows) == 0 or measured_rows == 0 or total_wall_s <= 0.0)
-    status = "NO_DATA" if no_data else "OK"
+    status_reason = ""
+    if not delivery_ready:
+        status = "MASTER_NOT_DELIVERY_READY"
+        status_reason = (
+            "master is not delivery-ready: " + " and ".join(gate_failures)
+            + " gate failed or not checked (cmd_deliver would refuse it); accepted_screen_s counted as 0"
+        )
+    else:
+        status = "NO_DATA" if no_data else "OK"
 
-    if no_data:
+    if no_data or not delivery_ready:
         first_pass_ratio: Optional[float] = None
         rework_union_ratio: Optional[float] = None
         rework_added_ratio: Optional[float] = None
@@ -817,6 +890,7 @@ def build_report(
     return {
         "schema": 1,
         "status": status,
+        "status_reason": status_reason,
         "project": str(project),
         "master_lock": lock_meta,
         "accepted_screen_s": round(accepted_s, 3),
@@ -862,7 +936,7 @@ def format_report_text(rep: Mapping[str, Any]) -> str:
     wm = rep["wall_min"]
     ratio = rep["wall_min_per_film_min"]
     if rep.get("status") == "NO_DATA" or ratio.get("total") is None:
-        gate_str = "NO_DATA"
+        gate_str = "NO_DATA" if rep.get("status") != "MASTER_NOT_DELIVERY_READY" else "MASTER_NOT_DELIVERY_READY"
         fp_str = "     n/a"
         rw_str = "     n/a"
         tot_str = "     n/a"
@@ -930,13 +1004,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
 
     try:
-        timings_path = bench_stages._timings_file(args.project)
+        timings_paths = _timing_files(Path(args.project))
+        if not timings_paths:
+            bench_stages._timings_file(args.project)
         lock_path = find_master_lock(args.project, explicit=args.master_lock)
     except SystemExit:
         raise
 
     if args.json is not None:
-        extra_inputs = [timings_path, lock_path]
+        extra_inputs = [*timings_paths, lock_path]
         ledger_path = Path(args.project) / "film_send_ledger.json"
         if ledger_path.exists():
             extra_inputs.append(ledger_path)
