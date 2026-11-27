@@ -849,7 +849,9 @@ in one patch, and fix cross-chunk continuity the chunk agents could not see:
   readable on screen: set `scene_card_overlay` on that beat (one line, at most {caption_max} characters, the facts in
   the source's own words, e.g. "$24,800 IN 30 DAYS - OR PUBLIC AUCTION"); add a silent `insert_bridge` close-up of
   the document or object that states it when the beat has no picture of it. A caption may only restate facts the
-  source states.
+  source states. `scene_card_overlay` is the only on-picture text the master burns in and the audit counts
+  (`insert_text`, `super_text`, `title_card`, `on_screen_text` are never rendered; a voice-over exists only in a
+  hybrid_narrated film); a card that differs from the previous shot's card also starts a new continuity scene.
 
 ## Hard rules
 - Never change source words: dialogue, narration and sound text, the speaker and the segment ids are not patch fields.

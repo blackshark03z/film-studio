@@ -9,8 +9,8 @@ the audience hears or reads inside the picture counts.
   shot's narration already states (same kind and value / stem / name) is not repeated, the others get ``shot_id`` None: money, durations / deadlines, other numbers, stake words (auction, debt,
   bet ...) and proper names of people or places who are not on screen in that shot.
 * Carriers are, per shot: spoken ``dialogue`` (spoken audio modes), ``voiceover_text`` when the shot is ``HYBRID_VO``
-  (the only mode the master mixes a voice-over for), ``scene_card_overlay`` and any explicit on-picture text field
-  (``insert_text``, ``super_text``, ``title_card``, ``on_screen_text``).
+  (the only mode the master mixes a voice-over for) and ``scene_card_overlay`` (the only on-picture text the master
+  burns in; ``insert_text`` / ``super_text`` / ``title_card`` / ``on_screen_text`` are neither rendered nor counted).
 * A fact is CARRIED when any carrier of the film states it (same value and unit for numbers, same stem for stake
   words, same name word for names) and the report names the carrier shot; otherwise MISSING_CARRIER. A shot can waive
   a fact on purpose with ``story_fact_waivers: {"<fact text>": "<reason>"}`` (WAIVED, reason kept).
