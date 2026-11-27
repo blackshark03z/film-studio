@@ -57,6 +57,7 @@ try:
     from . import story_fact_audit as _sfa
     from . import set_facts_guard as _sfguard
     from . import a1_fields as _a1
+    from . import gap_g1 as _g1
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core import preprod_review as R
@@ -66,6 +67,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import story_fact_audit as _sfa
     from core import set_facts_guard as _sfguard
     from core import a1_fields as _a1
+    from core import gap_g1 as _g1
 
 FLAG = "model_first_preprod_v1"
 # Directing flags `finish` writes into world_rules when FLAG is on (the set farmer25_s3 ran with, minus the provider
@@ -626,8 +628,9 @@ def _op_character_state(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]
     windows = {b["beat_id"] for b in beats} | {b.get("chapter_id") for b in beats}
     if win not in windows:
         raise PatchError(f"character_state window {win!r} is not a beat id or chapter id")
-    if not isinstance(attrs, dict) or not attrs or not all(k in CHAR_ATTRS and _nonempty(v) for k, v in attrs.items()):
-        raise PatchError(f"character_state attrs must map {CHAR_ATTRS} to non-empty text")
+    valid = CHAR_ATTRS + (_g1.EMOTION_ATTRS if _g1.enabled(bible) else ())   # gap_g1_v1: emotion_in / emotion_out
+    if not isinstance(attrs, dict) or not attrs or not all(k in valid and _nonempty(v) for k, v in attrs.items()):
+        raise PatchError(f"character_state attrs must map {valid} to non-empty text")
     for c in bible["characters"]:
         if c.get("id") == cid:
             cs = c.setdefault("character_state", {})
@@ -662,7 +665,11 @@ def _op_prop(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapp
     desc = op.get("description") if craft_s2 else None
     if pid not in _prop_ids(bible):
         raise PatchError(f"prop {pid!r} is not a props_ledger id")
-    if locs is None and holders is None and desc is None:
+    try:
+        g1 = _g1.prop_updates(op) if _g1.enabled(bible) else {}   # gap_g1_v1: kind / look / state
+    except ValueError as exc:
+        raise PatchError(str(exc))
+    if locs is None and holders is None and desc is None and not g1:
         raise PatchError("prop needs locations and/or holder_tracking")
     if craft_s2 and "description" in op and (not _nonempty(desc) or not R._SIZE_WORDS.search(desc)):
         raise PatchError("prop description must be non-empty text with physical size (e.g. palm-sized or 20 cm)")
@@ -680,6 +687,8 @@ def _op_prop(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapp
         if p.get("id") == pid:
             if desc is not None:
                 p["description"] = desc.strip()
+            if g1:
+                _g1.apply_prop_updates(p, g1)
             if locs is not None:
                 p["locations"] = list(dict.fromkeys(locs))
             if holders is not None:
@@ -755,7 +764,8 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
     if not isinstance(ops, list):
         return bible, beats, rec, ["ops must be a list"]
     # location_facts / story_fields: offered with their flag on; a replayed (accepted) patch is never refused here
-    allowed = OPS + tuple(m.OP for m in (_sfguard, _a1) if open_keys is None or m.enabled(bible))
+    allowed = OPS + tuple(m.OP for m in (_sfguard, _a1) if open_keys is None or m.enabled(bible)) + (
+        _g1.OPS if open_keys is None or _g1.enabled(bible) else ())
     for n, op in enumerate(ops):
         tag = f"ops[{n}]"
         if not isinstance(op, dict) or op.get("op") not in allowed:
@@ -791,6 +801,10 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
                 _op_location_facts(nb, op, open_keys is not None)
             elif kind == _a1.OP:
                 problem = _a1.apply_op(nb, nbeats, op, open_keys is not None)
+                if problem:
+                    raise PatchError(problem)
+            elif kind in _g1.OPS:
+                problem = _g1.apply_op(nb, nbeats, op, open_keys is not None)
                 if problem:
                     raise PatchError(problem)
             elif kind == "owner_question":
@@ -854,6 +868,8 @@ def finish_hook(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str, 
         info["patches"].append({"file": path.name, "ops": rec["applied"]})
         info["questions"].extend(rec["questions"])
         info["waived"].extend(rec["waived"])
+    if _g1.enabled(bible):   # gap_g1_v1: a vehicle / animal's authored state reaches its first shot
+        _g1.seed_entity_states(bible, beats)
     return bible, beats, info
 
 
@@ -1039,6 +1055,8 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
         lines += ["", *_sfguard.task_lines(bible)]
     if _a1.enabled(bible) and any(f.get("class") in _a1.CODES for f in findings):
         lines += ["", *_a1.task_lines(bible, beats)]
+    if _g1.enabled(bible):
+        lines += ["", *_g1.task_lines(bible)]
     if rejected:
         lines += ["", "## Your previous answer was REJECTED - fix these and answer again", ""]
         lines += [f"- {r}" for r in rejected]

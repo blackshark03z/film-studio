@@ -65,6 +65,32 @@ def _t(v: Any) -> str:
     return v.strip() if isinstance(v, str) else ""
 
 
+def _g1_on(bible: Optional[Mapping[str, Any]]) -> bool:
+    """world_rules.gap_g1_v1 (default OFF): a time variant may be an object {light, source, practicals, weather}."""
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get("gap_g1_v1") is True
+
+
+def _variant_parts(value: Any) -> Tuple[str, str, List[str], str]:
+    """(light, source, practicals, weather) of an authored variant object; empty parts for anything else."""
+    if not isinstance(value, Mapping):
+        return "", "", [], ""
+    pr = value.get("practicals")
+    return (_t(value.get("light")), _t(value.get("source")),
+            [_t(x) for x in pr if _t(x)] if isinstance(pr, (list, tuple)) else [], _t(value.get("weather")))
+
+
+def _compose_variant(value: Any) -> str:
+    """One lighting text: ``<light>; motivated by <source>; practicals: a, b`` (what every consumer already carries)."""
+    light, source, practicals, _ = _variant_parts(value)
+    parts = [light.rstrip(".")] if light else []
+    if source:
+        parts.append(f"motivated by {source.rstrip('.')}")
+    if practicals:
+        parts.append("practicals: " + ", ".join(x.rstrip(".") for x in practicals))
+    return "; ".join(parts)
+
+
 def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
     rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
     return isinstance(rules, Mapping) and rules.get(FLAG) is True
@@ -184,7 +210,7 @@ def parse(bible: Optional[Mapping[str, Any]]) -> Graph:
             if not key or key in RESERVED_VARIANTS:
                 g.warnings.append(f"{loc_id}: time variant {name!r} is empty or reserved")
                 continue
-            out[key] = _t(light)
+            out[key] = _compose_variant(light) if isinstance(light, Mapping) and _g1_on(bible) else _t(light)
         if out:
             g.variants[loc_id] = out
     for loc_id, adj in g.adjacent.items():
@@ -401,14 +427,28 @@ def variant_plate_slots(bible: Mapping[str, Any], setups_dir: Path, manifest: Op
             continue
         loc = locs.get(loc_id) or {}
         light = g.variants[loc_id].get(v) or ""
+        weather = _variant_parts(_raw_variant(bible, loc_id, v))[3] if _g1_on(bible) else ""
         facts = "; ".join(str(f).rstrip(".") for f in loc.get("set_facts") or [] if f)
         prompt = (f"16:9 widescreen location plate: the same empty set as Image 1 ({_loc_name(bible, loc_id)}), the "
                   f"same camera position, framing and architecture, at {v.replace('_', ' ')}."
                   + (f" Light: {light.rstrip('.')}." if light else "")
+                  + (f" Weather: {weather.rstrip('.')}." if weather else "")
                   + (f" Set layout lock: {facts}." if facts else "")
                   + " Only the light and the sky change. Do NOT mirror or flip Image 1."
                   + " Strictly NO people, NO silhouettes, NO text, NO labels, NO watermarks, NO logos.")
         yield target.stem, target, [master], re.sub(r"\s+", " ", prompt).strip()
+
+
+def _raw_variant(bible: Mapping[str, Any], loc_id: str, variant: str) -> Any:
+    block = bible.get("location_graph") if isinstance(bible.get("location_graph"), Mapping) else {}
+    locs = block.get("locations") if isinstance(block.get("locations"), Mapping) else {}
+    raw = locs.get(loc_id) if isinstance(locs.get(loc_id), Mapping) else {}
+    tv = raw.get("time_variants")
+    if isinstance(tv, Mapping):
+        for name, value in tv.items():
+            if norm_variant(name) == variant:
+                return value
+    return None
 
 
 # --------------------------------------------------------------------------------------------------- preprod review
@@ -426,6 +466,7 @@ def review(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any],
     rows = [s for s in ((manifest or {}).get("shots") or []) if isinstance(s, Mapping)] or \
         [b for b in beats if isinstance(b, Mapping)]
     seen_pairs = set()
+    lit: set = set()
     prev: Optional[Mapping[str, Any]] = None
     for s in rows:
         loc = _t(s.get("location"))
@@ -443,5 +484,13 @@ def review(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any],
             out.append((TIME_VARIANT_MISSING, s.get("beat_id"),
                         f"time_of_day '{tod}' has no plate variant for {loc}: the master plate is used",
                         s.get("shot_id")))
+        elif tod and loc and _g1_on(bible) and (loc, tod) not in lit:
+            lit.add((loc, tod))
+            _, source, practicals, _ = _variant_parts(_raw_variant(bible, loc, tod))
+            if not (source or practicals):
+                out.append(("LOCATION_LIGHT_SOURCE_MISSING", s.get("beat_id"),
+                            f"{loc} '{tod}' has no authored light source or practicals: the '{tod} light' fallback is "
+                            "used; author {light, source, practicals} for the variant (op location_graph)",
+                            s.get("shot_id")))
         prev = s
     return out

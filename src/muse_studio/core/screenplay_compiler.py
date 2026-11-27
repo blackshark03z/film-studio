@@ -23,6 +23,7 @@ try:
     from .staging import plan_staging
     from .film_ledger_lock import film_ledger_lock
     from . import kf_staging
+    from . import gap_g1 as _g1
     from . import causal_state as _causal
     from . import location_graph as _lgraph
     from . import persona as _persona
@@ -34,6 +35,7 @@ except ImportError:
     from core.staging import plan_staging
     from core.film_ledger_lock import film_ledger_lock
     from core import kf_staging
+    from core import gap_g1 as _g1
     from core import causal_state as _causal
     from core import location_graph as _lgraph
     from core import persona as _persona
@@ -1073,6 +1075,7 @@ class ScreenplayCompiler:
         silent_mouth_on = (bible.get("world_rules") or {}).get("silent_mouth_v1") is True   # default OFF
         wording_on = (bible.get("world_rules") or {}).get("wording_lint_v1") is True   # default OFF
         ambience_on = _ambience.enabled(bible)   # ambience_lint_v1 (default OFF)
+        g1_carry = _g1.emotion_carry(bible, beats) if _g1.enabled(bible) else {}   # gap_g1_v1 (default OFF)
         cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
         edge_on = blk_states is not None and _blocking.edge_enabled(bible)   # presence_edge_v1 (default OFF)
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
@@ -1136,6 +1139,8 @@ class ScreenplayCompiler:
                 if not cue and not listen_cast and not str(stage.get("visible_behavior") or "").strip():
                     cue = _persona.emotion_behaviour(primary_char, tone_text,
                                                     str(b.get("emotion") or "") if craft_s2 else None)
+                if not cue and g1_carry and not listen_cast and not str(stage.get("visible_behavior") or "").strip():
+                    cue = _g1.carried_cue(g1_carry, beat_id, primary_cid, primary_char)   # Q12: authored emotion carry
                 if cue:   # authored `performance` / `visible_behavior` win; the derived cue only fills a beat with neither
                     persona_cue = f" Performance: {cue.rstrip('.')}."
 
