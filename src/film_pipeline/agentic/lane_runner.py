@@ -417,6 +417,8 @@ def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, st
             except ProducerNotStopped:
                 raise
             except Exception as exc:   # noqa: BLE001 - Codex r4 H3: waiting or killing failed, the producer may run on
+                if on_start is None:   # Codex r5 M: only the producer (the one command with on_start) holds custody
+                    raise
                 raise ProducerNotStopped(f"producer pid {p.pid}: {type(exc).__name__} while waiting for it; its "
                                          f"process tree is not confirmed stopped; custody held") from exc
             if (not timed_out and is_spawn_failure(p.returncode) and attempt < SPAWN_RETRIES
@@ -1011,6 +1013,7 @@ class LaneRunner:
                     path.unlink()
                 except OSError:
                     pass
+        blocked: List[Tuple[Mapping[str, Any], str, str, str]] = []
         for e in entries:
             lk, acct, jd = str(e["lease_key"]), str(e.get("account") or ""), str(e.get("jd") or "")
             w = Wave(str(e.get("wave_id") or "resume"), str(e.get("kind") or "video"), [])
@@ -1028,6 +1031,7 @@ class LaneRunner:
                                        "reconcile_with": f"wait for pid {ppid} to exit (or stop it), then rerun: the "
                                                          f"idempotent lane intake --job {jd} decides"})
                 self._hold_account(acct, f"startup custody: producer pid {ppid} of {jd} still running ({lk})")
+                blocked.append((e, lk, jd, f"producer pid {ppid} still running"))
                 continue
             if e.get("tree_unconfirmed") or self._unconfirmed_marker(lk).exists():
                 # the previous run could not confirm its producer's process tree stopped: a descendant may still be
@@ -1038,6 +1042,7 @@ class LaneRunner:
                                                          f"lane intake --job {jd} (idempotent), clear the journal entry "
                                                          f"and delete {self._unconfirmed_marker(lk).name} if present"})
                 self._hold_account(acct, f"startup custody: producer tree of {jd} not confirmed stopped ({lk})")
+                blocked.append((e, lk, jd, "producer tree not confirmed stopped"))
                 continue
             argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code",
                              str(e.get("rc", 1)), *self._qc_scope_args())
@@ -1081,9 +1086,22 @@ class LaneRunner:
                     prev = {k: v for k, v in done_before[wid].items() if k not in ("state", "account", "attempts")}
                     w.detail.update(prev, resumed=True)
                     report["waves_skipped"].append(wid)
+        for held in blocked:   # last: _finish saves the state, which must already hold the restored waves
+            self._block_held_waves(*held)
         if entries:
             self._timing("lane_resume", self.t_start, self.clock(), "HELD" if report["held"] else "OK",
                          n=len(entries), held=len(report["held"]))
+
+    def _block_held_waves(self, e: Mapping[str, Any], lk: str, jd: str, why: str) -> None:
+        """Codex r5 H: while a producer may still be sending (live pid, unconfirmed tree kill), no planned wave may send
+        its shots again (another account would take it). It is settled FAILED with the held row the autopilot reads
+        (job_dir, broker_hold)."""
+        ids = set(e.get("ids") or [])
+        for w in list(self.waves.values()):
+            same = bool(ids & set(w.ids)) if ids else w.wave_id == e.get("wave_id")
+            if w.state == "PENDING" and w.kind == e.get("kind") and same:
+                self._finish(w, "FAILED", reason=f"CUSTODY_HELD: {why} ({jd})", resumed=True, producer_started=True,
+                             custody_held=True, lease_key=lk, job_dir=jd, broker_hold=[f"{why} ({lk})"])
 
     def _resume_qc_pending(self, w: Wave, prev_row: Mapping[str, Any], report: Dict[str, Any]) -> None:
         """qc_async (M4, I8): a wave the previous run left QC_PENDING had its custody settled and its journal entry
@@ -1512,8 +1530,9 @@ class LaneRunner:
         pruned = ({"spec_dropped": list(w.detail["spec_dropped"]),
                    "spec_dropped_reason": str(w.detail.get("spec_dropped_reason") or "")}
                   if w.detail.get("spec_dropped") else {})
-        if not self._journal_put(lease_key, account=acct, wave_id=w.wave_id, kind=w.kind, jd="", jd_path="",
-                                 producer=False, rc=1, pid=os.getpid(), started_at=_iso(self.clock()), **pruned):
+        if not self._journal_put(lease_key, account=acct, wave_id=w.wave_id, kind=w.kind, ids=list(w.ids), jd="",
+                                 jd_path="", producer=False, rc=1, pid=os.getpid(), started_at=_iso(self.clock()),
+                                 **pruned):
             # no durable record of the custody we are about to create: take no lease, send nothing
             self._journal_drop(lease_key)
             w.attempts -= 1

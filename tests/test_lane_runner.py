@@ -2458,8 +2458,12 @@ def test_speed_t_default_runner_pipe_error_never_reads_as_a_stopped_producer(mon
     def broken(self, *a, **k): raise OSError("pipe")
     monkeypatch.setattr(LR.subprocess.Popen, "communicate", broken)
     monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
+    argv = [sys.executable, "-c", "import time; time.sleep(2)"]
     with pytest.raises(LR.ProducerNotStopped, match="OSError"):
-        LR.default_runner([sys.executable, "-c", "import time; time.sleep(2)"], None, dict(os.environ), None, None)
+        LR.default_runner(argv, None, dict(os.environ), None, None, on_start=lambda pid: None)
+    # Codex r5 M: any other command keeps its own error (no custody hold for a failed intake / acquire)
+    with pytest.raises(OSError, match="pipe"):
+        LR.default_runner(argv, None, dict(os.environ), None, None)
 
 
 def test_speed_t_kill_tree_confirms_only_on_taskkill_success(monkeypatch):
@@ -2500,6 +2504,46 @@ def test_speed_t_unconfirmed_kill_survives_a_restart_and_blocks_intake(tmp_path)
     (held,) = out["resumed"]["held"]
     assert held["job"] == "job-w1" and "not confirmed" in held["why"]
     assert out["accounts"]["A"]["retired_kind"] == "CUSTODY_HELD"
+    # Codex r5 H: the same plan restarted: account B is free but must not send the held wave's shots again
+    seed_journal(logs, e)
+    fake = Fake()
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A", "B")), fake)
+    assert fake.of("acquire") == [] and intake_jobs(fake) == []
+    assert [c for c in fake.calls if c["mod"] == "muse_studio.pool_runner"] == []
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and w1["custody_held"] is True and w1["broker_hold"] and w1["job_dir"] == "job-w1"
+    # ... and with resume on, the state saved while blocking it keeps the waves the previous run finished
+    for p in logs.glob(LR.CUSTODY_GLOB):
+        p.unlink()
+    w0 = wave("w0", ids=["s7"])
+    assert run(make_plan(tmp_path, [w0], accounts=("B",), resume=True), Fake())["waves"]["w0"]["state"] == "DONE"
+    seed_journal(logs, e)
+    saved: List[str] = []
+    real_save = LR.LaneRunner._save_state
+
+    def spy(self):
+        saved.append(self.waves["w0"].state)
+        real_save(self)
+
+    fake = Fake()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(LR.LaneRunner, "_save_state", spy)
+        out = run(make_plan(tmp_path, [w0, wave("w1")], accounts=("A", "B"), resume=True), fake)
+    assert saved and set(saved) == {"DONE"} and fake.of("acquire") == []
+    assert out["waves"]["w1"]["custody_held"] is True
+
+
+@pytest.mark.parametrize("unconfirmed", [False, True])
+def test_speed_t_restart_with_a_live_producer_never_resends_its_wave(tmp_path, unconfirmed):
+    plan = make_plan(tmp_path, [wave("w1"), wave("w2", ids=["s9"])], accounts=("A", "B"))
+    seed_journal(Path(plan["logs_dir"]), entry("w1", producer_pid=LIVE_PID, ids=["s1", "s2"],
+                                               **({"tree_unconfirmed": True} if unconfirmed else {})))
+    fake = Fake()
+    out = run(plan, fake)
+    assert len(fake.of("acquire")) == 1 and out["waves"]["w2"]["state"] == "DONE"   # only the unrelated wave
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and w1["custody_held"] is True and w1["job_dir"] == "job-w1"
+    assert "still running" in w1["broker_hold"][0] and "job-w1" not in intake_jobs(fake)
 
 
 def test_speed_t_held_row_names_a_job_even_when_prepare_gave_no_job_id(tmp_path):

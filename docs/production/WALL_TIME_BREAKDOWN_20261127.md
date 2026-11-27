@@ -92,6 +92,11 @@ the processes and cleared it. `taskkill` also returns 255 when the launcher exit
 kills are held too. Residual: `taskkill /T` cannot see a grandchild whose parent had already exited (a Windows Job
 Object would be needed).
 
+At the next start, a custody entry with a live producer pid or an unconfirmed tree also settles every planned wave of
+the same kind that shares a shot id as `FAILED` (`custody_held`, `broker_hold`, `job_dir`), so no other account sends
+those shots again. Not covered (unchanged from main): a held entry whose intake at start-up does not settle, and the
+waves of a journal whose runner is still alive, stay `PENDING`.
+
 ### D27 — spawn failures are transient (not behind a flag: a spawn that never ran has no provider effect)
 
 Evidence: s3 `01:01:05Z`, 16 `lane_spec` rows of 0.0 s failing at once (Windows `0xC0000142` STATUS_DLL_INIT_FAILED,
