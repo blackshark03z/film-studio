@@ -155,42 +155,48 @@ def _cue_lines_dedup(cues: List[Any]) -> List[Tuple[Any, str]]:
 
 
 OVERLAP_SPLIT_MIN_S = 0.5  # a cue that starts this long before the previous one ends is on screen with it
-_DANGLING_WORDS = frozenset("a an the to of in on at for with from and or but that his her their my your our".split())
+_OPENERS = "\"'“‘("
 
 
-def _overlap_starts_new_speaker(prev_text: str, next_text: str, overlap_s: float) -> bool:
-    """True when a cue overlapping the previous one in time reads as another voice, not a rolling continuation.
+def _uses_capitals(texts: List[str]) -> bool:
+    """True when a track capitalises more than the pronoun "I": only then does a lower-case start mean "goes on"."""
+    words = (t.lstrip(_OPENERS) for text in texts for t in _TOKEN_RE.findall(text) if not _TAG_RE.fullmatch(t))
+    return any(w[:1].isupper() and not re.match(r"I(?![A-Za-z])", w) for w in words)
 
-    A rolling caption continues the previous cue (lower-case start, a proper noun, or the previous cue already
-    ended a sentence). A cue that opens with a sentence-starter word ("I'll", "He", "The") while the overlapped cue
-    stops mid-sentence is a second line spoken at the same time, so the two must not be merged into one sentence.
+
+def _overlap_starts_new_speaker(prev_text: str, next_text: str, overlap_s: float, cased: bool = True) -> bool:
+    """True when a cue on screen with an unfinished previous cue cannot be shown to continue it (D7, fail safe).
+
+    A merged second voice puts a line on the wrong speaker with no warning; a wrong split costs the lead one look. So
+    only positive evidence merges the two: a lower-case start in a track that uses capitals. Everything else (a name, a
+    quote, a number, a word no list knows) is split and flagged for review.
     """
     if overlap_s < OVERLAP_SPLIT_MIN_S:
         return False
     prev_words = (prev_text or "").split()
-    next_words = [t for t in _TOKEN_RE.findall(next_text or "") if t != ">>" and not _TAG_RE.fullmatch(t)]
-    if not prev_words or not next_words:
+    tokens = [t for t in _TOKEN_RE.findall(next_text or "") if not _TAG_RE.fullmatch(t)]
+    if not prev_words or not tokens or tokens[0] == ">>":  # `>>` already marks the turn
         return False
-    if _is_sentence_end(prev_words[-1]) or prev_words[-1].lower() in _DANGLING_WORDS:
+    if _is_sentence_end(prev_words[-1]):  # already two segments
         return False
-    first = next_words[0].lstrip("\"'\u201c\u2018(").replace("\u2019", "'")
-    return first in _NAME_STOP and first not in ("Mr.", "Mrs.", "Ms.", "Dr.")
+    return not (cased and tokens[0].lstrip(_OPENERS)[:1].islower())
 
 
 def segment_srt(srt_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Split an SRT into sentence segments; `>>` starts a new speaker turn, `[tag]` becomes a sound segment.
 
     Returns (segments, dropped_cta_texts). Times are interpolated per word inside each cue; an overlapping
-    YouTube cue ends where the next cue starts. A cue that overlaps an unfinished previous cue and starts a new
-    sentence is a second speaker: it starts its own turn and the segment carries `overlap_split` (D7).
+    YouTube cue ends where the next cue starts. A cue that overlaps an unfinished previous cue and cannot be shown to
+    continue it may be a second speaker: it starts its own turn and the segment carries `overlap_split` (D7).
     """
     cues = parse_srt(Path(srt_path))
     entries = _cue_lines_dedup(cues)
+    cased = _uses_capitals([text for _, text in entries])
     words: List[Dict[str, Any]] = []  # {"w", "t0", "t1", "cue", "turn"} or {"tag", ...}
     for i, (cue, text) in enumerate(entries):
         start, end = float(cue.start_s), float(cue.end_s)
         overlap_split = bool(i and _overlap_starts_new_speaker(
-            entries[i - 1][1], text, float(entries[i - 1][0].end_s) - start))
+            entries[i - 1][1], text, float(entries[i - 1][0].end_s) - start, cased))
         if i + 1 < len(entries):
             nxt = float(entries[i + 1][0].start_s)
             if start < nxt < end:
@@ -478,8 +484,16 @@ def _fmt_t(sec: float) -> str:
     return f"{int(m):02d}:{s:04.1f}"
 
 
+_UNSURE_NOTE = ("(`>>?` = this caption overlapped an unfinished line and nothing shows who says it: a second voice, or "
+                "the rest of the line before it. Decide the speaker from context; do not assume either.)")
+
+
+def _unsure_note(segments: List[Dict[str, Any]]) -> List[str]:
+    return [_UNSURE_NOTE] if any(s.get("overlap_split") for s in segments) else []
+
+
 def _seg_line(seg: Dict[str, Any]) -> str:
-    turn = ">> " if seg.get("turn_start") else ""
+    turn = ">>? " if seg.get("overlap_split") else ">> " if seg.get("turn_start") else ""
     hint = f"({seg['speaker_hint']}) " if seg.get("speaker_hint") else ""
     kind = "SOUND " if seg["kind"] == "sound" else ""
     return f"{seg['id']} [{_fmt_t(seg['start_s'])}] {kind}{turn}{hint}{seg['text']}"
@@ -607,6 +621,7 @@ def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List
         *[f"- {c['chapter_id']} [{_fmt_t(c['start_s'])}-{_fmt_t(c['end_s'])}] {c.get('title') or ''}" for c in chapters],
         "",
         "SOURCE (segment id, start time, `>>` = new speaker turn)",
+        *_unsure_note(segments),
         "```",
         *[_seg_line(s) for s in segments],
         "```",
@@ -641,6 +656,7 @@ def _write_chunk_task(pdir: Path, chunk: Dict[str, Any], seg_by_id: Dict[str, Di
         axis_mod.PLACEHOLDER,
         "",
         rules,
+        *_unsure_note(before + [seg_by_id[i] for i in chunk["segment_ids"]] + after),
         "CONTEXT BEFORE (read-only)",
         "```",
         *([_seg_line(s) for s in before] or ["(start of film)"]),
@@ -687,6 +703,31 @@ def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], 
     return chunks, bible_task
 
 
+def _resegmented(segments_path: Path, segments: List[Dict[str, Any]]) -> bool:
+    """True when a segment id no longer names the same line as in the last prepare (answers cite segments by id)."""
+    def lines(rows: List[Dict[str, Any]]) -> List[Tuple[Any, ...]]:
+        return [(s.get("id"), s.get("kind"), s.get("text"), bool(s.get("turn_start"))) for s in rows]
+
+    return segments_path.is_file() and lines(_read_json(segments_path)) != lines(segments)
+
+
+def _carried_over(project_dir: Path, manifest_path: Path) -> Dict[str, Any]:
+    """D2: what a re-prepare keeps from the manifest it replaces: the seed flags an earlier finish remembered (after that
+    finish no seed file holds them any more) and the hashes that tell preprod's own outputs from a lead's edits."""
+    try:
+        prev = _read_json(manifest_path)
+    except (OSError, ValueError):
+        return {}
+    kept = {k: prev[k] for k in ("seed_world_rules", "written") if prev.get(k)}
+    if kept.get("seed_world_rules") and _seed_world_rules(project_dir) is None:
+        try:  # a finished bible: a flag the lead changed or removed there since stays so, even if a new seed omits it
+            rules = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8-sig"))["world_rules"]
+            kept["seed_world_rules"] = {k: rules[k] for k in kept["seed_world_rules"] if k in rules}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # no readable bible: keep what the last finish remembered
+    return kept
+
+
 def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] = None,
             chunk_segments: int = DEFAULT_CHUNK_SEGMENTS, title: Optional[str] = None,
             target_minutes: Optional[float] = None) -> Dict[str, Any]:
@@ -700,19 +741,21 @@ def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] 
     pdir.mkdir(parents=True, exist_ok=True)
     source_sha = _sha256(source_path)
 
+    segments, dropped = segment_source(source_path)
+    if not segments:
+        raise ValueError(f"no usable text in {source_path}")
+
     old = _manifest_path(project_dir)
     answers = pdir / "answers"
     if old.is_file() and answers.is_dir() and any(answers.iterdir()):
         prev = _read_json(old)
         if (prev.get("source_sha256") != source_sha or prev.get("chunk_segments") != chunk_segments
-                or prev.get("target_minutes") != target_minutes or prev.get("condensed")):
+                or prev.get("target_minutes") != target_minutes or prev.get("condensed")
+                or _resegmented(pdir / "segments.json", segments)):
             stale = pdir / f"answers_stale_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
             shutil.move(str(answers), str(stale))
 
     (pdir / "segments_full.json").unlink(missing_ok=True)
-    segments, dropped = segment_source(source_path)
-    if not segments:
-        raise ValueError(f"no usable text in {source_path}")
     story_end = max(float(s["end_s"]) for s in segments)
     chapters = SRTNormalizer.parse_chapters_file(Path(chapters_path) if chapters_path else None, story_end)
     assign_chapters(segments, chapters)
@@ -756,6 +799,7 @@ def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] 
         "prepared_epoch": time.time(),
         "prepare_s": round(time.perf_counter() - t0, 3),
     }
+    manifest.update(_carried_over(project_dir, old))
     _write_json(_manifest_path(project_dir), manifest)
     return manifest
 
@@ -972,6 +1016,7 @@ def _write_chapter_files(pdir: Path, chapters: List[Dict[str, Any]], segments: L
             "film names: " + glob_names,
             "film places: " + glob_places,
             "(`>>` = new speaker turn; SOUND = sound note)",
+            *_unsure_note(segs),
             "```",
             *[_seg_line(s) for s in segs],
             "```",
@@ -1476,8 +1521,8 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
         for k in (ScreenplayCompiler.REQUEST_10S_KEY, ScreenplayCompiler.DIRECTOR_PASS_KEY):
             if k in seed_rules:
                 seed_rules[k] = bool(seed_rules[k])
-        man["seed_world_rules"] = seed_rules
-        bible["world_rules"].update(seed_rules)
+        man["seed_world_rules"] = {**(man.get("seed_world_rules") or {}), **seed_rules}  # a newer seed wins per key
+        bible["world_rules"].update(man["seed_world_rules"])
     elif man.get("seed_world_rules"):  # a re-finish: the seed's keys stay as the current bible has them
         current = dict(man["seed_world_rules"])
         if (Path(project_dir) / "story_bible.json").is_file():
@@ -1486,6 +1531,9 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
     for k, v in (flag_overrides or {}).items():
         if v is not None:
             bible["world_rules"][k] = bool(v)
+    if man.get("seed_world_rules"):  # remembered as this finish leaves them: a flag the lead turned off is not revived
+        rules = bible["world_rules"]
+        man["seed_world_rules"] = {k: rules[k] for k in man["seed_world_rules"] if k in rules}
     char ={c["id"]: c for c in bible["characters"]}
     addr_on = addr_mod.enabled(bible)
     stats: Dict[str, Any] = {"defaults": {}, "dialogue_splits": 0, "gaze_dropped": [], "staging_dropped": []}
