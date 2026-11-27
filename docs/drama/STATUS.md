@@ -426,6 +426,18 @@
   presence_edge_v1, re-compile, then draw KFs + send video. Open: P3 drift gate, D19 (D1-D9), compiler Mediums.
 
 # 2026-11-25 night (latest) — framing tightness fix merged (f50997e4), pushed, tag studio-rt-20261125-15 built; 3C resumes
+- 2026-11-27 08:00 coordinator — main 405e2642 pushed (PRIVATE): WP-P3 take_drift_gate_v1 merged 7960bc19 (+ boundary
+  allow-list 309ebd95); WP-D19 preprod friction fixes merged 405e2642 (conflict in preprod.py finish resolved: D8
+  unlink + treatment from bible answer). Running: compiler-mediums local_036e362f (wpc_r_i_p2 #1 #2 #5 #6 #9),
+  gap-remeasure local_cf29b670 (re-status 106 inventory rows -> docs/production/GAP_REMEASURE_20261127.md),
+  farmer-sample local_82c5a346 (phase 2 anchors lane s3_b1a). Owner "phân loại mức độ, ưu tiên lỗi nghiêm trọng":
+  scale S1 = viewer sees it / story misread / pipeline silently disables a fix or passes an S1 defect (blocks ship);
+  S2 = unprofessional but reads; S3 minor; T = speed/tooling (ranked by wall min per film min). gap-remeasure adds
+  the severity table to its doc. S1 fixes started now: preprod-d19 local_adcdc4d0 (D2 second prepare drops seed-only
+  flags; D7 speaker merge on unknown opener -> fail safe); kf-drift-gate local_56e844c1 (retry must carry
+  take_drift.correction_text; KF-ok drift -> re-send take not restage_start_still; AUTO_SETTLE_TRIM never keeps a
+  drifted span; S601/S610 borderline by evidence). farmer-sample asked to verify all s3 flags are really ON (D2 risk).
+  Full suites on 405e2642 running (logs D:/film-work/_logs/full_{muse,afp}_405e.log).
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
   size qualifier of TWO/OTS framings (CU/ECU/MCU/wide); used by _set_framing, beat_merge._widest, preprod restage
