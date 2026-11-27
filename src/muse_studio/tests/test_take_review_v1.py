@@ -51,6 +51,15 @@ def test_a_judged_pass_over_the_kept_span_needs_no_verdict():
     (_record(window=[1.0, 4.0]), "kept span"),
     (_record(window=None), "kept span"),
     (_record(trim=(2.0, 2.4)), "kept span"),                                        # the master then uses the whole clip
+    (_record(status=None), "not a verdict"),                                        # current version + window, no status
+    (_record(status="MAYBE"), "not a verdict"),
+    (_record(window=[None, 4.0]), "kept span"),                                     # odd records hold, never crash
+    (_record(window=["0", 4.0]), "kept span"),
+    ({"metrics": ["bad"]}, "no take-drift record"),
+    ({"metrics": {"take_drift": ["bad"]}}, "no take-drift record"),
+    ({"metrics": {"take_drift": {"status": "PASS", "version": TD.ANALYSIS_VERSION, "window": [0, 4]},
+                  "trim_window": ["bad"]}}, "kept span"),
+    ("not a record", "no take-drift record"),
 ])
 def test_every_way_a_kept_take_was_not_judged_needs_a_verdict(record, word):
     assert word in TR.hold_reason(record)
@@ -60,6 +69,7 @@ def test_the_kept_span_is_the_one_the_master_cuts():
     assert TR.kept_span(_record(trim=(0.5, 4.0))) == (0.5, 4.0)
     assert TR.kept_span(_record(trim=(2.0, 2.5))) == (0.0, None)
     assert TR.kept_span(None) == (0.0, None)
+    assert TR.kept_span({"metrics": {"trim_window": {"trim_in_s": "1", "trim_out_s": True}}}) == (0.0, None)
 
 
 # ---- the verdict file ----------------------------------------------------------------------------------------------
@@ -159,14 +169,30 @@ def test_record_refuses_bad_input(tmp_path):
     assert _status(proj, clips, reports) == "PENDING"
 
 
-def test_the_master_cap_never_widens_an_earlier_one_and_leaves_the_input_alone():
-    reports = {"S2": _record(**LOST), "S3": _record(**LOST), "S4": None}
+def test_a_corrupt_row_in_the_verdict_file_is_never_overwritten(tmp_path):
+    proj, clips, reports = _world(tmp_path)
+    path = proj / TR.VERDICT_FILE
+    path.write_text(json.dumps({"shots": {"S2": "corrupt-row"}}), encoding="utf-8")
+    assert _status(proj, clips, reports) == "INVALID"
+    with pytest.raises(ValueError):
+        TR.record(proj, MANIFEST, clips, reports, "S2", "PASS", "x", "agent:claude")
+    with pytest.raises(ValueError):
+        TR.build(proj, MANIFEST, clips, reports)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"shots": {"S2": "corrupt-row"}}
+
+
+def test_the_master_cap_covers_every_kept_take_and_never_widens_an_earlier_one():
+    reports = {"S2": _record(**LOST), "S3": _record(trim=(0.0, 4.0)), "S4": None, "S5": _record(trim=(0.0, 4.0)),
+               "S6": {"metrics": ["bad"]}, "S7": "odd"}
     reports["S3"]["metrics"]["trim_window"]["drift_cap_s"] = 2.5
-    rows = {"S2": {"trim_out_s": 3.0}, "S3": {"trim_out_s": 3.0}, "S4": {"trim_out_s": None}}
-    out = TR.capped_reports(reports, rows)
-    assert out["S2"]["metrics"]["trim_window"]["drift_cap_s"] == 3.0
-    assert out["S3"]["metrics"]["trim_window"]["drift_cap_s"] == 2.5 and out["S4"] is None
-    assert "drift_cap_s" not in reports["S2"]["metrics"]["trim_window"]
+    reports["S5"]["metrics"]["trim_window"]["drift_cap_s"] = "bad"
+    out = TR.capped_reports(reports, ["S2", "S3", "S4", "S5", "S6", "S7", "S9"])
+    assert out["S2"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
+    assert out["S3"]["metrics"]["trim_window"]["drift_cap_s"] == 2.5       # an earlier, tighter cap stays
+    assert out["S5"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
+    assert out["S4"] is None and out["S6"] == reports["S6"] and out["S7"] == "odd" and "S9" not in out
+    assert "drift_cap_s" not in reports["S2"]["metrics"]["trim_window"]    # the input is left alone
+    assert TR.capped_reports(reports, ["S3"])["S2"] is reports["S2"]       # only the kept takes are touched
 
 
 # ---- the master gate and the CLI ----------------------------------------------------------------------------------
@@ -200,9 +226,9 @@ def test_assemble_is_held_until_the_unjudged_take_has_a_pass(tmp_path, monkeypat
     TR.record(proj, MANIFEST, clips, reports, "S2", "PASS", "S2.mp4 0-4s ok", "agent:claude")
     assert CLI._assemble(_Args(proj)) == 0 and len(calls) == 1
     assert set(calls[0]["clip_paths_by_shot"]) == {"S1", "S2"}
-    sent = calls[0]["qc_reports"]                                 # the reviewed take is not stretched past its span
+    sent = calls[0]["qc_reports"]                                 # no kept take is stretched past its judged/reviewed span
     assert sent["S2"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
-    assert "drift_cap_s" not in sent["S1"]["metrics"]["trim_window"]              # a judged take is left as it was
+    assert sent["S1"]["metrics"]["trim_window"]["drift_cap_s"] == 4.0
 
 
 def test_assemble_holds_takes_of_an_audit_that_never_ran_the_gate(tmp_path, monkeypatch, capsys):
@@ -218,6 +244,15 @@ def test_assemble_with_an_unreadable_verdict_file_holds_without_crashing(tmp_pat
     calls = _stub_assembler(monkeypatch)
     assert CLI._assemble(_Args(proj)) == 1 and calls == []
     assert json.loads(capsys.readouterr().out)["shots"]["S2"]["status"] == "INVALID"
+
+
+def test_a_judged_take_is_capped_at_its_judged_span_too(tmp_path, monkeypatch):
+    # judged [0, 4), tracking lost after 4 s: an 8 s voice-over must not stretch the take into the unjudged tail
+    proj, _clips, _reports = _world(tmp_path, reports={"S1": _record(trim=(0.0, 4.0)), "S2": _record(trim=(0.0, 3.0))})
+    calls = _stub_assembler(monkeypatch)
+    assert CLI._assemble(_Args(proj)) == 0
+    sent = calls[0]["qc_reports"]
+    assert [sent[s]["metrics"]["trim_window"]["drift_cap_s"] for s in ("S1", "S2")] == [4.0, 3.0]
 
 
 def test_flag_off_assemble_does_not_look_at_the_take_review(tmp_path, monkeypatch, capsys):
@@ -242,6 +277,26 @@ def test_take_review_cli_check_and_record(tmp_path, monkeypatch, capsys):
     assert CLI.cmd_take_review(_Args(proj, action="check", **base)) == 0
 
 
+@pytest.mark.parametrize("text", ['{"passed_clips": {"S1": "x"', "[]", '{"per_shot_qc": [], "passed_clips": {}}',
+                                  '{"per_shot_qc": {}, "passed_clips": []}'])
+def test_take_review_cli_with_a_broken_audit_report_is_a_controlled_error(tmp_path, capsys, text):
+    proj, _clips, _reports = _world(tmp_path)
+    (proj / "qc_audit_report.json").write_text(text, encoding="utf-8")
+    base = dict(shot="S2", verdict="PASS", evidence="x", reviewer="agent:c", self_review=False)
+    for action in ("check", "record"):
+        assert CLI.cmd_take_review(_Args(proj, action=action, **base)) == 2
+        assert json.loads(capsys.readouterr().out)["error"] == "TAKE_REVIEW_INVALID"
+
+
+def test_take_review_cli_skips_a_clip_path_that_is_not_text(tmp_path, capsys):
+    proj, _clips, _reports = _world(tmp_path)
+    (proj / "qc_audit_report.json").write_text(
+        json.dumps({"per_shot_qc": {}, "passed_clips": {"S1": 3, "S2": None}}), encoding="utf-8")
+    base = dict(shot=None, verdict=None, evidence=None, reviewer=None, self_review=False)
+    assert CLI.cmd_take_review(_Args(proj, action="check", **base)) == 0         # nothing kept, nothing to review
+    assert json.loads(capsys.readouterr().out)["shots"] == {}
+
+
 def test_the_web_merge_fails_closed_with_the_flag_on(tmp_path, monkeypatch):
     APP = pytest.importorskip("muse_studio.app")
     proj, clips, _reports = _world(tmp_path)
@@ -253,5 +308,10 @@ def test_the_web_merge_fails_closed_with_the_flag_on(tmp_path, monkeypatch):
     with pytest.raises(APP.HTTPException) as refused:
         asyncio.run(APP.merge_videos("p"))
     assert refused.value.status_code == 409 and "TAKE_DRIFT_REVIEW_PENDING" in refused.value.detail and calls == []
+    (proj / "shots_manifest.json").unlink()                         # no manifest: the other merge path is gated too
+    with pytest.raises(APP.HTTPException) as refused:
+        asyncio.run(APP.merge_videos("p"))
+    assert refused.value.status_code == 409 and calls == []
     (proj / "story_bible.json").write_text("{}", encoding="utf-8")
+    (proj / "shots_manifest.json").write_text(json.dumps(MANIFEST), encoding="utf-8")
     assert asyncio.run(APP.merge_videos("p"))["success"] is True and len(calls) == 1

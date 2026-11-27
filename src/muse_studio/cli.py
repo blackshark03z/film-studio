@@ -2049,14 +2049,22 @@ def cmd_scene_review(args) -> int:
 
 
 def _kept_takes(pdir: Path, manifest: Dict[str, Any]) -> Tuple[Dict[str, Path], Dict[str, Any]]:
-    """The kept takes and their QC records as ``assemble`` reads them (``take-review`` judges the same set)."""
+    """The kept takes and their QC records as ``assemble`` reads them (``take-review`` judges the same set).
+    ValueError when the audit report cannot be used (truncated, not an object): nothing can be reviewed from it."""
     audit_path = pdir / "qc_audit_report.json"
     if not audit_path.exists():
         return _discover_existing_clip_map(pdir, manifest), {}
-    audit = json.loads(audit_path.read_text(encoding="utf-8"))
-    reports = audit.get("per_shot_qc") or {}
-    clips = {sid: Path(p) for sid, p in (audit.get("passed_clips") or {}).items()
-             if Path(p).exists() and not _clip_integrity_bad(Path(p), reports.get(sid))}
+    try:
+        audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{audit_path} cannot be read ({type(exc).__name__}): run qc-audit again") from exc
+    reports = audit.get("per_shot_qc") if isinstance(audit, dict) else None
+    passed = audit.get("passed_clips") if isinstance(audit, dict) else None
+    if not isinstance(audit, dict) or any(x is not None and not isinstance(x, dict) for x in (reports, passed)):
+        raise ValueError(f"{audit_path} is not a QC audit report: run qc-audit again")
+    reports, passed = reports or {}, passed or {}
+    clips = {sid: Path(p) for sid, p in passed.items()
+             if isinstance(p, str) and Path(p).exists() and not _clip_integrity_bad(Path(p), reports.get(sid))}
     return clips, reports
 
 
@@ -2064,7 +2072,11 @@ def cmd_take_review(args) -> int:
     """take_drift_gate_v1: list the kept takes that need a verdict on their kept span, or record one verdict."""
     pdir = Path(args.project_dir)
     manifest, _bible = _load_manifest_and_bible(pdir)
-    clips, reports = _kept_takes(pdir, manifest)
+    try:
+        clips, reports = _kept_takes(pdir, manifest)
+    except ValueError as exc:
+        print(json.dumps({"success": False, "error": "TAKE_REVIEW_INVALID", "message": str(exc)}, ensure_ascii=False))
+        return 2
     if args.action == "check":
         statuses = _take_review.check(pdir, manifest, clips, reports)
         print(json.dumps({"verdict_file": str(pdir / _take_review.VERDICT_FILE), "shots": statuses},
@@ -2193,7 +2205,7 @@ def _assemble(args) -> int:
                            "Nothing was assembled.",
             }, indent=2, ensure_ascii=False))
             return 1
-        qc_reports = _take_review.capped_reports(qc_reports, statuses)
+        qc_reports = _take_review.capped_reports(qc_reports, clip_map)
 
     shot_ids = [str(s["shot_id"]) for s in manifest.get("shots", [])]
     missing_shots = [sid for sid in shot_ids if sid not in clip_map]

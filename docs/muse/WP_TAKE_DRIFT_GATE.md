@@ -41,8 +41,9 @@ Flag: `world_rules.take_drift_gate_v1` (JSON `true` only, default OFF, flag-off 
 
 `assemble` holds the master (`TAKE_DRIFT_REVIEW_PENDING`, exit 1, nothing assembled, `--allow-missing` does not bypass)
 while a kept take has no real judgement of its kept span and no recorded PASS. A take is held when: it is `unchecked`;
-it has no take-drift record (run `qc-audit` with the flag on); its record comes from another analysis version; or its kept
-span (the trim the master cuts, pins included) is not inside the judged window. A take the gate judged and failed is not
+it has no take-drift record (run `qc-audit` with the flag on); its record comes from another analysis version or has no
+PASS/FAIL status; or its kept span (the trim the master cuts, pins included) is not inside the judged window. An odd
+record (non-numeric window, non-object metrics) holds the take instead of crashing. A take the gate judged and failed is not
 listed: the QC rejects it.
 
 ```
@@ -51,10 +52,14 @@ python -m muse_studio.cli take-review <P> record --shot S1 --verdict PASS --evid
 ```
 
 * Verdicts live in `<P>/TAKE_DRIFT_REVIEW.json`: PASS settles the shot, RETAKE holds it. A verdict is bound to the clip's
-  sha256 and the kept span (STALE when either changes). A corrupt file holds the shots and is never overwritten.
-* A reviewed take is never stretched (voice-over) past its reviewed span: `assemble` caps `drift_cap_s` at `trim_out_s`.
-* The web UI merge (`app.py merge_videos`) reads no QC record, so with the flag on it answers 409 and points to
-  `cli assemble`. The `autoprod` master step is not reachable for real runs (`REFUSED_USE_POOL_RUNNER`) and `--simulate`
+  sha256 and the kept span (STALE when either changes). A corrupt file (unparsable, or a row that is not an object) holds
+  the shots and is never overwritten. A truncated or non-object `qc_audit_report.json` makes `take-review` exit 2
+  (`TAKE_REVIEW_INVALID`).
+* No kept take is stretched (voice-over) past the span that was judged or reviewed: with the flag on `assemble` caps
+  `drift_cap_s` of every kept take at its `trim_out_s` (an earlier, tighter cap stays). A voice-over longer than that
+  span is cut at the cap, never filled with unjudged picture.
+* The web UI merge (`app.py merge_videos`) reads no QC record, so with the flag on it answers 409 (with or without a
+  manifest; the check runs before the merge path is chosen) and points to `cli assemble`. The `autoprod` master step is not reachable for real runs (`REFUSED_USE_POOL_RUNNER`) and `--simulate`
   runs no QC, so no gate was added there.
 
 ## Known limits

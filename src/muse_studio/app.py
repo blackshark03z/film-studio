@@ -503,17 +503,24 @@ async def merge_videos(project_id: str):
     output_merged = OUTPUT_DIR / f"{safe_stem}_final.mp4"
     p_dir = project_mgr.get_project_dir(project_id)
     manifest_p = p_dir / "shots_manifest.json"
+    sb_p = p_dir / "story_bible.json"
+    bible = None
+    if sb_p.exists():
+        try:
+            bible = json.loads(sb_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            if manifest_p.exists():   # as before: the manifest merge needs a readable bible
+                raise
+    if take_review.enabled(bible):
+        # take_drift_gate_v1: no merge path here reads a QC record (no kept span, no take review), with or without a
+        # manifest, so it fails closed
+        raise HTTPException(
+            status_code=409,
+            detail="TAKE_DRIFT_REVIEW_PENDING: take_drift_gate_v1 is on; assemble with `cli assemble`, which "
+                   "applies the QC trim and the take review",
+        )
     if manifest_p.exists():
         manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
-        sb_p = p_dir / "story_bible.json"
-        bible = json.loads(sb_p.read_text(encoding="utf-8")) if sb_p.exists() else None
-        if take_review.enabled(bible):
-            # take_drift_gate_v1: this merge reads no QC record (no kept span, no take review), so it fails closed
-            raise HTTPException(
-                status_code=409,
-                detail="TAKE_DRIFT_REVIEW_PENDING: take_drift_gate_v1 is on; assemble with `cli assemble`, which "
-                       "applies the QC trim and the take review",
-            )
         clip_map = {
             s["id"]: Path(s["output_clip"])
             for s in shots

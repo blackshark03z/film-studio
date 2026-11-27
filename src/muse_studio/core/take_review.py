@@ -18,7 +18,7 @@ import datetime
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 FLAG = "take_drift_gate_v1"
 VERDICT_FILE = "TAKE_DRIFT_REVIEW.json"
@@ -36,35 +36,49 @@ def enabled(bible: Any) -> bool:
     return isinstance(rules, Mapping) and rules.get(FLAG) is True
 
 
+def _map(value: Any) -> Mapping[str, Any]:
+    """``value`` when it is a mapping, else an empty one (an odd record never crashes the gate; it just holds)."""
+    return value if isinstance(value, Mapping) else {}
+
+
+def _num(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
 def kept_span(record: Optional[Mapping[str, Any]]) -> Tuple[float, Optional[float]]:
     """``(start, end)`` of the span the master cuts from the clip, from the record's trim window. ``end`` None = no end
     is recorded (the master then runs to the planned duration or the end of the clip)."""
-    window = ((record or {}).get("metrics") or {}).get("trim_window") or {}
-    start, end = window.get("trim_in_s"), window.get("trim_out_s")
-    start = float(start) if isinstance(start, (int, float)) else 0.0
-    if not isinstance(end, (int, float)):
+    window = _map(_map(_map(record).get("metrics")).get("trim_window"))
+    start, end = _num(window.get("trim_in_s")), _num(window.get("trim_out_s"))
+    start = 0.0 if start is None else start
+    if end is None:
         return start, None
-    if float(end) <= start + MIN_WINDOW_S:
+    if end <= start + MIN_WINDOW_S:
         return 0.0, None
-    return start, float(end)
+    return start, end
 
 
 def hold_reason(record: Optional[Mapping[str, Any]]) -> str:
     """Why this kept take needs a recorded verdict; "" when the take-drift gate really judged its kept span."""
     from studio_face import take_drift
-    drift = ((record or {}).get("metrics") or {}).get("take_drift")
+    drift = _map(_map(record).get("metrics")).get("take_drift")
     if not isinstance(drift, Mapping):
         return "no take-drift record: run qc-audit with the flag on"
     why = str(drift.get("unchecked") or take_drift.unchecked_reason(drift))
     if why:
         return why
+    if drift.get("status") not in ("PASS", "FAIL"):
+        return f"take-drift status {drift.get('status')!r} is not a verdict: run qc-audit again"
     if drift.get("version") != take_drift.ANALYSIS_VERSION:
         return (f"judged by take-drift version {drift.get('version')!r}, current is {take_drift.ANALYSIS_VERSION}: "
                 "run qc-audit again")
     start, end = kept_span(record)
     judged = drift.get("window")
-    if (end is None or not isinstance(judged, (list, tuple)) or len(judged) != 2
-            or float(judged[0]) - SPAN_TOL_S > start or end > float(judged[1]) + SPAN_TOL_S):
+    lo, hi = ((_num(judged[0]), _num(judged[1])) if isinstance(judged, (list, tuple)) and len(judged) == 2
+              else (None, None))
+    if end is None or lo is None or hi is None or lo - SPAN_TOL_S > start or end > hi + SPAN_TOL_S:
         return "the kept span is not the span that was judged"
     return ""
 
@@ -108,7 +122,9 @@ def _read(path: Path) -> Optional[Dict[str, Any]]:
     except (OSError, ValueError):
         return None
     shots = data.get("shots") if isinstance(data, dict) else None
-    return shots if isinstance(shots, dict) else None
+    if not isinstance(shots, dict) or any(not isinstance(row, dict) for row in shots.values()):
+        return None   # a row that is not an object is corrupt: build must not overwrite it
+    return shots
 
 
 def check(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
@@ -143,19 +159,20 @@ def blocking(statuses: Mapping[str, Mapping[str, Any]]) -> List[str]:
     return [sid for sid, row in statuses.items() if row.get("status") != "PASS"]
 
 
-def capped_reports(reports: Optional[Mapping[str, Any]],
-                   statuses: Mapping[str, Mapping[str, Any]]) -> Dict[str, Any]:
-    """The QC records handed to the master: a held take is never stretched (voice-over) past the span its verdict
-    covers, whatever the record's trim window came from (engine or promote-take pin). The input is not changed."""
+def capped_reports(reports: Optional[Mapping[str, Any]], kept: Iterable[str]) -> Dict[str, Any]:
+    """The QC records handed to the master: a kept take is never stretched (voice-over) past the span that was judged
+    or reviewed (its kept span: the gate holds every take whose kept span is not covered), whatever the record's trim
+    window came from (engine or promote-take pin). The input is not changed."""
     out: Dict[str, Any] = dict(reports or {})
-    for sid, row in statuses.items():
-        end, rec = row.get("trim_out_s"), out.get(sid)
+    for sid in kept:
+        rec = out.get(sid)
+        end = kept_span(rec)[1]
         if end is None or not isinstance(rec, Mapping):   # no end recorded: the reviewed span runs to the clip's end
             continue
-        metrics = dict(rec.get("metrics") or {})
-        window = dict(metrics.get("trim_window") or {})
-        old = window.get("drift_cap_s")
-        window["drift_cap_s"] = end if old is None else min(float(old), end)
+        metrics = dict(_map(rec.get("metrics")))
+        window = dict(_map(metrics.get("trim_window")))
+        old = _num(window.get("drift_cap_s"))
+        window["drift_cap_s"] = end if old is None else min(old, end)
         out[sid] = {**rec, "metrics": {**metrics, "trim_window": window}}
     return out
 
