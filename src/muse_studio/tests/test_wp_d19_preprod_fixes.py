@@ -237,10 +237,15 @@ def test_d8_a_patch_is_applied_once_and_a_lead_edit_is_never_overwritten(tmp_pat
          "patch": {"action_summary": patch_text}}]})
     code, rep = rv.review_gate(P)
     assert code == 0 and _load(P, "beats.json")[0]["action_summary"] == patch_text
-    # the lead edits the beat afterwards; a second full review must keep the edit and not call the patch open
+    # the lead edits the beat afterwards (D30: the lens answers are then stale and are asked again, never replayed);
+    # the edit is kept, and once the lens answers again the patch is not applied a second time nor called open
     beats = _load(P, "beats.json")
     beats[0]["action_summary"] = "Andre steps to the ropes, towel in his hands."
     (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    assert rv.review_gate(P)[0] == rv.EXIT_REVIEW_WAITING
+    _write_lens_answers(P, {("continuity", first["chapter_id"]): [
+        {"beat_id": first["beat_id"], "severity": "HARD", "class": "CUSTODY", "finding": "hands unclear",
+         "patch": {"action_summary": patch_text}}]})
     code, rep = rv.review_gate(P)
     assert _load(P, "beats.json")[0]["action_summary"] == "Andre steps to the ropes, towel in his hands."
     row = next(f for f in rep["findings"] if f["class"] == "CUSTODY")
@@ -432,13 +437,15 @@ def test_d8_a_patch_whose_beats_save_failed_is_applied_by_the_next_review(tmp_pa
 
 
 def test_d8_a_lead_edit_is_recompiled_and_stays_protected_from_finish(tmp_path):
-    P, _ = _patched_review(tmp_path, {"action_summary": "Andre waits quietly by the ropes, hands at his sides."})
+    P, answer = _patched_review(tmp_path, {"action_summary": "Andre waits quietly by the ropes, hands at his sides."})
     code, rep = rv.review_gate(P)
     assert code == 0 and rep["checks_version"] == rv.CHECKS_VERSION
     beats = _load(P, "beats.json")
     edit = "Andre steps to the ropes, a towel over his shoulder."
     beats[0]["action_summary"] = edit
     (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    assert rv.review_gate(P)[0] == rv.EXIT_REVIEW_WAITING   # D30: the edited chapter is asked again first
+    answer({"action_summary": "Andre waits quietly by the ropes, hands at his sides."})
     rv.review_gate(P)
     shot = next(s for s in _load(P, "shots_manifest.json")["shots"] if s["beat_id"] == beats[0]["beat_id"])
     assert shot["action_summary"] == edit and _load(P, "beats.json")[0]["action_summary"] == edit

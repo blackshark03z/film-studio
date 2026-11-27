@@ -289,10 +289,16 @@ def test_presence_cut_hidden_flags_tight_singles_next_to_a_shot_that_shows_both(
     assert all("edge" not in shots[b]["blocking"] for b in shots)   # deeper neighbour / tight: no edge staging
     assert _warn_ids(p, "PRESENCE_CUT_HIDDEN") == ["P2", "P4", "P5"]   # within 2 cuts of P1 / P3; P6 is 3 away
     assert _warn_ids(p) == []
-    assert {f["severity"] for f in rv.code_checks(
+    assert _cut_severities(p) == {"HARD"}   # presence_edge_v1 on: a pop-in blocks keyframes
+    off = _porch(tmp_path, edge=None, marks=marks, beats=beats, name="off")
+    assert _cut_severities(off) == {"WARN"}
+
+
+def _cut_severities(p):
+    return {f["severity"] for f in rv.code_checks(
         json.loads((p / "beats.json").read_text(encoding="utf-8")),
         json.loads((p / "story_bible.json").read_text(encoding="utf-8")), _manifest(p))
-        if f["class"] == "PRESENCE_CUT_HIDDEN"} == {"WARN"}
+        if f["class"] == "PRESENCE_CUT_HIDDEN"}
 
 
 def test_presence_cut_hidden_is_silent_without_blocking_and_for_edge_staged_shots(tmp_path):
