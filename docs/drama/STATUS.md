@@ -7,8 +7,15 @@
   reported as open (flags stay OFF, so merge is safe).
 - Paused at their next commit (branches kept, merge after s3): speed-t (NOW-6), scene-boundary (NEXT-9),
   take-verdict (NEXT-10), post-craft (NEXT-13). No new WP until s3 ships (NEXT-12, last-frame verify, NEXT-11 wait).
-- Kept: s3-exec local_74a65fba; wp-mf2 local_1ccb9680 only for the items s3 hits (L0043 speaker split,
-  __mf_bridge shots + prop custody).
+- Kept: s3-exec local_74a65fba only. s3 Phase 1 done (preprod HARD 0 / RED 0, 69 shots, spec
+  projects/farmer25_s3/_review/lane/spec_s3_r6.json, rt -38); Phase 2 stills running (autopilot s3_b1a2).
+- Paused branches, sessions archived (merge after s3; each needs its Codex round + wide tests first):
+  claude/speed-t-5867d5 a3bcc73f (NOW-6, round-7 Highs in speed-t-now6-handover.md);
+  claude/next10-take-verdict-4a77a2 139b439c (Codex r1 fixed, r2 not run);
+  claude/next13-post-craft-afe562 4e147669; claude/next9-scene-boundary-b41be1 b96a0d8f (WIP, Codex r1 cut off);
+  claude/wp-mf2-preprod-defects-2dc54e 2aefc4c4 (WIP, flag mf_pipeline_v2, resume steps in WP_MF2.md).
+- agy packs D/A/B/C (docs/production/AGY_WORKPACKS_20261127.md) handed to the Owner to run in agy; reports land in
+  D:/film-work/_agy/<pack>/REPORT.md, Claude + Codex review before merge.
 
 # 2026-11-27 late night — parallel WPs for every open gap of the craft study (coordinator local_422d2b37)
 - main 4db19d82: source_guard fix (WP-MF) merged; s3 executor restarted in the main checkout = local_74a65fba
