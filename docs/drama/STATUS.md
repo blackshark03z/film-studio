@@ -36,6 +36,19 @@
   off-set (S023-S033); S037/S041/S042 keep the truck (state says "at the frame edge"). rt -40 = c1f99daf
   (tag studio-rt-20261127-40) -> s3-exec uses -40, sets the flag, re-designs + requeues S019/S023/S027/S031.
   Codex loop for still_scope closed (2 rounds: impl review + this fix; no r2 review per scope freeze).
+- 2026-11-27 ~19:30Z Codex finish lanes merged to main (flags OFF; coordinator reran targeted tests on each merge):
+  NEXT-13 4c1d9075 (86 pass), WP-MF2 845b2803 (452 pass), NEXT-10 3b178f90 (178 pass; Codex r2 High "web merge
+  skips the verdict gate" fixed by coordinator in f84d4bb5 + test), NEXT-9 f18ca480 (495 + 86 pass).
+  Codex loops closed at 2 rounds; leftover Mediums OPEN (fix before turning each flag on):
+  - NEXT-13: scene_grade groups by chapter/location/lighting, not scene_id; J/L reads raw-clip ASR only, can lap
+    under HYBRID_VO TTS.
+  - WP-MF2: speaker_turn_merges flags a phrase repeated inside one cue (false HARD); __mf_bridge shot loses the
+    inherited prop sheet in _prop_refs.
+  - NEXT-10: PASS does not cap a HYBRID_VO extension past the judged span; any unrelated reviewer "ok" clears all
+    flags.
+  - NEXT-9: chain_step fill split from its time-jump anchor; auto location overlays split an intercut into rows;
+    authored id with numeric suffix inherits another scene's blocking.
+  Still open: speed-t (NOW-6) in the Codex driver (finish_1128/status.txt).
 
 # 2026-11-27 late night — parallel WPs for every open gap of the craft study (coordinator local_422d2b37)
 - main 4db19d82: source_guard fix (WP-MF) merged; s3 executor restarted in the main checkout = local_74a65fba
