@@ -219,8 +219,8 @@ def test_a_rejected_answer_blocks_a_code_only_run(tmp_path):
 def test_a_clashing_patch_stays_open_until_the_beat_or_a_waiver_closes_it(tmp_path):
     P = _project(tmp_path)
     one, two = "Andre stands at noon.", "Andre sits at night."
-    _answer(P, _row(P, patch={"opening_state": one}),
-            _row(P, "PROP_CUSTODY", {"opening_state": two}, text="the towel moved"))
+    rows = (_row(P, patch={"opening_state": one}), _row(P, "PROP_CUSTODY", {"opening_state": two}, text="the towel moved"))
+    _answer(P, *rows)
     for _ in range(3):
         code, rep = rv.review_gate(P)
         assert code == rv.EXIT_REVIEW_OPEN
@@ -230,6 +230,8 @@ def test_a_clashing_patch_stays_open_until_the_beat_or_a_waiver_closes_it(tmp_pa
     beats = _load(P, "beats.json")
     beats[0]["opening_state"] = two   # the lead edits the beat to what the refused patch asked for
     (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    assert rv.review_gate(P)[0] == rv.EXIT_REVIEW_WAITING   # D30: an edited chapter is asked again, never replayed
+    _answer(P, *rows)
     code, rep = rv.review_gate(P)   # the field now holds the second patch: the first fix is gone from the beat
     assert code == rv.EXIT_REVIEW_OPEN and [f["status"] for f in _lens_rows(rep)] == ["open", "fixed"]
     assert "no longer carries" in _lens_rows(rep)[0]["note"]
@@ -310,7 +312,11 @@ def test_a_patch_an_earlier_review_applied_counts_only_while_the_beat_carries_it
     beats = _load(P, "beats.json")
     beats[0]["opening_state"] = "restaged elsewhere"   # a later restage or edit moved the field away from the fix
     (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
-    for code_only in (True, False, True):
+    for code_only in (True, False, True):   # D30: the edited chapter has no verdict until the lens answers again
+        code, rep = rv.review_gate(P, code_only=code_only)
+        assert code == rv.EXIT_REVIEW_WAITING and rv.keyframes_block(P)
+    _answer(P, _row(P, patch={"opening_state": mine}))
+    for code_only in (False, True):
         code, rep = rv.review_gate(P, code_only=code_only)
         row = _lens_rows(rep)[0]
         assert code == rv.EXIT_REVIEW_OPEN and row["status"] == "open"
@@ -318,6 +324,8 @@ def test_a_patch_an_earlier_review_applied_counts_only_while_the_beat_carries_it
     assert _load(P, "beats.json")[0]["opening_state"] == "restaged elsewhere"
     beats[0]["opening_state"] = mine   # the lead puts it back
     (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    assert rv.review_gate(P)[0] == rv.EXIT_REVIEW_WAITING   # D30: the beat changed again, so it is asked again
+    _answer(P, _row(P, patch={"opening_state": mine}))
     assert rv.review_gate(P)[0] == 0
 
 

@@ -90,6 +90,8 @@ def keyframes_block(project_dir: Path) -> str:
         if not rep.get("keyframes_blocked"):
             return ""
         n = (rep.get("summary") or {}).get("hard_open")
+        if rep.get("lens_pending") and not n:
+            return f"{REPORT_FILE}: lens review pending (beats or bible changed since the lens answers were asked)"
     except (OSError, ValueError, AttributeError) as exc:
         return f"{REPORT_FILE} cannot be read ({type(exc).__name__})"
     return f"{REPORT_FILE} has {'unresolved' if n is None else n} open HARD finding(s)"
@@ -797,6 +799,70 @@ def _chapter_view(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any]
     return "\n".join(lines) + "\n"
 
 
+STALE_DIR = "stale"   # preprod/answers/stale/: lens answers set aside because the beats or the bible moved on
+
+
+def _digest(blob: Any) -> str:
+    return hashlib.sha1(json.dumps(blob, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def _chapter_keys(beats: List[Dict[str, Any]]) -> Dict[str, str]:
+    """D30: a hash per chapter of the beats a lens view and its answers were computed from."""
+    rows: Dict[str, List[Dict[str, Any]]] = {}
+    for b in beats:
+        rows.setdefault(str(b.get("chapter_id")), []).append(b)
+    return {ch: _digest(r) for ch, r in rows.items()}
+
+
+def _bible_key(bible: Dict[str, Any]) -> str:
+    """Only what a chapter view shows (plus the look and set facts the lenses judge against); a keyframe run that
+    rewrites turnaround image paths in the bible must not invalidate every answer."""
+    def pick(rows: Any, keys: Sequence[str]) -> List[Dict[str, Any]]:
+        return [{k: r.get(k) for k in keys} for r in rows or [] if isinstance(r, dict)]
+    return _digest({"characters": pick(bible.get("characters"), ("id", "name", "axis_gaze", "look_verbatim")),
+                    "locations": pick(bible.get("locations"), ("id", "name", "look_verbatim", "set_facts")),
+                    "props_ledger": bible.get("props_ledger") or [], "must_show": bible.get("must_show") or []})
+
+
+def _stale_chapters(state: Any, beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[str]:
+    """Chapters whose beats (or the bible) differ from what the cached view and answers were computed from.
+    A state written before D30 carries no hashes: nothing proves it stale, so it is left alone (re-run
+    `preprod review --prepare` and move its answers aside once to adopt hashes)."""
+    old = state.get("chapter_hashes") if isinstance(state, dict) else None
+    if not isinstance(old, dict):
+        return []
+    now = _chapter_keys(beats)
+    moved = state.get("bible_hash") != _bible_key(bible)
+    return [ch for ch in now if moved or old.get(ch) != now[ch]] + [ch for ch in old if ch not in now]
+
+
+def _set_aside_answers(project_dir: Path, chapters: Sequence[str], tag: str) -> List[str]:
+    adir = P.preprod_dir(project_dir) / "answers"
+    moved: List[str] = []
+    for ch in chapters:
+        for lens in LENSES:
+            src = adir / f"review_{lens}_{ch}.json"
+            if src.is_file():
+                (adir / STALE_DIR).mkdir(parents=True, exist_ok=True)
+                src.replace(adir / STALE_DIR / f"{src.stem}.{tag}.json")
+                moved.append(src.name)
+    return moved
+
+
+def _refresh_state_hashes(project_dir: Path, bible: Dict[str, Any]) -> None:
+    """The gate's own writes (applied patches, auto-fixes, restage) are what its answers asked for: re-key the state
+    to them, so only an edit made outside the gate makes the cached answers stale."""
+    path = review_dir(project_dir) / "review_state.json"
+    try:
+        state = P._read_json(path)
+        if isinstance(state, dict) and isinstance(state.get("chapter_hashes"), dict):
+            state["chapter_hashes"] = _chapter_keys(P._read_json(project_dir / "beats.json"))
+            state["bible_hash"] = _bible_key(bible)
+            P._write_json(path, state)
+    except (OSError, ValueError):
+        pass
+
+
 def review_prepare(project_dir: Path) -> Dict[str, Any]:
     """Write chapter views and lens tasks. Returns the plan (answer files per lens and chapter)."""
     project_dir = Path(project_dir).resolve()
@@ -809,6 +875,12 @@ def review_prepare(project_dir: Path) -> Dict[str, Any]:
     adir = P.preprod_dir(project_dir) / "answers"
     adir.mkdir(parents=True, exist_ok=True)
     rdir.mkdir(parents=True, exist_ok=True)
+    try:   # D30: answers asked about beats or a bible that have since changed are never replayed
+        old_state = P._read_json(rdir / "review_state.json") if (rdir / "review_state.json").is_file() else None
+    except (OSError, ValueError):
+        old_state = None
+    stale = _stale_chapters(old_state, beats, bible)
+    moved = _set_aside_answers(project_dir, stale, _digest(old_state.get("chapter_hashes"))[:8]) if stale else []
     chapters: List[str] = []
     for b in beats:
         if b.get("chapter_id") not in chapters:
@@ -834,9 +906,10 @@ def review_prepare(project_dir: Path) -> Dict[str, Any]:
             plan.append({"lens": lens, "chapter_id": ch, "task": str(task), "answer": str(ans),
                          "exists": ans.is_file()})
     state = {"schema_version": P.SCHEMA_VERSION, "prepared_epoch": time.time(), "chapters": chapters,
-             "lens_tasks": plan, "code_findings": len(found)}
+             "lens_tasks": plan, "code_findings": len(found),
+             "chapter_hashes": _chapter_keys(beats), "bible_hash": _bible_key(bible)}
     P._write_json(rdir / "review_state.json", state)
-    return {"plan": plan, "chapters": chapters, "code_findings": found}
+    return {"plan": plan, "chapters": chapters, "code_findings": found, "stale": stale, "moved": moved}
 
 
 # ------------------------------------------------------------------------------------------------ answers
@@ -1076,12 +1149,29 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             report["waivers_problem"] = problem
     report["checks_version"] = _checks_version(bible)
     carried = _open_lens_findings(project_dir, waivers)
+    state_path = review_dir(project_dir) / "review_state.json"
+    try:   # D30: the views and answers on disk belong to the beats they were computed from
+        stale_now = _stale_chapters(P._read_json(state_path), beats, bible) if state_path.is_file() else []
+    except (OSError, ValueError):
+        stale_now = []
+    try:
+        prior_pending = bool(P._read_json(project_dir / REPORT_FILE).get("lens_pending"))
+    except (OSError, ValueError, AttributeError):
+        prior_pending = False
+    if stale_now:
+        prep = review_prepare(project_dir)   # fresh views and tasks; the stale answers are set aside
+        report["stale_lens"] = {"chapters": prep["stale"], "set_aside": prep["moved"]}
+        report["lens_pending"] = prior_pending = True   # a changed chapter has no lens verdict until it is re-asked
+        chapter_of = {b["beat_id"]: str(b.get("chapter_id")) for b in beats}
+        carried = [f for f in carried if chapter_of.get(f.get("beat_id")) not in set(prep["stale"])]   # no cached verdict
 
     def save(code: int) -> Tuple[int, Dict[str, Any]]:
         phases["review_total"] = round(time.perf_counter() - t_all, 3)
         report["exit_code"] = code
         if prior_block:   # a rerun that stops early (lens answers missing / rejected) does not lift an earlier block
             report.setdefault("keyframes_blocked", True)
+        if prior_pending and code in (EXIT_REVIEW_WAITING, EXIT_REVIEW_REJECTED):
+            report["lens_pending"] = True
         if carried:
             report.setdefault("findings", carried)   # an early stop keeps the open lens findings on record
         P._write_json(project_dir / REPORT_FILE, report)
@@ -1174,6 +1264,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
             man = P._read_json(pm)
             man.setdefault("written", {})["beats.json"] = P._sha256(beats_path)
             P._write_json(pm, man)
+        _refresh_state_hashes(project_dir, bible)
         phases["fix_round"] = round(time.perf_counter() - t, 3)
 
     t = time.perf_counter()
@@ -1210,9 +1301,11 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         "shot_budget": _shot_budget(project_dir, final_manifest),
         "auto_fixes": auto, "restaged": restage_log,
         "levels_final": P._count_levels(ratings) if ratings else {},
-        "keyframes_blocked": bool(opened),
+        "keyframes_blocked": bool(opened) or (code_only and prior_pending),
     })
-    return save(EXIT_REVIEW_OPEN if opened else 0)
+    if code_only and prior_pending:   # a code-only run never answers the lens question the stale chapters left open
+        report["lens_pending"] = True
+    return save(EXIT_REVIEW_OPEN if opened else EXIT_REVIEW_WAITING if code_only and prior_pending else 0)
 
 
 def _shot_budget(project_dir: Path, manifest: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1238,6 +1331,11 @@ def _write_md(path: Path, report: Dict[str, Any]) -> None:
         lines.append(f"- {report['waivers_problem']}")
     if report.get("shot_budget"):
         lines.append(f"- {P.shot_budget_line(report['shot_budget'])}")
+    if report.get("stale_lens"):
+        sl = report["stale_lens"]
+        lines.append(f"- stale lens answers set aside (beats or bible changed since they were asked) for chapters "
+                     f"{', '.join(sl['chapters'])}: {len(sl['set_aside'])} file(s) moved to preprod/answers/{STALE_DIR}; "
+                     "the lens tasks were rewritten, re-run them")
     if report.get("lens_answers"):
         la = report["lens_answers"]
         lines.append(f"- lens answers ok {la['ok']}, missing {len(la['missing'])}, rejected {len(la['rejected'])}")
