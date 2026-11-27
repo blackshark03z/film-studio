@@ -1,3 +1,16 @@
+# 2026-11-28 ~07:20 local (latest) — GAP CLOSE: all 7 WPs coded, merge tree D:/film-work/_wt_coord_s2
+- Plan: docs/production/GAP_CLOSE_PLAN_20261128.md (Owner: close every gap before real production; s3 = bench bed).
+- Merge tree _wt_coord_s2 (detached, not on main yet) = 7e5bfa18 + agy otio-fix-r2 992a2988 + bench r1 95b4ffd7 +
+  bench r2-High fix d13b0ed7 (claude/bench-r2-highs: job-dir timings, ledger QC retry = rework, delivery gate) +
+  G4 c691e2e2/5587ec7d (codex/gap-g4; r1 2 High + 1 Medium fixed by coordinator) + G5 5f11b2c2 + G2 2c528416 +
+  G3 20dfa728 + G1 1180515f + G2 wiring 3d9c1303 (preprod_review rows, director strand keys). No conflicts.
+- Open: G5 Codex r1 = 1 High + 2 Medium (DONE saved before held-wave marking; PENDING follow-up wave reconciled by
+  shot id; custody-unwritable stop still exit 0) -> Opus subagent fixing in the G5 worktree. Codex queue
+  (run_queue1.sh): G6 impl running, then G4 r2, G2 r1, G1 r1, G3 r1; G5 r2 after its fix. Wide test run on s2 in
+  .tmp_t/s2_run1.log (load flakes 0xC0000142 -> rerun failing files alone).
+- Next: fix confirmed Highs (max 2 rounds), ff main to s2, push (PRIVATE check), Codex G7 leftovers, benchmark all
+  flags ON on a farmer sample, fix-back 1 round per WP, Owner go for real production.
+
 # 2026-11-27 ~16:15Z (latest) — SCOPE FREEZE: s3 ships first (Owner decision)
 - Why: since 2026-11-26 no s3 still/video exists; every review spawned new WPs, director rounds and Codex
   loops had no cap, 6 parallel sessions drained the usage window (s3 stopped once on the 5-h limit).
