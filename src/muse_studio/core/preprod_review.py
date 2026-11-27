@@ -768,6 +768,20 @@ Rules:
 """
 
 
+def _must_show_lines(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[str]:
+    """D32: the chapter's own must_show items, each with where it is covered film-wide; items of other chapters are
+    listed apart so the lens does not call them missing from this view."""
+    mine: List[str] = []
+    other: List[str] = []
+    for c in _must_show_cover(beats, bible):
+        (other if c["chapter_id"] not in (None, ch_id) else mine).append(f"{c['what']} [{_cover_note(c)}]")
+    lines = ["must_show (coverage is judged film-wide; report only an item marked NOT covered): " + " | ".join(mine)]
+    if other:
+        lines.append("must_show of other chapters (checked in their own view, never missing from this one): "
+                     + " | ".join(other))
+    return lines
+
+
 def _chapter_view(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Dict[str, Any],
                   code_found: List[Dict[str, Any]]) -> str:
     chars = {c["id"]: c for c in bible.get("characters") or []}
@@ -779,7 +793,7 @@ def _chapter_view(ch_id: str, beats: List[Dict[str, Any]], bible: Dict[str, Any]
              "Characters: " + "; ".join(f"{c['id']} = {c.get('name')}" for c in chars.values()),
              "Locations: " + "; ".join(f"{l['id']} = {l.get('name')}" for l in bible.get("locations") or []),
              "Props: " + "; ".join(f"{p['id']} ({p.get('name')})" for p in bible.get("props_ledger") or []),
-             "must_show: " + " | ".join((m.get("what", "") if isinstance(m, dict) else str(m)) for m in bible.get("must_show") or []), "", "## Beats", ""]
+             *_must_show_lines(ch_id, beats, bible), "", "## Beats", ""]
     for b in beats:
         if b.get("chapter_id") != ch_id:
             continue
@@ -913,11 +927,128 @@ def review_prepare(project_dir: Path) -> Dict[str, Any]:
 
 
 # ------------------------------------------------------------------------------------------------ answers
+def _must_show_cover(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """D32: where each must_show item is covered, counted film-wide (never per chapter view): every beat whose picture
+    text covers at least half of the item's words (the MUST_SHOW_UNSHOWN rule), best first, with the beat's chapter and
+    its source segment ids."""
+    have = [(b, {_stem(t) for t in _tokens(_beat_text(b))}) for b in beats]
+    out: List[Dict[str, Any]] = []
+    for item in bible.get("must_show") or []:
+        what = item.get("what", "") if isinstance(item, dict) else str(item)
+        toks = {_stem(t) for t in _tokens(what)}
+        covers: List[Tuple[str, Any, List[str], float]] = []
+        for b, h in have:
+            r = len(toks & h) / len(toks) if toks else 0.0
+            if r >= 0.5:
+                covers.append((str(b.get("beat_id")), b.get("chapter_id"), [str(s) for s in b.get("segment_ids") or []], r))
+        covers.sort(key=lambda c: -c[3])
+        out.append({"what": what, "toks": toks, "covers": covers,
+                    "chapter_id": item.get("chapter_id") if isinstance(item, dict) else None})
+    return out
+
+
+def _cover_note(c: Dict[str, Any]) -> str:
+    if not c["covers"]:
+        return "NOT covered by any beat"
+    bid, ch, segs, _ = c["covers"][0]
+    return f"covered by {bid} ({ch}, segments {', '.join(segs) or '-'})"
+
+
+def _covered_elsewhere(f: Dict[str, Any], chapter_of: Dict[str, Any], cover: List[Dict[str, Any]]) -> Optional[str]:
+    """D32: a lens finding that a must_show is missing from a beat of chapter X, when the item is covered by a beat of
+    another chapter (or belongs to another chapter): the lens saw one chapter view, the coverage is film-wide. Returns
+    the reason, or None when the finding stands."""
+    if not re.search(r"MUST[\W_]*SHOW", str(f.get("class")).upper()):
+        return None
+    ftoks = {_stem(t) for t in _tokens(str(f.get("finding")))}
+    best, item = 0.0, None
+    for c in cover:
+        r = len(c["toks"] & ftoks) / len(c["toks"]) if c["toks"] else 0.0
+        if r > best:
+            best, item = r, c
+    if item is None or best < 0.5 or not item["covers"]:
+        return None
+    mine = chapter_of.get(f.get("beat_id"))
+    elsewhere = [c for c in item["covers"] if c[1] != mine]
+    if item["chapter_id"] not in (None, mine) or len(elsewhere) == len(item["covers"]):
+        pick = (elsewhere or item["covers"])[0]
+        return f"must_show '{item['what'][:80]}' is {_cover_note({**item, 'covers': [pick]})} film-wide"
+    return None
+
+
+def _hard_on_beat(window: List[Dict[str, Any]], bible: Dict[str, Any], bid: str) -> List[Tuple[str, str]]:
+    return [(f["class"], str(f["finding"])) for f in code_checks(window, bible, None)
+            if f["severity"] == "HARD" and f.get("beat_id") == bid]
+
+
+_PATCH_REJECTED = "patch rejected"
+_FEEDBACK_MARK = "## Gate feedback: patches rejected (answer this file again)"
+
+
+def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any]], idx: Dict[str, int],
+                      work: Dict[str, Dict[str, Any]], bible: Dict[str, Any], applied: set, patching: Sequence[str],
+                      waivers: Optional[Dict[str, str]]) -> List[str]:
+    """D31: run the deterministic beat checks (axis, opening_state cast, location, staging ...) on the beat as the patch
+    would leave it, before the patch is ever applied. A patch that adds a HARD finding the beat did not have is
+    rejected; `work` carries the patches accepted so far, so two patches on one beat are judged together."""
+    out: List[str] = []
+    if lens not in patching:
+        return out
+    for i, f in enumerate(data.get("findings") or []):
+        if not f.get("patch"):
+            continue
+        if waivers is not None and _s1_judge(_lens_row(lens, f), waivers):
+            continue   # a waived finding's patch is never applied
+        if _patch_key(lens, f) in applied:
+            continue   # applied by an earlier review: the gate never writes it again
+        bid = f["beat_id"]
+        j = idx[bid]
+        cur = work.get(bid, beats[j])
+        values = {k: _patch_value(k, v) for k, v in f["patch"].items()}
+        if all(cur.get(k) == v for k, v in values.items()):
+            continue
+        lo = max(0, j - 1)
+        around = [work.get(beats[k]["beat_id"], beats[k]) for k in range(lo, min(len(beats), j + 2))]
+        new = {**cur, **values}
+        after = around[:j - lo] + [new] + around[j - lo + 1:]
+        known = set(_hard_on_beat(around, bible, bid))
+        added = [x for x in _hard_on_beat(after, bible, bid) if x not in known]
+        if added:
+            out.append(f"findings[{i}]: {_PATCH_REJECTED}: it would add HARD {added[0][0]} on {bid} "
+                       f"({added[0][1][:140]}). Give a patch that keeps the bible (axis_gaze, characters_present, "
+                       "location), or patch null")
+        else:
+            work[bid] = new
+    return out
+
+
+def _task_feedback(task: Any, lines: List[str]) -> None:
+    """D31: the rejection goes back to the model as lines at the end of the lens task; a clean answer removes them."""
+    if not task:
+        return
+    path = Path(task)
+    try:
+        text = path.read_text(encoding="utf-8")
+        head = text.split(_FEEDBACK_MARK)[0].rstrip("\n") + "\n"
+        new = head + (f"\n{_FEEDBACK_MARK}\n" + "\n".join(f"- {x}" for x in lines) + "\n" if lines else "")
+        if new != text:
+            path.write_text(new, encoding="utf-8")
+    except OSError:
+        pass
+
+
 def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bible: Dict[str, Any]
                             ) -> Dict[str, Any]:
     state = P._read_json(review_dir(project_dir) / "review_state.json")
     beat_ids = {b["beat_id"]: b.get("chapter_id") for b in beats}
     char_ids = {c["id"] for c in bible.get("characters") or []}
+    cover = _must_show_cover(beats, bible) if bible.get("must_show") else []   # D32
+    idx = {b["beat_id"]: i for i, b in enumerate(beats)}   # D31
+    work: Dict[str, Dict[str, Any]] = {}
+    s1 = s1_enabled(bible)
+    patching = LENSES if s1 else PATCHING_LENSES
+    waivers = _load_waivers(project_dir)[0] if s1 else None
+    applied = _load_applied(project_dir)
     missing: List[str] = []
     rejected: Dict[str, List[str]] = {}
     ok: List[Dict[str, Any]] = []
@@ -959,6 +1090,14 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
                             errs.append(f"{tag}: framing must be one of the listed framings")
                         elif k not in ("characters_present", "framing") and not (isinstance(v, str) and v.strip()):
                             errs.append(f"{tag}: patch {k} must be a non-empty string")
+        if not errs:
+            for f in data.get("findings") or []:   # D32: a must_show met in another chapter is not missing
+                why = _covered_elsewhere(f, beat_ids, cover) if cover else None
+                if why:
+                    f.update({"class": "COVERAGE_ELSEWHERE", "severity": "WARN", "patch": None,
+                              "finding": f"{why} (the lens saw one chapter): {str(f['finding']).strip()[:160]}"})
+            errs.extend(_patch_rejections(data, t["lens"], beats, idx, work, bible, applied, patching, waivers))
+        _task_feedback(t.get("task"), [e for e in errs if _PATCH_REJECTED in e])
         if errs:
             rejected[path.name] = errs[:6]
         else:

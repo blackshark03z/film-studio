@@ -70,6 +70,11 @@ Deterministic checks run first (free); lens agents add what a rule cannot see.
   `preprod/answers/stale/`, rewrites views and tasks, exits 2 and reports `stale_lens`; no cached lens verdict is ever reported for
   changed beats, and `lens_pending` keeps keyframes blocked (and `--code-only` at exit 2) until a full run has fresh answers. The
   gate's own patches re-key the state. A state written before D30 has no hashes: run `--prepare` once and move its answers aside.
+- Patch check and film-wide must_show (D31, D32): before a lens patch is applied the gate runs the beat checks (axis, opening_state
+  cast, location, staging) on the beat as the patch would leave it; a patch that adds a HARD is rejected with the answer file (exit 3,
+  `patch rejected: ...`), nothing is written, and the lines are appended to the lens task under `Gate feedback` for the model to answer
+  again. The chapter view marks each must_show `covered by B0xx (CHxx, segments ...)` or `NOT covered by any beat`, counted film-wide;
+  a must_show finding about an item another chapter already covers becomes WARN `COVERAGE_ELSEWHERE` (no patch). Both unflagged.
 - One fix round: patches applied to `beats.json` (its sha in `preprod/manifest.json` is refreshed, so `finish` still
   treats the file as its own), recompile, re-rate, restage RED. A HARD that is still failing, or a HARD lens finding with
   no applied patch, stays open (exit 6) and is written to `PREPROD_REVIEW.md`. Fix it upstream, then re-run the gate;
