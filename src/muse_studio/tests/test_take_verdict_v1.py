@@ -3,6 +3,8 @@ master. Tmp dirs, byte-blob clips, a stubbed assembler; no models, no network.""
 from __future__ import annotations
 
 import json
+import ast
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -408,3 +410,198 @@ def test_take_verdict_cli_with_a_broken_audit_report_is_a_controlled_error(tmp_p
     for action in ("check", "record"):
         assert CLI.cmd_take_verdict(_Args(proj, action=action, **base)) == 2
         assert json.loads(capsys.readouterr().out)["error"] == "TAKE_VERDICT_INVALID"
+
+
+@pytest.mark.parametrize("source", ["reviewer", "film_qc_engine"])
+def test_stored_failing_evidence_cannot_be_softened_even_when_current_qc_passes(tmp_path, source):
+    proj, clips, reports = _world(tmp_path)
+    _rec(proj, clips, reports)
+    path = TV.verdict_path(proj, "S1")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["evidence"].append({**TV.parse_evidence("0-4|hands|broken hand|fail"), "source": source})
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert _status(proj, clips, reports) == "INVALID"
+
+
+@pytest.mark.parametrize("result", ["fail", "flag"])
+def test_reviewer_defect_cannot_be_recorded_as_pass(tmp_path, result):
+    proj, clips, reports = _world(tmp_path)
+    with pytest.raises(ValueError):
+        _rec(proj, clips, reports, reviewer_evidence=[TV.parse_evidence(f"0-4|hands|bad hands|{result}")])
+    assert not TV.verdict_path(proj, "S1").exists()
+
+
+def test_drift_before_trim_in_does_not_fail_the_kept_span():
+    drift = {"status": "PASS", "spans": [
+        {"code": "BEFORE", "from_s": 0.0, "to_s": 1.0},
+        {"code": "OVERLAP", "from_s": 1.0, "to_s": 3.0}]}
+    got = {x["check"]: x for x in TV.evidence_from_qc(_qc(trim=(2.0, 4.0), take_drift=drift))}
+    assert got["BEFORE"]["result"] == "ok"
+    assert got["OVERLAP"]["result"] == "fail"
+
+
+@pytest.mark.parametrize("edit,status", [
+    ({"version": 2}, "INVALID"), ({"version": True}, "INVALID"),
+    ({"shot_id": "S2"}, "STALE"), ({"take_id": "another.mp4"}, "STALE")])
+def test_verdict_schema_and_take_identity_are_checked(tmp_path, edit, status):
+    proj, clips, reports = _world(tmp_path)
+    _rec(proj, clips, reports)
+    path = TV.verdict_path(proj, "S1")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**data, **edit}), encoding="utf-8")
+    assert _status(proj, clips, reports) == status
+
+
+@pytest.mark.parametrize("ids", [("S/1", "S_1"), ("S:1", "S/1"), ("", "_"), ("S1", "s1")])
+def test_colliding_shot_names_cannot_overwrite_another_shots_verdict(tmp_path, ids):
+    proj, original_clips, _ = _world(tmp_path)
+    manifest = {"shots": [{"shot_id": sid} for sid in ids]}
+    clips = dict(zip(ids, original_clips.values()))
+    reports = {sid: _qc() for sid in ids}
+    for sid in ids:
+        with pytest.raises(ValueError, match="same verdict file"):
+            TV.record(proj, manifest, clips, reports, sid, "PASS", "agent:test")
+    assert all(row["status"] == "INVALID" for row in TV.check(proj, manifest, clips, reports).values())
+    assert not (proj / TV.VERDICT_DIR).exists()
+
+
+@pytest.mark.parametrize("bad", [10 ** 400, None, True, float("nan"), -1.0, "4"])
+def test_invalid_qc_trim_numbers_hold_instead_of_reaching_the_assembler(tmp_path, bad):
+    proj, clips, reports = _world(tmp_path)
+    _rec(proj, clips, reports)
+    reports["S1"]["metrics"]["trim_window"]["trim_out_s"] = bad
+    assert _status(proj, clips, reports) == "INVALID"
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        _rec(proj, clips, reports)
+
+
+def test_replacing_a_verdict_keeps_its_exact_bytes_in_history(tmp_path):
+    proj, clips, reports = _world(tmp_path)
+    _rec(proj, clips, reports, verdict="FAIL")
+    path = TV.verdict_path(proj, "S1")
+    old = path.read_bytes()
+    _rec(proj, clips, reports)
+    assert _status(proj, clips, reports) == "PASS"
+    history = list((path.parent / "history" / path.stem).glob("*.json"))
+    assert len(history) == 1 and history[0].read_bytes() == old
+
+
+@pytest.mark.parametrize("changed", [b"{truncated", b'{"verdict":"concurrent review"}'])
+def test_verdict_changed_after_preflight_is_preserved_and_not_overwritten(tmp_path, monkeypatch, changed):
+    proj, clips, reports = _world(tmp_path)
+    _rec(proj, clips, reports)
+    path = TV.verdict_path(proj, "S1")
+    collect = TV.evidence_from_qc
+
+    def change_during_collection(qc):
+        path.write_bytes(changed)
+        return collect(qc)
+
+    monkeypatch.setattr(TV, "evidence_from_qc", change_during_collection)
+    with pytest.raises(ValueError, match="changed while recording"):
+        _rec(proj, clips, reports)
+    assert path.read_bytes() == changed
+
+
+def test_file_appearing_after_preflight_is_not_overwritten(tmp_path, monkeypatch):
+    proj, clips, reports = _world(tmp_path)
+    path = TV.verdict_path(proj, "S1")
+    collect = TV.evidence_from_qc
+
+    def create_during_collection(qc):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"{concurrent")
+        return collect(qc)
+
+    monkeypatch.setattr(TV, "evidence_from_qc", create_during_collection)
+    with pytest.raises(ValueError, match="cannot record"):
+        _rec(proj, clips, reports)
+    assert path.read_bytes() == b"{concurrent"
+
+
+def test_publish_race_keeps_both_concurrent_and_previous_verdicts(tmp_path, monkeypatch):
+    proj, clips, reports = _world(tmp_path)
+    _rec(proj, clips, reports)
+    path = TV.verdict_path(proj, "S1")
+    old = path.read_bytes()
+    link = TV.os.link
+
+    def create_before_publish(src, dst):
+        if Path(src).suffix == ".tmp":
+            path.write_bytes(b"{concurrent")
+        return link(src, dst)
+
+    monkeypatch.setattr(TV.os, "link", create_before_publish)
+    with pytest.raises(ValueError, match="cannot record"):
+        _rec(proj, clips, reports)
+    assert path.read_bytes() == b"{concurrent"
+    assert old in [p.read_bytes() for p in (path.parent / "history" / path.stem).glob("*.json")]
+    assert not list(path.parent.glob("*.tmp"))
+
+
+def test_failed_publication_restores_the_previous_verdict(tmp_path, monkeypatch):
+    proj, clips, reports = _world(tmp_path)
+    _rec(proj, clips, reports)
+    path = TV.verdict_path(proj, "S1")
+    old = path.read_bytes()
+    link = TV.os.link
+
+    def fail_publication(src, dst):
+        if Path(src).suffix == ".tmp":
+            raise PermissionError("blocked write")
+        return link(src, dst)
+
+    monkeypatch.setattr(TV.os, "link", fail_publication)
+    with pytest.raises(ValueError, match="blocked write"):
+        _rec(proj, clips, reports)
+    assert path.read_bytes() == old
+    assert not list((path.parent / "history" / path.stem).glob("*.json"))
+    assert not list(path.parent.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("bad", ["not an object", {"metrics": None}, {"metrics": {"trim_window": []}}])
+def test_malformed_qc_objects_hold_and_are_not_recorded(tmp_path, bad):
+    proj, clips, reports = _world(tmp_path)
+    _rec(proj, clips, reports)
+    reports["S1"] = bad
+    assert _status(proj, clips, reports) == "INVALID"
+    with pytest.raises(ValueError, match="object"):
+        _rec(proj, clips, reports)
+
+
+@pytest.mark.parametrize("off", [False, None, "true", 1])
+def test_flag_off_stdout_and_assembler_call_are_byte_identical(tmp_path, monkeypatch, capsys, off):
+    proj, _, _ = _world(tmp_path, flag=False)
+    (proj / "story_bible.json").write_text(json.dumps({"world_rules": {TV.FLAG: off}}), encoding="utf-8")
+    calls = _stub_assembler(monkeypatch)
+    monkeypatch.setattr(TV, "check", lambda *a, **k: pytest.fail("the flag is off"))
+    # Compare the same input against the immutable pre-WP assembler, including every kwarg.
+    old_cli = subprocess.run(
+        ["git", "show", "4db19d82:src/muse_studio/cli.py"], check=True, capture_output=True,
+        cwd=Path(__file__).resolve().parents[3]).stdout.decode("utf-8")
+    old_assemble = next(n for n in ast.parse(old_cli).body if isinstance(n, ast.FunctionDef) and n.name == "_assemble")
+    namespace = dict(CLI.__dict__)
+    exec(compile(ast.Module(body=[old_assemble], type_ignores=[]), "pre-WP:cli.py", "exec"), namespace)
+    assert namespace["_assemble"](_Args(proj)) == 0
+    baseline = capsys.readouterr().out.encode("utf-8")
+    assert CLI._assemble(_Args(proj)) == 0
+    assert capsys.readouterr().out.encode("utf-8") == baseline
+    assert calls[0] == calls[1]
+    assert not (proj / TV.VERDICT_DIR).exists()
+
+
+def test_the_web_merge_fails_closed_with_the_verdict_flag_on(tmp_path, monkeypatch):
+    # Codex finish review: the web merge called the assembler with take_verdict_v1 on and no verdicts
+    import asyncio
+    APP = pytest.importorskip("muse_studio.app")
+    proj, clips, _reports = _world(tmp_path)
+    shots = [{"id": s, "order": i, "status": "COMPLETED", "output_clip": str(p)} for i, (s, p) in enumerate(clips.items())]
+    monkeypatch.setattr(APP.project_mgr, "get_project", lambda _id: {"name": "film", "shots": shots})
+    monkeypatch.setattr(APP.project_mgr, "get_project_dir", lambda _id: proj)
+    calls = []
+    monkeypatch.setattr(APP.MasterAssembler, "assemble_project", staticmethod(lambda **kw: calls.append(kw) or {}))
+    with pytest.raises(APP.HTTPException) as refused:
+        asyncio.run(APP.merge_videos("p"))
+    assert refused.value.status_code == 409 and "TAKE_VERDICT_MISSING" in refused.value.detail and calls == []
+    (proj / "story_bible.json").write_text("{}", encoding="utf-8")
+    assert asyncio.run(APP.merge_videos("p"))["success"] is True and len(calls) == 1

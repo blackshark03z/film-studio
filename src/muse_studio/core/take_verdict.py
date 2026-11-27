@@ -24,7 +24,10 @@ import datetime
 import hashlib
 import json
 import math
+import os
 import re
+import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -66,9 +69,38 @@ def verdict_path(project: Path, shot: str) -> Path:
     return Path(project) / VERDICT_DIR / f"{_SAFE.sub('_', str(shot)) or '_'}.json"
 
 
+def _path_collisions(project: Path, manifest: Mapping[str, Any]) -> set[str]:
+    # Windows also aliases case variants; never replace another shot's verdict.
+    names: Dict[str, set[str]] = {}
+    for shot in manifest.get("shots", []):
+        sid = str(shot.get("shot_id"))
+        names.setdefault(verdict_path(project, sid).name.casefold(), set()).add(sid)
+    return {sid for group in names.values() if len(group) > 1 for sid in group}
+
+
 def cut_span(record: Optional[Mapping[str, Any]]) -> Tuple[float, Optional[float]]:
     """``(start, end)`` the master cuts from the clip (the record's trim window); ``end`` None = not recorded."""
-    return _tr.kept_span(record)
+    window = _map(_map(_map(record).get("metrics")).get("trim_window"))
+    start, end = _num(window.get("trim_in_s")), _num(window.get("trim_out_s"))
+    start = 0.0 if start is None else start
+    if end is not None and end <= start + _tr.MIN_WINDOW_S:
+        return 0.0, None
+    return start, end
+
+
+def _cut_problem(record: Optional[Mapping[str, Any]]) -> str:
+    if record is not None and not isinstance(record, Mapping):
+        return "the QC record must be an object"
+    metrics = _map(record).get("metrics", {})
+    window = _map(metrics).get("trim_window", {})
+    if not isinstance(metrics, Mapping) or not isinstance(window, Mapping):
+        return "the QC metrics and trim window must be objects"
+    for key in ("trim_in_s", "trim_out_s"):
+        if key in window:
+            value = _num(window[key])
+            if value is None or value < 0:
+                return f"the QC {key} must be a finite nonnegative number"
+    return ""
 
 
 def _sha(path: Path) -> str:
@@ -126,7 +158,7 @@ def evidence_from_qc(record: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]
             f, t = _num(sp.get("from_s")), _num(sp.get("to_s"))
             if f is None or t is None:
                 continue
-            inside = end is None or f < end - SPAN_TOL_S    # a span the cut already drops is no defect of the kept take
+            inside = t > start + SPAN_TOL_S and (end is None or f < end - SPAN_TOL_S)
             add(f, t, str(sp.get("code") or "take_drift"),
                 {k: sp.get(k) for k in ("planned", "steps", "direction", "drawn", "p50", "kf_p50") if k in sp},
                 "take_drift", "fail" if inside else "ok")
@@ -149,8 +181,11 @@ def measured_result(items: Iterable[Mapping[str, Any]]) -> str:
 def floor_problem(verdict: str, measured: str, own: Iterable[Mapping[str, Any]]) -> str:
     """Why ``verdict`` is milder than what the QC measured ("" when it is not): a failing check can only be FAIL; a
     flagged one needs FLAGGED or a reviewer item (result ok) that clears it."""
-    if measured == "fail" and verdict != "FAIL":
+    own = list(own)
+    if (measured == "fail" or any(x.get("result") == "fail" for x in own)) and verdict != "FAIL":
         return "the QC measured a failing check: the verdict can only be FAIL (retake the shot)"
+    if verdict == "PASS" and any(x.get("result") == "flag" for x in own):
+        return "the reviewer flagged this take: record FLAGGED with a kept span"
     if measured == "flag" and verdict == "PASS" and not any(x.get("result") == "ok" for x in own):
         return ("the QC flagged this take: record FLAGGED with a kept span, or PASS with a reviewer evidence item "
                 "(result ok) that clears each flag")
@@ -192,7 +227,7 @@ def facts_of(clips: Mapping[str, Path], reports: Optional[Mapping[str, Any]], si
         sha: Optional[str] = _sha(Path(clips[sid]))
     except OSError:
         sha = None
-    return {"take_id": Path(clips[sid]).name, "media_sha256": sha,
+    return {"shot_id": sid, "take_id": Path(clips[sid]).name, "media_sha256": sha,
             "cut_span": {"start_s": start, "end_s": end}}
 
 
@@ -210,8 +245,15 @@ def _read(path: Path) -> Optional[Dict[str, Any]]:
 
 def _judge(rec: Mapping[str, Any], facts: Mapping[str, Any], qc: Optional[Mapping[str, Any]]) -> Tuple[str, str]:
     """(status, why) of one stored verdict against the clip and cut span that exist now."""
+    problem = _cut_problem(qc)
+    if problem:
+        return "INVALID", problem
     if facts["media_sha256"] is None:
         return "INVALID", "the kept clip cannot be read"
+    if type(rec.get("version")) is not int or rec["version"] != VERSION:
+        return "INVALID", "unsupported verdict version"
+    if rec.get("shot_id") != facts["shot_id"] or rec.get("take_id") != facts["take_id"]:
+        return "STALE", "the verdict is for another shot or take"
     verdict = rec.get("verdict")
     if verdict not in VERDICTS:
         return "INVALID", f"verdict {verdict!r} is not one of {'/'.join(VERDICTS)}"
@@ -232,9 +274,10 @@ def _judge(rec: Mapping[str, Any], facts: Mapping[str, Any], qc: Optional[Mappin
         return "FAIL", "recorded FAIL: retake the shot"
     # a hand-edited file cannot soften what the current QC record measured
     own = [x for x in evidence if x.get("source") == "reviewer"]
-    problem = floor_problem(verdict, measured_result(evidence_from_qc(qc)), own)
-    if problem:
-        return "INVALID", problem
+    for items in (evidence, evidence_from_qc(qc)):
+        problem = floor_problem(verdict, measured_result(items), own)
+        if problem:
+            return "INVALID", problem
     if verdict == "PASS":
         return "PASS", ""
     kept = _span(rec.get("kept_span"))
@@ -252,6 +295,7 @@ def check(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
           reports: Optional[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
     """{shot: {take_id, status, why, ...}} for every kept take, in manifest order (nothing is written)."""
     out: Dict[str, Dict[str, Any]] = {}
+    collisions = _path_collisions(project, manifest)
     for shot in manifest.get("shots", []):
         sid = str(shot.get("shot_id"))
         if sid not in clips:
@@ -259,7 +303,9 @@ def check(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
         facts = facts_of(clips, reports, sid)
         path = verdict_path(project, sid)
         rec = _read(path)
-        if rec is None:
+        if sid in collisions:
+            status, why = "INVALID", "shot IDs resolve to the same verdict file: use distinct shot IDs"
+        elif rec is None:
             status, why = "INVALID", f"{path.name} cannot be read: fix or delete it"
         elif not rec:
             status, why = "MISSING", "no verdict recorded"
@@ -301,11 +347,43 @@ def capped_reports(reports: Optional[Mapping[str, Any]], kept: Mapping[str, Tupl
 
 
 # ---- recording -----------------------------------------------------------------------------------------------------
-def _write(path: Path, data: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+def _write(path: Path, data: Mapping[str, Any], expected: Optional[bytes]) -> None:
+    """Preserve the previous bytes, then publish without overwriting a concurrent file.
+
+    Moving the old file to history before validation closes the preflight/replace race.
+    Exclusive hard-link publication also protects a new file arriving during the update.
+    """
+    backup = None
+    tmp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as handle:
+            tmp = Path(handle.name)
+            handle.write(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        if expected is not None:
+            history = path.parent / "history" / path.stem
+            history.mkdir(parents=True, exist_ok=True)
+            previous = history / f"{uuid.uuid4().hex}.json"
+            path.rename(previous)
+            backup = previous
+            if backup.read_bytes() != expected:
+                raise ValueError(f"{path} changed while recording; verdict preserved, review again")
+        # link() fails if another writer has created path; replace() would destroy it.
+        os.link(tmp, path)
+    except (OSError, ValueError) as exc:
+        if backup is not None:
+            try:
+                os.link(backup, path)
+            except FileExistsError:
+                pass  # Both the concurrent verdict and the previous bytes survive.
+            except OSError as restore_exc:
+                raise ValueError(f"cannot restore {path}; previous bytes are at {backup}: {restore_exc}") from exc
+            else:
+                backup.unlink()  # Do not leave history hard-linked to the active, editable file.
+        raise ValueError(f"cannot record {path}: {exc}") from exc
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def parse_evidence(text: str) -> Dict[str, Any]:
@@ -339,11 +417,26 @@ def record(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path]
         raise ValueError("reviewer is one token: agent:<name> or human:<id>")
     if shot not in clips or shot not in {str(s.get("shot_id")) for s in manifest.get("shots", [])}:
         raise ValueError(f"{shot!r} is not a kept take of this film")
+    if shot in _path_collisions(project, manifest):
+        raise ValueError("shot IDs resolve to the same verdict file: use distinct shot IDs")
+    problem = _cut_problem((reports or {}).get(shot))
+    if problem:
+        raise ValueError(problem)
     facts = facts_of(clips, reports, shot)
     if facts["media_sha256"] is None:
         raise ValueError(f"the kept clip of {shot} cannot be read")
     path = verdict_path(project, shot)
-    if _read(path) is None:
+    try:
+        expected = path.read_bytes()
+    except FileNotFoundError:
+        expected = None
+    except OSError as exc:
+        raise ValueError(f"{path} cannot be read: fix or delete it") from exc
+    try:
+        old = json.loads(expected) if expected is not None else {}
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError(f"{path} cannot be read: fix or delete it") from exc
+    if not isinstance(old, dict):
         raise ValueError(f"{path} cannot be read: fix or delete it")
     own = [dict(x) for x in reviewer_evidence]
     evidence = evidence_from_qc((reports or {}).get(shot)) + own
@@ -366,5 +459,5 @@ def record(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path]
                            "reviewer": reviewer, "reviewed_at": stamp, "self_review": bool(self_review)}
     if span:
         rec["kept_span"] = span
-    _write(path, rec)
+    _write(path, rec, expected)
     return rec
