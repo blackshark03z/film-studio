@@ -515,6 +515,11 @@ def chain_fill_enabled(bible: Dict[str, Any]) -> bool:
     return ((bible or {}).get("world_rules") or {}).get("chain_fill_v1") is True   # only JSON true
 
 
+def setup_fill_enabled(bible: Dict[str, Any]) -> bool:
+    """setup_fill_v1: a contact action on a person gets an approach shot first. Needs chain_fill_v1; only JSON true."""
+    return chain_fill_enabled(bible) and ((bible or {}).get("world_rules") or {}).get("setup_fill_v1") is True
+
+
 def _ledger(bible: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [p for p in bible.get("props_ledger") or [] if isinstance(p, dict) and p.get("id") and _t(p.get("name"))]
 
@@ -1616,6 +1621,8 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
     _plan_prop_inserts(beats, bible, add)
     if chain_props:   # after the older planners: a result insert never renumbers the id of another fill
         _plan_result_fills(beats, chain_props, cast, cfg, fills, add)
+    if setup_fill_enabled(bible):   # setup_fill_v1; after the older planners, ids follow the content (series)
+        _plan_setup_fills(beats, cast, fills, rejected, add)
     if scene_turn_enabled(bible):   # last: a turn reaction never renumbers the id of another fill
         _plan_turn_reactions(beats, runs, scene_turns(beats), cast, blk_states, fills, add)
     return fills
@@ -1682,6 +1689,73 @@ def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, props=None) -> N
                     characters=[actor] if actor else [], lead_face=False,
                     generability=("AMBER", "drafted chain step; review before stills"),
                     source_excerpt=draft["source_excerpt"], source_beat_id=draft["source_beat_id"])
+
+
+_KICK_VERBS = frozenset({"kick"})
+
+
+def _who(cast, cid: str) -> str:
+    """The name a fill sentence uses: ``cast.name`` unless it is a dangling possessive ("Bryce's" for "Bryce's Student")."""
+    n = cast.name(cid)
+    return _t((cast.by_id.get(cid) or {}).get("name")) or n if n.endswith("'s") else n
+
+
+def _contact_target(text: str, verb: str, present: List[str], cast) -> Optional[Tuple[str, str]]:
+    """(actor id, target id) when ``verb`` is a finite contact verb of one present character acting on another present
+    character in the same clause ("Bryce rips the towel off Andre's shoulder"); None for an object, a noun use ("dust
+    kicking up", "tears on her face", "a gavel strike") or a target who is not in the shot."""
+    for m in re.finditer(rf"\b{verb}(?:s|es)?\b", text, flags=re.I):
+        clause = text[m.end():]
+        end = re.search(r"[.;]", clause)
+        clause = clause[:end.start()] if end else clause
+        head = re.split(r"[.;]", text[:m.start()])[-1]
+        # the actor is named in the same comma clause as the verb ("..., tears on her face" has no subject of its own)
+        who = cast.last_mention(head.rsplit(",", 1)[-1])
+        if not who or who[1] not in present:
+            continue
+        actor = who[1]
+        target = next((cid for _, cid in cast.mentioned(clause) if cid != actor and cid in present), None)
+        if target:
+            return actor, target
+    return None
+
+
+def _plan_setup_fills(beats, cast, fills, rejected, add) -> None:
+    """setup_fill_v1 (needs chain_fill_v1): CHAIN_ACTION_WITHOUT_SETUP has no model to ask, so the approach is written
+    from the beat itself: one shot directly before a contact verb (grab / rip / slap / push / kick ...) with the actor
+    closing the distance to the person it lands on. Nothing here invents story: the two people and the verb are the
+    beat's own; the fill shows only the step before. The text carries the `closes the distance` setup cue, so the check
+    clears."""
+    for start, end in _runs_by_scene(beats):
+        for i in range(start, end):
+            b = beats[i]
+            if _fill_class(b):
+                continue
+            text = _t(b.get("action_summary"))
+            if _SETUP.search(text) or (i > start and _SETUP.search(_t(beats[i - 1].get("action_summary")))):
+                continue
+            if any(f.before_index == i and f.cls == "chain_step" for f in fills):
+                continue   # a chain step already opens this cut
+            present = [str(c) for c in b.get("characters_present") or []]
+            for verb in _shown_actions(text):
+                if verb not in _CONTACT_VERBS:
+                    continue
+                pair = _contact_target(text, verb, present, cast)
+                if not pair:
+                    rejected.append({"class": "chain_step", "anchor_beat_id": b.get("beat_id"),
+                                     "reason": f"'{verb}' has no person on both ends of the contact; no approach written"})
+                    continue
+                actor, target = pair
+                step = ("sets the weight on the back foot" if verb in _KICK_VERBS else "one hand drawing back")
+                joiner = " and " if verb in _KICK_VERBS else ", "
+                add("chain_step", i, b, f"'{verb}' with no approach shown before it; the approach is shown",
+                    series=f"setup_{verb}_",   # id follows the content
+                    framing="Medium Wide Shot",
+                    action=f"{_who(cast, actor)} closes the distance to {_who(cast, target)}{joiner}{step}.",
+                    characters=[actor, target], lead_face=False,
+                    generability=("AMBER", "approach before a contact; framed medium wide so hands stay small"),
+                    source_excerpt=verb, source_beat_id=b.get("beat_id"))
+                break
 
 
 def _plan_result_fills(beats, props, cast, cfg, fills, add) -> None:
