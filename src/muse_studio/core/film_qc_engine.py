@@ -2094,6 +2094,25 @@ class FilmQCEngine:
         limits += [float(p["end"]) - 0.15 for p in pauses if float(p["start"]) >= float(speech_end_s) - 0.05]
         return max(trim_out, round(min(limits), 2))
 
+    @staticmethod
+    def fit_window_before_drift(trim_in: float, trim_out: float, cap_s: float, *, min_keep_s: float, has_dialogue: bool,
+                                speech_start_s: Optional[float], speech_end_s: Optional[float],
+                                cuts: Optional[List[Dict[str, Any]]]) -> Optional[Tuple[float, float]]:
+        """take_drift_gate: the pre-drift window ``[in, cap_s]`` of a take whose window reaches a drifted span, or None
+        when no usable one exists (the window is then left as it is and Gate 3F rejects the take). The trim's head is kept
+        when the rest is long enough, else the window starts at 0; either way it must hold ``min_keep_s`` and the whole
+        line, and a head given back must be known cut-free."""
+        new_out = float(cap_s)
+        new_in = float(trim_in) if new_out - float(trim_in) >= min_keep_s - 1e-6 else 0.0
+        if new_out - new_in < min_keep_s - 1e-6:
+            return None
+        if has_dialogue and (speech_end_s is None or float(speech_end_s) > new_out
+                             or float(speech_start_s or 0.0) < new_in):
+            return None
+        if new_in < float(trim_in) and (cuts is None or any(new_in < float(c["t"]) < new_out for c in cuts)):
+            return None
+        return round(new_in, 2), round(new_out, 2)
+
     # ----------------- 4. TỔNG HỢP & PHÁN QUYẾT QC 5 CỔNG (VERDICT) -----------------
     @staticmethod
     def is_spoken_line(text: Optional[str]) -> bool:
@@ -2507,12 +2526,38 @@ class FilmQCEngine:
                 metrics["hard_cuts_error"] = f"{type(ce).__name__}: {ce}"[:200]
                 warnings.append(f"HARD_CUT_UNCHECKED: {metrics['hard_cuts_error']}")
 
+        # take_drift_gate (per-shot key, absent = OFF): no trim may keep a drifted span. The clip is measured once here;
+        # a window that reaches a span is cut back to the pre-drift part, or left as it is for Gate 3F to reject.
+        drift_samples = drift_kf = drift_cap_s = drift_exc = None
+        if shot_spec.get("take_drift_gate"):
+            try:
+                from studio_face import kf_drift as _kd, take_drift as _td
+                kf_raw = shot_spec.get("first_frame_path")
+                drift_kf = _kd.frame_stats(Path(str(kf_raw))) if kf_raw and Path(str(kf_raw)).is_file() else None
+                drift_samples = _td.analyse_clip(clip_path)
+                spans = _td.drift_spans(shot_spec, drift_samples, drift_kf)
+                drift_cap_s = _td.pre_drift_cap_s(spans)
+                if drift_cap_s is not None and staging_kind != "source_action" and trim_out > spans[0]["from_s"]:
+                    fitted = cls.fit_window_before_drift(
+                        trim_in, trim_out, drift_cap_s, min_keep_s=float(min_duration_s), has_dialogue=has_dialogue,
+                        speech_start_s=speech_start_s, speech_end_s=speech_end_s,
+                        cuts=(metrics.get("hard_cuts") or {}).get("cuts"))
+                    if fitted is not None:
+                        warnings.append(
+                            f"TAKE_DRIFT_TRIMMED: origin=MODEL, drift from {spans[0]['from_s']}s; window "
+                            f"[{trim_in:.2f}, {trim_out:.2f}] cut back to the pre-drift [{fitted[0]:.2f}, {fitted[1]:.2f}].")
+                        trim_in, trim_out = fitted
+            except Exception as te:   # recorded by Gate 3F, never silent
+                drift_exc = te
+
         metrics["trim_window"] = {
             "trim_in_s": round(trim_in, 2),
             "trim_out_s": round(trim_out, 2),
             "defensive_trim_out_s": defensive_trim_out_s,
             "trimmed_duration_s": round(max(0.1, trim_out - trim_in), 2),
         }
+        if drift_cap_s is not None:   # take_drift_gate_v1: a later stage must not stretch the window into the drift
+            metrics["trim_window"]["drift_cap_s"] = round(float(drift_cap_s), 2)
 
         face_gate_raw = face_gate_res   # the un-windowed result: the reaction tail re-judges a longer window from it
         if face_gate_res is not None:
@@ -2556,7 +2601,8 @@ class FilmQCEngine:
                 and "hard_cuts_error" not in metrics):
             out_s = cls.reaction_tail_out_s(
                 trim_out, speech_end_s=speech_end_s, tail_s=float(tail_s), duration=duration,
-                caps=(defensive_trim_out_s, repeat_cap_out_s, metrics.get("face_identity_suggested_trim_out_s")),
+                caps=(defensive_trim_out_s, repeat_cap_out_s, metrics.get("face_identity_suggested_trim_out_s"),
+                      drift_cap_s),
                 cuts=(metrics.get("hard_cuts") or {}).get("cuts") or [],
                 pauses=(metrics.get("dialogue_qc") or {}).get("pauses") or [])
             if out_s > trim_out and (face_gate_raw or {}).get("characters"):
@@ -2585,21 +2631,24 @@ class FilmQCEngine:
         # drifted tail and QC passed it). Not-judged / unreadable is recorded, never a silent PASS.
         if shot_spec.get("take_drift_gate"):
             try:
-                from studio_face import kf_drift as _kd, take_drift as _td
-                kf_raw = shot_spec.get("first_frame_path")
-                kf_stats = _kd.frame_stats(Path(str(kf_raw))) if kf_raw and Path(str(kf_raw)).is_file() else None
-                tres = _td.judge(shot_spec, _td.analyse_clip(clip_path), (float(trim_in), float(trim_out)), kf_stats)
+                if drift_exc is not None:
+                    raise drift_exc
+                from studio_face import take_drift as _td
+                tres = _td.judge(shot_spec, drift_samples, (float(trim_in), float(trim_out)), drift_kf)
                 metrics["take_drift"] = tres
                 for line in _td.defect_text(tres):
                     defects.append(f"DEFECT_{line}")
                 warnings.extend(_td.pipeline_text(tres))
-                if tres["status"] == "NOT_JUDGED":
-                    warnings.append("TAKE_DRIFT_UNCHECKED: clip unreadable or no plan to compare with")
-                elif tres.get("size_not_judged") == _td.LOST_REASON:   # a PASS on light alone must not hide it
-                    warnings.append(f"TAKE_DRIFT_UNCHECKED: size not judged, {_td.LOST_REASON}")
+                # group 15: not judged (unreadable / reference lost under a PASS) is recorded as `unchecked`; the lane
+                # autopilot forces a review on it (FLAGGED TAKE_DRIFT_UNCHECKED), a PASS alone never keeps it
+                unchecked = _td.unchecked_reason(tres)
+                if unchecked:
+                    tres["unchecked"] = unchecked
+                    warnings.append(f"TAKE_DRIFT_UNCHECKED: {unchecked}")
             except Exception as te:   # recorded, never silent
-                metrics["take_drift"] = {"status": "NOT_RUN", "reason": f"{type(te).__name__}: {te}"[:200]}
-                warnings.append(f"TAKE_DRIFT_UNCHECKED: {metrics['take_drift']['reason']}")
+                reason = f"{type(te).__name__}: {te}"[:200]
+                metrics["take_drift"] = {"status": "NOT_RUN", "reason": reason, "unchecked": reason}
+                warnings.append(f"TAKE_DRIFT_UNCHECKED: {reason}")
 
         # Gate 3E: wardrobe drift (torso colour under the tracked face changes inside the kept window). Colour is a coarse
         # signal, so a hit is a REVIEW warning for the agent's eyes (never a defect, never an automatic trim).

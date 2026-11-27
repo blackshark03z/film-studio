@@ -62,7 +62,7 @@ _SECRET_KEY = re.compile(r"token|password|passwd|secret|cookie|credential|api[_-
 SPEC_KEYS = {"film_root", "muse_film", "wave_id", "kind", "account_id", "lease_key", "epoch", "muse_tag", "quality",
              "slots"}
 SLOT_KEYS = {"slot_id", "child_key", "shot_id", "shot_version", "take_index", "input_digest", "request_id",
-             "depends_on", "rebind_of", "prompt_text", "inputs", "aspect_ratio"}
+             "depends_on", "rebind_of", "prompt_text", "inputs", "aspect_ratio", "prompt_suffix"}
 
 
 class SpecError(ValueError):
@@ -394,6 +394,14 @@ def normalize_spec(spec: Any) -> dict[str, Any]:
             entry["aspect_ratio"] = _still_inputs(raw, inputs, i)
         elif "aspect_ratio" in raw:
             raise SpecError("SPEC_INVALID", f"slots[{i}].aspect_ratio is only valid for kind=stills")
+        if "prompt_suffix" in raw:
+            suffix = raw["prompt_suffix"]
+            if kind != "video" or not isinstance(suffix, str) or not suffix.strip() or suffix != suffix.strip() \
+                    or not prompt.endswith(" " + suffix):
+                # the lane sends manifest prompt + suffix: it must be the tail of the frozen prompt (provenance)
+                raise SpecError("SPEC_INVALID", f"slots[{i}].prompt_suffix is the video correction sentence that "
+                                                f"ends prompt_text")
+            entry["prompt_suffix"] = suffix
         out["slots"].append(entry)
     return out
 
@@ -443,7 +451,8 @@ def _frozen_digest(job_key: str, spec: dict[str, Any], frozen: dict[str, dict[st
                        "input_digest": s["input_digest"], "request_id": s["request_id"], "depends_on": s["depends_on"],
                        "rebind_of": s["rebind_of"], "prompt_sha256": frozen[s["slot_id"]]["prompt_sha256"],
                        "inputs": [{"role": f["role"], "sha256": f["sha256"]} for f in frozen[s["slot_id"]]["inputs"]],
-                       **({"aspect_ratio": s["aspect_ratio"]} if "aspect_ratio" in s else {})}
+                       **({"aspect_ratio": s["aspect_ratio"]} if "aspect_ratio" in s else {}),
+                       **({"prompt_suffix": s["prompt_suffix"]} if "prompt_suffix" in s else {})}
                       for s in spec["slots"]]}
     return sha256_text(canonical(body))
 
@@ -459,11 +468,14 @@ def build_batch_request(job: dict[str, Any], spec: dict[str, Any],
 
     A stills slot also carries ``still`` (contract §5, S5): the prompt text, the aspect ratio and the reference images as
     AFP's frozen copies (absolute path + sha256). Muse's job-dir helper copies those references into the job dir and
-    the lane sends exactly that prompt and those bytes. A video request has no ``still`` key (unchanged)."""
+    the lane sends exactly that prompt and those bytes. A video request has no ``still`` key (unchanged); a retried
+    video slot carries ``prompt_suffix``, which the lane appends to the shot's prompt (absent otherwise)."""
     def slot_doc(s: dict[str, Any]) -> dict[str, Any]:
         doc = {"slot_id": s["slot_id"], "child_key": s["child_key"], "shot_id": s["shot_id"],
                "shot_version": s["shot_version"], "take_index": s["take_index"], "input_digest": s["input_digest"],
                "request_id": s["request_id"], "depends_on": s["depends_on"], "rebind_of": s["rebind_of"]}
+        if "prompt_suffix" in s:
+            doc["prompt_suffix"] = s["prompt_suffix"]
         if spec["kind"] == "stills":
             if frozen is None or afp_frozen is None:
                 raise ValueError("a stills batch request needs the frozen inputs")

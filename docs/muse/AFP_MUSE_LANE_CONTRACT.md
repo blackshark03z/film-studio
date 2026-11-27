@@ -211,6 +211,8 @@ existing keyframe sender with the same halt, broker gate, lease guard, PENDING_S
 video; outputs are `BATCHES_V2/<batch>/keyframes/<slot>.png` + `<slot>_receipt.json` + `kf_receipt.json`, and AFP
 intake registers each still as a `.png` take.
 
+**Video `prompt_suffix` (take_drift repair loop).** A `kind: "video"` slot may carry `"prompt_suffix": "<text>"` (non-empty string; refused on a stills slot). The lane sends `video_prompt(compiled_prompt, prompt_suffix)` = the compiled prompt plus the correction, so a re-sent take after a drift is never an unchanged retry. The suffix is part of the frozen input digest; an absent suffix changes nothing (byte-identical to before). It is sent only to a Muse runtime that knows the key: an older runtime tag fails closed at spec (`USAGE corrections apply to stills only`), so build a new runtime tag before a film runs with `take_drift_gate_v1`.
+
 ### Lease token (#9, AFP TL v3 #4)
 
 - **Delivery.** `lease_token` is not in any file. The supervisor passes it to pool_runner once, through the inherited

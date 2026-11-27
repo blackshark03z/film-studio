@@ -1,0 +1,303 @@
+"""Scene-row review at master time (S1 group 14, checklist C10 / C11 of muse-director).
+
+A take can pass every check alone and still jump across a cut: the speaker changes screen side, the background changes,
+somebody who is in the scene is gone from a wide. Only the kept takes laid out in story order show it. Before the master
+is assembled each scene gets
+
+* ``SCENE_REVIEW/<scene>.jpg``: ONE contact sheet (<= 1280 px wide), one tile per kept take in story order (middle frame,
+  shot id, framing, who is in frame and on which side). A scene with more than ``MAX_PER_ROW`` shots wraps into more rows.
+* ``SCENE_REVIEW.json``: the recorded verdict file. The tool writes the facts (shots, the sha256 of each kept clip, the
+  machine pre-check of every adjacent pair: background / eyeline side / presence) and leaves ``verdict`` empty. The
+  reviewer (agent or human) fills ``verdict`` = PASS | RESTAGE | CUT with ``evidence`` and ``reviewer``. A verdict
+  whose clip hashes no longer match the kept takes is STALE (the take changed after the review).
+
+``check`` returns one status per scene: PASS | CUT (settled), RESTAGE (blocks: the fix goes to stage 3 / the shot cards),
+PENDING (no verdict), STALE, INVALID (unknown verdict, no evidence or no reviewer). The master is blocked by anything
+but PASS / CUT, only when ``world_rules.scene_row_review_v1`` is true (default OFF: nothing here runs, the assemble
+path is byte-identical). A pair fact is a hint for the reviewer, never a verdict: the sheet and the clips decide.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+FLAG = "scene_row_review_v1"
+VERDICT_FILE = "SCENE_REVIEW.json"
+SHEET_DIR = "SCENE_REVIEW"
+VERDICTS = ("PASS", "RESTAGE", "CUT")
+SETTLED = ("PASS", "CUT")
+MAX_SHEET_W = 1280
+MAX_PER_ROW = 6
+TILE_ASPECT = 9 / 16
+LABEL_H = 34
+VERSION = 1
+
+
+def enabled(bible: Any) -> bool:
+    """JSON ``true`` only (a string / 1 does not count)."""
+    rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get(FLAG) is True
+
+
+# ---- scenes and pair facts -------------------------------------------------------------------------------------------
+def scene_key(shot: Mapping[str, Any]) -> str:
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    return str(blk.get("scene") or shot.get("scene_id") or shot.get("location") or shot.get("chapter_id") or "SCENE")
+
+
+def scene_rows(manifest: Mapping[str, Any]) -> List[Tuple[str, List[Dict[str, Any]]]]:
+    """[(scene key, shots in story order)]: consecutive shots of one scene key form a row; a scene that comes back later
+    is a new row (``<key>#2``) so a return is reviewed as its own run of cuts."""
+    shots = [s for s in (manifest.get("shots") or []) if isinstance(s, dict) and s.get("shot_id")]
+    shots.sort(key=lambda s: (s.get("order") if isinstance(s.get("order"), (int, float)) else 1e9))
+    rows: List[Tuple[str, List[Dict[str, Any]]]] = []
+    seen: Dict[str, int] = {}
+    prev = None
+    for s in shots:
+        key = scene_key(s)
+        if key != prev:
+            seen[key] = seen.get(key, 0) + 1
+            rows.append((key if seen[key] == 1 else f"{key}#{seen[key]}", []))
+            prev = key
+        rows[-1][1].append(s)
+    return rows
+
+
+def _marks(shot: Mapping[str, Any]) -> Dict[str, str]:
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    marks = blk.get("marks") if isinstance(blk.get("marks"), Mapping) else {}
+    return {str(c): str(m.get("side")) for c, m in marks.items() if isinstance(m, Mapping) and m.get("side")}
+
+
+def _in_frame(shot: Mapping[str, Any]) -> List[str]:
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    cast = blk.get("in_frame")
+    return [str(c) for c in (cast if isinstance(cast, list) else shot.get("characters_present") or [])]
+
+
+def _background(shot: Mapping[str, Any]) -> str:
+    blk = shot.get("blocking") if isinstance(shot.get("blocking"), Mapping) else {}
+    return str(blk.get("plate") or shot.get("location") or "")
+
+
+def pair_facts(a: Mapping[str, Any], b: Mapping[str, Any]) -> Dict[str, Any]:
+    """The machine pre-check of one cut (C10). Each fact is ``same`` | ``differs`` | ``unknown`` (never a verdict)."""
+    bg_a, bg_b = _background(a), _background(b)
+    background = "unknown" if not (bg_a and bg_b) else ("same" if bg_a == bg_b else "differs")
+    ma, mb = _marks(a), _marks(b)
+    shared = sorted(set(ma) & set(mb) & (set(_in_frame(a)) & set(_in_frame(b))))
+    moved = {c: f"{ma[c]}->{mb[c]}" for c in shared if ma[c] != mb[c]}
+    eyeline = "unknown" if not shared else ("differs" if moved else "same")
+    presence = sorted(set(_in_frame(a)) ^ set(_in_frame(b)))
+    return {"from": str(a["shot_id"]), "to": str(b["shot_id"]), "background": background, "eyeline": eyeline,
+            **({"side_changes": moved} if moved else {}), "cast_changes": presence}
+
+
+# ---- the kept takes ----------------------------------------------------------------------------------------------------
+def _sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _hashes(ids: Iterable[str], clips: Mapping[str, Path]) -> Tuple[Dict[str, str], List[str]]:
+    """({shot: sha256}, [shots whose clip is missing or cannot be read]): a locked / vanished file is reported, never raised."""
+    shas: Dict[str, str] = {}
+    bad: List[str] = []
+    for sid in ids:
+        if sid not in clips:
+            bad.append(sid)
+            continue
+        try:
+            shas[sid] = _sha(Path(clips[sid]))
+        except OSError:
+            bad.append(sid)
+    return shas, bad
+
+
+def cut_shot_ids(manifest: Mapping[str, Any], statuses: Mapping[str, Mapping[str, str]]) -> List[str]:
+    """The shots of every scene row recorded CUT: the verdict means the scene is not in the master."""
+    return [str(s["shot_id"]) for key, shots in scene_rows(manifest) if statuses.get(key, {}).get("status") == "CUT"
+            for s in shots]
+
+
+def kept_clips(project: Path) -> Dict[str, Path]:
+    """Shot id -> the kept take: ``qc_audit_report.json`` ``passed_clips`` that exist on disk ({} without an audit)."""
+    try:
+        audit = json.loads((Path(project) / "qc_audit_report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    passed = audit.get("passed_clips") if isinstance(audit, dict) else None
+    out: Dict[str, Path] = {}
+    for sid, p in (passed.items() if isinstance(passed, dict) else []):
+        if Path(p).is_file():
+            out[str(sid)] = Path(p)
+    return out
+
+
+def _mid_frame(clip: Path):
+    import cv2   # lazy: the module's data part needs neither OpenCV nor PIL
+    from PIL import Image
+    cap = cv2.VideoCapture(str(clip))
+    try:
+        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if n > 1:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, n // 2)
+        ok, frame = cap.read()
+    finally:
+        cap.release()
+    if not ok or frame is None:
+        return None
+    return Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+
+def _tile_label(shot: Mapping[str, Any]) -> str:
+    marks = _marks(shot)
+    who = ",".join(f"{c.split('_')[-1][:6]}:{s[:1].upper()}" for c, s in marks.items() if c in _in_frame(shot))
+    return f"{shot['shot_id']} {str(shot.get('framing') or '')[:10]} {who}".strip()
+
+
+def build_sheet(shots: Sequence[Mapping[str, Any]], clips: Mapping[str, Path], out: Path,
+                max_w: int = MAX_SHEET_W) -> Optional[Path]:
+    """One contact sheet of a scene (width <= ``max_w``): a tile per kept take, ``MAX_PER_ROW`` per row. A shot with
+    no readable kept clip gets a grey tile saying so. None when no shot has a clip at all."""
+    from PIL import Image, ImageDraw
+    if not any(str(s["shot_id"]) in clips for s in shots):
+        return None
+    cols = max(1, min(len(shots), MAX_PER_ROW))
+    tw = max_w // cols
+    th = int(tw * TILE_ASPECT)
+    rows = (len(shots) + cols - 1) // cols
+    sheet = Image.new("RGB", (tw * cols, rows * (th + LABEL_H)), (18, 22, 30))
+    draw = ImageDraw.Draw(sheet)
+    for i, shot in enumerate(shots):
+        x, y = (i % cols) * tw, (i // cols) * (th + LABEL_H)
+        sid = str(shot["shot_id"])
+        frame = _mid_frame(clips[sid]) if sid in clips else None
+        if frame is not None:
+            sheet.paste(frame.resize((tw, th)), (x, y))
+        else:
+            draw.rectangle([x, y, x + tw - 1, y + th - 1], fill=(60, 60, 60))
+            draw.text((x + 8, y + th // 2), "no kept clip" if sid not in clips else "unreadable clip", fill=(235, 235, 235))
+        draw.text((x + 6, y + th + 6), _tile_label(shot), fill=(235, 240, 245))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out, quality=88)
+    return out
+
+
+# ---- the verdict file --------------------------------------------------------------------------------------------------
+def _read(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write(path: Path, data: Mapping[str, Any]) -> None:
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def build(project: Path, manifest: Mapping[str, Any], sheets: bool = True,
+          clips: Optional[Mapping[str, Path]] = None) -> Dict[str, Any]:
+    """(Re)build the facts of every scene row. A recorded verdict is kept as long as the kept clips are the ones it
+    reviewed; when a clip changed the verdict is cleared to ``stale_verdict`` (the old one is kept for the record).
+    Returns the file content. Sheets are drawn for every row (``sheets=False`` for facts only). ``clips`` = the kept
+    takes (default: the audit's ``passed_clips``)."""
+    project = Path(project)
+    path = project / VERDICT_FILE
+    old = _read(path).get("scenes") or {}
+    clips = kept_clips(project) if clips is None else clips
+    scenes: Dict[str, Any] = {}
+    for key, shots in scene_rows(manifest):
+        ids = [str(s["shot_id"]) for s in shots]
+        shas, bad = _hashes(ids, clips)
+        rec: Dict[str, Any] = {"shots": ids, "clip_sha256": shas, "missing_clips": bad,
+                               "pairs": [pair_facts(a, b) for a, b in zip(shots, shots[1:])]}
+        if sheets:
+            sheet = build_sheet(shots, {i: clips[i] for i in shas}, project / SHEET_DIR / f"{_safe(key)}.jpg")
+            rec["sheet"] = str(Path(SHEET_DIR) / f"{_safe(key)}.jpg") if sheet else ""
+        prev = old.get(key) if isinstance(old.get(key), dict) else {}
+        if prev.get("verdict"):
+            keep = {k: prev.get(k) for k in ("verdict", "evidence", "reviewer", "reviewed_at", "self_review")}
+            if prev.get("clip_sha256") == shas and prev.get("shots") == ids:
+                rec.update(keep)
+            else:
+                rec["stale_verdict"] = keep
+        scenes[key] = rec
+    data = {"version": VERSION, "scenes": scenes}
+    project.mkdir(parents=True, exist_ok=True)
+    _write(path, data)
+    return data
+
+
+def record(project: Path, manifest: Mapping[str, Any], scene: str, verdict: str, evidence: str, reviewer: str,
+           self_review: bool = False, clips: Optional[Mapping[str, Path]] = None) -> Dict[str, Any]:
+    """Write one scene's verdict into ``SCENE_REVIEW.json`` (facts rebuilt first, so the verdict is bound to the clips
+    that exist NOW). ValueError for an unknown scene / verdict, empty evidence, or a reviewer that is not one token."""
+    verdict = str(verdict or "").upper()
+    if verdict not in VERDICTS:
+        raise ValueError(f"verdict must be one of {'/'.join(VERDICTS)}, got {verdict!r}")
+    if not str(evidence or "").strip():
+        raise ValueError("evidence is required (sheet file + cell, or clip + timecode)")
+    if not str(reviewer or "").strip() or len(str(reviewer).split()) != 1:
+        raise ValueError("reviewer is one token: agent:<name> or human:<id>")
+    data = build(project, manifest, sheets=False, clips=clips)
+    rec = data["scenes"].get(scene)
+    if rec is None:
+        raise ValueError(f"unknown scene {scene!r}; scenes: {', '.join(data['scenes'])}")
+    rec.pop("stale_verdict", None)
+    rec.update(verdict=verdict, evidence=str(evidence).strip(), reviewer=str(reviewer).strip(),
+               reviewed_at=_now(), self_review=bool(self_review))
+    _write(Path(project) / VERDICT_FILE, data)
+    return rec
+
+
+def _now() -> str:
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _safe(key: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in key)[:80] or "scene"
+
+
+def check(project: Path, manifest: Mapping[str, Any],
+          clips: Optional[Mapping[str, Path]] = None) -> Dict[str, Dict[str, str]]:
+    """{scene: {"status", "why"}} against the CURRENT manifest rows and kept clips (nothing is written)."""
+    project = Path(project)
+    recorded = _read(project / VERDICT_FILE).get("scenes") or {}
+    clips = kept_clips(project) if clips is None else clips
+    out: Dict[str, Dict[str, str]] = {}
+    for key, shots in scene_rows(manifest):
+        ids = [str(s["shot_id"]) for s in shots]
+        shas, bad = _hashes(ids, clips)
+        unreadable = [i for i in bad if i in clips]
+        rec = recorded.get(key) if isinstance(recorded.get(key), dict) else None
+        if rec is None or not rec.get("verdict"):
+            why = "stale verdict (a kept clip changed)" if rec and rec.get("stale_verdict") else "no verdict recorded"
+            out[key] = {"status": "STALE" if rec and rec.get("stale_verdict") else "PENDING", "why": why}
+            continue
+        verdict = str(rec.get("verdict")).upper()
+        if verdict not in VERDICTS:
+            out[key] = {"status": "INVALID", "why": f"verdict {rec.get('verdict')!r} is not one of {'/'.join(VERDICTS)}"}
+        elif not str(rec.get("evidence") or "").strip() or not str(rec.get("reviewer") or "").strip():
+            out[key] = {"status": "INVALID", "why": "a verdict needs evidence (file + cell or timecode) and a reviewer"}
+        elif unreadable:
+            out[key] = {"status": "INVALID", "why": "a kept clip cannot be read: " + ", ".join(unreadable)}
+        elif rec.get("shots") != ids or rec.get("clip_sha256") != shas:
+            out[key] = {"status": "STALE", "why": "the shots or a kept clip changed after the review"}
+        else:
+            out[key] = {"status": verdict, "why": str(rec.get("evidence"))[:120]}
+    return out
+
+
+def blocking(statuses: Mapping[str, Mapping[str, str]]) -> Dict[str, Dict[str, str]]:
+    """The scenes that hold the master: anything but a settled PASS / CUT."""
+    return {k: dict(v) for k, v in statuses.items() if v.get("status") not in SETTLED}

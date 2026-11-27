@@ -274,6 +274,8 @@ def validate_lane_request(req: Mapping[str, Any], *, film_project: Path, job_dir
                 raise LaneRefusal("REQUEST_INVALID", f"slots[{i}].{key} must be an integer")
         if not _SLOT_ID_RE.match(slot["slot_id"]):
             raise LaneRefusal("REQUEST_INVALID", f"slots[{i}].slot_id is not a safe file stem")
+        if "prompt_suffix" in slot and (kind != "video" or not _nonempty_str(slot["prompt_suffix"])):
+            raise LaneRefusal("REQUEST_INVALID", f"slots[{i}].prompt_suffix is a non-empty string on video slots only")
         rebind = slot.get("rebind_of")
         if rebind is not None and not (isinstance(rebind, dict) and _nonempty_str(rebind.get("batch_id"))
                                        and _nonempty_str(rebind.get("request_id"))):

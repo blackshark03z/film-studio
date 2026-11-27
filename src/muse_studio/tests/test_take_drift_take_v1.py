@@ -259,6 +259,7 @@ def test_engine_flag_on_records_an_unreadable_clip_never_a_silent_pass(clip, mon
     monkeypatch.setattr(TD, "analyse_clip", lambda *a, **k: None)
     res = FilmQCEngine.evaluate_generated_clip(clip, _spec(take_drift_gate=TD.ANALYSIS_VERSION), min_duration_s=2.0)
     assert res["metrics"]["take_drift"]["status"] == "NOT_JUDGED"
+    assert res["metrics"]["take_drift"]["unchecked"] == TD.UNREADABLE_REASON   # group 15: the autopilot reads this
     assert any(w.startswith("TAKE_DRIFT_UNCHECKED") for w in res["warnings"])
 
     def boom(*a, **k):
@@ -267,4 +268,129 @@ def test_engine_flag_on_records_an_unreadable_clip_never_a_silent_pass(clip, mon
     monkeypatch.setattr(TD, "analyse_clip", boom)
     res = FilmQCEngine.evaluate_generated_clip(clip, _spec(take_drift_gate=TD.ANALYSIS_VERSION), min_duration_s=2.0)
     assert res["metrics"]["take_drift"]["status"] == "NOT_RUN"
+    assert "boom" in res["metrics"]["take_drift"]["unchecked"]
     assert any(w.startswith("TAKE_DRIFT_UNCHECKED") for w in res["warnings"])
+
+
+def test_unchecked_reason_covers_every_way_a_take_is_not_judged():
+    assert TD.unchecked_reason({"status": "NOT_JUDGED"}) == TD.UNREADABLE_REASON
+    assert TD.unchecked_reason({"status": "NOT_RUN", "reason": "RuntimeError: x"}) == "RuntimeError: x"
+    assert TD.LOST_REASON in TD.unchecked_reason({"status": "PASS", "size_not_judged": TD.LOST_REASON})
+    assert TD.FEW_SAMPLES_REASON in TD.unchecked_reason({"status": "PASS", "size_not_judged": TD.FEW_SAMPLES_REASON})
+    # a verdict is not unchecked: a FAIL (even with the size lost), a plain PASS and the legitimate skips
+    assert TD.unchecked_reason({"status": "FAIL", "size_not_judged": TD.LOST_REASON}) == ""
+    assert TD.unchecked_reason({"status": "PASS"}) == ""
+    assert TD.unchecked_reason({"status": "PASS", "size_not_judged": "camera move planned"}) == ""
+
+
+def test_engine_flag_on_a_lost_reference_under_a_pass_is_recorded_unchecked(clip, monkeypatch):
+    samples = _samples([1.0] * 20, broken=[1])
+    monkeypatch.setattr(TD, "analyse_clip", lambda *a, **k: samples)
+    res = FilmQCEngine.evaluate_generated_clip(
+        clip, _spec(take_drift_gate=TD.ANALYSIS_VERSION), min_duration_s=2.0)
+    td = res["metrics"]["take_drift"]          # nothing else was judgeable here: NOT_JUDGED, still recorded as unchecked
+    assert td["status"] != "FAIL" and td["unchecked"]
+    assert any(w.startswith("TAKE_DRIFT_UNCHECKED") for w in res["warnings"])
+
+
+# ---- spans: where a drift starts, and the trim that has to stop before it ------------------------------------------------
+def _late_zoom():
+    """On plan for 4 s, then the S510 zoom-out."""
+    return _samples([1.0] * 8 + _s510_scales()[1:13])
+
+
+def test_a_span_starts_at_the_onset_not_where_it_crosses_the_bar():
+    samples = _samples(_s510_scales())
+    [span] = TD.drift_spans(ECU, samples, {"p50": 51.0})
+    assert span["code"] == "TAKE_SIZE_DRIFT" and span["direction"] == "wider"
+    assert span["from_s"] < span["trip_s"] and span["to_s"] == 9.5
+    onset = next(s for s in samples if s["t"] == span["from_s"])
+    assert abs(TD.steps_off_plan(TD.planned_rung(ECU), onset["scale"])) >= TD.ONSET_STEPS
+    assert TD.pre_drift_cap_s([span]) == span["from_s"] - TD.STEP_S
+    assert TD.pre_drift_cap_s([]) is None
+
+
+def test_short_blips_mild_moves_lost_samples_and_planned_moves_mark_no_span():
+    assert TD.drift_spans(ECU, _samples([1.0] + [0.62] * 10), None) == []            # about one rung: the bar is two
+    assert TD.drift_spans(ECU, _samples([1.0] * 5 + [0.25] * 2 + [1.0] * 5), None) == []     # two samples only
+    assert TD.drift_spans(ECU, _samples(_s510_scales(), broken=range(1, 20)), None) == []
+    moving = {**ECU, "camera_motion": "dolly out", "allow_camera_motion": True}
+    assert TD.drift_spans(moving, _samples(_s510_scales()), None) == []
+    assert TD.drift_spans(ECU, None, None) == []
+
+
+def test_a_light_span_reaches_back_to_where_the_shift_began():
+    samples = _samples([1.0] * 12, p50=51.0, dark=0.5)
+    for k, s in enumerate(samples):
+        if k >= 4:
+            s.update(p50=80.0)                       # shifted from the keyframe, not yet daylit
+        if k >= 6:
+            s.update(p50=160.0, dark=0.02)           # daylit under a night plan
+    [span] = TD.drift_spans(ECU, samples, {"p50": 51.0})
+    assert (span["code"], span["from_s"], span["trip_s"]) == ("TAKE_LIGHT_DRIFT", 2.0, 3.0)
+
+
+def test_a_window_reaching_a_span_fails_even_when_its_median_does_not_trip():
+    samples = _late_zoom()
+    start = TD.drift_spans(ECU, samples, None)[0]["from_s"]
+    assert TD.judge(ECU, samples, (0.0, start), None)["status"] == "PASS"            # half-open: the onset is outside
+    r = TD.judge(ECU, samples, (0.0, start + 0.5), None)
+    assert r["status"] == "FAIL" and r["items"]["size"]["span_only"] and r["items"]["size"]["span_from_s"] == start
+    line = TD.defect_text(r)[0]
+    assert line.startswith("TAKE_SIZE_DRIFT: origin=MODEL;") and f"drifted from {start}s" in line
+
+
+@pytest.mark.parametrize("window, cap, kw, expected", [
+    ((0.0, 7.0), 4.0, {}, (0.0, 4.0)),
+    ((1.0, 7.0), 4.0, {}, (1.0, 4.0)),                       # the head stays trimmed when the rest is long enough
+    ((3.0, 9.0), 4.0, {}, (0.0, 4.0)),                       # otherwise the head is given back
+    ((3.0, 9.0), 4.0, {"cuts": None}, None),                 # ... only when it is known cut-free
+    ((3.0, 9.0), 4.0, {"cuts": [{"t": 1.0}]}, None),
+    ((0.0, 7.0), 2.0, {}, None),                             # shorter than the minimum
+    ((0.0, 7.0), 4.0, {"has_dialogue": True, "speech_start_s": 0.5, "speech_end_s": 5.0}, None),
+    ((0.0, 7.0), 4.0, {"has_dialogue": True}, None),         # speech unknown
+    ((1.0, 7.0), 4.0, {"has_dialogue": True, "speech_start_s": 0.5, "speech_end_s": 3.0}, None),
+    ((0.0, 7.0), 4.0, {"has_dialogue": True, "speech_start_s": 0.5, "speech_end_s": 3.5}, (0.0, 4.0)),
+])
+def test_the_pre_drift_window_holds_the_minimum_and_the_whole_line(window, cap, kw, expected):
+    args = {"min_keep_s": 2.5, "has_dialogue": False, "speech_start_s": None, "speech_end_s": None, "cuts": [], **kw}
+    assert FilmQCEngine.fit_window_before_drift(*window, cap, **args) == expected
+
+
+def _silent(**extra):
+    return {"id": "S1", "dialogue": "", "audio_mode": "SILENT_ACTION", "framing": "Extreme Close-up", "duration_s": 8.0,
+            "take_drift_gate": TD.ANALYSIS_VERSION, **extra}
+
+
+def test_engine_trims_back_to_the_pre_drift_part_when_it_is_long_enough(clip, monkeypatch):
+    samples = _samples([1.0] * 10 + [0.25] * 6)
+    monkeypatch.setattr(TD, "analyse_clip", lambda *a, **k: samples)
+    start = TD.drift_spans(_silent(), samples, None)[0]["from_s"]
+    res = FilmQCEngine.evaluate_generated_clip(clip, _silent(), min_duration_s=2.0)
+    assert res["metrics"]["trim_window"]["trim_out_s"] <= start - TD.STEP_S
+    assert any(w.startswith("TAKE_DRIFT_TRIMMED: origin=MODEL") for w in res["warnings"])
+    assert not any("TAKE_SIZE_DRIFT" in d for d in res["defects"])
+    assert res["metrics"]["take_drift"]["status"] == "PASS"
+
+
+@pytest.mark.parametrize("scales, extra", [
+    (None, {}),                                                      # S510: nothing usable before the drift
+    ([1.0] * 10 + [0.25] * 6, {"staging": {"kind": "source_action"}}),    # a source action is never trimmed
+])
+def test_engine_rejects_when_no_usable_pre_drift_window_exists(clip, monkeypatch, scales, extra):
+    monkeypatch.setattr(TD, "analyse_clip", lambda *a, **k: _samples(scales or _s510_scales()))
+    res = FilmQCEngine.evaluate_generated_clip(clip, _silent(**extra), min_duration_s=2.0)
+    assert res["verdict"] == "REJECT"
+    assert any(d.startswith("DEFECT_TAKE_SIZE_DRIFT: origin=MODEL;") for d in res["defects"])
+    assert not any(w.startswith("TAKE_DRIFT_TRIMMED") for w in res["warnings"])
+
+
+def test_engine_records_the_drift_cap_so_a_later_stage_cannot_stretch_into_the_drift(clip, monkeypatch):
+    samples = _samples([1.0] * 10 + [0.25] * 6)
+    monkeypatch.setattr(TD, "analyse_clip", lambda *a, **k: samples)
+    start = TD.drift_spans(_silent(), samples, None)[0]["from_s"]
+    res = FilmQCEngine.evaluate_generated_clip(clip, _silent(), min_duration_s=2.0)
+    cap = res["metrics"]["trim_window"]["drift_cap_s"]
+    assert cap == round(start - TD.STEP_S, 2) and res["metrics"]["trim_window"]["trim_out_s"] <= cap
+    off = {k: v for k, v in _silent().items() if k != "take_drift_gate"}      # flag off: no gate, no cap recorded
+    assert "drift_cap_s" not in FilmQCEngine.evaluate_generated_clip(clip, off, min_duration_s=2.0)["metrics"]["trim_window"]

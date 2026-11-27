@@ -52,6 +52,8 @@ try:
     from .core.delivery_packager import DeliveryPackager
     from .core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
     from .core import send_halt
+    from .core import scene_row_review as _scene_review
+    from .core import take_review as _take_review
     from .core import stage_timings
     from .core.headless_muse_client import (
         GenerationFailedException,
@@ -80,6 +82,8 @@ except ImportError:
     from core.delivery_packager import DeliveryPackager
     from core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
     from core import send_halt
+    from core import scene_row_review as _scene_review
+    from core import take_review as _take_review
     from core import stage_timings
     from core.headless_muse_client import (
         GenerationFailedException,
@@ -2059,6 +2063,75 @@ def cmd_assemble(args) -> int:
         return code
 
 
+def cmd_scene_review(args) -> int:
+    """S1 group 14: build the per-scene contact sheets + facts, check the recorded verdicts, record one verdict."""
+    pdir = Path(args.project_dir)
+    manifest, _bible = _load_manifest_and_bible(pdir)
+    if args.action == "build":
+        data = _scene_review.build(pdir, manifest)
+        print(json.dumps({"verdict_file": str(pdir / _scene_review.VERDICT_FILE),
+                          "scenes": {k: {"shots": len(v["shots"]), "sheet": v.get("sheet", ""),
+                                         "missing_clips": v["missing_clips"]} for k, v in data["scenes"].items()}},
+                         indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "check":
+        statuses = _scene_review.check(pdir, manifest)
+        print(json.dumps(statuses, indent=2, ensure_ascii=False))
+        return 1 if _scene_review.blocking(statuses) else 0
+    try:
+        rec = _scene_review.record(pdir, manifest, args.scene or "", args.verdict or "", args.evidence or "",
+                                   args.reviewer or "", self_review=bool(args.self_review))
+    except ValueError as exc:
+        print(json.dumps({"success": False, "error": "SCENE_REVIEW_INVALID", "message": str(exc)}, ensure_ascii=False))
+        return 2
+    print(json.dumps({"success": True, "scene": args.scene, "verdict": rec["verdict"]}, ensure_ascii=False))
+    return 0
+
+
+def _kept_takes(pdir: Path, manifest: Dict[str, Any]) -> Tuple[Dict[str, Path], Dict[str, Any]]:
+    """The kept takes and their QC records as ``assemble`` reads them (``take-review`` judges the same set).
+    ValueError when the audit report cannot be used (truncated, not an object): nothing can be reviewed from it."""
+    audit_path = pdir / "qc_audit_report.json"
+    if not audit_path.exists():
+        return _discover_existing_clip_map(pdir, manifest), {}
+    try:
+        audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{audit_path} cannot be read ({type(exc).__name__}): run qc-audit again") from exc
+    reports = audit.get("per_shot_qc") if isinstance(audit, dict) else None
+    passed = audit.get("passed_clips") if isinstance(audit, dict) else None
+    if not isinstance(audit, dict) or any(x is not None and not isinstance(x, dict) for x in (reports, passed)):
+        raise ValueError(f"{audit_path} is not a QC audit report: run qc-audit again")
+    reports, passed = reports or {}, passed or {}
+    clips = {sid: Path(p) for sid, p in passed.items()
+             if isinstance(p, str) and Path(p).exists() and not _clip_integrity_bad(Path(p), reports.get(sid))}
+    return clips, reports
+
+
+def cmd_take_review(args) -> int:
+    """take_drift_gate_v1: list the kept takes that need a verdict on their kept span, or record one verdict."""
+    pdir = Path(args.project_dir)
+    manifest, _bible = _load_manifest_and_bible(pdir)
+    try:
+        clips, reports = _kept_takes(pdir, manifest)
+    except ValueError as exc:
+        print(json.dumps({"success": False, "error": "TAKE_REVIEW_INVALID", "message": str(exc)}, ensure_ascii=False))
+        return 2
+    if args.action == "check":
+        statuses = _take_review.check(pdir, manifest, clips, reports)
+        print(json.dumps({"verdict_file": str(pdir / _take_review.VERDICT_FILE), "shots": statuses},
+                         indent=2, ensure_ascii=False))
+        return 1 if _take_review.blocking(statuses) else 0
+    try:
+        rec = _take_review.record(pdir, manifest, clips, reports, args.shot or "", args.verdict or "",
+                                  args.evidence or "", args.reviewer or "", self_review=bool(args.self_review))
+    except ValueError as exc:
+        print(json.dumps({"success": False, "error": "TAKE_REVIEW_INVALID", "message": str(exc)}, ensure_ascii=False))
+        return 2
+    print(json.dumps({"success": True, "shot": args.shot, "verdict": rec["verdict"]}, ensure_ascii=False))
+    return 0
+
+
 def _assemble(args) -> int:
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
@@ -2125,6 +2198,55 @@ def _assemble(args) -> int:
     else:
         clip_map = _discover_existing_clip_map(pdir, manifest)
 
+    cut_ids: Set[str] = set()
+    if _scene_review.enabled(bible):
+        # S1 group 14 (flag scene_row_review_v1): each scene row is reviewed as one row BEFORE the master (C10 / C11).
+        statuses = _scene_review.check(pdir, manifest, clip_map)
+        held = _scene_review.blocking(statuses)
+        if held:
+            _scene_review.build(pdir, manifest, clips=clip_map)   # sheets + facts for the reviewer; verdicts are kept
+            print(json.dumps({
+                "success": False,
+                "error": "SCENE_REVIEW_PENDING",
+                "scenes": held,
+                "verdict_file": str(pdir / _scene_review.VERDICT_FILE),
+                "message": f"{len(held)} scene row(s) have no settled review ({', '.join(held)}). Look at "
+                           f"{pdir / _scene_review.SHEET_DIR}/<scene>.jpg, then record PASS / RESTAGE / CUT with "
+                           "`scene-review record`; RESTAGE is fixed at stage 3, not by assembling. Nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
+        cut_ids = set(_scene_review.cut_shot_ids(manifest, statuses))   # a scene recorded CUT is not in the master
+        if cut_ids:
+            print(f"[!] scene review: CUT scene shots left out of the master: {', '.join(sorted(cut_ids))}", file=sys.stderr)
+            manifest = {**manifest, "shots": [x for x in manifest.get("shots", []) if str(x.get("shot_id")) not in cut_ids]}
+            clip_map = {k: v for k, v in clip_map.items() if k not in cut_ids}
+            if not manifest["shots"]:
+                print(json.dumps({"success": False, "error": "SCENE_REVIEW_ALL_CUT",
+                                  "message": "every scene row is recorded CUT: nothing is left to assemble."}, indent=2))
+                return 1
+
+    if _take_review.enabled(bible):
+        # take_drift_gate_v1: a kept take the gate did not really judge needs a verdict on its kept span first.
+        statuses = _take_review.check(pdir, manifest, clip_map, qc_reports)
+        held = _take_review.blocking(statuses)
+        if held:
+            try:
+                _take_review.build(pdir, manifest, clip_map, qc_reports)
+            except ValueError as exc:   # the unreadable verdict file is already reported as INVALID per shot
+                print(f"[!] take review: {exc}", file=sys.stderr)
+            print(json.dumps({
+                "success": False,
+                "error": "TAKE_DRIFT_REVIEW_PENDING",
+                "shots": {sid: statuses[sid] for sid in held},
+                "verdict_file": str(pdir / _take_review.VERDICT_FILE),
+                "message": f"{len(held)} kept take(s) were not judged by the take-drift gate and have no PASS review "
+                           f"({', '.join(held)}). Watch the kept span of each clip, then record PASS / RETAKE with "
+                           "`take-review <project> record`; run `qc-audit` first when a shot says so. "
+                           "Nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
+        qc_reports = _take_review.capped_reports(qc_reports, clip_map)
+
     shot_ids = [str(s["shot_id"]) for s in manifest.get("shots", [])]
     missing_shots = [sid for sid in shot_ids if sid not in clip_map]
     allow_missing = bool(getattr(args, "allow_missing", False))
@@ -2165,6 +2287,8 @@ def _assemble(args) -> int:
     if isinstance(res, dict):
         res["total_shots"] = len(shot_ids)
         res["missing_shots"] = missing_shots
+        if cut_ids:
+            res["scene_review_cut_shots"] = sorted(cut_ids)
     sync_project_to_web_ui(pdir)
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0
@@ -2574,6 +2698,26 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Assemble even if some manifest shots have no usable clip (default: fail and list them)")
     p_asm.set_defaults(func=cmd_assemble)
 
+    p_sr = sub.add_parser("scene-review", help="Per-scene contact sheets + recorded verdicts (S1 group 14, master gate)")
+    p_sr.add_argument("project_dir")
+    p_sr.add_argument("action", choices=["build", "check", "record"])
+    p_sr.add_argument("--scene", default=None, help="record: the scene key from SCENE_REVIEW.json")
+    p_sr.add_argument("--verdict", default=None, help="record: PASS | RESTAGE | CUT")
+    p_sr.add_argument("--evidence", default=None, help="record: sheet file + cell, or clip + timecode")
+    p_sr.add_argument("--reviewer", default=None, help="record: agent:<name> | human:<id> (one token)")
+    p_sr.add_argument("--self-review", action="store_true", help="record: the reviewer made the material (self_review=yes)")
+    p_sr.set_defaults(func=cmd_scene_review)
+
+    p_tr = sub.add_parser("take-review", help="Verdicts on kept takes the take-drift gate could not judge (master gate)")
+    p_tr.add_argument("project_dir")
+    p_tr.add_argument("action", choices=["check", "record"])
+    p_tr.add_argument("--shot", default=None, help="record: the shot id")
+    p_tr.add_argument("--verdict", default=None, help="record: PASS | RETAKE")
+    p_tr.add_argument("--evidence", default=None, help="record: clip + timecode of what is seen in the kept span")
+    p_tr.add_argument("--reviewer", default=None, help="record: agent:<name> | human:<id> (one token)")
+    p_tr.add_argument("--self-review", action="store_true", help="record: the reviewer made the material (self_review=yes)")
+    p_tr.set_defaults(func=cmd_take_review)
+
     p_del = sub.add_parser("deliver")
     p_del.add_argument("project_dir")
     p_del.add_argument("--master", default=None, help="Đường dẫn file Master MP4 nguồn")
@@ -2604,7 +2748,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="spec: this wave is one of several takes of the same shot version made in one round on "
                            "different accounts (each its own --take-index); without it a second send of a shot version "
                            "is refused while the first is unresolved")
-    p_ld.add_argument("--corrections", help="spec (stills): JSON object {id: sentence} appended to that id's prompt")
+    p_ld.add_argument("--corrections", help="spec: JSON object {id: sentence} appended to that id's prompt (a retry's correction)")
     p_ld.add_argument("--out", help="spec: write the prepare spec JSON here")
     p_ld.add_argument("--allow-staging", action="store_true",
                       help="plan: plan scene keyframes despite HARD kf_staging findings (recorded in the result)")

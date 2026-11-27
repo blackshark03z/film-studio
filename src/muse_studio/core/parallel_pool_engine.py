@@ -45,6 +45,7 @@ try:
         SessionInvalidException,
         read_dispatch_receipt,
     )
+    from .job_dir import video_prompt
     from .keyframe_composer import KeyframeComposer
     from .muse_rpc import SESSION_ID_RE
     from .lane_leases import LaneContext, LeaseRegistry, heartbeat_interval_s
@@ -73,6 +74,7 @@ except ImportError:
         SessionInvalidException,
         read_dispatch_receipt,
     )
+    from core.job_dir import video_prompt
     from core.keyframe_composer import KeyframeComposer
     from core.muse_rpc import SESSION_ID_RE
     from core.lane_leases import LaneContext, LeaseRegistry, heartbeat_interval_s
@@ -1808,7 +1810,7 @@ class ParallelPoolEngine:
             shot = resolve_eval_shot(shots_by_id[s["shot_id"]], film)
             ff = shot.get("first_frame_path")
             items.append(ShotItem(
-                shot_id=s["shot_id"], prompt=shot["compiled_prompt"],
+                shot_id=s["shot_id"], prompt=video_prompt(shot["compiled_prompt"], s.get("prompt_suffix")),
                 first_frame_path=Path(ff) if ff else Path(""),
                 duration_s=float(shot.get("duration_s", 10.0)), dialogue=shot.get("dialogue") or "",
                 speaker=shot.get("speaker") or "", audio_mode=shot.get("audio_mode") or "NATIVE_DIALOGUE",

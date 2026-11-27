@@ -279,3 +279,36 @@ def _world_spec(w):
                        "take_index": 1, "input_digest": render_fingerprint(shots[i - 1], False),
                        "prompt_text": f"prompt {i}", "inputs": [{"role": "first_frame", "path": str(ff)}]}
                       for i in (1, 2)]}
+
+
+def test_a_retried_video_slot_carries_its_correction_into_the_request_and_the_frozen_prompt(tmp_path):
+    plain, fixed = _plain_spec(tmp_path), _plain_spec(tmp_path)
+    fixed["slots"][0].update(prompt_text="p No zoom.", prompt_suffix="No zoom.")
+    store = LJ.JobStore(tmp_path / "jobs.sqlite3")
+    res = LJ.prepare_job(fixed, store=store)
+    assert res["ok"], res
+    job_dir = next((tmp_path / "muse" / FILM_ID / "jobs").iterdir())
+    request = json.loads((job_dir / "batch_request.json").read_text(encoding="utf-8"))
+    assert request["slots"][0]["prompt_suffix"] == "No zoom."
+    frozen = tmp_path / "afp" / FILM_ID / "takes" / "jobs" / job_dir.name
+    assert (frozen / "shot_01" / "prompt.txt").read_text(encoding="utf-8") == "p No zoom."
+    # the same key without the correction is another request, never silently the same one
+    assert LJ.prepare_job(plain, store=store)["code"] == "JOB_DIGEST_CONFLICT"
+
+
+def test_a_slot_without_a_correction_has_no_prompt_suffix_key(tmp_path):
+    assert LJ.prepare_job(_plain_spec(tmp_path), store=LJ.JobStore(tmp_path / "jobs.sqlite3"))["ok"]
+    job_dir = next((tmp_path / "muse" / FILM_ID / "jobs").iterdir())
+    request = json.loads((job_dir / "batch_request.json").read_text(encoding="utf-8"))
+    assert "prompt_suffix" not in request["slots"][0]
+
+
+@pytest.mark.parametrize("update", [
+    {"prompt_suffix": ""}, {"prompt_suffix": " No zoom."}, {"prompt_suffix": 3},
+    {"prompt_suffix": "No zoom."},    # prompt_text does not end with it: the sent and the frozen prompt would differ
+])
+def test_a_bad_prompt_suffix_is_refused(tmp_path, update):
+    spec = _plain_spec(tmp_path)
+    spec["slots"][0].update(update)
+    res = LJ.prepare_job(spec, store=LJ.JobStore(tmp_path / "jobs.sqlite3"))
+    assert not res["ok"] and res["code"] == "SPEC_INVALID" and "prompt_suffix" in res["reason"]

@@ -684,6 +684,23 @@ def test_kf_only_attention_is_done_and_queues_a_corrected_resend_before_the_vide
     assert out["waves"]["k1_r1"]["resend_of"] == "k1" and out["waves"]["k1_r1"]["resend_round"] == 1
 
 
+def test_a_corrections_file_is_cut_to_the_ids_of_the_spec_that_is_run(tmp_path):
+    """A pruned wave or an outage resend of some shots: ``spec`` refuses a correction for an unlisted id."""
+    runner = LR.LaneRunner.__new__(LR.LaneRunner)
+    src = tmp_path / "take_corrections_v1.json"
+    src.write_text(json.dumps({"s1": "No zoom.", "s2": "Keep the light."}), encoding="utf-8")
+    args = ["--take-index", "3", "--corrections", str(src)]
+    out = tmp_path / "v1-p.corrections.json"
+    assert runner._spec_args_for_ids(args, ["s1", "s2", "s3"], out) == args and not out.exists()
+    cut = runner._spec_args_for_ids(args, ["s2", "s3"], out)
+    assert cut[cut.index("--corrections") + 1] == str(out) and cut[cut.index("--take-index") + 1] == "3"
+    assert json.loads(out.read_text(encoding="utf-8")) == {"s2": "Keep the light."}
+    assert "--corrections" not in runner._spec_args_for_ids(args, ["s3"], tmp_path / "none.json")
+    assert runner._spec_args_for_ids(["--take-index", "3"], ["s1"], out) == ["--take-index", "3"]
+    src.write_text("{nope", encoding="utf-8")
+    assert runner._spec_args_for_ids(args, ["s1"], out) == args    # unreadable: spec refuses it, never dropped
+
+
 def test_second_failure_is_unresolved_and_the_video_still_runs(tmp_path):
     fake = Fake()
     fake.intake_override = lambda w, n: kf_attention(w) if w.startswith("k1") else None
@@ -999,6 +1016,25 @@ def test_full_wave_outage_enters_outage_then_a_one_shot_canary_resumes_full_wave
     assert statuses(plan, "lane_outage") == ["ENTER", "EXIT"] and statuses(plan, "lane_canary") == ["SENT", "OK"]
     assert statuses(plan, "lane_outage_resend") == ["QUEUED"]
     assert out["outage"] == {"active": False, "canary_inflight": "", "canary_fails": 0}
+
+
+def test_an_outage_resend_keeps_the_take_corrections(tmp_path):
+    corr = tmp_path / "take_corrections_v1.json"
+    corr.write_text(json.dumps({"s1": "No zoom.", "s2": "Keep the light."}), encoding="utf-8")
+    fake = OutageFake(tmp_path, lambda w, s: OUTAGE if w == "v1" else "")
+    first = vwave("v1")
+    first["spec_args"] = [*first["spec_args"], "--corrections", str(corr)]
+    out = run(make_plan(tmp_path, [first], accounts=("A",)), fake)
+    assert states_of(out) == {"v1": "FAILED", "v1_o1_c1": "DONE", "v1_o1": "DONE"}
+
+    def sent(wave_id: str) -> Any:
+        (argv,) = spec_argv(fake, wave_id)
+        if "--corrections" not in argv:
+            return None
+        return json.loads(Path(argv[argv.index("--corrections") + 1]).read_text(encoding="utf-8"))
+
+    assert sent("v1_o1_c1") == {"s1": "No zoom."}                       # the canary: only its shot
+    assert sent("v1_o1") == {"s2": "Keep the light."}                   # the rest keeps its own
 
 
 def test_canaries_that_keep_failing_give_up_the_video_but_not_the_stills(tmp_path):

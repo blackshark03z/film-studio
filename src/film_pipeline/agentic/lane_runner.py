@@ -1340,7 +1340,9 @@ class LaneRunner:
             rc, out = self._step("spec", self._cmd(
                 "muse_studio.cli", "lane-design", p["muse_film"], "spec", "--kind", w.kind, "--ids", ",".join(ids),
                 "--film-root", p["film_root"], "--wave-id", w.wave_id, "--account-id", acct, "--lease-key", lease_key,
-                "--epoch", str(p["epoch"]), "--muse-tag", p["muse_tag"], *w.spec_args, "--out", str(spec_path)),
+                "--epoch", str(p["epoch"]), "--muse-tag", p["muse_tag"],
+                *self._spec_args_for_ids(w.spec_args, ids, self.logs / f"{stem}{sfx}.corrections.json"),
+                "--out", str(spec_path)),
                 stem + sfx, w, acct)
             so = _json(out)
             return rc, so, so.get("broker_children") or [], (f"SPEC_FAILED {so.get('code') or rc}: "
@@ -1553,6 +1555,36 @@ class LaneRunner:
         return out + ["--take-index", str(take_index)] + (["--corrections", corrections] if corrections else [])
 
     @staticmethod
+    def _corrections_of(spec_args: Sequence[str]) -> str:
+        """The ``--corrections`` file of a wave's spec args ("" without one)."""
+        args = list(spec_args)
+        for i, a in enumerate(args):
+            if a == "--corrections" and i + 1 < len(args):
+                return args[i + 1]
+            if a.startswith("--corrections="):
+                return a.split("=", 1)[1]
+        return ""
+
+    def _spec_args_for_ids(self, spec_args: Sequence[str], ids: Sequence[str], out_path: Path) -> List[str]:
+        """``spec_args`` for a spec over ``ids``. A ``--corrections`` file naming other ids too (a pruned wave, a
+        resend of some of its shots) is cut to ``ids``: ``spec`` refuses a correction for an unlisted id. An unreadable
+        file is passed on as it is, so ``spec`` refuses it (a correction is never dropped silently)."""
+        args = list(spec_args)
+        path = self._corrections_of(args)
+        if not path:
+            return args
+        try:
+            rows = json.loads(Path(path).read_text(encoding="utf-8"))
+            kept = {k: v for k, v in rows.items() if k in set(ids)}
+            if len(kept) == len(rows):
+                return args
+            if kept:
+                out_path.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except (OSError, ValueError, TypeError, AttributeError):
+            return args
+        return self._spec_args_for_resend(args, self._take_index_of(args), str(out_path) if kept else "")
+
+    @staticmethod
     def _take_index_of(spec_args: Sequence[str]) -> int:
         args = list(spec_args)
         for i, a in enumerate(args):
@@ -1689,7 +1721,7 @@ class LaneRunner:
                      ) -> Tuple[Optional[Tuple[int, List[str]]], Dict[str, Any], Optional[Wave]]:
         """Classify a finished video wave. Returns (verdict (n videos produced, outage-failed ids) or None when there is
         nothing to classify, extra wave detail, resend wave for the outage-failed shots or None). The resend uses the
-        next take index (the broker refuses a reused take) and no corrections."""
+        next take index (the broker refuses a reused take) and the corrections the wave already had."""
         kids = intake.get("children")
         kids = [c for c in kids if isinstance(c, Mapping)] if isinstance(kids, list) else []
         if w.kind != "video" or not kids:
@@ -1732,7 +1764,8 @@ class LaneRunner:
                 tag = f"-{n}"
                 new_id = root[:40 - len(suffix) - len(tag)] + tag + suffix
         new = Wave(new_id, "video", list(outage),
-                   self._spec_args_for_resend(w.spec_args, self._free_take_index(w, outage)),
+                   self._spec_args_for_resend(w.spec_args, self._free_take_index(w, outage),
+                                              self._corrections_of(w.spec_args)),   # an outage keeps the correction
                    list(w.after), w.accounts, None, resend_of=root, resend_round=w.resend_round + 1,
                    backoff_s=self.plan["outage_resend_backoff_s"] * (w.resend_round + 1))
         new.detail.update(resend_of=root, resend_round=new.resend_round)

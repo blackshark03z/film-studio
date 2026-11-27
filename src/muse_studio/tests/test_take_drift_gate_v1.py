@@ -12,6 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
 
 from film_pipeline.agentic import kf_check as KC  # noqa: E402
+from film_pipeline.agentic import lane_autopilot as LA  # noqa: E402
 from muse_studio.core import blocking as B  # noqa: E402
 from muse_studio.core import director_pass as DP  # noqa: E402
 from studio_face import kf_drift as KD  # noqa: E402
@@ -321,3 +322,217 @@ def test_the_flag_is_take_drift_gate_v1_and_the_summary_carries_the_origins():
     assert KD.FLAG == "take_drift_gate_v1"
     assert KD.enabled({"world_rules": {"take_drift_gate_v1": True}}) and not KD.enabled({"world_rules": {"kf_drift_gate_v1": True}})
     assert KD.summary([])["origins"] == {"KF_SIZE_DRIFT": "MODEL", "KF_LIGHT_DRIFT": "MODEL"}
+
+
+# ---- size: a mark blocked in the foreground of a wide (farmer25_s2: S601 tripped wrongly, S519 rightly) -------------
+def _blocked(sid: str, framing: str = "Wide Establishing Shot", depth: str = "front") -> dict:
+    return _shot(sid, framing, blocking={"marks": {"CHAR_ANDRE": {"side": "right", "depth": depth}}})
+
+
+def _named(hr: float, who: str = "CHAR_ANDRE") -> dict:
+    return {**_face(hr), "id": who}
+
+
+def test_a_character_blocked_in_the_foreground_of_a_wide_gets_half_a_rung_more():
+    s601 = KD.size_item(_blocked("S601"), [_named(0.17)])          # 2.33 rungs: the wide the plan asked for
+    assert s601["status"] == "PASS" and s601["front_wide_steps"] == KD.KF_FRONT_WIDE_DRIFT_STEPS == 2.5
+    s519 = KD.size_item(_blocked("S519", "Wide Shot"), [_named(0.236)])   # 3.17 rungs: drawn as a medium, delivered so
+    assert s519["status"] == "FAIL" and s519["reasons"] == ["KF_SIZE_DRIFT"]
+    assert KD.params()["front_wide_steps"] == 2.5
+
+
+@pytest.mark.parametrize("shot, face", [
+    (_blocked("S1"), _face(0.17)),                                  # nobody identified: no allowance
+    (_blocked("S1", depth="mid"), _named(0.17)),                    # not blocked in the foreground
+    (_blocked("S1"), _named(0.17, "CHAR_OTHER")),                   # another character carries no mark
+    (_shot("S1", "Wide Establishing Shot"), _named(0.17)),          # no blocking at all
+    (_blocked("S1", "Extreme Wide Shot"), _named(0.095)),           # the allowance is for a planned wide only
+    (_blocked("S1", "Medium Wide Shot"), _named(0.236)),
+])
+def test_every_other_two_rung_drift_still_trips(shot, face):
+    assert KD.size_item(shot, [face])["status"] == "FAIL"
+
+
+def test_the_foreground_allowance_never_hides_a_second_oversized_face():
+    other = _named(0.16, "CHAR_OTHER")                              # smaller than the lead, 2.17 rungs, no front mark
+    assert KD.size_item(_blocked("S1"), [_named(0.17), other])["status"] == "FAIL"
+
+
+def test_the_keyframe_check_hands_the_identity_to_the_size_rule(tmp_path, monkeypatch, fake_models):
+    shots = [_blocked("KF_FRONT"), _blocked("KF_MID", depth="mid")]
+    faces = {"KF_FRONT": [_face(0.17)], "KF_MID": [_face(0.17)]}
+    out = _check(tmp_path, monkeypatch, shots, {"KF_FRONT": "day", "KF_MID": "day"}, faces, True)
+    assert _row(out, "KF_FRONT")["items"]["size_drift"]["status"] == "PASS"
+    assert _row(out, "KF_MID")["items"]["size_drift"]["status"] == "FAIL"
+
+
+# ---- autopilot: a drifted take is re-sent with the correction, then split; the keyframe is redrawn only when it is off ---
+SIZE_LINE = ("DEFECT_TAKE_SIZE_DRIFT: origin=MODEL; kept window is 3.4 rungs wider than the planned Extreme Close-up "
+             "(zoom x0.25 since the first frame)")
+KF_OFF_LINE = f"DEFECT_FACE_IDENTITY_DRIFT: x; {LA.KF_OFF_NOTE}"
+
+
+def _drift_world(tmp_path, script, **over) -> World:
+    w = World(tmp_path, **{"max_attempts_per_shot": 3, **over})
+    size = {"status": "FAIL", "reasons": ["TAKE_SIZE_DRIFT"], "planned": "Extreme Close-up"}
+    w.report["per_shot_qc"]["V1"] = {"metrics": {"take_drift": {
+        "reasons": ["TAKE_SIZE_DRIFT"], "items": {"size": size},
+        "spans": [{"code": "TAKE_SIZE_DRIFT", "from_s": 2.5}]}}}
+    w.video_script["V1"] = list(script)
+    return w
+
+
+def _waves(w: World, kind: str) -> list:
+    return [x["wave"] for x in w.sent if x["wave"]["kind"] == kind]
+
+
+def _corrections(wave: dict):
+    a = wave["spec_args"]
+    return json.loads(Path(a[a.index("--corrections") + 1]).read_text(encoding="utf-8")) if "--corrections" in a else None
+
+
+def test_a_drifted_take_is_resent_with_the_correction_and_the_keyframe_is_left_alone(tmp_path):
+    w = _drift_world(tmp_path, [("QC_REJECT", [SIZE_LINE]), "PASS"])
+    out, code = w.go()
+    assert (code, out["code"]) == (0, "DONE")
+    first, second = _waves(w, "video")
+    assert _corrections(first) is None
+    text = _corrections(second)["V1"]
+    assert "Extreme Close-up" in text and "no zoom" in text
+    assert len(_waves(w, "stills")) == 1                       # the keyframe passed its check: never redrawn
+    route = w.state()["video"]["V1"]["route"]
+    assert route["action"] == "resend_take" and route["origin"] == "MODEL"
+
+
+def test_a_second_drift_asks_for_a_shorter_or_split_beat_and_sends_nothing_more(tmp_path):
+    w = _drift_world(tmp_path, [("QC_REJECT", [SIZE_LINE]), ("QC_REJECT", [SIZE_LINE]), "PASS"])
+    out, code = w.go()
+    st = w.state()["video"]["V1"]
+    assert code == 1 and (st["status"], st["reason"]) == ("FLAGGED", LA.SPLIT_ACTION)
+    assert st["route"]["drift_from_s"] == 2.5 and st["route"]["origin"] == "MODEL"
+    assert len(_waves(w, "video")) == 2 and len(_waves(w, "stills")) == 1
+    assert LA.SPLIT_ACTION in w.attention()
+
+
+def test_a_drift_with_no_attempt_left_is_split_never_kept(tmp_path):
+    w = _drift_world(tmp_path, [("QC_REJECT", [SIZE_LINE])], max_attempts_per_shot=1)
+    out, code = w.go()
+    st = w.state()["video"]["V1"]
+    assert code == 1 and st["reason"] == LA.SPLIT_ACTION and len(_waves(w, "video")) == 1
+
+
+def test_only_a_keyframe_that_is_off_is_redrawn(tmp_path):
+    w = _drift_world(tmp_path, [("QC_REJECT", [SIZE_LINE, KF_OFF_LINE]), "PASS"])
+    out, code = w.go()
+    assert (code, out["code"]) == (0, "DONE")
+    assert len(_waves(w, "stills")) == 2
+    route = w.state()["video"]["V1"]["route"]
+    assert route["action"] == "restage_start_still" and route["origin"] == "PIPELINE"
+
+
+def test_another_defect_goes_to_the_router_and_its_later_send_keeps_the_correction(tmp_path):
+    # the face line has no "from Ns" (not shown to start inside the take): the identity route decides, not this one
+    w = _drift_world(tmp_path, [("QC_REJECT", ["DEFECT_FACE_IDENTITY_DRIFT: x", SIZE_LINE]), "PASS"])
+    w.go()
+    st = w.state()["video"]["V1"]
+    assert st["route"]["action"] == "restage_clean_character_still"
+    first, later = _waves(w, "video")
+    assert _corrections(first) is None and "no zoom" in _corrections(later)["V1"]
+
+
+def test_a_retry_without_take_drift_carries_no_corrections_file(tmp_path):
+    w = World(tmp_path, max_attempts_per_shot=3)
+    w.video_script["V1"] = [("QC_REJECT", ["DEFECT_HARD_CUT"]), "PASS"]
+    w.go()
+    assert [_corrections(x) for x in _waves(w, "video")] == [None, None]
+    assert "take_corrections" not in w.state()["video"]["V1"]
+
+
+def _unchecked_world(tmp_path, record) -> World:
+    w = World(tmp_path, max_attempts_per_shot=3)
+    w.report["per_shot_qc"]["V1"] = {"metrics": {"take_drift": record}}
+    w.video_script["V1"] = ["PASS"]
+    return w
+
+
+@pytest.mark.parametrize("record", [
+    {"status": "NOT_JUDGED", "unchecked": "clip unreadable or no plan to compare with"},
+    {"status": "NOT_RUN", "reason": "RuntimeError: boom", "unchecked": "RuntimeError: boom"},
+    {"status": "PASS", "size_not_judged": "x", "unchecked": "size not judged, reference lost"},
+])
+def test_a_take_the_gate_could_not_judge_is_flagged_never_passed(tmp_path, record):
+    w = _unchecked_world(tmp_path, record)
+    out, code = w.go()
+    st = w.state()["video"]["V1"]
+    assert (st["status"], st["reason"]) == ("FLAGGED", "TAKE_DRIFT_UNCHECKED") and code == 1
+    assert len(_waves(w, "video")) == 1                      # review, not a new send
+
+
+def test_a_judged_take_or_a_gate_that_is_off_still_passes(tmp_path):
+    for record in ({"status": "PASS", "reasons": [], "items": {"size": {"status": "PASS"}}}, None):
+        w = World(tmp_path / ("on" if record else "off"), max_attempts_per_shot=3)
+        if record:
+            w.report["per_shot_qc"]["V1"] = {"metrics": {"take_drift": record}}
+        w.video_script["V1"] = ["PASS"]
+        out, code = w.go()
+        assert (code, out["code"]) == (0, "DONE") and w.state()["video"]["V1"]["status"] == "PASS"
+
+
+def test_unchecked_helper_reads_only_the_recorded_reason():
+    rep = {"per_shot_qc": {"A": {"metrics": {"take_drift": {"status": "NOT_JUDGED", "unchecked": "why"}}},
+                           "B": {"metrics": {"take_drift": {"status": "FAIL", "unchecked": "ignored"}}},
+                           "C": {"metrics": {}}}}
+    assert LA.take_drift_unchecked(rep, "A") == "why"
+    assert LA.take_drift_unchecked(rep, "B") == "" and LA.take_drift_unchecked(rep, "C") == ""
+    assert LA.take_drift_unchecked({}, "A") == "" and LA.take_drift_unchecked(None, "A") == ""
+
+
+def test_the_retake_sentence_is_never_empty():
+    assert "lighting" in LA.retake_correction({}, ["TAKE_LIGHT_DRIFT"])
+    assert "no zoom" in LA.retake_correction({}, ["TAKE_FRAMING_DRIFT"])
+
+
+# ---- the final audit: a drift found only there is re-sent with the correction; an unjudged PASS is flagged ---------------
+def _final_audit_regression(world: World, line: str) -> None:
+    calls = {"n": 0}
+
+    def hook(w):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            w.report["passed_clips"].pop("V1")
+            w.report["failed_or_missing"].append({"shot_id": "V1", "reason": "QC_REJECT", "defects": [line]})
+            (w.muse / "qc_audit_report.json").write_text(json.dumps(w.report), encoding="utf-8")
+    world.audit_hook = hook
+
+
+def test_a_drift_found_by_the_final_audit_is_resent_with_the_correction(tmp_path):
+    w = _drift_world(tmp_path, ["PASS", "PASS"])
+    _final_audit_regression(w, SIZE_LINE)
+    out, code = w.go()
+    first, second = _waves(w, "video")
+    assert _corrections(first) is None and "no zoom" in _corrections(second)["V1"]
+    assert (code, out["code"]) == (0, "DONE")
+    assert w.state()["video"]["V1"]["route"]["action"] == "resend_take"
+
+
+def test_a_plain_final_audit_regression_is_still_sent_again_unchanged(tmp_path):
+    w = World(tmp_path, max_attempts_per_shot=3)
+    _final_audit_regression(w, "DEFECT_HARD_CUT")
+    w.video_script["V1"] = ["PASS", "PASS"]
+    out, code = w.go()
+    assert [_corrections(x) for x in _waves(w, "video")] == [None, None] and out["code"] == "DONE"
+
+
+def test_the_final_audit_flags_a_pass_the_gate_could_not_judge(tmp_path):
+    w = World(tmp_path, max_attempts_per_shot=3)
+    w.video_script["V1"] = ["PASS"]
+
+    def hook(world):
+        world.report["per_shot_qc"]["V1"] = {"metrics": {"take_drift": {
+            "status": "NOT_RUN", "reason": "RuntimeError: boom", "unchecked": "RuntimeError: boom"}}}
+        (world.muse / "qc_audit_report.json").write_text(json.dumps(world.report), encoding="utf-8")
+    w.audit_hook = hook
+    out, code = w.go()
+    st = w.state()
+    assert (st["video"]["V1"]["status"], st["video"]["V1"]["reason"]) == ("FLAGGED", "TAKE_DRIFT_UNCHECKED")
+    assert code == 1 and st["final_audit"]["pass_count"] == 0 and len(_waves(w, "video")) == 1

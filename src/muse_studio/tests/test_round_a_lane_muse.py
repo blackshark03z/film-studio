@@ -61,6 +61,11 @@ if "count_sends" in patches:
         touch("sent", kw.get("batch_id", ""))
         return await orig_kf(self, **kw)
     hmc.HeadlessMuseClient.generate_keyframes_batch = counted_kf
+if "record_prompts" in patches:
+    async def recorded(self, **kw):
+        touch("prompts", json.dumps({s.slot_id: s.prompt for s in kw["shots"]}))
+        return await orig(self, **kw)
+    hmc.HeadlessMuseClient.generate_videos_batch = recorded
 if "drop_last" in patches or "swap_request_id" in patches or "wrong_sha" in patches or "unknown_slot" in patches or "drop_slot_receipt" in patches:
     async def tamper(self, **kw):
         res = await orig(self, **kw)
@@ -409,6 +414,36 @@ def test_a_request_exact_slots_validation(env: Env) -> None:
     with pytest.raises(lp.LaneRefusal) as exc:
         lp.validate_lane_request(five_stills, film_project=env.film, job_dir=env.job_dir(req), account_id=ACCOUNT)
     assert exc.value.code == "TOO_MANY_SLOTS"
+
+
+def test_a_request_prompt_suffix_is_appended_to_the_sent_prompt(env: Env) -> None:
+    """A retried take: the slot's correction reaches the model, the other slot's prompt is the manifest's."""
+    manifest = json.loads((env.film / "shots_manifest.json").read_text(encoding="utf-8"))
+    by_id = {s["shot_id"]: s for s in manifest["shots"]}
+    req = make_request(env.film)
+    first, second = req["slots"]
+    first["prompt_suffix"] = "Hold the camera still for the whole take: no zoom."
+    run = env.lane(req, patches="record_prompts")
+    assert run.code == 0, run.out + run.err
+    sent = json.loads(Path(env.marker + ".prompts").read_text(encoding="utf-8").strip().splitlines()[0])
+    assert sent[first["slot_id"]] ==         by_id[first["shot_id"]]["compiled_prompt"].rstrip() + " " + first["prompt_suffix"]
+    assert sent[second["slot_id"]] == by_id[second["shot_id"]]["compiled_prompt"]
+
+
+def test_a_request_prompt_suffix_validation(env: Env) -> None:
+    req = make_request(env.film)
+
+    def check(r: dict):
+        return lp.validate_lane_request(r, film_project=env.film, job_dir=env.job_dir(r), account_id=ACCOUNT)
+
+    with_suffix = {**req, "slots": [{**req["slots"][0], "prompt_suffix": "No zoom."}, req["slots"][1]]}
+    assert check(with_suffix)[0]["prompt_suffix"] == "No zoom."
+    for bad in ({**req, "slots": [{**req["slots"][0], "prompt_suffix": "  "}, req["slots"][1]]},
+                {**req, "slots": [{**req["slots"][0], "prompt_suffix": 3}, req["slots"][1]]},
+                {**with_suffix, "kind": "stills"}):
+        with pytest.raises(lp.LaneRefusal) as exc:
+            check(bad)
+        assert exc.value.code == "REQUEST_INVALID" and "prompt_suffix" in str(exc.value)
 
 
 def test_a_two_takes_refused(env: Env) -> None:
