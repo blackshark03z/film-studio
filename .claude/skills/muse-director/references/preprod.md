@@ -83,7 +83,7 @@ Deterministic checks run first (free); lens agents add what a rule cannot see.
   `OPENING_STATE_UNLISTED_CHAR`, `LOCATION_UNKNOWN`, `LOCATION_JUMP`, `SOURCE_TIME_REGRESS`, `PROP_AFTER_REMOVAL`,
   `MUST_SHOW_UNSHOWN`, `LOOK_TOKEN_DRIFT` (primary character only), `LOCATION_LOOK_DRIFT`, `BEAT_WITHOUT_SHOT`,
   `RED_SHOT_OPEN`, `AXIS_MISMATCH` (beat contradicts the bible screen axis, L48). `ADDRESSEE_MISSING` (HARD with `addressee_v1`, else WARN; skipped for hand-pack beats with a `contract`),
-  `PRESENCE_CUT_HIDDEN` (HARD with `presence_edge_v1`, else WARN; no waiver). WARN: `CAST_OVER_FRAME`,
+  `PRESENCE_CUT_HIDDEN` (HARD with `presence_edge_v1`, else WARN; no waiver), `STALE_LOCKED_BEAT` (only with `world_rules.stale_lock_v1`: a beat locked by a still or take whose source was edited keeps its old staging; also exit 6 of `compile`/`finish`; `cli unlock-stale <P> [--apply] [--beats ...]` frees it, L80). WARN: `CAST_OVER_FRAME`,
   `DAY_NIGHT_CONTRADICTION`, `DUPLICATE_ACTION`, `PROP_NO_CUSTODY`. Each HARD class is a lessons row (L50-L54).
 - A green gate means the declared rules hold and the lens agents found nothing, not that the film is good. The Owner or
   `film-creative-review` still judges stills and takes.

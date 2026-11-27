@@ -38,7 +38,7 @@ try:
     from . import preprod_axis as axis_mod
     from . import kf_staging
     from . import causal_state as _causal
-    from . import beat_merge, director_wiring
+    from . import beat_merge, director_wiring, stale_lock
     from . import addressee as addr_mod, persona as persona_mod
     from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 except ImportError:  # pragma: no cover - legacy flat import path
@@ -51,7 +51,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod_axis as axis_mod
     from core import kf_staging
     from core import causal_state as _causal
-    from core import beat_merge, director_wiring
+    from core import beat_merge, director_wiring, stale_lock
     from core import addressee as addr_mod, persona as persona_mod
     from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 
@@ -1516,6 +1516,7 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
     bible["world_rules"][ScreenplayCompiler.REQUEST_10S_KEY] = ScreenplayCompiler.request_10s_for_project(project_dir)
     bible["world_rules"][ScreenplayCompiler.DIRECTOR_PASS_KEY] = ScreenplayCompiler.director_pass_for_project(project_dir)
     beat_merge.carry_flag(project_dir, bible)
+    stale_lock.carry_flag(project_dir, bible)
     seed_rules = _seed_world_rules(project_dir)
     if seed_rules is not None:  # D2: every flag of a flags-only seed wins; remembered for the next finish
         for k in (ScreenplayCompiler.REQUEST_10S_KEY, ScreenplayCompiler.DIRECTOR_PASS_KEY):
@@ -2131,7 +2132,8 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
            force: bool = False, max_restage_rounds: int = 2,
            flag_overrides: Optional[Dict[str, Optional[bool]]] = None) -> Tuple[int, Dict[str, Any]]:
     """Machine step 2. Returns (exit_code, report). Exit: 0 ok, 2 missing answers, 3 rejected answers,
-    4 coverage hole, 5 compile/bible error."""
+    4 coverage hole, 5 compile/bible error, 6 (world_rules.stale_lock_v1) locked beats keep stale staging: files are
+    written, `stale_locked_beats` in the report lists them (`cli unlock-stale`)."""
     t_all = time.perf_counter()
     project_dir = Path(project_dir).resolve()
     pdir = preprod_dir(project_dir)
@@ -2250,6 +2252,8 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         directed, dstate = director_wiring.read_directed(project_dir, beats, bible)
         old = director_wiring._read_json(project_dir / director_wiring.REPORT_NAME)
         sha = director_wiring.beats_sha256(beats)
+        if directed is not None and stale_lock.outdated(project_dir, bible, beats):
+            directed = None   # D33, flag on: a beat that was unlocked is rebuilt from its source, not resumed
         if (directed is not None and isinstance(old, dict) and not old.get("error") and old.get("source_sha256") == sha
                 and old.get("inputs_sha256") == director_wiring.inputs_sha256(bible)):
             # a rerun on an unchanged source whose report is valid for the saved file: the directed list is
@@ -2365,6 +2369,10 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
                     "review": str(project_dir / "generability_review.md"),
                     "treatment": str(project_dir / "treatment.md")},
     })
+    stale = stale_lock.locked(project_dir, bible, beats) if dp_on else []
+    if stale:   # D33: compile succeeded but a frozen beat keeps staging its source no longer says
+        report["stale_locked_beats"] = stale
+        return save(6)
     return save(0)
 
 

@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 try:
     from . import preprod as P
     from . import addressee as _addr
+    from . import director_wiring as _dw, stale_lock as _stale
     from .film_ledger_lock import film_ledger_lock
     from .preprod_axis import beat_axis_findings
     from . import kf_staging
@@ -40,6 +41,7 @@ try:
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core import addressee as _addr
+    from core import director_wiring as _dw, stale_lock as _stale
     from core.film_ledger_lock import film_ledger_lock
     from core.preprod_axis import beat_axis_findings
     from core import kf_staging
@@ -1237,8 +1239,15 @@ def _checks_version(bible: Dict[str, Any]) -> str:
         from muse_studio.core import blocking as _blk
     except ImportError:  # pragma: no cover - legacy flat import path
         from core import blocking as _blk
-    changed = s1_enabled(bible) or _addr.enabled(bible) or _blk.edge_enabled(bible)
+    changed = s1_enabled(bible) or _addr.enabled(bible) or _blk.edge_enabled(bible) or _stale.enabled(bible)
     return CHECKS_VERSION_S1 if changed else CHECKS_VERSION
+
+
+def _stale_rows(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """D33 (world_rules.stale_lock_v1): a beat locked by a still / take that keeps staging its source no longer says."""
+    if not _stale.enabled(bible) or not _dw.enabled(bible):
+        return []
+    return [_finding(_stale.CODE, "HARD", r["beat_id"], _stale.message(r)) for r in _stale.locked(project_dir, bible, beats)]
 
 
 def _summary(findings: List[Dict[str, Any]], s1: bool) -> Dict[str, Any]:
@@ -1318,7 +1327,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         return code, report
 
     t = time.perf_counter()
-    first = code_checks(beats, bible, manifest, _unsure_segments(project_dir))
+    first = code_checks(beats, bible, manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
     phases["code_checks_1"] = round(time.perf_counter() - t, 3)
     lens_rows: List[Dict[str, Any]] = []
     if not code_only:
@@ -1382,7 +1391,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         for _ in range(0 if lead_edited else 2):   # a restage would rewrite beats the lead edited
             if not any(r["level"] == "RED" for r in ratings.values()):
                 break
-            ch = P.restage_red(beats, final_manifest, ratings, bible, cinematic_cutaways)
+            ch = P.restage_red(beats, final_manifest, ratings, bible, cinematic_cutaways,
+                               **({"frozen": _dw.frozen_beat_ids(project_dir, beats)} if _stale.enabled(bible) else {}))
             if not ch:
                 break
             restage_log.extend(ch)
@@ -1407,7 +1417,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         phases["fix_round"] = round(time.perf_counter() - t, 3)
 
     t = time.perf_counter()
-    final = code_checks(beats, bible, final_manifest, _unsure_segments(project_dir))
+    final = code_checks(beats, bible, final_manifest, _unsure_segments(project_dir)) + _stale_rows(project_dir, bible, beats)
     phases["code_checks_2"] = round(time.perf_counter() - t, 3)
     def key_of(f: Dict[str, Any]) -> Tuple[Any, ...]:
         # severity is part of the identity: a WARN that turns HARD in the fix round is a new open problem

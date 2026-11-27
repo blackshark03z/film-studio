@@ -450,7 +450,41 @@ def cmd_compile(args) -> int:
         print(f"[!] {kf_staging.format_finding(f)}")
     if not getattr(args, "no_export_srt", False):
         _export_srt_after_compile(pdir)
-    return 0
+    from muse_studio.core import stale_lock
+    stale = stale_lock.compile_rows(pdir, Path(args.beats) if args.beats else None, getattr(args, "director_pass", None))
+    for row in stale:
+        print(f"[!] HARD {stale_lock.CODE}: {stale_lock.message(row)}", file=sys.stderr)
+    return 6 if stale else 0
+
+
+def cmd_unlock_stale(args) -> int:
+    """D33: drop the still binding of the locked beats whose source changed (dry run unless --apply)."""
+    from muse_studio.core import stale_lock
+
+    try:
+        rep = stale_lock.unlock(Path(args.project_dir), beat_ids=args.beats or None, apply=bool(args.apply),
+                                beats_path=Path(args.beats_file) if args.beats_file else None)
+    except (ValueError, OSError) as exc:
+        print(f"[!] unlock-stale refused: {exc}", file=sys.stderr)
+        return 1
+    verb = "unlocked" if rep["applied"] else "would unlock"
+    for row in rep["unlock"]:
+        print(f"[+] {verb} {row['beat_id']} (changed: {', '.join(row['fields'])})")
+    for bid, why in sorted(rep["blocked"].items()):
+        print(f"[!] {bid} stays locked: {why}", file=sys.stderr)
+    for bid in rep["not_stale"]:
+        print(f"[i] {bid}: not a stale locked beat, nothing to do")
+    for k, v in sorted(rep["kept"].items()):
+        print(f"[i] binding kept for {k}: {v}")
+    for p in rep["left_in_place"]:
+        print(f"[!] outside assets/keyframes, left in place: {p}", file=sys.stderr)
+    print(f"    {len(rep['dropped_bindings'])} binding(s) dropped, {len(rep['moved'])} still(s) "
+          f"{'moved to' if rep['applied'] else 'would move to'} assets/{stale_lock.ARCHIVE_DIR}/")
+    if rep["applied"] and rep["unlock"]:
+        print("    next: compile, then redraw the stills (the keyframe step stamps each one it draws)")
+    elif not rep["applied"] and rep["unlock"]:
+        print("    dry run: nothing written; add --apply")
+    return 1 if rep["blocked"] or (not rep["applied"] and rep["unlock"]) else 0
 
 
 def _export_srt_after_compile(pdir: Path) -> None:
@@ -671,6 +705,12 @@ def cmd_preprod(args) -> int:
               f"text {cov.get('text_missing_ids', [])[:10]}")
     elif code == 5:
         print(f"[!] preprod finish exit 5: {rep.get('error')}")
+    elif code == 6:
+        from muse_studio.core import stale_lock
+        print(f"[!] preprod finish exit 6: {len(rep.get('stale_locked_beats') or [])} locked beat(s) keep stale staging "
+              f"(files written; {stale_lock.CODE} is HARD)")
+        for row in rep.get("stale_locked_beats") or []:
+            print(f"    HARD {stale_lock.CODE}: {stale_lock.message(row)}")
     else:
         c = rep["counts"]
         print(f"[+] preprod finish: {c['beats']} beats -> {c['shots']} shots; {c['characters']} characters, "
@@ -2440,6 +2480,14 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Opt out of the strict face default for this run: face/framing findings are WARN "
                             "(per film: story_bible.json face_gate.strict false)")
     p_pre.set_defaults(func=cmd_preflight)
+
+    p_us = sub.add_parser("unlock-stale", help="D33: unlock locked beats whose source changed since their still "
+                                               "(world_rules.stale_lock_v1); dry run unless --apply")
+    p_us.add_argument("project_dir")
+    p_us.add_argument("--apply", action="store_true", help="drop the bindings and move the old stills aside")
+    p_us.add_argument("--beats", nargs="+", default=None, metavar="BEAT_ID", help="only these beats (default: all)")
+    p_us.add_argument("--beats-file", default=None, help="source beats file (default: beats.json)")
+    p_us.set_defaults(func=cmd_unlock_stale)
 
     p_fg = sub.add_parser("framing-gate", help="T2: settle lead framings the face gate cannot verify, before stills")
     p_fg.add_argument("project_dir")

@@ -362,6 +362,10 @@ def resolve(project_dir: Path, bible: Dict[str, Any], source_beats: List[Dict[st
     project_dir = Path(project_dir)
     directed, state = read_directed(project_dir, source_beats, bible)
     if directed is not None:
+        from . import stale_lock
+        if stale_lock.outdated(project_dir, bible, source_beats):   # D33, flag on: a beat that was unlocked is rebuilt
+            directed, state = None, "unlocked"
+    if directed is not None:
         if not report_matches(project_dir, source_beats, bible):
             _restamp_report(project_dir, directed, source_beats, bible)
         return directed, {"state": "resumed"}
@@ -372,7 +376,8 @@ def resolve(project_dir: Path, bible: Dict[str, Any], source_beats: List[Dict[st
         write_error(project_dir, str(exc), beats_sha256(source_beats))
         raise
     write_directed(project_dir, report["beats"], report)
-    return report["beats"], {"state": "built" if state in ("missing", "unreadable") else "rebuilt_stale",
+    return report["beats"], {"state": ("built" if state in ("missing", "unreadable") else
+                                       "rebuilt_unlocked" if state == "unlocked" else "rebuilt_stale"),
                              "added": len(report.get("added") or [])}
 
 
@@ -424,6 +429,14 @@ def preflight_items(project_dir: Path, bible: Optional[Mapping[str, Any]]) -> Tu
         if state != "fresh":
             err("DIRECTOR_PASS_PENDING", f"world_rules.director_pass is on but {DIRECTED_NAME} is {state} for beats.json "
                 f"(run compile)")
+        else:
+            from . import stale_lock
+            for row in stale_lock.check(project_dir, src_beats) if stale_lock.enabled(bible) else ():
+                if row["why"]:
+                    err(stale_lock.CODE, stale_lock.message(row))
+                else:
+                    err("DIRECTOR_PASS_PENDING", f"{row['beat_id']} changed ({', '.join(row['fields'])}) since "
+                        f"{DIRECTED_NAME} was built and is not locked (run compile)")
     findings = (report.get("findings_after") if isinstance(report, dict) else None) or []
     for f in findings:
         warnings.append(f"{f.get('code')}: {f.get('detail')} [{f.get('beat_id') or '-'}]")
