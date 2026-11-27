@@ -189,6 +189,8 @@ state (`STATE_IN_OVERRIDE` when they differ). A shot that changes a state, or wh
 Treatment (`world_rules.treatment_v1: true`, default off): `<P>/treatment.md` with a locked-off restraint rule makes
 every `post_camera_motion` static (`TREATMENT_POST_LOCKED` when a beat asks for a move), and its climax beats
 (`climax_beats`, a `CLIMAX` scene or the emotional-curve line) set `is_climax_closeup` instead of the line-length rule.
+Under `world_rules.shot_grammar_v1` that locked-off rule also forces the native `camera_motion` to static, an authored
+one too (`TREATMENT_CAMERA_LOCKED`); otherwise an authored `camera_motion` always beats the grammar's.
 
 ## Report format (to the Owner, in Vietnamese)
 

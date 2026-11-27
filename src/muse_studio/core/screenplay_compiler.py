@@ -996,6 +996,9 @@ class ScreenplayCompiler:
         # shot_grammar_v1 (default OFF): the treatment's grammar table sets motion / angle and dialogue shot length
         grammar = _causal.read_grammar(treatment_dir) if _causal.grammar_enabled(bible) else {}
         grammar_on = _causal.grammar_enabled(bible)
+        # the treatment's global locked-off restraint rule, when treatment_v1 or shot_grammar_v1 applies it
+        locked_rule = (treatment if treatment.get("locked_off") else
+                       _causal.read_treatment(treatment_dir) if grammar.get("locked_off") else {}).get("locked_rule")
         causal_warnings: List[str] = []
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
@@ -1049,8 +1052,10 @@ class ScreenplayCompiler:
                     sep = " " if char_desc.rstrip().endswith(".") else ". "
                     char_desc = f"{char_desc.rstrip()}{sep}{traits}."
                 tone_text = f"{b.get('subtext') or ''} {b.get('acting_note') or ''} {b.get('tone') or ''} {b.get('action_summary') or ''}"
-                cue = str(b.get("performance") or "").strip() or _persona.emotion_behaviour(primary_char, tone_text)
-                if cue:   # authored `performance` always wins; the derived one only fills a beat that has none
+                cue = str(b.get("performance") or "").strip()
+                if not cue and not str(stage.get("visible_behavior") or "").strip():
+                    cue = _persona.emotion_behaviour(primary_char, tone_text)
+                if cue:   # authored `performance` / `visible_behavior` win; the derived cue only fills a beat with neither
                     persona_cue = f" Performance: {cue.rstrip('.')}."
 
             voice_prof = primary_char.get("voice_profile", "calm, natural measured English voice")
@@ -1145,8 +1150,17 @@ class ScreenplayCompiler:
                                   or kf_staging.is_insert_item(b) or kf_staging.framing_tier(framing) == "close"
                                   or str(b.get("shot_role") or "").strip().lower() in ("insert", "reaction", "cutaway")))
                 camera_angle = camera_angle or cam_g.get("angle")
-                if cam_g.get("motion") and raw_cam_motion.lower() in ("", "static", "locked", "locked-off", "none"):
+                authored_motion = str(b.get("camera_motion") or "").strip().lower()
+                # an authored value wins, "static" included; a director_pass fill's "static" is only its default
+                fill_default = authored_motion == "static" and bool((b.get("director_pass") or {}).get("inserted"))
+                if cam_g.get("motion") and (not authored_motion or fill_default):
                     raw_cam_motion = cam_g["motion"]
+            if grammar.get("locked_off") and raw_cam_motion.lower() not in ("", "static", "locked", "locked-off", "none"):
+                # shot_grammar_v1: the locked-off restraint rule wins over every motion, an authored one too
+                causal_warnings.append(
+                    f"TREATMENT_CAMERA_LOCKED ({beat_id}): beat camera_motion '{raw_cam_motion}' overridden to static "
+                    f"by treatment rule '{locked_rule}'")
+                raw_cam_motion = "static"
             is_static_motion = raw_cam_motion.lower() in ("", "static", "locked", "locked-off", "none")
             force_native_cam = bool(b.get("force_native_camera_motion"))
             allow_camera_motion = (not is_static_motion) and ((not bool(dialogue)) or force_native_cam)
@@ -1285,11 +1299,11 @@ class ScreenplayCompiler:
                     if other_desc and other_traits:   # persona_v1: the other face in frame carries its traits too
                         other_desc = f"{other_desc.rstrip('.')}. {other_traits}"
                     subject_block = (
-                        f"Primary speaker: {char_desc} ({locked_gaze}). "
+                        f"Primary speaker: {char_desc} ({locked_gaze}).{persona_cue} "
                         + (f"Other character present across the axis: {other_desc}." if other_desc else "")
                     )
                 else:
-                    subject_block = f"Subject: {char_desc_punct}"
+                    subject_block = f"Subject: {char_desc_punct}{persona_cue}"
 
                 dlg_cam_clause = (
                     f"Controlled stabilized camera motion ({raw_cam_motion}) from fluid cinema dolly rig of exactly 10 seconds, "
@@ -1472,7 +1486,14 @@ class ScreenplayCompiler:
                         f"[0.5-{dur_int - 0.5:.1f}s] {action_safe} {silence_clause} {hand_clause} "
                         f"[{dur_int - 0.5:.1f}-{dur_int}s] Posture settles naturally. No head nodding or shaking. "
                     )
-                    subject = f"Subject: {char_desc_punct}{persona_cue} {prop_notes}"
+                    other_line = ""
+                    if persona_on and is_multi and not face_free_insert:   # persona_v1: the second face keeps its traits
+                        oid = next((c for c in chars_present if c != primary_cid
+                                    and (not blk or c in (blk.get("in_frame") or []))), None)
+                        extra = _persona.traits_text(char_map.get(oid))
+                        if extra:
+                            other_line = f" Also in frame, {char_map[oid].get('name') or oid}: {extra}."
+                    subject = f"Subject: {char_desc_punct}{persona_cue}{other_line} {prop_notes}"
 
                 prompt = (
                     f"{opening}"
@@ -1625,11 +1646,11 @@ class ScreenplayCompiler:
                 raw_cam_motion=raw_cam_motion,
                 shot_idx=idx,
             )
-            if treatment.get("locked_off"):  # treatment_v1: a locked-off restraint rule allows no post move either
+            if locked_rule:  # treatment_v1 / shot_grammar_v1: a locked-off restraint rule allows no post move either
                 if post_cam_motion != "static" and (b.get("post_camera_motion") or "").strip():
                     causal_warnings.append(
                         f"{_causal.TREATMENT_POST_LOCKED} ({beat_id}): beat post_camera_motion "
-                        f"'{post_cam_motion}' overridden to static by treatment rule '{treatment['locked_rule']}'")
+                        f"'{post_cam_motion}' overridden to static by treatment rule '{locked_rule}'")
                 post_cam_motion = "static"
 
             cam_base = f"Controlled {raw_cam_motion}" if allow_camera_motion else "Locked-off static tripod"
