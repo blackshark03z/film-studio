@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .characters import is_animal, name_tokens
+from .characters import is_animal, is_extra, name_tokens
 
 UNVERIFIED_BY_DESIGN = "UNVERIFIED_BY_DESIGN"
 
@@ -113,10 +113,12 @@ def unverified_by_design(shot: dict[str, Any], chars: list[dict[str, Any]]) -> d
     ``opening_state`` puts out of reach (back to camera, face down/away, cropped by the frame edge). Every phrase counts
     for the character named closest before it in its own segment (the text is split on ``;``, ``.``, 'while', 'but'
     ...; an 'unlike X' aside is ignored); a phrase with nobody named counts for the only human of the shot. A segment
-    that says the face is visible exempts nobody for an edge position. Never decided from anything but that text."""
+    that says the face is visible exempts nobody for an edge position. Never decided from anything but that text.
+    Extras are never gated, so never listed; beside them an unnamed phrase may be about them and exempts nobody."""
     by_id = {str(c.get("id")): c for c in chars if isinstance(c, dict) and c.get("id")}
     present = [str(c) for c in shot.get("characters_present") or [] if isinstance(c, str)]
-    humans = [c for c in dict.fromkeys(present) if c in by_id and not is_animal(by_id[c])]
+    people = [c for c in dict.fromkeys(present) if c in by_id and not is_animal(by_id[c])]
+    humans = [c for c in people if not is_extra(by_id[c])]
     text = str(shot.get("opening_state") or "")
     if not humans or not text:
         return {}
@@ -127,8 +129,8 @@ def unverified_by_design(shot: dict[str, Any], chars: list[dict[str, Any]]) -> d
         for segment in _SEGMENT_SPLIT_RE.split(clause):
             for at, phrase in _hits(segment):
                 who = _subjects(segment, tokens, at)
-                if not who and len(humans) == 1:
-                    who = [humans[0]]
+                if not who and len(people) == 1:
+                    who = [people[0]]
                 for cid in who:
                     if cid in humans and cid not in out:
                         out[cid] = f"opening_state '{phrase}' puts the face out of reach of the identity gates"

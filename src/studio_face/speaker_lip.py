@@ -27,7 +27,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any, Callable
 
-from studio_face.characters import is_animal
+from studio_face.characters import is_animal, is_extra
 
 SPEAKER_LIP_VERSION = "2026-11-26.1"
 FPS = 12.0                 # samples per second inside the speech span
@@ -65,7 +65,8 @@ def shot_speaker(shot: dict[str, Any], chars: list[dict[str, Any]]) -> tuple[str
 
     Order: explicit ``speaker_id``; ``speaker`` equal to a character id or full name; ``speaker`` equal to one name word
     of exactly one human character; no ``speaker`` at all in a spoken-dialogue shot -> ``primary_character_id``.
-    A speaker who is not in ``characters_present`` is off-screen: ``(None, "SPEAKER_OFFSCREEN")``."""
+    A speaker who is not in ``characters_present`` is off-screen: ``(None, "SPEAKER_OFFSCREEN")``. A voice from an
+    extra (``kind: extra``, a crowd) is never checked against one face: ``(None, "SPEAKER_EXTRA")``."""
     humans = {str(c["id"]): c for c in chars if isinstance(c, dict) and c.get("id") and not is_animal(c)}
     present = [str(c) for c in shot.get("characters_present") or [] if isinstance(c, str)]
     cid, how = None, ""
@@ -94,6 +95,8 @@ def shot_speaker(shot: dict[str, Any], chars: list[dict[str, Any]]) -> tuple[str
             cid, how = primary, "primary_character_id"
     if cid is None:
         return None, "NO_SPEAKER"
+    if is_extra(humans[cid]):
+        return None, "SPEAKER_EXTRA"
     if cid not in present:
         return None, "SPEAKER_OFFSCREEN"
     return cid, how

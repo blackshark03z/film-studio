@@ -179,9 +179,9 @@ def _text(item: Mapping[str, Any], *keys: str) -> str:
 
 # ---------------------------------------------------------------------------------------------------------- assess
 def _humans(present: Sequence[str], chars: Sequence[Mapping[str, Any]]) -> List[str]:
-    from studio_face.characters import is_animal
-    animals = {str(c.get("id")) for c in chars if isinstance(c, Mapping) and is_animal(dict(c))}
-    return [c for c in present if c not in animals]
+    from studio_face.characters import is_cast
+    background = {str(c.get("id")) for c in chars if isinstance(c, Mapping) and not is_cast(dict(c))}
+    return [c for c in present if c not in background]
 
 
 def face_needed(item: Mapping[str, Any], lead: str, chars: Sequence[Mapping[str, Any]] = ()) -> Optional[str]:

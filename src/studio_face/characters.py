@@ -12,12 +12,15 @@ ANIMAL_WORDS = {"dog", "puppy", "cat", "kitten", "horse", "cow", "pig", "goat", 
 
 
 KINDS = ("human", "animal", "extra")
+KIND_ALIASES = {"crowd": "extra"}
 
 
 def explicit_kind(char: dict[str, Any]) -> str | None:
-    """The bible's own ``kind`` (human / animal / extra, case-insensitive), else None (absent or unknown value)."""
+    """The bible's own ``kind`` (human / animal / extra, case-insensitive; ``crowd`` reads as ``extra``), else None
+    (absent or unknown value)."""
     raw = char.get("kind") if isinstance(char, dict) else None
     kind = raw.strip().lower() if isinstance(raw, str) else ""
+    kind = KIND_ALIASES.get(kind, kind)
     return kind if kind in KINDS else None
 
 
@@ -35,12 +38,22 @@ def character_kind(char: dict[str, Any]) -> str:
     return explicit_kind(char) or ("animal" if is_animal(char) else "human")
 
 
+def is_extra(char: dict[str, Any]) -> bool:
+    """An anonymous background person or a crowd (``kind: extra``). Only the bible says so, never the name."""
+    return explicit_kind(char) == "extra"
+
+
+def is_cast(char: dict[str, Any]) -> bool:
+    """A named acting human, the only kind lead and identity selection pick from (not an animal, not an extra)."""
+    return not is_animal(char) and not is_extra(char)
+
+
 def lead_character(shots: list[dict[str, Any]], chars: list[dict[str, Any]], *, manifest: Any = None,
                    bible: Any = None) -> str | None:
     """The lead character id: an explicit ``lead`` (manifest, bible, or a character flagged ``is_lead`` / ``role`` lead or
     protagonist) that names a human character, else the human appearing in the most shots' ``characters_present`` (the
-    first one seen on a tie). None when there is no human character."""
-    humans = [str(c["id"]) for c in chars if isinstance(c, dict) and c.get("id") and not is_animal(c)]
+    first one seen on a tie). Extras never count. None when there is no human character."""
+    humans = [str(c["id"]) for c in chars if isinstance(c, dict) and c.get("id") and is_cast(c)]
     flagged = [c.get("id") for c in chars if isinstance(c, dict)
                and (c.get("is_lead") is True or str(c.get("role") or "").lower() in ("lead", "protagonist"))]
     for cand in (manifest.get("lead") if isinstance(manifest, dict) else None,
@@ -70,7 +83,7 @@ def shot_lead(shot: dict[str, Any], chars: list[dict[str, Any]], film_lead: str 
     """The lead of ONE shot: the film lead when the shot lists it (unchanged), else the shot's ``primary_character_id``
     when it is a listed human, else the listed human appearing in the most shots (``counts``; the first listed on a
     tie). None when the shot lists no human character. A Jaylen-led shot of a film led by Andre is judged on Jaylen."""
-    humans = {str(c["id"]) for c in chars if isinstance(c, dict) and c.get("id") and not is_animal(c)}
+    humans = {str(c["id"]) for c in chars if isinstance(c, dict) and c.get("id") and is_cast(c)}
     present = [str(c) for c in dict.fromkeys(shot.get("characters_present") or []) if isinstance(c, str) and c in humans]
     if film_lead and film_lead in present:
         return film_lead
@@ -84,7 +97,7 @@ def shot_lead(shot: dict[str, Any], chars: list[dict[str, Any]], film_lead: str 
 
 def human_counts(shots: list[dict[str, Any]], chars: list[dict[str, Any]]) -> dict[str, int]:
     """Number of shots listing each human character (the input of ``shot_lead``'s tie-break)."""
-    humans = {str(c["id"]) for c in chars if isinstance(c, dict) and c.get("id") and not is_animal(c)}
+    humans = {str(c["id"]) for c in chars if isinstance(c, dict) and c.get("id") and is_cast(c)}
     out: dict[str, int] = {}
     for sh in shots:
         for cid in dict.fromkeys((sh.get("characters_present") or []) if isinstance(sh, dict) else []):

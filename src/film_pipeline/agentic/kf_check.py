@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from studio_face.characters import (  # noqa: F401 - re-exported
-    ANIMAL_WORDS, REF_MIN_SCORE, TITLE_WORDS, human_counts, is_animal, lead_character, name_tokens as _name_tokens,
+    ANIMAL_WORDS, REF_MIN_SCORE, TITLE_WORDS, human_counts, is_cast, lead_character, name_tokens as _name_tokens,
     ref_pack_enabled, ref_pack_gate_files, shot_lead,
 )
 from studio_face import kf_drift, kf_insert, kf_text
@@ -125,7 +125,7 @@ def judge_kf(shot: dict[str, Any], chars: list[dict[str, Any]], faces: list[dict
     to camera, face down, cropped by the frame edge) is ``UNVERIFIED_BY_DESIGN`` (reason recorded): never PASS and never
     FAIL. Duplicates among extras (neither listed nor named in ``opening_state``) are noted, they do not fail."""
     by_id = {str(c.get("id")): c for c in chars}
-    human_ids = {cid for cid, c in by_id.items() if not is_animal(c)}
+    human_ids = {cid for cid, c in by_id.items() if is_cast(c)}
     expected = [c for c in shot.get("characters_present") or [] if c in by_id and c in human_ids]
     expected += [c for c in shot.get("characters_present") or [] if c not in by_id and isinstance(c, str)]
     people = _people(faces)
@@ -306,7 +306,7 @@ def reference_embeddings(muse_film: Path, chars: list[dict[str, Any]], *,
     from film_pipeline.drama.autoqc import detect_faces, face_embedding
     out: dict[str, list[list[float]]] = {}
     for c in chars:
-        if is_animal(c):
+        if not is_cast(c):
             continue
         if ref_pack_v2:
             paths = [Path(p) for p in ref_pack_gate_files(c, muse_film / "assets" / "anchors")]   # already under the anchors dir
