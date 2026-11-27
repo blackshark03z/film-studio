@@ -446,6 +446,14 @@
   brief side-session-notes/local_06ab40ac.../WP_MODEL_FIRST_PREPROD.md) queued to preprod-d19 after its S1 batch;
   farmer-sample prototypes it on s3 with one opus subagent before KFs. Full muse on 405e2642: 2626 passed, 1 timing
   flake (test_v50_qc_engine_speed, deselected in --fast).
+- 2026-11-27 09:30 coordinator — Owner "đẩy nhanh, làm song song hết; xác định phần dùng chung và khả năng riêng
+  của flow/muse/provider sau này". File ownership (one writer per file):
+  side-session-notes/local_06ab40ac.../FILE_OWNERSHIP_20261127.md. New sessions: provider-boundary local_04757971
+  (Opus; docs/production/PROVIDER_BOUNDARY.md stage table shared/Muse/Flow/new-provider, capability fields, Muse
+  registry entry data-only, guard tests; code moves proposed only), model-first-preprod local_d7743191 (Opus; WP-MF
+  `preprod auto`, new preprod_director.py, hooks after preprod-d19 merges), speed-t local_dd08d9ce (Sonnet; wall-time
+  breakdown + top sinks in lane runner/jobs/headless client). gap-remeasure also fixes unowned S1 (owns compiler now).
+  Rule: a change to a module both routes use runs muse and afp suites separately.
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
   size qualifier of TWO/OTS framings (CU/ECU/MCU/wide); used by _set_framing, beat_merge._widest, preprod restage
