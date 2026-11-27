@@ -1131,6 +1131,8 @@ def run_director_pass(
         _keep_climax_whole(source, kept, {v["index"] for v in turns.values()}, cfg, adjusted)
 
     out = _merge(source, kept, cfg)
+    if gap_g2_enabled(bible):
+        _inherit_strand(out)   # before anything reads the blocking of the merged beats
     if cfg.adjust_framing and presence_widen_enabled(bible):   # presence_widen_v1 (needs blocking_v1); --no-adjust keeps framing
         adjusted += _widen_hidden(out, bible, cfg, rejected, {v["beat_id"] for v in (turns or {}).values()})
     added = [{
@@ -1140,6 +1142,8 @@ def run_director_pass(
     } for f in sorted(kept, key=lambda f: out.index(f.beat))]
     if line_split_enabled(bible) or split_before:   # after the fills: a spoken part is never dropped by the fill cap
         out = _split_long_lines(out, source, bible, cast, cfg, split_before, added, rejected)
+        if gap_g2_enabled(bible):
+            _inherit_strand(out)
     if story_fields_enabled(bible):   # a1_fields_v1: every inserted shot carries its anchor's day and value shift
         from . import a1_fields as _a1
         _a1.inherit_fills(out)
@@ -2113,14 +2117,12 @@ def _plan_groups(beats, blk_states, bible, cast, add) -> List[Tuple[int, set]]:
         who = [c for c in st["present"]][:_blocking.GROUP_CAST_MAX]
         sides = {c: (st["marks"].get(c) or {}).get("side") for c in who}
         parts = [f"{cast.name(c)} {'on screen-' + sides[c] if sides[c] else 'in frame'}" for c in who]
-        f = add("group", t + 1, anchor,
+        add("group", t + 1, anchor,
                 f"{len(st['present'])} people are in the scene and no wide shot shows them together",
                 framing="Wide Group Shot",
                 action=(f"The group together in one frame: {', '.join(parts)}. All in frame, nobody speaking."),
                 characters=who, lead_face=False,
                 generability=("GREEN", "everyone in frame, none speaking, nothing held"))
-        if anchor.get("strand"):
-            f.beat["strand"] = anchor["strand"]   # the fill stays on its anchor's strand
         planned.append((t + 1, set(who)))
     return planned
 
@@ -2173,6 +2175,17 @@ def _plan_prop_inserts(beats, bible, add) -> None:
                     framing="Insert Shot",
                     action=f"Insert: {state}. Framed tight on the object; no hands, no face in frame.",
                     characters=[], lead_face=False, generability=("GREEN", "object alone at rest"))
+
+
+def _inherit_strand(beats: List[Dict[str, Any]]) -> None:
+    """gap_g2_v1: an inserted shot stays on its anchor's authored ``strand`` (same place only), so it never opens or
+    pollutes another strand of the scene."""
+    authored = {str(b.get("beat_id")): b for b in beats if not (b.get("director_pass") or {}).get("inserted")}
+    for b in beats:
+        mark = b.get("director_pass") or {}
+        a = authored.get(str(mark.get("anchor_beat_id"))) if mark.get("inserted") else None
+        if a is not None and "strand" in a and b.get("location") == a.get("location"):
+            b["strand"] = a["strand"]
 
 
 def _merge(source: List[Dict[str, Any]], fills: List[_Fill], cfg: DirectorPassConfig) -> List[Dict[str, Any]]:

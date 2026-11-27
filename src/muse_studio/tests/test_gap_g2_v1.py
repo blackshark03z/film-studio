@@ -90,6 +90,27 @@ def test_q06_group_gap_not_raised_by_two_strands_of_two():
     assert [w["code"] for w in blk.lint(bible(on=None), b)] == ["GROUP_SHOT_MISSING"]
 
 
+def authored_strands():
+    return [beat(1, "Medium Shot", [ANA], strand="porch"), beat(2, "Medium Shot", [BOB], strand="gate"),
+            beat(3, "Medium Shot", [CAL], strand="porch", action="Cal arrives."),
+            beat(4, "Medium Shot", [BOB], strand="gate")]
+
+
+def test_q06_inserted_shots_stay_on_their_anchors_strand():
+    r = dp.run_director_pass(authored_strands(), bible(), CFG)
+    by_id = {b["beat_id"]: b for b in r["beats"]}
+    fills = [b for b in r["beats"] if b.get("director_pass", {}).get("inserted")]
+    assert fills and all(f["strand"] == by_id[f["director_pass"]["anchor_beat_id"]]["strand"] for f in fills)
+    for b, st in zip(r["beats"], blk.resolve(bible(), r["beats"])):
+        assert set(st["present"]) <= ({ANA, CAL} if b["strand"] == "porch" else {BOB})   # no strand is polluted
+
+
+def test_q06_inserted_shots_get_no_strand_with_the_flag_off():
+    r = dp.run_director_pass(authored_strands(), bible(on=None), CFG)
+    fills = [b for b in r["beats"] if b.get("director_pass", {}).get("inserted")]
+    assert fills and not any("strand" in f for f in fills)
+
+
 # ------------------------------------------------------------------------------------------------- S11 group fill
 def three_people(extra=()):
     return [beat(1, "Wide Establishing Shot", [ANA]), beat(2, "Medium Shot", [ANA, BOB]),

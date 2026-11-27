@@ -54,9 +54,10 @@ Files owned: `blocking.py`, `director_pass.py`. New tests: `src/muse_studio/test
 
 ## C08 size progression per scene
 - Gap: `size_drift` (blocking.py:578) compares one rendered still to its plan only; nothing checks the sequence of planned sizes.
-- Rule: per scene + strand, over the person shots in order (skip inserts, wides at the scene's open / close,
-  fills, `cutaway_type`), take the ladder rung (`planned_step`). An **unmotivated size reversal run** = 3+ consecutive
-  direction changes of >= 1 rung each (e.g. CU, WS, CU, WS: tight-wide-tight-wide). Motivated (no finding) when a
+- Rule: per scene + strand, over the person shots in order (skip fills and `cutaway_type`), take the ladder rung
+  (`planned_step`). An **unmotivated size reversal run** = 2+ consecutive reversals of direction, each step >= 1 rung
+  (`blocking.REVERSAL_RUN = 2`; e.g. CU, WS, CU, WS: tight-wide-tight-wide = 4 shots, 3 steps, 2 reversals).
+  Implementation note: the first draft said 3 direction changes; the worked example only has 2, so the threshold is 2. Motivated (no finding) when a
   beat in the run carries the author's explicit exception `size_exception` (true, or a non-empty reason string), or is the scene turn
   (`scene_turn_v1` beat), or the run is dialogue shot / reverse shot at equal size (no step changes). Reported once
   per run, WARN `SIZE_REVERSAL` with beat ids, rungs, and the run.
@@ -99,3 +100,28 @@ Files owned: `blocking.py`, `director_pass.py`. New tests: `src/muse_studio/test
   unchanged (no edit there); the strand-scoped key only comes out of `resolve`.
 - Not covered / handed to coordinator: surfacing GROUP_SHOT_MISSING fill + SIZE_REVERSAL in preprod_review and the film
   QC axis grouping (not my files); `blocking.lint` has no consumer in `src` besides the CLI today.
+
+## As built (deviations and hooks, 2026-11-28)
+- Flag helper: `blocking.gap_g2_enabled`, re-implemented (same rule) in `director_pass.gap_g2_enabled`; JSON `true` only.
+- `FILL_PRIORITY` is unchanged. `director_pass._fill_rank()` adds `group` (between arrival and bridge) for the cap sort and
+  `_merge`; `order_in_slot["group"] = 2`. No OFF path creates a `group` fill.
+- S11 bridge skip: `_plan_groups` runs before `_plan_bridges` and passes `[(before_index, cast set)]`; a bridge is skipped when a
+  group fill planned at or before its cut shows both speakers. Known edge: if the cap then drops the group fill, its bridge
+  is not re-planned (group outranks bridge in the cap order, so this only happens when the cap is already exhausted by older classes).
+- S11 shot counting: with the flag a shot that frames 3+ characters also counts as showing the group (not only a wide).
+- Q06: strand names are reported in `states[i]["strand"]` only for scenes with 2+ strands. Strand state (`present`, marks,
+  derived, loc) is saved per strand while the base scene stays the same, so A,B,A restores A.
+- Q06 fills: `director_pass._inherit_strand` copies an authored `strand` from the anchor to every inserted shot at the same
+  place (fills and line-split parts), flag on only.
+- Q06 consumers outside my files (not changed): `preprod_director._op_scene_blocking` still accepts only `scene_keys`, so an
+  authored `scene_blocking` for `SC@strand` cannot be patched in by the director model; `scene_row_review` rows follow
+  `blocking.scene`, so with the flag on an A,B,A intercut becomes separate rows per strand run.
+- C08: exemption keys are `size_exception` (true or non-empty string) and `director_pass.scene_turn`; inserted fills and
+  `cutaway_type` beats are not part of the sequence. `validate` adds `SIZE_REVERSAL` (WARN) only under the flag.
+- lead_face: the OTS rule uses its own regex on `framing / camera_angle / action_summary` (not `_secondary_re`, which also
+  matches soft-focus text). `_names`, `_lead_back`, `_SIDE_ON_RE`, `_other_names` come from `framing_gate` by lazy import.
+- Hooks for the coordinator (none wired by me): `blocking.group_fill_findings(bible, beats)`,
+  `blocking.size_progression_findings(bible, beats)` (preprod_review); `blocking.resolve(bible, beats)[i]["scene"]` is the
+  strand-scoped key the film QC axis check should group by.
+- Tests: `src/muse_studio/tests/test_gap_g2_v1.py`; `GOLDEN_OFF` = sha256 of the OFF snapshot, identical when run on
+  `git archive 7e5bfa18` (base) and on this branch. On the base tree the flag-on tests fail (checked).
