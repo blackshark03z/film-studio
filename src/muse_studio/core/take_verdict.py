@@ -142,6 +142,17 @@ def measured_result(items: Iterable[Mapping[str, Any]]) -> str:
     return worst
 
 
+def floor_problem(verdict: str, measured: str, own: Iterable[Mapping[str, Any]]) -> str:
+    """Why ``verdict`` is milder than what the QC measured ("" when it is not): a failing check can only be FAIL; a
+    flagged one needs FLAGGED or a reviewer item (result ok) that clears it."""
+    if measured == "fail" and verdict != "FAIL":
+        return "the QC measured a failing check: the verdict can only be FAIL (retake the shot)"
+    if measured == "flag" and verdict == "PASS" and not any(x.get("result") == "ok" for x in own):
+        return ("the QC flagged this take: record FLAGGED with a kept span, or PASS with a reviewer evidence item "
+                "(result ok) that clears each flag")
+    return ""
+
+
 def _item_problem(item: Any) -> str:
     if not isinstance(item, Mapping):
         return "an evidence item is not an object"
@@ -185,7 +196,7 @@ def _read(path: Path) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def _judge(rec: Mapping[str, Any], facts: Mapping[str, Any]) -> Tuple[str, str]:
+def _judge(rec: Mapping[str, Any], facts: Mapping[str, Any], qc: Optional[Mapping[str, Any]]) -> Tuple[str, str]:
     """(status, why) of one stored verdict against the clip and cut span that exist now."""
     if facts["media_sha256"] is None:
         return "INVALID", "the kept clip cannot be read"
@@ -207,6 +218,11 @@ def _judge(rec: Mapping[str, Any], facts: Mapping[str, Any]) -> Tuple[str, str]:
         return "STALE", "the span the master cuts changed after the review"
     if verdict == "FAIL":
         return "FAIL", "recorded FAIL: retake the shot"
+    # a hand-edited file cannot soften what the current QC record measured
+    own = [x for x in evidence if x.get("source") == "reviewer"]
+    problem = floor_problem(verdict, measured_result(evidence_from_qc(qc)), own)
+    if problem:
+        return "INVALID", problem
     if verdict == "PASS":
         return "PASS", ""
     kept = _span(rec.get("kept_span"))
@@ -236,7 +252,7 @@ def check(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
         elif not rec:
             status, why = "MISSING", "no verdict recorded"
         else:
-            status, why = _judge(rec, facts)
+            status, why = _judge(rec, facts, (reports or {}).get(sid))
         out[sid] = {"take_id": facts["take_id"], "verdict_file": str(path), "status": status, "why": why}
     return out
 
@@ -323,12 +339,9 @@ def record(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path]
         problem = _item_problem(item)
         if problem:
             raise ValueError(problem)
-    measured = measured_result(evidence)
-    if measured == "fail" and verdict != "FAIL":
-        raise ValueError("the QC measured a failing check: the verdict can only be FAIL (retake the shot)")
-    if measured == "flag" and verdict == "PASS" and not any(x.get("result") == "ok" for x in own):
-        raise ValueError("the QC flagged this take: record FLAGGED with a kept span, or PASS with a reviewer evidence "
-                         "item (result ok) that clears each flag")
+    problem = floor_problem(verdict, measured_result(evidence), own)
+    if problem:
+        raise ValueError(problem)
     span: Optional[Dict[str, float]] = None
     if verdict == "FLAGGED":
         if kept_span is None or _span({"start_s": kept_span[0], "end_s": kept_span[1]}) is None:

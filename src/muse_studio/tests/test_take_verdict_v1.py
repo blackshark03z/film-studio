@@ -186,6 +186,19 @@ def test_malformed_or_unreadable_verdict_file_holds_and_is_never_overwritten(tmp
     assert path.read_text(encoding="utf-8") == "{not json"
 
 
+def test_a_hand_edited_verdict_cannot_soften_what_the_qc_measured(tmp_path):
+    bad = _qc(dialogue_qc={"passed": False, "transcript": "x", "expected": "y", "wer": 0.9})
+    proj, clips, reports = _world(tmp_path, reports={"S1": bad, "S2": _qc()})
+    _rec(proj, clips, reports, verdict="FAIL")
+    path = TV.verdict_path(proj, "S1")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**data, "verdict": "PASS"}), encoding="utf-8")
+    st = TV.check(proj, MANIFEST, clips, reports)["S1"]
+    assert st["status"] == "INVALID" and "failing" in st["why"]
+    path.write_text(json.dumps({**data, "verdict": "FLAGGED", "kept_span": {"start_s": 0.0, "end_s": 4.0}}), encoding="utf-8")
+    assert _status(proj, clips, reports) == "INVALID"
+
+
 def test_unreadable_clip_is_invalid_not_a_crash(tmp_path, monkeypatch):
     proj, clips, reports = _world(tmp_path)
     _rec(proj, clips, reports)
