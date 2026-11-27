@@ -94,8 +94,10 @@ Object would be needed).
 
 At the next start, a custody entry with a live producer pid or an unconfirmed tree also settles every planned wave of
 the same kind that shares a shot id as `FAILED` (`custody_held`, `broker_hold`, `job_dir`), so no other account sends
-those shots again. Not covered (unchanged from main): a held entry whose intake at start-up does not settle, and the
-waves of a journal whose runner is still alive, stay `PENDING`.
+those shots again; this includes a wave already swept to `NOT_RUN` or `SKIPPED`, and excludes ids the spec step had
+dropped. Not covered (unchanged from main): a held entry whose intake at start-up does not settle, and the waves of a
+journal whose runner is still alive, are not marked held; with `resume`, a wave the previous run finished comes back
+`NOT_RUN` when start-up recovery retires every account it may use (reproduced on main 5b930210).
 
 ### D27 — spawn failures are transient (not behind a flag: a spawn that never ran has no provider effect)
 

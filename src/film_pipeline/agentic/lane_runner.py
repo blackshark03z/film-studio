@@ -1086,22 +1086,34 @@ class LaneRunner:
                     prev = {k: v for k, v in done_before[wid].items() if k not in ("state", "account", "attempts")}
                     w.detail.update(prev, resumed=True)
                     report["waves_skipped"].append(wid)
-        for held in blocked:   # last: _finish saves the state, which must already hold the restored waves
-            self._block_held_waves(*held)
+        self._block_held_waves(blocked)   # last: it saves the state, which must already hold the restored waves
         if entries:
             self._timing("lane_resume", self.t_start, self.clock(), "HELD" if report["held"] else "OK",
                          n=len(entries), held=len(report["held"]))
 
-    def _block_held_waves(self, e: Mapping[str, Any], lk: str, jd: str, why: str) -> None:
+    def _block_held_waves(self, blocked: Sequence[Tuple[Mapping[str, Any], str, str, str]]) -> None:
         """Codex r5 H: while a producer may still be sending (live pid, unconfirmed tree kill), no planned wave may send
-        its shots again (another account would take it). It is settled FAILED with the held row the autopilot reads
-        (job_dir, broker_hold)."""
-        ids = set(e.get("ids") or [])
-        for w in list(self.waves.values()):
-            same = bool(ids & set(w.ids)) if ids else w.wave_id == e.get("wave_id")
-            if w.state == "PENDING" and w.kind == e.get("kind") and same:
-                self._finish(w, "FAILED", reason=f"CUSTODY_HELD: {why} ({jd})", resumed=True, producer_started=True,
-                             custody_held=True, lease_key=lk, job_dir=jd, broker_hold=[f"{why} ({lk})"])
+        its shots again (another account would take it). Each is settled FAILED with the held row the autopilot reads
+        (job_dir, broker_hold). Codex r6 H: a wave an earlier sweep (retired account, dependency) already set NOT_RUN or
+        SKIPPED needs that row too. r6 M: ids the spec step dropped were never sent."""
+        hit: Dict[str, Tuple[Wave, Dict[str, Any]]] = {}
+        for e, lk, jd, why in blocked:
+            dropped = set(e.get("spec_dropped") or [])
+            ids = set(e.get("ids") or []) - dropped
+            for wid, w in self.waves.items():
+                same = bool(ids & set(w.ids)) if e.get("ids") else wid == e.get("wave_id")
+                if wid in hit or not same or w.kind != e.get("kind") or w.state not in ("PENDING", "NOT_RUN", "SKIPPED"):
+                    continue
+                row: Dict[str, Any] = dict(reason=f"CUSTODY_HELD: {why} ({jd})", resumed=True, producer_started=True,
+                                           custody_held=True, lease_key=lk, job_dir=jd, broker_hold=[f"{why} ({lk})"])
+                if dropped & set(w.ids):
+                    row.update(spec_dropped=[i for i in w.ids if i in dropped],
+                               spec_dropped_reason=str(e.get("spec_dropped_reason") or ""))
+                hit[wid] = (w, row)
+        for w, _ in hit.values():   # all settled before the first dependency sweep, which would skip a held dependant
+            w.state = "FAILED"
+        for w, row in hit.values():
+            self._finish(w, "FAILED", **row)
 
     def _resume_qc_pending(self, w: Wave, prev_row: Mapping[str, Any], report: Dict[str, Any]) -> None:
         """qc_async (M4, I8): a wave the previous run left QC_PENDING had its custody settled and its journal entry

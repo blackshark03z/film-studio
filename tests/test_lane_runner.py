@@ -2546,6 +2546,30 @@ def test_speed_t_restart_with_a_live_producer_never_resends_its_wave(tmp_path, u
     assert "still running" in w1["broker_hold"][0] and "job-w1" not in intake_jobs(fake)
 
 
+@pytest.mark.parametrize("accounts", [("A",), ("A", "B")])
+def test_speed_t_every_wave_of_a_held_producer_keeps_its_held_row(tmp_path, accounts):
+    """Codex r6 H: neither the retired account's sweep nor a held dependency may leave a held shot NOT_RUN/SKIPPED."""
+    plan = make_plan(tmp_path, [wave("w1", ids=["s1"]), wave("w2", ids=["s2"], after=["w1"])], accounts=accounts)
+    seed_journal(Path(plan["logs_dir"]), entry("w1", producer_pid=LIVE_PID, ids=["s1", "s2"]))
+    fake = Fake()
+    out = run(plan, fake)
+    assert fake.of("acquire") == []
+    for wid in ("w1", "w2"):
+        row = out["waves"][wid]
+        assert row["state"] == "FAILED" and row["custody_held"] is True and row["job_dir"] == "job-w1"
+        assert row["broker_hold"] and row["reason"].startswith("CUSTODY_HELD")
+
+
+def test_speed_t_a_shot_the_spec_dropped_is_not_held_with_the_live_producer(tmp_path):
+    plan = make_plan(tmp_path, [wave("w1"), wave("w3", ids=["s2"])], accounts=("A", "B"))
+    seed_journal(Path(plan["logs_dir"]), entry("w1", producer_pid=LIVE_PID, ids=["s1", "s2"], spec_dropped=["s2"],
+                                               spec_dropped_reason="SPEC_FAILED: s2"))
+    out = run(plan, Fake())
+    w1 = out["waves"]["w1"]
+    assert w1["custody_held"] is True and w1["spec_dropped"] == ["s2"] and w1["spec_dropped_reason"] == "SPEC_FAILED: s2"
+    assert out["waves"]["w3"]["state"] == "DONE"
+
+
 def test_speed_t_held_row_names_a_job_even_when_prepare_gave_no_job_id(tmp_path):
     class NoJobId(Fake):
         def __call__(self, argv, cwd, env, stdin_text, err_path, on_start=None):
