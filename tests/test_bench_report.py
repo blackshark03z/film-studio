@@ -227,3 +227,172 @@ def test_bench_shot_set_doc_has_all_twelve_archetypes():
         assert required in low, f"missing archetype {required!r} in BENCH_SHOT_SET.md"
     for shot_id in ("S509", "S102", "SH084__st_3faccf6f8628", "S911", "S702", "SH120", "S019", "SC01_g1", "SH017", "SH011", "S201", "SA28"):
         assert shot_id in text, f"missing shot id {shot_id!r} in BENCH_SHOT_SET.md"
+
+
+def test_r1_high_a_json_refuses_project_targets_and_input_files(tmp_path: Path):
+    proj = tmp_path / "proj"
+    (proj / "MASTER_OUTPUT").mkdir(parents=True)
+    lock_file = proj / "MASTER_OUTPUT" / "master_lock.json"
+    lock_bytes = json.dumps({"duration_s": 60.0, "master_mp4": "m.mp4"}).encode("utf-8")
+    lock_file.write_bytes(lock_bytes)
+    (proj / "timings.jsonl").write_text(
+        json.dumps({"schema": 1, "stage": "assemble", "status": "OK", "start": "2026-11-27T10:00:00Z", "end": "2026-11-27T10:01:00Z", "wall_s": 60.0}) + "\n",
+        encoding="utf-8",
+    )
+    ext_lock = tmp_path / "external_lock.json"
+    ext_lock.write_bytes(lock_bytes)
+    logs_dir = tmp_path / "logs"
+    (logs_dir / "r1").mkdir(parents=True)
+    (logs_dir / "r1" / "runner_state.json").write_text(json.dumps({"wall_s": 10.0}), encoding="utf-8")
+
+    before_proj = _tree_state(proj)
+    forbidden = [
+        ([str(proj), "--json", str(lock_file)], "inside project master_lock"),
+        ([str(proj), "--json", str(proj / "new_dir" / "out.json")], "new subdir inside project"),
+        ([str(proj), "--json", str(proj / ".." / "proj" / "timings.jsonl")], "dotdot into timings.jsonl"),
+        ([str(proj), "--master-lock", str(ext_lock), "--json", str(ext_lock)], "explicit external master_lock"),
+        ([str(proj), "--logs", str(logs_dir), "--json", str(logs_dir / "r1" / "runner_state.json")], "inside --logs"),
+    ]
+    for argv, label in forbidden:
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "bench_report.py"), *argv],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 2, f"{label}: expected rc=2, got {proc.returncode} ({proc.stderr})"
+        assert "error:" in proc.stderr.lower(), label
+
+    assert _tree_state(proj) == before_proj
+    assert ext_lock.read_bytes() == lock_bytes
+
+
+def test_r1_high_b_runner_states_never_leak_sentinel_account_id(tmp_path: Path):
+    sentinel = "REVIEW_ACCOUNT_SENTINEL_X99"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    (proj / "timings.jsonl").write_text(
+        json.dumps({
+            "schema": 1,
+            "stage": "lane_producer",
+            "kind": f"video_{sentinel}",
+            "account": sentinel,
+            "reason": f"halted on {sentinel}",
+            "status": f"FAIL_{sentinel}",
+            "start": "2026-11-27T10:00:00Z",
+            "end": "2026-11-27T10:02:00Z",
+            "wall_s": 120.0,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    logs_dir = tmp_path / "runner_logs"
+    run_sub = logs_dir / f"run_{sentinel}"
+    run_sub.mkdir(parents=True)
+    (run_sub / "runner_state.json").write_text(
+        json.dumps({
+            "wall_s": 125.0,
+            "accounts": {sentinel: {"busy_s": 100.0, "idle_s": 25.0}},
+            "counts": {"done": 1, "failed": 1, sentinel: 7},
+            "stop_reason": f"halted after w_1 on {sentinel}",
+            "waves": {
+                f"wave_{sentinel}": {"state": "FAILED", "intake_code": f"ERR_{sentinel}"},
+                "wave_ok": {"state": "DONE", "intake_code": "PRODUCTION_HALT"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    out_json = tmp_path / "safe_out.json"
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "bench_report.py"), str(proj), "--logs", str(logs_dir), "--json", str(out_json)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    raw_json = out_json.read_text(encoding="utf-8")
+    assert sentinel not in proc.stdout
+    assert sentinel not in raw_json
+    doc = json.loads(raw_json)
+    assert len(doc["runs"]) == 1
+    run0 = doc["runs"][0]
+    assert run0["stop_kind"] == "HALTED"
+    assert "stop_reason" not in run0
+    assert run0["waves_failed_count"] == 1
+    assert run0["counts"] == {"done": 1, "failed": 1}
+    assert run0["intake_codes"] == ["OTHER", "PRODUCTION_HALT"]
+
+
+def test_r1_high_c_lane_run_wrapper_kept_in_wall_time_union(tmp_path: Path):
+    proj = tmp_path / "proj_lane_run"
+    proj.mkdir()
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    # Reproduction from REVIEW_r1.md #3: lane_run=[0, 1200], two atomic spans [0, 60] and [1140, 1200], master 60s.
+    rows = [
+        {"schema": 1, "stage": "lane_run", "status": "OK", "start": "2026-11-27T10:00:00Z", "end": "2026-11-27T10:20:00Z", "wall_s": 1200.0},
+        {"schema": 1, "stage": "lane_producer", "kind": "stills", "wave_id": "w1", "status": "OK", "start": "2026-11-27T10:00:00Z", "end": "2026-11-27T10:01:00Z", "wall_s": 60.0},
+        {"schema": 1, "stage": "lane_producer", "kind": "video", "wave_id": "w2", "status": "OK", "start": "2026-11-27T10:19:00Z", "end": "2026-11-27T10:20:00Z", "wall_s": 60.0},
+    ]
+    (proj / "timings.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    rep = bench_report.build_report(proj)
+    assert rep["status"] == "OK"
+    assert rep["wall_s"]["total"] == pytest.approx(1200.0)
+    assert rep["wall_s"]["first_pass"] == pytest.approx(1200.0)
+    assert rep["wall_min_per_film_min"]["total"] == pytest.approx(20.0)
+    assert rep["wall_min_per_film_min"]["meets_gate_15"] is False
+    assert rep["wall_min_per_film_min"]["meets_target_10"] is False
+    # Atomic rows refine per-stage share against the true 1200s wall (120 / 1200 = 10.0%).
+    by_stage = {s["stage"]: s for s in rep["stage_shares"]}
+    assert "lane_run" not in by_stage
+    assert by_stage["lane_producer"]["union_s"] == pytest.approx(120.0)
+    assert by_stage["lane_producer"]["wall_share_pct"] == pytest.approx(10.0)
+
+
+def test_r1_high_d_empty_timings_or_since_filtered_returns_no_data(tmp_path: Path):
+    proj = tmp_path / "proj_nodata"
+    proj.mkdir()
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 120.0}), encoding="utf-8")
+    (proj / "timings.jsonl").write_text("", encoding="utf-8")
+
+    rep_empty = bench_report.build_report(proj)
+    assert rep_empty["status"] == "NO_DATA"
+    assert rep_empty["rows_total"] == 0
+    assert rep_empty["wall_min_per_film_min"]["status"] == "NO_DATA"
+    assert rep_empty["wall_min_per_film_min"]["total"] is None
+    assert rep_empty["wall_min_per_film_min"]["first_pass"] is None
+    assert rep_empty["wall_min_per_film_min"]["meets_gate_15"] is False
+    assert rep_empty["wall_min_per_film_min"]["meets_target_10"] is False
+    assert "NO_DATA" in bench_report.format_report_text(rep_empty)
+
+    # Non-empty file (including a row missing `start`) completely filtered out by `--since`.
+    rows = [
+        {"schema": 1, "stage": "lane_onboard", "start": None, "end": "2026-11-23T13:39:20Z", "wall_s": 5.0, "status": "OK"},
+        {"schema": 1, "stage": "assemble", "start": "2026-11-27T10:00:00Z", "end": "2026-11-27T10:05:00Z", "wall_s": 300.0, "status": "OK"},
+    ]
+    (proj / "timings.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    rep_filtered = bench_report.build_report(proj, since="2099-01-01T00:00:00Z")
+    assert rep_filtered["status"] == "NO_DATA"
+    assert rep_filtered["rows_total"] == 0
+    assert rep_filtered["wall_min_per_film_min"]["total"] is None
+    assert rep_filtered["wall_min_per_film_min"]["meets_gate_15"] is False
+    assert rep_filtered["wall_min_per_film_min"]["meets_target_10"] is False
+
+
+def test_r1_high_e_parent_qc_spans_unioned_before_overlap(tmp_path: Path):
+    proj = tmp_path / "proj_qc_union"
+    proj.mkdir()
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0}), encoding="utf-8")
+    # Reproduction from REVIEW_r1.md #5:
+    # Both `lane_qc_async` and `intake_qc` (rework) cover [61, 64] (3s); `qc_audit` covers [60, 70] (10s).
+    # True union overlap is 3s / 10s = 30% (< 50%), so `qc_audit` must stay first_pass (NOT summed to 60%).
+    rows = [
+        {"schema": 1, "stage": "lane_qc_async", "wave_id": "w1_o1", "status": "OK", "start": "2026-11-27T10:01:01Z", "end": "2026-11-27T10:01:04Z", "wall_s": 3.0},
+        {"schema": 1, "stage": "intake_qc", "wave_id": "w1_o1", "status": "OK", "start": "2026-11-27T10:01:01Z", "end": "2026-11-27T10:01:04Z", "wall_s": 3.0},
+        {"schema": 1, "stage": "qc_audit", "status": "OK", "start": "2026-11-27T10:01:00Z", "end": "2026-11-27T10:01:10Z", "wall_s": 10.0},
+    ]
+    (proj / "timings.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    rep = bench_report.build_report(proj)
+    assert "parent_qc_window" not in rep["classification_sources"]
+    assert rep["wall_s"]["first_pass"] == pytest.approx(10.0)
+    assert rep["wall_s"]["rework_union"] == pytest.approx(3.0)
+    assert rep["wall_s"]["total"] == pytest.approx(10.0)
