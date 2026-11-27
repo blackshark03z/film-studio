@@ -1067,6 +1067,7 @@ class ScreenplayCompiler:
                        ).get("locked_rule")
         causal_warnings: List[str] = []
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
+        scene_boundary_on = (bible.get("world_rules") or {}).get("scene_boundary_v1") is True   # default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
         silent_mouth_on = (bible.get("world_rules") or {}).get("silent_mouth_v1") is True   # default OFF
         wording_on = (bible.get("world_rules") or {}).get("wording_lint_v1") is True   # default OFF
@@ -1839,6 +1840,17 @@ class ScreenplayCompiler:
             transition_out_raw = str(b.get("transition_out") or "").strip()
             if transition_out_raw:
                 shots[-1]["transition_out"] = transition_out_raw
+            if scene_boundary_on:   # scene_boundary_v1: what the shared scene boundary reads from the beat (default OFF)
+                shots[-1]["scene_transition_in"] = str(b.get("transition_in") or "cut")
+                _b_cont = b.get("continuity") if isinstance(b.get("continuity"), dict) else {}
+                if _b_cont.get("time_jump"):
+                    shots[-1]["time_jump"] = True
+                if str(b.get("scene_id") or "").strip():
+                    shots[-1]["scene_id"] = str(b["scene_id"]).strip()
+                _b_dp = b.get("director_pass") if isinstance(b.get("director_pass"), dict) else {}
+                if _b_dp.get("inserted"):
+                    shots[-1]["director_pass"] = {
+                        k: _b_dp[k] for k in ("inserted", "class", "anchor_beat_id") if k in _b_dp}
             if isinstance(b.get("speaker_id"), str) and b["speaker_id"].strip():
                 shots[-1]["speaker_id"] = b["speaker_id"].strip()
             if "enforce_speaker_lip_qc" in b and isinstance(b["enforce_speaker_lip_qc"], bool):

@@ -24,11 +24,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
+    from studio_face import scene_boundary as _sb
     from . import causal_state as _causal
     from .design_check import MANIFEST_NAME, _sha256, outstanding_wave_conflicts, render_fingerprint, resolve_paths
     from .film_ledger_lock import film_ledger_lock
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
+    from studio_face import scene_boundary as _sb
     from core import causal_state as _causal
     from core.design_check import MANIFEST_NAME, _sha256, outstanding_wave_conflicts, render_fingerprint, resolve_paths
     from core.film_ledger_lock import film_ledger_lock
@@ -323,8 +325,15 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
     character_ledger = causal and _causal.character_state_enabled(bible)  # WP-E: per-character state keys in state_in
     derivation = DERIVATION + 1 if isinstance(_rules, dict) and _rules.get(_causal.MF2_KEY) is True else DERIVATION
     scene_props: set = set()
+    ordered = _order_sorted(list(shots))
+    # scene_boundary_v1 (default OFF): where a scene starts is the shared helper's call (a time jump, a scene-card overlay,
+    # an authored scene_id), the same as director_pass / blocking / scene_row_review. A chain or state still never crosses
+    # a change of place, so a location / chapter change also starts a scene here.
+    sb_opens: Optional[List[bool]] = None
+    if _sb.enabled(bible):
+        sb_opens = [_sb.opens_scene(ordered, i, lambda s: beats_by_id.get(str(s.get("beat_id")))) for i in range(len(ordered))]
 
-    for shot in _order_sorted(list(shots)):
+    for shot_i, shot in enumerate(ordered):
         shot_causal = causal and isinstance(shot.get("state_in"), dict)
         sid = str(shot.get("shot_id"))
         chapter_id = str(shot.get("chapter_id") or "")
@@ -345,6 +354,8 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
             or bool(shot.get("is_flashback")) != bool(prev.get("is_flashback"))
             or bool(cont.get("time_jump"))
         )
+        if sb_opens is not None:
+            new_scene = sb_opens[shot_i] or prev is None or chapter_id != str(prev.get("chapter_id") or "")                 or location != str(prev.get("location") or "")
         if new_scene:
             scene_no += 1
             held = {}

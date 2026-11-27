@@ -2084,19 +2084,19 @@ def cmd_scene_review(args) -> int:
     pdir = Path(args.project_dir)
     manifest, _bible = _load_manifest_and_bible(pdir)
     if args.action == "build":
-        data = _scene_review.build(pdir, manifest)
+        data = _scene_review.build(pdir, manifest, bible=_bible)
         print(json.dumps({"verdict_file": str(pdir / _scene_review.VERDICT_FILE),
                           "scenes": {k: {"shots": len(v["shots"]), "sheet": v.get("sheet", ""),
                                          "missing_clips": v["missing_clips"]} for k, v in data["scenes"].items()}},
                          indent=2, ensure_ascii=False))
         return 0
     if args.action == "check":
-        statuses = _scene_review.check(pdir, manifest)
+        statuses = _scene_review.check(pdir, manifest, bible=_bible)
         print(json.dumps(statuses, indent=2, ensure_ascii=False))
         return 1 if _scene_review.blocking(statuses) else 0
     try:
         rec = _scene_review.record(pdir, manifest, args.scene or "", args.verdict or "", args.evidence or "",
-                                   args.reviewer or "", self_review=bool(args.self_review))
+                                   args.reviewer or "", self_review=bool(args.self_review), bible=_bible)
     except ValueError as exc:
         print(json.dumps({"success": False, "error": "SCENE_REVIEW_INVALID", "message": str(exc)}, ensure_ascii=False))
         return 2
@@ -2247,10 +2247,10 @@ def _assemble(args) -> int:
     cut_ids: Set[str] = set()
     if _scene_review.enabled(bible):
         # S1 group 14 (flag scene_row_review_v1): each scene row is reviewed as one row BEFORE the master (C10 / C11).
-        statuses = _scene_review.check(pdir, manifest, clip_map)
+        statuses = _scene_review.check(pdir, manifest, clip_map, bible=bible)
         held = _scene_review.blocking(statuses)
         if held:
-            _scene_review.build(pdir, manifest, clips=clip_map)   # sheets + facts for the reviewer; verdicts are kept
+            _scene_review.build(pdir, manifest, clips=clip_map, bible=bible)   # sheets + facts for the reviewer; verdicts are kept
             print(json.dumps({
                 "success": False,
                 "error": "SCENE_REVIEW_PENDING",
@@ -2261,7 +2261,7 @@ def _assemble(args) -> int:
                            "`scene-review record`; RESTAGE is fixed at stage 3, not by assembling. Nothing was assembled.",
             }, indent=2, ensure_ascii=False))
             return 1
-        cut_ids = set(_scene_review.cut_shot_ids(manifest, statuses))   # a scene recorded CUT is not in the master
+        cut_ids = set(_scene_review.cut_shot_ids(manifest, statuses, bible))   # a scene recorded CUT is not in the master
         if cut_ids:
             print(f"[!] scene review: CUT scene shots left out of the master: {', '.join(sorted(cut_ids))}", file=sys.stderr)
             manifest = {**manifest, "shots": [x for x in manifest.get("shots", []) if str(x.get("shot_id")) not in cut_ids]}

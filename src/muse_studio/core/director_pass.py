@@ -24,6 +24,7 @@ REACTION); inserted shots reuse the ``cutaway_type`` / ``shot_role`` values of `
 from __future__ import annotations
 
 import argparse
+import contextvars
 import copy
 import json
 import re
@@ -32,6 +33,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+from studio_face import scene_boundary as _sb
 
 SCHEMA_VERSION = "director-pass-v1"
 
@@ -84,13 +87,7 @@ def size_class(framing: Any) -> str:
 _DETERMINER_START = re.compile(r"\s+(?:the|a|an|her|his|their|its|my|this|that)\b", re.I)
 _NEW_PLACE_LINE = re.compile(r"(?:In|At|Inside|Outside|Across)\b")
 _VEHICLE = re.compile(r"\b(?:car|taxi|truck|van|bus)\b", re.I)
-_TIME_CUE = re.compile(
-    r"\b(?:(?:\w+|\d+) (?:minutes?|hours?|days?|weeks?|months?|years?) (?:later|after|behind)"
-    r"|later|that (?:evening|night|morning|afternoon)|next (?:morning|day|week|evening)|the following \w+"
-    r"|within \d+ (?:hours?|days?)|at \d{1,2}:\d{2}|late at night|at (?:dawn|sunrise|sunset|dusk|night)"
-    r"|in the (?:morning|evening)|meanwhile)\b",
-    re.I,
-)
+_TIME_CUE = _sb.TIME_CUE   # one pattern for every stage (moved unchanged to studio_face.scene_boundary)
 _ARRIVE = re.compile(
     r"\b(?:arriv\w*|enter\w*|walk\w*|step\w* (?:in|onto|into|out|off|up)|appear\w*|approach\w*|come\w* in|"
     r"push\w* (?:in|out|through)|turn\w* the corner|run\w*|hurr\w*|rush\w*|stride\w*)\b",
@@ -465,8 +462,23 @@ def _opens_time(beats: List[Dict[str, Any]], i: int) -> bool:
     return bool(_time_cue(beats[i])) and not (i and _fill_class(beats[i - 1]) == "time")
 
 
+# scene_boundary_v1 (default OFF): set for the duration of ``validate`` / ``run_director_pass`` when the film's flag is on.
+# Then every run / scene / establishing decision below reads the shared boundary (``studio_face.scene_boundary``).
+_SB_ON: "contextvars.ContextVar[bool]" = contextvars.ContextVar("director_pass_scene_boundary_v1", default=False)
+
+
+def _stamp_scenes(beats: List[Dict[str, Any]]) -> None:
+    """scene_boundary_v1: write the shared scene id into every beat's ``scene_id`` (in place; callers pass their own
+    copies). Idempotent: a beat that already carries the id keeps it, so ``_scene_key`` and the fills copied from an
+    anchor (``_base_fill`` copies ``scene_id``) agree with the shared boundary."""
+    for b, sid in zip(beats, _sb.scene_ids(beats)):
+        b["scene_id"] = sid
+
+
 def _runs(beats: List[Dict[str, Any]]) -> List[Tuple[int, int]]:
     """Index ranges [start, end) of consecutive beats at one location, chapter and time."""
+    if _SB_ON.get():
+        return _sb.runs(beats)
     runs: List[Tuple[int, int]] = []
     start = 0
     for i in range(1, len(beats) + 1):
@@ -751,7 +763,7 @@ def _max_run(beats: List[Dict[str, Any]], classes: frozenset) -> int:
     best = cur = 0
     prev_run_key = None
     for b in beats:
-        key = (_t(b.get("location")), _t(b.get("chapter_id")))
+        key = _scene_key(b) if _SB_ON.get() else (_t(b.get("location")), _t(b.get("chapter_id")))
         if key != prev_run_key:
             cur = 0
         prev_run_key = key
@@ -772,6 +784,14 @@ def _finding(code: str, beat: Optional[Dict[str, Any]], detail: str, severity: s
 def validate(beats: List[Dict[str, Any]], bible: Dict[str, Any],
              config: Optional[DirectorPassConfig] = None) -> List[Dict[str, Any]]:
     """Deterministic directing findings on a beat list (read-only)."""
+    if _sb.enabled(bible) and not _SB_ON.get():   # scene_boundary_v1: judge on the shared boundary, never mutate the input
+        stamped = [dict(b) for b in beats]
+        _stamp_scenes(stamped)
+        token = _SB_ON.set(True)
+        try:
+            return validate(stamped, bible, config)
+        finally:
+            _SB_ON.reset(token)
     cfg = config or DirectorPassConfig()
     cast = _Cast(bible)
     findings: List[Dict[str, Any]] = []
@@ -856,6 +876,8 @@ def _needs_establishing(beats, runs) -> List[Tuple[int, int, str]]:
         seen[chapter].add(loc)
         if time_cue:
             out.append((start, end, f"time jump '{time_cue.group(0)}'"))
+        elif _SB_ON.get() and isinstance(b.get("continuity"), dict) and b["continuity"].get("time_jump"):
+            out.append((start, end, "time jump (continuity.time_jump)"))
         elif new_place:
             out.append((start, end, "first time at this location in the chapter"))
     return out
@@ -1020,9 +1042,17 @@ def run_director_pass(
     drafter: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Return {beats, added, adjusted, rejected, findings_before, findings_after, stats_before, stats_after}."""
+    if _sb.enabled(bible) and not _SB_ON.get():   # scene_boundary_v1: the whole pass reads the shared boundary
+        token = _SB_ON.set(True)
+        try:
+            return run_director_pass(beats, bible, config, drafter)
+        finally:
+            _SB_ON.reset(token)
     cfg = config or DirectorPassConfig()
     cast = _Cast(bible)
     source = [copy.deepcopy(b) for b in beats if not (b.get("director_pass") or {}).get("inserted")]
+    if _SB_ON.get():
+        _stamp_scenes(source)   # scene_boundary_v1: each beat carries its shared scene id; fills copy it from their anchor
     split_before = _restore_split_lines(source)   # line_split_v1: every planner sees the whole line
     findings_before = validate(source, bible, cfg)
     stats_before = stats(source)
@@ -1135,7 +1165,8 @@ def _can_touch(b: Dict[str, Any], cfg: DirectorPassConfig) -> bool:
 def _same_setup(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     """Same place and the same single person: an equal framing between them is a jump cut."""
     ca, cb = a.get("characters_present") or [], b.get("characters_present") or []
-    return (_t(a.get("location")) == _t(b.get("location")) and len(ca) == 1 and ca == cb
+    return ((not _SB_ON.get() or _scene_key(a) == _scene_key(b))
+            and _t(a.get("location")) == _t(b.get("location")) and len(ca) == 1 and ca == cb
             and _t(a.get("camera_angle")).lower() == _t(b.get("camera_angle")).lower())
 
 
@@ -1421,6 +1452,8 @@ def _base_fill(anchor: Dict[str, Any], cls: str, n: int, cfg: DirectorPassConfig
         k: anchor[k] for k in ("chapter_id", "chapter_title", "scene_id", "location", "wardrobe_override")
         if k in anchor
     }
+    if _SB_ON.get() and "is_flashback" in anchor:
+        beat["is_flashback"] = anchor["is_flashback"]
     if location and location != anchor.get("location"):
         beat["location"] = location
     else:
