@@ -55,6 +55,8 @@ try:
     from . import director_wiring as _dw
     from . import blocking as _blocking
     from . import story_fact_audit as _sfa
+    from . import set_facts_guard as _sfguard
+    from . import a1_fields as _a1
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core import preprod_review as R
@@ -62,6 +64,8 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import director_wiring as _dw
     from core import blocking as _blocking
     from core import story_fact_audit as _sfa
+    from core import set_facts_guard as _sfguard
+    from core import a1_fields as _a1
 
 FLAG = "model_first_preprod_v1"
 # Directing flags `finish` writes into world_rules when FLAG is on (the set farmer25_s3 ran with, minus the provider
@@ -82,6 +86,7 @@ EXIT_PASS, EXIT_WAIT, EXIT_REJECTED, EXIT_ERROR, EXIT_WARN, EXIT_BLOCKED = 0, 2,
 BEAT_FIELDS = ("opening_state", "action_summary", "framing", "gaze", "gaze_target", "listener_anchor", "listener_side",
                "addressee", "characters_present", "prop_states", "camera_angle", "subtext", "foreground_element",
                "location", "blocking", "time_of_day", "scene_card_overlay")
+CRAFT_FIELDS = ("scene_turn", "performance", "emotion")  # craft_s2_v1 only: the fix for SCENE_TURN_COUNT and friends
 CAPTION_MAX = 64  # scene_card_overlay: one line the master burns in for <= 2.6 s; 64 chars read in it at 25 cps
 TEXT_FIELDS = ("dialogue", "narration", "sound_cues")
 CHAR_ATTRS = ("injury", "wet", "dirty", "wardrobe")
@@ -267,15 +272,26 @@ def _caption_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[
     return errs
 
 
-def _whitelist_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]]) -> List[str]:
-    """A beat id present before and after keeps every field outside the whitelist."""
+def _craft_on(bible: Optional[Mapping[str, Any]]) -> bool:
+    rules = (bible or {}).get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get("craft_s2_v1") is True
+
+
+def patch_fields(bible: Optional[Mapping[str, Any]]) -> Tuple[str, ...]:
+    """The beat fields a patch may set for this film (``CRAFT_FIELDS`` join only with craft_s2_v1 on)."""
+    return BEAT_FIELDS + CRAFT_FIELDS if _craft_on(bible) else BEAT_FIELDS
+
+
+def _whitelist_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]],
+                     bible: Optional[Mapping[str, Any]] = None, extra: Sequence[str] = ()) -> List[str]:
+    """A beat id present before and after keeps every field outside the whitelist (``extra``: fields another op owns)."""
     old = {b["beat_id"]: b for b in before}
     errs: List[str] = []
     for b in after:
         o = old.get(b["beat_id"])
         if o is None:
             continue
-        keys = (set(o) | set(b)) - set(BEAT_FIELDS) - set(_DERIVED)
+        keys = (set(o) | set(b)) - set(patch_fields(bible)) - set(_DERIVED) - set(extra)
         bad = sorted(k for k in keys if o.get(k) != b.get(k))
         if bad:
             errs.append(f"{b['beat_id']}: fields outside the whitelist changed: {bad}")
@@ -354,11 +370,15 @@ def _field_value(key: str, value: Any, bible: Mapping[str, Any]) -> Any:
         if not text or len(text) > CAPTION_MAX:
             raise PatchError(f"scene_card_overlay must be one line of at most {CAPTION_MAX} characters")
         return text
-    if key in BEAT_FIELDS:
+    if key == "scene_turn" and _craft_on(bible):
+        if not isinstance(value, bool):
+            raise PatchError("scene_turn must be true or false")
+        return value
+    if key in BEAT_FIELDS or (key in CRAFT_FIELDS and _craft_on(bible)):
         if not _nonempty(value):
             raise PatchError(f"{key} must be a non-empty string")
         return value.strip()
-    raise PatchError(f"field {key} is not allowed in a patch (allowed: {', '.join(BEAT_FIELDS)})")
+    raise PatchError(f"field {key} is not allowed in a patch (allowed: {', '.join(patch_fields(bible))})")
 
 
 def _contract(b: Dict[str, Any], bible: Mapping[str, Any]) -> None:
@@ -449,6 +469,10 @@ def _op_merge(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mapping
     speakers = {b.get("speaker") for b in group if b.get("dialogue")}
     if len(speakers) > 1:
         raise PatchError(f"merge beats {ids} have more than one speaker")
+    if _a1.enabled(bible):
+        clash = _a1.merge_conflict(group)
+        if clash:
+            raise PatchError(f"merge beats {ids} {clash}")
     first = group[0]
     m = copy.deepcopy(next((b for b in group if b.get("dialogue")), first))
     for k in ("beat_id", "shot_id", "chapter_id", "chapter_title", "scene_id", "location", "framing",
@@ -480,6 +504,9 @@ def _op_merge(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mapping
     m["source_start_s"] = min(b.get("source_start_s", 0.0) for b in group)
     m["source_end_s"] = max(b.get("source_end_s", 0.0) for b in group)
     m["mf_merged_from"] = [b["beat_id"] for b in group]
+    if _a1.enabled(bible):
+        _a1.copy_scene(m, first)
+        _a1.union_knowledge(m, group)
     taken = {b["beat_id"] for b in beats}
     m["beat_id"] = _new_id(first["beat_id"], "merge", taken)
     m["shot_id"] = _new_id(str(first.get("shot_id") or first["beat_id"]), "merge", {b.get("shot_id") for b in beats})
@@ -535,6 +562,8 @@ def _op_split(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mapping
         nb["source_start_s"] = round(min(s["start_s"] for s in segs), 2)
         nb["source_end_s"] = round(max(s["end_s"] for s in segs), 2)
         nb["mf_split_from"] = b["beat_id"]
+        if _a1.enabled(bible) and n > 1:
+            _a1.strip_knowledge(nb)
         nb["beat_id"] = _new_id(b["beat_id"], "split", taken)
         nb["shot_id"] = _new_id(str(b.get("shot_id") or b["beat_id"]), "split", taken_shots)
         taken.add(nb["beat_id"])
@@ -571,6 +600,8 @@ def _op_bridge(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mappin
         if scene not in {b.get("scene_id") for b in beats}:
             raise PatchError(f"bridge scene_id {scene!r} is not an existing scene")
         nb["scene_id"] = scene
+    if _a1.enabled(bible):
+        _a1.copy_scene(nb, next((b for b in beats if nb.get("scene_id") and b.get("scene_id") == nb["scene_id"]), a))
     _set_fields(nb, rest, bible)
     nb = {"beat_id": nb.pop("beat_id"), "shot_id": nb.pop("shot_id"), **nb}
     beats.insert(i + 1, nb)
@@ -627,10 +658,14 @@ def _op_prop(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapp
     """``locations`` (bible location ids) and/or ``holder_tracking`` ({beat or chapter id: character id | "none"})
     of one props_ledger entry; prop_holder_v1 carries the holder into every shot."""
     pid, locs, holders = op.get("prop_id"), op.get("locations"), op.get("holder_tracking")
+    craft_s2 = (bible.get("world_rules") or {}).get("craft_s2_v1") is True
+    desc = op.get("description") if craft_s2 else None
     if pid not in _prop_ids(bible):
         raise PatchError(f"prop {pid!r} is not a props_ledger id")
-    if locs is None and holders is None:
+    if locs is None and holders is None and desc is None:
         raise PatchError("prop needs locations and/or holder_tracking")
+    if craft_s2 and "description" in op and (not _nonempty(desc) or not R._SIZE_WORDS.search(desc)):
+        raise PatchError("prop description must be non-empty text with physical size (e.g. palm-sized or 20 cm)")
     if locs is not None and (not isinstance(locs, list) or not locs
                              or not all(isinstance(x, str) and x in _loc_ids(bible) for x in locs)):
         raise PatchError("prop locations must be a non-empty list of bible location ids")
@@ -643,6 +678,8 @@ def _op_prop(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]], op: Mapp
             raise PatchError("prop holder_tracking must map beat / chapter ids to a character id or \"none\"")
     for p in bible["props_ledger"]:
         if p.get("id") == pid:
+            if desc is not None:
+                p["description"] = desc.strip()
             if locs is not None:
                 p["locations"] = list(dict.fromkeys(locs))
             if holders is not None:
@@ -665,6 +702,26 @@ def _op_scene_blocking(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]]
     norm = {c: _blocking._norm_mark(m) for c, m in marks.items()}
     sb[key] = {"present": list(dict.fromkeys(present)), **({"marks": norm} if norm else {})}
     bible["scene_blocking"] = sb
+
+
+def _op_location_facts(bible: Dict[str, Any], op: Mapping[str, Any], answering: bool) -> None:
+    """Replace one location's ``set_facts`` / ``reverse_facts`` (set_facts_guard_v1). The no-character rule is checked
+    at answer time; a replayed patch is judged by the review gate."""
+    lid, field, facts = op.get("location_id"), op.get("field"), op.get("facts")
+    if not isinstance(lid, str) or lid not in _loc_ids(bible):
+        raise PatchError(f"location {lid!r} is not a bible location id")
+    if field not in _sfguard.FIELDS:
+        raise PatchError(f"location_facts field must be one of {_sfguard.FIELDS}")
+    if not isinstance(facts, list) or not all(_nonempty(f) for f in facts) or (field == "set_facts" and not facts):
+        raise PatchError("location_facts needs facts: a list of non-empty strings (set_facts: at least one)")
+    if answering:
+        for fact in facts:
+            who = _sfguard.named_in(fact, bible)
+            if who:
+                raise PatchError(f"location_facts still names {', '.join(who)}: {fact!r}")
+    for loc in bible["locations"]:
+        if loc.get("id") == lid:
+            loc[field] = [f.strip() for f in facts]
 
 
 def _resync_ledger(bible: Dict[str, Any], before: Sequence[Mapping[str, Any]],
@@ -697,10 +754,12 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
     errs: List[str] = []
     if not isinstance(ops, list):
         return bible, beats, rec, ["ops must be a list"]
+    # location_facts / story_fields: offered with their flag on; a replayed (accepted) patch is never refused here
+    allowed = OPS + tuple(m.OP for m in (_sfguard, _a1) if open_keys is None or m.enabled(bible))
     for n, op in enumerate(ops):
         tag = f"ops[{n}]"
-        if not isinstance(op, dict) or op.get("op") not in OPS:
-            errs.append(f"{tag}: op must be one of {OPS}")
+        if not isinstance(op, dict) or op.get("op") not in allowed:
+            errs.append(f"{tag}: op must be one of {OPS if open_keys is None else allowed}")
             continue
         kind = op["op"]
         try:
@@ -728,6 +787,12 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
                 _op_prop(nb, nbeats, op)
             elif kind == "scene_blocking":
                 _op_scene_blocking(nb, nbeats, op)
+            elif kind == _sfguard.OP:
+                _op_location_facts(nb, op, open_keys is not None)
+            elif kind == _a1.OP:
+                problem = _a1.apply_op(nb, nbeats, op, open_keys is not None)
+                if problem:
+                    raise PatchError(problem)
             elif kind == "owner_question":
                 if not _nonempty(op.get("question")):
                     raise PatchError("owner_question needs a question")
@@ -751,7 +816,7 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
         b.pop("_before_present", None)
     if not errs:
         errs.extend(source_guard(beats, nbeats, segments))
-        errs.extend(_whitelist_guard(beats, nbeats))
+        errs.extend(_whitelist_guard(beats, nbeats, bible, _a1.BEAT_KEYS if _a1.enabled(nb) else ()))
         errs.extend(_caption_guard(beats, nbeats, fact_source if fact_source is not None else segments))
     if errs:
         return bible, beats, rec, errs
@@ -799,7 +864,8 @@ def severity_of(f: Mapping[str, Any]) -> str:
 
 
 def finding_key(f: Mapping[str, Any]) -> str:
-    return "|".join(str(f.get(k) or "-") for k in ("source", "class", "beat_id", "shot_id"))
+    key = "|".join(str(f.get(k) or "-") for k in ("source", "class", "beat_id", "shot_id"))
+    return f"{key}|{f['fact_ref']}" if f.get("fact_ref") else key  # several bible facts share the other four
 
 
 def open_findings(project_dir: Path) -> List[Dict[str, Any]]:
@@ -969,11 +1035,18 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
     lines += [f"- `{f['key']}` | {f['s']} ({f.get('severity')}) | {f.get('finding')}"
               + (f" | lens patch proposal: {json.dumps(f['patch'], ensure_ascii=False)}" if f.get("patch") else "")
               for f in findings] or ["- none"]
+    if _sfguard.enabled(bible) and any(f.get("class") == _sfguard.CODE for f in findings):
+        lines += ["", *_sfguard.task_lines(bible)]
+    if _a1.enabled(bible) and any(f.get("class") in _a1.CODES for f in findings):
+        lines += ["", *_a1.task_lines(bible, beats)]
     if rejected:
         lines += ["", "## Your previous answer was REJECTED - fix these and answer again", ""]
         lines += [f"- {r}" for r in rejected]
-    lines += ["", _RULES.format(fields=", ".join(BEAT_FIELDS), caption_max=CAPTION_MAX, framings=", ".join(P.FRAMINGS),
+    lines += ["", _RULES.format(fields=", ".join(patch_fields(bible)), caption_max=CAPTION_MAX, framings=", ".join(P.FRAMINGS),
                                 answer=director_answer(project_dir, rnd), rnd=rnd)]
+    if (bible.get("world_rules") or {}).get("craft_s2_v1") is True:
+        lines += ["", "craft_s2_v1: prop ops may set `description`; include a physical size word or dimension "
+                  "(palm-sized, A4-sheet, 20 cm). Correct scale in the description, preserving the prop's identity."]
     path = director_task(project_dir, rnd)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

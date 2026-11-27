@@ -29,7 +29,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from . import kf_staging
+from . import a1_fields, kf_staging
 from .director_pass import CLOSE, size_class, tightness
 from .screenplay_compiler import ScreenplayCompiler
 
@@ -326,6 +326,8 @@ def merge_beats(
             out.append(deepcopy(group[0]))
             return
         merged = _combine_silent(group, [ctx.trim(b) for b in group])
+        if a1_fields.enabled(bible):   # a1_fields_v1: what is learned in any member happens in the merged clip
+            a1_fields.union_knowledge(merged, group)
         out.append(merged)
         report["merges_by_type"]["silent_chain"] += len(group) - 1
         report["merged"].append({"beat_id": merged["beat_id"], "kind": "silent_chain", "merged_from": merged["merged_from"],
@@ -364,6 +366,8 @@ def merge_beats(
             emit_chain(chain[:-t])
             group = [beats[k] for k in chain[-t:]] + [beats[e]]
             merged = _combine_business_line(group, [ctx.trim(b) for b in group[:-1]])
+            if a1_fields.enabled(bible):
+                a1_fields.union_knowledge(merged, group)
             out.append(merged)
             report["merges_by_type"]["business_line"] += len(group) - 1
             report["merged"].append({"beat_id": merged["beat_id"], "kind": "business_line",

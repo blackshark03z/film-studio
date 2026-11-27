@@ -81,9 +81,12 @@ def _emotions(char: Optional[Mapping[str, Any]]) -> Dict[str, str]:
     return out
 
 
-def emotion_behaviour(char: Optional[Mapping[str, Any]], tone: str) -> Optional[str]:
+def emotion_behaviour(char: Optional[Mapping[str, Any]], tone: str,
+                      emotion: Optional[str] = None) -> Optional[str]:
     """The behaviour of the first emotion of the character's `emotion_line` whose word appears in `tone` (the beat's
     subtext / action / tone text); None when none matches."""
+    if emotion is not None:
+        return _emotions(char).get(emotion.strip().lower())
     text = (tone or "").lower()
     for emotion, behaviour in _emotions(char).items():
         if re.search(rf"(?<!\w){re.escape(emotion)}", text):

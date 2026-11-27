@@ -714,8 +714,9 @@ def _listener_of(b: Dict[str, Any], cast: _Cast, tokens: bool = False) -> Option
 # --------------------------------------------------------------------------------------------- scene turn (WP-F)
 
 def scene_turn_enabled(bible: Optional[Dict[str, Any]]) -> bool:
-    """`world_rules.scene_turn_v1` is JSON true (any other value, or a missing key, is OFF)."""
-    return (((bible or {}).get("world_rules") or {}).get("scene_turn_v1")) is True
+    """Scene turn direction is enabled by JSON true in scene_turn_v1 or craft_s2_v1."""
+    rules = (bible or {}).get("world_rules") or {}
+    return rules.get("scene_turn_v1") is True or rules.get("craft_s2_v1") is True
 
 
 def _authored_turn(b: Dict[str, Any]) -> bool:
@@ -734,6 +735,17 @@ def scene_turns(beats: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
             turn, source = max(idx, key=lambda i: (_peak_score(beats[i], i == idx[-1]), -i)), "peak"
         out[scene] = {"index": turn, "beat_id": beats[turn].get("beat_id"), "source": source}
     return out
+
+
+def scene_turn_findings(beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """WARN on missing/duplicate authored turns after chunks have been joined into scenes."""
+    rows = []
+    for scene, idx in _scenes(beats).items():
+        turns = sum(beats[i].get("scene_turn") is True for i in idx)
+        if turns != 1:
+            rows.append(_finding("SCENE_TURN_COUNT", beats[idx[0]],
+                                 f"{scene}: {turns} authored turns; author exactly one scene_turn: true"))
+    return rows
 
 
 # --------------------------------------------------------------------------------------------- statistics
@@ -798,7 +810,10 @@ def validate(beats: List[Dict[str, Any]], bible: Dict[str, Any],
     findings: List[Dict[str, Any]] = []
     findings += _check_size_budget(beats, cfg)
     findings += _check_runs(beats, cfg)
-    findings += _check_jump_cuts(beats)
+    craft_s2 = (bible.get("world_rules") or {}).get("craft_s2_v1") is True
+    findings += _check_jump_cuts(beats, craft_s2)
+    if craft_s2:
+        findings += scene_turn_findings(beats)
     findings += _check_establishing(beats, cfg)
     findings += _check_screen_direction(beats, cast)
     # silent fills (wides, listeners, inserts) do not break a cause -> action -> result window
@@ -855,10 +870,19 @@ def _check_runs(beats, cfg) -> List[Dict[str, Any]]:
     return rows
 
 
-def _check_jump_cuts(beats) -> List[Dict[str, Any]]:
+def _check_jump_cuts(beats, craft_s2: bool = False) -> List[Dict[str, Any]]:
     rows = []
     for i in range(1, len(beats)):
         a, b = beats[i - 1], beats[i]
+        if craft_s2:
+            from studio_face.kf_drift import planned_step
+            sa, sb = planned_step(a.get("framing")), planned_step(b.get("framing"))
+            if (_same_setup(a, b) and _scene_key(a) == _scene_key(b)
+                    and _t(a.get("chapter_id")) == _t(b.get("chapter_id"))
+                    and sa is not None and sb is not None and abs(sa - sb) < 2):
+                rows.append(_finding("JUMP_CUT", b, "same setup/subject: change size by at least two rungs "
+                                     "or change the camera angle"))
+            continue
         if _same_setup(a, b) and _t(a.get("framing")).lower() == _t(b.get("framing")).lower() \
                 and _t(a.get("chapter_id")) == _t(b.get("chapter_id")):
             rows.append(_finding("JUMP_CUT", b, f"same person, same place, same '{_t(b.get('framing'))}' twice"))
@@ -1036,6 +1060,11 @@ def _listener_shown(b: Dict[str, Any], speaker: str, cast: _Cast) -> bool:
 
 # --------------------------------------------------------------------------------------------- the pass
 
+def story_fields_enabled(bible: Optional[Dict[str, Any]]) -> bool:
+    """`world_rules.a1_fields_v1` is JSON true (any other value, or a missing key, is OFF)."""
+    return (((bible or {}).get("world_rules") or {}).get("a1_fields_v1")) is True
+
+
 def run_director_pass(
     beats: List[Dict[str, Any]],
     bible: Dict[str, Any],
@@ -1092,6 +1121,9 @@ def run_director_pass(
     } for f in sorted(kept, key=lambda f: out.index(f.beat))]
     if line_split_enabled(bible) or split_before:   # after the fills: a spoken part is never dropped by the fill cap
         out = _split_long_lines(out, source, bible, cast, cfg, split_before, added, rejected)
+    if story_fields_enabled(bible):   # a1_fields_v1: every inserted shot carries its anchor's day and value shift
+        from . import a1_fields as _a1
+        _a1.inherit_fills(out)
     findings_after = validate(out, bible, cfg)
     n_src = len(source) or 1
     if len(kept) > cap:
@@ -1110,6 +1142,8 @@ def run_director_pass(
     }
     if turns is not None:
         report["scene_turns"] = [{"scene": k, "beat_id": v["beat_id"], "source": v["source"]} for k, v in turns.items()]
+    if story_fields_enabled(bible):
+        report["value_shifts"] = _a1.scene_values(out)
     return report
 
 
@@ -1734,7 +1768,7 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
     if blk_states:
         _plan_bridges(beats, runs, blk_states, bible, cast, add)
     chain_props = _ledger(bible) if chain_fill_enabled(bible) else None   # None = off
-    _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, chain_props)
+    _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, chain_props, story_fields_enabled(bible))
     _plan_onlookers(beats, runs, bible, add)
     _plan_prop_inserts(beats, bible, add)
     if chain_props:   # after the older planners: a result insert never renumbers the id of another fill
@@ -1746,7 +1780,7 @@ def _plan_fills(beats, bible, cast, cfg, drafter, rejected) -> List[_Fill]:
     return fills
 
 
-def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, props=None) -> None:
+def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, props=None, story=False) -> None:
     for start, end in _runs_by_scene(beats):
         for i in range(start, end):
             b = beats[i]
@@ -1792,8 +1826,10 @@ def _plan_chain_fills(beats, cast, cfg, drafter, rejected, add, props=None) -> N
                                      "reason": "setup without action: no rule can name the missing step "
                                                "(drafter off)"})
                     continue
-                draft = drafter({"kind": "chain_gap", "setup_beat": b, "following": later,
-                                 "scene_beats": beats[start:end]})
+                context = {"kind": "chain_gap", "setup_beat": b, "following": later, "scene_beats": beats[start:end]}
+                if story:   # a1_fields_v1: what the scene turns, so the drafted step serves it
+                    context["value_shift"] = b.get("value_shift")
+                draft = drafter(context)
                 ok, why = _check_draft(draft, beats)
                 if not ok:
                     rejected.append({"class": "chain_step", "anchor_beat_id": b.get("beat_id"),
