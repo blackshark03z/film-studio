@@ -75,7 +75,8 @@ def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
     `emotion_line` / `reaction_rules`; `world_rules.addressee_v1` is hashed as a flag only. Read only when
     `world_rules.scene_turn_v1` is JSON true: the flag itself (no bible
     field: the turn is read from the beats). Read only when `world_rules.chain_fill_v1` is JSON true: the flag itself (the
-    fills read `props_ledger`, already hashed above). Not hashed: mark `depth` / `at` and location `set_facts` (they only shape the mark text
+    fills read `props_ledger`, already hashed above). Read only when `world_rules.line_split_v1` is JSON true: the flag
+    itself (the split reads the beats, the cast and the blocking presence, hashed already). Not hashed: mark `depth` / `at` and location `set_facts` (they only shape the mark text
     the pass never reads). Per-beat `blocking` / `contract` live in the beats and are covered by `source_sha256`."""
     b = bible if isinstance(bible, Mapping) else {}
     rules = b.get("world_rules") if isinstance(b.get("world_rules"), Mapping) else {}
@@ -108,6 +109,8 @@ def inputs_sha256(bible: Optional[Mapping[str, Any]]) -> str:
         proj["scene_turn_v1"] = True
     if rules.get("chain_fill_v1") is True:   # the chain fills read the beats and `props_ledger`, both hashed already
         proj["chain_fill_v1"] = True
+    if rules.get("line_split_v1") is True:   # the long-line split
+        proj["line_split_v1"] = True
     return hashlib.sha256(json.dumps(proj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
 
 
@@ -208,6 +211,11 @@ def frozen_beat_ids(project_dir: Path, beats: Sequence[Mapping[str, Any]] = ()) 
     return out
 
 
+def _has_take(why: str) -> bool:
+    """A `frozen_beat_ids` reason that names a take (recorded for the beat, or one that cannot be mapped to a beat)."""
+    return "take recorded for " in why or "take for " in why
+
+
 # ---------------------------------------------------------------------------------------------------- the pass
 
 
@@ -250,7 +258,9 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
     inp = [prev[str(b.get("beat_id"))] if str(b.get("beat_id")) in frozen and str(b.get("beat_id")) in prev else b
            for b in source_beats]
     try:
-        report = run_director_pass(inp, bible, config_for(bible, list(frozen)))
+        cfg = config_for(bible, list(frozen))
+        cfg.take_beat_ids = frozenset(b for b, why in frozen.items() if _has_take(why))
+        report = run_director_pass(inp, bible, cfg)
     except Exception as exc:  # noqa: BLE001 - any failure is an error for the caller, never a PASS
         raise DirectorPassError(f"director pass failed: {type(exc).__name__}: {exc}") from exc
     kept = {str(b.get("beat_id")) for b in report["beats"]}
@@ -263,7 +273,15 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
     kept_fill = {str(b.get("beat_id")): b for b in previous
                  if (b.get("director_pass") or {}).get("inserted") and str(b.get("beat_id")) in frozen}
     rules = (bible or {}).get("world_rules") or {}
-    new_fill_flag = rules.get("scene_turn_v1") is True or rules.get("chain_fill_v1") is True
+    new_fill_flag = any(rules.get(k) is True for k in ("scene_turn_v1", "chain_fill_v1", "line_split_v1"))
+    # a split fill carries words: the approved one must still be the same part of the line, or words repeat / go missing
+    reworded = [fid for b in report["beats"] if (fid := str(b.get("beat_id"))) in kept_fill
+                and kept_fill[fid].get("dialogue") != b.get("dialogue")
+                and (kept_fill[fid].get("director_pass") or {}).get("class") == "line_split"]
+    if reworded:
+        raise DirectorPassError(
+            f"the rebuilt director pass splits the line differently from approved shot(s): {reworded}; "
+            f"restore the source beats or approve the change")
 
     def approved(b: Dict[str, Any]) -> Dict[str, Any]:
         old = copy.deepcopy(kept_fill[str(b.get("beat_id"))])
