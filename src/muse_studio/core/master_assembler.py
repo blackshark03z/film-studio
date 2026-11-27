@@ -935,18 +935,13 @@ class MasterAssembler:
 
     @classmethod
     def resolve_loudness_target(cls, story_bible: Optional[Dict[str, Any]] = None) -> Tuple[float, float]:
-        """Per-film ``(target_lufs, true_peak_max_dbfs)`` from ``story_bible.world_rules.audio_plan.loudness`` (or
-        ``world_rules.loudness``); defaults to ``(-16.0, -1.5)`` when unset."""
-        wr = (story_bible or {}).get("world_rules") if isinstance((story_bible or {}).get("world_rules"), dict) else {}
-        ap = wr.get("audio_plan") if isinstance(wr.get("audio_plan"), dict) else {}
-        ld = ap.get("loudness") if isinstance(ap.get("loudness"), dict) else (
-            wr.get("loudness") if isinstance(wr.get("loudness"), dict) else {}
-        )
-        raw_i = ld.get("integrated_lufs")
-        raw_tp = ld.get("true_peak_dbtp", ld.get("true_peak_dbfs"))
-        target_i = float(raw_i) if isinstance(raw_i, (int, float)) and not isinstance(raw_i, bool) else cls.LOUDNESS_TARGET_LUFS
-        target_tp = float(raw_tp) if isinstance(raw_tp, (int, float)) and not isinstance(raw_tp, bool) else cls.TRUE_PEAK_MAX_DBFS
-        return target_i, target_tp
+        """Per-film ``(target_lufs, true_peak_max_dbfs)``: the film's delivery loudness preset
+        (``studio_face.loudness_preset``, also read by ``film.py mastercheck``); ``(-16.0, -1.5)`` for what is unset."""
+        from studio_face import loudness_preset  # neutral package (import boundary)
+
+        preset = loudness_preset.from_bible(story_bible)
+        return (preset.get("integrated_lufs", cls.LOUDNESS_TARGET_LUFS),
+                preset.get("true_peak_dbtp", cls.TRUE_PEAK_MAX_DBFS))
 
     @classmethod
     def loudness_verdict(

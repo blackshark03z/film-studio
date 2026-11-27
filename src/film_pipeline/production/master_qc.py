@@ -8,7 +8,8 @@ may PASS or FAIL those groups; it never judges story, acting or motion).
   planned clock (``<cut>.cut.json``); black frames, frozen frames and the share of duplicated frames, measured on a 32x18 gray
   reduction of every frame. The title card, the end card and CARD events are static and dark by design and are exempt; a dip
   to black the EDL asks for is exempt too.
-* **audio** - codec; integrated loudness and true peak against the target (-14 LUFS +-1.5 LU, <= -1 dBTP); clipping (runs of
+* **audio** - codec; integrated loudness and true peak of the encoded file against the delivery target (default -14 LUFS
+  +-1.5 LU, <= -1 dBTP; a loudness preset replaces target and peak, see ``delivery_loudness``); clipping (runs of
   full-scale samples); silent gaps longer than 3 s in the body.
 * **sync** - audio and video lengths agree; every dialogue cue of ``titles/titles.json`` is checked against the activity of
   ``audio/stems/dialogue.wav`` (the offset that best aligns the cue with speech; more than 0.3 s off blocks). Without cues or a
@@ -24,6 +25,8 @@ from __future__ import annotations
 import array
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
+import os
 import re
 import statistics
 import subprocess
@@ -34,8 +37,10 @@ from pydantic import Field
 
 from film_pipeline.core import ContractModel
 from film_pipeline.production.ffjoin import media_timeout
+from film_pipeline.production.mix import load_plan
 from film_pipeline.production.qc_model import GroupCheck
 from film_pipeline.production.runtime import atomic_json
+from studio_face import loudness_preset
 
 GROUPS = ("technical", "audio", "sync", "color", "delivery")
 REVIEWER = "auto:master_qc"
@@ -99,11 +104,45 @@ class MasterQc(ContractModel):
         return not any(c.result == "FAIL" for c in self.checks)
 
 
-def spec_for(pkg: Any | None) -> MasterSpec:
+def muse_bible_of(video: Path) -> Path | None:
+    """``story_bible.json`` of the Muse project a master belongs to: beside it, or above its ``MASTER_OUTPUT``."""
+    folder = Path(os.path.abspath(video)).parent       # not resolve(): a junctioned MASTER_OUTPUT stays in its project
+    roots = [folder] + [d.parent for d in (folder, folder.parent) if d.name.upper() == "MASTER_OUTPUT"]
+    return next((r / "story_bible.json" for r in roots if (r / "story_bible.json").is_file()), None)
+
+
+def delivery_loudness(pkg: Any | None, video: Path | None) -> tuple[dict[str, float], str]:
+    """``(MasterSpec overrides, source)`` - the same preset the mix of ``video`` was made with.
+
+    A Muse master reads its project's preset (``studio_face.loudness_preset``, as ``cli assemble`` does); any other cut
+    reads what the film's ``audio/mix_plan.json`` sets explicitly (as ``film.py mix`` does). Nothing set: ``({}, "default")``.
+    An unreadable bible raises ``ValueError``: the gate never falls back to the default over a preset it cannot read.
+    """
+    bible = muse_bible_of(video) if video is not None else None
+    if bible is not None:
+        try:
+            preset = loudness_preset.from_bible(json.loads(bible.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{bible} unreadable, cannot resolve the loudness preset ({type(exc).__name__})") from exc
+        if not preset:
+            return {}, "default"
+        mixed = {**loudness_preset.MUSE_MIX_DEFAULTS, **preset}
+        return {"target_lufs": mixed["integrated_lufs"], "true_peak_max": mixed["true_peak_dbtp"]}, str(bible)
     if pkg is None:
-        return MasterSpec()
+        return {}, "default"
+    plan = load_plan(pkg.root)
+    keys = {"target_lufs": "target_lufs", "true_peak_db": "true_peak_max"}
+    found = {keys[k]: getattr(plan, k) for k in keys          # a NaN target would pass every measurement
+             if k in plan.model_fields_set and math.isfinite(getattr(plan, k))}
+    return found, "audio/mix_plan.json" if found else "default"
+
+
+def spec_for(pkg: Any | None, video: Path | None = None) -> MasterSpec:
+    loud, _ = delivery_loudness(pkg, video)
+    if pkg is None:
+        return MasterSpec(**loud)
     w, _, h = pkg.header.resolution.partition("x")
-    return MasterSpec(width=int(w), height=int(h), fps=float(pkg.header.fps))
+    return MasterSpec(width=int(w), height=int(h), fps=float(pkg.header.fps), **loud)
 
 
 def probe(video: Path) -> dict[str, Any]:
@@ -357,10 +396,11 @@ def check_master(video: Path, *, pkg: Any | None = None, spec: MasterSpec | None
                  cut_report: Path | None = None) -> MasterQc:
     from film_pipeline.production.mix import sha256_file
     video = Path(video)
-    spec = spec or spec_for(pkg)
+    loudness_source = "spec" if spec is not None else delivery_loudness(pkg, video)[1]
+    spec = spec or spec_for(pkg, video)
     film_id = pkg.header.film_id if pkg is not None else ""
     findings: list[Finding] = []
-    metrics: dict[str, Any] = {}
+    metrics: dict[str, Any] = {"loudness_target_source": loudness_source}
     digest = sha256_file(video) if video.is_file() else ""
     try:
         info = probe(video)
