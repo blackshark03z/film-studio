@@ -37,11 +37,17 @@ try:
     from .cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from .delivery_packager import DeliveryPackager, PromoGateError
     from . import exposure as exposure_mod
+    from . import jl_speech as jl_speech_mod
+    from . import foley_timing as foley_timing_mod
+    from . import scene_grade as scene_grade_mod
     from .srt_export import publish_delivered_srt
 except ImportError:
     from core.cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from core.delivery_packager import DeliveryPackager, PromoGateError
     from core import exposure as exposure_mod
+    from core import jl_speech as jl_speech_mod
+    from core import foley_timing as foley_timing_mod
+    from core import scene_grade as scene_grade_mod
     from core.srt_export import publish_delivered_srt
 
 
@@ -321,12 +327,15 @@ class MasterAssembler:
         clip_dur: float = 3.0,
         exposure_floor_y: Optional[float] = None,
         exposure_offset_y: float = 0.0,
+        scene_grade: bool = False,
     ) -> str:
         """Tạo chuỗi filter DI Color Match + Mood LUT/Parametric Grade + 35mm Film Grain.
 
         `exposure_floor_y` (limited-range mean Y, see core/exposure.py): when the colour-matched clip would land
         below it, a black-protected mid-tone lift is added; clips at/above the floor are never touched.
         `exposure_offset_y` corrects the model after a measured miss (re-encode pass).
+        `scene_grade` (scene_grade_v1): a non-neutral mood look is applied outside a skin mask instead of on the
+        whole frame; the neutral look and `scene_grade=False` keep the legacy string exactly.
         """
         y_c, r_c, g_c, b_c = clip_stats
         y_m, r_m, g_m, b_m = scene_med
@@ -373,24 +382,34 @@ class MasterAssembler:
         lift_vf = exposure_mod.lift_curves_filter(lift_gamma)
         if lift_vf:
             parts.append(lift_vf)
-        parts.append("unsharp=3:3:0.25")
+        post: List[str] = ["unsharp=3:3:0.25"]
         if enable_film_grain:
-            parts.append("noise=c0s=3:c0f=t+u")
-        parts.append("fps=24")
+            post.append("noise=c0s=3:c0f=t+u")
+        post.append("fps=24")
         if add_fade_in and add_fade_out and clip_dur > 0.08:
             fi_d = min(0.45, max(0.04, clip_dur * 0.42))
             fo_d = min(0.35, max(0.04, clip_dur * 0.42))
             fo_st = max(fi_d, clip_dur - fo_d - 0.02)
-            parts.append(f"fade=t=in:st=0:d={fi_d:.2f}")
-            parts.append(f"fade=t=out:st={fo_st:.2f}:d={fo_d:.2f}")
+            post.append(f"fade=t=in:st=0:d={fi_d:.2f}")
+            post.append(f"fade=t=out:st={fo_st:.2f}:d={fo_d:.2f}")
         elif add_fade_in and clip_dur > 0.04:
             fi_d = min(0.45, max(0.04, clip_dur * 0.45))
-            parts.append(f"fade=t=in:st=0:d={fi_d:.2f}")
+            post.append(f"fade=t=in:st=0:d={fi_d:.2f}")
         elif add_fade_out and clip_dur > 0.04:
             fo_d = min(0.35, max(0.04, clip_dur * 0.45))
             fo_st = max(0.02, clip_dur - fo_d - 0.02)
-            parts.append(f"fade=t=out:st={fo_st:.2f}:d={fo_d:.2f}")
-        return ",".join(parts)
+            post.append(f"fade=t=out:st={fo_st:.2f}:d={fo_d:.2f}")
+        look = scene_grade_mod.look_for(mood) if scene_grade else None
+        if look is not None:
+            # colour match + exposure stay whole-frame; only the mood look is kept off the skin
+            pre = [
+                f"eq=brightness={b_shift:.4f}",
+                f"colorbalance=rm={wb_rm:.4f}:gm={wb_gm:.4f}:bm={wb_bm:.4f}",
+            ]
+            if lift_vf:
+                pre.append(lift_vf)
+            return scene_grade_mod.skin_protected_tail(pre, look, post)
+        return ",".join(parts + post)
 
     @staticmethod
     def _build_virtual_camera_vf(shot: Dict[str, Any], clip_dur: float, di_tail_vf: str) -> str:
@@ -1097,6 +1116,10 @@ class MasterAssembler:
         _log.info("music policy: %s (source=%s)", music_info["policy"], music_info["source"])
         wr_cfg = (story_bible or {}).get("world_rules")
         wr_cfg = wr_cfg if isinstance(wr_cfg, dict) else {}
+        jl_speech_on = jl_speech_mod.enabled(story_bible)   # jl_speech_v1: default OFF
+        foley_action_on = foley_timing_mod.enabled(story_bible)   # foley_on_action_v1: default OFF
+        foley_timing_log: Dict[str, str] = {}
+        scene_grade_on = scene_grade_mod.enabled(story_bible)   # scene_grade_v1: default OFF
         if include_narration_in_srt is None:
             include_narration_in_srt = bool(wr_cfg.get("srt_include_narration"))
         dissolve_len = cls.DISSOLVE_S if dissolve_s is None else max(0.0, float(dissolve_s))
@@ -1142,6 +1165,10 @@ class MasterAssembler:
             arr = np.asarray(vals, dtype=np.float64)
             med = np.median(arr, axis=0)
             scene_color_medians[sc_k] = (float(med[0]), float(med[1]), float(med[2]), float(med[3]))
+
+        scene_mood_by_key: Dict[Any, str] = (
+            scene_grade_mod.scene_moods(usable_shots, color_mood, exposure_mod.scene_color_key) if scene_grade_on else {}
+        )
 
         # Nếu with_titles=True, dựng Opening Title Card trước để neo chính xác timeline_cursor_s
         concat_files: List[Path] = []
@@ -1214,6 +1241,8 @@ class MasterAssembler:
             med_yrgb = scene_color_medians.get(sc_key, color_by_shot[sid])
             floor_y = exposure_mod.exposure_floor_y(s.get("lighting_mood"))
             shot_mood = "warm_flashback" if s.get("is_flashback") else str(s.get("color_mood") or color_mood)
+            if scene_grade_on and not s.get("is_flashback"):
+                shot_mood = scene_mood_by_key.get(sc_key, shot_mood)   # one look per scene
             prev_shot = usable_shots[shot_idx - 1] if shot_idx > 0 else None
             next_shot = usable_shots[shot_idx + 1] if (shot_idx + 1 < len(usable_shots)) else None
             add_fade_in = cls._wants_fade_in(s, prev_shot)
@@ -1238,6 +1267,7 @@ class MasterAssembler:
                 add_fade_out=add_fade_out,
                 clip_dur=clip_dur,
                 exposure_floor_y=floor_y,
+                scene_grade=scene_grade_on,
             )
             base_vf = cls._build_virtual_camera_vf(s, clip_dur=clip_dur, di_tail_vf=di_tail_vf)
 
@@ -1313,7 +1343,7 @@ class MasterAssembler:
                 )
                 if enable_j_l_cuts:
                     if trim_in >= 0.12:
-                        pre_st = max(0.0, trim_in - 0.26)
+                        pre_st = max(0.0, trim_in - (jl_speech_mod.MAX_LEAD_S if jl_speech_on else 0.26))
                         pre_d = trim_in - pre_st
                         cand_pre = audio_dir / f"pre_{sid}.wav"
                         subprocess.run(
@@ -1330,7 +1360,7 @@ class MasterAssembler:
                             pre_lap_wav = cand_pre
                     rem_tail = raw_dur - (trim_in + clip_dur)
                     if rem_tail >= 0.12:
-                        post_d = min(0.26, rem_tail)
+                        post_d = min(jl_speech_mod.MAX_LAG_S if jl_speech_on else 0.26, rem_tail)
                         cand_post = audio_dir / f"post_{sid}.wav"
                         subprocess.run(
                             [
@@ -1447,6 +1477,9 @@ class MasterAssembler:
                 "dlg_wav": dlg_wav,
                 "pre_lap_wav": pre_lap_wav,
                 "post_lap_wav": post_lap_wav,
+                "clip_dur": clip_dur,
+                "raw_dur": raw_dur,
+                "words": (qc_m.get("dialogue_qc") or {}).get("words") or [],
                 "cmd_norm": cmd_norm,
                 "norm_out": norm_out,
                 "raw_clip": raw_clip,
@@ -1506,6 +1539,7 @@ class MasterAssembler:
                 new_vf_tail = cls._build_di_grade_vf(
                     a[0], a[1], mood=a[2], enable_film_grain=a[3], add_fade_in=a[4], add_fade_out=a[5],
                     clip_dur=a[6], exposure_floor_y=job["floor_y"], exposure_offset_y=offsets[i],
+                    scene_grade=scene_grade_on,
                 )
                 new_vf = cls._build_virtual_camera_vf(job["vc_shot"], clip_dur=a[6], di_tail_vf=new_vf_tail)
                 swapped = cls._swap_filter_in_cmd(job["cmd_norm"], job["base_vf"], new_vf)
@@ -1560,6 +1594,7 @@ class MasterAssembler:
         ]
         shot_timeline: List[Dict[str, Any]] = []
         foley_log: Dict[str, List[str]] = {}
+        jl_laps = jl_speech_mod.laps_for_boundaries(norm_jobs) if jl_speech_on else []
 
         for idx_job, (job, actual_seg_dur) in enumerate(zip(norm_jobs, norm_durs)):
             s = job["shot"]
@@ -1600,6 +1635,8 @@ class MasterAssembler:
                 "pre_lap_wav": pre_lap_wav,
                 "post_lap_wav": post_lap_wav,
             }
+            if jl_speech_on:
+                spec.update(jl_laps[idx_job])
             if ov > 0.0:
                 spec["edge_in_s"] = ov
             if ov_out > 0.0:
@@ -1614,13 +1651,20 @@ class MasterAssembler:
             action_text = str(s.get("action_summary") or "")
             fired = CinemaAudioEngine.foley_kinds_for_text(action_text)
             foley_log[sid] = fired
-            sfx_events.extend(
-                CinemaAudioEngine.detect_foley_events(
-                    action_text,
-                    start_s=seg_start,
-                    duration_s=actual_seg_dur,
+            if foley_action_on and fired:
+                foley_events, foley_how = foley_timing_mod.events_for_shot(
+                    action_text, seg_start, actual_seg_dur, norm_jobs[idx_job]["raw_clip"], norm_jobs[idx_job]["trim_in"]
                 )
-            )
+                foley_timing_log[sid] = foley_how
+                sfx_events.extend(foley_events)
+            else:
+                sfx_events.extend(
+                    CinemaAudioEngine.detect_foley_events(
+                        action_text,
+                        start_s=seg_start,
+                        duration_s=actual_seg_dur,
+                    )
+                )
 
             # Chương (Chapters)
             ch_id = str(s.get("chapter_id") or "CH01")
@@ -1946,6 +1990,8 @@ class MasterAssembler:
             "dissolve_boundaries": dissolve_boundaries,
             "shot_timeline": shot_timeline,
         }
+        if foley_action_on:
+            report["foley_timing"] = foley_timing_log   # shot -> "motion" | "even"
         exposure = exposure_mod.exposure_report(
             {job["shot_id"]: y for job, y in zip(norm_jobs, clip_means)},
             {job["shot_id"]: d for job, d in zip(norm_jobs, norm_durs)},

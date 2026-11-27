@@ -996,7 +996,8 @@ class CinemaAudioEngine:
         Each item in dialogue_segments:
           {"wav_path": Path, "start_s": float, "duration_s": float,
            "pre_lap_wav": Optional[Path], "post_lap_wav": Optional[Path],
-           "edge_in_s": Optional[float], "edge_out_s": Optional[float]}
+           "edge_in_s": Optional[float], "edge_out_s": Optional[float],
+           "pre_lap_max_s": Optional[float], "post_lap_max_s": Optional[float]}   # lap caps, default 0.26 (jl_speech_v1)
         """
         total_n = max(sr, int(round(float(total_duration_s) * sr)))
         stem = np.zeros((total_n, 2), dtype=np.float32)
@@ -1041,7 +1042,7 @@ class CinemaAudioEngine:
                 pre_p = seg.get("pre_lap_wav") if edge_in_s is None else None
                 if pre_p and Path(pre_p).exists():
                     pre_buf = _load_audio_48k_stereo(Path(pre_p), sr=sr)
-                    pre_len = min(len(pre_buf), i0, int(0.26 * sr))
+                    pre_len = min(len(pre_buf), i0, int(float(seg.get("pre_lap_max_s", 0.26)) * sr))
                     if pre_len > 16:
                         u = np.linspace(0.0, 1.0, pre_len, dtype=np.float32)[:, None]
                         stem[i0 - pre_len : i0] += pre_buf[-pre_len:] * (0.45 * (0.5 * (1.0 - np.cos(np.pi * u))))
@@ -1050,7 +1051,7 @@ class CinemaAudioEngine:
                 if post_p and Path(post_p).exists():
                     post_buf = _load_audio_48k_stereo(Path(post_p), sr=sr)
                     end_i = i0 + target_len
-                    post_len = min(len(post_buf), total_n - end_i, int(0.26 * sr))
+                    post_len = min(len(post_buf), total_n - end_i, int(float(seg.get("post_lap_max_s", 0.26)) * sr))
                     if post_len > 16:
                         u = np.linspace(0.0, 1.0, post_len, dtype=np.float32)[:, None]
                         stem[end_i : end_i + post_len] += post_buf[:post_len] * (0.45 * (0.5 * (1.0 + np.cos(np.pi * u))))
