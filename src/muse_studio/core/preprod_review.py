@@ -24,7 +24,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from . import preprod as P
@@ -228,8 +228,17 @@ def _presence_hidden_findings(bible: Dict[str, Any], manifest: Optional[Dict[str
     return out
 
 
-def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
-                manifest: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+def _unsure_segments(project_dir: Path) -> List[str]:
+    """Segment ids `preprod prepare` split off an overlapping caption without knowing the speaker (D7)."""
+    try:
+        man = P._read_json(P._manifest_path(project_dir))
+    except (OSError, ValueError):
+        return []
+    return list(man.get("overlap_splits") or [])
+
+
+def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Optional[Dict[str, Any]] = None,
+                unsure_segments: Sequence[str] = ()) -> List[Dict[str, Any]]:
     """Deterministic review of the compiled package. HARD = blocks keyframes; WARN = reported."""
     out: List[Dict[str, Any]] = []
     chars = {c["id"]: c for c in bible.get("characters") or []}
@@ -243,6 +252,11 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any],
         present = list(b.get("characters_present") or [])
         spk = b.get("speaker")
         spk_id = by_name.get(spk) if spk else None
+        unsure = [i for i in b.get("segment_ids") or [] if i in unsure_segments]
+        if unsure:
+            out.append(_finding("OVERLAP_SPEAKER_UNSURE", "WARN", bid,
+                                f"segment(s) {', '.join(unsure)} overlapped an unfinished caption: check against the "
+                                "source who says each line"))
         if b.get("dialogue") and spk and spk_id and spk_id not in present:
             out.append(_finding("SPEAKER_NOT_PRESENT", "HARD", bid,
                                 f"speaker {spk} is not in characters_present {present}"))
@@ -651,7 +665,7 @@ def review_prepare(project_dir: Path) -> Dict[str, Any]:
     beats = P._read_json(project_dir / "beats.json")
     bible = P._read_json(project_dir / "story_bible.json")
     manifest = P._read_json(project_dir / "shots_manifest.json")
-    found = code_checks(beats, bible, manifest)
+    found = code_checks(beats, bible, manifest, _unsure_segments(project_dir))
     rdir = review_dir(project_dir)
     adir = P.preprod_dir(project_dir) / "answers"
     adir.mkdir(parents=True, exist_ok=True)
@@ -737,7 +751,7 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
 
 
 APPLIED_FILE = "applied_patches.json"
-CHECKS_VERSION = "preprod-review/2"  # bump when the same input can be judged differently (2: MUST_SHOW_VOICE_ONLY)
+CHECKS_VERSION = "preprod-review/3"  # bump when the same input can be judged differently (3: OVERLAP_SPEAKER_UNSURE)
 
 
 def _patch_value(key: str, value: Any) -> Any:
@@ -832,7 +846,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         return code, report
 
     t = time.perf_counter()
-    first = code_checks(beats, bible, manifest)
+    first = code_checks(beats, bible, manifest, _unsure_segments(project_dir))
     phases["code_checks_1"] = round(time.perf_counter() - t, 3)
     lens_rows: List[Dict[str, Any]] = []
     if not code_only:
@@ -904,7 +918,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         phases["fix_round"] = round(time.perf_counter() - t, 3)
 
     t = time.perf_counter()
-    final = code_checks(beats, bible, final_manifest)
+    final = code_checks(beats, bible, final_manifest, _unsure_segments(project_dir))
     phases["code_checks_2"] = round(time.perf_counter() - t, 3)
     def key_of(f: Dict[str, Any]) -> Tuple[Any, ...]:
         # severity is part of the identity: a WARN that turns HARD in the fix round is a new open problem
