@@ -1105,6 +1105,9 @@ class LaneRunner:
         if self._qc_deferred:
             report["qc_deferred_restored"] = sorted(self._qc_deferred)
         entries: List[Dict[str, Any]] = []
+        credits: List[Tuple[Mapping[str, Any], Dict[str, Any]]] = []   # speed-t: settled entries, credited after all
+        published: List[str] = []   # speed-t: lease keys whose settled fact is saved; dropped after save point B
+        unwritable = ""
         taken: List[Path] = []
         unreadable: List[str] = []
         mine = self._journal_path()
@@ -1185,19 +1188,22 @@ class LaneRunner:
                                      "settled": settled,
                                      "children": [(c.get("slot_id"), c.get("state")) for c in res.get("children") or []]})
             if settled and self.speed_t:
-                # WP G5: publish before drop. The settled fact (and a credited row) reach runner_state BEFORE the
-                # journal entry goes: a crash in between leaves the entry (idempotent re-intake) or the fact, never
-                # neither. A failed save keeps this entry and every one not visited yet, and stops the run.
-                self._resume_wave(e, res, prior, report)
+                # WP G5: publish before drop. The settled fact reaches runner_state BEFORE the journal entry goes: a
+                # crash in between leaves the entry (idempotent re-intake) or the fact, never neither. A failed save
+                # keeps this entry and every one not visited yet, and stops the run.
+                # Review r1 H1: the wave is NOT credited here. A credited DONE row on disk before the held jobs of
+                # this start-up are known and marked (``_block_held_waves``) would be replayed by the autopilot as a
+                # plain DONE; credits and held rows reach disk in one save, and only then are the entries dropped.
+                credits.append((e, res))
                 self._custody_jobs[:] = [j for j in self._custody_jobs
                                          if not (j["settled"] and (j["lease_key"], j["job_dir"]) == (lk, jd))]
                 self._custody_jobs.append(self._custody_job(e, lk, jd, "settled at start-up", settled=True, res=res))
                 if not self._save_state():
                     self._hold_unvisited(entries[n + 1:], report)
-                    self._stop(f"CUSTODY_STATE_UNWRITABLE: cannot save the settled fact of {jd} ({lk}) to "
-                               f"{self.logs / 'runner_state.json'}; its journal entry is kept, nothing was started")
+                    unwritable = (f"CUSTODY_STATE_UNWRITABLE: cannot save the settled fact of {jd} ({lk}) to "
+                                  f"{self.logs / 'runner_state.json'}; its journal entry is kept, nothing was started")
                     break
-                self._journal_drop(lk)
+                published.append(lk)
             elif settled:
                 self._journal_drop(lk)
                 self._resume_wave(e, res, prior, report)
@@ -1211,10 +1217,23 @@ class LaneRunner:
                 self._custody_jobs.append(self._custody_job(e, lk, jd, "startup intake not proven settled", res=res))
         if self.plan["resume"] and not self.speed_t:   # speed-t restored these first (above)
             self._credit_prior_waves(prior, report)
+        for e, res in credits:   # speed-t only (see above): credited in journal order, nothing saved yet
+            self._resume_wave(e, res, prior, report)
+        if unwritable:
+            self._stop(unwritable)
         self._resuming = False
         if self.speed_t:
             self._block_held_waves()
             self._sweep()
+            # save point B: credited rows and their held / reconcile rows together; then the published entries go
+            if not self._save_state():
+                if published:
+                    self._stop(f"CUSTODY_STATE_UNWRITABLE: cannot save the start-up rows to "
+                               f"{self.logs / 'runner_state.json'}; the settled journal entries are kept, nothing was "
+                               f"started")
+            elif not unwritable:
+                for lk in published:
+                    self._journal_drop(lk)
         if entries:
             self._timing("lane_resume", self.t_start, self.clock(), "HELD" if report["held"] else "OK",
                          n=len(entries), held=len(report["held"]))
@@ -1276,7 +1295,8 @@ class LaneRunner:
             self._custody_jobs.append({"kind": w.kind, "ids": set(w.ids) - dropped, "dropped": dropped,
                                        "dropped_reason": str(w.detail.get("spec_dropped_reason") or ""),
                                        "job_dir": jd, "lease_key": str(w.detail.get("lease_key") or ""),
-                                       "why": f"wave {w.wave_id} finished before the restart", "settled": True})
+                                       "why": f"wave {w.wave_id} finished before the restart", "settled": True,
+                                       "wave_id": w.wave_id})
         # WP G5 (r2-H1, High B): a wave that has not run is reconciled from settled evidence too (a settled fact, a
         # resumed row of this round), never sent again; a resumed DONE wave is only ever taken back by a HELD job
         hit = [(w, self._held_row(w, reconcile=w.state != "DONE")) for w in self.waves.values()
@@ -1284,8 +1304,13 @@ class LaneRunner:
         hit = [(w, row) for w, row in hit if row]
         for w, _ in hit:   # settle all before the first dependency sweep
             w.state = "FAILED"
-        for w, row in hit:
-            self._finish(w, "FAILED", **row)
+        # review r1 H1: no save between two rows (a FAILED wave without its custody row); the caller saves them all
+        self._save_hold = True
+        try:
+            for w, row in hit:
+                self._finish(w, "FAILED", **row)
+        finally:
+            self._save_hold = False
 
     @staticmethod
     def _batch_request_ids(entry: Mapping[str, Any], lease_key: str) -> Optional[Set[str]]:
@@ -1330,7 +1355,7 @@ class LaneRunner:
             ids = (ids or set()) | kids
         return {"kind": str(entry.get("kind") or ""), "ids": ids, "dropped": dropped,
                 "dropped_reason": str(entry.get("spec_dropped_reason") or ""), "job_dir": jd, "lease_key": lease_key,
-                "why": why, "settled": settled}
+                "why": why, "settled": settled, "wave_id": str(entry.get("wave_id") or "")}
 
     def _settled_facts(self) -> List[Dict[str, Any]]:
         """Recovery r1 H1: the settled custody facts, saved in runner_state with the lease keys of the jobs still held
@@ -1369,13 +1394,20 @@ class LaneRunner:
                 "kind": str(f.get("kind") or ""), "ids": {str(i) for i in ids} if isinstance(ids, list) else None,
                 "dropped": {str(i) for i in (f.get("dropped") or [])}, "dropped_reason": str(f.get("dropped_reason") or ""),
                 "job_dir": key[1], "lease_key": key[0], "why": str(f.get("why") or "settled before the restart"),
-                "settled": True})
+                "settled": True, "wave_id": str(f.get("wave_id") or "")})
 
     @staticmethod
     def _covers(j: Mapping[str, Any], kind: str, i: str) -> bool:
         if j["kind"] and j["kind"] != kind:
             return False
         return i not in j["dropped"] and (j["ids"] is None or i in j["ids"])
+
+    def _sent_for(self, j: Mapping[str, Any], w: Wave) -> bool:
+        """Review r1 M2: settled evidence opens a reconcile row only for the wave its job was sent for. A job of another
+        wave of today's plan (w1 QC-rejected, its retry w2 with a new shot version) is that wave's evidence; a job of a
+        wave the plan does not name (or with no recorded wave) may be any of them, fail closed."""
+        wid = str(j.get("wave_id") or "")
+        return not wid or wid == w.wave_id or wid not in self.waves
 
     def _resumed_evidence(self) -> List[Dict[str, Any]]:
         """WP G5 (High B): the jobs of this round's resumed DONE / FAILED / QC_PENDING rows (previous run's fingerprint,
@@ -1394,7 +1426,7 @@ class LaneRunner:
                 | {str(i) for i in (w.detail.get("custody_unsent") or [])}
             out.append({"kind": w.kind, "ids": set(w.ids) - gone, "dropped": set(), "dropped_reason": "",
                         "job_dir": jd, "lease_key": str(w.detail.get("lease_key") or ""),
-                        "why": f"wave {w.wave_id} {w.state} in this round", "settled": True})
+                        "why": f"wave {w.wave_id} {w.state} in this round", "settled": True, "wave_id": w.wave_id})
         return out
 
     def _held_row(self, w: Wave, reconcile: bool = False) -> Optional[Dict[str, Any]]:
@@ -1415,6 +1447,9 @@ class LaneRunner:
                 held.append({"job_dir": j["job_dir"], "ids": ids, "lease_key": j["lease_key"], "why": j["why"]})
         if not held and not reconcile:
             return None
+        if not held and not any(j["settled"] and self._sent_for(j, w) and any(covers(j, i) for i in w.ids)
+                                for j in jobs):
+            return None   # review r1 M2: only other waves' jobs cover these shots (a new version): w may run
         covered = {i for j in held for i in j["ids"]}
         sent: List[Dict[str, Any]] = []
         # jobs with known ids first: a job of unknown ids (legacy, fail closed) only takes what nothing else explains
@@ -2740,5 +2775,11 @@ def run_plan(plan_path: Path, *, runner: Runner = default_runner,
         owed = True
         if all_done and code == "OK":
             code = "QC_DEFERRED"
+    # review r1 M3 (speed-t only: the reason exists only there): the start-up could not save its custody state, so the
+    # run stopped; a wave credited DONE before that stop never makes the run OK
+    if out["stop_reason"].startswith("CUSTODY_STATE_UNWRITABLE"):
+        owed = True
+        if code == "OK":
+            code = "INCOMPLETE"
     ok = all_done and not owed
     return {"ok": ok, "code": code, **out}, (0 if ok else (4 if halted else 1))
