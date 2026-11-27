@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from . import location_graph as _lgraph
+from . import still_scope
 from studio_face.characters import (  # neutral module shared with the face gates: one definition of flag + gate files
     GATE_LEGACY_KEYS, GATE_VIEW_KEYS, REF_PACK_FLAG, REF_PACK_GATE_SUFFIX, identity_cast, ref_pack_enabled,
     ref_pack_gate_files, view_stem,
@@ -656,7 +657,7 @@ def select_refs(
 
     if insert:
         loc_id = shot.get("location")
-        props = _prop_refs(bible, shot, setups_dir, ok, match)
+        props = _prop_refs(bible, shot, setups_dir, ok, match, insert=True)
         if prop_insert:
             for p in props:
                 add(p)
@@ -682,7 +683,8 @@ def _location_ref(setups_dir: Path, loc_id: str, angle: str, ok: Ok, variant: Op
     return None
 
 
-def _prop_refs(bible: Dict[str, Any], shot: Dict[str, Any], setups_dir: Path, ok: Ok, match: Optional[Callable]) -> List[Ref]:
+def _prop_refs(bible: Dict[str, Any], shot: Dict[str, Any], setups_dir: Path, ok: Ok, match: Optional[Callable], *,
+               insert: bool = False) -> List[Ref]:
     if match is None:
         return []
     out: List[Ref] = []
@@ -692,6 +694,9 @@ def _prop_refs(bible: Dict[str, Any], shot: Dict[str, Any], setups_dir: Path, ok
             continue
         state = prop_state_in_shot(prop, shot, match)
         if state is None or _GONE_RE.search(state):
+            continue
+        if (still_scope.enabled(bible) and not (insert or still_scope.exempt(shot))
+                and not still_scope.prop_in_scope(bible, shot, prop, state)):
             continue
         p = setups_dir / f"{pid}__sheet.png"
         if ok(p):

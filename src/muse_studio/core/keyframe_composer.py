@@ -28,6 +28,7 @@ _DIM_LIGHT_RE = re.compile(
 try:
     from . import exposure as exposure_mod
     from . import ref_pack
+    from . import still_scope
     from . import location_graph as _lgraph
     from .batch_packager import BatchPackager, KeyframeItem
     from .staging import require_current_staging
@@ -42,6 +43,7 @@ try:
 except ImportError:
     from core import exposure as exposure_mod
     from core import ref_pack
+    from core import still_scope
     from core import location_graph as _lgraph
     from core.batch_packager import BatchPackager, KeyframeItem
     from core.staging import require_current_staging
@@ -624,6 +626,7 @@ class KeyframeComposer:
         from studio_face import kf_text as _kf_text
         edge_on = blocking_on and _edge_enabled(bible)   # presence_edge_v1: the CURRENT flag, not a stale manifest key
         causal_on = ((bible.get("world_rules") or {}).get("causal_state_v1")) is True
+        still_scope_on = still_scope.enabled(bible)
         insert_on = ((bible.get("world_rules") or {}).get("insert_still_v1")) is True   # default OFF: authored inserts keep the old path
         blank_sign_on = ((bible.get("world_rules") or {}).get("blank_sign_v1")) is True  # default OFF: no blank-sign clause
         view_gate_on = ((bible.get("world_rules") or {}).get("view_gate_v1")) is True  # default OFF: any codex view is a ref
@@ -748,6 +751,9 @@ class KeyframeComposer:
             # the insert path: detail plate, no layout, no face / gaze cue; a hand only when its own text shows one.
             authored_insert = bool(insert_on and not (is_prop_insert or state_insert or source_action)
                                    and _is_insert_item(shot))
+            scope_this_still = still_scope_on and not (still_scope.exempt(shot) or authored_insert)
+            if scope_this_still:
+                set_str = still_scope.layout(set_str, bible)
             insert_text = _NO_HAND_RE.sub(" ", f"{shot.get('opening_state') or ''} {shot.get('action_summary') or ''}")
             insert_hand = bool(authored_insert and primary_cid and _HAND_RE.search(insert_text))
             # The compiler leaves primary_character_id empty when nobody is present in the beat.
@@ -853,6 +859,8 @@ class KeyframeComposer:
             scene_context = f"Scene context: {shot.get('action_summary', '')}"
             # causal_state_v1: the still is the frame before the action (state_in), never the action's result
             causal_context = shot.get("kf_context") if causal_on and "kf_context" in shot else None
+            if scope_this_still and causal_context is not None:
+                causal_context = still_scope.context(causal_context, bible, shot)
             if causal_context is not None:
                 scene_context = causal_context
                 # an opening state that names the prop replaces its starting state; the insert must still name it
