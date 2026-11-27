@@ -42,6 +42,7 @@ try:
     from . import beat_merge, director_wiring, stale_lock
     from . import addressee as addr_mod, persona as persona_mod
     from . import a1_fields, set_facts_guard
+    from . import gap_g1 as _g1
     from .director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import dialogue_budget
@@ -56,6 +57,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import beat_merge, director_wiring, stale_lock
     from core import addressee as addr_mod, persona as persona_mod
     from core import a1_fields, set_facts_guard
+    from core import gap_g1 as _g1
     from core.director_pass import TIGHTNESS as _TIGHTNESS, size_class, tightness as _tightness, _TIME_CUE
 
 
@@ -412,7 +414,7 @@ def build_chunks(segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
 # ---------------------------------------------------------------------------------------------- task files
 
 
-def bible_schema(persona: bool = False, a1: bool = False, craft_s2: bool = False) -> Dict[str, Any]:
+def bible_schema(persona: bool = False, a1: bool = False, craft_s2: bool = False, g1: bool = False) -> Dict[str, Any]:
     s = {"type": "string", "minLength": 1}
     schema = _bible_schema_base(s)
     if persona:   # persona_v1: three optional short-text fields per character
@@ -425,6 +427,8 @@ def bible_schema(persona: bool = False, a1: bool = False, craft_s2: bool = False
         schema["properties"]["characters"]["items"]["properties"]["emotion_line"] = s
     if a1:   # a1_fields_v1: the story's fact ledger and a day per chapter
         a1_fields.add_bible_schema(schema)
+    if g1:   # gap_g1_v1: kind / look / state on a prop
+        _g1.add_bible_schema(schema)
     return schema
 
 
@@ -641,11 +645,13 @@ def _project_flags(project_dir: Path) -> Dict[str, bool]:
     try:
         old = json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"persona": False, "addressee": False, "set_facts_guard": False, "a1": False, "craft_s2": False}
+        return {"persona": False, "addressee": False, "set_facts_guard": False, "a1": False, "craft_s2": False,
+                "g1": False}
     rules = old.get("world_rules") if isinstance(old, dict) else None
     return {"persona": persona_mod.enabled(old), "addressee": addr_mod.enabled(old),
             "set_facts_guard": set_facts_guard.enabled(old), "a1": a1_fields.enabled(old),
-            "craft_s2": isinstance(rules, dict) and rules.get("craft_s2_v1") is True}
+            "craft_s2": isinstance(rules, dict) and rules.get("craft_s2_v1") is True,
+            "g1": _g1.enabled(old)}
 
 
 _SEED_CONTENT_KEYS = ("characters", "locations", "props_ledger", "must_show", "chapters", "treatment")
@@ -667,7 +673,7 @@ def _seed_world_rules(project_dir: Path) -> Optional[Dict[str, Any]]:
 
 def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List[Dict[str, Any]],
                       title: str, answer_path: Path, schema_path: Path, persona: bool = False,
-                      set_guard: bool = False, a1: bool = False, craft_s2: bool = False) -> Path:
+                      set_guard: bool = False, a1: bool = False, craft_s2: bool = False, g1: bool = False) -> Path:
     rules = _BIBLE_RULES
     if set_guard:
         rules = rules.replace(set_facts_guard.RULE_OFF, set_facts_guard.RULE_ON)
@@ -683,7 +689,8 @@ def _write_bible_task(pdir: Path, segments: List[Dict[str, Any]], chapters: List
            if craft_s2 and not persona else "")
         + ("\n- `craft_s2_v1`: every prop description includes physical scale (e.g. palm-sized or 20 cm).\n"
            if craft_s2 else "")
-        + (a1_fields.BIBLE_RULES if a1 else ""),
+        + (a1_fields.BIBLE_RULES if a1 else "")
+        + (_g1.BIBLE_RULES if g1 else ""),
         "Chapters",
         *[f"- {c['chapter_id']} [{_fmt_t(c['start_s'])}-{_fmt_t(c['end_s'])}] {c.get('title') or ''}" for c in chapters],
         "",
@@ -755,7 +762,7 @@ def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], 
     schemas = pdir / "schemas"
     answers = pdir / "answers"
     _write_json(schemas / "bible.schema.json", bible_schema(persona=flags["persona"], a1=flags["a1"],
-                                                            craft_s2=flags["craft_s2"]))
+                                                            craft_s2=flags["craft_s2"], g1=flags["g1"]))
     _write_json(schemas / "chunk.schema.json", chunk_schema(addressee=flags["addressee"], a1=flags["a1"],
                                                             craft_s2=flags["craft_s2"]))
     _write_json(pdir / "segments.json", segments)
@@ -767,7 +774,7 @@ def _materialize(project_dir: Path, pdir: Path, segments: List[Dict[str, Any]], 
     bible_answer = answers / "bible.json"
     bible_task = _write_bible_task(pdir, segments, chapters, title, bible_answer, schemas / "bible.schema.json",
                                    persona=flags["persona"], set_guard=flags["set_facts_guard"], a1=flags["a1"],
-                                   craft_s2=flags["craft_s2"])
+                                   craft_s2=flags["craft_s2"], g1=flags["g1"])
     seg_by_id = {s["id"]: s for s in segments}
     ordered = [s["id"] for s in segments]
     for ch in chunks:
@@ -1291,6 +1298,8 @@ def validate_bible(ans: Any, chapters: List[Dict[str, Any]]) -> Tuple[List[str],
         warnings.append("bible: no treatment")
     if a1_fields.enabled(ans):
         errors.extend(a1_fields.bible_issues(ans))
+    if _g1.enabled(ans):
+        errors.extend(_g1.bible_issues(ans))
     return errors, warnings
 
 
@@ -1426,6 +1435,8 @@ def _bible_answer(project_dir: Path, man: Dict[str, Any]) -> Tuple[Optional[Any]
                                                ("set_facts_guard", set_facts_guard)) if flags[key]}
     if flags["craft_s2"]:
         carried["craft_s2_v1"] = True
+    if flags["g1"]:
+        carried[_g1.FLAG] = True
     if carried and isinstance(ans, dict) and isinstance(ans.get("world_rules"), dict):
         ans = {**ans, "world_rules": {**ans["world_rules"], **carried}}
     return ans, err
@@ -1535,7 +1546,7 @@ def build_story_bible(ans: Dict[str, Any], source_path: str) -> Dict[str, Any]:
         for prop, authored in zip(props, ans.get("props") or []):
             if isinstance(authored.get("holder_tracking"), dict) and authored["holder_tracking"]:
                 prop["holder_tracking"] = dict(authored["holder_tracking"])
-    return {
+    out = {
         "project_title": ans.get("project_title") or "AI Film Project",
         "source_srt_path": source_path,
         "world_rules": world_rules,
@@ -1544,6 +1555,11 @@ def build_story_bible(ans: Dict[str, Any], source_path: str) -> Dict[str, Any]:
         "props_ledger": props,
         "must_show": must,
     }
+    if world_rules.get(_g1.FLAG) is True:   # gap_g1_v1 (default OFF): motifs reach review, props keep kind / look / state
+        out["motifs"] = _g1.motif_rows(ans)
+        for prop, authored in zip(props, ans.get("props") or []):
+            prop.update(_g1.prop_extra(authored))
+    return out
 
 
 def _split_long_text(text: str) -> List[str]:
@@ -2472,7 +2488,8 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
     write_inputs()
     (preprod_dir(project_dir) / "review" / "applied_patches.json").unlink(missing_ok=True)  # D8: beats are fresh again
     bible_ans, _ = _load_answer(resolve_preprod_path(project_dir, man["bible"]["answer"]))
-    _write_treatment(project_dir / "treatment.md", {**bible_ans, "world_rules": bible["world_rules"]})
+    treat_ans = _g1.treatment_answer(bible_ans, bible) if _g1.enabled(bible) else bible_ans   # F04: checked motifs
+    _write_treatment(project_dir / "treatment.md", {**treat_ans, "world_rules": bible["world_rules"]})
     t = time.perf_counter()
     try:
         manifest = compile_once()

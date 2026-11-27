@@ -28,12 +28,14 @@ try:
     from . import causal_state as _causal
     from .design_check import MANIFEST_NAME, _sha256, outstanding_wave_conflicts, render_fingerprint, resolve_paths
     from .film_ledger_lock import film_ledger_lock
+    from . import gap_g1 as _g1
     from .screenplay_compiler import ScreenplayCompiler
 except ImportError:  # pragma: no cover - legacy flat import path
     from studio_face import scene_boundary as _sb
     from core import causal_state as _causal
     from core.design_check import MANIFEST_NAME, _sha256, outstanding_wave_conflicts, render_fingerprint, resolve_paths
     from core.film_ledger_lock import film_ledger_lock
+    from core import gap_g1 as _g1
     from core.screenplay_compiler import ScreenplayCompiler
 
 VERSION = "take_chaining/1"
@@ -325,6 +327,9 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
     character_ledger = causal and _causal.character_state_enabled(bible)  # WP-E: per-character state keys in state_in
     derivation = DERIVATION + 1 if isinstance(_rules, dict) and _rules.get(_causal.MF2_KEY) is True else DERIVATION
     scene_props: set = set()
+    # gap_g1_v1 (default OFF): weather authored per scene / location variant outranks the keyword inference below
+    g1_on = _g1.enabled(bible)
+    g1_scene_weather = _g1.scene_weather_map(bible, list(beats or [])) if g1_on else {}
     ordered = _order_sorted(list(shots))
     # scene_boundary_v1 (default OFF): where a scene starts is the shared helper's call (a time jump, a scene-card overlay,
     # an authored scene_id), the same as director_pass / blocking / scene_row_review. A chain or state still never crosses
@@ -379,7 +384,8 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
         if present:
             weather = _as_text(val)
         else:
-            weather = _keyword_weather(f"{_txt(loc.get('look_verbatim'))} {shot_text}")
+            weather = _g1.authored_weather(bible, shot, beat, g1_scene_weather) if g1_on else None
+            weather = weather or _keyword_weather(f"{_txt(loc.get('look_verbatim'))} {shot_text}")
             if weather is None and _INDOOR_RX.search(_txt(loc.get("look_verbatim"))):
                 weather = "indoors, dry"
             weather = weather or (inherit or {}).get("weather")
