@@ -1346,9 +1346,11 @@ def _take_drift_key(bible: Any) -> Optional[str]:
     """The per-shot spec value of ``take_drift_gate`` (the analysis version, so it is part of the QC cache key) when
     ``world_rules.take_drift_gate_v1`` is JSON ``true``, else None (flag OFF: the shot record is left untouched)."""
     from studio_face import kf_drift, take_drift
-    if not kf_drift.enabled(bible):
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    rules = rules if isinstance(rules, dict) else {}
+    # gap_g4_v1 alone turns the take-drift gate on too (G4 extends it; take_review.enabled already treats it so).
+    if not kf_drift.enabled(bible) and rules.get("gap_g4_v1") is not True:
         return None
-    rules = bible.get("world_rules") or {}
     craft = rules.get("craft_s2_v1") is True
     if rules.get("gap_g4_v1") is True:   # G4 L70: absolute size rungs; the version string carries the flag to the engine
         return take_drift.G4_CRAFT_VERSION if craft else take_drift.G4_VERSION

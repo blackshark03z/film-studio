@@ -334,11 +334,13 @@ def judge_profile_track(samples: list[Sample], *, needed_s: float | None, from_s
     hs = {round(float(t), 3): h for t, h in heights or []}
     win = [s for s in samples if (from_s is None or s[0] >= from_s - 1e-9)]
     small = _small_face(heights, kf_anchor_cos, win, needed_s, min_sim) is not None
-    routed, unknown = [], []
+    routed, unknown, frontal = [], [], []
     for t, a, k in samples:
         yaw, cos = poses.get(t, (None, None))
         profile = yaw is not None and abs(float(yaw)) >= PROFILE_YAW
         tiny = small and hs.get(t) is not None and float(hs[t]) < SMALL_FACE_HR
+        if a is not None and not (profile or tiny):
+            frontal.append((t, a, k))
         if a is not None and (profile or tiny):
             if cos is None and (from_s is None or t >= from_s - 1e-9) and (needed_s is None or t < needed_s - 1e-9):
                 unknown.append(t)
@@ -352,6 +354,13 @@ def judge_profile_track(samples: list[Sample], *, needed_s: float | None, from_s
     run = _large_off_identity_run(check, from_s, needed_s)
     if run is not None:
         r.update(status=REJECT, reason="run_below_min", drift_start_s=run[0])
+    # Profile scores must never outvote the frontal evidence: the frontal samples alone keep their own verdict.
+    front = [s for s in frontal if needed_s is None or s[0] < needed_s - 1e-9]
+    if front and r["status"] != REJECT:
+        fr = judge_face_track(front, from_s=from_s, min_sim=min_sim)
+        if fr["status"] == REJECT:
+            r.update(status=REJECT, reason="frontal_" + str(fr.get("reason") or "below_min"),
+                     drift_start_s=fr.get("drift_start_s"))
     r.update(samples=[[t, a, k] for t, a, k in samples], judged_samples=r["samples"], profile_samples=profiles)
     if heights:
         r["heights"] = heights
