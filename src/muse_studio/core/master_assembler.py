@@ -37,11 +37,13 @@ try:
     from .cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from .delivery_packager import DeliveryPackager, PromoGateError
     from . import exposure as exposure_mod
+    from . import jl_speech as jl_speech_mod
     from .srt_export import publish_delivered_srt
 except ImportError:
     from core.cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from core.delivery_packager import DeliveryPackager, PromoGateError
     from core import exposure as exposure_mod
+    from core import jl_speech as jl_speech_mod
     from core.srt_export import publish_delivered_srt
 
 
@@ -1097,6 +1099,7 @@ class MasterAssembler:
         _log.info("music policy: %s (source=%s)", music_info["policy"], music_info["source"])
         wr_cfg = (story_bible or {}).get("world_rules")
         wr_cfg = wr_cfg if isinstance(wr_cfg, dict) else {}
+        jl_speech_on = jl_speech_mod.enabled(story_bible)   # jl_speech_v1: default OFF
         if include_narration_in_srt is None:
             include_narration_in_srt = bool(wr_cfg.get("srt_include_narration"))
         dissolve_len = cls.DISSOLVE_S if dissolve_s is None else max(0.0, float(dissolve_s))
@@ -1313,7 +1316,7 @@ class MasterAssembler:
                 )
                 if enable_j_l_cuts:
                     if trim_in >= 0.12:
-                        pre_st = max(0.0, trim_in - 0.26)
+                        pre_st = max(0.0, trim_in - (jl_speech_mod.MAX_LEAD_S if jl_speech_on else 0.26))
                         pre_d = trim_in - pre_st
                         cand_pre = audio_dir / f"pre_{sid}.wav"
                         subprocess.run(
@@ -1330,7 +1333,7 @@ class MasterAssembler:
                             pre_lap_wav = cand_pre
                     rem_tail = raw_dur - (trim_in + clip_dur)
                     if rem_tail >= 0.12:
-                        post_d = min(0.26, rem_tail)
+                        post_d = min(jl_speech_mod.MAX_LAG_S if jl_speech_on else 0.26, rem_tail)
                         cand_post = audio_dir / f"post_{sid}.wav"
                         subprocess.run(
                             [
@@ -1447,6 +1450,9 @@ class MasterAssembler:
                 "dlg_wav": dlg_wav,
                 "pre_lap_wav": pre_lap_wav,
                 "post_lap_wav": post_lap_wav,
+                "clip_dur": clip_dur,
+                "raw_dur": raw_dur,
+                "words": (qc_m.get("dialogue_qc") or {}).get("words") or [],
                 "cmd_norm": cmd_norm,
                 "norm_out": norm_out,
                 "raw_clip": raw_clip,
@@ -1560,6 +1566,7 @@ class MasterAssembler:
         ]
         shot_timeline: List[Dict[str, Any]] = []
         foley_log: Dict[str, List[str]] = {}
+        jl_laps = jl_speech_mod.laps_for_boundaries(norm_jobs) if jl_speech_on else []
 
         for idx_job, (job, actual_seg_dur) in enumerate(zip(norm_jobs, norm_durs)):
             s = job["shot"]
@@ -1600,6 +1607,8 @@ class MasterAssembler:
                 "pre_lap_wav": pre_lap_wav,
                 "post_lap_wav": post_lap_wav,
             }
+            if jl_speech_on:
+                spec.update(jl_laps[idx_job])
             if ov > 0.0:
                 spec["edge_in_s"] = ov
             if ov_out > 0.0:

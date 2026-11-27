@@ -1,0 +1,121 @@
+"""jl_speech_v1: J/L-cut lap lengths from real speech timestamps (default OFF).
+
+Flag-off, the dialogue stem laps a shot's own pre-trim / post-trim audio by a fixed 0.26 s. With
+``world_rules.jl_speech_v1: true`` the lap follows the Faster-Whisper word times Muse QC already stored
+(`metrics.dialogue_qc.words`, seconds on the raw clip):
+
+* J lead: when the shot's own speech starts before the cut, the lap covers that onset (plus a small pad);
+* L lag: when the shot's own speech runs past the cut, the lap covers the tail (plus a small pad);
+* both are bounded by ``MAX_LEAD_S`` / ``MAX_LAG_S`` and by the neighbouring shot's own speech: a lead never
+  runs into the previous shot's last word, a lag never runs into the next shot's first word;
+* no speech crossing the cut -> the legacy 0.26 s room lap, still bounded by the neighbour.
+
+Pure functions, no ffmpeg: every number is testable from synthetic word timings.
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+
+FLAG = "jl_speech_v1"
+LEGACY_LAP_S = 0.26     # the fixed cap flag-off keeps
+MAX_LEAD_S = 0.60       # longest J lead (voice ahead of its picture)
+MAX_LAG_S = 0.60        # longest L lag (voice after its picture)
+SPEECH_PAD_S = 0.06     # room around a speech onset / tail inside the lap
+NEIGHBOUR_GUARD_S = 0.05  # clear air kept between a lap and the neighbour's own speech
+MIN_LAP_S = 0.02        # a bound this small means "no lap"
+
+
+def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
+    rules = (bible or {}).get("world_rules")
+    return isinstance(rules, dict) and rules.get(FLAG) is True   # only JSON true
+
+
+def _spans(words: Optional[Iterable[Mapping[str, Any]]]) -> List[Tuple[float, float]]:
+    out: List[Tuple[float, float]] = []
+    for w in words or []:
+        try:
+            a, b = float(w["start"]), float(w["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if b > a >= 0.0:
+            out.append((a, b))
+    return sorted(out)
+
+
+def window_speech_edges(
+    words: Optional[Iterable[Mapping[str, Any]]], trim_in: float, window_s: float
+) -> Optional[Tuple[float, float]]:
+    """(first word start, last word end) of the speech inside the kept window, seconds from the window start."""
+    lo, hi = float(trim_in), float(trim_in) + float(window_s)
+    inside = [(max(a, lo), min(b, hi)) for a, b in _spans(words) if b > lo and a < hi]
+    if not inside:
+        return None
+    return round(inside[0][0] - lo, 3), round(inside[-1][1] - lo, 3)
+
+
+def lead_s(
+    words: Optional[Iterable[Mapping[str, Any]]],
+    trim_in: float,
+    *,
+    prev_tail_free_s: Optional[float] = None,
+    max_lead_s: float = MAX_LEAD_S,
+) -> float:
+    """Seconds of this shot's pre-trim audio to lay under the previous shot (J cut)."""
+    avail = max(0.0, float(trim_in))
+    before = [a for a, _b in _spans(words) if a < trim_in]
+    want = (float(trim_in) - before[0] + SPEECH_PAD_S) if before else LEGACY_LAP_S
+    lap = min(want, float(max_lead_s), avail)
+    if prev_tail_free_s is not None:
+        lap = min(lap, float(prev_tail_free_s) - NEIGHBOUR_GUARD_S)
+    return round(lap, 3) if lap >= MIN_LAP_S else 0.0
+
+
+def lag_s(
+    words: Optional[Iterable[Mapping[str, Any]]],
+    trim_end: float,
+    raw_dur: float,
+    *,
+    next_head_free_s: Optional[float] = None,
+    max_lag_s: float = MAX_LAG_S,
+) -> float:
+    """Seconds of this shot's post-trim audio to carry over the next shot (L cut)."""
+    avail = max(0.0, float(raw_dur) - float(trim_end))
+    after = [b for _a, b in _spans(words) if b > trim_end]
+    want = (after[-1] - float(trim_end) + SPEECH_PAD_S) if after else LEGACY_LAP_S
+    lap = min(want, float(max_lag_s), avail)
+    if next_head_free_s is not None:
+        lap = min(lap, float(next_head_free_s) - NEIGHBOUR_GUARD_S)
+    return round(lap, 3) if lap >= MIN_LAP_S else 0.0
+
+
+def prev_tail_free_s(
+    prev_words: Optional[Iterable[Mapping[str, Any]]], prev_trim_in: float, prev_window_s: float
+) -> Optional[float]:
+    """Speech-free seconds at the end of the previous shot's kept window; None when it has no speech."""
+    edges = window_speech_edges(prev_words, prev_trim_in, prev_window_s)
+    return None if edges is None else max(0.0, float(prev_window_s) - edges[1])
+
+
+def next_head_free_s(
+    next_words: Optional[Iterable[Mapping[str, Any]]], next_trim_in: float, next_window_s: float
+) -> Optional[float]:
+    """Speech-free seconds at the start of the next shot's kept window; None when it has no speech."""
+    edges = window_speech_edges(next_words, next_trim_in, next_window_s)
+    return None if edges is None else edges[0]
+
+
+def laps_for_boundaries(jobs: List[Dict[str, Any]]) -> List[Dict[str, float]]:
+    """Per job {"pre_lap_max_s", "post_lap_max_s"} from each job's ``words`` / ``trim_in`` / ``clip_dur`` /
+    ``raw_dur``; a job without raw audio words still gets the bounded legacy lap."""
+    out: List[Dict[str, float]] = []
+    for i, j in enumerate(jobs):
+        trim_in, win = float(j["trim_in"]), float(j["clip_dur"])
+        prev = jobs[i - 1] if i > 0 else None
+        nxt = jobs[i + 1] if i + 1 < len(jobs) else None
+        ptf = prev_tail_free_s(prev["words"], float(prev["trim_in"]), float(prev["clip_dur"])) if prev else None
+        nhf = next_head_free_s(nxt["words"], float(nxt["trim_in"]), float(nxt["clip_dur"])) if nxt else None
+        out.append({
+            "pre_lap_max_s": lead_s(j["words"], trim_in, prev_tail_free_s=ptf),
+            "post_lap_max_s": lag_s(j["words"], trim_in + win, float(j["raw_dur"]), next_head_free_s=nhf),
+        })
+    return out
