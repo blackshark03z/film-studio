@@ -16,6 +16,10 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageStat
 
+# insert_still_v1: does an authored insert show a hand? ("no hand in frame yet" does not)
+_HAND_RE = re.compile(r"\b(?:hands?|fingers?|fingertips?|palms?|wrists?|sleeves?)\b", re.I)
+_NO_HAND_RE = re.compile(r"\b(?:no|without|not|nobody'?s)\s+(?:\w+\s+){0,2}?(?:hands?|fingers?|fingertips?|palms?)\b", re.I)
+
 _DIM_LIGHT_RE = re.compile(
     r"\b(?:night|nighttime|dim|dimly|dark|low[- ]key|moonlit?|moonlight|candle(?:light)?|lamplight|dusk|twilight|gloom\w*)\b", re.I)
 
@@ -579,8 +583,10 @@ class KeyframeComposer:
         loc_map = {loc["id"]: loc for loc in bible.get("locations", [])}
         blocking_on = ((bible.get("world_rules") or {}).get("blocking_v1")) is True
         from muse_studio.core.blocking import edge_enabled as _edge_enabled
+        from muse_studio.core.kf_staging import is_insert_item as _is_insert_item
         edge_on = blocking_on and _edge_enabled(bible)   # presence_edge_v1: the CURRENT flag, not a stale manifest key
         causal_on = ((bible.get("world_rules") or {}).get("causal_state_v1")) is True
+        insert_on = ((bible.get("world_rules") or {}).get("insert_still_v1")) is True   # default OFF: authored inserts keep the old path
         visual_style = bible.get("world_rules", {}).get(
             "visual_style",
             "cinematic photorealistic 35mm film, realistic lighting"
@@ -697,8 +703,15 @@ class KeyframeComposer:
             source_action = stage.get("kind") == "source_action"
             rest_insert = bool(blk is not None and shot.get("prop_at_rest") and is_prop_insert
                                and not state_insert and not source_action)   # WP-O: no hand in this still
+            # insert_still_v1 (D22, KF_S002): an authored insert (framing "Insert", no cutaway_type / staging kind) is drawn on
+            # the insert path: detail plate, no layout, no face / gaze cue; a hand only when its own text shows one.
+            authored_insert = bool(insert_on and not (is_prop_insert or state_insert or source_action)
+                                   and _is_insert_item(shot))
+            insert_text = _NO_HAND_RE.sub(" ", f"{shot.get('opening_state') or ''} {shot.get('action_summary') or ''}")
+            insert_hand = bool(authored_insert and primary_cid and _HAND_RE.search(insert_text))
             # The compiler leaves primary_character_id empty when nobody is present in the beat.
-            empty_scene = not chars_present and not primary_cid and not state_insert and not is_prop_insert
+            empty_scene = (not chars_present and not primary_cid and not state_insert and not is_prop_insert
+                           and not authored_insert)
             blk_pair_sides: Optional[Tuple[str, str]] = None
             if blk is not None and len(chars_present) >= 2:
                 m_ = blk.get("marks") or {}
@@ -708,7 +721,7 @@ class KeyframeComposer:
                     blk_pair_sides = (c0, c1) if s0 == "left" else (c1, c0)
 
             edge_side: Dict[str, str] = {}
-            if edge_on and blk is not None and blk.get("edge") and not (is_prop_insert or state_insert or empty_scene):
+            if edge_on and blk is not None and blk.get("edge") and not (is_prop_insert or state_insert or empty_scene or authored_insert):
                 edge_side = {str(c): str((blk.get("edge_side") or {}).get(c) or "") for c in blk["edge"]}
                 edge_side = {c: sd for c, sd in edge_side.items() if sd in ("left", "right") and c in char_map}
             hand_appearance_ref = None
@@ -716,7 +729,7 @@ class KeyframeComposer:
             packed: List[ref_pack.Ref] = []
             if pack_on:
                 kept_ids, dropped_ids = still_kept, still_dropped
-                if not (is_prop_insert or state_insert):
+                if not (is_prop_insert or state_insert or authored_insert):
                     _note_dropped(shot, kf_key, kept_ids, dropped_ids, still_cap)
                 placement: Dict[str, str] = {}
                 if len(kept_ids) == 2:  # 3 kept only in a blocking wide: its marks set the sides below
@@ -734,18 +747,29 @@ class KeyframeComposer:
                     pack_ids = []
                 elif is_prop_insert or state_insert:
                     pack_ids = [primary_cid] if primary_cid else []
+                elif authored_insert:
+                    pack_ids = [primary_cid] if insert_hand else []   # a face-free insert takes no portrait
                 else:
                     pack_ids = kept_ids or ([primary_cid] if primary_cid and not empty_scene else [])
                 packed = ref_pack.select_refs(
                     bible, shot, anchors_dir, setups_dir, ok=cls._pack_ok, resolve=pack_resolve, match=pack_match,
-                    placement=placement, char_ids=pack_ids, prop_insert=is_prop_insert and not state_insert,
-                    state_insert=state_insert or rest_insert, empty_scene=empty_scene,
+                    placement=placement, char_ids=pack_ids,
+                    prop_insert=(is_prop_insert and not state_insert) or insert_hand,
+                    state_insert=state_insert or rest_insert or (authored_insert and not insert_hand), empty_scene=empty_scene,
                     **({"location_plate": blk_plate} if blk_plate is not None else {}),
                     **({"edge": edge_side} if edge_side else {}),
                 )
+                if authored_insert:   # no detail plate drawn: select_refs falls back to the master (the wide); never pass that
+                    packed = [r for r in packed if r.kind != "location" or r.path.name.endswith("__detail_plate.png")]
                 refs = [r.path for r in packed]
-                if is_prop_insert and not state_insert and not rest_insert and packed and packed[0].kind in ("character", "wardrobe"):
+                if (((is_prop_insert and not state_insert and not rest_insert) or insert_hand)
+                        and packed and packed[0].kind in ("character", "wardrobe")):
                     hand_appearance_ref = packed[0].path
+            elif authored_insert:   # insert_still_v1 without ref_pack: the hand ref only when a hand is shown
+                if insert_hand:
+                    hand_appearance_ref = cls._resolve_character_ref(primary_char, "", anchors_dir)
+                    if hand_appearance_ref:
+                        refs.append(hand_appearance_ref)
             elif is_prop_insert and not state_insert and not rest_insert:
                 hand_appearance_ref = cls._resolve_character_ref(primary_char, "", anchors_dir)
                 if hand_appearance_ref:
@@ -772,6 +796,8 @@ class KeyframeComposer:
             if loc_id and not pack_on:
                 plate_path = tod_plate or blk_plate or (
                     setups_dir / f"{loc_id}__master_plate.png")  # location_graph_v1: the time-variant plate first
+                if authored_insert:   # the wide plate would be copied back as the wide (D22): detail plate or none
+                    plate_path = setups_dir / f"{loc_id}__detail_plate.png"
                 if plate_path.exists() and plate_path.stat().st_size >= BatchPackager.MIN_IMAGE_BYTES:
                     if plate_path not in refs:
                         refs.append(plate_path)
@@ -818,6 +844,24 @@ class KeyframeComposer:
                         "Opening frame, before any contact. The prop lies flat and fully visible on the tabletop. "
                         "The fingertips hover at least 5 cm above it. Show a clear, unbroken air gap between "
                         "every fingertip and the prop, visible from the side. The hand touches neither the prop nor the table."
+                    )
+            elif authored_insert:
+                opening = shot.get("opening_state")
+                opening_s = f" Opening state: {opening.rstrip('.')}." if opening else ""
+                if insert_hand:
+                    hand_reference_note = (
+                        "Use Image 1 only to match the hand's skin tone and the sleeve. " if hand_appearance_ref else "")
+                    subject_desc = (
+                        "Extreme close-up insert: the subject fills the frame, no wide view of the set. Only the object, "
+                        "a single hand and its sleeve are in frame; all faces, heads and eyes stay out of frame. "
+                        f"{hand_reference_note}Match only the hand's skin tone and the sleeve from this cast description: "
+                        f"{char_look}{opening_s}"
+                    )
+                else:
+                    subject_desc = (
+                        "Extreme close-up insert: the subject fills the whole frame, no wide view of the set. Only the "
+                        "object and the surface it rests on are in frame: no people, no figures, no hands, no faces, no "
+                        f"heads, no eyes and no gaze.{opening_s}"
                     )
             elif blk is not None and (
                 (blk.get("tier") == "wide" and len(blk.get("in_frame") or []) >= 2)
@@ -886,7 +930,7 @@ class KeyframeComposer:
                 kf_cinema_notes.append(f"Foreground depth: {shot['foreground_element']}.")
             if shot.get("lighting_mood"):
                 kf_cinema_notes.append(f"Lighting: {str(shot['lighting_mood']).rstrip('.')}.")
-                if _DIM_LIGHT_RE.search(str(shot["lighting_mood"])) and not state_insert and not is_prop_insert and not empty_scene:
+                if _DIM_LIGHT_RE.search(str(shot["lighting_mood"])) and not state_insert and not is_prop_insert and not empty_scene and not authored_insert:
                     # L68d: night/dim keyframes came out under-exposed (master mean Y 67); keep faces readable
                     kf_cinema_notes.append("Readable exposure on faces, motivated key light.")
             elif shot.get("is_flashback"):
@@ -894,12 +938,17 @@ class KeyframeComposer:
             if shot.get("prop_state_carried"):  # D2: a prop already gone must not be drawn again
                 kf_cinema_notes.append(f"Continuity: {str(shot['prop_state_carried']).rstrip('.')}; do not draw it.")
             kf_cinema_str = " ".join(kf_cinema_notes)
-            anatomy_note = "" if (state_insert or empty_scene or rest_insert) else "Five distinct fingers on visible hands, no extra fingers. "
+            anatomy_note = "" if (state_insert or empty_scene or rest_insert or (authored_insert and not insert_hand)) else "Five distinct fingers on visible hands, no extra fingers. "
 
             ref_label = ref_pack.label_sentence(packed) if pack_on else ""
+            if authored_insert:   # the layout facts and the full set description describe the wide, not the detail
+                set_str = ""
+                setting_clause = f"Surface, material and light only, never the wider set: {loc_desc}."
+            else:
+                setting_clause = f"Setting: {loc_desc}."
             prompt = (
                 f"16:9 widescreen cinematic film still, {framing_p}, {visual_style}. {kf_cinema_str} {ref_label} "
-                f"Setting: {loc_desc}. {set_str} "
+                f"{setting_clause} {set_str} "
                 f"{subject_desc} "
                 f"{scene_context} "
                 f"{anatomy_note}Realistic lighting matching the environment. "
