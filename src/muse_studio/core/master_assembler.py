@@ -37,11 +37,13 @@ try:
     from .cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from .delivery_packager import DeliveryPackager, PromoGateError
     from . import exposure as exposure_mod
+    from . import otio_export
     from .srt_export import publish_delivered_srt
 except ImportError:
     from core.cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
     from core.delivery_packager import DeliveryPackager, PromoGateError
     from core import exposure as exposure_mod
+    from core import otio_export
     from core.srt_export import publish_delivered_srt
 
 
@@ -1994,6 +1996,19 @@ class MasterAssembler:
                 subtitle_cues=i18n_cues,
             )
             report["capcut_draft_dir"] = str(cc_dir)
+
+        if otio_export.enabled(story_bible):
+            otio_path = otio_export.export_otio_timeline(
+                output_mp4=output_mp4,
+                timeline_items=timeline_items,
+                master_dur_s=master_dur,
+                project_title=str(project_title),
+                chapter_spans=chapter_spans,
+                shot_timeline=shot_timeline,
+                dialogue_stem_path=dialogue_stem_m4a or dialogue_stem_wav,
+                me_stem_path=me_stem_m4a or me_stem_wav,
+            )
+            report["otio"] = str(otio_path)
 
         def _clear_stale_promos() -> None:
             kit_dir = output_mp4.parent / "DELIVERY_KIT"
