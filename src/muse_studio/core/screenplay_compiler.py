@@ -1069,6 +1069,7 @@ class ScreenplayCompiler:
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
         scene_boundary_on = (bible.get("world_rules") or {}).get("scene_boundary_v1") is True   # default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
+        craft_s2 = (bible.get("world_rules") or {}).get("craft_s2_v1") is True
         silent_mouth_on = (bible.get("world_rules") or {}).get("silent_mouth_v1") is True   # default OFF
         wording_on = (bible.get("world_rules") or {}).get("wording_lint_v1") is True   # default OFF
         ambience_on = _ambience.enabled(bible)   # ambience_lint_v1 (default OFF)
@@ -1125,15 +1126,16 @@ class ScreenplayCompiler:
                 sep = " " if char_desc.rstrip().endswith(".") else ". "
                 char_desc = f"{char_desc.rstrip()}{sep}{cls.wardrobe_sentence(wardrobe)}"
             persona_cue = ""
-            if persona_on and primary_char and not face_free_insert:   # persona_v1 (WP-R): traits + a performance cue
-                traits = _persona.traits_text(primary_char)
+            if (persona_on or craft_s2) and primary_char and not face_free_insert:
+                traits = _persona.traits_text(primary_char) if persona_on else ""
                 if traits:
                     sep = " " if char_desc.rstrip().endswith(".") else ". "
                     char_desc = f"{char_desc.rstrip()}{sep}{traits}."
                 tone_text = f"{b.get('subtext') or ''} {b.get('acting_note') or ''} {b.get('tone') or ''} {b.get('action_summary') or ''}"
                 cue = str(b.get("performance") or "").strip()
                 if not cue and not listen_cast and not str(stage.get("visible_behavior") or "").strip():
-                    cue = _persona.emotion_behaviour(primary_char, tone_text)
+                    cue = _persona.emotion_behaviour(primary_char, tone_text,
+                                                    str(b.get("emotion") or "") if craft_s2 else None)
                 if cue:   # authored `performance` / `visible_behavior` win; the derived cue only fills a beat with neither
                     persona_cue = f" Performance: {cue.rstrip('.')}."
 
@@ -1511,6 +1513,14 @@ class ScreenplayCompiler:
                     if source_action:
                         # the request changes, the used window does not: a source action keeps its legacy 5 s hold
                         target_trim_s = cls.SHORT_USE_CLIP_S if request_10s else shot_duration_s
+                    if craft_s2:
+                        steps = max(1, len(_causal._ordered_events(str(b.get("action_summary") or ""))))
+                        # Two seconds per physical event plus a short read/settle; keep the existing clip bounds.
+                        hi = min(cls.BEAT_TRIM_MAX_S, shot_duration_s - cls.BEAT_TRIM_TAIL_S,
+                                 cls.SHORT_USE_CLIP_S - cls.BEAT_TRIM_TAIL_S if short_use else cls.BEAT_TRIM_MAX_S)
+                        lo = cls.BEAT_TRIM_MIN_S if short_use or b.get("duration_s") in (5, 10) \
+                            else cls.LONG_TRIM_OVERRIDE_MIN_S
+                        target_trim_s = min(hi, max(lo, 1.5 + 2.0 * steps))
                     shot_audio_mode = "SILENT_ACTION"
                     voiceover_text = None
                     if authored_scene_card:
@@ -1758,7 +1768,7 @@ class ScreenplayCompiler:
                 "Close-up" in framing or "Extreme Close-up" in framing
             ) and bool(dialogue) and (len(dialogue) >= 40 or dialogue.rstrip().endswith("!"))
             if treatment.get("climax"):  # treatment_v1: the climax is where the treatment's curve puts it
-                is_climax = _causal.in_windows(
+                is_climax = (not craft_s2 or framing in ("Close-up", "Extreme Close-up")) and _causal.in_windows(
                     treatment["climax"], b.get("prop_source_beat_id") or beat_id, chapter_id, cls._match_window_key)
 
             post_cam_motion = cls._resolve_post_camera_motion(
@@ -1960,6 +1970,17 @@ class ScreenplayCompiler:
             and b["shot_id"] in short_use_shot_ids and by_shot[b["shot_id"]].get("audio_mode") == "SILENT_ACTION"
         )
         coverage_warnings.extend(causal_warnings)  # multi-action lint; causal_state_v1 / treatment_v1 notes
+        if craft_s2:
+            runs, previous = {}, {}
+            for beat, shot in zip(beats, shots):
+                scene = (beat.get("chapter_id"), beat.get("scene_id") or beat.get("location"))
+                close = shot["is_climax_closeup"]
+                if close and not previous.get(scene):
+                    runs[scene] = runs.get(scene, 0) + 1
+                    if runs[scene] == 2:
+                        coverage_warnings.append(f"CLIMAX_CLOSE_RUNS ({shot['shot_id']}): WARN multiple climax "
+                                                 f"close-up runs in scene {scene[1]}")
+                previous[scene] = close
         manifest = {
             "project_title": bible.get("project_title", "AI Film Project"),
             "audio_mode": audio_mode,
