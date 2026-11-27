@@ -1171,8 +1171,12 @@ class MasterAssembler:
             med = np.median(arr, axis=0)
             scene_color_medians[sc_k] = (float(med[0]), float(med[1]), float(med[2]), float(med[3]))
 
+        def scene_grade_key(shot: Dict[str, Any]) -> Any:
+            # Authored scenes share a look even when per-shot lighting metadata differs.
+            return str(shot["scene_id"]) if shot.get("scene_id") else exposure_mod.scene_color_key(shot)
+
         scene_mood_by_key: Dict[Any, str] = (
-            scene_grade_mod.scene_moods(usable_shots, color_mood, exposure_mod.scene_color_key) if scene_grade_on else {}
+            scene_grade_mod.scene_moods(usable_shots, color_mood, scene_grade_key) if scene_grade_on else {}
         )
 
         # Nếu with_titles=True, dựng Opening Title Card trước để neo chính xác timeline_cursor_s
@@ -1248,7 +1252,7 @@ class MasterAssembler:
             floor_y = exposure_mod.exposure_floor_y(s.get("lighting_mood"))
             shot_mood = "warm_flashback" if s.get("is_flashback") else str(s.get("color_mood") or color_mood)
             if scene_grade_on and not s.get("is_flashback"):
-                shot_mood = scene_mood_by_key.get(sc_key, shot_mood)   # one look per scene
+                shot_mood = scene_mood_by_key.get(scene_grade_key(s), shot_mood)   # one look per scene
             prev_shot = usable_shots[shot_idx - 1] if shot_idx > 0 else None
             next_shot = usable_shots[shot_idx + 1] if (shot_idx + 1 < len(usable_shots)) else None
             add_fade_in = cls._wants_fade_in(s, prev_shot)
@@ -1476,6 +1480,10 @@ class MasterAssembler:
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                 str(norm_out),
             ])
+            speech_words = (qc_m.get("dialogue_qc") or {}).get("words") or []
+            if jl_speech_on and vo_file is not None:
+                # TTS replaces the raw speech and starts at the kept window's first frame.
+                speech_words = [{"start": trim_in, "end": trim_in + min(vo_dur, clip_dur)}]
             norm_jobs.append({
                 "shot": s,
                 "shot_id": sid,
@@ -1485,7 +1493,7 @@ class MasterAssembler:
                 "post_lap_wav": post_lap_wav,
                 "clip_dur": clip_dur,
                 "raw_dur": raw_dur,
-                "words": (qc_m.get("dialogue_qc") or {}).get("words") or [],
+                "words": speech_words,
                 "cmd_norm": cmd_norm,
                 "norm_out": norm_out,
                 "raw_clip": raw_clip,
