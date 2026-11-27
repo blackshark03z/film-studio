@@ -208,3 +208,30 @@ def _motions(tmp_path, name, scope):
 def test_scoped_flag_keeps_authored_motion_where_the_legacy_lock_made_everything_static(tmp_path):
     assert _motions(tmp_path, "off", scope=False) == {"static"}
     assert _motions(tmp_path, "on", scope=True) != {"static"}
+
+
+# ---------------------------------------------------------------------------------- group 9: cast cap without a registry (H08, N11, L74)
+def _wide_blk(**rules):
+    beat = {"beat_id": "W1", "chapter_id": "CH01", "location": "LOC_YARD", "scene_id": "S1",
+            "characters_present": ["CHAR_ANDRE", "CHAR_BRYCE", "CHAR_DEB", "CHAR_KID"], "framing": "Wide Shot",
+            "action_summary": "They stand in the yard."}
+    bible = fx.bible(blocking=True, extra_rules=rules or None)
+    m = ScreenplayCompiler.compile_shots(bible, [copy.deepcopy(beat)], strict_bible=False)
+    return m["shots"][0]["blocking"], m
+
+
+def test_authored_cast_cap_trims_a_wide_without_any_capability_registry():
+    blk, m = _wide_blk(max_cast_in_frame=3)
+    assert len(blk["in_frame"]) == 3 and blk["cast_cap"] == 3 and len(blk["cast_dropped"]) == 1
+    assert any(w.startswith("CAST_CAP_TRIMMED (") for w in m["coverage_warnings"])
+
+
+def test_without_an_authored_cap_nothing_is_trimmed_as_before():
+    blk, m = _wide_blk()
+    assert len(blk["in_frame"]) == 4 and not blk.get("cast_dropped")
+    assert not any(w.startswith("CAST_CAP_TRIMMED (") for w in m["coverage_warnings"])
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, "3", None, 2.5])
+def test_a_malformed_authored_cap_is_ignored(bad):
+    assert ScreenplayCompiler.routed_cast_cap(fx.bible(blocking=True, extra_rules={"max_cast_in_frame": bad})) is None

@@ -503,8 +503,13 @@ class ScreenplayCompiler:
     @classmethod
     def routed_cast_cap(cls, bible: Mapping[str, Any]) -> Optional[int]:
         """The most people the routed (provider, model) draws well in one frame, from the capability registry
-        (``ModelCapability.max_cast_in_frame``). None = the registry has no entry / no cap for the route (no trim)."""
+        (``ModelCapability.max_cast_in_frame``). ``world_rules.max_cast_in_frame`` (int >= 1) is an explicit cap and wins
+        (the registry has no Muse entry; 3 = ``ref_pack.GROUP_STILL_CHARACTERS``, the people a still has identity refs
+        for). None = no cap (no trim)."""
         rules = bible.get("world_rules") or {}
+        authored = rules.get("max_cast_in_frame")   # explicit cap for a route the registry has no entry for (Muse)
+        if isinstance(authored, int) and not isinstance(authored, bool) and authored >= 1:
+            return authored
         lookup = cls.capability_lookup
         if lookup is None:
             return None
