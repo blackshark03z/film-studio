@@ -3,6 +3,7 @@ describe the place and never name a character (a named clause makes the still dr
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Mapping
 
 from . import still_scope
@@ -14,6 +15,8 @@ OP = "location_facts"
 FIELDS = ("set_facts", "reverse_facts")
 # Words of a role name ("The Referee", "Man from the Bank") that name nobody on their own.
 _NOT_A_NAME = frozenset(("the", "and", "for", "from", "with"))
+# Title-case two-letter words of a longer name that are not the name ("Dr. Wu", "Girl In Red").
+_NOT_A_SHORT_NAME = frozenset(("Dr", "Mr", "Ms", "Jr", "Sr", "St", "Of", "In", "On", "At", "To", "By"))
 
 # The bible task's set_facts rule, flag off / flag on.
 RULE_OFF = "(who stands where, fixed objects)"
@@ -26,17 +29,42 @@ def enabled(bible: Any) -> bool:
     return isinstance(rules, Mapping) and rules.get(FLAG) is True
 
 
+def _words(text: str) -> List[str]:
+    return re.findall(r"[^\W\d_]+", text)
+
+
+def _short_names(char: Mapping[str, Any]) -> set:
+    """Two-letter name words ("Li", "Bo"; a whole name or alias such as "DJ" too), matched case-sensitively."""
+    out: set = set()
+    for name in still_scope.full_names(char):
+        words = _words(name)
+        out.update(w for w in words
+                   if len(w) == 2 and (len(words) == 1 or (w.istitle() and w not in _NOT_A_SHORT_NAME)))
+    return out
+
+
 def named_in(fact: str, bible: Mapping[str, Any]) -> List[str]:
-    """The characters ("CHAR_ID (Name)") a fact names, clause by clause as ``still_scope.layout`` reads it."""
+    """The characters ("CHAR_ID (Name)") a fact names, clause by clause as ``still_scope.layout`` reads it, plus the
+    two-letter names that matcher skips."""
+    chars = bible.get("characters") or []
     named = still_scope.person_matcher(bible)
-    if named is None:
-        return []
+    shorts = set().union(*[_short_names(c) for c in chars])
+    long_names = still_scope.name_words([n for c in chars for n in still_scope.full_names(c)])
+    places = [str(loc.get("name") or "") for loc in bible.get("locations") or [] if isinstance(loc, Mapping)]
     said: set = set()
+    said_short: set = set()
     for clause in str(fact).split(";"):
-        said |= named(clause)
+        if named is not None:
+            said |= named(clause)
+        words = set(_words(clause))
+        hit = words & shorts
+        for place in places:   # a short word of a location name is the place when the clause names more of it
+            if (still_scope.name_words([place]) - long_names) & {w.lower() for w in words}:
+                hit -= set(_words(place))
+        said_short |= hit
     said -= _NOT_A_NAME
-    return [f"{c.get('id')} ({c.get('name')})" for c in bible.get("characters") or []
-            if said & still_scope.name_words(still_scope.full_names(c))]
+    return [f"{c.get('id')} ({c.get('name')})" for c in chars
+            if said & still_scope.name_words(still_scope.full_names(c)) or said_short & _short_names(c)]
 
 
 def offending(bible: Mapping[str, Any]) -> List[Dict[str, Any]]:

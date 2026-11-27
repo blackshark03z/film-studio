@@ -1375,12 +1375,13 @@ def validate_chunk(ans: Any, chunk: Dict[str, Any], seg_by_id: Dict[str, Dict[st
 
 
 def _bible_answer(project_dir: Path, man: Dict[str, Any]) -> Tuple[Optional[Any], Optional[str]]:
-    """The bible answer, with `addressee_v1` / `persona_v1` / `a1_fields_v1` of the existing story_bible.json carried
-    into its world_rules: the flags the task text was written with also drive validation and the rebuild."""
+    """The bible answer, with `addressee_v1` / `persona_v1` / `a1_fields_v1` / `set_facts_guard_v1` of the existing
+    story_bible.json carried into its world_rules: the flags the task text was written with also drive validation and
+    the rebuild."""
     ans, err = _load_answer(resolve_preprod_path(project_dir, man["bible"]["answer"]))
     flags = _project_flags(project_dir)
-    carried = {mod.FLAG: True for key, mod in (("persona", persona_mod), ("addressee", addr_mod), ("a1", a1_fields))
-               if flags[key]}
+    carried = {mod.FLAG: True for key, mod in (("persona", persona_mod), ("addressee", addr_mod), ("a1", a1_fields),
+                                               ("set_facts_guard", set_facts_guard)) if flags[key]}
     if carried and isinstance(ans, dict) and isinstance(ans.get("world_rules"), dict):
         ans = {**ans, "world_rules": {**ans["world_rules"], **carried}}
     return ans, err

@@ -444,6 +444,49 @@ def test_a_frozen_beat_and_fill_take_new_story_fields_only_with_the_flag(flag, d
     assert source == _closeups(5)
 
 
+# ------------------------------------------------------------------------------------------------ review round 1
+def test_a_scene_that_comes_back_on_an_earlier_day_is_reported():
+    beats = [_s("B1", "S1", 1), _s("B2", "S2", 2), _s("B3", "S1", 1)]
+    assert _classes(beats) == [(a1.DAY_ORDER, "B3")]
+    assert _classes([_s("B1", "S1", 2), _s("B2", "S2", 2), _s("B3", "S1", 2)]) == []
+    back = [_s("B1", "S1", 5), _s("B2", "S2", 0, is_flashback=True), _s("B3", "S1", 5)]
+    assert _classes(back) == []
+
+
+@pytest.mark.parametrize("later,words", [({"story_day": 4}, "story days"),
+                                         ({"is_flashback": True}, "flashback and present")])
+def test_a_merge_across_story_time_is_refused_until_the_fields_agree(tmp_path, later, words):
+    P, bible, beats = _finished_story(tmp_path)
+    segments = _load(P, "preprod/segments.json")
+    i = next(i for i in range(len(beats) - 1)
+             if beats[i].get("chapter_id") == beats[i + 1].get("chapter_id")
+             and len({b.get("speaker") for b in beats[i:i + 2] if b.get("dialogue")}) < 2)
+    beats[i + 1].update(later, scene_id="SC_LATER")
+    merge = {"op": "merge", "beat_ids": [b["beat_id"] for b in beats[i:i + 2]],
+             "fields": {"action_summary": "Both in one.", "opening_state": "Both stand."}}
+    for keys in ({}, None):   # answering and replay alike
+        _, _, _, errs = pd.apply_ops(bible, copy.deepcopy(beats), [merge], segments, open_keys=keys)
+        assert errs and words in errs[0] and a1.OP in errs[0], errs
+    fix = {"op": a1.OP, "beat_id": merge["beat_ids"][1], "story_day": 1, "is_flashback": False}
+    _, _, _, errs = pd.apply_ops(bible, copy.deepcopy(beats), [fix, merge], segments, open_keys={})
+    assert not errs, errs
+    off = {**bible, "world_rules": {**bible["world_rules"], a1.FLAG: False}}
+    _, _, _, errs = pd.apply_ops(off, copy.deepcopy(beats), [merge], segments, open_keys={})
+    assert not errs, errs
+
+
+def test_a_frozen_beat_and_fill_in_a_flashback_scene_keep_the_mark():
+    previous = wiring.direct(_dp(True), _closeups(2), {})["beats"]
+    fill = next(b["beat_id"] for b in previous if (b.get("director_pass") or {}).get("inserted"))
+    source = _closeups(0)
+    for b in source[:2]:
+        b["is_flashback"] = True
+    for frozen, old in (({}, ()), ({"B1": "still", fill: "still"}, previous)):
+        by = {b["beat_id"]: b for b in wiring.direct(_dp(True), copy.deepcopy(source), frozen, old)["beats"]}
+        assert by["B1"].get("is_flashback") is True and by[fill].get("is_flashback") is True, frozen
+        assert "is_flashback" not in by["B3"]
+
+
 # ------------------------------------------------------------------------------------------------ model-first loop
 def test_model_first_loop_fixes_a_fact_revealed_twice(tmp_path, no_fact_audit):  # noqa: F811
     P = tmp_path / "proj"

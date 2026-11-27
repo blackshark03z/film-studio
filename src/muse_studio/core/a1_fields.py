@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import groupby
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 FLAG = "a1_fields_v1"
@@ -232,6 +233,17 @@ def union_knowledge(beat: Dict[str, Any], group: Sequence[Mapping[str, Any]]) ->
             beat.pop(key, None)
 
 
+def merge_conflict(group: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """Why merging ``group`` into one beat would move knowledge in story time, else None."""
+    if len({b["story_day"] for b in group if _is_day(b.get("story_day"))}) > 1:
+        why = "are on different story days"
+    elif len({bool(b.get("is_flashback")) for b in group}) > 1:
+        why = "mix flashback and present time"
+    else:
+        return None
+    return f"{why}: a merged beat has one story time (change it with `{OP}` first, or do not merge)"
+
+
 def copy_scene(beat: Dict[str, Any], source: Mapping[str, Any], keys: Sequence[str] = OP_KEYS) -> None:
     """Make ``beat`` carry the scene-level story keys of ``source`` (a beat of the same scene)."""
     for key in keys:
@@ -250,26 +262,31 @@ def refresh_frozen(inp: Sequence[Dict[str, Any]], source: Sequence[Mapping[str, 
         src = now.get(str(b.get("beat_id")))
         if src is not None and src is not b:
             b = dict(b)
-            copy_scene(b, src, SCENE_KEYS + KNOWLEDGE_KEYS)
+            copy_scene(b, src, BEAT_KEYS)
         out.append(b)
     return out
 
 
 def inherit_fills(beats: Sequence[Dict[str, Any]]) -> None:
-    """A shot the director pass inserted plays in its anchor's scene: it carries that scene's day and value shift."""
+    """A shot the director pass inserted plays in its anchor's scene: it carries that scene's day, value shift and
+    flashback mark."""
     by_id = {str(b.get("beat_id")): b for b in beats}
     for b in beats:
         mark = b.get("director_pass") or {}
         anchor = by_id.get(str(mark.get("anchor_beat_id"))) if mark.get("inserted") else None
         if anchor is not None:
-            copy_scene(b, anchor, SCENE_KEYS)
+            copy_scene(b, anchor, OP_KEYS)
+
+
+def _scene_key(beat: Mapping[str, Any]) -> str:
+    return str(beat.get("scene_id") or beat.get("beat_id"))
 
 
 def _scenes(beats: Sequence[Mapping[str, Any]]) -> Dict[str, List[Any]]:
     """{scene id: [(film index, beat)]} in order of first appearance."""
     out: Dict[str, List[Any]] = {}
     for i, b in enumerate(beats):
-        out.setdefault(str(b.get("scene_id") or b.get("beat_id")), []).append((i, b))
+        out.setdefault(_scene_key(b), []).append((i, b))
     return out
 
 
@@ -289,7 +306,8 @@ def review_rows(beats: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Film-wide story checks, one row ({class, beat_id, ref, text}) per problem.
 
     * every scene has ``story_day`` and ``value_shift``, and one day;
-    * ``story_day`` never goes back from one scene to the next, flashback scenes (every beat ``is_flashback``) aside;
+    * ``story_day`` never goes back in film order (also when a scene id comes back after another scene), flashback
+      scenes (every beat ``is_flashback``) aside;
     * a ``reveals`` pair is not already learned or known earlier in story time: an earlier day, or the same day and
       earlier in the film (inside one scene, or between two scenes neither of which is a flashback)."""
     rows: List[Dict[str, Any]] = []
@@ -299,9 +317,11 @@ def review_rows(beats: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
                      "text": f"{text} (patch op `{OP}`)"})
 
     events: List[Dict[str, Any]] = []
-    previous: Optional[Any] = None
+    flashbacks = set()
     for key, group in _scenes(beats).items():
         flashback = all(b.get("is_flashback") for _, b in group)
+        if flashback:
+            flashbacks.add(key)
         for _, b in group:
             lacking = [k for k, ok in (("story_day", _is_day), ("value_shift", _is_shift)) if not ok(b.get(k))]
             if lacking:
@@ -319,8 +339,13 @@ def review_rows(beats: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         if other is not None:
             add(DAY_CONFLICT, other, key, f"scene {key} has story_day {day} on {dated[0].get('beat_id')} and "
                                           f"{other['story_day']} on {other.get('beat_id')}: one scene, one day")
-        if flashback:
+
+    previous: Optional[Any] = None
+    for key, run in groupby(beats, key=_scene_key):   # film order: one run per uninterrupted stretch of a scene
+        dated = [b for b in run if _is_day(b.get("story_day"))]
+        if not dated or key in flashbacks:
             continue
+        day = dated[0]["story_day"]
         if previous is not None and day < previous[1]:
             add(DAY_ORDER, dated[0], key,
                 f"scene {key} is on story day {day} but follows scene {previous[0]} on day {previous[1]}: story_day "

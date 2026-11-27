@@ -454,6 +454,10 @@ def _op_merge(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mapping
     speakers = {b.get("speaker") for b in group if b.get("dialogue")}
     if len(speakers) > 1:
         raise PatchError(f"merge beats {ids} have more than one speaker")
+    if _a1.enabled(bible):
+        clash = _a1.merge_conflict(group)
+        if clash:
+            raise PatchError(f"merge beats {ids} {clash}")
     first = group[0]
     m = copy.deepcopy(next((b for b in group if b.get("dialogue")), first))
     for k in ("beat_id", "shot_id", "chapter_id", "chapter_title", "scene_id", "location", "framing",

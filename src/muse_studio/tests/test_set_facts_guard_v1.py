@@ -146,6 +146,31 @@ def test_director_task_lists_the_offending_lists(tmp_path):
     assert "code|SET_FACT_NAMES_CHARACTER|-|-|LOC_RING.set_facts[0]" in text
 
 
+def test_two_letter_names_are_caught_case_sensitively():
+    bible = _mini(facts=["Li stands by the truck", "a li of paint on the wall", "Dr and In signs at screen-left",
+                         "DJ booth at screen-right", "the Bo Diner counter", "Bo waits at the diner door"])
+    bible["characters"] = [{"id": "CHAR_L", "name": "Li"}, {"id": "CHAR_W", "name": "Dr. Wu"},
+                           {"id": "CHAR_G", "name": "Girl In Red"}, {"id": "CHAR_D", "name": "Max", "aliases": "DJ"},
+                           {"id": "CHAR_B", "name": "Bo Reed"}]
+    bible["locations"].append({"id": "LOC_DINER", "name": "Bo Diner Counter"})
+    assert [(r["index"], r["characters"]) for r in guard.offending(bible)] == [
+        (0, ["CHAR_L (Li)"]), (3, ["CHAR_D (Max)"])]
+    assert guard.named_in("Wu leans on the rail", bible) == ["CHAR_W (Dr. Wu)"]
+    assert guard.named_in("Bo sits on a stool", bible) == ["CHAR_B (Bo Reed)"]
+    _, errs = _apply(bible, _op(["Li by the door"]))
+    assert errs and "still names CHAR_L" in errs[0]
+
+
+def test_a_refinish_keeps_the_guard_of_the_current_bible(tmp_path):
+    P = _finished(tmp_path)
+    _edit_bible(P, True, ["ring ropes at screen-left"])
+    code, rep = pp.finish(P, force=True)   # the answer does not carry the flag, the current bible does
+    assert code == 0, rep.get("error") or rep.get("validation")
+    assert guard.enabled(_load(P, "story_bible.json"))
+    _edit_bible(P, False, ["ring ropes at screen-left"])
+    assert pp.finish(P, force=True)[0] == 0 and not guard.enabled(_load(P, "story_bible.json"))
+
+
 # ------------------------------------------------------------------------------------------------ bible task + loop
 def _seed(P, **rules):
     P.mkdir(parents=True, exist_ok=True)
