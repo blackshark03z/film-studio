@@ -1038,8 +1038,37 @@ class Ctx:
                 return f"{codes[0]}: keyframe drifted from the plan"
         return ""
 
+    def _g5_on(self) -> bool:
+        """WP G5 (story_bible world_rules.gap_g5_v1; missing/false = OFF: nothing below runs)."""
+        bible = _read_json(self.muse / "story_bible.json", {})
+        rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+        return isinstance(rules, Mapping) and rules.get("gap_g5_v1") is True
+
+    def _was_approved(self, ident: str) -> bool:
+        it = self.stills[ident]
+        return bool(it.get("promoted") or it.get("moved_to")) or any(
+            r.get("id") == ident for r in self._approval_rows() if isinstance(r, Mapping))
+
+    def _hold_for_review(self, ident: str, path: str, krow: Mapping[str, Any]) -> None:
+        """WP G5 (s3 S004): a restaged take of an already approved still passed the keyframe check only. That check
+        missed a wrong prop once, so it never replaces an approved still on its own: the approved still goes back to its
+        design target, the take waits for a review verdict (``approve ID=<take>`` promotes it with --replace)."""
+        it = self.stills[ident]
+        tgt, back = self.design_target(ident), Path(str(it.get("moved_to") or ""))
+        if tgt is not None and not tgt.exists() and it.get("moved_to") and back.is_file():
+            tgt.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(back, tgt)
+            it["restored_from"], it["moved_to"] = str(back), ""
+        it["review_candidate"], it["review_kf"] = path, dict(krow)
+        self.set_status("stills", ident, "FLAGGED", f"RESTAGE_NEEDS_REVIEW:{path}"[:200])
+        self.attention("REVIEW", [ident], f"approved still kept; review the restaged take {path}, then approve "
+                                          f"{ident}=<take> to replace it")
+
     def _promote(self, ident: str, krow: Mapping[str, Any]) -> None:
         it, path = self.stills[ident], str(krow.get("path") or "")
+        if it.get("redo") and self._g5_on() and self._was_approved(ident):
+            self._hold_for_review(ident, path, krow)
+            return
         # a re-keyed still (requeue / restage) replaces its design image: the old one is archived, not a conflict
         rc, out = self.muse_cmd([self.py, "-m", "muse_studio.cli", "lane-design", str(self.muse), "promote",
                                  "--shot-id", ident, "--take", path] + (["--replace"] if it.get("redo") else []))
