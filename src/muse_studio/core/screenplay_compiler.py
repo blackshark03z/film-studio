@@ -438,6 +438,13 @@ class ScreenplayCompiler:
         r"\b(?:mouths?|lips?|jaws?)\s+(?:stays?\s+|remains?\s+|is\s+|are\s+)?(?:closed|shut|sealed|pressed|clenched|tight)\b"
         r"|\b(?:closed|shut|sealed)\s+(?:mouths?|lips?)\b", re.I)
     _HEARS_RE = re.compile(r"^\W*(?:hears?|overhears?|listens?)\b", re.I)
+    # silent-shot check: a negated or held-still mouth ("no mouth movement", "lips pressed together", "closed-mouth
+    # smile") is not authored lip movement, so it must not switch the lip lock to the weaker silent-mouth clause
+    _MOUTH_NEGATED_RE = re.compile(
+        r"\b(?:no|not|without|never|nor)\s+(?:\w+\s+){0,2}(?:mouth(?:s|ing)?|lips?|jaws?)\b"
+        r"|\b(?:mouths?|lips?|jaws?)\s+(?:stays?\s+|remains?\s+|is\s+|are\s+|kept\s+|held\s+)?"
+        r"(?:closed|shut|sealed|still|motionless|pressed|clenched|tight|together)\b"
+        r"|\b(?:closed|shut|sealed)[- ](?:mouths?|lips?)\b|\btight[- ]lipped\b", re.I)
 
     @classmethod
     def prop_insert_at_rest(cls, cutaway_type: Any, staged: Any, action: Any) -> bool:
@@ -1224,8 +1231,9 @@ class ScreenplayCompiler:
                 hand_clause = "Keep hands out of frame for this reaction."
             # Authored mouth movement ("mouths", "jaw drops") or an open-mouth opening must not be forbidden;
             # appearance words such as "jawline" or "mouthwash" do not count.
-            mouth_action = bool(re.search(r"\b(mouth(?:s|ed|ing)?|lips?|jaws?)\b",
-                                          f"{action_safe} {opening_state}", flags=re.I))
+            mouth_action = bool(re.search(
+                r"\b(mouth(?:s|ed|ing)?|lips?|jaws?)\b",
+                cls._MOUTH_NEGATED_RE.sub(" ", f"{action_safe} {opening_state}"), flags=re.I))
 
             # Xác định khung thời lượng & chế độ âm lời
             is_new_scene = (chapter_id != prev_chapter) or (loc_id != prev_location)
