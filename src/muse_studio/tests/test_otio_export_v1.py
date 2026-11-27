@@ -126,6 +126,15 @@ def test_otio_unit_schema_durations_dissolve_stems_and_markers(tmp_path: Path):
     assert tr["in_offset"]["OTIO_SCHEMA"] == "RationalTime.1"
     assert tr["out_offset"]["OTIO_SCHEMA"] == "RationalTime.1"
     assert tr["in_offset"]["value"] + tr["out_offset"]["value"] == 12.0
+    # Handle & trim-in/trim-out contract: SH01 leaves out_offset (6f) tail handle; SH02 starts at in_offset (6f) head handle.
+    sh01_sr = v1_clips[0]["source_range"]
+    sh01_av = v1_clips[0]["media_references"]["DEFAULT_MEDIA"]["available_range"]["duration"]["value"]
+    sh02_sr = v1_clips[1]["source_range"]
+    sh02_av = v1_clips[1]["media_references"]["DEFAULT_MEDIA"]["available_range"]["duration"]["value"]
+    assert sh01_sr["start_time"]["value"] == 0.0
+    assert sh01_sr["duration"]["value"] + tr["out_offset"]["value"] == sh01_av == 60.0
+    assert sh02_sr["start_time"]["value"] == tr["in_offset"]["value"] == 6.0
+    assert sh02_sr["start_time"]["value"] + sh02_sr["duration"]["value"] == sh02_av == 72.0
 
     for clip, item in zip(v1_clips, timeline_items):
         ref = clip["media_references"]["DEFAULT_MEDIA"]

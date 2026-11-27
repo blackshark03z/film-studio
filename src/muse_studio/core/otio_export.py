@@ -105,10 +105,16 @@ def _clip_node(
     }
 
 
-def _transition_node(overlap_s: float, rate: float) -> Dict[str, Any]:
+def _split_transition_frames(overlap_s: float, rate: float) -> tuple[int, int]:
+    if overlap_s <= 0.0:
+        return 0, 0
     total_frames = max(1, int(round(float(overlap_s) * rate)))
     in_frames = total_frames // 2
     out_frames = total_frames - in_frames
+    return in_frames, out_frames
+
+
+def _transition_node(overlap_s: float, in_frames: int, out_frames: int, rate: float) -> Dict[str, Any]:
     return {
         "OTIO_SCHEMA": "Transition.1",
         "metadata": {"overlap_s": round(float(overlap_s), 4)},
@@ -164,24 +170,36 @@ def build_otio_timeline(
     for idx, item in enumerate(timeline_items):
         clip_path = Path(item["path"])
         raw_dur_s = max(0.0, float(item.get("dur") or 0.0))
+        ov_in_s = max(0.0, float(item.get("ov_in") or 0.0)) if idx > 0 else 0.0
         ov_out_s = (
             max(0.0, float(timeline_items[idx + 1].get("ov_in") or 0.0))
             if idx + 1 < n_items
             else 0.0
         )
-        cut_s = max(0.0, raw_dur_s - ov_out_s)
-        cum_s += cut_s
         avail_frames = max(1, int(round(raw_dur_s * rate)))
-        if idx == n_items - 1 and master_dur_s > 0 and abs(master_dur_s - cum_s) <= 0.15:
+        in_prev, _ = _split_transition_frames(ov_in_s, rate)
+        in_next, out_next = _split_transition_frames(ov_out_s, rate)
+        # Clamp handles if a synthetic clip is shorter than its transition offsets so source_range stays >= 1 frame.
+        if in_prev + out_next >= avail_frames:
+            in_prev = min(in_prev, max(0, avail_frames - 1))
+            out_next = min(out_next, max(0, avail_frames - 1 - in_prev))
+
+        start_frames = in_prev
+        max_trimmed_frames = max(1, avail_frames - start_frames - out_next)
+        cut_s = max(0.0, raw_dur_s - (start_frames + out_next) / rate)
+        cum_s += cut_s
+        if idx == n_items - 1 and master_dur_s > 0 and out_next == 0 and abs(master_dur_s - cum_s) <= 0.15:
             target_cum_frames = max(cum_frames + 1, int(round(master_dur_s * rate)))
+            clip_frames = max(1, target_cum_frames - cum_frames)
+            avail_frames = max(avail_frames, start_frames + clip_frames)
         else:
             target_cum_frames = max(cum_frames + 1, int(round(cum_s * rate)))
-        clip_frames = max(1, target_cum_frames - cum_frames)
+            clip_frames = min(max_trimmed_frames, max(1, target_cum_frames - cum_frames))
         cum_frames += clip_frames
 
         shot_info = shot_by_norm.get(str(clip_path.resolve()))
         clip_name = str((shot_info or {}).get("shot_id") or clip_path.stem)
-        meta: Dict[str, Any] = {"ov_in_s": float(item.get("ov_in") or 0.0), "ov_out_s": ov_out_s}
+        meta: Dict[str, Any] = {"ov_in_s": ov_in_s, "ov_out_s": ov_out_s}
         if shot_info and shot_info.get("shot_id"):
             meta["shot_id"] = str(shot_info["shot_id"])
 
@@ -189,7 +207,7 @@ def build_otio_timeline(
             _clip_node(
                 clip_name,
                 clip_path,
-                0,
+                start_frames,
                 clip_frames,
                 avail_frames,
                 rate,
@@ -197,7 +215,7 @@ def build_otio_timeline(
             )
         )
         if ov_out_s > 0.0:
-            v1_children.append(_transition_node(ov_out_s, rate))
+            v1_children.append(_transition_node(ov_out_s, in_next, out_next, rate))
 
     v1_markers = [_marker_node(ch, rate) for ch in chapter_spans]
     v1_track: Dict[str, Any] = {
