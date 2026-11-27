@@ -9,11 +9,19 @@ character the text does not put away stays fully gated, and the status stays vis
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from .characters import is_animal, is_extra, name_tokens
 
 UNVERIFIED_BY_DESIGN = "UNVERIFIED_BY_DESIGN"
+UNVERIFIED_PROFILE = "UNVERIFIED_PROFILE"
+GAP_G4_FLAG = "gap_g4_v1"
+
+
+def gap_g4_enabled(bible: Any) -> bool:
+    rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get(GAP_G4_FLAG) is True
 
 _PLACE = r"(?:road|street|path|hall|hallway|corridor|lane|row|aisle|track|valley|river|field|line|slope|tunnel)"
 _FACE_AWAY_RE = re.compile(
