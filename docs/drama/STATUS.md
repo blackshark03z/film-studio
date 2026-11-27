@@ -1,3 +1,19 @@
+# 2026-11-27 night (latest) — NOW-1/2/7 on main 860b68d4, s3 executor running (coordinator local_422d2b37)
+- main 860b68d4 pushed: D33 stale-lock unlock (109730f2), take drift repair loop + lost-tracking FLAGGED gate + scene_row_review
+  (b96e6023, NOW-7), WP-MF model-first preprod (4a5aaca9 + a2a40f33, NOW-2). Earlier today: NOW-3/4/5/8 + boundary fix 4d56b54a.
+- Conflicts resolved: `cli.py` assemble keeps scene_review_cut_shots and the story-fact gate; `preprod.merge_answers` carries
+  both stale_lock and model-first flags.
+- Tests (temp worktrees): D33+drift 3595 passed, 2 load flakes (round_a lane halt, ledger concurrent) pass alone;
+  WP-MF merge 2565 passed; story_fact suite 168 passed on the final tip.
+- s3 executor = local_adcdc4d0 (was preprod-d19; past 2nd compact, start_session refused on event turns). Brief: phase 1
+  unlock 29 stale beats, model-first loop to HARD 0 RED 0 (RED B006/B019/B024/B025, D34 B052b exits, B002 card); phase 2
+  stills (delegated); phase 3 video on Muse, producer_timeout_s OFF; stop at master for Owner acceptance. Progress in
+  shared note farmer_s3_phase2.md (local_422d2b37 notes folder).
+- Risk: WP-MF proof run ended BLOCKED (12 open, 3 RED on director bridge shots, condense merged two speakers in L0043).
+  If s3 hits the same, fix in the pipeline (not by hand) via a WP.
+- Pending merge: speed-t a7b05324 (NOW-6) after scoped Codex round 5; not needed for s3 (timeout OFF).
+- Next: merge speed-t; s3 to master; NEXT items 9-13 of docs/production/FINAL_CRAFT_PLAN_20261127.md after s3 ships.
+
 # 2026-11-27 evening — WP-MF item 2 (branch claude/wp-mf-preprod-687f3f, child of local_422d2b37)
 - Done: finish carries must_show plant/payoff/carrier, exits, prop holder and listener anchor; story facts said only in
   silent-shot narration become CAPTION/MISSING findings the model fixes with scene_card_overlay (source words, <=64
