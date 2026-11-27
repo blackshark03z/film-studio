@@ -10,12 +10,13 @@ SILENT_MOUTH = "any mouth movement stays silent"
 LIPS_CLOSED = "Lips remain completely closed"
 
 
-def _silent_prompt(action, opening_state=None):
+def _silent_prompt(action, opening_state=None, flag=True):
     beat = {"beat_id": "B1", "chapter_id": "CH01", "location": "LOC_YARD", "scene_id": "S1",
             "characters_present": ["CHAR_ANDRE"], "framing": "Medium Shot", "action_summary": action}
     if opening_state:
         beat["opening_state"] = opening_state
-    shots = ScreenplayCompiler.compile_shots(fx.bible(), copy.deepcopy([beat]), strict_bible=False)["shots"]
+    bible = fx.bible(extra_rules={"silent_mouth_v1": True}) if flag else fx.bible()
+    shots = ScreenplayCompiler.compile_shots(bible, copy.deepcopy([beat]), strict_bible=False)["shots"]
     return shots[0]["compiled_prompt"]
 
 
@@ -40,6 +41,11 @@ def test_a_held_or_negated_mouth_keeps_the_strict_lip_lock(action):
 ])
 def test_authored_mouth_movement_still_gets_the_silent_mouth_clause(action, opening):
     prompt = _silent_prompt(action, opening)
+    assert SILENT_MOUTH in prompt and LIPS_CLOSED not in prompt
+
+
+def test_flag_off_a_held_mouth_still_gets_the_legacy_silent_mouth_clause():
+    prompt = _silent_prompt("Andre stares at the horizon, lips pressed together.", flag=False)
     assert SILENT_MOUTH in prompt and LIPS_CLOSED not in prompt
 
 
@@ -113,3 +119,92 @@ def test_stamp_current_adopts_the_compiled_key(tmp_path):
     assert kfb.status(kfb.load(project)[sid], still, key) == "current"
     assert kfb.status(kfb.load(project)[sid], still, key + "x") == "stale"
     assert kfb.status(None, still, key) == "unknown"
+
+
+# ---------------------------------------------------------------------------------- group 5: prop location (Q09, N9, L32)
+def _mug(**extra):
+    return {"id": "PROP_MUG", "name": "Chipped mug", "description": "a chipped white kitchen mug",
+            "keywords": ["mug"], "state_tracking": {"CH01": "steaming on the kitchen table"}, **extra}
+
+
+def _prop_notes(prop, location):
+    beat = {"beat_id": "B1", "chapter_id": "CH01", "location": location, "scene_id": "S1",
+            "characters_present": ["CHAR_ANDRE"], "framing": "Medium Shot",
+            "action_summary": "Andre walks to the fence and looks out."}
+    bible = fx.bible()
+    bible["props_ledger"] = [prop]
+    shot = ScreenplayCompiler.compile_shots(bible, [beat], strict_bible=False)["shots"][0]
+    return shot["compiled_prompt"]
+
+
+def test_prop_without_locations_follows_its_chapter_window_everywhere_as_before():
+    assert "steaming on the kitchen table" in _prop_notes(_mug(), "LOC_YARD")
+
+
+def test_prop_limited_to_its_locations_does_not_leak_into_another_location():
+    assert "steaming on the kitchen table" not in _prop_notes(_mug(locations=["LOC_KITCHEN"]), "LOC_YARD")
+    assert "chipped white kitchen mug" not in _prop_notes(_mug(locations=["LOC_KITCHEN"]), "LOC_YARD")
+
+
+def test_prop_limited_to_its_locations_still_applies_in_them():
+    assert "steaming on the kitchen table" in _prop_notes(_mug(locations=["LOC_KITCHEN", "LOC_YARD"]), "LOC_YARD")
+
+
+# ---------------------------------------------------------------------------------- group 11: treatment lock scope (F06, H04, N10)
+@pytest.mark.parametrize("line", [
+    "0-1: wide / medium wide, locked off, long takes (farm, kitchen).",
+    "- Scene 3: static camera, the room holds still.",
+    "In the finale the camera is locked off.",
+    "This is not a static camera film.",
+    "The film is not locked-off; the camera moves with intent.",
+])
+def test_scoped_or_negated_lock_line_is_not_a_film_wide_lock(tmp_path, line):
+    from muse_studio.core import causal_state as cs
+
+    (tmp_path / "treatment.md").write_text(f"# T\n\n## Grammar\n{line}\n", encoding="utf-8")
+    assert cs.read_treatment(tmp_path, scoped=True)["locked_off"] is False
+    assert cs.read_grammar(tmp_path, scoped=True)["locked_off"] is False
+
+
+@pytest.mark.parametrize("line", [
+    "Locked-off static tripod shots only.",
+    "The camera never moves.",
+    "- Static camera throughout.",
+])
+def test_a_real_global_lock_still_locks_when_scoped(tmp_path, line):
+    from muse_studio.core import causal_state as cs
+
+    (tmp_path / "treatment.md").write_text(f"# T\n\n## Restraint\n{line}\n", encoding="utf-8")
+    assert cs.read_treatment(tmp_path, scoped=True)["locked_off"] is True
+
+
+def test_flag_off_the_legacy_prose_lock_is_unchanged(tmp_path):
+    from muse_studio.core import causal_state as cs
+
+    (tmp_path / "treatment.md").write_text("# T\n\n0-1: wide, locked off, long takes.\n", encoding="utf-8")
+    assert cs.read_treatment(tmp_path)["locked_off"] is True
+    assert cs.read_treatment(tmp_path, scoped=False)["locked_off"] is True
+
+
+def test_scope_flag_reads_world_rules():
+    from muse_studio.core import causal_state as cs
+
+    assert cs.scope_enabled(fx.bible()) is False
+    assert cs.scope_enabled(fx.bible(extra_rules={"treatment_scope_v1": True})) is True
+
+
+def _motions(tmp_path, name, scope):
+    import causal_fixture as cf
+
+    beats = cf.beats()
+    beats[0]["post_camera_motion"] = "push_in"
+    p = cf.make_project(tmp_path / name, treatment=True, beats_doc=beats, extra_rules={"treatment_scope_v1": True} if scope else None)
+    (p / "treatment.md").write_text("# Treatment\n\n0-1: wide, locked off, long takes.\nThis is not a static camera film.\n",
+                                    encoding="utf-8")
+    _, _, manifest = ScreenplayCompiler.compile_project_dir(p)
+    return {s["post_camera_motion"] for s in manifest["shots"]}
+
+
+def test_scoped_flag_keeps_authored_motion_where_the_legacy_lock_made_everything_static(tmp_path):
+    assert _motions(tmp_path, "off", scope=False) == {"static"}
+    assert _motions(tmp_path, "on", scope=True) != {"static"}
