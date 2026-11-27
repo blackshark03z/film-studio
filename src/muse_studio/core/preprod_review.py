@@ -628,7 +628,7 @@ def story_fact_findings(project_dir: Path, blocking: bool = False) -> List[Dict[
             from . import story_fact_audit as _sfa
         except ImportError:  # pragma: no cover - legacy flat import path
             from core import story_fact_audit as _sfa
-        res = _sfa.audit_project(Path(project_dir))
+        res = _sfa.audit_project(Path(project_dir), plan_only=True)
         facts = [f for f in (res.get("facts") or []) if isinstance(f, dict) and f.get("status") == "MISSING_CARRIER"]
         partial = [f"{k}: {str(res[k])[:100]}" for k in ("srt_error", "lock_error") if res.get(k)]
         unverified = " (unverified: " + "; ".join(partial) + ")" if res.get("lock_error") else ""
@@ -703,19 +703,28 @@ def story_fact_findings(project_dir: Path, blocking: bool = False) -> List[Dict[
                          f"story-fact audit could not run ({type(exc).__name__}: {str(exc)[:120]})")]
 
 
+def dropped_segment(project_dir: Path, fact: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The source line condense dropped (in segments_full.json, not in segments.json) whose cues include the SRT cue
+    fact ``fact`` and whose text states it; None otherwise (also for a project without segments_full.json)."""
+    try:
+        from . import story_fact_audit as sfa
+    except ImportError:  # pragma: no cover - legacy flat import path
+        from core import story_fact_audit as sfa
+    pdir = P.preprod_dir(project_dir)
+    if fact.get("srt_cue") is None or not (pdir / "segments_full.json").is_file()             or not (pdir / "segments.json").is_file():
+        return None
+    full = P._read_json(pdir / "segments_full.json")
+    kept = {str(sg.get("id")) for sg in P._read_json(pdir / "segments.json") or [] if isinstance(sg, dict)}
+    return next((sg for sg in (full if isinstance(full, list) else []) if isinstance(sg, dict)
+                 and str(sg.get("id")) not in kept and fact.get("srt_cue") in (sg.get("cues") or [])
+                 and sfa._carries(fact, str(sg.get("text") or ""))), None)
+
+
 def _condense_dropped(project_dir: Path, fact: Dict[str, Any], man: Dict[str, Any], shot_beat: Dict[str, str],
                       sfa: Any) -> Optional[Tuple[Dict[str, Any], str]]:
     """``(dropped segment, anchor shot id)`` when ``fact`` (an SRT cue fact) is stated by a segment condense dropped:
     the anchor is the first patchable shot at or after that line in source time, else the last one before it."""
-    pdir = P.preprod_dir(project_dir)
-    if not (pdir / "segments_full.json").is_file() or not (pdir / "segments.json").is_file():
-        return None
-    full = P._read_json(pdir / "segments_full.json")
-    full = full if isinstance(full, list) else []
-    kept = {str(sg.get("id")) for sg in P._read_json(pdir / "segments.json") or [] if isinstance(sg, dict)}
-    seg = next((sg for sg in full if isinstance(sg, dict) and str(sg.get("id")) not in kept
-                and fact.get("srt_cue") in (sg.get("cues") or []) and sfa._carries(fact, str(sg.get("text") or ""))),
-               None)
+    seg = dropped_segment(project_dir, fact)
     if seg is None:
         return None
     t = float(seg.get("start_s") or 0.0)

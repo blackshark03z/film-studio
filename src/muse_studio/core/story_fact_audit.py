@@ -471,7 +471,9 @@ def _lock_shot_ids(master_path: Path) -> set[str] | None:
     return {str(t["shot_id"]) for t in tl if isinstance(t, dict) and t.get("shot_id")}
 
 
-def audit_project(project: Path, srt_path: Path | None = None, master_path: Path | None = None) -> dict[str, Any]:
+def audit_project(project: Path, srt_path: Path | None = None, master_path: Path | None = None, *,
+                  plan_only: bool = False) -> dict[str, Any]:
+    """``plan_only`` (preprod review): audit the compiled plan, never a master lock left by an earlier build."""
     project = Path(project)
     manifest = json.loads((project / "shots_manifest.json").read_text(encoding="utf-8"))
     shots = [s for s in (manifest.get("shots") if isinstance(manifest, dict) else manifest) or [] if isinstance(s, dict)]
@@ -480,9 +482,21 @@ def audit_project(project: Path, srt_path: Path | None = None, master_path: Path
     chars = bible.get("characters") or [] if isinstance(bible, dict) else []
     starts = [float(s["source_start_s"]) for s in shots if isinstance(s.get("source_start_s"), (int, float))]
     ends = [float(s["source_end_s"]) for s in shots if isinstance(s.get("source_end_s"), (int, float))]
+    # the film's source lines before condense (preprod/segments_full.json) widen the span, so a line condense dropped
+    # before the first or after the last kept shot is still audited
+    seg_p = project / "preprod" / "segments_full.json"
+    if seg_p.is_file():
+        try:
+            segs = json.loads(seg_p.read_text(encoding="utf-8"))
+            for sg in segs if isinstance(segs, list) else []:
+                if isinstance(sg, dict) and isinstance(sg.get("start_s"), (int, float))                         and isinstance(sg.get("end_s"), (int, float)):
+                    starts.append(float(sg["start_s"]))
+                    ends.append(float(sg["end_s"]))
+        except (OSError, ValueError):
+            pass
     excerpt_span = (min(starts), max(ends)) if (starts and ends and max(ends) > min(starts)) else None
     srt_path, use_span = resolve_source_srt(project, srt_path)
-    rendered_cards, lock_error = _resolve_lock_cards(project, master_path)
+    rendered_cards, lock_error = (None, None) if plan_only else _resolve_lock_cards(project, master_path)
     trimmed_durs: dict[str, float] = {}
     qc_p = project / "qc_audit_report.json"
     if qc_p.is_file():

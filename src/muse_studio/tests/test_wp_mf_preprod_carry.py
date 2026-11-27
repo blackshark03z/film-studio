@@ -289,12 +289,43 @@ def _gate_with(tmp_path, monkeypatch, facts, super_log=()):
     return cli._master_story_fact_gate(tmp_path, {"world_rules": {pd.FLAG: True}}, out)
 
 
-def test_master_gate_fails_a_condensed_out_fact(tmp_path, monkeypatch):
-    """Preprod raises it HARD (CONDENSE_DROPPED_FACT) and the model can restore it, so the master fails without it."""
-    gate = _gate_with(tmp_path, monkeypatch, [{"shot_id": None, "srt_cue": 3, "kind": "DEADLINE", "text": "2 weeks",
-                                              "severity": "HIGH", "status": "MISSING_CARRIER"}])
+def test_master_gate_fails_a_condensed_out_fact_only(tmp_path, monkeypatch):
+    """A cue fact of a line condense dropped fails the master (preprod raised it HARD, the model can restore it); a
+    cue-only fact of a kept line (a number split by a cue break: "$24" / "thousand") is listed, never failed."""
+    _dropped_project(tmp_path)
+    weeks = dict(sfa.extract_facts("2 weeks")[0], shot_id=None, srt_cue=3, severity="HIGH", status="MISSING_CARRIER")
+    split = dict(sfa.extract_facts("$24")[0], shot_id=None, srt_cue=4, severity="HIGH", status="MISSING_CARRIER")
+    gate = _gate_with(tmp_path, monkeypatch, [weeks, split])
     assert gate["ok"] is False and gate["missing_high"] == 1
-    assert gate["source_only"] == [{"kind": "DEADLINE", "text": "2 weeks", "srt_cue": 3}]
+    assert [m["text"] for m in gate["missing"]] == ["2 weeks"]
+    assert [m["srt_cue"] for m in gate["source_only"]] == [4]
+    assert _gate_with(tmp_path, monkeypatch, [split])["ok"] is True
+
+
+def test_plan_audit_ignores_an_old_master_lock_and_sees_lines_outside_the_kept_shots(tmp_path):
+    """Preprod audits the plan (a stale master_lock.json must not decide carriers), and the SRT span covers every
+    source line of segments_full.json, so a line condense dropped before the first kept shot is still audited."""
+    pdir = tmp_path / "preprod"
+    pdir.mkdir()
+    (pdir / "segments_full.json").write_text(json.dumps([
+        {"id": "L1", "kind": "text", "text": "The debt was $500.", "cues": [1], "start_s": 0.0, "end_s": 2.0},
+        {"id": "L2", "kind": "text", "text": "He walked home.", "cues": [2], "start_s": 5.0, "end_s": 7.0}]),
+        encoding="utf-8")
+    srt = tmp_path / "source.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nThe debt was $500.\n\n"
+                   "2\n00:00:05,000 --> 00:00:07,000\nHe walked home.\n", encoding="utf-8")
+    (tmp_path / "story_bible.json").write_text(json.dumps({"source_srt_path": str(srt), "characters": []}),
+                                               encoding="utf-8")
+    shot = {"shot_id": "S1", "beat_id": "B1", "source_start_s": 5.0, "source_end_s": 7.0,
+            "scene_card_overlay": "The debt was $500", "duration_s": 4.0}
+    (tmp_path / "shots_manifest.json").write_text(json.dumps({"shots": [shot]}), encoding="utf-8")
+    (tmp_path / "MASTER_OUTPUT").mkdir()
+    (tmp_path / "MASTER_OUTPUT" / "master_lock.json").write_text(json.dumps({"super_log": []}), encoding="utf-8")
+    plan = sfa.audit_project(tmp_path, plan_only=True)
+    money = [f for f in plan["facts"] if f["kind"] == "MONEY"]
+    assert money and all(f["status"] == "CARRIED" for f in money) and "lock_error" not in plan
+    # the same project read for a master: the old lock's empty super_log decides, so the card is not credited
+    assert any(f["status"] == "MISSING_CARRIER" for f in sfa.audit_project(tmp_path)["facts"] if f["kind"] == "MONEY")
 
 
 def _dropped_project(tmp_path):

@@ -2175,10 +2175,14 @@ def _master_story_fact_gate(pdir: Path, bible: Any, out_mp4: Path) -> Optional[D
         report_path = None
     from .core.story_fact_audit import card_read_s
     high = [f for f in rep.get("facts") or [] if isinstance(f, dict) and f.get("severity") == "HIGH"]
-    # a fact only an SRT cue states (shot_id None) is a line condense dropped: preprod raised it HARD
-    # (CONDENSE_DROPPED_FACT) and the model restores it on screen, so it fails the master like any other
-    missing = [f for f in high if f.get("status") == "MISSING_CARRIER"]
-    source_only = [f for f in missing if not f.get("shot_id")]
+    # a fact only an SRT cue states (shot_id None) fails the master when its line is one condense dropped: preprod
+    # raised it HARD (CONDENSE_DROPPED_FACT) and the model restores it on screen. Any other cue-only fact (a number a
+    # cue break splits, "$24" / "thousand") is listed, not failed: no patch could clear it
+    from .core.preprod_review import dropped_segment
+    unplaced = [f for f in high if f.get("status") == "MISSING_CARRIER" and not f.get("shot_id")]
+    dropped = [f for f in unplaced if dropped_segment(pdir, f) is not None]
+    missing = [f for f in high if f.get("status") == "MISSING_CARRIER" and f.get("shot_id")] + dropped
+    source_only = [f for f in unplaced if f not in dropped]
     # a fact carried only by burned-in cards must stay up long enough to read (lock super_log t0 / t1)
     cards: Dict[str, Dict[str, Any]] = {}
     try:
