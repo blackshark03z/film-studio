@@ -2892,6 +2892,98 @@ def test_speed_t_settled_wave_mate_of_a_held_job_is_not_refunded_or_resent(tmp_p
     assert world.state()[kind]["s2"]["attempts"] == 1   # the send of s2 was not refunded
 
 
+def _live_and_reg(kind: str = "video") -> List[Dict[str, Any]]:
+    return [entry("w1", kind=kind, lease_key="L-live", jd="job-live", ids=["s1"], producer_pid=LIVE_PID),
+            entry("w1", kind=kind, lease_key="L-reg", jd="job-reg", ids=["s2"])]
+
+
+def _reg_intake(w, n):
+    return ({"ok": True, "code": "OK", "state": "SETTLED", "children": [{"slot_id": "s2", "state": "REGISTERED"}]}
+            if w == "reg" else None)
+
+
+def test_speed_t_settled_fact_survives_a_second_restart(tmp_path):
+    """Recovery r1 H1: the first restart settles job-reg (its journal entry is dropped) beside the held job-live; a second
+    restart before the autopilot read that row still lists s2 under job-reg, never as unsent (no refund)."""
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1", "s2"])], accounts=("A", "B"), intake_retries=0)
+    seed_journal(Path(plan["logs_dir"]), *_live_and_reg())
+    fake = Fake()
+    fake.intake_override = _reg_intake
+    first = run(plan, fake)
+    assert [(f["job_dir"], f["ids"], f["while"]) for f in first["custody_settled"]] == [("job-reg", ["s2"], ["L-live"])]
+    fake2 = Fake()
+    fake2.intake_override = _reg_intake
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1", "s2"])], accounts=("A", "B"), intake_retries=0)   # restart
+    row = run(plan, fake2)["waves"]["w1"]
+    assert intake_jobs(fake2) == [] and fake2.of("acquire") == []
+    assert row["state"] == "FAILED" and row["custody_unsent"] == []
+    assert [(j["job_dir"], j["ids"], j.get("settled", False)) for j in row["custody_jobs"]] == \
+        [("job-live", ["s1"], False), ("job-reg", ["s2"], True)]
+
+
+def test_speed_t_settled_fact_ends_with_its_held_sibling(tmp_path):
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1", "s2"])], accounts=("A", "B"), intake_retries=0)
+    seed_journal(Path(plan["logs_dir"]), *_live_and_reg())
+    fake = Fake()
+    fake.intake_override = _reg_intake
+    run(plan, fake)
+    lr = LR.LaneRunner.__new__(LR.LaneRunner)
+    lr._custody_jobs = []   # no held job any more: the saved facts are not taken back
+    lr._restore_settled_facts([{"job_dir": "job-reg", "lease_key": "L-reg", "ids": ["s2"], "while": ["L-live"]}])
+    assert lr._custody_jobs == []
+
+
+@pytest.mark.parametrize("credit", ["fingerprint", "journal"])
+def test_speed_t_resumed_done_wave_is_held_while_a_producer_may_send_its_shot(tmp_path, credit):
+    """Recovery r1 H2 (+H3): w1=[s1] is credited DONE at start-up (previous run's fingerprint, or a settled REGISTERED
+    journal job) while a live producer of an older job also holds s1. w1 is held, not DONE: s1 is listed under the live
+    job AND the job that finished w1, so nothing picks it again and the autopilot decides from both takes."""
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1"])], accounts=("A", "B"), resume=True, intake_retries=0)
+    first = run(plan, Fake())["waves"]["w1"]
+    assert first["state"] == "DONE"
+    ents = [entry("old", lease_key="L-old", jd="job-old", ids=["s1"], producer_pid=LIVE_PID)]
+    fake = Fake()
+    done_jd = first["job_dir"]
+    if credit == "journal":
+        ents.append(entry("w1", lease_key="L-reg", jd="job-reg", ids=["s1"]))
+        fake.intake_override = lambda w, n: ({"ok": True, "code": "OK", "state": "SETTLED",
+                                              "children": [{"slot_id": "s1", "state": "REGISTERED"}]}
+                                             if w == "reg" else None)
+        done_jd = "job-reg"
+    seed_journal(Path(plan["logs_dir"]), *ents)
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1"])], accounts=("A", "B"), resume=True, intake_retries=0)
+    row = run(plan, fake)["waves"]["w1"]
+    assert fake.of("acquire") == []
+    assert row["state"] == "FAILED" and row["custody_held"] is True and row["custody_unsent"] == []
+    assert [(j["job_dir"], j["ids"], j.get("settled", False)) for j in row["custody_jobs"]] == \
+        [("job-old", ["s1"], False), (done_jd, ["s1"], True)]
+
+
+@pytest.mark.parametrize("reg_state,decided", [("REGISTERED", ("status", "video", "V1", "FLAGGED",
+                                                                "RECONCILED_NO_VERDICT")),
+                                               ("NOT_SENT", ("retry", "video", "V1", "RECONCILED_NOT_REGISTERED"))])
+@pytest.mark.parametrize("order", [("J-reg", "J-live"), ("J-live", "J-reg")])
+def test_autopilot_last_cleared_job_of_a_shot_decides_from_every_job(tmp_path, order, reg_state, decided):
+    """Recovery r1 H3: two jobs held V1; one came back NOT_SENT, the other REGISTERED. Whichever clears last, the shot is
+    known NOT registered only when no job of it registered a take; else it is flagged, never resent."""
+    from film_pipeline.agentic import lane_autopilot as AP
+    cx = AP.Ctx.__new__(AP.Ctx)
+    cx.st, cx.cfg = {"held": {}}, {"reconcile_settle_s": 10}
+    cx.st.update(video={"V1": {"status": "PENDING", "pending": []}}, stills={})
+    cx.muse = tmp_path
+    for jd in order:
+        cx._hold(jd, "V1", "w1", "video", 0.0)
+    states = {"J-live": [("V1", "NOT_SENT")], "J-reg": [("V1", reg_state)]}
+    calls: List[Tuple[Any, ...]] = []
+    cx._children_states = lambda jd: states[jd]
+    cx._retry_or_cap = lambda *a: calls.append(("retry",) + a)
+    cx.set_status = lambda *a: calls.append(("status",) + a)
+    for jd in order:
+        h = cx.st["held"].pop(f"{jd}|V1")
+        cx._consume_reconciled(jd, {**h, "sid": "V1"})
+    assert calls == [decided] and "reconciled_jobs" not in cx.video["V1"]
+
+
 def test_speed_t_restore_done_precedes_all_accounts_retired_sweep(tmp_path):
     plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1"])], accounts=("A",), resume=True)
     assert run(plan, Fake())["waves"]["w1"]["state"] == "DONE"

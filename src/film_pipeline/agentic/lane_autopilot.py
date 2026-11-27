@@ -1920,13 +1920,24 @@ class Ctx:
         sid, kind = str(h.get("sid") or ""), str(h.get("kind") or "video")
         items = self.stills if kind == "stills" else self.video
         it = items.get(sid)
-        if it is None or it["status"] != "PENDING" or it["pending"] or sid in self._held_ids():
-            return   # settled, a sibling wave in flight, or another job of the shot still held: that one decides
-        mine = [s for x, s in self._children_states(jd) if x == sid]
-        known_unregistered = bool(mine) and not any(s in REGISTERED for s in mine)
+        if it is None or it["status"] != "PENDING" or it["pending"]:
+            if it is not None:
+                it.pop("reconciled_jobs", None)
+            return   # settled, or a sibling wave in flight: that one decides
+        jds = it.setdefault("reconciled_jobs", [])
+        if jd not in jds:
+            jds.append(jd)
+        if sid in self._held_ids():
+            return   # another job of the shot still held: the last one decides, from EVERY job's evidence (recovery H3)
+        jds = list(it.pop("reconciled_jobs"))
+        mine = [[s for x, s in self._children_states(j) if x == sid] for j in jds]
+        # known NOT registered only when every job of the shot knows its child and none is registered
+        known_unregistered = all(mine) and not any(s in REGISTERED for m in mine for s in m)
         if kind == "stills":
-            kf = _read_json(self.film_root / "takes" / "jobs" / jd / "kf_check.json", None)
-            res = [r for r in ((kf or {}).get("results") or []) if isinstance(r, dict)] if isinstance(kf, dict) else []
+            res = []
+            for j in jds:
+                kf = _read_json(self.film_root / "takes" / "jobs" / j / "kf_check.json", None)
+                res += [r for r in ((kf or {}).get("results") or []) if isinstance(r, dict)] if isinstance(kf, dict) else []
             passes = [r for r in res if (r.get("shot_id") or r.get("slot_id")) == sid
                       and str(r.get("verdict") or "").upper() == "PASS"]
             if passes:

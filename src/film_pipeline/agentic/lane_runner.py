@@ -694,6 +694,8 @@ class LaneRunner:
             "disk": dict(self.disk), "resumed": dict(self.resumed),
             "qc_deferred": sorted(jd for jd, n in list(self._qc_deferred.items()) if n >= 0),   # qc-audit still owed
             "qc_drain_issues": dict(list(self._qc_issues.items())),   # a Muse step that failed in the end-of-run drain
+            # speed-t: settled custody facts a held job still stands beside (absent with the flag off: summary unchanged)
+            **({"custody_settled": self._settled_facts()} if self.speed_t else {}),
             **({"qc_full": self._qc_full} if self.plan.get("qc_scope") == "wave" else {}),
             "counts": {s: sum(1 for w in self.waves.values() if w.state == s)
                        for s in ("DONE", "FAILED", "SKIPPED", "NOT_RUN", "PENDING", "RUNNING", "SUBMITTED",
@@ -1174,6 +1176,8 @@ class LaneRunner:
                                        "reconcile_with": f"lane intake --job {jd} (idempotent; never resend)"})
                 self._hold_account(acct, f"startup custody: {jd} not settled ({lk})")
                 self._custody_jobs.append(self._custody_job(e, lk, jd, "startup intake not proven settled", res=res))
+        if self.speed_t:   # recovery r1 H1: settled facts of an earlier start-up whose held sibling is still held
+            self._restore_settled_facts(self._read_prior_state().get("custody_settled"))
         if self.plan["resume"]:
             done_before = {wid: wv for wid, wv in (prior.get("waves") or {}).items() if isinstance(wv, Mapping)}
             for wid, w in self.waves.items():
@@ -1211,9 +1215,24 @@ class LaneRunner:
         """Codex r5 H: while a producer may still be sending (live pid, unconfirmed tree kill), no planned wave may send
         its shots again (another account would take it). Each is settled FAILED with the held row the autopilot reads
         (job_dir, broker_hold). Codex r6 H: a wave an earlier sweep (retired account, dependency) already set NOT_RUN or
-        SKIPPED needs that row too. Waves fed or queued later meet the same table in ``_sweep``."""
+        SKIPPED needs that row too. Waves fed or queued later meet the same table in ``_sweep``.
+        Recovery r1 H2: a wave start-up credited DONE (settled journal job or the previous run's fingerprint) is held as
+        well when a held job covers one of its shots: a DONE row with no verdict yet would let the shot be picked while
+        that producer may still send it. The job that finished it becomes a settled fact, so its take decides."""
+        for w in self.waves.values():
+            if not (w.state == "DONE" and w.detail.get("resumed")) or not any(
+                    not j["settled"] and self._covers(j, w.kind, i) for j in self._custody_jobs for i in w.ids):
+                continue
+            jd = str(w.detail.get("job_dir") or "")
+            if jd and any(j["settled"] and j["job_dir"] == jd for j in self._custody_jobs):
+                continue   # the start-up intake of that job already recorded what it sent
+            dropped = {str(i) for i in w.detail.get("spec_dropped") or []}
+            self._custody_jobs.append({"kind": w.kind, "ids": set(w.ids) - dropped, "dropped": dropped,
+                                       "dropped_reason": str(w.detail.get("spec_dropped_reason") or ""),
+                                       "job_dir": jd, "lease_key": str(w.detail.get("lease_key") or ""),
+                                       "why": f"wave {w.wave_id} finished before the restart", "settled": True})
         hit = [(w, self._held_row(w)) for w in self.waves.values()
-               if w.state in ("PENDING", "NOT_RUN", "SKIPPED")]
+               if w.state in ("PENDING", "NOT_RUN", "SKIPPED") or (w.state == "DONE" and w.detail.get("resumed"))]
         hit = [(w, row) for w, row in hit if row]
         for w, _ in hit:   # settle all before the first dependency sweep
             w.state = "FAILED"
@@ -1265,14 +1284,50 @@ class LaneRunner:
                 "dropped_reason": str(entry.get("spec_dropped_reason") or ""), "job_dir": jd, "lease_key": lease_key,
                 "why": why, "settled": settled}
 
+    def _settled_facts(self) -> List[Dict[str, Any]]:
+        """Recovery r1 H1: the settled custody facts, saved in runner_state with the lease keys of the jobs still held
+        beside them. Their journal entries are gone; without this a second restart before the autopilot read the held row
+        would call their shots unsent and refund them."""
+        jobs = list(self._custody_jobs)
+        held = sorted({str(j["lease_key"]) for j in jobs if not j["settled"]})
+        if not held:
+            return []
+        return [{**{k: v for k, v in j.items() if k not in ("ids", "dropped", "while")},
+                 "ids": None if j["ids"] is None else sorted(j["ids"]), "dropped": sorted(j["dropped"]), "while": held}
+                for j in jobs if j["settled"]]
+
+    def _restore_settled_facts(self, facts: Any) -> None:
+        """Take back the previous run's settled facts while one of the jobs they stood beside is still held (a released
+        held job ends them). Malformed ids fail closed (``None`` = the whole kind, decided from that job's evidence)."""
+        held = {str(j["lease_key"]) for j in self._custody_jobs if not j["settled"]}
+        known = {(str(j["lease_key"]), str(j["job_dir"])) for j in self._custody_jobs}
+        for f in facts if isinstance(facts, list) else []:
+            if not isinstance(f, Mapping) or not held & {str(k) for k in (f.get("while") or [])}:
+                continue
+            key = (str(f.get("lease_key") or ""), str(f.get("job_dir") or ""))
+            if key in known:
+                continue
+            known.add(key)
+            ids = f.get("ids")
+            self._custody_jobs.append({
+                "kind": str(f.get("kind") or ""), "ids": {str(i) for i in ids} if isinstance(ids, list) else None,
+                "dropped": {str(i) for i in (f.get("dropped") or [])}, "dropped_reason": str(f.get("dropped_reason") or ""),
+                "job_dir": key[1], "lease_key": key[0], "why": str(f.get("why") or "settled before the restart"),
+                "settled": True})
+
+    @staticmethod
+    def _covers(j: Mapping[str, Any], kind: str, i: str) -> bool:
+        if j["kind"] and j["kind"] != kind:
+            return False
+        return i not in j["dropped"] and (j["ids"] is None or i in j["ids"])
+
     def _held_row(self, w: Wave) -> Optional[Dict[str, Any]]:
-        """The FAILED custody row of ``w`` when a held job covers any of its ids, else None. Every id of ``w`` lands in
-        exactly one bucket: held under a job (custody_jobs), sent by a settled job (custody_jobs, ``settled``), dropped by
-        a spec (spec_dropped) or covered by no journalled job (custody_unsent: the autopilot refunds it)."""
+        """The FAILED custody row of ``w`` when a held job covers any of its ids, else None. Every id of ``w`` is held
+        under a job (custody_jobs) and/or sent by a settled job (custody_jobs, ``settled``; recovery r1 H3: listed beside
+        a held job of the same shot, so the autopilot decides from both takes), or dropped by a spec (spec_dropped), or
+        covered by no journalled job (custody_unsent: the autopilot refunds it)."""
         def covers(j: Mapping[str, Any], i: str) -> bool:
-            if j["kind"] and j["kind"] != w.kind:
-                return False
-            return i not in j["dropped"] and (j["ids"] is None or i in j["ids"])
+            return self._covers(j, w.kind, i)
 
         held: List[Dict[str, Any]] = []
         for j in self._custody_jobs:
@@ -1283,8 +1338,9 @@ class LaneRunner:
             return None
         covered = {i for j in held for i in j["ids"]}
         sent: List[Dict[str, Any]] = []
-        for j in self._custody_jobs:
-            ids = [i for i in w.ids if j["settled"] and i not in covered and covers(j, i)]
+        # jobs with known ids first: a job of unknown ids (legacy, fail closed) only takes what nothing else explains
+        for j in sorted((j for j in self._custody_jobs if j["settled"]), key=lambda j: j["ids"] is None):
+            ids = [i for i in w.ids if covers(j, i) and (j["ids"] is not None or i not in covered)]
             if ids:
                 sent.append({"job_dir": j["job_dir"], "ids": ids, "lease_key": j["lease_key"], "why": j["why"],
                              "settled": True})
