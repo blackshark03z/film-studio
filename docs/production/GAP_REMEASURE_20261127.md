@@ -641,3 +641,11 @@ python -m pytest -q -p no:cacheprovider $(ls $T/test_wp_*.py $T/test_{blocking_v
 Not run: the full suite, and `test_wp_cri_mediums.py` (exists only on `53a0c373`). Passing tests do not show the open defects
 above: `test_compiler_source_behavior.py:181` asserts the silent-mouth sentence for a real mouth action, and no run test
 failed on the "mouth closed" case.
+
+## 11. Proposal: split wides above the still ref cap (S1 group 9, not implemented)
+
+1. Problem: a wide with more people in frame than `ref_pack.still_character_cap` (2, or 3 for a blocking wide) draws the extra people from text only (AP1 S415/S421, L74).
+2. Today `world_rules.max_cast_in_frame` (commit 2a86f144) only trims the cast; the trimmed people leave the frame, so the story loses them from the wide.
+3. Proposal: in the compiler, a wide whose `in_frame` count exceeds the cap becomes two shots: the wide keeps the first `cap` people plus a `Wide Shot` of the group at distance, and a follow-up two-shot / single names the rest, with a `SPLIT_WIDE_REF_CAP` coverage warning and a stable `keyframe_key` per half.
+4. Needs a design decision before code: shot ids and numbering (downstream QC, takes, the manifest hash), the 20% cutaway budget, and who owns `blocking.in_frame` ordering (presence_edge_v1 and kf-drift-gate both read it).
+5. Gate: new flag `world_rules.wide_ref_split_v1`, default OFF; test by flag-off golden hashes plus a 4-person wide fixture; start only after groups 4 and 6/7/8 land, since they change the same blocking block.
