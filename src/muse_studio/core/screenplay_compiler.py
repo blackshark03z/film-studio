@@ -24,6 +24,7 @@ try:
     from . import causal_state as _causal
     from . import location_graph as _lgraph
     from . import persona as _persona
+    from . import keyframe_bindings as _kfb
     from .design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 except ImportError:
     from core import dialogue_budget as _budget
@@ -33,6 +34,7 @@ except ImportError:
     from core import causal_state as _causal
     from core import location_graph as _lgraph
     from core import persona as _persona
+    from core import keyframe_bindings as _kfb
     from core.design_check import WaveInFlightError, outstanding_wave_conflicts, resolve_paths
 
 
@@ -438,6 +440,13 @@ class ScreenplayCompiler:
         r"\b(?:mouths?|lips?|jaws?)\s+(?:stays?\s+|remains?\s+|is\s+|are\s+)?(?:closed|shut|sealed|pressed|clenched|tight)\b"
         r"|\b(?:closed|shut|sealed)\s+(?:mouths?|lips?)\b", re.I)
     _HEARS_RE = re.compile(r"^\W*(?:hears?|overhears?|listens?)\b", re.I)
+    # silent-shot check: a negated or held-still mouth ("no mouth movement", "lips pressed together", "closed-mouth
+    # smile") is not authored lip movement, so it must not switch the lip lock to the weaker silent-mouth clause
+    _MOUTH_NEGATED_RE = re.compile(
+        r"\b(?:no|not|without|never|nor)\s+(?:\w+\s+){0,2}(?:mouth(?:s|ing)?|lips?|jaws?)\b"
+        r"|\b(?:mouths?|lips?|jaws?)\s+(?:stays?\s+|remains?\s+|is\s+|are\s+|kept\s+|held\s+)?"
+        r"(?:closed|shut|sealed|still|motionless|pressed|clenched|tight|together)\b"
+        r"|\b(?:closed|shut|sealed)[- ](?:mouths?|lips?)\b|\btight[- ]lipped\b", re.I)
 
     @classmethod
     def prop_insert_at_rest(cls, cutaway_type: Any, staged: Any, action: Any) -> bool:
@@ -942,6 +951,7 @@ class ScreenplayCompiler:
         long_shots: Optional[bool] = None,
         request_10s: Optional[bool] = None,
         treatment_dir: Optional[Path] = None,
+        keyframe_bindings: Optional[Dict[str, Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
         """
         Biên dịch toàn bộ beats + story_bible thành `shots_manifest`.
@@ -1224,8 +1234,9 @@ class ScreenplayCompiler:
                 hand_clause = "Keep hands out of frame for this reaction."
             # Authored mouth movement ("mouths", "jaw drops") or an open-mouth opening must not be forbidden;
             # appearance words such as "jawline" or "mouthwash" do not count.
-            mouth_action = bool(re.search(r"\b(mouth(?:s|ed|ing)?|lips?|jaws?)\b",
-                                          f"{action_safe} {opening_state}", flags=re.I))
+            mouth_action = bool(re.search(
+                r"\b(mouth(?:s|ed|ing)?|lips?|jaws?)\b",
+                cls._MOUTH_NEGATED_RE.sub(" ", f"{action_safe} {opening_state}"), flags=re.I))
 
             # Xác định khung thời lượng & chế độ âm lời
             is_new_scene = (chapter_id != prev_chapter) or (loc_id != prev_location)
@@ -1596,11 +1607,19 @@ class ScreenplayCompiler:
                 rekey = {"new_key": kf_key, "candidates": other_keys}  # resolved after the loop (needs every shot's key)
 
             anchor_file = primary_char.get("anchor_image", "")
-            if keyframes_map and shot_id in keyframes_map:
+            # keyframe_bindings (L71): the sidecar says under which key a shot-id still was drawn. A stale record means the
+            # still predates this shot's key: it is not bound (the key path redraws), and the warning stays.
+            shot_bind = _kfb.status((keyframe_bindings or {}).get(shot_id), (keyframes_map or {}).get(shot_id), kf_key) \
+                if (blk and keyframes_map and shot_id in keyframes_map) else "unknown"
+            if keyframes_map and shot_id in keyframes_map and shot_bind != "stale":
                 resolved_first_frame = keyframes_map[shot_id]
-                if blk and keyframes_map.get(kf_key) != resolved_first_frame:
+                if blk and shot_bind != "current" and keyframes_map.get(kf_key) != resolved_first_frame:
                     # the shot-id binding wins (lane contract) but may predate this blocking: say so, never silently
                     blk["warnings"].append("BLOCKING_STILL_PREDATES")
+            elif shot_bind == "stale" and kf_key not in keyframes_map and not is_prop_insert:
+                blk["warnings"].append("BLOCKING_STILL_PREDATES")   # unbound: redraw under this key
+                resolved_first_frame = (str(anchors_dir / Path(anchor_file).name) if anchors_dir and anchor_file
+                                        else anchor_file)
             elif keyframes_map and kf_key in keyframes_map:
                 resolved_first_frame = keyframes_map[kf_key]
             elif is_prop_insert:
@@ -2044,6 +2063,7 @@ class ScreenplayCompiler:
             long_shots=long_shots,
             request_10s=request_10s,
             treatment_dir=project_dir,
+            keyframe_bindings=_kfb.load(project_dir) or None,
         )
         if dp_on:
             director_wiring.copy_lead_face_flags(manifest["shots"], beats)
