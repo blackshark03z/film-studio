@@ -1534,7 +1534,11 @@ def _run(args, rest, parser) -> int:
             if report_path is None:
                 report_path = next((p for p in (video.with_suffix(".cut.json"), pkg.root / "media" / "cut" / "rough_cut.cut.json")
                                     if p.is_file()), None)
-            record = mq_mod.check_master(video, pkg=pkg, cut_report=report_path)
+            try:
+                record = mq_mod.check_master(video, pkg=pkg, cut_report=report_path)
+            except ValueError as exc:
+                _emit({"error": str(exc)})
+                return 2
             path = mq_mod.write_record(pkg, record)
             stamp_post_item(pkg, "master_qc", {"report": "qc/master_qc.json", "sha256": record.sha256, "ok": record.ok})
             _emit({"ok": record.ok, "record": str(path), "metrics": record.metrics,
