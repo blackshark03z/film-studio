@@ -497,8 +497,10 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
                 out.append(_finding("LOCATION_LOOK_DRIFT", "HARD", s.get("beat_id"),
                                     f"look of {s.get('location')} is missing from the compiled prompt",
                                     s.get("shot_id")))
+        # a model-added beat (B5__mf_bridge1) keeps its own id on its shot; _source_beat_id strips the suffix
+        own_beat = {str(s.get("beat_id")) for s in manifest.get("shots") or [] if s.get("beat_id")}
         for b in beats:
-            if b.get("beat_id") not in shot_by_beat and not any(
+            if b.get("beat_id") not in shot_by_beat and str(b.get("beat_id")) not in own_beat and not any(
                     P._source_beat_id(s) == b.get("beat_id") for s in manifest.get("shots") or []):
                 out.append(_finding("BEAT_WITHOUT_SHOT", "HARD", b.get("beat_id"), "beat produced no shot"))
         for s in manifest.get("shots") or []:

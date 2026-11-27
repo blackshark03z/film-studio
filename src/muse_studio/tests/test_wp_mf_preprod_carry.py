@@ -339,3 +339,13 @@ def test_master_gate_fails_a_card_too_short_to_read(tmp_path, monkeypatch):
     assert _gate_with(tmp_path, monkeypatch, [fact], long)["ok"] is True
     spoken = dict(fact, carriers=[{"shot_id": "S2", "field": "scene_card_overlay"}, {"shot_id": "S5", "field": "dialogue"}])
     assert _gate_with(tmp_path, monkeypatch, [spoken], short)["ok"] is True
+
+
+def test_model_added_bridge_beat_with_its_shot_is_not_beat_without_shot():
+    """A director bridge B5__mf_bridge1 compiles to S5__mf_bridge1 with its own beat id: not a dead S1."""
+    beats = [{"beat_id": "B5", "segment_ids": []}, {"beat_id": "B5__mf_bridge1", "segment_ids": []},
+             {"beat_id": "B6", "segment_ids": []}]
+    man = {"shots": [{"shot_id": "S5", "beat_id": "B5"}, {"shot_id": "S5__mf_bridge1", "beat_id": "B5__mf_bridge1"}]}
+    rows = [f for f in rv.code_checks(beats, {"characters": [], "locations": []}, man)
+            if f["class"] == "BEAT_WITHOUT_SHOT"]
+    assert [f["beat_id"] for f in rows] == ["B6"]
