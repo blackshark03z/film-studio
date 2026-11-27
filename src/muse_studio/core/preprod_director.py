@@ -68,7 +68,7 @@ DIRECTING_FLAGS = (
     "director_pass", "take_chaining_v1", "ref_pack_v2", "blocking_v1", "presence_edge_v1", "causal_state_v1",
     "character_state_v1", "treatment_v1", "location_graph_v1", "scene_turn_v1", "chain_fill_v1", "prop_holder_v1",
     "payoff_v1", "scene_axis_v1", "cut_review_v1", "addressee_v1", "persona_v1", "shot_grammar_v1",
-    "take_drift_gate_v1")
+    "take_drift_gate_v1", "review_s1_v1")
 MAX_ROUNDS = 3
 MAX_REJECTS = 3
 SCHEMA = "preprod-director/1"
@@ -820,7 +820,7 @@ Write ONLY this JSON file: {answer}
    "fixes": ["code|PRESENCE_POP_IN|B012|-"]}},
   {{"op": "merge", "beat_ids": ["B020", "B021"], "fields": {{"action_summary": "..."}}}},
   {{"op": "split", "beat_id": "B030", "parts": [{{"segment_ids": ["L0040"], "fields": {{}}}},
-                                             {{"segment_ids": ["L0041"], "fields": {{"framing": "Close-Up"}}}}]}},
+                                             {{"segment_ids": ["L0041"], "fields": {{"framing": "Close-up"}}}}]}},
   {{"op": "insert_bridge", "after": "B045", "fields": {{"action_summary": "...", "opening_state": "...",
      "characters_present": ["CHAR_A"], "location": "LOC_X", "framing": "Wide Shot"}}, "why": "CHAR_A walks to LOC_X"}},
   {{"op": "location_graph", "location_graph": {{"locations": {{"LOC_X": {{"adjacent": ["LOC_Y"],
@@ -1071,6 +1071,11 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                         tasks.append({"task": t["task"], "answer": t["answer"]})
                 _save_state(project_dir, st)
                 return _wait(info, f"review r{st['round']:02d} (rejected answers)", tasks)
+            if code == R.EXIT_REVIEW_WAITING:  # stale or missing lens answers (D30): the gate rewrote the tasks
+                cpr = P.plan_waves(project_dir, "review", wave_size)
+                if cpr["next_wave"]:
+                    _save_state(project_dir, st)
+                    return _wait(info, f"review r{st['round']:02d}", cpr["next_wave"]["tasks"])
             if code not in (0, R.EXIT_REVIEW_OPEN):
                 return _wait(info, f"review r{st['round']:02d}", [], f"review exit {code}")
             harvest_lens_patches(project_dir, st["round"])

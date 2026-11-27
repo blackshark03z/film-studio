@@ -1505,6 +1505,15 @@ def _scene_continues(prev: Dict[str, Any], cur: Dict[str, Any], seg_by_id: Dict[
     return not any(_opens_with_time_cue(t) for t in [cur.get("action_summary"), cur.get("opening_state"), *narration])
 
 
+def _model_first():
+    """core.preprod_director, imported late (it imports this module)."""
+    try:
+        from . import preprod_director
+    except ImportError:  # pragma: no cover - legacy flat import path
+        from core import preprod_director
+    return preprod_director
+
+
 def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[str, Any]],
                   flag_overrides: Optional[Dict[str, Optional[bool]]] = None
                   ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
@@ -1516,6 +1525,7 @@ def merge_answers(project_dir: Path, man: Dict[str, Any], segments: List[Dict[st
     bible["world_rules"][ScreenplayCompiler.REQUEST_10S_KEY] = ScreenplayCompiler.request_10s_for_project(project_dir)
     bible["world_rules"][ScreenplayCompiler.DIRECTOR_PASS_KEY] = ScreenplayCompiler.director_pass_for_project(project_dir)
     beat_merge.carry_flag(project_dir, bible)
+    _model_first().carry_flag(project_dir, bible)
     seed_rules = _seed_world_rules(project_dir)
     if seed_rules is not None:  # D2: every flag of a flags-only seed wins; remembered for the next finish
         for k in (ScreenplayCompiler.REQUEST_10S_KEY, ScreenplayCompiler.DIRECTOR_PASS_KEY):
@@ -2213,6 +2223,17 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
             if merge_rep.get("state"):
                 report["beat_merge"]["state"] = merge_rep["state"]
         phases["beat_merge"] = round(time.perf_counter() - t, 3)
+
+    # WP-MF (world_rules.model_first_preprod_v1): directing flags + the accepted director/lens patches, replayed in
+    # order on the merged beats. A patch that no longer applies stops here (never a silent skip).
+    mf = _model_first()
+    if mf.enabled(bible):
+        t = time.perf_counter()
+        bible, beats, report["model_first"] = mf.finish_hook(project_dir, bible, beats, segments)
+        phases["model_first"] = round(time.perf_counter() - t, 3)
+        if report["model_first"].get("error"):
+            report["error"] = report["model_first"]["error"]
+            return save(5)
 
     cov = coverage_check(segments, beats)
     report["coverage"] = cov
