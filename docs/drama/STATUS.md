@@ -454,6 +454,13 @@
   `preprod auto`, new preprod_director.py, hooks after preprod-d19 merges), speed-t local_dd08d9ce (Sonnet; wall-time
   breakdown + top sinks in lane runner/jobs/headless client). gap-remeasure also fixes unowned S1 (owns compiler now).
   Rule: a change to a module both routes use runs muse and afp suites separately.
+- 2026-11-27 10:00 coordinator — main 50a495dd pushed: D19b D2/D7 merged (130 preprod tests pass). Full suites on
+  405e2642: muse 2626 passed / 1 timing flake; afp 4425 passed / 1 KNOWN_ENV (film06 gate4). gap-remeasure S1 table
+  (16 groups) at side-session-notes/local_422d2b37.../gap_s1_table_1127.md, routed by file ownership (bottom of
+  FILE_OWNERSHIP_20261127.md): gap-remeasure 1 2 5 9 11 13 (compiler, ref_pack, causal_state); presence-edge 6 7 8
+  (director_pass, preprod_axis, blocking); compiler-mediums 3 10 12 (keyframe_composer, kf_check); model-first-preprod
+  4; kf-drift-gate 15 then 14. Coordinator id is local_422d2b37 (earlier briefs named the notes folder local_06ab40ac;
+  corrected in all sessions).
 - 3C build found a never-tighten defect before any Muse spend: "Close Two-shot" classed TWO (rank 3, wider than MS),
   so merge C2 (MS + Close Two-shot + MS) could widen-pick the close shot. Fix: director_pass.tightness() reads the
   size qualifier of TWO/OTS framings (CU/ECU/MCU/wide); used by _set_framing, beat_merge._widest, preprod restage
