@@ -343,14 +343,22 @@ PRODUCER_EXIT_WAIT_S = 20.0   # runner error with a live producer: how long to w
 PRODUCER_EXIT_POLL_S = 1.0   # default_runner killed a command that outlived its ``timeout_s`` (plan producer_timeout_s)
 
 
-def _kill_tree(pid: int) -> None:
-    """Kill ``pid`` and its children (a producer may start a headless browser). Best effort, never raises."""
+class ProducerNotStopped(RuntimeError):
+    """The producer_timeout_s kill could not be confirmed (root alive, or the tree kill failed): a descendant may still
+    be sending. The caller must keep custody (no intake, no release, no resend)."""
+
+
+def _kill_tree(pid: int) -> bool:
+    """Kill ``pid`` and its children (a producer may start a headless browser). Never raises; the caller still calls
+    Popen.kill() on the root. True when the tree kill is confirmed (always True off Windows: only the root is killed)."""
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=30, check=False)
-    except Exception:   # noqa: BLE001 - the caller still calls Popen.kill() on the root
-        pass
+            r = subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=30, check=False)
+            return r.returncode == 0
+    except Exception:   # noqa: BLE001
+        return False
+    return True
 
 
 def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, str], stdin_text: Optional[str],
@@ -386,14 +394,18 @@ def default_runner(argv: Sequence[str], cwd: Optional[str], env: Mapping[str, st
                 stdout, _ = p.communicate((stdin_text or "").encode("utf-8"), timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                _kill_tree(p.pid)
+                tree_ok = _kill_tree(p.pid)
                 p.kill()
                 try:
                     stdout, _ = p.communicate(timeout=30)
                 except Exception:   # noqa: BLE001 - a pipe held open by a grandchild must not hang the runner either
                     stdout = b""
                 if p.poll() is None:   # Codex H1: the root is still alive: do not report a stopped producer
-                    raise RuntimeError(f"producer pid {p.pid} did not die after producer_timeout_s kill; custody held")
+                    raise ProducerNotStopped(f"producer pid {p.pid} did not die after producer_timeout_s kill; "
+                                             f"custody held")
+                if not tree_ok:   # Codex M2: the launcher died but its children may still be sending
+                    raise ProducerNotStopped(f"producer pid {p.pid} was killed but its process tree could not be "
+                                             f"confirmed stopped (taskkill failed); custody held")
                 if err_path:
                     err.write(b"\n[lane_runner] killed by producer_timeout_s after %d s\n" % int(timeout_s or 0))
             if (not timed_out and is_spawn_failure(p.returncode) and attempt < SPAWN_RETRIES
@@ -1925,13 +1937,18 @@ class LaneRunner:
             return "done" if released else f"retire:lease {lease_key} not released after a runner error"
         intake_code = None
         ppid = (self._journal.get(lease_key) or {}).get("producer_pid")
-        if jd and isinstance(ppid, int) and not isinstance(ppid, bool) and ppid > 0 and self._producer_survives(ppid):
+        unconfirmed = isinstance(exc, ProducerNotStopped)   # the kill itself says a descendant may still run
+        live = isinstance(ppid, int) and not isinstance(ppid, bool) and ppid > 0
+        if jd and (unconfirmed or (live and self._producer_survives(ppid))):
             # same rule as startup recovery (D13): the producer is still sending/collecting, so intake now would settle
             # the job AMBIGUOUS before its result arrives. Custody stays held (journal entry kept), nothing is resent.
+            # broker_hold: the autopilot's _detect_held reads it (not custody_held); without it a FAILED row with no QC
+            # would be retried as MISSING with a new shot version while the first batch may still deliver (Codex H1)
             self._finish(w, "FAILED", reason=why, producer_started=True, custody_held=True, intake_code=None,
-                         reconcile_with=(f"producer pid {ppid} is still running: wait for it to exit (or stop it), then "
-                                         f"lane intake --job {jd} (idempotent); never resend the batch"), **extra)
-            return f"retire:custody held, producer pid {ppid} still running ({lease_key})"
+                         broker_hold=[f"producer pid {ppid or 0} may still be running ({lease_key})"],
+                         reconcile_with=(f"producer pid {ppid or 'unknown'} may still be running: wait for it to exit (or stop it), "
+                                         f"then lane intake --job {jd} (idempotent); never resend the batch"), **extra)
+            return f"retire:custody held, producer may still be running ({lease_key})"
         if jd:   # the job's files hold the truth: let intake classify them
             try:
                 _, out = self._step("intake", self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd,

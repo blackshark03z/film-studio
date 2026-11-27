@@ -1438,6 +1438,7 @@ def test_d21_run_plan_reports_low_disk_with_its_own_code(tmp_path):
 
 # ---- WS-C: D13 resume after a crash -----------------------------------------------------------------------------------
 import os   # noqa: E402
+import sys   # noqa: E402
 import film_pipeline.agentic.lane_runner as lane_mod   # noqa: E402
 
 DEAD_PID, LIVE_PID = 3_999_001, 3_999_002
@@ -2391,7 +2392,7 @@ def test_speed_t_error_path_holds_custody_while_the_producer_lives(tmp_path):
     out = run(plan, fake, sleeps)
     w1 = out["waves"]["w1"]
     assert w1["state"] == "FAILED" and w1["custody_held"] is True and w1["intake_code"] is None
-    assert f"producer pid {LIVE_PID} is still running" in w1["reconcile_with"]
+    assert f"producer pid {LIVE_PID} may still be running" in w1["reconcile_with"]
     assert "job-w1" not in intake_jobs(fake) and fake.of("release") == []
     assert len(_producers_of(fake, "w1")) == 1                            # never resent
     assert sum(sleeps) >= LR.PRODUCER_EXIT_WAIT_S                         # waited before giving up
@@ -2417,3 +2418,49 @@ def test_speed_t_error_path_intakes_only_after_the_producer_exited(tmp_path, mon
     assert intake_jobs(fake).count("job-w1") == 1 and fake.of("release") == []
     assert len(_producers_of(fake, "w1")) == 1
     assert out["waves"]["w1"]["custody_held"] is True
+
+
+def test_speed_t_held_producer_is_visible_to_the_autopilot_as_broker_hold(tmp_path):
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    out = run(plan, StuckProducer(Path(plan["logs_dir"]), LIVE_PID))
+    hold = out["waves"]["w1"]["broker_hold"]      # lane_autopilot._detect_held keys on this, not on custody_held
+    assert hold and "may still be running" in hold[0]
+
+
+def test_speed_t_unconfirmed_tree_kill_holds_custody_even_when_the_root_is_dead(tmp_path):
+    class TreeSurvives(PidFake):
+        def __call__(self, argv, cwd, env, stdin_text, err_path, on_start=None):
+            out = super().__call__(argv, cwd, env, stdin_text, err_path, on_start)
+            if argv[2] == "muse_studio.pool_runner" and argv[4].endswith("job-w1"):
+                raise LR.ProducerNotStopped("killed, taskkill failed")
+            return out
+
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    logs = Path(plan["logs_dir"])
+    fake = TreeSurvives(logs, DEAD_PID)            # the journalled root pid is dead
+    out = run(plan, fake)
+    w1 = out["waves"]["w1"]
+    assert w1["custody_held"] is True and w1["broker_hold"] and "job-w1" not in intake_jobs(fake)
+    assert fake.of("release") == [] and len(_producers_of(fake, "w1")) == 1
+    assert [e["jd"] for e in journal_of(logs)] == ["job-w1"]
+
+
+def test_speed_t_default_runner_raises_when_the_tree_kill_is_not_confirmed(monkeypatch):
+    monkeypatch.setattr(LR, "_kill_tree", lambda pid: False)
+    monkeypatch.setattr(LR, "SPAWN_GAP_S", 0.0)
+    with pytest.raises(LR.ProducerNotStopped, match="process tree"):
+        LR.default_runner([sys.executable, "-c", "import time; time.sleep(60)"], None, dict(os.environ), None, None,
+                          timeout_s=1)
+
+
+def test_speed_t_kill_tree_reports_taskkill_failure(monkeypatch):
+    class R:
+        def __init__(self, rc): self.returncode = rc
+    monkeypatch.setattr(LR.os, "name", "nt")
+    monkeypatch.setattr(LR.subprocess, "run", lambda *a, **k: R(0))
+    assert LR._kill_tree(1) is True
+    monkeypatch.setattr(LR.subprocess, "run", lambda *a, **k: R(128))
+    assert LR._kill_tree(1) is False
+    def boom(*a, **k): raise OSError("x")
+    monkeypatch.setattr(LR.subprocess, "run", boom)
+    assert LR._kill_tree(1) is False
