@@ -81,6 +81,10 @@ Review fixes (commit 42235353): if the kill does not end the producer, `default_
 custody) instead of reporting exit 124; a `**kwargs` runner also gets `timeout_s`; a runner that cannot enforce the
 timeout writes a `lane_producer_timeout_unenforced` WARN row at run start.
 
+The runner-error path (`_runner_error`) follows the startup-recovery rule (D13): while the journalled producer pid is
+alive it waits up to `PRODUCER_EXIT_WAIT_S` (20 s); still alive means no `lane intake`, no release, no resend, the
+journal entry stays for the next run's recovery and the account is retired as custody held.
+
 ### D27 — spawn failures are transient (not behind a flag: a spawn that never ran has no provider effect)
 
 Evidence: s3 `01:01:05Z`, 16 `lane_spec` rows of 0.0 s failing at once (Windows `0xC0000142` STATUS_DLL_INIT_FAILED,

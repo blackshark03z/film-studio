@@ -338,7 +338,9 @@ def is_spawn_failure(rc: int) -> bool:
     return rc == EXIT_SPAWN_FAILED or (rc & 0xFFFFFFFF) in SPAWN_INIT_FAILURE_RCS
 
 
-EXIT_PRODUCER_TIMEOUT = 124   # default_runner killed a command that outlived its ``timeout_s`` (plan producer_timeout_s)
+EXIT_PRODUCER_TIMEOUT = 124
+PRODUCER_EXIT_WAIT_S = 20.0   # runner error with a live producer: how long to wait for it to exit before holding custody
+PRODUCER_EXIT_POLL_S = 1.0   # default_runner killed a command that outlived its ``timeout_s`` (plan producer_timeout_s)
 
 
 def _kill_tree(pid: int) -> None:
@@ -1881,6 +1883,16 @@ class LaneRunner:
         return {"reason": "BROKER_UNSETTLED: " + "; ".join(unsettled)[:200], "broker_hold": list(unsettled),
                 "reconcile_with": f"lane intake --job {jd} (idempotent; never resend the batch)"}
 
+    def _producer_survives(self, pid: int) -> bool:
+        """True when ``pid`` is still alive after a bounded wait (PRODUCER_EXIT_WAIT_S). Fail closed: alive = hold."""
+        waited = 0.0
+        while _pid_alive(pid):
+            if waited >= PRODUCER_EXIT_WAIT_S:
+                return True
+            self._sleep(PRODUCER_EXIT_POLL_S)
+            waited += PRODUCER_EXIT_POLL_S
+        return False
+
     def _runner_error(self, w: Wave, acct: str, exc: Exception) -> str:
         """An exception escaped an attempt. If it happened while a lease was held, the lease must not be orphaned.
         Producer step never began (proven unsent): release the lease. Otherwise keep custody, run intake where
@@ -1912,6 +1924,14 @@ class LaneRunner:
             self._finish(w, "FAILED", reason=why, lease_released=released, producer_started=False, **extra)
             return "done" if released else f"retire:lease {lease_key} not released after a runner error"
         intake_code = None
+        ppid = (self._journal.get(lease_key) or {}).get("producer_pid")
+        if jd and isinstance(ppid, int) and not isinstance(ppid, bool) and ppid > 0 and self._producer_survives(ppid):
+            # same rule as startup recovery (D13): the producer is still sending/collecting, so intake now would settle
+            # the job AMBIGUOUS before its result arrives. Custody stays held (journal entry kept), nothing is resent.
+            self._finish(w, "FAILED", reason=why, producer_started=True, custody_held=True, intake_code=None,
+                         reconcile_with=(f"producer pid {ppid} is still running: wait for it to exit (or stop it), then "
+                                         f"lane intake --job {jd} (idempotent); never resend the batch"), **extra)
+            return f"retire:custody held, producer pid {ppid} still running ({lease_key})"
         if jd:   # the job's files hold the truth: let intake classify them
             try:
                 _, out = self._step("intake", self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd,

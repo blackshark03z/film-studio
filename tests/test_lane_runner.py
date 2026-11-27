@@ -2368,3 +2368,52 @@ def test_speed_t_unenforceable_timeout_is_reported(tmp_path):
     run(plan, fake)
     rows = [json.loads(x) for x in (Path(plan["muse_film"]) / "timings.jsonl").read_text("utf-8").splitlines()]
     assert [r["status"] for r in rows if r["stage"] == "lane_producer_timeout_unenforced"] == ["WARN"]
+
+
+class StuckProducer(PidFake):
+    """The w1 producer reports its pid, then the runner raises (the kill did not end it) while the pid may still live."""
+
+    def __call__(self, argv, cwd, env, stdin_text, err_path, on_start=None):
+        out = super().__call__(argv, cwd, env, stdin_text, err_path, on_start)
+        if argv[2] == "muse_studio.pool_runner" and argv[4].endswith("job-w1"):
+            raise RuntimeError("producer pid did not die after producer_timeout_s kill; custody held")
+        return out
+
+
+def _producers_of(fake, wid: str) -> List[Any]:
+    return [c for c in fake.calls if c["argv"][2] == "muse_studio.pool_runner" and c["argv"][4].endswith(f"job-{wid}")]
+
+
+def test_speed_t_error_path_holds_custody_while_the_producer_lives(tmp_path):
+    plan = make_plan(tmp_path, [wave("w1"), wave("w2")])
+    logs = Path(plan["logs_dir"])
+    fake, sleeps = StuckProducer(logs, LIVE_PID), []
+    out = run(plan, fake, sleeps)
+    w1 = out["waves"]["w1"]
+    assert w1["state"] == "FAILED" and w1["custody_held"] is True and w1["intake_code"] is None
+    assert f"producer pid {LIVE_PID} is still running" in w1["reconcile_with"]
+    assert "job-w1" not in intake_jobs(fake) and fake.of("release") == []
+    assert len(_producers_of(fake, "w1")) == 1                            # never resent
+    assert sum(sleeps) >= LR.PRODUCER_EXIT_WAIT_S                         # waited before giving up
+    assert out["accounts"][w1["account"]]["retired_kind"] == "CUSTODY_HELD"
+    assert out["waves"]["w2"]["state"] == "DONE"
+    (e,) = journal_of(logs)                                               # still owed: the next run's recovery decides
+    assert e["jd"] == "job-w1" and e["producer_pid"] == LIVE_PID
+
+
+def test_speed_t_error_path_intakes_only_after_the_producer_exited(tmp_path, monkeypatch):
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    fake, order = StuckProducer(Path(plan["logs_dir"]), LIVE_PID), []
+    alive = iter([True, True, True])
+
+    def pid_alive(pid):
+        up = next(alive, False)
+        order.append(("alive", up, "job-w1" in intake_jobs(fake)))
+        return up
+
+    monkeypatch.setattr(lane_mod, "_pid_alive", pid_alive)
+    out = run(plan, fake)
+    assert order == [("alive", True, False)] * 3 + [("alive", False, False)]
+    assert intake_jobs(fake).count("job-w1") == 1 and fake.of("release") == []
+    assert len(_producers_of(fake, "w1")) == 1
+    assert out["waves"]["w1"]["custody_held"] is True
