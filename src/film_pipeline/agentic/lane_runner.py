@@ -596,7 +596,9 @@ class LaneRunner:
         self.plan = plan
         self.speed_t = (plan.get("world_rules") or {}).get("speed_t_v1") is True
         self._resuming = False
-        self._held_entries: List[Tuple[Mapping[str, Any], str, str, str]] = []
+        # speed-t custody table (see _custody_job): jobs a live or unresolved producer may still send for, and jobs the
+        # start-up intake settled. Keyed by the shot ids the job itself recorded, never by the current plan.
+        self._custody_jobs: List[Dict[str, Any]] = []
         # WP-S1 part 3: feed(wave, state, detail) -> (new waves, stop reason) is called OUTSIDE the lock, after a wave was
         # saved DONE/FAILED. Not a plan key; None (the default) is today's behaviour on every path.
         self.feed = feed
@@ -1065,7 +1067,6 @@ class LaneRunner:
         run again."""
         report: Dict[str, Any] = {"intake": [], "held": [], "waves_skipped": []}
         self._resuming = True
-        blocked: List[Tuple[Mapping[str, Any], str, str, str]] = []
         self.resumed = report
         prior = self._read_prior_state() if self.plan["resume"] else {}
         # T4: qc-audits the previous run left queued stay owed (the job DB keeps the truth; this is only the pointer)
@@ -1100,8 +1101,8 @@ class LaneRunner:
                                            "why": f"runner pid {owner} is still running",
                                            "reconcile_with": "wait for that runner (or stop it) and rerun"})
                     if self.speed_t:
-                        blocked.append((e, str(e["lease_key"]), str(e.get("jd") or ""),
-                                        f"runner pid {owner} still running"))
+                        self._custody_jobs.append(self._custody_job(e, str(e["lease_key"]), str(e.get("jd") or ""),
+                                                                    f"runner pid {owner} still running"))
                 continue
             entries.extend(ents)
             if path != mine:
@@ -1140,7 +1141,7 @@ class LaneRunner:
                                        "reconcile_with": f"wait for pid {ppid} to exit (or stop it), then rerun: the "
                                                          f"idempotent lane intake --job {jd} decides"})
                 self._hold_account(acct, f"startup custody: producer pid {ppid} of {jd} still running ({lk})")
-                blocked.append((e, lk, jd, f"producer pid {ppid} still running"))
+                self._custody_jobs.append(self._custody_job(e, lk, jd, f"producer pid {ppid} still running"))
                 continue
             if self.speed_t and (e.get("tree_unconfirmed") or self._unconfirmed_marker(lk).exists()):
                 # the previous run could not confirm its producer's process tree stopped: a descendant may still be
@@ -1151,7 +1152,7 @@ class LaneRunner:
                                                          f"lane intake --job {jd} (idempotent), clear the journal entry "
                                                          f"and delete {self._unconfirmed_marker(lk).name} if present"})
                 self._hold_account(acct, f"startup custody: producer tree of {jd} not confirmed stopped ({lk})")
-                blocked.append((e, lk, jd, "producer tree not confirmed stopped"))
+                self._custody_jobs.append(self._custody_job(e, lk, jd, "producer tree not confirmed stopped"))
                 continue
             argv = self._cmd("film_pipeline.cli", "lane", "intake", "--job", jd, "--lane-exit-code",
                              str(e.get("rc", 1)), *self._qc_scope_args())
@@ -1165,12 +1166,14 @@ class LaneRunner:
             if settled:
                 self._journal_drop(lk)
                 self._resume_wave(e, res, prior, report)
+                # High 2: what this job sent is settled, not unsent: a held wave mate is decided from this job
+                self._custody_jobs.append(self._custody_job(e, lk, jd, "settled at start-up", settled=True, res=res))
             else:
                 report["held"].append({"lease_key": lk, "account": acct, "job": jd,
                                        "why": ("; ".join(why) or f"intake {res.get('code') or 'gave no result'}")[:200],
                                        "reconcile_with": f"lane intake --job {jd} (idempotent; never resend)"})
                 self._hold_account(acct, f"startup custody: {jd} not settled ({lk})")
-                blocked.append((e, lk, jd, "startup intake not proven settled"))
+                self._custody_jobs.append(self._custody_job(e, lk, jd, "startup intake not proven settled", res=res))
         if self.plan["resume"]:
             done_before = {wid: wv for wid, wv in (prior.get("waves") or {}).items() if isinstance(wv, Mapping)}
             for wid, w in self.waves.items():
@@ -1198,18 +1201,17 @@ class LaneRunner:
                     report["waves_skipped"].append(wid)
         self._resuming = False
         if self.speed_t:
-            self._block_held_waves(blocked)
+            self._block_held_waves()
             self._sweep()
         if entries:
             self._timing("lane_resume", self.t_start, self.clock(), "HELD" if report["held"] else "OK",
                          n=len(entries), held=len(report["held"]))
 
-    def _block_held_waves(self, blocked: Sequence[Tuple[Mapping[str, Any], str, str, str]]) -> None:
+    def _block_held_waves(self) -> None:
         """Codex r5 H: while a producer may still be sending (live pid, unconfirmed tree kill), no planned wave may send
         its shots again (another account would take it). Each is settled FAILED with the held row the autopilot reads
         (job_dir, broker_hold). Codex r6 H: a wave an earlier sweep (retired account, dependency) already set NOT_RUN or
-        SKIPPED needs that row too. r6 M: ids the spec step dropped were never sent."""
-        self._held_entries = list(blocked)
+        SKIPPED needs that row too. Waves fed or queued later meet the same table in ``_sweep``."""
         hit = [(w, self._held_row(w)) for w in self.waves.values()
                if w.state in ("PENDING", "NOT_RUN", "SKIPPED")]
         hit = [(w, row) for w, row in hit if row]
@@ -1218,32 +1220,87 @@ class LaneRunner:
         for w, row in hit:
             self._finish(w, "FAILED", **row)
 
+    @staticmethod
+    def _batch_request_ids(entry: Mapping[str, Any], lease_key: str) -> Optional[Set[str]]:
+        """Slot ids of the job's frozen ``batch_request.json`` (what its producer sends), or None when the file is
+        missing, unreadable or not this lease's request. Lane prepare writes it before the producer may start."""
+        jp = str(entry.get("jd_path") or "")
+        if not jp:
+            return None
+        try:
+            doc = json.loads((Path(jp) / "batch_request.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(doc, dict) or str((doc.get("lease") or {}).get("lease_key") or "") != lease_key:
+            return None
+        slots = doc.get("slots")
+        if not isinstance(slots, list) or not slots:
+            return None
+        ids = {str(sl.get("slot_id")) for sl in slots if isinstance(sl, Mapping) and sl.get("slot_id")}
+        return ids if len(ids) == len(slots) else None
+
+    def _custody_job(self, entry: Mapping[str, Any], lease_key: str, jd: str, why: str, *, settled: bool = False,
+                     res: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """speed-t custody design (closes the rebuild-from-plan class of rounds 5-8). A journalled job is a custody fact
+        keyed by the shot ids the JOB recorded, never by today's plan:
+          * ids = the entry's ``ids`` (written before acquire) minus what its spec dropped; an entry without ``ids``
+            (older journal) takes the slots of its own frozen batch_request.json; the children an intake reported are
+            added (a settled intake proves them).
+          * unknown ids (old entry, no readable request) = ``None``: the job covers EVERY shot of its kind (fail closed).
+          * ``settled`` jobs (start-up intake proved them settled) sent their ids: a held wave mate is decided from that
+            job's result, never refunded as unsent (Codex finish H2).
+        A held job (live/unresolved producer) blocks its ids for the whole run: ``_held_row`` is applied at start-up and
+        by every ``_sweep``, i.e. wherever a wave can be taken. Only the idempotent intake of a later run releases it."""
+        dropped = {str(i) for i in entry.get("spec_dropped") or []}
+        ids: Optional[Set[str]]
+        if isinstance(entry.get("ids"), list):
+            ids = {str(i) for i in entry["ids"]} - dropped
+        else:
+            ids = self._batch_request_ids(entry, lease_key)
+        kids = {str(c.get("slot_id")) for c in ((res or {}).get("children") or [])
+                if isinstance(c, Mapping) and c.get("slot_id")}
+        if kids and (ids is not None or settled):
+            ids = (ids or set()) | kids
+        return {"kind": str(entry.get("kind") or ""), "ids": ids, "dropped": dropped,
+                "dropped_reason": str(entry.get("spec_dropped_reason") or ""), "job_dir": jd, "lease_key": lease_key,
+                "why": why, "settled": settled}
+
     def _held_row(self, w: Wave) -> Optional[Dict[str, Any]]:
-        jobs = []
+        """The FAILED custody row of ``w`` when a held job covers any of its ids, else None. Every id of ``w`` lands in
+        exactly one bucket: held under a job (custody_jobs), sent by a settled job (custody_jobs, ``settled``), dropped by
+        a spec (spec_dropped) or covered by no journalled job (custody_unsent: the autopilot refunds it)."""
+        def covers(j: Mapping[str, Any], i: str) -> bool:
+            if j["kind"] and j["kind"] != w.kind:
+                return False
+            return i not in j["dropped"] and (j["ids"] is None or i in j["ids"])
+
+        held: List[Dict[str, Any]] = []
+        for j in self._custody_jobs:
+            ids = [i for i in w.ids if not j["settled"] and covers(j, i)]
+            if ids:
+                held.append({"job_dir": j["job_dir"], "ids": ids, "lease_key": j["lease_key"], "why": j["why"]})
+        if not held:
+            return None
+        covered = {i for j in held for i in j["ids"]}
+        sent: List[Dict[str, Any]] = []
+        for j in self._custody_jobs:
+            ids = [i for i in w.ids if j["settled"] and i not in covered and covers(j, i)]
+            if ids:
+                sent.append({"job_dir": j["job_dir"], "ids": ids, "lease_key": j["lease_key"], "why": j["why"],
+                             "settled": True})
+                covered.update(ids)
         dropped: Set[str] = set()
         dropped_reason = ""
-        for e, lk, jd, why in self._held_entries:
-            if w.kind != e.get("kind"):
-                continue
-            origin = self.waves.get(str(e.get("wave_id") or ""))
-            # Older journals omitted ids. Infer from the named wave; if it disappeared, fail closed for this kind.
-            ids = set(e["ids"]) if "ids" in e else set(origin.ids if origin else w.ids)
-            excluded = set(e.get("spec_dropped") or [])
-            held = [i for i in w.ids if i in ids and i not in excluded]
-            if not held:
-                continue
-            jobs.append({"job_dir": jd, "ids": held, "lease_key": lk, "why": why})
-            dropped.update(excluded & set(w.ids))
-            dropped_reason = str(e.get("spec_dropped_reason") or dropped_reason)
-        if not jobs:
-            return None
-        held_ids = {i for j in jobs for i in j["ids"]}
-        dropped -= held_ids   # a sibling job may actually have sent an id another spec dropped
-        row = dict(reason=f"CUSTODY_HELD: {jobs[0]['why']} ({jobs[0]['job_dir']})", resumed=True,
-                   producer_started=True, custody_held=True, lease_key=jobs[0]["lease_key"],
-                   job_dir=jobs[0]["job_dir"], custody_jobs=jobs,
-                   broker_hold=[f"{j['why']} ({j['lease_key']}; {j['job_dir']})" for j in jobs],
-                   custody_unsent=[i for i in w.ids if i not in held_ids and i not in dropped])
+        for j in self._custody_jobs:
+            if (not j["kind"] or j["kind"] == w.kind) and j["dropped"] & set(w.ids):
+                dropped.update(j["dropped"] & set(w.ids))
+                dropped_reason = j["dropped_reason"] or dropped_reason
+        dropped -= covered   # a sibling job may actually have sent an id another spec dropped
+        row = dict(reason=f"CUSTODY_HELD: {held[0]['why']} ({held[0]['job_dir']})", resumed=True,
+                   producer_started=True, custody_held=True, lease_key=held[0]["lease_key"],
+                   job_dir=held[0]["job_dir"], custody_jobs=held + sent,
+                   broker_hold=[f"{j['why']} ({j['lease_key']}; {j['job_dir']})" for j in held],
+                   custody_unsent=[i for i in w.ids if i not in covered and i not in dropped])
         if dropped:
             row.update(spec_dropped=[i for i in w.ids if i in dropped], spec_dropped_reason=dropped_reason)
         return row
@@ -2155,7 +2212,9 @@ class LaneRunner:
             held_entry = dict(self._journal.get(lease_key) or {}, wave_id=w.wave_id, kind=w.kind,
                               ids=list(w.ids), **({"spec_dropped": w.detail["spec_dropped"]}
                                                   if w.detail.get("spec_dropped") else {}))
-            self._held_entries.append((held_entry, lease_key, hold_jd, "producer may still be running"))
+            with self.cond:
+                self._custody_jobs.append(self._custody_job(held_entry, lease_key, hold_jd,
+                                                            "producer may still be running"))
             extra = {**extra, "job_dir": hold_jd}
             self._finish(w, "FAILED", reason=why, producer_started=True, custody_held=True, intake_code=None,
                          broker_hold=[f"producer pid {ppid or 'unknown'} may still be running ({lease_key})"],

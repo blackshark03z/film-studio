@@ -2803,6 +2803,95 @@ def test_speed_t_unsettled_intake_or_live_runner_blocks_same_shot(tmp_path, live
         assert old.exists() and "job-old" not in intake_jobs(fake)
 
 
+def _legacy_request(tmp_path: Path, e: Dict[str, Any], ids: List[str]) -> Dict[str, Any]:
+    jd = tmp_path / "jobs" / e["jd"]
+    jd.mkdir(parents=True, exist_ok=True)
+    (jd / "batch_request.json").write_text(json.dumps({"lease": {"lease_key": e["lease_key"]},
+                                                       "slots": [{"slot_id": i, "shot_id": i} for i in ids]}),
+                                           encoding="utf-8")
+    return {**e, "jd_path": str(jd)}
+
+
+@pytest.mark.parametrize("request_on_disk", [True, False])
+def test_speed_t_legacy_entry_holds_the_shots_its_job_sent_not_the_replanned_wave(tmp_path, request_on_disk):
+    """Codex finish H1: old w1 sent s1 (journal without ids); the restart re-plans w1=[s2], w2=[s1]. The hold follows the
+    job's own batch request (s1 -> w2 held, w1 runs); without a readable request it fails closed (both held)."""
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s2"]), wave("w2", ids=["s1"])], accounts=("A", "B"))
+    e = entry("w1", producer_pid=LIVE_PID)
+    assert "ids" not in e
+    if request_on_disk:
+        e = _legacy_request(tmp_path, e, ["s1"])
+    seed_journal(Path(plan["logs_dir"]), e)
+    fake = Fake()
+    out = run(plan, fake)
+    w2 = out["waves"]["w2"]
+    assert w2["state"] == "FAILED" and w2["custody_held"] is True
+    assert w2["custody_jobs"][0]["ids"] == ["s1"] and w2["custody_unsent"] == []
+    sent = [c["argv"] for c in fake.of("acquire")]
+    if request_on_disk:
+        assert out["waves"]["w1"]["state"] == "DONE" and len(sent) == 1 and "-w1-" in Fake._opt(sent[0], "--lease-key")
+    else:
+        assert sent == [] and out["waves"]["w1"]["custody_held"] is True
+
+
+def test_speed_t_legacy_request_of_another_lease_is_not_trusted(tmp_path):
+    plan = make_speed_plan(tmp_path, [wave("w1", ids=["s2"]), wave("w2", ids=["s1"])], accounts=("A", "B"))
+    e = entry("w1", producer_pid=LIVE_PID)
+    e = {**_legacy_request(tmp_path, {**e, "lease_key": "other-lease"}, ["s2"]), "lease_key": e["lease_key"]}
+    seed_journal(Path(plan["logs_dir"]), e)
+    fake = Fake()
+    out = run(plan, fake)
+    assert fake.of("acquire") == [] and all(out["waves"][w]["custody_held"] for w in ("w1", "w2"))
+
+
+@pytest.mark.parametrize("kind", ["stills", "video"])
+def test_speed_t_settled_wave_mate_of_a_held_job_is_not_refunded_or_resent(tmp_path, monkeypatch, kind):
+    """Codex finish H2: grouped [s1, s2]; a live producer holds s1, a job the start-up intake settled REGISTERED sent s2.
+    s2 is not custody_unsent (no refund, no re-pick): the autopilot holds it under its settled job and decides from it."""
+    plan = make_speed_plan(tmp_path, [wave("w1", kind, ids=["s1", "s2"])], accounts=("A", "B"), intake_retries=0)
+    seed_journal(Path(plan["logs_dir"]),
+                 entry("w1", kind=kind, lease_key="L-live", jd="job-live", ids=["s1"], producer_pid=LIVE_PID),
+                 entry("w1", kind=kind, lease_key="L-reg", jd="job-reg", ids=["s2"]))
+    fake = Fake()
+    fake.intake_override = lambda w, n: ({"ok": True, "code": "OK", "state": "SETTLED",
+                                          "children": [{"slot_id": "s2", "state": "REGISTERED"}]}
+                                         if w == "reg" else None)
+    row = run(plan, fake)["waves"]["w1"]
+    assert fake.of("acquire") == [] and intake_jobs(fake) == ["job-reg"]
+    assert row["state"] == "FAILED" and row["custody_unsent"] == [] and row["job_dir"] == "job-live"
+    assert [(j["job_dir"], j["ids"], j.get("settled", False)) for j in row["custody_jobs"]] == \
+        [("job-live", ["s1"], False), ("job-reg", ["s2"], True)]
+    # through the real autopilot reader: neither shot is refunded or queued again
+    from test_s1_autopilot import World
+    monkeypatch.setenv("AFP_AUTOPILOT_NO_PROBE_CHECK", "1")
+    world = World(tmp_path / "ap", stills=("s1", "s2") if kind == "stills" else (),
+                  video=("s1", "s2") if kind == "video" else (), needs={}, streaming=False)
+    world.custody = lambda jd, info: (False, "still held")
+    started: List[bool] = []
+
+    def round_runner(path):
+        raw = json.loads(Path(path).read_text("utf-8"))
+        if started:
+            return world.run_round(path)
+        started.append(True)
+        assert len(raw["waves"]) == 1 and set(raw["waves"][0]["ids"]) == {"s1", "s2"}
+        raw["world_rules"], raw["accounts"], raw["intake_retries"] = {"speed_t_v1": True}, ["A", "B"], 0
+        wid = raw["waves"][0]["wave_id"]
+        seed_journal(Path(raw["logs_dir"]),
+                     entry(wid, kind=kind, lease_key="L-live", jd="job-live", ids=["s1"], producer_pid=LIVE_PID),
+                     entry(wid, kind=kind, lease_key="L-reg", jd="job-reg", ids=["s2"]))
+        f2 = Fake()
+        f2.intake_override = fake.intake_override
+        out = run(LR.load_plan(raw), f2)
+        assert f2.of("pool_runner") == []
+        return out, 1
+
+    out, code = world.go(run_round=round_runner)
+    assert out["code"] == "STOP_HELD" and world.sent == []
+    assert set(world.state()["held"]) == {"job-live|s1", "job-reg|s2"}
+    assert world.state()[kind]["s2"]["attempts"] == 1   # the send of s2 was not refunded
+
+
 def test_speed_t_restore_done_precedes_all_accounts_retired_sweep(tmp_path):
     plan = make_speed_plan(tmp_path, [wave("w1", ids=["s1"])], accounts=("A",), resume=True)
     assert run(plan, Fake())["waves"]["w1"]["state"] == "DONE"
