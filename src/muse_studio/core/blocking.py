@@ -189,18 +189,19 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
     authored = bible.get("scene_blocking") if isinstance(bible.get("scene_blocking"), Mapping) else {}
     keys = scene_keys(beats, bible)
     sb_on = _sb.enabled(bible)
+    authored_keys: Dict[str, str] = {}
+    if sb_on:   # a beat that records its source id wins; a later insert without one (a cutaway) never overrides it
+        for b, key in zip(beats, keys):
+            if "authored_scene_id" in b:
+                authored_keys.setdefault(key, str(b.get("authored_scene_id") or "").strip())
+        for b, key in zip(beats, keys):
+            authored_keys.setdefault(key, str(b.get("scene_id") or "").strip())
 
-    def _authored_scene(key: str) -> Any:   # a later scene that reuses an authored id is "<id>~2": same authored opening
+    def _authored_scene(key: str) -> Any:
         got = authored.get(key)
         if got is not None or not sb_on:
             return got
-        while _sb.SEP in key:
-            key, suffix = key.rsplit(_sb.SEP, 1)
-            if not suffix.isdigit():
-                break
-            if key in authored:
-                return authored[key]
-        return None
+        return authored.get(authored_keys.get(key, ""))   # source identity, never a guessed numeric suffix
     pairs = _scene_pairs(chars, beats, keys) if pair_side_enabled(bible) else {}   # {} = off
     out: List[Dict[str, Any]] = []
     scene = None

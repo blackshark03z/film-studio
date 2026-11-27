@@ -472,6 +472,7 @@ def _stamp_scenes(beats: List[Dict[str, Any]]) -> None:
     copies). Idempotent: a beat that already carries the id keeps it, so ``_scene_key`` and the fills copied from an
     anchor (``_base_fill`` copies ``scene_id``) agree with the shared boundary."""
     for b, sid in zip(beats, _sb.scene_ids(beats)):
+        b.setdefault("authored_scene_id", b.get("scene_id") or "")
         b["scene_id"] = sid
 
 
@@ -1452,8 +1453,8 @@ def _base_fill(anchor: Dict[str, Any], cls: str, n: int, cfg: DirectorPassConfig
         k: anchor[k] for k in ("chapter_id", "chapter_title", "scene_id", "location", "wardrobe_override")
         if k in anchor
     }
-    if _SB_ON.get() and "is_flashback" in anchor:
-        beat["is_flashback"] = anchor["is_flashback"]
+    if _SB_ON.get():
+        beat.update({k: anchor[k] for k in ("is_flashback", "authored_scene_id") if k in anchor})
     if location and location != anchor.get("location"):
         beat["location"] = location
     else:
