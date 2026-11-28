@@ -378,9 +378,20 @@ def _unsure_segments(project_dir: Path) -> List[str]:
     return list(man.get("overlap_splits") or [])
 
 
+_G7_QUOTE = re.compile(
+    r'"[^"\n]+"|“[^”\n]+”'
+    # Single quotes close only after punctuation or before the end / punctuation, so a plural possessive
+    # ("the dogs' owner") is not read as a closing quote.
+    r"|(?<!\w)'(?:[^'\n]|'(?=\w))+?(?:(?<=[.!?,…])'|'(?=\s*$|[,.;:!?]))"
+    r"|‘[^\n]+?(?:(?<=[.!?,…])’|’(?=\s*$|[,.;:!?]))")
+_G7_SPEECH_VERB = re.compile(
+    r"\b(said|says|asked|replied|whispered|muttered|shouted|exclaimed|murmured|exhaled)\b", re.I)
+_G7_SPEAKER_SELF = {"i", "you", "we"}   # "I said "stay" for a reason." is the character speaking, not narration
+
+
 def _dialogue_narration_leak(text: str) -> bool:
     """Quoted speech with an outside attribution/action, rather than a quoted word inside spoken dialogue."""
-    quotes = list(re.finditer(r'"[^"\n]+"|“[^”\n]+”|(?<!\w)\'(?:[^\'\n]|\'(?=\w))+\'(?!\w)|‘[^\n]+?’(?!\w)', text))
+    quotes = list(_G7_QUOTE.finditer(text))
     if not quotes:
         return False
     outside = text
@@ -388,12 +399,19 @@ def _dialogue_narration_leak(text: str) -> bool:
         outside = outside[:match.start()] + " " + outside[match.end():]
     if not re.search(r"\w", outside):
         return False
-    if re.search(r"\b(?:said|says|asked|replied|whispered|muttered|shouted|exclaimed|murmured|exhaled)\b",
-                 outside, re.I):
-        return True
-    # Sentence punctuation or an introducing comma/colon marks an utterance, not a quoted term like "stay".
-    return any(re.search(r"[.!?,…]\s*$", m.group()[1:-1])
-               or re.search(r"[,:]\s*$", text[:m.start()]) for m in quotes)
+    for verb in _G7_SPEECH_VERB.finditer(outside):
+        before = re.findall(r"[\w']+", outside[:verb.start()])
+        if not before or before[-1].lower() not in _G7_SPEAKER_SELF:
+            return True
+    for m in quotes:
+        prefix = text[:m.start()].rstrip()
+        # Narration before the quote ends in a clause mark: 'Then, quietly, "..."', 'He smiled. "Stay here"'.
+        if re.search(r"\w", prefix) and re.search(r"[,:;.!?…]$", prefix):
+            return True
+        # A closed sentence in quotes followed by a new capitalised sentence: '"Go." He turns away.'
+        if re.search(r"[.!?…]\s*$", m.group()[1:-1]) and re.match(r"\s*[A-Z]", text[m.end():]):
+            return True
+    return False
 
 
 def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Optional[Dict[str, Any]] = None,

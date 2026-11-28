@@ -1620,13 +1620,23 @@ class FilmQCEngine:
         reps = {1}
         neg_expected, neg_transcript = expected, transcript
         if (world_rules or {}).get("gap_g7_v1") is True:
-            expansions = {"s": "is", "re": "are", "m": "am", "ve": "have", "ll": "will", "d": "would"}
+            # A contraction is expanded only where the other side says the expanded form ("family's" vs "family
+            # is"); a possessive the other side drops ("John's" vs "John") keeps its mismatch.
+            expansions = {"s": ("is", "has"), "re": ("are",), "m": ("am",), "ve": ("have",),
+                          "ll": ("will", "shall"), "d": ("would", "had")}
 
-            def expand(text: str) -> str:
-                return re.sub(r"\b(\w+)'(s|re|m|ve|ll|d)\b",
-                              lambda m: m[1] + " " + expansions[m[2]], text.lower().replace("’", "'"))
+            def expand(text: str, other: str) -> str:
+                other_low = other.lower().replace("’", "'")
 
-            neg_expected, neg_transcript = expand(expected), expand(transcript)
+                def rep(m: "re.Match[str]") -> str:
+                    for full in expansions[m[2]]:
+                        if re.search(rf"\b{re.escape(m[1])}\s+{full}\b", other_low):
+                            return m[1] + " " + full
+                    return m[0]
+
+                return re.sub(r"\b(\w+)'(s|re|m|ve|ll|d)\b", rep, text.lower().replace("’", "'"))
+
+            neg_expected, neg_transcript = expand(expected, transcript), expand(transcript, expected)
         ref_neg, hyp_neg = cls._negation_tokens(neg_expected), cls._negation_tokens(neg_transcript)
         r_n, h_n = len(ref_neg), len(hyp_neg)
         if not any(h_n == r_n * k for k in reps):     # "not" -> "not not" in a line said once flips the meaning
@@ -1967,7 +1977,7 @@ class FilmQCEngine:
             spans.append((lo, hi))
         cursor = 0.0
         for lo, hi in sorted(spans) + [(duration, duration)]:
-            if lo - cursor >= planned:
+            if lo - cursor >= planned - 1e-6:   # float subtraction: 4.1 - 0.6 < 3.5
                 return {"trim_in_s": cursor, "trim_out_s": cursor + planned, "trimmed_duration_s": planned,
                         "requires_review": True, "source": "asr_word_timestamps"}
             cursor = max(cursor, hi)

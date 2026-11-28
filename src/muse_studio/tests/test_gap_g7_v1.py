@@ -294,3 +294,35 @@ def test_qc_audit_wiring_flag_rides_on_shot_record_only_when_on():
         assert cli._gap_g7_on(bible) is False
     src = Path(cli.__file__).read_text(encoding="utf-8")
     assert '"world_rules": {"gap_g7_v1": True}, "gap_g7": FilmQCEngine.GAP_G7_VERSION' in src
+
+
+# --- Codex review r1 (63f89e79) reproductions ---
+
+def test_r1_high_possessive_dropped_by_asr_still_rejects():
+    guard = QC.meaning_guard("That's not John's.", "That's not John.", world_rules=RULES)
+    assert guard["passed"] is False
+    assert QC.meaning_guard("That's not John's.", "That's not John.")["passed"] is False
+
+
+def test_r1_contraction_expanded_only_against_spoken_full_form():
+    assert QC.meaning_guard(FAMILY, FAMILY_ASR, world_rules=RULES)["passed"] is True
+    assert QC.meaning_guard("He isn't here.", "He is here.", world_rules=RULES)["passed"] is False
+
+
+@pytest.mark.parametrize("line", ['I said "stay" for a reason.', 'Why did you say "Go away!" to me?',
+                                  "‘The dogs’ owner shouted.’"])
+def test_r1_spoken_dialogue_with_inner_quote_is_not_hard(line):
+    assert PR.code_checks([_beat(line)], _bible()) == []
+
+
+@pytest.mark.parametrize("line", ['He smiled. "Stay here"', 'He nodded. "Go"', '"Go." He turns away.'])
+def test_r1_narration_sentence_around_quote_is_hard(line):
+    found = PR.code_checks([_beat(line)], _bible())
+    assert [(f["class"], f["severity"]) for f in found] == [("DIALOGUE_NARRATION_LEAK", "HARD")]
+
+
+def test_r1_low_float_window_kept(media_stub, monkeypatch):
+    _stray(monkeypatch, [(0.0, 0.6), (4.1, 10.0)])
+    cand = QC._speech_free_trim_candidate(
+        [{"start": 0.0, "end": 0.6}, {"start": 4.1, "end": 10.0}], 10.0, 3.5)
+    assert cand is not None and cand["trim_in_s"] == 0.6 and cand["requires_review"] is True
