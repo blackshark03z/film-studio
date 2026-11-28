@@ -80,8 +80,11 @@ every code path below is skipped and the run is byte-identical to today.
 ### 5. One QC pass, faster assemble
 - `qc_full_audit: false` per round (runner writes `SKIPPED_PLAN`); the autopilot `final_audit` is the one full QC.
 - Assemble under the flag (bible read in `MasterAssembler.assemble_project`): per-shot norm workers
-  `min(cpu//2, jobs)` instead of `min(4, cpu//2, jobs)`. Default path unchanged. Target < 1 wall min / film min is
-  NOT verified here (no real assemble run in this WP).
+  `min(cpu//2, jobs)` instead of `min(4, cpu//2, jobs)`. Default path unchanged.
+- Measured 2026-11-28 (copy of projects/farmer25_s2, 269 s film, 12 CPU, `assemble`, no Muse send): flag OFF
+  1177.7 s (4.38 wall min / film min; the OFF run overlapped a pytest run), flag ON 1018.4 s (3.79). Both masters
+  rc 0, same size. Target < 1 wall min / film min is NOT met: worker count is not the bottleneck; the assemble needs
+  its own WP (profile norm / concat / mix stages, reuse normalised clips across runs).
 
 ### 6. Wall breakdown per run
 - At the end of each `run()` (any stop) the autopilot writes `<run_dir>/wall_breakdown.json` (flag ON only):
