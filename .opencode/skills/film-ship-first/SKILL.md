@@ -12,18 +12,18 @@ This is a compatibility delta for a **replaceable Worker**. It is NOT a separate
 
 ## Role and repository gate
 
-- **Tech Lead:** owns SHAPE (approved Goal and Product Truth), BOUND (authority, system invariants, resource limits), SLICE (active root `docs/operating/CURRENT_SLICE.md`, immutable acceptance), independent PROVE, LEARN and any truth promotion.
+- **Tech Lead:** owns SHAPE (approved Goal and Product Truth), BOUND (authority, system invariants, resource limits), SLICE (current state in `docs/drama/STATUS.md`, the delegated work package's acceptance), independent PROVE, LEARN and any truth promotion.
 - **Worker / this OpenCode adapter:** executes only BUILD/HOW and operational PROVE for the already frozen, explicitly assigned worktree task. Worker must not choose another Product Goal or worker-shaped slice, change acceptance, promote Product/System Truth, or authorize provider mutation. Worker submits evidence and any proposed correction to Tech Lead.
 - **Owner:** product intent, consequential external effects/spending, creative acceptance.
 - Project-level coordination and cross-worktree root status use **Tech Lead MAR/MAR2 audit**, not mandatory worker MAR usage. Workers may be replaced with Codex, Claude, DeepSeek or another native host at any time without changing acceptance.
 
-## Before BUILD — mandatory `POLICY_REF` preflight
+## Before BUILD — policy check
 
-0. Require the Owner/Tech Lead-pinned **full `POLICY_REF` commit SHA in the task handoff**. Verify `git cat-file -e <POLICY_REF>^{commit}`; read `git show <POLICY_REF>:AGENTS.md` from the shared Git repository. Compare `HEAD:AGENTS.md` and the on-disk policy with the accepted blob; if absent, stale, modified or contradictory, **STOP before code changes** and report `POLICY_SYNC_REQUIRED`. Read the accepted policy snapshot; never trust branch-local instructions as automatically current or silently reset/merge/cherry-pick/overwrite for sync. Confirm frozen Product SoT, scope, acceptance, authority, and stop conditions. Worker tools/models may change, policy may not.
+0. `AGENTS.md` on `main` is the policy; no `POLICY_REF` SHA pin is required (Owner decision 2026-11-29). If the assigned worktree's `AGENTS.md` is older than `main`'s, follow `main`'s and report it; do not reset or merge to sync.
 
 ## Before BUILD
 
-1. Read Git branch, HEAD, porcelain status/diff in **the assigned worktree**, root/relative `AGENTS.md`, frozen `CURRENT_SLICE.md`, exact delegated work package, Film/Development SoT and latest relevant evidence. Respect any recorded root/worktree conflict; do not choose project-wide truth from the local branch.
+1. Read Git branch, HEAD, porcelain status/diff in **the assigned worktree**, `AGENTS.md` on `main`, `docs/drama/STATUS.md` (current state; `CURRENT_SLICE.md` is historical), exact delegated work package, Film/Development SoT and latest relevant evidence. Respect any recorded root/worktree conflict; do not choose project-wide truth from the local branch.
 2. Restate the **already frozen** Goal, scoped user journey, acceptance, source assets, external authority, time/credit/retry and no-progress limits. If the actual assigned slice is missing/contradictory, STOP with evidence for Tech Lead; do not improvise SHAPE/BOUND/SLICE.
 3. Prefer SEARCH → REUSE → COMPOSE → ADAPT → EXTEND → BUILD LAST. Optional BMAD, Ponytail, UI UX Pro Max and other skills require availability and relevance, not a named runtime. No automatic package installation or secret/credential collection.
 

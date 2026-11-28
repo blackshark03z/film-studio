@@ -14,12 +14,12 @@
         10,
         10
       ],
-      "source": "docs/drama/STATUS.md:506 (Owner-confirmed: Muse renders every shot natively at 10 s; always request 10 s, trim ourselves); src/muse_studio/core/batch_packager.py:184 ShotItem.duration_s = 10.0",
+      "source": "docs/drama/STATUS_ARCHIVE_2026-11.md:786-788 (Owner-confirmed: Muse renders every shot natively at 10 s; always request 10 s, trim ourselves); src/muse_studio/core/batch_packager.py:184 ShotItem.duration_s = 10.0",
       "status": "code"
     },
     "native_resolution": {
       "value": "1280x720@24fps",
-      "source": "docs/drama/STATUS.md:506",
+      "source": "docs/drama/STATUS_ARCHIVE_2026-11.md:786-788",
       "status": "owner"
     },
     "max_still_refs": {
@@ -39,7 +39,7 @@
     },
     "supports_last_frame": {
       "value": false,
-      "source": "src/muse_studio/core/batch_packager.py:313 request.json last_frame is always None; docs/drama/STATUS.md:508 (--last-frame-image is not in our schema)",
+      "source": "src/muse_studio/core/batch_packager.py:313 request.json last_frame is always None; docs/drama/STATUS_ARCHIVE_2026-11.md:790 (--last-frame-image is not in our schema)",
       "status": "code"
     },
     "native_dialogue_audio": {
@@ -59,12 +59,12 @@
     },
     "ref_keeps_face": {
       "value": false,
-      "source": "docs/production/FILM_PROCESS_MAP.md:257 (reference portrait keeps type, not face); docs/drama/STATUS_ARCHIVE_2026-11.md:94-95",
+      "source": "docs/production/FILM_PROCESS_MAP.md:257 (reference portrait keeps type, not face); docs/drama/STATUS_ARCHIVE_2026-11.md:3224-3225",
       "status": "doc"
     },
     "chain_keeps_face": {
       "value": true,
-      "source": "docs/drama/STATUS_ARCHIVE_2026-11.md:95 (Muse holds its own face across a chain)",
+      "source": "docs/drama/STATUS_ARCHIVE_2026-11.md:3225 (Muse holds its own face across a chain)",
       "status": "doc"
     },
     "video_batch_size": {
@@ -79,7 +79,7 @@
     },
     "daily_video_quota": {
       "value": null,
-      "source": "docs/drama/STATUS.md:1167 (Owner 2026-11-24: the cap is Muse's own quota-out; the old 200/day broker cap is not a Muse limit); src/film_pipeline/agentic/broker.py:102 DEFAULT_DAILY_VIDEO_CAP = {}",
+      "source": "docs/drama/STATUS_ARCHIVE_2026-11.md:1447 (Owner 2026-11-24: the cap is Muse's own quota-out; the old 200/day broker cap is not a Muse limit); src/film_pipeline/agentic/broker.py:102 DEFAULT_DAILY_VIDEO_CAP = {}",
       "status": "owner"
     },
     "prompt_dialect": {

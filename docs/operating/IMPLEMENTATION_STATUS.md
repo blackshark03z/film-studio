@@ -1,3 +1,5 @@
+> HISTORICAL (last updated 2026-11-10). Current state: [docs/drama/STATUS.md](../drama/STATUS.md).
+
 # Implementation Status — 2026-11-10
 
 Evidence-backed status of the active line only; one entry per landed increment, newest first.

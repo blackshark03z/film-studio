@@ -1,3 +1,5 @@
+> HISTORICAL (last updated 2026-11-10). Current state: [docs/drama/STATUS.md](../drama/STATUS.md).
+
 # CURRENT SLICE — film06 Owner-accepted local delivery complete — 2026-11-10
 
 - Active: Claude's film06 **Six A.M.**, `AFP-stable` / `feature/drama-preprod-p0`; separate Irene remains rejected.

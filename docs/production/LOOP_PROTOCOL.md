@@ -1,3 +1,6 @@
+> ARCHIVED (2026-11-29): written for the old `D:/AI FILM MAKER/AFP-stable` checkout and branch
+> `feature/drama-preprod-p0`, which no longer exist. Do not run it as is; see [AGENTS.md](../../AGENTS.md).
+
 # Loop protocol — Sonnet executor
 
 You are the executor of [E2E_PRODUCTION_PLAN.md](E2E_PRODUCTION_PLAN.md). Each loop iteration completes **one**

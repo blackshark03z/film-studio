@@ -1,3 +1,6 @@
+> 2026-11-29: the `POLICY_REF` SHA pin was dropped (Owner decision); `AGENTS.md` on `main` is the policy. Sections
+> below that name a POLICY_REF or a current Worker routing are historical. Current state: [docs/drama/STATUS.md](../drama/STATUS.md).
+
 # Project Operating Profile — AI Film Pipeline
 
 ## 2026-10-25 — Decision and operating precedence checkpoint

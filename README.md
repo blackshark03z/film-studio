@@ -32,13 +32,8 @@ Stable Diffusion / ComfyUI is not a V1 dependency.
 
 ## Before changing code
 
-Read, in order:
-
-1. `docs/sot/development/AI_NATIVE_DEV_MODEL_SOT_v1_FROZEN.md`
-2. `docs/sot/film/00_SOT_INDEX.md`
-3. `docs/operating/PROJECT_OPERATING_PROFILE.md`
-4. `docs/operating/CURRENT_SLICE.md`
-5. `docs/operating/IMPLEMENTATION_STATUS.md`
+Read `AGENTS.md` (agent policy and reading order) and `docs/drama/STATUS.md` (current state). Read the frozen SoTs
+above for the area you change. `docs/operating/CURRENT_SLICE.md` and `IMPLEMENTATION_STATUS.md` are historical.
 
 Do not reinterpret frozen SoT silently.
 If implementation evidence challenges a frozen truth, route it through LEARN and create an explicit truth delta.

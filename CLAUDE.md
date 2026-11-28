@@ -3,10 +3,14 @@
 Project rules for agents: `AGENTS.md`. Owner policy: `docs/production/OWNER_POLICY.md`. Handoff: `docs/drama/STATUS.md`.
 
 ## Sessions
-- One session = one milestone (one film, one WP, one fix). At a milestone, update the handoff file
-  (`docs/drama/STATUS.md`: goal, decisions + why, files changed, open defects, test commands, next step), then tell
-  the Owner it is a good point to start a fresh session.
-- After the 2nd auto-compact in a session, write the handoff and recommend a fresh session.
+- One session = one milestone (one film, one WP, one fix). At a milestone, write the handoff, then tell the Owner
+  it is a good point to start a fresh session.
+  - Coordinator: update `docs/drama/STATUS.md` by OVERWRITING its sections (goal, blocker, Owner items, in flight,
+    open flags, test commands, next step); keep it one page. Move entries that are no longer current to
+    `docs/drama/STATUS_ARCHIVE_2026-11.md`; never append a dated log to STATUS.md.
+  - Worker (WP/fix/film-exec session): do not edit STATUS.md. Put the handoff (decisions + why, files changed, open
+    defects, test commands, next step) in the WP's own doc or report, and send it to the coordinator.
+- After the 2nd auto-compact in a session, write the handoff (as above) and recommend a fresh session.
 - Do not split mid-debug or with half-applied edits; finish or `/compact` with a focus instead.
 
 ## Images (frames, takes, screenshots)
