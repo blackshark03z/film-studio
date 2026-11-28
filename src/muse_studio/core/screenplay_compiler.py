@@ -1210,6 +1210,12 @@ class ScreenplayCompiler:
                 from . import preprod_carry as _carry
             except ImportError:  # pragma: no cover - legacy flat import path
                 from core import preprod_carry as _carry
+        sdh_on = (bible.get("world_rules") or {}).get("sdh_v1") is True   # default OFF
+        if sdh_on:
+            try:
+                from . import sdh_subtitles as _sdh
+            except ImportError:  # pragma: no cover - legacy flat import path
+                from core import sdh_subtitles as _sdh
         # location_graph_v1 (default OFF): time_of_day per shot, the matching time-variant plate
 
         for idx, b in enumerate(beats, start=1):
@@ -2067,6 +2073,9 @@ class ScreenplayCompiler:
                     shots[-1]["characters_present"] = list(blk["in_frame"])
             if carry_on:  # WP-MF item 2 (model_first_preprod_v1): must_show roles, exits, prop holder, listener anchor
                 shots[-1].update(_carry.shot_fields(bible, b, str(beat_id or ""), shot_id, cs))
+            if sdh_on:  # sdh_v1: carry beat phone route without requiring model_first_preprod_v1
+                for _pk, _pv in _sdh.beat_phone_fields(b).items():
+                    shots[-1].setdefault(_pk, _pv)
 
             prev_chapter = chapter_id
             prev_location = loc_id

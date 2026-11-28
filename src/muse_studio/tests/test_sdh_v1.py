@@ -12,6 +12,7 @@ import pytest
 from muse_studio.core import sdh_subtitles
 from muse_studio.core.delivery_packager import DeliveryPackager
 from muse_studio.core.master_assembler import MasterAssembler
+from muse_studio.core.screenplay_compiler import ScreenplayCompiler
 
 FFMPEG = shutil.which("ffmpeg")
 _TS_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2}),(\d{3}) --> (\d{2}):(\d{2}):(\d{2}),(\d{3})$")
@@ -315,3 +316,315 @@ def test_assemble_project_sdh_flag_off_vs_on_normal_srt_byte_identical(tmp_path:
     for _, _, _, lines in sdh_cues:
         assert 1 <= len(lines) <= 2
         assert all(len(ln) <= 42 for ln in lines)
+
+
+def test_r1_medium_1_bgm_file_continuous_ignores_silence_score_segments():
+    shots = [
+        {"shot_id": "SH01", "speaker": None, "text": "", "timeline_start_s": 0.0, "seg_dur_s": 3.0},
+        {"shot_id": "SH02", "speaker": None, "text": "", "timeline_start_s": 3.0, "seg_dur_s": 3.0},
+        {"shot_id": "SH03", "speaker": None, "text": "", "timeline_start_s": 6.0, "seg_dur_s": 3.0},
+    ]
+    score_segments = [
+        (0.0, 3.0, "tension"),
+        (3.0, 3.0, "silence"),
+        (6.0, 3.0, "tension"),
+    ]
+    blocks = DeliveryPackager.build_sdh_entries(
+        shots,
+        score_segments=score_segments,
+        music_mode="bgm_file",
+        total_duration_s=9.0,
+        detect_shot_foley=False,
+    )
+    cues = _parse_srt("\n".join(blocks))
+    music_cues = [(st, en, " ".join(lines)) for _, st, en, lines in cues if "♪" in " ".join(lines)]
+    assert len(music_cues) == 1
+    assert music_cues[0][2] == "♪ [music starts]"
+    assert 0.0 <= music_cues[0][0] < 1.0
+    assert all("stops" not in body for _, _, body in music_cues)
+
+
+def test_r1_medium_2_on_phone_label_works_with_only_sdh_v1_on_in_compiler():
+    import json
+
+    def _bible(world_rules):
+        return {
+            "project_title": "Phone Route Test",
+            "world_rules": world_rules,
+            "characters": [
+                {"id": "A", "name": "Anna", "look_verbatim": "adult woman in grey coat", "anchor_image": "a.png"},
+                {"id": "B", "name": "Bo", "look_verbatim": "adult man in flannel shirt", "anchor_image": "b.png"},
+            ],
+            "locations": [
+                {"id": "L1", "name": "Kitchen", "look_verbatim": "quiet farmhouse kitchen"},
+            ],
+        }
+
+    beats = [
+        # 1. Off-screen phone caller (`on_camera_listener="B"`, `addressee="PHONE:B"`) -> `[ANNA, ON PHONE]`
+        {
+            "beat_id": "B1",
+            "chapter_id": "CH01",
+            "location": "L1",
+            "characters_present": ["A", "B"],
+            "speaker": "Anna",
+            "dialogue": "Hello?",
+            "on_camera_listener": "B",
+            "addressee": "PHONE:B",
+        },
+        # 2. On-screen speaker holding phone (`addressee="PHONE:A"`, no off-screen listener cut) -> no speaker label
+        {
+            "beat_id": "B2",
+            "chapter_id": "CH01",
+            "location": "L1",
+            "characters_present": ["B"],
+            "framing": "Medium Shot",
+            "speaker": "Bo",
+            "dialogue": "I hear you.",
+            "addressee": "PHONE:A",
+        },
+        # 3. Off-screen speaker via string contract phone mode -> `[ANNA, ON PHONE]`
+        {
+            "beat_id": "B3",
+            "chapter_id": "CH01",
+            "location": "L1",
+            "characters_present": ["A", "B"],
+            "framing": "Medium Shot",
+            "speaker": "Anna",
+            "dialogue": "Check the back latch.",
+            "on_camera_listener": "B",
+            "contract": "Anna -> Bo; on the phone; listener VISIBLE",
+        },
+        # 4. Off-screen speaker in the room (not on phone) -> `[ANNA]`
+        {
+            "beat_id": "B4",
+            "chapter_id": "CH01",
+            "location": "L1",
+            "characters_present": ["A", "B"],
+            "framing": "Medium Shot",
+            "speaker": "Anna",
+            "dialogue": "I am at the door.",
+            "on_camera_listener": "B",
+            "addressee": "B",
+        },
+    ]
+
+    # With sdh_v1 OFF, compiled manifest stays 100% byte-identical to an empty world_rules compile.
+    man_base = ScreenplayCompiler.compile_shots(_bible({}), beats)
+    man_off = ScreenplayCompiler.compile_shots(_bible({"sdh_v1": False}), beats)
+    assert json.dumps(man_off, sort_keys=True) == json.dumps(man_base, sort_keys=True)
+
+    # With ONLY sdh_v1 ON (model_first_preprod_v1, addressee_v1, ambience_lint_v1 all OFF):
+    man_on = ScreenplayCompiler.compile_shots(_bible({"sdh_v1": True}), beats)
+    timed_shots = []
+    for idx, sh in enumerate(man_on["shots"]):
+        timed_shots.append({**sh, "timeline_start_s": idx * 3.0, "seg_dur_s": 2.5})
+
+    char_map = {c["id"]: c for c in _bible({"sdh_v1": True})["characters"]}
+    blocks = DeliveryPackager.build_sdh_entries(timed_shots, char_map=char_map, detect_shot_foley=False)
+    cues = _parse_srt("\n".join(blocks))
+    bodies = [" ".join(lines) for _, _, _, lines in cues]
+    assert bodies == [
+        "[ANNA, ON PHONE] Hello?",
+        "I hear you.",
+        "[ANNA, ON PHONE] Check the back latch.",
+        "[ANNA] I am at the door.",
+    ]
+
+    # Normal .srt builder output stays byte-identical on compiled shots with sdh_v1 ON vs OFF.
+    srt_off, i18n_off = DeliveryPackager.build_srt_entries(
+        [{**sh, "timeline_start_s": i * 3.0, "seg_dur_s": 2.5} for i, sh in enumerate(man_off["shots"])]
+    )
+    srt_on, i18n_on = DeliveryPackager.build_srt_entries(timed_shots)
+    assert srt_on == srt_off
+    assert i18n_on == i18n_off
+
+
+def test_r1_medium_3_negated_sounds_produce_no_cue():
+    assert sdh_subtitles.extract_story_ambience_label("Quiet room tone; no sound of rain or thunder.") == ""
+    assert sdh_subtitles.extract_story_ambience_label("Without any sound of rain, wind, or distant thunder.") == ""
+    assert sdh_subtitles.extract_story_ambience_label("Neither rain nor sirens outside.") == ""
+    assert sdh_subtitles.extract_story_ambience_label("The rain has stopped; quiet porch.") == ""
+    # Mixed positive + negated clauses keep only the positive sound cue.
+    assert sdh_subtitles.extract_story_ambience_label("Steady rain on tin roof; no sound of thunder.") == "[rain]"
+    assert sdh_subtitles.extract_story_ambience_label("No sound of rain or thunder, just a ticking clock.") == "[clock ticking]"
+
+    shots = [
+        {
+            "shot_id": "SH01",
+            "speaker": None,
+            "text": "",
+            "action_summary": "Bo stands motionless with no footsteps or door slams.",
+            "ambient_sound": "Quiet room tone; no sound of rain or thunder.",
+            "timeline_start_s": 0.0,
+            "seg_dur_s": 3.0,
+        }
+    ]
+    blocks = DeliveryPackager.build_sdh_entries(
+        shots,
+        ambience_segments=[(0.0, 3.0, "L1")],
+        location_ambience={"L1": "Quiet room tone; no sound of rain or thunder."},
+        music_mode="none",
+        total_duration_s=3.0,
+    )
+    assert blocks == []
+
+
+def test_codex_r1_medium_1_on_phone_kept_when_ambience_lint_on_and_blocking_off():
+    bible = {
+        "project_title": "Ambience Lint + Phone",
+        "world_rules": {
+            "sdh_v1": True,
+            "model_first_preprod_v1": True,
+            "ambience_lint_v1": True,
+        },
+        "characters": [
+            {"id": "A", "name": "Anna", "look_verbatim": "adult woman in grey coat", "anchor_image": "a.png"},
+            {"id": "B", "name": "Bo", "look_verbatim": "adult man in flannel shirt", "anchor_image": "b.png"},
+        ],
+        "locations": [
+            {"id": "L1", "name": "Kitchen", "look_verbatim": "quiet farmhouse kitchen"},
+        ],
+    }
+    beats = [
+        {
+            "beat_id": "B1",
+            "chapter_id": "CH01",
+            "location": "L1",
+            "characters_present": ["A", "B"],
+            "speaker": "Anna",
+            "dialogue": "Hello?",
+            "on_camera_listener": "B",
+            "addressee": "PHONE:B",
+        }
+    ]
+    man = ScreenplayCompiler.compile_shots(bible, beats)
+    char_map = {c["id"]: c for c in bible["characters"]}
+    assert sdh_subtitles.resolve_speaker_label(man["shots"][0], char_map=char_map) == "[ANNA, ON PHONE]"
+
+
+def test_codex_r1_medium_2_before_clause_preserves_positive_door_slam_foley():
+    shots = [
+        {
+            "shot_id": "SH01",
+            "speaker": None,
+            "text": "",
+            "action_summary": "Anna walks to the door before slamming it.",
+            "timeline_start_s": 0.0,
+            "seg_dur_s": 4.5,
+        }
+    ]
+    blocks = DeliveryPackager.build_sdh_entries(
+        shots,
+        sound_cues=[(1.717, "footsteps"), (3.233, "door_latch")],
+        music_mode="none",
+        total_duration_s=4.5,
+    )
+    cues = _parse_srt("\n".join(blocks))
+    bodies = [" ".join(lines) for _, _, _, lines in cues]
+    assert "[footsteps]" in bodies
+    assert "[door slams]" in bodies
+
+
+def test_codex_r1_medium_3_comma_list_negation_does_not_swallow_later_positive_clause():
+    amb = "No human voices, steady rain patters on the roof, and a distant siren or alarm blares."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[rain]"
+
+
+def test_codex_r2_medium_1_short_positive_clause_before_non_oxford_or_is_kept():
+    amb = "No human voices, rain falls, thunder or sirens sound."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[rain and thunder]"
+
+
+def test_codex_r2_medium_2_stopped_walking_does_not_suppress_earlier_door_slam():
+    from muse_studio.core.cinema_audio_engine import CinemaAudioEngine
+
+    act = "The door slams before Anna has stopped walking."
+    events = CinemaAudioEngine.detect_foley_events(act, start_s=0.0, duration_s=4.5)
+    shots = [
+        {
+            "shot_id": "SH01",
+            "speaker": None,
+            "text": "",
+            "action_summary": act,
+            "timeline_start_s": 0.0,
+            "seg_dur_s": 4.5,
+        }
+    ]
+    blocks = DeliveryPackager.build_sdh_entries(
+        shots,
+        sound_cues=events,
+        music_mode="none",
+        total_duration_s=4.5,
+    )
+    cues = _parse_srt("\n".join(blocks))
+    bodies = [" ".join(lines) for _, _, _, lines in cues]
+    assert "[door slams]" in bodies
+
+
+def test_codex_r2_medium_3_spoken_dialogue_mentioning_phone_does_not_trigger_on_phone_label():
+    bible = {
+        "project_title": "Dialogue Mention Phone",
+        "world_rules": {"sdh_v1": True},
+        "characters": [
+            {"id": "A", "name": "Anna", "look_verbatim": "adult woman in grey coat", "anchor_image": "a.png"},
+            {"id": "B", "name": "Bo", "look_verbatim": "adult man in flannel shirt", "anchor_image": "b.png"},
+        ],
+        "locations": [
+            {"id": "L1", "name": "Kitchen", "look_verbatim": "quiet farmhouse kitchen"},
+        ],
+    }
+    beats = [
+        {
+            "beat_id": "B1",
+            "chapter_id": "CH01",
+            "location": "L1",
+            "characters_present": ["A", "B"],
+            "speaker": "Anna",
+            "dialogue": "She speaks to Bo on the phone.",
+            "on_camera_listener": "B",
+            "addressee": "B",
+        }
+    ]
+    man = ScreenplayCompiler.compile_shots(bible, beats)
+    char_map = {c["id"]: c for c in bible["characters"]}
+    assert sdh_subtitles.resolve_speaker_label(man["shots"][0], char_map=char_map) == "[ANNA]"
+
+
+def test_codex_r3_medium_1_and_conjunction_before_positive_finite_clause_keeps_rain():
+    amb = "No human voices are heard and rain patters on the roof."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[rain]"
+    assert sdh_subtitles.extract_story_ambience_label("Free of sirens and heavy traffic.") == ""
+
+
+def test_codex_r3_medium_2_transitive_siren_stopped_person_keeps_siren_cue():
+    amb = "The siren stopped Anna in her tracks."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[siren wailing]"
+
+
+
+
+def test_codex_r4_medium_1_colon_and_past_tense_and_clause_end_negation_scope():
+    amb = "No voices: rain patters on the roof."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[rain]"
+    assert sdh_subtitles.extract_story_ambience_label("No voices: rain pattered on the roof.") == "[rain]"
+    amb = "No human voices were heard and rain pattered on the roof."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[rain]"
+    act = "no music and the door creaked open"
+    assert sdh_subtitles.format_foley_label("door_latch", act) == "[door creaks]"
+    # A colon that introduces a negated list keeps the whole list negated.
+    assert sdh_subtitles.extract_story_ambience_label("No sounds: rain.") == ""
+    assert sdh_subtitles.extract_story_ambience_label("No sounds of rain and wind.") == ""
+
+
+def test_codex_r4_medium_2_stopped_nearby_noun_is_transitive_not_a_stopped_sound():
+    # Transitive: the siren is still sounding, so its cue is kept.
+    assert sdh_subtitles.extract_story_ambience_label("The siren stopped nearby traffic.") == "[siren wailing]"
+    # Intransitive ``nearby`` still marks a stopped sound (no cue).
+    assert sdh_subtitles.extract_story_ambience_label("The siren stopped nearby.") == ""
+    assert sdh_subtitles.extract_story_ambience_label("The rain stopped nearby; quiet porch.") == ""
+    # Nothing is swallowed or invented around a transitive ``stopped nearby <noun>``.
+    amb = "a truck stopped nearby engine idling"
+    assert sdh_subtitles._strip_negated_sound_text(amb) == amb
+    assert sdh_subtitles.extract_story_ambience_label(amb) == ""
+    assert sdh_subtitles.extract_story_ambience_label(amb + ", rain falls") == "[rain]"
