@@ -333,7 +333,23 @@ class MasterAssembler:
     # ------------------------------------------------------------------ assemble_fast_v1 (speed WP S1)
     # Bump when anything that decides a cached normalised clip changes outside its command line
     # (exposure rule, probe window, relift maths, sidecar layout).
-    FAST_NORM_CACHE_VERSION = "assemble_fast_v1.1"
+    FAST_NORM_CACHE_VERSION = "assemble_fast_v1.3"
+    # Normalise x264 settings with the flag ON. Measured on real normalise graphs against a lossless encode of the
+    # same graph: "faster" at CRF 17 gives SSIM/PSNR equal to or above "medium" at CRF 18 (0.98442 vs 0.98415,
+    # 0.97139 vs 0.97134) in ~0.55x the encode time, ~6 % larger. OFF keeps medium/18.
+    FAST_NORM_X264 = ("-preset", "faster", "-crf", "17")
+    _NORM_X264_OFF = ("-preset", "medium", "-crf", "18")
+
+    @classmethod
+    def _fast_encode_settings(cls, cmd: List[str]) -> List[str]:
+        """``cmd`` with the OFF normalise x264 preset/CRF swapped for ``FAST_NORM_X264`` (unchanged if absent)."""
+        out = [str(a) for a in cmd]
+        n = len(cls._NORM_X264_OFF)
+        for i in range(len(out) - n + 1):
+            if tuple(out[i:i + n]) == cls._NORM_X264_OFF:
+                out[i:i + n] = list(cls.FAST_NORM_X264)
+                break
+        return out
 
     @staticmethod
     def _file_sha256(path: Path) -> str:
@@ -409,6 +425,104 @@ class MasterAssembler:
         tmp = sidecar.with_name(sidecar.name + ".tmp")
         tmp.write_text(json.dumps(full, indent=1, default=str), encoding="utf-8")
         os.replace(tmp, sidecar)
+
+    @classmethod
+    def _fast_colour_stats(
+        cls, clips: List[Path], norm_dir: Path, workers: int
+    ) -> List[Tuple[float, float, float, float]]:
+        """``_measure_clip_color_stats`` per clip, cached by clip sha256 in one JSON file in the build dir. The file is
+        rewritten with the current cut's clips only, so it never grows past one small entry per shot."""
+        cache_path = norm_dir / "colour_stats.fastcache.json"
+        stamp = {"v": cls.FAST_NORM_CACHE_VERSION, "cv2": getattr(cv2, "__version__", None) if cv2 is not None else None,
+                 "ffmpeg": cls._ffmpeg_version_line()}
+        try:
+            old = json.loads(cache_path.read_text(encoding="utf-8"))
+            entries = old.get("entries") if isinstance(old, dict) and old.get("stamp") == stamp else None
+        except (OSError, ValueError):
+            entries = None
+        entries = entries if isinstance(entries, dict) else {}
+
+        def one(clip: Path) -> Tuple[str, Tuple[float, float, float, float]]:
+            sha = cls._file_sha256(clip)
+            hit = entries.get(sha)
+            if isinstance(hit, list) and len(hit) == 4 and all(isinstance(v, (int, float)) for v in hit):
+                return sha, (float(hit[0]), float(hit[1]), float(hit[2]), float(hit[3]))
+            return sha, cls._measure_clip_color_stats(clip)
+
+        if workers > 1 and len(clips) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                pairs = list(pool.map(one, clips))
+        else:
+            pairs = [one(c) for c in clips]
+        tmp = cache_path.with_name(cache_path.name + ".tmp")
+        unmeasured = (110.0, 110.0, 110.0, 110.0)   # _measure_clip_color_stats' could-not-read fallback: not cached
+        keep = {k: list(v) for k, v in pairs if tuple(v) != unmeasured}
+        tmp.write_text(json.dumps({"stamp": stamp, "entries": keep}), encoding="utf-8")
+        os.replace(tmp, cache_path)
+        return [v for _, v in pairs]
+
+    @staticmethod
+    def _fast_phase_a_finish(
+        norm_jobs: List[Dict[str, Any]],
+        a_cmds: List[Tuple[List[str], bool]],
+        a_laps: List[Tuple[int, str, Path]],
+        a_timbre: List[Tuple[int, str, Optional[str], Path]],
+        voice_profiles_by_char: Dict[str, Any],
+        workers: int,
+    ) -> None:
+        """assemble_fast_v1 end of Phase A: run the queued audio extractions in parallel (a ``check=True`` failure
+        raises once every queued command has finished), take a J/L file only if the command just wrote it (> 200
+        bytes), then the timbre lock in shot order with the matches in parallel. The job dicts get exactly the
+        ``dlg_wav`` / ``cmd_norm`` dialogue input / pre / post the sequential loop would have given them."""
+
+        def run(item: Tuple[List[str], bool]) -> None:
+            subprocess.run(item[0], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=item[1])
+
+        if a_cmds:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(run, it) for it in a_cmds]
+            for fut in futs:
+                fut.result()
+        for j_idx, field, cand in a_laps:
+            if cand.exists() and cand.stat().st_size > 200:
+                norm_jobs[j_idx][field] = cand
+        matches: List[Tuple[int, str, Optional[str], Path]] = []
+        for j_idx, voice_cid, sts_cmd, matched_wav in a_timbre:   # the loop's rule, in shot order
+            if voice_cid not in voice_profiles_by_char:
+                prof = VoiceTimbreMatcher.extract_voice_profile(norm_jobs[j_idx]["dlg_wav"])
+                if prof is not None:
+                    voice_profiles_by_char[voice_cid] = prof
+            else:
+                matches.append((j_idx, voice_cid, sts_cmd, matched_wav))
+
+        def match(item: Tuple[int, str, Optional[str], Path]) -> None:
+            j_idx, voice_cid, sts_cmd, matched_wav = item
+            VoiceTimbreMatcher.apply_voice_timbre_match(
+                norm_jobs[j_idx]["dlg_wav"],
+                voice_profiles_by_char[voice_cid],
+                matched_wav,
+                strength=0.65,
+                voice_converter_cmd=sts_cmd,
+            )
+
+        # an external voice converter is a user command of unknown concurrency safety: those run one at a time
+        par = [m for m in matches if not m[2]]
+        if par:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(match, m) for m in par]
+            for fut in futs:
+                fut.result()
+        for m in matches:
+            if m[2]:
+                match(m)
+        for j_idx, _cid, _sts, matched_wav in matches:
+            job = norm_jobs[j_idx]
+            cmd = job["cmd_norm"]
+            i_dlg = 9   # ["ffmpeg", "-y", "-ss", t, "-t", d, "-i", raw, "-i", dlg, ...]
+            if cmd[i_dlg - 1] != "-i" or cmd[i_dlg] != str(job["dlg_wav"]):
+                raise RuntimeError(f"assemble_fast_v1: unexpected normalise command layout for {job['shot_id']}")
+            cmd[i_dlg] = str(matched_wav)
+            job["dlg_wav"] = matched_wav
 
     @staticmethod
     def _fast_cache_prune(norm_dir: Path, keep: Sequence[Path]) -> Dict[str, Any]:
@@ -503,6 +617,7 @@ class MasterAssembler:
             t0 = time.perf_counter()
             norm_out: Path = job["norm_out"]
             sidecar = norm_out.with_name(norm_out.name + ".fastcache.json")
+            job["cmd_norm"] = cls._fast_encode_settings(job["cmd_norm"])   # before the key: settings are in it
             key = cls._fast_norm_cache_key(job, scene_grade_on, ffv)
             rec = cls._fast_cache_load(sidecar, key, norm_out)
             if rec is not None:
@@ -534,12 +649,15 @@ class MasterAssembler:
                         y = exposure_mod.mean_luma_limited(norm_out)
                 rec = {"cmd": [str(a) for a in job["cmd_norm"]], "vf": job["base_vf"], "y": y, "y_probe": y_probe,
                        "relift": relift, "skipped": skipped, "how": how}
+            if not isinstance(rec.get("dur"), (int, float)) or not isinstance(rec.get("black"), bool):
+                # duration and black-start read only the clip bytes (verified by sha), raw clip, trim and fade-in
+                # (all in the key), so they are stored with the clip and reused on a hit.
+                rec["dur"] = cls._probe_duration(norm_out)
+                rec["black"] = bool(cls._unwanted_black_start(
+                    norm_out, job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
+                ))
                 cls._fast_cache_store(sidecar, key, norm_out, rec)
-            dur = cls._probe_duration(norm_out)
-            black = cls._unwanted_black_start(
-                norm_out, job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
-            )
-            return {**rec, "how": how, "dur": dur, "black": black, "wall_s": round(time.perf_counter() - t0, 2)}
+            return {**rec, "how": how, "wall_s": round(time.perf_counter() - t0, 2)}
 
         if workers > 1 and len(norm_jobs) > 1:
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1439,7 +1557,11 @@ class MasterAssembler:
         color_by_shot: Dict[str, Tuple[float, float, float, float]] = {}
         color_by_scene: Dict[Tuple[str, ...], List[Tuple[float, float, float, float]]] = {}
         color_workers = min(6, max(1, os.cpu_count() or 2), max(1, len(usable_shots)))
-        if color_workers > 1:
+        if fast_on:
+            measured_stats = cls._fast_colour_stats(
+                [Path(clip_paths_by_shot[sh["shot_id"]]) for sh in usable_shots], norm_dir, color_workers
+            )
+        elif color_workers > 1:
             with ThreadPoolExecutor(max_workers=color_workers) as pool:
                 measured_stats = list(
                     pool.map(
@@ -1526,10 +1648,27 @@ class MasterAssembler:
 
         # Phase A: Chuẩn bị tuần tự Audio/Tag/Timbre/J-L Cut (bảo toàn thứ tự nhân vật & hồ sơ giọng)
         norm_jobs: List[Dict[str, Any]] = []
+        # assemble_fast_v1: the raw-clip probes run up front in parallel, and the per-shot audio extractions (dialogue
+        # cleanup, J/L pre/post) are queued and run in parallel after the loop; the timbre lock then replays the
+        # loop's rule in shot order (first successful profile per character), and only the matches run in parallel.
+        raw_probe: Dict[str, Tuple[float, bool]] = {}
+        a_cmds: List[Tuple[List[str], bool]] = []
+        a_laps: List[Tuple[int, str, Path]] = []
+        a_timbre: List[Tuple[int, str, Optional[str], Path]] = []
+        a_workers = max(1, min(os.cpu_count() or 4, 8, len(usable_shots)))
+        if fast_on:
+            uniq_raw = list(dict.fromkeys(str(clip_paths_by_shot[sh["shot_id"]]) for sh in usable_shots))
+            with ThreadPoolExecutor(max_workers=a_workers) as pool:
+                raw_probe = dict(zip(uniq_raw, pool.map(
+                    lambda rp: (cls._probe_duration(Path(rp)), cls._probe_has_audio(Path(rp))), uniq_raw
+                )))
         for shot_idx, s in enumerate(usable_shots):
             sid = s["shot_id"]
             raw_clip = Path(clip_paths_by_shot[sid])
-            raw_dur = max(0.5, cls._probe_duration(raw_clip))
+            if fast_on:
+                raw_dur = max(0.5, raw_probe[str(raw_clip)][0])
+            else:
+                raw_dur = max(0.5, cls._probe_duration(raw_clip))
             qc_entry = (qc_reports or {}).get(sid, {})
             qc_m = qc_entry.get("metrics", {})
             tw = qc_m.get("trim_window", {})
@@ -1635,7 +1774,7 @@ class MasterAssembler:
             dlg_wav = audio_dir / f"dlg_{sid}.wav"
             pre_lap_wav: Optional[Path] = None
             post_lap_wav: Optional[Path] = None
-            has_raw_audio = cls._probe_has_audio(raw_clip)
+            has_raw_audio = raw_probe[str(raw_clip)][1] if fast_on else cls._probe_has_audio(raw_clip)
             lane_vo = tq_on and vo_file is not None
             if lane_vo:
                 # trim_by_quality_v1: the picture keeps its passing window; the VO runs on the narration lane (it may
@@ -1664,54 +1803,58 @@ class MasterAssembler:
                 )
             elif has_raw_audio and not lane_vo:
                 af_dlg = CinemaAudioEngine.build_dialogue_cleanup_af(clip_dur=clip_dur)
-                subprocess.run(
-                    [
-                        "ffmpeg", "-y",
-                        "-ss", f"{trim_in:.3f}", "-t", f"{clip_dur:.3f}", "-i", str(raw_clip),
-                        "-vn", "-af", af_dlg, "-ar", "48000", "-ac", "2", str(dlg_wav),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=True,
-                )
+                dlg_cmd = [
+                    "ffmpeg", "-y",
+                    "-ss", f"{trim_in:.3f}", "-t", f"{clip_dur:.3f}", "-i", str(raw_clip),
+                    "-vn", "-af", af_dlg, "-ar", "48000", "-ac", "2", str(dlg_wav),
+                ]
+                if fast_on:
+                    a_cmds.append((dlg_cmd, True))
+                else:
+                    subprocess.run(dlg_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
                 if enable_j_l_cuts:
                     if trim_in >= 0.12:
                         pre_st = max(0.0, trim_in - (jl_speech_mod.MAX_LEAD_S if jl_speech_on else 0.26))
                         pre_d = trim_in - pre_st
                         cand_pre = audio_dir / f"pre_{sid}.wav"
-                        subprocess.run(
-                            [
-                                "ffmpeg", "-y", "-ss", f"{pre_st:.3f}", "-t", f"{pre_d:.3f}", "-i", str(raw_clip),
-                                "-vn", "-af", "aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=80,afftdn=nf=-24",
-                                "-ar", "48000", "-ac", "2", str(cand_pre),
-                            ],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            check=False,
-                        )
-                        if cand_pre.exists() and cand_pre.stat().st_size > 200:
-                            pre_lap_wav = cand_pre
+                        pre_cmd = [
+                            "ffmpeg", "-y", "-ss", f"{pre_st:.3f}", "-t", f"{pre_d:.3f}", "-i", str(raw_clip),
+                            "-vn", "-af", "aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=80,afftdn=nf=-24",
+                            "-ar", "48000", "-ac", "2", str(cand_pre),
+                        ]
+                        if fast_on:   # checked after the command has run (a stale file from a last run never counts)
+                            a_cmds.append((pre_cmd, False))
+                            a_laps.append((len(norm_jobs), "pre_lap_wav", cand_pre))
+                        else:
+                            subprocess.run(pre_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                            if cand_pre.exists() and cand_pre.stat().st_size > 200:
+                                pre_lap_wav = cand_pre
                     rem_tail = raw_dur - (trim_in + clip_dur)
                     if rem_tail >= 0.12:
                         post_d = min(jl_speech_mod.MAX_LAG_S if jl_speech_on else 0.26, rem_tail)
                         cand_post = audio_dir / f"post_{sid}.wav"
-                        subprocess.run(
-                            [
-                                "ffmpeg", "-y",
-                                "-ss", f"{trim_in + clip_dur:.3f}", "-t", f"{post_d:.3f}", "-i", str(raw_clip),
-                                "-vn", "-af", "aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=80,afftdn=nf=-24",
-                                "-ar", "48000", "-ac", "2", str(cand_post),
-                            ],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            check=False,
-                        )
-                        if cand_post.exists() and cand_post.stat().st_size > 200:
-                            post_lap_wav = cand_post
+                        post_cmd = [
+                            "ffmpeg", "-y",
+                            "-ss", f"{trim_in + clip_dur:.3f}", "-t", f"{post_d:.3f}", "-i", str(raw_clip),
+                            "-vn", "-af", "aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=80,afftdn=nf=-24",
+                            "-ar", "48000", "-ac", "2", str(cand_post),
+                        ]
+                        if fast_on:
+                            a_cmds.append((post_cmd, False))
+                            a_laps.append((len(norm_jobs), "post_lap_wav", cand_post))
+                        else:
+                            subprocess.run(post_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                            if cand_post.exists() and cand_post.stat().st_size > 200:
+                                post_lap_wav = cand_post
 
                 # line_split_v1: a listener shot draws one character and carries another's voice (its own id, "" if unknown)
                 voice_cid = s["voice_character_id"] if "voice_character_id" in s else primary_cid
-                if enable_voice_timbre_lock and voice_cid:
+                if enable_voice_timbre_lock and voice_cid and fast_on:
+                    a_timbre.append((
+                        len(norm_jobs), voice_cid, (char_map.get(voice_cid) or {}).get("voice_converter_cmd"),
+                        audio_dir / f"dlg_matched_{sid}.wav",
+                    ))
+                elif enable_voice_timbre_lock and voice_cid:
                     if voice_cid not in voice_profiles_by_char:
                         prof = VoiceTimbreMatcher.extract_voice_profile(dlg_wav)
                         if prof is not None:
@@ -1838,6 +1981,8 @@ class MasterAssembler:
                 "vc_shot": s,
             })
 
+        if fast_on:
+            cls._fast_phase_a_finish(norm_jobs, a_cmds, a_laps, a_timbre, voice_profiles_by_char, a_workers)
         _stage_marks.append(("phase_a", time.perf_counter()))
         fast_stats: Dict[str, Any] = {}
         if fast_on:
@@ -2325,6 +2470,8 @@ class MasterAssembler:
             if stem_pool is not None:
                 stem_pool.shutdown(wait=True)
         fast_stem_results = [f.result() for f in stem_futs]
+        if fast_on:
+            fast_stats["loudness_attempts"] = _attempt + 1
         ln_meta: Dict[str, Any] = (
             {k: v for k, v in loud.items() if k != "curve"} if loud else {"mode": "none", "gain_db": 0.0}
         )

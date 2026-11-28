@@ -198,9 +198,17 @@ def test_flag_on_cache_hit_then_miss_on_input_change_or_tamper(tmp_path: Path):
     assert _sha(victim) == before[victim.name]
 
     # change one source clip's content (same path): its key changes -> re-encoded, others still hit
+    colour_file = norm_dir / "colour_stats.fastcache.json"
+    colour_before = json.loads(colour_file.read_text(encoding="utf-8"))["entries"]
+    assert len(colour_before) == 3
     fourth = _assemble(tmp_path, out, fast=True, bright="a4a4a4")
     assert fourth["assemble_fast"]["normalise"]["cache_hits"] == 2
     assert fourth["assemble_fast"]["normalise"]["per_clip"]["D1"]["how"] != "hit"
+    # colour stats: keyed by clip content, rewritten with the current cut only (the old D1 entry is gone)
+    colour_after = json.loads(colour_file.read_text(encoding="utf-8"))["entries"]
+    assert len(colour_after) == 3 and len(set(colour_after) & set(colour_before)) == 2
+    d1_sha = _sha(tmp_path / "src" / "bright.mp4")
+    assert colour_after[d1_sha] == list(MasterAssembler._measure_clip_color_stats(tmp_path / "src" / "bright.mp4"))
 
 
 def test_cache_prune_keeps_only_current_cut(tmp_path: Path):
@@ -294,6 +302,76 @@ def test_probe_luma_matches_encoded_mean(tmp_path: Path):
     y_enc = ex.mean_luma_limited(out)
     assert y_probe is not None and y_enc is not None
     assert abs(y_probe - y_enc) <= MasterAssembler.EXPOSURE_TOLERANCE_Y / 2
+
+
+@needs_ffmpeg
+def test_parallel_phase_a_gives_the_sequential_audio_and_commands(tmp_path: Path, monkeypatch):
+    """Phase A ON (parallel extractions + replayed timbre lock) == OFF: same dialogue / J/L / timbre-matched wavs
+    byte for byte and the same normalise command lines. One character speaks in three shots (one profile, two
+    matches); trims leave a head and a tail so pre/post J/L wavs are cut; stale J/L files from a last run exist."""
+    src = tmp_path / "src"
+    src.mkdir()
+    clips = {
+        "A1": _clip(src / "a1.mp4", "909090", secs=4, freq=300),
+        "A2": _clip(src / "a2.mp4", "989898", secs=4, freq=520),
+        "A3": _clip(src / "a3.mp4", "8c8c8c", secs=4, freq=760),
+    }
+    shots = [
+        {"shot_id": sid, "chapter_id": "CH01", "location": "LOC_A", "lighting_mood": "flat overcast morning",
+         "audio_mode": "NATIVE_DIALOGUE", "primary_character_id": "C1"}
+        for sid in clips
+    ]
+    qc = {sid: {"metrics": {"trim_window": {"trim_in_s": 0.5, "trim_out_s": 3.4}}} for sid in clips}
+    calls = []
+    real_run = subprocess.run
+
+    def run(cmd, *a, **k):
+        calls.append([str(x) for x in cmd])
+        return real_run(cmd, *a, **k)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    outs = {}
+    for name, fast in (("off", False), ("on", True)):
+        out_dir = tmp_path / name
+        audio = out_dir / "_build_m" / "audio"
+        audio.mkdir(parents=True)
+        for sid in clips:   # stale J/L files: never taken unless this run wrote them
+            (audio / f"pre_{sid}.wav").write_bytes(b"stale" * 100)
+        calls.clear()
+        bible = {"film_title": "Phase A", "characters": [{"id": "C1", "name": "Ana", "role": "Farmer"}],
+                 "world_rules": {"assemble_fast_v1": True} if fast else {}}
+        MasterAssembler.assemble_project(
+            shots_manifest={"shots": shots}, clip_paths_by_shot=clips, output_mp4=out_dir / "m.mp4",
+            story_bible=bible, qc_reports=qc, enable_film_grain=True, export_stems=False,
+        )
+        enc = sorted(
+            " ".join(c).replace(str(out_dir), "<O>").replace("\\", "/")
+            for c in calls if "libx264" in c and any("norm_" in x for x in c) and "-f" not in c[-3:]
+        )
+        wavs = {p.name: _sha(p) for p in audio.iterdir()
+                if p.name.startswith(("dlg_", "pre_", "post_")) and p.suffix == ".wav"}
+        outs[name] = (enc, wavs)
+    off_enc, off_wavs = outs["off"]
+    on_enc, on_wavs = outs["on"]
+    assert sum(n.startswith("dlg_matched_") for n in off_wavs) == 2
+    assert sum(n.startswith("post_") for n in off_wavs) == 3
+    assert on_wavs == off_wavs
+    # ON encodes with FAST_NORM_X264 (quality-matched faster preset); everything else in the command is OFF's
+    assert all("-preset faster -crf 17" in c for c in on_enc)
+    assert len(off_enc) == 3 and [c.replace("-preset faster -crf 17", "-preset medium -crf 18") for c in on_enc] == off_enc
+    assert all("dlg_matched_A1" not in c for c in on_enc) and sum("dlg_matched_" in c for c in on_enc) == 2
+
+
+def test_fast_encode_settings_swaps_only_the_normalise_preset():
+    """ON swaps exactly the OFF normalise "-preset medium -crf 18" for FAST_NORM_X264; nothing else moves, and a
+    command without it is returned unchanged (a copy: the input list is never mutated)."""
+    cmd = ["ffmpeg", "-i", "a.mp4", "-c:v", "libx264", "-profile:v", "high", "-preset", "medium", "-crf", "18",
+           "-threads", "2", "out.mp4"]
+    got = MasterAssembler._fast_encode_settings(cmd)
+    assert got == cmd[:7] + list(MasterAssembler.FAST_NORM_X264) + cmd[11:]
+    assert cmd[8] == "medium"
+    other = ["ffmpeg", "-i", "a.mp4", "-preset", "slow", "-crf", "18", "o.mp4"]
+    assert MasterAssembler._fast_encode_settings(other) == other
 
 
 if __name__ == "__main__":   # child mode for _child_assemble
