@@ -477,7 +477,8 @@ def test_r1_m3_custody_state_unwritable_stop_is_never_an_ok_run(tmp_path, monkey
     out, code = LR.run_plan(plan_path, runner=fake)
     assert out["stop_reason"].startswith("CUSTODY_STATE_UNWRITABLE")
     assert _nothing_sent(fake)
-    assert (out["ok"], out["code"], code) == (False, "INCOMPLETE", 1)
+    # runner_state.json itself failed to save, so the louder STATE_UNWRITABLE (c87de135) wins over INCOMPLETE
+    assert (out["ok"], out["code"], code) == (False, "STATE_UNWRITABLE", 1)
     assert {e["lease_key"] for e in journal_of(logs)} == {"L-a-good"}
 
 

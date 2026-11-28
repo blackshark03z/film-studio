@@ -37,6 +37,7 @@ KNOWN_GAPS: Dict[Tuple[str, str], str] = {
     ("studio_face.design_exempt", "muse"): "2026-11-27 design exempt tested only in the AFP suite",
     ("studio_face.kf_insert", "muse"): "2026-11-27 insert-still clause tested only in the AFP suite (S1 group 3)",
     ("studio_face.view_gate", "afp"): "2026-11-27 view gate tested only in the Muse suite (S1 group 12)",
+    ("studio_face.temporal_objects", "afp"): "2026-11-28 temporal object check (G9) wired and tested only in the Muse suite",
 }
 
 
