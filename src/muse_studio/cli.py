@@ -1342,6 +1342,12 @@ def _face_gate_inputs(pdir: Path) -> Tuple[Optional[str], List[Dict[str, Any]], 
     return lead, chars, None
 
 
+def _gap_g7_on(bible: Any) -> bool:
+    """``world_rules.gap_g7_v1`` is JSON ``true``; the flag then rides on the QC shot record (and so the cache key)."""
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    return isinstance(rules, dict) and rules.get("gap_g7_v1") is True
+
+
 def _take_drift_key(bible: Any) -> Optional[str]:
     """The per-shot spec value of ``take_drift_gate`` (the analysis version, so it is part of the QC cache key) when
     ``world_rules.take_drift_gate_v1`` is JSON ``true``, else None (flag OFF: the shot record is left untouched)."""
@@ -1465,6 +1471,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
                 qc_shot = {**qc_shot, "reaction_tail_s": FilmQCEngine.REACTION_TAIL_S}
             if (drift_key := _take_drift_key(bible)):   # take_drift_gate_v1: kept window vs keyframe / plan (default OFF)
                 qc_shot = {**qc_shot, "take_drift_gate": drift_key}
+            if _gap_g7_on(bible):   # gap_g7_v1: contraction-aware negation + silent-shot trim candidate (default OFF)
+                qc_shot = {**qc_shot, "world_rules": {"gap_g7_v1": True}, "gap_g7": FilmQCEngine.GAP_G7_VERSION}
             shots_with_cands.append((qc_shot, eligible, strip_p, min_dur, render_fp))
 
     # Incremental audit: a candidate's `evaluate_generated_clip` result is reused from the cache while its key (engine
