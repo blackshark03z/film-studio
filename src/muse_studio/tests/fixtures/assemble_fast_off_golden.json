@@ -1,0 +1,233 @@
+{
+ "ffmpeg": "ffmpeg version 9.0.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+ "commands": [
+  [
+   "ffmpeg -hide_banner -nostats -i <T>/out/_build_m/audio/buses/loudness_probe.wav -af loudnorm=I=-16.0:TP=-2.0:LRA=11:print_format=json -f null -",
+   1
+  ],
+  [
+   "ffmpeg -hide_banner -nostats -i <T>/out/_build_m/audio/buses/mix_bus.wav -af loudnorm=I=-16.0:TP=-2.0:LRA=11:print_format=json -f null -",
+   1
+  ],
+  [
+   "ffmpeg -hide_banner -nostats -i <T>/out/_build_m/audio/buses/mix_bus.wav -filter_complex [0:a]aformat=sample_rates=48000:channel_layouts=stereo,astats=measure_perchannel=none:measure_overall=RMS_level+Number_of_samples -f null -",
+   1
+  ],
+  [
+   "ffmpeg -hide_banner -nostats -i <T>/out/_build_m/audio/buses/mix_bus.wav -i <T>/out/_build_m/audio/buses/dialogue_bus.wav -i <T>/out/_build_m/audio/buses/me_bus.wav -filter_complex [0:a]aformat=sample_rates=48000:channel_layouts=stereo,anull[ref];[1:a]aformat=sample_rates=48000:channel_layouts=stereo[p0];[2:a]aformat=sample_rates=48000:channel_layouts=stereo[p1];[p0][p1]amix=inputs=2:duration=longest:normalize=0,volume=-1,asplit=2[neg_m][neg];[neg_m]astats=measure_perchannel=none:measure_overall=Number_of_samples,anullsink;[ref][neg]amix=inputs=2:duration=shortest:normalize=0,astats=measure_perchannel=none:measure_overall=RMS_level -f null -",
+   1
+  ],
+  [
+   "ffmpeg -hide_banner -nostats -i <T>/out/_build_m/audio/buses/mix_final.wav -filter_complex [0:a]aformat=sample_rates=48000:channel_layouts=stereo,astats=measure_perchannel=none:measure_overall=RMS_level+Number_of_samples -f null -",
+   1
+  ],
+  [
+   "ffmpeg -hide_banner -nostats -i <T>/out/_build_m/audio/buses/mix_final.wav -i <T>/out/m.dialogue_stem.wav -i <T>/out/m.me_stem.wav -filter_complex [0:a]aformat=sample_rates=48000:channel_layouts=stereo,anull[ref];[1:a]aformat=sample_rates=48000:channel_layouts=stereo[p0];[2:a]aformat=sample_rates=48000:channel_layouts=stereo[p1];[p0][p1]amix=inputs=2:duration=longest:normalize=0,volume=-1,asplit=2[neg_m][neg];[neg_m]astats=measure_perchannel=none:measure_overall=Number_of_samples,anullsink;[ref][neg]amix=inputs=2:duration=shortest:normalize=0,astats=measure_perchannel=none:measure_overall=RMS_level -f null -",
+   1
+  ],
+  [
+   "ffmpeg -hide_banner -nostats -i <T>/out/m.mp4 -filter_complex [0:a]aformat=sample_rates=48000:channel_layouts=stereo,astats=measure_perchannel=none:measure_overall=RMS_level+Number_of_samples -f null -",
+   2
+  ],
+  [
+   "ffmpeg -hide_banner -nostats -i <T>/out/m.mp4 -i <T>/out/m.dialogue_stem.m4a -i <T>/out/m.me_stem.m4a -filter_complex [0:a]aformat=sample_rates=48000:channel_layouts=stereo,anull[ref];[1:a]aformat=sample_rates=48000:channel_layouts=stereo[p0];[2:a]aformat=sample_rates=48000:channel_layouts=stereo[p1];[p0][p1]amix=inputs=2:duration=longest:normalize=0,volume=-1,asplit=2[neg_m][neg];[neg_m]astats=measure_perchannel=none:measure_overall=Number_of_samples,anullsink;[ref][neg]amix=inputs=2:duration=shortest:normalize=0,astats=measure_perchannel=none:measure_overall=RMS_level -f null -",
+   1
+  ],
+  [
+   "ffmpeg -hide_banner -nostats -i <T>/out/m.mp4 -i <T>/out/m.dialogue_stem.wav -i <T>/out/m.me_stem.wav -filter_complex [0:a]aformat=sample_rates=48000:channel_layouts=stereo,anull[ref];[1:a]aformat=sample_rates=48000:channel_layouts=stereo[p0];[2:a]aformat=sample_rates=48000:channel_layouts=stereo[p1];[p0][p1]amix=inputs=2:duration=longest:normalize=0,volume=-1,asplit=2[neg_m][neg];[neg_m]astats=measure_perchannel=none:measure_overall=Number_of_samples,anullsink;[ref][neg]amix=inputs=2:duration=shortest:normalize=0,astats=measure_perchannel=none:measure_overall=RMS_level -f null -",
+   1
+  ],
+  [
+   "ffmpeg -hide_banner -nostats -ss 0.000 -t 0.250 -i <T>/out/_build_m/normalized_clips/norm_D1.mp4 -vf blackdetect=d=0.02:pix_th=0.10 -an -f null -",
+   1
+  ],
+  [
+   "ffmpeg -hide_banner -nostats -ss 0.000 -t 0.250 -i <T>/out/_build_m/normalized_clips/norm_N1.mp4 -vf blackdetect=d=0.02:pix_th=0.10 -an -f null -",
+   1
+  ],
+  [
+   "ffmpeg -hide_banner -nostats -ss 0.000 -t 0.250 -i <T>/out/_build_m/normalized_clips/norm_N2.mp4 -vf blackdetect=d=0.02:pix_th=0.10 -an -f null -",
+   1
+  ],
+  [
+   "ffmpeg -i <T>/out/m.mp4 -af ebur128=framelog=verbose:peak=true -f null -",
+   2
+  ],
+  [
+   "ffmpeg -v error -i <T>/out/_build_m/audio/buses/dialogue_bus.wav -vn -ac 2 -ar 48000 -f f32le -",
+   1
+  ],
+  [
+   "ffmpeg -v error -i <T>/out/_build_m/audio/buses/me_bus.wav -vn -ac 2 -ar 48000 -f f32le -",
+   1
+  ],
+  [
+   "ffmpeg -v error -i <T>/out/_build_m/audio/buses/mix_bus.wav -vn -ac 2 -ar 48000 -f f32le -",
+   2
+  ],
+  [
+   "ffmpeg -v error -ss 0.500 -t 2.000 -i <T>/out/_build_m/normalized_clips/norm_D1.mp4 -vf fps=4,signalstats,metadata=mode=print:file=- -f null -",
+   1
+  ],
+  [
+   "ffmpeg -v error -ss 0.500 -t 2.000 -i <T>/out/_build_m/normalized_clips/norm_N2.mp4 -vf fps=4,signalstats,metadata=mode=print:file=- -f null -",
+   1
+  ],
+  [
+   "ffmpeg -v error -ss 0.500 -t 3.000 -i <T>/out/_build_m/normalized_clips/norm_N1.mp4 -vf fps=4,signalstats,metadata=mode=print:file=- -f null -",
+   2
+  ],
+  [
+   "ffmpeg -y -f concat -safe 0 -i <T>/out/_build_m/concat_list.txt -c:v copy -c:a copy <T>/out/_build_m/concat_video.mp4",
+   1
+  ],
+  [
+   "ffmpeg -y -hide_banner -loglevel error -f lavfi -i color=c=0x101010:s=320x180:r=24:d=3 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=3 -pix_fmt yuv420p -c:v libx264 -c:a aac -shortest <T>/src/vdark.mp4",
+   1
+  ],
+  [
+   "ffmpeg -y -hide_banner -loglevel error -f lavfi -i color=c=0x2a2a2a:s=320x180:r=24:d=4 -f lavfi -i sine=frequency=330:sample_rate=48000:duration=4 -pix_fmt yuv420p -c:v libx264 -c:a aac -shortest <T>/src/dark.mp4",
+   1
+  ],
+  [
+   "ffmpeg -y -hide_banner -loglevel error -f lavfi -i color=c=0xa0a0a0:s=320x180:r=24:d=3 -f lavfi -i sine=frequency=550:sample_rate=48000:duration=3 -pix_fmt yuv420p -c:v libx264 -c:a aac -shortest <T>/src/bright.mp4",
+   1
+  ],
+  [
+   "ffmpeg -y -i <T>/out/_build_m/audio/buses/dialogue_stem_final.wav -t 10.021 -vn -c:a aac -b:a 384k -ar 48000 -ac 2 -movflags +faststart <T>/out/m.dialogue_stem.m4a",
+   1
+  ],
+  [
+   "ffmpeg -y -i <T>/out/_build_m/audio/buses/dialogue_stem_final.wav -t 10.021 -vn -c:a pcm_s24le <T>/out/m.dialogue_stem.wav",
+   1
+  ],
+  [
+   "ffmpeg -y -i <T>/out/_build_m/audio/buses/me_stem_final.wav -t 10.021 -vn -c:a aac -b:a 384k -ar 48000 -ac 2 -movflags +faststart <T>/out/m.me_stem.m4a",
+   1
+  ],
+  [
+   "ffmpeg -y -i <T>/out/_build_m/audio/buses/me_stem_final.wav -t 10.021 -vn -c:a pcm_s24le <T>/out/m.me_stem.wav",
+   1
+  ],
+  [
+   "ffmpeg -y -i <T>/out/_build_m/audio/dialogue_stem.wav -stream_loop -1 -i <T>/out/_build_m/audio/scene_ambience.wav -i <T>/out/_build_m/audio/foley_sfx.wav -stream_loop -1 -i <T>/out/_build_m/audio/dynamic_score.wav -filter_complex [0:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=10.021,atrim=0:10.021,asplit=3[dlg_mix][dlg_out][dlg_sc];[1:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=10.021,atrim=0:10.021,volume=0.28[room];[2:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=10.021,atrim=0:10.021,volume=0.65[foley];[3:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=10.021,atrim=0:10.021,volume=0.35[bgm_raw];[bgm_raw][dlg_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[bgm_ducked];[room][foley][bgm_ducked]amix=inputs=3:duration=longest:normalize=0,asplit=2[me_mix][me_out];[dlg_mix][me_mix]amix=inputs=2:duration=longest:normalize=0[mix_out] -map [dlg_out] -t 10.021 -c:a pcm_f32le <T>/out/_build_m/audio/buses/dialogue_bus.wav -map [me_out] -t 10.021 -c:a pcm_f32le <T>/out/_build_m/audio/buses/me_bus.wav -map [mix_out] -t 10.021 -c:a pcm_f32le <T>/out/_build_m/audio/buses/mix_bus.wav",
+   1
+  ],
+  [
+   "ffmpeg -y -i <T>/out/_build_m/concat_video.mp4 -i <T>/out/_build_m/audio/buses/mix_final.wav -map 0:v -map 1:a -c:v copy -t 10.021 -c:a aac -b:a 384k -ar 48000 -ac 2 -shortest -movflags +faststart <T>/out/m.mp4",
+   1
+  ],
+  [
+   "ffmpeg -y -i <T>/out/m.mp4 -f ffmetadata -i <TD>/ffmeta.txt -map 0 -map_metadata 1 -c copy -movflags +faststart <TD>/muxed_chapters.mp4",
+   1
+  ],
+  [
+   "ffmpeg -y -ss 0.000 -t 3.000 -i <T>/src/bright.mp4 -i <T>/out/_build_m/audio/dlg_D1.wav -filter_complex [0:v]scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,crop=1920:1080,eq=brightness=0.0000:contrast=1.020:saturation=1.010,colorbalance=rs=-0.020:gs=0.000:bs=0.020:rm=0.0000:gm=0.0000:bm=0.0000:rh=0.020:bh=-0.020,unsharp=3:3:0.25,noise=c0s=3:c0f=t+u,fps=24[v0];[1:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=3.000,atrim=0:3.000[aout] -map [v0] -map [aout] -c:v libx264 -profile:v high -preset medium -crf 18 -threads 2 -pix_fmt yuv420p -r 24 -video_track_timescale 12288 -c:a aac -b:a 192k -ar 48000 -ac 2 <T>/out/_build_m/normalized_clips/norm_D1.mp4",
+   1
+  ],
+  [
+   "ffmpeg -y -ss 0.000 -t 3.000 -i <T>/src/bright.mp4 -vn -af aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=80,afftdn=nf=-24,equalizer=f=3000:t=q:w=1.2:g=1.8,equalizer=f=6800:t=q:w=2.0:g=-2.2,acompressor=threshold=-18dB:ratio=2.5:attack=15:release=180,afade=t=in:st=0:d=0.040,afade=t=out:st=2.940:d=0.060 -ar 48000 -ac 2 <T>/out/_build_m/audio/dlg_D1.wav",
+   1
+  ],
+  [
+   "ffmpeg -y -ss 0.000 -t 3.000 -i <T>/src/vdark.mp4 -i <T>/out/_build_m/audio/dlg_N2.wav -filter_complex [0:v]scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,crop=1920:1080,eq=brightness=0.0294:contrast=1.020:saturation=1.010,colorbalance=rs=-0.020:gs=0.000:bs=0.020:rm=-0.0000:gm=-0.0000:bm=-0.0000:rh=0.020:bh=-0.020,curves=all='0.000/0.0000 0.020/0.0242 0.050/0.0822 0.100/0.2256 0.150/0.3797 0.200/0.4812 0.300/0.5785 0.400/0.6594 0.500/0.7297 0.600/0.7928 0.700/0.8503 0.800/0.9035 0.900/0.9532 1.000/1.0000',unsharp=3:3:0.25,noise=c0s=3:c0f=t+u,fps=24[v0];[1:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=3.000,atrim=0:3.000[aout] -map [v0] -map [aout] -c:v libx264 -profile:v high -preset medium -crf 18 -threads 2 -pix_fmt yuv420p -r 24 -video_track_timescale 12288 -c:a aac -b:a 192k -ar 48000 -ac 2 <T>/out/_build_m/normalized_clips/norm_N2.mp4",
+   1
+  ],
+  [
+   "ffmpeg -y -ss 0.000 -t 3.000 -i <T>/src/vdark.mp4 -vn -af aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=80,afftdn=nf=-24,equalizer=f=3000:t=q:w=1.2:g=1.8,equalizer=f=6800:t=q:w=2.0:g=-2.2,acompressor=threshold=-18dB:ratio=2.5:attack=15:release=180,afade=t=in:st=0:d=0.040,afade=t=out:st=2.940:d=0.060 -ar 48000 -ac 2 <T>/out/_build_m/audio/dlg_N2.wav",
+   1
+  ],
+  [
+   "ffmpeg -y -ss 0.000 -t 4.000 -i <T>/src/dark.mp4 -i <T>/out/_build_m/audio/dlg_N1.wav -filter_complex [0:v]scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,crop=1920:1080,eq=brightness=-0.0294:contrast=1.020:saturation=1.010,colorbalance=rs=-0.020:gs=0.000:bs=0.020:rm=0.0000:gm=0.0000:bm=0.0000:rh=0.020:bh=-0.020,curves=all='0.000/0.0000 0.020/0.0226 0.050/0.0714 0.100/0.1878 0.150/0.3152 0.200/0.4062 0.300/0.5097 0.400/0.5988 0.500/0.6784 0.600/0.7513 0.700/0.8190 0.800/0.8826 0.900/0.9427 1.000/1.0000',unsharp=3:3:0.25,noise=c0s=3:c0f=t+u,fps=24[v0];[1:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=4.000,atrim=0:4.000[aout] -map [v0] -map [aout] -c:v libx264 -profile:v high -preset medium -crf 18 -threads 2 -pix_fmt yuv420p -r 24 -video_track_timescale 12288 -c:a aac -b:a 192k -ar 48000 -ac 2 <T>/out/_build_m/normalized_clips/norm_N1.mp4",
+   1
+  ],
+  [
+   "ffmpeg -y -ss 0.000 -t 4.000 -i <T>/src/dark.mp4 -i <T>/out/_build_m/audio/dlg_N1.wav -filter_complex [0:v]scale=1920:1080:flags=lanczos:force_original_aspect_ratio=increase,crop=1920:1080,eq=brightness=-0.0294:contrast=1.020:saturation=1.010,colorbalance=rs=-0.020:gs=0.000:bs=0.020:rm=0.0000:gm=0.0000:bm=0.0000:rh=0.020:bh=-0.020,curves=all='0.000/0.0000 0.020/0.0239 0.050/0.0802 0.100/0.2187 0.150/0.3682 0.200/0.4680 0.300/0.5667 0.400/0.6490 0.500/0.7211 0.600/0.7859 0.700/0.8451 0.800/0.9001 0.900/0.9515 1.000/1.0000',unsharp=3:3:0.25,noise=c0s=3:c0f=t+u,fps=24[v0];[1:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=4.000,atrim=0:4.000[aout] -map [v0] -map [aout] -c:v libx264 -profile:v high -preset medium -crf 18 -threads 2 -pix_fmt yuv420p -r 24 -video_track_timescale 12288 -c:a aac -b:a 192k -ar 48000 -ac 2 <T>/out/_build_m/normalized_clips/norm_N1.mp4",
+   1
+  ],
+  [
+   "ffmpeg -y -ss 0.000 -t 4.000 -i <T>/src/dark.mp4 -vn -af aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=80,afftdn=nf=-24,equalizer=f=3000:t=q:w=1.2:g=1.8,equalizer=f=6800:t=q:w=2.0:g=-2.2,acompressor=threshold=-18dB:ratio=2.5:attack=15:release=180,afade=t=in:st=0:d=0.040,afade=t=out:st=3.940:d=0.060 -ar 48000 -ac 2 <T>/out/_build_m/audio/dlg_N1.wav",
+   1
+  ],
+  [
+   "ffmpeg -y -v error -f f32le -ar 48000 -ac 2 -i - -c:a pcm_f32le <T>/out/_build_m/audio/buses/dialogue_stem_final.wav",
+   1
+  ],
+  [
+   "ffmpeg -y -v error -f f32le -ar 48000 -ac 2 -i - -c:a pcm_f32le <T>/out/_build_m/audio/buses/loudness_probe.wav",
+   1
+  ],
+  [
+   "ffmpeg -y -v error -f f32le -ar 48000 -ac 2 -i - -c:a pcm_f32le <T>/out/_build_m/audio/buses/me_stem_final.wav",
+   1
+  ],
+  [
+   "ffmpeg -y -v error -f f32le -ar 48000 -ac 2 -i - -c:a pcm_f32le <T>/out/_build_m/audio/buses/mix_final.wav",
+   1
+  ],
+  [
+   "ffprobe -v error -select_streams a:0 -show_entries stream=codec_type -of default=noprint_wrappers=1:nokey=1 <T>/src/bright.mp4",
+   1
+  ],
+  [
+   "ffprobe -v error -select_streams a:0 -show_entries stream=codec_type -of default=noprint_wrappers=1:nokey=1 <T>/src/dark.mp4",
+   1
+  ],
+  [
+   "ffprobe -v error -select_streams a:0 -show_entries stream=codec_type -of default=noprint_wrappers=1:nokey=1 <T>/src/vdark.mp4",
+   1
+  ],
+  [
+   "ffprobe -v error -show_entries format=duration -of csv=p=0 <T>/out/_build_m/normalized_clips/norm_D1.mp4",
+   1
+  ],
+  [
+   "ffprobe -v error -show_entries format=duration -of csv=p=0 <T>/out/_build_m/normalized_clips/norm_N1.mp4",
+   2
+  ],
+  [
+   "ffprobe -v error -show_entries format=duration -of csv=p=0 <T>/out/_build_m/normalized_clips/norm_N2.mp4",
+   1
+  ],
+  [
+   "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 <T>/out/_build_m/concat_video.mp4",
+   2
+  ],
+  [
+   "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 <T>/out/_build_m/normalized_clips/norm_D1.mp4",
+   4
+  ],
+  [
+   "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 <T>/out/_build_m/normalized_clips/norm_N1.mp4",
+   6
+  ],
+  [
+   "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 <T>/out/_build_m/normalized_clips/norm_N2.mp4",
+   4
+  ],
+  [
+   "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 <T>/out/m.mp4",
+   2
+  ],
+  [
+   "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 <T>/src/bright.mp4",
+   4
+  ],
+  [
+   "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 <T>/src/dark.mp4",
+   4
+  ],
+  [
+   "ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 <T>/src/vdark.mp4",
+   4
+  ]
+ ],
+ "outputs": {
+  "m.srt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "m.dialogue_stem.wav": "542a10b4179b9ecefb27276160c422a423c96db28413ae0f8372bd33abd33659",
+  "m.dialogue_stem.m4a": "614c0b78d061860f1f31c9c6a099d3230f8a8dfd330e036684df4ac8e713f5c1",
+  "norm_D1.mp4": "89e1fb68591f6639ebf896e92d21094a32490d0a9ee73c475a4a5bbd05f29a3a",
+  "norm_N1.mp4": "e0ba0f79113d1faf46fe9141a10b02aa039223d6223e260cc3c9e430bf15dd67",
+  "norm_N2.mp4": "71cf0df52f6b747272544522dc145394143e245aaf273d68c8e3fdf64908fe95"
+ }
+}
