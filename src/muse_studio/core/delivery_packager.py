@@ -1021,7 +1021,10 @@ class DeliveryPackager:
         WAV, and the per-sample peak computed once for every limiter pass. Same iteration rule.
         """
         if fast:
-            pcm = cls.read_pcm_stereo(media)
+            try:
+                pcm = cls.read_pcm_stereo(media)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return None   # no / undecodable audio: unmeasurable, as the scratch-WAV meter reports it
             first = cls.measure_constant_gain_ebur128_pcm(pcm, target_lufs, true_peak_db)
             abs_peak: Optional[np.ndarray] = np.maximum(np.abs(pcm[:, 0]), np.abs(pcm[:, 1])).astype(np.float64)
         else:

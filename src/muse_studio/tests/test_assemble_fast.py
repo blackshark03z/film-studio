@@ -374,6 +374,94 @@ def test_fast_encode_settings_swaps_only_the_normalise_preset():
     assert MasterAssembler._fast_encode_settings(other) == other
 
 
+def _sine_cmd(out: Path, secs: float = 0.5):
+    return ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency=440:duration={secs}",
+            "-ar", "48000", "-ac", "2", str(out)]
+
+
+@needs_ffmpeg
+def test_phase_a_finish_takes_jl_only_from_a_successful_run_and_never_collides(tmp_path: Path, monkeypatch):
+    """Codex r2 #2/#3: a failed pre/post run never hands over a stale file from an earlier assemble; a timbre-matched
+    wav whose name is another shot's dialogue input (shot "matched_A") goes to its own sub-folder."""
+    audio = tmp_path / "audio"
+    audio.mkdir()
+    stale = audio / "pre_A.wav"
+    stale.write_bytes(b"stale" * 200)                      # > 200 bytes, left by a last run
+    good_post = audio / "post_A.wav"
+    fail_cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(tmp_path / "missing.mp4"), str(stale)]
+    dlg = {sid: audio / f"dlg_{sid}.wav" for sid in ("REF", "A", "matched_A")}
+    for w in dlg.values():
+        subprocess.run(_sine_cmd(w), check=True)
+    jobs = [
+        {"shot_id": sid, "dlg_wav": w, "pre_lap_wav": None, "post_lap_wav": None,
+         "cmd_norm": ["ffmpeg", "-y", "-ss", "0", "-t", "1", "-i", "raw.mp4", "-i", str(w), "out.mp4"]}
+        for sid, w in dlg.items()
+    ]
+    a_cmds = [(fail_cmd, False), (_sine_cmd(good_post), False)]
+    a_laps = [(1, "pre_lap_wav", stale), (1, "post_lap_wav", good_post)]
+    a_timbre = [(0, "C1", None, audio / "dlg_matched_REF.wav"), (1, "C1", None, audio / "dlg_matched_A.wav")]
+    from muse_studio.core import master_assembler as ma
+    written = []
+    monkeypatch.setattr(ma.VoiceTimbreMatcher, "extract_voice_profile", staticmethod(lambda w: {"p": 1}))
+
+    def fake_match(src, prof, out, strength=0.65, voice_converter_cmd=None):
+        written.append(Path(out))
+        shutil.copyfile(src, out)
+
+    monkeypatch.setattr(ma.VoiceTimbreMatcher, "apply_voice_timbre_match", staticmethod(fake_match))
+    dlg_matched_a_before = _sha(dlg["matched_A"])
+    MasterAssembler._fast_phase_a_finish(jobs, a_cmds, a_laps, a_timbre, {}, 2)
+    assert jobs[1]["pre_lap_wav"] is None and jobs[1]["post_lap_wav"] == good_post
+    assert written == [audio / "timbre_matched" / "dlg_matched_A.wav"]
+    assert jobs[1]["dlg_wav"] == written[0] and jobs[1]["cmd_norm"][9] == str(written[0])
+    assert _sha(dlg["matched_A"]) == dlg_matched_a_before and jobs[2]["dlg_wav"] == dlg["matched_A"]
+
+
+@needs_ffmpeg
+def test_black_start_probe_failure_is_not_a_verdict(tmp_path: Path):
+    """Codex r2 #1: a decoder failure gives None (not cached), never False; a real check matches the OFF rule."""
+    bad = tmp_path / "bad.mp4"
+    bad.write_bytes(b"not a video" * 50)
+    raw = _clip(tmp_path / "raw.mp4", "808080", secs=2)
+    assert MasterAssembler._fast_unwanted_black_start(bad, raw, 0.0, fade_in_requested=False) is None
+    assert MasterAssembler._fast_unwanted_black_start(bad, raw, 0.0, fade_in_requested=True) is False
+    blk = _clip(tmp_path / "blk.mp4", "000000", secs=2)
+    for norm, src in ((raw, raw), (blk, raw), (blk, blk)):
+        assert MasterAssembler._fast_unwanted_black_start(norm, src, 0.0, False) ==             MasterAssembler._unwanted_black_start(norm, src, 0.0, False)
+    assert MasterAssembler._fast_unwanted_black_start(blk, raw, 0.0, False) is True
+
+
+@needs_ffmpeg
+def test_colour_cache_keeps_only_complete_measurements(tmp_path: Path, monkeypatch):
+    """Codex r2 #5: a partial (or fallback) colour measurement is used for this run but never cached."""
+    a = _clip(tmp_path / "a.mp4", "606060", secs=2)
+    b = _clip(tmp_path / "b.mp4", "a0a0a0", secs=2)
+    real = MasterAssembler._measure_clip_color_samples
+    monkeypatch.setattr(MasterAssembler, "_measure_clip_color_samples", staticmethod(
+        lambda c: (real(c)[0], False) if Path(c).name == "b.mp4" else real(c)))
+    stats = MasterAssembler._fast_colour_stats([a, b], tmp_path, 1)
+    entries = json.loads((tmp_path / "colour_stats.fastcache.json").read_text(encoding="utf-8"))["entries"]
+    assert list(entries) == [_sha(a)] and len(stats) == 2
+    assert MasterAssembler._measure_clip_color_stats(a) == real(a)[0] and real(a)[1] is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="case-insensitive file system")
+def test_cache_prune_is_case_insensitive_on_windows(tmp_path: Path):
+    """Codex r2 #4: a shot id that only changed case keeps its clip (same file on Windows)."""
+    (tmp_path / "norm_SH01.mp4").write_bytes(b"x")
+    stats = MasterAssembler._fast_cache_prune(tmp_path, [tmp_path / "norm_sh01.mp4"])
+    assert (tmp_path / "norm_SH01.mp4").exists() and stats["pruned"] == 0
+
+
+@needs_ffmpeg
+def test_fast_loudness_curve_unreadable_audio_is_none(tmp_path: Path):
+    """Codex r2 #7: no audio stream -> None on the fast path, as on the scratch-WAV path."""
+    v = tmp_path / "v.mp4"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=64x36:d=1", str(v)], check=True)
+    assert DeliveryPackager.loudness_gain_curve(v, tmp_path / "w.wav", fast=True) is None
+    assert DeliveryPackager.loudness_gain_curve(v, tmp_path / "w.wav", fast=False) is None
+
+
 if __name__ == "__main__":   # child mode for _child_assemble
     _tmp, _out, _fast = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] == "1"
     _calls = _record(_tmp)

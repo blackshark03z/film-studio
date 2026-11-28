@@ -214,6 +214,33 @@ class MasterAssembler:
                 return True
         return False
 
+    @staticmethod
+    def _starts_black_checked(media_path: Path, start_s: float = 0.0, window_s: float = 0.25) -> Optional[bool]:
+        """``_starts_black`` (same command) but ``None`` when ffmpeg failed, so a decoder error is not a verdict."""
+        cmd = [
+            "ffmpeg", "-hide_banner", "-nostats",
+            "-ss", f"{max(0.0, start_s):.3f}", "-t", f"{window_s:.3f}", "-i", str(media_path),
+            "-vf", "blackdetect=d=0.02:pix_th=0.10", "-an", "-f", "null", "-",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            return None
+        hits = re.finditer(r"black_start:\s*(-?[0-9.]+)", res.stderr or "")
+        return any(float(m.group(1)) <= 0.001 for m in hits)
+
+    @classmethod
+    def _fast_unwanted_black_start(
+        cls, norm_path: Path, raw_clip: Path, trim_in_s: float, fade_in_requested: bool
+    ) -> Optional[bool]:
+        """``_unwanted_black_start``'s rule; ``None`` when a probe it needed failed (assemble_fast_v1: not cached)."""
+        if fade_in_requested:
+            return False
+        norm_black = cls._starts_black_checked(norm_path)
+        if not norm_black:
+            return norm_black
+        raw_black = cls._starts_black_checked(raw_clip, start_s=trim_in_s)
+        return None if raw_black is None else not raw_black
+
     @classmethod
     def _unwanted_black_start(
         cls, norm_path: Path, raw_clip: Path, trim_in_s: float, fade_in_requested: bool
@@ -238,6 +265,12 @@ class MasterAssembler:
     @staticmethod
     def _measure_clip_color_stats(clip_path: Path) -> Tuple[float, float, float, float]:
         """Đo trung bình (Y, R, G, B) trong dải 0..255 trên 3 khung hình đại diện của clip (in-memory OpenCV ưu tiên, fallback FFmpeg)."""
+        return MasterAssembler._measure_clip_color_samples(clip_path)[0]
+
+    @staticmethod
+    def _measure_clip_color_samples(clip_path: Path) -> Tuple[Tuple[float, float, float, float], bool]:
+        """``_measure_clip_color_stats`` plus whether every planned sample frame was read (``False``: partial or
+        fallback measurement, which assemble_fast_v1 never caches)."""
         dur = max(1.0, MasterAssembler._probe_duration(clip_path))
         samples = sorted([0.3, dur * 0.5, max(0.4, dur - 0.3)])
         ys: List[float] = []
@@ -308,9 +341,9 @@ class MasterAssembler:
                             bs.append(float(b_m))
 
         if not ys:
-            return (110.0, 110.0, 110.0, 110.0)
+            return (110.0, 110.0, 110.0, 110.0), False
         n = float(len(ys))
-        return (sum(ys) / n, sum(rs) / n, sum(gs) / n, sum(bs) / n)
+        return (sum(ys) / n, sum(rs) / n, sum(gs) / n, sum(bs) / n), len(ys) == len(samples)
 
     @classmethod
     def _measure_clip_luma(cls, clip_path: Path) -> float:
@@ -442,12 +475,13 @@ class MasterAssembler:
             entries = None
         entries = entries if isinstance(entries, dict) else {}
 
-        def one(clip: Path) -> Tuple[str, Tuple[float, float, float, float]]:
+        def one(clip: Path) -> Tuple[str, Tuple[float, float, float, float], bool]:
             sha = cls._file_sha256(clip)
             hit = entries.get(sha)
             if isinstance(hit, list) and len(hit) == 4 and all(isinstance(v, (int, float)) for v in hit):
-                return sha, (float(hit[0]), float(hit[1]), float(hit[2]), float(hit[3]))
-            return sha, cls._measure_clip_color_stats(clip)
+                return sha, (float(hit[0]), float(hit[1]), float(hit[2]), float(hit[3])), True
+            stats, complete = cls._measure_clip_color_samples(clip)
+            return sha, stats, complete
 
         if workers > 1 and len(clips) > 1:
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -455,11 +489,11 @@ class MasterAssembler:
         else:
             pairs = [one(c) for c in clips]
         tmp = cache_path.with_name(cache_path.name + ".tmp")
-        unmeasured = (110.0, 110.0, 110.0, 110.0)   # _measure_clip_color_stats' could-not-read fallback: not cached
-        keep = {k: list(v) for k, v in pairs if tuple(v) != unmeasured}
+        # only complete measurements are cached: a partial read or the could-not-read fallback is measured again
+        keep = {k: list(v) for k, v, complete in pairs if complete}
         tmp.write_text(json.dumps({"stamp": stamp, "entries": keep}), encoding="utf-8")
         os.replace(tmp, cache_path)
-        return [v for _, v in pairs]
+        return [v for _, v, _c in pairs]
 
     @staticmethod
     def _fast_phase_a_finish(
@@ -475,17 +509,27 @@ class MasterAssembler:
         bytes), then the timbre lock in shot order with the matches in parallel. The job dicts get exactly the
         ``dlg_wav`` / ``cmd_norm`` dialogue input / pre / post the sequential loop would have given them."""
 
-        def run(item: Tuple[List[str], bool]) -> None:
-            subprocess.run(item[0], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=item[1])
+        def run(item: Tuple[List[str], bool]) -> int:
+            return subprocess.run(item[0], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=item[1]).returncode
 
+        rc_by_out: Dict[str, int] = {}
         if a_cmds:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futs = [pool.submit(run, it) for it in a_cmds]
-            for fut in futs:
-                fut.result()
-        for j_idx, field, cand in a_laps:
-            if cand.exists() and cand.stat().st_size > 200:
+            for (cmd, _chk), fut in zip(a_cmds, futs):
+                rc_by_out[str(cmd[-1])] = fut.result()
+        for j_idx, field, cand in a_laps:   # a failed run never hands over a file left by an earlier assemble
+            if rc_by_out.get(str(cand)) == 0 and cand.exists() and cand.stat().st_size > 200:
                 norm_jobs[j_idx][field] = cand
+        # a timbre-matched wav must not be any shot's dialogue input or a queued output (e.g. shot "matched_A"'s
+        # cleanup is also named dlg_matched_A.wav): such a match is written to its own sub-folder instead
+        taken = {str(j.get("dlg_wav")) for j in norm_jobs} | {str(c[-1]) for c, _chk in a_cmds}
+        a_timbre = [
+            (j_idx, cid, sts, mw.parent / "timbre_matched" / mw.name if str(mw) in taken else mw)
+            for j_idx, cid, sts, mw in a_timbre
+        ]
+        for _j, _c, _s, mw in a_timbre:
+            mw.parent.mkdir(parents=True, exist_ok=True)
         matches: List[Tuple[int, str, Optional[str], Path]] = []
         for j_idx, voice_cid, sts_cmd, matched_wav in a_timbre:   # the loop's rule, in shot order
             if voice_cid not in voice_profiles_by_char:
@@ -530,7 +574,7 @@ class MasterAssembler:
         shot in the current cut, which the flag-OFF path writes too) plus a small JSON sidecar each. Clips and sidecars
         of shots no longer in the cut are removed, so the cache never holds more than one encode per current shot.
         Only regular files matching ``norm_*`` directly in ``norm_dir`` are touched (no directories, no recursion)."""
-        keep_names = {Path(p).name for p in keep}
+        keep_names = {os.path.normcase(Path(p).name) for p in keep}   # case-insensitive on Windows
         keep_names |= {n + ".fastcache.json" for n in list(keep_names)}
         pruned = 0
         total = 0
@@ -539,7 +583,7 @@ class MasterAssembler:
             if p.is_symlink() or not p.is_file():
                 continue
             is_cache_file = p.suffix == ".mp4" or p.name.endswith((".fastcache.json", ".fastcache.json.tmp"))
-            if is_cache_file and p.name not in keep_names:
+            if is_cache_file and os.path.normcase(p.name) not in keep_names:
                 try:
                     p.unlink()
                     pruned += 1
@@ -653,10 +697,15 @@ class MasterAssembler:
                 # duration and black-start read only the clip bytes (verified by sha), raw clip, trim and fade-in
                 # (all in the key), so they are stored with the clip and reused on a hit.
                 rec["dur"] = cls._probe_duration(norm_out)
-                rec["black"] = bool(cls._unwanted_black_start(
+                black = cls._fast_unwanted_black_start(
                     norm_out, job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
-                ))
-                cls._fast_cache_store(sidecar, key, norm_out, rec)
+                )
+                # a failed probe gives OFF's answer (no warning) for this run but is not stored: the next run probes
+                # again instead of trusting it forever
+                rec["black"] = bool(black)
+                cls._fast_cache_store(
+                    sidecar, key, norm_out, rec if black is not None else {k: v for k, v in rec.items() if k != "black"}
+                )
             return {**rec, "how": how, "wall_s": round(time.perf_counter() - t0, 2)}
 
         if workers > 1 and len(norm_jobs) > 1:
@@ -1657,7 +1706,7 @@ class MasterAssembler:
         a_timbre: List[Tuple[int, str, Optional[str], Path]] = []
         a_workers = max(1, min(os.cpu_count() or 4, 8, len(usable_shots)))
         if fast_on:
-            uniq_raw = list(dict.fromkeys(str(clip_paths_by_shot[sh["shot_id"]]) for sh in usable_shots))
+            uniq_raw = list(dict.fromkeys(str(Path(clip_paths_by_shot[sh["shot_id"]])) for sh in usable_shots))
             with ThreadPoolExecutor(max_workers=a_workers) as pool:
                 raw_probe = dict(zip(uniq_raw, pool.map(
                     lambda rp: (cls._probe_duration(Path(rp)), cls._probe_has_audio(Path(rp))), uniq_raw
