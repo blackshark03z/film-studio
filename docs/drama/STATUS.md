@@ -14,8 +14,11 @@
 - Open: acc_2d9dce62 and acc_c336dd85 NEEDS_LOGIN; bible states a Deborah-Andre relation the source does not.
 - Resume check (from the runtime tag, env in projects/farmer25_s4/_review/s4_rt.env):
   `python -m muse_studio.cli preprod auto <P> --audio-mode native_drama --cinematic-cutaways --wave-size 4`
-- Next step: coordinator decides (first candidate: keep restage_red from overwriting director-fixed beats, or feed
-  its RED reasons back to the director). No claim of ship.
+- Decision (coordinator, 2026-11-29): s4 stops at the preprod gate. No r04, no stills/video, no code change.
+  Open defect: restage_red overwrites director patches. Owner review of the process is next.
+- Muse pool (accounts.json, not a live login test): READY 4 -> 8 of 13; wave_min_fill=1 was requested for a later
+  video wave, not applied (no autopilot run).
+- No claim of ship.
 
 # 2026-11-28 ~15:40 local (latest, s3-exec) - farmer25_s3: master assembled, waiting for Owner review
 - Master v2: projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4 (253.2 s, 1080p, sha256 69fa5dd0...), 65/69 shots;
