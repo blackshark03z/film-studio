@@ -344,8 +344,9 @@ class FilmQCEngine:
 
         The axis is the character's locked screen side: the bible's `axis_gaze` when `bible` is given, else the first
         side the character shows in the chapter. Per-beat `gaze` wording that names no side never raises an axis error.
-        gap_g2_v1: that first-seen lock is held per scene strand (`shot.blocking.scene`) when every sided shot of that
-        character in the chapter carries one; otherwise it stays one lock per chapter.
+        gap_g2_v1: that first-seen lock is held per scene strand (`shot.blocking.scene`). A shot that carries none is
+        judged against the chapter: it may use the side of any strand the character already holds there (it belongs to
+        one of them) and is flagged only when it matches none; with no strand yet it keeps the chapter lock.
         """
         from .blocking import gap_g2_enabled
 
@@ -359,12 +360,7 @@ class FilmQCEngine:
             if isinstance(c, dict) and c.get("id") and screen_side(c.get("axis_gaze")):
                 bible_side[str(c["id"])] = screen_side(c.get("axis_gaze"))  # type: ignore[assignment]
 
-        unsplit = set()   # gap_g2_v1: (chapter, character) with a sided shot that names no strand: the lock cannot split
-        if by_strand:
-            for s in shots:
-                if (s.get("primary_character_id") and shot_screen_side(s)
-                        and not (isinstance(s.get("blocking"), dict) and s["blocking"].get("scene"))):
-                    unsplit.add((s.get("chapter_id") or "CH01", s["primary_character_id"]))
+        strand_sides: Dict[Tuple[str, str], set] = {}   # gap_g2_v1: (chapter, character) -> sides its strands lock
 
         for shot in shots:
             sid = shot.get("shot_id") or shot.get("id") or "?"
@@ -372,15 +368,22 @@ class FilmQCEngine:
             for e in errs:
                 findings.append({"shot_id": sid, "severity": "HARD", "error": e})
 
-            ch = shot.get("chapter_id") or "CH01"
+            ch = chapter = shot.get("chapter_id") or "CH01"
             blk = shot.get("blocking")
             cid = shot.get("primary_character_id")
-            if by_strand and isinstance(blk, dict) and blk.get("scene") and (ch, cid) not in unsplit:
+            scoped = bool(by_strand and isinstance(blk, dict) and blk.get("scene"))
+            if scoped:
                 ch = str(blk["scene"])   # the strand key SC / SC@strand: intercut strands do not share an axis
             side = shot_screen_side(shot)
             if cid and side:
                 key = (ch, cid)
                 locked = bible_side.get(str(cid)) or seen_side_by_scene_char.get(key)
+                known = strand_sides.get((chapter, cid), set()) if by_strand and not scoped else set()
+                if known and not bible_side.get(str(cid)):
+                    if side in known:
+                        locked = side   # a shot with no strand that matches one of the character's strands
+                    elif not locked:
+                        locked = sorted(known)[0]
                 if locked and locked != side:
                     findings.append({
                         "shot_id": sid,
@@ -388,7 +391,10 @@ class FilmQCEngine:
                         "error": f"SCENE_AXIS_VIOLATION: {cid} trong {ch} đổi phía màn hình (screen-{locked} -> screen-{side})."
                     })
                 else:
-                    seen_side_by_scene_char[key] = side
+                    if scoped:
+                        strand_sides.setdefault((chapter, cid), set()).add(side)
+                    if not (known and side in known):
+                        seen_side_by_scene_char[key] = side
 
             findings.extend(cls._pair_facing_findings(sid, shot, bible))
             prev_shot = shot

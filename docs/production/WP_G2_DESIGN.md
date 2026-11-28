@@ -109,7 +109,8 @@ Files owned: `blocking.py`, `director_pass.py`. New tests: `src/muse_studio/test
   group fill planned at or before its cut shows both speakers. Known edge: if the cap then drops the group fill, its bridge
   is not re-planned (group outranks bridge in the cap order, so this only happens when the cap is already exhausted by older classes).
 - S11 shot counting: with the flag a shot that frames 3+ people also counts as showing the group, and a wide counts only
-  when it lists at least one person (an establishing wide with nobody in frame does not).
+  when it lists someone (an establishing wide with nobody in frame does not; r2: a wide that lists only an animal or
+  extra still counts, the compiler puts the rest of the scene in frame around it). Three or more listed people count in any shot.
 - S11 people and timing (Codex review r1, findings 5-7): only people count (`is_cast`: no animals, no extras; an id the
   bible does not know counts as a person). The group row is the first beat that ENDS with 3+ people, its `present` and
   `marks` are the state after the beat's `moves` and `exits`. Limit: 3 people together only during one beat in which a
@@ -125,9 +126,10 @@ Files owned: `blocking.py`, `director_pass.py`. New tests: `src/muse_studio/test
   intercut stays ONE review row (decision: the cuts between strands are what an intercut review judges).
 - Wired (coordinator follow-up): `FilmQCEngine.validate_manifest_preflight` holds the first-seen 180-degree lock per
   `shot.blocking.scene` under the flag (chapter when the shot has none). A bible `axis_gaze` still locks the side film-wide.
-  The adjacent-pair `AXIS_JUMP_180` check (same chapter + location + character) is unchanged. The lock splits per strand
-  only for a character whose sided shots in the chapter ALL carry `blocking.scene` (review r1, finding 1); one shot
-  without it keeps that character on the chapter lock.
+  The adjacent-pair `AXIS_JUMP_180` check (same chapter + location + character) is unchanged. A shot with no
+  `blocking.scene` (review r1 finding 1, r2) is judged against the chapter: it may take the side of any strand the
+  character already holds there and is flagged only when it matches none (with no strand yet it keeps the chapter lock),
+  so one shot without metadata neither hides a flip nor fails another strand.
 - C08: exemption keys are `size_exception` (true or non-empty string), the author's `scene_turn` and `director_pass.scene_turn`; inserted fills and
   `cutaway_type` beats are not part of the sequence. `validate` adds `SIZE_REVERSAL` (WARN) only under the flag.
 - lead_face (review r1, findings 2-3): judged on the shot's lead (`studio_face.characters.shot_lead`), not on the speaker;

@@ -267,6 +267,19 @@ def test_s11_only_people_make_a_group():
     assert fill["characters_present"] == [ANA, BOB, CAL]
 
 
+def test_s11_a_wide_that_lists_only_an_animal_still_shows_the_people_present():
+    # Codex r2 Medium: Ana, Bob and Cal are in the scene; the next wide lists only Rex. The compiler puts the rest of
+    # the scene in frame around a wide's listed subject, so the group is shown.
+    bb = bible()
+    bb["characters"] = CHARS + [{"id": "CHAR_DOG", "name": "Rex", "kind": "animal"}]
+    beats = [beat(1, "Medium Shot", [ANA]), beat(2, "Medium Shot", [BOB]), beat(3, "Medium Shot", [CAL]),
+             beat(4, "Wide Shot", ["CHAR_DOG"])]
+    assert blk.group_gaps(bb, beats) == [] and blk.group_fill_findings(bb, beats) == []
+    assert added(dp.run_director_pass(beats, bb, CFG), "group") == []
+    beats[3] = beat(4, "Medium Shot", ["CHAR_DOG"])   # not a wide: the group is still unshown
+    assert len(blk.group_gaps(bb, beats)) == 1
+
+
 # ---------------------------------------------------------------------------------------------------- C08 size run
 def sized(*framings, **per):
     return [beat(i + 1, f, [ANA], **per.get(f"B{i + 1}", {})) for i, f in enumerate(framings)]
@@ -528,6 +541,23 @@ def test_film_qc_axis_still_catches_a_flip_inside_one_strand():
 def test_film_qc_axis_falls_back_to_the_chapter_without_a_blocking_scene():
     shots = [axis_shot(1, None, "left", "L1"), axis_shot(2, None, "right", "L2")]
     assert [sid for sid, _ in axis_errors(shots, on=True)] == ["S2"]
+
+
+def test_film_qc_axis_a_shot_without_blocking_does_not_fail_another_strand():
+    # Codex r2 High: S3 lacks blocking.scene; that must not turn S2 (strand SC1@L2, its own axis) into a HARD.
+    shots = [axis_shot(1, "SC1", "left", "L1"), axis_shot(2, "SC1@L2", "right", "L2"), axis_shot(3, None, "left", "L1")]
+    assert axis_errors(shots, on=True) == []
+    shots[2] = axis_shot(3, "SC1", "left", "L1")   # the same shot with its metadata: also clean
+    assert axis_errors(shots, on=True) == []
+    flip = [axis_shot(1, "SC1", "left", "L1"), axis_shot(2, "SC1@L2", "right", "L2")]
+    assert [sid for sid, _ in axis_errors(flip + [axis_shot(3, None, "left", "L1")], on=None)] == ["S2"]   # flag OFF as before
+
+
+def test_film_qc_axis_a_shot_without_blocking_matching_no_strand_is_still_flagged():
+    shots = [axis_shot(1, "SC1", "left", "L1"), axis_shot(2, None, "right", "L1")]
+    assert [sid for sid, _ in axis_errors(shots, on=True)] == ["S2"]
+    shots = [axis_shot(1, "SC1", "left", "L1"), axis_shot(2, None, "left", "L1"), axis_shot(3, None, "right", "L1")]
+    assert [sid for sid, _ in axis_errors(shots, on=True)] == ["S3"]
 
 
 # -------------------------------------------------------------------------------- scene review: an intercut is one row

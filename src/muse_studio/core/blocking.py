@@ -758,9 +758,10 @@ def _humans(ids: Sequence[Any], chars: Sequence[Mapping[str, Any]]) -> List[str]
 
 
 def _shows_group(b: Mapping[str, Any], chars: Sequence[Mapping[str, Any]]) -> bool:
-    """gap_g2_v1: a shot that shows the group: a wide that lists a person, or any shot that lists 3+ people."""
-    listed = len(_humans(b.get("characters_present") or [], chars))
-    return listed >= 3 or (listed >= 1 and tier(b.get("framing")) == "wide")
+    """gap_g2_v1: a shot that shows the group: a wide that lists anyone (the compiler then puts the rest of the scene in
+    frame, an animal or extra listed as the subject included), or any shot that lists 3+ people."""
+    ids = [c for c in b.get("characters_present") or [] if c]
+    return len(_humans(ids, chars)) >= 3 or (bool(ids) and tier(b.get("framing")) == "wide")
 
 
 def _after_beat(state: Mapping[str, Any], beat: Mapping[str, Any]) -> tuple:
