@@ -528,7 +528,7 @@ def read_treatment(project_dir: Optional[Path], scoped: bool = False) -> Dict[st
 GAP_G3_FLAG = "gap_g3_v1"
 _CHARGE_KEYS = ("charge", "intensity", "tension", "level")
 _CHARGE_WORDS = (
-    (1.0, re.compile(r"\b(?:peak|climax|climactic|breaking|devastat\w*|explo\w*|shatter\w*)\b", re.I)),
+    (1.0, re.compile(r"\b(?:peak|climax|climactic|breaking|devastat\w*|explod\w*|explosi\w*|shatter\w*)\b", re.I)),
     (0.8, re.compile(r"\b(?:confront\w*|rupture|fear|rage|dread|terror|panic|violent|violence)\b", re.I)),
     (0.6, re.compile(r"\b(?:tense|tension|rising|uneasy|doubt\w*|anger|angry|suspense|anxious)\b", re.I)),
     (0.2, re.compile(r"\b(?:calm|quiet|tender|settle\w*|release|relief|resolution|rest|peace\w*|gentle)\b", re.I)),

@@ -143,7 +143,7 @@ in the background.
   `director_pass.py` (G2). `chapter_charge` is exported for that file.
 
 ## As built (differences from the design above)
-Tests: `src/muse_studio/tests/test_gap_g3_v1.py` (16 tests; one file instead of the three planned). Flag helper:
+Tests: `src/muse_studio/tests/test_gap_g3_v1.py` (one file instead of the three planned). Flag helper:
 `causal_state.gap_g3_enabled(bible)`; same helper in `ref_pack.gap_g3_enabled`.
 - **F03.** `causal_state.chapter_charge / charge_band / read_charge` (no change to `read_treatment`; the compiler calls
   `read_charge(treatment_dir)` only under the flag, so the OFF path is untouched). Compiler: `charge_default_framing` (unframed
@@ -168,3 +168,19 @@ Tests: `src/muse_studio/tests/test_gap_g3_v1.py` (16 tests; one file instead of 
   (not an owned file) does not run it. Character anchors also lose an authored `anchor_setting` under the flag.
 - OFF byte-identity: every change is behind `g3_on` / `gap_g3_enabled`; verified by flag-absent vs flag-false equality and the
   existing compiler/ref_pack/keyframe suites, not by a diff against a second checkout of main.
+
+## Codex review r1 fixes (8 findings, tests `test_r1_*` in `test_gap_g3_v1.py`)
+- **Trim order (1).** clip plan -> source-action hold -> `craft_s2_v1` event time -> chapter charge. The charge is the last
+  bias; with `craft_s2_v1` it may add breath (low charge) but never cuts below the craft_s2 event time.
+- **(2)** only `explod*` / `explosi*` read as climax, not "exploration". **(3)** `voice_pin_warnings` takes compiled shots and
+  resolves the used voice character (`voice_character_id`, `primary_character_id`, then `speaker`), so an inferred speaker warns too.
+- **(4)** `no_face = g3_on and face-free insert` now covers the dialogue and sixpart branches: no gaze tag, no lips / blinks /
+  brow text, the line is heard off screen over the detail, sixpart uses the prop scope / lock and drops "No face drift" and
+  "Nobody looks into the lens". **(5)** `_is_face_free_insert_v2` returns False when `opening_state` names a visible face; a
+  face put out of frame ("no face visible", "face out of frame", "watch face") is not a face; the bare "cutaway" role no longer counts.
+- **(6)(7)** `object_only_desc` cuts the placement phrase (preposition + noun phrase) wherever it sits, keeps phrases whose head
+  is the object's own part / material / shape ("in a faded glaze", "on the handle", "in the shape of"), and keeps `with ...` attributes after it.
+- **(8)** `prop_ground_check` also needs a near-neutral ring (R/G/B spread <= 18) and >= 30 % of the interior to match the ring
+  ground, so a coloured backdrop or a scene inside a grey border fails.
+- **Still open:** for a face-free insert that is not an authored Insert / prop insert, the keyframe *still* prompt
+  (`keyframe_composer.py` subject text) still says "Single character ... eyes open, mouth closed"; the video prompt is clean.

@@ -350,17 +350,21 @@ class ScreenplayCompiler:
 
     # ------------------------------------------------------------------ gap_g3_v1 (F12 voice pin: provider limit)
     @staticmethod
-    def voice_pin_warnings(beats: List[Dict[str, Any]], characters: List[Dict[str, Any]]) -> List[str]:
+    def voice_pin_warnings(rows: List[Dict[str, Any]], characters: List[Dict[str, Any]]) -> List[str]:
         """Muse takes no audio / voice reference (request.json `references` are images only), so a character's voice is
-        pinned by its `voice_profile` text alone. WARN once per speaking character; never clones a voice."""
+        pinned by its `voice_profile` text alone. WARN once per speaking character; never clones a voice.
+
+        `rows` are compiled shots or bare beats. A shot names the voice its prompt used (`voice_character_id`, else
+        `primary_character_id`), which covers a speaker the compiler inferred; a beat is resolved by `speaker`."""
         by_id = {str(c.get("id")): c for c in characters if isinstance(c, dict) and c.get("id")}
         by_name = {str(c.get("name") or "").strip().lower(): cid for cid, c in by_id.items() if c.get("name")}
         speakers: List[str] = []
-        for b in beats:
-            if not (isinstance(b, dict) and b.get("dialogue") and b.get("speaker")):
+        for r in rows:
+            if not (isinstance(r, dict) and r.get("dialogue")):
                 continue
-            sp = str(b["speaker"]).strip()
-            cid = sp if sp in by_id else by_name.get(sp.lower())
+            used = str(r.get("voice_character_id") or r.get("primary_character_id") or "")
+            sp = str(r.get("speaker") or "").strip()
+            cid = used if used in by_id else sp if sp in by_id else by_name.get(sp.lower())
             if cid and cid not in speakers:
                 speakers.append(cid)
         out: List[str] = []
@@ -757,29 +761,45 @@ class ScreenplayCompiler:
         return any(k in f_low for k in ("insert", "macro"))
 
     _G3_BODY_RX = re.compile(r"\b(?:hands?|fingers?|palms?|knuckles?|wrists?|forearms?|feet|foot|boots?|shoes?)\b", re.I)
-    _G3_FACE_RX = re.compile(r"\b(?:face|faces|facial|eyes?|expression|lips|mouth|smile|tears?|gaze|stares?|looks? at)\b", re.I)
+    _G3_FACE_RX = re.compile(
+        r"\b(?:face|faces|facial|eyes?|eyelids?|brows?|eyebrows?|profile|cheeks?|chin|jaw|forehead|nose|teeth|expression|"
+        r"lips|mouth|smil\w*|frown\w*|tears?|gaze|stares?|looks? at)\b", re.I)
+    # a face the text puts out of the picture, or an object's "face" / "mouth", is no visible face
+    _G3_NO_FACE_RX = re.compile(
+        r"\b(?:no|without)\s+(?:\w+\s+)?(?:faces?|eyes?)\b(?:\s+(?:visible|shown|in (?:frame|view|shot)))?"
+        r"|\b(?:faces?|head)\s+(?:(?:is|are|stays?|remains?|kept|held|sits?)\s+)?(?:(?:fully|entirely|well)\s+)?"
+        r"(?:out of (?:frame|view|shot|sight)|off[- ]?screen|cropped out|"
+        r"(?:not|never)\s+(?:visible|shown|seen|in (?:frame|view|shot)))"
+        r"|\b(?:watch|clock|dial|rock|cliff)\s+faces?\b|\bfaces?[- ](?:down|up)\b|\bmouth of (?:the|a|an)\b", re.I)
     _G3_BY_DESIGN_CLASSES = ("PROFILE_SIDE_ON", "BACK_TO_CAMERA", "SILHOUETTE", "LEAD_SECONDARY", "HEAD_DOWN")
 
     @classmethod
     def _is_face_free_insert_v2(cls, beat: Mapping[str, Any]) -> bool:
-        """gap_g3_v1: `_is_face_free_insert`, plus a `lead_face_required: false` close detail on hands / feet / an object
-        whose framing and action name no face (an insert that carries no "insert" word and no gate class)."""
-        if cls._is_face_free_insert(beat):
-            return True
+        """gap_g3_v1: `_is_face_free_insert`, plus a `lead_face_required: false` insert shot, or a close detail on hands
+        / feet, whose framing and action name no face (it carries no "insert" word and no gate class). A face named in
+        `opening_state` is in the first frame, so such a beat is never face-free."""
         if beat.get("lead_face_required") is not False:
             return False
+        if cls._g3_names_a_face(str(beat.get("opening_state") or "")):
+            return False
+        if cls._is_face_free_insert(beat):
+            return True
         gate = beat.get("framing_gate") if isinstance(beat.get("framing_gate"), Mapping) else {}
         if any(c in cls._G3_BY_DESIGN_CLASSES for c in (gate.get("classes") or [])):
             return False
         framing = str(beat.get("framing") or "")
         action = str(beat.get("action_summary") or "")
         role = str(beat.get("shot_role") or "").strip().lower()
-        if cls._G3_FACE_RX.search(f"{framing} {action}"):
+        if cls._g3_names_a_face(f"{framing} {action}"):
             return False
-        if role in ("insert", "cutaway"):
+        if role == "insert":
             return True
         return (kf_staging.framing_tier(framing) == "close" or "detail" in framing.lower()) and bool(
             cls._G3_BODY_RX.search(f"{framing} {action}"))
+
+    @classmethod
+    def _g3_names_a_face(cls, text: str) -> bool:
+        return bool(cls._G3_FACE_RX.search(cls._G3_NO_FACE_RX.sub(" ", text)))
 
     @classmethod
     def strip_face_traits(cls, look: str) -> str:
@@ -1067,13 +1087,16 @@ class ScreenplayCompiler:
     )
 
     @classmethod
-    def _sixpart_prompt(cls, sections: Dict[str, str], faces_visible: bool) -> str:
+    def _sixpart_prompt(cls, sections: Dict[str, str], faces_visible: bool, no_face: bool = False) -> str:
         """Arm B layout: one labelled line per section, the reference scope and identity lock under Characters."""
         sections = dict(sections)
         scope = cls.SIXPART_SCOPE_FACE if faces_visible else cls.SIXPART_SCOPE_PROP
         lock = cls.SIXPART_LOCK_FACE if faces_visible else cls.SIXPART_LOCK_PROP
         sections["Characters"] = f"{sections['Characters']} {scope} {lock}"
-        sections["Restrictions"] = f"{sections['Restrictions']} {cls.SIXPART_NEGATIVES}"
+        negatives = cls.SIXPART_NEGATIVES
+        if no_face:   # gap_g3_v1: not even a negative names a face
+            negatives = negatives.replace("No face drift, no body-proportion", "No body-proportion")
+        sections["Restrictions"] = f"{sections['Restrictions']} {negatives}"
         lines = []
         for label in SIXPART_LABELS:
             text = re.sub(r"\s+", " ", sections[label]).strip()
@@ -1222,6 +1245,8 @@ class ScreenplayCompiler:
             face_free_insert = cls._is_face_free_insert_v2(b) if g3_on else cls._is_face_free_insert(b)
             if face_free_insert:
                 char_desc = cls.strip_face_traits(char_desc)
+            no_face = g3_on and face_free_insert   # gap_g3_v1: nothing in this prompt asks for a face, lips or eyes
+            lens_guard = "" if no_face else " Nobody looks into the lens."
             wardrobe = (b.get("wardrobe_override") or "").strip() or cls._resolve_chapter_wardrobe(primary_char, chapter_id, beat_id)
             if wardrobe:
                 sep = " " if char_desc.rstrip().endswith(".") else ". "
@@ -1474,7 +1499,7 @@ class ScreenplayCompiler:
                 if blk:  # blocking_v1: the solo lock only for one person in frame; the others listen, mouth closed
                     cast_clause = cls._inframe_cast_clause(cast_clause, blk, primary_cid, char_map, spoken=True,
                                                        action_text=f"{action_safe} {opening_state}")
-                if addressee_on:
+                if addressee_on and not no_face:
                     gaze = cls.addressee_plan(
                         bible, b, voice_char.get("id") if listen_cast else primary_cid, char_map,
                         blk=blk or ({"in_frame": [primary_cid]} if listen_cast else None),
@@ -1541,6 +1566,21 @@ class ScreenplayCompiler:
                         off_line += f" {heard_by} listens with lips resting closed."
                 else:
                     off_line = ""
+                gaze_tag = f", {locked_gaze}"
+                acting_line = ("Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence "
+                               "without exaggerated head bobbing. ")
+                if no_face:   # gap_g3_v1: the line is heard over the detail; nobody is asked to show lips or eyes
+                    speaker_off = True
+                    pname = str(voice_char.get("name") or "").strip() or str(speaker or "the speaker")
+                    gaze_tag = acting_line = off_line = ""
+                    pre_window = (
+                        f"[0-{speech_start:g}s] Before the line, no words yet: {pre_text} Quiet natural breath. "
+                        if pre_s else "[0-0.5s] Quiet moment before the line. "
+                    )
+                    speech_lead = f"In English ({voice_prof}{subtext_clause}), {pname}, off screen, says verbatim:"
+                    tail_text = "The voice stops cleanly and the moment holds quiet emotional weight."
+                    subject_block = f"Subject: {char_desc_punct} Only the detail framed in image 1 is shown."
+                    cast_clause = "Show only what image 1 shows, same wardrobe and objects as the reference."
 
                 sound_line = f"{ambient}, no background music."
                 if ambience_on:   # ambience_lint_v1: the line is the only voice; the beat's tag sets its perspective
@@ -1555,7 +1595,7 @@ class ScreenplayCompiler:
                     sound_line = f"{cleaned}, no background music." + (f" {note}" if note else "")
 
                 prompt = (
-                    f"Image 1 is the exact first frame of the shot, {framing_p}, {locked_gaze}. "
+                    f"Image 1 is the exact first frame of the shot, {framing_p}{gaze_tag}. "
                     f"Start exactly from image 1. {dlg_cam_clause} "
                     f"Single continuous unedited take, zero scene cuts, zero camera angle changes. "
                     f"Visual style: {visual_style}. {cinema_extra_str} "
@@ -1563,32 +1603,32 @@ class ScreenplayCompiler:
                     f"{subject_block} {prop_notes} "
                     f"{pre_window}"
                     f"[{speech_start:g}-{speech_end:g}s] {gaze_lead}{speech_lead} \"{dialogue}\"{off_line} "
-                    f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
+                    f"{action_safe} {acting_line}{hand_clause} "
                     f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                     f"No further words from anyone after the line. "
                     f"Sound design: {sound_line} "
                     f"{cast_clause} "
-                    f"No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens."
+                    f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
                 ).strip()
                 if sixpart:
-                    six_faces = True
+                    six_faces = not no_face
                     six = {
                         "Characters": f"{subject_block} {prop_notes} {cast_clause}",
                         "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
                         "Timeline": (
                             f"{pre_window}"
                             f"[{speech_start:g}-{speech_end:g}s] {gaze_lead}{speech_lead} \"{dialogue}\"{off_line} "
-                            f"{action_safe} Natural eye blinks, authentic brow micro-expressions, and grounded upper-body presence without exaggerated head bobbing. {hand_clause} "
+                            f"{action_safe} {acting_line}{hand_clause} "
                             f"[{speech_end:g}-{shot_duration_s:g}s] {tail_text} "
                             f"No further words from anyone after the line."
                         ),
                         "Camera": (
-                            f"Image 1 is the exact first frame of the shot, {framing_p}, {locked_gaze}. "
+                            f"Image 1 is the exact first frame of the shot, {framing_p}{gaze_tag}. "
                             f"Start exactly from image 1. {dlg_cam_clause} "
                             f"Single continuous unedited take, zero scene cuts, zero camera angle changes. {cinema_extra_str}"
                         ),
                         "Sound": sound_line,
-                        "Restrictions": "No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens.",
+                        "Restrictions": f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}",
                     }
             else:
                 # Beat không có thoại trực tiếp (chỉ có narration hoặc hành động chuyển cảnh)
@@ -1611,8 +1651,6 @@ class ScreenplayCompiler:
                             or kf_staging.framing_tier(b.get("framing")) == "close"
                         ),
                     )
-                    if g3_on and not short_use:   # gap_g3_v1 (F03): the chapter's charge sets the default hold
-                        target_trim_s = cls.charge_trim(target_trim_s, shot_duration_s, g3_charge, chapter_id, b)
                     if short_use:
                         short_use_shot_ids.add(shot_id)
                     if source_action:
@@ -1626,6 +1664,11 @@ class ScreenplayCompiler:
                         lo = cls.BEAT_TRIM_MIN_S if short_use or b.get("duration_s") in (5, 10) \
                             else cls.LONG_TRIM_OVERRIDE_MIN_S
                         target_trim_s = min(hi, max(lo, 1.5 + 2.0 * steps))
+                    # gap_g3_v1 (F03): the chapter's charge is the LAST bias. Order: clip plan -> source-action hold ->
+                    # craft_s2 event time -> charge. It may add breath; it never cuts below the craft_s2 event time.
+                    if g3_on and not short_use and not source_action:
+                        biased = cls.charge_trim(target_trim_s, shot_duration_s, g3_charge, chapter_id, b)
+                        target_trim_s = max(biased, target_trim_s) if craft_s2 else biased
                     shot_audio_mode = "SILENT_ACTION"
                     voiceover_text = None
                     if authored_scene_card:
@@ -1709,7 +1752,10 @@ class ScreenplayCompiler:
                         if opening_state
                         else "Hold exact opening posture and gaze, lips completely closed."
                     )
-                    if g3_on and face_free_insert:   # gap_g3_v1: nothing here asks the camera to find a face
+                    settle_clause = "Posture settles naturally. No head nodding or shaking."
+                    if no_face:   # gap_g3_v1: nothing here asks the camera to find a face
+                        settle_clause = "The motion settles naturally."
+                        cast_clause = "Show only what image 1 shows, same wardrobe and objects as the reference."
                         opening = f"Image 1 is the exact first frame of the shot, {framing_p}. "
                         silence_clause = "No speech sound."
                         if not opening_state:
@@ -1717,7 +1763,7 @@ class ScreenplayCompiler:
                     timeline = (
                         f"[0-0.5s] {hold_clause} "
                         f"[0.5-{dur_int - 0.5:.1f}s] {action_safe} {silence_clause} {hand_clause} "
-                        f"[{dur_int - 0.5:.1f}-{dur_int}s] Posture settles naturally. No head nodding or shaking. "
+                        f"[{dur_int - 0.5:.1f}-{dur_int}s] {settle_clause} "
                     )
                     other_line = ""
                     if persona_on and is_multi and not face_free_insert:   # persona_v1: the second face keeps its traits
@@ -1737,10 +1783,10 @@ class ScreenplayCompiler:
                     f"{subject} {timeline}"
                     f"Sound design: {ambient}, no background music, no speech. "
                     f"{cast_clause} "
-                    f"No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens."
+                    f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}"
                 ).strip()
                 if sixpart:
-                    six_faces = not (state_insert or source_action or is_prop_insert or empty_scene)
+                    six_faces = not (state_insert or source_action or is_prop_insert or empty_scene or no_face)
                     six = {
                         "Characters": f"{subject} {cast_clause}",
                         "Scene": f"Setting ({loc_name}): {loc_desc}. {set_facts_str} Visual style: {visual_style}.",
@@ -1750,7 +1796,7 @@ class ScreenplayCompiler:
                             f"Single continuous unedited take, zero scene cuts, zero camera angle changes. {cinema_extra_str}"
                         ),
                         "Sound": f"{ambient}, no background music, no speech.",
-                        "Restrictions": "No new lettering. No on-screen text, subtitles, watermarks, or logos. Nobody looks into the lens.",
+                        "Restrictions": f"No new lettering. No on-screen text, subtitles, watermarks, or logos.{lens_guard}",
                     }
 
             if blk and (blk.get("exit_side") or blk.get("enter_side")):
@@ -1769,7 +1815,7 @@ class ScreenplayCompiler:
             # Làm sạch khoảng trắng thừa
             prompt = re.sub(r"\s+", " ", prompt)
             if sixpart:
-                prompt = cls._sixpart_prompt(six, six_faces)
+                prompt = cls._sixpart_prompt(six, six_faces, no_face)
 
             # Xác định keyframe key chống va chạm đa nhân vật / phục trang theo hồi / góc đặt máy / flashback
             framing_slug = re.sub(r"[^a-z0-9]+", "_", framing.lower()).strip("_")
@@ -2084,7 +2130,7 @@ class ScreenplayCompiler:
         coverage_warnings.extend(causal_warnings)  # multi-action lint; causal_state_v1 / treatment_v1 notes
         if g3_on:   # gap_g3_v1: charge vs size, voice pin limits (warnings only)
             coverage_warnings.extend(cls.charge_size_warnings(g3_charge, shots))
-            coverage_warnings.extend(cls.voice_pin_warnings(beats, bible.get("characters") or []))
+            coverage_warnings.extend(cls.voice_pin_warnings(shots, bible.get("characters") or []))
         if craft_s2:
             runs, previous = {}, {}
             for beat, shot in zip(beats, shots):

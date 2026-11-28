@@ -3,7 +3,7 @@ gaze/lips (insert-face), voice pin limits (F12). Flag OFF = byte-identical outpu
 import dataclasses
 import json
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from muse_studio.core import causal_state as cs
 from muse_studio.core import ref_pack
@@ -18,14 +18,15 @@ CURVE = [{"chapter_id": "CH01", "note": "quiet arrival", "charge": 0.1},
          {"chapter_id": "CH03", "note": "an ordinary day"}]
 
 
-def _bible(on, extra_chars=()):
+def _bible(on, extra_chars=(), rules=None):
     chars = [{"id": "CHAR_A", "name": "Andre", "anchor_image": "andre.png", "look_verbatim": LOOK,
               "voice_profile": "low warm baritone", "axis_gaze": "looking screen-left",
               "anchor_setting": "a busy cafe interior"}] + list(extra_chars)
     return {"project_title": "g3", "characters": chars,
             "locations": [{"id": "SHED", "name": "Shed", "look_verbatim": "a dim wooden shed"}],
             "props_ledger": [],
-            "world_rules": ({"gap_g3_v1": True} if on is True else {"gap_g3_v1": False} if on is False else {})}
+            "world_rules": dict({"gap_g3_v1": True} if on is True else {"gap_g3_v1": False} if on is False else {},
+                                **(rules or {}))}
 
 
 def _beat(bid, ch, **kw):
@@ -35,7 +36,7 @@ def _beat(bid, ch, **kw):
     return b
 
 
-def _compile(tmp_path, on, beats, proj_curve=CURVE, extra_chars=()):
+def _compile(tmp_path, on, beats, proj_curve=CURVE, extra_chars=(), rules=None, **options):
     proj = tmp_path / "proj"
     anchors = proj / "assets" / "anchors"
     anchors.mkdir(parents=True, exist_ok=True)
@@ -43,8 +44,8 @@ def _compile(tmp_path, on, beats, proj_curve=CURVE, extra_chars=()):
     if proj_curve is not None:
         (proj / "treatment.md").write_text(
             "# Treatment\n```json\n" + json.dumps({"emotional_curve": proj_curve}) + "\n```\n", encoding="utf-8")
-    out = ScreenplayCompiler.compile_shots(_bible(on, extra_chars), beats, anchors_dir=anchors, treatment_dir=proj,
-                                           long_shots=True, request_10s=True)
+    out = ScreenplayCompiler.compile_shots(_bible(on, extra_chars, rules), beats, anchors_dir=anchors,
+                                           treatment_dir=proj, long_shots=True, request_10s=True, **options)
     return out, {s["beat_id"]: s for s in out["shots"]}
 
 
@@ -216,3 +217,105 @@ def test_muse_has_no_audio_reference_channel():
     an audio reference: revisit docs/production/WP_G3_DESIGN.md (F12)."""
     names = {f.name for f in dataclasses.fields(ShotItem)}
     assert not [n for n in names if "voice" in n or "audio_ref" in n or n.endswith("_audio_path")], names
+
+
+# ------------------------------------------------------------------------------------------- Codex review r1 (G3)
+def test_r1_1_charge_trim_survives_craft_s2(tmp_path):
+    craft = {"craft_s2_v1": True}
+    _, low = _compile(tmp_path / "low", True, [_beat("B1", "CH01")], rules=craft)
+    _, plain = _compile(tmp_path / "plain", True, [_beat("B1", "CH01")])
+    assert low["B1"]["target_trim_duration_s"] == plain["B1"]["target_trim_duration_s"] == 8.5
+    # a high charge may tighten, but never cuts below the craft_s2 event time
+    busy = _beat("B3", "CH02", action_summary="Andre opens the trunk, lifts the coat, folds it and closes the lid.")
+    _, on = _compile(tmp_path / "on", True, [busy], rules=craft)
+    _, off = _compile(tmp_path / "off", None, [busy], rules=craft)
+    assert on["B3"]["target_trim_duration_s"] >= off["B3"]["target_trim_duration_s"]
+
+
+def test_r1_2_exploration_is_not_a_climax():
+    rows = [{"chapter_id": "CH01", "note": "quiet exploration of the village"},
+            {"chapter_id": "CH02", "note": "the explosion"}, {"chapter_id": "CH03", "note": "the tank explodes"}]
+    assert cs.chapter_charge({"emotional_curve": rows}) == {"CH01": 0.2, "CH02": 1.0, "CH03": 1.0}
+
+
+def test_r1_3_voice_warning_for_an_inferred_speaker(tmp_path):
+    beat = _beat("B1", "CH01", dialogue="I will wait here.", framing="Close-up")
+    assert "speaker" not in beat
+    out, shots = _compile(tmp_path, True, [beat], None)
+    assert shots["B1"]["audio_mode"] == "NATIVE_DIALOGUE"
+    assert any(w.startswith("VOICE_PIN_UNSUPPORTED (CHAR_A)") for w in out["coverage_warnings"])
+
+
+FACE_ASKS = ("lips", "blink", "brow micro", "only for the face", "exact face", "lingering gaze", "looking screen",
+             "Nobody looks into the lens", "face drift", "head nodding", "Posture settles", "Mouth", "mouth")
+
+
+def test_r1_4_a_face_free_insert_asks_for_no_face_in_any_branch(tmp_path):
+    spoken = dict(HANDS, speaker="Andre", dialogue="It was here all along.")
+    beats = [_beat("B1", "CH01", **HANDS), _beat("B2", "CH01", **spoken),
+             _beat("B3", "CH01", pre_action="His fingers turn the key.", **spoken)]
+    for style, options in (("plain", {}), ("sixpart", {"prompt_style": "sixpart"})):
+        _, on = _compile(tmp_path / style, True, beats, None, rules={"addressee_v1": True}, **options)
+        for bid in ("B1", "B2", "B3"):
+            prompt = on[bid]["compiled_prompt"]
+            assert not [t for t in FACE_ASKS if t in prompt], (style, bid)
+        assert "It was here all along." in on["B2"]["compiled_prompt"]
+        assert "Andre, off screen, says verbatim" in on["B2"]["compiled_prompt"]
+
+
+def test_r1_5_a_face_in_the_opening_state_keeps_the_description(tmp_path):
+    seen = _beat("B1", "CH01", framing="Medium Shot", lead_face_required=False, action_summary="Andre stands still.",
+                 opening_state="His face remains in profile, eyes lowered.", shot_role="cutaway")
+    plain = _beat("B2", "CH01", framing="Medium Shot", lead_face_required=False, action_summary="Andre stands still.",
+                  shot_role="cutaway")
+    macro = _beat("B3", "CH01", framing="Macro Insert", lead_face_required=False,
+                  action_summary="Andre holds the key.", opening_state="His eyes rest on the key.")
+    _, on = _compile(tmp_path / "on", True, [seen, plain, macro], None)
+    _, off = _compile(tmp_path / "off", None, [seen, plain, macro], None)
+    for bid in ("B1", "B2"):   # a visible face / a person cutaway: today's prompt
+        assert "steady dark eyes" in on[bid]["compiled_prompt"], bid
+        assert on[bid]["compiled_prompt"] == off[bid]["compiled_prompt"], bid
+    assert "steady dark eyes" in on["B3"]["compiled_prompt"]
+    away = dict(HANDS, opening_state="His face is out of frame; the fingers rest on the lid.")
+    assert ScreenplayCompiler._is_face_free_insert_v2(away)   # a face put out of frame is no visible face
+
+
+def test_r1_6_a_prop_keeps_its_own_attributes():
+    for desc in ("a brass desk lamp with a green glass shade", "a silver wall clock with Roman numerals",
+                 "a blue mug in a faded glaze, a crack on the handle", "a toy in the shape of a fish"):
+        assert ref_pack.object_only_desc(desc) == desc
+
+
+def test_r1_7_any_placement_phrase_is_cut():
+    cases = {"white enamel mug beside the refrigerator": "white enamel mug",
+             "red ceramic cup in a dining hall": "red ceramic cup",
+             "red ceramic cup in a dining hall with a gold rim": "red ceramic cup with a gold rim",
+             "a brass key kept in a drawer": "a brass key",
+             "old lantern hanging from a rusty hook": "old lantern",
+             "a pocket watch on kitchen counter, garage background": "a pocket watch"}
+    for desc, want in cases.items():
+        assert ref_pack.object_only_desc(desc) == want, desc
+        assert want in ref_pack._prop_prompt({"id": "P", "name": "P", "description": desc}, strict=True)
+
+
+def _sheet(path, ground=(128, 128, 128), boxes=()):
+    im = Image.new("RGB", (320, 180), ground)
+    draw = ImageDraw.Draw(im)
+    for box, colour in boxes:
+        draw.rectangle(box, fill=colour)
+    im.save(path)
+    return ref_pack.prop_ground_check(path)
+
+
+def test_r1_8_ground_check_needs_a_neutral_grey_and_a_quiet_interior(tmp_path):
+    objects = [((30, 50, 90, 130), (150, 40, 30)), ((130, 50, 190, 130), (150, 40, 30)),
+               ((230, 50, 290, 130), (150, 40, 30))]
+    ok, m = _sheet(tmp_path / "sheet.png", boxes=objects)
+    assert ok, m
+    assert _sheet(tmp_path / "warm.png", ground=(134, 128, 122), boxes=objects)[0]   # a slight cast is still grey
+    ok, m = _sheet(tmp_path / "orange.png", ground=(255, 100, 0), boxes=objects)
+    assert not ok, m
+    room = [((20, 11, 299, 168), (96, 62, 38)), ((40, 30, 150, 90), (210, 205, 190)),
+            ((60, 100, 280, 160), (45, 30, 20)), ((180, 25, 270, 95), (90, 140, 200))]
+    ok, m = _sheet(tmp_path / "room.png", boxes=room)
+    assert not ok, m

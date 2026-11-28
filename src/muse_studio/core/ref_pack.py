@@ -485,41 +485,109 @@ def gap_g3_enabled(bible: Optional[Dict[str, Any]]) -> bool:
     return isinstance(rules, dict) and rules.get("gap_g3_v1") is True
 
 
+# "<preposition> <determiner?> <noun phrase>": where the object lies, unless the phrase's head names the object's own part,
+# material, finish or shape ("in a faded blue glaze", "a crack on the handle").
+_NP_STOP = (r"(?:of|with|and|or|that|which|where|while|but|on|in|inside|beside|next|near|against|behind|atop|under|"
+            r"underneath|beneath|at|by|from|to)")
+_PLACED_RX = re.compile(
+    r"(?:^|\s+)(?:(?:resting|sitting|lying|standing|placed|set|left|kept|stored|hanging|hung|propped|leaning|mounted|"
+    r"parked)\s+)?"
+    r"\b(?P<prep>hanging from|hung from|in front of|on top of|next to|beside|near|against|behind|atop|underneath|"
+    r"beneath|under|inside|on|in|at)\s+"
+    r"(?:(?P<det>the|a|an|his|her|their|its|this|that|one|some|another|my|your|our)\s+)?"
+    rf"(?P<np>(?!{_NP_STOP}\b)[\w'-]+(?:\s+(?!{_NP_STOP}\b)[\w'-]+)*)", re.I)
+_OWN_PART_RX = re.compile(
+    r"(?:handle|grip|rim|lip|lid|cap|base|bottom|top|spout|neck|body|side|front|back|face|dial|bezel|crown|strap|band|"
+    r"chain|ring|link|clasp|buckle|hinge|latch|lock|blade|hilt|tip|edge|corner|cover|spine|page|label|tag|sleeve|collar|"
+    r"cuff|pocket|button|zip|zipper|seam|sole|toe|heel|lace|shade|stem|foot|feet|leg|arm|wheel|screen|display|key|knob|"
+    r"switch|cord|cable|plug|lens|frame|glass|surface|finish|paint|enamel|glaze|varnish|coating|plating|inlay|engraving|"
+    r"lettering|pattern|motif|crest|emblem|number|numeral|shape|form|style|colou?r|tone|hue|condition|state|centre|center|"
+    r"middle|metal|brass|silver|gold|steel|iron|copper|bronze|wood|leather|plastic|ceramic|porcelain|rubber|fabric|cloth|"
+    r"velvet|ink|script|font|stripe|dot|text|barrel|trigger|stock|case|casing|shell|panel)(?:e?s)?", re.I)
+_POSITION_WORDS = ("back", "front", "side", "corner", "middle", "centre", "center", "bottom", "top", "edge")
+# without a determiner ("on kitchen counter") only these heads read as a place
 _SETTING_RX = re.compile(
-    r"\b(?:kitchen|counter|countertop|table|desk|shelf|shelves|room|floor|wall|bed|sofa|couch|cabinet|drawer|garage|"
-    r"workshop|window|windowsill|mantel|interior|outdoors?|street|yard|garden|background|scene|setting)\b", re.I)
-_PLACED_RX = re.compile(r"\s+\b(?:on|in|inside|beside|near|against|behind|atop|under|resting on|sitting on|lying on)\b\s+"
-                        r"(?:the|a|an|his|her|their)\b.*$", re.I)
+    r"(?:kitchen|counter|countertop|table|desk|shelf|shelves|room|floor|wall|bed|sofa|couch|cabinet|drawer|garage|"
+    r"workshop|window|windowsill|mantel|interior|outdoors?|street|yard|garden|background|scene|setting)s?", re.I)
+_SCENERY_RX = re.compile(r"\b(?:background|backdrop|scenery|setting|surroundings)$", re.I)
+
+
+def _placement_start(clause: str) -> Optional["re.Match[str]"]:
+    pos = 0
+    while True:
+        m = _PLACED_RX.search(clause, pos)
+        if not m:
+            return None
+        head = m.group("np").split()[-1]
+        if m.group("det"):
+            of = re.match(r"\s+of\s+(?:(?:the|a|an|his|her|their|its)\s+)?([\w'-]+(?:\s+[\w'-]+)?)", clause[m.end():], re.I)
+            if head.lower() in _POSITION_WORDS and of:   # "in the back of a drawer" vs "on the side of the handle"
+                target = of.group(1).split()
+                placed = target[0].lower() != "it" and not any(_OWN_PART_RX.fullmatch(t) for t in target)
+            else:
+                placed = not _OWN_PART_RX.fullmatch(head)
+        else:
+            placed = bool(_SETTING_RX.fullmatch(head))
+        if placed:
+            return m
+        pos = m.start("prep") + 1
 
 
 def object_only_desc(desc: str) -> str:
-    """`desc` without the clauses that place the object in a setting ("on the kitchen counter"): the object's own look
-    (material, colour, wear, parts) stays."""
+    """`desc` without the phrases that place the object in a setting ("on the kitchen counter", "beside the
+    refrigerator"): the object's own look (material, colour, wear, parts, "brass desk lamp") stays."""
     kept: List[str] = []
     for clause in re.split(r"[,;]", desc or ""):
         clause = clause.strip()
-        m = _PLACED_RX.search(clause)
-        if m and _SETTING_RX.search(m.group(0)):
-            clause = clause[:m.start()].strip()
-        if clause and not _SETTING_RX.search(clause):
-            kept.append(clause)
+        out: List[str] = []
+        while clause:
+            m = _placement_start(clause)
+            if not m:
+                out.append(clause)
+                break
+            out.append(clause[:m.start()].strip())
+            own = re.search(r"\bwith\b.*$", clause[m.end():], re.I)   # "... in a hall with a gold rim": the rim stays
+            clause = own.group(0).strip() if own else ""
+        text = " ".join(p for p in out if p)
+        if text and not (_SCENERY_RX.search(text) and not re.search(r"\bwith\b", text, re.I)):
+            kept.append(text)
     return ", ".join(kept)
 
 
+GROUND_CHROMA_MAX = 18      # max - min of R, G, B: above this the "grey" is a colour
+GROUND_LUMA_TOL = 30        # interior ground may differ this much from the ring (light fall-off, soft shadow)
+GROUND_SHARE_MIN = 0.30     # three views on a seamless ground leave far more than this free; a scene does not
+
+
 def prop_ground_check(path: Path) -> Tuple[bool, Dict[str, Any]]:
-    """gap_g3_v1 reference-content check: the outer ring of a prop sheet must be a plain mid-grey ground (a room, a table
-    or a window at the edge fails). Returns (ok, metrics)."""
-    from PIL import Image, ImageStat
+    """gap_g3_v1 reference-content check: the outer ring of a prop sheet must be a plain, near-neutral mid-grey ground
+    (a room, a table, a window or a coloured backdrop at the edge fails) and enough of the interior must be that same
+    ground (a scene framed by a grey border fails). Returns (ok, metrics)."""
+    from PIL import Image, ImageChops, ImageStat
     with Image.open(path) as im:
-        g = im.convert("L")
+        rgb = im.convert("RGB")
+    g = rgb.convert("L")
+    r, gr, b = rgb.split()
+    chroma = ImageChops.subtract(ImageChops.lighter(ImageChops.lighter(r, gr), b),
+                                 ImageChops.darker(ImageChops.darker(r, gr), b))
     w, h = g.size
     bx, by = max(1, int(w * 0.06)), max(1, int(h * 0.06))
-    ring = [g.crop((0, 0, w, by)), g.crop((0, h - by, w, h)), g.crop((0, by, bx, h - by)), g.crop((w - bx, by, w, h - by))]
-    stats = [ImageStat.Stat(r) for r in ring]
-    mean = sum(s.mean[0] * r.size[0] * r.size[1] for s, r in zip(stats, ring)) / sum(r.size[0] * r.size[1] for r in ring)
+    boxes = [(0, 0, w, by), (0, h - by, w, h), (0, by, bx, h - by), (w - bx, by, w, h - by)]
+    ring = [g.crop(box) for box in boxes]
+    stats = [ImageStat.Stat(s) for s in ring]
+    area = sum(s.size[0] * s.size[1] for s in ring)
+    mean = sum(s.mean[0] * c.size[0] * c.size[1] for s, c in zip(stats, ring)) / area
     worst = max(s.stddev[0] for s in stats)
-    metrics = {"ring_mean": round(mean, 1), "ring_std": round(worst, 1)}
-    return bool(80 <= mean <= 180 and worst <= 14.0), metrics
+    tint = max(ImageStat.Stat(chroma.crop(box)).mean[0] for box in boxes)
+    inner = (bx, by, max(bx + 1, w - bx), max(by + 1, h - by))
+    ground = ImageChops.multiply(
+        g.crop(inner).point(lambda v: 255 if abs(v - mean) <= GROUND_LUMA_TOL else 0),
+        chroma.crop(inner).point(lambda v: 255 if v <= GROUND_CHROMA_MAX else 0))
+    share = ImageStat.Stat(ground).mean[0] / 255.0
+    metrics = {"ring_mean": round(mean, 1), "ring_std": round(worst, 1), "ring_chroma": round(tint, 1),
+               "ground_share": round(share, 3)}
+    ok = 80 <= mean <= 180 and worst <= 14.0 and tint <= GROUND_CHROMA_MAX and share >= GROUND_SHARE_MIN
+    return bool(ok), metrics
 
 
 def _prop_prompt(prop: Dict[str, Any], strict: bool = False) -> str:
