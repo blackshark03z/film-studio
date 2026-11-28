@@ -138,9 +138,27 @@ QC_SCOPED_PER_SHOT_S = 60.0
 QC_SCOPES = ("full", "wave")
 
 
-def qc_scoped_timeout(n_shots: int) -> float:
-    """WP-S1: the scoped qc-audit child's timeout: lock wait + fixed + per shot, never above :data:`STEP_TIMEOUT_S`."""
-    return min(STEP_TIMEOUT_S, QC_INTAKE_LOCK_WAIT_S + QC_SCOPED_FIXED_S + QC_SCOPED_PER_SHOT_S * max(0, n_shots))
+# SPEED WP S2 qc_parallel_v1: up to this many scoped audits run at once (mirrors lane_runner.QC_WORKERS_DEFAULT) and
+# share the CPU (ASR), so each one's wall grows with them (bench: 682 s of 750 s for 6 shots, 895 s under extra load).
+QC_PARALLEL_WORKERS = 3
+
+
+def qc_scoped_timeout(n_shots: int, workers: int = 1) -> float:
+    """WP-S1: the scoped qc-audit child's timeout: lock wait + fixed + per shot, never above :data:`STEP_TIMEOUT_S`.
+    SPEED WP S2: ``workers`` concurrent audits (qc_parallel_v1 ON) scale it, still capped; ``workers=1`` = unchanged."""
+    base = QC_INTAKE_LOCK_WAIT_S + QC_SCOPED_FIXED_S + QC_SCOPED_PER_SHOT_S * max(0, n_shots)
+    return min(STEP_TIMEOUT_S, base * max(1, workers))
+
+
+def qc_parallel_on(project: Path) -> bool:
+    """SPEED WP S2: the Muse project's ``story_bible.json`` world_rules.qc_parallel_v1 is JSON ``true`` (the same switch
+    as ``muse_studio.cli._qc_parallel_on``); unreadable = off."""
+    try:
+        bible = json.loads((Path(project) / "story_bible.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    return isinstance(rules, dict) and rules.get("qc_parallel_v1") is True
 
 
 def _qc_engine_version() -> str:
@@ -2451,7 +2469,8 @@ def run_muse_cli(op: str, project: Path, *, timeout_s: float = STEP_TIMEOUT_S,
         if shots is not None:
             argv += ["--shots", ",".join(shots)]
             if scoped_audit_possible(project):   # a full fallback keeps the full timeout (a re-evaluation is long)
-                timeout_s = min(timeout_s, qc_scoped_timeout(len(shots)))
+                workers = QC_PARALLEL_WORKERS if qc_parallel_on(project) else 1
+                timeout_s = min(timeout_s, qc_scoped_timeout(len(shots), workers))
     elif op == "halt-resume":   # ``project`` is the lane's job dir for this op; bounded: intake must not block
         argv = [sys.executable, "-m", "muse_studio.cli", "halt-resume", "--job-dir", str(project)]
         timeout_s = min(timeout_s, HALT_RESUME_TIMEOUT_S)

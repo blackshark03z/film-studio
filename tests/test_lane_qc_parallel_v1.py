@@ -195,3 +195,37 @@ def test_state_save_is_unchanged_when_off(tmp_path):
     r._save_state_serialized = lambda: (_ for _ in ()).throw(AssertionError("serialized path used when off"))
     assert r._save_state() is True
     assert json.loads((Path(plan["logs_dir"]) / "runner_state.json").read_text(encoding="utf-8")) == {"n": 1}
+
+
+# ---- intake scoped qc-audit timeout (closes the S2 open Medium) ----------------------------------------------------
+def test_scoped_qc_timeout_scales_with_workers_only_when_on(monkeypatch, tmp_path):
+    import subprocess as sp
+    from film_pipeline.agentic import lane_intake as LI
+    seen: dict = {}
+
+    def fake_run(argv, **kw):
+        seen["timeout"] = kw.get("timeout")
+        return sp.CompletedProcess(argv, 0, "ok\n", "")
+    monkeypatch.setattr(LI.subprocess, "run", fake_run)
+    assert LI.qc_scoped_timeout(6) == LI.qc_scoped_timeout(6, 1) == 750          # OFF formula unchanged
+    assert LI.qc_scoped_timeout(1, 3) == (90 + 300 + 60) * 3 == 1350
+    assert LI.qc_scoped_timeout(6, 3) == LI.STEP_TIMEOUT_S == 1800.0              # capped
+    assert LI.QC_PARALLEL_WORKERS == LR.QC_WORKERS_DEFAULT
+    (tmp_path / "qc_audit_report.json").write_text(json.dumps({
+        "per_shot_qc": {}, "failed_or_missing": [],
+        "qc_cache": {"engine_version": LI._qc_engine_version()}}), encoding="utf-8")
+    shots = ["S1", "S2", "S3", "S4", "S5", "S6"]
+    LI.run_muse_cli("qc-audit", tmp_path, shots=shots)                           # no bible: OFF
+    assert seen["timeout"] == 750
+    bible = tmp_path / "story_bible.json"
+    for rules in ({"qc_parallel_v1": False}, {"qc_parallel_v1": "true"}, {}):
+        bible.write_text(json.dumps({"world_rules": rules}), encoding="utf-8")
+        LI.run_muse_cli("qc-audit", tmp_path, shots=shots)
+        assert seen["timeout"] == 750, rules
+    bible.write_text(json.dumps({"world_rules": {"qc_parallel_v1": True}}), encoding="utf-8")
+    LI.run_muse_cli("qc-audit", tmp_path, shots=shots)
+    assert seen["timeout"] == 1800.0
+    LI.run_muse_cli("qc-audit", tmp_path, shots=["S1"])
+    assert seen["timeout"] == 1350
+    LI.run_muse_cli("qc-audit", tmp_path)                                         # full audit: flat timeout as before
+    assert seen["timeout"] == LI.STEP_TIMEOUT_S
