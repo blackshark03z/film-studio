@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from muse_studio.core import blocking as blk, director_pass as dp, scene_row_review as SR
+from muse_studio.core import blocking as blk, director_pass as dp, framing_gate as FG, scene_row_review as SR
 from muse_studio.core.film_qc_engine import FilmQCEngine
 
 ANA, BOB, CAL = "CHAR_ANA", "CHAR_BOB", "CHAR_CAL"
@@ -112,6 +112,19 @@ def test_q06_inserted_shots_get_no_strand_with_the_flag_off():
     assert fills and not any("strand" in f for f in fills)
 
 
+def test_q06_a_strand_return_does_not_bring_back_who_left():
+    # Review r1 finding 4: the scene's authored cast came on again at every return to the main strand.
+    bb = bible()
+    bb["scene_blocking"] = {"SC1": {"present": [ANA, CAL]}}
+    beats = [beat(1, "Medium Shot", [ANA, CAL], blocking={"exits": [CAL]}), beat(2, "Medium Shot", [ANA]),
+             beat(3, "Medium Shot", [BOB], location="L2"), beat(4, "Medium Shot", [ANA])]
+    states = blk.resolve(bb, beats)
+    assert [s["scene"] for s in states] == ["SC1", "SC1", "SC1@L2", "SC1"]
+    assert states[1]["present"] == [ANA]
+    assert states[3]["present"] == [ANA]   # Cal walked out in beat 1 and stays gone
+    assert blk.resolve(bible(on=None), beats)[3]["present"] == [ANA, BOB]   # flag OFF keeps its old merged state
+
+
 # ------------------------------------------------------------------------------------------------- S11 group fill
 def three_people(extra=()):
     return [beat(1, "Wide Establishing Shot", [ANA]), beat(2, "Medium Shot", [ANA, BOB]),
@@ -208,6 +221,52 @@ def test_s11_three_in_frame_shot_counts_as_a_group_only_with_the_flag():
     assert blk.group_gaps(bible(), beats) == []
 
 
+def test_s11_no_fill_for_a_third_person_who_leaves_in_the_same_beat():
+    # Review r1 finding 5: the fill used the state at the START of the beat, so it showed Cal, who has left by then.
+    beats = three_people()
+    beats[3] = beat(4, "Medium Shot", [CAL], action="Cal arrives.", blocking={"exits": [CAL]})
+    assert blk.group_gaps(bible(), beats) == []
+    assert added(dp.run_director_pass(beats, bible(), CFG), "group") == []
+
+
+def test_s11_fill_uses_the_marks_the_beat_ends_on():
+    beats = three_people()
+    start = blk.resolve(bible(), beats)[3]["marks"][ANA]["side"]
+    end = blk.opposite_side(start)
+    beats[3] = beat(4, "Medium Shot", [CAL], action="Cal arrives.", blocking={"moves": {ANA: {"side": end}}})
+    r = dp.run_director_pass(beats, bible(), CFG)
+    fill = next(b for b in r["beats"] if b["beat_id"] == "B4__dp_group1")
+    assert f"Ana on screen-{end}" in fill["action_summary"] and f"Ana on screen-{start}" not in fill["action_summary"]
+
+
+def test_s11_a_wide_that_shows_nobody_does_not_satisfy_the_group():
+    # Review r1 finding 6: an establishing wide with characters_present == [] has nobody in frame.
+    beats = three_people()
+    beats[4] = beat(5, "Wide Shot", [])
+    assert len(blk.group_gaps(bible(), beats)) == 1
+    assert len(added(dp.run_director_pass(beats, bible(), CFG), "group")) == 1
+    beats[4] = beat(5, "Wide Shot", [ANA])   # one person listed: the wide puts the rest of the scene in frame
+    assert blk.group_gaps(bible(), beats) == []
+
+
+def test_s11_only_people_make_a_group():
+    # Review r1 finding 7: an animal or an extra is not one of the 3 people.
+    bb = bible()
+    bb["characters"] = CHARS[:2] + [{"id": "CHAR_DOG", "name": "Rex", "kind": "animal"}]
+    beats = [beat(1, "Medium Shot", [ANA]), beat(2, "Medium Shot", [BOB]),
+             beat(3, "Medium Shot", ["CHAR_DOG"]), beat(4, "Medium Close-up", [ANA])]
+    assert blk.group_gaps(bb, beats) == [] and blk.group_fill_findings(bb, beats) == []
+    assert added(dp.run_director_pass(beats, bb, CFG), "group") == []
+    assert [w for w in blk.lint(bb, beats) if w["code"] == "GROUP_SHOT_MISSING"] == []
+    bb["characters"] = CHARS + [{"id": "CHAR_DOG", "name": "Rex", "kind": "animal"}]   # three people and the dog
+    beats = three_people()
+    beats[3] = beat(4, "Medium Shot", [CAL, "CHAR_DOG"], action="Cal arrives.")
+    r = dp.run_director_pass(beats, bb, CFG)
+    assert len(added(r, "group")) == 1
+    fill = next(b for b in r["beats"] if b["beat_id"] == "B4__dp_group1")
+    assert fill["characters_present"] == [ANA, BOB, CAL]
+
+
 # ---------------------------------------------------------------------------------------------------- C08 size run
 def sized(*framings, **per):
     return [beat(i + 1, f, [ANA], **per.get(f"B{i + 1}", {})) for i, f in enumerate(framings)]
@@ -259,6 +318,13 @@ def test_c08_equal_sizes_are_shot_reverse_shot_not_a_reversal():
 def test_c08_scene_turn_beat_is_a_motive():
     beats = sized("Close-up", "Wide Shot", "Close-up", "Wide Shot", B3={"director_pass": {"scene_turn": True}})
     assert reversal_codes(beats) == []
+
+
+def test_c08_the_authors_scene_turn_is_a_motive_too():
+    # Review r1 finding 8: only director_pass.scene_turn was honoured, not the beat's own scene_turn.
+    beats = sized("Close-up", "Wide Shot", "Close-up", "Wide Shot", B3={"scene_turn": True})
+    assert reversal_codes(beats) == []
+    assert len(reversal_codes(sized("Close-up", "Wide Shot", "Close-up", "Wide Shot"))) == 1
 
 
 def test_c08_runs_are_judged_per_strand():
@@ -349,6 +415,40 @@ def test_lead_face_runs_through_the_director_pass():
     assert "lead_face_required" not in next(x for x in off["beats"] if x["beat_id"] == "B1")
 
 
+RESTAGED_CAMERA = "front three-quarter at eye level, camera in front of Ana so the face is readable"
+
+
+def test_lead_face_a_restaged_camera_keeps_the_face_gate_on():
+    b = talk(camera_angle=RESTAGED_CAMERA, action="Ana, seen from behind, faces the door.")
+    r = dp.run_director_pass([b], bible(), CFG)
+    out = next(x for x in r["beats"] if x["beat_id"] == "B1")
+    assert "lead_face_required" not in out
+    assert FG.assess(out, ANA, CHARS)["verdict"] == FG.OK
+
+
+def test_lead_face_a_beat_the_gate_will_restage_is_left_to_it():
+    b = talk(speaker=ANA, camera_angle="side-on profile of Ana")
+    assert FG.assess(b, ANA, CHARS)["verdict"] == FG.RESTAGE
+    assert marked(b) == ("unset", [])
+
+
+def lead_marked(b):
+    bb = {**bible(), "lead": ANA}
+    rows = dp._mark_lead_face([b], bb, dp._Cast(bb))
+    return b.get("lead_face_required", "unset"), rows
+
+
+def test_lead_face_ots_over_the_speakers_shoulder_onto_the_lead_keeps_the_gate_on():
+    b = talk("Over-the-shoulder Medium Shot", (ANA, BOB), speaker="Bob", camera_angle="over Bob's shoulder, onto Ana")
+    assert lead_marked(b) == ("unset", [])
+
+
+def test_lead_face_ots_over_the_leads_shoulder_while_another_speaks():
+    b = talk("Over-the-shoulder Medium Shot", (ANA, BOB), speaker="Bob", camera_angle="over Ana's shoulder, onto Bob")
+    v, rows = lead_marked(b)
+    assert v is False and "own shoulder" in rows[0]["reason"]
+
+
 # ------------------------------------------------------------------------------------------------------- flag OFF
 def _fixture():
     beats = [
@@ -431,6 +531,13 @@ def test_film_qc_axis_falls_back_to_the_chapter_without_a_blocking_scene():
 
 
 # -------------------------------------------------------------------------------- scene review: an intercut is one row
+def test_film_qc_axis_lock_does_not_split_when_a_shot_lacks_blocking():
+    bob = {**axis_shot(2, "SC1", "right", "L1"), "primary_character_id": BOB}
+    shots = [axis_shot(1, "SC1", "left", "L1"), bob, axis_shot(3, None, "right", "L1")]
+    assert [sid for sid, _ in axis_errors(shots, on=None)] == ["S3"]
+    assert [sid for sid, _ in axis_errors(shots, on=True)] == ["S3"]
+
+
 def intercut_shots(doc):
     beats = intercut()[:4]
     shots = [{"shot_id": b["shot_id"], "order": i + 1, "location": b["location"], "blocking": {"scene": st["scene"]}}

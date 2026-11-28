@@ -108,9 +108,15 @@ Files owned: `blocking.py`, `director_pass.py`. New tests: `src/muse_studio/test
 - S11 bridge skip: `_plan_groups` runs before `_plan_bridges` and passes `[(before_index, cast set)]`; a bridge is skipped when a
   group fill planned at or before its cut shows both speakers. Known edge: if the cap then drops the group fill, its bridge
   is not re-planned (group outranks bridge in the cap order, so this only happens when the cap is already exhausted by older classes).
-- S11 shot counting: with the flag a shot that frames 3+ characters also counts as showing the group (not only a wide).
+- S11 shot counting: with the flag a shot that frames 3+ people also counts as showing the group, and a wide counts only
+  when it lists at least one person (an establishing wide with nobody in frame does not).
+- S11 people and timing (Codex review r1, findings 5-7): only people count (`is_cast`: no animals, no extras; an id the
+  bible does not know counts as a person). The group row is the first beat that ENDS with 3+ people, its `present` and
+  `marks` are the state after the beat's `moves` and `exits`. Limit: 3 people together only during one beat in which a
+  person leaves give no warning and no fill.
 - Q06: strand names are reported in `states[i]["strand"]` only for scenes with 2+ strands. Strand state (`present`, marks,
-  derived, loc) is saved per strand while the base scene stays the same, so A,B,A restores A.
+  derived, loc) is saved per strand while the base scene stays the same, so A,B,A restores A. The authored opening cast
+  of a strand comes on once per scene (review r1, finding 4): a return to it never re-adds a person who left.
 - Q06 fills: `director_pass._inherit_strand` copies an authored `strand` from the anchor to every inserted shot at the same
   place (fills and line-split parts), flag on only.
 - Q06 consumer not changed (owned by G1): `preprod_director._op_scene_blocking` still accepts only `scene_keys`, so an
@@ -119,9 +125,14 @@ Files owned: `blocking.py`, `director_pass.py`. New tests: `src/muse_studio/test
   intercut stays ONE review row (decision: the cuts between strands are what an intercut review judges).
 - Wired (coordinator follow-up): `FilmQCEngine.validate_manifest_preflight` holds the first-seen 180-degree lock per
   `shot.blocking.scene` under the flag (chapter when the shot has none). A bible `axis_gaze` still locks the side film-wide.
-  The adjacent-pair `AXIS_JUMP_180` check (same chapter + location + character) is unchanged.
-- C08: exemption keys are `size_exception` (true or non-empty string) and `director_pass.scene_turn`; inserted fills and
+  The adjacent-pair `AXIS_JUMP_180` check (same chapter + location + character) is unchanged. The lock splits per strand
+  only for a character whose sided shots in the chapter ALL carry `blocking.scene` (review r1, finding 1); one shot
+  without it keeps that character on the chapter lock.
+- C08: exemption keys are `size_exception` (true or non-empty string), the author's `scene_turn` and `director_pass.scene_turn`; inserted fills and
   `cutaway_type` beats are not part of the sequence. `validate` adds `SIZE_REVERSAL` (WARN) only under the flag.
+- lead_face (review r1, findings 2-3): judged on the shot's lead (`studio_face.characters.shot_lead`), not on the speaker;
+  a close framing, a camera angle that already says "face is readable" (a restage) and a beat `framing_gate.assess`
+  will restage are left alone, so the gate stays on. OTS / from behind / side-on are read against the lead.
 - lead_face: the OTS rule uses its own regex on `framing / camera_angle / action_summary` (not `_secondary_re`, which also
   matches soft-focus text). `_names`, `_lead_back`, `_SIDE_ON_RE`, `_other_names` come from `framing_gate` by lazy import.
 - Hooks the coordinator wires at merge: `blocking.group_fill_findings(bible, beats)`,
