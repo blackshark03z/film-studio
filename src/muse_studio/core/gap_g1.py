@@ -186,22 +186,52 @@ _BLOW_SURE = re.compile(
 # verbs that also describe objects ("hits the table", "swings the door"): a blow only with a person / body target close by
 _BLOW_AMBIG = re.compile(
     r"\b(?:hit(?:s|ting)?|strik(?:e|es|ing)|struck|swing(?:s|ing)?|swung|lung(?:e|es|ed|ing)|slam(?:s|med|ming)?|"
-    r"bash(?:es|ed|ing)?)\b((?:\W+\w+){0,4})", re.I)
+    r"bash(?:es|ed|ing)?)\b", re.I)
 _TARGET = re.compile(r"\b(?:him|her|them|me|you|his|their|face|jaw|head|chest|stomach|gut|ribs|body|arm|shoulder|leg|"
                      r"man|woman|opponent|attacker|guard|fist|fists|nose|cheek|temple|throat)\b", re.I)
 _OBJECT = re.compile(r"\b(?:table|desk|door|gate|wall|ball|ground|dirt|bag|sack|box|crate|post|fence|bucket|chair|rope|"
                      r"engine|button|pillow|mat|tire|stone|can)\b", re.I)
+# the receiver's motion, not an attack: flung back, arms flailing (unless "at" someone), thrown into a thing, balance
+_RECOIL = re.compile(r"\W+(?:(?:back(?:ward)?s?|away)\b|(?:(?:both|his|her|their)\W+)+arms\b"
+                     r"(?!(?:\W+\w+){0,2}\W+at\b))", re.I)
+_COLLIDE = re.compile(r"\W+(?:(?:back(?:ward)?s?|hard)\W+)?(?:(?:into|against|onto)\W+(?:the|a|an)\W+(?:\w+\W+)??"
+                      r"(?:table|desk|door|gate|wall|ground|floor|dirt|post|fence|chair|rope|mat|tire|stone|crate)"
+                      r"|(?:onto|to)\W+the\W+(?:ground|floor|dirt|mat))\b", re.I)
+_BALANCE = re.compile(r"\bfor balance\b|\b(?:keep|catch|regain|find|recover)(?:s|es|ed|ing)?\s+(?:his|her|their)\s+"
+                      r"(?:balance|footing)\b|\bto\s+(?:stay|remain)\s+(?:upright|standing|on\s+(?:his|her|their)\s+feet)"
+                      r"\b|\bto\s+(?:steady|catch)\s+(?:himself|herself|themsel(?:f|ves))\b", re.I)
+# a swing / lunge followed by its contact ("swings his fist and punches him") is one blow, unless another try or
+# another actor comes between them; "swings at him" is an attempt of its own
+_WINDUP = re.compile(r"(?:swing|swung)\w*\b(?!\W+at\b)|lung", re.I)
+_NEW_TRY = re.compile(r"[.;!?]|\b(?:miss(?:es|ed|ing)?|again|another|second)\b", re.I)
+_JOIN = re.compile(r",|\b(?:and|then|as|while|before)\b", re.I)
+_NEW_ACTOR = re.compile(r"\b(?:(?i:he|she|they)|[A-Z][\w'’]*|(?i:the|a|an|other)\s+(?:\w+\s+)?"
+                        r"(?i:man|woman|boy|girl|guard|farmer|stranger|attacker|opponent|other))\b")
+
+
+def _same_blow(gap: str) -> bool:
+    if _NEW_TRY.search(gap):
+        return False
+    parts = _JOIN.split(gap)
+    return len(parts) == 1 or not _NEW_ACTOR.search(parts[-1])
 
 
 def blow_count(text: Any) -> int:
     t = _unquoted(text)
-    hits = set()
+    hits: Dict[int, Tuple[int, bool]] = {}   # start of the blow verb -> (its end, it is a wind-up)
     for m in _BLOW_SURE.finditer(t):
         tail = " ".join(re.findall(r"\w+", t[m.end():])[:4])
         if _TARGET.search(tail) or not _OBJECT.search(tail):   # "kicks the door" is no blow at a person
-            hits.add(m.start())
-    hits |= {m.start() for m in _BLOW_AMBIG.finditer(t) if _TARGET.search(m.group(1) or "")}
-    return len(hits)
+            hits[m.start()] = (m.end(), False)
+    for m in _BLOW_AMBIG.finditer(t):
+        tail = " ".join(re.findall(r"\w+", t[m.end():])[:4])
+        clause = re.split(r"[.;!?]|\b(?:and|then)\b", t[m.end():], maxsplit=1)[0]
+        if _TARGET.search(tail) and not (_RECOIL.match(t, m.end()) or _COLLIDE.match(t, m.end())
+                                         or _BALANCE.search(clause)):
+            hits[m.start()] = (m.end(), bool(_WINDUP.match(t, m.start())))
+    rows = sorted(hits.items())
+    merged = sum(1 for (_, (end, windup)), (nxt, _) in zip(rows, rows[1:]) if windup and _same_blow(t[end:nxt]))
+    return len(rows) - merged
 
 
 def combat_findings(beats: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -227,8 +257,27 @@ _ENTITY_RX = re.compile(r"(?<![\w-])(?<!hot )(" + "|".join(sorted(_KIND_OF, key=
                         + r")(?:es|s)?(?![\w-])", re.I)
 
 
+# the same nouns name food: "eats chicken", "a plate of fried chicken", "pig roast" put no animal on screen
+_FOOD_ANIMALS = ("chicken", "pig", "goat", "sheep", "cow", "ox", "buffalo")
+_COOKED = r"(?:fried|roast|roasted|grilled|boiled|steamed|smoked|barbecued|cooked|braised|stewed)"
+_FOOD_BEFORE = re.compile(
+    r"\b(?:" + _COOKED + r"|(?:eat(?:s|ing|en)?|ate|cook(?:s|ing)?|fr(?:y|ies|ying)|roast(?:s|ing)|grill(?:s|ed|ing)?|"
+    r"serv(?:es?|ed|ing)|order(?:s|ed|ing)?|chew(?:s|ed|ing)?|(?:plate|bowl|piece|slice|bite|serving|pot)s?\s+of)"
+    r"(?:\s+(?:a|an|the|some|more|his|her|their|my|our|cold|hot|warm|of|" + _COOKED + r"))*)\s+$", re.I)
+_FOOD_AFTER = re.compile(
+    r"\s+(?:soup|stew|rice|wings?|thighs?|drumsticks?|breasts?|meat|curry|sandwich(?:es)?|noodles?|broth|porridge|"
+    r"dinner|lunch|salad|roast|(?:(?:is|are|was|were|gets|being)\s+)?(?:eaten|served|cooked)|"
+    r"on\s+(?:the|a|his|her|their)\s+plates?)\b", re.I)
+
+
 def _words(text: Any) -> List[str]:
-    return [m.group(1).lower() for m in _ENTITY_RX.finditer(str(text or ""))]
+    t, out = str(text or ""), []
+    for m in _ENTITY_RX.finditer(t):
+        noun = m.group(1).lower()
+        if noun in _FOOD_ANIMALS and (_FOOD_BEFORE.search(t[:m.start()]) or _FOOD_AFTER.match(t, m.end())):
+            continue
+        out.append(noun)
+    return out
 
 
 def _prop_tokens(p: Mapping[str, Any]) -> set:
@@ -303,18 +352,22 @@ def entity_findings(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any]
         elif kind is None and _words(" ".join([str(p.get("name") or "")] + [str(k) for k in p.get("keywords") or []])):
             out.append(_row(ENTITY_FIELDS, "HARD", None, f"{pid} is a vehicle or an animal: set kind, look and state "
                             "(op prop; kind \"object\" if it is neither)", pid))
-    covered = set().union(*(_prop_tokens(p) for p in ledger)) if ledger else set()
+    elsewhere = _compiler()._prop_elsewhere   # the compiler drops a prop outside its `locations`: it covers nothing there
+    default_loc = _default_location(bible)
     seen: set = set()
     for b in beats:
+        loc = str(b.get("location") or default_loc)
+        covered = {t for p in ledger if not elsewhere(p, loc) for t in _prop_tokens(p)}
         for noun in _words(_unquoted(f"{b.get('action_summary') or ''} {b.get('opening_state') or ''}")):
-            if noun in seen:
+            if noun in seen or noun in covered:
                 continue
             seen.add(noun)
-            if noun not in covered:
-                out.append(_row(ENTITY_NOT_IN_LEDGER, "HARD", b.get("beat_id"),
-                                f"a {noun} ({_KIND_OF[noun]}) appears in the shot but no props_ledger entry covers it: "
-                                "add it with kind, look, state (op add_prop) so its look stays the same across scenes",
-                                noun))
+            away = [str(p.get("id")) for p in ledger if noun in _prop_tokens(p)]
+            fix = (f"{', '.join(away)} lists other `locations`: add {loc} to them (op prop)" if away
+                   else "add it with kind, look, state (op add_prop)")
+            out.append(_row(ENTITY_NOT_IN_LEDGER, "HARD", b.get("beat_id"),
+                            f"a {noun} ({_KIND_OF[noun]}) appears in the shot but no props_ledger entry covers it "
+                            f"in {loc}: {fix} so its look stays the same across scenes", noun))
     return out
 
 
@@ -341,19 +394,42 @@ def _op_add_prop(bible: Dict[str, Any], op: Mapping[str, Any]) -> Optional[str]:
 
 
 def seed_entity_states(bible: Dict[str, Any], beats: Sequence[Mapping[str, Any]]) -> None:
-    """A vehicle / animal with an authored ``state`` and no tracked window gets ``state_tracking[<first beat naming it>]``,
-    so its first shot shows the state through the existing prop-state path (later states are authored as today)."""
+    """A vehicle / animal with an authored ``state`` gets ``state_tracking[<first beat naming it in its locations>]``
+    unless a tracked window already applies at or before that beat, so its first shot shows the state through the
+    existing prop-state path (later states are authored as today)."""
+    try:
+        from . import causal_state as _causal
+    except ImportError:  # pragma: no cover - legacy flat import path
+        from core import causal_state as _causal
+    sc = _compiler()
+    match = _causal.window_matcher(bible, sc._match_window_key)
+    default_loc = _default_location(bible)
     for p in bible.get("props_ledger") or []:
         if not isinstance(p, dict) or p.get("kind") not in ENTITY_KINDS or not _text(p.get("state")):
             continue
-        if p.get("state_tracking"):
-            continue
+        track = p.get("state_tracking") if isinstance(p.get("state_tracking"), dict) else {}
         kws = [k.lower() for k in (p.get("keywords") or [p.get("name", "")]) if k]
-        for b in beats:
+        for i, b in enumerate(beats):
+            if sc._prop_elsewhere(p, str(b.get("location") or default_loc)):
+                continue
             text = f"{b.get('action_summary') or ''} {b.get('opening_state') or ''}".lower()
             if any(re.search(rf"\b{re.escape(k)}(?:es|s)?\b", text) for k in kws):
-                p["state_tracking"] = {str(b.get("beat_id")): p["state"].strip()}
+                if not any(any(match(str(k), e.get("chapter_id"), e.get("beat_id"))) for k in track for e in beats[:i + 1]):
+                    p["state_tracking"] = {str(b.get("beat_id")): p["state"].strip(), **track}
                 break
+
+
+def _compiler() -> Any:
+    try:   # lazy: screenplay_compiler imports this module
+        from .screenplay_compiler import ScreenplayCompiler
+    except ImportError:  # pragma: no cover - legacy flat import path
+        from core.screenplay_compiler import ScreenplayCompiler
+    return ScreenplayCompiler
+
+
+def _default_location(bible: Mapping[str, Any]) -> str:
+    """The compiler's location of a beat that names none: the first bible location."""
+    return next((str(x.get("id")) for x in bible.get("locations") or [] if isinstance(x, Mapping)), "")
 
 
 # ------------------------------------------------------------------------------------------------------ S05 weather
@@ -406,6 +482,17 @@ def authored_weather(bible: Mapping[str, Any], shot: Mapping[str, Any], beat: Ma
         return scene_map[bid]
     return variant_weather(bible, shot.get("location") or beat.get("location"),
                            shot.get("time_of_day") or beat.get("time_of_day"))
+
+
+def stamp_weather(shot: Dict[str, Any], bible: Mapping[str, Any], beat: Mapping[str, Any],
+                  scene_map: Mapping[str, str]) -> None:
+    """``shot["authored_weather"]``: the authored weather this shot's video uses (``continuity.weather`` > scene >
+    variant; "" = none), read by the variant plate prompt."""
+    cont = beat.get("continuity") if isinstance(beat.get("continuity"), Mapping) else {}
+    value = cont.get("weather")
+    if value is None:
+        value = authored_weather(bible, shot, beat, scene_map)
+    shot["authored_weather"] = value.strip() if isinstance(value, str) else ""
 
 
 def weather_findings(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any]) -> List[Dict[str, Any]]:
@@ -466,6 +553,15 @@ def emotion_carry(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) 
                 if _text(w.get("emotion_out")):
                     carried = w["emotion_out"].strip()
     return out
+
+
+def derived_cue(carry: Mapping[Tuple[str, str], str], beat_id: Any, char_id: Any,
+                char: Optional[Mapping[str, Any]], tone: str, emotion: Optional[str]) -> Optional[str]:
+    """The cue of a beat with no authored behaviour: the beat's own ``emotion`` (``emotion`` is not None: craft_s2_v1),
+    else the carried emotion, else a tone-text match. Without a carry this is ``persona.emotion_behaviour``."""
+    if emotion is not None:
+        return _persona.emotion_behaviour(char, tone, emotion) or carried_cue(carry, beat_id, char_id, char) or None
+    return carried_cue(carry, beat_id, char_id, char) or _persona.emotion_behaviour(char, tone)
 
 
 def carried_cue(carry: Mapping[Tuple[str, str], str], beat_id: Any, char_id: Any,

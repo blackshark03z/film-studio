@@ -69,6 +69,66 @@ def test_variant_plate_prompt_carries_light_and_weather(tmp_path):
     assert "motivated by one bare porch bulb" in prompt and "Weather: thin drizzle, wet ground." in prompt
 
 
+def _night_plate(p, bible, manifest):
+    plates = {k.kf_id: k for k in KeyframeComposer.plan_missing_location_plates(
+        bible, p / "assets" / "setups", manifest=manifest)}
+    return plates["LOC_YARD__night_plate"].prompt
+
+
+def _night_shots(manifest):
+    return [s for s in manifest["shots"] if s["location"] == "LOC_YARD" and s.get("time_of_day") == "night"]
+
+
+def test_the_variant_plate_uses_the_weather_of_its_video_shots(tmp_path):
+    beats = cf.beats()
+    for b in beats[8:11]:
+        b["time_of_day"] = "night"
+    keys = blocking.scene_keys(beats, _bible(NIGHT))
+    p, bible, manifest = _project(tmp_path)
+    bible["scene_weather"] = {k: "dry heat, dust" for k in keys[8:11]}
+    (p / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    _, _, manifest = ScreenplayCompiler.compile_project_dir(p)
+    assert _night_shots(manifest)
+    assert all("dry heat, dust" in s["continuity"]["sentence"] for s in _night_shots(manifest))
+    prompt = _night_plate(p, bible, manifest)
+    assert "Weather: dry heat, dust." in prompt and "drizzle" not in prompt
+
+
+def test_the_plate_names_no_weather_when_its_shots_disagree(tmp_path):
+    p, bible, manifest = _project(tmp_path)
+    shots = _night_shots(manifest)
+    assert len(shots) > 1
+    shots[0]["authored_weather"] = "fog"
+    assert "Weather:" not in _night_plate(p, bible, manifest)
+
+
+def test_the_shot_weather_stamp_follows_the_video_precedence():
+    bible = _bible(NIGHT)
+    shot = {"location": "LOC_YARD", "time_of_day": "night"}
+    for extra, want in (({}, NIGHT["weather"]), ({"continuity": {"weather": "fog"}}, "fog"),
+                        ({"continuity": {"weather": False}}, "")):
+        got = dict(shot)
+        g1.stamp_weather(got, bible, {"beat_id": "B9", **extra}, {})
+        assert got["authored_weather"] == want
+    got = dict(shot)
+    g1.stamp_weather(got, bible, {"beat_id": "B9"}, {"B9": "dry heat"})
+    assert got["authored_weather"] == "dry heat"
+
+
+def test_a_bridge_keeps_the_time_of_day_of_its_scene(tmp_path):
+    P, _, _ = _finished(tmp_path, flag=False)
+    beats, bible, segs = _state(P)
+    bible["world_rules"]["gap_g1_v1"] = True
+    beats[3]["time_of_day"] = "night"
+    nb, nbeats, _, errs = pd.apply_ops(bible, beats, [
+        {"op": "insert_bridge", "after": beats[3]["beat_id"], "why": "the reaction",
+         "fields": {"action_summary": "Bryce doubles over.", "opening_state": "Andre steadies himself.",
+                    "characters_present": ["CHAR_ANDRE", "CHAR_BRYCE"]}}], segs, open_keys={})
+    assert errs == []
+    ids = [b["beat_id"] for b in nbeats]
+    assert nbeats[ids.index(beats[3]["beat_id"]) + 1]["time_of_day"] == "night"
+
+
 def test_a_variant_without_source_or_practicals_is_a_finding():
     beats = [{"beat_id": "B1", "location": "LOC_YARD", "time_of_day": "night"},
              {"beat_id": "B2", "location": "LOC_YARD", "time_of_day": "night"}]

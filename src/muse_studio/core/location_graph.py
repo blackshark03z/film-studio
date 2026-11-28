@@ -427,7 +427,7 @@ def variant_plate_slots(bible: Mapping[str, Any], setups_dir: Path, manifest: Op
             continue
         loc = locs.get(loc_id) or {}
         light = g.variants[loc_id].get(v) or ""
-        weather = _variant_parts(_raw_variant(bible, loc_id, v))[3] if _g1_on(bible) else ""
+        weather = _plate_weather(bible, manifest, loc_id, v) if _g1_on(bible) else ""
         facts = "; ".join(str(f).rstrip(".") for f in loc.get("set_facts") or [] if f)
         prompt = (f"16:9 widescreen location plate: the same empty set as Image 1 ({_loc_name(bible, loc_id)}), the "
                   f"same camera position, framing and architecture, at {v.replace('_', ' ')}."
@@ -437,6 +437,17 @@ def variant_plate_slots(bible: Mapping[str, Any], setups_dir: Path, manifest: Op
                   + " Only the light and the sky change. Do NOT mirror or flip Image 1."
                   + " Strictly NO people, NO silhouettes, NO text, NO labels, NO watermarks, NO logos.")
         yield target.stem, target, [master], re.sub(r"\s+", " ", prompt).strip()
+
+
+def _plate_weather(bible: Mapping[str, Any], manifest: Optional[Mapping[str, Any]], loc_id: str, variant: str) -> str:
+    """gap_g1_v1: the weather the plate's shots are filmed in (``authored_weather``, stamped by the compiler); "" when
+    they differ, so the plate never contradicts a video prompt. An unstamped manifest reads the variant's own."""
+    seen = {_t(s.get("authored_weather")) for s in (manifest or {}).get("shots") or []
+            if isinstance(s, Mapping) and "authored_weather" in s and _t(s.get("location")) == loc_id
+            and norm_variant(s.get("time_of_day")) == variant}
+    if not seen:
+        return _variant_parts(_raw_variant(bible, loc_id, variant))[3]
+    return seen.pop() if len(seen) == 1 else ""
 
 
 def _raw_variant(bible: Mapping[str, Any], loc_id: str, variant: str) -> Any:

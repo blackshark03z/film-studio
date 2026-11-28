@@ -1,111 +1,94 @@
-# WP G1 "authoring fields" — design (2026-11-28, pre-GO)
+# WP G1 "authoring fields" — design and what shipped (2026-11-28, base 7e5bfa18)
 
 Flag: `world_rules.gap_g1_v1` — JSON `true` only, default OFF. Items: F04 Q12 S22 S21 S05 H24
-(evidence: `GAP_S2_REMEASURE_20261128.md`). Status: DESIGN ONLY, no code yet (waiting for `GO base=<sha>`).
+(evidence: `GAP_S2_REMEASURE_20261128.md`). Status: implemented, offline tests only. Not run on a real film; no model
+answer, Muse or Flow send.
 
 ## Shape of the change
-- One new module `src/muse_studio/core/gap_g1.py` (stdlib only) owns every rule: `enabled(bible)`, the finding
-  functions, the carry resolvers. Existing files get thin hooks guarded by `gap_g1.enabled(bible)` so a merge
-  conflict with the other WPs stays small. No edit to blocking.py, director_pass.py, causal_state.py, ref_pack.py,
-  keyframe_composer.py, studio_face/, lane_runner.py, master_assembler.py. screenplay_compiler.py: one pre-loop line and
-  one line inside the persona-cue block (Q12), each calling a gap_g1 function.
-- Findings are `preprod_review.code_checks` rows (WARN = S2; the model-first director fixes every severity), appended
-  at the end of `code_checks` only when the flag is on. Director ops are added to `OPS` only when the flag is on
-  (`apply_ops` rejects them with the flag off, as an unknown op does today); the director task text gets one extra
-  block `_RULES_G1` appended only when the flag is on.
-- Flag OFF = byte-identical. Proof test: a fixture that carries ALL G1 authoring data (motifs, vehicle prop with
-  kind/look/state, dict-valued time variants, `emotion_in/out` windows, `scene_weather`, a two-blow beat) is run through
-  code_checks, apply_ops, lighting_for, take_chaining states, build_story_bible and the persona cue with the flag
-  absent / `false`; the output must equal the output of the same fixture with the G1 data stripped, and contain no G1
-  finding code. Flag ON must differ in exactly the intended way (asserted per item).
+- `src/muse_studio/core/gap_g1.py` owns the rules: `enabled(bible)`, findings, ops, carry resolvers. It imports
+  `persona` (and `blocking` lazily for scene keys).
+- Thin flag-guarded hooks: `preprod.py` (bible rules/schema/validate/build, `treatment.md`), `preprod_review.py`
+  (rows + checks version), `preprod_director.py` (ops, attrs, state seeding, task block), `location_graph.py` (variant
+  object, plate weather, light review row; it has its own inline flag check), `take_chaining.py` (weather precedence),
+  `screenplay_compiler.py` (+6 lines: Q12 cue, S05 weather stamp).
+- No edit to blocking.py, director_pass.py, causal_state.py, ref_pack.py, keyframe_composer.py, studio_face/,
+  lane_runner.py, master_assembler.py.
+- Review rows are added in `review_gate` (`preprod_review._g1_rows`), not inside `code_checks`.
+- `insert_bridge` copies `time_of_day` from the scene it joins (flag ON), so a split night beat stays night.
+- Director ops `motif`, `scene_weather`, `add_prop` exist only with the flag. A replayed patch that holds them does
+  nothing once the flag is off.
 
-## F04 motif plant/payoff check
-- Field: `treatment.motifs[] = {motif, plant, payoff}` today only goes to `treatment.md`, invisible to review. With the
-  flag, `build_story_bible` also copies the rows to `story_bible.motifs[] = {motif, plant, payoff, plant_beat?,
-  payoff_beat?}` (text kept verbatim; beat ids optional, authored by the director).
-- Validated: `gap_g1.motif_findings(beats, bible)` -> `MOTIF_NO_PAYOFF` (plant text, no payoff), `MOTIF_NO_PLANT`
-  (payoff text, no plant), `MOTIF_UNMAPPED` (both texts, `plant_beat`/`payoff_beat` missing), `MOTIF_ORDER`
-  (a mapped beat is not in the package, or plant is not before payoff). Hook: end of `preprod_review.code_checks`.
-- Fix path: director op `motif {index, plant?, payoff?, plant_beat?, payoff_beat?}` (beat ids must exist, plant before
-  payoff, text only from the film's own wording) rewrites `bible.motifs[index]`; replay re-applies it like `must_show`.
-- Consumed: `treatment.md` motifs list is rewritten from `bible.motifs` at `finish` (flag ON) so the treatment and
-  the checked rows cannot disagree.
-- Tests: no payoff / no plant / unmapped / order findings fire; the `motif` op clears them; flag OFF no code appears.
+## Severity
+| Finding | Severity |
+|---|---|
+| `BODY_ACTION_MULTI_BLOW` (S21), `ENTITY_LEDGER_FIELDS`, `ENTITY_NOT_IN_LEDGER` (S22) | HARD |
+| `MOTIF_*` (F04), `WEATHER_UNAUTHORED` (S05), `LOCATION_LIGHT_SOURCE_MISSING` (H24) | WARN |
+
+A HARD finding cannot be waived: for a false positive the director rewords the beat (`set`) or sets the prop's `kind`
+to `"object"`.
+
+## F04 motif plant/payoff
+- Flag ON: `build_story_bible` copies `treatment.motifs` to `story_bible.motifs[] = {motif, plant, payoff, plant_beat?,
+  payoff_beat?}`. A row without plant and payoff stays, so review reports it.
+- Findings `MOTIF_NO_PAYOFF`, `MOTIF_NO_PLANT`, `MOTIF_UNMAPPED`, `MOTIF_ORDER`.
+- Op `motif {index, plant?, payoff?, plant_beat?, payoff_beat?}`. `finish` writes `treatment.md` from the patched
+  `bible.motifs`.
 
 ## Q12 emotion_in / emotion_out
-- Field: `characters[].character_state[window]` gains `emotion_in` / `emotion_out` (same windows as injury/wet/...:
-  beat id or chapter id). `_op_character_state` accepts them only with the flag (`CHAR_ATTRS` unchanged, so
-  `causal_state._char_ledger` ignores them — asserted by a test, no causal_state edit).
-- Carry: `persona.emotion_carry(bible, beats) -> {(beat_id, char_id): emotion}`: walking beats in order, a window's
-  `emotion_in` applies to that beat, its `emotion_out` is the carried state for every following beat until another
-  window sets one; a chapter window applies at the chapter's first beat (reset).
-- Consumed: `screenplay_compiler` persona-cue block (needs `persona_v1`): precedence authored `performance` /
-  `visible_behavior` > carried emotion (`persona.emotion_behaviour(char, emotion)` when the character's `emotion_line`
-  names it, else "carrying <emotion>") > the text-matched cue (P04 weak path). Flag OFF: unchanged.
-- Fix path: director task text asks `character_state` windows with `emotion_in/out` when a beat changes a mood.
-- Tests: op accepts/rejects, carry across 3 beats and a chapter reset, compile prompt of beat N+2 carries beat N's
-  `emotion_out`, authored `performance` still wins, flag OFF prompt identical, causal ledger ignores the keys.
+- `character_state[window]` attrs accept the two keys (`CHAR_ATTRS` unchanged; the causal ledger ignores them).
+- `emotion_carry`: a beat window's `emotion_in` applies to that beat; `emotion_out` carries on until another window
+  sets one; a chapter window applies at the chapter's first beat.
+- Cue in the persona-cue block, so it needs `persona_v1` or `craft_s2_v1`. Precedence: authored `performance` /
+  `visible_behavior` > carried emotion (the `emotion_line` behaviour, else `carrying <emotion>`) > text-matched cue
+  (`gap_g1.derived_cue`). With `craft_s2_v1` the beat's own `emotion` still comes first. No carried cue on a
+  listening shot.
 
 ## S22 vehicle / animal ledger
-- Field: `props_ledger[]` entry gains `kind` (`object|vehicle|animal`), `look`, `state` (state at first sighting).
-  Schema text + `validate_bible` (flag ON): invalid `kind` = error; `kind` vehicle/animal without `look` or `state` = error
-  (answer rejected, the model rewrites). `build_story_bible` keeps the three fields and, for vehicle/animal, sets
-  `description = look` (the compiler's existing "Prop detail: <description>" then repeats the same look in every shot
-  where the id matches — kept by id across scenes, no compiler edit).
-- Review: `ENTITY_LEDGER_FIELDS` (vehicle/animal entry missing look/state, or a ledger entry whose name/keywords are a
-  vehicle/animal word without `kind`), `ENTITY_NOT_IN_LEDGER` (a beat names a vehicle/animal word that no ledger entry
-  covers; once per noun, first beat).
-- Fix path: op `prop` accepts `kind/look/state` (the "needs locations and/or holder_tracking" rule relaxed when one
-  of them is given); new op `add_prop {id, name, kind, look, state, keywords}` for the unledgered entity.
-- State carry: `gap_g1.seed_entity_states(bible, beats)` (end of `apply_ops`, flag ON) writes
-  `state_tracking[<first beat naming it>] = state` when no window exists at/before that beat, so the first shot shows the
-  state through the existing prop-state path; later states are authored `prop_states` as today.
-- Tests: schema/validate errors, build keeps fields + description, review findings, `add_prop`/`prop` clear them, seeding,
-  two scenes both carry the same look.
+- `props_ledger[]` gains `kind` (`object|vehicle|animal`), `look`, `state`; answer validation rejects a vehicle/animal
+  without them. For vehicle/animal `description = look`, so the compiler's prop detail repeats it in every matching shot.
+- `ENTITY_LEDGER_FIELDS`, `ENTITY_NOT_IN_LEDGER` (once per noun, first uncovered beat; quoted dialogue, "hot dog",
+  hyphen compounds and food — "fried chicken", "eats pork"-style context for chicken/pig/goat/sheep/cow/ox/buffalo —
+  excluded). A ledger entry covers a beat only in its `locations` (the compiler's rule); the finding names the entry
+  that lists other locations. Fix: op `prop` (`prop_id`, `kind/look/state`) or `add_prop {id, name, kind, look, state,
+  keywords}`.
+- `seed_entity_states`: the authored `state` becomes `state_tracking` at the first beat naming the entity (whole word,
+  in the prop's `locations`), also when `state_tracking` exists, unless one of its windows already applies at or
+  before that beat.
+- The nouns are a fixed English list; an unlisted vehicle or animal is not detected.
 
 ## S21 one blow + reaction per shot
-- Rule: `gap_g1.combat_findings(beats)` -> `BODY_ACTION_MULTI_BLOW` when one beat's `action_summary` holds >= 2 distinct
-  blow verbs (punch/hit/strike/slap/kick/shove/tackle/lunge/swing/stab/headbutt/elbow/knee, with block/dodge/duck
-  counted as a reaction, not a blow); one blow + its reaction is fine.
-- Fix path (same flag): the director prompt block says: split it — `set` the beat to the first blow + reaction and
-  `insert_bridge` after it for the next blow + reaction (or `split` by segments when the beat has several). The
-  existing generability AMBER rating is untouched; the new finding is what drives the split.
-- Tests: finding fires for two blows, not for blow + reaction, not for a hug/handshake; a `set` + `insert_bridge`
-  patch applied through `apply_ops` leaves no `BODY_ACTION_MULTI_BLOW`.
+- Counts blow verbs outside quotes. Sure verbs (punch, slap, kick, shove, ...) are ignored when only an object follows
+  ("kicks the door"); ambiguous verbs (hit, swing, lunge, ...) count only with a person/body target close by.
+- A swing / lunge directly followed by its contact ("swings his fist and punches him") is one blow, unless a
+  miss / "again" / sentence break or another actor comes between. "swings at him" is an attempt of its own. The
+  receiver's recoil (flung back, arms flailing, slammed into a wall, "to keep his balance") is no second blow.
+- Fix: `set` the beat to the first blow + reaction, `insert_bridge` for each further one. Word heuristic: it can miss
+  a blow told without a listed verb.
 
 ## S05 authored weather
-- Field: (a) per scene: `bible.scene_weather = {scene_key: text}` via op `scene_weather {scene_id, weather}` (key =
-  `blocking.scene_keys`, as `scene_blocking`); (b) per variant: `location_graph...time_variants[v] = {..., weather}`
-  (see H24).
-- Consumed: `take_chaining` weather precedence with the flag: explicit `continuity.weather` > `scene_weather[beat.scene_id]`
-  > the shot's time-variant `weather` > keyword inference > inherit (inference becomes the fallback only). The value
-  lands in the state's `weather`, which is the one `Continuity (...)` sentence of both the still and the video prompt.
-  The variant plate prompt (`location_graph.variant_plate_slots`) adds `Weather: <text>` from the same variant.
-- Review: `WEATHER_UNAUTHORED` (flag ON, exterior scene — location look not matching take_chaining's indoor test — with
-  neither `scene_weather` nor a variant weather): the director fixes it with `scene_weather`.
-- Tests: precedence order, still and video continuity sentence both carry it, plate prompt carries it, finding + op,
-  flag OFF states identical (also `DERIVATION` unchanged).
+- `bible.scene_weather = {scene_key: text}` (op `scene_weather`) or `time_variants[v].weather`.
+- take_chaining precedence: `continuity.weather` > scene weather > variant weather > keyword inference > indoors >
+  inherit. `DERIVATION` unchanged.
+- `WEATHER_UNAUTHORED` per outdoor scene. The plate `Weather:` line needs `location_graph_v1`; it reads the
+  `authored_weather` the compiler stamps on each shot (same precedence as the video), names none when the shots of one
+  variant disagree, and falls back to the variant's weather for a manifest without the stamp.
 
-## H24 light source / practicals per variant
-- Field: `time_variants[v]` may be an object `{light, source, practicals[], weather}` besides today's string. `location_graph.parse`
-  keeps `g.variants[loc][v]` as ONE composed text (`<light>; motivated by <source>; practicals: a, b`) so every
-  existing consumer (`lighting_for`, variant plate prompt) carries it unchanged — and only with the flag; with the flag
-  OFF a dict value parses to "" as today.
-- Consumed: `lighting_for` -> compiler `lighting_mood` (still + video prompt). The "<time> light" fallback stays only for a
-  variant with no authored text.
-- Review: `LOCATION_LIGHT_SOURCE_MISSING` for a variant a shot uses that has no authored source/practicals (string-only or
-  empty), so the fallback is a finding, not silent. `_op_location_graph` already validates through `parse`, so the director's
-  `location_graph` op carries the object form.
-- Tests: parse composes, `lighting_for` returns source + practicals, compiled prompt has them instead of "night light",
-  finding fires for a string-only variant and clears for an object, flag OFF dict parses to "" (unchanged).
+## H24 light source / practicals
+- `time_variants[v]` may be `{light, source, practicals[], weather}`; composed to `<light>; motivated by <source>;
+  practicals: a, b`, carried by `lighting_for` into still, video and variant plate prompts. Needs `location_graph_v1`.
+- `LOCATION_LIGHT_SOURCE_MISSING` once per used location variant without source and practicals.
 
-## Test files (new)
-`src/muse_studio/tests/test_gap_g1_*.py`: `_motif`, `_emotion`, `_entity`, `_combat`, `_weather_light`, `_flag_off`.
-Run: the new files + test_wp_mf_preprod_director, test_preprod_review, test_location_graph_v1, test_take_chaining,
-test_wp_c_r_addressee_persona, test_wp_e_character_state, test_wp_j_payoff_carriers, test_wp_mf_preprod_carry,
-tests/test_m3_import_boundary.py.
+## Tests
+`src/muse_studio/tests/test_gap_g1_{motif,emotion,entity,combat,weather_light,flag_off}.py`. `_flag_off` compares a
+fixture carrying all G1 data with the stripped fixture: manifest shots, KF plan and plate plan (flag absent / false /
+"true" / 1), review rows and checks version (false). It also checks the bible task is the same with the flag false or
+absent, and that G1 ops are rejected without the flag.
 
-## Open choices (made here, say if wrong)
-- Findings are WARN (S2); none is HARD, so no G1 rule can block a film that has the flag ON by itself.
-- Q12 cue needs `persona_v1` (the cue lives in that block); not made independent.
-- S22 `description` is overwritten by `look` only for vehicle/animal with the flag.
+## Codex review r1 (2026-11-28)
+Fixed: blow wind-up / recoil, food nouns, emotion precedence, seeding with existing tracking, ledger locations, plate
+weather precedence, bridge time_of_day. WONTFIX: `code_version()` hashes every `core` module by design (a code change
+re-runs finish + review for `mf_pipeline_v2` films; `test_wp_mf2_preprod.py::test_fingerprint_carries_the_code_version_only_with_the_flag`).
+
+## Open
+- Not exercised with a real model: whether it fills the new fields from the prompt rules, and how often the S21 / S22
+  word heuristics fire falsely on a real script.

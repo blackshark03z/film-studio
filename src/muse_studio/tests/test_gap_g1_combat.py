@@ -31,6 +31,35 @@ def test_one_blow_or_no_fight_is_fine(text):
     assert g1.blow_count(text) <= 1
 
 
+@pytest.mark.parametrize("text", [
+    "Andre swings his fist and punches Bryce in the jaw.",
+    "Andre lunges forward and tackles him.",
+    "Andre swings his arm and hits him.",
+])
+def test_a_wind_up_and_its_contact_are_one_blow(text):
+    assert g1.blow_count(text) == 1
+
+
+@pytest.mark.parametrize("text", [
+    "Andre shoves Bryce in the chest; Bryce swings his arms to keep his balance.",
+    "Andre punches Bryce, who slams into the wall, his arm flailing.",
+])
+def test_the_receivers_recoil_is_no_second_blow(text):
+    assert g1.blow_count(text) == 1
+
+
+@pytest.mark.parametrize("text", [
+    "Andre swings at him, and Bryce kicks him.",
+    "Andre swings at him and kicks him.",
+    "Andre swings at his head, misses, and punches him in the gut.",
+    "Andre punches him in the jaw and swings at him again.",
+    "Andre slams him into the wall and punches him in the gut.",
+    "Andre lunges at Bryce, punches him in the gut and kicks him.",
+])
+def test_two_attacks_stay_two_blows(text):
+    assert g1.blow_count(text) == 2
+
+
 def _rows(bible, beats):
     return [f for f in rv._g1_rows(bible, beats) if f["class"] == g1.MULTI_BLOW]
 
