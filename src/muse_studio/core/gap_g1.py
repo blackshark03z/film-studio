@@ -197,6 +197,11 @@ _RECOIL = re.compile(r"\W+(?:(?:back(?:ward)?s?|away)\b|(?:(?:both|his|her|their
 _COLLIDE = re.compile(r"\W+(?:(?:back(?:ward)?s?|hard)\W+)?(?:(?:into|against|onto)\W+(?:the|a|an)\W+(?:\w+\W+)??"
                       r"(?:table|desk|door|gate|wall|ground|floor|dirt|post|fence|chair|rope|mat|tire|stone|crate)"
                       r"|(?:onto|to)\W+the\W+(?:ground|floor|dirt|mat))\b", re.I)
+# the receiver's own body part meeting a thing ("hits his shoulder against the wall"): a collision, not a blow
+_SELF_HIT = re.compile(r"\W+(?:his|her|their)\W+(?:\w+\W+)?(?:head|shoulder|back|arm|elbow|knee|hip|face|body|leg|side|"
+                       r"skull|ribs|temple)\W+(?:against|into|on|onto)\W+(?:the|a|an)\W+(?:\w+\W+)??"
+                       r"(?:table|desk|door|gate|wall|ground|floor|dirt|post|fence|chair|rope|mat|tire|stone|crate|"
+                       r"frame|railing|bench)\b", re.I)
 _BALANCE = re.compile(r"\bfor balance\b|\b(?:keep|catch|regain|find|recover)(?:s|es|ed|ing)?\s+(?:his|her|their)\s+"
                       r"(?:balance|footing)\b|\bto\s+(?:stay|remain)\s+(?:upright|standing|on\s+(?:his|her|their)\s+feet)"
                       r"\b|\bto\s+(?:steady|catch)\s+(?:himself|herself|themsel(?:f|ves))\b", re.I)
@@ -227,7 +232,7 @@ def blow_count(text: Any) -> int:
         tail = " ".join(re.findall(r"\w+", t[m.end():])[:4])
         clause = re.split(r"[.;!?]|\b(?:and|then)\b", t[m.end():], maxsplit=1)[0]
         if _TARGET.search(tail) and not (_RECOIL.match(t, m.end()) or _COLLIDE.match(t, m.end())
-                                         or _BALANCE.search(clause)):
+                                         or _SELF_HIT.match(t, m.end()) or _BALANCE.search(clause)):
             hits[m.start()] = (m.end(), bool(_WINDUP.match(t, m.start())))
     rows = sorted(hits.items())
     merged = sum(1 for (_, (end, windup)), (nxt, _) in zip(rows, rows[1:]) if windup and _same_blow(t[end:nxt]))
