@@ -37,12 +37,12 @@ def _clip(path: Path, rgb_hex: str, secs: int = 3, freq: int = 440) -> Path:
     return path
 
 
-def _project(tmp: Path):
+def _project(tmp: Path, bright: str = "a0a0a0"):
     src = tmp / "src"
     src.mkdir(parents=True, exist_ok=True)
     clips = {
         "N1": _clip(src / "dark.mp4", "2a2a2a", secs=4, freq=330),      # below the night floor: relifted
-        "D1": _clip(src / "bright.mp4", "a0a0a0", secs=3, freq=550),    # above its floor: untouched
+        "D1": _clip(src / "bright.mp4", bright, secs=3, freq=550),    # above its floor: untouched
         "N2": _clip(src / "vdark.mp4", "101010", secs=3, freq=440),     # lift cap: stays dark (warning)
     }
     shots = [
@@ -56,8 +56,8 @@ def _project(tmp: Path):
     return {"shots": shots}, clips
 
 
-def _assemble(tmp: Path, out_dir: Path, fast: bool):
-    manifest, clips = _project(tmp)
+def _assemble(tmp: Path, out_dir: Path, fast: bool, bright: str = "a0a0a0"):
+    manifest, clips = _project(tmp, bright)
     bible = {"film_title": "Golden Barn", "world_rules": {"assemble_fast_v1": True} if fast else {}}
     return MasterAssembler.assemble_project(
         shots_manifest=manifest, clip_paths_by_shot=clips, output_mp4=out_dir / "m.mp4", story_bible=bible,
@@ -134,6 +134,127 @@ def test_flag_off_matches_golden_commands_and_bytes(tmp_path: Path):
         pytest.skip(f"golden recorded with {golden['ffmpeg']!r}, this machine has {got['ffmpeg']!r}")
     assert [list(c) for c in got["commands"]] == golden["commands"]
     assert got["outputs"] == golden["outputs"]
+
+
+# ---------- invariant 2: flag ON keeps length, streams, loudness, exposure outcome, stems ----------
+
+def _streams(p: Path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height,sample_rate,channels",
+         "-of", "json", str(p)], capture_output=True, text=True, check=True,
+    ).stdout
+    return sorted(json.dumps(s, sort_keys=True) for s in json.loads(out)["streams"])
+
+
+@needs_ffmpeg
+def test_flag_on_keeps_length_streams_loudness_and_exposure(tmp_path: Path):
+    off = _assemble(tmp_path / "a", tmp_path / "off", fast=False)
+    on = _assemble(tmp_path / "b", tmp_path / "on", fast=True)
+    assert "assemble_fast" not in off and on["assemble_fast"]["version"] == MasterAssembler.FAST_NORM_CACHE_VERSION
+    assert abs(on["duration_s"] - off["duration_s"]) <= 0.05
+    assert _streams(Path(on["master_mp4"])) == _streams(Path(off["master_mp4"]))
+    for k in ("integrated_lufs", "true_peak_dbfs"):
+        assert abs(on["ebur128"][k] - off["ebur128"][k]) <= 0.1, k
+    assert on["loudness_ok"] == off["loudness_ok"]
+    assert on["stem_ok"] == off["stem_ok"] is True
+    # same exposure decisions: N1 relifted, D1 untouched, N2 at the lift cap; means within one Y step
+    assert sorted(on["exposure"]["relifted"]) == sorted(off["exposure"]["relifted"])
+    assert on["exposure"]["relift_skipped"] == off["exposure"]["relift_skipped"]
+    for sid, y in off["exposure"]["clip_mean_y"].items():
+        assert abs(on["exposure"]["clip_mean_y"][sid] - y) <= 1.0, sid
+    def kinds(ws):
+        return sorted(w["code"] if isinstance(w, dict) else str(w).split(":")[0] for w in ws)
+    assert kinds(on["qc_warnings"]) == kinds(off["qc_warnings"])
+    norm = on["assemble_fast"]["normalise"]
+    # the probe decided the relift before the one encode: no clip needed the encode-measure-re-encode fallback
+    assert norm["cache_hits"] == 0 and norm["fallback_relifts"] == 0
+    assert norm["probe_relifts"] == len(on["exposure"]["relifted"]) >= 1
+
+
+# ---------- invariant 3: normalised clips are cached by content; any change or tampering re-encodes ----------
+
+@needs_ffmpeg
+def test_flag_on_cache_hit_then_miss_on_input_change_or_tamper(tmp_path: Path):
+    out = tmp_path / "on"
+    first = _assemble(tmp_path, out, fast=True)
+    norm_dir = out / "_build_m" / "normalized_clips"
+    before = {p.name: _sha(p) for p in norm_dir.glob("norm_*.mp4")}
+    assert len(before) == 3 and first["assemble_fast"]["normalise"]["cache_hits"] == 0
+
+    second = _assemble(tmp_path, out, fast=True)
+    assert second["assemble_fast"]["normalise"]["cache_hits"] == 3
+    assert {p.name: _sha(p) for p in norm_dir.glob("norm_*.mp4")} == before
+    assert second["exposure"]["relifted"] == first["exposure"]["relifted"]
+    assert abs(second["ebur128"]["integrated_lufs"] - first["ebur128"]["integrated_lufs"]) <= 0.1
+
+    # tamper one normalised clip: its recorded bytes no longer match -> re-encoded, others still hit
+    victim = sorted(norm_dir.glob("norm_*.mp4"))[0]
+    victim.write_bytes(victim.read_bytes()[:-100])
+    third = _assemble(tmp_path, out, fast=True)
+    assert third["assemble_fast"]["normalise"]["cache_hits"] == 2
+    assert _sha(victim) == before[victim.name]
+
+    # change one source clip's content (same path): its key changes -> re-encoded, others still hit
+    fourth = _assemble(tmp_path, out, fast=True, bright="a4a4a4")
+    assert fourth["assemble_fast"]["normalise"]["cache_hits"] == 2
+    assert fourth["assemble_fast"]["normalise"]["per_clip"]["D1"]["how"] != "hit"
+
+
+@needs_ffmpeg
+def test_cache_key_tracks_input_content_not_path(tmp_path: Path):
+    a = _clip(tmp_path / "a.mp4", "2a2a2a", secs=2)
+    b = _clip(tmp_path / "b.mp4", "2a2a2a", secs=2)           # same bytes, other path
+    c = _clip(tmp_path / "c.mp4", "2b2b2b", secs=2)           # other bytes
+    assert _sha(a) == _sha(b) != _sha(c)
+
+    def job(src: Path, out: str):
+        return {"cmd_norm": ["ffmpeg", "-y", "-i", str(src), "-vf", "null", str(tmp_path / out)],
+                "base_vf": "null", "floor_y": 40.0, "grade_args": [1, 2, "m", True, False, False, 2.0],
+                "vc_shot": {"shot_id": "X"}, "clip_dur": 2.0, "raw_clip": src, "trim_in": 0.0,
+                "add_fade_in": False}
+
+    k = MasterAssembler._fast_norm_cache_key
+    assert k(job(a, "o1.mp4"), False, "v") == k(job(b, "o2.mp4"), False, "v")
+    assert k(job(a, "o1.mp4"), False, "v") != k(job(c, "o1.mp4"), False, "v")
+    assert k(job(a, "o1.mp4"), False, "v") != k(job(a, "o1.mp4"), True, "v")     # scene grade
+    assert k(job(a, "o1.mp4"), False, "v") != k(job(a, "o1.mp4"), False, "w")    # ffmpeg build
+    j = job(a, "o1.mp4")
+    j["floor_y"] = 41.0
+    assert k(j, False, "v") != k(job(a, "o1.mp4"), False, "v")
+
+
+# ---------- invariant 4: the fast meters read the same numbers as the OFF meters ----------
+
+@needs_ffmpeg
+def test_ebur128_gain_meter_and_audio_only_measures_match(tmp_path: Path):
+    clip = _clip(tmp_path / "c.mp4", "505050", secs=6, freq=500)
+    wav = tmp_path / "c.wav"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(clip), "-ac", "2", "-ar", "48000", str(wav)], check=True)
+    ref = DeliveryPackager.measure_constant_gain(wav, -16.0, -1.5)
+    fast = DeliveryPackager.measure_constant_gain_ebur128(wav, -16.0, -1.5)
+    assert ref is not None and fast is not None and set(fast) == set(ref)
+    assert abs(fast["input_i"] - ref["input_i"]) <= 0.1
+    assert abs(fast["input_tp"] - ref["input_tp"]) <= 0.1
+    assert abs(fast["gain_db"] - ref["gain_db"]) <= 0.1 and fast["peak_limited"] == ref["peak_limited"]
+    full = MasterAssembler.measure_ebur128(clip)
+    ao = MasterAssembler.measure_ebur128(clip, audio_only=True)
+    assert full == ao
+    assert MasterAssembler._null_residual_db(clip, [wav]) == MasterAssembler._null_residual_db(
+        clip, [wav], audio_only=True)
+
+
+@needs_ffmpeg
+def test_probe_luma_matches_encoded_mean(tmp_path: Path):
+    src = _clip(tmp_path / "s.mp4", "404040", secs=3)
+    out = tmp_path / "o.mp4"
+    cmd = ["ffmpeg", "-y", "-i", str(src), "-filter_complex", "[0:v]eq=gamma=1.3[v];[0:a]anull[aout]",
+           "-map", "[v]", "-map", "[aout]", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+           "-pix_fmt", "yuv420p", "-c:a", "aac", str(out)]
+    y_probe = MasterAssembler._probe_norm_luma(cmd, 3.0)
+    subprocess.run(cmd, check=True, capture_output=True)
+    y_enc = ex.mean_luma_limited(out)
+    assert y_probe is not None and y_enc is not None
+    assert abs(y_probe - y_enc) <= MasterAssembler.EXPOSURE_TOLERANCE_Y / 2
 
 
 if __name__ == "__main__":   # child mode for _child_assemble

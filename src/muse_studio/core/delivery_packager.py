@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -896,6 +896,44 @@ class DeliveryPackager:
             "peak_limited": bool(g_peak < g_lufs), "shortfall_lu": round(max(0.0, g_lufs - gain), 3),
         }
 
+    @staticmethod
+    def measure_constant_gain_ebur128(
+        media: Path, target_lufs: float = -16.0, true_peak_db: float = -1.5
+    ) -> Optional[Dict[str, float]]:
+        """``measure_constant_gain`` with the ``ebur128`` meter instead of a loudnorm pass-1 (assemble_fast_v1).
+
+        Same result keys. ebur128 is the meter of the master's loudness gate (``measure_ebur128``), so the gain loop
+        converges on the gate's own numbers; it is ~7x faster than loudnorm's 192 kHz analysis. Integrated loudness
+        is read at 3 decimals from the per-frame metadata (its last value covers the whole file); true peak is the
+        largest per-channel true peak. ``None`` when silent (gated out) or unreadable.
+        """
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-vn", "-i", str(media), "-af",
+             "ebur128=peak=true:metadata=1,ametadata=mode=print:file=-", "-f", "null", "-"],
+            capture_output=True, text=True,
+        )
+        out = res.stdout or ""
+        i_vals = re.findall(r"lavfi\.r128\.I=(-?[0-9.]+|-?inf|nan)", out)
+        tp_vals = re.findall(r"lavfi\.r128\.true_peaks_ch\d+=([0-9.eE+-]+)", out)
+        if res.returncode != 0 or not i_vals or not tp_vals:
+            return None
+        try:
+            in_i = float(i_vals[-1])
+            tp_lin = max(float(v) for v in tp_vals)
+        except ValueError:
+            return None
+        if not np.isfinite(in_i) or in_i <= -69.95 or not np.isfinite(tp_lin) or tp_lin <= 0.0:
+            return None   # ebur128 reports -70 LUFS when every block is gated out (silence)
+        in_tp = round(20.0 * float(np.log10(tp_lin)), 2)
+        in_i = round(in_i, 2)
+        g_lufs = float(target_lufs) - in_i
+        g_peak = float(true_peak_db) - in_tp
+        gain = min(g_lufs, g_peak)
+        return {
+            "input_i": in_i, "input_tp": in_tp, "gain_db": round(gain, 3),
+            "peak_limited": bool(g_peak < g_lufs), "shortfall_lu": round(max(0.0, g_lufs - gain), 3),
+        }
+
     # Most gain reduction the peak limiter may apply to reach the loudness target; beyond this the result stays
     # quieter (reported as a shortfall) instead of being crushed.
     MAX_LIMITER_REDUCTION_DB = 12.0
@@ -938,15 +976,18 @@ class DeliveryPackager:
 
     @classmethod
     def loudness_gain_curve(
-        cls, media: Path, work_wav: Path, target_lufs: float = -16.0, true_peak_db: float = -1.5
+        cls, media: Path, work_wav: Path, target_lufs: float = -16.0, true_peak_db: float = -1.5,
+        measure: Optional[Callable[..., Optional[Dict[str, float]]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """The per-sample gain that brings ``media`` to ``target_lufs`` with true peak ``<= true_peak_db``.
 
         One constant gain when the peaks allow it; otherwise the same gain plus a peak-limiter envelope. The curve is
         returned (not just applied) so that the SAME curve can be put on the dialogue and M&E stems, which then still
         sum to the mix. ``None`` when the audio is silent / unmeasurable. ``work_wav`` is scratch (removed).
+        ``measure``: the meter (default ``measure_constant_gain``; assemble_fast_v1 passes the ebur128 one).
         """
-        first = cls.measure_constant_gain(media, target_lufs, true_peak_db)
+        meter = measure or cls.measure_constant_gain
+        first = meter(media, target_lufs, true_peak_db)
         if first is None:
             return None
         pcm = cls.read_pcm_stereo(media)
@@ -968,7 +1009,7 @@ class DeliveryPackager:
                 else:
                     curve = np.full(len(pcm), lin)
                 cls.write_pcm_stereo(work_wav, pcm * curve[:, None].astype(np.float32))
-                out = cls.measure_constant_gain(work_wav, target_lufs, true_peak_db)
+                out = meter(work_wav, target_lufs, true_peak_db)
                 if out is None:
                     break
                 error = float(target_lufs) - out["input_i"]

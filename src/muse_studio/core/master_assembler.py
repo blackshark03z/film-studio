@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -328,6 +329,211 @@ class MasterAssembler:
             return None
         out[fc_idx] = out[fc_idx].replace(old_vf, new_vf, 1)
         return out
+
+    # ------------------------------------------------------------------ assemble_fast_v1 (speed WP S1)
+    # Bump when anything that decides a cached normalised clip changes outside its command line
+    # (exposure rule, probe window, relift maths, sidecar layout).
+    FAST_NORM_CACHE_VERSION = "assemble_fast_v1.1"
+
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    @staticmethod
+    def _ffmpeg_version_line() -> str:
+        try:
+            res = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=30)
+            return (res.stdout or "").splitlines()[0] if res.stdout else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    @classmethod
+    def _fast_norm_cache_key(cls, job: Dict[str, Any], scene_grade_on: bool, ffmpeg_version: str) -> str:
+        """Content key of one normalised clip: the pre-probe command with every input file replaced by its sha256
+        and the output path dropped, plus everything the exposure relift reads. Same key = same encode."""
+        cmd = [str(a) for a in job["cmd_norm"]]
+        norm_cmd: List[str] = []
+        for i, a in enumerate(cmd):
+            if i > 0 and cmd[i - 1] == "-i" and Path(a).is_file():
+                norm_cmd.append("sha256:" + cls._file_sha256(Path(a)))
+            elif i == len(cmd) - 1:
+                norm_cmd.append("<OUT>")
+            else:
+                norm_cmd.append(a)
+        payload = {
+            "v": cls.FAST_NORM_CACHE_VERSION,
+            "ffmpeg": ffmpeg_version,
+            "cmd": norm_cmd,
+            "base_vf": job["base_vf"],
+            "floor_y": job["floor_y"],
+            "tol": cls.EXPOSURE_TOLERANCE_Y,
+            "max_gamma": exposure_mod.EXPOSURE_MAX_GAMMA,
+            "grade_args": list(job["grade_args"]),
+            "vc_shot": job["vc_shot"],
+            "scene_grade": bool(scene_grade_on),
+            "clip_dur": job["clip_dur"],
+            "raw_clip": "sha256:" + cls._file_sha256(Path(job["raw_clip"])),
+            "trim_in": job["trim_in"],
+            "add_fade_in": bool(job["add_fade_in"]),
+        }
+        blob = json.dumps(payload, sort_keys=True, default=str, ensure_ascii=True)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _fast_cache_load(cls, sidecar: Path, key: str, norm_out: Path) -> Optional[Dict[str, Any]]:
+        """The cached record when the sidecar matches ``key`` AND ``norm_out`` still has the recorded bytes."""
+        try:
+            rec = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(rec, dict) or rec.get("key") != key or not norm_out.is_file():
+            return None
+        try:
+            if norm_out.stat().st_size != rec.get("out_size") or cls._file_sha256(norm_out) != rec.get("out_sha256"):
+                return None
+        except OSError:
+            return None
+        if not isinstance(rec.get("cmd"), list) or not isinstance(rec.get("vf"), str):
+            return None
+        return rec
+
+    @classmethod
+    def _fast_cache_store(cls, sidecar: Path, key: str, norm_out: Path, rec: Dict[str, Any]) -> None:
+        full = {
+            **rec, "key": key, "out_size": norm_out.stat().st_size, "out_sha256": cls._file_sha256(norm_out),
+        }
+        tmp = sidecar.with_name(sidecar.name + ".tmp")
+        tmp.write_text(json.dumps(full, indent=1, default=str), encoding="utf-8")
+        os.replace(tmp, sidecar)
+
+    @staticmethod
+    def _probe_norm_luma(cmd_norm: List[str], clip_dur: float, edge_skip_s: float = 0.5) -> Optional[float]:
+        """Mean limited-range Y the normalise command WILL produce, measured on its filter graph output without
+        encoding: same window, rate and rounding as ``exposure.mean_luma_limited`` on the encoded clip (which only
+        adds the x264 quantisation, a fraction of a Y step). ``None`` when the graph cannot be probed."""
+        cmd = [str(a) for a in cmd_norm]
+        try:
+            fi = cmd.index("-filter_complex")
+        except ValueError:
+            return None
+        if fi + 3 >= len(cmd) or cmd[fi + 2] != "-map" or "[aout]" not in cmd[fi + 1]:
+            return None
+        v_label = cmd[fi + 3]
+        window = ""
+        if clip_dur > 2 * edge_skip_s + 0.8:
+            window = f"trim=start={edge_skip_s:.3f}:duration={clip_dur - 2 * edge_skip_s:.3f},setpts=PTS-STARTPTS,"
+        graph = cmd[fi + 1] + f";{v_label}format=yuv420p,{window}fps=4,signalstats,metadata=mode=print:file=-[lumav]"
+        inputs = [a for a in cmd[1:fi] if a != "-y"]
+        probe = ["ffmpeg", "-v", "error", *inputs, "-filter_complex", graph,
+                 "-map", "[lumav]", "-map", "[aout]", "-f", "null", "-"]
+        try:
+            out = subprocess.run(probe, capture_output=True, text=True, timeout=600).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        vals = [float(v) for v in re.findall(r"signalstats\.YAVG=([\d.]+)", out or "")]
+        return round(sum(vals) / len(vals), 1) if vals else None
+
+    @classmethod
+    def _fast_relift_plan(cls, job: Dict[str, Any], measured_y: float, scene_grade_on: bool) -> Any:
+        """The L68 relift of one clip from a measured mean Y, exactly as the flag-OFF redo builds it.
+        ``None``: already at the lift cap (no re-encode helps); ``"swap_failed"``: filter not found verbatim;
+        else ``(new_cmd, new_vf)``."""
+        a = job["grade_args"]
+        pred_full, gamma0 = cls._predict_exposure(a[0], a[1], job["floor_y"])
+        if gamma0 >= exposure_mod.EXPOSURE_MAX_GAMMA:
+            return None
+        pred_after = exposure_mod.full_to_limited(255.0 * exposure_mod.lift_curve(pred_full / 255.0, gamma0))
+        offset = float(measured_y) - pred_after
+        new_vf_tail = cls._build_di_grade_vf(
+            a[0], a[1], mood=a[2], enable_film_grain=a[3], add_fade_in=a[4], add_fade_out=a[5],
+            clip_dur=a[6], exposure_floor_y=job["floor_y"], exposure_offset_y=offset, scene_grade=scene_grade_on,
+        )
+        new_vf = cls._build_virtual_camera_vf(job["vc_shot"], clip_dur=a[6], di_tail_vf=new_vf_tail)
+        swapped = cls._swap_filter_in_cmd(job["cmd_norm"], job["base_vf"], new_vf)
+        if swapped is None:
+            return "swap_failed"
+        return swapped, new_vf
+
+    @classmethod
+    def _fast_normalise(
+        cls, norm_jobs: List[Dict[str, Any]], scene_grade_on: bool, workers: int,
+    ) -> Dict[str, Any]:
+        """assemble_fast_v1 Phase B: per clip, ONE pipelined job (cache check -> exposure probe on the filter graph
+        -> one encode with the decided lift -> measure -> black-start check -> duration). Replaces encode-all,
+        measure-all, re-encode the misses. The flag-OFF relift rule still runs on the encoded clip when the probe
+        could not decide or missed (fallback), so every clip gets at most the one relift OFF would give it."""
+        ffv = cls._ffmpeg_version_line()
+        tol = cls.EXPOSURE_TOLERANCE_Y
+
+        def _encode(job: Dict[str, Any]) -> None:
+            subprocess.run(job["cmd_norm"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+        def one(job: Dict[str, Any]) -> Dict[str, Any]:
+            t0 = time.perf_counter()
+            norm_out: Path = job["norm_out"]
+            sidecar = norm_out.with_name(norm_out.name + ".fastcache.json")
+            key = cls._fast_norm_cache_key(job, scene_grade_on, ffv)
+            rec = cls._fast_cache_load(sidecar, key, norm_out)
+            if rec is not None:
+                job["cmd_norm"], job["base_vf"] = rec["cmd"], rec["vf"]
+                how = "hit"
+            else:
+                sidecar.unlink(missing_ok=True)
+                relift = skipped = False
+                how = "probe"
+                y_probe = cls._probe_norm_luma(job["cmd_norm"], job["clip_dur"])
+                if y_probe is not None and y_probe < job["floor_y"] - tol:
+                    plan = cls._fast_relift_plan(job, y_probe, scene_grade_on)
+                    if plan == "swap_failed":
+                        skipped = True
+                    elif plan is not None:
+                        job["cmd_norm"], job["base_vf"] = plan
+                        relift = True
+                _encode(job)
+                y = exposure_mod.mean_luma_limited(norm_out)
+                if not relift and not skipped and y is not None and y < job["floor_y"] - tol:
+                    plan = cls._fast_relift_plan(job, y, scene_grade_on)
+                    if plan == "swap_failed":
+                        skipped = True
+                    elif plan is not None:
+                        job["cmd_norm"], job["base_vf"] = plan
+                        relift = True
+                        how = "fallback"
+                        _encode(job)
+                        y = exposure_mod.mean_luma_limited(norm_out)
+                rec = {"cmd": [str(a) for a in job["cmd_norm"]], "vf": job["base_vf"], "y": y, "y_probe": y_probe,
+                       "relift": relift, "skipped": skipped, "how": how}
+                cls._fast_cache_store(sidecar, key, norm_out, rec)
+            dur = cls._probe_duration(norm_out)
+            black = cls._unwanted_black_start(
+                norm_out, job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
+            )
+            return {**rec, "how": how, "dur": dur, "black": black, "wall_s": round(time.perf_counter() - t0, 2)}
+
+        if workers > 1 and len(norm_jobs) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(one, norm_jobs))
+        else:
+            results = [one(j) for j in norm_jobs]
+        return {
+            "durs": [r["dur"] for r in results],
+            "means": [r["y"] for r in results],
+            "relifted": [j["shot_id"] for j, r in zip(norm_jobs, results) if r["relift"]],
+            "relift_skipped": [j["shot_id"] for j, r in zip(norm_jobs, results) if r["skipped"]],
+            "black_starts": [j["shot_id"] for j, r in zip(norm_jobs, results) if r["black"]],
+            "per_clip": {
+                j["shot_id"]: {k: r[k] for k in ("how", "y_probe", "y", "relift", "wall_s")}
+                for j, r in zip(norm_jobs, results)
+            },
+            "cache_hits": sum(1 for r in results if r["how"] == "hit"),
+            "probe_relifts": sum(1 for r in results if r["how"] == "probe" and r["relift"]),
+            "fallback_relifts": sum(1 for r in results if r["how"] == "fallback"),
+            "workers": workers,
+        }
 
     @staticmethod
     def _predict_exposure(
@@ -710,10 +916,13 @@ class MasterAssembler:
         return {"mode": "2-pass", "measured_pass1": stats}
 
     @classmethod
-    def measure_ebur128(cls, media_path: Path) -> Dict[str, Any]:
-        """Đo thực tế Integrated Loudness (LUFS) & True Peak (dBTP) trên file xuất xưởng."""
+    def measure_ebur128(cls, media_path: Path, audio_only: bool = False) -> Dict[str, Any]:
+        """Đo thực tế Integrated Loudness (LUFS) & True Peak (dBTP) trên file xuất xưởng.
+
+        ``audio_only`` (assemble_fast_v1): ``-vn`` on the input so the video stream is not decoded (same numbers,
+        ~10x faster on a 1080p master)."""
         cmd = [
-            "ffmpeg", "-i", str(media_path),
+            "ffmpeg", *(["-vn"] if audio_only else []), "-i", str(media_path),
             "-af", "ebur128=framelog=verbose:peak=true",
             "-f", "null", "-",
         ]
@@ -840,22 +1049,24 @@ class MasterAssembler:
 
     @classmethod
     def _null_residual_db(
-        cls, ref: Path, parts: Sequence[Path], ref_gain_db: float = 0.0
+        cls, ref: Path, parts: Sequence[Path], ref_gain_db: float = 0.0, audio_only: bool = False
     ) -> Optional[float]:
         """RMS of ``ref * gain - sum(parts)`` relative to the RMS of ``ref * gain``, in dB (more negative = the
         parts sum to the reference more exactly). ``-200`` means a perfect null; ``None`` when unmeasurable.
-        Duration differences beyond ``STEM_DURATION_TOLERANCE_SAMPLES`` (codec frame padding) return ``0.0``."""
+        Duration differences beyond ``STEM_DURATION_TOLERANCE_SAMPLES`` (codec frame padding) return ``0.0``.
+        ``audio_only`` (assemble_fast_v1): ``-vn`` on every input, so a video master is not decoded."""
+        vn: List[str] = ["-vn"] if audio_only else []
         fmt = "aformat=sample_rates=48000:channel_layouts=stereo"
         gain = f"volume={ref_gain_db:.3f}dB," if ref_gain_db else ""
         ref_rms, ref_samples = cls._astats_rms_and_samples(
-            ["-i", str(ref)],
+            [*vn, "-i", str(ref)],
             f"[0:a]{fmt},{gain}astats=measure_perchannel=none:measure_overall=RMS_level+Number_of_samples",
         )
         if ref_rms is None or ref_rms <= -90.0:
             return None
-        pre: List[str] = ["-i", str(ref)]
+        pre: List[str] = [*vn, "-i", str(ref)]
         for p in parts:
-            pre += ["-i", str(p)]
+            pre += [*vn, "-i", str(p)]
         plist = "".join(f"[p{k}]" for k in range(len(parts)))
         fc = f"[0:a]{fmt},{gain.rstrip(',') or 'anull'}[ref];"
         fc += "".join(f"[{k + 1}:a]{fmt}[p{k}];" for k in range(len(parts)))
@@ -1177,6 +1388,7 @@ class MasterAssembler:
         foley_timing_log: Dict[str, str] = {}
         scene_grade_on = scene_grade_mod.enabled(story_bible)   # scene_grade_v1: default OFF
         tq_on = trim_quality_mod.enabled(story_bible)   # trim_by_quality_v1: default OFF
+        fast_on = wr_cfg.get("assemble_fast_v1") is True   # assemble_fast_v1 (speed WP S1): default OFF
         narration_vo: Dict[str, Tuple[Path, float]] = {}   # HYBRID_VO shot -> (lane wav, VO seconds), flag ON only
         if include_narration_in_srt is None:
             include_narration_in_srt = bool(wr_cfg.get("srt_include_narration"))
@@ -1597,85 +1809,100 @@ class MasterAssembler:
                 "vc_shot": s,
             })
 
-        # Phase B: Encode normalize đa luồng FFmpeg song song
-        def _run_norm_job(job: Dict[str, Any]) -> float:
-            subprocess.run(job["cmd_norm"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-            return cls._probe_duration(job["norm_out"])
-
-        norm_workers = min(4, max(1, (os.cpu_count() or 4) // 2), max(1, len(norm_jobs)))
-        if wr_cfg.get("wave_scheduler_v1") is True:   # WAVE_SCHEDULER_V1 item 5: every 2-thread encoder a core pair
-            norm_workers = max(1, min((os.cpu_count() or 4) // 2, len(norm_jobs)))
-        if norm_workers > 1:
-            with ThreadPoolExecutor(max_workers=norm_workers) as pool:
-                norm_durs = list(pool.map(_run_norm_job, norm_jobs))
+        fast_stats: Dict[str, Any] = {}
+        if fast_on:
+            # assemble_fast_v1: one pipelined job per clip (cache, exposure probe, one encode, checks).
+            _t_norm = time.perf_counter()
+            fast_workers = max(1, min((os.cpu_count() or 4) // 2, len(norm_jobs)))
+            fast_norm = cls._fast_normalise(norm_jobs, scene_grade_on, fast_workers)
+            norm_durs = fast_norm["durs"]
+            clip_means: List[Optional[float]] = fast_norm["means"]
+            exposure_retried: List[str] = fast_norm["relifted"]
+            relift_skipped: List[str] = fast_norm["relift_skipped"]
+            black_starts = fast_norm["black_starts"]
+            fast_stats["normalise"] = {k: v for k, v in fast_norm.items() if k not in ("durs", "means")}
+            fast_stats["stage_s"] = {"normalise": round(time.perf_counter() - _t_norm, 1)}
         else:
-            norm_durs = [_run_norm_job(job) for job in norm_jobs]
+            # Phase B: Encode normalize đa luồng FFmpeg song song
+            def _run_norm_job(job: Dict[str, Any]) -> float:
+                subprocess.run(job["cmd_norm"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                return cls._probe_duration(job["norm_out"])
 
-        # Exposure floor verification (L68): measure every normalised clip; re-encode once with a corrected lift
-        # when the model missed its floor. Measured on the encoded clips, fades at the ends skipped.
-        def _measure_norm(job: Dict[str, Any]) -> Optional[float]:
-            return exposure_mod.mean_luma_limited(job["norm_out"])
-
-        def _exposure_pass(jobs: List[Dict[str, Any]]) -> List[Optional[float]]:
-            if len(jobs) > 1 and norm_workers > 1:
+            norm_workers = min(4, max(1, (os.cpu_count() or 4) // 2), max(1, len(norm_jobs)))
+            if wr_cfg.get("wave_scheduler_v1") is True:   # WAVE_SCHEDULER_V1 item 5: every 2-thread encoder a core pair
+                norm_workers = max(1, min((os.cpu_count() or 4) // 2, len(norm_jobs)))
+            if norm_workers > 1:
                 with ThreadPoolExecutor(max_workers=norm_workers) as pool:
-                    return list(pool.map(_measure_norm, jobs))
-            return [_measure_norm(j) for j in jobs]
-
-        clip_means: List[Optional[float]] = _exposure_pass(norm_jobs)
-        exposure_retried: List[str] = []
-        relift_skipped: List[str] = []
-        redo: List[int] = []
-        offsets: Dict[int, float] = {}
-        for i, (job, y) in enumerate(zip(norm_jobs, clip_means)):
-            if y is None or y >= job["floor_y"] - cls.EXPOSURE_TOLERANCE_Y:
-                continue
-            pred_full, gamma0 = cls._predict_exposure(job["grade_args"][0], job["grade_args"][1], job["floor_y"])
-            if gamma0 >= exposure_mod.EXPOSURE_MAX_GAMMA:
-                continue  # already at the lift cap: a re-encode would not help
-            pred_after = exposure_mod.full_to_limited(255.0 * exposure_mod.lift_curve(pred_full / 255.0, gamma0))
-            offsets[i] = float(y) - pred_after  # measured - modelled (negative: the model was too bright)
-            redo.append(i)
-        redo_jobs: List[Dict[str, Any]] = []
-        redo_idx: List[int] = []
-        if redo:
-            for i in redo:
-                job = norm_jobs[i]
-                a = job["grade_args"]
-                new_vf_tail = cls._build_di_grade_vf(
-                    a[0], a[1], mood=a[2], enable_film_grain=a[3], add_fade_in=a[4], add_fade_out=a[5],
-                    clip_dur=a[6], exposure_floor_y=job["floor_y"], exposure_offset_y=offsets[i],
-                    scene_grade=scene_grade_on,
-                )
-                new_vf = cls._build_virtual_camera_vf(job["vc_shot"], clip_dur=a[6], di_tail_vf=new_vf_tail)
-                swapped = cls._swap_filter_in_cmd(job["cmd_norm"], job["base_vf"], new_vf)
-                if swapped is None:
-                    # Never silently re-encode with the unchanged filter.
-                    relift_skipped.append(job["shot_id"])
-                    continue
-                job["cmd_norm"] = swapped
-                job["base_vf"] = new_vf
-                exposure_retried.append(job["shot_id"])
-                redo_jobs.append(job)
-                redo_idx.append(i)
-            if len(redo_jobs) > 1 and norm_workers > 1:
-                with ThreadPoolExecutor(max_workers=norm_workers) as pool:
-                    list(pool.map(_run_norm_job, redo_jobs))
+                    norm_durs = list(pool.map(_run_norm_job, norm_jobs))
             else:
-                for j in redo_jobs:
-                    _run_norm_job(j)
-            for i, y in zip(redo_idx, _exposure_pass(redo_jobs) if redo_jobs else []):
-                clip_means[i] = y
-            norm_durs = [cls._probe_duration(job["norm_out"]) for job in norm_jobs]
+                norm_durs = [_run_norm_job(job) for job in norm_jobs]
 
-        # Post-normalise guard: a clip must not open on black frames its source does not have.
-        black_starts = [
-            job["shot_id"]
-            for job in norm_jobs
-            if cls._unwanted_black_start(
-                job["norm_out"], job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
-            )
-        ]
+            # Exposure floor verification (L68): measure every normalised clip; re-encode once with a corrected lift
+            # when the model missed its floor. Measured on the encoded clips, fades at the ends skipped.
+            def _measure_norm(job: Dict[str, Any]) -> Optional[float]:
+                return exposure_mod.mean_luma_limited(job["norm_out"])
+
+            def _exposure_pass(jobs: List[Dict[str, Any]]) -> List[Optional[float]]:
+                if len(jobs) > 1 and norm_workers > 1:
+                    with ThreadPoolExecutor(max_workers=norm_workers) as pool:
+                        return list(pool.map(_measure_norm, jobs))
+                return [_measure_norm(j) for j in jobs]
+
+            clip_means: List[Optional[float]] = _exposure_pass(norm_jobs)
+            exposure_retried: List[str] = []
+            relift_skipped: List[str] = []
+            redo: List[int] = []
+            offsets: Dict[int, float] = {}
+            for i, (job, y) in enumerate(zip(norm_jobs, clip_means)):
+                if y is None or y >= job["floor_y"] - cls.EXPOSURE_TOLERANCE_Y:
+                    continue
+                pred_full, gamma0 = cls._predict_exposure(job["grade_args"][0], job["grade_args"][1], job["floor_y"])
+                if gamma0 >= exposure_mod.EXPOSURE_MAX_GAMMA:
+                    continue  # already at the lift cap: a re-encode would not help
+                pred_after = exposure_mod.full_to_limited(255.0 * exposure_mod.lift_curve(pred_full / 255.0, gamma0))
+                offsets[i] = float(y) - pred_after  # measured - modelled (negative: the model was too bright)
+                redo.append(i)
+            redo_jobs: List[Dict[str, Any]] = []
+            redo_idx: List[int] = []
+            if redo:
+                for i in redo:
+                    job = norm_jobs[i]
+                    a = job["grade_args"]
+                    new_vf_tail = cls._build_di_grade_vf(
+                        a[0], a[1], mood=a[2], enable_film_grain=a[3], add_fade_in=a[4], add_fade_out=a[5],
+                        clip_dur=a[6], exposure_floor_y=job["floor_y"], exposure_offset_y=offsets[i],
+                        scene_grade=scene_grade_on,
+                    )
+                    new_vf = cls._build_virtual_camera_vf(job["vc_shot"], clip_dur=a[6], di_tail_vf=new_vf_tail)
+                    swapped = cls._swap_filter_in_cmd(job["cmd_norm"], job["base_vf"], new_vf)
+                    if swapped is None:
+                        # Never silently re-encode with the unchanged filter.
+                        relift_skipped.append(job["shot_id"])
+                        continue
+                    job["cmd_norm"] = swapped
+                    job["base_vf"] = new_vf
+                    exposure_retried.append(job["shot_id"])
+                    redo_jobs.append(job)
+                    redo_idx.append(i)
+                if len(redo_jobs) > 1 and norm_workers > 1:
+                    with ThreadPoolExecutor(max_workers=norm_workers) as pool:
+                        list(pool.map(_run_norm_job, redo_jobs))
+                else:
+                    for j in redo_jobs:
+                        _run_norm_job(j)
+                for i, y in zip(redo_idx, _exposure_pass(redo_jobs) if redo_jobs else []):
+                    clip_means[i] = y
+                norm_durs = [cls._probe_duration(job["norm_out"]) for job in norm_jobs]
+
+            # Post-normalise guard: a clip must not open on black frames its source does not have.
+            black_starts = [
+                job["shot_id"]
+                for job in norm_jobs
+                if cls._unwanted_black_start(
+                    job["norm_out"], job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
+                )
+            ]
+
         if black_starts:
             raise RuntimeError(
                 "Normalised clip(s) start with black frames that the source clip does not have: "
@@ -1977,43 +2204,91 @@ class MasterAssembler:
         # here and on both stems below, so the stems keep summing to the delivered mix.
         mix_final = bus_dir / "mix_final.wav"
 
-        def _apply_curve(bus: Path, dst: Path) -> Path:
+        def _apply_curve_with(ld: Optional[Dict[str, Any]], bus: Path, dst: Path) -> Path:
             pcm = DeliveryPackager.read_pcm_stereo(bus)
-            if loud is None:
+            if ld is None:
                 return DeliveryPackager.write_pcm_stereo(dst, pcm)
-            curve = loud["curve"]
+            curve = ld["curve"]
             if len(pcm) < len(curve):
                 pcm = np.pad(pcm, ((0, len(curve) - len(pcm)), (0, 0)))
             return DeliveryPackager.write_pcm_stereo(dst, pcm[: len(curve)] * curve[:, None].astype(np.float32))
 
+        def _apply_curve(bus: Path, dst: Path) -> Path:
+            return _apply_curve_with(loud, bus, dst)
+
+        def _write_stem_with(ld: Optional[Dict[str, Any]], bus: Path, label: str) -> Tuple[Path, Path]:
+            wav = output_mp4.with_name(f"{output_mp4.stem}.{label}.wav")
+            m4a = output_mp4.with_name(f"{output_mp4.stem}.{label}.m4a")
+            gained = _apply_curve_with(ld, bus, bus_dir / f"{label}_final.wav")
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(gained), "-t", f"{total_dur:.3f}",
+                 "-vn", "-c:a", "pcm_s24le", str(wav)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+            )
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(gained), "-t", f"{total_dur:.3f}",
+                 "-vn", "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-ac", "2",
+                 "-movflags", "+faststart", str(m4a)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+            )
+            gained.unlink(missing_ok=True)
+            return wav, m4a
+
+        # assemble_fast_v1: ebur128 meter in the gain loop (the gate's own meter), audio-only master measures, and
+        # the two stems written while the master's AAC encodes. They use the curve of the attempt they were started
+        # for; an attempt that is not final has its stems awaited and rewritten by the next attempt.
+        _t_audio = time.perf_counter()
+        fast_meter = DeliveryPackager.measure_constant_gain_ebur128 if fast_on else None
+        stem_pool: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=2) if fast_on and export_stems else None
+        )
+        stem_futs: List[Any] = []
         target_lufs, target_tp = cls.resolve_loudness_target(story_bible)
         bus_ceiling = min(cls.BUS_TRUE_PEAK_DBFS, target_tp - 0.5)
-        for _attempt in range(3):
-            loud = DeliveryPackager.loudness_gain_curve(
-                mix_bus, bus_dir / "loudness_probe.wav", target_lufs, bus_ceiling
-            )
-            _apply_curve(mix_bus, mix_final)
-            subprocess.run(
-                [
-                    "ffmpeg", "-y",
-                    "-i", str(concat_mp4),
-                    "-i", str(mix_final),
-                    "-map", "0:v", "-map", "1:a",
-                    "-c:v", "copy",
-                    # 384k: max stereo AAC-LC bitrate so codec noise stays well below the -30 dB stem null gate even at -14 LUFS
-                    "-t", f"{total_dur:.3f}",
-                    "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-ac", "2",
-                    "-shortest", "-movflags", "+faststart",
-                    str(output_mp4),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-            peak = cls.measure_ebur128(output_mp4).get("true_peak_dbfs")
-            if loud is None or peak is None or peak <= target_tp:
-                break
-            bus_ceiling -= (peak - target_tp) + 0.3  # the encode overshot: limit lower, re-encode
+        try:
+            for _attempt in range(3):
+                for f in stem_futs:
+                    f.result()   # a previous attempt's stems: finish before they are rewritten
+                stem_futs = []
+                if fast_on:
+                    loud = DeliveryPackager.loudness_gain_curve(
+                        mix_bus, bus_dir / "loudness_probe.wav", target_lufs, bus_ceiling, measure=fast_meter
+                    )
+                else:
+                    loud = DeliveryPackager.loudness_gain_curve(
+                        mix_bus, bus_dir / "loudness_probe.wav", target_lufs, bus_ceiling
+                    )
+                _apply_curve(mix_bus, mix_final)
+                if stem_pool is not None:
+                    stem_futs = [
+                        stem_pool.submit(_write_stem_with, loud, dlg_bus, "dialogue_stem"),
+                        stem_pool.submit(_write_stem_with, loud, me_bus, "me_stem"),
+                    ]
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y",
+                        "-i", str(concat_mp4),
+                        "-i", str(mix_final),
+                        "-map", "0:v", "-map", "1:a",
+                        "-c:v", "copy",
+                        # 384k: max stereo AAC-LC bitrate so codec noise stays well below the -30 dB stem null gate even at -14 LUFS
+                        "-t", f"{total_dur:.3f}",
+                        "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-ac", "2",
+                        "-shortest", "-movflags", "+faststart",
+                        str(output_mp4),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                )
+                peak = cls.measure_ebur128(output_mp4, audio_only=fast_on).get("true_peak_dbfs")
+                if loud is None or peak is None or peak <= target_tp:
+                    break
+                bus_ceiling -= (peak - target_tp) + 0.3  # the encode overshot: limit lower, re-encode
+        finally:
+            if stem_pool is not None:
+                stem_pool.shutdown(wait=True)
+        fast_stem_results = [f.result() for f in stem_futs]
         ln_meta: Dict[str, Any] = (
             {k: v for k, v in loud.items() if k != "curve"} if loud else {"mode": "none", "gain_db": 0.0}
         )
@@ -2066,35 +2341,35 @@ class MasterAssembler:
         me_stem_wav: Optional[Path] = None
         stem_check: Dict[str, Any] = {}
         if export_stems:
-            def _write_stem(bus: Path, label: str) -> Tuple[Path, Path]:
-                wav = output_mp4.with_name(f"{output_mp4.stem}.{label}.wav")
-                m4a = output_mp4.with_name(f"{output_mp4.stem}.{label}.m4a")
-                gained = _apply_curve(bus, bus_dir / f"{label}_final.wav")
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", str(gained), "-t", f"{total_dur:.3f}",
-                     "-vn", "-c:a", "pcm_s24le", str(wav)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
-                )
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", str(gained), "-t", f"{total_dur:.3f}",
-                     "-vn", "-c:a", "aac", "-b:a", "384k", "-ar", "48000", "-ac", "2",
-                     "-movflags", "+faststart", str(m4a)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
-                )
-                gained.unlink(missing_ok=True)
-                return wav, m4a
-
-            dialogue_stem_wav, dialogue_stem_m4a = _write_stem(dlg_bus, "dialogue_stem")
-            me_stem_wav, me_stem_m4a = _write_stem(me_bus, "me_stem")
-            stem_check = {
-                # float buses: exact sum (the stems' own contract)
-                "stem_null_residual_db": cls._null_residual_db(mix_bus, [dlg_bus, me_bus]),
-                # deliverable lossless stems vs the lossless final mix (same gain curve as the master)
-                "stem_wav_vs_mix_db": cls._null_residual_db(mix_final, [dialogue_stem_wav, me_stem_wav]),
-            }
-            # against the delivered (AAC) master: what the viewer actually hears
-            stem_check["stem_wav_vs_master_db"] = cls._null_residual_db(output_mp4, [dialogue_stem_wav, me_stem_wav])
-            stem_check["stem_m4a_vs_master_db"] = cls._null_residual_db(output_mp4, [dialogue_stem_m4a, me_stem_m4a])
+            if fast_on:
+                (dialogue_stem_wav, dialogue_stem_m4a), (me_stem_wav, me_stem_m4a) = fast_stem_results
+                # the four null checks are independent audio-only reads: run them together
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    jobs = {
+                        "stem_null_residual_db": pool.submit(
+                            cls._null_residual_db, mix_bus, [dlg_bus, me_bus], 0.0, True),
+                        "stem_wav_vs_mix_db": pool.submit(
+                            cls._null_residual_db, mix_final, [dialogue_stem_wav, me_stem_wav], 0.0, True),
+                        "stem_wav_vs_master_db": pool.submit(
+                            cls._null_residual_db, output_mp4, [dialogue_stem_wav, me_stem_wav], 0.0, True),
+                        "stem_m4a_vs_master_db": pool.submit(
+                            cls._null_residual_db, output_mp4, [dialogue_stem_m4a, me_stem_m4a], 0.0, True),
+                    }
+                    stem_check = {k: f.result() for k, f in jobs.items()}
+            else:
+                dialogue_stem_wav, dialogue_stem_m4a = _write_stem_with(loud, dlg_bus, "dialogue_stem")
+                me_stem_wav, me_stem_m4a = _write_stem_with(loud, me_bus, "me_stem")
+                stem_check = {
+                    # float buses: exact sum (the stems' own contract)
+                    "stem_null_residual_db": cls._null_residual_db(mix_bus, [dlg_bus, me_bus]),
+                    # deliverable lossless stems vs the lossless final mix (same gain curve as the master)
+                    "stem_wav_vs_mix_db": cls._null_residual_db(mix_final, [dialogue_stem_wav, me_stem_wav]),
+                }
+                # against the delivered (AAC) master: what the viewer actually hears
+                stem_check["stem_wav_vs_master_db"] = cls._null_residual_db(
+                    output_mp4, [dialogue_stem_wav, me_stem_wav])
+                stem_check["stem_m4a_vs_master_db"] = cls._null_residual_db(
+                    output_mp4, [dialogue_stem_m4a, me_stem_m4a])
             stem_check["stem_ok"] = cls.stem_verdict(stem_check)
             if not stem_check["stem_ok"]:
                 qc_warnings.append(
@@ -2104,7 +2379,7 @@ class MasterAssembler:
                 )
 
         loudness_target_dict = {"integrated_lufs": target_lufs, "true_peak_dbfs": target_tp}
-        loudness = cls.measure_ebur128(output_mp4)
+        loudness = cls.measure_ebur128(output_mp4, audio_only=fast_on)
         loudness_ok = cls.loudness_verdict(loudness, target_lufs=target_lufs, true_peak_max_dbfs=target_tp)
         if loudness_ok is False:
             qc_warnings.append(
@@ -2138,6 +2413,9 @@ class MasterAssembler:
         }
         if foley_action_on:
             report["foley_timing"] = foley_timing_log   # shot -> "motion" | "even"
+        if fast_on:
+            fast_stats.setdefault("stage_s", {})["audio_master_stems_qc"] = round(time.perf_counter() - _t_audio, 1)
+            report["assemble_fast"] = {"version": cls.FAST_NORM_CACHE_VERSION, **fast_stats}
         if tq_on:
             report["trim_by_quality"] = {
                 "version": trim_quality_mod.VERSION,
