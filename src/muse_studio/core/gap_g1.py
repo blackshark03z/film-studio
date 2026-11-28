@@ -257,9 +257,11 @@ _VEHICLES = ("car", "truck", "van", "bus", "taxi", "motorcycle", "motorbike", "s
 _ANIMALS = ("dog", "puppy", "cat", "kitten", "horse", "cow", "ox", "buffalo", "pig", "goat", "sheep", "chicken",
             "rooster", "monkey", "mule", "donkey")
 _KIND_OF = {**{w: "vehicle" for w in _VEHICLES}, **{w: "animal" for w in _ANIMALS}}
-# a hyphenated compound ("cat-like") and "hot dog" are no animal on screen
+# a hyphenated compound ("cat-like"), "hot dog" and a noun phrase such as "dog tags" are no animal / vehicle on screen
+_COMPOUND_TAILS = ("tag", "tags", "food", "bowl", "collar", "leash", "whistle", "treat", "treats", "license", "kennel",
+                   "house", "toy", "toys")
 _ENTITY_RX = re.compile(r"(?<![\w-])(?<!hot )(" + "|".join(sorted(_KIND_OF, key=len, reverse=True))
-                        + r")(?:es|s)?(?![\w-])", re.I)
+                        + r")(?:es|s)?(?![\w-])(?!\s+(?:" + "|".join(_COMPOUND_TAILS) + r")(?![\w-]))", re.I)
 
 
 # the same nouns name food: "eats chicken", "a plate of fried chicken", "pig roast" put no animal on screen
@@ -285,9 +287,17 @@ def _words(text: Any) -> List[str]:
     return out
 
 
+def _phrase_tokens(phrase: str) -> set:
+    """Tokens of one name / id / keyword; an entity noun that heads a compound ("dog" in "dog tags") is no entity."""
+    words = re.findall(r"[a-z0-9]+", phrase.lower())
+    return {w for i, w in enumerate(words)
+            if not (i + 1 < len(words) and words[i + 1] in _COMPOUND_TAILS and (w in _KIND_OF or w[:-1] in _KIND_OF))}
+
+
 def _prop_tokens(p: Mapping[str, Any]) -> set:
-    toks = set(re.findall(r"[a-z0-9]+", " ".join([str(p.get("name") or ""), str(p.get("id") or "").lower()]
-                                                  + [str(k) for k in p.get("keywords") or []]).lower()))
+    toks: set = set()
+    for phrase in [str(p.get("name") or ""), str(p.get("id") or "")] + [str(k) for k in p.get("keywords") or []]:
+        toks |= _phrase_tokens(phrase)
     return {t[:-2] if t.endswith("es") and t[:-2] in _KIND_OF else t[:-1] if t.endswith("s") and t[:-1] in _KIND_OF
             else t for t in toks}
 

@@ -83,6 +83,17 @@ def test_idioms_are_no_animals():
     assert _rows(_mini([]), beats) == []
 
 
+def test_dog_tags_are_no_animal_and_the_remedy_names_the_real_gap():
+    tags = {"id": "PROP_DOG_TAGS", "name": "Military dog tags", "description": "Military dog tags inside the trunk.",
+            "keywords": ["dog tags"], "locations": ["LOC_2"]}
+    assert g1._words("He grips the dog tags and the dogs tag.") == []
+    assert g1._words("The dog watches him pass.") == ["dog"]
+    beats = [_beat_mini("B01", location="LOC_1", action_summary="The dog watches him pass.")]
+    found = _rows(_mini([tags]), beats)
+    assert [(f["class"], f["beat_id"], f["fact_ref"]) for f in found] == [(g1.ENTITY_NOT_IN_LEDGER, "B01", "dog")]
+    assert "PROP_DOG_TAGS" not in found[0]["finding"] and "op add_prop" in found[0]["finding"]
+
+
 def test_food_is_no_animal():
     beats = [_beat_mini("B01", action_summary="Andre eats fried chicken from a plate."),
              _beat_mini("B02", action_summary="A bowl of chicken soup cools beside the pig roast.",
