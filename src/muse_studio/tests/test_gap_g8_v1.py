@@ -407,3 +407,144 @@ def test_flag_off_clip_sheet_is_byte_identical(tmp_path):
     a = SR.build_sheet(shots, {"S1": clip}, tmp_path / "a.jpg")
     b = SR.build_sheet(shots, {"S1": clip}, tmp_path / "b.jpg", loader=SR._mid_frame, label_fn=SR._tile_label)
     assert a.read_bytes() == b.read_bytes()
+
+
+# ------------------------------------------------------------------------------- Codex review fixes (exact repros)
+_PY311_FILES = [Path(SP.__file__), Path(SR.__file__)]
+
+
+@pytest.mark.parametrize("path", _PY311_FILES, ids=lambda p: p.name)
+def test_g8_modules_parse_as_python_311(path):
+    """HIGH 1: a nested same-quote f-string is a SyntaxError on 3.11 (pyproject supports it). ``ast.parse`` with
+    ``feature_version`` does not reject PEP 701 syntax on a 3.12 parser, so the tokens are checked too: no string
+    inside an f-string replacement field may reuse the quote of an enclosing f-string."""
+    import ast
+    import io
+    import sys
+    import tokenize
+    src = path.read_text(encoding="utf-8")
+    ast.parse(src, feature_version=(3, 11))
+    if sys.version_info < (3, 12):
+        return                                           # the 3.11 parser above is the real check
+    open_quotes = []
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.type in (tokenize.FSTRING_START, tokenize.STRING):
+            body = tok.string.lstrip("rRbBfFuU")
+            q = body[:3] if body[:3] in ('"""', "'''") else body[:1]
+            assert not any(q[0] == o[0] for o in open_quotes), f"{path.name}:{tok.start[0]}: nested f-string reuses {q}"
+            if tok.type == tokenize.FSTRING_START:
+                open_quotes.append(q)
+        elif tok.type == tokenize.FSTRING_END:
+            open_quotes.pop()
+
+
+def test_g8_modules_compile_on_a_real_python_311():
+    import shutil
+    import subprocess
+    py = shutil.which("py")
+    if not py or subprocess.run([py, "-3.11", "-c", "0"], capture_output=True).returncode != 0:
+        pytest.skip("no Python 3.11 interpreter on this machine")
+    code = "import ast,sys; ast.parse(open(sys.argv[1],encoding='utf-8').read())"
+    for p in _PY311_FILES:
+        r = subprocess.run([py, "-3.11", "-c", code, str(p)], capture_output=True, text=True)
+        assert r.returncode == 0, f"{p.name}: {r.stderr[-300:]}"
+
+
+_AI_CHARS = [{"id": "CHAR_ANNA", "name": "Anna"}, {"id": "CHAR_IVAN", "name": "Ivan"}]
+_AI_REFS = {"CHAR_ANNA": [[1.0, 0.0]], "CHAR_IVAN": [[0.0, 1.0]]}
+
+
+def _face(emb, hr=0.2):
+    return {"hr": hr, "score": 0.95, "emb": emb, "box": (50.0, 50.0, 40.0)}
+
+
+@pytest.mark.parametrize("apos", ["'", "’"])
+def test_possessive_name_is_the_back_figure(apos):
+    """MEDIUM 3: "Anna's" must match the name token "anna"; Anna's face is also measured -> she is there twice."""
+    shot = {"characters_present": ["CHAR_ANNA", "CHAR_IVAN"], "foreground_element": f"Anna{apos}s shoulder in the foreground"}
+    rep = SP.judge(shot, [_face([1, 0]), _face([0, 1])], _AI_REFS, _AI_CHARS)
+    assert rep["status"] == SP.HARD and _classes(rep) == [SP.BACK_TWICE] and rep["findings"][0]["character"] == "CHAR_ANNA"
+
+
+def test_back_phrase_binds_to_its_subject_not_every_name():
+    """MEDIUM 4: only Anna is the foreground shoulder; Ivan's visible face is not a false duplicate."""
+    shot = {"characters_present": ["CHAR_ANNA", "CHAR_IVAN"],
+            "foreground_element": "Anna occupies the foreground shoulder, with Ivan facing her across the desk."}
+    rep = SP.judge(shot, [_face([0, 1])], _AI_REFS, _AI_CHARS)
+    assert rep["findings"] == [] and rep["status"] == SP.UNKNOWN                 # Anna has no face: UNKNOWN, not HARD
+    assert SP._back_figures(shot, _AI_CHARS) == (["CHAR_ANNA"], [])
+    # Anna's face is measured too: the bound back figure is still caught
+    assert _classes(SP.judge(shot, [_face([1, 0]), _face([0, 1])], _AI_REFS, _AI_CHARS)) == [SP.BACK_TWICE]
+    # a phrase that binds to nobody is UNKNOWN for the reviewer, never OK
+    loose = {**shot, "foreground_element": "Over her shoulder, Ivan and Anna"}
+    rep = SP.judge(loose, [_face([1, 0]), _face([0, 1])], _AI_REFS, _AI_CHARS)
+    assert rep["status"] == SP.UNKNOWN and any("not bound to one character" in u for u in rep["unknown"])
+
+
+def _single_still_project(tmp_path):
+    proj = _video_project(tmp_path)
+    (proj / "assets" / "keyframes" / "S002.png").unlink()                       # S001 is alone in its scene
+    return proj
+
+
+def _presence_rows(monkeypatch, status=None, crash=False):
+    def check(shots, bible, project, **kw):
+        if crash:
+            raise RuntimeError("detector died")
+        rows = {str(s["shot_id"]): {"status": status, "findings": [], "unknown": ["CHAR_ANDRE: no identified face"]}
+                for s in shots}
+        return [], {"checked": len(rows), "hard": 0, "unknown": len(rows), "skipped": None, "rows": rows}
+    monkeypatch.setattr(SP, "check_shots", check)
+
+
+@pytest.mark.parametrize("mode", ["UNKNOWN", "HARD", "crash"])
+def test_single_still_with_presence_not_ok_holds_video_until_reviewed(tmp_path, monkeypatch, mode):
+    """HIGH 2 (probe: unknown 1, still_rows {"SC": "NOT_REQUIRED"} passed): an unmeasured still alone in its scene
+    holds the video spend until a review of that still is recorded."""
+    proj = _single_still_project(tmp_path)
+    _presence_rows(monkeypatch, status=None if mode == "crash" else mode, crash=mode == "crash")
+    with pytest.raises(lp.LanePlanError) as e:
+        _spec(proj)
+    assert e.value.code == "STILL_ROW_UNREVIEWED" and "presence not OK for S001" in e.value.reason
+    manifest, bible = cli._load_manifest_and_bible(proj)
+    (key,) = SR.still_row_build(proj, manifest, bible)["scenes"]
+    SR.still_row_record(proj, manifest, bible, key, "PASS", "sheet cell 1", "agent:t",
+                        {"S001": {"people": 1, "characters": {"ANDRE": {"side": "left", "posture": "standing"}}}})
+    out = _spec(proj)
+    assert out["ok"] and out["gap_g8"]["still_rows"] == {key: "PASS"}
+
+
+def test_single_still_with_presence_ok_needs_no_review(tmp_path, monkeypatch):
+    proj = _single_still_project(tmp_path)
+    _presence_rows(monkeypatch, status=SP.OK)
+    out = _spec(proj)
+    assert out["ok"] and list(out["gap_g8"]["still_rows"].values()) == ["NOT_REQUIRED"]
+
+
+def test_record_refuses_tiles_from_a_sheet_of_other_still_bytes(tmp_path):
+    """MEDIUM 5: build -> re-key a still -> record with the old sheet's tiles must not PASS, and writes nothing."""
+    proj, manifest = _row_world(tmp_path)
+    (key,) = SR.still_row_build(proj, manifest, ON)["scenes"]
+    _image(Path(manifest["shots"][1]["first_frame_path"]), seed=99)              # S029 re-keyed after the sheet
+    before = (proj / SR.STILL_VERDICT_FILE).read_bytes()
+    for verdict in ("PASS", "RESTAGE"):
+        with pytest.raises(ValueError, match="record refused: no sheet drawn from the current stills"):
+            SR.still_row_record(proj, manifest, ON, key, verdict, "sheet S029", "agent:t", _good_tiles(manifest))
+    assert (proj / SR.STILL_VERDICT_FILE).read_bytes() == before
+    assert SR.still_row_check(proj, manifest, ON)[key]["status"] == "PENDING"
+    # a new build draws the sheet of the current stills; the review of THAT sheet is accepted
+    SR.still_row_build(proj, manifest, ON)
+    rec = SR.still_row_record(proj, manifest, ON, key, "PASS", "sheet S029", "agent:t", _good_tiles(manifest))
+    assert rec["verdict"] == "PASS" and SR.still_row_check(proj, manifest, ON)[key]["status"] == "PASS"
+
+
+def test_record_refuses_without_a_sheet_or_with_a_changed_sheet_file(tmp_path):
+    proj, manifest = _row_world(tmp_path)
+    key = SR._row_shots(manifest, SR.approved_stills(manifest, proj), ON)[0][0]
+    with pytest.raises(ValueError, match="no sheet drawn"):                       # never built: nothing was reviewed
+        SR.still_row_record(proj, manifest, ON, key, "PASS", "sheet", "agent:t", _good_tiles(manifest))
+    assert not (proj / SR.STILL_VERDICT_FILE).exists()
+    sheet = proj / SR.still_row_build(proj, manifest, ON)["scenes"][key]["sheet"]
+    sheet.write_bytes(sheet.read_bytes() + b"x")                                  # the sheet file was replaced
+    with pytest.raises(ValueError, match="sheet file changed"):
+        SR.still_row_record(proj, manifest, ON, key, "PASS", "sheet", "agent:t", _good_tiles(manifest))

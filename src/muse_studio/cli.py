@@ -2169,7 +2169,14 @@ def cmd_still_row(args) -> int:
                                      for k, v in data["scenes"].items()}}, indent=2, ensure_ascii=False))
         return 0
     if args.action == "check":
-        statuses = _scene_review.still_row_check(pdir, manifest, _bible)
+        shots = [s for s in manifest.get("shots") or [] if isinstance(s, dict) and s.get("shot_id")]
+        try:   # same rule as the video spec: a still with presence not OK needs a review, also alone in its scene
+            presence = _still_presence.check_shots(shots, _bible, pdir)[1].get("rows") or {}
+        except Exception:  # noqa: BLE001 - unmeasured is UNKNOWN, never OK
+            presence = {}
+        presence = {str(s["shot_id"]): presence.get(str(s["shot_id"])) or {"status": _still_presence.UNKNOWN}
+                    for s in shots}
+        statuses = _scene_review.still_row_check(pdir, manifest, _bible, presence=presence)
         print(json.dumps(statuses, indent=2, ensure_ascii=False))
         return 1 if _scene_review.still_row_blocking(statuses) else 0
     try:

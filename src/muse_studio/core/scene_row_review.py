@@ -453,8 +453,21 @@ def still_row_build(project: Path, manifest: Mapping[str, Any], bible: Any, shee
                     presence: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
     """(Re)build the facts + sheet of every still row into ``STILL_ROW_REVIEW.json``. A verdict is kept while the stills
     and the shot list are the ones it reviewed, else it moves to ``stale_verdict``. ``presence`` (the
-    ``still_presence`` rows) is copied into each tile's facts so the reviewer sees the UNKNOWNs."""
+    ``still_presence`` rows) is copied into each tile's facts so the reviewer sees the UNKNOWNs. Every row with a still
+    gets a sheet (a single still can need a review: ``still_row_check`` ``presence``), bound to the still bytes it was
+    drawn from (``sheet_still_sha256``) and to its own bytes (``sheet_sha256``)."""
     project = Path(project)
+    data = _still_row_facts(project, manifest, bible, sheets=sheets, stills=stills, presence=presence)
+    project.mkdir(parents=True, exist_ok=True)
+    _write(project / STILL_VERDICT_FILE, data)
+    return data
+
+
+def _still_row_facts(project: Path, manifest: Mapping[str, Any], bible: Any, sheets: bool,
+                     stills: Optional[Mapping[str, Path]], presence: Optional[Mapping[str, Mapping[str, Any]]]
+                     ) -> Dict[str, Any]:
+    """The ``still_row_build`` content; writes sheets (``sheets=True``) but never the verdict file. ``sheets=False``
+    keeps the previous sheet binding only while it was drawn from the current stills and shot list."""
     path = project / STILL_VERDICT_FILE
     old = _read(path).get("scenes") or {}
     stills = approved_stills(manifest, project) if stills is None else stills
@@ -477,11 +490,15 @@ def still_row_build(project: Path, manifest: Mapping[str, Any], bible: Any, shee
         rec: Dict[str, Any] = {"shots": ids, "still_sha256": shas, "missing_stills": bad, "tiles": tiles,
                                "pairs": [still_pair_facts(a, b, exp[i], exp[i + 1])
                                          for i, (a, b) in enumerate(zip(shots, shots[1:]))]}
-        if sheets and len(ids) > 1:
+        prev = old.get(key) if isinstance(old.get(key), dict) else {}
+        if sheets and ids:
             sheet = build_sheet(shots, stills, project / STILL_SHEET_DIR / f"{_safe(key)}.jpg",
                                 loader=_still_image, label_fn=_still_label(exp_by))
             rec["sheet"] = str(Path(STILL_SHEET_DIR) / f"{_safe(key)}.jpg") if sheet else ""
-        prev = old.get(key) if isinstance(old.get(key), dict) else {}
+            if sheet:
+                rec.update(sheet_sha256=_sha(sheet), sheet_still_sha256=dict(shas))
+        elif not sheets and prev.get("sheet") and prev.get("sheet_still_sha256") == shas and prev.get("shots") == ids:
+            rec.update({k: prev.get(k) for k in ("sheet", "sheet_sha256", "sheet_still_sha256")})
         if prev.get("verdict"):
             keep = {k: prev.get(k) for k in ("verdict", "evidence", "reviewer", "reviewed_at", "self_review", "reviewed_tiles")}
             if prev.get("still_sha256") == shas and prev.get("shots") == ids:
@@ -489,10 +506,21 @@ def still_row_build(project: Path, manifest: Mapping[str, Any], bible: Any, shee
             else:
                 rec["stale_verdict"] = keep
         scenes[key] = rec
-    data = {"version": VERSION, "scenes": scenes}
-    project.mkdir(parents=True, exist_ok=True)
-    _write(path, data)
-    return data
+    return {"version": VERSION, "scenes": scenes}
+
+
+def _sheet_is_current(project: Path, rec: Mapping[str, Any]) -> Optional[str]:
+    """None when the row's sheet was drawn from the CURRENT still bytes and is still that file; else why not."""
+    if not rec.get("sheet") or not rec.get("sheet_sha256"):
+        return "no sheet drawn from the current stills"
+    if rec.get("sheet_still_sha256") != rec.get("still_sha256"):
+        return "the sheet was drawn from other still bytes"
+    try:
+        if _sha(Path(project) / str(rec["sheet"])) != rec["sheet_sha256"]:
+            return "the sheet file changed after it was built"
+    except OSError:
+        return "the sheet file cannot be read"
+    return None
 
 
 def _tile_conflicts(rec: Mapping[str, Any], tiles: Mapping[str, Any]) -> List[str]:
@@ -540,7 +568,9 @@ def still_row_record(project: Path, manifest: Mapping[str, Any], bible: Any, sce
                      reviewer: str, tiles: Mapping[str, Any], self_review: bool = False,
                      stills: Optional[Mapping[str, Path]] = None) -> Dict[str, Any]:
     """Write one still row's verdict. PASS needs a complete reviewer tile for EVERY still of the row and no unexplained
-    posture / people conflict (``_tile_conflicts``); RESTAGE / CUT need evidence only. ValueError otherwise."""
+    posture / people conflict (``_tile_conflicts``); RESTAGE / CUT need evidence only. Any verdict needs the row's sheet
+    to be drawn from the CURRENT still bytes (``_sheet_is_current``: a still re-keyed after ``still-row build`` makes
+    the reviewed sheet stale). ValueError otherwise, and then nothing is written."""
     verdict = str(verdict or "").upper()
     if verdict not in VERDICTS:
         raise ValueError(f"verdict must be one of {'/'.join(VERDICTS)}, got {verdict!r}")
@@ -548,10 +578,13 @@ def still_row_record(project: Path, manifest: Mapping[str, Any], bible: Any, sce
         raise ValueError("evidence is required (sheet file + cell)")
     if not str(reviewer or "").strip() or len(str(reviewer).split()) != 1:
         raise ValueError("reviewer is one token: agent:<name> or human:<id>")
-    data = still_row_build(project, manifest, bible, sheets=False, stills=stills)
+    data = _still_row_facts(Path(project), manifest, bible, sheets=False, stills=stills, presence=None)
     rec = data["scenes"].get(scene)
     if rec is None:
         raise ValueError(f"unknown scene {scene!r}; scenes: {', '.join(data['scenes'])}")
+    stale = _sheet_is_current(Path(project), rec)
+    if stale:   # the reviewer's tiles / evidence must come from a sheet of the stills that exist NOW
+        raise ValueError(f"record refused: {stale} for {scene!r}; run `muse still-row build` and review the new sheet")
     if verdict == "PASS":
         problems = _tile_conflicts(rec, tiles or {})
         if problems:
@@ -564,25 +597,32 @@ def still_row_record(project: Path, manifest: Mapping[str, Any], bible: Any, sce
 
 
 def still_row_check(project: Path, manifest: Mapping[str, Any], bible: Any,
-                    stills: Optional[Mapping[str, Path]] = None) -> Dict[str, Dict[str, Any]]:
+                    stills: Optional[Mapping[str, Path]] = None,
+                    presence: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Dict[str, Any]]:
     """{scene: {"status", "why", "shots"}} for the CURRENT stills (nothing is written). A row with fewer than two stills
-    has no cut to review (NOT_REQUIRED). Otherwise PASS | CUT settled; RESTAGE / PENDING / STALE / INVALID block."""
+    has no cut to review (NOT_REQUIRED) unless ``presence`` (shot id -> ``still_presence`` row) has a still of it that is
+    not OK (UNKNOWN / HARD): who is in that still is not measured, so it needs a recorded review like any row.
+    Otherwise PASS | CUT settled; RESTAGE / PENDING / STALE / INVALID block."""
     project = Path(project)
     recorded = _read(project / STILL_VERDICT_FILE).get("scenes") or {}
     stills = approved_stills(manifest, project) if stills is None else stills
     out: Dict[str, Dict[str, Any]] = {}
     for key, shots in _row_shots(manifest, stills, bible):
         ids = [str(s["shot_id"]) for s in shots]
-        if len(ids) < 2:
+        unsure = [i for i in ids if presence is not None and i in presence
+                  and not (isinstance(presence[i], Mapping) and presence[i].get("status") == "OK")]
+        if len(ids) < 2 and not unsure:
             out[key] = {"status": "NOT_REQUIRED", "why": "fewer than two approved stills in this scene", "shots": ids}
             continue
         shas, bad = _hashes(ids, stills)
         rec = recorded.get(key) if isinstance(recorded.get(key), dict) else None
         if rec is None or not rec.get("verdict"):
             stale = bool(rec and rec.get("stale_verdict"))
-            out[key] = {"status": "STALE" if stale else "PENDING", "shots": ids,
-                        "why": "stale still-row verdict (a still or the shot list changed)" if stale
-                        else "no still-row verdict recorded"}
+            why = ("stale still-row verdict (a still or the shot list changed)" if stale
+                   else "no still-row verdict recorded")
+            if len(ids) < 2:
+                why += f" (presence not OK for {', '.join(unsure)}: review the still)"
+            out[key] = {"status": "STALE" if stale else "PENDING", "shots": ids, "why": why}
             continue
         verdict = str(rec.get("verdict")).upper()
         if verdict not in VERDICTS:
