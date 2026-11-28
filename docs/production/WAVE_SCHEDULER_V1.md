@@ -27,8 +27,17 @@ every code path below is skipped and the run is byte-identical to today.
 5. Batch caps: video <= 6 (`MAX_SLOTS["video"]`), stills <= 4; `wave_size` still caps both.
 6. Liveness: an id is only held back while some wave of this run is in flight; when nothing is in flight
    every ready id is sent (no deadlock, no starvation past one in-flight completion).
-7. One project-wide full QC per run (`final_audit`); per-wave QC (intake + async) unchanged.
+7. No per-round full QC. At least one project-wide full QC per run (`final_audit`), also when the run stops
+   (Codex r1 H2), also when no video is PASS yet but something was sent this run (Codex r2 High: the audit then
+   reports the held / failed shots instead of being skipped). Not run on STOP_RUNTIME_MISMATCH /
+   STATE_PREDATES_F2 / STOP_DISK (Codex r2 Medium: qc-audit copies winners into canonical with no disk check).
+   At most 1 + `final_loops` (<= 2): a regression found by the first audit is redone and the redo is audited once
+   more. Per-wave QC (intake + async) unchanged. The two r2 fixes are tested but NOT Codex-verified (round cap) ->
+   OPEN; the flag stays OFF until a reviewer closes them.
 8. Tests never send to Muse and never write under `films/` (tmp dirs only).
+9. Resume custody (Codex r1 H1): a dead runner's journal entry still holds its job while the producer pid is alive,
+   the entry has `tree_unconfirmed`, or the runner's `tree_unconfirmed-*.flag` marker exists (the runner's own
+   startup checks).
 
 ## Design
 ### 1. Full-film packing (autopilot `build`)
@@ -37,8 +46,9 @@ every code path below is skipped and the run is byte-identical to today.
 - New `wave_scheduler.full_sizes(n, cap, last, min_fill)`:
   - `last` (nothing can join): send everything in `ceil(n/cap)` balanced batches (20 -> [5,5,5,5], 9 -> [5,4]).
   - not last: send `n // cap` full batches of `cap`; the remainder `r` is also sent when `r >= min_fill`
-    (`ceil(cap/2)`: 3 video, 2 stills) as one batch; otherwise it is held back (left PENDING, not committed:
-    no attempt, no pending, no send counted) for the next pull.
+    (default `ceil(cap/2)`: 3 video, 2 stills; spec key `wave_min_fill` overrides it, `1` = never hold) as one
+    batch; otherwise it is held back (left PENDING, not committed: no attempt, no pending, no send counted) for
+    the next pull.
 - `last` = no item of this run has a pending wave (stills or video in flight) AND the build sends no stills
   (a still in flight or in this build can unlock more video). Held custody ids do not count.
   Breaker / quota probing (`single=True`) sends its one id as today.
@@ -77,11 +87,30 @@ every code path below is skipped and the run is byte-identical to today.
 - At the end of each `run()` (any stop) the autopilot writes `<run_dir>/wall_breakdown.json` (flag ON only):
   exclusive attribution of the muse project's `timings.jsonl` rows inside the run window (same buckets as
   `tools/bench_wall_attr.py`: video_gen, stills_gen, assemble, qc_judge, ..., between_rounds = idle), wall
-  min per film min when the film length is known (sum of the run's shot durations in the manifest), video batch
+  min per film min when the film length is known (sum of the run's shots' manifest `target_trim_duration_s`,
+  else `duration_s`), video batch
   size histogram, mean slots per batch, single-shot batch count, slot utilisation
   (sum over video producer rows of duration x slots) / (accounts x 6 x window).
 
-## Replay
-`tools/wave_replay.py` re-simulates the s2 run (`films/farmer25_s2/_autopilot/s2_b1a`, read-only): ready times
-from `metrics`, per-attempt outcomes from `wmeta` + `processed`, render time by batch size from the measured
-medians; old packer vs `full_sizes`; prints mean slots per batch and single-shot count.
+## Replay (s2_b1a: 46 shots, 121 attempts, 5 accounts; `python tools/wave_replay.py <run> <muse> --accounts 5`)
+Ready time = first lane_producer start of a shot's take-1 waves; attempts = its take-1 waves; render time
+248 s x (1 + 0.12 (n-1)).
+
+| policy | batches | mean slots/batch | 1-shot batches | video makespan |
+|---|---|---|---|---|
+| old `pack_sizes` | 46 | 2.63 | 22 | 115.2 min |
+| full_sizes, min_fill 3 (default) | 24 | 5.04 | 0 | 121.9 min (119.0-126.4 for slope 0-0.3) |
+| full_sizes, no hold (`wave_min_fill: 1`) | 32 | 3.78 | 13 | 115.2 min |
+| min_fill 2 | 25 | 4.84 | 0 | 118.3-124.5 min |
+
+Finding: packing fills batches (2.6 -> 5.0 slots) but does not shorten the s2 video stage: it is bound by when shots
+become ready (stills gating) and by sequential redo chains, not by account capacity; holding a remainder costs
+3-11 min. When more ids are ready than the accounts take, the old packer already made full batches. The wall gains of
+this WP are sections 3-5 (no whole-run STOP_HELD, producer timeout, one full QC, assemble workers).
+
+## Review parallelism (Owner rule 2026-11-28: take/still review is model work fanned out in parallel)
+This WP adds no serial review step. The autopilot never judges a take itself: still approvals are signed rows any
+number of parallel reviewers may write; per-wave take QC is the runner's intake QC. Pre-existing limits (not changed
+here, follow-up): with `qc_async` the runner has ONE `lane-qc` thread, and Muse `qc-audit` holds the project lock for
+the whole audit, so per-wave QC of different waves runs one at a time; inside one audit up to 6 takes are evaluated in
+parallel (`_qc_workers`), so full 6-take waves get more of their QC in parallel than 1-2-take waves did.

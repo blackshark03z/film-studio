@@ -148,6 +148,41 @@ def test_a_held_job_past_its_limit_never_resends_and_the_rest_of_the_film_goes_o
     assert sent.count("V1") == 1                                       # never resent over the held slot
     assert "V2" in sent and out["code"] == "STOP_HELD" and out["held"] == ["V1"]
     assert w.state()["video"]["V2"]["status"] == "PASS"
+    assert [c[3] for c in w.muse_calls].count("qc-audit") == 1          # the stop still gets its one full QC (H2)
+
+
+def _audits(w: World) -> int:
+    return [c[3] for c in w.muse_calls].count("qc-audit")
+
+
+def test_a_stop_with_no_pass_shot_still_runs_one_full_qc(tmp_path):
+    w = _flag(World(tmp_path, stills=(), video=("V1",), needs={}))
+    w.video_script["V1"] = ["LANE_CUSTODY_AMBIGUOUS"]
+    w.custody = lambda jd, info: (False, "")
+    out, code = w.go()
+    assert out["code"] == "STOP_HELD" and _audits(w) == 1               # Codex r2 H: zero PASS is no excuse
+
+
+def test_flag_off_stop_with_no_pass_runs_no_full_qc_as_before(tmp_path):
+    w = World(tmp_path, stills=(), video=("V1",), needs={})
+    w.video_script["V1"] = ["LANE_CUSTODY_AMBIGUOUS"]
+    w.custody = lambda jd, info: (False, "")
+    out, code = w.go()
+    assert out["code"] == "STOP_HELD" and _audits(w) == 0
+
+
+def test_a_disk_stop_runs_no_full_qc(tmp_path):
+    w = _flag(World(tmp_path, stills=(), video=("V1", "V2"), needs={}, wave_size=1, max_disk_wait_s=0))
+    real = w.exec_wave
+
+    def exec_wave(wd, prefix="j-"):
+        row = real(wd, prefix)
+        w.free = 0   # the disk floor is crossed after the first send
+        return row
+    w.exec_wave = exec_wave
+    out, code = w.go()
+    assert out["code"] == "STOP_DISK" and w.state()["video"]["V1"]["status"] == "PASS"
+    assert _audits(w) == 0                                              # Codex r2 M: no clip copies past the floor
 
 
 def test_flag_on_writes_the_wall_breakdown(tmp_path):

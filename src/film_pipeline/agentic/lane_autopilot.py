@@ -1949,7 +1949,7 @@ class Ctx:
                 return False, "RESERVATION_OPEN"
         except Exception as exc:   # noqa: BLE001 - fail closed
             return False, f"CUSTODY_UNREADABLE:{type(exc).__name__}"
-        if _journal_holds(self.D, jd, LR._pid_alive, producer=self.ws_on):
+        if _journal_holds(self.D, jd, LR._pid_alive, producer=getattr(self, "ws_on", False)):
             return False, "CUSTODY_JOURNAL"
         return True, ""
 
@@ -2288,7 +2288,10 @@ class Ctx:
         """The full qc-audit; True when shots regressed and another round should run."""
         st = self.st
         pass_shots = [s for s, it in self.video.items() if it["status"] == "PASS"]
-        if not pass_shots:
+        # WAVE_SCHEDULER_V1 (Codex r2 H): the rounds run no full QC, so a run that sent video gets its one full audit
+        # even with no PASS shot to re-check (its verdicts only refresh the report; nothing is resent from here)
+        sent = getattr(self, "ws_on", False) and any(it.get("sent_any") for it in self.video.values())
+        if not pass_shots and not sent:
             st["final_audit"] = {"rc": None, "scoped": False, "pass_count": 0, "regressed": []}
             return False
         rc, _ = self.muse_cmd([self.py, "-m", "muse_studio.cli", "qc-audit", str(self.muse), "--no-ui-sync",
@@ -3014,7 +3017,8 @@ def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dic
         _drop_lock(lock_fd)
 
 
-WS_NO_STOP_AUDIT = ("STOP_RUNTIME_MISMATCH", "STATE_PREDATES_F2")   # no child CLI on a wrong runtime / untrusted state
+# no child CLI on a wrong runtime / untrusted state; no audit (it copies winning clips) once the disk floor stopped the run
+WS_NO_STOP_AUDIT = ("STOP_RUNTIME_MISMATCH", "STATE_PREDATES_F2", "STOP_DISK")
 
 
 def _write_wall_breakdown(ctx: "Ctx", started_at: float) -> None:
