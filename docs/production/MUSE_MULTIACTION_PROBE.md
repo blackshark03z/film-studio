@@ -29,9 +29,9 @@ No per-action time codes (Muse ignores them; the variable under test is ORDER, n
 
 | # | type | base shot | a1 | a2 | a3 (C only) |
 |---|---|---|---|---|---|
-| 1 | wide | S003__dp_arrival1 | Andre walks onto the farmhouse porch and stops | he sits down on the porch bench at screen-right | he rests his bare hands open on his knees and lowers his eyes |
-| 2 | wide | S035 | Andre pushes the shed door open with one flat hand | he steps inside through the doorway into the dusty light | he walks to the metal trunk in the back corner and kneels in front of it |
-| 3 | two-shot (Owner's example) | S006 | Deborah picks up the steaming mug from the bench and sets it down right beside Andre's resting hand | she turns her eyes to Andre and leans slightly toward him | she speaks to him (see below) |
+| 1 | wide | S003__dp_arrival1 | Andre, seated on the bench, leans forward and rests his forearms on his knees | he lowers his eyes to his open hands | he stands up from the bench and steps toward the porch steps |
+| 2 | wide | S035 | Andre pushes the shed door wider with one flat hand | he steps inside through the doorway into the dusty light | he walks to the stacked sacks at the back and kneels in front of them |
+| 3 | two-shot (Owner's example) | S006 | Deborah lifts the steaming mug from the bench beside Andre and sets it down on the bench between them | she turns her eyes to Andre and leans slightly toward him | she speaks to him (see below) |
 | 4 | two-shot | S020b | Jaylen slowly lowers himself to sit on the top porch step, eyes on Andre | Andre lifts his eyes from the phone glow to Jaylen's face | Andre turns the glowing phone face-down on his thigh |
 | 5 | MS | S037 | Andre slowly raises the unlocked trunk lid with both hands | he looks down into the open trunk | he reaches in with one hand and lifts out a set of dog tags on a chain, holding them in his open palm |
 | 6 | MWS | S047 | Andre drives two heavy punches into the swinging bag | he steps back as the bag swings | he lowers his gloved fists and stands breathing hard, watching the bag |
@@ -42,6 +42,9 @@ Case 3 arm C (dialogue, the Owner's "put it down -> turn -> speak" example):
 - In that one prompt, replace Deborah's `Lips remain completely closed, no speaking, no lip movement.` with
   `Deborah's lips stay closed until action 3; Andre's lips stay completely closed throughout.` and change the sound
   line's `no speech` to `only Deborah's one line, no other speech`. Nothing else changes.
+
+Rev 2 (2026-11-29, before any send): cases 1-3 rewritten so a1 starts from the state the first frame shows
+(case 1 frame = Andre already seated; case 2 has no trunk in view; case 3 mug already by Andre's hand).
 
 Pre-send check (executor, no spend): open each base shot's first frame (one contact sheet of the 6, not 6 reads).
 If a named place/prop is clearly impossible from that frame (e.g. no bench for case 1), say so in the report and
