@@ -1625,16 +1625,30 @@ class FilmQCEngine:
             expansions = {"s": ("is", "has"), "re": ("are",), "m": ("am",), "ve": ("have",),
                           "ll": ("will", "shall"), "d": ("would", "had")}
 
+            tok_re = re.compile(r"\w+(?:'\w+)?|[.!?;]")
+
+            def norm(tok: str) -> str:
+                return "|" if tok in ".!?;" else tok      # sentence boundary: an expansion never crosses it
+
             def expand(text: str, other: str) -> str:
-                other_low = other.lower().replace("’", "'")
-
-                def rep(m: "re.Match[str]") -> str:
-                    for full in expansions[m[2]]:
-                        if re.search(rf"\b{re.escape(m[1])}\s+{full}\b", other_low):
-                            return m[1] + " " + full
-                    return m[0]
-
-                return re.sub(r"\b(\w+)'(s|re|m|ve|ll|d)\b", rep, text.lower().replace("’", "'"))
+                # Positional: the expanded form must appear in ``other`` with the SAME neighbours (word before, word
+                # after, sentence boundaries included), so "John is" in another sentence cannot launder "John's".
+                low = text.lower().replace("’", "'")
+                hay = " " + " ".join(norm(t) for t in tok_re.findall(other.lower().replace("’", "'"))) + " "
+                found = list(tok_re.finditer(low))
+                out, last = [], 0
+                for i, m in enumerate(found):
+                    c = re.fullmatch(r"(\w+)'(s|re|m|ve|ll|d)", m[0])
+                    if not c:
+                        continue
+                    prev = [norm(found[i - 1][0])] if i > 0 else []
+                    nxt = [norm(found[i + 1][0])] if i + 1 < len(found) else []
+                    for full in expansions[c[2]]:
+                        if " " + " ".join(prev + [c[1], full] + nxt) + " " in hay:
+                            out.append(low[last:m.start()] + c[1] + " " + full)
+                            last = m.end()
+                            break
+                return "".join(out) + low[last:]
 
             neg_expected, neg_transcript = expand(expected, transcript), expand(transcript, expected)
         ref_neg, hyp_neg = cls._negation_tokens(neg_expected), cls._negation_tokens(neg_transcript)

@@ -326,3 +326,17 @@ def test_r1_low_float_window_kept(media_stub, monkeypatch):
     cand = QC._speech_free_trim_candidate(
         [{"start": 0.0, "end": 0.6}, {"start": 4.1, "end": 10.0}], 10.0, 3.5)
     assert cand is not None and cand["trim_in_s"] == 0.6 and cand["requires_review"] is True
+
+
+# --- Codex review r2 (b4990832) reproduction: expansion must be positional ---
+@pytest.mark.parametrize("script,asr", [("That is not John's. John is here.", "That is not John. John is here."),
+                                        ("It's not Ann's, Ann is out.", "It's not Ann, Ann is out.")])
+def test_r2_high_expansion_in_another_sentence_does_not_launder_possessive(script, asr):
+    assert QC.meaning_guard(script, asr, world_rules=RULES)["passed"] is False
+    assert QC.meaning_guard(script, asr)["passed"] is False
+
+
+def test_r2_positional_expansion_keeps_the_real_contraction():
+    assert QC.meaning_guard("He's not here. She's not home.", "He is not here. She is not home.",
+                            world_rules=RULES)["passed"] is True
+    assert QC.meaning_guard("He isn't here.", "He is not here.", world_rules=RULES)["passed"] is True
