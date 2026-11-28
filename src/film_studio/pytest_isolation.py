@@ -189,21 +189,29 @@ def _reset_halt_memory() -> None:
 
 
 @pytest.fixture(autouse=True)
-def _film_studio_isolation(monkeypatch):
+def _film_studio_isolation():
     """Per-test AFP state/halt, Muse halt and lane leases inside the root (`MUSE_DATA_DIR` stays at the session value:
-    the Muse modules freeze `DATA_DIR` at import)."""
+    the Muse modules freeze `DATA_DIR` at import).
+
+    Uses its OWN MonkeyPatch, never the test's: a test that calls `monkeypatch.undo()` mid-test (several do, to drop one
+    patch) must not also drop the isolation, or the rest of that test reads and writes the process-wide session paths,
+    which earlier tests of the same run have already dirtied (a test that passes alone then fails in a wide run)."""
     base = ROOT / "t" / str(next(_COUNTER))
     afp, halt, leases = base / "afp", base / "halt", base / "leases"
     for d in (afp, halt, leases):
         d.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv(TEST_ROOT_ENV, str(ROOT))
-    monkeypatch.setenv("AFP_STATE_DIR", str(afp))
-    monkeypatch.setenv("AFP_HALT_FILE", str(afp / "production_halt.json"))
-    monkeypatch.setenv("MUSE_DATA_DIR", str(SESSION_PATHS["MUSE_DATA_DIR"]))
-    monkeypatch.setenv("MUSE_HALT_FILE", str(halt / "muse_halt.json"))
-    monkeypatch.setenv("MUSE_LEASES_FILE", str(leases / "lane_leases.json"))
+    mp = pytest.MonkeyPatch()
+    mp.setenv(TEST_ROOT_ENV, str(ROOT))
+    mp.setenv("AFP_STATE_DIR", str(afp))
+    mp.setenv("AFP_HALT_FILE", str(afp / "production_halt.json"))
+    mp.setenv("MUSE_DATA_DIR", str(SESSION_PATHS["MUSE_DATA_DIR"]))
+    mp.setenv("MUSE_HALT_FILE", str(halt / "muse_halt.json"))
+    mp.setenv("MUSE_LEASES_FILE", str(leases / "lane_leases.json"))
     for name in _POPPED_ENVS:
-        monkeypatch.delenv(name, raising=False)
+        mp.delenv(name, raising=False)
     _reset_halt_memory()
-    yield
-    _reset_halt_memory()
+    try:
+        yield
+    finally:
+        mp.undo()
+        _reset_halt_memory()

@@ -4,7 +4,6 @@ import subprocess
 import threading
 import wave
 from pathlib import Path
-from time import perf_counter
 from unittest.mock import AsyncMock, Mock
 
 import cv2
@@ -33,8 +32,33 @@ def _encode_clip(path: Path, source: str, duration: float) -> Path:
     return path
 
 
-@pytest.mark.timing  # wall-clock assert (< 1.2 s): flakes under suite load, deselected by `studio test --fast`
+class _CountingCapture:
+    """Counts the decode calls (`retrieve`/`read` decode a frame, `grab` only advances) made through a VideoCapture."""
+
+    calls: "dict[str, int]" = {}
+
+    def __init__(self, *args, **kwargs):
+        self._cap = _REAL_VIDEO_CAPTURE(*args, **kwargs)
+
+    def __getattr__(self, name):
+        attr = getattr(self._cap, name)
+        if not callable(attr):
+            return attr
+
+        def counted(*args, **kwargs):
+            _CountingCapture.calls[name] = _CountingCapture.calls.get(name, 0) + 1
+            return attr(*args, **kwargs)
+        return counted
+
+
+_REAL_VIDEO_CAPTURE = cv2.VideoCapture
+
+
 def test_v50_qc_engine_speed_and_in_memory_parity(tmp_path, monkeypatch):
+    """The speed protected here is "decode only the frames that are sampled, in this process". It was a wall-clock bound
+    (< 1.2 s) that failed whenever the machine was busy; it is now counted work, which is the same on any load: an 8 s,
+    24 fps clip has 192 frames, the two gates may decode only their sampled ones (motion 32, flow ~64), every other
+    frame is only `grab`bed. A regression that decodes every frame, or goes back to ffmpeg/PNG extraction, trips it."""
     moving = _encode_clip(tmp_path / "moving.mp4", "testsrc2=size=1280x720:rate=24", 8)
     static = _encode_clip(tmp_path / "static.mp4", "color=c=gray:s=640x360:r=24", 8)
 
@@ -42,11 +66,17 @@ def test_v50_qc_engine_speed_and_in_memory_parity(tmp_path, monkeypatch):
         pytest.fail("The motion and flow gates must decode in memory")
 
     monkeypatch.setattr(subprocess, "run", no_subprocess)
-    start = perf_counter()
+    monkeypatch.setattr(cv2, "VideoCapture", _CountingCapture)
+    _CountingCapture.calls = {}
     motion = FilmQCEngine.analyze_temporal_motion_and_freeze(moving)
+    motion_calls, _CountingCapture.calls = _CountingCapture.calls, {}
     flow = FilmQCEngine.analyze_optical_flow(moving)
-    elapsed = perf_counter() - start
-    assert elapsed < 1.2, f"8-second 720p QC took {elapsed:.3f}s"
+    flow_calls = _CountingCapture.calls
+    total_frames = 8 * 24
+    assert motion_calls.get("grab", 0) >= total_frames - 2      # it did walk the whole clip ...
+    assert motion_calls.get("retrieve", 0) + motion_calls.get("read", 0) <= 40, motion_calls   # ... decoding 32 of it
+    assert flow_calls.get("grab", 0) >= total_frames - 2
+    assert flow_calls.get("retrieve", 0) + flow_calls.get("read", 0) <= 72, flow_calls
     assert motion["total_frames_sampled"] == 32
     assert motion["max_motion_energy"] >= motion["avg_motion_energy"] > 0.4
     assert not motion["is_frozen"] and not motion["has_flicker"] and not motion["has_black_out"]

@@ -14,6 +14,15 @@ from film_pipeline.agentic import lane_runner as LR
 TOKEN = "TOK-SECRET-123"
 
 
+@pytest.fixture(autouse=True)
+def _host_free_space_is_not_an_input(monkeypatch):
+    """The D21 gate refuses a wave below a 5 GB floor and, by default, probes the REAL drive of the scratch dirs. A run on
+    a nearly full host (or beside other pytest runs) then refused every wave (NOT_RUN, stop_reason LOW_DISK) and ~150
+    tests failed that pass alone. Every runner these tests build without its own ``disk_probe`` sees a roomy drive;
+    the tests of the gate itself pass their own probe or ``min_free_gb``."""
+    monkeypatch.setattr(LR, "_free_bytes", lambda path: 500 * 1024 ** 3)
+
+
 class Fake:
     """Command runner that answers each step of the lane flow; ``acquire`` / ``producer`` are overridable."""
 
@@ -1472,6 +1481,30 @@ def test_d21_run_plan_reports_low_disk_with_its_own_code(tmp_path):
         assert LR.run_plan(tmp_path / "plan.json", runner=fake)[1] == 2
 
 
+def test_a_runner_state_that_cannot_be_written_is_a_loud_code_not_a_clean_run(tmp_path):
+    """Disk full / permission on runner_state.json: the file on disk is stale, so the run is never OK and says why."""
+    raw = {"film_root": str(tmp_path / "film"), "muse_film": str(tmp_path / "muse"), "muse_tag": "t", "python": "py",
+           "logs_dir": str(tmp_path / "logs"), "accounts": ["A"], "waves": [wave("w1")]}
+    (tmp_path / "muse").mkdir()
+    (tmp_path / "plan.json").write_text(json.dumps(raw), encoding="utf-8")
+    real_replace = os.replace
+
+    def full(src, dst):
+        if Path(dst).name == "runner_state.json":
+            raise OSError(28, "No space left on device")
+        return real_replace(src, dst)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(LR.os, "replace", full)
+        doc, rc = LR.run_plan(tmp_path / "plan.json", runner=Fake())
+    assert doc["waves"]["w1"]["state"] == "DONE"          # the work itself is what it is ...
+    assert doc["code"] == "STATE_UNWRITABLE" and doc["ok"] is False and rc == 1   # ... but the run is not a clean OK
+    assert "No space left" in doc["state_write_error"]
+    assert not (tmp_path / "logs" / "runner_state.json").exists()
+    doc, rc = LR.run_plan(tmp_path / "plan.json", runner=Fake())     # healthy disk: unchanged behaviour
+    assert doc["code"] == "OK" and rc == 0 and "state_write_error" not in doc
+
+
 # ---- WS-C: D13 resume after a crash -----------------------------------------------------------------------------------
 import os   # noqa: E402
 import sys   # noqa: E402
@@ -2431,7 +2464,7 @@ def _producers_of(fake, wid: str) -> List[Any]:
 
 
 def test_speed_t_error_path_holds_custody_while_the_producer_lives(tmp_path):
-    plan = make_speed_plan(tmp_path, [wave("w1"), wave("w2")])
+    plan = make_speed_plan(tmp_path, [wave("w1"), wave("w2", ids=["s9"])])
     logs = Path(plan["logs_dir"])
     fake, sleeps = StuckProducer(logs, LIVE_PID), []
     out = run(plan, fake, sleeps)

@@ -601,6 +601,7 @@ class LaneRunner:
         self._custody_jobs: List[Dict[str, Any]] = []
         # WP G5 (High A): while start-up restores the previous run's rows no save may run (half-restored state on disk)
         self._save_hold = False
+        self.state_write_error = ""   # last failed runner_state.json write ('' = the file is current): never silent
         # WP-S1 part 3: feed(wave, state, detail) -> (new waves, stop reason) is called OUTSIDE the lock, after a wave was
         # saved DONE/FAILED. Not a plan key; None (the default) is today's behaviour on every path.
         self.feed = feed
@@ -682,8 +683,12 @@ class LaneRunner:
             tmp = self.logs / "runner_state.json.tmp"
             tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             os.replace(tmp, self.logs / "runner_state.json")
+            self.state_write_error = ""
             return True
-        except OSError:
+        except OSError as exc:
+            # disk full / permission: the file on disk is stale. Keep the cause so the summary and the exit code say so
+            # (a run whose state never reached disk must not look like a clean one).
+            self.state_write_error = f"{type(exc).__name__}: {exc}"[:200]
             return False
 
     def summary(self) -> Dict[str, Any]:
@@ -699,6 +704,7 @@ class LaneRunner:
                          for a in self.accounts.values()},
             "fingerprints": {wid: wave_fingerprint(w) for wid, w in self.waves.items() if not w.resend_of},
             "disk": dict(self.disk), "resumed": dict(self.resumed),
+            **({"state_write_error": self.state_write_error} if self.state_write_error else {}),
             "qc_deferred": sorted(jd for jd, n in list(self._qc_deferred.items()) if n >= 0),   # qc-audit still owed
             "qc_drain_issues": dict(list(self._qc_issues.items())),   # a Muse step that failed in the end-of-run drain
             # speed-t: settled custody facts a held job still stands beside (absent with the flag off: summary unchanged)
@@ -2781,5 +2787,8 @@ def run_plan(plan_path: Path, *, runner: Runner = default_runner,
         owed = True
         if code == "OK":
             code = "INCOMPLETE"
+    if out.get("state_write_error"):   # runner_state.json could not be written (disk full, permission): loud, never OK
+        owed = True
+        code = "STATE_UNWRITABLE"
     ok = all_done and not owed
     return {"ok": ok, "code": code, **out}, (0 if ok else (4 if halted else 1))
