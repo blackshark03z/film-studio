@@ -315,7 +315,44 @@ def test_r1_8_ground_check_needs_a_neutral_grey_and_a_quiet_interior(tmp_path):
     assert _sheet(tmp_path / "warm.png", ground=(134, 128, 122), boxes=objects)[0]   # a slight cast is still grey
     ok, m = _sheet(tmp_path / "orange.png", ground=(255, 100, 0), boxes=objects)
     assert not ok, m
-    room = [((20, 11, 299, 168), (96, 62, 38)), ((40, 30, 150, 90), (210, 205, 190)),
-            ((60, 100, 280, 160), (45, 30, 20)), ((180, 25, 270, 95), (90, 140, 200))]
+    tiles = [(200, 50, 50), (50, 200, 50), (50, 50, 200), (200, 200, 50), (50, 200, 200), (200, 50, 200),
+             (60, 60, 60), (250, 250, 250), (120, 70, 20)]
+    room = [((20 + 93 * (i % 3), 11 + 52 * (i // 3), 20 + 93 * (i % 3) + 92, 11 + 52 * (i // 3) + 51), c)
+            for i, c in enumerate(tiles)]   # a patchwork of many colour regions inside a grey border
     ok, m = _sheet(tmp_path / "room.png", boxes=room)
     assert not ok, m
+
+
+# ------------------------------------------------------------------------------------------- Codex review r2 (G3)
+def test_r2_1_colour_and_shape_attributes_are_kept():
+    for desc in ("a cup in a distinctive cobalt blue", "a red scarf tied in a loose knot"):
+        assert ref_pack.object_only_desc(desc) == desc, desc
+        assert desc in ref_pack._prop_prompt({"id": "P", "name": "P", "description": desc}, strict=True)
+    # a placement is still cut
+    assert ref_pack.object_only_desc("a red scarf tied in a loose knot on the kitchen counter") \
+        == "a red scarf tied in a loose knot"
+
+
+def test_r2_2_a_large_object_sheet_is_not_a_false_hard(tmp_path):
+    im = Image.new("RGB", (1280, 720), (128, 128, 128))
+    draw = ImageDraw.Draw(im)
+    for x in (80, 455, 830):   # three big views of one blue notebook on the grey ground
+        draw.rectangle((x, 45, x + 370, 675), fill=(40, 70, 160))
+        draw.rectangle((x + 30, 80, x + 340, 640), fill=(55, 90, 190))
+    path = tmp_path / "notebooks.png"
+    im.save(path)
+    ok, m = ref_pack.prop_ground_check(path)
+    assert ok, m
+
+
+def test_r2_3_prop_in_profile_is_not_a_face(tmp_path):
+    beat = _beat("B1", "CH01", framing="Macro Insert", lead_face_required=False,
+                 action_summary="Andre holds the key.", opening_state="A brass key in profile between two fingers.")
+    assert ScreenplayCompiler._is_face_free_insert_v2(beat)
+    _, on = _compile(tmp_path, True, [beat], None)
+    prompt = on["B1"]["compiled_prompt"]
+    for ask in ("steady dark eyes", "Lips remain completely closed", "looking screen-left", "isolating facial emotion"):
+        assert ask not in prompt, ask
+    # a person in profile still is a visible face
+    person = _beat("B2", "CH01", framing="Medium Shot", lead_face_required=False, action_summary="Andre stands in profile.")
+    assert not ScreenplayCompiler._is_face_free_insert_v2(person)

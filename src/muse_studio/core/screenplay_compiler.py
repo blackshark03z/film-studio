@@ -762,8 +762,11 @@ class ScreenplayCompiler:
 
     _G3_BODY_RX = re.compile(r"\b(?:hands?|fingers?|palms?|knuckles?|wrists?|forearms?|feet|foot|boots?|shoes?)\b", re.I)
     _G3_FACE_RX = re.compile(
-        r"\b(?:face|faces|facial|eyes?|eyelids?|brows?|eyebrows?|profile|cheeks?|chin|jaw|forehead|nose|teeth|expression|"
-        r"lips|mouth|smil\w*|frown\w*|tears?|gaze|stares?|looks? at)\b", re.I)
+        r"\b(?:face|faces|facial|eyes?|eyelids?|brows?|eyebrows?|cheeks?|chin|jaw|forehead|nose|teeth|expression|"
+        r"lips|mouth|smil\w*|frown\w*|tears?|gaze|stares?|looks? at)\b"
+        # "profile" is a face only for a person ("stands in profile", "profile close-up"), not for "a key in profile"
+        r"|\b(?:stands?|sits?|turns?|walks?|looks?|faces?|kneels?|leans?)\b[^.]{0,20}\bprofile\b"
+        r"|\bprofile\s+(?:shot|close-?up|view|medium|two-shot)\b", re.I)
     # a face the text puts out of the picture, or an object's "face" / "mouth", is no visible face
     _G3_NO_FACE_RX = re.compile(
         r"\b(?:no|without)\s+(?:\w+\s+)?(?:faces?|eyes?)\b(?:\s+(?:visible|shown|in (?:frame|view|shot)))?"
