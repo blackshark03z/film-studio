@@ -19,7 +19,11 @@ TIMINGS_NAME = "timings.jsonl"
 SCHEMA = 1
 # Fields a row may carry besides the fixed ones; anything else a caller passes is dropped.
 _EXTRA = ("batch_id", "account", "kind", "n", "wave_id", "exit_code", "reason", "shots", "job_dir",
-          "lock_wait_s", "qc_evaluated", "qc_reused", "qc_full", "asr_device", "qc_scope_shots")
+          "lock_wait_s", "qc_evaluated", "qc_reused", "qc_full", "asr_device", "qc_scope_shots",
+          # qc_parallel_v1 counters (present only when the flag is ON)
+          "qc_prefetch_s", "qc_prefetch_error", "qc_prefetch_jobs", "qc_prefetch_evaluated", "qc_prefetch_stored",
+          "qc_prefetch_waited", "qc_prefetch_cached", "qc_prefetch_changed", "qc_prefetch_left", "qc_prefetched",
+          "qc_eval_locked", "qc_eval_waited", "qc_claim_timeout")
 _SECRET_HINTS = ("token", "cookie", "password", "secret")
 
 

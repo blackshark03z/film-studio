@@ -274,7 +274,28 @@ def sync_project_to_web_ui(
             project_id = "proj_black_pilot_160"
         else:
             project_id = "proj_" + hashlib.md5(str(project_dir.resolve()).encode()).hexdigest()[:8]
+    if not _qc_parallel_on(_read_bible_quiet(project_dir)):
+        return _sync_project_to_web_ui_locked(project_dir, project_id, False)
+    # qc_parallel_v1: projections of concurrent intakes run one at a time and each reads the report under this lock, so
+    # a later projection never publishes an older report; project.json is replaced atomically. Never takes the project
+    # lock (qc-audit calls this while holding it).
+    PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(PROJECTS_DIR / f".{project_id}.ui.lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        deadline = time.monotonic() + UI_SYNC_LOCK_WAIT_S
+        while not _os_trylock(fd):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"UI projection lock of {project_id} busy for {UI_SYNC_LOCK_WAIT_S:.0f}s")
+            time.sleep(0.2)
+        try:
+            return _sync_project_to_web_ui_locked(project_dir, project_id, True)
+        finally:
+            _os_unlock(fd)
+    finally:
+        os.close(fd)
 
+
+def _sync_project_to_web_ui_locked(project_dir: Path, project_id: str, atomic: bool) -> Optional[Path]:
     manifest_p = project_dir / "shots_manifest.json"
     if not manifest_p.exists():
         raise FileNotFoundError(f"Chưa có {manifest_p}")
@@ -366,7 +387,10 @@ def sync_project_to_web_ui(
         "total_shots": len(ui_shots),
         "completed_shots": completed,
     }
-    proj_file.write_text(json.dumps(proj_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    if atomic:
+        _qc_write_json_shared(proj_file, proj_data)
+    else:
+        proj_file.write_text(json.dumps(proj_data, indent=2, ensure_ascii=False), encoding="utf-8")
     return proj_file
 
 
@@ -1306,10 +1330,34 @@ def _acquire_lock_with_wait(project_dir: Path, session_tag: str, wait_s: float, 
             delay = min(delay * 2.0, QC_LOCK_BACKOFF_MAX_S)
 
 
+def _read_bible_quiet(pdir: Path) -> Any:
+    try:
+        return json.loads((pdir / "story_bible.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def cmd_qc_audit(args) -> int:
     # Every project-state writer holds the project lock (generation, keyframes, qc-audit, promote-take).
     with stage_timings.timed(Path(args.project_dir), "qc_audit") as span:
         stats: Dict[str, Any] = {}
+        prefetched: Optional[Dict[str, Dict[str, Any]]] = None
+        claim_deadline = 0.0
+        parallel = _qc_parallel_on(_read_bible_quiet(Path(args.project_dir)))
+        if parallel:
+            t_pf = time.monotonic()
+            claim_deadline = t_pf + QC_CLAIM_WAIT_S   # one budget for both phases (inside the lane's intake timeout)
+        if parallel and getattr(args, "full", False):
+            # --full: no phase A, but phase B still goes through the per-key claims (concurrent audits' phase A runs
+            # unlocked) and writes the report / cache atomically.
+            prefetched = {}
+        elif parallel:
+            try:   # qc_parallel_v1 phase A: evaluate outside the project lock
+                prefetched = _qc_prefetch(args, stats, deadline=claim_deadline)
+            except Exception as exc:   # noqa: BLE001 - phase B plans and evaluates everything under the lock as today
+                prefetched = {}
+                stats["qc_prefetch_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            stats["qc_prefetch_s"] = round(time.monotonic() - t_pf, 2)
         wait_s = getattr(args, "lock_wait_s", None)
         wait_s = QC_LOCK_WAIT_S if wait_s is None else float(wait_s)
         try:
@@ -1319,7 +1367,8 @@ def cmd_qc_audit(args) -> int:
             span.set(stage_timings.status_for_exit(3), exit_code=3, lock_wait_s=round(wait_s, 1))
             return 3
         try:
-            code = _qc_audit(args, stats)
+            code = (_qc_audit(args, stats) if prefetched is None
+                    else _qc_audit(args, stats, prefetched, claim_deadline=claim_deadline))
         finally:
             lock.release()
         span.set(stage_timings.status_for_exit(code), exit_code=code, lock_wait_s=round(waited, 1), **stats)
@@ -1418,7 +1467,356 @@ def _with_face_gate(shot: Dict[str, Any], pdir: Path, chars: List[Dict[str, Any]
     return {**shot, "face_gate": ctx} if ctx.get("anchors") else shot
 
 
-def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
+def _qc_eval_shot(resolved_shot: Dict[str, Any], pdir: Path, bible: Any, bible_chars: List[Dict[str, Any]],
+                  lead_id: Optional[str], gate_setup_error: Optional[str], lead_counts: Optional[Dict[str, int]],
+                  turn_tail: bool) -> Dict[str, Any]:
+    """The shot record a candidate is evaluated against (and so part of its QC cache key)."""
+    qc_shot = _with_face_gate(resolved_shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts)
+    if turn_tail:   # part of the QC cache key, so switching the flag re-evaluates the take
+        qc_shot = {**qc_shot, "reaction_tail_s": FilmQCEngine.REACTION_TAIL_S}
+    if (drift_key := _take_drift_key(bible)):   # take_drift_gate_v1: kept window vs keyframe / plan (default OFF)
+        qc_shot = {**qc_shot, "take_drift_gate": drift_key}
+    if _gap_g7_on(bible):   # gap_g7_v1: contraction-aware negation + silent-shot trim candidate (default OFF)
+        qc_shot = {**qc_shot, "world_rules": {"gap_g7_v1": True}, "gap_g7": FilmQCEngine.GAP_G7_VERSION}
+    if _trim_quality.enabled(bible):   # trim_by_quality_v1: record whole-take trim facts (default OFF, cache key)
+        qc_shot = {**qc_shot, _trim_quality.SHOT_KEY: _trim_quality.VERSION}
+    return qc_shot
+
+
+def _qc_evaluate(cp: Path, s: Dict[str, Any], min_dur: float) -> Dict[str, Any]:
+    res = FilmQCEngine.evaluate_generated_clip(cp, shot_spec=s, min_duration_s=min_dur, strip_output_path=None)
+    # JSON round trip: fresh and cached results then have the same types, and the cache gets its own copy.
+    return json.loads(json.dumps(res, ensure_ascii=False, default=str))
+
+
+# ---- qc_parallel_v1 (SPEED WP S2): evaluate outside the project lock, merge + write under it ------------------------
+# Phase A (no lock) evaluates every uncached candidate into a content-addressed store `<project>/qc_eval_store/`
+# (<cache key>.json); one OS-locked claim file per key makes sure a take is evaluated once even when several audits
+# (concurrent lane waves) want it. Phase B is today's `_qc_audit` under the project lock: it takes a stored result whose
+# key (engine version + clip SHA-256 + shot record + render fingerprint + min duration) still matches, and plans and
+# evaluates anything that changed in between itself. Flag OFF: nothing here runs. `--full` with the flag ON skips phase
+# A (it ignores the cache) but phase B still claims each key and writes atomically, as other audits run unlocked.
+QC_EVAL_STORE_DIR = "qc_eval_store"
+UI_SYNC_LOCK_WAIT_S = 120.0   # qc_parallel_v1: one UI projection of a project at a time
+# Total time one audit (phase A + phase B together, from its start) waits for other audits evaluating the same takes.
+# Kept well inside the lane's scoped intake timeout (90 s lock wait + 300 s + 60 s/shot): after it, phase B evaluates
+# what is left itself.
+QC_CLAIM_WAIT_S = 240.0
+QC_STORE_ORPHAN_S = 86400.0      # a full audit drops store files older than this (keys nobody consumed)
+
+
+def _qc_parallel_on(bible: Any) -> bool:
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    return isinstance(rules, dict) and rules.get("qc_parallel_v1") is True
+
+
+def _qc_store_read(store: Path, key: str) -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads((store / f"{key}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("engine_version") != QC_ENGINE_VERSION \
+            or not isinstance(data.get("result"), dict):
+        return None
+    return data["result"]
+
+
+def _qc_cache_has(cache_path: Path, keys: Set[str]) -> Set[str]:
+    return keys & set(_load_qc_cache(cache_path))
+
+
+def _os_trylock(fd: int) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _os_unlock(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _qc_claim(store: Path, key: str) -> Optional[int]:
+    """The fd of an OS lock on `<key>.claim` (held while this audit evaluates the key), or None when another audit
+    holds it. A crashed holder's lock is released by the OS; nothing to clean up."""
+    path = store / f"{key}.claim"
+    for _ in range(5):
+        try:
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError:
+            return None
+        if not _os_trylock(fd):
+            os.close(fd)
+            return None
+        try:
+            same = os.path.samestat(os.fstat(fd), os.stat(path))
+        except OSError:
+            same = False
+        if same:
+            return fd
+        _os_unlock(fd)   # the holder removed the file while we opened it: lock the current one instead
+        os.close(fd)
+    return None
+
+
+def _qc_release(store: Path, key: str, fd: int) -> None:
+    path = store / f"{key}.claim"
+    if os.name != "nt":
+        try:
+            path.unlink()   # still locked: a later claimant re-checks the path (samestat)
+        except OSError:
+            pass
+    _os_unlock(fd)
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    if os.name == "nt":   # Windows cannot delete an open file: unlink after close; it fails (harmlessly, the file
+        try:              # stays) while another audit has it open, so a claimant never locks a deleted path
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _qc_prefetch(args, stats: Dict[str, Any], *, sleep=time.sleep, clock=time.monotonic,
+                 deadline: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+    """Phase A of a qc_parallel_v1 audit, without the project lock: plan the same evaluation jobs `_qc_audit` would
+    (same scope, candidates, integrity / custody filters and shot records) and return {cache key: result} for every
+    uncached one, evaluating each key at most once across concurrent audits. Writes only `qc_eval_store/`; never the
+    report, the cache, canonical clips or quarantine (phase B does all of that under the lock). Canonical copies
+    (`verified_clips/`, rewritten by phase B and promote-take) are left to phase B, which owns them under the lock.
+    `deadline` (clock time) bounds the wait for other audits' claims."""
+    pdir = Path(args.project_dir)
+    manifest, bible = _load_manifest_and_bible(pdir)
+    cand_map = _discover_all_clip_candidates(pdir, manifest, prefer_canonical=True)
+    try:
+        prev_audit = dict(json.loads((pdir / "qc_audit_report.json").read_text(encoding="utf-8")) or {})
+    except (OSError, ValueError, TypeError):
+        prev_audit = {}
+    prev_idx = _prev_candidate_index(prev_audit)
+    shots = manifest.get("shots", [])
+    scope = _qc_scope(args, shots, prev_audit)
+    lead_id, bible_chars, gate_setup_error = _face_gate_inputs(pdir)
+    from studio_face.characters import human_counts as _human_counts
+    lead_counts = _human_counts([s for s in shots if isinstance(s, dict)], bible_chars)
+    turn_tails = FilmQCEngine.turn_tail_shot_ids(shots, pdir, bible)
+    cache_path = pdir / QC_AUDIT_CACHE_FILE
+    cache_in = _load_qc_cache(cache_path)
+    sha_cache: Dict[str, Optional[str]] = {}
+    jobs: Dict[str, Tuple[Path, Dict[str, Any], float, str]] = {}
+    canonical_dir = _resolved(pdir / "verified_clips")
+    for shot in shots:
+        sid = shot["shot_id"]
+        if scope is not None and sid not in scope:
+            continue
+        cands = [p for p in cand_map.get(sid, []) if p.exists()]
+        if not cands:
+            continue
+        resolved_shot = resolve_eval_shot(shot, pdir)
+        render_fp = _render_fingerprint(resolved_shot, False)
+        current = current_render_fingerprints(shot, film=pdir)
+        prev_rec = (prev_audit.get("per_shot_qc") or {}).get(sid) or {}
+        infos = []
+        for cp in cands:
+            info = _candidate_info(sid, cp, prev_idx)
+            if _copy_integrity_bad(cp, info, prev_rec, prev_idx):
+                continue   # phase B quarantines it under the lock
+            if _lane_custody_block(pdir, Path(info["clip_path"]), sid):
+                continue
+            fp = info["fingerprint"]
+            infos.append((cp, "current" if fp in current else ("stale" if fp else "unknown")))
+        known = any(st != "unknown" for _, st in infos)
+        eligible = [cp for cp, st in infos if st == "current" or not known]
+        if not eligible:
+            continue
+        min_dur = FilmQCEngine.min_duration_for_shot(resolved_shot)
+        qc_shot = _qc_eval_shot(resolved_shot, pdir, bible, bible_chars, lead_id, gate_setup_error, lead_counts,
+                                sid in turn_tails)
+        for cp in eligible:
+            if not Path(cp).is_file():
+                continue
+            k = _resolved(cp)
+            if os.path.dirname(k) == canonical_dir:
+                continue   # mutable copy: phase B evaluates it under the lock
+            if k not in sha_cache:
+                sha_cache[k] = _file_sha256(cp)
+            if not sha_cache[k]:
+                continue   # unhashable: phase B evaluates it as today
+            key = _qc_cache_key(sha_cache[k], qc_shot, render_fp, min_dur)
+            if key not in cache_in:
+                jobs.setdefault(key, (Path(cp), qc_shot, min_dur, sha_cache[k]))
+
+    counts = _qc_sf_counts()
+    out = _qc_singleflight(pdir / QC_EVAL_STORE_DIR, cache_path, jobs, counts, sleep=sleep, clock=clock,
+                           deadline=clock() + QC_CLAIM_WAIT_S if deadline is None else deadline)
+    stats.update(qc_prefetch_jobs=len(jobs), qc_prefetch_evaluated=counts["evaluated"],
+                 qc_prefetch_stored=counts["stored"], qc_prefetch_waited=counts["waited"],
+                 qc_prefetch_cached=counts["cached"], qc_prefetch_changed=counts["changed"],
+                 qc_prefetch_left=counts["left"])
+    return out
+
+
+def _qc_sf_counts() -> Dict[str, int]:
+    return {"evaluated": 0, "stored": 0, "waited": 0, "cached": 0, "changed": 0, "failed": 0, "left": 0}
+
+
+def _qc_singleflight(store: Path, cache_path: Path, jobs: Dict[str, Tuple[Path, Dict[str, Any], float, str]],
+                     counts: Dict[str, int], *, deadline: float, sleep=time.sleep,
+                     clock=time.monotonic) -> Dict[str, Dict[str, Any]]:
+    """Evaluate each key of `jobs` ({cache key: (clip, shot record, min duration, clip SHA-256)}) at most once across
+    concurrent audits; returns {key: result} for the keys found in the store or evaluated here.
+
+    Per key: store read -> OS-locked claim -> store re-read -> cache re-read -> evaluate -> re-hash the clip (the
+    result is kept only when the file still has the key's content: a path can be rewritten while it is evaluated) ->
+    store write -> release. A key another audit holds is polled (0.5 s doubling to 5 s) until it shows up in the store
+    (or in the cache: consumed by that audit's phase B, which writes the cache before it drops the store file), its
+    holder dies (the OS releases the lock and this audit takes the key over) or `deadline` passes. Keys missing from
+    the result (consumed into the cache, past the deadline, evaluation failed or clip changed) are the caller's: phase
+    B reads the cache under the lock and evaluates whatever is still missing itself. This audit never waits on a
+    claim while it holds one (owned keys are evaluated and released before the next poll), so audits cannot deadlock."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if not jobs:
+        return out
+    store.mkdir(parents=True, exist_ok=True)
+
+    def _eval_owned(owned: Dict[str, int]) -> None:
+        def one(key: str) -> Tuple[str, Optional[Dict[str, Any]], str]:
+            fd = owned[key]
+            try:
+                cp, s, md, sha = jobs[key]
+                res = _qc_evaluate(cp, s, md)
+                if _file_sha256(cp) != sha:
+                    return key, None, "changed"
+                try:
+                    _write_json_atomic(store / f"{key}.json", {"engine_version": QC_ENGINE_VERSION, "result": res})
+                except OSError:
+                    pass   # this audit still uses it; a later audit evaluates the key itself
+                return key, res, "evaluated"
+            except Exception:   # noqa: BLE001 - the caller evaluates it under the lock and fails as today
+                return key, None, "failed"
+            finally:
+                _qc_release(store, key, fd)
+        if not owned:
+            return
+        if len(owned) > 1:
+            with ThreadPoolExecutor(max_workers=_qc_workers(len(owned))) as pool:
+                done = list(pool.map(one, sorted(owned)))
+        else:
+            done = [one(k) for k in owned]
+        for key, res, how in done:
+            counts[how] += 1
+            if res is not None:
+                out[key] = res
+
+    pending = sorted(jobs)
+    first = True
+    delay = 0.5
+    while pending:
+        owned: Dict[str, int] = {}
+        busy: List[str] = []
+        try:
+            for key in pending:
+                got = _qc_store_read(store, key)
+                fd = None if got is not None else _qc_claim(store, key)
+                if got is None and fd is not None:
+                    got = _qc_store_read(store, key)   # stored by another audit between the read and the claim
+                    if got is not None:
+                        _qc_release(store, key, fd)
+                        fd = None
+                if got is not None:
+                    out[key] = got
+                    counts["stored" if first else "waited"] += 1
+                elif fd is not None:
+                    owned[key] = fd
+                else:
+                    busy.append(key)
+            check = set(owned) | set(busy)
+            in_cache = _qc_cache_has(cache_path, check) if check else set()
+            for key in sorted(in_cache & set(owned)):
+                _qc_release(store, key, owned.pop(key))
+        except BaseException:   # never keep a claim this audit will not evaluate
+            for key, fd in owned.items():
+                _qc_release(store, key, fd)
+            raise
+        counts["cached"] += len(in_cache)
+        _eval_owned(owned)   # includes keys whose holder died since the last poll
+        pending = [k for k in busy if k not in in_cache]
+        if not pending:
+            break
+        if clock() >= deadline:
+            counts["left"] += len(pending)
+            break
+        sleep(max(0.0, min(delay, deadline - clock())))
+        delay = min(delay * 2.0, 5.0)
+        first = False
+    return out
+
+
+def _qc_write_json_shared(path: Path, payload: Dict[str, Any], *, sleep=time.sleep) -> None:
+    """qc_parallel_v1: `_write_json_atomic` for a file other audits read without the lock. On Windows os.replace fails
+    (sharing violation) while a reader has the target open; reads take milliseconds, so retry for a few seconds."""
+    delay = 0.02
+    for attempt in range(12):
+        try:
+            _write_json_atomic(path, payload)
+            return
+        except PermissionError:
+            if attempt == 11:
+                raise
+            sleep(delay)
+            delay = min(delay * 2.0, 1.0)
+
+
+def _qc_store_cleanup(pdir: Path, consumed: Set[str], full_scope: bool) -> None:
+    """After the cache holds them: drop the store results this audit consumed (readers look in the store, then the
+    cache, so a result is always in one of them). A full audit also drops files nobody consumed for a day."""
+    store = pdir / QC_EVAL_STORE_DIR
+    if not store.is_dir():
+        return
+    for key in consumed:
+        try:
+            (store / f"{key}.json").unlink()
+        except OSError:
+            pass
+    if full_scope:
+        now = time.time()
+        for p in sorted(store.iterdir()):
+            try:
+                if now - p.stat().st_mtime <= QC_STORE_ORPHAN_S:
+                    continue
+                if p.suffix == ".claim":
+                    # an old claim file may be locked again right now (re-opening it keeps its mtime): drop it only
+                    # while this audit holds its lock, so no live claimant ever loses its path
+                    fd = _qc_claim(store, p.stem)
+                    if fd is not None:
+                        _qc_release(store, p.stem, fd)
+                else:
+                    p.unlink()
+            except OSError:
+                pass
+
+
+def _qc_audit(args, stats: Optional[Dict[str, Any]] = None,
+              prefetched: Optional[Dict[str, Dict[str, Any]]] = None, *,
+              claim_deadline: Optional[float] = None) -> int:
+    """`prefetched` (qc_parallel_v1 only, None = OFF): results phase A evaluated outside the lock, by cache key.
+    `claim_deadline` (time.monotonic; None = do not wait): until when a key another audit is evaluating is awaited."""
     stats = {} if stats is None else stats
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
@@ -1493,15 +1891,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
         if eligible:
             strip_p = (strips_dir / f"{sid}_strip.jpg") if args.strips else None
             min_dur = FilmQCEngine.min_duration_for_shot(resolved_shot)
-            qc_shot = _with_face_gate(resolved_shot, pdir, bible_chars, lead_id, gate_setup_error, lead_counts)
-            if sid in turn_tails:   # part of the QC cache key, so switching the flag re-evaluates the take
-                qc_shot = {**qc_shot, "reaction_tail_s": FilmQCEngine.REACTION_TAIL_S}
-            if (drift_key := _take_drift_key(bible)):   # take_drift_gate_v1: kept window vs keyframe / plan (default OFF)
-                qc_shot = {**qc_shot, "take_drift_gate": drift_key}
-            if _gap_g7_on(bible):   # gap_g7_v1: contraction-aware negation + silent-shot trim candidate (default OFF)
-                qc_shot = {**qc_shot, "world_rules": {"gap_g7_v1": True}, "gap_g7": FilmQCEngine.GAP_G7_VERSION}
-            if _trim_quality.enabled(bible):   # trim_by_quality_v1: record whole-take trim facts (default OFF, cache key)
-                qc_shot = {**qc_shot, _trim_quality.SHOT_KEY: _trim_quality.VERSION}
+            qc_shot = _qc_eval_shot(resolved_shot, pdir, bible, bible_chars, lead_id, gate_setup_error, lead_counts,
+                                    sid in turn_tails)
             shots_with_cands.append((qc_shot, eligible, strip_p, min_dur, render_fp))
 
     # Incremental audit: a candidate's `evaluate_generated_clip` result is reused from the cache while its key (engine
@@ -1540,22 +1931,44 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
             items.append((cp, key, copy.deepcopy(hit) if hit is not None else None, job))
         shot_items[s["shot_id"]] = items
 
-    def _evaluate(cp: Path, s: Dict[str, Any], min_dur: float) -> Dict[str, Any]:
-        res = FilmQCEngine.evaluate_generated_clip(cp, shot_spec=s, min_duration_s=min_dur, strip_output_path=None)
-        # JSON round trip: fresh and cached results then have the same types, and the cache gets its own copy.
-        return json.loads(json.dumps(res, ensure_ascii=False, default=str))
+    _evaluate = _qc_evaluate
+
+    # qc_parallel_v1: a job whose content key phase A (or a concurrent audit, via the store) already evaluated takes
+    # that result. Whatever changed since phase A goes through the same claims (another audit's phase A may be
+    # evaluating that key right now: wait for it within the audit's claim budget instead of evaluating it twice);
+    # only what is still missing after that (unhashable, budget spent, failed) is evaluated here directly, as today.
+    fresh: Dict[Any, Dict[str, Any]] = {}
+    todo = jobs
+    if prefetched is not None:
+        store = pdir / QC_EVAL_STORE_DIR
+        for job in jobs:
+            if isinstance(job, str):
+                got = prefetched.get(job)
+                if got is None:
+                    got = _qc_store_read(store, job)
+                if got is not None:
+                    fresh[job] = copy.deepcopy(got)
+        todo = {j: v for j, v in jobs.items() if j not in fresh}
+        stats.update(qc_prefetched=len(fresh), qc_eval_locked=len(todo))
+        keyed = {j: (cp, s, md, sha_cache[_resolved(cp)]) for j, (cp, s, md) in todo.items() if isinstance(j, str)}
+        if keyed:
+            counts = _qc_sf_counts()
+            got_sf = _qc_singleflight(store, cache_path, keyed, counts,
+                                      deadline=time.monotonic() if claim_deadline is None else claim_deadline)
+            fresh.update(got_sf)
+            todo = {j: v for j, v in todo.items() if j not in got_sf}
+            stats.update(qc_eval_waited=counts["stored"] + counts["waited"], qc_claim_timeout=counts["left"])
 
     # Every evaluated shot is listened to (dialogue WER, or stray speech on a silent shot). The ASR model (GPU when
     # usable) loads on first use under FilmQCEngine's lock, so worker threads do not race; nothing loads when every
     # candidate comes from the cache.
-    fresh: Dict[Any, Dict[str, Any]] = {}
-    if len(jobs) > 1:
-        with ThreadPoolExecutor(max_workers=_qc_workers(len(jobs))) as pool:
-            futs = {job: pool.submit(_evaluate, cp, s, md) for job, (cp, s, md) in jobs.items()}
+    if len(todo) > 1:
+        with ThreadPoolExecutor(max_workers=_qc_workers(len(todo))) as pool:
+            futs = {job: pool.submit(_evaluate, cp, s, md) for job, (cp, s, md) in todo.items()}
             for job, fut in futs.items():
                 fresh[job] = fut.result()
     else:
-        for job, (cp, s, md) in jobs.items():
+        for job, (cp, s, md) in todo.items():
             fresh[job] = _evaluate(cp, s, md)
     n_items = sum(len(v) for v in shot_items.values())
     stats.update(qc_evaluated=len(jobs), qc_reused=n_items - len(jobs), qc_full=full)
@@ -1760,10 +2173,16 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
     }
     if scope is not None:   # a partial report: only these shots were re-audited, the others carried from the last one
         audit_data["audit_scope"] = {"shots": sorted(scope), "carried": len(shots) - len(scope)}
-    audit_path.write_text(json.dumps(audit_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    if prefetched is None:
+        audit_path.write_text(json.dumps(audit_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    else:   # qc_parallel_v1: same bytes, atomically (phase A of other audits and the UI projection read it unlocked)
+        _qc_write_json_shared(audit_path, audit_data)
     try:
         # Only this run's keys are kept, so the cache never outgrows the current candidate set.
-        _write_json_atomic(cache_path, {"engine_version": QC_ENGINE_VERSION, "entries": cache_out})
+        (_write_json_atomic if prefetched is None else _qc_write_json_shared)(
+            cache_path, {"engine_version": QC_ENGINE_VERSION, "entries": cache_out})
+        if prefetched is not None:
+            _qc_store_cleanup(pdir, {j for j in fresh if isinstance(j, str) and j in cache_out}, scope is None)
     except OSError as e:
         print(f"[!] qc-audit: cache not written ({e}); the next run re-evaluates", file=sys.stderr)
     if not getattr(args, "no_ui_sync", False):
