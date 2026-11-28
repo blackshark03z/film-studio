@@ -1,3 +1,22 @@
+# 2026-11-28 ~23:30 local (latest, s4-exec) - farmer25_s4 ship benchmark: preprod BLOCKED, no master
+- Goal: one fresh end-to-end farmer25 run on main 778b0c91 (rt studio-rt-20261128-41) for the ship decision.
+- Result: `preprod auto` exit 8 after 3 director rounds; open S1 13 (code 1, lens 12), S2 9, waived 5.
+  No stills/video/master; Muse sends 0; no lease opened. Ship ratios NOT measured. Stopped per coordinator order.
+- Preprod wall 52.2 min incl. setup (55.1 min usage-limit wait excluded). Findings per review: 73 -> 26 -> 46 -> 25.
+- Pipeline defect candidate: `restage_red` (core/preprod.py:2184) rewrites RED beats after the patch replay. On B012
+  it replaced the director r03 text with the "hands and prop below frame" template and hid the classmate's phone,
+  which both open B012 S1 describe. 10 of 13 open S1 sit on the 5 restaged beats (B005, B010, B012, B028, B037);
+  causation is shown only for B012. Not patched.
+- Other likely causes (not proven): mostly new lens findings each round; director patches creating new code findings.
+- All 56 world_rules flags stayed on (none crashed or refused). beats.json not hand-edited.
+- Evidence (local, git-ignored): films/farmer25_s4/BENCH_SHIP.md, stage_times.csv;
+  projects/farmer25_s4/preprod/director/MODEL_FIRST_REPORT.json, projects/farmer25_s4/_review/auto_20.log.
+- Open: acc_2d9dce62 and acc_c336dd85 NEEDS_LOGIN; bible states a Deborah-Andre relation the source does not.
+- Resume check (from the runtime tag, env in projects/farmer25_s4/_review/s4_rt.env):
+  `python -m muse_studio.cli preprod auto <P> --audio-mode native_drama --cinematic-cutaways --wave-size 4`
+- Next step: coordinator decides (first candidate: keep restage_red from overwriting director-fixed beats, or feed
+  its RED reasons back to the director). No claim of ship.
+
 # 2026-11-28 ~15:40 local (latest, s3-exec) - farmer25_s3: master assembled, waiting for Owner review
 - Master v2: projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4 (253.2 s, 1080p, sha256 69fa5dd0...), 65/69 shots;
   missing (MISSING_COVERAGE, signed pins): S011__dp_arrival1 (extra people), S022__dp_travel1 + S022b__dp_movement1
