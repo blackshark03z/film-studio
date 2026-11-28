@@ -48,6 +48,17 @@ def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
     return isinstance(rules, dict) and rules.get(FLAG) is True   # only JSON true
 
 
+def inferred_scene_ids(shots: Sequence[Mapping[str, Any]]) -> Dict[int, str]:
+    """Read-only boundary keys, including shots without usable clips; never stamp the manifest."""
+    try:
+        from studio_face.scene_boundary import scene_ids
+
+        return {id(shot): sid for shot, sid in zip(shots, scene_ids(shots))}
+    except (ImportError, KeyError, TypeError, ValueError, AttributeError):
+        # Incomplete legacy manifests can still use the assembler's exposure key.
+        return {}
+
+
 def look_name(mood: Optional[str]) -> Optional[str]:
     """Look family for a ``color_mood`` string; None = the neutral look (nothing to grade)."""
     low = re.sub(r"[\s\-]+", "_", str(mood or "").strip().lower())

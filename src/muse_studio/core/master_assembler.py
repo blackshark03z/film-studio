@@ -1134,6 +1134,7 @@ class MasterAssembler:
         _log.info("music policy: %s (source=%s)", music_info["policy"], music_info["source"])
         wr_cfg = (story_bible or {}).get("world_rules")
         wr_cfg = wr_cfg if isinstance(wr_cfg, dict) else {}
+        gap_g6_on = wr_cfg.get("gap_g6_v1") is True
         jl_speech_on = jl_speech_mod.enabled(story_bible)   # jl_speech_v1: default OFF
         foley_action_on = foley_timing_mod.enabled(story_bible)   # foley_on_action_v1: default OFF
         foley_timing_log: Dict[str, str] = {}
@@ -1184,9 +1185,13 @@ class MasterAssembler:
             med = np.median(arr, axis=0)
             scene_color_medians[sc_k] = (float(med[0]), float(med[1]), float(med[2]), float(med[3]))
 
+        inferred_scenes = scene_grade_mod.inferred_scene_ids(shots) if gap_g6_on and scene_grade_on else {}
+
         def scene_grade_key(shot: Dict[str, Any]) -> Any:
             # Authored scenes share a look even when per-shot lighting metadata differs.
-            return str(shot["scene_id"]) if shot.get("scene_id") else exposure_mod.scene_color_key(shot)
+            if shot.get("scene_id"):
+                return str(shot["scene_id"])
+            return inferred_scenes.get(id(shot), exposure_mod.scene_color_key(shot))
 
         scene_mood_by_key: Dict[Any, str] = (
             scene_grade_mod.scene_moods(usable_shots, color_mood, scene_grade_key) if scene_grade_on else {}
@@ -1495,7 +1500,13 @@ class MasterAssembler:
                 str(norm_out),
             ])
             speech_words = (qc_m.get("dialogue_qc") or {}).get("words") or []
-            if jl_speech_on and vo_file is not None:
+            if gap_g6_on and (vo_file is not None or s.get("audio_mode") == "HYBRID_VO"):
+                # VO is placed at t=0 of the kept window, independent of the raw clip's trim/ASR.
+                # If TTS or its duration probe failed, protect the whole window.
+                speech_words = jl_speech_mod.placed_vo_words(
+                    trim_in, 0.0, min(vo_dur, clip_dur) if vo_file is not None and vo_dur > 0 else clip_dur,
+                )
+            elif jl_speech_on and vo_file is not None:
                 # TTS replaces the raw speech and starts at the kept window's first frame.
                 speech_words = [{"start": trim_in, "end": trim_in + min(vo_dur, clip_dur)}]
             norm_jobs.append({
@@ -1622,7 +1633,12 @@ class MasterAssembler:
         ]
         shot_timeline: List[Dict[str, Any]] = []
         foley_log: Dict[str, List[str]] = {}
-        jl_laps = jl_speech_mod.laps_for_boundaries(norm_jobs) if jl_speech_on else []
+        if gap_g6_on:
+            jl_laps = jl_speech_mod.laps_for_boundaries(
+                norm_jobs, max_lap_s=None if jl_speech_on else jl_speech_mod.LEGACY_LAP_S,
+            )
+        else:
+            jl_laps = jl_speech_mod.laps_for_boundaries(norm_jobs) if jl_speech_on else []
 
         for idx_job, (job, actual_seg_dur) in enumerate(zip(norm_jobs, norm_durs)):
             s = job["shot"]
@@ -1663,7 +1679,7 @@ class MasterAssembler:
                 "pre_lap_wav": pre_lap_wav,
                 "post_lap_wav": post_lap_wav,
             }
-            if jl_speech_on:
+            if jl_speech_on or gap_g6_on:
                 spec.update(jl_laps[idx_job])
             if ov > 0.0:
                 spec["edge_in_s"] = ov

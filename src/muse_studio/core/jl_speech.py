@@ -104,7 +104,18 @@ def next_head_free_s(
     return float(next_window_s) if edges is None else edges[0]
 
 
-def laps_for_boundaries(jobs: List[Dict[str, Any]]) -> List[Dict[str, float]]:
+def placed_vo_words(trim_in: float, offset_s: float, duration_s: float) -> List[Dict[str, float]]:
+    """VO placement on the kept window -> speech on the raw-clip clock used by the lap guards.
+
+    Without VO word timings the whole file is conservatively speech, including its internal pauses.
+    """
+    start = float(trim_in) + float(offset_s)
+    return [{"start": start, "end": start + float(duration_s)}] if duration_s > 0 else []
+
+
+def laps_for_boundaries(
+    jobs: List[Dict[str, Any]], *, max_lap_s: Optional[float] = None,
+) -> List[Dict[str, float]]:
     """Per job {"pre_lap_max_s", "post_lap_max_s"} from each job's ``words`` / ``trim_in`` / ``clip_dur`` /
     ``raw_dur``; a job without raw audio words still gets the bounded legacy lap."""
     out: List[Dict[str, float]] = []
@@ -115,8 +126,10 @@ def laps_for_boundaries(jobs: List[Dict[str, Any]]) -> List[Dict[str, float]]:
         ptf = prev_tail_free_s(prev["words"], float(prev["trim_in"]), float(prev["clip_dur"])) if prev else None
         nhf = next_head_free_s(nxt["words"], float(nxt["trim_in"]), float(nxt["clip_dur"])) if nxt else None
         out.append({
-            "pre_lap_max_s": lead_s(j["words"], trim_in, prev_tail_free_s=ptf),
-            "post_lap_max_s": lag_s(j["words"], trim_in + win, float(j["raw_dur"]), next_head_free_s=nhf),
+            "pre_lap_max_s": lead_s(j["words"], trim_in, prev_tail_free_s=ptf,
+                                    max_lead_s=MAX_LEAD_S if max_lap_s is None else max_lap_s),
+            "post_lap_max_s": lag_s(j["words"], trim_in + win, float(j["raw_dur"]), next_head_free_s=nhf,
+                                    max_lag_s=MAX_LAG_S if max_lap_s is None else max_lap_s),
         })
     # Two neighbours may both extend speech into a short silent shot; leave clear air between them.
     for i, j in enumerate(jobs):
