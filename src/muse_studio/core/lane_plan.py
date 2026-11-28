@@ -394,7 +394,10 @@ def _g8_gate(project: Path, shots: Mapping[str, Any], ids: Sequence[str]) -> Opt
     if findings:
         raise LanePlanError("STILL_PRESENCE_MISMATCH", "; ".join(
             f"{f.get('shot_id')}: {f['class']}: {f.get('finding')}" for f in findings)[:600] + f" | fix: {still_presence.FIX}")
-    rows = scene_row_review.still_row_check(project, {"shots": film}, bible)
+    # a still whose presence is not OK (UNKNOWN / HARD / not measured) needs a recorded review, also alone in its scene
+    prows = psum.get("rows") or {}
+    presence = {str(sid): prows.get(str(sid)) or {"status": still_presence.UNKNOWN} for sid in ids}
+    rows = scene_row_review.still_row_check(project, {"shots": film}, bible, presence=presence)
     held = scene_row_review.still_row_blocking(rows, ids)
     if held:
         raise LanePlanError("STILL_ROW_UNREVIEWED", "; ".join(

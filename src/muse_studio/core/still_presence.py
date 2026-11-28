@@ -38,8 +38,18 @@ OK, HARD, UNKNOWN = "OK", "HARD", "UNKNOWN"
 FIX = ("re-key the still so that every listed character appears once and nobody else is in frame (add the missing "
        "'nobody else in frame / each person once' line to the shot card or key a second angle), then re-run the check")
 # the shot card puts a character at the frame edge as a shoulder / back of head
-_BACK_RE = re.compile(r"\b(?:back\s+of\s+(?:the\s+|his\s+|her\s+)?head|nape|shoulder|from\s+behind|over[- ]the[- ]shoulder)\b",
-                      re.I)
+_BACK_RE = re.compile(r"\b(?:back\s+of\s+(?:the\s+|his\s+|her\s+|[A-Za-z]+['’]s\s+)?head|nape|shoulder|from\s+behind"
+                      r"|over[- ]the[- ]shoulder)\b", re.I)
+_WORD_RE = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*")
+# "<Name>'s [<= 2 words]" right before the shoulder / back phrase: the possessor governs it
+_POSS_BEFORE_RE = re.compile(r"([A-Za-z]+)['’]s(?:\s+[A-Za-z-]+){0,2}\s*$")
+# "back of <Name>'s head" inside the phrase
+_POSS_INNER_RE = re.compile(r"([A-Za-z]+)['’]s\s+head$", re.I)
+# "shoulder of [the] <Name>" right after the phrase
+_OF_AFTER_RE = re.compile(r"^\s+of\s+(?:the\s+|his\s+|her\s+)?([A-Za-z]+)")
+# "from behind [the] [<= 2 words] <Name>" right after the phrase
+_BEHIND_AFTER_RE = re.compile(r"^\s+(?:the\s+)?((?:[A-Za-z-]+\s+){0,2}[A-Za-z]+)")
+_CLAUSE_RE = re.compile(r"[.;!?,]")
 
 
 def enabled(bible: Any) -> bool:
@@ -55,14 +65,67 @@ def _humans(shot: Mapping[str, Any], chars_by_id: Mapping[str, Mapping[str, Any]
     return named, extras
 
 
-def _back_figures(shot: Mapping[str, Any], chars: Sequence[Mapping[str, Any]]) -> List[str]:
-    """Characters the card's ``foreground_element`` names as a shoulder / back of head (text only, never guessed)."""
+def _norm_word(w: str) -> str:
+    """Lower-case name token of a text word; a possessive 's / ’s is not part of the name (Anna's -> anna)."""
+    w = w.replace("’", "'").lower()
+    return w[:-2] if w.endswith("'s") else w
+
+
+def _back_figures(shot: Mapping[str, Any], chars: Sequence[Mapping[str, Any]]) -> Tuple[List[str], List[str]]:
+    """``(bound, ambiguous)``: who the card's ``foreground_element`` makes the shoulder / back of head (text only, never
+    guessed). Each shoulder / back phrase binds to the name governing it, in this order: the possessor ("Anna's
+    shoulder", "back of Anna's head"), "shoulder of <Name>" / "from behind <Name>", the first name of its clause before
+    it ("Anna occupies the foreground shoulder, with Ivan ..." -> Anna only), else the only name of its clause. A
+    phrase nothing binds leaves its clause's names (the text's, when the clause names nobody) ``ambiguous``: the caller
+    reports them UNKNOWN, never OK and never a guessed HARD."""
     from studio_face.characters import name_tokens
     text = str(shot.get("foreground_element") or "")
     if not text or not _BACK_RE.search(text):
-        return []
-    words = {w.lower() for w in re.findall(r"[A-Za-z']+", text)}
-    return [str(c["id"]) for c in chars if isinstance(c, dict) and c.get("id") and (name_tokens(c) & words)]
+        return [], []
+    by_tok: Dict[str, List[str]] = {}
+    for c in chars:
+        if isinstance(c, dict) and c.get("id"):
+            for t in name_tokens(c):
+                by_tok.setdefault(_norm_word(t), []).append(str(c["id"]))
+
+    def ids_of(word: str) -> List[str]:
+        return by_tok.get(_norm_word(word), [])
+
+    def names_in(seg: str) -> List[str]:
+        return list(dict.fromkeys(cid for m in _WORD_RE.finditer(seg) for cid in ids_of(m.group(0))))
+
+    bound: List[str] = []
+    ambiguous: List[str] = []
+    start = 0
+    for cut in [m.start() for m in _CLAUSE_RE.finditer(text)] + [len(text)]:
+        clause, start = text[start:cut], cut + 1
+        for m in _BACK_RE.finditer(clause):
+            phrase, after = m.group(0), clause[m.end():]
+            got: List[str] = []
+            inner = _POSS_INNER_RE.search(phrase)
+            if inner:
+                got = ids_of(inner.group(1))
+            if not got:
+                pm = _POSS_BEFORE_RE.search(clause[:m.start()])
+                got = ids_of(pm.group(1)) if pm else []
+            if not got:
+                am = (_BEHIND_AFTER_RE if phrase.lower().startswith("from") else _OF_AFTER_RE).match(after)
+                got = names_in(am.group(1))[:1] if am else []
+            if not got:
+                got = names_in(clause[:m.start()])[:1]
+            if not got and len(names_in(clause)) == 1:
+                got = names_in(clause)
+            if got:
+                bound.extend(got)
+            else:
+                ambiguous.extend(names_in(clause) or names_in(text))
+    bound = list(dict.fromkeys(bound))
+    return bound, [c for c in dict.fromkeys(ambiguous) if c not in bound]
+
+
+def _pcts(faces: Sequence[Mapping[str, Any]]) -> str:
+    """'35%, 20%': face heights as a share of frame height (no nested same-quote f-string: Python 3.11 is supported)."""
+    return ", ".join("{:.0f}%".format(float(f["hr"]) * 100) for f in faces)
 
 
 def judge(shot: Mapping[str, Any], faces: Sequence[Mapping[str, Any]], refs: Mapping[str, Sequence[Sequence[float]]],
@@ -90,8 +153,9 @@ def judge(shot: Mapping[str, Any], faces: Sequence[Mapping[str, Any]], refs: Map
                              "finding": f"{cid} is visible (cos {max(x['cos'] for x in fs):.2f}) but is not in characters_present"})
         elif len(fs) > 1:
             findings.append({"class": DUPLICATE, "character": cid,
-                             "finding": f"{cid} appears {len(fs)} times (faces {', '.join(f'{x['hr'] * 100:.0f}%' for x in fs)} of frame height)"})
-    for cid in _back_figures(shot, chars):
+                             "finding": f"{cid} appears {len(fs)} times (faces {_pcts(fs)} of frame height)"})
+    back, back_unbound = _back_figures(shot, chars)
+    for cid in back:
         if cid in ident and cid in named:
             findings.append({"class": BACK_TWICE, "character": cid,
                              "finding": f"the card makes {cid} the foreground shoulder / back of head, but a face matching "
@@ -101,13 +165,18 @@ def judge(shot: Mapping[str, Any], faces: Sequence[Mapping[str, Any]], refs: Map
     small = [u for u in unmatched if u["hr"] < fi.SMALL_FACE_HR]
     if len(big) > len(missing) and not extras:
         findings.append({"class": EXTRA, "character": "",
-                         "finding": f"{len(big)} large face(s) match nobody ({', '.join(f'{u['hr'] * 100:.0f}%' for u in big)} of "
+                         "finding": f"{len(big)} large face(s) match nobody ({_pcts(big)} of "
                                     f"frame height) but only {len(missing)} listed character(s) lack a matched face: a person who "
                                     f"is not in characters_present"})
     elif big:
         unknown.append(f"{len(big)} large face(s) match no anchor: a listed character turned away, or a crowd person")
     if small:
         unknown.append(f"{len(small)} small unidentified face(s) (background people?)")
+    seen = [c for c in back_unbound if c in ident and c in named]
+    if seen:
+        unknown.append("the card's foreground shoulder / back of head is not bound to one character ("
+                       + ", ".join(back_unbound) + "); " + ", ".join(seen)
+                       + " also has a face in frame: check by eye that nobody is there twice")
     for cid in missing:
         unknown.append(f"{cid}: no identified face (back of head, profile, small or cropped): count him by eye")
     status = HARD if findings else (UNKNOWN if unknown else OK)

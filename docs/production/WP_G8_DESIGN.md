@@ -33,7 +33,8 @@ PASS needs one reviewer tile per still: `{people, characters:{id:{side, posture}
 count differs from the card, when a posture contradicts the authored (or carried-forward) one, or when a posture changes
 between adjacent tiles — unless the tile carries a `note` that explains it. Authored posture is read only from
 `opening_state` (name + ≤3 plain words + posture verb) and carried along the row; nothing is guessed. A row with <2 stills
-is `NOT_REQUIRED`; PENDING / STALE / INVALID / RESTAGE block the video spend (`STILL_ROW_UNREVIEWED`).
+is `NOT_REQUIRED` unless that still's presence is not OK (UNKNOWN / HARD / unmeasured: it needs a recorded review);
+record refuses a verdict unless the row's sheet was drawn from the current still bytes (`sheet_still_sha256`, `sheet_sha256`); PENDING / STALE / INVALID / RESTAGE block the video spend (`STILL_ROW_UNREVIEWED`).
 
 ### Item 3 — S027 back-of-head OTS (L93 / L94) — no change to `face_identity.py`
 Replaying the real S027 take through `run_gate`: G4 off → REJECT (Andre `median_below_min`); G4 on →
