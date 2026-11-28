@@ -242,10 +242,11 @@ def _in_window(ev: Mapping[str, Any], window: Tuple[float, float], margin: float
 def window_events(analysis: Mapping[str, Any], window: Tuple[float, float]) -> Tuple[List[Dict[str, Any]], bool]:
     """Events inside ``window`` and whether the morph test could run (static camera)."""
     times = analysis["times"]
-    idx = [k for k in range(len(analysis["residual"])) if window[0] - 1e-6 <= times[k] and times[k + 1] <= window[1] + 1e-6]
-    res = [analysis["residual"][k] for k in idx]
-    sub_times = [times[k] for k in idx] + ([times[idx[-1] + 1]] if idx else [])
-    events = residual_events(sub_times, res) if idx else []
+    # A frame pair counts when it overlaps the window at all (a pop on the pair that straddles the trim-in is still in
+    # the cut); events are found on the whole clip so isolation uses the real neighbours, then kept if they overlap.
+    idx = [k for k in range(len(analysis["residual"])) if times[k + 1] > window[0] + 1e-6 and times[k] < window[1] - 1e-6]
+    events = [e for e in residual_events(times, analysis["residual"])
+              if e["t_end"] > window[0] + 1e-6 and e["t_start"] < window[1] - 1e-6] if idx else []
     mags = [analysis["flow_median"][k] for k in idx]
     static = bool(mags) and sorted(mags)[len(mags) // 2] <= STATIC_CAMERA_PX
     if static:
@@ -291,6 +292,9 @@ def judge(analysis: Optional[Mapping[str, Any]], window: Tuple[float, float], *,
     """Status of the used ``window`` of an analysed clip. Never a PASS: NO_SIGNAL is the best outcome."""
     if not analysis or len(analysis.get("times") or []) < 3:
         return {"status": UNKNOWN, "window": list(window), "events": [], "reason": "clip unreadable or too short",
+                "trim_candidate": None, "version": ANALYSIS_VERSION}
+    if not window[1] - window[0] > 1e-6:
+        return {"status": UNKNOWN, "window": list(window), "events": [], "reason": "empty used window (no duration)",
                 "trim_candidate": None, "version": ANALYSIS_VERSION}
     events, static = window_events(analysis, window)
     status = _status(events, static)
@@ -423,10 +427,15 @@ def check_project(pdir: Path, clips: Mapping[str, Path], reports: Mapping[str, M
             continue
         rep = reports.get(sid) or {}
         dur = ((rep.get("metrics") or {}).get("probe") or {}).get("duration")
-        dur = float(dur) if isinstance(dur, (int, float)) else None
+        dur = float(dur) if isinstance(dur, (int, float)) and dur > 0 else None
+        analysis = None
+        if dur is None:    # no QC probe: the decoded clip gives the duration, never a 0-0 window
+            analysis = analyse_clip(Path(clips[sid]))
+            times = (analysis or {}).get("times") or []
+            dur = float(times[-1]) if len(times) >= 3 else None
         window = used_window(rep, dur)
         sheet = pdir / SHEET_DIR / f"{sid}_window.jpg" if write else None
-        res = check_take(Path(clips[sid]), window, sheet_path=sheet, runner=runner, duration=dur)
+        res = check_take(Path(clips[sid]), window, sheet_path=sheet, runner=runner, duration=dur, analysis=analysis)
         res["clip"] = str(clips[sid])
         out["shots"][sid] = res
     counts: Dict[str, int] = {}
@@ -463,11 +472,11 @@ def reviewed(result: Mapping[str, Any], verdicts: Mapping[str, Optional[Mapping[
         need = [(float(e["t_start"]), float(e["t_end"])) for e in res.get("events") or []]
         if not need:
             w = res.get("window") or []
-            if len(w) != 2:
-                continue
+            if len(w) != 2 or not float(w[1]) - float(w[0]) > 1e-6:
+                continue       # an empty / unknown window can never be cleared by review
             need = [(float(w[0]), float(w[1]))]
-        if spans and all(any(lo - EVENT_MARGIN_S <= a and b <= hi + EVENT_MARGIN_S for lo, hi in spans)
-                         for a, b in need):
+        # exact cover, no margin: each flagged span lies inside one reviewer span
+        if spans and all(any(lo <= a + 1e-6 and b <= hi + 1e-6 for lo, hi in spans) for a, b in need):
             out.append(sid)
     return out
 

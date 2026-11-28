@@ -129,3 +129,37 @@ def test_unknown_needs_the_whole_used_window():
     assert TO.reviewed(res, {"S1": {"evidence": [_ev(0.5, 2.0)]}}) == []
     assert TO.reviewed(res, {"S1": {"evidence": [_ev(0.5, 3.5)]}}) == ["S1"]
     assert TO.reviewed(res, {"S1": {"evidence": [dict(_ev(0.5, 3.5), source="faster_whisper")]}}) == []
+
+
+# --- Codex r1 (a452fdfb) reproductions -------------------------------------------------------------------------------
+def _an(res, fps=12.0):
+    return {"times": [i / fps for i in range(len(res) + 1)], "residual": list(res), "flow_median": [0.2] * len(res),
+            "tracks": []}
+
+
+def test_r1_pop_on_a_pair_straddling_the_window_edge_is_still_seen():
+    res = [0.0] * 119
+    res[12] = 0.0105                                   # pair 1.000 -> 1.083 s
+    assert TO.judge(_an(res), (1.0, 2.0), duration=10.0)["status"] == TO.REVIEW
+    out = TO.judge(_an(res), (1.01, 2.01), duration=10.0)
+    assert out["status"] == TO.REVIEW
+    cand = out["trim_candidate"]
+    assert cand is not None and cand["trim_in_s"] >= 1.083 - 1e-3
+    assert TO.judge(_an(res), (cand["trim_in_s"], cand["trim_out_s"]), duration=10.0)["status"] == TO.NO_SIGNAL
+
+
+def test_r1_evidence_must_cover_exactly_no_margin():
+    assert TO.reviewed(_result(S2=POP), {"S2": {"evidence": [_ev(1.5, 1.5)]}}) == []
+    assert TO.reviewed(_result(S1=UNK), {"S1": {"evidence": [_ev(0.75, 3.25)]}}) == []
+    assert TO.reviewed(_result(S2=POP), {"S2": {"evidence": [_ev(1.4, 1.6)]}}) == ["S2"]
+
+
+def test_r1_no_probe_duration_uses_the_decoded_clip_and_empty_window_never_clears(tmp_path, monkeypatch):
+    clip = tmp_path / "S1.mp4"
+    clip.write_bytes(b"x")
+    monkeypatch.setattr(TO, "analyse_clip", lambda p: _an([0.0] * 119))
+    out = TO.check_project(tmp_path, {"S1": clip}, {}, write=False)
+    assert out["shots"]["S1"]["window"] == [0.0, pytest.approx(119 / 12.0, abs=1e-3)]
+    empty = _result(S1={"status": TO.UNKNOWN, "window": [0.0, 0.0], "events": [], "trim_candidate": None, "sheet": None})
+    assert TO.reviewed(empty, {"S1": {"evidence": [_ev(0.0, 0.0)]}}) == []
+    assert TO.judge(_an([0.0] * 20), (0.0, 0.0))["status"] == TO.UNKNOWN
