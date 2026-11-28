@@ -23,7 +23,8 @@ every code path below is skipped and the run is byte-identical to today.
 3. Attempt caps (`max_attempts_per_shot`), `max_sends`, the breaker, quota, disk floor and every gate
    (rating, review, chain, G5 restage review, first-frame bind) are unchanged. Nothing is auto-approved.
 4. Two takes of one shot never share a batch. Under the flag a redo is one take (retry variants off), so
-   each shot appears at most once per wave set.
+   each shot appears at most once per wave set. SPEC_TAKES_V1 (section 7) adds at most one spare take 2 per shot
+   attempt set, always in a spare-only wave, never in its take 1's batch.
 5. Batch caps: video <= 6 (`MAX_SLOTS["video"]`), stills <= 4; `wave_size` still caps both.
 6. Liveness: an id is only held back while some wave of this run is in flight; when nothing is in flight
    every ready id is sent (no deadlock, no starvation past one in-flight completion).
@@ -95,6 +96,38 @@ every code path below is skipped and the run is byte-identical to today.
   size histogram, mean slots per batch, single-shot batch count, slot utilisation
   (sum over video producer rows of duration x slots) / (accounts x 6 x window).
 
+### 7. SPEC_TAKES_V1 — spare take 2 on idle accounts (speed WP S3, flag `world_rules.spec_takes_v1`)
+- On only when `spec_takes_v1` is JSON `true` AND `wave_scheduler_v1` is on AND the run is in pull mode
+  (`Ctx.spec_on`); otherwise nothing below runs (no state key, no spec arg, no plan byte changes; golden test).
+- Problem: a redo chain runs in sequence (attempt 2 waits for attempt 1's QC verdict) while accounts sit idle.
+- Take 1: a first attempt (`attempts == 0`) whose spare still fits `max_attempts_per_shot` (>= 2) and whose shot
+  type's measured first-take pass rate is below `spec_take_max_pass_rate` (default 0.8) is spare-eligible. Its
+  take-1 wave carries `--parallel-take` (D25: the ledger and broker accept a second unresolved take of one shot
+  version only when both opted in with distinct take indexes); `it["spare_ok"] = <take-1 wave id>`.
+- Spare build (`Ctx._spares(extra)`): after the real waves of a round start (`run()`) or a pull (`on_pull` ->
+  `_followups`, also when nothing else is ready), `extra` = the exact leasable idle accounts
+  (`_leasable`: broker read error = 0) minus the real waves just built. Candidates: `spare_ok` set, still PENDING
+  with exactly its take-1 wave pending, not held, no `done_no_ev`, attempts < cap, design fingerprint unchanged,
+  no other shot version blocking in the ledger. Ranked by `spec_takes.rank` (lowest measured first-take pass rate
+  first; table `DEFAULT_PASS_RATES` from `tools/wave_replay.py --pass-rates` over farmer25 s2_b1a + ap1_r2 +
+  s3_b1a2, 160 first takes; `spec_take_pass_rates` overrides per `<dialogue|silent>:<class>`). One spare-only wave
+  per extra account, <= 6 shots, one `--shot-version` (the take 1's) per wave, `--take-index 2 --parallel-take`,
+  the take 1's corrections. Nothing on a stop, open breaker, quota probe, low disk or unreadable ledger; a plan
+  error drops the spares (logged in `spare_takes.jsonl`), never stops the run.
+- Caps: the spare is the shot's next attempt (`attempts += 1`, counted against `max_attempts_per_shot`), a send
+  (`max_sends`, `st.sends`, the round budget) and a variant (`variant_daily_cap`). The per-account quota guard is
+  the broker lease, unchanged; `_leasable` only offers accounts the broker would lease now.
+- Verdict: unchanged. The shot waits for both takes (`pending`), then the review model's best-of-N
+  (`choose_best_result`) decides from the QC report. A rejection with attempts left is a normal redo.
+- Drop: when the take-1 row is processed and the spare was not built yet, `spare_ok` is cleared
+  (`metrics.spares_dropped`). A spare already handed to the runner cannot be withdrawn (that needs `lane_runner`
+  changes; not in this WP).
+- Unsent spare (`_spare_gone`): custody-unsent, spec-pruned, or the whole spare wave never left -> only the spare's
+  attempt is given back (`metrics.spares_refunded`); the take 1's attempt and fingerprint stay and the shot is
+  decided from the take 1 (a synthetic NOT_RUN row with the take 1's job dir), never resent on a guess.
+- Conservative edge: a take 1 that never left while its spare did keeps both attempts counted (fewer retries, never
+  more sends).
+
 ## Replay (s2_b1a: 46 shots, 121 attempts, 5 accounts; `python tools/wave_replay.py <run> <muse> --accounts 5`)
 Ready time = first lane_producer start of a shot's take-1 waves; attempts = its take-1 waves; render time
 248 s x (1 + 0.12 (n-1)).
@@ -110,6 +143,22 @@ Finding: packing fills batches (2.6 -> 5.0 slots) but does not shorten the s2 vi
 become ready (stills gating) and by sequential redo chains, not by account capacity; holding a remainder costs
 3-11 min. When more ids are ready than the accounts take, the old packer already made full batches. The wall gains of
 this WP are sections 3-5 (no whole-run STOP_HELD, producer timeout, one full QC, assemble workers).
+
+SPEC_TAKES_V1 replay (`tools/wave_replay.py`, same model; "spec idle" = spare-only batches on accounts idle after
+the queue, the policy implemented; `--qc-s` = per-wave QC + intake s before a verdict). Makespan / mean / p90 shot
+latency (first ready -> settled), min; spares = spare takes committed:
+
+| run | qc_s | old `pack_sizes` | wave_scheduler_v1 | + spec_takes_v1 | spares (not needed) | slots |
+|---|---|---|---|---|---|---|
+| s2_b1a (46 shots) | 0 | 115.2 / 18.4 / 25.2 | 121.9 / 18.6 / 21.0 | 116.8 / 15.5 / 21.1 | 28 (2) | 121 -> 125 |
+| s2_b1a | 300 | 130.2 / 29.6 / 37.7 | 141.9 / 31.5 / 35.1 | 126.8 / 23.4 / 25.7 | 40 (2) | 121 -> 125 |
+| ap1_r2 (47 shots) | 0 | 170.8 / 15.2 / 22.5 | 170.8 / 17.3 / 26.2 | 171.3 / 15.9 / 23.3 | 47 (3) | 131 -> 134 |
+| ap1_r2 | 300 | 175.8 / 28.7 / 43.4 | 176.3 / 34.0 / 53.6 | 176.8 / 25.9 / 38.0 | 47 (3) | 131 -> 134 |
+
+Finding: spares cut mean shot latency 8-26 % vs wave_scheduler_v1 and, with real QC time, the s2 makespan by 15 min (-11 % vs
+wave_scheduler_v1) for +3 % slots. ap1's makespan is set by one shot first ready at 166.6 min (nothing to overlap);
+s3_b1a2 is readiness-bound over ~20 h (~1250 min in every policy). Filling the free slots of partial batches too
+("idle+partial") adds nothing, so it is not implemented.
 
 ## Review parallelism (Owner rule 2026-11-28: take/still review is model work fanned out in parallel)
 This WP adds no serial review step. The autopilot never judges a take itself: still approvals are signed rows any

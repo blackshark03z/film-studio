@@ -29,6 +29,7 @@ from film_pipeline.agentic import lane_ledger
 from film_pipeline.agentic import lane_runner as LR
 from film_pipeline.agentic.causal_repair import CausalRepairRouter
 from film_pipeline.agentic.lane_jobs import MAX_SLOTS as SLOTS_MAX
+from film_pipeline.agentic import spec_takes as SP
 from film_pipeline.agentic import wave_scheduler as WS
 from studio_face import take_drift
 
@@ -606,7 +607,8 @@ class Ctx:
         # WAVE_SCHEDULER_V1 (story_bible world_rules.wave_scheduler_v1; OFF = nothing below changes): the whole film is
         # picked and streamed at once, redos are one pooled take, every round plan runs speed-t with the producer
         # timeout on and the per-round full QC off (final_audit is the one full QC).
-        self.ws_on = WS.enabled(_read_json(self.muse / "story_bible.json", {}))
+        bible = _read_json(self.muse / "story_bible.json", {})
+        self.ws_on = WS.enabled(bible)
         self._audited = False   # a full qc-audit ran in this process (WAVE_SCHEDULER_V1: one even on a stop)
         if self.ws_on:
             cfg.update(streaming=True, pull=True, retry_variants=False)
@@ -617,6 +619,11 @@ class Ctx:
                 self.base["producer_timeout_s"] = WS.DEFAULT_PRODUCER_TIMEOUT_S
             self.base["qc_full_audit"] = False
         self.pull_mode = bool(cfg.get("streaming") and cfg.get("pull") and _accepts(run_round, "pull"))
+        # SPEC_TAKES_V1 (world_rules.spec_takes_v1, only on top of WAVE_SCHEDULER_V1 in pull mode; OFF = nothing changes):
+        # accounts left idle by the real waves carry a spare take 2 of shots whose take 1 is in flight.
+        self.spec_on = bool(self.ws_on and self.pull_mode and SP.enabled(bible))
+        if self.spec_on:
+            self.spec_rates, self.spec_ceiling = SP.pass_rates(bible), SP.max_rate(bible)
 
     # -- bookkeeping --
     @property
@@ -877,6 +884,18 @@ class Ctx:
                 pass
         return max(1, len(accts))
 
+    def _leasable(self, accounts: Sequence[str]) -> int:
+        """SPEC_TAKES_V1: exactly how many of ``accounts`` the broker would lease now; a broker read error counts none
+        (a spare is optional: it never goes on a guess)."""
+        accts = [str(a) for a in accounts if a]
+        if self.free_check is None or not accts:
+            return len(accts)
+        check = getattr(self.free_check, "strict", self.free_check)   # an unreadable account counts as not free
+        try:
+            return len([a for a in check(list(accts)) if a in accts])
+        except Exception:   # noqa: BLE001 - unknown = no idle account for a spare
+            return 0
+
     def on_pull(self, idle: List[str]) -> Tuple[List[Any], str]:
         """The pull body (item 5b; runner callback when an account is idle): build follow-ups packed over the free idle
         accounts, validate + persist them BEFORE returning them (F1, as on_row). No idle account: nothing is built (the
@@ -891,7 +910,8 @@ class Ctx:
             self._defer += 1
             try:
                 self._reeval_restage()
-                new, stop = self._followups(free=self.free_count(idle))
+                new, stop = self._followups(free=self.free_count(idle),
+                                            spare_free=self._leasable(idle) if self.spec_on else None)
                 if st["stop"] and not stop:
                     stop = "AUTOPILOT_STOP: " + st["stop"]
                 if new:
@@ -1138,19 +1158,26 @@ class Ctx:
 
     # -- video --
     def _proc_video(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> None:
+        row_in = row
         all_ids, jd = list(meta["ids"]), str(row.get("job_dir") or "")
         unsent = set(row.get("custody_unsent") or [])
+        for sid in all_ids:   # SPEC_TAKES_V1: the take 1 settled first: a spare not built yet is not needed any more
+            if self.video[sid].get("spare_ok") == wid:
+                self.video[sid].pop("spare_ok")
+                self.st["metrics"]["spares_dropped"] = self.st["metrics"].get("spares_dropped", 0) + 1
+        # SPEC_TAKES_V1: a spare that never left gives back only its own attempt; its shot is decided from the take 1
+        gone = self._spare_gone(wid, row, all_ids, unsent) if meta.get("spare") else set()
         for sid in all_ids:
-            if sid in unsent:
+            if sid in unsent and sid not in gone:
                 if wid in self.video[sid]["pending"]:
                     self.video[sid]["pending"].remove(wid)
                 if self.video[sid]["status"] == "PENDING":
                     self._unsent("video", sid, {"state": "NOT_RUN", "reason": "sibling shot custody held"}, all_ids)
-        all_ids = [i for i in all_ids if i not in unsent]
+        all_ids = [i for i in all_ids if i not in unsent or i in gone]
         children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
         reg = {str(c[0]) for c in children if c[1] in REGISTERED}
-        dropped = {i for i in all_ids if i in set(row.get("spec_dropped") or [])}   # item 5b: never sent by this wave
-        ids = [i for i in all_ids if i not in dropped]
+        dropped = {i for i in all_ids if i in set(row.get("spec_dropped") or []) and i not in gone}   # item 5b
+        ids = [i for i in all_ids if i not in dropped and i not in gone]
         for sid in dropped:
             it = self.video[sid]
             if wid in it["pending"]:
@@ -1160,6 +1187,12 @@ class Ctx:
             it = self.video[sid]
             if wid in it["pending"]:
                 it["pending"].remove(wid)
+            if meta.get("spare"):
+                it.pop("spare_t1_row", None)
+            elif any((self.st["wmeta"].get(w) or {}).get("spare") for w in it["pending"]):
+                # SPEC_TAKES_V1: the take 1 row, for the verdict if its spare never leaves (e.g. a SPEC_FAILED refusal)
+                it["spare_t1_row"] = {**{k: row.get(k) for k in ("state", "reason", "job_dir", "qc_unverified")
+                                         if row.get(k) is not None}, "wave_ids": list(ids)}   # a refusal names its shots
             it["sent_any"] = it["sent_any"] or bool(jd)
             it["reg_any"] = it["reg_any"] or sid in reg or (bool(jd) and not children)
             if row.get("qc_unverified") and (sid in reg or (bool(jd) and not children)):
@@ -1172,9 +1205,11 @@ class Ctx:
             self.st["jobs"][jd] = {"wave": wid, "slots": ids}
             if not held:
                 self._breaker(row)
-        report = _read_json(self.muse / "qc_audit_report.json", {}) if jd else {}
+        report = _read_json(self.muse / "qc_audit_report.json", {}) if jd or gone else {}
+        rows = {sid: self._spare_take1_row(sid) for sid in gone}
         for sid in all_ids:
             it = self.video[sid]
+            row = rows.get(sid, row_in)
             if sid in held or it["status"] != "PENDING" or it["pending"]:
                 continue   # held / settled / a sibling (variant) wave still in flight: its verdict decides
             refused = it.pop("spec_refused", "")
@@ -1185,7 +1220,7 @@ class Ctx:
             if not it["sent_any"] and (no_ev or row.get("state") == "DONE"):   # F2: it ran; never refund or resend
                 self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
             elif not it["sent_any"]:
-                self._unsent("video", sid, row, ids)
+                self._unsent("video", sid, row, row.get("wave_ids", ids) if sid in rows else ids)
             elif not it["reg_any"]:
                 if no_ev:
                     self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
@@ -1668,13 +1703,17 @@ class Ctx:
         for a in attempts:
             if isinstance(a["_version"], int):
                 led_ver[a["_shot"]] = max(led_ver.get(a["_shot"], 0), a["_version"])
+        spare_ok: Dict[str, List[str]] = {}   # SPEC_TAKES_V1: take-1 wave -> its shots that may get a spare later
         for chunk, var in groups:
             ver = 1 + max(max(led_ver.get(s, 0), self.video[s]["shot_version"]) for s in chunk)
+            ok = [x for x in chunk if self._spare_eligible(x)] if self.spec_on and not var else []
             for take in ((1, 2) if var else (1,)):
                 wid, _ = new_id("video")
                 sargs = list(cfg["video_spec_args"]) + ["--shot-version", str(ver), "--take-index", str(take)]
-                if var:
+                if var or ok:   # D25: a later spare is accepted only beside a take 1 that opted in to parallel takes
                     sargs.append("--parallel-take")
+                if ok:
+                    spare_ok[wid] = ok
                 corr = {x: " ".join(dict.fromkeys(self.video[x]["take_corrections"].values()))
                         for x in chunk if self.video[x].get("take_corrections")}
                 if corr:   # take_drift_gate_v1: a re-sent drifted take carries its correction (no file otherwise)
@@ -1708,6 +1747,8 @@ class Ctx:
                 if meta["kind"] == "video":
                     it.update(shot_version=meta["shot_version"], sent_any=False, reg_any=False, qc_unv_any=False)
                     it.pop("spec_refused", None)
+                    if i in spare_ok.get(wid, ()):
+                        it["spare_ok"] = wid
                     if meta["take"] == 1:
                         st["metrics"]["queued_at"][i] = now
                         need = [st["metrics"]["still_pass_at"].get(x) for x in self.cfg["needs"].get(i, [])]
@@ -1737,6 +1778,138 @@ class Ctx:
         full, rem = divmod(n, cap)
         return [cap] * full + ([rem] if rem and rem >= fill else [])
 
+    # -- SPEC_TAKES_V1 (docs/production/WAVE_SCHEDULER_V1.md section 7) --
+    _SPARE_UNCERTAIN = ("EXPIRED_NEEDS_RECONCILE", "RESULT_CORRUPT", "AMBIGUOUS")   # take 1 custody unknown: no spare
+
+    def _spare_rate(self, sid: str) -> float:
+        return SP.rate_of(self.manifest_shot(sid), self.spec_rates)
+
+    def _spare_eligible(self, sid: str) -> bool:
+        """Before its take 1 is committed: a first attempt whose spare (attempt 2) still fits max_attempts, of a shot
+        type whose measured first-take pass rate is below the ceiling."""
+        return (self.video[sid]["attempts"] == 0 and self.max_attempts >= 2
+                and self._spare_rate(sid) < self.spec_ceiling)
+
+    def _spares(self, extra: int) -> List[Dict[str, Any]]:
+        """Spare-only video waves (take 2, ``--parallel-take``, the take 1 shot version) for shots whose take 1 is still
+        in flight, at most one wave per account in ``extra`` (leasable accounts the real waves leave idle). A spare is
+        the shot's next attempt (counted against max_attempts) and a send (max_sends, variant_daily_cap). Validated,
+        then committed with the same state commit as the real waves. Nothing on a stop, open breaker, quota probe, low
+        disk or unreadable ledger; a plan error drops the spares (they are optional) and never stops the run."""
+        st, cfg = self.st, self.cfg
+        if extra <= 0 or st["stop"] or st["breaker"]["open"] or st["quota"]["probe"] or self._disk_low():
+            return []
+        attempts, why = self._ledger_attempts()
+        if why:
+            return []
+        left = min(cfg["max_sends"] - st["sends"], cfg["variant_daily_cap"] - self._variants_today(attempts))
+        if left <= 0:
+            return []
+        held = self._held_ids()
+        cand = []
+        for sid, it in self.video.items():
+            wid = it.get("spare_ok")
+            if not wid:
+                continue
+            ver = it["shot_version"]
+            if (it["status"] != "PENDING" or it["pending"] != [wid] or sid in held or it.get("done_no_ev")
+                    or it["attempts"] >= self.max_attempts
+                    or _design_fingerprint(self.muse, sid) != it.get("sent_fingerprint")
+                    or any(a["_shot"] == sid and a.get("status") in lane_ledger.BLOCKING_STATUSES
+                           and (a["_version"] != ver or a.get("status") in self._SPARE_UNCERTAIN) for a in attempts)):
+                continue   # settled, held, uncertain (in custody or the ledger), at its cap, redesigned, or another
+                #            version open in the ledger
+            cand.append(sid)
+        vsize = min(cfg["wave_size"], SLOTS_MAX["video"])
+        groups: List[Tuple[int, List[str]]] = []   # one shot version per wave (one --shot-version)
+        n = 0
+        for sid in SP.rank(cand, self._spare_rate, self.spec_ceiling):
+            if n >= left:
+                break
+            ver = self.video[sid]["shot_version"]
+            g = next((g for v, g in groups if v == ver and len(g) < vsize), None)
+            if g is None:
+                if len(groups) >= extra:
+                    continue
+                g = []
+                groups.append((ver, g))
+            g.append(sid)
+            n += 1
+        if not groups:
+            return []
+        rnd = st["round"]
+        rdir = self.D / f"round_{rnd}"
+        rdir.mkdir(parents=True, exist_ok=True)
+        seq = dict(st["seq"])
+        waves: List[Dict[str, Any]] = []
+        metas: Dict[str, Dict[str, Any]] = {}
+        for ver, chunk in groups:
+            k = seq.get(f"{rnd}_video", 0)
+            seq[f"{rnd}_video"] = k + 1
+            wid = f"ap{rnd}_video_{k}"
+            sargs = list(cfg["video_spec_args"]) + ["--shot-version", str(ver), "--take-index", "2", "--parallel-take"]
+            corr = {x: " ".join(dict.fromkeys(self.video[x]["take_corrections"].values()))
+                    for x in chunk if self.video[x].get("take_corrections")}
+            if corr:   # the same correction its take 1 carries
+                cf = rdir / f"take_corrections_{wid}.json"
+                _write_json(cf, corr)
+                sargs += ["--corrections", str(cf)]
+            waves.append({"wave_id": wid, "kind": "video", "ids": list(chunk), "spec_args": sargs})
+            metas[wid] = {"kind": "video", "ids": list(chunk), "round": rnd, "take": 2, "variant": True,
+                          "shot_version": ver, "spare": True}
+        try:
+            LR.load_plan({**self.base, "waves": waves, "logs_dir": str(rdir)})
+        except LR.PlanError as exc:
+            self._jsonl("spare_takes.jsonl", {"at": self.iso(), "round": rnd, "error": str(exc)[:300]})
+            return []
+        now = self.now()
+        st["seq"] = seq
+        for wid, meta in metas.items():
+            st["wmeta"][wid] = meta
+            for i in meta["ids"]:
+                it = self.video[i]
+                it["pending"].append(wid)
+                it["waves"].append(wid)
+                it["attempts"] += 1   # the spare is the shot's next attempt: it counts against max_attempts
+                it.pop("spare_ok", None)
+        today = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+        v = st["variants_sent_today"]
+        v["n"] = (v["n"] if v["day"] == today else 0) + n
+        v["day"] = today
+        st["metrics"]["spare_slots"] = st["metrics"].get("spare_slots", 0) + n
+        st["sends"] += n
+        st["final_audit"] = None
+        if st["current"]:
+            st["current"]["budgeted"] += n
+        self._jsonl("spare_takes.jsonl", {"at": self.iso(), "round": rnd, "waves": {w: m["ids"] for w, m in metas.items()}})
+        self.save()
+        return waves
+
+    def _spare_gone(self, wid: str, row: Mapping[str, Any], ids: Sequence[str], unsent: Set[str]) -> Set[str]:
+        """The shots of spare wave ``wid`` whose spare never left the machine (custody-unsent, pruned by the spec step,
+        or the whole wave unsent): its own attempt is given back (the take 1 attempt and fingerprint stay)."""
+        jd, state = str(row.get("job_dir") or ""), row.get("state")
+        nothing = not jd and (state in ("NOT_RUN", "SKIPPED", "PENDING", "RUNNING", "SUBMITTED", "") or state is None
+                              or str(row.get("reason") or "").startswith("SPEC_FAILED"))
+        dropped = set(row.get("spec_dropped") or [])
+        gone = {i for i in ids if nothing or i in unsent or i in dropped}
+        for sid in gone:
+            it = self.video[sid]
+            if wid in it["pending"]:
+                it["pending"].remove(wid)
+            it["attempts"] = max(0, it["attempts"] - 1)
+            self.st["metrics"]["spares_refunded"] = self.st["metrics"].get("spares_refunded", 0) + 1
+        return gone
+
+    def _spare_take1_row(self, sid: str) -> Dict[str, Any]:
+        """The row a shot whose spare never left is decided with: nothing of the spare's own row (its state, QC flag)
+        applies. The take 1 row when it settled first (its refusal stands); else the shot's last recorded job dir."""
+        saved = self.video[sid].pop("spare_t1_row", None)
+        if isinstance(saved, dict):
+            return dict(saved)
+        jd = next((j for j, v in reversed(list(self.st["jobs"].items())) if sid in (v.get("slots") or [])), "")
+        return {"state": "NOT_RUN", "reason": "SPARE_NOT_SENT", "job_dir": jd}
+
     def _write_plan(self, cur: Mapping[str, Any]) -> None:
         plan = {**self.base, "waves": list(cur["initial"]) + list(self.st["fed_waves"]),
                 "logs_dir": str(self.D / f"round_{cur['round']}"), "resume": True, "qc_scope": "wave",
@@ -1744,7 +1917,9 @@ class Ctx:
                 "spec_prune": True}   # item 5b: one refused shot no longer fails its whole wave with 0 children
         _write_json(Path(cur["plan"]), plan)
 
-    def _followups(self, free: Optional[int] = None) -> Tuple[List[Dict[str, Any]], str]:
+    def _followups(self, free: Optional[int] = None,
+                   spare_free: Optional[int] = None) -> Tuple[List[Dict[str, Any]], str]:
+        """``spare_free`` (SPEC_TAKES_V1 only): the leasable idle accounts; those the real waves leave idle carry spares."""
         st = self.st
         if st["stop"]:
             return [], "AUTOPILOT_STOP: " + st["stop"]
@@ -1757,8 +1932,12 @@ class Ctx:
             return [], "AUTOPILOT_DISK_PAUSE"
         s, v = self.pick(both=True)
         if not (s or v):
+            if spare_free is not None:
+                return self._spares(spare_free), ""
             return [], ""
         waves, stop = self.build(s, v, trim=True, free=free)
+        if spare_free is not None and not stop and not st["stop"]:
+            waves = waves + self._spares(spare_free - len(waves))
         return waves, stop
 
     # -- disk --
@@ -2433,6 +2612,13 @@ class Ctx:
                                       free=self.free_count(self.base.get("accounts") or []) if self.pull_mode else None)
             if st["stop"]:
                 return
+            if self.spec_on and waves and not rstop:   # SPEC_TAKES_V1: accounts this round start leaves idle
+                self._defer += 1   # F1: the spares are committed by start_round's save, with current + their waves
+                try:
+                    spares = self._spares(self._leasable(self.base.get("accounts") or []) - len(waves))
+                finally:
+                    self._defer -= 1
+                waves = waves + spares
             if not waves:
                 continue
             st["_cost"] = st["sends"] - before
@@ -2475,7 +2661,7 @@ def _default_probe_age(db: Optional[str]) -> Callable[[str], Optional[float]]:
 def _default_free_check(db: Optional[str]) -> Callable[[List[str]], List[str]]:
     """Item 5a: the accounts the broker would lease a muse request on now: read-only ``Broker.availability`` (no lease,
     no write), looked at one cooldown ahead (an account that just released is idle, not refused)."""
-    def check(accts: List[str]) -> List[str]:
+    def scan(accts: List[str], strict: bool) -> List[str]:
         from film_pipeline.agentic.broker_api import _broker
         b = _broker(db)
         ahead = time.time() + float(getattr(b, "cooldown_s", 0.0) or 0.0) + 1.0
@@ -2483,11 +2669,16 @@ def _default_free_check(db: Optional[str]) -> Callable[[List[str]], List[str]]:
         for a in accts:
             try:
                 ok, _ = b.availability(account_id=a, provider="muse", unit="muse_requests", cost_credits=1.0, now=ahead)
-            except Exception:   # noqa: BLE001 - unknown counts as free
-                ok = True
+            except Exception:   # noqa: BLE001 - unknown counts as free (packing); strict (SPEC_TAKES_V1 spares): not free
+                ok = not strict
             if ok:
                 out.append(a)
         return out
+
+    def check(accts: List[str]) -> List[str]:
+        return scan(accts, False)
+
+    check.strict = lambda accts: scan(accts, True)   # type: ignore[attr-defined]
     return check
 
 
