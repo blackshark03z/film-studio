@@ -16,7 +16,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -904,28 +904,58 @@ class DeliveryPackager:
 
         Same result keys. ebur128 is the meter of the master's loudness gate (``measure_ebur128``), so the gain loop
         converges on the gate's own numbers; it is ~7x faster than loudnorm's 192 kHz analysis. Integrated loudness
-        is read at 3 decimals from the per-frame metadata (its last value covers the whole file); true peak is the
-        largest per-channel true peak. ``None`` when silent (gated out) or unreadable.
+        and true peak come from the end-of-file summary, refined to 2 decimals from the per-frame metadata where the
+        two agree. ``None`` when silent (gated out) or unreadable.
         """
-        res = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-nostats", "-vn", "-i", str(media), "-af",
-             "ebur128=peak=true:metadata=1,ametadata=mode=print:file=-", "-f", "null", "-"],
-            capture_output=True, text=True,
+        return DeliveryPackager._ebur128_gain(["-vn", "-i", str(media)], None, target_lufs, true_peak_db)
+
+    @staticmethod
+    def measure_constant_gain_ebur128_pcm(
+        pcm: np.ndarray, target_lufs: float = -16.0, true_peak_db: float = -1.5, sr: int = 48000
+    ) -> Optional[Dict[str, float]]:
+        """``measure_constant_gain_ebur128`` on float32 stereo samples piped to ffmpeg (no scratch WAV). The same
+        samples as a float WAV of ``pcm``, so the same numbers."""
+        data = np.ascontiguousarray(pcm, dtype=np.float32).tobytes()
+        return DeliveryPackager._ebur128_gain(
+            ["-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", "-"], data, target_lufs, true_peak_db
         )
-        out = res.stdout or ""
-        i_vals = re.findall(r"lavfi\.r128\.I=(-?[0-9.]+|-?inf|nan)", out)
-        tp_vals = re.findall(r"lavfi\.r128\.true_peaks_ch\d+=([0-9.eE+-]+)", out)
-        if res.returncode != 0 or not i_vals or not tp_vals:
+
+    @staticmethod
+    def _ebur128_gain(
+        input_args: List[str], input_bytes: Optional[bytes], target_lufs: float, true_peak_db: float
+    ) -> Optional[Dict[str, float]]:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", *input_args, "-af",
+             "ebur128=peak=true:metadata=1,ametadata=mode=print:file=-", "-f", "null", "-"],
+            input=input_bytes, capture_output=True,
+        )
+        if res.returncode != 0:
             return None
-        try:
-            in_i = float(i_vals[-1])
-            tp_lin = max(float(v) for v in tp_vals)
-        except ValueError:
+        # The end-of-file summary covers every sample (the per-frame metadata stops at the last full 100 ms frame)
+        # but has 1 decimal; the metadata has 3 decimals (true peak as a linear value). Use the metadata only where
+        # it agrees with the summary to within its rounding, else the summary.
+        err = (res.stderr or b"").decode("utf-8", "replace")
+        s_i = re.findall(r"^\s*I:\s+(-?[0-9.]+|-inf)\s+LUFS", err, re.MULTILINE)
+        s_tp = re.findall(r"^\s*Peak:\s+(-?[0-9.]+|-inf)\s+dBFS", err, re.MULTILINE)
+        if not s_i or not s_tp or "inf" in s_i[-1] or "inf" in s_tp[-1]:
             return None
-        if not np.isfinite(in_i) or in_i <= -69.95 or not np.isfinite(tp_lin) or tp_lin <= 0.0:
+        sum_i, sum_tp = float(s_i[-1]), float(s_tp[-1])
+        if sum_i <= -69.95:
             return None   # ebur128 reports -70 LUFS when every block is gated out (silence)
-        in_tp = round(20.0 * float(np.log10(tp_lin)), 2)
-        in_i = round(in_i, 2)
+        out = (res.stdout or b"").decode("utf-8", "replace")
+        i_vals = re.findall(r"lavfi\.r128\.I=(-?[0-9.]+)", out)
+        tp_vals = re.findall(r"lavfi\.r128\.true_peaks_ch\d+=([0-9.]+)", out)
+        in_i, in_tp = sum_i, sum_tp
+        try:
+            if i_vals and abs(float(i_vals[-1]) - sum_i) <= 0.051:
+                in_i = round(float(i_vals[-1]), 2)
+            tp_lin = max((float(v) for v in tp_vals), default=0.0)
+            if tp_lin >= 0.1:   # 3-decimal linear value: < 0.05 dB rounding error from -20 dBFS up
+                meta_tp = 20.0 * float(np.log10(tp_lin))
+                if abs(meta_tp - sum_tp) <= 0.051:
+                    in_tp = round(meta_tp, 2)
+        except ValueError:
+            pass
         g_lufs = float(target_lufs) - in_i
         g_peak = float(true_peak_db) - in_tp
         gain = min(g_lufs, g_peak)
@@ -960,7 +990,8 @@ class DeliveryPackager:
 
     @staticmethod
     def limiter_envelope(
-        pcm: np.ndarray, gain_db: float, ceiling_db: float, sr: int = 48000, half_window_s: float = 0.03
+        pcm: np.ndarray, gain_db: float, ceiling_db: float, sr: int = 48000, half_window_s: float = 0.03,
+        abs_peak: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         """Gain-reduction envelope (``<= 1``) that keeps ``pcm * gain`` under ``ceiling_db`` sample peak.
 
@@ -968,7 +999,9 @@ class DeliveryPackager:
         envelope is never above what any sample needs.
         """
         ceiling = 10.0 ** (ceiling_db / 20.0)
-        peak = np.max(np.abs(pcm), axis=1).astype(np.float64) * (10.0 ** (gain_db / 20.0))
+        if abs_peak is None:   # ``abs_peak``: this same per-sample max |x| (float64), computed once by the caller
+            abs_peak = np.max(np.abs(pcm), axis=1).astype(np.float64)
+        peak = abs_peak * (10.0 ** (gain_db / 20.0))
         need = np.minimum(1.0, ceiling / np.maximum(peak, 1e-12))
         size = 2 * max(1, int(round(half_window_s * sr))) + 1
         held = minimum_filter1d(need, size=size, mode="nearest")
@@ -977,20 +1010,27 @@ class DeliveryPackager:
     @classmethod
     def loudness_gain_curve(
         cls, media: Path, work_wav: Path, target_lufs: float = -16.0, true_peak_db: float = -1.5,
-        measure: Optional[Callable[..., Optional[Dict[str, float]]]] = None,
+        fast: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """The per-sample gain that brings ``media`` to ``target_lufs`` with true peak ``<= true_peak_db``.
 
         One constant gain when the peaks allow it; otherwise the same gain plus a peak-limiter envelope. The curve is
         returned (not just applied) so that the SAME curve can be put on the dialogue and M&E stems, which then still
         sum to the mix. ``None`` when the audio is silent / unmeasurable. ``work_wav`` is scratch (removed).
-        ``measure``: the meter (default ``measure_constant_gain``; assemble_fast_v1 passes the ebur128 one).
+        ``fast`` (assemble_fast_v1): the ebur128 meter (the loudness gate's own) fed by pipe instead of a scratch
+        WAV, and the per-sample peak computed once for every limiter pass. Same iteration rule.
         """
-        meter = measure or cls.measure_constant_gain
-        first = meter(media, target_lufs, true_peak_db)
+        if fast:
+            pcm = cls.read_pcm_stereo(media)
+            first = cls.measure_constant_gain_ebur128_pcm(pcm, target_lufs, true_peak_db)
+            abs_peak: Optional[np.ndarray] = np.maximum(np.abs(pcm[:, 0]), np.abs(pcm[:, 1])).astype(np.float64)
+        else:
+            first = cls.measure_constant_gain(media, target_lufs, true_peak_db)
+            abs_peak = None
         if first is None:
             return None
-        pcm = cls.read_pcm_stereo(media)
+        if not fast:
+            pcm = cls.read_pcm_stereo(media)
         gain = float(target_lufs) - first["input_i"]
         max_gain = float(true_peak_db) - first["input_tp"] + cls.MAX_LIMITER_REDUCTION_DB
         gain = min(gain, max_gain)
@@ -1003,13 +1043,18 @@ class DeliveryPackager:
             for _ in range(6):
                 lin = 10.0 ** (gain / 20.0)
                 if needs_limit:
-                    env = cls.limiter_envelope(pcm, gain, ceiling)
+                    env = (cls.limiter_envelope(pcm, gain, ceiling, abs_peak=abs_peak) if fast
+                           else cls.limiter_envelope(pcm, gain, ceiling))
                     max_red = float(-20.0 * np.log10(max(float(env.min()), 1e-9))) if env.size else 0.0
                     curve = env * lin
                 else:
                     curve = np.full(len(pcm), lin)
-                cls.write_pcm_stereo(work_wav, pcm * curve[:, None].astype(np.float32))
-                out = meter(work_wav, target_lufs, true_peak_db)
+                if fast:
+                    out = cls.measure_constant_gain_ebur128_pcm(
+                        pcm * curve[:, None].astype(np.float32), target_lufs, true_peak_db)
+                else:
+                    cls.write_pcm_stereo(work_wav, pcm * curve[:, None].astype(np.float32))
+                    out = cls.measure_constant_gain(work_wav, target_lufs, true_peak_db)
                 if out is None:
                     break
                 error = float(target_lufs) - out["input_i"]

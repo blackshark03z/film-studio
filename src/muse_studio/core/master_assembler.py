@@ -411,6 +411,33 @@ class MasterAssembler:
         os.replace(tmp, sidecar)
 
     @staticmethod
+    def _fast_cache_prune(norm_dir: Path, keep: Sequence[Path]) -> Dict[str, Any]:
+        """Reuse-only-current-run bound: the cache IS this master's own normalised clips (one ``norm_<shot>.mp4`` per
+        shot in the current cut, which the flag-OFF path writes too) plus a small JSON sidecar each. Clips and sidecars
+        of shots no longer in the cut are removed, so the cache never holds more than one encode per current shot.
+        Only regular files matching ``norm_*`` directly in ``norm_dir`` are touched (no directories, no recursion)."""
+        keep_names = {Path(p).name for p in keep}
+        keep_names |= {n + ".fastcache.json" for n in list(keep_names)}
+        pruned = 0
+        total = 0
+        files = 0
+        for p in norm_dir.glob("norm_*"):
+            if p.is_symlink() or not p.is_file():
+                continue
+            is_cache_file = p.suffix == ".mp4" or p.name.endswith((".fastcache.json", ".fastcache.json.tmp"))
+            if is_cache_file and p.name not in keep_names:
+                try:
+                    p.unlink()
+                    pruned += 1
+                    continue
+                except OSError:
+                    pass
+            if is_cache_file:
+                files += 1
+                total += p.stat().st_size
+        return {"dir": str(norm_dir), "files": files, "bytes": total, "pruned": pruned}
+
+    @staticmethod
     def _probe_norm_luma(cmd_norm: List[str], clip_dur: float, edge_skip_s: float = 0.5) -> Optional[float]:
         """Mean limited-range Y the normalise command WILL produce, measured on its filter graph output without
         encoding: same window, rate and rounding as ``exposure.mean_luma_limited`` on the encoded clip (which only
@@ -1407,6 +1434,7 @@ class MasterAssembler:
             output_mp4, Path(clip_paths_by_shot[usable_shots[0]["shot_id"]])
         )
 
+        _stage_marks: List[Tuple[str, float]] = [("start", time.perf_counter())]
         # 1. Đo (Y, R, G, B) theo từng cảnh (chapter_id + location) để cân bằng DI Color Match (song song đa luồng)
         color_by_shot: Dict[str, Tuple[float, float, float, float]] = {}
         color_by_scene: Dict[Tuple[str, ...], List[Tuple[float, float, float, float]]] = {}
@@ -1476,6 +1504,7 @@ class MasterAssembler:
             capcut_clip_segments.append({"path": opening_mp4, "start_s": 0.0, "duration_s": open_dur})
             timeline_cursor_s += open_dur
 
+        _stage_marks.append(("colour_stats", time.perf_counter()))
         # 2. Chuẩn hóa từng shot (DI Color + Grain + 1080p24 + Face-Aware Tag + Dialogue Cleanup + Timbre Lock)
         tagged_characters: Set[str] = set()
         super_log: List[Dict[str, Any]] = []  # every title super burnt into a shot, with its window
@@ -1809,6 +1838,7 @@ class MasterAssembler:
                 "vc_shot": s,
             })
 
+        _stage_marks.append(("phase_a", time.perf_counter()))
         fast_stats: Dict[str, Any] = {}
         if fast_on:
             # assemble_fast_v1: one pipelined job per clip (cache, exposure probe, one encode, checks).
@@ -1821,6 +1851,7 @@ class MasterAssembler:
             relift_skipped: List[str] = fast_norm["relift_skipped"]
             black_starts = fast_norm["black_starts"]
             fast_stats["normalise"] = {k: v for k, v in fast_norm.items() if k not in ("durs", "means")}
+            fast_stats["cache"] = cls._fast_cache_prune(norm_dir, [j["norm_out"] for j in norm_jobs])
             fast_stats["stage_s"] = {"normalise": round(time.perf_counter() - _t_norm, 1)}
         else:
             # Phase B: Encode normalize đa luồng FFmpeg song song
@@ -1909,6 +1940,7 @@ class MasterAssembler:
                 + ", ".join(black_starts)
             )
 
+        _stage_marks.append(("normalise", time.perf_counter()))
         # Phase C: timeline in shot order. A dissolve boundary overlaps the two clips by ``ov`` seconds, so the
         # next shot starts at ``cursor - ov`` and every audio/subtitle/chapter anchor below uses that start.
         n_jobs = len(norm_jobs)
@@ -2081,6 +2113,7 @@ class MasterAssembler:
                 chapter_spans[-1]["end_s"] = timeline_cursor_s + cred_dur
             timeline_cursor_s += cred_dur
 
+        _stage_marks.append(("timeline_slates", time.perf_counter()))
         # 3. Nối toàn bộ các clip đã chuẩn hóa (+ Slates nếu có); dissolve runs are rendered as real cross-dissolves.
         concat_files = cls._render_dissolve_runs(timeline_items, norm_dir / "_dissolve")
         concat_txt = work_dir / "concat_list.txt"
@@ -2104,6 +2137,7 @@ class MasterAssembler:
         if abs(total_dur - expected_dur) > 0.5:
             qc_warnings.append(f"timeline_duration_mismatch:concat={total_dur:.2f}s expected={expected_dur:.2f}s")
 
+        _stage_marks.append(("dissolve_concat", time.perf_counter()))
         # 4. Chuẩn bị 4-Stem Audio (J/L-Cut Dialogue + Scene Ambience + 12-Class Foley + optional Score)
         dialogue_wav = audio_dir / "dialogue_stem.wav"
         CinemaAudioEngine.build_dialogue_stem_with_jl_cuts(
@@ -2154,6 +2188,7 @@ class MasterAssembler:
         music_info = {**music_info, "policy": music_mode, "track": str(bgm_wav) if bgm_wav else None}
         _log.info("music: %s -> %s", music_mode, bgm_wav or "no score track")
 
+        _stage_marks.append(("audio_prep", time.perf_counter()))
         # 4b. One bus graph feeds the master AND the stems: dialogue bus, M&E bus (room + foley + ducked score),
         # mix = dialogue + M&E. Same gains, same ducking; written as float WAV so dialogue + M&E null-sums to the mix.
         bus_dir = audio_dir / "buses"
@@ -2199,6 +2234,7 @@ class MasterAssembler:
             check=True,
         )
 
+        _stage_marks.append(("bus_graph", time.perf_counter()))
         # 5. EBU R128 target with ONE constant gain measured on the mix bus; the same gain goes on both stems.
         # ONE gain curve (constant gain; plus a peak-limiter envelope only when the peaks demand it), put on the mix
         # here and on both stems below, so the stems keep summing to the delivered mix.
@@ -2238,7 +2274,6 @@ class MasterAssembler:
         # the two stems written while the master's AAC encodes. They use the curve of the attempt they were started
         # for; an attempt that is not final has its stems awaited and rewritten by the next attempt.
         _t_audio = time.perf_counter()
-        fast_meter = DeliveryPackager.measure_constant_gain_ebur128 if fast_on else None
         stem_pool: Optional[ThreadPoolExecutor] = (
             ThreadPoolExecutor(max_workers=2) if fast_on and export_stems else None
         )
@@ -2252,7 +2287,7 @@ class MasterAssembler:
                 stem_futs = []
                 if fast_on:
                     loud = DeliveryPackager.loudness_gain_curve(
-                        mix_bus, bus_dir / "loudness_probe.wav", target_lufs, bus_ceiling, measure=fast_meter
+                        mix_bus, bus_dir / "loudness_probe.wav", target_lufs, bus_ceiling, fast=True
                     )
                 else:
                     loud = DeliveryPackager.loudness_gain_curve(
@@ -2281,7 +2316,8 @@ class MasterAssembler:
                     stderr=subprocess.DEVNULL,
                     check=True,
                 )
-                peak = cls.measure_ebur128(output_mp4, audio_only=fast_on).get("true_peak_dbfs")
+                peak = (cls.measure_ebur128(output_mp4, audio_only=True) if fast_on
+                        else cls.measure_ebur128(output_mp4)).get("true_peak_dbfs")
                 if loud is None or peak is None or peak <= target_tp:
                     break
                 bus_ceiling -= (peak - target_tp) + 0.3  # the encode overshot: limit lower, re-encode
@@ -2300,6 +2336,7 @@ class MasterAssembler:
             if loud["max_reduction_db"] > 6.0:
                 qc_warnings.append(f"limiter_reduction_high:{loud['max_reduction_db']}dB")
 
+        _stage_marks.append(("loudness_mux", time.perf_counter()))
         # 6. Xuất phụ đề Netflix-Spec .srt rời + .i18n_template.json + nhúng Chapters FFMETADATA1
         srt_entries, i18n_cues = DeliveryPackager.build_srt_entries(
             srt_shot_specs, include_narration=include_narration_in_srt
@@ -2332,6 +2369,7 @@ class MasterAssembler:
             project_title=str(project_title),
         )
 
+        _stage_marks.append(("srt_chapters", time.perf_counter()))
         # 7. Stems from the SAME buses and the SAME gain as the master (dialogue + M&E null-sums to the mix).
         # The dialogue bus is the production (native clip) sound; it is not separated from any music/room the
         # generator baked into the take, so "dialogue" means "native clip audio" (open item).
@@ -2378,8 +2416,9 @@ class MasterAssembler:
                     f"m4a={stem_check['stem_m4a_vs_master_db']}dB (deliver refuses this locked master)"
                 )
 
+        _stage_marks.append(("stems_qc", time.perf_counter()))
         loudness_target_dict = {"integrated_lufs": target_lufs, "true_peak_dbfs": target_tp}
-        loudness = cls.measure_ebur128(output_mp4, audio_only=fast_on)
+        loudness = cls.measure_ebur128(output_mp4, audio_only=True) if fast_on else cls.measure_ebur128(output_mp4)
         loudness_ok = cls.loudness_verdict(loudness, target_lufs=target_lufs, true_peak_max_dbfs=target_tp)
         if loudness_ok is False:
             qc_warnings.append(
@@ -2415,6 +2454,10 @@ class MasterAssembler:
             report["foley_timing"] = foley_timing_log   # shot -> "motion" | "even"
         if fast_on:
             fast_stats.setdefault("stage_s", {})["audio_master_stems_qc"] = round(time.perf_counter() - _t_audio, 1)
+            _stage_marks.append(("final_measure_report", time.perf_counter()))
+            fast_stats["stages_s"] = {
+                name: round(t - _stage_marks[i][1], 1) for i, (name, t) in enumerate(_stage_marks[1:])
+            }
             report["assemble_fast"] = {"version": cls.FAST_NORM_CACHE_VERSION, **fast_stats}
         if tq_on:
             report["trim_by_quality"] = {

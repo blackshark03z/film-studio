@@ -183,6 +183,9 @@ def test_flag_on_cache_hit_then_miss_on_input_change_or_tamper(tmp_path: Path):
 
     second = _assemble(tmp_path, out, fast=True)
     assert second["assemble_fast"]["normalise"]["cache_hits"] == 3
+    cache = second["assemble_fast"]["cache"]   # bounded: 3 clips + 3 sidecars of the current cut, in the build dir
+    assert Path(cache["dir"]) == norm_dir and cache["files"] == 6 and cache["pruned"] == 0
+    assert cache["bytes"] == sum(p.stat().st_size for p in norm_dir.glob("norm_*") if p.is_file())
     assert {p.name: _sha(p) for p in norm_dir.glob("norm_*.mp4")} == before
     assert second["exposure"]["relifted"] == first["exposure"]["relifted"]
     assert abs(second["ebur128"]["integrated_lufs"] - first["ebur128"]["integrated_lufs"]) <= 0.1
@@ -198,6 +201,21 @@ def test_flag_on_cache_hit_then_miss_on_input_change_or_tamper(tmp_path: Path):
     fourth = _assemble(tmp_path, out, fast=True, bright="a4a4a4")
     assert fourth["assemble_fast"]["normalise"]["cache_hits"] == 2
     assert fourth["assemble_fast"]["normalise"]["per_clip"]["D1"]["how"] != "hit"
+
+
+def test_cache_prune_keeps_only_current_cut(tmp_path: Path):
+    d = tmp_path / "normalized_clips"
+    d.mkdir()
+    for n in ("norm_A.mp4", "norm_A.mp4.fastcache.json", "norm_B.mp4", "norm_B.mp4.fastcache.json",
+              "norm_C.mp4.fastcache.json.tmp", "00_opening_title.mp4", "notes.txt"):
+        (d / n).write_bytes(b"x" * 10)
+    (d / "norm_dir").mkdir()
+    (d / "norm_dir" / "norm_Z.mp4").write_bytes(b"z")
+    st = MasterAssembler._fast_cache_prune(d, [d / "norm_A.mp4"])
+    left = sorted(p.name for p in d.iterdir())
+    assert left == ["00_opening_title.mp4", "norm_A.mp4", "norm_A.mp4.fastcache.json", "norm_dir", "notes.txt"]
+    assert (d / "norm_dir" / "norm_Z.mp4").exists()   # never recurses
+    assert st == {"dir": str(d), "files": 2, "bytes": 20, "pruned": 3}
 
 
 @needs_ffmpeg
@@ -241,6 +259,27 @@ def test_ebur128_gain_meter_and_audio_only_measures_match(tmp_path: Path):
     assert full == ao
     assert MasterAssembler._null_residual_db(clip, [wav]) == MasterAssembler._null_residual_db(
         clip, [wav], audio_only=True)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("expr,dur", [
+    ("if(lt(t,10),0.1,0.8)*sin(2*PI*1000*t)", 10.05),   # loud burst in the last 50 ms (after the last 100 ms frame)
+    ("0.0004*sin(2*PI*1000*t)", 6.0),                    # very quiet: linear true peak rounds to 0.000
+    ("0.0104*sin(2*PI*1000*t)", 6.0),                    # quiet: linear true peak rounds to 0.010
+])
+def test_ebur128_gain_meter_edge_cases_match_loudnorm(tmp_path: Path, expr: str, dur: float):
+    wav = tmp_path / "e.wav"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+                    f"aevalsrc='{expr}|{expr}':s=48000:d={dur}", "-c:a", "pcm_f32le", str(wav)], check=True)
+    ref = DeliveryPackager.measure_constant_gain(wav, -16.0, -1.5)
+    fast = DeliveryPackager.measure_constant_gain_ebur128(wav, -16.0, -1.5)
+    gate = MasterAssembler.measure_ebur128(wav)   # the delivery loudness gate's own meter
+    assert ref is not None and fast is not None
+    # integrated: the gate's number (ebur128 drops a trailing partial 400 ms block; loudnorm does not)
+    assert abs(fast["input_i"] - gate["integrated_lufs"]) <= 0.051
+    # true peak: every sample counts, as in loudnorm
+    assert abs(fast["input_tp"] - ref["input_tp"]) <= 0.1
+    assert fast["peak_limited"] == ref["peak_limited"]
 
 
 @needs_ffmpeg
