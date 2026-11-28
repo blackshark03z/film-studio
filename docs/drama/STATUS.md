@@ -49,6 +49,8 @@ Updated: 2026-11-29, main a67ec7d0 (ship scope P+S+D approved; WP P + WP S runni
 - WP P child wp-p-preprod (local_aa4801a5, Opus high, worktree): restage_red, STALE->PASS, --max-rounds, s4 A/B.
 - WP S child wp-s-lane (local_fae44e20, Sonnet high, worktree): stale s2 leases, ACCOUNT_NOT_ACTIVE reroute, chain
   face gate, wave_scheduler_v1 overdue job, STOP_CHAIN_REFRESH; scratch lane run.
+- Speed lane child speed-lane (local_4c584e9a, Opus high, worktree; Owner asked 2026-11-29): ranks every speed lever
+  in `docs/production/SPEED_LEVERS_20261129.md`, proves the top non-P/S/D ones behind OFF flags.
 - Next: review + merge P and S; start WP D (D1/D2/D3) once P converges; then plan step 4 (new tag, 1-min slice).
 
 ## Flags: open findings before ON (all flags are OFF on main by default)
