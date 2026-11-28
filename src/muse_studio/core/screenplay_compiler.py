@@ -1050,9 +1050,9 @@ class ScreenplayCompiler:
 
             state_note = beat_state_note if beat_matched else ch_state_note
             if state_note:
-                notes.append(f"Prop continuity ({desc}): {state_note}.")
+                notes.append(f"Prop continuity ({desc}): {_causal.end_sentence(state_note)}")
             elif desc:
-                notes.append(f"Prop detail: {desc}.")
+                notes.append(f"Prop detail: {_causal.end_sentence(desc)}")
 
         prop_tag = primary_specific_slug or fallback_chapter_slug or "default"
         return " ".join(notes), prop_tag
@@ -1337,9 +1337,9 @@ class ScreenplayCompiler:
             )
             if state_insert or source_action:
                 prop_tag = re.sub(r"[^a-z0-9]+", "_", stage["prop_id"].lower()).strip("_")
-                prop_notes = f"Prop: {stage['prop_description']}."
+                prop_notes = f"Prop: {_causal.end_sentence(stage['prop_description'])}"
                 if state_insert:
-                    prop_notes += f" Established state: {stage['state']}."
+                    prop_notes += f" Established state: {_causal.end_sentence(stage['state'])}"
             elif listener_reaction:
                 prop_notes, prop_tag = "", "default"
             prop_state_carried = ""

@@ -263,6 +263,12 @@ def keyframe_state_text(state: Mapping[str, Any], relevant: Sequence[str], bible
     return "; ".join(parts)
 
 
+def end_sentence(text: Any) -> str:
+    """``text`` closed with one full stop; a sentence already ending in . ! ? or an ellipsis gets no second one."""
+    t = str(text or "").rstrip()
+    return t if t.endswith((".", "!", "?", "…")) else t + "."
+
+
 def video_state_note(eid: str, state: Mapping[str, Any], bible: Mapping[str, Any], opening_state: str = "") -> str:
     """The video-prompt line for one relevant entity: the start, and the change to ``state_out`` if any."""
     if holder_key(eid, bible):  # prop_holder_v1: said with its prop
@@ -277,13 +283,13 @@ def video_state_note(eid: str, state: Mapping[str, Any], bible: Mapping[str, Any
     start = "as in the opening frame" if named else (s_in or "")
     if s_in and s_out and s_in != s_out:
         return (f"Prop continuity ({label}): at the start of the shot {start}; the on-screen action changes it to: "
-                f"{s_out}.{held}")
+                f"{end_sentence(s_out)}{held}")
     if s_in:
-        note = f"{start}." if not named else "stays as in the opening frame."
+        note = end_sentence(start) if not named else "stays as in the opening frame."
         return f"Prop continuity ({label}): {note}{held}"
     if s_out:
-        return f"Prop continuity ({label}): by the end of the shot: {s_out}.{held}"
-    return f"Prop detail: {label}.{held}"
+        return f"Prop continuity ({label}): by the end of the shot: {end_sentence(s_out)}{held}"
+    return f"Prop detail: {end_sentence(label)}{held}"
 
 
 CAUSAL_NO_OPENING_STATE = "CAUSAL_NO_OPENING_STATE"
