@@ -50,6 +50,7 @@ _OF_AFTER_RE = re.compile(r"^\s+of\s+(?:the\s+|his\s+|her\s+)?([A-Za-z]+)")
 # "from behind [the] [<= 2 words] <Name>" right after the phrase
 _BEHIND_AFTER_RE = re.compile(r"^\s+(?:the\s+)?((?:[A-Za-z-]+\s+){0,2}[A-Za-z]+)")
 _CLAUSE_RE = re.compile(r"[.;!?,]")
+UNBOUND = "*"   # _back_figures: a shoulder / back phrase whose clause and text name nobody
 
 
 def enabled(bible: Any) -> bool:
@@ -108,17 +109,19 @@ def _back_figures(shot: Mapping[str, Any], chars: Sequence[Mapping[str, Any]]) -
             if not got:
                 pm = _POSS_BEFORE_RE.search(clause[:m.start()])
                 got = ids_of(pm.group(1)) if pm else []
-            if not got:
+            # "over-the-shoulder view of Ivan": the hyphenated compound names who is SEEN, not whose shoulder it is
+            compound = phrase.lower() == "over-the-shoulder"
+            if not got and not compound:
                 am = (_BEHIND_AFTER_RE if phrase.lower().startswith("from") else _OF_AFTER_RE).match(after)
                 got = names_in(am.group(1))[:1] if am else []
-            if not got:
+            if not got and not compound:
                 got = names_in(clause[:m.start()])[:1]
-            if not got and len(names_in(clause)) == 1:
+            if not got and not compound and len(names_in(clause)) == 1:
                 got = names_in(clause)
             if got:
                 bound.extend(got)
-            else:
-                ambiguous.extend(names_in(clause) or names_in(text))
+            else:   # nobody named ("over her shoulder"): UNBOUND makes the caller treat every listed human as a candidate
+                ambiguous.extend(names_in(clause) or names_in(text) or [UNBOUND])
     bound = list(dict.fromkeys(bound))
     return bound, [c for c in dict.fromkeys(ambiguous) if c not in bound]
 
@@ -155,6 +158,8 @@ def judge(shot: Mapping[str, Any], faces: Sequence[Mapping[str, Any]], refs: Map
             findings.append({"class": DUPLICATE, "character": cid,
                              "finding": f"{cid} appears {len(fs)} times (faces {_pcts(fs)} of frame height)"})
     back, back_unbound = _back_figures(shot, chars)
+    if UNBOUND in back_unbound:   # a shoulder / back of head the card names nobody for: any listed human may own it
+        back_unbound = list(dict.fromkeys([c for c in back_unbound if c != UNBOUND] + named))
     for cid in back:
         if cid in ident and cid in named:
             findings.append({"class": BACK_TWICE, "character": cid,

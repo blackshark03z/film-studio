@@ -633,6 +633,9 @@ def still_row_check(project: Path, manifest: Mapping[str, Any], bible: Any,
             out[key] = {"status": "INVALID", "shots": ids, "why": "a still cannot be read: " + ", ".join(bad)}
         elif rec.get("shots") != ids or rec.get("still_sha256") != shas:
             out[key] = {"status": "STALE", "shots": ids, "why": "the shots or a still changed after the review"}
+        elif _sheet_is_current(project, rec):   # a verdict not bound to a sheet of these bytes (e.g. recorded pre-r1)
+            out[key] = {"status": "STALE", "shots": ids,
+                        "why": f"{_sheet_is_current(project, rec)}: run `muse still-row build` and review the new sheet"}
         elif verdict == "PASS" and _tile_conflicts(rec, rec.get("reviewed_tiles") or {}):
             out[key] = {"status": "INVALID", "shots": ids, "why": "PASS without a complete, consistent reviewer tile per still"}
         else:

@@ -548,3 +548,37 @@ def test_record_refuses_without_a_sheet_or_with_a_changed_sheet_file(tmp_path):
     sheet.write_bytes(sheet.read_bytes() + b"x")                                  # the sheet file was replaced
     with pytest.raises(ValueError, match="sheet file changed"):
         SR.still_row_record(proj, manifest, ON, key, "PASS", "sheet", "agent:t", _good_tiles(manifest))
+
+
+# --- Codex r2 (e5f8ff08) reproductions --------------------------------------------------------------------------------
+def test_r2_unnamed_shoulder_with_both_faces_is_unknown_never_ok():
+    """HIGH: "Over her shoulder" names nobody; Anna and Ivan both show a face -> one of them may be there twice."""
+    shot = {"characters_present": ["CHAR_ANNA", "CHAR_IVAN"], "foreground_element": "Over her shoulder"}
+    rep = SP.judge(shot, [_face([1, 0]), _face([0, 1])], _AI_REFS, _AI_CHARS)
+    assert rep["status"] == SP.UNKNOWN and rep["findings"] == []
+    assert any("not bound" in u for u in rep["unknown"])
+
+
+def test_r2_over_the_shoulder_view_of_a_name_does_not_make_him_the_shoulder():
+    """MEDIUM: Ivan is the person SEEN over a shoulder; his face is not a duplicate -> UNKNOWN for review, not HARD."""
+    shot = {"characters_present": ["CHAR_ANNA", "CHAR_IVAN"], "foreground_element": "Over-the-shoulder view of Ivan"}
+    assert SP._back_figures(shot, _AI_CHARS)[0] == []
+    rep = SP.judge(shot, [_face([1, 0]), _face([0, 1])], _AI_REFS, _AI_CHARS)
+    assert rep["status"] == SP.UNKNOWN and rep["findings"] == []
+    # "over the shoulder of Ivan" (no hyphen compound) still makes Ivan the shoulder
+    owned = {**shot, "foreground_element": "Over the shoulder of Ivan"}
+    assert _classes(SP.judge(owned, [_face([1, 0]), _face([0, 1])], _AI_REFS, _AI_CHARS)) == [SP.BACK_TWICE]
+
+
+def test_r2_verdict_without_a_sheet_binding_is_stale(tmp_path):
+    """MEDIUM: a PASS recorded before the r1 sheet binding (still hashes current, no sheet fields) never clears."""
+    proj, manifest = _row_world(tmp_path)
+    (key,) = SR.still_row_build(proj, manifest, ON)["scenes"]
+    SR.still_row_record(proj, manifest, ON, key, "PASS", "sheet S029", "agent:t", _good_tiles(manifest))
+    assert SR.still_row_check(proj, manifest, ON)[key]["status"] == "PASS"
+    data = json.loads((proj / SR.STILL_VERDICT_FILE).read_text(encoding="utf-8"))
+    for k in ("sheet", "sheet_sha256", "sheet_still_sha256"):
+        data["scenes"][key].pop(k, None)
+    (proj / SR.STILL_VERDICT_FILE).write_text(json.dumps(data), encoding="utf-8")
+    row = SR.still_row_check(proj, manifest, ON)[key]
+    assert row["status"] == "STALE" and "still-row build" in row["why"]
