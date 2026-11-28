@@ -29,10 +29,12 @@ from PIL import Image, ImageDraw
 
 try:
     from . import exposure as exposure_mod
+    from . import trim_quality as trim_quality_mod
     from .keyframe_composer import KeyframeComposer
     from .staging import is_legacy_generated_cutaway
 except ImportError:
     from core import exposure as exposure_mod
+    from core import trim_quality as trim_quality_mod
     from core.keyframe_composer import KeyframeComposer
     from core.staging import is_legacy_generated_cutaway
 
@@ -2228,6 +2230,113 @@ class FilmQCEngine:
             return max(base, min(5.0, round(0.6 * float(trim), 2)))
         return base
 
+    @staticmethod
+    def detect_freeze_spans(clip_path: Path, duration: float) -> Optional[List[Dict[str, float]]]:
+        """Frozen-picture spans of the whole take (ffmpeg freezedetect, -60 dB, >= 0.5 s); None = not measured."""
+        try:
+            proc = subprocess.run(["ffmpeg", "-v", "info", "-hide_banner", "-i", str(clip_path), "-vf",
+                                   "freezedetect=n=-60dB:d=0.5", "-an", "-f", "null", "-"],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+        except Exception:
+            return None
+        if proc.returncode != 0:
+            return None
+        return trim_quality_mod.parse_freezedetect(proc.stderr, duration)
+
+    @classmethod
+    def _trim_facts(cls, clip_path: Path, shot_spec: Dict[str, Any], metrics: Dict[str, Any], *, duration: float,
+                    has_dialogue: bool, is_walking_shot: bool, motion_res: Dict[str, Any],
+                    spatial_res: Dict[str, Any], has_hand_action: bool, drift_samples: Any, drift_kf: Any,
+                    drift_exc: Any, line: Any = None, face_raw: Any = None) -> None:
+        """trim_by_quality_v1: record the measured facts of the whole take (see core/trim_quality.py) in
+        ``metrics["trim_facts"]``. The window is never moved here: the reviewer picks it, ``trim_quality`` validates it."""
+        tw = metrics.get("trim_window") or {}
+        unmeasured: List[str] = []
+        spatial = spatial_res
+        if has_dialogue:
+            # Gate 3C judges a dialogue take only around its line: measure grid stability over the whole take
+            try:
+                spatial = cls.analyze_spatial_continuity(
+                    clip_path, has_dialogue=False, is_walking_shot=is_walking_shot,
+                    allow_camera_motion=bool(shot_spec.get("allow_camera_motion")))
+            except Exception as e:
+                spatial = {}
+                unmeasured.append(f"grid stability: {type(e).__name__}"[:120])
+        freeze = cls.detect_freeze_spans(clip_path, duration)
+        spans: Any = []
+        if shot_spec.get("take_drift_gate"):
+            if drift_exc is not None or not drift_samples:
+                unmeasured.append("take drift not measured")
+            else:
+                try:
+                    from studio_face import take_drift as _td
+                    spans = _td.drift_spans(shot_spec, drift_samples, drift_kf)
+                except Exception as e:
+                    unmeasured.append(f"take drift: {type(e).__name__}"[:120])
+            td = metrics.get("take_drift") or {}
+            if td.get("unchecked") or td.get("status") != "PASS":
+                unmeasured.append("take drift unchecked")
+        cur = (float(tw.get("trim_in_s") or 0.0), float(tw.get("trim_out_s") or duration))
+        face_forbidden: List[Dict[str, Any]] = []
+        if isinstance(shot_spec.get("face_gate"), dict):
+            face_now = metrics.get("face_identity") or {}
+            if face_raw is None or face_raw.get("status") == "NOT_RUN" or face_now.get("status") == "NOT_RUN":
+                unmeasured.append("face identity not run")
+            elif face_raw.get("characters"):
+                try:
+                    face_forbidden, why = cls._face_span_facts(face_raw, str(face_now.get("status")), cur, duration)
+                except Exception as e:
+                    face_forbidden, why = [], f"face identity: {type(e).__name__}"[:120]
+                if why:
+                    unmeasured.append(why)
+        metrics[trim_quality_mod.FACTS_KEY] = trim_quality_mod.hard_facts(
+            duration_s=duration, current=cur,
+            has_dialogue=has_dialogue, hard_cuts=None if "hard_cuts_error" in metrics else metrics.get("hard_cuts"),
+            hard_cut_margin_s=cls.HARD_CUT_MARGIN_S, motion=None if "motion_error" in metrics else motion_res,
+            spatial=spatial, dialogue=metrics.get("dialogue_qc"), stray=metrics.get("stray_speech_qc"),
+            freeze_spans=freeze, drift_spans=spans, drift_cap_s=tw.get("drift_cap_s"),
+            face_hint_s=metrics.get("face_identity_suggested_trim_out_s"), has_hand_action=has_hand_action,
+            unmeasured=unmeasured, line=line if has_dialogue else None,
+            asr_words=(metrics.get("dialogue_qc") or {}).get("words") if has_dialogue else None,
+            extra_forbidden=face_forbidden)
+
+    FACE_SCAN_STEP_S = 0.25
+
+    @classmethod
+    def _face_span_facts(cls, face_raw: Dict[str, Any], status: str, cur: Tuple[float, float],
+                         duration: float) -> Tuple[List[Dict[str, Any]], str]:
+        """trim_by_quality_v1: the span around today's window where the face verdict stays ``status`` with no drift
+        hint inside (re-judged from the kept samples, as the reaction tail does). Outside it is forbidden. Returns
+        ``(forbidden, unmeasured_reason)``."""
+        from studio_face import face_identity as _fid
+        tol = trim_quality_mod.TOL_S
+
+        def same(a: float, b: float) -> bool:
+            judged = _fid.rejudge(face_raw, needed_s=b, from_s=a)
+            hint = judged.get("suggested_trim_out_s")
+            return judged.get("status") == status and (hint is None or float(hint) >= b - tol)
+
+        step = cls.FACE_SCAN_STEP_S
+        a_ok, b_ok = cur
+        while b_ok < duration - tol:
+            nxt = min(duration, b_ok + step)
+            if not same(cur[0], nxt):
+                break
+            b_ok = nxt
+        while a_ok > tol:
+            nxt = max(0.0, a_ok - step)
+            if not same(nxt, cur[1]):
+                break
+            a_ok = nxt
+        if (a_ok, b_ok) != cur and not same(a_ok, b_ok):
+            return [], "face identity: a longer window changes the verdict"
+        out = []
+        if a_ok > tol:
+            out.append({"start_s": 0.0, "end_s": round(a_ok, 3), "kind": "face_identity"})
+        if b_ok < duration - tol:
+            out.append({"start_s": round(b_ok, 3), "end_s": round(duration, 3), "kind": "face_identity"})
+        return out, ""
+
     @classmethod
     def evaluate_generated_clip(
         cls,
@@ -2780,6 +2889,17 @@ class FilmQCEngine:
             )
             if strip_p:
                 metrics["qc_strip"] = str(strip_p)
+
+        # trim_by_quality_v1 (world_rules flag, per-shot key `trim_by_quality`; absent = OFF, nothing runs): record the
+        # measured facts of the whole take for the reviewer's window pick. Metrics only: no warning, no window change.
+        if shot_spec.get("trim_by_quality") and not defects:
+            try:
+                cls._trim_facts(clip_path, shot_spec, metrics, duration=duration, has_dialogue=has_dialogue,
+                                is_walking_shot=is_walking_shot, motion_res=motion_res, spatial_res=spatial_res,
+                                has_hand_action=has_hand_action, drift_samples=drift_samples, drift_kf=drift_kf,
+                                drift_exc=drift_exc, line=(speech_start_s, speech_end_s), face_raw=face_gate_raw)
+            except Exception as e:   # no facts = no picked window can validate; the QC window stays
+                metrics[trim_quality_mod.FACTS_KEY] = {"error": f"{type(e).__name__}: {e}"[:200]}
 
         verdict = "PASS" if len(defects) == 0 else "REJECT"
         result: Dict[str, Any] = {
