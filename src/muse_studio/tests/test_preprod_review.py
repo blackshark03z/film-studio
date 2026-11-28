@@ -255,6 +255,16 @@ def test_cli_review_flow_exit_codes(tmp_path):
     assert cli.main(["preprod", "review", str(P), "--code-only"]) == 0
 
 
+def test_cli_review_reports_a_missing_beats_file_without_a_traceback(tmp_path, capsys):
+    from muse_studio import cli
+    P = _finished(tmp_path)
+    (P / "beats.json").unlink()
+    capsys.readouterr()
+    assert cli.main(["preprod", "review", str(P), "--code-only"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["success"] is False and out["error"] == "REVIEW_INPUT_MISSING" and out["missing"] == ["beats.json"]
+
+
 def test_finish_report_records_args_for_review(tmp_path):
     P = _finished(tmp_path)
     rep = _load(P, "preprod_report.json")

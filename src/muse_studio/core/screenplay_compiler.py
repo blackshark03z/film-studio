@@ -983,6 +983,7 @@ class ScreenplayCompiler:
         matched_out: Optional[List[str]] = None,
         location_id: Optional[str] = None,
         match: Optional[Callable[[str, Optional[str], Optional[str]], Tuple[bool, bool]]] = None,
+        craft_s2: bool = False,
     ) -> Tuple[str, str]:
         if not props_ledger:
             return "", "default"
@@ -1050,9 +1051,9 @@ class ScreenplayCompiler:
 
             state_note = beat_state_note if beat_matched else ch_state_note
             if state_note:
-                notes.append(f"Prop continuity ({desc}): {state_note}.")
+                notes.append(f"Prop continuity ({desc}): {_causal.end_sentence(state_note, craft_s2)}")
             elif desc:
-                notes.append(f"Prop detail: {desc}.")
+                notes.append(f"Prop detail: {_causal.end_sentence(desc, craft_s2)}")
 
         prop_tag = primary_specific_slug or fallback_chapter_slug or "default"
         return " ".join(notes), prop_tag
@@ -1334,12 +1335,13 @@ class ScreenplayCompiler:
                 matched_out=cs_matched,
                 location_id=loc_id,
                 match=_causal.window_matcher(bible, cls._match_window_key),
+                craft_s2=craft_s2,
             )
             if state_insert or source_action:
                 prop_tag = re.sub(r"[^a-z0-9]+", "_", stage["prop_id"].lower()).strip("_")
-                prop_notes = f"Prop: {stage['prop_description']}."
+                prop_notes = f"Prop: {_causal.end_sentence(stage['prop_description'], craft_s2)}"
                 if state_insert:
-                    prop_notes += f" Established state: {stage['state']}."
+                    prop_notes += f" Established state: {_causal.end_sentence(stage['state'], craft_s2)}"
             elif listener_reaction:
                 prop_notes, prop_tag = "", "default"
             prop_state_carried = ""

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from muse_studio.core import director_pass as dp, director_wiring as dw, persona, preprod as pp
+from muse_studio.core import causal_state as cs, director_pass as dp, director_wiring as dw, persona, preprod as pp
 from muse_studio.core import preprod_director as pd, preprod_review as pr
 from muse_studio.core.master_assembler import MasterAssembler as MA
 from muse_studio.core.screenplay_compiler import ScreenplayCompiler as SC
@@ -341,3 +341,28 @@ def test_director_patch_may_set_craft_fields_only_with_the_flag_on(tmp_path):
     for k, v in fields.items():
         errs = pd.apply_ops(off, beats, [{"op": "set", "beat_id": bid, "fields": {k: v}}], segs)[-1]
         assert errs and "not allowed" in " ".join(errs), (k, errs)
+
+
+def test_prop_notes_end_each_sentence_once():
+    ledger = [{"id": "PROP_TRUCK", "name": "truck", "keywords": ["truck"],
+               "description": "Old faded pickup truck Andre drives to the gym and back."}]
+    # flag off: the legacy bytes, double period included (compiled prompts and their hashes must not move)
+    off, _ = SC._match_props("C1", "Andre climbs into the truck.", ledger)
+    assert off == "Prop detail: Old faded pickup truck Andre drives to the gym and back.."
+    on, _ = SC._match_props("C1", "Andre climbs into the truck.", ledger, craft_s2=True)
+    assert on == "Prop detail: Old faded pickup truck Andre drives to the gym and back."
+    ledger[0]["description"] = "Old faded pickup truck"
+    for flag in (False, True):
+        assert SC._match_props("C1", "the truck", ledger, craft_s2=flag)[0] == "Prop detail: Old faded pickup truck."
+    for text in ("done.", "done!", "done?", "done…"):
+        assert cs.end_sentence(text, True) == text and cs.end_sentence(text) == text + "."
+    assert cs.end_sentence("done ", True) == "done." and cs.end_sentence("done ") == "done ."
+
+
+def test_video_state_note_double_period_follows_the_flag():
+    bible = {"props_ledger": [{"id": "PROP_BAG", "name": "bag", "description": "A heavy bag."}], "world_rules": {}}
+    state = {"state_in": {}, "state_out": {"PROP_BAG": "dropped on the straw."}}
+    assert cs.video_state_note("PROP_BAG", state, bible) ==         "Prop continuity (A heavy bag.): by the end of the shot: dropped on the straw.."
+    bible["world_rules"]["craft_s2_v1"] = True
+    assert cs.video_state_note("PROP_BAG", state, bible) ==         "Prop continuity (A heavy bag.): by the end of the shot: dropped on the straw."
+    assert cs.video_state_note("PROP_BAG", {}, bible) == "Prop detail: A heavy bag."

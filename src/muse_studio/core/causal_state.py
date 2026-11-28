@@ -263,11 +263,21 @@ def keyframe_state_text(state: Mapping[str, Any], relevant: Sequence[str], bible
     return "; ".join(parts)
 
 
+def end_sentence(text: Any, on: bool = False) -> str:
+    """``text`` closed with a full stop. With ``on`` (craft_s2_v1) a sentence already ending in . ! ? or an ellipsis gets
+    no second one; off, the legacy ``f"{text}."`` byte for byte."""
+    if not on:
+        return f"{text}."
+    t = str(text or "").rstrip()
+    return t if t.endswith((".", "!", "?", "…")) else t + "."
+
+
 def video_state_note(eid: str, state: Mapping[str, Any], bible: Mapping[str, Any], opening_state: str = "") -> str:
     """The video-prompt line for one relevant entity: the start, and the change to ``state_out`` if any."""
     if holder_key(eid, bible):  # prop_holder_v1: said with its prop
         return ""
     held = _holder_video(eid, state, bible, opening_state)  # "" with the flag off
+    s2 = (bible.get("world_rules") or {}).get("craft_s2_v1") is True   # craft_s2_v1: no double period
     if character_key(eid, bible):  # character_state_v1: "<character id>.<attribute>"
         return _char_video_note(eid, state, bible, opening_state)
     label = entity_label(eid, bible)
@@ -277,13 +287,13 @@ def video_state_note(eid: str, state: Mapping[str, Any], bible: Mapping[str, Any
     start = "as in the opening frame" if named else (s_in or "")
     if s_in and s_out and s_in != s_out:
         return (f"Prop continuity ({label}): at the start of the shot {start}; the on-screen action changes it to: "
-                f"{s_out}.{held}")
+                f"{end_sentence(s_out, s2)}{held}")
     if s_in:
-        note = f"{start}." if not named else "stays as in the opening frame."
+        note = end_sentence(start, s2) if not named else "stays as in the opening frame."
         return f"Prop continuity ({label}): {note}{held}"
     if s_out:
-        return f"Prop continuity ({label}): by the end of the shot: {s_out}.{held}"
-    return f"Prop detail: {label}.{held}"
+        return f"Prop continuity ({label}): by the end of the shot: {end_sentence(s_out, s2)}{held}"
+    return f"Prop detail: {end_sentence(label, s2)}{held}"
 
 
 CAUSAL_NO_OPENING_STATE = "CAUSAL_NO_OPENING_STATE"
