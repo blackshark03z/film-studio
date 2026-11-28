@@ -1,3 +1,18 @@
+# 2026-11-29 (latest, coordinator local_422d2b37) - Speed WPs + retro; closing milestone, Owner review next
+- Goal: close open work, stop at a sensible point, Owner reviews the process (docs/production/RETRO_20261129.md).
+- Merged into main: S3 spec_takes_v1 (9df43f9d; replay s2 qc 300 s makespan 141.9 -> 126.8 min),
+  S2 qc_parallel_v1 (292d5a4d; bench QC wall 1827 -> 1095 s, same decisions). Both flags OFF by default.
+- In flight at writing: S1 assemble_fast_v1 (branch claude/speed-s1-assemble-1739c3; cold v1.2 647 s = 3.1 wall
+  min/film min, normalise 520 s; v1.3 = x264 faster CRF 17), S2 timeout follow-up (Medium: ON audits near the 750 s
+  lane intake timeout), astra-high A/B review of the S2 diff (D:/tcs/rev_astra).
+- s4 benchmark stopped at the preprod gate (9c1f1d22). Proven defect: restage_red rewrites director-patched beats
+  (frozen = approved still/take only, director_wiring.py:171). Not fixed; option (a) in the retro.
+- Reviewer: sol xhigh is the default; astra high under A/B on S2 (decision recorded below when it lands).
+- Codex prompts need the line POLICY_REF=45f71d6226c5ffc58b4e70f3bcea1bb0151b7003.
+- Next (Owner decides scope): retro options (a) restage_red fix + s4 preprod-only rerun, (b) same with s3 flags,
+  (c) code-S1-only gate, (d) shorter sample. Owner items: s3 master v2 approval (S027 QC_OVERRIDE first),
+  2 accounts NEEDS_LOGIN.
+
 # 2026-11-28 ~23:30 local (latest, s4-exec) - farmer25_s4 ship benchmark: preprod BLOCKED, no master
 - Goal: one fresh end-to-end farmer25 run on main 778b0c91 (rt studio-rt-20261128-41) for the ship decision.
 - Result: `preprod auto` exit 8 after 3 director rounds; open S1 13 (code 1, lens 12), S2 9, waived 5.
