@@ -37,6 +37,9 @@ Prompt rules this probe applies (candidates for the "preprod converges" WP, not 
 - One take per shot, no QC retakes. A lane/infra failure is re-sent once. The chain continues whatever the take
   shows (the test is what the chain does), unless a take has no usable last frame (black/corrupt): then stop and
   report.
+- Amendment (2026-11-29, after CH_2 cut to a close-up at ~6.5 s): a scene cut is not a chain point. Chain from the
+  last clean frame BEFORE the cut (the usable window's end), record the cut as defect `CUT`. The close-up CH_3 that
+  had already been sent from the post-cut frame is kept off-chain as `CH_3_cu.mp4`.
 - R2 in practice: before sending shot n+1, LOOK at take n's last frame and rewrite ONLY the `[0-0.5s]` opening
   state line to what it really shows (who sits where, hands, mug position, gaze). Actions/lines stay as below.
 
