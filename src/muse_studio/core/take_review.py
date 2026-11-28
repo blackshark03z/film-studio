@@ -6,7 +6,8 @@ span is not the span that was judged must not reach the master on a warning. The
 the KEPT span and records a verdict in ``TAKE_DRIFT_REVIEW.json``:
 
 * PASS settles the shot; RETAKE holds it (send the shot again, with the correction, and audit the new take).
-* A verdict is bound to the clip's sha256 and the kept span: when either changes it is STALE.
+* A verdict is bound to the clip's sha256 and the kept span (with ``gap_g4_v1`` ON also to the G4 judging version):
+  when any of them changes it is STALE.
 * PENDING (no verdict), STALE, INVALID (unknown word, no evidence or reviewer, unreadable clip or file) and RETAKE all
   hold the master. A take the gate judged and failed is not listed here: the QC already rejects it.
 
@@ -32,7 +33,8 @@ _BOUND_KEYS = ("clip_sha256", "trim_in_s", "trim_out_s")
 
 
 def _bound_keys(facts: Mapping[str, Any]) -> Tuple[str, ...]:
-    return _BOUND_KEYS + (("review_scope",) if facts.get("review_scope") else ())
+    return (_BOUND_KEYS + (("review_scope",) if facts.get("review_scope") else ())
+            + (("gap_g4_review",) if facts.get("gap_g4_review") else ()))
 
 
 def enabled(bible: Any) -> bool:
@@ -73,6 +75,11 @@ def hold_reason(record: Optional[Mapping[str, Any]], g4: bool = False) -> str:
     face = _map(_map(_map(record).get("metrics")).get("face_identity"))
     if g4 and face.get("characters") and face.get("gap_g4_v1") is not True:
         return "face identity was judged before gap_g4_v1 (no profile/size evidence): run qc-audit again"
+    if g4 and face.get("characters"):
+        from studio_face.face_identity import G4_JUDGE_VERSION
+        if face.get("gap_g4_version") != G4_JUDGE_VERSION:
+            return (f"face identity was judged by G4 version {face.get('gap_g4_version')!r}, current is "
+                    f"{G4_JUDGE_VERSION}: run qc-audit again")
     if face.get("gap_g4_v1") is True and face.get("review_required") is True:
         return "; ".join(face.get("warnings") or ["UNVERIFIED_PROFILE: human identity review required"])
     drift = _map(_map(record).get("metrics")).get("take_drift")
@@ -134,6 +141,9 @@ def held_takes(manifest: Mapping[str, Any], clips: Mapping[str, Path],
         face = _map(_map(_map(record).get("metrics")).get("face_identity"))
         if face.get("gap_g4_v1") is True and face.get("review_required") is True:
             out[sid]["review_scope"] = "profile_identity"
+        if g4:   # a verdict recorded before (or under an older) G4 requirement does not settle the take
+            from studio_face.face_identity import G4_JUDGE_VERSION
+            out[sid]["gap_g4_review"] = G4_JUDGE_VERSION
     return out
 
 
@@ -171,6 +181,8 @@ def check(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
             status, why = "INVALID", f"verdict {rec.get('verdict')!r} is not one of {'/'.join(VERDICTS)}"
         elif not str(rec.get("evidence") or "").strip() or not str(rec.get("reviewer") or "").strip():
             status, why = "INVALID", "a verdict needs evidence (clip + timecode) and a reviewer"
+        elif facts.get("gap_g4_review") and rec.get("gap_g4_review") != facts["gap_g4_review"]:
+            status, why = "STALE", f"reviewed before the {facts['gap_g4_review']} requirement: review again"
         elif any(rec.get(k) != facts[k] for k in _bound_keys(facts)):
             status, why = "STALE", "the clip or the kept span changed after the review"
         elif facts.get("review_scope") and (not str(rec.get("reviewer")).startswith("human:") or rec.get("self_review")):

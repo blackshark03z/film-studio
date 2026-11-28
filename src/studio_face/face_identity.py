@@ -62,7 +62,10 @@ DEFECT_CODE = "FACE_IDENTITY_DRIFT"
 #     PASS, never REJECT); a shot led by a second character is judged on that character as its lead
 GATE_VERSION = "2026-11-25.4"
 PROFILE_YAW = 0.5  # yaw_ratio's existing landmark definition of a profile
-G4_SUFFIX = "+gap_g4_v1"
+# G4 judging version: part of the face_gate block (QC cache key) and stamped into every G4 result, so a record judged
+# by older G4 logic is re-audited. .2: frontal samples keep their own verdict (profile scores cannot outvote them)
+G4_JUDGE_VERSION = "gap_g4_v1.2"
+G4_SUFFIX = "+" + G4_JUDGE_VERSION
 PROFILE_VIEWS = ("profile", "profile_left", "profile_right", "three_quarter", "three_quarter_left", "three_quarter_right")
 
 PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
@@ -279,6 +282,7 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
                            "reject_characters": bad}
     if gap_g4_v1 is True:
         res["gap_g4_v1"] = True
+        res["gap_g4_version"] = G4_JUDGE_VERSION
         if profile_unverified:
             res["warnings"] = [f"UNVERIFIED_PROFILE: {c}: profile/small face has no matching view reference" for c in profile_unverified]
             res["review_required"] = True
