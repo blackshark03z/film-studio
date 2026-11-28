@@ -38,12 +38,13 @@ R3 journal: read files (unreadable -> stop, prior state untouched by any save)
             take-over write (one write), unlink old files                [save point J]
 R4 per entry: live pid / unconfirmed tree / no jd -> HELD
               else intake (idempotent)                                   [save point Q: post.qc DEFERRED]
-              settled -> _resume_wave credit, fact appended,
-                         SAVE (publish)                                  [save point P]
+              settled -> fact appended, SAVE (publish: fact only, the wave is NOT credited yet)  [save point P]
                          save failed -> stop CUSTODY_STATE_UNWRITABLE, keep this + unvisited entries as HELD
-                         journal drop                                    [save point D]
-R5 _block_held_waves: resumed DONE covered by a held job -> fact; PENDING/NOT_RUN/SKIPPED get the held row, or
-   (new) the reconcile row when only settled evidence covers them; settle FAILED via _finish        [save point B]
+R5 _resume_wave credits (journal order); _block_held_waves: resumed DONE covered by a held job -> fact;
+   PENDING/NOT_RUN/SKIPPED get the held row, or (new) the reconcile row when settled evidence OF THAT WAVE (or of a
+   wave the plan does not name) covers them; settle FAILED via _finish (saves held: no half-written rows)
+   ONE SAVE: credits + held/reconcile rows                              [save point B]
+   then journal drop of every published entry (B save failed -> stop, entries kept)  [save point D]
 R6 run(): save                                                            [save point S]
 ```
 
@@ -60,10 +61,10 @@ R2: `_resume_qc_pending` may `_finish` (QC_UNVERIFIED), which saves. While R1 ru
 |-------|-------------------------------------|---------------|
 | J take-over | entries in old and/or new journal file | both read; duplicate keys collapse in `_journal`; idempotent intake |
 | Q qc-deferred save | prior rows already restored (R1) + facts | same as before the crash |
-| P publish save | fact + credited row on disk, journal entry still present | re-intake (idempotent), fact deduplicated |
+| P publish save | fact on disk, wave row not credited, journal entry still present | re-intake (idempotent), fact deduplicated |
 | P save fails | journal untouched; run stops, nothing sent | re-intake |
-| D journal drop | fact on disk (P came first), entry gone | fact restored in R1; wave reconciled in R5 |
-| B held/reconcile save | rows + facts | recomputed identically |
+| D journal drop | fact + credited / held rows on disk (B came first), entry gone | fact and rows restored in R1 |
+| B held/reconcile save | rows + facts, journal entries still present | re-intake, recomputed identically |
 | S run() save | rows + facts | same |
 
 ## 4. Facts retention (item 1)
@@ -106,3 +107,13 @@ target when that is empty; the candidate take and its kf verdict are stored on t
   5b1d71a4:` module loaded side by side, one account so the order is deterministic); autopilot test 6 unchanged with `gap_g5_v1` off.
 * G5 ON: test 6 scenario → FLAGGED for review, approved still back in place, one promote; `approve` promotes with
   `--replace`.
+
+## 8. Review r1 (Codex on 5f11b2c2)
+
+* H1: a start-up credit reached disk (save P) before the held jobs were marked; a crash there left a bare DONE row the
+  autopilot replays as PASS. Credits now wait until every entry is visited; credits and held rows share save B; the
+  published entries are dropped only after B.
+* M2: reconcile matched settled evidence by shot id alone, so a retry wave (new shot version) was reconciled from the
+  old wave's job. A reconcile row now needs settled evidence sent for this wave (custody job `wave_id`), or for a wave
+  today's plan does not name (fail closed); once opened, the row still lists every job of the shot (High B).
+* M3: `run_plan` never reports OK (exit 0) when the run stopped with `CUSTODY_STATE_UNWRITABLE`.

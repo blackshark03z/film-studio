@@ -390,6 +390,97 @@ def test_crash_at_b_and_s_saves(tmp_path, monkeypatch, point):
     _after_crash_nothing_resent(plan, logs)
 
 
+# ---------------------------------------------------------------- review r1 (5f11b2c2) findings
+
+def _resumable_w1(tmp_path, *entries):
+    """Run 1 finished w1 (fingerprint on record); its row is then left RUNNING and ``entries`` are journalled, as a
+    runner killed while w1's jobs were out would leave them."""
+    def plan():
+        return make_speed_plan(tmp_path, [wave("w1", ids=["s1"])], accounts=("A", "B"), resume=True,
+                               intake_retries=0)
+
+    logs = Path(plan()["logs_dir"])
+    assert run(plan(), Fake())["waves"]["w1"]["state"] == "DONE"
+    _edit_state(logs, lambda d: d["waves"].update(w1={"state": "RUNNING", "account": "A", "attempts": 1}))
+    seed_journal(logs, *entries)
+    return plan, logs
+
+
+def test_r1_h1_crash_after_the_publish_save_never_leaves_a_bare_done_row(tmp_path, monkeypatch):
+    """job-good REGISTERED s1 (visited first) and job-live still sending s1. A crash right after the first start-up save
+    must not leave w1 DONE without its custody row: the autopilot replays a DONE row before the runner recovers."""
+    plan, logs = _resumable_w1(tmp_path, entry("w1", lease_key="L-a-good", jd="job-good", ids=["s1"]),
+                               entry("w1", "B", lease_key="L-b-live", jd="job-live", ids=["s1"], producer_pid=LIVE_PID))
+    fake = Fake()
+    fake.intake_override = lambda w, n: _reg("s1") if w == "good" else None
+    runner = LR.LaneRunner(plan(), runner=fake, sleep=lambda s: None, base_env={})
+    _crash_after_first_start_up_save(monkeypatch, runner)
+    with pytest.raises(Crash):
+        runner.run()
+    saved = _state(logs)
+    row = saved["waves"]["w1"]
+    assert not (row["state"] == "DONE" and not row.get("custody_jobs")), row
+    assert [f["job_dir"] for f in saved["custody_settled"]] == ["job-good"]   # the fact is published ...
+    assert {e["lease_key"] for e in journal_of(logs)} == {"L-a-good", "L-b-live"}   # ... and nothing dropped yet
+    nxt = Fake()
+    nxt.intake_override = fake.intake_override
+    out = run(plan(), nxt)
+    assert _nothing_sent(nxt)
+    row = out["waves"]["w1"]
+    assert row["state"] == "FAILED" and row["custody_held"] is True and row["custody_unsent"] == []
+    assert _jobs(row) == [("job-live", ["s1"], False), ("job-good", ["s1"], True)]
+    assert _state(logs)["waves"]["w1"]["custody_jobs"] == row["custody_jobs"]   # credit and held row in one save
+    assert {e["lease_key"] for e in journal_of(logs)} == {"L-b-live"}   # published entry dropped after that save
+
+
+@pytest.mark.parametrize("evidence", ["resumed_row", "settled_fact"])
+def test_r1_m2_retry_wave_of_a_new_shot_version_runs_not_reconciled_from_the_old_waves_job(tmp_path, evidence):
+    """The autopilot read w1 (QC reject) and saved its retry w2 (same shot, new version); the runner died before w2 was
+    sent. On restart w2 runs (as on the base): job-old is w1's evidence, not w2's."""
+    def plan(*waves):
+        return make_speed_plan(tmp_path, list(waves), accounts=("A", "B"), resume=evidence == "resumed_row",
+                               intake_retries=0)
+
+    w1 = wave("w1", ids=["s1"], spec_args=["--shot-version", "1"])
+    w2 = wave("w2", ids=["s1"], spec_args=["--shot-version", "2"])
+    logs = Path(plan(w1)["logs_dir"])
+    first = Fake()
+    if evidence == "settled_fact":   # w1's job settled at a start-up: its fact (not a resumed row) is the evidence
+        seed_journal(logs, entry("w1", lease_key="L-old", jd="job-old", ids=["s1"]))
+        first.intake_override = lambda w, n: _reg("s1") if w == "old" else None
+        row1 = run(plan(w1), first)["waves"]["w1"]
+        assert row1["state"] == "FAILED" and _jobs(row1) == [("job-old", ["s1"], True)]
+    else:
+        assert run(plan(w1), first)["waves"]["w1"]["state"] == "DONE"
+    fake = Fake()
+    out = run(plan(w1, w2), fake)
+    assert out["waves"]["w2"]["state"] == "DONE" and "custody_jobs" not in out["waves"]["w2"]
+    assert len(fake.of("acquire")) == 1 and len(fake.of("pool_runner")) == 1   # w2 only; w1 is never resent
+    assert out["waves"]["w1"]["state"] == ("DONE" if evidence == "resumed_row" else "FAILED")
+
+
+def test_r1_m3_custody_state_unwritable_stop_is_never_an_ok_run(tmp_path, monkeypatch):
+    """A resumed wave credited from its settled journal job, then the publish save fails: the run stopped, so the
+    result is not OK and the exit code is not 0."""
+    plan, logs = _resumable_w1(tmp_path, entry("w1", lease_key="L-a-good", jd="job-good", ids=["s1"]))
+    fake = Fake()
+    fake.intake_override = lambda w, n: _reg("s1") if w == "good" else None
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps({"film_root": str(tmp_path / "film"), "muse_film": str(tmp_path / "muse"),
+                                     "muse_tag": "tag", "python": "py", "logs_dir": str(logs), "accounts": ["A", "B"],
+                                     "waves": [wave("w1", ids=["s1"])], "backoff_s": 1, "max_wait_s": 5,
+                                     "max_account_waits": 3, "resume": True, "intake_retries": 0,
+                                     "world_rules": {"speed_t_v1": True}}), encoding="utf-8")
+    replace = LR.os.replace
+    monkeypatch.setattr(LR.os, "replace", lambda s, d: (_ for _ in ()).throw(OSError("state disk unavailable"))
+                        if Path(d).name == "runner_state.json" else replace(s, d))
+    out, code = LR.run_plan(plan_path, runner=fake)
+    assert out["stop_reason"].startswith("CUSTODY_STATE_UNWRITABLE")
+    assert _nothing_sent(fake)
+    assert (out["ok"], out["code"], code) == (False, "INCOMPLETE", 1)
+    assert {e["lease_key"] for e in journal_of(logs)} == {"L-a-good"}
+
+
 # ---------------------------------------------------------------- flag OFF: byte-identical to the base commit
 
 BASE = "5b1d71a4"
