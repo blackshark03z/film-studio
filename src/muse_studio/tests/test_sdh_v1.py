@@ -531,3 +531,64 @@ def test_codex_r1_medium_3_comma_list_negation_does_not_swallow_later_positive_c
     assert sdh_subtitles.extract_story_ambience_label(amb) == "[rain]"
 
 
+def test_codex_r2_medium_1_short_positive_clause_before_non_oxford_or_is_kept():
+    amb = "No human voices, rain falls, thunder or sirens sound."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[rain and thunder]"
+
+
+def test_codex_r2_medium_2_stopped_walking_does_not_suppress_earlier_door_slam():
+    from muse_studio.core.cinema_audio_engine import CinemaAudioEngine
+
+    act = "The door slams before Anna has stopped walking."
+    events = CinemaAudioEngine.detect_foley_events(act, start_s=0.0, duration_s=4.5)
+    shots = [
+        {
+            "shot_id": "SH01",
+            "speaker": None,
+            "text": "",
+            "action_summary": act,
+            "timeline_start_s": 0.0,
+            "seg_dur_s": 4.5,
+        }
+    ]
+    blocks = DeliveryPackager.build_sdh_entries(
+        shots,
+        sound_cues=events,
+        music_mode="none",
+        total_duration_s=4.5,
+    )
+    cues = _parse_srt("\n".join(blocks))
+    bodies = [" ".join(lines) for _, _, _, lines in cues]
+    assert "[door slams]" in bodies
+
+
+def test_codex_r2_medium_3_spoken_dialogue_mentioning_phone_does_not_trigger_on_phone_label():
+    bible = {
+        "project_title": "Dialogue Mention Phone",
+        "world_rules": {"sdh_v1": True},
+        "characters": [
+            {"id": "A", "name": "Anna", "look_verbatim": "adult woman in grey coat", "anchor_image": "a.png"},
+            {"id": "B", "name": "Bo", "look_verbatim": "adult man in flannel shirt", "anchor_image": "b.png"},
+        ],
+        "locations": [
+            {"id": "L1", "name": "Kitchen", "look_verbatim": "quiet farmhouse kitchen"},
+        ],
+    }
+    beats = [
+        {
+            "beat_id": "B1",
+            "chapter_id": "CH01",
+            "location": "L1",
+            "characters_present": ["A", "B"],
+            "speaker": "Anna",
+            "dialogue": "She speaks to Bo on the phone.",
+            "on_camera_listener": "B",
+            "addressee": "B",
+        }
+    ]
+    man = ScreenplayCompiler.compile_shots(bible, beats)
+    char_map = {c["id"]: c for c in bible["characters"]}
+    assert sdh_subtitles.resolve_speaker_label(man["shots"][0], char_map=char_map) == "[ANNA]"
+
+
+

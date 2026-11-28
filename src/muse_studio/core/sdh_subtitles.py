@@ -33,11 +33,15 @@ _NEGATOR_HEAD = (
     r"(?:is|are|was|were|do|does|did|has|have|had)n['\u2019]t)\b"
 )
 _NEGATOR_CHECK_RE = re.compile(_NEGATOR_HEAD, re.IGNORECASE)
-_SHORT_LIST_ITEM = r"(?!\s*and\b)\s*[\w-]+(?:\s+[\w-]+){0,2}"
+_FINITE_SOUND_VERB = (
+    r"\b(?:falls?|fell|patters?|sounds?|blares?|crashes?|howls?|whistles?|gusts?|rushes?|"
+    r"crackles?|ticks?|chirps?|sings?|honks?|rumbles?|wails?|rings?|slams?|opens?|closes?)\b"
+)
+_SHORT_LIST_ITEM = rf"(?!\s*and\b)(?!\s*[\w-]*\s*{_FINITE_SOUND_VERB})\s*[\w-]+(?:\s+[\w-]+){{0,2}}"
 _NEGATED_COMMA_LIST_RE = re.compile(
-    rf"{_NEGATOR_HEAD}(?:(?![.;!?,]|{_SUBORDINATE_BOUNDARY}).)+?"
-    rf"(?:,{_SHORT_LIST_ITEM})*"
-    rf",\s*(?:(?:or|nor|and\s+no)\b|(?!and\b)[A-Za-z-]+\s+(?:or|nor)\b)"
+    rf"(?:{_NEGATOR_HEAD}(?:(?![.;!?,]|{_SUBORDINATE_BOUNDARY}).)+?"
+    rf"(?:,{_SHORT_LIST_ITEM})*,\s*(?:or|nor|and\s+no)\b"
+    rf"|\b(?:no|without)\s+(?:any\s+)?sounds?\s+of\s+[\w-]+,\s*(?!and\b)[A-Za-z-]+\s+(?:or|nor)\b)"
     rf"(?:(?![.;!?,]|{_SUBORDINATE_BOUNDARY}).)*",
     re.IGNORECASE,
 )
@@ -45,8 +49,13 @@ _NEGATED_PHRASE_RE = re.compile(
     rf"{_NEGATOR_HEAD}(?:(?![.;!?,]|{_SUBORDINATE_BOUNDARY}).)*",
     re.IGNORECASE,
 )
+_SOUND_SUBJECT = (
+    r"(?:rain(?:ing|fall|storm|drops)?|downpour|drizzl\w*|thunder(?:storm|clap)?|sirens?|alarms?|"
+    r"wind|waves?|surf|fire|clock|ticking|crickets?|cicadas?|birds?|horns?|traffic|"
+    r"footsteps?|knocking|tapping|clacking|ringing|buzzing|music|sound|noise)"
+)
 _STOPPED_SOUND_RE = re.compile(
-    r"\b[\w-]+(?:\s+[\w-]+){0,2}\s+(?:has\s+|have\s+|had\s+)?"
+    rf"\b(?:the\s+)?{_SOUND_SUBJECT}\s+(?:has\s+|have\s+|had\s+)?"
     r"(?:stopped|ceased|faded(?:\s+out|\s+away)?|died\s+down|ended)\b"
     r"|\b[\w-]+-free\b",
     re.IGNORECASE,
@@ -60,7 +69,9 @@ _PHONE_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _PROMPT_PHONE_HEARD_RE = re.compile(
-    r"comes through a phone speaker|\bspeaks to [^.]+ on the phone\.",
+    r"Sound(?:\s+design)?:\s*[^\"\n]*?The voice from outside the frame comes through a phone speaker"
+    r"|\[\d+(?:\.\d+)?-\d+(?:\.\d+)?s\]\s+[^.\"\n]+?\bspeaks to [^.\"\n]+? on the phone\.\s+"
+    r"(?:In English|Speaking directly in English)",
     re.IGNORECASE,
 )
 
@@ -310,13 +321,18 @@ def resolve_speaker_label(
                 explicitly_framed = True
 
     cp_full = str(item.get("compiled_prompt") or "")
+    cp_meta = cp_full
+    for dlg_val in (item.get("dialogue"), item.get("text")):
+        if isinstance(dlg_val, str) and dlg_val:
+            cp_meta = cp_meta.replace(f'"{dlg_val}"', '""')
+    cp_meta = re.sub(r'"[^"]*"', '""', cp_meta)
     route_is_phone = bool(
         addr_up == "PHONE"
         or addr_up.startswith("PHONE:")
         or _PHONE_TEXT_RE.search(addressee)
         or item.get("phone_route") is True
         or _contract_phone_mode(item)
-        or _PROMPT_PHONE_HEARD_RE.search(cp_full)
+        or _PROMPT_PHONE_HEARD_RE.search(cp_meta)
     )
 
     phone_heard = (explicit_phone and not explicitly_framed) or (unframed and route_is_phone)
