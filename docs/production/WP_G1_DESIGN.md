@@ -10,10 +10,11 @@ answer, Muse or Flow send.
 - Thin flag-guarded hooks: `preprod.py` (bible rules/schema/validate/build, `treatment.md`), `preprod_review.py`
   (rows + checks version), `preprod_director.py` (ops, attrs, state seeding, task block), `location_graph.py` (variant
   object, plate weather, light review row; it has its own inline flag check), `take_chaining.py` (weather precedence),
-  `screenplay_compiler.py` (+5 lines, Q12 cue).
+  `screenplay_compiler.py` (+6 lines: Q12 cue, S05 weather stamp).
 - No edit to blocking.py, director_pass.py, causal_state.py, ref_pack.py, keyframe_composer.py, studio_face/,
   lane_runner.py, master_assembler.py.
 - Review rows are added in `review_gate` (`preprod_review._g1_rows`), not inside `code_checks`.
+- `insert_bridge` copies `time_of_day` from the scene it joins (flag ON), so a split night beat stays night.
 - Director ops `motif`, `scene_weather`, `add_prop` exist only with the flag. A replayed patch that holds them does
   nothing once the flag is off.
 
@@ -38,21 +39,29 @@ to `"object"`.
 - `emotion_carry`: a beat window's `emotion_in` applies to that beat; `emotion_out` carries on until another window
   sets one; a chapter window applies at the chapter's first beat.
 - Cue in the persona-cue block, so it needs `persona_v1` or `craft_s2_v1`. Precedence: authored `performance` /
-  `visible_behavior` > carried emotion (the `emotion_line` behaviour, else `carrying <emotion>`) > text-matched cue.
-  No carried cue on a listening shot.
+  `visible_behavior` > carried emotion (the `emotion_line` behaviour, else `carrying <emotion>`) > text-matched cue
+  (`gap_g1.derived_cue`). With `craft_s2_v1` the beat's own `emotion` still comes first. No carried cue on a
+  listening shot.
 
 ## S22 vehicle / animal ledger
 - `props_ledger[]` gains `kind` (`object|vehicle|animal`), `look`, `state`; answer validation rejects a vehicle/animal
   without them. For vehicle/animal `description = look`, so the compiler's prop detail repeats it in every matching shot.
-- `ENTITY_LEDGER_FIELDS`, `ENTITY_NOT_IN_LEDGER` (once per noun, first beat; quoted dialogue, "hot dog" and hyphen
-  compounds excluded). Fix: op `prop` (`prop_id`, `kind/look/state`) or `add_prop {id, name, kind, look, state,
+- `ENTITY_LEDGER_FIELDS`, `ENTITY_NOT_IN_LEDGER` (once per noun, first uncovered beat; quoted dialogue, "hot dog",
+  hyphen compounds and food — "fried chicken", "eats pork"-style context for chicken/pig/goat/sheep/cow/ox/buffalo —
+  excluded). A ledger entry covers a beat only in its `locations` (the compiler's rule); the finding names the entry
+  that lists other locations. Fix: op `prop` (`prop_id`, `kind/look/state`) or `add_prop {id, name, kind, look, state,
   keywords}`.
-- `seed_entity_states`: the authored `state` becomes `state_tracking` at the first beat naming the entity (whole word).
+- `seed_entity_states`: the authored `state` becomes `state_tracking` at the first beat naming the entity (whole word,
+  in the prop's `locations`), also when `state_tracking` exists, unless one of its windows already applies at or
+  before that beat.
 - The nouns are a fixed English list; an unlisted vehicle or animal is not detected.
 
 ## S21 one blow + reaction per shot
 - Counts blow verbs outside quotes. Sure verbs (punch, slap, kick, shove, ...) are ignored when only an object follows
   ("kicks the door"); ambiguous verbs (hit, swing, lunge, ...) count only with a person/body target close by.
+- A swing / lunge directly followed by its contact ("swings his fist and punches him") is one blow, unless a
+  miss / "again" / sentence break or another actor comes between. "swings at him" is an attempt of its own. The
+  receiver's recoil (flung back, arms flailing, slammed into a wall, "to keep his balance") is no second blow.
 - Fix: `set` the beat to the first blow + reaction, `insert_bridge` for each further one. Word heuristic: it can miss
   a blow told without a listed verb.
 
@@ -60,7 +69,9 @@ to `"object"`.
 - `bible.scene_weather = {scene_key: text}` (op `scene_weather`) or `time_variants[v].weather`.
 - take_chaining precedence: `continuity.weather` > scene weather > variant weather > keyword inference > indoors >
   inherit. `DERIVATION` unchanged.
-- `WEATHER_UNAUTHORED` per outdoor scene. The plate `Weather:` line needs `location_graph_v1`.
+- `WEATHER_UNAUTHORED` per outdoor scene. The plate `Weather:` line needs `location_graph_v1`; it reads the
+  `authored_weather` the compiler stamps on each shot (same precedence as the video), names none when the shots of one
+  variant disagree, and falls back to the variant's weather for a manifest without the stamp.
 
 ## H24 light source / practicals
 - `time_variants[v]` may be `{light, source, practicals[], weather}`; composed to `<light>; motivated by <source>;
@@ -72,6 +83,11 @@ to `"object"`.
 fixture carrying all G1 data with the stripped fixture: manifest shots, KF plan and plate plan (flag absent / false /
 "true" / 1), review rows and checks version (false). It also checks the bible task is the same with the flag false or
 absent, and that G1 ops are rejected without the flag.
+
+## Codex review r1 (2026-11-28)
+Fixed: blow wind-up / recoil, food nouns, emotion precedence, seeding with existing tracking, ledger locations, plate
+weather precedence, bridge time_of_day. WONTFIX: `code_version()` hashes every `core` module by design (a code change
+re-runs finish + review for `mf_pipeline_v2` films; `test_wp_mf2_preprod.py::test_fingerprint_carries_the_code_version_only_with_the_flag`).
 
 ## Open
 - Not exercised with a real model: whether it fills the new fields from the prompt rules, and how often the S21 / S22

@@ -602,6 +602,10 @@ def _op_bridge(beats: List[Dict[str, Any]], op: Mapping[str, Any], bible: Mappin
         if scene not in {b.get("scene_id") for b in beats}:
             raise PatchError(f"bridge scene_id {scene!r} is not an existing scene")
         nb["scene_id"] = scene
+    if _g1.enabled(bible):   # gap_g1_v1: the bridge is lit as its scene (a split night beat stays night)
+        like = a if scene is None else next(b for b in beats if b.get("scene_id") == scene)
+        if "time_of_day" in like:
+            nb["time_of_day"] = like["time_of_day"]
     if _a1.enabled(bible):
         _a1.copy_scene(nb, next((b for b in beats if nb.get("scene_id") and b.get("scene_id") == nb["scene_id"]), a))
     _set_fields(nb, rest, bible)

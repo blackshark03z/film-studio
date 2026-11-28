@@ -1076,6 +1076,7 @@ class ScreenplayCompiler:
         wording_on = (bible.get("world_rules") or {}).get("wording_lint_v1") is True   # default OFF
         ambience_on = _ambience.enabled(bible)   # ambience_lint_v1 (default OFF)
         g1_carry = _g1.emotion_carry(bible, beats) if _g1.enabled(bible) else {}   # gap_g1_v1 (default OFF)
+        g1_weather = _g1.scene_weather_map(bible, beats) if _g1.enabled(bible) else None
         cast_cap =cls.routed_cast_cap(bible) if blk_states is not None else None
         edge_on = blk_states is not None and _blocking.edge_enabled(bible)   # presence_edge_v1 (default OFF)
         cap_dropped: List[Tuple[str, Dict[str, Any]]] = []
@@ -1137,10 +1138,8 @@ class ScreenplayCompiler:
                 tone_text = f"{b.get('subtext') or ''} {b.get('acting_note') or ''} {b.get('tone') or ''} {b.get('action_summary') or ''}"
                 cue = str(b.get("performance") or "").strip()
                 if not cue and not listen_cast and not str(stage.get("visible_behavior") or "").strip():
-                    cue = _persona.emotion_behaviour(primary_char, tone_text,
-                                                    str(b.get("emotion") or "") if craft_s2 else None)
-                if not cue and g1_carry and not listen_cast and not str(stage.get("visible_behavior") or "").strip():
-                    cue = _g1.carried_cue(g1_carry, beat_id, primary_cid, primary_char)   # Q12: authored emotion carry
+                    cue = _g1.derived_cue(g1_carry, beat_id, primary_cid, primary_char, tone_text,   # Q12 carry
+                                          str(b.get("emotion") or "") if craft_s2 else None)
                 if cue:   # authored `performance` / `visible_behavior` win; the derived cue only fills a beat with neither
                     persona_cue = f" Performance: {cue.rstrip('.')}."
 
@@ -1885,6 +1884,8 @@ class ScreenplayCompiler:
                 shots[-1]["eyeline"] = gaze["eyeline"]
             if lg_tod:
                 shots[-1]["time_of_day"] = lg_tod
+            if g1_weather is not None:   # gap_g1_v1: the variant plate draws the weather the video prompts use
+                _g1.stamp_weather(shots[-1], bible, b, g1_weather)
             if cs is not None:
                 shots[-1]["state_in"] = cs["state_in"]
                 shots[-1]["state_out"] = cs["state_out"]

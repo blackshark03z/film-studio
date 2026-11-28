@@ -87,6 +87,32 @@ def test_an_emotion_without_a_line_is_still_carried(tmp_path):
     assert "Performance: carrying grief." in by["B4"]["compiled_prompt"]
 
 
+def _compile_toned(tmp_path, name, *, rules, emotion=None):
+    """B4: tone text says "calm" while Andre carries anger from B1."""
+    beats = cf.beats()
+    beats[3]["subtext"] = "calm on the surface"
+    if emotion:
+        beats[3]["emotion"] = emotion
+    p = cf.make_project(tmp_path / name, extra_rules={"gap_g1_v1": True, **rules}, beats_doc=beats)
+    bible = json.loads((p / "story_bible.json").read_text(encoding="utf-8"))
+    andre = next(c for c in bible["characters"] if c["id"] == "CHAR_ANDRE")
+    andre["emotion_line"] = f"anger: {BEHAVIOUR}\ncalm: breathes slowly"
+    andre["character_state"] = {"B1": {"emotion_out": "anger"}}
+    (p / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    _, _, manifest = ScreenplayCompiler.compile_project_dir(p)
+    return next(s for s in manifest["shots"] if s["beat_id"] == "B4")["compiled_prompt"]
+
+
+def test_the_carried_emotion_wins_over_a_tone_text_cue(tmp_path):
+    prompt = _compile_toned(tmp_path, "t", rules={"persona_v1": True})
+    assert f"Performance: {BEHAVIOUR}." in prompt and "breathes slowly" not in prompt
+
+
+def test_the_beats_own_emotion_wins_over_the_carried_one(tmp_path):
+    prompt = _compile_toned(tmp_path, "own", rules={"persona_v1": True, "craft_s2_v1": True}, emotion="calm")
+    assert "Performance: breathes slowly." in prompt and BEHAVIOUR not in prompt
+
+
 def test_the_causal_ledger_ignores_the_emotion_keys():
     bible = cf.bible(causal=True, extra_rules={"character_state_v1": True, "gap_g1_v1": True})
     andre = next(c for c in bible["characters"] if c["id"] == "CHAR_ANDRE")

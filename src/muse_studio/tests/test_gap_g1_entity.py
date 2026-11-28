@@ -83,6 +83,47 @@ def test_idioms_are_no_animals():
     assert _rows(_mini([]), beats) == []
 
 
+def test_food_is_no_animal():
+    beats = [_beat_mini("B01", action_summary="Andre eats fried chicken from a plate."),
+             _beat_mini("B02", action_summary="A bowl of chicken soup cools beside the pig roast.",
+                        opening_state="The goat is served on the plate.")]
+    assert _rows(_mini([]), beats) == []
+
+
+def test_a_live_animal_beside_food_is_still_flagged():
+    beats = [_beat_mini("B01", action_summary="A chicken scratches near the soup pot."),
+             _beat_mini("B02", action_summary="Andre eats while the pig watches.")]
+    assert [f["fact_ref"] for f in _rows(_mini([]), beats)] == ["chicken", "pig"]
+
+
+def test_ledger_coverage_respects_the_props_locations():
+    truck = {**_vehicle_prop(), "locations": ["LOC_2"]}
+    beats = [_beat_mini("B01", location="LOC_2", action_summary="The truck idles."),
+             _beat_mini("B02", location="LOC_1", action_summary="The truck rolls in.")]
+    found = _rows(_mini([truck]), beats)
+    assert [(f["class"], f["beat_id"], f["fact_ref"]) for f in found] == [(g1.ENTITY_NOT_IN_LEDGER, "B02", "truck")]
+    assert "PROP_TRUCK" in found[0]["finding"] and "LOC_1" in found[0]["finding"]
+    truck["locations"] = ["LOC_1", "LOC_2"]
+    assert _rows(_mini([truck]), beats) == []
+
+
+def test_a_later_window_does_not_stop_the_seed():
+    bible = _mini([{**_vehicle_prop(), "keywords": ["car"], "state_tracking": {"B11": "running"}}])
+    beats = [_beat_mini("B01", action_summary="Andre carries a sack."),
+             _beat_mini("B02", action_summary="Bryce leans on the car."),
+             _beat_mini("B11", action_summary="The car pulls away.")]
+    g1.seed_entity_states(bible, beats)
+    assert bible["props_ledger"][0]["state_tracking"] == {"B02": "parked, engine off", "B11": "running"}
+
+
+def test_the_seed_goes_to_a_beat_in_the_props_location():
+    bible = _mini([{**_vehicle_prop(), "keywords": ["car"], "locations": ["LOC_2"]}])
+    beats = [_beat_mini("B01", location="LOC_1", action_summary="Andre talks about the car."),
+             _beat_mini("B02", location="LOC_2", action_summary="Bryce leans on the car.")]
+    g1.seed_entity_states(bible, beats)
+    assert bible["props_ledger"][0]["state_tracking"] == {"B02": "parked, engine off"}
+
+
 def test_prop_and_add_prop_ops_clear_the_findings(tmp_path):
     P, _, _ = _finished(tmp_path, flag=False)
     beats, bible, segs = _state(P)
