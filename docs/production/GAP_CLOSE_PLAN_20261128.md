@@ -40,15 +40,20 @@ Shared file note: G1 (Q12) and G3 may both touch screenplay_compiler.py; the coo
 3. Merge each WP as it passes. 4. Benchmark all flags ON on a farmer sample. 5. Fix-back loop (1 round per WP).
 6. Owner: real production go.
 
-## Progress (2026-11-28, coordinator)
-Main 640f3e00 (pushed) carries G1-G5 with every flag OFF; s2 wide run 5508 passed (2 load flakes passed alone).
+## Progress (2026-11-28 17:00, coordinator)
+All flags OFF on main. Codex round cap reached for G1-G4/G6: fixes after the last round are verified by exact-repro
+tests only, not re-reviewed.
 | WP | State | Codex |
 |---|---|---|
-| G1 | merged 1180515f (+docs c8563002 not yet) | r1: 2 High, 6 Medium -> G1 session fixing |
-| G2 | merged 2c528416 + wiring 3d9c1303 | r1: 3 High, 4 Medium, 1 Low -> G2 session fixing |
-| G3 | merged 20dfa728 | r1: 0 High, 7 Medium, 1 Low -> G3 session fixing |
-| G4 | merged f0c212e6 | r1 2 High fixed, r2 2 High fixed (round cap; verified by tests, not re-reviewed) |
-| G5 | merged 3f63ea9a | r2: 0/0/0 (closed) |
-| G6 | 0ef72b75 on codex/gap-g6, not merged | r1: 0 High, 3 Medium -> fixing |
-| G7 | waits for G1/G2 r2 | - |
-Next: r2 reviews for G1/G2/G3/G6 (last round), merge, G7, then the all-flags benchmark.
+| G1 | r1 fixes 80f14377 + r2 fix e039e09b merged | r1 2 High/6 Medium fixed (M1 WONTFIX by design); r2 1 High fixed after the cap |
+| G2 | r1 fixes 309a8c6d + r2 fixes 57502d28 merged | r1 3 High/4 Medium/1 Low fixed; r2 1 High + 1 Medium fixed after the cap |
+| G3 | r1 fixes 1d45fa97 + r2 fixes 97096444 merged | r1 7 Medium/1 Low fixed; r2 3 Medium fixed after the cap |
+| G4 | merged f0c212e6 | r1 2 High fixed, r2 2 High fixed (cap) |
+| G5 | merged 3f63ea9a | r2 0/0/0 (closed) |
+| G6 | merged 33cbc680 | r2 0/0/0 (closed); real FFmpeg master byte parity checked in the benchmark |
+| agy SDH | sdh-fix-r2 bbdc5bea merged | 4 rounds NO_HIGH; the 2 open Mediums fixed after (negation scope, "nearby") |
+| G7 | next: Codex implementer (G1/G2 now merged) + s3 director-insert finds L86/L89/L92 | - |
+| G8 (new) | gap-g8b session: still-stage presence/posture/OTS checks from s3 lessons L87-L94, flag gap_g8_v1 | - |
+Wide run 2 on s2: 5424 passed; the 153 failures sat in tests/test_lane_runner.py + tests/test_round_b_halt.py under
+load with D: near full, 287 passed alone.
+Next: G7 + G8, then an all-flags-ON dry preprod run (no spend), then the all-flags benchmark on a farmer sample.
