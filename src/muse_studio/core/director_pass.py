@@ -548,6 +548,12 @@ def gap_g2_enabled(bible: Optional[Dict[str, Any]]) -> bool:
     return ((bible or {}).get("world_rules") or {}).get("gap_g2_v1") is True
 
 
+def gap_g7b_enabled(bible: Optional[Dict[str, Any]]) -> bool:
+    """gap_g7b_v1 (WP G7b): the insert validator (an entrance in an insert whose opening already holds the actor, a
+    silent listener insert with no spoken line). Only JSON true; off = none of its branches runs."""
+    return ((bible or {}).get("world_rules") or {}).get("gap_g7b_v1") is True
+
+
 def presence_widen_enabled(bible: Dict[str, Any]) -> bool:
     """presence_widen_v1: a Medium Close-up single that hides a present partner the neighbouring cuts show is widened to
     a two-shot. Needs blocking_v1 (the presence comes from its scene state); only JSON true."""
@@ -1144,6 +1150,9 @@ def run_director_pass(
         out = _split_long_lines(out, source, bible, cast, cfg, split_before, added, rejected)
         if gap_g2_enabled(bible):
             _inherit_strand(out)
+    validator_rows: List[Dict[str, Any]] = []
+    if gap_g7b_enabled(bible):   # gap_g7b_v1: no insert contradicts its own opening state, no silent insert speaks
+        out = _validate_inserts(out, source, bible, cast, added, rejected, validator_rows)
     if story_fields_enabled(bible):   # a1_fields_v1: every inserted shot carries its anchor's day and value shift
         from . import a1_fields as _a1
         _a1.inherit_fills(out)
@@ -1163,11 +1172,93 @@ def run_director_pass(
         "stats_before": stats_before,
         "stats_after": stats(out),
     }
+    if gap_g7b_enabled(bible):
+        report["insert_validator"] = validator_rows
     if turns is not None:
         report["scene_turns"] = [{"scene": k, "beat_id": v["beat_id"], "source": v["source"]} for k, v in turns.items()]
     if story_fields_enabled(bible):
         report["value_shifts"] = _a1.scene_values(out)
     return report
+
+
+# ------------------------------------------------------------------------------- insert validator (gap_g7b_v1)
+
+_NO_SPEECH = re.compile(r"\b(?:does(?: not|n't) speak|never speaks?|says nothing)\b", re.I)
+
+
+def _present_before(source: List[Dict[str, Any]], blk_states, index: Dict[str, int], anchor_id: str) -> set:
+    """Who blocking holds in the scene BEFORE the anchor beat (the authored opening cast and anyone carried in), minus the
+    people the previous beat sends off. Empty when blocking is off or the anchor opens its scene."""
+    i = index.get(anchor_id)
+    if not blk_states or i is None or i == 0 or blk_states[i - 1].get("scene") != blk_states[i].get("scene"):
+        return set()
+    gone = {str(c) for c in ((source[i - 1].get("blocking") or {}).get("exits") or [])}
+    return {c for c in blk_states[i - 1].get("present") or [] if c not in gone}
+
+
+def _validate_inserts(out: List[Dict[str, Any]], source: List[Dict[str, Any]], bible: Dict[str, Any], cast: "_Cast",
+                      added: List[Dict[str, Any]], rejected: List[Dict[str, Any]],
+                      rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """gap_g7b_v1 (L86, L89): check every inserted shot against the opening state its still is composed from.
+
+    * arrival insert: its still (and the anchor's approved still) already holds the arriving actor in place, so a prompt
+      that has them walk in makes the model add a second copy or a stranger. Dropped when blocking already holds the
+      actor in the scene before the anchor (authored cast), else rewritten as an in-place action. Both are recorded.
+    * listener insert: silent by contract, it carries no speaker or line and its prompt says the character does not
+      speak (a model told only "mouth closed" invented speech).
+    """
+    blk_states = None
+    if ((bible.get("world_rules") or {}).get("blocking_v1")) is True:
+        from . import blocking as _blocking
+        blk_states = _blocking.resolve(bible, source)
+    index = {str(b.get("beat_id")): i for i, b in enumerate(source)}
+    loc_names = {str(l.get("id")): _t(l.get("name")) for l in bible.get("locations") or [] if isinstance(l, dict)}
+    result: List[Dict[str, Any]] = []
+    for b in out:
+        dp = b.get("director_pass") or {}
+        cls = dp.get("class") if dp.get("inserted") else None
+        who = [str(c) for c in b.get("characters_present") or []]
+        if cls == "arrival" and len(who) == 1 and _ARRIVE.search(_t(b.get("action_summary"))):
+            actor = who[0]
+            anchor_id = str(dp.get("anchor_beat_id") or "")
+            if actor in _present_before(source, blk_states, index, anchor_id):
+                reason = "the actor is already in the scene's opening state (blocking); an entrance would add a second copy"
+                rejected.append({"class": "arrival", "anchor_beat_id": anchor_id, "reason": reason})
+                rows.append({"beat_id": b.get("beat_id"), "class": cls, "outcome": "dropped", "reason": reason})
+                added[:] = [a for a in added if a.get("beat_id") != b.get("beat_id")]
+                continue
+            where = loc_names.get(_t(b.get("location"))) or _t(b.get("location")) or "the scene"
+            before = _t(b.get("action_summary"))
+            b["action_summary"] = (f"{cast.name(actor)} is already in {where}, still, in the same place and posture as "
+                                   f"in the next shot, looking ahead, alone in frame.")
+            dp["entrance_rewritten"] = True
+            reason = "the insert's opening state already holds the actor in place; the entrance became an in-place action"
+            rows.append({"beat_id": b.get("beat_id"), "class": cls, "outcome": "rewritten", "reason": reason,
+                         "before": before, "after": b["action_summary"]})
+            for a in added:
+                if a.get("beat_id") == b.get("beat_id"):
+                    a["action_summary"] = b["action_summary"]
+        elif cls == "listener":
+            changed = [k for k in ("speaker", "dialogue", "narration") if b.get(k)]
+            for k in changed:
+                b[k] = None
+            action = _t(b.get("action_summary"))
+            if not _NO_SPEECH.search(action):
+                name = cast.name(who[0]) if who else "The listener"
+                b["action_summary"] = f"{action.rstrip('. ')}. {name} does not speak and says nothing."
+                changed.append("action_summary")
+                for a in added:
+                    if a.get("beat_id") == b.get("beat_id"):
+                        a["action_summary"] = b["action_summary"]
+            if changed:
+                rows.append({"beat_id": b.get("beat_id"), "class": cls, "outcome": "silenced",
+                             "reason": "a silent reaction insert carries no spoken line and says the character does not speak",
+                             "fields": changed})
+        result.append(b)
+    if len(result) != len(out):
+        for n, b in enumerate(result, 1):
+            b["order"] = n
+    return result
 
 
 # ----------------------------------------------------------------------------------- framing adjustments
