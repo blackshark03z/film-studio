@@ -53,6 +53,7 @@ try:
     from .core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
     from .core import send_halt
     from .core import scene_row_review as _scene_review
+    from .core import still_presence as _still_presence
     from .core import take_review as _take_review
     from .core import take_verdict as _take_verdict
     from .core import stage_timings
@@ -84,6 +85,7 @@ except ImportError:
     from core.film_qc_engine import QC_ENGINE_VERSION, FilmQCEngine
     from core import send_halt
     from core import scene_row_review as _scene_review
+    from core import still_presence as _still_presence
     from core import take_review as _take_review
     from core import take_verdict as _take_verdict
     from core import stage_timings
@@ -901,6 +903,19 @@ def cmd_preflight(args) -> int:
                                         f"({kf_face_check.why_unverified(unverified_summary)}); opt out per film with "
                                         f"story_bible face_gate.strict false, or --no-strict-face"})
 
+    # WP G8 (world_rules.gap_g8_v1, default OFF): who is in each still vs characters_present (measured mismatch = HARD;
+    # what cannot be measured is UNKNOWN for the reviewer, never a pass)
+    g8_presence: Optional[Dict[str, Any]] = None
+    if manifest and bible and _scene_review.g8_enabled(bible):
+        try:
+            pres_findings, g8_presence = _still_presence.check_shots(list(manifest.get("shots") or []), bible, pdir)
+        except Exception as exc:  # noqa: BLE001 - an unmeasurable still is UNKNOWN, never a crash or a pass
+            pres_findings, g8_presence = [], {"checked": 0, "hard": 0, "unknown": 0, "rows": {},
+                                              "skipped": f"ERROR: {type(exc).__name__}: {exc}"[:160]}
+        for f in pres_findings:
+            all_errors.append({"shot_id": f.get("shot_id") or "STILL_PRESENCE", "severity": "HARD",
+                               "error": f"{f['class']}: {f['finding']} | fix: {f['fix']}"})
+
     srt_coverage: Optional[Dict[str, Any]] = None
     srt_p, ch_p = _resolve_srt_and_chapters(
         pdir,
@@ -936,6 +951,10 @@ def cmd_preflight(args) -> int:
     }
     if srt_coverage is not None:
         report_payload["srt_coverage"] = srt_coverage
+    if g8_presence is not None:
+        report_payload["still_presence"] = {
+            **{k: g8_presence.get(k) for k in ("checked", "hard", "unknown", "skipped")},
+            "unknown_rows": {sid: r.get("unknown") for sid, r in (g8_presence.get("rows") or {}).items() if r.get("unknown")}}
 
     report_p = pdir / "preflight_report.json"
     report_p.write_text(json.dumps(report_payload, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -2114,6 +2133,43 @@ def cmd_scene_review(args) -> int:
     return 0
 
 
+def cmd_still_row(args) -> int:
+    """WP G8 (gap_g8_v1): the scene-row review on the approved stills, before video spend. build | check | record."""
+    pdir = Path(args.project_dir)
+    manifest, _bible = _load_manifest_and_bible(pdir)
+    if not _scene_review.g8_enabled(_bible):
+        print(json.dumps({"success": False, "error": "GAP_G8_OFF",
+                          "message": "world_rules.gap_g8_v1 is not true: the still-row review is off for this film"}))
+        return 2
+    if args.action == "build":
+        presence = None
+        try:
+            _f, summ = _still_presence.check_shots(list(manifest.get("shots") or []), _bible, pdir)
+            presence = summ.get("rows")
+        except Exception:  # noqa: BLE001 - the sheet and facts are still useful without the presence rows
+            presence = None
+        data = _scene_review.still_row_build(pdir, manifest, _bible, presence=presence)
+        print(json.dumps({"verdict_file": str(pdir / _scene_review.STILL_VERDICT_FILE),
+                          "scenes": {k: {"shots": len(v["shots"]), "sheet": v.get("sheet", ""),
+                                         "pairs_posture": [p["posture"] for p in v["pairs"]]}
+                                     for k, v in data["scenes"].items()}}, indent=2, ensure_ascii=False))
+        return 0
+    if args.action == "check":
+        statuses = _scene_review.still_row_check(pdir, manifest, _bible)
+        print(json.dumps(statuses, indent=2, ensure_ascii=False))
+        return 1 if _scene_review.still_row_blocking(statuses) else 0
+    try:
+        tiles = json.loads(Path(args.tiles).read_text(encoding="utf-8")) if args.tiles else {}
+        rec = _scene_review.still_row_record(pdir, manifest, _bible, args.scene or "", args.verdict or "",
+                                             args.evidence or "", args.reviewer or "", tiles,
+                                             self_review=bool(args.self_review))
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"success": False, "error": "STILL_ROW_INVALID", "message": str(exc)}, ensure_ascii=False))
+        return 2
+    print(json.dumps({"success": True, "scene": args.scene, "verdict": rec["verdict"]}, ensure_ascii=False))
+    return 0
+
+
 def _kept_takes(pdir: Path, manifest: Dict[str, Any]) -> Tuple[Dict[str, Path], Dict[str, Any]]:
     """The kept takes and their QC records as ``assemble`` reads them (``take-review`` judges the same set).
     ValueError when the audit report cannot be used (truncated, not an object): nothing can be reviewed from it."""
@@ -2869,6 +2925,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sr.add_argument("--reviewer", default=None, help="record: agent:<name> | human:<id> (one token)")
     p_sr.add_argument("--self-review", action="store_true", help="record: the reviewer made the material (self_review=yes)")
     p_sr.set_defaults(func=cmd_scene_review)
+
+    p_str = sub.add_parser("still-row", help="Scene-row review of the approved stills before video spend (gap_g8_v1)")
+    p_str.add_argument("project_dir")
+    p_str.add_argument("action", choices=["build", "check", "record"])
+    p_str.add_argument("--scene", default=None, help="record: the scene key from STILL_ROW_REVIEW.json")
+    p_str.add_argument("--verdict", default=None, help="record: PASS | RESTAGE | CUT")
+    p_str.add_argument("--evidence", default=None, help="record: sheet file + cell")
+    p_str.add_argument("--reviewer", default=None, help="record: agent:<name> | human:<id> (one token)")
+    p_str.add_argument("--tiles", default=None, help="record: JSON file {shot: {people, characters{id:{side,posture}}, note}}")
+    p_str.add_argument("--self-review", action="store_true", help="record: the reviewer made the material (self_review=yes)")
+    p_str.set_defaults(func=cmd_still_row)
 
     p_tr = sub.add_parser("take-review", help="Verdicts on kept takes the take-drift gate could not judge (master gate)")
     p_tr.add_argument("project_dir")

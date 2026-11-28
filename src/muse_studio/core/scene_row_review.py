@@ -178,7 +178,7 @@ def _tile_label(shot: Mapping[str, Any]) -> str:
 
 
 def build_sheet(shots: Sequence[Mapping[str, Any]], clips: Mapping[str, Path], out: Path,
-                max_w: int = MAX_SHEET_W) -> Optional[Path]:
+                max_w: int = MAX_SHEET_W, loader=None, label_fn=None) -> Optional[Path]:
     """One contact sheet of a scene (width <= ``max_w``): a tile per kept take, ``MAX_PER_ROW`` per row. A shot with
     no readable kept clip gets a grey tile saying so. None when no shot has a clip at all."""
     from PIL import Image, ImageDraw
@@ -193,13 +193,13 @@ def build_sheet(shots: Sequence[Mapping[str, Any]], clips: Mapping[str, Path], o
     for i, shot in enumerate(shots):
         x, y = (i % cols) * tw, (i // cols) * (th + LABEL_H)
         sid = str(shot["shot_id"])
-        frame = _mid_frame(clips[sid]) if sid in clips else None
+        frame = (loader or _mid_frame)(clips[sid]) if sid in clips else None
         if frame is not None:
             sheet.paste(frame.resize((tw, th)), (x, y))
         else:
             draw.rectangle([x, y, x + tw - 1, y + th - 1], fill=(60, 60, 60))
             draw.text((x + 8, y + th // 2), "no kept clip" if sid not in clips else "unreadable clip", fill=(235, 235, 235))
-        draw.text((x + 6, y + th + 6), _tile_label(shot), fill=(235, 240, 245))
+        draw.text((x + 6, y + th + 6), (label_fn or _tile_label)(shot), fill=(235, 240, 245))
     out.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out, quality=88)
     return out
@@ -317,3 +317,292 @@ def check(project: Path, manifest: Mapping[str, Any],
 def blocking(statuses: Mapping[str, Mapping[str, str]]) -> Dict[str, Dict[str, str]]:
     """The scenes that hold the master: anything but a settled PASS / CUT."""
     return {k: dict(v) for k, v in statuses.items() if v.get("status") not in SETTLED}
+
+
+# =====================================================================================================================
+# WP G8 (``world_rules.gap_g8_v1``, default OFF): the same row review on the APPROVED STILLS, before any video spend.
+#
+# farmer25_s3 L90: a posture jump (seated -> standing, side swap) between two stills was only seen on the master. Here the
+# stills of one scene, in story order, get ONE contact sheet and a recorded verdict file (STILL_ROW_REVIEW.json) that the
+# video spec requires. There is no pose detector, so posture is a REQUIRED reviewer field per tile (never guessed by a
+# heuristic); the tool only extracts what the shot card itself AUTHORS (``opening_state`` "<Name> sits / stands ...") and
+# carries it forward along the row as the expectation the reviewer's tile must match or explain (``note``).
+# =====================================================================================================================
+G8_FLAG = "gap_g8_v1"
+STILL_VERDICT_FILE = "STILL_ROW_REVIEW.json"
+STILL_SHEET_DIR = "STILL_ROW_REVIEW"
+STILL_SETTLED = SETTLED + ("NOT_REQUIRED",)
+POSTURES = ("seated", "standing", "kneeling", "crouching", "lying")
+POSTURE_OTHER = ("unseen", "other")        # unseen: back / edge crop hides it; other: needs a note
+_POSTURE_WORD = {"seated": r"seated|sits?|sitting|sat", "standing": r"stands?|standing|stood",
+                 "kneeling": r"kneel\w*", "crouching": r"crouch\w*|squat\w*", "lying": r"lies|lying|lay"}
+
+
+def g8_enabled(bible: Any) -> bool:
+    """JSON ``true`` only at ``world_rules.gap_g8_v1``."""
+    rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+    return isinstance(rules, Mapping) and rules.get(G8_FLAG) is True
+
+
+def authored_posture(shot: Mapping[str, Any], chars: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
+    """{character id: posture} the shot card AUTHORS for a person: a name, at most 3 plain words (no punctuation), then
+    a posture verb in ``opening_state`` ("Bryce sits on the bench", "Andre stays seated", "Andre stands"). The first
+    mention wins. A posture with no such name next to it ("the mug standing on the bench") is not attributed."""
+    import re
+    from studio_face.characters import is_animal, name_tokens
+    text = str(shot.get("opening_state") or "")
+    out: Dict[str, str] = {}
+    if not text:
+        return out
+    for c in chars:
+        if not isinstance(c, Mapping) or not c.get("id") or is_animal(dict(c)):
+            continue
+        toks = "|".join(re.escape(t) for t in sorted(name_tokens(dict(c)), key=len, reverse=True))
+        if not toks:
+            continue
+        best: Optional[Tuple[int, str]] = None
+        for posture, words in _POSTURE_WORD.items():
+            m = re.search(rf"\b(?:{toks})(?:'s)?(?:[ \t]+[\w'-]+){{0,3}}[ \t]+(?:{words})\b", text, re.I)
+            if m and (best is None or m.start() < best[0]):
+                best = (m.start(), posture)
+        if best:
+            out[str(c["id"])] = best[1]
+    return out
+
+
+def _expected_postures(shots: Sequence[Mapping[str, Any]], chars: Sequence[Mapping[str, Any]]
+                       ) -> List[Dict[str, Dict[str, str]]]:
+    """Per shot of the row: {character: {"posture", "source"}} = authored on that card, else carried from the latest
+    earlier card of the row that authored one. A character nobody authored a posture for has no entry (unknown)."""
+    last: Dict[str, Tuple[str, str]] = {}
+    rows: List[Dict[str, Dict[str, str]]] = []
+    for sh in shots:
+        here = authored_posture(sh, chars)
+        row: Dict[str, Dict[str, str]] = {}
+        listed = [str(c) for c in _in_frame(sh)] + [str(c) for c in (sh.get("characters_present") or [])
+                                                    if str(c) not in _in_frame(sh)]
+        for cid in listed:
+            if cid in here:
+                row[cid] = {"posture": here[cid], "source": "authored"}
+            elif cid in last:
+                row[cid] = {"posture": last[cid][0], "source": f"carried from {last[cid][1]}"}
+        for cid, p in here.items():
+            last[cid] = (p, str(sh["shot_id"]))
+        rows.append(row)
+    return rows
+
+
+def still_pair_facts(a: Mapping[str, Any], b: Mapping[str, Any], exp_a: Mapping[str, Mapping[str, str]],
+                     exp_b: Mapping[str, Mapping[str, str]]) -> Dict[str, Any]:
+    """``pair_facts`` plus the posture fact: ``same`` | ``differs`` | ``unknown`` for the people in both frames, from
+    the authored / carried postures only."""
+    facts = pair_facts(a, b)
+    shared = sorted(set(_in_frame(a)) & set(_in_frame(b)))
+    known = [c for c in shared if c in exp_a and c in exp_b]
+    changed = {c: f"{exp_a[c]['posture']}->{exp_b[c]['posture']}" for c in known
+               if exp_a[c]["posture"] != exp_b[c]["posture"]}
+    facts["posture"] = "unknown" if not known else ("differs" if changed else "same")
+    if changed:
+        facts["posture_changes"] = changed
+    facts["presence_count"] = {"a": len(_in_frame(a)), "b": len(_in_frame(b))}
+    return facts
+
+
+def approved_stills(manifest: Mapping[str, Any], project: Optional[Path] = None) -> Dict[str, Path]:
+    """Shot id -> the still (``first_frame_path``) that exists on disk. A relative path resolves inside ``project``
+    (the lane resolves the same way), never against the caller's cwd."""
+    out: Dict[str, Path] = {}
+    for s in manifest.get("shots") or []:
+        if not (isinstance(s, dict) and s.get("shot_id") and s.get("first_frame_path")):
+            continue
+        p = Path(str(s["first_frame_path"]))
+        if not p.is_absolute() and project is not None:
+            p = Path(project) / p
+        if p.is_file():
+            out[str(s["shot_id"])] = p
+    return out
+
+
+def _still_image(path: Path):
+    from PIL import Image
+    try:
+        return Image.open(path).convert("RGB")
+    except (OSError, ValueError):
+        return None
+
+
+def _still_label(exp: Mapping[str, Mapping[str, Mapping[str, str]]]):
+    def label(shot: Mapping[str, Any]) -> str:
+        marks = _marks(shot)
+        row = exp.get(str(shot["shot_id"]), {})
+        who = ",".join(f"{c.split('_')[-1][:6]}:{marks.get(c, '?')[:1].upper()}/{(row.get(c) or {}).get('posture', '?')[:5]}"
+                       for c in _in_frame(shot))
+        return f"{shot['shot_id']} {str(shot.get('framing') or '')[:8]} {who}".strip()
+    return label
+
+
+def _row_shots(manifest: Mapping[str, Any], stills: Mapping[str, Path], bible: Any
+               ) -> List[Tuple[str, List[Dict[str, Any]]]]:
+    """The scene rows reduced to the shots that HAVE an approved still (a row with a gap reviews what exists; a still
+    that appears later changes the shot list, so the earlier verdict goes STALE)."""
+    return [(k, [s for s in shots if str(s["shot_id"]) in stills]) for k, shots in scene_rows(manifest, bible)]
+
+
+def still_row_build(project: Path, manifest: Mapping[str, Any], bible: Any, sheets: bool = True,
+                    stills: Optional[Mapping[str, Path]] = None,
+                    presence: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
+    """(Re)build the facts + sheet of every still row into ``STILL_ROW_REVIEW.json``. A verdict is kept while the stills
+    and the shot list are the ones it reviewed, else it moves to ``stale_verdict``. ``presence`` (the
+    ``still_presence`` rows) is copied into each tile's facts so the reviewer sees the UNKNOWNs."""
+    project = Path(project)
+    path = project / STILL_VERDICT_FILE
+    old = _read(path).get("scenes") or {}
+    stills = approved_stills(manifest, project) if stills is None else stills
+    chars = [c for c in (bible or {}).get("characters") or [] if isinstance(c, dict)]
+    scenes: Dict[str, Any] = {}
+    for key, shots in _row_shots(manifest, stills, bible):
+        ids = [str(s["shot_id"]) for s in shots]
+        shas, bad = _hashes(ids, stills)
+        exp = _expected_postures(shots, chars)
+        exp_by = {ids[i]: exp[i] for i in range(len(ids))}
+        tiles: Dict[str, Any] = {}
+        for i, s in enumerate(shots):
+            t: Dict[str, Any] = {"in_frame": _in_frame(s), "expected_posture": exp[i],
+                                 "authored_posture": authored_posture(s, chars), "people_listed": len(_in_frame(s))}
+            prow = (presence or {}).get(ids[i])
+            if prow:
+                t["presence"] = {"status": prow.get("status"), "unknown": prow.get("unknown") or [],
+                                 "identified": prow.get("identified") or {}}
+            tiles[ids[i]] = t
+        rec: Dict[str, Any] = {"shots": ids, "still_sha256": shas, "missing_stills": bad, "tiles": tiles,
+                               "pairs": [still_pair_facts(a, b, exp[i], exp[i + 1])
+                                         for i, (a, b) in enumerate(zip(shots, shots[1:]))]}
+        if sheets and len(ids) > 1:
+            sheet = build_sheet(shots, stills, project / STILL_SHEET_DIR / f"{_safe(key)}.jpg",
+                                loader=_still_image, label_fn=_still_label(exp_by))
+            rec["sheet"] = str(Path(STILL_SHEET_DIR) / f"{_safe(key)}.jpg") if sheet else ""
+        prev = old.get(key) if isinstance(old.get(key), dict) else {}
+        if prev.get("verdict"):
+            keep = {k: prev.get(k) for k in ("verdict", "evidence", "reviewer", "reviewed_at", "self_review", "reviewed_tiles")}
+            if prev.get("still_sha256") == shas and prev.get("shots") == ids:
+                rec.update(keep)
+            else:
+                rec["stale_verdict"] = keep
+        scenes[key] = rec
+    data = {"version": VERSION, "scenes": scenes}
+    project.mkdir(parents=True, exist_ok=True)
+    _write(path, data)
+    return data
+
+
+def _tile_conflicts(rec: Mapping[str, Any], tiles: Mapping[str, Any]) -> List[str]:
+    """What a PASS would have to explain: a reviewer tile that is incomplete, or disagrees with the authored / carried
+    posture or with the number of people the card lists, without a ``note`` on that tile. [] = consistent."""
+    problems: List[str] = []
+    prev_post: Dict[str, str] = {}
+    for sid in rec.get("shots") or []:
+        t = tiles.get(sid) if isinstance(tiles.get(sid), Mapping) else None
+        if t is None:
+            problems.append(f"{sid}: no reviewer tile (people / characters{{side, posture}})")
+            continue
+        facts = (rec.get("tiles") or {}).get(sid) or {}
+        note = str(t.get("note") or "").strip()
+        people = t.get("people")
+        if isinstance(people, bool) or not isinstance(people, int) or people < 0:
+            problems.append(f"{sid}: 'people' must be the number of people you count in the still")
+        elif people != facts.get("people_listed") and not note:
+            problems.append(f"{sid}: you count {people} people, the card lists {facts.get('people_listed')}: explain in 'note'")
+        chars = t.get("characters") if isinstance(t.get("characters"), Mapping) else {}
+        for cid in facts.get("in_frame") or []:
+            c = chars.get(cid) if isinstance(chars.get(cid), Mapping) else None
+            if c is None or not str(c.get("side") or "").strip():
+                problems.append(f"{sid}: {cid} needs side (left|center|right|away) from the still")
+                continue
+            post = str(c.get("posture") or "").strip().lower()
+            if post not in POSTURES + POSTURE_OTHER:
+                problems.append(f"{sid}: {cid} posture must be one of {'/'.join(POSTURES + POSTURE_OTHER)}")
+                continue
+            exp = (facts.get("expected_posture") or {}).get(cid) or {}
+            if post == "other" and not note:
+                problems.append(f"{sid}: {cid} posture 'other' needs a 'note'")
+            if post in POSTURES and exp.get("posture") in POSTURES and post != exp["posture"] and not note:
+                problems.append(f"{sid}: {cid} is {post} in the still but the cards say {exp['posture']} "
+                                f"({exp.get('source')}): RESTAGE, or explain the motivated change in 'note'")
+            if post in POSTURES and cid in prev_post and prev_post[cid] != post and exp.get("source") != "authored" and not note:
+                problems.append(f"{sid}: {cid} goes {prev_post[cid]}->{post} with no authored posture change: "
+                                "RESTAGE, or explain in 'note'")
+            if post in POSTURES:
+                prev_post[cid] = post
+    return problems
+
+
+def still_row_record(project: Path, manifest: Mapping[str, Any], bible: Any, scene: str, verdict: str, evidence: str,
+                     reviewer: str, tiles: Mapping[str, Any], self_review: bool = False,
+                     stills: Optional[Mapping[str, Path]] = None) -> Dict[str, Any]:
+    """Write one still row's verdict. PASS needs a complete reviewer tile for EVERY still of the row and no unexplained
+    posture / people conflict (``_tile_conflicts``); RESTAGE / CUT need evidence only. ValueError otherwise."""
+    verdict = str(verdict or "").upper()
+    if verdict not in VERDICTS:
+        raise ValueError(f"verdict must be one of {'/'.join(VERDICTS)}, got {verdict!r}")
+    if not str(evidence or "").strip():
+        raise ValueError("evidence is required (sheet file + cell)")
+    if not str(reviewer or "").strip() or len(str(reviewer).split()) != 1:
+        raise ValueError("reviewer is one token: agent:<name> or human:<id>")
+    data = still_row_build(project, manifest, bible, sheets=False, stills=stills)
+    rec = data["scenes"].get(scene)
+    if rec is None:
+        raise ValueError(f"unknown scene {scene!r}; scenes: {', '.join(data['scenes'])}")
+    if verdict == "PASS":
+        problems = _tile_conflicts(rec, tiles or {})
+        if problems:
+            raise ValueError("PASS refused: " + "; ".join(problems)[:700])
+    rec.pop("stale_verdict", None)
+    rec.update(verdict=verdict, evidence=str(evidence).strip(), reviewer=str(reviewer).strip(), reviewed_at=_now(),
+               self_review=bool(self_review), reviewed_tiles=dict(tiles or {}))
+    _write(Path(project) / STILL_VERDICT_FILE, data)
+    return rec
+
+
+def still_row_check(project: Path, manifest: Mapping[str, Any], bible: Any,
+                    stills: Optional[Mapping[str, Path]] = None) -> Dict[str, Dict[str, Any]]:
+    """{scene: {"status", "why", "shots"}} for the CURRENT stills (nothing is written). A row with fewer than two stills
+    has no cut to review (NOT_REQUIRED). Otherwise PASS | CUT settled; RESTAGE / PENDING / STALE / INVALID block."""
+    project = Path(project)
+    recorded = _read(project / STILL_VERDICT_FILE).get("scenes") or {}
+    stills = approved_stills(manifest, project) if stills is None else stills
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, shots in _row_shots(manifest, stills, bible):
+        ids = [str(s["shot_id"]) for s in shots]
+        if len(ids) < 2:
+            out[key] = {"status": "NOT_REQUIRED", "why": "fewer than two approved stills in this scene", "shots": ids}
+            continue
+        shas, bad = _hashes(ids, stills)
+        rec = recorded.get(key) if isinstance(recorded.get(key), dict) else None
+        if rec is None or not rec.get("verdict"):
+            stale = bool(rec and rec.get("stale_verdict"))
+            out[key] = {"status": "STALE" if stale else "PENDING", "shots": ids,
+                        "why": "stale still-row verdict (a still or the shot list changed)" if stale
+                        else "no still-row verdict recorded"}
+            continue
+        verdict = str(rec.get("verdict")).upper()
+        if verdict not in VERDICTS:
+            out[key] = {"status": "INVALID", "shots": ids, "why": f"verdict {rec.get('verdict')!r} is not one of {'/'.join(VERDICTS)}"}
+        elif not str(rec.get("evidence") or "").strip() or not str(rec.get("reviewer") or "").strip():
+            out[key] = {"status": "INVALID", "shots": ids, "why": "a verdict needs evidence (sheet + cell) and a reviewer"}
+        elif bad:
+            out[key] = {"status": "INVALID", "shots": ids, "why": "a still cannot be read: " + ", ".join(bad)}
+        elif rec.get("shots") != ids or rec.get("still_sha256") != shas:
+            out[key] = {"status": "STALE", "shots": ids, "why": "the shots or a still changed after the review"}
+        elif verdict == "PASS" and _tile_conflicts(rec, rec.get("reviewed_tiles") or {}):
+            out[key] = {"status": "INVALID", "shots": ids, "why": "PASS without a complete, consistent reviewer tile per still"}
+        else:
+            out[key] = {"status": verdict, "shots": ids, "why": str(rec.get("evidence"))[:120]}
+    return out
+
+
+def still_row_blocking(statuses: Mapping[str, Mapping[str, Any]], shot_ids: Optional[Iterable[str]] = None
+                       ) -> Dict[str, Dict[str, Any]]:
+    """The rows that hold the video spend: anything not settled. ``shot_ids`` restricts to the rows containing them."""
+    want = set(shot_ids) if shot_ids is not None else None
+    return {k: dict(v) for k, v in statuses.items() if v.get("status") not in STILL_SETTLED
+            and (want is None or want & set(v.get("shots") or []))}

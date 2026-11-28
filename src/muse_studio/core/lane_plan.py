@@ -25,7 +25,7 @@ from studio_face.characters import view_stem
 
 try:
     from .design_check import WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint, resolve_paths
-    from . import framing_gate, kf_face_check, kf_staging
+    from . import framing_gate, kf_face_check, kf_staging, scene_row_review, still_presence
     from .design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from .film_ledger_lock import film_ledger_lock
     from .job_dir import video_prompt
@@ -33,7 +33,7 @@ try:
 except ImportError:  # dual-import fallback (muse_studio dir on sys.path)
     from core.design_check import (WaveInFlightError, load_shots, outstanding_wave_conflicts, render_fingerprint,
                                    resolve_paths)
-    from core import framing_gate, kf_face_check, kf_staging
+    from core import framing_gate, kf_face_check, kf_staging, scene_row_review, still_presence
     from core.design_stills import DESIGN_STILLS_NAME, NAME_RE, load_design_items, validate_item
     from core.film_ledger_lock import film_ledger_lock
     from core.job_dir import video_prompt
@@ -366,10 +366,44 @@ def spec(project: Path, *, kind: str, ids: Iterable[str], film_root: Path, wave_
                 raise LanePlanError("KF_LEAD_FACE_UNVERIFIED", f"strict face could not measure the keyframes "
                                     f"({kf_face_check.why_unverified(summary)}); --no-strict-face (or the film's "
                                     f"face_gate.strict false) accepts an unchecked send")
+        g8 = _g8_gate(project, shots, ids)
+        if g8:
+            result["gap_g8"] = g8
         result["face_warnings"] = [kf_staging.format_finding(f) for f in findings]
         result["face_check"] = {k: summary.get(k) for k in ("checked", "weak", "skipped", "unmeasured", "not_required")}
         result["strict_face"] = bool(strict_face)
     return result
+
+
+def _g8_gate(project: Path, shots: Mapping[str, Any], ids: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """WP G8 (``world_rules.gap_g8_v1``, default OFF -> None, the spec is byte-identical): before any video spend the
+    stills must show who the card lists (a measured duplicate / extra / unlisted person is HARD; what cannot be measured
+    is UNKNOWN for the reviewer, never a pass) and every scene row holding these shots needs a recorded still-row
+    verdict (``scene_row_review.still_row_check``)."""
+    try:
+        bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
+    except LanePlanError:
+        return None
+    if not scene_row_review.g8_enabled(bible):
+        return None
+    film = [s for s in shots.values() if isinstance(s, dict)]
+    try:
+        findings, psum = still_presence.check_shots(film, bible, project, only_ids=list(ids))
+    except Exception as exc:  # noqa: BLE001 - an unmeasurable still is UNKNOWN, reported; the row review still decides
+        findings, psum = [], {"checked": 0, "hard": 0, "unknown": len(ids), "skipped": f"ERROR: {type(exc).__name__}: {exc}"[:160], "rows": {}}
+    if findings:
+        raise LanePlanError("STILL_PRESENCE_MISMATCH", "; ".join(
+            f"{f.get('shot_id')}: {f['class']}: {f.get('finding')}" for f in findings)[:600] + f" | fix: {still_presence.FIX}")
+    rows = scene_row_review.still_row_check(project, {"shots": film}, bible)
+    held = scene_row_review.still_row_blocking(rows, ids)
+    if held:
+        raise LanePlanError("STILL_ROW_UNREVIEWED", "; ".join(
+            f"{k}: {v['status']} ({v['why']})" for k, v in held.items())[:600]
+            + " | fix: run `muse still-row build`, look at STILL_ROW_REVIEW/<scene>.jpg, then `still-row record` "
+              "(PASS needs a posture + people tile per still)")
+    return {"presence": {k: psum.get(k) for k in ("checked", "hard", "unknown", "skipped")},
+            "presence_unknown": {sid: r.get("unknown") for sid, r in (psum.get("rows") or {}).items() if r.get("unknown")},
+            "still_rows": {k: v["status"] for k, v in rows.items()}}
 
 
 def _face_check(project: Path, shots: Mapping[str, Any], ids: Sequence[str], strict: bool):
