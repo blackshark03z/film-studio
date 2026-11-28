@@ -39,3 +39,16 @@ Shared file note: G1 (Q12) and G3 may both touch screenplay_compiler.py; the coo
 1. Merge preprod-guard + craft-s2 (in progress). 2. GO to G1/G2/G3/G5 with the base sha; Codex G4 then G6.
 3. Merge each WP as it passes. 4. Benchmark all flags ON on a farmer sample. 5. Fix-back loop (1 round per WP).
 6. Owner: real production go.
+
+## Progress (2026-11-28, coordinator)
+Main 640f3e00 (pushed) carries G1-G5 with every flag OFF; s2 wide run 5508 passed (2 load flakes passed alone).
+| WP | State | Codex |
+|---|---|---|
+| G1 | merged 1180515f (+docs c8563002 not yet) | r1: 2 High, 6 Medium -> G1 session fixing |
+| G2 | merged 2c528416 + wiring 3d9c1303 | r1: 3 High, 4 Medium, 1 Low -> G2 session fixing |
+| G3 | merged 20dfa728 | r1: 0 High, 7 Medium, 1 Low -> G3 session fixing |
+| G4 | merged f0c212e6 | r1 2 High fixed, r2 2 High fixed (round cap; verified by tests, not re-reviewed) |
+| G5 | merged 3f63ea9a | r2: 0/0/0 (closed) |
+| G6 | 0ef72b75 on codex/gap-g6, not merged | r1: 0 High, 3 Medium -> fixing |
+| G7 | waits for G1/G2 r2 | - |
+Next: r2 reviews for G1/G2/G3/G6 (last round), merge, G7, then the all-flags benchmark.

@@ -1,3 +1,15 @@
+# 2026-11-28 ~15:40 local (latest, s3-exec) - farmer25_s3: master assembled, waiting for Owner review
+- Master: projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4 (250.6 s, 1080p, sha256 38fc9d82...), 64/69 shots;
+  missing (MISSING_COVERAGE, signed pins): S011__dp_arrival1 (extra people), S022__dp_travel1 + S022b__dp_movement1
+  (director cuts), S029 (posture jump vs S028/S030), S027 (take S027_t1 rejected ONLY by the face gate: Andre OTS
+  back-of-head false hits; Bryce, dialogue, lip, drift PASS; pending coordinator: cut or promote --allow-qc-reject).
+- Technical: scene reviews 8/8 PASS, take reviews PASS, story_fact_audit 0/22 without carrier, loudness -16.7 LUFS /
+  -2.2 dBTP (assemble target -16/-1.5), limiter reduction 12.3 dB, EXPOSURE_LOW warnings on S046/S048/S052/S054.
+  SRT sidecar: B051/B053 narration lead-ins stripped (words of the spoken lines unchanged); S053 WER 57% = field defect.
+- Not claimed: product proof (agent self-review only) and Owner acceptance. Owner list: identity-gate S009/S015/S022/
+  S044/S052 (+S050/S028), S054 Moore at left edge, S039 patch emblem, S012 soft head, narration not voiced.
+- Backlog (4): posture continuity vs adjacent shots at still review. Lessons L82-L93.
+
 # 2026-11-27 ~23:56Z (latest, s3-exec) — farmer25_s3: takes reviewed, assemble waits on 3 cut decisions
 - State: QC 66/69 PASS on rt -40; missing = S022__dp_travel1, S022b__dp_movement1 (director cut), S027 (face gate,
   0 attempts). 67 stills stamped (keyframe_bindings). `scene_row_review_v1` on; scene verdicts PASS 6/8, pending
@@ -75,6 +87,8 @@
   notice) -> never replace an approved still without a fresh review verdict.
   (3) face check is not profile-aware: large profile faces score cos .27-.44 (< 0.45) and design_exempt has no
   "profile"; S020/S048 restaged by camera only (one attempt), else MISSING_COVERAGE for the Owner's review.
+  (4) still review has no posture continuity check: S029 was approved with Andre crouched between the standing
+  shots S028/S030 (origin PIPELINE, lessons.md L90) -> add "posture continuity vs adjacent shots at still review".
   Codex queue: craft-s2 implement (running) -> review -> preprod-guard r2 -> speed-t r2-H1.
 - 2026-11-27 21:40Z speed-t r2-H1 Codex attempt NOT merged (last allowed round): its finish (459 lane tests pass,
   uncommitted in D:/film-work/_wt_codex_speedt-h1, branch codex/speedt-h1) closes r2-H1 but the review found 2 new
