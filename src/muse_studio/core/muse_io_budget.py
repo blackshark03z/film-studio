@@ -24,24 +24,26 @@ CODES = (WORDS_OVER, MERGE_ROOM)
 SHORT_SILENT_S = 3.5               # ScreenplayCompiler.SHORT_SILENT_TRIM_S: what one silent beat is planned at today
 MAX_MERGE = 3                      # beat_merge.MAX_MEMBERS: never suggest more than three beats in one shot
 
-# Measured usable seconds per generation (MUSE_IO_STUDY.md section 4: probe wave model-review windows, with the
-# ap1/s2/s3 long-shot curve as prior). hold_s = the content span a shot of that type keeps usable; max_actions =
-# ordered principal actions a silent shot of that type held; max_words = dialogue words whose whole line stayed
-# inside the usable window.
+# Measured usable seconds per generation (MUSE_IO_STUDY.md section 4): the probe wave's model-review windows (first
+# take per shot, n = 6 per type) with the ap1/s2/s3 long-shot curve (425 takes) as prior where the wave has no data.
+# hold_s = the window a shot of that type keeps usable; max_actions = ordered principal actions per shot (Muse
+# finishes one simple action in ~2-3 s whatever the timeline says, then holds; 2 for the stable types is provisional,
+# untested); max_words = dialogue words whose whole line (~2.4 words/s from 0.5 s) ends inside hold_s.
 BUDGETS: Dict[str, Dict[str, float]] = {
     "silent:wide": {"hold_s": 8.0, "max_actions": 2},
-    "silent:two": {"hold_s": 7.0, "max_actions": 2},
+    "silent:two": {"hold_s": 8.0, "max_actions": 2},
     "silent:mcu": {"hold_s": 6.5, "max_actions": 1},
     "silent:ms": {"hold_s": 4.0, "max_actions": 1},
     "silent:insert": {"hold_s": 8.0, "max_actions": 1},
     "silent:ots": {"hold_s": 4.0, "max_actions": 1},
-    "dialogue:mcu": {"hold_s": 8.5, "max_words": 19},
+    "dialogue:mcu": {"hold_s": 6.5, "max_words": 14},
     "dialogue:ms": {"hold_s": 8.5, "max_words": 19},
-    "dialogue:two": {"hold_s": 7.0, "max_words": 14},
-    "dialogue:ots": {"hold_s": 6.0, "max_words": 12},
+    "dialogue:two": {"hold_s": 7.5, "max_words": 16},
+    "dialogue:ots": {"hold_s": 4.5, "max_words": 9},
     "dialogue:wide": {"hold_s": 6.0, "max_words": 12},
     "dialogue:insert": {"hold_s": 6.0, "max_words": 12},
 }
+
 
 _CLASS_BY_FRAMING = {
     "wide establishing shot": "wide", "wide shot": "wide", "medium wide shot": "wide",

@@ -33,11 +33,11 @@ def test_flag_off_gives_nothing(flag):
 def test_words_over_budget_is_a_warn_with_numbers():
     rows = mio.review_rows([_beat("B1", "Medium Close-up", LONG_LINE)], _bible())
     assert [(r["class"], r["severity"], r["beat_id"]) for r in rows] == [(mio.WORDS_OVER, "WARN", "B1")]
-    assert "25 words > 19" in rows[0]["text"]
+    assert "25 words > 14" in rows[0]["text"]
 
 
 def test_line_within_budget_is_clean():
-    assert mio.review_rows([_beat("B1", "Medium Close-up", " ".join(["w"] * 19))], _bible()) == []
+    assert mio.review_rows([_beat("B1", "Medium Close-up", " ".join(["w"] * 14))], _bible()) == []
 
 
 def test_merge_room_for_adjacent_silent_wides_of_one_scene():
@@ -61,7 +61,7 @@ def test_type_that_holds_one_beat_never_suggests_a_merge():
 def test_override_changes_the_numbers_only_for_known_keys():
     bible = _bible(override={"silent:ms": {"hold_s": 7.5}, "silent:nope": {"hold_s": 9}, "dialogue:mcu": {"max_words": True}})
     b = mio.budgets(bible)
-    assert b["silent:ms"]["hold_s"] == 7.5 and "silent:nope" not in b and b["dialogue:mcu"]["max_words"] == 19
+    assert b["silent:ms"]["hold_s"] == 7.5 and "silent:nope" not in b and b["dialogue:mcu"]["max_words"] == 14
     rows = mio.review_rows([_beat("B1", "Medium Shot"), _beat("B2", "Medium Shot")], bible)
     assert [r["class"] for r in rows] == [mio.MERGE_ROOM]
 
