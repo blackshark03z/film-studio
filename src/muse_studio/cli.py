@@ -2403,6 +2403,33 @@ def _assemble(args) -> int:
             }, indent=2, ensure_ascii=False))
             return 1
         qc_reports = _take_verdict.capped_reports(qc_reports, _take_verdict.kept_flagged(statuses))
+        tv_statuses = statuses
+    else:
+        tv_statuses = {}
+
+    from studio_face import temporal_objects as _temporal
+    if _temporal.enabled(bible):
+        # gap_g9_v1 (L88): an object that pops in / morphs inside the used window holds the master until a reviewer
+        # clears it in the take verdict of THIS clip, or the trim is re-pinned and re-checks NO_SIGNAL.
+        t_result = _temporal.check_project(pdir, clip_map, qc_reports)
+        verdicts: Dict[str, Any] = {sid: _take_verdict._read(_take_verdict.verdict_path(pdir, sid))
+                                    for sid, row in tv_statuses.items()
+                                    if row.get("status") in _take_verdict.OK_STATUSES}
+        cleared = set(_temporal.reviewed(t_result, verdicts))
+        held = [sid for sid in _temporal.blocking(t_result) if sid not in cleared]
+        if held:
+            print(json.dumps({
+                "success": False,
+                "error": "TEMPORAL_REVIEW_PENDING",
+                "report": str(pdir / _temporal.REPORT_FILE),
+                "shots": {sid: {k: t_result["shots"][sid].get(k) for k in ("status", "window", "trim_candidate", "sheet")}
+                          for sid in held},
+                "message": f"{len(held)} kept take(s) show an object popping in or changing inside the used window "
+                           f"({', '.join(held)}). Watch each window sheet; then re-pin a clean trim (`promote-take`), or "
+                           f"record a take verdict with reviewer evidence `START-END|{_temporal.REVIEW_CHECK}|<what you "
+                           "saw>|ok` covering each flagged span. Nothing was assembled.",
+            }, indent=2, ensure_ascii=False))
+            return 1
 
     shot_ids = [str(s["shot_id"]) for s in manifest.get("shots", [])]
     missing_shots = [sid for sid in shot_ids if sid not in clip_map]

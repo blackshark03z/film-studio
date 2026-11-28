@@ -438,6 +438,40 @@ def check_project(pdir: Path, clips: Mapping[str, Path], reports: Mapping[str, M
     return out
 
 
+REVIEW_CHECK = "temporal_objects"   # take-verdict reviewer evidence item that clears a held window
+
+
+def reviewed(result: Mapping[str, Any], verdicts: Mapping[str, Optional[Mapping[str, Any]]]) -> List[str]:
+    """Held shots a reviewer cleared: the shot's valid take-verdict record (``verdicts[sid]``, already checked against
+    THIS clip) has reviewer evidence ``check == "temporal_objects"`` covering every flagged event span (the whole used
+    window for an UNKNOWN). A ``fail`` item never clears."""
+    out: List[str] = []
+    for sid in blocking(result):
+        rec = verdicts.get(sid)
+        if not isinstance(rec, Mapping):
+            continue
+        items = [x for x in rec.get("evidence") or [] if isinstance(x, Mapping)
+                 and x.get("source") == "reviewer" and x.get("check") == REVIEW_CHECK]
+        if any(x.get("result") == "fail" for x in items):
+            continue
+        spans = []
+        for x in items:
+            lo, hi = x.get("start_s"), x.get("end_s")
+            if isinstance(lo, (int, float)) and isinstance(hi, (int, float)) and not isinstance(lo, bool):
+                spans.append((float(lo), float(hi)))
+        res = (result.get("shots") or {}).get(sid) or {}
+        need = [(float(e["t_start"]), float(e["t_end"])) for e in res.get("events") or []]
+        if not need:
+            w = res.get("window") or []
+            if len(w) != 2:
+                continue
+            need = [(float(w[0]), float(w[1]))]
+        if spans and all(any(lo - EVENT_MARGIN_S <= a and b <= hi + EVENT_MARGIN_S for lo, hi in spans)
+                         for a, b in need):
+            out.append(sid)
+    return out
+
+
 def blocking(result: Mapping[str, Any]) -> List[str]:
     """Shots whose used window still needs a reviewer before assembly (WARN, REVIEW_REQUIRED, UNKNOWN)."""
     return sorted(sid for sid, r in (result.get("shots") or {}).items() if r.get("status") in (WARN, REVIEW, UNKNOWN))
