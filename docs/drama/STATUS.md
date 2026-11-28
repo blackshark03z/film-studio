@@ -1,3 +1,31 @@
+# 2026-11-27 ~23:56Z (latest, s3-exec) — farmer25_s3: takes reviewed, assemble waits on 3 cut decisions
+- State: QC 66/69 PASS on rt -40; missing = S022__dp_travel1, S022b__dp_movement1 (director cut), S027 (face gate,
+  0 attempts). 67 stills stamped (keyframe_bindings). `scene_row_review_v1` on; scene verdicts PASS 6/8, pending
+  chunk_01 S2 and S5. Story-fact preview: 22 facts, 0 without a carrier. No master yet; nothing accepted by Owner.
+- Fixed without new sends (promote-take, signed): S002, S043, S045, S046, S003 arrival trims; S006 arrival and S012
+  take swaps; S014 listener salvaged by trim. Residual: soft partial head at S012 left edge.
+- Pending coordinator: (1) S011__dp_arrival1 cut (rec. yes); (2) S027 lead_face_required=false (rec.) or cut;
+  (3) S029 posture jump, cut (rec.) or keep.
+- Known defects for the Owner list: identity gate S009/S015/S022/S044/S052 (+S050, S028; sheet
+  films/farmer25_s3/master_review/identity_known_defects_sheet.jpg), S054 shows Moore, S039 patch emblem.
+- Defects logged: lessons.md L82-L91 (OPEN).
+- Next: record scene S2/S5 verdicts -> `cli assemble --allow-missing` -> mastercheck ->
+  `tools/story_fact_audit.py <P> --master <M> --fail-on-missing-high --out <F>` -> audio check -> stop at master.
+  Notes: side-session-notes .../farmer_s3_phase2.md.
+
+# 2026-11-28 ~07:20 local — GAP CLOSE: all 7 WPs coded, merge tree D:/film-work/_wt_coord_s2
+- Plan: docs/production/GAP_CLOSE_PLAN_20261128.md (Owner: close every gap before real production; s3 = bench bed).
+- Merge tree _wt_coord_s2 (detached, not on main yet) = 7e5bfa18 + agy otio-fix-r2 992a2988 + bench r1 95b4ffd7 +
+  bench r2-High fix d13b0ed7 (claude/bench-r2-highs: job-dir timings, ledger QC retry = rework, delivery gate) +
+  G4 c691e2e2/5587ec7d (codex/gap-g4; r1 2 High + 1 Medium fixed by coordinator) + G5 5f11b2c2 + G2 2c528416 +
+  G3 20dfa728 + G1 1180515f + G2 wiring 3d9c1303 (preprod_review rows, director strand keys). No conflicts.
+- Open: G5 Codex r1 = 1 High + 2 Medium (DONE saved before held-wave marking; PENDING follow-up wave reconciled by
+  shot id; custody-unwritable stop still exit 0) -> Opus subagent fixing in the G5 worktree. Codex queue
+  (run_queue1.sh): G6 impl running, then G4 r2, G2 r1, G1 r1, G3 r1; G5 r2 after its fix. Wide test run on s2 in
+  .tmp_t/s2_run1.log (load flakes 0xC0000142 -> rerun failing files alone).
+- Next: fix confirmed Highs (max 2 rounds), ff main to s2, push (PRIVATE check), Codex G7 leftovers, benchmark all
+  flags ON on a farmer sample, fix-back 1 round per WP, Owner go for real production.
+
 # 2026-11-27 ~16:15Z (latest) — SCOPE FREEZE: s3 ships first (Owner decision)
 - Why: since 2026-11-26 no s3 still/video exists; every review spawned new WPs, director rounds and Codex
   loops had no cap, 6 parallel sessions drained the usage window (s3 stopped once on the 5-h limit).
