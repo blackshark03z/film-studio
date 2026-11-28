@@ -26,17 +26,23 @@ _STRONG_CLAUSE_SPLIT_RE = re.compile(
     r"|,\s*(?=(?:only|just)\b))",
     re.IGNORECASE,
 )
-_SUBORDINATE_BOUNDARY = r"\b(?:while|when|as|before|after|until)\b"
+_FINITE_SOUND_VERB = (
+    r"\b(?:falls?|fell|falling|patters?|pattering|sounds?|sounding|blares?|blaring|"
+    r"crashes?|crashing|howls?|howling|whistles?|whistling|gusts?|gusting|rushes?|rushing|"
+    r"crackles?|crackling|ticks?|ticking|chirps?|chirping|sings?|singing|"
+    r"honks?|honking|rumbles?|rumbling|wails?|wailing|rings?|ringing|slams?|slamming|opens?|closes?)\b"
+)
+_SUBORDINATE_BOUNDARY = (
+    rf"(?:\b(?:while|when|as|before|after|until)\b"
+    rf"|\band\b(?=\s+(?:(?:a|an|the|steady|distant|heavy|soft|loud|faint|low|gentle|quiet)\s+)*"
+    rf"[\w-]+(?:\s+(?:is|are|was|were))?\s+{_FINITE_SOUND_VERB}))"
+)
 _NEGATOR_HEAD = (
     r"\b(?:no|not|never|neither|without|none\s+of|lack\s+of|absence\s+of|"
     r"free\s+(?:of|from)|devoid\s+of|"
     r"(?:is|are|was|were|do|does|did|has|have|had)n['\u2019]t)\b"
 )
 _NEGATOR_CHECK_RE = re.compile(_NEGATOR_HEAD, re.IGNORECASE)
-_FINITE_SOUND_VERB = (
-    r"\b(?:falls?|fell|patters?|sounds?|blares?|crashes?|howls?|whistles?|gusts?|rushes?|"
-    r"crackles?|ticks?|chirps?|sings?|honks?|rumbles?|wails?|rings?|slams?|opens?|closes?)\b"
-)
 _SHORT_LIST_ITEM = rf"(?!\s*and\b)(?!\s*[\w-]*\s*{_FINITE_SOUND_VERB})\s*[\w-]+(?:\s+[\w-]+){{0,2}}"
 _NEGATED_COMMA_LIST_RE = re.compile(
     rf"(?:{_NEGATOR_HEAD}(?:(?![.;!?,]|{_SUBORDINATE_BOUNDARY}).)+?"
@@ -56,7 +62,9 @@ _SOUND_SUBJECT = (
 )
 _STOPPED_SOUND_RE = re.compile(
     rf"\b(?:the\s+)?{_SOUND_SUBJECT}\s+(?:has\s+|have\s+|had\s+)?"
-    r"(?:stopped|ceased|faded(?:\s+out|\s+away)?|died\s+down|ended)\b"
+    r"(?:stopped|ceased|faded(?:\s+out|\s+away)?|died\s+down|ended)"
+    r"(?=\s*(?:$|[.;!?,]|\b(?:and|or|but|yet|while|when|before|after|as|until|"
+    r"outside|inside|overhead|nearby|completely|abruptly|suddenly|finally)\b))"
     r"|\b[\w-]+-free\b",
     re.IGNORECASE,
 )

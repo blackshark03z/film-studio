@@ -591,4 +591,16 @@ def test_codex_r2_medium_3_spoken_dialogue_mentioning_phone_does_not_trigger_on_
     assert sdh_subtitles.resolve_speaker_label(man["shots"][0], char_map=char_map) == "[ANNA]"
 
 
+def test_codex_r3_medium_1_and_conjunction_before_positive_finite_clause_keeps_rain():
+    amb = "No human voices are heard and rain patters on the roof."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[rain]"
+    assert sdh_subtitles.extract_story_ambience_label("Free of sirens and heavy traffic.") == ""
+
+
+def test_codex_r3_medium_2_transitive_siren_stopped_person_keeps_siren_cue():
+    amb = "The siren stopped Anna in her tracks."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[siren wailing]"
+
+
+
 
