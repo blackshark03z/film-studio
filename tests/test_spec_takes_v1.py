@@ -108,6 +108,7 @@ def test_pull_puts_spares_of_the_wave_still_in_flight_on_the_freed_account(tmp_p
     assert (code, out["code"]) == (0, "DONE"), out
     waves = _vwaves(w)
     first, second = waves[0]["ids"], waves[1]["ids"]
+    assert all(len(x["ids"]) <= 6 and len(set(x["ids"])) == len(x["ids"]) for x in waves)   # batch cap, 1 take/shot
     spares = [x for x in waves if _take(x) == "2"]
     assert len(spares) == 1 and sorted(spares[0]["ids"]) == sorted(second)   # wave 1 settled: its spares dropped
     st = w.state()
