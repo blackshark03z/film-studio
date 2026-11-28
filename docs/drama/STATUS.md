@@ -1,8 +1,8 @@
 # 2026-11-28 ~15:40 local (latest, s3-exec) - farmer25_s3: master assembled, waiting for Owner review
-- Master: projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4 (250.6 s, 1080p, sha256 38fc9d82...), 64/69 shots;
+- Master v2: projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4 (253.2 s, 1080p, sha256 69fa5dd0...), 65/69 shots;
   missing (MISSING_COVERAGE, signed pins): S011__dp_arrival1 (extra people), S022__dp_travel1 + S022b__dp_movement1
-  (director cuts), S029 (posture jump vs S028/S030), S027 (take S027_t1 rejected ONLY by the face gate: Andre OTS
-  back-of-head false hits; Bryce, dialogue, lip, drift PASS; pending coordinator: cut or promote --allow-qc-reject).
+  (director cuts), S029 (posture jump vs S028/S030). S027 is in the master as QC_OVERRIDE (face_identity false
+  positive on Andre OTS back-of-head; Bryce, dialogue, lip, drift PASS) - FIRST on the Owner list (L94).
 - Technical: scene reviews 8/8 PASS, take reviews PASS, story_fact_audit 0/22 without carrier, loudness -16.7 LUFS /
   -2.2 dBTP (assemble target -16/-1.5), limiter reduction 12.3 dB, EXPOSURE_LOW warnings on S046/S048/S052/S054.
   SRT sidecar: B051/B053 narration lead-ins stripped (words of the spoken lines unchanged); S053 WER 57% = field defect.
