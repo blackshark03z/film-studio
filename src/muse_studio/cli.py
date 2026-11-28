@@ -568,6 +568,12 @@ def _cmd_preprod_review(project_dir: Path, args) -> int:
     except ImportError:  # pragma: no cover
         from core import preprod_review as rv
         from core import preprod as pp
+    missing = [n for n in ("beats.json", "story_bible.json", "shots_manifest.json") if not (project_dir / n).is_file()]
+    if missing:   # e.g. after a rejected `preprod finish`: say so instead of a FileNotFoundError traceback
+        print(json.dumps({"success": False, "error": "REVIEW_INPUT_MISSING", "missing": missing,
+                          "message": f"preprod review needs {', '.join(missing)} in {project_dir}; "
+                                     "run `preprod finish` until it passes first"}, indent=2, ensure_ascii=False))
+        return 1
     fa = {}
     rep_path = project_dir / "preprod_report.json"
     if rep_path.is_file():
