@@ -328,7 +328,7 @@ def test_r1_high2_pre_g4_records_are_held_when_g4_is_on(tmp_path):
                        "take_drift": {"version": td.ANALYSIS_VERSION, "status": "PASS", "window": [0., 3.]}}}
     assert tr.hold_reason(rec) == ""                       # flag OFF: unchanged
     assert "gap_g4_v1" in tr.hold_reason(rec, g4=True)     # pre-G4 face record
-    g4_face = {**old_face, "gap_g4_v1": True}
+    g4_face = {**old_face, "gap_g4_v1": True, "gap_g4_version": fi.G4_JUDGE_VERSION}
     rec2 = {"metrics": {**rec["metrics"], "face_identity": g4_face}}
     assert "absolute size" in tr.hold_reason(rec2, g4=True)  # pre-G4 drift version
     rec3 = {"metrics": {**rec2["metrics"], "take_drift": {**rec["metrics"]["take_drift"], "version": td.G4_VERSION}}}
@@ -337,3 +337,51 @@ def test_r1_high2_pre_g4_records_are_held_when_g4_is_on(tmp_path):
     assert tr.check(tmp_path, manifest, clips, reports) == {}
     (tmp_path / "story_bible.json").write_text(json.dumps({"world_rules": {"gap_g4_v1": True}}), encoding="utf-8")
     assert tr.check(tmp_path, manifest, clips, reports)["S1"]["status"] == "PENDING"
+
+
+# --- Codex review r2 fixes ---
+
+def test_r2_high1_records_judged_by_older_g4_logic_are_re_audited(tmp_path):
+    from muse_studio import cli
+    chars = [{"id": "lead", "anchor_image": "lead.png"}]
+    (tmp_path / "lead.png").write_bytes(b"lead")
+    shot = {"shot_id": "S1", "characters_present": ["lead"]}
+    off = fi.build_context(shot, chars, tmp_path, lead="lead")
+    on = fi.build_context(shot, chars, tmp_path, lead="lead", gap_g4_v1=True)
+    assert off["gate"] == fi.GATE_VERSION and "gap_g4_v1" not in off            # flag OFF: unchanged
+    pre_fix = {**on, "gate": fi.GATE_VERSION + "+gap_g4_v1"}                   # the 5587ec7d G4 block
+    key = lambda ctx: cli._qc_cache_key("c" * 64, {**shot, "face_gate": ctx}, "fp", 1.)
+    assert key(on) != key(pre_fix)          # the QC cache no longer reuses a record judged by the old G4 logic
+    # the frontal .30 / profile .90 case: the current G4 result is stamped; an unstamped G4 PASS is held for re-audit
+    kw = track([.3, .35, .3, .35, .35, .35], profile_cos=.9)
+    kw["profiles"]["lead"][0] = [0., 0., .9]
+    kw["profiles"]["lead"][2] = [1., 0., .9]
+    r = fi.judge_take(**kw)
+    assert r["status"] == fi.REJECT and r["gap_g4_version"] == fi.G4_JUDGE_VERSION
+    assert fi.rejudge(r, needed_s=3.)["gap_g4_version"] == fi.G4_JUDGE_VERSION
+    assert "gap_g4_version" not in fi.judge_take(**{**kw, "gap_g4_v1": False})
+    stale = {"status": "PASS", "gap_g4_v1": True, "characters": {"lead": {"status": "PASS"}}}
+    rec = {"metrics": {"face_identity": stale, "trim_window": {"trim_in_s": 0., "trim_out_s": 3.},
+                       "take_drift": {"version": td.G4_VERSION, "status": "PASS", "window": [0., 3.]}}}
+    assert "run qc-audit again" in tr.hold_reason(rec, g4=True)
+    assert tr.hold_reason(rec) == ""                                           # flag OFF: unchanged
+
+
+def test_r2_high2_review_recorded_before_g4_goes_stale(tmp_path):
+    clip = tmp_path / "take.mp4"
+    clip.write_bytes(b"fixture")
+    rec = {"metrics": {"trim_window": {"trim_in_s": 0., "trim_out_s": 3.}}}     # no take-drift record: held either way
+    manifest, clips, reports = {"shots": [{"shot_id": "S1"}]}, {"S1": clip}, {"S1": rec}
+    tr.record(tmp_path, manifest, clips, reports, "S1", "PASS", "take.mp4 0-3s same face", "agent:test")
+    st = tr.check(tmp_path, manifest, clips, reports)
+    assert st["S1"]["status"] == "PASS" and tr.blocking(st) == []
+    assert "gap_g4_review" not in (tmp_path / tr.VERDICT_FILE).read_text(encoding="utf-8")   # flag OFF: no new key
+    (tmp_path / "story_bible.json").write_text(json.dumps({"world_rules": {"gap_g4_v1": True}}), encoding="utf-8")
+    st = tr.check(tmp_path, manifest, clips, reports)
+    assert st["S1"]["status"] == "STALE" and tr.blocking(st) == ["S1"]
+    data = tr.build(tmp_path, manifest, clips, reports)
+    assert data["shots"]["S1"]["verdict"] == "" and data["shots"]["S1"]["stale_verdict"]["verdict"] == "PASS"
+    assert tr.check(tmp_path, manifest, clips, reports)["S1"]["status"] == "STALE"
+    row = tr.record(tmp_path, manifest, clips, reports, "S1", "PASS", "take.mp4 0-3s same face", "agent:test")
+    assert row["gap_g4_review"] == fi.G4_JUDGE_VERSION
+    assert tr.check(tmp_path, manifest, clips, reports)["S1"]["status"] == "PASS"
