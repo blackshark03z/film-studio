@@ -58,6 +58,7 @@ try:
     from . import set_facts_guard as _sfguard
     from . import a1_fields as _a1
     from . import gap_g1 as _g1
+    from . import muse_io_budget as _mio
 except ImportError:  # pragma: no cover - legacy flat import path
     from core import preprod as P
     from core import preprod_review as R
@@ -68,6 +69,7 @@ except ImportError:  # pragma: no cover - legacy flat import path
     from core import set_facts_guard as _sfguard
     from core import a1_fields as _a1
     from core import gap_g1 as _g1
+    from core import muse_io_budget as _mio
 
 FLAG = "model_first_preprod_v1"
 # Directing flags `finish` writes into world_rules when FLAG is on (the set farmer25_s3 ran with, minus the provider
@@ -1064,6 +1066,8 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
         lines += ["", *_a1.task_lines(bible, beats)]
     if _g1.enabled(bible):
         lines += ["", *_g1.task_lines(bible)]
+    if _mio.enabled(bible):
+        lines += ["", *_mio.task_lines(bible)]
     if rejected:
         lines += ["", "## Your previous answer was REJECTED - fix these and answer again", ""]
         lines += [f"- {r}" for r in rejected]
