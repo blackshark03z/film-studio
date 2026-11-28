@@ -149,6 +149,9 @@ def shot_screen_side(shot: Dict[str, Any]) -> Optional[str]:
 class FilmQCEngine:
     """Bộ máy kiểm định chất lượng điện ảnh toàn diện (Preflight & Postflight 5-Gate)."""
 
+    # Included in the opt-in QC shot/cache key; the legacy engine identity stays byte-identical when OFF.
+    GAP_G7_VERSION = "gap-g7/1"
+
     _whisper_model = None
     _whisper_device: Optional[str] = None
     _whisper_lock = threading.Lock()
@@ -1599,7 +1602,7 @@ class FilmQCEngine:
     @classmethod
     def meaning_guard(cls, expected: str, transcript: str,
                       required_names: Optional[List[str]] = None,
-                      *, _allow_repeat: bool = True) -> Dict[str, Any]:
+                      *, _allow_repeat: bool = True, world_rules: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Required-token check run before fuzzy matching: negation polarity, numbers and names of ``expected``
         must survive in ``transcript``. ``passed`` False with ``reasons`` (NEGATION_MISMATCH, NUMBER_MISMATCH,
         NAME_MISSING) means the line changed meaning, whatever its WER. "7" and "seven" are the same number."""
@@ -1609,18 +1612,52 @@ class FilmQCEngine:
                 chunk_reasons = list(dict.fromkeys(
                     r
                     for ch in chunks
-                    for r in cls.meaning_guard(expected, ch, required_names=required_names, _allow_repeat=False)["reasons"]
+                    for r in cls.meaning_guard(expected, ch, required_names=required_names, _allow_repeat=False,
+                                               world_rules=world_rules)["reasons"]
                 ))
                 return {"passed": not chunk_reasons, "reasons": chunk_reasons}
         reasons: List[str] = []
         reps = {1}
-        ref_neg, hyp_neg = cls._negation_tokens(expected), cls._negation_tokens(transcript)
+        neg_expected, neg_transcript = expected, transcript
+        if (world_rules or {}).get("gap_g7_v1") is True:
+            # A contraction is expanded only where the other side says the expanded form ("family's" vs "family
+            # is"); a possessive the other side drops ("John's" vs "John") keeps its mismatch.
+            expansions = {"s": ("is", "has"), "re": ("are",), "m": ("am",), "ve": ("have",),
+                          "ll": ("will", "shall"), "d": ("would", "had")}
+
+            tok_re = re.compile(r"\w+(?:'\w+)?|[.!?;]")
+
+            def norm(tok: str) -> str:
+                return "|" if tok in ".!?;" else tok      # sentence boundary: an expansion never crosses it
+
+            def expand(text: str, other: str) -> str:
+                # Positional: the expanded form must appear in ``other`` with the SAME neighbours (word before, word
+                # after, sentence boundaries included), so "John is" in another sentence cannot launder "John's".
+                low = text.lower().replace("’", "'")
+                hay = " " + " ".join(norm(t) for t in tok_re.findall(other.lower().replace("’", "'"))) + " "
+                found = list(tok_re.finditer(low))
+                out, last = [], 0
+                for i, m in enumerate(found):
+                    c = re.fullmatch(r"(\w+)'(s|re|m|ve|ll|d)", m[0])
+                    if not c:
+                        continue
+                    prev = [norm(found[i - 1][0])] if i > 0 else []
+                    nxt = [norm(found[i + 1][0])] if i + 1 < len(found) else []
+                    for full in expansions[c[2]]:
+                        if " " + " ".join(prev + [c[1], full] + nxt) + " " in hay:
+                            out.append(low[last:m.start()] + c[1] + " " + full)
+                            last = m.end()
+                            break
+                return "".join(out) + low[last:]
+
+            neg_expected, neg_transcript = expand(expected, transcript), expand(transcript, expected)
+        ref_neg, hyp_neg = cls._negation_tokens(neg_expected), cls._negation_tokens(neg_transcript)
         r_n, h_n = len(ref_neg), len(hyp_neg)
         if not any(h_n == r_n * k for k in reps):     # "not" -> "not not" in a line said once flips the meaning
             reasons.append(f"NEGATION_MISMATCH: expected {r_n} negation(s) {ref_neg}, heard {h_n} {hyp_neg}")
         elif r_n > 0:
-            ref_t = cls._negation_targets(expected)
-            hyp_t = cls._negation_targets(transcript)
+            ref_t = cls._negation_targets(neg_expected)
+            hyp_t = cls._negation_targets(neg_transcript)
             target_ok = any(
                 len(hyp_t) == len(ref_t) * k
                 and all(
@@ -1664,7 +1701,8 @@ class FilmQCEngine:
         return {"passed": not reasons, "reasons": reasons}
 
     @classmethod
-    def short_line_compare(cls, expected: str, transcript: str) -> Optional[Dict[str, Any]]:
+    def short_line_compare(cls, expected: str, transcript: str, *,
+                           world_rules: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """Character-level check for expected lines of <=3 words; None for longer lines (those keep the WER).
         ``passed`` also needs the meaning guard (negation / number / name)."""
         exp = cls._short_tokens(expected)
@@ -1697,7 +1735,7 @@ class FilmQCEngine:
                 f"REPEATED_LINE: expected short line {expected.strip()!r} heard {hits} times in {transcript.strip()!r}; "
                 f"use a tight timing window (e.g. [1-2 s]) or a shorter shot."
             )
-        guard = cls.meaning_guard(expected, transcript)
+        guard = cls.meaning_guard(expected, transcript, world_rules=world_rules)
         return {
             "similarity": round(sim, 3),
             "passed": sim >= cls.SHORT_LINE_MIN_SIMILARITY and guard["passed"],
@@ -1712,7 +1750,8 @@ class FilmQCEngine:
         cls,
         clip_path: Path,
         expected_dialogue: str,
-        max_wer: float = 0.15
+        max_wer: float = 0.15,
+        *, world_rules: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Dùng Faster-Whisper ASR đo WER <= 15%, chặn lỗi đọc nhầm chỉ dẫn sân khấu & trích word timestamps."""
         model = cls.get_whisper_model()
@@ -1804,14 +1843,14 @@ class FilmQCEngine:
                             break
 
             # Lines of <=3 words: character similarity instead of WER (long lines keep the WER above untouched).
-            short = cls.short_line_compare(expected_dialogue, full_transcript)
+            short = cls.short_line_compare(expected_dialogue, full_transcript, world_rules=world_rules)
             word_wer_kept = wer
             if short is not None:
                 wer = round(1.0 - short["similarity"], 3)
                 line_ok = short["passed"]
                 guard = short["meaning_guard"]
             else:
-                guard = cls.meaning_guard(expected_dialogue, full_transcript)
+                guard = cls.meaning_guard(expected_dialogue, full_transcript, world_rules=world_rules)
                 line_ok = wer <= max_wer and guard["passed"]
 
             # Kiểm tra lỗi AI đọc thành tiếng chỉ dẫn sân khấu ("brief pause", "short pause", ...)
@@ -1933,6 +1972,30 @@ class FilmQCEngine:
             "confident_share": round(len(confident) / len(words), 3) if words else 0.0,
             "device": cls.whisper_device(),
         }
+
+    @staticmethod
+    def _speech_free_trim_candidate(words: List[Dict[str, Any]], duration: float,
+                                    planned: Any) -> Optional[Dict[str, Any]]:
+        """Earliest full planned window outside every ASR word; evidence only, never a replacement QC verdict."""
+        if (not words or not isinstance(planned, (int, float)) or isinstance(planned, bool)
+                or not math.isfinite(planned) or planned <= 0 or planned > duration):
+            return None
+        spans = []
+        for word in words:
+            if not isinstance(word, dict):
+                return None
+            lo, hi = word.get("start"), word.get("end")
+            if (any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) for v in (lo, hi))
+                    or not 0 <= lo < hi <= duration):
+                return None
+            spans.append((lo, hi))
+        cursor = 0.0
+        for lo, hi in sorted(spans) + [(duration, duration)]:
+            if lo - cursor >= planned - 1e-6:   # float subtraction: 4.1 - 0.6 < 3.5
+                return {"trim_in_s": cursor, "trim_out_s": cursor + planned, "trimmed_duration_s": planned,
+                        "requires_review": True, "source": "asr_word_timestamps"}
+            cursor = max(cursor, hi)
+        return None
 
     # ----------------- 3D. HARD CUTS & REPEATED COPIES (window-aware) -----------------
     HARD_CUT_MIN_BHATT = 0.25        # HSV-histogram Bhattacharyya distance of two consecutive frames: 16 contact-sheet-confirmed cuts on the bench 0.26-0.63, worst non-cut 0.237
@@ -2178,6 +2241,8 @@ class FilmQCEngine:
         defects: List[str] = []
         warnings: List[str] = []
         metrics: Dict[str, Any] = {}
+        world_rules = shot_spec.get("world_rules")
+        g7 = isinstance(world_rules, dict) and world_rules.get("gap_g7_v1") is True
 
         # Gate 1A: FFprobe specs
         probe_info, probe_err = cls.probe_clip(clip_path)
@@ -2299,7 +2364,8 @@ class FilmQCEngine:
         speech_end_s = None
         repeat_cap_out_s: Optional[float] = None
         if has_dialogue:
-            asr_res = cls.verify_native_dialogue(clip_path, expected_dialogue)
+            asr_res = (cls.verify_native_dialogue(clip_path, expected_dialogue, world_rules=world_rules) if g7
+                       else cls.verify_native_dialogue(clip_path, expected_dialogue))
             metrics["dialogue_qc"] = asr_res
             speech_start_s = asr_res.get("speech_start_s")
             speech_end_s = asr_res.get("speech_end_s")
@@ -2413,6 +2479,11 @@ class FilmQCEngine:
                 defects.append(
                     f"DEFECT_STRAY_SPEECH: Shot không có thoại nhưng nghe thấy {n_lex} từ rõ ({heard[:80]!r})."
                 )
+                if g7 and str(shot_spec.get("audio_mode") or "").upper() in ("SILENT", "SILENT_ACTION"):
+                    planned = shot_spec.get("target_trim_duration_s", shot_spec.get("duration_s"))
+                    candidate = cls._speech_free_trim_candidate(stray.get("words") or [], duration, planned)
+                    if candidate is not None:
+                        metrics["stray_speech_trim_candidate"] = candidate
             elif int(stray.get("confident_words") or 0) > 0:
                 warnings.append(f"STRAY_SPEECH_WARNING: Shot không có thoại có âm giống tiếng nói ({heard[:80]!r}).")
             elif stray.get("error"):

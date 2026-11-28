@@ -378,6 +378,42 @@ def _unsure_segments(project_dir: Path) -> List[str]:
     return list(man.get("overlap_splits") or [])
 
 
+_G7_QUOTE = re.compile(
+    r'"[^"\n]+"|“[^”\n]+”'
+    # Single quotes close only after punctuation or before the end / punctuation, so a plural possessive
+    # ("the dogs' owner") is not read as a closing quote.
+    r"|(?<!\w)'(?:[^'\n]|'(?=\w))+?(?:(?<=[.!?,…])'|'(?=\s*$|[,.;:!?]))"
+    r"|‘[^\n]+?(?:(?<=[.!?,…])’|’(?=\s*$|[,.;:!?]))")
+_G7_SPEECH_VERB = re.compile(
+    r"\b(said|says|asked|replied|whispered|muttered|shouted|exclaimed|murmured|exhaled)\b", re.I)
+_G7_SPEAKER_SELF = {"i", "you", "we"}   # "I said "stay" for a reason." is the character speaking, not narration
+
+
+def _dialogue_narration_leak(text: str) -> bool:
+    """Quoted speech with an outside attribution/action, rather than a quoted word inside spoken dialogue."""
+    quotes = list(_G7_QUOTE.finditer(text))
+    if not quotes:
+        return False
+    outside = text
+    for match in reversed(quotes):
+        outside = outside[:match.start()] + " " + outside[match.end():]
+    if not re.search(r"\w", outside):
+        return False
+    for verb in _G7_SPEECH_VERB.finditer(outside):
+        before = re.findall(r"[\w']+", outside[:verb.start()])
+        if not before or before[-1].lower() not in _G7_SPEAKER_SELF:
+            return True
+    for m in quotes:
+        prefix = text[:m.start()].rstrip()
+        # Narration before the quote ends in a clause mark: 'Then, quietly, "..."', 'He smiled. "Stay here"'.
+        if re.search(r"\w", prefix) and re.search(r"[,:;.!?…]$", prefix):
+            return True
+        # A closed sentence in quotes followed by a new capitalised sentence: '"Go." He turns away.'
+        if re.search(r"[.!?…]\s*$", m.group()[1:-1]) and re.match(r"\s*[A-Z]", text[m.end():]):
+            return True
+    return False
+
+
 def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Optional[Dict[str, Any]] = None,
                 unsure_segments: Sequence[str] = ()) -> List[Dict[str, Any]]:
     """Deterministic review of the compiled package. HARD = blocks keyframes; WARN = reported."""
@@ -390,6 +426,11 @@ def code_checks(beats: List[Dict[str, Any]], bible: Dict[str, Any], manifest: Op
     prev: Optional[Dict[str, Any]] = None
     for b in beats:
         bid = b.get("beat_id")
+        if ((bible.get("world_rules") or {}).get("gap_g7_v1") is True
+                and isinstance(b.get("dialogue"), str) and _dialogue_narration_leak(b["dialogue"])):
+            out.append(_finding("DIALOGUE_NARRATION_LEAK", "HARD", bid,
+                                "dialogue contains quoted speech plus narration outside the quotes; move the "
+                                "narration to action_summary/narration and keep only spoken words in dialogue"))
         present = list(b.get("characters_present") or [])
         spk = b.get("speaker")
         spk_id = by_name.get(spk) if spk else None
@@ -1367,7 +1408,8 @@ def _checks_version(bible: Dict[str, Any]) -> str:
         from core import blocking as _blk
     changed = (s1_enabled(bible) or _addr.enabled(bible) or _blk.edge_enabled(bible) or _stale.enabled(bible)
                or _sfguard.enabled(bible) or _a1.enabled(bible) or _g1.enabled(bible))
-    return CHECKS_VERSION_S1 if changed else CHECKS_VERSION
+    version = CHECKS_VERSION_S1 if changed else CHECKS_VERSION
+    return version + "+gap-g7/1" if (bible.get("world_rules") or {}).get("gap_g7_v1") is True else version
 
 
 def _stale_rows(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
