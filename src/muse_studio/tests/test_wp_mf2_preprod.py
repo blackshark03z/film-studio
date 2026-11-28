@@ -119,7 +119,7 @@ def test_unreadable_segment_source_blocks_without_crashing(tmp_path, monkeypatch
     P, _, _ = _finished(tmp_path)
     bible = _load(P, "story_bible.json")
     bible["world_rules"][pp.MF2_KEY] = True
-    monkeypatch.setattr(pp, "segment_srt", lambda src: (_ for _ in ()).throw(OSError("cannot read source")))
+    monkeypatch.setattr(pp, "segment_srt", lambda src, **_: (_ for _ in ()).throw(OSError("cannot read source")))
     rows = rv._segment_rows(P, bible, _load(P, "beats.json"))
     assert len(rows) == 1 and rows[0]["class"] == "SEGMENT_SOURCE_UNREADABLE"
     assert rows[0]["severity"] == "HARD" and pd.severity_of(rows[0]) == "S1"
@@ -145,6 +145,106 @@ def test_auto_stops_on_a_speaker_merge_instead_of_spending_director_rounds(tmp_p
     assert "stale segmentation" in info["summary"] and "re-run `preprod prepare`" in info["summary"]
     rep = _load(P, "preprod/director/MODEL_FIRST_REPORT.json")
     assert rep["rounds"] == 0 and any(f["class"] == rv.SEGMENT_SPEAKER_MERGE for f in rep["open"])
+
+
+# farmer25_s3 input/farmer_ch05_06.srt cues 8-11: one narrator's rolling captions, every cue on screen with the last
+ROLLING_NARRATOR_SRT = """8
+00:00:20,840 --> 00:00:25,520
+Three generations, 80 acres,
+
+9
+00:00:23,640 --> 00:00:28,120
+Andre's father had worked that land
+
+10
+00:00:25,520 --> 00:00:29,560
+until his hands bled. His grandfather
+
+11
+00:00:28,120 --> 00:00:31,960
+before that.
+"""
+STALE_NARRATOR = {"id": "L0001", "kind": "text", "start_s": 20.84, "end_s": 27.0, "turn_start": True, "cues": [8, 9, 10],
+                  "text": "Three generations, 80 acres, Andre's father had worked that land until his hands bled."}
+# cues 34-35 / 40-41 (same track): a quote the narrator opened and the next cue closes, a quote after a speech verb
+QUOTE_SRT = """34
+00:01:16,000 --> 00:01:20,000
+"Your uncle's that scared farmer on
+
+35
+00:01:18,000 --> 00:01:22,000
+TikTok," the kid said.
+
+40
+00:01:30,000 --> 00:01:33,000
+He looked up and asked,
+
+41
+00:01:31,000 --> 00:01:35,000
+"Uncle Andre, are we nothing?"
+"""
+
+
+def test_single_narrator_rolling_caption_is_one_speaker_under_mf2(tmp_path):
+    src = tmp_path / "s.srt"
+    src.write_text(ROLLING_NARRATOR_SRT, encoding="utf-8")
+    off, _ = pp.segment_srt(src)                                        # flag off: D7 split unchanged
+    assert [s["text"] for s in off if s.get("overlap_split")] == [
+        "Andre's father had worked that land until his hands bled."]
+    on, _ = pp.segment_srt(src, mf2=True)
+    assert not any(s.get("overlap_split") for s in on)
+    assert [s["text"] for s in on] == [STALE_NARRATOR["text"], "His grandfather before that."]
+    assert pp.speaker_turn_merges([STALE_NARRATOR], on) == []
+    src.write_text(QUOTE_SRT, encoding="utf-8")
+    on, _ = pp.segment_srt(src, mf2=True)
+    assert not any(s.get("overlap_split") for s in on)
+    assert [s["text"] for s in on] == ["\"Your uncle's that scared farmer on TikTok,\" the kid said.",
+                                       "He looked up and asked, \"Uncle Andre, are we nothing?\""]
+
+
+@pytest.mark.parametrize("first,second", [
+    ("Well, well, look who finally", "I'll take it. Three words."),     # s3 L0043: cut off, no clause comma
+    ("Well, well, look who fin-", "I'll take it."),                     # an interruption dash
+    ('"Well, well, look who finally', '"Get out," he said.'),            # the next cue opens its own quote
+    ('"Well, well, look who finally"', "Nobody asked you."),             # the quote closed in the previous cue
+    ("The clerk handed the envelope to", "Mr. Holden, wait."),
+])
+def test_mf2_punctuation_rule_still_splits_an_unproven_second_voice(tmp_path, first, second):
+    cues = [("00:00:05,000 --> 00:00:09,000", first), ("00:00:07,000 --> 00:00:11,000", second)]
+    src = tmp_path / "s.srt"
+    src.write_text("\n".join(f"{i}\n{t}\n{x}\n" for i, (t, x) in enumerate(cues, 1)), encoding="utf-8")
+    segs, _ = pp.segment_srt(src, mf2=True)
+    split = [s for s in segs if s.get("overlap_split")]
+    assert len(split) == 1 and second.startswith(split[0]["text"]) and split[0]["turn_start"]
+
+
+def _stale_project(tmp_path, srt, stale):
+    tmp_path.mkdir()
+    P, _, man = _finished(tmp_path)
+    Path(man["source_path"]).write_text(srt, encoding="utf-8")
+    for name in ("segments.json", "segments_full.json"):
+        pp._write_json(P / "preprod" / name, [stale])
+    return P, [{"beat_id": "B001", "segment_ids": [stale["id"]]}]
+
+
+def test_review_passes_a_narrator_rolling_caption_and_still_blocks_a_real_two_speaker_merge(tmp_path):
+    P, beats = _stale_project(tmp_path / "narr", ROLLING_NARRATOR_SRT, STALE_NARRATOR)
+    assert rv._segment_rows(P, _mf2(), beats) == []
+    P, beats = _stale_project(tmp_path / "duo", L0043_SRT, STALE_L0043)
+    rows = rv._segment_rows(P, _mf2(), beats)
+    assert [(r["class"], r["severity"], r["beat_id"]) for r in rows] == [(rv.SEGMENT_SPEAKER_MERGE, "HARD", "B001")]
+    assert rv._segment_rows(P, _mf2(False), beats) == []
+
+
+def test_prepare_uses_the_mf2_segmenter_only_when_the_project_has_the_flag(tmp_path):
+    src = tmp_path / "s.srt"
+    src.write_text(ROLLING_NARRATOR_SRT, encoding="utf-8")
+    off = pp.prepare(tmp_path / "off", src)
+    assert len(off["overlap_splits"]) == 1                              # flag off: unchanged D7 output
+    on_dir = tmp_path / "on"
+    on_dir.mkdir()
+    (on_dir / "story_bible.json").write_text(json.dumps({"world_rules": {pp.MF2_KEY: True}}), encoding="utf-8")
+    assert pp.prepare(on_dir, src)["overlap_splits"] == []
 
 
 # ------------------------------------------------------------------------------------------------ item 2

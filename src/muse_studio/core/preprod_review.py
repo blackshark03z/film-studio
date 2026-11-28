@@ -1470,7 +1470,7 @@ def _segment_rows(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str
         project_segments = [s for s in project_segments if s["id"] in selected_ids]
         if src.suffix.lower() != ".srt":
             return []
-        fresh, _ = P.segment_srt(src)
+        fresh, _ = P.segment_srt(src, mf2=True)  # flag-gated above: same segmenter as an MF2 prepare
         if not fresh:
             raise ValueError("source has no usable segments")
     except (OSError, ValueError):
