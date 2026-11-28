@@ -169,12 +169,32 @@ def _uses_capitals(texts: List[str]) -> bool:
     return any(w[:1].isupper() and not re.match(r"I(?![A-Za-z])", w) for w in words)
 
 
-def _overlap_starts_new_speaker(prev_text: str, next_text: str, overlap_s: float, cased: bool = True) -> bool:
+def _open_quote(text: str) -> bool:
+    """True when `text` leaves a double quote open (odd count of straight quotes, or more “ than ”)."""
+    return text.count('"') % 2 == 1 or text.count("“") > text.count("”")
+
+
+def _punct_continues(prev_text: str, next_text: str) -> bool:
+    """MF2: the caption punctuation proves one speaker goes on (a single narrator's rolling captions, farmer25_s3
+    cues 9/19/35/41/126/133). A cue that ends on a clause comma / semicolon was cut mid-sentence by the captioner, not by
+    a second voice (an interrupted line ends bare or on a dash); a quote the previous cue opened and the next cue closes
+    is one utterance. A bare cut-off ("look who finally" + "I'll take it.") and a dash are still split."""
+    last = prev_text.rstrip()
+    if last.endswith((",", ";")):
+        return True
+    first = next_text.lstrip()
+    return _open_quote(prev_text) and bool(first) and first[0] not in _OPENERS + "”" and (
+        '"' in first or "”" in first)
+
+
+def _overlap_starts_new_speaker(prev_text: str, next_text: str, overlap_s: float, cased: bool = True,
+                                punct: bool = False) -> bool:
     """True when a cue on screen with an unfinished previous cue cannot be shown to continue it (D7, fail safe).
 
     A merged second voice puts a line on the wrong speaker with no warning; a wrong split costs the lead one look. So
-    only positive evidence merges the two: a lower-case start in a track that uses capitals. Everything else (a name, a
-    quote, a number, a word no list knows) is split and flagged for review.
+    only positive evidence merges the two: a lower-case start in a track that uses capitals, and with `punct`
+    (world_rules.mf_pipeline_v2) a clause comma / an open quote the next cue closes (`_punct_continues`). Everything
+    else (a name, a quote, a number, a word no list knows) is split and flagged for review.
     """
     if overlap_s < OVERLAP_SPLIT_MIN_S:
         return False
@@ -184,15 +204,18 @@ def _overlap_starts_new_speaker(prev_text: str, next_text: str, overlap_s: float
         return False
     if _is_sentence_end(prev_words[-1]):  # already two segments
         return False
+    if punct and _punct_continues(prev_text, next_text):
+        return False
     return not (cased and tokens[0].lstrip(_OPENERS)[:1].islower())
 
 
-def segment_srt(srt_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
+def segment_srt(srt_path: Path, mf2: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Split an SRT into sentence segments; `>>` starts a new speaker turn, `[tag]` becomes a sound segment.
 
     Returns (segments, dropped_cta_texts). Times are interpolated per word inside each cue; an overlapping
     YouTube cue ends where the next cue starts. A cue that overlaps an unfinished previous cue and cannot be shown to
     continue it may be a second speaker: it starts its own turn and the segment carries `overlap_split` (D7).
+    `mf2` (world_rules.mf_pipeline_v2) also takes caption punctuation as proof of one speaker (`_punct_continues`).
     """
     cues = parse_srt(Path(srt_path))
     entries = _cue_lines_dedup(cues)
@@ -201,7 +224,7 @@ def segment_srt(srt_path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
     for i, (cue, text) in enumerate(entries):
         start, end = float(cue.start_s), float(cue.end_s)
         overlap_split = bool(i and _overlap_starts_new_speaker(
-            entries[i - 1][1], text, float(entries[i - 1][0].end_s) - start, cased))
+            entries[i - 1][1], text, float(entries[i - 1][0].end_s) - start, cased, punct=mf2))
         if i + 1 < len(entries):
             nxt = float(entries[i + 1][0].start_s)
             if start < nxt < end:
@@ -325,10 +348,10 @@ def _drop_cta_and_number(segments: List[Dict[str, Any]]) -> Tuple[List[Dict[str,
     return [{"id": s.pop("id"), **s} for s in kept], dropped
 
 
-def segment_source(path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
+def segment_source(path: Path, mf2: bool = False) -> Tuple[List[Dict[str, Any]], List[str]]:
     path = Path(path)
     if path.suffix.lower() == ".srt":
-        return segment_srt(path)
+        return segment_srt(path, mf2=mf2)
     return segment_text_script(path)
 
 
@@ -811,6 +834,21 @@ def _carried_over(project_dir: Path, manifest_path: Path) -> Dict[str, Any]:
     return kept
 
 
+def _mf2_prepare(project_dir: Path) -> bool:
+    """world_rules.mf_pipeline_v2 is on for a (re-)prepare: the project's story bible (seed or authored) has it, or the
+    manifest a finish left remembers it as a seed flag."""
+    try:
+        if mf2_enabled(json.loads((Path(project_dir) / "story_bible.json").read_text(encoding="utf-8-sig"))):
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        seed = _read_json(_manifest_path(project_dir)).get("seed_world_rules") or {}
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(seed, dict) and seed.get(MF2_KEY) is True
+
+
 def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] = None,
             chunk_segments: int = DEFAULT_CHUNK_SEGMENTS, title: Optional[str] = None,
             target_minutes: Optional[float] = None) -> Dict[str, Any]:
@@ -824,7 +862,7 @@ def prepare(project_dir: Path, source_path: Path, chapters_path: Optional[Path] 
     pdir.mkdir(parents=True, exist_ok=True)
     source_sha = _sha256(source_path)
 
-    segments, dropped = segment_source(source_path)
+    segments, dropped = segment_source(source_path, mf2=_mf2_prepare(project_dir))
     if not segments:
         raise ValueError(f"no usable text in {source_path}")
 
