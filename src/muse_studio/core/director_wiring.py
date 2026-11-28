@@ -253,13 +253,90 @@ def previous_for_rebuild(project_dir: Path, source_beats: Sequence[Mapping[str, 
     return previous_directed(project_dir)
 
 
+def source_unchanged(project_dir: Path, source_beats: Sequence[Mapping[str, Any]]) -> bool:
+    """The existing `beats.directed.json` was built from these very source beats (only the bible / flags changed)."""
+    doc = _read_json(Path(project_dir) / DIRECTED_NAME)
+    return isinstance(doc, dict) and doc.get("source_sha256") == beats_sha256(source_beats)
+
+
+FILL_KEPT = "DIRECTOR_FILL_KEPT"
+
+
+def _scene_cast(bible: Mapping[str, Any], beat: Mapping[str, Any]) -> set:
+    """Who may be on screen at `beat`: its own cast plus the authored `scene_blocking` cast of its scene."""
+    cast = {str(c) for c in beat.get("characters_present") or []}
+    sb = (bible or {}).get("scene_blocking")
+    if isinstance(sb, Mapping):
+        for key in (beat.get("authored_scene_id"), beat.get("scene_id")):
+            got = sb.get(str(key or "").strip())
+            if isinstance(got, Mapping):
+                cast |= {str(c) for c in got.get("present") or []}
+                break
+    return cast
+
+
+def _keep_lost_fills(beats: List[Dict[str, Any]], previous: Sequence[Mapping[str, Any]], lost: Sequence[str],
+                     frozen: Mapping[str, str], bible: Mapping[str, Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Put each approved fill the rebuilt pass no longer plans back next to its anchor, on the side it had (a `before`
+    fill right before the next previous beat that survived, an `after` fill right after the previous one that did).
+    Returns (kept rows, fills that cannot be kept: a line-split part, an anchor that is gone, or a fill that shows a
+    character who is no longer in the anchor's scene)."""
+    prev_ids = [str(b.get("beat_id")) for b in previous]
+    by_id = {str(b.get("beat_id")): b for b in previous}
+    kept: List[Dict[str, Any]] = []
+    refused: List[str] = []
+    for fid in lost:
+        old = by_id[fid]
+        mark = old.get("director_pass") or {}
+        side = _side_of_anchor(previous, fid)
+        ids = [str(b.get("beat_id")) for b in beats]
+        anchor = fid.split("__dp_", 1)[0]
+        if (mark.get("class") == "line_split" or side is None or anchor not in ids
+                or not {str(c) for c in old.get("characters_present") or []} <= _scene_cast(bible, beats[ids.index(anchor)])):
+            refused.append(fid)
+            continue
+        i = prev_ids.index(fid)
+        if side == "before":
+            nxt = next(p for p in prev_ids[i + 1:] if p in ids)   # at the latest the anchor itself
+            at = ids.index(nxt)
+        else:
+            back = next(p for p in reversed(prev_ids[:i]) if p in ids)   # at the earliest the anchor itself
+            at = ids.index(back) + 1
+        beats.insert(at, copy.deepcopy(dict(old)))
+        kept.append({"code": FILL_KEPT, "beat_id": fid, "class": mark.get("class"), "anchor_beat_id": anchor,
+                     "detail": f"{fid} ({mark.get('class') or 'fill'} {side} {anchor}) is no longer planned by the "
+                               f"rebuilt director pass but {frozen.get(fid) or 'has a still or take'}: kept verbatim. "
+                               f"Remove its still / take and recompile to accept the new plan"})
+    return kept, refused
+
+
+def _lost_fill_error(previous: Sequence[Mapping[str, Any]], lost: Sequence[str], frozen: Mapping[str, str],
+                     source_same: bool) -> str:
+    by_id = {str(b.get("beat_id")): b for b in previous}
+    rows = []
+    for fid in lost:
+        mark = by_id.get(fid, {}).get("director_pass") or {}
+        side = _side_of_anchor(previous, fid) or "next to"
+        rows.append(f"{fid} ({mark.get('class') or 'fill'} {side} {fid.split('__dp_', 1)[0]}; "
+                    f"{frozen.get(fid) or 'still or take'})")
+    why = ("beats.json is unchanged since beats.directed.json was built, so the story bible / world_rules changed what "
+           "the pass plans; turn the changed flag(s) back off for this project, or re-author: " if source_same else
+           "beats.json changed since beats.directed.json was built; restore the source beats, or re-author: ")
+    return (f"the rebuilt director pass drops fill(s) that already have a still or take: {list(lost)}; "
+            f"{'; '.join(rows)}. {why}remove the still / take of each listed fill (assets/keyframes/"
+            f"keyframes_index.json, qc_audit_report.json) and recompile, then redraw the shots around it")
+
+
 def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Mapping[str, str],
-           previous: Sequence[Mapping[str, Any]] = ()) -> Dict[str, Any]:
+           previous: Sequence[Mapping[str, Any]] = (), source_same: bool = False) -> Dict[str, Any]:
     """Run the pass on `source_beats`; returns the pass report with `source_sha256`. Failures raise DirectorPassError.
 
     `previous` = the beats of an earlier directed file. A frozen beat (approved still or take) enters the pass as it was
     directed then, so a rebuild never changes the framing its still was drawn for, and a frozen fill that the rebuilt
-    list would drop is an error (the rebuild would orphan an approved shot)."""
+    list would drop is an error (the rebuild would orphan an approved shot). `source_same` (the previous file was built
+    from these source beats: only the bible / flags changed, e.g. scene_boundary_v1 turned on for a project with stills)
+    keeps such a fill verbatim next to its anchor instead, reported as a DIRECTOR_FILL_KEPT finding; a line-split part, a
+    fill whose anchor is gone or one showing a character no longer in the scene is still an error naming what to re-author."""
     prev = {str(b.get("beat_id")): b for b in previous if not (b.get("director_pass") or {}).get("inserted")}
     inp = [prev[str(b.get("beat_id"))] if str(b.get("beat_id")) in frozen and str(b.get("beat_id")) in prev else b
            for b in source_beats]
@@ -274,10 +351,11 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
         raise DirectorPassError(f"director pass failed: {type(exc).__name__}: {exc}") from exc
     kept = {str(b.get("beat_id")) for b in report["beats"]}
     lost = [bid for bid in _fills_of(previous) if bid in frozen and bid not in kept]
+    kept_rows: List[Dict[str, Any]] = []
+    if lost and source_same:
+        kept_rows, lost = _keep_lost_fills(report["beats"], previous, lost, frozen, bible)
     if lost:
-        raise DirectorPassError(
-            f"the rebuilt director pass drops fill(s) that already have a still or take: {lost}; "
-            f"restore the source beats or approve the change")
+        raise DirectorPassError(_lost_fill_error(previous, lost, frozen, source_same))
     # a beat with a take keeps the words it was shot with: a split head that comes back with other words (the budget
     # changed) is an error, never a silent re-split
     new_by_id = {str(b.get("beat_id")): b for b in report["beats"]}
@@ -308,6 +386,12 @@ def direct(bible: Dict[str, Any], source_beats: List[Dict[str, Any]], frozen: Ma
         return old
 
     report["beats"] = [approved(b) if str(b.get("beat_id")) in kept_fill else b for b in report["beats"]]
+    if kept_rows:   # a kept fill shifted the positions after it: `order` is the position (director_pass._merge)
+        for n, b in enumerate(report["beats"], 1):
+            b["order"] = n
+        report["kept_fills"] = [{k: r[k] for k in ("beat_id", "class", "anchor_beat_id")} for r in kept_rows]
+        report["findings_after"] = list(report.get("findings_after") or []) + [
+            {"code": r["code"], "beat_id": r["beat_id"], "detail": r["detail"]} for r in kept_rows]
     if story:
         a1_fields.inherit_fills(report["beats"])
     moved = [fid for fid in kept_fill
@@ -409,7 +493,8 @@ def resolve(project_dir: Path, bible: Dict[str, Any], source_beats: List[Dict[st
         return directed, {"state": "resumed"}
     frozen = frozen_beat_ids(project_dir, source_beats)
     try:
-        report = direct(bible, source_beats, frozen, previous_for_rebuild(project_dir, source_beats, frozen))
+        report = direct(bible, source_beats, frozen, previous_for_rebuild(project_dir, source_beats, frozen),
+                        source_same=source_unchanged(project_dir, source_beats))
     except DirectorPassError as exc:
         write_error(project_dir, str(exc), beats_sha256(source_beats))
         raise

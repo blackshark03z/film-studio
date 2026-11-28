@@ -2505,7 +2505,8 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         else:
             try:
                 pass_report = director_wiring.direct(
-                    bible, beats, dp_frozen, director_wiring.previous_for_rebuild(project_dir, beats, dp_frozen))
+                    bible, beats, dp_frozen, director_wiring.previous_for_rebuild(project_dir, beats, dp_frozen),
+                    source_same=director_wiring.source_unchanged(project_dir, beats))
             except director_wiring.DirectorPassError as exc:
                 report["error"] = str(exc)
                 report["director_pass"] = {"error": str(exc)}

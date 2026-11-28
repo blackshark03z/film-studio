@@ -177,6 +177,18 @@ def test_wiring_splits_a_still_only_beat_and_refuses_to_reword_an_approved_part(
         director_wiring.direct(_bible(False), copy.deepcopy(beats), frozen, first["beats"])
 
 
+def test_a_flag_change_never_keeps_an_approved_split_part_it_no_longer_plans():
+    """Only the flags changed (same source beats): a dropped fill is kept next to its anchor, but a split part carries
+    words of its anchor's line, so it is never put back: the refusal names it and the flag to turn back."""
+    bible, beats = _bible(), _beats(LONG_SENTENCE)
+    first = director_wiring.direct(bible, copy.deepcopy(beats), {"B2": "still bound to S2"})
+    frozen = {"B2": "still bound to S2", "B2__dp_split1": "fill still bound to S2__dp_split1"}
+    with pytest.raises(director_wiring.DirectorPassError, match="drops fill") as exc:
+        director_wiring.direct(_bible(False), copy.deepcopy(beats), frozen, first["beats"], source_same=True)
+    assert "B2__dp_split1 (line_split after B2; fill still bound to S2__dp_split1)" in str(exc.value)
+    assert "turn the changed flag(s) back off" in str(exc.value)
+
+
 def test_wiring_leaves_a_beat_with_a_take_whole():
     report = director_wiring.direct(_bible(), _beats(LONG_SENTENCE), {"B2": "take recorded for S2"})
     assert _by_id(report)["B2"]["dialogue"] == LONG_SENTENCE and "B2__dp_split1" not in _by_id(report)

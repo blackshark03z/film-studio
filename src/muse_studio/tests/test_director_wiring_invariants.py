@@ -160,6 +160,66 @@ def test_stale_rebuild_that_would_drop_an_approved_fill_refuses(tmp_path):
     assert "drops fill" in json.loads((P / dw.REPORT_NAME).read_text(encoding="utf-8"))["error"]
 
 
+def _arrival_project(tmp_path):
+    """Ten beats of Anna alone (scene S1), then Ivan joins in authored scene S2 at the same place: without
+    scene_boundary_v1 one run, so the pass adds `B011__dp_arrival1`; with it B011 opens its own scene (no arrival due).
+    The arrival fill gets a still (farmer25_s3 B011__dp_arrival1)."""
+    beats = [_beat(i, f"Anna sorts folder {i}.") for i in range(1, 11)] + [
+        _beat(11, "Anna looks up.", scene="chunk_001::S2", chars=("CHAR_ANNA", "CHAR_IVAN"), speaker="Anna Reyes",
+              line="Sit down.")]
+    P = _project(tmp_path, beats, muse_request_10s=True, director_pass=True)
+    m = _compile(P)
+    fill = next(s for s in m["shots"] if s["beat_id"] == "B011__dp_arrival1")
+    kf = P / "assets" / "keyframes"
+    kf.mkdir(parents=True)
+    (kf / "keyframes_index.json").write_text(json.dumps({fill["shot_id"]: "still.png"}), encoding="utf-8")
+    (kf / "still.png").write_bytes(b"x")
+    old = next(b for b in json.loads((P / dw.DIRECTED_NAME).read_text(encoding="utf-8"))["beats"]
+               if b["beat_id"] == "B011__dp_arrival1")
+    return P, m, old
+
+
+def _flags_on(P, *flags):
+    bible = json.loads((P / "story_bible.json").read_text(encoding="utf-8"))
+    bible["world_rules"].update({f: True for f in flags})
+    (P / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+
+
+@pytest.mark.parametrize("partner", ["a1_fields_v1", "craft_s2_v1", "line_split_v1"])
+def test_scene_boundary_plus_a_rebuild_flag_keeps_a_bound_fill_on_a_frozen_project(tmp_path, partner):
+    P, m1, old = _arrival_project(tmp_path)
+    _flags_on(P, "scene_boundary_v1", partner)
+    # the bare pass on these flags no longer plans the arrival: this is what used to drop the bound fill
+    bible = json.loads((P / "story_bible.json").read_text(encoding="utf-8"))
+    beats = json.loads((P / "beats.json").read_text(encoding="utf-8"))
+    assert "B011__dp_arrival1" not in [b["beat_id"] for b in dw.direct(bible, beats, {})["beats"]]
+    m2 = _compile(P)                                    # DirectorPassError "drops fill(s) ... B011__dp_arrival1" before
+    ids = [s["beat_id"] for s in m2["shots"]]
+    assert ids.index("B011__dp_arrival1") == ids.index("B011") - 1
+    directed = json.loads((P / dw.DIRECTED_NAME).read_text(encoding="utf-8"))["beats"]
+    kept = next(b for b in directed if b["beat_id"] == "B011__dp_arrival1")
+    assert {k: v for k, v in kept.items() if k != "order"} == {k: v for k, v in old.items() if k != "order"}
+    assert [b["order"] for b in directed] == list(range(1, len(directed) + 1))
+    rep = json.loads((P / dw.REPORT_NAME).read_text(encoding="utf-8"))
+    assert not rep.get("error") and rep["kept_fills"][0]["beat_id"] == "B011__dp_arrival1"
+    errors, warnings = dw.preflight_items(P, json.loads((P / "story_bible.json").read_text(encoding="utf-8")))
+    assert not errors and any(w.startswith(dw.FILL_KEPT) and "B011__dp_arrival1" in w for w in warnings)
+
+
+def test_scene_boundary_rebuild_with_changed_beats_refuses_naming_what_to_re_author(tmp_path):
+    P, _, _ = _arrival_project(tmp_path)
+    _flags_on(P, "scene_boundary_v1", "a1_fields_v1")
+    beats = json.loads((P / "beats.json").read_text(encoding="utf-8"))
+    beats[1]["action_summary"] = "Anna sorts a blue folder."
+    (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+    with pytest.raises(dw.DirectorPassError, match="drops fill") as exc:
+        _compile(P)
+    msg = str(exc.value)
+    assert "B011__dp_arrival1 (arrival before B011; still bound to S011__dp_arrival1" in msg
+    assert "beats.json changed" in msg and "remove the still / take" in msg
+    assert msg in json.loads((P / dw.REPORT_NAME).read_text(encoding="utf-8"))["error"]
+
+
 # ------------------------------------------------------------------------------------------------ 5: failure is an error
 
 
