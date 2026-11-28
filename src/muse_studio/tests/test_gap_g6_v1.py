@@ -65,7 +65,7 @@ def test_boundary_inference_includes_unusable_shots_and_preserves_authored_ids(a
     assert [m for m, _ in grades] == ["warm"] * 2
 
 
-def test_boundary_unavailable_falls_back_to_legacy_key(assemble_to_stem, monkeypatch):
+def test_boundary_unavailable_grades_each_shot_on_its_own_and_warns(assemble_to_stem, monkeypatch, caplog):
     from studio_face import scene_boundary
 
     def unavailable(*args):
@@ -73,8 +73,10 @@ def test_boundary_unavailable_falls_back_to_legacy_key(assemble_to_stem, monkeyp
 
     monkeypatch.setattr(scene_boundary, "scene_ids", unavailable)
     shots = [{"shot_id": sid, "color_mood": m} for sid, m in [("A", "warm"), ("B", "cold")]]
-    grades, _, _ = assemble_to_stem(shots, {"scene_grade_v1": True, "gap_g6_v1": True})
-    assert [m for m, _ in grades] == ["warm", "warm"]
+    with caplog.at_level("WARNING"):
+        grades, _, _ = assemble_to_stem(shots, {"scene_grade_v1": True, "gap_g6_v1": True})
+    assert [m for m, _ in grades] == ["warm", "cold"]
+    assert any("scene boundary inference failed" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize("speech_flag,cap", [(False, 0.26), (True, 0.60)])
@@ -99,7 +101,9 @@ def test_vo_protects_both_neighbours_independently_of_jl_flag(assemble_to_stem, 
     assert short[0]["post_lap_max_s"] == 0.0
     assert short[2]["pre_lap_max_s"] == pytest.approx(cap)
     _, unknown, _ = assemble_to_stem(shots, rules, qc=qc, tts_ok=False)
-    assert unknown[0]["post_lap_max_s"] == unknown[2]["pre_lap_max_s"] == 0.0
+    # Failed TTS keeps the raw audio, so B's own (out-of-window) ASR decides: the head is free.
+    assert unknown[0]["post_lap_max_s"] == pytest.approx(cap)
+    assert unknown[2]["pre_lap_max_s"] == pytest.approx(cap)
     _, unmeasured, _ = assemble_to_stem(shots, rules, qc=qc, vo_duration=0.0)
     assert unmeasured[0]["post_lap_max_s"] == unmeasured[2]["pre_lap_max_s"] == 0.0
     assert (shots, qc) == original
@@ -226,3 +230,35 @@ def test_flag_off_full_master_report_and_sidecars_match_base(tmp_path, monkeypat
         if flag is not None:
             bible["world_rules"]["gap_g6_v1"] = flag
         assert render(MasterAssembler.assemble_project.__func__) == baseline
+
+
+def test_scene_grade_keys_distinct_scenes_that_share_an_authored_id(assemble_to_stem):
+    base = {"chapter_id": "CH1", "location": "ROOM", "audio_mode": "AMBIENT_ONLY", "scene_id": "SC1"}
+    shots = [
+        dict(base, shot_id="A", color_mood="warm"),
+        dict(base, shot_id="B", color_mood="cold", action_summary="Three hours later, he returns."),
+    ]
+    assert sg.inferred_scene_ids(shots) == {id(shots[0]): "SC1", id(shots[1]): "SC1~2"}
+    grades, _, _ = assemble_to_stem(shots, {"scene_grade_v1": True, "gap_g6_v1": True})
+    assert [m for m, _ in grades] == ["warm", "cold"]
+
+
+def test_failed_tts_keeps_raw_asr_words_for_laps(assemble_to_stem):
+    def jobs(audio_mode):
+        shots = [
+            {"shot_id": "A", "audio_mode": "NATIVE_DIALOGUE"},
+            {"shot_id": "B", "audio_mode": audio_mode, "voiceover_text": "Offline voice."},
+            {"shot_id": "C", "audio_mode": "NATIVE_DIALOGUE"},
+        ]
+        qc = {s["shot_id"]: {"metrics": {
+            "trim_window": {"trim_in_s": 1.0, "trim_out_s": 3.0},
+            "dialogue_qc": {"words": [{"start": 1.5, "end": 2.0}]},
+        }} for s in shots}
+        rules = {"gap_g6_v1": True, "jl_speech_v1": True}
+        return assemble_to_stem(shots, rules, qc=qc, tts_ok=False)
+
+    _, failed, _ = jobs("HYBRID_VO")
+    _, raw, _ = jobs("NATIVE_DIALOGUE")
+    laps = lambda specs: [(s["pre_lap_max_s"], s["post_lap_max_s"]) for s in specs]
+    assert laps(failed)[0] == laps(raw)[0] and laps(failed)[2] == laps(raw)[2]
+    assert failed[0]["post_lap_max_s"] > 0.0 and failed[2]["pre_lap_max_s"] > 0.0

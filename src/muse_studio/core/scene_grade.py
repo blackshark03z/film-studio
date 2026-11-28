@@ -48,15 +48,21 @@ def enabled(bible: Optional[Mapping[str, Any]]) -> bool:
     return isinstance(rules, dict) and rules.get(FLAG) is True   # only JSON true
 
 
-def inferred_scene_ids(shots: Sequence[Mapping[str, Any]]) -> Dict[int, str]:
-    """Read-only boundary keys, including shots without usable clips; never stamp the manifest."""
+def inferred_scene_ids(
+    shots: Sequence[Mapping[str, Any]], on_error: Optional[Callable[[Exception], None]] = None
+) -> Dict[int, Any]:
+    """Read-only boundary keys, including shots without usable clips; never stamp the manifest.
+
+    If inference fails, every shot becomes its own grade group (never merged) and ``on_error`` is told why.
+    """
     try:
         from studio_face.scene_boundary import scene_ids
 
         return {id(shot): sid for shot, sid in zip(shots, scene_ids(shots))}
-    except (ImportError, KeyError, TypeError, ValueError, AttributeError):
-        # Incomplete legacy manifests can still use the assembler's exposure key.
-        return {}
+    except (ImportError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        if on_error is not None:
+            on_error(exc)
+        return {id(shot): ("shot", i) for i, shot in enumerate(shots)}
 
 
 def look_name(mood: Optional[str]) -> Optional[str]:

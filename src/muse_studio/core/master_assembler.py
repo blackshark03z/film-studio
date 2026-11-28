@@ -1185,13 +1185,22 @@ class MasterAssembler:
             med = np.median(arr, axis=0)
             scene_color_medians[sc_k] = (float(med[0]), float(med[1]), float(med[2]), float(med[3]))
 
-        inferred_scenes = scene_grade_mod.inferred_scene_ids(shots) if gap_g6_on and scene_grade_on else {}
+        def _boundary_failed(exc: Exception) -> None:
+            qc_warnings.append(f"scene_grade_boundary_unavailable:{type(exc).__name__}")
+            _log.warning("scene_grade: scene boundary inference failed (%r); grading each shot on its own", exc)
+
+        inferred_scenes = (
+            scene_grade_mod.inferred_scene_ids(shots, _boundary_failed) if gap_g6_on and scene_grade_on else {}
+        )
 
         def scene_grade_key(shot: Dict[str, Any]) -> Any:
+            # With G6 the key is the de-duplicated inferred id, so two distinct scenes never share an authored id.
+            if id(shot) in inferred_scenes:
+                return inferred_scenes[id(shot)]
             # Authored scenes share a look even when per-shot lighting metadata differs.
             if shot.get("scene_id"):
                 return str(shot["scene_id"])
-            return inferred_scenes.get(id(shot), exposure_mod.scene_color_key(shot))
+            return exposure_mod.scene_color_key(shot)
 
         scene_mood_by_key: Dict[Any, str] = (
             scene_grade_mod.scene_moods(usable_shots, color_mood, scene_grade_key) if scene_grade_on else {}
@@ -1500,11 +1509,11 @@ class MasterAssembler:
                 str(norm_out),
             ])
             speech_words = (qc_m.get("dialogue_qc") or {}).get("words") or []
-            if gap_g6_on and (vo_file is not None or s.get("audio_mode") == "HYBRID_VO"):
-                # VO is placed at t=0 of the kept window, independent of the raw clip's trim/ASR.
-                # If TTS or its duration probe failed, protect the whole window.
+            if gap_g6_on and vo_file is not None:
+                # A real TTS file replaced the audio: VO is placed at t=0 of the kept window, independent of the
+                # raw clip's trim/ASR. If TTS failed the raw audio is kept, so its own ASR words stay.
                 speech_words = jl_speech_mod.placed_vo_words(
-                    trim_in, 0.0, min(vo_dur, clip_dur) if vo_file is not None and vo_dur > 0 else clip_dur,
+                    trim_in, 0.0, min(vo_dur, clip_dur) if vo_dur > 0 else clip_dur,
                 )
             elif jl_speech_on and vo_file is not None:
                 # TTS replaces the raw speech and starts at the kept window's first frame.
