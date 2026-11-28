@@ -29,6 +29,7 @@ from film_pipeline.agentic import lane_ledger
 from film_pipeline.agentic import lane_runner as LR
 from film_pipeline.agentic.causal_repair import CausalRepairRouter
 from film_pipeline.agentic.lane_jobs import MAX_SLOTS as SLOTS_MAX
+from film_pipeline.agentic import wave_scheduler as WS
 from studio_face import take_drift
 
 SCHEMA = 2
@@ -39,7 +40,7 @@ AP_KEYS = ("stills", "video", "needs", "wave_size", "max_attempts_per_shot", "ma
            "stills_spec_args", "video_spec_args", "run_id", "streaming", "variants", "variant_daily_cap", "breaker_n",
            "probe_interval_s", "probe_interval_max_s", "max_probes", "quota_probe_s", "max_quota_wait_s", "cleanup",
            "disk_margin_gb", "max_disk_wait_s", "reconcile_settle_s", "held_max_wait_s", "jobs_db", "broker_db",
-           "pull", "retry_variants", "allow_unrated", "allow_open_review")
+           "pull", "retry_variants", "allow_unrated", "allow_open_review", "wave_min_fill")
 PLAN_OWN_KEYS = ("waves", "logs_dir", "resume", "qc_scope", "qc_async", "spec_prune")
 # what every autopilot round plan forces (R2: no in-runner resend, no canary split; every resend is an autopilot attempt)
 KF_DRIFT_CODES = ("KF_SIZE_DRIFT", "KF_LIGHT_DRIFT")   # take_drift_gate_v1 reasons of a FAILed keyframe (kf_check.json)
@@ -489,6 +490,7 @@ def _parse_spec(raw: Any) -> Tuple[Dict[str, Any], str]:
         cfg["max_disk_wait_s"] = num("max_disk_wait_s", 86400, 0)
         cfg["reconcile_settle_s"] = num("reconcile_settle_s", 300, 0)
         cfg["held_max_wait_s"] = num("held_max_wait_s", 9000, 0)
+        cfg["wave_min_fill"] = num("wave_min_fill", 0, 0, True)   # WAVE_SCHEDULER_V1: 0 = half a batch, 1 = no hold
         cfg["stills_spec_args"], cfg["video_spec_args"] = args("stills_spec_args"), args("video_spec_args")
         for key, dflt in (("streaming", False), ("variants", False), ("cleanup", False),
                           ("pull", True), ("retry_variants", True),   # THROUGHPUT_WP1 item 5: pull / retry_variants
@@ -601,6 +603,19 @@ class Ctx:
         # is only processed; the runner asks for follow-ups when an account is idle and they are packed over the free
         # accounts. free_check(accounts) -> the ones the broker would lease now (read-only); None = all of them.
         self.free_check = free_check
+        # WAVE_SCHEDULER_V1 (story_bible world_rules.wave_scheduler_v1; OFF = nothing below changes): the whole film is
+        # picked and streamed at once, redos are one pooled take, every round plan runs speed-t with the producer
+        # timeout on and the per-round full QC off (final_audit is the one full QC).
+        self.ws_on = WS.enabled(_read_json(self.muse / "story_bible.json", {}))
+        self._audited = False   # a full qc-audit ran in this process (WAVE_SCHEDULER_V1: one even on a stop)
+        if self.ws_on:
+            cfg.update(streaming=True, pull=True, retry_variants=False)
+            rules = dict(self.base.get("world_rules") or {}) if isinstance(self.base.get("world_rules"), Mapping) else {}
+            rules["speed_t_v1"] = True
+            self.base["world_rules"] = rules
+            if self.base.get("producer_timeout_s") in (None, 0):
+                self.base["producer_timeout_s"] = WS.DEFAULT_PRODUCER_TIMEOUT_S
+            self.base["qc_full_audit"] = False
         self.pull_mode = bool(cfg.get("streaming") and cfg.get("pull") and _accepts(run_round, "pull"))
 
     # -- bookkeeping --
@@ -1566,6 +1581,15 @@ class Ctx:
                 if not (stills or videos):
                     self.save()
                     return [], ""   # every picked shot was flagged: the next pick re-evaluates
+        if self.ws_on:
+            # WAVE_SCHEDULER_V1: full batches; a remainder below min_fill waits for the next pull while any wave of this
+            # run is in flight (a round start has none in flight: everything goes). Held-back ids are not committed.
+            last = not st["current"] or not self._inflight()
+            stills = stills[:sum(self._ws_sizes(len(stills), "stills", last))]
+            videos = videos[:sum(self._ws_sizes(len(videos), "video", last and not stills))]
+            if not (stills or videos):
+                self.save()
+                return [], ""
         variants: List[str] = []
         if cfg["variants"]:
             room = cfg["variant_daily_cap"] - self._variants_today(attempts)
@@ -1614,7 +1638,10 @@ class Ctx:
             return f"ap{rnd}_{kind}_{k}", k
 
         plain = [x for x in videos if x not in variants]
-        if free is None:
+        if self.ws_on:   # the ids left after the hold above, in the fewest balanced batches
+            s_chunks = _chunks(stills, WS.full_sizes(len(stills), ssize, True))
+            p_chunks = _chunks(plain, WS.full_sizes(len(plain), vsize, True))
+        elif free is None:
             s_chunks = [stills[o:o + ssize] for o in range(0, len(stills), ssize)]
             p_chunks = [plain[o:o + vsize] for o in range(0, len(plain), vsize)]
         else:   # item 5a: every group gets its minimum waves; spare accounts split plain video first, then stills
@@ -1701,6 +1728,14 @@ class Ctx:
             st["_cost"] = cost
         self.save()
         return waves, ""
+
+    def _ws_sizes(self, n: int, kind: str, last: bool) -> List[int]:
+        cap = min(self.cfg["wave_size"], SLOTS_MAX[kind])
+        fill = self.cfg.get("wave_min_fill") or WS.min_fill(cap)
+        if last or fill <= 1:
+            return WS.full_sizes(n, cap, True)
+        full, rem = divmod(n, cap)
+        return [cap] * full + ([rem] if rem and rem >= fill else [])
 
     def _write_plan(self, cur: Mapping[str, Any]) -> None:
         plan = {**self.base, "waves": list(cur["initial"]) + list(self.st["fed_waves"]),
@@ -1914,7 +1949,7 @@ class Ctx:
                 return False, "RESERVATION_OPEN"
         except Exception as exc:   # noqa: BLE001 - fail closed
             return False, f"CUSTODY_UNREADABLE:{type(exc).__name__}"
-        if _journal_holds(self.D, jd, LR._pid_alive):
+        if _journal_holds(self.D, jd, LR._pid_alive, producer=getattr(self, "ws_on", False)):
             return False, "CUSTODY_JOURNAL"
         return True, ""
 
@@ -1986,8 +2021,14 @@ class Ctx:
             if now < h["next_try"]:
                 continue
             if now - h["since"] >= cfg["held_max_wait_s"]:
-                self.stop("STOP_HELD", f"{jd} still not clear after {int(now - h['since'])} s", sids)
-                return
+                if not self.ws_on:
+                    self.stop("STOP_HELD", f"{jd} still not clear after {int(now - h['since'])} s", sids)
+                    return
+                if not h.get("long_attn"):   # WAVE_SCHEDULER_V1: these ids stay held; the rest of the film goes on
+                    for k in keys:
+                        st["held"][k]["long_attn"] = True
+                    self.attention("HELD_LONG", sids, f"{jd} still not clear after {int(now - h['since'])} s; "
+                                   "held (never resent), the rest of the run continues")
             jobp = self.muse / "jobs" / jd
             rc1, _ = self._lane([self.py, "-m", "muse_studio.pool_runner", "recover-result", str(jobp), "--discover"])
             send = self._send_epoch(jobp)
@@ -2247,11 +2288,15 @@ class Ctx:
         """The full qc-audit; True when shots regressed and another round should run."""
         st = self.st
         pass_shots = [s for s, it in self.video.items() if it["status"] == "PASS"]
-        if not pass_shots:
+        # WAVE_SCHEDULER_V1 (Codex r2 H): the rounds run no full QC, so a run that sent video gets its one full audit
+        # even with no PASS shot to re-check (its verdicts only refresh the report; nothing is resent from here)
+        sent = getattr(self, "ws_on", False) and any(it.get("sent_any") for it in self.video.values())
+        if not pass_shots and not sent:
             st["final_audit"] = {"rc": None, "scoped": False, "pass_count": 0, "regressed": []}
             return False
         rc, _ = self.muse_cmd([self.py, "-m", "muse_studio.cli", "qc-audit", str(self.muse), "--no-ui-sync",
                                "--lock-wait-s", "90"])
+        self._audited = True
         report = _read_json(self.muse / "qc_audit_report.json", {}) or {}
         scoped = "audit_scope" in report
         regressed = [s for s in pass_shots if shot_verdict(report, s)[0] != "PASS"] if not scoped else []
@@ -2358,6 +2403,13 @@ class Ctx:
             s, v = self.pick(single=probing, both=cfg["streaming"])
             if not (s or v):
                 if st["held"]:
+                    if self.ws_on:   # WAVE_SCHEDULER_V1: the stop deferred by reconcile_held, now that nothing else can go
+                        late = sorted({str(h.get("sid") or k) for k, h in st["held"].items()
+                                       if self.now() - h["since"] >= cfg["held_max_wait_s"]})
+                        if late:
+                            self.stop("STOP_HELD", f"held past held_max_wait_s and nothing else to send: "
+                                      f"{','.join(late)}", late)
+                            return
                     self.sleep(cfg["reconcile_settle_s"])
                     continue
                 if self.final_audit():
@@ -2648,7 +2700,7 @@ def _stopped_edit(spec_path: Any, ids: Sequence[str], tag: str, edit: Callable[.
         _drop_lock(lock_fd)
 
 
-def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool]) -> bool:
+def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool], producer: bool = False) -> bool:
     """A runner custody journal of any round still names job ``jd`` (or cannot be read: fail closed). Called only after
     the jobs DB proved the job settled (REGISTERED/FAILED/NOT_SENT, broker settled, no RESERVED reservation): then an
     entry of a runner that is dead is a leftover, not custody. Each round's runner resumes only its own round's journals,
@@ -2662,7 +2714,22 @@ def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool]) -> bool:
         owner = doc.get("owner_pid")
         if not isinstance(owner, int) or isinstance(owner, bool) or alive(owner):
             return True
+        if producer and any(_producer_holds(f.parent, e, alive) for e in doc.get("entries") or []
+                            if isinstance(e, dict) and e.get("jd") == jd):
+            return True
     return False
+
+
+def _producer_holds(logs: Path, e: Mapping[str, Any], alive: Callable[[int], bool]) -> bool:
+    """WAVE_SCHEDULER_V1 (Codex r1 H1): the dead runner's entry still holds while its producer runs or its producer tree
+    kill was not confirmed (journal flag or the runner's marker file) - the same checks as LaneRunner's startup resume."""
+    ppid = e.get("producer_pid")
+    if isinstance(ppid, int) and not isinstance(ppid, bool) and ppid > 0 and alive(ppid):
+        return True
+    if e.get("tree_unconfirmed"):
+        return True
+    lk = str(e.get("lease_key") or "")
+    return bool(lk) and (logs / f"tree_unconfirmed-{hashlib.sha1(lk.encode('utf-8')).hexdigest()[:16]}.flag").exists()
 
 
 def _never_rerun(row: Mapping[str, Any], fingerprint: Any, planned: Any) -> bool:
@@ -2950,6 +3017,27 @@ def run_autopilot(spec_path: Any, *, run_round: Optional[Callable[..., Tuple[Dic
         _drop_lock(lock_fd)
 
 
+# no child CLI on a wrong runtime / untrusted state; no audit (it copies winning clips) once the disk floor stopped the run
+WS_NO_STOP_AUDIT = ("STOP_RUNTIME_MISMATCH", "STATE_PREDATES_F2", "STOP_DISK")
+
+
+def _write_wall_breakdown(ctx: "Ctx", started_at: float) -> None:
+    """WAVE_SCHEDULER_V1 item 6: <run_dir>/wall_breakdown.json for this invocation's window (never fails the run)."""
+    try:
+        film_s = 0.0
+        for sid in ctx.video:
+            shot = ctx.manifest_shot(sid)
+            d = shot.get("target_trim_duration_s")
+            d = d if isinstance(d, (int, float)) and not isinstance(d, bool) and d > 0 else shot.get("duration_s")
+            film_s += float(d) if isinstance(d, (int, float)) and not isinstance(d, bool) and d > 0 else 0.0
+        doc = WS.breakdown(WS.read_timings(ctx.muse / LR.TIMINGS_NAME), ctx.st["wmeta"], float(started_at), ctx.now(),
+                           len(ctx.base.get("accounts") or []), film_s or None)
+        doc["run_id"], doc["stop"] = ctx.run_id, ctx.st.get("stop") or ""
+        _write_json(ctx.D / "wall_breakdown.json", doc)
+    except Exception as exc:   # noqa: BLE001 - a report must not change the run's outcome
+        ctx.attention("WALL_BREAKDOWN_FAILED", [], str(exc)[:200])
+
+
 def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, free_bytes, custody_check, probe_age,
          reprobe, job_children, started_at) -> Tuple[Dict[str, Any], int]:
     D = Path(D)
@@ -2989,6 +3077,8 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
               free_bytes=free_bytes, custody_check=custody_check, probe_age=probe_age, reprobe=reprobe,
               job_children=job_children,
               free_check=None if os.environ.get("AFP_AUTOPILOT_NO_PROBE_CHECK") else _default_free_check(cfg["broker_db"]))
+    if ctx.ws_on and raw.get("max_rounds") is None:
+        cfg["max_rounds"] = WS.DEFAULT_MAX_ROUNDS   # WAVE_SCHEDULER_V1: rounds stream; caps + max_sends stay the limits
     ctx.save()
     pause_path = D / "autopilot_pause.json"
     request = _read_json(pause_path)
@@ -3000,6 +3090,12 @@ def _run(cfg, base, raw, rid, D, run_round, muse_cmd, lane_cmd, sleep, clock, fr
                  "check every processed video wave for a DONE row without job evidence, then move the state aside")
     else:
         ctx.run()
+    if ctx.ws_on and st["stop"] and not ctx._audited and st["stop"] not in WS_NO_STOP_AUDIT:
+        # Codex r1 H2: the rounds run no full QC under the flag, so a run that stops still gets its one full audit; a
+        # regression goes back to PENDING (final_audit's own rules) for the resumed run, never resent by this one
+        ctx.final_audit()
+    if ctx.ws_on:
+        _write_wall_breakdown(ctx, started_at)
     # DONE gate: every item PASS, a clean full audit, clear custody everywhere, nothing held, no stop
     items = {"stills": {i: it["status"] for i, it in st["stills"].items()},
              "video": {s: it["status"] for s, it in st["video"].items()}}

@@ -1603,6 +1603,8 @@ class MasterAssembler:
             return cls._probe_duration(job["norm_out"])
 
         norm_workers = min(4, max(1, (os.cpu_count() or 4) // 2), max(1, len(norm_jobs)))
+        if wr_cfg.get("wave_scheduler_v1") is True:   # WAVE_SCHEDULER_V1 item 5: every 2-thread encoder a core pair
+            norm_workers = max(1, min((os.cpu_count() or 4) // 2, len(norm_jobs)))
         if norm_workers > 1:
             with ThreadPoolExecutor(max_workers=norm_workers) as pool:
                 norm_durs = list(pool.map(_run_norm_job, norm_jobs))
