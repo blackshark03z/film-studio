@@ -184,3 +184,14 @@ Tests: `src/muse_studio/tests/test_gap_g3_v1.py` (one file instead of the three 
   ground, so a coloured backdrop or a scene inside a grey border fails.
 - **Still open:** for a face-free insert that is not an authored Insert / prop insert, the keyframe *still* prompt
   (`keyframe_composer.py` subject text) still says "Single character ... eyes open, mouth closed"; the video prompt is clean.
+
+## Codex review r2 fixes (3 findings, tests `test_r2_*` in `test_gap_g3_v1.py`)
+
+- **(1)** `object_only_desc`: a colour name or a tie / fold shape ("in a distinctive cobalt blue", "tied in a loose knot") is the
+  object's own look, not a placement (`_OWN_PART_RX` now lists colours and shape words).
+- **(2)** `prop_ground_check` no longer demands a minimum share of free ground (three large views of one object are valid). The
+  interior check counts colour regions that are not ground (4 levels per channel, >= 4 % of the non-ground pixels) and fails above 6, so a
+  scene (many colours) inside a grey border still fails. **Limit:** a room of <= 6 flat colours inside a grey border is no longer
+  caught by this check; the strict prompt and the ring check remain.
+- **(3)** `profile` is a face only for a person ("stands / turns / looks ... in profile", "profile close-up / shot / view"), not
+  for an object ("a brass key in profile").

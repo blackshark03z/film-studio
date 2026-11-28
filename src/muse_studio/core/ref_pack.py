@@ -503,7 +503,12 @@ _OWN_PART_RX = re.compile(
     r"switch|cord|cable|plug|lens|frame|glass|surface|finish|paint|enamel|glaze|varnish|coating|plating|inlay|engraving|"
     r"lettering|pattern|motif|crest|emblem|number|numeral|shape|form|style|colou?r|tone|hue|condition|state|centre|center|"
     r"middle|metal|brass|silver|gold|steel|iron|copper|bronze|wood|leather|plastic|ceramic|porcelain|rubber|fabric|cloth|"
-    r"velvet|ink|script|font|stripe|dot|text|barrel|trigger|stock|case|casing|shell|panel)(?:e?s)?", re.I)
+    r"velvet|ink|script|font|stripe|dot|text|barrel|trigger|stock|case|casing|shell|panel|"
+    # a colour, finish or tie / fold shape is the object's own look ("in a distinctive cobalt blue", "tied in a loose knot")
+    r"red|orange|yellow|green|blue|purple|violet|pink|brown|black|white|grey|gray|beige|cream|ivory|navy|teal|cyan|"
+    r"magenta|crimson|scarlet|cobalt|turquoise|amber|tan|maroon|burgundy|olive|khaki|lavender|mustard|rust|charcoal|"
+    r"knot|loop|bow|braid|plait|twist|fold|pleat|ruffle|coil|curl|spiral|zigzag|check|plaid|tartan|piece|half|halve|part|"
+    r"pair|tatter|stitch|patch|crack|chip|dent|scratch|wear)(?:e?s)?", re.I)
 _POSITION_WORDS = ("back", "front", "side", "corner", "middle", "centre", "center", "bottom", "top", "edge")
 # without a determiner ("on kitchen counter") only these heads read as a place
 _SETTING_RX = re.compile(
@@ -556,7 +561,7 @@ def object_only_desc(desc: str) -> str:
 
 GROUND_CHROMA_MAX = 18      # max - min of R, G, B: above this the "grey" is a colour
 GROUND_LUMA_TOL = 30        # interior ground may differ this much from the ring (light fall-off, soft shadow)
-GROUND_SHARE_MIN = 0.30     # three views on a seamless ground leave far more than this free; a scene does not
+GROUND_COLOURS_MAX = 6      # colour bins (4 levels per channel, >= 4 % of the non-ground pixels) a prop sheet may hold
 
 
 def prop_ground_check(path: Path) -> Tuple[bool, Dict[str, Any]]:
@@ -580,13 +585,22 @@ def prop_ground_check(path: Path) -> Tuple[bool, Dict[str, Any]]:
     worst = max(s.stddev[0] for s in stats)
     tint = max(ImageStat.Stat(chroma.crop(box)).mean[0] for box in boxes)
     inner = (bx, by, max(bx + 1, w - bx), max(by + 1, h - by))
+    # the interior may be mostly object (big views are fine); a scene shows as many distinct colour regions instead
     ground = ImageChops.multiply(
         g.crop(inner).point(lambda v: 255 if abs(v - mean) <= GROUND_LUMA_TOL else 0),
-        chroma.crop(inner).point(lambda v: 255 if v <= GROUND_CHROMA_MAX else 0))
-    share = ImageStat.Stat(ground).mean[0] / 255.0
+        chroma.crop(inner).point(lambda v: 255 if v <= GROUND_CHROMA_MAX else 0)).resize((96, 54))
+    small = rgb.crop(inner).resize((96, 54))
+    bins: Dict[Tuple[int, int, int], int] = {}
+    px, gm = small.tobytes(), ground.tobytes()
+    for i, isground in enumerate(gm):
+        if not isground:
+            key = (px[3 * i] // 64, px[3 * i + 1] // 64, px[3 * i + 2] // 64)
+            bins[key] = bins.get(key, 0) + 1
+    total = sum(bins.values())
+    colours = sum(1 for n in bins.values() if total and n / total >= 0.04)
     metrics = {"ring_mean": round(mean, 1), "ring_std": round(worst, 1), "ring_chroma": round(tint, 1),
-               "ground_share": round(share, 3)}
-    ok = 80 <= mean <= 180 and worst <= 14.0 and tint <= GROUND_CHROMA_MAX and share >= GROUND_SHARE_MIN
+               "interior_colours": colours}
+    ok = 80 <= mean <= 180 and worst <= 14.0 and tint <= GROUND_CHROMA_MAX and colours <= GROUND_COLOURS_MAX
     return bool(ok), metrics
 
 
