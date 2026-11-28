@@ -31,10 +31,9 @@ Updated: 2026-11-29, main a67ec7d0 (Muse probes done; ship-stable plan rev 2 wai
 1. Scope: `docs/production/SHIP_STABLE_PLAN_20261129.md` (rev 2, Codex astra r1 applied). Lift the freeze for
    WP P + WP S + WP D (recommended) or P only (retro (a)+(b)). Honest projection with every lever working:
    11.2-12.6 wall min per film min (> 10); the 1-film-minute slice (plan step 4) is the checkpoint.
-2. Muse accounts acc_2d9dce62 and acc_c336dd85 are NEEDS_LOGIN (video speed needs >= 3 live accounts).
-3. farmer25_s3 master v2 review (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`, 253.2 s, 65/69 shots).
+2. farmer25_s3 master v2 review (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`, 253.2 s, 65/69 shots).
    Technical PASS only, not Owner acceptance. Open items: S027 QC_OVERRIDE, identity gate S009/S015/S022/S044/S052.
-4. s4 story bible states a Deborah-Andre relation the source does not.
+3. s4 story bible states a Deborah-Andre relation the source does not.
 
 ## s4 is stopped (coordinator decision 2026-11-29)
 - No r04, no stills/video, no code change on s4 until the Owner picks the scope above. Any rerun runs from a runtime
@@ -44,6 +43,11 @@ Updated: 2026-11-29, main a67ec7d0 (Muse probes done; ship-stable plan rev 2 wai
 ## In flight
 - Nothing running. Probes done: `MUSE_MULTIACTION_PROBE.md` (18 sends) and `MUSE_CHAIN_DIALOGUE_PROBE.md` (7 sends,
   Owner "tạm ổn"); their prompt rules R1-R5 and chain rule feed WP D. Speed WPs S1-S3 merged, flags OFF.
+- Muse accounts (2026-11-29): Owner added 4 (acc_993cd6c0, acc_731af8bd, acc_55398715, acc_524d3622), registered in
+  the broker (probed 100 %). 4 accounts with failed headless login parked NEEDS_LOGIN in the broker (acc_2d9dce62,
+  acc_c336dd85 ~70 % bonus left; acc_1dd1bc12, acc_bcad6f3c 0 %). FREE now: 4 new + acc_af885766 (13 % bonus).
+  acc_39d43480 / acc_7b96073f / acc_aecf92e2 (READY in Muse) are blocked by 3-day-old AMBIGUOUS farmer25_s2 leases
+  (S503/S504/S505): audited close via `lane intake --reconcile-no-result` after Muse recover-result --discover = WP S.
 - Next step on the Owner's scope answer: start WP P and WP S children (plan section 2), then WP D.
 
 ## Flags: open findings before ON (all flags are OFF on main by default)
