@@ -40,7 +40,7 @@ Shared file note: G1 (Q12) and G3 may both touch screenplay_compiler.py; the coo
 3. Merge each WP as it passes. 4. Benchmark all flags ON on a farmer sample. 5. Fix-back loop (1 round per WP).
 6. Owner: real production go.
 
-## Progress (2026-11-28 17:00, coordinator)
+## Progress (2026-11-28 18:00, coordinator)
 All flags OFF on main. Codex round cap reached for G1-G4/G6: fixes after the last round are verified by exact-repro
 tests only, not re-reviewed.
 | WP | State | Codex |
@@ -52,8 +52,17 @@ tests only, not re-reviewed.
 | G5 | merged 3f63ea9a | r2 0/0/0 (closed) |
 | G6 | merged 33cbc680 | r2 0/0/0 (closed); real FFmpeg master byte parity checked in the benchmark |
 | agy SDH | sdh-fix-r2 bbdc5bea merged | 4 rounds NO_HIGH; the 2 open Mediums fixed after (negation scope, "nearby") |
-| G7 | next: Codex implementer (G1/G2 now merged) + s3 director-insert finds L86/L89/L92 | - |
-| G8 (new) | gap-g8b session: still-stage presence/posture/OTS checks from s3 lessons L87-L94, flag gap_g8_v1 | - |
+| G7a | codex/gap-g7 a3aa3443 merged (L84 contractions, L85 narration leak, L89 stray-speech trim) | r1 1 High/3 Medium/1 Low fixed; r2 1 High fixed after the cap (positional expansion); r2 3 Medium OPEN (L85: false HARD on `I said, "Stay here."` / `Say "Go." Then wait.`, adverb before a first-person speech verb; miss on single/curly quote closed before attribution) |
+| G7b | 9bd4c3a4 merged (L86 arrival insert, L89 silent listener in director_pass, flag gap_g7b_v1) | r1 pending (combined G7b/G8/G9) |
+| G8 | c20850cd merged (still presence, still-row review, flag gap_g8_v1) | r1 pending |
+| G9 | b24b4b1d + assembly hold 68586ff0 merged (temporal objects, TEMPORAL_REVIEW_PENDING clears only on reviewer evidence covering each flagged span) | r1 pending |
+| test-rel r2 | c87de135 merged (disk gate, monkeypatch.undo, wall-clock QC bound) | - |
+Dry preprod, all flags ON (report branch 0e759f04, run on 91ddb94a without G6-G9): HARD open on s3 0 -> 29 (9
+SET_FACT_NAMES_CHARACTER real, 8 STORY_FIELDS_MISSING = s3 predates a1_fields, 8 SEGMENT_SPEAKER_MERGE, 4 ENTITY_*
+incl. "dog tags" false positive). s3 cannot be replayed as-is with all flags ON: the benchmark needs the authoring
+waves re-run or a fresh project. Fix-backs in progress: (a) ENTITY multi-word prop + remedy, (b) single-narrator rolling
+caption speaker split, (c) scene_boundary_v1 + director pass dropping a bound fill on a frozen project, (d) craft_s2
+double period, (e) `preprod review --code-only` traceback without beats.json.
 Wide run 2 on s2: 5424 passed; the 153 failures sat in tests/test_lane_runner.py + tests/test_round_b_halt.py under
 load with D: near full, 287 passed alone.
-Next: G7 + G8, then an all-flags-ON dry preprod run (no spend), then the all-flags benchmark on a farmer sample.
+Next: Codex r1 on G7b/G8/G9, merge fix-backs (a)-(e), then the all-flags benchmark on a re-authored or fresh farmer sample.
