@@ -43,6 +43,9 @@ def test_a_wind_up_and_its_contact_are_one_blow(text):
 @pytest.mark.parametrize("text", [
     "Andre shoves Bryce in the chest; Bryce swings his arms to keep his balance.",
     "Andre punches Bryce, who slams into the wall, his arm flailing.",
+    "Andre hits Bryce; Bryce hits his shoulder against the wall.",
+    "Andre hits him in the jaw, and Bryce hits his head on the door frame.",
+    "Andre punches Bryce; Bryce slams his back into the fence.",
 ])
 def test_the_receivers_recoil_is_no_second_blow(text):
     assert g1.blow_count(text) == 1
@@ -55,6 +58,9 @@ def test_the_receivers_recoil_is_no_second_blow(text):
     "Andre punches him in the jaw and swings at him again.",
     "Andre slams him into the wall and punches him in the gut.",
     "Andre lunges at Bryce, punches him in the gut and kicks him.",
+    "Andre hits him in the jaw; Bryce hits Andre in the ribs.",
+    "Andre hits him in the jaw; Bryce hits his shoulder against the wall, then hits Andre in the ribs.",
+    "Andre slams his fist into Bryce's face; Bryce slams his shoulder into Andre's chest.",
 ])
 def test_two_attacks_stay_two_blows(text):
     assert g1.blow_count(text) == 2
