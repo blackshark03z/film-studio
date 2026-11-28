@@ -176,6 +176,29 @@ def retire_kind(why: str) -> str:
     return "OTHER"
 
 
+QC_WORKERS_DEFAULT = 3   # SPEED WP S2: lane-qc threads when qc_parallel_v1 is on
+
+
+def _qc_parallel_on(plan: Mapping[str, Any]) -> bool:
+    """SPEED WP S2 flag of a loaded plan (load_plan sets world_rules.qc_parallel_v1 only when on)."""
+    return (plan.get("world_rules") or {}).get("qc_parallel_v1") is True
+
+
+def _qc_parallel_raw(raw: Mapping[str, Any]) -> bool:
+    """qc_parallel_v1 for a raw plan: the Muse project's story_bible.json world_rules only (muse_film resolved against
+    the plan cwd, as the subprocesses resolve it), the same source qc-audit reads, so runner and audit never disagree.
+    The plan's own world_rules do not turn it on. Unreadable bible = off."""
+    try:
+        film = Path(str(raw["muse_film"]))
+        if not film.is_absolute():
+            film = Path(str(raw.get("cwd") or os.getcwd())) / film
+        doc = json.loads((film / "story_bible.json").read_text(encoding="utf-8"))
+        wr = doc.get("world_rules") if isinstance(doc, dict) else None
+        return isinstance(wr, dict) and wr.get("qc_parallel_v1") is True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     """Validate a plan dict; returns a normalized copy. Raises PlanError."""
     if not isinstance(raw, Mapping):
@@ -237,6 +260,10 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     if (isinstance(producer_timeout, bool) or not isinstance(producer_timeout, (int, float))
             or not math.isfinite(producer_timeout) or producer_timeout < 0):
         raise PlanError("producer_timeout_s is a finite number >= 0")
+    qc_parallel = _qc_parallel_raw(raw)
+    qc_workers = raw.get("qc_workers", QC_WORKERS_DEFAULT) if qc_parallel else QC_WORKERS_DEFAULT
+    if isinstance(qc_workers, bool) or not isinstance(qc_workers, int) or not 1 <= qc_workers <= 8:
+        raise PlanError("qc_workers is an integer 1..8")
     canary_max_fail = raw.get("canary_max_fail", 10)
     if isinstance(canary_max_fail, bool) or not isinstance(canary_max_fail, int) or canary_max_fail < 1:
         raise PlanError("canary_max_fail is an integer >= 1")
@@ -248,7 +275,7 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     policy = raw.get("dep_policy", "done")
     if policy not in ("done", "finished"):
         raise PlanError("dep_policy is 'done' or 'finished'")
-    return {
+    out = {
         "film_root": str(raw["film_root"]), "muse_film": str(raw["muse_film"]), "muse_tag": str(raw["muse_tag"]),
         "python": str(raw["python"]), "cwd": str(raw["cwd"]) if raw.get("cwd") else None,
         "logs_dir": str(raw["logs_dir"]), "accounts": accounts, "waves": waves,
@@ -276,6 +303,7 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         "qc_scope": qc_scope,
         **({"world_rules": {"speed_t_v1": True}, "qc_full_audit": qc_full_audit,
             "producer_timeout_s": float(producer_timeout)} if speed_t else {}),
+        **({"qc_workers": qc_workers} if qc_parallel else {}),
         "qc_async": qc_async, "qc_async_retries": qc_async_retries, "spec_prune": spec_prune,
         # Muse video outage: one 1-shot canary wave at a time while it lasts, resend the outage-failed shots
         "outage_canary": bool(raw.get("outage_canary", True)), "outage_resend_max": outage_resend_max,
@@ -290,6 +318,9 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
         # D13: skip waves a crashed run of this plan already finished (same wave fingerprint, state DONE)
         "resume": bool(raw.get("resume", False)),
     }
+    if qc_parallel:   # SPEED WP S2: OFF leaves the plan dict as before
+        out["world_rules"] = {**out.get("world_rules", {}), "qc_parallel_v1": True}
+    return out
 
 
 def _gb(v: Any, name: str) -> float:
@@ -643,6 +674,12 @@ class LaneRunner:
         self._qc_queue: List[Dict[str, Any]] = []
         self._qc_ctx: Dict[str, Dict[str, Any]] = {}
         self._qc_closing = False
+        # SPEED WP S2 (story_bible world_rules.qc_parallel_v1; OFF = one lane-qc thread, nothing below changes): N QC
+        # workers; never two at once on one job dir; runner_state.json writes serialized (one shared tmp path)
+        self.qc_parallel = _qc_parallel_on(plan)
+        self._qc_inflight: Set[str] = set()
+        self._save_lock = threading.Lock()
+        self._save_seq = self._saved_seq = 0
         self.order = [w.wave_id for w in plan["waves"]]
         self.accounts: Dict[str, Account] = {a: Account(a) for a in plan["accounts"]}
         self.cond = threading.Condition()
@@ -678,6 +715,8 @@ class LaneRunner:
         is written: the file on disk still holds the previous run's rows."""
         if self._save_hold:
             return True
+        if self.qc_parallel:
+            return self._save_state_serialized()
         try:
             doc = self.summary()
             tmp = self.logs / "runner_state.json.tmp"
@@ -690,6 +729,28 @@ class LaneRunner:
             # (a run whose state never reached disk must not look like a clean one).
             self.state_write_error = f"{type(exc).__name__}: {exc}"[:200]
             return False
+
+    def _save_state_serialized(self) -> bool:
+        """qc_parallel_v1 (N QC threads save too): the snapshot is taken under ``cond`` (a wave's state and detail
+        change together under it, so no half-made transition is saved) and numbered; writes go one at a time (one tmp
+        path) and an older snapshot never replaces a newer one. Writing needs no ``cond``: callers may hold it."""
+        with self.cond:
+            self._save_seq += 1
+            seq = self._save_seq
+            text = json.dumps(self.summary(), indent=2, ensure_ascii=False) + "\n"
+        with self._save_lock:
+            if seq < self._saved_seq:
+                return True
+            try:
+                tmp = self.logs / "runner_state.json.tmp"
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, self.logs / "runner_state.json")
+                self._saved_seq = seq
+                self.state_write_error = ""
+                return True
+            except OSError as exc:
+                self.state_write_error = f"{type(exc).__name__}: {exc}"[:200]
+                return False
 
     def summary(self) -> Dict[str, Any]:
         wall = (self.clock() - self.t_start) if self.t_start else 0.0
@@ -1794,9 +1855,39 @@ class LaneRunner:
         self._finish(w, "DONE" if ok else "FAILED", ctx.get("out_wave"), None,
                      **{**dict(ctx.get("out_detail") or {}), "qc_intake_code": qc.get("code")})
 
+    def _qc_pick(self) -> Optional[Dict[str, Any]]:
+        """qc_parallel_v1: the next QC item (wave items before background items, FIFO) whose job dir no other worker is
+        running, taken off the queue and marked in flight; None when every queued item's job is in flight. Under cond."""
+        free = [i for i in self._qc_queue if not (i["jd"] and i["jd"] in self._qc_inflight)]
+        if not free:
+            return None
+        item = next((i for i in free if not i["bg"]), free[0])
+        self._qc_queue.remove(item)
+        if item["jd"]:
+            self._qc_inflight.add(item["jd"])
+        return item
+
     def _qc_worker(self) -> None:
-        """The one QC thread: wave items (QC_PENDING video waves) before background items (stills). Drains its queue
-        after a stop; exits once told to close and the queue is empty. Never touches a lease, the journal or custody."""
+        """The one QC thread (qc_parallel_v1: one of N): wave items (QC_PENDING video waves) before background items
+        (stills). Drains its queue after a stop; exits once told to close and the queue is empty. Never touches a lease,
+        the journal or custody."""
+        if self.qc_parallel:
+            while True:
+                with self.cond:
+                    item = None
+                    while True:
+                        item = self._qc_pick()
+                        if item is not None or (self._qc_closing and not self._qc_queue):
+                            break
+                        self.cond.wait(timeout=5.0)
+                    if item is None:
+                        return
+                try:
+                    self._qc_item(item)
+                finally:
+                    with self.cond:
+                        self._qc_inflight.discard(item["jd"])
+                        self.cond.notify_all()
         while True:
             with self.cond:
                 while not self._qc_queue and not self._qc_closing:
@@ -1805,25 +1896,29 @@ class LaneRunner:
                     return
                 item = next((i for i in self._qc_queue if not i["bg"]), self._qc_queue[0])
                 self._qc_queue.remove(item)
-            w = self.waves.get(item["wid"])
-            if w is None:
-                continue
-            got: Optional[Dict[str, Any]] = None
-            try:
-                got = self._qc_attempts(w, "", item["jd"])
-            except Exception:   # noqa: BLE001 - a QC bug must not strand a QC_PENDING wave: QC_UNVERIFIED below
-                got = None
-            if item["bg"] or w.state != "QC_PENDING":
-                continue
-            try:
-                self._qc_finish_wave(w, got)
-            except Exception as exc:   # noqa: BLE001 - never leave the wave QC_PENDING (workers would wait forever)
-                with self.cond:
-                    w.state = "FAILED"
-                    w.detail.update(reason=f"QC_UNVERIFIED: {type(exc).__name__}: {exc}"[:200], qc_unverified=True)
-                    self._sweep()
-                    self.cond.notify_all()
-                self._save_state()
+            self._qc_item(item)
+
+    def _qc_item(self, item: Mapping[str, Any]) -> None:
+        """Run one QC item: the job's plain intake, then (a QC_PENDING wave) its finish."""
+        w = self.waves.get(item["wid"])
+        if w is None:
+            return
+        got: Optional[Dict[str, Any]] = None
+        try:
+            got = self._qc_attempts(w, "", item["jd"])
+        except Exception:   # noqa: BLE001 - a QC bug must not strand a QC_PENDING wave: QC_UNVERIFIED below
+            got = None
+        if item["bg"] or w.state != "QC_PENDING":
+            return
+        try:
+            self._qc_finish_wave(w, got)
+        except Exception as exc:   # noqa: BLE001 - never leave the wave QC_PENDING (workers would wait forever)
+            with self.cond:
+                w.state = "FAILED"
+                w.detail.update(reason=f"QC_UNVERIFIED: {type(exc).__name__}: {exc}"[:200], qc_unverified=True)
+                self._sweep()
+                self.cond.notify_all()
+            self._save_state()
 
     def _attempt(self, w: Wave, acct: str) -> str:
         """Run one attempt. Returns 'done' | 'requeue' | 'requeue_exclude' | 'wait:<s>' | 'busy' | 'retire:<why>'."""
@@ -2727,9 +2822,16 @@ class LaneRunner:
             self._timing("lane_producer_timeout_unenforced", self.clock(), self.clock(), "WARN")
         self._save_state()
         qc_thread = None
+        qc_threads: List[threading.Thread] = []
         if self.plan["qc_async"] or self._qc_queue:   # Codex pre-1 M4: also when a QC_PENDING wave was restored
-            qc_thread = threading.Thread(target=self._qc_worker, name="lane-qc", daemon=True)
-            qc_thread.start()
+            if self.qc_parallel:   # SPEED WP S2: N workers, never two on one job dir
+                qc_threads = [threading.Thread(target=self._qc_worker, name=f"lane-qc-{n}", daemon=True)
+                              for n in range(1, int(self.plan.get("qc_workers", QC_WORKERS_DEFAULT)) + 1)]
+            else:
+                qc_threads = [threading.Thread(target=self._qc_worker, name="lane-qc", daemon=True)]
+            qc_thread = qc_threads[0]
+            for t in qc_threads:
+                t.start()
         threads = [threading.Thread(target=self._worker, args=(a,), name=f"lane-{a}", daemon=True)
                    for a in self.accounts]
         for t in threads:
@@ -2740,7 +2842,8 @@ class LaneRunner:
             with self.cond:
                 self._qc_closing = True
                 self.cond.notify_all()
-            qc_thread.join()
+            for t in qc_threads:
+                t.join()
         for w in [x for x in list(self.waves.values()) if x.state == "QC_PENDING"]:   # only a bug leaves one
             self._qc_finish_wave(w, None)
         self._drain_qc()
