@@ -56,6 +56,7 @@ try:
     from .core import still_presence as _still_presence
     from .core import take_review as _take_review
     from .core import take_verdict as _take_verdict
+    from .core import trim_quality as _trim_quality
     from .core import stage_timings
     from .core.headless_muse_client import (
         GenerationFailedException,
@@ -88,6 +89,7 @@ except ImportError:
     from core import still_presence as _still_presence
     from core import take_review as _take_review
     from core import take_verdict as _take_verdict
+    from core import trim_quality as _trim_quality
     from core import stage_timings
     from core.headless_muse_client import (
         GenerationFailedException,
@@ -1498,6 +1500,8 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
                 qc_shot = {**qc_shot, "take_drift_gate": drift_key}
             if _gap_g7_on(bible):   # gap_g7_v1: contraction-aware negation + silent-shot trim candidate (default OFF)
                 qc_shot = {**qc_shot, "world_rules": {"gap_g7_v1": True}, "gap_g7": FilmQCEngine.GAP_G7_VERSION}
+            if _trim_quality.enabled(bible):   # trim_by_quality_v1: longest passing window (default OFF, cache key)
+                qc_shot = {**qc_shot, _trim_quality.SHOT_KEY: _trim_quality.VERSION}
             shots_with_cands.append((qc_shot, eligible, strip_p, min_dur, render_fp))
 
     # Incremental audit: a candidate's `evaluate_generated_clip` result is reused from the cache while its key (engine

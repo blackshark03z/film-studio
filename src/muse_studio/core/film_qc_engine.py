@@ -29,10 +29,12 @@ from PIL import Image, ImageDraw
 
 try:
     from . import exposure as exposure_mod
+    from . import trim_quality as trim_quality_mod
     from .keyframe_composer import KeyframeComposer
     from .staging import is_legacy_generated_cutaway
 except ImportError:
     from core import exposure as exposure_mod
+    from core import trim_quality as trim_quality_mod
     from core.keyframe_composer import KeyframeComposer
     from core.staging import is_legacy_generated_cutaway
 
@@ -2229,6 +2231,123 @@ class FilmQCEngine:
         return base
 
     @classmethod
+    def _trim_by_quality(cls, shot_spec: Dict[str, Any], metrics: Dict[str, Any], defects: List[str], *,
+                         trim_in: float, trim_out: float, duration: float, staging_kind: Any, has_dialogue: bool,
+                         speech_start_s: Optional[float], speech_end_s: Optional[float], keeps_business: bool,
+                         motion_res: Dict[str, Any], spatial_res: Dict[str, Any], min_duration_s: float,
+                         has_hand_action: bool, defensive_trim_out_s: Optional[float],
+                         repeat_cap_out_s: Optional[float], drift_cap_s: Optional[float], drift_samples: Any,
+                         drift_kf: Any, drift_exc: Any, face_gate_raw: Optional[Dict[str, Any]],
+                         face_gate_res: Optional[Dict[str, Any]]) -> Tuple[float, float, Optional[Dict[str, Any]]]:
+        """trim_by_quality_v1: the longest window inside the measured clean bounds (see core/trim_quality.py).
+
+        Returns ``(trim_in, trim_out, face_gate_res)``; the inputs come back unchanged unless every precondition holds and
+        the face / take-drift re-judge on the longer window gives the same verdict with no new warning."""
+        _tq = trim_quality_mod
+
+        def keep(reason: str) -> Tuple[float, float, Optional[Dict[str, Any]]]:
+            metrics["trim_by_quality"] = {"version": _tq.VERSION, "action": "kept", "base_trim_in_s": round(trim_in, 2),
+                                          "base_trim_out_s": round(trim_out, 2), "trim_in_s": round(trim_in, 2),
+                                          "trim_out_s": round(trim_out, 2), "reason": reason}
+            return trim_in, trim_out, face_gate_res
+
+        hard = metrics.get("hard_cuts")
+        stray = metrics.get("stray_speech_qc") or {}
+        if staging_kind == "source_action":
+            return keep("source action keeps its authored window")
+        if defects:
+            return keep("take already has a defect")
+        if not isinstance(hard, dict) or "hard_cuts_error" in metrics or "motion_error" in metrics:
+            return keep("hard cuts or motion not measured")
+        if shot_spec.get("take_drift_gate") and (drift_exc is not None or not drift_samples):
+            return keep("take drift not measured")
+        if (face_gate_raw or {}).get("characters") and (face_gate_res or {}).get("status") == "NOT_RUN":
+            return keep("face gate not run")
+        speech: Optional[Tuple[float, float]] = None
+        if has_dialogue:
+            if speech_end_s is None:
+                return keep("no measured speech span")
+            speech = (float(speech_start_s or 0.0), float(speech_end_s))
+            lower = 0.0
+            early = motion_res.get("early_transition_cut_s")
+            if keeps_business:
+                lower = float(trim_in)          # the window already opens with the business
+            else:
+                if early is not None and (speech_start_s is None or speech_start_s >= 1.10):
+                    lower = max(lower, float(early))
+                if spatial_res.get("settled_in_s") is not None:
+                    lower = max(lower, float(spatial_res["settled_in_s"]))
+            upper_dlg = cls.reaction_tail_out_s(
+                trim_out, speech_end_s=float(speech_end_s), tail_s=_tq.DIALOGUE_MAX_HOLD_S, duration=duration,
+                caps=(defensive_trim_out_s, repeat_cap_out_s, metrics.get("face_identity_suggested_trim_out_s"),
+                      drift_cap_s),
+                cuts=hard.get("cuts") or [], pauses=(metrics.get("dialogue_qc") or {}).get("pauses") or [])
+            caps: List[Optional[float]] = [upper_dlg]
+        else:
+            s_in, s_out = spatial_res.get("settled_in_s"), spatial_res.get("settled_out_s")
+            if s_in is None or s_out is None or spatial_res.get("has_internal_cut"):
+                return keep("no settled span measured")
+            if stray.get("error"):
+                return keep("stray speech not checked")
+            lower = float(s_in)
+            caps = [float(s_out), drift_cap_s, metrics.get("face_identity_suggested_trim_out_s"), repeat_cap_out_s]
+        blocked: List[Tuple[float, float]] = []
+        for c in hard.get("cuts") or []:
+            t = float(c["t"])
+            blocked.append((t - cls.HARD_CUT_MARGIN_S, t + cls.HARD_CUT_MARGIN_S))
+        if not has_dialogue:
+            for w in stray.get("words") or []:
+                if isinstance(w, dict) and _tq._num(w.get("start")) is not None and _tq._num(w.get("end")) is not None:
+                    blocked.append((float(w["start"]) - _tq.WORD_MARGIN_S, float(w["end"]) + _tq.WORD_MARGIN_S))
+        spike = motion_res.get("hand_spike_time_s")
+        if has_hand_action and spike is not None and (not has_dialogue or not trim_in <= float(spike) <= trim_out):
+            blocked.append((float(spike) - _tq.WORD_MARGIN_S, float(spike) + _tq.WORD_MARGIN_S))
+
+        judge_face = None
+        if (face_gate_raw or {}).get("characters") and face_gate_res is not None:
+            from studio_face import face_identity as _fid
+            status = face_gate_res.get("status")
+
+            def judge_face(a: float, b: float) -> Tuple[bool, Optional[float], Any]:
+                judged = _fid.rejudge(face_gate_raw, needed_s=float(b), from_s=float(a))
+                hint = judged.get("suggested_trim_out_s")
+                return judged.get("status") == status, (float(hint) if hint is not None else None), judged
+
+        judge_drift = None
+        if shot_spec.get("take_drift_gate"):
+            from studio_face import take_drift as _td
+
+            def _sig(res: Dict[str, Any]) -> Tuple[int, int, int]:
+                g4 = res.get("version") in (_td.G4_VERSION, _td.G4_CRAFT_VERSION)
+                return (len(_td.pipeline_text(res)), len(res.get("warnings") or []) if g4 else 0,
+                        1 if _td.unchecked_reason(res) else 0)
+
+            base_sig = _sig(_td.judge(shot_spec, drift_samples, (float(trim_in), float(trim_out)), drift_kf))
+
+            def judge_drift(a: float, b: float) -> Tuple[bool, Any]:
+                res = _td.judge(shot_spec, drift_samples, (float(a), float(b)), drift_kf)
+                sig = _sig(res)
+                return (not _td.defect_text(res) and all(x <= y for x, y in zip(sig, base_sig))), res
+
+        try:
+            rec = _tq.extend_window(base=(trim_in, trim_out), duration=duration, has_dialogue=has_dialogue,
+                                    min_keep_s=min_duration_s, lower=lower, caps=caps, blocked=blocked, speech=speech,
+                                    judge_face=judge_face, judge_drift=judge_drift)
+        except Exception as e:   # recorded; the judged window stays
+            return keep(f"error: {type(e).__name__}: {e}"[:200])
+        face, _drift = rec.pop("face"), rec.pop("drift")
+        metrics["trim_by_quality"] = rec
+        if rec["action"] != "extended":
+            return trim_in, trim_out, face_gate_res
+        trim_in, trim_out = float(rec["trim_in_s"]), float(rec["trim_out_s"])
+        if face is not None:
+            face_gate_res = metrics["face_identity"] = face
+        tw = metrics["trim_window"]
+        tw["trim_in_s"], tw["trim_out_s"] = round(trim_in, 2), round(trim_out, 2)
+        tw["trimmed_duration_s"] = round(max(0.1, trim_out - trim_in), 2)
+        return trim_in, trim_out, face_gate_res
+
+    @classmethod
     def evaluate_generated_clip(
         cls,
         clip_path: Path,
@@ -2719,6 +2838,19 @@ class FilmQCEngine:
                 trim_out = out_s
                 metrics["trim_window"]["trim_out_s"] = round(trim_out, 2)
                 metrics["trim_window"]["trimmed_duration_s"] = round(max(0.1, trim_out - trim_in), 2)
+
+        # trim_by_quality_v1 (world_rules flag, per-shot key `trim_by_quality`; absent = OFF, nothing runs): keep the longest
+        # window every gate passes instead of the planned target. Face and take drift are re-judged on the longer window;
+        # any change keeps the window above. Recorded in metrics only (no warning: warnings move best-of-N ranking).
+        if shot_spec.get("trim_by_quality"):
+            trim_in, trim_out, face_gate_res = cls._trim_by_quality(
+                shot_spec, metrics, defects, trim_in=trim_in, trim_out=trim_out, duration=duration,
+                staging_kind=staging_kind, has_dialogue=has_dialogue, speech_start_s=speech_start_s,
+                speech_end_s=speech_end_s, keeps_business=keeps_business, motion_res=motion_res,
+                spatial_res=spatial_res, min_duration_s=float(min_duration_s), has_hand_action=has_hand_action,
+                defensive_trim_out_s=defensive_trim_out_s, repeat_cap_out_s=repeat_cap_out_s, drift_cap_s=drift_cap_s,
+                drift_samples=drift_samples, drift_kf=drift_kf, drift_exc=drift_exc, face_gate_raw=face_gate_raw,
+                face_gate_res=face_gate_res)
 
         # Gate 3F: take drift (world_rules.take_drift_gate_v1, per-shot key `take_drift_gate`; absent = OFF, nothing runs).
         # The KEPT window (after trim / reaction tail) is judged against the keyframe / plan: size by chained ORB zoom since

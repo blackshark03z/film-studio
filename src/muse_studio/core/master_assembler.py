@@ -41,6 +41,7 @@ try:
     from . import foley_timing as foley_timing_mod
     from . import scene_grade as scene_grade_mod
     from . import otio_export
+    from . import trim_quality as trim_quality_mod
     from .srt_export import publish_delivered_srt
 except ImportError:
     from core.cinema_audio_engine import CinemaAudioEngine, VoiceTimbreMatcher
@@ -50,6 +51,7 @@ except ImportError:
     from core import foley_timing as foley_timing_mod
     from core import scene_grade as scene_grade_mod
     from core import otio_export
+    from core import trim_quality as trim_quality_mod
     from core.srt_export import publish_delivered_srt
 
 
@@ -101,6 +103,41 @@ class MasterAssembler:
     @staticmethod
     def format_srt_time(seconds: float) -> str:
         return DeliveryPackager.format_srt_time(seconds)
+
+    @staticmethod
+    def _place_narration_lane(lane_items: List[Dict[str, Any]], narration_vo: Dict[str, Tuple[Path, float]],
+                              shot_timeline: List[Dict[str, Any]], usable_shots: List[Dict[str, Any]],
+                              dialogue_seg_specs: List[Dict[str, Any]], srt_shot_specs: List[Dict[str, Any]],
+                              sdh_shot_specs: List[Dict[str, Any]], *, film_end_s: float,
+                              qc_warnings: List[str]) -> Dict[str, Any]:
+        """trim_by_quality_v1: put each HYBRID_VO voice-over on the narration lane (core/trim_quality.py).
+
+        Adds one dialogue-stem segment per VO at its lane start, moves the VO's narration cue there, and warns when a VO
+        runs past the last shot or over a spoken line of another shot."""
+        plan = trim_quality_mod.plan_narration_lane(lane_items, film_end_s=film_end_s)
+        placed = {p["shot_id"]: p for p in plan["placements"]}
+        for p in plan["placements"]:
+            wav, dur = narration_vo[p["shot_id"]]
+            dialogue_seg_specs.append({"wav_path": wav, "start_s": p["start_s"], "duration_s": dur,
+                                       "pre_lap_wav": None, "post_lap_wav": None})
+        spoken = {str(s["shot_id"]) for s in usable_shots if str(s.get("dialogue") or "").strip()}
+        overlaps: List[str] = []
+        for p in plan["placements"]:
+            for row in shot_timeline:
+                if row["shot_id"] in spoken and row["shot_id"] != p["shot_id"] and (
+                        p["start_s"] < row["start_s"] + row["duration_s"] and p["end_s"] > row["start_s"]):
+                    overlaps.append(f"{p['shot_id']}->{row['shot_id']}")
+        for spec in list(srt_shot_specs) + list(sdh_shot_specs):
+            p = placed.get(spec.get("shot_id"))
+            if p is None or spec.get("shot_id") in spoken or not spec.get("text"):
+                continue
+            spec.update({"timeline_start_s": p["start_s"], "seg_dur_s": round(p["end_s"] - p["start_s"], 3),
+                         "trim_in_s": 0.0, "words": []})
+        if plan["overrun_s"] > 0:
+            qc_warnings.append(f"narration_overrun:{plan['overrun_s']:.2f}s past the last shot")
+        for o in overlaps:
+            qc_warnings.append(f"narration_overlaps_dialogue:{o}")
+        return {**plan, "dialogue_overlaps": overlaps}
 
     @staticmethod
     def _probe_duration(media_path: Path) -> float:
@@ -1139,6 +1176,8 @@ class MasterAssembler:
         foley_action_on = foley_timing_mod.enabled(story_bible)   # foley_on_action_v1: default OFF
         foley_timing_log: Dict[str, str] = {}
         scene_grade_on = scene_grade_mod.enabled(story_bible)   # scene_grade_v1: default OFF
+        tq_on = trim_quality_mod.enabled(story_bible)   # trim_by_quality_v1: default OFF
+        narration_vo: Dict[str, Tuple[Path, float]] = {}   # HYBRID_VO shot -> (lane wav, VO seconds), flag ON only
         if include_narration_in_srt is None:
             include_narration_in_srt = bool(wr_cfg.get("srt_include_narration"))
         dissolve_len = cls.DISSOLVE_S if dissolve_s is None else max(0.0, float(dissolve_s))
@@ -1271,7 +1310,8 @@ class MasterAssembler:
                     ceiling = raw_dur - trim_in
                     if tw.get("drift_cap_s") is not None:   # take_drift_gate_v1: never stretch into the drifted span
                         ceiling = max(clip_dur, min(ceiling, float(tw["drift_cap_s"]) - trim_in))
-                    clip_dur = min(ceiling, max(clip_dur, vo_dur + 0.4))
+                    if not tq_on:
+                        clip_dur = min(ceiling, max(clip_dur, vo_dur + 0.4))
 
             # DI Color Match + Mood Grade + 35mm Grain + Smooth Transition Fade-in/out + Virtual Camera Rig
             sc_key = exposure_mod.scene_color_key(s)
@@ -1355,6 +1395,20 @@ class MasterAssembler:
             pre_lap_wav: Optional[Path] = None
             post_lap_wav: Optional[Path] = None
             has_raw_audio = cls._probe_has_audio(raw_clip)
+            lane_vo = tq_on and vo_file is not None
+            if lane_vo:
+                # trim_by_quality_v1: the picture keeps its passing window; the VO runs on the narration lane (it may
+                # span the next shots) and the shot's own audio is silence, as when the VO replaced it
+                lane_wav = audio_dir / f"vo_lane_{sid}.wav"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(vo_file), "-af", CinemaAudioEngine.build_dialogue_cleanup_af(clip_dur=vo_dur),
+                     "-ar", "48000", "-ac", "2", str(lane_wav)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                )
+                narration_vo[sid] = (lane_wav, float(vo_dur))
+                vo_file = None
 
             if vo_file is not None:
                 af_vo = (
@@ -1367,7 +1421,7 @@ class MasterAssembler:
                     stderr=subprocess.DEVNULL,
                     check=True,
                 )
-            elif has_raw_audio:
+            elif has_raw_audio and not lane_vo:
                 af_dlg = CinemaAudioEngine.build_dialogue_cleanup_af(clip_dur=clip_dur)
                 subprocess.run(
                     [
@@ -1518,6 +1572,8 @@ class MasterAssembler:
             elif jl_speech_on and vo_file is not None:
                 # TTS replaces the raw speech and starts at the kept window's first frame.
                 speech_words = [{"start": trim_in, "end": trim_in + min(vo_dur, clip_dur)}]
+            if lane_vo:
+                speech_words = []   # the shot carries no speech of its own; its VO is on the narration lane
             norm_jobs.append({
                 "shot": s,
                 "shot_id": sid,
@@ -1649,6 +1705,7 @@ class MasterAssembler:
         else:
             jl_laps = jl_speech_mod.laps_for_boundaries(norm_jobs) if jl_speech_on else []
 
+        lane_items: List[Dict[str, Any]] = []
         for idx_job, (job, actual_seg_dur) in enumerate(zip(norm_jobs, norm_durs)):
             s = job["shot"]
             sid = job["shot_id"]
@@ -1695,6 +1752,8 @@ class MasterAssembler:
             if ov_out > 0.0:
                 spec["edge_out_s"] = ov_out
             dialogue_seg_specs.append(spec)
+            if sid in narration_vo:
+                lane_items.append({"shot_id": sid, "shot_start_s": seg_start, "vo_dur_s": narration_vo[sid][1]})
 
             loc_id = str(s.get("location") or "LOC_UNKNOWN")
             ambience_segments.append((seg_start, actual_seg_dur, loc_id))
@@ -1763,6 +1822,12 @@ class MasterAssembler:
             })
 
             timeline_cursor_s = seg_start + actual_seg_dur
+
+        narration_lane: Optional[Dict[str, Any]] = None
+        if tq_on:
+            narration_lane = cls._place_narration_lane(
+                lane_items, narration_vo, shot_timeline, usable_shots, dialogue_seg_specs, srt_shot_specs,
+                sdh_shot_specs, film_end_s=timeline_cursor_s, qc_warnings=qc_warnings)
 
         if with_titles:
             credits_mp4 = norm_dir / "99_end_credits.mp4"
@@ -2071,6 +2136,12 @@ class MasterAssembler:
         }
         if foley_action_on:
             report["foley_timing"] = foley_timing_log   # shot -> "motion" | "even"
+        if tq_on:
+            report["trim_by_quality"] = {
+                "version": trim_quality_mod.VERSION,
+                "narration_lane": narration_lane,
+                "kept": trim_quality_mod.timeline_report(shot_timeline, qc_reports),
+            }
         exposure = exposure_mod.exposure_report(
             {job["shot_id"]: y for job, y in zip(norm_jobs, clip_means)},
             {job["shot_id"]: d for job, d in zip(norm_jobs, norm_durs)},
