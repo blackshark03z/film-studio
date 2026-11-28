@@ -291,6 +291,9 @@ def _judge(rec: Mapping[str, Any], facts: Mapping[str, Any], qc: Optional[Mappin
         return "PASS", ""
     kept = _span(rec.get("kept_span"))
     cut = facts["cut_span"]
+    picked = _span(rec.get("trim_window"))
+    if picked is not None:   # trim_by_quality_v1: the master cuts the picked window (re-validated at assemble)
+        cut = {"start_s": picked[0], "end_s": picked[1]}
     if kept is None:
         return "FLAGGED_NO_SPAN", "a FLAGGED take needs a recorded kept span (start_s < end_s)"
     if cut["end_s"] is None:
@@ -418,12 +421,13 @@ def parse_evidence(text: str) -> Dict[str, Any]:
 def record(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path],
            reports: Optional[Mapping[str, Any]], shot: str, verdict: str, reviewer: str,
            reviewer_evidence: Iterable[Mapping[str, Any]] = (), kept_span: Optional[Tuple[float, float]] = None,
-           self_review: bool = False) -> Dict[str, Any]:
+           self_review: bool = False, trim_window: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Write one take's verdict file, bound to the clip and cut span that exist NOW, with the QC evidence measured from
     its record plus the reviewer's own items. ValueError (nothing written) for an unknown shot / verdict, a reviewer that
     is not one token, a verdict milder than the measured evidence (``fail`` can never be recorded milder than FAIL; ``flag``
     needs a reviewer evidence item that resolves it), FLAGGED without a usable kept span, no evidence, an unreadable
-    clip, or an existing verdict file that cannot be read."""
+    clip, or an existing verdict file that cannot be read. ``trim_window`` (trim_by_quality_v1) is the reviewer's picked
+    window, already validated by the caller; it is stored as given."""
     verdict = str(verdict or "").upper()
     if verdict not in VERDICTS:
         raise ValueError(f"verdict must be one of {'/'.join(VERDICTS)}, got {verdict!r}")
@@ -474,5 +478,7 @@ def record(project: Path, manifest: Mapping[str, Any], clips: Mapping[str, Path]
                            "reviewer": reviewer, "reviewed_at": stamp, "self_review": bool(self_review)}
     if span:
         rec["kept_span"] = span
+    if trim_window is not None:
+        rec["trim_window"] = dict(trim_window)
     _write(path, rec, expected)
     return rec

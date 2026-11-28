@@ -1500,7 +1500,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None) -> int:
                 qc_shot = {**qc_shot, "take_drift_gate": drift_key}
             if _gap_g7_on(bible):   # gap_g7_v1: contraction-aware negation + silent-shot trim candidate (default OFF)
                 qc_shot = {**qc_shot, "world_rules": {"gap_g7_v1": True}, "gap_g7": FilmQCEngine.GAP_G7_VERSION}
-            if _trim_quality.enabled(bible):   # trim_by_quality_v1: longest passing window (default OFF, cache key)
+            if _trim_quality.enabled(bible):   # trim_by_quality_v1: record whole-take trim facts (default OFF, cache key)
                 qc_shot = {**qc_shot, _trim_quality.SHOT_KEY: _trim_quality.VERSION}
             shots_with_cands.append((qc_shot, eligible, strip_p, min_dur, render_fp))
 
@@ -2259,14 +2259,69 @@ def cmd_take_verdict(args) -> int:
         if args.kept_start is not None or args.kept_end is not None:
             kept = (float(args.kept_start if args.kept_start is not None else 0.0),
                     float(args.kept_end if args.kept_end is not None else float("nan")))
+        window = None
+        w_start, w_end = getattr(args, "window_start", None), getattr(args, "window_end", None)
+        w_reason = getattr(args, "window_reason", None) or ""
+        if w_start is not None or w_end is not None:   # trim_by_quality_v1: the picked window
+            if not _trim_quality.enabled(_bible):
+                raise ValueError("--window-start/--window-end need world_rules.trim_by_quality_v1")
+            facts = _trim_quality.facts_of_record((reports or {}).get(args.shot or ""))
+            problems = _trim_quality.validate_window(facts, w_start, w_end, reason=w_reason, evidence=own)
+            if problems:
+                raise ValueError("TRIM_WINDOW_REJECTED: " + "; ".join(problems))
+            window = _trim_quality.window_record(facts or {}, w_start, w_end, w_reason)
         rec = _take_verdict.record(pdir, manifest, clips, reports, args.shot or "", args.verdict or "",
-                                   args.reviewer or "", own, kept, self_review=bool(args.self_review))
+                                   args.reviewer or "", own, kept, self_review=bool(args.self_review),
+                                   trim_window=window)
     except (ValueError, TypeError, OverflowError) as exc:
         print(json.dumps({"success": False, "error": "TAKE_VERDICT_INVALID", "message": str(exc)}, ensure_ascii=False))
         return 2
     print(json.dumps({"success": True, "shot": args.shot, "verdict": rec["verdict"],
                       "evidence_items": len(rec["evidence"])}, ensure_ascii=False))
     return 0
+
+
+def cmd_trim_facts(args) -> int:
+    """trim_by_quality_v1: per kept take, the whole-take hard facts the QC recorded (forbidden spans, dialogue lines,
+    stray words) as JSON plus one timestamped contact sheet (<= 1280 px). Reads the QC record only; writes
+    <project>/trim_facts/. The reviewer picks the window from these and records it with `take-verdict record
+    --window-start/--window-end`."""
+    import subprocess
+    pdir = Path(args.project_dir)
+    manifest, bible = _load_manifest_and_bible(pdir)
+    if not _trim_quality.enabled(bible):
+        print(json.dumps({"enabled": False}))
+        return 0
+    try:
+        clips, reports = _kept_takes(pdir, manifest)
+    except ValueError as exc:
+        print(json.dumps({"success": False, "error": "TRIM_FACTS_INVALID", "message": str(exc)}, ensure_ascii=False))
+        return 2
+    out_dir = pdir / "trim_facts"
+    rows: Dict[str, Any] = {}
+    for sid, clip in clips.items():
+        if args.shot and sid != args.shot:
+            continue
+        facts = _trim_quality.facts_of_record((reports or {}).get(sid))
+        if facts is None:
+            rows[sid] = {"error": "no trim facts: re-run qc-audit with trim_by_quality_v1 on"}
+            continue
+        stem = _take_verdict.verdict_path(out_dir, sid).stem
+        out_dir.mkdir(parents=True, exist_ok=True)
+        facts_path = out_dir / f"{stem}.json"
+        facts_path.write_text(json.dumps(facts, indent=2, ensure_ascii=False), encoding="utf-8")
+        row: Dict[str, Any] = {"facts": str(facts_path), "current": facts["current"], "measured": facts["measured"],
+                               "forbidden": len(facts["forbidden"]), "unmeasured": facts["unmeasured"]}
+        try:
+            row["sheet"] = _trim_quality.write_sheet(Path(clip), out_dir / f"{stem}.jpg", facts)["sheet"]
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            row["error"] = f"contact sheet: {type(exc).__name__}: {exc}"[:200]
+        rows[sid] = row
+    if args.shot and args.shot not in rows:
+        rows[args.shot] = {"error": "not a kept take of this film"}
+    ok = not any("error" in r for r in rows.values())
+    print(json.dumps({"success": ok, "dir": str(out_dir), "shots": rows}, indent=2, ensure_ascii=False))
+    return 0 if ok else 1
 
 
 def cmd_temporal_check(args) -> int:
@@ -2389,6 +2444,7 @@ def _assemble(args) -> int:
                                   "message": "every scene row is recorded CUT: nothing is left to assemble."}, indent=2))
                 return 1
 
+    tq_cap_reports = qc_reports   # trim_by_quality_v1: only a measured drift cap limits a picked window
     if _take_review.enabled(bible):
         # take_drift_gate_v1: a kept take the gate did not really judge needs a verdict on its kept span first.
         statuses = _take_review.check(pdir, manifest, clip_map, qc_reports)
@@ -2427,6 +2483,16 @@ def _assemble(args) -> int:
                            "record`; FAIL is retaken, not assembled. Nothing was assembled.",
             }, indent=2, ensure_ascii=False))
             return 1
+        if _trim_quality.enabled(bible):   # trim_by_quality_v1: the reviewer's picked window, validated again now
+            qc_reports, tq_held = _trim_quality.apply_windows(
+                qc_reports, statuses, {sid: _take_verdict._read(_take_verdict.verdict_path(pdir, sid)) or {}
+                                       for sid in statuses}, _take_verdict.OK_STATUSES, cap_reports=tq_cap_reports)
+            if tq_held:
+                print(json.dumps({"success": False, "error": "TRIM_WINDOW_REJECTED", "shots": tq_held,
+                                  "message": f"{len(tq_held)} picked window(s) fail validation; record a valid window "
+                                             "(or none) with `take-verdict <project> record`. Nothing was assembled."},
+                                 indent=2, ensure_ascii=False))
+                return 1
         qc_reports = _take_verdict.capped_reports(qc_reports, _take_verdict.kept_flagged(statuses))
         tv_statuses = statuses
     else:
@@ -3037,7 +3103,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_tv.add_argument("--kept-start", type=float, default=None, help="record FLAGGED: start (s) of the span that is kept")
     p_tv.add_argument("--kept-end", type=float, default=None, help="record FLAGGED: end (s) of the span that is kept")
     p_tv.add_argument("--self-review", action="store_true", help="record: the reviewer made the material (self_review=yes)")
+    p_tv.add_argument("--window-start", type=float, default=None,
+                      help="record (trim_by_quality_v1): start (s) of the window the reviewer picks")
+    p_tv.add_argument("--window-end", type=float, default=None,
+                      help="record (trim_by_quality_v1): end (s) of the window the reviewer picks")
+    p_tv.add_argument("--window-reason", default=None,
+                      help="record (trim_by_quality_v1): why the picked window is shorter than the QC window")
     p_tv.set_defaults(func=cmd_take_verdict)
+
+    p_tf = sub.add_parser("trim-facts", help="trim_by_quality_v1: whole-take hard facts + one timestamped contact sheet "
+                                             "per kept take, for the reviewer who picks the window")
+    p_tf.add_argument("project_dir")
+    p_tf.add_argument("--shot", default=None, help="only this shot id")
+    p_tf.set_defaults(func=cmd_trim_facts)
 
     p_tc = sub.add_parser("temporal-check", help="gap_g9_v1: objects appearing / morphing inside each kept take's used "
                                                  "window -> TEMPORAL_REVIEW.json + sheets (never a PASS)")
