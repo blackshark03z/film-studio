@@ -2244,6 +2244,33 @@ def cmd_take_verdict(args) -> int:
     return 0
 
 
+def cmd_temporal_check(args) -> int:
+    """gap_g9_v1 (L88): temporal object-consistency check on the used window of every kept take.
+
+    Flag OFF: prints ``enabled: false`` and writes nothing. Flag ON: writes TEMPORAL_REVIEW.json + window sheets and exits 1
+    when a take needs a reviewer (WARN / REVIEW_REQUIRED / UNKNOWN). Never a PASS: NO_SIGNAL is the best status."""
+    from studio_face import temporal_objects as _temporal
+    pdir = Path(args.project_dir)
+    manifest, bible = _load_manifest_and_bible(pdir)
+    if not _temporal.enabled(bible):
+        print(json.dumps({"enabled": False, "flag": _temporal.FLAG}, ensure_ascii=False))
+        return 0
+    try:
+        clips, reports = _kept_takes(pdir, manifest)
+    except ValueError as exc:
+        print(json.dumps({"success": False, "error": "TEMPORAL_CHECK_INVALID", "message": str(exc)}, ensure_ascii=False))
+        return 2
+    result = _temporal.check_project(pdir, clips, reports, shots=args.shot or None)
+    held = _temporal.blocking(result)
+    summary = {sid: {"status": r["status"], "window": r["window"],
+                     "events": [f'{e["code"]} {e["level"]} {e["t_start"]:.2f}-{e["t_end"]:.2f}s' for e in r["events"]],
+                     "trim_candidate": r.get("trim_candidate"), "sheet": r.get("sheet")}
+               for sid, r in result["shots"].items() if r["status"] != _temporal.NO_SIGNAL}
+    print(json.dumps({"report": str(pdir / _temporal.REPORT_FILE), "counts": result["counts"], "needs_review": held,
+                      "shots": summary}, indent=2, ensure_ascii=False))
+    return 1 if held else 0
+
+
 def _assemble(args) -> int:
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
@@ -2959,6 +2986,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_tv.add_argument("--kept-end", type=float, default=None, help="record FLAGGED: end (s) of the span that is kept")
     p_tv.add_argument("--self-review", action="store_true", help="record: the reviewer made the material (self_review=yes)")
     p_tv.set_defaults(func=cmd_take_verdict)
+
+    p_tc = sub.add_parser("temporal-check", help="gap_g9_v1: objects appearing / morphing inside each kept take's used "
+                                                 "window -> TEMPORAL_REVIEW.json + sheets (never a PASS)")
+    p_tc.add_argument("project_dir")
+    p_tc.add_argument("--shot", action="append", default=None, help="only this shot id (repeatable)")
+    p_tc.set_defaults(func=cmd_temporal_check)
 
     p_del = sub.add_parser("deliver")
     p_del.add_argument("project_dir")
