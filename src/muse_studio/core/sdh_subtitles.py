@@ -32,10 +32,16 @@ _FINITE_SOUND_VERB = (
     r"crackles?|crackling|ticks?|ticking|chirps?|chirping|sings?|singing|"
     r"honks?|honking|rumbles?|rumbling|wails?|wailing|rings?|ringing|slams?|slamming|opens?|closes?)\b"
 )
+# Regular past-tense verb (``creaked``, ``pattered``) that opens a fresh positive clause.
+_PAST_CLAUSE_VERB = r"\b[a-z]{3,}ed\b"
+_CLAUSE_SOUND_PREDICATE = (
+    rf"(?:(?:a|an|the|steady|distant|heavy|soft|loud|faint|low|gentle|quiet)\s+)*"
+    rf"[\w-]+(?:\s+(?:is|are|was|were))?\s+(?:{_FINITE_SOUND_VERB}|{_PAST_CLAUSE_VERB})"
+)
 _SUBORDINATE_BOUNDARY = (
     rf"(?:\b(?:while|when|as|before|after|until)\b"
-    rf"|\band\b(?=\s+(?:(?:a|an|the|steady|distant|heavy|soft|loud|faint|low|gentle|quiet)\s+)*"
-    rf"[\w-]+(?:\s+(?:is|are|was|were))?\s+{_FINITE_SOUND_VERB}))"
+    rf"|\band\b(?=\s+{_CLAUSE_SOUND_PREDICATE})"
+    rf"|:(?=\s*{_CLAUSE_SOUND_PREDICATE}))"
 )
 _NEGATOR_HEAD = (
     r"\b(?:no|not|never|neither|without|none\s+of|lack\s+of|absence\s+of|"
@@ -64,7 +70,9 @@ _STOPPED_SOUND_RE = re.compile(
     rf"\b(?:the\s+)?{_SOUND_SUBJECT}\s+(?:has\s+|have\s+|had\s+)?"
     r"(?:stopped|ceased|faded(?:\s+out|\s+away)?|died\s+down|ended)"
     r"(?=\s*(?:$|[.;!?,]|\b(?:and|or|but|yet|while|when|before|after|as|until|"
-    r"outside|inside|overhead|nearby|completely|abruptly|suddenly|finally)\b))"
+    r"outside|inside|overhead|completely|abruptly|suddenly|finally)\b"
+    # ``nearby`` is an adverb only when it closes the clause; before a noun it is an adjective (transitive).
+    r"|\bnearby\b(?=\s*(?:$|[.;!?,]|\b(?:and|or|but|yet|while|when|before|after|as|until)\b))))"
     r"|\b[\w-]+-free\b",
     re.IGNORECASE,
 )

@@ -604,3 +604,27 @@ def test_codex_r3_medium_2_transitive_siren_stopped_person_keeps_siren_cue():
 
 
 
+def test_codex_r4_medium_1_colon_and_past_tense_and_clause_end_negation_scope():
+    amb = "No voices: rain patters on the roof."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[rain]"
+    assert sdh_subtitles.extract_story_ambience_label("No voices: rain pattered on the roof.") == "[rain]"
+    amb = "No human voices were heard and rain pattered on the roof."
+    assert sdh_subtitles.extract_story_ambience_label(amb) == "[rain]"
+    act = "no music and the door creaked open"
+    assert sdh_subtitles.format_foley_label("door_latch", act) == "[door creaks]"
+    # A colon that introduces a negated list keeps the whole list negated.
+    assert sdh_subtitles.extract_story_ambience_label("No sounds: rain.") == ""
+    assert sdh_subtitles.extract_story_ambience_label("No sounds of rain and wind.") == ""
+
+
+def test_codex_r4_medium_2_stopped_nearby_noun_is_transitive_not_a_stopped_sound():
+    # Transitive: the siren is still sounding, so its cue is kept.
+    assert sdh_subtitles.extract_story_ambience_label("The siren stopped nearby traffic.") == "[siren wailing]"
+    # Intransitive ``nearby`` still marks a stopped sound (no cue).
+    assert sdh_subtitles.extract_story_ambience_label("The siren stopped nearby.") == ""
+    assert sdh_subtitles.extract_story_ambience_label("The rain stopped nearby; quiet porch.") == ""
+    # Nothing is swallowed or invented around a transitive ``stopped nearby <noun>``.
+    amb = "a truck stopped nearby engine idling"
+    assert sdh_subtitles._strip_negated_sound_text(amb) == amb
+    assert sdh_subtitles.extract_story_ambience_label(amb) == ""
+    assert sdh_subtitles.extract_story_ambience_label(amb + ", rain falls") == "[rain]"
