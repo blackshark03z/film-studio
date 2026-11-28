@@ -19,9 +19,10 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from muse_studio.core.director_pass import size_class
+from muse_studio.core.director_pass import _authored_turn, size_class
 from muse_studio.core.preprod_axis import both_human, opposite, scene_axis_enabled, side_of
 from studio_face import scene_boundary as _sb
+from studio_face.characters import is_cast
 
 FLAG = "blocking_v1"
 PAIR_FLAG = "pair_side_v1"   # needs blocking_v1 + scene_axis_v1: a derived mark never puts a talking pair on one side
@@ -257,9 +258,16 @@ def resolve(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], graph:
     loc: Mapping[str, Any] = {}
     last_exit: Dict[str, tuple] = {}   # id -> (side, place) of the last exit, film-wide
     casts: List[List[str]] = []   # who each beat brings on: its own cast, enters, and at a scene opening the authored cast
+    opened: set = set()   # gap_g2_v1: strands of the current scene already opened (a return restores state, see below)
     for i, (b, key) in enumerate(zip(beats, keys)):
         bk = b.get("blocking") if isinstance(b.get("blocking"), Mapping) else {}
-        sb = _authored_scene(key) if (i == 0 or key != keys[i - 1]) else None
+        opens = i == 0 or key != keys[i - 1]
+        if g2 and opens:
+            if i and keys[i - 1].split(STRAND_SEP)[0] != key.split(STRAND_SEP)[0]:
+                opened.clear()
+            opens = key not in opened   # a strand return never brings the authored cast on again: who left stays gone
+            opened.add(key)
+        sb = _authored_scene(key) if opens else None
         opening = (sb.get("present") or []) if isinstance(sb, Mapping) else []
         casts.append([str(c) for c in [*opening, *(b.get("characters_present") or []), *(bk.get("enters") or [])]])
     saved: Dict[str, tuple] = {}   # gap_g2_v1: per-strand state of the scene being intercut (cleared on a new scene)
@@ -706,15 +714,15 @@ def lint(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], *, single
     for i, st in enumerate(states):
         by_scene.setdefault(st["scene"], []).append(i)
     g2 = gap_g2_enabled(bible)
+    gaps = {r["scene"]: r for r in group_gaps(bible, beats, states)}   # {} = flag off
     for scene, idxs in by_scene.items():
-        third_at = next((i for i in idxs if len(states[i]["present"]) >= 3), None)
-        if third_at is not None and not any(_shows_group(beats[i], g2) for i in idxs if i >= third_at):
-            row = {"code": "GROUP_SHOT_MISSING", "scene": scene, "beat_id": beats[third_at].get("beat_id"),
-                   "present": states[third_at]["present"],
-                   "why": "3+ people present and no wide shot after the third arrival"}
-            if g2:
-                row["fill"] = {"class": "group", "after_beat_id": beats[third_at].get("beat_id")}
-            warns.append(row)
+        third_at = None if g2 else next((i for i in idxs if len(states[i]["present"]) >= 3), None)
+        if third_at is not None and not any(tier(beats[i].get("framing")) == "wide" for i in idxs if i >= third_at):
+            warns.append({"code": "GROUP_SHOT_MISSING", "scene": scene, "beat_id": beats[third_at].get("beat_id"),
+                          "present": states[third_at]["present"],
+                          "why": "3+ people present and no wide shot after the third arrival"})
+        if scene in gaps:
+            warns.append(_group_warning(gaps[scene]))
         for j, i in enumerate(idxs):
             b = beats[i]
             moving = bool(states[i]["moves"]) or bool(_MOVE_RE.search(str(b.get("action_summary") or "")))
@@ -743,37 +751,63 @@ def lint(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]], *, single
     return warns
 
 
-def _shows_group(b: Mapping[str, Any], g2: bool) -> bool:
-    """A shot that shows the group: a wide; with gap_g2_v1 also a shot that carries 3+ people in frame."""
-    return tier(b.get("framing")) == "wide" or (g2 and len(b.get("characters_present") or []) >= 3)
+def _humans(ids: Sequence[Any], chars: Sequence[Mapping[str, Any]]) -> List[str]:
+    """``ids`` without the bible's animals and extras (``is_cast``); an id the bible does not know counts as a person."""
+    background = {str(c.get("id")) for c in chars if not is_cast(dict(c))}
+    return [c for c in dict.fromkeys(str(i) for i in ids or []) if c not in background]
+
+
+def _shows_group(b: Mapping[str, Any], chars: Sequence[Mapping[str, Any]]) -> bool:
+    """gap_g2_v1: a shot that shows the group: a wide that lists a person, or any shot that lists 3+ people."""
+    listed = len(_humans(b.get("characters_present") or [], chars))
+    return listed >= 3 or (listed >= 1 and tier(b.get("framing")) == "wide")
+
+
+def _after_beat(state: Mapping[str, Any], beat: Mapping[str, Any]) -> tuple:
+    """(present, marks) when the beat ends, its moves taken and its exits gone: what a shot inserted after it opens on."""
+    bk = beat.get("blocking") if isinstance(beat.get("blocking"), Mapping) else {}
+    gone = {str(c) for c in bk.get("exits") or []}
+    return ([c for c in state.get("present") or [] if c not in gone],
+            {**(state.get("marks") or {}), **(state.get("moves") or {})})
 
 
 def group_gaps(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
                states: Optional[Sequence[Mapping[str, Any]]] = None) -> List[Dict[str, Any]]:
-    """gap_g2_v1 (S11): one row per scene + strand where 3+ people are present and no wide / group shot follows the
-    third arrival: ``{"scene", "index", "beat_id", "present"}`` (``index`` = the beat that brings the third person).
-    Empty with the flag off. ``states`` = ``resolve(...)`` of the same beats when the caller already has it."""
+    """gap_g2_v1 (S11): one row per scene + strand where 3+ people are together and no wide / group shot follows:
+    ``{"scene", "index", "beat_id", "present", "marks"}``. ``index`` = the first beat that ENDS with 3+ people (a group
+    shot can follow it); ``present`` / ``marks`` are those people (no animals or extras) as that beat ends. Empty with
+    the flag off. ``states`` = ``resolve(...)`` of the same beats when the caller already has it."""
     if not gap_g2_enabled(bible):
         return []
     states = states if states is not None else resolve(bible, beats)
     by_scene: Dict[str, List[int]] = {}
     for i, st in enumerate(states):
         by_scene.setdefault(st["scene"], []).append(i)
+    chars = [c for c in bible.get("characters") or [] if isinstance(c, Mapping)]
     rows = []
     for scene, idxs in by_scene.items():
-        third_at = next((i for i in idxs if len(states[i]["present"]) >= 3), None)
-        if third_at is not None and not any(_shows_group(beats[i], True) for i in idxs if i >= third_at):
-            rows.append({"scene": scene, "index": third_at, "beat_id": beats[third_at].get("beat_id"),
-                         "present": list(states[third_at]["present"])})
+        for i in idxs:
+            present, marks = _after_beat(states[i], beats[i])
+            people = _humans(present, chars)
+            if len(people) < 3:
+                continue
+            if not any(_shows_group(beats[j], chars) for j in idxs if j >= i):
+                rows.append({"scene": scene, "index": i, "beat_id": beats[i].get("beat_id"), "present": people,
+                             "marks": {c: dict(marks[c]) for c in people if c in marks}})
+            break
     return rows
+
+
+def _group_warning(row: Mapping[str, Any]) -> Dict[str, Any]:
+    return {"code": "GROUP_SHOT_MISSING", "scene": row["scene"], "beat_id": row["beat_id"], "present": row["present"],
+            "why": "3+ people present and no wide / group shot after the third arrival",
+            "fill": {"class": "group", "after_beat_id": row["beat_id"]}}
 
 
 def group_fill_findings(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Preprod rows for the coordinator hook: GROUP_SHOT_MISSING with the group fill the director pass can insert.
     Empty with the flag off."""
-    return [{"code": "GROUP_SHOT_MISSING", "scene": r["scene"], "beat_id": r["beat_id"], "present": r["present"],
-             "why": "3+ people present and no wide / group shot after the third arrival",
-             "fill": {"class": "group", "after_beat_id": r["beat_id"]}} for r in group_gaps(bible, beats)]
+    return [_group_warning(r) for r in group_gaps(bible, beats)]
 
 
 # ------------------------------------------------------------------------------------ size progression (gap_g2_v1)
@@ -788,7 +822,8 @@ def size_progression(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]
     """gap_g2_v1 (C08): ``SIZE_REVERSAL`` rows. Per scene + strand, over the person shots in order (inserts, unknown
     framings, fills and cutaways are skipped), a run of ``REVERSAL_RUN`` (2) or more consecutive direction changes of one
     rung or more (tight-wide-tight-wide) is an unmotivated size reversal, unless a beat of the run carries the author's
-    ``size_exception`` (true or a reason text) or is the scene's turn (``director_pass.scene_turn``). Equal sizes
+    ``size_exception`` (true or a reason text) or is the scene's turn (the author's ``scene_turn`` or
+    ``director_pass.scene_turn``). Equal sizes
     (dialogue shot / reverse shot) are no step. One row per run. Empty with the flag off. Warn only."""
     if not gap_g2_enabled(bible):
         return []
@@ -828,7 +863,8 @@ def _reversal_row(scene: str, seq: List[tuple], beats: Sequence[Mapping[str, Any
                   run: List[int]) -> Optional[Dict[str, Any]]:
     first = steps[run[0] - 1][0] - 1   # the shot the step before the first reversal starts from
     span = [seq[n][0] for n in range(first, steps[run[-1]][0] + 1)]
-    if any(_size_exception(beats[i]) or (beats[i].get("director_pass") or {}).get("scene_turn") for i in span):
+    if any(_size_exception(beats[i]) or _authored_turn(beats[i])
+           or (beats[i].get("director_pass") or {}).get("scene_turn") for i in span):
         return None
     return {"code": "SIZE_REVERSAL", "scene": scene, "beat_id": beats[span[0]].get("beat_id"),
             "beats": [beats[i].get("beat_id") for i in span],

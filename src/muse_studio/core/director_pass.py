@@ -1482,48 +1482,59 @@ def _rebalance(beats: List[Dict[str, Any]], cast: _Cast, cfg: DirectorPassConfig
     return rows
 
 
-def _dialogue_off_face(b: Dict[str, Any], bible: Dict[str, Any], cast: "_Cast") -> Optional[str]:
-    """gap_g2_v1: why a dialogue beat cannot show its speaker's face (so the strict face gate must not demand it), or
-    None. Evidence only, never a guess: the speaker's own shoulder in an OTS, the speaker seen from behind, or a
-    side-on camera on the speaker. Close framings (ECU / CU / MCU) are about the face and never qualify."""
+def _dialogue_off_face(b: Dict[str, Any], chars: List[Dict[str, Any]], film_lead: Optional[str],
+                       counts: Dict[str, int]) -> Optional[str]:
+    """gap_g2_v1: why a dialogue beat cannot show the face of its shot lead (``shot_lead``, the face the gates check,
+    speaking or not), so the strict face gate must not demand it; or None. Evidence only, never a guess: the lead's own
+    shoulder in an OTS, the lead seen from behind, or a side-on camera on the lead. Never for a close framing (ECU /
+    CU / MCU), a camera the framing gate has already restaged, or a beat that gate is going to restage."""
+    from studio_face.characters import shot_lead
     from . import framing_gate as _fg   # private helpers of a module this one does not own; lazy, flag-on only
 
     if size_class(b.get("framing")) in ("ECU", "CU", "MCU"):
         return None
-    present = [str(c) for c in b.get("characters_present") or []]
-    speaker = cast.resolve(_t(b.get("speaker"))) or (present[0] if len(present) == 1 else None)
-    if not speaker or speaker not in present:
+    lead = shot_lead(b, chars, film_lead, counts)
+    if not lead:
         return None
-    chars = [c for c in bible.get("characters") or [] if isinstance(c, dict)]
-    names = _fg._names(speaker, chars)
+    camera = _t(b.get("camera_angle"))
+    if _fg._RESTAGED_RE.search(camera):
+        return None   # the final camera shows the face, whatever the beat text still says
+    if lead == film_lead and _fg.assess(b, film_lead, chars)["verdict"] == _fg.RESTAGE:
+        return None   # the gate will turn the camera to the face; an unprovenanced false here would stop it
+    present = [str(c) for c in b.get("characters_present") or []]
+    names = _fg._names(lead, chars)
     name_re = "(?:" + "|".join(re.escape(n) for n in names) + ")"
     frame_text = " ".join(_t(b.get(k)) for k in ("framing", "camera_angle", "action_summary"))
     if size_class(b.get("framing")) == "OTS" and re.search(
             r"\bover (?:the )?" + name_re + r"'s (?:left |right )?shoulder\b", frame_text, re.I):
-        return "OTS over the speaker's own shoulder"
-    if any(_fg._lead_back(t, speaker, present, chars) for t in (_t(b.get("opening_state")), _t(b.get("action_summary")))):
-        return "speaker seen from behind"
-    camera = _t(b.get("camera_angle"))
-    if _fg._SIDE_ON_RE.search(camera) and not any(n in camera.lower() for n in _fg._other_names(b, speaker, chars)):
-        return "side-on camera on the speaker"
+        return "OTS over the lead's own shoulder"
+    if any(_fg._lead_back(t, lead, present, chars) for t in (_t(b.get("opening_state")), _t(b.get("action_summary")))):
+        return "lead seen from behind"
+    if _fg._SIDE_ON_RE.search(camera) and not any(n in camera.lower() for n in _fg._other_names(b, lead, chars)):
+        return "side-on camera on the lead"
     return None
 
 
 def _mark_lead_face(beats: List[Dict[str, Any]], bible: Optional[Dict[str, Any]] = None,
                     cast: Optional["_Cast"] = None) -> List[Dict[str, Any]]:
     """Wides / inserts / backs without a line: identity rides on costume + continuity, not the face. With gap_g2_v1 a
-    dialogue beat whose framing cannot show the speaker's face is marked too (``_dialogue_off_face``)."""
+    dialogue beat whose framing cannot show its lead's face is marked too (``_dialogue_off_face``)."""
     rows = []
     g2 = bible is not None and cast is not None and gap_g2_enabled(bible)
+    if g2:
+        from studio_face.characters import human_counts, lead_character
+
+        chars = [c for c in bible.get("characters") or [] if isinstance(c, dict)]
+        film_lead, counts = lead_character(beats, chars, bible=bible), human_counts(beats, chars)
     for b in beats:
         if "lead_face_required" in b:
             continue
         if _is_dialogue(b):
-            why = _dialogue_off_face(b, bible, cast) if g2 else None
+            why = _dialogue_off_face(b, chars, film_lead, counts) if g2 else None
             if why:
                 b["lead_face_required"] = False
                 rows.append({"beat_id": b.get("beat_id"), "field": "lead_face_required", "before": None,
-                             "after": False, "reason": f"dialogue, {why}: the speaker's face is not shown"})
+                             "after": False, "reason": f"dialogue, {why}: the lead's face is not shown"})
             continue
         size = size_class(b.get("framing"))
         back = re.search(r"\b(?:from behind|back to (?:the )?camera|walks? away|over (?:his|her|their) shoulder)\b",
@@ -2105,20 +2116,20 @@ def _plan_bridges(beats, runs, blk_states, bible, cast, add, groups=()) -> None:
 
 
 def _plan_groups(beats, blk_states, bible, cast, add) -> List[Tuple[int, set]]:
-    """gap_g2_v1 (S11): one Wide Group Shot after the beat that brings the third person of a scene + strand, when no
-    wide / 3-person shot follows it. The cast is capped (the video cast cap); the rest stay off frame. Returns
-    [(before_index, cast set)] so the bridge planner does not repeat the geography."""
+    """gap_g2_v1 (S11): one Wide Group Shot after the first beat of a scene + strand that ends with 3+ people, when no
+    wide / 3-person shot follows it; cast and sides are those the beat ends on. The cast is capped (the video cast cap);
+    the rest stay off frame. Returns [(before_index, cast set)] so the bridge planner does not repeat the geography."""
     from . import blocking as _blocking
 
     planned: List[Tuple[int, set]] = []
     for row in _blocking.group_gaps(bible, beats, blk_states):
         t = row["index"]
-        anchor, st = beats[t], blk_states[t]
-        who = [c for c in st["present"]][:_blocking.GROUP_CAST_MAX]
-        sides = {c: (st["marks"].get(c) or {}).get("side") for c in who}
+        anchor = beats[t]
+        who = row["present"][:_blocking.GROUP_CAST_MAX]
+        sides = {c: (row["marks"].get(c) or {}).get("side") for c in who}
         parts = [f"{cast.name(c)} {'on screen-' + sides[c] if sides[c] else 'in frame'}" for c in who]
         add("group", t + 1, anchor,
-                f"{len(st['present'])} people are in the scene and no wide shot shows them together",
+                f"{len(row['present'])} people are in the scene and no wide shot shows them together",
                 framing="Wide Group Shot",
                 action=(f"The group together in one frame: {', '.join(parts)}. All in frame, nobody speaking."),
                 characters=who, lead_face=False,
