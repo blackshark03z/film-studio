@@ -429,6 +429,9 @@ def test_black_start_probe_failure_is_not_a_verdict(tmp_path: Path):
     for norm, src in ((raw, raw), (blk, raw), (blk, blk)):
         assert MasterAssembler._fast_unwanted_black_start(norm, src, 0.0, False) ==             MasterAssembler._unwanted_black_start(norm, src, 0.0, False)
     assert MasterAssembler._fast_unwanted_black_start(blk, raw, 0.0, False) is True
+    # norm black + raw probe fails: no verdict to cache, and OFF's rule (used for that run) still warns
+    assert MasterAssembler._fast_unwanted_black_start(blk, bad, 0.0, False) is None
+    assert MasterAssembler._unwanted_black_start(blk, bad, 0.0, False) is True
 
 
 @needs_ffmpeg

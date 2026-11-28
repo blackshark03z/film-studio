@@ -700,9 +700,10 @@ class MasterAssembler:
                 black = cls._fast_unwanted_black_start(
                     norm_out, job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
                 )
-                # a failed probe gives OFF's answer (no warning) for this run but is not stored: the next run probes
-                # again instead of trusting it forever
-                rec["black"] = bool(black)
+                # a failed probe is not stored (the next run probes again); this run takes OFF's own verdict
+                rec["black"] = bool(black) if black is not None else bool(cls._unwanted_black_start(
+                    norm_out, job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
+                ))
                 cls._fast_cache_store(
                     sidecar, key, norm_out, rec if black is not None else {k: v for k, v in rec.items() if k != "black"}
                 )
