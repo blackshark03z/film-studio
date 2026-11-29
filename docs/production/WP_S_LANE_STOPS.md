@@ -110,6 +110,9 @@ Broker state after (checked 2026-11-29, before the scratch run):
 | `acc_7b96073f` | busy, lease `L-s2-ap5_video_0-video-acc_7b96073f-1` `QUARANTINED_PENDING_RECONCILE` |
 | `acc_aecf92e2` | busy, lease `L-s2can3-s2can3_video_0-video-acc_aecf92e2-1` `QUARANTINED_PENDING_RECONCILE` |
 
+Re-checked after s4: the three leases are unchanged. s4 itself left no lease held: `acc_524d3622`, `acc_731af8bd`
+(the overdue job's account, after the automatic reconcile) and `acc_993cd6c0` are `FREE` in the broker; no halt file.
+
 Follow-up (coordinator or Owner decision): an audited close for a held job that has no conclusive discovery record or
 no lane result.
 
@@ -195,6 +198,8 @@ Evidence: `C:/Temp/afp_films/muse_wps_probe2/_autopilot/wps_s3/`, `C:/Temp/muse_
 - Round 2: **NOT RUN.** The one attempt did not execute (Codex workspace out of credits). The coordinator waived
   round 2 **for the scratch run only**. Merge still requires round 2 on `0cd75be3` or later; the coordinator runs it
   when credits return. The round-1 fixes are not verified by Codex.
+  The prompt is ready (outside the repo, in the coordinator's shared notes folder `side-session-notes/local_422d2b37-…`):
+  `WP_S_codex_prompt_r2.md`. It lists M1–M8 and N1–N4 as known.
 
 ## Open defects and limits
 
