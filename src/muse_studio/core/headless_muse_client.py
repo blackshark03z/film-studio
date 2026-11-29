@@ -244,6 +244,37 @@ def activity_item_time(group: str, time_txt: str, now_local: Any) -> Any:
     return datetime(day.year, day.month, day.day, hh, mm)
 
 
+def activity_scan_summary(items: List[Dict[str, Any]], stats: Optional[Dict[str, Any]], now_local: Any,
+                          batch_id: str) -> Dict[str, Any]:
+    """How far back one Activity listing reached (``--stale-check``; read-only arithmetic on what was listed).
+
+    ``list_end``: the scroll stopped because the list stopped moving, not because the round limit ended it.
+    ``collapsed_remaining``: date groups still shown collapsed (their tasks never mounted). ``unparsed``: tasks whose
+    date group or time did not parse. ``oldest_epoch`` / ``newest_epoch``: local-clock epochs of the oldest and newest
+    task with a parsed time (minute precision). ``named_items``: listed tasks whose lines name ``batch_id``."""
+    import re
+    st = stats if isinstance(stats, dict) else {}
+    keyed = [it for it in items if it.get("key")]
+    bid = re.compile(r"(?<![0-9a-z])" + re.escape(batch_id.lower()) + r"(?![0-9a-z])") if batch_id else None
+    times = []
+    unparsed = 0
+    oldest_group = ""
+    for it in keyed:
+        lines = [str(x) for x in (it.get("lines") or [])]
+        t = activity_item_time(str(it.get("group") or ""), lines[-1] if lines else "", now_local)
+        if t is None:
+            unparsed += 1
+        else:
+            times.append((t.timestamp(), str(it.get("group") or "")))
+    if times:
+        oldest_group = min(times)[1]
+    return {"items": len(keyed), "list_end": bool(st.get("list_end")), "rounds": st.get("rounds"),
+            "collapsed_remaining": st.get("collapsed_remaining"), "unparsed": unparsed,
+            "oldest_epoch": min(times)[0] if times else None, "oldest_group": oldest_group[:60],
+            "newest_epoch": max(times)[0] if times else None,
+            "named_items": sum(1 for it in keyed if bid and bid.search(" ".join(str(x) for x in (it.get("lines") or [])).lower()))}
+
+
 def _title_fits(text: str, kind: str, slot_count: Optional[int]) -> bool:
     """An Activity title that reads like this batch's task: "Render 6 video shots" / "Generate 3 keyframes"."""
     import re
@@ -1314,7 +1345,9 @@ class HeadlessMuseClient:
         expanded: set = set()
         seen: Dict[Tuple[str, str, str, int], Dict[str, Any]] = {}
         dups: set = set()
+        list_end, rounds = False, 0
         for _round in range(max(1, int(max_rounds))):
+            rounds += 1
             raise_if_halted(account_id)
             if await self._expand_collapsed_groups(page, items, account_id, expanded):
                 items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
@@ -1335,10 +1368,14 @@ class HeadlessMuseClient:
             except Exception:
                 moved = False
             if not moved:
+                list_end = True
                 break
             await asyncio.sleep(1.0)
             await self._check_page_errors(page, account_id)   # a challenge raised by the lazy load ends the scan here
             items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
+        # How far this listing reached (read by ``activity_scan_summary``; a later call overwrites it).
+        self.last_activity_stats = {"rounds": rounds, "list_end": list_end, "collapsed_remaining": sum(
+            1 for it in items if not it.get("key") and not it.get("expanded"))}
         out = []
         for ukey, it in seen.items():
             it = dict(it)
@@ -1475,6 +1512,7 @@ class HeadlessMuseClient:
             # 2) The Activity panel: open the tasks that fit this batch, best first.
             items = await self.list_activity_items(page, account_id)
             out["activity_items"] = len(items)
+            out["scan"] = activity_scan_summary(items, getattr(self, "last_activity_stats", None), now_local, batch_id)
             ranked = rank_activity_items(items, batch_id=batch_id, kind=kind, slot_count=slot_count,
                                          submitted_epoch=submitted_epoch, now_local=now_local, limit=max_chats)
             out["candidates"] = len(ranked)

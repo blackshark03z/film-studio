@@ -192,6 +192,12 @@ def build_parser() -> argparse.ArgumentParser:
                            "exits 3 and keeps the lease held")
     p_rr.add_argument("--max-chats", type=int, default=40,
                       help="With --discover: most Activity tasks to open (default 40)")
+    p_rr.add_argument("--stale-check", action="store_true",
+                      help="WP S item 0, read-only: for AFP `lane intake --reconcile-stale`. Works also for a job with no "
+                           "lane_result.json (account and send time come from the dispatch receipt). Searches the receipt "
+                           "chat and the Activity tasks for this job's own batch id only and writes <job>/stale_check.json "
+                           "(scan coverage + opened tasks); never writes lane_result.json, never unpacks. Exit 0 = checked, "
+                           "7 = a result was found (late-recovery case, not a stale close)")
     _add_common_pool_args(p_rr)
 
     p_rj = sub.add_parser(
@@ -219,6 +225,7 @@ def _halt_publication(res) -> None:
 INTEGRITY_EXIT_CODE = 5
 # recover-result --discover: a Muse task proves the handoff never reached Muse (or nothing rendered); no result can come.
 MUSE_TASK_FAILED_EXIT_CODE = 6
+STALE_FOUND_EXIT_CODE = 7   # recover-result --stale-check found the result: a late-recovery case, not a stale close
 
 
 def _integrity_exit(res) -> int:
@@ -307,6 +314,12 @@ def _main_recover_result(args: argparse.Namespace) -> int:
     client.allow_auto_login = False
     job_dir = Path(args.job_dir)
     project_dir = job_dir.resolve().parent.parent if job_dir.resolve().parent.name == "jobs" else None
+    if getattr(args, "stale_check", False):
+        out = asyncio.run(late_result.stale_check(job_dir, client, wait_seconds=args.wait_s, project_dir=project_dir,
+                                                  max_chats=max(1, int(getattr(args, "max_chats", 40) or 40))))
+        print(json.dumps(out, indent=2, ensure_ascii=False, default=str))
+        return {"STALE_CHECKED": 0, "FOUND_RESULT": STALE_FOUND_EXIT_CODE, "BLOCKED": HALTED_EXIT_CODE,
+                "HALTED": HALTED_EXIT_CODE}.get(out.get("status"), 1)
     out = asyncio.run(late_result.recover_job(job_dir, client, chat_url_override=args.chat_url,
                                               wait_seconds=args.wait_s, project_dir=project_dir,
                                               discover=bool(getattr(args, "discover", False)),
