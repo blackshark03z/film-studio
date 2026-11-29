@@ -3024,14 +3024,15 @@ def _producer_done(D: Path, jd: str, alive: Callable[[int], bool]) -> bool:
 
 def _producer_holds(logs: Path, e: Mapping[str, Any], alive: Callable[[int], bool]) -> bool:
     """WAVE_SCHEDULER_V1 (Codex r1 H1): the dead runner's entry still holds while its producer runs or its producer tree
-    kill was not confirmed (journal flag or the runner's marker file) - the same checks as LaneRunner's startup resume."""
+    is unconfirmed (``lane_runner.producer_tree_held``) - the same checks as LaneRunner's startup resume."""
     ppid = e.get("producer_pid")
     if isinstance(ppid, int) and not isinstance(ppid, bool) and ppid > 0 and alive(ppid):
         return True
-    if e.get("tree_unconfirmed"):
-        return True
     lk = str(e.get("lease_key") or "")
-    return bool(lk) and (logs / f"tree_unconfirmed-{hashlib.sha1(lk.encode('utf-8')).hexdigest()[:16]}.flag").exists()
+    marker = logs / f"tree_unconfirmed-{hashlib.sha1(lk.encode('utf-8')).hexdigest()[:16]}.flag"
+    if not lk:   # no lease key names no marker file: the journal flags alone decide
+        return bool(e.get("tree_unconfirmed") or e.get("kill_unconfirmed"))
+    return LR.producer_tree_held(e, marker, alive)
 
 
 def _never_rerun(row: Mapping[str, Any], fingerprint: Any, planned: Any) -> bool:

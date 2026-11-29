@@ -4,6 +4,7 @@ kill leaves no lane_result.json, so recover-result is NOT_APPLICABLE and the job
 later clears is consumed so the run ends DONE (not STOP_HELD)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 
@@ -210,3 +211,69 @@ def test_a_held_job_left_admitted_by_a_dead_runner_gets_the_plain_intake(tmp_pat
     assert sum(plain(c) for c in w.lane_calls) == 1, w.lane_calls
     assert (code, out["code"]) == (0, "DONE") and not out["held"], out
     assert [i for x in _video_sizes(w) for i in x].count("V1") == 1
+
+
+# -- Codex r2 R3: the runner writes tree_unconfirmed BEFORE it starts the producer and only the runner clears it, so a
+# runner that died in between must not hold a producer that finished on its own for ever. Proof it finished: its pid is
+# gone, it wrote lane_result.json for this batch (its last step) and it let go of the batch lock.
+def _job_dir(tmp_path, result="j1"):
+    jd = tmp_path / "film" / "jobs" / "j1"
+    jd.mkdir(parents=True)
+    if result:
+        (jd / "lane_result.json").write_text(json.dumps({"batch_id": result, "status": "FAILED"}), encoding="utf-8")
+    return jd
+
+
+def _real_entry(jd, **over):
+    """What the real runner journals while the producer runs (speed_t: pre-spawn mark, then on_start's pid)."""
+    return {"jd_path": str(jd), "producer": True, "tree_unconfirmed": True, "producer_pid": 515151, **over}
+
+
+def _journals(tmp_path, entry):
+    D = tmp_path / "run"
+    (D / "round_0").mkdir(parents=True)
+    (D / "round_0" / "runner_custody.1.json").write_text(json.dumps(
+        {"owner_pid": 9, "entries": [{"jd": "j1", "lease_key": "k1", **entry}]}), encoding="utf-8")
+    return D
+
+
+def _both(D, alive=lambda pid: False):
+    return AP._producer_done(D, "j1", alive), AP._journal_holds(D, "j1", alive, producer=True)
+
+
+def test_a_producer_that_finished_after_its_runner_died_is_done(tmp_path):
+    D = _journals(tmp_path, _real_entry(_job_dir(tmp_path)))
+    assert _both(D) == (True, False)
+
+
+@pytest.mark.parametrize("result,over", [
+    (None, {}),                                  # no lane_result: it never reached its last step (or was killed)
+    ("other-batch", {}),                         # a result of another batch proves nothing
+    ("j1", {"producer_pid": 0}),                 # no recorded pid: nothing says which process it was
+    ("j1", {"producer_pid": None}),
+    ("j1", {"jd_path": ""}),
+    ("j1", {"kill_unconfirmed": True}),          # the runner SAW a kill it could not confirm: a person checks
+])
+def test_a_tree_unconfirmed_entry_stays_held_without_that_proof(tmp_path, result, over):
+    D = _journals(tmp_path, _real_entry(_job_dir(tmp_path, result), **over))
+    assert _both(D) == (False, True)
+
+
+def test_a_tree_unconfirmed_entry_stays_held_while_the_producer_pid_is_alive(tmp_path):
+    D = _journals(tmp_path, _real_entry(_job_dir(tmp_path)))
+    assert _both(D, alive=lambda pid: pid == 515151) == (False, True)
+
+
+def test_a_tree_unconfirmed_entry_stays_held_while_the_batch_lock_is_held(tmp_path):
+    from muse_studio.core import lane_producer as lp
+    jd = _job_dir(tmp_path)
+    D = _journals(tmp_path, _real_entry(jd))
+    with lp.BatchLock(jd.parent.parent, jd.name):
+        assert _both(D) == (False, True)
+    assert _both(D) == (True, False)
+
+
+def test_the_unconfirmed_marker_file_still_holds_a_finished_producer(tmp_path):
+    D = _journals(tmp_path, _real_entry(_job_dir(tmp_path)))
+    (D / "round_0" / f"tree_unconfirmed-{hashlib.sha1(b'k1').hexdigest()[:16]}.flag").write_text("", encoding="utf-8")
+    assert _both(D) == (False, True)

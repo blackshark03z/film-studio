@@ -451,6 +451,33 @@ class _WindowsProducerJob:
         self.api.CloseHandle(self.handle)
 
 
+def _producer_concluded(entry: Mapping[str, Any], alive: Callable[[int], bool]) -> bool:
+    """True when the journalled producer finished its run by itself: its recorded pid is gone, nothing holds its batch
+    lock (the Muse producer holds it from before the send until after its last write) and its ``lane_result.json`` for
+    THIS batch is on disk. Nothing of that run can send after that. Anything missing or unreadable: False."""
+    pid, jd_path = entry.get("producer_pid"), str(entry.get("jd_path") or "")
+    if type(pid) is not int or pid <= 0 or not jd_path or alive(pid):
+        return False
+    from film_pipeline.agentic import lane_intake as LI
+    job = Path(jd_path)
+    try:
+        with LI._stale_batch_hold(job.parent / f".{job.name}.lock"):
+            result = json.loads((job / "lane_result.json").read_text(encoding="utf-8"))
+    except (LI.ReconcileRefused, OSError, ValueError):
+        return False
+    return isinstance(result, dict) and result.get("batch_id") == job.name
+
+
+def producer_tree_held(entry: Mapping[str, Any], marker: Path, alive: Callable[[int], bool]) -> bool:
+    """Whether a speed_t custody entry still holds because a descendant of its producer may be sending. A kill the
+    runner SAW fail (``kill_unconfirmed`` or its marker file) always holds. A bare ``tree_unconfirmed`` is only the
+    mark written before the producer starts, left behind when the runner died first (Codex r2 R3): it holds until the
+    producer is proven to have finished (:func:`_producer_concluded`)."""
+    if entry.get("kill_unconfirmed") or marker.exists():
+        return True
+    return bool(entry.get("tree_unconfirmed")) and not _producer_concluded(entry, alive)
+
+
 def _kill_tree(pid: int) -> bool:
     """Kill ``pid`` and its children (a producer may start a headless browser). Never raises; the caller still calls
     Popen.kill() on the root. True only when ``taskkill /T /F`` itself reports success (rc 0). Fail closed: taskkill
@@ -1248,7 +1275,7 @@ class LaneRunner:
                 self._hold_account(acct, f"startup custody: producer pid {ppid} of {jd} still running ({lk})")
                 self._custody_jobs.append(self._custody_job(e, lk, jd, f"producer pid {ppid} still running"))
                 continue
-            if self.speed_t and (e.get("tree_unconfirmed") or self._unconfirmed_marker(lk).exists()):
+            if self.speed_t and producer_tree_held(e, self._unconfirmed_marker(lk), _pid_alive):
                 # the previous run could not confirm its producer's process tree stopped: a descendant may still be
                 # sending although the journalled root pid is gone. Held until someone checks and clears the entry.
                 report["held"].append({"lease_key": lk, "account": acct, "job": jd,
@@ -2583,7 +2610,7 @@ class LaneRunner:
             # the job AMBIGUOUS before its result arrives. Custody stays held (journal entry kept), nothing is resent.
             # broker_hold: the autopilot's _detect_held reads it (not custody_held); without it a FAILED row with no QC
             # would be retried as MISSING with a new shot version while the first batch may still deliver (Codex H1)
-            if unconfirmed and not self._journal_put(lease_key, tree_unconfirmed=True):
+            if unconfirmed and not self._journal_put(lease_key, tree_unconfirmed=True, kill_unconfirmed=True):
                 try:   # Codex r4 H2: the restart must still see the flag
                     self._unconfirmed_marker(lease_key).touch()
                 except OSError:
