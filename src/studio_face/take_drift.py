@@ -156,6 +156,27 @@ def read_frames(clip: Path, step_s: float = STEP_S, *, times: Optional[Sequence[
         fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
         dur = (cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / fps
         t = 0.0
+        from . import seq_frames
+        if seq_frames.enabled():   # seq_decode_v1: same sample times as the seek loop below, one forward decode
+            plan, tt = [], 0.0
+            sel = iter(times) if times is not None else None
+            while tt < dur - 0.05:
+                if sel is not None:
+                    tt = next(sel, None)
+                    if tt is None:
+                        break
+                plan.append(tt)
+                tt += step_s
+            idx = [seq_frames.exact_index(x, fps) for x in plan]
+            if all(i is not None for i in idx):
+                got = seq_frames.frames_at(cap, idx)
+                seen = set()
+                for x, i in zip(plan, idx):
+                    if i not in got:
+                        return   # the seek loop stops at the first unreadable sample
+                    yield x, (got[i] if i not in seen else got[i].copy())
+                    seen.add(i)
+                return
         selected = iter(times) if times is not None else None
         while t < dur - 0.05:
             if selected is not None:
