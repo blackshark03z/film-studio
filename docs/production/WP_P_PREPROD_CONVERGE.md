@@ -28,12 +28,11 @@ answer. The task does not ask for that. Lens work was 4.7 min over 2 review roun
 | | arm b2 (round 2) | arm b (round 1) |
 |---|---|---|
 | verdict | BLOCKED (exit 8) | BLOCKED (exit 8) |
-| S1 open at end, code / lens | 3 (1 / 2) | 12 |
-| S2 open at end | 4 | see round-1 table in git history |
+| S1 open at end, code / lens | 3 (1 / 2) | 12 (6 / 6) |
 | r00 keys (S1/S2) | 54 (19/35) | 62 (23/39) |
-| r01 keys (S1/S2); new / repeat / cleared | 9 (3/6); 6 / 3 / 51 | see round-1 table in git history |
-| director answers (wall each) | 1: accepted on attempt 1, 1440 s | 2 (1 rejected), about 12-15 min each plus rejects |
-| lens answers | 21; 9 rejected by the gate, 0 reached the cap | see round-1 table in git history |
+| r01 keys (S1/S2); new / repeat / cleared | 9 (3/6); 6 / 3 / 51 | 25 (12/13); 13 / 12 / 50 |
+| director answers (wall each) | 1: accepted on attempt 1, 1440 s | 2 (1 rejected); the first ran ~15 min, a reject costs 1.5-3 min more |
+| lens answers rejected | 9 of 21 (gate), 0 reached the cap | 1 |
 | wall, preprod only (min; per film min) | 31.5; 7.5 | 20.9; 4.98 |
 
 Wall notes:
@@ -98,7 +97,7 @@ Runtime tags (local, not pushed):
 - `studio-rt-20261129-43` -> 8cbcb90a. The round-1 arms and the recompile ran on it.
 - `studio-rt-20261129-44` -> 4379e8bc. Arm b2 (round 2) ran on it. 55134a5c and 1dfa435f are not in any runtime yet.
 
-## Decisions and why
+## Decisions and why (round 1)
 
 1. **Patched beats are skipped by restage_red, not templated.** The model already decided their content; a code template overwrote it (B012 got a frame-out sentence instead of the cafeteria phone scene). A patched beat that stays RED is raised as `RED_SHOT_OPEN` (S1) for the next model round. With MF2 on, the finding says which RED family and evidence to remove.
 2. **Protection = restage fields only (8cbcb90a).** This keeps restage alive for beats the model never touched.
@@ -110,7 +109,7 @@ Runtime tags (local, not pushed):
 6. **Bridge decision.** A director-added `__mf_` beat is not protected by its parent's patch. Under MF2 it is restaged as itself. A bridge is a new beat the model wrote, but its restage fields count as patched only if a later patch op writes them, so restage may still template it. In arm a, `B028__mf_merge` was restaged this way. Kept, because skipping it would leave the bridge RED with no round left.
 7. **Baseline flags = the s3 flag set + `muse_request_10s: true`.** That is arm b (table below). The prepare-time flags are held at s4 values in both arms, because the arms start from s4's prepared answers.
 
-## Recompile trace (s4 copy, 0 sends)
+## Recompile trace (round 1, s4 copy, 0 sends)
 
 Command (on a path-rewritten copy of s4, runtime -43): `preprod finish --audio-mode native_drama --cinematic-cutaways --force`. `--force` was needed because the copy no longer matched the manifest's written hash.
 
@@ -119,7 +118,7 @@ Command (on a path-rewritten copy of s4, runtime -43): `preprod finish --audio-m
 - restaged []. restage_skipped_patched [B005, B010], both RED 'hands on small object' and model-written. In s4 these two were GREEN via the frame-out template; they now surface as RED_SHOT_OPEN.
 - B012 has no restage_note. The S012 compiled prompt contains the model text ("…classmate holds up…") and not the template.
 
-## Arms (preprod-only, 0 Muse sends)
+## Arms (round 1, preprod-only, 0 Muse sends)
 
 Setup:
 - Each arm is a copy of the same pre-round-1 s4 inputs (prepared bible/chunk answers, no auto_state), in `D:/film-work/wp_p_arms/{a,b}`.
@@ -165,7 +164,7 @@ Open S1 at the end:
 
 **Lens churn and option (c).** Churn is lower: 13 new keys in r01 per arm, and 50-59 of the r00 keys cleared. Option (c) (the gate counts only code S1 codes; lens findings advisory) was **not run as a separate arm**. Counterfactual from the same open lists: 6 code S1 remain in each arm, so (c) would still be BLOCKED at 1 round. (c) alone does not reach convergence. The code S1 causes below come first.
 
-## Flags per arm
+## Flags per arm (round 1)
 
 Both arms have these on (34):
 a1_fields_v1, addressee_v1, blank_sign_v1, blocking_v1, causal_state_v1, chain_fill_v1, character_state_v1, craft_s2_v1, cut_review_v1, gap_g1_v1, insert_still_v1, location_graph_v1, mf_pipeline_v2, model_first_preprod_v1, payoff_v1, persona_v1, presence_edge_v1, prop_holder_v1, ref_pack_v2, review_s1_v1, scene_axis_v1, scene_row_review_v1, scene_turn_v1, set_facts_guard_v1, shot_grammar_v1, silent_mouth_v1, stale_lock_v1, still_scope_v1, take_chaining_v1, take_drift_gate_v1, treatment_scope_v1, treatment_v1, view_gate_v1, wording_lint_v1.
@@ -208,7 +207,7 @@ Closed in round 2 (round-1 defects):
 
 ```
 python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_wp_p_preprod_converge.py      (repo root)
-35 passed
+34 passed in 8.28s      (on 1dfa435f)
 python -m pytest -q src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2" -p no:cacheprovider
 748 passed, 3347 deselected, 1 warning in 94.87s        (on 1dfa435f)
 round-1 touched-suite list (see git history of this file) on 4379e8bc: 518 passed, 1 warning in 146.97s
@@ -216,7 +215,7 @@ arm b2: source wp_p_rt44.env && $RTPY -m muse_studio.cli preprod auto D:/film-wo
   --audio-mode native_drama --cinematic-cutaways --wave-size 4 --max-rounds 1        -> exit 8 BLOCKED, S1 3
 ```
 
-## Codex review (2 rounds = cap; r2 on gpt-6.2-astra high)
+## Codex review (round 1; 2 rounds = cap; r2 on gpt-6.2-astra high)
 
 - r1 (on the first WP P diff): 5 High, 4 Medium. All fixed in 96bfefb2.
   - High: review_gate overwrote a lens patch of the current round; story_fields patched only one beat id; `--fresh` could move files outside the project; P1-2 temp file wrote through an alias; P1-4 STALE->PASS after an interrupted rebuild.
