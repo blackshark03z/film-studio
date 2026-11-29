@@ -3,7 +3,64 @@
 Plan: `SHIP_STABLE_PLAN_20261129.md` step 1 section 3. Causes: `RETRO_20261129.md` sections 3, 5 and 7.
 Branch `claude/wp-p-preprod-100c24`. Not merged, not pushed.
 
-## Verdict (round 3 = last P round, arm b3/b3r, runtime -45 = 78f8bfa1)
+## Verdict (round 4 = final P round, arm b4, runtime -46 = 66a72c74)
+
+**BLOCKED after `--max-rounds 1`. S1 open 7, code 0 / lens 7.** No accepted patch added a code S1. Round 3 had 4 new
+PRESENCE_CUT_HIDDEN; this time the accept gate rejected them inside the round (B014, B034, B038, B059 in director
+attempt 1). All 7 open S1 are lens-model judgments on the r01 pass, and with `--max-rounds 1` no director round
+follows to answer them.
+
+The run is unmodified: fresh copy of the pre-round-1 inputs (`stage_b4.py`, same recipe as b3), no hand edits of any
+answer, no counter resets, nothing carried over from b3r.
+
+| Wall (4.2 film min) | s | min | min per film min |
+|---|---|---|---|
+| Preprod only, **raw** (t0 -> BLOCKED, operator overhead in) | 1009 | 16.8 | **4.0** |
+| Preprod only, estimated (critical-path agent time + `auto` runs; 106 s operator gaps out) | 903 | 15.0 | 3.6 |
+
+The estimate is the raw time minus the gaps between an agent finishing and my next `auto` call. It adds up the slowest
+agent of each parallel wave (786 s) and the 11 `auto` runs (117 s).
+
+| Director answer | Wall (agent) | Tool calls | Result |
+|---|---|---|---|
+| attempt 1 | 397 s | 3 | rejected, 5 errors, all printed: B002 still RED (hand on the notice); new PRESENCE_CUT_HIDDEN on B014, B034, B038, B059 |
+| retry 1 | 109 s | 4 | rejected, 1 error: film-wide MUST_SHOW_UNSHOWN (the county notice left no beat after the B002 fix) |
+| retry 2 | 88 s | 4 | accepted |
+
+- The director answer is about 2x faster than round 3 (593 s total vs 1180 s). The task now carries the enum spec and
+  asks for a patch-only answer. Attempt 1 had 0 schema/enum errors (round 3: 7 of 8 errors were schema).
+- Every error went back at once: the WAIT line and the task listed all 5, and the retry fixed all 5 in one go.
+- Lenses: r00 6 in parallel, 19-45 s. 5 retries in 3 waves, 9-18 s each (generability CH01 rejected 3 times on B012,
+  RED and AXIS_MISMATCH by turns; see open defect 3). r01 6 in parallel, 19-32 s. 3-4 tool calls per answer.
+- **The tool limit was enforced by the prompt only, again.** This session cannot spawn `preprod-answerer`: the agent
+  type list is fixed when a session starts, and the definition (78f8bfa1) is newer than this session. All answers came
+  from general-purpose agents told "Read and Write only". Every answer made 3-4 tool calls, and none ran the pipeline.
+  A new session gets the type.
+
+r00 -> r01: 57 keys (S1 21 / S2 36) -> 16 (S1 7 / S2 9); 52 cleared, 5 repeat, 11 new. 3 S2 waived by the director.
+
+Open S1 (7, all lens):
+
+| Key | vs r00 |
+|---|---|
+| story_flow PROP_CUSTODY B005 (the mug appears with no handover) | repeat |
+| story_flow PROP_CUSTODY B028 (Bryce's belt is missing in B028 and present from B030 on) | new |
+| story_flow UNEXPLAINED_APPEARANCE B035 (Bryce sits in B034, stands in B035) | new |
+| story_flow PROP_STATE_PADLOCK_JUMP B043 (padlock already open, the unlocking is never shown) | new; replaces r00's B043 KEY_UNPLANTED + PROP_STATE_CHANGE_MID_SHOT |
+| generability HAND_ON_SMALL_PROP B010 (hand tightening on the mug, must_show beat) | new |
+| generability HANDS_SMALL_PROP_STATE_CHANGE B046 (bare hand into a glove) | new key; same defect as r00's PROP_STATE_CHANGE_MID_SHOT B046 |
+| generability TEXT_NUMBER_ON_PROP B044 (patch number, dog tags) | new |
+
+The continuity lens also flagged B005, B028 and B035 in r01, as WARN with patches. story_flow rated the same three S1.
+The S1 stays open because the cap leaves no director round to answer it.
+
+M9 (re-task design) was not done. Convergence is blocked by lens judgments, not by the re-task format.
+
+Command: `source wp_p_rt46.env && $RTPY -m muse_studio.cli preprod auto D:/film-work/wp_p_arms/b4 --audio-mode
+native_drama --cinematic-cutaways --wave-size 6 --max-rounds 1` (11 runs, logs `b4_run1..11.log`, times
+`b4_times.txt`).
+
+## Round 3 (arm b3/b3r, runtime -45 = 78f8bfa1), superseded by round 4
 
 **Done-criteria NOT met. Verdict BLOCKED after `--max-rounds 1`. S1 open 7 (code 4 / lens 3): a regression from
 round 2 (b2 ended with 3; round 1 arm b with 12).** The cause: the accepted director patch created 4 new
@@ -101,16 +158,18 @@ file (cf7a7a2a).
 | `4379e8bc` | The S1-only director task (`TASK_S2_DETAIL`, opt-in; default on = unchanged). The carrier gate judges a merged or split beat on the narration it had. Runtime -44. |
 | `55134a5c` | Metrics only. Lens wall is taken before the gate rewrites the task (it was negative), accepted lens answers are logged, and a re-judged answer is logged once. The gate feedback is no longer written twice into the task. `test_craft_s2_v1` flag-off byte test fixed: it had failed since 96bfefb2 because it was outside the suite selection. |
 | `1dfa435f` | The lens reject cap is counted per review round. It had been counted per film: after 1 round, b2 had 2 rejects on each CH01 lens, so a second round could hit `MAX_REJECTS` on a single reject. |
-
 | `78f8bfa1` | Round 3. Answer agents must not run the pipeline: the task, the WAIT line and `.claude/agents/preprod-answerer.md` (Read/Write only) say so, and the printed subagent prompt allows only reading the task and writing the answer. `presence_gate`: S1 PRESENCE_CUT_HIDDEN stays open (the answer is rejected) while a single still hides the partner. `must_show_gate`: a lens S1 on a must_show beat with no lens patch is listed in the director task, and the director must change that beat's action_summary. Runtime -45. |
 | `dad49022` | Codex r3 H1-H4, M5, M7, M8. Gates follow split/merge beats (`_origins`, `_children`). `hard_gate` sees a neighbour-beat and a film-wide HARD, and one merge no longer masks another. `carrier_gate` keeps a caption-only story fact. A failed `set` leaves no half-applied fields. A re-judged answer updates its logged verdict. A no-op lens patch of this review protects nothing. |
 | `f21cbebd` | Codex r3 M6. A rejected lens copy never overwrites an earlier round's copy (`_rejected_path`). |
+| `45c3519f` | Round 4. The accept gate rejects a director or lens patch that adds any new shot-level HARD (compiled shots + `_presence_hidden_findings`, `shot_code_findings`), not only the pre-existing ones. Every error goes back: the task's Gate feedback and the WAIT line list all of them, plus the previous answer's path. The director task carries the field enums (`enum_lines`) and asks for a patch-only answer. |
+| `66a72c74` | Codex r4 H1-H4, M5-M8. The lens gate judges the whole film (not a ±1 window) and a compile failure. `__st_` staging ids map to their source beat. Presence is keyed by beat, class and person. A rejected lens answer's patches are rolled back before the next answer. Code-only review passes the compile options. Errors are no longer cut off. The size example now passes the validator, and `nobody` is listed. Runtime -46. |
 
 Runtime tags (local, not pushed):
 - `studio-rt-20261129-42` -> 96bfefb2 (superseded, can be pruned).
 - `studio-rt-20261129-43` -> 8cbcb90a. The round-1 arms and the recompile ran on it.
 - `studio-rt-20261129-44` -> 4379e8bc. Arm b2 (round 2) ran on it.
-- `studio-rt-20261129-45` -> 78f8bfa1. Arm b3/b3r (round 3) ran on it. dad49022 and f21cbebd (Codex r3 fixes) are not in any runtime yet.
+- `studio-rt-20261129-45` -> 78f8bfa1. Arm b3/b3r (round 3) ran on it.
+- `studio-rt-20261129-46` -> 66a72c74 (includes the Codex r3 fixes). Arm b4 (round 4) ran on it. -44 was removed.
 
 ## Decisions and why (round 1)
 
@@ -195,47 +254,41 @@ Non-bool s3 rules were not carried into arm b: max_cast_in_frame 3, music none, 
 
 **Held prepare flags.** These are kept at their s4 values in both arms, because the arms reuse s4's prepared answers: mf_pipeline_v2, persona_v1, addressee_v1, set_facts_guard_v1, a1_fields_v1, craft_s2_v1, gap_g1_v1.
 
-## Open defects (after round 3; the first is the top blocker)
+## Open defects (after round 4; the first is the top blocker)
 
-1. **The director's patch creates new PRESENCE_CUT_HIDDEN, and no gate sees them.** `presence_gate` checks only the
-   findings that were open before the answer. b3r: all 5 r00 findings closed, and 4 new ones opened on beats the patch
-   reframed (B014, B033, B034, B038). Fix: run the code presence check on the patched beats at accept time and reject a
-   new hide, the way `hard_gate` treats a new HARD.
-2. **The director wall is output time.** 908 s with 3 tool calls for about 110 ops / 30 KB. Levers: an S1-only task
-   (`TASK_S2_DETAIL`); a smaller answer (patch only the beats with findings); the agent replies with one line after
-   writing (it spent about 224 s after the write).
-3. **The director task has no enum/shape spec.** 7 of 8 first-answer errors were schema: location_graph mode is
-   `walk|vehicle` (the answer wrote `drive`); prop needs size text; scene_blocking marks need `side: left|right` (the
-   answer wrote `centre`). Put these enums in the task's `## Answer` section.
-4. **The WAIT line shows only `errs[0]`.** The full list is in the task file. An operator (or agent) that reads only
-   the WAIT line fixes one error per attempt and burns the 3-reject cap (b3). Print the error count and point to the
-   task section.
-5. **A lens S1 on a director-rewritten beat** (B010 ACTION_BEFORE_OPENING_STATE after the must_show rewrite, B046
-   glove state, B005 mug custody repeat) needs a second director round. `--max-rounds 1` gives none.
-6. **A lens retry loses its findings** because the rejected answer is renamed to `.rejectedN.json`. The retry prompt
-   must point at that copy, otherwise the agent rewrites from nothing.
-7. **Copying a project breaks the MF2 fingerprint** (it hashes paths). finish and review r00 run again after a copy.
-8. **`plan_waves` probe:** with `--wave-size 6` the code still runs CH01 alone first in one place (probe); the lens
-   wave itself ran both chapters together.
-9. **Codex r3 M9 not fixed:** the director re-task cuts the error list at 40, and one lens schema error hides that
-   answer's patch rejections. Out of the round cap, because it is a re-task design change: the feedback format and the
-   gate order. In b3/b3r no answer had more than 8 errors. The M6 resume counter is fixed in the docs-fix commit.
-10. **Residual M5:** a no-op lens patch key still goes into `applied`, so the next review protects it.
-11. **Fixes not in a runtime:** dad49022, f21cbebd and the M6 counter fix. The next arm needs runtime -46.
-12. **Lens patch write path skips finish** (from round 1, unchanged).
-13. Leftover on disk: `D:/film-work/_rt/_retired` (2 small manifest files).
+1. **Lens S1 that only a model can rate, with no director round left.** b4 ended with 7 lens S1 and 0 code S1. No
+   code gate can predict a story_flow or generability judgment, so a director patch that passes every gate can still
+   draw a new lens S1 on r01. With `--max-rounds 1`, nothing answers those S1. Options for the coordinator: a second
+   director round limited to r01 lens S1, a lens-patch-only r01 (its patches are applied, but the S1 key stays open),
+   or a cap on new lens S1 per beat that the director rewrote. This is a design decision, not a P fix.
+2. **The RED feedback wording can make a lens go back and forth.** The RED gate rates the whole patched beat. Action
+   text the patch left alone can keep the beat RED, but the feedback says "rewrite that field". b4 generability CH01
+   B012 was rejected 3 times: RED ("holds his phone"), AXIS_MISMATCH, RED again. The fix is to name the field the RED
+   comes from.
+3. **RED and must_show pull against each other on the same beat.** B002: the RED fix put the hands and the notice out
+   of view, and that broke the film-wide must_show for the notice (director retry 1). The RED feedback could say "keep
+   the must_show object in view without hands".
+4. **`preprod-answerer` is only usable in a new session** (the agent-type list is fixed at session start). b4 used the
+   prompt limit.
+5. **Codex r3 M9:** one lens schema error still hides that answer's patch rejections (the cut at 40 errors is gone in
+   45c3519f).
+6. **Residual M5:** a no-op lens patch key still goes into `applied`.
+7. **Copying a project breaks the MF2 fingerprint** (it hashes paths).
+8. **Lens patch write path skips finish** (from round 1, unchanged).
+9. Leftover on disk: `D:/film-work/_rt/_retired` (2 small manifest files).
 
-Closed in round 3: the director's dry runs (99 -> 3-7 tool calls), the must_show lens S1 path, B032 PRESENCE_CUT_HIDDEN,
-the per-chapter serial lens waves (`--wave-size 6`), and runtime -45.
+Closed in round 4: new code S1 from accepted patches (round 3 defect 1), the director's schema errors (defect 3), the
+one-error WAIT line (defect 4), the 40-error cut, and the Codex r3 fixes missing from a runtime (defect 11). The
+director's output time went from 1180 s to 593 s (defect 2, partly).
 
 ## Test commands (short output)
 
 ```
 python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_wp_p_preprod_converge.py      (repo root)
-48 passed in 6.97s      (after the M6 counter fix)
+63 passed
 python -m pytest -q src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2" -p no:cacheprovider
-762 passed, 3347 deselected, 1 warning in 82.08s (0:01:22)        (after the M6 counter fix)
-arm b3r: source wp_p_rt45.env && $RTPY -m muse_studio.cli preprod auto D:/film-work/wp_p_arms/b3r   --audio-mode native_drama --cinematic-cutaways --wave-size 6 --max-rounds 1        -> BLOCKED, S1 7
+777 passed, 3347 deselected
+arm b4: source wp_p_rt46.env && $RTPY -m muse_studio.cli preprod auto D:/film-work/wp_p_arms/b4   --audio-mode native_drama --cinematic-cutaways --wave-size 6 --max-rounds 1        -> BLOCKED, S1 7 (lens 7, code 0)
 ```
 
 ## Codex review
@@ -254,14 +307,25 @@ arm b3r: source wp_p_rt45.env && $RTPY -m muse_studio.cli preprod auto D:/film-w
     - M7 a stale `accepted` verdict in `auto_state.answers`.
     - M8 a failed `set` left half-applied fields.
     - M6 resume counter: over the cap, the count stops at `MAX_REJECTS + 1` (`_bump_reject`).
-  - Not fixed: M9, a re-task design change (open defect 9). No further Codex round (one-round rule).
+  - Not fixed: M9, a re-task design change (now open defect 5). No further Codex round (one-round rule).
+- r4 (gpt-6.2-astra high, one round, 4 min 9 s, exit 0): scope = the round-4 diff (45c3519f) only, with a stop rule.
+  4 High, 4 Medium, all fixed in 66a72c74. Each fix has a test (test_c1-c8 in `test_wp_p_preprod_converge.py`), and
+  all 8 tests fail on 45c3519f.
+  - H1 the lens gate ignored a compile failure.
+  - H2 `__st_` ids gave false rejects.
+  - H3 the lens checked only ±1 beats.
+  - H4 a (beat, class) baseline hid a new person.
+  - M5 a rejected answer's patches leaked into the next answer.
+  - M6 errors were skipped or cut at 200 chars.
+  - M7 code-only lacked the compile options.
+  - M8 the A4-sheet example failed the validator, and "nobody" was missing.
+  - No second round (stop rule).
 
 ## Next step
 
-P is at its round cap. For the coordinator:
-- P3 cut S1 to 7 and removed the director's dry runs. The wall is still 5.6 min per film min (clean), and 84 % of it
-  is the director's output time.
-- The two levers left are open defect 1 (gate new presence hides at accept time, so the director fixes the 4 new ones inside the round) and
-  open defect 2 (a smaller director answer).
-- Defects 3 and 4 are cheap and remove the reject attempts that cost 2-4 min each.
-- Arm copies are in `D:/film-work/wp_p_arms`: b3 (cap burned, kept as the record) and b3r (the round-3 result).
+P is finished (round 4 was the final round). For the coordinator:
+- Round 4 closed the stability bug: an accepted patch no longer adds a code S1. The director's time halved (593 s),
+  and the wall is 4.0 min per film min raw, 3.6 estimated (round 3: 7.1 raw, 5.6 clean).
+- The remaining blocker is open defect 1 (lens S1 on r01 with no round left). It needs a design decision, not a fix
+  inside P.
+- Arm copies are in `D:/film-work/wp_p_arms`: b3 and b3r (round 3) and b4 (round 4, unmodified).
