@@ -115,6 +115,15 @@ def s1_enabled(bible: Any) -> bool:
     return isinstance(rules, dict) and rules.get(S1_FLAG) is True
 
 
+# world_rules.preprod_verify_v1 (default OFF, only JSON true): the WP P round 4b lens-only verify pass at the round cap
+VERIFY_FLAG = "preprod_verify_v1"
+
+
+def verify_enabled(bible: Any) -> bool:
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    return isinstance(rules, dict) and rules.get(VERIFY_FLAG) is True
+
+
 def is_s1_class(name: str) -> bool:
     """True when a lens finding class names a ship-blocking defect (the lenses coin their own class names)."""
     words = re.findall(r"[A-Z0-9]+", str(name).upper())

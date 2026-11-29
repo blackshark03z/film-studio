@@ -1087,8 +1087,9 @@ def test_verify_new_s1_warn_on_a_patched_beat_blocks(tmp_path, monkeypatch):
     assert sum(f["class"] == "PROP_STATE_JUMP" for f in _load(P, rv.REPORT_FILE)["findings"]) == 1
 
 
-def test_auto_runs_the_verify_pass_at_the_cap_and_never_a_second_director_round(tmp_path, no_fact_audit, monkeypatch):
-    """WP P round 4b: arm b4 left 5 S1 rows on beats the r01 review patched; nobody looked at them again."""
+def _auto_verify_run(tmp_path, monkeypatch, flag):
+    """WP P round 4b: arm b4 left 5 S1 rows on beats the r01 review patched; nobody looked at them again.
+    `flag` is the world_rules.preprod_verify_v1 value written into the bible (None = key absent)."""
     import re as _re
     from muse_studio.core import preprod_review as rv
     monkeypatch.setattr(rv, "s1_enabled", lambda bible: True)
@@ -1109,6 +1110,13 @@ def test_auto_runs_the_verify_pass_at_the_cap_and_never_a_second_director_round(
     asked = []
 
     def call(prompt):
+        if "story bible for" in prompt:   # the bible answer carries the flag, as a real story bible would
+            bible = json.loads(base(prompt))
+            rules = bible.setdefault("world_rules", {})
+            rules.pop(rv.VERIFY_FLAG, None)
+            if flag is not None:
+                rules[rv.VERIFY_FLAG] = flag
+            return json.dumps(bible)
         m = _re.search(r"verify pass r(\d+): (\w+) lens", prompt)
         if not m:
             return base(prompt)
@@ -1119,6 +1127,13 @@ def test_auto_runs_the_verify_pass_at_the_cap_and_never_a_second_director_round(
                                       if "OPENING_STATE_MISMATCH" in k]})
 
     code, info = pd.auto_run(P, call, max_rounds=1)
+    assert _load(P, "story_bible.json")["world_rules"].get(rv.VERIFY_FLAG) == flag
+    return P, rv, code, info, asked
+
+
+def test_auto_runs_the_verify_pass_at_the_cap_and_never_a_second_director_round(tmp_path, no_fact_audit, monkeypatch):
+    """preprod_verify_v1 ON: one lens-only verify pass at the cap closes the patched row; no second director round."""
+    P, rv, code, info, asked = _auto_verify_run(tmp_path, monkeypatch, True)
     st = _load(P, "preprod/director/auto_state.json")
     assert sorted(asked) == sorted(rv.LENSES) and st["verified"] == 1, info.get("summary")
     assert not pd.director_task(P, 2).is_file() and not pd.director_answer(P, 2).is_file()
@@ -1127,6 +1142,23 @@ def test_auto_runs_the_verify_pass_at_the_cap_and_never_a_second_director_round(
     rep = _load(P, "preprod/director/MODEL_FIRST_REPORT.json")
     assert "OPENING_STATE_MISMATCH" not in {f["class"] for f in rep["open"]} and "verify pass" in rep["reason"]
     assert any(p.name.startswith("verify_r01_") for p in pd.leftover_run_files(P))
+
+
+@pytest.mark.parametrize("flag", [None, False, "true", 1])
+def test_auto_verify_pass_off_gives_the_pre_4b_verdict(tmp_path, no_fact_audit, monkeypatch, flag):
+    """preprod_verify_v1 OFF (absent, false, or anything but JSON true): no verify task, the row stays open, and the
+    verdict is the pre-round-4b one ("N director rounds done", BLOCKED)."""
+    P, rv, code, info, asked = _auto_verify_run(tmp_path, monkeypatch, flag)
+    st = _load(P, "preprod/director/auto_state.json")
+    assert asked == [] and "verified" not in st, info.get("summary")
+    assert not any(a["kind"] == "verify" for a in st["answers"])
+    assert not pd.director_task(P, 2).is_file()
+    assert _row(P, rv, "OPENING_STATE_MISMATCH")["status"] == "open"
+    rep = _load(P, "preprod/director/MODEL_FIRST_REPORT.json")
+    assert rep["reason"] == "1 director rounds done" and "OPENING_STATE_MISMATCH" in {f["class"] for f in rep["open"]}
+    assert not any(p.name.startswith("verify_r01_") for p in pd.leftover_run_files(P))
+    assert not rv.verify_enabled({"world_rules": {rv.VERIFY_FLAG: flag}})
+    assert rv.verify_enabled({"world_rules": {rv.VERIFY_FLAG: True}})
 
 
 # ------------------------------------------------------------------ round 4b Codex r4b: stale views, reopen, dup keys

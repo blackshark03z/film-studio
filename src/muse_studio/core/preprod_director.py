@@ -1827,10 +1827,14 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
             # WP P round 4b: the last review applied lens patches that no lens saw again. ONE lens-only verify pass
             # over those beats may close findings or report new ones; it never tasks the director (the cap holds).
             # It runs only when a lens S1 row sits on such a beat: anything else cannot turn the verdict BLOCKED.
+            # Behind world_rules.preprod_verify_v1 (default OFF): off, the verdict is the pre-4b one.
+            why = f"{max_rounds} director rounds done"
+            bible_v = P._read_json(project_dir / "story_bible.json")
+            if not R.verify_enabled(bible_v):
+                return _verdict(project_dir, st, found, why)
             vrnd = st["round"]
             ids = R.verify_beats(project_dir, vrnd)
-            why = f"{max_rounds} director rounds done"
-            if R.s1_enabled(P._read_json(project_dir / "story_bible.json")) and any(
+            if R.s1_enabled(bible_v) and any(
                     f.get("source") in R.LENSES and f["s"] == "S1" and str(f.get("beat_id")) in ids for f in live):
                 vstate = R.verify_prepare(project_dir, vrnd, ids)
                 times = {Path(t["answer"]).name: (t, _mtimes(Path(t["task"]), Path(t["answer"])))

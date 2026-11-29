@@ -53,6 +53,8 @@ native_drama --cinematic-cutaways --wave-size 6 --max-rounds 1` (8 runs, logs `b
    idempotent: when `review_gate` rebuilds the report, the answers on disk close the same rows again, with no new
    agent call. The answer file name carries the view digest, so a late answer for an earlier view is never read. A
    closure from an earlier view reopens when the current answer keeps the row.
+   **Behind `world_rules.preprod_verify_v1`, default OFF** (coordinator, before merge: it never ran live). Off,
+   `auto_step` at the round cap gives the pre-4b verdict ("N director rounds done") and writes no verify file.
 2. **Why B010 and B044 got no patch.** The director was never tasked: both were new r01 rows, and the round cap had
    been reached. The pipeline's fault was the classifier. A bare `PROPS?` in `_S1_WORD` made HAND_ON_SMALL_PROP and
    TEXT_NUMBER_ON_PROP S1, so `_s1_judge` promoted the lens's WARN advisories to HARD. Both beats are must_show
