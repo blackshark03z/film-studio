@@ -503,6 +503,8 @@ def test_the_cli_passes_the_stale_flags_through(tmp_path, capsys, monkeypatch):
         return {"ok": True, "code": "DRY_RUN"}
 
     monkeypatch.setattr(LI, "intake_job", fake)
+    from film_pipeline.agentic import lane_jobs as LJ
+    LJ.JobStore(tmp_path / "jobs.sqlite3")                      # a dry run needs an existing jobs DB
     code = cli.main(["lane", "intake", "--job", "abc", "--jobs-db", str(tmp_path / "jobs.sqlite3"),
                      "--reconcile-stale", "--operator", "coordinator", "--dry-run"])
     capsys.readouterr()
@@ -601,3 +603,93 @@ def test_a_settle_that_fails_is_not_reported_ok_and_a_plain_intake_finishes_it(t
     assert done["ok"] or done["post"].get("broker_settled") is True, done
     assert _lease_state(w) == "RELEASED"
     assert all(w.child_row(i)["spent"] > 0 for i in range(2))
+
+
+def test_the_batch_lock_is_held_while_the_decisions_are_written(tmp_path, monkeypatch):
+    """Stale review H6: a Muse recovery must not run between the final gate and the decision."""
+    from muse_studio.core.autoprod_orchestrator import SessionConflictError
+    from muse_studio.core.lane_producer import BatchLock
+    w, now = _stale_world(tmp_path)
+    film = w.job_dir.parent.parent
+    seen: list[str] = []
+    real = LI._write_decisions
+
+    def spy(*a, **k):
+        try:
+            with BatchLock(film, w.request["batch_id"]):
+                seen.append("free")
+        except SessionConflictError:
+            seen.append("held")
+        return real(*a, **k)
+
+    monkeypatch.setattr(LI, "_write_decisions", spy)
+    out = _stale(w, now)
+    assert out["ok"], out
+    assert seen == ["held"]
+    with BatchLock(film, w.request["batch_id"]):   # let go afterwards
+        pass
+
+
+def test_a_batch_lock_taken_after_the_first_gate_refuses_the_commit(tmp_path, monkeypatch):
+    from muse_studio.core.lane_producer import BatchLock
+    w, now = _stale_world(tmp_path)
+    lock = BatchLock(w.job_dir.parent.parent, w.request["batch_id"])
+    real = LI.discover
+
+    def take_then_discover(*a, **k):   # phase A's gate has passed; a recovery starts now and keeps the lock
+        if not lock._lock._acquired:
+            lock.__enter__()
+        return real(*a, **k)
+
+    monkeypatch.setattr(LI, "discover", take_then_discover)
+    try:
+        _refused(w, now, "batch lock")
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def test_a_record_older_than_two_hours_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path)
+    rec_path = w.job_dir / LI.STALE_RECORD_NAME
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["checked_epoch"] = now - 2 * 3600 - 60
+    rec_path.write_text(json.dumps(rec), encoding="utf-8")
+    _refused(w, now, "old")
+
+
+# ---- a rehearsal never writes the jobs DB (stale review, medium) ---------------------------------------------------------
+def _dry_cli(db, *extra):
+    from film_pipeline import cli
+    return cli.main(["lane", "intake", "--job", "abc", "--jobs-db", str(db), "--operator", "coordinator",
+                     "--dry-run", *extra])
+
+
+@pytest.mark.parametrize("extra", [["--reconcile-stale"], []])
+def test_a_dry_run_never_creates_the_jobs_db(tmp_path, capsys, extra):
+    db = tmp_path / "state" / "jobs.sqlite3"
+    code = _dry_cli(db, *extra)
+    out = capsys.readouterr().out
+    assert code == 3 and "never creates" in out, (code, out)
+    assert not db.exists() and not db.parent.exists()
+
+
+def test_a_dry_run_reads_a_copy_and_never_migrates_the_jobs_db(tmp_path, capsys, monkeypatch):
+    db = tmp_path / "jobs.sqlite3"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE marker (x INTEGER)")
+    conn.commit()
+    conn.close()
+    before = db.read_bytes()
+    seen = {}
+
+    def fake(ref, **kw):
+        seen["path"] = kw["store"].path
+        seen["tables"] = {r[0] for r in kw["store"].read("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        return {"ok": True, "code": "DRY_RUN"}
+
+    monkeypatch.setattr(LI, "intake_job", fake)
+    assert _dry_cli(db, "--reconcile-stale") == 0
+    capsys.readouterr()
+    assert seen["path"] != db and "marker" in seen["tables"] and not seen["path"].exists()   # a copy, removed afterwards
+    assert db.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["jobs.sqlite3"]

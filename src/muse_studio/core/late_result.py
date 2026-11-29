@@ -24,7 +24,7 @@ import json
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 try:
     from . import lane_producer as lp
@@ -103,6 +103,19 @@ def _write_no_result_record(job_dir: Path, *, batch_id: str, account_id: str, zi
         return ""
 
 
+def _batch_lock(job_dir: Path) -> Any:
+    """The lock of ``lane_producer.BatchLock`` (``<film>/jobs/.<batch_id>.lock``; AFP's stale close takes the same
+    file). Held by hand here so a recovery can let it go just before ``reclassify_job`` takes it itself."""
+    lock = lp.SessionLock(job_dir.parent, session_tag="late_result")
+    lock.lock_path = job_dir.parent / f".{job_dir.name}.lock"
+    return lock
+
+
+def _locked_out(job_dir: Path) -> Dict[str, Any]:
+    return _out("BATCH_LOCKED", f"another run holds batch {job_dir.name} (producer, recovery or AFP stale close): "
+                                "nothing was read or written; retry when it ends")
+
+
 def _unpack(kind: str, batch_id: str, batch_dir: Path, result_zip: Path, slots: list) -> Dict[str, Any]:
     if kind == "stills":
         return BatchPackager.unpack_keyframe_result(
@@ -117,7 +130,8 @@ def _unpack(kind: str, batch_id: str, batch_dir: Path, result_zip: Path, slots: 
 async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional[str] = None,
                       wait_seconds: float = 60.0, project_dir: Optional[Path] = None,
                       now: Optional[float] = None, discover: bool = False, max_chats: int = 40) -> Dict[str, Any]:
-    """Fetch a late result for one FAILED / SUBMITTED_NO_RESULT lane job. Returns ``{"status": CODE, ...}``:
+    """Fetch a late result for one FAILED / SUBMITTED_NO_RESULT lane job, under the batch lock.
+    Returns ``{"status": CODE, ...}``:
 
     RECOVERED       result zip on disk, unpacked, lane_result.json recomputed (``reclassify`` keys included)
     NO_RESULT       the chat holds no result card: ``no_result_check.json`` is written only after a conclusive discovery
@@ -130,8 +144,27 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
     RECOVER_ERROR   unexpected error while opening the chat / discovering / downloading: nothing unpacked, the
                     lease stays held; retry later
     BLOCKED         challenge page: machine-wide halt published, account taken out; tell the Owner
+    BATCH_LOCKED    another run holds the batch: nothing read or written
     """
     job_dir = Path(job_dir).resolve()
+    kw: Dict[str, Any] = {"chat_url_override": chat_url_override, "wait_seconds": wait_seconds,
+                          "project_dir": project_dir, "now": now, "discover": discover, "max_chats": max_chats}
+    if not job_dir.is_dir():
+        return await _recover_locked(job_dir, client, release_lock=lambda: None, **kw)
+    lock = _batch_lock(job_dir)
+    try:
+        lock.acquire()
+    except lp.SessionConflictError:
+        return _locked_out(job_dir)
+    try:
+        return await _recover_locked(job_dir, client, release_lock=lock.release, **kw)
+    finally:
+        lock.release()      # a no-op when already released before the reclassify
+
+
+async def _recover_locked(job_dir: Path, client: Any, *, release_lock: Callable[[], None],
+                          chat_url_override: Optional[str], wait_seconds: float, project_dir: Optional[Path],
+                          now: Optional[float], discover: bool, max_chats: int) -> Dict[str, Any]:
     try:
         req = lp.load_request(job_dir / lp.REQUEST_NAME)
     except Exception as exc:  # LaneRefusal / unreadable
@@ -257,6 +290,7 @@ async def recover_job(job_dir: Path, client: Any, *, chat_url_override: Optional
         "recovered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now if now is not None else time.time())),
         "unpack_verified": bool(unpacked.get("verified")),
     }
+    release_lock()      # reclassify_job takes the batch lock itself and re-reads the job under it
     try:
         out = lp.reclassify_job(job_dir, late_result=late, now=now)
     except lp.LaneRefusal as r:
@@ -318,9 +352,27 @@ async def stale_check(job_dir: Path, client: Any, *, wait_seconds: float = 60.0,
                     Activity tasks); AFP decides whether that is enough, after its own age gates and re-checks
     FOUND_RESULT    the result zip is on disk, in the receipt chat or in the Activity tasks: a late-recovery case, not a
                     stale close; nothing is unpacked or reclassified, no record is left (an older one is removed)
-    NOT_APPLICABLE / ACCOUNT_MISMATCH / BAD_CHAT_URL / NEEDS_LOGIN / HALTED / RECOVER_ERROR / BLOCKED  as ``recover_job``
+    NOT_APPLICABLE / ACCOUNT_MISMATCH / BAD_CHAT_URL / NEEDS_LOGIN / HALTED / RECOVER_ERROR / BLOCKED / BATCH_LOCKED
+    as ``recover_job``. The batch lock is held from the first read to the record write, so AFP's stale close (same
+    lock) never reads a record while this check or a recovery is changing the job dir.
     """
     job_dir = Path(job_dir).resolve()
+    kw: Dict[str, Any] = {"wait_seconds": wait_seconds, "project_dir": project_dir, "now": now, "max_chats": max_chats}
+    if not job_dir.is_dir():
+        return await _stale_check_locked(job_dir, client, **kw)
+    lock = _batch_lock(job_dir)
+    try:
+        lock.acquire()
+    except lp.SessionConflictError:
+        return _locked_out(job_dir)     # the holder's files, an older record included, are left alone
+    try:
+        return await _stale_check_locked(job_dir, client, **kw)
+    finally:
+        lock.release()
+
+
+async def _stale_check_locked(job_dir: Path, client: Any, *, wait_seconds: float, project_dir: Optional[Path],
+                              now: Optional[float], max_chats: int) -> Dict[str, Any]:
     try:
         req = lp.load_request(job_dir / lp.REQUEST_NAME)
     except Exception as exc:
@@ -405,6 +457,9 @@ async def stale_check(job_dir: Path, client: Any, *, wait_seconds: float = 60.0,
         "scan": {str(k): v for k, v in scan.items()} if isinstance(scan, dict) else None,
         "inconclusive": {str(k): bool(v) for k, v in flags.items()} if isinstance(flags, dict) else None,
         "scanned": discovery.get("scanned"), "candidates": discovery.get("candidates"),
+        "candidates_total": discovery.get("candidates_total"),
+        "page_utc_offset_min": discovery.get("page_utc_offset_min"),
+        "host_utc_offset_min": discovery.get("host_utc_offset_min"),
         "activity_items": discovery.get("activity_items"), "matched": _compact_matched(discovery.get("matched")),
         "muse_failure": discovery.get("muse_failure") or None,
     }

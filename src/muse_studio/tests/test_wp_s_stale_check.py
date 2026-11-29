@@ -124,6 +124,7 @@ class StaleClient(FakeClient):
         if self.exc:
             raise self.exc
         out = {"path": None, "chat_url": "", "candidates": len(self.matched), "scanned": self.scanned,
+               "candidates_total": len(self.matched), "page_utc_offset_min": 420, "host_utc_offset_min": 420,
                "activity_items": 26, "matched": list(self.matched), "muse_failure": None,
                "inconclusive": dict(D.CLEAR_FLAGS), "scan": dict(self.scan or SCAN_OK)}
         if self.found:
@@ -132,7 +133,7 @@ class StaleClient(FakeClient):
         return out
 
 
-SCAN_OK = {"items": 26, "list_end": True, "rounds": 5, "collapsed_remaining": 0, "unparsed": 0,
+SCAN_OK = {"items": 26, "list_end": True, "rounds": 5, "collapsed_remaining": 0, "unparsed": 0, "read_errors": 0,
            "oldest_epoch": SENT - 5 * 86400.0, "oldest_group": "Nov 20", "newest_epoch": NOW - 3600.0,
            "named_items": 0}
 ERR_ITEM = {"names_batch": True, "badge": "Error", "status": "Failed to find b1 result files", "summary": "x" * 900,
@@ -309,3 +310,189 @@ def test_a_discovery_without_the_scan_report_records_none(tmp_path):
             return out
     assert _check(job, NoScan())["status"] == "STALE_CHECKED"
     assert _record(job)["scan"] is None
+
+
+# ---- stale review H3: a read that failed or dropped something is never a full scan ------------------------------------
+class _FailingPage(D._ScrollPage):
+    """A scroll list whose second items read (``fail="items"``) or whose scroll (``fail="scroll"``) raises."""
+
+    def __init__(self, batches, fail):
+        super().__init__(batches)
+        self.fail, self.reads = fail, 0
+
+    async def evaluate(self, script, *a):
+        if script == H.ACTIVITY_ITEMS_JS:
+            self.reads += 1
+            if self.fail == "items" and self.reads == 2:
+                raise RuntimeError("execution context was destroyed")
+        if script == H.ACTIVITY_SCROLL_JS and self.fail == "scroll":
+            raise RuntimeError("execution context was destroyed")
+        return await super().evaluate(script, *a)
+
+
+def _listed(monkeypatch, page):
+    c = _scan_client(monkeypatch, page)
+    got = asyncio.run(c.list_activity_items(page, "acct-1"))
+    return c, got
+
+
+def test_a_scroll_that_raises_is_a_read_error_and_never_the_end_of_the_list(monkeypatch):
+    c, _got = _listed(monkeypatch, _FailingPage([[_it("0", "Today", "18:03")]], "scroll"))
+    assert c.last_activity_stats["list_end"] is False and c.last_activity_stats["read_errors"] == 1
+
+
+def test_a_failed_items_read_stays_counted_after_later_reads_succeed(monkeypatch):
+    a = [_it("0", "Today", "18:03")]
+    c, _got = _listed(monkeypatch, _FailingPage([a, a + [_it("1", "Nov 20", "16:35")]], "items"))
+    assert c.last_activity_stats["read_errors"] == 1
+
+
+def test_a_clean_listing_reports_no_read_error(monkeypatch):
+    c, _got = _listed(monkeypatch, D._ScrollPage([[_it("0", "Today", "18:03")]]))
+    assert c.last_activity_stats["read_errors"] == 0 and c.last_activity_stats["short_rows"] == []
+
+
+def test_a_group_seen_without_rows_in_an_early_round_stays_counted_when_it_leaves_the_page(monkeypatch):
+    head = {"key": "", "hkey": "0", "group": "Nov 25", "expanded": True, "lines": []}     # open, no list mounted
+    page = D._ScrollPage([[_it("0", "Today", "18:03"), head], [_it("0", "Today", "18:03")]])
+    c, _got = _listed(monkeypatch, page)
+    assert c.last_activity_stats["collapsed_remaining"] == 1
+
+
+def test_a_group_whose_rows_mount_in_a_later_round_is_not_counted(monkeypatch):
+    head = {"key": "", "hkey": "0", "group": "Nov 25", "expanded": True, "lines": []}
+    page = D._ScrollPage([[_it("0", "Today", "18:03"), head], [_it("0", "Today", "18:03"), _it("1", "Nov 25", "9:00")]])
+    c, _got = _listed(monkeypatch, page)
+    assert c.last_activity_stats["collapsed_remaining"] == 0
+
+
+def test_a_one_line_row_is_kept_as_unparsed_even_after_it_leaves_the_page(monkeypatch):
+    short = {"key": "", "group": "Today", "expanded": True, "short": True, "lines": ["Failed to find b1 result files"]}
+    page = D._ScrollPage([[_it("0", "Today", "18:03"), short], [_it("0", "Today", "18:03")]])
+    c, got = _listed(monkeypatch, page)
+    assert len(got) == 1                                           # never opened or ranked
+    s = H.activity_scan_summary(got, c.last_activity_stats, NOW_LOCAL, "b1")
+    assert s["unparsed"] == 1 and s["named_items"] == 1 and s["items"] == 1 and s["read_errors"] == 0
+
+
+def test_the_items_script_and_its_fake_keep_one_line_rows():
+    from muse_studio.tests import muse_dom_fake as F
+    root = F.parse('<div><div><h3><button aria-expanded="true">Today</button></h3></div>'
+                   '<div><button><div>Show more</div></button><button></button></div></div>')
+    assert F.activity_items(root) == [{"key": "", "group": "Today", "expanded": True, "short": True,
+                                       "lines": ["Show more"]}]
+    assert "short: true" in H.ACTIVITY_ITEMS_JS
+
+
+def test_a_summary_without_a_read_error_count_is_not_a_clean_read():
+    assert H.activity_scan_summary([], {"list_end": True}, NOW_LOCAL, "b1")["read_errors"] is None
+
+
+# ---- stale review H4 / H5: how many tasks could have been opened, and whose clock the times are read with ------------
+def _error_panel():
+    return FakePage("muse_activity_panel.html", {("Today", "18:03"): "muse_task_dialog_error.html"})
+
+
+def test_discovery_counts_every_candidate_even_past_the_open_limit(tmp_path, monkeypatch):
+    c = _scan_client(monkeypatch, _error_panel())
+    out = _discover(c, tmp_path / "aaaaaaaaaaaa_result.zip", slot_count=6, submitted_epoch=SUB_9428, max_chats=0)
+    assert out["candidates"] == 0 and out["scanned"] == 0 and out["candidates_total"] >= 1
+
+
+def test_discovery_reports_the_page_and_host_utc_offsets(tmp_path, monkeypatch):
+    page = _error_panel()
+    page.utc_offset = -300
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "aaaaaaaaaaaa_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert out["page_utc_offset_min"] == -300
+    assert out["host_utc_offset_min"] == int(datetime.now().astimezone().utcoffset().total_seconds() // 60)
+    assert out["scan"]["read_errors"] == 0
+
+
+def test_an_unreadable_page_offset_is_reported_as_unknown(tmp_path, monkeypatch):
+    page = _error_panel()
+    page.utc_offset = None
+    c = _scan_client(monkeypatch, page)
+    out = _discover(c, tmp_path / "aaaaaaaaaaaa_result.zip", slot_count=6, submitted_epoch=SUB_9428)
+    assert out["page_utc_offset_min"] is None
+
+
+def test_the_record_carries_the_candidate_total_and_the_offsets(tmp_path):
+    job = _ap6_job(tmp_path)
+    _check(job, StaleClient(matched=[ERR_ITEM], scanned=1))
+    rec = _record(job)
+    assert rec["candidates_total"] == 1 and rec["page_utc_offset_min"] == 420 and rec["host_utc_offset_min"] == 420
+    assert rec["scan"]["read_errors"] == 0
+
+
+# ---- stale review H6: one batch, one reader/writer at a time ---------------------------------------------------------
+def _held(job):
+    assert job.parent.name == "jobs"
+    return lp.BatchLock(job.parent.parent, job.name)
+
+
+class _LockSpy(StaleClient):
+    """Records whether the batch lock is held while the page is read."""
+
+    def __init__(self, job, **kw):
+        super().__init__(**kw)
+        self.job, self.seen = job, []
+
+    def probe(self):
+        try:
+            with _held(self.job):
+                self.seen.append("free")
+        except lp.SessionConflictError:
+            self.seen.append("held")
+
+    async def discover_result_zip(self, *a, **k):
+        self.probe()
+        return await super().discover_result_zip(*a, **k)
+
+
+def test_the_stale_check_holds_the_batch_lock_while_it_reads_the_page(tmp_path):
+    job = _ap6_job(tmp_path)
+    client = _LockSpy(job)
+    assert _check(job, client)["status"] == "STALE_CHECKED"
+    assert client.seen == ["held"]
+    with _held(job):
+        pass
+
+
+def test_a_stale_check_of_a_locked_batch_touches_nothing(tmp_path):
+    job = _ap6_job(tmp_path)
+    (job / LR.STALE_RECORD_NAME).write_text("{}", encoding="utf-8")
+    client = StaleClient()
+    with _held(job):
+        out = _check(job, client)
+    assert out["status"] == "BATCH_LOCKED" and client.discover_calls == []
+    assert (job / LR.STALE_RECORD_NAME).read_text(encoding="utf-8") == "{}"        # the holder's files are not ours
+
+
+def test_a_recovery_of_a_locked_batch_touches_nothing(tmp_path):
+    job = _gave_up_job(tmp_path)
+    before = _tree(job)
+    client = StaleClient()
+    with _held(job):
+        out = asyncio.run(LR.recover_job(job, client, discover=True, now=NOW))
+    assert out["status"] == "BATCH_LOCKED" and client.calls == [] and client.discover_calls == []
+    assert _tree(job) == before
+
+
+def test_a_recovery_holds_the_lock_for_the_download_and_lets_go_before_the_reclassify(tmp_path, monkeypatch):
+    job = _gave_up_job(tmp_path, receipt=False)
+    client = _LockSpy(job, found=True)
+    seen = []
+    monkeypatch.setattr(LR, "_unpack", lambda *a, **k: client.probe() or {"verified": True})
+
+    def fake_reclassify(job_dir, **k):
+        with _held(job):                        # reclassify_job takes this lock itself
+            seen.append("free")
+        return {"changed": True}
+
+    monkeypatch.setattr(LR.lp, "reclassify_job", fake_reclassify)
+    out = asyncio.run(LR.recover_job(job, client, discover=True, now=NOW))
+    assert out["status"] == "RECOVERED", out
+    assert client.seen == ["held", "held"] and seen == ["free"]
+    with _held(job):
+        pass

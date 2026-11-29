@@ -55,11 +55,11 @@ import sqlite3
 import subprocess
 import sys
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from film_pipeline.agentic import broker_api
 from film_pipeline.agentic.broker import SCHEMA_VERSION as BROKER_SCHEMA_VERSION
@@ -103,7 +103,7 @@ STALE_LIVE_CLOSE_ENABLED = False   # a live close releases a lease for good: on 
 STALE_RECORD_NAME = "stale_check.json"          # Muse ``pool_runner recover-result --stale-check``
 STALE_AUDIT_NAME = "stale_close_audit.json"
 STALE_MIN_LEASE_AGE_S = 48 * 3600.0
-STALE_RECORD_MAX_AGE_S = 24 * 3600.0            # an older check says nothing about today's Activity list
+STALE_RECORD_MAX_AGE_S = 2 * 3600.0            # an older check says nothing about today's Activity list
 STALE_COVERAGE_MARGIN_S = 3600.0                # Activity times are the page's local clock, to the minute
 STALE_SEND_SLACK_S = 180.0   # Activity times have minute precision: a task this close before the send may be its own
 STALE_LEASE_STATES = ("ACTIVE", "QUARANTINED_PENDING_RECONCILE")
@@ -1415,21 +1415,68 @@ def _batch_lock_held(path: Path) -> bool:
     except OSError:
         return True
     try:
-        if os.name == "nt":
-            import msvcrt
-            os.lseek(fd, _BATCH_LOCK_OFFSET, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            os.lseek(fd, _BATCH_LOCK_OFFSET, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        _os_byte_lock(fd, True)
+        _os_byte_lock(fd, False)
     except OSError:
         return True
     finally:
         os.close(fd)
     return False
+
+
+@contextmanager
+def _stale_batch_hold(path: Path) -> Iterator[None]:
+    """Hold the Muse batch lock while a stale close re-proves its gate and writes its decisions (stale review H6): a
+    Muse producer or recovery takes the same OS byte lock, so neither can bring a result in between. Same protocol as
+    the Muse ``SessionLock`` (stdlib only). A lock that cannot be taken refuses the close (``ReconcileRefused``)."""
+    refused = "a stale close is refused: the batch lock is held (a producer or a recovery may be running)"
+    fd = None
+    try:
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+        _os_byte_lock(fd, True)
+        if not os.path.samestat(os.fstat(fd), os.stat(path)):   # the last holder removed it as we opened it
+            raise OSError("the lock file was replaced")
+    except OSError as exc:
+        if fd is not None:
+            os.close(fd)   # closing also drops a lock we did get
+        raise ReconcileRefused(refused) from exc
+    try:
+        owner = json.dumps({"pid": os.getpid(), "session_tag": "afp_stale_close", "os_lock": True}).encode("utf-8")
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, owner)
+        except OSError:
+            pass   # the owner record is only a message for the other side; the OS lock is what excludes it
+        yield
+    finally:
+        if os.name != "nt":   # POSIX: unlink while still holding it, so a waiter re-opens the new file
+            _unlink_quietly(path)
+        try:
+            _os_byte_lock(fd, False)
+        except OSError:
+            pass
+        os.close(fd)
+        if os.name == "nt":   # Windows refuses while another process has it open: that process then owns the file
+            _unlink_quietly(path)
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _os_byte_lock(fd: int, lock: bool) -> None:
+    """Take (non-blocking) or drop the one-byte OS lock of a Muse ``SessionLock``; OSError when it cannot."""
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, _BATCH_LOCK_OFFSET, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK if lock else msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if lock else fcntl.LOCK_UN)
 
 
 def _lease_row(db: Path, lease_key: str) -> tuple[str, dict[str, Any]]:
@@ -1531,15 +1578,16 @@ def _stale_media_problem(job_dir: Path) -> str:
 
 
 def _stale_problem(job_dir: Path, request: dict[str, Any], lane: Any, batch_dir: Path, *, broker_db: Path,
-                   lease_key: str, operator: str, now: float | None = None) -> tuple[str, dict[str, Any]]:
+                   lease_key: str, operator: str, now: float | None = None,
+                   holding_batch_lock: bool = False) -> tuple[str, dict[str, Any]]:
     """WP S job-wide gate of ``--reconcile-stale``: ``(why not, evidence)``; ``why`` is ``""`` when the operator may
     abandon the send. ALL must hold (fail closed): a named operator; the broker lease is still held and at least 48 h old;
     no live producer holds the batch lock; the run is real; nothing was delivered or recovered (no result zip anywhere
     under the job dir, no late_result, no RESULT / failed custody); and ``stale_check.json`` (Muse ``recover-result
-    --stale-check``, at most 24 h old, run >= 2 h after the last send) searched exactly this job's batch id on the leased
+    --stale-check``, at most 2 h old, run >= 2 h after the last send) searched exactly this job's batch id on the leased
     account and shows, per ``_stale_scan_problem``, no result for it. A job with no lane result at all must show the send
     itself: its dispatch receipt (same account) and a real-run ``render_fingerprints.json``. The caller re-runs this gate
-    under the film locks."""
+    under the film locks, holding the batch lock itself (``holding_batch_lock``: no probe, which would see our own)."""
     if not isinstance(operator, str) or not _STALE_OPERATOR.match(operator):
         return "--operator is required (1-40 of letters, digits, : . _ -; never an e-mail address)", {}
     now_ts = float(now) if now is not None else datetime.now(timezone.utc).timestamp()
@@ -1556,7 +1604,7 @@ def _stale_problem(job_dir: Path, request: dict[str, Any], lane: Any, batch_dir:
     if not isinstance(account, str) or not account:
         return "the lease has no account", {}
     batch_id = str(request["batch_id"])
-    if _batch_lock_held(job_dir.parent / f".{batch_id}.lock"):
+    if not holding_batch_lock and _batch_lock_held(job_dir.parent / f".{batch_id}.lock"):
         return "the batch lock is held (a producer may still be running)", {}
     lane_present = (job_dir / "lane_result.json").exists()
     sidecars = [batch_dir / "render_fingerprints.json", job_dir / "render_fingerprints.json"]
@@ -1622,7 +1670,7 @@ def _stale_problem(job_dir: Path, request: dict[str, Any], lane: Any, batch_dir:
     if age < NO_RESULT_MIN_AGE_S:
         return f"the stale check ran only {int(age)} s after the send (needs >= {int(NO_RESULT_MIN_AGE_S)} s)", {}
     if now_ts - checked > STALE_RECORD_MAX_AGE_S:
-        return f"{STALE_RECORD_NAME} is too old (more than 24 h): run recover-result --stale-check again", {}
+        return f"{STALE_RECORD_NAME} is too old (more than 2 h): run recover-result --stale-check again", {}
     why, path = _stale_scan_problem(rec, batch_id, min(sends)[0])
     if why:
         return why, {}
@@ -2485,7 +2533,8 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         from film_pipeline.production.runtime import WriterBusy, film_lock
         t_commit, commit_status = _clock(), "FAILED"
         try:
-            with film_lock(afp_root, timeout_s=30.0):
+            hold = _stale_batch_hold(job_dir.parent / f".{request['batch_id']}.lock") if reconcile_stale else nullcontext()
+            with hold, film_lock(afp_root, timeout_s=30.0):
                 with film_ledger_lock(muse_film):
                     _commit(job, request, ctx, decisions, ledger, alarms, store, lane, lane_exit_code, afp_root, muse_film,
                             stage_muse, stage_afp, design_checker, reopen=reopen)
@@ -2721,7 +2770,8 @@ def _recheck_no_result(job: dict[str, Any], request: dict[str, Any], ctx: Contex
     lane, lane_problem, _children = read_lane_result(job_dir, request)
     if ctx.reconcile_stale:   # WP S: the same re-proof with the stale gate (lease, lock, record bytes, nothing delivered)
         why, fresh_ev = _stale_problem(job_dir, request, lane, batch_dir, broker_db=ctx.broker_db,
-                                       lease_key=job["lease_key"], operator=ctx.stale_operator, now=ctx.no_result_now)
+                                       lease_key=job["lease_key"], operator=ctx.stale_operator, now=ctx.no_result_now,
+                                       holding_batch_lock=True)
         if not why and fresh_ev.get("record_sha256") != ctx.no_result_evidence.get("record_sha256"):
             why = f"{STALE_RECORD_NAME} changed during the intake"
     else:
