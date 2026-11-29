@@ -2095,7 +2095,7 @@ class LaneRunner:
         penv = {**self.env, **p["producer_env"], "STUDIO_LANE_MODE": "1"}
         if p["async_collect"]:   # submit only: the producer gives up waiting early, the result is collected later
             penv["MUSE_VIDEO_TIMEOUT_S"] = penv["MUSE_KF_TIMEOUT_S"] = str(max(1, int(p["submit_wait_s"])))
-        elif p.get("producer_timeout_s", 0) > 0 and "MUSE_WAIT_CAP_S" not in penv:
+        if p.get("producer_timeout_s", 0) > 0 and "MUSE_WAIT_CAP_S" not in penv:   # the submit-only wait too
             # WP S (iii): the producer must give up waiting (and write its own FAILED / SUBMITTED_NO_RESULT lane_result,
             # which recover-result and --reconcile-late-result need) BEFORE the producer_timeout_s kill; a kill leaves no
             # lane_result and the held job could never be reconciled. The kill stays the backstop for a real hang.

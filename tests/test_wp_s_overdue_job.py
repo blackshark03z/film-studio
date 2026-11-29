@@ -37,7 +37,22 @@ def test_no_cap_without_a_producer_timeout_or_when_the_operator_set_one(tmp_path
     assert _producer_env(fake)["MUSE_WAIT_CAP_S"] == "123"
 
 
-@pytest.mark.parametrize("timeout,cap", [(60, 30), (30, 15), (200, 100), (900, 780), (2700, 2430), (10, 5), (1, 1)])
+@pytest.mark.parametrize("timeout,submit,wait", [(60, 90, 30), (900, 90, 90)])
+def test_the_submit_only_wait_is_capped_below_the_kill_too(tmp_path, monkeypatch, timeout, submit, wait):
+    """Codex r2 R5: with async_collect the submit wait (default 90 s) could outlast the kill, which leaves no lane_result."""
+    from muse_studio.core.headless_muse_client import HeadlessMuseClient as H
+    fake = Fake()
+    run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=timeout, async_collect=True,
+                        submit_wait_s=submit), fake)
+    env = _producer_env(fake)
+    for k in ("MUSE_VIDEO_TIMEOUT_S", "MUSE_KF_TIMEOUT_S", "MUSE_WAIT_CAP_S"):
+        monkeypatch.delenv(k, raising=False)
+        if env.get(k):
+            monkeypatch.setenv(k, env[k])
+    assert H.compute_adaptive_timeout(6) == H.compute_adaptive_timeout(4, False) == wait < timeout
+
+
+@pytest.mark.parametrize("timeout,cap", [(60, 30),(30, 15), (200, 100), (900, 780), (2700, 2430), (10, 5), (1, 1)])
 def test_cap_leaves_the_producer_time_to_write_its_own_result(timeout, cap):
     assert LR.producer_wait_cap_s(timeout) == cap
 
