@@ -211,6 +211,70 @@ def test_an_attempt_that_appears_before_the_commit_cancels_the_refusal_proof(tmp
     assert out["state"] == "AMBIGUOUS" and states(w)["shot_01"] == ("AMBIGUOUS", "LEDGER_CHANGED_DURING_INTAKE")
 
 
+# -- Codex r2 R1/R2: a batch that shows delivery or a dispatch is never a refusal proof, whatever the broker says ----------
+def _result_zip(w):
+    d = w.batch_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{w.request['batch_id']}_result.zip").write_bytes(b"PK" + bytes(18))
+
+
+def _integrity_failed(w):
+    d = w.batch_dir() / "integrity_failed"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "shot_01.mp4").write_bytes(b"x")
+
+
+@pytest.mark.parametrize("trace", [_result_zip, _integrity_failed], ids=["result_zip", "integrity_failed"])
+@pytest.mark.parametrize("committed", [False, True])   # the broker child still PREPARING, or already closed NOT_SENT
+@pytest.mark.parametrize("ledger", ["absent", "no_attempt"])
+def test_a_batch_that_shows_delivery_gets_no_refusal_proof_and_stays_held(tmp_path, trace, committed, ledger):
+    w = make_world(tmp_path, n=1)
+    if committed:
+        assert w.settle_not_sent(0)["ok"]
+    if ledger == "no_attempt":
+        w.write_ledger([])
+    trace(w)
+    refused_result(w)
+    out = intake(w, lane_exit_code=2)
+    assert not out.get("refused_unsent"), out
+    assert out["state"] == "AMBIGUOUS" and states(w)["shot_01"][0] == "AMBIGUOUS", states(w)
+
+
+def test_the_handoff_zip_is_input_not_a_result(tmp_path):
+    w = make_world(tmp_path, n=1)
+    w.write_ledger([])
+    d = w.batch_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{w.request['batch_id']}_handoff.zip").write_bytes(b"PK" + bytes(18))
+    refused_result(w)
+    assert sorted(intake(w, lane_exit_code=2).get("refused_unsent") or []) == ["shot_01"]
+
+
+@pytest.mark.parametrize("trace", [_dispatch_receipt, _job_ledger_pending], ids=["dispatch_receipt", "job_ledger"])
+def test_a_broker_closed_child_with_a_send_trace_is_held_never_resendable(tmp_path, trace):
+    """Broker NOT_SENT + film-ledger PENDING_SEND + a dispatch receipt: the engine got as far as a send. The child is held
+    (the autopilot then keeps the shot held), not closed NOT_SENT with the film ledger RESOLVED."""
+    w = make_world(tmp_path, n=1)
+    assert w.settle_not_sent(0)["ok"]
+    w.write_ledger([w.attempt(0, "PENDING_SEND")])
+    trace(w)
+    refused_result(w)
+    out = intake(w, lane_exit_code=2)
+    assert not out.get("refused_unsent"), out
+    assert out["state"] == "AMBIGUOUS" and states(w)["shot_01"] == ("AMBIGUOUS", "CONTRADICTION_NOT_SENT_WITH_EVIDENCE")
+    assert attempt_of(w, 0)["status"] == "PENDING_SEND"
+
+
+def test_a_broker_closed_child_with_a_pending_attempt_and_no_trace_still_resolves_not_sent(tmp_path):
+    w = make_world(tmp_path, n=1)
+    assert w.settle_not_sent(0)["ok"]
+    w.write_ledger([w.attempt(0, "PENDING_SEND")])
+    refused_result(w)
+    intake(w, lane_exit_code=2)
+    assert states(w)["shot_01"] == ("NOT_SENT", "BROKER_COMMITTED_NOT_SENT")
+    assert attempt_of(w, 0)["status"] == "RESOLVED"
+
+
 # ---- the runner: a proven-unsent ACCOUNT_NOT_ACTIVE batch goes to another live account ------------------------------
 from pathlib import Path   # noqa: E402
 

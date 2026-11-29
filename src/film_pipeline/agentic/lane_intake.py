@@ -254,6 +254,7 @@ class Evidence:
     unknown: list[str] = field(default_factory=list)
     failed_names: set[str] = field(default_factory=set)
     failed_problem: str = ""
+    result_zips: list[Path] = field(default_factory=list)   # ``<batch>_result.zip`` / ``_kf_result.zip`` (never the handoff input)
     problems: list[str] = field(default_factory=list)
     mapped: dict[str, str] = field(default_factory=dict)   # slot_id -> file name of a clip the VM named by index
 
@@ -521,6 +522,8 @@ def discover(job_dir: Path, request: dict[str, Any]) -> Evidence:
                     foreign.append(("clip", path))
             elif name in batch_names:
                 ev.batch_receipts.append(path)
+            elif name.lower().endswith("result.zip"):
+                ev.result_zips.append(path)   # a delivered result: only the not-sent proofs read it
             elif name == _DISPATCH_RECEIPT_NAME and "dispatch" not in slots:
                 continue   # send metadata, staged by ``stage``; never a slot or batch receipt
             elif name.endswith("_receipt.json"):
@@ -1137,6 +1140,21 @@ def _job_ledger_entries(job_dir: Path) -> tuple[list[dict[str, Any]], str]:
     return entries, ""
 
 
+def _delivery_evidence(ev: Evidence) -> str:
+    """What in the batch dir shows the batch was delivered or tried (``""`` = nothing): a batch receipt, a result zip, a
+    foreign / unknown file, or integrity-failed media (listed or quarantined). Clips and slot receipts are the caller's
+    ``has_files``. A NOT_SENT proof never stands next to any of it."""
+    if ev.batch_receipts:
+        return "a batch receipt"
+    if ev.result_zips:
+        return f"a result zip ({ev.result_zips[0].name})"
+    if ev.unknown:
+        return f"an unknown file ({ev.unknown[0]})"
+    if ev.failed_names or ev.failed_problem:
+        return "integrity-failed media or its listing"
+    return ""
+
+
 def _send_traces(job_dir: Path, batch_dir: Path, request: dict[str, Any], slot: dict[str, Any]) -> str:
     """A trace of a possible send for this slot beyond the clips / receipts the evidence already counts (``""`` = none):
     a dispatch receipt (the Muse client writes it once it has a submission to name), or a job-dir ledger entry for this
@@ -1218,7 +1236,7 @@ def _prepared_not_sent_why(ctx: "Context", slot: dict[str, Any], custody: Any, h
     if not _gate_shows_no_send(lane):
         return "the lane's broker gate report does not show check not passed and no Enter issued"
     ev = ctx.evidence
-    if has_files or ev.batch_receipts or ev.unknown or ev.failed_names or ev.failed_problem:
+    if has_files or _delivery_evidence(ev):
         return "a clip, receipt or other evidence file exists for the batch"
     if ctx.job_marks.get(slot["slot_id"]) or ctx.job_marks_problem:
         return "the job-dir ledger carries a mark or cannot be read"
@@ -1856,6 +1874,12 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     if final and bro["outcome"] == "NOT_SENT":
         if custody not in (None, "NOT_SENT_PROVEN") or has_files:
             return ambiguous("CONTRADICTION_NOT_SENT_WITH_EVIDENCE")
+        shown = _delivery_evidence(ev)   # Codex r2 R1: a result zip / integrity-failed media is delivery, not a refusal
+        if shown:
+            return ambiguous("CONTRADICTION_NOT_SENT_WITH_EVIDENCE", detail=shown)
+        trace = _send_traces(Path(ctx.job["job_dir_path"]), ev.batch_dir, request, slot)
+        if trace:   # Codex r2 R2: a dispatch receipt / unresolved job-dir entry says the engine got as far as a send
+            return ambiguous("CONTRADICTION_NOT_SENT_WITH_EVIDENCE", detail=trace)
         pre_record = (attempt is None and custody == "NOT_SENT_PROVEN" and bro.get("passed_check") is False
                       and (ctx.ledger is not None or ctx.ledger_absent) and _refused_before_record(ctx)
                       and not _send_traces(Path(ctx.job["job_dir_path"]), ev.batch_dir, request, slot))
