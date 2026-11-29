@@ -1907,11 +1907,26 @@ def row_key(f: Mapping[str, Any]) -> str:
     return "|".join(str(f.get(k) or "-") for k in ("source", "class", "beat_id", "shot_id"))
 
 
-def _verify_paths(project_dir: Path, rnd: int, lens: Optional[str] = None) -> Dict[str, Path]:
+def _verify_paths(project_dir: Path, rnd: int, lens: Optional[str] = None, digest: str = "") -> Dict[str, Path]:
+    """The answer file name carries the view digest: an answer written for an earlier view (a late agent) lands on
+    another name and is never read for this one."""
     rdir, adir = review_dir(project_dir), P.preprod_dir(project_dir) / "answers"
     out = {"state": rdir / f"verify_r{rnd:02d}_state.json", "view": rdir / f"verify_r{rnd:02d}_view.md"}
     if lens:
-        out.update(task=rdir / f"verify_r{rnd:02d}_{lens}_task.md", answer=adir / f"verify_r{rnd:02d}_{lens}.json")
+        tag = f".{digest[:8]}" if digest else ""
+        out.update(task=rdir / f"verify_r{rnd:02d}_{lens}_task.md",
+                   answer=adir / f"verify_r{rnd:02d}_{lens}{tag}.json")
+    return out
+
+
+def _listed(rows: Sequence[Mapping[str, Any]]) -> List[Tuple[str, Dict[str, Any]]]:
+    """(task key, row) per listed row. Two rows with one row_key get `#2`, `#3`...: one closure closes one row."""
+    seen: Dict[str, int] = {}
+    out = []
+    for f in rows:
+        k = row_key(f)
+        seen[k] = seen.get(k, 0) + 1
+        out.append((k if seen[k] == 1 else f"{k}#{seen[k]}", f))
     return out
 
 
@@ -1997,8 +2012,8 @@ def _verify_focus(lens: str) -> str:
 def _verify_task(lens: str, rnd: int, ids: Sequence[str], rows: Sequence[Mapping[str, Any]], view: Path,
                  answer: Path, s1: bool) -> str:
     listed = "\n".join(
-        f"- key `{row_key(f)}`: {f.get('beat_id')} {f['class']} ({f.get('lens_severity') or f['severity']}): "
-        f"{f['finding']}" for f in rows) or "- (none: report only what is wrong now)"
+        f"- key `{k}`: {f.get('beat_id')} {f['class']} ({f.get('lens_severity') or f['severity']}): "
+        f"{f['finding']}" for k, f in _listed(rows)) or "- (none: report only what is wrong now)"
     s1_rule = _S1_RULE.replace("give the patch whenever a beat edit fixes it",
                                "it stays open and blocks; this pass only reports it") if s1 else ""
     return (
@@ -2022,11 +2037,12 @@ def _verify_task(lens: str, rnd: int, ids: Sequence[str], rows: Sequence[Mapping
         f"\nAnswer file (write only this): {answer}\n")
 
 
-def _verify_digest(ids: Sequence[str], beats: List[Dict[str, Any]], rows: Mapping[str, List[Dict[str, Any]]]) -> str:
-    pos = {str(b.get("beat_id")): i for i, b in enumerate(beats)}
-    ctx = sorted({j for i in ids for j in (pos[i] - 1, pos[i], pos[i] + 1) if 0 <= j < len(beats)})
-    return _digest({"ids": list(ids), "beats": [beats[j] for j in ctx],
-                    "rows": {k: [[row_key(f), f.get("finding")] for f in v] for k, v in sorted(rows.items())}})
+def _verify_digest(ids: Sequence[str], view: str, rows: Mapping[str, List[Dict[str, Any]]], s1: bool) -> str:
+    """Over everything the tasks show: the rendered view (beats, context, bible, shots, must_show), the listed
+    rows with their texts and severities, and the S1 rule."""
+    return _digest({"ids": list(ids), "view": view, "s1": s1,
+                    "rows": {lens: [[k, f.get("finding"), f.get("lens_severity") or f.get("severity")]
+                                    for k, f in _listed(v)] for lens, v in sorted(rows.items())}})
 
 
 def verify_prepare(project_dir: Path, rnd: int, ids: Optional[Sequence[str]] = None) -> Dict[str, Any]:
@@ -2040,37 +2056,42 @@ def verify_prepare(project_dir: Path, rnd: int, ids: Optional[Sequence[str]] = N
     paths = _verify_paths(project_dir, rnd)
     old = P._read_json(paths["state"]) if paths["state"].is_file() else {}
     rows = {lens: _verify_rows(report, lens, ids, rnd) for lens in LENSES}
-    digest = _verify_digest(ids, beats, rows)
-    if old.get("digest") == digest and all(Path(t["task"]).is_file() for t in old.get("tasks") or []):
+    s1 = s1_enabled(bible)
+    view = _verify_view(project_dir, rnd, ids, beats, bible, P._read_json(project_dir / "shots_manifest.json"))
+    digest = _verify_digest(ids, view, rows, s1)
+    if (old.get("digest") == digest and paths["view"].is_file()
+            and all(Path(t["task"]).is_file() for t in old.get("tasks") or [])):
         return old
-    for lens in LENSES:   # answers of an earlier verify view never close rows of this one
-        a = _verify_paths(project_dir, rnd, lens)["answer"]
-        if a.is_file():
-            (a.parent / STALE_DIR).mkdir(parents=True, exist_ok=True)
-            a.replace(a.parent / STALE_DIR / f"{a.stem}.{str(old.get('digest') or 'old')[:8]}.json")
+    adir = P.preprod_dir(project_dir) / "answers"
+    for a in sorted(adir.glob(f"verify_r{rnd:02d}_*.json")) if adir.is_dir() else []:
+        # answers (and rejected answers) of an earlier verify view never close rows of this one
+        (adir / STALE_DIR).mkdir(parents=True, exist_ok=True)
+        a.replace(adir / STALE_DIR / a.name)
     paths["view"].parent.mkdir(parents=True, exist_ok=True)
-    paths["view"].write_text(_verify_view(project_dir, rnd, ids, beats, bible,
-                                          P._read_json(project_dir / "shots_manifest.json")), encoding="utf-8")
+    paths["view"].write_text(view, encoding="utf-8")
     tasks = []
     for lens in LENSES:
-        lp = _verify_paths(project_dir, rnd, lens)
+        lp = _verify_paths(project_dir, rnd, lens, digest)
         lp["answer"].parent.mkdir(parents=True, exist_ok=True)
-        lp["task"].write_text(_verify_task(lens, rnd, ids, rows[lens], paths["view"], lp["answer"],
-                                           s1_enabled(bible)), encoding="utf-8")
+        lp["task"].write_text(_verify_task(lens, rnd, ids, rows[lens], paths["view"], lp["answer"], s1),
+                              encoding="utf-8")
         tasks.append({"lens": lens, "task": str(lp["task"]), "answer": str(lp["answer"]),
-                      "keys": [row_key(f) for f in rows[lens]]})
+                      "keys": [k for k, _ in _listed(rows[lens])]})
     state = {"round": rnd, "beats": ids, "digest": digest, "tasks": tasks, "rejects": {}, "skipped": []}
     P._write_json(paths["state"], state)
     return state
 
 
-def validate_verify_answer(data: Any, lens: str, ids: Sequence[str], keys: Sequence[str]) -> List[str]:
+def validate_verify_answer(data: Any, lens: str, ids: Sequence[str], keys: Sequence[str],
+                           rnd: Optional[int] = None) -> List[str]:
     """Every error of one verify answer (empty = accepted)."""
     if not isinstance(data, dict):
         return ["the answer must be a JSON object"]
     errs: List[str] = []
     if data.get("lens") != lens:
         errs.append(f"lens must be {lens!r}")
+    if rnd is not None and data.get("round") != rnd:
+        errs.append(f"round must be {rnd}")
     closed, found = data.get("closed", []), data.get("findings", [])
     if not isinstance(closed, list):
         errs.append("closed must be a list")
@@ -2089,7 +2110,7 @@ def validate_verify_answer(data: Any, lens: str, ids: Sequence[str], keys: Seque
             errs.append(f"closed[{i}]: key {c.get('key')!r} is not an open finding of this task (keys: "
                         f"{', '.join(keys) or 'none'})")
         else:
-            shut.add(c["key"])
+            shut.add(str(c["key"]).split("#")[0])
         if not isinstance(c.get("reason"), str) or not c["reason"].strip():
             errs.append(f"closed[{i}]: give the reason (what in the current beat fixes it)")
     for i, f in enumerate(found):
@@ -2130,7 +2151,7 @@ def verify_gate(project_dir: Path, rnd: int, ids: Optional[Sequence[str]] = None
         if t["lens"] in state["skipped"]:
             continue
         data, err = P._load_answer(Path(t["answer"]))
-        errs = [err] if err else validate_verify_answer(data, t["lens"], state["beats"], t["keys"])
+        errs = [err] if err else validate_verify_answer(data, t["lens"], state["beats"], t["keys"], rnd)
         if not errs:
             answers[t["lens"]] = data
             continue
@@ -2155,31 +2176,54 @@ def verify_gate(project_dir: Path, rnd: int, ids: Optional[Sequence[str]] = None
     waivers = _load_waivers(project_dir)[0] if s1 else {}
     findings = report.get("findings") or []
     closed = kept_n = new = 0
-    for lens, data in answers.items():
-        why = {c["key"]: c["reason"].strip() for c in data.get("closed") or []}
-        for f in _verify_rows(report, lens, state["beats"], rnd):
-            k = row_key(f)
+    for lens in LENSES:
+        data = answers.get(lens)   # None: the lens was skipped, so it closes nothing and reports nothing new
+        why = {str(c["key"]): c["reason"].strip() for c in (data or {}).get("closed") or []}
+        for k, f in _listed(_verify_rows(report, lens, state["beats"], rnd)):
             if k in why:
+                if f.get("verify_closed") != rnd:
+                    f["verify_prev"] = {"status": f.get("status", "open"), "note": f.get("note")}
                 f.update(status="fixed", note=_VERIFY_CLOSED_NOTE.format(rnd=rnd, why=why[k]), verified=rnd,
                          verify_closed=rnd)
                 closed += 1
-            else:
+                continue
+            if f.get("verify_closed") == rnd:   # closed by an answer of an earlier view, not by the current one
+                prev = f.pop("verify_prev", None) or {"status": "open", "note": None}
+                f.pop("verify_closed", None)
+                f["status"] = prev.get("status") or "open"
+                if prev.get("note") is None:
+                    f.pop("note", None)
+                else:
+                    f["note"] = prev["note"]
+            if data is not None:
                 f["verified"] = rnd
-                kept_n += 1
-        # a reported key already present (open, or added by an earlier apply of this pass) is not added again
-        have = {row_key(f) for f in findings if f.get("source") == lens and (
-            f.get("status", "open") in ("open", "noted", "waived") or f.get("verify_new") == rnd)}
-        for x in data.get("findings") or []:
+            kept_n += 1
+        if data is None:
+            continue
+        # the rows this pass adds come from the current answers only (re-applying adds the same rows again)
+        findings[:] = [f for f in findings if not (f.get("source") == lens and f.get("verify_new") == rnd)]
+        rank = lambda r: 2 if r.get("severity") == "HARD" or r.get("status") == "waived" else 1
+        have = {}
+        for f in findings:
+            if f.get("source") == lens and f.get("status", "open") in ("open", "noted", "waived"):
+                have[row_key(f)] = max(have.get(row_key(f), 0), rank(f))
+        added: Dict[str, Dict[str, Any]] = {}
+        # HARD first: two reports of one key in one answer keep the most severe, with both texts
+        for x in sorted(data.get("findings") or [], key=lambda x: x.get("severity") != "HARD"):
             row = _lens_row(lens, {**x, "patch": None})
-            if row_key(row) in have:
+            k = row_key(row)
+            if k in added:
+                added[k]["finding"] = f"{added[k]['finding']} / {row['finding']}"
                 continue
             if s1:
                 _s1_judge(row, waivers)
             if row["status"] != "waived":
                 row["status"] = "open" if row["severity"] == "HARD" else "noted"
+            if have.get(k, 0) >= rank(row):   # already open at least as severe
+                continue
             row.update(note=_VERIFY_NEW_NOTE.format(rnd=rnd), verified=rnd, verify_new=rnd)
             findings.append(row)
-            have.add(row_key(row))
+            added[k] = row
             new += 1
     report["findings"] = findings
     report["summary"] = _summary(findings, s1)

@@ -990,9 +990,13 @@ def _verify_case(tmp_path, monkeypatch, other_hard=True):
     return P, rv, report
 
 
-def _answer(P, rv, lens, closed=(), findings=()):
-    rv._verify_paths(P, 1, lens)["answer"].write_text(json.dumps(
-        {"lens": lens, "round": 1, "closed": list(closed), "findings": list(findings)}), encoding="utf-8")
+def _answer(P, rv, lens, closed=(), findings=(), rnd=1, path=None):
+    """Write the answer to the path the current verify task names (it carries the view digest)."""
+    if path is None:
+        path = next(t["answer"] for t in rv.verify_prepare(P, 1)["tasks"] if t["lens"] == lens)
+    Path(path).write_text(json.dumps(
+        {"lens": lens, "round": rnd, "closed": list(closed), "findings": list(findings)}), encoding="utf-8")
+    return path
 
 
 def _row(P, rv, cls):
@@ -1123,3 +1127,109 @@ def test_auto_runs_the_verify_pass_at_the_cap_and_never_a_second_director_round(
     rep = _load(P, "preprod/director/MODEL_FIRST_REPORT.json")
     assert "OPENING_STATE_MISMATCH" not in {f["class"] for f in rep["open"]} and "verify pass" in rep["reason"]
     assert any(p.name.startswith("verify_r01_") for p in pd.leftover_run_files(P))
+
+
+# ------------------------------------------------------------------ round 4b Codex r4b: stale views, reopen, dup keys
+def _edit_beat(P, bid, **fields):
+    beats = _load(P, "beats.json")
+    for b in beats:
+        if b["beat_id"] == bid:
+            b.update(fields)
+    (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
+
+
+def _all_answers(P, rv, **by_lens):
+    for lens in rv.LENSES:
+        _answer(P, rv, lens, **by_lens.get(lens, {}))
+
+
+def test_verify_answer_of_an_earlier_view_never_applies(tmp_path, monkeypatch):
+    """Codex r4b High: a late answer for the old view (or the wrong round) closed an S1 on a changed beat."""
+    P, rv, _ = _verify_case(tmp_path, monkeypatch, other_hard=False)
+    old_path = _answer(P, rv, "story_flow", closed=[{"key": S1_KEY, "reason": "fixed"}])
+    _edit_beat(P, "B001", opening_state="The gate is shut.")
+    new = {t["lens"]: t["answer"] for t in rv.verify_prepare(P, 1)["tasks"]}
+    assert new["story_flow"] != old_path and not Path(old_path).is_file()   # set aside to stale/
+    _answer(P, rv, "story_flow", closed=[{"key": S1_KEY, "reason": "fixed"}], path=old_path)   # the late agent
+    assert rv.verify_gate(P, 1)[0] == rv.EXIT_REVIEW_WAITING
+    assert _row(P, rv, "OPENING_STATE_MISMATCH")["status"] == "open"
+    _answer(P, rv, "story_flow", closed=[{"key": S1_KEY, "reason": "fixed"}], rnd=37)
+    _answer(P, rv, "continuity")
+    _answer(P, rv, "generability")
+    code, info = rv.verify_gate(P, 1)
+    assert code == rv.EXIT_REVIEW_REJECTED and any("round must be 1" in e for e in info["tasks"][0]["rejected"])
+    assert _row(P, rv, "OPENING_STATE_MISMATCH")["status"] == "open" and rv.keyframes_block(P)
+
+
+def test_verify_closure_of_an_earlier_view_reopens_when_the_new_answer_keeps_it(tmp_path, monkeypatch):
+    """Codex r4b High: the beat changed after a closure and the new answers close nothing: the row stays fixed."""
+    P, rv, _ = _verify_case(tmp_path, monkeypatch, other_hard=False)
+    _all_answers(P, rv, story_flow={"closed": [{"key": S1_KEY, "reason": "fixed"}]})
+    assert rv.verify_gate(P, 1)[0] == 0 and rv.keyframes_block(P) == ""
+    _edit_beat(P, "B001", opening_state="The gate is shut.")
+    assert rv.verify_gate(P, 1)[0] == rv.EXIT_REVIEW_WAITING   # the new view asks about the closed row again
+    assert S1_KEY in {k for t in rv.verify_prepare(P, 1)["tasks"] for k in t["keys"]}
+    _all_answers(P, rv)
+    code, info = rv.verify_gate(P, 1)
+    assert code == 0 and info["verify"]["closed"] == 0
+    row = _row(P, rv, "OPENING_STATE_MISMATCH")
+    assert row["status"] == "open" and "verify_closed" not in row and "note" not in row
+    assert rv.keyframes_block(P)
+
+
+def test_verify_two_reports_of_one_key_keep_the_hard_one(tmp_path, monkeypatch):
+    """Codex r4b High: WARN then HARD of one key in one answer dropped the HARD and unblocked keyframes."""
+    P, rv, _ = _verify_case(tmp_path, monkeypatch, other_hard=False)
+    _all_answers(P, rv, story_flow={"closed": [{"key": S1_KEY, "reason": "fixed"}]}, generability={"findings": [
+        {"beat_id": "B003", "severity": "WARN", "class": "FAST_MOTION", "finding": "a quick turn"},
+        {"beat_id": "B003", "severity": "HARD", "class": "FAST_MOTION", "finding": "three actions in 4 s"}]})
+    code, info = rv.verify_gate(P, 1)
+    rows = [f for f in _load(P, rv.REPORT_FILE)["findings"] if f["class"] == "FAST_MOTION" and f["beat_id"] == "B003"]
+    assert code == 0 and info["verify"]["new"] == 1 and len(rows) == 1
+    assert (rows[0]["severity"], rows[0]["status"]) == ("HARD", "open") and "a quick turn" in rows[0]["finding"]
+    assert rv.keyframes_block(P)
+    # a HARD report of a key open only as a WARN advisory is added (it blocks); a WARN of it is not
+    _all_answers(P, rv, story_flow={"closed": [{"key": S1_KEY, "reason": "fixed"}]}, generability={"findings": [
+        {"beat_id": "B001", "severity": "HARD", "class": "FAST_MOTION", "finding": "now it breaks"}]})
+    assert rv.verify_gate(P, 1)[0] == 0
+    b1 = [f for f in _load(P, rv.REPORT_FILE)["findings"] if f["class"] == "FAST_MOTION" and f["beat_id"] == "B001"]
+    assert sorted(f["status"] for f in b1) == ["noted", "open"] and rv.keyframes_block(P)
+    assert not [f for f in _load(P, rv.REPORT_FILE)["findings"] if f["beat_id"] == "B003"]   # old view's own rows go
+
+
+def test_verify_one_closure_closes_one_row_of_a_shared_key(tmp_path, monkeypatch):
+    """Codex r4b High: two rows with one key were both closed by one closure."""
+    P, rv, report = _verify_case(tmp_path, monkeypatch, other_hard=False)
+    twin = {**report["findings"][0], "finding": "the door is still locked"}
+    report["findings"].append(twin)
+    (P / rv.REPORT_FILE).write_text(json.dumps(report), encoding="utf-8")
+    keys = next(t["keys"] for t in rv.verify_prepare(P, 1)["tasks"] if t["lens"] == "story_flow")
+    assert keys == [S1_KEY, S1_KEY + "#2"]
+    _all_answers(P, rv, story_flow={"closed": [{"key": S1_KEY, "reason": "the yard is empty now"}]})
+    code, info = rv.verify_gate(P, 1)
+    st = [f["status"] for f in _load(P, rv.REPORT_FILE)["findings"] if f["class"] == "OPENING_STATE_MISMATCH"]
+    assert code == 0 and info["verify"]["closed"] == 1 and st == ["fixed", "open"] and rv.keyframes_block(P)
+
+
+def test_verify_view_change_or_loss_makes_new_tasks(tmp_path, monkeypatch):
+    """Codex r4b Medium: the digest missed the bible/shots the view shows; a lost view was not rewritten."""
+    P, rv, _ = _verify_case(tmp_path, monkeypatch)
+    st = rv.verify_prepare(P, 1)
+    view = rv._verify_paths(P, 1)["view"]
+    view.unlink()
+    assert rv.verify_prepare(P, 1)["digest"] == st["digest"] and view.is_file()
+    bible = _load(P, "story_bible.json")
+    bible.setdefault("props_ledger", []).append({"id": "PR_NEW", "name": "blue bag"})
+    (P / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    st2 = rv.verify_prepare(P, 1)
+    assert st2["digest"] != st["digest"] and "blue bag" in view.read_text(encoding="utf-8")
+
+
+def test_verify_replay_keeps_the_new_count(tmp_path, monkeypatch):
+    """Codex r4b Low: a replay wrote new=0 over the pass's own count."""
+    P, rv, _ = _verify_case(tmp_path, monkeypatch, other_hard=False)
+    _all_answers(P, rv, continuity={"findings": [{"beat_id": "B003", "severity": "WARN", "class": "PROP_STATE_JUMP",
+                                                  "finding": "the bag is open, then shut"}]})
+    assert rv.verify_gate(P, 1)[1]["verify"]["new"] == 1
+    assert rv.verify_gate(P, 1)[1]["verify"]["new"] == 1
+    assert sum(f["class"] == "PROP_STATE_JUMP" for f in _load(P, rv.REPORT_FILE)["findings"]) == 1
