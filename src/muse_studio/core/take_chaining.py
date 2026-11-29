@@ -343,6 +343,8 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
     _rules = bible.get("world_rules")
     causal = isinstance(_rules, dict) and _rules.get("causal_state_v1") is True
     character_ledger = causal and _causal.character_state_enabled(bible)  # WP-E: per-character state keys in state_in
+    # shot_design_v1 (WP D1, default OFF): the opening state is the one position statement; no blocking mark here
+    one_position = isinstance(_rules, dict) and _rules.get("shot_design_v1") is True
     derivation = DERIVATION + 1 if isinstance(_rules, dict) and _rules.get(_causal.MF2_KEY) is True else DERIVATION
     scene_props: set = set()
     # gap_g1_v1 (default OFF): weather authored per scene / location variant outranks the keyword inference below
@@ -495,7 +497,7 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
             }
             if ledger_attrs.get("wardrobe") and not _causal.opening_names_attr(opening, cid, "wardrobe", bible):
                 out_chars[cid]["wardrobe_state"] = ledger_attrs["wardrobe"]  # condition of the outfit above
-            if isinstance(shot.get("blocking"), Mapping):  # blocking_v1 only: the mark this character holds
+            if isinstance(shot.get("blocking"), Mapping) and not one_position:  # blocking_v1: the mark held
                 from muse_studio.core.blocking import positions
                 pos = positions(shot["blocking"]).get(cid)
                 if pos:
@@ -1137,28 +1139,42 @@ def _names(bible: Mapping[str, Any], shot: Mapping[str, Any]) -> Dict[str, str]:
     return out
 
 
-def codex_opening_describer(frame: Path, shot: Mapping[str, Any], names: Mapping[str, str]) -> Optional[str]:
-    """Default describer: one read-only Codex exec on the chain frame (the model writes, ``clean_opening`` validates).
-    Any failure returns None and the neutral line is written; never raises."""
+def _codex_exe() -> Optional[str]:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    found = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "Get-AppxPackage -Name 'OpenAI.Codex*' | Sort-Object Version -Descending | ForEach-Object { $c = Join-Path "
+         "$_.InstallLocation 'app/resources/codex.exe'; if (Test-Path -LiteralPath $c -PathType Leaf) { $c } } | "
+         "Select-Object -First 1"],
+        capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, creationflags=flags)
+    exe = (found.stdout or "").strip()
+    return exe if exe and Path(exe).is_file() else None
+
+
+def codex_text(prompt: str, image: Optional[Path] = None, timeout: int = 600) -> Optional[str]:
+    """One read-only Codex exec (optional image input): its last message, or None on any failure. Never raises."""
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        found = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-             "Get-AppxPackage -Name 'OpenAI.Codex*' | ForEach-Object { $c = Join-Path $_.InstallLocation "
-             "'app/resources/codex.exe'; if (Test-Path -LiteralPath $c -PathType Leaf) { $c } } | Select-Object -First 1"],
-            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, creationflags=flags)
-        exe = (found.stdout or "").strip()
-        if not exe or not Path(exe).is_file():
+        exe = _codex_exe()
+        if not exe:
             return None
-        prompt = _DESCRIBE_PROMPT.format(names=", ".join(names.values()) or "none")
-        with tempfile.TemporaryDirectory(prefix="chain_open_") as tmp_name:
+        with tempfile.TemporaryDirectory(prefix="codex_text_") as tmp_name:
             out = Path(tmp_name) / "out.txt"
-            subprocess.run([exe, "exec", "--skip-git-repo-check", "-s", "read-only", "--color", "never",
-                            "-i", str(frame), "-o", str(out), "-"], input=prompt, capture_output=True, text=True,
-                           timeout=300, cwd=tmp_name, creationflags=flags)
+            cmd = [exe, "exec", "--skip-git-repo-check", "-s", "read-only", "--color", "never"]
+            cmd += ["-i", str(image)] if image is not None else []
+            subprocess.run(cmd + ["-o", str(out), "-"], input=prompt, capture_output=True, text=True,
+                           encoding="utf-8", timeout=timeout, cwd=tmp_name, creationflags=flags)
             return out.read_text(encoding="utf-8") if out.is_file() else None
     except Exception:
         return None
+
+
+def codex_opening_describer(frame: Path, shot: Mapping[str, Any], names: Mapping[str, str],
+                            prompt: Optional[str] = None) -> Optional[str]:
+    """Default describer: one read-only Codex exec on the frame (the model writes, ``clean_opening`` validates).
+    ``prompt`` (with ``{names}``) replaces the default question. Any failure returns None; never raises."""
+    text = (prompt or _DESCRIBE_PROMPT).format(names=", ".join(names.values()) or "none")
+    return codex_text(text, image=Path(frame), timeout=300)
 
 
 def _describer_for(bible: Mapping[str, Any], describer: Optional[Callable[..., Optional[str]]]
