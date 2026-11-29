@@ -41,6 +41,23 @@ def _finding(shot: Dict[str, Any], rep: Dict[str, Any], severity: str) -> Dict[s
             "fix": FIX}
 
 
+CHAIN_FRAME_DIR = ("assets", "chain")   # take_chaining.CHAIN_DIR: where a previous take's extracted frame is stored
+
+
+def is_chain_frame(project_dir: Path, first_frame: str) -> bool:
+    """True when ``first_frame`` is a frame taken from the previous take (``assets/chain/<prev>__<sha12>__t<ms>.png``, the
+    content-addressed file ``take_chaining`` writes). Provenance is the file's location, never a flag on the shot: a
+    designed keyframe (``assets/setups`` ...) stays strict whether or not take chaining is on. A shot that chains
+    continues the previous take's picture; the lead looking down or small there is what the take did, not a keyframe
+    the planner can re-key, so the face is advisory (a large off-identity face is still a finding)."""
+    try:
+        root = Path(project_dir).resolve().joinpath(*CHAIN_FRAME_DIR)
+        Path(first_frame).resolve().relative_to(root)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def unverified(summary: Dict[str, Any]) -> bool:
     """True when the check could not measure every lead shot for a reason that matters: models / OpenCV missing, a
     crash, a lead shot whose anchor gave no face embedding or whose keyframe is missing. ``NO_LEAD`` (nothing to check)
@@ -119,6 +136,10 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
         if advisory:
             summary["not_required"].append(sid)
         ff = str(shot.get("first_frame_path") or "")
+        chain_frame = bool(ff) and is_chain_frame(project_dir, ff)
+        if chain_frame:   # WP S (ii): the previous take's frame is continuity: advisory, recorded
+            advisory = True
+            summary.setdefault("chain_frame", []).append(sid)
         if not ff or not Path(ff).is_file():
             if not advisory:
                 summary["unmeasured"].append(f"{sid}:NO_KEYFRAME")   # strict refuses it; preflight's KEYFRAME_MISSING may too
@@ -141,6 +162,7 @@ def check_shots(shots: Sequence[Dict[str, Any]], bible: Dict[str, Any], project_
             rep = {**rep, "status": "ADVISORY"}     # small / missing / turned lead face: recorded, not a finding
         summary["rows"].append({"shot_id": sid, **{k: rep.get(k) for k in ("status", "reasons", "hr", "cos", "yaw")},
                                 **({"advisory": True} if advisory else {}),
+                                **({"chain_frame": True} if chain_frame else {}),
                                 **({"small_face_waived": True} if rep.get("small_face_waived") else {})})
         if rep["status"] == "WEAK":
             summary["weak"] += 1
