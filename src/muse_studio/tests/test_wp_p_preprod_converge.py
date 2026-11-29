@@ -67,30 +67,32 @@ def test_restage_red_skips_only_patched_ids():
 
 @pytest.mark.parametrize("case", ["set", "scene_wide"])
 def test_finish_records_the_beats_a_patch_really_wrote(tmp_path, case):
-    """Codex r1 H2: the protected set is what apply_ops really changed, not the op's beat_id. A scene-wide story
-    field writes every beat of the scene; a no-op set, a waive and a director answer not accepted yet write none."""
+    """Codex r1 H2: the protected set is the beats whose restage fields (preprod.RESTAGE_FIELDS) apply_ops really
+    changed, not the op's beat_id. A metadata field (time of day, a scene-wide story day), a no-op set, a waive and a
+    director answer not accepted yet protect none (s4: scene-wide ops marked 66/66 beats and switched the restage off)."""
     P, _, _ = _finished(tmp_path)
     beats = _load(P, "beats.json")
     ids = [b["beat_id"] for b in beats]
     if case == "set":
-        ops = [{"op": "set", "beat_id": ids[2], "fields": {"time_of_day": "night"}},
+        ops = [{"op": "set", "beat_id": ids[2], "fields": {"framing": "Wide Shot"}},
+               {"op": "set", "beat_id": ids[4], "fields": {"time_of_day": "night"}},
                {"op": "set", "beat_id": ids[1], "fields": {"action_summary": beats[1]["action_summary"]}},
                {"op": "waive", "finding": "x|y|B9|-", "reason": "r"}]
         want = {ids[2]}
     else:
         ops = [{"op": pd._a1.OP, "beat_id": ids[0], "story_day": 2}]
-        want = {b["beat_id"] for b in beats if b.get("scene_id") == beats[0].get("scene_id")}
-        assert len(want) > 1
+        want = set()
     pd.director_answer(P, 1).write_text(json.dumps({"round": 1, "ops": ops}), encoding="utf-8")
     pd.director_answer(P, 2).write_text(json.dumps({"round": 2, "ops": [
-        {"op": "set", "beat_id": ids[3], "fields": {"time_of_day": "night"}}]}), encoding="utf-8")
+        {"op": "set", "beat_id": ids[3], "fields": {"framing": "Wide Shot"}}]}), encoding="utf-8")
     pd.director_dir(P).mkdir(parents=True, exist_ok=True)
     (pd.director_dir(P) / "auto_state.json").write_text('{"round": 1}', encoding="utf-8")
     if case == "scene_wide":   # a1_fields_v1 on (a replayed story_fields op does nothing with it off); the hook
         bible = _load(P, "story_bible.json")   # alone: this tiny fixture does not carry the a1 fields finish validates
         bible["world_rules"][pd._a1.FLAG] = True
-        _, _, info = pd.finish_hook(P, bible, beats, pd._segments(P))
+        _, out, info = pd.finish_hook(P, bible, beats, pd._segments(P))
         assert not info.get("error") and set(info["patched_beat_ids"]) == want
+        assert any(b.get("story_day") == 2 for b in out if b["beat_id"] != ids[0])   # the op did write the scene
         return
     code, rep = pp.finish(P)
     assert code == 0, rep.get("error")
@@ -100,9 +102,10 @@ def test_finish_records_the_beats_a_patch_really_wrote(tmp_path, case):
 
 def test_changed_beat_ids_ignores_new_beats():
     """A split / bridge output is a new beat: the MF2 restage may still reframe it as itself."""
-    before = [{"beat_id": "B1", "a": 1}, {"beat_id": "B2", "a": 1}]
-    after = [{"beat_id": "B1", "a": 2}, {"beat_id": "B2", "a": 1}, {"beat_id": "B2__mf_bridge1", "a": 1}]
-    assert pd.changed_beat_ids(before, after) == {"B1"}
+    before = [{"beat_id": "B1", "framing": "MCU"}, {"beat_id": "B2", "framing": "MCU", "blocking": "a"}]
+    after = [{"beat_id": "B1", "framing": "WS"}, {"beat_id": "B2", "framing": "MCU", "blocking": "b"},
+             {"beat_id": "B2__mf_bridge1", "framing": "MCU"}]
+    assert pd.changed_beat_ids(before, after) == {"B1"}   # a blocking-only change protects nothing
 
 
 @pytest.mark.parametrize("flag", [True, None])

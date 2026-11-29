@@ -1612,7 +1612,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         applied = _load_applied(project_dir)
         pre_lens = {b["beat_id"]: copy.deepcopy(b) for b in beats}
         lens_rows = _apply_patches(beats, val["ok"], applied, waivers)
-        lens_changed = {b["beat_id"] for b in beats if b["beat_id"] in pre_lens and b != pre_lens[b["beat_id"]]}
+        lens_changed = {b["beat_id"] for b in beats if b["beat_id"] in pre_lens and any(
+            b.get(k) != pre_lens[b["beat_id"]].get(k) for k in P.RESTAGE_FIELDS)}   # = preprod_director.changed_beat_ids
     else:
         lens_changed = set()
         lens_rows = carried
@@ -1655,6 +1656,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         # plus every beat that still carries a lens patch of an earlier review (harvested, but no finish ran since)
         patched = _model_patched(project_dir, bible, lens_changed | {
             r["beat_id"] for r in lens_rows if r.get("status") == "fixed" and r.get("patch")
+            and set(r["patch"]) & set(P.RESTAGE_FIELDS)
             and r.get("beat_id") in by_id and _patch_in_beat(r, by_id[r["beat_id"]])})
         for _ in range(0 if lead_edited else 2):   # a restage would rewrite beats the lead edited
             if not any(r["level"] == "RED" for r in ratings.values()):

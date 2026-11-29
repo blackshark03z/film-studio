@@ -935,11 +935,14 @@ def recorded_questions(project_dir: Path) -> List[Dict[str, Any]]:
 
 
 def changed_beat_ids(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]]) -> set:
-    """WP P: ids of the beats present in both lists whose content differs (what one patch application really wrote).
-    A brand-new beat (a split / bridge output) is not in it: the restage may still reframe it as itself (MF2)."""
+    """WP P: ids of the beats present in both lists whose restage fields (`preprod.RESTAGE_FIELDS`: what the rule
+    restage would rewrite) differ, i.e. the visual design one patch application really wrote. A scene-wide metadata op
+    (blocking, character state, story day) does not protect a beat: the restage never rewrites what it wrote. A brand-new
+    beat (a split / bridge output) is not in it: the restage may still reframe it as itself (MF2)."""
     old = {str(b.get("beat_id")): b for b in before if isinstance(b, Mapping)}
     return {str(b.get("beat_id")) for b in after
-            if isinstance(b, Mapping) and str(b.get("beat_id")) in old and dict(b) != dict(old[str(b.get("beat_id"))])}
+            if isinstance(b, Mapping) and str(b.get("beat_id")) in old
+            and any(b.get(k) != old[str(b.get("beat_id"))].get(k) for k in P.RESTAGE_FIELDS)}
 
 
 def harvest_lens_patches(project_dir: Path, rnd: int) -> int:

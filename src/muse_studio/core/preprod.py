@@ -2181,6 +2181,10 @@ def _restage_beat_id(shot: Dict[str, Any], by_id: Mapping[str, Any], mf2: bool) 
     return _source_beat_id(shot)
 
 
+# the beat fields the rule restage rewrites; a patch that wrote one of them protects the beat from it (WP P)
+RESTAGE_FIELDS = ("action_summary", "opening_state", "framing", "staging")
+
+
 def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: Dict[str, Dict[str, Any]],
                 bible: Dict[str, Any], cinematic_cutaways: bool, allow_tighten: bool = True,
                 frozen: Any = (), patched: Any = (), skipped: Optional[List[str]] = None) -> List[Dict[str, Any]]:
@@ -2215,7 +2219,7 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
             continue
         done.add(bid)
         fams =sorted({x["family"] for x in r["reasons"] if x["level"] == "RED"})
-        before = {k: b.get(k) for k in ("action_summary", "opening_state", "framing", "staging")}
+        before = {k: b.get(k) for k in RESTAGE_FIELDS}
         st = b.get("staging") or {}
         if st.get("kind") == "source_action":
             pid = st.get("prop_id")
