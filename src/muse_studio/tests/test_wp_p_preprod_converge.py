@@ -501,10 +501,27 @@ def test_log_answer_records_attempt_verdict_and_wall(tmp_path):
     os.utime(ans, (1754.5, 1754.5))
     st = {"round": 0}
     pd._log_answer(st, "director", task, ans, ["e1", "e2"])
+    os.utime(ans, (1900.0, 1900.0))                        # the next answer file
     pd._log_answer(st, "director", task, ans, [])
     r1, r2 = st["answers"]
     assert (r1["round"], r1["attempt"], r1["verdict"], r1["errors"], r1["wall_s"]) == (1, 1, "rejected", 2, 754.5)
-    assert (r2["attempt"], r2["verdict"]) == (2, "accepted")
+    assert (r2["attempt"], r2["verdict"], r2["wall_s"]) == (2, "accepted", 900.0)
+
+
+def test_log_answer_lens_uses_times_taken_before_the_gate_and_skips_rejudged(tmp_path):
+    """The review gate appends its feedback to a rejected lens task (new mtime): the wall comes from the times taken
+    before the gate ran, and a kept answer judged again on the next pass is not logged twice."""
+    task, ans = tmp_path / "review_continuity_CH01.md", tmp_path / "review_continuity_CH01.json"
+    task.write_text("t", encoding="utf-8")
+    ans.write_text("{}", encoding="utf-8")
+    os.utime(task, (1000.0, 1000.0))
+    os.utime(ans, (1060.0, 1060.0))
+    times = pd._mtimes(task, ans)
+    os.utime(task, (1100.0, 1100.0))                       # the gate rewrote the task after the answer
+    st = {"round": 0}
+    pd._log_answer(st, "lens", task, ans, ["patch rejected"], times)
+    pd._log_answer(st, "lens", task, ans, ["patch rejected"], times)   # same file judged again
+    assert [(r["round"], r["attempt"], r["verdict"], r["wall_s"]) for r in st["answers"]] == [(0, 1, "rejected", 60.0)]
 
 
 def test_director_task_lists_s1_findings_and_counts_s2(tmp_path, monkeypatch):

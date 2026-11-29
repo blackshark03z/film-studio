@@ -1272,18 +1272,30 @@ def validate_director_answer(project_dir: Path, rnd: int, findings: Sequence[Map
 REJECT_LINES = 40   # one-pass rejection: every problem of the answer goes back (was 12, cut mid-list)
 
 
-def _log_answer(st: Dict[str, Any], kind: str, task: Path, ans: Path, errs: Sequence[str]) -> None:
-    """WP P round 2: one row per judged answer in auto_state["answers"] - attempt, verdict, error count and the wall
-    seconds from the task being written (or rewritten after a rejection) to the answer file."""
+def _mtimes(task: Path, ans: Path) -> Optional[Tuple[float, float]]:
     try:
-        t0, t1 = Path(task).stat().st_mtime, Path(ans).stat().st_mtime
+        return Path(task).stat().st_mtime, Path(ans).stat().st_mtime
     except OSError:
-        t0 = t1 = None
+        return None
+
+
+def _log_answer(st: Dict[str, Any], kind: str, task: Path, ans: Path, errs: Sequence[str],
+                times: Optional[Tuple[float, float]] = None) -> None:
+    """WP P round 2: one row per judged answer in auto_state["answers"] - attempt, verdict, error count and the wall
+    seconds from the task being written (or rewritten after a rejection) to the answer file. `times` = (task, answer)
+    mtimes taken before the gate rewrote the task (lens answers)."""
+    times = times or _mtimes(task, ans)
+    t0, t1 = times if times else (None, None)
     rows = st.setdefault("answers", [])
-    attempt = 1 + sum(1 for r in rows if r.get("answer") == Path(ans).name)
-    rows.append({"kind": kind, "round": st.get("round", 0) + (1 if kind == "director" else 0),
-                 "answer": Path(ans).name, "attempt": attempt, "verdict": "rejected" if errs else "accepted",
-                 "errors": len(errs), "wall_s": round(t1 - t0, 1) if t0 is not None else None})
+    rnd = st.get("round", 0) + (1 if kind == "director" else 0)
+    mt = round(t1, 3) if t1 is not None else None
+    if mt is not None and any(r.get("answer") == Path(ans).name and r.get("round") == rnd and r.get("mtime") == mt
+                              for r in rows):
+        return   # the same answer file judged again (a lens answer kept while its siblings were re-asked)
+    attempt = 1 + sum(1 for r in rows if r.get("answer") == Path(ans).name and r.get("round") == rnd)
+    rows.append({"kind": kind, "round": rnd, "answer": Path(ans).name, "attempt": attempt,
+                 "verdict": "rejected" if errs else "accepted", "errors": len(errs),
+                 "wall_s": round(t1 - t0, 1) if t0 is not None else None, "mtime": mt})
 
 
 def _state_path(project_dir: Path) -> Path:
@@ -1554,13 +1566,20 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
             cpr = P.plan_waves(project_dir, "review", wave_size)
             if cpr["next_wave"]:
                 return _wait(info, f"review r{st['round']:02d}", cpr["next_wave"]["tasks"])
+            # the gate appends its feedback to a rejected lens task: take the answer times first
+            lens_t = {Path(t["answer"]).name: (t, _mtimes(Path(t["task"]), Path(t["answer"])))
+                      for t in P._read_json(R.review_dir(project_dir) / "review_state.json")["lens_tasks"]}
             code, rep = R.review_gate(project_dir, audio_mode=audio_mode, cinematic_cutaways=cinematic_cutaways)
+            if code in (0, R.EXIT_REVIEW_OPEN, R.EXIT_REVIEW_REJECTED):
+                rej0 = (rep.get("lens_answers") or {}).get("rejected") or {} if code == R.EXIT_REVIEW_REJECTED else {}
+                for name, (t, times) in lens_t.items():
+                    if times:
+                        _log_answer(st, "lens", Path(t["task"]), Path(t["answer"]), rej0.get(name) or [], times)
             if code == R.EXIT_REVIEW_REJECTED:
                 rej = (rep.get("lens_answers") or {}).get("rejected") or {}
                 tasks = []
                 for t in P._read_json(R.review_dir(project_dir) / "review_state.json")["lens_tasks"]:
                     if Path(t["answer"]).name in rej:
-                        _log_answer(st, "lens", Path(t["task"]), Path(t["answer"]), rej[Path(t["answer"]).name])
                         n = st["rejects"].get(Path(t["answer"]).name, 0) + 1
                         st["rejects"][Path(t["answer"]).name] = n
                         if n > MAX_REJECTS:
@@ -1568,8 +1587,12 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                             return fail(EXIT_REJECTED, f"lens answer {Path(t['answer']).name} rejected {n} times: "
                                                        f"{rej[Path(t['answer']).name][:2]}")
                         Path(t["answer"]).replace(Path(t["answer"]).with_suffix(f".rejected{n}.json"))
-                        with open(t["task"], "a", encoding="utf-8") as fh:
-                            fh.write("\n## Previous answer REJECTED\n" + "\n".join(f"- {e}" for e in rej[Path(t['answer']).name]) + "\n")
+                        # the gate already wrote its patch rejections under its own mark: add only the other errors
+                        text = Path(t["task"]).read_text(encoding="utf-8")
+                        extra = [e for e in rej[Path(t["answer"]).name] if f"- {e}" not in text]
+                        if extra:
+                            with open(t["task"], "a", encoding="utf-8") as fh:
+                                fh.write("\n## Previous answer REJECTED\n" + "\n".join(f"- {e}" for e in extra) + "\n")
                         tasks.append({"task": t["task"], "answer": t["answer"]})
                 _save_state(project_dir, st)
                 return _wait(info, f"review r{st['round']:02d} (rejected answers)", tasks)
