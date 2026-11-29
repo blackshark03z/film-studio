@@ -8,12 +8,13 @@ Ship context: `SHIP_STABLE_PLAN_20261129.md` step 2.
 | Part | State |
 |---|---|
 | Items i to iv | Fixed, each with a test that failed before the fix |
-| Codex astra high, round 1 (HEAD `9f87bae7`) | 5 High, 9 Medium |
-| Fixes for round 1 (`0cd75be3`) | Committed, tests green. **Not yet verified by Codex** |
-| Codex round 2 | NOT RUN (out of credits). Waived for the scratch run only; required before merge |
+| Codex astra high, round 1 (HEAD `9f87bae7`) | 5 High, 9 Medium; fixed in `0cd75be3` |
+| Codex round 2 (reviewed `65718d64`) | R1-R6, all fixed (see "Codex round 2"). The two-round cap is used up: **R1/R2 (`lane_intake.py` custody) and the R3/R4/R6 fixes have no independent re-review** |
 | Scratch lane run, `wave_scheduler_v1` ON | s4 finished with no hand help, all three faults fired (2 PASS, 2 FLAGGED) |
-| Late-recovered takes | **Not usable**: recovered and registered, then rejected by QC (open defect N4) |
-| Item 0 (3 held leases) | Not released: no audited flag fits |
+| N4 late-recovered takes reach `qc-audit` | Fixed (`65718d64`, `aaa16d62`), Codex N4 review done; limits below |
+| Item 0: audited stale close (`lane intake --reconcile-stale`) | Implemented, **ships DISABLED** (`STALE_LIVE_CLOSE_ENABLED = False`). Codex stale rounds 1 and 2 both found High. **Do not enable.** The 3 s2 leases are still held |
+| Item 3 (overdue reconcile timing) | Cost documented, no code change |
+| Item 4 (`acc_993cd6c0` login) | Parked `NEEDS_LOGIN` through the audited CLI, coordinator told |
 
 ## Decisions and why
 
@@ -55,6 +56,15 @@ the successor is released and sent unchained on its designed keyframe (existing 
 | `af3aace8` | iii: behavioural repro (test only) | `tests/test_wp_s_overdue_job.py` |
 | `9f87bae7` | iv: timed-out refresh | `lane_autopilot.py` |
 | `0cd75be3` | Codex r1 fixes | `lane_intake.py`, `lane_runner.py`, `lane_autopilot.py`, `kf_face_check.py` |
+| `65718d64`, `aaa16d62` | N4: a late-recovered take reaches qc-audit; Codex N4 F2-F4 | `src/muse_studio/core/late_result.py`, `lane_producer.py` (`reclassify_job`), `lane_intake.py` |
+| `bca595fb` | read-only `stale_check` and Activity scan coverage stats | `headless_muse_client.py`, `late_result.py`, `pool_runner.py` |
+| `4cbb7bd2` | audited stale close `lane intake --reconcile-stale` | `lane_intake.py`, `cli.py`, `lane_jobs.py`, `docs/muse/AFP_MUSE_LANE_CONTRACT.md` |
+| `7002cd7f` | R5: wait cap on the submit-only wait | `lane_runner.py` |
+| `2f6e7f3b` | H9: live close ships disabled; stale flags on other verbs are a usage error | `lane_intake.py`, `cli.py` |
+| `bc85f8e0`, `f5347397`, `f20badf2` | stale review H1-H8, partial settle, dry-run DB copy | `lane_intake.py`, `headless_muse_client.py`, `late_result.py`, `cli.py` |
+| `cb40abba` | R3: producer finished after its runner died is no longer held for ever | `lane_runner.py`, `lane_autopilot.py` |
+| `91b5ca66` | R4, R6: a held item keeps its unread result; STOP_HELD follows one fresh check | `lane_autopilot.py` |
+| `1a714d1b` | R1, R2: a delivered or dispatched batch never gets a NOT_SENT proof | `lane_intake.py` |
 
 Tests: `tests/test_wp_s_{account_reroute,overdue_job,chain_refresh}.py`,
 `src/muse_studio/tests/test_wp_s_chain_frame_face.py`.
@@ -185,6 +195,90 @@ s3 in detail (6 shots, `max_attempts_per_shot` 1, `wave_size` 2):
 Evidence: `C:/Temp/afp_films/muse_wps_probe2/_autopilot/wps_s3/`, `C:/Temp/muse_wps_probe2/jobs/`,
 `C:/Temp/wps_rt/drive/s3_driver.log` and `s3_result.json`.
 
+## N4: late-recovered takes reach qc-audit
+
+Test first: a recovered take went through `qc-audit` and was rejected `LANE_CUSTODY_AMBIGUOUS`; after the fix it is
+accepted. `reclassify_job` now resolves the job-dir ledger rows of proven `RESULT` children with evidence (batch id,
+result zip sha256), never a bare flip, and keeps any `ineligible_reason`. Codex N4 review: F2-F4 fixed (`aaa16d62`:
+slot/shot id gate, one evidence set on a rerun, settle after rejudge); F1 (A to B to A design revert) accepted as the same
+exposure as the in-time RESOLVED path.
+- Tests: `500 passed in 144.93s` and `13 passed in 12.80s` (N4), `55 passed in 10.78s` (Codex N4 fixes).
+- Limit: jobs recovered before the fix (scratch job `7b84c9d5ec3b`) stay as they are; no live proof of a take passing
+  qc-audit after a real recovery.
+
+## Item 0: audited stale close (`lane intake --reconcile-stale --operator ID [--dry-run]`)
+
+**It ships disabled.** `STALE_LIVE_CLOSE_ENABLED = False` (`lane_intake.py` ~102). `--dry-run` works and reports what it
+would do. A live close is refused with a clear message. The gate is coverage-only: lease held at least 48 h, broker books
+hold no result, nothing delivered anywhere in the job dir, a `stale_check.json` at most 2 h old with no candidate task,
+equal known page/host UTC offsets, and a complete clean Activity read reaching back at least 1 h before the first send and
+showing no task made since it. A send that did create a task stays held by design. An "Error task" is no evidence
+(removed after Codex round 1).
+
+Codex stale round 1 (at `4cbb7bd2`): High, keep it OFF. H1/H2 `f5347397`; H3 `f20badf2`; H4/H5 `f5347397` + `f20badf2`;
+H6 `f20badf2`; H7/H8 `bc85f8e0`; H9 `2f6e7f3b`; mediums (partial settle, dry-run DB, zip download contract) fixed.
+Codex stale round 2 (at `f20badf2`, astra high, read-only): verdict "there is a High in scope; keep
+`STALE_LIVE_CLOSE_ENABLED = False`". H1, H2, H4, H9 closed. Still open, all behind the disabled flag (decision, per the
+agreed stop rule: no third round, no live close):
+
+| Open | What |
+|---|---|
+| a | A task already read can be lost: expanding a group re-reads `items` before they reach `seen` (`headless_muse_client.py` ~1372, 1399-1426). The row-loss pattern is on base `147aab6d` too and affects recovery discovery |
+| b | The scanner starts at the current viewport and only scrolls down; "no scroll container" looks like the end of the list (`list_end=True`); a never-mounted newer date group stays invisible |
+| c | The broker records `RECONCILE_RESULT` / `RECONCILE_LATE_RESULT` in `child_audit`; AFP checks only `CHECK_GO` and accepts a SETTLED spent>0 child as no result |
+| d | Race: another writer settling a child at spent 0 between the read and the broker settle is skipped and reported ok |
+| e | A newer `recover-result --discover` that sees the task running does not invalidate an earlier clean `stale_check.json` (< 2 h) |
+| f | The clock check compares offsets at scan time only; row times use the host zone, so DST differences are not covered |
+| g | Stills: keyframe media under `job_dir/recovered/keyframes/` is not detected as delivered |
+| h | Lock: an unlocked write path exists if `job_dir.is_dir()` is false and the dir is restored later (`late_result.py` ~152-169, 361-365) |
+| i | Medium: a partial settle is reported only on the `--reconcile-stale` call; a plain retry hits "already intaken" and exits 0 while the lease is held. The Python API `intake_job(dry_run=True, reconcile_stale=True)` without a store opens the real `JobStore` |
+
+Tests: Muse `test_wp_s_stale_check.py` `27 passed in 4.17s`; stale close `58 passed in 15.90s`, then `98 passed in
+26.76s`, `108 passed in 38.10s`; neighbours `345 passed in 98.87s`.
+
+**The three real cases (nothing was closed, broker unchanged).** Real `recover-result --stale-check` with the branch code
+on 2026-11-29 about 12:20Z:
+- s2can3 `farmer25_s2:s2can3_video_0:video:acc_aecf92e2` (batch `693a394e7674`): Activity read 55 items, 12 rounds, list end
+  NOT reached; one item names the batch: badge Error, "Failed to find 693a394e7674 result files". The send did create a
+  task, so it is held by design. The 5 other batch ids on the page are not evidence about this job. Clock check: row
+  "1:15 am" Nov 27 matches the send (-4.84 s).
+- ap5 `farmer25_s2:ap5_video_0:video:acc_7b96073f` (`f9aed309c93e`): 26 items, list end reached, nothing named, newest task
+  11-26 14:22Z, send 15:30:50Z: no task after the send. This is the one case the coverage gate would have closed (dry run
+  `would_close`, lease age 247891 s), but the live close is disabled.
+- ap6 `farmer25_s2:ap6_video_0:video:acc_39d43480` (`4e3494513d85`): `recover-result` found a result zip (798 bytes, receipts
+  only): "media.generate_video upstream unavailable (HTTP 502); no MP4 produced". There is no `lane_result.json`, so there
+  is no ingest route and the lease stays held. Side effect: the zip is now in the batch dir. Gap: ingesting a
+  failure-only result zip into the job record does not exist.
+
+Broker (read-only): the three leases are still held (`acc_39d43480` ACTIVE lease; `acc_7b96073f` and `acc_aecf92e2`
+QUARANTINED_PENDING_RECONCILE). The dry-run results above are not proof now: the check records are older than 2 h.
+
+## Items 3 and 4
+
+**Item 3 (overdue reconcile timing).** `reconcile_held` runs only between rounds, so a held job is first looked at after
+the round ends (s4: held about 07:13Z, reconciled 07:21Z, about 8 min, not 300 s). Moving it into the round loop is not
+small: it runs `pool_runner` / `lane intake` subprocesses and touches the held/custody state that the waves use. Not done
+(scope freeze). Cost: up to one round of extra wall time per overdue job. R4/R6 (`91b5ca66`) fixed the end of that path:
+a held item at its last attempt is looked at once more before `STOP_HELD`.
+
+**Item 4 (`acc_993cd6c0`).** The headless re-login did not recover it. It was parked `NEEDS_LOGIN` through the audited CLI
+and the coordinator was told. `acc_55398715` is FREE in the broker but its registry state says "session expired, lane mode
+never logs in" (routed around by fix (i)).
+
+## Codex round 2 (reviewed `65718d64`, `WP_S_codex_out_r2.md`)
+
+| Id | Finding | Result |
+|---|---|---|
+| R1 High | a `<batch>_result.zip` in the batch dir, or `integrity_failed/` media, still got a NOT_SENT proof (PREPARING and broker-final branches) and a reroute | Fixed `1a714d1b`: `discover` records `result_zips` (names ending `result.zip`; the `_handoff.zip` input is not one); one helper `_delivery_evidence` serves the PREPARING proof and the broker-final branch |
+| R2 High | broker final NOT_SENT + PENDING_SEND attempt + dispatch receipt closed the child NOT_SENT and the autopilot could re-pick the shot | Fixed `1a714d1b`: the broker-final branch runs `_send_traces`; any trace gives AMBIGUOUS `CONTRADICTION_NOT_SENT_WITH_EVIDENCE`, so the shot is held. Limit: a runner that died between PENDING_SEND and its RESOLVED mark, with an operator-settled broker NOT_SENT, is now held (fail closed) |
+| R3 | producer that finished after its runner died stayed held for ever | Fixed `cb40abba`. Limit: still held if its pid was never recorded, it left no `lane_result.json`, or a kill failure was observed |
+| R4 | a held item at its last attempt could end `CAPPED` / `ITEMS_FLAGGED` before its reconcile pass | Fixed `91b5ca66` |
+| R5 | wait cap missing on the submit-only wait | Fixed `7002cd7f`. Not built: reopening `LANE_RESULT_MISSING` in the late / no-result reconcile (scope freeze) |
+| R6 | `STOP_HELD` could fire before one fresh check | Fixed `91b5ca66` |
+
+Tests (failing first each time): R3 `379 passed in 33.87s`; R4/R6 `589 passed in 59.10s`; R5 `297 passed in 22.20s`;
+H3-H6 and dry run `286 passed in 53.75s`, `115 passed in 42.59s`, `293 passed in 56.13s`.
+
 ## Codex review
 
 - Round 1 (`gpt-6.2-astra`, high, HEAD `9f87bae7`): 5 High, 9 Medium.
@@ -195,11 +289,10 @@ Evidence: `C:/Temp/afp_films/muse_wps_probe2/_autopilot/wps_s3/`, `C:/Temp/muse_
     tests failed (no proof marker, halted and extra-child results settled `NOT_SENT`, a late ledger attempt accepted).
   - Mediums fixed: M5 (two reroutes took the same wave id), M9 (chain directory matched case-insensitively), and
     the margin part of M6. M5 and M9 each had a failing test first.
-- Round 2: **NOT RUN.** The one attempt did not execute (Codex workspace out of credits). The coordinator waived
-  round 2 **for the scratch run only**. Merge still requires round 2 on `0cd75be3` or later; the coordinator runs it
-  when credits return. The round-1 fixes are not verified by Codex.
-  The prompt is ready (outside the repo, in the coordinator's shared notes folder `side-session-notes/local_422d2b37-…`):
-  `WP_S_codex_prompt_r2.md`. It lists M1–M8 and N1–N4 as known.
+- Round 2 (`gpt-6.2-astra`, high, at `65718d64`): R1-R6, all fixed, see "Codex round 2". The stop rule "no High in
+  scope" was not re-checked after the fixes: R1/R2 and R3/R4/R6 have no Codex re-review.
+- N4 custody pre-review: F1-F4, see "N4".
+- Stale close, rounds 1 and 2: High both times, see "Item 0: audited stale close".
 
 ## Open defects and limits
 
