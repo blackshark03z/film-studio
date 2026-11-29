@@ -38,6 +38,11 @@ Reaching ≤ 10 also needs WP D1 (≤ 15 generations per film min). The largest 
 - **QC cost:** a raw 10 s take costs 3.1–4.5 s single-threaded (cProfile per clip: ASR ~0.6 s, `detect_hard_cuts`
   ~0.87 s, cv2 retrieve ~0.77 s). qc_audit pays 12–17 s per evaluation. The difference is the face-identity gate, the
   render-fingerprint hashing and strips, and ASR serialised by `_whisper_transcribe_lock`.
+- **Where qc_audit eval time goes (cProfile, 5 candidates of S005/S014 on the s3 copy, 1 worker):** 104.9 s of
+  evaluation, of which **42.6 s are `cv2.VideoCapture.set` seeks** in `face_identity.real_frames` (face gate, wardrobe)
+  and `take_drift.read_frames`. Each seek re-decodes from the previous keyframe. Per candidate the face gate makes an
+  eval 14–53 s. Seek reads equal forward-decode frames on Muse takes: **164 clips, 3280 POS_FRAMES + 3280 POS_MSEC
+  reads, 0 mismatches** (`C:/Temp/speedlane/seekeq_all.out`; t_seq 199 s vs t_seek 1410 s for the same frames).
 
 ### Idle between autopilot rounds, split by cause and owner (gaps > 5 min matched to autopilot events)
 
@@ -97,21 +102,22 @@ Saving is in wall min per film min, on s3-shaped work unless noted. Evidence: **
 
 | # | Lever | Saving (arithmetic) | Quality risk / guard | Ev. | Files / owner | Effort |
 |---|---|---|---|---|---|---|
-| 1 | **WP D1: ≤ 15 gens / film min** (merge beats, fewer redos on dialogue:two/ots) | video 15.4 → 6.1 with 4 accounts; stills and QC scale too. Sim row "+ WP D1": 20.1 → 10.8 | Owner-judged probe set; D3 reviewer calibration | C (plan §2, s3 38.6) + M (redo table) | `lane_plan`/compile → **WP D** | L |
+| 1 | **WP D1: ≤ 15 gens / film min** (merge beats, fewer redos on dialogue:two/ots) | video 15.4 → 6.1 with 4 accounts; stills and QC scale too. Sim row "+ WP D1": 19.6 → 10.3 | Owner-judged probe set; D3 reviewer calibration | C (plan §2, s3 38.6) + M (redo table) | `lane_plan`/compile → **WP D** | L |
 | 2 | **No mid-run re-audit**: a requeue/chain rewrite must not change the QC-read fields (`first_frame_path`, `blocking`) of shots whose takes did not change; or the QC key should hash the referenced file content instead of the path | (1684.66 + 2102.5) s / 60 / 4.22 = **15.0** on s3; sim 25.4 → 9.7 QC | None if the bytes the gates read are unchanged; guard = a unit test that a rewrite leaves the key unchanged | **M** | manifest writer on requeue → **WP S**; key change in `cli.py:1378` (mine; needs a key-content test) | M |
 | 3 | **Autopilot in-run approval** (approve/requeue inside the round, no agent turn) | agent turns 42.8 / 37.8 min → **12.2 / 10.6**; sim 11.4 → 0.5 | Same approval rules; signed rows as today (`_promote` ~1102) | **M** | `lane_autopilot.py` → **WP S** | M |
 | 4 | **Live accounts 1 → 4** (quota hygiene, PARK/ERROR recovery) | sim 90.8 → 56.7 (video 22.3 → 8.7, stills 27.8 → 7.2) | none (same renders) | **M** (s3 single account) | broker/lease → **WP S** + Owner accounts | S–M |
-| 5 | **QC overlap**: QC of wave n while wave n+1 renders; final audit reuses the cache | sim QC 9.7 → 1.8 (only the last wave or the backlog stays visible) | byte-identical verdicts (same evaluate call) | C (`lane_qc_async` exists) + E | lane runner `qc_full_audit=false` base plan → **WP S** | S |
-| 6 | **Warm assemble** (`assemble_fast_v1`, kept warm as takes are kept) | 1.447 → 0.300 = **1.15** | golden `assemble_fast_off_golden.json` | **C** (S1) | `assemble_fast` (done) + warm trigger in lane → **WP S** | S |
-| 7 | **QC parallel** (`qc_parallel_v1`, merged OFF, 4 High open) | −40 % QC wall (S2) → sim 1.8 → 0.9 | golden `qc_parallel_off_report.json` | C | `cli.py` QC → S2 follow-up | M |
-| 8 | **8 live accounts** (the 48-slot lever, quota-bound) | after D1: 10.8 → 9.5 | none | E (needs 8 accounts with quota) | Owner accounts + broker → **WP S** | – |
-| 9 | **Upload settle: poll instead of blind sleep** | ~40 s of a 184–270 s 6-batch; if halved, ~20 s × waves: ~1.0 / film min at 4 accounts | upload must still be complete before send; needs real sends | M (phase medians) / E saving | `headless_muse_client.py:48-55,833` (mine; real-send test needed) | M |
-| 10 | **Stills overlap** (wave n+1 stills while wave n renders) | ≈ 0 when account-bound (stills share video accounts; the sim moves capacity, it does not remove it); saves only on the redo-latency tail | none | M (sim) | lane scheduler → **WP S** | S |
-| 11 | **Coverage: one 10 s render feeds 2 shots** | used window 3.9–4.4 s of 10 s; up to −40 % gens on silent MS/wide pairs | cut point must be clean; Owner-judged probes; HARD_CUT gate | E | shot design → **WP D** | M |
-| 12 | **GPU ASR** | ASR ~0.6 s of 3.1–4.5 s per clip; < 0.2 / film min | none | M | cuBLAS 12 / cuDNN 9 not loadable on the GTX 1650 host | S |
-| 13 | **Codex image_gen stills next to Muse** | adds still capacity outside Muse quota; matters only while stills are account-bound (s3: 27.8 on 1 account) | look must match Muse stills; Owner-judged | E | `tools/codex_stills.py` (exists) | S |
-| 14 | **Per-job overhead** (spec/acquire/prepare/intake) | lane_spec 6–25 s with exit-1 retries, acquire 2–6 s, intake 2–8 s per batch: ~0.5 / film min | none | M | lane runner → **WP S** | S |
-| 15 | **Time-of-day scheduling** | not separable from concurrency in the data | – | M | – | – |
+| 5 | **QC overlap**: QC of wave n while wave n+1 renders; final audit reuses the cache | sim QC 9.7 → 2.9 (only the last wave or the backlog stays visible) | byte-identical verdicts (same evaluate call) | C (`lane_qc_async` exists) + E | lane runner `qc_full_audit=false` base plan → **WP S** | S |
+| 6 | **seq_decode_v1: forward decode instead of per-sample seeks in the take gates** (`STUDIO_SEQ_DECODE_V1=1`, merged here OFF) | QC eval wall **−34.7 %** measured (87.9 → 57.4 s, 5 candidates); sim qc_eval 15 → 9.8 s: today's stack 90.8 → 82.0 (**8.9**); after re-audit fix 30.0 → 26.6 (3.4); in the final D1 stack 10.51 → 10.30 (0.2, QC mostly hidden by overlap) — its real value there is keeping QC (14–53 s/eval with the face gate) from becoming the backlog | **none by construction**: same frames (164-clip corpus 0 mismatches), same verdict JSON on 5 candidates incl. a FACE_IDENTITY_DRIFT reject; any undecodable sample falls back to the seek loop | **M** | `studio_face/seq_frames.py`, `face_identity.py`, `take_drift.py` (**mine**, done) ; turning it on = env in the lane runner → **WP S** | S (done) |
+| 7 | **Warm assemble** (`assemble_fast_v1`, kept warm as takes are kept) | 1.447 → 0.300 = **1.15** | golden `assemble_fast_off_golden.json` | **C** (S1) | `assemble_fast` (done) + warm trigger in lane → **WP S** | S |
+| 8 | **QC parallel** (`qc_parallel_v1`, merged OFF, 4 High open) | −40 % QC wall (S2) → sim 2.9 → 0.65 | golden `qc_parallel_off_report.json` | C | `cli.py` QC → S2 follow-up | M |
+| 9 | **8 live accounts** (the 48-slot lever, quota-bound) | after D1: 10.3 → 8.1 | none | E (needs 8 accounts with quota) | Owner accounts + broker → **WP S** | – |
+| 10 | **Upload settle: poll instead of blind sleep** | ~40 s of a 184–270 s 6-batch; if halved, ~20 s × waves: ~1.0 / film min at 4 accounts | upload must still be complete before send; needs real sends | M (phase medians) / E saving | `headless_muse_client.py:48-55,833` (mine; real-send test needed) | M |
+| 11 | **Stills overlap** (wave n+1 stills while wave n renders) | ≈ 0 when account-bound (stills share video accounts; the sim moves capacity, it does not remove it); saves only on the redo-latency tail | none | M (sim) | lane scheduler → **WP S** | S |
+| 12 | **Coverage: one 10 s render feeds 2 shots** | used window 3.9–4.4 s of 10 s; up to −40 % gens on silent MS/wide pairs | cut point must be clean; Owner-judged probes; HARD_CUT gate | E | shot design → **WP D** | M |
+| 13 | **GPU ASR** | ASR ~0.6 s of 3.1–4.5 s per clip; < 0.2 / film min | none | M | cuBLAS 12 / cuDNN 9 not loadable on the GTX 1650 host | S |
+| 14 | **Codex image_gen stills next to Muse** | adds still capacity outside Muse quota; matters only while stills are account-bound (s3: 27.8 on 1 account) | look must match Muse stills; Owner-judged | E | `tools/codex_stills.py` (exists) | S |
+| 15 | **Per-job overhead** (spec/acquire/prepare/intake) | lane_spec 6–25 s with exit-1 retries, acquire 2–6 s, intake 2–8 s per batch: ~0.5 / film min | none | M | lane runner → **WP S** | S |
+| 16 | **Time-of-day scheduling** | not separable from concurrency in the data | – | M | – | – |
 
 ## 3. Projected stack (`python tools/speed_stack_sim.py --film-min 4.2`)
 
@@ -127,27 +133,72 @@ The redo depth is fixed latency and is amortised over longer films.
 | + 4 live accounts | 7.22 | 8.71 | 25.42 | 1.45 | 11.40 | 56.70 | needed |
 | + in-run approval | 7.22 | 8.71 | 25.42 | 1.45 | 0.50 | 45.80 | needed |
 | + no mid-run re-audit | 7.22 | 8.71 | 9.65 | 1.45 | 0.50 | 30.02 | needed |
-| + QC overlap | 7.22 | 8.71 | 1.79 | 1.45 | 0.50 | 22.16 | needed |
-| + QC parallel | 7.22 | 8.71 | 0.86 | 1.45 | 0.50 | 21.23 | optional |
-| + stills overlap | 0.56 | 15.37 | 0.86 | 1.45 | 0.50 | 21.23 | optional (≈ 0 here) |
-| + warm assemble | 0.56 | 15.37 | 0.86 | 0.30 | 0.50 | 20.08 | needed |
-| + WP D1 (15 gens, redo depth 2) | 0.56 | 6.12 | 0.86 | 0.30 | 0.50 | **10.83** | needed |
-| + 8 live accounts | 0.56 | 3.88 | 1.71 | 0.30 | 0.50 | **9.45** | needed at 4.2 film min |
+| + QC overlap | 7.22 | 8.71 | 2.91 | 1.45 | 0.50 | 23.29 | needed |
+| + QC parallel | 7.22 | 8.71 | 0.65 | 1.45 | 0.50 | 21.02 | optional |
+| + stills overlap | 0.56 | 15.37 | 0.65 | 1.45 | 0.50 | 21.02 | optional (≈ 0 here) |
+| + warm assemble | 0.56 | 15.37 | 0.65 | 0.30 | 0.50 | 19.87 | needed |
+| + seq_decode_v1 (QC eval −34.7 %, done here, OFF) | 0.56 | 15.34 | 0.42 | 0.30 | 0.50 | 19.62 | optional here; needed if QC is the backlog |
+| + WP D1 (15 gens, redo depth 2) | 0.56 | 6.10 | 0.35 | 0.30 | 0.50 | **10.30** | needed |
+| + 8 live accounts | 0.56 | 3.86 | 0.35 | 0.30 | 0.50 | **8.07** | needed at 4.2 film min |
 
 Preprod (2.0, WP P) and lane (0.5) are included in every total.
 
-At 10 film min (`--film-min 10`), the D1 row reaches **9.98** with 4 accounts, because the redo latency is amortised.
+At 10 film min (`--film-min 10`), the D1 row reaches **9.67** with 4 accounts, because the redo latency is amortised.
 At sample length (4.2 film min), it needs 8 live accounts.
 
 **Two stacks, as the brief asked:**
 
 | Stack | 4 accounts | 8 accounts |
 |---|---|---|
-| Without WP D (38.6 gens, all speed levers on) | 20.08 (10 film min: 19.03) | 14.24 (10 film min: 12.12) |
-| With D1 (15 gens) | 10.8 | 9.5 |
+| Without WP D (38.6 gens, all speed levers on) | 19.62 (10 film min: 18.68) | 12.91 (10 film min: 11.41) |
+| With D1 (15 gens) | 10.30 (10 film min: 9.67) | 8.07 (10 film min: 6.86) |
 
 The line is reachable only with D1, plus either a longer film or 8 live accounts.
 
 ## 4. Handoff
 
-Filled in at the end of the lane: decisions, files, SHAs, tests, experiments, Codex verdict and open items.
+**Decisions and why**
+- Most of the gap to 10 is not render speed: re-audits (15.0), agent turns between rounds (10.6–12.2), quota on one
+  live account, and gens per film min. Those levers sit in WP S/D files, so they are written up and routed here, not coded.
+- Lever proven in code here: **seq_decode_v1** (#6). It is outside P/S/D (`studio_face`), measured, and cannot change
+  a verdict by construction (same frames, else the seek path). Default OFF; turning it on is one env var
+  (`STUDIO_SEQ_DECODE_V1=1`) in the lane runner (WP S) or the operator shell.
+- The projection is a tool, not a claim: `tools/speed_stack_sim.py` with measured inputs, so WP S/D can re-run it with
+  their numbers. Model bias kept on purpose (Codex r1 Medium, not fixed): with QC overlap OFF an eval is counted in both
+  the redo latency and the QC stage; this only overstates the "today" rows.
+- Advisor-directed limits: the job-local manifest diff is not cited as evidence; s3copy is not a golden for a full audit.
+
+**Files and commits** (branch `claude/speed-lane-c8ad7b`, not pushed, not merged)
+- 53f7eaa5 — this doc, `tools/speed_stack_sim.py`, `tests/test_speed_stack_sim.py`.
+- c30ee625 — `src/studio_face/seq_frames.py`, flag branches in `face_identity.real_frames` and `take_drift.read_frames`,
+  `src/muse_studio/tests/test_seq_decode_v1.py`.
+- 12d9c629 — Codex r1 fixes: seek fallback on a mid-stream decode failure, lazy `iter_at`, pristine duplicate frames,
+  one-shot `times` iterator, `step_s > 0` guard; sim QC-overlap arithmetic and `film_min > 0`.
+- Final commit (this section, sim row "+ seq_decode_v1") — see `git log` on the branch.
+
+**Tests**
+- `python -m pytest -q src/muse_studio/tests/test_face_identity_gate.py src/muse_studio/tests/test_take_drift_gate_v1.py src/muse_studio/tests/test_take_drift_take_v1.py src/muse_studio/tests/test_seq_decode_v1.py tests/test_speed_stack_sim.py`
+  → `145 passed in 187.67s` (after 12d9c629); `tests/test_speed_stack_sim.py` → `10 passed` after the sim row.
+
+**Experiments** (scratch only, `C:/Temp/speedlane/`, copy of farmer25_s3 at `s3copy`, no Muse sends)
+- Seek vs forward decode, full corpus: `seekeq_all.out` → `clips 164 pos_frames reads 3280 mismatch {'pos_frames': 0,
+  'msec_round': 0, 'msec_int': 0} ... t_seq 199.1 t_seek 1409.8`.
+- qc-audit `--full --shots S005,S014`, 1 worker, flag OFF then ON (`gold_off.out`, `gold_on.out`):
+  `EVALS 5 EVAL_S 87.9` → `EVALS 5 EVAL_S 57.4` (−34.7 %); `gold_off.json` vs `gold_on.json`: 5/5 `_qc_evaluate`
+  results byte-identical, including one `DEFECT_FACE_IDENTITY_DRIFT` reject.
+- Quality guard: no rendered or kept content changes (same frames, same verdict JSON), so no take reviewer run was needed.
+
+**Codex (gpt-6.2-astra high)**
+- r1 on c30ee625 + sim: `VERDICT: 1 High 4 Medium 4 Low` — High (mid-stream grab failure drops samples) and all but one
+  Medium fixed in 12d9c629.
+- r2 on 12d9c629: CODEX_R2
+
+**Open items (first is the most urgent)**
+1. Turn on `STUDIO_SEQ_DECODE_V1=1` in lane runs and qc-audit (WP S / operator), then watch the first real run's QC
+   wall against this doc's per-eval numbers.
+2. Re-audit after a manifest rewrite (#2): WP S manifest writer, or a content-hash QC key in `cli.py:1378` with a test.
+3. Parallel ffprobe under load returned `0xC0000142` and produced 95 false REJECTs in a full parallel qc-audit on the
+   copy: a false-reject risk for `qc_parallel_v1` (#8) — needs a retry or a lower ffprobe concurrency (S2 follow-up).
+4. `cli.py:2191` print raises `UnicodeEncodeError` under cp1252 after the report is written; run with
+   `PYTHONIOENCODING=utf-8` until fixed.
+5. In-run approval (#3), QC overlap (#5), live accounts (#4, #9) → WP S; D1 and coverage (#1, #12) → WP D.

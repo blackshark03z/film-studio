@@ -124,6 +124,8 @@ def scenarios() -> List[Tuple[Stack, str]]:
     rows.append((s, "wave n+1 stills while wave n renders"))
     s = replace(s, name="+ warm assemble", assemble_warm=True)
     rows.append((s, "assemble_fast_v1 warm 0.300"))
+    s = replace(s, name="+ seq_decode_v1 (QC eval -34.7%)", qc_eval_s=round(15.0 * 57.4 / 87.9, 1))
+    rows.append((s, "measured 87.9 -> 57.4 s over 5 candidates, same verdicts"))
     s = replace(s, name="+ WP D1 (15 gens, redo depth 2)", gens_per_film_min=15.0, redo_depth=2.0,
                 stills_per_film_min=round(47.6 * 15.0 / 38.6, 1))
     rows.append((s, "planned gens per film min <= 15"))
