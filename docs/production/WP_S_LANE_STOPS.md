@@ -81,6 +81,20 @@ PYTHONPATH="src;tests" D:/FilmStudio/.venv/Scripts/python.exe -m pytest -q -p no
 - WP S files plus `test_kf_face_check.py` at `0cd75be3` content: `126 passed in 19.74s`.
 - Focused lane and intake suite at `0cd75be3` content (exit 0):
   `1348 passed, 2 skipped, 2 warnings in 388.26s (0:06:28)`.
+- At HEAD `1a714d1b` (R1/R2 included; code identical to the tree the first two runs tested):
+  - reroute file: `62 passed in 12.63s`;
+  - neighbours (`test_s2_lite_*`, `test_round_a_*`, `test_receipt_*`, `test_no_result_reconcile`, `test_late_result_intake`,
+    `test_wp_s_late_ledger_intake`, `test_wp_s_stale_close`, `test_request_held_reconcile`, `test_i2_intake_parity`,
+    `test_intake_child_utf8`, `test_s5_stills_intake`, `test_s1_intake_timing`, `test_broker_reconcile_audit`):
+    `606 passed, 2 skipped in 215.20s (0:03:35)`;
+  - focused list (lane runner/autopilot/QC/chaining/wave/halt suites plus the WP S files and the Muse tests
+    `test_take_drift_take_v1`, `test_kf_face_check`, `test_wp_s_chain_frame_face`, `test_late_result_recovery`,
+    `test_lane_reclassify`, `test_wp_s_late_ledger`, `test_late_result_discovery`, `test_wp_s_stale_check`):
+    `1192 passed, 2 warnings in 209.10s (0:03:29)`. The 2 warnings are a `SyntaxWarning` in
+    `tests/test_b7a_halt_resume_supervisor.py:238` that exists on base.
+  - Together the last two runs cover every file of the focused list below.
+- Next step (coordinator): decide on merge. The branch is mergeable only with `STALE_LIVE_CLOSE_ENABLED = False`
+  (the shipped value); never turn it on. R1/R2/R3/R4/R6 have no independent Codex re-review (two-round cap used).
 
 Focused suite files. Under `tests/`: `test_lane_runner.py`, `test_speed_t_wall_attr.py`, `test_s1_autopilot.py`,
 `test_s1_cap_failfast.py`, `test_s1_qc_scope.py`, `test_s1_review_fixes.py`, `test_wp1_qc_async.py`,
@@ -124,7 +138,13 @@ Re-checked after s4: the three leases are unchanged. s4 itself left no lease hel
 (the overdue job's account, after the automatic reconcile) and `acc_993cd6c0` are `FREE` in the broker; no halt file.
 
 Follow-up (coordinator or Owner decision): an audited close for a held job that has no conclusive discovery record or
-no lane result.
+no lane result. Later work on this branch built that close; it ships disabled (see "Item 0: audited stale close").
+
+Broker re-read 2026-11-29 at the end of this work (read-only, by `acc_` id). Leases not final: `acc_39d43480` `ACTIVE`;
+`acc_7b96073f` and `acc_aecf92e2` `QUARANTINED_PENDING_RECONCILE`. Accounts `ACTIVE`: `acc_39d43480` `acc_524d3622`
+`acc_731af8bd` `acc_7b96073f` `acc_7e5b5970` `acc_aecf92e2` `acc_af885766`. Accounts `NEEDS_LOGIN`: `acc_1dd1bc12`
+`acc_2d9dce62` `acc_55398715` `acc_993cd6c0` `acc_bcad6f3c` `acc_c336dd85`. `acc_55398715` changed from FREE to
+NEEDS_LOGIN since the earlier read (not by this work).
 
 ## Scratch lane run
 
@@ -316,7 +336,8 @@ Found by the scratch runs. None is introduced by this branch; none is fixed here
 | N2 | a run-level PREPARE fault (`RUNTIME_UNAVAILABLE`) caps every shot instead of stopping the run once | autopilot settle of `PREPARE_FAILED` |
 | N3 | `NEEDS_LOGIN` after the attempt is recorded, proven `NOT_SENT` by intake, still counts as sent and as an attempt (`sent_any = bool(jd)`, same as base for this case): with `max_attempts_per_shot` 1 the shot is `CAPPED` `NOT_REGISTERED` and is not re-routed. Same class as item (i), other refusal path | `lane_autopilot.py` ~1205, ~1247 |
 
-**N4: a late-recovered take never passes QC** (found by s4; fix this before relying on item iii to keep paid takes).
+**N4: a late-recovered take never passes QC** (found by s4). **FIXED in `65718d64` / `aaa16d62`; this paragraph is the
+original finding, kept for the record. See "N4: late-recovered takes reach qc-audit".**
 - After recovery, `jobs/7b84c9d5ec3b/lane_result.json` says `COMPLETED / ALL_SLOTS_RESULT` with both children
   `RESULT`, and the film ledger rows are `RESOLVED / RESULT_RECEIVED`. The job-dir ledger
   `unconfirmed_submissions.json` still says `UNCONFIRMED`, `result_eligible: false` for both.
@@ -329,11 +350,11 @@ Found by the scratch runs. None is introduced by this branch; none is fixed here
 - Where the gap is: the lane contract (`docs/muse/AFP_MUSE_LANE_CONTRACT.md`, "After the record") says the lane's own
   progress, `RESULT_RECEIVED` included, lives in the job-dir ledger only. The late-recovery path does not record it
   there. The QC rule works as written (`test_custody_block_rules` pins that `UNCONFIRMED` blocks).
-- Suggested fix (not done): `late_result.recover_job` / `reclassify_job` resolve the rows of proven `RESULT` children,
+- Suggested fix (done as described in the N4 section): `late_result.recover_job` / `reclassify_job` resolve the rows of proven `RESULT` children,
   as `parallel_pool_engine.py` ~1927 does in a normal run, keeping any `ineligible_reason`. It changes custody records,
   so it needs a Codex pre-review.
 - Missing check: `tests/test_late_result_intake.py` covers intake only. No test runs a recovered take through
-  `qc-audit`. That test should come first.
+  `qc-audit`. (Added with the fix.)
 - I know of no supported hand route: `promote-take` also refuses a take without lane custody
   (`test_promote_take_refuses_a_take_without_lane_custody`). What a later run does with these two shots was not tested.
 
