@@ -448,6 +448,9 @@ def _row_shots(manifest: Mapping[str, Any], stills: Mapping[str, Path], bible: A
     return [(k, [s for s in shots if str(s["shot_id"]) in stills]) for k, shots in scene_rows(manifest, bible)]
 
 
+_VERDICT_KEYS = ("verdict", "evidence", "reviewer", "reviewed_at", "self_review", "reviewed_tiles")
+
+
 def still_row_build(project: Path, manifest: Mapping[str, Any], bible: Any, sheets: bool = True,
                     stills: Optional[Mapping[str, Path]] = None,
                     presence: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Dict[str, Any]:
@@ -457,6 +460,24 @@ def still_row_build(project: Path, manifest: Mapping[str, Any], bible: Any, shee
     gets a sheet (a single still can need a review: ``still_row_check`` ``presence``), bound to the still bytes it was
     drawn from (``sheet_still_sha256``) and to its own bytes (``sheet_sha256``)."""
     project = Path(project)
+    path = project / STILL_VERDICT_FILE
+    if sheets and path.is_file():
+        # P1-4: a verdict whose sheet is not current (STALE in `still_row_check`) is demoted ON DISK before any sheet
+        # is redrawn at the same path, so a rebuild that stops half way cannot leave it bound to a fresh sheet
+        try:   # a verdict file that cannot be read now (e.g. locked) must not be skipped: it may hold a PASS
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise RuntimeError(f"{STILL_VERDICT_FILE} cannot be read ({exc}); no sheet is redrawn over it") from exc
+        except ValueError:
+            old = {}   # unparseable: no verdict in it can come back
+        old = old if isinstance(old, dict) else {}
+        moved = False
+        for rec in (old.get("scenes") or {}).values():
+            if isinstance(rec, dict) and rec.get("verdict") and _sheet_is_current(project, rec) is not None:
+                rec["stale_verdict"] = {k: rec.pop(k) for k in _VERDICT_KEYS if k in rec}
+                moved = True
+        if moved:
+            _write(path, old)
     data = _still_row_facts(project, manifest, bible, sheets=sheets, stills=stills, presence=presence)
     project.mkdir(parents=True, exist_ok=True)
     _write(project / STILL_VERDICT_FILE, data)
@@ -491,6 +512,8 @@ def _still_row_facts(project: Path, manifest: Mapping[str, Any], bible: Any, she
                                "pairs": [still_pair_facts(a, b, exp[i], exp[i + 1])
                                          for i, (a, b) in enumerate(zip(shots, shots[1:]))]}
         prev = old.get(key) if isinstance(old.get(key), dict) else {}
+        # P1-4: read BEFORE the sheet is redrawn (same path): was the previous verdict bound to a sheet of these bytes?
+        prev_bound = bool(prev.get("verdict")) and _sheet_is_current(project, prev) is None
         if sheets and ids:
             sheet = build_sheet(shots, stills, project / STILL_SHEET_DIR / f"{_safe(key)}.jpg",
                                 loader=_still_image, label_fn=_still_label(exp_by))
@@ -500,11 +523,16 @@ def _still_row_facts(project: Path, manifest: Mapping[str, Any], bible: Any, she
         elif not sheets and prev.get("sheet") and prev.get("sheet_still_sha256") == shas and prev.get("shots") == ids:
             rec.update({k: prev.get(k) for k in ("sheet", "sheet_sha256", "sheet_still_sha256")})
         if prev.get("verdict"):
-            keep = {k: prev.get(k) for k in ("verdict", "evidence", "reviewer", "reviewed_at", "self_review", "reviewed_tiles")}
-            if prev.get("still_sha256") == shas and prev.get("shots") == ids:
+            keep = {k: prev.get(k) for k in _VERDICT_KEYS}
+            # kept only when the reviewed shots, stills AND sheet are the current ones: a rebuild never turns a verdict
+            # that was not bound to a current sheet (STALE in `still_row_check`) into PASS without a new review
+            same_sheet = not rec.get("sheet_sha256") or rec.get("sheet_sha256") == prev.get("sheet_sha256")
+            if prev.get("still_sha256") == shas and prev.get("shots") == ids and prev_bound and same_sheet:
                 rec.update(keep)
             else:
                 rec["stale_verdict"] = keep
+        elif prev.get("stale_verdict"):   # stays STALE until a new review records a verdict
+            rec["stale_verdict"] = prev["stale_verdict"]
         scenes[key] = rec
     return {"version": VERSION, "scenes": scenes}
 

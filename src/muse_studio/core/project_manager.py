@@ -118,10 +118,28 @@ class ProjectManager:
             self._write_project_atomic(p_file, data)
             return data
 
+    def _deletable_project_dir(self, project_id: str) -> Optional[Path]:
+        """P1-1: the project folder only when `project_id` names one real folder directly under projects_dir.
+        A path id (`..`, `a/../..`, a drive or absolute path) or a symlink / junction (rmtree would follow it out of
+        projects_dir) gives None."""
+        if not isinstance(project_id, str) or project_id in ("", ".", "..") or any(
+                c in project_id for c in ("/", "\\", ":", "\0")) or project_id != project_id.strip():
+            return None
+        root = self.projects_dir.resolve()
+        p_dir = root / project_id
+        if p_dir.is_symlink() or getattr(os.path, "isjunction", lambda _p: False)(p_dir):
+            return None
+        if not p_dir.is_dir():
+            return None
+        real = p_dir.resolve()
+        if os.path.normcase(str(real.parent)) != os.path.normcase(str(root)) or                 os.path.normcase(real.name) != os.path.normcase(project_id):
+            return None   # a link of any kind resolves elsewhere
+        return p_dir
+
     def delete_project(self, project_id: str) -> bool:
         with self.lock:
-            p_dir = self.projects_dir / project_id
-            if p_dir.exists():
+            p_dir = self._deletable_project_dir(project_id)
+            if p_dir is not None:
                 try:
                     shutil.rmtree(p_dir, ignore_errors=True)
                     return True

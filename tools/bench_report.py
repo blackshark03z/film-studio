@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -1040,7 +1041,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(format_report_text(rep))
     if args.json is not None:
         args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        # P1-2: write a new file and replace the name, never write through it. An existing --json path can be a
+        # hardlink / symlink alias of an asset the guard does not list; os.replace swaps the directory entry only.
+        # The temp file is created exclusively (mkstemp, O_EXCL): never an existing entry or an alias planted there.
+        fd, tmp_name = tempfile.mkstemp(dir=str(args.json.parent), prefix=f".{args.json.name}.", suffix=".tmp")
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(rep, indent=2, ensure_ascii=False) + "\n")
+            os.replace(tmp, args.json)
+        finally:
+            tmp.unlink(missing_ok=True)   # ours (mkstemp made it); already gone after the replace
     return 0
 
 

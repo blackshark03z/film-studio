@@ -175,7 +175,8 @@ def names(text: str, skip: Iterable[str] = ()) -> list[dict[str, Any]]:
             k = i
             while k < len(toks) and toks[k][0].isupper() and toks[k] not in ".!?;:":
                 k += 1
-            run = [w[:-2] if w.endswith("'s") else w for w in toks[i:k]]
+            # possessive in any case: an all-caps caption "BRYCE'S" is the name Bryce (key "bryce", not "bryce's")
+            run = [w[:-2] if w.lower().endswith(("'s", "’s")) else w for w in toks[i:k]]
             run = [w for w in run if w.lower() not in _NOT_NAMES]
             if run and (not initial or k - i > 1) and not any(w.lower() in skip for w in run):
                 out.append({"text": " ".join(run), "key": run[0].lower()})

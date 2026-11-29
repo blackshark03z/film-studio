@@ -1,6 +1,7 @@
 """S2 small craft gaps. Offline fixtures only; flag-off bytes compared to the immutable work-package base."""
 import copy
 import json
+import re
 import subprocess
 import sys
 import types
@@ -127,7 +128,16 @@ def test_flag_off_prop_patch_review_and_director_prompt_bytes(legacy, tmp_path, 
     (P / "story_bible.json").write_text(json.dumps(b), encoding="utf-8")
     (P / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
     before = legacy["preprod_director"].write_director_task(P, 1, []).read_bytes()
-    assert pd.write_director_task(P, 1, []).read_bytes() == before
+    # WP P: the default round cap is 1 and the rules name the answer-time gates and the caption split (rewrapped);
+    # craft_s2 off changes nothing else
+    now = pd.write_director_task(P, 1, [], max_rounds=3).read_bytes().decode("utf-8")
+    now = re.sub(r"- Your answer is checked on the beats it leaves.*?Code never rewrites a beat you wrote\.\r?\n", "",
+                 now, flags=re.S)
+    now = re.sub(r" Each fact counts wherever it is\s+carried:.*?never drop one\.", "", now, flags=re.S)
+    now = re.sub(r"Answer from this task alone\..*?every error to fix\.\s*", "", now, flags=re.S)   # round 3
+    now = re.sub(r"## Field values \(anything else is rejected\).*?When the file is written, reply with one line\.\s*",
+                 "", now, flags=re.S)   # round 4: enum spec + patch-only block
+    assert " ".join(now.split()) == " ".join(before.decode("utf-8").split())
 
 
 def test_f02_treatment_requires_close_size_and_warns_separate_runs(tmp_path):
