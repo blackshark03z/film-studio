@@ -140,7 +140,7 @@ class RefusingFake(Fake):
     """Account ``bad`` is NOT ACTIVE in Muse's registry: the producer refuses with BLOCKED_NO_ACCOUNTS (exit 2) and
     intake settles the children NOT_SENT; every other account delivers."""
 
-    def __init__(self, tmp: Path, bad: str = "A", proven: bool = True) -> None:
+    def __init__(self, tmp: Path, bad: str = "", proven: bool = True) -> None:
         super().__init__()
         self.bad, self.proven = bad, proven
         self.jobs_root = (tmp / "jobs").as_posix()
@@ -152,6 +152,8 @@ class RefusingFake(Fake):
         jd = Path(self.jobs_root) / f"job-{wave_id}"
         jd.mkdir(parents=True, exist_ok=True)
         self.accts[wave_id] = acct
+        if not self.bad and wave_id == "w1":   # the account that wins the race for the first wave is the inactive one
+            self.bad = acct
         if acct == self.bad:
             (jd / "lane_result.json").write_text(json.dumps(
                 {"status": "BLOCKED_NO_ACCOUNTS", "reason": CODE, "simulate": False, "halted": None,
@@ -174,10 +176,11 @@ def test_runner_reroutes_a_proven_unsent_refusal_to_a_live_account(tmp_path):
     fake = RefusingFake(tmp_path)
     out = run(make_plan(tmp_path, [wave("w1", spec_args=["--take-index", "1"])], accounts=("A", "B")), fake)
     waves = out["waves"]
-    assert out["accounts"]["A"]["retired"] and out["accounts"]["A"]["retired_kind"] == "ACCOUNT_STATE"
-    assert waves["w1"]["state"] == "FAILED"
+    bad, good = fake.bad, ({"A", "B"} - {fake.bad}).pop()
+    assert out["accounts"][bad]["retired"] and out["accounts"][bad]["retired_kind"] == "ACCOUNT_STATE"
+    assert waves["w1"]["state"] == "FAILED" and waves["w1"]["lane_refused"] == CODE
     again = [w for w in waves if w != "w1"]
-    assert len(again) == 1 and waves[again[0]]["state"] == "DONE" and waves[again[0]]["account"] == "B"
+    assert len(again) == 1 and waves[again[0]]["state"] == "DONE" and waves[again[0]]["account"] == good
     assert not out["stop_reason"]
     # the resend uses a take index nobody used, for exactly the proven-unsent shots
     (argv,) = spec_argv(fake, again[0])
@@ -196,11 +199,88 @@ def test_runner_reroute_stops_when_no_other_live_account_is_left(tmp_path):
     fake = RefusingFake(tmp_path)
     out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
     assert [w for w in out["waves"] if w != "w1"] == []
-    assert out["accounts"]["A"]["retired"]
+    assert out["accounts"][fake.bad]["retired"]
 
 
 def test_runner_reroute_respects_a_plan_that_turned_resends_off(tmp_path):
     fake = RefusingFake(tmp_path)
     out = run(make_plan(tmp_path, [wave("w1")], accounts=("A", "B"), outage_resend_max=0), fake)
     assert [w for w in out["waves"] if w != "w1"] == []
-    assert out["accounts"]["A"]["retired_kind"] == "ACCOUNT_STATE"   # still routed around for later waves
+    assert out["accounts"][fake.bad]["retired_kind"] == "ACCOUNT_STATE"   # still routed around for later waves
+
+
+# ---- the autopilot: a refused batch is not a send, not an outage, and its account is not planned again --------------
+from test_s1_autopilot import World, _no_real_probe_db   # noqa: E402,F401  (autouse fixture re-exported)
+
+
+class RefusedWorld(World):
+    """The first ``refuse`` video waves come back as the lane's ACCOUNT_NOT_ACTIVE refusal (job dir, children NOT_SENT)."""
+
+    def __init__(self, tmp, refuse=1, **kw):
+        super().__init__(tmp, **kw)
+        self.refuse, self.plans = refuse, []
+
+    def exec_wave(self, wd, prefix="j-"):
+        if wd["kind"] == "video" and self.refuse > 0:
+            self.refuse -= 1
+            self.sent.append({"wave": wd})
+            return {"state": "FAILED", "account": "A", "job_dir": f"{prefix}{wd['wave_id']}", "reason": CODE,
+                    "lane_refused": CODE,
+                    "children": [(i, "NOT_SENT") for i in wd["ids"]]}
+        return super().exec_wave(wd, prefix)
+
+    def run_round(self, plan_path, feed=None):
+        self.plans.append(json.loads(Path(plan_path).read_text(encoding="utf-8")))
+        out, rc = super().run_round(plan_path, feed)
+        out["accounts"] = {"A": {"retired": f"A is NOT_ACTIVE (the lane refused before any send: {CODE})",
+                                 "retired_kind": "ACCOUNT_STATE", "quota_out": False},
+                           "B": {"retired": "", "retired_kind": "", "quota_out": False}}
+        return out, rc
+
+
+def _attempts(w, sid="V1"):
+    return w.state()["video"][sid]["attempts"]
+
+
+def test_autopilot_refunds_a_proven_unsent_batch_and_sends_the_shot_again(tmp_path):
+    w = RefusedWorld(tmp_path, refuse=1, max_attempts_per_shot=1)
+\
+    w.spec["accounts"] = ["A", "B"]
+    out, code = w.go()
+    assert (code, out["code"]) == (0, "DONE"), out
+    assert out["items"]["video"] == {"V1": "PASS"}            # a cap of 1 attempt: the refusal did not burn it
+    assert _attempts(w) == 1
+    assert len([x for x in w.sent if x["wave"]["kind"] == "video"]) == 2
+
+
+def test_autopilot_does_not_count_the_refused_batch_as_a_send(tmp_path):
+    w = RefusedWorld(tmp_path, refuse=1)
+    w.spec["accounts"] = ["A", "B"]
+    w.go()
+    sends = [json.loads((w.film / "_autopilot" / "r1" / f"round_{i}" / "summary.json").read_text(encoding="utf-8"))["sent"]
+             for i in range(3) if (w.film / "_autopilot" / "r1" / f"round_{i}" / "summary.json").exists()]
+    assert sends and 0 in sends                                # the round of the refusal sent nothing
+
+
+def test_autopilot_plans_later_rounds_without_the_not_active_account(tmp_path):
+    w = RefusedWorld(tmp_path, refuse=1)
+    w.spec["accounts"] = ["A", "B"]
+    w.go()
+    assert w.plans[0]["accounts"] == ["A", "B"]
+    assert all(p["accounts"] == ["B"] for p in w.plans[1:]) and len(w.plans) >= 2
+    assert w.state()["inactive_accounts"] == ["A"]
+    assert "ACCOUNT_NOT_ACTIVE" in w.attention()
+
+
+def test_autopilot_refusals_are_bounded_then_the_normal_cap_applies(tmp_path):
+    w = RefusedWorld(tmp_path, refuse=99, max_attempts_per_shot=1)
+    w.spec["accounts"] = ["A", "B"]
+    out, _code = w.go()
+    assert w.state()["video"]["V1"]["status"] == "CAPPED"
+    assert len([x for x in w.sent if x["wave"]["kind"] == "video"]) == AP_REFUSED_MAX + 1
+    assert out["code"] != "STOP_OUTAGE"                        # refusals never open the outage breaker
+
+
+from film_pipeline.agentic import lane_autopilot as AP   # noqa: E402
+
+AP_REFUSED_MAX = getattr(AP, "REFUSED_UNSENT_MAX", 2)

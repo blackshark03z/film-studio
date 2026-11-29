@@ -996,6 +996,8 @@ class Ctx:
             return
         b = self.st["breaker"]
         children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
+        if row.get("lane_refused") == LANE_REFUSED:
+            return   # WP S (i): a batch the lane refused before any send says nothing about Muse being up or down
         if any(c[1] in REGISTERED for c in children):
             b.update(dead=0, open=False, probes=0, attn=False)
             self.st["quota"]["probe"] = False
@@ -1176,6 +1178,8 @@ class Ctx:
         all_ids = [i for i in all_ids if i not in unsent or i in gone]
         children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
         reg = {str(c[0]) for c in children if c[1] in REGISTERED}
+        # WP S (i): the runner marked the wave as refused by the lane before any send and intake proved these NOT_SENT
+        refused = {str(c[0]) for c in children if c[1] == "NOT_SENT"} if row.get("lane_refused") == LANE_REFUSED else set()
         dropped = {i for i in all_ids if i in set(row.get("spec_dropped") or []) and i not in gone}   # item 5b
         ids = [i for i in all_ids if i not in dropped and i not in gone]
         for sid in dropped:
@@ -1193,7 +1197,7 @@ class Ctx:
                 # SPEC_TAKES_V1: the take 1 row, for the verdict if its spare never leaves (e.g. a SPEC_FAILED refusal)
                 it["spare_t1_row"] = {**{k: row.get(k) for k in ("state", "reason", "job_dir", "qc_unverified")
                                          if row.get(k) is not None}, "wave_ids": list(ids)}   # a refusal names its shots
-            it["sent_any"] = it["sent_any"] or bool(jd)
+            it["sent_any"] = it["sent_any"] or (bool(jd) and sid not in refused)
             it["reg_any"] = it["reg_any"] or sid in reg or (bool(jd) and not children)
             if row.get("qc_unverified") and (sid in reg or (bool(jd) and not children)):
                 it["qc_unv_any"] = True   # Codex final H: kept per shot, a sibling variant's later row must not drop it
@@ -1212,10 +1216,20 @@ class Ctx:
             row = rows.get(sid, row_in)
             if sid in held or it["status"] != "PENDING" or it["pending"]:
                 continue   # held / settled / a sibling (variant) wave still in flight: its verdict decides
-            refused = it.pop("spec_refused", "")
-            if refused and not it["sent_any"] and not it.get("done_no_ev"):
-                self._unsent("video", sid, {"state": "FAILED", "reason": refused}, all_ids)   # item 5b: never sent
+            spec_why = it.pop("spec_refused", "")
+            if spec_why and not it["sent_any"] and not it.get("done_no_ev"):
+                self._unsent("video", sid, {"state": "FAILED", "reason": spec_why}, all_ids)   # item 5b: never sent
                 continue   # (a dropped shot whose sibling take was sent is decided from that take below)
+            if sid in refused and not it["sent_any"] and row is row_in:
+                # WP S (i): the lane refused this batch before any send (e.g. ACCOUNT_NOT_ACTIVE): give the attempt back
+                # and queue the shot again, a bounded number of times, instead of burning an attempt per refusal
+                n = it["refused_unsent"] = int(it.get("refused_unsent") or 0) + 1
+                if n <= REFUSED_UNSENT_MAX:
+                    _refund(it)
+                    it["reason"] = "NOT_SENT: the lane refused the batch before any send"
+                    continue
+                self._retry_or_cap("video", sid, "NOT_SENT: refused before send, again")
+                continue
             no_ev = bool(it.get("done_no_ev"))
             if not it["sent_any"] and (no_ev or row.get("state") == "DONE"):   # F2: it ran; never refund or resend
                 self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
@@ -1910,8 +1924,14 @@ class Ctx:
         jd = next((j for j, v in reversed(list(self.st["jobs"].items())) if sid in (v.get("slots") or [])), "")
         return {"state": "NOT_RUN", "reason": "SPARE_NOT_SENT", "job_dir": jd}
 
+    def _plan_accounts(self) -> List[str]:
+        """The run's accounts without those the lane refused as not ACTIVE (all of them when none would be left)."""
+        accts = list(self.base.get("accounts") or [])
+        bad = set(self.st.get("inactive_accounts") or [])
+        return [a for a in accts if a not in bad] or accts
+
     def _write_plan(self, cur: Mapping[str, Any]) -> None:
-        plan = {**self.base, "waves": list(cur["initial"]) + list(self.st["fed_waves"]),
+        plan = {**self.base, "accounts": self._plan_accounts(), "waves": list(cur["initial"]) + list(self.st["fed_waves"]),
                 "logs_dir": str(self.D / f"round_{cur['round']}"), "resume": True, "qc_scope": "wave",
                 "qc_async": True,   # THROUGHPUT_WP1 item 2: qc-audit / UI projection off the account path
                 "spec_prune": True}   # item 5b: one refused shot no longer fails its whole wave with 0 children
@@ -2339,10 +2359,19 @@ class Ctx:
         for wid in plan_ids:
             row = rows.get(wid) or {"state": "NOT_RUN", "reason": "never reached the runner"}
             if row.get("job_dir") or row.get("state") == "DONE":   # F2: a DONE wave was sent, evidence or not
-                sent += len(row.get("children") or []) or len((st["wmeta"].get(wid) or {}).get("ids") or [])
+                kids = row.get("children") or []
+                if row.get("lane_refused") == LANE_REFUSED:   # WP S (i): refused before any send: not a send
+                    kids = [c for c in kids if not (len(c) > 1 and c[1] == "NOT_SENT")]
+                    sent += len(kids)
+                else:
+                    sent += len(kids) or len((st["wmeta"].get(wid) or {}).get("ids") or [])
             self.process_wave(wid, row, False)
         st["sends"] = max(cur["sends_before"], st["sends"] - cur["budgeted"] + sent)
         accounts = summary.get("accounts") or {}
+        for acct, a in accounts.items():   # WP S (i): Muse does not hold it ACTIVE: later rounds do not plan onto it
+            if a.get("retired_kind") == "ACCOUNT_STATE" and "ACCOUNT_NOT_ACTIVE" in str(a.get("retired"))                     and acct not in st.setdefault("inactive_accounts", []):
+                st["inactive_accounts"].append(acct)
+                self.attention("ACCOUNT_NOT_ACTIVE", [], f"{acct} is not ACTIVE in Muse; later rounds route around it")
         live = any(any(c[1] in REGISTERED for c in (rows.get(w, {}).get("children") or []) if len(c) > 1) for w in plan_ids)
         summ = self._round_summary(cur, rows, plan_ids, sent, sr, rc)
         _write_json(self.D / f"round_{cur['round']}" / "summary.json", summ)
@@ -2609,13 +2638,13 @@ class Ctx:
                 return
             before = st["sends"]
             waves, rstop = self.build(s, v, trim=cfg["streaming"],
-                                      free=self.free_count(self.base.get("accounts") or []) if self.pull_mode else None)
+                                      free=self.free_count(self._plan_accounts()) if self.pull_mode else None)
             if st["stop"]:
                 return
             if self.spec_on and waves and not rstop:   # SPEC_TAKES_V1: accounts this round start leaves idle
                 self._defer += 1   # F1: the spares are committed by start_round's save, with current + their waves
                 try:
-                    spares = self._spares(self._leasable(self.base.get("accounts") or []) - len(waves))
+                    spares = self._spares(self._leasable(self._plan_accounts()) - len(waves))
                 finally:
                     self._defer -= 1
                 waves = waves + spares
@@ -2968,6 +2997,10 @@ def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[
 def _spec_why(row: Mapping[str, Any]) -> str:
     why = str(row.get("spec_dropped_reason") or "")
     return why if why.startswith("SPEC_FAILED") else ("SPEC_FAILED: " + why)[:420]
+
+
+LANE_REFUSED = "ACCOUNT_NOT_ACTIVE"   # the runner's ``lane_refused`` wave marker (lane_runner._attempt)
+REFUSED_UNSENT_MAX = 2   # WP S (i): refused-before-send refunds per shot before the normal attempt cap applies
 
 
 def _refund(it: Dict[str, Any]) -> None:

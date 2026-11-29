@@ -2123,9 +2123,11 @@ class LaneRunner:
         verdict, out_detail, out_wave = self._outage_gate(w, intake, jd_path,
                                                           self._resend_block(rc_prod, intake))
         refused = proven and self._account_refusal(w, intake, jd_path)   # WP S (i): refused before any send
-        if refused and out_wave is None and not self._resend_block(rc_prod, intake):
-            out_wave, reroute = self._reroute_wave(w, acct, intake)
-            out_detail = {**out_detail, **reroute}
+        if refused:   # the autopilot keys its refund / account exclusion on this marker, not on a bare NOT_SENT
+            out_detail = {**out_detail, "lane_refused": "ACCOUNT_NOT_ACTIVE"}
+            if out_wave is None and not self._resend_block(rc_prod, intake):
+                out_wave, reroute = self._reroute_wave(w, acct, intake)
+                out_detail = {**out_detail, **reroute}
         self._custody.pop(acct, None)
         if proven:   # intake PROVED the job settled: nothing is owed any more (anything else stays journalled)
             self._journal_drop(lease_key)
