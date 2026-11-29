@@ -1387,6 +1387,14 @@ def validate_director_answer(project_dir: Path, rnd: int, findings: Sequence[Map
 REJECT_LINES = 40   # one-pass rejection: every problem of the answer goes back (was 12, cut mid-list)
 
 
+def _rejected_path(ans: Path, n: int) -> Path:
+    """Where a rejected answer is kept: `.rejected{n}.json`, or the next free number - the lens count restarts every
+    review round, and an earlier round's rejected copy is never overwritten (Codex r3 M6)."""
+    while ans.with_suffix(f".rejected{n}.json").exists():
+        n += 1
+    return ans.with_suffix(f".rejected{n}.json")
+
+
 def _mtimes(task: Path, ans: Path) -> Optional[Tuple[float, float]]:
     try:
         return Path(task).stat().st_mtime, Path(ans).stat().st_mtime
@@ -1710,10 +1718,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                             _save_state(project_dir, st)
                             return fail(EXIT_REJECTED, f"lens answer {Path(t['answer']).name} rejected {n} times: "
                                                        f"{rej[Path(t['answer']).name][:2]}")
-                        k = n   # the per-round count restarts at 1: never overwrite an earlier round's rejected copy
-                        while Path(t["answer"]).with_suffix(f".rejected{k}.json").exists():
-                            k += 1
-                        Path(t["answer"]).replace(Path(t["answer"]).with_suffix(f".rejected{k}.json"))
+                        Path(t["answer"]).replace(_rejected_path(Path(t["answer"]), n))
                         # the gate already wrote its patch rejections under its own mark: add only the other errors
                         text = Path(t["task"]).read_text(encoding="utf-8")
                         extra = [e for e in rej[Path(t["answer"]).name] if f"- {e}" not in text]

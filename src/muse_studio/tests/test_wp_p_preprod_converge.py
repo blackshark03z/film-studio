@@ -714,3 +714,11 @@ def test_a_noop_lens_patch_of_this_review_protects_nothing(tmp_path, monkeypatch
     monkeypatch.setattr(rv.P, "restage_red", lambda beats, *_a, **kw: seen.append(set(kw.get("patched") or ())) or [])
     rv.review_gate(P)
     assert seen and b in seen[0] and a not in seen[0]
+
+
+def test_rejected_lens_copy_never_overwrites_an_earlier_round(tmp_path):
+    """Codex r3 M6: the per-round reject count restarts at 1, so r01's first reject replaced r00's .rejected1.json."""
+    ans = tmp_path / "review_continuity_CH01.json"
+    assert pd._rejected_path(ans, 1).name == "review_continuity_CH01.rejected1.json"
+    (tmp_path / "review_continuity_CH01.rejected1.json").write_text("r00", encoding="utf-8")
+    assert pd._rejected_path(ans, 1).name == "review_continuity_CH01.rejected2.json"
