@@ -28,9 +28,22 @@ def exact_index(t: float, fps: float) -> int | None:
     return int(i) if abs(x - i) < 1e-6 and i >= 0 else None
 
 
-def frames_at(cap: Any, indices: Iterable[int]) -> Dict[int, Any]:
+CAP_PROP_POS_MSEC = 0   # cv2.CAP_PROP_POS_MSEC: after grab(), the presentation time of the grabbed frame
+PTS_TOL_FRAMES = 0.25   # a seek maps a time to a frame by its pts; beyond this drift the index mapping is not trusted
+
+
+def _on_grid(cap: Any, i: int, fps: float | None) -> bool:
+    """True when the grabbed frame ``i`` sits at ``i / fps`` (CFR). Muse takes: 0.0 ms drift on every frame. A
+    variable-rate or shifted-pts clip fails here, and the caller falls back to the seek loop."""
+    if not fps:
+        return True
+    return abs(float(cap.get(CAP_PROP_POS_MSEC)) - i * 1000.0 / fps) <= PTS_TOL_FRAMES * 1000.0 / fps
+
+
+def frames_at(cap: Any, indices: Iterable[int], fps: float | None = None) -> Dict[int, Any]:
     """``{index: BGR frame}`` for each wanted index the opened ``cap`` can decode, reading forward from its current
-    position (a freshly opened capture: frame 0). Stops after the largest wanted index or at the end of the stream."""
+    position (a freshly opened capture: frame 0). Stops after the largest wanted index, at the end of the stream, or
+    (with ``fps``) at the first frame off the constant-rate grid."""
     want = {int(i) for i in indices if int(i) >= 0}
     out: Dict[int, Any] = {}
     if not want:
@@ -40,6 +53,8 @@ def frames_at(cap: Any, indices: Iterable[int]) -> Dict[int, Any]:
     while i <= last:
         if not cap.grab():
             break
+        if not _on_grid(cap, i, fps):
+            break
         if i in want:
             ok, frame = cap.retrieve()
             if ok:
@@ -48,18 +63,20 @@ def frames_at(cap: Any, indices: Iterable[int]) -> Dict[int, Any]:
     return out
 
 
-def iter_at(cap: Any, indices: Sequence[int]) -> Iterator[Tuple[int, Any]]:
+def iter_at(cap: Any, indices: Sequence[int], fps: float | None = None) -> Iterator[Tuple[int, Any]]:
     """Lazily ``(index, frame)`` for each entry of non-decreasing ``indices``, reading forward from frame 0 of a freshly
     opened ``cap``. A repeated index yields a fresh copy of a pristine frame (callers may modify what they get). Stops at
-    the first index it cannot decode; the caller decides what to do with the rest."""
+    the first index it cannot decode or (with ``fps``) at the first frame off the constant-rate grid; the caller decides
+    what to do with the rest."""
     pos = 0
+    keep = None
     for n, i in enumerate(indices):
         if n and i == indices[n - 1]:
-            yield i, keep.copy()  # noqa: F821 - set on the previous step
+            yield i, keep.copy()
             continue
         frame = None
         while pos <= i:
-            if not cap.grab():
+            if not cap.grab() or not _on_grid(cap, pos, fps):
                 return
             if pos == i:
                 ok, f = cap.retrieve()

@@ -417,7 +417,7 @@ def real_frames(clip: Path, step_s: float = STEP_S) -> list[tuple[float, Any]]:
                     break
                 want.append((t, int(t * fps)))
                 k += 1
-            got = seq_frames.frames_at(cap, [i for _, i in want])
+            got = seq_frames.frames_at(cap, [i for _, i in want], fps)
             if all(i in got for _, i in want):
                 seen: set[int] = set()
                 for t, i in want:

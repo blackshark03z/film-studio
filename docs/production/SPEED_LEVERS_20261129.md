@@ -107,7 +107,7 @@ Saving is in wall min per film min, on s3-shaped work unless noted. Evidence: **
 | 3 | **Autopilot in-run approval** (approve/requeue inside the round, no agent turn) | agent turns 42.8 / 37.8 min → **12.2 / 10.6**; sim 11.4 → 0.5 | Same approval rules; signed rows as today (`_promote` ~1102) | **M** | `lane_autopilot.py` → **WP S** | M |
 | 4 | **Live accounts 1 → 4** (quota hygiene, PARK/ERROR recovery) | sim 90.8 → 56.7 (video 22.3 → 8.7, stills 27.8 → 7.2) | none (same renders) | **M** (s3 single account) | broker/lease → **WP S** + Owner accounts | S–M |
 | 5 | **QC overlap**: QC of wave n while wave n+1 renders; final audit reuses the cache | sim QC 9.7 → 2.9 (only the last wave or the backlog stays visible) | byte-identical verdicts (same evaluate call) | C (`lane_qc_async` exists) + E | lane runner `qc_full_audit=false` base plan → **WP S** | S |
-| 6 | **seq_decode_v1: forward decode instead of per-sample seeks in the take gates** (`STUDIO_SEQ_DECODE_V1=1`, merged here OFF) | QC eval wall **−34.7 %** measured (87.9 → 57.4 s, 5 candidates); sim qc_eval 15 → 9.8 s: today's stack 90.8 → 82.0 (**8.9**); after re-audit fix 30.0 → 26.6 (3.4); in the final D1 stack 10.51 → 10.30 (0.2, QC mostly hidden by overlap) — its real value there is keeping QC (14–53 s/eval with the face gate) from becoming the backlog | **none by construction**: same frames (164-clip corpus 0 mismatches), same verdict JSON on 5 candidates incl. a FACE_IDENTITY_DRIFT reject; any undecodable sample falls back to the seek loop | **M** | `studio_face/seq_frames.py`, `face_identity.py`, `take_drift.py` (**mine**, done) ; turning it on = env in the lane runner → **WP S** | S (done) |
+| 6 | **seq_decode_v1: forward decode instead of per-sample seeks in the take gates** (`STUDIO_SEQ_DECODE_V1=1`, merged here OFF) | QC eval wall **−34.7 %** measured (87.9 → 57.4 s, 5 candidates); sim qc_eval 15 → 9.8 s: today's stack 90.8 → 82.0 (**8.9**); after re-audit fix 30.0 → 26.6 (3.4); in the final D1 stack 10.51 → 10.30 (0.2, QC mostly hidden by overlap) — its real value there is keeping QC (14–53 s/eval with the face gate) from becoming the backlog | **none by construction**: same frames (164-clip corpus 0 mismatches), same verdict JSON on 5 candidates incl. a FACE_IDENTITY_DRIFT reject; any undecodable sample, or a frame whose pts is off the CFR grid by > 0.25 frame, falls back to the seek loop | **M** | `studio_face/seq_frames.py`, `face_identity.py`, `take_drift.py` (**mine**, done) ; turning it on = env in the lane runner → **WP S** | S (done) |
 | 7 | **Warm assemble** (`assemble_fast_v1`, kept warm as takes are kept) | 1.447 → 0.300 = **1.15** | golden `assemble_fast_off_golden.json` | **C** (S1) | `assemble_fast` (done) + warm trigger in lane → **WP S** | S |
 | 8 | **QC parallel** (`qc_parallel_v1`, merged OFF, 4 High open) | −40 % QC wall (S2) → sim 2.9 → 0.65 | golden `qc_parallel_off_report.json` | C | `cli.py` QC → S2 follow-up | M |
 | 9 | **8 live accounts** (the 48-slot lever, quota-bound) | after D1: 10.3 → 8.1 | none | E (needs 8 accounts with quota) | Owner accounts + broker → **WP S** | – |
@@ -174,7 +174,9 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
   `src/muse_studio/tests/test_seq_decode_v1.py`.
 - 12d9c629 — Codex r1 fixes: seek fallback on a mid-stream decode failure, lazy `iter_at`, pristine duplicate frames,
   one-shot `times` iterator, `step_s > 0` guard; sim QC-overlap arithmetic and `film_min > 0`.
-- Final commit (this section, sim row "+ seq_decode_v1") — see `git log` on the branch.
+- 7e2d9be8 — lever #6 measured, stack and this handoff; sim row "+ seq_decode_v1".
+- Final commit — Codex r2 fixes: pts-on-grid guard (`seq_frames._on_grid`, 0.0 ms drift measured on 6 Muse takes),
+  `take_drift` plan consumes `times` exactly like the seek loop, sim float-noise wave and single-eval QC; see `git log`.
 
 **Tests**
 - `python -m pytest -q src/muse_studio/tests/test_face_identity_gate.py src/muse_studio/tests/test_take_drift_gate_v1.py src/muse_studio/tests/test_take_drift_take_v1.py src/muse_studio/tests/test_seq_decode_v1.py tests/test_speed_stack_sim.py`
@@ -191,7 +193,11 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
 **Codex (gpt-6.2-astra high)**
 - r1 on c30ee625 + sim: `VERDICT: 1 High 4 Medium 4 Low` — High (mid-stream grab failure drops samples) and all but one
   Medium fixed in 12d9c629.
-- r2 on 12d9c629: CODEX_R2
+- r2 on 12d9c629: `VERDICT: 3 High 1 Medium 3 Low`. Fixed in the final commit: High non-CFR pts (forward index ≠ seek
+  frame; now guarded by pts, fallback to seek), High float noise adds a wave, High one eval split across workers,
+  Medium `list(times)` read past the seek stop, Low test spied the wrong function, Low NaN `film_min`. Not fixed:
+  Low `step_s=0` loops forever — the unchanged OFF path does the same (no caller passes 0). Round cap (2) reached;
+  the fixes were not re-reviewed by Codex — tests + the re-measured gold run below are the check.
 
 **Open items (first is the most urgent)**
 1. Turn on `STUDIO_SEQ_DECODE_V1=1` in lane runs and qc-audit (WP S / operator), then watch the first real run's QC

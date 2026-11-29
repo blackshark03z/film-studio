@@ -69,10 +69,10 @@ class Stack:
 def project(s: Stack, film_min: float) -> Dict[str, float]:
     """Wall minutes per film minute by stage, plus video bounds and the total (midpoint of the video bounds)."""
     f = float(film_min)
-    if f <= 0:
-        raise ValueError("film_min must be > 0")
+    if not f > 0 or math.isinf(f):
+        raise ValueError("film_min must be a finite number > 0")
     n = s.gens_per_film_min * f
-    waves = math.ceil(n / (CAP * max(1, s.accounts))) if n > 0 else 0
+    waves = math.ceil(round(n / (CAP * max(1, s.accounts)), 9)) if n > 0 else 0   # round: 42.00000000000001 is 42
     cap_s = waves * t6(s.accounts)
     lat_s = s.redo_depth * (s.t1_s + s.qc_eval_s + s.intake_s)
     ns = s.stills_per_film_min * f
@@ -87,7 +87,8 @@ def project(s: Stack, film_min: float) -> Dict[str, float]:
     qc_total_s = n * s.qc_eval_s / w
     if s.qc_overlap and waves:
         per_wave = CAP * max(1, s.accounts)
-        last_wave_s = (n - (waves - 1) * per_wave) * s.qc_eval_s / w
+        last_n = n - (waves - 1) * per_wave
+        last_wave_s = max(min(last_n, 1.0) * s.qc_eval_s, last_n * s.qc_eval_s / w)   # one eval is never split
         # QC can start only when the first wave lands, so it overlaps the remaining (waves - 1) renders
         qc_s = max(last_wave_s, qc_total_s - (cap_s - t6(s.accounts)))
     else:

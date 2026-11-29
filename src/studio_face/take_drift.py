@@ -158,8 +158,6 @@ def read_frames(clip: Path, step_s: float = STEP_S, *, times: Optional[Sequence[
         t = 0.0
         from . import seq_frames
         if seq_frames.enabled() and step_s > 0:   # seq_decode_v1: same sample times as the seek loop below, one forward decode
-            if times is not None:
-                times = list(times)   # read once: the seek loop below may need them again
             plan, tt = [], 0.0
             sel = iter(times) if times is not None else None
             while tt < dur - 0.05:
@@ -170,9 +168,9 @@ def read_frames(clip: Path, step_s: float = STEP_S, *, times: Optional[Sequence[
                 plan.append(tt)
                 tt += step_s
             idx = [seq_frames.exact_index(x, fps) for x in plan]
+            done = 0
             if all(i is not None for i in idx) and all(a <= b for a, b in zip(idx, idx[1:])):
-                frames = seq_frames.iter_at(cap, idx)
-                done = 0
+                frames = seq_frames.iter_at(cap, idx, fps)
                 for n, (x, i) in enumerate(zip(plan, idx)):
                     got = next(frames, None)
                     if got is None:
@@ -184,7 +182,8 @@ def read_frames(clip: Path, step_s: float = STEP_S, *, times: Optional[Sequence[
                 # a sample did not decode forward: the seek loop takes the rest (its own stop rule applies)
                 cap.release()
                 cap = cv2.VideoCapture(str(clip))
-                times, t = plan[done:], 0.0
+            # the seek loop gets exactly the planned times (the plan consumed `times` the way the seek loop would)
+            times, t = plan[done:], 0.0
         selected = iter(times) if times is not None else None
         while t < dur - 0.05:
             if selected is not None:

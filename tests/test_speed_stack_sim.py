@@ -89,5 +89,18 @@ def test_qc_overlap_last_wave_is_its_real_size():
 
 def test_film_min_must_be_positive():
     import pytest
-    with pytest.raises(ValueError):
-        sim.project(_base(), 0)
+    for bad in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            sim.project(_base(), bad)
+
+
+def test_float_noise_does_not_add_a_wave():
+    # 37.5 x 1.12 = 42.00000000000001 gens on 1 account: exactly 7 full waves, not 8.
+    r = sim.project(_base(gens_per_film_min=37.5, accounts=1, qc_overlap=True, stills_per_film_min=0.0), 1.12)
+    assert r["waves"] == 7
+
+
+def test_one_eval_is_not_split_across_workers():
+    r = sim.project(_base(gens_per_film_min=10.0, qc_overlap=True, qc_workers_eff=1.67, stills_per_film_min=0.0), 0.1)
+    assert r["waves"] == 1
+    assert r["qc"] == round(15.0 / 60 / 0.1, 2)
