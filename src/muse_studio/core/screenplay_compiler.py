@@ -1199,6 +1199,9 @@ class ScreenplayCompiler:
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
         scene_boundary_on = (bible.get("world_rules") or {}).get("scene_boundary_v1") is True   # default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
+        # shot_design_v1 (WP D1, default OFF): no bible trait / habit lines; one appearance line per face in frame
+        sd_on = (bible.get("world_rules") or {}).get("shot_design_v1") is True
+        traits_on = persona_on and not sd_on
         craft_s2 = (bible.get("world_rules") or {}).get("craft_s2_v1") is True
         silent_mouth_on = (bible.get("world_rules") or {}).get("silent_mouth_v1") is True   # default OFF
         wording_on = (bible.get("world_rules") or {}).get("wording_lint_v1") is True   # default OFF
@@ -1267,7 +1270,7 @@ class ScreenplayCompiler:
                 char_desc = f"{char_desc.rstrip()}{sep}{cls.wardrobe_sentence(wardrobe)}"
             persona_cue = ""
             if (persona_on or craft_s2) and primary_char and not face_free_insert:
-                traits = _persona.traits_text(primary_char) if persona_on else ""
+                traits = _persona.traits_text(primary_char) if traits_on else ""
                 if traits:
                     sep = " " if char_desc.rstrip().endswith(".") else ". "
                     char_desc = f"{char_desc.rstrip()}{sep}{traits}."
@@ -1534,7 +1537,7 @@ class ScreenplayCompiler:
                     other_wardrobe = cls._resolve_chapter_wardrobe(other_info, chapter_id, beat_id) if other_info else None
                     if other_desc and other_wardrobe:
                         other_desc = f"{other_desc.rstrip('.')}. {cls.wardrobe_sentence(other_wardrobe)}"
-                    other_traits = _persona.traits_text(other_info) if persona_on else ""
+                    other_traits = _persona.traits_text(other_info) if traits_on else ""
                     if other_desc and other_traits:   # persona_v1: the other face in frame carries its traits too
                         other_desc = f"{other_desc.rstrip('.')}. {other_traits}"
                     subject_block = (
@@ -1781,10 +1784,17 @@ class ScreenplayCompiler:
                         f"[{dur_int - 0.5:.1f}-{dur_int}s] {settle_clause} "
                     )
                     other_line = ""
-                    if persona_on and is_multi and not face_free_insert:   # persona_v1: the second face keeps its traits
+                    if (persona_on or sd_on) and is_multi and not face_free_insert:   # persona_v1: 2nd face traits
                         oid = next((c for c in chars_present if c != primary_cid
                                     and (not blk or c in (blk.get("in_frame") or []))), None)
-                        extra = _persona.traits_text(char_map.get(oid))
+                        if sd_on:   # shot_design_v1: the second face gets its appearance line, never traits
+                            o_info = char_map.get(oid) or {}
+                            extra = str(o_info.get("look_verbatim") or "").strip().rstrip(".")
+                            o_wardrobe = cls._resolve_chapter_wardrobe(o_info, chapter_id, beat_id) if o_info else None
+                            if extra and o_wardrobe:
+                                extra = f"{extra}. {cls.wardrobe_sentence(o_wardrobe)}".rstrip(".")
+                        else:
+                            extra = _persona.traits_text(char_map.get(oid))
                         if extra:
                             other_line = f" Also in frame, {char_map[oid].get('name') or oid}: {extra}."
                     subject = f"Subject: {char_desc_punct}{persona_cue}{other_line} {prop_notes}"
@@ -2365,6 +2375,14 @@ class ScreenplayCompiler:
             beats = raw_beats if isinstance(raw_beats, list) else raw_beats.get("beats", [])
             if dp_on:
                 beats, _ = director_wiring.resolve(project_dir, bible, beats)
+        try:  # local import: shot_design imports take_chaining, which imports this module
+            from . import shot_design as _shot_design
+        except ImportError:  # pragma: no cover - legacy flat import path
+            from core import shot_design as _shot_design
+        sd_on = _shot_design.enabled(bible)   # WP D1, default OFF: nothing below runs and the manifest is unchanged
+        sd_merge: Dict[str, Any] = {}
+        if sd_on:
+            beats, sd_merge = _shot_design.merge_beats(project_dir, beats, bible)
 
         anchors_dir = project_dir / "assets" / "anchors"
         kf_index_path = project_dir / "assets" / "keyframes" / "keyframes_index.json"
@@ -2392,8 +2410,13 @@ class ScreenplayCompiler:
             from . import take_chaining
         except ImportError:  # pragma: no cover - legacy flat import path
             from core import take_chaining
+        sd_openings: Dict[str, Any] = {}
+        if sd_on:
+            sd_openings = _shot_design.apply(project_dir, bible, manifest, sd_merge)
         if take_chaining.enabled(bible):
             take_chaining.annotate(project_dir, bible, beats, manifest)
+        if sd_on:
+            _shot_design.report(project_dir, bible, manifest, sd_merge, sd_openings)
 
         json_out = project_dir / "shots_manifest.json"
         csv_out = project_dir / "shots_manifest.csv"

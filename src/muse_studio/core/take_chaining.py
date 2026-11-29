@@ -45,6 +45,11 @@ DERIVATION = 5   # 3: single-quoted speech, speech-free time/weather, possessive
                  # 4: a speech verb drops the rest of its sentence, "and" never moves the bearer, "eyes that";
                  # 5: a sentence that is a single-quoted line on its own is speech
 FLAG = "take_chaining_v1"
+# chain_first_frame_v1 (WP D2, missing/false = OFF): a chained shot STARTS from the previous take's last used frame
+# (first_frame_path = chain frame, the planned keyframe is set aside) and its opening-state sentence is written from that
+# same file by a describer (model); only shots inside one continuous moment (same angle) chain in this mode.
+FIRST_FRAME_FLAG = "chain_first_frame_v1"
+DESCRIBER_KEY = "chain_first_frame_describer"  # "neutral" = never call the model, write the neutral opening line
 MAX_CHAIN_DEPTH = 2  # shots per run including the root; world_rules.take_chaining_max_depth overrides (int >= 2)
 PAIRS_KEY = "take_chaining_pairs"  # "all" disables the action -> consequence pair filter
 DEPTH_KEY = "take_chaining_max_depth"
@@ -99,12 +104,25 @@ _POSSESSIVE_RX = re.compile(r"\b(?:his|her|their)\b", re.I)
 _PREPOSITIONS = {"with", "by", "in", "on", "at", "to", "for", "from", "using", "under", "over", "against", "into",
                  "onto"}
 _CLAUSE_MAX = 80
+ANGLE_CHANGE = "angle change: not one continuous moment"
 
 
 # ------------------------------------------------------------------------------------------------------- small helpers
 def enabled(bible: Any) -> bool:
     rules = bible.get("world_rules") if isinstance(bible, dict) else None
     return bool(rules.get(FLAG)) if isinstance(rules, dict) else False
+
+
+def first_frame_mode(bible: Any) -> bool:
+    """Chain flag ON and ``chain_first_frame_v1`` ON."""
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    return enabled(bible) and bool(rules.get(FIRST_FRAME_FLAG))
+
+
+def _angle_key(shot: Mapping[str, Any]) -> Tuple[str, ...]:
+    """Camera set-up of a shot: framing, angle, lens and camera line (lower-cased). Equal keys = one continuous view."""
+    return tuple("" if shot.get(k) is None else _txt(str(shot.get(k))).lower()
+                 for k in ("framing", "camera_angle", "lens_mm", "camera"))
 
 
 def _words_rx(words: Tuple[str, ...], strict: bool = False) -> "re.Pattern[str]":
@@ -325,6 +343,8 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
     _rules = bible.get("world_rules")
     causal = isinstance(_rules, dict) and _rules.get("causal_state_v1") is True
     character_ledger = causal and _causal.character_state_enabled(bible)  # WP-E: per-character state keys in state_in
+    # shot_design_v1 (WP D1, default OFF): the opening state is the one position statement; no blocking mark here
+    one_position = isinstance(_rules, dict) and _rules.get("shot_design_v1") is True
     derivation = DERIVATION + 1 if isinstance(_rules, dict) and _rules.get(_causal.MF2_KEY) is True else DERIVATION
     scene_props: set = set()
     # gap_g1_v1 (default OFF): weather authored per scene / location variant outranks the keyword inference below
@@ -477,7 +497,7 @@ def continuity_states(bible: Mapping[str, Any], beats: List[Dict[str, Any]], sho
             }
             if ledger_attrs.get("wardrobe") and not _causal.opening_names_attr(opening, cid, "wardrobe", bible):
                 out_chars[cid]["wardrobe_state"] = ledger_attrs["wardrobe"]  # condition of the outfit above
-            if isinstance(shot.get("blocking"), Mapping):  # blocking_v1 only: the mark this character holds
+            if isinstance(shot.get("blocking"), Mapping) and not one_position:  # blocking_v1: the mark held
                 from muse_studio.core.blocking import positions
                 pos = positions(shot["blocking"]).get(cid)
                 if pos:
@@ -577,11 +597,13 @@ def _state_change(prev_state: Mapping[str, Any], next_state: Mapping[str, Any], 
 
 
 def chain_plan(shots: List[Dict[str, Any]], states: Optional[Mapping[str, Any]] = None, *,
-               max_depth: int = MAX_CHAIN_DEPTH, pairs: str = "filtered") -> Dict[str, Dict[str, Any]]:
+               max_depth: int = MAX_CHAIN_DEPTH, pairs: str = "filtered", same_angle: bool = False
+               ) -> Dict[str, Dict[str, Any]]:
     """Pure: ``{shot_id: chain block}`` for ``shots`` taken in (order, original index) order.
 
     ``depth``: 1 = root/unchained, 2 = first chained shot, ... a shot whose predecessor already sits at ``max_depth``
-    re-anchors (NONE). ``pairs="filtered"`` (default) chains only an action -> immediate consequence or a state change."""
+    re-anchors (NONE). ``pairs="filtered"`` (default) chains only an action -> immediate consequence or a state change.
+    ``same_angle`` (first-frame mode): a camera set-up change is not one continuous moment and never chains."""
     plan: Dict[str, Dict[str, Any]] = {}
     prev: Optional[Dict[str, Any]] = None
     prev_depth = 1
@@ -603,6 +625,8 @@ def chain_plan(shots: List[Dict[str, Any]], states: Optional[Mapping[str, Any]] 
             reason = "characters not in previous shot"
         elif prev.get("design_kind"):
             reason = "previous is a design still"
+        elif same_angle and _angle_key(shot) != _angle_key(prev):
+            reason = ANGLE_CHANGE
         elif prev_depth >= max_depth:
             reason = "depth cap: re-anchor on keyframe/anchor refs"
         elif pairs != "all":
@@ -671,7 +695,16 @@ def _strip_chain(shot: Mapping[str, Any]) -> Dict[str, Any]:
     out = copy.deepcopy(dict(shot))
     chain = out.get("chain")
     applied = chain.get("applied") if isinstance(chain, dict) else None
-    if isinstance(applied, dict) and applied.get("ref"):
+    if isinstance(applied, dict) and applied.get("ref") and applied.get("mode") == "first_frame":
+        out["first_frame_path"] = applied.get("dropped_first_frame")
+        prompt, new = out.get("compiled_prompt") or "", applied.get("opening_new") or ""
+        if applied.get("opening_old") is not None and new in prompt:
+            prompt = prompt.replace(new, applied["opening_old"], 1)
+        elif applied.get("opening_inserted"):
+            prompt = _remove_piece(prompt, new)
+        out["compiled_prompt"] = prompt
+        chain["applied"] = None
+    elif isinstance(applied, dict) and applied.get("ref"):
         refs = list(out.get("extra_refs") or [])
         for i in range(len(refs) - 1, -1, -1):
             if refs[i] == applied["ref"]:
@@ -713,6 +746,58 @@ def _apply_ref(shot: Dict[str, Any], ref: str, frame_s: Optional[float], clip_sh
     shot["compiled_prompt"] = f"{shot.get('compiled_prompt') or ''} {sentence}"
     return {"ref": ref, "frame_s": frame_s, "frame_source": frame_source, "clip_sha256": clip_sha, "dropped_ref": dropped_ref,
             "dropped_index": dropped_index, "sentence": sentence}, ""
+
+
+# The compiler's opening-state sentences (screenplay_compiler.py timeline variants). The first match is replaced by the
+# sentence written from the chain frame; a prompt with none (dialogue listening opener) gets the sentence inserted.
+_OPENING_RX = re.compile(
+    r"Hold the exact opening state of image 1: (?:(?! Continuity \(visible facts)[^\[])*?\.(?= \[| Continuity \(visible facts)"
+    r"|Hold exact opening posture and gaze, lips completely closed\."
+    r"|Hold the exact opening framing; nothing in frame moves except the action\."
+    r"|Opening state: [^\[]*?\.(?= One continuous action:)")
+NEUTRAL_OPENING = ("every person, pose, gaze, hand and held prop exactly as image 1 shows them, lips closed until "
+                   "the first action")
+OPENING_MAX = 400
+
+
+def clean_opening(text: Any) -> Optional[str]:
+    """A describer's opening state, validated: one plain line of 12..400 chars, no timeline brackets, no quoted speech,
+    trailing period dropped. None = unusable (the neutral line is written instead)."""
+    if not isinstance(text, str):
+        return None
+    line = " ".join(text.split()).strip().rstrip(".").strip()
+    if line[:1] in "\"'“‘" and line[-1:] in "\"'”’":
+        line = line[1:-1].strip().rstrip(".").strip()
+    if not (12 <= len(line) <= OPENING_MAX) or any(ch in line for ch in "[]{}\"“”"):
+        return None
+    return line
+
+
+def _apply_first_frame(shot: Dict[str, Any], ref: str, frame_s: Optional[float], clip_sha: str, frame_source: str,
+                       frame_sha: str, opening: Optional[str], opening_source: str) -> Dict[str, Any]:
+    """First-frame mode on a stripped ``shot``: the chain frame becomes image 1 and the opening-state sentence is the one
+    written from it (``opening`` None = neutral line). Every change is recorded so ``_strip_chain`` restores the shot."""
+    prompt = shot.get("compiled_prompt") or ""
+    text = clean_opening(opening) if opening is not None else None
+    source = opening_source if text else "neutral"
+    text = text or NEUTRAL_OPENING
+    match = _OPENING_RX.search(prompt)
+    old, inserted = None, False
+    if match:
+        old = match.group(0)
+        new = f"Opening state: {text}." if old.startswith("Opening state:") else             f"Hold the exact opening state of image 1: {text}."
+        prompt = prompt[:match.start()] + new + prompt[match.end():]
+    else:
+        new = f"Hold the exact opening state of image 1: {text}."
+        inserted = new not in prompt
+        prompt = _insert_sentence(prompt, new)
+    dropped = shot.get("first_frame_path")
+    shot["first_frame_path"] = ref
+    shot["compiled_prompt"] = prompt
+    return {"mode": "first_frame", "ref": ref, "frame_s": frame_s, "frame_source": frame_source, "clip_sha256": clip_sha,
+            "frame_sha256": frame_sha, "dropped_first_frame": dropped, "opening_old": old, "opening_new": new,
+            "opening_inserted": inserted, "opening_text": text, "opening_source": source,
+            "dropped_ref": None, "dropped_index": None, "sentence": None}
 
 
 def _resolve_ref(project: Path, raw: Any) -> Path:
@@ -907,13 +992,25 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
     shots = manifest["shots"]
     states = continuity_states(bible, beats, shots)
     max_depth, pairs = _rules(bible)
-    plan = chain_plan(shots, states, max_depth=max_depth, pairs=pairs)
+    ff_mode = first_frame_mode(bible)
+    plan = chain_plan(shots, states, max_depth=max_depth, pairs=pairs, same_angle=ff_mode)
 
     old = _load_manifest(project)
     old_by_id = {str(s.get("shot_id")): s for s in old["shots"] if isinstance(s, dict)} if old else {}
     passed_old = _accepted(project, list(old_by_id.values())) if old_by_id else {}
     in_flight = _in_flight(project)
     sent_old = _sent_designs(project, list(old_by_id.values())) if old_by_id else set()
+    # predecessors whose accepted take still holds for THIS compile (same base design, same continuity derivation);
+    # taken before the loop below edits any shot. A first-frame replay needs one of these.
+    still_accepted = {
+        str(s.get("shot_id")) for s in shots
+        if str(s.get("shot_id")) in passed_old and old_by_id.get(str(s.get("shot_id"))) is not None
+        and render_fingerprint(resolve_paths(project, s), False) == render_fingerprint(
+            resolve_paths(project, _base(old_by_id[str(s.get("shot_id"))])), False)
+        and not _stale_derivation(old_by_id[str(s.get("shot_id"))], states[str(s.get("shot_id"))])
+    } if ff_mode else set()
+    new_by_id = {str(s.get("shot_id")): s for s in shots}
+    qc_now = _qc_entries(project) if ff_mode else {}
 
     for shot in shots:
         sid = str(shot.get("shot_id"))
@@ -931,6 +1028,9 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
         if frozen:
             shot["compiled_prompt"] = previous.get("compiled_prompt")
             shot["extra_refs"] = copy.deepcopy(previous.get("extra_refs"))
+            prev_applied = (previous.get("chain") or {}).get("applied") if isinstance(previous.get("chain"), dict) else None
+            if isinstance(prev_applied, dict) and prev_applied.get("mode") == "first_frame":
+                shot["first_frame_path"] = previous.get("first_frame_path")   # the chain frame was sent as image 1
             cont = copy.deepcopy(previous.get("continuity")) if isinstance(previous.get("continuity"), dict) else \
                 dict(states[sid], sentence=None)
             chain = copy.deepcopy(previous.get("chain")) if isinstance(previous.get("chain"), dict) else plan[sid]
@@ -951,13 +1051,44 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
         if (chain["decision"] == "CHAIN" and isinstance(applied, dict) and applied.get("ref")
                 and old_chain.get("prev_shot_id") == chain["prev_shot_id"]
                 and _resolve_ref(project, applied["ref"]).is_file()):
-            block, why = _apply_ref(shot, applied["ref"], applied.get("frame_s"), applied.get("clip_sha256") or "",
-                                    applied.get("frame_source") or "raw_last")
+            if ff_mode:
+                # first-frame replay needs the recorded opening text, the same frame bytes and the same accepted
+                # predecessor take; anything else (or an extra-ref record) waits for refresh (keyframe start meanwhile)
+                block, why = (_apply_first_frame(
+                    shot, applied["ref"], applied.get("frame_s"), applied.get("clip_sha256") or "",
+                    applied.get("frame_source") or "raw_last", applied.get("frame_sha256") or "",
+                    applied.get("opening_text"), applied.get("opening_source") or "neutral"), "") \
+                    if applied.get("mode") == "first_frame" and str(chain["prev_shot_id"]) in still_accepted                     and _replay_valid(project, applied, passed_old.get(str(chain["prev_shot_id"])),
+                                      new_by_id.get(str(chain["prev_shot_id"])),
+                                      qc_now.get(str(chain["prev_shot_id"]))) else (None, "")
+            else:
+                block, why = _apply_ref(shot, applied["ref"], applied.get("frame_s"), applied.get("clip_sha256") or "",
+                                        applied.get("frame_source") or "raw_last")
             if block:
                 chain["applied"] = block
-            else:
+            elif why:
                 chain["decision"], chain["reason"], chain["depth"] = "NONE", why, 1
     _enforce_depth(shots, max_depth)
+
+
+def _replay_valid(project: Path, applied: Mapping[str, Any], prev_clip: Optional[str],
+                  prev_shot: Optional[Mapping[str, Any]] = None, qc_entry: Optional[Mapping[str, Any]] = None) -> bool:
+    """A recorded first-frame chain still holds: the predecessor take is accepted, its clip is the one the frame came
+    from, the frame is still taken at the same time (the predecessor's used window may have moved) and the frame file
+    still has the bytes the opening text was written from."""
+    if not prev_clip or not Path(prev_clip).is_file():
+        return False
+    if prev_shot is not None:
+        # same clip (sha checked below) = same raw length; a raw_last record carries it as frame_s + 0.05
+        rec_t = _num(applied.get("frame_s"))
+        raw_hint = rec_t + 0.05 if applied.get("frame_source") == "raw_last" and rec_t is not None else None
+        t, source = _frame_time(prev_shot, qc_entry, raw_hint)
+        if source != (applied.get("frame_source") or "raw_last") or (
+                (t is None) != (rec_t is None) or (t is not None and abs(t - rec_t) > 0.002)):
+            return False
+    if applied.get("clip_sha256") and _sha256(Path(prev_clip)) != applied["clip_sha256"]:
+        return False
+    return bool(applied.get("frame_sha256")) and _sha256(_resolve_ref(project, applied["ref"])) == applied["frame_sha256"]
 
 
 def _stale_derivation(previous: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
@@ -976,6 +1107,8 @@ def _demote(shot: Dict[str, Any], chain: Dict[str, Any]) -> None:
     if isinstance(chain.get("applied"), dict):
         stripped = _strip_chain(shot)
         shot["compiled_prompt"], shot["extra_refs"] = stripped["compiled_prompt"], stripped["extra_refs"]
+        if chain["applied"].get("mode") == "first_frame":
+            shot["first_frame_path"] = stripped.get("first_frame_path")
     chain.update(decision="NONE", reason="depth cap: re-anchor on keyframe/anchor refs", depth=1, applied=None,
                  waiting=None)
 
@@ -1021,19 +1154,98 @@ def _enforce_depth(shots: List[Dict[str, Any]], max_depth: int) -> None:
             chain["depth"] = len([x for x in path(sid)[0] if block(x).get("decision") == "CHAIN"]) + 1
 
 
+# ------------------------------------------------------------------------------------------------- opening-state describer
+_DESCRIBE_PROMPT = (
+    "Image 1 is the first frame of a film shot. Write ONE plain sentence (at most 60 words) that states, for every "
+    "visible person, where they are in the frame (screen-left / centre / screen-right, foreground / background), their "
+    "posture, which way they look, what their hands do and any prop they hold, and whether the mouth is closed. Use these "
+    "names: {names}. Visible facts only: no camera words, no story, no feelings beyond the visible facial expression, no "
+    "quotation marks, no brackets. Output the sentence only.")
+
+
+def _names(bible: Mapping[str, Any], shot: Mapping[str, Any]) -> Dict[str, str]:
+    """``{character id: "Name (age, gender)"}`` for the shot's characters (bible list or dict); unknown ids as they are."""
+    chars = bible.get("characters") if isinstance(bible, dict) else None
+    rows = list(chars.values()) if isinstance(chars, dict) else chars if isinstance(chars, list) else []
+    info = {str(r.get("id")): r for r in rows if isinstance(r, dict) and r.get("id")}
+    out: Dict[str, str] = {}
+    for cid in _characters(shot):
+        row = info.get(cid) or {}
+        extra = ", ".join(_txt(str(row[k])) for k in ("age", "gender") if row.get(k) not in (None, ""))
+        out[cid] = _txt(str(row.get("name") or cid)) + (f" ({extra})" if extra else "")
+    return out
+
+
+def _codex_exe() -> Optional[str]:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    found = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+         "Get-AppxPackage -Name 'OpenAI.Codex*' | Sort-Object Version -Descending | ForEach-Object { $c = Join-Path "
+         "$_.InstallLocation 'app/resources/codex.exe'; if (Test-Path -LiteralPath $c -PathType Leaf) { $c } } | "
+         "Select-Object -First 1"],
+        capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, creationflags=flags)
+    exe = (found.stdout or "").strip()
+    return exe if exe and Path(exe).is_file() else None
+
+
+def codex_text(prompt: str, image: Optional[Path] = None, timeout: int = 600) -> Optional[str]:
+    """One read-only Codex exec (optional image input): its last message, or None on any failure. Never raises."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        exe = _codex_exe()
+        if not exe:
+            return None
+        with tempfile.TemporaryDirectory(prefix="codex_text_") as tmp_name:
+            out = Path(tmp_name) / "out.txt"
+            cmd = [exe, "exec", "--skip-git-repo-check", "-s", "read-only", "--color", "never"]
+            cmd += ["-i", str(image)] if image is not None else []
+            subprocess.run(cmd + ["-o", str(out), "-"], input=prompt, capture_output=True, text=True,
+                           encoding="utf-8", timeout=timeout, cwd=tmp_name, creationflags=flags)
+            return out.read_text(encoding="utf-8") if out.is_file() else None
+    except Exception:
+        return None
+
+
+def codex_opening_describer(frame: Path, shot: Mapping[str, Any], names: Mapping[str, str],
+                            prompt: Optional[str] = None) -> Optional[str]:
+    """Default describer: one read-only Codex exec on the frame (the model writes, ``clean_opening`` validates).
+    ``prompt`` (with ``{names}``) replaces the default question. Any failure returns None; never raises."""
+    text = (prompt or _DESCRIBE_PROMPT).format(names=", ".join(names.values()) or "none")
+    return codex_text(text, image=Path(frame), timeout=300)
+
+
+def _describer_for(bible: Mapping[str, Any], describer: Optional[Callable[..., Optional[str]]]
+                   ) -> Optional[Callable[..., Optional[str]]]:
+    if describer is not None:
+        return describer
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    if isinstance(rules, dict) and str(rules.get(DESCRIBER_KEY) or "").strip().lower() == "neutral":
+        return None
+    return codex_opening_describer
+
+
 # --------------------------------------------------------------------------------------------------------------- refresh
 def refresh(project_dir: Any, *, extractor: Optional[Callable[..., bool]] = None, now: Any = None,
-            duration_probe: Optional[Callable[[Path], Optional[float]]] = None) -> Dict[str, Any]:
+            duration_probe: Optional[Callable[[Path], Optional[float]]] = None,
+            describer: Optional[Callable[..., Optional[str]]] = None) -> Dict[str, Any]:
     """Apply/refresh the chain ref of every CHAIN shot whose predecessor has an accepted take (flag ON only).
 
     ``now`` is accepted for callers that pass a clock; nothing time-dependent is written so a second run is a no-op.
     ``duration_probe(clip) -> seconds|None`` supplies the raw clip duration for the frame time (default: unknown; the
-    default extractor clamps to the clip itself)."""
+    default extractor clamps to the clip itself).
+
+    First-frame mode (``chain_first_frame_v1``): the chain frame becomes the shot's ``first_frame_path`` and
+    ``describer(frame, shot, names) -> str|None`` writes the opening state from that file (default: one Codex exec;
+    world_rules ``chain_first_frame_describer: "neutral"`` = no model call). A model-written text recorded for the same
+    frame is reused, so a second run neither calls the describer nor writes."""
     project = _project(project_dir)
     summary: Dict[str, Any] = {"applied": [], "waiting": [], "skipped_outstanding": [], "skipped_in_flight": [],
                                "skipped_take_sent": [], "kept_passed": [], "none": [], "written": False}
-    if not enabled(_load_bible(project)):
+    bible = _load_bible(project)
+    if not enabled(bible):
         return {"error": "FLAG_OFF"}
+    ff_mode = first_frame_mode(bible)
+    describe = _describer_for(bible, describer) if ff_mode else None
     manifest_path = project / MANIFEST_NAME
     try:
         original_text = manifest_path.read_text(encoding="utf-8")
@@ -1072,7 +1284,10 @@ def refresh(project_dir: Any, *, extractor: Optional[Callable[..., bool]] = None
         new_chain.pop("frozen", None)
         prev_id = str(new_chain.get("prev_shot_id"))
         prev = by_id.get(prev_id)
-        if prev is None or prev_id not in passed:
+        if ff_mode and prev is not None and _angle_key(prev) != _angle_key(shot):
+            new_chain.update(decision="NONE", reason=ANGLE_CHANGE, depth=1, applied=None, waiting=None)
+            summary["none"].append(sid)
+        elif prev is None or prev_id not in passed:
             new_chain["applied"], new_chain["waiting"] = None, "predecessor has no accepted take"
             summary["waiting"].append(sid)
         else:
@@ -1082,6 +1297,23 @@ def refresh(project_dir: Any, *, extractor: Optional[Callable[..., bool]] = None
             if frame is None:
                 new_chain["applied"], new_chain["waiting"] = None, "frame extraction failed"
                 summary["waiting"].append(sid)
+            elif ff_mode:
+                ref = _ref_string(project, frame, shot)
+                frame_sha = _sha256(frame)
+                old = chain.get("applied") if isinstance(chain.get("applied"), dict) else {}
+                if old.get("mode") == "first_frame" and old.get("ref") == ref and old.get("frame_sha256") == frame_sha:
+                    # the recorded result for this exact frame is reused, neutral included (never asked twice)
+                    text, text_source = old.get("opening_text"), old.get("opening_source") or "neutral"
+                else:
+                    text, text_source = None, "neutral"
+                    if describe is not None:
+                        try:
+                            text, text_source = describe(frame, new, _names(bible, new)), "model"
+                        except Exception:
+                            text = None
+                new_chain["applied"] = _apply_first_frame(new, ref, t, sha, source, frame_sha, text, text_source)
+                new_chain["waiting"] = None
+                summary["applied"].append(sid)
             else:
                 block, why = _apply_ref(new, _ref_string(project, frame, shot), t, sha, source)
                 if block is None:
@@ -1213,7 +1445,8 @@ def plan_report(project_dir: Any) -> Dict[str, Any]:
     shots = [s for s in manifest["shots"] if isinstance(s, dict)]
     states = continuity_states(bible, _load_beats(project), shots)
     max_depth, pairs = _rules(bible)
-    plan = chain_plan(shots, states, max_depth=max_depth, pairs=pairs)
+    ff_mode = first_frame_mode(bible)
+    plan = chain_plan(shots, states, max_depth=max_depth, pairs=pairs, same_angle=ff_mode)
     by_id = {str(s.get("shot_id")): s for s in shots}
     passed = _accepted(project, shots)
     qc = _qc_entries(project)
@@ -1225,7 +1458,12 @@ def plan_report(project_dir: Any) -> Dict[str, Any]:
                                "reason": block.get("reason"), "depth": block.get("depth"),
                                "sentence": continuity_sentence(states[sid]), "would_drop": None,
                                "frame_source": None, "frame_s": None}
-        if block.get("decision") == "CHAIN":
+        if block.get("decision") == "CHAIN" and ff_mode:
+            row["would_drop"] = _strip_chain(shot).get("first_frame_path")
+            prev_id = str(block.get("prev_shot_id"))
+            if prev_id in passed and prev_id in by_id:
+                row["frame_s"], row["frame_source"] = _frame_time(by_id[prev_id], qc.get(prev_id), None)
+        elif block.get("decision") == "CHAIN":
             probe, why = _apply_ref(_strip_chain(shot), "<chain frame>", None, "")
             if probe is None:
                 row["decision"], row["reason"] = "NONE", why
@@ -1236,7 +1474,10 @@ def plan_report(project_dir: Any) -> Dict[str, Any]:
                     row["frame_s"], row["frame_source"] = _frame_time(by_id[prev_id], qc.get(prev_id), None)
         rows.append(row)
     counts = {"CHAIN": sum(1 for r in rows if r["decision"] == "CHAIN"), "NONE": sum(1 for r in rows if r["decision"] != "CHAIN")}
-    return {"version": VERSION, "flag": enabled(bible), "max_depth": max_depth, "pairs": pairs, "counts": counts, "shots": rows}
+    out = {"version": VERSION, "flag": enabled(bible), "max_depth": max_depth, "pairs": pairs, "counts": counts, "shots": rows}
+    if ff_mode:   # key only in first-frame mode: flag OFF output stays main's
+        out["first_frame_mode"] = True
+    return out
 
 
 # ------------------------------------------------------------------------------------------------------------------ CLI
