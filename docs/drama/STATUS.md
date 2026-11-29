@@ -30,8 +30,9 @@ Updated: 2026-11-30, P+S+D merged; slice measured 38.4 wall min/film min (redo 1
   R4 shot-level plan, R5 preprod simplify, R6 renderer; its levers alone give ~15-20 wall min/fm. Stage-opt
   `STAGE_OPTIMIZATION_20261130.md` DONE: order SO1+SO2 (in-run hand-offs + judge, 8.8-8.9 min/fm), SO4 send pacing
   (4.1-5.0), SO3+SO5 identity verdict + takes policy (gens/fm 28.8 -> 18-22), SO6 prewarm (1.5), then audit R5, R4;
-  full stack on 3 accounts 9.1-9.8 LOW / 15.3-15.7 HIGH. Owner: stages first, accounts later. Running: probe
-  `MUSE_STAGING_PROMPT_PROBE.md` (local_5982dc75, 16 takes sending).
+  full stack on 3 accounts 9.1-9.8 LOW / 15.3-15.7 HIGH. Owner: stages first, accounts later. Probe
+  `MUSE_STAGING_PROMPT_PROBE.md` DONE: Owner staging = half the renders; long prompt beats short (static camera 4/4
+  vs 0/6); full-frame letter insert readable 10 s; letter held by a face -> invented text (use still).
 - Owner asks (sent 2026-11-30): re-login NEEDS_LOGIN accounts; choose a scope cut (relax the <= 10 / preprod target,
   approve a new P-design WP: per-beat patch acceptance + pronoun rule + must_show-safe RED restage, or accept the
   measured floor). Step 4 fresh slice cannot pass preprod today.

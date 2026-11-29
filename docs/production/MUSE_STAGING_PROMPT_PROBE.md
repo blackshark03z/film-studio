@@ -55,3 +55,18 @@ L1/L2 write it in the s3 style from the s3 S002/S003 prompts).
 
 Done = all sends received or each missing one explained, page + sheets + verdicts + summary written, report to the
 coordinator: path, send count, first error, and the 4 answer lines with numbers.
+
+## Results (2026-11-30, n = 2 per cell; full table in the git-ignored `projects/_muse_sp_probe_review/SUMMARY.md`)
+16 video sends, 1 Muse still, 3 Codex stills, 0 refusals. T2V-L1 (no first frame) not sent: `FIRST_FRAME_MISSING`.
+Reviewed on 0.5 s frames + OCR + code QC; sound not heard.
+1. **Owner staging vs CTRL.** Letter insert + 2-action MCU = 2 renders, ~14.8 s usable of 20 s (74 %) vs CTRL 14 s of
+   40 s (35 %): half the renders for the same used seconds (upper bound: longest clean window).
+2. **Short vs long prompt.** Long wins or ties in 3/3 pairs. "Static camera" obeyed 4/4 long, 0/6 short; letter text
+   readable 10 s on both long takes vs 3.0 / 1.5 s short. Short is enough only for a simple held beat. → OE4 / R6 of
+   `RULE_SCOPE_AUDIT.md`: do not shorten prompts that carry camera or text constraints.
+3. **Codex vs Muse first frame.** Tie (5.0 vs 4.5 s usable); framing confound (Muse still came out a seated medium).
+4. **Readable text in video.** Works as a full-frame letter insert from a Codex still, long prompt, slow push-in:
+   full text incl. "$24,800" on all OCR frames for 10 s (2/2). A letter held in front of a face (T2V-ff): Muse
+   invents the text → use a still with Ken Burns there. → R1 route: insert = still → Muse I2V long prompt, Ken Burns
+   fallback (Codex stills in production still need the Owner's P-IMG decision).
+5. Face-identity flags again cut windows on profile / small faces where the reviewer sees the same man (supports SO3).
