@@ -168,3 +168,91 @@ def test_a_crash_between_the_two_writes_stays_blocked_and_recovery_can_run_again
     assert [x["status"] for x in _result(job)["unconfirmed_submissions"]] == ["RESOLVED"] * len(sids)
     for s in sids:
         assert cli._lane_custody_block(film, _clip(film, s), s) is None
+
+
+def test_slot_ids_that_differ_from_shot_ids_are_still_gated(tmp_path):
+    """Codex N4: the contract allows slot_id != shot_id; the custody gate must find the child through the request."""
+    pdir = tmp_path / "film"
+    jdir = pdir / "jobs" / BID
+    jdir.mkdir(parents=True)
+    clip = pdir / "BATCHES_V2" / BID / "verified_clips" / "S012.mp4"
+    (jdir / lp.REQUEST_NAME).write_text(json.dumps(
+        {"batch_id": BID, "slots": [{"slot_id": "shot_01", "shot_id": "S012", "child_key": "k", "request_id": "r"}]}),
+        encoding="utf-8")
+    lp.write_json_durable(jdir / lp.LANE_RESULT_NAME, {"status": "INCOMPLETE", "children": [
+        {"slot_id": "shot_01", "custody": "AMBIGUOUS", "reason": "LANE_CUSTODY_AMBIGUOUS"}]})
+    lp.write_json_durable(jdir / lp.LEDGER_NAME, {"entries": [
+        {"slot_id": "shot_01", "shot_id": "S012", "batch_id": BID, "status": "UNCONFIRMED"}]})
+    assert "AMBIGUOUS" in cli._lane_custody_block(pdir, clip, "S012")
+    # the same gate with the child proven RESULT and the entry still waiting names the entry
+    lp.write_json_durable(jdir / lp.LANE_RESULT_NAME, {"status": "COMPLETED", "children": [
+        {"slot_id": "shot_01", "custody": "RESULT", "reason": "ALL_SLOTS_RESULT"}]})
+    assert "UNCONFIRMED" in cli._lane_custody_block(pdir, clip, "S012")
+
+
+def test_a_rerun_after_a_crash_cites_one_recovered_at_and_one_zip(tmp_path, monkeypatch):
+    film, job, sids = _world(tmp_path)
+    real = lp.write_json_durable
+
+    def crash_on_result(path, payload):
+        if Path(path).name == lp.LANE_RESULT_NAME:
+            raise OSError("disk gone")
+        return real(path, payload)
+
+    monkeypatch.setattr(lp, "write_json_durable", crash_on_result)
+    with pytest.raises(OSError):
+        _recover(job)
+    first_at = {e["late_resolved"]["recovered_at"] for e in _ledger(job)}
+    monkeypatch.setattr(lp, "write_json_durable", real)
+    assert asyncio.run(LR.recover_job(job, FakeClient(), now=NOW + 900))["status"] == "RECOVERED"
+    res = _result(job)
+    assert {e["late_resolved"]["recovered_at"] for e in _ledger(job)} == first_at == {res["late_result"]["recovered_at"]}
+
+
+def test_a_rerun_with_another_zip_is_refused_and_writes_nothing(tmp_path, monkeypatch):
+    film, job, sids = _world(tmp_path)
+    real = lp.write_json_durable
+
+    def crash_on_result(path, payload):
+        if Path(path).name == lp.LANE_RESULT_NAME:
+            raise OSError("disk gone")
+        return real(path, payload)
+
+    monkeypatch.setattr(lp, "write_json_durable", crash_on_result)
+    with pytest.raises(OSError):
+        _recover(job)
+    monkeypatch.setattr(lp, "write_json_durable", real)
+    zip_path = job / lp.BATCHES_DIR / BID / f"{BID}_result.zip"
+    zip_path.write_bytes(zip_path.read_bytes() + b"tampered")   # still a zip (trailing bytes), another sha256
+    ledger_before, result_before = (job / lp.LEDGER_NAME).read_bytes(), (job / lp.LANE_RESULT_NAME).read_bytes()
+    out = _recover(job)
+    assert out["status"] == "RECLASSIFY_REFUSED" and "RECLASSIFY_LATE_LEDGER_CONFLICT" in out["detail"]
+    assert (job / lp.LEDGER_NAME).read_bytes() == ledger_before
+    assert (job / lp.LANE_RESULT_NAME).read_bytes() == result_before
+
+
+def test_a_plain_reclassify_after_rejudge_settles_the_slot_with_the_recorded_evidence(tmp_path):
+    def rows(s):
+        return [_entry(s[0]), _entry(s[1], **{lp.INELIGIBLE_KEY: "DESIGN_CHANGED"})]
+
+    film, job, sids = _world(tmp_path, entries=rows)
+    _recover(job)
+    got = {e["slot_id"]: e for e in _ledger(job)}
+    assert got[sids[0]]["status"] == "RESOLVED" and got[sids[1]]["status"] == "UNCONFIRMED"
+    # what `lane rejudge-marks` does: the mark leaves the result child and the ledger entry; the status stays
+    res = _result(job)
+    for c in res["children"]:
+        c.pop(lp.INELIGIBLE_KEY, None)
+    lp.write_json_durable(job / lp.LANE_RESULT_NAME, res)
+    led = json.loads((job / lp.LEDGER_NAME).read_text(encoding="utf-8"))
+    for e in led["entries"]:
+        e.pop(lp.INELIGIBLE_KEY, None)
+    lp.write_json_durable(job / lp.LEDGER_NAME, led)
+    out = lp.reclassify_job(job, now=NOW + 60)
+    assert out["changed"] is True
+    got = {e["slot_id"]: e for e in _ledger(job)}
+    assert got[sids[1]]["status"] == "RESOLVED"
+    rec = got[sids[1]]["late_resolved"]
+    assert rec["result_zip_sha256"] == _result(job)["late_result"]["result_zip_sha256"]
+    assert rec["recovered_at"] == _result(job)["late_result"]["recovered_at"]
+    assert cli._lane_custody_block(film, _clip(film, sids[1]), sids[1]) is None

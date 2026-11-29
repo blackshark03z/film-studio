@@ -879,6 +879,31 @@ def _settle_late_entries(entries: List[Any], children: List[Mapping[str, Any]], 
     return out, settled
 
 
+def _late_records(entries: List[Any], batch_id: str) -> List[Mapping[str, Any]]:
+    return [e["late_resolved"] for e in entries if isinstance(e, dict) and e.get("batch_id") == batch_id
+            and isinstance(e.get("late_resolved"), dict)]
+
+
+def _check_late_ledger_consistency(entries: List[Any], batch_id: str, late: Mapping[str, Any]) -> None:
+    """A ledger already settled by a late result of THIS batch (a crash between the two writes, or an earlier pass)
+    must have been settled by the same result zip: two bodies of evidence for one batch are refused."""
+    for rec in _late_records(entries, batch_id):
+        if rec.get("result_zip_sha256") != late.get("result_zip_sha256"):
+            raise LaneRefusal("RECLASSIFY_LATE_LEDGER_CONFLICT",
+                              "the ledger was settled by a different result zip than the one now on disk")
+
+
+def _reuse_recovered_at(entries: List[Any], batch_id: str, late: Mapping[str, Any]) -> Dict[str, Any]:
+    """A rerun after a crash keeps the ``recovered_at`` already written into the ledger, so the ledger entries and
+    ``lane_result.late_result`` cite one moment (same zip, checked by ``_check_late_ledger_consistency``)."""
+    out = dict(late)
+    for rec in _late_records(entries, batch_id):
+        if rec.get("recovered_at"):
+            out["recovered_at"] = rec["recovered_at"]
+            break
+    return out
+
+
 def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: Optional[float] = None,
                    late_result: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Recompute ``lane_result.json`` of a FINISHED job from the files on disk (``lane reclassify``). No network, no
@@ -963,9 +988,15 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now if now is not None else time.time()))
         settled: List[str] = []
         prev_ledger: Optional[Path] = None
+        # A plain reclassify of a job that was recovered late (``lane_result.late_result``) settles the slots that have
+        # become RESULT since (e.g. after ``rejudge-marks`` cleared a mark): same evidence, never a new receipt (Codex N4).
         if late_result:
+            _check_late_ledger_consistency(ledger["entries"], batch_id, late_result)
+            late_result = _reuse_recovered_at(ledger["entries"], batch_id, late_result)
+        settle_with = late_result or (dict(old["late_result"]) if isinstance(old.get("late_result"), dict) else None)
+        if settle_with:
             prev_ledger = _prev_copy_path(job_dir, LEDGER_NAME[:-len(".json")], stamp)
-            entries, settled = _settle_late_entries(ledger["entries"], children, batch_id, late_result,
+            entries, settled = _settle_late_entries(ledger["entries"], children, batch_id, settle_with,
                                                     prev_ledger.name, at)
             ledger = {**ledger, "entries": entries}
         new = build_result(req=req, status="COMPLETED" if clean else "INCOMPLETE",
@@ -987,7 +1018,7 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         if not late_result and own_zip.is_file() and not own_zip.is_symlink():
             cite = {"result_zip": own_zip.name, "result_zip_sha256": sha256_file(own_zip)}
         old_rec = old.get("reclassified") if isinstance(old.get("reclassified"), dict) else None
-        if json.loads(json.dumps(new)) == {k: v for k, v in old.items() if k != "reclassified"}:
+        if not settled and json.loads(json.dumps(new)) == {k: v for k, v in old.items() if k != "reclassified"}:
             # same classification; a job reclassified before the citation existed gets it now (interim review R3)
             # never REPLACE an existing citation (interim R3a): a zip whose sha256 no longer matches stays a mismatch
             if not (old_rec is not None and cite and "result_zip_sha256" not in old_rec):
