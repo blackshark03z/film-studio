@@ -6,8 +6,8 @@ Branch `claude/wp-p-preprod-100c24`. Not merged, not pushed.
 ## Verdict (round 4b, arm b5, runtime -47 = a69478d5)
 
 **BLOCKED, 0 director rounds applied. S1 open 19 (code 12 / lens 7), S2 36.** The director answer r01 was rejected
-3 times. The last 2 rejects are the same RED vs must_show conflict on B002 that b4 hit (open defect 1, now seen in 2
-arms). Attempt 1 left B002 RED (hand on the county notice) and added PRESENCE_CUT_HIDDEN on B033 plus a prop with no
+3 times. The last 2 rejects are the same RED vs must_show conflict on B002 that b4 hit (open defect 1, round-4 defect 3,
+now seen in 2 arms). Attempt 1 left B002 RED (hand on the county notice) and added PRESENCE_CUT_HIDDEN on B033 plus a prop with no
 size. Retry 1 fixed all 3, but taking the hand off B002 also took the notice out, so it failed film-wide
 MUST_SHOW_UNSHOWN. Retry 2 put the notice back under the hand, and B002 was RED again. With `MAX_REJECTS` reached, no
 director patch was applied. There was no review r01, and so nothing for the verify pass to check. The 19 S1 are the r00
@@ -332,27 +332,34 @@ Non-bool s3 rules were not carried into arm b: max_cast_in_frame 3, music none, 
 
 ## Open defects (after round 4b; the first is the top blocker)
 
-1. **RED and must_show pull against each other on the same beat. Repeat: 2 arms (b4, b5).** B002 must show the county
-   final notice, and the beat has a hand flat on it (RED: hands on a small object). The director fixes one rule and
-   breaks the other: hands off -> the notice leaves the frame -> film-wide MUST_SHOW_UNSHOWN; notice back -> the hand
-   comes back -> RED. b4 passed on retry 2 by chance. In b5, retry 2 went back to RED and the round hit `MAX_REJECTS`,
-   so no director patch landed (19 S1 open). Retrying again does not fix this, because nothing in the pipeline tells
-   the director both rules at once. **Proposed design change (not built):** catch it before the director patch, in
-   the stages that write the RED fix.
-   - (a) Rule restage (`preprod.restage_red`, preprod.py:2188) rewrites a RED beat with "the hands and the prop out
-     of view". When the beat is the best or only carrier of a must_show item (`preprod_review._must_show_cover`,
-     preprod_review.py:1168, the MUST_SHOW_UNSHOWN rule), it should restage that beat as a static insert of the
-     object instead: the object in view, at rest, nobody's hand on it, any text on it unreadable. No hands means not
-     RED, and the object in view means the must_show rule still holds.
-   - (b) The director task (the RED_SHOT_OPEN lines) and the red_gate feedback (`_RED_HINT`,
-     preprod_director.py:312) should name both rules for such a beat at once: "keep <item> in view, untouched; move
-     the hands off it". Today the hint says "the hands and the prop out of view", which tells the director to break
-     must_show.
-   - (c) On every attempt, red_gate and the must_show check should judge the patch together, so the first reject
-     lists both constraints rather than one per retry.
-   - Test first: a fixture beat that is RED and the only carrier of a must_show item. Restage keeps the item and
-     takes the hands out; the hint text names the item; a patch that takes the item out fails in the same reject as
-     a patch that keeps the hand on it.
+1. **RED and must_show pull against each other on the same beat. Repeat: 2 arms (b4, b5); this was defect 3 in the
+   round 4 numbering.** B002 must show the county final notice. The director fixes one rule and breaks the other:
+   hands off -> the notice leaves the frame -> film-wide MUST_SHOW_UNSHOWN; notice back -> a hand lies on it -> RED.
+   b4 passed on retry 2 by chance. In b5, retry 2 went back to RED and the round hit `MAX_REJECTS`, so no director
+   patch landed (19 S1 open). Retrying again does not fix this, because no stage before the director tells it both
+   rules at once.
+   **Where it slips through (b5 evidence).** B002 went into the director round with a hand flat on the notice and
+   rated only AMBER, so there was no RED_SHOT_OPEN, the rule restage never touched it, and the director task did not
+   mention it. The r00 story_flow lens patch wrote "Andre's scarred hand settles flat onto it" into action_summary;
+   the opening_state already had "hand rests flat and still on it". `preprod.rate_shot`'s "hand rests on pinned prop"
+   family only fires when the prop noun follows the verb. On the same b5 beat: as written = AMBER; opening_state with
+   "on the county final notice" instead of "on it" = RED. The director names the notice in full (attempts 1 and 3),
+   so `red_gate` (`red_reasons` -> `rate_shot`) rejects its patch for a hand the beat already had.
+   **Proposed design change (not built), in the stages before the director patch:**
+   - (a) Rating: the pinned-prop family should resolve a pronoun object ("on it", "onto it") to the beat's own
+     prop / must_show item, so the r00 rating and the lens-patch gate (`_patch_red`) see B002 as RED. The story_flow
+     lens patch is then rejected in the r00 lens wave, which is cheap, and the lens is told why.
+   - (b) RED fix for a must_show carrier: `preprod.restage_red` (preprod.py:2188) frames "the hands and the prop out
+     of view". When the RED beat is the best or only carrier of a must_show item (`preprod_review._must_show_cover`,
+     preprod_review.py:1168, the MUST_SHOW_UNSHOWN rule), restage it as a static insert of the object instead: the
+     object in view, at rest, nobody's hand on it, any text on it unreadable. The same rule goes into `_RED_HINT`
+     (preprod_director.py:312) and the director task's RED_SHOT_OPEN lines for such a beat: "keep <item> in view,
+     untouched; move the hands off it". Today the hint says "the hands and the prop out of view", which tells the
+     model to break must_show.
+   - Not needed: a change to the order of the gates. Since 45c3519f every error goes back in one reject (attempt 1
+     listed 3), and the film-wide must_show check runs on every attempt. The rejects were right; the hint was wrong.
+   - Test first: a fixture beat with "hand rests flat on it" next to a must_show prop rates RED; restage of a RED
+     must_show carrier keeps the item and takes the hands out; the RED hint for that beat names the item.
 2. **Patches add new lens S1 that only a re-review sees.** The verify pass (round 4b change 1) is built and tested,
    but in b5 it never ran live, because no director patch was accepted. On the b4 copy it closed 3 of the 5 target
    rows and found 4 new S1 that the r01 patches wrote: PROP_CUSTODY B019 (the restage puts the phone on a tripod in
@@ -373,8 +380,9 @@ Non-bool s3 rules were not carried into arm b: max_cast_in_frame 3, music none, 
 9. **Lens patch write path skips finish** (from round 1, unchanged).
 10. Leftover on disk: `D:/film-work/_rt/_retired` (2 small manifest files).
 
-Closed in round 4b: the re-review gap (round 4 defect 1) by the verify pass, and the bare PROPS? S1 promotion (the
-B010/B044 cause). Round 4 defect 3 (RED vs must_show) is now defect 1, a repeat.
+Round 4b: the re-review gap (round 4 defect 1) now has the verify pass, built and tested on the b4 copy but not
+exercised live (2 of the 5 stayed open there; see defect 2). Closed: the bare PROPS? S1 promotion (the B010/B044
+cause). Round 4 defect 3 (RED vs must_show) is now defect 1, a repeat.
 
 ## Test commands (short output)
 
@@ -433,8 +441,8 @@ arm b5: source wp_p_rt47.env && $RTPY -m muse_studio.cli preprod auto D:/film-wo
 Round 4b is done. For the coordinator:
 - b5 is BLOCKED at 19 S1 with 0 director rounds applied. The blocker is open defect 1 (RED vs must_show on B002),
   a repeat in 2 arms. Per the coordinator's stop rule there was no retry 3 and no new arm. A fix needs the design
-  change in defect 1 (rule restage keeps a must_show carrier as a static insert; the RED hint names both rules; one
-  reject lists both), and that is the coordinator's call.
+  change in defect 1 (the pinned-prop rating resolves "on it", so B002 is RED at r00; a RED must_show carrier is
+  restaged and hinted as a static insert, item in view, no hands), and that is the coordinator's call.
 - The verify pass is built, Codex-reviewed and tested, but not yet exercised in a live arm. Its b4-copy check shows
   that it closes real fixes (3 of 5) and exposes new S1 from patches (defect 2).
 - Wall: 4.35 min per film min raw, about 4.1 estimated; the director is 76 % of it.
