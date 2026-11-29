@@ -11,7 +11,8 @@ Ship context: `SHIP_STABLE_PLAN_20261129.md` step 2.
 | Codex astra high, round 1 (HEAD `9f87bae7`) | 5 High, 9 Medium |
 | Fixes for round 1 (`0cd75be3`) | Committed, tests green. **Not yet verified by Codex** |
 | Codex round 2 | NOT RUN (out of credits). Waived for the scratch run only; required before merge |
-| Scratch lane run, `wave_scheduler_v1` ON | s3 finished unattended; its overdue fault did not fire (see below) |
+| Scratch lane run, `wave_scheduler_v1` ON | s4 finished with no hand help, all three faults fired (2 PASS, 2 FLAGGED) |
+| Late-recovered takes | **Not usable**: recovered and registered, then rejected by QC (open defect N4) |
 | Item 0 (3 held leases) | Not released: no audited flag fits |
 
 ## Decisions and why
@@ -129,6 +130,36 @@ real (`acc_2d9dce62`, `NEEDS_LOGIN`). `wave_scheduler_v1` is on in the scratch f
 | s1 | `muse_wps_probe` | 47.6 s | 0 | all 6 `CAPPED`: `RUNTIME_UNAVAILABLE`. My config error (`STUDIO_RUNTIME_ROOT` unset) |
 | s2 | `muse_wps_probe` | 131.6 s | 0 | all 6 `CAPPED`: `ACQUIRE_TAKE_REUSED` (defect N1) |
 | s3 | `muse_wps_probe2` (fresh) | 363.4 s | 5 | finished unattended, `ITEMS_FLAGGED`: 3 PASS, 3 CAPPED; `held []`, `custody_open []`, no stop reason, final audit rc 0 |
+| s4 | `muse_wps_probe3` (fresh) | 822.5 s | 4 | finished with no hand help, `ITEMS_FLAGGED`: 2 PASS, 2 FLAGGED; `held []`, `custody_open []`, no stop reason, final audit rc 0 |
+
+s4 is the run that covers plan step 2 (4 shots, `max_attempts_per_shot` 2, `wave_size` 2). Driver exit 1 is only
+`ok: false` / `ITEMS_FLAGGED`, a final result and not a stop. `MA_5_A` and `MA_5_C` PASS. `MA_4_B` and `MA_4_C`
+were recovered and registered but are **not usable** (N4).
+- **Overdue job.** `7b84c9d5ec3b` (`MA_4_B`, `MA_4_C`, `acc_731af8bd`) got an injected `producer_timeout_s` 110, wait cap
+  55. The producer exited by itself (rc 1, 107.4 s, before the kill) with `FAILED / SUBMITTED_NO_RESULT`, children
+  `AMBIGUOUS`. The job was held, the other shots went on, and it was never resent.
+- **Automatic reconcile.** `reconcile.jsonl`: `recover-result --discover` rc 0 `RECOVERED` at 07:21:11Z (zip sha256
+  starts `b40ce3ce`, unpack verified), then `lane intake --reconcile-late-result` at 07:21:25Z (`ok`, `ATTENTION`,
+  `REGISTERED`, `qc_state DONE`). The hold cleared with no hand help.
+- **Chain refresh.** 2 injected `0xC0000142`, third call real: rc 0, `applied ["MA_5_C"]` (`chain.jsonl` `tries: 3`), no
+  stop. The ref `assets/chain/MA_5_A__36091bede206__t9700.png` is in the upload zip of the job that PASSed. A later
+  refresh listed `MA_5_C` in `skipped_take_sent` and wrote nothing, so the applied ref stayed.
+- **Fix (i) live again.** `acc_993cd6c0` stopped being `ACTIVE` during the run (real, not injected). Job `2128b5e1f0c7`
+  (`MA_5_C`): `BLOCKED_NO_ACCOUNTS / ACCOUNT_NOT_ACTIVE`, 0 sends, refunded, replanned as `71ca7acd2ad8` on
+  `acc_524d3622`, PASS. `acc_2d9dce62` (`NEEDS_LOGIN`) was routed around too.
+- **No double send.** `sends_by_shot` over all lane results: `MA_5_A`, `MA_5_C`, `MA_4_B`, `MA_4_C` once each (total 4,
+  same as the run counter).
+- **Not covered.** Fix (ii) did not run live: the chain frame went out as an extra reference, and the first frame was the
+  designed keyframe. Its proof is the unit test. The kill at `producer_timeout_s` did not happen either (the wait cap
+  ended the producer first, which is what the fix intends).
+- **Limit.** `reconcile_held` runs only between rounds. The job was held at about 07:13Z and first reconciled at
+  07:21Z, about 8 minutes later, not `reconcile_settle_s` (300 s). The round has to end first.
+- Fault note: the overdue timeout is injected by the driver (`WPS_OVERDUE_S=110`). s3 used 230 and the job finished
+  before it.
+
+Evidence: `C:/Temp/afp_films/muse_wps_probe3/_autopilot/wps_s4/` (`autopilot_state.json`, `reconcile.jsonl`,
+`chain.jsonl`), `C:/Temp/muse_wps_probe3/jobs/`, `.../qc_audit_report.json`, `C:/Temp/wps_rt/drive/s4_driver.log` and
+`s4_result.json`.
 
 s3 in detail (6 shots, `max_attempts_per_shot` 1, `wave_size` 2):
 - **Dead account.** `acc_2d9dce62` was refused at acquire (`NO_ACCOUNT_LEASE ... NEEDS_LOGIN`); the wave took another
@@ -186,6 +217,27 @@ Found by the scratch runs. None is introduced by this branch; none is fixed here
 | N1 | after a refusal before any film-ledger attempt (s1: PREPARE failed), a later autopilot run of the same film reuses `<shot>_v1_t1`, which the broker already holds as a burned child key: every such shot is `CAPPED` `ACQUIRE_TAKE_REUSED` and needs hand help | `lane_autopilot.py` ~1760 (version from film ledger and run state only); `broker.py` ~1126 (child keys per film) |
 | N2 | a run-level PREPARE fault (`RUNTIME_UNAVAILABLE`) caps every shot instead of stopping the run once | autopilot settle of `PREPARE_FAILED` |
 | N3 | `NEEDS_LOGIN` after the attempt is recorded, proven `NOT_SENT` by intake, still counts as sent and as an attempt (`sent_any = bool(jd)`, same as base for this case): with `max_attempts_per_shot` 1 the shot is `CAPPED` `NOT_REGISTERED` and is not re-routed. Same class as item (i), other refusal path | `lane_autopilot.py` ~1205, ~1247 |
+
+**N4: a late-recovered take never passes QC** (found by s4; fix this before relying on item iii to keep paid takes).
+- After recovery, `jobs/7b84c9d5ec3b/lane_result.json` says `COMPLETED / ALL_SLOTS_RESULT` with both children
+  `RESULT`, and the film ledger rows are `RESOLVED / RESULT_RECEIVED`. The job-dir ledger
+  `unconfirmed_submissions.json` still says `UNCONFIRMED`, `result_eligible: false` for both.
+- `qc-audit` then rejects both: `LANE_CUSTODY_AMBIGUOUS`, "submission still UNCONFIRMED in batch 7b84c9d5ec3b"
+  (`src/muse_studio/cli.py` `_lane_custody_block`). The autopilot ends them `FLAGGED RECONCILED_NO_VERDICT`
+  (`_consume_reconciled`). Picture quality of the two clips was not judged.
+- Not caused by this branch: the gate and the `RECONCILED_NO_VERDICT` path are in base `147aab6d`, the branch does not
+  change `cli.py`, `late_result.py` or `lane_producer.py`, and `late_result.py` never writes that ledger
+  (`reclassify_job` docstring: "The job-dir ledger is read, never written").
+- Where the gap is: the lane contract (`docs/muse/AFP_MUSE_LANE_CONTRACT.md`, "After the record") says the lane's own
+  progress, `RESULT_RECEIVED` included, lives in the job-dir ledger only. The late-recovery path does not record it
+  there. The QC rule works as written (`test_custody_block_rules` pins that `UNCONFIRMED` blocks).
+- Suggested fix (not done): `late_result.recover_job` / `reclassify_job` resolve the rows of proven `RESULT` children,
+  as `parallel_pool_engine.py` ~1927 does in a normal run, keeping any `ineligible_reason`. It changes custody records,
+  so it needs a Codex pre-review.
+- Missing check: `tests/test_late_result_intake.py` covers intake only. No test runs a recovered take through
+  `qc-audit`. That test should come first.
+- I know of no supported hand route: `promote-take` also refuses a take without lane custody
+  (`test_promote_take_refuses_a_take_without_lane_custody`). What a later run does with these two shots was not tested.
 
 Limits:
 - The broker settle-not-sent runs before the film-ledger lock. If an attempt appears in that window, the broker child
