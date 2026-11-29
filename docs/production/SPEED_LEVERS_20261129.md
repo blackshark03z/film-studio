@@ -103,7 +103,7 @@ Saving is in wall min per film min, on s3-shaped work unless noted. Evidence: **
 | # | Lever | Saving (arithmetic) | Quality risk / guard | Ev. | Files / owner | Effort |
 |---|---|---|---|---|---|---|
 | 1 | **WP D1: ≤ 15 gens / film min** (merge beats, fewer redos on dialogue:two/ots) | video 15.4 → 6.1 with 4 accounts; stills and QC scale too. Sim row "+ WP D1": 19.6 → 10.3 | Owner-judged probe set; D3 reviewer calibration | C (plan §2, s3 38.6) + M (redo table) | `lane_plan`/compile → **WP D** | L |
-| 2 | **No mid-run re-audit**: a requeue/chain rewrite must not change the QC-read fields (`first_frame_path`, `blocking`) of shots whose takes did not change; or the QC key should hash the referenced file content instead of the path | (1684.66 + 2102.5) s / 60 / 4.22 = **15.0** on s3; sim 25.4 → 9.7 QC | None if the bytes the gates read are unchanged; guard = a unit test that a rewrite leaves the key unchanged | **M** | manifest writer on requeue → **WP S**; key change in `cli.py:1378` (mine; needs a key-content test) | M |
+| 2 | **No mid-run re-audit**: a requeue/chain rewrite must not change the QC-read fields (`first_frame_path`, `blocking`) of shots whose takes did not change; or the QC key should hash the referenced file content instead of the path | (1684.66 + 2102.5) s / 60 / 4.22 = **15.0** on s3; sim 25.4 → 9.7 QC | None if the bytes the gates read are unchanged; guard = a unit test that a rewrite leaves the key unchanged | **M** | manifest writer on requeue → **WP S**; key change done here: `STUDIO_QC_KEY_CONTENT_V1=1` (`cli.py` `_qc_key_shot`, default OFF, 10 tests; s3copy path move: OFF 5 evals 87.0 s → ON 0 evals 1.7 s, same verdicts). **Upper bound**: the s3 rewrite may also have changed `blocking`, which stays in the key; only a pure path/byte-identical move is saved. Unreviewed by Codex (credits out) | M (key: S, done) |
 | 3 | **Autopilot in-run approval** (approve/requeue inside the round, no agent turn) | agent turns 42.8 / 37.8 min → **12.2 / 10.6**; sim 11.4 → 0.5 | Same approval rules; signed rows as today (`_promote` ~1102) | **M** | `lane_autopilot.py` → **WP S** | M |
 | 4 | **Live accounts 1 → 4** (quota hygiene, PARK/ERROR recovery) | sim 90.8 → 56.7 (video 22.3 → 8.7, stills 27.8 → 7.2) | none (same renders) | **M** (s3 single account) | broker/lease → **WP S** + Owner accounts | S–M |
 | 5 | **QC overlap**: QC of wave n while wave n+1 renders; final audit reuses the cache | sim QC 9.7 → 2.9 (only the last wave or the backlog stays visible) | byte-identical verdicts (same evaluate call) | C (`lane_qc_async` exists) + E | lane runner `qc_full_audit=false` base plan → **WP S** | S |
@@ -166,6 +166,11 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
 - The projection is a tool, not a claim: `tools/speed_stack_sim.py` with measured inputs, so WP S/D can re-run it with
   their numbers. Model bias kept on purpose (Codex r1 Medium, not fixed): with QC overlap OFF an eval is counted in both
   the redo latency and the QC stage; this only overstates the "today" rows.
+- Second lever in code: **qc_key_content_v1** (#2). The QC key replaces absolute paths to existing files with
+  basename + sha256, so a manifest rewrite that only moves first frames / refs to byte-identical files keeps the cached
+  verdict. Basename stays in the key because KEYFRAME_DEFECT lines print it; missing files and relative paths keep the
+  path string. The 15.0 saving is an upper bound (see §1). Default OFF; **unreviewed by Codex** — no real send may
+  depend on it until reviewed.
 - Advisor-directed limits: the job-local manifest diff is not cited as evidence; s3copy is not a golden for a full audit.
 
 **Files and commits** (branch `claude/speed-lane-c8ad7b`, not pushed, not merged)
@@ -175,12 +180,18 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
 - 12d9c629 — Codex r1 fixes: seek fallback on a mid-stream decode failure, lazy `iter_at`, pristine duplicate frames,
   one-shot `times` iterator, `step_s > 0` guard; sim QC-overlap arithmetic and `film_min > 0`.
 - 7e2d9be8 — lever #6 measured, stack and this handoff; sim row "+ seq_decode_v1".
-- Final commit — Codex r2 fixes: pts-on-grid guard (`seq_frames._on_grid`, 0.0 ms drift measured on 6 Muse takes),
-  `take_drift` plan consumes `times` exactly like the seek loop, sim float-noise wave and single-eval QC; see `git log`.
+- 3a8b7bea — Codex r2 fixes: pts-on-grid guard (`seq_frames._on_grid`, 0.0 ms drift measured on 6 Muse takes),
+  `take_drift` plan consumes `times` exactly like the seek loop, sim float-noise wave and single-eval QC.
+- 77ebe8a6 — lever #6 re-measured after the r2 fixes.
+- 934e4623 — lever #2 flag: `QC_KEY_CONTENT_ENV`, `_qc_file_sha`, `_qc_key_shot`, branch in `_qc_cache_key`
+  (`src/muse_studio/cli.py`), `src/muse_studio/tests/test_qc_key_content_v1.py`. **Unreviewed by Codex.**
+- The commit carrying this handoff update (see `git log -1`).
 
 **Tests**
 - `python -m pytest -q src/muse_studio/tests/test_face_identity_gate.py src/muse_studio/tests/test_take_drift_gate_v1.py src/muse_studio/tests/test_take_drift_take_v1.py src/muse_studio/tests/test_seq_decode_v1.py tests/test_speed_stack_sim.py`
   → `145 passed in 187.67s` (after 12d9c629); `151 passed in 70.95s` (after 3a8b7bea, 28 of them in the two new test files).
+- `python -m pytest -q src/muse_studio/tests/test_qc_key_content_v1.py src/muse_studio/tests/test_take_drift_take_v1.py`
+  → `54 passed in 34.70s` (after 934e4623).
 
 **Experiments** (scratch only, `C:/Temp/speedlane/`, copy of farmer25_s3 at `s3copy`, no Muse sends)
 - Seek vs forward decode, full corpus: `seekeq_all.out` → `clips 164 pos_frames reads 3280 mismatch {'pos_frames': 0,
@@ -192,6 +203,13 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
   `gold_off3.out` / `gold_on3.out`: `EVAL_S 80.4` → `EVAL_S 51.2` (−36.3 %). All three ON results and `gold_off3`
   are 5/5 identical to `gold_off.json`. The two readers alone over the 5 clips, alternating twice: 24.05 / 24.32 s OFF,
   2.85 / 2.69 s ON; pts drift 0.0 ms on every frame, so no fallback ran. The sim keeps −34.7 % (lower paired figure).
+- Key flag (#2), `qc-audit --shots S005,S014` without `--full`, 1 worker (`kb_fill.out`, `kb_moved.out`): caches filled
+  for OFF and ON (`EVALS 0` OFF, `EVALS 5` ON fill); then the 4 ref paths of S005/S014 rewritten to byte-identical
+  copies in `refs_moved/` (`rewrite_refs.py`): OFF `WALL 87.0 EVALS 5`, ON `WALL 1.7 EVALS 0`; both PASS/PASS on the
+  same clips. Manifest restored from `manifest_before_keybench.json` afterwards.
+- Key flag false-reuse check (by hand, Codex unavailable): the engine reads ref files only by path and prints only the
+  basename; face anchors are resolved and sha-hashed when the record is built (`cli.py:1506`), not at eval time; no
+  gate reads a sibling of a ref at eval time (grep of `film_qc_engine.py`, `studio_face/*.py`).
 - Quality guard: no rendered or kept content changes (same frames, same verdict JSON), so no take reviewer run was needed.
 
 **Codex (gpt-6.2-astra high)**
@@ -202,11 +220,14 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
   Medium `list(times)` read past the seek stop, Low test spied the wrong function, Low NaN `film_min`. Not fixed:
   Low `step_s=0` loops forever — the unchanged OFF path does the same (no caller passes 0). Round cap (2) reached;
   the fixes were not re-reviewed by Codex — tests + the re-measured gold run below are the check.
+- Lever #2 (934e4623): review attempted, `CODEX_FAILED rc=1` — "Your workspace is out of credits". Coordinator told;
+  **unreviewed by Codex**. Re-run when the coordinator reports Codex is back (prompt: scratch `codex_k1.md`).
 
 **Open items (first is the most urgent)**
 1. Turn on `STUDIO_SEQ_DECODE_V1=1` in lane runs and qc-audit (WP S / operator), then watch the first real run's QC
    wall against this doc's per-eval numbers.
-2. Re-audit after a manifest rewrite (#2): WP S manifest writer, or a content-hash QC key in `cli.py:1378` with a test.
+2. Codex review of 934e4623 (key flag) when credits are back; only then enable `STUDIO_QC_KEY_CONTENT_V1=1`. The WP S
+   manifest writer should still stop rewriting `blocking` on unchanged shots — the flag does not cover that.
 3. Parallel ffprobe under load returned `0xC0000142` and produced 95 false REJECTs in a full parallel qc-audit on the
    copy: a false-reject risk for `qc_parallel_v1` (#8) — needs a retry or a lower ffprobe concurrency (S2 follow-up).
 4. `cli.py:2191` print raises `UnicodeEncodeError` under cp1252 after the report is written; run with
