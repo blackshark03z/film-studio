@@ -1501,6 +1501,29 @@ def _stale_scan_problem(rec: dict[str, Any], batch_id: str, first_send: float) -
     return "", "coverage"
 
 
+def _stale_media_problem(job_dir: Path) -> str:
+    """Why the job dir shows a delivery (``""`` = none): a result zip or a clip at any depth, or any file under
+    ``verified_clips/``. A directory that cannot be listed is a refusal, never an empty one."""
+    def unreadable(exc: OSError) -> None:
+        raise exc
+
+    verified = job_dir / "verified_clips"
+    try:
+        for root, _dirs, files in os.walk(job_dir, onerror=unreadable):
+            for name in files:
+                low = name.lower()
+                if low.endswith("result.zip"):
+                    return f"the job dir holds a result zip ({name[:80]})"
+                if low.endswith(".mp4"):
+                    return f"the job dir holds a clip ({name[:80]})"
+                here = Path(root)
+                if here == verified or verified in here.parents:
+                    return f"the job dir holds a file in verified_clips ({name[:80]})"
+    except OSError as exc:
+        return f"the job dir cannot be read ({type(exc).__name__})"
+    return ""
+
+
 def _stale_problem(job_dir: Path, request: dict[str, Any], lane: Any, batch_dir: Path, *, broker_db: Path,
                    lease_key: str, operator: str, now: float | None = None) -> tuple[str, dict[str, Any]]:
     """WP S job-wide gate of ``--reconcile-stale``: ``(why not, evidence)``; ``why`` is ``""`` when the operator may
@@ -1562,12 +1585,9 @@ def _stale_problem(job_dir: Path, request: dict[str, Any], lane: Any, batch_dir:
             return sim, {}
     kind = str(request.get("kind") or "video")
     zip_name = f"{batch_id}_kf_result.zip" if kind == "stills" else f"{batch_id}_result.zip"
-    try:
-        zips = [p.name for p in job_dir.rglob("*") if p.name.lower().endswith("result.zip")]
-    except OSError as exc:
-        return f"the job dir cannot be read ({type(exc).__name__})", {}
-    if zips:
-        return f"the job dir holds a result zip ({zips[0][:80]})", {}
+    why = _stale_media_problem(job_dir)
+    if why:
+        return why, {}
     try:
         raw = (job_dir / STALE_RECORD_NAME).read_bytes()
         rec = json.loads(raw)
@@ -2498,9 +2518,15 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
     refused_unsent = [d.slot["slot_id"] for d in decisions if d.state == "NOT_SENT" and d.evidence.get(REFUSAL_PROOF)]
     if refused_unsent:
         extra["refused_unsent"] = refused_unsent
-    return _result(job, store, changed=True, post=post, alarms=[{"code": c, "detail": d} for c, d in alarms] +
-                   [{"code": c, "slot_id": d.slot["slot_id"], "detail": x} for d in decisions for c, x in d.alarms],
-                   **extra)
+    out = _result(job, store, changed=True, post=post, alarms=[{"code": c, "detail": d} for c, d in alarms] +
+                  [{"code": c, "slot_id": d.slot["slot_id"], "detail": x} for d in decisions for c, x in d.alarms],
+                  **extra)
+    if reconcile_stale and post.get("broker_settle_failures"):   # the operator must not read this close as done
+        what = "; ".join(post["broker_settle_failures"])[:300]
+        out.update(ok=False, code="STALE_CLOSE_SETTLE_FAILED",
+                   reason=f"the job is decided but the broker's books do not match the close ({what}): check the lease, "
+                          f"then finish with 'lane intake --job {job['job_key']}'")
+    return out
 
 
 def _keyframe_check(job: dict[str, Any], store: JobStore, afp_root: Path, muse_film: Path,
@@ -3124,6 +3150,25 @@ def _halt_signals(job: dict[str, Any], lane: dict[str, Any] | None, lane_exit_co
     return why
 
 
+def _stale_books_problem(child: dict[str, Any], row: dict[str, Any]) -> str:
+    """A child the operator's stale close abandoned must stand in the broker as SETTLED with its reservation spent; a
+    child somebody else closed first (e.g. at spent 0, which reads as "nothing was sent") is reported, not skipped."""
+    try:
+        marked = isinstance(json.loads(child.get("evidence") or "{}").get("reconcile_stale"), dict)
+    except (ValueError, AttributeError):
+        return ""
+    if not marked or child.get("state") != "FAILED_TERMINAL":
+        return ""
+    try:
+        spent, amount = float(row.get("spent")), float(row.get("amount"))
+    except (TypeError, ValueError):
+        spent, amount = -1.0, -1.0
+    if row.get("outcome") == "SETTLED" and spent > 0 and abs(spent - amount) < 1e-9:
+        return ""
+    return (f"the broker child is already closed as {str(row.get('outcome'))[:20]} with spent {row.get('spent')}, not "
+            f"the stale close's spend {row.get('amount')}")
+
+
 def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exit_code: int | None, settle_broker: bool,
                  afp_root: Path, lane: dict[str, Any] | None, decisions: list[Decision], *, run_muse_steps: bool = True,
                  muse_runner: MuseRunner | None = None, lane_stopper: LaneStopper | None = None,
@@ -3183,6 +3228,9 @@ def _post_commit(job: dict[str, Any], store: JobStore, broker_db: Path, lane_exi
                 failures.append(f"{c['slot_id']}: broker child unreadable")
                 continue
             if row.get("final"):   # the broker already closed this child (e.g. a committed PROVIDER_FAILED)
+                why = _stale_books_problem(c, row)
+                if why:
+                    failures.append(f"{c['slot_id']}: {why}")
                 continue
             amount = float(row["amount"]) if row.get("amount") is not None else None
             if amount is None:

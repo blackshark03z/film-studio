@@ -514,3 +514,62 @@ def test_a_stale_close_flag_on_another_verb_is_a_usage_error_and_nothing_runs(tm
     code = cli.main(["lane", *argv, *flags])
     out = capsys.readouterr().out
     assert code == 2 and "USAGE" in out and flags[0] in out, (code, out)
+
+
+# ---- delivered media anywhere in the job dir (stale review H7) -----------------------------------------------------------
+@pytest.mark.parametrize("rel,needle", [
+    ("verified_clips/shot_01.mp4", "clip"),
+    ("verified_clips/shot_01_receipt.json", "verified_clips"),
+    ("BATCHES_V2/other/integrity_failed/shot_01.mp4", "clip"),
+    ("late/SHOT_01.MP4", "clip"),
+])
+def test_media_anywhere_under_the_job_dir_keeps_the_job_held(tmp_path, rel, needle):
+    w, now = _stale_world(tmp_path)
+    p = w.job_dir / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"x")
+    _refused(w, now, needle)
+
+
+def test_an_empty_verified_clips_folder_is_not_a_delivery(tmp_path):
+    w, now = _stale_world(tmp_path)
+    (w.job_dir / "verified_clips").mkdir()
+    assert _stale(w, now)["ok"]
+
+
+# ---- the broker's books must match the close (stale review H8 and the partial settle) ------------------------------------
+def test_a_child_the_broker_closed_with_another_spend_is_reported_not_skipped(tmp_path, monkeypatch):
+    """Between the gate and the post-commit settle somebody settled one child at 0: the stale close must say so."""
+    w, now = _stale_world(tmp_path)
+    real = LI._post_commit
+
+    def race(*a, **k):
+        w.broker.settle_child(w.lease_key, spent=0.0, child_key=w.slot(0)["child_key"], note="someone else")
+        return real(*a, **k)
+
+    monkeypatch.setattr(LI, "_post_commit", race)
+    out = _stale(w, now)
+    assert not out["ok"] and out["code"] == "STALE_CLOSE_SETTLE_FAILED" and out["changed"] is True, out
+    assert any("shot_01" in f and "spent" in f for f in out["post"]["broker_settle_failures"]), out
+    assert not w.store.find_job(w.job["job_key"])["broker_settled"]
+
+
+def test_a_settle_that_fails_is_not_reported_ok_and_a_plain_intake_finishes_it(tmp_path, monkeypatch):
+    w, now = _stale_world(tmp_path)
+    real = LI.broker_api.settle
+    failing = w.slot(1)["child_key"]
+
+    def flaky(lease_key, **k):
+        if k.get("child_key") == failing:
+            return {"ok": False, "code": "DB_BUSY"}
+        return real(lease_key, **k)
+
+    monkeypatch.setattr(LI.broker_api, "settle", flaky)
+    out = _stale(w, now)
+    assert not out["ok"] and out["code"] == "STALE_CLOSE_SETTLE_FAILED", out
+    assert "lane intake --job" in out["reason"] and _lease_state(w) != "RELEASED"
+    monkeypatch.setattr(LI.broker_api, "settle", real)
+    done = intake(w)
+    assert done["ok"] or done["post"].get("broker_settled") is True, done
+    assert _lease_state(w) == "RELEASED"
+    assert all(w.child_row(i)["spent"] > 0 for i in range(2))
