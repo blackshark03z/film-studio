@@ -722,3 +722,12 @@ def test_rejected_lens_copy_never_overwrites_an_earlier_round(tmp_path):
     assert pd._rejected_path(ans, 1).name == "review_continuity_CH01.rejected1.json"
     (tmp_path / "review_continuity_CH01.rejected1.json").write_text("r00", encoding="utf-8")
     assert pd._rejected_path(ans, 1).name == "review_continuity_CH01.rejected2.json"
+
+
+def test_lens_reject_count_stops_at_the_cap_on_resume():
+    """Codex r3 M6: over the cap the answer stays in place, so each resume re-judged it and grew the count."""
+    st = {"rejects": {}}
+    counts = [pd._bump_reject(st, "r01/review_continuity_CH01.json") for _ in range(pd.MAX_REJECTS + 4)]
+    assert counts[:pd.MAX_REJECTS + 1] == list(range(1, pd.MAX_REJECTS + 2))
+    assert counts[pd.MAX_REJECTS + 1:] == [pd.MAX_REJECTS + 1] * 3
+    assert st["rejects"]["r01/review_continuity_CH01.json"] == pd.MAX_REJECTS + 1

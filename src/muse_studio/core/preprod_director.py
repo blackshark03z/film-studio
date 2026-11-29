@@ -1387,6 +1387,14 @@ def validate_director_answer(project_dir: Path, rnd: int, findings: Sequence[Map
 REJECT_LINES = 40   # one-pass rejection: every problem of the answer goes back (was 12, cut mid-list)
 
 
+def _bump_reject(st: Dict[str, Any], key: str) -> int:
+    """Count one lens reject. Over the cap the answer is not renamed, so a resume judges the same file again: the
+    count stops at MAX_REJECTS + 1 instead of growing on every resume (Codex r3 M6)."""
+    n = min(st["rejects"].get(key, 0) + 1, MAX_REJECTS + 1)
+    st["rejects"][key] = n
+    return n
+
+
 def _rejected_path(ans: Path, n: int) -> Path:
     """Where a rejected answer is kept: `.rejected{n}.json`, or the next free number - the lens count restarts every
     review round, and an earlier round's rejected copy is never overwritten (Codex r3 M6)."""
@@ -1712,8 +1720,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                     if Path(t["answer"]).name in rej:
                         # lens answer names repeat every round: MAX_REJECTS counts per round, not per film
                         rk = _lens_reject_key(st, Path(t["answer"]).name)
-                        n = st["rejects"].get(rk, 0) + 1
-                        st["rejects"][rk] = n
+                        n = _bump_reject(st, rk)
                         if n > MAX_REJECTS:
                             _save_state(project_dir, st)
                             return fail(EXIT_REJECTED, f"lens answer {Path(t['answer']).name} rejected {n} times: "

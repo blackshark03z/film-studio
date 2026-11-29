@@ -5,14 +5,19 @@ Branch `claude/wp-p-preprod-100c24`. Not merged, not pushed.
 
 ## Verdict (round 3 = last P round, arm b3/b3r, runtime -45 = 78f8bfa1)
 
-**Done-criteria NOT met. Verdict BLOCKED after `--max-rounds 1`. S1 open 7 (code 4 / lens 3); r00 had 17.
-Round 2 (b2) ended with 3, round 1 (b) with 12.**
+**Done-criteria NOT met. Verdict BLOCKED after `--max-rounds 1`. S1 open 7 (code 4 / lens 3): a regression from
+round 2 (b2 ended with 3; round 1 arm b with 12).** The cause: the accepted director patch created 4 new
+PRESENCE_CUT_HIDDEN, and no gate checks for new ones (open defect 1).
 
-Speed is better than b2 and still far from the 2.0 target:
+The only unmodified run of the round-3 protocol is b3, and it ended BLOCKED at the director reject cap (operator error,
+see below). The b3r result comes from a hand-edited copy of b3.
+
+Speed is better than b2 and still far from the 2.0 target. The clean path is an **estimate** stitched from b3 and b3r,
+not one measured run:
 
 | Wall | min | min per film min (4.2 film min) |
 |---|---|---|
-| Preprod only, clean path (operator overhead out) | 23.6 | **5.6** |
+| Preprod only, clean path, estimated (operator overhead out) | 23.6 | **5.6** |
 | Same, including the bible/chunk agents (406 s) | 30.3 | 7.2 |
 | Preprod only, raw (operator overhead in) | 29.7 | 7.1 |
 | Raw, including bible/chunk | 36.5 | 8.7 |
@@ -26,8 +31,11 @@ The director is the wall. It takes 1180 s of the 1413 s clean path (84 %).
 | retry 2 | 138 s | 144 s | 6 | accepted |
 
 - b2's director took 1440 s and 99 tool calls (dry runs). The no-pipeline rule worked: 3-7 tool calls per answer, all
-  of them Read/Write. The subagent prompt allows only Read on the task and Write on the answer path, and forbids
-  shell, `preprod finish/review` and dry runs.
+  of them Read/Write.
+- **The limit was enforced by the prompt only, not by tools.** The answer agents were general-purpose subagents. Their
+  prompt says to use only Read on the task and Write on the answer path, and forbids shell, `preprod finish/review`
+  and dry runs. The tool-limited agent definition `.claude/agents/preprod-answerer.md` (Read/Write only) exists but was
+  not used: this session's agent-type list did not include it. The next run should spawn `preprod-answerer`.
 - The 908 s is now pure output. The answer is about 110 ops / 30 KB. The answer file was written at 684 s, and the agent
   spent about 224 s more before it returned (final message).
 - Lens answers: r00 6 in parallel, 58-72 s; r01 6 in parallel, 31-39 s; retries 11-37 s, 3-4 tool calls each.
@@ -41,14 +49,20 @@ Operator overhead is excluded from the clean path and included in raw:
   full rejection list. Two of those fixes I applied by hand (mode drive -> vehicle, prop size). This burned the 3-reject
   cap: b3 BLOCKED, director rejected 3 times.
 - I copied b3 to b3r, reset the director reject count to 1, and removed the two operator-caused answer rows.
+- Director attempt 1 answered b3's task. The retries answered b3r's task, whose findings differ: the r00 rerun added
+  the B010 must_show finding.
+- The accepted director answer still carries my two hand edits: ops[69] location_graph mode `vehicle`, and ops[88]
+  prop size "(30 cm)". So the accepted patch is not 100 % agent-written.
 - The copy changed the MF2 fingerprint (it hashes paths), so finish and review r00 ran again in b3r (+6 lens answers).
 - The usage-limit stop (15:28-19:02) is also excluded.
 
 What closed:
 - **B032 PRESENCE_CUT_HIDDEN closed.** All 5 r00 PRESENCE_CUT_HIDDEN closed (B007, B009, B015, B032, B059).
-- **must_show -> director path works.** r00 lens S1 generability HANDS_ON_SMALL_PROP B010 (must_show, no lens patch)
-  went into the director task. The must_show gate rejected the retry that left B010 unchanged; the next retry
-  rewrote B010 and the finding cleared.
+- **must_show -> director path works mechanically.** r00 lens S1 generability HANDS_ON_SMALL_PROP B010 (must_show, no
+  lens patch) went into the director task. The must_show gate rejected the retry that left B010 unchanged. The next
+  retry rewrote B010 and that finding cleared. **B010 is still not closed:** a story_flow S1 opened on the same beat
+  after the rewrite.
+- B046 was not a must_show lens S1 in this run's r00, so that half of the brief's item 2 was not exercised.
 - r00 -> r01: 48 of 53 keys cleared, 5 repeat, 12 new.
 
 What is open (S1, 7):
@@ -203,10 +217,11 @@ Non-bool s3 rules were not carried into arm b: max_cast_in_frame 3, music none, 
 7. **Copying a project breaks the MF2 fingerprint** (it hashes paths). finish and review r00 run again after a copy.
 8. **`plan_waves` probe:** with `--wave-size 6` the code still runs CH01 alone first in one place (probe); the lens
    wave itself ran both chapters together.
-9. **Codex r3 not fixed:** M9 (the director re-task cuts the error list at 40; one lens schema error hides its patch
-   rejections) and M6 counter inflation on resume (the cap count is saved before the rename).
+9. **Codex r3 M9 not fixed:** the director re-task cuts the error list at 40, and one lens schema error hides that
+   answer's patch rejections. Out of the round cap, because it is a re-task design change: the feedback format and the
+   gate order. In b3/b3r no answer had more than 8 errors. The M6 resume counter is fixed in the docs-fix commit.
 10. **Residual M5:** a no-op lens patch key still goes into `applied`, so the next review protects it.
-11. **Fixes not in a runtime:** dad49022, f21cbebd. The next arm needs runtime -46.
+11. **Fixes not in a runtime:** dad49022, f21cbebd and the M6 counter fix. The next arm needs runtime -46.
 12. **Lens patch write path skips finish** (from round 1, unchanged).
 13. Leftover on disk: `D:/film-work/_rt/_retired` (2 small manifest files).
 
@@ -217,9 +232,9 @@ the per-chapter serial lens waves (`--wave-size 6`), and runtime -45.
 
 ```
 python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_wp_p_preprod_converge.py      (repo root)
-47 passed in 7.75s      (on f21cbebd)
+48 passed in 6.97s      (after the M6 counter fix)
 python -m pytest -q src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2" -p no:cacheprovider
-761 passed, 3347 deselected, 1 warning in 81.20s (0:01:21)        (on f21cbebd)
+762 passed, 3347 deselected, 1 warning in 82.08s (0:01:22)        (after the M6 counter fix)
 arm b3r: source wp_p_rt45.env && $RTPY -m muse_studio.cli preprod auto D:/film-work/wp_p_arms/b3r   --audio-mode native_drama --cinematic-cutaways --wave-size 6 --max-rounds 1        -> BLOCKED, S1 7
 ```
 
@@ -238,8 +253,8 @@ arm b3r: source wp_p_rt45.env && $RTPY -m muse_studio.cli preprod auto D:/film-w
     - M6 a rejected copy overwrote an earlier one.
     - M7 a stale `accepted` verdict in `auto_state.answers`.
     - M8 a failed `set` left half-applied fields.
-  - Not fixed: M9 (re-task error list cut at 40 / lens schema error hides patch rejections) and the M6 resume counter
-    (open defect 9). No further Codex round (one-round rule).
+    - M6 resume counter: over the cap, the count stops at `MAX_REJECTS + 1` (`_bump_reject`).
+  - Not fixed: M9, a re-task design change (open defect 9). No further Codex round (one-round rule).
 
 ## Next step
 
