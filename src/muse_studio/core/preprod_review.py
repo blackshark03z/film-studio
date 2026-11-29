@@ -1675,6 +1675,9 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         # plus every beat that still carries a lens patch of an earlier review (harvested, but no finish ran since)
         patched = _model_patched(project_dir, bible, lens_changed | {
             r["beat_id"] for r in lens_rows if r.get("status") == "fixed" and r.get("patch")
+            # a patch this review found already equal to the beat wrote nothing: it protects nothing (Codex r3 M5);
+            # one an earlier review applied is still the model's text (Codex r2 H1)
+            and not (r.get("no_change") and "earlier review" not in str(r.get("note") or ""))
             and set(r["patch"]) & set(P.RESTAGE_FIELDS)
             and r.get("beat_id") in by_id and _patch_in_beat(r, by_id[r["beat_id"]])})
         for _ in range(0 if lead_edited else 2):   # a restage would rewrite beats the lead edited

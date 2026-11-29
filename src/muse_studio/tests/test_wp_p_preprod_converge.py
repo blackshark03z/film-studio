@@ -606,3 +606,111 @@ def test_director_task_routes_lens_owned_findings_and_forbids_dry_runs(tmp_path,
     assert any("do not run, copy or dry-run the pipeline" in x for x in lines)
     agent = Path(__file__).resolve().parents[3] / ".claude" / "agents" / f"{pd.ANSWER_AGENT}.md"
     assert "tools: Read, Write" in agent.read_text(encoding="utf-8")
+
+
+# ------------------------------------------------------------------ round 3: Codex astra review fixes
+def test_presence_and_must_show_gates_follow_split_and_merge_beats():
+    """Codex r3 H1: a split or merge renamed the beat and both gates skipped it (the S1 came back next review)."""
+    split = [{"beat_id": "B2__mf_split1", "mf_split_from": "B2", "framing": "Close-up", "characters_present": ["CHAR_A"]},
+             {"beat_id": "B2__mf_split2", "mf_split_from": "B2", "framing": "Wide Shot", "characters_present": ["CHAR_A"]}]
+    before = [{"beat_id": "B2", "framing": "Close-up", "characters_present": ["CHAR_A"]}]
+    errs = pd.presence_gate(split, [_HIDDEN], before)
+    assert len(errs) == 1 and errs[0].startswith("B2__mf_split1: PRESENCE_CUT_HIDDEN stays open")
+    bible, before, f = _ms_case()
+    merged = [{"beat_id": "B1__mf_merge", "mf_merged_from": ["B1", "B2"], "framing": "Close-up",
+               "action_summary": before[0]["action_summary"]}]
+    errs = pd.must_show_gate(before, merged, bible, [f])
+    assert len(errs) == 1 and errs[0].startswith("B1__mf_merge:")
+    rewritten = [{**merged[0], "action_summary": "Andre sits still, the scarred hand already tight on the mug."}]
+    assert pd.must_show_gate(before, rewritten, bible, [f]) == []
+
+
+def _fake_checks(monkeypatch, rule):
+    monkeypatch.setattr(pd.R, "code_checks", lambda beats, bible, _x: [
+        {"severity": "HARD", "class": c, "beat_id": b, "finding": t} for c, b, t in rule(beats)])
+
+
+def test_hard_gate_sees_a_neighbour_and_a_film_wide_hard(monkeypatch):
+    """Codex r3 H2: LOCATION_JUMP lands on the beat after the edited one and MUST_SHOW_UNSHOWN has no beat."""
+    def rule(beats):
+        out = [("LOCATION_JUMP", "B2", "jump") for b in beats if b["beat_id"] == "B1" and b.get("location") == "LOC_X"]
+        if not any("mug" in str(b.get("action_summary")) for b in beats):
+            out.append(("MUST_SHOW_UNSHOWN", None, "must_show 'mug' 0% covered"))
+        return out
+    _fake_checks(monkeypatch, rule)
+    before = [{"beat_id": "B1", "action_summary": "hand on the mug"}, {"beat_id": "B2"}]
+    after = [{"beat_id": "B1", "location": "LOC_X", "action_summary": "hand"}, {"beat_id": "B2"}]
+    errs = pd.hard_gate({}, before, {}, after)
+    assert any(e.startswith("B2: this patch adds HARD LOCATION_JUMP") for e in errs)
+    assert any("film-wide HARD MUST_SHOW_UNSHOWN" in e for e in errs)
+    # a film-wide HARD the film already had (numbers differ) is not this patch's
+    assert pd.hard_gate({}, after, {}, [dict(after[0], framing="Wide"), after[1]]) == []
+
+
+def test_hard_gate_one_merge_does_not_mask_another(monkeypatch):
+    """Codex r3 H3: `gone` was the union over every removed beat, so B1's HARD excused a new one on B3's merge."""
+    _fake_checks(monkeypatch, lambda beats: [("UNLISTED", b["beat_id"], "x") for b in beats if b.get("bad")])
+    before = [{"beat_id": "B1", "bad": 1}, {"beat_id": "B2"}, {"beat_id": "B3"}, {"beat_id": "B4"}]
+    after = [{"beat_id": "B1__mf_merge", "mf_merged_from": ["B1", "B2"], "bad": 1},
+             {"beat_id": "B3__mf_merge", "mf_merged_from": ["B3", "B4"], "bad": 1}]
+    errs = pd.hard_gate({}, before, {}, after)
+    assert [e.split(":")[0] for e in errs] == ["B3__mf_merge"]
+
+
+def test_carrier_gate_keeps_a_caption_only_fact():
+    """Codex r3 H4: a caption put a condensed source fact on screen that no narration holds; dropping it passed."""
+    before = [{"beat_id": "B001", "narration": "", "characters_present": [], "scene_card_overlay": FULL_CAP}]
+    after = [{"beat_id": "B001", "narration": "", "characters_present": []}]
+    errs = pd.carrier_gate(before, after, {"characters": []})
+    assert len(errs) == 1 and "its caption carried before" in errs[0] and "'$24,800'" in errs[0]
+    moved = [dict(after[0]), {"beat_id": "B002", "narration": "", "characters_present": [],
+                              "scene_card_overlay": FULL_CAP}]
+    assert pd.carrier_gate(before, moved, {"characters": []}) == []
+
+
+def test_failed_set_leaves_no_half_applied_fields(tmp_path):
+    """Codex r3 M8: a set whose second field failed kept the first, and the gates judged a beat the answer never
+    produced (must_show_gate passed on a rewritten action_summary from a rejected op)."""
+    P, segs, _ = _finished(tmp_path)
+    beats, bible, b = _plain_beat(P)
+    part: dict = {}
+    _, _, _, errs = pd.apply_ops(bible, beats, [{"op": "set", "beat_id": b["beat_id"], "fields": {
+        "action_summary": "Something new happens.", "framing": "Bogus Shot"}}], segs, partial=part)
+    assert any("Bogus Shot" in e for e in errs)
+    got = next(x for x in part["beats"] if x["beat_id"] == b["beat_id"])
+    assert got["action_summary"] == b["action_summary"]
+
+
+def test_log_answer_updates_the_verdict_of_a_rejudged_answer(tmp_path):
+    """Codex r3 M7: a kept lens answer judged again after a sibling's patch kept its stale 'accepted'."""
+    task, ans = tmp_path / "review_continuity_CH01.md", tmp_path / "review_continuity_CH01.json"
+    task.write_text("t", encoding="utf-8")
+    ans.write_text("{}", encoding="utf-8")
+    times = pd._mtimes(task, ans)
+    st = {"round": 0}
+    pd._log_answer(st, "lens", task, ans, [], times)
+    pd._log_answer(st, "lens", task, ans, ["patch rejected"], times)
+    assert [(r["attempt"], r["verdict"], r["errors"]) for r in st["answers"]] == [(1, "rejected", 1)]
+
+
+def test_a_noop_lens_patch_of_this_review_protects_nothing(tmp_path, monkeypatch):
+    """Codex r3 M5: a lens patch equal to the beat wrote nothing, yet it locked the beat against the RED restage."""
+    from muse_studio.core import preprod_review as rv
+    from muse_studio.tests import test_review_s1_v1 as s1
+    P = s1._project(tmp_path)
+    s1._rules(P, **{pd.FLAG: True})
+    beats = s1._load(P, "beats.json")
+    a, b = beats[0]["beat_id"], beats[1]["beat_id"]
+    s1._answer(P, s1._row(P, patch={"action_summary": beats[0]["action_summary"]}, beat=0),
+               s1._row(P, patch={"action_summary": "Andre sits in noon light."}, beat=1, text="noon follows night"))
+    rate, seen = rv.P.rate_manifest, []
+
+    def red(manifest, bible):
+        ratings = rate(manifest, bible)
+        next(iter(ratings.values()))["level"] = "RED"
+        return ratings
+
+    monkeypatch.setattr(rv.P, "rate_manifest", red)
+    monkeypatch.setattr(rv.P, "restage_red", lambda beats, *_a, **kw: seen.append(set(kw.get("patched") or ())) or [])
+    rv.review_gate(P)
+    assert seen and b in seen[0] and a not in seen[0]

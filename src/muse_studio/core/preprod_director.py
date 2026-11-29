@@ -344,29 +344,57 @@ def red_gate(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, A
     return errs
 
 
+def _origins(b: Mapping[str, Any], old_ids: set) -> set:
+    """Beat ids of `before` a beat of `after` came from: itself when it already existed, the merged / split beats for
+    a ``__mf_`` beat (a chained op resolves through the id prefix), none for a bridge."""
+    bid = str(b.get("beat_id"))
+    if bid in old_ids:
+        return {bid}
+    src = b.get("mf_merged_from") or ([b["mf_split_from"]] if b.get("mf_split_from") else [])
+    out = {str(x) if str(x) in old_ids else str(x).split("__mf_")[0] for x in src}
+    return {x for x in out if x in old_ids}
+
+
+def _children(after: Sequence[Mapping[str, Any]], bid: str, old_ids: set) -> List[Mapping[str, Any]]:
+    """The beats of `after` holding beat `bid` of `before`: the beat itself, or what a merge / split made of it."""
+    return [b for b in after if bid in _origins(b, old_ids)]
+
+
+def _film_key(f: Mapping[str, Any]) -> Tuple[str, str]:
+    """A film-level finding (no beat) is compared by class and text with its numbers (overlap %, counts) blanked."""
+    return str(f["class"]), re.sub(r"\d+(?:\.\d+)?%?", "#", str(f.get("finding") or ""))
+
+
 def hard_gate(bible0: Mapping[str, Any], before: Sequence[Mapping[str, Any]], bible1: Mapping[str, Any],
               after: Sequence[Mapping[str, Any]]) -> List[str]:
-    """The lens-patch rule (D31) for director patches: a beat the patch changed or created gets no HARD code finding
-    of a class it did not have. A new beat (merge / split / bridge) is judged against the beats it replaced."""
-    old_ids = {b.get("beat_id") for b in before}
-    new_ids = {b.get("beat_id") for b in after}
-    old = {b.get("beat_id"): b for b in before}
-    changed = {b.get("beat_id") for b in after if b.get("beat_id") not in old
-               or {k: v for k, v in old[b.get("beat_id")].items() if k != "_before_present"} != dict(b)}
-    if not changed:
-        return []
-    h0: Dict[Any, set] = {}
+    """The lens-patch rule (D31) for director patches: the answer adds no HARD code finding of a class the beat did not
+    have - on a beat it changed, on a neighbour (LOCATION_JUMP lands on the next beat) or film-wide (MUST_SHOW_UNSHOWN
+    has no beat). A merged / split beat is judged against the beats it came from only, a bridge against none."""
+    old_ids = {str(b.get("beat_id")) for b in before}
+    h0: Dict[str, set] = {}
+    film0: set = set()
     for f in R.code_checks(copy.deepcopy(list(before)), copy.deepcopy(dict(bible0)), None):
         if f["severity"] == "HARD":
-            h0.setdefault(f.get("beat_id"), set()).add(f["class"])
-    gone = set().union(*(h0.get(i, set()) for i in old_ids - new_ids)) if old_ids - new_ids else set()
+            if f.get("beat_id") is None:
+                film0.add(_film_key(f))
+            else:
+                h0.setdefault(str(f["beat_id"]), set()).add(f["class"])
+    by_id = {str(b.get("beat_id")): b for b in after}
     errs: List[str] = []
     seen: set = set()
     for f in R.code_checks(copy.deepcopy(list(after)), copy.deepcopy(dict(bible1)), None):
-        bid = f.get("beat_id")
-        if f["severity"] != "HARD" or bid not in changed or (bid, f["class"]) in seen:
+        if f["severity"] != "HARD":
             continue
-        known = h0.get(bid, set()) if bid in old_ids else gone
+        if f.get("beat_id") is None:
+            if _film_key(f) not in film0 and _film_key(f) not in seen:
+                seen.add(_film_key(f))
+                errs.append(f"this patch adds film-wide HARD {f['class']} ({str(f.get('finding') or '')[:160]}); "
+                            "keep a picture field that shows it")
+            continue
+        bid = str(f["beat_id"])
+        if (bid, f["class"]) in seen:
+            continue
+        known = set().union(set(), *(h0.get(i, set()) for i in _origins(by_id.get(bid, {"beat_id": bid}), old_ids)))
         if f["class"] not in known:
             seen.add((bid, f["class"]))
             errs.append(f"{bid}: this patch adds HARD {f['class']} ({str(f.get('finding') or '')[:160]}); change the "
@@ -405,6 +433,18 @@ def carrier_gate(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[st
             errs.append(f"{bid}: this patch drops a story fact a caption or line carried before: "
                         + ", ".join(f"{f['kind']} '{f['text']}'" for f in lost)
                         + "; keep it readable on screen (scene_card_overlay)")
+    # a caption may carry a HIGH fact no narration holds (a condensed source line put back on screen): it stays too
+    told = {e.split(":")[0] for e in errs}
+    for b in before:
+        cap = str(b.get("scene_card_overlay") or "")
+        if not cap or str(b.get("beat_id")) in told:
+            continue
+        lost = [f for f in _sfa.extract_facts(cap) if f["kind"] in _sfa.HIGH_KINDS
+                and not any(_sfa._carries(f, t) for t in t1)]
+        if lost:
+            errs.append(f"{b.get('beat_id')}: this patch drops a story fact its caption carried before: "
+                        + ", ".join(f"{f['kind']} '{f['text']}'" for f in lost)
+                        + "; keep it readable on screen (scene_card_overlay)")
     for bid in missing_beats:
         # a beat merged or split away keeps its facts: judge the narration it had before the patch
         facts = f1[bid] if bid in f1 else f0.get(bid, [])
@@ -424,26 +464,29 @@ def answer_gates(bible0: Mapping[str, Any], before: Sequence[Mapping[str, Any]],
     missing = [str(f.get("beat_id")) for f in findings
                if f.get("class") == "MISSING_CARRIER" and f.get("s") == "S1" and f.get("beat_id")]
     return (red_gate(before, after, bible1, red_open) + hard_gate(bible0, before, bible1, after)
-            + carrier_gate(before, after, bible1, missing) + presence_gate(after, findings)
+            + carrier_gate(before, after, bible1, missing) + presence_gate(after, findings, before)
             + must_show_gate(before, after, bible0, findings))
 
 
 _PARTNER = re.compile(r"^\s*([A-Z0-9_]+(?:\s*,\s*[A-Z0-9_]+)*) is off-frame here")
 
 
-def presence_gate(after: Sequence[Mapping[str, Any]], findings: Sequence[Mapping[str, Any]]) -> List[str]:
+def presence_gate(after: Sequence[Mapping[str, Any]], findings: Sequence[Mapping[str, Any]],
+                  before: Optional[Sequence[Mapping[str, Any]]] = None) -> List[str]:
     """WP P round 3 (B032): an open PRESENCE_CUT_HIDDEN beat the answer leaves a medium / tight single without the
     partner the finding names. Code checks presence on the compiled shots only (finish), so a framing-only answer
     ("Medium Shot") passed every gate and the finding came back in the next review: judge it on the beat now."""
-    beats = {str(b.get("beat_id")): b for b in after}
+    old_ids = {str(b.get("beat_id")) for b in (after if before is None else before)}
     errs: List[str] = []
     for f in findings:
-        b = beats.get(str(f.get("beat_id")))
         m = _PARTNER.match(str(f.get("finding") or ""))
-        if f.get("class") != "PRESENCE_CUT_HIDDEN" or f.get("s") != "S1" or b is None or not m:
+        if f.get("class") != "PRESENCE_CUT_HIDDEN" or f.get("s") != "S1" or not m:
             continue
-        missing = [c.strip() for c in m.group(1).split(",") if c.strip() not in (b.get("characters_present") or [])]
-        if missing and _blocking.tier(b.get("framing")) in ("medium", "tight"):
+        for b in _children(after, str(f.get("beat_id")), old_ids):   # a merge / split keeps the single: judge each
+            missing = [c.strip() for c in m.group(1).split(",")
+                       if c.strip() not in (b.get("characters_present") or [])]
+            if not missing or _blocking.tier(b.get("framing")) not in ("medium", "tight"):
+                continue
             errs.append(f"{b.get('beat_id')}: PRESENCE_CUT_HIDDEN stays open: {', '.join(missing)} stands in frame with "
                         f"this subject within 2 cuts but is not in characters_present, and framing "
                         f"'{b.get('framing')}' is still a single. Restage it as a two-shot (add {missing[0]} to "
@@ -470,12 +513,16 @@ def must_show_gate(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[
     round. An answer that leaves the beat's action_summary as it was is rejected (b2 changed only the camera of B010
     and the lens raised the same hand motion again)."""
     old = {str(b.get("beat_id")): b for b in before}
-    new = {str(b.get("beat_id")): b for b in after}
     errs: List[str] = []
     for f in _lens_owned(findings, before, bible):
         bid = str(f.get("beat_id"))
-        if bid in new and new[bid].get("action_summary") == old[bid].get("action_summary"):
-            errs.append(f"{bid}: the lens left `{f['key']}` to you (must_show beat, no lens patch) and its "
+        if bid not in old:
+            continue
+        # a merge / split carries the old action under a new id: every beat holding it must have it rewritten
+        for b in _children(after, bid, set(old)):
+            if b.get("action_summary") != old[bid].get("action_summary"):
+                continue
+            errs.append(f"{b.get('beat_id')}: the lens left `{f['key']}` to you (must_show beat, no lens patch) and its "
                         "action_summary is unchanged: rewrite it so the must_show item still reads but the model can "
                         "render it - the end state held still in opening_state, one slow large motion, the hands "
                         "not the subject (set op)")
@@ -963,6 +1010,7 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
             errs.append(f"{tag}: op must be one of {OPS if open_keys is None else allowed}")
             continue
         kind = op["op"]
+        snap = copy.deepcopy((nb, nbeats))   # a failed op leaves nothing behind (a half-applied set hid errors)
         try:
             if kind == "set":
                 b = nbeats[_index(nbeats, op.get("beat_id"))]
@@ -1016,6 +1064,7 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
                 rec["applied"] -= 1
             rec["applied"] += 1
         except PatchError as exc:
+            nb, nbeats = snap
             errs.append(f"{tag} ({kind}): {exc}")
     for b in nbeats:
         b.pop("_before_present", None)
@@ -1355,9 +1404,12 @@ def _log_answer(st: Dict[str, Any], kind: str, task: Path, ans: Path, errs: Sequ
     rows = st.setdefault("answers", [])
     rnd = st.get("round", 0) + (1 if kind == "director" else 0)
     mt = round(t1, 3) if t1 is not None else None
-    if mt is not None and any(r.get("answer") == Path(ans).name and r.get("round") == rnd and r.get("mtime") == mt
-                              for r in rows):
-        return   # the same answer file judged again (a lens answer kept while its siblings were re-asked)
+    same = [r for r in rows if mt is not None and r.get("answer") == Path(ans).name and r.get("round") == rnd
+            and r.get("mtime") == mt]
+    if same:   # the same answer file judged again (a lens answer kept while its siblings were re-asked)
+        # a kept answer can turn rejected when a sibling's patch changed the beats it is judged on: log the new verdict
+        same[-1].update({"verdict": "rejected" if errs else "accepted", "errors": len(errs)})
+        return
     attempt = 1 + sum(1 for r in rows if r.get("answer") == Path(ans).name and r.get("round") == rnd)
     rows.append({"kind": kind, "round": rnd, "answer": Path(ans).name, "attempt": attempt,
                  "verdict": "rejected" if errs else "accepted", "errors": len(errs),
@@ -1658,7 +1710,10 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                             _save_state(project_dir, st)
                             return fail(EXIT_REJECTED, f"lens answer {Path(t['answer']).name} rejected {n} times: "
                                                        f"{rej[Path(t['answer']).name][:2]}")
-                        Path(t["answer"]).replace(Path(t["answer"]).with_suffix(f".rejected{n}.json"))
+                        k = n   # the per-round count restarts at 1: never overwrite an earlier round's rejected copy
+                        while Path(t["answer"]).with_suffix(f".rejected{k}.json").exists():
+                            k += 1
+                        Path(t["answer"]).replace(Path(t["answer"]).with_suffix(f".rejected{k}.json"))
                         # the gate already wrote its patch rejections under its own mark: add only the other errors
                         text = Path(t["task"]).read_text(encoding="utf-8")
                         extra = [e for e in rej[Path(t["answer"]).name] if f"- {e}" not in text]
