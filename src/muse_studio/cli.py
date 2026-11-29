@@ -1376,41 +1376,44 @@ def cmd_qc_audit(args) -> int:
 
 
 QC_KEY_CONTENT_ENV = "STUDIO_QC_KEY_CONTENT_V1"   # speed lane, default OFF: see _qc_key_shot
-_QC_FILE_SHA: Dict[Tuple[str, int, int], str] = {}
 
 
 def _qc_file_sha(p: Path) -> Optional[str]:
+    # No memo: a same-size, same-mtime in-place rewrite must still change the key (Codex 2026-11-29 Medium).
+    h = hashlib.sha256()
     try:
-        st = p.stat()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
     except OSError:
         return None
-    k = (str(p), st.st_size, st.st_mtime_ns)
-    if k not in _QC_FILE_SHA:
-        h = hashlib.sha256()
-        try:
-            with p.open("rb") as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    h.update(chunk)
-        except OSError:
-            return None
-        _QC_FILE_SHA[k] = h.hexdigest()
-    return _QC_FILE_SHA[k]
+    return h.hexdigest()
 
 
-def _qc_key_shot(shot: Any) -> Any:
+# Only these subtrees hold reference-file paths the gates read as files (first frame, extra refs, chain ref, face-gate
+# anchors / keyframe). A path-looking string anywhere else (prompt, notes) is text a gate may read words from, so it
+# keeps its full string in the key.
+_QC_REF_KEYS = frozenset({"first_frame_path", "extra_refs", "ref", "anchors", "profile_anchors", "keyframe"})
+
+
+def _qc_key_shot(shot: Any, _ref: bool = False) -> Any:
     """qc_key_content_v1 (``STUDIO_QC_KEY_CONTENT_V1=1``): the shot record as the QC key sees it, with every absolute
-    path to an existing file replaced by ``{"file": basename, "sha256": content}``. The engine only reads those files
-    and prints their basename (KEYFRAME_DEFECT), never the directory, so a manifest rewrite that moves a first frame /
-    ref to a byte-identical file keeps the cached verdict instead of re-evaluating (s3: 265 re-evals, 15.0 wall min per
-    film min). Missing files and relative paths stay as strings, so their key behaviour is unchanged. Flag OFF: the
-    record is returned as is."""
+    path to an existing file under a reference field (``_QC_REF_KEYS``) replaced by ``{"file": basename, "sha256":
+    content}``. The engine only reads those files and prints their basename (KEYFRAME_DEFECT), never the directory, so
+    a manifest rewrite that moves a first frame / ref to a byte-identical file keeps the cached verdict instead of
+    re-evaluating (s3: 265 re-evals, 15.0 wall min per film min). Missing or unreadable files, relative paths and
+    strings outside reference fields stay as strings, so their key behaviour is unchanged. Flag OFF: not called."""
     if isinstance(shot, dict):
-        return {k: _qc_key_shot(v) for k, v in shot.items()}
+        return {k: _qc_key_shot(v, _ref or k in _QC_REF_KEYS) for k, v in shot.items()}
     if isinstance(shot, (list, tuple)):
-        return [_qc_key_shot(v) for v in shot]
-    if isinstance(shot, str) and len(shot) < 1024 and ("/" in shot or "\\" in shot):
+        return [_qc_key_shot(v, _ref) for v in shot]
+    if _ref and isinstance(shot, str) and len(shot) < 1024 and ("/" in shot or "\\" in shot):
         p = Path(shot)
-        if p.is_absolute() and p.is_file():
+        try:
+            is_file = p.is_absolute() and p.is_file()
+        except OSError:   # e.g. PermissionError from stat() on a denied directory: keep the string
+            is_file = False
+        if is_file:
             digest = _qc_file_sha(p)
             if digest:
                 return {"file": p.name, "sha256": digest}

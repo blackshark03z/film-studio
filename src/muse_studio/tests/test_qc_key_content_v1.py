@@ -93,15 +93,15 @@ def test_flag_on_missing_file_keeps_the_path_string(tmp_path, monkeypatch):
     monkeypatch.setenv(FLAG, "1")
     ff, ref = _files(tmp_path / "a")
     gone_a, gone_b = tmp_path / "x" / "KF_S1.png", tmp_path / "y" / "KF_S1.png"
-    assert CLI._qc_key_shot(str(gone_a)) == str(gone_a)
+    assert CLI._qc_key_shot(str(gone_a), True) == str(gone_a)
     assert _key(_shot(gone_a, ref)) != _key(_shot(gone_b, ref))  # missing: directory still matters
 
 
 def test_flag_on_relative_and_non_path_strings_unchanged(tmp_path, monkeypatch):
     monkeypatch.setenv(FLAG, "1")
     for s in ("assets/KF_S1.png", "A left / B right", "plain"):
-        assert CLI._qc_key_shot(s) == s
-    assert CLI._qc_key_shot(str(tmp_path)) == str(tmp_path)  # a directory is not a file
+        assert CLI._qc_key_shot(s, True) == s
+    assert CLI._qc_key_shot(str(tmp_path), True) == str(tmp_path)  # a directory is not a file
 
 
 def test_flag_on_does_not_mutate_the_shot(tmp_path, monkeypatch):
@@ -110,6 +110,62 @@ def test_flag_on_does_not_mutate_the_shot(tmp_path, monkeypatch):
     before = repr(shot)
     _key(shot)
     assert repr(shot) == before
+
+
+def test_flag_on_path_outside_ref_fields_keeps_the_string(tmp_path, monkeypatch):
+    """Codex r1 M1: a prompt/note that is an absolute path is text a gate reads words from (``hand``), not a ref."""
+    monkeypatch.setenv(FLAG, "1")
+    ff, ref = _files(tmp_path / "a")
+    for d in ("plain", "hand"):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / "note.txt").write_bytes(b"same")
+    a = _shot(ff, ref, prompt=str(tmp_path / "plain" / "note.txt"))
+    b = _shot(ff, ref, prompt=str(tmp_path / "hand" / "note.txt"))
+    assert _key(a) != _key(b)
+    assert CLI._qc_key_shot(a)["prompt"] == a["prompt"]
+
+
+def test_flag_on_ref_subtrees_are_content_keyed(tmp_path, monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    ff, ref = _files(tmp_path / "a")
+    ff2, ref2 = _files(tmp_path / "b")
+    def rec(f, r):
+        return {"shot_id": "S1", "chain": {"applied": {"ref": str(r)}},
+                "face_gate": {"anchors": {"CHAR_A": [[str(r), "x"]]}, "keyframe": [str(f), "y"], "lead": "CHAR_A"}}
+    assert _key(rec(ff, ref)) == _key(rec(ff2, ref2))
+    assert CLI._qc_key_shot(rec(ff, ref))["face_gate"]["keyframe"][0] == {"file": ff.name, "sha256": CLI._qc_file_sha(ff)}
+
+
+def test_flag_on_same_size_same_mtime_rewrite_misses(tmp_path, monkeypatch):
+    """Codex r1 M2: no (path, size, mtime) memo; new bytes with the old size and mtime change the key."""
+    import os
+    monkeypatch.setenv(FLAG, "1")
+    ff, ref = _files(tmp_path / "a", ref_data=b"AAAA")
+    shot = _shot(ff, ref)
+    k1 = _key(shot)
+    st = ref.stat()
+    ref.write_bytes(b"BBBB")
+    os.utime(ref, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert ref.stat().st_mtime_ns == st.st_mtime_ns and ref.stat().st_size == st.st_size
+    assert _key(shot) != k1
+
+
+def test_flag_on_stat_permission_error_keeps_the_string(tmp_path, monkeypatch):
+    """Codex r1 M3: PermissionError from is_file() must not abort the audit."""
+    monkeypatch.setenv(FLAG, "1")
+    ff, ref = _files(tmp_path / "a")
+    real_is_file = Path.is_file
+
+    def denied(self):
+        if self.name == ref.name:
+            raise PermissionError(13, "denied")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", denied)
+    out = CLI._qc_key_shot(_shot(ff, ref))
+    assert out["extra_refs"] == [str(ref)]
+    assert out["first_frame_path"]["file"] == ff.name
+    _key(_shot(ff, ref))
 
 
 if __name__ == "__main__":
