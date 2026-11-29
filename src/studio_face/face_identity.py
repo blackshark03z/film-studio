@@ -408,6 +408,26 @@ def real_frames(clip: Path, step_s: float = STEP_S) -> list[tuple[float, Any]]:
         total = cap.get(cv2.CAP_PROP_FRAME_COUNT)
         dur = total / fps
         out, k = [], 0
+        from studio_face import seq_frames
+        if seq_frames.enabled():   # seq_decode_v1: one forward decode, same frames as the seek loop below
+            want, k = [], 0
+            while True:
+                t = round(k * step_s + step_s / 2, 3)
+                if t >= dur:
+                    break
+                want.append((t, int(t * fps)))
+                k += 1
+            got = seq_frames.frames_at(cap, [i for _, i in want], fps)
+            if all(i in got for _, i in want):
+                seen: set[int] = set()
+                for t, i in want:
+                    out.append((t, got[i] if i not in seen else got[i].copy()))
+                    seen.add(i)
+                return out
+            # a sample did not decode forward (corrupt packet, short stream): the seek loop decides, as without the flag
+            cap.release()
+            cap = cv2.VideoCapture(str(clip))
+            k = 0
         while True:
             t = round(k * step_s + step_s / 2, 3)
             if t >= dur:

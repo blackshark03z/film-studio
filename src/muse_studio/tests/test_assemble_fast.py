@@ -304,6 +304,28 @@ def test_probe_luma_matches_encoded_mean(tmp_path: Path):
     assert abs(y_probe - y_enc) <= MasterAssembler.EXPOSURE_TOLERANCE_Y / 2
 
 
+def test_probe_luma_single_sink_scaled_timeout_and_timeout_is_none(monkeypatch):
+    """The probe maps only the luma sink (audio -> anullsink, no stdin) with a clip-scaled timeout; a hung probe
+    returns None so the caller falls back to encode + measure (the flag-OFF relift rule)."""
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"], seen["kw"] = cmd, kw
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    cmd = ["ffmpeg", "-y", "-i", "in.mp4", "-filter_complex", "[0:v]null[v];[0:a]anull[aout]",
+           "-map", "[v]", "-map", "[aout]", "out.mp4"]
+    assert MasterAssembler._probe_norm_luma(cmd, 3.5) is None
+    probe, kw = seen["cmd"], seen["kw"]
+    assert probe.count("-map") == 1 and probe[probe.index("-map") + 1] == "[lumav]"
+    assert probe[probe.index("-filter_complex") + 1].endswith(";[aout]anullsink")
+    assert "-nostdin" in probe and kw["stdin"] is subprocess.DEVNULL
+    assert kw["timeout"] == 60.0
+    MasterAssembler._probe_norm_luma(cmd, 10.0)
+    assert seen["kw"]["timeout"] == 150.0
+
+
 @needs_ffmpeg
 def test_parallel_phase_a_gives_the_sequential_audio_and_commands(tmp_path: Path, monkeypatch):
     """Phase A ON (parallel extractions + replayed timbre lock) == OFF: same dialogue / J/L / timbre-matched wavs

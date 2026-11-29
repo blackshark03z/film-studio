@@ -611,12 +611,18 @@ class MasterAssembler:
         window = ""
         if clip_dur > 2 * edge_skip_s + 0.8:
             window = f"trim=start={edge_skip_s:.3f}:duration={clip_dur - 2 * edge_skip_s:.3f},setpts=PTS-STARTPTS,"
-        graph = cmd[fi + 1] + f";{v_label}format=yuv420p,{window}fps=4,signalstats,metadata=mode=print:file=-[lumav]"
+        # Audio goes to an in-graph anullsink: with two output sinks (trimmed [lumav] + full [aout]) ffmpeg can stall
+        # under parallel load (seen on looped-PNG tag/card clips: 2 of 12 hung, each burning the whole timeout).
+        graph = (cmd[fi + 1] + f";{v_label}format=yuv420p,{window}fps=4,signalstats,metadata=mode=print:file=-[lumav]"
+                 + ";[aout]anullsink")
         inputs = [a for a in cmd[1:fi] if a != "-y"]
-        probe = ["ffmpeg", "-v", "error", *inputs, "-filter_complex", graph,
-                 "-map", "[lumav]", "-map", "[aout]", "-f", "null", "-"]
+        probe = ["ffmpeg", "-nostdin", "-v", "error", *inputs, "-filter_complex", graph,
+                 "-map", "[lumav]", "-f", "null", "-"]
+        # A timeout returns None -> the caller encodes, measures and applies the flag-OFF relift rule (same result).
+        timeout_s = max(60.0, 15.0 * float(clip_dur or 0.0))
         try:
-            out = subprocess.run(probe, capture_output=True, text=True, timeout=600).stdout
+            out = subprocess.run(probe, capture_output=True, text=True, timeout=timeout_s,
+                                 stdin=subprocess.DEVNULL).stdout
         except (OSError, subprocess.SubprocessError):
             return None
         vals = [float(v) for v in re.findall(r"signalstats\.YAVG=([\d.]+)", out or "")]
