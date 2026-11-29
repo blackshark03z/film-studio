@@ -5,14 +5,14 @@ Three changes, three measurements, separate commits.
 
 ## Invariant checklist (checked before every commit)
 
-| # | Invariant | D2 | D1 |
-|---|---|---|---|
-| 1 | No Muse sends; all work 0-send | OK (unit tests + injected describer only) | OK (Codex text/image reads only) |
-| 2 | New flags default OFF on main | OK (`chain_first_frame_v1` missing = OFF) | OK (`shot_design_v1` missing = OFF, manifest unchanged) |
-| 3 | No edit to WP P files (preprod_director, preprod*, cli.py, project_manager, scene_row_review, story_fact_audit) | OK | OK |
-| 4 | No edit to WP S files (lane_*, broker, kf_face_check, headless_muse_client, late_result, pool_runner, cli.py) | OK | OK |
-| 5 | Resume / idempotency unchanged | OK (2nd refresh = no write, no describer call; frozen take keeps its sent payload) | OK (openings cached by frame sha256, merge plan cached; recompile = same manifest) |
-| 6 | No film / project / account files committed | OK | OK (s3 work only in `D:/film-work/_wd1_s3`) |
+| # | Invariant | D2 | D1 | D3 |
+|---|---|---|---|---|
+| 1 | No Muse sends; all work 0-send | OK (unit tests + injected describer only) | OK (Codex text/image reads only) | OK (8 Codex image reads) |
+| 2 | New flags default OFF on main | OK (`chain_first_frame_v1` missing = OFF) | OK (`shot_design_v1` missing = OFF, manifest unchanged) | OK (no flag added) |
+| 3 | No edit to WP P files (preprod_director, preprod*, cli.py, project_manager, scene_row_review, story_fact_audit) | OK | OK | OK |
+| 4 | No edit to WP S files (lane_*, broker, kf_face_check, headless_muse_client, late_result, pool_runner, cli.py) | OK | OK | OK |
+| 5 | Resume / idempotency unchanged | OK (2nd refresh = no write, no describer call; frozen take keeps its sent payload) | OK (openings cached by frame sha256, merge plan cached; recompile = same manifest) | OK (no code) |
+| 6 | No film / project / account files committed | OK | OK (s3 work only in `D:/film-work/_wd1_s3`) | OK (doc only) |
 
 ## D2 — chain path = production path
 
@@ -151,4 +151,99 @@ scratch bible and call `ScreenplayCompiler.compile_project_dir` / `plan_merges` 
 
 ## D3 — reviewer calibration
 
-(pending)
+Reviewer = the PRODUCTION take acceptance path: `film_qc_engine` per-shot QC (`qc_audit_report.json` →
+`per_shot_qc`) → `take_verdict.evidence_from_qc` (non-PASS QC = `fail` item → floor allows only FAIL). FLAGGED with a
+kept span passes assemble, so it counts as "passed" for the hard rule. No model QC is wired into the Muse production
+path today (`film_pipeline/agentic/take_judge.py` is advisory and not called by `muse_studio`). The probe's
+`take_review_brief` is a comparison row only.
+
+Pinned versions (unchanged by D3):
+
+| file | last commit | blob |
+|---|---|---|
+| `src/muse_studio/core/take_verdict.py` | ad3c4f36 | 9339abad1db50b0eda16e8a2b0971d7cef974d36 |
+| `src/muse_studio/core/take_review.py` | f0c212e6 | 711eca511d527c4be5913c9bcb6c79209eb71bb8 |
+| `src/muse_studio/core/film_qc_engine.py` | ad3c4f36 | be65e76515bc5c9adf7072fb1f28eb662eb3deaa |
+| `src/studio_face/face_identity.py` (GATE 2026-11-25.4) | f0c212e6 | 3a10beaa2adb70ec5c106c2b8c482e4402807863 |
+| `film_pipeline/agentic/take_judge.py` | 5eef7449 | d233660fc8be0a9eabedc2b9356e279d8fa81005 |
+
+### Labeled set (MA probe, `projects/_muse_ma_probe_review`, project `C:/Temp/muse_ma_probe`)
+
+Owner labels: 1_A/B/C PASS; 2_A/B/C FAIL (door direction ambiguous: in or out, pushing the door?); 3_C PASS; 4_A/B/C
+FAIL (why are both crying?); 5_A/B/C PASS; 6_A/B/C PASS.
+Excluded: 3_A, 3_B (unlabeled); 4_C (defect NOT visible in its sheet, sheet check by a subagent; 2_C, 4_A, 4_B were
+UNSURE and are kept); CH_1..CH_6, CH_3_cu (not in the score). **Scored: 15 takes (10 PASS, 5 FAIL).**
+
+### Before (= after)
+
+| take | Owner | production QC | production reason | probe brief (row only) |
+|---|---|---|---|---|
+| 1_A | PASS | **REJECT** | face `LARGE_FACE_OFF_IDENTITY` (advisory lead Andre, run from 4.75 s, hr 0.1264) | FAIL |
+| 1_B | PASS | PASS | — | PASS |
+| 1_C | PASS | PASS | — | PASS |
+| 2_A | FAIL | REJECT | `INTERNAL_SCENE_CUT` (span corr 0.692) + face large run hr 0.1394 | **PASS** |
+| 2_B | FAIL | REJECT | `INTERNAL_SCENE_CUT` (0.688) | **PASS** |
+| 2_C | FAIL | REJECT | face large run hr 0.1242 from 4.25 s | **PASS** |
+| 3_C | PASS | PASS | `UNVERIFIED_BY_DESIGN` | PASS |
+| 4_A | FAIL | REJECT | face: Jaylen (non-lead) medians below 0.30, kf_anchor_cos 0.67 < 0.7 | **PASS** |
+| 4_B | FAIL | REJECT | same | FAIL |
+| 5_A | PASS | PASS | — | PASS |
+| 5_B | PASS | **REJECT** | `TAKE_SIZE_DRIFT` (zoom ×2.32 from 5.0 s) + `TAKE_LIGHT_DRIFT` | PASS |
+| 5_C | PASS | PASS | — | PASS |
+| 6_A/B/C | PASS | PASS | — | PASS |
+
+| reviewer | agree | Owner-FAIL passed | Owner-PASS rejected |
+|---|---|---|---|---|
+| production (before) | **13 / 15** | **0** | 1_A, 5_B |
+| production (after D3) | **13 / 15** | **0** | 1_A, 5_B |
+| probe `take_review_brief` (row only) | 10 / 15 | 2_A, 2_B, 2_C, 4_A | 1_A |
+
+Right verdict, wrong reason: all 5 Owner-FAILs are rejected by face identity or internal cut, never by the Owner's
+defect (door direction, both characters crying). The hard rule holds by accident of other measurements.
+
+### Why no threshold changed
+
+- **1_A vs 2_C**: the only measured cause of the 1_A false reject is the advisory large-face run (hr 0.1264). 2_C's
+  only defect is the same rule at hr 0.1242. Any cutoff that clears 1_A clears 2_C, and 2_C has nothing else → an
+  Owner-FAIL passes (hard rule broken). A cutoff in 0.1242–0.1264 is a 0.002 fit to one take — rejected as overfit.
+- **Case 4**: opening the small-face path for Jaylen (`SMALL_FACE_KF_COS` 0.7 → ≤ 0.67) turns 4_A/4_B to PASS, so it
+  breaks the hard rule.
+- **5_B**: the zoom (×2.32) and the night light drift are real measurements; the Owner judged the take on its kept
+  window. Kept as a disagreement, not tuned away.
+
+### Content check gate (model, 0 sends)
+
+Question: can a model content check (as `source: "reviewer"` fail items behind a flag) catch the Owner's defects for
+the right reason? One read-only Codex image read per take: the take's contact sheet (5×4, 0.5 s) + the shot's
+`action_summary` and timed actions, generic rubric (is each movement's direction readable; does each character's
+emotion match the shot; the Owner's words are not in the prompt). 8 reads (`d3_gate.py`, session scratchpad).
+
+| take | Owner | model | direction readable | emotion ok | model's reason |
+|---|---|---|---|---|---|
+| 2_A | FAIL | FAIL | yes | yes | walks into the shed instead of holding at the threshold |
+| 2_B | FAIL | FAIL | yes | yes | door already open at start, no final hold |
+| 2_C | FAIL | FAIL | **no** | yes | door opening and outside→inside crossing not established (the Owner's defect) |
+| 4_A | FAIL | FAIL | yes | **yes** | gaze drops to the knees (not the crying) |
+| 4_B | FAIL | **PASS** | yes | **yes** | "tears are not discernible at this scale" |
+| 1_A | PASS | **FAIL** | yes | yes | reads Andre as leaving the porch, not arriving |
+| 6_A | PASS | **FAIL** | yes | yes | no clear heavy contact with the bag |
+| 5_A | PASS | PASS | yes | yes | — |
+
+Result: the model saw the Owner's reason in 1 of 5 FAIL takes (2_C), never saw the crying (faces too small at sheet
+scale, same as the subagent's sheet check), and wrongly failed 2 of 3 Owner-PASS takes. As an extra reviewer item it
+can only add FAILs: production + model would be 12/15 (adds the 6_A false reject, fixes nothing). Gate failed → not
+implemented; no flag, no code.
+
+### Decision
+
+Outcome (a): measured only, **before = after = 13/15, 0 Owner-FAIL passed**. No reviewer file changed (blobs above).
+Open defects for the reviewer (need new evidence, not threshold tuning):
+- The production reviewer has no check for content defects (movement direction, emotion vs beat). Its FAILs on this
+  set are right by accident. A content check needs frames where faces are readable (per-face crops or full-res frames
+  at the beat window, not the 5×4 sheet), then a new gate run on these 15 + CH_* as the out-of-sample set.
+- 1_A advisory large-face run (hr 0.1264) false reject; cannot be separated from 2_C (0.1242) by face height.
+- 5_B size/light drift reject of an Owner-PASS take (QC judges the whole take, the Owner the kept window).
+
+Reproduce (0 sends): `python d3_sim.py` (per-take QC verdict, face status, thresholds) and
+`python d3_gate.py src <out.jsonl> 2_C 4_A 4_B 1_A 2_A 2_B 6_A 5_A` (session scratchpad; reads
+`C:/Temp/muse_ma_probe` and `projects/_muse_ma_probe_review/sheets`).
