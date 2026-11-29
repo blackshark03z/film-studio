@@ -109,6 +109,7 @@ no clip), master 253.23 s = 4.22 film min, 6 normalise workers, 12 logical CPUs.
 | Run | Wall | / film min | normalise | loudness + mux | other stages |
 |---|---|---|---|---|---|
 | Cold (empty `_build_master/normalized_clips`) | 1035.7 s | **4.09** | 939.3 s (63 probe, 2 fallback, 45 relifted) | 46.2 s | ~47 s |
+| Cold after the probe fix (063663e7, fresh `asm2/` cache) | 526.5 s | **2.08** | 403.8 s (65 probe, 0 fallback, 45 relifted) | 61.3 s | ~61 s |
 | Warm, same cut (65/65 cache hits) | 72.4 s | **0.29** | 0.5 s | 45.6 s | ~26 s |
 
 - **The cold run was dominated by a defect, not by normalise cost.** S016 and S050 (the clips with looped-PNG
@@ -119,8 +120,9 @@ no clip), master 253.23 s = 4.22 film min, 6 normalise workers, 12 logical CPUs.
   clip with a character tag or card can hit it.
 - **Fixed here** (flag-ON path only): one-sink probe, `-nostdin`, timeout `max(60, 15 × clip_dur)` instead of 600 s.
   A timeout already routes to the flag-OFF relift rule, so the fix changes speed, not the decided lift.
-- Projected cold without the hang: other clips' normalise 1975.4 s / 6 workers ≈ 330 s + ~92 s other stages ≈ 420 s
-  ≈ **1.66 / film min** (consistent with S1's 1.447 on s2). The re-run on a fresh cache is in §4.
+- Cold after the fix, measured: **526.5 s = 2.08 / film min** (projection was ~1.66; loudness/mux 61 s vs 46 s points
+  at host load). Per clip, the decided Y and relift are identical to the first cold run on all 65 clips (S016/S050
+  now relift from the probe instead of the fallback, same Y).
 - **Why a fresh run is cold:** (1) the cache lives under `<master parent>/_build_<stem>/normalized_clips`, empty in a
   new project; (2) the key holds the per-scene colour median (`scene_color_key` = chapter, location, day/night), so a
   changed take re-normalises its whole scene. s3 has 6 colour groups (22, 17, 11, 10, 5, 4 shots): **15 clips on
@@ -167,8 +169,8 @@ Saving is in wall min per film min, on s3-shaped work unless noted. Evidence: **
 | 4 | **Live accounts 1 → 4** (quota hygiene, PARK/ERROR recovery) | sim 90.8 → 56.7 (video 22.3 → 8.7, stills 27.8 → 7.2) | none (same renders) | **M** (s3 single account) | broker/lease → **WP S** + Owner accounts | S–M |
 | 5 | **QC overlap**: QC of wave n while wave n+1 renders; final audit reuses the cache | **measured 0.9–3.1** still hideable on ap1/s2/s3 (§1); s3's other 13.4 hides by itself once ≥ 4 accounts render; sim QC 9.7 → 2.9 = qc_async (already ON in s2/s3) + accounts | byte-identical verdicts (same evaluate call) | **M** (§1 overlap table) | `qc_async` exists (`lane_runner.py:245`); default it ON + `qc_full_audit=false` base plan → **WP S** | S |
 | 6 | **seq_decode_v1: forward decode instead of per-sample seeks in the take gates** (`STUDIO_SEQ_DECODE_V1=1`, merged here OFF) | QC eval wall **−34.7 % / −36.3 %** in two back-to-back OFF→ON pairs (87.9 → 57.4 s, 80.4 → 51.2 s, 5 candidates; one unpaired ON run 74.3 s); the readers alone 24.2 → 2.8 s; sim qc_eval 15 → 9.8 s: today's stack 90.8 → 82.0 (**8.9**); after re-audit fix 30.0 → 26.6 (3.4); in the final D1 stack 10.51 → 10.30 (0.2, QC mostly hidden by overlap) — its real value there is keeping QC (14–53 s/eval with the face gate) from becoming the backlog | **none by construction**: same frames (164-clip corpus 0 mismatches), same verdict JSON on 5 candidates incl. a FACE_IDENTITY_DRIFT reject; any undecodable sample, or a frame whose pts is off the CFR grid by > 0.25 frame, falls back to the seek loop | **M** | `studio_face/seq_frames.py`, `face_identity.py`, `take_drift.py` (**mine**, done) ; turning it on = env in the lane runner → **WP S** | S (done) |
-| 7a | **`assemble_fast_v1` ON + probe-hang fix** (fix done here, 063663e7) | real assembles ran OFF: s3 9.4 / film min over 2 assembles (24.9 + 14.9 min). ON: cold measured 4.09 with the hang, ~1.66 projected without it (re-run §4); later assembles in the same project 0.29 (same cut) / ~0.6 (one take changed) → s3 ≈ 1.66 + 0.6 ≈ 2.3: **~7** on s3; ~2–3 on ap1/s2 (12–13 min single assembles) | ON is not byte-equal to OFF: lift decided on the filter-graph probe (within tol/2 of the encoded mean, test), OFF relift rule as fallback; S1 golden for OFF | **M** (s3 copy) + C (S1) | `master_assembler.py` (not P/S/D); turning ON = `world_rules.assemble_fast_v1` in the story bible (project/operator) | S |
-| 7b | **Pre-warm per scene during render** (normalise a colour group once its takes are kept) | first assemble ~1.66 → 0.3–0.6: **~1.1–1.4** | same cache key as 7a: a changed take re-normalises its scene | E (from the measured cold/warm/partial) | trigger in lane/autopilot → **WP S** | M |
+| 7a | **`assemble_fast_v1` ON + probe-hang fix** (fix done here, 063663e7) | real assembles ran OFF: s3 9.4 / film min over 2 assembles (24.9 + 14.9 min). ON: cold 4.09 with the hang, **2.08 measured after the fix**; later assembles in the same project 0.29 (same cut) / ~0.6 (one take changed) → s3 ≈ 2.08 + 0.6 ≈ 2.7: **~6.7** on s3; ~4.2 on ap1 (2 assembles, 24.3 min = 6.9 / film min), ~1.6 on s2 (1 assemble, 3.7) | ON is not byte-equal to OFF: lift decided on the filter-graph probe (within tol/2 of the encoded mean, test), OFF relift rule as fallback; S1 golden for OFF | **M** (s3 copy) + C (S1) | `master_assembler.py` (not P/S/D); turning ON = `world_rules.assemble_fast_v1` in the story bible (project/operator) | S |
+| 7b | **Pre-warm per scene during render** (normalise a colour group once its takes are kept) | first assemble 2.08 → 0.3–0.6: **~1.5–1.8** | same cache key as 7a: a changed take re-normalises its scene | E (from the measured cold/warm/partial) | trigger in lane/autopilot → **WP S** | M |
 | 8 | **QC parallel** (`qc_parallel_v1`, merged OFF, 4 High open) | −40 % QC wall (S2) → sim 2.9 → 0.65 | golden `qc_parallel_off_report.json` | C | `cli.py` QC → S2 follow-up | M |
 | 9 | **8 live accounts** (the 48-slot lever, quota-bound) | after D1: 10.3 → 8.1 | none | E (needs 8 accounts with quota) | Owner accounts + broker → **WP S** | – |
 | 10 | **Upload settle: poll instead of blind sleep** | ~40 s of a 184–270 s 6-batch; if halved, ~20 s × waves: ~1.0 / film min at 4 accounts | upload must still be complete before send; needs real sends | M (phase medians) / E saving | `headless_muse_client.py:48-55,833` (mine; real-send test needed) | M |
@@ -193,11 +195,11 @@ matters) after WP D1; **Acc** = needs more live accounts with quota.
 | 2 | #2 no mid-run re-audit (key flag) | ≤ 15.0 (upper bound) | 1 | **15.0** | – | – | Codex review of 934e4623; WP S stops rewriting `blocking` | done here (OFF) + WP S |
 | 3 | #6 seq_decode_v1 | 8.9 today / 0.2 in the final stack | 1 | **8.9** | – | – | env ON in lane runs | done here (OFF) + WP S |
 | 4 | #3 autopilot in-run approval | 10.9 (measured 10.6–12.2) | 2 | **5.5** | – | – | same approval rules, signed rows | WP S |
-| 5 | #7a assemble_fast ON + probe-hang fix | ~7 on s3 (2–3 on one-assemble runs) | 2 | **3.5** | – | – | cold re-run (§4); Codex review of 063663e7 | done here + project flag |
+| 5 | #7a assemble_fast ON + probe-hang fix | ~6.7 s3, ~4.2 ap1, ~1.6 s2 | 2 | **3.4** | – | – | Codex review of 063663e7 | done here + project flag |
 | 6 | #1 WP D1 ≤ 15 gens / film min | 9.3 (19.6 → 10.3) | 3 | **3.1** | is D1 | – | Owner-judged probe set | WP D |
 | 7 | #9 live accounts 4 → 8 | 2.2 (after D1) | 1 | **2.2** | **yes** | **yes** | 8 accounts with quota | Owner + WP S |
 | 8 | #5 QC overlap (rest of it) | 0.9–3.1 measured (the 13.4 on s3 comes with #4) | 1 | **~2.0** | – | for the s3 ceiling | default `qc_async` ON in the base plan | WP S |
-| 9 | #7b pre-warm assemble per scene | 1.1–1.4 | 1 | **~1.2** | – | – | needs 7a ON | WP S |
+| 9 | #7b pre-warm assemble per scene | 1.5–1.8 | 1 | **~1.6** | – | – | needs 7a ON | WP S |
 | 10 | #8 QC parallel | 2.26 (0.3 after D1) | 3 | **0.75** | – | – | 4 Codex Highs + ffprobe `0xC0000142` false rejects | S2 follow-up |
 | 11 | #12 coverage (one render, 2 shots) | ≤ ~2 (E: −40 % gens on silent MS/wide pairs) | 3 | **≤ 0.7** | overlaps D1 | – | HARD_CUT gate, Owner probes | WP D |
 | 12 | #10 upload settle poll | ~1.0 | 2 | **0.5** | – | – | real-send test | mine |
@@ -325,7 +327,8 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
   S050 at 611 s each, `y_probe` None) cold, hit 65 warm.
 - Probe hang repro (S016/S050 graphs from the cache sidecars): alone 8/8 at ~2 s; 6 in parallel, two sinks
   `HANG` 2 of 12; one sink (`anullsink`) 0 of 24, YAVG 91.6 / 63.9 in every run (same as two sinks).
-- Cold re-run after 063663e7 on a fresh cache (`asm2/`, `asm_cold2.log`): COLD2_RESULT.
+- Cold re-run after 063663e7 on a fresh cache (`asm2/`, `asm_cold2.log`): `RC 0 WALL 526.5`; 65 probe, 0 fallback,
+  0 `y_probe` None, slowest clip 91.8 s; decided Y and relift equal to `asm_cold.log` on 65/65 clips.
 - Quality guard: no rendered or kept content changes (same frames, same verdict JSON), so no take reviewer run was needed.
 
 **Codex (gpt-6.2-astra high)**
