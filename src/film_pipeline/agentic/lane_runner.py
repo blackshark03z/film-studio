@@ -379,9 +379,12 @@ PRODUCER_WAIT_MARGIN_S = 300.0   # left to the producer to collect, write lane_r
 
 def producer_wait_cap_s(producer_timeout_s: float) -> int:
     """Seconds the producer may wait for a result so that it exits on its own before ``producer_timeout_s`` kills it:
-    the timeout minus a margin (10 %, at least 30 s, at most ``PRODUCER_WAIT_MARGIN_S``), never below 1."""
-    margin = min(PRODUCER_WAIT_MARGIN_S, max(30.0, 0.1 * float(producer_timeout_s)))
-    return max(1, int(float(producer_timeout_s) - margin))
+    the timeout minus a margin, never below 1. The wait clock starts only after setup, upload and Enter (probe: uploads
+    41-67 s), so the margin is 10 % but at least 120 s (half the timeout when it is under 240 s), at most
+    ``PRODUCER_WAIT_MARGIN_S``. The cap bounds the wait, not the whole producer: a slower setup still ends in the kill."""
+    t = float(producer_timeout_s)
+    margin = min(PRODUCER_WAIT_MARGIN_S, max(0.1 * t, min(120.0, 0.5 * t)))
+    return max(1, int(t - margin))
 
 
 EXIT_PRODUCER_TIMEOUT = 124
@@ -694,6 +697,7 @@ class LaneRunner:
         self.accounts: Dict[str, Account] = {a: Account(a) for a in plan["accounts"]}
         self.cond = threading.Condition()
         self._take_reserved: set = set()   # (kind, id, take) picked by a resend that is not a wave yet (see _free_take_index)
+        self._reroute_ids: set = set()   # ids picked by a reroute; its wave joins self.waves only in _finish
         self._timing_lock = threading.Lock()
         self.stop_reason = ""
         self.logs = Path(plan["logs_dir"])
@@ -2184,12 +2188,17 @@ class LaneRunner:
     def _account_refusal(self, w: Wave, intake: Mapping[str, Any], jd_path: str) -> bool:
         """True when the lane refused the WHOLE video batch with ACCOUNT_NOT_ACTIVE (the leased account is not ACTIVE in
         Muse's own registry; the engine returns before it records or sends anything) AND intake proved every child
-        NOT_SENT. Both must hold: the lane result alone never proves it (D14: only intake's proof may release a resend)."""
+        NOT_SENT through THAT refusal (``refused_unsent`` names each of them; NOT_SENT by any other route, or from an
+        earlier intake call, does not count). Both must hold: the lane result alone never proves it (D14: only intake's
+        proof may release a resend)."""
         if w.kind != "video":
             return False
         kids = intake.get("children")
         if not isinstance(kids, list) or not kids or any(not isinstance(k, Mapping) or k.get("state") != "NOT_SENT"
                                                           for k in kids):
+            return False
+        proven = intake.get("refused_unsent")
+        if not isinstance(proven, list) or sorted(map(str, proven)) != sorted(str(k.get("slot_id")) for k in kids):
             return False
         try:
             doc = json.loads((Path(jd_path) / "lane_result.json").read_text(encoding="utf-8"))
@@ -2214,9 +2223,10 @@ class LaneRunner:
                 return None, {"reroute_unsent": ids, "reroute_dropped": "NO_OTHER_ACCOUNT"}
             root, n = w.resend_of or w.wave_id, 0
             new_id = root[:37] + "_r1"
-            while new_id in self.waves:
+            while new_id in self.waves or new_id in self._reroute_ids:
                 n += 1
                 new_id = f"{root[:34 - len(str(n))]}-{n}_r1"
+            self._reroute_ids.add(new_id)
         new = Wave(new_id, "video", ids,
                    self._spec_args_for_resend(w.spec_args, self._free_take_index(w, ids), self._corrections_of(w.spec_args)),
                    list(w.after), w.accounts, None, resend_of=root, resend_round=w.resend_round)

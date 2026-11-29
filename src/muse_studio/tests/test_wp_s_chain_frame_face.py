@@ -59,6 +59,15 @@ def test_chain_frame_is_recognised_by_location_only(tmp_path):
     assert not K.is_chain_frame(proj, str(tmp_path / "assets" / "chain" / "a.png"))   # another project's chain dir
 
 
+def test_a_differently_cased_directory_is_not_the_chain_directory(tmp_path):
+    """A case-sensitive directory can hold ``assets/CHAIN`` next to ``assets/chain``: only the exact name is chain."""
+    proj = tmp_path / "p"
+    (proj / "assets" / "CHAIN").mkdir(parents=True)
+    (proj / "assets" / "CHAIN" / "KF.png").write_bytes(b"x")
+    assert not K.is_chain_frame(proj, str(proj / "assets" / "CHAIN" / "KF.png"))
+    assert not K.is_chain_frame(proj, str(proj / "assets" / "chain"))   # the directory itself is not a frame
+
+
 def test_the_summary_records_which_shot_was_judged_as_a_chain_frame(tmp_path, monkeypatch):
     proj = _video_project(tmp_path, monkeypatch, [_face(0.119, [0.37, 0.929, 0.0])])
     _use_first_frame(proj, CHAIN)

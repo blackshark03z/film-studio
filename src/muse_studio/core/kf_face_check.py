@@ -51,11 +51,11 @@ def is_chain_frame(project_dir: Path, first_frame: str) -> bool:
     continues the previous take's picture; the lead looking down or small there is what the take did, not a keyframe
     the planner can re-key, so the face is advisory (a large off-identity face is still a finding)."""
     try:
-        root = Path(project_dir).resolve().joinpath(*CHAIN_FRAME_DIR)
-        Path(first_frame).resolve().relative_to(root)
+        parts = Path(first_frame).resolve().relative_to(Path(project_dir).resolve()).parts
     except (OSError, ValueError):
         return False
-    return True
+    # exact spelling: a case-sensitive directory can hold assets/CHAIN beside assets/chain
+    return len(parts) > len(CHAIN_FRAME_DIR) and parts[:len(CHAIN_FRAME_DIR)] == CHAIN_FRAME_DIR
 
 
 def unverified(summary: Dict[str, Any]) -> bool:

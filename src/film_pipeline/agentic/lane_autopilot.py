@@ -2190,6 +2190,20 @@ class Ctx:
             return False, "CUSTODY_JOURNAL"
         return True, ""
 
+    def _job_state(self, jd: str) -> str:
+        """The jobs-DB state of job dir ``jd``, read-only ("" = unknown)."""
+        import sqlite3
+        try:
+            from film_pipeline.agentic import lane_jobs
+            con = sqlite3.connect(f"file:{Path(self.cfg['jobs_db'] or lane_jobs.default_jobs_db()).as_posix()}?mode=ro", uri=True)
+            try:
+                row = con.execute("SELECT state FROM jobs WHERE job_dir = ?", (jd,)).fetchone()
+            finally:
+                con.close()
+            return str(row[0]) if row else ""
+        except Exception:   # noqa: BLE001
+            return ""
+
     def _children_reasons(self, jd: str) -> List[str]:
         if self._job_children is not None:
             return [str(r) for _, r in self._job_children(jd)]
@@ -2266,6 +2280,11 @@ class Ctx:
                         st["held"][k]["long_attn"] = True
                     self.attention("HELD_LONG", sids, f"{jd} still not clear after {int(now - h['since'])} s; "
                                    "held (never resent), the rest of the run continues")
+            # WP S (Codex r1 H5): a runner that died before it intook the job (its producer outlived it) leaves it ADMITTED,
+            # which no --reconcile-* flag decides. Once the producer is provably gone, run the idempotent plain intake: it
+            # never sends; without a lane_result the job lands AMBIGUOUS and the flags below take over.
+            if self._job_state(jd) == "ADMITTED" and _producer_done(self.D, jd, LR._pid_alive):
+                self._lane(self._intake_argv(jd))
             jobp = self.muse / "jobs" / jd
             rc1, _ = self._lane([self.py, "-m", "muse_studio.pool_runner", "recover-result", str(jobp), "--discover"])
             send = self._send_epoch(jobp)
@@ -2962,7 +2981,9 @@ def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool], producer: boo
     """A runner custody journal of any round still names job ``jd`` (or cannot be read: fail closed). Called only after
     the jobs DB proved the job settled (REGISTERED/FAILED/NOT_SENT, broker settled, no RESERVED reservation): then an
     entry of a runner that is dead is a leftover, not custody. Each round's runner resumes only its own round's journals,
-    so a runner killed in round 1 left its entry there for good (AP1 p8: KF_S505 held 2 h on a FAILED, settled job)."""
+    so a runner killed in round 1 left its entry there for good (AP1 p8: KF_S505 held 2 h on a FAILED, settled job).
+    WP S (Codex r1 H4): the autopilot runs the lane runner IN ITS OWN PROCESS and checks custody only after that runner
+    joined all its threads, so an entry owned by this very pid is a leftover too; its producer is always checked."""
     for f in D.glob("round_*/runner_custody.*.json"):
         doc = _read_json(f, None)
         if not isinstance(doc, dict):
@@ -2970,12 +2991,35 @@ def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool], producer: boo
         if not any(isinstance(e, dict) and e.get("jd") == jd for e in doc.get("entries") or []):
             continue
         owner = doc.get("owner_pid")
-        if not isinstance(owner, int) or isinstance(owner, bool) or alive(owner):
+        if not isinstance(owner, int) or isinstance(owner, bool):
             return True
-        if producer and any(_producer_holds(f.parent, e, alive) for e in doc.get("entries") or []
+        own = owner == os.getpid()
+        if not own and alive(owner):
+            return True
+        if (producer or own) and any(_producer_holds(f.parent, e, alive) for e in doc.get("entries") or []
                             if isinstance(e, dict) and e.get("jd") == jd):
             return True
     return False
+
+
+def _producer_done(D: Path, jd: str, alive: Callable[[int], bool]) -> bool:
+    """WP S (Codex r1 H5): a journal names job ``jd`` and nothing it names can still send: every owner is dead (or is
+    this process, whose runner has returned), no producer is alive and no producer tree is unconfirmed. Fail closed."""
+    named = False
+    for f in D.glob("round_*/runner_custody.*.json"):
+        doc = _read_json(f, None)
+        if not isinstance(doc, dict):
+            return False
+        mine = [e for e in doc.get("entries") or [] if isinstance(e, dict) and e.get("jd") == jd]
+        if not mine:
+            continue
+        owner = doc.get("owner_pid")
+        if not isinstance(owner, int) or isinstance(owner, bool) or (owner != os.getpid() and alive(owner)):
+            return False
+        if any(_producer_holds(f.parent, e, alive) for e in mine):
+            return False
+        named = True
+    return named
 
 
 def _producer_holds(logs: Path, e: Mapping[str, Any], alive: Callable[[int], bool]) -> bool:

@@ -1096,6 +1096,7 @@ LANE_NOT_SENT_SETTLED = "LANE_NOT_SENT_PROVEN_SETTLED"   # child reason: PREPARI
 # does not hold the leased account ACTIVE. Add a code only after reviewing where its emitter returns; any other refusal
 # without an attempt stays held.
 LANE_REFUSED_PRE_RECORD = {"ACCOUNT_NOT_ACTIVE": "BLOCKED_NO_ACCOUNTS"}
+REFUSAL_PROOF = "pre_record_refusal"   # ``Decision.evidence`` mark of a NOT_SENT proven by that pre-record refusal
 ADMITTED_NEVER_ACQUIRED = "ADMITTED_NEVER_ACQUIRED"        # child reason: the job was admitted but no lease was ever taken
 
 
@@ -1134,19 +1135,34 @@ def _send_traces(job_dir: Path, batch_dir: Path, request: dict[str, Any], slot: 
     return ""
 
 
+def _gate_shows_no_send(lane: dict[str, Any]) -> bool:
+    """The lane's own broker gate report, if any, says the pre-Enter check was not passed and no Enter was issued."""
+    gate = lane.get("broker")
+    return gate is None or (isinstance(gate, dict) and gate.get("enter_issued") is False
+                            and gate.get("check_ok") is False)
+
+
 def _refused_before_record(ctx: "Context") -> bool:
     """True when the lane result says the WHOLE batch was refused by a ``LANE_REFUSED_PRE_RECORD`` code: top-level status
-    and reason, every slot's reason, a real run with no send counted. It only waives the film-ledger attempt; the broker,
-    custody, file, receipt and job-ledger checks are the caller's and stay in force."""
+    and reason, a real run with no halt, no send counted and a clean gate report, and exactly the request's slots, each
+    NOT_SENT_PROVEN with that code (no extra, missing, unnamed or duplicate child). It only waives the film-ledger
+    attempt; the broker, custody, file, receipt and job-ledger checks are the caller's and stay in force."""
     lane = ctx.lane
     if not isinstance(lane, dict) or lane.get("simulate") is not False:
         return False
     code = lane.get("reason")
-    if not isinstance(code, str) or code not in LANE_REFUSED_PRE_RECORD             or lane.get("status") != LANE_REFUSED_PRE_RECORD[code]:
+    if not isinstance(code, str) or code not in LANE_REFUSED_PRE_RECORD \
+            or lane.get("status") != LANE_REFUSED_PRE_RECORD[code]:
         return False
-    if lane.get("sends_by_shot") or lane.get("unconfirmed_submissions"):
+    if lane.get("halted") or lane.get("sends_by_shot") or lane.get("unconfirmed_submissions") \
+            or not _gate_shows_no_send(lane):
         return False
-    return all((ctx.lane_children.get(s["slot_id"]) or {}).get("reason") == code for s in ctx.request["slots"])
+    want = {s["slot_id"] for s in ctx.request["slots"]}
+    rows = lane.get("children")
+    if not isinstance(rows, list) or len(rows) != len(want) or set(ctx.lane_children) != want:
+        return False
+    return all(isinstance(c, dict) and c.get("custody") == "NOT_SENT_PROVEN" and c.get("reason") == code
+               for c in ctx.lane_children.values())
 
 
 def _prepared_not_sent_why(ctx: "Context", slot: dict[str, Any], custody: Any, has_files: bool, bro: dict[str, Any],
@@ -1179,9 +1195,7 @@ def _prepared_not_sent_why(ctx: "Context", slot: dict[str, Any], custody: Any, h
             return f"slot {s['slot_id']} carries an ineligible mark"
     if lane.get("late_result") is not None:
         return "the lane result carries a late_result record"
-    gate = lane.get("broker")
-    if gate is not None and (not isinstance(gate, dict) or gate.get("enter_issued") is not False
-                             or gate.get("check_ok") is not False):
+    if not _gate_shows_no_send(lane):
         return "the lane's broker gate report does not show check not passed and no Enter issued"
     ev = ctx.evidence
     if has_files or ev.batch_receipts or ev.unknown or ev.failed_names or ev.failed_problem:
@@ -1529,6 +1543,7 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
                       and not _send_traces(Path(ctx.job["job_dir_path"]), ev.batch_dir, request, slot))
         if pre_record:   # refused before anything was recorded: there is no attempt to find or to write
             d.evidence["lane_refusal"] = str(lane_entry.get("reason"))
+            d.evidence[REFUSAL_PROOF] = True
             d.state, d.reason, d.fenced = "NOT_SENT", "BROKER_COMMITTED_NOT_SENT", True
             return d
         if ctx.ledger is None:
@@ -1570,6 +1585,8 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
             proof = (f"lane intake {batch_id}: lane NOT_SENT_PROVEN ({str(lane_entry.get('reason', ''))[:60]}), broker child "
                      f"PREPARING and never passed the pre-Enter check, no clip/receipt/dispatch/provider trace for {sid}")
             d.evidence["not_sent_proof"] = proof
+            if attempt is None:   # proven only through ``_refused_before_record``
+                d.evidence[REFUSAL_PROOF] = True
 
             def not_sent() -> Decision:
                 d.state, d.reason, d.fenced = "NOT_SENT", LANE_NOT_SENT_SETTLED, True
@@ -2190,6 +2207,11 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         if extra["kf_check"]["resend"]:
             alarms.append(("KF_CHECK_FAIL", "resend " + ", ".join(extra["kf_check"]["resend"])))
     project_events_safely(store, afp_root, job["film_id"])
+    # the ONLY release of a re-send on another account: the slots THIS intake proved refused before anything was recorded.
+    # Not stored: a later "already intaken" call does not repeat it (the runner then does not re-route: fail closed).
+    refused_unsent = [d.slot["slot_id"] for d in decisions if d.state == "NOT_SENT" and d.evidence.get(REFUSAL_PROOF)]
+    if refused_unsent:
+        extra["refused_unsent"] = refused_unsent
     return _result(job, store, changed=True, post=post, alarms=[{"code": c, "detail": d} for c, d in alarms] +
                    [{"code": c, "slot_id": d.slot["slot_id"], "detail": x} for d in decisions for c, x in d.alarms],
                    **extra)
@@ -2265,6 +2287,20 @@ def _commit(job: dict[str, Any], request: dict[str, Any], ctx: Context, decision
             if not still_absent:
                 for d in relied:
                     d.state, d.reason, d.fenced = "AMBIGUOUS", "LEDGER_APPEARED_DURING_INTAKE", False
+    # 1a. WP S (Codex r1 H3): a refusal proof rests on there being NO attempt at all, so the digest check above cannot
+    # cover it: look again under the locks. Held, never re-sent, if one appeared or the ledger can no longer be read.
+    refused = [d for d in decisions if d.state == "NOT_SENT" and d.evidence.get(REFUSAL_PROOF)]
+    if refused:
+        try:
+            fresh_ledger = read_ledger(muse_film)
+            changed = [d for d in refused if attempts_of_batch(fresh_ledger, batch_id, d.slot["slot_id"])]
+        except LedgerAbsent:
+            changed = [] if ledger is None else refused
+        except LedgerError:
+            changed = refused
+        for d in changed:
+            d.state, d.reason, d.fenced, d.clip = "AMBIGUOUS", "LEDGER_CHANGED_DURING_INTAKE", False, None
+            d.evidence.pop(REFUSAL_PROOF, None)
     # 1b. the design as it is now (A6-H1): the check before the locks may be stale by the time they are ours
     _recheck_design(decisions, muse_film, design_checker)
     if ctx.reconcile_no_result:   # D29c: phase A ran without a lock and recover-result takes none: re-prove it now

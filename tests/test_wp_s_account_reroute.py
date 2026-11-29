@@ -4,6 +4,7 @@ The lane engine returns that refusal before ``record_before_enter``, so there is
 film no ledger file at all). Fixture shape: C:/Temp/muse_ma_probe job cced2977f376 (2026-11-29)."""
 from __future__ import annotations
 
+import contextlib
 import json
 
 import pytest
@@ -129,6 +130,87 @@ def test_a_recorded_attempt_still_follows_the_normal_proof(tmp_path):
     assert (a["status"], a["reason"], a["fenced"]) == ("RESOLVED", "NOT_SENT", True)
 
 
+# -- Codex r1 H1-H3: the runner re-sends only on intake's own proof of the pre-record refusal, never on NOT_SENT alone --
+SLOTS = ["shot_01", "shot_02"]
+
+
+@pytest.mark.parametrize("committed", [False, True])   # the broker child still PREPARING, or already closed NOT_SENT
+@pytest.mark.parametrize("ledger", ["absent", "no_attempt"])
+def test_intake_marks_the_slots_it_proved_refused_before_the_record(tmp_path, committed, ledger):
+    w = make_world(tmp_path, n=2)
+    if committed:
+        assert w.settle_not_sent(0)["ok"] and w.settle_not_sent(1)["ok"]
+    if ledger == "no_attempt":
+        w.write_ledger([])
+    refused_result(w)
+    assert sorted(intake(w, lane_exit_code=2).get("refused_unsent") or []) == SLOTS
+
+
+def _extra_child(w):
+    kids = [w.lane_child(i, "NOT_SENT_PROVEN", reason=CODE) for i in range(2)]
+    extra = {**w.lane_child(0, "RESULT"), "slot_id": "shot_99"}
+    w.write_lane_result(kids + [extra], status="BLOCKED_NO_ACCOUNTS", reason=CODE, simulate=False, halted=None,
+                        sends_by_shot={}, unconfirmed_submissions=[])
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("shape", [
+    lambda w: refused_result(w, broker={"enter_issued": True, "check_ok": False}),
+    lambda w: refused_result(w, broker={"enter_issued": False, "check_ok": True}),
+    lambda w: refused_result(w, broker="unreadable"),
+    lambda w: (refused_result(w), _patch_lane(w, halted=True)),
+    _extra_child,
+], ids=["enter_issued", "check_passed", "gate_not_a_dict", "halted", "extra_child"])
+def test_a_result_with_any_send_or_halt_evidence_gets_no_refusal_proof(tmp_path, shape, committed):
+    w = make_world(tmp_path, n=2)
+    if committed:
+        assert w.settle_not_sent(0)["ok"] and w.settle_not_sent(1)["ok"]
+    w.write_ledger([])
+    shape(w)
+    out = intake(w, lane_exit_code=2)
+    assert not out.get("refused_unsent"), out
+    if not committed:
+        assert held(w), finals(w)
+
+
+def _patch_lane(w, **over):
+    path = w.job_dir / "lane_result.json"
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**doc, **over}), encoding="utf-8")
+
+
+def test_a_broker_closed_child_with_a_recorded_attempt_and_a_dispatch_receipt_gets_no_refusal_proof(tmp_path):
+    w = make_world(tmp_path, n=1)
+    assert w.settle_not_sent(0)["ok"]
+    w.write_ledger([w.attempt(0, "PENDING_SEND")])
+    _dispatch_receipt(w)
+    refused_result(w)
+    assert not intake(w, lane_exit_code=2).get("refused_unsent")
+
+
+@pytest.mark.parametrize("ledger", ["absent", "no_attempt"])
+@pytest.mark.parametrize("committed", [False, True])
+def test_an_attempt_that_appears_before_the_commit_cancels_the_refusal_proof(tmp_path, monkeypatch, ledger, committed):
+    w = make_world(tmp_path, n=1)
+    if committed:
+        assert w.settle_not_sent(0)["ok"]
+    if ledger == "no_attempt":
+        w.write_ledger([])
+    refused_result(w)
+    real = LI.film_ledger_lock
+
+    @contextlib.contextmanager
+    def late_attempt(*a, **k):
+        with real(*a, **k) as got:
+            w.write_ledger([w.attempt(0, "PENDING_SEND")])
+            yield got
+    monkeypatch.setattr(LI, "film_ledger_lock", late_attempt)
+    out = intake(w, lane_exit_code=2)
+    assert not out.get("refused_unsent"), out
+    # the JOB is held, so nothing re-sends it. The broker child may already be closed NOT_SENT: it settles before the locks.
+    assert out["state"] == "AMBIGUOUS" and states(w)["shot_01"] == ("AMBIGUOUS", "LEDGER_CHANGED_DURING_INTAKE")
+
+
 # ---- the runner: a proven-unsent ACCOUNT_NOT_ACTIVE batch goes to another live account ------------------------------
 from pathlib import Path   # noqa: E402
 
@@ -142,7 +224,7 @@ class RefusingFake(Fake):
 
     def __init__(self, tmp: Path, bad: str = "", proven: bool = True) -> None:
         super().__init__()
-        self.bad, self.proven = bad, proven
+        self.bad, self.proven, self.marked = bad, proven, None
         self.jobs_root = (tmp / "jobs").as_posix()
         self.accts: dict = {}
         self.producer_rc = self._producer
@@ -167,9 +249,13 @@ class RefusingFake(Fake):
         if self.accts.get(wave_id) != self.bad:
             return None
         state = "NOT_SENT" if self.proven else "AMBIGUOUS"
-        return {"ok": True, "code": "OK" if self.proven else "ATTENTION", "state": state,
-                "children": [{"slot_id": s, "state": state, "reason": "LANE_NOT_SENT_PROVEN_SETTLED"}
-                             for s in ("s1", "s2")]}
+        out = {"ok": True, "code": "OK" if self.proven else "ATTENTION", "state": state,
+               "children": [{"slot_id": s, "state": state, "reason": "LANE_NOT_SENT_PROVEN_SETTLED"}
+                            for s in ("s1", "s2")]}
+        marked = ("s1", "s2") if self.marked is None else self.marked
+        if self.proven and marked:
+            out["refused_unsent"] = list(marked)
+        return out
 
 
 def test_runner_reroutes_a_proven_unsent_refusal_to_a_live_account(tmp_path):
@@ -195,6 +281,14 @@ def test_runner_does_not_reroute_when_the_batch_is_not_proven_unsent(tmp_path):
     assert out["waves"]["w1"]["state"] == "FAILED"
 
 
+@pytest.mark.parametrize("marked", [(), ("s1",), ("s1", "s2", "s3")])
+def test_runner_does_not_reroute_not_sent_children_without_the_refusal_proof_for_each(tmp_path, marked):
+    fake = RefusingFake(tmp_path)
+    fake.marked = marked
+    out = run(make_plan(tmp_path, [wave("w1")], accounts=("A", "B")), fake)
+    assert [w for w in out["waves"] if w != "w1"] == []
+
+
 def test_runner_reroute_stops_when_no_other_live_account_is_left(tmp_path):
     fake = RefusingFake(tmp_path)
     out = run(make_plan(tmp_path, [wave("w1")], accounts=("A",)), fake)
@@ -207,6 +301,16 @@ def test_runner_reroute_respects_a_plan_that_turned_resends_off(tmp_path):
     out = run(make_plan(tmp_path, [wave("w1")], accounts=("A", "B"), outage_resend_max=0), fake)
     assert [w for w in out["waves"] if w != "w1"] == []
     assert out["accounts"][fake.bad]["retired_kind"] == "ACCOUNT_STATE"   # still routed around for later waves
+
+
+def test_two_reroutes_of_one_wave_chain_never_share_a_wave_id(tmp_path):
+    """Two waves of one resend chain refused at the same time pick their reroute ids before either wave is added."""
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A", "B", "C"))
+    runner = LR.LaneRunner(plan, runner=RefusingFake(tmp_path), base_env={})
+    siblings = [LR.Wave(wid, "video", [sid], ["--take-index", "1"], resend_of="w1", resend_round=1)
+                for wid, sid in (("w1_o1", "s1"), ("w1_o1-1", "s2"))]
+    picked = [runner._reroute_wave(s, "A", {"children": [{"slot_id": s.ids[0]}]})[0] for s in siblings]
+    assert picked[0].wave_id != picked[1].wave_id
 
 
 # ---- the autopilot: a refused batch is not a send, not an outage, and its account is not planned again --------------
