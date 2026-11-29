@@ -3,17 +3,84 @@
 Plan: `SHIP_STABLE_PLAN_20261129.md` step 1 section 3. Causes: `RETRO_20261129.md` sections 3, 5 and 7.
 Branch `claude/wp-p-preprod-100c24`. Not merged, not pushed.
 
-## Verdict
+## Verdict (round 2, arm b2, runtime -44 = 4379e8bc)
 
-**Done-criteria NOT met.** Both s4 preprod-only arms stop at the enforced `--max-rounds 1` with verdict BLOCKED:
-- arm a (s4 flags): 10 S1 open.
-- arm b (s3 flags): 12 S1 open.
+**Done-criteria NOT met. Verdict BLOCKED (exit 8) after `--max-rounds 1`. S1 open 3 (code 1 / lens 2); round 1 arm b had 12.**
 
-Active wall time was 23.8 and 20.9 min, i.e. 5.7 and 5.0 wall min per film min (4.2 film min) against the 2.0 target. These figures are **preprod-only and exclude the bible and chunk agents** (about 6.8 min, `agents_total_est` 406 s in s4); counting those agents gives about 7.3 and 6.6.
+The accept-time gates work live. They turned 9 of 21 lens answers away inside the round, and every one of those
+patches would otherwise have become RED_SHOT_OPEN or a new HARD. The director answer was accepted on its first
+attempt with 0 HARD. What is left:
+- 2 of the 3 open S1 are lens findings on `must_show` beats, which the lens is not allowed to patch.
+- 1 is a code PRESENCE_CUT_HIDDEN.
+See open defects 1-2.
 
-s4 needed 52.2 min, 3 rounds and still had 13 S1 open. It is not recorded whether those 52.2 min include the bible and chunk agents, so the comparison with s4 is only rough. Neither arm converged.
+Speed got worse:
 
-The code fixes (B012, P1-4, max-rounds, P1-1, P1-2) work and are tested. What blocks convergence now is the model loop itself, below.
+| Wall | min | min per film min |
+|---|---|---|
+| Preprod only, active | 31.5 | 7.5 |
+| Including the bible/chunk agents (406 s) | 38.3 | 9.1 |
+
+The target is 2.0, and round-1 arm b was 4.98 preprod-only. The single director answer took 24.0 min, 76 % of the
+wall. That Opus subagent spent 99 tool calls dry-running `preprod finish` and `review` on copies before it wrote the
+answer. The task does not ask for that. Lens work was 4.7 min over 2 review rounds, and the 8 code runs about 5 s each.
+
+| | arm b2 (round 2) | arm b (round 1) |
+|---|---|---|
+| verdict | BLOCKED (exit 8) | BLOCKED (exit 8) |
+| S1 open at end, code / lens | 3 (1 / 2) | 12 |
+| S2 open at end | 4 | see round-1 table in git history |
+| r00 keys (S1/S2) | 54 (19/35) | 62 (23/39) |
+| r01 keys (S1/S2); new / repeat / cleared | 9 (3/6); 6 / 3 / 51 | see round-1 table in git history |
+| director answers (wall each) | 1: accepted on attempt 1, 1440 s | 2 (1 rejected), about 12-15 min each plus rejects |
+| lens answers | 21; 9 rejected by the gate, 0 reached the cap | see round-1 table in git history |
+| wall, preprod only (min; per film min) | 31.5; 7.5 | 20.9; 4.98 |
+
+Wall notes:
+- Clock runs from t0 09:59:30 to the end at 14:31:34, minus the usage-limit stop 10:01:31-14:02:06.
+- Director: task written 14:03:50, answer at 14:27:50 (`auto_state.answers[].wall_s` 1440.3).
+- Lens wall is taken from file mtimes, because the logged `wall_s` is negative on runtime -44 (defect fixed in 55134a5c):
+
+| Round | Wave 1 (CH01) | Wave 2 (CH02) | Retry of the gate's rejects | Total |
+|---|---|---|---|---|
+| r00 | 51 s | 41 s | 40 s (4 answers) | 132 s |
+| r01 | 63 s | 38 s | 46 s (5 answers) | 147 s |
+
+- `--wave-size 4` with 3 lenses per chapter runs CH01 and CH02 one after the other. That costs about 40 s per review round.
+- Setup: a fresh copy of the same pre-round-1 inputs (`D:/film-work/wp_p_arms/b2`). Agents were Sonnet for the lenses and Opus for the director. 0 Muse sends.
+
+### What the gates caught in b2 (each would have stayed open with no round left)
+
+| Review | Patch rejected | Gate |
+|---|---|---|
+| r00 continuity CH01 | B005 | RED "holding a steaming mug" |
+| r00 continuity CH01 | B025 | HARD OPENING_STATE_UNLISTED_CHAR |
+| r00 story_flow CH01 | B005 | RED |
+| r00 generability CH01 | B010, B019, B012, B029 | RED: mug, readable text, phone, mechanism stops |
+| r00 continuity CH02 | B049 | RED, pouring |
+| r01 continuity CH01 | B002, B005 | RED: hand on the pinned notice, mug |
+| r01 story_flow CH01 | B005 | RED, mug passed |
+| r01 story_flow CH01 | B025 | HARD UNLISTED_CHAR, Bryce |
+| r01 generability CH01 | B002 | RED |
+| r01 story_flow CH02 | B049 | RED, released object + chain |
+| r01 generability CH02 | B061 | RED, fist on the pinned bag |
+
+Every rejected answer passed on its retry (see open defect 4 for how).
+
+Carrier gate and B002: MISSING_CARRIER B002 is no longer open. The director put the verbatim source captions under the
+caption guard, split across beats where needed. No story-fact caption was dropped.
+
+### Director-task trim (separate change, measured but not run live)
+
+`TASK_S2_DETAIL = False` (4379e8bc) lists only the S1 findings and counts the S2 ones by class. It is off by default,
+because S2 continuity rows carry director work (it breaks `test_auto_loop_converges_on_seeded_s1` when on).
+
+On arm b's r01 task the trim removes 39 of 62 findings, i.e. 11.7 KB of 90 KB (13 %). The beat dump is 45.8 KB (51 %)
+and stays, because the director does film-wide continuity.
+
+The trim would move only the director-answer wall (input side), and by little: in b2 the wall came from output
+(111 ops, 30.5 KB) and from the dry runs. **No change in this run moved the wall down.** The gates moved S1 (12 -> 3)
+and the reject counts; the dry-running director moved the wall up.
 
 ## Commits
 
@@ -21,10 +88,15 @@ The code fixes (B012, P1-4, max-rounds, P1-1, P1-2) work and are tested. What bl
 |---|---|
 | `96bfefb2` | Main fix plus Codex r1 and r2 fixes. Model-patched beats are never templated (B012). P1-4: a still-row rebuild demotes PASS to STALE before drawing and stops on an unreadable verdict file. `--max-rounds` (default 1, persisted in auto_state, 0 honoured). P1-1 project delete path traversal. P1-2 bench_report `--json` through an alias. |
 | `8cbcb90a` | A beat is protected only if a patch wrote one of `preprod.RESTAGE_FIELDS` (action_summary, opening_state, framing, staging). Scene-wide metadata ops (scene_blocking, character_state, story_day) had marked every beat as patched and switched restage off entirely (66/66 in the recompile on runtime -42). **Not Codex-reviewed** (it came after the 2-round cap). |
+| `bc497bc5` | Round 2. Every director patch and lens patch is rated at accept time (`red_gate`, `_patch_red`). Director patches get the new-HARD gate (`hard_gate`, including `__mf_` merge beats). The carrier gate covers dropped story-fact captions and S1 MISSING_CARRIER. The source, whitelist and caption guards run even when op errors exist (one-pass rejection). Per-answer rows are kept in `auto_state.answers`. The possessive is stripped in story-fact names. |
+| `4379e8bc` | The S1-only director task (`TASK_S2_DETAIL`, opt-in; default on = unchanged). The carrier gate judges a merged or split beat on the narration it had. Runtime -44. |
+| `55134a5c` | Metrics only. Lens wall is taken before the gate rewrites the task (it was negative), accepted lens answers are logged, and a re-judged answer is logged once. The gate feedback is no longer written twice into the task. `test_craft_s2_v1` flag-off byte test fixed: it had failed since 96bfefb2 because it was outside the suite selection. |
+| `1dfa435f` | The lens reject cap is counted per review round. It had been counted per film: after 1 round, b2 had 2 rejects on each CH01 lens, so a second round could hit `MAX_REJECTS` on a single reject. |
 
 Runtime tags (local, not pushed):
 - `studio-rt-20261129-42` -> 96bfefb2 (superseded, can be pruned).
-- `studio-rt-20261129-43` -> 8cbcb90a. The arms and the recompile ran on it.
+- `studio-rt-20261129-43` -> 8cbcb90a. The round-1 arms and the recompile ran on it.
+- `studio-rt-20261129-44` -> 4379e8bc. Arm b2 (round 2) ran on it. 55134a5c and 1dfa435f are not in any runtime yet.
 
 ## Decisions and why
 
@@ -109,31 +181,40 @@ Non-bool s3 rules were not carried into arm b: max_cast_in_frame 3, music none, 
 
 **Held prepare flags.** These are kept at their s4 values in both arms, because the arms reuse s4's prepared answers: mf_pipeline_v2, persona_v1, addressee_v1, set_facts_guard_v1, a1_fields_v1, craft_s2_v1, gap_g1_v1.
 
-## Open defects (convergence findings, first is the top blocker)
+## Open defects (after round 2; the first is the top blocker)
 
-1. **One model round cannot fix model-written RED.** WP P stops code from templating patched beats (correct for B012), but then a beat whose model text holds a RED family stays RED. RED_SHOT_OPEN is S1, and with `--max-rounds 1` there is no round left: 3 in arm a, 2 in arm b. In arm b the r01 lens patch itself made B005 and B016 RED.
-   - Proposed fix: rate every director/lens patch at accept time and reject a patch that makes a beat RED. The model then fixes it inside the same round through the existing reject loop (~2 min) instead of a full round.
-   - Owner of the fix: `preprod_director.validate_director_answer` (preprod_director.py:1103) and the review_gate lens patch check.
-   - The recompile marked 62/66 beats as patched, so restage_red can act on only 4 of them. Rating at accept time is effectively the only fix left for model-written RED. The lens check already rejects patches that add HARD AXIS / UNLISTED_CHAR findings, but not ones that raise a RED rating.
-2. **Director patches are not gated for new HARD findings.** Arm a's accepted merge op created OPENING_STATE_UNLISTED_CHAR on `B032__mf_merge`. Lens patches get this check; director patches do not.
-3. **The validator reports errors in two stages.** apply_ops reports all op errors, but source_guard, _whitelist_guard and _caption_guard run only once the op errors are clean (preprod_director.py:844-846). Arm a was rejected twice in a row (listener_side, then caption fact). Run the guards on an otherwise valid answer too, so one rejection lists everything.
-4. **MISSING_CARRIER B002 conflicts with the caption guard (and arm a also lost the B001 "Bryce" caption to it).** The finding asks for on-screen text carrying 'notice' and the name. The caption guard wants verbatim source text in at most 64 characters, and the arm a director could not fit it, so it dropped the caption. Same S1 in both arms. The code S1 is unfixable by the model as specified.
-5. **The director task is too big for the wall budget.** About 90 KB and 113+ ops, with ~12-15 min per Opus answer. One whole-film director answer is most of the 8-min budget by itself. The task could be split per chapter in parallel (like the lens tasks), or limited to the open-finding beats.
-6. **Lens patch write path skips finish.** After the r01 lens harvest, shots_manifest is re-rated at review time, but preprod_report is still the one from the director finish. restaged [] and skipped [] do not describe the final state, so a reader of preprod_report gets a stale restage picture. Not a correctness bug in the gate, but misleading.
-7. 8cbcb90a has had no independent review.
+1. **Lens S1 on a `must_show` beat cannot be fixed by the lens.** Open: generability SMALL_PROP_CLOSEUP_MOTION B010 (the knuckles tighten on the mug) and SMALL_PROP_HANDS_CLOSEUP B046 (the glove goes on). In both, the lens wrote `patch: null` because the beat is a must_show. Only the director (must_show / framing) or a rule can close them.
+   - Proposed fix: either (a) a lens finding on a must_show beat that carries no patch goes to the director as an S1 work item (it never blocks the lens), or (b) the generability lens rates a must_show hand action S2 when the beat is framed so the action reads (the code RED rating already covers hands).
+   - Where: `preprod_review` S1 judgement.
+2. **Code S1 PRESENCE_CUT_HIDDEN B032 remains** (a repeat from r00). The director answered with Medium Shots on B014/B034/B038/B059 but left B032. This is the one code S1 a second director round would get.
+3. **The director answer takes 24 min because it dry-runs the pipeline.** The general-purpose Opus subagent copied the project, ran `validate_director_answer`, `preprod finish` and `review --code-only`, and iterated (99 tool calls) before it wrote the answer. Quality was high (first-try accept, 0 HARD, 0 RED), but this is 76 % of the wall.
+   - Lever: the printed subagent prompt (or the task's `## Answer` section) says "write the answer; do not run the pipeline - the reject loop judges it in seconds". Measure that against the reject loop's extra attempts (about 1.5-3 min each).
+   - The S1-only trim (13 % of the task) is the smaller lever.
+4. **The gates push lenses to drop findings instead of fixing them.** After a RED rejection, most lens retries dropped the finding (B002, B005, B025) rather than writing a non-RED patch. The issue (who holds the mug; a props line "under Andre's scarred right hand" that contradicts the action; props is not a patchable field) stays in the beat with no finding.
+   - Candidate fix: a finding dropped on a beat whose patch was rejected is re-raised as S2 with the rejection text, so the director sees it.
+5. **Lens waves run in series.** `--wave-size 4` with 3 lenses per chapter puts CH02 in a second wave, about 40 s per review round. Wave size 6, or waves counted per chapter, would run them together.
+6. **Fixes not yet in a runtime:** 55134a5c (lens wall, double feedback) and 1dfa435f (per-round reject cap). The next arm needs runtime -45 or later.
+7. **Lens patch write path skips finish** (from round 1, unchanged).
+8. Codex has not reviewed round 2 (out of credits); 8cbcb90a is also unreviewed.
+9. Leftover on disk: `D:/film-work/_rt/_retired` (2 small manifest files). Deleting it was denied in this session.
+
+Closed in round 2 (round-1 defects):
+- Model-written RED is rejected at accept time.
+- Director patches get the new-HARD gate.
+- One-pass rejection: guard errors are reported together with op errors.
+- B002 carrier vs the caption guard: B002 is carried and nothing was dropped.
 
 ## Test commands (short output)
 
 ```
-cd src/muse_studio && python -m pytest -q -p no:cacheprovider tests/test_wp_p_preprod_converge.py tests/test_gap_g8_v1.py tests/test_project_manager.py
-83 passed, 1 warning in 14.96s
-python -m pytest -q -p no:cacheprovider tests/test_bench_report.py      (repo root)
-17 passed in 2.33s
-preprod suite touched, rerun on HEAD 8cbcb90a code (repo root, STUDIO_RUNTIME_MANIFEST unset):
-T=src/muse_studio/tests; python -m pytest -q -p no:cacheprovider $T/test_autoprod_zero_talk.py $T/test_director_wiring_invariants.py \n  $T/test_gap_g1_motif.py $T/test_gap_g8_v1.py $T/test_kf_staging.py $T/test_preprod_axis.py $T/test_preprod_fast.py $T/test_preprod_review.py \n  $T/test_preprod_waves.py $T/test_review_s1_v1.py $T/test_scene_row_review_v1.py $T/test_stale_lock_d33.py $T/test_wp_mf2_preprod.py \n  $T/test_wp_mf_preprod_carry.py $T/test_wp_mf_preprod_director.py $T/test_wp_p_preprod_converge.py $T/test_project_manager.py tests/test_bench_report.py
-470 passed, 1 warning in 125.51s
+python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_wp_p_preprod_converge.py      (repo root)
+35 passed
+python -m pytest -q src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2" -p no:cacheprovider
+748 passed, 3347 deselected, 1 warning in 94.87s        (on 1dfa435f)
+round-1 touched-suite list (see git history of this file) on 4379e8bc: 518 passed, 1 warning in 146.97s
+arm b2: source wp_p_rt44.env && $RTPY -m muse_studio.cli preprod auto D:/film-work/wp_p_arms/b2 \
+  --audio-mode native_drama --cinematic-cutaways --wave-size 4 --max-rounds 1        -> exit 8 BLOCKED, S1 3
 ```
-
 
 ## Codex review (2 rounds = cap; r2 on gpt-6.2-astra high)
 
@@ -147,9 +228,9 @@ T=src/muse_studio/tests; python -m pytest -q -p no:cacheprovider $T/test_autopro
 
 ## Next step
 
-The coordinator decides whether a WP P2 takes defects 1-3. Proposed order:
-1. Accept-time rating and HARD gate for director and lens patches (defects 1 and 2).
-2. One-pass validator errors (defect 3).
-3. Resolve the MISSING_CARRIER vs caption guard conflict (defect 4).
+The coordinator decides whether a P3 runs. Proposed order, by effect on the done-criteria:
+1. Defect 3 (the director's dry runs). This is the only lever that can bring the wall near 2 min per film min.
+2. Defects 1 and 2: must_show lens S1, and PRESENCE_CUT_HIDDEN after the director pass.
+3. Defect 5 (wave size), a run flag.
 
-Then re-run both arms from the same copies. The copies and their r00/r01 answers are kept in `D:/film-work/wp_p_arms`, and the arm metrics script is `arm_metrics.py` in this session's scratchpad. Defect 5 (director task size) is the wall-time lever once the arms converge.
+Then cut a new runtime (defect 6) and re-run arm b from the same pre-round-1 copy. The arm copies are in `D:/film-work/wp_p_arms` (b2 = round 2).
