@@ -277,3 +277,85 @@ def test_the_unconfirmed_marker_file_still_holds_a_finished_producer(tmp_path):
     D = _journals(tmp_path, _real_entry(_job_dir(tmp_path)))
     (D / "round_0" / f"tree_unconfirmed-{hashlib.sha1(b'k1').hexdigest()[:16]}.flag").write_text("", encoding="utf-8")
     assert _both(D) == (False, True)
+
+
+# -- Codex r2 R4: a still held at its last attempt is not capped before its reconciled kf-check is read.
+def _held_still(w, jd="j-held"):
+    def exec_wave(wd, prefix="j-"):
+        if wd["kind"] != "stills":
+            return type(w).exec_wave(w, wd, prefix)
+        w.sent.append({"wave": wd})
+        return {"state": "DONE", "account": "A", "job_dir": jd, "children": [(i, "AMBIGUOUS") for i in wd["ids"]]}
+    w.exec_wave = exec_wave
+    return jd
+
+
+def _reconciling_lane(w, jd, take):
+    def lane_cmd(argv):
+        w.lane_calls.append(list(argv))
+        if "recover-result" in argv:
+            d = w.film / "takes" / "jobs" / jd
+            d.mkdir(parents=True, exist_ok=True)
+            take.parent.mkdir(parents=True, exist_ok=True)
+            take.write_bytes(b"recovered")
+            (d / "kf_check.json").write_text(json.dumps({"status": "RUN", "reason": "r", "results": [
+                {"slot_id": "S1", "shot_id": "S1", "path": str(take), "verdict": "PASS", "notes": []}]}), "utf-8")
+        return 0, "{}"
+    return lane_cmd
+
+
+@pytest.mark.parametrize("ws_on", [False, True])
+def test_a_still_held_at_its_last_attempt_takes_its_reconciled_pass(tmp_path, ws_on):
+    w = _flag(World(tmp_path, max_attempts_per_shot=1), ws_on)
+    jd = _held_still(w)
+    n = {"c": 0}
+
+    def custody(j, info):
+        if j != jd:
+            return True, ""
+        n["c"] += 1
+        return n["c"] > 1, ""
+    w.custody = custody
+    out, code = w.go(lane_cmd=_reconciling_lane(w, jd, w.film / "stills" / "S1_late.png"))
+    assert (code, out["code"]) == (0, "DONE"), (out, w.attention())
+    assert out["items"] == {"stills": {"S1": "PASS"}, "video": {"V1": "PASS"}}
+
+
+@pytest.mark.parametrize("ws_on", [False, True])
+def test_a_still_held_at_its_last_attempt_stays_pending_while_it_is_held(tmp_path, ws_on):
+    w = _flag(World(tmp_path, max_attempts_per_shot=1), ws_on)
+    jd = _held_still(w)
+    w.custody = lambda j, info: (j != jd, "")
+    out, code = w.go()
+    assert out["code"] == "STOP_HELD" and "S1" in out["held"], out
+    assert w.state()["stills"]["S1"]["status"] == "PENDING"      # never CAPPED over an unread result
+    assert w.state()["video"]["V1"]["status"] == "PENDING"
+
+
+# -- Codex r2 R6: no STOP_HELD on hold age alone; the custody is looked at once more first.
+def test_a_late_hold_is_checked_once_more_before_the_run_stops(tmp_path):
+    w = _flag(World(tmp_path, stills=(), video=("V1",), needs={}, reconcile_settle_s=60, held_max_wait_s=100))
+    w.video_script["V1"] = ["LANE_CUSTODY_AMBIGUOUS"]
+    checks = []
+
+    def custody(j, info):
+        checks.append(w.clock())
+        if len(checks) == 1:         # a slow check that began before the limit: the job clears while it runs, and the
+            w.clock.t += 45          # next check is not due yet when the run finds nothing else to send
+            return False, ""
+        w.report["failed_or_missing"] = []
+        w.report["passed_clips"]["V1"] = "x.mp4"
+        (w.muse / "qc_audit_report.json").write_text(json.dumps(w.report), encoding="utf-8")
+        return True, ""
+    w.custody = custody
+    out, code = w.go()
+    assert (code, out["code"]) == (0, "DONE") and not out["held"], (out, checks, w.clock.sleeps)
+    assert w.clock.sleeps == [60]
+
+
+def test_a_late_hold_that_is_still_held_stops_after_that_one_check(tmp_path):
+    w = _flag(World(tmp_path, stills=(), video=("V1", "V2"), needs={}, wave_size=1))
+    w.video_script["V1"] = ["LANE_CUSTODY_AMBIGUOUS"]
+    w.custody = lambda j, info: ("V1" not in (info.get("slots") or []), "")
+    out, code = w.go()
+    assert out["code"] == "STOP_HELD" and out["held"] == ["V1"]

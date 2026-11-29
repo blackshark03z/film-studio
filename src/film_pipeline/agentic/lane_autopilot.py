@@ -614,6 +614,7 @@ class Ctx:
         # timeout on and the per-round full QC off (final_audit is the one full QC).
         bible = _read_json(self.muse / "story_bible.json", {})
         self.ws_on = WS.enabled(bible)
+        self._late_checked: Set[str] = set()   # held keys looked at by a check that began past held_max_wait_s
         self._audited = False   # a full qc-audit ran in this process (WAVE_SCHEDULER_V1: one even on a stop)
         if self.ws_on:
             cfg.update(streaming=True, pull=True, retry_variants=False)
@@ -1404,7 +1405,7 @@ class Ctx:
         """(stills, video) ready to send now: not in flight, not held. Round mode: stills first, else video."""
         held = self._held_ids()
         for i, it in self.stills.items():   # a still PENDING at its cap can never be sent again
-            if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts:
+            if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts                     and i not in held:      # a held one has a result still to be read (_consume_reconciled decides)
                 self.set_status("stills", i, "CAPPED", "KF_CHECK_UNRESOLVED")
         s = [i for i, it in self.stills.items() if it["status"] == "PENDING" and not it["pending"] and i not in held]
         s = [i for i in s if self._review_gate(i)]   # GATE_WP: scene keyframes wait for the preprod review
@@ -2271,6 +2272,7 @@ class Ctx:
             now = self.now()
             if now < h["next_try"]:
                 continue
+            self._late_checked.update(k for k in keys if now - st["held"][k]["since"] >= cfg["held_max_wait_s"])
             if now - h["since"] >= cfg["held_max_wait_s"]:
                 if not self.ws_on:
                     self.stop("STOP_HELD", f"{jd} still not clear after {int(now - h['since'])} s", sids)
@@ -2669,8 +2671,15 @@ class Ctx:
             if not (s or v):
                 if st["held"]:
                     if self.ws_on:   # WAVE_SCHEDULER_V1: the stop deferred by reconcile_held, now that nothing else can go
-                        late = sorted({str(h.get("sid") or k) for k, h in st["held"].items()
-                                       if self.now() - h["since"] >= cfg["held_max_wait_s"]})
+                        old = [(k, h) for k, h in st["held"].items()
+                               if self.now() - h["since"] >= cfg["held_max_wait_s"]]
+                        unlooked = {h["job_dir"] for k, h in old if k not in self._late_checked}
+                        if unlooked:   # never stop on hold age alone: it may have cleared since the last check
+                            for h in st["held"].values():
+                                if h["job_dir"] in unlooked:
+                                    h["next_try"] = self.now()
+                            continue
+                        late = sorted({str(h.get("sid") or k) for k, h in old})
                         if late:
                             self.stop("STOP_HELD", f"held past held_max_wait_s and nothing else to send: "
                                       f"{','.join(late)}", late)
