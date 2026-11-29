@@ -9,7 +9,9 @@ Branch `claude/wp-p-preprod-100c24`. Not merged, not pushed.
 - arm a (s4 flags): 10 S1 open.
 - arm b (s3 flags): 12 S1 open.
 
-Active wall time was 23.8 and 20.9 min, i.e. 5.7 and 5.0 wall min per film min (4.2 film min) against the 2.0 target. That is better than s4 (52.2 min, 3 rounds, 13 S1 open), but not converged.
+Active wall time was 23.8 and 20.9 min, i.e. 5.7 and 5.0 wall min per film min (4.2 film min) against the 2.0 target. These figures are **preprod-only and exclude the bible and chunk agents** (about 6.8 min, `agents_total_est` 406 s in s4); counting those agents gives about 7.3 and 6.6.
+
+s4 needed 52.2 min, 3 rounds and still had 13 S1 open. It is not recorded whether those 52.2 min include the bible and chunk agents, so the comparison with s4 is only rough. Neither arm converged.
 
 The code fixes (B012, P1-4, max-rounds, P1-1, P1-2) work and are tested. What blocks convergence now is the model loop itself, below.
 
@@ -18,7 +20,7 @@ The code fixes (B012, P1-4, max-rounds, P1-1, P1-2) work and are tested. What bl
 | SHA | What |
 |---|---|
 | `96bfefb2` | Main fix plus Codex r1 and r2 fixes. Model-patched beats are never templated (B012). P1-4: a still-row rebuild demotes PASS to STALE before drawing and stops on an unreadable verdict file. `--max-rounds` (default 1, persisted in auto_state, 0 honoured). P1-1 project delete path traversal. P1-2 bench_report `--json` through an alias. |
-| `8cbcb90a` | A beat is protected only if a patch wrote one of `preprod.RESTAGE_FIELDS` (action_summary, opening_state, framing, staging). Scene-wide metadata ops (scene_blocking, character_state, story_day) had marked every beat as patched and switched restage off entirely (66/66 in the recompile). **Not Codex-reviewed** (it came after the 2-round cap). |
+| `8cbcb90a` | A beat is protected only if a patch wrote one of `preprod.RESTAGE_FIELDS` (action_summary, opening_state, framing, staging). Scene-wide metadata ops (scene_blocking, character_state, story_day) had marked every beat as patched and switched restage off entirely (66/66 in the recompile on runtime -42). **Not Codex-reviewed** (it came after the 2-round cap). |
 
 Runtime tags (local, not pushed):
 - `studio-rt-20261129-42` -> 96bfefb2 (superseded, can be pruned).
@@ -67,6 +69,7 @@ Setup:
 | rejected answers | director r01 x2, lens x1 | director r01 x1, lens x1 | - |
 
 Notes on the numbers:
+- **Arm a's director needed 3 answers.** The coordinator capped retries at 2, but the pipeline's own `MAX_REJECTS = 3` allows 3 answers before BLOCKED. Two answers were rejected and the third was accepted. To pass the caption guard, that answer dropped two captions: "Bryce" (B001) and "notice" (B002).
 - Wall time excludes a usage-limit stop from 07:56:55 to 09:02:25 that hit both arms. Each arm's time = time before the stop + time after the resume.
 - The arms start from prepared bible and chunk answers. A full preprod adds those agents: in s4 the estimate was 406 s (`agents_total_est`).
 - Time sink: director r01 (Opus, ~90 KB task, 113-116 ops). The first answer took ~12 min in arm a, and arm b's ran ~15 min before the stop. Each rejected answer costs another 1.5-3 min. Lens rounds take ~1 min wall, and finish/compile under 10 s.
@@ -110,10 +113,11 @@ Non-bool s3 rules were not carried into arm b: max_cast_in_frame 3, music none, 
 
 1. **One model round cannot fix model-written RED.** WP P stops code from templating patched beats (correct for B012), but then a beat whose model text holds a RED family stays RED. RED_SHOT_OPEN is S1, and with `--max-rounds 1` there is no round left: 3 in arm a, 2 in arm b. In arm b the r01 lens patch itself made B005 and B016 RED.
    - Proposed fix: rate every director/lens patch at accept time and reject a patch that makes a beat RED. The model then fixes it inside the same round through the existing reject loop (~2 min) instead of a full round.
-   - Owner of the fix: preprod_director.validate_director_answer and the review_gate lens patch check. The lens check already rejects patches that add HARD AXIS / UNLISTED_CHAR findings, but not ones that raise a RED rating.
+   - Owner of the fix: `preprod_director.validate_director_answer` (preprod_director.py:1103) and the review_gate lens patch check.
+   - The recompile marked 62/66 beats as patched, so restage_red can act on only 4 of them. Rating at accept time is effectively the only fix left for model-written RED. The lens check already rejects patches that add HARD AXIS / UNLISTED_CHAR findings, but not ones that raise a RED rating.
 2. **Director patches are not gated for new HARD findings.** Arm a's accepted merge op created OPENING_STATE_UNLISTED_CHAR on `B032__mf_merge`. Lens patches get this check; director patches do not.
-3. **The validator reports errors in two stages.** apply_ops reports all op errors, but source_guard, _whitelist_guard and _caption_guard run only once the op errors are clean (preprod_director.py:843-846). Arm a was rejected twice in a row (listener_side, then caption fact). Run the guards on an otherwise valid answer too, so one rejection lists everything.
-4. **MISSING_CARRIER B002 conflicts with the caption guard.** The finding asks for on-screen text carrying 'notice' and the name. The caption guard wants verbatim source text in at most 64 characters, and the arm a director could not fit it, so it dropped the caption. Same S1 in both arms. The code S1 is unfixable by the model as specified.
+3. **The validator reports errors in two stages.** apply_ops reports all op errors, but source_guard, _whitelist_guard and _caption_guard run only once the op errors are clean (preprod_director.py:844-846). Arm a was rejected twice in a row (listener_side, then caption fact). Run the guards on an otherwise valid answer too, so one rejection lists everything.
+4. **MISSING_CARRIER B002 conflicts with the caption guard (and arm a also lost the B001 "Bryce" caption to it).** The finding asks for on-screen text carrying 'notice' and the name. The caption guard wants verbatim source text in at most 64 characters, and the arm a director could not fit it, so it dropped the caption. Same S1 in both arms. The code S1 is unfixable by the model as specified.
 5. **The director task is too big for the wall budget.** About 90 KB and 113+ ops, with ~12-15 min per Opus answer. One whole-film director answer is most of the 8-min budget by itself. The task could be split per chapter in parallel (like the lens tasks), or limited to the open-finding beats.
 6. **Lens patch write path skips finish.** After the r01 lens harvest, shots_manifest is re-rated at review time, but preprod_report is still the one from the director finish. restaged [] and skipped [] do not describe the final state, so a reader of preprod_report gets a stale restage picture. Not a correctness bug in the gate, but misleading.
 7. 8cbcb90a has had no independent review.
@@ -125,7 +129,9 @@ cd src/muse_studio && python -m pytest -q -p no:cacheprovider tests/test_wp_p_pr
 83 passed, 1 warning in 14.96s
 python -m pytest -q -p no:cacheprovider tests/test_bench_report.py      (repo root)
 17 passed in 2.33s
-preprod suite touched (after 8cbcb90a): 470 passed, 1 warning in 188.25s
+preprod suite touched, rerun on HEAD 8cbcb90a code (repo root, STUDIO_RUNTIME_MANIFEST unset):
+T=src/muse_studio/tests; python -m pytest -q -p no:cacheprovider $T/test_autoprod_zero_talk.py $T/test_director_wiring_invariants.py \n  $T/test_gap_g1_motif.py $T/test_gap_g8_v1.py $T/test_kf_staging.py $T/test_preprod_axis.py $T/test_preprod_fast.py $T/test_preprod_review.py \n  $T/test_preprod_waves.py $T/test_review_s1_v1.py $T/test_scene_row_review_v1.py $T/test_stale_lock_d33.py $T/test_wp_mf2_preprod.py \n  $T/test_wp_mf_preprod_carry.py $T/test_wp_mf_preprod_director.py $T/test_wp_p_preprod_converge.py $T/test_project_manager.py tests/test_bench_report.py
+470 passed, 1 warning in 125.51s
 ```
 
 
