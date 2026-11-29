@@ -10,6 +10,14 @@ baseline, and every measurement says which change it isolates.
 1. Scope: lift the freeze for exactly WP P + WP S + WP D below (recommended), or P only (retro (a)+(b)) and decide
    the rest from its numbers.
 2. Accounts: done 2026-11-29 (Owner added 4; 5 FREE in the broker, 3 more READY once WP S closes the stale s2 leases).
+3. Separate experiment E1 (Owner 2026-11-29, outside the P+S+D ship scope): **segmented pipeline**. Today preprod
+   runs for the whole film (director answer ~24 min on a ~90 KB task) before any still or video starts, while the
+   Muse accounts sit idle. E1 = one film-wide bible step, then preprod per segment (chapter or ~1 film min) in a
+   pipeline: segment n renders video while segment n+1 is in preprod/stills. Expected: smaller, parallel director
+   tasks and preprod hidden behind video wait. Risk: continuity across segment edges (props, character state, story
+   facts). Video itself is already parallel per shot across accounts (wave_scheduler), so E1 adds no render
+   capacity. Measured first (speed lane, no change to the ship path); it enters the ship config only on a new Owner
+   decision with the numbers.
 Everything else (HOW, order, reviews, Muse sends) is delegated.
 
 ## 2. Steps (<= 7)
