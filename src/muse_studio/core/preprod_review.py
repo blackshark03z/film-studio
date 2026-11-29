@@ -27,7 +27,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from . import preprod as P
@@ -370,6 +370,39 @@ def _presence_hidden_findings(bible: Dict[str, Any], manifest: Optional[Dict[str
                 "the cut makes the partner pop in and out. Restage as a two-shot, or give this shot an edge presence "
                 "(mark the neighbour on the subject's depth band)", s.get("shot_id")))
     return out
+
+
+def _source_id(bid: str) -> str:
+    """The source beat of a compiled shot's beat id: a director-pass fill (``<beat>__dp_...``) belongs to its anchor."""
+    return bid.split("__dp_", 1)[0]
+
+
+def shot_code_findings(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
+                       audio_mode: str = "native_drama", cinematic_cutaways: bool = False
+                       ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """WP P round 4: the code findings that exist only on compiled shots (PRESENCE_CUT_HIDDEN), computed in memory the
+    way `finish` builds them - the director pass (when on), then the compiler - so a patch can be judged on what its
+    beats will compile to. Round 3's accepted director patch reframed four beats into singles next to two-shots and the
+    beat-level gate could not see it. Beat ids are mapped back to their source beat (a fill counts for its anchor).
+    Returns (findings, error): a director pass / compile failure is ([], its message), so a gate can reject a patch
+    whose beats no longer compile while the beats before it did."""
+    bible = copy.deepcopy(dict(bible))
+    if not _blk.enabled(bible):
+        return [], None
+    work = copy.deepcopy([dict(b) for b in beats])
+    try:
+        if _dw.enabled(bible):
+            work = _dw.direct(bible, work, {})["beats"]
+        manifest = ScreenplayCompiler.compile_shots(bible=bible, beats=work, audio_mode=audio_mode, strict_bible=False,
+                                                    cinematic_cutaways=cinematic_cutaways)
+    except Exception as exc:   # noqa: BLE001 - a gate reports a compile failure, it never crashes the loop
+        return [], f"{type(exc).__name__}: {str(exc)[:200]}"
+    out = []
+    for f in _presence_hidden_findings(bible, manifest):
+        if f.get("beat_id") is not None:
+            f = {**f, "beat_id": _source_id(str(f["beat_id"]))}
+        out.append(f)
+    return out, None
 
 
 def _unsure_segments(project_dir: Path) -> List[str]:
@@ -1179,18 +1212,22 @@ def _patch_red(new: Dict[str, Any], values: Dict[str, Any], bible: Dict[str, Any
 
 
 _PATCH_REJECTED = "patch rejected"
-_FEEDBACK_MARK = "## Gate feedback: patches rejected (answer this file again)"
+_FEEDBACK_MARK = "## Gate feedback: answer rejected, every error listed (answer this file again)"
 
 
 def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any]], idx: Dict[str, int],
                       work: Dict[str, Dict[str, Any]], bible: Dict[str, Any], applied: set, patching: Sequence[str],
-                      waivers: Optional[Dict[str, str]]) -> List[str]:
+                      waivers: Optional[Dict[str, str]], audio_mode: str = "native_drama",
+                      cinematic_cutaways: bool = False) -> List[str]:
     """D31: run the deterministic beat checks (axis, opening_state cast, location, staging ...) on the beat as the patch
     would leave it, before the patch is ever applied. A patch that adds a HARD finding the beat did not have is
-    rejected; `work` carries the patches accepted so far, so two patches on one beat are judged together."""
+    rejected; `work` carries the patches accepted so far, so two patches on one beat are judged together.
+    WP P round 4: a HARD finding the patch adds on a neighbour counts too, and so does one on the compiled shots of any
+    beat (PRESENCE_CUT_HIDDEN: a single next to a two-shot); every added finding is named, not only the first."""
     out: List[str] = []
     if lens not in patching:
         return out
+    shots_now: Optional[set] = None   # (beat, class) HARD shot findings of the beats with the accepted patches
     for i, f in enumerate(data.get("findings") or []):
         if not f.get("patch"):
             continue
@@ -1209,18 +1246,34 @@ def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any
         new = {**cur, **values}
         after = around[:j - lo] + [new] + around[j - lo + 1:]
         known = set(_hard_on_beat(around, bible, bid))
-        added = [x for x in _hard_on_beat(after, bible, bid) if x not in known]
+        added = [(bid, c, x) for c, x in _hard_on_beat(after, bible, bid) if (c, x) not in known]
+        for nb in (b2 for b2 in around if b2["beat_id"] != bid):   # LOCATION_JUMP lands on the next beat
+            near = {c for c, _ in _hard_on_beat(around, bible, nb["beat_id"])}
+            added += [(nb["beat_id"], c, x) for c, x in _hard_on_beat(after, bible, nb["beat_id"]) if c not in near]
+        shots_new: Optional[Dict[Tuple[str, str], str]] = None
+        if not added and _blk.enabled(bible):
+            if shots_now is None:
+                found, _ = shot_code_findings(bible, [work.get(b["beat_id"], b) for b in beats], audio_mode,
+                                              cinematic_cutaways)
+                shots_now = {(f["beat_id"], f["class"]) for f in found if f["severity"] == "HARD"}
+            found, _ = shot_code_findings(bible, [new if b["beat_id"] == bid else work.get(b["beat_id"], b)
+                                                  for b in beats], audio_mode, cinematic_cutaways)
+            shots_new = {(f["beat_id"], f["class"]): str(f["finding"]) for f in found if f["severity"] == "HARD"}
+            added = [(k[0], k[1], x) for k, x in sorted(shots_new.items()) if k not in shots_now]
         red = _patch_red(new, values, bible)
         if added:
-            out.append(f"findings[{i}]: {_PATCH_REJECTED}: it would add HARD {added[0][0]} on {bid} "
-                       f"({added[0][1][:140]}). Give a patch that keeps the bible (axis_gaze, characters_present, "
-                       "location), or patch null")
+            out.append(f"findings[{i}]: {_PATCH_REJECTED}: it would add HARD "
+                       + "; ".join(f"{c} on {b2} ({x[:200]})" for b2, c, x in added)
+                       + ". Give a patch that keeps the bible (axis_gaze, characters_present, location) and the "
+                       "partner in frame, or patch null")
         elif red:
             out.append(f"findings[{i}]: {_PATCH_REJECTED}: it would leave {bid} RED: {'; '.join(red)}. Code never "
                        "restages a beat a patch wrote, so rewrite that field without it (the hands and the prop out "
                        "of view, no readable text, no moving small object), or patch null")
         else:
             work[bid] = new
+            # the accepted patch is part of the film the next patch is judged on
+            shots_now = set(shots_new) if shots_new is not None else None
     return out
 
 
@@ -1239,8 +1292,8 @@ def _task_feedback(task: Any, lines: List[str]) -> None:
         pass
 
 
-def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bible: Dict[str, Any]
-                            ) -> Dict[str, Any]:
+def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bible: Dict[str, Any],
+                            audio_mode: str = "native_drama", cinematic_cutaways: bool = False) -> Dict[str, Any]:
     state = P._read_json(review_dir(project_dir) / "review_state.json")
     beat_ids = {b["beat_id"]: b.get("chapter_id") for b in beats}
     char_ids = {c["id"] for c in bible.get("characters") or []}
@@ -1298,10 +1351,12 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
                 if why:
                     f.update({"class": "COVERAGE_ELSEWHERE", "severity": "WARN", "patch": None,
                               "finding": f"{why} (the lens saw one chapter): {str(f['finding']).strip()[:160]}"})
-            errs.extend(_patch_rejections(data, t["lens"], beats, idx, work, bible, applied, patching, waivers))
-        _task_feedback(t.get("task"), [e for e in errs if _PATCH_REJECTED in e])
+            errs.extend(_patch_rejections(data, t["lens"], beats, idx, work, bible, applied, patching, waivers,
+                                          audio_mode, cinematic_cutaways))
+        # WP P round 4: the retry task lists every error of the answer (schema errors too), never only the first six
+        _task_feedback(t.get("task"), errs)
         if errs:
-            rejected[path.name] = errs[:6]
+            rejected[path.name] = errs
         else:
             ok.append(data)
     return {"ok": ok, "missing": missing, "rejected": rejected}
@@ -1612,7 +1667,7 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
     if not code_only:
         if not (review_dir(project_dir) / "review_state.json").is_file():
             review_prepare(project_dir)
-        val = validate_review_answers(project_dir, beats, bible)
+        val = validate_review_answers(project_dir, beats, bible, audio_mode, cinematic_cutaways)
         report["lens_answers"] = {"ok": len(val["ok"]), "missing": val["missing"], "rejected": val["rejected"]}
         if s1 and (val["missing"] or val["rejected"]):   # the answers that did arrive already block
             carried = _merge_lens_rows(

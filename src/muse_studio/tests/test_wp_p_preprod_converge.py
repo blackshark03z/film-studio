@@ -731,3 +731,104 @@ def test_lens_reject_count_stops_at_the_cap_on_resume():
     assert counts[:pd.MAX_REJECTS + 1] == list(range(1, pd.MAX_REJECTS + 2))
     assert counts[pd.MAX_REJECTS + 1:] == [pd.MAX_REJECTS + 1] * 3
     assert st["rejects"]["r01/review_continuity_CH01.json"] == pd.MAX_REJECTS + 1
+
+
+# ------------------------------------------------------------------ round 4: no new S1, every error back, enum spec
+def _presence_case(tmp_path):
+    """Round 3 B014/S014: the director turned the NEXT beat (B015) into a two-shot, so the unchanged single B014 kept
+    its partner off-frame next to a shot showing both - a new PRESENCE_CUT_HIDDEN only the compiled shots show.
+    Here: every beat a one-person Medium Close-up (no presence finding), then B004 becomes a two-shot."""
+    P, _, _ = _finished(tmp_path)
+    beats, bible = _load(P, "beats.json"), _load(P, "story_bible.json")
+    names = {c["id"]: c["name"] for c in bible["characters"]}
+
+    def single(i, b):
+        who = "CHAR_ANDRE" if i % 2 else "CHAR_BRYCE"
+        first = names[who].split()[0]
+        return dict(b, framing="Medium Close-up", characters_present=[who], addressee=None, blocking=None,
+                    speaker=names[who] if b.get("speaker") else None,
+                    opening_state=f"{first} stands still, eyes steady.", action_summary=f"{first} breathes slowly.")
+    before = [single(i, b) for i, b in enumerate(beats)]
+    after = [dict(b) for b in before]
+    after[3] = dict(after[3], framing="Medium Two-Shot", characters_present=["CHAR_ANDRE", "CHAR_BRYCE"],
+                    opening_state="Andre and Bryce stand side by side.")
+    return P, bible, before, after
+
+
+def test_hard_gate_rejects_a_new_presence_finding_on_an_unchanged_neighbour(tmp_path):
+    P, bible, before, after = _presence_case(tmp_path)
+    assert pd.R.shot_code_findings(bible, before) == ([], None)
+    errs = pd.hard_gate(bible, before, bible, after)
+    hit = sorted(e.split(":")[0] for e in errs if "PRESENCE_CUT_HIDDEN" in e)
+    assert hit == ["B005", "B006"]   # neither beat was edited: the two-shot on B004 made them pop
+    assert all("Restage as a two-shot" in e for e in errs if "PRESENCE_CUT_HIDDEN" in e)
+    assert pd.hard_gate(bible, before, bible, before) == []   # a clean answer passes
+    # a finding the film already had on that beat is not this patch's
+    assert not [e for e in pd.hard_gate(bible, after, bible, after) if "PRESENCE" in e]
+
+
+def test_hard_gate_without_shot_checks_misses_it(tmp_path, monkeypatch):
+    """The round-3 gate (beat checks only) accepted this answer: the test above fails without shot_code_findings."""
+    P, bible, before, after = _presence_case(tmp_path)
+    monkeypatch.setattr(pd.R, "shot_code_findings", lambda *a, **k: ([], None))
+    assert not [e for e in pd.hard_gate(bible, before, bible, after) if "PRESENCE" in e]
+
+
+def test_hard_gate_rejects_a_patch_whose_beats_no_longer_compile(monkeypatch):
+    calls = iter([([], None), ([], "ValueError: no shots")])
+    monkeypatch.setattr(pd.R, "shot_code_findings", lambda *a, **k: next(calls))
+    monkeypatch.setattr(pd.R, "code_checks", lambda *a, **k: [])
+    errs = pd.hard_gate({}, [{"beat_id": "B1"}], {}, [{"beat_id": "B1"}])
+    assert errs and "no longer compile" in errs[0]
+
+
+def test_lens_patch_gate_rejects_a_new_presence_finding(tmp_path):
+    P, bible, before, after = _presence_case(tmp_path)
+    idx = {b["beat_id"]: i for i, b in enumerate(before)}
+    patch = {"framing": "Medium Two-Shot", "characters_present": ["CHAR_ANDRE", "CHAR_BRYCE"],
+             "opening_state": "Andre and Bryce stand side by side."}
+    data = {"findings": [{"beat_id": "B004", "class": "X", "severity": "WARN", "finding": "x", "patch": patch}]}
+    work: dict = {}
+    errs = pd.R._patch_rejections(data, "continuity", before, idx, work, bible, set(), pd.R.LENSES, None)
+    assert len(errs) == 1 and "PRESENCE_CUT_HIDDEN on B005" in errs[0] and "PRESENCE_CUT_HIDDEN on B006" in errs[0]
+    assert work == {}   # the rejected patch is not part of the film the next patch is judged on
+    clean = {"findings": [{"beat_id": "B004", "class": "X", "severity": "WARN", "finding": "x",
+                           "patch": {"camera_angle": "eye level"}}]}
+    assert pd.R._patch_rejections(clean, "continuity", before, idx, work, bible, set(), pd.R.LENSES, None) == []
+    assert "B004" in work
+
+
+def test_director_rejection_lists_every_error_in_the_task_and_on_the_wait_line(tmp_path):
+    P, _, _ = _finished(tmp_path)
+    errs = [f"ops[{i}] (scene_blocking): marks must map character ids to {{side: left|right}}" for i in range(55)]
+    kept = pd.director_answer(P, 1).with_suffix(".rejected1.json")
+    text = pd.write_director_task(P, 1, [], rejected=errs, max_rounds=1, prev_answer=kept).read_text(encoding="utf-8")
+    assert "REJECTED (55 errors, all listed)" in text and all(f"- {e}" in text for e in errs)   # no cap at 40
+    assert str(kept) in text
+    lines = pd.wait_lines({"stage": "director r01 (rejected: 55 errors)", "tasks": [
+        {"task": "t.md", "answer": "a.json", "rejected": errs, "previous": str(kept)}]})
+    assert sum(1 for x in lines if x.strip().startswith("rejected: ")) == 55
+    assert any(str(kept) in x for x in lines)
+
+
+def test_director_task_spells_out_the_enums_and_patch_only(tmp_path):
+    P, _, _ = _finished(tmp_path)
+    bible = _load(P, "story_bible.json")
+    bible["world_rules"]["craft_s2_v1"] = True
+    (P / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    text = pd.write_director_task(P, 1, [], max_rounds=1).read_text(encoding="utf-8")
+    assert '"side": "left" | "right"' in text and '"depth": "front" | "mid" | "back"' in text
+    assert '"mode": "walk" | "vehicle"' in text and "physical size" in text
+    assert "## Patch only" in text and "lists only the fields it changes" in text
+    # the spec is the validators' own: a mark it lists passes, a centre mark (round 3 b3 ops[101]) fails
+    assert pd._blocking._norm_mark({"side": "right", "depth": "mid"}) and not pd._blocking._norm_mark({"side": "center"})
+
+
+def test_lens_rejection_goes_back_whole(tmp_path):
+    """Round 3 kept six errors of a lens answer and wrote only the patch rejections into the task."""
+    task = tmp_path / "task.md"
+    task.write_text("# lens task\n", encoding="utf-8")
+    errs = [f"findings[{i}]: severity must be HARD or WARN" for i in range(9)]
+    pd.R._task_feedback(str(task), errs)
+    text = task.read_text(encoding="utf-8")
+    assert all(f"- {e}" in text for e in errs) and pd.R._FEEDBACK_MARK in text

@@ -135,6 +135,8 @@ def test_flag_off_prop_patch_review_and_director_prompt_bytes(legacy, tmp_path, 
                  now, flags=re.S)
     now = re.sub(r" Each fact counts wherever it is\s+carried:.*?never drop one\.", "", now, flags=re.S)
     now = re.sub(r"Answer from this task alone\..*?every error to fix\.\s*", "", now, flags=re.S)   # round 3
+    now = re.sub(r"## Field values \(anything else is rejected\).*?When the file is written, reply with one line\.\s*",
+                 "", now, flags=re.S)   # round 4: enum spec + patch-only block
     assert " ".join(now.split()) == " ".join(before.decode("utf-8").split())
 
 
