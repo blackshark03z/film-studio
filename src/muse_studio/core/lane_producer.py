@@ -841,6 +841,8 @@ _CARRIED_KEYS = ("halt_publication", "broker_halt", "halted", "halt_file", "halt
                  "record", "stage", "broker", "late_result")
 # A sent batch whose result never arrived in the wait window (L47) may be recomputed only with a late-result receipt.
 LATE_RESULT_FROM = ("FAILED", "SUBMITTED_NO_RESULT")
+# Ledger statuses a late result may settle: sent and still waiting. RESULT_CORRUPT / RESOLVED / NOT_SENT stay as they are.
+_LATE_SETTLES = ("PENDING_SEND", "UNCONFIRMED", "EXPIRED_NEEDS_RECONCILE")
 
 
 def _copy_durable(src: Path, dst: Path) -> None:
@@ -853,6 +855,30 @@ def _copy_durable(src: Path, dst: Path) -> None:
     os.replace(tmp, dst)
 
 
+def _settle_late_entries(entries: List[Any], children: List[Mapping[str, Any]], batch_id: str,
+                         late: Mapping[str, Any], prev_name: str, at: str) -> Tuple[List[Any], List[str]]:
+    """The job-dir ledger entries after a late result: ``(entries, settled slot ids)``. An entry is settled the way the
+    engine settles a result received in time, and only when it is of THIS batch, still waiting, unmarked, and its slot
+    is RESULT in the new classification; the evidence goes into ``late_resolved``. Everything else is returned as is,
+    so an unproven, failed or marked slot stays blocking."""
+    proven = {c["slot_id"]: c for c in children if c["custody"] == CUSTODY_RESULT and not c.get(INELIGIBLE_KEY)}
+    out: List[Any] = []
+    settled: List[str] = []
+    for e in entries:
+        child = proven.get(e.get("slot_id")) if isinstance(e, dict) and e.get("batch_id") == batch_id else None
+        if child is None or e.get("status") not in _LATE_SETTLES or e.get(INELIGIBLE_KEY):
+            out.append(e)
+            continue
+        record = {"at": at, "from_status": e.get("status"), "from_reason": e.get("reason"), "batch_id": batch_id,
+                  "result_zip": late.get("result_zip"), "result_zip_sha256": late.get("result_zip_sha256"),
+                  "clip_sha256": (child.get("evidence") or {}).get("sha256"),
+                  "recovered_at": late.get("recovered_at"), "prev_ledger": prev_name}
+        out.append({**e, "status": "RESOLVED", "reason": "RESULT_RECEIVED", "result_eligible": True,
+                    "resolved_at": at, "late_resolved": record})
+        settled.append(str(child["slot_id"]))
+    return out, settled
+
+
 def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: Optional[float] = None,
                    late_result: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Recompute ``lane_result.json`` of a FINISHED job from the files on disk (``lane reclassify``). No network, no
@@ -860,12 +886,16 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
     slot only with exact receipt evidence). The previous result is kept byte-exact as
     ``lane_result.prev-<utc>.json`` BEFORE the new one replaces it atomically. Existing ``ineligible_reason`` marks
     (old result children and job-dir ledger entries) are carried over and keep the child AMBIGUOUS; nothing here
-    clears or judges a mark. The job-dir ledger is read, never written. Nothing is renamed, moved or deleted.
+    clears or judges a mark. Without ``late_result`` the job-dir ledger is read, never written. Nothing is renamed,
+    moved or deleted.
 
     Returns ``{"changed", "batch_id", "prev", "before", "after"}`` (before/after: ``{slot_id: [custody, reason]}``).
     ``late_result`` (``late_result.recover_job`` only): the receipt of a result zip fetched from the batch's own Muse
     chat after the run gave up waiting. It also admits a FAILED/SUBMITTED_NO_RESULT run and is recorded as
-    ``lane_result.late_result``.
+    ``lane_result.late_result``. Only then are the ledger entries of the slots now proven RESULT settled
+    (``_settle_late_entries``), or qc-audit would refuse the recovered take as still unconfirmed. The old ledger is
+    kept byte-exact as ``unconfirmed_submissions.prev-<utc>.json`` and the ledger is written BEFORE the result: a
+    crash in between leaves the old children blocking the take, and the recovery can run again.
 
     Raises ``LaneRefusal`` when the job is not a finished, single-batch, un-halted run."""
     job_dir = Path(job_dir).resolve()
@@ -929,6 +959,15 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         clean = all(c["custody"] == CUSTODY_RESULT for c in children)
         ident = {"tag": old.get("muse_tag"), "commit": old.get("muse_commit"),
                  "manifest_sha256": old.get("runtime_manifest_sha256")}
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now if now is not None else time.time()))
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now if now is not None else time.time()))
+        settled: List[str] = []
+        prev_ledger: Optional[Path] = None
+        if late_result:
+            prev_ledger = _prev_copy_path(job_dir, LEDGER_NAME[:-len(".json")], stamp)
+            entries, settled = _settle_late_entries(ledger["entries"], children, batch_id, late_result,
+                                                    prev_ledger.name, at)
+            ledger = {**ledger, "entries": entries}
         new = build_result(req=req, status="COMPLETED" if clean else "INCOMPLETE",
                            reason="ALL_SLOTS_RESULT" if clean else "SLOTS_NOT_ALL_RESULT", children=children,
                            ident=ident, incarnation_id=str(old.get("incarnation_id") or ""),
@@ -947,7 +986,6 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
         cite: Dict[str, str] = {}
         if not late_result and own_zip.is_file() and not own_zip.is_symlink():
             cite = {"result_zip": own_zip.name, "result_zip_sha256": sha256_file(own_zip)}
-        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now if now is not None else time.time()))
         old_rec = old.get("reclassified") if isinstance(old.get("reclassified"), dict) else None
         if json.loads(json.dumps(new)) == {k: v for k, v in old.items() if k != "reclassified"}:
             # same classification; a job reclassified before the citation existed gets it now (interim review R3)
@@ -959,13 +997,11 @@ def reclassify_job(job_dir: Path, *, film_project: Optional[Path] = None, now: O
             keep = {k: old_rec[k] for k in ("result_zip", "result_zip_sha256") if k in old_rec} \
                 if old_rec is not None and "result_zip_sha256" in old_rec else cite
             new["reclassified"] = {"at": at, "from_status": old.get("status"), **keep}
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now if now is not None else time.time()))
-        prev = job_dir / f"lane_result.prev-{stamp}.json"
-        n = 1
-        while prev.exists():
-            n += 1
-            prev = job_dir / f"lane_result.prev-{stamp}-{n}.json"
+        prev = _prev_copy_path(job_dir, "lane_result", stamp)
         _copy_durable(result_path, prev)
+        if settled and prev_ledger is not None:   # ledger first, then the result (see the docstring)
+            _copy_durable(job_dir / LEDGER_NAME, prev_ledger)
+            write_json_durable(job_dir / LEDGER_NAME, ledger)
         write_json_durable(result_path, new)
         return {"changed": True, "batch_id": batch_id, "prev": prev.name, "before": before, "after": after}
     finally:
