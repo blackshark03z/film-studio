@@ -11,7 +11,7 @@ Three changes, three measurements, separate commits.
 | 2 | New flags default OFF on main | OK (`chain_first_frame_v1` missing = OFF) | OK (`shot_design_v1` missing = OFF, manifest unchanged) | OK (no flag added) |
 | 3 | No edit to WP P files (preprod_director, preprod*, cli.py, project_manager, scene_row_review, story_fact_audit) | OK | OK | OK |
 | 4 | No edit to WP S files (lane_*, broker, kf_face_check, headless_muse_client, late_result, pool_runner, cli.py) | OK | OK | OK |
-| 5 | Resume / idempotency unchanged | OK (2nd refresh = no write, no describer call; frozen take keeps its sent payload) | OK (openings cached by frame sha256, merge plan cached; recompile = same manifest) | OK (no code) |
+| 5 | Resume / idempotency unchanged | OK (2nd refresh = no write, no describer call; frozen take keeps its sent payload) | OK (openings cached by frame sha256, merge plan cached; recompile = same manifest; a frozen shot keeps the opening it was sent with; unchanged report / cache = no write) | OK (no code) |
 | 6 | No film / project / account files committed | OK | OK (s3 work only in `D:/film-work/_wd1_s3`) | OK (doc only) |
 
 ## D2 — chain path = production path
@@ -36,6 +36,20 @@ What changes (`src/muse_studio/core/take_chaining.py`):
 - Every change is recorded (`mode`, `ref`, `frame_sha256`, `clip_sha256`, `frame_s`, `opening_old/new/text/source`,
   `opening_inserted`) so `_strip_chain` restores the compiled shot exactly; `annotate` replays the record on recompile
   and a frozen (accepted / in-flight / sent) shot keeps the `first_frame_path` it was sent with.
+- Review round 1 fixes (commit `38c4ae39`):
+  - flag-off parity: the freeze branch copies `first_frame_path` only when the previous record's applied mode is
+    `first_frame`, and `plan_report` adds `first_frame_mode` only when the mode is on. Same fixture through `main` and
+    the branch (compile, extra-ref refresh, frozen absolute path, `plan --json`) → byte-equal (`flagoff_eq.py`).
+  - replay on recompile needs `_replay_valid`: predecessor still accepted, its clip exists with the recorded
+    `clip_sha256`, and the frame file still has the recorded `frame_sha256`; otherwise the chain is re-planned.
+  - `_demote` (depth cap) also puts the planned keyframe back as `first_frame_path`.
+  - a `neutral` opening is a result: refresh reuses any recorded opening with the same mode, ref and frame sha, so a
+    second refresh calls no describer and writes nothing.
+  - the opening regex stops before `Continuity (visible facts…)`, so D1's continuity sentence survives the swap.
+- Review round 2 fixes (after the last Codex round, not re-reviewed by Codex): a first-frame replay also needs the
+  predecessor's take to hold for THIS compile (same base design and continuity derivation as the accepted take,
+  checked before any shot is edited), and the frame time recomputed from the current QC trim window / target trim
+  must equal the recorded `frame_s` and `frame_source` (a moved cut = another moment → re-planned on refresh).
 
 Why: the probe chain arm (MUSE_CHAIN_DIALOGUE_PROBE) worked because the chain frame WAS image 1; the production chain
 sent it as a 4th "match the light" ref with the planned keyframe as image 1, and the opening text described the
@@ -87,6 +101,15 @@ What changes:
   SPEED_LEVERS limits), framing other than the first beat's, or members that differ in story state (wardrobe,
   prop state, prop source, or a `beat_merge` state guard: a prop window anchor / state change between members). The
   merged shot keeps the summed trims of its members (same screen time).
+  **Applying a merge needs its own sub-flag `shot_design_merge_v1` (OFF, and must stay OFF)**: review round 1 found
+  six merge defects (below). With the sub-flag missing `merge_beats` returns the beats unchanged before any model or
+  validator call; planning/validation code stays for the fix.
+- **Frozen shots keep their opening**: a shot that is accepted, in flight or sent keeps the `shot_design` opening it
+  was sent with (recorded `opening_text` when the frame sha still matches, else the planned one); a cache row that
+  appears later does not change its prompt, so `take_chaining.annotate` still freezes it.
+- `report()` and a fully cached `describe_openings()` write nothing when nothing changed.
+- Round 2 fix: the hold applies only while image 1 is the same file bytes as when the take / job was made
+  (`shot_design.frame_sha256`, now recorded for planned openings too); a new first frame gets its own description.
 
 ### Result on s3 (0-send recompile of the scratch copy `D:/film-work/_wd1_s3`, original never written)
 
@@ -129,13 +152,33 @@ Target arithmetic: ≤12 planned/film min needs ≤50 gens (−19); actual ≤15
 So on s3 the ≤15 target is not reachable by merging; it has to come from the redo factor (step 4 measures it: fewer
 contradictions, openings matching the sent frame and no trait lines target the causes of redo, not the count).
 
+Re-run after the review fixes (commit `c5690d3c`): OFF manifest = the earlier OFF manifest (0 / 69 shots differ);
+ON vs the earlier ON: only the new `shot_design.opening_text` record differs (0 shots differ in any other field,
+`compiled_prompt` identical); two ON compiles in a row → identical. Report unchanged: 69 gens, 289.0 s, merges 0,
+openings from frame 60, planned 2, contradictions 0.
+
+After the round 2 fix: ON manifest vs the run above differs only by `frame_sha256` added to planned records
+(0 shots differ in any other field).
+
+Merge fix list (all must be fixed and tested before anyone sets `shot_design_merge_v1`):
+1. `state_out` / `prop_states` of the merged shot are copied from the first member; must come from the last member
+   (with `causal_state_v1`, S001+S002 lost `LAMP: lit` and S003 then started from `{}`).
+2. Beats without `shot_id` are renumbered after the merge, so a later beat looks up the merged beat's keyframe
+   (`B003 → SHOT_002 → KF2.png`); keep the original ids / keyframes.
+3. The merged `action_summary` takes the model's sentences; code must build it from the members' own actions.
+4. "Consecutive" is checked by id substring; must be checked by index in the beat list (`[S1,S20,S2]`,
+   `[S001,S002b,S003]` → wrong order / `KeyError`).
+5. A member with `continuity.time_jump` must refuse the group (only `transition_in` and `is_flashback` are checked).
+6. `member_trims` uses the silent clip plan only; the real trims under audio modes (`hybrid_narrated`) and
+   `craft_s2_v1` differ, so the merged shot can keep less screen time than its members.
+
 Open defect (predates WP D, out of scope): the take_chaining `_DIRTY` parser can leave a continuity fragment
 (`Andre Quinn: ward and dusty light beams … stands at t`) in a prompt.
 
 Tests:
 ```
 python -m pytest tests/test_shot_design.py tests/test_chain_first_frame.py tests/test_take_chaining.py -q
-102 passed in 5.71s
+117 passed in 6.45s   (after review rounds 1-2; was 102)
 python -m pytest src/muse_studio/tests/test_beat_merge.py src/muse_studio/tests/test_compiler_source_behavior.py \
   src/muse_studio/tests/test_craft_s2_v1.py src/muse_studio/tests/test_muse_io_budget.py \
   src/muse_studio/tests/test_s1_compiler_fixes.py src/muse_studio/tests/test_wp_c_r_addressee_persona.py \
@@ -231,7 +274,7 @@ emotion match the shot; the Owner's words are not in the prompt). 8 reads (`d3_g
 
 Result: the model saw the Owner's reason in 1 of 5 FAIL takes (2_C), never saw the crying (faces too small at sheet
 scale, same as the subagent's sheet check), and wrongly failed 2 of 3 Owner-PASS takes. As an extra reviewer item it
-can only add FAILs: production + model would be 12/15 (adds the 6_A false reject, fixes nothing). Gate failed → not
+can only add FAILs: production + model would be ≤12/15 (8 of 15 read) (adds the 6_A false reject, fixes nothing). Gate failed → not
 implemented; no flag, no code.
 
 ### Decision
@@ -247,3 +290,51 @@ Open defects for the reviewer (need new evidence, not threshold tuning):
 Reproduce (0 sends): `python d3_sim.py` (per-take QC verdict, face status, thresholds) and
 `python d3_gate.py src <out.jsonl> 2_C 4_A 4_B 1_A 2_A 2_B 6_A 5_A` (session scratchpad; reads
 `C:/Temp/muse_ma_probe` and `projects/_muse_ma_probe_review/sheets`).
+
+## Review (Codex gpt-6.2-astra high, 2 rounds = cap)
+
+| round | scope | result | disposition |
+|---|---|---|---|
+| 1 | `main..7d0164b9` | 12 High, 2 Medium, 1 Low | D2 #8–#12 fixed (`38c4ae39`); D1 #7 + Medium "report rewrites" fixed (`c5690d3c`); merge #1–#6 not fixed: merge apply put behind `shot_design_merge_v1` (OFF), fix list in D1 |
+| 2 | `7d0164b9..c5690d3c` + recheck | #8, #10, #11, #12 pass; merge apply unreachable without the sub-flag (0 plan reads, 0 model, 0 validator calls); 4 High left | 3 fixed in `5fd53877` (see below); 1 not applicable |
+
+Round 2 Highs:
+- #9a predecessor redesigned (same clip and frame) still replayed → fixed: replay needs the take valid for this compile.
+- #9b predecessor's used window moved → fixed: recomputed frame time/source must equal the record.
+- #7b new first frame on an accepted shot kept the old decision → fixed: hold only while image 1's sha is the same.
+- #7a a manifest written by `7d0164b9` (model record without `opening_text`) takes the new cache text → **not
+  fixed, not applicable**: that commit never left this branch and its flag is OFF on main; the only such manifests
+  are in the scratch copy. Recompiling them once with the current code records the text.
+
+The round 2 fixes were written after the last allowed Codex round: covered by the new tests (all fail on the
+round-1 code: 3 failed / 46 passed; pass now), flag-off parity re-run (EQUAL) and the s3 recompile, not re-reviewed.
+Still open, listed not fixed: Medium relative-position contradiction (`contradictions()` misses "A left of B" + "A
+right of B" without an absolute claim); Low `_strip_chain` adds `first_frame_path: null` to a shot that had no key.
+
+## Handoff
+
+Commits: `abb69eaf` D2, `51f4c448` D1, `2a3bedef` D1 doc, `7d0164b9` D3 doc, `38c4ae39` D2 review r1, `c5690d3c`
+D1 review r1, `5fd53877` review r2, plus this doc commit. No merge / push / rebase done.
+
+Files changed (code): `src/muse_studio/core/take_chaining.py`, `src/muse_studio/core/shot_design.py`,
+`src/muse_studio/core/screenplay_compiler.py` (hooks), tests `tests/test_chain_first_frame.py`,
+`tests/test_shot_design.py`. No WP P / WP S file touched.
+
+Numbers: D1 on s3 — planned 69 gens = 16.35 / film min (target ≤12 not reached: every merge candidate is refused by
+story state; merging is also OFF now), projected actual 38.6 / film min at redo 2.35×; contradictions 3 → 0,
+openings from the sent frame 60/62, trait lines 77 → 0. D3 — production reviewer 13/15 before = after, 0 Owner-FAIL
+passed; content gate failed, no reviewer change.
+
+Tests (2026-11-30, after `5fd53877`):
+```
+python -m pytest tests/test_shot_design.py tests/test_chain_first_frame.py tests/test_take_chaining.py -q
+117 passed in 6.45s
+python -m pytest <the 8 compiler suites + the 11 D2 suites listed above> -q
+653 passed in 153.64s
+flagoff_eq.py src vs main src → EQUAL
+```
+
+Next step: merge decision is the coordinator's (WP S is on main at `c576f837`; this branch is not rebased). Step 4 of
+the ship plan measures the redo factor with `shot_design_v1` + `chain_first_frame_v1` ON (merge sub-flag stays OFF);
+the ≤15 actual target on s3 can only come from redo < 0.92× planned, not from merging. Before anyone enables
+`shot_design_merge_v1`: fix merge #1–#6 with tests and a Codex round.
