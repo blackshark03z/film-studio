@@ -963,3 +963,163 @@ def test_c8_every_listed_size_example_passes_the_validator():
     line = [x for x in pd.enum_lines({"world_rules": {"craft_s2_v1": True}}) if "physical size" in x][0]
     examples = [x.strip(" .") for x in line.split("e.g.", 1)[1].split(",")]
     assert len(examples) >= 4 and all(pd.R._SIZE_WORDS.search(x) for x in examples)
+
+
+
+# ------------------------------------------------------------------ round 4b: lens-only verify pass after the cap
+def _verify_case(tmp_path, monkeypatch, other_hard=True):
+    """B001 got a lens patch in review r01 and B003 was restaged; B001 carries an S1 story_flow row and a
+    generability WARN, B006 (not re-reviewed) an optional continuity HARD."""
+    from muse_studio.core import preprod_review as rv
+    monkeypatch.setattr(rv, "s1_enabled", lambda bible: True)
+    P, _, _ = _finished(tmp_path)
+    pd.lens_patch_path(P, 1).write_text(json.dumps({"round": 1, "ops": [
+        {"op": "set", "beat_id": "B001", "fields": {"opening_state": "The yard is empty."}, "why": "frame out"}]}),
+        encoding="utf-8")
+    s1 = {**rv._lens_row("story_flow", {"beat_id": "B001", "severity": "HARD", "class": "OPENING_STATE_MISMATCH",
+                                        "finding": "opening state contradicts the action"}), "lens_severity": "WARN"}
+    gen = {**rv._lens_row("generability", {"beat_id": "B001", "severity": "WARN", "class": "FAST_MOTION",
+                                           "finding": "two actions in one shot"}), "status": "noted"}
+    rows = [s1, gen]
+    if other_hard:
+        rows.append(rv._lens_row("continuity", {"beat_id": "B006", "severity": "HARD", "class": "TIME_OF_DAY_JUMP",
+                                                "finding": "night inside a day scene"}))
+    report = {"findings": rows, "restaged": [{"beat_id": "B003", "shot_id": "S003"}], "keyframes_blocked": True}
+    (P / rv.REPORT_FILE).write_text(json.dumps(report), encoding="utf-8")
+    rv.verify_prepare(P, 1)   # the tasks exist before any answer (an answer older than its task is set aside)
+    return P, rv, report
+
+
+def _answer(P, rv, lens, closed=(), findings=()):
+    rv._verify_paths(P, 1, lens)["answer"].write_text(json.dumps(
+        {"lens": lens, "round": 1, "closed": list(closed), "findings": list(findings)}), encoding="utf-8")
+
+
+def _row(P, rv, cls):
+    return next(f for f in _load(P, rv.REPORT_FILE)["findings"] if f["class"] == cls)
+
+
+S1_KEY = "story_flow|OPENING_STATE_MISMATCH|B001|-"
+
+
+def test_verify_lists_open_rows_of_patched_beats_one_task_per_lens(tmp_path, monkeypatch):
+    P, rv, _ = _verify_case(tmp_path, monkeypatch)
+    st = rv.verify_prepare(P, 1)
+    assert st["beats"] == ["B001", "B003"]
+    assert [t["lens"] for t in st["tasks"]] == list(rv.LENSES)
+    keys = {t["lens"]: t["keys"] for t in st["tasks"]}
+    assert keys == {"story_flow": [S1_KEY], "generability": ["generability|FAST_MOTION|B001|-"],
+                    "continuity": []}   # B006 was not re-reviewed: its row is not listed
+    view = rv._verify_paths(P, 1)["view"].read_text(encoding="utf-8")
+    assert "B001 VERIFY" in view and "B002 (context)" in view and "B004 (context)" in view
+    assert "applied after the lenses saw it (frame out)" in view and "B006 (context)" not in view
+    task = Path(st["tasks"][1]["task"]).read_text(encoding="utf-8")
+    assert S1_KEY in task and "\"patch\"" not in task
+    assert "review_story_flow_" not in task and "Answer file (write only this)" in task
+    assert rv.verify_prepare(P, 1) == st   # nothing changed: same tasks, nothing rewritten
+
+
+def test_verify_close_fixes_the_row_and_unblocks_keyframes(tmp_path, monkeypatch):
+    P, rv, report = _verify_case(tmp_path, monkeypatch, other_hard=False)
+    assert rv.verify_gate(P, 1)[0] == rv.EXIT_REVIEW_WAITING
+    _answer(P, rv, "story_flow", closed=[{"key": S1_KEY, "reason": "the opening state now shows the empty yard"}])
+    _answer(P, rv, "continuity")
+    _answer(P, rv, "generability")
+    code, info = rv.verify_gate(P, 1)
+    assert code == 0 and info["verify"]["closed"] == 1 and info["verify"]["kept_open"] == 1
+    row = _row(P, rv, "OPENING_STATE_MISMATCH")
+    assert row["status"] == "fixed" and row["note"].startswith("closed by the verify pass r01")
+    assert _row(P, rv, "FAST_MOTION")["status"] == "noted"   # not closed: stays as it was
+    assert rv.keyframes_block(P) == ""
+    n = len(_load(P, rv.REPORT_FILE)["findings"])
+    assert rv.verify_gate(P, 1)[1]["verify"]["closed"] == 1 and len(_load(P, rv.REPORT_FILE)["findings"]) == n
+    # the review report rebuilt without the closure: the same answers close it again, no new task
+    (P / rv.REPORT_FILE).write_text(json.dumps(report), encoding="utf-8")
+    assert rv.verify_gate(P, 1)[0] == 0 and _row(P, rv, "OPENING_STATE_MISMATCH")["status"] == "fixed"
+
+
+def test_verify_keeps_another_hard_blocking(tmp_path, monkeypatch):
+    P, rv, _ = _verify_case(tmp_path, monkeypatch)
+    _answer(P, rv, "story_flow", closed=[{"key": S1_KEY, "reason": "fixed"}])
+    _answer(P, rv, "continuity")
+    _answer(P, rv, "generability")
+    assert rv.verify_gate(P, 1)[0] == 0
+    assert _row(P, rv, "TIME_OF_DAY_JUMP")["status"] == "open" and rv.keyframes_block(P)
+
+
+def test_verify_rejects_every_error_then_skips_the_lens(tmp_path, monkeypatch):
+    P, rv, _ = _verify_case(tmp_path, monkeypatch)
+    bad = dict(closed=[{"key": "story_flow|NOPE|B001|-", "reason": "x"}],
+               findings=[{"beat_id": "B006", "severity": "WARN", "class": "X_Y", "finding": "outside"},
+                         {"beat_id": "B001", "severity": "WARN", "class": "X_Z", "finding": "f", "patch": {"gaze": "x"}}])
+    _answer(P, rv, "story_flow", **bad)
+    _answer(P, rv, "continuity")
+    _answer(P, rv, "generability")
+    code, info = rv.verify_gate(P, 1)
+    assert code == rv.EXIT_REVIEW_REJECTED and len(info["tasks"]) == 1
+    errs = info["tasks"][0]["rejected"]
+    assert len(errs) == 3 and any("NOPE" in e for e in errs) and any("B006" in e for e in errs)
+    assert any("no patch" in e for e in errs)
+    assert Path(info["tasks"][0]["previous"]).is_file()
+    assert "Previous answer REJECTED" in Path(info["tasks"][0]["task"]).read_text(encoding="utf-8")
+    _answer(P, rv, "story_flow", **bad)
+    code, info = rv.verify_gate(P, 1)
+    assert code == 0 and info["verify"]["skipped"] == ["story_flow"]
+    assert _row(P, rv, "OPENING_STATE_MISMATCH")["status"] == "open"   # a skipped lens closes nothing
+
+
+def test_verify_new_s1_warn_on_a_patched_beat_blocks(tmp_path, monkeypatch):
+    P, rv, _ = _verify_case(tmp_path, monkeypatch, other_hard=False)
+    _answer(P, rv, "story_flow", closed=[{"key": S1_KEY, "reason": "fixed"}])
+    _answer(P, rv, "continuity", findings=[{"beat_id": "B003", "severity": "WARN", "class": "PROP_STATE_JUMP",
+                                            "finding": "the bag is open, then shut"}])
+    _answer(P, rv, "generability")
+    code, info = rv.verify_gate(P, 1)
+    assert code == 0 and info["verify"]["new"] == 1
+    row = _row(P, rv, "PROP_STATE_JUMP")
+    assert (row["severity"], row["lens_severity"], row["status"]) == ("HARD", "WARN", "open")
+    assert rv.keyframes_block(P)
+    rv.verify_gate(P, 1)
+    assert sum(f["class"] == "PROP_STATE_JUMP" for f in _load(P, rv.REPORT_FILE)["findings"]) == 1
+
+
+def test_auto_runs_the_verify_pass_at_the_cap_and_never_a_second_director_round(tmp_path, no_fact_audit, monkeypatch):
+    """WP P round 4b: arm b4 left 5 S1 rows on beats the r01 review patched; nobody looked at them again."""
+    import re as _re
+    from muse_studio.core import preprod_review as rv
+    monkeypatch.setattr(rv, "s1_enabled", lambda bible: True)
+    P, segs, man = _prepared(tmp_path)
+    n = {"lens": 0}
+
+    def lens(P_, name, ch):
+        if name == "story_flow":
+            return [{"beat_id": "B002", "severity": "WARN", "class": "OPENING_STATE_MISMATCH",
+                     "finding": "opening state contradicts the action", "patch": None}]
+        if name == "continuity":
+            n["lens"] += 1
+            return [{"beat_id": "B002", "severity": "WARN", "class": "GAZE_DRIFT", "finding": "eyeline drifts",
+                     "patch": {"gaze": f"at the gate {n['lens']}"}}]
+        return []
+
+    base = _fake_model(P, segs, man, director=_lazy, lens=lens)
+    asked = []
+
+    def call(prompt):
+        m = _re.search(r"verify pass r(\d+): (\w+) lens", prompt)
+        if not m:
+            return base(prompt)
+        asked.append(m.group(2))
+        keys = _re.findall(r"key `([^`]+)`", prompt)
+        return json.dumps({"lens": m.group(2), "round": int(m.group(1)), "findings": [],
+                           "closed": [{"key": k, "reason": "the patched beat no longer has it"} for k in keys
+                                      if "OPENING_STATE_MISMATCH" in k]})
+
+    code, info = pd.auto_run(P, call, max_rounds=1)
+    st = _load(P, "preprod/director/auto_state.json")
+    assert sorted(asked) == sorted(rv.LENSES) and st["verified"] == 1, info.get("summary")
+    assert not pd.director_task(P, 2).is_file() and not pd.director_answer(P, 2).is_file()
+    assert _row(P, rv, "OPENING_STATE_MISMATCH")["status"] == "fixed"
+    assert any(a["kind"] == "verify" for a in st["answers"])
+    rep = _load(P, "preprod/director/MODEL_FIRST_REPORT.json")
+    assert "OPENING_STATE_MISMATCH" not in {f["class"] for f in rep["open"]} and "verify pass" in rep["reason"]
+    assert any(p.name.startswith("verify_r01_") for p in pd.leftover_run_files(P))

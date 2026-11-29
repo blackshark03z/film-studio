@@ -1516,7 +1516,7 @@ def leftover_run_files(project_dir: Path) -> List[Path]:
     adir = answers_dir(project_dir)
     if adir.is_dir():
         out += sorted(p for p in adir.iterdir() if p.is_file() and (
-            p.name.startswith(("director_patch_r", "lens_patch_r", "review_")) and p.suffix == ".json"))
+            p.name.startswith(("director_patch_r", "lens_patch_r", "review_", "verify_r")) and p.suffix == ".json"))
     if R.review_dir(project_dir).is_dir():
         out.append(R.review_dir(project_dir))
     if (project_dir / R.REPORT_FILE).is_file():
@@ -1824,7 +1824,40 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         if not director or not enabled(P._read_json(project_dir / "story_bible.json")):
             return _verdict(project_dir, st, found, f"{FLAG} off: no director loop")
         if st["round"] >= max_rounds:
-            return _verdict(project_dir, st, found, f"{max_rounds} director rounds done")
+            # WP P round 4b: the last review applied lens patches that no lens saw again. ONE lens-only verify pass
+            # over those beats may close findings or report new ones; it never tasks the director (the cap holds).
+            # It runs only when a lens S1 row sits on such a beat: anything else cannot turn the verdict BLOCKED.
+            vrnd = st["round"]
+            ids = R.verify_beats(project_dir, vrnd)
+            why = f"{max_rounds} director rounds done"
+            if R.s1_enabled(P._read_json(project_dir / "story_bible.json")) and any(
+                    f.get("source") in R.LENSES and f["s"] == "S1" and str(f.get("beat_id")) in ids for f in live):
+                vstate = R.verify_prepare(project_dir, vrnd, ids)
+                times = {Path(t["answer"]).name: (t, _mtimes(Path(t["task"]), Path(t["answer"])))
+                         for t in vstate["tasks"]}
+                code, vinfo = R.verify_gate(project_dir, vrnd, ids)
+                if code == R.EXIT_REVIEW_WAITING:
+                    return _wait(info, f"verify r{vrnd:02d}", vinfo["tasks"])
+                rej = vinfo.get("rejected") or {}
+                for name, (t, tm) in times.items():
+                    if tm:
+                        _log_answer(st, "verify", Path(t["task"]), Path(t["answer"]), rej.get(name) or [], tm)
+                if code == R.EXIT_REVIEW_REJECTED:
+                    _save_state(project_dir, st)
+                    return _wait(info, f"verify r{vrnd:02d} (rejected answers)", vinfo["tasks"])
+                v = vinfo["verify"]
+                st["verified"] = vrnd
+                for r in st["reviews"]:
+                    if r["round"] == vrnd:
+                        r["verify"] = {k: v[k] for k in ("beats", "closed", "kept_open", "new", "skipped")}
+                _save_state(project_dir, st)
+                found = open_findings(project_dir)
+                live = [f for f in found if f["key"] not in waived]
+                if not live:
+                    return _verdict(project_dir, st, found, "no open findings after the verify pass")
+                why += (f"; verify pass r{vrnd:02d} on {len(v['beats'])} beat(s): closed {v['closed']}, "
+                        f"new {v['new']}" + (f", skipped {', '.join(v['skipped'])}" if v["skipped"] else ""))
+            return _verdict(project_dir, st, found, why)
         prev = [r for r in st["reviews"] if r["round"] == st["round"] - 1]
         # same keys AND same text: a grouped finding whose fact list shrank is progress (one key, fewer facts)
         if prev and prev[0].get("sigs", prev[0]["keys"]) == (_sigs(found) if "sigs" in prev[0]
