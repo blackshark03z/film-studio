@@ -507,15 +507,22 @@ class HeadlessMuseClient:
         # A positive MUSE_VIDEO_TIMEOUT_S / MUSE_KF_TIMEOUT_S fixes the wait for that kind (operator override).
         env = os.environ.get("MUSE_VIDEO_TIMEOUT_S" if is_video else "MUSE_KF_TIMEOUT_S", "").strip()
         if env.isdigit() and int(env) > 0:
-            return int(env)
-        n = max(1, int(batch_size))
-        if is_video:
-            # Max-resolution video batches on Muse take well over the old 120 + 65 n (510 s for 6): P1 vt1b2/vt1b1
-            # timed out with SUBMITTED_NO_RESULT, which holds the account lease until reconciled (L47, 2026-11-23).
-            return max(600, min(2400, 300 + n * 240))
-        # Multi-reference stills (plates, per-shot keyframes) often take 4-8 min for a 4-image batch on Muse;
-        # the old 90 + 35 n (230 s for 4) timed out before the result zip appeared (P1 k1-k3, 2026-11-23).
-        return max(300, min(900, 180 + n * 150))
+            wait = int(env)
+        else:
+            n = max(1, int(batch_size))
+            if is_video:
+                # Max-resolution video batches on Muse take well over the old 120 + 65 n (510 s for 6): P1 vt1b2/vt1b1
+                # timed out with SUBMITTED_NO_RESULT, which holds the account lease until reconciled (L47, 2026-11-23).
+                wait = max(600, min(2400, 300 + n * 240))
+            else:
+                # Multi-reference stills (plates, per-shot keyframes) often take 4-8 min for a 4-image batch on Muse;
+                # the old 90 + 35 n (230 s for 4) timed out before the result zip appeared (P1 k1-k3, 2026-11-23).
+                wait = max(300, min(900, 180 + n * 150))
+        # MUSE_WAIT_CAP_S (set by the lane runner from producer_timeout_s): the wait never outlasts the kill that guards it
+        cap = os.environ.get("MUSE_WAIT_CAP_S", "").strip()
+        if cap.isdigit() and int(cap) > 0:
+            wait = min(wait, int(cap))
+        return wait
 
     async def _evict_warm_session(self, account_id: str) -> None:
         """Đóng và loại bỏ phiên trình duyệt giữ ấm của một tài khoản."""

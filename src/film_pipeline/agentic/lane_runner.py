@@ -374,6 +374,16 @@ def is_spawn_failure(rc: int) -> bool:
     return rc == EXIT_SPAWN_FAILED or (rc & 0xFFFFFFFF) in SPAWN_INIT_FAILURE_RCS
 
 
+PRODUCER_WAIT_MARGIN_S = 300.0   # left to the producer to collect, write lane_result and exit after its wait is capped
+
+
+def producer_wait_cap_s(producer_timeout_s: float) -> int:
+    """Seconds the producer may wait for a result so that it exits on its own before ``producer_timeout_s`` kills it:
+    the timeout minus a margin (10 %, at least 30 s, at most ``PRODUCER_WAIT_MARGIN_S``), never below 1."""
+    margin = min(PRODUCER_WAIT_MARGIN_S, max(30.0, 0.1 * float(producer_timeout_s)))
+    return max(1, int(float(producer_timeout_s) - margin))
+
+
 EXIT_PRODUCER_TIMEOUT = 124
 PRODUCER_EXIT_WAIT_S = 20.0   # runner error with a live producer: how long to wait for it to exit before holding custody
 PRODUCER_EXIT_POLL_S = 1.0   # default_runner killed a command that outlived its ``timeout_s`` (plan producer_timeout_s)
@@ -2081,6 +2091,11 @@ class LaneRunner:
         penv = {**self.env, **p["producer_env"], "STUDIO_LANE_MODE": "1"}
         if p["async_collect"]:   # submit only: the producer gives up waiting early, the result is collected later
             penv["MUSE_VIDEO_TIMEOUT_S"] = penv["MUSE_KF_TIMEOUT_S"] = str(max(1, int(p["submit_wait_s"])))
+        elif p.get("producer_timeout_s", 0) > 0 and "MUSE_WAIT_CAP_S" not in penv:
+            # WP S (iii): the producer must give up waiting (and write its own FAILED / SUBMITTED_NO_RESULT lane_result,
+            # which recover-result and --reconcile-late-result need) BEFORE the producer_timeout_s kill; a kill leaves no
+            # lane_result and the held job could never be reconciled. The kill stays the backstop for a real hang.
+            penv["MUSE_WAIT_CAP_S"] = str(producer_wait_cap_s(p["producer_timeout_s"]))
         cust["producer"] = True   # from here the batch may have been sent: custody stays until intake decides
         rc_prod, _ = self._step("producer", self._cmd(
             "muse_studio.pool_runner", SUBCOMMAND[w.kind], jd_path, "--batch-request", br, "--film-project",
