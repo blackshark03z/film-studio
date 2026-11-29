@@ -10,8 +10,8 @@ Ship context: `SHIP_STABLE_PLAN_20261129.md` step 2.
 | Items i to iv | Fixed, each with a test that failed before the fix |
 | Codex astra high, round 1 (HEAD `9f87bae7`) | 5 High, 9 Medium |
 | Fixes for round 1 (`0cd75be3`) | Committed, tests green. **Not yet verified by Codex** |
-| Codex round 2 | PENDING |
-| Scratch lane run, `wave_scheduler_v1` ON | PENDING |
+| Codex round 2 | NOT RUN (out of credits). Waived for the scratch run only; required before merge |
+| Scratch lane run, `wave_scheduler_v1` ON | s3 finished unattended; its overdue fault did not fire (see below) |
 | Item 0 (3 held leases) | Not released: no audited flag fits |
 
 ## Decisions and why
@@ -38,7 +38,9 @@ were left:
 
 **(iv) STOP_CHAIN_REFRESH.** A refresh that cannot start (rc `0xC0000142`, 125, 127) is retried after 5, 15 and 45 s,
 then only the chained shots are parked. After 2 failed rounds they are `FLAGGED`. A timed-out refresh (600 s) gets one
-retry without backoff. Non-transient errors still stop the run. A chained shot is never sent without its ref.
+retry without backoff. Non-transient errors still stop the run. A parked shot is not sent, and a chained shot whose
+predecessor PASSed is never sent without its ref (it is `FLAGGED`). When the predecessor is `FLAGGED` or `CAPPED`,
+the successor is released and sent unchained on its designed keyframe (existing behaviour, `_chain_wait`).
 
 ## Commits and files
 
@@ -66,7 +68,21 @@ PYTHONPATH="src;tests" D:/FilmStudio/.venv/Scripts/python.exe -m pytest -q -p no
 ```
 
 - WP S files plus `test_kf_face_check.py` at `0cd75be3` content: `126 passed in 19.74s`.
-- Focused lane and intake suite at `0cd75be3`: PENDING.
+- Focused lane and intake suite at `0cd75be3` content (exit 0):
+  `1348 passed, 2 skipped, 2 warnings in 388.26s (0:06:28)`.
+
+Focused suite files. Under `tests/`: `test_lane_runner.py`, `test_speed_t_wall_attr.py`, `test_s1_autopilot.py`,
+`test_s1_cap_failfast.py`, `test_s1_qc_scope.py`, `test_s1_review_fixes.py`, `test_wp1_qc_async.py`,
+`test_wp1_scheduler.py`, `test_m3_import_boundary.py`, `test_ap1_autopilot_fixes.py`,
+`test_astra_post_merge_review.py`, `test_gate_rating_and_stale_audit.py`, `test_s1_chaining.py`,
+`test_wave_scheduler_v1.py`, `test_late_result_intake.py`, `test_no_result_reconcile.py`,
+`test_wp_s_account_reroute.py`, `test_wp_s_overdue_job.py`, `test_wp_s_chain_refresh.py`,
+`test_a6_h1_design_writer_lock.py`, `test_b7a_halt_resume_supervisor.py`, `test_bench_report.py`,
+`test_i2_intake_parity.py`, `test_intake_child_utf8.py`, `test_kf_check.py`, `test_lane_qc_parallel_v1.py`,
+`test_receipt_identity_reconcile.py`, `test_receipt_status_reconcile.py`, `test_round_a_lane.py`,
+`test_round_a_ledger.py`, `test_round_b_halt.py`, `test_s1_intake_timing.py`, `test_s2_lite_cli.py`,
+`test_s2_lite_intake.py`, `test_s2_lite_prepare.py`, `test_s5_stills_intake.py`. Under `src/muse_studio/tests/`:
+`test_take_drift_take_v1.py`, `test_kf_face_check.py`, `test_wp_s_chain_frame_face.py`.
 
 ## Item 0: the 3 held Muse accounts
 
@@ -78,11 +94,62 @@ No state was changed. All 3 leases are still held. sqlite was not edited and no 
 | ap6 / `acc_39d43480` / `4e3494513d85` | no `lane_result.json` (prompt send OK 2026-11-26T16:02:34Z) | `recover-result` NOT_APPLICABLE; reclassify gives `RECLASSIFY_NO_RESULT`; both reconcile flags need a readable lane result |
 | s2can3 / `acc_aecf92e2` / `693a394e7674` | discover `NO_RESULT`, inconclusive (`named_unresolved`) | the page dialog names 5 other batch ids, so evidence is withheld on purpose (L49 rule, not weakened) |
 
-Follow-up (coordinator or Owner decision): an audited close for a held job that has no lane result.
+Retried on 2026-11-29 after the coordinator's go-ahead: same three outcomes, no state change. The reconcile flags
+were not run. Command per job:
+
+```bash
+D:/FilmStudio/.venv/Scripts/python.exe -m muse_studio.pool_runner recover-result "D:/FilmStudio/projects/farmer25_s2/jobs/<job>" --discover
+```
+
+Broker state after (checked 2026-11-29, before the scratch run):
+
+| Account | State |
+|---|---|
+| `acc_39d43480` | busy, lease `L-s2-ap6_video_0-video-acc_39d43480-1` `ACTIVE` |
+| `acc_7b96073f` | busy, lease `L-s2-ap5_video_0-video-acc_7b96073f-1` `QUARANTINED_PENDING_RECONCILE` |
+| `acc_aecf92e2` | busy, lease `L-s2can3-s2can3_video_0-video-acc_aecf92e2-1` `QUARANTINED_PENDING_RECONCILE` |
+
+Follow-up (coordinator or Owner decision): an audited close for a held job that has no conclusive discovery record or
+no lane result.
 
 ## Scratch lane run
 
-PENDING.
+Runtime: annotated local tag `studio-rt-20261129-wps1` on `52b41298` (code equals `0cd75be3`; the later commit is
+docs only), never pushed. Root `C:/Temp/wps_rt`, manifest sha256 `49fecec4cc64bde328eb68a61b036a86e05eb2b6c0d021f41c8daa828c6a995a`,
+`studio runtime check` ok. A runtime outside the default root needs `STUDIO_RUNTIME_ROOT` in the autopilot process env
+and in the spec env. All sends came from the tag; no film was touched.
+
+Driver (outside the repo, `C:/Temp/wps_rt/drive/drive.py`): the same `run_autopilot(spec)` call as
+`afp-film lane autopilot`, plus injected faults: the first 2 `take_chaining refresh` calls return `0xC0000142`, and one
+video producer gets a short `producer_timeout_s` with the wait cap the runner derives from it. The dead account is
+real (`acc_2d9dce62`, `NEEDS_LOGIN`). `wave_scheduler_v1` is on in the scratch film.
+
+| Run | Film | Wall | Real sends | Outcome |
+|---|---|---|---|---|
+| s1 | `muse_wps_probe` | 47.6 s | 0 | all 6 `CAPPED`: `RUNTIME_UNAVAILABLE`. My config error (`STUDIO_RUNTIME_ROOT` unset) |
+| s2 | `muse_wps_probe` | 131.6 s | 0 | all 6 `CAPPED`: `ACQUIRE_TAKE_REUSED` (defect N1) |
+| s3 | `muse_wps_probe2` (fresh) | 363.4 s | 5 | finished unattended, `ITEMS_FLAGGED`: 3 PASS, 3 CAPPED; `held []`, `custody_open []`, no stop reason, final audit rc 0 |
+
+s3 in detail (6 shots, `max_attempts_per_shot` 1, `wave_size` 2):
+- **Dead account.** `acc_2d9dce62` was refused at acquire (`NO_ACCOUNT_LEASE ... NEEDS_LOGIN`); the wave took another
+  account.
+- **Fix (i) ran live, not injected.** `acc_55398715` was FREE at pre-flight but its Muse session was dead. Job
+  `adc7bbd80c3a` (`MA_5_C`) returned `BLOCKED_NO_ACCOUNTS / ACCOUNT_NOT_ACTIVE` with 0 sends. The attempt was refunded
+  (`refused_unsent: 1`), the account went to `inactive_accounts`, and the shot was replanned as `MA_5_C_v2_t1` on
+  `acc_731af8bd`, sent once, PASS.
+- **Same account, other refusal shape.** Job `98e7e7a52d8c` (`MA_5_A`) returned `NEEDS_LOGIN` after the attempt was
+  recorded. Intake settled it `NOT_SENT` (`LANE_NOT_SENT_PROVEN_SETTLED`), but the shot was `CAPPED` (defect N3).
+- **No double send.** `sends_by_shot` over all lane results sums to 5, at most 1 per shot. The run counter says 6
+  because it counts `MA_5_A`, which never reached Muse.
+- **Chain refresh.** 2 injected `0xC0000142`, third call real, rc 0 (`chain.jsonl` `tries: 3`), no stop. The chain ref
+  was **not** applied in s3: `MA_5_A` was `CAPPED`, so `MA_5_C` was released and sent unchained. The next refresh listed
+  it in `skipped_take_sent` because the refused batch had the same `input_digest`.
+- **Overdue job: NOT exercised.** The chosen job `a449918a743e` finished rc 0 in 124.9 s, under its 230 s kill; its
+  render wait (80 s) was under the 115 s cap.
+- The other 2 `CAPPED` shots are QC verdicts (`IDENTITY_DRIFT`) with one attempt allowed.
+
+Evidence: `C:/Temp/afp_films/muse_wps_probe2/_autopilot/wps_s3/`, `C:/Temp/muse_wps_probe2/jobs/`,
+`C:/Temp/wps_rt/drive/s3_driver.log` and `s3_result.json`.
 
 ## Codex review
 
@@ -94,7 +161,9 @@ PENDING.
     tests failed (no proof marker, halted and extra-child results settled `NOT_SENT`, a late ledger attempt accepted).
   - Mediums fixed: M5 (two reroutes took the same wave id), M9 (chain directory matched case-insensitively), and
     the margin part of M6. M5 and M9 each had a failing test first.
-- Round 2: PENDING. The first attempt did not execute (Codex workspace out of credits).
+- Round 2: **NOT RUN.** The one attempt did not execute (Codex workspace out of credits). The coordinator waived
+  round 2 **for the scratch run only**. Merge still requires round 2 on `0cd75be3` or later; the coordinator runs it
+  when credits return. The round-1 fixes are not verified by Codex.
 
 ## Open defects and limits
 
@@ -109,6 +178,14 @@ Line numbers refer to `9f87bae7`.
 | M6 rest | a malformed pre-existing `MUSE_WAIT_CAP_S` blocks the safe cap; the client applies the cap to non-lane callers too; an operator override is cut; the cap does not cover setup and upload time | `lane_runner.py` 2094; `headless_muse_client.py` 522, 863, 884 |
 | M7 | after a park, a shot may already be in a wave while the refresh reports it as waiting | `lane_autopilot.py` ~1498, ~1565 |
 | M8 | "two failed rounds" can be two picks in the same round | `lane_autopilot.py` ~1509, ~2689; `tests/test_wp_s_chain_refresh.py` 54 |
+
+Found by the scratch runs. None is introduced by this branch; none is fixed here. Line numbers refer to `0cd75be3`.
+
+| Id | Defect | Where |
+|---|---|---|
+| N1 | after a refusal before any film-ledger attempt (s1: PREPARE failed), a later autopilot run of the same film reuses `<shot>_v1_t1`, which the broker already holds as a burned child key: every such shot is `CAPPED` `ACQUIRE_TAKE_REUSED` and needs hand help | `lane_autopilot.py` ~1760 (version from film ledger and run state only); `broker.py` ~1126 (child keys per film) |
+| N2 | a run-level PREPARE fault (`RUNTIME_UNAVAILABLE`) caps every shot instead of stopping the run once | autopilot settle of `PREPARE_FAILED` |
+| N3 | `NEEDS_LOGIN` after the attempt is recorded, proven `NOT_SENT` by intake, still counts as sent and as an attempt (`sent_any = bool(jd)`, same as base for this case): with `max_attempts_per_shot` 1 the shot is `CAPPED` `NOT_REGISTERED` and is not re-routed. Same class as item (i), other refusal path | `lane_autopilot.py` ~1205, ~1247 |
 
 Limits:
 - The broker settle-not-sent runs before the film-ledger lock. If an attempt appears in that window, the broker child
