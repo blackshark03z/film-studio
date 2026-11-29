@@ -1,9 +1,78 @@
-# WP P - preprod converges (handoff, 2026-11-29)
+# WP P - preprod converges (handoff, 2026-11-30)
 
 Plan: `SHIP_STABLE_PLAN_20261129.md` step 1 section 3. Causes: `RETRO_20261129.md` sections 3, 5 and 7.
 Branch `claude/wp-p-preprod-100c24`. Not merged, not pushed.
 
-## Verdict (round 4 = final P round, arm b4, runtime -46 = 66a72c74)
+## Verdict (round 4b, arm b5, runtime -47 = a69478d5)
+
+**BLOCKED, 0 director rounds applied. S1 open 19 (code 12 / lens 7), S2 36.** The director answer r01 was rejected
+3 times. The last 2 rejects are the same RED vs must_show conflict on B002 that b4 hit (open defect 1, now seen in 2
+arms). Attempt 1 left B002 RED (hand on the county notice) and added PRESENCE_CUT_HIDDEN on B033 plus a prop with no
+size. Retry 1 fixed all 3, but taking the hand off B002 also took the notice out, so it failed film-wide
+MUST_SHOW_UNSHOWN. Retry 2 put the notice back under the hand, and B002 was RED again. With `MAX_REJECTS` reached, no
+director patch was applied. There was no review r01, and so nothing for the verify pass to check. The 19 S1 are the r00
+findings as they stood.
+
+The run is unmodified: fresh copy (`stage_b5.py`, the b4 recipe), no hand edits, no counter resets. Per the
+coordinator, retry 2 was the last attempt; no retry 3 and no new arm.
+
+| Wall (4.2 film min) | s | min | min per film min |
+|---|---|---|---|
+| Preprod only, **raw** (t0 -> BLOCKED, operator gaps in, both director retries in) | 1096 | 18.3 | **4.35** |
+| Preprod only, estimated (critical-path agent time 956 s + 8 `auto` runs at about 10.6 s each, the b4 average) | ~1041 | 17.4 | ~4.1 |
+
+| Wave | Critical-path agent | Result |
+|---|---|---|
+| r00 CH01 lenses (3) | 44 s | 4 answers rejected |
+| r00 CH02 lenses (3) | 22 s | |
+| r00 retry 1 (4 answers) | 34 s | story_flow CH02 rejected again |
+| r00 retry 2 (1 answer) | 26 s | accepted |
+| director attempt 1 (Opus, 102 ops) | 590 s | rejected, 3 errors: ops[77] prop size; B002 still RED; B033 new PRESENCE_CUT_HIDDEN |
+| director retry 1 | 122 s | rejected, 1 error: film-wide MUST_SHOW_UNSHOWN (county notice) |
+| director retry 2 | 119 s | rejected, 1 error: B002 still RED -> BLOCKED at `MAX_REJECTS` |
+
+The director takes 831 s of the 1096 s (76 %). The lens waves still run per chapter (open defect 6).
+
+Open S1 (19, r00):
+- code (12): LOOK_TOKEN_DRIFT B002, B046; PRESENCE_CUT_HIDDEN B007, B009, B015, B032; STORY_DAY_ORDER B028;
+  MISSING_CARRIER B001, B002, B019, B042, B060.
+- story_flow (4): PROP_CUSTODY B005; TIME_OF_DAY B011; UNEXPLAINED_EXIT B027; UNESTABLISHED_PROP_KEY B043.
+- generability (3): PROP_STATE_PADLOCK B043; PROP_STATE_GLOVES B046; CROWD_MULTI_STEP_MOTION B028.
+
+Command: `source wp_p_rt47.env && $RTPY -m muse_studio.cli preprod auto D:/film-work/wp_p_arms/b5 --audio-mode
+native_drama --cinematic-cutaways --wave-size 6 --max-rounds 1` (8 runs, logs `b5_run1..8.log`, `b5_t0.txt`,
+`b5_tend.txt`).
+
+### Round 4b changes (coordinator decision on b4)
+
+1. **Lens-only verify pass after the last director round** (`preprod_review.verify_*`, hook in `auto_step` at the
+   round cap). It covers the beats the last review wrote after the lenses saw them: its `lens_patch_rNN` ops plus its
+   restage. There is one task per lens, in one wave. A lens may only close a listed open row (by key, with a reason)
+   or report new findings on those beats. An S1-class WARN becomes HARD, as in the review. It never patches and
+   never tasks the director. An answer rejected twice is skipped, and that lens's rows stay as they were. Applying is
+   idempotent: when `review_gate` rebuilds the report, the answers on disk close the same rows again, with no new
+   agent call. The answer file name carries the view digest, so a late answer for an earlier view is never read. A
+   closure from an earlier view reopens when the current answer keeps the row.
+2. **Why B010 and B044 got no patch.** The director was never tasked: both were new r01 rows, and the round cap had
+   been reached. The pipeline's fault was the classifier. A bare `PROPS?` in `_S1_WORD` made HAND_ON_SMALL_PROP and
+   TEXT_NUMBER_ON_PROP S1, so `_s1_judge` promoted the lens's WARN advisories to HARD. Both beats are must_show
+   content, so the lens was right to give no patch. Fix: PROP is S1 only together with STATE; CUSTODY stays S1 on
+   its own word. Blast radius over every review report in `wp_p_arms` (165 classes, 467 lens rows): 20 classes / 30
+   rows flip from S1 to non-S1, all of them hands-on-small-prop or text-on-prop generability classes (plus
+   UNFRAMEABLE_PROP x1 and GARBLED_ACTION_PROP_PLACEMENT x1). A row the lens itself wrote as HARD stays HARD. Every
+   PROP+STATE and CUSTODY class stays S1.
+3. **b4 copy check (`b4v`, gate run directly, 0 director calls).** 16 verify beats, 3 Sonnet answers in one wave,
+   20 s, 0 rejects. Closed 4: 3 of the 5 (story_flow PROP_CUSTODY B005 and B028, UNEXPLAINED_APPEARANCE B035) plus
+   generability TEXT_ON_SCREEN B019. PROP_STATE_PADLOCK_JUMP B043 and HANDS_SMALL_PROP_STATE_CHANGE B046 stayed open.
+   New: 5 findings, 4 of them S1 that the r01 patches introduced. Continuity and story_flow both flagged PROP_CUSTODY
+   on B019 (the restaged beat puts the phone on a tripod, while its action_summary keeps it below the frame).
+   Generability flagged OPENING_STATE_VS_ACTION on B027 and B035 (the patches wrote a mid-motion or contradicting
+   opening_state). The fifth was FAST_MULTI_STEP_MOTION B051 (WARN). S1 went 7 -> 8, still BLOCKED. **So the "5
+   closures" hypothesis holds for only 3 of 5, and the pass exposes defects the patches themselves add.** This check
+   ran on d9618bff, before the Codex r4b fixes, which do not change what a lens answer closes.
+4. **B012 lens flip-flop** (RED / AXIS_MISMATCH / RED in b4): logged as an open defect only (defect 3), not chased.
+
+## Round 4 (arm b4, runtime -46 = 66a72c74), superseded by round 4b
 
 **BLOCKED after `--max-rounds 1`. S1 open 7, code 0 / lens 7.** No accepted patch added a code S1. Round 3 had 4 new
 PRESENCE_CUT_HIDDEN; this time the accept gate rejected them inside the round (B014, B034, B038, B059 in director
@@ -167,6 +236,8 @@ file (cf7a7a2a).
 | `f21cbebd` | Codex r3 M6. A rejected lens copy never overwrites an earlier round's copy (`_rejected_path`). |
 | `45c3519f` | Round 4. The accept gate rejects a director or lens patch that adds any new shot-level HARD (compiled shots + `_presence_hidden_findings`, `shot_code_findings`), not only the pre-existing ones. Every error goes back: the task's Gate feedback and the WAIT line list all of them, plus the previous answer's path. The director task carries the field enums (`enum_lines`) and asks for a patch-only answer. |
 | `66a72c74` | Codex r4 H1-H4, M5-M8. The lens gate judges the whole film (not a ±1 window) and a compile failure. `__st_` staging ids map to their source beat. Presence is keyed by beat, class and person. A rejected lens answer's patches are rolled back before the next answer. Code-only review passes the compile options. Errors are no longer cut off. The size example now passes the validator, and `nobody` is listed. Runtime -46. |
+| `d9618bff` | Round 4b. Lens-only verify pass after the last director round (`verify_beats`, `verify_prepare`, `verify_gate`, hook in `auto_step` at the round cap): it may only close listed rows or report new findings on the patched beats, never re-tasks the director. A bare prop class is no longer S1 (`_S1_WORD`; PROP counts only with STATE, CUSTODY on its own). |
+| `051dfbb7` | Codex r4b H1-H4, M5, M6, Low. Verify answers are bound to the view digest (file name) and the round; a closure from an earlier view reopens; one closure closes one row of a shared key (`_listed`, `#n`); a HARD report of a key is kept over a WARN; the digest covers the whole rendered view; a lost view is rewritten; a replay keeps the `new` count. Runtime -47 is tagged on a69478d5 (docs only after this). |
 
 Runtime tags (local, not pushed):
 - `studio-rt-20261129-42` -> 96bfefb2 (superseded, can be pruned).
@@ -174,6 +245,7 @@ Runtime tags (local, not pushed):
 - `studio-rt-20261129-44` -> 4379e8bc. Arm b2 (round 2) ran on it.
 - `studio-rt-20261129-45` -> 78f8bfa1. Arm b3/b3r (round 3) ran on it.
 - `studio-rt-20261129-46` -> 66a72c74 (includes the Codex r3 fixes). Arm b4 (round 4) ran on it. -44 was removed.
+- `studio-rt-20261129-47` -> a69478d5 (= 051dfbb7 code + docs). Arm b5 (round 4b) ran on it.
 
 ## Decisions and why (round 1)
 
@@ -258,45 +330,60 @@ Non-bool s3 rules were not carried into arm b: max_cast_in_frame 3, music none, 
 
 **Held prepare flags.** These are kept at their s4 values in both arms, because the arms reuse s4's prepared answers: mf_pipeline_v2, persona_v1, addressee_v1, set_facts_guard_v1, a1_fields_v1, craft_s2_v1, gap_g1_v1.
 
-## Open defects (after round 4; the first is the top blocker)
+## Open defects (after round 4b; the first is the top blocker)
 
-1. **A lens S1 on r01 stays open even when its own patch was applied.** b4 ended with 7 lens S1 and 0 code S1. 5 of
-   the 7 (B005, B028, B035, B043, B046) were patched by the lens and the gate applied the patch. The key stays open
-   because nothing re-reviews the patched beat after the last round. The other 2 (B010 must_show, B044) have no patch
-   and need the director. A cheap option: one re-review pass over only the beats an r01 lens patched, with the same
-   lenses and no director, after the round cap. Only B010 and B044 would then need a director round. No code gate can
-   predict a lens judgment, so this is a design decision for the coordinator, not a P fix.
-2. **The RED feedback wording can make a lens go back and forth.** The RED gate rates the whole patched beat. Action
-   text the patch left alone can keep the beat RED, but the feedback says "rewrite that field". b4 generability CH01
-   B012 was rejected 3 times: RED ("holds his phone"), AXIS_MISMATCH, RED again. The fix is to name the field the RED
-   comes from.
-3. **RED and must_show pull against each other on the same beat.** B002: the RED fix put the hands and the notice out
-   of view, and that broke the film-wide must_show for the notice (director retry 1). The RED feedback could say "keep
-   the must_show object in view without hands".
-4. **`preprod-answerer` is only usable in a new session** (the agent-type list is fixed at session start). b4 used the
-   prompt limit.
-5. **Codex r3 M9:** one lens schema error still hides that answer's patch rejections (the cut at 40 errors is gone in
-   45c3519f).
-6. **Residual M5:** a no-op lens patch key still goes into `applied`.
-7. **`--wave-size 6` still runs the lens waves per chapter.** In b4, r00 and r01 each gave a CH01 WAIT and then a
-   CH02 WAIT (runs 1/2 and 9/10). That costs about 65 s (the slower CH02 wave plus one `auto` run), about 0.25 min per
-   film min.
+1. **RED and must_show pull against each other on the same beat. Repeat: 2 arms (b4, b5).** B002 must show the county
+   final notice, and the beat has a hand flat on it (RED: hands on a small object). The director fixes one rule and
+   breaks the other: hands off -> the notice leaves the frame -> film-wide MUST_SHOW_UNSHOWN; notice back -> the hand
+   comes back -> RED. b4 passed on retry 2 by chance. In b5, retry 2 went back to RED and the round hit `MAX_REJECTS`,
+   so no director patch landed (19 S1 open). Retrying again does not fix this, because nothing in the pipeline tells
+   the director both rules at once. **Proposed design change (not built):** catch it before the director patch, in
+   the stages that write the RED fix.
+   - (a) Rule restage (`preprod.restage_red`, preprod.py:2188) rewrites a RED beat with "the hands and the prop out
+     of view". When the beat is the best or only carrier of a must_show item (`preprod_review._must_show_cover`,
+     preprod_review.py:1168, the MUST_SHOW_UNSHOWN rule), it should restage that beat as a static insert of the
+     object instead: the object in view, at rest, nobody's hand on it, any text on it unreadable. No hands means not
+     RED, and the object in view means the must_show rule still holds.
+   - (b) The director task (the RED_SHOT_OPEN lines) and the red_gate feedback (`_RED_HINT`,
+     preprod_director.py:312) should name both rules for such a beat at once: "keep <item> in view, untouched; move
+     the hands off it". Today the hint says "the hands and the prop out of view", which tells the director to break
+     must_show.
+   - (c) On every attempt, red_gate and the must_show check should judge the patch together, so the first reject
+     lists both constraints rather than one per retry.
+   - Test first: a fixture beat that is RED and the only carrier of a must_show item. Restage keeps the item and
+     takes the hands out; the hint text names the item; a patch that takes the item out fails in the same reject as
+     a patch that keeps the hand on it.
+2. **Patches add new lens S1 that only a re-review sees.** The verify pass (round 4b change 1) is built and tested,
+   but in b5 it never ran live, because no director patch was accepted. On the b4 copy it closed 3 of the 5 target
+   rows and found 4 new S1 that the r01 patches wrote: PROP_CUSTODY B019 (the restage puts the phone on a tripod in
+   `props`, while `action_summary` keeps it below the frame) and OPENING_STATE_VS_ACTION B027 and B035 (a mid-motion
+   or contradicting opening_state). These are director or lens patch quality issues. The verify pass exposes them
+   but cannot fix them (by design it never re-tasks).
+3. **The RED feedback wording can make a lens go back and forth** (logged only, per the coordinator; not chased).
+   The RED gate rates the whole patched beat. Action text the patch left alone can keep the beat RED, but the
+   feedback says "rewrite that field". b4 generability CH01 B012 was rejected 3 times: RED ("holds his phone"),
+   AXIS_MISMATCH, RED again. A fix would name the field the RED comes from.
+4. **`preprod-answerer` is only usable in a new session** (the agent-type list is fixed at session start). b4 and b5
+   used the prompt limit.
+5. **Codex r3 M9:** one lens schema error still hides that answer's patch rejections.
+6. **`--wave-size 6` still runs the lens waves per chapter.** b5 r00: CH01 WAIT, then CH02 WAIT, each with its own
+   retry. 4 of the 6 first r00 answers were rejected, and story_flow CH02 twice.
+7. **Residual M5:** a no-op lens patch key still goes into `applied`.
 8. **Copying a project breaks the MF2 fingerprint** (it hashes paths).
 9. **Lens patch write path skips finish** (from round 1, unchanged).
 10. Leftover on disk: `D:/film-work/_rt/_retired` (2 small manifest files).
 
-Closed in round 4: new code S1 from accepted patches (round 3 defect 1), the director's schema errors (defect 3), the
-one-error WAIT line (defect 4), the 40-error cut, and the Codex r3 fixes missing from a runtime (defect 11). The
-director's output time went from 1180 s to 593 s (defect 2, partly).
+Closed in round 4b: the re-review gap (round 4 defect 1) by the verify pass, and the bare PROPS? S1 promotion (the
+B010/B044 cause). Round 4 defect 3 (RED vs must_show) is now defect 1, a repeat.
 
 ## Test commands (short output)
 
 ```
-python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_wp_p_preprod_converge.py      (repo root)
-63 passed
+python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_wp_p_preprod_converge.py src/muse_studio/tests/test_review_s1_v1.py      (repo root)
+141 passed
 python -m pytest -q src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2" -p no:cacheprovider
-777 passed, 3347 deselected
-arm b4: source wp_p_rt46.env && $RTPY -m muse_studio.cli preprod auto D:/film-work/wp_p_arms/b4   --audio-mode native_drama --cinematic-cutaways --wave-size 6 --max-rounds 1        -> BLOCKED, S1 7 (lens 7, code 0)
+796 passed, 3347 deselected (83.4 s)
+arm b5: source wp_p_rt47.env && $RTPY -m muse_studio.cli preprod auto D:/film-work/wp_p_arms/b5   --audio-mode native_drama --cinematic-cutaways --wave-size 6 --max-rounds 1        -> BLOCKED, S1 19 (code 12, lens 7), director rejected 3 times
 ```
 
 ## Codex review
@@ -329,11 +416,27 @@ arm b4: source wp_p_rt46.env && $RTPY -m muse_studio.cli preprod auto D:/film-wo
   - M8 the A4-sheet example failed the validator, and "nobody" was missing.
   - No second round (stop rule).
 
+- r4b (gpt-6.2-astra, one round, exit 0): scope = the round-4b diff (d9618bff) only, with a stop rule. 4 High,
+  2 Medium, 1 Low, all fixed in 051dfbb7, each with a test in `test_wp_p_preprod_converge.py`.
+  - H1 a late answer for an earlier view, or with the wrong round, was applied.
+  - H2 a closure from an earlier view stayed after the new answers kept the row.
+  - H3 a WARN and then a HARD of one key in one answer dropped the HARD.
+  - H4 one closure closed two rows that share a key.
+  - M5 the view digest missed bible, shot and must_show changes.
+  - M6 a lost view file was not rewritten.
+  - Low: a replay reset the `new` count.
+  - Codex confirmed: no code row can be closed, no director task is triggered, and every S1 class it was asked
+    about is still S1. No second round (stop rule).
+
 ## Next step
 
-P is finished (round 4 was the final round). For the coordinator:
-- Round 4 closed the stability bug: an accepted patch no longer adds a code S1. The director's time halved (593 s),
-  and the wall is 4.0 min per film min raw, 3.6 estimated (round 3: 7.1 raw, 5.6 clean).
-- The remaining blocker is open defect 1. 5 of the 7 S1 are already patched but never re-reviewed, and 2 (B010,
-  B044) need the director. It needs a design decision (a lens-only re-review pass after the cap), not a fix inside P.
-- Arm copies are in `D:/film-work/wp_p_arms`: b3 and b3r (round 3) and b4 (round 4, unmodified).
+Round 4b is done. For the coordinator:
+- b5 is BLOCKED at 19 S1 with 0 director rounds applied. The blocker is open defect 1 (RED vs must_show on B002),
+  a repeat in 2 arms. Per the coordinator's stop rule there was no retry 3 and no new arm. A fix needs the design
+  change in defect 1 (rule restage keeps a must_show carrier as a static insert; the RED hint names both rules; one
+  reject lists both), and that is the coordinator's call.
+- The verify pass is built, Codex-reviewed and tested, but not yet exercised in a live arm. Its b4-copy check shows
+  that it closes real fixes (3 of 5) and exposes new S1 from patches (defect 2).
+- Wall: 4.35 min per film min raw, about 4.1 estimated; the director is 76 % of it.
+- Arm copies are in `D:/film-work/wp_p_arms`: b3, b3r, b4 (unmodified), b4v (b4 copy with the verify pass), b5
+  (round 4b, unmodified).
