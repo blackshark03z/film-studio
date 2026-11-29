@@ -18,6 +18,7 @@ BIBLE = {
         {"id": "MOORE", "name": "Pastor Elton Moore", "age": 65, "gender": "male", "look_verbatim": "grey"},
     ],
 }
+MERGE_BIBLE = dict(BIBLE, world_rules={sd.FLAG: True, sd.MERGE_FLAG: True})
 NAMES = {"ANDRE": ["Andre Quinn", "Andre", "Quinn"], "MOORE": ["Pastor Elton Moore", "Elton", "Moore", "Pastor"]}
 
 
@@ -104,6 +105,68 @@ def test_describe_openings_skips_cached_frames(tmp_path):
     assert len(calls) == 1
 
 
+def _accept(tmp_path: Path, manifest) -> None:
+    from muse_studio.core.design_check import render_fingerprint, resolve_paths
+
+    (tmp_path / "shots_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    clip = tmp_path / "S1.mp4"
+    clip.write_bytes(b"clip")
+    shot = manifest["shots"][0]
+    qc = {"passed_clips": {"S1": str(clip)},
+          "render_fingerprints": {"S1": render_fingerprint(resolve_paths(tmp_path, shot), False)}}
+    (tmp_path / "qc_audit_report.json").write_text(json.dumps(qc), encoding="utf-8")
+
+
+def test_an_accepted_shot_keeps_its_opening_when_the_cache_fills_later(tmp_path):
+    frame = _frame(tmp_path)
+    sent = _manifest(frame)
+    sd.apply(tmp_path, BIBLE, sent)   # no cache yet: planned opening
+    assert sent["shots"][0]["shot_design"]["opening_source"] == "planned"
+    _accept(tmp_path, sent)
+    text = "Andre stands at screen-left by the bench, facing screen-right, hands empty, mouth closed"
+    sd.describe_openings(tmp_path, _manifest(frame), BIBLE, describer=lambda f, s, n: text, workers=1)
+    again = _manifest(frame)
+    sd.apply(tmp_path, BIBLE, again)
+    assert again["shots"][0]["compiled_prompt"] == sent["shots"][0]["compiled_prompt"]
+    assert again["shots"][0]["shot_design"]["opening_source"] == "planned"
+    # without the accepted take the filled cache is used
+    (tmp_path / "qc_audit_report.json").unlink()
+    fresh = _manifest(frame)
+    sd.apply(tmp_path, BIBLE, fresh)
+    assert text in fresh["shots"][0]["compiled_prompt"]
+
+
+def test_an_accepted_model_opening_keeps_its_recorded_text(tmp_path):
+    frame = _frame(tmp_path)
+    first = "Andre stands at screen-left by the bench, facing screen-right, hands empty, mouth closed"
+    sd.describe_openings(tmp_path, _manifest(frame), BIBLE, describer=lambda f, s, n: first, workers=1)
+    sent = _manifest(frame)
+    sd.apply(tmp_path, BIBLE, sent)
+    _accept(tmp_path, sent)
+    cache = json.loads((tmp_path / sd.OPENINGS_FILE).read_text(encoding="utf-8"))
+    cache["shots"]["S1"]["text"] = "Andre sits on the bench at screen-left, hands in his lap, mouth closed"
+    (tmp_path / sd.OPENINGS_FILE).write_text(json.dumps(cache), encoding="utf-8")
+    again = _manifest(frame)
+    sd.apply(tmp_path, BIBLE, again)
+    assert again["shots"][0]["compiled_prompt"] == sent["shots"][0]["compiled_prompt"]
+
+
+def test_report_and_a_cached_describe_do_not_rewrite_files(tmp_path):
+    import os
+
+    frame = _frame(tmp_path)
+    desc = lambda f, s, n: "Andre stands at screen-left, hands empty, mouth closed"  # noqa: E731
+    sd.describe_openings(tmp_path, _manifest(frame), BIBLE, describer=desc, workers=1)
+    m = _manifest(frame)
+    res = sd.apply(tmp_path, BIBLE, m)
+    sd.report(tmp_path, BIBLE, m, {}, res)
+    for name in (sd.REPORT_FILE, sd.OPENINGS_FILE):
+        os.utime(tmp_path / name, ns=(10**9, 10**9))
+    sd.describe_openings(tmp_path, _manifest(frame), BIBLE, describer=desc, workers=1)
+    sd.report(tmp_path, BIBLE, m, {}, res)
+    assert all((tmp_path / n).stat().st_mtime_ns == 10**9 for n in (sd.REPORT_FILE, sd.OPENINGS_FILE))
+
+
 def test_continuity_states_drop_the_mark_under_the_flag():
     shot = {"shot_id": "S1", "order": 1, "beat_id": "B1", "chapter_id": "CH1", "location": "BARN",
             "characters_present": ["ANDRE"], "compiled_prompt": "x", "action_summary": "Andre waits.",
@@ -171,7 +234,7 @@ def test_merge_beats_applies_valid_groups_only(tmp_path):
     beats = [beat(i) for i in range(1, 6)]
     plan = {"groups": [_group(beats, ["S001", "S002"]), _group(beats, ["S003", "S005"])]}
     (tmp_path / sd.PLAN_FILE).write_text(json.dumps(plan), encoding="utf-8")
-    out, res = sd.merge_beats(tmp_path, copy.deepcopy(beats))
+    out, res = sd.merge_beats(tmp_path, copy.deepcopy(beats), MERGE_BIBLE)
     assert [b["shot_id"] for b in out] == ["S001", "S003", "S004", "S005"]
     head = out[0]
     assert head["merged_from"] == ["S001", "S002"] and head["duration_s"] == 10
@@ -184,14 +247,24 @@ def test_merge_beats_applies_valid_groups_only(tmp_path):
 def test_merge_carries_a_later_members_card_to_the_head(tmp_path):
     beats = [beat(1), beat(2, scene_card_overlay="Holden Combat Academy")]
     (tmp_path / sd.PLAN_FILE).write_text(json.dumps({"groups": [_group(beats, ["S001", "S002"])]}), encoding="utf-8")
-    out, _ = sd.merge_beats(tmp_path, copy.deepcopy(beats))
+    out, _ = sd.merge_beats(tmp_path, copy.deepcopy(beats), MERGE_BIBLE)
     assert len(out) == 1 and out[0]["scene_card_overlay"] == "Holden Combat Academy"
 
 
 def test_merge_beats_without_plan_is_identity(tmp_path):
     beats = [beat(i) for i in range(1, 4)]
-    out, res = sd.merge_beats(tmp_path, copy.deepcopy(beats))
+    out, res = sd.merge_beats(tmp_path, copy.deepcopy(beats), MERGE_BIBLE)
     assert out == beats and res == {"applied": [], "rejected": []}
+
+
+def test_merge_apply_needs_its_own_flag(tmp_path):
+    """shot_design_v1 alone never merges, even with a valid plan on disk (merge apply is OFF until its defects are fixed)."""
+    beats = [beat(i) for i in range(1, 4)]
+    (tmp_path / sd.PLAN_FILE).write_text(json.dumps({"groups": [_group(beats, ["S001", "S002"])]}), encoding="utf-8")
+    out, res = sd.merge_beats(tmp_path, copy.deepcopy(beats), BIBLE)
+    assert out == beats and res == {"applied": [], "rejected": []}
+    assert not sd.merge_enabled(BIBLE) and sd.merge_enabled(MERGE_BIBLE)
+    assert not sd.merge_enabled({"world_rules": {sd.MERGE_FLAG: True}})
 
 
 def test_plan_merges_keeps_only_valid_groups(tmp_path):
@@ -215,10 +288,11 @@ def test_compile_flag_off_never_calls_the_hooks_and_flag_on_merges(tmp_path, mon
     beats = [{"beat_id": f"B{i}", "chapter_id": "CH01", "scene_id": "SC1", "location_id": "OFFICE",
               "location": "OFFICE", "action_summary": f"Asha does thing {i}.", "characters_present": ["A"],
               "framing": "Wide Shot"} for i in (1, 2, 3)]
-    off, on = tmp_path / "off", tmp_path / "on"
-    for folder, flag in ((off, False), (on, True)):
+    off, on, merge = tmp_path / "off", tmp_path / "on", tmp_path / "merge"
+    rules = {off: None, on: {sd.FLAG: True}, merge: {sd.FLAG: True, sd.MERGE_FLAG: True}}
+    for folder, flag in rules.items():
         folder.mkdir()
-        b = dict(bible, world_rules={sd.FLAG: True}) if flag else dict(bible)
+        b = dict(bible, world_rules=flag) if flag else dict(bible)
         (folder / "story_bible.json").write_text(json.dumps(b), encoding="utf-8")
         (folder / "beats.json").write_text(json.dumps(beats), encoding="utf-8")
     plan = {"groups": [{"beats": ["B1", "B2"], "framing": "Wide Shot",
@@ -226,6 +300,7 @@ def test_compile_flag_off_never_calls_the_hooks_and_flag_on_merges(tmp_path, mon
                         "fingerprints": {i: sd._fingerprint(b) for i, b in (("B1", beats[0]), ("B2", beats[1]))}}]}
     (off / sd.PLAN_FILE).write_text(json.dumps(plan), encoding="utf-8")
     (on / sd.PLAN_FILE).write_text(json.dumps(plan), encoding="utf-8")
+    (merge / sd.PLAN_FILE).write_text(json.dumps(plan), encoding="utf-8")
     boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError("called with the flag off"))  # noqa: E731
     for name in ("merge_beats", "apply", "report"):
         monkeypatch.setattr(sd, name, boom)
@@ -234,8 +309,10 @@ def test_compile_flag_off_never_calls_the_hooks_and_flag_on_merges(tmp_path, mon
     assert len(manifest_off["shots"]) == 3 and all("shot_design" not in s for s in manifest_off["shots"])
     assert not (off / sd.REPORT_FILE).exists()
     _, _, manifest_on = ScreenplayCompiler.compile_project_dir(on)
-    assert len(manifest_on["shots"]) == 2
-    head = manifest_on["shots"][0]
+    assert len(manifest_on["shots"]) == 3 and all("merged_from" not in s["shot_design"] for s in manifest_on["shots"])
+    _, _, manifest_merge = ScreenplayCompiler.compile_project_dir(merge)
+    assert len(manifest_merge["shots"]) == 2
+    head = manifest_merge["shots"][0]
     assert head["shot_design"]["merged_from"] == ["B1", "B2"] and "Then Asha takes out the key" in head["compiled_prompt"]
-    rep = json.loads((on / sd.REPORT_FILE).read_text(encoding="utf-8"))
+    rep = json.loads((merge / sd.REPORT_FILE).read_text(encoding="utf-8"))
     assert rep["generations"] == 2 and rep["contradictions_total"] == 0

@@ -28,6 +28,9 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 VERSION = "shot_design/1"
 FLAG = "shot_design_v1"
+# Beat merge APPLY is its own flag (OFF even with FLAG on): plan_merges / validate_group only report until the open
+# merge defects in docs/production/WP_D_SHOT_DESIGN.md (state_out, shot ids, code-built actions, ...) are fixed.
+MERGE_FLAG = "shot_design_merge_v1"
 PLAN_FILE = "shot_design_merge_plan.json"
 OPENINGS_FILE = "shot_design_openings.json"
 REPORT_FILE = "shot_design_report.json"
@@ -39,6 +42,21 @@ TRIM_MAX_S = 9.5          # ScreenplayCompiler.BEAT_TRIM_MAX_S (10 s clip - 0.5 
 def enabled(bible: Any) -> bool:
     rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
     return isinstance(rules, Mapping) and rules.get(FLAG) is True
+
+
+def merge_enabled(bible: Any) -> bool:
+    rules = bible.get("world_rules") if isinstance(bible, Mapping) else None
+    return enabled(bible) and isinstance(rules, Mapping) and rules.get(MERGE_FLAG) is True
+
+
+def _write_if_changed(path: Path, text: str) -> None:
+    """Idempotent write: an unchanged file is not touched (a recompile with the same inputs writes nothing)."""
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return
+    except OSError:
+        pass
+    path.write_text(text, encoding="utf-8")
 
 
 def _txt(value: Any) -> str:
@@ -298,7 +316,6 @@ def describe_openings(project_dir: Any, manifest: Mapping[str, Any], bible: Mapp
                 save()  # after each frame: a stopped run keeps what it paid for
             else:
                 failed.append(sid)
-    save()
     return {"described": done, "failed": failed, "cached": len(rows)}
 
 
@@ -331,6 +348,7 @@ def apply(project_dir: Any, bible: Mapping[str, Any], manifest: Dict[str, Any],
         from core import take_chaining as tc
     out = {"opening_from_frame": [], "opening_planned": []}
     heads = {str(ids[0]): list(ids) for ids in (merge or {}).get("applied") or [] if ids}
+    held = _held_openings(project, tc)
     for shot in manifest.get("shots") or []:
         sid = str(shot.get("shot_id"))
         prompt = _strip_positions(shot.get("compiled_prompt") or "", names)
@@ -341,15 +359,33 @@ def apply(project_dir: Any, bible: Mapping[str, Any], manifest: Dict[str, Any],
         frame = _resolve(project, shot.get("first_frame_path"))
         row = rows.get(sid) or {}
         text = tc.clean_opening(row.get("text"))
-        if frame is not None and text and row.get("frame_sha256") == _sha256(frame):
+        sha = _sha256(frame) if frame is not None else None
+        if sid in held:   # a take / job of this shot exists: its opening decision does not move (cache fill later)
+            old = held[sid]
+            if old.get("opening_source") == "model" and old.get("frame_sha256") == sha:
+                text = tc.clean_opening(old.get("opening_text")) or (text if row.get("frame_sha256") == sha else None)
+            else:
+                text = None
+        if frame is not None and text and (sid in held or row.get("frame_sha256") == sha):
             prompt, ok = _apply_opening(prompt, text)
             if ok:
-                rec.update(opening_source="model", frame_sha256=row["frame_sha256"])
+                rec.update(opening_source="model", frame_sha256=sha, opening_text=text)
         if tc._characters(shot):
             out["opening_from_frame" if rec["opening_source"] == "model" else "opening_planned"].append(sid)
         shot["compiled_prompt"] = prompt
         shot["shot_design"] = rec
     return out
+
+
+def _held_openings(project: Path, tc: Any) -> Dict[str, Dict[str, Any]]:
+    """``{shot_id: previous shot_design record}`` for shots of the previous manifest that have an accepted take, a job
+    in flight or a sent design: their opening stays what it was sent with."""
+    old = tc._load_manifest(project)
+    shots = [s for s in (old or {}).get("shots") or [] if isinstance(s, dict) and isinstance(s.get("shot_design"), dict)]
+    if not shots:
+        return {}
+    keep = set(tc._accepted(project, shots)) | tc._in_flight(project) | tc._sent_designs(project, shots)
+    return {str(s.get("shot_id")): s["shot_design"] for s in shots if str(s.get("shot_id")) in keep}
 
 
 def check(bible: Mapping[str, Any], manifest: Mapping[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
@@ -508,6 +544,8 @@ def merge_beats(project_dir: Any, beats: List[Dict[str, Any]],
                 bible: Optional[Mapping[str, Any]] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Compile hook (before compile_shots): the valid groups of ``shot_design_merge_plan.json`` become one beat each
     (first beat's ids, keyframe and opening; the model's ordered actions; span and narration of all members)."""
+    if not merge_enabled(bible or {}):
+        return beats, {"applied": [], "rejected": []}
     plan = _load_json(Path(project_dir) / PLAN_FILE, {})
     groups = plan.get("groups") if isinstance(plan, dict) and isinstance(plan.get("groups"), list) else []
     runs = merge_candidates(beats)
@@ -629,5 +667,5 @@ def report(project_dir: Any, bible: Mapping[str, Any], manifest: Mapping[str, An
            "opening_from_frame": len(openings.get("opening_from_frame", [])),
            "opening_planned": openings.get("opening_planned", []),
            "contradictions_total": sum(len(v) for v in found.values()), "contradictions": found}
-    (Path(project_dir) / REPORT_FILE).write_text(json.dumps(doc, indent=1, ensure_ascii=False), encoding="utf-8")
+    _write_if_changed(Path(project_dir) / REPORT_FILE, json.dumps(doc, indent=1, ensure_ascii=False))
     return doc
