@@ -30,8 +30,9 @@ agent of each parallel wave (786 s) and the 11 `auto` runs (117 s).
 - The director answer is about 2x faster than round 3 (593 s total vs 1180 s). The task now carries the enum spec and
   asks for a patch-only answer. Attempt 1 had 0 schema/enum errors (round 3: 7 of 8 errors were schema).
 - Every error went back at once: the WAIT line and the task listed all 5, and the retry fixed all 5 in one go.
-- Lenses: r00 6 in parallel, 19-45 s. 5 retries in 3 waves, 9-18 s each (generability CH01 rejected 3 times on B012,
-  RED and AXIS_MISMATCH by turns; see open defect 3). r01 6 in parallel, 19-32 s. 3-4 tool calls per answer.
+- Lenses: r00 and r01 each ran as two serial waves of 3 (CH01, then CH02), even with `--wave-size 6` (open defect 7).
+  r00 19-45 s, r01 19-32 s per answer. 5 retries in 3 waves, 9-18 s each. generability CH01 was rejected 3 times on
+  B012, flipping between RED and AXIS_MISMATCH (open defect 2). 3-4 tool calls per answer.
 - **The tool limit was enforced by the prompt only, again.** This session cannot spawn `preprod-answerer`: the agent
   type list is fixed when a session starts, and the definition (78f8bfa1) is newer than this session. All answers came
   from general-purpose agents told "Read and Write only". Every answer made 3-4 tool calls, and none ran the pipeline.
@@ -39,20 +40,22 @@ agent of each parallel wave (786 s) and the 11 `auto` runs (117 s).
 
 r00 -> r01: 57 keys (S1 21 / S2 36) -> 16 (S1 7 / S2 9); 52 cleared, 5 repeat, 11 new. 3 S2 waived by the director.
 
-Open S1 (7, all lens):
+Open S1 (7, all lens). **Every lens wrote these as WARN except B046 (HARD).** `_s1_judge` promotes an S1 class to HARD
+whatever severity the lens gives. **5 of the 7 carried a lens patch, and the r01 gate applied it** (`lens_patch_r01.json`
+has ops on B005, B028, B035, B043, B046). They are open only because the patched beats are never reviewed again.
+B010 (must_show) and B044 have no patch.
 
 | Key | vs r00 |
 |---|---|
-| story_flow PROP_CUSTODY B005 (the mug appears with no handover) | repeat |
-| story_flow PROP_CUSTODY B028 (Bryce's belt is missing in B028 and present from B030 on) | new |
-| story_flow UNEXPLAINED_APPEARANCE B035 (Bryce sits in B034, stands in B035) | new |
-| story_flow PROP_STATE_PADLOCK_JUMP B043 (padlock already open, the unlocking is never shown) | new; replaces r00's B043 KEY_UNPLANTED + PROP_STATE_CHANGE_MID_SHOT |
-| generability HAND_ON_SMALL_PROP B010 (hand tightening on the mug, must_show beat) | new |
-| generability HANDS_SMALL_PROP_STATE_CHANGE B046 (bare hand into a glove) | new key; same defect as r00's PROP_STATE_CHANGE_MID_SHOT B046 |
-| generability TEXT_NUMBER_ON_PROP B044 (patch number, dog tags) | new |
+| story_flow PROP_CUSTODY B005 (the mug appears with no handover) | repeat; lens patch applied |
+| story_flow PROP_CUSTODY B028 (Bryce's belt is missing in B028 and present from B030 on) | new; lens patch applied |
+| story_flow UNEXPLAINED_APPEARANCE B035 (Bryce sits in B034, stands in B035) | new; lens patch applied |
+| story_flow PROP_STATE_PADLOCK_JUMP B043 (padlock already open, the unlocking is never shown) | new; replaces r00's B043 KEY_UNPLANTED + PROP_STATE_CHANGE_MID_SHOT; lens patch applied |
+| generability HAND_ON_SMALL_PROP B010 (hand tightening on the mug, must_show beat) | new; no patch |
+| generability HANDS_SMALL_PROP_STATE_CHANGE B046 (bare hand into a glove) | new key; same defect as r00's PROP_STATE_CHANGE_MID_SHOT B046; lens patch applied |
+| generability TEXT_NUMBER_ON_PROP B044 (patch number, dog tags) | new; no patch |
 
-The continuity lens also flagged B005, B028 and B035 in r01, as WARN with patches. story_flow rated the same three S1.
-The S1 stays open because the cap leaves no director round to answer it.
+The continuity lens flagged B005 and B028 in r01 too, and B035 under another class. It also wrote WARN with a patch for each.
 
 M9 (re-task design) was not done. Convergence is blocked by lens judgments, not by the re-task format.
 
@@ -256,11 +259,12 @@ Non-bool s3 rules were not carried into arm b: max_cast_in_frame 3, music none, 
 
 ## Open defects (after round 4; the first is the top blocker)
 
-1. **Lens S1 that only a model can rate, with no director round left.** b4 ended with 7 lens S1 and 0 code S1. No
-   code gate can predict a story_flow or generability judgment, so a director patch that passes every gate can still
-   draw a new lens S1 on r01. With `--max-rounds 1`, nothing answers those S1. Options for the coordinator: a second
-   director round limited to r01 lens S1, a lens-patch-only r01 (its patches are applied, but the S1 key stays open),
-   or a cap on new lens S1 per beat that the director rewrote. This is a design decision, not a P fix.
+1. **A lens S1 on r01 stays open even when its own patch was applied.** b4 ended with 7 lens S1 and 0 code S1. 5 of
+   the 7 (B005, B028, B035, B043, B046) were patched by the lens and the gate applied the patch. The key stays open
+   because nothing re-reviews the patched beat after the last round. The other 2 (B010 must_show, B044) have no patch
+   and need the director. A cheap option: one re-review pass over only the beats an r01 lens patched, with the same
+   lenses and no director, after the round cap. Only B010 and B044 would then need a director round. No code gate can
+   predict a lens judgment, so this is a design decision for the coordinator, not a P fix.
 2. **The RED feedback wording can make a lens go back and forth.** The RED gate rates the whole patched beat. Action
    text the patch left alone can keep the beat RED, but the feedback says "rewrite that field". b4 generability CH01
    B012 was rejected 3 times: RED ("holds his phone"), AXIS_MISMATCH, RED again. The fix is to name the field the RED
@@ -273,9 +277,12 @@ Non-bool s3 rules were not carried into arm b: max_cast_in_frame 3, music none, 
 5. **Codex r3 M9:** one lens schema error still hides that answer's patch rejections (the cut at 40 errors is gone in
    45c3519f).
 6. **Residual M5:** a no-op lens patch key still goes into `applied`.
-7. **Copying a project breaks the MF2 fingerprint** (it hashes paths).
-8. **Lens patch write path skips finish** (from round 1, unchanged).
-9. Leftover on disk: `D:/film-work/_rt/_retired` (2 small manifest files).
+7. **`--wave-size 6` still runs the lens waves per chapter.** In b4, r00 and r01 each gave a CH01 WAIT and then a
+   CH02 WAIT (runs 1/2 and 9/10). That costs about 65 s (the slower CH02 wave plus one `auto` run), about 0.25 min per
+   film min.
+8. **Copying a project breaks the MF2 fingerprint** (it hashes paths).
+9. **Lens patch write path skips finish** (from round 1, unchanged).
+10. Leftover on disk: `D:/film-work/_rt/_retired` (2 small manifest files).
 
 Closed in round 4: new code S1 from accepted patches (round 3 defect 1), the director's schema errors (defect 3), the
 one-error WAIT line (defect 4), the 40-error cut, and the Codex r3 fixes missing from a runtime (defect 11). The
@@ -326,6 +333,6 @@ arm b4: source wp_p_rt46.env && $RTPY -m muse_studio.cli preprod auto D:/film-wo
 P is finished (round 4 was the final round). For the coordinator:
 - Round 4 closed the stability bug: an accepted patch no longer adds a code S1. The director's time halved (593 s),
   and the wall is 4.0 min per film min raw, 3.6 estimated (round 3: 7.1 raw, 5.6 clean).
-- The remaining blocker is open defect 1 (lens S1 on r01 with no round left). It needs a design decision, not a fix
-  inside P.
+- The remaining blocker is open defect 1. 5 of the 7 S1 are already patched but never re-reviewed, and 2 (B010,
+  B044) need the director. It needs a design decision (a lens-only re-review pass after the cap), not a fix inside P.
 - Arm copies are in `D:/film-work/wp_p_arms`: b3 and b3r (round 3) and b4 (round 4, unmodified).
