@@ -200,12 +200,13 @@ def _merge_lens_rows(first: List[Dict[str, Any]], more: List[Dict[str, Any]]) ->
 
 
 def _s1_rows_on_disk(project_dir: Path, beats: List[Dict[str, Any]], bible: Dict[str, Any],
-                     waivers: Dict[str, str]) -> List[Dict[str, Any]]:
+                     waivers: Dict[str, str], audio_mode: str = "native_drama",
+                     cinematic_cutaways: bool = False) -> List[Dict[str, Any]]:
     """The lens answers on disk, judged without writing anything. A rejected answer is one open HARD row."""
     if not (review_dir(project_dir) / "review_state.json").is_file():
         return []
     try:
-        val = validate_review_answers(project_dir, beats, bible)
+        val = validate_review_answers(project_dir, beats, bible, audio_mode, cinematic_cutaways)
         rejected = sorted(val["rejected"])
         rows = _lens_rows_unapplied(val["ok"], beats, _load_applied(project_dir), waivers)
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -373,8 +374,24 @@ def _presence_hidden_findings(bible: Dict[str, Any], manifest: Optional[Dict[str
 
 
 def _source_id(bid: str) -> str:
-    """The source beat of a compiled shot's beat id: a director-pass fill (``<beat>__dp_...``) belongs to its anchor."""
-    return bid.split("__dp_", 1)[0]
+    """The source beat of a compiled shot's beat id: a director-pass fill (``<beat>__dp_...``) and a compiler staging
+    shot (``<beat>__st_...``, reaction cutaways) belong to their anchor."""
+    return re.split(r"__(?:dp|st)_", bid, maxsplit=1)[0]
+
+
+def _whos(f: Mapping[str, Any]) -> Tuple[str, ...]:
+    """Who a shot finding is about: PRESENCE_CUT_HIDDEN names the off-frame partners first. A patch that hides one more
+    person on a beat that already had the finding adds a finding, so the key carries the person."""
+    if f.get("class") == "PRESENCE_CUT_HIDDEN":
+        head = str(f.get("finding") or "").split(" is off-frame", 1)[0]
+        return tuple(x.strip() for x in head.split(",") if x.strip()) or ("",)
+    return ("",)
+
+
+def shot_keys(findings: Sequence[Mapping[str, Any]]) -> set:
+    """(source beat, class, person) of every HARD beat finding of `shot_code_findings`."""
+    return {(str(f["beat_id"]), str(f["class"]), w) for f in findings
+            if f.get("severity") == "HARD" and f.get("beat_id") is not None for w in _whos(f)}
 
 
 def shot_code_findings(bible: Mapping[str, Any], beats: Sequence[Mapping[str, Any]],
@@ -1193,11 +1210,6 @@ def _covered_elsewhere(f: Dict[str, Any], chapter_of: Dict[str, Any], cover: Lis
     return None
 
 
-def _hard_on_beat(window: List[Dict[str, Any]], bible: Dict[str, Any], bid: str) -> List[Tuple[str, str]]:
-    return [(f["class"], str(f["finding"])) for f in code_checks(window, bible, None)
-            if f["severity"] == "HARD" and f.get("beat_id") == bid]
-
-
 def _patch_red(new: Dict[str, Any], values: Dict[str, Any], bible: Dict[str, Any]) -> List[str]:
     """WP P round 2, model-first flag on: a lens patch that writes a restage field protects the beat from the code
     restage, so a beat it leaves RED stays RED. Returns the RED families ("family (phase: "evidence")"), empty = OK."""
@@ -1227,7 +1239,7 @@ def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any
     out: List[str] = []
     if lens not in patching:
         return out
-    shots_now: Optional[set] = None   # (beat, class) HARD shot findings of the beats with the accepted patches
+    now: Optional[Tuple[Dict[str, set], Dict[Tuple[str, str, str], str], Optional[str]]] = None   # accepted so far
     for i, f in enumerate(data.get("findings") or []):
         if not f.get("patch"):
             continue
@@ -1236,34 +1248,19 @@ def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any
         if _patch_key(lens, f) in applied:
             continue   # applied by an earlier review: the gate never writes it again
         bid = f["beat_id"]
-        j = idx[bid]
-        cur = work.get(bid, beats[j])
+        cur = work.get(bid, beats[idx[bid]])
         values = {k: _patch_value(k, v) for k, v in f["patch"].items()}
         if all(cur.get(k) == v for k, v in values.items()):
             continue
-        lo = max(0, j - 1)
-        around = [work.get(beats[k]["beat_id"], beats[k]) for k in range(lo, min(len(beats), j + 2))]
         new = {**cur, **values}
-        after = around[:j - lo] + [new] + around[j - lo + 1:]
-        known = set(_hard_on_beat(around, bible, bid))
-        added = [(bid, c, x) for c, x in _hard_on_beat(after, bible, bid) if (c, x) not in known]
-        for nb in (b2 for b2 in around if b2["beat_id"] != bid):   # LOCATION_JUMP lands on the next beat
-            near = {c for c, _ in _hard_on_beat(around, bible, nb["beat_id"])}
-            added += [(nb["beat_id"], c, x) for c, x in _hard_on_beat(after, bible, nb["beat_id"]) if c not in near]
-        shots_new: Optional[Dict[Tuple[str, str], str]] = None
-        if not added and _blk.enabled(bible):
-            if shots_now is None:
-                found, _ = shot_code_findings(bible, [work.get(b["beat_id"], b) for b in beats], audio_mode,
-                                              cinematic_cutaways)
-                shots_now = {(f["beat_id"], f["class"]) for f in found if f["severity"] == "HARD"}
-            found, _ = shot_code_findings(bible, [new if b["beat_id"] == bid else work.get(b["beat_id"], b)
-                                                  for b in beats], audio_mode, cinematic_cutaways)
-            shots_new = {(f["beat_id"], f["class"]): str(f["finding"]) for f in found if f["severity"] == "HARD"}
-            added = [(k[0], k[1], x) for k, x in sorted(shots_new.items()) if k not in shots_now]
+        base = [work.get(b["beat_id"], b) for b in beats]
+        if now is None:
+            now = _film_hard(base, bible, audio_mode, cinematic_cutaways)
+        then = _film_hard([new if b["beat_id"] == bid else b for b in base], bible, audio_mode, cinematic_cutaways)
+        added = _added_hard(now, then, bid)
         red = _patch_red(new, values, bible)
         if added:
-            out.append(f"findings[{i}]: {_PATCH_REJECTED}: it would add HARD "
-                       + "; ".join(f"{c} on {b2} ({x[:200]})" for b2, c, x in added)
+            out.append(f"findings[{i}]: {_PATCH_REJECTED}: it would add HARD " + "; ".join(added)
                        + ". Give a patch that keeps the bible (axis_gaze, characters_present, location) and the "
                        "partner in frame, or patch null")
         elif red:
@@ -1272,8 +1269,41 @@ def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any
                        "of view, no readable text, no moving small object), or patch null")
         else:
             work[bid] = new
-            # the accepted patch is part of the film the next patch is judged on
-            shots_now = set(shots_new) if shots_new is not None else None
+            now = then   # the accepted patch is part of the film the next patch is judged on
+    return out
+
+
+def _film_hard(beats: List[Dict[str, Any]], bible: Dict[str, Any], audio_mode: str, cinematic_cutaways: bool
+               ) -> Tuple[Dict[str, set], Dict[Tuple[str, str, str], str], Optional[str]]:
+    """({beat: {(class, finding)}} of the beat checks over the whole film, {shot key: finding} of the compiled shots,
+    compile error). The whole film, not a window: a prop removed many beats earlier makes a later mention HARD."""
+    per: Dict[str, set] = {}
+    for f in code_checks(copy.deepcopy(beats), bible, None):
+        if f["severity"] == "HARD" and f.get("beat_id") is not None:
+            per.setdefault(str(f["beat_id"]), set()).add((f["class"], str(f["finding"])))
+    found, err = shot_code_findings(bible, beats, audio_mode, cinematic_cutaways)
+    shots = {k: str(f["finding"]) for f in found for k in shot_keys([f])}
+    return per, shots, err
+
+
+def _added_hard(now: Tuple[Dict[str, set], Dict[Tuple[str, str, str], str], Optional[str]],
+                then: Tuple[Dict[str, set], Dict[Tuple[str, str, str], str], Optional[str]], bid: str) -> List[str]:
+    """Every HARD finding `then` has that `now` has not: on the patched beat by class and text, on any other beat by
+    class (its text may name the patched neighbour), on the compiled shots by beat, class and person, and a compile
+    failure the film did not have."""
+    out: List[str] = []
+    for b2, rows in sorted(then[0].items()):
+        old = now[0].get(b2, set())
+        old_cls = {c for c, _ in old}
+        out += [f"{c} on {b2} ({x})" for c, x in sorted(rows)
+                if ((c, x) not in old if b2 == bid else c not in old_cls)]
+    seen: set = set()
+    for (b2, c, w), x in sorted(then[1].items()):
+        if (b2, c, w) not in now[1] and (b2, c, x) not in seen:
+            seen.add((b2, c, x))
+            out.append(f"{c} on {b2} ({x})")
+    if then[2] and not now[2]:
+        out.append(f"a compile failure ({then[2]}): the beats no longer compile")
     return out
 
 
@@ -1345,6 +1375,7 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
                             errs.append(f"{tag}: framing must be one of the listed framings")
                         elif k not in ("characters_present", "framing") and not (isinstance(v, str) and v.strip()):
                             errs.append(f"{tag}: patch {k} must be a non-empty string")
+        snap = dict(work)
         if not errs:
             for f in data.get("findings") or []:   # D32: a must_show met in another chapter is not missing
                 why = _covered_elsewhere(f, beat_ids, cover) if cover else None
@@ -1357,6 +1388,8 @@ def validate_review_answers(project_dir: Path, beats: List[Dict[str, Any]], bibl
         _task_feedback(t.get("task"), errs)
         if errs:
             rejected[path.name] = errs
+            work.clear()
+            work.update(snap)   # a rejected answer's patches are not applied: the next answer is judged without them
         else:
             ok.append(data)
     return {"ok": ok, "missing": missing, "rejected": rejected}
@@ -1692,7 +1725,8 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         lens_changed = set()
         lens_rows = carried
         if s1:   # a code-only run must not report HARD 0 over lens answers that are on disk
-            lens_rows = _merge_lens_rows(carried, _s1_rows_on_disk(project_dir, beats, bible, waivers))
+            lens_rows = _merge_lens_rows(carried, _s1_rows_on_disk(project_dir, beats, bible, waivers,
+                                                                             audio_mode, cinematic_cutaways))
 
     # deterministic auto-fixes (one round): a speaker must be on screen
     auto: List[Dict[str, Any]] = []

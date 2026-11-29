@@ -832,3 +832,134 @@ def test_lens_rejection_goes_back_whole(tmp_path):
     pd.R._task_feedback(str(task), errs)
     text = task.read_text(encoding="utf-8")
     assert all(f"- {e}" in text for e in errs) and pd.R._FEEDBACK_MARK in text
+
+
+# ------------------------------------------------------------------ round 4 Codex (astra) findings
+def _lens(beat, patch, cls="X"):
+    return {"beat_id": beat, "class": cls, "severity": "WARN", "finding": "x", "patch": patch}
+
+
+def _run_lens(beats, bible, findings, work=None):
+    idx = {b["beat_id"]: i for i, b in enumerate(beats)}
+    return pd.R._patch_rejections({"findings": findings}, "continuity", beats, idx, {} if work is None else work,
+                                  bible, set(), pd.R.LENSES, None)
+
+
+def test_c1_lens_gate_rejects_a_patch_whose_beats_no_longer_compile(tmp_path, monkeypatch):
+    P, bible, before, _ = _presence_case(tmp_path)
+    monkeypatch.setattr(pd.R, "shot_code_findings", lambda bible, beats, *a: (
+        ([], "ReferenceFileNameError: anchor") if any(b.get("camera_angle") == "low" for b in beats) else ([], None)))
+    errs = _run_lens(before, bible, [_lens("B004", {"camera_angle": "low"})])
+    assert len(errs) == 1 and "no longer compile" in errs[0] and "ReferenceFileNameError" in errs[0]
+
+
+def test_c2_staging_shot_ids_map_to_their_beat(tmp_path):
+    assert pd.R._source_id("B002__st_2f9661cebafb") == "B002" and pd.R._source_id("B1__dp_arrival1") == "B1"
+    P, bible, before, after = _presence_case(tmp_path)
+    for beats in (before, after):   # an unchanged film never adds anything, reaction cutaways on or off
+        assert pd.hard_gate(bible, beats, bible, beats, cinematic_cutaways=True) == []
+        assert not [k for k in pd.R.shot_keys(pd.R.shot_code_findings(bible, beats, "native_drama", True)[0])
+                    if "__" in k[0]]
+
+
+def test_c3_lens_gate_sees_a_finding_far_from_the_patched_beat(tmp_path, monkeypatch):
+    """A prop dropped at B001 makes a mention at B007 HARD: the gate checks the whole film, not B(j-1)..B(j+1)."""
+    P, bible, before, _ = _presence_case(tmp_path)
+    monkeypatch.setattr(pd.R, "shot_code_findings", lambda *a, **k: ([], None))
+    real = pd.R.code_checks
+
+    def checks(beats, bible, m, *a):
+        out = real(beats, bible, m, *a)
+        if any(b["beat_id"] == "B001" and b.get("action_summary") == "Bryce drops the towel." for b in beats):
+            out.append({"class": "PROP_AFTER_REMOVAL", "severity": "HARD", "beat_id": "B007", "finding": "towel"})
+        return out
+    monkeypatch.setattr(pd.R, "code_checks", checks)
+    errs = _run_lens(before, bible, [_lens("B001", {"action_summary": "Bryce drops the towel."})])
+    assert len(errs) == 1 and "PROP_AFTER_REMOVAL on B007" in errs[0]
+
+
+def _hidden(bid, who):
+    return {"class": "PRESENCE_CUT_HIDDEN", "severity": "HARD", "beat_id": bid,
+            "finding": f"{', '.join(who)} is off-frame here but stands in frame with X in a shot within 2 cuts"}
+
+
+def test_c4_a_new_person_hidden_on_a_beat_that_already_hid_one_is_new(tmp_path, monkeypatch):
+    P, bible, before, _ = _presence_case(tmp_path)
+    monkeypatch.setattr(pd.R, "shot_code_findings", lambda bible, beats, *a: (
+        [_hidden("B004", ["CHAR_BRYCE", "CHAR_ROSA"] if any(b.get("camera_angle") == "wide" for b in beats)
+                 else ["CHAR_BRYCE"])], None))
+    after = [dict(b, camera_angle="wide") if b["beat_id"] == "B003" else b for b in before]
+    errs = pd.hard_gate(bible, before, bible, after)
+    assert len(errs) == 1 and errs[0].startswith("B004: this patch adds HARD PRESENCE_CUT_HIDDEN")
+    assert pd.hard_gate(bible, before, bible, before) == []   # the same person hidden as before is not new
+    errs = _run_lens(before, bible, [_lens("B003", {"camera_angle": "wide"})])
+    assert len(errs) == 1 and "PRESENCE_CUT_HIDDEN on B004" in errs[0]
+
+
+def test_c5_a_rejected_answer_leaves_no_patch_for_the_next_answer(tmp_path, monkeypatch):
+    P, bible, before, _ = _presence_case(tmp_path)
+    (P / "story_bible.json").write_text(json.dumps(bible), encoding="utf-8")
+    monkeypatch.setattr(pd.R, "shot_code_findings", lambda *a, **k: ([], None))
+    real = pd.R.code_checks
+
+    def checks(beats, bible, m, *a):
+        by = {b["beat_id"]: b for b in beats}
+        out = real(beats, bible, m, *a)
+        if by["B003"].get("camera_angle") == "bad":
+            out.append({"class": "BAD", "severity": "HARD", "beat_id": "B003", "finding": "bad"})
+        if by["B002"].get("camera_angle") == "high" and by["B006"].get("camera_angle") == "low":
+            out.append({"class": "DEP", "severity": "HARD", "beat_id": "B006", "finding": "needs B002"})
+        return out
+    monkeypatch.setattr(pd.R, "code_checks", checks)
+    ch = before[0]["chapter_id"]
+    rd = pd.R.review_dir(P)
+    rd.mkdir(parents=True, exist_ok=True)
+    tasks = []
+    for name, findings in (("a", [_lens("B002", {"camera_angle": "high"}), _lens("B003", {"camera_angle": "bad"})]),
+                           ("b", [_lens("B006", {"camera_angle": "low"})])):
+        ans = rd / f"review_{name}.json"
+        ans.write_text(json.dumps({"lens": "continuity", "chapter_id": ch, "findings": findings}), encoding="utf-8")
+        tasks.append({"lens": "continuity", "chapter_id": ch, "answer": str(ans)})
+    (rd / "review_state.json").write_text(json.dumps({"lens_tasks": tasks}), encoding="utf-8")
+    val = pd.R.validate_review_answers(P, before, bible)
+    assert sorted(val["rejected"]) == ["review_a.json"] and len(val["ok"]) == 1   # B is judged without A's B002
+
+
+def test_c6_one_patch_lists_its_beat_and_shot_findings_whole(tmp_path, monkeypatch):
+    P, bible, before, after = _presence_case(tmp_path)
+    real = pd.R.code_checks
+
+    def checks(beats, bible, m, *a):
+        out = real(beats, bible, m, *a)
+        if any(b["beat_id"] == "B004" and b.get("framing") == "Medium Two-Shot" for b in beats):
+            out.append({"class": "OPENING_STATE_UNLISTED_CHAR", "severity": "HARD", "beat_id": "B004",
+                        "finding": "Rosa"})
+        return out
+    monkeypatch.setattr(pd.R, "code_checks", checks)
+    patch = {"framing": "Medium Two-Shot", "characters_present": ["CHAR_ANDRE", "CHAR_BRYCE"],
+             "opening_state": "Andre and Bryce stand side by side."}
+    errs = _run_lens(before, bible, [_lens("B004", patch)])
+    assert len(errs) == 1
+    for part in ("OPENING_STATE_UNLISTED_CHAR on B004", "PRESENCE_CUT_HIDDEN on B005", "PRESENCE_CUT_HIDDEN on B006",
+                 "(mark the neighbour on the subject's depth band)"):   # the finding is never cut mid-sentence
+        assert part in errs[0]
+
+
+def test_c7_code_only_judges_lens_answers_with_the_run_options(tmp_path, monkeypatch):
+    seen = {}
+
+    def val(project_dir, beats, bible, audio_mode="native_drama", cinematic_cutaways=False):
+        seen.update(audio_mode=audio_mode, cinematic_cutaways=cinematic_cutaways)
+        return {"ok": [], "missing": [], "rejected": {}}
+    monkeypatch.setattr(pd.R, "validate_review_answers", val)
+    rd = pd.R.review_dir(tmp_path)
+    rd.mkdir(parents=True)
+    (rd / "review_state.json").write_text("{}", encoding="utf-8")
+    pd.R._s1_rows_on_disk(tmp_path, [], {}, {}, "silent", True)
+    assert seen == {"audio_mode": "silent", "cinematic_cutaways": True}
+
+
+def test_c8_every_listed_size_example_passes_the_validator():
+    line = [x for x in pd.enum_lines({"world_rules": {"craft_s2_v1": True}}) if "physical size" in x][0]
+    examples = [x.strip(" .") for x in line.split("e.g.", 1)[1].split(",")]
+    assert len(examples) >= 4 and all(pd.R._SIZE_WORDS.search(x) for x in examples)

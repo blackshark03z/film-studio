@@ -377,7 +377,8 @@ def hard_gate(bible0: Mapping[str, Any], before: Sequence[Mapping[str, Any]], bi
     film0: set = set()
     shots0, err0 = R.shot_code_findings(bible0, before, audio_mode, cinematic_cutaways)
     shots1, err1 = R.shot_code_findings(bible1, after, audio_mode, cinematic_cutaways)
-    for f in R.code_checks(copy.deepcopy(list(before)), copy.deepcopy(dict(bible0)), None) + shots0:
+    known_shots = R.shot_keys(shots0)
+    for f in R.code_checks(copy.deepcopy(list(before)), copy.deepcopy(dict(bible0)), None):
         if f["severity"] == "HARD":
             if f.get("beat_id") is None:
                 film0.add(_film_key(f))
@@ -388,7 +389,17 @@ def hard_gate(bible0: Mapping[str, Any], before: Sequence[Mapping[str, Any]], bi
     seen: set = set()
     if err1 and not err0:
         errs.append(f"the beats of this patch no longer compile ({err1}); fix the op that broke them")
-    for f in R.code_checks(copy.deepcopy(list(after)), copy.deepcopy(dict(bible1)), None) + shots1:
+    for f in shots1:   # by beat, class and person: a beat that already hid Bryce must not start hiding Rosa
+        if f["severity"] != "HARD" or f.get("beat_id") is None:
+            continue
+        bid = str(f["beat_id"])
+        origins = _origins(by_id.get(bid, {"beat_id": bid}), old_ids)
+        if (bid, f["class"]) not in seen and any(
+                not any((o, f["class"], w) in known_shots for o in origins) for w in R._whos(f)):
+            seen.add((bid, f["class"]))
+            errs.append(f"{bid}: this patch adds HARD {f['class']} ({f.get('finding') or ''}); change the op so the "
+                        "beat keeps the bible (characters_present, axis_gaze, location) and the partner in frame")
+    for f in R.code_checks(copy.deepcopy(list(after)), copy.deepcopy(dict(bible1)), None):
         if f["severity"] != "HARD":
             continue
         if f.get("beat_id") is None:
@@ -403,7 +414,7 @@ def hard_gate(bible0: Mapping[str, Any], before: Sequence[Mapping[str, Any]], bi
         known = set().union(set(), *(h0.get(i, set()) for i in _origins(by_id.get(bid, {"beat_id": bid}), old_ids)))
         if f["class"] not in known:
             seen.add((bid, f["class"]))
-            errs.append(f"{bid}: this patch adds HARD {f['class']} ({str(f.get('finding') or '')[:300]}); change the "
+            errs.append(f"{bid}: this patch adds HARD {f['class']} ({f.get('finding') or ''}); change the "
                         "op so the beat keeps the bible (characters_present, axis_gaze, location)")
     return errs
 
@@ -1311,12 +1322,12 @@ def enum_lines(bible: Mapping[str, Any]) -> List[str]:
            "- location_graph edges: \"mode\": " + " | ".join(f'"{x}"' for x in _lgraph.MODES) + "; a vehicle edge names "
            "\"vehicle\" (e.g. \"pickup truck\"); typical_minutes is a number.",
            f"- character_state attrs: keys {', '.join(attrs)}; each value non-empty text.",
-           "- prop holder_tracking values: a character id or \"none\"; keys are beat or chapter ids.",
+           "- prop holder_tracking values: a character id or \"none\" / \"nobody\"; keys are beat or chapter ids.",
            "- ids: characters_present / addressee / blocking / marks use character ids; location uses location ids; "
            "prop_states keys and prop_id use props_ledger ids."]
     if (bible.get("world_rules") or {}).get("craft_s2_v1") is True:
         out.append("- prop description (craft_s2_v1): non-empty text with a physical size word or dimension, e.g. "
-                   "palm-sized, A4-sheet, pocket, 20 cm, 3-foot.")
+                   "palm-sized, paper-sheet, pocket, 20 cm, 3-foot.")
     return out
 
 
