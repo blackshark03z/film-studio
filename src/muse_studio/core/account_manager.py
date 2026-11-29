@@ -609,6 +609,10 @@ class AccountManager:
                 launch_args = {
                     "user_data_dir": str(profile_dir),
                     "headless": False,
+                    # Manual login window: use the real window size. Playwright's default
+                    # 1280x720 viewport emulation breaks mouse input inside cross-origin
+                    # iframes (reCAPTCHA challenge) once the window is resized/maximized.
+                    "no_viewport": True,
                     "args": [
                         "--no-first-run",
                         "--no-default-browser-check",
