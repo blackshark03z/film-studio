@@ -415,7 +415,7 @@ def test_auto_stops_when_a_round_makes_no_progress(tmp_path, no_fact_audit):
         b = _load(P, "beats.json")[0]
         return {"round": rnd, "ops": [{"op": "set", "beat_id": b["beat_id"], "fields": {"subtext": f"r{rnd}"}}]}
 
-    code, info = pd.auto_run(P, _fake_model(P, segs, man, director=lazy))
+    code, info = pd.auto_run(P, _fake_model(P, segs, man, director=lazy), max_rounds=3)   # cap 1 would stop first
     rep = _load(P, "preprod/director/MODEL_FIRST_REPORT.json")
     assert code == pd.EXIT_BLOCKED and rep["verdict"] == "BLOCKED"
     assert "no progress" in rep["reason"] and rep["rounds"] == 1

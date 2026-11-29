@@ -21,6 +21,7 @@ Outputs: ``PREPROD_REVIEW.json`` and ``PREPROD_REVIEW.md`` in the project folder
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -692,6 +693,17 @@ def _prop_after_removal(beats: List[Dict[str, Any]], bible: Dict[str, Any]) -> L
 
 
 MODEL_FIRST_FLAG = "model_first_preprod_v1"   # core.preprod_director.FLAG (that module imports this one)
+
+
+def _model_patched(project_dir: Path, bible: Dict[str, Any], changed: Sequence[str] = ()) -> set:
+    """WP P, model-first flag on: the beats the replayed director / lens patches wrote (finish records them in
+    preprod_report.json model_first.patched_beat_ids) plus `changed`, the beats this round's lens patches just wrote
+    (their lens_patch file is harvested only after the review). Flag off: empty."""
+    if ((bible or {}).get("world_rules") or {}).get(MODEL_FIRST_FLAG) is not True:
+        return set()
+    rp = Path(project_dir) / "preprod_report.json"
+    ids = (P._read_json(rp).get("model_first") or {}).get("patched_beat_ids") if rp.is_file() else None
+    return {str(x) for x in ids or ()} | {str(x) for x in changed}
 
 
 def story_fact_findings(project_dir: Path, blocking: bool = False) -> List[Dict[str, Any]]:
@@ -1598,8 +1610,11 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         if val["rejected"] or val["missing"]:
             return save(EXIT_REVIEW_REJECTED)
         applied = _load_applied(project_dir)
+        pre_lens = {b["beat_id"]: copy.deepcopy(b) for b in beats}
         lens_rows = _apply_patches(beats, val["ok"], applied, waivers)
+        lens_changed = {b["beat_id"] for b in beats if b["beat_id"] in pre_lens and b != pre_lens[b["beat_id"]]}
     else:
+        lens_changed = set()
         lens_rows = carried
         if s1:   # a code-only run must not report HARD 0 over lens answers that are on disk
             lens_rows = _merge_lens_rows(carried, _s1_rows_on_disk(project_dir, beats, bible, waivers))
@@ -1636,10 +1651,15 @@ def review_gate(project_dir: Path, audio_mode: str = "native_drama", cinematic_c
         ratings = P.rate_manifest(final_manifest, bible)
         held = [r for r in lens_rows if s1 and r.get("status") == "fixed" and r.get("patch")
                 and _patch_in_beat(r, by_id[r["beat_id"]])]
+        # WP P: beats an accepted director / lens patch wrote stay as the model wrote them (B012)
+        # plus every beat that still carries a lens patch of an earlier review (harvested, but no finish ran since)
+        patched = _model_patched(project_dir, bible, lens_changed | {
+            r["beat_id"] for r in lens_rows if r.get("status") == "fixed" and r.get("patch")
+            and r.get("beat_id") in by_id and _patch_in_beat(r, by_id[r["beat_id"]])})
         for _ in range(0 if lead_edited else 2):   # a restage would rewrite beats the lead edited
             if not any(r["level"] == "RED" for r in ratings.values()):
                 break
-            ch = P.restage_red(beats, final_manifest, ratings, bible, cinematic_cutaways,
+            ch = P.restage_red(beats, final_manifest, ratings, bible, cinematic_cutaways, patched=patched,
                                **({"frozen": _dw.frozen_beat_ids(project_dir, beats)} if _stale.enabled(bible) else {}))
             if not ch:
                 break

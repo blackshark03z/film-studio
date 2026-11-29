@@ -65,3 +65,36 @@ def test_csv_import(temp_project_mgr):
     assert len(p_data["shots"]) == 2
     assert p_data["shots"][0]["dialogue"] == "Watch out"
     assert len(p_data["shots"][0]["reference_images"]) == 2
+
+
+@pytest.mark.parametrize("bad", ["..", ".", "", "../outside", "a/../..", "..\outside", "C:outside", " x"])
+def test_delete_project_refuses_a_path_id(tmp_path, bad):
+    """P1-1: delete_project joined the id onto projects_dir and rmtree'd it, so '..' deleted the parent folder."""
+    root = tmp_path / "projects"
+    mgr = ProjectManager(projects_dir=root)
+    keep = tmp_path / "outside"
+    keep.mkdir()
+    (keep / "f.txt").write_text("x")
+    (root / "x").mkdir()
+    assert mgr.delete_project(bad) is False
+    assert (keep / "f.txt").is_file() and root.is_dir() and (root / "x").is_dir()
+
+
+def test_delete_project_refuses_a_link_and_deletes_a_real_project(tmp_path):
+    root = tmp_path / "projects"
+    mgr = ProjectManager(projects_dir=root)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "f.txt").write_text("x")
+    link = root / "linked"
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except OSError:
+        import subprocess
+        if subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True).returncode:
+            pytest.skip("cannot create a symlink or junction here")
+    assert mgr.delete_project("linked") is False
+    assert (target / "f.txt").is_file()
+    pid = mgr.create_project("Real")["id"]
+    assert mgr.delete_project(pid) is True and not (root / pid).exists()
+    os.rmdir(link) if link.exists() else None   # the link itself, never its target

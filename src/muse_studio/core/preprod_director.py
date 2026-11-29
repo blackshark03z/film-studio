@@ -44,6 +44,7 @@ import copy
 import hashlib
 import json
 import re
+import os
 import shutil
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -79,7 +80,9 @@ DIRECTING_FLAGS = (
     "character_state_v1", "treatment_v1", "location_graph_v1", "scene_turn_v1", "chain_fill_v1", "prop_holder_v1",
     "payoff_v1", "scene_axis_v1", "cut_review_v1", "addressee_v1", "persona_v1", "shot_grammar_v1",
     "take_drift_gate_v1", "review_s1_v1")
-MAX_ROUNDS = 3
+# WP P: one director round, then a re-review. farmer25_s4 ran 3 rounds (52 wall min, 13 S1 still open, new findings
+# each round); `preprod auto --max-rounds N` raises the cap for a project that needs it.
+MAX_ROUNDS = 1
 MAX_REJECTS = 3
 SCHEMA = "preprod-director/1"
 
@@ -863,20 +866,24 @@ def finish_hook(project_dir: Path, bible: Dict[str, Any], beats: List[Dict[str, 
     directing flags, then replay every accepted patch. A patch that no longer applies sets info["error"]."""
     info: Dict[str, Any] = {"flags_written": write_directing_flags(bible), "patches": [], "questions": [],
                             "waived": []}
+    patched: set = set()   # WP P: beats a replayed patch wrote; the frame-out restage never rewrites them
     for path in patch_files(project_dir):
         data, err = load_patch(path)
         if err:
             info["error"] = f"{path.name}: {err}"
             return bible, beats, info
+        before = beats
         bible, beats, rec, errs = apply_ops(bible, beats, data["ops"], segments,
                                             fact_source=_fact_source(project_dir))
         if errs:
             info["error"] = (f"{path.name} no longer applies to the answers ({errs[0]}); re-run `preprod auto` "
                              "after moving the patch files aside")
             return bible, beats, info
+        patched.update(changed_beat_ids(before, beats))
         info["patches"].append({"file": path.name, "ops": rec["applied"]})
         info["questions"].extend(rec["questions"])
         info["waived"].extend(rec["waived"])
+    info["patched_beat_ids"] = sorted(patched & {str(b.get("beat_id")) for b in beats})
     if _g1.enabled(bible):   # gap_g1_v1: a vehicle / animal's authored state reaches its first shot
         _g1.seed_entity_states(bible, beats)
     return bible, beats, info
@@ -925,6 +932,14 @@ def recorded_questions(project_dir: Path) -> List[Dict[str, Any]]:
                    for op in (data or {}).get("ops") or []
                    if isinstance(op, dict) and op.get("op") == "owner_question")
     return out
+
+
+def changed_beat_ids(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]]) -> set:
+    """WP P: ids of the beats present in both lists whose content differs (what one patch application really wrote).
+    A brand-new beat (a split / bridge output) is not in it: the restage may still reframe it as itself (MF2)."""
+    old = {str(b.get("beat_id")): b for b in before if isinstance(b, Mapping)}
+    return {str(b.get("beat_id")) for b in after
+            if isinstance(b, Mapping) and str(b.get("beat_id")) in old and dict(b) != dict(old[str(b.get("beat_id"))])}
 
 
 def harvest_lens_patches(project_dir: Path, rnd: int) -> int:
@@ -1028,7 +1043,7 @@ def _beat_line(b: Mapping[str, Any], shots: Mapping[str, List[str]]) -> str:
 
 
 def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[str, Any]],
-                        rejected: Sequence[str] = ()) -> Path:
+                        rejected: Sequence[str] = (), max_rounds: int = MAX_ROUNDS) -> Path:
     project_dir = Path(project_dir)
     beats = P._read_json(project_dir / "beats.json")
     bible = P._read_json(project_dir / "story_bible.json")
@@ -1038,7 +1053,7 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
         shots.setdefault(P._source_beat_id(s), []).append(f"{s['shot_id']}:{P.rating_level(s.get('generability')) or '?'}")
     segs = _segments(project_dir)
     chars = _char_map(bible)
-    lines = [f"# Pre-production director, round {rnd} of {MAX_ROUNDS}", "",
+    lines = [f"# Pre-production director, round {rnd} of {max_rounds}", "",
              f"Project: {project_dir}", "",
              "## Story bible (ids)", "",
              "Characters: " + "; ".join(f"{cid} = {c.get('name')}"
@@ -1111,6 +1126,62 @@ def _load_state(project_dir: Path) -> Dict[str, Any]:
             pass
     return {"schema": SCHEMA, "round": 0, "reviews": [], "rejects": {}, "finish_fp": None, "review_for": None,
             "reviewed_for": None}
+
+
+def leftover_run_files(project_dir: Path) -> List[Path]:
+    """What a previous `preprod auto` run left: its director folder (auto_state, tasks, rounds), the director / lens
+    patches and lens answers in answers/, the review folder and report. Without auto_state.json `patch_files` would
+    replay every patch on disk, so a new run starts only once these are archived (`--fresh`)."""
+    project_dir = Path(project_dir)
+    out: List[Path] = []
+    if director_dir(project_dir).is_dir():
+        out.append(director_dir(project_dir))
+    adir = answers_dir(project_dir)
+    if adir.is_dir():
+        out += sorted(p for p in adir.iterdir() if p.is_file() and (
+            p.name.startswith(("director_patch_r", "lens_patch_r", "review_")) and p.suffix == ".json"))
+    if R.review_dir(project_dir).is_dir():
+        out.append(R.review_dir(project_dir))
+    if (project_dir / R.REPORT_FILE).is_file():
+        out.append(project_dir / R.REPORT_FILE)
+    return out
+
+
+def archive_run(project_dir: Path, stamp: Optional[str] = None) -> Optional[Path]:
+    """Move (never delete) a previous run's files to preprod/director_runs/run_<UTC>/, keeping their relative paths,
+    so the next `preprod auto` starts at round 0 with no patch replayed. Returns the archive folder (None: nothing)."""
+    import datetime as _dt
+    project_dir = Path(project_dir).resolve()
+    files = leftover_run_files(project_dir)
+    if not files:
+        return None
+    def real(p: Path) -> bool:   # no symlink / junction anywhere below the project: a move stays inside it
+        return os.path.normcase(str(p.resolve())) == os.path.normcase(str(p))
+    linked = [f for f in files if not real(f)]
+    if linked:
+        raise ValueError(f"{linked[0]} is reached through a link (symlink / junction): not moved, archive it by hand")
+    stamp = stamp or _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    runs = P.preprod_dir(project_dir) / "director_runs"
+    for d in (P.preprod_dir(project_dir), runs):   # checked before any mkdir: nothing is created through a link
+        if d.exists() and not real(d):
+            raise ValueError(f"{d} is a link (symlink / junction): the archive would leave the project")
+    runs.mkdir(parents=True, exist_ok=True)
+    if not real(runs):
+        raise ValueError(f"{runs} is a link (symlink / junction): the archive would leave the project")
+    n = 1
+    dest = runs / f"run_{stamp}"
+    while True:   # exclusive: two runs never share an archive folder
+        try:
+            dest.mkdir()
+            break
+        except FileExistsError:
+            n += 1
+            dest = runs / f"run_{stamp}_{n}"
+    for f in files:
+        to = dest / f.relative_to(project_dir)
+        to.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(f), str(to))
+    return dest
 
 
 def _save_state(project_dir: Path, st: Dict[str, Any]) -> None:
@@ -1237,9 +1308,13 @@ def _verdict(project_dir: Path, st: Dict[str, Any], findings: Sequence[Mapping[s
 
 def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False, audio_mode: str = "native_drama",
               cinematic_cutaways: bool = False, wave_size: int = P.DEFAULT_WAVE_SIZE, director: bool = True,
-              max_rounds: int = MAX_ROUNDS) -> Tuple[int, Dict[str, Any]]:
+              max_rounds: Optional[int] = None, fresh: bool = False) -> Tuple[int, Dict[str, Any]]:
     """One resumable pass of `preprod auto`. Returns (exit, info): 2 WAIT (info["tasks"] to answer, then call again),
-    0 PASS / 7 WARN / 8 BLOCKED (info["summary"]), 3/4/5 errors (info["summary"])."""
+    0 PASS / 7 WARN / 8 BLOCKED (info["summary"]), 3/4/5 errors (info["summary"]).
+
+    ``fresh`` (first call of a new run only) archives the previous run's director / patch / review files first, so
+    the run starts at round 1; a later call without it resumes. ``max_rounds`` caps the director rounds (None: the
+    cap this run's state recorded, else MAX_ROUNDS)."""
     project_dir = Path(project_dir).resolve()
     info: Dict[str, Any] = {}
 
@@ -1254,6 +1329,24 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         P.prepare(project_dir, Path(srt).resolve())
     if not force and _dw._takes_shot_ids(project_dir):
         return fail(EXIT_ERROR, "takes exist for this project; pre-production would re-cut them (use --force)")
+    if fresh:   # before any WAIT: a `--fresh` call that stops at a chunk wave has still started the new run
+        try:
+            arch = archive_run(project_dir)
+        except (ValueError, OSError) as exc:
+            return fail(EXIT_ERROR, f"--fresh: {exc}")
+        if arch is not None:
+            info["archived"] = str(arch)
+    elif not _state_path(project_dir).is_file():
+        left = [p for p in leftover_run_files(project_dir) if _PATCH_RE.match(p.name)]
+        if left:
+            # with no auto_state.json every patch on disk would be replayed into beats as if accepted
+            return fail(EXIT_ERROR, f"{len(left)} director/lens patch file(s) of an earlier run but no auto_state.json "
+                                    f"(e.g. {left[0].name}): re-run with --fresh to archive them, or restore the state")
+    if max_rounds is not None:   # M9: an explicit cap is kept in the state (even past a chunk WAIT): a plain resume
+        st0 = _load_state(project_dir)   # keeps it
+        if st0.get("max_rounds") != int(max_rounds):
+            st0["max_rounds"] = int(max_rounds)
+            _save_state(project_dir, st0)
     cp = P.plan_waves(project_dir, "chunks", wave_size)
     if cp["next_wave"]:
         if cp["next_wave"]["wave"] != "bible":
@@ -1262,6 +1355,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                 return fail(EXIT_ERROR, f"chunk briefs lack the bible screen axis ({bad['problems'][0]['problem']})")
         return _wait(info, f"chunks:{cp['next_wave']['wave']}", cp["next_wave"]["tasks"])
     st = _load_state(project_dir)
+    max_rounds = int(MAX_ROUNDS if st.get("max_rounds") is None else st["max_rounds"])
     if st.get("verdict"):
         st["verdict"] = None   # a re-run after a verdict re-checks from the files (answers may have changed)
     flags = {FLAG: True} if director else None
@@ -1345,7 +1439,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         ans = director_answer(project_dir, rnd)
         task = director_task(project_dir, rnd)
         if not task.is_file():
-            write_director_task(project_dir, rnd, live)
+            write_director_task(project_dir, rnd, live, max_rounds=max_rounds)
         if not ans.is_file():
             return _wait(info, f"director r{rnd:02d}", [{"task": str(task), "answer": str(ans), "model": "opus"}])
         errs = validate_director_answer(project_dir, rnd, live)
@@ -1356,7 +1450,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
             _save_state(project_dir, st)
             if n >= MAX_REJECTS:
                 return _verdict(project_dir, st, found, f"director answer r{rnd:02d} rejected {n} times: {errs[0]}")
-            write_director_task(project_dir, rnd, live, rejected=errs[:12])
+            write_director_task(project_dir, rnd, live, rejected=errs[:12], max_rounds=max_rounds)
             return _wait(info, f"director r{rnd:02d} (rejected: {errs[0]})",
                          [{"task": str(task), "answer": str(ans), "model": "opus"}])
         st["round"] = rnd
@@ -1371,6 +1465,7 @@ def auto_run(project_dir: Path, llm_callable: Callable[[str], Any], max_calls: i
     calls = 0
     while True:
         code, info = auto_step(project_dir, **kw)
+        kw = {**kw, "fresh": False}   # M7: `fresh` starts the run once; the resumes after a WAIT keep its answers
         if code != EXIT_WAIT:
             return code, info
         tasks = info.get("tasks") or []

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -557,3 +558,47 @@ def test_r2h_high_3_master_failing_delivery_gate_is_not_accepted(tmp_path: Path)
         assert rep["wall_min_per_film_min"]["total"] is None
         assert "delivery" in rep["status_reason"]
         assert "MASTER_NOT_DELIVERY_READY" in bench_report.format_report_text(rep)
+
+
+def test_p1_2_json_never_writes_through_an_alias_of_an_asset(tmp_path: Path):
+    """P1-2: --json wrote in place, so a hardlink of an asset that is not a listed input had its bytes replaced."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **_GATES_OK}), encoding="utf-8")
+    (proj / "timings.jsonl").write_text(
+        json.dumps({"schema": 1, "stage": "assemble", "status": "OK", "start": "2026-11-27T10:00:00Z",
+                    "end": "2026-11-27T10:01:00Z", "wall_s": 60.0}) + chr(10), encoding="utf-8")
+    asset = tmp_path / "assets" / "take.bin"
+    asset.parent.mkdir()
+    asset.write_bytes(b"ASSET-BYTES")
+    alias = tmp_path / "out.json"
+    os.link(asset, alias)
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "bench_report.py"), str(proj), "--json", str(alias)],
+        capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert asset.read_bytes() == b"ASSET-BYTES"
+    assert json.loads(alias.read_text(encoding="utf-8"))
+    assert not list(tmp_path.glob(".out.json.*.tmp"))
+
+
+def test_p1_2_temp_name_is_never_an_existing_alias(tmp_path: Path, capsys):
+    """Codex r1 H4: the temp file used to be `.<name>.<pid>.tmp`, opened with truncate; an alias planted at that name
+    had the asset overwritten and was then deleted. The temp file is now created exclusively."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "master_lock.json").write_text(json.dumps({"duration_s": 60.0, **_GATES_OK}), encoding="utf-8")
+    (proj / "timings.jsonl").write_text(
+        json.dumps({"schema": 1, "stage": "assemble", "status": "OK", "start": "2026-11-27T10:00:00Z",
+                    "end": "2026-11-27T10:01:00Z", "wall_s": 60.0}) + chr(10), encoding="utf-8")
+    asset = tmp_path / "assets" / "take.bin"
+    asset.parent.mkdir()
+    asset.write_bytes(b"ASSET-BYTES")
+    out = tmp_path / "out.json"
+    planted = tmp_path / f".out.json.{os.getpid()}.tmp"
+    os.link(asset, planted)
+    assert bench_report.main([str(proj), "--json", str(out)]) == 0
+    capsys.readouterr()
+    assert asset.read_bytes() == b"ASSET-BYTES" and planted.read_bytes() == b"ASSET-BYTES"
+    assert json.loads(out.read_text(encoding="utf-8"))
+    assert sorted(p.name for p in tmp_path.glob(".out.json.*.tmp")) == [planted.name]

@@ -2183,14 +2183,17 @@ def _restage_beat_id(shot: Dict[str, Any], by_id: Mapping[str, Any], mf2: bool) 
 
 def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: Dict[str, Dict[str, Any]],
                 bible: Dict[str, Any], cinematic_cutaways: bool, allow_tighten: bool = True,
-                frozen: Any = ()) -> List[Dict[str, Any]]:
+                frozen: Any = (), patched: Any = (), skipped: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Rule restage of RED beats (option 1/4 of generability.md): frame the hands and the prop out, carry the
     action by off-screen sound, keep the face. A `source_action` becomes a `state_insert` (cutaways on and a
     ledger state exists) or `omit`. The original design is kept in `restage_from`. Returns the change log.
 
     `allow_tighten=False` (opt-in projects, Owner rule: never tighten a framing): the face restage keeps a framing that
     is already looser than a Medium Close-up and only moves the hands and the prop out of view.
-    `frozen` = beat ids with an approved still or take: they are never restaged (an approved shot is not rewritten)."""
+    `frozen` = beat ids with an approved still or take: they are never restaged (an approved shot is not rewritten).
+    `patched` = beat ids a replayed director / lens patch wrote (`preprod_director.finish_hook` records them): the model already
+    decided their content, so code never rewrites them (WP P, B012); a beat that stays RED is raised by the review
+    (RED_SHOT_OPEN) for the next model round. Skipped patched ids are appended to `skipped` when given."""
     by_id = {b["beat_id"]: b for b in beats}
     char_by_name = {c["name"]: c for c in bible.get("characters", [])}
     char_by_id = {c["id"]: c for c in bible.get("characters", [])}
@@ -2205,6 +2208,10 @@ def restage_red(beats: List[Dict[str, Any]], manifest: Dict[str, Any], ratings: 
         bid = _restage_beat_id(shot, by_id, mf2)
         b = by_id.get(bid)
         if not b or bid in done or bid in frozen:
+            continue
+        if bid in patched:
+            if skipped is not None and bid not in skipped:
+                skipped.append(bid)
             continue
         done.add(bid)
         fams =sorted({x["family"] for x in r["reasons"] if x["level"] == "RED"})
@@ -2404,6 +2411,7 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
 
     # 3B: opt-in beat consolidation (world_rules.beat_merge_v2 + muse_request_10s), before the coverage check so the
     # check sees the merged list. Any failure is an error here and in preflight, never a silent fallback.
+    merge_resumed = False   # WP P: the replay below then runs on beats that already carry the accepted patches
     if beat_merge.enabled(bible):
         t = time.perf_counter()
         try:
@@ -2418,6 +2426,7 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
                     raise director_wiring.DirectorPassError(
                         "stills or takes exist and the project was merged before, but beats.json cannot be resumed")
                 beats = existing
+                merge_resumed = True
                 # reconcile the report from the resumed list so preflight sees a valid one (never a stale error / gap)
                 merge_rep = beat_merge.reconcile_report(
                     beats, director_wiring._read_json(project_dir / beat_merge.REPORT_NAME))
@@ -2448,11 +2457,21 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
     mf = _model_first()
     if mf.enabled(bible):
         t = time.perf_counter()
+        prev_rep = _read_json(project_dir / "preprod_report.json") if merge_resumed and (
+            project_dir / "preprod_report.json").is_file() else {}
         bible, beats, report["model_first"] = mf.finish_hook(project_dir, bible, beats, segments)
         phases["model_first"] = round(time.perf_counter() - t, 3)
         if report["model_first"].get("error"):
             report["error"] = report["model_first"]["error"]
             return save(5)
+        if merge_resumed:
+            # WP P: a resumed merged beats.json already holds the patches, so their replay changes nothing there; the
+            # beats the previous finish recorded as model-written stay protected
+            prev_ids = ((prev_rep if isinstance(prev_rep, dict) else {}).get("model_first") or {}).get(
+                "patched_beat_ids") or ()
+            ids = {str(b.get("beat_id")) for b in beats}
+            report["model_first"]["patched_beat_ids"] = sorted(
+                set(report["model_first"].get("patched_beat_ids") or ()) | ({str(x) for x in prev_ids} & ids))
 
     cov = coverage_check(segments, beats)
     report["coverage"] = cov
@@ -2480,6 +2499,8 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
     # 3B: the directed candidate is built ONCE here (never re-run by a recompile, never read back from a stale file); the
     # restage loop works on it and beats.directed.json is written once from the final list.
     dp_on = director_wiring.enabled(bible)
+    # WP P: beats a replayed director / lens patch wrote are the model's decision, never rewritten by the template
+    patched_ids = set((report.get("model_first") or {}).get("patched_beat_ids") or ()) if mf.enabled(bible) else set()
     work: List[Dict[str, Any]] = beats
     pass_report: Optional[Dict[str, Any]] = None
     resumed = False
@@ -2492,6 +2513,9 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         sha = director_wiring.beats_sha256(beats)
         if directed is not None and stale_lock.outdated(project_dir, bible, beats):
             directed = None   # D33, flag on: a beat that was unlocked is rebuilt from its source, not resumed
+        if directed is not None and any(str(b.get("beat_id")) in patched_ids and str(b.get("beat_id")) not in dp_frozen
+                                        and b.get("restage_note") for b in directed):
+            directed = None   # WP P: a model-patched beat was templated by an older finish: rebuild it from the patch
         if (directed is not None and isinstance(old, dict) and not old.get("error") and old.get("source_sha256") == sha
                 and old.get("inputs_sha256") == director_wiring.inputs_sha256(bible)):
             # a rerun on an unchanged source whose report is valid for the saved file: the directed list is
@@ -2542,6 +2566,7 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
     phases["rate_1"] = round(time.perf_counter() - t, 3)
     levels_before = _count_levels(ratings)
     restage_log: List[Dict[str, Any]] = []
+    restage_skipped: List[str] = []
     t_restage = 0.0
     t_recompile = 0.0
     for _ in range(max_restage_rounds):
@@ -2550,7 +2575,7 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         t = time.perf_counter()
         changes = restage_red(work, manifest, ratings, bible, cinematic_cutaways,
                               allow_tighten=not (dp_on or bible["world_rules"].get(ScreenplayCompiler.REQUEST_10S_KEY)),
-                              frozen=dp_frozen)
+                              frozen=dp_frozen, patched=patched_ids, skipped=restage_skipped)
         t_restage += time.perf_counter() - t
         if not changes:
             break
@@ -2597,6 +2622,7 @@ def finish(project_dir: Path, audio_mode: str = "native_drama", cinematic_cutawa
         "levels_before_restage": levels_before,
         "levels_final": manifest["generability_summary"],
         "restaged": restage_log,
+        "restage_skipped_patched": restage_skipped,
         "compile": {"coverage_warnings": _warning_codes(manifest.get("coverage_warnings") or []),
                     "bible_warnings": len(manifest.get("bible_warnings") or []),
                     "staging_review": len(manifest.get("staging_review") or [])},

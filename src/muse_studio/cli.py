@@ -650,7 +650,9 @@ def cmd_preprod(args) -> int:
             from core import preprod_director as pdir
         code, info = pdir.auto_step(project_dir, srt=Path(args.srt) if args.srt else None, force=args.force,
                                     audio_mode=args.audio_mode, cinematic_cutaways=args.cinematic_cutaways,
-                                    wave_size=args.wave_size, director=args.director)
+                                    wave_size=args.wave_size, director=args.director,
+                                    max_rounds=args.max_rounds,
+                                    fresh=args.fresh)
         if code == pdir.EXIT_WAIT:
             for line in pdir.wait_lines(info):
                 print(line)
@@ -3347,6 +3349,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre_auto.add_argument("--director", dest="director", action=argparse.BooleanOptionalAction, default=True,
                             help="Set world_rules.model_first_preprod_v1 and run the director loop (default on); "
                                  "--no-director stops after the first review")
+    p_pre_auto.add_argument("--max-rounds", type=int, default=None,
+                            help="Director rounds before the verdict (default: the cap this run recorded, else preprod_director.MAX_ROUNDS = 1)")
+    p_pre_auto.add_argument("--fresh", action="store_true",
+                            help="First call of a new run: move the previous run's director/patch/review files to "
+                                 "preprod/director_runs/run_<UTC>/ so it starts at round 1 (never on a resume call)")
     for _p in (p_pre_prep, p_pre_cond, p_pre_fin, p_pre_st, p_pre_wv, p_pre_ax, p_pre_rv, p_pre_auto):
         _p.set_defaults(func=cmd_preprod)
 

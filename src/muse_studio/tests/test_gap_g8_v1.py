@@ -582,3 +582,86 @@ def test_r2_verdict_without_a_sheet_binding_is_stale(tmp_path):
     (proj / SR.STILL_VERDICT_FILE).write_text(json.dumps(data), encoding="utf-8")
     row = SR.still_row_check(proj, manifest, ON)[key]
     assert row["status"] == "STALE" and "still-row build" in row["why"]
+
+
+@pytest.mark.parametrize("sheets", [True, False])
+def test_p1_4_rebuild_never_turns_a_stale_verdict_into_pass(tmp_path, sheets):
+    """P1-4 (external audit): a legacy PASS that `still_row_check` reports STALE only for a missing sheet binding
+    stayed a verdict across `still_row_build` (new sheet + binding, verdict kept) and so became PASS with no review."""
+    proj, manifest = _row_world(tmp_path)
+    (key,) = SR.still_row_build(proj, manifest, ON)["scenes"]
+    SR.still_row_record(proj, manifest, ON, key, "PASS", "sheet S029", "agent:t", _good_tiles(manifest))
+    data = json.loads((proj / SR.STILL_VERDICT_FILE).read_text(encoding="utf-8"))
+    for k in ("sheet", "sheet_sha256", "sheet_still_sha256"):
+        data["scenes"][key].pop(k, None)
+    (proj / SR.STILL_VERDICT_FILE).write_text(json.dumps(data), encoding="utf-8")
+    assert SR.still_row_check(proj, manifest, ON)[key]["status"] == "STALE"
+    rec = SR.still_row_build(proj, manifest, ON, sheets=sheets)["scenes"][key]
+    assert "verdict" not in rec and rec["stale_verdict"]["verdict"] == "PASS"
+    assert SR.still_row_check(proj, manifest, ON)[key]["status"] in ("STALE", "PENDING")
+    # a new review on the rebuilt sheet is what clears it
+    if sheets:
+        SR.still_row_record(proj, manifest, ON, key, "PASS", "sheet S029", "agent:t", _good_tiles(manifest))
+        assert SR.still_row_check(proj, manifest, ON)[key]["status"] == "PASS"
+
+
+def test_p1_4_rebuild_keeps_a_bound_pass(tmp_path):
+    """A PASS bound to the current sheet survives a rebuild (the sheet draws the same bytes) and a facts-only rebuild."""
+    proj, manifest = _row_world(tmp_path)
+    (key,) = SR.still_row_build(proj, manifest, ON)["scenes"]
+    SR.still_row_record(proj, manifest, ON, key, "PASS", "sheet S029", "agent:t", _good_tiles(manifest))
+    for sheets in (True, False, True):
+        rec = SR.still_row_build(proj, manifest, ON, sheets=sheets)["scenes"][key]
+        assert rec.get("verdict") == "PASS", sheets
+        assert SR.still_row_check(proj, manifest, ON)[key]["status"] == "PASS"
+
+
+def test_p1_4_interrupted_rebuild_never_leaves_pass_on_a_redrawn_sheet(tmp_path, monkeypatch):
+    """Codex r1 H5: a bound PASS whose JPEG went missing is STALE; the rebuild redraws the same bytes at the same path.
+    If it stopped before saving the new verdict file, the old PASS matched the redrawn sheet again. The rebuild now
+    demotes such a verdict on disk before it draws, and a finished rebuild keeps it STALE until a new review."""
+    proj, manifest = _row_world(tmp_path)
+    (key,) = SR.still_row_build(proj, manifest, ON)["scenes"]
+    SR.still_row_record(proj, manifest, ON, key, "PASS", "sheet S029", "agent:t", _good_tiles(manifest))
+    sheet = proj / json.loads((proj / SR.STILL_VERDICT_FILE).read_text(encoding="utf-8"))["scenes"][key]["sheet"]
+    sheet.unlink()
+    assert SR.still_row_check(proj, manifest, ON)[key]["status"] == "STALE"
+    real = SR.build_sheet
+
+    def draw_then_crash(*a, **kw):
+        real(*a, **kw)
+        raise RuntimeError("interrupted after the draw")
+
+    monkeypatch.setattr(SR, "build_sheet", draw_then_crash)
+    with pytest.raises(RuntimeError):
+        SR.still_row_build(proj, manifest, ON)
+    assert sheet.is_file()
+    assert SR.still_row_check(proj, manifest, ON)[key]["status"] != "PASS"
+    monkeypatch.setattr(SR, "build_sheet", real)
+    rec = SR.still_row_build(proj, manifest, ON)["scenes"][key]
+    assert "verdict" not in rec and rec["stale_verdict"]["verdict"] == "PASS"
+    assert SR.still_row_check(proj, manifest, ON)[key]["status"] != "PASS"
+
+
+def test_p1_4_unreadable_verdict_file_stops_the_rebuild(tmp_path, monkeypatch):
+    """Codex r2 H5: a verdict file that cannot be read now (Windows lock) is never treated as empty: the rebuild stops
+    before it redraws any sheet, so a bound PASS cannot match a redrawn sheet later."""
+    proj, manifest = _row_world(tmp_path)
+    (key,) = SR.still_row_build(proj, manifest, ON)["scenes"]
+    SR.still_row_record(proj, manifest, ON, key, "PASS", "sheet S029", "agent:t", _good_tiles(manifest))
+    vpath = proj / SR.STILL_VERDICT_FILE
+    sheet = proj / json.loads(vpath.read_text(encoding="utf-8"))["scenes"][key]["sheet"]
+    sheet.unlink()
+    real_read = Path.read_text
+
+    def locked(self, *a, **kw):
+        if self == vpath:
+            raise PermissionError("locked")
+        return real_read(self, *a, **kw)
+
+    drawn = []
+    monkeypatch.setattr(Path, "read_text", locked)
+    monkeypatch.setattr(SR, "build_sheet", lambda *a, **kw: drawn.append(1))
+    with pytest.raises(RuntimeError):
+        SR.still_row_build(proj, manifest, ON)
+    assert not drawn and not sheet.is_file()
