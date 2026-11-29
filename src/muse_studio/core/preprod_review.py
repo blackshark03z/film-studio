@@ -1164,6 +1164,19 @@ def _hard_on_beat(window: List[Dict[str, Any]], bible: Dict[str, Any], bid: str)
             if f["severity"] == "HARD" and f.get("beat_id") == bid]
 
 
+def _patch_red(new: Dict[str, Any], values: Dict[str, Any], bible: Dict[str, Any]) -> List[str]:
+    """WP P round 2, model-first flag on: a lens patch that writes a restage field protects the beat from the code
+    restage, so a beat it leaves RED stays RED. Returns the RED families ("family (phase: "evidence")"), empty = OK."""
+    if ((bible or {}).get("world_rules") or {}).get(MODEL_FIRST_FLAG) is not True:
+        return []
+    if not set(values) & set(P.RESTAGE_FIELDS):
+        return []
+    r = P.rate_shot(dict(new), bible)
+    if r.get("level") != "RED":
+        return []
+    return [f"{x['family']} ({x['phase']}: \"{x['evidence']}\")" for x in r["reasons"] if x["level"] == "RED"]
+
+
 _PATCH_REJECTED = "patch rejected"
 _FEEDBACK_MARK = "## Gate feedback: patches rejected (answer this file again)"
 
@@ -1196,10 +1209,15 @@ def _patch_rejections(data: Dict[str, Any], lens: str, beats: List[Dict[str, Any
         after = around[:j - lo] + [new] + around[j - lo + 1:]
         known = set(_hard_on_beat(around, bible, bid))
         added = [x for x in _hard_on_beat(after, bible, bid) if x not in known]
+        red = _patch_red(new, values, bible)
         if added:
             out.append(f"findings[{i}]: {_PATCH_REJECTED}: it would add HARD {added[0][0]} on {bid} "
                        f"({added[0][1][:140]}). Give a patch that keeps the bible (axis_gaze, characters_present, "
                        "location), or patch null")
+        elif red:
+            out.append(f"findings[{i}]: {_PATCH_REJECTED}: it would leave {bid} RED: {'; '.join(red)}. Code never "
+                       "restages a beat a patch wrote, so rewrite that field without it (the hands and the prop out "
+                       "of view, no readable text, no moving small object), or patch null")
         else:
             work[bid] = new
     return out

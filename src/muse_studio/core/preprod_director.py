@@ -305,6 +305,126 @@ def _whitelist_guard(before: Sequence[Mapping[str, Any]], after: Sequence[Mappin
     return errs
 
 
+# ------------------------------------------------------------------------------- answer-time gates (WP P round 2)
+# A director answer is judged on the beats it leaves, inside the reject loop of the same round: a beat it leaves RED,
+# a HARD finding it adds, or a story fact it leaves (or makes) uncarried come back as reject lines, so the model fixes
+# them in ~2 min instead of a full round (or never, with --max-rounds 1).
+_RED_HINT = ("rewrite that field without it - the hands and the prop out of view, no readable text, no pouring, no "
+             "released or moving small object")
+
+
+def _restage_changed(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]]) -> set:
+    """Beat ids of `after` that are new or whose restage fields (``P.RESTAGE_FIELDS``) differ from `before`."""
+    old = {b.get("beat_id"): b for b in before}
+    return {b.get("beat_id") for b in after
+            if b.get("beat_id") not in old or any(old[b.get("beat_id")].get(k) != b.get(k) for k in P.RESTAGE_FIELDS)}
+
+
+def red_reasons(b: Mapping[str, Any], bible: Mapping[str, Any]) -> List[str]:
+    """The RED families of a beat rated as its own shot (``P.rate_shot``; a beat and its own shot rate the same),
+    as "family (phase: "evidence")" lines; empty = not RED."""
+    r = P.rate_shot(dict(b), dict(bible))
+    if r.get("level") != "RED":
+        return []
+    return [f"{x['family']} ({x['phase']}: \"{x['evidence']}\")" for x in r["reasons"] if x["level"] == "RED"]
+
+
+def red_gate(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]], bible: Mapping[str, Any],
+             red_open: Sequence[str] = ()) -> List[str]:
+    """A beat the patch wrote (restage fields) or created, or a beat with an open RED_SHOT_OPEN, that the patch leaves
+    RED. Code never restages a model-written beat (WP P), so a RED the patch leaves stays RED: reject it now."""
+    check = _restage_changed(before, after) | set(red_open)
+    errs: List[str] = []
+    for b in after:
+        if b.get("beat_id") not in check:
+            continue
+        why = red_reasons(b, bible)
+        if why:
+            errs.append(f"{b.get('beat_id')}: still RED after this patch: {'; '.join(why)}; {_RED_HINT} (set op)")
+    return errs
+
+
+def hard_gate(bible0: Mapping[str, Any], before: Sequence[Mapping[str, Any]], bible1: Mapping[str, Any],
+              after: Sequence[Mapping[str, Any]]) -> List[str]:
+    """The lens-patch rule (D31) for director patches: a beat the patch changed or created gets no HARD code finding
+    of a class it did not have. A new beat (merge / split / bridge) is judged against the beats it replaced."""
+    old_ids = {b.get("beat_id") for b in before}
+    new_ids = {b.get("beat_id") for b in after}
+    old = {b.get("beat_id"): b for b in before}
+    changed = {b.get("beat_id") for b in after if b.get("beat_id") not in old
+               or {k: v for k, v in old[b.get("beat_id")].items() if k != "_before_present"} != dict(b)}
+    if not changed:
+        return []
+    h0: Dict[Any, set] = {}
+    for f in R.code_checks(copy.deepcopy(list(before)), copy.deepcopy(dict(bible0)), None):
+        if f["severity"] == "HARD":
+            h0.setdefault(f.get("beat_id"), set()).add(f["class"])
+    gone = set().union(*(h0.get(i, set()) for i in old_ids - new_ids)) if old_ids - new_ids else set()
+    errs: List[str] = []
+    seen: set = set()
+    for f in R.code_checks(copy.deepcopy(list(after)), copy.deepcopy(dict(bible1)), None):
+        bid = f.get("beat_id")
+        if f["severity"] != "HARD" or bid not in changed or (bid, f["class"]) in seen:
+            continue
+        known = h0.get(bid, set()) if bid in old_ids else gone
+        if f["class"] not in known:
+            seen.add((bid, f["class"]))
+            errs.append(f"{bid}: this patch adds HARD {f['class']} ({str(f.get('finding') or '')[:160]}); change the "
+                        "op so the beat keeps the bible (characters_present, axis_gaze, location)")
+    return errs
+
+
+def _carried(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any]) -> Tuple[Dict[Any, List[Dict[str, Any]]],
+                                                                                    List[str]]:
+    """({beat_id: story facts of its narration, waived ones left out}, carrier texts: every caption and line)."""
+    chars = list(bible.get("characters") or [])
+    facts: Dict[Any, List[Dict[str, Any]]] = {}
+    for b in beats:
+        if not b.get("narration"):
+            continue
+        waivers = b.get("story_fact_waivers") if isinstance(b.get("story_fact_waivers"), dict) else {}
+        on = _sfa._char_words(chars, b.get("characters_present") or [])
+        facts[b.get("beat_id")] = [f for f in _sfa.extract_facts(str(b["narration"]), on_screen_words=on)
+                                   if not any(_sfa._waiver_matches(f, k) for k in waivers)]
+    texts = [str(b.get(k)) for b in beats for k in ("scene_card_overlay", "dialogue") if b.get(k)]
+    return facts, texts
+
+
+def carrier_gate(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]], bible: Mapping[str, Any],
+                 missing_beats: Sequence[str] = ()) -> List[str]:
+    """Story facts on screen (MISSING_CARRIER): a fact some caption or line carried before the patch stays carried
+    (a caption is never dropped or cut to pass another check), and every HIGH fact (money, deadline, stake) of a beat
+    with an open MISSING_CARRIER is carried after it - by a caption on this beat or a neighbouring / inserted one, or a
+    spoken line: each fact counts wherever it is carried, so a list too long for one caption is split across two."""
+    f0, t0 = _carried(before, bible)
+    f1, t1 = _carried(after, bible)
+    errs: List[str] = []
+    for bid, facts in f1.items():
+        lost = [f for f in facts if any(_sfa._carries(f, t) for t in t0) and not any(_sfa._carries(f, t) for t in t1)]
+        if lost:
+            errs.append(f"{bid}: this patch drops a story fact a caption or line carried before: "
+                        + ", ".join(f"{f['kind']} '{f['text']}'" for f in lost)
+                        + "; keep it readable on screen (scene_card_overlay)")
+    for bid in missing_beats:
+        left = [f for f in f1.get(bid, []) if f["kind"] in _sfa.HIGH_KINDS and not any(_sfa._carries(f, t) for t in t1)]
+        if left:
+            errs.append(f"{bid}: MISSING_CARRIER stays open: " + ", ".join(f"{f['kind']} '{f['text']}'" for f in left)
+                        + f" carried by no caption or line; put each in scene_card_overlay in the source's words (at "
+                        f"most {CAPTION_MAX} characters a caption: split the facts across this beat's caption and a "
+                        "neighbouring beat's or an insert_bridge's caption when one line is too short)")
+    return errs
+
+
+def answer_gates(bible0: Mapping[str, Any], before: Sequence[Mapping[str, Any]], bible1: Mapping[str, Any],
+                 after: Sequence[Mapping[str, Any]], findings: Sequence[Mapping[str, Any]]) -> List[str]:
+    """RED, new-HARD and story-fact gates of an answer, from the round's open findings."""
+    red_open = [str(f.get("beat_id")) for f in findings if f.get("class") == "RED_SHOT_OPEN" and f.get("beat_id")]
+    missing = [str(f.get("beat_id")) for f in findings
+               if f.get("class") == "MISSING_CARRIER" and f.get("s") == "S1" and f.get("beat_id")]
+    return (red_gate(before, after, bible1, red_open) + hard_gate(bible0, before, bible1, after)
+            + carrier_gate(before, after, bible1, missing))
+
+
 def _char_map(bible: Mapping[str, Any]) -> Dict[str, Mapping[str, Any]]:
     return {str(c["id"]): c for c in bible.get("characters") or [] if isinstance(c, Mapping) and c.get("id")}
 
@@ -764,10 +884,12 @@ def _resync_ledger(bible: Dict[str, Any], before: Sequence[Mapping[str, Any]],
 
 def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[Any],
               segments: Sequence[Mapping[str, Any]], open_keys: Optional[Mapping[str, str]] = None,
-              fact_source: Optional[Sequence[Mapping[str, Any]]] = None
+              fact_source: Optional[Sequence[Mapping[str, Any]]] = None, partial: Optional[Dict[str, Any]] = None
               ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any], List[str]]:
     """Apply one patch's ops to copies. Returns (bible, beats, record, errors); errors empty = accepted.
-    `open_keys` ({key: severity}) is given at answer time to check waivers; replay passes None (recorded waivers)."""
+    `open_keys` ({key: severity}) is given at answer time to check waivers; replay passes None (recorded waivers).
+    The source / whitelist / caption guards run on every answer, also when ops failed (on the ops that applied), so one
+    rejection lists every problem. `partial` (answer time) receives {"bible", "beats"} as the ops left them."""
     nb, nbeats = copy.deepcopy(bible), copy.deepcopy(beats)
     for b in nbeats:
         b["_before_present"] = list(b.get("characters_present") or [])
@@ -840,10 +962,13 @@ def apply_ops(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[
             errs.append(f"{tag} ({kind}): {exc}")
     for b in nbeats:
         b.pop("_before_present", None)
-    if not errs:
-        errs.extend(source_guard(beats, nbeats, segments))
-        errs.extend(_whitelist_guard(beats, nbeats, bible, _a1.BEAT_KEYS if _a1.enabled(nb) else ()))
-        errs.extend(_caption_guard(beats, nbeats, fact_source if fact_source is not None else segments))
+    op_failed = bool(errs)
+    guards = (source_guard(beats, nbeats, segments)
+              + _whitelist_guard(beats, nbeats, bible, _a1.BEAT_KEYS if _a1.enabled(nb) else ())
+              + _caption_guard(beats, nbeats, fact_source if fact_source is not None else segments))
+    errs.extend(f"{g} (judged on the ops that applied)" if op_failed else g for g in guards)
+    if partial is not None:
+        partial.update({"bible": nb, "beats": nbeats, "op_failed": op_failed})
     if errs:
         return bible, beats, rec, errs
     _resync_ledger(nb, beats, nbeats)
@@ -984,8 +1109,9 @@ in one patch, and fix cross-chunk continuity the chunk agents could not see:
 - story facts (MISSING_CARRIER: money, deadline, stake, names) said only in the narration of a silent shot must be
   readable on screen: set `scene_card_overlay` on that beat (one line, at most {caption_max} characters, the facts in
   the source's own words, e.g. "$24,800 IN 30 DAYS - OR PUBLIC AUCTION"); add a silent `insert_bridge` close-up of
-  the document or object that states it when the beat has no picture of it. A caption may only restate facts the
-  source states. `scene_card_overlay` is the only on-picture text the master burns in and the audit counts
+  the document or object that states it when the beat has no picture of it. Each fact counts wherever it is
+  carried: when the facts do not fit one caption, split them across this beat's caption and a neighbouring beat's
+  (or the insert's) caption - never drop one. A caption may only restate facts the source states. `scene_card_overlay` is the only on-picture text the master burns in and the audit counts
   (`insert_text`, `super_text`, `title_card`, `on_screen_text` are never rendered; a voice-over exists only in a
   hybrid_narrated film); a card that differs from the previous shot's card also starts a new continuity scene. The
   master shows a card for at most 2.6 s and it must be readable at 25 characters a second (CAPTION_UNREADABLE):
@@ -1004,6 +1130,11 @@ in one patch, and fix cross-chunk continuity the chunk agents could not see:
 - `waive` only a finding you are sure is a false positive, with the reason; S1 findings cannot be waived. A waived film
   is reported WARN, never PASS.
 - Beat ids in your ops are the ids listed above, applied in order (after a merge, use the new id `<first>__mf_merge`).
+- Your answer is checked on the beats it leaves and REJECTED when: a beat you write (action_summary, opening_state,
+  framing) or create, or a beat with RED_SHOT_OPEN, is still RED (hands on a small object, pouring, readable text, a
+  dropped or released object, a hand on a pinned prop); a beat you change or create gets a HARD finding it did not have
+  (a merged / bridge beat lists in opening_state only characters in its characters_present); a story fact a caption or
+  line carried is no longer carried, or a MISSING_CARRIER fact stays uncarried. Code never rewrites a beat you wrote.
 
 ## Answer
 Write ONLY this JSON file: {answer}
@@ -1110,12 +1241,35 @@ def validate_director_answer(project_dir: Path, rnd: int, findings: Sequence[Map
         return [f"round must be {rnd}"]
     beats = P._read_json(project_dir / "beats.json")
     bible = P._read_json(project_dir / "story_bible.json")
+    part: Dict[str, Any] = {}
     _, _, _, errs = apply_ops(bible, beats, data["ops"], _segments(project_dir),
-                              open_keys={f["key"]: f["s"] for f in findings}, fact_source=_fact_source(project_dir))
+                              open_keys={f["key"]: f["s"] for f in findings}, fact_source=_fact_source(project_dir),
+                              partial=part)
+    # WP P round 2: what the answer leaves RED, the HARD it adds, the story facts it leaves uncarried - in the same
+    # rejection as the op errors (judged on the ops that applied when some failed)
+    tail = " (judged on the ops that applied)" if part.get("op_failed") else ""
+    errs += [e + tail for e in answer_gates(bible, beats, part["bible"], part["beats"], findings)]
     return errs
 
 
 # ------------------------------------------------------------------------------------------------------ auto loop
+REJECT_LINES = 40   # one-pass rejection: every problem of the answer goes back (was 12, cut mid-list)
+
+
+def _log_answer(st: Dict[str, Any], kind: str, task: Path, ans: Path, errs: Sequence[str]) -> None:
+    """WP P round 2: one row per judged answer in auto_state["answers"] - attempt, verdict, error count and the wall
+    seconds from the task being written (or rewritten after a rejection) to the answer file."""
+    try:
+        t0, t1 = Path(task).stat().st_mtime, Path(ans).stat().st_mtime
+    except OSError:
+        t0 = t1 = None
+    rows = st.setdefault("answers", [])
+    attempt = 1 + sum(1 for r in rows if r.get("answer") == Path(ans).name)
+    rows.append({"kind": kind, "round": st.get("round", 0) + (1 if kind == "director" else 0),
+                 "answer": Path(ans).name, "attempt": attempt, "verdict": "rejected" if errs else "accepted",
+                 "errors": len(errs), "wall_s": round(t1 - t0, 1) if t0 is not None else None})
+
+
 def _state_path(project_dir: Path) -> Path:
     return director_dir(project_dir) / "auto_state.json"
 
@@ -1390,6 +1544,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                 tasks = []
                 for t in P._read_json(R.review_dir(project_dir) / "review_state.json")["lens_tasks"]:
                     if Path(t["answer"]).name in rej:
+                        _log_answer(st, "lens", Path(t["task"]), Path(t["answer"]), rej[Path(t["answer"]).name])
                         n = st["rejects"].get(Path(t["answer"]).name, 0) + 1
                         st["rejects"][Path(t["answer"]).name] = n
                         if n > MAX_REJECTS:
@@ -1446,6 +1601,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
         if not ans.is_file():
             return _wait(info, f"director r{rnd:02d}", [{"task": str(task), "answer": str(ans), "model": "opus"}])
         errs = validate_director_answer(project_dir, rnd, live)
+        _log_answer(st, "director", task, ans, errs)
         if errs:
             n = st["rejects"].get(ans.name, 0) + 1
             st["rejects"][ans.name] = n
@@ -1453,7 +1609,7 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
             _save_state(project_dir, st)
             if n >= MAX_REJECTS:
                 return _verdict(project_dir, st, found, f"director answer r{rnd:02d} rejected {n} times: {errs[0]}")
-            write_director_task(project_dir, rnd, live, rejected=errs[:12], max_rounds=max_rounds)
+            write_director_task(project_dir, rnd, live, rejected=errs[:REJECT_LINES], max_rounds=max_rounds)
             return _wait(info, f"director r{rnd:02d} (rejected: {errs[0]})",
                          [{"task": str(task), "answer": str(ans), "model": "opus"}])
         st["round"] = rnd

@@ -370,3 +370,132 @@ def test_archive_creates_nothing_through_a_linked_preprod(tmp_path):
         assert list(outside.iterdir()) == [] and (P / rv.REPORT_FILE).is_file()
     finally:
         os.rmdir(link)
+
+
+# ------------------------------------------------------------------------- WP P round 2: answer-time gates
+NOTICE = "The county sent a final notice: pay $24,800 in 30 days or the farm goes to public auction."
+FULL_CAP = "COUNTY FINAL NOTICE: $24,800 IN 30 DAYS OR PUBLIC AUCTION"
+
+
+def _fact_beats(*caps):
+    out = []
+    for i, cap in enumerate(caps, 1):
+        b = {"beat_id": f"B00{i}", "narration": NOTICE if i == 1 else "", "characters_present": []}
+        if cap:
+            b["scene_card_overlay"] = cap
+        out.append(b)
+    return out
+
+
+def test_carrier_gate_rejects_a_dropped_caption_fact():
+    """Arm a (s4 r01): the director cut NOTICE out of the B002 caption to pass the caption guard."""
+    before = _fact_beats(FULL_CAP)
+    after = _fact_beats("30 DAYS, PAY $24,800 OR THE FARM GOES TO PUBLIC AUCTION")
+    errs = pd.carrier_gate(before, after, {"characters": []})
+    assert len(errs) == 1 and "drops a story fact" in errs[0] and "'notice'" in errs[0]
+
+
+def test_carrier_gate_keeps_missing_carrier_open_until_every_high_fact_is_on_screen():
+    errs = pd.carrier_gate(_fact_beats(None), _fact_beats("$24,800 IN 30 DAYS"), {"characters": []},
+                           missing_beats=["B001"])
+    assert len(errs) == 1 and "MISSING_CARRIER stays open" in errs[0]
+    assert "'notice'" in errs[0] and "'auction'" in errs[0] and "'$24,800'" not in errs[0]
+
+
+def test_carrier_gate_accepts_facts_split_across_two_captions():
+    """A fact counts wherever it is carried: a list too long for one caption is split, never dropped."""
+    after = _fact_beats("$24,800 IN 30 DAYS", "FINAL NOTICE: PUBLIC AUCTION")
+    assert pd.carrier_gate(_fact_beats(None), after, {"characters": []}, missing_beats=["B001"]) == []
+    # and the split captions pass the caption guard (every caption fact is in the source)
+    assert pd._caption_guard(_fact_beats(None), after, [{"text": NOTICE, "kind": "text"}]) == []
+
+
+def test_caption_guard_reads_an_all_caps_possessive_name():
+    """Arm a: "BRYCE'S" got the key "bryce's" and the guard rejected a caption the source states."""
+    from muse_studio.core import story_fact_audit as sfa
+    names = [f for f in sfa.extract_facts("BRYCE'S STUDENT WRIST BRUISED FOR 2 WEEKS") if f["kind"] == "NAME"]
+    assert names and all("'" not in str(f.get("text", "")).lower().replace("bryce's", "bryce") for f in names)
+    seg = [{"text": "Bryce's student had a bruised wrist for 2 weeks.", "kind": "text"}]
+    after = [{"beat_id": "B001", "scene_card_overlay": "BRYCE'S STUDENT WRIST BRUISED FOR 2 WEEKS"}]
+    assert pd._caption_guard([{"beat_id": "B001"}], after, seg) == []
+
+
+def _plain_beat(P):
+    beats = _load(P, "beats.json")
+    return beats, _load(P, "story_bible.json"), next(b for b in beats if not b.get("dialogue"))
+
+
+def test_red_gate_rejects_a_written_beat_left_red_with_family_and_evidence(tmp_path):
+    P, _, _ = _finished(tmp_path)
+    beats, bible, b = _plain_beat(P)
+    after = [dict(x, action_summary=RED_TEXT) if x["beat_id"] == b["beat_id"] else x for x in beats]
+    errs = pd.red_gate(beats, after, bible)
+    assert len(errs) == 1 and errs[0].startswith(f"{b['beat_id']}: still RED after this patch: ")
+    assert "keys" in errs[0]   # the evidence quotes the beat text
+    # an untouched RED beat is not this answer's problem ... unless it has an open RED_SHOT_OPEN
+    assert pd.red_gate(after, after, bible) == []
+    assert len(pd.red_gate(after, after, bible, red_open=[b["beat_id"]])) == 1
+
+
+def test_hard_gate_rejects_a_new_unlisted_character_but_not_an_inherited_one(tmp_path):
+    P, _, _ = _finished(tmp_path)
+    beats0, bible, b = _plain_beat(P)
+    keep, other = b["characters_present"][0], next(c for c in bible["characters"]
+                                                   if c["id"] != b["characters_present"][0])
+    # the beat shows one character; the patch names another in its opening_state
+    beats = [dict(x, characters_present=[keep], opening_state="The room is quiet.")
+             if x["beat_id"] == b["beat_id"] else x for x in beats0]
+    first = str(other.get("name") or other["id"]).split()[0]
+    after = [dict(x, opening_state=f"{first} waits by the door.") if x["beat_id"] == b["beat_id"] else x
+             for x in beats]
+    errs = pd.hard_gate(bible, beats, bible, after)
+    assert any(e.startswith(f"{b['beat_id']}: this patch adds HARD OPENING_STATE_UNLISTED_CHAR") for e in errs)
+    # the beat already had it: a further edit of the beat adds nothing new
+    again = [dict(x, framing="Wide") if x["beat_id"] == b["beat_id"] else x for x in after]
+    assert not [e for e in pd.hard_gate(bible, after, bible, again) if "OPENING_STATE_UNLISTED_CHAR" in e]
+    # a merge-created beat (arm b s4: B027__mf_merge) is judged against the beats it replaced
+    mid = f"{b['beat_id']}__mf_merge"
+    merged = [dict(x, beat_id=mid, opening_state=f"{first} waits by the door.") if x["beat_id"] == b["beat_id"]
+              else x for x in beats]
+    assert any(e.startswith(f"{mid}: this patch adds HARD OPENING_STATE_UNLISTED_CHAR")
+               for e in pd.hard_gate(bible, beats, bible, merged))
+
+
+def test_director_answer_rejection_lists_op_errors_and_gates_in_one_pass(tmp_path):
+    P, _, _ = _finished(tmp_path)
+    beats, _, b = _plain_beat(P)
+    pd.director_answer(P, 1).write_text(json.dumps({"round": 1, "ops": [
+        {"op": "set", "beat_id": "B999", "fields": {"framing": "Wide"}},
+        {"op": "set", "beat_id": b["beat_id"], "fields": {"action_summary": RED_TEXT}}]}), encoding="utf-8")
+    errs = pd.validate_director_answer(P, 1, [])
+    assert any("B999" in e for e in errs)
+    red = [e for e in errs if "still RED" in e]
+    assert red and red[0].endswith("(judged on the ops that applied)")
+
+
+def test_lens_patch_left_red_is_rejected_only_with_the_model_first_flag():
+    from muse_studio.core import preprod_review as rv
+    from muse_studio.tests.test_preprod_fast import _bible
+    bible = pp.build_story_bible(_bible(), "x.srt")
+    beat = {"beat_id": "B001", "shot_id": "S001", "characters_present": ["CHAR_ANDRE"], "speaker": None,
+            "location": "LOC_RING", "framing": "Insert", "action_summary": RED_TEXT,
+            "opening_state": "Andre stands in the ring."}
+    on = dict(bible, world_rules={**(bible.get("world_rules") or {}), rv.MODEL_FIRST_FLAG: True})
+    assert rv._patch_red(beat, {"action_summary": RED_TEXT}, on)
+    assert rv._patch_red(beat, {"dialogue": "x"}, on) == []          # no restage field written
+    off = dict(bible, world_rules={**(bible.get("world_rules") or {}), rv.MODEL_FIRST_FLAG: False})
+    assert rv._patch_red(beat, {"action_summary": RED_TEXT}, off) == []
+
+
+def test_log_answer_records_attempt_verdict_and_wall(tmp_path):
+    task, ans = tmp_path / "task.md", tmp_path / "director_patch_r01.json"
+    task.write_text("t", encoding="utf-8")
+    ans.write_text("{}", encoding="utf-8")
+    os.utime(task, (1000.0, 1000.0))
+    os.utime(ans, (1754.5, 1754.5))
+    st = {"round": 0}
+    pd._log_answer(st, "director", task, ans, ["e1", "e2"])
+    pd._log_answer(st, "director", task, ans, [])
+    r1, r2 = st["answers"]
+    assert (r1["round"], r1["attempt"], r1["verdict"], r1["errors"], r1["wall_s"]) == (1, 1, "rejected", 2, 754.5)
+    assert (r2["attempt"], r2["verdict"]) == (2, "accepted")
