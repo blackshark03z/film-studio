@@ -345,6 +345,40 @@ def test_recompile_does_not_replay_a_stale_first_frame_chain(tmp_path, break_it)
     assert DESCRIBED not in s2["compiled_prompt"]
 
 
+@pytest.mark.parametrize("change", ["predecessor_redesigned", "predecessor_window_moved"])
+def test_recompile_does_not_replay_when_the_predecessor_take_no_longer_holds(tmp_path, change):
+    raw = [shot(1), shot(2)]
+    write_film(tmp_path, raw)
+    accept(tmp_path, "S1", trim_window={"trim_in_s": 0.0, "trim_out_s": 6.6})
+    tc.refresh(tmp_path, extractor=Frames(), describer=Describer())
+    assert by_id(manifest_of(tmp_path), "S2")["chain"]["applied"]["frame_s"] == 6.55
+    raw = copy.deepcopy(raw)
+    if change == "predecessor_redesigned":   # same clip and frame bytes, but S1's design (so its take) changed
+        raw[0]["compiled_prompt"] = OPEN_PROMPT.replace("Andre turns", "Andre waves")
+    else:   # same clip, the used window now ends at 3.0 s: the chain frame is another moment
+        qc_path = tmp_path / "qc_audit_report.json"
+        qc = json.loads(qc_path.read_text(encoding="utf-8"))
+        qc["per_shot_qc"]["S1"]["metrics"]["trim_window"]["trim_out_s"] = 3.0
+        qc_path.write_text(json.dumps(qc), encoding="utf-8")
+    manifest = {"shots": copy.deepcopy(raw)}
+    tc.annotate(tmp_path, BIBLE, [{"beat_id": s["beat_id"], "chapter_id": "CH01"} for s in raw], manifest)
+    s2 = by_id(manifest, "S2")
+    assert s2["chain"]["applied"] is None and s2["first_frame_path"] == "assets/ff/S2.png"
+    assert DESCRIBED not in s2["compiled_prompt"]
+
+
+def test_recompile_replays_a_first_frame_chain_that_still_holds(tmp_path):
+    raw = [shot(1), shot(2)]
+    write_film(tmp_path, raw)
+    accept(tmp_path, "S1", trim_window={"trim_in_s": 0.0, "trim_out_s": 6.6})
+    tc.refresh(tmp_path, extractor=Frames(), describer=Describer())
+    applied = by_id(manifest_of(tmp_path), "S2")["chain"]["applied"]
+    manifest = {"shots": copy.deepcopy(raw)}
+    tc.annotate(tmp_path, BIBLE, [{"beat_id": s["beat_id"], "chapter_id": "CH01"} for s in raw], manifest)
+    s2 = by_id(manifest, "S2")
+    assert s2["chain"]["applied"]["frame_sha256"] == applied["frame_sha256"] and DESCRIBED in s2["compiled_prompt"]
+
+
 def test_a_neutral_opening_is_a_result_and_is_not_asked_again(tmp_path):
     write_film(tmp_path, [shot(1), shot(2)])
     accept(tmp_path, "S1")

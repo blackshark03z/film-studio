@@ -360,13 +360,17 @@ def apply(project_dir: Any, bible: Mapping[str, Any], manifest: Dict[str, Any],
         row = rows.get(sid) or {}
         text = tc.clean_opening(row.get("text"))
         sha = _sha256(frame) if frame is not None else None
-        if sid in held:   # a take / job of this shot exists: its opening decision does not move (cache fill later)
-            old = held[sid]
-            if old.get("opening_source") == "model" and old.get("frame_sha256") == sha:
+        if sha:
+            rec["frame_sha256"] = sha
+        old = held.get(sid)
+        if old is not None and old.get("frame_sha256") not in (None, sha):
+            old = None   # image 1 changed since the take / job: that payload is gone, describe the new frame
+        if old is not None:   # a take / job of this shot exists: its opening decision does not move (cache fill later)
+            if old.get("opening_source") == "model":
                 text = tc.clean_opening(old.get("opening_text")) or (text if row.get("frame_sha256") == sha else None)
             else:
                 text = None
-        if frame is not None and text and (sid in held or row.get("frame_sha256") == sha):
+        if frame is not None and text and (old is not None or row.get("frame_sha256") == sha):
             prompt, ok = _apply_opening(prompt, text)
             if ok:
                 rec.update(opening_source="model", frame_sha256=sha, opening_text=text)

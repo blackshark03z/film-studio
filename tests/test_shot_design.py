@@ -151,6 +151,20 @@ def test_an_accepted_model_opening_keeps_its_recorded_text(tmp_path):
     assert again["shots"][0]["compiled_prompt"] == sent["shots"][0]["compiled_prompt"]
 
 
+def test_a_new_first_frame_of_an_accepted_shot_uses_its_own_description(tmp_path):
+    old_frame = _frame(tmp_path)
+    sent = _manifest(old_frame)
+    sd.apply(tmp_path, BIBLE, sent)   # planned opening on frame A, accepted
+    _accept(tmp_path, sent)
+    new_frame = _frame(tmp_path, name="KF_B.png", color=(90, 90, 90))
+    text = "Andre stands at screen-left by the bench, facing screen-right, hands empty, mouth closed"
+    sd.describe_openings(tmp_path, _manifest(new_frame), BIBLE, describer=lambda f, s, n: text, workers=1)
+    again = _manifest(new_frame)
+    sd.apply(tmp_path, BIBLE, again)
+    assert text in again["shots"][0]["compiled_prompt"]
+    assert again["shots"][0]["shot_design"]["opening_source"] == "model"
+
+
 def test_report_and_a_cached_describe_do_not_rewrite_files(tmp_path):
     import os
 

@@ -1000,6 +1000,17 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
     passed_old = _accepted(project, list(old_by_id.values())) if old_by_id else {}
     in_flight = _in_flight(project)
     sent_old = _sent_designs(project, list(old_by_id.values())) if old_by_id else set()
+    # predecessors whose accepted take still holds for THIS compile (same base design, same continuity derivation);
+    # taken before the loop below edits any shot. A first-frame replay needs one of these.
+    still_accepted = {
+        str(s.get("shot_id")) for s in shots
+        if str(s.get("shot_id")) in passed_old and old_by_id.get(str(s.get("shot_id"))) is not None
+        and render_fingerprint(resolve_paths(project, s), False) == render_fingerprint(
+            resolve_paths(project, _base(old_by_id[str(s.get("shot_id"))])), False)
+        and not _stale_derivation(old_by_id[str(s.get("shot_id"))], states[str(s.get("shot_id"))])
+    } if ff_mode else set()
+    new_by_id = {str(s.get("shot_id")): s for s in shots}
+    qc_now = _qc_entries(project) if ff_mode else {}
 
     for shot in shots:
         sid = str(shot.get("shot_id"))
@@ -1047,8 +1058,9 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
                     shot, applied["ref"], applied.get("frame_s"), applied.get("clip_sha256") or "",
                     applied.get("frame_source") or "raw_last", applied.get("frame_sha256") or "",
                     applied.get("opening_text"), applied.get("opening_source") or "neutral"), "") \
-                    if applied.get("mode") == "first_frame" and _replay_valid(
-                        project, applied, passed_old.get(str(chain["prev_shot_id"]))) else (None, "")
+                    if applied.get("mode") == "first_frame" and str(chain["prev_shot_id"]) in still_accepted                     and _replay_valid(project, applied, passed_old.get(str(chain["prev_shot_id"])),
+                                      new_by_id.get(str(chain["prev_shot_id"])),
+                                      qc_now.get(str(chain["prev_shot_id"]))) else (None, "")
             else:
                 block, why = _apply_ref(shot, applied["ref"], applied.get("frame_s"), applied.get("clip_sha256") or "",
                                         applied.get("frame_source") or "raw_last")
@@ -1059,11 +1071,21 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
     _enforce_depth(shots, max_depth)
 
 
-def _replay_valid(project: Path, applied: Mapping[str, Any], prev_clip: Optional[str]) -> bool:
+def _replay_valid(project: Path, applied: Mapping[str, Any], prev_clip: Optional[str],
+                  prev_shot: Optional[Mapping[str, Any]] = None, qc_entry: Optional[Mapping[str, Any]] = None) -> bool:
     """A recorded first-frame chain still holds: the predecessor take is accepted, its clip is the one the frame came
-    from and the frame file still has the bytes the opening text was written from."""
+    from, the frame is still taken at the same time (the predecessor's used window may have moved) and the frame file
+    still has the bytes the opening text was written from."""
     if not prev_clip or not Path(prev_clip).is_file():
         return False
+    if prev_shot is not None:
+        # same clip (sha checked below) = same raw length; a raw_last record carries it as frame_s + 0.05
+        rec_t = _num(applied.get("frame_s"))
+        raw_hint = rec_t + 0.05 if applied.get("frame_source") == "raw_last" and rec_t is not None else None
+        t, source = _frame_time(prev_shot, qc_entry, raw_hint)
+        if source != (applied.get("frame_source") or "raw_last") or (
+                (t is None) != (rec_t is None) or (t is not None and abs(t - rec_t) > 0.002)):
+            return False
     if applied.get("clip_sha256") and _sha256(Path(prev_clip)) != applied["clip_sha256"]:
         return False
     return bool(applied.get("frame_sha256")) and _sha256(_resolve_ref(project, applied["ref"])) == applied["frame_sha256"]
