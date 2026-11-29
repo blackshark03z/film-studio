@@ -371,3 +371,156 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
    cold assemble can burn 600 s per tag/card clip on the probe hang.
 6. In-run approval (#3), QC overlap default (#5), per-scene assemble pre-warm (#7b), live accounts (#4, #9) → WP S;
    D1 and coverage (#1, #12) → WP D.
+
+## 5. E1 segmented pipeline (Owner-approved experiment; measure only, ship path unchanged)
+
+Question: does splitting the film into segments (one film-wide bible, then preprod → stills → video per segment) cut
+wall per film min, and with how many accounts does it reach ≤ 10? Two variants: **pipelined** (one preprod at a time;
+segment n renders while n+1 is in preprod) and **independent** (all segments in preprod at once, then render in
+parallel on a shared account pool). Code read-only on main `b40cc826` (WP P owns these files). Tools:
+`tools/e1_segment_sim.py` (projection) and `tools/e1_edge_slice.py` (edge test).
+
+### 5.1 Dependency map
+
+| Step | Scope today | Code | Segment-local? |
+|---|---|---|---|
+| SRT segmentation, chapters | film, code, < 1 s | `preprod.py:212` `segment_srt`, `:392` `assign_chapters` | yes (cheap either way) |
+| Bible task (cast, locations, props, must_show, axis) | **film**: lists every segment | `preprod.py:697` `_write_bible_task` | **no** — stays one step, 2.0 min (s4 task 21:42:42 → answer 21:44:42) |
+| Chunk tasks (beats) | **already per chapter**, run in parallel | `preprod.py:401` `build_chunks` ("never cross a chapter"); `:732` context = bible + 5 lines before / 3 after | yes, already; wall = longest chunk 1.6–4.4 min |
+| merge / finish / code checks | film-order loop, seconds | `preprod_review.py:419` `code_checks` (prev-beat checks) | yes, with the handoff's last beat |
+| Lens review | **already per chapter**, waves of 4 | `preprod_review.py:956` `_chapter_view` shows only that chapter's beats | yes, already (and already blind to the previous chapter's last beat) |
+| Director | **film**, one serial task: all segments, all beats, all open findings (~90 KB, 111 ops) | `preprod_director.py:1030` `write_director_task` | **the only big serial step**: 12–24 min, 76 % of b2 wall |
+| Director ops on beats | merge (adjacent in film order), split, bridge, scene_blocking | `preprod_director.py:463/521/580/707` | yes; a merge cannot cross an edge |
+| Director ops on the bible | location_graph, character_state, must_show, prop, location_facts, `_resync_ledger` | `preprod_director.py:618/629/646/666/725/745` | **no**: any bible write moves `_bible_key` (`preprod_review.py:1002`) and `_stale_chapters` (`:1012`) sets aside every chapter's lens answers, also for segments already rendering |
+| Film-wide checks | MUST_SHOW_UNSHOWN (any beat), PROP_NO_CUSTODY (first hit), payoff plant-before-payoff, story-fact carriers (whole SRT), prop holder | `code_checks`; `_payoff_findings :603`; `story_fact_findings :697`; `_prop_holder_findings :822` | **no** without a handoff record (§5.3) |
+
+So chunks and lenses are already parallel and the bible must stay whole. E1 in practice = **K directors on 1/K of
+the beats each, against a frozen bible**. That is the only time it can save.
+
+### 5.2 Projection (wall min per film min, film level = bible + slowest segment + render + idle/lane/assemble)
+
+Model (`tools/e1_segment_sim.py`):
+- Render stack = sim row "+ WP D1" with preprod removed (15 gens/fm, all speed levers, warm assemble).
+- T6 always uses the **total** concurrency (283 s at ≥ 4 accounts). Per-segment wave rounding and redo tail are kept.
+- Preprod per segment = chunk (4.4 min if the segment > 1.5 fm, else 2.4) + 2 lens rounds + director + other.
+  - Lens round: 1.0 min (arm b) or 2.35 min (b2).
+  - Other (code, finish, agent turns, rejects): 4.3 min (arm b) or 2.1 min (b2).
+  - Director = D × (f + (1−f)·s/4.2), with D = 15 min (arm b) or 24 min (b2).
+  - f = 0 means it scales with 1/K (optimistic). f = 0.5 means half fixed; b2's dry-run loop does not shrink with the task.
+- Whole-film calibration: 27.7 min (arm b, measured 20.9 + 6.8 bible/chunks) and 37.2 min (b2, measured 38.3).
+
+**Sample length, 4.2 fm.** Cells read arm b (5.0) / b2 (7.5), at f = 0. Values in brackets are at f = 0.5.
+
+| Variant | 3 accounts | 4 accounts | 8 accounts | preprod term |
+|---|---|---|---|---|
+| Whole film (today's shape) | 15.8 / 18.1 | 14.9 / 17.2 | 12.7 / 14.9 | 6.6 / 8.9 |
+| Independent K=2 (chapter edges) | 13.9 / 15.1 (14.8 / 16.5) | 12.9 / 14.1 (13.8 / 15.6) | 10.7 / 11.9 (11.6 / 13.3) | 4.8 / 6.0 |
+| Independent K=4 (~1 fm, cuts mid-chapter: s4 has 2 chapters) | 12.5 / 13.1 (13.8 / 15.3) | 11.5 / 12.1 (12.8 / 14.3) | **9.2 / 9.9** (10.6 / 12.0) | 3.4 / 4.1 |
+| Pipelined K=2 | 15.5 / 17.5 | 15.3 / 17.4 | 13.9 / 16.3 | – |
+| Pipelined K=4 | 16.4 / 19.1 | 17.2 / 19.4 | 16.2 / 18.8 | – |
+| Reference: render + rest only (preprod 0) | 9.2 | 8.3 | 6.1 | 0 |
+| Reference: plan stack (WP P at 2.0, whole film) | 11.2 | 10.3 | 8.1 | 2.0 |
+
+**Full length, 10 fm.** Bible time assumed 3.4 min. Cells read arm b / b2 at f = 0.
+
+| Variant | 3 accounts | 4 accounts | 8 accounts |
+|---|---|---|---|
+| Whole film | 13.4 / 15.6 | 12.7 / 14.8 | 9.8 / 12.0 |
+| Independent K=5 | 10.5 / 11.0 | **9.8** / 10.2 | 6.9 / 7.4 |
+| Independent K=10 | **9.9** / 10.2 | **9.2 / 9.5** (f=0.5: 9.8 / 10.4) | 6.4 / 6.6 |
+| Pipelined K=5 | 13.2 / 14.9 | 13.0 / 14.9 | 12.0 / 14.4 |
+| Plan stack (WP P 2.0) | 10.4 | 9.7 | 6.9 |
+
+- **Owner's per-segment average** (each segment on A/K accounts, its wall over its own film minutes):
+  - 4.2 fm at 4 accounts: 22–28 (K=2) and 39–50 (K=4).
+  - 10 fm, K=10: 76–87.
+  - This number is not comparable to the ≤ 10 line. K segments sharing A accounts each run about K× the film rate by
+    construction. Only the film-level figure (above) is the ship metric.
+- **Startup latency of segment 1** (render can start):
+  - Whole film: 27.7–37.2 min.
+  - Independent: bible + slowest segment = 14.5–17.2 min (K=4, f=0) and 20.1–26.2 min (f=0.5).
+- **Pipelined hides nothing at these sizes.** One segment's preprod at 1.05 fm (chunk + 2 lens rounds + director +
+  turns) takes 12.4–15.2 min. That is at least the segment's render at 4 accounts (13.1 min), so the pipeline is
+  preprod-bound. It also pays the fixed per-run costs (chunk, lens, turns: 8–9 min) K times in series. So it is worse
+  than whole-film at 4.2 fm, and only 0–1.7 better at 10 fm.
+- **Independent hides nothing either.** It shortens preprod by running directors in parallel; the render itself is
+  unchanged. Video, stills and QC capacity are the shared pool: same total gens, the same or one more partial wave.
+- **Without D1**, render + rest alone is 19.8 / 17.6 / 10.9 (4.2 fm) and 18.6 / 16.7 / 9.4 (10 fm) at 3 / 4 / 8
+  accounts. No segmentation reaches ≤ 10 without D1.
+
+**Owner hypothesis: partly confirmed.**
+- Independent segments do make ≤ 10 reachable without WP P hitting its 2.0 preprod target:
+  - 10 fm: 4 accounts, K ≥ 5, giving 9.2–10.4. 3 accounts is borderline at 9.9–11.6.
+  - 4.2 fm sample: only at 8 accounts, K = 4, and only if the director scales about 1/K (9.2–9.9). With 4 accounts
+    the best is 11.5.
+- It does **not** lower the account count below the plan's own projection. It is worth what WP P at 2.0 is worth
+  (4 accounts at 10 fm, 8 at 4.2), and D1 plus the accounts still decide the line.
+- Not modelled: K Opus directors at once raise the burst rate on Claude usage. s4 lost 55.1 min when one Opus
+  director hit the 5-hour limit; that alone is 13 / film min at 4.2 fm.
+
+### 5.3 Continuity at segment edges (measured, 0 Muse sends, 0 agents)
+
+Test: `tools/e1_edge_slice.py` on a copy of WP P arm b2's final package (63 beats, 78 shots). The package was sliced
+at the CH01 | CH02 edge (B040 | B041), and the main code review ran per slice: `code_checks`, segment and story
+rows, `story_fact_findings`.
+
+| | rows | HARD |
+|---|---|---|
+| whole film | 3 | 1 (PRESENCE_CUT_HIDDEN B032 = b2's open code S1) |
+| CH01 slice + CH02 slice | 7 + 7 | 5 + 5 |
+
+Every extra row comes only from the slicing. Nothing was lost:
+- **9 HARD MUST_SHOW_UNSHOWN.** The bible has 10 must_show rows, and each slice flags the rows the other slice shows.
+- 1 WARN PAYOFF_NO_PLANT on B046: the plant is in CH01, the payoff in CH02.
+- 1 WARN MISSING_CARRIER for 'Andre': the name is carried in the other half.
+
+Prop holder (2 tracked props) did not fire across this edge. The prev-beat checks (LOCATION_JUMP,
+SOURCE_TIME_REGRESS, DAY_NIGHT_CONTRADICTION) did not fire because this chapter edge is also a scene and location edge.
+On a mid-scene cut (K=4) they would go silent, a miss rather than a false alarm.
+
+Not measurable without agents:
+- **Lens S1 classes at an edge:** OPENING_STATE_*, PROP_CUSTODY, PROP_STATE_CONTINUITY, arrival/exit. The chapter view
+  already hides the previous chapter's last beat, so these are blind at chapter edges today.
+- PRESENCE_CUT_HIDDEN over its ±2-shot window.
+- Bible-writing director ops in a later segment would make the earlier segments stale (§5.1).
+
+**Handoff record** (written when segment n's preprod is accepted, read-only for n+1):
+1. The frozen bible hash. Bible-writing director ops are forbidden in segments, or queued as one delta merged serially
+   before the next segment starts.
+2. The last beat: beat_id, scene_id, location, time of day, story day, source_start_s, characters_present, screen
+   side / axis, framing, and closing state (what the next opening_state must match).
+3. Holder and state for each props_ledger id at the edge (`causal_state.resolve`).
+4. character_state per character (wardrobe and injury windows).
+5. The must_show rows owned by each segment, marked done or pending, so MUST_SHOW_UNSHOWN is scoped.
+6. Open plants (plant shown, payoff pending) and the story facts carried so far.
+7. The cast of the last 2 shots, for the PRESENCE_CUT_HIDDEN window.
+8. Waivers and finding keys that span the edge.
+
+Code this needs (WP P files, not done here):
+- Scope MUST_SHOW, payoff and story-fact checks by segment plus handoff.
+- Show the handoff's last beat in the lens view and the director task.
+- Add a per-segment director task mode.
+
+### 5.4 Smallest proof test and go/no-go
+
+- **Test 1 (done, §5.3).** Edge artefacts are 9 HARD + 2 WARN. All come from 3 film-wide checks, and all can be
+  removed by scoping with the handoff record. So continuity is not the blocker; the work is code in WP P files.
+- **Test 2 (next; Claude usage only, 0 Muse sends).**
+  - Setup: a copy of the s4 pre-round-1 inputs (`D:/film-work/wp_p_arms` seed) with the bible frozen.
+  - Run 2 director tasks in parallel on Opus: CH01 beats + findings, and CH02 beats + findings.
+  - Measure each wall against the whole-film task (b2 24.0 min, arm b 15 min), with and without the dry-run loop.
+  - Join the results and run Test 1's whole-film review.
+  - This measures f (the director's fixed share). Every K>1 cell above hinges on it.
+  - It needs a per-chapter director task (WP P files), so it runs after WP P merges, or as a scratch harness reading
+    main read-only.
+
+**Verdict: NO-GO as a ship-path change now. GO for test 2 once WP P's dry-run fix lands.**
+1. Render sets the line, not preprod. Without D1 nothing reaches ≤ 10 at 4 accounts (render + rest = 17.6).
+2. The gain is only in the director term: 1.3–3.4 / fm at 4.2 fm (K=2–4) and 2.9–5.3 / fm at 10 fm.
+3. Pipelined is worse than whole-film at the sample size; drop it.
+4. Independent needs three things: a frozen bible, scoped film-wide checks plus the handoff record (WP P code), and
+   K× burst on Claude usage.
+5. A cheaper lever comes first: stop the director's dry-run loop (99 tool calls, 76 % of b2 wall). Bringing b2 to the
+   arm-b shape takes 17.2 → 14.9 at 4 accounts; independent K=4 then adds 14.9 → 11.5–12.8.
+6. Where E1 is worth building: full-length films (≥ 10 fm), K = chapters. There it is the difference between 12.7 and
+   9.2–10.4 at 4 accounts.
