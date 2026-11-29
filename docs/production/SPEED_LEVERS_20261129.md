@@ -403,6 +403,8 @@ Model (`tools/e1_segment_sim.py`):
 - Render stack = sim row "+ WP D1" with preprod removed (15 gens/fm, all speed levers, warm assemble).
 - T6 always uses the **total** concurrency (283 s at ≥ 4 accounts). Per-segment wave rounding and redo tail are kept.
 - Preprod per segment = chunk (4.4 min if the segment > 1.5 fm, else 2.4) + 2 lens rounds + director + other.
+  - The 2.4 is an **assumption**: the measured range is 1.6–4.4, and finer chunks would help whole-film too. Holding the chunk
+    at 4.4 adds +0.48/fm at 4.2 fm K=4 (8 accounts: 9.7 / 10.4) and +0.20/fm at 10 fm K=10 (4 accounts: 9.4 / 9.7).
   - Lens round: 1.0 min (arm b) or 2.35 min (b2).
   - Other (code, finish, agent turns, rejects): 4.3 min (arm b) or 2.1 min (b2).
   - Director = D × (f + (1−f)·s/4.2), with D = 15 min (arm b) or 24 min (b2).
@@ -421,13 +423,13 @@ Model (`tools/e1_segment_sim.py`):
 | Reference: render + rest only (preprod 0) | 9.2 | 8.3 | 6.1 | 0 |
 | Reference: plan stack (WP P at 2.0, whole film) | 11.2 | 10.3 | 8.1 | 2.0 |
 
-**Full length, 10 fm.** Bible time assumed 3.4 min. Cells read arm b / b2 at f = 0.
+**Full length, 10 fm.** Bible time assumed 3.4 min. Cells read arm b / b2 at f = 0. Values in brackets are at f = 0.5.
 
 | Variant | 3 accounts | 4 accounts | 8 accounts |
 |---|---|---|---|
 | Whole film | 13.4 / 15.6 | 12.7 / 14.8 | 9.8 / 12.0 |
-| Independent K=5 | 10.5 / 11.0 | **9.8** / 10.2 | 6.9 / 7.4 |
-| Independent K=10 | **9.9** / 10.2 | **9.2 / 9.5** (f=0.5: 9.8 / 10.4) | 6.4 / 6.6 |
+| Independent K=5 | 10.5 / 11.0 (10.9 / 11.6) | **9.8** / 10.2 (10.2 / 10.9) | 6.9 / 7.4 (7.3 / 8.1) |
+| Independent K=10 | **9.9** / 10.2 (10.5 / 11.1) | **9.2 / 9.5** (**9.8** / 10.4) | 6.4 / 6.6 (7.0 / 7.6) |
 | Pipelined K=5 | 13.2 / 14.9 | 13.0 / 14.9 | 12.0 / 14.4 |
 | Plan stack (WP P 2.0) | 10.4 | 9.7 | 6.9 |
 
@@ -440,7 +442,7 @@ Model (`tools/e1_segment_sim.py`):
   - Whole film: 27.7–37.2 min.
   - Independent: bible + slowest segment = 14.5–17.2 min (K=4, f=0) and 20.1–26.2 min (f=0.5).
 - **Pipelined hides nothing at these sizes.** One segment's preprod at 1.05 fm (chunk + 2 lens rounds + director +
-  turns) takes 12.4–15.2 min. That is at least the segment's render at 4 accounts (13.1 min), so the pipeline is
+  turns) takes 12.4–15.2 min. That is about equal to the segment's render at 4 accounts (13.1 min), so the pipeline is
   preprod-bound. It also pays the fixed per-run costs (chunk, lens, turns: 8–9 min) K times in series. So it is worse
   than whole-film at 4.2 fm, and only 0–1.7 better at 10 fm.
 - **Independent hides nothing either.** It shortens preprod by running directors in parallel; the render itself is
@@ -450,9 +452,13 @@ Model (`tools/e1_segment_sim.py`):
 
 **Owner hypothesis: partly confirmed.**
 - Independent segments do make ≤ 10 reachable without WP P hitting its 2.0 preprod target:
-  - 10 fm: 4 accounts, K ≥ 5, giving 9.2–10.4. 3 accounts is borderline at 9.9–11.6.
-  - 4.2 fm sample: only at 8 accounts, K = 4, and only if the director scales about 1/K (9.2–9.9). With 4 accounts
-    the best is 11.5.
+  - 10 fm, 4 accounts: yes for the arm-b director shape at K ≥ 5 (9.2–9.8), or for b2 only at K = 10 if the director
+    scales about 1/K (9.5). No for b2 with a fixed director share (10.2–10.9). With the chunk held at 4.4, arm b K=10
+    f=0.5 is 9.96: marginal.
+  - 10 fm, 3 accounts: no. The best cell is 9.9 (arm b, K=10, f=0), which becomes 10.1 with the chunk held. Other cells
+    are 10.2–11.6.
+  - 4.2 fm sample: only at 8 accounts, K = 4, f = 0. arm b gives 9.2 (9.7 with the chunk held); b2 gives 9.9 (10.4 with
+    the chunk held, so no). At 4 accounts the best is 11.5.
 - It does **not** lower the account count below the plan's own projection. It is worth what WP P at 2.0 is worth
   (4 accounts at 10 fm, 8 at 4.2), and D1 plus the accounts still decide the line.
 - Not modelled: K Opus directors at once raise the burst rate on Claude usage. s4 lost 55.1 min when one Opus
@@ -516,11 +522,15 @@ Code this needs (WP P files, not done here):
 
 **Verdict: NO-GO as a ship-path change now. GO for test 2 once WP P's dry-run fix lands.**
 1. Render sets the line, not preprod. Without D1 nothing reaches ≤ 10 at 4 accounts (render + rest = 17.6).
-2. The gain is only in the director term: 1.3–3.4 / fm at 4.2 fm (K=2–4) and 2.9–5.3 / fm at 10 fm.
+2. At 4 accounts, whole minus independent gives:
+   - 4.2 fm, K=2–4: 2.0–5.0 / fm at f=0 and 1.1–2.9 at f=0.5.
+   - 10 fm, K=5–10: 2.5–5.4.
+   - Almost all of it is the director term. Up to 0.5 / fm comes from the assumed smaller chunk, which whole-film could
+     also get.
 3. Pipelined is worse than whole-film at the sample size; drop it.
 4. Independent needs three things: a frozen bible, scoped film-wide checks plus the handoff record (WP P code), and
    K× burst on Claude usage.
 5. A cheaper lever comes first: stop the director's dry-run loop (99 tool calls, 76 % of b2 wall). Bringing b2 to the
-   arm-b shape takes 17.2 → 14.9 at 4 accounts; independent K=4 then adds 14.9 → 11.5–12.8.
+   arm-b shape takes 17.2 → 14.9 at 4 accounts; independent K=4 then takes 14.9 → 11.5–12.8.
 6. Where E1 is worth building: full-length films (≥ 10 fm), K = chapters. There it is the difference between 12.7 and
-   9.2–10.4 at 4 accounts.
+   9.2–9.8 at 4 accounts (arm-b shape).
