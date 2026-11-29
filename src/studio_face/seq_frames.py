@@ -12,7 +12,7 @@ to an exact frame index; anything else keeps the seek path. Turn on with ``STUDI
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Iterable
+from typing import Any, Dict, Iterable, Iterator, Sequence, Tuple
 
 FLAG_ENV = "STUDIO_SEQ_DECODE_V1"
 
@@ -46,3 +46,26 @@ def frames_at(cap: Any, indices: Iterable[int]) -> Dict[int, Any]:
                 out[i] = frame
         i += 1
     return out
+
+
+def iter_at(cap: Any, indices: Sequence[int]) -> Iterator[Tuple[int, Any]]:
+    """Lazily ``(index, frame)`` for each entry of non-decreasing ``indices``, reading forward from frame 0 of a freshly
+    opened ``cap``. A repeated index yields a fresh copy of a pristine frame (callers may modify what they get). Stops at
+    the first index it cannot decode; the caller decides what to do with the rest."""
+    pos = 0
+    for n, i in enumerate(indices):
+        if n and i == indices[n - 1]:
+            yield i, keep.copy()  # noqa: F821 - set on the previous step
+            continue
+        frame = None
+        while pos <= i:
+            if not cap.grab():
+                return
+            if pos == i:
+                ok, f = cap.retrieve()
+                frame = f if ok else None
+            pos += 1
+        if frame is None:
+            return
+        keep = frame.copy() if n + 1 < len(indices) and indices[n + 1] == i else None
+        yield i, frame

@@ -95,3 +95,91 @@ def test_exact_index():
     assert SF.exact_index(0.25, 24.0) == 6
     assert SF.exact_index(0.01, 24.0) is None
     assert SF.exact_index(-1.0, 24.0) is None
+
+
+class _FailAt:
+    """A capture whose forward grab fails at frame ``bad`` (a corrupt packet); seeks still work."""
+
+    def __init__(self, cap, bad):
+        self._cap, self._bad, self._pos = cap, bad, 0
+
+    def grab(self):
+        if self._pos == self._bad:
+            return False
+        self._pos += 1
+        return self._cap.grab()
+
+    def __getattr__(self, name):
+        return getattr(self._cap, name)
+
+
+def _run_corrupt(monkeypatch, fn, bad):
+    """OFF result on a clean capture; ON result where the first capture's forward grab fails at frame ``bad``."""
+    real = cv2.VideoCapture
+    opened = []
+
+    def opener(path):
+        cap = real(path)
+        opened.append(1)
+        return _FailAt(cap, bad) if len(opened) == 1 else cap
+
+    monkeypatch.delenv(SF.FLAG_ENV, raising=False)
+    off = fn()
+    monkeypatch.setenv(SF.FLAG_ENV, "1")
+    monkeypatch.setattr(cv2, "VideoCapture", opener)
+    on = fn()
+    monkeypatch.setattr(cv2, "VideoCapture", real)
+    assert len(opened) == 2   # forward pass hit the bad frame, the seek fallback reopened the clip
+    return off, on
+
+
+def test_mid_stream_grab_failure_falls_back_to_seek(monkeypatch, clip24):
+    off, on = _run_corrupt(monkeypatch, lambda: FI.real_frames(clip24), bad=26)
+    assert len(off) == 20
+    _same(off, on)
+    off, on = _run_corrupt(monkeypatch, lambda: list(TD.read_frames(clip24)), bad=26)
+    assert len(off) == 20
+    _same(off, on)
+
+
+def test_duplicate_times_give_pristine_frames(monkeypatch, clip24):
+    def run():
+        got = []
+        for t, f in TD.read_frames(clip24, times=[1.0, 1.0, 2.0]):
+            got.append((t, f.copy()))
+            f[0, 0] = (251, 252, 253)   # a caller writing into its frame must not change the next one
+        return got
+    off, on = _both(monkeypatch, run)
+    _same(off, on)
+
+
+def test_times_iterator_kept_on_fallback(monkeypatch, clip24):
+    off, on = _both(monkeypatch, lambda: list(TD.read_frames(clip24, times=iter([0.01, 2.0]))))
+    assert [t for t, _ in off] == [0.01, 2.0]
+    _same(off, on)
+
+
+def test_unsorted_times_identical(monkeypatch, clip24):
+    off, on = _both(monkeypatch, lambda: list(TD.read_frames(clip24, times=[4.5, 0.5, 9.0])))
+    _same(off, on)
+
+
+def test_lazy_first_sample(monkeypatch, clip24):
+    grabs = []
+    real = SF.iter_at
+
+    def counting(cap, idx):
+        class C:
+            def grab(self_):
+                grabs.append(1)
+                return cap.grab()
+
+            def __getattr__(self_, name):
+                return getattr(cap, name)
+        return real(C(), idx)
+    monkeypatch.setenv(SF.FLAG_ENV, "1")
+    monkeypatch.setattr(SF, "iter_at", counting)
+    gen = TD.read_frames(clip24)
+    t, _ = next(gen)
+    gen.close()
+    assert t == 0.0 and len(grabs) == 1

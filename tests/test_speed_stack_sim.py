@@ -46,7 +46,7 @@ def test_qc_overlap_never_hides_a_backlog():
     r = sim.project(slow, 4.2)
     n = 15.0 * 4.2
     cap = math.ceil(n / 24) * 283.0
-    assert r["qc"] == round((n * 200.0 - cap) / 60 / 4.2, 2)
+    assert r["qc"] == round((n * 200.0 - (cap - 283.0)) / 60 / 4.2, 2)   # QC starts when wave 1 lands
     off = sim.project(replace(slow, qc_overlap=False), 4.2)
     assert r["qc"] < off["qc"]
 
@@ -78,3 +78,16 @@ def test_cli_prints_table(capsys):
     assert sim.main(["--film-min", "4.2"]) == 0
     out = capsys.readouterr().out
     assert "s3 today" in out and "total" in out
+
+
+def test_qc_overlap_last_wave_is_its_real_size():
+    # 63 gens on 4 accounts: waves of 24, 24, 15; fast QC leaves only the last 15 evals visible.
+    r = sim.project(_base(qc_eval_s=5.0, qc_overlap=True, stills_per_film_min=0.0), 4.2)
+    assert r["waves"] == 3
+    assert r["qc"] == round(15 * 5.0 / 60 / 4.2, 2)
+
+
+def test_film_min_must_be_positive():
+    import pytest
+    with pytest.raises(ValueError):
+        sim.project(_base(), 0)

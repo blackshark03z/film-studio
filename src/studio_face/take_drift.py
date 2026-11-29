@@ -157,7 +157,9 @@ def read_frames(clip: Path, step_s: float = STEP_S, *, times: Optional[Sequence[
         dur = (cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0) / fps
         t = 0.0
         from . import seq_frames
-        if seq_frames.enabled():   # seq_decode_v1: same sample times as the seek loop below, one forward decode
+        if seq_frames.enabled() and step_s > 0:   # seq_decode_v1: same sample times as the seek loop below, one forward decode
+            if times is not None:
+                times = list(times)   # read once: the seek loop below may need them again
             plan, tt = [], 0.0
             sel = iter(times) if times is not None else None
             while tt < dur - 0.05:
@@ -168,15 +170,21 @@ def read_frames(clip: Path, step_s: float = STEP_S, *, times: Optional[Sequence[
                 plan.append(tt)
                 tt += step_s
             idx = [seq_frames.exact_index(x, fps) for x in plan]
-            if all(i is not None for i in idx):
-                got = seq_frames.frames_at(cap, idx)
-                seen = set()
-                for x, i in zip(plan, idx):
-                    if i not in got:
-                        return   # the seek loop stops at the first unreadable sample
-                    yield x, (got[i] if i not in seen else got[i].copy())
-                    seen.add(i)
-                return
+            if all(i is not None for i in idx) and all(a <= b for a, b in zip(idx, idx[1:])):
+                frames = seq_frames.iter_at(cap, idx)
+                done = 0
+                for n, (x, i) in enumerate(zip(plan, idx)):
+                    got = next(frames, None)
+                    if got is None:
+                        break
+                    yield x, got[1]
+                    done = n + 1
+                if done == len(plan):
+                    return
+                # a sample did not decode forward: the seek loop takes the rest (its own stop rule applies)
+                cap.release()
+                cap = cv2.VideoCapture(str(clip))
+                times, t = plan[done:], 0.0
         selected = iter(times) if times is not None else None
         while t < dur - 0.05:
             if selected is not None:
