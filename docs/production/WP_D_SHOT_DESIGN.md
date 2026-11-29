@@ -60,8 +60,9 @@ refresh → `lane_plan.spec(kind="video")` → sha256 of the sent `first_frame` 
 recorded `frame_sha256`; take S1 holds a hard cut at 6.625 s and the chain frame is taken at 6.55 s (inside the kept
 pre-cut window).
 
-Note for main without WP S: strict face (`face_gate.strict`) measures the first frame; a chain frame with a small /
-turned face may be refused by `KF_LEAD_FACE_WEAK`. WP S `kf_face_check.is_chain_frame()` makes chain frames advisory.
+Strict face (`face_gate.strict`) measures the first frame; a chain frame with a small / turned face would be refused
+by `KF_LEAD_FACE_WEAK` without WP S. WP S (now on main) `kf_face_check.is_chain_frame()` makes chain frames advisory;
+`test_wp_s_chain_frame_face.py` passes on the trial merge below.
 
 Tests:
 ```
@@ -333,6 +334,14 @@ python -m pytest <the 8 compiler suites + the 11 D2 suites listed above> -q
 653 passed in 153.64s
 flagoff_eq.py src vs main src → EQUAL
 ```
+Against current main `c1df6c2b` (WP S merged; this branch NOT rebased): `git merge-tree --write-tree main HEAD` →
+no conflict (main changed none of take_chaining / screenplay_compiler / shot_design / design_check). On that trial
+merge tree (scratch export only): WP S chain suites + D1/D2 suites `178 passed in 22.70s`
+(`test_wp_s_chain_refresh`, `test_wp_s_chain_frame_face`, `test_chain_first_frame`, `test_take_chaining`,
+`test_shot_design`, `test_kf_face_check`, `test_s1_chaining`); `flagoff_eq.py` current main = trial merge = branch.
+
+Owner / coordinator decisions open: (1) round 2 #7a waived as not applicable (see Review); (2) the 3 round-2 fixes
+have no Codex review (cap reached) — review them in the merge review or accept on the tests.
 
 Next step: merge decision is the coordinator's (WP S is on main at `c576f837`; this branch is not rebased). Step 4 of
 the ship plan measures the redo factor with `shot_design_v1` + `chain_first_frame_v1` ON (merge sub-flag stays OFF);
