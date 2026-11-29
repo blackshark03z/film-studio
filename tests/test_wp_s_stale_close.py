@@ -1,0 +1,473 @@
+"""WP S item 0: ``lane intake --reconcile-stale --operator X`` is the audited close for a lease that went stale: a sent batch
+whose result never came, held for days (3 real cases: ap5 / ap6 / s2can3 of farmer25_s2). It reuses the D29c close
+(children FAILED_TERMINAL / NO_RESULT_ABANDONED, broker RECONCILE_STALE, lease RELEASED) with its own, stricter gates:
+the lease is older than 48 h, Muse's read-only ``recover-result --stale-check`` searched THIS job's own batch id and left
+``stale_check.json`` (a scan that provably covered the send time, or an opened Error task naming the batch), nothing is on
+disk, nobody holds the batch lock, and an audit record is written before anything is released.
+Fixtures only (tmp dirs and databases)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from datetime import datetime, timezone
+
+import pytest
+
+from film_pipeline.agentic import broker as B
+from film_pipeline.agentic import lane_intake as LI
+from test_late_result_intake import _gave_up_world
+from test_request_held_reconcile import _lease_state
+from test_s2_lite_intake import intake, states, take_files, attempt_of
+
+ACTION = "RECONCILE_STALE"
+HOUR = 3600.0
+FLAGS = {"ambiguous": False, "unread": False, "unopened_named": False, "named_unresolved": False, "unfinished": False}
+
+
+def _iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+
+def _lease(w):
+    with sqlite3.connect(w.broker.db_path) as conn:
+        return conn.execute("SELECT leased_at, state, account_id FROM leases WHERE lease_key = ?", (w.lease_key,)).fetchone()
+
+
+def _audit(w, action=ACTION):
+    with sqlite3.connect(w.broker.db_path) as conn:   # explicit columns: never the lease token
+        return conn.execute("SELECT child_key, action, reason FROM child_audit WHERE lease_key = ? AND action = ? "
+                            "ORDER BY id", (w.lease_key, action)).fetchall()
+
+
+def _scan(sent, **over):
+    scan = {"items": 26, "list_end": True, "rounds": 7, "collapsed_remaining": 0, "unparsed": 0,
+            "oldest_epoch": sent - 5 * 86400, "oldest_group": "Nov 20", "newest_epoch": sent + 7 * 86400,
+            "named_items": 0}
+    scan.update(over)
+    return scan
+
+
+def _error_item(batch_id, **over):
+    item = {"names_batch": True, "badge": "Error", "status": f"Failed to find {batch_id} result files",
+            "group": "Nov 26", "lines": ["Render 2 video shots", "Nov 26 03:15 PM"], "opened": True,
+            "ambiguous": False, "failure": "", "other_batches": ["aaaaaaaaaaaa"], "time_delta_s": 12.0}
+    item.update(over)
+    return item
+
+
+def _stale_world(tmp_path, n=2, *, lane=True, path="A", age_h=60.0):
+    """A sent batch that never returned: broker lease ``age_h`` old at ``now``, prompt_send a minute after the lease, the
+    Muse ``stale_check.json`` written an hour before ``now``. ``lane=False`` is the ap6 shape: the producer died before it
+    wrote ``lane_result.json`` (children LANE_RESULT_MISSING; only the dispatch receipt proves the send).
+    Returns ``(world, now)``."""
+    if lane:
+        w = _gave_up_world(tmp_path, n=n)
+        w.write_lane_result([w.lane_child(i, "AMBIGUOUS") for i in range(n)], status="FAILED",
+                            reason="SUBMITTED_NO_RESULT", simulate=False, account_id=w.request["account_id"])
+    else:
+        from s2_lite_support import make_world
+        w = make_world(tmp_path, n=n)
+        assert w.check(*range(n))["go"]
+        w.write_ledger([w.attempt(i, "PENDING_SEND") for i in range(n)])
+        first = intake(w, lane_exit_code=1)
+        assert first["state"] == "AMBIGUOUS", first
+        assert {r for _s, r in states(w).values()} == {"LANE_RESULT_MISSING"}, states(w)
+    leased_at = _lease(w)[0]
+    sent = leased_at + 60.0
+    now = leased_at + age_h * HOUR
+    batch_id = w.request["batch_id"]
+    row = {"schema": 1, "stage": "producer.prompt_send", "status": "OK", "start": _iso(sent - 30), "end": _iso(sent),
+           "wall_s": 30.0}
+    (w.job_dir / "timings.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    (w.batch_dir() / "dispatch_receipt.json").write_text(json.dumps({
+        "schema": "muse_dispatch_receipt/v1", "account_id": w.request["account_id"], "chat_url": "",
+        "submitted_epoch": sent, "expected_result_zip": f"{batch_id}_result.zip"}), encoding="utf-8")
+    (w.batch_dir() / "render_fingerprints.json").write_text(json.dumps({"simulate": False}), encoding="utf-8")
+    _write_rec(w, now, path=path)
+    return w, now
+
+
+def _write_rec(w, now, *, path="A", **over):
+    batch_id = w.request["batch_id"]
+    sent = _lease(w)[0] + 60.0
+    checked = now - HOUR
+    rec = {"schema": 1, "status": "STALE_CHECKED", "batch_id": batch_id, "account_id": w.request["account_id"],
+           "result_zip": f"{batch_id}_result.zip", "batch_ids_searched": [batch_id], "checked_epoch": checked,
+           "checked_at": _iso(checked), "send_epochs": [sent], "lane_result_present": (w.job_dir / "lane_result.json").exists(),
+           "chat_url_checked": False}
+    if path == "A":   # ap5: 26 Activity tasks listed back past the send, none of them this batch's
+        rec.update(inconclusive=dict(FLAGS), scanned=0, candidates=0, activity_items=26, scan=_scan(sent), matched=[],
+                   muse_failure=None)
+    else:             # s2can3: one opened task names the batch and ended in Error
+        rec.update(inconclusive={**FLAGS, "named_unresolved": True}, scanned=1, candidates=1, activity_items=3,
+                   scan=_scan(sent, items=3, list_end=False, named_items=1), matched=[_error_item(batch_id)],
+                   muse_failure=None)
+    rec.update(over)
+    (w.job_dir / "stale_check.json").write_text(json.dumps(rec), encoding="utf-8")
+    return rec
+
+
+def _frozen(w):
+    return (states(w), take_files(w), json.dumps(w.read_ledger(), sort_keys=True),
+            [w.child_row(i) for i in range(len(w.slots))], len(_audit(w)), w.store.find_job(w.job["job_key"])["state"],
+            _lease_state(w), (w.job_dir / "stale_close_audit.json").exists())
+
+
+def _stale(w, now, **kw):
+    kw.setdefault("operator", "coordinator")
+    return intake(w, reconcile_stale=True, stale_operator=kw.pop("operator"), now=now, **kw)
+
+
+def _refused(w, now, needle="", **kw):
+    before = _frozen(w)
+    out = _stale(w, now, **kw)
+    assert not out["ok"] and out["changed"] is False, out
+    assert needle.lower() in json.dumps(out).lower(), (needle, out)
+    assert _frozen(w) == before
+    assert all(w.child_row(i)["final"] == 0 for i in range(len(w.slots)))
+    return out
+
+
+def test_the_broker_knows_the_stale_audit_action():
+    assert "RECONCILE_STALE" in B.RECONCILE_ACTIONS
+
+
+# ---- the closes -------------------------------------------------------------------------------------------------------
+def test_ap5_a_scan_that_reached_back_past_the_send_closes_the_job_audits_it_and_releases_the_lease(tmp_path):
+    w, now = _stale_world(tmp_path, path="A")
+    out = _stale(w, now)
+    assert out["ok"], out
+    assert states(w) == {"shot_01": ("FAILED_TERMINAL", "NO_RESULT_ABANDONED"),
+                         "shot_02": ("FAILED_TERMINAL", "NO_RESULT_ABANDONED")}
+    assert take_files(w) == []
+    for i in (0, 1):
+        a = attempt_of(w, i)
+        assert a["status"] == "RESOLVED" and a["reason"] == "NO_RESULT_ABANDONED"
+        row = w.child_row(i)
+        assert row["final"] == 1 and row["outcome"] == "SETTLED" and row["spent"] > 0
+    assert w.store.find_job(w.job["job_key"])["state"] == "FAILED"
+    assert _lease_state(w) == "RELEASED"
+    rows = _audit(w)
+    assert [r[0] for r in rows] == [w.slot(0)["child_key"], w.slot(1)["child_key"]]
+    rec_sha = hashlib.sha256((w.job_dir / "stale_check.json").read_bytes()).hexdigest()
+    for i, (_ck, action, reason) in enumerate(rows):
+        assert action == ACTION and "operator=coordinator" in reason and f"record_sha256={rec_sha}" in reason
+        assert f"request_id={w.slot(i)['request_id']}" in reason and "path=coverage" in reason
+    assert _audit(w, "RECONCILE_NO_RESULT") == []
+    audit = json.loads((w.job_dir / "stale_close_audit.json").read_text(encoding="utf-8"))
+    assert audit["operator"] == "coordinator" and audit["job"] == w.job["job_dir"]
+    assert audit["batch_ids_searched"] == [w.request["batch_id"]] and audit["record_sha256"] == rec_sha
+    assert audit["evidence_path"] == "coverage" and audit["lease"]["account_id"] == "acc_1"
+    assert audit["lease"]["age_s"] >= 48 * HOUR and audit["lease"]["state"] == "ACTIVE"
+    assert "lease_token" not in json.dumps(audit)
+
+
+def test_ap6_a_job_with_no_lane_result_and_an_active_lease_closes_on_the_receipt_and_the_scan(tmp_path):
+    w, now = _stale_world(tmp_path, lane=False, path="A")
+    assert not (w.job_dir / "lane_result.json").exists() and _lease(w)[1] == "ACTIVE"
+    out = _stale(w, now)
+    assert out["ok"], out
+    assert set(states(w).values()) == {("FAILED_TERMINAL", "NO_RESULT_ABANDONED")}
+    assert _lease_state(w) == "RELEASED" and len(_audit(w)) == 2
+    assert not (w.job_dir / "lane_result.json").exists()   # the close never invents a lane result
+
+
+def test_s2can3_an_opened_error_task_that_names_the_batch_closes_the_job(tmp_path):
+    w, now = _stale_world(tmp_path, path="N")
+    out = _stale(w, now)
+    assert out["ok"], out
+    assert set(states(w).values()) == {("FAILED_TERMINAL", "NO_RESULT_ABANDONED")}
+    assert _lease_state(w) == "RELEASED"
+    assert all("path=error_task" in r[2] for r in _audit(w))
+
+
+def test_a_quarantined_lease_is_still_held_so_the_close_releases_it_and_records_that_state(tmp_path):
+    """ap5 and s2can3 shape: the broker already moved the lease to QUARANTINED_PENDING_RECONCILE (tmp DB fixture)."""
+    w, now = _stale_world(tmp_path, path="N")
+    with sqlite3.connect(w.broker.db_path) as conn:
+        conn.execute("UPDATE leases SET state = ? WHERE lease_key = ?", (B.UNCERTAIN, w.lease_key))
+    out = _stale(w, now)
+    assert out["ok"], out
+    assert _lease_state(w) == "RELEASED" and len(_audit(w)) == 2
+    audit = json.loads((w.job_dir / "stale_close_audit.json").read_text(encoding="utf-8"))
+    assert audit["lease"]["state"] == B.UNCERTAIN
+
+
+def test_dry_run_without_the_stale_flag_is_refused_not_run_as_a_real_intake(tmp_path):
+    w, now = _stale_world(tmp_path)
+    before = _frozen(w)
+    out = intake(w, dry_run=True)
+    assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE" and "--dry-run" in out["reason"], out
+    assert _frozen(w) == before
+
+
+def test_dry_run_reports_the_close_and_changes_nothing(tmp_path):
+    w, now = _stale_world(tmp_path)
+    before = _frozen(w)
+    out = _stale(w, now, dry_run=True)
+    assert out["ok"] and out["code"] == "DRY_RUN" and out["would_close"] is True, out
+    assert _frozen(w) == before and not (w.job_dir / "stale_close_audit.json").exists()
+    assert _stale(w, now)["ok"]   # and the real run is still possible
+
+
+# ---- the refusals ---------------------------------------------------------------------------------------------------------
+def test_a_lease_younger_than_48_hours_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path, age_h=40.0)
+    _refused(w, now, "48")
+
+
+def test_without_an_operator_it_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path)
+    _refused(w, now, "operator", operator="")
+
+
+@pytest.mark.parametrize("over,needle", [
+    ({"list_end": False}, "list_end"),
+    ({"collapsed_remaining": 2}, "collapsed"),
+    ({"unparsed": 1}, "unparsed"),
+    ({"items": 0}, "items"),
+    ({"named_items": 1}, "named"),
+    ({"oldest_epoch": None}, "oldest"),
+    ({"oldest_epoch": "recent"}, "oldest"),
+])
+def test_a_scan_that_did_not_provably_cover_the_send_is_refused(tmp_path, over, needle):
+    w, now = _stale_world(tmp_path, path="A")
+    sent = _lease(w)[0] + 60.0
+    _write_rec(w, now, scan=_scan(sent, **over))
+    _refused(w, now, needle)
+
+
+def test_a_scan_that_starts_after_the_send_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path, path="A")
+    sent = _lease(w)[0] + 60.0
+    _write_rec(w, now, scan=_scan(sent, oldest_epoch=sent + 600.0))
+    _refused(w, now, "oldest")
+    _write_rec(w, now, scan=_scan(sent, oldest_epoch=sent - 1800.0))   # reaches back only 30 min: under the 1 h margin
+    _refused(w, now, "oldest")
+
+
+def test_a_record_with_no_scan_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path, path="A")
+    _write_rec(w, now, scan=None)
+    _refused(w, now, "scan")
+
+
+@pytest.mark.parametrize("flag", ["ambiguous", "unread", "unopened_named", "unfinished", "named_unresolved"])
+def test_any_inconclusive_flag_blocks_the_coverage_proof(tmp_path, flag):
+    w, now = _stale_world(tmp_path, path="A")
+    _write_rec(w, now, inconclusive={**FLAGS, flag: True})
+    _refused(w, now, flag)
+
+
+@pytest.mark.parametrize("over", [
+    {"badge": "Complete"}, {"badge": "Running"}, {"opened": False}, {"ambiguous": True},
+    {"status": "Failed to find aaaaaaaaaaaa result files"},       # another batch's id: not evidence about this job
+    {"status": "Rendering your shots"},
+])
+def test_an_error_task_that_does_not_prove_this_batch_failed_is_refused(tmp_path, over):
+    w, now = _stale_world(tmp_path, path="N")
+    rec = json.loads((w.job_dir / "stale_check.json").read_text(encoding="utf-8"))
+    _write_rec(w, now, path="N", matched=[_error_item(w.request["batch_id"], **over)])
+    _refused(w, now)
+    assert rec["batch_id"] == w.request["batch_id"]
+
+
+def test_a_second_task_naming_the_batch_that_is_not_an_error_keeps_the_job_held(tmp_path):
+    w, now = _stale_world(tmp_path, path="N")
+    twin = _error_item(w.request["batch_id"], badge="Complete", status="All done")
+    _write_rec(w, now, path="N", matched=[_error_item(w.request["batch_id"]), twin])
+    _refused(w, now, "error")
+
+
+def test_other_batches_on_the_page_are_not_evidence_for_this_job(tmp_path):
+    """Only an item that names THIS batch counts: an Error item that names someone else's batch proves nothing here."""
+    w, now = _stale_world(tmp_path, path="N")
+    _write_rec(w, now, path="N", matched=[_error_item("bbbbbbbbbbbb", names_batch=False)],
+               inconclusive={**FLAGS, "named_unresolved": True})
+    _refused(w, now)
+
+
+@pytest.mark.parametrize("over,needle", [
+    ({"batch_id": "ffffffffffff"}, "batch"),
+    ({"account_id": "acc_2"}, "account"),
+    ({"result_zip": "other_result.zip"}, "batch"),
+    ({"batch_ids_searched": ["ffffffffffff"]}, "searched"),
+    ({"batch_ids_searched": []}, "searched"),
+    ({"status": "FOUND_RESULT"}, "STALE_CHECKED"),
+    ({"schema": 2}, "schema"),
+    ({"lane_result_present": False}, "lane"),
+])
+def test_a_record_for_another_batch_account_or_state_is_refused(tmp_path, over, needle):
+    w, now = _stale_world(tmp_path)
+    _write_rec(w, now, **over)
+    _refused(w, now, needle)
+
+
+def test_the_record_must_name_exactly_this_jobs_batch_id_never_an_extra_one(tmp_path):
+    w, now = _stale_world(tmp_path)
+    _write_rec(w, now, batch_ids_searched=[w.request["batch_id"], "aaaaaaaaaaaa"])
+    _refused(w, now, "searched")
+
+
+def test_a_missing_or_unreadable_record_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path)
+    (w.job_dir / "stale_check.json").write_text("{not json", encoding="utf-8")
+    _refused(w, now, "stale_check.json")
+    (w.job_dir / "stale_check.json").unlink()
+    _refused(w, now, "stale_check.json")
+
+
+def test_a_record_from_the_future_or_an_old_one_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path)
+    _write_rec(w, now, checked_epoch=now + 3 * HOUR)
+    _refused(w, now, "checked_epoch")
+    _write_rec(w, now, checked_epoch=now - 30 * HOUR)
+    _refused(w, now, "old")
+
+
+def test_a_check_that_ran_too_soon_after_the_send_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path)
+    sent = _lease(w)[0] + 60.0
+    _write_rec(w, now, checked_epoch=sent + 600.0)
+    _refused(w, now, "after the send")
+
+
+def test_a_result_zip_in_the_batch_dir_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path)
+    (w.batch_dir() / f"{w.request['batch_id']}_result.zip").write_bytes(b"zip")
+    _refused(w, now, "result zip")
+
+
+def test_a_clip_on_disk_keeps_the_job_held(tmp_path):
+    w, now = _stale_world(tmp_path)
+    w.write_clip(0)
+    w.write_receipt(0)
+    _refused(w, now)
+
+
+def test_a_batch_lock_held_by_a_live_process_is_refused(tmp_path):
+    from muse_studio.core.lane_producer import BatchLock
+    w, now = _stale_world(tmp_path)
+    with BatchLock(w.job_dir.parent.parent, w.request["batch_id"]):
+        assert (w.job_dir.parent / f".{w.request['batch_id']}.lock").exists()
+        _refused(w, now, "lock")
+    assert _stale(w, now)["ok"]
+
+
+def test_a_lane_result_with_a_late_result_or_a_result_custody_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path)
+    lane = json.loads((w.job_dir / "lane_result.json").read_text(encoding="utf-8"))
+    lane["late_result"] = {"result_zip": "x_result.zip"}
+    (w.job_dir / "lane_result.json").write_text(json.dumps(lane), encoding="utf-8")
+    _refused(w, now, "late")
+
+
+def test_a_job_with_no_proof_of_when_it_was_sent_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path, lane=False)
+    (w.job_dir / "timings.jsonl").unlink()
+    (w.batch_dir() / "dispatch_receipt.json").unlink()
+    _refused(w, now)
+
+
+def test_a_missing_lane_result_with_a_simulated_batch_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path, lane=False)
+    (w.batch_dir() / "render_fingerprints.json").write_text(json.dumps({"simulate": True}), encoding="utf-8")
+    _refused(w, now, "simulat")
+
+
+def test_a_missing_lane_result_needs_the_dispatch_receipt_to_name_the_leased_account(tmp_path):
+    w, now = _stale_world(tmp_path, lane=False)
+    receipt = json.loads((w.batch_dir() / "dispatch_receipt.json").read_text(encoding="utf-8"))
+    receipt["account_id"] = "acc_2"
+    (w.batch_dir() / "dispatch_receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    _refused(w, now, "account")
+
+
+def test_a_corrupt_lane_result_is_refused_not_treated_as_missing(tmp_path):
+    w, now = _stale_world(tmp_path, lane=False)
+    (w.job_dir / "lane_result.json").write_text("{broken", encoding="utf-8")
+    _refused(w, now, "lane")
+
+
+def test_a_released_lease_is_refused(tmp_path):
+    w, now = _stale_world(tmp_path)
+    assert _stale(w, now)["ok"]
+    out = _stale(w, now)   # the job is FAILED now: nothing to close
+    assert not out["ok"]
+
+
+def test_the_stale_flag_is_exclusive_with_the_other_reconciles(tmp_path):
+    w, now = _stale_world(tmp_path)
+    before = _frozen(w)
+    for flag in ("reconcile_late_result", "reconcile_no_result", "reconcile_prepared", "reconcile_request_held"):
+        out = intake(w, reconcile_stale=True, stale_operator="coordinator", now=now, **{flag: True})
+        assert not out["ok"] and out["code"] == "RECONCILE_NOT_APPLICABLE", (flag, out)
+    assert _frozen(w) == before
+
+
+def test_a_result_that_turns_up_between_the_gate_and_the_commit_refuses_the_close(tmp_path, monkeypatch):
+    """Phase A reads without a lock and Muse recover-result takes none: the proof is re-run under the film locks."""
+    w, now = _stale_world(tmp_path)
+    real = LI._stale_problem
+    calls = []
+
+    def flaky(*a, **k):
+        calls.append(1)
+        if len(calls) > 1:
+            return "a result zip appeared in the batch dir", {}
+        return real(*a, **k)
+
+    monkeypatch.setattr(LI, "_stale_problem", flaky)
+    before = _frozen(w)
+    out = _stale(w, now)
+    assert not out["ok"] and out["code"] == "RECONCILE_REFUSED" and len(calls) == 2, out
+    assert _frozen(w) == before
+
+
+def test_the_audit_record_is_written_before_the_lease_is_released(tmp_path, monkeypatch):
+    w, now = _stale_world(tmp_path)
+    seen = {}
+    real = LI._post_commit
+
+    def spy(*a, **k):
+        seen["audit"] = (w.job_dir / "stale_close_audit.json").exists()
+        seen["lease"] = _lease_state(w)
+        return real(*a, **k)
+
+    monkeypatch.setattr(LI, "_post_commit", spy)
+    assert _stale(w, now)["ok"]
+    assert seen == {"audit": True, "lease": "ACTIVE"}
+
+
+def test_a_failed_audit_write_refuses_before_anything_moves(tmp_path, monkeypatch):
+    w, now = _stale_world(tmp_path)
+    monkeypatch.setattr(LI, "_write_stale_audit", lambda *a, **k: "disk full")
+    before = _frozen(w)
+    out = _stale(w, now)
+    assert not out["ok"] and "audit" in json.dumps(out).lower(), out
+    assert _frozen(w)[:-1] == before[:-1]
+
+
+def test_the_existing_no_result_close_does_not_accept_a_stale_record(tmp_path):
+    """--reconcile-no-result keeps its own gates: stale_check.json is not a no_result_check.json."""
+    w, now = _stale_world(tmp_path)
+    out = intake(w, reconcile_no_result=True, now=now)
+    assert not out["ok"] and "no_result_check.json" in json.dumps(out), out
+    assert _lease_state(w) == "ACTIVE"
+
+
+def test_the_cli_passes_the_stale_flags_through(tmp_path, capsys, monkeypatch):
+    from film_pipeline import cli
+    seen = {}
+
+    def fake(ref, **kw):
+        seen.update(kw, ref=ref)
+        return {"ok": True, "code": "DRY_RUN"}
+
+    monkeypatch.setattr(LI, "intake_job", fake)
+    code = cli.main(["lane", "intake", "--job", "abc", "--jobs-db", str(tmp_path / "jobs.sqlite3"),
+                     "--reconcile-stale", "--operator", "coordinator", "--dry-run"])
+    capsys.readouterr()
+    assert code == 0 and seen["ref"] == "abc"
+    assert seen["reconcile_stale"] is True and seen["stale_operator"] == "coordinator" and seen["dry_run"] is True

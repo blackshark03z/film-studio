@@ -360,6 +360,8 @@ def _lane(args: argparse.Namespace) -> int:
                                 reconcile_late_result=args.reconcile_late_result,
                                 reconcile_request_held=args.reconcile_request_held,
                                 reconcile_no_result=args.reconcile_no_result,
+                                reconcile_stale=args.reconcile_stale, stale_operator=args.operator,
+                                dry_run=args.dry_run,
                                 qc_scope=args.qc_scope, defer_muse_steps=args.defer_muse_steps)
         else:
             job = store.find_job(args.job)
@@ -938,6 +940,16 @@ def main(argv: list[str] | None = None) -> int:
                          "the normal per-child spend as RECONCILE_NO_RESULT and the lease is RELEASED; a result that "
                          "arrives afterwards is never auto-registered (it needs a new job); exclusive with the other "
                          "reconcile flags")
+    ln.add_argument("--reconcile-stale", action="store_true",
+                    help="intake: operator's audited close for a job whose broker lease has been held >= 48 h (needs "
+                         "--operator): only when EVERY child is held LANE_CUSTODY_AMBIGUOUS or LANE_RESULT_MISSING, "
+                         "nothing was delivered, no producer holds the batch lock and Muse's recover-result "
+                         "--stale-check record (stale_check.json, <= 24 h old) shows no result for this job's own batch "
+                         "id; writes stale_close_audit.json first, settles the spend as RECONCILE_STALE and releases "
+                         "the lease; exclusive with the other reconcile flags")
+    ln.add_argument("--operator", default="", help="intake --reconcile-stale: who closes (id, never an e-mail address)")
+    ln.add_argument("--dry-run", action="store_true",
+                    help="intake --reconcile-stale: run the gates and decisions, change nothing")
     ht =actions.add_parser("halt", help="machine-wide production halt (any Flow account warning stops ALL sending): "
                                           "status | set --reason | clear --by human:ID|agent:ID --reason [--include-pending]")
     ht.add_argument("verb", choices=["status", "set", "clear"])

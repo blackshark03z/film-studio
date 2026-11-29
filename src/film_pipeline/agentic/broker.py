@@ -61,7 +61,7 @@ UNCERTAIN = "QUARANTINED_PENDING_RECONCILE"
 _HELD = ("ACTIVE", UNCERTAIN)
 RECONCILE_ACTIONS = ("RECONCILE_RESULT", "RECONCILE_LATE_RESULT", "RECONCILE_LATE_FAILED",
                      "RECONCILE_REQUEST_HELD", "RECONCILE_REQUEST_HELD_FAILED", "RECONCILE_INELIGIBLE_SPENT",
-                     "RECONCILE_NO_RESULT")
+                     "RECONCILE_NO_RESULT", "RECONCILE_STALE")
 UNITS = ("credits", "VND", "USD", "muse_requests")
 JOB_KINDS = ("video", "stills")
 DEFAULT_SLOTS = {"flow": {"video": 1, "stills": 1}, "muse": {"video": 6, "stills": 4}}

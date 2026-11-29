@@ -469,6 +469,31 @@ dirs, one per destination volume.
    - for HALT_PUBLICATION_PENDING, intake also resumes the Muse halt publication under the halt-file lock (§11). The machine-wide
      pending-stop marker keeps every lane stopped meanwhile.
 
+### Stale close (`lane intake --reconcile-stale --operator ID [--dry-run]`)
+
+The audited close for a sent batch that never returned and whose broker lease is still held days later. It abandons
+the send: every child becomes `FAILED_TERMINAL / NO_RESULT_ABANDONED` (spent), the broker audits each child as
+`RECONCILE_STALE` and releases the lease. A result that arrives later is never auto-registered. Nothing is re-sent.
+
+1. Muse side, read-only: `pool_runner recover-result <job_dir> --stale-check` writes `<job_dir>/stale_check.json`.
+   It downloads and recovers nothing.
+2. AFP side refuses unless ALL hold:
+   - the job is AMBIGUOUS and every child is held `LANE_CUSTODY_AMBIGUOUS` or `LANE_RESULT_MISSING` with no take;
+   - the lease is `ACTIVE` or `QUARANTINED_PENDING_RECONCILE`, at least 48 h old, and no process holds the batch lock;
+   - the run is real; there is no result zip, recovered clip, receipt, late result or RESULT custody. With no
+     `lane_result.json`, the dispatch receipt (leased account) and `render_fingerprints.json` must show the real send.
+     A `lane_result.json` that exists but cannot be used is not "missing";
+   - the record searched exactly this job's batch id on the leased account, is at most 24 h old and was taken at
+     least 2 h after the last send;
+   - no scan flag is set, and **either** every Activity task naming this batch was opened and is an unambiguous Error
+     that names it, **or** no task names it and a clean scan (end of list reached, nothing collapsed or unparsed)
+     read back to at least 1 h before the first send. Tasks of other batches are never evidence.
+3. `<job_dir>/stale_close_audit.json` (operator, job, batch ids searched, record sha256, evidence path, lease) is
+   written before anything moves; if it cannot be written, the close is refused. It records the intent to close. The
+   broker `child_audit` rows are the record of what was settled.
+4. The gate runs again under the film locks. `--dry-run` runs the unlocked gates and decisions and changes nothing in
+   the job, the ledger, the takes or the broker.
+
 ## 8. Output files (EXISTS unless marked)
 
 **`lane_result.json`** (**NEW**; stdout only today) — job dir
