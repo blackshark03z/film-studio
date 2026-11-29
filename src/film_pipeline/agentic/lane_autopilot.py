@@ -290,7 +290,10 @@ class _TakeChainingBridge:
         if rc != 0:
             if isinstance(doc, dict) and doc.get("error"):
                 return doc
-            return {"error": f"EXIT_{rc}: {(out or '').strip()[:160]}"}
+            # WP S (iv): a process that could not start (Windows 0xC0000142 loader init failure, CreateProcess OSError) says
+            # nothing about the manifest: the caller backs off and tries again instead of stopping the run
+            transient = LR.is_spawn_failure(rc) or rc == 127
+            return {"error": f"EXIT_{rc}: {(out or '').strip()[:160]}", **({"transient": True} if transient else {})}
         if not isinstance(doc, dict) or (
             not doc.get("error")
             and not (
@@ -1493,6 +1496,25 @@ class Ctx:
         pit = self.video.get(str(p)) if p else None
         return str(p) if pit is not None and pit["status"] not in ("PASS", "FLAGGED", "CAPPED") else ""
 
+    def _park_chains(self, videos: List[str], chained: List[str], error: str) -> List[str]:
+        """WP S (iv): the refresh kept failing to START (transient process failure). Only the chained shots wait: this round
+        goes on without them and the next pick tries them again; after CHAIN_REFRESH_PARK_ROUNDS failed rounds a chained
+        shot is FLAGGED (its dependants are released unchained, as for any flagged predecessor). Never sent without its
+        ref, never a whole-run stop."""
+        flagged: List[str] = []
+        for x in chained:
+            it = self.video[x]
+            it["chain_refresh_fails"] = int(it.get("chain_refresh_fails") or 0) + 1
+            if it["chain_refresh_fails"] >= CHAIN_REFRESH_PARK_ROUNDS:
+                self.set_status("video", x, "FLAGGED", f"CHAIN_REFRESH_FAILED: {error}"[:200])
+                flagged.append(x)
+        self.attention("CHAIN_REFRESH_PARKED", chained,
+                       f"take_chaining.refresh could not start ({error[:120]}); these chained shots wait, "
+                       f"the rest of the run continues" + (f"; flagged after {CHAIN_REFRESH_PARK_ROUNDS} rounds: "
+                                                           f"{','.join(flagged)}" if flagged else ""))
+        self.save()
+        return [x for x in videos if x not in chained]
+
     def _chain_refresh(self, videos: List[str]) -> List[str]:
         """Apply the chain refs before the video waves are built. A chained shot whose predecessor PASSed in this run but
         got no ref (no accepted take seen, frame extraction failed) is flagged, never sent without its ref."""
@@ -1501,19 +1523,32 @@ class Ctx:
         if not chained:
             return videos
         res: Dict[str, Any] = {}
-        for _ in range(2):   # MANIFEST_CHANGED = another writer between read and lock: one more try
+        tries = 0
+        while True:
+            tries += 1
             try:
                 res = take_chaining.refresh(self.muse, cmd=self.muse_cmd, py=self.py) or {}
             except Exception as exc:   # noqa: BLE001
                 res = {"error": f"{type(exc).__name__}: {exc}"[:200]}
             if not res.get("error"):
                 break
+            # MANIFEST_CHANGED = another writer between read and lock: one more try. A refresh that could not even start
+            # (WP S iv, 0xC0000142) is retried with a backoff, a few times, before this round gives up on it.
+            transient = bool(res.get("transient"))
+            if tries >= (1 + len(CHAIN_REFRESH_BACKOFF_S) if transient else 2):
+                break
+            if transient:
+                self.sleep(CHAIN_REFRESH_BACKOFF_S[tries - 1])
         self._manifest = None
         self._jsonl("chain.jsonl", {"at": self.iso(), "round": self.st["round"], "videos": list(videos),
-                                    "chained": chained, "refresh": res})
+                                    "chained": chained, "refresh": res, "tries": tries})
+        if res.get("error") and res.get("transient"):
+            return self._park_chains(videos, chained, str(res["error"]))
         if res.get("error"):
             self.stop("STOP_CHAIN_REFRESH", f"take_chaining.refresh: {res['error']}", chained)
             return []
+        for x in chained:
+            self.video[x].pop("chain_refresh_fails", None)
         waiting = set(res.get("waiting") or [])
         doc = _read_json(self.muse / "shots_manifest.json", {})   # the manifest as refresh left it
         blocks = {str(s.get("shot_id")): s.get("chain") for s in ((doc.get("shots") if isinstance(doc, dict) else doc) or [])
@@ -3001,6 +3036,8 @@ def _spec_why(row: Mapping[str, Any]) -> str:
 
 LANE_REFUSED = "ACCOUNT_NOT_ACTIVE"   # the runner's ``lane_refused`` wave marker (lane_runner._attempt)
 REFUSED_UNSENT_MAX = 2   # WP S (i): refused-before-send refunds per shot before the normal attempt cap applies
+CHAIN_REFRESH_BACKOFF_S = (5.0, 15.0, 45.0)   # WP S (iv): waits between tries of a refresh that could not start
+CHAIN_REFRESH_PARK_ROUNDS = 2   # failed rounds before a parked chained shot is FLAGGED
 
 
 def _refund(it: Dict[str, Any]) -> None:
