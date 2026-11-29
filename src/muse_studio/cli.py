@@ -1375,6 +1375,48 @@ def cmd_qc_audit(args) -> int:
         return code
 
 
+QC_KEY_CONTENT_ENV = "STUDIO_QC_KEY_CONTENT_V1"   # speed lane, default OFF: see _qc_key_shot
+_QC_FILE_SHA: Dict[Tuple[str, int, int], str] = {}
+
+
+def _qc_file_sha(p: Path) -> Optional[str]:
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    k = (str(p), st.st_size, st.st_mtime_ns)
+    if k not in _QC_FILE_SHA:
+        h = hashlib.sha256()
+        try:
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+        except OSError:
+            return None
+        _QC_FILE_SHA[k] = h.hexdigest()
+    return _QC_FILE_SHA[k]
+
+
+def _qc_key_shot(shot: Any) -> Any:
+    """qc_key_content_v1 (``STUDIO_QC_KEY_CONTENT_V1=1``): the shot record as the QC key sees it, with every absolute
+    path to an existing file replaced by ``{"file": basename, "sha256": content}``. The engine only reads those files
+    and prints their basename (KEYFRAME_DEFECT), never the directory, so a manifest rewrite that moves a first frame /
+    ref to a byte-identical file keeps the cached verdict instead of re-evaluating (s3: 265 re-evals, 15.0 wall min per
+    film min). Missing files and relative paths stay as strings, so their key behaviour is unchanged. Flag OFF: the
+    record is returned as is."""
+    if isinstance(shot, dict):
+        return {k: _qc_key_shot(v) for k, v in shot.items()}
+    if isinstance(shot, (list, tuple)):
+        return [_qc_key_shot(v) for v in shot]
+    if isinstance(shot, str) and len(shot) < 1024 and ("/" in shot or "\\" in shot):
+        p = Path(shot)
+        if p.is_absolute() and p.is_file():
+            digest = _qc_file_sha(p)
+            if digest:
+                return {"file": p.name, "sha256": digest}
+    return shot
+
+
 def _qc_cache_key(clip_sha: str, shot: Dict[str, Any], render_fp: str, min_dur: float) -> str:
     """Everything one `evaluate_generated_clip` result depends on: the engine version, the clip content, the whole shot
     record (every field the gates read) and its render fingerprint (which hashes the first-frame / extra-ref files the
@@ -1384,6 +1426,9 @@ def _qc_cache_key(clip_sha: str, shot: Dict[str, Any], render_fp: str, min_dur: 
         "engine": QC_ENGINE_VERSION, "clip_sha256": clip_sha, "shot": shot,
         "render_fingerprint": render_fp, "min_duration_s": min_dur,
     }
+    if os.environ.get(QC_KEY_CONTENT_ENV, "").strip() == "1":
+        payload["shot"] = _qc_key_shot(shot)
+        payload["key_mode"] = "content_v1"
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
 
