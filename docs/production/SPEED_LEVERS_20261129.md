@@ -107,7 +107,7 @@ Saving is in wall min per film min, on s3-shaped work unless noted. Evidence: **
 | 3 | **Autopilot in-run approval** (approve/requeue inside the round, no agent turn) | agent turns 42.8 / 37.8 min → **12.2 / 10.6**; sim 11.4 → 0.5 | Same approval rules; signed rows as today (`_promote` ~1102) | **M** | `lane_autopilot.py` → **WP S** | M |
 | 4 | **Live accounts 1 → 4** (quota hygiene, PARK/ERROR recovery) | sim 90.8 → 56.7 (video 22.3 → 8.7, stills 27.8 → 7.2) | none (same renders) | **M** (s3 single account) | broker/lease → **WP S** + Owner accounts | S–M |
 | 5 | **QC overlap**: QC of wave n while wave n+1 renders; final audit reuses the cache | sim QC 9.7 → 2.9 (only the last wave or the backlog stays visible) | byte-identical verdicts (same evaluate call) | C (`lane_qc_async` exists) + E | lane runner `qc_full_audit=false` base plan → **WP S** | S |
-| 6 | **seq_decode_v1: forward decode instead of per-sample seeks in the take gates** (`STUDIO_SEQ_DECODE_V1=1`, merged here OFF) | QC eval wall **−34.7 %** measured (87.9 → 57.4 s, 5 candidates); sim qc_eval 15 → 9.8 s: today's stack 90.8 → 82.0 (**8.9**); after re-audit fix 30.0 → 26.6 (3.4); in the final D1 stack 10.51 → 10.30 (0.2, QC mostly hidden by overlap) — its real value there is keeping QC (14–53 s/eval with the face gate) from becoming the backlog | **none by construction**: same frames (164-clip corpus 0 mismatches), same verdict JSON on 5 candidates incl. a FACE_IDENTITY_DRIFT reject; any undecodable sample, or a frame whose pts is off the CFR grid by > 0.25 frame, falls back to the seek loop | **M** | `studio_face/seq_frames.py`, `face_identity.py`, `take_drift.py` (**mine**, done) ; turning it on = env in the lane runner → **WP S** | S (done) |
+| 6 | **seq_decode_v1: forward decode instead of per-sample seeks in the take gates** (`STUDIO_SEQ_DECODE_V1=1`, merged here OFF) | QC eval wall **−34.7 % / −36.3 %** in two back-to-back OFF→ON pairs (87.9 → 57.4 s, 80.4 → 51.2 s, 5 candidates; one unpaired ON run 74.3 s); the readers alone 24.2 → 2.8 s; sim qc_eval 15 → 9.8 s: today's stack 90.8 → 82.0 (**8.9**); after re-audit fix 30.0 → 26.6 (3.4); in the final D1 stack 10.51 → 10.30 (0.2, QC mostly hidden by overlap) — its real value there is keeping QC (14–53 s/eval with the face gate) from becoming the backlog | **none by construction**: same frames (164-clip corpus 0 mismatches), same verdict JSON on 5 candidates incl. a FACE_IDENTITY_DRIFT reject; any undecodable sample, or a frame whose pts is off the CFR grid by > 0.25 frame, falls back to the seek loop | **M** | `studio_face/seq_frames.py`, `face_identity.py`, `take_drift.py` (**mine**, done) ; turning it on = env in the lane runner → **WP S** | S (done) |
 | 7 | **Warm assemble** (`assemble_fast_v1`, kept warm as takes are kept) | 1.447 → 0.300 = **1.15** | golden `assemble_fast_off_golden.json` | **C** (S1) | `assemble_fast` (done) + warm trigger in lane → **WP S** | S |
 | 8 | **QC parallel** (`qc_parallel_v1`, merged OFF, 4 High open) | −40 % QC wall (S2) → sim 2.9 → 0.65 | golden `qc_parallel_off_report.json` | C | `cli.py` QC → S2 follow-up | M |
 | 9 | **8 live accounts** (the 48-slot lever, quota-bound) | after D1: 10.3 → 8.1 | none | E (needs 8 accounts with quota) | Owner accounts + broker → **WP S** | – |
@@ -180,7 +180,7 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
 
 **Tests**
 - `python -m pytest -q src/muse_studio/tests/test_face_identity_gate.py src/muse_studio/tests/test_take_drift_gate_v1.py src/muse_studio/tests/test_take_drift_take_v1.py src/muse_studio/tests/test_seq_decode_v1.py tests/test_speed_stack_sim.py`
-  → `145 passed in 187.67s` (after 12d9c629); `tests/test_speed_stack_sim.py` → `10 passed` after the sim row.
+  → `145 passed in 187.67s` (after 12d9c629); `151 passed in 70.95s` (after 3a8b7bea, 28 of them in the two new test files).
 
 **Experiments** (scratch only, `C:/Temp/speedlane/`, copy of farmer25_s3 at `s3copy`, no Muse sends)
 - Seek vs forward decode, full corpus: `seekeq_all.out` → `clips 164 pos_frames reads 3280 mismatch {'pos_frames': 0,
@@ -188,6 +188,10 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
 - qc-audit `--full --shots S005,S014`, 1 worker, flag OFF then ON (`gold_off.out`, `gold_on.out`):
   `EVALS 5 EVAL_S 87.9` → `EVALS 5 EVAL_S 57.4` (−34.7 %); `gold_off.json` vs `gold_on.json`: 5/5 `_qc_evaluate`
   results byte-identical, including one `DEFECT_FACE_IDENTITY_DRIFT` reject.
+- After the Codex r2 fixes (3a8b7bea): ON alone `EVAL_S 74.3` (unpaired, load unknown); then a back-to-back pair
+  `gold_off3.out` / `gold_on3.out`: `EVAL_S 80.4` → `EVAL_S 51.2` (−36.3 %). All three ON results and `gold_off3`
+  are 5/5 identical to `gold_off.json`. The two readers alone over the 5 clips, alternating twice: 24.05 / 24.32 s OFF,
+  2.85 / 2.69 s ON; pts drift 0.0 ms on every frame, so no fallback ran. The sim keeps −34.7 % (lower paired figure).
 - Quality guard: no rendered or kept content changes (same frames, same verdict JSON), so no take reviewer run was needed.
 
 **Codex (gpt-6.2-astra high)**
