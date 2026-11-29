@@ -1123,10 +1123,16 @@ def _lane_custody_block(pdir: Path, clip: Path, shot_id: str) -> Optional[str]:
         return None
     try:
         data = json.loads(lane.read_text(encoding="utf-8"))
-        kids = [c for c in (data.get("children") or []) if c.get("slot_id") == shot_id]
+        # slot_id and shot_id are different fields of the contract: the request names the slots of this shot (Codex N4)
+        slot_ids = {shot_id}
+        req_path = jdir / "batch_request.json"
+        if req_path.is_file():
+            slot_ids |= {str(sl.get("slot_id")) for sl in (json.loads(req_path.read_text(encoding="utf-8")).get("slots") or [])
+                         if isinstance(sl, dict) and sl.get("shot_id") == shot_id and sl.get("slot_id")}
+        kids = [c for c in (data.get("children") or []) if c.get("slot_id") in slot_ids]
         unconf = jdir / "unconfirmed_submissions.json"
         entries = ([e for e in (json.loads(unconf.read_text(encoding="utf-8")).get("entries") or [])
-                    if e.get("shot_id") == shot_id] if unconf.is_file() else [])
+                    if e.get("shot_id") == shot_id or e.get("slot_id") in slot_ids] if unconf.is_file() else [])
     except (OSError, ValueError, AttributeError, TypeError):
         return f"lane record of batch {bdir.name} is unreadable"
     for c in kids:

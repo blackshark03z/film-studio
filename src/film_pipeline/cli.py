@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -304,6 +305,11 @@ def lane_onboard(muse_film: str | Path, *, cap: str | None, film_id: str | None 
 
 def _lane(args: argparse.Namespace) -> int:
     """``afp-film lane``: S2-lite jobs and intake, synchronous. Exit 0 ok, 1 needs attention, 2 usage, 3 refused/error."""
+    stray = [flag for flag, used in (("--reconcile-stale", args.reconcile_stale), ("--operator", args.operator),
+                                     ("--dry-run", args.dry_run)) if used]
+    if stray and args.verb != "intake":   # a silently ignored --dry-run would turn a rehearsal into a real run
+        _emit({"ok": False, "code": "USAGE", "reason": f"{', '.join(stray)} applies to 'lane intake' only"})
+        return 2
     if args.verb == "record-attempt":   # the lane's locked check-and-record: no job store, no token, no broker call
         return _lane_record_attempt(args)
     import sqlite3
@@ -338,8 +344,10 @@ def _lane(args: argparse.Namespace) -> int:
             out = lane_onboard(args.muse_film, cap=args.cap, film_id=args.film_id, root=args.root, title=args.title)
         _emit(out)
         return 0 if out.get("ok") else (2 if out.get("code") == "USAGE" else 3)
+    cleanup = contextlib.ExitStack()
     try:
-        store = LJ.JobStore(args.jobs_db)
+        # a --dry-run reads a copy: building a JobStore on the real DB would create or migrate it
+        store = cleanup.enter_context(LJ.rehearsal_store(args.jobs_db)) if args.dry_run else LJ.JobStore(args.jobs_db)
         if args.verb == "prepare":
             if not args.spec:
                 out = {"ok": False, "code": "USAGE", "reason": "prepare needs --spec"}
@@ -360,6 +368,8 @@ def _lane(args: argparse.Namespace) -> int:
                                 reconcile_late_result=args.reconcile_late_result,
                                 reconcile_request_held=args.reconcile_request_held,
                                 reconcile_no_result=args.reconcile_no_result,
+                                reconcile_stale=args.reconcile_stale, stale_operator=args.operator,
+                                dry_run=args.dry_run,
                                 qc_scope=args.qc_scope, defer_muse_steps=args.defer_muse_steps)
         else:
             job = store.find_job(args.job)
@@ -368,6 +378,8 @@ def _lane(args: argparse.Namespace) -> int:
                 "events": store.events(job_key=job["job_key"])}
     except (sqlite3.Error, OSError) as exc:
         out = {"ok": False, "code": "ERROR", "reason": f"{type(exc).__name__}: {exc}"[:300]}
+    finally:
+        cleanup.close()
     _emit(out)
     if out.get("ok"):
         return 1 if out.get("attention") else 0
@@ -938,6 +950,17 @@ def main(argv: list[str] | None = None) -> int:
                          "the normal per-child spend as RECONCILE_NO_RESULT and the lease is RELEASED; a result that "
                          "arrives afterwards is never auto-registered (it needs a new job); exclusive with the other "
                          "reconcile flags")
+    ln.add_argument("--reconcile-stale", action="store_true",
+                    help="intake: operator's audited close for a job whose broker lease has been held >= 48 h (needs "
+                         "--operator): only when EVERY child is held LANE_CUSTODY_AMBIGUOUS or LANE_RESULT_MISSING, "
+                         "nothing was delivered, the batch lock is free (the close holds it) and Muse's recover-result "
+                         "--stale-check record (stale_check.json, <= 2 h old) is a complete, clean Activity read that "
+                         "reached back past the send and shows no task made since it; writes stale_close_audit.json "
+                         "first, settles the spend as RECONCILE_STALE and releases the lease; exclusive with the other "
+                         "reconcile flags; the live close is disabled until its review has no High finding")
+    ln.add_argument("--operator", default="", help="intake --reconcile-stale: who closes (id, never an e-mail address)")
+    ln.add_argument("--dry-run", action="store_true",
+                    help="intake --reconcile-stale: run the gates and decisions on a copy of the jobs DB, change nothing")
     ht =actions.add_parser("halt", help="machine-wide production halt (any Flow account warning stops ALL sending): "
                                           "status | set --reason | clear --by human:ID|agent:ID --reason [--include-pending]")
     ht.add_argument("verb", choices=["status", "set", "clear"])

@@ -103,13 +103,18 @@ ACTIVITY_ITEMS_JS = r"""
     const box = h.parentElement && h.parentElement.parentElement && h.parentElement.parentElement.parentElement;
     const list = box && box.children.length > 1 ? box.children[1] : null;
     if (!list || !expanded) { out.push({key: '', hkey, group, expanded, lines: []}); continue; }
+    let rows = 0;
     for (const b of Array.from(list.querySelectorAll('button'))) {
       const lines = (b.innerText || '').split('\n').map(s => s.trim()).filter(Boolean).slice(0, 4).map(s => s.slice(0, 200));
-      if (lines.length < 2) continue;
+      if (!lines.length) continue;
+      rows++;
+      // kept: a row that cannot be read whole is never silently dropped (no key, so it is never opened)
+      if (lines.length < 2) { out.push({key: '', group, expanded: true, short: true, lines}); continue; }
       const key = String(n++);
       b.setAttribute('data-afp-activity', key);
       out.push({key, group, expanded: true, lines});
     }
+    if (!rows) out.push({key: '', hkey, group, expanded, lines: []});   // an open group that shows no row at all
   }
   return out;
 })()
@@ -129,6 +134,8 @@ ACTIVITY_SCROLL_JS = r"""
   return e.scrollTop > before;
 })()
 """
+# Minutes east of UTC of the clock the page prints the task times in (compared with this machine's by AFP).
+PAGE_UTC_OFFSET_JS = "(() => -new Date().getTimezoneOffset())()"
 # The open task dialog: badge, title, status line, failed step labels and the whole text (for the batch_id check).
 TASK_DIALOG_JS = r"""
 (() => {
@@ -242,6 +249,42 @@ def activity_item_time(group: str, time_txt: str, now_local: Any) -> Any:
         except ValueError:
             return None
     return datetime(day.year, day.month, day.day, hh, mm)
+
+
+def activity_scan_summary(items: List[Dict[str, Any]], stats: Optional[Dict[str, Any]], now_local: Any,
+                          batch_id: str) -> Dict[str, Any]:
+    """How far back one Activity listing reached (``--stale-check``; read-only arithmetic on what was listed).
+
+    ``list_end``: the scroll stopped because the list stopped moving, not because the round limit or a failed read ended
+    it. ``read_errors``: page reads or scrolls that raised (None: not counted, so not a clean read).
+    ``collapsed_remaining``: date groups that never showed a row in any round. ``unparsed``: tasks whose date group or
+    time did not parse, plus rows too short to be read as a task. ``oldest_epoch`` / ``newest_epoch``: local-clock epochs
+    of the oldest and newest task with a parsed time (minute precision). ``named_items``: listed rows whose lines name
+    ``batch_id``."""
+    import re
+    st = stats if isinstance(stats, dict) else {}
+    keyed = [it for it in items if it.get("key")]
+    bid = re.compile(r"(?<![0-9a-z])" + re.escape(batch_id.lower()) + r"(?![0-9a-z])") if batch_id else None
+    short = [r for r in (st.get("short_rows") or []) if isinstance(r, dict)]
+    times = []
+    unparsed = len(short)
+    oldest_group = ""
+    for it in keyed:
+        lines = [str(x) for x in (it.get("lines") or [])]
+        t = activity_item_time(str(it.get("group") or ""), lines[-1] if lines else "", now_local)
+        if t is None:
+            unparsed += 1
+        else:
+            times.append((t.timestamp(), str(it.get("group") or "")))
+    if times:
+        oldest_group = min(times)[1]
+    return {"items": len(keyed), "list_end": bool(st.get("list_end")), "rounds": st.get("rounds"),
+            "read_errors": st.get("read_errors"),
+            "collapsed_remaining": st.get("collapsed_remaining"), "unparsed": unparsed,
+            "oldest_epoch": min(times)[0] if times else None, "oldest_group": oldest_group[:60],
+            "newest_epoch": max(times)[0] if times else None,
+            "named_items": sum(1 for it in keyed + short
+                               if bid and bid.search(" ".join(str(x) for x in (it.get("lines") or [])).lower()))}
 
 
 def _title_fits(text: str, kind: str, slot_count: Optional[int]) -> bool:
@@ -507,15 +550,22 @@ class HeadlessMuseClient:
         # A positive MUSE_VIDEO_TIMEOUT_S / MUSE_KF_TIMEOUT_S fixes the wait for that kind (operator override).
         env = os.environ.get("MUSE_VIDEO_TIMEOUT_S" if is_video else "MUSE_KF_TIMEOUT_S", "").strip()
         if env.isdigit() and int(env) > 0:
-            return int(env)
-        n = max(1, int(batch_size))
-        if is_video:
-            # Max-resolution video batches on Muse take well over the old 120 + 65 n (510 s for 6): P1 vt1b2/vt1b1
-            # timed out with SUBMITTED_NO_RESULT, which holds the account lease until reconciled (L47, 2026-11-23).
-            return max(600, min(2400, 300 + n * 240))
-        # Multi-reference stills (plates, per-shot keyframes) often take 4-8 min for a 4-image batch on Muse;
-        # the old 90 + 35 n (230 s for 4) timed out before the result zip appeared (P1 k1-k3, 2026-11-23).
-        return max(300, min(900, 180 + n * 150))
+            wait = int(env)
+        else:
+            n = max(1, int(batch_size))
+            if is_video:
+                # Max-resolution video batches on Muse take well over the old 120 + 65 n (510 s for 6): P1 vt1b2/vt1b1
+                # timed out with SUBMITTED_NO_RESULT, which holds the account lease until reconciled (L47, 2026-11-23).
+                wait = max(600, min(2400, 300 + n * 240))
+            else:
+                # Multi-reference stills (plates, per-shot keyframes) often take 4-8 min for a 4-image batch on Muse;
+                # the old 90 + 35 n (230 s for 4) timed out before the result zip appeared (P1 k1-k3, 2026-11-23).
+                wait = max(300, min(900, 180 + n * 150))
+        # MUSE_WAIT_CAP_S (set by the lane runner from producer_timeout_s): the wait never outlasts the kill that guards it
+        cap = os.environ.get("MUSE_WAIT_CAP_S", "").strip()
+        if cap.isdigit() and int(cap) > 0:
+            wait = min(wait, int(cap))
+        return wait
 
     async def _evict_warm_session(self, account_id: str) -> None:
         """Đóng và loại bỏ phiên trình duyệt giữ ấm của một tài khoản."""
@@ -1242,12 +1292,28 @@ class HeadlessMuseClient:
                 await asyncio.sleep(2.5)
 
     @staticmethod
-    async def _eval_list(page: Page, script: str) -> List[Dict[str, Any]]:
+    async def _eval_list(page: Page, script: str, errors: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """The script's list of dicts; ``[]`` when the read fails, which is then noted in ``errors`` (when given)."""
         try:
             got = await page.evaluate(script)
-        except Exception:
+        except Exception as exc:
+            if errors is not None:
+                errors.append(type(exc).__name__)
             return []
+        if errors is not None and not isinstance(got, list):
+            errors.append("NOT_A_LIST")
         return [x for x in (got or []) if isinstance(x, dict)]
+
+    @staticmethod
+    async def _page_utc_offset(page: Page) -> Optional[int]:
+        """Minutes east of UTC on the page's clock; None when it cannot be read."""
+        try:
+            got = await page.evaluate(PAGE_UTC_OFFSET_JS)
+        except Exception:
+            return None
+        if isinstance(got, bool) or not isinstance(got, (int, float)) or not -900 <= got <= 900:
+            return None
+        return int(got)
 
     async def _wait_for_card(self, page: Page, name: str, account_id: Optional[str], wait_s: float):
         """The exact `name` attachment card, polling up to `wait_s` (cards of a long chat render a moment late)."""
@@ -1294,7 +1360,26 @@ class HeadlessMuseClient:
         Opens the panel when no date group shows, expands collapsed date groups, then scrolls it until it stops moving
         (or `max_rounds`). Tasks sharing (group, title, time) are all kept and flagged `dup`.
         Read-only: panel / group toggles and scrolling only. Keys are only valid until the next enumeration."""
-        items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
+        errors: List[str] = []
+        bare: set = set()      # date groups seen as a header without any row
+        rowed: set = set()     # date groups that showed at least one row in some round
+        short: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Any]] = {}
+
+        async def _read() -> List[Dict[str, Any]]:
+            got = await self._eval_list(page, ACTIVITY_ITEMS_JS, errors)
+            for it in got:
+                group = str(it.get("group") or "")
+                if it.get("key"):
+                    rowed.add(group)
+                elif it.get("short"):
+                    rowed.add(group)
+                    lines = tuple(str(x) for x in (it.get("lines") or []))
+                    short.setdefault((group, lines), {"group": group, "lines": list(lines)})
+                else:
+                    bare.add(group)
+            return got
+
+        items = await _read()
         if not items:
             raise_if_halted(account_id)
             try:
@@ -1303,14 +1388,16 @@ class HeadlessMuseClient:
                 pass
             await asyncio.sleep(2.0)
             await self._check_page_errors(page, account_id)
-            items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
+            items = await _read()
         expanded: set = set()
         seen: Dict[Tuple[str, str, str, int], Dict[str, Any]] = {}
         dups: set = set()
+        list_end, rounds = False, 0
         for _round in range(max(1, int(max_rounds))):
+            rounds += 1
             raise_if_halted(account_id)
             if await self._expand_collapsed_groups(page, items, account_id, expanded):
-                items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
+                items = await _read()
             occ: Dict[Tuple[str, str, str], int] = {}
             for it in items:
                 if it.get("key"):
@@ -1325,13 +1412,18 @@ class HeadlessMuseClient:
             raise_if_halted(account_id)
             try:
                 moved = await page.evaluate(ACTIVITY_SCROLL_JS)
-            except Exception:
-                moved = False
+            except Exception as exc:
+                errors.append(type(exc).__name__)
+                break                       # where the list ends is not known
             if not moved:
+                list_end = True
                 break
             await asyncio.sleep(1.0)
             await self._check_page_errors(page, account_id)   # a challenge raised by the lazy load ends the scan here
-            items = await self._eval_list(page, ACTIVITY_ITEMS_JS)
+            items = await _read()
+        # How far this listing reached (read by ``activity_scan_summary``; a later call overwrites it).
+        self.last_activity_stats = {"rounds": rounds, "list_end": list_end, "read_errors": len(errors),
+                                    "collapsed_remaining": len(bare - rowed), "short_rows": list(short.values())}
         out = []
         for ukey, it in seen.items():
             it = dict(it)
@@ -1417,7 +1509,8 @@ class HeadlessMuseClient:
         upload, no typing, no Enter, no login.
 
         Returns {"path": Path | None, "chat_url": "", "candidates", "scanned", "activity_items", "matched": [evidence],
-        "muse_failure": {"reason", "items"} | None}. `muse_failure` is set only when no card was found and every
+        "muse_failure": {"reason", "items"} | None}; once the Activity list is read also "scan"
+        (``activity_scan_summary``), "candidates_total" (before ``max_chats``) and the page / host UTC offsets. `muse_failure` is set only when no card was found and every
         opened task that names the batch proves a Muse-side failure (e.g. the handoff never reached user/files): the
         result can never arrive. A challenge page trips the machine-wide halt (BlockedException) at once."""
         from datetime import datetime
@@ -1468,9 +1561,13 @@ class HeadlessMuseClient:
             # 2) The Activity panel: open the tasks that fit this batch, best first.
             items = await self.list_activity_items(page, account_id)
             out["activity_items"] = len(items)
-            ranked = rank_activity_items(items, batch_id=batch_id, kind=kind, slot_count=slot_count,
-                                         submitted_epoch=submitted_epoch, now_local=now_local, limit=max_chats)
-            out["candidates"] = len(ranked)
+            out["scan"] = activity_scan_summary(items, getattr(self, "last_activity_stats", None), now_local, batch_id)
+            out["page_utc_offset_min"] = await self._page_utc_offset(page)
+            out["host_utc_offset_min"] = int(now_local.astimezone().utcoffset().total_seconds() // 60)
+            every = rank_activity_items(items, batch_id=batch_id, kind=kind, slot_count=slot_count,
+                                        submitted_epoch=submitted_epoch, now_local=now_local, limit=len(items))
+            ranked = every[:max(0, int(max_chats))]
+            out["candidates"], out["candidates_total"] = len(ranked), len(every)
             for it in ranked:
                 raise_if_halted(account_id)
                 if out["scanned"]:

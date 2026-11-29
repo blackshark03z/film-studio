@@ -374,6 +374,19 @@ def is_spawn_failure(rc: int) -> bool:
     return rc == EXIT_SPAWN_FAILED or (rc & 0xFFFFFFFF) in SPAWN_INIT_FAILURE_RCS
 
 
+PRODUCER_WAIT_MARGIN_S = 300.0   # left to the producer to collect, write lane_result and exit after its wait is capped
+
+
+def producer_wait_cap_s(producer_timeout_s: float) -> int:
+    """Seconds the producer may wait for a result so that it exits on its own before ``producer_timeout_s`` kills it:
+    the timeout minus a margin, never below 1. The wait clock starts only after setup, upload and Enter (probe: uploads
+    41-67 s), so the margin is 10 % but at least 120 s (half the timeout when it is under 240 s), at most
+    ``PRODUCER_WAIT_MARGIN_S``. The cap bounds the wait, not the whole producer: a slower setup still ends in the kill."""
+    t = float(producer_timeout_s)
+    margin = min(PRODUCER_WAIT_MARGIN_S, max(0.1 * t, min(120.0, 0.5 * t)))
+    return max(1, int(t - margin))
+
+
 EXIT_PRODUCER_TIMEOUT = 124
 PRODUCER_EXIT_WAIT_S = 20.0   # runner error with a live producer: how long to wait for it to exit before holding custody
 PRODUCER_EXIT_POLL_S = 1.0   # default_runner killed a command that outlived its ``timeout_s`` (plan producer_timeout_s)
@@ -436,6 +449,33 @@ class _WindowsProducerJob:
 
     def close(self) -> None:
         self.api.CloseHandle(self.handle)
+
+
+def _producer_concluded(entry: Mapping[str, Any], alive: Callable[[int], bool]) -> bool:
+    """True when the journalled producer finished its run by itself: its recorded pid is gone, nothing holds its batch
+    lock (the Muse producer holds it from before the send until after its last write) and its ``lane_result.json`` for
+    THIS batch is on disk. Nothing of that run can send after that. Anything missing or unreadable: False."""
+    pid, jd_path = entry.get("producer_pid"), str(entry.get("jd_path") or "")
+    if type(pid) is not int or pid <= 0 or not jd_path or alive(pid):
+        return False
+    from film_pipeline.agentic import lane_intake as LI
+    job = Path(jd_path)
+    try:
+        with LI._stale_batch_hold(job.parent / f".{job.name}.lock"):
+            result = json.loads((job / "lane_result.json").read_text(encoding="utf-8"))
+    except (LI.ReconcileRefused, OSError, ValueError):
+        return False
+    return isinstance(result, dict) and result.get("batch_id") == job.name
+
+
+def producer_tree_held(entry: Mapping[str, Any], marker: Path, alive: Callable[[int], bool]) -> bool:
+    """Whether a speed_t custody entry still holds because a descendant of its producer may be sending. A kill the
+    runner SAW fail (``kill_unconfirmed`` or its marker file) always holds. A bare ``tree_unconfirmed`` is only the
+    mark written before the producer starts, left behind when the runner died first (Codex r2 R3): it holds until the
+    producer is proven to have finished (:func:`_producer_concluded`)."""
+    if entry.get("kill_unconfirmed") or marker.exists():
+        return True
+    return bool(entry.get("tree_unconfirmed")) and not _producer_concluded(entry, alive)
 
 
 def _kill_tree(pid: int) -> bool:
@@ -684,6 +724,7 @@ class LaneRunner:
         self.accounts: Dict[str, Account] = {a: Account(a) for a in plan["accounts"]}
         self.cond = threading.Condition()
         self._take_reserved: set = set()   # (kind, id, take) picked by a resend that is not a wave yet (see _free_take_index)
+        self._reroute_ids: set = set()   # ids picked by a reroute; its wave joins self.waves only in _finish
         self._timing_lock = threading.Lock()
         self.stop_reason = ""
         self.logs = Path(plan["logs_dir"])
@@ -1234,7 +1275,7 @@ class LaneRunner:
                 self._hold_account(acct, f"startup custody: producer pid {ppid} of {jd} still running ({lk})")
                 self._custody_jobs.append(self._custody_job(e, lk, jd, f"producer pid {ppid} still running"))
                 continue
-            if self.speed_t and (e.get("tree_unconfirmed") or self._unconfirmed_marker(lk).exists()):
+            if self.speed_t and producer_tree_held(e, self._unconfirmed_marker(lk), _pid_alive):
                 # the previous run could not confirm its producer's process tree stopped: a descendant may still be
                 # sending although the journalled root pid is gone. Held until someone checks and clears the entry.
                 report["held"].append({"lease_key": lk, "account": acct, "job": jd,
@@ -2081,6 +2122,11 @@ class LaneRunner:
         penv = {**self.env, **p["producer_env"], "STUDIO_LANE_MODE": "1"}
         if p["async_collect"]:   # submit only: the producer gives up waiting early, the result is collected later
             penv["MUSE_VIDEO_TIMEOUT_S"] = penv["MUSE_KF_TIMEOUT_S"] = str(max(1, int(p["submit_wait_s"])))
+        if p.get("producer_timeout_s", 0) > 0 and "MUSE_WAIT_CAP_S" not in penv:   # the submit-only wait too
+            # WP S (iii): the producer must give up waiting (and write its own FAILED / SUBMITTED_NO_RESULT lane_result,
+            # which recover-result and --reconcile-late-result need) BEFORE the producer_timeout_s kill; a kill leaves no
+            # lane_result and the held job could never be reconciled. The kill stays the backstop for a real hang.
+            penv["MUSE_WAIT_CAP_S"] = str(producer_wait_cap_s(p["producer_timeout_s"]))
         cust["producer"] = True   # from here the batch may have been sent: custody stays until intake decides
         rc_prod, _ = self._step("producer", self._cmd(
             "muse_studio.pool_runner", SUBCOMMAND[w.kind], jd_path, "--batch-request", br, "--film-project",
@@ -2122,6 +2168,12 @@ class LaneRunner:
             ok, kf_detail, kf_wave = self._kf_gate(w, intake, rc_prod == 0 and not unsettled)
         verdict, out_detail, out_wave = self._outage_gate(w, intake, jd_path,
                                                           self._resend_block(rc_prod, intake))
+        refused = proven and self._account_refusal(w, intake, jd_path)   # WP S (i): refused before any send
+        if refused:   # the autopilot keys its refund / account exclusion on this marker, not on a bare NOT_SENT
+            out_detail = {**out_detail, "lane_refused": "ACCOUNT_NOT_ACTIVE"}
+            if out_wave is None and not self._resend_block(rc_prod, intake):
+                out_wave, reroute = self._reroute_wave(w, acct, intake)
+                out_detail = {**out_detail, **reroute}
         self._custody.pop(acct, None)
         if proven:   # intake PROVED the job settled: nothing is owed any more (anything else stays journalled)
             self._journal_drop(lease_key)
@@ -2153,9 +2205,61 @@ class LaneRunner:
             return f"retire:broker settlement of {jd} not verified ({lease_key})"
         if not proven:   # an intake error / lock / refusal: the job may still hold its lease
             return f"retire:intake did not prove {jd} settled, custody held ({lease_key})"
+        if refused:   # Muse does not hold this account ACTIVE: no later wave may lease it in this run either
+            return f"retire:{acct} is NOT_ACTIVE (the lane refused before any send: ACCOUNT_NOT_ACTIVE)"
         if rc_prod == EXIT_QUOTA_OUT:   # Muse's own quota-out: intake parked the account for a backoff
             return f"retire:Muse reported quota-out on {acct} (parked with a backoff by intake, retried after it)"
         return "done"
+
+    # ---- ACCOUNT_NOT_ACTIVE re-route (WP S item i) -------------------------------------------------------------------
+    def _account_refusal(self, w: Wave, intake: Mapping[str, Any], jd_path: str) -> bool:
+        """True when the lane refused the WHOLE video batch with ACCOUNT_NOT_ACTIVE (the leased account is not ACTIVE in
+        Muse's own registry; the engine returns before it records or sends anything) AND intake proved every child
+        NOT_SENT through THAT refusal (``refused_unsent`` names each of them; NOT_SENT by any other route, or from an
+        earlier intake call, does not count). Both must hold: the lane result alone never proves it (D14: only intake's
+        proof may release a resend)."""
+        if w.kind != "video":
+            return False
+        kids = intake.get("children")
+        if not isinstance(kids, list) or not kids or any(not isinstance(k, Mapping) or k.get("state") != "NOT_SENT"
+                                                          for k in kids):
+            return False
+        proven = intake.get("refused_unsent")
+        if not isinstance(proven, list) or sorted(map(str, proven)) != sorted(str(k.get("slot_id")) for k in kids):
+            return False
+        try:
+            doc = json.loads((Path(jd_path) / "lane_result.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return (isinstance(doc, dict) and (doc.get("status"), doc.get("reason")) == ("BLOCKED_NO_ACCOUNTS",
+                                                                                   "ACCOUNT_NOT_ACTIVE")
+                and doc.get("simulate") is False and not doc.get("halted") and not doc.get("sends_by_shot")
+                and not doc.get("unconfirmed_submissions"))
+
+    def _reroute_wave(self, w: Wave, acct: str, intake: Mapping[str, Any]) -> Tuple[Optional[Wave], Dict[str, Any]]:
+        """The proven-unsent shots of ``w`` as a new wave for another account (next take index: a take whose attempt was
+        closed NOT_SENT is not rebound). None when the plan turned resends off, or no other account can take it (the
+        shots then stay unsent in the summary, as before)."""
+        if self.plan["outage_resend_max"] <= 0:
+            return None, {}
+        ids = [str(k.get("slot_id")) for k in intake.get("children") or [] if isinstance(k, Mapping)]
+        with self.cond:
+            others = [a for a in (w.accounts or list(self.accounts)) if a != acct and a not in w.excluded
+                      and not self.accounts[a].retired]
+            if not others or not ids:
+                return None, {"reroute_unsent": ids, "reroute_dropped": "NO_OTHER_ACCOUNT"}
+            root, n = w.resend_of or w.wave_id, 0
+            new_id = root[:37] + "_r1"
+            while new_id in self.waves or new_id in self._reroute_ids:
+                n += 1
+                new_id = f"{root[:34 - len(str(n))]}-{n}_r1"
+            self._reroute_ids.add(new_id)
+        new = Wave(new_id, "video", ids,
+                   self._spec_args_for_resend(w.spec_args, self._free_take_index(w, ids), self._corrections_of(w.spec_args)),
+                   list(w.after), w.accounts, None, resend_of=root, resend_round=w.resend_round)
+        new.excluded.add(acct)
+        new.detail.update(resend_of=root, rerouted_from=acct)
+        return new, {"reroute": {"wave_id": new_id, "ids": ids, "from": acct}}
 
     # ---- keyframe resend (V5) --------------------------------------------------------------------------------------
     @staticmethod
@@ -2506,7 +2610,7 @@ class LaneRunner:
             # the job AMBIGUOUS before its result arrives. Custody stays held (journal entry kept), nothing is resent.
             # broker_hold: the autopilot's _detect_held reads it (not custody_held); without it a FAILED row with no QC
             # would be retried as MISSING with a new shot version while the first batch may still deliver (Codex H1)
-            if unconfirmed and not self._journal_put(lease_key, tree_unconfirmed=True):
+            if unconfirmed and not self._journal_put(lease_key, tree_unconfirmed=True, kill_unconfirmed=True):
                 try:   # Codex r4 H2: the restart must still see the flag
                     self._unconfirmed_marker(lease_key).touch()
                 except OSError:

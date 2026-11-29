@@ -290,7 +290,12 @@ class _TakeChainingBridge:
         if rc != 0:
             if isinstance(doc, dict) and doc.get("error"):
                 return doc
-            return {"error": f"EXIT_{rc}: {(out or '').strip()[:160]}"}
+            # WP S (iv): a process that could not start (Windows 0xC0000142 loader init failure, CreateProcess OSError) says
+            # nothing about the manifest: the caller backs off and tries again instead of stopping the run
+            transient = LR.is_spawn_failure(rc) or rc == 127
+            slow = rc == 127 and (out or "").startswith("TimeoutExpired")   # each try already cost the full timeout
+            return {"error": f"EXIT_{rc}: {(out or '').strip()[:160]}", **({"transient": True} if transient else {}),
+                    **({"timed_out": True} if slow else {})}
         if not isinstance(doc, dict) or (
             not doc.get("error")
             and not (
@@ -609,6 +614,7 @@ class Ctx:
         # timeout on and the per-round full QC off (final_audit is the one full QC).
         bible = _read_json(self.muse / "story_bible.json", {})
         self.ws_on = WS.enabled(bible)
+        self._late_checked: Set[str] = set()   # held keys looked at by a check that began past held_max_wait_s
         self._audited = False   # a full qc-audit ran in this process (WAVE_SCHEDULER_V1: one even on a stop)
         if self.ws_on:
             cfg.update(streaming=True, pull=True, retry_variants=False)
@@ -996,6 +1002,8 @@ class Ctx:
             return
         b = self.st["breaker"]
         children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
+        if row.get("lane_refused") == LANE_REFUSED:
+            return   # WP S (i): a batch the lane refused before any send says nothing about Muse being up or down
         if any(c[1] in REGISTERED for c in children):
             b.update(dead=0, open=False, probes=0, attn=False)
             self.st["quota"]["probe"] = False
@@ -1176,6 +1184,8 @@ class Ctx:
         all_ids = [i for i in all_ids if i not in unsent or i in gone]
         children = [c for c in (row.get("children") or []) if isinstance(c, (list, tuple)) and len(c) > 1]
         reg = {str(c[0]) for c in children if c[1] in REGISTERED}
+        # WP S (i): the runner marked the wave as refused by the lane before any send and intake proved these NOT_SENT
+        refused = {str(c[0]) for c in children if c[1] == "NOT_SENT"} if row.get("lane_refused") == LANE_REFUSED else set()
         dropped = {i for i in all_ids if i in set(row.get("spec_dropped") or []) and i not in gone}   # item 5b
         ids = [i for i in all_ids if i not in dropped and i not in gone]
         for sid in dropped:
@@ -1193,7 +1203,7 @@ class Ctx:
                 # SPEC_TAKES_V1: the take 1 row, for the verdict if its spare never leaves (e.g. a SPEC_FAILED refusal)
                 it["spare_t1_row"] = {**{k: row.get(k) for k in ("state", "reason", "job_dir", "qc_unverified")
                                          if row.get(k) is not None}, "wave_ids": list(ids)}   # a refusal names its shots
-            it["sent_any"] = it["sent_any"] or bool(jd)
+            it["sent_any"] = it["sent_any"] or (bool(jd) and sid not in refused)
             it["reg_any"] = it["reg_any"] or sid in reg or (bool(jd) and not children)
             if row.get("qc_unverified") and (sid in reg or (bool(jd) and not children)):
                 it["qc_unv_any"] = True   # Codex final H: kept per shot, a sibling variant's later row must not drop it
@@ -1212,10 +1222,20 @@ class Ctx:
             row = rows.get(sid, row_in)
             if sid in held or it["status"] != "PENDING" or it["pending"]:
                 continue   # held / settled / a sibling (variant) wave still in flight: its verdict decides
-            refused = it.pop("spec_refused", "")
-            if refused and not it["sent_any"] and not it.get("done_no_ev"):
-                self._unsent("video", sid, {"state": "FAILED", "reason": refused}, all_ids)   # item 5b: never sent
+            spec_why = it.pop("spec_refused", "")
+            if spec_why and not it["sent_any"] and not it.get("done_no_ev"):
+                self._unsent("video", sid, {"state": "FAILED", "reason": spec_why}, all_ids)   # item 5b: never sent
                 continue   # (a dropped shot whose sibling take was sent is decided from that take below)
+            if sid in refused and not it["sent_any"] and row is row_in:
+                # WP S (i): the lane refused this batch before any send (e.g. ACCOUNT_NOT_ACTIVE): give the attempt back
+                # and queue the shot again, a bounded number of times, instead of burning an attempt per refusal
+                n = it["refused_unsent"] = int(it.get("refused_unsent") or 0) + 1
+                if n <= REFUSED_UNSENT_MAX:
+                    _refund(it)
+                    it["reason"] = "NOT_SENT: the lane refused the batch before any send"
+                    continue
+                self._retry_or_cap("video", sid, "NOT_SENT: refused before send, again")
+                continue
             no_ev = bool(it.get("done_no_ev"))
             if not it["sent_any"] and (no_ev or row.get("state") == "DONE"):   # F2: it ran; never refund or resend
                 self.set_status("video", sid, "FLAGGED", "DONE_WITHOUT_JOB_EVIDENCE")
@@ -1385,7 +1405,7 @@ class Ctx:
         """(stills, video) ready to send now: not in flight, not held. Round mode: stills first, else video."""
         held = self._held_ids()
         for i, it in self.stills.items():   # a still PENDING at its cap can never be sent again
-            if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts:
+            if it["status"] == "PENDING" and not it["pending"] and it["attempts"] >= self.max_attempts                     and i not in held:      # a held one has a result still to be read (_consume_reconciled decides)
                 self.set_status("stills", i, "CAPPED", "KF_CHECK_UNRESOLVED")
         s = [i for i, it in self.stills.items() if it["status"] == "PENDING" and not it["pending"] and i not in held]
         s = [i for i in s if self._review_gate(i)]   # GATE_WP: scene keyframes wait for the preprod review
@@ -1479,6 +1499,25 @@ class Ctx:
         pit = self.video.get(str(p)) if p else None
         return str(p) if pit is not None and pit["status"] not in ("PASS", "FLAGGED", "CAPPED") else ""
 
+    def _park_chains(self, videos: List[str], chained: List[str], error: str) -> List[str]:
+        """WP S (iv): the refresh kept failing to START (transient process failure). Only the chained shots wait: this round
+        goes on without them and the next pick tries them again; after CHAIN_REFRESH_PARK_ROUNDS failed rounds a chained
+        shot is FLAGGED (its dependants are released unchained, as for any flagged predecessor). Never sent without its
+        ref, never a whole-run stop."""
+        flagged: List[str] = []
+        for x in chained:
+            it = self.video[x]
+            it["chain_refresh_fails"] = int(it.get("chain_refresh_fails") or 0) + 1
+            if it["chain_refresh_fails"] >= CHAIN_REFRESH_PARK_ROUNDS:
+                self.set_status("video", x, "FLAGGED", f"CHAIN_REFRESH_FAILED: {error}"[:200])
+                flagged.append(x)
+        self.attention("CHAIN_REFRESH_PARKED", chained,
+                       f"take_chaining.refresh could not start ({error[:120]}); these chained shots wait, "
+                       f"the rest of the run continues" + (f"; flagged after {CHAIN_REFRESH_PARK_ROUNDS} rounds: "
+                                                           f"{','.join(flagged)}" if flagged else ""))
+        self.save()
+        return [x for x in videos if x not in chained]
+
     def _chain_refresh(self, videos: List[str]) -> List[str]:
         """Apply the chain refs before the video waves are built. A chained shot whose predecessor PASSed in this run but
         got no ref (no accepted take seen, frame extraction failed) is flagged, never sent without its ref."""
@@ -1487,19 +1526,33 @@ class Ctx:
         if not chained:
             return videos
         res: Dict[str, Any] = {}
-        for _ in range(2):   # MANIFEST_CHANGED = another writer between read and lock: one more try
+        tries = 0
+        while True:
+            tries += 1
             try:
                 res = take_chaining.refresh(self.muse, cmd=self.muse_cmd, py=self.py) or {}
             except Exception as exc:   # noqa: BLE001
                 res = {"error": f"{type(exc).__name__}: {exc}"[:200]}
             if not res.get("error"):
                 break
+            # MANIFEST_CHANGED = another writer between read and lock: one more try. A refresh that could not even start
+            # (WP S iv, 0xC0000142) is retried with a backoff, a few times, before this round gives up on it.
+            # a timed-out refresh gets no backoff series (each try costs the whole command timeout), only the second try
+            transient = bool(res.get("transient")) and not res.get("timed_out")
+            if tries >= (1 + len(CHAIN_REFRESH_BACKOFF_S) if transient else 2):
+                break
+            if transient:
+                self.sleep(CHAIN_REFRESH_BACKOFF_S[tries - 1])
         self._manifest = None
         self._jsonl("chain.jsonl", {"at": self.iso(), "round": self.st["round"], "videos": list(videos),
-                                    "chained": chained, "refresh": res})
+                                    "chained": chained, "refresh": res, "tries": tries})
+        if res.get("error") and res.get("transient"):
+            return self._park_chains(videos, chained, str(res["error"]))
         if res.get("error"):
             self.stop("STOP_CHAIN_REFRESH", f"take_chaining.refresh: {res['error']}", chained)
             return []
+        for x in chained:
+            self.video[x].pop("chain_refresh_fails", None)
         waiting = set(res.get("waiting") or [])
         doc = _read_json(self.muse / "shots_manifest.json", {})   # the manifest as refresh left it
         blocks = {str(s.get("shot_id")): s.get("chain") for s in ((doc.get("shots") if isinstance(doc, dict) else doc) or [])
@@ -1910,8 +1963,14 @@ class Ctx:
         jd = next((j for j, v in reversed(list(self.st["jobs"].items())) if sid in (v.get("slots") or [])), "")
         return {"state": "NOT_RUN", "reason": "SPARE_NOT_SENT", "job_dir": jd}
 
+    def _plan_accounts(self) -> List[str]:
+        """The run's accounts without those the lane refused as not ACTIVE (all of them when none would be left)."""
+        accts = list(self.base.get("accounts") or [])
+        bad = set(self.st.get("inactive_accounts") or [])
+        return [a for a in accts if a not in bad] or accts
+
     def _write_plan(self, cur: Mapping[str, Any]) -> None:
-        plan = {**self.base, "waves": list(cur["initial"]) + list(self.st["fed_waves"]),
+        plan = {**self.base, "accounts": self._plan_accounts(), "waves": list(cur["initial"]) + list(self.st["fed_waves"]),
                 "logs_dir": str(self.D / f"round_{cur['round']}"), "resume": True, "qc_scope": "wave",
                 "qc_async": True,   # THROUGHPUT_WP1 item 2: qc-audit / UI projection off the account path
                 "spec_prune": True}   # item 5b: one refused shot no longer fails its whole wave with 0 children
@@ -2132,6 +2191,20 @@ class Ctx:
             return False, "CUSTODY_JOURNAL"
         return True, ""
 
+    def _job_state(self, jd: str) -> str:
+        """The jobs-DB state of job dir ``jd``, read-only ("" = unknown)."""
+        import sqlite3
+        try:
+            from film_pipeline.agentic import lane_jobs
+            con = sqlite3.connect(f"file:{Path(self.cfg['jobs_db'] or lane_jobs.default_jobs_db()).as_posix()}?mode=ro", uri=True)
+            try:
+                row = con.execute("SELECT state FROM jobs WHERE job_dir = ?", (jd,)).fetchone()
+            finally:
+                con.close()
+            return str(row[0]) if row else ""
+        except Exception:   # noqa: BLE001
+            return ""
+
     def _children_reasons(self, jd: str) -> List[str]:
         if self._job_children is not None:
             return [str(r) for _, r in self._job_children(jd)]
@@ -2199,6 +2272,7 @@ class Ctx:
             now = self.now()
             if now < h["next_try"]:
                 continue
+            self._late_checked.update(k for k in keys if now - st["held"][k]["since"] >= cfg["held_max_wait_s"])
             if now - h["since"] >= cfg["held_max_wait_s"]:
                 if not self.ws_on:
                     self.stop("STOP_HELD", f"{jd} still not clear after {int(now - h['since'])} s", sids)
@@ -2208,6 +2282,11 @@ class Ctx:
                         st["held"][k]["long_attn"] = True
                     self.attention("HELD_LONG", sids, f"{jd} still not clear after {int(now - h['since'])} s; "
                                    "held (never resent), the rest of the run continues")
+            # WP S (Codex r1 H5): a runner that died before it intook the job (its producer outlived it) leaves it ADMITTED,
+            # which no --reconcile-* flag decides. Once the producer is provably gone, run the idempotent plain intake: it
+            # never sends; without a lane_result the job lands AMBIGUOUS and the flags below take over.
+            if self._job_state(jd) == "ADMITTED" and _producer_done(self.D, jd, LR._pid_alive):
+                self._lane(self._intake_argv(jd))
             jobp = self.muse / "jobs" / jd
             rc1, _ = self._lane([self.py, "-m", "muse_studio.pool_runner", "recover-result", str(jobp), "--discover"])
             send = self._send_epoch(jobp)
@@ -2339,10 +2418,19 @@ class Ctx:
         for wid in plan_ids:
             row = rows.get(wid) or {"state": "NOT_RUN", "reason": "never reached the runner"}
             if row.get("job_dir") or row.get("state") == "DONE":   # F2: a DONE wave was sent, evidence or not
-                sent += len(row.get("children") or []) or len((st["wmeta"].get(wid) or {}).get("ids") or [])
+                kids = row.get("children") or []
+                if row.get("lane_refused") == LANE_REFUSED:   # WP S (i): refused before any send: not a send
+                    kids = [c for c in kids if not (len(c) > 1 and c[1] == "NOT_SENT")]
+                    sent += len(kids)
+                else:
+                    sent += len(kids) or len((st["wmeta"].get(wid) or {}).get("ids") or [])
             self.process_wave(wid, row, False)
         st["sends"] = max(cur["sends_before"], st["sends"] - cur["budgeted"] + sent)
         accounts = summary.get("accounts") or {}
+        for acct, a in accounts.items():   # WP S (i): Muse does not hold it ACTIVE: later rounds do not plan onto it
+            if a.get("retired_kind") == "ACCOUNT_STATE" and "ACCOUNT_NOT_ACTIVE" in str(a.get("retired"))                     and acct not in st.setdefault("inactive_accounts", []):
+                st["inactive_accounts"].append(acct)
+                self.attention("ACCOUNT_NOT_ACTIVE", [], f"{acct} is not ACTIVE in Muse; later rounds route around it")
         live = any(any(c[1] in REGISTERED for c in (rows.get(w, {}).get("children") or []) if len(c) > 1) for w in plan_ids)
         summ = self._round_summary(cur, rows, plan_ids, sent, sr, rc)
         _write_json(self.D / f"round_{cur['round']}" / "summary.json", summ)
@@ -2583,8 +2671,15 @@ class Ctx:
             if not (s or v):
                 if st["held"]:
                     if self.ws_on:   # WAVE_SCHEDULER_V1: the stop deferred by reconcile_held, now that nothing else can go
-                        late = sorted({str(h.get("sid") or k) for k, h in st["held"].items()
-                                       if self.now() - h["since"] >= cfg["held_max_wait_s"]})
+                        old = [(k, h) for k, h in st["held"].items()
+                               if self.now() - h["since"] >= cfg["held_max_wait_s"]]
+                        unlooked = {h["job_dir"] for k, h in old if k not in self._late_checked}
+                        if unlooked:   # never stop on hold age alone: it may have cleared since the last check
+                            for h in st["held"].values():
+                                if h["job_dir"] in unlooked:
+                                    h["next_try"] = self.now()
+                            continue
+                        late = sorted({str(h.get("sid") or k) for k, h in old})
                         if late:
                             self.stop("STOP_HELD", f"held past held_max_wait_s and nothing else to send: "
                                       f"{','.join(late)}", late)
@@ -2609,13 +2704,13 @@ class Ctx:
                 return
             before = st["sends"]
             waves, rstop = self.build(s, v, trim=cfg["streaming"],
-                                      free=self.free_count(self.base.get("accounts") or []) if self.pull_mode else None)
+                                      free=self.free_count(self._plan_accounts()) if self.pull_mode else None)
             if st["stop"]:
                 return
             if self.spec_on and waves and not rstop:   # SPEC_TAKES_V1: accounts this round start leaves idle
                 self._defer += 1   # F1: the spares are committed by start_round's save, with current + their waves
                 try:
-                    spares = self._spares(self._leasable(self.base.get("accounts") or []) - len(waves))
+                    spares = self._spares(self._leasable(self._plan_accounts()) - len(waves))
                 finally:
                     self._defer -= 1
                 waves = waves + spares
@@ -2895,7 +2990,9 @@ def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool], producer: boo
     """A runner custody journal of any round still names job ``jd`` (or cannot be read: fail closed). Called only after
     the jobs DB proved the job settled (REGISTERED/FAILED/NOT_SENT, broker settled, no RESERVED reservation): then an
     entry of a runner that is dead is a leftover, not custody. Each round's runner resumes only its own round's journals,
-    so a runner killed in round 1 left its entry there for good (AP1 p8: KF_S505 held 2 h on a FAILED, settled job)."""
+    so a runner killed in round 1 left its entry there for good (AP1 p8: KF_S505 held 2 h on a FAILED, settled job).
+    WP S (Codex r1 H4): the autopilot runs the lane runner IN ITS OWN PROCESS and checks custody only after that runner
+    joined all its threads, so an entry owned by this very pid is a leftover too; its producer is always checked."""
     for f in D.glob("round_*/runner_custody.*.json"):
         doc = _read_json(f, None)
         if not isinstance(doc, dict):
@@ -2903,24 +3000,48 @@ def _journal_holds(D: Path, jd: str, alive: Callable[[int], bool], producer: boo
         if not any(isinstance(e, dict) and e.get("jd") == jd for e in doc.get("entries") or []):
             continue
         owner = doc.get("owner_pid")
-        if not isinstance(owner, int) or isinstance(owner, bool) or alive(owner):
+        if not isinstance(owner, int) or isinstance(owner, bool):
             return True
-        if producer and any(_producer_holds(f.parent, e, alive) for e in doc.get("entries") or []
+        own = owner == os.getpid()
+        if not own and alive(owner):
+            return True
+        if (producer or own) and any(_producer_holds(f.parent, e, alive) for e in doc.get("entries") or []
                             if isinstance(e, dict) and e.get("jd") == jd):
             return True
     return False
 
 
+def _producer_done(D: Path, jd: str, alive: Callable[[int], bool]) -> bool:
+    """WP S (Codex r1 H5): a journal names job ``jd`` and nothing it names can still send: every owner is dead (or is
+    this process, whose runner has returned), no producer is alive and no producer tree is unconfirmed. Fail closed."""
+    named = False
+    for f in D.glob("round_*/runner_custody.*.json"):
+        doc = _read_json(f, None)
+        if not isinstance(doc, dict):
+            return False
+        mine = [e for e in doc.get("entries") or [] if isinstance(e, dict) and e.get("jd") == jd]
+        if not mine:
+            continue
+        owner = doc.get("owner_pid")
+        if not isinstance(owner, int) or isinstance(owner, bool) or (owner != os.getpid() and alive(owner)):
+            return False
+        if any(_producer_holds(f.parent, e, alive) for e in mine):
+            return False
+        named = True
+    return named
+
+
 def _producer_holds(logs: Path, e: Mapping[str, Any], alive: Callable[[int], bool]) -> bool:
     """WAVE_SCHEDULER_V1 (Codex r1 H1): the dead runner's entry still holds while its producer runs or its producer tree
-    kill was not confirmed (journal flag or the runner's marker file) - the same checks as LaneRunner's startup resume."""
+    is unconfirmed (``lane_runner.producer_tree_held``) - the same checks as LaneRunner's startup resume."""
     ppid = e.get("producer_pid")
     if isinstance(ppid, int) and not isinstance(ppid, bool) and ppid > 0 and alive(ppid):
         return True
-    if e.get("tree_unconfirmed"):
-        return True
     lk = str(e.get("lease_key") or "")
-    return bool(lk) and (logs / f"tree_unconfirmed-{hashlib.sha1(lk.encode('utf-8')).hexdigest()[:16]}.flag").exists()
+    marker = logs / f"tree_unconfirmed-{hashlib.sha1(lk.encode('utf-8')).hexdigest()[:16]}.flag"
+    if not lk:   # no lease key names no marker file: the journal flags alone decide
+        return bool(e.get("tree_unconfirmed") or e.get("kill_unconfirmed"))
+    return LR.producer_tree_held(e, marker, alive)
 
 
 def _never_rerun(row: Mapping[str, Any], fingerprint: Any, planned: Any) -> bool:
@@ -2968,6 +3089,12 @@ def _made_takes(raw: Mapping[str, Any], ident: str, promoted: str = "") -> List[
 def _spec_why(row: Mapping[str, Any]) -> str:
     why = str(row.get("spec_dropped_reason") or "")
     return why if why.startswith("SPEC_FAILED") else ("SPEC_FAILED: " + why)[:420]
+
+
+LANE_REFUSED = "ACCOUNT_NOT_ACTIVE"   # the runner's ``lane_refused`` wave marker (lane_runner._attempt)
+REFUSED_UNSENT_MAX = 2   # WP S (i): refused-before-send refunds per shot before the normal attempt cap applies
+CHAIN_REFRESH_BACKOFF_S = (5.0, 15.0, 45.0)   # WP S (iv): waits between tries of a refresh that could not start
+CHAIN_REFRESH_PARK_ROUNDS = 2   # failed rounds before a parked chained shot is FLAGGED
 
 
 def _refund(it: Dict[str, Any]) -> None:

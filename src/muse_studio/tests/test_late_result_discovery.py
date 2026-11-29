@@ -490,6 +490,7 @@ class FakePage:
         self.panel_open, self.scroll_up_reveals = panel_open, scroll_up_reveals
         self.dialog = None
         self.url, self.visited, self.clicks, self.closes, self.keys, self.scripts = MUSE, [], [], 0, [], []
+        self.utc_offset = 420
         self.keyboard = _Kb(self)
 
     async def goto(self, url, **_k):
@@ -507,6 +508,10 @@ class FakePage:
             return F.activity_items(self.panel)
         if script == H.ACTIVITY_SCROLL_JS:
             return False
+        if script == getattr(H, "PAGE_UTC_OFFSET_JS", None):
+            if self.utc_offset is None:
+                raise RuntimeError("execution context was destroyed")
+            return self.utc_offset
         if script == H.TASK_DIALOG_JS:
             return F.task_dialog(self.dialog) if self.dialog is not None else None
         if script == H.CHAT_SCROLL_UP_JS:

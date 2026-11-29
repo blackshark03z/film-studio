@@ -469,6 +469,48 @@ dirs, one per destination volume.
    - for HALT_PUBLICATION_PENDING, intake also resumes the Muse halt publication under the halt-file lock (§11). The machine-wide
      pending-stop marker keeps every lane stopped meanwhile.
 
+### Stale close (`lane intake --reconcile-stale --operator ID [--dry-run]`)
+
+The audited close for a sent batch that never returned and whose broker lease is still held days later. It abandons
+the send: every child becomes `FAILED_TERMINAL / NO_RESULT_ABANDONED` (spent), the broker audits each child as
+`RECONCILE_STALE` and releases the lease. A result that arrives later is never auto-registered. Nothing is re-sent.
+
+**The live close ships disabled** (`STALE_LIVE_CLOSE_ENABLED = False`) until its review has no High finding; only
+`--dry-run` runs.
+
+1. Muse side: `pool_runner recover-result <job_dir> --stale-check` writes `<job_dir>/stale_check.json` (statuses
+   `STALE_CHECKED`, `FOUND_RESULT`, `BATCH_LOCKED`, ...). It sends nothing, never unpacks or reclassifies, but it **may
+   download** a result zip it finds into `BATCHES_V2/<batch>/` (then `FOUND_RESULT`, and the close is not allowed). It
+   holds the batch lock from the first read to the record write; `recover-result` takes the same lock for the download
+   and unpack (`reclassify` takes it again itself). The record carries what it could **not** read: scroll or read
+   errors (`scan.read_errors`), rows too short to be read as a task (`scan.unparsed`, `scan.named_items`), date groups
+   that never showed a row (`scan.collapsed_remaining`), the number of tasks that could have been opened
+   (`candidates_total`, before the open limit) and the page and machine UTC offsets.
+2. AFP side refuses unless ALL hold. The gate is coverage only: what an Activity task says is never proof of failure.
+   - the job is AMBIGUOUS and every child is held `LANE_CUSTODY_AMBIGUOUS` or `LANE_RESULT_MISSING` with no take;
+   - the lease is `ACTIVE` or `QUARANTINED_PENDING_RECONCILE`, at least 48 h old, and no process holds the batch lock;
+   - the broker's books hold no result for these children;
+   - the run is real; there is no result zip, `.mp4` or file under `verified_clips/` anywhere in the job dir, no late
+     result and no RESULT custody. With no `lane_result.json`, the dispatch receipt (leased account) and
+     `render_fingerprints.json` must show the real send. A `lane_result.json` that exists but cannot be used is not
+     "missing";
+   - the record searched exactly this job's batch id on the leased account, is at most 2 h old and was taken at least
+     2 h after the last send;
+   - no scan flag is set; **no** Activity task matched, none was a candidate and none was opened (`candidates_total`
+     and `scanned` are 0), and Muse reports no failure;
+   - the page and machine UTC offsets are both known and equal (task times are local text);
+   - the Activity read is complete and clean: end of list reached, no read error, nothing collapsed or unparsed, no row
+     naming this batch, it reached back to at least 1 h before the first send and shows **no task made since the send**
+     (with slack). So a job whose send did create a task - even one shown as Error - stays held.
+3. `<job_dir>/stale_close_audit.json` (operator, job, batch ids searched, record sha256, evidence path, lease) is
+   written before anything moves; if it cannot be written, the close is refused. It records the intent to close. The
+   broker `child_audit` rows are the record of what was settled. A settle that stops part way reports
+   `STALE_CLOSE_SETTLE_FAILED`.
+4. The gate runs again under the film locks while the close **holds the Muse batch lock**
+   (`<film>/jobs/.<batch_id>.lock`), so no stale check or recovery can change the job dir under it. `--dry-run` runs the
+   unlocked gates and decisions on a throw-away copy of the jobs DB (the real one is opened read-only, never created or
+   migrated) and changes nothing in the job, the ledger, the takes or the broker.
+
 ## 8. Output files (EXISTS unless marked)
 
 **`lane_result.json`** (**NEW**; stdout only today) — job dir

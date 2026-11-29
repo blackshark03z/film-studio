@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -205,6 +206,20 @@ class JobStore:
         if job_key:
             q, args = q + " AND job_key = ?", args + [job_key]
         return [dict(r) for r in self.read(q + " ORDER BY id", tuple(args))]
+
+
+@contextmanager
+def rehearsal_store(path: Path | str | None = None) -> Iterator[JobStore]:
+    """A ``JobStore`` on a throw-away copy of the jobs DB, for a dry run: the real one is only opened read-only, so it
+    is never created, migrated or written. Raises ``FileNotFoundError`` when there is none."""
+    real = require_test_owned(Path(path) if path else default_jobs_db())
+    if not real.is_file():
+        raise FileNotFoundError(f"no jobs DB at {real}; a dry run never creates one")
+    with tempfile.TemporaryDirectory(prefix="afp_rehearsal_", ignore_cleanup_errors=True) as tmp:
+        copy = Path(tmp) / real.name
+        with closing(sqlite3.connect(f"{real.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)) as src,                 closing(sqlite3.connect(copy)) as dst:
+            src.backup(dst)
+        yield JobStore(copy)
 
 
 def add_event(conn: sqlite3.Connection, *, film_id: str, job_key: str, kind: str, slot_id: str = "", state: str = "",

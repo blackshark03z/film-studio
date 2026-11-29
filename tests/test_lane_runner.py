@@ -3108,3 +3108,18 @@ def test_speed_t_step_enforces_timeout_with_the_real_default_runner(tmp_path):
     rc, _ = runner._step("producer", [sys.executable, "-c", "import time;time.sleep(60)"], "test",
                          runner.waves["w1"], "A", on_start=pids.append)
     assert rc == LR.EXIT_PRODUCER_TIMEOUT and len(pids) == 1
+
+
+@pytest.mark.parametrize("killed", [False, True])
+def test_speed_t_restart_intakes_a_producer_that_finished_after_its_runner_died(tmp_path, killed):
+    """Codex r2 R3: the journal a dead runner leaves while its producer runs carries tree_unconfirmed."""
+    jd = tmp_path / "film" / "jobs" / "job-w1"
+    jd.mkdir(parents=True)
+    (jd / "lane_result.json").write_text(json.dumps({"batch_id": "job-w1"}), encoding="utf-8")
+    plan = make_speed_plan(tmp_path, [wave("w2", ids=["s9"])], accounts=("A", "B"))
+    seed_journal(Path(plan["logs_dir"]), entry("w1", producer_pid=DEAD_PID, tree_unconfirmed=True, producer=True,
+                                               jd_path=str(jd), **({"kill_unconfirmed": True} if killed else {})))
+    fake = Fake()
+    out = run(plan, fake)
+    assert ("job-w1" in intake_jobs(fake)) is (not killed)
+    assert bool(out["resumed"]["held"]) is killed

@@ -109,15 +109,22 @@ def activity_items(root: Node) -> List[Dict[str, Any]]:
         if lst is None or not expanded:
             out.append({"key": "", "hkey": hkey, "group": group, "expanded": expanded, "lines": []})
             continue
+        rows = 0
         for b in [x for x in lst.walk() if x.tag == "button"]:
             lines = [s.strip() for s in b.inner_text().split("\n") if s.strip()][:4]
             lines = [s[:200] for s in lines]
-            if len(lines) < 2:
+            if not lines:
+                continue
+            rows += 1
+            if len(lines) < 2:   # kept: a row that cannot be read whole is never silently dropped
+                out.append({"key": "", "group": group, "expanded": True, "short": True, "lines": lines})
                 continue
             key = str(n)
             n += 1
             b.attrs["data-afp-activity"] = key
             out.append({"key": key, "group": group, "expanded": True, "lines": lines})
+        if not rows:
+            out.append({"key": "", "hkey": hkey, "group": group, "expanded": expanded, "lines": []})
     return out
 
 
