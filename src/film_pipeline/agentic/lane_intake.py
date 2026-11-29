@@ -1090,6 +1090,12 @@ def _lane_refused_before_ledger(ctx: Context, lane_entry: dict[str, Any] | None,
 
 
 LANE_NOT_SENT_SETTLED = "LANE_NOT_SENT_PROVEN_SETTLED"   # child reason: PREPARING + lane NOT_SENT_PROVEN + no send evidence
+# Whole-batch refusals the lane makes BEFORE the film ledger gets a PENDING_SEND (``record_before_enter``) and before any
+# job-dir ledger entry, so a missing attempt (or, on a fresh film, a missing ledger file) is expected, not suspicious.
+# ``lane reason -> lane status``. ACCOUNT_NOT_ACTIVE: ``parallel_pool_engine`` refuses when Muse's own account registry
+# does not hold the leased account ACTIVE. Add a code only after reviewing where its emitter returns; any other refusal
+# without an attempt stays held.
+LANE_REFUSED_PRE_RECORD = {"ACCOUNT_NOT_ACTIVE": "BLOCKED_NO_ACCOUNTS"}
 ADMITTED_NEVER_ACQUIRED = "ADMITTED_NEVER_ACQUIRED"        # child reason: the job was admitted but no lease was ever taken
 
 
@@ -1128,6 +1134,21 @@ def _send_traces(job_dir: Path, batch_dir: Path, request: dict[str, Any], slot: 
     return ""
 
 
+def _refused_before_record(ctx: "Context") -> bool:
+    """True when the lane result says the WHOLE batch was refused by a ``LANE_REFUSED_PRE_RECORD`` code: top-level status
+    and reason, every slot's reason, a real run with no send counted. It only waives the film-ledger attempt; the broker,
+    custody, file, receipt and job-ledger checks are the caller's and stay in force."""
+    lane = ctx.lane
+    if not isinstance(lane, dict) or lane.get("simulate") is not False:
+        return False
+    code = lane.get("reason")
+    if not isinstance(code, str) or code not in LANE_REFUSED_PRE_RECORD             or lane.get("status") != LANE_REFUSED_PRE_RECORD[code]:
+        return False
+    if lane.get("sends_by_shot") or lane.get("unconfirmed_submissions"):
+        return False
+    return all((ctx.lane_children.get(s["slot_id"]) or {}).get("reason") == code for s in ctx.request["slots"])
+
+
 def _prepared_not_sent_why(ctx: "Context", slot: dict[str, Any], custody: Any, has_files: bool, bro: dict[str, Any],
                            attempt: dict[str, Any] | None) -> str:
     """Why a PREPARING broker child is NOT proven unsent (``""`` = proven; fail closed, every line must hold). The
@@ -1139,7 +1160,8 @@ def _prepared_not_sent_why(ctx: "Context", slot: dict[str, Any], custody: Any, h
         late result or an ineligible mark;
       * the lane's own gate report (if any) shows the check was not passed and no Enter was issued;
       * no clip / receipt / batch entry / unknown or quarantined file, no dispatch receipt, no unresolved job-dir entry;
-      * the film-ledger attempt is the PENDING_SEND the lane published before the Enter (or already RESOLVED/NOT_SENT)."""
+      * the film-ledger attempt is the PENDING_SEND the lane published before the Enter (or already RESOLVED/NOT_SENT);
+        only a whole-batch refusal the lane makes before it records anything (``_refused_before_record``) has none."""
     if not (bro["phase"] == "PREPARING" and not bro["final"]):
         return "broker child is not PREPARING"
     if bro.get("passed_check") is not False:
@@ -1167,9 +1189,10 @@ def _prepared_not_sent_why(ctx: "Context", slot: dict[str, Any], custody: Any, h
     if ctx.job_marks.get(slot["slot_id"]) or ctx.job_marks_problem:
         return "the job-dir ledger carries a mark or cannot be read"
     if attempt is None:
-        return "no film-ledger attempt"
-    if not (attempt.get("status") == "PENDING_SEND"
-            or (attempt.get("status") == "RESOLVED" and attempt.get("reason") == "NOT_SENT")):
+        if not _refused_before_record(ctx):
+            return "no film-ledger attempt"
+    elif not (attempt.get("status") == "PENDING_SEND"
+              or (attempt.get("status") == "RESOLVED" and attempt.get("reason") == "NOT_SENT")):
         return f"film-ledger attempt is {attempt.get('status')}, not PENDING_SEND"
     trace = _send_traces(Path(ctx.job["job_dir_path"]), ev.batch_dir, ctx.request, slot)
     return trace
@@ -1501,6 +1524,13 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
     if final and bro["outcome"] == "NOT_SENT":
         if custody not in (None, "NOT_SENT_PROVEN") or has_files:
             return ambiguous("CONTRADICTION_NOT_SENT_WITH_EVIDENCE")
+        pre_record = (attempt is None and custody == "NOT_SENT_PROVEN" and bro.get("passed_check") is False
+                      and (ctx.ledger is not None or ctx.ledger_absent) and _refused_before_record(ctx)
+                      and not _send_traces(Path(ctx.job["job_dir_path"]), ev.batch_dir, request, slot))
+        if pre_record:   # refused before anything was recorded: there is no attempt to find or to write
+            d.evidence["lane_refusal"] = str(lane_entry.get("reason"))
+            d.state, d.reason, d.fenced = "NOT_SENT", "BROKER_COMMITTED_NOT_SENT", True
+            return d
         if ctx.ledger is None:
             # a missing/invalid ledger never establishes NOT_SENT: held, loud. The ONE exception is a lane that refused the
             # whole request before it ever wrote the ledger (see ``_lane_refused_before_ledger``): the file is then absent
@@ -1525,13 +1555,17 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
         d.state, d.reason, d.fenced = "NOT_SENT", "BROKER_COMMITTED_NOT_SENT", True
         d.ledger_status, d.ledger_reason = "RESOLVED", "NOT_SENT"
         return d
-    if ctx.ledger is None:
+    unsent_why = None   # None: the PREPARING + NOT_SENT_PROVEN shape does not apply
+    if bro["phase"] == "PREPARING" and not final and custody == "NOT_SENT_PROVEN":
+        unsent_why = _prepared_not_sent_why(ctx, slot, custody, has_files, bro, attempt)
+    # a fresh film refused before ``record_before_enter`` has no ledger FILE at all: only that fully proven shape goes on
+    if ctx.ledger is None and not (ctx.ledger_absent and unsent_why == ""):
         return ambiguous("FILM_LEDGER_UNREADABLE_OR_INVALID", detail=ctx.ledger_problem)
     # -- never passed the pre-Enter check ------------------------------------------------------------------------------
-    if bro["phase"] == "PREPARING" and not final and custody == "NOT_SENT_PROVEN":
+    if unsent_why is not None:
         # quota-out / refusal before the Enter: the broker child never left PREPARING and everything agrees that nothing was
         # sent -> settle it NOT_SENT (terminal, fenced, lease released, no cooldown) instead of holding it AMBIGUOUS
-        why = _prepared_not_sent_why(ctx, slot, custody, has_files, bro, attempt)
+        why = unsent_why
         if not why:
             proof = (f"lane intake {batch_id}: lane NOT_SENT_PROVEN ({str(lane_entry.get('reason', ''))[:60]}), broker child "
                      f"PREPARING and never passed the pre-Enter check, no clip/receipt/dispatch/provider trace for {sid}")
@@ -1539,7 +1573,8 @@ def decide_child(slot: dict[str, Any], ctx: Context) -> Decision:
 
             def not_sent() -> Decision:
                 d.state, d.reason, d.fenced = "NOT_SENT", LANE_NOT_SENT_SETTLED, True
-                d.ledger_status, d.ledger_reason = "RESOLVED", "NOT_SENT"
+                if attempt is not None:
+                    d.ledger_status, d.ledger_reason = "RESOLVED", "NOT_SENT"
                 return d
 
             if ctx.reconcile_prepared:   # all-or-nothing first: the broker settle happens once every child agrees

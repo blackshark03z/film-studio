@@ -2122,6 +2122,10 @@ class LaneRunner:
             ok, kf_detail, kf_wave = self._kf_gate(w, intake, rc_prod == 0 and not unsettled)
         verdict, out_detail, out_wave = self._outage_gate(w, intake, jd_path,
                                                           self._resend_block(rc_prod, intake))
+        refused = proven and self._account_refusal(w, intake, jd_path)   # WP S (i): refused before any send
+        if refused and out_wave is None and not self._resend_block(rc_prod, intake):
+            out_wave, reroute = self._reroute_wave(w, acct, intake)
+            out_detail = {**out_detail, **reroute}
         self._custody.pop(acct, None)
         if proven:   # intake PROVED the job settled: nothing is owed any more (anything else stays journalled)
             self._journal_drop(lease_key)
@@ -2153,9 +2157,55 @@ class LaneRunner:
             return f"retire:broker settlement of {jd} not verified ({lease_key})"
         if not proven:   # an intake error / lock / refusal: the job may still hold its lease
             return f"retire:intake did not prove {jd} settled, custody held ({lease_key})"
+        if refused:   # Muse does not hold this account ACTIVE: no later wave may lease it in this run either
+            return f"retire:{acct} is NOT_ACTIVE (the lane refused before any send: ACCOUNT_NOT_ACTIVE)"
         if rc_prod == EXIT_QUOTA_OUT:   # Muse's own quota-out: intake parked the account for a backoff
             return f"retire:Muse reported quota-out on {acct} (parked with a backoff by intake, retried after it)"
         return "done"
+
+    # ---- ACCOUNT_NOT_ACTIVE re-route (WP S item i) -------------------------------------------------------------------
+    def _account_refusal(self, w: Wave, intake: Mapping[str, Any], jd_path: str) -> bool:
+        """True when the lane refused the WHOLE video batch with ACCOUNT_NOT_ACTIVE (the leased account is not ACTIVE in
+        Muse's own registry; the engine returns before it records or sends anything) AND intake proved every child
+        NOT_SENT. Both must hold: the lane result alone never proves it (D14: only intake's proof may release a resend)."""
+        if w.kind != "video":
+            return False
+        kids = intake.get("children")
+        if not isinstance(kids, list) or not kids or any(not isinstance(k, Mapping) or k.get("state") != "NOT_SENT"
+                                                          for k in kids):
+            return False
+        try:
+            doc = json.loads((Path(jd_path) / "lane_result.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return (isinstance(doc, dict) and (doc.get("status"), doc.get("reason")) == ("BLOCKED_NO_ACCOUNTS",
+                                                                                   "ACCOUNT_NOT_ACTIVE")
+                and doc.get("simulate") is False and not doc.get("halted") and not doc.get("sends_by_shot")
+                and not doc.get("unconfirmed_submissions"))
+
+    def _reroute_wave(self, w: Wave, acct: str, intake: Mapping[str, Any]) -> Tuple[Optional[Wave], Dict[str, Any]]:
+        """The proven-unsent shots of ``w`` as a new wave for another account (next take index: a take whose attempt was
+        closed NOT_SENT is not rebound). None when the plan turned resends off, or no other account can take it (the
+        shots then stay unsent in the summary, as before)."""
+        if self.plan["outage_resend_max"] <= 0:
+            return None, {}
+        ids = [str(k.get("slot_id")) for k in intake.get("children") or [] if isinstance(k, Mapping)]
+        with self.cond:
+            others = [a for a in (w.accounts or list(self.accounts)) if a != acct and a not in w.excluded
+                      and not self.accounts[a].retired]
+            if not others or not ids:
+                return None, {"reroute_unsent": ids, "reroute_dropped": "NO_OTHER_ACCOUNT"}
+            root, n = w.resend_of or w.wave_id, 0
+            new_id = root[:37] + "_r1"
+            while new_id in self.waves:
+                n += 1
+                new_id = f"{root[:34 - len(str(n))]}-{n}_r1"
+        new = Wave(new_id, "video", ids,
+                   self._spec_args_for_resend(w.spec_args, self._free_take_index(w, ids), self._corrections_of(w.spec_args)),
+                   list(w.after), w.accounts, None, resend_of=root, resend_round=w.resend_round)
+        new.excluded.add(acct)
+        new.detail.update(resend_of=root, rerouted_from=acct)
+        return new, {"reroute": {"wave_id": new_id, "ids": ids, "from": acct}}
 
     # ---- keyframe resend (V5) --------------------------------------------------------------------------------------
     @staticmethod
