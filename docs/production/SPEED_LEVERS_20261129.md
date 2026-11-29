@@ -164,7 +164,7 @@ Saving is in wall min per film min, on s3-shaped work unless noted. Evidence: **
 | # | Lever | Saving (arithmetic) | Quality risk / guard | Ev. | Files / owner | Effort |
 |---|---|---|---|---|---|---|
 | 1 | **WP D1: ≤ 15 gens / film min** (merge beats, fewer redos on dialogue:two/ots) | video 15.4 → 6.1 with 4 accounts; stills and QC scale too. Sim row "+ WP D1": 19.6 → 10.3 | Owner-judged probe set; D3 reviewer calibration | C (plan §2, s3 38.6) + M (redo table) | `lane_plan`/compile → **WP D** | L |
-| 2 | **No mid-run re-audit**: a requeue/chain rewrite must not change the QC-read fields (`first_frame_path`, `blocking`) of shots whose takes did not change; or the QC key should hash the referenced file content instead of the path | (1684.66 + 2102.5) s / 60 / 4.22 = **15.0** on s3; sim 25.4 → 9.7 QC | None if the bytes the gates read are unchanged; guard = a unit test that a rewrite leaves the key unchanged | **M** | manifest writer on requeue → **WP S**; key change done here: `STUDIO_QC_KEY_CONTENT_V1=1` (`cli.py` `_qc_key_shot`, default OFF, 10 tests; s3copy path move: OFF 5 evals 87.0 s → ON 0 evals 1.7 s, same verdicts). **Upper bound**: the s3 rewrite may also have changed `blocking`, which stays in the key; only a pure path/byte-identical move is saved. Unreviewed by Codex (credits out) | M (key: S, done) |
+| 2 | **No mid-run re-audit**: a requeue/chain rewrite must not change the QC-read fields (`first_frame_path`, `blocking`) of shots whose takes did not change; or the QC key should hash the referenced file content instead of the path | (1684.66 + 2102.5) s / 60 / 4.22 = **15.0** on s3; sim 25.4 → 9.7 QC | None if the bytes the gates read are unchanged; guard = a unit test that a rewrite leaves the key unchanged | **M** | manifest writer on requeue → **WP S**; key change done here: `STUDIO_QC_KEY_CONTENT_V1=1` (`cli.py` `_qc_key_shot`, default OFF, 10 tests; s3copy path move: OFF 5 evals 87.0 s → ON 0 evals 1.7 s, same verdicts). **Upper bound**: the s3 rewrite may also have changed `blocking`, which stays in the key; only a pure path/byte-identical move is saved. Codex r1: 0 High, 3 Medium, all fixed (5058f41e) | M (key: S, done) |
 | 3 | **Autopilot in-run approval** (approve/requeue inside the round, no agent turn) | agent turns 42.8 / 37.8 min → **12.2 / 10.6**; sim 11.4 → 0.5 | Same approval rules; signed rows as today (`_promote` ~1102) | **M** | `lane_autopilot.py` → **WP S** | M |
 | 4 | **Live accounts 1 → 4** (quota hygiene, PARK/ERROR recovery) | sim 90.8 → 56.7 (video 22.3 → 8.7, stills 27.8 → 7.2) | none (same renders) | **M** (s3 single account) | broker/lease → **WP S** + Owner accounts | S–M |
 | 5 | **QC overlap**: QC of wave n while wave n+1 renders; final audit reuses the cache | **measured 0.9–3.1** still hideable on ap1/s2/s3 (§1); s3's other 13.4 hides by itself once ≥ 4 accounts render; sim QC 9.7 → 2.9 = qc_async (already ON in s2/s3) + accounts | byte-identical verdicts (same evaluate call) | **M** (§1 overlap table) | `qc_async` exists (`lane_runner.py:245`); default it ON + `qc_full_audit=false` base plan → **WP S** | S |
@@ -192,10 +192,10 @@ matters) after WP D1; **Acc** = needs more live accounts with quota.
 | Rank | Lever | Saving | Risk | Saving / risk | D1 | Acc | Gate before it counts | Owner |
 |---|---|---|---|---|---|---|---|---|
 | 1 | #4 live accounts 1 → 4 | 34.1 | 1 | **34.1** | – | **yes** | Owner accounts, quota hygiene | WP S + Owner |
-| 2 | #2 no mid-run re-audit (key flag) | ≤ 15.0 (upper bound) | 1 | **15.0** | – | – | Codex review of 934e4623; WP S stops rewriting `blocking` | done here (OFF) + WP S |
+| 2 | #2 no mid-run re-audit (key flag) | ≤ 15.0 (upper bound) | 1 | **15.0** | – | – | WP S stops rewriting `blocking` (Codex r1 done, fixes 5058f41e) | done here (OFF) + WP S |
 | 3 | #6 seq_decode_v1 | 8.9 today / 0.2 in the final stack | 1 | **8.9** | – | – | env ON in lane runs | done here (OFF) + WP S |
 | 4 | #3 autopilot in-run approval | 10.9 (measured 10.6–12.2) | 2 | **5.5** | – | – | same approval rules, signed rows | WP S |
-| 5 | #7a assemble_fast ON + probe-hang fix | ~6.7 s3, ~4.2 ap1, ~1.6 s2 | 2 | **3.4** | – | – | Codex review of 063663e7 | done here + project flag |
+| 5 | #7a assemble_fast ON + probe-hang fix | ~6.7 s3, ~4.2 ap1, ~1.6 s2 | 2 | **3.4** | – | – | Codex r1: 0 findings; flag ON per project | done here + project flag |
 | 6 | #1 WP D1 ≤ 15 gens / film min | 9.3 (19.6 → 10.3) | 3 | **3.1** | is D1 | – | Owner-judged probe set | WP D |
 | 7 | #9 live accounts 4 → 8 | 2.2 (after D1) | 1 | **2.2** | **yes** | **yes** | 8 accounts with quota | Owner + WP S |
 | 8 | #5 QC overlap (rest of it) | 0.9–3.1 measured (the 13.4 on s3 comes with #4) | 1 | **~2.0** | – | for the s3 ceiling | default `qc_async` ON in the base plan | WP S |
@@ -265,15 +265,16 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
   the redo latency and the QC stage; this only overstates the "today" rows.
 - Second lever in code: **qc_key_content_v1** (#2). The QC key replaces absolute paths to existing files with
   basename + sha256, so a manifest rewrite that only moves first frames / refs to byte-identical files keeps the cached
-  verdict. Basename stays in the key because KEYFRAME_DEFECT lines print it; missing files and relative paths keep the
-  path string. The 15.0 saving is an upper bound (see §1). Default OFF; **unreviewed by Codex** — no real send may
-  depend on it until reviewed.
+  verdict. After Codex r1 only reference fields are rewritten (`first_frame_path`, `extra_refs`, `ref`, `anchors`,
+  `profile_anchors`, `keyframe` and their subtrees); a path-looking string elsewhere (e.g. `prompt`, which a gate reads
+  words from) keeps its full string. Basename stays in the key because KEYFRAME_DEFECT lines print it; missing or
+  unreadable files and relative paths keep the path string. The 15.0 saving is an upper bound (see §1). Default OFF.
 - Advisor-directed limits: the job-local manifest diff is not cited as evidence; s3copy is not a golden for a full audit.
 - QC overlap was measured, not coded: the overlap (`qc_async`) already exists and ran in s2/s3; what stays visible is
   mostly the next wave waiting for this wave's verdict, so the remaining work is a WP S default (`qc_async` ON).
 - Third change in code: the **assemble_fast_v1 probe-hang fix** (063663e7). Found while measuring the warm path; it is
   in `master_assembler.py` (not P/S/D), touches only the flag-ON path, and a probe timeout already falls back to the
-  flag-OFF relift rule, so it cannot change a decided lift. **Unreviewed by Codex** (credits out).
+  flag-OFF relift rule, so it cannot change a decided lift. Codex r1: 0 findings.
 - Warm-by-default for the first assemble needs a lane/autopilot trigger (WP S); not built here. No third benchmark
   run with one changed take: the partial-warm figure (~0.6) is computed from the measured cold/warm/per-clip numbers.
 
@@ -288,11 +289,13 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
   `take_drift` plan consumes `times` exactly like the seek loop, sim float-noise wave and single-eval QC.
 - 77ebe8a6 — lever #6 re-measured after the r2 fixes.
 - 934e4623 — lever #2 flag: `QC_KEY_CONTENT_ENV`, `_qc_file_sha`, `_qc_key_shot`, branch in `_qc_cache_key`
-  (`src/muse_studio/cli.py`), `src/muse_studio/tests/test_qc_key_content_v1.py`. **Unreviewed by Codex.**
+  (`src/muse_studio/cli.py`), `src/muse_studio/tests/test_qc_key_content_v1.py`. Codex r1: 3 Medium, fixed in 5058f41e.
 - 5a1a7bc7 — lever #2 measured, handoff SHAs, Codex-unreviewed note.
 - 063663e7 — assemble_fast_v1 probe: one sink (`[aout]anullsink`), `-nostdin`, timeout `max(60, 15 × clip_dur)`
   (`master_assembler._probe_norm_luma`), test `test_probe_luma_single_sink_scaled_timeout_and_timeout_is_none`.
-  **Unreviewed by Codex.**
+  Codex r1: 0 findings.
+- 5058f41e — Codex r1 fixes for the key flag: reference-field scope (`_QC_REF_KEYS`), no sha memo, `OSError` from
+  `is_file()` kept as string; 4 new tests.
 - The commit carrying this handoff update (see `git log -1`): §1 QC-overlap and assemble tables, §2 rows #5/#7a/#7b
   and the ranked table, §3 assemble note.
 
@@ -301,6 +304,8 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
   → `145 passed in 187.67s` (after 12d9c629); `151 passed in 70.95s` (after 3a8b7bea, 28 of them in the two new test files).
 - `python -m pytest -q src/muse_studio/tests/test_qc_key_content_v1.py src/muse_studio/tests/test_take_drift_take_v1.py`
   → `54 passed in 34.70s` (after 934e4623).
+- `python -m pytest -q src/muse_studio/tests/test_qc_key_content_v1.py src/muse_studio/tests/test_take_drift_take_v1.py tests/test_gap_g4_take_qc.py`
+  → `101 passed in 43.08s` (after the Codex r1 fixes).
 - `python -m pytest -q src/muse_studio/tests/test_assemble_fast.py` → `18 passed in 188.54s` (after 063663e7).
 
 **Experiments** (scratch only, `C:/Temp/speedlane/`, copy of farmer25_s3 at `s3copy`, no Muse sends)
@@ -342,17 +347,27 @@ The line is reachable only with D1, plus either a longer film or 8 live accounts
 - Lever #2 (934e4623): review attempted, `CODEX_FAILED rc=1` — "Your workspace is out of credits". Coordinator told;
   **unreviewed by Codex**. Re-run when the coordinator reports Codex is back (prompt: scratch `codex_k1.md`).
 - 063663e7 (probe-hang fix): not sent, credits still out; review it in the same round as 934e4623.
-
+- **r1 on 934e4623 + 063663e7** (credits back; prompt scratch `codex_r1.md`, out `C:/Temp/speedlane/codex_r1_out.md`):
+  `VERDICT: 0 High 3 Medium 0 Low`, all on 934e4623; 063663e7 0 findings. Stop rule (no High in scope) → no r2.
+  Fixed in 5058f41e, each with a test in `test_qc_key_content_v1.py`:
+  - M1 a path-looking `prompt` was content-keyed, so two prompts naming byte-identical files in `plain/` vs `hand/`
+    shared a verdict although the hand gate reads the word `hand` → only reference fields are rewritten.
+  - M2 the `(path, size, mtime_ns)` sha memo returned a stale digest for a same-size, same-mtime rewrite (reachable
+    via pre-built `face_gate` anchors, which `render_fingerprint` does not re-hash) → memo removed, files hashed each
+    key build.
+  - M3 `Path.is_file()` raising `PermissionError` escaped `_qc_cache_key` and aborted the audit → caught, string kept.
+  - After the fixes the s3copy key bench is unchanged: ON on the original manifest `EVALS 0` (old ON cache still
+    hits), after the 4-path byte-identical move `WALL 1.7 EVALS 0`, PASS/PASS (`kb2.out`).
 **Open items (first is the most urgent)**
 1. Turn on `STUDIO_SEQ_DECODE_V1=1` in lane runs and qc-audit (WP S / operator), then watch the first real run's QC
    wall against this doc's per-eval numbers.
-2. Codex review of 934e4623 (key flag) when credits are back; only then enable `STUDIO_QC_KEY_CONTENT_V1=1`. The WP S
+2. `STUDIO_QC_KEY_CONTENT_V1=1` is reviewed (r1 + fixes 5058f41e) and can be enabled by WP S / the operator. The WP S
    manifest writer should still stop rewriting `blocking` on unchanged shots — the flag does not cover that.
 3. Parallel ffprobe under load returned `0xC0000142` and produced 95 false REJECTs in a full parallel qc-audit on the
    copy: a false-reject risk for `qc_parallel_v1` (#8) — needs a retry or a lower ffprobe concurrency (S2 follow-up).
 4. `cli.py:2191` print raises `UnicodeEncodeError` under cp1252 after the report is written; run with
    `PYTHONIOENCODING=utf-8` until fixed.
-5. Before any real run sets `world_rules.assemble_fast_v1=true`: Codex review of 063663e7 (without it, a cold
-   assemble can burn 600 s per tag/card clip on the probe hang).
+5. Real runs that set `world_rules.assemble_fast_v1=true` must include 063663e7 (Codex r1: 0 findings); without it a
+   cold assemble can burn 600 s per tag/card clip on the probe hang.
 6. In-run approval (#3), QC overlap default (#5), per-scene assemble pre-warm (#7b), live accounts (#4, #9) → WP S;
    D1 and coverage (#1, #12) → WP D.
