@@ -55,6 +55,18 @@ def test_a_refresh_that_never_starts_parks_only_the_chain_and_the_rest_goes_on(t
     assert "CHAIN_REFRESH_PARKED" in _attention(w)
 
 
+def test_a_refresh_that_times_out_is_not_retried_as_a_series_and_only_parks_the_chain(tmp_path, monkeypatch):
+    got = AP.take_chaining.refresh("p", cmd=lambda argv: (127, "TimeoutExpired: 600 s"), py="py")
+    assert got["transient"] is True and got["timed_out"] is True
+    w = _chain_world(tmp_path)
+    rf = Refresh(w, [dict(got) for _ in range(20)])
+    monkeypatch.setattr(AP.take_chaining, "refresh", rf)
+    w.go()
+    st = w.state()
+    assert st["stop"] in ("", None) and st["video"]["V2"]["status"] == "FLAGGED"
+    assert len(rf.calls) <= 4 and not [s for s in w.clock.sleeps if s in AP.CHAIN_REFRESH_BACKOFF_S]
+
+
 def test_a_refresh_error_that_is_not_a_start_failure_still_stops_the_run(tmp_path, monkeypatch):
     w = _chain_world(tmp_path)
     rf = Refresh(w, [{"error": "MANIFEST_CHANGED"}, {"error": "NO_MANIFEST"}])

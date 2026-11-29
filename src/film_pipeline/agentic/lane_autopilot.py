@@ -293,7 +293,9 @@ class _TakeChainingBridge:
             # WP S (iv): a process that could not start (Windows 0xC0000142 loader init failure, CreateProcess OSError) says
             # nothing about the manifest: the caller backs off and tries again instead of stopping the run
             transient = LR.is_spawn_failure(rc) or rc == 127
-            return {"error": f"EXIT_{rc}: {(out or '').strip()[:160]}", **({"transient": True} if transient else {})}
+            slow = rc == 127 and (out or "").startswith("TimeoutExpired")   # each try already cost the full timeout
+            return {"error": f"EXIT_{rc}: {(out or '').strip()[:160]}", **({"transient": True} if transient else {}),
+                    **({"timed_out": True} if slow else {})}
         if not isinstance(doc, dict) or (
             not doc.get("error")
             and not (
@@ -1534,7 +1536,8 @@ class Ctx:
                 break
             # MANIFEST_CHANGED = another writer between read and lock: one more try. A refresh that could not even start
             # (WP S iv, 0xC0000142) is retried with a backoff, a few times, before this round gives up on it.
-            transient = bool(res.get("transient"))
+            # a timed-out refresh gets no backoff series (each try costs the whole command timeout), only the second try
+            transient = bool(res.get("transient")) and not res.get("timed_out")
             if tries >= (1 + len(CHAIN_REFRESH_BACKOFF_S) if transient else 2):
                 break
             if transient:
