@@ -402,6 +402,12 @@ def test_carrier_gate_keeps_missing_carrier_open_until_every_high_fact_is_on_scr
     assert "'notice'" in errs[0] and "'auction'" in errs[0] and "'$24,800'" not in errs[0]
 
 
+def test_carrier_gate_follows_a_merged_missing_carrier_beat():
+    after = [dict(b, beat_id="B001__mf_merge") for b in _fact_beats(None)]
+    errs = pd.carrier_gate(_fact_beats(None), after, {"characters": []}, missing_beats=["B001"])
+    assert len(errs) == 1 and errs[0].startswith("B001: MISSING_CARRIER stays open")
+
+
 def test_carrier_gate_accepts_facts_split_across_two_captions():
     """A fact counts wherever it is carried: a list too long for one caption is split, never dropped."""
     after = _fact_beats("$24,800 IN 30 DAYS", "FINAL NOTICE: PUBLIC AUCTION")
@@ -499,3 +505,21 @@ def test_log_answer_records_attempt_verdict_and_wall(tmp_path):
     r1, r2 = st["answers"]
     assert (r1["round"], r1["attempt"], r1["verdict"], r1["errors"], r1["wall_s"]) == (1, 1, "rejected", 2, 754.5)
     assert (r2["attempt"], r2["verdict"]) == (2, "accepted")
+
+
+def test_director_task_lists_s1_findings_and_counts_s2(tmp_path, monkeypatch):
+    """WP P round 2 (speed, opt-in): S2 advisories leave the director task as a per-class count."""
+    P, _, _ = _finished(tmp_path)
+    monkeypatch.setattr(pd, "TASK_S2_DETAIL", False)   # opt-in: S2 carries director continuity work
+    fs = [{"key": "code|RED_SHOT_OPEN|B001|-", "s": "S1", "severity": "HARD", "class": "RED_SHOT_OPEN",
+           "beat_id": "B001", "finding": "s1 finding text"},
+          {"key": "code|AXIS_TEXT_CONFLICT|B002|-", "s": "S2", "severity": "WARN", "class": "AXIS_TEXT_CONFLICT",
+           "beat_id": "B002", "finding": "s2 finding text"},
+          {"key": "code|AXIS_TEXT_CONFLICT|B003|-", "s": "S2", "severity": "WARN", "class": "AXIS_TEXT_CONFLICT",
+           "beat_id": "B003", "finding": "s2 finding text"}]
+    t = pd.write_director_task(P, 1, fs).read_text(encoding="utf-8")
+    assert "## Open findings (1)" in t and "s1 finding text" in t and "s2 finding text" not in t
+    assert "Advisory S2 findings not listed (2; they do not block): AXIS_TEXT_CONFLICT x2" in t
+    monkeypatch.setattr(pd, "TASK_S2_DETAIL", True)
+    t = pd.write_director_task(P, 1, fs).read_text(encoding="utf-8")
+    assert "## Open findings (3)" in t and "Advisory S2" not in t

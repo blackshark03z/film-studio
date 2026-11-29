@@ -406,7 +406,9 @@ def carrier_gate(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[st
                         + ", ".join(f"{f['kind']} '{f['text']}'" for f in lost)
                         + "; keep it readable on screen (scene_card_overlay)")
     for bid in missing_beats:
-        left = [f for f in f1.get(bid, []) if f["kind"] in _sfa.HIGH_KINDS and not any(_sfa._carries(f, t) for t in t1)]
+        # a beat merged or split away keeps its facts: judge the narration it had before the patch
+        facts = f1[bid] if bid in f1 else f0.get(bid, [])
+        left = [f for f in facts if f["kind"] in _sfa.HIGH_KINDS and not any(_sfa._carries(f, t) for t in t1)]
         if left:
             errs.append(f"{bid}: MISSING_CARRIER stays open: " + ", ".join(f"{f['kind']} '{f['text']}'" for f in left)
                         + f" carried by no caption or line; put each in scene_card_overlay in the source's words (at "
@@ -1160,6 +1162,10 @@ Write ONLY this JSON file: {answer}
 """
 
 
+TASK_S2_DETAIL = True    # WP P round 2: False = the task lists S1 findings only (S2 as a per-class count); off by default:
+#   S2 holds director continuity work (weather, travel edges, custody, day/night), see WP_P_PREPROD_CONVERGE.md
+
+
 def _beat_line(b: Mapping[str, Any], shots: Mapping[str, List[str]]) -> str:
     spoken = b.get("dialogue") or b.get("narration") or ""
     who = (f"{b.get('speaker')} -> {b.get('addressee')} (listener {b.get('listener_anchor', '-')} "
@@ -1205,10 +1211,20 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
     lines += [f"- {s['id']} [{s.get('chapter_id', '')}] {s['text']}" for s in segs]
     lines += ["", "## Beats (film order)", ""]
     lines += [_beat_line(b, shots) for b in beats]
-    lines += ["", f"## Open findings ({len(findings)}) - key | severity | finding", ""]
+    # WP P round 2 (speed): only S1 findings block the gate; S2 advisories cost task size and director ops without
+    # moving the verdict, so the task lists them as a count per class (TASK_S2_DETAIL = True lists them again)
+    listed = [f for f in findings if TASK_S2_DETAIL or f.get("s") == "S1"]
+    rest: Dict[str, int] = {}
+    for f in findings:
+        if f not in listed:
+            rest[str(f.get("class") or "?")] = rest.get(str(f.get("class") or "?"), 0) + 1
+    lines += ["", f"## Open findings ({len(listed)}) - key | severity | finding", ""]
     lines += [f"- `{f['key']}` | {f['s']} ({f.get('severity')}) | {f.get('finding')}"
               + (f" | lens patch proposal: {json.dumps(f['patch'], ensure_ascii=False)}" if f.get("patch") else "")
-              for f in findings] or ["- none"]
+              for f in listed] or ["- none"]
+    if rest:
+        lines += ["", f"Advisory S2 findings not listed ({sum(rest.values())}; they do not block): "
+                  + ", ".join(f"{k} x{v}" for k, v in sorted(rest.items()))]
     if _sfguard.enabled(bible) and any(f.get("class") == _sfguard.CODE for f in findings):
         lines += ["", *_sfguard.task_lines(bible)]
     if _a1.enabled(bible) and any(f.get("class") in _a1.CODES for f in findings):
