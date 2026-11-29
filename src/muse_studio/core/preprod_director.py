@@ -1298,6 +1298,10 @@ def _log_answer(st: Dict[str, Any], kind: str, task: Path, ans: Path, errs: Sequ
                  "wall_s": round(t1 - t0, 1) if t0 is not None else None, "mtime": mt})
 
 
+def _lens_reject_key(st: Mapping[str, Any], name: str) -> str:
+    return f"r{int(st.get('round', 0)):02d}/{name}"
+
+
 def _state_path(project_dir: Path) -> Path:
     return director_dir(project_dir) / "auto_state.json"
 
@@ -1580,8 +1584,10 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
                 tasks = []
                 for t in P._read_json(R.review_dir(project_dir) / "review_state.json")["lens_tasks"]:
                     if Path(t["answer"]).name in rej:
-                        n = st["rejects"].get(Path(t["answer"]).name, 0) + 1
-                        st["rejects"][Path(t["answer"]).name] = n
+                        # lens answer names repeat every round: MAX_REJECTS counts per round, not per film
+                        rk = _lens_reject_key(st, Path(t["answer"]).name)
+                        n = st["rejects"].get(rk, 0) + 1
+                        st["rejects"][rk] = n
                         if n > MAX_REJECTS:
                             _save_state(project_dir, st)
                             return fail(EXIT_REJECTED, f"lens answer {Path(t['answer']).name} rejected {n} times: "

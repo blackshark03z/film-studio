@@ -540,3 +540,11 @@ def test_director_task_lists_s1_findings_and_counts_s2(tmp_path, monkeypatch):
     monkeypatch.setattr(pd, "TASK_S2_DETAIL", True)
     t = pd.write_director_task(P, 1, fs).read_text(encoding="utf-8")
     assert "## Open findings (3)" in t and "Advisory S2" not in t
+
+
+def test_lens_reject_cap_counts_per_round():
+    """Lens answer names repeat every review round: two rejections in r00 and two in r01 are 2 + 2, not 4 (the
+    film-wide count reached MAX_REJECTS in arm b2 after one director round)."""
+    assert pd._lens_reject_key({"round": 0}, "review_continuity_CH01.json") == "r00/review_continuity_CH01.json"
+    assert pd._lens_reject_key({"round": 1}, "review_continuity_CH01.json") != \
+        pd._lens_reject_key({"round": 0}, "review_continuity_CH01.json")
