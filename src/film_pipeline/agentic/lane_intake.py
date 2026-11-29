@@ -105,6 +105,7 @@ STALE_AUDIT_NAME = "stale_close_audit.json"
 STALE_MIN_LEASE_AGE_S = 48 * 3600.0
 STALE_RECORD_MAX_AGE_S = 24 * 3600.0            # an older check says nothing about today's Activity list
 STALE_COVERAGE_MARGIN_S = 3600.0                # Activity times are the page's local clock, to the minute
+STALE_SEND_SLACK_S = 180.0   # Activity times have minute precision: a task this close before the send may be its own
 STALE_LEASE_STATES = ("ACTIVE", "QUARANTINED_PENDING_RECONCILE")
 STALE_OPEN_REASONS = ("LANE_CUSTODY_AMBIGUOUS", "LANE_RESULT_MISSING")
 STALE_REOPEN = "STALE_CLOSE"                    # ``_write_decisions`` token: re-opens children held for either reason
@@ -1452,30 +1453,30 @@ def _positive_epoch(value: Any) -> float | None:
 
 
 def _stale_scan_problem(rec: dict[str, Any], batch_id: str, first_send: float) -> tuple[str, str]:
-    """``(why not, evidence path)`` for what the Activity scan proves about THIS batch (tasks of other batches are never
-    evidence). Two ways only. ``error_task``: every task naming this batch was opened and is an unambiguous Error that
-    names it. ``coverage``: no task names it, and a clean scan read the whole list back to an hour before the first send.
-    In both, no task may be left ambiguous, unread, unopened or unfinished."""
+    """``(why not, evidence path)`` for what the Activity read proves about THIS batch. One way only, ``coverage``: the
+    whole list was read without an error, in the machine's own time zone, back to an hour before the first send, and the
+    account shows NO task made from 3 minutes before that send on (the lease is exclusive, so such a task would be
+    unexplained). No opened task is ever interpreted: one that names this batch, errored or not, may stand for a result
+    nobody verified, so any candidate or named task refuses. Tasks of other batches are never evidence either way."""
     flags = rec.get("inconclusive")
     needed = ("ambiguous", "unread", "unopened_named", "named_unresolved", "unfinished")
     if not isinstance(flags, dict) or any(k not in flags for k in needed):
         return "the scan flags (inconclusive) are missing", ""
-    bad = sorted(k for k, v in flags.items() if k != "named_unresolved" and v is not False)
+    bad = sorted(k for k, v in flags.items() if v is not False)
     if bad:
         return f"the scan was inconclusive ({', '.join(bad)[:100]})", ""
     matched = rec.get("matched")
-    if not isinstance(matched, list) or not all(isinstance(m, dict) for m in matched):
-        return "the scan's matched list is missing or malformed", ""
-    named = [m for m in matched if m.get("names_batch") is not False]
-    if named:
-        for m in named:
-            if not (m.get("names_batch") is True and m.get("badge") == "Error" and m.get("opened") is True
-                    and m.get("ambiguous") is False and batch_id in str(m.get("status") or "")):
-                return ("every task naming this batch must be an opened, unambiguous Error task whose status names it; "
-                        "one is not such an error"), ""
-        return "", "error_task"
-    if flags.get("named_unresolved") is not False:
-        return "the scan was inconclusive (named_unresolved) and no Error task names this batch", ""
+    counts = (rec.get("candidates_total"), rec.get("scanned"))
+    if not isinstance(matched, list) or any(type(c) is not int or c < 0 for c in counts):
+        return "the record does not count its candidate tasks (candidates_total / scanned / matched)", ""
+    if matched or any(counts):
+        return (f"the page has a candidate task for this send ({max(len(matched), *counts)} candidate(s)): a task "
+                "since the send or naming the batch is never read as no result"), ""
+    if rec.get("muse_failure") is not None:
+        return "the record holds a muse_failure although no task was opened", ""
+    page, host = rec.get("page_utc_offset_min"), rec.get("host_utc_offset_min")
+    if type(page) is not int or type(host) is not int or page != host:
+        return "the page and this machine do not show the same time zone, so the task times prove nothing", ""
     scan = rec.get("scan")
     if not isinstance(scan, dict):
         return "the record has no scan coverage (scan)", ""
@@ -1488,6 +1489,8 @@ def _stale_scan_problem(rec: dict[str, Any], batch_id: str, first_send: float) -
         return "the scan saw no Activity item (items)", ""
     if scan.get("list_end") is not True:
         return "the scan did not reach the end of the Activity list (list_end)", ""
+    if count("read_errors") != 0:
+        return "reading the Activity list failed at least once (read_errors)", ""
     if count("collapsed_remaining") != 0:
         return "the scan left groups collapsed (collapsed_remaining)", ""
     if count("unparsed") != 0:
@@ -1498,6 +1501,9 @@ def _stale_scan_problem(rec: dict[str, Any], batch_id: str, first_send: float) -
     if oldest is None or oldest > first_send - STALE_COVERAGE_MARGIN_S:
         return ("the oldest item the scan read (oldest_epoch) is not at least 1 h before the first send: "
                 "the list does not cover it"), ""
+    newest = _positive_epoch(scan.get("newest_epoch"))
+    if newest is None or newest >= first_send - STALE_SEND_SLACK_S:
+        return "the newest item (newest_epoch) does not show that no task was made since the send", ""
     return "", "coverage"
 
 

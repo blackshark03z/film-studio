@@ -2,7 +2,7 @@
 whose result never came, held for days (3 real cases: ap5 / ap6 / s2can3 of farmer25_s2). It reuses the D29c close
 (children FAILED_TERMINAL / NO_RESULT_ABANDONED, broker RECONCILE_STALE, lease RELEASED) with its own, stricter gates:
 the lease is older than 48 h, Muse's read-only ``recover-result --stale-check`` searched THIS job's own batch id and left
-``stale_check.json`` (a scan that provably covered the send time, or an opened Error task naming the batch), nothing is on
+``stale_check.json`` (a complete Activity read that reached back past the send and shows no task made since it), nothing is on
 disk, nobody holds the batch lock, and an audit record is written before anything is released.
 Fixtures only (tmp dirs and databases)."""
 from __future__ import annotations
@@ -51,8 +51,8 @@ def _audit(w, action=ACTION):
 
 def _scan(sent, **over):
     scan = {"items": 26, "list_end": True, "rounds": 7, "collapsed_remaining": 0, "unparsed": 0,
-            "oldest_epoch": sent - 5 * 86400, "oldest_group": "Nov 20", "newest_epoch": sent + 7 * 86400,
-            "named_items": 0}
+            "oldest_epoch": sent - 5 * 86400, "oldest_group": "Nov 20", "newest_epoch": sent - 4000,
+            "named_items": 0, "read_errors": 0}
     scan.update(over)
     return scan
 
@@ -104,12 +104,13 @@ def _write_rec(w, now, *, path="A", **over):
     rec = {"schema": 1, "status": "STALE_CHECKED", "batch_id": batch_id, "account_id": w.request["account_id"],
            "result_zip": f"{batch_id}_result.zip", "batch_ids_searched": [batch_id], "checked_epoch": checked,
            "checked_at": _iso(checked), "send_epochs": [sent], "lane_result_present": (w.job_dir / "lane_result.json").exists(),
-           "chat_url_checked": False}
+           "chat_url_checked": False, "page_utc_offset_min": 420, "host_utc_offset_min": 420}
     if path == "A":   # ap5: 26 Activity tasks listed back past the send, none of them this batch's
-        rec.update(inconclusive=dict(FLAGS), scanned=0, candidates=0, activity_items=26, scan=_scan(sent), matched=[],
-                   muse_failure=None)
+        rec.update(inconclusive=dict(FLAGS), scanned=0, candidates=0, candidates_total=0, activity_items=26,
+                   scan=_scan(sent), matched=[], muse_failure=None)
     else:             # s2can3: one opened task names the batch and ended in Error
-        rec.update(inconclusive={**FLAGS, "named_unresolved": True}, scanned=1, candidates=1, activity_items=3,
+        rec.update(inconclusive={**FLAGS, "named_unresolved": True}, scanned=1, candidates=1, candidates_total=1,
+                   activity_items=3,
                    scan=_scan(sent, items=3, list_end=False, named_items=1), matched=[_error_item(batch_id)],
                    muse_failure=None)
     rec.update(over)
@@ -182,18 +183,9 @@ def test_ap6_a_job_with_no_lane_result_and_an_active_lease_closes_on_the_receipt
     assert not (w.job_dir / "lane_result.json").exists()   # the close never invents a lane result
 
 
-def test_s2can3_an_opened_error_task_that_names_the_batch_closes_the_job(tmp_path):
-    w, now = _stale_world(tmp_path, path="N")
-    out = _stale(w, now)
-    assert out["ok"], out
-    assert set(states(w).values()) == {("FAILED_TERMINAL", "NO_RESULT_ABANDONED")}
-    assert _lease_state(w) == "RELEASED"
-    assert all("path=error_task" in r[2] for r in _audit(w))
-
-
 def test_a_quarantined_lease_is_still_held_so_the_close_releases_it_and_records_that_state(tmp_path):
     """ap5 and s2can3 shape: the broker already moved the lease to QUARANTINED_PENDING_RECONCILE (tmp DB fixture)."""
-    w, now = _stale_world(tmp_path, path="N")
+    w, now = _stale_world(tmp_path)
     with sqlite3.connect(w.broker.db_path) as conn:
         conn.execute("UPDATE leases SET state = ? WHERE lease_key = ?", (B.UNCERTAIN, w.lease_key))
     out = _stale(w, now)
@@ -239,6 +231,9 @@ def test_without_an_operator_it_is_refused(tmp_path):
     ({"named_items": 1}, "named"),
     ({"oldest_epoch": None}, "oldest"),
     ({"oldest_epoch": "recent"}, "oldest"),
+    ({"read_errors": 1}, "read_errors"),
+    ({"read_errors": None}, "read_errors"),
+    ({"newest_epoch": None}, "newest"),
 ])
 def test_a_scan_that_did_not_provably_cover_the_send_is_refused(tmp_path, over, needle):
     w, now = _stale_world(tmp_path, path="A")
@@ -269,32 +264,65 @@ def test_any_inconclusive_flag_blocks_the_coverage_proof(tmp_path, flag):
     _refused(w, now, flag)
 
 
+# ---- a task on the page is never read as "no result" (stale review H1, H2, H4) -------------------------------------------
+def test_s2can3_an_error_task_that_names_the_batch_keeps_the_job_held(tmp_path):
+    """The real s2can3 task: badge Error, "Failed to find <batch> result files", five other batch ids and no failure Muse
+    can attribute. Reading it as "no result exists" is a judgement this gate does not make."""
+    w, now = _stale_world(tmp_path, path="N")
+    _refused(w, now, "named_unresolved")
+
+
+@pytest.mark.parametrize("over", [{}, {"failure": "task_error", "other_batches": []}, {"badge": "Complete"},
+                                  {"opened": False}])
+def test_any_task_that_names_the_batch_refuses_even_with_every_flag_clear(tmp_path, over):
+    """One conclusive Error task used to mask a second, unverified task naming the batch."""
+    w, now = _stale_world(tmp_path)
+    _write_rec(w, now, matched=[_error_item(w.request["batch_id"], **over)], scanned=1, candidates=1,
+               candidates_total=1)
+    _refused(w, now, "task")
+
+
+def test_an_opened_task_made_since_the_send_refuses_even_when_it_shows_only_other_batches(tmp_path):
+    """The lease is exclusive: a task this account made after the send is unexplained, and its view may not show our id."""
+    w, now = _stale_world(tmp_path)
+    other = _error_item("bbbbbbbbbbbb", names_batch=False, other_batches=["bbbbbbbbbbbb"])
+    _write_rec(w, now, matched=[other], scanned=1, candidates=1, candidates_total=1)
+    _refused(w, now, "task")
+
+
 @pytest.mark.parametrize("over", [
-    {"badge": "Complete"}, {"badge": "Running"}, {"opened": False}, {"ambiguous": True},
-    {"status": "Failed to find aaaaaaaaaaaa result files"},       # another batch's id: not evidence about this job
-    {"status": "Rendering your shots"},
+    {"candidates_total": 41}, {"candidates_total": None}, {"candidates_total": False}, {"scanned": 1},
+    {"scanned": None}, {"matched": None},
 ])
-def test_an_error_task_that_does_not_prove_this_batch_failed_is_refused(tmp_path, over):
-    w, now = _stale_world(tmp_path, path="N")
-    rec = json.loads((w.job_dir / "stale_check.json").read_text(encoding="utf-8"))
-    _write_rec(w, now, path="N", matched=[_error_item(w.request["batch_id"], **over)])
-    _refused(w, now)
-    assert rec["batch_id"] == w.request["batch_id"]
+def test_candidates_that_were_not_all_opened_or_not_counted_refuse(tmp_path, over):
+    """--max-chats cuts the list: the record must say how many candidates there were before the cut."""
+    w, now = _stale_world(tmp_path)
+    _write_rec(w, now, **over)
+    _refused(w, now, "candidate")
 
 
-def test_a_second_task_naming_the_batch_that_is_not_an_error_keeps_the_job_held(tmp_path):
-    w, now = _stale_world(tmp_path, path="N")
-    twin = _error_item(w.request["batch_id"], badge="Complete", status="All done")
-    _write_rec(w, now, path="N", matched=[_error_item(w.request["batch_id"]), twin])
-    _refused(w, now, "error")
+def test_a_muse_failure_in_the_record_is_not_a_clean_page(tmp_path):
+    w, now = _stale_world(tmp_path)
+    _write_rec(w, now, muse_failure={"reason": "task_error"})
+    _refused(w, now, "muse_failure")
 
 
-def test_other_batches_on_the_page_are_not_evidence_for_this_job(tmp_path):
-    """Only an item that names THIS batch counts: an Error item that names someone else's batch proves nothing here."""
-    w, now = _stale_world(tmp_path, path="N")
-    _write_rec(w, now, path="N", matched=[_error_item("bbbbbbbbbbbb", names_batch=False)],
-               inconclusive={**FLAGS, "named_unresolved": True})
-    _refused(w, now)
+@pytest.mark.parametrize("after", [-60.0, 0.0, 7 * 86400.0])
+def test_an_activity_task_of_any_kind_since_the_send_refuses(tmp_path, after):
+    """``newest_epoch`` covers tasks outside the candidate window (more than 6 h after the send)."""
+    w, now = _stale_world(tmp_path)
+    sent = _lease(w)[0] + 60.0
+    _write_rec(w, now, scan=_scan(sent, newest_epoch=sent + after))
+    _refused(w, now, "since the send")
+
+
+@pytest.mark.parametrize("over", [{"page_utc_offset_min": -480}, {"page_utc_offset_min": None},
+                                  {"host_utc_offset_min": None}, {"page_utc_offset_min": 420.0}])
+def test_page_times_read_in_another_time_zone_prove_nothing(tmp_path, over):
+    """Activity labels carry no zone: parsed on a machine in another zone they can seem to reach past the send."""
+    w, now = _stale_world(tmp_path)
+    _write_rec(w, now, **over)
+    _refused(w, now, "time zone")
 
 
 @pytest.mark.parametrize("over,needle", [
