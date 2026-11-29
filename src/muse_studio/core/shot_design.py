@@ -229,12 +229,12 @@ def _strip_positions(prompt: str, names: Mapping[str, Sequence[str]]) -> str:
 
 # ================================================================================================= openings from frame
 _OPEN_PROMPT = (
-    "Image 1 is the first frame of a film shot. Write ONE plain sentence (at most 70 words) that states, for every "
-    "visible person, where they are in the frame (screen-left / centre / screen-right, foreground / background), their "
-    "posture, which way they look, what their hands do, any prop they hold and whether the mouth is closed; then name "
-    "the story props visible in the frame and where they are. Use these names: {names}. Visible facts only: no camera "
-    "words, no story, no feelings beyond the visible facial expression, no quotation marks, no brackets. Output the "
-    "sentence only.")
+    "Image 1 is the first frame of a film shot. Write ONE plain sentence (at most 50 words, under 380 characters) "
+    "that states, for every visible person, where they are in the frame (screen-left / centre / screen-right, "
+    "foreground / background), their posture, which way they look, what their hands do, any prop they hold and "
+    "whether the mouth is closed; then name the story props visible in the frame and where they are. Use these "
+    "names: {names}. Visible facts only: no camera words, no story, no feelings beyond the visible facial "
+    "expression, no quotation marks, no brackets. Output the sentence only.")
 
 
 def _resolve(project: Path, raw: Any) -> Optional[Path]:
