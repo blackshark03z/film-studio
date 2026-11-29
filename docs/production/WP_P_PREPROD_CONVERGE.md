@@ -41,18 +41,19 @@ agent of each parallel wave (786 s) and the 11 `auto` runs (117 s).
 r00 -> r01: 57 keys (S1 21 / S2 36) -> 16 (S1 7 / S2 9); 52 cleared, 5 repeat, 11 new. 3 S2 waived by the director.
 
 Open S1 (7, all lens). **Every lens wrote these as WARN except B046 (HARD).** `_s1_judge` promotes an S1 class to HARD
-whatever severity the lens gives. **5 of the 7 carried a lens patch, and the r01 gate applied it** (`lens_patch_r01.json`
-has ops on B005, B028, B035, B043, B046). They are open only because the patched beats are never reviewed again.
-B010 (must_show) and B044 have no patch.
+whatever severity the lens gives. **Correction (round 4b):** the 5 S1 rows on B005, B028, B035, B043, B046 each carried
+a patch, but their own patch was **refused as a clash** (`_CLASH_NOTE`): the r01 gate applied another lens's patch to
+the same beat field instead (continuity on all 5, plus generability on B028; `lens_patch_r01.json`). The beats were
+changed after the lenses saw them, and nothing reviewed them again. B010 and B044 have no patch (cause in round 4b).
 
 | Key | vs r00 |
 |---|---|
-| story_flow PROP_CUSTODY B005 (the mug appears with no handover) | repeat; lens patch applied |
-| story_flow PROP_CUSTODY B028 (Bryce's belt is missing in B028 and present from B030 on) | new; lens patch applied |
-| story_flow UNEXPLAINED_APPEARANCE B035 (Bryce sits in B034, stands in B035) | new; lens patch applied |
-| story_flow PROP_STATE_PADLOCK_JUMP B043 (padlock already open, the unlocking is never shown) | new; replaces r00's B043 KEY_UNPLANTED + PROP_STATE_CHANGE_MID_SHOT; lens patch applied |
+| story_flow PROP_CUSTODY B005 (the mug appears with no handover) | repeat; own patch refused as a clash, another lens patch applied |
+| story_flow PROP_CUSTODY B028 (Bryce's belt is missing in B028 and present from B030 on) | new; own patch refused as a clash, another lens patch applied |
+| story_flow UNEXPLAINED_APPEARANCE B035 (Bryce sits in B034, stands in B035) | new; own patch refused as a clash, another lens patch applied |
+| story_flow PROP_STATE_PADLOCK_JUMP B043 (padlock already open, the unlocking is never shown) | new; replaces r00's B043 KEY_UNPLANTED + PROP_STATE_CHANGE_MID_SHOT; own patch refused as a clash, another lens patch applied |
 | generability HAND_ON_SMALL_PROP B010 (hand tightening on the mug, must_show beat) | new; no patch |
-| generability HANDS_SMALL_PROP_STATE_CHANGE B046 (bare hand into a glove) | new key; same defect as r00's PROP_STATE_CHANGE_MID_SHOT B046; lens patch applied |
+| generability HANDS_SMALL_PROP_STATE_CHANGE B046 (bare hand into a glove) | new key; same defect as r00's PROP_STATE_CHANGE_MID_SHOT B046; own patch refused as a clash, another lens patch applied |
 | generability TEXT_NUMBER_ON_PROP B044 (patch number, dog tags) | new; no patch |
 
 The continuity lens flagged B005 and B028 in r01 too, and B035 under another class. It also wrote WARN with a patch for each.
