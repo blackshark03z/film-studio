@@ -304,6 +304,11 @@ def lane_onboard(muse_film: str | Path, *, cap: str | None, film_id: str | None 
 
 def _lane(args: argparse.Namespace) -> int:
     """``afp-film lane``: S2-lite jobs and intake, synchronous. Exit 0 ok, 1 needs attention, 2 usage, 3 refused/error."""
+    stray = [flag for flag, used in (("--reconcile-stale", args.reconcile_stale), ("--operator", args.operator),
+                                     ("--dry-run", args.dry_run)) if used]
+    if stray and args.verb != "intake":   # a silently ignored --dry-run would turn a rehearsal into a real run
+        _emit({"ok": False, "code": "USAGE", "reason": f"{', '.join(stray)} applies to 'lane intake' only"})
+        return 2
     if args.verb == "record-attempt":   # the lane's locked check-and-record: no job store, no token, no broker call
         return _lane_record_attempt(args)
     import sqlite3

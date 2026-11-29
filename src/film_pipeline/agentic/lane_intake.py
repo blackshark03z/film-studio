@@ -99,6 +99,7 @@ NO_RESULT_RECORD_NAME = "no_result_check.json"
 NO_RESULT_MIN_AGE_S = 2 * 3600.0
 # WP S: ``--reconcile-stale`` is the operator's audited close for a job whose lease has been stuck for days. It reuses the
 # no-result custody (FAILED_TERMINAL / NO_RESULT_ABANDONED, spent) behind its own, separate evidence gate.
+STALE_LIVE_CLOSE_ENABLED = False   # a live close releases a lease for good: on only after a review with no High finding
 STALE_RECORD_NAME = "stale_check.json"          # Muse ``pool_runner recover-result --stale-check``
 STALE_AUDIT_NAME = "stale_close_audit.json"
 STALE_MIN_LEASE_AGE_S = 48 * 3600.0
@@ -2227,6 +2228,10 @@ def intake_job(ref: str, *, store: JobStore | None = None, broker_db: Path | str
         return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "changed": False,
                 "reason": "--reconcile-prepared, --reconcile-late-result, --reconcile-request-held, "
                           "--reconcile-no-result and --reconcile-stale are exclusive"}
+    if reconcile_stale and not dry_run and not STALE_LIVE_CLOSE_ENABLED:
+        return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "changed": False,
+                "reason": "the live --reconcile-stale close is disabled until its review has no High finding; "
+                          "--dry-run is allowed"}
     if dry_run and not reconcile_stale:   # a silently ignored flag would turn a rehearsal into the real intake
         return {"ok": False, "code": "RECONCILE_NOT_APPLICABLE", "changed": False,
                 "reason": "--dry-run applies to --reconcile-stale only"}

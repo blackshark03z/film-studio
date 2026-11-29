@@ -25,6 +25,15 @@ HOUR = 3600.0
 FLAGS = {"ambiguous": False, "unread": False, "unopened_named": False, "named_unresolved": False, "unfinished": False}
 
 
+LIVE_DEFAULT = getattr(LI, "STALE_LIVE_CLOSE_ENABLED", None)   # read at import, before the fixture below
+
+
+@pytest.fixture(autouse=True)
+def _live_close_enabled_for_fixtures(monkeypatch):
+    """The gates are exercised on tmp databases; the shipped default is tested by name below."""
+    monkeypatch.setattr(LI, "STALE_LIVE_CLOSE_ENABLED", True, raising=False)
+
+
 def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
 
@@ -471,3 +480,37 @@ def test_the_cli_passes_the_stale_flags_through(tmp_path, capsys, monkeypatch):
     capsys.readouterr()
     assert code == 0 and seen["ref"] == "abc"
     assert seen["reconcile_stale"] is True and seen["stale_operator"] == "coordinator" and seen["dry_run"] is True
+
+
+# ---- live close guard and CLI flag scope (Codex stale review H9) ---------------------------------------------------------
+def test_the_live_close_ships_disabled_and_only_a_dry_run_is_possible(tmp_path, monkeypatch):
+    assert LIVE_DEFAULT is False
+    monkeypatch.setattr(LI, "STALE_LIVE_CLOSE_ENABLED", False)
+    w, now = _stale_world(tmp_path)
+    _refused(w, now, "disabled")
+    out = _stale(w, now, dry_run=True)
+    assert out["ok"] and out["code"] == "DRY_RUN", out
+
+
+@pytest.mark.parametrize("flags", [["--dry-run"], ["--reconcile-stale"], ["--operator", "coordinator"]])
+@pytest.mark.parametrize("argv", [["run", "--plan", "plan.json"], ["autopilot", "--spec", "spec.json"],
+                                  ["prepare", "--spec", "spec.json"], ["onboard", "--muse-film", "m"], ["status"],
+                                  ["record-attempt"]])
+def test_a_stale_close_flag_on_another_verb_is_a_usage_error_and_nothing_runs(tmp_path, capsys, monkeypatch, argv, flags):
+    """``lane run --plan x --dry-run`` used to ignore the flag and really run."""
+    from film_pipeline import cli
+    from film_pipeline.agentic import lane_autopilot as AP
+    from film_pipeline.agentic import lane_jobs as LJ
+    from film_pipeline.agentic import lane_runner as LR
+
+    def boom(*a, **k):
+        raise AssertionError("the verb ran")
+
+    monkeypatch.setattr(LR, "run_plan", boom)
+    monkeypatch.setattr(AP, "run_autopilot", boom)
+    monkeypatch.setattr(LJ, "JobStore", boom)
+    monkeypatch.setattr(cli, "lane_onboard", boom)
+    monkeypatch.setattr(cli, "_lane_record_attempt", boom)
+    code = cli.main(["lane", *argv, *flags])
+    out = capsys.readouterr().out
+    assert code == 2 and "USAGE" in out and flags[0] in out, (code, out)
