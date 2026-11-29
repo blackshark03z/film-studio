@@ -286,3 +286,83 @@ def test_plan_report_names_the_keyframe_a_first_frame_chain_sets_aside(tmp_path)
     report = tc.plan_report(tmp_path)
     row = next(r for r in report["shots"] if r["shot_id"] == "S2")
     assert report["first_frame_mode"] and row["decision"] == "CHAIN" and row["would_drop"] == "assets/ff/S2.png"
+
+
+# ------------------------------------------------------------------------------------- Codex round 1 (WP D) fixes
+def test_flag_off_freeze_keeps_the_compilers_first_frame_path(tmp_path):
+    """take_chaining_v1 ON, chain_first_frame_v1 OFF: a frozen shot keeps the path the compiler wrote (main)."""
+    legacy = copy.deepcopy(BIBLE)
+    legacy["world_rules"].pop(tc.FIRST_FRAME_FLAG)
+    raw = [shot(1), shot(2)]
+    write_film(tmp_path, raw, bible=legacy)
+    job = tmp_path / "jobs" / "j1"
+    job.mkdir(parents=True)
+    (job / "batch_request.json").write_text(json.dumps({"slots": [{"shot_id": "S2"}]}), encoding="utf-8")
+    absolute = copy.deepcopy(raw)
+    want = str(tmp_path / "assets" / "ff" / "S2.png")
+    absolute[1]["first_frame_path"] = want
+    manifest = {"shots": absolute}
+    tc.annotate(tmp_path, legacy, [{"beat_id": s["beat_id"], "chapter_id": "CH01"} for s in raw], manifest)
+    s2 = by_id(manifest, "S2")
+    assert s2["chain"]["frozen"] == "in flight" and s2["first_frame_path"] == want
+
+
+def test_plan_report_has_no_first_frame_key_when_the_mode_is_off(tmp_path):
+    legacy = copy.deepcopy(BIBLE)
+    legacy["world_rules"].pop(tc.FIRST_FRAME_FLAG)
+    write_film(tmp_path, [shot(1), shot(2)], bible=legacy)
+    assert "first_frame_mode" not in tc.plan_report(tmp_path)
+
+
+def test_demote_puts_the_keyframe_back_as_image_1(tmp_path):
+    write_film(tmp_path, [shot(1), shot(2)])
+    accept(tmp_path, "S1")
+    tc.refresh(tmp_path, extractor=Frames(), describer=Describer())
+    s2 = by_id(manifest_of(tmp_path), "S2")
+    assert s2["first_frame_path"] != "assets/ff/S2.png"
+    tc._demote(s2, s2["chain"])
+    assert s2["first_frame_path"] == "assets/ff/S2.png" and DESCRIBED not in s2["compiled_prompt"]
+
+
+@pytest.mark.parametrize("break_it", ["frame_bytes", "predecessor_not_accepted"])
+def test_recompile_does_not_replay_a_stale_first_frame_chain(tmp_path, break_it):
+    raw = [shot(1), shot(2)]
+    write_film(tmp_path, raw)
+    accept(tmp_path, "S1")
+    tc.refresh(tmp_path, extractor=Frames(), describer=Describer())
+    applied = by_id(manifest_of(tmp_path), "S2")["chain"]["applied"]
+    if break_it == "frame_bytes":
+        png(tmp_path / applied["ref"], (1, 2, 3))
+    else:
+        qc_path = tmp_path / "qc_audit_report.json"
+        qc = json.loads(qc_path.read_text(encoding="utf-8"))
+        qc["passed_clips"].pop("S1")
+        qc_path.write_text(json.dumps(qc), encoding="utf-8")
+    manifest = {"shots": copy.deepcopy(raw)}
+    tc.annotate(tmp_path, BIBLE, [{"beat_id": s["beat_id"], "chapter_id": "CH01"} for s in raw], manifest)
+    s2 = by_id(manifest, "S2")
+    assert s2["chain"]["applied"] is None and s2["first_frame_path"] == "assets/ff/S2.png"
+    assert DESCRIBED not in s2["compiled_prompt"]
+
+
+def test_a_neutral_opening_is_a_result_and_is_not_asked_again(tmp_path):
+    write_film(tmp_path, [shot(1), shot(2)])
+    accept(tmp_path, "S1")
+    first = Describer(text=None)
+    tc.refresh(tmp_path, extractor=Frames(), describer=first)
+    text = (tmp_path / "shots_manifest.json").read_text(encoding="utf-8")
+    second = Describer()
+    again = tc.refresh(tmp_path, extractor=Frames(), describer=second)
+    assert len(first.calls) == 1 and second.calls == [] and again["written"] is False
+    assert (tmp_path / "shots_manifest.json").read_text(encoding="utf-8") == text
+    assert by_id(manifest_of(tmp_path), "S2")["chain"]["applied"]["opening_source"] == "neutral"
+
+
+def test_the_new_opening_keeps_the_continuity_sentence_before_the_timeline():
+    cont = "Continuity (visible facts, keep exactly): weather: indoors, dry."
+    prompt = (f"Image 1 is the exact first frame of the shot. Hold the exact opening state of image 1: Andre sits. "
+              f"{cont} [0-0.5s] Subtle breath. [0.5-7.5s] Andre says 'We stay.'")
+    s = {"compiled_prompt": prompt, "first_frame_path": "assets/ff/S2.png"}
+    block = tc._apply_first_frame(s, "assets/chain/x.png", 6.0, "c", "trim_out", "f", DESCRIBED, "model")
+    assert cont in s["compiled_prompt"] and cont not in block["opening_old"]
+    assert f"Hold the exact opening state of image 1: {DESCRIBED}. {cont} [0-0.5s]" in s["compiled_prompt"]

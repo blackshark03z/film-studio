@@ -751,7 +751,7 @@ def _apply_ref(shot: Dict[str, Any], ref: str, frame_s: Optional[float], clip_sh
 # The compiler's opening-state sentences (screenplay_compiler.py timeline variants). The first match is replaced by the
 # sentence written from the chain frame; a prompt with none (dialogue listening opener) gets the sentence inserted.
 _OPENING_RX = re.compile(
-    r"Hold the exact opening state of image 1: [^\[]*?\.(?= \[)"
+    r"Hold the exact opening state of image 1: (?:(?! Continuity \(visible facts)[^\[])*?\.(?= \[| Continuity \(visible facts)"
     r"|Hold exact opening posture and gaze, lips completely closed\."
     r"|Hold the exact opening framing; nothing in frame moves except the action\."
     r"|Opening state: [^\[]*?\.(?= One continuous action:)")
@@ -1017,8 +1017,9 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
         if frozen:
             shot["compiled_prompt"] = previous.get("compiled_prompt")
             shot["extra_refs"] = copy.deepcopy(previous.get("extra_refs"))
-            if "first_frame_path" in previous:   # a first-frame chain record sent the chain frame as image 1
-                shot["first_frame_path"] = previous.get("first_frame_path")
+            prev_applied = (previous.get("chain") or {}).get("applied") if isinstance(previous.get("chain"), dict) else None
+            if isinstance(prev_applied, dict) and prev_applied.get("mode") == "first_frame":
+                shot["first_frame_path"] = previous.get("first_frame_path")   # the chain frame was sent as image 1
             cont = copy.deepcopy(previous.get("continuity")) if isinstance(previous.get("continuity"), dict) else \
                 dict(states[sid], sentence=None)
             chain = copy.deepcopy(previous.get("chain")) if isinstance(previous.get("chain"), dict) else plan[sid]
@@ -1040,12 +1041,14 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
                 and old_chain.get("prev_shot_id") == chain["prev_shot_id"]
                 and _resolve_ref(project, applied["ref"]).is_file()):
             if ff_mode:
-                # first-frame replay needs the recorded opening text; an extra-ref record waits for refresh instead
+                # first-frame replay needs the recorded opening text, the same frame bytes and the same accepted
+                # predecessor take; anything else (or an extra-ref record) waits for refresh (keyframe start meanwhile)
                 block, why = (_apply_first_frame(
                     shot, applied["ref"], applied.get("frame_s"), applied.get("clip_sha256") or "",
                     applied.get("frame_source") or "raw_last", applied.get("frame_sha256") or "",
                     applied.get("opening_text"), applied.get("opening_source") or "neutral"), "") \
-                    if applied.get("mode") == "first_frame" else (None, "")
+                    if applied.get("mode") == "first_frame" and _replay_valid(
+                        project, applied, passed_old.get(str(chain["prev_shot_id"]))) else (None, "")
             else:
                 block, why = _apply_ref(shot, applied["ref"], applied.get("frame_s"), applied.get("clip_sha256") or "",
                                         applied.get("frame_source") or "raw_last")
@@ -1054,6 +1057,16 @@ def annotate(project_dir: Any, bible: Mapping[str, Any], beats: List[Dict[str, A
             elif why:
                 chain["decision"], chain["reason"], chain["depth"] = "NONE", why, 1
     _enforce_depth(shots, max_depth)
+
+
+def _replay_valid(project: Path, applied: Mapping[str, Any], prev_clip: Optional[str]) -> bool:
+    """A recorded first-frame chain still holds: the predecessor take is accepted, its clip is the one the frame came
+    from and the frame file still has the bytes the opening text was written from."""
+    if not prev_clip or not Path(prev_clip).is_file():
+        return False
+    if applied.get("clip_sha256") and _sha256(Path(prev_clip)) != applied["clip_sha256"]:
+        return False
+    return bool(applied.get("frame_sha256")) and _sha256(_resolve_ref(project, applied["ref"])) == applied["frame_sha256"]
 
 
 def _stale_derivation(previous: Mapping[str, Any], state: Mapping[str, Any]) -> bool:
@@ -1072,6 +1085,8 @@ def _demote(shot: Dict[str, Any], chain: Dict[str, Any]) -> None:
     if isinstance(chain.get("applied"), dict):
         stripped = _strip_chain(shot)
         shot["compiled_prompt"], shot["extra_refs"] = stripped["compiled_prompt"], stripped["extra_refs"]
+        if chain["applied"].get("mode") == "first_frame":
+            shot["first_frame_path"] = stripped.get("first_frame_path")
     chain.update(decision="NONE", reason="depth cap: re-anchor on keyframe/anchor refs", depth=1, applied=None,
                  waiting=None)
 
@@ -1264,9 +1279,9 @@ def refresh(project_dir: Any, *, extractor: Optional[Callable[..., bool]] = None
                 ref = _ref_string(project, frame, shot)
                 frame_sha = _sha256(frame)
                 old = chain.get("applied") if isinstance(chain.get("applied"), dict) else {}
-                if (old.get("mode") == "first_frame" and old.get("ref") == ref and old.get("frame_sha256") == frame_sha
-                        and old.get("opening_source") == "model"):
-                    text, text_source = old.get("opening_text"), "model"
+                if old.get("mode") == "first_frame" and old.get("ref") == ref and old.get("frame_sha256") == frame_sha:
+                    # the recorded result for this exact frame is reused, neutral included (never asked twice)
+                    text, text_source = old.get("opening_text"), old.get("opening_source") or "neutral"
                 else:
                     text, text_source = None, "neutral"
                     if describe is not None:
@@ -1437,7 +1452,10 @@ def plan_report(project_dir: Any) -> Dict[str, Any]:
                     row["frame_s"], row["frame_source"] = _frame_time(by_id[prev_id], qc.get(prev_id), None)
         rows.append(row)
     counts = {"CHAIN": sum(1 for r in rows if r["decision"] == "CHAIN"), "NONE": sum(1 for r in rows if r["decision"] != "CHAIN")}
-    return {"version": VERSION, "flag": enabled(bible), "first_frame_mode": ff_mode, "max_depth": max_depth, "pairs": pairs, "counts": counts, "shots": rows}
+    out = {"version": VERSION, "flag": enabled(bible), "max_depth": max_depth, "pairs": pairs, "counts": counts, "shots": rows}
+    if ff_mode:   # key only in first-frame mode: flag OFF output stays main's
+        out["first_frame_mode"] = True
+    return out
 
 
 # ------------------------------------------------------------------------------------------------------------------ CLI
