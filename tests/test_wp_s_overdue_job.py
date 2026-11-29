@@ -81,3 +81,32 @@ def test_a_held_overdue_job_that_later_clears_ends_the_run_done_with_the_rest_pa
     assert (code, out["code"]) == (0, "DONE") and not out["held"], out
     assert w.state()["video"]["V2"]["status"] == "PASS" and w.state()["video"]["V3"]["status"] == "PASS"
     assert any("--reconcile-late-result" in c for c in w.lane_calls)
+
+
+def test_an_overdue_producer_exits_with_its_own_lane_result_before_the_kill(tmp_path, monkeypatch):
+    """The stop itself: a render that outlasts producer_timeout_s. The stand-in producer waits as long as the real Muse
+    client would in the env the runner gave it; past the kill time it dies and writes nothing."""
+    from muse_studio.core.headless_muse_client import HeadlessMuseClient as H
+    for k in ("MUSE_VIDEO_TIMEOUT_S", "MUSE_KF_TIMEOUT_S", "MUSE_WAIT_CAP_S"):
+        monkeypatch.delenv(k, raising=False)
+    kill_after = 900
+    jd = tmp_path / "jobs" / "job-w1"
+    jd.mkdir(parents=True)
+
+    class OverdueProducer(Fake):
+        def __call__(self, argv, cwd, env, stdin_text, err_path):
+            rc, out = super().__call__(argv, cwd, env, stdin_text, err_path)
+            if argv[2] != "muse_studio.pool_runner":
+                return rc, out
+            with monkeypatch.context() as m:
+                if env.get("MUSE_WAIT_CAP_S"):
+                    m.setenv("MUSE_WAIT_CAP_S", env["MUSE_WAIT_CAP_S"])
+                waits = H.compute_adaptive_timeout(6)
+            if waits >= kill_after:
+                return LR.EXIT_PRODUCER_TIMEOUT, ""   # killed mid-wait: no lane_result, never reconcilable
+            (jd / "lane_result.json").write_text('{"status": "FAILED", "reason": "SUBMITTED_NO_RESULT"}', "utf-8")
+            return 1, ""
+    fake = OverdueProducer()
+    fake.jobs_root = str(tmp_path / "jobs")
+    run(make_speed_plan(tmp_path, [wave("w1")], accounts=("A",), producer_timeout_s=kill_after), fake)
+    assert (jd / "lane_result.json").is_file()
