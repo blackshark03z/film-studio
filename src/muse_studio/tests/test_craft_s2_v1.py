@@ -134,6 +134,7 @@ def test_flag_off_prop_patch_review_and_director_prompt_bytes(legacy, tmp_path, 
     now = re.sub(r"- Your answer is checked on the beats it leaves.*?Code never rewrites a beat you wrote\.\r?\n", "",
                  now, flags=re.S)
     now = re.sub(r" Each fact counts wherever it is\s+carried:.*?never drop one\.", "", now, flags=re.S)
+    now = re.sub(r"Answer from this task alone\..*?every error to fix\.\s*", "", now, flags=re.S)   # round 3
     assert " ".join(now.split()) == " ".join(before.decode("utf-8").split())
 
 

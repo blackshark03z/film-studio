@@ -939,6 +939,7 @@ _LENS_FOCUS = {
 _REVIEW_RULES = """\
 Rules:
 - Work only from this chapter view. Do not open other files unless a beat id needs the story bible check below.
+  Never run, copy or dry-run the pipeline: code checks your answer in seconds and sends back every error to fix.
 - Do not change story meaning. Never touch dialogue or narration text. A finding is about something a viewer or the
   video model would get wrong, not about taste.
 - severity: HARD = will visibly break the film or the generation (blocks keyframes); WARN = worth knowing; OK is not used.

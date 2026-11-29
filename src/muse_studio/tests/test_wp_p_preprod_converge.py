@@ -548,3 +548,61 @@ def test_lens_reject_cap_counts_per_round():
     assert pd._lens_reject_key({"round": 0}, "review_continuity_CH01.json") == "r00/review_continuity_CH01.json"
     assert pd._lens_reject_key({"round": 1}, "review_continuity_CH01.json") != \
         pd._lens_reject_key({"round": 0}, "review_continuity_CH01.json")
+
+
+# ------------------------------------------------------------------ round 3: presence / must_show gates, no dry runs
+_HIDDEN = {"source": "code", "class": "PRESENCE_CUT_HIDDEN", "s": "S1", "beat_id": "B2", "key": "code|PCH|B2|S2",
+           "finding": "CHAR_B is off-frame here but stands in frame with CHAR_A in a shot within 2 cuts: restage"}
+
+
+@pytest.mark.parametrize("fields,ok", [
+    ({"framing": "Medium Shot"}, False),                                          # b2 B032: framing-only answer
+    ({"framing": "Medium Two-Shot", "characters_present": ["CHAR_A", "CHAR_B"]}, True),
+    ({"framing": "Wide Shot"}, True)])
+def test_presence_gate_rejects_a_single_that_still_hides_the_partner(fields, ok):
+    after = [{"beat_id": "B2", "framing": "Close-up", "characters_present": ["CHAR_A"], **fields}]
+    errs = pd.presence_gate(after, [_HIDDEN])
+    assert (errs == []) is ok
+    if not ok:
+        assert "CHAR_B" in errs[0] and "two-shot" in errs[0]
+    assert pd.presence_gate(after, [{**_HIDDEN, "s": "S2"}]) == []
+
+
+def _ms_case():
+    bible = {"must_show": [{"what": "scarred hand tightening on the mug"}]}
+    before = [{"beat_id": "B1", "action_summary": "Andre's scarred hand tightens on the mug, knuckles pale."},
+              {"beat_id": "B2", "action_summary": "Deborah looks away."}]
+    f = {"source": "generability", "class": "SMALL_PROP_HANDS", "s": "S1", "beat_id": "B1", "patch": None,
+         "key": "generability|SMALL_PROP_HANDS|B1|-", "finding": "fine hand motion on a small prop"}
+    return bible, before, f
+
+
+def test_must_show_gate_makes_the_director_rewrite_a_lens_owned_beat():
+    bible, before, f = _ms_case()
+    camera_only = [{**before[0], "framing": "Close-up"}, before[1]]
+    errs = pd.must_show_gate(before, camera_only, bible, [f])
+    assert len(errs) == 1 and f["key"] in errs[0]
+    rewritten = [{**before[0], "action_summary": "Andre sits still, the scarred hand already tight on the mug."},
+                 before[1]]
+    assert pd.must_show_gate(before, rewritten, bible, [f]) == []
+    # a lens patch, an S2, or a beat without a must_show item is not the director's
+    assert pd.must_show_gate(before, camera_only, bible, [{**f, "patch": {"framing": "Wide Shot"}}]) == []
+    assert pd.must_show_gate(before, camera_only, bible, [{**f, "s": "S2"}]) == []
+    assert pd.must_show_gate(before, camera_only, bible, [{**f, "beat_id": "B2"}]) == []
+
+
+def test_director_task_routes_lens_owned_findings_and_forbids_dry_runs(tmp_path, monkeypatch):
+    P, _, _ = _finished(tmp_path)
+    beats = _load(P, "beats.json")
+    bid = beats[0]["beat_id"]
+    f = {"source": "generability", "class": "SMALL_PROP_HANDS", "s": "S1", "severity": "WARN", "beat_id": bid,
+         "patch": None, "key": f"generability|SMALL_PROP_HANDS|{bid}|-", "finding": "fine hand motion"}
+    monkeypatch.setattr(pd, "_lens_owned", lambda findings, b, bible: [f])
+    text = pd.write_director_task(P, 1, [f], max_rounds=1).read_text(encoding="utf-8")
+    assert "## Lens left these to you (1)" in text and f["key"] in text
+    assert "Do not run, copy or dry-run the pipeline" in text
+    lines = pd.wait_lines({"stage": "director r01", "tasks": [{"task": "t.md", "answer": "a.json"}]})
+    assert any(pd.ANSWER_AGENT in x and "Read + Write only" in x for x in lines)
+    assert any("do not run, copy or dry-run the pipeline" in x for x in lines)
+    agent = Path(__file__).resolve().parents[3] / ".claude" / "agents" / f"{pd.ANSWER_AGENT}.md"
+    assert "tools: Read, Write" in agent.read_text(encoding="utf-8")

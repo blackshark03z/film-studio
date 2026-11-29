@@ -424,7 +424,62 @@ def answer_gates(bible0: Mapping[str, Any], before: Sequence[Mapping[str, Any]],
     missing = [str(f.get("beat_id")) for f in findings
                if f.get("class") == "MISSING_CARRIER" and f.get("s") == "S1" and f.get("beat_id")]
     return (red_gate(before, after, bible1, red_open) + hard_gate(bible0, before, bible1, after)
-            + carrier_gate(before, after, bible1, missing))
+            + carrier_gate(before, after, bible1, missing) + presence_gate(after, findings)
+            + must_show_gate(before, after, bible0, findings))
+
+
+_PARTNER = re.compile(r"^\s*([A-Z0-9_]+(?:\s*,\s*[A-Z0-9_]+)*) is off-frame here")
+
+
+def presence_gate(after: Sequence[Mapping[str, Any]], findings: Sequence[Mapping[str, Any]]) -> List[str]:
+    """WP P round 3 (B032): an open PRESENCE_CUT_HIDDEN beat the answer leaves a medium / tight single without the
+    partner the finding names. Code checks presence on the compiled shots only (finish), so a framing-only answer
+    ("Medium Shot") passed every gate and the finding came back in the next review: judge it on the beat now."""
+    beats = {str(b.get("beat_id")): b for b in after}
+    errs: List[str] = []
+    for f in findings:
+        b = beats.get(str(f.get("beat_id")))
+        m = _PARTNER.match(str(f.get("finding") or ""))
+        if f.get("class") != "PRESENCE_CUT_HIDDEN" or f.get("s") != "S1" or b is None or not m:
+            continue
+        missing = [c.strip() for c in m.group(1).split(",") if c.strip() not in (b.get("characters_present") or [])]
+        if missing and _blocking.tier(b.get("framing")) in ("medium", "tight"):
+            errs.append(f"{b.get('beat_id')}: PRESENCE_CUT_HIDDEN stays open: {', '.join(missing)} stands in frame with "
+                        f"this subject within 2 cuts but is not in characters_present, and framing "
+                        f"'{b.get('framing')}' is still a single. Restage it as a two-shot (add {missing[0]} to "
+                        "characters_present, framing Medium Two-Shot or over-the-shoulder) or a Wide Shot (set op)")
+    return errs
+
+
+def _lens_owned(findings: Sequence[Mapping[str, Any]], before: Sequence[Mapping[str, Any]],
+                bible: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+    """S1 lens findings the lens left to the director: no lens patch, on a beat that carries a must_show item (the
+    lens may not restage the item away, and its RED rule forbids the hand on the prop the item needs)."""
+    try:
+        cover = R._must_show_cover(copy.deepcopy(list(before)), copy.deepcopy(dict(bible)))
+    except Exception:  # pragma: no cover - a malformed must_show list is the bible check's finding, not this gate's
+        return []
+    ms = {c[0] for item in cover for c in item.get("covers") or []}
+    return [f for f in findings if f.get("source") in R.LENSES and f.get("s") == "S1" and not f.get("patch")
+            and str(f.get("beat_id")) in ms]
+
+
+def must_show_gate(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]], bible: Mapping[str, Any],
+                   findings: Sequence[Mapping[str, Any]]) -> List[str]:
+    """WP P round 3 (B010 / B046): a lens S1 on a must_show beat with no lens patch is the director's to fix in this
+    round. An answer that leaves the beat's action_summary as it was is rejected (b2 changed only the camera of B010
+    and the lens raised the same hand motion again)."""
+    old = {str(b.get("beat_id")): b for b in before}
+    new = {str(b.get("beat_id")): b for b in after}
+    errs: List[str] = []
+    for f in _lens_owned(findings, before, bible):
+        bid = str(f.get("beat_id"))
+        if bid in new and new[bid].get("action_summary") == old[bid].get("action_summary"):
+            errs.append(f"{bid}: the lens left `{f['key']}` to you (must_show beat, no lens patch) and its "
+                        "action_summary is unchanged: rewrite it so the must_show item still reads but the model can "
+                        "render it - the end state held still in opening_state, one slow large motion, the hands "
+                        "not the subject (set op)")
+    return errs
 
 
 def _char_map(bible: Mapping[str, Any]) -> Dict[str, Mapping[str, Any]]:
@@ -1136,9 +1191,13 @@ in one patch, and fix cross-chunk continuity the chunk agents could not see:
   framing) or create, or a beat with RED_SHOT_OPEN, is still RED (hands on a small object, pouring, readable text, a
   dropped or released object, a hand on a pinned prop); a beat you change or create gets a HARD finding it did not have
   (a merged / bridge beat lists in opening_state only characters in its characters_present); a story fact a caption or
-  line carried is no longer carried, or a MISSING_CARRIER fact stays uncarried. Code never rewrites a beat you wrote.
+  line carried is no longer carried, or a MISSING_CARRIER fact stays uncarried; an S1 PRESENCE_CUT_HIDDEN beat is still
+  a medium / tight single without the partner it names; a lens finding listed under "Lens left these to you" keeps its
+  beat's action_summary. Code never rewrites a beat you wrote.
 
 ## Answer
+Answer from this task alone. Do not run, copy or dry-run the pipeline (finish, review, validate, compile) and do not
+open project files: code checks your answer in seconds and sends back every error to fix.
 Write ONLY this JSON file: {answer}
 {{"round": {rnd}, "ops": [
   {{"op": "set", "beat_id": "B012", "fields": {{"opening_state": "...", "blocking": {{"exits": ["CHAR_A"]}}}},
@@ -1225,6 +1284,13 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
     if rest:
         lines += ["", f"Advisory S2 findings not listed ({sum(rest.values())}; they do not block): "
                   + ", ".join(f"{k} x{v}" for k, v in sorted(rest.items()))]
+    owned = _lens_owned(findings, beats, bible)
+    if owned:   # WP P round 3: the lens may not restage a must_show beat; the director fixes it in this round
+        lines += ["", f"## Lens left these to you ({len(owned)}): S1 on a must_show beat, no lens patch", "",
+                  "Rewrite each beat's action_summary (and opening_state) so the must_show item still reads but the "
+                  "model can render it: the end state held still in opening_state (the grip already tight, the glove "
+                  "already on), one slow large motion, the hands not the subject. The RED gate still applies.", ""]
+        lines += [f"- `{f['key']}` | {f.get('finding')}" for f in owned]
     if _sfguard.enabled(bible) and any(f.get("class") == _sfguard.CODE for f in findings):
         lines += ["", *_sfguard.task_lines(bible)]
     if _a1.enabled(bible) and any(f.get("class") in _a1.CODES for f in findings):
@@ -1686,6 +1752,9 @@ def auto_run(project_dir: Path, llm_callable: Callable[[str], Any], max_calls: i
             calls += 1
 
 
+ANSWER_AGENT = "preprod-answerer"   # WP P round 3: the agent type with no shell, so an answer cannot dry-run the pipeline
+
+
 def wait_lines(info: Mapping[str, Any]) -> List[str]:
     """CLI text for a WAIT: one subagent per task, each writes only its answer file, then re-run."""
     out = [f"preprod auto: WAIT at {info.get('stage')}" + (f" ({info['note']})" if info.get("note") else "")]
@@ -1693,6 +1762,8 @@ def wait_lines(info: Mapping[str, Any]) -> List[str]:
         model = f" [model {t['model']}]" if t.get("model") else ""
         out.append(f"    task{model}: {t['task']}")
         out.append(f"      subagent prompt: Read the task file {t['task']} and do exactly what it says. "
-                   f"Write only the answer JSON file it names ({t['answer']}).")
+                   f"Write only the answer JSON file it names ({t['answer']}). Answer from the task alone: do not "
+                   "run, copy or dry-run the pipeline.")
+    out.append(f"    agent: {ANSWER_AGENT} (tools Read + Write only, .claude/agents/{ANSWER_AGENT}.md)")
     out.append("    then re-run `preprod auto`")
     return out
