@@ -2854,11 +2854,12 @@ class Ctx:
                            for i in picked if i in self.video and items[i].get("route")],
                 "flagged": [i for i in picked if items[i]["status"] in ("FLAGGED", "CAPPED")],
                 "promoted": [i for i in picked if i in self.stills and items[i]["status"] == "PASS"],
-                "variant_slots": len(v2), "variant_pass": self._twin_wins(plan_ids, v2),
+                "variant_slots": len(v2), "variant_pass": self._twin_wins(plan_ids, v2, passed),
                 "still_to_video_s": {"p50": _pctl(m["still_to_video_s"], 0.5), "p90": _pctl(m["still_to_video_s"], 0.9)},
                 "runner_stop": sr, "runner_exit": rc, "stop": st["stop"]}
 
-    def _twin_wins(self, plan_ids: Sequence[str], v2: Sequence[str]) -> List[str]:
+    def _twin_wins(self, plan_ids: Sequence[str], v2: Sequence[str],
+                   passed: Optional[Mapping[str, Any]] = None) -> List[str]:
         """Shots of this round that passed on a take >= 2 (WP SO5 fix: the QC report's ``passed_clips`` names the
         canonical ``verified_clips/<shot>.mp4``, never the take). The canonical clip is compared, by sha256, with the
         verified clip each of the shot's waves left in its job dir; a match in a wave where the shot's logical take is
@@ -2870,7 +2871,9 @@ class Ctx:
                 by_wave.setdefault(str(row["wave"]), []).append(str(jd))
         out: List[str] = []
         for sid in dict.fromkeys(v2):
-            canon = self.muse / "verified_clips" / f"{sid}.mp4"
+            canon = Path(str((passed or {}).get(sid) or ""))   # QC's passed clip first, then the canonical copy
+            if not (str(canon) and canon.is_file()):
+                canon = self.muse / "verified_clips" / f"{sid}.mp4"
             if self.video.get(sid, {}).get("status") != "PASS" or not canon.is_file():
                 continue
             want = _sha256(canon)

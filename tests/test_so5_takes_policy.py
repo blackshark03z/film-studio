@@ -291,14 +291,39 @@ def test_twin_win_metric_counts_a_pass_on_take_two(tmp_path, flags, canon, want)
     assert summ["variant_slots"] == 1 and summ["variant_pass"] == want
 
 
+def test_twin_win_reads_the_canonical_clip_from_passed_clips_first(tmp_path):
+    """The QC report's ``passed_clips`` path wins over ``<muse>/verified_clips`` (the real slice1 layout has both)."""
+    from types import SimpleNamespace
+    muse = tmp_path / "muse"
+    for jd, take in (("j1", 1), ("j2", 2)):
+        d = muse / "jobs" / jd / "BATCHES_V2" / jd / "verified_clips"
+        d.mkdir(parents=True)
+        (d / "V4.mp4").write_bytes(f"V4-t{take}".encode())
+    (muse / "verified_clips").mkdir()
+    (muse / "verified_clips" / "V4.mp4").write_bytes(b"V4-t1")          # stale copy of take 1
+    elsewhere = tmp_path / "qc" / "V4.mp4"
+    elsewhere.parent.mkdir()
+    elsewhere.write_bytes(b"V4-t2")                                      # the clip QC actually passed
+    st = {"jobs": {"j1": {"wave": "w1"}, "j2": {"wave": "w2"}},
+          "wmeta": {"w1": {"kind": "video", "ids": ["V4"], "take": 1},
+                    "w2": {"kind": "video", "ids": ["V4"], "take": 2}}}
+    ctx = SimpleNamespace(st=st, muse=muse, video={"V4": {"status": "PASS"}})
+    assert AP.Ctx._twin_wins(ctx, ["w1", "w2"], ["V4"]) == []
+    assert AP.Ctx._twin_wins(ctx, ["w1", "w2"], ["V4"], {"V4": str(elsewhere)}) == ["V4"]
+    assert AP.Ctx._twin_wins(ctx, ["w1", "w2"], ["V4"], {"V4": str(tmp_path / "missing.mp4")}) == []
+
+
 # -- resume across a flag flip (old and new wave shapes) ------------------------------------------------------------
 OFF = {"takes_policy_v1": False, "wave_mix_v1": False}
 
 
 @pytest.mark.parametrize("first,second", [(S.MIX, OFF), (OFF, S.MIX), (S.ON, S.MIX), (S.MIX, S.ON)],
                          ids=["mix->off", "off->mix", "on->mix", "mix->on"])
-@pytest.mark.parametrize("name", ["feed_variants", "pull_variants"])
-def test_resume_across_a_flag_flip_replays_the_stored_waves_once(tmp_path, monkeypatch, name, first, second):
+@pytest.mark.parametrize("name,at", [("feed_variants", "plan"), ("pull_variants", "plan"), ("pull_variants", "fed")],
+                         ids=["feed-plan", "pull-plan", "pull-fed"])
+def test_resume_across_a_flag_flip_replays_the_stored_waves_once(tmp_path, monkeypatch, name, at, first, second):
+    """Crash once the round's waves are stored ("plan": before any send) or, in pull mode, once fed waves are saved
+    ("fed": mid-round); the resume runs under the flipped flag."""
     w = S.logical_verdicts(S.make(name, tmp_path, monkeypatch, first))
     real_save = AP.Ctx.save
     hit = {"n": 0}
@@ -307,7 +332,7 @@ def test_resume_across_a_flag_flip_replays_the_stored_waves_once(tmp_path, monke
         real_save(self)
         cur = self.st.get("current")
         if cur and not hit["n"] and any(m.get("kind") == "video" for m in self.st["wmeta"].values()) \
-                and (self.st["fed_waves"] or name.startswith("feed")):
+                and (self.st["fed_waves"] or at == "plan"):
             hit["n"] = 1
             raise RuntimeError("crash")
     monkeypatch.setattr(AP.Ctx, "save", save)
@@ -318,14 +343,15 @@ def test_resume_across_a_flag_flip_replays_the_stored_waves_once(tmp_path, monke
     planned = {k: dict(v) for k, v in st0["wmeta"].items() if v.get("kind") == "video"}
     before = [x["wave"]["wave_id"] for x in w.sent if x["wave"]["kind"] == "video"]
     fed = [x["wave_id"] for x in st0["fed_waves"]]
-    assert planned and (fed if name.startswith("pull") else not before)    # feed: before any send; pull: mid-round
+    assert planned and ((fed and before) if at == "fed" else not (before or fed))
     S.rules(w, second)
     out, code = w.go()
     assert (code, out["code"]) == (0, "DONE"), out
     sends = S.video_sends(w)
     ids = [x["wave_id"] for x in sends]
     # no second send: a wave not sent before the crash goes out once (the fed ones included); the fake round runner
-    # replays its plan file from the top, so a plan wave sent before the crash shows again (the real runner resumes it)
+    # replays its plan file from the top, so a plan wave sent before the crash shows again (the real runner resumes
+    # it without a second send: test_wp1_scheduler.py::test_pull_mode_crash_after_fed_waves_are_saved_resumes_...)
     assert all(ids.count(i) == 1 for i in ids if i not in before) and all(ids.count(i) == 2 for i in before)
     assert all(ids.count(i) == 1 for i in fed)
     sends = list({x["wave_id"]: x for x in sends}.values())
