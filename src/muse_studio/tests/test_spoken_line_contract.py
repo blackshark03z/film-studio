@@ -92,7 +92,10 @@ from muse_studio.core.spoken_line import clean_spoken_line, expected_spoken_text
 @pytest.mark.parametrize("text,want", [
     (S053_TEXT, "We are not done yet, not by a long way."),
     ("[pause] I never asked you to come here tonight.", "I never asked you to come here tonight."),
-    ('He turns away. "Stay here," he says.', "Stay here,"),
+    ("I never asked you to come here tonight. [beat]", "I never asked you to come here tonight."),
+    ("(Quiet) now.", "now."),
+    ('He turns away. "Stay here," he says.', ""),            # narration around quotes: left to preprod review, old scoring
+    ("I paid (with my own money) for that ticket.", ""),     # a group inside the sentence is spoken
     ("We have to leave before the water comes up.", ""),     # nothing to clean: no spoken_line is written
     ("(He walks out.)", ""),                                  # all direction: nothing spoken to score
     ("", ""),
@@ -108,6 +111,8 @@ def test_expected_spoken_text_uses_the_clean_line_only_while_its_key_matches() -
     assert expected_spoken_text(ok) == "We are not done yet."
     assert expected_spoken_text({**ok, "dialogue": S053_TEXT + " Now."}) == S053_TEXT + " Now."   # stale: rewritten after preprod
     assert expected_spoken_text({"dialogue": S053_TEXT}) == S053_TEXT                             # old manifest
+    quiet = {"dialogue": "Quiet now.", "spoken_line": "now.", "spoken_line_src": source_key("(Quiet) now.")}
+    assert expected_spoken_text(quiet) == "Quiet now."                                            # direction became speech
     assert expected_spoken_text({"dialogue": S053_TEXT, "spoken_line": "x y", "spoken_line_src": None}) == S053_TEXT
     assert expected_spoken_text({"dialogue_text": "Close the gate."}) == "Close the gate."
 

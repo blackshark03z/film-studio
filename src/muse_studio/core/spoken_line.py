@@ -17,7 +17,8 @@ import hashlib
 import re
 from typing import Any, List, Mapping
 
-_DIRECTION = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
+_LEAD = re.compile(r"^\s*(?:\([^()]*\)|\[[^\[\]]*\])\s*")
+_TAIL = re.compile(r"\s*(?:\([^()]*\)|\[[^\[\]]*\])\s*$")
 
 
 def _tokens(text: Any) -> List[str]:
@@ -25,33 +26,30 @@ def _tokens(text: Any) -> List[str]:
 
 
 def source_key(text: Any) -> str:
-    """Key of a ``dialogue`` text; ignores case, punctuation and spacing."""
-    return hashlib.sha1(" ".join(_tokens(text)).encode("utf-8")).hexdigest()[:12]
+    """Key of a ``dialogue`` text. Case and spacing do not matter; brackets and quotes do, because they decide which
+    words are spoken (``(Quiet) now.`` and ``Quiet now.`` must not share a key)."""
+    return hashlib.sha1(" ".join(str(text or "").lower().split()).encode("utf-8")).hexdigest()[:12]
 
 
 def clean_spoken_line(text: Any) -> str:
-    """The spoken words of ``text``, or ``""`` when ``text`` carries no direction (nothing to clean) or nothing is spoken.
+    """The spoken words of ``text``, or ``""`` when there is no direction to cut off or nothing is spoken.
 
-    Removes ``(...)`` and ``[...]`` groups. When quoted speech sits among narration or attribution
-    (``'He turns. "Stay here," he says.'``) only the quoted words are kept, by the same rule preprod review uses to
-    flag DIALOGUE_NARRATION_LEAK.
+    Only a ``(...)`` or ``[...]`` group at the start or the end of the line is a direction; a group inside a sentence
+    (``I paid (with my own money) for that.``) is spoken. Wrapping quotes around what is left are dropped. Narration
+    written around quoted speech is NOT cut here: that is preprod review's DIALOGUE_NARRATION_LEAK, to be fixed
+    upstream, and the line keeps today's scoring.
     """
     raw = " ".join(str(text or "").split())
-    if not raw:
-        return ""
     out = raw
-    while _DIRECTION.search(out):
-        out = _DIRECTION.sub(" ", out)
-    out = " ".join(out.split())
-    try:   # lazy: preprod_review imports preprod
-        from .preprod_review import _G7_QUOTE, _dialogue_narration_leak
-    except ImportError:  # pragma: no cover - legacy flat import path
-        from core.preprod_review import _G7_QUOTE, _dialogue_narration_leak
-    if _dialogue_narration_leak(out):
-        out = " ".join(p for p in (m.group()[1:-1].strip() for m in _G7_QUOTE.finditer(out)) if p)
-    if not _tokens(out) or _tokens(out) == _tokens(raw):
+    while True:
+        nxt = _TAIL.sub("", _LEAD.sub("", out, count=1), count=1)
+        if nxt == out:
+            break
+        out = nxt
+    out = out.strip()
+    if not _tokens(out) or out == raw:
         return ""
-    return out.strip(" \"“”")   # a line that was only wrapped in quotes around a direction
+    return out.strip(" \"“”")
 
 
 def expected_spoken_text(shot: Mapping[str, Any], fallback: Any = None) -> str:

@@ -50,11 +50,11 @@ Two commits, in this order, so R2 lands under the R0 guards:
 
 ### R2 decisions
 - New `core/spoken_line.py` (shared, no provider import): `clean_spoken_line`, `source_key`, `expected_spoken_text`.
-  Cleaning = drop `(...)`/`[...]` groups; when quoted speech sits among narration (same rule as preprod review's
-  DIALOGUE_NARRATION_LEAK) keep only the quoted words; strip wrapping quotes. Nothing to clean, or nothing spoken
-  (all direction) => `""` => no field written => old behaviour.
+  Cleaning = drop a `(...)`/`[...]` group at the START or END of the line (a group inside a sentence is spoken), then
+  strip wrapping quotes. Nothing to clean, or nothing spoken (all direction) => `""` => no field written => old
+  behaviour. Narration around quoted speech is NOT cut (see Codex r1).
 - Stale guard is an exact key, not the subsequence guard first planned: `spoken_line_src` = sha1[:12] of the
-  normalized tokens of the `dialogue` the line was cut from. A subsequence test would accept a director rewrite that
+  lower-cased, whitespace-collapsed `dialogue` text it was cut from (brackets and quotes count). A subsequence test would accept a director rewrite that
   keeps the old words inside new text; the exact key falls back to `dialogue` on ANY rewrite (director_pass.py,
   preprod_director.py rewrite `dialogue` after preprod).
 - Edits (all narrow): `preprod.py` beat creation (2 import lines + 3 lines after `beat["dialogue"] = line`),
@@ -81,7 +81,7 @@ Two commits, in this order, so R2 lands under the R0 guards:
 
 ## Tests run (worktree root, branch `claude/wp-r0-r2-guards-b6bb87`)
 ```
-python -m pytest tests/test_rule_scope_guards.py tests/test_provider_boundary_constants.py tests/test_provider_boundary_registry.py   tests/test_provider_boundary_sync.py tests/test_m3_import_boundary.py src/muse_studio/tests/test_spoken_line_contract.py   src/muse_studio/tests/test_short_line_checks.py src/muse_studio/tests/test_p3a_quick_fixes.py   src/muse_studio/tests/test_director_wiring_invariants.py src/muse_studio/tests/test_wp_d19_preprod_fixes.py   src/muse_studio/tests/test_burned_text_exposure.py -q          -> 231 passed, 2 xfailed
+python -m pytest tests/test_rule_scope_guards.py tests/test_provider_boundary_constants.py tests/test_provider_boundary_registry.py   tests/test_provider_boundary_sync.py tests/test_m3_import_boundary.py src/muse_studio/tests/test_spoken_line_contract.py   src/muse_studio/tests/test_short_line_checks.py src/muse_studio/tests/test_p3a_quick_fixes.py   src/muse_studio/tests/test_director_wiring_invariants.py src/muse_studio/tests/test_wp_d19_preprod_fixes.py   src/muse_studio/tests/test_burned_text_exposure.py -q          -> 231 passed, 2 xfailed (before Codex r1 fix; all 16 files together after it: 406 passed, 2 xfailed)
 python -m pytest src/muse_studio/tests/test_film_qc_engine.py src/muse_studio/tests/test_gap_g2_v1.py   src/muse_studio/tests/test_preprod_fast.py src/muse_studio/tests/test_a1_fields_v1.py   src/muse_studio/tests/test_preprod_review.py -q                -> 172 passed
 ```
 The 2 xfails are guard tests 11 and 12 (strict, R6 acceptance).
@@ -94,7 +94,13 @@ The 2 xfails are guard tests 11 and 12 (strict, R6 acceptance).
   manifests already compiled keep no field and keep scoring as before until recompiled.
 - Other WER/ASR consumers: `verify_native_dialogue` and `find_repeated_copy` are called only from `evaluate_generated_clip`
   (grep over `src/`, no other file); `jiwer` is imported only in `film_qc_engine.py`.
-- Open items: (1) rating-cache half of guard test 11 is not asserted (no route-keyed cache exists to assert against; R6);
+- Codex astra r1 (5 findings, all reproduced): fixed 1 (key ignored brackets: `(Quiet) now.` == `Quiet now.`),
+  2 and 3 (the quote-extraction branch cut real words: `My father said "stay" and I listened.` -> `stay`; merged segments
+  lost a spoken sentence), 4 (a mid-sentence `(with my own money)` was cut). The branch was removed and only
+  leading/trailing groups are cut. Finding 5 (`"Go home," he rasps.` scored whole) is today's behaviour, unchanged:
+  a narration-in-dialogue line stays on old scoring; the real fix is upstream (preprod review DIALOGUE_NARRATION_LEAK).
+  Round 2 not run (the fix removes behaviour); focused tests re-run green.
+- Open items: (0) narration around quoted speech in `dialogue` keeps old scoring (WER can fail a correct take); rating-cache half of guard test 11 is not asserted (no route-keyed cache exists to assert against; R6);
   (2) the `wp` labels in the allow-list are first estimates by file/name; (3) the compiled prompt still carries the
   stage direction to the video model; (4) regenerate the golden snapshot only on known-old code
   (`python src/muse_studio/tests/test_spoken_line_contract.py --write-snapshot`).
