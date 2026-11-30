@@ -51,6 +51,10 @@ on it; R5/R4 planned (`WP_R5_R4_PLAN.md`). Previous state archived (STATUS_ARCHI
   Gap WPs: `GAP_CLOSE_PLAN_20261128.md`.
 
 ## In flight / next
+- Running 2026-11-30 (own worktrees, coordinator merges): `r3-min` local_2b3e7ddf (R3-min capability_profile_v1,
+  Sonnet); `r5-patch` local_941f8fef (R5.1 director patch per beat, Opus); `s2-fixes` local_95752a81 (face precheck
+  at still approval, upload-poll logging, SO2 rubric + replay, reprobe default ON, Sonnet); `probes-p3p2`
+  local_d70799bb (Muse P3 hold + P2 max actions, free account, Sonnet).
 - Next: (a) R3-min `capability_profile_v1`; (b) R5 step 1 director patch per beat (0 sends) in parallel with
   probes P3/P2/P4/P5/P1 (~100 sends, free account); (c) R4 after P2+P3. Plan and acceptance: `WP_R5_R4_PLAN.md`.
 - Small fixes found by slice 2: still approval runs the `KF_LEAD_FACE_WEAK` precheck; upload-poll probe logging;
