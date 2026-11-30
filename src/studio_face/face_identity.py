@@ -77,7 +77,7 @@ PROFILE_VIEWS = ("profile", "profile_left", "profile_right", "three_quarter", "t
 # Too few quality samples is IDENTITY_INCONCLUSIVE: held, never a PASS, released only by a signed judge verdict. Signed,
 # out-of-lineage stills are measured as confidence only (``still_median``): they never change a verdict. No similarity
 # floor changes (FACE_ID_MIN / OTHER_ID_MIN stay).
-IDV1_VERSION = "identity_v1.3"   # v1.3: the rule set changed after review; stored v1.2 results are re-held
+IDV1_VERSION = "identity_v1.4"   # v1.4: lift floor added; stored results of any other version are re-held
 IDV1_SUFFIX = "+" + IDV1_VERSION
 CHAIN_EDGES_KEY = "_chain_edges"   # still_candidates key of every chain link of the manifest (not a character id)
 IDENTITY_INCONCLUSIVE = "IDENTITY_INCONCLUSIVE"
@@ -86,6 +86,7 @@ QUALITY_MIN_HR = SMALL_FACE_HR  # face height / frame height: smaller faces are 
 QUALITY_MIN_SHARPNESS = 15.0    # variance of the Laplacian of the face crop scaled to 112 px high (heavy blur under it)
 QUALITY_MIN_SAMPLES = 3         # fewer quality samples in the kept window = IDENTITY_INCONCLUSIVE
 QUALITY_RUN_SAMPLES = 3         # consecutive quality samples under the floor = drift
+LIFT_MIN_QUALITY_SAMPLES = 5    # an old REJECT lifts to PASS only on this many quality samples (S035: 3 lifted a drift)
 STILL_MIN_COS = 0.50            # = agentic.kf_check.LEAD_ID_MIN: a still is measured only above the still bar
 SHARPNESS_ROWS = 112            # face crop height the sharpness is measured at
 
@@ -234,9 +235,11 @@ def judge_identity_track(samples: list[Sample], quality: list[list[Any]] | None,
     2. under ``QUALITY_MIN_SAMPLES`` quality samples in the kept window -> IDENTITY_INCONCLUSIVE;
     3. the old rules run again on the quality samples only (median floor, ``DRIFT_RUN_S`` run, trim hint), plus a run of
        ``QUALITY_RUN_SAMPLES`` consecutive low quality samples: any hit -> REJECT, as today;
-    4. an old small-face INCONCLUSIVE stays held (IDENTITY_INCONCLUSIVE); else PASS. An old REJECT reaching PASS here
-       had its rejecting evidence in low-quality samples only.
-    PASS set within {old PASS} + {old REJECT with >= 3 quality samples clean under the old rules}."""
+    4. an old small-face INCONCLUSIVE stays held (IDENTITY_INCONCLUSIVE); an old REJECT with fewer than
+       ``LIFT_MIN_QUALITY_SAMPLES`` quality samples stays held too; else PASS. An old REJECT reaching PASS here had its
+       rejecting evidence in low-quality samples only.
+    PASS set within {old PASS} + {old REJECT with >= LIFT_MIN_QUALITY_SAMPLES quality samples clean under the old
+    rules}."""
     old = judge_face_track(samples, needed_s=needed_s, from_s=from_s, min_sim=min_sim, heights=heights,
                            kf_anchor_cos=kf_anchor_cos)
     samples = _rounded(samples)
@@ -275,6 +278,8 @@ def judge_identity_track(samples: list[Sample], quality: list[list[Any]] | None,
         return {**out, "status": REJECT, "reason": "quality_run_below_min", "drift_start_s": round(qrun, 2)}
     if old["status"] not in (PASS, REJECT):   # old small-face hold: never promoted to PASS here, the judge decides
         return {**out, "status": IDENTITY_INCONCLUSIVE, "reason": f"old_{old['status'].lower()}"}
+    if old["status"] == REJECT and len(used_q) < LIFT_MIN_QUALITY_SAMPLES:   # too thin to overrule an old REJECT
+        return {**out, "status": IDENTITY_INCONCLUSIVE, "reason": "lift_too_few_quality_samples"}
     trims = [t for t in (old.get("suggested_trim_out_s") if old["status"] == PASS else None,
                          *(qj.get("suggested_trim_out_s") for qj in qjs), None if qrun is None else round(qrun, 2))
              if t is not None]

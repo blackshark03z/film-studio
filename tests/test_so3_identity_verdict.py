@@ -256,6 +256,20 @@ def test_old_reject_from_low_quality_samples_only_may_pass():
     assert ch["quality_samples"] == 9
 
 
+def test_s035_an_old_reject_on_three_or_four_quality_samples_is_held_not_lifted():
+    """S035 (s3, batch a53bc9b9e522): old run_below_min REJECT, 3 clean quality samples, judged OFF-IDENTITY by the
+    tech lead. 3-4 quality samples may not overrule an old REJECT: held for a signed judge; 5 may lift."""
+    assert gate(S510_LIKE, {"lead": "CHAR_A"})["status"] == "REJECT"
+    for n_quality, want in ((3, "IDENTITY_INCONCLUSIVE"), (4, "IDENTITY_INCONCLUSIVE"), (5, "PASS")):
+        clean = set(range(7, 7 + n_quality))            # the low run (4-6) and every other sample are blurred
+        it = iter(range(100))
+        r = gate(S510_LIKE, on_ctx(), faces=lambda s: face(s, sharp=50.0 if next(it) in clean else 5.0))
+        ch = r["characters"]["CHAR_A"]
+        assert ch["quality_samples"] == n_quality and r["status"] == want, (n_quality, r["status"], ch["reason"])
+        if want != "PASS":
+            assert ch["reason"] == "lift_too_few_quality_samples" and ch["old_status"] == "REJECT"
+
+
 def test_old_small_face_hold_is_never_promoted_to_pass():
     sims = [0.7, 0.7, 0.7, 0.7, 0.3, 0.3, 0.3, 0.3]
     hrs = [0.3] * 4 + [0.05] * 4                           # the drift is on tiny faces only
@@ -309,7 +323,9 @@ def test_pass_set_is_a_subset_by_construction():
         seen["moved"] += 1
         ch = new["characters"]["CHAR_A"]
         assert old["status"] == "REJECT" and ch["status"] == "PASS", (sims, kinds, old["status"], ch["status"])
-        assert ch["quality_samples"] >= fi.QUALITY_MIN_SAMPLES and ch["quality_median"] >= fi.FACE_ID_MIN
+        assert ch["quality_samples"] >= fi.LIFT_MIN_QUALITY_SAMPLES and ch["quality_median"] >= fi.FACE_ID_MIN
+        ok_used = sum(1 for (t, (_, x)), k in zip(frs, kinds) if x is not None and k == "ok" and (needed is None or t < needed))
+        assert ok_used >= fi.LIFT_MIN_QUALITY_SAMPLES, (sims, kinds)
         q = [(t, x, None) for (t, (_, x)), k in zip(frs, kinds) if x is not None and k == "ok"]
         # the old rules on the full sequence with every low NON-quality sample removed must not reject
         masked = [(t, x if x is None or x >= fi.FACE_ID_MIN or k == "ok" else None, None)
@@ -425,7 +441,7 @@ def test_a_g4_reject_is_never_held_and_then_advised_away():
     assert r["status"] == "REJECT"
 
 
-@pytest.mark.parametrize("stored", ["identity_v1.1", "identity_v1.2"])
+@pytest.mark.parametrize("stored", ["identity_v1.1", "identity_v1.2", "identity_v1.3"])
 def test_a_held_stale_result_stays_held_on_every_rejudge(stored):
     r = {**gate([0.9] * 6, on_ctx()), "identity_version": stored}
     once = fi.rejudge(r, needed_s=None)
