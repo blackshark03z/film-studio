@@ -1016,3 +1016,71 @@ def test_row_review_flag_off_ignores_trims_and_refuses_proposals(tmp_path, sheet
     assert "trims" not in rec and "judge" not in rec
     with pytest.raises(ValueError, match="JUDGE_FLAG_OFF"):
         SR.record(proj, manifest, "porch", "", "", "", bible=bible, proposal=_prop(kind="row", item="porch"))
+
+
+# ---- WP slice2 fixes, defect 3: first-frame rubric for stills and INCONCLUSIVE for an unreadable face -----------------------
+def _answer_checks(kind: str, verdict: str, **over) -> str:
+    checks = {c: "ok" for c in J.CHECKS[kind]}
+    checks.update(over)
+    return json.dumps({"verdict": verdict, "checks": checks, "evidence": "face small and turned, coat matches"})
+
+
+@pytest.mark.parametrize("kind", ["still", "identity"])
+@pytest.mark.parametrize("said", ["REJECT", "PASS", "INCONCLUSIVE"])
+def test_s2_only_identity_unclear_with_everything_else_ok_is_inconclusive_never_pass(kind, said):
+    got = J.parse(_answer_checks(kind, said, identity="unclear"), kind)
+    assert got["verdict"] == "INCONCLUSIVE" and "forced_reject" not in got
+    assert got["checks"]["identity"] == "unclear"
+
+
+@pytest.mark.parametrize("kind,over", [
+    ("still", {"identity": "unclear", "content": "fail"}),       # a measured content failure keeps the REJECT
+    ("still", {"identity": "unclear", "look": "unclear"}),       # wardrobe not confirmed either
+    ("still", {"identity": "fail"}),                              # a visible face that differs
+    ("identity", {"identity": "unclear", "stable": "fail"}),     # morphing inside the window
+    ("identity", {"identity": "unclear", "look": "fail"}),
+    ("identity", {"identity": "fail"}),
+])
+def test_s2_any_other_failure_stays_a_reject(kind, over):
+    got = J.parse(_answer_checks(kind, "REJECT", **over), kind)
+    assert got["verdict"] == "REJECT"
+
+
+@pytest.mark.parametrize("kind", ["dialogue", "row"])
+def test_s2_dialogue_and_row_keep_the_old_rule(kind):
+    got = J.parse(_answer_checks(kind, "REJECT", identity="unclear") if kind == "row"
+                  else _answer_checks(kind, "REJECT", words="unclear"), kind)
+    assert got["verdict"] == "REJECT"
+
+
+def test_s2_inconclusive_with_every_check_ok_is_a_forced_reject():
+    got = J.parse(_answer_checks("still", "INCONCLUSIVE"), "still")
+    assert (got["verdict"], got.get("forced_reject")) == ("REJECT", True)
+
+
+def test_s2_an_inconclusive_proposal_never_binds_or_applies(tmp_path):
+    p = _call(tmp_path, lambda *a, **k: _answer_checks("still", "REJECT", identity="unclear"))
+    assert (p["status"], p["verdict"]) == ("OK", "INCONCLUSIVE")
+    assert J.bound_ok(p, kind="still", item="S1", take_sha256="a" * 64)[0] is False
+    edited = {**_prop(kind="identity"), "verdict": "INCONCLUSIVE"}
+    assert J.bound_ok(edited, kind="identity", item="S1", take_sha256="a" * 64, trim=[0.5, 4.5])[0] is False
+    assert AP.Ctx._judge_pass(edited, "identity", "S1", "a" * 64) is False
+
+
+def test_s2_the_still_prompt_judges_the_opening_state_not_the_action_peak():
+    text = J.build_prompt("still", "KF_S1", {"card": "Moore drives a fist into the heavy bag"})
+    assert "FIRST FRAME" in text and "OPENING" in text
+    assert "action peak" in text and "not" in text.split("OPENING", 1)[1][:400].lower()
+    # the identity rule: a face that cannot be read is "unclear" and routes to INCONCLUSIVE, a visible different face is "fail"
+    assert "INCONCLUSIVE" in text and "too small" in text
+
+
+def test_s2_the_take_prompt_routes_an_unreadable_face_to_inconclusive_and_keeps_kf_continuity():
+    text = J.build_prompt("identity", "S1", {"card": "c", "trim": "0.00-4.00", "why": "w"})
+    assert "INCONCLUSIVE" in text and "KF" in text and "wardrobe" in text and "fail" in text
+    for kind in ("dialogue", "row"):
+        assert "INCONCLUSIVE" not in J.build_prompt(kind, "x", {"card": "c"}).split("checks:")[1]
+
+
+def test_s2_prompt_version_changed_so_old_proposals_are_recognisable():
+    assert J.PROMPT_VERSION == "so2.2"

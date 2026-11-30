@@ -24,8 +24,9 @@ STALE_AGE = 30030.0
 
 @pytest.fixture(autouse=True)
 def _flags_off_by_default(monkeypatch):
-    for f in (SP.COOLDOWN_FLAG, SP.UPLOAD_POLL_FLAG, SP.REPROBE_FLAG, SP.PROFILE_ENV):
+    for f in (SP.COOLDOWN_FLAG, SP.UPLOAD_POLL_FLAG, SP.PROFILE_ENV):
         monkeypatch.delenv(f, raising=False)
+    monkeypatch.setenv(SP.REPROBE_FLAG, "0")   # default ON since WP slice2 fixes: the flag-off tests run with the switch
 
 
 # ---- flag OFF: today's serial loop -------------------------------------------------------------------------------------

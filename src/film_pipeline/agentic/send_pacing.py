@@ -1,12 +1,15 @@
 """Send pacing (WP SO4): the one place that reads pacing flags and resolves a provider/account scoped cooldown.
 
-Three independent flags, all default OFF (any of ``1/true/yes/on`` turns one on). Flag OFF = today's behaviour exactly.
+Three independent flags. Cooldown and upload poll default OFF (any of ``1/true/yes/on`` turns one on); the re-probe
+flag defaults ON and is switched off by ``0/false/no/off``. Flag OFF = the old behaviour exactly.
 
 * ``AFP_PACING_COOLDOWN_V1``: the broker uses a per provider/account cooldown at settle instead of the one global
   ``AFP_LEASE_COOLDOWN_S`` value, and a lane runner worker that waits also watches the machine-wide halt.
 * ``AFP_PACING_UPLOAD_POLL_V1``: the headless Muse client ends the post-upload wait when the composer shows the
   attachment (the blind sleep stays as the cap). Read locally there (that package does not import ``film_pipeline``).
-* ``AFP_PACING_REPROBE_V1``: the lane runner may re-probe several accounts at once (``LaneRunner.reprobe_many``).
+* ``AFP_PACING_REPROBE_V1``: the lane runner re-probes several accounts at once (``LaneRunner.reprobe_many``).
+  DEFAULT ON since WP slice2 fixes (slice 2: 22 s parallel vs 121 s serial, same verdicts); ``=0/false/no/off`` is the
+  off switch (the serial loop, exactly as before).
 
 The profile is shaped like the R3 provider capability profile (RULE_SCOPE_AUDIT section 3) so R3 can absorb it: a dict
 keyed by ``provider`` or ``provider:account_id`` with per-key fields. Only ``cooldown_s`` exists today. Source:
@@ -30,6 +33,7 @@ REPROBE_FLAG = "AFP_PACING_REPROBE_V1"
 PROFILE_ENV = "AFP_PACING_PROFILE"
 PACED_PROVIDERS = frozenset({"muse"})
 _TRUE = ("1", "true", "yes", "on")
+_FALSE = ("0", "false", "no", "off")
 
 Profile = dict[str, dict[str, float]]
 
@@ -47,7 +51,8 @@ def upload_poll_enabled(env: Mapping[str, str] | None = None) -> bool:
 
 
 def reprobe_enabled(env: Mapping[str, str] | None = None) -> bool:
-    return flag(REPROBE_FLAG, env)
+    """Default ON: only an explicit ``0/false/no/off`` switches the parallel re-probe off."""
+    return str((os.environ if env is None else env).get(REPROBE_FLAG, "")).strip().lower() not in _FALSE
 
 
 def parse_profile(raw: Any) -> tuple[Profile | None, str]:

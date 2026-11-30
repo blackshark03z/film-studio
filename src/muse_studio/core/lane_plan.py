@@ -450,6 +450,7 @@ def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False,
         # SO2: the bytes read for the copy are not the judged bytes: nothing reaches the design target
         raise LanePlanError("TAKE_SHA_MISMATCH", f"{take.name}: SHA-256 is not the expected {expect_sha256[:12]}")
     dest = project / item["design_target"]
+    precheck = _still_face_precheck(project, item, dest, take)   # WP slice2 fixes; None (flag OFF) = nothing changes
     dest.parent.mkdir(parents=True, exist_ok=True)
     _relative(dest, project, f"{shot_id} target")  # a junction/symlink on the way must not lead outside the project
     # the id checks, the existence check, the write and the bible sync under one lock: never two promotions to one
@@ -493,7 +494,54 @@ def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False,
             KeyframeComposer.save_character_turnarounds(bible_path, bible, project / "assets" / "anchors", [], [],
                                                         report)
     return {"ok": True, "status": status, "shot_id": shot_id, "design_target": str(dest), "sha256": _sha(data),
-            **extra}
+            **extra, **({"face_precheck": precheck} if precheck is not None else {})}
+
+
+STILL_FACE_PRECHECK_FLAG = "still_face_precheck_v1"
+
+
+def _still_face_precheck(project: Path, item: Mapping[str, Any], dest: Path, take: Path) -> Optional[Dict[str, Any]]:
+    """WP slice2 fixes (``world_rules.still_face_precheck_v1``, JSON ``true``; default OFF -> None, promote unchanged).
+    A scene keyframe (``KF_*``, plate kind) is the first frame of the manifest shots whose ``first_frame_path`` is its
+    design target. The video spec refuses such a shot with KF_LEAD_FACE_WEAK when the lead's face would fail
+    (``kf_face_check``); slice 2 S052b was approved and only then refused, so the agent's approval was unsendable.
+    This runs the SAME check (same function, thresholds and exemptions: ``lead_face_required: false`` is advisory, an
+    off-face-by-design opening is UNVERIFIED_BY_DESIGN, a chain frame is advisory) on the CANDIDATE image as the shots'
+    first frame, before anything is written. Under the film's strict face default a HARD finding refuses the promote
+    (``KF_LEAD_FACE_WEAK``; the still is re-keyed, not approved); otherwise it is reported. A crash, missing models or an
+    unmeasurable still never blocks (the video spec still decides); the reason is in ``skipped``."""
+    try:
+        bible = _read_json(project / BIBLE_NAME, "BIBLE_INVALID")
+    except LanePlanError:
+        return None
+    rules = bible.get("world_rules") if isinstance(bible, dict) else None
+    if not (isinstance(rules, dict) and rules.get(STILL_FACE_PRECHECK_FLAG) is True):
+        return None
+    if item.get("design_kind") != "plate" or not str(item.get("shot_id") or "").startswith("KF_"):
+        return None   # anchors, turnarounds and location plates carry no lead shot
+    try:
+        film = [s for s in _load_manifest(project)["shots"] if isinstance(s, dict)]
+
+        def key(raw: Any) -> str:
+            path = Path(str(raw))
+            return os.path.normcase(os.path.realpath(path if path.is_absolute() else project / path))
+        want = key(dest)
+        users = [str(s.get("shot_id")) for s in film if s.get("first_frame_path") and key(s["first_frame_path"]) == want]
+        if not users:
+            return {"checked": 0, "weak": 0, "skipped": "NO_SHOT_USES_THIS_STILL"}
+        film = [{**s, "first_frame_path": str(take)} if str(s.get("shot_id")) in users else s for s in film]
+        strict = framing_gate.strict_face(bible)
+        findings, summary = kf_face_check.check_shots(film, bible, project, strict=strict, only_ids=users)
+    except Exception as exc:  # noqa: BLE001 - a precheck that cannot run must not stop an approval; the spec still checks
+        return {"checked": 0, "weak": 0, "skipped": f"ERROR: {type(exc).__name__}: {exc}"[:160]}
+    hard = [f for f in findings if f.get("severity") == "HARD"]
+    if strict and hard:
+        raise LanePlanError("KF_LEAD_FACE_WEAK", "; ".join(
+            f"{f.get('shot_id')}: {f.get('finding')}" for f in hard)[:600]
+            + f" | not promoted: re-key this still | fix: {kf_face_check.FIX}")
+    out = {k: summary.get(k) for k in ("checked", "weak", "skipped", "unmeasured", "not_required")}
+    out["warnings"] = [kf_staging.format_finding(f) for f in findings][:5]
+    return out
 
 
 def _archive_design(project: Path, dest: Path, data: bytes) -> Path:

@@ -89,6 +89,27 @@ def test_profile_file_and_flag_gate(tmp_path, monkeypatch):
         assert SP.flag(name, {}) is False and SP.flag(name, {name: "0"}) is False and SP.flag(name, {name: "on"})
 
 
+# ---- WP slice2 fixes: AFP_PACING_REPROBE_V1 is default ON, "0" is the off switch ------------------------------------
+
+@pytest.mark.parametrize("value,expected", [(None, True), ("", True), ("1", True), ("on", True),
+                                            ("0", False), ("false", False), ("off", False), ("no", False), (" 0 ", False)])
+def test_reprobe_default_on_with_explicit_off_switch(value, expected):
+    env = {} if value is None else {SP.REPROBE_FLAG: value}
+    assert SP.reprobe_enabled(env) is expected
+
+
+def test_reprobe_off_switch_reaches_the_plan(tmp_path, monkeypatch):
+    monkeypatch.delenv(SP.REPROBE_FLAG, raising=False)
+    monkeypatch.delenv(SP.COOLDOWN_FLAG, raising=False)
+    assert make_plan(tmp_path, [wave("w1")])["world_rules"]["send_pacing_v1"] == {"reprobe_parallel": True}   # default ON
+    monkeypatch.setenv(SP.REPROBE_FLAG, "0")
+    off = make_plan(tmp_path, [wave("w1")])
+    assert "send_pacing_v1" not in (off.get("world_rules") or {})
+    monkeypatch.delenv(SP.REPROBE_FLAG)                                   # the switch set only in plan.env counts too
+    off_env = make_plan(tmp_path, [wave("w1")], env={SP.REPROBE_FLAG: "0"})
+    assert "send_pacing_v1" not in (off_env.get("world_rules") or {})
+
+
 # ---- G-PACE: scoped value per provider/account, Flow unchanged ---------------------------------------------------------
 
 def test_scoped_cooldown_per_provider_and_account_flow_unchanged(tmp_path):
@@ -159,8 +180,8 @@ def test_flag_off_behaviour_is_byte_identical(tmp_path, monkeypatch):
 
 
 def test_load_plan_flags_off_leave_the_plan_as_before(tmp_path, monkeypatch):
-    for name in (SP.COOLDOWN_FLAG, SP.REPROBE_FLAG):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(SP.COOLDOWN_FLAG, raising=False)
+    monkeypatch.setenv(SP.REPROBE_FLAG, "0")     # reprobe is default ON (WP slice2 fixes); "0" is the off switch
     plan = make_plan(tmp_path, [wave("w1")])
     assert "send_pacing_v1" not in (plan.get("world_rules") or {}) and "reprobe_parallel" not in plan
     monkeypatch.setenv(SP.COOLDOWN_FLAG, "1")
@@ -368,6 +389,82 @@ def test_upload_probe_needs_a_finished_upload_request_chip_and_no_busy():
     assert verdict(None) is False
 
 
+class _SizedReq:
+    """A Playwright-like request: method, url (may carry a query string with secrets), body bytes, secret headers."""
+    def __init__(self, url: str, method: str = "POST", body: int | None = 0, headers: Dict[str, str] | None = None) -> None:
+        self.url, self.method = url, method
+        self.post_data_buffer = None if body is None else b"x" * body
+        self.headers = headers or {"authorization": "Bearer SECRET", "cookie": "sid=SECRET"}
+
+
+def _sized_probe(zip_size: int, res=None):
+    HM = _hm()
+    page = _Page(res or {"chip": True, "busy": False})
+    probe, detach = HM.make_upload_probe(page, "b1.zip", min_body_bytes=zip_size)
+    return page, probe, detach
+
+
+def _run(page, probe, *events):
+    for ev, req in events:
+        page.handlers[ev](req)
+    return asyncio.run(probe())
+
+
+def test_upload_probe_slice2_unrelated_small_post_is_no_evidence():
+    page, probe, _ = _sized_probe(1_000_000)
+    ping = _SizedReq("https://muse.example/api/ping?token=SECRET", body=200)
+    assert _run(page, probe, ("request", ping), ("requestfinished", ping)) is False     # the ~10 s periodic POST
+    ev = probe.evidence()
+    assert ev["matched"] is None and ev["ignored"] == [{"path": "/api/ping", "method": "POST", "body_bytes": 200}]
+
+
+def test_upload_probe_counts_a_request_with_body_at_least_the_zip_and_records_it():
+    page, probe, _ = _sized_probe(1_000_000)
+    up = _SizedReq("https://muse.example/api/upload/part?sig=SECRET", body=1_000_300)
+    assert _run(page, probe, ("request", up), ("requestfinished", up)) is True
+    assert probe.evidence()["matched"] == {"path": "/api/upload/part", "method": "POST", "body_bytes": 1_000_300}
+
+
+def test_upload_probe_unknown_body_size_does_not_count_and_endpoint_once_seen_does():
+    page, probe, _ = _sized_probe(1_000_000)
+    blind = _SizedReq("https://muse.example/api/upload", body=None)
+    assert _run(page, probe, ("request", blind), ("requestfinished", blind)) is False
+    big = _SizedReq("https://muse.example/api/upload", body=2_000_000)
+    assert _run(page, probe, ("request", big), ("requestfinished", big)) is True
+    small_same_path = _SizedReq("https://muse.example/api/upload", body=10)      # endpoint seen: same path counts
+    assert _run(page, probe, ("request", small_same_path), ("requestfinished", small_same_path)) is True
+
+
+def test_upload_probe_evidence_never_carries_query_headers_or_cookies():
+    import json
+    page, probe, _ = _sized_probe(10)
+    up = _SizedReq("https://muse.example/api/u?sig=SECRET#frag", body=50)
+    _run(page, probe, ("request", up), ("requestfinished", up))
+    blob = json.dumps(probe.evidence())
+    assert "SECRET" not in blob and "sig" not in blob and "cookie" not in blob.lower() and "frag" not in blob
+
+
+def test_upload_probe_without_a_min_body_keeps_the_old_any_write_rule():
+    HM = _hm()
+    page = _Page({"chip": True, "busy": False})
+    probe, _ = HM.make_upload_probe(page, "b1.zip")
+    r = _Req()
+    page.handlers["request"](r)
+    page.handlers["requestfinished"](r)
+    assert asyncio.run(probe()) is True
+
+
+def test_wait_for_upload_puts_the_probe_evidence_into_the_receipt():
+    class P:
+        def __call__(self):
+            return False
+        def evidence(self):
+            return {"matched": None, "ignored": []}
+    out = _wait(P(), 5.0)
+    assert out["evidence"] == {"matched": None, "ignored": []} and out["mode"] == "cap"
+    assert "evidence" not in _wait(lambda: False, 5.0)     # a plain probe: receipt exactly as before
+
+
 def test_upload_poll_a_hung_probe_cannot_outlive_the_cap():
     async def hung():
         await asyncio.sleep(3600)
@@ -408,7 +505,7 @@ def test_reprobe_halt_skips_unstarted_accounts_and_a_failure_is_never_ok():
 
 
 def test_reprobe_many_retires_failed_accounts_and_stops_on_halt(tmp_path, monkeypatch):
-    monkeypatch.delenv(SP.REPROBE_FLAG, raising=False)
+    monkeypatch.setenv(SP.REPROBE_FLAG, "0")
     plan = make_plan(tmp_path, [wave("w1")], accounts=("A", "B", "C"))
     r = LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={})
     order: List[str] = []
