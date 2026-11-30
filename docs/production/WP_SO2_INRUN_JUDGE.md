@@ -106,7 +106,7 @@ side view, identity unclear" → the strict rule (§3 D-3) turns them into REJEC
 | The judge child writes only its own proposal; flag-OFF promote-take writes nothing (no lock) | `test_judge_out_inside_the_project_or_over_another_file_is_refused`, `test_e2e_flag_off_promote_take_writes_nothing_not_even_a_lock` |
 | R0 scope guard | `tests/test_rule_scope_guards.py` (in the regression run below) |
 
-## 4b. Astra high review, round 1 (`D:	mp_so2stra_r1_out.md`, exit 0) — dispositions
+## 4b. Astra high review, round 1 (`D:/tmp_so2/astra_r1_out.md`, exit 0) — dispositions
 
 | # | sev | finding | disposition |
 |---|---|---|---|
@@ -123,21 +123,22 @@ side view, identity unclear" → the strict rule (§3 D-3) turns them into REJEC
 | 11 | Med | judge `--out` could write into the project | fixed: `--out` must be `.json`, outside the project or under a `judge/` folder, and may only replace an earlier judge proposal (`JUDGE_BAD_OUT`) |
 | 12 | Low | flag-OFF `promote-take --judge-proposal` took the session lock first | fixed: flag check before `SessionLock` |
 
-## 4c. Astra high review, round 2 (`D:	mp_so2stra_r2_out.md`, exit 0) - NOT fixed (usage limit; 2-round cap reached)
+## 4c. Astra high review, round 2 (`D:/tmp_so2/astra_r2_out.md`, exit 0) - fixed after the cap (no round 3; coordinator reviews the diff)
 
-Closed per r2: r1 #1, #2, #3 (window), #8, #12. Open, all must be fixed before the flag is ever ON:
-- R2-1 High `_judge_pass` / `bound_ok` check only the checks present: a still proposal with `checks={"identity":"ok"}`
-  releases; `bound_ok` accepts a proposal with `evidence` removed. Fix: require every `CHECKS[kind]` key = ok + evidence.
-- R2-2 High `judge()` hashes the sheet after the runner answers: a sheet rewritten during the call binds the new SHA.
-  Fix: hash before the call, re-hash after, NO_VERDICT on change.
-- R2-3 High a `judge_candidate` stored by the old code (FAIL row) is used on resume. Fix: re-check `kf.verdict` in `_judge_stills`.
-- R2-4 High `ALREADY_APPLIED` trusts the report SHA; bytes replaced after promote are signed. Fix: re-hash source + canonical.
-- R2-5 High a torn approvals line makes `_approval_rows()` return [] and the next append lands after the prefix.
-  Fix: per-line parse (skip bad lines) + newline-prefixed append, or read back the row after append.
-- R2-6 Med `JUDGE_STALE_SHA` fires after the child already copied B into the design target. Fix: pass the expected SHA to promote.
-- R2-7 Med flag OFF with a stored judge pin: `_pin_accepts_reject` changes qc-audit (PASS -> REJECT on a new hard cut).
-  Decide: gate on the flag, or keep (safer) and document.
-- R2-8 Med `--still judge/S1.jpg --out judge/S1.json` overwrites the source still with the sheet. Fix: refuse sheet == any input.
+Closed per r2: r1 #1, #2, #3 (window), #8, #12. R2 findings, what changed (tests `test_r2_*` in `tests/test_so2_inrun_judge.py`):
+
+| # | Sev | Finding | Change | Test |
+|---|---|---|---|---|
+| R2-1 | High | `_judge_pass` / `bound_ok` checked only the checks present; `evidence` could be dropped | `bound_ok`: every `CHECKS[kind]` = ok AND non-empty evidence, else JUDGE_NOT_PASS. Autopilot: local `JUDGE_CHECKS` copy (M3, no import), `_judge_pass` requires every key + evidence | `test_r2_1_the_autopilot_check_list_is_the_judge_check_list` (pins the copy), `test_r2_1_a_pass_with_a_missing_check_or_no_evidence_never_binds_or_applies` (6 cases), `test_r2_1_a_proposal_edited_to_drop_a_check_is_not_applied` |
+| R2-2 | High | sheet hashed after the Codex answer | `judge()` hashes the sheet before the call and again after; a change (or no sheet) = NO_VERDICT, reason SHEET_CHANGED; the bound SHA is the pre-call one | `test_r2_2_a_sheet_rewritten_during_the_codex_call_is_no_verdict` |
+| R2-3 | High | a `judge_candidate` stored by older code (FAIL row) was judged on resume | candidate stored with `v: 2`; `_judge_stills` skips any candidate without `v == 2` or whose `kf.verdict` is not NOT_RUN / UNVERIFIED_BY_DESIGN | `test_r2_3_a_stale_or_failed_candidate_in_the_state_is_never_judged` (2 refused + 1 control) |
+| R2-4 | High | ALREADY_APPLIED trusted the report SHA | ALREADY_APPLIED also needs `sha256(source) == sha` and the canonical `passed_clips[sid]` on disk with the same SHA; otherwise it goes back through `promote-take`, which re-checks | `test_r2_4_resume_with_the_take_bytes_replaced_is_not_already_applied`, `test_r2_4_resume_without_the_canonical_copy_is_re_promoted` |
+| R2-5 | High | a torn approvals line swallowed the next (signed) row | new `_approval_recorded(id, sha)` (per-line parse, bad lines skipped); judge paths only (still `_promote(judge=)`, take) read the row back after the append: not readable = FLAGGED APPROVAL_NOT_RECORDED, not booked; the next pass writes it on a line of its own. `_approval_rows` / `_jsonl` unchanged (flag-OFF byte identity) | `test_r2_5_a_judged_take_row_swallowed_by_a_torn_line_is_not_a_pass`, `test_r2_5_a_judged_still_row_swallowed_by_a_torn_line_is_not_a_pass` |
+| R2-6 | Med | JUDGE_STALE_SHA fired after the child had copied other bytes into the design target | Muse: `lane_plan.promote(expect_sha256=)` + CLI `lane-design promote --expect-sha256`: the bytes read for the copy are hashed first, mismatch = TAKE_SHA_MISMATCH, nothing written. Autopilot passes it only for a judged still (flag-OFF argv unchanged); the post-copy SHA check stays | `test_r2_6_lane_promote_refuses_bytes_that_are_not_the_expected_sha`, `test_r2_6_the_promote_child_gets_the_judged_sha_only_for_a_judged_still` |
+| R2-7 | Med | flag OFF + a stored judge pin: `_pin_accepts_reject` still scopes it | kept (decision): a judge pin exists only if the flag was ON when it was applied; scoping it never releases more than was judged (it can only turn PASS into REJECT on a new defect). Reviewer pins (no judge stamps) keep today's behaviour | existing `test_pin_accepts_reject_only_for_the_judged_defects`, `test_e2e_a_judge_pin_never_passes_a_later_audit_with_another_defect` |
+| R2-8 | Med | `--still judge/S1.jpg --out judge/S1.json` overwrote the still with the sheet | `judge_project` refuses JUDGE_BAD_OUT when the sheet path is `--still` / `--clip`, or a file exists there that this proposal did not write (`prev.sheet` must be that path); a rerun on its own proposal is fine | `test_r2_8_the_sheet_next_to_out_never_overwrites_an_input_or_a_foreign_file` |
+
+Flag default stays OFF; flag-OFF paths unchanged (golden byte-identity tests pass).
 
 ## 5. Handoff
 
@@ -151,7 +152,7 @@ Closed per r2: r1 #1, #2, #3 (window), #8, #12. Open, all must be fixed before t
 - `src/film_pipeline/agentic/lane_autopilot.py`: `Ctx.judge_on`; `_judge_candidate/_judge_call/_judge_pass/
   _judge_stamp/_judge_book/_judge_stills/_judge_release_shots/_judge_takes`; `_promote(signed=, judge=)`. AFP
   never imports muse_studio (M3): the judge runs as a child via `muse_cmd`.
-- `tests/test_so2_inrun_judge.py` (new, 35 test functions, 67 cases).
+- `tests/test_so2_inrun_judge.py` (new, 47 test functions, 86 cases).
 
 **Open defects**
 - **D1 judge too strict / wrong evidence for stills and identity** — 0 of 11 labelled ACCEPTs released; it cites
@@ -179,9 +180,11 @@ Closed per r2: r1 #1, #2, #3 (window), #8, #12. Open, all must be fixed before t
 ```
 export TEMP='D:\tmp_so2' TMP='D:\tmp_so2'
 PYTHONPATH=src python -X utf8 -m pytest tests/test_so2_inrun_judge.py -q -p no:cacheprovider
-  -> 67 passed in 8.76s
+  -> 86 passed in 9.57s
 PYTHONPATH=src python -X utf8 -m pytest tests/test_so2_inrun_judge.py tests/test_so1_inrun_handoff.py tests/test_so1_handoff_muse.py tests/test_so3_identity_verdict.py tests/test_rule_scope_guards.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py src/muse_studio/tests/test_scene_row_review_v1.py src/muse_studio/tests/test_qc_auto_review.py -q -p no:cacheprovider
   -> 1 failed, 380 passed, 2 xfailed in 38.11s (the 1 failure is the D8 SO3 flake; the file alone: 69 passed)
+PYTHONPATH=src python -X utf8 -m pytest tests/test_so2_inrun_judge.py tests/test_so1_inrun_handoff.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py tests/test_rule_scope_guards.py tests/test_so4c_autopilot_reprobe.py -q -p no:cacheprovider
+  -> 278 passed, 2 xfailed in 23.45s (after the R2 fixes)
 ```
 
 **Next step**: fix D2 (log the failure class) and D1 (frame choice), re-run G-JUDGE on the same cases; turn the

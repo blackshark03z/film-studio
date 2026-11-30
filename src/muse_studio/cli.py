@@ -3365,7 +3365,8 @@ def cmd_lane_design(args) -> int:
             out = {**out, "spec_path": str(Path(args.out).resolve())}
     else:
         out = (main_json("promote", project, shot_id=args.shot_id, take=Path(args.take),
-                         replace=bool(getattr(args, "replace", False)))
+                         replace=bool(getattr(args, "replace", False)),
+                         **({"expect_sha256": args.expect_sha256} if getattr(args, "expect_sha256", None) else {}))
                if args.shot_id and args.take else {"ok": False, "code": "USAGE", "reason": "promote needs --shot-id and --take"})
     sys.stdout.write(json.dumps(out, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
     sys.stdout.flush()
@@ -3860,6 +3861,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ld.add_argument("--replace", action="store_true",
                       help="promote: a deliberate re-key; archive the existing design image (other bytes) under "
                            "_archive/design_replaced/ and write the take instead of refusing DESIGN_STILL_CONFLICT")
+    p_ld.add_argument("--expect-sha256", help="promote: refuse TAKE_SHA_MISMATCH (nothing written) unless the take "
+                      "bytes read for the copy have this SHA-256 (SO2: the judged bytes)")
     p_ld.set_defaults(func=cmd_lane_design)
 
     p_hr = sub.add_parser("halt-resume", help="Publish the Muse halt a lane could not publish (AFP lane intake)")

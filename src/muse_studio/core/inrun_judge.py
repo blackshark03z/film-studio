@@ -371,6 +371,8 @@ def judge(kind: str, item: str, sheet: Path, facts: Mapping[str, Any], bound: Ma
     if runner is None:
         from .take_chaining import codex_text as runner   # read-only sandbox, Codex only
     prompt = build_prompt(kind, item, facts)
+    # the sheet is hashed BEFORE the call and again after it: a sheet rewritten while Codex reads it is no verdict
+    sheet_sha = sha256_file(Path(sheet)) if Path(sheet).is_file() else ""
     t0 = time.monotonic()
     try:
         raw = runner(prompt, image=Path(sheet), timeout=timeout)
@@ -378,7 +380,9 @@ def judge(kind: str, item: str, sheet: Path, facts: Mapping[str, Any], bound: Ma
         raw = None
     latency = round(time.monotonic() - t0, 1)
     got = parse(raw, kind)
-    sheet_sha = sha256_file(Path(sheet)) if Path(sheet).is_file() else ""
+    changed = (sha256_file(Path(sheet)) if Path(sheet).is_file() else "") != sheet_sha or not sheet_sha
+    if changed:
+        got = None
     return {
         "version": VERSION, "flag": FLAG, "kind": kind, "item": item, "at": _now(),
         "status": "OK" if got else "NO_VERDICT",
@@ -386,7 +390,7 @@ def judge(kind: str, item: str, sheet: Path, facts: Mapping[str, Any], bound: Ma
         "checks": got["checks"] if got else {},
         "evidence": got["evidence"] if got else "",
         **({"forced_reject": True} if got and got.get("forced_reject") else {}),
-        "reason": "" if got else ("CODEX_NO_OUTPUT" if not raw else "UNPARSEABLE"),
+        "reason": "" if got else ("SHEET_CHANGED" if changed else "CODEX_NO_OUTPUT" if not raw else "UNPARSEABLE"),
         "latency_s": latency,
         "bound": {**dict(bound), "sheet_sha256": sheet_sha},
         "judge": {"model": codex_model(), "prompt_version": PROMPT_VERSION, "prompt_sha256": prompt_sha(prompt)},
@@ -415,7 +419,8 @@ def bound_ok(proposal: Any, *, kind: str, item: str, take_sha256: str = "", trim
         return False, "JUDGE_UNSIGNED"
     # a proposal read from disk is re-checked against the strict rule: every check of its kind "ok", no forced REJECT
     checks = proposal.get("checks") if isinstance(proposal.get("checks"), Mapping) else {}
-    if proposal.get("forced_reject") or not all(str(checks.get(c) or "") == "ok" for c in CHECKS.get(kind, ("?",))):
+    if proposal.get("forced_reject") or not all(str(checks.get(c) or "") == "ok" for c in CHECKS.get(kind, ("?",))) \
+            or not str(proposal.get("evidence") or "").strip():
         return False, "JUDGE_NOT_PASS"
     # the verdict is bound to the evidence bytes it was given: the sheet must still be there, unchanged
     sheet = Path(str(proposal.get("sheet") or ""))
@@ -584,6 +589,11 @@ def judge_project(project: Path, kind: str, item: str, out: Path, *, still: Opti
     prev = read_proposal(out) if out.exists() else {"flag": FLAG}
     if not isinstance(prev, dict) or prev.get("flag") != FLAG:
         return {"ok": False, "code": "JUDGE_BAD_OUT", "reason": "--out would overwrite a file that is not a judge proposal"}
+    inputs = [Path(x).resolve() for x in (still, clip) if x is not None]
+    own = bool(prev.get("sheet")) and Path(str(prev["sheet"])).resolve() == sheet.resolve()
+    if sheet.resolve() in inputs or (sheet.exists() and not own):
+        return {"ok": False, "code": "JUDGE_BAD_OUT", "reason": "the sheet next to --out would overwrite an input or "
+                                                                 "a file this judge did not write"}
     manifest = _load(project / "shots_manifest.json", {})
     out.parent.mkdir(parents=True, exist_ok=True)
     if kind == "still":

@@ -544,6 +544,200 @@ def test_an_approvals_write_failure_is_not_booked_and_is_fixed_on_resume(tmp_pat
     assert [r["code"] for r in w.judge_rows()] == ["APPROVAL_NOT_RECORDED", "ALREADY_APPLIED"]
 
 
+# ---- 7c. astra r2: check completeness, sheet hashed before the call, stale candidates, resume bytes, torn rows ----------
+def _readable(path: Path) -> List[Dict[str, Any]]:
+    rows = []
+    for ln in (path.read_text(encoding="utf-8").splitlines() if path.exists() else []):
+        try:
+            rows.append(json.loads(ln))
+        except ValueError:
+            continue
+    return rows
+
+
+def test_r2_1_the_autopilot_check_list_is_the_judge_check_list():
+    assert set(AP.JUDGE_CHECKS) == {"still", "identity"}
+    assert all(AP.JUDGE_CHECKS[k] == J.CHECKS[k] for k in AP.JUDGE_CHECKS)
+
+
+@pytest.mark.parametrize("edit", [
+    lambda p: p["checks"].pop("stable"),
+    lambda p: p.update(checks={"identity": "ok"}),
+    lambda p: p.update(checks={}),
+    lambda p: p.update(evidence=""),
+    lambda p: p.update(evidence="   "),
+    lambda p: p.pop("evidence"),
+])
+def test_r2_1_a_pass_with_a_missing_check_or_no_evidence_never_binds_or_applies(edit):
+    ok = dict(kind="identity", item="S1", take_sha256="a" * 64, trim=[0.5, 4.5])
+    p = _prop()
+    assert J.bound_ok(p, **ok) == (True, "") and AP.Ctx._judge_pass(p, "identity", "S1", "a" * 64)
+    edit(p)
+    assert J.bound_ok(p, **ok) == (False, "JUDGE_NOT_PASS")
+    assert not AP.Ctx._judge_pass(p, "identity", "S1", "a" * 64)
+
+
+def test_r2_1_a_proposal_edited_to_drop_a_check_is_not_applied(tmp_path, monkeypatch, sheets):
+    w = _still_world(tmp_path, monkeypatch)
+
+    def drop(argv):
+        out = Path(argv[argv.index("--out") + 1])
+        p = json.loads(out.read_text(encoding="utf-8"))
+        p["checks"].pop("artifacts")
+        out.write_text(json.dumps(p), encoding="utf-8")
+    w.after_judge = drop
+    w.go()
+    assert w.state()["stills"]["S1"]["status"] == "FLAGGED" and w.video_sent("V1") == 0
+    assert not [r for r in w.approvals() if r["id"] == "S1"]
+
+
+def test_r2_2_a_sheet_rewritten_during_the_codex_call_is_no_verdict(tmp_path):
+    def run(prompt, image=None, timeout=0):
+        Path(image).write_bytes(b"another sheet")
+        return answer("still")
+    p = _call(tmp_path, run)
+    assert (p["status"], p["verdict"], p["reason"]) == ("NO_VERDICT", None, "SHEET_CHANGED")
+    assert p["bound"]["sheet_sha256"] == hashlib.sha256(b"x").hexdigest()   # the bytes before the call
+    assert J.bound_ok(p, kind="still", item="S1", take_sha256="a" * 64)[0] is False
+    ok = _call(tmp_path, lambda *a, **k: answer("still"))
+    assert ok["status"] == "OK" and ok["bound"]["sheet_sha256"] == _sha(tmp_path / "s.jpg")
+
+
+@pytest.mark.parametrize("cand,judged", [
+    (lambda path: {"path": path, "kf": {"path": path, "verdict": "NOT_RUN"}}, False),        # stored before v2
+    (lambda path: {"path": path, "kf": {"path": path, "verdict": "FAIL"}, "v": AP.JUDGE_CAND_V}, False),
+    (lambda path: {"path": path, "kf": {"path": path, "verdict": "NOT_RUN"}, "v": AP.JUDGE_CAND_V}, True),
+])
+def test_r2_3_a_stale_or_failed_candidate_in_the_state_is_never_judged(tmp_path, monkeypatch, sheets, cand, judged):
+    """The stored candidate is re-checked when it is used, not only when it was picked."""
+    def stored(self, ident, rows):
+        row = next((r for r in reversed(list(rows)) if r.get("path") and Path(str(r["path"])).is_file()), None)
+        if self.judge_on and row is not None:
+            self.stills[ident]["judge_candidate"] = cand(str(row["path"]))
+    monkeypatch.setattr(AP.Ctx, "_judge_candidate", stored)
+    w = _still_world(tmp_path, monkeypatch)
+    w.go()
+    s1 = w.state()["stills"]["S1"]
+    if judged:   # the control: the same seeding with a current candidate is judged and promoted
+        assert s1["status"] == "PASS" and len(w.codex_calls) == 1
+    else:
+        assert s1["status"] == "FLAGGED" and not w.codex_calls and w.video_sent("V1") == 0
+        assert not [r for r in w.approvals() if r["id"] == "S1"]
+
+
+def test_r2_4_resume_with_the_take_bytes_replaced_is_not_already_applied(tmp_path, monkeypatch, sheets):
+    from test_so1_inrun_handoff import Kill
+    w = _take_world(tmp_path, monkeypatch)
+    w.kill_promote_take = True
+    with pytest.raises(Kill):
+        w.go()
+    w.takes["V1"].write_bytes(b"other bytes written after the kill")
+    w.go()
+    assert "ALREADY_APPLIED" not in [r["code"] for r in w.judge_rows()]
+    assert w.state()["video"]["V1"]["status"] != "PASS"
+    assert not [r for r in w.approvals() if r["kind"] == "take"]
+
+
+def test_r2_4_resume_without_the_canonical_copy_is_re_promoted(tmp_path, monkeypatch, sheets):
+    from test_so1_inrun_handoff import Kill
+    w = _take_world(tmp_path, monkeypatch)
+    w.kill_promote_take = True
+    with pytest.raises(Kill):
+        w.go()
+    rep = json.loads((w.muse / "qc_audit_report.json").read_text(encoding="utf-8"))
+    rep["passed_clips"].pop("V1")
+    w.report = rep
+    (w.muse / "qc_audit_report.json").write_text(json.dumps(rep), encoding="utf-8")
+    w.go()
+    assert "ALREADY_APPLIED" not in [r["code"] for r in w.judge_rows()]
+    assert len(w.promote_takes) == 2 and len(w.codex_calls) == 1
+    assert w.state()["video"]["V1"]["status"] == "PASS"
+
+
+def _tear_before(monkeypatch, match):
+    """The first matching approvals row is appended right after a torn line (a crash mid-write, no newline)."""
+    real = AP.Ctx._jsonl
+    left = {"n": 1}
+
+    def tear(self, name, row):
+        if name == "approvals.jsonl" and match(row) and left["n"]:
+            left["n"] -= 1
+            with open(self._approvals(), "a", encoding="utf-8", newline="") as fh:
+                fh.write('{"kind": "take", "id": "Z9"')
+        return real(self, name, row)
+    monkeypatch.setattr(AP.Ctx, "_jsonl", tear)
+
+
+def test_r2_5_a_judged_take_row_swallowed_by_a_torn_line_is_not_a_pass(tmp_path, monkeypatch, sheets):
+    w = _take_world(tmp_path, monkeypatch)
+    _tear_before(monkeypatch, lambda row: row.get("kind") == "take")
+    w.go()
+    v1 = w.state()["video"]["V1"]
+    assert (v1["status"], v1["reason"]) == ("FLAGGED", "APPROVAL_NOT_RECORDED")
+    assert not any(k.startswith("V1.") for k in (w.state().get("judge") or {}))
+    w.go()   # resume: the row is written again on a line of its own
+    assert w.state()["video"]["V1"]["status"] == "PASS"
+    rows = [r for r in _readable(w.film / "_autopilot" / "r1" / "approvals.jsonl") if r.get("id") == "V1"]
+    assert len(rows) == 1 and rows[0]["signed"] == AP.JUDGE_SIGNED
+    assert len(w.promote_takes) == 1 and len(w.codex_calls) == 1
+
+
+def test_r2_5_a_judged_still_row_swallowed_by_a_torn_line_is_not_a_pass(tmp_path, monkeypatch, sheets):
+    w = _still_world(tmp_path, monkeypatch)
+    _tear_before(monkeypatch, lambda row: row.get("id") == "S1" and "judge" in row)
+    w.go()
+    # the swallowed row is never a PASS: not booked, the next pass re-promotes (same bytes) and writes a readable row
+    assert [(r["code"], r["applied"]) for r in w.judge_rows()] == [("APPROVAL_NOT_RECORDED", False), ("JUDGED", True)]
+    rows = [r for r in _readable(w.film / "_autopilot" / "r1" / "approvals.jsonl") if r.get("id") == "S1"]
+    assert len(rows) == 1 and rows[0]["signed"] == AP.JUDGE_SIGNED
+    assert w.state()["stills"]["S1"]["status"] == "PASS" and len(w.codex_calls) == 1 and w.video_sent("V1") == 1
+
+
+def test_r2_6_the_promote_child_gets_the_judged_sha_only_for_a_judged_still(tmp_path, monkeypatch, sheets):
+    w = _still_world(tmp_path, monkeypatch)
+    w.go()
+    prom = [c for c in w.muse_calls if len(c) > 5 and c[3] == "lane-design" and c[5] == "promote"]
+    by = {c[c.index("--shot-id") + 1]: c for c in prom}
+    s1 = [r for r in w.approvals() if r["id"] == "S1"]
+    assert "S1" in by and s1 and by["S1"][by["S1"].index("--expect-sha256") + 1] == s1[0]["judge"]["take_sha256"]
+    others = [c for k, c in by.items() if k != "S1"]
+    assert others and not any("--expect-sha256" in c for c in others)
+
+
+def test_r2_6_lane_promote_refuses_bytes_that_are_not_the_expected_sha(tmp_path, monkeypatch):
+    from muse_studio.core import lane_plan as LP
+    monkeypatch.setattr(LP, "load_design_items", lambda project: {"S1": {"design_target": "assets/setups/S1.png"}})
+    monkeypatch.setattr(LP.KeyframeComposer, "verify_keyframe_image", staticmethod(lambda p: (True, [], {})))
+    take = tmp_path / "take.png"
+    take.write_bytes(b"png bytes")
+    got = LP.main_json("promote", tmp_path, shot_id="S1", take=take, expect_sha256="0" * 64)
+    assert got["ok"] is False and got["code"] == "TAKE_SHA_MISMATCH"
+    assert not (tmp_path / "assets").exists()
+
+
+def test_r2_8_the_sheet_next_to_out_never_overwrites_an_input_or_a_foreign_file(tmp_path, monkeypatch, capsys,
+                                                                                sheets):
+    proj, sid, audit = _real_project(tmp_path, monkeypatch, capsys)
+    calls = []
+
+    def run(*a, **k):
+        calls.append(1)
+        return answer("identity")
+    jd = tmp_path / "judge"
+    jd.mkdir(parents=True, exist_ok=True)
+    still = jd / "S1.jpg"
+    still.write_bytes(b"the still")
+    assert J.judge_project(proj, "still", "S1", jd / "S1.json", still=still, runner=run)["code"] == "JUDGE_BAD_OUT"
+    assert still.read_bytes() == b"the still" and not (jd / "S1.json").exists()
+    foreign = jd / "X.jpg"
+    foreign.write_bytes(b"keep")
+    assert J.judge_project(proj, "identity", sid, jd / "X.json", runner=run)["code"] == "JUDGE_BAD_OUT"
+    assert foreign.read_bytes() == b"keep" and not calls
+    out = jd / f"{sid}.json"
+    assert J.judge_project(proj, "identity", sid, out, runner=run)["code"] == "JUDGED"
+    assert J.judge_project(proj, "identity", sid, out, runner=run)["code"] == "JUDGED"   # its own sheet: a rerun is fine
+
+
 # ---- 8. thresholds unchanged / Codex only, read-only ---------------------------------------------------------------
 def test_identity_thresholds_unchanged():
     from film_pipeline.agentic import kf_check
