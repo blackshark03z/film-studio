@@ -150,19 +150,20 @@ x on / mix: failed, 2 take-1 sends). Fixed with the stored `so5` marker (above).
   counted twice against `variant_daily_cap` (same as the old variants). Only makes the cap stricter.
 - Runner resends (`lane_runner._free_take_index`) are not tracked in autopilot `wmeta` (pre-existing, not SO5).
 - Lines slightly over 120 chars in two places (no linter installed here).
-- RISK to an SO5 invariant (pre-existing code): `Ctx._beat_file` (rating cache, `1a81b7ef`) keys on `st_mtime_ns`
-  only; on Windows two writes in one clock tick (~15 ms) keep the stale rating. "RED never sent" for a SPEC_TAKES
-  spare (the `_spares` re-check) and the pick's rating gate both read through it, so a rating rewrite that lands in the
-  same tick as a read is missed until the next write. Seen as a 1-in-15 flake of
-  `test_a_shot_rated_red_after_its_take1_gets_no_spare`; the test now forces a new mtime and asserts the new rating is
-  read. Hardening (size / content hash in the cache key) is a separate fix.
+- FIXED (was a RISK to an SO5 invariant, pre-existing code): `Ctx._beat_file` (rating cache, `1a81b7ef`) keyed on
+  `st_mtime_ns` only; on Windows two writes in one clock tick (~15 ms) kept the stale rating, so "RED never sent"
+  (the `_spares` re-check and the pick's rating gate) could miss a re-rate. Seen as a 1-in-15 flake of
+  `test_a_shot_rated_red_after_its_take1_gets_no_spare`. The cache now keys on the sha256 of the file bytes,
+  re-read and re-hashed on every use (beats files are small); test
+  `test_a_rating_rewritten_under_an_equal_mtime_and_size_is_read` rewrites GREEN -> RED with the same size and
+  restores the mtime_ns: it fails on the old cache and passes now.
 - Pre-existing (old variants too): a custody-unsent take 1 that comes back after its twins were all sent is refunded
   and requeued; the sent twin's verdict is not used.
 
 **Test commands**
 ```
 PYTHONPATH=src TEMP=D:/tmp_so5 TMP=D:/tmp_so5 python -m pytest -q -p no:cacheprovider tests/test_so5_takes_policy.py tests/test_s1_autopilot.py tests/test_wp1_scheduler.py tests/test_spec_takes_v1.py tests/test_so1_inrun_handoff.py tests/test_rule_scope_guards.py tests/test_so4c_autopilot_reprobe.py tests/test_wp_s_account_reroute.py
--> 402 passed, 2 xfailed in 28.31s
+-> 402 passed, 2 xfailed in 28.31s (before the cache fix). Coordinator set after the cache fix: `tests/test_so5_takes_policy.py tests/test_so4c_autopilot_reprobe.py tests/test_so4_send_pacing.py tests/test_lane_runner.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py tests/test_so1_inrun_handoff.py tests/test_rule_scope_guards.py` -> 622 passed, 2 xfailed in 43.97s
 PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_p1_lane_design.py
 -> 41 passed in 28.32s
 ```
