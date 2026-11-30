@@ -1447,10 +1447,12 @@ def reduce_answer(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Seque
     dropped: List[Dict[str, Any]] = []
     old_ids = {str(b.get("beat_id")) for b in beats}
     pos = {str(b.get("beat_id")): n for n, b in enumerate(beats)}
+    first: Optional[List[str]] = None   # the full answer's errors: what a whole reject shows, as today
     for _ in range(REDUCE_PASSES):
         idx = sorted(alive)
         cand = [ops[i] for i in idx]
         errs, nb, after = _judge(bible, beats, cand, segments, findings, fact_source, audio_mode, cinematic_cutaways)
+        first = list(errs) if first is None else first
         ids = old_ids | {str(b.get("beat_id")) for b in after}
         by_id = {str(b.get("beat_id")): b for b in after}
         live_comps = {find(i) for i in idx}
@@ -1479,10 +1481,26 @@ def reduce_answer(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Seque
                     hit = touching({_base(x) for x in _carrier_culprits(beats, after, nb, ref)})
                 elif not hit and ": this patch adds HARD" in e:
                     # a neighbour effect (LOCATION_JUMP lands on the next beat, PRESENCE within 2 cuts), or a bible op
-                    # (no beat of its own: fail closed, it goes too - Codex r1 #8)
+                    # (no beat of its own - Codex r1 #8). The suspects: the groups within 2 beats, else (PRESENCE's
+                    # "within 2 cuts" counts compiled shots - cutaways, fills - not beats: on b5pb a set on B032 hid
+                    # Bryce on B038, 6 beats away) the groups of the beat's scene; plus the bible ops. The suspects
+                    # whose removal alone clears the error go (the near ones first, then the scene's); if none does
+                    # alone, all of them go (fail closed).
                     p = pos.get(_base(ref))
-                    near = {b for b, k in pos.items() if p is not None and abs(k - p) <= 2}
-                    hit = touching(near) | {c for c in live_comps if not any(op_beats(ops[i]) for i in comps[c])}
+                    scene = (by_id.get(ref) or {}).get("scene_id") or next(
+                        (b.get("scene_id") for b in beats if str(b.get("beat_id")) == _base(ref)), None)
+                    key = e.split(" (", 1)[0]
+                    pool: set = {c for c in live_comps if not any(op_beats(ops[i]) for i in comps[c])}
+                    for ring in ({b for b, k in pos.items() if p is not None and abs(k - p) <= 2},
+                                 {_base(str(b.get("beat_id"))) for b in list(beats) + list(after)
+                                  if scene is not None and b.get("scene_id") == scene}):
+                        pool |= touching(ring)
+                        hit = {c for c in pool if not any(x.startswith(key) for x in _judge(
+                            bible, beats, [ops[i] for i in idx if i not in comps[c]], segments, findings,
+                            fact_source, audio_mode, cinematic_cutaways)[0])}
+                        if hit:
+                            break
+                    hit = hit or pool
             elif kind == "film":
                 m = re.search(r"was covered by ([^)]+)\)", e)
                 hit = touching({_base(x.strip()) for x in m.group(1).split(",")}) if m else set()
@@ -1494,7 +1512,8 @@ def reduce_answer(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Seque
             for c in hit:
                 blame.setdefault(c, []).append(e)
         if whole:
-            return {"kept": [], "dropped": dropped, "unfixed": [], "residual": [], "whole": whole}
+            return {"kept": [], "dropped": dropped, "unfixed": [], "residual": [], "whole": whole,
+                    "all": first + [x for x in whole if x not in first]}
         if not blame:
             return {"kept": cand, "dropped": dropped, "unfixed": sorted(set(unfixed)), "residual": residual,
                     "whole": []}
@@ -1502,7 +1521,8 @@ def reduce_answer(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Seque
             alive -= set(comps[c])
             dropped.append({"ops": sorted(comps[c]), "errors": why})
     return {"kept": [], "dropped": dropped, "unfixed": [], "residual": [],
-            "whole": [f"the answer did not settle in {REDUCE_PASSES} reduction passes"]}
+            "whole": [f"the answer did not settle in {REDUCE_PASSES} reduction passes"],
+            "all": (first or []) + [f"the answer did not settle in {REDUCE_PASSES} reduction passes"]}
 
 
 def merge_kept(kept: Sequence[Any], new: Sequence[Any]) -> List[Any]:
@@ -2065,7 +2085,8 @@ def _per_beat_step(project_dir: Path, st: Dict[str, Any], info: Dict[str, Any], 
         red = reduce_answer(bible, beats, merge_kept(kept, data["ops"]), _segments(project_dir), live,
                             fact_source=_fact_source(project_dir), audio_mode=audio_mode,
                             cinematic_cutaways=cinematic_cutaways)
-        errs = red["whole"] or [e for d in red["dropped"] for e in d["errors"]] + red["residual"]
+        errs = ((red.get("all") or red["whole"]) if red["whole"]   # a whole reject lists every error (as today)
+                else [e for d in red["dropped"] for e in d["errors"]] + red["residual"])
     if not seen:
         _log_answer(st, "director", task, ans, errs)
 

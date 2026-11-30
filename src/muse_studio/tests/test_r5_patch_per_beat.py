@@ -288,6 +288,52 @@ def test_reduce_lists_an_untouched_open_red_beat_as_unfixed(tmp_path):
     assert red["residual"] and "still RED" in red["residual"][0]
 
 
+def _scene_beats(n=8):
+    return [{"beat_id": f"B{i:03d}", "scene_id": "S1" if i <= n - 2 else "S2"} for i in range(1, n + 1)]
+
+
+def _fake_judge(monkeypatch, rule):
+    """`_judge` stand-in: `rule(ops)` gives the errors of an op list (the reduction's search, not the gates)."""
+    def judge(bible, beats, ops, *a, **k):
+        return rule(list(ops)), bible, beats
+    monkeypatch.setattr(pd, "_judge", judge)
+
+
+_HIDE = "B006: this patch adds HARD PRESENCE_CUT_HIDDEN (CHAR_B is off-frame here but stands in frame with CHAR_A)"
+
+
+def test_reduce_finds_a_neighbour_culprit_beyond_two_beats_in_the_scene(monkeypatch):
+    # b5pb r01: a set on B032 hid Bryce on B038 (6 beats, within 2 compiled cuts); the ±2 window held innocent ops
+    ops = [{"op": "set", "beat_id": "B001", "fields": {"framing": "Medium Two-Shot"}},
+           {"op": "set", "beat_id": "B005", "fields": {"subtext": "near, innocent"}},
+           {"op": "prop", "id": "PROP_X", "fields": {"size": "small"}},
+           {"op": "set", "beat_id": "B008", "fields": {"subtext": "other scene"}}]
+    _fake_judge(monkeypatch, lambda c: [_HIDE] if ops[0] in c else [])
+    red = pd.reduce_answer({}, _scene_beats(), ops, [], [])
+    assert red["whole"] == [] and red["kept"] == ops[1:], red
+    assert [d["ops"] for d in red["dropped"]] == [[0]]
+
+
+def test_reduce_neighbour_culprits_that_only_fail_together_all_go(monkeypatch):
+    ops = [{"op": "set", "beat_id": "B001", "fields": {"subtext": "a"}},
+           {"op": "set", "beat_id": "B002", "fields": {"subtext": "b"}},
+           {"op": "set", "beat_id": "B008", "fields": {"subtext": "other scene"}}]
+    _fake_judge(monkeypatch, lambda c: [_HIDE] if ops[0] in c and ops[1] in c else [])
+    red = pd.reduce_answer({}, _scene_beats(), ops, [], [])
+    assert red["whole"] == [] and red["kept"] == [ops[2]], red   # fail closed within the scene, never the other one
+
+
+def test_reduce_whole_reject_lists_every_error_of_the_full_answer(monkeypatch):
+    # b5pb r01 step 6 showed 1 error (the last pass's) where the full answer had 4: a retry fixes what it is shown
+    ops = [{"op": "set", "beat_id": "B001", "fields": {"subtext": "a"}},
+           {"op": "set", "beat_id": "B003", "fields": {"subtext": "b"}}]
+    full = ["B001: still RED after this patch: x", "B003: this patch adds HARD LOCATION_JUMP (y)"]
+    _fake_judge(monkeypatch, lambda c: (full if len(c) == 2 else []) + ["source text changed (words added)"])
+    red = pd.reduce_answer({}, _scene_beats(), ops, [], [])
+    assert red["whole"] == ["source text changed (words added)"] and red["kept"] == []
+    assert red["all"] == full + ["source text changed (words added)"]
+
+
 def test_merge_kept_new_ops_replace_the_kept_ops_of_their_beats():
     kept = [{"op": "set", "beat_id": "B001", "fields": {"subtext": "a"}},
             {"op": "set", "beat_id": "B002", "fields": {"subtext": "b"}},
