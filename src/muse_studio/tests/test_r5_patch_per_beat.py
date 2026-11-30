@@ -304,6 +304,17 @@ def test_merge_kept_new_ops_replace_the_kept_ops_of_their_beats():
     assert pd.merge_kept(kept, new) == [kept[0], kept[2], kept[3], new[0], new[2], new[3], new[4]]
 
 
+def test_merge_kept_a_redone_bridge_replaces_the_kept_one_and_its_edits():
+    kept = [{"op": "insert_bridge", "after": "B001", "fields": {"action_summary": "A brass bell hangs still."}},
+            {"op": "set", "beat_id": "B001__mf_bridge1", "fields": {"subtext": "bell"}},
+            {"op": "split", "beat_id": "B001", "parts": []},
+            {"op": "set", "beat_id": "B001__mf_split1", "fields": {"subtext": "kept"}}]
+    new = [{"op": "insert_bridge", "after": "B001", "fields": {"action_summary": "A wall clock, hands still."}},
+           {"op": "set", "beat_id": "B001__mf_bridge1", "fields": {"subtext": "The clock has stopped"}}]
+    # Codex r2 #7: one bridge after B001, the retry's set lands on the retry's bridge; the kept split and its edit stay
+    assert pd.merge_kept(kept, new) == [kept[2], kept[3], new[0], new[1]]
+
+
 # ------------------------------------------------------------------------------- 1. auto loop, flag on / off
 BAD_OPS = None
 
@@ -365,6 +376,57 @@ def test_auto_flag_on_accepts_the_kept_subset_at_the_reject_cap(tmp_path, no_fac
     assert len(final["ops"]) == part["kept"]
     assert not any(op.get("op") == "prop" for op in final["ops"])
     assert "rejected 3 times" not in info["summary"]
+
+
+class _Crash(BaseException):
+    pass
+
+
+def _crash_once(monkeypatch, method, when):
+    real = getattr(Path, method)
+    hit = []
+
+    def boom(self, *a, **k):
+        if not hit and when(self):
+            hit.append(self)
+            raise _Crash(f"{method} {self.name}")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, method, boom)
+    return hit
+
+
+def test_auto_flag_on_resume_does_not_count_a_reject_twice(tmp_path, no_fact_audit, monkeypatch):
+    # Codex r2 #4: a crash after the reject is saved and before the answer is removed
+    P, segs, man = _prepared(tmp_path)
+    director, tries = _director(always_bad=False)
+    model = _flagged(_fake_model(P, segs, man, director=director), True)
+    hit = _crash_once(monkeypatch, "unlink", lambda p: p.name == "director_patch_r01.json")
+    with pytest.raises(_Crash):
+        pd.auto_run(P, model)
+    assert hit and _load(P, "preprod/director/auto_state.json")["rejects"]["director_patch_r01.json"] == 1
+    code, info = pd.auto_run(P, model)
+    st = _load(P, "preprod/director/auto_state.json")
+    assert st["rejects"]["director_patch_r01.json"] == 1 and len(tries) == 2, info.get("summary")
+    assert len(list((P / "preprod" / "answers").glob("director_patch_r01.rejected*.json"))) == 1
+    assert st["round"] == 1
+
+
+def test_auto_flag_on_cap_acceptance_keeps_its_partial_record_after_a_crash(tmp_path, no_fact_audit, monkeypatch):
+    # Codex r2 #5: a crash while the kept subset is written over the answer
+    P, segs, man = _prepared(tmp_path)
+    director, tries = _director(always_bad=True)
+    model = _flagged(_fake_model(P, segs, man, director=director), True)
+    hit = _crash_once(monkeypatch, "write_text", lambda p: p.name == "director_patch_r01.json"
+                      and (p.parent / "director_patch_r01.rejected3.json").is_file())
+    with pytest.raises(_Crash):
+        pd.auto_run(P, model)
+    assert hit
+    code, info = pd.auto_run(P, model)
+    st = _load(P, "preprod/director/auto_state.json")
+    assert len(tries) == pd.MAX_REJECTS and st["round"] == 1, info.get("summary")
+    assert st["rejects"]["director_patch_r01.json"] == pd.MAX_REJECTS and st["partial"]["1"]["dropped"] >= 2
+    final = json.loads(pd.director_answer(P, 1).read_text(encoding="utf-8"))
+    assert len(final["ops"]) == st["partial"]["1"]["kept"]
 
 
 @pytest.mark.parametrize("flag", [None, False, "true", 1])

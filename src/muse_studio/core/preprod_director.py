@@ -1508,10 +1508,24 @@ def reduce_answer(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Seque
 def merge_kept(kept: Sequence[Any], new: Sequence[Any]) -> List[Any]:
     """The ops a retry is judged on: the kept ops of earlier attempts, then the new answer's. A new op replaces a kept
     op on the same exact beat id (or the same bible entry); a kept merge / split / bridge stays, because a new op on
-    its output id needs it (Codex r1 #9); a new op equal to a kept one is dropped."""
+    its output id needs it (Codex r1 #9); a new op equal to a kept one is dropped. A new merge / split / bridge of the
+    same kind on the same ids replaces the kept one, and the kept ops on that one's derived ids go with it (Codex r2 #7:
+    two bridges after one beat would renumber, and a retry's op on `__mf_bridge1` would land on the old bridge)."""
+    def anchor(op: Any) -> Optional[Tuple[str, Tuple[str, ...]]]:
+        if isinstance(op, dict) and op.get("op") in _STRUCT_OPS:
+            return str(op["op"]), tuple(sorted(_op_raw_ids(op)))
+        return None
     new = [op for op in new if op not in kept]
     taken = set().union(set(), *(_op_keys(op) for op in new))
-    out = [op for op in kept if (isinstance(op, dict) and op.get("op") in _STRUCT_OPS) or not (_op_keys(op) & taken)]
+    redone = {a for a in map(anchor, new) if a}
+    gone = [op for op in kept if anchor(op) in redone]
+    tag = {"merge": "__mf_merge", "split": "__mf_split", "insert_bridge": "__mf_bridge"}
+    gone_out = {(_base(x), tag[str(op["op"])]) for op in gone for x in _op_raw_ids(op)}
+
+    def derived_of_gone(op: Any) -> bool:
+        return any((_base(x), t) in gone_out for x in _op_raw_ids(op) for t in set(tag.values()) if t in x)
+    out = [op for op in kept if op not in gone and not derived_of_gone(op)
+           and ((isinstance(op, dict) and op.get("op") in _STRUCT_OPS) or not (_op_keys(op) & taken))]
     return out + new
 
 
@@ -2029,14 +2043,18 @@ def _per_beat_step(project_dir: Path, st: Dict[str, Any], info: Dict[str, Any], 
                    live: Sequence[Mapping[str, Any]], rnd: int, task: Path, ans: Path, audio_mode: str,
                    cinematic_cutaways: bool, max_rounds: int) -> Optional[Tuple[int, Dict[str, Any]]]:
     """WP R5 (flag on): judge the round's director answer per beat. None = accepted (round `rnd` recorded), else the
-    WAIT / verdict to return. Write order (Codex r1 #6): kept file, then the `.rejectedN` copy (never over an existing
-    one), then auto_state; at the cap / on accept the answer file before auto_state, the kept file removed last - a
-    resume after any step judges the same ops again and lands on the same result."""
+    WAIT / verdict to return. Write order (Codex r1 #6, r2 #4/#5): a reject saves the kept file, the `.rejectedN` copy
+    and auto_state (counter + the answer's sha256 in `pb_judged`) before the answer is removed; a resume that finds the
+    same answer bytes again does not count it twice. A cap acceptance saves auto_state (counter, `partial`) before it
+    rewrites the answer, and the round after it; a clean acceptance writes the answer, then the round. The kept file
+    goes last."""
     beats = P._read_json(project_dir / "beats.json")
     bible = P._read_json(project_dir / "story_bible.json")
     kp = kept_path(project_dir, rnd)
     kept_data, kerr = load_patch(kp) if kp.is_file() else ({"ops": []}, None)
     kept = (kept_data or {}).get("ops") or [] if not kerr else []
+    sha = hashlib.sha256(ans.read_bytes()).hexdigest()
+    seen = st.setdefault("pb_judged", {}).get(ans.name) == sha   # counted before a crash (Codex r2 #4)
     data, err = load_patch(ans)
     red: Optional[Dict[str, Any]] = None
     if err:
@@ -2048,13 +2066,15 @@ def _per_beat_step(project_dir: Path, st: Dict[str, Any], info: Dict[str, Any], 
                             fact_source=_fact_source(project_dir), audio_mode=audio_mode,
                             cinematic_cutaways=cinematic_cutaways)
         errs = red["whole"] or [e for d in red["dropped"] for e in d["errors"]] + red["residual"]
-    _log_answer(st, "director", task, ans, errs)
+    if not seen:
+        _log_answer(st, "director", task, ans, errs)
 
     def accept(ops: List[Any], extra: Optional[Dict[str, Any]] = None) -> None:
+        if extra:   # the record of the dropped ops is on disk before the answer file loses them (Codex r2 #5)
+            st.setdefault("partial", {})[str(rnd)] = extra
+            _save_state(project_dir, st)
         ans.write_text(json.dumps({**data, "round": rnd, "ops": ops}, indent=2, ensure_ascii=False) + "\n",
                        encoding="utf-8")
-        if extra:
-            st.setdefault("partial", {})[str(rnd)] = extra
         st["round"] = rnd
         _save_state(project_dir, st)
         kp.unlink(missing_ok=True)
@@ -2062,21 +2082,26 @@ def _per_beat_step(project_dir: Path, st: Dict[str, Any], info: Dict[str, Any], 
     if not errs and red is not None:
         accept(red["kept"])
         return None
-    n = st["rejects"].get(ans.name, 0) + 1
+    n = st["rejects"].get(ans.name, 0) + (0 if seen else 1)
     st["rejects"][ans.name] = n
+    st["pb_judged"][ans.name] = sha
     reducible = red is not None and not red["whole"] and bool(red["kept"])
     if red is not None and not red["whole"]:   # (an unattributable reject says nothing about the kept ops)
         kp.write_text(json.dumps({"round": rnd, "ops": red["kept"]}, indent=2, ensure_ascii=False) + "\n",
                       encoding="utf-8")
-    rej = _rejected_path(ans, n)
-    shutil.copyfile(ans, rej)
+    rej = ans.with_suffix(f".rejected{n}.json")
+    if not (rej.is_file() and rej.read_bytes() == ans.read_bytes()):   # (a resume reuses its own copy)
+        rej = _rejected_path(ans, n)
+        shutil.copyfile(ans, rej)
     if n >= MAX_REJECTS and reducible:
         # the kept ops passed every gate together (the last reduction pass); the beats they leave open keep their
         # findings, which the next review raises again and which still block the verdict
         accept(red["kept"], {"kept": len(red["kept"]), "dropped": sum(len(d["ops"]) for d in red["dropped"]),
                              "unfixed": red["unfixed"]})
         return None
+    _save_state(project_dir, st)
     ans.unlink()
+    st["pb_judged"].pop(ans.name, None)   # consumed: the next answer (even byte-equal) is a new attempt
     _save_state(project_dir, st)
     if n >= MAX_REJECTS:
         return _verdict(project_dir, st, found, f"director answer r{rnd:02d} rejected {n} times "
