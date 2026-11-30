@@ -146,47 +146,55 @@ judge that rejects/replaces a still simply changes the sha and the hand-off re-r
 | 8 | Resume can describe twice | Fixed: text file written before any apply. A kill before the text file is written can still repeat one describe (accepted). |
 | 9 | Synchronous describe stalls scheduling | Accepted, bounded cost: ≤4 parallel describes, ≤2 passes per pick, `self.lock` held meanwhile (other workers' feeds wait for it). Only picks with newly promoted stills pay it. |
 
-## 5. Handoff (2026-11-30)
+### 4.2 Codex astra round 2 (implementation review, last round of the cap) — dispositions
 
-**State.** Implementation + tests committed: d5ad575c (flag-OFF golden), 145d83e4 (Muse side), 2c7ead89 (autopilot
-side). No push / merge / rebase. Codex astra **round 2 did not finish**: the workspace ran out of credits mid-review
-(`ERROR: Your workspace is out of credits`, script exit 1, no report). Round 2 is still owed (cap: 1 round left).
+All 11 findings were confirmed against the code and fixed; none rejected. Each fix has a regression test (named).
+
+| # | Finding | Disposition |
+|---|---|---|
+| H1 | Pin re-read the still after the build check (A→B swap passes) | Fixed: the pin carries `base_sha256` = the sha `build()` verified; Muse refuses a live still ≠ that sha; a spare reuses take 1's pin entry verbatim (`video[sid]["handoff_pin"]`), and a shot with no pinned entry gets no spare. `test_every_sent_pin_carries_the_promoted_base_sha`, `test_pin_uses_the_verified_sha_and_a_spare_reuses_take_ones_pin`, `test_pin_check_fails_closed_on_an_empty_or_unbound_pin` |
+| H2 | Spec TOCTOU (pin check and spec read the manifest separately) | Fixed: after `lane_plan.spec`, `handoff_spec_digests` requires each slot `input_digest` = the pinned fingerprint, else `HANDOFF_PIN_STALE` before `--out` is written. `test_spec_digests_refuse_a_slot_built_from_a_moved_design`, `test_lane_design_spec_refuses_a_design_that_moved_after_the_pin_check` |
+| H3 | Chain frame not re-validated against the predecessor's used window | Fixed: pin check calls `tc._replay_valid(project, applied, clip, prev_shot, qc_entry)` (frame time / trims). `test_pin_check_refuses_a_chain_frame_off_the_predecessor_window` |
+| H4 | Missing pin / unpinned resumed wave passes | Fixed: an id without a full pin entry is stale (fail closed); a resumed video wave without `--handoff-pin` under the flag is withdrawn (`HANDOFF_WITHDRAWN`, NOT_RUN) or, if it may have started, the run stops `STOP_HANDOFF_RESUME`. `test_resumed_unpinned_wave_is_withdrawn_and_sent_bound`, `test_resumed_unpinned_wave_that_may_have_started_stops_the_run` |
+| M5 | A flagged parent strands its chained child (run exits) | Fixed: when the gate flags every candidate, `pick()` repicks (bounded: each repeat follows one more FLAGGED shot). `test_a_flagged_parent_releases_its_chained_child_in_the_same_pick[False/True]` (fails without the fix) |
+| M6 | Anchorless prompt + first-frame chain → two opening clauses | Fixed: `_handoff_patch` refuses (`PATCH_REFUSED`, shot flagged) when the final prompt has >1 opening-state clause. `test_handoff_refuses_two_opening_clauses` |
+| M7 | Manual `describe_openings` (flag on) used the chain frame | Fixed: under the flag the shot is `_strip_chain`ed first (own still). `test_describe_openings_uses_the_base_still_of_a_chained_shot` |
+| M8 | Openings read error → rewrite drops other keys | Fixed: `_load_json_strict`; `handoff_apply` returns `OPENINGS_UNREADABLE` (transient), `describe_openings` (flag on) skips the write. `test_unreadable_openings_file_is_never_overwritten` |
+| M9 | NO_OPENING / HELD survive a recompile that added a character | Fixed: autopilot NO_OPENING ok only without characters; HELD only with a model opening bound to the sha (or no characters); Muse returns `HELD_UNBOUND` for a held shot whose opening is not bound to the still. **Behaviour change:** a legacy shot with a take in flight / accepted and only a planned opening is now FLAGGED under the flag instead of re-sent as HELD. `test_no_opening_is_not_eligible_once_the_shot_has_characters`, `test_held_shot_without_a_bound_opening_is_not_eligible` |
+| M10 | AFP fingerprint resolved paths unlike Muse `resolve_paths` | Fixed: opt-in `_render_fingerprint(..., muse_paths=True)` (stdlib copy of `resolve_in_film_path`) for the pin only; default unchanged so flag-off digests stay byte-identical. `test_muse_paths_fingerprint_matches_muse_resolution` |
+| M11 | CLI honoured a persisted pin with the flag off | Fixed: `lane-design spec` ignores `--handoff-pin` unless `inrun_handoff_v1` is on. `test_lane_design_spec_ignores_the_pin_when_the_flag_is_off` |
+
+## 5. Handoff (2026-11-30, after astra r2)
+
+**State.** Branch `claude/wp-so1-handoff-936a0e`: implementation d5ad575c / 145d83e4 / 2c7ead89, merge of main
+cd5385fb (R1 + rule-scope allow-list fixture; no rebase), r2 fixes in the commit after it. No push, no merge into
+main. Codex cap reached (2 rounds): r1 design pre-review (9 findings, §4.1), r2 implementation review (11 findings, all
+fixed, §4.2). No further Codex round.
 
 **Decisions + why.**
 - Dispatch identity enforced at `lane-design spec` (pin), not only in `build()`: the spec reads the live manifest
-  later than `build()` (r1 #2); the pin covers spares and resumed waves too.
-- Hand-off synchronous inside `pick()`: the runner pulls once per state change; async completion would wait for an
-  unrelated wave (r1 #9 cost accepted, bounded).
-- Text file before apply: makes resume reuse the model output (r1 #8).
-- `Ctx.handoff_on = False` class default: tests (and any caller) that build a Ctx with `__new__` must not crash.
-- Kill/resume tests run in round mode: a kill inside a streaming feed makes the fake runner re-send the stills wave
-  (new bytes → a new describe is correct there), which would not test the hand-off cut.
+  later than `build()` (r1 #2); r2 added the verified base sha (H1) and a post-spec digest check (H2), so both reads
+  of the manifest must be the pinned design.
+- Fail closed: a shot without a full pin entry is stale; an unpinned resumed wave is withdrawn or stops the run (H4).
+- Hand-off synchronous inside `pick()`: the runner pulls once per state change (r1 #9 cost accepted, bounded).
+- Text file before apply: resume reuses the model output (r1 #8).
+- `Ctx.handoff_on = False` class default: tests that build a Ctx with `__new__` must not crash.
+- `muse_paths` is opt-in: fingerprints already in run state (flag off) keep their value.
+- Rule-scope allow-list: `take_chaining@_tc` in `shot_design.py` added (wp R6) — the hand-off reuses the helpers
+  `apply` already imports from take_chaining.
 
 **Files.** `src/muse_studio/core/shot_design.py`, `src/muse_studio/core/screenplay_compiler.py`,
 `src/muse_studio/cli.py`, `src/film_pipeline/agentic/lane_autopilot.py`, `tests/test_so1_handoff_muse.py`,
 `tests/test_so1_inrun_handoff.py`, `tests/so1_scenario.py`, `tests/fixtures/so1_flag_off_golden.json`,
-`tests/fixtures/so1_slice_still_order.json`, this doc.
+`tests/fixtures/so1_slice_still_order.json`, `tests/fixtures/rule_scope_allowlist.json`, this doc.
 
-**Open (leads from the unfinished r2; Codex was probing these when it stopped — not confirmed):**
-1. Spec TOCTOU: `handoff_pin_check` reads the manifest via `tc._load_manifest`, the spec slots via `lp.load_shots`;
-   a design change between the two reads could pair a checked pin with a newer prompt/frame (Codex: "two places where
-   the frame can change between verification and use").
-2. `handoff_apply` with a sent design whose record has no `frame_sha256` (legacy/held) — check the result is HELD and
-   nothing is written.
-3. `describe_openings` (manual, flag on) on a first-frame-chain-applied shot may write the openings row from the
-   chain frame instead of the shot's own still.
-4. `_handoff_patch` on a chain-applied anchorless prompt — check the opening lands once and `_strip_chain` restores.
-Next step: run astra r2 (same prompt: shared notes `SO1_codex_r2_prompt.md`, scope Q1–Q6, stop rule "no High in scope") on a
-workspace with credits, fix the confirmed findings, re-run the tests below.
+**Open.** None from review. Behaviour change to note at merge: M9 (legacy held shot without a bound opening is
+FLAGGED under the flag). Next step: coordinator merges into main (flag stays OFF by default), then a flag-on trial run.
 
 **Slice replay results.** `test_real_slice_promote_order_binds_each_shot_once[feed|pull]`: 16/16 videos PASS, each
-bound exactly once to its promoted still (16 BOUND applies, 16 describes), every send bound, promote groups leave in
-order. Synthetic replays (3 orders × 2 modes) pass and keep the flag-OFF send order.
+bound exactly once to its promoted still, every send bound, promote groups leave in order.
 
 **Tests.**
 `python -m pytest -q -p no:cacheprovider tests/test_so1_inrun_handoff.py tests/test_so1_handoff_muse.py` →
-all pass (25 + 18).
-Regression (22 files incl. s1/ap1/chain/lane_runner/shot_design/provider-boundary/compiler): 994 passed, 3 skipped,
-2 failed — both `test_lane_runner.py::test_speed_t_flag_off_plan_summary_and_timings_are_byte_identical_to_main`,
-which execs `git show main:lane_runner.py`; main now has SO4 (`send_pacing`), absent on this branch →
-ImportError. Not caused by SO1; goes away after a rebase/merge onto main.
+60 passed. `tests/test_rule_scope_guards.py` → 29 passed, 2 xfailed.
+Regression (26 files: autopilot, lane runner incl. byte_identical, S1/WP-S suites, shot design, take chaining, rule scope, SO1): `TEMP=TMP=D:/... python -m pytest -q -p no:cacheprovider --basetemp=D:/... <26 files>` → 941 passed, 2 xfailed. TEMP on D: because C: had 4.8 GB free, under the runner's 5 GB LOW_DISK floor (the runner tests then report NOT_RUN). `tests/test_gate_sync.py::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs in `film.py titles --render` on this branch and identically on main 4df5d975 (pre-existing, outside SO1 files); the other 2 gate_sync tests pass.
