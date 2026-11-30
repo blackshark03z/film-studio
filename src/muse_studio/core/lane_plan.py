@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
@@ -450,7 +451,7 @@ def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False,
         # SO2: the bytes read for the copy are not the judged bytes: nothing reaches the design target
         raise LanePlanError("TAKE_SHA_MISMATCH", f"{take.name}: SHA-256 is not the expected {expect_sha256[:12]}")
     dest = project / item["design_target"]
-    precheck = _still_face_precheck(project, item, dest, take)   # WP slice2 fixes; None (flag OFF) = nothing changes
+    precheck = _still_face_precheck(project, item, dest, data)   # WP slice2 fixes; None (flag OFF) = nothing changes
     dest.parent.mkdir(parents=True, exist_ok=True)
     _relative(dest, project, f"{shot_id} target")  # a junction/symlink on the way must not lead outside the project
     # the id checks, the existence check, the write and the bible sync under one lock: never two promotions to one
@@ -500,14 +501,17 @@ def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False,
 STILL_FACE_PRECHECK_FLAG = "still_face_precheck_v1"
 
 
-def _still_face_precheck(project: Path, item: Mapping[str, Any], dest: Path, take: Path) -> Optional[Dict[str, Any]]:
+def _still_face_precheck(project: Path, item: Mapping[str, Any], dest: Path, data: bytes) -> Optional[Dict[str, Any]]:
     """WP slice2 fixes (``world_rules.still_face_precheck_v1``, JSON ``true``; default OFF -> None, promote unchanged).
     A scene keyframe (``KF_*``, plate kind) is the first frame of the manifest shots whose ``first_frame_path`` is its
     design target. The video spec refuses such a shot with KF_LEAD_FACE_WEAK when the lead's face would fail
     (``kf_face_check``); slice 2 S052b was approved and only then refused, so the agent's approval was unsendable.
     This runs the SAME check (same function, thresholds and exemptions: ``lead_face_required: false`` is advisory, an
     off-face-by-design opening is UNVERIFIED_BY_DESIGN, a chain frame is advisory) on the CANDIDATE image as the shots'
-    first frame, before anything is written. Under the film's strict face default a HARD finding refuses the promote
+    first frame (a temp copy of the very bytes ``promote`` will write, outside the project: never a reopened file, never
+    judged by where the candidate lives, e.g. ``assets/chain``), before anything is written. A shot belongs to the still
+    when its first frame resolves to the design target (any spelling the video resolver accepts) or its
+    ``keyframe_key`` is the item's ``kf_id`` (before binding the compiler may still hold the anchor). Under the film's strict face default a HARD finding refuses the promote
     (``KF_LEAD_FACE_WEAK``; the still is re-keyed, not approved); otherwise it is reported. A crash, missing models or an
     unmeasurable still never blocks (the video spec still decides); the reason is in ``skipped``."""
     try:
@@ -522,16 +526,37 @@ def _still_face_precheck(project: Path, item: Mapping[str, Any], dest: Path, tak
     try:
         film = [s for s in _load_manifest(project)["shots"] if isinstance(s, dict)]
 
-        def key(raw: Any) -> str:
-            path = Path(str(raw))
-            return os.path.normcase(os.path.realpath(path if path.is_absolute() else project / path))
-        want = key(dest)
-        users = [str(s.get("shot_id")) for s in film if s.get("first_frame_path") and key(s["first_frame_path"]) == want]
+        root = Path(os.path.abspath(project))
+
+        def norm(path: Path) -> str:
+            return os.path.normcase(os.path.realpath(path))
+        want = norm(root / item["design_target"])
+        kf_id = str(item.get("kf_id") or "")
+
+        def uses(s: Mapping[str, Any]) -> bool:
+            if kf_id and s.get("keyframe_key") == kf_id:
+                return True
+            raw = s.get("first_frame_path")
+            if not (isinstance(raw, str) and raw):
+                return False
+            p = Path(raw)
+            if p.is_absolute():
+                return norm(p) == want
+            parts, root_parts = p.parts, root.parts
+            cands = [root / p]   # film-relative, then the legacy prefix-relative spellings (design_check.resolve_in_film_path)
+            for k in range(min(len(parts) - 1, len(root_parts)), 0, -1):
+                if tuple(x.lower() for x in parts[:k]) == tuple(x.lower() for x in root_parts[-k:]):
+                    cands.append(root / Path(*parts[k:]))
+            return any(norm(c) == want for c in cands)
+        users = [str(s.get("shot_id")) for s in film if uses(s)]
         if not users:
             return {"checked": 0, "weak": 0, "skipped": "NO_SHOT_USES_THIS_STILL"}
-        film = [{**s, "first_frame_path": str(take)} if str(s.get("shot_id")) in users else s for s in film]
         strict = framing_gate.strict_face(bible)
-        findings, summary = kf_face_check.check_shots(film, bible, project, strict=strict, only_ids=users)
+        with tempfile.TemporaryDirectory(prefix="still_face_") as tmp:
+            cand = Path(tmp) / f"candidate{dest.suffix or '.png'}"
+            cand.write_bytes(data)
+            film = [{**s, "first_frame_path": str(cand)} if str(s.get("shot_id")) in users else s for s in film]
+            findings, summary = kf_face_check.check_shots(film, bible, project, strict=strict, only_ids=users)
     except Exception as exc:  # noqa: BLE001 - a precheck that cannot run must not stop an approval; the spec still checks
         return {"checked": 0, "weak": 0, "skipped": f"ERROR: {type(exc).__name__}: {exc}"[:160]}
     hard = [f for f in findings if f.get("severity") == "HARD"]
