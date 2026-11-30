@@ -26,3 +26,339 @@ def _env(monkeypatch):
 def test_flag_off_matches_the_golden(tmp_path, name, flags):
     golden = json.loads(S.GOLDEN.read_text(encoding="utf-8"))[name]
     assert S.run(name, tmp_path, flags) == golden
+
+
+# == flag ON: the takes policy (pure module) =======================================================================
+from film_pipeline.agentic import lane_autopilot as AP  # noqa: E402
+from film_pipeline.agentic import takes_policy as TP  # noqa: E402
+from test_s1_autopilot import World  # noqa: E402
+from test_wp1_scheduler import PullWorld  # noqa: E402
+
+
+def test_flags_are_on_only_for_the_json_literal_true():
+    for bad in (None, False, "true", 1, "yes", {}):
+        assert not TP.enabled({"world_rules": {TP.FLAG: bad}})
+    assert TP.enabled({"world_rules": {TP.FLAG: True}})
+    assert not TP.mix_enabled({"world_rules": {TP.MIX_FLAG: True}})            # the sub-flag alone is OFF
+    assert not TP.mix_enabled({"world_rules": {TP.FLAG: True, TP.MIX_FLAG: 1}})
+    assert TP.mix_enabled({"world_rules": {TP.FLAG: True, TP.MIX_FLAG: True}})
+    assert not TP.enabled([]) and not TP.enabled({"world_rules": []})
+
+
+@pytest.mark.parametrize("level,dialogue,redo,n", [
+    ("RED", True, True, 0), ("red", False, False, 0),
+    ("GREEN", False, False, 1), ("GREEN", True, False, 2), ("GREEN", False, True, 2),
+    ("AMBER", False, False, 1), ("AMBER", False, True, 1), ("AMBER", True, False, 2), ("AMBER", True, True, 2),
+    ("UNKNOWN", False, False, 3), ("UNKNOWN", True, True, 3), ("", False, False, 1), ("", False, True, 2)])
+def test_wanted_takes_table(level, dialogue, redo, n):
+    assert TP.wanted(level, dialogue, redo) == n
+
+
+def test_allocate_keeps_dialogue_then_unknown_then_redo_then_third_takes():
+    want = [("G", 1, "GREEN", False), ("U", 3, "UNKNOWN", False), ("R", 2, "GREEN", False), ("D", 2, "AMBER", True)]
+    assert TP.allocate(want, 99)[0] == {"G": 1, "U": 3, "R": 2, "D": 2}
+    takes, dropped = TP.allocate(want, 2)
+    assert takes == {"G": 1, "U": 2, "R": 1, "D": 2}
+    assert dropped == [{"shot": "R", "take": 2, "rank": TP.RANK_REDO}, {"shot": "U", "take": 3, "rank": TP.RANK_THIRD}]
+    assert TP.allocate(want, 0)[0] == {"G": 1, "U": 1, "R": 1, "D": 1}
+    assert TP.allocate(want, -5)[0] == {"G": 1, "U": 1, "R": 1, "D": 1}
+
+
+def test_pack_mixed_never_puts_two_takes_of_one_shot_in_a_wave():
+    import random
+    rnd = random.Random(5)
+    for _ in range(400):
+        size = rnd.randint(1, 6)
+        order = [f"S{i}" for i in range(rnd.randint(1, 14))]
+        takes = {s: rnd.choice((1, 1, 1, 2, 3)) for s in order}
+        free = rnd.choice((None, 1, 2, 5, 9))
+        w = TP.mixed_wave_count(takes, size, free)
+        assert w >= max(takes.values()) and w * size >= sum(takes.values())
+        waves = TP.pack_mixed(order, takes, w, size)
+        assert len(waves) == w and all(len(x) <= size for x in waves)
+        loads = [len(x) for x in waves]
+        assert max(loads) - min(loads) <= 1
+        for s in order:
+            seen = [x[s] for x in waves if s in x]
+            assert seen == list(range(1, takes[s] + 1)), (s, takes, waves)   # logical takes 1..n in wave order
+        for x in waves:
+            assert list(x) == [s for s in order if s in x]                     # pick order inside a wave
+    with pytest.raises(ValueError):
+        TP.pack_mixed(["A"], {"A": 3}, 2, 6)
+    with pytest.raises(ValueError):
+        TP.pack_mixed(["A", "B", "C"], {"A": 1, "B": 1, "C": 1}, 1, 2)
+    assert TP.pack_mixed([], {}, 0, 6) == [] and TP.mixed_wave_count({}, 6) == 0
+
+
+def test_chunk_multi_sends_one_wave_per_take_with_the_shots_that_have_it():
+    assert TP.chunk_multi(["D", "U"], {"D": 2, "U": 3}, 6) == [[("U", "D"), ("U", "D"), ("U",)]]
+    assert TP.chunk_multi(["A", "B", "C"], {"A": 2, "B": 2, "C": 2}, 2) == [[("A", "B"), ("A", "B")], [("C",), ("C",)]]
+
+
+# == flag ON through the autopilot (fakes; G-TAKES) =================================================================
+def _on_world(tmp, ratings, flags, pull=False, accounts=None, **kw):
+    w = (PullWorld if pull else World)(tmp, stills=(), video=tuple(ratings), needs={}, wave_size=3, **kw)
+    if accounts:
+        w.spec.update(accounts=list(accounts))
+    S.rate(w, ratings)
+    S.rules(w, flags)
+    return S.logical_verdicts(w)
+
+
+def _by_round(sends):
+    out = {}
+    for x in sends:
+        out.setdefault(x["round"], []).append(x)
+    return out
+
+
+def _attempts(sends, sid):
+    """shot version -> waves that carried ``sid`` (one shot version = one attempt with all its takes)."""
+    out = {}
+    for x in sends:
+        if sid in x["ids"]:
+            out.setdefault(x["ver"], []).append(x)
+    return out
+
+
+def _check_takes(sends):
+    """A wave holds an id once; per attempt (shot + shot version) the logical takes are 1..n, each in its own wave."""
+    per = {}
+    for x in sends:
+        assert len(x["ids"]) == len(set(x["ids"])), x
+        assert sorted(x["takes"]) == sorted(x["ids"]), x
+        for i in x["ids"]:
+            per.setdefault((i, x["ver"]), []).append((x["takes"][i], x["wave_id"]))
+    for key, rows in per.items():
+        assert sorted(t for t, _w in rows) == list(range(1, len(rows) + 1)), (key, rows)
+        assert len({w for _t, w in rows}) == len(rows), (key, rows)
+    return True
+
+
+def _round0(sends):
+    return [x for x in sends if x["round"] == sends[0]["round"]]
+
+
+def _count(waves, sid):
+    return sum(1 for x in waves if sid in x["ids"])
+
+
+@pytest.mark.parametrize("pull", [False, True], ids=["feed", "pull_A3"])
+@pytest.mark.parametrize("flags", [S.ON, S.MIX], ids=["on", "mix"])
+def test_g_takes_slice1_round0_is_18_renders_for_16_shots(tmp_path, flags, pull):
+    doc = json.loads(S.SLICE.read_text(encoding="utf-8"))
+    w = S.slice_world(tmp_path, flags, pull)
+    out, code = w.go()
+    assert (code, out["code"]) == (0, "DONE"), out
+    sends = S.video_sends(w)
+    r0 = _round0(sends)
+    assert _check_takes(sends)
+    assert sum(len(x["ids"]) for x in r0) == doc["spec_target"]["renders_round0"] == 18
+    for s in doc["shots"]:
+        n = _count(r0, s["id"])
+        assert n == (2 if s["dialogue"] else 1), (s, n)
+        if s["dialogue"]:   # S051 and S053: two takes, each in its own batch, both --parallel-take
+            assert all(x["parallel"] for x in r0 if s["id"] in x["ids"])
+    assert all(1 <= len(x["ids"]) <= 6 for x in r0)
+    k = TP.mean_k([len(x["ids"]) for x in r0])
+    assert TP.mean_k(doc["historical"]["batch_k"]) == 3.88
+    if flags is S.MIX:
+        assert k == 6.0 and len(r0) == 3 and "takes" in w.state()["wmeta"][r0[0]["wave_id"]]
+    else:
+        assert k == 3.6 and len(r0) == 5 and all("takes" not in m for m in w.state()["wmeta"].values())
+
+
+def test_g_takes_dialogue_near_its_cap_keeps_two_takes_and_never_passes_the_cap(tmp_path):
+    w = _on_world(tmp_path, {"V4": ("GREEN", 1, "Ra day.")}, S.ON, max_attempts_per_shot=2)
+    w.video_script["V4"] = [("QC_REJECT", ["DEFECT_HARD_CUT"]), ("QC_REJECT", ["DEFECT_HARD_CUT"]), "PASS"]
+    out, code = w.go()
+    st = w.state()
+    sends = S.video_sends(w)
+    assert _check_takes(sends)
+    att = _attempts(sends, "V4")
+    assert len(att) == 2 and all(len(v) == 2 for v in att.values())        # 2 takes at attempt 1 and at the cap
+    assert st["video"]["V4"]["attempts"] == 2 and st["video"]["V4"]["status"] != "PASS"
+    assert out["code"] != "DONE"
+
+
+def test_g_takes_a_short_send_budget_keeps_the_dialogue_twin_first_and_logs_the_drops(tmp_path):
+    ratings = {"V1": ("GREEN", 1, ""), "V3": ("UNKNOWN", 3, ""), "V4": ("GREEN", 1, "Ra day.")}
+    w = _on_world(tmp_path, ratings, S.ON, max_sends=4)
+    w.go()
+    r0 = _round0(S.video_sends(w))
+    assert {i: _count(r0, i) for i in ratings} == {"V1": 1, "V3": 1, "V4": 2}
+    rows = [json.loads(x) for x in (w.film / "_autopilot" / "r1" / "takes_dropped.jsonl").read_text(
+        encoding="utf-8").splitlines()]
+    assert [(r["shot"], r["take"]) for r in rows if r["round"] == 0] == [("V3", 2), ("V3", 3)]
+    assert w.state()["sends"] <= 4
+
+
+def test_g_takes_variant_daily_cap_zero_sends_every_shot_once(tmp_path):
+    ratings = {"V3": ("UNKNOWN", 3, ""), "V4": ("GREEN", 1, "Ra day.")}
+    w = _on_world(tmp_path, ratings, S.MIX, variant_daily_cap=0)
+    w.go()
+    r0 = _round0(S.video_sends(w))
+    assert {i: _count(r0, i) for i in ratings} == {"V3": 1, "V4": 1}
+
+
+@pytest.mark.parametrize("case", ["feed_on", "feed_mix", "pull_on", "pull_mix", "pull_one_account_on",
+                                  "pull_one_account_mix"])
+def test_g_takes_unknown_needs_three_waves_and_gets_them(tmp_path, case):
+    pull = case.startswith("pull")
+    w = _on_world(tmp_path, {"V1": ("GREEN", 1, ""), "V3": ("UNKNOWN", 3, ""), "V5": ("GREEN", 1, "")},
+                  S.MIX if case.endswith("mix") else S.ON, pull=pull, accounts=["A"] if "one_account" in case else None)
+    out, code = w.go()
+    assert (code, out["code"]) == (0, "DONE"), out
+    sends = S.video_sends(w)
+    assert _check_takes(sends)
+    v3 = [x for x in _round0(sends) if "V3" in x["ids"]]
+    assert len(v3) == 3 and sorted(x["takes"]["V3"] for x in v3) == [1, 2, 3]
+    assert len({x["take"] for x in v3}) == 3 and all(x["parallel"] for x in v3)
+    assert w.state()["video"]["V3"]["attempts"] == 1                       # the twins are not attempts
+
+
+@pytest.mark.parametrize("flags", [S.ON, S.MIX], ids=["on", "mix"])
+@pytest.mark.parametrize("name", ["feed_variants", "pull_retry", "ws_spec", "pull_variants"])
+def test_g_takes_amber_gets_one_take_per_attempt_and_no_spare(tmp_path, monkeypatch, name, flags):
+    w = S.logical_verdicts(S.make(name, tmp_path, monkeypatch, flags))
+    out, code = w.go()
+    assert (code, out["code"]) == (0, "DONE"), out
+    sends = S.video_sends(w)
+    assert _check_takes(sends)
+    st = w.state()
+    for sid in ("V2", "V6"):   # AMBER; V6 is also rejected once (a redo stays 1 take)
+        att = _attempts(sends, sid)
+        assert {len(v) for v in att.values()} == {1}, (sid, att)
+        assert len(att) == st["video"][sid]["attempts"] == (2 if sid == "V6" else 1)
+    assert [len(v) for v in _attempts(sends, "V4").values()] == [2]
+    assert [len(v) for v in _attempts(sends, "V3").values()] == [3]
+    assert [len(v) for v in _attempts(sends, "V5").values()] == [1, 2]    # GREEN 1, then its redo 2
+
+
+@pytest.mark.parametrize("name", sorted(S.SCENARIOS))
+def test_g_takes_mixed_waves_never_hold_two_takes_of_one_shot(tmp_path, monkeypatch, name):
+    w = S.logical_verdicts(S.make(name, tmp_path, monkeypatch, S.MIX))
+    out, code = w.go()
+    sends = S.video_sends(w)
+    assert out["code"] in ("DONE", "STOP_BUDGET"), out
+    assert _check_takes(sends)
+    st = w.state()
+    for x in sends:
+        meta = st["wmeta"][x["wave_id"]]
+        if "takes" not in meta:   # only a spec spare (take 2 of a single-take shot) is not a mixed wave
+            assert meta["take"] == 2 and x["parallel"] and x["take"] == 2, meta
+            continue
+        if any(len(_attempts(sends, i)[x["ver"]]) > 1 for i in x["ids"]):   # a shot version sent twice: D25 opt-in
+            assert x["parallel"], x
+
+
+def test_g_takes_red_is_never_sent(tmp_path):
+    w = _on_world(tmp_path, {"V1": ("GREEN", 1, ""), "V2": ("RED", 0, "")}, S.MIX)
+    w.go()
+    assert all("V2" not in x["ids"] for x in S.video_sends(w))
+
+
+# -- twin-win metric (the variant_pass fix) -------------------------------------------------------------------------
+def _clips(w, canon_take):
+    """Each video wave leaves its clip in its job dir (bytes = shot + logical take); the canonical clip is the one of
+    logical take ``canon_take``."""
+    inner = w.exec_wave
+
+    def ex(wd, prefix="j-"):
+        row = inner(wd, prefix)
+        if wd["kind"] == "video":
+            meta = w.state()["wmeta"][wd["wave_id"]]
+            for i in wd["ids"]:
+                t = AP._item_take(meta, i)
+                d = w.muse / "jobs" / row["job_dir"] / "BATCHES_V2" / "b1" / "verified_clips"
+                d.mkdir(parents=True, exist_ok=True)
+                (d / f"{i}.mp4").write_bytes(f"{i}-t{t}".encode())
+                if t == canon_take:
+                    (w.muse / "verified_clips").mkdir(parents=True, exist_ok=True)
+                    (w.muse / "verified_clips" / f"{i}.mp4").write_bytes(f"{i}-t{t}".encode())
+        return row
+    w.exec_wave = ex
+    return w
+
+
+@pytest.mark.parametrize("flags", [S.ON, S.MIX], ids=["on", "mix"])
+@pytest.mark.parametrize("canon,want", [(2, ["V4"]), (1, [])])
+def test_twin_win_metric_counts_a_pass_on_take_two(tmp_path, flags, canon, want):
+    w = _clips(_on_world(tmp_path, {"V1": ("GREEN", 1, ""), "V4": ("GREEN", 1, "Ra day.")}, flags), canon)
+    out, code = w.go()
+    assert out["code"] == "DONE"
+    summ = json.loads((w.film / "_autopilot" / "r1" / "round_0" / "summary.json").read_text(encoding="utf-8"))
+    assert summ["variant_slots"] == 1 and summ["variant_pass"] == want
+
+
+# -- resume across a flag flip (old and new wave shapes) ------------------------------------------------------------
+OFF = {"takes_policy_v1": False, "wave_mix_v1": False}
+
+
+@pytest.mark.parametrize("first,second", [(S.MIX, OFF), (OFF, S.MIX), (S.ON, S.MIX), (S.MIX, S.ON)],
+                         ids=["mix->off", "off->mix", "on->mix", "mix->on"])
+@pytest.mark.parametrize("name", ["feed_variants", "pull_variants"])
+def test_resume_across_a_flag_flip_replays_the_stored_waves_once(tmp_path, monkeypatch, name, first, second):
+    w = S.logical_verdicts(S.make(name, tmp_path, monkeypatch, first))
+    real_save = AP.Ctx.save
+    hit = {"n": 0}
+
+    def save(self):
+        real_save(self)
+        cur = self.st.get("current")
+        if cur and not hit["n"] and any(m.get("kind") == "video" for m in self.st["wmeta"].values()) \
+                and (self.st["fed_waves"] or name.startswith("feed")):
+            hit["n"] = 1
+            raise RuntimeError("crash")
+    monkeypatch.setattr(AP.Ctx, "save", save)
+    with pytest.raises(RuntimeError):
+        w.go()
+    monkeypatch.setattr(AP.Ctx, "save", real_save)
+    st0 = w.state()
+    planned = {k: dict(v) for k, v in st0["wmeta"].items() if v.get("kind") == "video"}
+    before = [x["wave"]["wave_id"] for x in w.sent if x["wave"]["kind"] == "video"]
+    fed = [x["wave_id"] for x in st0["fed_waves"]]
+    assert planned and (fed if name.startswith("pull") else not before)    # feed: before any send; pull: mid-round
+    S.rules(w, second)
+    out, code = w.go()
+    assert (code, out["code"]) == (0, "DONE"), out
+    sends = S.video_sends(w)
+    ids = [x["wave_id"] for x in sends]
+    # no second send: a wave not sent before the crash goes out once (the fed ones included); the fake round runner
+    # replays its plan file from the top, so a plan wave sent before the crash shows again (the real runner resumes it)
+    assert all(ids.count(i) == 1 for i in ids if i not in before) and all(ids.count(i) == 2 for i in before)
+    assert all(ids.count(i) == 1 for i in fed)
+    sends = list({x["wave_id"]: x for x in sends}.values())
+    st = w.state()
+    for wid, meta in planned.items():   # the stored shape is replayed as stored, under the flipped flag
+        assert st["wmeta"][wid] == meta and wid in ids
+    assert _check_takes(sends)
+    for sid, it in st["video"].items():
+        first_takes = sum(1 for x in sends if sid in x["ids"] and x["takes"][sid] == 1)
+        assert it["status"] == "PASS" and 1 <= it["attempts"] <= first_takes
+
+
+# -- SO1 hand-off pins per item in mixed waves ----------------------------------------------------------------------
+@pytest.mark.parametrize("name", ["handoff_variants", "handoff_pull"])
+def test_so1_pin_is_per_item_in_mixed_waves(tmp_path, monkeypatch, name):
+    from test_so1_inrun_handoff import _assert_every_send_bound
+    w = S.logical_verdicts(S.make(name, tmp_path, monkeypatch, S.MIX))
+    out, code = w.go()
+    assert (code, out["code"]) == (0, "DONE"), out
+    assert w.pin_refused == []
+    _assert_every_send_bound(w)
+    sends = S.video_sends(w)
+    assert _check_takes(sends) and any(len(set(x["takes"].values())) > 1 for x in sends)
+    pins = {}
+    for x in w.sent:
+        wd = x["wave"]
+        if wd["kind"] != "video":
+            continue
+        sargs = wd["spec_args"]
+        pin = json.loads(Path(sargs[sargs.index("--handoff-pin") + 1]).read_text(encoding="utf-8"))
+        assert sorted(pin) == sorted(wd["ids"])                            # one entry per item, no other shot
+        for sid, entry in pin.items():
+            assert entry["base_sha256"], (sid, entry)
+            pins.setdefault(sid, []).append(entry)
+    for sid, entries in pins.items():                                      # every take of a shot is pinned alike
+        assert all(e == entries[0] for e in entries), (sid, entries)

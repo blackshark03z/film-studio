@@ -122,6 +122,80 @@ def write_golden(tmp: Path) -> None:
     GOLDEN.write_text(json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+# -- flag ON helpers (G-TAKES) ------------------------------------------------------------------------------------------
+ON: Dict[str, Any] = {"takes_policy_v1": True}
+MIX: Dict[str, Any] = {"takes_policy_v1": True, "wave_mix_v1": True}
+SLICE = Path(__file__).resolve().parent / "fixtures" / "so5_slice1_takes.json"
+
+
+def _arg(sargs: List[str], flag: str) -> Optional[str]:
+    return sargs[sargs.index(flag) + 1] if flag in sargs else None
+
+
+def logical_verdicts(w: World) -> World:
+    """Make the fake judge by the LOGICAL take of each id (the autopilot's stored wave shape), not by the physical
+    ``--take-index``: a twin (logical take >= 2) leaves the QC report and the video script untouched, like the fake's
+    own take-2 rule; a logical take 1 gets its scripted verdict at any physical index (a mixed wave). The wave recorded
+    in ``w.sent`` is the one the autopilot built."""
+    orig = w.exec_wave
+
+    def ex(wd: Dict[str, Any], prefix: str = "j-") -> Dict[str, Any]:
+        if wd["kind"] != "video":
+            return orig(wd, prefix)
+        meta = (w.state().get("wmeta") or {}).get(wd["wave_id"]) or {}
+        tmap = meta.get("takes") if isinstance(meta.get("takes"), dict) else {}
+        twins = [i for i in wd["ids"] if int(tmap.get(i, meta.get("take") or 1)) >= 2]
+        scripts = {i: list(w.video_script[i]) for i in twins if i in w.video_script}
+        passed = {i: w.report["passed_clips"][i] for i in twins if i in w.report["passed_clips"]}
+        failed = [r for r in w.report["failed_or_missing"] if r["shot_id"] in twins]
+        sargs = list(wd["spec_args"])
+        sargs[sargs.index("--take-index") + 1] = "1"
+        row = orig({**wd, "spec_args": sargs}, prefix)
+        w.sent[-1] = {"wave": wd}
+        for i in twins:
+            if i in scripts:
+                w.video_script[i] = scripts[i]
+            w.report["passed_clips"].pop(i, None)
+            if i in passed:
+                w.report["passed_clips"][i] = passed[i]
+        w.report["failed_or_missing"] = [r for r in w.report["failed_or_missing"] if r["shot_id"] not in twins] + failed
+        (w.muse / "qc_audit_report.json").write_text(json.dumps(w.report), encoding="utf-8")
+        return row
+    w.exec_wave = ex   # type: ignore[method-assign]
+    return w
+
+
+def video_sends(w: World) -> List[Dict[str, Any]]:
+    """Every video wave sent, with its stored meta: wave_id, round, ids, physical take, shot version, parallel flag,
+    {id: logical take}."""
+    wmeta = w.state()["wmeta"]
+    out = []
+    for x in w.sent:
+        wd = x["wave"]
+        if wd["kind"] != "video":
+            continue
+        meta = wmeta[wd["wave_id"]]
+        tmap = meta.get("takes") or {i: int(meta.get("take") or 1) for i in meta["ids"]}
+        out.append({"wave_id": wd["wave_id"], "round": meta["round"], "ids": list(wd["ids"]),
+                    "take": int(_arg(wd["spec_args"], "--take-index") or 1),
+                    "ver": int(_arg(wd["spec_args"], "--shot-version") or 0),
+                    "parallel": "--parallel-take" in wd["spec_args"], "takes": {k: int(v) for k, v in tmap.items()}})
+    return out
+
+
+def slice_world(tmp: Path, flags: Dict[str, Any], pull: bool) -> World:
+    """slice1 replay: its 16 shots with their levels and dialogue flags (tests/fixtures/so5_slice1_takes.json), video
+    only, 6 per wave; pull = the streamed lane at three free accounts (A3)."""
+    doc = json.loads(SLICE.read_text(encoding="utf-8"))
+    ids = tuple(s["id"] for s in doc["shots"])
+    w = (PullWorld if pull else World)(tmp, stills=(), video=ids, needs={}, wave_size=6)
+    if pull:
+        w.spec.update(accounts=["A", "B", "C"])
+    rate(w, {s["id"]: (s["level"], 1, "Line." if s["dialogue"] else "") for s in doc["shots"]})
+    rules(w, flags)
+    return logical_verdicts(w)
+
+
 if __name__ == "__main__":   # python tests/so5_scenario.py --write-golden <tmpdir>  (at the commit BEFORE the change)
     if len(sys.argv) == 3 and sys.argv[1] == "--write-golden":
         write_golden(Path(sys.argv[2]))
