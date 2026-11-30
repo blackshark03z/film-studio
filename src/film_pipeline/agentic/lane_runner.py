@@ -176,6 +176,7 @@ def retire_kind(why: str) -> str:
     return "OTHER"
 
 
+PACE_HALT_POLL_S = 2.0   # WP SO4: how often a waiting worker looks at the machine-wide halt (flag on only)
 QC_WORKERS_DEFAULT = 3   # SPEED WP S2: lane-qc threads when qc_parallel_v1 is on
 
 
@@ -320,7 +321,57 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     }
     if qc_parallel:   # SPEED WP S2: OFF leaves the plan dict as before
         out["world_rules"] = {**out.get("world_rules", {}), "qc_parallel_v1": True}
+    from film_pipeline.agentic import send_pacing   # WP SO4: each key is added only when its flag is on
+    pace = {**({"halt_poll": True} if send_pacing.cooldown_enabled() or
+               send_pacing.cooldown_enabled({str(k): str(v) for k, v in (raw.get("env") or {}).items()}) else {}),
+            **({"reprobe_parallel": True} if raw.get("reprobe_parallel") is True or send_pacing.reprobe_enabled()
+               else {})}
+    if pace:
+        out["world_rules"] = {**out.get("world_rules", {}), "send_pacing_v1": pace}
     return out
+
+
+def reprobe_accounts_parallel(reprobe: Callable[[str], str], accts: Sequence[str], *, stop_event: threading.Event,
+                              max_workers: int, halt_check: Optional[Callable[[], bool]] = None) -> Dict[str, str]:
+    """Run ``reprobe(account) -> 'ok' | 'retire:<why>' | 'halt'`` for each account on up to ``max_workers`` threads
+    (WP SO4c). Results come back in input order. A ``halt`` sets ``stop_event``; an account not yet started when it is
+    set returns ``skipped:halt`` (never ``ok``); one in flight finishes. ``halt_check()`` (machine-wide halt) is asked
+    before each account starts and, when true, stops them all. An exception is ``retire:... crashed``."""
+    accts = list(dict.fromkeys(accts))
+    results: Dict[str, str] = {}
+    lock, queue = threading.Lock(), list(accts)
+
+    def work() -> None:
+        while True:
+            with lock:
+                if not queue:
+                    return
+                a = queue.pop(0)
+                if not stop_event.is_set() and halt_check is not None:
+                    try:
+                        if halt_check():
+                            stop_event.set()
+                    except Exception:
+                        pass
+                if stop_event.is_set():
+                    results[a] = "skipped:halt"
+                    continue
+            try:
+                r = reprobe(a)
+            except Exception as exc:
+                r = f"retire:re-probe of {a} crashed: {type(exc).__name__}: {str(exc)[:120]}"
+            if r == "halt":
+                stop_event.set()
+            with lock:
+                results[a] = r
+
+    threads = [threading.Thread(target=work, name=f"reprobe-{i}", daemon=True)
+               for i in range(max(1, min(int(max_workers), len(accts))))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return {a: results[a] for a in accts}
 
 
 def _gb(v: Any, name: str) -> float:
@@ -873,7 +924,28 @@ class LaneRunner:
                 left = end - time.monotonic()
                 if left <= 0:
                     return
-                self.cond.wait(timeout=min(left, 5.0))
+                self.cond.wait(timeout=min(left, PACE_HALT_POLL_S if self._pace_halt_on() else 5.0))
+                if self._pace_halt_poll():   # WP SO4: a halt raised by another process ends every wait, not only ours
+                    return
+
+    def _pace_halt_on(self) -> bool:
+        return (self.plan.get("world_rules") or {}).get("send_pacing_v1", {}).get("halt_poll") is True
+
+    def _pace_halt_poll(self) -> bool:
+        """WP SO4 (flag ``send_pacing_v1.halt_poll``, default off): True after stopping the run on a machine-wide stop
+        signal (CAPTCHA / unusual activity / challenge halt, or a pending halt marker). ``_stop`` wakes every worker
+        waiting on ``cond``, so none of them reaches its next acquire. A checker error is not a stop."""
+        if not self._pace_halt_on():
+            return False
+        try:
+            from film_pipeline.production.halt import stop_signals
+            code, why = stop_signals()
+        except Exception:
+            return False
+        if not code:
+            return False
+        self._stop(f"{code}: {why}"[:300])
+        return True
 
     def _none_left(self) -> bool:
         # QC_PENDING (qc_async): its finish may still add a resend wave or feed new ones
@@ -932,7 +1004,8 @@ class LaneRunner:
                                 and acct not in w.excluded for w in self.waves.values())):
                     self.cond.notify_all()
                     return None
-                self.cond.wait(timeout=5.0)
+                self.cond.wait(timeout=PACE_HALT_POLL_S if self._pace_halt_on() else 5.0)
+                self._pace_halt_poll()   # WP SO4: a halt from another process stops this wait too (flag off: no-op)
 
     def _add_resend_wave(self, w: Wave, new: Wave) -> None:
         """Queue ``new`` right after ``w`` and make every PENDING dependent of ``w`` wait for it too (cond held)."""
@@ -2782,7 +2855,7 @@ class LaneRunner:
         return "requeue" if code in NEW_KEY_CODES else f"wait:{self.plan['backoff_s']:.0f}"
 
     # ---- quota re-probe (L63) --------------------------------------------------------------------------------------
-    def _reprobe(self, acct: str, why: str, wave_id: str = "") -> str:
+    def _reprobe(self, acct: str, why: str, wave_id: str = "", strict_login: bool = False) -> str:
         """Refresh the broker's quota probe for ``acct``: headless login/verify (refreshes usage_info), read the weekly
         and bonus remaining %, ``broker probe``. Returns 'ok' | 'retire:<why>' | 'halt' (a login block: stop all)."""
         p = self.plan
@@ -2822,6 +2895,9 @@ class LaneRunner:
                 return end(f"retire:re-probe could not read {acct} (lane accounts exit {rc})", "FAILED")
             weekly, bonus, status = row.get("weekly_remaining_pct"), row.get("bonus_remaining_pct"), row.get("status")
             seen.update(weekly_remaining_pct=weekly, bonus_remaining_pct=bonus, account_status=status)
+            if strict_login and seen.get("verify_rc") != 0 and status not in ("READY", "COOLDOWN"):
+                # WP SO4: a failed login leaves the OLD usage_info behind; never report such an account ok
+                return end(f"retire:re-probe login of {acct} did not reach READY (status {status})", "FAILED")
             if not isinstance(weekly, (int, float)) or isinstance(weekly, bool):
                 return end(f"retire:re-probe of {acct} read no weekly quota (status {status})", "FAILED")
             argv = self._cmd("film_pipeline.cli", "broker", "probe", "--account", acct,
@@ -2848,6 +2924,38 @@ class LaneRunner:
         if res.startswith("retire:"):
             self._retire(acct, res[len("retire:"):])
         return True
+
+    def reprobe_many(self, accts: Sequence[str], why: str) -> Dict[str, str]:
+        """WP SO4c: re-probe several accounts at once (during preprod, before any wave needs them). Parallel only with
+        the plan flag ``send_pacing_v1.reprobe_parallel``; otherwise one at a time, same results. A ``halt`` result
+        stops the run and skips accounts not yet started; a ``retire:`` result retires the account (it stays
+        excluded); ``ok`` changes nothing. Returns {account: result}."""
+        par = (self.plan.get("world_rules") or {}).get("send_pacing_v1", {}).get("reprobe_parallel") is True
+
+        def halted() -> bool:   # a machine-wide halt raised by anyone: no login may start while it stands
+            try:
+                from film_pipeline.production.halt import stop_signals
+                code, reason = stop_signals()
+            except Exception:
+                return False
+            if code:
+                self._stop(f"{code}: {reason}"[:300])
+            return bool(code)
+
+        res = reprobe_accounts_parallel(lambda a: self._reprobe(a, why, strict_login=True), accts,
+                                        stop_event=self.stop_event, max_workers=len(accts) if par else 1,
+                                        halt_check=halted)
+        for a, r in res.items():
+            if r.startswith("retire:"):
+                self._retire(a, r[len("retire:"):])
+            elif r == "halt":   # accounts-verify halts from its own process, with no broker lane: quarantine it here
+                try:   # best effort: the machine-wide halt is already set by the verify process
+                    self.run_cmd(self._cmd("film_pipeline.cli", "broker", "halt", "--provider", "muse", "--account", a,
+                                           "--reason", "re-probe login met a challenge"),
+                                 self.plan["cwd"], self.env, None, self.logs / f"reprobe-halt-{a}.err")
+                except Exception:
+                    pass
+        return res
 
     # ---- workers -------------------------------------------------------------------------------------------------
     def _worker(self, acct: str) -> None:
