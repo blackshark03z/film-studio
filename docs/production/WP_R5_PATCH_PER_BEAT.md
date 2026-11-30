@@ -210,6 +210,20 @@ snapshot for the whole run, see open defect 6), flag ON, lenses answered by sonn
   the answerer only the task file, so it may need more attempts or hit the cap.
 - 0 Muse sends (preprod only, no stills, no takes).
 
+### Unattended run r5u1 (flag ON, tip `293c823a`)
+
+Setup (written before the first answer):
+- Bed `D:/film-work/wp_p_arms/r5u1`. It holds adapted farmer SRT cues 38-67, source 03:28.2-08:55.2: Bryce's gym, his pick of Andre, the farm, the county fair, and the refused $5,000 challenge. No earlier bed used this window (s2-s4, slice1/2 and b5 used 13:28-18:54; the demo used the first 2 min).
+  - Two chapters: "Bryce Picks His Mark" and "The County Fair" at 02:42.
+  - Target 3.5 fm, chunk 30.
+  - Seed flags are `arm_flags.json["b"]` plus `preprod_patch_per_beat_v1: true`.
+- Code is a `git archive` snapshot `D:/film-work/_rt/r5u-293c823a/src`.
+  - Each step runs `preprod auto --audio-mode native_drama --cinematic-cutaways --wave-size 6 --max-rounds 2` (`r5u1_step.sh`).
+- Every answer comes from a `preprod-answerer` subagent. Each subagent gets the `subagent prompt:` line that `wait_lines` prints, taken verbatim from the run log, and runs on opus where the task says `[model opus]`. Nobody adds hints or edits an answer.
+  - A wave's tasks go out in parallel.
+  - Wall time includes the time the answerer agents take.
+- **Cap rule: an answer gets at most 2 attempts.** The code allows more: a director answer gets 3, and per-beat partial accept happens only at the 3rd reject; a lens answer gets 4. When a WAIT asks for attempt 3 of any answer, no attempt 3 is sent. That answer counts as NOT CONVERGED, and the run stops there, because no code path moves on without an answer. A round the run cannot reach counts as not reached.
+
 ### Tests
 
 ```
