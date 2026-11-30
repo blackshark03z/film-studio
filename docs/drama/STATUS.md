@@ -20,7 +20,7 @@ stable + Owner-approved quality; speed work parked. Slice 2 measured 30.0 min/fm
    miss in `rate_shot`, RED vs must_show). A fresh film cannot pass preprod today. Fix in flight: R5.1.
 2. Stable. Slice 2 still needed hand steps: manual `describe_openings`/bind barrier (SO1 `inrun_handoff_v1` is the
    fix, merged OFF, untested on a real batch), STORY_FACT gate, S052b stuck (approved still refused by video spec
-   `KF_LEAD_FACE_WEAK`, no re-key; fix in flight: s2-fixes). Agent approvals of flagged items are delegated
+   `KF_LEAD_FACE_WEAK`, no re-key; s2-fixes merged: precheck at approval, flag OFF, + re-send on refusal). Agent approvals of flagged items are delegated
    (OWNER_POLICY), not hand edits.
 3. Quality/Owner. No fresh-film master approved yet. Known: identity false rejects on small/turned faces (agent
    reviews them), S049 age drift, sound not assessed by the agent.
@@ -32,7 +32,7 @@ stable + Owner-approved quality; speed work parked. Slice 2 measured 30.0 min/fm
 3. s4 story bible states a Deborah-Andre relation the source does not.
 
 ## Flag decisions from slice 2 (all flags OFF on main by default)
-- `AFP_PACING_REPROBE_V1`: ready to default ON (22 s parallel vs 121 s serial, correct results).
+- `AFP_PACING_REPROBE_V1`: default ON since the s2-fixes merge (22 s parallel vs 121 s serial, correct results).
 - `AFP_PACING_COOLDOWN_V1`: keep 1; next run 30 s on both accounts, then 15 s on one (SO4 §7). 3 sends of evidence.
 - `AFP_PACING_UPLOAD_POLL_V1`: stay shadow. Probe untrustworthy (done at 3 s floor or ~10.1 s whatever the zip
   size). Fix first: log matched URL/method/body size, count only a body >= zip size (SO4 §8). Potential ~175 s.
@@ -53,7 +53,7 @@ stable + Owner-approved quality; speed work parked. Slice 2 measured 30.0 min/fm
 - Running: `r5-patch` local_941f8fef (R5.1, Opus). PARKED, not merged: `r3-min` branch `claude/wp-r3-min-6d3fb7`
   tip d24a5724 (WIP, Codex out unread).
 - Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a usage limit.
-- Next: merge R5.1 + s2-fixes -> dry preprod on a fresh farmer sample -> ship run end to end (production flags that
+- Next: merge R5.1 -> dry preprod on a fresh farmer sample -> ship run end to end (production flags that
   passed slice 2 + SO1 in-run hand-offs tried on a slice first) -> creative review -> Owner reviews the master.
 - Parked until after ship: R3, R4, probes P2-P5, upload poll fix, SO2 rubric, cooldown 15 s step.
 - Muse accounts ACTIVE: acc_39d43480, acc_524d3622, acc_731af8bd, acc_7b96073f, acc_7e5b5970, acc_aecf92e2,
