@@ -1,0 +1,29 @@
+{
+ "source": "slice1_video round_0 as summarised in docs/production/STAGE_OPTIMIZATION_20261130.md (stage table rows 5 and 8, section 4.2); derived facts only, no media",
+ "shots": [
+  {"id": "S042b__dp_movement1", "level": "AMBER", "dialogue": false},
+  {"id": "S042b", "level": "GREEN", "dialogue": false},
+  {"id": "S043", "level": "GREEN", "dialogue": false},
+  {"id": "S044", "level": "AMBER", "dialogue": false},
+  {"id": "S045", "level": "GREEN", "dialogue": false},
+  {"id": "S046", "level": "GREEN", "dialogue": false},
+  {"id": "S047", "level": "GREEN", "dialogue": false},
+  {"id": "S048", "level": "GREEN", "dialogue": false},
+  {"id": "S049", "level": "AMBER", "dialogue": false},
+  {"id": "S050", "level": "GREEN", "dialogue": false},
+  {"id": "S051", "level": "GREEN", "dialogue": true},
+  {"id": "S052", "level": "AMBER", "dialogue": false},
+  {"id": "S052b", "level": "AMBER", "dialogue": false},
+  {"id": "S053", "level": "GREEN", "dialogue": true},
+  {"id": "S054", "level": "GREEN", "dialogue": false},
+  {"id": "S055", "level": "GREEN", "dialogue": false}
+ ],
+ "historical": {
+  "renders": 31,
+  "batch_k": [5, 4, 6, 6, 1, 1, 4, 4],
+  "redo": ["S044", "S052", "S052b", "S054"],
+  "redo_true_defect": ["S044", "S052"],
+  "twin_wins_by_sha": ["S042b__dp_movement1", "S049", "S051", "S052b", "S054"]
+ },
+ "spec_target": {"renders_round0": 18, "mean_k_model_before": 3.4, "mean_k_model_after": 4.7, "wave_size": 6, "accounts": 3}
+}
