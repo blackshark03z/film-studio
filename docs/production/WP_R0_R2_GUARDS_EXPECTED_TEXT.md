@@ -1,6 +1,6 @@
 # WP R0 + R2: rule-scope guard tests and the dialogue expected-text contract
 
-Date: 2026-11-30. Status: IN PROGRESS. Source: [RULE_SCOPE_AUDIT.md](RULE_SCOPE_AUDIT.md) §4.3, §5 (R0, R2), §7.
+Date: 2026-11-30. Status: DONE (pending Owner/coordinator merge). Source: [RULE_SCOPE_AUDIT.md](RULE_SCOPE_AUDIT.md) §4.3, §5 (R0, R2), §7.
 Branch: `claude/wp-r0-r2-guards-b6bb87`. Base: `87202d0c`.
 
 Two commits, in this order, so R2 lands under the R0 guards:
@@ -24,9 +24,8 @@ Two commits, in this order, so R2 lands under the R0 guards:
   group, or quoted speech plus narration outside the quotes) and the clean line differs from `dialogue`.
   `dialogue` itself is never rewritten, so `compiled_prompt` and `render_fingerprint` are unchanged.
 - The compiler copies `spoken_line` to the shot only when present (same pattern as `speaker_id`).
-- QC's `evaluate_generated_clip` reads the clean line as the ASR reference only when present AND its tokens are an
-  ordered subsequence of the current `dialogue` (stale guard: a director split/merge rewrites `dialogue`).
-  Otherwise it behaves exactly as today. `has_dialogue` is still computed on `dialogue`.
+- QC's `evaluate_generated_clip` reads the clean line as the ASR reference only when present AND
+  `spoken_line_src == source_key(dialogue)` (exact stale guard, see R2 decisions). Otherwise it behaves exactly as today. `has_dialogue` is still computed on `dialogue`.
 - No flag: with no `spoken_line` in the shot the code path is the old one, proven by a byte-identical snapshot of
   QC output on old-shape shots (base code, `87202d0c`).
 - No `QC_ENGINE_VERSION` bump (the QC cache key already hashes the whole shot, so a shot with the new field misses
@@ -49,8 +48,50 @@ Two commits, in this order, so R2 lands under the R0 guards:
   in the request (today: `MISSING_ASPECT_RATIO`).
 - Tests 5, 6, 7, 9, 13 are not R0.
 
+### R2 decisions
+- New `core/spoken_line.py` (shared, no provider import): `clean_spoken_line`, `source_key`, `expected_spoken_text`.
+  Cleaning = drop `(...)`/`[...]` groups; when quoted speech sits among narration (same rule as preprod review's
+  DIALOGUE_NARRATION_LEAK) keep only the quoted words; strip wrapping quotes. Nothing to clean, or nothing spoken
+  (all direction) => `""` => no field written => old behaviour.
+- Stale guard is an exact key, not the subsequence guard first planned: `spoken_line_src` = sha1[:12] of the
+  normalized tokens of the `dialogue` the line was cut from. A subsequence test would accept a director rewrite that
+  keeps the old words inside new text; the exact key falls back to `dialogue` on ANY rewrite (director_pass.py,
+  preprod_director.py rewrite `dialogue` after preprod).
+- Edits (all narrow): `preprod.py` beat creation (2 import lines + 3 lines after `beat["dialogue"] = line`),
+  `screenplay_compiler.py` (2 lines, copied only when present, like `speaker_id`), `film_qc_engine.py` (import +
+  `spoken = expected_spoken_text(shot_spec)` used for `verify_native_dialogue` and `find_repeated_copy`; `has_dialogue`
+  and the preflight still read `dialogue`). The WER maths and its threshold are untouched (diff has no threshold line).
+- No flag, no `QC_ENGINE_VERSION` bump: the QC cache key hashes the whole shot dict, so a shot that gains the fields
+  misses the cache by itself and old shots keep their keys. `render_fingerprint` uses a fixed field list: unchanged.
+- The compiled prompt still sends the full `dialogue` (direction included) to the video model; only QC's reference text
+  changed. Whether the direction should leave the prompt is a separate decision (not R2).
+
 ## Invariant checklist
-(ticked with evidence at the end)
+- [x] R0 changes no runtime behaviour: `git diff --stat 87202d0c e3fbd07a -- src/` empty (R0 commit touches tests/ + docs only).
+- [x] R2 old manifests give identical QC verdicts: `test_old_manifests_give_identical_dialogue_qc` compares 9 old-shape
+  cases with `golden/spoken_line_old_shape_qc.json`, written on base code before any R2 src edit (commit 2da34bfc);
+  passes after the R2 edits.
+- [x] R2 WER threshold unchanged, only the reference text: no threshold line in the diff; `test_qc_scores_the_clean_line_and_keeps_the_threshold`
+  (S053 take: old shape WER > 0.2 and fails; clean line WER 0.0 and passes; a really wrong take still fails against the clean line).
+- [x] Subtitle and burned-text bans untouched: `test_subtitle_ban_survives_in_every_prompt` + `test_burned_text_exposure.py` pass.
+- [x] No Gemini/agy calls, no Muse sends, no `lane_autopilot.py`/`broker*`/`headless_muse_client.py` edit (git diff names only the 4 src files + spoken_line.py).
+
+## Tests run (worktree root, branch `claude/wp-r0-r2-guards-b6bb87`)
+```
+python -m pytest tests/test_rule_scope_guards.py tests/test_provider_boundary_constants.py tests/test_provider_boundary_registry.py   tests/test_provider_boundary_sync.py tests/test_m3_import_boundary.py src/muse_studio/tests/test_spoken_line_contract.py   src/muse_studio/tests/test_short_line_checks.py src/muse_studio/tests/test_p3a_quick_fixes.py   src/muse_studio/tests/test_director_wiring_invariants.py src/muse_studio/tests/test_wp_d19_preprod_fixes.py   src/muse_studio/tests/test_burned_text_exposure.py -q          -> 231 passed, 2 xfailed
+python -m pytest src/muse_studio/tests/test_film_qc_engine.py src/muse_studio/tests/test_gap_g2_v1.py   src/muse_studio/tests/test_preprod_fast.py src/muse_studio/tests/test_a1_fields_v1.py   src/muse_studio/tests/test_preprod_review.py -q                -> 172 passed
+```
+The 2 xfails are guard tests 11 and 12 (strict, R6 acceptance).
 
 ## Handoff
-(written at the end)
+- Files: `tests/test_rule_scope_guards.py`, `tests/fixtures/rule_scope_allowlist.json` (R0);
+  `src/muse_studio/core/spoken_line.py` (new), `preprod.py`, `screenplay_compiler.py`, `film_qc_engine.py`,
+  `src/muse_studio/tests/test_spoken_line_contract.py`, `src/muse_studio/tests/golden/spoken_line_old_shape_qc.json` (R2).
+- Existing projects: a re-run of `preprod finish` (or any re-merge) adds `spoken_line` to beats that carry a direction;
+  manifests already compiled keep no field and keep scoring as before until recompiled.
+- Open items: (1) rating-cache half of guard test 11 is not asserted (no route-keyed cache exists to assert against; R6);
+  (2) the `wp` labels in the allow-list are first estimates by file/name; (3) the compiled prompt still carries the
+  stage direction to the video model; (4) regenerate the golden snapshot only on known-old code
+  (`python src/muse_studio/tests/test_spoken_line_contract.py --write-snapshot`).
+- Next: R1 session also edits preprod (insert carrier, story_fact_audit, KF suffix): the R2 hunk is the 3 lines after
+  `beat["dialogue"] = line` in `merge_answers`; merge conflicts there should be trivial.
