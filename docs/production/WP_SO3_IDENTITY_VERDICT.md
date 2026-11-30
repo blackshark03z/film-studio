@@ -43,7 +43,8 @@ The replay judges the whole take. The r2 #1 counterexample needed a kept window 
 not exercise that path; only the regression test and the property test cover it.
 
 Pass-like = any gate status other than REJECT and IDENTITY_INCONCLUSIVE (film_qc_engine adds a defect only for
-those two; NOT_APPLICABLE, UNVERIFIED_*, INCONCLUSIVE_SMALL_FACE are warnings and can reach `passed_clips`).
+those two; the other statuses add warnings at most). Treating them all as pass-like is a conservative upper bound
+for mover detection; whether a warning still yields verdict PASS was not traced.
 
 | sid (farmer25_orig) | label | old | v1.3 | reason | quality n | q median |
 |---|---|---|---|---|---|---|
@@ -106,7 +107,7 @@ held on a non-lead character only 2 (S514, S518).
   Not changed by design (same as the old gate; SO3 may not change it): NOT_RUN for a required character with no face;
   OTHER_ID_MIN for non-lead characters.
 - **r2** (scope d816789a..be4c35f9; 4 High, 1 Medium). All fixed in a00610c0, each with a test that fails on
-  be4c35f9: (1) the masked rerun kept blurred matches in the median -> added the quality-only rerun;
+  7093875b (the parent of a00610c0): (1) the masked rerun kept blurred matches in the median -> added the quality-only rerun;
   (2) both flags: profiles not measured and a G4 REJECT ignored under INCONCLUSIVE -> profiles passed, G4 REJECT floor;
   (3) second rejudge of a v1.1 result gave PASS -> sticky `stale_identity_version`; (4) same gate key for two rule
   sets -> version bumped to v1.3; (5, Medium) lineage lost through a chained shot without characters ->
