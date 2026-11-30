@@ -106,6 +106,75 @@ must_show [0] at 79 % (needs 50 %).
 the PROP_FINAL_NOTICE keywords) and the three answer shapes (good ops + a RED B002 op + an op error; an answer that
 uncovers the notice; an answer that leaves the hand on the notice). Flag-off assertions pin today's behaviour.
 
-## Open (to fill at handoff)
+## Handoff (2026-12-01)
 
-Decisions, Codex review, replay numbers, open defects, test commands, next step.
+Branch `claude/wp-r5-patch-per-beat-80d186` (merged origin/main, no rebase). Not merged to main. Flag
+`world_rules.preprod_patch_per_beat_v1` default OFF; flag-off paths unchanged (flag-off tests pin today's reject).
+
+### Files
+
+- `src/muse_studio/core/preprod.py`: pronoun pinned-prop rule (`_HAND_ON_PRONOUN`, `_pronoun_prop`), `must_show_insert`,
+  the must_show static-insert restage in `restage_red`, the must_show `red_gate` hint text.
+- `src/muse_studio/core/preprod_director.py`: `op_beats`, `error_target`, `_replay_view`, `_judge`, `reduce_answer`,
+  `merge_kept`, `kept_path`, `_per_beat_step` (called from `auto_step` only with the flag), director-task must_show
+  section and kept note.
+- `src/muse_studio/tests/test_r5_patch_per_beat.py`: 57 tests (b5 texts, the three b5 answers, flag off, crash /
+  resume, reduction search).
+
+### Decisions (and why)
+
+- The must_show insert may tighten the framing (to Insert) even on `allow_tighten=False` projects: the Owner rule is
+  about tightening on a character; the insert shows no character (it is only built when the item without its hand
+  clauses names nobody, the insert is not RED and every must_show item covered before stays covered - Codex r1 #3).
+- Reduction is a search, not a parser: an error that names a beat drops the op groups touching that beat; a new HARD
+  on an untouched beat is blamed by leave-one-out over suspects (the groups within 2 beats, then the beat's scene, the
+  bible ops in both); no single suspect clears it -> all suspects go; nothing to blame -> the whole answer is rejected
+  as today. Every pass re-judges the kept set with every gate, so blame choice can only drop more or fewer ops, never
+  let a failing op land.
+- A whole reject shows the full answer's errors (as today), not the last reduction pass's.
+- Reject idempotency: the answer's sha256 is stored (`pb_judged`) with the counter before the answer is removed and
+  cleared after; a crash-resume on the same bytes does not count twice; a later byte-equal retry is a new attempt.
+- The cap acceptance (attempt `MAX_REJECTS` with a non-empty kept subset) is a partial accept: `st["partial"][r]`
+  holds kept / dropped / unfixed; the unfixed beats keep their open findings and still block the verdict.
+
+### Codex review (2 rounds, cap reached)
+
+- r1 (astra, pre-review of the design): #1 replay view, #2 per-item must_show check, #3 insert validation, #6 write
+  order, #7 carrier culprits, #8 bible ops fail closed, #9 kept struct ops, #10 pronoun antecedent: fixed with tests.
+  #4, #5: open (below).
+- r2 (diff): #4 crash double count, #5 cap partial lost, #7 retried bridge: fixed with tests. #1, #2, #3, #6, #8: open
+  (below).
+- Changed after r2, NOT reviewed by Codex: the `pb_judged` clear after unlink (r2 #4 fix made a byte-equal retry
+  uncounted - caught by the cap test), the leave-one-out suspect search and the full error list on a whole reject
+  (both found on the b5pb replay, commit `a6d6d18d`).
+
+### Open defects
+
+1. r1 #4: chained merges (merge of a merge) can drop an origin, so a gate on the first source beat is not seen.
+2. r1 #5 / r2 #3: `hard_gate` keys by (beat, class): a second violation of a class the beat already had passes.
+   Existing gate gap, not new.
+3. r2 #1: `_replay_view` restores `restage_from[0]` over later lens edits. Not reachable in today's order (beats.json
+   `restage_from` comes only from the review restage, which runs after lens harvest and skips patched beats).
+4. r2 #2: a restaged beat is judged with the previous restage's fields; the real restage re-ranks carriers (a tie can
+   uncover a must_show item). The r01 review raises MUST_SHOW_UNSHOWN film-wide HARD, which blocks.
+5. r2 #6: a caption-only NUMBER fact is not protected (`carrier_gate` checks MONEY / DEADLINE / STAKE). Existing gap.
+6. r2 #8: MF2 `finish_fp` hashes the core sources, so any code change re-runs finish on resume and re-opens the review
+   (seen on the replay probe). Existing rule; a replay must stay on one code snapshot.
+7. The lens patch gate hint (`_patch_red`) does not carry the must_show hint (only `red_gate` / the director task do).
+8. The must_show insert keeps the beat's CHAR `first_frame_path` / `keyframe_key`; the still stage must not reuse a
+   character keyframe for an object insert (check before the flag goes on in a real run).
+
+### Replay (dry, 0 Muse sends)
+
+REPLAY_SECTION
+
+### Tests
+
+```
+PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_r5_patch_per_beat.py
+PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k "preprod or review or director or story_fact or craft_s2 or r5"
+```
+
+### Next step
+
+NEXT_SECTION
