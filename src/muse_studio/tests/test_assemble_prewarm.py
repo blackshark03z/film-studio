@@ -5,6 +5,7 @@ writer per build dir; a clip is never visible half-written; flag OFF changes not
 
 Synthetic clips only: no project state, no provider, no browser.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from muse_studio.core import exposure as MA_exposure
 from muse_studio.core.master_assembler import MasterAssembler as MA
 from test_assemble_fast import _clip, _project, _sha
 
@@ -257,7 +259,7 @@ def test_prewarm_needs_assemble_fast(tmp_path: Path):
 
 def _fake_autopilot(on: bool, video, calls):
     from film_pipeline.agentic import lane_autopilot as la
-    me = SimpleNamespace(video=video, py="py", muse=Path("D:/film/muse"), _jsonl=lambda *a, **k: True)
+    me = SimpleNamespace(video=video, py="py", muse=Path("D:/film/muse"), _jsonl=lambda *a, **k: True, st={"stop": ""})
     me._assemble_prewarm_on = lambda: on
 
     def cmd(argv):
@@ -331,3 +333,150 @@ def test_hook_argv_through_the_real_cli_fills_the_cache_the_plain_final_reads(tm
     assert final.returncode == 0, final.stdout[-400:] + final.stderr[-400:]
     norm = json.loads(final.stdout[final.stdout.index("{"):])["assemble_fast"]["normalise"]
     assert norm["cache_hits"] == 3
+
+
+# ---------- Astra round 1 fixes ----------
+
+@needs_ffmpeg
+def test_final_refuses_to_go_on_after_the_lock_wait_times_out(tmp_path: Path, monkeypatch):
+    out = tmp_path / "o"
+    (out / "_build_m").mkdir(parents=True)
+    monkeypatch.setattr(MA, "PREWARM_LOCK_WAIT_S", 0.3)
+    with MA._build_lock(out / "_build_m", 0.0) as held:
+        assert held
+        with pytest.raises(RuntimeError, match="still locked"):
+            _run(tmp_path, out, _bible(prewarm=True))                        # a final pass: no prewarm_open_shots
+    assert not _norm_dir(out).exists() or not list(_norm_dir(out).glob("norm_*"))
+
+
+@needs_ffmpeg
+def test_final_fails_loud_when_a_clip_vanishes_while_it_waits(tmp_path: Path, monkeypatch):
+    manifest, clips = _project(tmp_path)
+
+    @contextlib.contextmanager
+    def lock_then_remove(work_dir, wait_s):
+        Path(clips["N2"]).unlink()                                            # promote-take --cut during the wait
+        yield True
+    monkeypatch.setattr(MA, "_build_lock", staticmethod(lock_then_remove))
+    with pytest.raises(RuntimeError, match="vanished"):
+        MA.assemble_project(shots_manifest=manifest, clip_paths_by_shot=clips, output_mp4=tmp_path / "o" / "m.mp4",
+                            story_bible=_bible(prewarm=True))
+
+
+@needs_ffmpeg
+def test_a_raw_clip_swapped_during_the_encode_is_not_published(tmp_path: Path, monkeypatch):
+    manifest, clips = _project(tmp_path)
+    out = tmp_path / "o"
+    real_run = subprocess.run
+    swapped = []
+
+    def run(cmd, *a, **k):
+        res = real_run(cmd, *a, **k)
+        c = [str(x) for x in cmd]
+        if c and c[-1].endswith(".tmp.mp4") and "norm_D1" in c[-1] and not swapped:
+            shutil.copyfile(clips["N1"], clips["D1"])                         # a re-pick lands after the key was taken
+            swapped.append(1)
+        return res
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="raw clip changed"):
+        MA.assemble_project(shots_manifest=manifest, clip_paths_by_shot=clips, output_mp4=out / "m.mp4",
+                            story_bible=_bible(prewarm=True), enable_film_grain=True, prewarm_open_shots=[])
+    nd = _norm_dir(out)
+    assert swapped and not (nd / "norm_D1.mp4").exists() and not (nd / "norm_D1.mp4.fastcache.json").exists()
+    assert not list(nd.glob("*.tmp.mp4"))
+
+
+@needs_ffmpeg
+def test_unmeasured_luma_is_not_cached_by_a_prewarm(tmp_path: Path, monkeypatch):
+    out = tmp_path / "o"
+    monkeypatch.setattr(MA_exposure, "mean_luma_limited", lambda *a, **k: None)
+    pre = _run(tmp_path, out, _bible(prewarm=True), open_shots=[])
+    assert pre["prewarm"]["clips"] == 3
+    assert not list(_norm_dir(out).glob("norm_*.fastcache.json"))                  # nothing cached with y=None
+    monkeypatch.undo()
+    final = _run(tmp_path, out, _bible(prewarm=True))
+    assert final["assemble_fast"]["normalise"]["cache_hits"] == 0            # the final measures it itself
+
+
+def test_stale_matched_wav_is_not_handed_back_by_a_silent_converter(tmp_path: Path):
+    import numpy as np
+    dlg = tmp_path / "dlg_S1.wav"
+    matched = tmp_path / "dlg_matched_S1.wav"
+    MA._write_stereo_wav(dlg, np.zeros(48000, dtype=np.float32), sr=48000)
+    MA._write_stereo_wav(matched, np.full(24000, 0.25, dtype=np.float32), sr=48000)   # an earlier run's output
+    stale = matched.read_bytes()
+    job = {"shot_id": "S1", "dlg_wav": dlg,
+           "cmd_norm": ["ffmpeg", "-y", "-ss", "0", "-t", "1", "-i", "raw.mp4", "-i", str(dlg), "out.mp4"]}
+    conv = f'"{sys.executable}" -c pass'                                        # exits 0, writes nothing
+    MA._fast_phase_a_finish([job], [], [], [(0, "C1", conv, matched)], {"C1": np.zeros(16)}, 1)
+    assert matched.read_bytes() != stale and job["dlg_wav"] == matched
+
+
+@needs_ffmpeg
+def test_prewarm_never_calls_an_outside_audio_service(tmp_path: Path, monkeypatch):
+    manifest, clips = _project(tmp_path)
+    manifest["shots"][0].update({"audio_mode": "HYBRID_VO", "voiceover_text": "hello there"})
+    tts = []
+    monkeypatch.setattr(MA, "_generate_edge_tts", staticmethod(lambda *a, **k: tts.append(a) or False))
+    out = tmp_path / "o"
+    r = MA.assemble_project(shots_manifest=manifest, clip_paths_by_shot=clips, output_mp4=out / "m.mp4",
+                            story_bible=_bible(prewarm=True), prewarm_open_shots=[])
+    assert r == {"success": True, "prewarm": {"skipped": "external_audio_provider"}} and tts == []
+    # a configured voice converter (it may call a provider) is skipped the same way
+    manifest, clips = _project(tmp_path)
+    for s in manifest["shots"]:
+        s["primary_character_id"] = "C1"
+    bible = {**_bible(prewarm=True),
+             "characters": [{"id": "C1", "name": "Ana", "voice_converter_cmd": "conv {input} {output}"}]}
+    r = MA.assemble_project(shots_manifest=manifest, clip_paths_by_shot=clips, output_mp4=out / "m.mp4",
+                            story_bible=bible, prewarm_open_shots=[])
+    assert r == {"success": True, "prewarm": {"skipped": "external_audio_provider"}}
+
+
+def test_direct_prewarm_cli_with_the_flag_off_touches_nothing(tmp_path: Path):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "shots_manifest.json").write_text(json.dumps({"shots": []}), encoding="utf-8")
+    (proj / "story_bible.json").write_text(json.dumps({"film_title": "X", "world_rules": {}}), encoding="utf-8")
+    (proj / "qc_audit_report.json").write_text("{ not json", encoding="utf-8")   # would fail a parse
+    src = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONPATH": str(src), "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+    p = subprocess.run([sys.executable, "-m", "muse_studio.cli", "assemble-prewarm", str(proj), "--open-shots", ""],
+                       env=env, capture_output=True, text=True, encoding="utf-8")
+    assert p.returncode == 0, p.stderr[-300:]
+    assert json.loads(p.stdout[p.stdout.index("{"):]) == {"success": True, "prewarm": {"skipped": "flag_off"}}
+    assert sorted(x.name for x in proj.iterdir()) == ["qc_audit_report.json", "shots_manifest.json", "story_bible.json"]
+
+
+def test_autopilot_kick_waits_for_work_and_re_kicks_when_a_scene_opens_up():
+    calls = []
+    video = {"S1": {"status": "PENDING"}}
+    me = _fake_autopilot(True, video, calls)
+    me.kick()                                                                 # no PASS take yet: nothing to prewarm
+    assert calls == [] and not hasattr(me, "_prewarm_thread")
+    video.update({"S1": {"status": "PASS"}, "S2": {"status": "PENDING"}})
+    me.kick()
+    me._prewarm_thread.join(timeout=5)
+    assert len(calls) == 1 and calls[0][-1] == "S2"
+    video["S2"]["status"] = "FLAGGED"                                         # same PASS set, S2 no longer open
+    me.kick()
+    me._prewarm_thread.join(timeout=5)
+    assert len(calls) == 2 and calls[1][-1] == ""
+    me.st["stop"] = "STOP_DISK"
+    video["S3"] = {"status": "PASS"}
+    me.kick()
+    assert len(calls) == 2                                                    # a stopped lane starts nothing
+
+
+def test_autopilot_kick_survives_a_thread_that_cannot_start(monkeypatch):
+    class Boom:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            raise RuntimeError("cannot start new thread")
+    from film_pipeline.agentic import lane_autopilot as la
+    monkeypatch.setattr(la.threading, "Thread", Boom)
+    me = _fake_autopilot(True, {"S1": {"status": "PASS"}}, [])
+    me.kick()                                                                 # must not raise
+    assert me._prewarm_thread is None and me._prewarm_sig is None

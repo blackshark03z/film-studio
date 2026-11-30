@@ -73,12 +73,22 @@ take misses and the untouched scene still hits).
 3. **A scene is settled when none of its shots is `PENDING`** (open-shot set from the autopilot), because a pure
    manifest rule never completes the two scenes that have clip-less shots (39 clips).
 4. **One writer per build dir:** an OS file lock (`assemble_prewarm.lock`). A prewarm never waits (it yields:
-   `skipped: build_dir_locked`); the final pass waits up to 1800 s for a running prewarm, then proceeds.
-5. **Atomic clips:** with the flag ON every normalise encode writes `norm_X.tmp.mp4` then `os.replace`; the sidecar is
-   written last by the existing code. A reader sees the old clip or the whole new one, never half a file.
+   `skipped: build_dir_locked`); the final pass waits up to 1800 s for a running prewarm and **raises** if the lock is
+   still held (never proceeds without it). After a wait it also checks every clip of its cut still exists.
+5. **Atomic clips:** with the flag ON every normalise encode writes `norm_X.<pid>.tmp.mp4` then `os.replace`; the
+   sidecar is written last by the existing code. A reader sees the old clip or the whole new one, never half a file.
+   After the encode the raw clip is re-hashed against the sha in the key; a mismatch (re-pick while ffmpeg ran) raises
+   before `os.replace`, so the output is never published under the old key. A clip whose luma could not be measured
+   (`y=None`) gets no sidecar in prewarm mode (the final would otherwise hit with `y=None` and drop `EXPOSURE_LOW`).
 6. **Flag OFF = old path.** No lock file, no `.tmp.mp4` command, `prewarm_open_shots` returns `skipped: flag_off`.
-7. **Hook** `LaneAutopilot`/`Ctx._kick_assemble_prewarm` after each round's verdicts: background daemon thread, one at
-   a time, only when the passed set changed, never raises. `seq_decode_v1` and `qc_key_content_v1` are not promoted.
+7. **Hook** `Ctx._kick_assemble_prewarm` after each round's verdicts: background daemon thread, one at a time, only
+   when (passed set, open set) changed, only with at least one PASS take, never when the lane is stopped, never raises
+   (a failed `Thread.start()` is swallowed too). `seq_decode_v1` and `qc_key_content_v1` are not promoted.
+8. **No outside calls from a prewarm.** A cut containing a `HYBRID_VO` shot with `voiceover_text` (edge-tts) or a
+   character with `voice_converter_cmd` makes the whole prewarm return `skipped: external_audio_provider` before any
+   audio work; the final pass handles those as before. A converter that exits 0 without writing can no longer hand back
+   an earlier run's `dlg_matched_*.wav` (fast path unlinks it first).
+9. **Direct CLI with the flag OFF** reads nothing and creates nothing (`skipped: flag_off`); no audit = `skipped: no_audit`.
 
 ## Files
 
@@ -86,7 +96,7 @@ take misses and the untouched scene still hits).
   `prewarm_open_shots` mode, `_fast_normalise(atomic=...)`.
 - `src/muse_studio/cli.py` — `assemble-prewarm` command (shares `_assemble` with `assemble`).
 - `src/film_pipeline/agentic/lane_autopilot.py` — `_assemble_prewarm_on`, `_kick_assemble_prewarm`, call in `after_round`.
-- `src/muse_studio/tests/test_assemble_prewarm.py` — 14 tests (below).
+- `src/muse_studio/tests/test_assemble_prewarm.py` — 23 tests (below).
 
 ## Invariants and their tests (`test_assemble_prewarm.py`)
 
@@ -99,7 +109,11 @@ take misses and the untouched scene still hits).
 | lock exclusive; the final waits for a running prewarm | `test_build_lock_is_exclusive_and_final_waits_for_prewarm`, `test_prewarm_yields_to_a_held_build_dir` |
 | a reader never sees a half-written clip; no temp left | `test_reader_never_sees_a_half_written_clip`, `test_atomic_encode_cmd_writes_a_tmp_mp4` |
 | flag OFF: no lock, no tmp command, prewarm call skipped | `test_flag_off_has_no_lock_tmp_or_prewarm_path`, `test_prewarm_needs_assemble_fast` |
-| autopilot: flagged, single flight, debounced, never raises | 3 autopilot tests |
+| autopilot: flagged, single flight, debounced, never raises, open-set re-kick, stop, no-PASS, thread start failure | 5 autopilot tests |
+| final never proceeds without the lock; a clip vanishing during the wait fails loud | `test_final_refuses_to_go_on_after_the_lock_wait_times_out`, `test_final_fails_loud_when_a_clip_vanishes_while_it_waits` |
+| a raw clip re-picked during the encode is never published | `test_a_raw_clip_swapped_during_the_encode_is_not_published` |
+| `y=None` is not cached; stale matched wav not reused; no outside service in a prewarm; flag-OFF direct CLI | `test_unmeasured_luma_is_not_cached_by_a_prewarm`, `test_stale_matched_wav_is_not_handed_back_by_a_silent_converter`, `test_prewarm_never_calls_an_outside_audio_service`, `test_direct_prewarm_cli_with_the_flag_off_touches_nothing` |
+| exact hook argv through the real CLI fills the cache a plain `assemble <project>` reads | `test_hook_argv_through_the_real_cli_fills_the_cache_the_plain_final_reads` |
 | no Muse sends / no Gemini: CPU-only CLI path, R0 guards pass | `tests/test_rule_scope_guards.py`, `tests/test_provider_boundary_*` |
 | disk bounded: clips live only under the film's `_build_<name>/normalized_clips`, pruned by the final pass as before | existing prune, unchanged |
 
@@ -125,3 +139,12 @@ worktree (it fails with `No module named muse_studio` without it; unrelated to t
 - The lock covers the final pass end to end (Phase A to mux) when the flag is ON, so two finals on one build dir
   serialise. Intended (one writer per cache entry).
 - loudness/mux (76 s) is now the largest tail item.
+- The hook cannot know the final's flags: it prewarms the default output (`MASTER_OUTPUT/final_master_1080p.mp4`, build
+  dir `_build_final_master_1080p`, default bgm/room-tone/mood/grain/timbre/J-L). A final run with a custom `--output`,
+  `--bgm`, `--room-tone`, `--color-mood` or a `--no-*` flag uses another build dir or other keys: 0 hits, harmless.
+- Known, accepted: if the 600 s `muse_cmd` timeout kills a prewarm's python on Windows while its Phase A ffmpeg lives
+  on, that ffmpeg could still write `audio/dlg_<sid>.wav` after the lock is free. Phase A takes ~10 s on s3, so this
+  needs a hung ffmpeg; Phase B is protected (pid tmp names). A scene-review verdict that flips while the final waits for
+  the lock is the same class as one flipping during the long final pass (gates run before `assemble_project`).
+- Astra (Codex) round 1: 12 findings (7 High, 4 Medium, 1 Low), all fixed except #4 (documented above). Round 2: see
+  the Results section.

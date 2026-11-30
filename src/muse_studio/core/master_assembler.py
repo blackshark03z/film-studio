@@ -414,6 +414,8 @@ class MasterAssembler:
                 norm_cmd.append("<OUT>")
             else:
                 norm_cmd.append(a)
+        raw_sha = cls._file_sha256(Path(job["raw_clip"]))
+        job["_raw_sha"] = raw_sha   # atomic encodes re-check it after ffmpeg (a re-pick can swap the file under us)
         payload = {
             "v": cls.FAST_NORM_CACHE_VERSION,
             "ffmpeg": ffmpeg_version,
@@ -426,7 +428,7 @@ class MasterAssembler:
             "vc_shot": job["vc_shot"],
             "scene_grade": bool(scene_grade_on),
             "clip_dur": job["clip_dur"],
-            "raw_clip": "sha256:" + cls._file_sha256(Path(job["raw_clip"])),
+            "raw_clip": "sha256:" + raw_sha,
             "trim_in": job["trim_in"],
             "add_fade_in": bool(job["add_fade_in"]),
         }
@@ -636,6 +638,8 @@ class MasterAssembler:
 
         def match(item: Tuple[int, str, Optional[str], Path]) -> None:
             j_idx, voice_cid, sts_cmd, matched_wav = item
+            if sts_cmd:   # a converter that exits 0 without writing must not hand back an earlier run's wav
+                matched_wav.unlink(missing_ok=True)
             VoiceTimbreMatcher.apply_voice_timbre_match(
                 norm_jobs[j_idx]["dlg_wav"],
                 voice_profiles_by_char[voice_cid],
@@ -762,6 +766,11 @@ class MasterAssembler:
             cmd, tmp = cls._atomic_encode_cmd(job["cmd_norm"], job["norm_out"])
             try:
                 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                want = job.get("_raw_sha")
+                if want and cls._file_sha256(Path(job["raw_clip"])) != want:
+                    # the raw clip was re-picked while ffmpeg ran: the key names the old bytes, so the output must not
+                    # be published under it (fail loud; the next pass keys the new clip)
+                    raise RuntimeError(f"raw clip changed during the normalise encode: {job['raw_clip']}")
                 os.replace(tmp, job["norm_out"])
             finally:
                 tmp.unlink(missing_ok=True)
@@ -813,9 +822,13 @@ class MasterAssembler:
                 rec["black"] = bool(black) if black is not None else bool(cls._unwanted_black_start(
                     norm_out, job["raw_clip"], job["trim_in"], fade_in_requested=job["add_fade_in"]
                 ))
-                cls._fast_cache_store(
-                    sidecar, key, norm_out, rec if black is not None else {k: v for k, v in rec.items() if k != "black"}
-                )
+                # prewarm mode: a clip whose luma could not be measured is not cached, or the final pass would hit with
+                # y=None and drop the shot from the EXPOSURE_LOW mean (a cold run would have measured it)
+                if not (atomic and rec.get("y") is None):
+                    cls._fast_cache_store(
+                        sidecar, key, norm_out,
+                        rec if black is not None else {k: v for k, v in rec.items() if k != "black"},
+                    )
             return {**rec, "how": how, "wall_s": round(time.perf_counter() - t0, 2)}
 
         if workers > 1 and len(norm_jobs) > 1:
@@ -1666,7 +1679,14 @@ class MasterAssembler:
                 if not _got and prewarm_open_shots is not None:
                     return {"success": True, "prewarm": {"skipped": "build_dir_locked"}}
                 if not _got:
-                    _log.warning("assemble_prewarm_v1: lock wait timed out; going on (tmp+rename keeps clips whole)")
+                    # Never go on without the lock: a prewarm still running could re-pick a clip under our sidecar.
+                    raise RuntimeError(
+                        f"assemble_prewarm_v1: build dir {work_dir} is still locked after {cls.PREWARM_LOCK_WAIT_S:.0f}s; "
+                        "refusing to assemble without exclusive access (retry the assemble)")
+                # The caller's gates (missing shots, scene review) ran before the wait: the cut must not have changed since.
+                _gone = sorted(s for s, p in clip_paths_by_shot.items() if not Path(p).exists())
+                if _gone:
+                    raise RuntimeError(f"assemble_prewarm_v1: clips vanished while waiting for the build lock: {_gone[:8]}")
                 return cls.assemble_project(**_call_kw, _lock_held=True)
         norm_dir = work_dir / "normalized_clips"
         tags_dir = work_dir / "tags"
@@ -1866,6 +1886,8 @@ class MasterAssembler:
             # Kiểm tra HYBRID_VO nếu có voiceover_text
             vo_file: Optional[Path] = None
             if s.get("audio_mode") == "HYBRID_VO" and s.get("voiceover_text"):
+                if prewarm_open_shots is not None:   # edge-tts is an outside service: a prewarm never calls it
+                    return {"success": True, "prewarm": {"skipped": "external_audio_provider"}}
                 cand_vo = audio_dir / f"vo_{sid}.mp3"
                 if cls._generate_edge_tts(s["voiceover_text"], cand_vo):
                     vo_dur = cls._probe_duration(cand_vo)
@@ -2032,6 +2054,10 @@ class MasterAssembler:
 
                 # line_split_v1: a listener shot draws one character and carries another's voice (its own id, "" if unknown)
                 voice_cid = s["voice_character_id"] if "voice_character_id" in s else primary_cid
+                if (prewarm_open_shots is not None and enable_voice_timbre_lock and voice_cid
+                        and (char_map.get(voice_cid) or {}).get("voice_converter_cmd")):
+                    # a configured voice converter may call a provider: a prewarm never runs it
+                    return {"success": True, "prewarm": {"skipped": "external_audio_provider"}}
                 if enable_voice_timbre_lock and voice_cid and fast_on:
                     a_timbre.append((
                         len(norm_jobs), voice_cid, (char_map.get(voice_cid) or {}).get("voice_converter_cmd"),

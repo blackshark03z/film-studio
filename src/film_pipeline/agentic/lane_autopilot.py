@@ -1102,11 +1102,16 @@ class Ctx:
         t = getattr(self, "_prewarm_thread", None)
         if t is not None and t.is_alive():
             return
-        passed = sorted(i for i, it in self.video.items() if it["status"] == "PASS")
-        if passed == getattr(self, "_prewarm_sig", None):
+        if self.st.get("stop"):   # a stopped lane (STOP_DISK, STOP_QUOTA, ...) starts no new CPU or disk work
             return
-        self._prewarm_sig = passed
+        passed = sorted(i for i, it in self.video.items() if it["status"] == "PASS")
+        if not passed:
+            return
         open_ids = sorted(i for i, it in self.video.items() if it["status"] == "PENDING")
+        sig = (passed, open_ids)   # a scene whose last open shot just resolved changes `open` only
+        if sig == getattr(self, "_prewarm_sig", None):
+            return
+        self._prewarm_sig = sig
         argv = [self.py, "-m", "muse_studio.cli", "assemble-prewarm", str(self.muse), "--open-shots", ",".join(open_ids)]
 
         def _run() -> None:
@@ -1116,8 +1121,12 @@ class Ctx:
             except Exception:   # noqa: BLE001 - an optimisation must never stop the film
                 pass
 
-        self._prewarm_thread = threading.Thread(target=_run, name="assemble-prewarm", daemon=True)
-        self._prewarm_thread.start()
+        try:
+            self._prewarm_thread = threading.Thread(target=_run, name="assemble-prewarm", daemon=True)
+            self._prewarm_thread.start()
+        except Exception:   # noqa: BLE001 - e.g. "can't start new thread": an optimisation must never stop the film
+            self._prewarm_thread = None
+            self._prewarm_sig = None
 
     def _was_approved(self, ident: str) -> bool:
         it = self.stills[ident]

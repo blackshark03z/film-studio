@@ -2840,6 +2840,17 @@ def _assemble(args) -> int:
     # but a gate that would HOLD the master is skipped (its effect is simply not applied: a later key mismatch is only a
     # cache miss), nothing is printed or written for a hold, and the call ends after normalising the settled scenes.
     prewarm = getattr(args, "prewarm_open_shots", None) is not None
+    if prewarm:
+        wr = bible.get("world_rules") if isinstance(bible, dict) else None
+        wr = wr if isinstance(wr, dict) else {}
+        if not (wr.get("assemble_prewarm_v1") is True and wr.get("assemble_fast_v1") is True):
+            # flag OFF (or fast path OFF): nothing is read, parsed or created
+            print(json.dumps({"success": True, "prewarm": {"skipped": "flag_off"}}, ensure_ascii=False))
+            return 0
+        if not audit_path.exists():
+            # no audit = no passed clip yet; a prewarm never falls back to raw BATCHES clips
+            print(json.dumps({"success": True, "prewarm": {"skipped": "no_audit"}}, ensure_ascii=False))
+            return 0
 
     clip_map: Dict[str, Path] = {}
     qc_reports: Dict[str, Dict[str, Any]] = {}
