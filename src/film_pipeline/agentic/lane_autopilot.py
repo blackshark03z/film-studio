@@ -30,6 +30,7 @@ from film_pipeline.agentic import lane_runner as LR
 from film_pipeline.agentic.causal_repair import CausalRepairRouter
 from film_pipeline.agentic.lane_jobs import MAX_SLOTS as SLOTS_MAX
 from film_pipeline.agentic import spec_takes as SP
+from film_pipeline.agentic import takes_policy as TP
 from film_pipeline.agentic import wave_scheduler as WS
 from studio_face import take_drift
 
@@ -675,6 +676,9 @@ class Ctx:
         self.spec_on = bool(self.ws_on and self.pull_mode and SP.enabled(bible))
         if self.spec_on:
             self.spec_rates, self.spec_ceiling = SP.pass_rates(bible), SP.max_rate(bible)
+        # WP SO5 (world_rules.takes_policy_v1; OFF = nothing changes): takes per attempt from the rating, dialogue and
+        # redo (takes_policy.py); SO5b (wave_mix_v1, only with the policy): one wave carries takes of different shots
+        self.takes_on, self.mix_on = TP.enabled(bible), TP.mix_enabled(bible)
 
     # -- bookkeeping --
     @property
@@ -1939,6 +1943,49 @@ class Ctx:
         v = self.st["variants_sent_today"]
         return ledger_n + (v["n"] if v["day"] == today else 0)
 
+    # -- WP SO5 takes policy (takes_policy.py; only with world_rules.takes_policy_v1) --
+    def _takes_for(self, videos: Sequence[str], room: int) -> Dict[str, int]:
+        """Takes per picked shot this build: wanted by rating / dialogue / redo, extras cut to ``room`` (the smaller
+        of the variant_daily_cap room and the sends left after one take each). A dropped extra take is logged."""
+        want = []
+        for sid in videos:
+            level = self.rating(sid)[0]
+            dialogue = bool(str((self._beat_file(MANIFEST_FILE).get(sid) or {}).get("dialogue") or "").strip())
+            want.append((sid, max(1, TP.wanted(level, dialogue, bool(self.video[sid]["rejected"]))), level, dialogue))
+        takes, dropped = TP.allocate(want, room)
+        for row in dropped:
+            self._jsonl("takes_dropped.jsonl", {"at": self.iso(), "run": self.run_id, "round": self.st["round"],
+                                                "room": max(0, room), **row})
+        return takes
+
+    def _so5_slots(self, videos: Sequence[str], takes: Mapping[str, int], p_chunks: Sequence[List[str]],
+                   multi: Sequence[Sequence[Tuple[str, ...]]], mix_n: int, vsize: int, led_ver: Mapping[str, int]
+                   ) -> List[Tuple[List[str], int, bool, int, Optional[Dict[str, int]], List[str]]]:
+        """Video wave slots under the takes policy: (ids, physical take index, parallel, shot version, {id: logical
+        take} for a mixed wave else None, spare-eligible ids). Every take of a shot carries the same shot version."""
+        def ver_of(ids: Sequence[str]) -> int:
+            return 1 + max(max(led_ver.get(s, 0), self.video[s]["shot_version"]) for s in ids)
+
+        out: List[Tuple[List[str], int, bool, int, Optional[Dict[str, int]], List[str]]] = []
+        if mix_n:   # SO5b: one shot version for every mixed wave; physical take index = wave position 1..W
+            ver = ver_of(videos)
+            for j, tmap in enumerate(TP.pack_mixed(list(videos), takes, mix_n, vsize)):
+                if not tmap:
+                    continue
+                ids = list(tmap)
+                # a SPEC_TAKES spare is take 2: only beside a single-take shot sent at physical take 1
+                ok = [x for x in ids if takes[x] == 1 and self._spare_eligible(x)] if self.spec_on and j == 0 else []
+                out.append((ids, j + 1, any(takes[x] > 1 for x in ids), ver, dict(tmap), ok))
+            return out
+        for chunk in p_chunks:
+            ok = [x for x in chunk if self._spare_eligible(x)] if self.spec_on else []
+            out.append((list(chunk), 1, False, ver_of(chunk), None, ok))
+        for layers in multi:
+            ver = ver_of(layers[0])
+            for t, ids in enumerate(layers, start=1):
+                out.append((list(ids), t, True, ver, None, []))
+        return out
+
     def build(self, stills: List[str], videos: List[str], *, trim: bool = False,
               free: Optional[int] = None) -> Tuple[List[Dict[str, Any]], str]:
         """Wave dicts for the picked ids (state committed: attempts, pending, sends, wmeta) and the runner stop text, or
@@ -1987,8 +2034,13 @@ class Ctx:
             if not (stills or videos):
                 self.save()
                 return [], ""
+        if self.takes_on and videos:   # WP SO5: RED is never sent (the pick's rating gate already holds it back)
+            videos = [x for x in videos if TP.wanted(self.rating(x)[0], False, False) or self._rating_gate(x)]
+            if not (stills or videos):
+                self.save()
+                return [], ""
         variants: List[str] = []
-        if cfg["variants"]:
+        if cfg["variants"] and not self.takes_on:
             room = cfg["variant_daily_cap"] - self._variants_today(attempts)
             variants = [s for s in videos if self._variant_ok(s)][:max(0, room)]
             if room < len(variants):
@@ -1997,7 +2049,7 @@ class Ctx:
         left = cfg["max_sends"] - st["sends"]
         vsize = min(cfg["wave_size"], SLOTS_MAX["video"])
         ssize = min(cfg["wave_size"], SLOTS_MAX["stills"])   # AP1: a stills batch holds at most 4 slots
-        if free is not None and cfg["retry_variants"] and not cfg["variants"] and videos:
+        if free is not None and cfg["retry_variants"] and not cfg["variants"] and videos and not self.takes_on:
             # item 5c: a retry of a rejected take goes as two parallel takes while the waves still fit the free accounts
             room = min(cfg["variant_daily_cap"] - self._variants_today(attempts), left - n)
             cand = [x for x in videos if self.video[x]["rejected"]][:max(0, room)]
@@ -2018,6 +2070,11 @@ class Ctx:
             keep = (stills + videos)[:left]
             stills, videos = [i for i in stills if i in keep], [i for i in videos if i in keep]
             n = len(keep)
+        takes: Dict[str, int] = {}   # WP SO5: shot -> takes this build (empty = flag OFF)
+        if self.takes_on and videos:
+            takes = self._takes_for(videos, min(cfg["variant_daily_cap"] - self._variants_today(attempts), left - n))
+            variants = [x for x in videos if takes[x] > 1]
+        extra = sum(takes.values()) - len(takes) if takes else len(variants)   # sends beyond one per id
         rnd = st["round"]
         rdir = self.D / f"round_{rnd}"
         rdir.mkdir(parents=True, exist_ok=True)
@@ -2035,6 +2092,11 @@ class Ctx:
             return f"ap{rnd}_{kind}_{k}", k
 
         plain = [x for x in videos if x not in variants]
+        multi = TP.chunk_multi(variants, takes, vsize) if takes else []   # WP SO5: waves by take per multi chunk
+        multi_n = sum(len(c) for c in multi) if takes else 2 * math.ceil(len(variants) / vsize)
+        mix_n = TP.mixed_wave_count(takes, vsize) if takes and self.mix_on else 0   # SO5b: all video ids mixed
+        if mix_n:
+            plain, multi, multi_n = [], [], 0
         if self.ws_on:   # the ids left after the hold above, in the fewest balanced batches
             s_chunks = _chunks(stills, WS.full_sizes(len(stills), ssize, True))
             p_chunks = _chunks(plain, WS.full_sizes(len(plain), vsize, True))
@@ -2043,9 +2105,13 @@ class Ctx:
             p_chunks = [plain[o:o + vsize] for o in range(0, len(plain), vsize)]
         else:   # item 5a: every group gets its minimum waves; spare accounts split plain video first, then stills
             s_min, p_min = math.ceil(len(stills) / ssize), math.ceil(len(plain) / vsize)
-            spare = max(0, free - s_min - p_min - 2 * math.ceil(len(variants) / vsize))
+            spare = max(0, free - s_min - p_min - multi_n - mix_n)
             p_k = min(len(plain), p_min + spare)
             spare -= p_k - p_min
+            if mix_n:   # SO5b: the spare accounts split the mixed video waves first (as they split plain video)
+                grown = min(sum(takes.values()), mix_n + spare)
+                spare -= grown - mix_n
+                mix_n = grown
             s_k = min(len(stills), s_min + spare)
             s_chunks = _chunks(stills, pack_sizes(len(stills), s_k, ssize))
             p_chunks = _chunks(plain, pack_sizes(len(plain), p_k, vsize))
@@ -2066,27 +2132,35 @@ class Ctx:
             if isinstance(a["_version"], int):
                 led_ver[a["_shot"]] = max(led_ver.get(a["_shot"], 0), a["_version"])
         spare_ok: Dict[str, List[str]] = {}   # SPEC_TAKES_V1: take-1 wave -> its shots that may get a spare later
-        for chunk, var in groups:
+        # (ids, physical take index, parallel, shot version, {id: logical take} or None, spare-eligible ids)
+        slots: List[Tuple[List[str], int, bool, int, Optional[Dict[str, int]], List[str]]] = []
+        if takes:
+            slots = self._so5_slots(videos, takes, p_chunks, multi, mix_n, vsize, led_ver)
+        for chunk, var in (groups if not takes else ()):
             ver = 1 + max(max(led_ver.get(s, 0), self.video[s]["shot_version"]) for s in chunk)
             ok = [x for x in chunk if self._spare_eligible(x)] if self.spec_on and not var else []
             for take in ((1, 2) if var else (1,)):
-                wid, _ = new_id("video")
-                sargs = list(cfg["video_spec_args"]) + ["--shot-version", str(ver), "--take-index", str(take)]
-                if var or ok:   # D25: a later spare is accepted only beside a take 1 that opted in to parallel takes
-                    sargs.append("--parallel-take")
-                if ok:
-                    spare_ok[wid] = ok
-                corr = {x: " ".join(dict.fromkeys(self.video[x]["take_corrections"].values()))
-                        for x in chunk if self.video[x].get("take_corrections")}
-                if corr:   # take_drift_gate_v1: a re-sent drifted take carries its correction (no file otherwise)
-                    cf = rdir / f"take_corrections_{wid}.json"
-                    _write_json(cf, corr)
-                    sargs += ["--corrections", str(cf)]
-                if self.handoff_on:   # WP SO1: the spec refuses a shot whose design moved after this check
-                    sargs += self._handoff_pin(rdir, wid, chunk, self._handoff_verified)
-                waves.append({"wave_id": wid, "kind": "video", "ids": list(chunk), "spec_args": sargs})
-                metas[wid] = {"kind": "video", "ids": list(chunk), "round": rnd, "take": take, "variant": var,
-                              "shot_version": ver}
+                slots.append((list(chunk), take, var, ver, None, ok))
+        for chunk, take, var, ver, tmap, ok in slots:
+            wid, _ = new_id("video")
+            sargs = list(cfg["video_spec_args"]) + ["--shot-version", str(ver), "--take-index", str(take)]
+            if var or ok:   # D25: a later spare is accepted only beside a take 1 that opted in to parallel takes
+                sargs.append("--parallel-take")
+            if ok:
+                spare_ok[wid] = ok
+            corr = {x: " ".join(dict.fromkeys(self.video[x]["take_corrections"].values()))
+                    for x in chunk if self.video[x].get("take_corrections")}
+            if corr:   # take_drift_gate_v1: a re-sent drifted take carries its correction (no file otherwise)
+                cf = rdir / f"take_corrections_{wid}.json"
+                _write_json(cf, corr)
+                sargs += ["--corrections", str(cf)]
+            if self.handoff_on:   # WP SO1: the spec refuses a shot whose design moved after this check
+                sargs += self._handoff_pin(rdir, wid, chunk, self._handoff_verified)
+            waves.append({"wave_id": wid, "kind": "video", "ids": list(chunk), "spec_args": sargs})
+            metas[wid] = {"kind": "video", "ids": list(chunk), "round": rnd, "take": take, "variant": var,
+                          "shot_version": ver}
+            if tmap is not None:   # SO5b: per-id logical take (the wave's --take-index is only the physical one)
+                metas[wid]["takes"] = dict(tmap)
         try:   # validate before anything is committed
             LR.load_plan({**self.base, "waves": waves, "logs_dir": str(rdir)})
         except LR.PlanError as exc:
@@ -2102,7 +2176,7 @@ class Ctx:
                 it = self.stills[i] if meta["kind"] == "stills" else self.video[i]
                 it["pending"].append(wid)
                 it["waves"].append(wid)
-                if meta["take"] == 1:
+                if _item_take(meta, i) == 1:
                     it["attempts"] += 1
                     # H1 (Codex AP1 fixes-6): the design this attempt sends, recorded where the attempt is counted;
                     # requeue/approve give attempts back only when the design differs from it. A refund restores it.
@@ -2113,18 +2187,18 @@ class Ctx:
                     it.pop("spec_refused", None)
                     if i in spare_ok.get(wid, ()):
                         it["spare_ok"] = wid
-                    if meta["take"] == 1:
+                    if _item_take(meta, i) == 1:
                         st["metrics"]["queued_at"][i] = now
                         need = [st["metrics"]["still_pass_at"].get(x) for x in self.cfg["needs"].get(i, [])]
                         if need and all(x is not None for x in need):
                             st["metrics"]["still_to_video_s"].append(round(now - max(need), 1))
-        if variants:
-            cost += len(variants)
+        if extra:
+            cost += extra
             today = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
             v = st["variants_sent_today"]
-            v["n"] = (v["n"] if v["day"] == today else 0) + len(variants)
+            v["n"] = (v["n"] if v["day"] == today else 0) + extra
             v["day"] = today
-            st["metrics"]["variant_slots"] += len(variants)
+            st["metrics"]["variant_slots"] += extra
         st["sends"] += cost
         st["final_audit"] = None
         if st["current"]:
@@ -2151,6 +2225,8 @@ class Ctx:
     def _spare_eligible(self, sid: str) -> bool:
         """Before its take 1 is committed: a first attempt whose spare (attempt 2) still fits max_attempts, of a shot
         type whose measured first-take pass rate is below the ceiling."""
+        if self.takes_on and self.rating(sid)[0] == "AMBER":
+            return False   # WP SO5: AMBER is one take per attempt; a parallel spare would be its twin again
         return (self.video[sid]["attempts"] == 0 and self.max_attempts >= 2
                 and self._spare_rate(sid) < self.spec_ceiling)
 
@@ -2767,7 +2843,7 @@ class Ctx:
         picked = [i for i in dict.fromkeys(ids)]
         report = _read_json(self.muse / "qc_audit_report.json", {}) or {}
         passed = report.get("passed_clips") if isinstance(report.get("passed_clips"), Mapping) else {}
-        v2 = [i for w in plan_ids if (st["wmeta"].get(w) or {}).get("take") == 2 for i in st["wmeta"][w]["ids"]]
+        v2 = [i for w in plan_ids if w in st["wmeta"] for i in st["wmeta"][w]["ids"] if _item_take(st["wmeta"][w], i) >= 2]
         m = st["metrics"]
         return {"round": cur["round"], "kind": "+".join(sorted(set(kinds))) or "-", "n": len(ids), "sent": sent,
                 "waves": {w: {"state": (rows.get(w) or {}).get("state"), "job_dir": (rows.get(w) or {}).get("job_dir"),
@@ -2778,9 +2854,36 @@ class Ctx:
                            for i in picked if i in self.video and items[i].get("route")],
                 "flagged": [i for i in picked if items[i]["status"] in ("FLAGGED", "CAPPED")],
                 "promoted": [i for i in picked if i in self.stills and items[i]["status"] == "PASS"],
-                "variant_slots": len(v2), "variant_pass": [i for i in v2 if "_t2" in str(passed.get(i, ""))],
+                "variant_slots": len(v2), "variant_pass": self._twin_wins(plan_ids, v2),
                 "still_to_video_s": {"p50": _pctl(m["still_to_video_s"], 0.5), "p90": _pctl(m["still_to_video_s"], 0.9)},
                 "runner_stop": sr, "runner_exit": rc, "stop": st["stop"]}
+
+    def _twin_wins(self, plan_ids: Sequence[str], v2: Sequence[str]) -> List[str]:
+        """Shots of this round that passed on a take >= 2 (WP SO5 fix: the QC report's ``passed_clips`` names the
+        canonical ``verified_clips/<shot>.mp4``, never the take). The canonical clip is compared, by sha256, with the
+        verified clip each of the shot's waves left in its job dir; a match in a wave where the shot's logical take is
+        >= 2 is a twin win. Read only; no clip, job dir or match = not counted."""
+        st = self.st
+        by_wave: Dict[str, List[str]] = {}
+        for jd, row in (st.get("jobs") or {}).items():
+            if isinstance(row, Mapping) and row.get("wave") in plan_ids:
+                by_wave.setdefault(str(row["wave"]), []).append(str(jd))
+        out: List[str] = []
+        for sid in dict.fromkeys(v2):
+            canon = self.muse / "verified_clips" / f"{sid}.mp4"
+            if self.video.get(sid, {}).get("status") != "PASS" or not canon.is_file():
+                continue
+            want = _sha256(canon)
+            for wid in plan_ids:
+                meta = st["wmeta"].get(wid) or {}
+                if meta.get("kind") != "video" or sid not in meta.get("ids", ()) or _item_take(meta, sid) < 2:
+                    continue
+                clips = [c for jd in by_wave.get(wid, ()) for c in (self.muse / "jobs" / jd).glob(
+                    f"BATCHES_V2/*/verified_clips/{sid}.mp4")]
+                if want and any(_sha256(c) == want for c in clips):
+                    out.append(sid)
+                    break
+        return out
 
     def _map_stop(self, sr: str, accounts: Mapping[str, Any], live: bool) -> None:
         st, cfg = self.st, self.cfg
@@ -3419,6 +3522,15 @@ HANDOFF_OK = frozenset({"BOUND", "NO_OPENING", "HELD"})
 HANDOFF_TRANSIENT = frozenset({"OPENINGS_UNREADABLE", "DESCRIBE_FAILED", "LOCK_BUSY", "SHA_MISMATCH", "RC"})
 HANDOFF_PIN_STALE_MAX = 2   # pin refusals of one shot before it is FLAGGED (each one is re-handed-off first)
 CHAIN_REFRESH_PARK_ROUNDS = 2   # failed rounds before a parked chained shot is FLAGGED
+
+
+def _item_take(meta: Mapping[str, Any], ident: str) -> int:
+    """The logical take of ``ident`` in a wave: the per-id map of a mixed wave (WP SO5b), else the wave's own take.
+    Read from the stored wave shape, never from the current flag, so either shape resumes under either flag."""
+    tmap = meta.get("takes")
+    if isinstance(tmap, Mapping) and ident in tmap:
+        return int(tmap[ident])
+    return int(meta.get("take") or 1)
 
 
 def _refund(it: Dict[str, Any]) -> None:
