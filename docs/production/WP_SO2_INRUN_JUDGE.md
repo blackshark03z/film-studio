@@ -123,6 +123,22 @@ side view, identity unclear" → the strict rule (§3 D-3) turns them into REJEC
 | 11 | Med | judge `--out` could write into the project | fixed: `--out` must be `.json`, outside the project or under a `judge/` folder, and may only replace an earlier judge proposal (`JUDGE_BAD_OUT`) |
 | 12 | Low | flag-OFF `promote-take --judge-proposal` took the session lock first | fixed: flag check before `SessionLock` |
 
+## 4c. Astra high review, round 2 (`D:	mp_so2stra_r2_out.md`, exit 0) - NOT fixed (usage limit; 2-round cap reached)
+
+Closed per r2: r1 #1, #2, #3 (window), #8, #12. Open, all must be fixed before the flag is ever ON:
+- R2-1 High `_judge_pass` / `bound_ok` check only the checks present: a still proposal with `checks={"identity":"ok"}`
+  releases; `bound_ok` accepts a proposal with `evidence` removed. Fix: require every `CHECKS[kind]` key = ok + evidence.
+- R2-2 High `judge()` hashes the sheet after the runner answers: a sheet rewritten during the call binds the new SHA.
+  Fix: hash before the call, re-hash after, NO_VERDICT on change.
+- R2-3 High a `judge_candidate` stored by the old code (FAIL row) is used on resume. Fix: re-check `kf.verdict` in `_judge_stills`.
+- R2-4 High `ALREADY_APPLIED` trusts the report SHA; bytes replaced after promote are signed. Fix: re-hash source + canonical.
+- R2-5 High a torn approvals line makes `_approval_rows()` return [] and the next append lands after the prefix.
+  Fix: per-line parse (skip bad lines) + newline-prefixed append, or read back the row after append.
+- R2-6 Med `JUDGE_STALE_SHA` fires after the child already copied B into the design target. Fix: pass the expected SHA to promote.
+- R2-7 Med flag OFF with a stored judge pin: `_pin_accepts_reject` changes qc-audit (PASS -> REJECT on a new hard cut).
+  Decide: gate on the flag, or keep (safer) and document.
+- R2-8 Med `--still judge/S1.jpg --out judge/S1.json` overwrites the source still with the sheet. Fix: refuse sheet == any input.
+
 ## 5. Handoff
 
 **Files**
