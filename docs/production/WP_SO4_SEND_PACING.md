@@ -158,7 +158,12 @@ Command: `PYTHONPATH=src python -m pytest -q -p no:cacheprovider tests/test_so4_
   the look-ahead over-counts the cooldown (harmless, conservative).
 * **R3:** absorb `cooldown_s` into the capability profile; `send_pacing.parse_profile` / `resolve_cooldown_s` are the one
   place. The profile env is per process tree; R3's file-backed profile removes that.
-* **Upload poll selectors unverified** (see §2.3) - P-COOL step 0.
+* **Upload poll selectors unverified** (see §2.3) - P-COOL step 0. **Ran 2026-11-30 (slice 2, `SLICE2_20261130.md`
+  §4): probe NOT trustworthy.** 14 receipts: `poll_done_s` 10.06-10.11 (8), 3.03-3.17 = the floor (3), null (3), flat
+  against cap 8.5-35.4 s. Any non-GET request after the attach satisfies the probe, so an unrelated POST can. Keep
+  `shadow`; next: record the matched request's URL path/method/body size in `upload_wait` and count only a request
+  whose body is >= the zip size. P-COOL step 1 at 30 s on acc_524d3622: mean wait 14.7 s vs 31.4 s at 60 s, no
+  challenge. Parallel reprobe: 22 s wall vs 121 s serial.
 * `Broker.snapshot()` still reports only the global `cooldown_s`.
 * Pre-existing (not changed): the worker's own `LaneRunner._reprobe` (flag-OFF path) treats `accounts-verify` exit 1 with
   a stale `usage_info` as ok and does not quarantine on exit 4; only `reprobe_many` is strict. Same for the autopilot.

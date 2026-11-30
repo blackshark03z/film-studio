@@ -3,6 +3,96 @@
 Old handoff entries, newest first, text unchanged. 2026-11-29: entries 2026-11-17..29 moved here when STATUS.md
 became a one-page current state. 2026-11-19: entries before 2026-11-17 moved here.
 
+# 2026-11-30 (coordinator) - STATUS.md before the slice 2 overwrite (stage-opt WPs merged, slice 1 38.4)
+Updated: 2026-11-30, P+S+D merged; slice measured 38.4 wall min/film min (redo 1.94); audit + stage-opt DONE; R0+R2, SO4, R1, SO1, SO3, SO6, SO4c, SO5, SO2 merged (all flags OFF; stage-opt WPs all in).
+
+## Goal and finish line
+- Ship = `docs/production/SHIP_STOP_LINE.md`: one fresh farmer sample run end to end that is stable, passes the
+  creative review with Owner approval of the master, and takes <= 10 wall min per film min.
+- Status: NOT met. Process retro: `docs/production/RETRO_20261129.md`.
+
+## Main blocker
+- <= 10 wall min/film min is out of reach with the merged P+S+D. Floor at redo factor 1.0 (16.35 actual gens/fm,
+  D1 measured): preprod 4.1 (b5, estimate) + stills 5.0 (s3; D1 lever missed) + video 3.3 x 4/N + QC 2.4 + assemble
+  1.45 + idle/lane 1.0 = ~17.3 at 4 accounts, ~15.9 at 7, ~15.0 at 13. At the s3 redo factor 2.35: ~25.7 (4 acc).
+- Preprod does not converge in 1 round (WP P round 4b, b5 BLOCKED, S1 19, wall 4.35 raw / ~4.1 est): the whole
+  102-op director patch is rejected when one beat fails (B002), so code-class S1s stay open; `rate_shot` misses
+  "hand rests on it" (pronoun) so B002 enters the round AMBER; RED vs must_show repeats in b4 and b5.
+- Slice 2026-11-30 (`docs/production/SLICE_20261130.md`, 5d4515c0+aa0fbbbf, production-only, 16 shots, 65.0 s): redo
+  1.94 (lower bound: 4 QC REJECT self-approved), 28.6 actual gens/fm vs 14.8 planned, 38.4 wall min/fm on 2 accounts
+  (video 11.7, in-session steps 9.0, stills 6.2, lane 4.0, QC 2.2, assemble 1.7, row review 1.6). Biggest avoidable
+  gap: hard barrier stills -> manual describe_openings -> video. Main reject class: IDENTITY_DRIFT false rejects.
+- Owner 2026-11-30 challenged the design itself: Muse T2V rendered a readable letter + camera move in one usable 10 s
+  take (our rules ban it); 4 renders for 14 s in s3 B001-B004. Audit `RULE_SCOPE_AUDIT.md` DONE (fdfcf8c1): 57 rules =
+  15 shared / 31 leak / 11 branch, 16 stale; WPs R0 guards, R1 readable insert, R2 S053 expected-text, R3 profile,
+  R4 shot-level plan, R5 preprod simplify, R6 renderer; its levers alone give ~15-20 wall min/fm. Stage-opt
+  `STAGE_OPTIMIZATION_20261130.md` DONE: order SO1+SO2 (in-run hand-offs + judge, 8.8-8.9 min/fm), SO4 send pacing
+  (4.1-5.0), SO3+SO5 identity verdict + takes policy (gens/fm 28.8 -> 18-22), SO6 prewarm (1.5), then audit R5, R4;
+  full stack on 3 accounts 9.1-9.8 LOW / 15.3-15.7 HIGH. Owner: stages first, accounts later. Probe
+  `MUSE_STAGING_PROMPT_PROBE.md` DONE: Owner staging = half the renders; long prompt beats short (static camera 4/4
+  vs 0/6); full-frame letter insert readable 10 s; letter held by a face -> invented text (use still).
+- Owner asks (sent 2026-11-30): re-login NEEDS_LOGIN accounts; choose a scope cut (relax the <= 10 / preprod target,
+  approve a new P-design WP: per-beat patch acceptance + pronoun rule + must_show-safe RED restage, or accept the
+  measured floor). Step 4 fresh slice cannot pass preprod today.
+
+## Waiting on the Owner
+1. farmer25_s3 master v2 review (`projects/farmer25_s3/MASTER_OUTPUT/final_master_1080p.mp4`, 253.2 s, 65/69 shots).
+   Technical PASS only, not Owner acceptance. Open items: S027 QC_OVERRIDE, identity gate S009/S015/S022/S044/S052.
+2. s4 story bible states a Deborah-Andre relation the source does not.
+
+## In flight
+- Probes done: `MUSE_MULTIACTION_PROBE.md`, `MUSE_CHAIN_DIALOGUE_PROBE.md` (rules feed WP D).
+- Owner 2026-11-29: scope = P+S+D (`SHIP_STABLE_PLAN_20261129.md` rev 2; projection 11.2-12.6, slice = checkpoint).
+- WP P MERGED to main (rounds 1-4b, branch tip 7b18b2ba): verify pass behind `preprod_verify_v1` default OFF;
+  default-on fixes: project delete path/junction guard, still-row stale verdict, caps possessive names, S1 word.
+  Doc `docs/production/WP_P_PREPROD_CONVERGE.md` (verdict line 6, open defects ~line 333). P is at its cap.
+- WP S MERGED to main c576f837 (code 0cd75be3..1a714d1b): ACCOUNT_NOT_ACTIVE reroute, overdue job, chain refresh,
+  late ledger (N4), chain-frame face gate; 673 WP S tests pass on main. `STALE_LIVE_CLOSE_ENABLED = False` must stay
+  OFF (Codex stale r1+r2 still High); R1-R6 fixes after the 2-round cap reviewed by the coordinator only. R5 second
+  half (reopen LANE_RESULT_MISSING in reconcile) not done. 3 s2 leases still held (acc_39d43480, acc_7b96073f,
+  acc_aecf92e2).
+- WP D MERGED to main 3f536cf5 (branch tip 2ca8662b): shot_design_v1, shot_design_merge_v1, chain_first_frame_v1, all
+  default OFF; 404 focused tests pass. D1 MISSED: s3 recompile 16.35 planned gens/fm (target <= 12); every merge was
+  refused (prop changes hand/state). Actual <= 15 needs a redo factor < 0.92x. D2 done (first_frame == chain frame).
+  D3: production reviewer 13/15 before and after, no Owner-FAIL take passes, no reviewer change. Codex r2: 3 High
+  fixed post-cap (coordinator-reviewed only), #7a waived (branch-only manifests from 7d0164b9). Open: Medium
+  left/right with no absolute position; Low `_strip_chain` null key; merge sub-flag must stay OFF (6 open defects).
+- Speed lane MERGED to main c1df6c2b: seq_decode_v1 + qc_key_content_v1 flags (default OFF), assemble exposure probe
+  fix (assemble_fast_v1 cold 1035.7 -> 526.5 s), E1 sims. E1 = NO-GO for the ship path now: independent segments
+  reach 9.2-9.8 only on a 10 fm film with 4 accounts, K >= 5; pipelined is worse than whole-film. Test 2 waits for a
+  per-chapter director task (after ship).
+- Codex: gpt-6.2-sol high = worker (`D:/film-work/_codex/run_codex_task.sh`, own worktree, child commits); reviewer
+  stays astra high. Quota out -> tell the Owner.
+- Muse accounts (broker, WP S read): ACTIVE acc_39d43480, acc_524d3622, acc_731af8bd, acc_7b96073f, acc_7e5b5970,
+  acc_aecf92e2, acc_af885766 (3 of them held by s2 leases -> 4 usable); NEEDS_LOGIN (Owner) acc_1dd1bc12, acc_2d9dce62,
+  acc_55398715, acc_993cd6c0, acc_bcad6f3c, acc_c336dd85.
+- MERGED 2026-11-30: R0 guards + R2 expected-text (c6460e04; S053 WER 0.57 -> 0.0; old manifests identical;
+  doc `WP_R0_R2_GUARDS_EXPECTED_TEXT.md`); SO4 send pacing (9e56c6fd; flags AFP_PACING_COOLDOWN_V1 / _UPLOAD_POLL_V1
+  (off|shadow|1) / _REPROBE_V1, all OFF; astra r1 9 findings fixed; doc `WP_SO4_SEND_PACING.md`, P-COOL recipe there).
+- MERGED 2026-11-30 (main cabd2932, pushed): SO1 in-run hand-offs (`inrun_handoff_v1` OFF; astra r2 11 findings fixed,
+  coordinator-reviewed; doc `WP_SO1_INRUN_HANDOFF.md` s5); SO3 identity_v1.4 (`identity_v1` OFF; G-ID 0 false accepts,
+  S510/S602/S035 REJECT; INCONCLUSIVE 76/217 goes to the judge; doc `WP_SO3_IDENTITY_VERDICT.md`); SO6 assemble prewarm
+  (`assemble_prewarm_v1` OFF, needs assemble_fast_v1; s3 final pass 403.9 -> 201.4 s, master identical; doc
+  `WP_SO6_ASSEMBLE_PREWARM.md`). Focused tests after merge: 443+176, 538, 400 (+47 assemble with PYTHONPATH=src).
+- Known pre-existing: `test_gate_sync::test_deliver_syncs_film_json_gates_and_reuses_archive` hangs in
+  `film.py titles --render` on main too. C: has < 5 GB: lane runner refuses waves with LOW_DISK if TEMP/film is on C:.
+  test_assemble_fast golden needs PYTHONPATH=src (child interpreter).
+- MERGED 2026-11-30: R1 readable insert (160f8707, `world_rules.readable_insert_v1` OFF; master overlays a reviewed
+  still, `approve --text-seen` required; round-2 fixes coordinator-reviewed only; Codex draw never run for real;
+  Muse I2V on a Codex still waits for P-IMG; doc `WP_R1_READABLE_INSERT.md`). Director-task line allow-listed until R5.
+- MERGED 2026-11-30: SO4c (dcdf5bd5) autopilot parallel re-probe (AFP_PACING_REPROBE_V1) + per-account cooldown
+  look-ahead in the free check (AFP_PACING_COOLDOWN_V1); flags OFF byte-identical; 488 passed + 2 xfailed focused.
+  Open (SO4 doc §10): probe age reads probed_at only; broker probe/halt run without --db; free check reads autopilot env.
+- MERGED 2026-11-30: SO5 (9b0a65fa) takes_policy_v1 + wave_mix_v1 (RED 0 / dialogue >=2 / UNKNOWN 3 / AMBER,GREEN 1;
+  rating cache keyed on content sha); 2 Codex rounds, r2 fixes coordinator-reviewed; 703 passed + 2 xfailed. Open (WP doc):
+  Codex r1 #2/#7, streaming mean k unmeasured. SO2 (f96ebe3c) inrun_judge_v1 (recommend it stays OFF until a real
+  batch shadow); astra r1 11/12 + r2 R2-1..8 fixed, coordinator-reviewed; open D1, D2, D8 (SO3 _sha256 mtime flake).
+  All three on main: 860 passed + 2 xfailed (13 focused files).
+- Next: P-COOL + upload poll in shadow on the next real batch; then audit R5, R4. T2V lane WP waits. Temp to delete by hand (safety check blocked
+  rm): D:\_so6_bench\run2 (1.8 GB), D:\_so1_tmp, D:\_so1_tmp_main, D:\_coord_tmp (plain dirs, no junctions). Muse capacity: 3 FREE accounts with quota
+  (acc_524d3622, acc_731af8bd, acc_7e5b5970); acc_af885766 FREE at 0 %; s2 leases sit on 0 % accounts (2 ambiguous).
+- Disk 2026-11-30: `runtime prune` removed tags 20261128-41, 20261129-45/-46 (5.2 GB); D: 11 GB free.
+
 # 2026-11-29 (latest, coordinator local_422d2b37) - Speed WPs + retro; closing milestone, Owner review next
 - Goal: close open work, stop at a sensible point, Owner reviews the process (docs/production/RETRO_20261129.md).
 - Merged into main: S3 spec_takes_v1 (9df43f9d; replay s2 qc 300 s makespan 141.9 -> 126.8 min),
