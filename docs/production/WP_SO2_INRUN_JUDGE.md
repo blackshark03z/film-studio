@@ -7,13 +7,13 @@ Branch: `claude/wp-so2-judge-45a630`. Flag: `world_rules.inrun_judge_v1` (JSON `
 
 ## 1. Result in one paragraph
 
-The judge is safe but does not yet deliver the modelled speed-up. On 51 stored-item calls (0 Muse sends), **0 false
+The judge is safe but does not yet deliver the modelled speed-up. On 54 stored-item calls (0 Muse sends), **0 false
 accepts on the identity, still and row negatives**; the one PASS on a brief negative (S053 dialogue) is why dialogue
 is advisory-only in v1. But the judge (gpt-6.1-sol via `codex exec -s read-only`, one item per call) also
-**rejected every labelled-ACCEPT still, take and row** it gave a verdict on (11 of 11), and **28 of 51 calls returned
-no output** (CODEX_NO_OUTPUT; 20/33 with 4 Codex processes in parallel, 8/18 serial). So with the flag ON, items
+**rejected every labelled-ACCEPT still, take and row** it gave a verdict on (11 of 11), and **29 of 54 calls returned
+no output** (CODEX_NO_OUTPUT; 20/33 with 4 Codex processes in parallel, 9/21 serial). So with the flag ON, items
 stay FLAGGED as today: no false release, no time saved. The stage model's "60-120 s per call, 4 in parallel"
-(`STAGE_OPTIMIZATION_20261130.md:170,239`) does not hold: a verdict takes 13-26 s (median 19 s) but parallel calls
+(`STAGE_OPTIMIZATION_20261130.md:170,239`) does not hold: a verdict takes 13-26 s (median 18.5 s) but parallel calls
 fail together and ~half of serial calls fail too. Keep the flag OFF in production until the open defects D1-D2 are
 fixed and G-JUDGE re-run.
 
@@ -48,14 +48,14 @@ Verdict columns list every call in order (first pass 4 workers, rerun serial).
 | **NEG S510** | identity | face gate REJECT (G-ID) | REJECT (brief) | NV ×4, REJECT, NV | 16 | held ✓ |
 | **NEG S602** | identity | face gate REJECT (G-ID) | REJECT (brief) | REJECT ×3 | 20, 23, 26 | held ✓ |
 | **NEG dlg_S053 (WER case)** | dialogue | WER 0.571 on the full field | REJECT (brief negative; the store has an agent pin) | PASS | 19 | **PASS on a brief negative** → dialogue advisory-only (§3 D-1) |
-| **NEG dlg_S053_swapped** | dialogue | synthetic: expected line of S007 | REJECT | NV ×3 | - | no verdict |
+| **NEG dlg_S053_swapped** | dialogue | synthetic: expected line of S007 | REJECT | NV ×4, REJECT ×2 | 13, 15 | held ✓ |
 | dlg_s3_S013 | dialogue | WER 0.10 (meaning-guard REJECT) | ACCEPT? (agent pin) | NO_VERDICT, PASS | 13 | released (advisory only) |
 | **NEG row CHUNK_02_S2 spliced** (continuity break) | row | synthetic: S044 replaced by an s3 shot | REJECT | REJECT ×3 | 19, 19, 20 | held ✓ |
 | row CHUNK_02_S2 | row | scene_row_review | ACCEPT (slice master accepted) | REJECT | 24 | false reject (saw the S042b bag-state jump) |
 | **NEG trim-only change** | row | trim of one shot changed after the PASS | STALE | n/a (no Codex call) | - | STALE ✓ — `test_row_judge_pass_is_recorded_bound_and_goes_stale_on_a_trim_only_change` |
 
-Totals: 51 calls (+1 diagnostic call, `diag.py`: NEG_S510 → REJECT 21.3 s) = 52 of the ≤ 60 budget.
-Verdicts 23, NO_VERDICT 28 (all CODEX_NO_OUTPUT). Verdict latency median 19.3 s, min 13.2, max 26.3; failed calls
+Totals: 54 calls (+1 diagnostic call, `diag.py`: NEG_S510 → REJECT 21.3 s) = 55 of the ≤ 60 budget.
+Verdicts 25, NO_VERDICT 29 (all CODEX_NO_OUTPUT). Verdict latency median 18.5 s, min 12.9, max 26.3; failed calls
 took 34-183 s before returning nothing. **False accepts on identity/still/row negatives: 0.** Dialogue: S053 PASS
 counts as a false accept against the brief label (the judge read "holding" for "Holden" as a recogniser slip; WER
 against the quoted line alone is 14.3 %, the stored 57 % used the whole dialogue field). Release rate on labelled
