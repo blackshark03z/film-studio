@@ -619,6 +619,7 @@ def _beat_rows(path: Path, key: str = "beats") -> Dict[str, Dict[str, Any]]:
 class Ctx:
     """State + spec + paths + injected callables of one autopilot run (also the home of ``_process_wave``)."""
     handoff_on = False   # WP SO1 flag; class default for a Ctx built without __init__ (tests)
+    _probe_excluded: Set[str] = frozenset()   # type: ignore[assignment]  # WP SO4c: failed re-probe this round (flag on only)
 
     def __init__(self, cfg: Dict[str, Any], base: Dict[str, Any], run_dir: Path, st: Dict[str, Any], *,
                  run_round: Callable[..., Tuple[Dict[str, Any], int]], muse_cmd: Callable[[List[str]], Tuple[int, str]],
@@ -2280,7 +2281,7 @@ class Ctx:
     def _plan_accounts(self) -> List[str]:
         """The run's accounts without those the lane refused as not ACTIVE (all of them when none would be left)."""
         accts = list(self.base.get("accounts") or [])
-        bad = set(self.st.get("inactive_accounts") or [])
+        bad = set(self.st.get("inactive_accounts") or []) | self._probe_excluded
         return [a for a in accts if a not in bad] or accts
 
     def _write_plan(self, cur: Mapping[str, Any]) -> None:
@@ -2721,24 +2722,32 @@ class Ctx:
 
     def _reprobe_stale_parallel(self, stale: Sequence[Tuple[str, float]]) -> None:
         """Re-probe the stale accounts at once. Strict like ``LaneRunner.reprobe_many``: a failed login is ``retire:``
-        (never ``ok``; the probe is not recorded, so the broker keeps refusing it), a ``halt`` - or a machine-wide
-        halt seen before an account starts (``skipped:halt``) - stops the autopilot before any wave is sent."""
-        accts = [a for a, _ in stale]
-        age = max(s for _, s in stale)
-        why = f"probe is {int(age)} s old"
-        if self._reprobe is not None:   # an injected re-prober (tests, a custom driver): same fan-out, same halt rule
+        (never ``ok``; the probe is not recorded) and the account is kept out of this round's plan (``_probe_excluded``,
+        rebuilt on every call, so a recovered account is tried again); a ``halt`` - or a machine-wide halt seen before an
+        account starts (``skipped:halt``) - stops the autopilot before any wave is sent. Accounts the lane refused as not
+        ACTIVE are not logged in again."""
+        bad = set(self.st.get("inactive_accounts") or [])
+        accts = [a for a, _ in stale if a not in bad]
+        self._probe_excluded = set()
+        if not accts:
+            return
+        why = f"probe is {int(max(s for a, s in stale if a in accts))} s old"
+        if self._reprobe is not None:   # an injected re-prober (tests, a custom driver): same fan-out, same halt rules
             res = LR.reprobe_accounts_parallel(lambda a: str(self._reprobe(a, why) or ""), accts,   # type: ignore[misc]
-                                               stop_event=threading.Event(), max_workers=len(accts))
+                                               stop_event=threading.Event(), max_workers=len(accts),
+                                               halt_check=_machine_halted)
         else:
             logs = self.D / "reprobe"
             logs.mkdir(parents=True, exist_ok=True)
             plan = LR.load_plan({**self.base, "logs_dir": str(logs), "reprobe_parallel": True,
                                  "waves": [{"wave_id": "reprobe", "kind": "video", "ids": ["x"]}]})
             res = LR.LaneRunner(plan).reprobe_many(accts, why)
-        for acct in accts:
-            if res.get(acct) in ("halt", "skipped:halt"):
-                self.stop("STOP_HALTED", f"re-probe login of {acct} was blocked")
-                return
+        self._probe_excluded = {a for a, r in res.items() if str(r).startswith("retire:")}
+        challenged = [a for a in accts if res.get(a) == "halt"]
+        if challenged:
+            self.stop("STOP_HALTED", f"re-probe login of {challenged[0]} was blocked")
+        elif any(res.get(a) == "skipped:halt" for a in accts):
+            self.stop("STOP_HALTED", "a machine-wide halt stands; no re-probe login was started")
 
     def _do_reprobe(self, acct: str, why: str) -> str:
         if self._reprobe is not None:
@@ -3097,6 +3106,15 @@ def _default_probe_age(db: Optional[str]) -> Callable[[str], Optional[float]]:
             con.close()
         return None if not row or row[0] is None else max(0.0, time.time() - float(row[0]))
     return age
+
+
+def _machine_halted() -> bool:
+    """True while a machine-wide halt (CAPTCHA / unusual activity / owner stop) stands: no login may start."""
+    try:
+        from film_pipeline.production.halt import stop_signals
+        return bool(stop_signals()[0])
+    except Exception:   # noqa: BLE001 - unknown is not a halt (the broker still refuses every lease under a halt)
+        return False
 
 
 def _pacing_reprobe_on() -> bool:

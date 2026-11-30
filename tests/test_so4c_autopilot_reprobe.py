@@ -223,3 +223,60 @@ def test_look_ahead_never_shortens_a_quarantine_and_writes_nothing(tmp_path, mon
     before = _cd(db)
     assert _free(db) == ["m2"]                 # the quarantined account stays out whatever the scoped value
     assert _cd(db) == before and before["m1"] == far
+
+
+# ---- astra r1 fixes -------------------------------------------------------------------------------------------------
+
+def test_flag_on_a_retired_account_is_kept_out_of_the_plan_and_tried_again_next_call(tmp_path, monkeypatch):
+    monkeypatch.setenv(SP.REPROBE_FLAG, "1")
+    w = World(tmp_path, accounts=["A", "B"])
+    ctx = _ctx(w, {"A": STALE_AGE, "B": STALE_AGE})
+    verdict = {"A": "retire:login failed", "B": "ok"}
+    ctx._reprobe = lambda a, why: verdict[a]
+    ctx._stale_probe()
+    assert ctx._plan_accounts() == ["B"] and not ctx.st["stop"]
+    verdict["A"] = "ok"                                        # recovered: the next call rebuilds the set
+    ctx._stale_probe()
+    assert ctx._plan_accounts() == ["A", "B"]
+
+
+def test_flag_off_a_retire_result_leaves_the_plan_alone(tmp_path):
+    w = World(tmp_path, accounts=["A", "B"])
+    ctx = _ctx(w, {"A": STALE_AGE, "B": STALE_AGE})
+    ctx._reprobe = lambda a, why: "retire:login failed"
+    ctx._stale_probe()
+    assert ctx._plan_accounts() == ["A", "B"]                  # today's behaviour, unchanged
+
+
+def test_flag_on_injected_reprober_honours_a_standing_machine_halt(tmp_path, monkeypatch):
+    monkeypatch.setenv(SP.REPROBE_FLAG, "1")
+    H.set_halt("CAPTCHA on another account", source="test")
+    called: List[str] = []
+    w = World(tmp_path, accounts=["A", "B"])
+    ctx = _ctx(w, {"A": STALE_AGE, "B": STALE_AGE})
+    ctx._reprobe = lambda a, why: (called.append(a), "ok")[1]
+    ctx._stale_probe()
+    assert called == [] and ctx.st["stop"] == "STOP_HALTED"
+
+
+def test_flag_on_accounts_the_lane_refused_are_not_logged_in_again(tmp_path, monkeypatch):
+    monkeypatch.setenv(SP.REPROBE_FLAG, "1")
+    called: List[str] = []
+    w = World(tmp_path, accounts=["A", "B"])
+    ctx = _ctx(w, {"A": STALE_AGE, "B": STALE_AGE})
+    ctx.st["inactive_accounts"] = ["A"]
+    ctx._reprobe = lambda a, why: (called.append(a), "ok")[1]
+    ctx._stale_probe()
+    assert called == ["B"]
+
+
+def test_flag_on_a_standing_halt_is_not_blamed_on_an_account(tmp_path, monkeypatch):
+    monkeypatch.setenv(SP.REPROBE_FLAG, "1")
+    H.set_halt("CAPTCHA on another account", source="test")
+    w = World(tmp_path, accounts=["A", "B"])
+    ctx = _ctx(w, {"A": STALE_AGE, "B": STALE_AGE})
+    ctx._reprobe = lambda a, why: "ok"
+    reasons: List[str] = []
+    ctx.stop = lambda code, reason, ids=(): reasons.append(reason)   # type: ignore[method-assign]
+    ctx._stale_probe()
+    assert reasons and "machine-wide halt" in reasons[0] and "re-probe login of" not in reasons[0]
