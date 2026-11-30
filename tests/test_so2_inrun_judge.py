@@ -92,6 +92,7 @@ def _raise_os(*a, **k):
     lambda *a, **k: '{"verdict": "MAYBE", "checks": {}, "evidence": "x"}',
     lambda *a, **k: answer("still").replace('"ok"', '"great"', 1),   # a check word outside ok|fail|unclear
     lambda *a, **k: answer("still", evidence=""),
+    lambda *a, **k: "Unable to judge. Example only: " + answer("still") + " Do not apply.",   # JSON inside prose
 ])
 def test_codex_error_timeout_or_garbage_is_no_verdict(tmp_path, runner):
     p = _call(tmp_path, runner)
@@ -106,15 +107,38 @@ def test_a_pass_with_any_check_not_ok_is_a_reject(tmp_path):
 
 
 # ---- 2. the binding re-check ---------------------------------------------------------------------------------------------
+_SHEET: Dict[str, Path] = {}
+
+
 def _prop(kind="identity", item="S1", sha="a" * 64, trim=(0.5, 4.5), verdict="PASS", **bound):
+    sheet = _SHEET["path"]
     return {"flag": J.FLAG, "kind": kind, "item": item, "status": "OK", "verdict": verdict, "evidence": "e",
-            "judge": {"model": "m", "prompt_sha256": "p" * 64},
-            "bound": {"take_sha256": sha, "trim": list(trim), "sheet_sha256": "s" * 64, **bound}}
+            "checks": {c: "ok" for c in J.CHECKS[kind]}, "judge": {"model": "m", "prompt_sha256": "p" * 64},
+            "sheet": str(sheet),
+            "bound": {"take_sha256": sha, "trim": list(trim), "sheet_sha256": J.sha256_file(sheet), **bound}}
+
+
+@pytest.fixture(autouse=True)
+def _a_sheet(tmp_path):
+    _SHEET["path"] = tmp_path / "evidence_sheet.jpg"
+    _SHEET["path"].write_bytes(b"sheet-bytes")
+    yield
 
 
 def test_bound_ok_refuses_every_mismatch():
     ok = dict(kind="identity", item="S1", take_sha256="a" * 64, trim=[0.5, 4.5])
     assert J.bound_ok(_prop(), **ok) == (True, "")
+    # a proposal edited on disk: a check not "ok", a forced REJECT, no model, a changed or missing evidence sheet
+    assert J.bound_ok({**_prop(), "checks": {"identity": "ok", "stable": "fail", "look": "ok"}}, **ok)[0] is False
+    assert J.bound_ok({**_prop(), "checks": {}}, **ok)[0] is False
+    assert J.bound_ok({**_prop(), "forced_reject": True}, **ok)[0] is False
+    assert J.bound_ok({**_prop(), "judge": {"prompt_sha256": "p" * 64}}, **ok)[0] is False
+    good = _prop()
+    _SHEET["path"].write_bytes(b"another sheet")
+    assert J.bound_ok(good, **ok) == (False, "JUDGE_SHEET_MISMATCH")
+    _SHEET["path"].unlink()
+    assert J.bound_ok(good, **ok) == (False, "JUDGE_SHEET_MISMATCH")
+    _SHEET["path"].write_bytes(b"sheet-bytes")
     assert J.bound_ok(_prop(), **{**ok, "trim": [0.51, 4.49]})[0] is True             # within the trim tolerance
     assert J.bound_ok({**_prop(), "judge": {}}, **ok)[0] is False                    # unsigned: no prompt hash
     assert J.bound_ok(_prop(), **{**ok, "item": "S2"})[0] is False
@@ -171,8 +195,10 @@ class JWorld(HWorld):
         self.after_judge: Optional[Callable[[List[str]], None]] = None
         self.promote_takes: List[List[str]] = []
         self.promote_take_result: Optional[Dict[str, Any]] = None
+        self.promote_sha: Dict[str, str] = {}
         self.takes: Dict[str, Path] = {}
         self.kill_promote: Optional[str] = None
+        self.kill_promote_take = False
         monkeypatch.setattr(tc, "codex_text", self._codex)
 
     @staticmethod
@@ -225,7 +251,12 @@ class JWorld(HWorld):
         if len(argv) > 3 and argv[3] == "promote-take":
             self.muse_calls.append(list(argv))
             self.promote_takes.append(list(argv))
-            return self._promote_take(argv)
+            rc, out = self._promote_take(argv)
+            if rc == 0 and self.kill_promote_take:
+                self.kill_promote_take = False
+                from test_so1_inrun_handoff import Kill
+                raise Kill()
+            return rc, out
         if len(argv) > 5 and argv[3] == "lane-design" and argv[5] == "promote" and self.kill_promote:
             sid = argv[argv.index("--shot-id") + 1]
             if sid == self.kill_promote:
@@ -233,7 +264,15 @@ class JWorld(HWorld):
                 rc, out = super().muse_cmd(argv)
                 from test_so1_inrun_handoff import Kill
                 raise Kill()
-        return super().muse_cmd(argv)
+        rc, out = super().muse_cmd(argv)
+        if len(argv) > 5 and argv[3] == "lane-design" and argv[5] == "promote" and rc == 0:
+            # the real promote reports the SHA-256 of the bytes it wrote (lane_plan.promote)
+            sid = argv[argv.index("--shot-id") + 1]
+            tgt = self.muse / "assets" / "setups" / f"{sid}.png"
+            data = json.loads(out)
+            data["sha256"] = self.promote_sha.pop(sid, None) or hashlib.sha256(tgt.read_bytes()).hexdigest()
+            out = json.dumps(data)
+        return rc, out
 
     def _promote_take(self, argv):
         """The checks ``promote-take --judge-proposal`` makes, on the fake report (the real CLI: test 9)."""
@@ -426,6 +465,85 @@ def test_a_take_with_a_real_defect_is_not_judged(tmp_path, monkeypatch, sheets):
     assert w.state()["video"]["V1"]["status"] == "FLAGGED" and not w.codex_calls and not w.promote_takes
 
 
+# ---- 7b. astra r1: resume, stale bytes, measured failures, approvals write failure -----------------------------------
+def test_kill_after_promote_take_resumes_already_applied_without_a_second_promote(tmp_path, monkeypatch, sheets):
+    from test_so1_inrun_handoff import Kill
+    w = _take_world(tmp_path, monkeypatch)
+    w.kill_promote_take = True
+    with pytest.raises(Kill):
+        w.go()
+    w.go()
+    assert w.state()["video"]["V1"]["status"] == "PASS"
+    assert len(w.promote_takes) == 1 and len(w.codex_calls) == 1
+    assert len([r for r in w.approvals() if r["kind"] == "take"]) == 1
+    assert [r["code"] for r in w.judge_rows()] == ["ALREADY_APPLIED"]
+
+
+def test_resume_with_the_pin_on_another_window_is_not_already_applied(tmp_path, monkeypatch, sheets):
+    """r1 #3: a judge stamp with the same SHA but a pin on another kept window never counts as applied."""
+    from test_so1_inrun_handoff import Kill
+    w = _take_world(tmp_path, monkeypatch)
+    w.kill_promote_take = True
+    with pytest.raises(Kill):
+        w.go()
+    rep = json.loads((w.muse / "qc_audit_report.json").read_text(encoding="utf-8"))
+    rep["per_shot_qc"]["V1"]["pin"].update(trim_in_s=5.0, trim_out_s=8.0)
+    w.report = rep
+    (w.muse / "qc_audit_report.json").write_text(json.dumps(rep), encoding="utf-8")
+    w.go()
+    assert "ALREADY_APPLIED" not in [r["code"] for r in w.judge_rows()]
+    assert len(w.promote_takes) == 2                     # the window is re-checked by promote-take, not assumed
+    assert len(w.codex_calls) == 1
+
+
+def test_a_still_promoted_with_other_bytes_than_judged_stays_flagged(tmp_path, monkeypatch, sheets):
+    """r1 #6: the promote child reports the SHA it copied; a mismatch with the judged SHA is never signed."""
+    w = _still_world(tmp_path, monkeypatch)
+    w.promote_sha["S1"] = "0" * 64
+    w.go()
+    st = w.state()
+    assert st["stills"]["S1"]["status"] == "FLAGGED" and st["stills"]["S1"]["reason"] == "JUDGE_STALE_SHA"
+    assert not [r for r in w.approvals() if r["id"] == "S1"] and w.video_sent("V1") == 0
+
+
+@pytest.mark.parametrize("verdicts,picked", [(["NOT_RUN"], True), (["NOT_RUN", "FAIL"], False),
+                                             (["FAIL", "NOT_RUN"], False), (["REJECT"], False)])
+def test_a_measured_still_failure_is_never_a_judge_candidate(tmp_path, verdicts, picked):
+    """r1 #7: one NOT_RUN row next to a FAIL row of the same still never makes it judgeable."""
+    from types import SimpleNamespace
+    rows = []
+    for n, v in enumerate(verdicts):
+        f = tmp_path / f"s{n}.png"
+        f.write_bytes(b"x%d" % n)
+        rows.append({"path": str(f), "verdict": v})
+    ctx = SimpleNamespace(judge_on=True, stills={"S1": {}})
+    AP.Ctx._judge_candidate(ctx, "S1", rows)
+    assert ("judge_candidate" in ctx.stills["S1"]) is picked
+
+
+def test_an_approvals_write_failure_is_not_booked_and_is_fixed_on_resume(tmp_path, monkeypatch, sheets):
+    """r1 #10: promote-take done, approvals row not written: FLAGGED, not booked; the next pass writes the row."""
+    w = _take_world(tmp_path, monkeypatch)
+    real = AP.Ctx._jsonl
+    fails = {"n": 1}
+
+    def flaky(self, name, row):
+        if name == "approvals.jsonl" and row.get("kind") == "take" and fails["n"]:
+            fails["n"] -= 1
+            return False
+        return real(self, name, row)
+    monkeypatch.setattr(AP.Ctx, "_jsonl", flaky)
+    w.go()
+    if w.state()["video"]["V1"]["status"] != "PASS":
+        assert w.state()["video"]["V1"]["reason"] == "APPROVAL_NOT_RECORDED"
+        assert not any(k.startswith("V1.") for k in (w.state().get("judge") or {}))
+        w.go()
+    assert w.state()["video"]["V1"]["status"] == "PASS"
+    assert len([r for r in w.approvals() if r["kind"] == "take"]) == 1
+    assert len(w.promote_takes) == 1 and len(w.codex_calls) == 1
+    assert [r["code"] for r in w.judge_rows()] == ["APPROVAL_NOT_RECORDED", "ALREADY_APPLIED"]
+
+
 # ---- 8. thresholds unchanged / Codex only, read-only ---------------------------------------------------------------
 def test_identity_thresholds_unchanged():
     from film_pipeline.agentic import kf_check
@@ -518,6 +636,97 @@ def test_e2e_promote_take_judge_proposal_is_refused_with_the_flag_off(tmp_path, 
     rc, got = _promote(proj, sid, out, capsys)
     assert rc != 0 and got["error"] == "JUDGE_FLAG_OFF"
     assert sid not in audit()["passed_clips"]
+
+
+def _tree(root: Path) -> Dict[str, int]:
+    return {str(p.relative_to(root)): p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+
+
+def test_e2e_flag_off_promote_take_writes_nothing_not_even_a_lock(tmp_path, monkeypatch, capsys, sheets):
+    """r1 #12: the flag-OFF refusal comes before the session lock."""
+    proj, sid, audit = _real_project(tmp_path, monkeypatch, capsys)
+    out = tmp_path / "judge" / f"{sid}.json"
+    J.judge_project(proj, "identity", sid, out, runner=lambda *a, **k: answer("identity"))
+    bp = proj / "story_bible.json"
+    bible = json.loads(bp.read_text(encoding="utf-8"))
+    bible["world_rules"]["inrun_judge_v1"] = False
+    bp.write_text(json.dumps(bible), encoding="utf-8")
+    lock = proj / ".autoprod.lock"
+    if lock.exists():
+        lock.unlink()
+    before = _tree(proj)
+    rc, got = _promote(proj, sid, out, capsys)
+    assert rc != 0 and got["error"] == "JUDGE_FLAG_OFF"
+    assert _tree(proj) == before and not lock.exists()
+
+
+def test_e2e_a_judge_pin_never_passes_a_later_audit_with_another_defect(tmp_path, monkeypatch, capsys, sheets):
+    """r1 #1: the identity PASS the take was promoted on does not release a hard cut found by a later audit."""
+    from test_so3_identity_verdict import _eval
+    proj, sid, audit = _real_project(tmp_path, monkeypatch, capsys)
+    out = tmp_path / "judge" / f"{sid}.json"
+    J.judge_project(proj, "identity", sid, out, runner=lambda *a, **k: answer("identity"))
+    rc, got = _promote(proj, sid, out, capsys)
+    assert rc == 0 and sid in audit()["passed_clips"]
+    _eval(monkeypatch, {"A1": [INC, "DEFECT_HARD_CUT: x"], "A2": [INC, "DEFECT_HARD_CUT: x"]})
+    (proj / "qc_audit_cache.json").unlink()                 # a re-evaluation (e.g. a new QC engine version)
+    rep = audit()
+    assert sid not in rep["passed_clips"]
+    assert AP.shot_verdict(rep, sid)[0] != "PASS"
+
+
+def test_pin_accepts_reject_only_for_the_judged_defects():
+    from muse_studio import cli
+    judge = {"allow_qc_reject": True, "judge": [{"kind": "identity", "verdict": "PASS"}]}
+    rej = {"verdict": "REJECT", "defects": [INC]}
+    assert cli._apply_pin_to_result(rej, judge)["verdict"] == "PASS"
+    assert cli._apply_pin_to_result({**rej, "defects": [INC, "DEFECT_HARD_CUT: x"]}, judge)["verdict"] == "REJECT"
+    assert cli._apply_pin_to_result(rej, {"allow_qc_reject": True, "judge": []})["verdict"] == "REJECT"
+    bad = {"allow_qc_reject": True, "judge": [{"kind": "identity", "verdict": "REJECT"}]}
+    assert cli._apply_pin_to_result(rej, bad)["verdict"] == "REJECT"
+    # a reviewer pin (no judge stamps) keeps today's behaviour: any accepted reject is PASS
+    hard = {**rej, "defects": ["DEFECT_HARD_CUT: x"]}
+    assert cli._apply_pin_to_result(hard, {"allow_qc_reject": True})["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("edit", [
+    lambda rec: rec.update(pin={"cut": True, "why": "reviewer cut"}, verdict="CUT"),
+    lambda rec: rec.update(pin={"trim_in_s": 1.0, "trim_out_s": 3.0, "allow_qc_reject": True, "why": "reviewer"}),
+])
+def test_e2e_a_reviewer_pin_or_cut_is_never_overridden_by_a_judge_proposal(tmp_path, monkeypatch, capsys, sheets,
+                                                                          edit):
+    """r1 #2: a valid proposal from before a reviewer's CUT / trim decision is refused, nothing is copied."""
+    proj, sid, audit = _real_project(tmp_path, monkeypatch, capsys)
+    out = tmp_path / "judge" / f"{sid}.json"
+    J.judge_project(proj, "identity", sid, out, runner=lambda *a, **k: answer("identity"))
+    rp = proj / "qc_audit_report.json"
+    rep = json.loads(rp.read_text(encoding="utf-8"))
+    edit(rep["per_shot_qc"][sid])
+    rp.write_text(json.dumps(rep), encoding="utf-8")
+    rc, got = _promote(proj, sid, out, capsys)
+    assert rc != 0 and got.get("error") == "JUDGE_REVIEWER_PIN", got
+    assert sid not in json.loads(rp.read_text(encoding="utf-8")).get("passed_clips", {})
+
+
+def test_judge_out_inside_the_project_or_over_another_file_is_refused(tmp_path, monkeypatch, capsys, sheets):
+    """r1 #11: the judge child writes only judge proposals, never project files."""
+    proj, sid, audit = _real_project(tmp_path, monkeypatch, capsys)
+    calls = []
+
+    def run(*a, **k):
+        calls.append(1)
+        return answer("identity")
+    bad = proj / "shots_manifest.json"
+    before = bad.read_bytes() if bad.exists() else None
+    assert J.judge_project(proj, "identity", sid, bad, runner=run)["code"] == "JUDGE_BAD_OUT"
+    assert (bad.read_bytes() if bad.exists() else None) == before and not bad.with_suffix(".jpg").exists()
+    other = tmp_path / "judge" / "notes.json"
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text('{"keep": 1}', encoding="utf-8")
+    assert J.judge_project(proj, "identity", sid, other, runner=run)["code"] == "JUDGE_BAD_OUT"
+    assert json.loads(other.read_text(encoding="utf-8")) == {"keep": 1}
+    assert J.judge_project(proj, "identity", sid, tmp_path / "judge" / "x.txt", runner=run)["code"] == "JUDGE_BAD_OUT"
+    assert not calls
 
 
 # ---- 10. scene rows: the verdict binds shots, SHAs and kept windows; a trim-only change makes it STALE ----------------

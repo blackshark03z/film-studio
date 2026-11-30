@@ -36,6 +36,14 @@ from studio_face import take_drift
 SCHEMA = 2
 STATE_REV = 2   # 2: video items carry done_no_ev (F2); an older state with processed rows is not resumed
 SIGNED = "agent:autopilot (delegated by owner-khoikk03, OWNER_POLICY.md)"
+def _same_window(a: Any, b: Any, tol: float = 0.011) -> bool:
+    """Two [in, out] windows (s) equal within the QC record's 2-decimal rounding; anything unreadable is not equal."""
+    try:
+        return len(a) == 2 and len(b) == 2 and all(abs(float(x) - float(y)) <= tol for x, y in zip(a, b))
+    except (TypeError, ValueError):
+        return False
+
+
 # WP SO2 (world_rules.inrun_judge_v1): a release by the in-run judge is signed as the delegated tech-lead, never owner
 JUDGE_SIGNED = "agent:tech-lead (delegated by owner-khoikk03, OWNER_POLICY.md)"
 GIB = 1024 ** 3
@@ -1242,6 +1250,10 @@ class Ctx:
             self.set_status("stills", ident, "FLAGGED", (code or f"PROMOTE_RC_{rc}" + (f": {tail[0]}" if tail else ""))[:200])
             return
         sha = _sha256(Path(path))
+        if judge is not None and (str(res.get("sha256") or "") != judge.get("take_sha256") or sha != judge.get("take_sha256")):
+            # SO2: the promoted bytes are not the judged bytes (file replaced in between): no signature, no PASS
+            self.set_status("stills", ident, "FLAGGED", "JUDGE_STALE_SHA")
+            return
         seen = {(r.get("id"), r.get("sha256")) for r in self._approval_rows()}
         if (ident, sha) not in seen and not self._jsonl(
                 "approvals.jsonl", {"at": self.iso(), "kind": "still", "id": ident, "take": path, "sha256": sha,
@@ -1572,7 +1584,10 @@ class Ctx:
         """A still FLAGGED because the check could not measure it keeps the take it can be judged on."""
         if not self.judge_on:
             return
-        row = next((r for r in reversed(list(rows)) if r.get("path") and Path(str(r["path"])).is_file()), None)
+        if any(str(r.get("verdict") or "").upper() in ("FAIL", "REJECT") for r in rows):
+            return   # a measured failure is never judged (thresholds stand), only an unmeasurable still
+        row = next((r for r in reversed(list(rows)) if r.get("path") and Path(str(r["path"])).is_file()
+                    and str(r.get("verdict") or "").upper() in ("NOT_RUN", "UNVERIFIED_BY_DESIGN")), None)
         if row is not None:
             self.stills[ident]["judge_candidate"] = {"path": str(row["path"]), "kf": dict(row)}
 
@@ -1593,9 +1608,17 @@ class Ctx:
     @staticmethod
     def _judge_pass(prop: Mapping[str, Any], kind: str, item: str, sha: str) -> bool:
         b = prop.get("bound") if isinstance(prop.get("bound"), Mapping) else {}
+        j = prop.get("judge") if isinstance(prop.get("judge"), Mapping) else {}
+        checks = prop.get("checks") if isinstance(prop.get("checks"), Mapping) else {}
+        sheet = Path(str(prop.get("sheet") or ""))
+        # the proposal on disk is re-checked: strict PASS (every check "ok"), signed by a model + prompt, bound to
+        # these bytes and to the evidence sheet it was given (still on disk, same SHA-256)
         return (prop.get("flag") == "inrun_judge_v1" and prop.get("status") == "OK" and prop.get("verdict") == "PASS"
                 and prop.get("kind") == kind and str(prop.get("item")) == item and bool(sha)
-                and b.get("take_sha256") == sha and bool(b.get("sheet_sha256")))
+                and b.get("take_sha256") == sha and bool(b.get("sheet_sha256")) and not prop.get("forced_reject")
+                and bool(checks) and all(v == "ok" for v in checks.values())
+                and bool(j.get("model")) and bool(j.get("prompt_sha256"))
+                and bool(prop.get("sheet")) and sheet.is_file() and _sha256(sheet) == b.get("sheet_sha256"))
 
     @staticmethod
     def _judge_stamp(prop: Mapping[str, Any], out: Path) -> Dict[str, Any]:
@@ -1636,6 +1659,9 @@ class Ctx:
                 entry["applied"] = it["status"] == "PASS"
                 if entry["applied"]:
                     self._judge_release_shots(i)
+                elif it.get("reason") == "APPROVAL_NOT_RECORDED":
+                    self._jsonl("judge.jsonl", {**entry, "code": "APPROVAL_NOT_RECORDED"})
+                    continue   # not booked: the next pass retries the (idempotent) promote + approvals row
             elif prop.get("verdict") == "REJECT":
                 self.set_status("stills", i, "FLAGGED", f"JUDGE_REJECT:{it.get('reason') or ''}"[:200])
             self._judge_book(key, entry)
@@ -1677,8 +1703,11 @@ class Ctx:
             applied = False
             if code == "JUDGED" and self._judge_pass(prop, "identity", sid, sha):
                 pin = rec.get("pin") if isinstance(rec.get("pin"), Mapping) else {}
-                if shot_verdict(report, sid)[0] == "PASS" and any(
-                        isinstance(j, Mapping) and j.get("take_sha256") == sha for j in pin.get("judge") or []):
+                bt = (prop.get("bound") or {}).get("trim")
+                if shot_verdict(report, sid)[0] == "PASS" and _same_window(bt, [pin.get("trim_in_s"), pin.get("trim_out_s")]) \
+                        and any(isinstance(j, Mapping) and j.get("take_sha256") == sha and _same_window(j.get("trim"), bt)
+                                and j.get("sheet_sha256") == (prop.get("bound") or {}).get("sheet_sha256")
+                                for j in pin.get("judge") or []):
                     applied, code = True, "ALREADY_APPLIED"   # resume after the promote, before the state was saved
                 else:
                     take = (prop.get("bound") or {}).get("take") or raw
@@ -1698,8 +1727,9 @@ class Ctx:
                                             "signed": JUDGE_SIGNED}):
                     entry["applied"], entry["code"] = False, "APPROVAL_NOT_RECORDED"
                     self.set_status("video", sid, "FLAGGED", "APPROVAL_NOT_RECORDED")   # F5: no signature, no PASS
-                else:
-                    self.set_status("video", sid, "PASS", "")
+                    self._jsonl("judge.jsonl", entry)
+                    continue   # not booked: the next pass finds it ALREADY_APPLIED and writes the approvals row
+                self.set_status("video", sid, "PASS", "")
             elif prop.get("verdict") == "REJECT":
                 self.set_status("video", sid, "FLAGGED", f"JUDGE_REJECT:{reason}"[:200])
             self._judge_book(key, entry)

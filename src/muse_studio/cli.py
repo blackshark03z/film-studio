@@ -1148,6 +1148,16 @@ def _lane_custody_block(pdir: Path, clip: Path, shot_id: str) -> Optional[str]:
     return None
 
 
+def _pin_accepts_reject(res: Dict[str, Any], pin: Dict[str, Any]) -> bool:
+    """A reviewer pin accepts any engine reject; an SO2 judge pin (``pin.judge``) only the defects it judged PASS."""
+    if not pin or not pin.get("allow_qc_reject"):
+        return False
+    if "judge" not in pin:
+        return True
+    from .core import inrun_judge as _ij
+    return _ij.pin_releases(list(res.get("defects") or []), pin.get("judge"))
+
+
 def _apply_pin_to_result(res: Dict[str, Any], pin: Dict[str, Any]) -> Dict[str, Any]:
     """A copy of an evaluation ``res`` with a promote-take pin applied: the reviewer's trim window replaces the
     engine's (``master_assembler`` reads ``metrics.trim_window``) and an accepted QC reject becomes PASS, the engine
@@ -1155,7 +1165,7 @@ def _apply_pin_to_result(res: Dict[str, Any], pin: Dict[str, Any]) -> Dict[str, 
     out = copy.deepcopy(res)
     if not pin:
         return out
-    if pin.get("allow_qc_reject") and out.get("verdict") != "PASS":
+    if _pin_accepts_reject(out, pin) and out.get("verdict") != "PASS":
         out["qc_verdict"] = out.get("verdict")
         out["qc_defects"] = list(out.get("defects") or [])
         out["verdict"] = "PASS"
@@ -2169,7 +2179,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None,
             for cp, info in ordered:
                 r = res_by_path.get(_resolved(cp))
                 pin = prev_pins.get(sid) or {}
-                if (_is_promoted(cp, info) and r and (r.get("verdict") == "PASS" or pin.get("allow_qc_reject"))
+                if (_is_promoted(cp, info) and r and (r.get("verdict") == "PASS" or _pin_accepts_reject(r, pin))
                         and info["fingerprint_status"] == "current"):
                     passed_cpath, best_res = cp, _apply_pin_to_result(r, pin)
                     kept_promotion = {k: prev_rec[k] for k in ("selected_by", "promoted_at", "previous_take",
@@ -2276,6 +2286,14 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None,
 
 def cmd_promote_take(args) -> int:
     """Make a self-reviewed passing take the shot's canonical clip, strip and audit record (read by `assemble`)."""
+    if getattr(args, "judge_proposal", None):
+        from .core import inrun_judge as _ij
+        if not _ij.enabled(_ij._load(Path(args.project_dir) / "story_bible.json", {})):
+            # refused before the lock: with the flag OFF this option writes nothing at all
+            print(json.dumps({"success": False, "error": "JUDGE_FLAG_OFF",
+                              "message": f"--judge-proposal needs world_rules.{_ij.FLAG} and {_ij.NEEDS_FLAG} true"},
+                             indent=2, ensure_ascii=False))
+            return 1
     try:
         with SessionLock(Path(args.project_dir), session_tag="promote_take"):
             return _promote_take(args)
@@ -2457,6 +2475,13 @@ def _promote_take(args) -> int:
                                                f"promoted. Nothing was copied.", clip_path=str(prov))
     pin: Dict[str, Any] = {}
     if judged:
+        prev_pin = rec.get("pin") if isinstance(rec.get("pin"), dict) else {}
+        if prev_pin and "judge" not in prev_pin:
+            # a reviewer's decision on this shot (CUT, trim window, accepted reject) stands: a judge never overrides it
+            return _fail("JUDGE_REVIEWER_PIN", f"{sid} carries a reviewer pin ({'CUT' if prev_pin.get('cut') else 'pinned'}"
+                                               f"): the judge proposal is not applied. Nothing was copied.")
+        if rec.get("verdict") == "CUT":
+            return _fail("JUDGE_REVIEWER_PIN", f"{sid} is CUT: the judge proposal is not applied. Nothing was copied.")
         # Re-check every binding against the take as it is NOW (item id, take SHA-256, trim window); the verdict of
         # each failure kind the take carries must be a signed PASS, else nothing is promoted.
         need = _ij.judge_kinds(list(chosen.get("defects") or []))

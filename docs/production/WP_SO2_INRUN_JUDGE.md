@@ -97,11 +97,31 @@ side view, identity unclear" → the strict rule (§3 D-3) turns them into REJEC
 | Only a bound PASS is applied | `test_a_pass_with_any_check_not_ok_is_a_reject`, `test_bound_ok_refuses_every_mismatch`, `test_a_proposal_for_another_item_or_bytes_is_not_applied`, `test_a_still_replaced_after_the_verdict_is_never_promoted_on_that_verdict`, `test_e2e_promote_take_refuses_a_proposal_that_does_not_bind`, `test_a_refused_promote_take_leaves_the_take_flagged_with_no_signature`, `test_row_judge_reject_or_wrong_scene_is_never_recorded` |
 | Codex only, read-only; never Gemini / agy; no approve()/requeue() | `test_judge_is_codex_only_and_read_only` |
 | No threshold lowered (kf_check ID_MIN 0.35 / LEAD_ID_MIN 0.50, FACE_ID_MIN 0.45) | `test_identity_thresholds_unchanged` |
-| Resume is idempotent | `test_kill_between_verdict_and_apply_resumes_without_a_second_codex_call` |
+| Resume is idempotent | `test_kill_between_verdict_and_apply_resumes_without_a_second_codex_call`, `test_kill_after_promote_take_resumes_already_applied_without_a_second_promote`, `test_resume_with_the_pin_on_another_window_is_not_already_applied`, `test_an_approvals_write_failure_is_not_booked_and_is_fixed_on_resume` |
 | Signed release, INCONCLUSIVE enters passed_clips only with a judge PASS on the kept window | `test_flagged_still_judged_pass_is_promoted_signed_and_its_shot_is_sent`, `test_inconclusive_take_judged_pass_is_released_through_promote_take`, `test_e2e_judged_inconclusive_take_enters_passed_clips_with_its_window_and_stamp` |
 | Dialogue advisory; real defects not judged | `test_dialogue_is_advisory_only_and_never_releases_a_take`, `test_a_take_with_a_real_defect_is_not_judged` |
 | Row verdict binds shots/SHAs/trims/sheet; trim-only change → STALE | `test_row_judge_pass_is_recorded_bound_and_goes_stale_on_a_trim_only_change` |
+| A judge pin releases only the defects it judged; a reviewer pin / CUT is never overridden | `test_pin_accepts_reject_only_for_the_judged_defects`, `test_e2e_a_judge_pin_never_passes_a_later_audit_with_another_defect`, `test_e2e_a_reviewer_pin_or_cut_is_never_overridden_by_a_judge_proposal` |
+| Promoted bytes = judged bytes; a measured failure is never judged | `test_a_still_promoted_with_other_bytes_than_judged_stays_flagged`, `test_a_measured_still_failure_is_never_a_judge_candidate` |
+| The judge child writes only its own proposal; flag-OFF promote-take writes nothing (no lock) | `test_judge_out_inside_the_project_or_over_another_file_is_refused`, `test_e2e_flag_off_promote_take_writes_nothing_not_even_a_lock` |
 | R0 scope guard | `tests/test_rule_scope_guards.py` (in the regression run below) |
+
+## 4b. Astra high review, round 1 (`D:	mp_so2stra_r1_out.md`, exit 0) — dispositions
+
+| # | sev | finding | disposition |
+|---|---|---|---|
+| 1 | High | a judge pin (`allow_qc_reject`) turned any later reject into PASS | fixed: `cli._pin_accepts_reject` → `inrun_judge.pin_releases`: a judge pin accepts a reject only while every defect is judgeable and has a PASS stamp of its kind; reviewer pins unchanged |
+| 2 | High | a stale proposal could undo a CUT or a reviewer trim | fixed: `promote-take --judge-proposal` refuses `JUDGE_REVIEWER_PIN` when the shot is CUT or carries a non-judge pin |
+| 3 | High | `ALREADY_APPLIED` ignored the kept window | fixed: needs the pin trim = proposal trim and a stamp with the same SHA, trim and sheet SHA |
+| 4 | High | row PASS not bound to the sheet bytes | fixed: `bound_ok` re-hashes the sheet file (`JUDGE_SHEET_MISMATCH`) and needs model + prompt SHA (`JUDGE_UNSIGNED`). Accepted residual: `check()` binds shots/SHAs/trims; the sheet is evidence verified at record time, not a live input |
+| 5 | High | proposals on disk trusted `status`/`verdict` without `checks` | fixed: `bound_ok` and `_judge_pass` require every check `ok`, no `forced_reject`, judge model + prompt SHA, sheet on disk with the bound SHA |
+| 6 | High | still promoted with other bytes than judged | fixed: `_promote` compares the SHA the promote child reports and the re-hash with the judged SHA (`JUDGE_STALE_SHA`, no approvals row) |
+| 7 | High | `[NOT_RUN, FAIL]` rows made the FAIL take a candidate | fixed: any FAIL/REJECT row → no candidate; only NOT_RUN / UNVERIFIED_BY_DESIGN rows are picked |
+| 8 | High | text around a JSON PASS ("Example only: {...} Do not apply") parsed as PASS | fixed: `parse` needs the whole answer (fences stripped) to be one JSON object |
+| 9 | Med | kill before the proposal write → second Codex call | accepted (D7): cost only, never a wrong apply |
+| 10 | Med | approvals write failure booked the key | fixed: not booked; the next pass promotes idempotently / finds `ALREADY_APPLIED` and writes the row |
+| 11 | Med | judge `--out` could write into the project | fixed: `--out` must be `.json`, outside the project or under a `judge/` folder, and may only replace an earlier judge proposal (`JUDGE_BAD_OUT`) |
+| 12 | Low | flag-OFF `promote-take --judge-proposal` took the session lock first | fixed: flag check before `SessionLock` |
 
 ## 5. Handoff
 
@@ -115,7 +135,7 @@ side view, identity unclear" → the strict rule (§3 D-3) turns them into REJEC
 - `src/film_pipeline/agentic/lane_autopilot.py`: `Ctx.judge_on`; `_judge_candidate/_judge_call/_judge_pass/
   _judge_stamp/_judge_book/_judge_stills/_judge_release_shots/_judge_takes`; `_promote(signed=, judge=)`. AFP
   never imports muse_studio (M3): the judge runs as a child via `muse_cmd`.
-- `tests/test_so2_inrun_judge.py` (new, 25 test functions, 52 cases).
+- `tests/test_so2_inrun_judge.py` (new, 35 test functions, 67 cases).
 
 **Open defects**
 - **D1 judge too strict / wrong evidence for stills and identity** — 0 of 11 labelled ACCEPTs released; it cites
@@ -131,15 +151,21 @@ side view, identity unclear" → the strict rule (§3 D-3) turns them into REJEC
   then `scene-review record --judge-proposal`). Re-audit / assemble do not re-check the take pin's judge binding.
 - D5 With the flag ON, legacy row verdicts recorded without trims turn STALE once (re-review needed).
 - D6 Dialogue advisory-only (D-1) — a dialogue-flagged take still needs the agent review as today.
+- D7 (astra r1 #9, accepted) a kill after the verdict but before the proposal file is renamed into place costs
+  one extra Codex call on resume (the `.tmp` is not reused). Never a wrong apply: the second verdict is bound and
+  re-checked like the first.
+- D8 (not SO2) `tests/test_so3_identity_verdict.py::test_gate_version_carries_the_suffix_and_a_ref_set_hash_only_when_on`
+  is flaky (2 of 4 runs fail): `face_identity._sha256` is cached on (path, mtime_ns, size) and the test rewrites a
+  same-size still inside one mtime tick. Test-side fix (different sizes or bump mtime) belongs to SO3.
 
 **Test commands** (TEMP/TMP on D:)
 
 ```
 export TEMP='D:\tmp_so2' TMP='D:\tmp_so2'
 PYTHONPATH=src python -X utf8 -m pytest tests/test_so2_inrun_judge.py -q -p no:cacheprovider
-  -> 52 passed in 7.44s
+  -> 67 passed in 8.76s
 PYTHONPATH=src python -X utf8 -m pytest tests/test_so2_inrun_judge.py tests/test_so1_inrun_handoff.py tests/test_so1_handoff_muse.py tests/test_so3_identity_verdict.py tests/test_rule_scope_guards.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py src/muse_studio/tests/test_scene_row_review_v1.py src/muse_studio/tests/test_qc_auto_review.py -q -p no:cacheprovider
-  -> 366 passed, 2 xfailed in 40.59s
+  -> 1 failed, 380 passed, 2 xfailed in 38.11s (the 1 failure is the D8 SO3 flake; the file alone: 69 passed)
 ```
 
 **Next step**: fix D2 (log the failure class) and D1 (frame choice), re-run G-JUDGE on the same cases; turn the

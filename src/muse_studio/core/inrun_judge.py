@@ -157,6 +157,23 @@ def same_trim(a: Any, b: Any, tol: float = TRIM_TOL_S) -> bool:
         return False
 
 
+def pin_releases(defects: Sequence[Any], stamps: Any) -> bool:
+    """A judge pin (``pin.judge`` = the stamps of the PASSes it was promoted on) accepts an engine reject only while
+    every defect is one the judge may release AND a PASS stamp of that kind is on the pin: a later QC that finds
+    another defect (hard cut, dialogue, ...) is never turned into PASS by an earlier identity verdict."""
+    need = judge_kinds(defects)
+    have = {s.get("kind") for s in (stamps or []) if isinstance(s, Mapping) and s.get("verdict") == "PASS"}
+    return bool(need) and all(k in have for k in need)
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def judge_kinds(defects: Sequence[Any]) -> List[str]:
     """The take judge kinds a QC defect list needs ([] when any defect is outside what the judge may release)."""
     kinds: List[str] = []
@@ -319,12 +336,12 @@ def parse(text: Optional[str], kind: str) -> Optional[Dict[str, Any]]:
     if not isinstance(text, str) or not text.strip():
         return None
     s = text.strip()
-    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s)
-    i, j = s.find("{"), s.rfind("}")
-    if i < 0 or j <= i:
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s).strip()
+    # the whole answer must be the one JSON object: text around it ("Unable to judge. Example: {...}") is no verdict
+    if not (s.startswith("{") and s.endswith("}")):
         return None
     try:
-        obj = json.loads(s[i:j + 1])
+        obj = json.loads(s)
     except ValueError:
         return None
     if not isinstance(obj, dict):
@@ -393,8 +410,17 @@ def bound_ok(proposal: Any, *, kind: str, item: str, take_sha256: str = "", trim
     b = proposal.get("bound")
     if not isinstance(b, Mapping) or proposal.get("kind") != kind or str(proposal.get("item")) != str(item):
         return False, "JUDGE_WRONG_ITEM"
-    if not (proposal.get("judge") or {}).get("prompt_sha256") or not b.get("sheet_sha256"):
+    j = proposal.get("judge") if isinstance(proposal.get("judge"), Mapping) else {}
+    if not j.get("prompt_sha256") or not j.get("model") or not b.get("sheet_sha256"):
         return False, "JUDGE_UNSIGNED"
+    # a proposal read from disk is re-checked against the strict rule: every check of its kind "ok", no forced REJECT
+    checks = proposal.get("checks") if isinstance(proposal.get("checks"), Mapping) else {}
+    if proposal.get("forced_reject") or not all(str(checks.get(c) or "") == "ok" for c in CHECKS.get(kind, ("?",))):
+        return False, "JUDGE_NOT_PASS"
+    # the verdict is bound to the evidence bytes it was given: the sheet must still be there, unchanged
+    sheet = Path(str(proposal.get("sheet") or ""))
+    if not str(proposal.get("sheet") or "") or not sheet.is_file() or sha256_file(sheet) != b.get("sheet_sha256"):
+        return False, "JUDGE_SHEET_MISMATCH"
     if kind == "row":
         if list(b.get("shots") or []) != list(shots or []) or dict(b.get("shas") or {}) != dict(shas or {}):
             return False, "JUDGE_STALE_ROW"
@@ -551,9 +577,15 @@ def judge_project(project: Path, kind: str, item: str, out: Path, *, still: Opti
         return {"ok": False, "code": "JUDGE_FLAG_OFF", "reason": f"world_rules.{FLAG} and {NEEDS_FLAG} must be true"}
     if kind not in KINDS:
         return {"ok": False, "code": "USAGE", "reason": f"kind must be one of {KINDS}"}
+    sheet = out.with_suffix(".jpg")
+    if out.suffix != ".json" or _inside(out, project) and out.parent.name != "judge":
+        return {"ok": False, "code": "JUDGE_BAD_OUT", "reason": "--out must be a .json outside the project "
+                                                                 "(or in a judge/ folder)"}
+    prev = read_proposal(out) if out.exists() else {"flag": FLAG}
+    if not isinstance(prev, dict) or prev.get("flag") != FLAG:
+        return {"ok": False, "code": "JUDGE_BAD_OUT", "reason": "--out would overwrite a file that is not a judge proposal"}
     manifest = _load(project / "shots_manifest.json", {})
     out.parent.mkdir(parents=True, exist_ok=True)
-    sheet = out.with_suffix(".jpg")
     if kind == "still":
         if still is None or not Path(still).is_file():
             return {"ok": False, "code": "JUDGE_NO_STILL", "reason": "--still must be the take image"}
