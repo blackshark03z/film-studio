@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from studio_face.characters import extras_last, is_extra   # neutral package (import boundary)
+from studio_face import readable_insert as _readable_insert
 
 try:
     from . import dialogue_budget as _budget
@@ -1198,6 +1199,7 @@ class ScreenplayCompiler:
         g3_charge = _causal.read_charge(treatment_dir) if g3_on else {}
         addressee_on = (bible.get("world_rules") or {}).get("addressee_v1") is True   # default OFF
         scene_boundary_on = (bible.get("world_rules") or {}).get("scene_boundary_v1") is True   # default OFF
+        readable_insert_on = _readable_insert.enabled(bible)   # readable_insert_v1, default OFF
         persona_on = (bible.get("world_rules") or {}).get("persona_v1") is True   # default OFF
         # shot_design_v1 (WP D1, default OFF): no bible trait / habit lines; one appearance line per face in frame
         sd_on = (bible.get("world_rules") or {}).get("shot_design_v1") is True
@@ -2033,6 +2035,10 @@ class ScreenplayCompiler:
             transition_out_raw = str(b.get("transition_out") or "").strip()
             if transition_out_raw:
                 shots[-1]["transition_out"] = transition_out_raw
+            if readable_insert_on:   # readable_insert_v1: the planned insert rides on its host shot (default OFF)
+                _ins = _readable_insert.spec(b)
+                if _ins:
+                    shots[-1][_readable_insert.FIELD] = _ins
             if scene_boundary_on:   # scene_boundary_v1: what the shared scene boundary reads from the beat (default OFF)
                 shots[-1]["scene_transition_in"] = str(b.get("transition_in") or "cut")
                 shots[-1]["scene_card_overlay_authored"] = authored_scene_card or None
