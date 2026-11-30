@@ -334,6 +334,13 @@
   {
    "file": "src/muse_studio/core/shot_design.py",
    "kind": "IMPORT",
+   "name": "take_chaining@_tc",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 10; WP SO1 in-run hand-off reuses the take_chaining helpers apply imports, removed by R6",
+   "wp": "R6"
+  },
+  {
+   "file": "src/muse_studio/core/shot_design.py",
+   "kind": "IMPORT",
    "name": "take_chaining@apply",
    "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 10; today's hit, removed by R6",
    "wp": "R6"

@@ -1,0 +1,928 @@
+{
+ "feed": {
+  "approvals": "{\"at\": \"2027-01-15T08:00:00Z\", \"id\": \"S1\", \"kf_verdict\": {\"notes\": [\"why\"], \"path\": \"<TMP>\\\\film\\\\stills\\\\S1_1.png\", \"shot_id\": \"S1\", \"slot_id\": \"S1\", \"verdict\": \"PASS\"}, \"kind\": \"still\", \"sha256\": \"dcf2f8ee5b60270e567af71cee08a0b9310675acb7524b508e5be7f1ea8fec3c\", \"signed\": \"<SIGNED>\", \"take\": \"<TMP>\\\\film\\\\stills\\\\S1_1.png\"}\n{\"at\": \"2027-01-15T08:00:00Z\", \"id\": \"S3\", \"kf_verdict\": {\"notes\": [\"why\"], \"path\": \"<TMP>\\\\film\\\\stills\\\\S3_3.png\", \"shot_id\": \"S3\", \"slot_id\": \"S3\", \"verdict\": \"PASS\"}, \"kind\": \"still\", \"sha256\": \"e9d805fba0f1dae292ea23a9c4506a22d2bab18d94fc8a735715a32928f93487\", \"signed\": \"<SIGNED>\", \"take\": \"<TMP>\\\\film\\\\stills\\\\S3_3.png\"}\n{\"at\": \"2027-01-15T08:00:00Z\", \"id\": \"S4\", \"kf_verdict\": {\"notes\": [\"why\"], \"path\": \"<TMP>\\\\film\\\\stills\\\\S4_4.png\", \"shot_id\": \"S4\", \"slot_id\": \"S4\", \"verdict\": \"PASS\"}, \"kind\": \"still\", \"sha256\": \"e0f2d77ecee40ce08d2822d54e54ee29fb5d1c9175cc9d0bac2d4b074086c6b1\", \"signed\": \"<SIGNED>\", \"take\": \"<TMP>\\\\film\\\\stills\\\\S4_4.png\"}\n{\"at\": \"2027-01-15T08:00:00Z\", \"id\": \"S2\", \"kf_verdict\": {\"notes\": [\"why\"], \"path\": \"<TMP>\\\\film\\\\stills\\\\S2_5.png\", \"shot_id\": \"S2\", \"slot_id\": \"S2\", \"verdict\": \"PASS\"}, \"kind\": \"still\", \"sha256\": \"0bd6600887e4ac453c238cb614e165a39e86b56aac1ef2b636614965d29ba8f2\", \"signed\": \"<SIGNED>\", \"take\": \"<TMP>\\\\film\\\\stills\\\\S2_5.png\"}\n",
+  "manifest": "{\n  \"shots\": [\n    {\n      \"shot_id\": \"V1\",\n      \"first_frame_path\": \"assets/setups/S1.png\",\n      \"generability\": {\n        \"level\": \"GREEN\",\n        \"reason\": \"\"\n      },\n      \"compiled_prompt\": \"Wide shot of the farm yard for V1. Opening state: the farmer stands by the gate, planned. One continuous action: the farmer walks to the well. [0-5s] he lifts the bucket.\",\n      \"characters_present\": [\n        \"C1\"\n      ],\n      \"shot_design\": {\n        \"version\": \"shot_design/1\",\n        \"opening_source\": \"planned\"\n      }\n    },\n    {\n      \"shot_id\": \"V2\",\n      \"first_frame_path\": \"assets/setups/S2.png\",\n      \"generability\": {\n        \"level\": \"GREEN\",\n        \"reason\": \"\"\n      },\n      \"compiled_prompt\": \"Wide shot of the farm yard for V2. Opening state: the farmer stands by the gate, planned. One continuous action: the farmer walks to the well. [0-5s] he lifts the bucket.\",\n      \"characters_present\": [\n        \"C1\"\n      ],\n      \"shot_design\": {\n        \"version\": \"shot_design/1\",\n        \"opening_source\": \"planned\"\n      }\n    },\n    {\n      \"shot_id\": \"V3\",\n      \"first_frame_path\": \"assets/setups/S3.png\",\n      \"generability\": {\n        \"level\": \"GREEN\",\n        \"reason\": \"\"\n      },\n      \"compiled_prompt\": \"Wide shot of the farm yard for V3. Opening state: the farmer stands by the gate, planned. One continuous action: the farmer walks to the well. [0-5s] he lifts the bucket.\",\n      \"characters_present\": [\n        \"C1\"\n      ],\n      \"shot_design\": {\n        \"version\": \"shot_design/1\",\n        \"opening_source\": \"planned\"\n      }\n    },\n    {\n      \"shot_id\": \"V4\",\n      \"first_frame_path\": \"assets/setups/S4.png\",\n      \"generability\": {\n        \"level\": \"GREEN\",\n        \"reason\": \"\"\n      },\n      \"compiled_prompt\": \"Wide shot of the farm yard for V4. Opening state: the farmer stands by the gate, planned. One continuous action: the farmer walks to the well. [0-5s] he lifts the bucket.\",\n      \"characters_present\": [\n        \"C1\"\n      ],\n      \"shot_design\": {\n        \"version\": \"shot_design/1\",\n        \"opening_source\": \"planned\"\n      }\n    }\n  ]\n}",
+  "muse_calls": [
+   [
+    "py",
+    "-m",
+    "muse_studio.cli",
+    "lane-design",
+    "<TMP>\\muse",
+    "promote",
+    "--shot-id",
+    "S1",
+    "--take",
+    "<TMP>\\film\\stills\\S1_1.png"
+   ],
+   [
+    "py",
+    "-m",
+    "muse_studio.cli",
+    "lane-design",
+    "<TMP>\\muse",
+    "promote",
+    "--shot-id",
+    "S3",
+    "--take",
+    "<TMP>\\film\\stills\\S3_3.png"
+   ],
+   [
+    "py",
+    "-m",
+    "muse_studio.cli",
+    "lane-design",
+    "<TMP>\\muse",
+    "promote",
+    "--shot-id",
+    "S4",
+    "--take",
+    "<TMP>\\film\\stills\\S4_4.png"
+   ],
+   [
+    "py",
+    "-m",
+    "muse_studio.cli",
+    "lane-design",
+    "<TMP>\\muse",
+    "promote",
+    "--shot-id",
+    "S2",
+    "--take",
+    "<TMP>\\film\\stills\\S2_5.png"
+   ],
+   [
+    "py",
+    "-m",
+    "muse_studio.cli",
+    "qc-audit",
+    "<TMP>\\muse",
+    "--no-ui-sync",
+    "--lock-wait-s",
+    "90"
+   ]
+  ],
+  "openings": null,
+  "out": [
+   {
+    "attention": "<TMP>\\film\\_autopilot\\ATTENTION.md",
+    "code": "DONE",
+    "custody_open": [],
+    "final_audit": {
+     "pass_count": 4,
+     "rc": 0,
+     "regressed": [],
+     "scoped": false
+    },
+    "final_audit_rc": 0,
+    "held": [],
+    "items": {
+     "stills": {
+      "S1": "PASS",
+      "S2": "PASS",
+      "S3": "PASS",
+      "S4": "PASS"
+     },
+     "video": {
+      "V1": "PASS",
+      "V2": "PASS",
+      "V3": "PASS",
+      "V4": "PASS"
+     }
+    },
+    "ok": true,
+    "rounds": 1,
+    "run_id": "r1",
+    "sends": 9,
+    "state_path": "<TMP>\\film\\_autopilot\\r1\\autopilot_state.json",
+    "stop_reason": ""
+   },
+   0
+  ],
+  "rounds": [
+   [
+    "ap0_stills_0"
+   ]
+  ],
+  "sent": [
+   {
+    "ids": [
+     "S1",
+     "S2",
+     "S3",
+     "S4"
+    ],
+    "kind": "stills",
+    "spec_args": [
+     "--take-index",
+     "1"
+    ],
+    "wave_id": "ap0_stills_0"
+   },
+   {
+    "ids": [
+     "S2"
+    ],
+    "kind": "stills",
+    "spec_args": [
+     "--take-index",
+     "2"
+    ],
+    "wave_id": "ap0_stills_1"
+   },
+   {
+    "ids": [
+     "V1",
+     "V3",
+     "V4"
+    ],
+    "kind": "video",
+    "spec_args": [
+     "--shot-version",
+     "1",
+     "--take-index",
+     "1"
+    ],
+    "wave_id": "ap0_video_0"
+   },
+   {
+    "ids": [
+     "V2"
+    ],
+    "kind": "video",
+    "spec_args": [
+     "--shot-version",
+     "1",
+     "--take-index",
+     "1"
+    ],
+    "wave_id": "ap0_video_1"
+   }
+  ],
+  "state": {
+   "breaker": {
+    "attn": false,
+    "dead": 0,
+    "next_probe_at": 0,
+    "open": false,
+    "opened_at": 0,
+    "probes": 0
+   },
+   "current": null,
+   "disk": {
+    "attn": false,
+    "waited_s": 0
+   },
+   "fed_waves": [],
+   "final_audit": {
+    "pass_count": 4,
+    "rc": 0,
+    "regressed": [],
+    "scoped": false
+   },
+   "final_loops": 0,
+   "held": {},
+   "jobs": {
+    "j-ap0_stills_0": {
+     "slots": [
+      "S1",
+      "S2",
+      "S3",
+      "S4"
+     ],
+     "wave": "ap0_stills_0"
+    },
+    "j-ap0_stills_1": {
+     "slots": [
+      "S2"
+     ],
+     "wave": "ap0_stills_1"
+    },
+    "j-ap0_video_0": {
+     "slots": [
+      "V1",
+      "V3",
+      "V4"
+     ],
+     "wave": "ap0_video_0"
+    },
+    "j-ap0_video_1": {
+     "slots": [
+      "V2"
+     ],
+     "wave": "ap0_video_1"
+    }
+   },
+   "metrics": {
+    "done_at": {
+     "ap0_stills_0": 1800000000.0,
+     "ap0_stills_1": 1800000000.0,
+     "ap0_video_0": 1800000000.0,
+     "ap0_video_1": 1800000000.0
+    },
+    "queued_at": {
+     "V1": 1800000000.0,
+     "V2": 1800000000.0,
+     "V3": 1800000000.0,
+     "V4": 1800000000.0
+    },
+    "still_pass_at": {
+     "S1": 1800000000.0,
+     "S2": 1800000000.0,
+     "S3": 1800000000.0,
+     "S4": 1800000000.0
+    },
+    "still_to_video_s": [
+     0.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    "variant_slots": 0
+   },
+   "processed": [
+    "ap0_stills_0",
+    "ap0_stills_1",
+    "ap0_video_0",
+    "ap0_video_1"
+   ],
+   "quota": {
+    "attn": false,
+    "probe": false,
+    "wait_s": 0,
+    "waits": 0
+   },
+   "reprobe_retry": 0,
+   "round": 1,
+   "run_id": "r1",
+   "schema": 2,
+   "sends": 9,
+   "seq": {
+    "0_stills": 2,
+    "0_video": 2
+   },
+   "state_rev": 2,
+   "stills": {
+    "S1": {
+     "attempts": 1,
+     "correction": "",
+     "moved_from": "",
+     "moved_take": 0,
+     "moved_to": "",
+     "pending": [],
+     "promoted": "<TMP>\\film\\stills\\S1_1.png",
+     "reason": "",
+     "redo": false,
+     "sent_fingerprint": "61687f50999355990cd4431ae8ce9f0afbea8a472659c5d368b80763e8bd512d",
+     "sent_fingerprint_prev": null,
+     "status": "PASS",
+     "take_index": 1,
+     "waves": [
+      "ap0_stills_0"
+     ]
+    },
+    "S2": {
+     "attempts": 2,
+     "correction": "",
+     "moved_from": "",
+     "moved_take": 0,
+     "moved_to": "",
+     "pending": [],
+     "promoted": "<TMP>\\film\\stills\\S2_5.png",
+     "reason": "",
+     "redo": false,
+     "sent_fingerprint": "61687f50999355990cd4431ae8ce9f0afbea8a472659c5d368b80763e8bd512d",
+     "sent_fingerprint_prev": "61687f50999355990cd4431ae8ce9f0afbea8a472659c5d368b80763e8bd512d",
+     "status": "PASS",
+     "take_index": 2,
+     "waves": [
+      "ap0_stills_0",
+      "ap0_stills_1"
+     ]
+    },
+    "S3": {
+     "attempts": 1,
+     "correction": "",
+     "moved_from": "",
+     "moved_take": 0,
+     "moved_to": "",
+     "pending": [],
+     "promoted": "<TMP>\\film\\stills\\S3_3.png",
+     "reason": "",
+     "redo": false,
+     "sent_fingerprint": "61687f50999355990cd4431ae8ce9f0afbea8a472659c5d368b80763e8bd512d",
+     "sent_fingerprint_prev": null,
+     "status": "PASS",
+     "take_index": 1,
+     "waves": [
+      "ap0_stills_0"
+     ]
+    },
+    "S4": {
+     "attempts": 1,
+     "correction": "",
+     "moved_from": "",
+     "moved_take": 0,
+     "moved_to": "",
+     "pending": [],
+     "promoted": "<TMP>\\film\\stills\\S4_4.png",
+     "reason": "",
+     "redo": false,
+     "sent_fingerprint": "61687f50999355990cd4431ae8ce9f0afbea8a472659c5d368b80763e8bd512d",
+     "sent_fingerprint_prev": null,
+     "status": "PASS",
+     "take_index": 1,
+     "waves": [
+      "ap0_stills_0"
+     ]
+    }
+   },
+   "stop": "",
+   "stop_reason": "",
+   "variants_sent_today": {
+    "day": "",
+    "n": 0
+   },
+   "video": {
+    "V1": {
+     "attempts": 1,
+     "last_defect": "",
+     "pending": [],
+     "qc_unv_any": false,
+     "reason": "",
+     "reg_any": true,
+     "rejected": false,
+     "route": {},
+     "sent_any": true,
+     "sent_fingerprint": "0154451f0999141a2664ebdd58c39a79fe75633fc3a0f79141abed1edeb6d2cf",
+     "sent_fingerprint_prev": null,
+     "shot_version": 1,
+     "status": "PASS",
+     "waves": [
+      "ap0_video_0"
+     ]
+    },
+    "V2": {
+     "attempts": 1,
+     "last_defect": "",
+     "pending": [],
+     "qc_unv_any": false,
+     "reason": "",
+     "reg_any": true,
+     "rejected": false,
+     "route": {},
+     "sent_any": true,
+     "sent_fingerprint": "31ce195cffce3f735c07e2e0eaf21e76bb95c1fece6ddecd67b5152772ae809b",
+     "sent_fingerprint_prev": null,
+     "shot_version": 1,
+     "status": "PASS",
+     "waves": [
+      "ap0_video_1"
+     ]
+    },
+    "V3": {
+     "attempts": 1,
+     "last_defect": "",
+     "pending": [],
+     "qc_unv_any": false,
+     "reason": "",
+     "reg_any": true,
+     "rejected": false,
+     "route": {},
+     "sent_any": true,
+     "sent_fingerprint": "a7e8773d105a8d30de0345e2ceae79905b451a545446b674b29056ab7aa28ed5",
+     "sent_fingerprint_prev": null,
+     "shot_version": 1,
+     "status": "PASS",
+     "waves": [
+      "ap0_video_0"
+     ]
+    },
+    "V4": {
+     "attempts": 1,
+     "last_defect": "",
+     "pending": [],
+     "qc_unv_any": false,
+     "reason": "",
+     "reg_any": true,
+     "rejected": false,
+     "route": {},
+     "sent_any": true,
+     "sent_fingerprint": "66d9e6820c9d4ca0cc5441a6bbc2caacaa0d47e70e4e303e96411e248191f2e8",
+     "sent_fingerprint_prev": null,
+     "shot_version": 1,
+     "status": "PASS",
+     "waves": [
+      "ap0_video_0"
+     ]
+    }
+   },
+   "wmeta": {
+    "ap0_stills_0": {
+     "ids": [
+      "S1",
+      "S2",
+      "S3",
+      "S4"
+     ],
+     "kind": "stills",
+     "round": 0,
+     "take": 1
+    },
+    "ap0_stills_1": {
+     "ids": [
+      "S2"
+     ],
+     "kind": "stills",
+     "round": 0,
+     "take": 1
+    },
+    "ap0_video_0": {
+     "ids": [
+      "V1",
+      "V3",
+      "V4"
+     ],
+     "kind": "video",
+     "round": 0,
+     "shot_version": 1,
+     "take": 1,
+     "variant": false
+    },
+    "ap0_video_1": {
+     "ids": [
+      "V2"
+     ],
+     "kind": "video",
+     "round": 0,
+     "shot_version": 1,
+     "take": 1,
+     "variant": false
+    }
+   }
+  }
+ },
+ "pull": {
+  "approvals": "{\"at\": \"2027-01-15T08:00:00Z\", \"id\": \"S1\", \"kf_verdict\": {\"notes\": [\"why\"], \"path\": \"<TMP>\\\\film\\\\stills\\\\S1_1.png\", \"shot_id\": \"S1\", \"slot_id\": \"S1\", \"verdict\": \"PASS\"}, \"kind\": \"still\", \"sha256\": \"dcf2f8ee5b60270e567af71cee08a0b9310675acb7524b508e5be7f1ea8fec3c\", \"signed\": \"<SIGNED>\", \"take\": \"<TMP>\\\\film\\\\stills\\\\S1_1.png\"}\n{\"at\": \"2027-01-15T08:00:00Z\", \"id\": \"S3\", \"kf_verdict\": {\"notes\": [\"why\"], \"path\": \"<TMP>\\\\film\\\\stills\\\\S3_3.png\", \"shot_id\": \"S3\", \"slot_id\": \"S3\", \"verdict\": \"PASS\"}, \"kind\": \"still\", \"sha256\": \"e9d805fba0f1dae292ea23a9c4506a22d2bab18d94fc8a735715a32928f93487\", \"signed\": \"<SIGNED>\", \"take\": \"<TMP>\\\\film\\\\stills\\\\S3_3.png\"}\n{\"at\": \"2027-01-15T08:00:00Z\", \"id\": \"S4\", \"kf_verdict\": {\"notes\": [\"why\"], \"path\": \"<TMP>\\\\film\\\\stills\\\\S4_4.png\", \"shot_id\": \"S4\", \"slot_id\": \"S4\", \"verdict\": \"PASS\"}, \"kind\": \"still\", \"sha256\": \"e0f2d77ecee40ce08d2822d54e54ee29fb5d1c9175cc9d0bac2d4b074086c6b1\", \"signed\": \"<SIGNED>\", \"take\": \"<TMP>\\\\film\\\\stills\\\\S4_4.png\"}\n{\"at\": \"2027-01-15T08:00:00Z\", \"id\": \"S2\", \"kf_verdict\": {\"notes\": [\"why\"], \"path\": \"<TMP>\\\\film\\\\stills\\\\S2_5.png\", \"shot_id\": \"S2\", \"slot_id\": \"S2\", \"verdict\": \"PASS\"}, \"kind\": \"still\", \"sha256\": \"0bd6600887e4ac453c238cb614e165a39e86b56aac1ef2b636614965d29ba8f2\", \"signed\": \"<SIGNED>\", \"take\": \"<TMP>\\\\film\\\\stills\\\\S2_5.png\"}\n",
+  "manifest": "{\n  \"shots\": [\n    {\n      \"shot_id\": \"V1\",\n      \"first_frame_path\": \"assets/setups/S1.png\",\n      \"generability\": {\n        \"level\": \"GREEN\",\n        \"reason\": \"\"\n      },\n      \"compiled_prompt\": \"Wide shot of the farm yard for V1. Opening state: the farmer stands by the gate, planned. One continuous action: the farmer walks to the well. [0-5s] he lifts the bucket.\",\n      \"characters_present\": [\n        \"C1\"\n      ],\n      \"shot_design\": {\n        \"version\": \"shot_design/1\",\n        \"opening_source\": \"planned\"\n      }\n    },\n    {\n      \"shot_id\": \"V2\",\n      \"first_frame_path\": \"assets/setups/S2.png\",\n      \"generability\": {\n        \"level\": \"GREEN\",\n        \"reason\": \"\"\n      },\n      \"compiled_prompt\": \"Wide shot of the farm yard for V2. Opening state: the farmer stands by the gate, planned. One continuous action: the farmer walks to the well. [0-5s] he lifts the bucket.\",\n      \"characters_present\": [\n        \"C1\"\n      ],\n      \"shot_design\": {\n        \"version\": \"shot_design/1\",\n        \"opening_source\": \"planned\"\n      }\n    },\n    {\n      \"shot_id\": \"V3\",\n      \"first_frame_path\": \"assets/setups/S3.png\",\n      \"generability\": {\n        \"level\": \"GREEN\",\n        \"reason\": \"\"\n      },\n      \"compiled_prompt\": \"Wide shot of the farm yard for V3. Opening state: the farmer stands by the gate, planned. One continuous action: the farmer walks to the well. [0-5s] he lifts the bucket.\",\n      \"characters_present\": [\n        \"C1\"\n      ],\n      \"shot_design\": {\n        \"version\": \"shot_design/1\",\n        \"opening_source\": \"planned\"\n      }\n    },\n    {\n      \"shot_id\": \"V4\",\n      \"first_frame_path\": \"assets/setups/S4.png\",\n      \"generability\": {\n        \"level\": \"GREEN\",\n        \"reason\": \"\"\n      },\n      \"compiled_prompt\": \"Wide shot of the farm yard for V4. Opening state: the farmer stands by the gate, planned. One continuous action: the farmer walks to the well. [0-5s] he lifts the bucket.\",\n      \"characters_present\": [\n        \"C1\"\n      ],\n      \"shot_design\": {\n        \"version\": \"shot_design/1\",\n        \"opening_source\": \"planned\"\n      }\n    }\n  ]\n}",
+  "muse_calls": [
+   [
+    "py",
+    "-m",
+    "muse_studio.cli",
+    "lane-design",
+    "<TMP>\\muse",
+    "promote",
+    "--shot-id",
+    "S1",
+    "--take",
+    "<TMP>\\film\\stills\\S1_1.png"
+   ],
+   [
+    "py",
+    "-m",
+    "muse_studio.cli",
+    "lane-design",
+    "<TMP>\\muse",
+    "promote",
+    "--shot-id",
+    "S3",
+    "--take",
+    "<TMP>\\film\\stills\\S3_3.png"
+   ],
+   [
+    "py",
+    "-m",
+    "muse_studio.cli",
+    "lane-design",
+    "<TMP>\\muse",
+    "promote",
+    "--shot-id",
+    "S4",
+    "--take",
+    "<TMP>\\film\\stills\\S4_4.png"
+   ],
+   [
+    "py",
+    "-m",
+    "muse_studio.cli",
+    "lane-design",
+    "<TMP>\\muse",
+    "promote",
+    "--shot-id",
+    "S2",
+    "--take",
+    "<TMP>\\film\\stills\\S2_5.png"
+   ],
+   [
+    "py",
+    "-m",
+    "muse_studio.cli",
+    "qc-audit",
+    "<TMP>\\muse",
+    "--no-ui-sync",
+    "--lock-wait-s",
+    "90"
+   ]
+  ],
+  "openings": null,
+  "out": [
+   {
+    "attention": "<TMP>\\film\\_autopilot\\ATTENTION.md",
+    "code": "DONE",
+    "custody_open": [],
+    "final_audit": {
+     "pass_count": 4,
+     "rc": 0,
+     "regressed": [],
+     "scoped": false
+    },
+    "final_audit_rc": 0,
+    "held": [],
+    "items": {
+     "stills": {
+      "S1": "PASS",
+      "S2": "PASS",
+      "S3": "PASS",
+      "S4": "PASS"
+     },
+     "video": {
+      "V1": "PASS",
+      "V2": "PASS",
+      "V3": "PASS",
+      "V4": "PASS"
+     }
+    },
+    "ok": true,
+    "rounds": 1,
+    "run_id": "r1",
+    "sends": 9,
+    "state_path": "<TMP>\\film\\_autopilot\\r1\\autopilot_state.json",
+    "stop_reason": ""
+   },
+   0
+  ],
+  "rounds": [
+   [
+    "ap0_stills_0"
+   ]
+  ],
+  "sent": [
+   {
+    "ids": [
+     "S1",
+     "S2",
+     "S3",
+     "S4"
+    ],
+    "kind": "stills",
+    "spec_args": [
+     "--take-index",
+     "1"
+    ],
+    "wave_id": "ap0_stills_0"
+   },
+   {
+    "ids": [
+     "S2"
+    ],
+    "kind": "stills",
+    "spec_args": [
+     "--take-index",
+     "2"
+    ],
+    "wave_id": "ap0_stills_1"
+   },
+   {
+    "ids": [
+     "V1",
+     "V3",
+     "V4"
+    ],
+    "kind": "video",
+    "spec_args": [
+     "--shot-version",
+     "1",
+     "--take-index",
+     "1"
+    ],
+    "wave_id": "ap0_video_0"
+   },
+   {
+    "ids": [
+     "V2"
+    ],
+    "kind": "video",
+    "spec_args": [
+     "--shot-version",
+     "1",
+     "--take-index",
+     "1"
+    ],
+    "wave_id": "ap0_video_1"
+   }
+  ],
+  "state": {
+   "breaker": {
+    "attn": false,
+    "dead": 0,
+    "next_probe_at": 0,
+    "open": false,
+    "opened_at": 0,
+    "probes": 0
+   },
+   "current": null,
+   "disk": {
+    "attn": false,
+    "waited_s": 0
+   },
+   "fed_waves": [],
+   "final_audit": {
+    "pass_count": 4,
+    "rc": 0,
+    "regressed": [],
+    "scoped": false
+   },
+   "final_loops": 0,
+   "held": {},
+   "jobs": {
+    "j-ap0_stills_0": {
+     "slots": [
+      "S1",
+      "S2",
+      "S3",
+      "S4"
+     ],
+     "wave": "ap0_stills_0"
+    },
+    "j-ap0_stills_1": {
+     "slots": [
+      "S2"
+     ],
+     "wave": "ap0_stills_1"
+    },
+    "j-ap0_video_0": {
+     "slots": [
+      "V1",
+      "V3",
+      "V4"
+     ],
+     "wave": "ap0_video_0"
+    },
+    "j-ap0_video_1": {
+     "slots": [
+      "V2"
+     ],
+     "wave": "ap0_video_1"
+    }
+   },
+   "metrics": {
+    "done_at": {
+     "ap0_stills_0": 1800000000.0,
+     "ap0_stills_1": 1800000000.0,
+     "ap0_video_0": 1800000000.0,
+     "ap0_video_1": 1800000000.0
+    },
+    "queued_at": {
+     "V1": 1800000000.0,
+     "V2": 1800000000.0,
+     "V3": 1800000000.0,
+     "V4": 1800000000.0
+    },
+    "still_pass_at": {
+     "S1": 1800000000.0,
+     "S2": 1800000000.0,
+     "S3": 1800000000.0,
+     "S4": 1800000000.0
+    },
+    "still_to_video_s": [
+     0.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    "variant_slots": 0
+   },
+   "processed": [
+    "ap0_stills_0",
+    "ap0_stills_1",
+    "ap0_video_0",
+    "ap0_video_1"
+   ],
+   "quota": {
+    "attn": false,
+    "probe": false,
+    "wait_s": 0,
+    "waits": 0
+   },
+   "reprobe_retry": 0,
+   "round": 1,
+   "run_id": "r1",
+   "schema": 2,
+   "sends": 9,
+   "seq": {
+    "0_stills": 2,
+    "0_video": 2
+   },
+   "state_rev": 2,
+   "stills": {
+    "S1": {
+     "attempts": 1,
+     "correction": "",
+     "moved_from": "",
+     "moved_take": 0,
+     "moved_to": "",
+     "pending": [],
+     "promoted": "<TMP>\\film\\stills\\S1_1.png",
+     "reason": "",
+     "redo": false,
+     "sent_fingerprint": "61687f50999355990cd4431ae8ce9f0afbea8a472659c5d368b80763e8bd512d",
+     "sent_fingerprint_prev": null,
+     "status": "PASS",
+     "take_index": 1,
+     "waves": [
+      "ap0_stills_0"
+     ]
+    },
+    "S2": {
+     "attempts": 2,
+     "correction": "",
+     "moved_from": "",
+     "moved_take": 0,
+     "moved_to": "",
+     "pending": [],
+     "promoted": "<TMP>\\film\\stills\\S2_5.png",
+     "reason": "",
+     "redo": false,
+     "sent_fingerprint": "61687f50999355990cd4431ae8ce9f0afbea8a472659c5d368b80763e8bd512d",
+     "sent_fingerprint_prev": "61687f50999355990cd4431ae8ce9f0afbea8a472659c5d368b80763e8bd512d",
+     "status": "PASS",
+     "take_index": 2,
+     "waves": [
+      "ap0_stills_0",
+      "ap0_stills_1"
+     ]
+    },
+    "S3": {
+     "attempts": 1,
+     "correction": "",
+     "moved_from": "",
+     "moved_take": 0,
+     "moved_to": "",
+     "pending": [],
+     "promoted": "<TMP>\\film\\stills\\S3_3.png",
+     "reason": "",
+     "redo": false,
+     "sent_fingerprint": "61687f50999355990cd4431ae8ce9f0afbea8a472659c5d368b80763e8bd512d",
+     "sent_fingerprint_prev": null,
+     "status": "PASS",
+     "take_index": 1,
+     "waves": [
+      "ap0_stills_0"
+     ]
+    },
+    "S4": {
+     "attempts": 1,
+     "correction": "",
+     "moved_from": "",
+     "moved_take": 0,
+     "moved_to": "",
+     "pending": [],
+     "promoted": "<TMP>\\film\\stills\\S4_4.png",
+     "reason": "",
+     "redo": false,
+     "sent_fingerprint": "61687f50999355990cd4431ae8ce9f0afbea8a472659c5d368b80763e8bd512d",
+     "sent_fingerprint_prev": null,
+     "status": "PASS",
+     "take_index": 1,
+     "waves": [
+      "ap0_stills_0"
+     ]
+    }
+   },
+   "stop": "",
+   "stop_reason": "",
+   "variants_sent_today": {
+    "day": "",
+    "n": 0
+   },
+   "video": {
+    "V1": {
+     "attempts": 1,
+     "last_defect": "",
+     "pending": [],
+     "qc_unv_any": false,
+     "reason": "",
+     "reg_any": true,
+     "rejected": false,
+     "route": {},
+     "sent_any": true,
+     "sent_fingerprint": "0154451f0999141a2664ebdd58c39a79fe75633fc3a0f79141abed1edeb6d2cf",
+     "sent_fingerprint_prev": null,
+     "shot_version": 1,
+     "status": "PASS",
+     "waves": [
+      "ap0_video_0"
+     ]
+    },
+    "V2": {
+     "attempts": 1,
+     "last_defect": "",
+     "pending": [],
+     "qc_unv_any": false,
+     "reason": "",
+     "reg_any": true,
+     "rejected": false,
+     "route": {},
+     "sent_any": true,
+     "sent_fingerprint": "31ce195cffce3f735c07e2e0eaf21e76bb95c1fece6ddecd67b5152772ae809b",
+     "sent_fingerprint_prev": null,
+     "shot_version": 1,
+     "status": "PASS",
+     "waves": [
+      "ap0_video_1"
+     ]
+    },
+    "V3": {
+     "attempts": 1,
+     "last_defect": "",
+     "pending": [],
+     "qc_unv_any": false,
+     "reason": "",
+     "reg_any": true,
+     "rejected": false,
+     "route": {},
+     "sent_any": true,
+     "sent_fingerprint": "a7e8773d105a8d30de0345e2ceae79905b451a545446b674b29056ab7aa28ed5",
+     "sent_fingerprint_prev": null,
+     "shot_version": 1,
+     "status": "PASS",
+     "waves": [
+      "ap0_video_0"
+     ]
+    },
+    "V4": {
+     "attempts": 1,
+     "last_defect": "",
+     "pending": [],
+     "qc_unv_any": false,
+     "reason": "",
+     "reg_any": true,
+     "rejected": false,
+     "route": {},
+     "sent_any": true,
+     "sent_fingerprint": "66d9e6820c9d4ca0cc5441a6bbc2caacaa0d47e70e4e303e96411e248191f2e8",
+     "sent_fingerprint_prev": null,
+     "shot_version": 1,
+     "status": "PASS",
+     "waves": [
+      "ap0_video_0"
+     ]
+    }
+   },
+   "wmeta": {
+    "ap0_stills_0": {
+     "ids": [
+      "S1",
+      "S2",
+      "S3",
+      "S4"
+     ],
+     "kind": "stills",
+     "round": 0,
+     "take": 1
+    },
+    "ap0_stills_1": {
+     "ids": [
+      "S2"
+     ],
+     "kind": "stills",
+     "round": 0,
+     "take": 1
+    },
+    "ap0_video_0": {
+     "ids": [
+      "V1",
+      "V3",
+      "V4"
+     ],
+     "kind": "video",
+     "round": 0,
+     "shot_version": 1,
+     "take": 1,
+     "variant": false
+    },
+    "ap0_video_1": {
+     "ids": [
+      "V2"
+     ],
+     "kind": "video",
+     "round": 0,
+     "shot_version": 1,
+     "take": 1,
+     "variant": false
+    }
+   }
+  }
+ }
+}
