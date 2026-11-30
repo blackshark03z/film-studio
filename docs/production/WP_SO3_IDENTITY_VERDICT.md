@@ -1,14 +1,14 @@
-# WP SO3: identity verdict on Muse (identity_v1.3)
+# WP SO3: identity verdict on Muse (identity_v1.4)
 
-**Status: identity_v1.3 (coordinator redesign, options 1+2+3) passes the G-ID bar: 0 false accepts on farmer25_orig
-positives. Flag stays default OFF. Not merged. Review: astra r1 and r2 ran (cap reached); r2's 4 High + 1 Medium are
+**Status: identity_v1.4 (coordinator redesign, options 1+2+3, plus the lift floor of §0.6) passes the G-ID bar: 0 false
+accepts on farmer25_orig positives and on the s3 S035 positive. Flag stays default OFF. Not merged. Review: astra r1 and r2 ran (cap reached); r2's 4 High + 1 Medium are
 fixed with failing-first tests but those fixes are NOT externally reviewed, and 7093875b (advisory floor, found by the
-replay) was never astra-reviewed.**
+replay) was never astra-reviewed. The coordinator reviews the r2 fixes, 7093875b and the v1.4 commit at merge (no r3).**
 
 - Branch: `claude/wp-so3-identity-2bd717` (base 3f2731fb). origin/main not merged (SO1 merges first).
 - Flag `world_rules.identity_verdict_v1` stays default OFF. With the flag OFF, behaviour is byte-identical (tested).
 - Spec: `STAGE_OPTIMIZATION_20261130.md` §4.1 and the SO3 row; `RULE_SCOPE_AUDIT.md` Q1 and test 13.
-- §0 is the current result. §1–6 are the v1.1 history (bar FAILED there), kept for the record.
+- §0 is the current result (§0.1–0.5 = v1.3, §0.6 = the v1.4 change and its rerun, which supersedes §0.3–0.4). §1–6 are the v1.1 history (bar FAILED there), kept for the record.
 
 ## 0. identity_v1.3: the redesign and its G-ID rerun
 
@@ -116,6 +116,50 @@ held on a non-lead character only 2 (S514, S518).
   7093875b (advisory floor) have no external review.** The coordinator decides on an r3.
 - Prompts and outputs: `so3_gid/astra_r1_*.md`, `so3_gid/astra_r2_*.md`.
 
+### 0.6 identity_v1.4: lift floor after the S035 false accept (commit 84626303)
+
+The tech lead's delegated review of the v1.3 movers sheet: S054, S053, S017, S044 = same man (accepted); **S035
+(s3, batch a53bc9b9e522) = OFF-IDENTITY**, a false accept (it lifted on 3 quality samples, the minimum).
+
+Change (tightening only, no threshold loosened):
+- `LIFT_MIN_QUALITY_SAMPLES = 5`: an old-gate REJECT lifts to PASS only on >= 5 quality samples. With 3-4 it is held:
+  IDENTITY_INCONCLUSIVE, reason `lift_too_few_quality_samples` (signed judge). An old PASS still needs only 3.
+- `IDV1_VERSION = identity_v1.4`, so stored v1.3 results are re-held on rejudge (test parametrised with v1.3).
+- Tests: `test_s035_an_old_reject_on_three_or_four_quality_samples_is_held_not_lifted` (3 and 4 held, 5 lifts) and the
+  property test now asserts movers have >= 5 quality samples (counted independently from the generated kinds). Both
+  fail on the a00610c0 module and pass at 84626303.
+- G-ID labels: S035 take a53bc9b9e522 added as POS_DRIFT (s3).
+
+G-ID rerun at 84626303 (`gid_v14.jsonl`, 217 takes, 0 sends):
+
+| sid | set | label | old | v1.3 | v1.4 | reason | quality n |
+|---|---|---|---|---|---|---|---|
+| S510 | orig | POS_KF | REJECT | REJECT | **REJECT** | quality_run_below_min | 10 |
+| S602 | orig | POS_DRIFT | REJECT | REJECT | **REJECT** | quality_median_below_min | 4 |
+| S604 | orig | POS_DRIFT | PASS | PASS | PASS | old miss, unchanged | 4 |
+| S035 | s3 | POS_DRIFT | REJECT | PASS | **REJECT** | lift_too_few_quality_samples | 3 |
+
+**Bar: PASS** (no POS_* row in any set moves from non-pass to pass-like; S604 unchanged).
+
+S035 ends as REJECT, not IDENTITY_INCONCLUSIVE: its lead is advisory (`lead_face_required: false`). In v1.3 the PASS
+track skipped the advisory step; held now, the old advisory rule runs and finds a large off-identity face run, so the
+take REJECTs exactly as the old gate did. slice1 S052b (also advisory, 4 quality samples) goes the same way. Only two
+takes changed between v1.3 and v1.4: S035 and S052b, PASS -> REJECT.
+
+s3 REJECT -> PASS movers at v1.4 (all accepted by the tech lead's sheet review):
+
+| sid | old median | quality n | q median | still median |
+|---|---|---|---|---|
+| S054 | 0.475 | 9 | 0.480 | 0.563 |
+| S044 | 0.328 | 5 | 0.492 | 0.538 |
+| S053 | 0.505 | 9 | 0.498 | 0.570 |
+| S017 | 0.551 | 15 | 0.580 | 0.645 |
+
+slice1 movers at v1.4: S052b (the other take, q 9) and S044 (q 5). Unlabelled.
+
+IDENTITY_INCONCLUSIVE = **76 of 217** (unchanged: the two v1.4 changes became REJECT, not holds). Split as in §0.4:
+12 new holds (10 old PASS + 2 old UNVERIFIED_BY_DESIGN), 54 old REJECT (shifted), 10 old SMALL_FACE (already load).
+
 ## 1. (v1.1 history) G-ID replay: known positives (farmer25_orig, 0 sends, CPU)
 
 The replay re-ran the stored takes through two gates:
@@ -222,14 +266,14 @@ Full replay: 217 rows written (candidates without a usable batch were skipped), 
 
 - `src/studio_face/face_identity.py` (+481): identity_v1.3 judge (`judge_identity_track` quality-only + masked reruns,
   portrait median floor, `_quality_run`), `judge_take` old-verdict floors (G4, advisory), sticky stale `rejudge`,
-  `IDV1_VERSION`, signed-still refs (`signed_stills_for_project`, `_sha256` cache on path+mtime+size), own-KF and
+  `IDV1_VERSION`, `LIFT_MIN_QUALITY_SAMPLES` (v1.4), signed-still refs (`signed_stills_for_project`, `_sha256` cache on path+mtime+size), own-KF and
   lineage exclusion (`_lineage`, `CHAIN_EDGES_KEY`), `still_candidates_from_shots` / `still_candidates_for_project`.
 - `src/muse_studio/core/film_qc_engine.py` (+5): IDENTITY_INCONCLUSIVE -> `DEFECT_IDENTITY_INCONCLUSIVE`.
 - `src/muse_studio/cli.py` (+41): `_identity_v1_on`; `_with_face_gate` passes `identity_v1=`, `still_candidates` and
   `signed_stills`; `_qc_audit` reason IDENTITY_INCONCLUSIVE with `inconclusive_takes`; promote-take pins
   `identity_release` and the trim window.
 - `src/film_pipeline/agentic/lane_autopilot.py` (+7): final_audit FLAGs IDENTITY_INCONCLUSIVE (0 sends).
-- `tests/test_so3_identity_verdict.py` (+683): 67 tests (incl. the property test and the r1/r2/S027 regressions);
+- `tests/test_so3_identity_verdict.py`: 69 tests (incl. the property test and the r1/r2/S027 regressions);
   legacy comparisons load face_identity from 3f2731fb via `git show`.
 
 ## 8. Tests
@@ -238,9 +282,9 @@ Full replay: 217 rows written (candidates without a usable batch were skipped), 
 python -m pytest -q -p no:cacheprovider tests/test_rule_scope_guards.py tests/test_provider_boundary_*.py \
   tests/test_so3_identity_verdict.py tests/test_gap_g4_take_qc.py tests/test_s1_autopilot.py \
   src/muse_studio/tests/test_face_identity_gate.py src/muse_studio/tests/test_qc_auto_review.py
--> 315 passed, 11 xfailed in 62.91s   (at a00610c0)
+-> 317 passed, 11 xfailed in 55.63s   (at 84626303)
 python -m pytest -q -p no:cacheprovider tests/test_so3_identity_verdict.py
--> 67 passed in 35.63s
+-> 69 passed in 15.59s
 G-ID replay: python gid_replay.py <worktree> gid_v13.jsonl ; python tab.py gid_v13.jsonl   (so3_gid/, 0 sends)
 ```
 
@@ -255,14 +299,15 @@ The invariants are each covered by a test:
 
 ## 9. Open defects
 
-- r2 fixes (a00610c0) and 7093875b have no external review (astra cap reached, r2 ended with Highs). Coordinator's call
-  on an r3 before the flag goes on.
-- No s3 Owner labels: the 5 s3 movers (and 3 slice1 movers) are unverified; S035 (q = 3) looks weakest on the sheet.
+- r2 fixes (a00610c0), 7093875b and the v1.4 lift floor (84626303) have no external review (astra cap reached). The
+  coordinator reviews them at merge.
+- s3 labels: only the tech lead's sheet review (S035 off-identity, 4 movers accepted). slice1 movers are unlabelled.
+- A lift on exactly 5 quality samples (S044, s3 and slice1) is the new edge; no labelled case tests it yet.
 - The replay judges whole takes (`needed_s=None`); the kept-window path is covered only by unit/property tests.
 - Judge load: 12 new holds (10 old PASS + 2 old UNVERIFIED_BY_DESIGN) out of 217 takes; 54 old REJECTs become holds.
 - Residual cache risk: a still rewritten with the same mtime and size keeps its old sha (and signed status).
 - ruff is not installed in this environment, so lint was not run.
-- origin/main not merged (SO1 merges first). The report gives the final tip sha (doc-only commit after a00610c0).
+- origin/main not merged (SO1 merges first). Code tip 84626303; the report gives the final tip sha (doc commit).
 - Replay data, scripts, astra prompts/outputs and the contact sheet are in `local_422d2b37.../so3_gid/`
-  (`gid_v13.jsonl`, `gid_v13_table.txt`, `tab.py`, `sheet.py`, `gid_replay.py`, `s3_movers_sheet_v13.jpg`); v1.1 data
+  (`gid_v14.jsonl`, `gid_v14_table.txt`, `gid_v13.jsonl`, `gid_v13_table.txt`, `tab.py`, `sheet.py`, `gid_replay.py`, `s3_movers_sheet_v13.jpg`); v1.1 data
   (`gid.jsonl`, `ablate.jsonl`) stays there too.
