@@ -158,16 +158,20 @@ def _req_path(req: Any) -> str:
         return ""
 
 
-_SAFE_SEGMENT = re.compile(r"^(?:v\d{1,2}|[a-z][a-z_-]{0,24})$")
+_SAFE_SEGMENTS = frozenset({"api", "upload", "uploads", "file", "files", "part", "parts", "chunk", "chunks", "attachment",
+                            "attachments", "session", "sessions", "ping", "poll", "status", "health", "chat", "chats",
+                            "message", "messages", "media", "assets", "asset", "blob", "blobs", "multipart", "complete",
+                            "init", "start", "finish", "events", "event", "track", "log", "logs", "analytics"})
+_SAFE_SEGMENT = re.compile(r"^v\d{1,2}$")
 
 
 def _mask_path(path: str) -> str:
-    """The receipt form of a URL path: only plain lowercase words and ``vN`` segments survive, anything else (an id, a
-    session token, mixed-case or digit-bearing text) becomes ``<id>``; ``;params`` are dropped; capped at 200 chars."""
+    """The receipt form of a URL path: only a small allowlist of generic route words and ``vN`` segments survive,
+    anything else (an id, a session token, any other word) becomes ``<id>``; ``;params`` are dropped; capped at 200."""
     out = []
     for seg in str(path or "").split("/"):
         seg = seg.split(";", 1)[0]
-        out.append(seg if not seg or _SAFE_SEGMENT.match(seg) else "<id>")
+        out.append(seg if not seg or seg in _SAFE_SEGMENTS or _SAFE_SEGMENT.match(seg) else "<id>")
     return "/".join(out)[:200]
 
 
@@ -231,12 +235,12 @@ def make_upload_probe(page: Any, file_name: str, min_body_bytes: Optional[int] =
                 state["qual"].add(id(req))
 
     def on_response(resp: Any) -> None:
-        # Playwright emits requestfinished for HTTP errors too (413, 503...): such an upload did not succeed
+        # Playwright emits requestfinished for HTTP errors too (413, 503...) and a 3xx is not an upload that succeeded
         try:
             req, status = resp.request, int(resp.status)
         except Exception:   # noqa: BLE001
             return
-        if status >= 400 and id(req) in state["pending"]:
+        if status >= 300 and id(req) in state["pending"]:   # an error, or a redirect (e.g. to a login page)
             state["bad"].add(id(req))
 
     def on_finished(req: Any) -> None:

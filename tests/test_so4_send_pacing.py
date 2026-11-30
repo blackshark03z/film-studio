@@ -457,13 +457,20 @@ def test_upload_probe_receipt_masks_path_segments_that_may_be_credentials():
     assert probe.evidence()["ignored"][0]["path"] == "/ping/<id>"
 
 
+def test_upload_probe_receipt_path_keeps_only_known_route_words():
+    page, probe, _ = _sized_probe(10)
+    tok = _SizedReq("https://muse.example/api/upload/session/abcdefghijklmnop", body=50)   # an all-lowercase token
+    _run(page, probe, ("request", tok), ("requestfinished", tok))
+    assert probe.evidence()["matched"]["path"] == "/api/upload/session/<id>"
+
+
 class _Resp:
     def __init__(self, req, status: int) -> None:
         self.request, self.status = req, status
 
 
 def test_upload_probe_http_error_response_is_a_failed_upload_not_evidence():
-    for status in (413, 503):
+    for status in (302, 413, 503):   # a redirect (to a login page) is no success either
         page, probe, _ = _sized_probe(10)
         up = _SizedReq("https://muse.example/api/upload", method="PUT", body=50)
         page.handlers["request"](up)

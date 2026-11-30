@@ -97,6 +97,21 @@ python -m pytest -q -p no:cacheprovider tests/test_so4_send_pacing.py tests/test
 python -m pytest -q -p no:cacheprovider tests/test_so2_inrun_judge.py
 ```
 
+## Codex round 2 (last allowed round): fixed and open
+
+Fixed: receipt path mask is now an allowlist of generic route words + `vN` (any other segment is `<id>`); a 3xx response
+(redirect to login) fails the upload like >= 400; the autopilot re-sends a still whose approval was refused with
+`KF_LEAD_FACE_WEAK` under the attempt cap (like `TAKE_REJECTED`), and the cap keeps that reason; the QC byte-identity tests
+pin `AFP_PACING_REPROBE_V1=0` (they check the old plan shape).
+
+Open (not fixed, flagged by round 2):
+- Judge: a proposal saved before so2.2 and resumed is not re-parsed (last-key-wins JSON, extra checks) before apply. Judge
+  flag is OFF, so nothing is exposed today; re-validate saved proposals through `parse` before turning SO2 on.
+- `lane_autopilot._plan_accounts` falls back to the full account list when every account is in `_probe_excluded`, so an
+  all-fail re-probe wave puts the failed accounts back (pre-existing fallback, now reached by default).
+- Precheck, shared `keyframe_key`: when two shots share a key and the compiler binds one of them to its own still, the
+  precheck still measures the candidate for both. Precheck is OFF by default; refine before turning it on.
+
 ## Open defects / next
 
 - The 7 INCONCLUSIVE slice 2 items still need an agent decision (judge cannot read small / turned faces). A release path
