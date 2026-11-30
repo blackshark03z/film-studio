@@ -71,8 +71,11 @@ Two commits, in this order, so R2 lands under the R0 guards:
 - [x] R2 old manifests give identical QC verdicts: `test_old_manifests_give_identical_dialogue_qc` compares 9 old-shape
   cases with `golden/spoken_line_old_shape_qc.json`, written on base code before any R2 src edit (commit 2da34bfc);
   passes after the R2 edits.
-- [x] R2 WER threshold unchanged, only the reference text: no threshold line in the diff; `test_qc_scores_the_clean_line_and_keeps_the_threshold`
-  (S053 take: old shape WER > 0.2 and fails; clean line WER 0.0 and passes; a really wrong take still fails against the clean line).
+- [x] R2 WER threshold unchanged, only the reference text: `git diff 87202d0c..HEAD -- src/muse_studio/core/film_qc_engine.py` holds
+  no threshold or WER-maths line (import + `spoken = expected_spoken_text(shot_spec, expected_dialogue)` + 2 call sites).
+  `test_qc_scores_the_clean_line_and_keeps_the_threshold` shows the effect (S053 take: old shape WER > 0.2 and fails; clean
+  line WER 0.0 and passes; a really wrong take still fails against the clean line); it does not pin the numeric threshold.
+- [x] The old path is identical by construction: when no clean line applies, QC scores the very `expected_dialogue` it built before.
 - [x] Subtitle and burned-text bans untouched: `test_subtitle_ban_survives_in_every_prompt` + `test_burned_text_exposure.py` pass.
 - [x] No Gemini/agy calls, no Muse sends, no `lane_autopilot.py`/`broker*`/`headless_muse_client.py` edit (git diff names only the 4 src files + spoken_line.py).
 
@@ -89,6 +92,8 @@ The 2 xfails are guard tests 11 and 12 (strict, R6 acceptance).
   `src/muse_studio/tests/test_spoken_line_contract.py`, `src/muse_studio/tests/golden/spoken_line_old_shape_qc.json` (R2).
 - Existing projects: a re-run of `preprod finish` (or any re-merge) adds `spoken_line` to beats that carry a direction;
   manifests already compiled keep no field and keep scoring as before until recompiled.
+- Other WER/ASR consumers: `verify_native_dialogue` and `find_repeated_copy` are called only from `evaluate_generated_clip`
+  (grep over `src/`, no other file); `jiwer` is imported only in `film_qc_engine.py`.
 - Open items: (1) rating-cache half of guard test 11 is not asserted (no route-keyed cache exists to assert against; R6);
   (2) the `wp` labels in the allow-list are first estimates by file/name; (3) the compiled prompt still carries the
   stage direction to the video model; (4) regenerate the golden snapshot only on known-old code

@@ -54,9 +54,14 @@ def clean_spoken_line(text: Any) -> str:
     return out.strip(" \"“”")   # a line that was only wrapped in quotes around a direction
 
 
-def expected_spoken_text(shot: Mapping[str, Any]) -> str:
-    """The reference text QC scores the ASR transcript against."""
-    dialogue = str(shot.get("dialogue") or shot.get("dialogue_text") or "").strip()
+def expected_spoken_text(shot: Mapping[str, Any], fallback: Any = None) -> str:
+    """The reference text QC scores the ASR transcript against.
+
+    ``fallback`` is what the caller already scored before R2; it is returned as is whenever the clean line does not
+    apply, so the old path is identical by construction.
+    """
+    dialogue = (str(shot.get("dialogue") or shot.get("dialogue_text") or "").strip()
+                if fallback is None else fallback)
     clean = shot.get("spoken_line")
     if (isinstance(clean, str) and _tokens(clean) and shot.get("dialogue")
             and shot.get("spoken_line_src") == source_key(shot["dialogue"])):
