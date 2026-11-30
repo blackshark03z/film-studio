@@ -263,7 +263,7 @@ def test_s035_an_old_reject_on_three_or_four_quality_samples_is_held_not_lifted(
     for n_quality, want in ((3, "IDENTITY_INCONCLUSIVE"), (4, "IDENTITY_INCONCLUSIVE"), (5, "PASS")):
         clean = set(range(7, 7 + n_quality))            # the low run (4-6) and every other sample are blurred
         it = iter(range(100))
-        r = gate(S510_LIKE, on_ctx(), faces=lambda s: face(s, sharp=50.0 if next(it) in clean else 5.0))
+        r = gate(S510_LIKE, on_ctx(), faces=lambda s, it=it, clean=clean: face(s, sharp=50.0 if next(it) in clean else 5.0))
         ch = r["characters"]["CHAR_A"]
         assert ch["quality_samples"] == n_quality and r["status"] == want, (n_quality, r["status"], ch["reason"])
         if want != "PASS":
@@ -274,8 +274,8 @@ def test_old_small_face_hold_is_never_promoted_to_pass():
     sims = [0.7, 0.7, 0.7, 0.7, 0.3, 0.3, 0.3, 0.3]
     hrs = [0.3] * 4 + [0.05] * 4                           # the drift is on tiny faces only
     samples = [(0.25 + 0.5 * i, s, None) for i, s in enumerate(sims)]
-    heights = [[t, h] for (t, _, _), h in zip(samples, hrs)]
-    quality = [[t, 0.9, h, 50.0, 0.0, 0] for (t, _, _), h in zip(samples, hrs)]
+    heights = [[t, h] for (t, _, _), h in zip(samples, hrs, strict=True)]
+    quality = [[t, 0.9, h, 50.0, 0.0, 0] for (t, _, _), h in zip(samples, hrs, strict=True)]
     old = fi.judge_face_track(samples, heights=heights, kf_anchor_cos=0.99)
     assert old["status"] == "INCONCLUSIVE_SMALL_FACE"
     new = fi.judge_identity_track(samples, quality, heights=heights, kf_anchor_cos=0.99)
@@ -305,7 +305,7 @@ def test_pass_set_is_a_subset_by_construction():
                                                    else bad, 0.08))), 3) for i, k in enumerate(kinds)]
         needed = rng.choice([None, None, 2.0, 4.0])
         frs = [(0.25 + 0.5 * i, (0.25 + 0.5 * i, x)) for i, x in enumerate(sims)]
-        kmap = {t: k for (t, _), k in zip(frs, kinds)}
+        kmap = {t: k for (t, _), k in zip(frs, kinds, strict=True)}
 
         def faces_fn(fr, kmap=kmap):
             return [] if fr[1] is None else [face(fr[1], **spec[kmap[fr[0]]])]
@@ -324,12 +324,12 @@ def test_pass_set_is_a_subset_by_construction():
         ch = new["characters"]["CHAR_A"]
         assert old["status"] == "REJECT" and ch["status"] == "PASS", (sims, kinds, old["status"], ch["status"])
         assert ch["quality_samples"] >= fi.LIFT_MIN_QUALITY_SAMPLES and ch["quality_median"] >= fi.FACE_ID_MIN
-        ok_used = sum(1 for (t, (_, x)), k in zip(frs, kinds) if x is not None and k == "ok" and (needed is None or t < needed))
+        ok_used = sum(1 for (t, (_, x)), k in zip(frs, kinds, strict=True) if x is not None and k == "ok" and (needed is None or t < needed))
         assert ok_used >= fi.LIFT_MIN_QUALITY_SAMPLES, (sims, kinds)
-        q = [(t, x, None) for (t, (_, x)), k in zip(frs, kinds) if x is not None and k == "ok"]
+        q = [(t, x, None) for (t, (_, x)), k in zip(frs, kinds, strict=True) if x is not None and k == "ok"]
         # the old rules on the full sequence with every low NON-quality sample removed must not reject
         masked = [(t, x if x is None or x >= fi.FACE_ID_MIN or k == "ok" else None, None)
-                  for (t, (_, x)), k in zip(frs, kinds)]
+                  for (t, (_, x)), k in zip(frs, kinds, strict=True)]
         assert fi.judge_face_track(masked, needed_s=needed)["status"] != "REJECT", (sims, kinds)
         assert fi.judge_face_track(q, needed_s=needed)["status"] != "REJECT", (sims, kinds)
         run = fi._quality_run(q, fi.FACE_ID_MIN)
@@ -431,9 +431,9 @@ def test_both_flags_measure_profiles_and_keep_the_g4_reject():
 
 def test_a_g4_reject_is_never_held_and_then_advised_away():
     ts = [0.25, 0.75, 1.25, 1.75]
-    tracks = {"CHAR_A": [(t, x, None) for t, x in zip(ts, [0.3, None, 0.3, None])],
+    tracks = {"CHAR_A": [(t, x, None) for t, x in zip(ts, [0.3, None, 0.3, None], strict=True)],
               "CHAR_B": [(t, 0.6, None) for t in ts]}
-    heights = {"CHAR_A": [[t, 0.3 if x else None] for t, x in zip(ts, [1, 0, 1, 0])], "CHAR_B": [[t, 0.2] for t in ts]}
+    heights = {"CHAR_A": [[t, 0.3 if x else None] for t, x in zip(ts, [1, 0, 1, 0], strict=True)], "CHAR_B": [[t, 0.2] for t in ts]}
     quality = {"CHAR_A": [], "CHAR_B": [[t, 0.9, 0.2, 50.0, 0.0, 0] for t in ts]}
     r = fi.judge_take(tracks, needed_s=None, lead="CHAR_A", heights=heights, advisory=["CHAR_A"], gap_g4_v1=True,
                       identity_v1=True, quality=quality)
