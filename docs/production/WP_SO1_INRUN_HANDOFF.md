@@ -146,6 +146,47 @@ judge that rejects/replaces a still simply changes the sha and the hand-off re-r
 | 8 | Resume can describe twice | Fixed: text file written before any apply. A kill before the text file is written can still repeat one describe (accepted). |
 | 9 | Synchronous describe stalls scheduling | Accepted, bounded cost: ≤4 parallel describes, ≤2 passes per pick, `self.lock` held meanwhile (other workers' feeds wait for it). Only picks with newly promoted stills pay it. |
 
-## 5. Handoff
+## 5. Handoff (2026-11-30)
 
-(filled after the round-2 review)
+**State.** Implementation + tests committed: d5ad575c (flag-OFF golden), 145d83e4 (Muse side), 2c7ead89 (autopilot
+side). No push / merge / rebase. Codex astra **round 2 did not finish**: the workspace ran out of credits mid-review
+(`ERROR: Your workspace is out of credits`, script exit 1, no report). Round 2 is still owed (cap: 1 round left).
+
+**Decisions + why.**
+- Dispatch identity enforced at `lane-design spec` (pin), not only in `build()`: the spec reads the live manifest
+  later than `build()` (r1 #2); the pin covers spares and resumed waves too.
+- Hand-off synchronous inside `pick()`: the runner pulls once per state change; async completion would wait for an
+  unrelated wave (r1 #9 cost accepted, bounded).
+- Text file before apply: makes resume reuse the model output (r1 #8).
+- `Ctx.handoff_on = False` class default: tests (and any caller) that build a Ctx with `__new__` must not crash.
+- Kill/resume tests run in round mode: a kill inside a streaming feed makes the fake runner re-send the stills wave
+  (new bytes → a new describe is correct there), which would not test the hand-off cut.
+
+**Files.** `src/muse_studio/core/shot_design.py`, `src/muse_studio/core/screenplay_compiler.py`,
+`src/muse_studio/cli.py`, `src/film_pipeline/agentic/lane_autopilot.py`, `tests/test_so1_handoff_muse.py`,
+`tests/test_so1_inrun_handoff.py`, `tests/so1_scenario.py`, `tests/fixtures/so1_flag_off_golden.json`,
+`tests/fixtures/so1_slice_still_order.json`, this doc.
+
+**Open (leads from the unfinished r2; Codex was probing these when it stopped — not confirmed):**
+1. Spec TOCTOU: `handoff_pin_check` reads the manifest via `tc._load_manifest`, the spec slots via `lp.load_shots`;
+   a design change between the two reads could pair a checked pin with a newer prompt/frame (Codex: "two places where
+   the frame can change between verification and use").
+2. `handoff_apply` with a sent design whose record has no `frame_sha256` (legacy/held) — check the result is HELD and
+   nothing is written.
+3. `describe_openings` (manual, flag on) on a first-frame-chain-applied shot may write the openings row from the
+   chain frame instead of the shot's own still.
+4. `_handoff_patch` on a chain-applied anchorless prompt — check the opening lands once and `_strip_chain` restores.
+Next step: run astra r2 (same prompt: shared notes `SO1_codex_r2_prompt.md`, scope Q1–Q6, stop rule "no High in scope") on a
+workspace with credits, fix the confirmed findings, re-run the tests below.
+
+**Slice replay results.** `test_real_slice_promote_order_binds_each_shot_once[feed|pull]`: 16/16 videos PASS, each
+bound exactly once to its promoted still (16 BOUND applies, 16 describes), every send bound, promote groups leave in
+order. Synthetic replays (3 orders × 2 modes) pass and keep the flag-OFF send order.
+
+**Tests.**
+`python -m pytest -q -p no:cacheprovider tests/test_so1_inrun_handoff.py tests/test_so1_handoff_muse.py` →
+all pass (25 + 18).
+Regression (22 files incl. s1/ap1/chain/lane_runner/shot_design/provider-boundary/compiler): 994 passed, 3 skipped,
+2 failed — both `test_lane_runner.py::test_speed_t_flag_off_plan_summary_and_timings_are_byte_identical_to_main`,
+which execs `git show main:lane_runner.py`; main now has SO4 (`send_pacing`), absent on this branch →
+ImportError. Not caused by SO1; goes away after a rebase/merge onto main.
