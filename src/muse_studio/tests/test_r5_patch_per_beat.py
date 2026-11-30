@@ -566,3 +566,42 @@ def test_b5_answers_keep_their_good_ops(n):
     nb, nbeats, _, errs = pd.apply_ops(bible, beats, red["kept"], pd._segments(B5), fact_source=pd._fact_source(B5))
     assert errs == []
     assert rv._must_show_cover(nbeats, nb)[0]["covers"]
+
+
+def _director_alternating():
+    """Attempt 1 adds a RED beat text, attempt 2 a bad prop instead, attempt 3 is clean (b5pb2 B012 shape)."""
+    tries = []
+
+    def director(P, rnd, prompt):
+        tries.append(prompt)
+        ans = _director_fix(P, rnd, prompt)
+        bad = _bad_extra(P)
+        if len(tries) == 1:
+            ans["ops"] = ans["ops"] + bad[:1]
+        elif len(tries) == 2:
+            ans["ops"] = ans["ops"] + bad[1:]
+        return ans
+    return director, tries
+
+
+@pytest.mark.parametrize("flag", [True, None])
+def test_director_retry_keeps_every_earlier_rejection_binding(tmp_path, no_fact_audit, monkeypatch, flag):
+    P, segs, man = _prepared(tmp_path)
+    director, tries = _director_alternating()
+    lines = []
+    real_wait = pd._wait
+
+    def wait(info, stage, tasks, note=""):
+        lines.extend(pd.wait_lines({"stage": stage, "tasks": tasks}))
+        return real_wait(info, stage, tasks, note)
+    monkeypatch.setattr(pd, "_wait", wait)
+    pd.auto_run(P, _flagged(_fake_model(P, segs, man, director=director), flag))
+    assert len(tries) == 3, len(tries)
+    if flag:
+        third = tries[2].split("## Earlier answers REJECTED", 1)
+        assert len(third) == 2 and "B0" in third[1] and "RED" in third[1]   # attempt 1's RED beat, still binding
+        assert any("rejected earlier (do not bring back)" in line and "RED" in line for line in lines)
+    else:   # flag off: the task shows only the latest rejection, as today
+        assert "Earlier answers REJECTED" not in tries[2]
+        assert not any("rejected earlier" in line for line in lines)
+        assert "director_reject_hist" not in _load(P, "preprod/director/auto_state.json")

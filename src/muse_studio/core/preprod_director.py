@@ -1699,7 +1699,8 @@ PATCH_ONLY = ("## Patch only", "",
 
 def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[str, Any]],
                         rejected: Sequence[str] = (), max_rounds: int = MAX_ROUNDS,
-                        prev_answer: Optional[Path] = None, kept_note: Optional[str] = None) -> Path:
+                        prev_answer: Optional[Path] = None, kept_note: Optional[str] = None,
+                        earlier: Sequence[str] = ()) -> Path:
     project_dir = Path(project_dir)
     beats = P._read_json(project_dir / "beats.json")
     bible = P._read_json(project_dir / "story_bible.json")
@@ -1772,6 +1773,10 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
             lines += [f"Your previous answer is kept at {prev_answer}: start from it, keep its ops that are not "
                       "named below and fix only the ops named below.", ""]
         lines += [f"- {r}" for r in rejected]
+    if earlier:   # WP R5 (flag on): the task is rewritten per attempt; an earlier attempt's errors stay binding
+        lines += ["", f"## Earlier answers REJECTED ({len(earlier)} errors, still binding: do not bring any of these "
+                  "back while fixing the errors above)", ""]
+        lines += [f"- {r}" for r in earlier]
     lines += ["", *enum_lines(bible), "", *PATCH_ONLY]
     lines += ["", _RULES.format(fields=", ".join(patch_fields(bible)), caption_max=CAPTION_MAX, framings=", ".join(P.FRAMINGS),
                                 answer=director_answer(project_dir, rnd), rnd=rnd)]
@@ -2127,6 +2132,12 @@ def _per_beat_step(project_dir: Path, st: Dict[str, Any], info: Dict[str, Any], 
     if n >= MAX_REJECTS:
         return _verdict(project_dir, st, found, f"director answer r{rnd:02d} rejected {n} times "
                                                 f"({len(errs)} errors): " + " | ".join(errs))
+    # the task is rewritten with this attempt's errors only: keep every earlier one binding (b5pb2 lens B012 brought a
+    # rejected RED back on the next attempt; the director task loses its history the same way)
+    hist = st.setdefault("director_reject_hist", {}).setdefault(ans.name, [])
+    earlier = [e for e in hist if e not in errs]
+    hist.extend(e for e in errs if e not in hist)
+    _save_state(project_dir, st)
     note = None
     shown = list(errs)
     if reducible:
@@ -2137,10 +2148,11 @@ def _per_beat_step(project_dir: Path, st: Dict[str, Any], info: Dict[str, Any], 
         shown += [f"dropped ops[{i}]: {json.dumps(judged[i], ensure_ascii=False)[:400]}"
                   for d in red["dropped"] for i in d["ops"]]
     write_director_task(project_dir, rnd, live, rejected=shown, max_rounds=max_rounds, prev_answer=rej,
-                        kept_note=note)
-    return _wait(info, f"director r{rnd:02d} (rejected: {len(errs)} errors, all listed below and in the task)",
-                 [{"task": str(task), "answer": str(ans), "model": "opus", "rejected": list(shown),
-                   "previous": str(rej)}])
+                        kept_note=note, earlier=earlier)
+    t = {"task": str(task), "answer": str(ans), "model": "opus", "rejected": list(shown), "previous": str(rej)}
+    if earlier:
+        t["earlier"] = earlier
+    return _wait(info, f"director r{rnd:02d} (rejected: {len(errs)} errors, all listed below and in the task)", [t])
 
 
 def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False, audio_mode: str = "native_drama",
