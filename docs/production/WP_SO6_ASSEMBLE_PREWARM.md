@@ -162,3 +162,7 @@ worktree (it fails with `No module named muse_studio` without it; unrelated to t
   5. the `dlg_matched` unlink changed flag-OFF audio -> it now runs only with the prewarm flag ON (`fresh_matches`).
   6. flag-OFF entry points: the CLI reads only `story_bible.json` first and the API returns `flag_off` before any mkdir
      (`test_direct_prewarm_cli_without_a_manifest_and_flag_off_is_a_no_op`, `test_api_prewarm_call_with_the_flag_off_creates_nothing`).
+
+## Tip
+Code tip: `ba44ae02` (Astra r2 fixes), merged with origin/main at `f2808b8e` (docs-only merge, no code change, tests not re-run).
+This docs line is committed on top; `git log -1 claude/wp-so6-prewarm-679b8d` gives the exact tip.
