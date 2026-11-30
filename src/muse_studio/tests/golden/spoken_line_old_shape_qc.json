@@ -1,0 +1,146 @@
+{
+ "bracket_direction": {
+  "defects": [
+   "DEFECT_SILENT_DIALOGUE_TRACK: Clip có lời thoại nhưng luồng âm thanh câm (rms_dbfs=-100.00 < -55.0 dBFS)."
+  ],
+  "dialogue_qc": {
+   "expected": "[pause] I never asked you to come here tonight.",
+   "passed": true,
+   "speech_end_s": 3.6,
+   "speech_start_s": 0.5,
+   "transcript": "i never asked you to come here tonight",
+   "wer": 0.111
+  },
+  "warnings": []
+ },
+ "dialogue_text_key": {
+  "defects": [
+   "DEFECT_SILENT_DIALOGUE_TRACK: Clip có lời thoại nhưng luồng âm thanh câm (rms_dbfs=-100.00 < -55.0 dBFS)."
+  ],
+  "dialogue_qc": {
+   "expected": "Close the gate behind you, please.",
+   "passed": true,
+   "speech_end_s": 2.8,
+   "speech_start_s": 0.5,
+   "transcript": "close the gate behind you please",
+   "wer": 0.0
+  },
+  "warnings": []
+ },
+ "plain_exact": {
+  "defects": [
+   "DEFECT_SILENT_DIALOGUE_TRACK: Clip có lời thoại nhưng luồng âm thanh câm (rms_dbfs=-100.00 < -55.0 dBFS)."
+  ],
+  "dialogue_qc": {
+   "expected": "We have to leave before the water comes up.",
+   "passed": true,
+   "speech_end_s": 4.0,
+   "speech_start_s": 0.5,
+   "transcript": "we have to leave before the water comes up",
+   "wer": 0.0
+  },
+  "warnings": []
+ },
+ "plain_misheard_long": {
+  "defects": [
+   "DEFECT_DIALOGUE_MISMATCH: Lời thoại nhận diện không khớp kịch bản (WER 88.9% > 15%).",
+   "DEFECT_SILENT_DIALOGUE_TRACK: Clip có lời thoại nhưng luồng âm thanh câm (rms_dbfs=-100.00 < -55.0 dBFS)."
+  ],
+  "dialogue_qc": {
+   "expected": "We have to leave before the water comes up.",
+   "passed": false,
+   "speech_end_s": 5.2,
+   "speech_start_s": 0.5,
+   "transcript": "we have to stay here and wait for the rain to stop",
+   "wer": 0.889
+  },
+  "warnings": []
+ },
+ "repeated_short": {
+  "defects": [
+   "DEFECT_REPEATED_LINE: dòng thoại bị lặp liền nhau (2 từ, copy 2 bắt đầu 1.30s ngay sau copy 1) — không cắt tách được.",
+   "DEFECT_SILENT_DIALOGUE_TRACK: Clip có lời thoại nhưng luồng âm thanh câm (rms_dbfs=-100.00 < -55.0 dBFS)."
+  ],
+  "dialogue_qc": {
+   "expected": "The bet?",
+   "mode": "short_line",
+   "passed": true,
+   "repeat": {
+    "covers_line": 1.0,
+    "first_end_s": 1.2,
+    "first_start_s": 0.5,
+    "n": 2,
+    "second_start_s": 1.3
+   },
+   "similarity": 1.0,
+   "speech_end_s": 2.0,
+   "speech_start_s": 0.5,
+   "transcript": "The bet. The bet.",
+   "warnings": [
+    "REPEATED_LINE: expected short line 'The bet?' heard 2 times in 'The bet. The bet.'; use a tight timing window (e.g. [1-2 s]) or a shorter shot."
+   ],
+   "wer": 0.0,
+   "word_wer": 1.0
+  },
+  "warnings": [
+   "REPEATED_LINE: expected short line 'The bet?' heard 2 times in 'The bet. The bet.'; use a tight timing window (e.g. [1-2 s]) or a shorter shot."
+  ]
+ },
+ "s053_direction_in_dialogue": {
+  "defects": [
+   "DEFECT_DIALOGUE_MISMATCH: meaning changed against the script (NAME_MISSING: 'soft' not heard (best similarity 0.50)), heard 'we are not done yet not by a long way'.",
+   "DEFECT_SILENT_DIALOGUE_TRACK: Clip có lời thoại nhưng luồng âm thanh câm (rms_dbfs=-100.00 < -55.0 dBFS)."
+  ],
+  "dialogue_qc": {
+   "expected": "(Soft, almost to himself) \"We are not done yet, not by a long way.\"",
+   "passed": false,
+   "speech_end_s": 4.4,
+   "speech_start_s": 0.5,
+   "transcript": "we are not done yet not by a long way",
+   "wer": 0.286
+  },
+  "warnings": []
+ },
+ "short_ok": {
+  "defects": [
+   "DEFECT_SILENT_DIALOGUE_TRACK: Clip có lời thoại nhưng luồng âm thanh câm (rms_dbfs=-100.00 < -55.0 dBFS)."
+  ],
+  "dialogue_qc": {
+   "expected": "The bet?",
+   "mode": "short_line",
+   "passed": true,
+   "similarity": 0.857,
+   "speech_end_s": 1.2,
+   "speech_start_s": 0.5,
+   "transcript": "The bed.",
+   "warnings": [],
+   "wer": 0.143,
+   "word_wer": 0.5
+  },
+  "warnings": []
+ },
+ "short_wrong": {
+  "defects": [
+   "DEFECT_DIALOGUE_MISMATCH: meaning changed against the script (NEGATION_MISMATCH: expected 0 negation(s) [], heard 1 ['no']), heard 'No.'.",
+   "DEFECT_SILENT_DIALOGUE_TRACK: Clip có lời thoại nhưng luồng âm thanh câm (rms_dbfs=-100.00 < -55.0 dBFS)."
+  ],
+  "dialogue_qc": {
+   "expected": "Yes.",
+   "mode": "short_line",
+   "passed": false,
+   "similarity": 0.0,
+   "speech_end_s": 0.8,
+   "speech_start_s": 0.5,
+   "transcript": "No.",
+   "warnings": [],
+   "wer": 1.0,
+   "word_wer": 1.0
+  },
+  "warnings": []
+ },
+ "silent": {
+  "defects": [],
+  "dialogue_qc": null,
+  "warnings": []
+ }
+}
