@@ -177,7 +177,8 @@ def test_shot_base_and_candidates_from_the_manifest():
               "chain": {"prev_shot_id": "S2", "decision": "NONE"}}]
     assert fi.still_candidates_from_shots(shots) == {"CHAR_A": [["kf1.png", "S1", None], ["kf2.png", "S2", "S1"],
                                                                 ["kf3.png", "S3", None]],
-                                                     "CHAR_B": [["kf2.png", "S2", "S1"]]}
+                                                     "CHAR_B": [["kf2.png", "S2", "S1"]],
+                                                     fi.CHAIN_EDGES_KEY: [["", "S2", "S1"]]}
 
 
 def test_signed_still_shas_reads_signed_still_rows_only(tmp_path):
@@ -280,12 +281,14 @@ def test_pass_set_is_a_subset_by_construction():
             "lowscore": dict(score=0.7), "tiny": dict(hr=0.05)}
     seen = {"old_pass": 0, "moved": 0, "held": 0, "reject_kept": 0, "adv_old_reject": 0}
     passlike = ("PASS", "NOT_APPLICABLE")
-    for _ in range(400):
+    for _ in range(3000):       # 3000: the blurred-match median hole (astra r2 #1) needs it to show up
         n = rng.randint(3, 14)
         good, bad = rng.choice([0.38, 0.47, 0.55, 0.7]), rng.choice([0.25, 0.4, 0.6])
-        kinds = [rng.choice(["ok", "ok", "blur", "small", "yaw", "lowscore", "tiny"]) for _ in range(n)]
+        kinds = [rng.choice(["ok", "ok", "ok", "blur", "blur", "small", "yaw", "lowscore", "tiny"]) for _ in range(n)]
+        late = rng.random() < 0.3      # quality faces drift after mid-take (the kept window may stay clean)
         sims = [None if rng.random() < 0.08 else
-                round(min(0.99, max(0.0, rng.gauss(good if k == "ok" else bad, 0.08))), 3) for k in kinds]
+                round(min(0.99, max(0.0, rng.gauss((good - 0.3 if late and i >= n // 2 else good) if k == "ok"
+                                                   else bad, 0.08))), 3) for i, k in enumerate(kinds)]
         needed = rng.choice([None, None, 2.0, 4.0])
         frs = [(0.25 + 0.5 * i, (0.25 + 0.5 * i, x)) for i, x in enumerate(sims)]
         kmap = {t: k for (t, _), k in zip(frs, kinds)}
@@ -312,6 +315,7 @@ def test_pass_set_is_a_subset_by_construction():
         masked = [(t, x if x is None or x >= fi.FACE_ID_MIN or k == "ok" else None, None)
                   for (t, (_, x)), k in zip(frs, kinds)]
         assert fi.judge_face_track(masked, needed_s=needed)["status"] != "REJECT", (sims, kinds)
+        assert fi.judge_face_track(q, needed_s=needed)["status"] != "REJECT", (sims, kinds)
         run = fi._quality_run(q, fi.FACE_ID_MIN)
         assert run is None or (needed is not None and run >= needed), (sims, kinds)
     assert all(v > 0 for v in seen.values()), seen      # every branch of the property was exercised
@@ -382,8 +386,70 @@ def test_old_advisory_large_face_reject_is_never_lifted(legacy, g4):
     base = legacy.judge_take(tracks, **kw)
     new = fi.judge_take(tracks, identity_v1=True, quality=quality, **kw)
     assert base["status"] == "REJECT"
+    if g4:   # both ON: the G4 REJECT itself is kept (never held), so the take stays REJECT
+        assert new["status"] == "REJECT" and new["characters"]["CHAR_A"]["g4_status"] == "REJECT"
+        return
     assert new["status"] == "IDENTITY_INCONCLUSIVE", new["characters"]["CHAR_A"]
     assert new["characters"]["CHAR_A"]["reason"] == "old_advisory_large_face_off_identity"
+
+
+# ---- astra round 2 regressions ------------------------------------------------------------------------------------------
+def test_a_blurred_match_never_lifts_the_quality_median():
+    sims = [0.3, 0.3, 0.7, 0.7, 0.3, 0.7, 0.3]               # the last two samples are blurred
+    samples = [(0.25 + 0.5 * i, x, None) for i, x in enumerate(sims)]
+    quality = [[t, 0.9, 0.3, 50.0 if i < 5 else 5.0, 0.0, 0] for i, (t, _, _) in enumerate(samples)]
+    assert fi.judge_face_track(samples, needed_s=2.0)["status"] == "REJECT"
+    assert fi.judge_identity_track(samples, quality, needed_s=2.0)["status"] == "REJECT"
+
+
+def test_both_flags_measure_profiles_and_keep_the_g4_reject():
+    emb = vec(0.9)
+    side = {"hr": 0.3, "score": 0.99, "emb": emb, "box": (50.0, 50.0, 30.0), "yaw": 0.8, "sharpness": 50.0}
+    kw = dict(refs={"CHAR_A": [ANCHOR]}, profile_refs={"CHAR_A": [[-0.9, 0.436]]},
+              frames_fn=lambda *a: [(0.25 + 0.5 * i, None) for i in range(6)], faces_fn=lambda f: [side])
+    g4 = fi.run_gate(Path("fake"), {"lead": "CHAR_A", "gap_g4_v1": True}, **kw)
+    both = fi.run_gate(Path("fake"), on_ctx(gap_g4_v1=True, yaw_free={"CHAR_A": True}), **kw)
+    assert g4["status"] == "REJECT"
+    assert both["status"] == "REJECT" and both["characters"]["CHAR_A"]["g4_status"] == "REJECT"
+
+
+def test_a_g4_reject_is_never_held_and_then_advised_away():
+    ts = [0.25, 0.75, 1.25, 1.75]
+    tracks = {"CHAR_A": [(t, x, None) for t, x in zip(ts, [0.3, None, 0.3, None])],
+              "CHAR_B": [(t, 0.6, None) for t in ts]}
+    heights = {"CHAR_A": [[t, 0.3 if x else None] for t, x in zip(ts, [1, 0, 1, 0])], "CHAR_B": [[t, 0.2] for t in ts]}
+    quality = {"CHAR_A": [], "CHAR_B": [[t, 0.9, 0.2, 50.0, 0.0, 0] for t in ts]}
+    r = fi.judge_take(tracks, needed_s=None, lead="CHAR_A", heights=heights, advisory=["CHAR_A"], gap_g4_v1=True,
+                      identity_v1=True, quality=quality)
+    assert r["characters"]["CHAR_A"]["g4_status"] == "REJECT"
+    assert r["status"] == "REJECT"
+
+
+@pytest.mark.parametrize("stored", ["identity_v1.1", "identity_v1.2"])
+def test_a_held_stale_result_stays_held_on_every_rejudge(stored):
+    r = {**gate([0.9] * 6, on_ctx()), "identity_version": stored}
+    once = fi.rejudge(r, needed_s=None)
+    twice = fi.rejudge(once, needed_s=None)
+    assert once["status"] == twice["status"] == "IDENTITY_INCONCLUSIVE"
+    assert twice["stale_identity_version"] == stored and fi.IDV1_VERSION != stored
+
+
+def test_lineage_runs_through_a_chained_shot_without_characters(tmp_path):
+    kfs = {}
+    for sid in ("S1", "S2", "S3", "S9"):
+        kfs[sid] = tmp_path / f"KF_{sid}.png"
+        kfs[sid].write_bytes(sid.encode())
+    (tmp_path / "a.png").write_bytes(b"anchor")
+    shots = [{"shot_id": "S1", "characters_present": ["CHAR_A"], "first_frame_path": str(kfs["S1"])},
+             {"shot_id": "S2", "characters_present": [], "first_frame_path": str(kfs["S2"]),
+              "chain": {"prev_shot_id": "S1", "decision": "CHAIN"}},
+             {"shot_id": "S3", "characters_present": ["CHAR_A"], "first_frame_path": str(kfs["S3"]),
+              "chain": {"prev_shot_id": "S2", "decision": "CHAIN"}},
+             {"shot_id": "S9", "characters_present": ["CHAR_A"], "first_frame_path": str(kfs["S9"])}]
+    ctx = fi.build_context(shots[2], [{"id": "CHAR_A", "anchor_image": "a.png"}], tmp_path, lead="CHAR_A",
+                           identity_v1=True, still_candidates=fi.still_candidates_from_shots(shots),
+                           signed_stills={_sha256(f) for f in kfs.values()})
+    assert [Path(p).name for p, _ in ctx["identity_stills"]["CHAR_A"]] == ["KF_S9.png"]
 
 
 def test_own_keyframe_under_another_path_and_multi_step_chains_are_excluded(tmp_path):
