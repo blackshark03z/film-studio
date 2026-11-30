@@ -2632,6 +2632,20 @@ def cmd_assemble(args) -> int:
         return code
 
 
+def cmd_assemble_prewarm(args) -> int:
+    """assemble_prewarm_v1 (SO6): the final pass's own input path, ending after Phase B of the settled colour scenes."""
+    args.prewarm_open_shots = [x.strip() for x in str(args.open_shots or "").split(",") if x.strip()]
+    sb_p = Path(args.project_dir) / "story_bible.json"
+    try:   # the flag first: with it OFF (or no bible) nothing else is read, parsed or created
+        wr = (json.loads(sb_p.read_text(encoding="utf-8")) or {}).get("world_rules") if sb_p.exists() else None
+    except (OSError, ValueError, AttributeError):
+        wr = None
+    if not (isinstance(wr, dict) and wr.get("assemble_prewarm_v1") is True and wr.get("assemble_fast_v1") is True):
+        print(json.dumps({"success": True, "prewarm": {"skipped": "flag_off"}}, ensure_ascii=False))
+        return 0
+    return int(_assemble(args) or 0)   # no stage_timings span: the prewarm must not count as a pipeline stage
+
+
 def cmd_scene_review(args) -> int:
     """S1 group 14: build the per-scene contact sheets + facts, check the recorded verdicts, record one verdict."""
     pdir = Path(args.project_dir)
@@ -2861,12 +2875,27 @@ def _assemble(args) -> int:
     pdir = Path(args.project_dir)
     manifest, bible = _load_manifest_and_bible(pdir)
     audit_path = pdir / "qc_audit_report.json"
+    # assemble_prewarm_v1 (SO6): `assemble-prewarm` runs this same input path (same clip map, trims and gates' effects),
+    # but a gate that would HOLD the master is skipped (its effect is simply not applied: a later key mismatch is only a
+    # cache miss), nothing is printed or written for a hold, and the call ends after normalising the settled scenes.
+    prewarm = getattr(args, "prewarm_open_shots", None) is not None
+    if prewarm:
+        wr = bible.get("world_rules") if isinstance(bible, dict) else None
+        wr = wr if isinstance(wr, dict) else {}
+        if not (wr.get("assemble_prewarm_v1") is True and wr.get("assemble_fast_v1") is True):
+            # flag OFF (or fast path OFF): nothing is read, parsed or created
+            print(json.dumps({"success": True, "prewarm": {"skipped": "flag_off"}}, ensure_ascii=False))
+            return 0
+        if not audit_path.exists():
+            # no audit = no passed clip yet; a prewarm never falls back to raw BATCHES clips
+            print(json.dumps({"success": True, "prewarm": {"skipped": "no_audit"}}, ensure_ascii=False))
+            return 0
 
     clip_map: Dict[str, Path] = {}
     qc_reports: Dict[str, Dict[str, Any]] = {}
     if audit_path.exists():
         audit = json.loads(audit_path.read_text(encoding="utf-8"))
-        if "audit_scope" in audit:
+        if "audit_scope" in audit and not prewarm:   # (prewarm: the scoped audit carries the other shots' passes)
             # WP-S1: a wave-scoped audit carries other shots' verdicts as of an older run; never cut from it.
             print(json.dumps({
                 "success": False,
@@ -2900,6 +2929,9 @@ def _assemble(args) -> int:
                 print(f"[!] --allow-unproven-audit: no render fingerprint recorded for {', '.join(unproven)}; "
                       "assembling their clips unverified against the current design", file=sys.stderr)
             stale = {sid: why for sid, why in stale.items() if why != NO_FINGERPRINT}
+        if prewarm:   # a stale shot is left out of the prewarm cut; the final pass refuses it as before
+            clip_map = {sid: p for sid, p in clip_map.items() if sid not in stale}
+            stale = {}
         if stale:
             print(json.dumps({
                 "success": False,
@@ -2911,6 +2943,8 @@ def _assemble(args) -> int:
                            " Legacy audits without fingerprints only: --allow-unproven-audit.",
             }, indent=2, ensure_ascii=False))
             return 1
+        if not clip_map and prewarm:
+            return 0
         if not clip_map:
             # An audit exists and nothing passed it: never fall back to raw (unverified) BATCHES clips.
             print(json.dumps({
@@ -2928,7 +2962,7 @@ def _assemble(args) -> int:
         # S1 group 14 (flag scene_row_review_v1): each scene row is reviewed as one row BEFORE the master (C10 / C11).
         statuses = _scene_review.check(pdir, manifest, clip_map, bible=bible)
         held = _scene_review.blocking(statuses)
-        if held:
+        if held and not prewarm:
             _scene_review.build(pdir, manifest, clips=clip_map, bible=bible)   # sheets + facts for the reviewer; verdicts are kept
             print(json.dumps({
                 "success": False,
@@ -2955,7 +2989,7 @@ def _assemble(args) -> int:
         # take_drift_gate_v1: a kept take the gate did not really judge needs a verdict on its kept span first.
         statuses = _take_review.check(pdir, manifest, clip_map, qc_reports)
         held = _take_review.blocking(statuses)
-        if held:
+        if held and not prewarm:
             try:
                 _take_review.build(pdir, manifest, clip_map, qc_reports)
             except ValueError as exc:   # the unreadable verdict file is already reported as INVALID per shot
@@ -2978,7 +3012,7 @@ def _assemble(args) -> int:
         # a FLAGGED take without a kept span hold the master.
         statuses = _take_verdict.check(pdir, manifest, clip_map, qc_reports)
         held = _take_verdict.blocking(statuses)
-        if held:
+        if held and not prewarm:
             print(json.dumps({
                 "success": False,
                 "error": "TAKE_VERDICT_MISSING",
@@ -2993,7 +3027,7 @@ def _assemble(args) -> int:
             qc_reports, tq_held = _trim_quality.apply_windows(
                 qc_reports, statuses, {sid: _take_verdict._read(_take_verdict.verdict_path(pdir, sid)) or {}
                                        for sid in statuses}, _take_verdict.OK_STATUSES, cap_reports=tq_cap_reports)
-            if tq_held:
+            if tq_held and not prewarm:
                 print(json.dumps({"success": False, "error": "TRIM_WINDOW_REJECTED", "shots": tq_held,
                                   "message": f"{len(tq_held)} picked window(s) fail validation; record a valid window "
                                              "(or none) with `take-verdict <project> record`. Nothing was assembled."},
@@ -3005,7 +3039,7 @@ def _assemble(args) -> int:
         tv_statuses = {}
 
     from studio_face import temporal_objects as _temporal
-    if _temporal.enabled(bible):
+    if _temporal.enabled(bible) and not prewarm:   # (prewarm: the gate is slow and only ever holds; skipped)
         # gap_g9_v1 (L88): an object that pops in / morphs inside the used window holds the master until a reviewer
         # clears it in the take verdict of THIS clip, or the trim is re-pinned and re-checks NO_SIGNAL.
         t_result = _temporal.check_project(pdir, clip_map, qc_reports)
@@ -3031,7 +3065,9 @@ def _assemble(args) -> int:
     shot_ids = [str(s["shot_id"]) for s in manifest.get("shots", [])]
     missing_shots = [sid for sid in shot_ids if sid not in clip_map]
     allow_missing = bool(getattr(args, "allow_missing", False))
-    if missing_shots and not allow_missing:
+    if prewarm:   # missing shots are normal while takes are still arriving
+        pass
+    elif missing_shots and not allow_missing:
         print(json.dumps({
             "success": False,
             "error": "MISSING_SHOTS",
@@ -3043,12 +3079,13 @@ def _assemble(args) -> int:
                        "'clip skipped' lines above). Fix them, or pass --allow-missing to assemble a partial master.",
         }, indent=2, ensure_ascii=False))
         return 1
-    if missing_shots:
+    if missing_shots and not prewarm:
         print(f"[!] --allow-missing: assembling {len(shot_ids) - len(missing_shots)}/{len(shot_ids)} shots; "
               f"missing: {', '.join(missing_shots)}", file=sys.stderr)
 
     out_mp4 = Path(args.output) if args.output else (pdir / "MASTER_OUTPUT" / "final_master_1080p.mp4")
     res = MasterAssembler.assemble_project(
+        **({"prewarm_open_shots": set(args.prewarm_open_shots)} if prewarm else {}),
         shots_manifest=manifest,
         clip_paths_by_shot=clip_map,
         output_mp4=out_mp4,
@@ -3066,6 +3103,9 @@ def _assemble(args) -> int:
         export_stems=not bool(getattr(args, "no_stems", False)),
         build_promo_kit=bool(getattr(args, "promo_kit", False)),
     )
+    if prewarm:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if isinstance(res, dict) and res.get("success", True) is not False else 1
     if isinstance(res, dict):
         res["total_shots"] = len(shot_ids)
         res["missing_shots"] = missing_shots
@@ -3612,6 +3652,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--allow-missing", action="store_true",
                        help="Assemble even if some manifest shots have no usable clip (default: fail and list them)")
     p_asm.set_defaults(func=cmd_assemble)
+
+    p_aw = sub.add_parser("assemble-prewarm", help="assemble_prewarm_v1 (SO6): normalise the settled colour scenes into "
+                          "the build dir's clip cache while takes are still arriving (no master, no sends)")
+    p_aw.add_argument("project_dir")
+    p_aw.add_argument("--open-shots", default="", help="comma list: shots still being produced (their scenes wait)")
+    for _opt in ("--output", "--bgm", "--room-tone"):   # the final pass's own values: they decide the cache keys
+        p_aw.add_argument(_opt, default=None)
+    p_aw.add_argument("--color-mood", default="cinematic_neutral")
+    for _opt in ("--no-grain", "--no-timbre-lock", "--no-jl-cuts", "--allow-unproven-audit"):
+        p_aw.add_argument(_opt, action="store_true")
+    p_aw.set_defaults(func=cmd_assemble_prewarm, capcut_draft=False, with_titles=False, promo_kit=False, no_stems=False,
+                      allow_missing=True)
 
     p_sr = sub.add_parser("scene-review", help="Per-scene contact sheets + recorded verdicts (S1 group 14, master gate)")
     p_sr.add_argument("project_dir")
