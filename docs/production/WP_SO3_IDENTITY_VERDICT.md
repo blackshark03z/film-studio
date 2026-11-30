@@ -47,12 +47,14 @@ Same takes, identity_v1 quality filter, **portrait refs only** (`still_candidate
 | S610 | POS_KF | REJECT | INCONCLUSIVE | REJECT | 0.386 | 4 |
 | S605 | POS_DRIFT | REJECT | REJECT | REJECT | 0.330 | 3 |
 
-Each mechanism breaks the bar on its own:
+Two different causes:
 - **The stills cause S602.** With portrait refs only, its median is 0.356 and it REJECTs. With stills it PASSes, because all 4 quality samples win on `KF_S601.png`.
-- **The quality filter causes S510.** With portrait refs only, the median over the 10 quality samples is 0.469, which is above FACE_ID_MIN 0.45. The old gate's median over all samples was below 0.45.
+- **The identity_v1 judge rule causes S510, not the stills.** The old gate had median 0.469 (min 0.364, 10 face frames) and rejected on `run_below_min`: a run of consecutive frames below the line. The median was already above FACE_ID_MIN 0.45.
+  - With portrait refs only plus the quality filter, the median is again 0.469 over 10 quality samples, but the verdict is PASS. The identity_v1 run check, which needs QUALITY_RUN_SAMPLES 3 consecutive quality samples below the line, does not fire where the old run check did.
+  - S602, for comparison: old median 0.347, rejected on `median_below_min`.
   - The filter drops the small, blurred and turned faces. Those are the frames where this drift scored lowest.
 
-So neither "portrait-only + quality filter" nor "stills without the filter" passes the bar.
+Measured: portrait-only + quality filter still false-accepts S510 (and S604). Not tested: stills without the quality filter.
 
 Caveat: the face-to-character assignment can change when the reference set changes, so these per-shot medians are not strictly paired.
 
@@ -62,7 +64,7 @@ Caveat: the face-to-character assignment can change when the reference set chang
    - In farmer25_orig, every Andre keyframe was admitted at STILL_MIN_COS 0.50 (cos 0.551–0.871 vs the portrait).
    - That includes the keyframes of known positives: S510 (0.726), S602 (0.551), S613 (0.593), S601 (0.638), and others.
    - Taking the max cosine over about 20 refs widens what counts as the same face. A drifted face only needs to match one drifted keyframe.
-2. **The quality filter changes the sample, not only the confidence.** On S510, the frames it removes were the ones carrying the drift signal, so the median over the remaining frames rises above the line.
+2. **The run-drift check is weaker under identity_v1.** S510 has the same median as before (0.469). The old gate caught it by a below-line run; the identity_v1 run rule (3 consecutive quality samples) does not. The cause could be the run definition or the frames the filter drops; that split was not measured.
 3. **Throughput cost.** Unlabelled rows are counted in §4. About 71 takes become IDENTITY_INCONCLUSIVE across the sets: 61 were REJECT and 10 were PASS. Every one of those needs a signed judge verdict, so the gens-per-film-minute gain the WP targeted would move into judge work.
 
 ## 4. Unlabelled sets (slice1, s3), old → new
@@ -100,8 +102,8 @@ Full replay: 217 rows written (candidates without a usable batch were skipped), 
 ## 6. Options for the coordinator (not picked, not implemented)
 
 1. **Admit stills only from signed approvals** (Owner- or judge-signed still records), never from `first_frame_path`. Re-run G-ID after that.
-2. **Make the portrait the floor:** a still match may raise confidence, but it never overrides a portrait-median REJECT. This fixes S602; S510 still fails because of the filter.
-3. **Change the quality filter:** downweight bad frames instead of dropping them, or require the quality median and the all-frames median to agree before a PASS. This targets S510.
+2. **Make the portrait the floor:** a still match may raise confidence, but it never overrides a portrait-median REJECT. This fixes S602; S510 still fails (see option 3).
+3. **Keep the old gate's run-drift check as a floor:** an old `run_below_min` REJECT on all frames stays REJECT unless the judge signs, or align the identity_v1 run rule with it. This targets S510.
 4. **Drop identity_v1** and keep the old gate. Treat INCONCLUSIVE_SMALL_FACE → sheet review as the only SO3 change (RULE_SCOPE_AUDIT test 13, first half).
 
 ## 7. Files changed
@@ -141,4 +143,5 @@ The invariants are each covered by a test:
 - There are no s3 Owner-reject labels, so the s3 REJECT → PASS rows are unverified.
 - ruff is not installed in this environment, so lint was not run.
 - The astra review was not run because the work stopped at the bar.
+- Code tip: 1323d9a2; doc-only commits follow it (the report gives the final HEAD).
 - Replay data and scripts (`gid.jsonl`, `ablate.jsonl`, `gid_replay.py`, `ablate.py`, `gid_table.py`) is in the shared notes folder `local_422d2b37…/so3_gid/`.
