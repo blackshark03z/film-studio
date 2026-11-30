@@ -299,6 +299,9 @@ The invariants are each covered by a test:
 
 ## 9. Open defects
 
+- Slice 2 replay (2026-11-30, `SLICE2_20261130.md` §5): v1.4 turns 4 of 12 rejected video candidates into
+  PASS/INCONCLUSIVE; 8 rejects on agent-accepted takes (S051, S052, S053: face turned/blurred/close) remain; S050 goes
+  PASS -> INCONCLUSIVE. Flag stays OFF; the next lever is the SO2 rubric (b), not another threshold.
 - r2 fixes (a00610c0), 7093875b and the v1.4 lift floor (84626303) have no external review (astra cap reached). The
   coordinator reviews them at merge.
 - s3 labels: only the tech lead's sheet review (S035 off-identity, 4 movers accepted). slice1 movers are unlabelled.

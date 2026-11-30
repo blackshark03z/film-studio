@@ -142,6 +142,13 @@ Follow-up in the same pass: the judge paths also dedupe with `_approval_recorded
 
 Flag default stays OFF; flag-OFF paths unchanged (golden byte-identity tests pass).
 
+## 4d. Real-batch shadow (slice 2, 2026-11-30): flag stays OFF
+
+`SLICE2_20261130.md` §5: 11 judge calls on the slice 2 flagged items, agreement with the agent 1/11 (7 stills and 3
+takes REJECT). Rubric fixes before another shadow: (a) a still is a first frame: judge it against the opening state /
+pre-action, not the card's action peak; (b) identity "unclear" (small, turned or blurred face) with wardrobe and
+keyframe continuity routes to INCONCLUSIVE (agent/Owner), not REJECT.
+
 ## 5. Handoff
 
 **Files**

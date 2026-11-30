@@ -43,7 +43,9 @@ on it; R5/R4 planned (`WP_R5_R4_PLAN.md`). Previous state archived (STATUS_ARCHI
   size). Fix first: log matched URL/method/body size, count only a body >= zip size (SO4 §8). Potential ~175 s.
 - `inrun_judge_v1` (SO2): stays OFF. Shadow agreement 1/11. Rubric fixes: still judged as first frame (pre-action),
   identity "unclear" -> INCONCLUSIVE. Open D1/D2/D8 (WP doc).
-- `identity_v1` (SO3): stays OFF; v1.4 rescues 4/12 rejects on slice 2, 8 false rejects remain.
+- `identity_verdict_v1` (SO3): stays OFF; v1.4 rescues 4/12 rejects on slice 2, 8 false rejects remain.
+- Must stay OFF: `STALE_LIVE_CLOSE_ENABLED = False` (WP S, Codex stale r1+r2 High); `shot_design_merge_v1` (WP D,
+  6 open defects; R4 `beat_merge` must close them first); `wave_min_fill=1` not applied.
 - Others unchanged: `qc_parallel_v1` 4 High open; `spec_takes_v1` needs an astra pass; `assemble_fast_v1` safe in
   bench; SO1/SO5/SO6/R1 OFF, untested on a real batch. Open: SO4 §10, SO5 Codex r1 #2/#7 + streaming mean k.
   Gap WPs: `GAP_CLOSE_PLAN_20261128.md`.
