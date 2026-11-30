@@ -45,9 +45,14 @@ stable + Owner-approved quality; speed work parked. Slice 2 measured 30.0 min/fm
   bench; SO1/SO5/SO6/R1 OFF, untested on a real batch. Open: SO4 §10, SO5 Codex r1 #2/#7 + streaming mean k.
   Gap WPs: `GAP_CLOSE_PLAN_20261128.md`.
 
-- Running 2026-11-30 (own worktrees, coordinator merges): `r5-patch` local_941f8fef (R5.1 director patch per beat,
-  Opus) and `s2-fixes` local_95752a81 (narrowed: lead-face precheck at still approval + reprobe default ON).
-  PARKED by the Owner decision (told to stop and commit WIP): `r3-min` local_2b3e7ddf, `probes-p3p2` local_d70799bb.
+- MERGED 2026-12-01: slice-2 fixes (`WP_SLICE2_FIXES.md`): `still_face_precheck_v1` (OFF), upload-probe evidence
+  (shadow), SO2 rubric so2.2 (judge OFF; replay 2/11 agree, 7 INCONCLUSIVE), `AFP_PACING_REPROBE_V1` default ON
+  (`=0` = off). Open r2: SO2 resumed proposals not re-parsed; precheck shared keyframe_key; all-retired re-probe falls
+  back to all accounts (coordinator-checked: the lane then retires them and STOP_REPROBE ends the run, as serial).
+  599 passed + 1 skipped focused after merge. P3/P2 probe doc merged PARKED (6 sends, `MUSE_P3_P2_PROBE.md`).
+- Running: `r5-patch` local_941f8fef (R5.1, Opus). PARKED, not merged: `r3-min` branch `claude/wp-r3-min-6d3fb7`
+  tip d24a5724 (WIP, Codex out unread).
+- Auto-resume: scheduled task `filmstudio-resume-after-limit` (every 30 min) resumes sessions stopped on a usage limit.
 - Next: merge R5.1 + s2-fixes -> dry preprod on a fresh farmer sample -> ship run end to end (production flags that
   passed slice 2 + SO1 in-run hand-offs tried on a slice first) -> creative review -> Owner reviews the master.
 - Parked until after ship: R3, R4, probes P2-P5, upload poll fix, SO2 rubric, cooldown 15 s step.
