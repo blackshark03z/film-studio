@@ -27,6 +27,12 @@ Exempting it would only have moved the refusal back to the video spec. Anchors, 
 lead shot and are not measured. A still no manifest shot uses, a crash, missing models or an unmeasurable still never
 block (`skipped` says why); the video spec stays the final gate. A legacy film without a `face_gate` block only warns.
 
+**Codex round 1 fixes:** a shot belongs to the still when its first frame resolves to the target in any spelling the video
+resolver accepts (film-relative, relative project, legacy `<project>/...` prefix) OR its `keyframe_key` equals the item's
+`kf_id` (approval runs before binding, the shot may still hold the anchor). The candidate is measured as a temp copy of the
+exact bytes `promote` writes, outside the project: no TOCTOU, and a candidate sitting in `assets/chain` gets no chain
+exemption.
+
 **Effect on the autopilot:** a refused still comes back as a promote error; the item is flagged and re-keyed instead of
 approved. Nothing else changed in `lane_autopilot.py`.
 
@@ -39,11 +45,19 @@ approved. Nothing else changed in `lane_autopilot.py`.
 request counts only when its body is at least the zip size, or, once an endpoint is known from such a request, its URL
 path matches it. A request with an unknown body size does not count by size. `upload_wait` receipts now carry
 `evidence`: `matched` (the matched request's URL path only: no scheme, host, query or fragment; method; body bytes) and
-`ignored` (the same three fields for up to 12 write requests that did not qualify). No headers, cookies, tokens or post data are read into the receipt. Mode `shadow`
+`ignored` (the same three fields for up to 12 write requests that did not qualify). No headers, cookies, tokens or post data are read into the receipt.
+Codex round 1 fixes: receipt paths keep only plain lowercase words and `vN` segments (anything else is `<id>`, `;params`
+dropped); the endpoint is compared on the full raw path; with a size gate only POST/PUT/PATCH count (OPTIONS/HEAD
+preflights never match); an HTTP >= 400 response (`response` event) turns the upload into a failure, since Playwright
+emits `requestfinished` for those too; body size is the larger of `post_data_buffer` and Content-Length. Mode `shadow`
 still sends exactly as before (the blind sleep is the wait; the probe only measures); mode off is byte-identical;
 `=1` stays undecided until a shadow run shows a matching endpoint.
 
 ## 3. SO2 judge rubric so2.2 (`inrun_judge_v1` stays OFF)
+
+Codex round 1 fixes: a repeated JSON key gives no verdict; a check outside the rubric whose value is not `ok` blocks a PASS
+(and an INCONCLUSIVE); `shot_card` now carries `opening_state` (only when the shot has one). NOTE: the replay below ran
+with the earlier card (no `opening_state`), so its numbers are not re-measured with the new card.
 
 Prompt change in `src/muse_studio/core/inrun_judge.py` and §4d of `WP_SO2_INRUN_JUDGE.md`: (a) a still is judged as the
 first frame (opening state), (b) an unreadable face with look / content / stability ok is INCONCLUSIVE (derived from the
@@ -59,21 +73,23 @@ go to the agent as before. Not enough to turn the flag on.
 
 `send_pacing.reprobe_enabled` is true unless the variable is `0/false/no/off`; the lane runner passes `reprobe_parallel`
 into the `send_pacing_v1` plan under the same rule (an explicit `reprobe_parallel: false` in a plan, or the env switch in a
-plan's `env`, still turns it off). Slice 2: 22 s parallel vs 121 s serial, same verdicts. Cooldown and upload poll defaults
+plan's `env`, still turns it off). One resolution function, `send_pacing.reprobe_parallel` (explicit plan value, else the
+process env overlaid by the plan's `env`, as `LaneRunner.env` does), is used by both `load_plan` and the autopilot
+(`lane_autopilot._pacing_reprobe_on`), so a plan-level off switch is honoured everywhere. Slice 2: 22 s parallel vs 121 s serial, same verdicts. Cooldown and upload poll defaults
 are unchanged (OFF).
 
 ## Files
 
-- `src/muse_studio/core/lane_plan.py`, `src/muse_studio/tests/test_slice2_still_face_precheck.py` (new, 10 tests)
+- `src/muse_studio/core/lane_plan.py`, `src/muse_studio/tests/test_slice2_still_face_precheck.py` (new, 15 tests)
 - `src/muse_studio/core/headless_muse_client.py`, `tests/test_so4_send_pacing.py`
 - `src/muse_studio/core/inrun_judge.py`, `tests/test_so2_inrun_judge.py`, `docs/production/WP_SO2_INRUN_JUDGE.md`
 - `src/film_pipeline/agentic/send_pacing.py`, `src/film_pipeline/agentic/lane_runner.py`, `tests/test_so4c_autopilot_reprobe.py`
 
-Not touched: `preprod_director.py` (R5.1), provider registry files (R3-min), `lane_autopilot.py`.
+Not touched: `preprod_director.py` (R5.1), provider registry files (R3-min). `lane_autopilot.py` only for the reprobe resolution.
 
 ## Tests (focused)
 
-See the tip commit message / the report; commands are in section "Run" below.
+Commands below; results are in the final report.
 
 ```
 python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_slice2_still_face_precheck.py src/muse_studio/tests/test_kf_face_check.py src/muse_studio/tests/test_wp_s_chain_frame_face.py src/muse_studio/tests/test_p1_lane_design.py
