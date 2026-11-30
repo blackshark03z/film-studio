@@ -63,11 +63,11 @@ Caveat: the face-to-character assignment can change when the reference set chang
    - That includes the keyframes of known positives: S510 (0.726), S602 (0.551), S613 (0.593), S601 (0.638), and others.
    - Taking the max cosine over about 20 refs widens what counts as the same face. A drifted face only needs to match one drifted keyframe.
 2. **The quality filter changes the sample, not only the confidence.** On S510, the frames it removes were the ones carrying the drift signal, so the median over the remaining frames rises above the line.
-3. **Throughput cost.** Unlabelled rows are counted in §4. About 68 takes become IDENTITY_INCONCLUSIVE across the sets: 58 were REJECT and 10 were PASS. Every one of those needs a signed judge verdict, so the gens-per-film-minute gain the WP targeted would move into judge work.
+3. **Throughput cost.** Unlabelled rows are counted in §4. About 71 takes become IDENTITY_INCONCLUSIVE across the sets: 61 were REJECT and 10 were PASS. Every one of those needs a signed judge verdict, so the gens-per-film-minute gain the WP targeted would move into judge work.
 
 ## 4. Unlabelled sets (slice1, s3), old → new
 
-These counts are from 201 of about 232 rows; the replay was still finishing when the counts were taken. Stored takes, whole-take window.
+Full replay: 217 rows written (candidates without a usable batch were skipped), 0 errors. Stored takes, whole-take window.
 
 | set | old → new | takes |
 |---|---|---|
@@ -75,15 +75,15 @@ These counts are from 201 of about 232 rows; the replay was still finishing when
 | slice1 | REJECT → INCONCLUSIVE | 8 |
 | slice1 | PASS → INCONCLUSIVE | 2 |
 | slice1 | REJECT → REJECT | 2 |
-| s3 | REJECT → PASS | 13 |
-| s3 | REJECT → INCONCLUSIVE | 41 |
-| s3 | REJECT → REJECT | 28 |
+| s3 | REJECT → PASS | 15 |
+| s3 | REJECT → INCONCLUSIVE | 44 |
+| s3 | REJECT → REJECT | 30 |
 | s3 | PASS → INCONCLUSIVE | 5 |
 | s3 | INCONCLUSIVE_SMALL_FACE → PASS | 1 |
 
 - **There are no s3 Owner-reject labels.** STATUS.md lists "identity gate S009/S015/S022/S044/S052" as open Owner items: gate rejects waiting on the Owner, not Owner rejects. Ground truth for these takes is unknown.
   - Some s3 S044 takes go REJECT → PASS. S009 and S052 mostly stay REJECT; S015 and S022 become INCONCLUSIVE.
-- **Ablation on the REJECT → PASS rows:** with portrait refs only plus the quality filter, s3 S044 (2 takes), s3 S014__dp_listener1 and one slice1 S052b go back to REJECT. The rest still PASS.
+- **Ablation on the REJECT → PASS rows** (the first 13 s3 rows; the last 2 were written after the ablation ran): with portrait refs only plus the quality filter, s3 S044 (2 takes), s3 S014__dp_listener1 and one slice1 S052b go back to REJECT. The rest still PASS.
 
 ## 5. Decisions and why
 
@@ -141,4 +141,4 @@ The invariants are each covered by a test:
 - There are no s3 Owner-reject labels, so the s3 REJECT → PASS rows are unverified.
 - ruff is not installed in this environment, so lint was not run.
 - The astra review was not run because the work stopped at the bar.
-- Replay data (`gid.jsonl`, `ablate.jsonl`) is in the shared notes folder `local_422d2b37…/so3_gid/`.
+- Replay data and scripts (`gid.jsonl`, `ablate.jsonl`, `gid_replay.py`, `ablate.py`, `gid_table.py`) is in the shared notes folder `local_422d2b37…/so3_gid/`.
