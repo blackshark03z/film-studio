@@ -404,12 +404,19 @@ def test_stale_matched_wav_is_not_handed_back_by_a_silent_converter(tmp_path: Pa
     matched = tmp_path / "dlg_matched_S1.wav"
     MA._write_stereo_wav(dlg, np.zeros(48000, dtype=np.float32), sr=48000)
     MA._write_stereo_wav(matched, np.full(24000, 0.25, dtype=np.float32), sr=48000)   # an earlier run's output
-    stale = matched.read_bytes()
     job = {"shot_id": "S1", "dlg_wav": dlg,
            "cmd_norm": ["ffmpeg", "-y", "-ss", "0", "-t", "1", "-i", "raw.mp4", "-i", str(dlg), "out.mp4"]}
     conv = f'"{sys.executable}" -c pass'                                        # exits 0, writes nothing
-    MA._fast_phase_a_finish([job], [], [], [(0, "C1", conv, matched)], {"C1": np.zeros(16)}, 1)
-    assert matched.read_bytes() != stale and job["dlg_wav"] == matched
+    MA._fast_phase_a_finish([dict(job, cmd_norm=list(job["cmd_norm"]))], [], [], [(0, "C1", conv, matched)],
+                            {"C1": np.zeros(16)}, 1)                          # flag OFF (default): as before, byte for byte
+    import wave
+
+    def frames(p):
+        with wave.open(str(p), "rb") as w:
+            return w.getnframes()
+    assert frames(matched) == 24000                                             # OFF: the old file is still taken (as on main)
+    MA._fast_phase_a_finish([job], [], [], [(0, "C1", conv, matched)], {"C1": np.zeros(16)}, 1, fresh_matches=True)
+    assert frames(matched) == 48000 and job["dlg_wav"] == matched               # prewarm flag ON: rebuilt from this cut's wav
 
 
 @needs_ffmpeg
@@ -480,3 +487,91 @@ def test_autopilot_kick_survives_a_thread_that_cannot_start(monkeypatch):
     me = _fake_autopilot(True, {"S1": {"status": "PASS"}}, [])
     me.kick()                                                                 # must not raise
     assert me._prewarm_thread is None and me._prewarm_sig is None
+
+
+@needs_ffmpeg
+def test_a_raw_clip_restored_after_a_swap_is_still_caught_by_mtime(tmp_path: Path, monkeypatch):
+    manifest, clips = _project(tmp_path)
+    out = tmp_path / "o"
+    real_run = subprocess.run
+    orig = Path(clips["D1"]).read_bytes()
+    done = []
+
+    def run(cmd, *a, **k):
+        res = real_run(cmd, *a, **k)
+        c = [str(x) for x in cmd]
+        if c and c[-1].endswith(".tmp.mp4") and "norm_D1" in c[-1] and not done:
+            shutil.copyfile(clips["N1"], clips["D1"])                         # A -> B
+            time.sleep(0.05)
+            Path(clips["D1"]).write_bytes(orig)                               # B -> A: same bytes, new mtime
+            done.append(1)
+        return res
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="raw clip changed"):
+        MA.assemble_project(shots_manifest=manifest, clip_paths_by_shot=clips, output_mp4=out / "m.mp4",
+                            story_bible=_bible(prewarm=True), enable_film_grain=True, prewarm_open_shots=[])
+    assert not (_norm_dir(out) / "norm_D1.mp4").exists()
+
+
+@needs_ffmpeg
+def test_final_fails_loud_when_a_clip_is_replaced_while_it_waits(tmp_path: Path, monkeypatch):
+    manifest, clips = _project(tmp_path)
+
+    @contextlib.contextmanager
+    def lock_then_replace(work_dir, wait_s):
+        shutil.copyfile(clips["N1"], clips["D1"])                             # a re-pick lands during the wait
+        yield True
+    monkeypatch.setattr(MA, "_build_lock", staticmethod(lock_then_replace))
+    with pytest.raises(RuntimeError, match="changed while waiting"):
+        MA.assemble_project(shots_manifest=manifest, clip_paths_by_shot=clips, output_mp4=tmp_path / "o" / "m.mp4",
+                            story_bible=_bible(prewarm=True))
+
+
+@needs_ffmpeg
+def test_final_with_the_flag_switched_off_still_honours_a_left_over_lock(tmp_path: Path, monkeypatch):
+    taken = []
+    real = MA._build_lock
+
+    @contextlib.contextmanager
+    def spy(work_dir, wait_s):
+        taken.append(wait_s)
+        with real(work_dir, wait_s) as got:
+            yield got
+    monkeypatch.setattr(MA, "_build_lock", staticmethod(spy))
+    _run(tmp_path, tmp_path / "a", _bible(prewarm=False))                       # never prewarmed: no lock at all
+    assert taken == []
+    (tmp_path / "b" / "_build_m").mkdir(parents=True)
+    (tmp_path / "b" / "_build_m" / MA.PREWARM_LOCK_NAME).write_bytes(b"0")      # left by an earlier flag-ON run
+    _run(tmp_path, tmp_path / "b", _bible(prewarm=False))
+    assert taken == [MA.PREWARM_LOCK_WAIT_S]
+
+
+def test_api_prewarm_call_with_the_flag_off_creates_nothing(tmp_path: Path):
+    out = tmp_path / "out"
+    r = MA.assemble_project(shots_manifest={"shots": []}, clip_paths_by_shot={}, output_mp4=out / "m.mp4",
+                            story_bible=_bible(prewarm=False), prewarm_open_shots=[])
+    assert r == {"success": True, "prewarm": {"skipped": "flag_off"}} and not out.exists()
+
+
+def test_colour_stats_of_a_clip_swapped_while_sampling_are_not_cached(tmp_path: Path, monkeypatch):
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"A" * 500)
+    nd = tmp_path / "nd"
+    nd.mkdir()
+
+    def sample(c):
+        Path(c).write_bytes(b"B" * 500)                                       # swapped under the sampler
+        return (1.0, 2.0, 3.0, 4.0), True
+    monkeypatch.setattr(MA, "_measure_clip_color_samples", staticmethod(sample))
+    MA._fast_colour_stats([clip], nd, 1)
+    assert json.loads((nd / "colour_stats.fastcache.json").read_text(encoding="utf-8"))["entries"] == {}
+
+
+def test_direct_prewarm_cli_without_a_manifest_and_flag_off_is_a_no_op(tmp_path: Path):
+    src = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONPATH": str(src), "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+    p = subprocess.run([sys.executable, "-m", "muse_studio.cli", "assemble-prewarm", str(tmp_path), "--open-shots", ""],
+                       env=env, capture_output=True, text=True, encoding="utf-8")
+    assert p.returncode == 0, p.stderr[-300:]
+    assert json.loads(p.stdout[p.stdout.index("{"):]) == {"success": True, "prewarm": {"skipped": "flag_off"}}
+    assert list(tmp_path.iterdir()) == []

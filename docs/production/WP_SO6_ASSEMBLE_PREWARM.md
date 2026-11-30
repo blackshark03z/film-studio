@@ -96,7 +96,7 @@ take misses and the untouched scene still hits).
   `prewarm_open_shots` mode, `_fast_normalise(atomic=...)`.
 - `src/muse_studio/cli.py` — `assemble-prewarm` command (shares `_assemble` with `assemble`).
 - `src/film_pipeline/agentic/lane_autopilot.py` — `_assemble_prewarm_on`, `_kick_assemble_prewarm`, call in `after_round`.
-- `src/muse_studio/tests/test_assemble_prewarm.py` — 23 tests (below).
+- `src/muse_studio/tests/test_assemble_prewarm.py` — 29 tests (below).
 
 ## Invariants and their tests (`test_assemble_prewarm.py`)
 
@@ -120,16 +120,16 @@ take misses and the untouched scene still hits).
 ## Test commands and results
 
 ```
-python -m pytest src/muse_studio/tests/test_assemble_prewarm.py -q            -> 14 passed (ffmpeg synthetic clips, ~4 min)
-python -m pytest tests/test_rule_scope_guards.py tests/test_provider_boundary_*.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py -q
-                                                                              -> 193 passed, 11 xfailed
+PYTHONPATH=src python -m pytest src/muse_studio/tests/test_assemble_prewarm.py -q   -> 29 passed in 268 s (ffmpeg synthetic clips)
+PYTHONPATH=src python -m pytest tests/test_rule_scope_guards.py tests/test_provider_boundary_*.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py -q
+                                                                              -> 193 passed, 11 xfailed in 23 s
 PYTHONPATH=src python -m pytest src/muse_studio/tests/test_assemble_fast.py src/muse_studio/tests/test_seq_decode_v1.py src/muse_studio/tests/test_qc_key_content_v1.py src/muse_studio/tests/test_gap_g9_assemble.py -q
-                                                                              -> see Results below
+                                                                              -> 57 passed in 135 s (includes seq_decode_v1, qc_key_content_v1 parity: pass)
 ```
 
 Note: `test_flag_off_matches_golden_commands_and_bytes` starts a child interpreter that needs `PYTHONPATH=src` in a
 worktree (it fails with `No module named muse_studio` without it; unrelated to this change, passes with it).
-`seq_decode_v1` / `qc_key_content_v1` parity tests: result in Results below (a note only; promotion is out of scope).
+`seq_decode_v1` / `qc_key_content_v1` parity tests pass unchanged (a note only; promotion is out of scope).
 
 ## Open defects / follow-ups
 
@@ -146,5 +146,19 @@ worktree (it fails with `No module named muse_studio` without it; unrelated to t
   on, that ffmpeg could still write `audio/dlg_<sid>.wav` after the lock is free. Phase A takes ~10 s on s3, so this
   needs a hung ffmpeg; Phase B is protected (pid tmp names). A scene-review verdict that flips while the final waits for
   the lock is the same class as one flipping during the long final pass (gates run before `assemble_project`).
-- Astra (Codex) round 1: 12 findings (7 High, 4 Medium, 1 Low), all fixed except #4 (documented above). Round 2: see
-  the Results section.
+- Astra (Codex gpt-6.2-astra, read-only), 2 rounds (the cap). Round 1: 12 findings (7 High, 4 Medium, 1 Low), all fixed
+  except #4 (documented above). Round 2 (HEAD b4f330e5): 4 High + 2 flag-OFF invariant breaks, all fixed afterwards
+  **without a third Codex round** (cap reached; covered by the unit tests below instead):
+  1. a clip replaced/rewritten while the final waits for the lock -> (size, mtime_ns) snapshot before the wait, compared
+     after it: RuntimeError (`test_final_fails_loud_when_a_clip_is_replaced_while_it_waits`).
+  2. A -> B -> A swap during an encode -> the post-encode check also compares (size, mtime_ns) taken before the key hash
+     (`test_a_raw_clip_restored_after_a_swap_is_still_caught_by_mtime`). Residual: an A -> B -> A swap that preserves
+     mtime inside one encode window is not detectable without encoding from a private copy; judged not worth the copy.
+  3. colour stats sampled from a swapped clip were cached under the old sha -> re-hash after sampling, not cached when
+     it moved (`test_colour_stats_of_a_clip_swapped_while_sampling_are_not_cached`).
+  4. flag switched OFF while a prewarm still runs -> a final pass also takes the lock when `assemble_prewarm.lock`
+     already exists in its build dir (never-prewarmed dirs: no lock, unchanged)
+     (`test_final_with_the_flag_switched_off_still_honours_a_left_over_lock`).
+  5. the `dlg_matched` unlink changed flag-OFF audio -> it now runs only with the prewarm flag ON (`fresh_matches`).
+  6. flag-OFF entry points: the CLI reads only `story_bible.json` first and the API returns `flag_off` before any mkdir
+     (`test_direct_prewarm_cli_without_a_manifest_and_flag_off_is_a_no_op`, `test_api_prewarm_call_with_the_flag_off_creates_nothing`).

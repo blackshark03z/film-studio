@@ -2604,6 +2604,14 @@ def cmd_assemble(args) -> int:
 def cmd_assemble_prewarm(args) -> int:
     """assemble_prewarm_v1 (SO6): the final pass's own input path, ending after Phase B of the settled colour scenes."""
     args.prewarm_open_shots = [x.strip() for x in str(args.open_shots or "").split(",") if x.strip()]
+    sb_p = Path(args.project_dir) / "story_bible.json"
+    try:   # the flag first: with it OFF (or no bible) nothing else is read, parsed or created
+        wr = (json.loads(sb_p.read_text(encoding="utf-8")) or {}).get("world_rules") if sb_p.exists() else None
+    except (OSError, ValueError, AttributeError):
+        wr = None
+    if not (isinstance(wr, dict) and wr.get("assemble_prewarm_v1") is True and wr.get("assemble_fast_v1") is True):
+        print(json.dumps({"success": True, "prewarm": {"skipped": "flag_off"}}, ensure_ascii=False))
+        return 0
     return int(_assemble(args) or 0)   # no stage_timings span: the prewarm must not count as a pipeline stage
 
 

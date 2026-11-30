@@ -414,6 +414,8 @@ class MasterAssembler:
                 norm_cmd.append("<OUT>")
             else:
                 norm_cmd.append(a)
+        _st0 = Path(job["raw_clip"]).stat()
+        job["_raw_stat"] = (_st0.st_size, _st0.st_mtime_ns)
         raw_sha = cls._file_sha256(Path(job["raw_clip"]))
         job["_raw_sha"] = raw_sha   # atomic encodes re-check it after ffmpeg (a re-pick can swap the file under us)
         payload = {
@@ -578,6 +580,8 @@ class MasterAssembler:
             if isinstance(hit, list) and len(hit) == 4 and all(isinstance(v, (int, float)) for v in hit):
                 return sha, (float(hit[0]), float(hit[1]), float(hit[2]), float(hit[3])), True
             stats, complete = cls._measure_clip_color_samples(clip)
+            if complete and cls._file_sha256(clip) != sha:
+                complete = False   # the clip was swapped while sampling: used this run, never cached under the old sha
             return sha, stats, complete
 
         if workers > 1 and len(clips) > 1:
@@ -600,6 +604,7 @@ class MasterAssembler:
         a_timbre: List[Tuple[int, str, Optional[str], Path]],
         voice_profiles_by_char: Dict[str, Any],
         workers: int,
+        fresh_matches: bool = False,
     ) -> None:
         """assemble_fast_v1 end of Phase A: run the queued audio extractions in parallel (a ``check=True`` failure
         raises once every queued command has finished), take a J/L file only if the command just wrote it (> 200
@@ -638,7 +643,7 @@ class MasterAssembler:
 
         def match(item: Tuple[int, str, Optional[str], Path]) -> None:
             j_idx, voice_cid, sts_cmd, matched_wav = item
-            if sts_cmd:   # a converter that exits 0 without writing must not hand back an earlier run's wav
+            if sts_cmd and fresh_matches:   # (prewarm flag ON) a converter that exits 0 without writing must not hand back an earlier run's wav
                 matched_wav.unlink(missing_ok=True)
             VoiceTimbreMatcher.apply_voice_timbre_match(
                 norm_jobs[j_idx]["dlg_wav"],
@@ -767,7 +772,10 @@ class MasterAssembler:
             try:
                 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
                 want = job.get("_raw_sha")
-                if want and cls._file_sha256(Path(job["raw_clip"])) != want:
+                _st1 = Path(job["raw_clip"]).stat()
+                # content hash AND (size, mtime) before/after: an A -> B -> A swap restored by copy still moves mtime
+                if want and (cls._file_sha256(Path(job["raw_clip"])) != want
+                             or (_st1.st_size, _st1.st_mtime_ns) != job.get("_raw_stat", (_st1.st_size, _st1.st_mtime_ns))):
                     # the raw clip was re-picked while ffmpeg ran: the key names the old bytes, so the output must not
                     # be published under it (fail loud; the next pass keys the new clip)
                     raise RuntimeError(f"raw clip changed during the normalise encode: {job['raw_clip']}")
@@ -1664,17 +1672,30 @@ class MasterAssembler:
         """
         _call_kw = {k: v for k, v in locals().items() if k not in ("cls", "_lock_held")}   # parameters only (first statement)
         output_mp4 = Path(output_mp4)
-        output_mp4.parent.mkdir(parents=True, exist_ok=True)
         work_dir = Path(work_dir) if work_dir else (output_mp4.parent / f"_build_{output_mp4.stem}")
-        work_dir.mkdir(parents=True, exist_ok=True)
         _wr_early = (story_bible or {}).get("world_rules")
         _wr_early = _wr_early if isinstance(_wr_early, dict) else {}
         # assemble_prewarm_v1 (SO6, default OFF, needs assemble_fast_v1): one writer per build dir. The final pass waits for
         # a running prewarm; a prewarm never waits (it yields to a final pass or to another prewarm).
         prewarm_on = _wr_early.get("assemble_prewarm_v1") is True and _wr_early.get("assemble_fast_v1") is True
         if prewarm_open_shots is not None and not prewarm_on:
-            return {"success": True, "prewarm": {"skipped": "flag_off"}}
-        if prewarm_on and not _lock_held:
+            return {"success": True, "prewarm": {"skipped": "flag_off"}}   # before any mkdir: flag OFF creates nothing
+        output_mp4.parent.mkdir(parents=True, exist_ok=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        # A final pass also honours a lock file left by an earlier flag-ON run: a prewarm that started before the flag was
+        # switched off may still be writing this build dir (a build dir never prewarmed has no lock file: nothing changes).
+        lock_gate = prewarm_on or (prewarm_open_shots is None and (work_dir / cls.PREWARM_LOCK_NAME).exists())
+        if lock_gate and not _lock_held:
+            def _stamp() -> Dict[str, Tuple[int, int]]:
+                out_st: Dict[str, Tuple[int, int]] = {}
+                for sid_, p_ in clip_paths_by_shot.items():
+                    try:
+                        st_ = Path(p_).stat()
+                        out_st[sid_] = (st_.st_size, st_.st_mtime_ns)
+                    except OSError:
+                        pass
+                return out_st
+            _before = _stamp()
             with cls._build_lock(work_dir, 0.0 if prewarm_open_shots is not None else cls.PREWARM_LOCK_WAIT_S) as _got:
                 if not _got and prewarm_open_shots is not None:
                     return {"success": True, "prewarm": {"skipped": "build_dir_locked"}}
@@ -1683,10 +1704,15 @@ class MasterAssembler:
                     raise RuntimeError(
                         f"assemble_prewarm_v1: build dir {work_dir} is still locked after {cls.PREWARM_LOCK_WAIT_S:.0f}s; "
                         "refusing to assemble without exclusive access (retry the assemble)")
-                # The caller's gates (missing shots, scene review) ran before the wait: the cut must not have changed since.
-                _gone = sorted(s for s, p in clip_paths_by_shot.items() if not Path(p).exists())
+                # The caller's gates (audit identity, integrity, missing shots, scene review) ran before the wait: the
+                # cut must not have changed since (a clip gone, replaced or rewritten while we waited fails loud).
+                _after = _stamp()
+                _gone = sorted(s for s in _before if s not in _after)
                 if _gone:
                     raise RuntimeError(f"assemble_prewarm_v1: clips vanished while waiting for the build lock: {_gone[:8]}")
+                _moved = sorted(s for s in _after if s in _before and _after[s] != _before[s])
+                if _moved:
+                    raise RuntimeError(f"assemble_prewarm_v1: clips changed while waiting for the build lock: {_moved[:8]}")
                 return cls.assemble_project(**_call_kw, _lock_held=True)
         norm_dir = work_dir / "normalized_clips"
         tags_dir = work_dir / "tags"
@@ -2217,7 +2243,8 @@ class MasterAssembler:
             })
 
         if fast_on:
-            cls._fast_phase_a_finish(norm_jobs, a_cmds, a_laps, a_timbre, voice_profiles_by_char, a_workers)
+            cls._fast_phase_a_finish(norm_jobs, a_cmds, a_laps, a_timbre, voice_profiles_by_char, a_workers,
+                                    fresh_matches=prewarm_on)
         _stage_marks.append(("phase_a", time.perf_counter()))
         fast_stats: Dict[str, Any] = {}
         if prewarm_open_shots is not None:
