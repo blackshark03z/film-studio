@@ -347,6 +347,16 @@ def prompt_sha(prompt: str) -> str:
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
 
+def _no_duplicate_keys(pairs: List[Any]) -> Dict[str, Any]:
+    """``json.loads`` hook: a repeated key is an ambiguous answer (the last one would silently win): no verdict."""
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
 def parse(text: Optional[str], kind: str) -> Optional[Dict[str, Any]]:
     """The strict verdict object, or None (no verdict) for anything else. A PASS with a check that is not ``ok`` is
     turned into a REJECT (the rule in the prompt), never kept as a PASS. The verdict follows the checks: a still / identity
@@ -359,7 +369,7 @@ def parse(text: Optional[str], kind: str) -> Optional[Dict[str, Any]]:
     if not (s.startswith("{") and s.endswith("}")):
         return None
     try:
-        obj = json.loads(s)
+        obj = json.loads(s, object_pairs_hook=_no_duplicate_keys)
     except ValueError:
         return None
     if not isinstance(obj, dict):
@@ -374,6 +384,8 @@ def parse(text: Optional[str], kind: str) -> Optional[Dict[str, Any]]:
     if any(v not in CHECK_VALUES for v in norm.values()):
         return None
     not_ok = [c for c, v in norm.items() if v != "ok"]
+    # a check the rubric does not name is still a statement of the model: anything but ok (a problem it saw) blocks a PASS
+    not_ok += [str(c) for c, v in checks.items() if c not in norm and str(v or "").strip().lower() != "ok"]
     if kind in INCONCLUSIVE_KINDS and not_ok == ["identity"] and norm["identity"] == "unclear":
         # an unreadable face with look / content / stability ok: not a wrong person, not a pass. Never applied.
         return {"verdict": "INCONCLUSIVE", "checks": norm, "evidence": evidence[:600]}
@@ -537,9 +549,10 @@ def cast_anchors(project: Path, shot: Mapping[str, Any]) -> Dict[str, Path]:
 
 
 def shot_card(shot: Mapping[str, Any]) -> str:
+    opening = str(shot.get("opening_state") or "").strip()[:200]   # so2.2: a still is judged against the OPENING state
     return (f"{shot.get('framing')}; cast {_list(shot.get('characters_present'))}; action: "
             f"{str(shot.get('action_summary') or '')[:260]}; wardrobe: {str(shot.get('wardrobe_resolved') or '')[:140]}; "
-            f"light: {shot.get('lighting_mood')}")
+            f"light: {shot.get('lighting_mood')}" + (f"; opening: {opening}" if opening else ""))
 
 
 def take_record(audit: Mapping[str, Any], sid: str, clip: Optional[Path] = None) -> Dict[str, Any]:

@@ -1084,3 +1084,31 @@ def test_s2_the_take_prompt_routes_an_unreadable_face_to_inconclusive_and_keeps_
 
 def test_s2_prompt_version_changed_so_old_proposals_are_recognisable():
     assert J.PROMPT_VERSION == "so2.2"
+
+
+def test_s2_duplicate_json_keys_give_no_verdict():
+    ok = {c: "ok" for c in J.CHECKS["still"]}
+    dup_verdict = ('{"verdict": "INCONCLUSIVE", "verdict": "PASS", "checks": ' + json.dumps(ok)
+                   + ', "evidence": "x"}')
+    assert J.parse(dup_verdict, "still") is None
+    unclear = dict(ok, identity="unclear")
+    dup_check = ('{"verdict": "PASS", "checks": ' + json.dumps(unclear).replace('"identity": "unclear"',
+                 '"identity": "unclear", "identity": "ok"') + ', "evidence": "x"}')
+    assert J.parse(dup_check, "still") is None
+
+
+@pytest.mark.parametrize("kind", ["still", "identity", "clip"])
+def test_s2_an_extra_check_that_is_not_ok_blocks_a_pass(kind):
+    if kind not in J.CHECKS:
+        pytest.skip("kind not present")
+    got = J.parse(_answer_checks(kind, "PASS", artifacts="fail"), kind)
+    assert got["verdict"] == "REJECT" and got.get("forced_reject") is True
+    inc = J.parse(_answer_checks(kind, "INCONCLUSIVE", identity="unclear", artifacts="fail"), kind) if kind != "clip" else got
+    assert inc["verdict"] == "REJECT"          # an unreadable face plus another problem is still a reject
+
+
+def test_s2_shot_card_carries_the_opening_state_only_when_the_shot_has_one():
+    base = {"framing": "MS", "characters_present": ["A"], "action_summary": "walks in"}
+    assert "opening" not in J.shot_card(base).lower()
+    card = J.shot_card({**base, "opening_state": "A stands at the left of frame, hat in hand"})
+    assert "opening: A stands at the left of frame, hat in hand" in card
