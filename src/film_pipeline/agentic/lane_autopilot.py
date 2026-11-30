@@ -1291,6 +1291,11 @@ class Ctx:
             if sid in unsent and sid not in gone:
                 if wid in self.video[sid]["pending"]:
                     self.video[sid]["pending"].remove(wid)
+                if self.takes_on and _item_take(meta, sid) == 1 and self.video[sid]["pending"]:
+                    # WP SO5: its twins are still out: the last one back decides (once), from this row if none leaves
+                    self.video[sid]["spare_t1_row"] = {"state": "NOT_RUN", "reason": "sibling shot custody held",
+                                                       "wave_ids": list(all_ids)}
+                    continue
                 if self.video[sid]["status"] == "PENDING":
                     self._unsent("video", sid, {"state": "NOT_RUN", "reason": "sibling shot custody held"}, all_ids)
         all_ids = [i for i in all_ids if i not in unsent or i in gone]
@@ -1309,13 +1314,15 @@ class Ctx:
             it = self.video[sid]
             if wid in it["pending"]:
                 it["pending"].remove(wid)
-            if meta.get("spare"):
+            if meta.get("spare") or (self.takes_on and not it["pending"]):   # WP SO5: the last take back decides
                 it.pop("spare_t1_row", None)
             elif any((self.st["wmeta"].get(w) or {}).get("spare") for w in it["pending"]) or (
                     self.takes_on and it["pending"] and _item_take(meta, sid) == 1):   # WP SO5: twins still out
                 # SPEC_TAKES_V1: the take 1 row, for the verdict if its spare never leaves (e.g. a SPEC_FAILED refusal)
                 it["spare_t1_row"] = {**{k: row.get(k) for k in ("state", "reason", "job_dir", "qc_unverified")
                                          if row.get(k) is not None}, "wave_ids": list(ids)}   # a refusal names its shots
+                if self.takes_on and sid in refused:
+                    it["spare_t1_row"]["t1_lane_refused"] = True   # WP SO5: the take 1 was refused before any send
             it["sent_any"] = it["sent_any"] or (bool(jd) and sid not in refused)
             it["reg_any"] = it["reg_any"] or sid in reg or (bool(jd) and not children)
             if row.get("qc_unverified") and (sid in reg or (bool(jd) and not children)):
@@ -1329,7 +1336,7 @@ class Ctx:
             if not held:
                 self._breaker(row)
         report = _read_json(self.muse / "qc_audit_report.json", {}) if jd or gone else {}
-        rows = {sid: self._spare_take1_row(sid) for sid in gone}
+        rows = {sid: self._spare_take1_row(sid) for sid in gone if not (self.takes_on and self.video[sid]["pending"])}
         for sid in all_ids:
             it = self.video[sid]
             row = rows.get(sid, row_in)
@@ -1339,7 +1346,7 @@ class Ctx:
             if spec_why and not it["sent_any"] and not it.get("done_no_ev"):
                 self._unsent("video", sid, {"state": "FAILED", "reason": spec_why}, all_ids)   # item 5b: never sent
                 continue   # (a dropped shot whose sibling take was sent is decided from that take below)
-            if sid in refused and not it["sent_any"] and row is row_in:
+            if (sid in refused and row is row_in or row.get("t1_lane_refused")) and not it["sent_any"]:
                 # WP S (i): the lane refused this batch before any send (e.g. ACCOUNT_NOT_ACTIVE): give the attempt back
                 # and queue the shot again, a bounded number of times, instead of burning an attempt per refusal
                 n = it["refused_unsent"] = int(it.get("refused_unsent") or 0) + 1
@@ -1991,7 +1998,7 @@ class Ctx:
         return out
 
     def build(self, stills: List[str], videos: List[str], *, trim: bool = False,
-              free: Optional[int] = None) -> Tuple[List[Dict[str, Any]], str]:
+              free: Optional[int] = None, probe: bool = False) -> Tuple[List[Dict[str, Any]], str]:
         """Wave dicts for the picked ids (state committed: attempts, pending, sends, wmeta) and the runner stop text, or
         ([], text) with ``state["stop"]`` set when nothing may go out. ``free`` (item 5a, pull mode): the number of
         accounts free now; the waves are packed over them (balanced, never empty). None = chunks of the cap (today)."""
@@ -2075,7 +2082,7 @@ class Ctx:
             stills, videos = [i for i in stills if i in keep], [i for i in videos if i in keep]
             n = len(keep)
         takes: Dict[str, int] = {}   # WP SO5: shot -> takes this build (empty = flag OFF)
-        if self.takes_on and videos and not (st["breaker"]["open"] or st["quota"]["probe"]):   # a probe = 1 take
+        if self.takes_on and videos and not probe:   # WP SO5: the breaker / quota canary build is one take
             takes = self._takes_for(videos, min(cfg["variant_daily_cap"] - self._variants_today(attempts), left - n))
             variants = [x for x in videos if takes[x] > 1]
         extra = sum(takes.values()) - len(takes) if takes else len(variants)   # sends beyond one per id
@@ -2189,6 +2196,8 @@ class Ctx:
                 if meta["kind"] == "video":
                     it.update(shot_version=meta["shot_version"], sent_any=False, reg_any=False, qc_unv_any=False)
                     it.pop("spec_refused", None)
+                    if self.takes_on:
+                        it.pop("spare_t1_row", None)   # WP SO5: a new attempt; a take 1 row saved before is stale
                     if i in spare_ok.get(wid, ()):
                         it["spare_ok"] = wid
                     if _item_take(meta, i) == 1:
@@ -3186,7 +3195,7 @@ class Ctx:
             if st["stop"]:
                 return
             before = st["sends"]
-            waves, rstop = self.build(s, v, trim=cfg["streaming"],
+            waves, rstop = self.build(s, v, trim=cfg["streaming"], probe=probing,
                                       free=self.free_count(self._plan_accounts()) if self.pull_mode else None)
             if st["stop"]:
                 return

@@ -30,7 +30,13 @@ identical to the pre-change HEAD (golden captured at `3dfdcbe4` before the chang
 - Attempts count logical take 1 only, so a shot's twins never use its `max_attempts`. A twin that never left the
   machine (custody-unsent, spec-dropped, whole wave unsent) gives nothing back and the shot is decided from its take 1
   row (`_twin_gone`, same route as a SPEC_TAKES spare that never left).
-- A breaker / quota probe build is one shot and one take (no twins before the canary is back).
+- A breaker / quota probe build is one shot and one take (no twins before the canary is back). The main loop passes
+  `build(..., probe=True)` for its canary only; a pull follow-up build on a free account while the shared
+  `quota.probe` flag is up keeps the shot's takes (Codex r2 #4).
+- A take 1 that comes back while its twins are still out is saved (`spare_t1_row`) and the last take back decides the
+  shot once: a saved row is read only when no twin is pending, dropped once the last take is back or a new attempt
+  is built, keeps a lane refusal (`t1_lane_refused`), and a custody-unsent take 1 is deferred to the last twin instead
+  of being refunded at once (no double refund).
 - A SPEC_TAKES spare re-reads the rating under the policy: a shot that became RED (or AMBER) after its take 1 gets no
   spare.
 - Every take of one shot in one build carries the same `--shot-version`; takes are separated by `--take-index` and
@@ -95,6 +101,18 @@ Round 1 (3 High, 5 Medium):
 | 7 Med | `_variants_today` counts ledger rows + the extra counter | pre-existing (old variants charge the same counter) | unchanged; follow-up |
 | 8 Med | twin-win glob misses slot-named clips | confirmed | match any verified clip of the wave by sha |
 
+Round 2 (final, scope = round-1 fix diff `d53a035c..c14d97f3`; 4 High, all regressions of the r1 fixes, all fixed):
+
+| # | finding | action / test |
+|---|---|---|
+| 1 High | 3 takes all SPEC_FAILED: the first gone twin pops the saved take 1 row, the last one gets `SPARE_NOT_SENT` and refunds (requeue loop) | read the saved row only for a shot with no twin pending; `test_r2_a_spec_refusal_of_every_take_flags_the_shot_once` |
+| 2 High | a `DONE` take 1 row of an earlier attempt decides a later attempt (`FLAGGED DONE_WITHOUT_JOB_EVIDENCE`) | drop the saved row when the last take is back and when a new attempt is built; custody-unsent take 1 deferred to the last twin; `test_r2_a_take1_row_of_an_earlier_attempt_never_decides_a_later_one` |
+| 3 High | lane-refused take 1 (ACCOUNT_NOT_ACTIVE) + twin NOT_RUN: refusal lost, shot capped | `t1_lane_refused` kept in the saved row; `test_r2_a_lane_refused_take1_is_refunded_when_its_twin_never_leaves` |
+| 4 High | the shared `quota.probe` flag cut every pull follow-up build to 1 take | `build(probe=...)` from the main loop's canary only; `test_r2_a_follow_up_build_during_a_quota_probe_keeps_its_takes`, `test_r2_a_quota_probe_round_sends_one_take_then_full_takes`, `test_a_probe_build_sends_one_take` (real breaker path) |
+
+All r2 tests fail on `ea8caf47` (10 failed) and pass with the fix. Codex rounds are capped at 2: the r2 fixes are
+not re-reviewed by Codex.
+
 ## Invariant checklist
 
 | invariant | proof |
@@ -124,11 +142,17 @@ Round 1 (3 High, 5 Medium):
   counted twice against `variant_daily_cap` (same as the old variants). Only makes the cap stricter.
 - Runner resends (`lane_runner._free_take_index`) are not tracked in autopilot `wmeta` (pre-existing, not SO5).
 - Lines slightly over 120 chars in two places (no linter installed here).
+- Pre-existing: `Ctx._beat_file` (rating cache, `1a81b7ef`) keys on `st_mtime_ns` only; on Windows two writes in one
+  clock tick (~15 ms) keep the stale rating. Seen as a 1-in-15 flake of `test_a_shot_rated_red_after_its_take1_gets_no_spare`
+  (the test now forces a new mtime). A production rating rewrite that lands in the same tick as a read would be missed
+  until the next write; hardening (size / content hash in the key) is a separate fix.
+- Pre-existing (old variants too): a custody-unsent take 1 that comes back after its twins were all sent is refunded
+  and requeued; the sent twin's verdict is not used.
 
 **Test commands**
 ```
-PYTHONPATH=src TEMP=D:/tmp_so5 TMP=D:/tmp_so5 python -m pytest -q -p no:cacheprovider tests/test_so5_takes_policy.py tests/test_s1_autopilot.py tests/test_wp1_scheduler.py tests/test_spec_takes_v1.py tests/test_so1_inrun_handoff.py tests/test_rule_scope_guards.py
--> 312 passed, 2 xfailed in 22.21s
+PYTHONPATH=src TEMP=D:/tmp_so5 TMP=D:/tmp_so5 python -m pytest -q -p no:cacheprovider tests/test_so5_takes_policy.py tests/test_s1_autopilot.py tests/test_wp1_scheduler.py tests/test_spec_takes_v1.py tests/test_so1_inrun_handoff.py tests/test_rule_scope_guards.py tests/test_so4c_autopilot_reprobe.py tests/test_wp_s_account_reroute.py
+-> 398 passed, 2 xfailed in 28.64s (3 runs)
 PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_p1_lane_design.py
 -> 41 passed in 28.32s
 ```

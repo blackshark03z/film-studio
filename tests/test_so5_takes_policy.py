@@ -5,6 +5,7 @@ captured at the commit before the change; see tests/so5_scenario.py."""
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -97,7 +98,7 @@ def test_chunk_multi_sends_one_wave_per_take_with_the_shots_that_have_it():
 
 # == flag ON through the autopilot (fakes; G-TAKES) =================================================================
 def _on_world(tmp, ratings, flags, pull=False, accounts=None, **kw):
-    w = (PullWorld if pull else World)(tmp, stills=(), video=tuple(ratings), needs={}, wave_size=3, **kw)
+    w = (PullWorld if pull else World)(tmp, stills=(), video=tuple(ratings), needs={}, **{"wave_size": 3, **kw})
     if accounts:
         w.spec.update(accounts=list(accounts))
     S.rate(w, ratings)
@@ -413,27 +414,36 @@ def test_a_custody_unsent_twin_does_not_refund_the_shot_attempt(tmp_path, flags)
 
 
 @pytest.mark.parametrize("flags", [S.ON, S.MIX], ids=["on", "mix"])
-@pytest.mark.parametrize("gate", ["breaker", "quota"])
-def test_a_probe_build_sends_one_take(tmp_path, monkeypatch, flags, gate):
-    """r1 #4: a breaker / quota probe is one shot and ONE take, never the shot's twins before the canary is back."""
-    w = _on_world(tmp_path, {"V3": ("UNKNOWN", 3, "Line.")}, flags)
-    real = AP.Ctx.build
+def test_a_probe_build_sends_one_take(tmp_path, monkeypatch, flags):
+    """r1 #4 through the real breaker path: dead waves open the breaker; every canary build (the main loop's
+    ``probe``) is one shot and ONE take, never the shot's twins before the canary is back."""
+    w = _on_world(tmp_path, {"V3": ("UNKNOWN", 3, ""), "V4": ("UNKNOWN", 3, "")}, flags, wave_size=1, breaker_n=2,
+                  max_probes=5, max_attempts_per_shot=5)
+    inner = w.exec_wave
+    n = {"c": 0}
+
+    def flaky(wd, prefix="j-"):
+        r = inner(wd, prefix)
+        n["c"] += 1
+        if n["c"] <= 6:   # all of round 0 (2 shots x 3 takes)
+            r["children"] = [(i, "NOT_SENT") for i in wd["ids"]]
+        return r
+    w.exec_wave = flaky
+    real, probes = AP.Ctx.build, []
 
     def build(self, *a, **k):
-        box = self.st["breaker"] if gate == "breaker" else self.st["quota"]
-        key = "open" if gate == "breaker" else "probe"
-        old, box[key] = box[key], True
-        try:
-            return real(self, *a, **k)
-        finally:
-            box[key] = old
+        out = real(self, *a, **k)
+        if k.get("probe"):
+            probes.append([(x["ids"], AP._item_take(self.st["wmeta"][x["wave_id"]], x["ids"][0]))
+                           for x in out[0] if x["kind"] == "video"])
+        return out
     monkeypatch.setattr(AP.Ctx, "build", build)
     w.go()
-    sends = S.video_sends(w)
-    assert sends and all(x["ids"] == ["V3"] and x["takes"]["V3"] == 1 and x["take"] == 1 for x in sends)
+    assert probes and all(len(p) == 1 and len(p[0][0]) == 1 and p[0][1] == 1 for p in probes)
+    assert w.state()["breaker"]["open"] is False
 
 
-def test_a_shot_rated_red_after_its_take1_gets_no_spare(tmp_path):
+def test_a_shot_rated_red_after_its_take1_gets_no_spare(tmp_path, monkeypatch):
     """r1 #3: the SPEC_TAKES spare re-reads the rating under the takes policy; a shot that became RED in flight is
     never sent again (nor an AMBER one)."""
     from test_spec_takes_v1 import _on as spec_on
@@ -443,16 +453,142 @@ def test_a_shot_rated_red_after_its_take1_gets_no_spare(tmp_path):
     w.spec["accounts"] = ["A", "B"]
     S.rate(w, {v: ("GREEN", 1, "") for v in seven})
     S.rules(w, S.ON)
-    inner = w.exec_wave
+    real = AP.Ctx.build
     flipped = {}
 
-    def ex(wd, prefix="j-"):
-        if wd["kind"] == "video" and not flipped:
-            later = [v for v in seven if v not in wd["ids"]]
+    def build(self, *a, **k):   # re-rate right after the take-1 plan, before any spare can be planned
+        out = real(self, *a, **k)
+        first = next((x for x in out[0] if x["kind"] == "video"), None)
+        if first and not flipped:
+            later = [v for v in seven if v not in first["ids"]]
             flipped.update({v: ("RED" if i % 2 else "AMBER", 1, "") for i, v in enumerate(later)})
+            man = w.muse / "shots_manifest.json"
+            before = man.stat().st_mtime_ns
             S.rate(w, flipped)
-        return inner(wd, prefix)
-    w.exec_wave = ex
+            if man.stat().st_mtime_ns == before:   # same clock tick on Windows: the rating cache keys on mtime_ns
+                os.utime(man, ns=(before, before + 1_000_000))
+        return out
+    monkeypatch.setattr(AP.Ctx, "build", build)
     w.go()
     spares = [x for x in S.video_sends(w) if x["take"] == 2]
     assert flipped and not any(set(x["ids"]) & set(flipped) for x in spares)
+
+
+# == Codex r2 (regressions of the r1 fixes) =========================================================================
+def _video_takes(w, sid):
+    """(wave dict, logical take of ``sid``) for every video wave that carried ``sid``, in send order."""
+    out = []
+    for x in w.sent:
+        wd = x["wave"]
+        if wd["kind"] == "video" and sid in wd["ids"]:
+            out.append((wd, AP._item_take(w.state()["wmeta"].get(wd["wave_id"]) or {}, sid)))
+    return out
+
+
+@pytest.mark.parametrize("flags", [S.ON, S.MIX], ids=["on", "mix"])
+def test_r2_a_spec_refusal_of_every_take_flags_the_shot_once(tmp_path, flags):
+    """r2 #1: three takes all refused by the spec step (naming the shot): the take 1 row saved for the twins must
+    survive the first gone twin, so the last one decides FLAGGED / SPEC_FAILED (not a refunded requeue)."""
+    w = _on_world(tmp_path, {"V3": ("UNKNOWN", 3, "")}, flags)
+    inner = w.exec_wave
+
+    def ex(wd, prefix="j-"):
+        if wd["kind"] == "video" and "V3" in wd["ids"]:
+            w.sent.append({"wave": wd})
+            return {"state": "FAILED", "reason": "SPEC_FAILED: KF_LEAD_FACE_WEAK: V3: weak face"}
+        return inner(wd, prefix)
+    w.exec_wave = ex
+    w.go()
+    v3 = w.state()["video"]["V3"]
+    assert v3["status"] == "FLAGGED" and "SPEC_FAILED" in v3["reason"] and v3["attempts"] == 0
+    assert len(_video_takes(w, "V3")) == 3   # one attempt, never sent again
+
+
+@pytest.mark.parametrize("flags", [S.ON, S.MIX], ids=["on", "mix"])
+def test_r2_a_take1_row_of_an_earlier_attempt_never_decides_a_later_one(tmp_path, flags):
+    """r2 #2: attempt 1 ends MISSING after both takes ran; attempt 2's take 1 is custody-unsent and its twin never
+    leaves: the shot is requeued once (not FLAGGED from attempt 1's DONE row) and passes on attempt 3."""
+    w = _on_world(tmp_path, {"V2": ("GREEN", 1, "Line.")}, flags, max_attempts_per_shot=3)
+    w.video_script["V2"] = ["MISSING", "PASS"]
+    inner = w.exec_wave
+    seen = {"t1": 0}
+
+    def ex(wd, prefix="j-"):
+        meta = w.state()["wmeta"].get(wd["wave_id"]) or {}
+        if wd["kind"] == "video" and "V2" in wd["ids"]:
+            take = AP._item_take(meta, "V2")
+            seen["t1"] += take == 1
+            if seen["t1"] == 2:   # attempt 2
+                w.sent.append({"wave": wd})
+                if take == 1:
+                    return {"state": "NOT_RUN", "reason": "custody held", "custody_unsent": ["V2"]}
+                return {"state": "NOT_RUN", "reason": "stopped"}
+        return inner(wd, prefix)
+    w.exec_wave = ex
+    w.go()
+    v2 = w.state()["video"]["V2"]
+    assert v2["status"] == "PASS" and v2["attempts"] == 2   # attempt 2 refunded once, attempt 3 passed
+    assert sum(1 for _, t in _video_takes(w, "V2") if t == 1) == 3
+
+
+@pytest.mark.parametrize("flags", [S.ON, S.MIX], ids=["on", "mix"])
+def test_r2_a_lane_refused_take1_is_refunded_when_its_twin_never_leaves(tmp_path, flags):
+    """r2 #3: take 1 refused by the lane before any send (ACCOUNT_NOT_ACTIVE, children NOT_SENT), its twin NOT_RUN:
+    the saved take 1 row keeps the refusal, so the attempt is given back instead of capping the shot."""
+    w = _on_world(tmp_path, {"V2": ("GREEN", 1, "Line.")}, flags, max_attempts_per_shot=1)
+    inner = w.exec_wave
+    seen = {"n": 0}
+
+    def ex(wd, prefix="j-"):
+        meta = w.state()["wmeta"].get(wd["wave_id"]) or {}
+        if wd["kind"] == "video" and "V2" in wd["ids"] and seen["n"] < 2:
+            seen["n"] += 1
+            w.sent.append({"wave": wd})
+            if AP._item_take(meta, "V2") == 1:
+                return {"state": "FAILED", "account": "A", "job_dir": f"{prefix}{wd['wave_id']}",
+                        "reason": AP.LANE_REFUSED, "lane_refused": AP.LANE_REFUSED,
+                        "children": [(i, "NOT_SENT") for i in wd["ids"]]}
+            return {"state": "NOT_RUN", "reason": "stopped"}
+        return inner(wd, prefix)
+    w.exec_wave = ex
+    w.go()
+    v2 = w.state()["video"]["V2"]
+    assert v2["status"] == "PASS" and v2["attempts"] == 1
+
+
+@pytest.mark.parametrize("flags", [S.ON, S.MIX], ids=["on", "mix"])
+def test_r2_a_quota_probe_round_sends_one_take_then_full_takes(tmp_path, flags):
+    """r1 #4 through the real quota path: after every account ran out, the canary build is one shot, one take."""
+    w = _on_world(tmp_path, {"V3": ("UNKNOWN", 3, "")}, flags)
+    orig = w.run_round
+    n = {"c": 0}
+
+    def q(p, feed=None):
+        n["c"] += 1
+        s, rc = orig(p, feed)
+        if n["c"] == 1:
+            s["stop_reason"] = "every account is out of quota"
+            s["waves"] = {k: {"state": "NOT_RUN", "reason": "quota"} for k in s["waves"]}
+        return s, rc
+    w.go(run_round=q)
+    assert w.state()["quota"]["waits"] == 1
+    probe = [wid for wid in w.rounds[1]]
+    assert len(probe) == 1 and AP._item_take(w.state()["wmeta"][probe[0]], "V3") == 1
+
+
+@pytest.mark.parametrize("flags", [S.ON, S.MIX], ids=["on", "mix"])
+def test_r2_a_follow_up_build_during_a_quota_probe_keeps_its_takes(tmp_path, monkeypatch, flags):
+    """r2 #4: the quota probe flag is shared state; a follow-up build on a free account (not the canary) while it is
+    up still sends the shot's takes, so one take does not burn the shot's single attempt."""
+    w = _on_world(tmp_path, {"V3": ("UNKNOWN", 3, "")}, flags, max_attempts_per_shot=1)
+    real = AP.Ctx.build
+
+    def build(self, *a, **k):
+        old, self.st["quota"]["probe"] = self.st["quota"]["probe"], True
+        try:
+            return real(self, *a, **k)
+        finally:
+            self.st["quota"]["probe"] = old
+    monkeypatch.setattr(AP.Ctx, "build", build)
+    w.go()
+    assert sorted(t for _, t in _video_takes(w, "V3")) == [1, 2, 3]
