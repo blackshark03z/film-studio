@@ -345,14 +345,56 @@ def red_gate(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, A
     """A beat the patch wrote (restage fields) or created, or a beat with an open RED_SHOT_OPEN, that the patch leaves
     RED. Code never restages a model-written beat (WP P), so a RED the patch leaves stays RED: reject it now."""
     check = _restage_changed(before, after) | set(red_open)
+    hints = _must_show_hints(before, bible) if P.patch_per_beat_enabled(bible) else {}
+    old_ids = {str(b.get("beat_id")) for b in before}
     errs: List[str] = []
     for b in after:
         if b.get("beat_id") not in check:
             continue
         why = red_reasons(b, bible)
         if why:
-            errs.append(f"{b.get('beat_id')}: still RED after this patch: {'; '.join(why)}; {_RED_HINT} (set op)")
+            # WP R5: a beat that carries a must_show item keeps the item in view (b5: "out of view" lost the notice)
+            hint = next((hints[o] for o in sorted(_origins(b, old_ids)) if o in hints), _RED_HINT)
+            errs.append(f"{b.get('beat_id')}: still RED after this patch: {'; '.join(why)}; {hint} (set op)")
     return errs
+
+
+def _ms_hint(plain: str) -> str:
+    return (f"keep {plain} in view, at rest, untouched; take the hands off it (out of frame or at the side); any print "
+            "on it too small to read")
+
+
+def _must_show_hints(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any]) -> Dict[str, str]:
+    """WP R5: {beat id: RED hint} for the beats that carry a must_show item (>= 50 % of its words, `_must_show_cover`):
+    the item stays in view, the hands come off it. The best-covered item wins when a beat carries two."""
+    try:
+        cover = R._must_show_cover(copy.deepcopy(list(beats)), copy.deepcopy(dict(bible)))
+    except Exception:  # pragma: no cover - a malformed must_show list is the bible check's finding, not this gate's
+        return {}
+    best: Dict[str, Tuple[float, str]] = {}
+    for item in cover:
+        plain = P.must_show_plain(item.get("what") or "")
+        if not plain:
+            continue
+        for c in item.get("covers") or []:
+            bid, share = str(c[0]), float(c[3])
+            if bid not in best or share > best[bid][0]:
+                best[bid] = (share, _ms_hint(plain))
+    return {k: v[1] for k, v in best.items()}
+
+
+def must_show_red_lines(beats: Sequence[Mapping[str, Any]], bible: Mapping[str, Any],
+                        findings: Sequence[Mapping[str, Any]]) -> List[str]:
+    """WP R5 (flag on): task lines for the S1 RED_SHOT_OPEN beats that carry a must_show item. Empty with the flag off."""
+    if not P.patch_per_beat_enabled(bible):
+        return []
+    hints = _must_show_hints(beats, bible)
+    out: List[str] = []
+    for f in findings:
+        bid = str(f.get("beat_id"))
+        if f.get("class") == "RED_SHOT_OPEN" and f.get("s") == "S1" and bid in hints:
+            out.append(f"- {bid} (`{f.get('key')}`): {hints[bid]}")
+    return out
 
 
 def _origins(b: Mapping[str, Any], old_ids: set) -> set:
@@ -1229,6 +1271,255 @@ def changed_beat_ids(before: Sequence[Mapping[str, Any]], after: Sequence[Mappin
             and any(b.get(k) != old[str(b.get("beat_id"))].get(k) for k in P.RESTAGE_FIELDS)}
 
 
+# ------------------------------------------------------------------------------- WP R5: per-beat accept (flag on)
+# One failing beat no longer throws away a whole director answer (b5: 102 ops lost three times over B002). The ops are
+# grouped by the beats they name; the gates run unchanged; each error drops the group that caused it; what is left is
+# judged again until only the status quo of open findings the answer did not touch remains. An error no group can be
+# blamed for rejects the whole answer, as today.
+_STRUCT_OPS = ("merge", "split", "insert_bridge")
+_BEAT_ID = re.compile(r"^B\d")
+_RESIDUAL = (": still RED after this patch", ": MISSING_CARRIER stays open", ": PRESENCE_CUT_HIDDEN stays open",
+             "action_summary is unchanged")
+_APPLIED_TAIL = " (judged on the ops that applied)"
+REDUCE_PASSES = 8
+
+
+def _base(bid: Any) -> str:
+    m = _ID_RE.match(str(bid))
+    return m.group("base") if m else str(bid)
+
+
+def _op_raw_ids(op: Any) -> List[str]:
+    """The beat ids an op names, as written (a derived id stays derived)."""
+    if not isinstance(op, dict):
+        return []
+    out: List[str] = []
+    for k in ("beat_id", "after", "before", "plant_beat", "payoff_beat"):
+        if isinstance(op.get(k), str):
+            out.append(op[k])
+    if isinstance(op.get("beat_ids"), list):
+        out += [str(x) for x in op["beat_ids"]]
+    if op.get("op") == "character_state" and isinstance(op.get("window"), str) and _BEAT_ID.match(op["window"]):
+        out.append(op["window"])
+    if isinstance(op.get("holder_tracking"), dict):
+        out += [str(k) for k in op["holder_tracking"] if _BEAT_ID.match(str(k))]
+    return out
+
+
+def op_beats(op: Any) -> set:
+    """Base beat ids (`_ID_RE`: B010__mf_split1 -> B010) an op names; empty for a bible-only op."""
+    return {_base(x) for x in _op_raw_ids(op)}
+
+
+def _op_keys(op: Any) -> set:
+    """What a retried op replaces in the kept list: the exact beat ids it names, else its bible identity."""
+    ids = _op_raw_ids(op)
+    if ids:
+        return {("beat", x) for x in ids}
+    if not isinstance(op, dict):
+        return set()
+    ident = tuple(str(op.get(k)) for k in ("prop_id", "character_id", "window", "scene_id", "location_id", "index",
+                                           "field", "finding") if k in op)
+    return {("bible", str(op.get("op")), ident)}
+
+
+def error_target(err: str, ids: Any) -> Tuple[str, Optional[str]]:
+    """Who an answer error blames: ("op", "N") an op, ("beat", id) a beat of the film, ("film", class) a film-wide
+    MUST_SHOW_UNSHOWN, ("whole", None) the whole answer (source guard, compile failure, other film-wide HARD, an id no
+    beat has, a message no rule knows)."""
+    e = err[:-len(_APPLIED_TAIL)] if err.endswith(_APPLIED_TAIL) else err
+    m = re.match(r"^ops\[(\d+)\]", e)
+    if m:
+        return "op", m.group(1)
+    m = re.match(r"^this patch adds film-wide HARD (\w+)", e)
+    if m:
+        return ("film", m.group(1)) if m.group(1) == "MUST_SHOW_UNSHOWN" else ("whole", None)
+    m = re.match(r"^([^\s:]+): ", e)
+    if m and (m.group(1) in ids or _base(m.group(1)) in ids):
+        return "beat", m.group(1)
+    return "whole", None
+
+
+def _replay_view(beats: List[Dict[str, Any]], ops: Sequence[Any]) -> Tuple[List[Dict[str, Any]], set]:
+    """Codex r1 #1: `finish_hook` replays the patch BEFORE the rule restage, and a beat the patch writes is never
+    restaged. So a beat the restage rewrote is judged from its pre-restage fields (`restage_from[0]`), the way the next
+    finish will build it. Returns (view, restaged ids)."""
+    view = copy.deepcopy(beats)
+    restaged: set = set()
+    for b in view:
+        rf = b.get("restage_from")
+        if isinstance(rf, list) and rf and isinstance(rf[0], dict):
+            restaged.add(str(b.get("beat_id")))
+            for k in P.RESTAGE_FIELDS:
+                if rf[0].get(k) is None:
+                    b.pop(k, None)
+                else:
+                    b[k] = copy.deepcopy(rf[0][k])
+    return view, restaged
+
+
+def _judge(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: List[Any], segments: Sequence[Mapping[str, Any]],
+           findings: Sequence[Mapping[str, Any]], fact_source: Any, audio_mode: str, cinematic_cutaways: bool
+           ) -> Tuple[List[str], Dict[str, Any], List[Dict[str, Any]]]:
+    """The answer's errors as `validate_director_answer` gives them, on the replay view (Codex r1 #1), plus one error
+    per must_show item covered before and not after (Codex r1 #2: a film-level key can hide a newly uncovered item).
+    Returns (errors, bible after, beats after)."""
+    view, restaged = _replay_view(beats, ops)
+    part: Dict[str, Any] = {}
+    _, _, _, errs = apply_ops(bible, view, ops, segments, open_keys={f["key"]: f["s"] for f in findings},
+                              fact_source=fact_source, partial=part)
+    nb, after = part["bible"], copy.deepcopy(part["beats"])
+    written = changed_beat_ids(view, after)
+    fin = {str(b.get("beat_id")): b for b in beats}
+    for b in after:   # a restaged beat the patch did not write is restaged again by the next finish
+        bid = str(b.get("beat_id"))
+        if bid in restaged and bid not in written:
+            for k in P.RESTAGE_FIELDS:
+                if fin[bid].get(k) is None:
+                    b.pop(k, None)
+                else:
+                    b[k] = copy.deepcopy(fin[bid][k])
+    tail = _APPLIED_TAIL if part.get("op_failed") else ""
+    errs += [e + tail for e in answer_gates(bible, beats, nb, after, findings, audio_mode, cinematic_cutaways)]
+    try:
+        c0 = R._must_show_cover(copy.deepcopy(beats), copy.deepcopy(bible))
+        c1 = R._must_show_cover(copy.deepcopy(after), copy.deepcopy(nb))
+    except Exception:  # pragma: no cover - a malformed must_show list is the bible check's finding
+        c0 = c1 = []
+    for i, (a, b) in enumerate(zip(c0, c1)):
+        if a["covers"] and not b["covers"]:
+            errs.append(f"this patch adds film-wide HARD MUST_SHOW_UNSHOWN (must_show [{i}] {a['what'][:120]!r} "
+                        f"was covered by {', '.join(c[0] for c in a['covers'])}); keep a picture field that shows it")
+    return errs, nb, after
+
+
+def _carrier_culprits(before: Sequence[Mapping[str, Any]], after: Sequence[Mapping[str, Any]],
+                      bible: Mapping[str, Any], bid: str) -> set:
+    """Codex r1 #7: the beats whose caption / line / page carried a fact beat `bid` lost and changed (or went)."""
+    def texts(b: Mapping[str, Any]) -> List[str]:
+        out = [str(b.get(k)) for k in ("scene_card_overlay", "dialogue") if b.get(k)]
+        if _ri.enabled(bible):
+            out += [t for t in [_page_text(b)] if t]
+        return out
+    f0, t0 = _carried(before, bible)
+    f1, t1 = _carried(after, bible)
+    old = {str(b.get("beat_id")): b for b in before}
+    facts = list(f1.get(bid) or f0.get(bid) or [])
+    if bid in old and old[bid].get("scene_card_overlay"):
+        facts += _sfa.extract_facts(str(old[bid]["scene_card_overlay"]))
+    lost = [f for f in facts if any(_sfa._carries(f, t) for t in t0) and not any(_sfa._carries(f, t) for t in t1)]
+    new = {str(b.get("beat_id")): b for b in after}
+    out: set = set()
+    for b in before:
+        i = str(b.get("beat_id"))
+        if any(_sfa._carries(f, t) for f in lost for t in texts(b)) and (i not in new or texts(new[i]) != texts(b)):
+            out.add(i)
+    return out
+
+
+def reduce_answer(bible: Dict[str, Any], beats: List[Dict[str, Any]], ops: Sequence[Any],
+                  segments: Sequence[Mapping[str, Any]], findings: Sequence[Mapping[str, Any]],
+                  fact_source: Optional[Sequence[Mapping[str, Any]]] = None, audio_mode: str = "native_drama",
+                  cinematic_cutaways: bool = False) -> Dict[str, Any]:
+    """WP R5: the largest set of op groups (ops joined by a shared base beat id) that passes every gate, judged as the
+    next finish will replay it. Returns {"kept": ops in answer order, "dropped": [{"ops": [index], "errors": [...]}],
+    "unfixed": beat ids whose open finding the kept ops leave as it was, "residual": those errors, "whole": errors no
+    group can be blamed for (non-empty = reject the whole answer, as today)}."""
+    ops = list(ops) if isinstance(ops, list) else []
+    parent = list(range(len(ops)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    owner: Dict[str, int] = {}
+    for i, op in enumerate(ops):
+        for bid in op_beats(op):
+            if bid in owner:
+                parent[find(i)] = find(owner[bid])
+            else:
+                owner[bid] = i
+    comps: Dict[int, List[int]] = {}
+    for i in range(len(ops)):
+        comps.setdefault(find(i), []).append(i)
+    alive = set(range(len(ops)))
+    dropped: List[Dict[str, Any]] = []
+    old_ids = {str(b.get("beat_id")) for b in beats}
+    pos = {str(b.get("beat_id")): n for n, b in enumerate(beats)}
+    for _ in range(REDUCE_PASSES):
+        idx = sorted(alive)
+        cand = [ops[i] for i in idx]
+        errs, nb, after = _judge(bible, beats, cand, segments, findings, fact_source, audio_mode, cinematic_cutaways)
+        ids = old_ids | {str(b.get("beat_id")) for b in after}
+        by_id = {str(b.get("beat_id")): b for b in after}
+        live_comps = {find(i) for i in idx}
+
+        def touching(bases: set) -> set:
+            return {c for c in live_comps if any(op_beats(ops[i]) & bases for i in comps[c])}
+        blame: Dict[int, List[str]] = {}
+        residual: List[str] = []
+        unfixed: List[str] = []
+        whole: List[str] = []
+        for e in errs:
+            kind, ref = error_target(e, ids)
+            hit: set = set()
+            if kind == "op":
+                n = int(str(ref))
+                hit = {find(idx[n])} if n < len(idx) else set()
+            elif kind == "beat":
+                ref = str(ref)
+                bases = {_base(ref)} | _origins(by_id.get(ref, {"beat_id": ref}), old_ids)
+                hit = touching(bases)
+                if not hit and any(s in e for s in _RESIDUAL):
+                    residual.append(e)
+                    unfixed.append(ref)
+                    continue
+                if not hit and ": this patch drops a story fact" in e:
+                    hit = touching({_base(x) for x in _carrier_culprits(beats, after, nb, ref)})
+                elif not hit and ": this patch adds HARD" in e:
+                    # a neighbour effect (LOCATION_JUMP lands on the next beat, PRESENCE within 2 cuts), or a bible op
+                    # (no beat of its own: fail closed, it goes too - Codex r1 #8)
+                    p = pos.get(_base(ref))
+                    near = {b for b, k in pos.items() if p is not None and abs(k - p) <= 2}
+                    hit = touching(near) | {c for c in live_comps if not any(op_beats(ops[i]) for i in comps[c])}
+            elif kind == "film":
+                m = re.search(r"was covered by ([^)]+)\)", e)
+                hit = touching({_base(x.strip()) for x in m.group(1).split(",")}) if m else set()
+                if not m and any("must_show [" in x for x in errs):
+                    continue   # the per-item error names the carriers; hard_gate's film-level twin adds nothing
+            if not hit:
+                whole.append(e)
+                continue
+            for c in hit:
+                blame.setdefault(c, []).append(e)
+        if whole:
+            return {"kept": [], "dropped": dropped, "unfixed": [], "residual": [], "whole": whole}
+        if not blame:
+            return {"kept": cand, "dropped": dropped, "unfixed": sorted(set(unfixed)), "residual": residual,
+                    "whole": []}
+        for c, why in blame.items():
+            alive -= set(comps[c])
+            dropped.append({"ops": sorted(comps[c]), "errors": why})
+    return {"kept": [], "dropped": dropped, "unfixed": [], "residual": [],
+            "whole": [f"the answer did not settle in {REDUCE_PASSES} reduction passes"]}
+
+
+def merge_kept(kept: Sequence[Any], new: Sequence[Any]) -> List[Any]:
+    """The ops a retry is judged on: the kept ops of earlier attempts, then the new answer's. A new op replaces a kept
+    op on the same exact beat id (or the same bible entry); a kept merge / split / bridge stays, because a new op on
+    its output id needs it (Codex r1 #9); a new op equal to a kept one is dropped."""
+    new = [op for op in new if op not in kept]
+    taken = set().union(set(), *(_op_keys(op) for op in new))
+    out = [op for op in kept if (isinstance(op, dict) and op.get("op") in _STRUCT_OPS) or not (_op_keys(op) & taken)]
+    return out + new
+
+
+def kept_path(project_dir: Path, rnd: int) -> Path:
+    """The passing ops of the rejected attempts of round `rnd` (not a patch file: `_PATCH_RE` does not match it)."""
+    return answers_dir(project_dir) / f"director_patch_r{rnd:02d}.kept.json"
+
+
 def harvest_lens_patches(project_dir: Path, rnd: int) -> int:
     """Lens patches the review applied (status fixed, a real change) -> lens_patch_rNN.json, so finish replays them."""
     rep = P._read_json(Path(project_dir) / R.REPORT_FILE)
@@ -1374,7 +1665,7 @@ PATCH_ONLY = ("## Patch only", "",
 
 def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[str, Any]],
                         rejected: Sequence[str] = (), max_rounds: int = MAX_ROUNDS,
-                        prev_answer: Optional[Path] = None) -> Path:
+                        prev_answer: Optional[Path] = None, kept_note: Optional[str] = None) -> Path:
     project_dir = Path(project_dir)
     beats = P._read_json(project_dir / "beats.json")
     bible = P._read_json(project_dir / "story_bible.json")
@@ -1423,6 +1714,13 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
                   "model can render it: the end state held still in opening_state (the grip already tight, the glove "
                   "already on), one slow large motion, the hands not the subject. The RED gate still applies.", ""]
         lines += [f"- `{f['key']}` | {f.get('finding')}" for f in owned]
+    ms_red = must_show_red_lines(beats, bible, findings)
+    if ms_red:   # WP R5: the RED fix of a must_show carrier keeps the item in view (b5 lost the county notice)
+        lines += ["", f"## RED beats that carry a must_show item ({len(ms_red)})", "",
+                  "Take the hands off the item but keep the item itself in the picture text (action_summary and "
+                  "opening_state), or the film loses it (MUST_SHOW_UNSHOWN). A static insert of the item at rest is fine.",
+                  ""]
+        lines += ms_red
     if _sfguard.enabled(bible) and any(f.get("class") == _sfguard.CODE for f in findings):
         lines += ["", *_sfguard.task_lines(bible)]
     if _a1.enabled(bible) and any(f.get("class") in _a1.CODES for f in findings):
@@ -1434,7 +1732,9 @@ def write_director_task(project_dir: Path, rnd: int, findings: Sequence[Mapping[
     if rejected:
         lines += ["", f"## Your previous answer was REJECTED ({len(rejected)} errors, all listed) - fix every one "
                   "and answer again", ""]
-        if prev_answer:
+        if kept_note:
+            lines += [kept_note, ""]
+        elif prev_answer:
             lines += [f"Your previous answer is kept at {prev_answer}: start from it, keep its ops that are not "
                       "named below and fix only the ops named below.", ""]
         lines += [f"- {r}" for r in rejected]
@@ -1725,6 +2025,78 @@ def _verdict(project_dir: Path, st: Dict[str, Any], findings: Sequence[Mapping[s
     return code, {"code": code, "verdict": verdict, "summary": line, "report": str(path), "open": rep["open"]}
 
 
+def _per_beat_step(project_dir: Path, st: Dict[str, Any], info: Dict[str, Any], found: Sequence[Mapping[str, Any]],
+                   live: Sequence[Mapping[str, Any]], rnd: int, task: Path, ans: Path, audio_mode: str,
+                   cinematic_cutaways: bool, max_rounds: int) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """WP R5 (flag on): judge the round's director answer per beat. None = accepted (round `rnd` recorded), else the
+    WAIT / verdict to return. Write order (Codex r1 #6): kept file, then the `.rejectedN` copy (never over an existing
+    one), then auto_state; at the cap / on accept the answer file before auto_state, the kept file removed last - a
+    resume after any step judges the same ops again and lands on the same result."""
+    beats = P._read_json(project_dir / "beats.json")
+    bible = P._read_json(project_dir / "story_bible.json")
+    kp = kept_path(project_dir, rnd)
+    kept_data, kerr = load_patch(kp) if kp.is_file() else ({"ops": []}, None)
+    kept = (kept_data or {}).get("ops") or [] if not kerr else []
+    data, err = load_patch(ans)
+    red: Optional[Dict[str, Any]] = None
+    if err:
+        errs = [err]
+    elif data.get("round") != rnd:
+        errs = [f"round must be {rnd}"]
+    else:
+        red = reduce_answer(bible, beats, merge_kept(kept, data["ops"]), _segments(project_dir), live,
+                            fact_source=_fact_source(project_dir), audio_mode=audio_mode,
+                            cinematic_cutaways=cinematic_cutaways)
+        errs = red["whole"] or [e for d in red["dropped"] for e in d["errors"]] + red["residual"]
+    _log_answer(st, "director", task, ans, errs)
+
+    def accept(ops: List[Any], extra: Optional[Dict[str, Any]] = None) -> None:
+        ans.write_text(json.dumps({**data, "round": rnd, "ops": ops}, indent=2, ensure_ascii=False) + "\n",
+                       encoding="utf-8")
+        if extra:
+            st.setdefault("partial", {})[str(rnd)] = extra
+        st["round"] = rnd
+        _save_state(project_dir, st)
+        kp.unlink(missing_ok=True)
+
+    if not errs and red is not None:
+        accept(red["kept"])
+        return None
+    n = st["rejects"].get(ans.name, 0) + 1
+    st["rejects"][ans.name] = n
+    reducible = red is not None and not red["whole"] and bool(red["kept"])
+    if red is not None and not red["whole"]:   # (an unattributable reject says nothing about the kept ops)
+        kp.write_text(json.dumps({"round": rnd, "ops": red["kept"]}, indent=2, ensure_ascii=False) + "\n",
+                      encoding="utf-8")
+    rej = _rejected_path(ans, n)
+    shutil.copyfile(ans, rej)
+    if n >= MAX_REJECTS and reducible:
+        # the kept ops passed every gate together (the last reduction pass); the beats they leave open keep their
+        # findings, which the next review raises again and which still block the verdict
+        accept(red["kept"], {"kept": len(red["kept"]), "dropped": sum(len(d["ops"]) for d in red["dropped"]),
+                             "unfixed": red["unfixed"]})
+        return None
+    ans.unlink()
+    _save_state(project_dir, st)
+    if n >= MAX_REJECTS:
+        return _verdict(project_dir, st, found, f"director answer r{rnd:02d} rejected {n} times "
+                                                f"({len(errs)} errors): " + " | ".join(errs))
+    note = None
+    shown = list(errs)
+    if reducible:
+        judged = merge_kept(kept, data["ops"])
+        note = (f"{len(red['kept'])} ops passed and are kept ({kp}); answer ONLY ops for the beats named below - "
+                "they are added to the kept ops (an op on a beat id a kept op names replaces that op). `ops[N]` "
+                "below counts the kept ops first, then your answer's ops.")
+        shown += [f"dropped ops[{i}]: {json.dumps(judged[i], ensure_ascii=False)[:400]}"
+                  for d in red["dropped"] for i in d["ops"]]
+    write_director_task(project_dir, rnd, live, rejected=shown, max_rounds=max_rounds, prev_answer=rej,
+                        kept_note=note)
+    return _wait(info, f"director r{rnd:02d} (rejected: {len(errs)} errors, all listed below and in the task)",
+                 [{"task": str(task), "answer": str(ans), "model": "opus", "rejected": list(shown),
+                   "previous": str(rej)}])
+
+
 def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False, audio_mode: str = "native_drama",
               cinematic_cutaways: bool = False, wave_size: int = P.DEFAULT_WAVE_SIZE, director: bool = True,
               max_rounds: Optional[int] = None, fresh: bool = False) -> Tuple[int, Dict[str, Any]]:
@@ -1916,6 +2288,12 @@ def auto_step(project_dir: Path, srt: Optional[Path] = None, force: bool = False
             write_director_task(project_dir, rnd, live, max_rounds=max_rounds)
         if not ans.is_file():
             return _wait(info, f"director r{rnd:02d}", [{"task": str(task), "answer": str(ans), "model": "opus"}])
+        if P.patch_per_beat_enabled(P._read_json(project_dir / "story_bible.json")):
+            waiting = _per_beat_step(project_dir, st, info, found, live, rnd, task, ans, audio_mode,
+                                     cinematic_cutaways, max_rounds)
+            if waiting is not None:
+                return waiting
+            continue
         errs = validate_director_answer(project_dir, rnd, live, audio_mode, cinematic_cutaways)
         _log_answer(st, "director", task, ans, errs)
         if errs:

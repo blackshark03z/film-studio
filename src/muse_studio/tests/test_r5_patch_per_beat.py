@@ -87,11 +87,34 @@ def test_rate_shot_resolves_a_pronoun_object_only_with_the_flag(flag):
     ("Andre pulls the gloves off, closes his hand into a fist and holds it.", False),   # the hand's own pose
     ("Andre looks at the gloves, makes fists and holds them up.", False),
     ("Andre picks up the mug and sets it down; his hands rest at his sides.", False),
+    # Codex r1 #10: an object named between the prop and the pronoun takes the reference
+    ("The final notice hangs on the wall. He pulls up a chair and rests his hand on it.", False),
 ])
 def test_rate_shot_pronoun_rule_is_contact_prepositions_only(text, red):
     beat = dict(B002, action_summary=text, opening_state="Andre on the porch.", framing="Medium Shot")
     assert bool(_red_families(beat, _bible(True))) is red
     assert not _red_families(beat, _bible(False))
+
+
+def test_rate_shot_pronoun_across_fields_needs_the_same_object():
+    """Codex r1 #10: the other picture field is a context only when the pronoun's sentence names no other object."""
+    chair = dict(B002, framing="Medium Shot", opening_state="The final notice lies on the bench.",
+                 action_summary="He pulls up a chair and rests his hand on it.")
+    assert not _red_families(chair, _bible(True))
+    same = dict(chair, action_summary="His hand settles flat onto it.")
+    assert _red_families(same, _bible(True))
+
+
+def test_replay_view_judges_a_restaged_beat_from_its_pre_restage_fields():
+    """Codex r1 #1: `finish_hook` replays a patch before the rule restage and never restages a beat it wrote. An
+    action-only op on a restaged beat keeps the pre-restage RED opening in the next finish: judged so now."""
+    bible = _bible(True)
+    b, _ = _restage(HAND_ON_NOTICE, bible)
+    ops = [{"op": "set", "beat_id": "B002", "fields": {"action_summary": "Close on the county final notice at rest."}}]
+    view, restaged = pd._replay_view([b], ops)
+    assert restaged == {"B002"} and view[0]["opening_state"] == HAND_ON_NOTICE["opening_state"]
+    after = [dict(view[0], action_summary=ops[0]["fields"]["action_summary"])]
+    assert pd.red_gate([b], after, bible)   # the finished beat alone would pass: its opening is the insert's
 
 
 # ------------------------------------------------------------------------------- 2. restage of a RED carrier
@@ -268,11 +291,17 @@ def test_reduce_lists_an_untouched_open_red_beat_as_unfixed(tmp_path):
 def test_merge_kept_new_ops_replace_the_kept_ops_of_their_beats():
     kept = [{"op": "set", "beat_id": "B001", "fields": {"subtext": "a"}},
             {"op": "set", "beat_id": "B002", "fields": {"subtext": "b"}},
-            {"op": "prop", "prop_id": "P1", "description": "x"}]
-    new = [{"op": "set", "beat_id": "B002__mf_split1", "fields": {"subtext": "c"}},
-           {"op": "prop", "prop_id": "P1", "description": "x"},
-           {"op": "set", "beat_id": "B005", "fields": {"subtext": "d"}}]
-    assert pd.merge_kept(kept, new) == [kept[0], kept[2], new[0], new[2]]
+            {"op": "prop", "prop_id": "P1", "description": "x"},
+            {"op": "merge", "beat_ids": ["B020", "B021"]},
+            {"op": "set", "beat_id": "B020__mf_merge", "fields": {"subtext": "m"}},
+            {"op": "prop", "prop_id": "P2", "description": "y"}]
+    new = [{"op": "set", "beat_id": "B002", "fields": {"subtext": "c"}},
+           {"op": "prop", "prop_id": "P1", "description": "x"},          # equal to a kept op: dropped
+           {"op": "set", "beat_id": "B005", "fields": {"subtext": "d"}},
+           {"op": "set", "beat_id": "B020__mf_merge", "fields": {"subtext": "n"}},
+           {"op": "prop", "prop_id": "P2", "description": "z"}]
+    # Codex r1 #9: the kept merge stays (the new set names its output id); the kept set on the output id is replaced
+    assert pd.merge_kept(kept, new) == [kept[0], kept[2], kept[3], new[0], new[2], new[3], new[4]]
 
 
 # ------------------------------------------------------------------------------- 1. auto loop, flag on / off
