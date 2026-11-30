@@ -324,9 +324,7 @@ def load_plan(raw: Mapping[str, Any]) -> Dict[str, Any]:
     from film_pipeline.agentic import send_pacing   # WP SO4: each key is added only when its flag is on
     pace = {**({"halt_poll": True} if send_pacing.cooldown_enabled() or
                send_pacing.cooldown_enabled({str(k): str(v) for k, v in (raw.get("env") or {}).items()}) else {}),
-            **({"reprobe_parallel": True} if raw.get("reprobe_parallel") is True or (
-                raw.get("reprobe_parallel") is not False and send_pacing.reprobe_enabled()
-                and send_pacing.reprobe_enabled({str(k): str(v) for k, v in (raw.get("env") or {}).items()}))
+            **({"reprobe_parallel": True} if send_pacing.reprobe_parallel(raw.get("reprobe_parallel"), raw.get("env"))
                else {})}
     if pace:
         out["world_rules"] = {**out.get("world_rules", {}), "send_pacing_v1": pace}

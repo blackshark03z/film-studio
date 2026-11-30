@@ -55,6 +55,18 @@ def reprobe_enabled(env: Mapping[str, str] | None = None) -> bool:
     return str((os.environ if env is None else env).get(REPROBE_FLAG, "")).strip().lower() not in _FALSE
 
 
+def reprobe_parallel(explicit: Any = None, plan_env: Mapping[str, Any] | None = None,
+                     env: Mapping[str, str] | None = None) -> bool:
+    """The one resolution of "re-probe the accounts in parallel" for a plan, used by ``load_plan`` and the autopilot.
+    A plan's explicit ``reprobe_parallel`` (true / false) wins; otherwise the flag is read from the environment the lane
+    runner really runs with: the process env overlaid by the plan's ``env`` (as ``LaneRunner.env`` does)."""
+    if explicit is True or explicit is False:
+        return explicit
+    merged = dict(os.environ if env is None else env)
+    merged.update({str(k): str(v) for k, v in (plan_env or {}).items()})
+    return reprobe_enabled(merged)
+
+
 def parse_profile(raw: Any) -> tuple[Profile | None, str]:
     """(profile, '') or (None, why). One invalid entry rejects the whole profile (fail slow: today's cooldown)."""
     if raw is None or raw == "" or raw == {}:

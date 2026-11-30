@@ -575,3 +575,30 @@ def test_reprobe_many_never_reports_a_failed_login_as_ok(tmp_path):
     r = LR.LaneRunner(plan, runner=fake, sleep=lambda s: None, base_env={})
     out = r.reprobe_many(["A"], "preprod")
     assert out["A"].startswith("retire:") and r.accounts["A"].retired and fake.probes == []
+
+
+# ---- WP slice2 fixes (review r1): one resolution of the parallel re-probe switch for load_plan and the autopilot --------------
+@pytest.mark.parametrize("proc,plan_env,explicit,want", [
+    (None, None, None, True),            # default ON
+    ("0", None, None, False),            # process env off switch
+    (None, "0", None, False),            # plan env off switch
+    ("0", "1", None, True),              # the runner overlays plan env on the process env: effective value is 1
+    ("1", "0", None, False),
+    ("0", "0", True, True),              # an explicit plan value wins
+    (None, None, False, False),
+])
+def test_s2_reprobe_parallel_resolution(monkeypatch, proc, plan_env, explicit, want):
+    if proc is None:
+        monkeypatch.delenv(SP.REPROBE_FLAG, raising=False)
+    else:
+        monkeypatch.setenv(SP.REPROBE_FLAG, proc)
+    env = None if plan_env is None else {SP.REPROBE_FLAG: plan_env}
+    assert SP.reprobe_parallel(explicit, env) is want
+
+
+def test_s2_autopilot_honours_the_plan_level_off_switches(monkeypatch):
+    from film_pipeline.agentic import lane_autopilot as AP
+    monkeypatch.delenv(SP.REPROBE_FLAG, raising=False)
+    assert AP._pacing_reprobe_on({}) is True
+    assert AP._pacing_reprobe_on({"env": {SP.REPROBE_FLAG: "0"}}) is False
+    assert AP._pacing_reprobe_on({"reprobe_parallel": False}) is False

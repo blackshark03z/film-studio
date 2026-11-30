@@ -3053,7 +3053,7 @@ class Ctx:
             except Exception:   # noqa: BLE001 - unknown age: the runner's own refusal path handles a stale probe
                 age = None
             if age is not None and age >= after:
-                if not _pacing_reprobe_on():
+                if not _pacing_reprobe_on(self.base):
                     res = self._do_reprobe(acct, f"probe is {int(age)} s old")
                     if res == "halt":
                         self.stop("STOP_HALTED", f"re-probe login of {acct} was blocked")
@@ -3491,9 +3491,12 @@ def _machine_halted() -> bool:
         return False
 
 
-def _pacing_reprobe_on() -> bool:
+def _pacing_reprobe_on(base: Optional[Mapping[str, Any]] = None) -> bool:
+    """Same resolution as ``LR.load_plan``: the plan's explicit ``reprobe_parallel``, else the process env overlaid by the
+    plan's ``env`` (default ON; ``AFP_PACING_REPROBE_V1=0`` is the off switch)."""
     from film_pipeline.agentic import send_pacing
-    return send_pacing.reprobe_enabled()
+    base = base or {}
+    return send_pacing.reprobe_parallel(base.get("reprobe_parallel"), base.get("env"))
 
 
 def _pacing_cooldown_on() -> bool:
