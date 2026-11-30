@@ -82,9 +82,10 @@ Updated: 2026-11-30, P+S+D merged; slice measured 38.4 wall min/film min (redo 1
 - MERGED 2026-11-30: R1 readable insert (160f8707, `world_rules.readable_insert_v1` OFF; master overlays a reviewed
   still, `approve --text-seen` required; round-2 fixes coordinator-reviewed only; Codex draw never run for real;
   Muse I2V on a Codex still waits for P-IMG; doc `WP_R1_READABLE_INSERT.md`). Director-task line allow-listed until R5.
-- Next: SO4c swap (lane_autopilot._stale_probe -> LaneRunner.reprobe_many, _default_free_check -> Broker.cooldown_for;
-  saves 0 until done); SO2 in-run judge (needs SO1, now merged); SO5 takes policy (after SO3); P-COOL + upload poll in
-  shadow on the next real batch; then audit R5, R4. T2V lane WP waits. Temp to delete by hand (safety check blocked
+- RUNNING 2026-11-30 (own worktrees, all flags OFF): SO2 in-run judge (G-JUDGE replay first, Opus); SO5 takes policy +
+  SO5b wave mixing (G-TAKES first, Opus); SO4c autopilot reprobe_many + cooldown_for look-ahead (Sonnet). All three
+  touch lane_autopilot.py: merge one at a time.
+- Next: merge SO4c, SO5, SO2 as each lands; P-COOL + upload poll in shadow on the next real batch; then audit R5, R4. T2V lane WP waits. Temp to delete by hand (safety check blocked
   rm): D:\_so6_bench\run2 (1.8 GB), D:\_so1_tmp, D:\_so1_tmp_main, D:\_coord_tmp (plain dirs, no junctions). Muse capacity: 3 FREE accounts with quota
   (acc_524d3622, acc_731af8bd, acc_7e5b5970); acc_af885766 FREE at 0 %; s2 leases sit on 0 % accounts (2 ambiguous).
 - Disk 2026-11-30: `runtime prune` removed tags 20261128-41, 20261129-45/-46 (5.2 GB); D: 11 GB free.
