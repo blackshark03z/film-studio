@@ -1,0 +1,681 @@
+{
+ "constants": [
+  {
+   "file": "src/film_pipeline/drama/generability.py",
+   "kind": "PROVSTR",
+   "name": "RULES_MODEL",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/beat_merge.py",
+   "kind": "CONST",
+   "name": "MAX_MEMBERS",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/beat_merge.py",
+   "kind": "CONST",
+   "name": "SILENT_CHAIN_MAX_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/blocking.py",
+   "kind": "CONST",
+   "name": "GROUP_CAST_MAX",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/dialogue_budget.py",
+   "kind": "CONST",
+   "name": "CLIP_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/dialogue_budget.py",
+   "kind": "CONST",
+   "name": "SPEECH_WORDS_PER_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/director_pass.py",
+   "kind": "BUDGET",
+   "name": "LEGACY_FILL_TRIM_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/director_pass.py",
+   "kind": "BUDGET",
+   "name": "REQUEST_10S_FILL_TRIM_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/film_qc_engine.py",
+   "kind": "CONST",
+   "name": "SHORT_LINE_MAX_WORDS",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/keyframe_composer.py",
+   "kind": "CONST",
+   "name": "MAX_STILL_CHARACTERS",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/kf_staging.py",
+   "kind": "CONST",
+   "name": "WIDE_DIALOGUE_MAX_WORDS",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/muse_io_budget.py",
+   "kind": "BUDGET",
+   "name": "BUDGETS",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/preprod.py",
+   "kind": "CONST",
+   "name": "KEPT_HOLD_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/preprod_review.py",
+   "kind": "CONST",
+   "name": "MAX_CAST_IN_FRAME",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/ref_pack.py",
+   "kind": "CONST",
+   "name": "GROUP_STILL_CHARACTERS",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/ref_pack.py",
+   "kind": "CONST",
+   "name": "LEGACY_STILL_CHARACTERS",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/ref_pack.py",
+   "kind": "CONST",
+   "name": "MAX_STILL_REFS",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "BEAT_TRIM_MAX_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "BEAT_TRIM_MIN_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "BEAT_TRIM_TAIL_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "CHARGE_HIGH_TRIM_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "CHARGE_LOW_TRIM_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "DIALOGUE_FIT_MAX_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "DIALOGUE_FIT_MIN_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "LONG_SILENT_DURATION_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "LONG_SILENT_TRIM_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "LONG_TRIM_OVERRIDE_MIN_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "REQUEST_DURATION_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "SHORT_LINE_MAX_WORDS",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "SHORT_LINE_WINDOW_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "SHORT_SILENT_TRIM_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "SHORT_USE_CLIP_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONST",
+   "name": "SHOT_DURATIONS_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "CONSTLC",
+   "name": "shot_duration_s",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "PROVDEF",
+   "name": "routed_cast_cap|muse",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/shot_design.py",
+   "kind": "CONST",
+   "name": "MAX_ACTIONS",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/shot_design.py",
+   "kind": "CONST",
+   "name": "TRIM_MAX_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/story_fact_audit.py",
+   "kind": "CONST",
+   "name": "SCENE_CARD_MIN_CLIP_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/take_chaining.py",
+   "kind": "CONST",
+   "name": "VIDEO_MAX_IMAGES",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/take_review.py",
+   "kind": "CONST",
+   "name": "MIN_WINDOW_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/studio_face/take_drift.py",
+   "kind": "CONST",
+   "name": "TRIM_MIN_HEAD_S",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 1; today's hit, removed by R4",
+   "wp": "R4"
+  }
+ ],
+ "imports": [
+  {
+   "file": "src/muse_studio/core/keyframe_composer.py",
+   "kind": "IMPORT",
+   "name": "batch_packager@<module>",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 10; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/preprod_director.py",
+   "kind": "IMPORT",
+   "name": "muse_io_budget@<module>",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 10; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/preprod_review.py",
+   "kind": "IMPORT",
+   "name": "muse_io_budget@<module>",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 10; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "IMPORT",
+   "name": "take_chaining@compile_project_dir",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 10; today's hit, removed by R6",
+   "wp": "R6"
+  },
+  {
+   "file": "src/muse_studio/core/shot_design.py",
+   "kind": "IMPORT",
+   "name": "muse_io_budget@_bible_tools",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 10; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/shot_design.py",
+   "kind": "IMPORT",
+   "name": "take_chaining@_apply_opening",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 10; today's hit, removed by R6",
+   "wp": "R6"
+  },
+  {
+   "file": "src/muse_studio/core/shot_design.py",
+   "kind": "IMPORT",
+   "name": "take_chaining@apply",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 10; today's hit, removed by R6",
+   "wp": "R6"
+  },
+  {
+   "file": "src/muse_studio/core/shot_design.py",
+   "kind": "IMPORT",
+   "name": "take_chaining@describe_openings",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 10; today's hit, removed by R6",
+   "wp": "R6"
+  },
+  {
+   "file": "src/muse_studio/core/shot_design.py",
+   "kind": "IMPORT",
+   "name": "take_chaining@plan_merges",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 10; today's hit, removed by R6",
+   "wp": "R6"
+  }
+ ],
+ "param_defaults": [
+  {
+   "file": "src/muse_studio/core/film_qc_engine.py",
+   "kind": "PARAMDEF",
+   "name": "analyze_spatial_continuity.min_duration_s",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 3; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/film_qc_engine.py",
+   "kind": "PARAMDEF",
+   "name": "evaluate_generated_clip.min_duration_s",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 3; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/film_qc_engine.py",
+   "kind": "PARAMDEF",
+   "name": "select_best_candidate.min_duration_s",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 3; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "kind": "PARAMDEF",
+   "name": "estimate_dialogue_timing.clip_s",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 3; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/srt_diarizer.py",
+   "kind": "PARAMDEF",
+   "name": "compile_muse_prompt.shot_duration_s",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 3; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/srt_diarizer.py",
+   "kind": "PARAMDEF",
+   "name": "diarize_and_stage.max_turn_duration_s",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 3; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/srt_diarizer.py",
+   "kind": "PARAMDEF",
+   "name": "diarize_and_stage.shot_duration_s",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 3; today's hit, removed by R3",
+   "wp": "R3"
+  }
+ ],
+ "prose": [
+  {
+   "file": "src/muse_studio/core/beat_merge.py",
+   "hash": "8a70cb21a9df",
+   "kind": "seconds",
+   "sample": "over_9.5s",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R4",
+   "wp": "R4"
+  },
+  {
+   "file": "src/muse_studio/core/film_qc_engine.py",
+   "hash": "207076452c0d",
+   "kind": "seconds",
+   "sample": "EARLY_TRANSITION_TRIMMED: Cắt bỏ chuyển trạng thái đầu clip trước 1.25s.",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/film_qc_engine.py",
+   "hash": "4a3d06cbbc89",
+   "kind": "seconds",
+   "sample": "DEFECT_REPEATED_LINE: sau khi cắt bỏ copy lặp chỉ còn {}s (< 1.0s).",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/film_qc_engine.py",
+   "hash": "5572f4cd799e",
+   "kind": "seconds",
+   "sample": "DEFECT_PARTIAL_FREEZE: Nhân vật đơ cứng trong cửa sổ thoại (0.5s-4.5s).",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/film_qc_engine.py",
+   "hash": "6eb27cc7294c",
+   "kind": "seconds+timeline",
+   "sample": "REPEATED_LINE: expected short line {} heard {} times in {}; use a tight timing window (e.g",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/kf_staging.py",
+   "hash": "0967ee4e0419",
+   "kind": "video_model",
+   "sample": "{}: the face gate cannot verify identity and the video model cannot hold it",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/muse_io_budget.py",
+   "hash": "74c48c0a878b",
+   "kind": "seconds+muse",
+   "sample": "Plan each shot's content to its shot type's budget above (Muse renders 10 s; only the usab",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/preprod.py",
+   "hash": "6614817b127d",
+   "kind": "video_model",
+   "sample": "Rules (read all before writing) 1. Coverage: every id listed under SEGMENTS goes into exac",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R5",
+   "wp": "R5"
+  },
+  {
+   "file": "src/muse_studio/core/preprod.py",
+   "hash": "aebfec988321",
+   "kind": "seconds",
+   "sample": "Rules 1. Choose which segment ids to KEEP. You never edit, merge or reword text: a segment",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R5",
+   "wp": "R5"
+  },
+  {
+   "file": "src/muse_studio/core/preprod_director.py",
+   "hash": "82f660aa33dd",
+   "kind": "seconds",
+   "sample": "## What you do You are the film's pre-production director (use the strongest model availab",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R5",
+   "wp": "R5"
+  },
+  {
+   "file": "src/muse_studio/core/preprod_review.py",
+   "hash": "0c9e62ec2bfe",
+   "kind": "video_model",
+   "sample": "Rules: - Work only from this chapter view. Do not open other files unless a beat id needs ",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R5",
+   "wp": "R5"
+  },
+  {
+   "file": "src/muse_studio/core/preprod_review.py",
+   "hash": "fd7dabf14565",
+   "kind": "seconds+video_model",
+   "sample": "Check GENERABILITY for an image-to-video model with 5-10 s shots: more than 3 characters i",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R5",
+   "wp": "R5"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "002e0be36b13",
+   "kind": "seconds",
+   "sample": "PRE_ACTION_IGNORED ({}): pre_action / pre_action_s need a dialogue beat in a project that ",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "0e64b5f93f99",
+   "kind": "timeline",
+   "sample": "[0-{}s] Before the line, no words yet: {} Quiet natural breath.",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "14f896d47f2f",
+   "kind": "muse",
+   "sample": "VOICE_PIN_UNSUPPORTED ({}): Muse takes no audio reference; the voice is pinned by voice_pr",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "209be3bead44",
+   "kind": "seconds+timeline",
+   "sample": "[0-0.5s] Subtle pre-speech listening reaction and natural breath, clear view of lips, {}.",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "287859dac9dd",
+   "kind": "timeline",
+   "sample": "{}[{}-{}s] {}{} \"{}\"{} {} {}{} [{}-{}s] {} No further words from anyone after the line.",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "292562e74d33",
+   "kind": "timeline",
+   "sample": "[0-{}s] Before the line, no words yet: {} Mouths closed, natural breath.",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "366bf16774a4",
+   "kind": "video_model",
+   "sample": "CAST_CAP_TRIMMED ({}): the routed video model draws at most {} people in frame; dropped",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "6561a05faf9e",
+   "kind": "seconds+timeline",
+   "sample": "[0-0.5s] Keep the hand hovering with a visible air gap above the prop, without touching it",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "7b35341eb154",
+   "kind": "seconds",
+   "sample": "Controlled stabilized camera motion ({}) from fluid cinema dolly rig of exactly 10 seconds",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "9cd51f704117",
+   "kind": "seconds",
+   "sample": "BEAT_DURATION_CLAMPED ({}): duration_s 10 on an insert, reaction, cutaway or close-up beat",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "ac73ce835e86",
+   "kind": "seconds",
+   "sample": "Locked-off static tripod shot of exactly 10 seconds, in exactly 16:9 aspect ratio: the cam",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "ca4d3cc638e4",
+   "kind": "seconds+timeline",
+   "sample": "[0-0.5s] Quiet moment before the line.",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "cd5a83f70121",
+   "kind": "seconds+timeline",
+   "sample": "[0-0.5s] {} [0.5-{}s] {} {} {} [{}-{}s] {}",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "cdfd483f0f50",
+   "kind": "seconds+timeline",
+   "sample": "SHORT_LINE_LONG_WINDOW ({}): {}-word line in a {}s shot/speech window; the model tends to ",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "eaf377a6cc93",
+   "kind": "timeline",
+   "sample": "[0-{}s] Before the line, no words yet: {} Mouth closed, natural breath, clear view of lips",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "ecfea6983810",
+   "kind": "timeline",
+   "sample": "Image 1 is the exact first frame of the shot, {}{}. Start exactly from image 1. {} Single ",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "f2e7616e5698",
+   "kind": "seconds+timeline",
+   "sample": "[0-0.5s] Quiet moment before the line, mouths closed, natural breath.",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/screenplay_compiler.py",
+   "hash": "fb6c2f33a579",
+   "kind": "timeline",
+   "sample": "[0-{}s] Hold on the prop at rest, exactly as in image 1. {} No hand, finger or person ente",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/shot_design.py",
+   "hash": "c200e111c72d",
+   "kind": "seconds+timeline",
+   "sample": "[0-0.5s]",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R5",
+   "wp": "R5"
+  },
+  {
+   "file": "src/muse_studio/core/shot_design.py",
+   "hash": "d1d6c6fd7cca",
+   "kind": "seconds",
+   "sample": "You are the film's director. Below are runs of consecutive beats in which ONE actor is alo",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R5",
+   "wp": "R5"
+  },
+  {
+   "file": "src/muse_studio/core/srt_diarizer.py",
+   "hash": "463c629f8e55",
+   "kind": "seconds+timeline",
+   "sample": "The given image is the first frame. A single unbroken {}s shot, no scene cuts, 16:9: {}. [",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  },
+  {
+   "file": "src/muse_studio/core/take_chaining.py",
+   "hash": "b832e7bef237",
+   "kind": "muse",
+   "sample": "UNVERIFIED: Muse continue-from-clip / last-frame input not verified (3C probe: no text-onl",
+   "why": "2026-11-30 RULE_SCOPE_AUDIT.md section 4.3 test 2; today's hit, removed by R3",
+   "wp": "R3"
+  }
+ ]
+}
