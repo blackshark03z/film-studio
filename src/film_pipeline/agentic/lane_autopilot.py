@@ -1284,6 +1284,8 @@ class Ctx:
                 self.st["metrics"]["spares_dropped"] = self.st["metrics"].get("spares_dropped", 0) + 1
         # SPEC_TAKES_V1: a spare that never left gives back only its own attempt; its shot is decided from the take 1
         gone = self._spare_gone(wid, row, all_ids, unsent) if meta.get("spare") else set()
+        if self.takes_on and not meta.get("spare"):   # WP SO5: a twin that never left, like a spare, but no attempt
+            gone = self._twin_gone(wid, row, meta, all_ids, unsent)
         for sid in all_ids:
             if sid in unsent and sid not in gone:
                 if wid in self.video[sid]["pending"]:
@@ -1308,7 +1310,8 @@ class Ctx:
                 it["pending"].remove(wid)
             if meta.get("spare"):
                 it.pop("spare_t1_row", None)
-            elif any((self.st["wmeta"].get(w) or {}).get("spare") for w in it["pending"]):
+            elif any((self.st["wmeta"].get(w) or {}).get("spare") for w in it["pending"]) or (
+                    self.takes_on and it["pending"] and _item_take(meta, sid) == 1):   # WP SO5: twins still out
                 # SPEC_TAKES_V1: the take 1 row, for the verdict if its spare never leaves (e.g. a SPEC_FAILED refusal)
                 it["spare_t1_row"] = {**{k: row.get(k) for k in ("state", "reason", "job_dir", "qc_unverified")
                                          if row.get(k) is not None}, "wave_ids": list(ids)}   # a refusal names its shots
@@ -2071,7 +2074,7 @@ class Ctx:
             stills, videos = [i for i in stills if i in keep], [i for i in videos if i in keep]
             n = len(keep)
         takes: Dict[str, int] = {}   # WP SO5: shot -> takes this build (empty = flag OFF)
-        if self.takes_on and videos:
+        if self.takes_on and videos and not (st["breaker"]["open"] or st["quota"]["probe"]):   # a probe = 1 take
             takes = self._takes_for(videos, min(cfg["variant_daily_cap"] - self._variants_today(attempts), left - n))
             variants = [x for x in videos if takes[x] > 1]
         extra = sum(takes.values()) - len(takes) if takes else len(variants)   # sends beyond one per id
@@ -2256,6 +2259,7 @@ class Ctx:
                     or it["attempts"] >= self.max_attempts
                     or _design_fingerprint(self.muse, sid) != it.get("sent_fingerprint")
                     or (self.handoff_on and not (it.get("handoff_pin") or {}).get("base_sha256"))
+                    or (self.takes_on and (self._rating_block(sid) or self.rating(sid)[0] == "AMBER"))   # WP SO5
                     or any(a["_shot"] == sid and a.get("status") in lane_ledger.BLOCKING_STATUSES
                            and (a["_version"] != ver or a.get("status") in self._SPARE_UNCERTAIN) for a in attempts)):
                 continue   # settled, held, uncertain (in custody or the ledger), at its cap, redesigned, or another
@@ -2342,6 +2346,24 @@ class Ctx:
                 it["pending"].remove(wid)
             it["attempts"] = max(0, it["attempts"] - 1)
             self.st["metrics"]["spares_refunded"] = self.st["metrics"].get("spares_refunded", 0) + 1
+        return gone
+
+    def _twin_gone(self, wid: str, row: Mapping[str, Any], meta: Mapping[str, Any], ids: Sequence[str],
+                   unsent: Set[str]) -> Set[str]:
+        """WP SO5: the shots of video wave ``wid`` sent there as a twin (logical take >= 2) whose twin never left the
+        machine (custody-unsent, pruned by the spec step, or the whole wave unsent). A twin holds no attempt, so nothing
+        is given back; the shot is decided from its take 1 (``_spare_take1_row``), as a spare that never left."""
+        twins = [i for i in ids if _item_take(meta, i) >= 2]
+        if not twins:
+            return set()
+        jd, state = str(row.get("job_dir") or ""), row.get("state")
+        nothing = not jd and (state in ("NOT_RUN", "SKIPPED", "PENDING", "RUNNING", "SUBMITTED", "") or state is None
+                              or str(row.get("reason") or "").startswith("SPEC_FAILED"))
+        dropped = set(row.get("spec_dropped") or [])
+        gone = {i for i in twins if nothing or i in unsent or i in dropped}
+        for sid in gone:
+            if wid in self.video[sid]["pending"]:
+                self.video[sid]["pending"].remove(wid)
         return gone
 
     def _spare_take1_row(self, sid: str) -> Dict[str, Any]:
@@ -2882,7 +2904,7 @@ class Ctx:
                 if meta.get("kind") != "video" or sid not in meta.get("ids", ()) or _item_take(meta, sid) < 2:
                     continue
                 clips = [c for jd in by_wave.get(wid, ()) for c in (self.muse / "jobs" / jd).glob(
-                    f"BATCHES_V2/*/verified_clips/{sid}.mp4")]
+                    "BATCHES_V2/*/verified_clips/*.mp4")]   # intake may keep a slot name (shot_01.mp4): match by sha
                 if want and any(_sha256(c) == want for c in clips):
                     out.append(sid)
                     break

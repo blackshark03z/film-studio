@@ -18,7 +18,7 @@ identical to the pre-change HEAD (golden captured at `3dfdcbe4` before the chang
 | shot | takes per attempt |
 |---|---|
 | RED | 0 (never sent; the pick's rating gate FLAGGs it) |
-| dialogue (any non-RED level) | >= 2 |
+| dialogue (any non-RED level, AMBER included) | >= 2 (spec SO5 row: "AMBER 1 take ... (dialogue >= 2)") |
 | UNKNOWN | 3 |
 | AMBER | 1 (also no SPEC_TAKES parallel spare) |
 | GREEN / unrated (allow_unrated) | 1 |
@@ -27,7 +27,12 @@ identical to the pre-change HEAD (golden captured at `3dfdcbe4` before the chang
 - Extra takes (beyond 1 per shot) are cut to `room = min(variant_daily_cap room, sends left - picked shots)`, kept in
   this order: dialogue take 2, UNKNOWN take 2, redo take 2, then third takes. A dropped extra is logged to
   `<run>/takes_dropped.jsonl`.
-- Attempts count logical take 1 only, so a shot's twins never use its `max_attempts`.
+- Attempts count logical take 1 only, so a shot's twins never use its `max_attempts`. A twin that never left the
+  machine (custody-unsent, spec-dropped, whole wave unsent) gives nothing back and the shot is decided from its take 1
+  row (`_twin_gone`, same route as a SPEC_TAKES spare that never left).
+- A breaker / quota probe build is one shot and one take (no twins before the canary is back).
+- A SPEC_TAKES spare re-reads the rating under the policy: a shot that became RED (or AMBER) after its take 1 gets no
+  spare.
 - Every take of one shot in one build carries the same `--shot-version`; takes are separated by `--take-index` and
   `--parallel-take` (D25), never in one wave.
 - `extra` sends are charged to the round cost, `variants_sent_today` and `metrics.variant_slots` (as the old variants).
@@ -49,7 +54,7 @@ identical to the pre-change HEAD (golden captured at `3dfdcbe4` before the chang
 - **`variant_pass` fix:** the QC report's `passed_clips` always names the canonical `verified_clips/<shot>.mp4`, never
   the take, so `"_t2" in path` was always `[]`. `_twin_wins` now compares the sha256 of the canonical clip (QC
   `passed_clips[sid]` first, `<muse>/verified_clips/<sid>.mp4` as fallback) with each logical-take>=2 wave's clip in
-  `<muse>/jobs/<jd>/BATCHES_V2/*/verified_clips/<sid>.mp4`.
+  `<muse>/jobs/<jd>/BATCHES_V2/*/verified_clips/*.mp4` (any name: intake may keep a slot name such as `shot_01.mp4`).
   Real-data check (read-only, copied state JSON only) on `farmer25_slice1/_autopilot/slice1_video`:
   `['S042b__dp_movement1', 'S049', 'S051', 'S052b', 'S054']` = the 5 sha wins recorded in the stage doc.
 
@@ -75,6 +80,21 @@ S052, S052b). Fake worlds from `tests/test_s1_autopilot.py`, wave size 6, 3 pull
 Notes on the numbers: mix 6.0 is a round-0 *plan* where all 18 renders are known up front; streamed rounds (redos
 arrive one by one) will pack lower. The UNKNOWN case is synthetic (slice1 has no UNKNOWN shot).
 
+## Codex review (gpt-6.2-astra high)
+
+Round 1 (3 High, 5 Medium):
+
+| # | finding | verdict | action |
+|---|---|---|---|
+| 1 High | custody-unsent twin refunds the shot's attempt (cap can be passed) | confirmed (SO5) | `_twin_gone`; test `test_a_custody_unsent_twin_does_not_refund_the_shot_attempt` |
+| 2 High | crash between `build()` save and `start_round()` loses the planned waves | pre-existing (any wave shape, flag OFF too) | not in SO5 scope; follow-up |
+| 3 High | shot turned RED in flight still gets a SPEC_TAKES spare | pre-existing for SPEC_TAKES; violates "RED never sent" under SO5 | fixed under `takes_policy_v1` (RED/AMBER re-check in `_spares`); test `test_a_shot_rated_red_after_its_take1_gets_no_spare` |
+| 4 Med | breaker / quota probe sends all takes of the canary shot | confirmed (SO5) | probe build = 1 take; test `test_a_probe_build_sends_one_take` |
+| 5 Med | SPEC_TAKES spare counts an attempt | by design of SPEC_TAKES (eligibility requires `max_attempts >= 2`) | unchanged; AMBER gets no spare under SO5 |
+| 6 Med | AMBER + dialogue gets 2 takes | decision: dialogue wins (spec SO5 row) | documented above |
+| 7 Med | `_variants_today` counts ledger rows + the extra counter | pre-existing (old variants charge the same counter) | unchanged; follow-up |
+| 8 Med | twin-win glob misses slot-named clips | confirmed | match any verified clip of the wave by sha |
+
 ## Invariant checklist
 
 | invariant | proof |
@@ -82,7 +102,7 @@ arrive one by one) will pack lower. The UNKNOWN case is synthetic (slice1 has no
 | Flag OFF = identical plans (golden at HEAD before the change) | `test_flag_off_matches_the_golden` (48 cases), `test_flags_are_on_only_for_the_json_literal_true` |
 | Resume idempotent across a flag flip, old and new wave shapes | `test_resume_across_a_flag_flip_replays_the_stored_waves_once` (feed-plan / pull-plan / pull-fed × mix→off, off→mix, on→mix, mix→on): stored wmeta unchanged, unsent waves sent once, fed waves once, all PASS |
 | SO1 `inrun_handoff_v1` pin per item in mixed waves | `test_so1_pin_is_per_item_in_mixed_waves` (handoff_variants / handoff_pull): no `pin_refused`, every send bound, identical pin for every take of a shot |
-| Attempt cap never exceeded | `test_g_takes_dialogue_near_its_cap_...`, attempts asserts in UNKNOWN / AMBER / resume tests |
+| Attempt cap never exceeded | `test_g_takes_dialogue_near_its_cap_...`, `test_a_custody_unsent_twin_does_not_refund_the_shot_attempt`, attempts asserts in UNKNOWN / AMBER / resume tests |
 | No Muse send, no threshold change | diff touches only `lane_autopilot.py` build/summary, new `takes_policy.py`, tests; all tests run on fake worlds |
 | Scope guards | `tests/test_rule_scope_guards.py` green |
 
@@ -98,13 +118,17 @@ arrive one by one) will pack lower. The UNKNOWN case is synthetic (slice1 has no
 
 **Open defects / follow-ups**
 - Mean k under streaming is not measured (only the round-0 plan); measure on the first real run with the flags ON.
+- Codex r1 #2 (pre-existing): a crash after `build()` saved but before `start_round()` saved `current.initial` leaves
+  the waves pending with no plan to replay. Not SO5; separate fix.
+- Codex r1 #7 (pre-existing): `_variants_today` = today's ledger rows + `variants_sent_today`, so extras may be
+  counted twice against `variant_daily_cap` (same as the old variants). Only makes the cap stricter.
 - Runner resends (`lane_runner._free_take_index`) are not tracked in autopilot `wmeta` (pre-existing, not SO5).
 - Lines slightly over 120 chars in two places (no linter installed here).
 
 **Test commands**
 ```
 PYTHONPATH=src TEMP=D:/tmp_so5 TMP=D:/tmp_so5 python -m pytest -q -p no:cacheprovider tests/test_so5_takes_policy.py tests/test_s1_autopilot.py tests/test_wp1_scheduler.py tests/test_spec_takes_v1.py tests/test_so1_inrun_handoff.py tests/test_rule_scope_guards.py
--> 305 passed, 2 xfailed in 21.96s
+-> 312 passed, 2 xfailed in 22.21s
 PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/test_p1_lane_design.py
 -> 41 passed in 28.32s
 ```

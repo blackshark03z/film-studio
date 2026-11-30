@@ -388,3 +388,71 @@ def test_so1_pin_is_per_item_in_mixed_waves(tmp_path, monkeypatch, name):
             pins.setdefault(sid, []).append(entry)
     for sid, entries in pins.items():                                      # every take of a shot is pinned alike
         assert all(e == entries[0] for e in entries), (sid, entries)
+
+
+# -- Codex review round 1 -------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("flags", [S.ON, S.MIX], ids=["on", "mix"])
+def test_a_custody_unsent_twin_does_not_refund_the_shot_attempt(tmp_path, flags):
+    """r1 #1: a twin (logical take >= 2) holds no attempt, so its custody-unsent wave gives nothing back; only the
+    take-1 wave of an attempt carries the attempt."""
+    w = _on_world(tmp_path, {"V1": ("GREEN", 1, ""), "V3": ("UNKNOWN", 3, "")}, flags)
+    w.video_script["V3"] = [("QC_REJECT", ["DEFECT_HARD_CUT"]), "PASS"]
+    inner = w.exec_wave
+
+    def ex(wd, prefix="j-"):
+        row = inner(wd, prefix)
+        meta = w.state()["wmeta"].get(wd["wave_id"]) or {}
+        if wd["kind"] == "video" and "V3" in wd["ids"] and AP._item_take(meta, "V3") >= 2:
+            row = {**row, "custody_unsent": ["V3"]}
+        return row
+    w.exec_wave = ex
+    out, code = w.go()
+    st = w.state()
+    firsts = {x["ver"] for x in S.video_sends(w) if "V3" in x["ids"] and x["takes"]["V3"] == 1}
+    assert len(firsts) == 2 and st["video"]["V3"]["attempts"] == 2 and st["video"]["V3"]["status"] == "PASS"
+
+
+@pytest.mark.parametrize("flags", [S.ON, S.MIX], ids=["on", "mix"])
+@pytest.mark.parametrize("gate", ["breaker", "quota"])
+def test_a_probe_build_sends_one_take(tmp_path, monkeypatch, flags, gate):
+    """r1 #4: a breaker / quota probe is one shot and ONE take, never the shot's twins before the canary is back."""
+    w = _on_world(tmp_path, {"V3": ("UNKNOWN", 3, "Line.")}, flags)
+    real = AP.Ctx.build
+
+    def build(self, *a, **k):
+        box = self.st["breaker"] if gate == "breaker" else self.st["quota"]
+        key = "open" if gate == "breaker" else "probe"
+        old, box[key] = box[key], True
+        try:
+            return real(self, *a, **k)
+        finally:
+            box[key] = old
+    monkeypatch.setattr(AP.Ctx, "build", build)
+    w.go()
+    sends = S.video_sends(w)
+    assert sends and all(x["ids"] == ["V3"] and x["takes"]["V3"] == 1 and x["take"] == 1 for x in sends)
+
+
+def test_a_shot_rated_red_after_its_take1_gets_no_spare(tmp_path):
+    """r1 #3: the SPEC_TAKES spare re-reads the rating under the takes policy; a shot that became RED in flight is
+    never sent again (nor an AMBER one)."""
+    from test_spec_takes_v1 import _on as spec_on
+    from test_wp1_scheduler import PullWorld
+    seven = tuple(f"V{i}" for i in range(1, 8))
+    w = spec_on(PullWorld(tmp_path, stills=(), video=seven, needs={}))
+    w.spec["accounts"] = ["A", "B"]
+    S.rate(w, {v: ("GREEN", 1, "") for v in seven})
+    S.rules(w, S.ON)
+    inner = w.exec_wave
+    flipped = {}
+
+    def ex(wd, prefix="j-"):
+        if wd["kind"] == "video" and not flipped:
+            later = [v for v in seven if v not in wd["ids"]]
+            flipped.update({v: ("RED" if i % 2 else "AMBER", 1, "") for i, v in enumerate(later)})
+            S.rate(w, flipped)
+        return inner(wd, prefix)
+    w.exec_wave = ex
+    w.go()
+    spares = [x for x in S.video_sends(w) if x["take"] == 2]
+    assert flipped and not any(set(x["ids"]) & set(flipped) for x in spares)
