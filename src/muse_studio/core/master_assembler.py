@@ -12,6 +12,7 @@ Master Film Assembler & Cinema v4 Post-Production Engine (Khâu 6 -> Khâu 7)
 - Toàn bộ PNG overlay và file âm thanh truyền qua `-i` (không nhúng đường dẫn Windows vào filter).
 """
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -24,7 +25,7 @@ import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Collection, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 try:
     import cv2
@@ -432,6 +433,98 @@ class MasterAssembler:
         blob = json.dumps(payload, sort_keys=True, default=str, ensure_ascii=True)
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
+    # ------------------------------------------------------------------ assemble_prewarm_v1 (SO6)
+    PREWARM_LOCK_NAME = "assemble_prewarm.lock"
+    PREWARM_LOCK_WAIT_S = 1800.0   # the final pass waits at most this long for a running prewarm of the same build dir
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _build_lock(work_dir: Path, wait_s: float) -> Iterator[bool]:
+        """One writer per build dir: an OS file lock (released by the OS if the process dies). ``wait_s`` 0 = try once
+        (prewarm: yields False when the final pass or another prewarm holds it); > 0 = wait up to that long (final pass:
+        yields False on a timeout and goes on, tmp+rename keeps every clip whole)."""
+        path = Path(work_dir) / MasterAssembler.PREWARM_LOCK_NAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(path, "a+b")
+        got = False
+        try:
+            deadline = time.monotonic() + max(0.0, wait_s)
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    got = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.5)
+            yield got
+        finally:
+            if got:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            fh.close()
+
+    @staticmethod
+    def _atomic_encode_cmd(cmd: List[str], norm_out: Path) -> Tuple[List[str], Path]:
+        """The same encode command writing ``norm_<sid>.tmp.mp4`` (still an .mp4 so ffmpeg picks the muxer); the caller
+        ``os.replace``s it onto ``norm_out`` once ffmpeg exited 0, so a reader never sees a half-written clip."""
+        tmp = norm_out.with_name(norm_out.stem + ".tmp.mp4")
+        out = [str(a) for a in cmd]
+        if out[-1] != str(norm_out):
+            raise RuntimeError("assemble_prewarm_v1: normalise command does not end with its output path")
+        out[-1] = str(tmp)
+        return out, tmp
+
+    @classmethod
+    def _prewarm_report(
+        cls, norm_jobs: List[Dict[str, Any]], shots: List[Dict[str, Any]], open_shots: Set[str], scene_grade_on: bool,
+        stage_marks: List[Tuple[str, float]],
+    ) -> Dict[str, Any]:
+        """Phase B for the settled colour scenes only, then stop: no prune, no loudness, no mux, no master output."""
+        t0 = time.perf_counter()
+        by_scene: Dict[Tuple[str, ...], List[str]] = {}
+        for s in shots:
+            if isinstance(s, dict) and s.get("shot_id") is not None:
+                by_scene.setdefault(tuple(exposure_mod.scene_color_key(s)), []).append(str(s["shot_id"]))
+        have = {str(j["shot_id"]) for j in norm_jobs}
+        done_scenes = sorted(
+            "|".join(k) for k, ids in by_scene.items()
+            if not any(i in open_shots for i in ids) and any(i in have for i in ids)
+        )
+        done_keys = {k for k in by_scene if "|".join(k) in done_scenes}
+        jobs = [j for j in norm_jobs if tuple(exposure_mod.scene_color_key(j["vc_shot"])) in done_keys]
+        stats: Dict[str, Any] = {}
+        if jobs:
+            workers = max(1, min((os.cpu_count() or 4) // 2, len(jobs)))
+            res = cls._fast_normalise(jobs, scene_grade_on, workers, atomic=True)
+            stats = {k: v for k, v in res.items() if k not in ("durs", "means")}
+        return {
+            "success": True,
+            "prewarm": {
+                "scenes_done": done_scenes, "scenes_waiting": sorted(
+                    "|".join(k) for k in by_scene if "|".join(k) not in done_scenes),
+                "clips": len(jobs), "cache_hits": stats.get("cache_hits", 0),
+                "encoded": len(jobs) - stats.get("cache_hits", 0), "per_clip": stats.get("per_clip", {}),
+                "phase_a_s": round((stage_marks[-1][1] - stage_marks[0][1]), 1) if stage_marks else None,
+                "normalise_s": round(time.perf_counter() - t0, 1),
+            },
+        }
+
     @classmethod
     def _fast_cache_load(cls, sidecar: Path, key: str, norm_out: Path) -> Optional[Dict[str, Any]]:
         """The cached record when the sidecar matches ``key`` AND ``norm_out`` still has the recorded bytes."""
@@ -651,7 +744,7 @@ class MasterAssembler:
 
     @classmethod
     def _fast_normalise(
-        cls, norm_jobs: List[Dict[str, Any]], scene_grade_on: bool, workers: int,
+        cls, norm_jobs: List[Dict[str, Any]], scene_grade_on: bool, workers: int, atomic: bool = False,
     ) -> Dict[str, Any]:
         """assemble_fast_v1 Phase B: per clip, ONE pipelined job (cache check -> exposure probe on the filter graph
         -> one encode with the decided lift -> measure -> black-start check -> duration). Replaces encode-all,
@@ -661,7 +754,15 @@ class MasterAssembler:
         tol = cls.EXPOSURE_TOLERANCE_Y
 
         def _encode(job: Dict[str, Any]) -> None:
-            subprocess.run(job["cmd_norm"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            if not atomic:   # flag OFF (assemble_prewarm_v1): the encode writes the clip in place, as before
+                subprocess.run(job["cmd_norm"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                return
+            cmd, tmp = cls._atomic_encode_cmd(job["cmd_norm"], job["norm_out"])
+            try:
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                os.replace(tmp, job["norm_out"])
+            finally:
+                tmp.unlink(missing_ok=True)
 
         def one(job: Dict[str, Any]) -> Dict[str, Any]:
             t0 = time.perf_counter()
@@ -1536,6 +1637,8 @@ class MasterAssembler:
         include_narration_in_srt: Optional[bool] = None,
         dissolve_s: Optional[float] = None,
         project_dir: Optional[Path] = None,
+        prewarm_open_shots: Optional[Collection[str]] = None,
+        _lock_held: bool = False,
     ) -> Dict[str, Any]:
         """
         Hậu kỳ & xuất bản Master 1920x1080 @ 24fps hoàn chỉnh:
@@ -1544,10 +1647,25 @@ class MasterAssembler:
         - DI Color Match liên cảnh + Mood Color Grade + 35mm Film Grain + Slow Push-in 4% cảnh cao trào.
         - Dialogue Cleanup + Voice Timbre Lock theo nhân vật + J/L-Cuts + 4-Stem Cinema Mix + EBU R128 2-pass.
         """
+        _call_kw = {k: v for k, v in locals().items() if k not in ("cls", "_lock_held")}   # parameters only (first statement)
         output_mp4 = Path(output_mp4)
         output_mp4.parent.mkdir(parents=True, exist_ok=True)
         work_dir = Path(work_dir) if work_dir else (output_mp4.parent / f"_build_{output_mp4.stem}")
         work_dir.mkdir(parents=True, exist_ok=True)
+        _wr_early = (story_bible or {}).get("world_rules")
+        _wr_early = _wr_early if isinstance(_wr_early, dict) else {}
+        # assemble_prewarm_v1 (SO6, default OFF, needs assemble_fast_v1): one writer per build dir. The final pass waits for
+        # a running prewarm; a prewarm never waits (it yields to a final pass or to another prewarm).
+        prewarm_on = _wr_early.get("assemble_prewarm_v1") is True and _wr_early.get("assemble_fast_v1") is True
+        if prewarm_open_shots is not None and not prewarm_on:
+            return {"success": True, "prewarm": {"skipped": "flag_off"}}
+        if prewarm_on and not _lock_held:
+            with cls._build_lock(work_dir, 0.0 if prewarm_open_shots is not None else cls.PREWARM_LOCK_WAIT_S) as _got:
+                if not _got and prewarm_open_shots is not None:
+                    return {"success": True, "prewarm": {"skipped": "build_dir_locked"}}
+                if not _got:
+                    _log.warning("assemble_prewarm_v1: lock wait timed out; going on (tmp+rename keeps clips whole)")
+                return cls.assemble_project(**_call_kw, _lock_held=True)
         norm_dir = work_dir / "normalized_clips"
         tags_dir = work_dir / "tags"
         audio_dir = work_dir / "audio"
@@ -2074,11 +2192,16 @@ class MasterAssembler:
             cls._fast_phase_a_finish(norm_jobs, a_cmds, a_laps, a_timbre, voice_profiles_by_char, a_workers)
         _stage_marks.append(("phase_a", time.perf_counter()))
         fast_stats: Dict[str, Any] = {}
+        if prewarm_open_shots is not None:
+            # assemble_prewarm_v1: normalise only the colour scenes whose shots are all settled (the grade is a scene
+            # median, so a scene with an open shot would be normalised with a grade the final pass will not use). The
+            # keys come from the real Phase A of the current cut, so a changed trim / take / grade / tag is a plain miss.
+            return cls._prewarm_report(norm_jobs, shots, set(map(str, prewarm_open_shots)), scene_grade_on, _stage_marks)
         if fast_on:
             # assemble_fast_v1: one pipelined job per clip (cache, exposure probe, one encode, checks).
             _t_norm = time.perf_counter()
             fast_workers = max(1, min((os.cpu_count() or 4) // 2, len(norm_jobs)))
-            fast_norm = cls._fast_normalise(norm_jobs, scene_grade_on, fast_workers)
+            fast_norm = cls._fast_normalise(norm_jobs, scene_grade_on, fast_workers, atomic=prewarm_on)
             norm_durs = fast_norm["durs"]
             clip_means: List[Optional[float]] = fast_norm["means"]
             exposure_retried: List[str] = fast_norm["relifted"]
