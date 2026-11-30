@@ -76,6 +76,7 @@ Updated: 2026-11-30, P+S+D merged; slice measured 38.4 wall min/film min (redo 1
 - MERGED 2026-11-30: R1 readable insert (160f8707, `world_rules.readable_insert_v1` OFF; master overlays a reviewed
   still, `approve --text-seen` required; round-2 fixes coordinator-reviewed only; Codex draw never run for real;
   Muse I2V on a Codex still waits for P-IMG; doc `WP_R1_READABLE_INSERT.md`). Director-task line allow-listed until R5.
+- RUNNING 2026-11-30 (own worktrees): SO1 astra r2 (Codex switched); SO3 identity verdict (G-ID replay first, 0 false accepts bar); SO6 assemble prewarm (G-PREWARM first). All flags OFF; merge after SO1.
 - Next: merge SO1 after astra r2; G-JUDGE/G-ID replays -> SO2/SO3; P-COOL + upload poll in shadow on the next real
   batch. After SO1 merge: swap lane_autopilot._stale_probe to LaneRunner.reprobe_many and _default_free_check to
   Broker.cooldown_for (SO4c saves 0 until then). T2V lane WP waits. Muse capacity: 3 FREE accounts with quota
