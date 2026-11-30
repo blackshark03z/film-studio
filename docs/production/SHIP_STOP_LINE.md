@@ -6,6 +6,9 @@ Owner: "Chốt mốc dừng". This file is the single finish line. Anything not 
 1. Stable: the run finishes without hand edits or manual restarts (usage-limit waits excepted).
 2. Full-quality film: passes the director/creative review; Owner approves the master.
 3. Speed: <= 10 wall minutes per film minute, measured from script in to master out.
+   **SUSPENDED (Owner 2026-11-30: "tạm bỏ mục tiêu < 10, ta tối ưu sau").** Ship = 1 + 2; speed is measured and
+   reported on the ship run but does not block. Speed work (R3, R4, stage-opt tuning, upload poll, probes P2-P5)
+   is parked until after ship. Last measured: slice 2 30.0 min/fm production only (~34 with preprod).
 
 ## Shot length objective (Owner 2026-11-28)
 - 10 s is the ceiling, not the default. Each shot uses the LONGEST window that still passes every quality check.
@@ -28,6 +31,6 @@ Owner: "Chốt mốc dừng". This file is the single finish line. Anything not 
 - Caps unchanged: 1 director round, 2 attempts per still/take, 2 Codex rounds per WP.
 
 ## Outcome rule
-- Benchmark meets 1-3 -> ship.
+- Benchmark meets 1-2 (3 suspended 2026-11-30) -> ship.
 - Benchmark misses -> stop, report the measured breakdown, and cut scope (shot types, film length, features).
   No new round of gap work is opened without the Owner.
