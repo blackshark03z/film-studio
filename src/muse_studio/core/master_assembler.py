@@ -481,9 +481,11 @@ class MasterAssembler:
 
     @staticmethod
     def _atomic_encode_cmd(cmd: List[str], norm_out: Path) -> Tuple[List[str], Path]:
-        """The same encode command writing ``norm_<sid>.tmp.mp4`` (still an .mp4 so ffmpeg picks the muxer); the caller
-        ``os.replace``s it onto ``norm_out`` once ffmpeg exited 0, so a reader never sees a half-written clip."""
-        tmp = norm_out.with_name(norm_out.stem + ".tmp.mp4")
+        """The same encode command writing ``norm_<sid>.<pid>.tmp.mp4`` (still an .mp4 so ffmpeg picks the muxer); the
+        caller ``os.replace``s it onto ``norm_out`` once ffmpeg exited 0, so a reader never sees a half-written clip.
+        The pid keeps an orphaned ffmpeg of a killed run (it outlives its parent on Windows) off a later writer's file;
+        the final pass's prune removes the leftover."""
+        tmp = norm_out.with_name(f"{norm_out.stem}.{os.getpid()}.tmp.mp4")
         out = [str(a) for a in cmd]
         if out[-1] != str(norm_out):
             raise RuntimeError("assemble_prewarm_v1: normalise command does not end with its output path")

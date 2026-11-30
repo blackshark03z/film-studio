@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -209,9 +210,18 @@ def test_reader_never_sees_a_half_written_clip(tmp_path: Path):
 def test_atomic_encode_cmd_writes_a_tmp_mp4(tmp_path: Path):
     out = tmp_path / "norm_S1.mp4"
     cmd, tmp = MA._atomic_encode_cmd(["ffmpeg", "-i", "a.mp4", str(out)], out)
-    assert tmp.name == "norm_S1.tmp.mp4" and cmd[-1] == str(tmp) and cmd[:-1] == ["ffmpeg", "-i", "a.mp4"]
+    assert tmp.name == f"norm_S1.{os.getpid()}.tmp.mp4" and cmd[-1] == str(tmp) and cmd[:-1] == ["ffmpeg", "-i", "a.mp4"]
     with pytest.raises(RuntimeError):
         MA._atomic_encode_cmd(["ffmpeg", "-i", "a.mp4", "other.mp4"], out)
+
+
+def test_final_prune_removes_an_orphaned_tmp_clip(tmp_path: Path):
+    nd = tmp_path / "normalized_clips"
+    nd.mkdir()
+    for name in ("norm_A.mp4", "norm_A.mp4.fastcache.json", "norm_A.4242.tmp.mp4", "norm_GONE.mp4"):
+        (nd / name).write_bytes(b"x" * 300)
+    rep = MA._fast_cache_prune(nd, [nd / "norm_A.mp4"])
+    assert sorted(p.name for p in nd.iterdir()) == ["norm_A.mp4", "norm_A.mp4.fastcache.json"] and rep["pruned"] == 2
 
 
 # ---------- invariant: flag OFF changes nothing ----------
@@ -287,6 +297,37 @@ def test_autopilot_kick_never_raises():
     me._prewarm_thread.join(timeout=5)                                    # the failure is swallowed
 
 
-def test_prewarm_cli_registered():
-    from muse_studio import cli
-    assert callable(cli.cmd_assemble_prewarm)
+@needs_ffmpeg
+def test_hook_argv_through_the_real_cli_fills_the_cache_the_plain_final_reads(tmp_path: Path):
+    """The exact argv the autopilot builds (no --output / --allow-unproven-audit): exit 0, and the build dir it fills is
+    the one a plain `assemble <project>` uses, so the final pass hits every settled clip."""
+    manifest, clips = _project(tmp_path)
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "shots_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (proj / "story_bible.json").write_text(json.dumps(_bible(prewarm=True)), encoding="utf-8")
+    (proj / "qc_audit_report.json").write_text(json.dumps({
+        "passed_clips": {k: str(v) for k, v in clips.items()},
+        "per_shot_qc": {k: {"fingerprint": ""} for k in clips},    # hand-placed takes: assemble with a note
+    }), encoding="utf-8")
+    src = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONPATH": str(src), "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+
+    def cli(*args):
+        return subprocess.run([sys.executable, "-m", "muse_studio.cli", *args], env=env, capture_output=True,
+                              text=True, encoding="utf-8")
+    from film_pipeline.agentic import lane_autopilot as la
+    seen = []
+    me = _fake_autopilot(True, {k: {"status": "PASS"} for k in clips}, seen)
+    me.muse = proj
+    la.Ctx._kick_assemble_prewarm(me)
+    me._prewarm_thread.join(timeout=5)
+    argv = seen[0][seen[0].index("assemble-prewarm"):]            # what the hook runs after "<py> -m muse_studio.cli"
+    pre = cli(*argv)
+    assert pre.returncode == 0, pre.stderr[-400:]
+    rep = json.loads(pre.stdout[pre.stdout.index("{"):])["prewarm"]
+    assert rep["clips"] == 3 and rep["encoded"] == 3
+    final = cli("assemble", str(proj))
+    assert final.returncode == 0, final.stdout[-400:] + final.stderr[-400:]
+    norm = json.loads(final.stdout[final.stdout.index("{"):])["assemble_fast"]["normalise"]
+    assert norm["cache_hits"] == 3
