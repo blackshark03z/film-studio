@@ -606,7 +606,11 @@ def _rating_level(raw: Any) -> str:
 
 def _beat_rows(path: Path, key: str = "beats") -> Dict[str, Dict[str, Any]]:
     """{beat_id or shot_id: row} of a beats / manifest file (a list, or {key: [...]}); {} when absent or unreadable."""
-    doc = _read_json(path, None)
+    return _beat_rows_doc(_read_json(path, None), key)
+
+
+def _beat_rows_doc(doc: Any, key: str = "beats") -> Dict[str, Dict[str, Any]]:
+    """``_beat_rows`` of an already parsed document."""
     rows = doc.get(key) if isinstance(doc, dict) else doc
     out: Dict[str, Dict[str, Any]] = {}
     for b in rows if isinstance(rows, list) else []:
@@ -644,7 +648,7 @@ class Ctx:
         self.router = CausalRepairRouter(max_attempts=self.max_attempts)
         self.floor = float(os.environ.get("AFP_MIN_FREE_GB") or 5.0)
         self._manifest: Optional[Dict[str, Any]] = None
-        self._beats: Dict[str, Tuple[Optional[int], Dict[str, Dict[str, Any]]]] = {}   # file -> (mtime_ns, rows)
+        self._beats: Dict[str, Tuple[Optional[str], Dict[str, Dict[str, Any]]]] = {}   # file -> (content sha, rows)
         self._override_logged: Set[str] = set()
         self._defer = 0   # F1: >0 while on_row builds one atomic state commit
         # THROUGHPUT_WP1 item 5: pull mode (streaming + cfg pull + a round runner that takes ``pull``): a finished wave
@@ -750,12 +754,21 @@ class Ctx:
         taken once and a rating read must not freeze the manifest before the first-frame binding check."""
         path = self.muse / name
         try:
-            stamp: Optional[int] = path.stat().st_mtime_ns
+            data: Optional[bytes] = path.read_bytes()
         except OSError:
-            stamp = None
+            data = None
+        # keyed on the content hash, re-hashed on every read: a rating rewrite under an equal mtime / size (one clock
+        # tick on Windows) is never missed, so a shot re-rated RED is never sent from a stale cache
+        stamp = hashlib.sha256(data).hexdigest() if data is not None else None
         cached = self._beats.get(name)
         if cached is None or cached[0] != stamp:
-            rows = _beat_rows(path, "shots" if name == MANIFEST_FILE else "beats") if stamp is not None else {}
+            rows: Dict[str, Dict[str, Any]] = {}
+            if data is not None:
+                try:
+                    doc = json.loads(data.decode("utf-8"))
+                except ValueError:
+                    doc = None
+                rows = _beat_rows_doc(doc, "shots" if name == MANIFEST_FILE else "beats")
             cached = (stamp, rows)
             self._beats[name] = cached
         return cached[1]

@@ -629,3 +629,24 @@ def test_a_twin_unsent_after_a_rollback_to_flag_off_never_refunds_the_attempt(tm
     firsts = {x["wave"]["wave_id"] for x in w.sent if x["wave"]["kind"] == "video" and "V3" in x["wave"]["ids"]
               and AP._item_take(w.state()["wmeta"][x["wave"]["wave_id"]], "V3") == 1}
     assert v3["status"] == "PASS" and v3["attempts"] == 1 and len(firsts) == 1
+
+
+def test_a_rating_rewritten_under_an_equal_mtime_and_size_is_read(tmp_path):
+    """The rating cache keys on the content hash, not mtime: a GREEN -> RED rewrite with the same size and the same
+    mtime_ns (one clock tick on Windows) is read at once, so the RED shot is blocked (never sent from a stale cache)."""
+    (tmp_path / AP.MANIFEST_FILE).write_text(json.dumps({"shots": [{"shot_id": "S1", "beat_id": "B1"}]}),
+                                             encoding="utf-8")
+    beats = tmp_path / "beats.directed.json"
+    green = '{"beats": [{"beat_id": "B1", "generability": {"level": "GREEN"}}]}'
+    red = '{"beats": [{"beat_id": "B1", "generability": {"level": "RED"}}]}  '
+    assert len(green) == len(red)
+    beats.write_text(green, encoding="utf-8")
+    ctx = AP.Ctx.__new__(AP.Ctx)
+    ctx.muse, ctx._beats, ctx.cfg = tmp_path, {}, {}
+    assert ctx.rating("S1")[0] == "GREEN" and ctx._rating_block("S1") == ""
+    st = beats.stat()
+    beats.write_text(red, encoding="utf-8")
+    os.utime(beats, ns=(st.st_atime_ns, st.st_mtime_ns))
+    st2 = beats.stat()
+    assert (st2.st_size, st2.st_mtime_ns) == (st.st_size, st.st_mtime_ns)
+    assert ctx.rating("S1")[0] == "RED" and ctx._rating_block("S1").startswith("RESTAGE_REQUIRED")
