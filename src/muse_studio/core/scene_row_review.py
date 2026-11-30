@@ -155,6 +155,22 @@ def kept_clips(project: Path) -> Dict[str, Path]:
     return out
 
 
+def _judge_on(bible: Any) -> bool:
+    from . import inrun_judge as _ij   # lazy: inrun_judge imports this module for the row facts
+    return _ij.enabled(bible)
+
+
+def kept_trims(project: Path, ids: Sequence[str]) -> Dict[str, Any]:
+    """SO2: shot id -> the kept window ``[in, out]`` of its audited take (None when the record has none)."""
+    from . import inrun_judge as _ij
+    try:
+        audit = json.loads((Path(project) / "qc_audit_report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        audit = {}
+    psq = audit.get("per_shot_qc") if isinstance(audit, dict) and isinstance(audit.get("per_shot_qc"), dict) else {}
+    return {i: _ij.trim_of(psq.get(i)) for i in ids}
+
+
 def _mid_frame(clip: Path):
     import cv2   # lazy: the module's data part needs neither OpenCV nor PIL
     from PIL import Image
@@ -230,19 +246,25 @@ def build(project: Path, manifest: Mapping[str, Any], sheets: bool = True,
     path = project / VERDICT_FILE
     old = _read(path).get("scenes") or {}
     clips = kept_clips(project) if clips is None else clips
+    judged = _judge_on(bible)
     scenes: Dict[str, Any] = {}
     for key, shots in scene_rows(manifest, bible):
         ids = [str(s["shot_id"]) for s in shots]
         shas, bad = _hashes(ids, clips)
         rec: Dict[str, Any] = {"shots": ids, "clip_sha256": shas, "missing_clips": bad,
                                "pairs": [pair_facts(a, b) for a, b in zip(shots, shots[1:])]}
+        if judged:
+            rec["trims"] = kept_trims(project, ids)   # SO2: a row verdict binds the kept windows too
         if sheets:
             sheet = build_sheet(shots, {i: clips[i] for i in shas}, project / SHEET_DIR / f"{_safe(key)}.jpg")
             rec["sheet"] = str(Path(SHEET_DIR) / f"{_safe(key)}.jpg") if sheet else ""
         prev = old.get(key) if isinstance(old.get(key), dict) else {}
         if prev.get("verdict"):
             keep = {k: prev.get(k) for k in ("verdict", "evidence", "reviewer", "reviewed_at", "self_review")}
-            if prev.get("clip_sha256") == shas and prev.get("shots") == ids:
+            if judged and prev.get("judge"):
+                keep["judge"] = prev.get("judge")
+            if prev.get("clip_sha256") == shas and prev.get("shots") == ids and (
+                    not judged or prev.get("trims") == rec["trims"]):
                 rec.update(keep)
             else:
                 rec["stale_verdict"] = keep
@@ -254,9 +276,19 @@ def build(project: Path, manifest: Mapping[str, Any], sheets: bool = True,
 
 
 def record(project: Path, manifest: Mapping[str, Any], scene: str, verdict: str, evidence: str, reviewer: str,
-           self_review: bool = False, clips: Optional[Mapping[str, Path]] = None, bible: Any = None) -> Dict[str, Any]:
+           self_review: bool = False, clips: Optional[Mapping[str, Path]] = None, bible: Any = None,
+           proposal: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Write one scene's verdict into ``SCENE_REVIEW.json`` (facts rebuilt first, so the verdict is bound to the clips
-    that exist NOW). ValueError for an unknown scene / verdict, empty evidence, or a reviewer that is not one token."""
+    that exist NOW). ValueError for an unknown scene / verdict, empty evidence, or a reviewer that is not one token.
+
+    SO2 (``world_rules.inrun_judge_v1``): ``proposal`` = an in-run judge row proposal. It is recorded only as a PASS
+    whose binding (ordered shots, clip SHA-256s, kept windows) is the row as it is NOW; anything else is a ValueError."""
+    if proposal is not None:
+        from . import inrun_judge as _ij
+        if not _ij.enabled(bible):
+            raise ValueError(f"JUDGE_FLAG_OFF: a judge proposal needs world_rules.{_ij.FLAG} and {_ij.NEEDS_FLAG}")
+        verdict, reviewer, self_review = "PASS", _ij.REVIEWER, False
+        evidence = f"{proposal.get('sheet')}: {str(proposal.get('evidence') or '')[:240]}"
     verdict = str(verdict or "").upper()
     if verdict not in VERDICTS:
         raise ValueError(f"verdict must be one of {'/'.join(VERDICTS)}, got {verdict!r}")
@@ -268,9 +300,18 @@ def record(project: Path, manifest: Mapping[str, Any], scene: str, verdict: str,
     rec = data["scenes"].get(scene)
     if rec is None:
         raise ValueError(f"unknown scene {scene!r}; scenes: {', '.join(data['scenes'])}")
+    if proposal is not None:
+        if rec.get("missing_clips"):
+            raise ValueError("JUDGE_ROW_INCOMPLETE: " + ", ".join(rec["missing_clips"]))
+        ok, why = _ij.bound_ok(proposal, kind="row", item=scene, shots=rec["shots"], shas=rec["clip_sha256"],
+                               trims=rec.get("trims") or {})
+        if not ok:
+            raise ValueError(f"{why}: the judge proposal is not a PASS bound to scene {scene} as it is now")
     rec.pop("stale_verdict", None)
     rec.update(verdict=verdict, evidence=str(evidence).strip(), reviewer=str(reviewer).strip(),
                reviewed_at=_now(), self_review=bool(self_review))
+    if proposal is not None:
+        rec["judge"] = _ij.stamp(proposal)
     _write(Path(project) / VERDICT_FILE, data)
     return rec
 
@@ -290,6 +331,7 @@ def check(project: Path, manifest: Mapping[str, Any],
     project = Path(project)
     recorded = _read(project / VERDICT_FILE).get("scenes") or {}
     clips = kept_clips(project) if clips is None else clips
+    judged = _judge_on(bible)
     out: Dict[str, Dict[str, str]] = {}
     for key, shots in scene_rows(manifest, bible):
         ids = [str(s["shot_id"]) for s in shots]
@@ -309,6 +351,8 @@ def check(project: Path, manifest: Mapping[str, Any],
             out[key] = {"status": "INVALID", "why": "a kept clip cannot be read: " + ", ".join(unreadable)}
         elif rec.get("shots") != ids or rec.get("clip_sha256") != shas:
             out[key] = {"status": "STALE", "why": "the shots or a kept clip changed after the review"}
+        elif judged and rec.get("trims") != kept_trims(project, ids):
+            out[key] = {"status": "STALE", "why": "a kept trim window changed after the review (or none was bound)"}
         else:
             out[key] = {"status": verdict, "why": str(rec.get("evidence"))[:120]}
     return out

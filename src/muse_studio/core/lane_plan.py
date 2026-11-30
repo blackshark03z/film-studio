@@ -424,7 +424,8 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False) -> Dict[str, Any]:
+def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False,
+            expect_sha256: Optional[str] = None) -> Dict[str, Any]:
     """Copy a reviewed lane take of design still ``shot_id`` to its design target. Same bytes already there:
     ``ALREADY_PROMOTED``; different bytes: ``DESIGN_STILL_CONFLICT`` (a design image is never silently replaced). With
     ``replace`` (a deliberate re-key, agy S407) the old image is first archived (exclusive create) under
@@ -445,6 +446,9 @@ def promote(project: Path, shot_id: str, take: Path, *, replace: bool = False) -
     if not ok:
         raise LanePlanError("TAKE_REJECTED", f"{take.name}: {', '.join(map(str, errors))[:300]}")
     data = take.read_bytes()
+    if expect_sha256 and hashlib.sha256(data).hexdigest() != expect_sha256:
+        # SO2: the bytes read for the copy are not the judged bytes: nothing reaches the design target
+        raise LanePlanError("TAKE_SHA_MISMATCH", f"{take.name}: SHA-256 is not the expected {expect_sha256[:12]}")
     dest = project / item["design_target"]
     dest.parent.mkdir(parents=True, exist_ok=True)
     _relative(dest, project, f"{shot_id} target")  # a junction/symlink on the way must not lead outside the project
@@ -516,7 +520,8 @@ def main_json(action: str, project: Path, **kw: Any) -> Dict[str, Any]:
         if action == "spec":
             return spec(project, **kw)
         if action == "promote":
-            return promote(project, kw["shot_id"], kw["take"], replace=bool(kw.get("replace")))
+            return promote(project, kw["shot_id"], kw["take"], replace=bool(kw.get("replace")),
+                           expect_sha256=kw.get("expect_sha256"))
         raise LanePlanError("USAGE", f"unknown action {action!r}")
     except LanePlanError as exc:
         return {"ok": False, "code": exc.code, "reason": exc.reason}

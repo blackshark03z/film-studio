@@ -1148,6 +1148,16 @@ def _lane_custody_block(pdir: Path, clip: Path, shot_id: str) -> Optional[str]:
     return None
 
 
+def _pin_accepts_reject(res: Dict[str, Any], pin: Dict[str, Any]) -> bool:
+    """A reviewer pin accepts any engine reject; an SO2 judge pin (``pin.judge``) only the defects it judged PASS."""
+    if not pin or not pin.get("allow_qc_reject"):
+        return False
+    if "judge" not in pin:
+        return True
+    from .core import inrun_judge as _ij
+    return _ij.pin_releases(list(res.get("defects") or []), pin.get("judge"))
+
+
 def _apply_pin_to_result(res: Dict[str, Any], pin: Dict[str, Any]) -> Dict[str, Any]:
     """A copy of an evaluation ``res`` with a promote-take pin applied: the reviewer's trim window replaces the
     engine's (``master_assembler`` reads ``metrics.trim_window``) and an accepted QC reject becomes PASS, the engine
@@ -1155,7 +1165,7 @@ def _apply_pin_to_result(res: Dict[str, Any], pin: Dict[str, Any]) -> Dict[str, 
     out = copy.deepcopy(res)
     if not pin:
         return out
-    if pin.get("allow_qc_reject") and out.get("verdict") != "PASS":
+    if _pin_accepts_reject(out, pin) and out.get("verdict") != "PASS":
         out["qc_verdict"] = out.get("verdict")
         out["qc_defects"] = list(out.get("defects") or [])
         out["verdict"] = "PASS"
@@ -2169,7 +2179,7 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None,
             for cp, info in ordered:
                 r = res_by_path.get(_resolved(cp))
                 pin = prev_pins.get(sid) or {}
-                if (_is_promoted(cp, info) and r and (r.get("verdict") == "PASS" or pin.get("allow_qc_reject"))
+                if (_is_promoted(cp, info) and r and (r.get("verdict") == "PASS" or _pin_accepts_reject(r, pin))
                         and info["fingerprint_status"] == "current"):
                     passed_cpath, best_res = cp, _apply_pin_to_result(r, pin)
                     kept_promotion = {k: prev_rec[k] for k in ("selected_by", "promoted_at", "previous_take",
@@ -2276,6 +2286,14 @@ def _qc_audit(args, stats: Optional[Dict[str, Any]] = None,
 
 def cmd_promote_take(args) -> int:
     """Make a self-reviewed passing take the shot's canonical clip, strip and audit record (read by `assemble`)."""
+    if getattr(args, "judge_proposal", None):
+        from .core import inrun_judge as _ij
+        if not _ij.enabled(_ij._load(Path(args.project_dir) / "story_bible.json", {})):
+            # refused before the lock: with the flag OFF this option writes nothing at all
+            print(json.dumps({"success": False, "error": "JUDGE_FLAG_OFF",
+                              "message": f"--judge-proposal needs world_rules.{_ij.FLAG} and {_ij.NEEDS_FLAG} true"},
+                             indent=2, ensure_ascii=False))
+            return 1
     try:
         with SessionLock(Path(args.project_dir), session_tag="promote_take"):
             return _promote_take(args)
@@ -2294,10 +2312,21 @@ def _promote_take(args) -> int:
                          ensure_ascii=False))
         return 1
 
-    manifest, _ = _load_manifest_and_bible(pdir)
+    manifest, _bible = _load_manifest_and_bible(pdir)
     shot = next((s for s in manifest.get("shots", []) if s.get("shot_id") == sid), None)
     if shot is None:
         return _fail("UNKNOWN_SHOT", f"{sid} is not in shots_manifest.json")
+    judge_files = list(getattr(args, "judge_proposal", None) or [])
+    if judge_files:
+        # SO2: a signed in-run judge PASS releases a FLAGGED / INCONCLUSIVE take on exactly the window it judged.
+        from .core import inrun_judge as _ij
+        if not _ij.enabled(_bible):
+            return _fail("JUDGE_FLAG_OFF", f"--judge-proposal needs world_rules.{_ij.FLAG} and {_ij.NEEDS_FLAG} true")
+        if getattr(args, "cut", False) or getattr(args, "trim_in", None) is not None \
+                or getattr(args, "trim_out", None) is not None or getattr(args, "allow_qc_reject", False) \
+                or getattr(args, "why", None):
+            return _fail("JUDGE_EXCLUSIVE", "--judge-proposal takes no --cut, trim, --allow-qc-reject or --why: the "
+                                            "proposal is the reason and its judged window is the trim")
     audit_path = pdir / "qc_audit_report.json"
     if not audit_path.exists():
         return _fail("NO_AUDIT", f"{audit_path} not found: run the generation step and qc-audit first")
@@ -2313,6 +2342,17 @@ def _promote_take(args) -> int:
     trim_in_arg, trim_out_arg = getattr(args, "trim_in", None), getattr(args, "trim_out", None)
     allow_rej = bool(getattr(args, "allow_qc_reject", False))
     why = str(getattr(args, "why", None) or "").strip()
+    judged: List[Dict[str, Any]] = []
+    if judge_files:
+        for f in judge_files:
+            prop = _ij.read_proposal(Path(f))
+            if prop is None:
+                return _fail("JUDGE_PROPOSAL_UNREADABLE", f"{f} is not a readable judge proposal")
+            judged.append(prop)
+        allow_rej = True
+        why = "in-run judge PASS " + ", ".join(
+            f"{p.get('kind')} {((p.get('judge') or {}).get('model'))} prompt {str((p.get('judge') or {}).get('prompt_sha256'))[:12]}"
+            f" sheet {str((p.get('bound') or {}).get('sheet_sha256'))[:12]}" for p in judged) + f" ({_ij.SIGNED})"
     if (cut or allow_rej or trim_in_arg is not None or trim_out_arg is not None) and not why:
         return _fail("WHY_REQUIRED", "--cut, --trim-in/--trim-out and --allow-qc-reject need --why (the reviewer's reason)")
     if cut and (args.take or allow_rej or trim_in_arg is not None or trim_out_arg is not None):
@@ -2434,6 +2474,36 @@ def _promote_take(args) -> int:
         return _fail("LANE_CUSTODY_AMBIGUOUS", f"Take {sel!r} of {sid} has no proven lane custody ({block}): it cannot be "
                                                f"promoted. Nothing was copied.", clip_path=str(prov))
     pin: Dict[str, Any] = {}
+    if judged:
+        prev_pin = rec.get("pin") if isinstance(rec.get("pin"), dict) else {}
+        if prev_pin and "judge" not in prev_pin:
+            # a reviewer's decision on this shot (CUT, trim window, accepted reject) stands: a judge never overrides it
+            return _fail("JUDGE_REVIEWER_PIN", f"{sid} carries a reviewer pin ({'CUT' if prev_pin.get('cut') else 'pinned'}"
+                                               f"): the judge proposal is not applied. Nothing was copied.")
+        if rec.get("verdict") == "CUT":
+            return _fail("JUDGE_REVIEWER_PIN", f"{sid} is CUT: the judge proposal is not applied. Nothing was copied.")
+        # Re-check every binding against the take as it is NOW (item id, take SHA-256, trim window); the verdict of
+        # each failure kind the take carries must be a signed PASS, else nothing is promoted.
+        need = _ij.judge_kinds(list(chosen.get("defects") or []))
+        if not need:
+            return _fail("JUDGE_NOT_APPLICABLE", f"Take {sel!r} of {sid} carries a defect the judge may not release",
+                         defects=list(chosen.get("defects") or []))
+        take_sha = _file_sha256(Path(prov))
+        if not take_sha or (chosen.get("sha256") and chosen.get("sha256") != take_sha):
+            return _fail("JUDGE_STALE_SHA", f"Take {sel!r} of {sid} no longer matches its audited SHA-256")
+        trim_now = _ij.trim_of(chosen)
+        if trim_now is None or trim_now[1] - trim_now[0] < 1.0:
+            return _fail("JUDGE_NO_TRIM", f"Take {sel!r} of {sid} has no kept window of >= 1 s")
+        stamps: List[Dict[str, Any]] = []
+        for kind in need:
+            verdicts = [_ij.bound_ok(p, kind=kind, item=sid, take_sha256=take_sha, trim=trim_now) for p in judged]
+            hit = next((p for p, (ok, _w) in zip(judged, verdicts) if ok), None)
+            if hit is None:
+                whys = sorted({w for ok, w in verdicts if not ok and w != "JUDGE_WRONG_ITEM"}) or ["JUDGE_NOT_COVERED"]
+                return _fail(whys[0], f"No signed judge PASS bound to {kind} of take {sel!r} of {sid} as it is now "
+                                      f"({', '.join(whys)}). Nothing was copied.")
+            stamps.append(_ij.stamp(hit))
+        pin.update(trim_in_s=trim_now[0], trim_out_s=trim_now[1], judge=stamps)
     if trim_in_arg is not None or trim_out_arg is not None:
         probe, perr = FilmQCEngine.probe_clip(src)
         if probe is None:
@@ -2661,9 +2731,19 @@ def cmd_scene_review(args) -> int:
         statuses = _scene_review.check(pdir, manifest, bible=_bible)
         print(json.dumps(statuses, indent=2, ensure_ascii=False))
         return 1 if _scene_review.blocking(statuses) else 0
+    proposal = None
+    if getattr(args, "judge_proposal", None):
+        from .core import inrun_judge as _ij
+        proposal = _ij.read_proposal(Path(args.judge_proposal))
+        if proposal is None or args.verdict or args.evidence or args.reviewer or args.self_review:
+            print(json.dumps({"success": False, "error": "SCENE_REVIEW_INVALID",
+                              "message": "--judge-proposal must be a readable proposal and takes no --verdict, "
+                                         "--evidence, --reviewer or --self-review"}, ensure_ascii=False))
+            return 2
     try:
         rec = _scene_review.record(pdir, manifest, args.scene or "", args.verdict or "", args.evidence or "",
-                                   args.reviewer or "", self_review=bool(args.self_review), bible=_bible)
+                                   args.reviewer or "", self_review=bool(args.self_review), bible=_bible,
+                                   **({"proposal": proposal} if proposal is not None else {}))
     except ValueError as exc:
         print(json.dumps({"success": False, "error": "SCENE_REVIEW_INVALID", "message": str(exc)}, ensure_ascii=False))
         return 2
@@ -3285,7 +3365,8 @@ def cmd_lane_design(args) -> int:
             out = {**out, "spec_path": str(Path(args.out).resolve())}
     else:
         out = (main_json("promote", project, shot_id=args.shot_id, take=Path(args.take),
-                         replace=bool(getattr(args, "replace", False)))
+                         replace=bool(getattr(args, "replace", False)),
+                         **({"expect_sha256": args.expect_sha256} if getattr(args, "expect_sha256", None) else {}))
                if args.shot_id and args.take else {"ok": False, "code": "USAGE", "reason": "promote needs --shot-id and --take"})
     sys.stdout.write(json.dumps(out, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
     sys.stdout.flush()
@@ -3621,6 +3702,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_promote.add_argument("--trim-out", type=float, default=None, help="reviewer's trim-out (s); replaces the engine's")
     p_promote.add_argument("--allow-qc-reject", action="store_true",
                            help="keep a take the engine rejected (needs --why); the engine verdict stays as qc_verdict")
+    p_promote.add_argument("--judge-proposal", action="append", default=None,
+                           help="SO2 (world_rules.inrun_judge_v1): a signed in-run judge PASS proposal bound to this "
+                                "take's SHA-256 and kept window; one per failure kind (identity, dialogue)")
     p_promote.add_argument("--cut", action="store_true", help="drop the shot from the cut (needs --why)")
     p_promote.add_argument("--why", default=None, help="reviewer's reason (required with any override)")
     p_promote.set_defaults(func=cmd_promote_take)
@@ -3673,6 +3757,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sr.add_argument("--evidence", default=None, help="record: sheet file + cell, or clip + timecode")
     p_sr.add_argument("--reviewer", default=None, help="record: agent:<name> | human:<id> (one token)")
     p_sr.add_argument("--self-review", action="store_true", help="record: the reviewer made the material (self_review=yes)")
+    p_sr.add_argument("--judge-proposal", default=None,
+                      help="record (SO2, world_rules.inrun_judge_v1): a signed in-run judge row PASS bound to the row")
     p_sr.set_defaults(func=cmd_scene_review)
 
     p_str = sub.add_parser("still-row", help="Scene-row review of the approved stills before video spend (gap_g8_v1)")
@@ -3775,6 +3861,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ld.add_argument("--replace", action="store_true",
                       help="promote: a deliberate re-key; archive the existing design image (other bytes) under "
                            "_archive/design_replaced/ and write the take instead of refusing DESIGN_STILL_CONFLICT")
+    p_ld.add_argument("--expect-sha256", help="promote: refuse TAKE_SHA_MISMATCH (nothing written) unless the take "
+                      "bytes read for the copy have this SHA-256 (SO2: the judged bytes)")
     p_ld.set_defaults(func=cmd_lane_design)
 
     p_hr = sub.add_parser("halt-resume", help="Publish the Muse halt a lane could not publish (AFP lane intake)")
