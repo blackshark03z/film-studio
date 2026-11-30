@@ -68,6 +68,21 @@ G4_JUDGE_VERSION = "gap_g4_v1.2"
 G4_SUFFIX = "+" + G4_JUDGE_VERSION
 PROFILE_VIEWS = ("profile", "profile_left", "profile_right", "three_quarter", "three_quarter_left", "three_quarter_right")
 
+# SO3 identity verdict (world_rules.identity_verdict_v1 JSON true, routed by the caller; default OFF). The track is
+# judged on QUALITY samples only (a face the models can measure) against a multi-reference anchor (portrait refs + this
+# film's approved stills that pass the still gate's lead bar). Too few quality samples is IDENTITY_INCONCLUSIVE: held,
+# never a PASS, released only by a signed judge verdict. No similarity floor changes (FACE_ID_MIN / OTHER_ID_MIN stay).
+IDV1_VERSION = "identity_v1.1"
+IDV1_SUFFIX = "+" + IDV1_VERSION
+IDENTITY_INCONCLUSIVE = "IDENTITY_INCONCLUSIVE"
+QUALITY_MIN_SCORE = 0.80        # YuNet score of a quality sample (detector floor FACE_MIN_SCORE is 0.70)
+QUALITY_MIN_HR = SMALL_FACE_HR  # face height / frame height: smaller faces are not reliable identity evidence
+QUALITY_MIN_SHARPNESS = 15.0    # variance of the Laplacian of the face crop scaled to 112 px high (heavy blur under it)
+QUALITY_MIN_SAMPLES = 3         # fewer quality samples in the kept window = IDENTITY_INCONCLUSIVE
+QUALITY_RUN_SAMPLES = 3         # consecutive quality samples under the floor = drift
+STILL_MIN_COS = 0.50            # = agentic.kf_check.LEAD_ID_MIN: a still joins the reference set only above the still bar
+SHARPNESS_ROWS = 112            # face crop height the sharpness is measured at
+
 PARAMS = {"face_id_min": FACE_ID_MIN, "other_id_min": OTHER_ID_MIN, "drift_run_s": DRIFT_RUN_S, "step_s": STEP_S, "face_min_score": FACE_MIN_SCORE,
           "face_min_height": FACE_MIN_HEIGHT, "min_face_frames": MIN_FACE_FRAMES, "size_tie": SIZE_TIE,
           "cont_dist": CONT_DIST, "cont_h_ratio": CONT_H_RATIO, "max_miss": MAX_MISS,
@@ -178,6 +193,89 @@ def judge_face_track(samples: list[Sample], *, needed_s: float | None = None, fr
     return {**out, "status": REJECT, "reason": why, "drift_start_s": None if start_all is None else round(start_all, 2)}
 
 
+def quality_ok(q: list[Any] | tuple[Any, ...] | None, yaw_free: bool) -> bool:
+    """Is quality row ``[t, score, hr, sharpness, yaw, ...]`` a face the models can measure? Yaw is ignored when the
+    character has profile / three-quarter references (``yaw_free``); an unknown value is never quality."""
+    if not q or len(q) < 5:
+        return False
+    _t, score, hr, sharp, yaw = q[:5]
+    return (score is not None and float(score) >= QUALITY_MIN_SCORE and hr is not None and float(hr) >= QUALITY_MIN_HR
+            and sharp is not None and float(sharp) >= QUALITY_MIN_SHARPNESS
+            and (yaw_free or (yaw is not None and abs(float(yaw)) < PROFILE_YAW)))
+
+
+def _quality_run(good: list[Sample], min_sim: float) -> float | None:
+    """Start of the first run of ``QUALITY_RUN_SAMPLES`` consecutive quality samples under ``min_sim``."""
+    n, start = 0, None
+    for t, a, _k in good:
+        if a is not None and float(a) < min_sim:
+            start = t if n == 0 else start
+            n += 1
+            if n >= QUALITY_RUN_SAMPLES:
+                return start
+        else:
+            n = 0
+    return None
+
+
+def judge_identity_track(samples: list[Sample], quality: list[list[Any]] | None, *, needed_s: float | None = None,
+                         from_s: float | None = None, min_sim: float = FACE_ID_MIN, yaw_free: bool = False,
+                         heights: list[list[Any]] | None = None) -> dict[str, Any]:
+    """identity_v1 verdict of one track over the kept window ``[from_s, needed_s)``, on quality samples only.
+
+    NOT_RUN under ``MIN_FACE_FRAMES`` face frames (as today); IDENTITY_INCONCLUSIVE under ``QUALITY_MIN_SAMPLES``
+    quality samples in the kept window; REJECT on a run of ``QUALITY_RUN_SAMPLES`` low quality samples or a quality
+    median under ``min_sim`` (a run that starts at or after ``needed_s`` with a clean kept window is a
+    ``suggested_trim_out_s``, as today); else PASS."""
+    samples = _rounded(samples)
+    qby = {round(float(q[0]), 3): q for q in quality or [] if q}
+    out: dict[str, Any] = {"min_sim": min_sim, "samples": [[t, a, k] for t, a, k in samples], "identity_v1": True,
+                           "yaw_free": bool(yaw_free), "quality": [list(q) for q in quality or [] if q]}
+    if heights:
+        out["heights"] = [[round(float(t), 3), None if h is None else round(float(h), 4)] for t, h in heights]
+    win = [s for s in samples if (from_s is None or s[0] >= from_s - 1e-9)]
+    face = [s for s in win if s[1] is not None]
+    out.update(frames=len(win), face_frames=len(face), window_from_s=None if from_s is None else round(float(from_s), 2))
+    if len(face) < MIN_FACE_FRAMES:
+        return {**out, "status": NOT_RUN, "reason": "NO_FACE" if not face else "TOO_FEW_FACE_FRAMES", **_stats([]),
+                "quality_samples": 0, "first_below_s": None}
+
+    def good(sub: list[Sample]) -> list[Sample]:
+        return [s for s in sub if s[1] is not None and quality_ok(qby.get(s[0]), yaw_free)]
+
+    used_q = good([s for s in win if needed_s is None or s[0] < needed_s - 1e-9])
+    all_q = good(win)
+    sims = [float(s[1]) for s in used_q]
+    below = next((s[0] for s in used_q if s[1] < min_sim), None)
+    out.update(_stats(sims), quality_samples=len(used_q), first_below_s=None if below is None else round(below, 2))
+    if len(used_q) < QUALITY_MIN_SAMPLES:
+        return {**out, "status": IDENTITY_INCONCLUSIVE, "reason": "too_few_quality_samples"}
+
+    def drift(sub: list[Sample]) -> tuple[float | None, bool]:
+        fs = [float(s[1]) for s in sub]
+        return _quality_run(sub, min_sim), len(fs) >= QUALITY_MIN_SAMPLES and float(median(fs)) < min_sim
+
+    start_all, med_all = drift(all_q)
+    if start_all is None and not med_all:
+        return {**out, "status": PASS, "reason": ""}
+    if needed_s is not None and start_all is not None and start_all >= needed_s - 1e-9:
+        start_used, med_used = drift(used_q)
+        if start_used is None and not med_used:
+            return {**out, "status": PASS, "reason": "DRIFT_AFTER_NEEDED", "drift_start_s": round(start_all, 2),
+                    "suggested_trim_out_s": round(start_all, 2)}
+    why = "median_below_min" if med_all and start_all is None else "run_below_min"
+    return {**out, "status": REJECT, "reason": why, "drift_start_s": None if start_all is None else round(start_all, 2)}
+
+
+def inconclusive_message(result: dict[str, Any]) -> str:
+    """The ``DEFECT_IDENTITY_INCONCLUSIVE`` line of an identity_v1 IDENTITY_INCONCLUSIVE result."""
+    chars = result.get("characters") or {}
+    who = ", ".join(f"{c} ({(chars.get(c) or {}).get('quality_samples', 0)} quality samples)"
+                    for c in result.get("identity_inconclusive_characters") or []) or "unknown"
+    return (f"DEFECT_IDENTITY_INCONCLUSIVE: identity not measurable for {who}; at least {QUALITY_MIN_SAMPLES} quality "
+            f"face samples are needed in the kept window. Held: only a signed judge verdict on the kept window releases it.")
+
+
 def _drift_face_hr(r: dict[str, Any], from_s: float | None, needed_s: float | None) -> float | None:
     """Median face height ratio of the samples of track result ``r`` below its threshold inside the judged window;
     None when the track kept no heights."""
@@ -224,7 +322,9 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
                heights: dict[str, list[list[Any]]] | None = None,
                advisory: list[str] | tuple[str, ...] | None = None,
                unverified: dict[str, str] | None = None, gap_g4_v1: bool = False,
-               profiles: dict[str, list[list[Any]]] | None = None) -> dict[str, Any]:
+               profiles: dict[str, list[list[Any]]] | None = None, identity_v1: bool = False,
+               quality: dict[str, list[list[Any]]] | None = None,
+               yaw_free: dict[str, bool] | None = None) -> dict[str, Any]:
     """Verdict over every gated character. REJECT when any track REJECTs; PASS when at least one is judged and none
     REJECTs; NOT_RUN when no track could be judged. ``kf_cos``: similarity of the shot keyframe to the anchor
     (informational: a keyframe that is already off identity means the shot needs a new keyframe, not another take).
@@ -238,12 +338,21 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
     ``unverified`` (``{character id: reason}``, from the shot's ``opening_state``, see ``design_exempt``): such a
     character's track is ``UNVERIFIED_BY_DESIGN`` whatever its samples say (its face is back-to-camera, down or cut by
     the frame edge): never PASS and never REJECT, the measured status is kept as ``judged_status``. Nothing else judged
-    -> the take is ``UNVERIFIED_BY_DESIGN`` with the reasons."""
+    -> the take is ``UNVERIFIED_BY_DESIGN`` with the reasons.
+
+    ``identity_v1`` (SO3, the caller routes it): every track is judged by ``judge_identity_track`` on its ``quality``
+    rows; it replaces the G4 profile routing when both are on (profile / three-quarter refs are already in the anchor
+    set and make the track ``yaw_free``). A track with too few quality samples makes the take IDENTITY_INCONCLUSIVE."""
     per = {cid: judge_face_track(s, needed_s=needed_s, from_s=from_s,
                                  min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
                                  heights=(heights or {}).get(cid), kf_anchor_cos=(kf_cos or {}).get(cid))
            for cid, s in tracks.items()}
-    if gap_g4_v1 is True:
+    if identity_v1 is True:
+        per = {cid: judge_identity_track(s, (quality or {}).get(cid), needed_s=needed_s, from_s=from_s,
+                                         min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
+                                         yaw_free=bool((yaw_free or {}).get(cid)), heights=(heights or {}).get(cid))
+               for cid, s in tracks.items()}
+    elif gap_g4_v1 is True:
         per = {cid: judge_profile_track(s, needed_s=needed_s, from_s=from_s,
                                        min_sim=FACE_ID_MIN if lead is None or cid == lead else OTHER_ID_MIN,
                                        heights=(heights or {}).get(cid), kf_anchor_cos=(kf_cos or {}).get(cid),
@@ -273,13 +382,20 @@ def judge_take(tracks: dict[str, list[Sample]], *, needed_s: float | None = None
             r["median_face_hr"] = hr
     bad = [c for c, r in per.items() if r["status"] == REJECT]
     inc = [c for c, r in per.items() if r["status"] == INCONCLUSIVE]
+    idinc = [c for c, r in per.items() if r["status"] == IDENTITY_INCONCLUSIVE]
     ok = [c for c, r in per.items() if r["status"] == PASS]
     advised = [c for c, r in per.items() if r["status"] == ADVISORY]
     profile_unverified = [c for c, r in per.items() if r.get("unverified_profile")]
-    status = (REJECT if bad else UNVERIFIED_PROFILE if profile_unverified else INCONCLUSIVE if inc else UNVERIFIED_BY_DESIGN if ubd else PASS if ok
+    status = (REJECT if bad else UNVERIFIED_PROFILE if profile_unverified else IDENTITY_INCONCLUSIVE if idinc
+              else INCONCLUSIVE if inc else UNVERIFIED_BY_DESIGN if ubd else PASS if ok
               else NOT_APPLICABLE if advised else NOT_RUN)
     res: dict[str, Any] = {"status": status, "params": PARAMS, "lead": lead, "characters": per,
                            "reject_characters": bad}
+    if identity_v1 is True:
+        res["identity_v1"] = True
+        res["identity_version"] = IDV1_VERSION
+        if idinc:
+            res["identity_inconclusive_characters"] = idinc
     if gap_g4_v1 is True:
         res["gap_g4_v1"] = True
         res["gap_g4_version"] = G4_JUDGE_VERSION
@@ -320,7 +436,10 @@ def rejudge(result: dict[str, Any], *, needed_s: float | None, from_s: float | N
                      kf_cos=result.get("keyframe_anchor_cos"), heights=heights,
                      advisory=result.get("advisory_characters"), unverified=result.get("unverified_by_design"),
                      gap_g4_v1=result.get("gap_g4_v1") is True,
-                     profiles={cid: r.get("profile_samples", []) for cid, r in chars.items()})
+                     profiles={cid: r.get("profile_samples", []) for cid, r in chars.items()},
+                     identity_v1=result.get("identity_v1") is True,
+                     quality={cid: r.get("quality") or [] for cid, r in chars.items()},
+                     yaw_free={cid: r.get("yaw_free") is True for cid, r in chars.items()})
     out["from_s"] = None if from_s is None else round(float(from_s), 2)
     out["needed_s"] = None if needed_s is None else round(float(needed_s), 2)
     return out
@@ -447,8 +566,23 @@ def real_faces(frame: Any) -> list[dict[str, Any]]:
     "box": (centre x px, centre y px, height px)}``. The shared YuNet/SFace instances are serialised inside ``studio_face.backend``."""
     from studio_face.backend import detect_faces, face_embedding
     return [{"hr": b.height_ratio, "score": b.score, "emb": face_embedding(frame, b),
-             "box": (b.x + b.w / 2, b.y + b.h / 2, b.h), "yaw": yaw_ratio(b.landmarks)}
+             "box": (b.x + b.w / 2, b.y + b.h / 2, b.h), "yaw": yaw_ratio(b.landmarks),
+             "sharpness": face_sharpness(frame, b.x, b.y, b.w, b.h)}
             for b in detect_faces(frame, min_score=FACE_MIN_SCORE)]
+
+
+def face_sharpness(frame: Any, x: float, y: float, w: float, h: float) -> float | None:
+    """Variance of the Laplacian of the grey face crop scaled to ``SHARPNESS_ROWS`` px high (None: no usable crop)."""
+    import cv2
+    rows, cols = frame.shape[:2]
+    x0, y0, x1, y1 = max(0, int(x)), max(0, int(y)), min(cols, int(x + w)), min(rows, int(y + h))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    grey = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    width = max(8, int(round(SHARPNESS_ROWS * (x1 - x0) / (y1 - y0))))
+    interp = cv2.INTER_AREA if (y1 - y0) > SHARPNESS_ROWS else cv2.INTER_LINEAR
+    grey = cv2.resize(grey, (width, SHARPNESS_ROWS), interpolation=interp)
+    return round(float(cv2.Laplacian(grey, cv2.CV_64F).var()), 2)
 
 
 def yaw_ratio(landmarks: list[float]) -> float | None:
@@ -546,12 +680,15 @@ def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[
                  faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None,
                  heights_out: dict[str, list[list[Any]]] | None = None,
                  profile_refs: dict[str, list[list[float]]] | None = None,
-                 profiles_out: dict[str, list[list[Any]]] | None = None
+                 profiles_out: dict[str, list[list[Any]]] | None = None,
+                 quality_out: dict[str, list[list[Any]]] | None = None
                  ) -> tuple[dict[str, list[Sample]], dict[str, float | None]]:
     """Per character ``(t, cos to anchor, cos to keyframe)`` samples of ``clip`` and the keyframe-vs-anchor cosine.
 
     ``kf_faces``: ``faces_fn`` output of the shot keyframe (None when there is none). ``heights_out``, when given, is
-    filled with ``[t, face height / frame height or None]`` per character (the small-face rule needs it)."""
+    filled with ``[t, face height / frame height or None]`` per character (the small-face rule needs it).
+    ``quality_out`` (identity_v1), when given, gets ``[t, score, hr, sharpness, yaw, index of the winning reference]``
+    per character for every sample with a face."""
     frames = (frames_fn or real_frames)(clip, step_s)
     detect = faces_fn or real_faces
     kf_by = _assign(kf_faces, refs, profile_refs) if kf_faces else {}
@@ -591,6 +728,12 @@ def analyse_clip(clip: Path, refs: dict[str, list[list[float]]], kf_faces: list[
                                 None if (g is None or kf is None) else cosine(g["emb"], kf["emb"])))
             if heights_out is not None:
                 heights_out.setdefault(cid, []).append([float(t), None if g is None else float(g.get("hr", 1.0))])
+            if quality_out is not None and g is not None:
+                coss = [cosine(g["emb"], r) for r in refs[cid]]
+                quality_out.setdefault(cid, []).append([
+                    float(t), None if g.get("score") is None else round(float(g["score"]), 3),
+                    None if g.get("hr") is None else round(float(g["hr"]), 4), g.get("sharpness"), g.get("yaw"),
+                    max(range(len(coss)), key=coss.__getitem__) if coss else None])
             if profiles_out is not None:
                 rs = (profile_refs or {}).get(cid) or []
                 cos = max((cosine(g["emb"], r) for r in rs), default=None) if g is not None else None
@@ -622,14 +765,19 @@ def anchors_dir_for(shot: dict[str, Any], project_dir: Path | None = None) -> Pa
 
 def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir: Path | None, *,
                   lead: str | None = None, ref_pack_v2: bool = False,
-                  lead_counts: dict[str, int] | None = None, gap_g4_v1: bool = False) -> dict[str, Any]:
+                  lead_counts: dict[str, int] | None = None, gap_g4_v1: bool = False,
+                  identity_v1: bool = False, still_candidates: dict[str, list[str]] | None = None) -> dict[str, Any]:
     """The JSON ``face_gate`` block put into a shot record: the expected human characters that have anchor images
     (path + sha, so the QC cache key follows the anchors), the lead and the shot keyframe. Empty ``anchors`` when the
     shot has no gated character. ``ref_pack_v2`` (world_rules flag, default OFF) swaps in the v2 reference set and appends
     ``REF_PACK_GATE_SUFFIX`` to the gate version. ``lead`` is the FILM lead; the block's ``lead`` is the shot's own
     (``shot_lead``: the film lead when the shot lists it, else its primary / most frequent listed human, ``lead_counts``
     = shots per human) so a Jaylen-led shot is judged on Jaylen. ``unverified_by_design`` lists the gated characters
-    whose face ``opening_state`` puts out of reach (see ``design_exempt``)."""
+    whose face ``opening_state`` puts out of reach (see ``design_exempt``).
+
+    ``identity_v1`` (SO3; the caller decides the route): adds ``identity_verdict_v1``, the candidate ``identity_stills``
+    per gated character (``still_candidates`` minus chained / take-derived frames, path + sha), ``yaw_free`` per
+    character and ``IDV1_SUFFIX`` + a reference-set hash to the gate version. OFF: the block is unchanged."""
     by_id = {str(c.get("id")): c for c in chars if isinstance(c, dict) and c.get("id")}
     anchors: dict[str, list[list[str]]] = {}
     if anchors_dir is not None:
@@ -678,7 +826,60 @@ def build_context(shot: dict[str, Any], chars: list[dict[str, Any]], anchors_dir
         # (a wrong person in a "not required" shot is still a wrong person).
         ctx["lead_face_required"] = False
         ctx["advisory"] = [str(lead)]
+    if identity_v1 is True and anchors:
+        stills: dict[str, list[list[str]]] = {}
+        for cid in anchors:
+            seen: list[Path] = []
+            for raw in sorted({str(x) for x in (still_candidates or {}).get(cid) or [] if isinstance(x, str) and x}):
+                sp = Path(raw)
+                if "chain" in {part.lower() for part in sp.parts[:-1]} or not sp.is_file() or sp in seen:
+                    continue   # a chained first frame is cut from a take: never an identity reference
+                seen.append(sp)
+            stills[cid] = [[str(f), _sha(f)] for f in seen]
+        ctx["identity_verdict_v1"] = True
+        ctx["identity_stills"] = stills
+        ctx["yaw_free"] = {cid: any(v in Path(p).stem.lower() for p, _ in lst for v in ("profile", "three_quarter"))
+                           for cid, lst in anchors.items()}
+        ref_hash = hashlib.sha1(json.dumps({"anchors": anchors, "stills": stills}, sort_keys=True).encode("utf-8"))
+        ctx["gate"] += IDV1_SUFFIX + "+refs:" + ref_hash.hexdigest()[:10]
     return ctx
+
+
+@lru_cache(maxsize=512)
+def _image_faces(path: str, sha: str) -> tuple[dict[str, Any], ...]:
+    """``real_faces`` of an image file (cached by path + content sha); () when it cannot be read."""
+    import cv2
+    img = cv2.imread(path)
+    return tuple(real_faces(img)) if img is not None else ()
+
+
+def still_reference_embeddings(stills: dict[str, list[list[str]]], refs: dict[str, list[list[float]]],
+                               faces_fn: Callable[[str, str], Any] | None = None
+                               ) -> tuple[dict[str, list[list[float]]], dict[str, Any]]:
+    """identity_v1: the embeddings of the candidate stills that join a character's reference set, and the record of
+    every decision. A still is accepted for ``cid`` when the face ``_assign`` names ``cid`` (among the shot's gated
+    characters' portrait refs) has cosine >= ``STILL_MIN_COS`` to the portrait refs, height >= ``SMALL_FACE_HR`` and
+    score >= ``REF_MIN_SCORE``."""
+    get = faces_fn or _image_faces
+    extra: dict[str, list[list[float]]] = {}
+    log: dict[str, Any] = {}
+    for cid, lst in (stills or {}).items():
+        if not refs.get(cid):
+            continue
+        acc, rej = [], []
+        for path, sha in lst:
+            got = _assign(list(get(path, sha)), {c: r for c, r in refs.items() if r}).get(cid)
+            why = ("NO_FACE" if got is None else "LOW_COS" if float(got["cos"]) < STILL_MIN_COS
+                   else "SMALL_FACE" if float(got.get("hr", 1.0)) < SMALL_FACE_HR
+                   else "LOW_SCORE" if float(got.get("score", 1.0)) < REF_MIN_SCORE else "")
+            name = Path(path).name
+            if why:
+                rej.append([name, why, None if got is None else round(float(got["cos"]), 3)])
+                continue
+            extra.setdefault(cid, []).append(list(got["emb"]))
+            acc.append([name, round(float(got["cos"]), 3)])
+        log[cid] = {"portrait_refs": len(refs[cid]), "stills_accepted": acc, "stills_rejected": rej}
+    return extra, log
 
 
 @lru_cache(maxsize=16)
@@ -732,10 +933,12 @@ def lead_for_project(muse_film: Path) -> tuple[str | None, list[dict[str, Any]],
 def run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None = None,
              frames_fn: Callable[..., list] | None = None, faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None,
              refs: dict[str, list[list[float]]] | None = None,
-             profile_refs: dict[str, list[list[float]]] | None = None) -> dict[str, Any]:
+             profile_refs: dict[str, list[list[float]]] | None = None,
+             still_faces_fn: Callable[[str, str], Any] | None = None) -> dict[str, Any]:
     """``_run_gate``; a shot whose lead is marked ``lead_face_required: false`` (T2) always carries that in its record
     (``lead_face_required: false``, ``lead_gate: NOT_REQUIRED``), whatever the outcome."""
-    res = _run_gate(clip, ctx, needed_s=needed_s, frames_fn=frames_fn, faces_fn=faces_fn, refs=refs, profile_refs=profile_refs)
+    res = _run_gate(clip, ctx, needed_s=needed_s, frames_fn=frames_fn, faces_fn=faces_fn, refs=refs, profile_refs=profile_refs,
+                    still_faces_fn=still_faces_fn)
     if isinstance(ctx, dict) and ctx.get("lead_face_required") is False:
         res.setdefault("lead_face_required", False)
         res.setdefault("lead_gate", LEAD_NOT_REQUIRED)
@@ -745,7 +948,8 @@ def run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None =
 def _run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None = None,
               frames_fn: Callable[..., list] | None = None, faces_fn: Callable[[Any], list[dict[str, Any]]] | None = None,
               refs: dict[str, list[list[float]]] | None = None,
-              profile_refs: dict[str, list[list[float]]] | None = None) -> dict[str, Any]:
+              profile_refs: dict[str, list[list[float]]] | None = None,
+              still_faces_fn: Callable[[str, str], Any] | None = None) -> dict[str, Any]:
     """The whole gate for one take. ``ctx``: ``build_context`` output (None = not configured -> NOT_RUN).
     ``refs`` (character -> anchor embeddings) skips loading the anchor images (tests, validation script)."""
     if not isinstance(ctx, dict):
@@ -780,10 +984,22 @@ def _run_gate(clip: Path, ctx: dict[str, Any] | None, *, needed_s: float | None 
         if g4 and profile_refs is None:
             profile_refs = reference_embeddings_from_paths({cid: [p for p, _ in lst]
                                                            for cid, lst in (ctx.get("profile_anchors") or {}).items()})
-        kwargs = {"profile_refs": profile_refs, "profiles_out": profiles} if g4 else {}
+        idv1 = ctx.get("identity_verdict_v1") is True
+        quality: dict[str, list[list[Any]]] = {}
+        ref_log: dict[str, Any] = {}
+        if idv1:   # SO3: portrait refs + accepted stills; G4 profile routing is not applied (see judge_take)
+            extra, ref_log = still_reference_embeddings(ctx.get("identity_stills") or {}, refs, still_faces_fn)
+            refs = {cid: list(rs) + extra.get(cid, []) for cid, rs in refs.items()}
+            kwargs: dict[str, Any] = {"quality_out": quality}
+        else:
+            kwargs = {"profile_refs": profile_refs, "profiles_out": profiles} if g4 else {}
         tracks, kf_cos = analyse_clip(clip, refs, kf_faces, frames_fn=frames_fn, faces_fn=faces_fn, heights_out=heights, **kwargs)
     except Exception as exc:   # noqa: BLE001 - a broken gate is recorded, never a silent PASS
         return {"status": NOT_RUN, "reason": f"GATE_ERROR: {type(exc).__name__}: {exc}"[:200], "params": PARAMS}
-    return judge_take(tracks, needed_s=needed_s, lead=ctx.get("lead"), kf_cos=kf_cos, heights=heights,
-                      advisory=ctx.get("advisory"),   # T2: lead_face_required false (see build_context)
-                      unverified=ctx.get("unverified_by_design"), gap_g4_v1=g4, profiles=profiles)
+    res = judge_take(tracks, needed_s=needed_s, lead=ctx.get("lead"), kf_cos=kf_cos, heights=heights,
+                     advisory=ctx.get("advisory"),   # T2: lead_face_required false (see build_context)
+                     unverified=ctx.get("unverified_by_design"), gap_g4_v1=g4, profiles=profiles,
+                     identity_v1=idv1, quality=quality, yaw_free=ctx.get("yaw_free") if idv1 else None)
+    if idv1:
+        res["identity_refs"] = ref_log
+    return res
