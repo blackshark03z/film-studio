@@ -61,7 +61,7 @@ def parse_profile(raw: Any) -> tuple[Profile | None, str]:
             if not text.startswith("{"):
                 text = Path(text).read_text(encoding="utf-8")
             raw = json.loads(text)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError, MemoryError) as exc:
             return None, f"profile unreadable: {type(exc).__name__}"
     if not isinstance(raw, dict):
         return None, "profile is not an object"
@@ -75,10 +75,16 @@ def parse_profile(raw: Any) -> tuple[Profile | None, str]:
         entry: dict[str, float] = {}
         if "cooldown_s" in fields:
             v = fields["cooldown_s"]
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0:
+            try:
+                num = None if isinstance(v, bool) or not isinstance(v, (int, float)) else float(v)
+            except OverflowError:   # an int too large for a float
+                num = None
+            if num is None or not math.isfinite(num) or num < 0:
                 return None, f"profile {key!r}: cooldown_s must be a finite number >= 0"
-            entry["cooldown_s"] = float(v)
+            entry["cooldown_s"] = num
         rest = key.split(":", 1)[1].strip() if ":" in key else ""
+        if ":" in key and not rest:   # 'muse:' would silently become a provider-wide override
+            return None, f"profile key {key!r} has an empty account id"
         out[f"{provider}:{rest}" if rest else provider] = entry
     return out or None, ""
 
@@ -88,7 +94,10 @@ def load_profile(env: Mapping[str, str] | None = None) -> Profile | None:
     e = os.environ if env is None else env
     if not cooldown_enabled(e):
         return None
-    profile, _why = parse_profile(e.get(PROFILE_ENV, ""))
+    try:
+        profile, _why = parse_profile(e.get(PROFILE_ENV, ""))
+    except Exception:   # never let a bad profile stop a Broker from being built: fall back to today's value
+        return None
     return profile
 
 

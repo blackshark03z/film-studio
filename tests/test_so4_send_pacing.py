@@ -70,6 +70,12 @@ def test_profile_parse_and_resolve():
                 {"muse": {"cooldown_s": "5"}}, {"muse": 5}, ["muse"], "{not json", {"": {"cooldown_s": 1}}):
         got, why = SP.parse_profile(bad)
         assert got is None and why, bad   # one bad entry rejects the whole profile: today's value stays
+    # astra r1: a huge int, absurd nesting and an empty account id must neither raise nor widen an override
+    for raw in ('{"muse": {"cooldown_s": 1' + "0" * 400 + '}}', "[" * 1200 + "]" * 1200,
+                '{"muse:": {"cooldown_s": 0}}', {"muse: ": {"cooldown_s": 0}}):
+        got, why = SP.parse_profile(raw)
+        assert got is None and why, raw[:30] if isinstance(raw, str) else raw
+    assert SP.load_profile({SP.COOLDOWN_FLAG: "1", SP.PROFILE_ENV: "[" * 1200 + "]" * 1200}) is None
 
 
 def test_profile_file_and_flag_gate(tmp_path, monkeypatch):
@@ -159,6 +165,9 @@ def test_load_plan_flags_off_leave_the_plan_as_before(tmp_path, monkeypatch):
     assert "send_pacing_v1" not in (plan.get("world_rules") or {}) and "reprobe_parallel" not in plan
     monkeypatch.setenv(SP.COOLDOWN_FLAG, "1")
     assert make_plan(tmp_path, [wave("w1")])["world_rules"]["send_pacing_v1"] == {"halt_poll": True}
+    monkeypatch.delenv(SP.COOLDOWN_FLAG)   # astra r1: the flag set only in plan.env must start the halt poll too
+    assert make_plan(tmp_path, [wave("w1")], env={SP.COOLDOWN_FLAG: "1"})["world_rules"]["send_pacing_v1"]         == {"halt_poll": True}
+    monkeypatch.setenv(SP.COOLDOWN_FLAG, "1")
     monkeypatch.setenv(SP.REPROBE_FLAG, "1")
     assert make_plan(tmp_path, [wave("w1")])["world_rules"]["send_pacing_v1"] == {"halt_poll": True,
                                                                                    "reprobe_parallel": True}
@@ -323,26 +332,47 @@ class _Page:
 
 
 class _Req:
-    method = "POST"
+    def __init__(self, method: str = "POST") -> None:
+        self.method = method
 
 
-def test_upload_probe_needs_chip_no_busy_and_no_request_in_flight():
+def test_upload_probe_needs_a_finished_upload_request_chip_and_no_busy():
     HM = _hm()
 
-    def verdict(res, inflight=False):
+    def verdict(res, events=("start", "finish")):
         page = _Page(res)
         probe, detach = HM.make_upload_probe(page, "b1.zip")
-        if inflight:
-            page.handlers["request"](_Req())
+        req = _Req()
+        for ev in events:
+            if ev == "start":
+                page.handlers["request"](req)
+            elif ev == "finish":
+                page.handlers["requestfinished"](req)
+            elif ev == "fail":
+                page.handlers["requestfailed"](req)
+            elif ev == "other":   # another POST (not ours) finishing must not count
+                page.handlers["requestfinished"](_Req())
         out = asyncio.run(probe())
         detach()
         assert not page.handlers
         return out
-    assert verdict({"chip": True, "busy": False}) is True
+    ok = {"chip": True, "busy": False}
+    assert verdict(ok) is True
     assert verdict({"chip": False, "busy": False}) is False       # no chip: no positive evidence
     assert verdict({"chip": True, "busy": True}) is False         # a progress indicator
-    assert verdict({"chip": True, "busy": False}, inflight=True) is False   # an upload request still in flight
+    assert verdict(ok, events=("start",)) is False                # upload request still in flight
+    assert verdict(ok, events=()) is False                        # no upload request seen at all: cap
+    assert verdict(ok, events=("start", "fail")) is False         # a failed upload must not look done
+    assert verdict(ok, events=("start", "fail", "other")) is False
+    assert verdict(ok, events=("other",)) is False                # an unrelated request finishing is no evidence
     assert verdict(None) is False
+
+
+def test_upload_poll_a_hung_probe_cannot_outlive_the_cap():
+    async def hung():
+        await asyncio.sleep(3600)
+    out = asyncio.run(_hm().wait_for_upload(hung, 0.3, shadow=True, poll_s=0.05))
+    assert out["mode"] == "cap" and out["errors"] >= 1 and out["waited_s"] < 2.0
 
 
 # ---- G-PACE: parallel re-probe, a failing account stays excluded ----------------------------------------------------------------
@@ -382,7 +412,7 @@ def test_reprobe_many_retires_failed_accounts_and_stops_on_halt(tmp_path, monkey
     plan = make_plan(tmp_path, [wave("w1")], accounts=("A", "B", "C"))
     r = LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={})
     order: List[str] = []
-    monkeypatch.setattr(r, "_reprobe", lambda a, why, wid="": (order.append(a), "retire:out of quota" if a == "B"
+    monkeypatch.setattr(r, "_reprobe", lambda a, why, wid="", **kw: (order.append(a), "retire:out of quota" if a == "B"
                                                               else "ok")[1])
     assert r.reprobe_many(["A", "B", "C"], "preprod") == {"A": "ok", "B": "retire:out of quota", "C": "ok"}
     assert order == ["A", "B", "C"]                                  # flag off: one at a time, as before
@@ -390,6 +420,61 @@ def test_reprobe_many_retires_failed_accounts_and_stops_on_halt(tmp_path, monkey
     # flag on: parallel, same results
     plan2 = make_plan(tmp_path, [wave("w1")], accounts=("A", "B", "C"), reprobe_parallel=True)
     r2 = LR.LaneRunner(plan2, runner=Fake(), sleep=lambda s: None, base_env={})
-    monkeypatch.setattr(r2, "_reprobe", lambda a, why, wid="": "halt" if a == "A" else "ok")
+    monkeypatch.setattr(r2, "_reprobe", lambda a, why, wid="", **kw: "halt" if a == "A" else "ok")
     out = r2.reprobe_many(["A", "B", "C"], "preprod")
     assert out["A"] == "halt" and r2.stop_event.is_set() is True and not any(a.retired for a in r2.accounts.values())
+
+
+# ---- astra r1 fixes ---------------------------------------------------------------------------------------------------------
+
+def test_a_worker_waiting_in_next_also_ends_on_a_halt_from_another_process(tmp_path, monkeypatch):
+    r = _waiting_runner(tmp_path, monkeypatch, flag=True)
+    r.waves["w2"].after = ["w1"]      # w2 is not ready for anyone while w1 is PENDING/RUNNING
+    r.waves["w1"].state = "RUNNING"   # w1 is busy elsewhere, so B has nothing to take and waits in _next
+    got: List[Any] = []
+    t = threading.Thread(target=lambda: got.append(r._next("B")), daemon=True)
+    t.start()
+    time.sleep(0.3)
+    assert t.is_alive() and not r.stop_event.is_set()
+    H.set_halt("CAPTCHA on another account", source="test")
+    t.join(10)
+    assert not t.is_alive() and got == [None] and "PRODUCTION_HALT" in r.stop_reason
+
+
+def test_reprobe_many_starts_no_login_while_a_halt_stands(tmp_path, monkeypatch):
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A", "B"), reprobe_parallel=True)
+    r = LR.LaneRunner(plan, runner=Fake(), sleep=lambda s: None, base_env={})
+    called: List[str] = []
+    monkeypatch.setattr(r, "_reprobe", lambda a, why, wid="", **kw: (called.append(a), "ok")[1])
+    H.set_halt("CAPTCHA on another account", source="test")
+    out = r.reprobe_many(["A", "B"], "preprod")
+    assert called == [] and set(out.values()) == {"skipped:halt"} and r.stop_event.is_set()
+
+
+def test_reprobe_many_quarantines_the_account_whose_login_met_a_challenge(tmp_path):
+    fake = Fake()
+    fake.verify_rc = LR.EXIT_HALTED
+    seen: List[List[str]] = []
+    inner = fake.__call__
+
+    def run_cmd(argv, cwd, env, stdin_text, err_path):
+        if list(argv)[3:5] == ["broker", "halt"] or (len(argv) > 4 and argv[3] == "broker" and argv[4] == "halt"):
+            seen.append(list(argv))
+            return 0, "{}"
+        return inner(argv, cwd, env, stdin_text, err_path)
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    r = LR.LaneRunner(plan, runner=run_cmd, sleep=lambda s: None, base_env={})
+    assert r.reprobe_many(["A"], "preprod") == {"A": "halt"}
+    assert seen and "--account" in seen[0] and seen[0][seen[0].index("--account") + 1] == "A"
+    assert "muse" in seen[0]
+
+
+def test_reprobe_many_never_reports_a_failed_login_as_ok(tmp_path):
+    from test_lane_runner import reprobe_fake
+    fake = reprobe_fake()
+    fake.verify_rc = 1                                    # login failed ...
+    fake.rows["A"].update(status="ERROR", weekly_remaining_pct=80.0)   # ... but the OLD usage_info is still there
+    plan = make_plan(tmp_path, [wave("w1")], accounts=("A",))
+    r = LR.LaneRunner(plan, runner=fake, sleep=lambda s: None, base_env={})
+    out = r.reprobe_many(["A"], "preprod")
+    assert out["A"].startswith("retire:") and r.accounts["A"].retired and fake.probes == []

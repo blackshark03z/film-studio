@@ -106,10 +106,12 @@ async def wait_for_upload(probe: Callable[[], Any], cap_s: float, *, shadow: boo
         try:
             res = probe()
             if asyncio.iscoroutine(res):
-                res = await res
+                # a hung page.evaluate must not outlive the cap (it would also stretch shadow mode's receipt)
+                res = await asyncio.wait_for(res, timeout=max(0.1, cap_s - elapsed))
             ok = res is True
         except Exception:
             ok, errors = False, errors + 1
+        elapsed = clock() - t0
         streak = streak + 1 if ok else 0
         if streak >= stable and elapsed >= min_s and done_at is None:
             done_at = round(elapsed, 2)
@@ -133,30 +135,43 @@ _UPLOAD_PROBE_JS = """(name) => {
 
 
 def make_upload_probe(page: Any, file_name: str) -> Tuple[Callable[[], Any], Callable[[], None]]:
-    """(probe, detach) for ``wait_for_upload`` on a Playwright page: True when the composer shows ``file_name`` with no
-    progress indicator and no non-GET request is still in flight since the attach. Selectors are NOT verified against
+    """(probe, detach) for ``wait_for_upload`` on a Playwright page: True when a non-GET request seen since the attach
+    finished ok (none failed or pending) and the composer shows ``file_name`` with no progress indicator. Selectors are NOT verified against
     live Muse; without positive evidence the wait simply runs to the cap."""
-    state = {"inflight": 0, "seen": 0}
+    # Positive evidence needs a non-GET request that STARTED after the attach and FINISHED ok (requestfinished). A failed
+    # upload request poisons the probe (cap fallback); another request finishing never counts for the upload's own.
+    state: Dict[str, Any] = {"pending": set(), "seen": 0, "finished": 0, "failed": 0}
+
+    def _is_write(req: Any) -> bool:
+        return str(getattr(req, "method", "GET")).upper() != "GET"
 
     def on_req(req: Any) -> None:
-        if str(getattr(req, "method", "GET")).upper() != "GET":
-            state["inflight"] += 1
+        if _is_write(req):
+            state["pending"].add(id(req))
             state["seen"] += 1
 
-    def on_done(req: Any) -> None:
-        if str(getattr(req, "method", "GET")).upper() != "GET":
-            state["inflight"] = max(0, state["inflight"] - 1)
+    def on_finished(req: Any) -> None:
+        if _is_write(req) and id(req) in state["pending"]:
+            state["pending"].discard(id(req))
+            state["finished"] += 1
+
+    def on_failed(req: Any) -> None:
+        if _is_write(req) and id(req) in state["pending"]:
+            state["pending"].discard(id(req))
+            state["failed"] += 1
 
     page.on("request", on_req)
-    page.on("requestfinished", on_done)
-    page.on("requestfailed", on_done)
+    page.on("requestfinished", on_finished)
+    page.on("requestfailed", on_failed)
 
     async def probe() -> bool:
+        if state["failed"] or state["pending"] or state["finished"] < 1:
+            return False
         res = await page.evaluate(_UPLOAD_PROBE_JS, file_name)
-        return bool(res and res.get("chip") and not res.get("busy")) and state["inflight"] == 0
+        return bool(res and res.get("chip") and not res.get("busy")) and not state["pending"] and not state["failed"]
 
     def detach() -> None:
-        for ev, fn in (("request", on_req), ("requestfinished", on_done), ("requestfailed", on_done)):
+        for ev, fn in (("request", on_req), ("requestfinished", on_finished), ("requestfailed", on_failed)):
             with contextlib.suppress(Exception):
                 page.remove_listener(ev, fn)
 

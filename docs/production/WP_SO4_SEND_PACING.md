@@ -50,8 +50,10 @@ Unchanged: the check stays before the probe branch; `record_probe` never writes 
 composer looked done, still wait the whole cap (zero risk). `1` = end the wait early.
 `wait_for_upload(probe, cap_s, ...)`: polls every 1 s; done = `probe()` returns exactly `True` on 2 consecutive polls and
 >= 3 s elapsed. A probe error, a probe that never says True, or a flapping probe runs to `cap_s` = today's
-`upload_settle_seconds(...)`. The page probe (`make_upload_probe`) needs the file name shown in the composer, **no**
-progressbar/spinner/"uploading", **and** no non-GET request in flight since the attach. The result
+`upload_settle_seconds(...)`. The page probe (`make_upload_probe`) needs (astra r1) a non-GET request seen after the attach that **finished ok**
+(tracked per request object: another request finishing does not count, a failed one poisons the probe, none seen = no
+evidence), the file name shown in the composer, **and** no progressbar/spinner/"uploading". A probe call is bounded by
+the cap (`asyncio.wait_for`), so a hung `page.evaluate` cannot stretch the wait. The result
 (`mode poll|cap|shadow`, `waited_s`, `cap_s`, `poll_done_s`, `errors`) goes into the dispatch receipt as `upload_wait`.
 **Unverified:** the DOM selectors are written without a live composer (no fixture has one, and no live send is allowed
 here). P1 (2026-11-23) lost batches to an early Enter, so `1` must not be turned on before P-COOL step 0.
@@ -60,16 +62,24 @@ here). P1 (2026-11-23) lost batches to an early Enter, so `1` must not be turned
 
 `reprobe_accounts_parallel(reprobe, accts, stop_event, max_workers)` + `LaneRunner.reprobe_many(accts, why)`. A `halt`
 result sets the shared stop event and accounts not yet started return `skipped:halt` (never `ok`); a `retire:` result
-retires the account (it stays excluded); an exception becomes `retire:... crashed`. Flag: plan key `reprobe_parallel` or
+retires the account (it stays excluded); an exception becomes `retire:... crashed`. astra r1 additions:
+`halt_check` (machine-wide halt) is asked before each account starts, so no login starts while a halt stands;
+`reprobe_many` calls `_reprobe(strict_login=True)`: a login that did not reach READY/COOLDOWN is `retire:` (the old
+`usage_info` of a failed login must not read as ok; the worker's own `_reprobe` call is unchanged); a `halt` result runs
+`broker halt --provider muse --account <id>` (quarantine; `accounts-verify` halts from its own process with no broker lane). Flag: plan key `reprobe_parallel` or
 `AFP_PACING_REPROBE_V1`; off = one at a time with the same results. `load_plan` adds `world_rules.send_pacing_v1` only when a
 flag is on (OFF leaves the plan as before; tested).
 **Saves 0 until the autopilot WP uses it:** the serial caller is `lane_autopilot._stale_probe`, which this WP may not edit.
 
 ### 2.5 Challenge halts every waiting worker
 
-With `AFP_PACING_COOLDOWN_V1` on, `LaneRunner._idle_sleep` also reads `halt.stop_signals()` every `PACE_HALT_POLL_S` (2 s);
+With `AFP_PACING_COOLDOWN_V1` on (process env **or** `plan.env`), `LaneRunner._idle_sleep` **and the `_next` wait** also read `halt.stop_signals()` every `PACE_HALT_POLL_S` (2 s);
 on a signal it calls `_stop("PRODUCTION_HALT: ...")` which wakes every waiter. The broker side already quarantines the
 account, holds its children and sets the halt (`account_warning`). Nothing solves or bypasses a CAPTCHA. OFF: unchanged.
+
+### 2.6 Profile hardening (astra r1)
+`parse_profile` never raises: a huge int (`OverflowError`), absurd JSON nesting (`RecursionError`) or an unreadable file
+gives `None` (today's value); an empty account id (`"muse:"`) rejects the profile instead of becoming a provider-wide override.
 
 ## 3. Invariant checklist (evidence in §6)
 
@@ -82,7 +92,7 @@ account, holds its children and sets the halt (`account_warning`). Nothing solve
 7. No real Muse send.
 8. No Gemini / agy.
 
-## 4. Guard tests G-PACE - `tests/test_so4_send_pacing.py` (19 tests)
+## 4. Guard tests G-PACE - `tests/test_so4_send_pacing.py` (24 tests)
 
 profile parse/resolve/flag gate; scoped per provider+account; Flow unchanged (and through `broker_api._broker`); zero-cooldown
 pool gets no profile; flag-OFF DB rows identical across four constructions; `load_plan` OFF unchanged; `cooldown_until` vs
@@ -108,8 +118,11 @@ Caveat: the replay models the broker only; a wave refused after its spec reruns 
 and redoes it), which a P-COOL run would show as `lane_wait` after a long spec.
 
 ## 6. Invariant evidence
+Codex astra review round 1 (read-only): 2 High + 7 Medium reported, all fixed in this commit with tests (see §2.2-2.6); one
+Medium (a challenge in a *worker's* own `_reprobe` is not broker-quarantined) is pre-existing in the worker path and left
+as an open item (§8). Round 2 not needed (cap 2).
 
-Command: `PYTHONPATH=src python -m pytest -q -p no:cacheprovider tests/test_so4_send_pacing.py tests/test_broker_s1.py tests/test_lane_runner.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py tests/test_lease_exclusivity.py tests/test_broker_lane_contract.py tests/test_production_halt.py src/muse_studio/tests/test_handoff_size.py src/muse_studio/tests/test_round_b_halt_muse.py src/muse_studio/tests/test_lane_mode_headless_gate.py` -> `578 passed in 254.04s` (19 of them new).
+Command: `PYTHONPATH=src python -m pytest -q -p no:cacheprovider tests/test_so4_send_pacing.py tests/test_broker_s1.py tests/test_lane_runner.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py tests/test_lease_exclusivity.py tests/test_broker_lane_contract.py tests/test_production_halt.py src/muse_studio/tests/test_handoff_size.py src/muse_studio/tests/test_round_b_halt_muse.py src/muse_studio/tests/test_lane_mode_headless_gate.py` -> `583 passed in 193.88s` (24 of them new, after the astra r1 fixes).
 (`PYTHONPATH=src` is needed on this machine only for the tests that spawn `python -m film_pipeline.cli`; without it
 `test_accounts_cli_lists_by_id_and_label_and_never_prints_a_profile` fails with ModuleNotFoundError before and after this WP.)
 
@@ -147,6 +160,8 @@ Command: `PYTHONPATH=src python -m pytest -q -p no:cacheprovider tests/test_so4_
   place. The profile env is per process tree; R3's file-backed profile removes that.
 * **Upload poll selectors unverified** (see §2.3) - P-COOL step 0.
 * `Broker.snapshot()` still reports only the global `cooldown_s`.
+* Pre-existing (not changed): the worker's own `LaneRunner._reprobe` (flag-OFF path) treats `accounts-verify` exit 1 with
+  a stale `usage_info` as ok and does not quarantine on exit 4; only `reprobe_many` is strict. Same for the autopilot.
 * Not touched: `lane_autopilot.py`, `docs/drama/STATUS.md`, Flow code.
 
 ## 9. Files changed
