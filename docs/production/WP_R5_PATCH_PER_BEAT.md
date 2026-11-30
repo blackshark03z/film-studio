@@ -178,7 +178,32 @@ Branch `claude/wp-r5-patch-per-beat-80d186` (merged origin/main, no rebase). Not
 
 ### Replay (dry, 0 Muse sends)
 
-REPLAY_SECTION
+Bed `D:/film-work/wp_p_arms/b5pb2` (the b5 inputs re-staged clean), code snapshot `a6d6d18d` (git archive, one
+snapshot for the whole run, see open defect 6), flag ON, lenses answered by sonnet, director by opus
+(`preprod-answerer`), driven by `r5pb2_step.sh N` (11 steps).
+
+| measure | b5 baseline (flag off) | b5pb2 (flag on) |
+|---|---|---|
+| verdict | BLOCKED | BLOCKED (cap: 1 director round) |
+| converged in 1 director round | no | **no** |
+| open S1 / S2 | 19 / - | **5** / 5 (+2 waived) |
+| director attempts in r01 | 3, all rejected whole | 2: attempt 1 kept 48 of 51 ops, attempt 2 (7 ops) accepted |
+| lens answers | - | 19 (7 rejected; generability CH01 r00 needed 4) |
+| preprod wall | 4.35 min/fm | **5.04 min/fm** (1269 s / 4.2 fm; target 2.5 not met) |
+| must_show lost | - | **0** of 10 (film-wide cover, MUST_SHOW_UNSHOWN rule) |
+
+- Per beat (honest count): 7 beats needed a second director attempt (B014, B015, B032, B034, B038, B057, B059: the
+  two-shot fix on B015/B032/B057 made the single neighbours pop the partner out, PRESENCE_CUT_HIDDEN); per-beat
+  accept kept the other 48 ops, so attempt 2 only redid those. The partial b5pb run (snapshot `69a9876a`) found the
+  two reduction bugs fixed in `a6d6d18d` and was restarted clean because a code change re-runs finish (defect 6).
+- The 5 S1 left are r01 review findings that no director round is left to fix: B007 mug custody (story_flow +
+  generability), B035 Bryce rises unshown, B063 time jump unclear, B046 glove state. None is a must_show loss.
+- must_show detail: the director removed Andre from B002 to clear LOOK_TOKEN_DRIFT, so item 0 keeps its cover (the
+  notice on the bench) but no shot shows it "under Andre's scarred hand". The cover rule (half the words) passes it.
+- Wall: director attempts 214 s + 107 s; the rest is 19 lens answers, 4 of them for B012 (defect 9), and the
+  orchestration between steps. The target needs fewer lens retries (defect 9 fix, not measured here) and the S1 left
+  to be fixable in the same round.
+- 0 Muse sends (preprod only, no stills, no takes).
 
 ### Tests
 
@@ -189,4 +214,10 @@ PYTHONPATH=src python -m pytest -q -p no:cacheprovider src/muse_studio/tests/ -k
 
 ### Next step
 
-NEXT_SECTION
+1. Coordinator: Codex has not reviewed `a6d6d18d`, the `pb_judged` clear or `8cfb43bc` (cap of 2 rounds reached);
+   decide whether a review is worth it before the flag goes on in a real run.
+2. Re-run the b5 replay on the branch tip to measure the lens-retry fix (defect 9) on wall and lens attempts.
+3. Convergence is still not one round: the S1 left come from the r01 review (new findings on the patched beats).
+   R5 step 2 should let the director round fix the r01 review's findings, or run the review before the director
+   accepts (judge the patched beats in the same round).
+4. Before the flag goes on: defect 8 (insert keyframe reuse), defect 4 (restage re-rank).
