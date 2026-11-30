@@ -117,8 +117,9 @@ Branch `claude/wp-r5-patch-per-beat-80d186` (merged origin/main, no rebase). Not
   the must_show static-insert restage in `restage_red`, the must_show `red_gate` hint text.
 - `src/muse_studio/core/preprod_director.py`: `op_beats`, `error_target`, `_replay_view`, `_judge`, `reduce_answer`,
   `merge_kept`, `kept_path`, `_per_beat_step` (called from `auto_step` only with the flag), director-task must_show
-  section and kept note.
-- `src/muse_studio/tests/test_r5_patch_per_beat.py`: 57 tests (b5 texts, the three b5 answers, flag off, crash /
+  section and kept note; lens retry keeps every earlier rejection binding (`lens_reject_hist`, the "Earlier answers
+  REJECTED" task section, the "rejected earlier" WAIT line), flag on only.
+- `src/muse_studio/tests/test_r5_patch_per_beat.py`: 59 tests (b5 texts, the three b5 answers, flag off, crash /
   resume, reduction search).
 
 ### Decisions (and why)
@@ -146,7 +147,7 @@ Branch `claude/wp-r5-patch-per-beat-80d186` (merged origin/main, no rebase). Not
   (below).
 - Changed after r2, NOT reviewed by Codex: the `pb_judged` clear after unlink (r2 #4 fix made a byte-equal retry
   uncounted - caught by the cap test), the leave-one-out suspect search and the full error list on a whole reject
-  (both found on the b5pb replay, commit `a6d6d18d`).
+  (both found on the b5pb replay, commit `a6d6d18d`), and the lens reject history (`8cfb43bc`, found on b5pb2).
 
 ### Open defects
 
@@ -163,6 +164,17 @@ Branch `claude/wp-r5-patch-per-beat-80d186` (merged origin/main, no rebase). Not
 7. The lens patch gate hint (`_patch_red`) does not carry the must_show hint (only `red_gate` / the director task do).
 8. The must_show insert keeps the beat's CHAR `first_frame_path` / `keyframe_key`; the still stage must not reuse a
    character keyframe for an object insert (check before the flag goes on in a real run).
+9. Lens retry oscillation (b5pb2 r00, generability CH01 B012), a repeated defect: attempt 1 patch "holds his phone
+   high" -> RED hands_on_small_prop; attempt 2 "hands out of shot" -> AXIS_MISMATCH; attempt 3 fixed the axis and
+   brought back "holds his phone" -> RED again; attempt 4 (chest-up, no hands, no phone) passed.
+   Stage that missed it: the lens retry prompt. The review gate rewrites the task on every run, so only the latest
+   rejection was shown and an earlier one was free to come back (the validator itself caught it every time).
+   Fix (`8cfb43bc`, flag on): `auto_state["lens_reject_hist"]` keeps every error of the answer this round; a retry's
+   task gets "Earlier answers REJECTED (still binding)" and the WAIT shows "rejected earlier (do not bring back)".
+   Test `test_lens_retry_keeps_every_earlier_rejection_binding[True|None]`. The replay ran on `a6d6d18d` (one code
+   snapshot, see 6), so this fix is not measured there. Not reviewed by Codex (cap reached).
+   Not done: a validator keyed on the RED family across attempts is not needed - the existing `_patch_red` gate
+   already refuses any patch that is still RED; the gap was the prompt.
 
 ### Replay (dry, 0 Muse sends)
 
