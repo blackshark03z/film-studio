@@ -5,7 +5,7 @@ accepts on farmer25_orig positives and on the s3 S035 positive. Flag stays defau
 fixed with failing-first tests but those fixes are NOT externally reviewed, and 7093875b (advisory floor, found by the
 replay) was never astra-reviewed. The coordinator reviews the r2 fixes, 7093875b and the v1.4 commit at merge (no r3).**
 
-- Branch: `claude/wp-so3-identity-2bd717` (base 3f2731fb). origin/main not merged (SO1 merges first).
+- Branch: `claude/wp-so3-identity-2bd717` (base 3f2731fb). origin/main 4df5d975 merged at 63c1a08e (before SO1; a second merge may follow).
 - Flag `world_rules.identity_verdict_v1` stays default OFF. With the flag OFF, behaviour is byte-identical (tested).
 - Spec: `STAGE_OPTIMIZATION_20261130.md` §4.1 and the SO3 row; `RULE_SCOPE_AUDIT.md` Q1 and test 13.
 - §0 is the current result (§0.1–0.5 = v1.3, §0.6 = the v1.4 change and its rerun, which supersedes §0.3–0.4). §1–6 are the v1.1 history (bar FAILED there), kept for the record.
@@ -306,8 +306,9 @@ The invariants are each covered by a test:
 - The replay judges whole takes (`needed_s=None`); the kept-window path is covered only by unit/property tests.
 - Judge load: 12 new holds (10 old PASS + 2 old UNVERIFIED_BY_DESIGN) out of 217 takes; 54 old REJECTs become holds.
 - Residual cache risk: a still rewritten with the same mtime and size keeps its old sha (and signed status).
-- ruff is not installed in this environment, so lint was not run.
-- origin/main not merged (SO1 merges first). Code tip 84626303; the report gives the final tip sha (doc commit).
+- ruff (uvx ruff 0.17.6, no repo config): E,F,W,B with E501 ignored -> 0 findings on SO3-added lines (10 fixed in
+  0feee111: B023 x2, B905 x8). The default-ALL rule set is not used by the repo, so it was not applied.
+- origin/main 4df5d975 merged at 63c1a08e (no rebase); a second merge after SO1 lands is the coordinator's call.
 - Replay data, scripts, astra prompts/outputs and the contact sheet are in `local_422d2b37.../so3_gid/`
   (`gid_v14.jsonl`, `gid_v14_table.txt`, `gid_v13.jsonl`, `gid_v13_table.txt`, `tab.py`, `sheet.py`, `gid_replay.py`, `s3_movers_sheet_v13.jpg`); v1.1 data
   (`gid.jsonl`, `ablate.jsonl`) stays there too.
