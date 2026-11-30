@@ -1,0 +1,105 @@
+"""Send pacing (WP SO4): the one place that reads pacing flags and resolves a provider/account scoped cooldown.
+
+Three independent flags, all default OFF (any of ``1/true/yes/on`` turns one on). Flag OFF = today's behaviour exactly.
+
+* ``AFP_PACING_COOLDOWN_V1``: the broker uses a per provider/account cooldown at settle instead of the one global
+  ``AFP_LEASE_COOLDOWN_S`` value, and a lane runner worker that waits also watches the machine-wide halt.
+* ``AFP_PACING_UPLOAD_POLL_V1``: the headless Muse client ends the post-upload wait when the composer shows the
+  attachment (the blind sleep stays as the cap). Read locally there (that package does not import ``film_pipeline``).
+* ``AFP_PACING_REPROBE_V1``: the lane runner may re-probe several accounts at once (``LaneRunner.reprobe_many``).
+
+The profile is shaped like the R3 provider capability profile (RULE_SCOPE_AUDIT section 3) so R3 can absorb it: a dict
+keyed by ``provider`` or ``provider:account_id`` with per-key fields. Only ``cooldown_s`` exists today. Source:
+``AFP_PACING_PROFILE`` = inline JSON object, or the path of a JSON file (a value that does not start with ``{``).
+
+Only providers in ``PACED_PROVIDERS`` are scoped. Flow keeps its own cooldown (``flow_pool_runner.do_submit``) and the
+broker's global value; a profile key for any other provider is ignored. The value is a fixed number: no randomisation
+and nothing that varies a send's timing to look like a person (Owner rule: no anti-bot-detection work).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any, Mapping
+
+COOLDOWN_FLAG = "AFP_PACING_COOLDOWN_V1"
+UPLOAD_POLL_FLAG = "AFP_PACING_UPLOAD_POLL_V1"
+REPROBE_FLAG = "AFP_PACING_REPROBE_V1"
+PROFILE_ENV = "AFP_PACING_PROFILE"
+PACED_PROVIDERS = frozenset({"muse"})
+_TRUE = ("1", "true", "yes", "on")
+
+Profile = dict[str, dict[str, float]]
+
+
+def flag(name: str, env: Mapping[str, str] | None = None) -> bool:
+    return str((os.environ if env is None else env).get(name, "")).strip().lower() in _TRUE
+
+
+def cooldown_enabled(env: Mapping[str, str] | None = None) -> bool:
+    return flag(COOLDOWN_FLAG, env)
+
+
+def upload_poll_enabled(env: Mapping[str, str] | None = None) -> bool:
+    return flag(UPLOAD_POLL_FLAG, env)
+
+
+def reprobe_enabled(env: Mapping[str, str] | None = None) -> bool:
+    return flag(REPROBE_FLAG, env)
+
+
+def parse_profile(raw: Any) -> tuple[Profile | None, str]:
+    """(profile, '') or (None, why). One invalid entry rejects the whole profile (fail slow: today's cooldown)."""
+    if raw is None or raw == "" or raw == {}:
+        return None, ""
+    if isinstance(raw, (str, bytes)):
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        text = text.strip()
+        try:
+            if not text.startswith("{"):
+                text = Path(text).read_text(encoding="utf-8")
+            raw = json.loads(text)
+        except (OSError, ValueError) as exc:
+            return None, f"profile unreadable: {type(exc).__name__}"
+    if not isinstance(raw, dict):
+        return None, "profile is not an object"
+    out: Profile = {}
+    for key, fields in raw.items():
+        if not isinstance(key, str) or not key.strip() or not isinstance(fields, dict):
+            return None, f"profile entry {key!r} is not an object"
+        provider = key.split(":", 1)[0].strip().lower()
+        if not provider:
+            return None, f"profile key {key!r} has no provider"
+        entry: dict[str, float] = {}
+        if "cooldown_s" in fields:
+            v = fields["cooldown_s"]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0:
+                return None, f"profile {key!r}: cooldown_s must be a finite number >= 0"
+            entry["cooldown_s"] = float(v)
+        rest = key.split(":", 1)[1].strip() if ":" in key else ""
+        out[f"{provider}:{rest}" if rest else provider] = entry
+    return out or None, ""
+
+
+def load_profile(env: Mapping[str, str] | None = None) -> Profile | None:
+    """The scoped profile, or None when the cooldown flag is off, no profile is set or it is invalid."""
+    e = os.environ if env is None else env
+    if not cooldown_enabled(e):
+        return None
+    profile, _why = parse_profile(e.get(PROFILE_ENV, ""))
+    return profile
+
+
+def resolve_cooldown_s(provider: str, account_id: str, default: float, profile: Profile | None) -> float:
+    """The cooldown for one account: ``provider:account`` entry, then ``provider`` entry, else ``default``. Providers
+    outside ``PACED_PROVIDERS`` always get ``default``."""
+    prov = (provider or "").strip().lower()
+    if not profile or prov not in PACED_PROVIDERS:
+        return float(default)
+    for key in (f"{prov}:{account_id}", prov):
+        entry = profile.get(key)
+        if entry is not None and "cooldown_s" in entry:
+            return float(entry["cooldown_s"])
+    return float(default)

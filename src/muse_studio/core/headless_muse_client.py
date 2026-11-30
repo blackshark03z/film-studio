@@ -67,6 +67,102 @@ def upload_settle_seconds(zip_bytes: int) -> float:
     return min(UPLOAD_SETTLE_MAX_S, UPLOAD_SETTLE_BASE_S + UPLOAD_SETTLE_S_PER_MB * zip_bytes / 1_000_000)
 
 
+# WP SO4 (upload poll). `AFP_PACING_UPLOAD_POLL_V1`: unset/0 = the blind sleep above, exactly as before; `shadow` = poll
+# and record when the composer looked done, but still sleep the whole cap (zero risk, gathers the evidence); `1` = end the
+# wait early once the composer showed the attachment and nothing was uploading for UPLOAD_POLL_STABLE polls in a row.
+# The cap is always `upload_settle_seconds`, so the worst case is today's wait. Read here (no film_pipeline import).
+UPLOAD_POLL_FLAG = "AFP_PACING_UPLOAD_POLL_V1"
+UPLOAD_POLL_S = 1.0
+UPLOAD_POLL_STABLE = 2
+UPLOAD_POLL_MIN_S = 3.0
+
+
+def upload_poll_mode(env: Optional[Dict[str, str]] = None) -> str:
+    """'off' | 'shadow' | 'on' from AFP_PACING_UPLOAD_POLL_V1."""
+    v = str((os.environ if env is None else env).get(UPLOAD_POLL_FLAG, "")).strip().lower()
+    if v == "shadow":
+        return "shadow"
+    return "on" if v in ("1", "true", "yes", "on") else "off"
+
+
+async def wait_for_upload(probe: Callable[[], Any], cap_s: float, *, shadow: bool = False,
+                          poll_s: float = UPLOAD_POLL_S, stable: int = UPLOAD_POLL_STABLE,
+                          min_s: float = UPLOAD_POLL_MIN_S, sleep: Optional[Callable[[float], Any]] = None,
+                          now: Optional[Callable[[], float]] = None) -> Dict[str, Any]:
+    """Wait for an attached file to finish uploading, never longer than ``cap_s``. ``probe()`` (async or sync) returns
+    True only on positive evidence the upload is done (attachment shown and nothing in flight); an error or anything
+    else counts as "not done". Done = ``stable`` consecutive True polls and at least ``min_s`` elapsed. ``shadow``
+    records the poll's verdict but still waits the whole cap. Returns ``{mode: poll|cap|shadow, waited_s, cap_s,
+    poll_done_s, errors}``; a failed or never-positive probe ends at the cap, i.e. today's blind sleep."""
+    sleep = sleep or asyncio.sleep
+    clock = now or time.monotonic
+    t0 = clock()
+    streak, errors, done_at = 0, 0, None
+    while True:
+        elapsed = clock() - t0
+        if elapsed >= cap_s:
+            return {"mode": "shadow" if shadow and done_at is not None else "cap", "waited_s": round(elapsed, 2),
+                    "cap_s": round(cap_s, 2), "poll_done_s": done_at, "errors": errors}
+        try:
+            res = probe()
+            if asyncio.iscoroutine(res):
+                res = await res
+            ok = res is True
+        except Exception:
+            ok, errors = False, errors + 1
+        streak = streak + 1 if ok else 0
+        if streak >= stable and elapsed >= min_s and done_at is None:
+            done_at = round(elapsed, 2)
+            if not shadow:
+                return {"mode": "poll", "waited_s": done_at, "cap_s": round(cap_s, 2), "poll_done_s": done_at,
+                        "errors": errors}
+        await sleep(min(poll_s, max(0.0, cap_s - elapsed)))
+
+
+_UPLOAD_PROBE_JS = """(name) => {
+  const input = document.querySelector('input[type="file"]');
+  const box = (input && (input.closest('form') || input.parentElement && input.parentElement.parentElement))
+              || document.body;
+  const text = (box.innerText || '') + ' ' + Array.from(box.querySelectorAll('[title],[aria-label]'))
+              .map(e => (e.getAttribute('title') || '') + ' ' + (e.getAttribute('aria-label') || '')).join(' ');
+  const chip = text.includes(name);
+  const busy = !!box.querySelector('[role="progressbar"], progress, [aria-busy="true"], .animate-spin') ||
+               /uploading|đang tải/i.test(box.innerText || '');
+  return {chip, busy};
+}"""
+
+
+def make_upload_probe(page: Any, file_name: str) -> Tuple[Callable[[], Any], Callable[[], None]]:
+    """(probe, detach) for ``wait_for_upload`` on a Playwright page: True when the composer shows ``file_name`` with no
+    progress indicator and no non-GET request is still in flight since the attach. Selectors are NOT verified against
+    live Muse; without positive evidence the wait simply runs to the cap."""
+    state = {"inflight": 0, "seen": 0}
+
+    def on_req(req: Any) -> None:
+        if str(getattr(req, "method", "GET")).upper() != "GET":
+            state["inflight"] += 1
+            state["seen"] += 1
+
+    def on_done(req: Any) -> None:
+        if str(getattr(req, "method", "GET")).upper() != "GET":
+            state["inflight"] = max(0, state["inflight"] - 1)
+
+    page.on("request", on_req)
+    page.on("requestfinished", on_done)
+    page.on("requestfailed", on_done)
+
+    async def probe() -> bool:
+        res = await page.evaluate(_UPLOAD_PROBE_JS, file_name)
+        return bool(res and res.get("chip") and not res.get("busy")) and state["inflight"] == 0
+
+    def detach() -> None:
+        for ev, fn in (("request", on_req), ("requestfinished", on_done), ("requestfailed", on_done)):
+            with contextlib.suppress(Exception):
+                page.remove_listener(ev, fn)
+
+    return probe, detach
+
+
 def safe_chat_url(url: Any, muse_url: str) -> str:
     """The Muse chat URL worth recording: same scheme + host as `muse_url`, a non-root path; query and fragment are
     dropped (they may carry session state). Anything else gives ""."""
@@ -902,8 +998,18 @@ class HeadlessMuseClient:
                 ph.begin("upload")
                 # 1. Đính kèm file handoff ZIP
                 file_input = page.locator('input[type="file"]').first
+                _poll_mode = upload_poll_mode()
+                _probe, _detach = (make_upload_probe(page, handoff_zip.name) if _poll_mode != "off"
+                                   else (None, lambda: None))
                 await file_input.set_input_files(str(handoff_zip.resolve()))
-                await asyncio.sleep(upload_settle_seconds(handoff_zip.stat().st_size))
+                if _probe is None:
+                    await asyncio.sleep(upload_settle_seconds(handoff_zip.stat().st_size))
+                else:   # WP SO4: poll for "done", the blind wait is the cap (shadow: record only, wait the cap)
+                    try:
+                        receipt["upload_wait"] = await wait_for_upload(
+                            _probe, upload_settle_seconds(handoff_zip.stat().st_size), shadow=_poll_mode == "shadow")
+                    finally:
+                        _detach()
 
                 # 2. Nhập relay message & gửi
                 ph.begin("prompt_send")

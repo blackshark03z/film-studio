@@ -1,0 +1,157 @@
+# WP SO4 - send pacing (scoped cooldown, upload poll, parallel reprobe)
+
+Source: `STAGE_OPTIMIZATION_20261130.md` §4.3, §8 (SO4 row), §10 (astra). Overlap: `RULE_SCOPE_AUDIT.md` R3.
+Branch `claude/wp-so4-pacing-caf0a9`. No real Muse send in this WP (fixtures, fakes and replays only).
+Status: implemented behind three flags, all default OFF. Nothing is live until the coordinator runs the P-COOL probe (§7).
+
+## 1. What the code did before (verified on this branch)
+
+| Piece | Where | Before |
+|---|---|---|
+| Cooldown value | `broker.py` `Broker.__init__(cooldown_s=60.0)`; `AFP_LEASE_COOLDOWN_S` read in `broker_api._broker` and `production/leases.machine_pool` | one value per `Broker`, the same for every provider |
+| Cooldown applied | `broker.py` `_settle_batch` | `cd = self.cooldown_s if cooldown is None else cooldown`; `accounts.cooldown_until = MAX(old, ts+cd)`; an explicit `cooldown=` (NOT_SENT = 0.0) wins |
+| Cooldown checked | `broker.py` `_account_refusal` | after status and lease-held, **before** the probed-quota branch |
+| Upload wait | `headless_muse_client.py` | blind `sleep(min(90, 3 + 4 s/MB))` after `set_input_files` |
+| Reprobe | worker-driven `LaneRunner._reprobe` (one thread per account, so already parallel inside a runner); the **serial** loop is `lane_autopilot._stale_probe` -> `_do_reprobe`, owned by another WP | serial in the autopilot |
+| Halt | `broker.account_warning`, `send_halt`, `halt.stop_signals` | a runner worker sleeping in `_idle_sleep` woke only on its own `stop_event`; a halt raised by **another** process was noticed at its next acquire |
+
+Who settles a Muse batch (every one builds a `Broker`/`AccountLeasePool`): `broker_api._broker` (mark / settle /
+settle_not_sent / settle_never_started; used by the lane intake and the `film_pipeline.cli broker` verbs),
+`production.leases.machine_pool`, `cli lease release` (default `AccountLeasePool(db)`), `lane_autopilot._broker`
+(read-only look-ahead). `rehearsal_pool` and the legacy-import pool use `cooldown_s=0.0`. So the profile is resolved
+**inside `Broker.__init__`**, not in two call sites: no settler can miss it, and a settler in a subprocess gets it from
+the inherited env.
+
+## 2. Design (as built)
+
+### 2.1 One config path (R3-shaped) - `src/film_pipeline/agentic/send_pacing.py`
+
+* Flags (default OFF; `1/true/yes/on` turn one on): `AFP_PACING_COOLDOWN_V1`, `AFP_PACING_UPLOAD_POLL_V1`
+  (also `shadow`), `AFP_PACING_REPROBE_V1`.
+* Profile, read only when `AFP_PACING_COOLDOWN_V1` is on: `AFP_PACING_PROFILE` = inline JSON object **or the path of a JSON
+  file**. Keys `provider` or `provider:account_id`; field `cooldown_s` (finite number >= 0). R3 adds its fields to the same
+  dict. One invalid entry rejects the whole profile (fail slow: today's global value).
+* `resolve_cooldown_s(provider, account, default, profile)`: account key, provider key, else `default`. Only
+  `PACED_PROVIDERS = {"muse"}` are scoped; a `flow` key is ignored, Flow keeps the global value (and
+  `flow_pool_runner.do_submit`'s own manifest cooldown, untouched).
+* `Broker(cooldown_profile=...)` (default: read from the env). `Broker.cooldown_for(provider, account)` is the one
+  lookup. `_settle_batch` uses it only when the call passed no explicit `cooldown` and a profile exists; otherwise the
+  line is the old expression. A broker with `cooldown_s <= 0` (rehearsal) never gets a profile.
+* The value is a fixed number. No randomisation, no jitter, nothing that varies timing to look human.
+
+### 2.2 `cooldown_until` outside the probe
+
+Unchanged: the check stays before the probe branch; `record_probe` never writes `cooldown_until`. G-PACE proves it
+(stale probe + cooling down refuses with the cooldown reason and no reprobe; a fresh probe does not shorten it).
+
+### 2.3 Upload-done poll (`headless_muse_client.py`)
+
+`AFP_PACING_UPLOAD_POLL_V1`: unset = the old blind sleep line, same code path. `shadow` = poll and **record** when the
+composer looked done, still wait the whole cap (zero risk). `1` = end the wait early.
+`wait_for_upload(probe, cap_s, ...)`: polls every 1 s; done = `probe()` returns exactly `True` on 2 consecutive polls and
+>= 3 s elapsed. A probe error, a probe that never says True, or a flapping probe runs to `cap_s` = today's
+`upload_settle_seconds(...)`. The page probe (`make_upload_probe`) needs the file name shown in the composer, **no**
+progressbar/spinner/"uploading", **and** no non-GET request in flight since the attach. The result
+(`mode poll|cap|shadow`, `waited_s`, `cap_s`, `poll_done_s`, `errors`) goes into the dispatch receipt as `upload_wait`.
+**Unverified:** the DOM selectors are written without a live composer (no fixture has one, and no live send is allowed
+here). P1 (2026-11-23) lost batches to an early Enter, so `1` must not be turned on before P-COOL step 0.
+
+### 2.4 Parallel reprobe (`lane_runner.py`)
+
+`reprobe_accounts_parallel(reprobe, accts, stop_event, max_workers)` + `LaneRunner.reprobe_many(accts, why)`. A `halt`
+result sets the shared stop event and accounts not yet started return `skipped:halt` (never `ok`); a `retire:` result
+retires the account (it stays excluded); an exception becomes `retire:... crashed`. Flag: plan key `reprobe_parallel` or
+`AFP_PACING_REPROBE_V1`; off = one at a time with the same results. `load_plan` adds `world_rules.send_pacing_v1` only when a
+flag is on (OFF leaves the plan as before; tested).
+**Saves 0 until the autopilot WP uses it:** the serial caller is `lane_autopilot._stale_probe`, which this WP may not edit.
+
+### 2.5 Challenge halts every waiting worker
+
+With `AFP_PACING_COOLDOWN_V1` on, `LaneRunner._idle_sleep` also reads `halt.stop_signals()` every `PACE_HALT_POLL_S` (2 s);
+on a signal it calls `_stop("PRODUCTION_HALT: ...")` which wakes every waiter. The broker side already quarantines the
+account, holds its children and sets the halt (`account_warning`). Nothing solves or bypasses a CAPTCHA. OFF: unchanged.
+
+## 3. Invariant checklist (evidence in §6)
+
+1. Flags default OFF; OFF = byte-identical.
+2. Flow keeps its own cooldown, unchanged.
+3. Persisted `cooldown_until` is checked outside the probe.
+4. CAPTCHA / unusual activity / challenge halts ALL Muse workers (waiting ones too), quarantines the account, surfaces it.
+5. No randomisation / jitter-as-disguise / anti-bot work.
+6. A failing account stays excluded.
+7. No real Muse send.
+8. No Gemini / agy.
+
+## 4. Guard tests G-PACE - `tests/test_so4_send_pacing.py` (19 tests)
+
+profile parse/resolve/flag gate; scoped per provider+account; Flow unchanged (and through `broker_api._broker`); zero-cooldown
+pool gets no profile; flag-OFF DB rows identical across four constructions; `load_plan` OFF unchanged; `cooldown_until` vs
+probe; acquire->submit replay; challenge halts three waiting workers (flag on) and does not end a wait (flag off); upload
+poll early / cap fallback / error / flapping / shadow / mode flag / page probe; parallel reprobe (barrier proves
+concurrency), halt skips, failure never `ok`, `reprobe_many` retire + halt.
+
+## 5. SO4c decision (spec after eligibility) - NOT built
+
+Read of `LaneRunner._attempt`: it runs the account-bound `lane-design spec` (needs `--account-id`, `--lease-key`) **before**
+`broker acquire`. A worker takes a wave as soon as one is ready, so the spec already overlaps the account's cooldown.
+Replay (`test_replay_spec_before_acquire_already_overlaps_the_cooldown`, fake clock, settle at t0, spec takes S s, then
+acquire): admitted iff `S >= cooldown`; idle gap = `max(0, cooldown - S)`:
+
+| cooldown | S=5 | S=15 | S=40 | S=70 |
+|---|---|---|---|---|
+| 15 s | 10 | 0 | 0 | 0 |
+| 60 s | 55 | 45 | 20 | 0 |
+
+So SO4c can only remove the part of the cooldown a spec does not cover. With the scoped Muse value (15 s) and a spec of
+about 15 s or more it removes nothing; the measured spec time per wave (stage timings `lane_spec*`) decides. Not built.
+Caveat: the replay models the broker only; a wave refused after its spec reruns the spec on the retry (`_attempt` pops
+and redoes it), which a P-COOL run would show as `lane_wait` after a long spec.
+
+## 6. Invariant evidence
+
+Command: `PYTHONPATH=src python -m pytest -q -p no:cacheprovider tests/test_so4_send_pacing.py tests/test_broker_s1.py tests/test_lane_runner.py tests/test_s1_autopilot.py tests/test_ap1_autopilot_fixes.py tests/test_lease_exclusivity.py tests/test_broker_lane_contract.py tests/test_production_halt.py src/muse_studio/tests/test_handoff_size.py src/muse_studio/tests/test_round_b_halt_muse.py src/muse_studio/tests/test_lane_mode_headless_gate.py` -> `578 passed in 254.04s` (19 of them new).
+(`PYTHONPATH=src` is needed on this machine only for the tests that spawn `python -m film_pipeline.cli`; without it
+`test_accounts_cli_lists_by_id_and_label_and_never_prints_a_profile` fails with ModuleNotFoundError before and after this WP.)
+
+| # | Item | Evidence |
+|---|---|---|
+| 1 | OFF byte-identical | `test_flag_off_behaviour_is_byte_identical`, `test_load_plan_flags_off_leave_the_plan_as_before`; existing broker/runner suites unchanged |
+| 2 | Flow unchanged | `test_scoped_cooldown_per_provider_and_account_flow_unchanged`, `test_a_flow_cooldown_is_not_touched_by_the_flag_env` |
+| 3 | cooldown outside probe | `test_cooldown_until_is_checked_before_and_outside_the_probe` |
+| 4 | challenge halts all waiters | `test_a_challenge_halts_every_waiting_worker_flag_on` (3 waiting threads, `account_warning` from another object, all end, account `COOLDOWN_QUARANTINE`); flag off control test |
+| 5 | no evasion | fixed numeric value only; no random/jitter code added (review the diff) |
+| 6 | failing account excluded | `test_reprobe_halt_skips_unstarted_accounts_and_a_failure_is_never_ok`, `test_reprobe_many_retires_failed_accounts_and_stops_on_halt`; broker `MAX(cooldown_until, ...)` never shortens a quarantine |
+| 7 | no real send | fixtures/fakes only |
+| 8 | no Gemini/agy | none called |
+
+## 7. P-COOL probe recipe (coordinator step; needs real Muse sends, not run here)
+
+0. **Upload poll, shadow:** run a normal Muse wave with `AFP_PACING_UPLOAD_POLL_V1=shadow`. Read `upload_wait` in each
+   `dispatch_receipt.json`: `poll_done_s` should be present and well under `cap_s`. If it is `null` on every batch the
+   selectors do not match the live composer: fix the probe, do not enable `1`. Only after the batches that waited the full
+   cap all succeeded can `1` be tried (one account, small handoffs first).
+1. **Cooldown:** `AFP_PACING_COOLDOWN_V1=1` and `AFP_PACING_PROFILE='{"muse":{"cooldown_s":15}}'` (or a file path; account
+   override `muse:<account_id>`) in the env of **every** process that settles (lane runner, lane intake, `broker` CLI
+   verbs inherit it). Start at 30 s, step down; one account first. Stop on any challenge / unusual-activity (the halt
+   fires machine-wide and the account is quarantined; the Owner decides).
+2. Measure per send: `lane_wait` (cooldown) seconds, `lane_spec*`, sends/hour. Compare against the 60 s baseline.
+3. Roll back: unset the flag. Rows already written keep their `cooldown_until`; nothing else to undo.
+
+## 8. Hand-offs / open items
+
+* **Autopilot WP:** replace the serial loop in `lane_autopilot._stale_probe` with `LaneRunner.reprobe_many` (or call
+  `reprobe_accounts_parallel`) and start it during preprod; until then (c) saves 0. `_default_free_check` reads
+  `broker.cooldown_s` (global) as its look-ahead: use `Broker.cooldown_for("muse", account)`; with a shorter Muse value
+  the look-ahead over-counts the cooldown (harmless, conservative).
+* **R3:** absorb `cooldown_s` into the capability profile; `send_pacing.parse_profile` / `resolve_cooldown_s` are the one
+  place. The profile env is per process tree; R3's file-backed profile removes that.
+* **Upload poll selectors unverified** (see §2.3) - P-COOL step 0.
+* `Broker.snapshot()` still reports only the global `cooldown_s`.
+* Not touched: `lane_autopilot.py`, `docs/drama/STATUS.md`, Flow code.
+
+## 9. Files changed
+
+`src/film_pipeline/agentic/send_pacing.py` (new), `broker.py` (`cooldown_profile`, `cooldown_for`, `_settle_batch`),
+`lane_runner.py` (`reprobe_accounts_parallel`, `reprobe_many`, `_pace_halt_*`, `load_plan` flags),
+`src/muse_studio/core/headless_muse_client.py` (`upload_poll_mode`, `wait_for_upload`, `make_upload_probe`, receipt
+`upload_wait`), `tests/test_so4_send_pacing.py` (new), this doc.
